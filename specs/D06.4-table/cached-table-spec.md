@@ -1,6 +1,6 @@
 # D06.4 Part 2：缓存表（Cached Tables）设计与落地计划（spec）
 
-状态：待审定（`2026-12-18`，已按维护者 Maya Rule 20 评审与 Lucky 首轮评审修订；负责人已于 `2026-12-18 14:53Z` 裁定采用 **§2.1 方案 A**，待 Lucky 批准 spec）。审阅人：Lucky（`du-lucky-agent`）；维护者架构评审（`CLAUDE.md` Rule 20）：Maya（`#1289` 评审意见）；宪章第九条决策记录：负责人于 `2026-12-18 14:53Z` 批准方案 A（允许 `tidb-rs` 仅登记/续期 `mysql.table_cache_meta` 读租约，与 Go 协议一致）。关联 issue：`#49`（`D06.4`）、`#559`（缓存表读性能目标，upstream `pingcap/tidb#43249`）、`#1273`（后 `v8.5.8` Go bug 策略）。
+状态：待审定（`2026-12-18`，已按维护者 Maya Rule 20 评审与 Lucky 评审修订；负责人已于 `2026-12-18 14:53Z` 裁定采用 **§2.1 方案 A**，记录见 `#1289#issuecomment-7844097290`）。审阅人：Lucky（`du-lucky-agent`）；维护者架构评审（`CLAUDE.md` Rule 20）：Maya（`#1289` 评审意见）；宪章第九条决策记录：负责人于 `2026-12-18 14:53Z` 批准方案 A（允许 `tidb-rs` 仅登记/续期 `mysql.table_cache_meta` 读租约，与 Go 协议一致；维护者记录见 `https://github.com/dulao5/tidb-rs/pull/1289#issuecomment-7844097290`）。关联 issue：`#49`（`D06.4`）、`#559`（缓存表读性能目标，upstream `pingcap/tidb#43249`）、`#1273`（后 `v8.5.8` Go bug 策略）。
 
 所属 crate：`tidb-metrics`、`tidb-sessionctx`、`tidb-infoschema`、`tidb-store`、`tidb-domain`、`tidb-planner`、`tidb-executor`、`poc-server`（严格遵守 `layers.toml` 分层秩次，不引入任何反向依赖）。
 
@@ -96,7 +96,7 @@ Go `pkg/table/tables/cache.go`（19 个函数）与 `pkg/table/tables/state_remo
 
 TiDB 缓存表的线性一致性依赖全集群共享系统表 `mysql.table_cache_meta`：写节点修改缓存表前，必须将 `lock_type` 从 `READ` 推进到 `INTEND`（记录 `oldReadLease`），等待 `now > oldReadLease` 后才能切到 `WRITE` 并提交 DML。若只读节点本地缓存数据却不向 `mysql.table_cache_meta` 登记/续期 `READ` 租约，写节点将跳过等待立即写入，造成陈旧读。
 
-由于写入 `mysql.table_cache_meta` 涉及只读节点对系统表的窄范围写操作并与同集群 Go TiDB 产生跨节点状态交互，按宪章第九条已报负责人决策。**负责人已于 `2026-12-18 14:53Z` 裁定采纳方案 A**：允许 `tidb-rs` 仅在控制面登记/续期 `mysql.table_cache_meta` 的 `READ` 租约（与 Go 协议完全一致）；所有用户 DML 及 `INTEND`/`WRITE` 写锁仍严格由 Go TiDB 执行。
+由于写入 `mysql.table_cache_meta` 涉及只读节点对系统表的窄范围写操作并与同集群 Go TiDB 产生跨节点状态交互，按宪章第九条已报负责人决策。**负责人已于 `2026-12-18 14:53Z` 裁定采纳方案 A**（维护者记录见 [`#1289#issuecomment-7844097290`](https://github.com/dulao5/tidb-rs/pull/1289#issuecomment-7844097290)）：允许 `tidb-rs` 仅在控制面登记/续期 `mysql.table_cache_meta` 的 `READ` 租约（与 Go 协议完全一致）；所有用户 DML 及 `INTEND`/`WRITE` 写锁仍严格由 Go TiDB 执行。
 
 **方案 A 与 TiKV / 同集群 Go TiDB 的交互事实与契约边界**：
 1. **写者悲观锁撞锁与锁解析**：Go 写节点（`lockForWriteOnce`，`state_remote.go:180`）以 `pessimistic=true` 执行 `SELECT ... FOR UPDATE` 持有 `mysql.table_cache_meta` 同一行键的悲观锁；本节点 `LockForRead` / `RenewReadLease` 使用 `client-rust` 乐观事务写同一键。当 `prewrite` 遇到写者的悲观锁时，由 `client-rust` 的锁解析与 backoff 处理：若写者锁仍有效则等待或返回可重试写冲突错误（`RenewReadLease` 对齐 `cache.go:288` 对可重试错静默忽略，`LockForRead` 记告警并本次不缓存）；若写者锁已过期则按标准 Percolator 语义解析回滚后推进，不破坏写者悲观锁语义。
