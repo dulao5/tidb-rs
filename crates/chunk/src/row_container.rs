@@ -656,6 +656,29 @@ impl RowContainerShared {
         res
     }
 
+    /// Zero-TOCTOU in-memory snapshot: checks `spill_error` first, returns `Ok(None)` when
+    /// already spilled, `Ok(Some(Arc<List>))` when in memory, or `Err` on `spill_error` / closed.
+    // glue: per-batch in-memory snapshot accessor (spec §3.4(2))
+    fn try_snapshot_in_memory(&self) -> Result<Option<Arc<List>>, Error> {
+        let st = self.r_lock();
+        if let Some(err) = &st.spill_error {
+            let err = err.clone();
+            self.r_unlock(st);
+            return Err(err);
+        }
+        if st.in_disk.is_some() {
+            self.r_unlock(st);
+            return Ok(None);
+        }
+        let Some(list) = &st.in_memory else {
+            self.r_unlock(st);
+            return Err(errors::new("RowContainer used after Close"));
+        };
+        let list = Arc::clone(list);
+        self.r_unlock(st);
+        Ok(Some(list))
+    }
+
     /// Captures `(phase, generation, in_disk, in_memory, blocking_pool, temp_dir, encrypt)` under
     /// nanosecond read lock.
     #[allow(clippy::type_complexity)]
@@ -816,6 +839,21 @@ impl RowContainer {
     // glue: in-memory snapshot accessor for MergeJoin until SP8a migrates to try_get_chunk_in_memory
     pub fn snapshot_in_memory(&self) -> Option<Arc<List>> {
         self.shared.snapshot_in_memory()
+    }
+
+    /// Zero-TOCTOU in-memory snapshot for hot batch readers (e.g. `HashJoinV1` probe chunks,
+    /// `MergeJoin`, `Iterator4RowContainer`).
+    ///
+    /// Checks `spill_error` first (matching Go `row_container.go:180,258,280,298`). Returns
+    /// `Ok(Some(Arc<List>))` when the container is in memory so the caller can borrow `Row<'_>`
+    /// directly from `list.get_row(ptr)` with zero per-row locking or allocation, `Ok(None)` when
+    /// already spilled to disk (caller takes the disk path), or `Err` on `spill_error` / closed.
+    ///
+    /// Per-batch scope: holding the returned `Arc<List>` across a concurrent `ReadOnly` spill keeps
+    /// that `List` alive until the snapshot is dropped at the end of the batch (spec §3.4(2)).
+    // glue: per-batch in-memory snapshot accessor (spec §3.4(2))
+    pub fn try_snapshot_in_memory(&self) -> Result<Option<Arc<List>>, Error> {
+        self.shared.try_snapshot_in_memory()
     }
 
     /// SpillToDisk spills data to disk synchronously.

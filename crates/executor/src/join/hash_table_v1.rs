@@ -30,7 +30,7 @@ use tidb_base::Error;
 use tidb_base::bitmap::{ConcurrentBitmap, new_concurrent_bitmap};
 use tidb_base::gostd::fnv;
 use tidb_chunk::chunk::Chunk;
-use tidb_chunk::list::RowPtr;
+use tidb_chunk::list::{List, RowPtr};
 use tidb_chunk::row::{Row, RowHandle};
 use tidb_chunk::row_container::{RowContainer, new_row_container};
 use tidb_codec::codec;
@@ -200,6 +200,297 @@ impl HashRowContainer {
             chk_buf_size_for_one_probe: AtomicI64::new(
                 self.chk_buf_size_for_one_probe.load(Ordering::Relaxed),
             ),
+        }
+    }
+
+    /// Zero-TOCTOU per-batch in-memory snapshot for `ProbeWorkerV1` (spec §3.4(2)).
+    ///
+    /// Returns `Ok(Some(Arc<List>))` when the build-side container is in memory so the probe
+    /// batch can borrow `Row<'_>` directly with zero per-row locking or allocation, `Ok(None)`
+    /// when spilled to disk, or `Err` on `spill_error` / closed.
+    // glue: per-batch in-memory snapshot accessor (spec §3.4(2))
+    pub fn try_snapshot_in_memory(&self) -> Result<Option<Arc<List>>, Error> {
+        self.row_container.try_snapshot_in_memory()
+    }
+
+    /// Zero-lock borrowed variant of [`Self::get_matched_rows`] operating on a per-batch
+    /// in-memory `List` snapshot.
+    // glue: in-memory borrowed fast path of hashRowContainer.GetMatchedRows
+    pub fn get_matched_rows_in_memory<'a>(
+        &self,
+        list: &'a List,
+        probe_key: u64,
+        probe_row: Row<'_>,
+        h_ctx: &HashContext,
+        matched: &mut Vec<Row<'a>>,
+        inner_ptrs: &mut Vec<RowPtr>,
+    ) -> Result<(), Error> {
+        let mut dummy_ptrs = Vec::new();
+        self.get_matched_rows_and_ptrs_in_memory(
+            list,
+            probe_key,
+            probe_row,
+            h_ctx,
+            matched,
+            &mut dummy_ptrs,
+            false,
+            inner_ptrs,
+        )
+    }
+
+    /// Zero-lock borrowed variant of [`Self::get_one_matched_row`] operating on a per-batch
+    /// in-memory `List` snapshot.
+    // glue: in-memory borrowed fast path of hashRowContainer.GetOneMatchedRow
+    pub fn get_one_matched_row_in_memory<'a>(
+        &self,
+        list: &'a List,
+        probe_key: u64,
+        probe_row: Row<'_>,
+        h_ctx: &HashContext,
+    ) -> Result<Option<Row<'a>>, Error> {
+        let mut inner_entry = self.hash_table.get(probe_key);
+        while !inner_entry.is_nil() {
+            let e = self.hash_table.entry(inner_entry);
+            let matched_row = list.get_row(e.ptr);
+            if self.match_join_key(matched_row, probe_row, h_ctx)? {
+                return Ok(Some(matched_row));
+            }
+            self.stat.probe_collision.fetch_add(1, Ordering::Relaxed);
+            inner_entry = e.next;
+        }
+        Ok(None)
+    }
+
+    /// Zero-lock borrowed variant of [`Self::get_all_matched_rows`] operating on a per-batch
+    /// in-memory `List` snapshot.
+    #[allow(clippy::too_many_arguments)]
+    // glue: in-memory borrowed fast path of hashRowContainer.GetAllMatchedRows
+    pub fn get_all_matched_rows_in_memory<'a>(
+        &self,
+        list: &'a List,
+        probe_h_ctx: &HashContext,
+        probe_side_row: Row<'_>,
+        probe_key_null_bits: Option<&ConcurrentBitmap>,
+        matched: &mut Vec<Row<'a>>,
+        inner_ptrs: &mut Vec<RowPtr>,
+        need_check_build_col_pos: &mut Vec<usize>,
+        need_check_probe_col_pos: &mut Vec<usize>,
+        need_check_build_types: &mut Vec<FieldType>,
+        need_check_probe_types: &mut Vec<FieldType>,
+    ) -> Result<(), Error> {
+        inner_ptrs.clear();
+        self.hash_table.iter(&mut |_, e| {
+            let mut entry_addr = e;
+            while !entry_addr.is_nil() {
+                let en = self.hash_table.entry(entry_addr);
+                inner_ptrs.push(en.ptr);
+                entry_addr = en.next;
+            }
+        });
+        matched.clear();
+        if inner_ptrs.is_empty() {
+            return Ok(());
+        }
+        let multi = probe_key_null_bits.is_some() && probe_h_ctx.na_key_col_idx.len() > 1;
+        if let Some(bits) = probe_key_null_bits
+            && probe_h_ctx.na_key_col_idx.len() > 1
+        {
+            need_check_probe_col_pos.clear();
+            need_check_build_col_pos.clear();
+            need_check_build_types.clear();
+            need_check_probe_types.clear();
+            let key_col_len = self.h_ctx.na_key_col_idx.len();
+            for i in 0..key_col_len {
+                if bits.unsafe_is_set(i as isize) {
+                    continue;
+                }
+                need_check_build_col_pos.push(self.h_ctx.na_key_col_idx[i]);
+                need_check_build_types.push(self.h_ctx.all_types[i].clone());
+                need_check_probe_col_pos.push(probe_h_ctx.na_key_col_idx[i]);
+                need_check_probe_types.push(probe_h_ctx.all_types[i].clone());
+            }
+        }
+        for &ptr in inner_ptrs.iter() {
+            let may_matched_row = list.get_row(ptr);
+            if multi {
+                let ok = codec::equal_chunk_row(
+                    &self.type_ctx,
+                    may_matched_row,
+                    need_check_build_types,
+                    need_check_build_col_pos,
+                    probe_side_row,
+                    need_check_probe_types,
+                    need_check_probe_col_pos,
+                )?;
+                if !ok {
+                    continue;
+                }
+            }
+            matched.push(may_matched_row);
+        }
+        Ok(())
+    }
+
+    /// Zero-lock borrowed variant of [`Self::get_null_bucket_rows`] operating on a per-batch
+    /// in-memory `List` snapshot.
+    #[allow(clippy::too_many_arguments)]
+    // glue: in-memory borrowed fast path of hashRowContainer.GetNullBucketRows
+    pub fn get_null_bucket_rows_in_memory<'a>(
+        &self,
+        list: &'a List,
+        probe_h_ctx: &HashContext,
+        probe_side_row: Row<'_>,
+        probe_key_null_bits: Option<&ConcurrentBitmap>,
+        matched: &mut Vec<Row<'a>>,
+        need_check_build_col_pos: &mut Vec<usize>,
+        need_check_probe_col_pos: &mut Vec<usize>,
+        need_check_build_types: &mut Vec<FieldType>,
+        need_check_probe_types: &mut Vec<FieldType>,
+    ) -> Result<(), Error> {
+        matched.clear();
+        let Some(bucket) = self.hash_na_null_bucket.as_ref() else {
+            return Ok(());
+        };
+        let key_col_len = self.h_ctx.na_key_col_idx.len();
+        for null_entry in &bucket.entries {
+            let may_matched_row = list.get_row(null_entry.ptr);
+            need_check_probe_col_pos.clear();
+            need_check_build_col_pos.clear();
+            need_check_build_types.clear();
+            need_check_probe_types.clear();
+            if let Some(bits) = probe_key_null_bits {
+                for i in 0..key_col_len {
+                    if bits.unsafe_is_set(i as isize)
+                        || null_entry.null_bit_map.unsafe_is_set(i as isize)
+                    {
+                        continue;
+                    }
+                    need_check_build_col_pos.push(self.h_ctx.na_key_col_idx[i]);
+                    need_check_build_types.push(self.h_ctx.all_types[i].clone());
+                    need_check_probe_col_pos.push(probe_h_ctx.na_key_col_idx[i]);
+                    need_check_probe_types.push(probe_h_ctx.all_types[i].clone());
+                }
+                let ok = codec::equal_chunk_row(
+                    &self.type_ctx,
+                    may_matched_row,
+                    need_check_build_types,
+                    need_check_build_col_pos,
+                    probe_side_row,
+                    need_check_probe_types,
+                    need_check_probe_col_pos,
+                )?;
+                if !ok {
+                    continue;
+                }
+            } else {
+                for i in 0..key_col_len {
+                    if null_entry.null_bit_map.unsafe_is_set(i as isize) {
+                        continue;
+                    }
+                    need_check_build_col_pos.push(self.h_ctx.na_key_col_idx[i]);
+                    need_check_build_types.push(self.h_ctx.all_types[i].clone());
+                    need_check_probe_col_pos.push(probe_h_ctx.na_key_col_idx[i]);
+                    need_check_probe_types.push(probe_h_ctx.all_types[i].clone());
+                }
+                let ok = codec::equal_chunk_row(
+                    &self.type_ctx,
+                    may_matched_row,
+                    need_check_build_types,
+                    need_check_build_col_pos,
+                    probe_side_row,
+                    need_check_probe_types,
+                    need_check_probe_col_pos,
+                )?;
+                if !ok {
+                    continue;
+                }
+            }
+            matched.push(may_matched_row);
+        }
+        Ok(())
+    }
+
+    /// Zero-lock borrowed variant of [`Self::get_matched_rows_and_ptrs`] operating on a
+    /// per-batch in-memory `List` snapshot and reusable scratch buffers.
+    #[allow(clippy::too_many_arguments)]
+    // glue: in-memory borrowed fast path of hashRowContainer.GetMatchedRowsAndPtrs
+    pub fn get_matched_rows_and_ptrs_in_memory<'a>(
+        &self,
+        list: &'a List,
+        probe_key: u64,
+        probe_row: Row<'_>,
+        h_ctx: &HashContext,
+        matched: &mut Vec<Row<'a>>,
+        matched_ptrs: &mut Vec<RowPtr>,
+        need_ptr: bool,
+        inner_ptrs: &mut Vec<RowPtr>,
+    ) -> Result<(), Error> {
+        let mut entry = self.hash_table.get(probe_key);
+        if entry.is_nil() {
+            matched.clear();
+            matched_ptrs.clear();
+            return Ok(());
+        }
+        inner_ptrs.clear();
+        while !entry.is_nil() {
+            let e = self.hash_table.entry(entry);
+            inner_ptrs.push(e.ptr);
+            entry = e.next;
+        }
+        matched.clear();
+        matched_ptrs.clear();
+
+        let mut matched_data_size =
+            matched.capacity() as i64 * rowSize + matched_ptrs.capacity() as i64 * rowPtrSize;
+        let need_track_mem_usage = inner_ptrs.capacity() > signalCheckpointForJoinMask;
+        let mut mem_delta: i64 = 0;
+        let inner_ptrs_size = inner_ptrs.capacity() as i64 * rowPtrSize;
+
+        let r = (|| {
+            let prev_buf = self.chk_buf_size_for_one_probe.load(Ordering::Relaxed);
+            if prev_buf != 0 {
+                self.mem_tracker.consume(-prev_buf)?;
+                self.chk_buf_size_for_one_probe.store(0, Ordering::Relaxed);
+            }
+            if need_track_mem_usage {
+                self.mem_tracker.consume(inner_ptrs_size)?;
+            }
+
+            for (i, &ptr) in inner_ptrs.iter().enumerate() {
+                let matched_row = list.get_row(ptr);
+                let ok = self.match_join_key(matched_row, probe_row, h_ctx)?;
+                if need_track_mem_usage
+                    && (i & signalCheckpointForJoinMask == signalCheckpointForJoinMask)
+                {
+                    mem_delta += matched.capacity() as i64 * rowSize
+                        + matched_ptrs.capacity() as i64 * rowPtrSize
+                        - matched_data_size;
+                    matched_data_size = matched.capacity() as i64 * rowSize
+                        + matched_ptrs.capacity() as i64 * rowPtrSize;
+                    self.mem_tracker.consume(mem_delta + 1)?;
+                    mem_delta = 0;
+                }
+                if !ok {
+                    self.stat.probe_collision.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                matched.push(matched_row);
+                if need_ptr {
+                    matched_ptrs.push(ptr);
+                }
+            }
+            Ok::<(), Error>(())
+        })();
+        let mut first_err = r.err();
+        if need_track_mem_usage && let Err(e) = self.mem_tracker.consume(-inner_ptrs_size) {
+            first_err.get_or_insert(e);
+        }
+        if let Err(e) = self.mem_tracker.consume(mem_delta) {
+            first_err.get_or_insert(e);
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 

@@ -284,6 +284,10 @@ impl RowContainerReader {
     }
 
     /// Async `NoSteal`-safe equivalent of [`Self::next`].
+    ///
+    /// Must only be called on a reader created via [`new_row_container_reader_async`]; calling it
+    /// on a synchronous reader created via [`new_row_container_reader`] panics rather than
+    /// blocking a Tokio worker thread on `std::sync::mpsc::Receiver::recv`.
     // glue: NoSteal-safe async Next (spec §4 Part 4)
     pub async fn next_async(&mut self) -> Row<'_> {
         loop {
@@ -295,7 +299,11 @@ impl RowContainerReader {
                     Some(r) => r.recv().await,
                     None => None,
                 },
-                ReaderChannel::Sync { rx, .. } => rx.as_ref().and_then(|r| r.recv().ok()),
+                ReaderChannel::Sync { .. } => {
+                    unreachable!(
+                        "RowContainerReader::next_async requires an async reader created via new_row_container_reader_async"
+                    )
+                }
             };
             match next_msg {
                 Some(Ok(chk)) => {

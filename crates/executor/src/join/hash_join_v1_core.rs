@@ -26,7 +26,7 @@ use tidb_base::Error;
 use tidb_base::bitmap::{ConcurrentBitmap, new_concurrent_bitmap};
 use tidb_chunk::chunk::{self, Chunk};
 use tidb_chunk::iterator::{Iterator, new_iterator4_slice};
-use tidb_chunk::list::RowPtr;
+use tidb_chunk::list::{List, RowPtr};
 use tidb_chunk::row::{Row, RowHandle};
 use tidb_codec::codec;
 use tidb_execdetails::execdetails::{
@@ -211,6 +211,8 @@ pub struct ProbeWorkerV1 {
     /// allocation frequently.
     build_side_rows: Vec<RowHandle>,
     build_side_row_ptrs: Vec<RowPtr>,
+    /// Reusable scratch buffer for hash-bucket `RowPtr` traversal (avoids per-row allocation).
+    inner_ptrs_buf: Vec<RowPtr>,
     outer_match_status: Vec<OuterRowStatusFlag>,
     /// Reusable scratch buffers for NAAJ null-bucket and all-matched-rows filtering.
     need_check_build_col_pos: Vec<usize>,
@@ -263,6 +265,7 @@ impl ProbeWorkerV1 {
             joiner,
             build_side_rows: Vec::new(),
             build_side_row_ptrs: Vec::new(),
+            inner_ptrs_buf: Vec::new(),
             outer_match_status: Vec::new(),
             need_check_build_col_pos: Vec::new(),
             need_check_probe_col_pos: Vec::new(),
@@ -307,6 +310,7 @@ impl ProbeWorkerV1 {
     pub fn reset_buffers(&mut self) {
         self.build_side_rows = Vec::new();
         self.build_side_row_ptrs = Vec::new();
+        self.inner_ptrs_buf = Vec::new();
         self.release_build_side();
     }
 
@@ -420,6 +424,13 @@ impl ProbeWorkerV1 {
             };
         }
 
+        let mem_snapshot = self
+            .row_container_for_probe
+            .as_ref()
+            .expect("join2Chunk took the row container")
+            .try_snapshot_in_memory()?;
+        let mut in_mem_rows: Vec<Row<'_>> = Vec::new();
+
         let is_naaj = !self.h_ctx.na_key_col_idx.is_empty();
         while self.cursor.row < self.selected.len() {
             let i = self.cursor.row;
@@ -439,13 +450,21 @@ impl ProbeWorkerV1 {
                             Some(&probe_null_bits),
                             probe_row,
                             chk,
+                            mem_snapshot.as_deref(),
+                            &mut in_mem_rows,
                         )?;
                     } else {
                         // probe join connecting column has no null values: probe same-key bucket and null bucket in join-type priority order.
                         let probe_key = self.h_ctx.hash_vals[i].sum64();
                         let probe_row = probe_side_chk.get_row(i);
                         self.join_naaj_match_probe_side_row2_chunk(
-                            ctx, probe_key, None, probe_row, chk,
+                            ctx,
+                            probe_key,
+                            None,
+                            probe_row,
+                            chk,
+                            mem_snapshot.as_deref(),
+                            &mut in_mem_rows,
                         )?;
                     }
                     self.cursor.phase = ProbePhase::AfterRow;
@@ -464,8 +483,13 @@ impl ProbeWorkerV1 {
                     // process matched probe side rows
                     let probe_key = self.h_ctx.hash_vals[i].sum64();
                     let probe_row = probe_side_chk.get_row(i);
-                    if self.join_matched_probe_side_row2_chunk(probe_key, probe_row, chk)?
-                        == ProbeStep::Full
+                    if self.join_matched_probe_side_row2_chunk(
+                        probe_key,
+                        probe_row,
+                        chk,
+                        mem_snapshot.as_deref(),
+                        &mut in_mem_rows,
+                    )? == ProbeStep::Full
                     {
                         return Ok(ProbeStep::Full);
                     }
@@ -483,14 +507,17 @@ impl ProbeWorkerV1 {
     }
 
     /// Matching priority dispatch for NA-AntiSemiJoin and NA-AntiLeftOuterSemiJoin.
+    #[allow(clippy::too_many_arguments)]
     // go: ProbeWorkerV1.joinNAAJMatchProbeSideRow2Chunk L2 (emits at most 1 row per probe row; caller handles chunk-full sending)
-    fn join_naaj_match_probe_side_row2_chunk(
+    fn join_naaj_match_probe_side_row2_chunk<'a>(
         &mut self,
         ctx: &HashJoinCtxV1,
         probe_key: u64,
         probe_key_null_bits: Option<&ConcurrentBitmap>,
-        probe_side_row: Row<'_>,
+        probe_side_row: Row<'a>,
         chk: &mut Chunk,
+        mem_snapshot: Option<&'a List>,
+        in_mem_rows: &mut Vec<Row<'a>>,
     ) -> Result<(), Error> {
         let na_anti_semi_join = ctx.join_type == JoinType::AntiSemiJoin && ctx.is_null_aware;
         let na_anti_left_outer_semi_join =
@@ -501,6 +528,8 @@ impl ProbeWorkerV1 {
                 probe_key_null_bits,
                 probe_side_row,
                 chk,
+                mem_snapshot,
+                in_mem_rows,
             );
         }
         if na_anti_left_outer_semi_join {
@@ -509,6 +538,8 @@ impl ProbeWorkerV1 {
                 probe_key_null_bits,
                 probe_side_row,
                 chk,
+                mem_snapshot,
+                in_mem_rows,
             );
         }
         Err(Error::plain(
@@ -518,16 +549,19 @@ impl ProbeWorkerV1 {
 
     /// Matching logic for NA-AntiSemiJoin (`x NOT IN (SELECT ...)` in `WHERE`).
     // go: ProbeWorkerV1.joinNAASJMatchProbeSideRow2Chunk L2 (NullAwareAntiSemiJoiner never emits on match and emits at most 1 row via OnMissMatch, so chk cannot fill mid-row)
-    fn join_naasj_match_probe_side_row2_chunk(
+    fn join_naasj_match_probe_side_row2_chunk<'a>(
         &mut self,
         probe_key: u64,
         probe_key_null_bits: Option<&ConcurrentBitmap>,
-        probe_side_row: Row<'_>,
+        probe_side_row: Row<'a>,
         chk: &mut Chunk,
+        mem_snapshot: Option<&'a List>,
+        in_mem_rows: &mut Vec<Row<'a>>,
     ) -> Result<(), Error> {
         let ProbeWorkerV1 {
             joiner,
             build_side_rows,
+            inner_ptrs_buf,
             need_check_build_col_pos,
             need_check_probe_col_pos,
             need_check_build_types,
@@ -539,6 +573,135 @@ impl ProbeWorkerV1 {
         let rc = row_container_for_probe
             .as_ref()
             .expect("join2Chunk took the row container");
+
+        if let Some(list) = mem_snapshot {
+            if probe_key_null_bits.is_none() {
+                rc.get_null_bucket_rows_in_memory(
+                    list,
+                    h_ctx,
+                    probe_side_row,
+                    None,
+                    in_mem_rows,
+                    need_check_build_col_pos,
+                    need_check_probe_col_pos,
+                    need_check_build_types,
+                    need_check_probe_types,
+                )?;
+                if !in_mem_rows.is_empty() {
+                    let mut iter = new_iterator4_slice(std::mem::take(in_mem_rows));
+                    iter.begin();
+                    let mut hit = false;
+                    while iter.current() != iter.end() {
+                        let (matched, _) =
+                            joiner.try_to_match_inners(probe_side_row, &mut iter, chk)?;
+                        if matched {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    *in_mem_rows = iter.into_rows();
+                    in_mem_rows.clear();
+                    if hit {
+                        return Ok(());
+                    }
+                }
+
+                rc.get_matched_rows_in_memory(
+                    list,
+                    probe_key,
+                    probe_side_row,
+                    h_ctx,
+                    in_mem_rows,
+                    inner_ptrs_buf,
+                )?;
+                if in_mem_rows.is_empty() {
+                    joiner.on_miss_match(false, probe_side_row, chk);
+                    return Ok(());
+                }
+                let mut iter = new_iterator4_slice(std::mem::take(in_mem_rows));
+                iter.begin();
+                let mut hit = false;
+                while iter.current() != iter.end() {
+                    let (matched, _) =
+                        joiner.try_to_match_inners(probe_side_row, &mut iter, chk)?;
+                    if matched {
+                        hit = true;
+                        break;
+                    }
+                }
+                *in_mem_rows = iter.into_rows();
+                in_mem_rows.clear();
+                if hit {
+                    return Ok(());
+                }
+                joiner.on_miss_match(false, probe_side_row, chk);
+                return Ok(());
+            }
+
+            rc.get_null_bucket_rows_in_memory(
+                list,
+                h_ctx,
+                probe_side_row,
+                probe_key_null_bits,
+                in_mem_rows,
+                need_check_build_col_pos,
+                need_check_probe_col_pos,
+                need_check_build_types,
+                need_check_probe_types,
+            )?;
+            if !in_mem_rows.is_empty() {
+                let mut iter = new_iterator4_slice(std::mem::take(in_mem_rows));
+                iter.begin();
+                let mut hit = false;
+                while iter.current() != iter.end() {
+                    let (matched, _) =
+                        joiner.try_to_match_inners(probe_side_row, &mut iter, chk)?;
+                    if matched {
+                        hit = true;
+                        break;
+                    }
+                }
+                *in_mem_rows = iter.into_rows();
+                in_mem_rows.clear();
+                if hit {
+                    return Ok(());
+                }
+            }
+
+            rc.get_all_matched_rows_in_memory(
+                list,
+                h_ctx,
+                probe_side_row,
+                probe_key_null_bits,
+                in_mem_rows,
+                inner_ptrs_buf,
+                need_check_build_col_pos,
+                need_check_probe_col_pos,
+                need_check_build_types,
+                need_check_probe_types,
+            )?;
+            if in_mem_rows.is_empty() {
+                joiner.on_miss_match(false, probe_side_row, chk);
+                return Ok(());
+            }
+            let mut iter = new_iterator4_slice(std::mem::take(in_mem_rows));
+            iter.begin();
+            let mut hit = false;
+            while iter.current() != iter.end() {
+                let (matched, _) = joiner.try_to_match_inners(probe_side_row, &mut iter, chk)?;
+                if matched {
+                    hit = true;
+                    break;
+                }
+            }
+            *in_mem_rows = iter.into_rows();
+            in_mem_rows.clear();
+            if hit {
+                return Ok(());
+            }
+            joiner.on_miss_match(false, probe_side_row, chk);
+            return Ok(());
+        }
 
         if probe_key_null_bits.is_none() {
             // step 1: match null bucket first (any valid rhs null rejects lhs row immediately).
@@ -661,16 +824,19 @@ impl ProbeWorkerV1 {
 
     /// Matching logic for NA-AntiLeftOuterSemiJoin (`x NOT IN (SELECT ...)` as scalar expression).
     // go: ProbeWorkerV1.joinNAALOSJMatchProbeSideRow2Chunk L2 (NullAwareAntiLeftOuterSemiJoiner emits at most 1 row per probe row, so chk cannot fill mid-row)
-    fn join_naalosj_match_probe_side_row2_chunk(
+    fn join_naalosj_match_probe_side_row2_chunk<'a>(
         &mut self,
         probe_key: u64,
         probe_key_null_bits: Option<&ConcurrentBitmap>,
-        probe_side_row: Row<'_>,
+        probe_side_row: Row<'a>,
         chk: &mut Chunk,
+        mem_snapshot: Option<&'a List>,
+        in_mem_rows: &mut Vec<Row<'a>>,
     ) -> Result<(), Error> {
         let ProbeWorkerV1 {
             joiner,
             build_side_rows,
+            inner_ptrs_buf,
             need_check_build_col_pos,
             need_check_probe_col_pos,
             need_check_build_types,
@@ -682,6 +848,152 @@ impl ProbeWorkerV1 {
         let rc = row_container_for_probe
             .as_ref()
             .expect("join2Chunk took the row container");
+
+        if let Some(list) = mem_snapshot {
+            if probe_key_null_bits.is_none() {
+                rc.get_matched_rows_in_memory(
+                    list,
+                    probe_key,
+                    probe_side_row,
+                    h_ctx,
+                    in_mem_rows,
+                    inner_ptrs_buf,
+                )?;
+                if !in_mem_rows.is_empty() {
+                    let mut iter = new_iterator4_slice(std::mem::take(in_mem_rows));
+                    iter.begin();
+                    let mut hit = false;
+                    while iter.current() != iter.end() {
+                        let (matched, _) = joiner.try_to_match_inners_na(
+                            probe_side_row,
+                            &mut iter,
+                            chk,
+                            NAAJType::LeftNotNullRightNotNull,
+                        )?;
+                        if matched {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    *in_mem_rows = iter.into_rows();
+                    in_mem_rows.clear();
+                    if hit {
+                        return Ok(());
+                    }
+                }
+
+                rc.get_null_bucket_rows_in_memory(
+                    list,
+                    h_ctx,
+                    probe_side_row,
+                    None,
+                    in_mem_rows,
+                    need_check_build_col_pos,
+                    need_check_probe_col_pos,
+                    need_check_build_types,
+                    need_check_probe_types,
+                )?;
+                if in_mem_rows.is_empty() {
+                    joiner.on_miss_match(false, probe_side_row, chk);
+                    return Ok(());
+                }
+                let mut iter = new_iterator4_slice(std::mem::take(in_mem_rows));
+                iter.begin();
+                let mut hit = false;
+                while iter.current() != iter.end() {
+                    let (matched, _) = joiner.try_to_match_inners_na(
+                        probe_side_row,
+                        &mut iter,
+                        chk,
+                        NAAJType::LeftNotNullRightHasNull,
+                    )?;
+                    if matched {
+                        hit = true;
+                        break;
+                    }
+                }
+                *in_mem_rows = iter.into_rows();
+                in_mem_rows.clear();
+                if hit {
+                    return Ok(());
+                }
+                joiner.on_miss_match(false, probe_side_row, chk);
+                return Ok(());
+            }
+
+            rc.get_null_bucket_rows_in_memory(
+                list,
+                h_ctx,
+                probe_side_row,
+                probe_key_null_bits,
+                in_mem_rows,
+                need_check_build_col_pos,
+                need_check_probe_col_pos,
+                need_check_build_types,
+                need_check_probe_types,
+            )?;
+            if !in_mem_rows.is_empty() {
+                let mut iter = new_iterator4_slice(std::mem::take(in_mem_rows));
+                iter.begin();
+                let mut hit = false;
+                while iter.current() != iter.end() {
+                    let (matched, _) = joiner.try_to_match_inners_na(
+                        probe_side_row,
+                        &mut iter,
+                        chk,
+                        NAAJType::LeftHasNullRightHasNull,
+                    )?;
+                    if matched {
+                        hit = true;
+                        break;
+                    }
+                }
+                *in_mem_rows = iter.into_rows();
+                in_mem_rows.clear();
+                if hit {
+                    return Ok(());
+                }
+            }
+
+            rc.get_all_matched_rows_in_memory(
+                list,
+                h_ctx,
+                probe_side_row,
+                probe_key_null_bits,
+                in_mem_rows,
+                inner_ptrs_buf,
+                need_check_build_col_pos,
+                need_check_probe_col_pos,
+                need_check_build_types,
+                need_check_probe_types,
+            )?;
+            if in_mem_rows.is_empty() {
+                joiner.on_miss_match(false, probe_side_row, chk);
+                return Ok(());
+            }
+            let mut iter = new_iterator4_slice(std::mem::take(in_mem_rows));
+            iter.begin();
+            let mut hit = false;
+            while iter.current() != iter.end() {
+                let (matched, _) = joiner.try_to_match_inners_na(
+                    probe_side_row,
+                    &mut iter,
+                    chk,
+                    NAAJType::LeftHasNullRightNotNull,
+                )?;
+                if matched {
+                    hit = true;
+                    break;
+                }
+            }
+            *in_mem_rows = iter.into_rows();
+            in_mem_rows.clear();
+            if hit {
+                return Ok(());
+            }
+            joiner.on_miss_match(false, probe_side_row, chk);
+            return Ok(());
+        }
 
         if probe_key_null_bits.is_none() {
             // step 1: match same-key bucket FIRST so `<lhs, 0>` takes priority over `<lhs, NULL>`.
@@ -826,16 +1138,19 @@ impl ProbeWorkerV1 {
     /// Resumable (module doc). The matched rows are taken with their pointers (Go's
     /// `GetMatchedRows` drops them), so that the rest can be read again after a full chunk.
     // go: ProbeWorkerV1.joinMatchedProbeSideRow2Chunk L2 (resumable: returns Full where Go calls sendingResultAndCheckSignal; the matched rows are taken with their pointers, module doc)
-    fn join_matched_probe_side_row2_chunk(
+    fn join_matched_probe_side_row2_chunk<'a>(
         &mut self,
         probe_key: u64,
-        probe_side_row: Row<'_>,
+        probe_side_row: Row<'a>,
         chk: &mut Chunk,
+        mem_snapshot: Option<&'a List>,
+        in_mem_rows: &mut Vec<Row<'a>>,
     ) -> Result<ProbeStep, Error> {
         let ProbeWorkerV1 {
             joiner,
             build_side_rows,
             build_side_row_ptrs,
+            inner_ptrs_buf,
             row_container_for_probe,
             h_ctx,
             cursor,
@@ -844,6 +1159,86 @@ impl ProbeWorkerV1 {
         let rc = row_container_for_probe
             .as_ref()
             .expect("join2Chunk took the row container");
+
+        if let Some(list) = mem_snapshot {
+            let (mut ptrs, mut pos, mut has_match, mut has_null) =
+                match std::mem::take(&mut cursor.phase) {
+                    ProbePhase::InMatch {
+                        ptrs,
+                        pos,
+                        has_match,
+                        has_null,
+                    } => {
+                        in_mem_rows.clear();
+                        for &p in ptrs.get(pos..).unwrap_or(&[]) {
+                            in_mem_rows.push(list.get_row(p));
+                        }
+                        (ptrs, pos, has_match, has_null)
+                    }
+                    _ => {
+                        in_mem_rows.clear();
+                        let mut ptrs = std::mem::take(build_side_row_ptrs);
+                        ptrs.clear();
+                        if joiner.is_semi_join_without_condition() {
+                            if let Some(row) = rc.get_one_matched_row_in_memory(
+                                list,
+                                probe_key,
+                                probe_side_row,
+                                h_ctx,
+                            )? {
+                                in_mem_rows.push(row);
+                            }
+                        } else {
+                            rc.get_matched_rows_and_ptrs_in_memory(
+                                list,
+                                probe_key,
+                                probe_side_row,
+                                h_ctx,
+                                in_mem_rows,
+                                &mut ptrs,
+                                true,
+                                inner_ptrs_buf,
+                            )?;
+                        }
+                        if in_mem_rows.is_empty() {
+                            *build_side_row_ptrs = ptrs;
+                            joiner.on_miss_match(false, probe_side_row, chk);
+                            return Ok(ProbeStep::Done);
+                        }
+                        (ptrs, 0, false, false)
+                    }
+                };
+
+            let mut iter = new_iterator4_slice(std::mem::take(in_mem_rows));
+            let start = pos;
+            iter.begin();
+            while iter.current() != iter.end() {
+                let (matched, is_null) =
+                    joiner.try_to_match_inners(probe_side_row, &mut iter, chk)?;
+                has_match = has_match || matched;
+                has_null = has_null || is_null;
+
+                if chk.is_full() {
+                    pos = start + iter.position();
+                    *in_mem_rows = iter.into_rows();
+                    in_mem_rows.clear();
+                    cursor.phase = ProbePhase::InMatch {
+                        ptrs: std::mem::take(&mut ptrs),
+                        pos,
+                        has_match,
+                        has_null,
+                    };
+                    return Ok(ProbeStep::Full);
+                }
+            }
+            *in_mem_rows = iter.into_rows();
+            in_mem_rows.clear();
+            *build_side_row_ptrs = ptrs;
+            if !has_match {
+                joiner.on_miss_match(has_null, probe_side_row, chk);
+            }
+            return Ok(ProbeStep::Done);
+        }
 
         let (mut ptrs, mut pos, mut has_match, mut has_null, mut rows) =
             match std::mem::take(&mut cursor.phase) {
@@ -958,13 +1353,24 @@ impl ProbeWorkerV1 {
             };
         }
 
+        let mem_snapshot = self
+            .row_container_for_probe
+            .as_ref()
+            .expect("join2ChunkForOuterHashJoin took the row container")
+            .try_snapshot_in_memory()?;
+        let mut in_mem_rows: Vec<Row<'_>> = Vec::new();
+
         while self.cursor.row < probe_side_chk.num_rows() {
             let i = self.cursor.row;
             if !matches!(self.cursor.phase, ProbePhase::AfterRow) {
                 let probe_key = self.h_ctx.hash_vals[i].sum64();
                 let probe_row = probe_side_chk.get_row(i);
                 if self.join_matched_probe_side_row2_chunk_for_outer_hash_join(
-                    probe_key, probe_row, chk,
+                    probe_key,
+                    probe_row,
+                    chk,
+                    mem_snapshot.as_deref(),
+                    &mut in_mem_rows,
                 )? == ProbeStep::Full
                 {
                     return Ok(ProbeStep::Full);
@@ -983,16 +1389,19 @@ impl ProbeWorkerV1 {
     /// The join of one probe row with its matched build rows when the outer side builds:
     /// the matched build rows are marked in `outerMatchedStatus`.
     // go: ProbeWorkerV1.joinMatchedProbeSideRow2ChunkForOuterHashJoin L2 (resumable: returns Full where Go calls sendingResultAndCheckSignal, module doc)
-    fn join_matched_probe_side_row2_chunk_for_outer_hash_join(
+    fn join_matched_probe_side_row2_chunk_for_outer_hash_join<'a>(
         &mut self,
         probe_key: u64,
-        probe_side_row: Row<'_>,
+        probe_side_row: Row<'a>,
         chk: &mut Chunk,
+        mem_snapshot: Option<&'a List>,
+        in_mem_rows: &mut Vec<Row<'a>>,
     ) -> Result<ProbeStep, Error> {
         let ProbeWorkerV1 {
             joiner,
             build_side_rows,
             build_side_row_ptrs,
+            inner_ptrs_buf,
             outer_match_status,
             build_side,
             row_container_for_probe,
@@ -1007,6 +1416,72 @@ impl ProbeWorkerV1 {
             .as_ref()
             .and_then(|s| s.get())
             .expect("the build side is published before the probe");
+
+        if let Some(list) = mem_snapshot {
+            let (ptrs, pos) = match std::mem::take(&mut cursor.phase) {
+                ProbePhase::InMatch { ptrs, pos, .. } => {
+                    in_mem_rows.clear();
+                    for &p in &ptrs[pos..] {
+                        in_mem_rows.push(list.get_row(p));
+                    }
+                    (ptrs, pos)
+                }
+                _ => {
+                    in_mem_rows.clear();
+                    let mut ptrs = std::mem::take(build_side_row_ptrs);
+                    ptrs.clear();
+                    rc.get_matched_rows_and_ptrs_in_memory(
+                        list,
+                        probe_key,
+                        probe_side_row,
+                        h_ctx,
+                        in_mem_rows,
+                        &mut ptrs,
+                        true,
+                        inner_ptrs_buf,
+                    )?;
+                    if in_mem_rows.is_empty() {
+                        *build_side_row_ptrs = ptrs;
+                        return Ok(ProbeStep::Done);
+                    }
+                    (ptrs, 0)
+                }
+            };
+
+            let mut iter = new_iterator4_slice(std::mem::take(in_mem_rows));
+            let mut row_idx = pos;
+            iter.begin();
+            while iter.current() != iter.end() {
+                *outer_match_status = joiner.try_to_match_outers(
+                    &mut iter,
+                    probe_side_row,
+                    chk,
+                    std::mem::take(outer_match_status),
+                )?;
+                for (i, status) in outer_match_status.iter().enumerate() {
+                    if *status == OuterRowStatusFlag::OuterRowMatched {
+                        let p = ptrs[row_idx + i];
+                        side.outer_matched_status[p.chk_idx as usize].set(p.row_idx as isize);
+                    }
+                }
+                row_idx += outer_match_status.len();
+                if chk.is_full() {
+                    *in_mem_rows = iter.into_rows();
+                    in_mem_rows.clear();
+                    cursor.phase = ProbePhase::InMatch {
+                        ptrs,
+                        pos: row_idx,
+                        has_match: false,
+                        has_null: false,
+                    };
+                    return Ok(ProbeStep::Full);
+                }
+            }
+            *in_mem_rows = iter.into_rows();
+            in_mem_rows.clear();
+            *build_side_row_ptrs = ptrs;
+            return Ok(ProbeStep::Done);
+        }
 
         let (ptrs, pos, mut rows) = match std::mem::take(&mut cursor.phase) {
             ProbePhase::InMatch { ptrs, pos, .. } => {
@@ -1097,19 +1572,37 @@ impl ProbeWorkerV1 {
             .as_ref()
             .and_then(|s| s.get())
             .expect("the build side is published before the scan");
-        let num_chks = rc.num_chunks();
+        let mem_snapshot = rc.try_snapshot_in_memory()?;
+        let num_chks = mem_snapshot
+            .as_ref()
+            .map_or_else(|| rc.num_chunks(), |l| l.num_chunks());
         let (mut i, mut j) = unmatched_cursor.take().unwrap_or((*worker_id, 0));
         while i < num_chks {
-            let chk_i = rc.get_chunk(i)?;
-            while j < chk_i.num_rows() {
-                if !side.outer_matched_status[i].unsafe_is_set(j as isize) {
-                    // process unmatched Outer rows
-                    joiner.on_miss_match(false, chk_i.get_row(j), chk);
+            if let Some(list) = mem_snapshot.as_deref() {
+                let chk_i = list.get_chunk(i);
+                while j < chk_i.num_rows() {
+                    if !side.outer_matched_status[i].unsafe_is_set(j as isize) {
+                        // process unmatched Outer rows
+                        joiner.on_miss_match(false, chk_i.get_row(j), chk);
+                    }
+                    j += 1;
+                    if chk.is_full() {
+                        *unmatched_cursor = Some((i, j));
+                        return Ok(ProbeStep::Full);
+                    }
                 }
-                j += 1;
-                if chk.is_full() {
-                    *unmatched_cursor = Some((i, j));
-                    return Ok(ProbeStep::Full);
+            } else {
+                let chk_i = rc.get_chunk(i)?;
+                while j < chk_i.num_rows() {
+                    if !side.outer_matched_status[i].unsafe_is_set(j as isize) {
+                        // process unmatched Outer rows
+                        joiner.on_miss_match(false, chk_i.get_row(j), chk);
+                    }
+                    j += 1;
+                    if chk.is_full() {
+                        *unmatched_cursor = Some((i, j));
+                        return Ok(ProbeStep::Full);
+                    }
                 }
             }
             i += concurrency;
