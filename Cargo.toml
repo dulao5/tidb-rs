@@ -224,8 +224,10 @@ tidb-server = { path = "crates/server" }
 # `SafeTsCache` (`client-rust#136`, merged, tidb-rs#1098), HTTP/1.1 keep-alive & TLS cache
 # in `PdHttpClient` (`client-rust#137`, commits 97e826b/b466a02/c59c82a), opt-in stale reads
 # (`client-rust#138`, efeeb8c), read-only `DiagClient` + isolated `DiagHttpClient`
-# (`client-rust#139`, 6511811, CSD0), and smaller coprocessor future (`client-rust#141`, 2ee184df).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "2ee184df627cc48190401901cbc47ea07fd7d0e4", default-features = false, features = ["client-go-metrics"] }
+# (`client-rust#139`, 6511811, CSD0), smaller coprocessor future (`client-rust#141`, 2ee184df), and
+# TiKV store connections opened on an optional connection runtime (`maya/background-runtime`,
+# bd3a13a4), so the control-plane client's connection tasks stay on ControlRuntime.
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "bd3a13a41c6d674f2b6453a9329023eb33759e2a", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"
