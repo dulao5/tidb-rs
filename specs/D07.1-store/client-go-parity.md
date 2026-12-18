@@ -94,7 +94,7 @@
 | 短读超时之后的重试（`tikv_client_read_timeout` 的本意是"leader 慢就去 follower 读"）：第一次尝试用短超时；TiKV 到期返回 ServerIsBusy "deadline is exceeded" 或 gRPC DeadlineExceeded 时，不退避（`region_request.go:1941-1946`、`:1614`），给 leader 打上 `deadlineErrUsingConfTimeoutFlag`（`replica_selector.go:580-588`），之后 leader 不再是候选（`:242`），请求改发 follower 并设 `ReplicaRead = true`（`:162-165`，ReadIndex，仍线性一致） | **已实现（RR-3 / RR-5 / RR-7）**：`client-rust` 在 leader 遇到 `ServerIsBusy("deadline is exceeded")` 或 gRPC `DeadlineExceeded` 后标定 deadline 并立即在可用 follower 间随机切向 follower（`client-rust#40`，对齐 Go `ReplicaSelectMixedStrategy`；`replica_read = true`、`max_execution_duration_ms` 恢复默认超时）；`tidb-rs` 在 KV `Snapshot`、`CopIterator`（含 `ignore_tikv_client_read_timeout`）与 PoC 读路径全程下传 `tikv_client_read_timeout`（且用户请求不误触发本地 `tokio::time::timeout` 截断故障切换） | 已消除 | 对齐 Go（`slow_leader` 3-TiKV 实测约 100 ms 随机切至 follower 完成 ReadIndex 读） | 已完成（client-rust #37/#39/#40、RR-7） |
 | leader 不可用：`isLeaderCandidate` 在 leader 的 store 不可达、遇到 NotLeader / 超时、或已尝试 10 次 / 50 s 时跳过它（`G/replica_selector.go:233-248`、`region_request.go:709-713`），再按评分选副本；可经 follower 转发（`G/replica_selector.go:129-138`、`:436-461`） | 先试缓存的 leader，再按顺序试每个 voter（不含 learner、witness）（`R/request/plan.rs:558-680`）。Unavailable 等错误失效 store 并丢弃连接；DeadlineExceeded 换下一个 peer（`:331-368`、`:536-549`） | 没有存活记忆，没有转发 | 性能：PD 报告新 leader 之前，每个新请求都重复一次对宕机 leader 的超时 | P1 |
 | 按负载选副本：`busyThreshold`、store 估计等待时间（`G/replica_selector.go:142-156`、`:339`） | 无。两次 `ServerIsBusy(0)` 后的一次性 probe 只能发现 leader 变化（`R/request/plan.rs:295-303`） | 无 | 性能：热点下 | P2 |
-| stale read：第二次尝试回退到 leader（`G/replica_selector.go:170-179`） | 无 stale read | 无 | 只在 D07 需要 `AS OF TIMESTAMP` 时相关 | P2 |
+| stale read：第二次尝试回退到 leader（`G/replica_selector.go:170-179`） | **已实现（client-rust#138，stale read spec 的 SR0；tidb-rs 在 SR2 接入）**：`TransactionOptions::stale_read` 让快照的 Get / BatchGet 按 client-go 的 stale 模式选副本（扫描照 client-go 不用 stale read）；coprocessor 用 `CopSender::send_with_stale_read` 与 `CopStaleRead`（`EnableStaleWithMixedReplicaRead` / `DisableStaleReadMeetLock`）；`DataIsNotReady` 立即改读 leader，遇锁后改读 leader | 指标 `stale_read_req_counter` / `stale_read_bytes` 的位置标签一律记为 `local`（client-rust 不解析 `AccessLocation`，见 [stale read spec](../D05.4-sessiontxn/staleread-spec.md) §6） | 正确性无差异 | 已完成（client-rust #138、tidb-rs SR2） |
 | 发送失败：存活检查后 `invalidateReplicaStore`，BoTiKVRPC 100 ms–2 s 等抖动退避（`region_request.go:1599-1685`）；所有 peer 都失败后重新加载 region（`:1694-1719`） | 一轮全部失败后失效 region（`R/request/plan.rs:621-643`、`:912-922`），用同一条 2 ms 起步的预算（`:924-943`） | RPC 退避太短，见 P0-1 | 可用性 | **P0（P0-1）** |
 
 ### 3.1 replica read 设计
@@ -244,7 +244,7 @@ tidb-rs 侧：
 #### 3.1.4 不做的事与开放问题
 
 **不做：**
-- stale read（`AS OF TIMESTAMP`、`tidb_read_staleness`、DataIsNotReady 的处理），见 §3 stale read 一行和 N11。
+- ~~stale read（`AS OF TIMESTAMP`、`tidb_read_staleness`、DataIsNotReady 的处理）~~：已由 client-rust#138 实现并在 stale read spec 的 SR2 接入，见 §3 stale read 一行。
 - learner 读和 TiFlash（MPP / batch cop）。
 - 按负载选副本（`busyThreshold`，§3 P2）。
 - 经 follower 转发（forwarding）。

@@ -652,6 +652,12 @@ pub struct Router {
     /// Prepared statement ids whose PoC lowering reads table data at a read timestamp
     /// ([`reads_at_read_ts`]): refused on the PoC under a stale-read state
     /// ([`Router::stale_read_state`]).
+    ///
+    /// Filled only on the PoC-prepare branch; the PoC's own `build_poc_read_options` backstop
+    /// catches a path that misses it, but that backstop sees only the PoC session's variables.
+    /// A stale-read state that exists only in the new session (restored by
+    /// `SET SESSION_STATES`) is refused by the router-side check alone (`stale_read_state`
+    /// reads the new session), so that check must stay in front of every PoC table read.
     poc_ts_reads: HashSet<u32>,
     /// Metric statement type recorded at `PREPARE` so `COM_STMT_EXECUTE` reports the actual
     /// statement kind (`Select`, `Begin`, `Commit`, `Rollback`, etc.) instead of `Select`.

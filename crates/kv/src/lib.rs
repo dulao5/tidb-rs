@@ -11,6 +11,7 @@
 pub mod checker;
 pub mod context;
 pub mod copr;
+pub mod diag;
 pub mod error;
 pub mod hack;
 pub mod iter;

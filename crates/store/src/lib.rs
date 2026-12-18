@@ -7,6 +7,7 @@
 //! reached through the [`driver::tikv`] and [`copr::tikv`] boundaries.
 
 pub mod copr;
+pub mod diag;
 pub mod distsql;
 pub mod driver;
 #[cfg(feature = "etcd")]
