@@ -3622,6 +3622,49 @@ fn session_get_dist_sql_ctx_caches_and_resets_on_retry() {
     assert_ne!(dctx3.task_id, old_task_id);
 }
 
+/// The session's stale-read context (D05.4 stale read SR1): `CalculateAsOfTsExpr` evaluates
+/// the `AS OF` expression with the planner over the session's expression context, in the
+/// session's time zone, at millisecond precision; NULL is 8135; `GetExprCtx` reads the
+/// statement time (`timestamp` variable here).
+#[test]
+fn session_stale_read_ctx_evaluates_as_of() {
+    use tidb_sessiontxn::sctx::StaleReadCtx as _;
+    use tidb_sessiontxn::staleread::calculate_as_of_ts_expr;
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.vars_mut().set_system_var("time_zone", "+00:00").unwrap();
+    let expr_of = |sql: &str| {
+        let ast::Stmt::Select(mut sel) = parse(sql) else {
+            unreachable!()
+        };
+        sel.fields.fields.remove(0).expr.unwrap()
+    };
+    let e = expr_of("SELECT date_add('2021-04-27 12:00:00', interval 123456 microsecond)");
+    let ts = calculate_as_of_ts_expr(&mut s.core.sctx, &e).unwrap();
+    // oracle.GoTimeToTS(2021-04-27 12:00:00.123 UTC)
+    assert_eq!(ts, 1_619_524_800_123u64 << 18);
+
+    s.vars_mut().set_system_var("time_zone", "+08:00").unwrap();
+    let ts = calculate_as_of_ts_expr(&mut s.core.sctx, &e).unwrap();
+    assert_eq!(ts, (1_619_524_800_123u64 - 8 * 3_600_000) << 18);
+
+    let err = calculate_as_of_ts_expr(&mut s.core.sctx, &expr_of("SELECT NULL")).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "[planner:8135]invalid as of timestamp: as of timestamp cannot be NULL"
+    );
+
+    s.vars_mut().stmt_ctx_mut().reset();
+    s.vars_mut()
+        .set_system_var("timestamp", "7654321.875")
+        .unwrap();
+    let now = tidb_expression::builtin_time_clock::get_stmt_timestamp_tz(
+        &*s.core.sctx.get_expr_ctx().get_eval_ctx(),
+    )
+    .unwrap();
+    assert_eq!((now.unix(), now.nanosecond()), (7_654_321, 875_000_000));
+}
+
 /// Go `TestSessionEvalContextCurrentTime`: the stale read TSO (evaluated once), else the
 /// `timestamp` variable, else the current time.
 #[test]

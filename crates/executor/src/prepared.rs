@@ -13,9 +13,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::dbterror::exeerrors::ErrPrepareMulti;
-use tidb_base::dbterror::plannererrors::ErrStmtNotFound;
+use tidb_base::dbterror::plannererrors::{ErrInternal, ErrStmtNotFound};
 use tidb_chunk::chunk::Chunk;
 use tidb_parser::{format_parse_error_bytes, parse_bytes};
 use tidb_planner::core::plan_cache_utils::{
@@ -124,8 +123,11 @@ impl PrepareExec {
         }
         let domain_is = sctx.get_domain_info_schema();
         let Some(is) = sctx.get_txn_info_schema() else {
-            // sessiontxn.GetTxnManager(e.Ctx()).GetTxnInfoSchema() is set by PrepareStmt.
-            return Err(blocked("D05.4", "the transaction's InfoSchema"));
+            // sessiontxn.GetTxnManager(e.Ctx()).GetTxnInfoSchema() is set by PrepareStmt and
+            // never nil in Go: an internal error (D05.4 stale read spec §1.3).
+            return Err(
+                ErrInternal.gen_with_stack("the session has no transaction InfoSchema", vec![])
+            );
         };
         // The statement's planning context, built like planner.Optimize's (GetPlanCtx).
         let mut plan_ctx = sctx.get_plan_ctx();
