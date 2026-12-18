@@ -913,6 +913,23 @@ fn prototype_charset(cs: &str) -> bool {
     )
 }
 
+/// Whether the prototype can execute statements with `value` as the session value of `name`
+/// (a variable it reads): the same limits as its own `SET` (`check_set`): no
+/// `PAD_CHAR_TO_FULL_LENGTH` in `sql_mode`, and only the charsets it converts results to
+/// ([`prototype_charset`]) as the client, connection and results charset.
+// glue: the PoC's limits on a session value written back from the new stack (specs/D12.12-set §3.3)
+fn honours_session_value(name: &str, value: &str) -> bool {
+    match name {
+        "sql_mode" => !value
+            .to_ascii_uppercase()
+            .contains("PAD_CHAR_TO_FULL_LENGTH"),
+        "character_set_client" | "character_set_connection" | "character_set_results" => {
+            value.is_empty() || prototype_charset(value)
+        }
+        _ => true,
+    }
+}
+
 /// Session variables the prototype accepts in a session `SET` and keeps in its session
 /// variables (so `@@name` reads them back) without anything else to do: they are provably
 /// result-neutral for anything this node executes on the PoC path, and the router syncs them
@@ -958,6 +975,9 @@ const IGNORED_SYSVARS: &[&str] = &[
     "tidb_opt_advanced_join_hint",
     "tidb_opt_derive_topn",
     "tidb_opt_force_inline_cte",
+    // A plan choice of the new stack's planner (partial-order TopN over an index prefix,
+    // rank top-n); the TopN's result is the same, and the prototype plans no TopN this way.
+    "tidb_opt_partial_ordered_index_for_topn",
     "tidb_window_concurrency",
     "windowing_use_high_precision",
     "tidb_skip_isolation_level_check",
@@ -3810,6 +3830,39 @@ impl router::PocEngine for PocState {
         if collation_database.is_some() {
             self.collation_database = collation_database;
         }
+    }
+
+    // glue: the PoC side of the new-stack SET back-sync (specs/D12.12-set §3.3)
+    fn set_session_values_from_new(&mut self, changed: &[(String, String)]) -> Vec<String> {
+        let Ok(vars) = self.default_vars_mut() else {
+            return changed.iter().map(|(n, _)| n.clone()).collect();
+        };
+        let mut unfit = Vec::new();
+        let mut written = Vec::with_capacity(changed.len());
+        for (name, value) in changed {
+            // Go's `SetSystemVarWithoutValidation`: the value is the new session's, already
+            // validated there.
+            if vars.set_system_var_without_validation(name, value).is_err() {
+                unfit.push(name.clone());
+                continue;
+            }
+            if !honours_session_value(name, value) {
+                unfit.push(name.clone());
+            }
+            written.push((name.clone(), value.clone()));
+        }
+        for (name, value) in changed {
+            match name.as_str() {
+                "character_set_client" => self.charset = value.clone(),
+                "collation_connection" => self.collation = value.clone(),
+                "character_set_results" => {
+                    self.results_charset = (!value.is_empty()).then(|| value.clone());
+                }
+                _ => {}
+            }
+        }
+        record_session_values(&mut self.session_values, written, false);
+        unfit
     }
 
     fn begin_command(&mut self) {

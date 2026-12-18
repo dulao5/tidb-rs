@@ -447,6 +447,13 @@ pub trait PocEngine: Send {
     /// Syncs the current database and `collation_database` into the PoC after `USE` ran on the
     /// new stack.
     fn set_db_from_new(&mut self, _db: Option<String>, _collation_database: Option<String>) {}
+    /// Writes the session variables a `SET` changed on the new stack into the PoC
+    /// (`specs/D12.12-set` §3.3: the new session is the source of truth, the PoC only receives
+    /// the values). Returns the variables the PoC cannot honour (the write failed, or the value
+    /// is beyond the PoC); the router keeps later statements off the PoC while any is set.
+    fn set_session_values_from_new(&mut self, _changed: &[(String, String)]) -> Vec<String> {
+        Vec::new()
+    }
     /// Tells the PoC whether an explicit or active `autocommit = 0` transaction is currently open
     /// on the new stack so PoC-delegated `SET` / `SHOW WARNINGS` statements enforce MySQL `1568`
     /// (`ER_CANT_CHANGE_TX_CHARACTERISTICS`) and preserve `OneShotState` while in-txn.
@@ -601,6 +608,9 @@ pub struct Router {
     last: LastStmtInfo,
     /// Synced variables the new session rejected (step 0).
     diverged: BTreeSet<String>,
+    /// Session variables a new-stack `SET` gave values the PoC cannot honour
+    /// (`specs/D12.12-set` §3.3): while any is set, statements do not run on the PoC.
+    poc_unfit: BTreeSet<String>,
     /// `SET x = DEFAULT` (or `SET CHARACTER SET`) issued while globals were not loaded yet,
     /// deferred until `ensure_globals()` loads `mysql.global_variables`.
     pending_defaults: BTreeMap<String, &'static str>,
@@ -813,6 +823,7 @@ impl Router {
             poc_dirty: false,
             last: LastStmtInfo::default(),
             diverged: BTreeSet::new(),
+            poc_unfit: BTreeSet::new(),
             pending_defaults: BTreeMap::new(),
             globals_loaded: false,
             globals_failed: false,
@@ -1234,6 +1245,111 @@ impl Router {
         let (val, ok) = vars.get_system_var(tidb_sessionctx::variable::names::CollationDatabase);
         let collation_db = ok.then_some(val).filter(|s| !s.is_empty());
         poc.set_db_from_new(db, collation_db);
+    }
+
+    /// Whether `op` runs a `SET` statement on the new stack: a `SET` query, or a text `EXECUTE`
+    /// / `COM_STMT_EXECUTE` of a prepared `SET` (`specs/D12.12-set` §3.3).
+    // glue: router back-sync of system-variable SET (the PoC side of the new-stack SET)
+    fn op_runs_set(&self, op: &NewOp<'_>) -> bool {
+        let vars = self.new.session().vars();
+        let prepared_is_set =
+            |ps: Arc<parking_lot::Mutex<tidb_planner::core::plan_cache_utils::PlanCacheStmt>>| {
+                matches!(ps.lock().prepared_ast.stmt.as_ref(), ast::Stmt::Set(_))
+            };
+        let stmt_runs_set = |stmt: &ast::Stmt| match stmt {
+            ast::Stmt::Set(_) => true,
+            ast::Stmt::Execute(exec) => {
+                tidb_planner::core::plan_cache_utils::get_prepared_stmt(exec, vars)
+                    .is_ok_and(prepared_is_set)
+            }
+            _ => false,
+        };
+        match op {
+            NewOp::Query(stmt, ..) => stmt_runs_set(stmt),
+            NewOp::QueryStreaming(q, ..) => stmt_runs_set(&q.node),
+            NewOp::Execute(id, ..) | NewOp::ExecuteStreaming(id, ..) => vars
+                .get_prepared_stmt_by_id(*id)
+                .ok()
+                .and_then(|ps| {
+                    ps.downcast::<parking_lot::Mutex<
+                        tidb_planner::core::plan_cache_utils::PlanCacheStmt,
+                    >>()
+                    .ok()
+                })
+                .is_some_and(prepared_is_set),
+        }
+    }
+
+    /// The new session's stored values (`SessionVars.systems`, which every `SetSystemVar`
+    /// writes, hooks included) of every session variable the PoC reads (`SYNCED_SYSVARS` and
+    /// the noop variables, which include the PoC's charset / collation / results charset): the
+    /// snapshot a new-stack `SET` is compared against (`specs/D12.12-set` §3.3). Stored values,
+    /// not getters: a getter such as `timestamp`'s reads the clock.
+    // glue: router back-sync of system-variable SET (the PoC side of the new-stack SET)
+    fn poc_visible_values(&self) -> BTreeMap<&'static str, String> {
+        let vars = self.new.session().vars();
+        sync::poc_visible_sysvars()
+            .iter()
+            .filter_map(|&name| match vars.get_system_var(name) {
+                (v, true) => Some((name, v)),
+                (_, false) => None,
+            })
+            .collect()
+    }
+
+    /// After a `SET` ran on the new stack (successfully or not: Go keeps the assignments before
+    /// a failing one), writes every PoC-visible variable whose value changed into the PoC, and
+    /// records the ones the PoC cannot honour (`specs/D12.12-set` §3.3).
+    // glue: router back-sync of system-variable SET (the PoC side of the new-stack SET)
+    fn sync_set_back(
+        &mut self,
+        poc: &mut dyn PocEngine,
+        before: Option<BTreeMap<&'static str, String>>,
+    ) {
+        let Some(before) = before else {
+            return;
+        };
+        let changed: Vec<(String, String)> = self
+            .poc_visible_values()
+            .into_iter()
+            .filter(|(name, v)| before.get(name) != Some(v))
+            .map(|(name, v)| (name.to_owned(), v))
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        let unfit = poc.set_session_values_from_new(&changed);
+        for (name, _) in &changed {
+            self.poc_unfit.remove(name);
+        }
+        self.poc_unfit.extend(unfit);
+    }
+
+    /// The error of a statement that would run on the PoC while the new session holds a value
+    /// the PoC cannot honour (`specs/D12.12-set` §3.3): never run it there silently.
+    // glue: router guard of PoC execution after a new-stack SET
+    fn poc_unfit_error(&self) -> Option<SqlError> {
+        let name = self.poc_unfit.first()?;
+        Some(sql_error(&tidb_base::blocked::blocked(
+            "D12.12",
+            &format!(
+                "this statement on the PoC while the session variable '{name}' has a value the PoC cannot honour"
+            ),
+        )))
+    }
+
+    /// Runs a prepared statement on the PoC, unless the guard refuses it ([`Self::poc_unfit_error`]).
+    // glue: router guard of PoC execution after a new-stack SET
+    async fn run_poc_exec(
+        &mut self,
+        poc: &mut dyn PocEngine,
+        params: ExecParams<'_>,
+        stmt_id: u32,
+    ) -> Result<Response, SqlError> {
+        if let Some(e) = self.poc_unfit_error() {
+            return Err(e);
+        }
+        params.run_poc(poc, stmt_id).await
     }
 
     /// The new stack finished a statement: record its state and copy it to the PoC side.
@@ -1794,6 +1910,16 @@ impl Router {
             sc.clear_use_chunk_alloc();
             return Ok(Response::ResultSet(rs));
         }
+        // A new-stack `SET` left a value the PoC cannot honour (`specs/D12.12-set` §3.3): the
+        // statement must not run on the PoC with a stale setting. `SET` itself (the way back to
+        // a usable session) and `SHOW WARNINGS` / `SHOW ERRORS` still run.
+        if !matches!(
+            lowered.stmt,
+            Statement::Set(_) | Statement::ShowWarnings { .. }
+        ) && let Some(e) = self.poc_unfit_error()
+        {
+            return self.fail(poc, e);
+        }
         let was_in_new_txn = self.new.session().vars().in_txn();
         poc.set_prev_stmt(&self.last);
         poc.set_new_in_txn(was_in_new_txn);
@@ -1941,6 +2067,9 @@ impl Router {
         // every statement is pure overhead; `abort_unopened_attempt` cleans up if blocked outside
         // a transaction, while `in_new_txn` keeps the active transaction intact.
         let cp = (fallback && !in_new_txn).then(|| self.new.session().checkpoint());
+        // A `SET` on the new stack: snapshot the PoC-visible session variables so every value
+        // it changes is written back to the PoC afterwards (`specs/D12.12-set` §3.3).
+        let mut set_before = self.op_runs_set(&op).then(|| self.poc_visible_values());
         // Always snapshot `UserVars` when no full `StmtCheckpoint` is taken (`in_new_txn` or
         // `!fallback` strict mode) so a `Blocked` exit never leaks partial `@var` types/values.
         let user_vars_cp = cp
@@ -2009,6 +2138,7 @@ impl Router {
                 if is_use_op {
                     self.sync_new_db_to_poc(poc);
                 }
+                self.sync_set_back(poc, set_before.take());
                 self.finish_new(poc);
                 self.note(Engine::New.label(), "ok");
                 Ok(Ok(NewExecOutcome::Buffered(resp)))
@@ -2023,6 +2153,7 @@ impl Router {
                 if is_use_op {
                     self.sync_new_db_to_poc(poc);
                 }
+                self.sync_set_back(poc, set_before.take());
                 self.finish_new(poc);
                 drop(guards);
                 self.note(Engine::New.label(), "ok");
@@ -2043,6 +2174,7 @@ impl Router {
                     vars.stmt_ctx().append_error(e.clone());
                     self.new.sync_ts_guards();
                     self.note(NOWHERE, block);
+                    self.sync_set_back(poc, set_before.take());
                     self.finish_new(poc);
                     Ok(Err(e))
                 }
@@ -2065,6 +2197,7 @@ impl Router {
                     if needs_fallback_after_open_append {
                         self.new.session().vars().stmt_ctx().append_error(e.clone());
                     }
+                    self.sync_set_back(poc, set_before.take());
                     self.finish_new(poc);
                     Ok(Err(e))
                 }
@@ -2098,6 +2231,7 @@ impl Router {
                     // Kill, timeout, OOM, and runaway errors (1317/3024/8175/8176/8253) always take
                     // this branch and never fall back to the PoC.
                     drop(cp);
+                    self.sync_set_back(poc, set_before.take());
                     self.finish_new(poc);
                     self.note(Engine::New.label(), "error");
                     Ok(Err(e))
@@ -2677,7 +2811,7 @@ impl Router {
             None => {
                 self.cursor = false;
                 poc.set_prev_stmt(&self.last);
-                exec_params.run_poc(poc, stmt_id).await
+                self.run_poc_exec(poc, exec_params, stmt_id).await
             }
             Some(Owner::Poc(reason)) => {
                 self.cursor = false;
@@ -2726,8 +2860,7 @@ impl Router {
                         self.note(Engine::Poc.label(), reason.label());
                         poc.set_prev_stmt(&self.last);
                         let unported_fn = self.unported_fn_stmts.get(&stmt_id).cloned();
-                        exec_params
-                            .run_poc(poc, stmt_id)
+                        self.run_poc_exec(poc, exec_params, stmt_id)
                             .await
                             .map_err(|e| Self::attribute_unported_fn_err(e, unported_fn.as_ref()))
                     }
@@ -2763,7 +2896,7 @@ impl Router {
                     }
                     self.note(Engine::Poc.label(), Reason::Session(c).label());
                     poc.set_prev_stmt(&self.last);
-                    exec_params.run_poc(poc, stmt_id).await
+                    self.run_poc_exec(poc, exec_params, stmt_id).await
                 } else if let Err(reason) = schema_res {
                     if external_shadow || in_new_txn {
                         self.note(NOWHERE, reason.label());
@@ -2782,7 +2915,7 @@ impl Router {
                     }
                     self.note(Engine::Poc.label(), reason.label());
                     poc.set_prev_stmt(&self.last);
-                    exec_params.run_poc(poc, stmt_id).await
+                    self.run_poc_exec(poc, exec_params, stmt_id).await
                 } else {
                     // The statement is started (metrics) only once it is known which engine
                     // answers: the PoC's EXECUTE path starts it itself.
@@ -2886,7 +3019,7 @@ impl Router {
                         Err(_) => {
                             poc.set_prev_stmt(&self.last);
                             match fallback_exec {
-                                Some(fb) => match fb.run_poc(poc, stmt_id).await {
+                                Some(fb) => match self.run_poc_exec(poc, fb, stmt_id).await {
                                     Ok(resp) => check_columns(&columns, &resp).map(|()| resp),
                                     Err(e) => Err(e),
                                 },
