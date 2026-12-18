@@ -18,7 +18,7 @@ use tidb_base::{Error, errno, errors, mysql, terror};
 use tidb_log::sink::{LogSink, MemorySink};
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_parser::auth::UserIdentity;
-use tidb_privilege::auth_crypto::{hash_crypt, sha256_hash};
+use tidb_privilege::auth_crypto::{hash_crypt, new_sha256_hash, sha256_hash};
 use tidb_privilege::{Handle, MySQLPrivilege, UserPrivileges, UserRecord};
 use tidb_server::driver::{IDriver, QueryCtx, QueryStmt, ResultSet};
 use tidb_server::server::Server;
@@ -338,10 +338,11 @@ async fn handshake_eof_auth_failure_and_lifecycle_logs_match_go() {
     snap.push_user(UserRecord::new("%", "locked", SelectPriv).with_account_locked(true));
     snap.push_user(UserRecord::new("%", "expired", SelectPriv).with_password_expired(true));
     let sha2_hash = String::from_utf8(hash_crypt(
-        "secret123",
+        b"secret123",
         b"01234567890123456789",
         5000,
         sha256_hash,
+        new_sha256_hash,
     ))
     .unwrap();
     snap.push_user(

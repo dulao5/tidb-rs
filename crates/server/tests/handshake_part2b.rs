@@ -22,7 +22,9 @@ use tidb_base::tls::{SanType, TlsConnectionState, parse_and_check_san};
 use tidb_base::{Error, errno, errors, mysql};
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_parser::auth::UserIdentity;
-use tidb_privilege::auth_crypto::{hash_crypt, sha256_hash, sm3_hash};
+use tidb_privilege::auth_crypto::{
+    hash_crypt, new_sha256_hash, new_sm3_hash, sha256_hash, sm3_hash,
+};
 use tidb_privilege::{
     DynamicPrivRecord, GlobalPrivRecord, GlobalPrivValue, Handle as PrivHandle, JwksImpl,
     MySQLPrivilege, PrivilegeManager as _, SslType, UserPrivileges, UserRecord,
@@ -73,8 +75,12 @@ fn scramble_native_password(salt: &[u8], pwd: &str) -> [u8; 20] {
 fn new_hash_password(pwd: &str, plugin: &str) -> String {
     let salt = b"01234567890123456789";
     let bytes = match plugin {
-        mysql::AuthCachingSha2Password => hash_crypt(pwd, salt, 5000, sha256_hash),
-        mysql::AuthTiDBSM3Password => hash_crypt(pwd, salt, 5000, sm3_hash),
+        mysql::AuthCachingSha2Password => {
+            hash_crypt(pwd.as_bytes(), salt, 5000, sha256_hash, new_sha256_hash)
+        }
+        mysql::AuthTiDBSM3Password => {
+            hash_crypt(pwd.as_bytes(), salt, 5000, sm3_hash, new_sm3_hash)
+        }
         _ => panic!("unsupported test plugin {plugin}"),
     };
     String::from_utf8(bytes).unwrap()

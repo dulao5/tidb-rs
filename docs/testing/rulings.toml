@@ -1531,3 +1531,18 @@ evidence = "In Go TiDB v8.5.8, clientConn.handleChangeUser (pkg/server/conn.go:2
 rationale = "Security fix ported from upstream release-8.5 after v8.5.8 (authentication bypass). Visible change: COM_CHANGE_USER without a plugin name may now get an AuthSwitchRequest, and to a caching_sha2_password / tidb_sm3_password account it runs the AuthMoreData full-authentication round trip, as in fixed Go."
 approver = "pending-owner"
 reopen = "Baseline upgraded to a Go TiDB 8.5 release containing f688aad6db (difference disappears, delete this ruling), or the owner decides not to port the fix."
+
+# ---- caching_sha2_password / tidb_sm3_password digest DP hashed incrementally (go-fix, resource) ----
+
+[[ruling]]
+id = "R100"
+name = "hash-crypt-linear-password-allocation"
+class = "divergence"
+plane = "behaviour"
+layer = "none"
+test = "crates/privilege/tests/hash_crypt_allocations.rs::hash_crypt_allocations_are_linear_in_password_length"
+source = "Constitution Article 1 item 2 (security exception: upstream fix after v8.5.8, master only); upstream PR `73240` (master commit 54f06aa594); docs/compatibility.md go-fix table; specs/D03.1-server/spec.md §6 item 18"
+evidence = "In Go TiDB v8.5.8, hashCrypt (pkg/parser/auth/caching_sha2.go:108-114) builds digest DP by appending the password to a buffer len(password) times, allocating len(password)^2 bytes, and sm3.Write (pkg/parser/auth/tidb_sm3.go:171-179) copies everything buffered on every call. caching_sha2_password and tidb_sm3_password full authentication runs it on the cleartext password the client sends, before the password is known to be right: an unauthenticated client sending a ~200 KB password makes the server allocate ~40 GB. tidb-rs follows the upstream fix: digest DP is computed with a streaming hasher (SHA-256 or SM3) fed the password len(password) times, and SM3 Write buffers only the trailing partial block. Digests are unchanged (the upstream fixture vectors pass, including NUL / invalid UTF-8 passwords and lengths 0-256 and 257-512). Before the fix the allocation test measured 567,906 bytes for a 512-byte password (budget 103,778); after it, 18,450 bytes, and 69,138 bytes for 2048 bytes."
+rationale = "Security fix ported from upstream master after v8.5.8 (pre-authentication memory exhaustion). No result changes; only memory use of password verification changes (resource behaviour), hence owner approval."
+approver = "pending-owner"
+reopen = "Baseline upgraded to a Go TiDB version containing 54f06aa594 (difference disappears, delete this ruling), or the owner decides not to port the fix."

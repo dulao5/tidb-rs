@@ -133,10 +133,11 @@ mod tests {
     fn test_hash_sha2(pwd: &str) -> String {
         let salt = b"01234567890123456789";
         let bytes = tidb_privilege::auth_crypto::hash_crypt(
-            pwd,
+            pwd.as_bytes(),
             salt,
             5000,
             tidb_privilege::auth_crypto::sha256_hash,
+            tidb_privilege::auth_crypto::new_sha256_hash,
         );
         String::from_utf8(bytes).expect("hash_crypt output is ASCII")
     }

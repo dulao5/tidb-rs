@@ -25,7 +25,7 @@ use tidb_expression::param::BinaryParam;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
-use tidb_privilege::auth_crypto::{hash_crypt, sha256_hash};
+use tidb_privilege::auth_crypto::{hash_crypt, new_sha256_hash, sha256_hash};
 use tidb_privilege::{Handle, MySQLPrivilege, UserPrivileges, UserRecord};
 use tidb_server::column::Info;
 use tidb_server::cursor::{CursorResultSet, CursorRowContainer};
@@ -76,7 +76,14 @@ fn native_scramble(password: &str, salt: &[u8]) -> [u8; 20] {
 
 fn sha2_hash(password: &str) -> String {
     let salt = b"01234567890123456789";
-    String::from_utf8(hash_crypt(password, salt, 5000, sha256_hash)).unwrap()
+    String::from_utf8(hash_crypt(
+        password.as_bytes(),
+        salt,
+        5000,
+        sha256_hash,
+        new_sha256_hash,
+    ))
+    .unwrap()
 }
 
 // ---------------------------------------------------------------------------

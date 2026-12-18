@@ -144,126 +144,273 @@ fn sm3_p1(x: u32) -> u32 {
     x ^ x.rotate_left(15) ^ x.rotate_left(23)
 }
 
+/// SM3 initial value `IV` (GB/T 32905 §4.1).
+const SM3_IV: [u32; 8] = [
+    0x7380_166f,
+    0x4914_b2b9,
+    0x1724_42d7,
+    0xda8a_0600,
+    0xa96f_30bc,
+    0x1631_38aa,
+    0xe38d_ee4d,
+    0xb0fb_0e4e,
+];
+
+/// Streaming GB/T 32905 SM3 hash state (Go `pkg/parser/auth/tidb_sm3.go` `sm3`).
+#[derive(Clone, Debug)]
+pub struct Sm3 {
+    /// Partial evaluation of V.
+    digest: [u32; 8],
+    /// Length of the message written so far, in bits.
+    length: u64,
+    unhandle_msg: Vec<u8>,
+    block_size: usize,
+    size: usize,
+}
+
+impl Sm3 {
+    // go: sm3.pad L1
+    fn pad(&self) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(self.unhandle_msg.len() + 72);
+        msg.extend_from_slice(&self.unhandle_msg);
+        // Append '1'.
+        msg.push(0x80);
+        // Append until the resulting message length (in bits) is congruent to 448 (mod 512).
+        let block_size = 64;
+        while msg.len() % block_size != 56 {
+            msg.push(0x00);
+        }
+        // Append message length.
+        msg.extend_from_slice(&self.length.to_be_bytes());
+        msg
+    }
+
+    /// Compresses every whole 64-byte block of `msg` into a copy of the current digest and
+    /// returns it; a trailing partial block is ignored.
+    // go: sm3.update L1
+    fn update(&self, msg: &[u8]) -> [u32; 8] {
+        let mut digest = self.digest;
+        let mut w = [0u32; 68];
+        let mut w1 = [0u32; 64];
+
+        for block in msg.as_chunks::<64>().0 {
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    block[4 * i],
+                    block[4 * i + 1],
+                    block[4 * i + 2],
+                    block[4 * i + 3],
+                ]);
+            }
+            for i in 16..68 {
+                w[i] = sm3_p1(w[i - 16] ^ w[i - 9] ^ w[i - 3].rotate_left(15))
+                    ^ w[i - 13].rotate_left(7)
+                    ^ w[i - 6];
+            }
+            for i in 0..64 {
+                w1[i] = w[i] ^ w[i + 4];
+            }
+
+            let [
+                mut a1,
+                mut b1,
+                mut c1,
+                mut d1,
+                mut e1,
+                mut f1,
+                mut g1,
+                mut h1,
+            ] = digest;
+
+            for i in 0..16u32 {
+                let a_rot12 = a1.rotate_left(12);
+                let ss1 = a_rot12
+                    .wrapping_add(e1)
+                    .wrapping_add(0x79cc_4519u32.rotate_left(i))
+                    .rotate_left(7);
+                let ss2 = ss1 ^ a_rot12;
+                let tt1 = sm3_ff0(a1, b1, c1)
+                    .wrapping_add(d1)
+                    .wrapping_add(ss2)
+                    .wrapping_add(w1[i as usize]);
+                let tt2 = sm3_gg0(e1, f1, g1)
+                    .wrapping_add(h1)
+                    .wrapping_add(ss1)
+                    .wrapping_add(w[i as usize]);
+                d1 = c1;
+                c1 = b1.rotate_left(9);
+                b1 = a1;
+                a1 = tt1;
+                h1 = g1;
+                g1 = f1.rotate_left(19);
+                f1 = e1;
+                e1 = sm3_p0(tt2);
+            }
+
+            for i in 16..64u32 {
+                let a_rot12 = a1.rotate_left(12);
+                let ss1 = a_rot12
+                    .wrapping_add(e1)
+                    .wrapping_add(0x7a87_9d8au32.rotate_left(i % 32))
+                    .rotate_left(7);
+                let ss2 = ss1 ^ a_rot12;
+                let tt1 = sm3_ff1(a1, b1, c1)
+                    .wrapping_add(d1)
+                    .wrapping_add(ss2)
+                    .wrapping_add(w1[i as usize]);
+                let tt2 = sm3_gg1(e1, f1, g1)
+                    .wrapping_add(h1)
+                    .wrapping_add(ss1)
+                    .wrapping_add(w[i as usize]);
+                d1 = c1;
+                c1 = b1.rotate_left(9);
+                b1 = a1;
+                a1 = tt1;
+                h1 = g1;
+                g1 = f1.rotate_left(19);
+                f1 = e1;
+                e1 = sm3_p0(tt2);
+            }
+
+            digest[0] ^= a1;
+            digest[1] ^= b1;
+            digest[2] ^= c1;
+            digest[3] ^= d1;
+            digest[4] ^= e1;
+            digest[5] ^= f1;
+            digest[6] ^= g1;
+            digest[7] ^= h1;
+        }
+
+        digest
+    }
+
+    /// Returns the hash's underlying block size (64).
+    // go: sm3.BlockSize L1
+    pub fn block_size(&self) -> usize {
+        self.block_size
+    }
+
+    /// Returns the number of bytes `sum` returns (32).
+    // go: sm3.Size L1
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Clears the internal state.
+    // go: sm3.Reset L1
+    pub fn reset(&mut self) {
+        self.digest = SM3_IV;
+        self.length = 0;
+        self.unhandle_msg = Vec::new();
+        self.block_size = 64;
+        self.size = 32;
+    }
+
+    /// Adds more data to the running hash. Completes a buffered block first, then processes
+    /// whole blocks directly from `p` and buffers only the tail, so repeated writes cost time
+    /// and memory linear in their own length (not in everything written so far).
+    // go: sm3.Write L1
+    // go-fix: master commit 54f06aa594 (upstream PR `73240`, R100)
+    pub fn write(&mut self, p: &[u8]) -> usize {
+        let to_write = p.len();
+        self.length = self.length.wrapping_add((p.len() as u64).wrapping_mul(8));
+        let mut p = p;
+        if !self.unhandle_msg.is_empty() {
+            let n = (self.block_size() - self.unhandle_msg.len()).min(p.len());
+            self.unhandle_msg.extend_from_slice(&p[..n]);
+            p = &p[n..];
+            if self.unhandle_msg.len() < self.block_size() {
+                return to_write;
+            }
+            self.digest = self.update(&self.unhandle_msg);
+            self.unhandle_msg.clear();
+        }
+        let n = p.len() / self.block_size() * self.block_size();
+        self.digest = self.update(&p[..n]);
+        self.unhandle_msg.extend_from_slice(&p[n..]);
+        to_write
+    }
+
+    /// Returns the current hash without changing the state.
+    // go: sm3.Sum L2 (every caller passes nil, so the `in` argument Go writes and appends to is dropped)
+    pub fn sum(&self) -> [u8; 32] {
+        let msg = self.pad();
+        // Finalize.
+        let digest = self.update(&msg);
+        let mut out = [0u8; 32];
+        for (i, word) in digest.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// Returns a new SM3 hash state.
+// go: NewSM3 L1
+pub fn new_sm3() -> Sm3 {
+    let mut h = Sm3 {
+        digest: SM3_IV,
+        length: 0,
+        unhandle_msg: Vec::new(),
+        block_size: 64,
+        size: 32,
+    };
+    h.reset();
+    h
+}
+
 /// Computes the 32-byte GB/T 32905 SM3 digest of `input`.
 // go: pkg/parser/auth/tidb_sm3.go Sm3Hash L1
 pub fn sm3_hash(input: &[u8]) -> [u8; 32] {
-    let mut digest: [u32; 8] = [
-        0x7380_166f,
-        0x4914_b2b9,
-        0x1724_42d7,
-        0xda8a_0600,
-        0xa96f_30bc,
-        0x1631_38aa,
-        0xe38d_ee4d,
-        0xb0fb_0e4e,
-    ];
+    let mut h = new_sm3();
+    h.write(input);
+    h.sum()
+}
 
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(input.len() + 72);
-    padded.extend_from_slice(input);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0x00);
+/// A running 32-byte hash, the part of Go's `hash.Hash` that `hashCrypt` uses.
+// glue: Go passes `func() hash.Hash` (`sha256.New` / `NewSM3`) to `hashCrypt`; this trait is that interface
+pub trait Hash32 {
+    /// Adds `p` to the running hash.
+    fn write(&mut self, p: &[u8]);
+    /// Returns the digest of everything written so far.
+    fn sum(&self) -> [u8; 32];
+}
+
+impl Hash32 for Sm3 {
+    // glue: forwards to Sm3::write
+    fn write(&mut self, p: &[u8]) {
+        Sm3::write(self, p);
     }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 68];
-    let mut w1 = [0u32; 64];
-
-    for block in padded.as_chunks::<64>().0 {
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[4 * i],
-                block[4 * i + 1],
-                block[4 * i + 2],
-                block[4 * i + 3],
-            ]);
-        }
-        for i in 16..68 {
-            w[i] = sm3_p1(w[i - 16] ^ w[i - 9] ^ w[i - 3].rotate_left(15))
-                ^ w[i - 13].rotate_left(7)
-                ^ w[i - 6];
-        }
-        for i in 0..64 {
-            w1[i] = w[i] ^ w[i + 4];
-        }
-
-        let [
-            mut a1,
-            mut b1,
-            mut c1,
-            mut d1,
-            mut e1,
-            mut f1,
-            mut g1,
-            mut h1,
-        ] = digest;
-
-        for i in 0..16u32 {
-            let a_rot12 = a1.rotate_left(12);
-            let ss1 = a_rot12
-                .wrapping_add(e1)
-                .wrapping_add(0x79cc_4519u32.rotate_left(i))
-                .rotate_left(7);
-            let ss2 = ss1 ^ a_rot12;
-            let tt1 = sm3_ff0(a1, b1, c1)
-                .wrapping_add(d1)
-                .wrapping_add(ss2)
-                .wrapping_add(w1[i as usize]);
-            let tt2 = sm3_gg0(e1, f1, g1)
-                .wrapping_add(h1)
-                .wrapping_add(ss1)
-                .wrapping_add(w[i as usize]);
-            d1 = c1;
-            c1 = b1.rotate_left(9);
-            b1 = a1;
-            a1 = tt1;
-            h1 = g1;
-            g1 = f1.rotate_left(19);
-            f1 = e1;
-            e1 = sm3_p0(tt2);
-        }
-
-        for i in 16..64u32 {
-            let a_rot12 = a1.rotate_left(12);
-            let ss1 = a_rot12
-                .wrapping_add(e1)
-                .wrapping_add(0x7a87_9d8au32.rotate_left(i % 32))
-                .rotate_left(7);
-            let ss2 = ss1 ^ a_rot12;
-            let tt1 = sm3_ff1(a1, b1, c1)
-                .wrapping_add(d1)
-                .wrapping_add(ss2)
-                .wrapping_add(w1[i as usize]);
-            let tt2 = sm3_gg1(e1, f1, g1)
-                .wrapping_add(h1)
-                .wrapping_add(ss1)
-                .wrapping_add(w[i as usize]);
-            d1 = c1;
-            c1 = b1.rotate_left(9);
-            b1 = a1;
-            a1 = tt1;
-            h1 = g1;
-            g1 = f1.rotate_left(19);
-            f1 = e1;
-            e1 = sm3_p0(tt2);
-        }
-
-        digest[0] ^= a1;
-        digest[1] ^= b1;
-        digest[2] ^= c1;
-        digest[3] ^= d1;
-        digest[4] ^= e1;
-        digest[5] ^= f1;
-        digest[6] ^= g1;
-        digest[7] ^= h1;
+    // glue: forwards to Sm3::sum
+    fn sum(&self) -> [u8; 32] {
+        Sm3::sum(self)
     }
+}
 
-    let mut out = [0u8; 32];
-    for (i, word) in digest.iter().enumerate() {
-        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+impl Hash32 for Sha256 {
+    // glue: forwards to sha2::Digest::update
+    fn write(&mut self, p: &[u8]) {
+        sha2::Digest::update(self, p);
     }
-    out
+    // glue: finalizes a copy, as Go's hash.Hash.Sum does not change the state
+    fn sum(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&self.clone().finalize());
+        out
+    }
+}
+
+/// Returns a new boxed SHA-256 state (Go `sha256.New`), the `new_hash` of `caching_sha2_password`.
+// glue: Go passes the standard library's `sha256.New` to `hashCrypt`
+pub fn new_sha256_hash() -> Box<dyn Hash32> {
+    Box::new(Sha256::new())
+}
+
+/// Returns a new boxed SM3 state (Go `NewSM3`), the `new_hash` of `tidb_sm3_password`.
+// glue: boxes `new_sm3` as the `hash.Hash` Go's `NewSM3` returns
+pub fn new_sm3_hash() -> Box<dyn Hash32> {
+    Box::new(new_sm3())
 }
 
 /// Computes the 32-byte SHA-256 digest of `input`.
@@ -290,14 +437,18 @@ fn b64_from_24bit(b0: u8, b1: u8, b2: u8, n: usize, out: &mut Vec<u8>) {
 
 /// Implements the MySQL/TiDB `$A$<rounds>$<salt><b64digest>` SHA-crypt algorithm parameterized
 /// by a 32-byte hash function (SHA-256 for `caching_sha2_password`, SM3 for `tidb_sm3_password`).
+/// `hash` and `new_hash` must compute the same 32-byte digest. `plaintext` is raw bytes, as a Go
+/// `string` is.
 // go: pkg/parser/auth/caching_sha2.go hashCrypt L1
+// go-fix: master commit 54f06aa594 (upstream PR `73240`, R100)
 pub fn hash_crypt(
-    plaintext: &str,
+    plaintext: &[u8],
     salt: &[u8],
     iterations: usize,
     hash: fn(&[u8]) -> [u8; 32],
+    new_hash: fn() -> Box<dyn Hash32>,
 ) -> Vec<u8> {
-    let pwd = plaintext.as_bytes();
+    let pwd = plaintext;
 
     // Steps 1-3: digest A input.
     let mut buf_a = Vec::with_capacity(pwd.len().saturating_mul(2) + salt.len() + 64);
@@ -334,12 +485,16 @@ pub fn hash_crypt(
     let mut sum_a = hash(&buf_a);
     buf_a.clear();
 
-    // Steps 13-16: digest DP and byte sequence P.
+    // Steps 13-15: digest DP. Hash the repeated password without materializing
+    // len(plaintext)^2 bytes (upstream fix `73240`; v8.5.8 builds the whole buffer, so a
+    // pre-auth 200 KB password allocated about 40 GB).
+    let mut hasher = new_hash();
     for _ in 0..pwd.len() {
-        buf_a.extend_from_slice(pwd);
+        hasher.write(pwd);
     }
-    let sum_dp = hash(&buf_a);
-    buf_a.clear();
+    let sum_dp = hasher.sum();
+
+    // Step 16: byte sequence P.
 
     let mut p = Vec::with_capacity(pwd.len());
     let mut rem = pwd.len();
@@ -449,8 +604,20 @@ pub fn check_hashing_password(pwhash: &[u8], password: &str, plugin: &str) -> Re
     let salt = &parts[3][..SALT_LENGTH];
 
     let computed = match plugin {
-        mysql::AuthCachingSha2Password => hash_crypt(password, salt, iterations, sha256_hash),
-        mysql::AuthTiDBSM3Password => hash_crypt(password, salt, iterations, sm3_hash),
+        mysql::AuthCachingSha2Password => hash_crypt(
+            password.as_bytes(),
+            salt,
+            iterations,
+            sha256_hash,
+            new_sha256_hash,
+        ),
+        mysql::AuthTiDBSM3Password => hash_crypt(
+            password.as_bytes(),
+            salt,
+            iterations,
+            sm3_hash,
+            new_sm3_hash,
+        ),
         _ => return Err(errors::new("unsupported hashing plugin")),
     };
 
@@ -473,14 +640,19 @@ pub(crate) fn new_hash_password(pwd: &str, plugin: &str) -> String {
     }
     let bytes = match plugin {
         mysql::AuthCachingSha2Password => hash_crypt(
-            pwd,
+            pwd.as_bytes(),
             &salt,
             DEFAULT_ROUNDS * ITERATION_MULTIPLIER,
             sha256_hash,
+            new_sha256_hash,
         ),
-        mysql::AuthTiDBSM3Password => {
-            hash_crypt(pwd, &salt, DEFAULT_ROUNDS * ITERATION_MULTIPLIER, sm3_hash)
-        }
+        mysql::AuthTiDBSM3Password => hash_crypt(
+            pwd.as_bytes(),
+            &salt,
+            DEFAULT_ROUNDS * ITERATION_MULTIPLIER,
+            sm3_hash,
+            new_sm3_hash,
+        ),
         _ => return String::new(),
     };
     String::from_utf8(bytes).expect("7-bit ASCII salt + b64 digest is valid UTF-8")
@@ -573,6 +745,152 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Go `TestSM3` chunked writes (upstream fix `73240`): feeding the input in chunks of any
+    /// size gives the one-shot digest.
+    #[test]
+    fn sm3_chunked_writes_match_one_shot() {
+        for (text, expect) in [
+            (
+                &b"abc"[..],
+                "66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0",
+            ),
+            (
+                &b"abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd"[..],
+                "debe9ff92275b8a138604889c18e5a4d6fdb70e5387e5765293dcba39c0c5732",
+            ),
+        ] {
+            let expect = decode_hex(expect);
+            assert_eq!(sm3_hash(text).as_slice(), expect.as_slice());
+            for chunk_size in [1usize, 3, 31, 63, 64, 65] {
+                let mut h = new_sm3();
+                for chunk in text.chunks(chunk_size) {
+                    assert_eq!(h.write(chunk), chunk.len());
+                }
+                assert_eq!(
+                    h.sum().as_slice(),
+                    expect.as_slice(),
+                    "chunk size {chunk_size}"
+                );
+            }
+        }
+    }
+
+    /// Go `TestHashCryptCompatibility` (upstream fix `73240`): fixed fixtures with salt
+    /// 01234567890123456789 and 1000 rounds, covering digest/block boundaries and byte-oriented
+    /// passwords (NUL, UTF-8, invalid UTF-8).
+    #[test]
+    fn hash_crypt_compatibility_fixtures() {
+        let cases: [(usize, &str, &str); 10] = [
+            (
+                0,
+                "$A$001$01234567890123456789DNqfbUS3KF2i3eAp7mzNRoCNpPERpdYQN3rQulIHZjA",
+                "$A$001$01234567890123456789QIhtDy6HqozOF2YkdnqZmKm/FimFA/YwhDlrZIhTh8/",
+            ),
+            (
+                1,
+                "$A$001$01234567890123456789mn.jPpkj5fgNLGBjhW02eOGU4FYNmuSVCJn4ZhLV6QD",
+                "$A$001$01234567890123456789y7/yy2T1er.VDIWjHV4v2.hg1y8Trdwj63QnTaR5OJ6",
+            ),
+            (
+                31,
+                "$A$001$01234567890123456789IqMNZ9VR2Mr17N7dAiWB1Q2KvjaI/M2MK34R0CheMT/",
+                "$A$001$01234567890123456789Q/b3t9dqfnq3qSkMsSIHyPaiauSh8YojAhu4sDKkpR6",
+            ),
+            (
+                32,
+                "$A$001$01234567890123456789H.6MH6ooQ5i/wfQExqCV86vdMMB5.aswRG6oa6oGS52",
+                "$A$001$01234567890123456789noOsZ4CEqaBqJbWc4i3DhGF56KXtLShrQO1TKAspEE8",
+            ),
+            (
+                33,
+                "$A$001$01234567890123456789Hf2TH6ARa.mRB9YprCQvFcfehFH4zAhn5Jhc/TNgmhA",
+                "$A$001$01234567890123456789yZzcfLx2tJrts8.l4kpzAoxLpwhTAh8AkA5/xMsS/36",
+            ),
+            (
+                63,
+                "$A$001$01234567890123456789w.7bA9.cpGMq8r.efwn6ks5nzIf3T9hwk7HOlKTiT4/",
+                "$A$001$01234567890123456789ZALXIPD6tfilBSDbbS5xqq5tx9c.KAu8U.0Lme.DRp.",
+            ),
+            (
+                64,
+                "$A$001$01234567890123456789VFwC5AGFuEe.noCCbST3TEzXE7/ECfBvWfaCZxXu9J4",
+                "$A$001$01234567890123456789QTmv3U9Of1BBXmCEtuwZq21GxVbiE61mVnRQ/IZJJ/3",
+            ),
+            (
+                65,
+                "$A$001$01234567890123456789VNi4DnJ3GgqbOaKSOOuSW8V9G1FTHxhq7niEXF7eVwC",
+                "$A$001$01234567890123456789LaZxsx33EfYJ0LDjEB4HPHiQvf67ww87iWlwiZu1Ft/",
+            ),
+            (
+                255,
+                "$A$001$01234567890123456789hH6mCDzdkKSw.M6r62/nSrr6TNv95/Iy1cpxB5flIkC",
+                "$A$001$01234567890123456789typDgvTgD6I2CIxUz4EamttedRN6/tA4boDZRbjNME6",
+            ),
+            (
+                256,
+                "$A$001$01234567890123456789cTMpT04nI.0hwMsiFiBsqI.IuTmZKakq3Sese5VBOB6",
+                "$A$001$01234567890123456789Ho0PX1frZX9DCX/vUAb7JXE4z46VYcsiDW3zhRZyocC",
+            ),
+        ];
+        let salt = b"01234567890123456789";
+        for (length, sha2, sm3) in cases {
+            let password: Vec<u8> = b"\x00\xc3\xa9\xff"
+                .iter()
+                .copied()
+                .cycle()
+                .take(length)
+                .collect();
+            let got_sha2 = hash_crypt(&password, salt, 1000, sha256_hash, new_sha256_hash);
+            assert_eq!(String::from_utf8(got_sha2).unwrap(), sha2, "sha2/{length}");
+            let got_sm3 = hash_crypt(&password, salt, 1000, sm3_hash, new_sm3_hash);
+            assert_eq!(String::from_utf8(got_sm3).unwrap(), sm3, "sm3/{length}");
+        }
+    }
+
+    /// Go `TestHashingPasswordLength` (upstream fix `73240`): passwords longer than 256 bytes
+    /// keep working and are hashed in full, without truncation.
+    #[test]
+    fn hashing_password_length_is_not_truncated() {
+        for (plugin, legacy) in [
+            (
+                mysql::AuthCachingSha2Password,
+                "$A$001$01234567890123456789Upag/MxAud6snDfLlZtpcfcUH6KrG49kq78PIQlaR77",
+            ),
+            (
+                mysql::AuthTiDBSM3Password,
+                "$A$001$01234567890123456789cSAm/xjpP6pWCxom0/CiaMY/jThLKK3miAlzMPJtu35",
+            ),
+        ] {
+            // Preserve authentication of existing passwords longer than 256 bytes.
+            assert!(check_hashing_password(legacy.as_bytes(), &"p".repeat(257), plugin).unwrap());
+            for password in ["p".repeat(257), "界".repeat(86), "p".repeat(512)] {
+                let digest = new_hash_password(&password, plugin);
+                assert!(!digest.is_empty());
+                assert!(check_hashing_password(digest.as_bytes(), &password, plugin).unwrap());
+                // A long password must be hashed in full: its first 256 bytes do not match.
+                // ("界" * 86 cut at 256 bytes is not UTF-8, so hash the bytes directly.)
+                let salt = &digest.as_bytes()[7..7 + SALT_LENGTH];
+                let truncated = match plugin {
+                    mysql::AuthCachingSha2Password => hash_crypt(
+                        &password.as_bytes()[..256],
+                        salt,
+                        DEFAULT_ROUNDS * ITERATION_MULTIPLIER,
+                        sha256_hash,
+                        new_sha256_hash,
+                    ),
+                    _ => hash_crypt(
+                        &password.as_bytes()[..256],
+                        salt,
+                        DEFAULT_ROUNDS * ITERATION_MULTIPLIER,
+                        sm3_hash,
+                        new_sm3_hash,
+                    ),
+                };
+                assert_ne!(truncated, digest.as_bytes(), "{plugin}/{}", password.len());
+            }
+        }
     }
 
     #[test]
