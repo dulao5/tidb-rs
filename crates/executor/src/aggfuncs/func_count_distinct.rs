@@ -906,7 +906,7 @@ impl PartialResult4ApproxCountDistinct {
         }
     }
 
-    // go: partialResult4ApproxCountDistinct.readAndMerge L2 (explicit little-endian + bounds check for spill safety [M-F2I])
+    // go: partialResult4ApproxCountDistinct.readAndMerge L2 (explicit little-endian [M-F2I]; defensive deviation: returns error on empty/truncated buffer instead of Go's index-out-of-bounds panic, unreachable from well-formed partials)
     pub(crate) fn read_and_merge(&mut self, mut rb: &[u8]) -> Result<(), Error> {
         if rb.is_empty() {
             return Err(goerrors::new(

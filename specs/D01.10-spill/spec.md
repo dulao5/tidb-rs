@@ -612,7 +612,7 @@ Part 1–8 在完成各自单测外，**每当对应执行器落盘上线（Part
 
 ### 6.3 维护者已定（Maya `2026-12-16` 确认，见 `tasks.md`）
 
-1. **`D12.4` §8 第 2 条与 `JSON_ARRAYAGG(NULL)` 并行落盘（`go-bug-fixed`，Maya `2026-12-18` Art. 9.3 确认，见 `dulao5/tidb-rs#1248` / `#1249`）**
+1. **`D12.4` §8 第 2 条与 `JSON_ARRAYAGG(NULL)` 并行落盘（`go-bug-fixed`，Maya `2026-12-18` Art. 9.3 确认，见 `dulao5/tidb-rs#1248` / `#1249`，ruling `R101` / `R102`）**
    - **Go `v8.5.8` 实测复现**：在本地 `tidb-server v8.5.8`（`unistore`，`tidb_mem_quota_query=25MB`，10 万分组，并发 2×2）下实测：
      - `VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP`、`APPROX_COUNT_DISTINCT`、`APPROX_PERCENTILE`、`VECTOR` `MAX`/`MIN` 因仅继承 `baseAggFunc` 空序列化实现（`aggfuncs.go:230-235`），并行落盘时产生 **静默丢行（`actRows=0`, `disk=0 Bytes`）**；`VECTOR` `FIRST_ROW`/`ANY_VALUE` 触发 **1105 越界 panic（`index out of range [0] with length 0`）**（`#1248`）。
      - `JSON_ARRAYAGG(NULL)` 因 `SerializeInterface`（`pkg/util/serialization/serialization_util.go:205-207`）未处理 `nil` 而触发 panic，经 `recoveryHashAgg`（`pkg/executor/aggregate/agg_util.go:90-94`）报 **1105 (`Agg spill encounters an unexpected interface type!`)**（`#1249`）。
