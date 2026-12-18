@@ -986,8 +986,13 @@ async fn sp5a_followup_3a_dropped_next_during_external_sorting_errors_not_duplic
 
     let (fts, schema) = two_col_schema();
     let (chunks, _) = gen_chunks_and_expected(&fts, 40, 32, 128);
-    let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) =
+    let (mut exe, mut ctx, sess_root, stmt_mem, stmt_disk) =
         build_sort_with_quota(chunks, &schema, 1, 48 << 10, true, None);
+    let bpool = tidb_runtime::blocking::BlockingPool::new(tidb_runtime::blocking::BlockingConfig {
+        spill: 1,
+        other: 2,
+    });
+    ctx.blocking_pool_override = Some(bpool.clone());
     exe.open(&ctx).await.unwrap();
 
     // First batch initializes multi_way_merge and returns rows 0..64.
@@ -996,8 +1001,26 @@ async fn sp5a_followup_3a_dropped_next_during_external_sorting_errors_not_duplic
     assert!(exe.get_sort_partition_list_len_for_test() >= 2);
     assert_eq!(req.num_rows(), 64);
 
+    // Deterministically occupy the sole `BlockingKind::Spill` permit so the next
+    // `spawn_spill_blocking` call inside `external_sorting` is guaranteed to return `Poll::Pending`.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started_bg = Arc::clone(&started);
+    let release_bg = Arc::clone(&release);
+    let handle = tokio::runtime::Handle::current();
+    let holder = tokio::spawn(async move {
+        bpool
+            .spawn_blocking(tidb_runtime::blocking::BlockingKind::Spill, move || {
+                started_bg.notify_one();
+                handle.block_on(release_bg.notified());
+            })
+            .await
+            .unwrap();
+    });
+    started.notified().await;
+
     // Start a second `next()`, poll once so `external_sorting` takes `multi_way_merge` and yields
-    // at `spawn_spill_blocking(...).await`, then drop the future mid-await.
+    // deterministically waiting for the held Spill permit, then drop the future mid-await.
     {
         let mut fut = Box::pin(exe.next(&ctx, &mut req));
         let waker = Waker::noop();
@@ -1005,10 +1028,13 @@ async fn sp5a_followup_3a_dropped_next_during_external_sorting_errors_not_duplic
         let first_poll = fut.as_mut().poll(&mut cx);
         assert!(
             matches!(first_poll, Poll::Pending),
-            "expected Pending at external_sorting spawn_spill_blocking await"
+            "expected deterministic Pending while sole Spill permit is held"
         );
         // Drop `fut` here before completion!
     }
+
+    release.notify_one();
+    holder.await.unwrap();
 
     // Subsequent `next()` must return an interrupted error, NOT succeed with duplicate rows from chunk 0.
     let err = exe
@@ -1043,8 +1069,13 @@ fn sp5a_followup_3b_dropped_next_during_pending_disk_skip_errors_not_duplicates(
 
     let (fts, schema) = two_col_schema();
     let (chunks, _) = gen_chunks_and_expected(&fts, 10, 32, 128);
-    let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) =
+    let (mut exe, mut ctx, sess_root, stmt_mem, stmt_disk) =
         build_sort_with_quota(chunks, &schema, 1, 256 << 10, true, Some(pool));
+    let bpool = tidb_runtime::blocking::BlockingPool::new(tidb_runtime::blocking::BlockingConfig {
+        spill: 1,
+        other: 2,
+    });
+    ctx.blocking_pool_override = Some(bpool.clone());
 
     rt.block_on(async move {
         exe.open(&ctx).await.unwrap();
@@ -1062,8 +1093,26 @@ fn sp5a_followup_3b_dropped_next_during_pending_disk_skip_errors_not_duplicates(
             .await;
         assert!(exe.is_spill_triggered_in_one_partition_for_test(0));
 
+        // Deterministically occupy the sole `BlockingKind::Spill` permit so the upcoming
+        // `pending_disk_skip` offload is guaranteed to return `Poll::Pending` on first poll.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started_bg = Arc::clone(&started);
+        let release_bg = Arc::clone(&release);
+        let handle = tokio::runtime::Handle::current();
+        let holder = tokio::spawn(async move {
+            bpool
+                .spawn_blocking(tidb_runtime::blocking::BlockingKind::Spill, move || {
+                    started_bg.notify_one();
+                    handle.block_on(release_bg.notified());
+                })
+                .await
+                .unwrap();
+        });
+        started.notified().await;
+
         // Poll second `next()` once so `reload_cursor_if_needed_async` takes `pending_disk_skip`
-        // and yields at `spawn_spill_blocking`, then drop the future mid-await.
+        // and yields deterministically waiting for the held Spill permit, then drop mid-await.
         {
             let mut fut = Box::pin(exe.next(&ctx, &mut req));
             let waker = Waker::noop();
@@ -1071,9 +1120,12 @@ fn sp5a_followup_3b_dropped_next_during_pending_disk_skip_errors_not_duplicates(
             let first_poll = fut.as_mut().poll(&mut cx);
             assert!(
                 matches!(first_poll, Poll::Pending),
-                "expected Pending at pending_disk_skip spawn_spill_blocking await"
+                "expected deterministic Pending while sole Spill permit is held"
             );
         }
+
+        release.notify_one();
+        holder.await.unwrap();
 
         // Subsequent `next()` must return an interrupted error, NOT replay from row 0.
         let err = exe
