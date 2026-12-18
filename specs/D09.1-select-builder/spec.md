@@ -107,7 +107,7 @@ SELECT 构建器开始往这些结构里写之前，先处理了表达式改写�
 | `getPossibleAccessPaths` | EXPLAIN 的假设索引 / 假设 TiFlash 副本；加锁读或 READ COMMITTED 下读域中最新的索引状态（`GetLatestIndexInfo`） | D10.2 |
 | `checkAutoForceIndexLookUpPushDown` | `tidb_index_lookup_pushdown_policy` 为 `force` / `affinity-force` | D10.2 |
 | `tableHasDirtyContent` | 规划上下文没有会话的未提交写入检查 | D09.13 |
-| `itemTransformer.Enter` | `ORDER BY ?`（Rust 的位置节点没有参数标记形式，与改写器一致） | D02.2 |
+| `itemTransformer.Enter` | ~~`ORDER BY ?`~~：已移植（2026-12-18，[D02.2 spec](../D02.2-parser-ast/spec.md) §3） | — |
 | `collectGenerateColumn`（`buildProjection` 有 ORDER BY 时） | 被索引覆盖的虚拟生成列（数据源已先停在虚拟生成列） | D09.13 |
 | 桩函数 | `CheckParamTypeInt64orUint64`（参数标记的值，D13.1）；`addAliasName`、`getTableOffset`、`collectTableName`（CREATE VIEW、UPDATE / DELETE，D09.15）；`addExtraPhysTblIDColumn4DS`（D09.12）；`findColumnNameByUniqueID`（D09.6）；`extractSingeValueColNamesFromWhere`、`allColFromAggExprNode`、`allColFromExprNode`、`colNameResolver`、`compareItems`、`getAllByItems`、`restoreByItemText`、`checkOrderByInDistinct`（D09.4；`allColFromAggExprNode` 之外均已随 D09.4 第 A / B 部分移植，`allColFromAggExprNode` 于 2026-12-04 改标子查询块 D09.6，见 `tasks.md`） | 见左 |
 
