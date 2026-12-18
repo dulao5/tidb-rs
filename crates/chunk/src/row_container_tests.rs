@@ -1141,14 +1141,16 @@ fn row_container_close_and_drop_during_inflight_readonly_spill_zero_tracker_drif
     let dir_path = dir.path().to_path_buf();
 
     rt.block_on(async move {
-        let one_slot = BlockingPool::new(BlockingConfig {
-            spill: 1,
-            ..BlockingConfig::default()
-        });
         let fts = kv_fields();
 
         // Subcase 1: synchronous `close()` while ReadOnly spill job is queued in flight.
         {
+            // Dedicated 1-slot pool per subcase so Subcase 1's blocking task tearing down its
+            // semaphore permit after `wait_for_in_flight_async()` cannot race with Subcase 2.
+            let one_slot = BlockingPool::new(BlockingConfig {
+                spill: 1,
+                ..BlockingConfig::default()
+            });
             let mut rc = new_row_container_in_dir(fts.clone(), 8, &dir_path, false);
             let sess = new_tracker(LabelForSession, 512);
             let disk_parent = new_tracker(LabelForSession, -1);
@@ -1196,6 +1198,10 @@ fn row_container_close_and_drop_during_inflight_readonly_spill_zero_tracker_drif
 
         // Subcase 2: `Drop` (without calling `close()`) while ReadOnly spill is queued in flight.
         {
+            let one_slot = BlockingPool::new(BlockingConfig {
+                spill: 1,
+                ..BlockingConfig::default()
+            });
             let sess = new_tracker(LabelForSession, 512);
             let disk_parent = new_tracker(LabelForSession, -1);
             let action = {
