@@ -25,6 +25,7 @@ use tidb_base::Error;
 use tidb_base::gostd::sort::sort;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::RowHandle;
+use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::Tracker;
 use tidb_runtime::CheckpointStride;
 use tokio::sync::mpsc;
@@ -56,6 +57,107 @@ pub type ChunkReceiver = Arc<tokio::sync::Mutex<mpsc::Receiver<ChunkWithMemoryUs
 /// The sending side of the result channel (`chan rowWithError`).
 pub type ResultSender = mpsc::Sender<RowWithError<RowHandle>>;
 
+/// Worker-local sort buffers shared with [`ParallelSortSpillHelper`] so `spill()` can drain,
+/// sort, merge, and release memory across all workers once `fetcher_and_worker_syncer` reaches 0
+/// (`D01.10` SP5a; Go shares `*parallelSortWorker` pointers directly).
+#[derive(Default)]
+pub struct WorkerSpillBuffers {
+    pub total_memory_usage: i64,
+    pub local_sorted_rows: Vec<SharedSortedRowsIter>,
+    /// The chunks of `chunkIters` (Go's `[]*chunk.Iterator4Chunk`; the iteration is in
+    /// `convertChunksToRows`).
+    pub chunk_iters: Vec<Arc<Chunk>>,
+    pub row_num_in_chunk_iters: usize,
+}
+
+/// Shared handle to a worker's spillable buffers (never held across `.await`).
+pub type SharedWorkerSpillBuffers = Arc<parking_lot::Mutex<WorkerSpillBuffers>>;
+
+/// Synchronously sorts any unbatched chunks and k-way merges a worker's `WorkerSpillBuffers`
+/// inside a `BlockingPool` spill task (`ParallelSortSpillHelper::spill`).
+// glue: blocking helper for ParallelSortSpillHelper::spill
+pub(crate) fn sort_worker_buffers_blocking(
+    bufs: &mut WorkerSpillBuffers,
+    less_row_func: &SortKeys,
+    killer: &SqlKiller,
+) -> Result<Vec<RowHandle>, Error> {
+    let mut times_of_row_compare: u64 = 0;
+    if bufs.row_num_in_chunk_iters > 0 {
+        let mut rows = Vec::with_capacity(bufs.row_num_in_chunk_iters);
+        for chk in &bufs.chunk_iters {
+            for i in 0..chk.num_rows() {
+                let idx = chk.get_row(i).idx();
+                rows.push(RowHandle::new(Arc::clone(chk), idx));
+            }
+        }
+        bufs.chunk_iters.clear();
+        bufs.row_num_in_chunk_iters = 0;
+
+        let mut ret: Option<Error> = None;
+        sort(&mut rows, |a, b| {
+            if ret.is_some() {
+                return false;
+            }
+            if times_of_row_compare >= SignalCheckpointForSort {
+                if let Err(err) = killer.handle_signal() {
+                    ret = Some(err);
+                    return false;
+                }
+                times_of_row_compare = 0;
+            }
+            times_of_row_compare += 1;
+            less_row_func.less_row(a.row(), b.row()) < 0
+        });
+        if let Some(err) = ret {
+            return Err(err);
+        }
+        bufs.local_sorted_rows
+            .push(Arc::new(parking_lot::Mutex::new(new_sorted_rows_iter(
+                rows,
+            ))));
+    }
+
+    if bufs.local_sorted_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bufs.local_sorted_rows.len() == 1 {
+        let runs = std::mem::take(&mut bufs.local_sorted_rows);
+        let mut iter = runs[0].lock();
+        let mut out = Vec::with_capacity(iter.len());
+        if let Some(first) = iter.begin() {
+            out.push(first);
+            while let Some(r) = iter.next() {
+                out.push(r);
+            }
+        }
+        iter.reset(Vec::new());
+        return Ok(out);
+    }
+
+    let mut total_row_num = 0;
+    for rows in &bufs.local_sorted_rows {
+        total_row_num += rows.lock().len();
+    }
+    let mut result_sorted_rows = Vec::with_capacity(total_row_num);
+    let source = MemorySource {
+        sorted_rows_iters: std::mem::take(&mut bufs.local_sorted_rows),
+    };
+    let mut merger = new_multi_way_merger(source, less_row_func.clone());
+    merger.init()?;
+    let mut merged: u32 = 0;
+    loop {
+        merged = merged.wrapping_add(1);
+        if merged.is_multiple_of(MERGE_CHECKPOINT_STRIDE) {
+            killer.handle_signal()?;
+        }
+        let Some(row) = merger.next().unwrap_or_default() else {
+            break;
+        };
+        result_sorted_rows.push(row);
+    }
+    Ok(result_sorted_rows)
+}
+
 /// parallelSortWorker.
 pub struct ParallelSortWorker {
     pub worker_id_for_test: usize,
@@ -71,19 +173,13 @@ pub struct ParallelSortWorker {
     times_of_row_compare: u64,
 
     mem_tracker: Arc<Tracker>,
-    pub total_memory_usage: i64,
+    /// Worker-local sort buffers & memory usage, shared with `spill_helper`.
+    buffers: SharedWorkerSpillBuffers,
 
-    /// Kept as Go keeps it; only the spill (D01.10) reads it.
-    #[allow(dead_code)]
     spill_helper: Arc<ParallelSortSpillHelper>,
 
-    local_sorted_rows: Vec<SharedSortedRowsIter>,
     sorted_rows_iter: Option<SharedSortedRowsIter>,
     max_sorted_rows_limit: usize,
-    /// The chunks of `chunkIters` (Go's `[]*chunk.Iterator4Chunk`; the iteration is in
-    /// `convertChunksToRows`).
-    chunk_iters: Vec<Arc<Chunk>>,
-    row_num_in_chunk_iters: usize,
     merger: Option<MultiWayMerger<MemorySource>>,
 
     exec_ctx: ExecCtx,
@@ -112,6 +208,7 @@ pub fn new_parallel_sort_worker(
     sorted_rows_iter: SharedSortedRowsIter,
     max_chunk_size: usize,
     spill_helper: Arc<ParallelSortSpillHelper>,
+    buffers: SharedWorkerSpillBuffers,
     exec_ctx: ExecCtx,
 ) -> ParallelSortWorker {
     ParallelSortWorker {
@@ -123,13 +220,10 @@ pub fn new_parallel_sort_worker(
         finish_ch,
         times_of_row_compare: 0,
         mem_tracker,
-        total_memory_usage: 0,
+        buffers,
         sorted_rows_iter: Some(sorted_rows_iter),
         max_sorted_rows_limit: (max_chunk_size * 30).min(MAX_SORTED_ROWS_PER_BATCH),
         spill_helper,
-        local_sorted_rows: Vec::new(),
-        chunk_iters: Vec::new(),
-        row_num_in_chunk_iters: 0,
         merger: None,
         exec_ctx,
     }
@@ -138,7 +232,13 @@ pub fn new_parallel_sort_worker(
 impl ParallelSortWorker {
     // go: parallelSortWorker.reset L1
     pub fn reset(&mut self) -> Result<(), Error> {
-        self.local_sorted_rows = Vec::new();
+        {
+            let mut bufs = self.buffers.lock();
+            bufs.local_sorted_rows = Vec::new();
+            bufs.chunk_iters = Vec::new();
+            bufs.row_num_in_chunk_iters = 0;
+            bufs.total_memory_usage = 0;
+        }
         self.sorted_rows_iter = None;
         self.merger = None;
         self.mem_tracker.replace_bytes_used(0)
@@ -168,13 +268,14 @@ impl ParallelSortWorker {
     /// at the end in one loop.
     // go: parallelSortWorker.multiWayMergeLocalSortedRows L2 (async: a time-sliced checkpoint where Go checks the kill signal; failpoint ParallelSortRandomFail not ported: no failpoints)
     async fn multi_way_merge_local_sorted_rows(&mut self) -> Result<Vec<RowHandle>, Error> {
+        let local_sorted_rows = std::mem::take(&mut self.buffers.lock().local_sorted_rows);
         let mut total_row_num = 0;
-        for rows in &self.local_sorted_rows {
+        for rows in &local_sorted_rows {
             total_row_num += rows.lock().len();
         }
         let mut result_sorted_rows = Vec::with_capacity(total_row_num);
         let source = MemorySource {
-            sorted_rows_iters: self.local_sorted_rows.clone(),
+            sorted_rows_iters: local_sorted_rows,
         };
         let merger = self
             .merger
@@ -194,21 +295,21 @@ impl ParallelSortWorker {
             };
             result_sorted_rows.push(row);
         }
-        self.local_sorted_rows = Vec::new();
         Ok(result_sorted_rows)
     }
 
     // go: parallelSortWorker.convertChunksToRows L2 (Iterator4Chunk inline; the rows are handles [M-ROW])
     fn convert_chunks_to_rows(&mut self) -> Vec<RowHandle> {
-        let mut rows = Vec::with_capacity(self.row_num_in_chunk_iters);
-        for chk in &self.chunk_iters {
+        let mut bufs = self.buffers.lock();
+        let mut rows = Vec::with_capacity(bufs.row_num_in_chunk_iters);
+        for chk in &bufs.chunk_iters {
             for i in 0..chk.num_rows() {
                 let idx = chk.get_row(i).idx();
                 rows.push(RowHandle::new(Arc::clone(chk), idx));
             }
         }
-        self.chunk_iters.clear();
-        self.row_num_in_chunk_iters = 0;
+        bufs.chunk_iters.clear();
+        bufs.row_num_in_chunk_iters = 0;
         rows
     }
 
@@ -235,7 +336,9 @@ impl ParallelSortWorker {
         if let Some(err) = ret {
             return Err(err);
         }
-        self.local_sorted_rows
+        self.buffers
+            .lock()
+            .local_sorted_rows
             .push(Arc::new(parking_lot::Mutex::new(new_sorted_rows_iter(
                 rows,
             ))));
@@ -245,7 +348,7 @@ impl ParallelSortWorker {
     // go: parallelSortWorker.sortLocalRows L2 (async: the merge has a time-sliced checkpoint)
     async fn sort_local_rows(&mut self) -> Result<Vec<RowHandle>, Error> {
         // Handle Remaining batchRows whose row number is not over the `maxSortedRowsLimit`
-        if self.row_num_in_chunk_iters > 0 {
+        if self.buffers.lock().row_num_in_chunk_iters > 0 {
             self.sort_batch_rows()?;
         }
 
@@ -254,8 +357,9 @@ impl ParallelSortWorker {
 
     // go: parallelSortWorker.saveChunk L2 (Iterator4Chunk inline: the chunk is kept)
     fn save_chunk(&mut self, chk: Arc<Chunk>) {
-        self.row_num_in_chunk_iters += chk.num_rows();
-        self.chunk_iters.push(chk);
+        let mut bufs = self.buffers.lock();
+        bufs.row_num_in_chunk_iters += chk.num_rows();
+        bufs.chunk_iters.push(chk);
     }
 
     /// Fetching a bunch of chunks from chunkChannel and sort them. After receiving all
@@ -273,8 +377,20 @@ impl ParallelSortWorker {
     ///
     /// The kill error of the last batch's sort (sorted after the channel is closed) is sent
     /// with the errors of the merge, without the warning Go logs for a recovered panic.
-    // go: parallelSortWorker.fetchChunksAndSortImpl L2 (the kill error of a full batch's sort is returned, see the comment; a time-sliced checkpoint after each batch sort, #371 [M-PANIC, M-CH])
+    // go: parallelSortWorker.fetchChunksAndSortImpl L2 (awaits Notify during inSpilling outside DoneGuard; the kill error of a full batch's sort is returned; time-sliced checkpoint after each batch sort, #371 [M-PANIC, M-CH])
     async fn fetch_chunks_and_sort_impl(&mut self) -> Result<bool, Error> {
+        // D01.10 §3.4(4): park passively while ChunkFetcher is actively spilling (`inSpilling`),
+        // BEFORE receiving another chunk or constructing `DoneGuard` (never parks during
+        // `needSpill` so in-flight chunks drain and `fetcher_and_worker_syncer.wait()` never deadlocks).
+        if self.spill_helper.is_in_spilling()
+            && !self
+                .spill_helper
+                .wait_for_spill_done(&mut self.finish_ch)
+                .await
+        {
+            return Ok(false);
+        }
+
         let received = tokio::select! {
             _ = self.finish_ch.closed() => return Ok(false),
             chk = recv_chunk(&self.chunk_channel) => chk,
@@ -304,11 +420,11 @@ impl ParallelSortWorker {
             return Ok(false);
         };
         let _done = DoneGuard(Arc::clone(&self.fetcher_and_worker_syncer));
-        self.total_memory_usage += chk.memory_usage;
+        self.buffers.lock().total_memory_usage += chk.memory_usage;
 
         self.save_chunk(chk.chk);
 
-        if self.row_num_in_chunk_iters >= self.max_sorted_rows_limit {
+        if self.buffers.lock().row_num_in_chunk_iters >= self.max_sorted_rows_limit {
             self.sort_batch_rows()?;
             // glue: N3-A1 §3.1 item 5 (a time slice + kill check after each batch sort, #371)
             self.exec_ctx.checkpoint().await?;
@@ -368,6 +484,18 @@ mod tests {
         PollCount, int_keys, mixed_case_word, runtime, sorted_runs, sysbench_c,
     };
 
+    fn test_spill_helper(finish_ch: FinishCh, keys: SortKeys) -> Arc<ParallelSortSpillHelper> {
+        Arc::new(new_parallel_sort_spill_helper(
+            Vec::new(),
+            new_tracker(-1, -1),
+            new_tracker(-1, -1),
+            Vec::new(),
+            finish_ch,
+            keys,
+            String::new(),
+        ))
+    }
+
     /// The final merge of a worker's sorted runs yields at its time-sliced checkpoints
     /// (N3-A1 §3.1 item 5) when it runs in an instrumented task: 8 runs of 40000 rows take
     /// far more than one time slice, and nothing else in the merge awaits. The task runs
@@ -379,20 +507,22 @@ mod tests {
         let (_chunk_tx, chunk_rx) = mpsc::channel(1);
         let (result_tx, _result_rx) = mpsc::channel(1);
         let (_finish_tx, finish_ch) = new_finish_ch();
+        let bufs = Arc::new(parking_lot::Mutex::new(WorkerSpillBuffers::default()));
         let mut worker = new_parallel_sort_worker(
             0,
             int_keys(),
             Arc::new(tokio::sync::Mutex::new(chunk_rx)),
             Arc::new(WaitGroup::default()),
             result_tx,
-            finish_ch,
+            finish_ch.clone(),
             new_tracker(-1, -1),
             Arc::new(parking_lot::Mutex::new(new_sorted_rows_iter(Vec::new()))),
             32,
-            Arc::new(new_parallel_sort_spill_helper()),
+            test_spill_helper(finish_ch, int_keys()),
+            Arc::clone(&bufs),
             ExecCtx::new(Arc::new(tidb_sessionctx::stmtctx::new_stmt_ctx())),
         );
-        worker.local_sorted_rows = sorted_runs(8, 40_000);
+        bufs.lock().local_sorted_rows = sorted_runs(8, 40_000);
         let polls = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&polls);
         let rows = rt.block_on(async move {
@@ -452,17 +582,19 @@ mod tests {
         let (_finish_tx, finish_ch) = new_finish_ch();
         let syncer = Arc::new(WaitGroup::default());
         syncer.add(chunks as i64);
+        let bufs = Arc::new(parking_lot::Mutex::new(WorkerSpillBuffers::default()));
         let mut worker = new_parallel_sort_worker(
             0,
             int_keys(),
             Arc::new(tokio::sync::Mutex::new(chunk_rx)),
             Arc::clone(&syncer),
             result_tx,
-            finish_ch,
+            finish_ch.clone(),
             new_tracker(-1, -1),
             Arc::new(parking_lot::Mutex::new(new_sorted_rows_iter(Vec::new()))),
             max_chunk_size,
-            Arc::new(new_parallel_sort_spill_helper()),
+            test_spill_helper(finish_ch, int_keys()),
+            Arc::clone(&bufs),
             ExecCtx::new(Arc::new(tidb_sessionctx::stmtctx::new_stmt_ctx())),
         );
         let polls = Arc::new(AtomicUsize::new(0));
@@ -475,7 +607,7 @@ mod tests {
                         for _ in 0..chunks {
                             assert!(worker.fetch_chunks_and_sort_impl().await.unwrap());
                         }
-                        worker.local_sorted_rows.len()
+                        worker.buffers.lock().local_sorted_rows.len()
                     }),
                     polls: counted,
                 }),
@@ -575,11 +707,12 @@ mod tests {
                 Arc::new(tokio::sync::Mutex::new(chunk_rx)),
                 Arc::new(WaitGroup::default()),
                 result_tx,
-                finish_ch,
+                finish_ch.clone(),
                 new_tracker(-1, -1),
                 Arc::new(parking_lot::Mutex::new(new_sorted_rows_iter(Vec::new()))),
                 max_chunk_size,
-                Arc::new(new_parallel_sort_spill_helper()),
+                test_spill_helper(finish_ch, keys.clone()),
+                Arc::new(parking_lot::Mutex::new(WorkerSpillBuffers::default())),
                 ExecCtx::new(Arc::new(tidb_sessionctx::stmtctx::new_stmt_ctx())),
             );
             // Measures Go's batch of 30 chunks, above the cap of `MAX_SORTED_ROWS_PER_BATCH`.
@@ -595,7 +728,10 @@ mod tests {
                 }
                 worker.save_chunk(Arc::new(chk));
             }
-            assert_eq!(worker.row_num_in_chunk_iters, worker.max_sorted_rows_limit);
+            assert_eq!(
+                worker.buffers.lock().row_num_in_chunk_iters,
+                worker.max_sorted_rows_limit
+            );
             let start = std::time::Instant::now();
             worker.sort_batch_rows().unwrap();
             times.push(start.elapsed());
@@ -636,15 +772,16 @@ mod tests {
         // Max chunk size 1: the worker sorts a batch every 30 rows, while it holds the chunk.
         let mut worker = new_parallel_sort_worker(
             0,
-            keys,
+            keys.clone(),
             Arc::new(tokio::sync::Mutex::new(chunk_rx)),
             Arc::clone(&syncer),
             result_tx,
-            finish_ch,
+            finish_ch.clone(),
             new_tracker(-1, -1),
             Arc::new(parking_lot::Mutex::new(new_sorted_rows_iter(Vec::new()))),
             1,
-            Arc::new(new_parallel_sort_spill_helper()),
+            test_spill_helper(finish_ch, keys),
+            Arc::new(parking_lot::Mutex::new(WorkerSpillBuffers::default())),
             ExecCtx::new(Arc::new(tidb_sessionctx::stmtctx::new_stmt_ctx())),
         );
         let task = tokio::spawn(async move {

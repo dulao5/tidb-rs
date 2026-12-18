@@ -6,4 +6,21 @@
 disallowed-methods = [
   { path = "tidb_planner::physicalop::make_mut_plan", reason = "the executor must not write a plan: it may be shared by the instance plan cache (A3 spec §3.1); keep the state in the executor" },
   { path = "tidb_planner::physicalop::map_children", reason = "the executor must not write a plan: it may be shared by the instance plan cache (A3 spec §3.1); keep the state in the executor" },
+  # The blocking primitives of the workspace clippy.toml (clippy reads only the nearest file).
+  { path = "std::sync::Condvar::wait", reason = "blocks the thread: see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
+  { path = "std::sync::Condvar::wait_timeout", reason = "blocks the thread: see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
+  { path = "std::sync::Condvar::wait_while", reason = "blocks the thread: see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
+  { path = "std::sync::Condvar::wait_timeout_while", reason = "blocks the thread: see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
+  { path = "parking_lot::Condvar::wait", reason = "blocks the thread: see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
+  { path = "parking_lot::Condvar::wait_for", reason = "blocks the thread: see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
+  { path = "parking_lot::Condvar::wait_until", reason = "blocks the thread: see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
+  { path = "parking_lot::Condvar::wait_while", reason = "blocks the thread: see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
+  { path = "parking_lot::Condvar::wait_while_for", reason = "blocks the thread: see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
+  { path = "parking_lot::Condvar::wait_while_until", reason = "blocks the thread: see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
+  { path = "std::sync::mpsc::Receiver::recv", reason = "blocks the thread: see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
+  { path = "std::sync::mpsc::Receiver::recv_timeout", reason = "blocks the thread: see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
+  { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "blocking DNS lookup: use tokio::net::lookup_host or spawn_blocking; see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
+  { path = "std::thread::sleep", reason = "blocks the thread: use tokio::time::sleep; see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
+  { path = "futures::executor::block_on", reason = "blocks the thread and cannot drive tokio I/O: see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
+  { path = "tokio::runtime::Handle::block_on", reason = "blocks the thread (panics inside async code unless wrapped in block_in_place): see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
 ]

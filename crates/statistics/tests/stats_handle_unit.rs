@@ -1,6 +1,11 @@
 //! Unit tests for the statistics cache (`MapCache`, `Lfu`, `StatsCacheImpl`),
 //! async load queue, bound conversion, healthy metrics, and read-only `Handle`.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: drives runtimes from plain test threads"
+)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

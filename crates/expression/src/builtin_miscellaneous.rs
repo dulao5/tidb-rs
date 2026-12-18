@@ -885,6 +885,10 @@ impl FunctionClass for SleepFunctionClass {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "KNOWN HAZARD: SLEEP() goes through run_sleep_blocking, wrapped in block_in_place only under the steal topology; under --runtime-topology no-steal (current-thread workers) it blocks the worker and stalls other connections (tidb-rs#1270)"
+)]
 /// `doSleep` (Go `pkg/expression/builtin_miscellaneous_vec.go`).
 ///
 /// Sleeps for `secs` seconds while polling `vars.handle_sleep_kill()` every 10ms.

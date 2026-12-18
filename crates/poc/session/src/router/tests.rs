@@ -7,6 +7,10 @@
 //! [`NewSession`] or a scripted one ([`FakeNew`]) around a real `tidb_session::Session`, so
 //! that the paths the phase-0 session never takes (answers, Go-ported errors, `Blocked` after
 //! writing session state) are covered too.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
