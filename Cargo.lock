@@ -4696,6 +4696,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "prost",
  "protobuf",
+ "serde",
  "serde_json",
  "tidb-base",
  "tidb-chunk",

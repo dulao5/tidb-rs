@@ -35,6 +35,7 @@ use tidb_base::incompatible_metadata::is_incompatible_metadata;
 use tidb_base::mysql;
 use tidb_chunk::chunk::Chunk;
 use tidb_expression::simple_rewriter::find_field_name_idx_by_col_name;
+use tidb_infoschema::error::ErrTableNotExists;
 use tidb_infoschema::infoschema::has_auto_increment_column;
 use tidb_infoschema::infoschema_v2::{Ctx, with_refill_option};
 use tidb_infoschema::memtables::{
@@ -46,8 +47,8 @@ use tidb_infoschema::memtables::{
     TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches,
     TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics, TableTablePrivileges,
     TableTables, TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBServersInfo,
-    TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
-    UniqueKeyType, get_sharding_info,
+    TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes,
+    TableUserPrivileges, TableVariablesInfo, TableViews, UniqueKeyType, get_sharding_info,
 };
 use tidb_infoschema::metric_table_def::METRIC_TABLE_MAP;
 use tidb_infoschema::table::TableRef;
@@ -77,7 +78,9 @@ use tidb_planner::core::memtable_infoschema_extractor::{
     InfoSchemaStatisticsExtractor, InfoSchemaTableConstraintsExtractor, InfoSchemaTablesExtractor,
     InfoSchemaTiDBCheckConstraintsExtractor, InfoSchemaViewsExtractor, parse_ids,
 };
-use tidb_planner::core::memtable_predicate_extractor::MemTablePredicateExtractor;
+use tidb_planner::core::memtable_predicate_extractor::{
+    MemTablePredicateExtractor, TiKVRegionStatusExtractor,
+};
 use tidb_planner::core::plan_cache_utils::{InfoSchemaLookup, statement_table_names};
 use tidb_planner::core::planbuilder::{PlanBuilderOptNoExecution, new_plan_builder};
 use tidb_planner::core::preprocess::InfoSchemaHandle;
@@ -151,6 +154,8 @@ pub(crate) struct MemTableRetriever {
     stmt_time_zone: Arc<Location>,
     memory_usage_snapshot: Option<MemoryUsageSnapshot>,
     memory_usage_ops_history: Option<Vec<MemoryUsageOpsHistoryEntry>>,
+    store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    domain_is: Option<InfoSchemaRef>,
 }
 
 impl MemTableRetriever {
@@ -194,7 +199,21 @@ impl MemTableRetriever {
             stmt_time_zone,
             memory_usage_snapshot: None,
             memory_usage_ops_history: None,
+            store: None,
+            domain_is: None,
         }
+    }
+
+    /// Attaches the KV storage and domain InfoSchema captured in `build_mem_table` (`D12.13 CSD2a`, N2).
+    // glue: builder setter for Storage and DomainInfoSchema
+    pub(crate) fn with_storage(
+        mut self,
+        store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+        domain_is: Option<InfoSchemaRef>,
+    ) -> Self {
+        self.store = store;
+        self.domain_is = domain_is;
+        self
     }
 
     /// Attaches the session user identity captured in `build_mem_table` (N2).
@@ -307,6 +326,8 @@ impl MemTableRetriever {
                 TableRunawayWatches => self.set_data_from_runaway_watches()?,
                 TableMetricTables => self.set_data_for_metric_tables()?,
                 TableTiDBServersInfo => self.set_data_for_servers_info()?,
+                TableTiKVStoreStatus => self.data_for_tikv_store_status().await?,
+                TableTiKVRegionStatus => self.set_data_for_tikv_region_status().await?,
                 other => {
                     return Err(tidb_base::errors::new(format!(
                         "unsupported information_schema table retriever: {other}"
@@ -2045,7 +2066,285 @@ impl MemTableRetriever {
         Ok(())
     }
 
+    /// `memtableRetriever.dataForTiKVStoreStatus` (`infoschema_reader.go:1620-1684`).
+    // go: memtableRetriever.dataForTiKVStoreStatus L2 (uses Storage::diag_storage PD HTTP facade via Helper::from_storage; SEM disabled)
+    async fn data_for_tikv_store_status(&mut self) -> Result<(), Error> {
+        let Some(store) = self
+            .store
+            .as_ref()
+            .filter(|s| s.diag_storage().is_some())
+            .cloned()
+        else {
+            return Err(tidb_base::errors::new(
+                "Information about TiKV store status can be gotten only when the storage is TiKV",
+            ));
+        };
+        let tikv_helper = tidb_store::driver::helper::Helper::from_storage(store);
+        let pd_cli = tikv_helper.try_get_pd_http_client()?;
+        let stores_stat = pd_cli.get_stores().await?;
+        for store_stat in stores_stat.stores {
+            let label_json_bytes = store_stat.store.labels_json_bytes()?;
+            let mut bj = tidb_types::json::BinaryJSON::default();
+            bj.unmarshal_json(&label_json_bytes)?;
+            let mut label_datum = Datum::default();
+            label_datum.set_mysql_json(bj);
+
+            let start_ts = parse_pd_rfc3339_datetime(&store_stat.status.start_ts)?;
+            let last_hb_ts = parse_pd_rfc3339_datetime(&store_stat.status.last_heartbeat_ts)?;
+
+            let row = vec![
+                new_int_datum(store_stat.store.id),
+                str_datum(&store_stat.store.address),
+                new_int_datum(store_stat.store.state),
+                str_datum(&store_stat.store.state_name),
+                label_datum,
+                str_datum(&store_stat.store.version),
+                str_datum(&store_stat.status.capacity),
+                str_datum(&store_stat.status.available),
+                new_int_datum(store_stat.status.leader_count),
+                tidb_types::datum::new_float64_datum(store_stat.status.leader_weight),
+                tidb_types::datum::new_float64_datum(store_stat.status.leader_score),
+                new_int_datum(store_stat.status.leader_size),
+                new_int_datum(store_stat.status.region_count),
+                tidb_types::datum::new_float64_datum(store_stat.status.region_weight),
+                tidb_types::datum::new_float64_datum(store_stat.status.region_score),
+                new_int_datum(store_stat.status.region_size),
+                new_time_datum(start_ts),
+                new_time_datum(last_hb_ts),
+                str_datum(&store_stat.status.uptime),
+            ];
+            self.record_memory_consume(&row)?;
+            self.rows.push(row);
+        }
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataForTiKVRegionStatus` (`infoschema_reader.go:2054-2118`).
+    // go: memtableRetriever.setDataForTiKVRegionStatus L2 (uses Storage::diag_storage PD HTTP facade via Helper::from_storage, N2)
+    async fn set_data_for_tikv_region_status(&mut self) -> Result<(), Error> {
+        let Some(store) = self
+            .store
+            .as_ref()
+            .filter(|s| s.diag_storage().is_some())
+            .cloned()
+        else {
+            return Err(tidb_base::errors::new(
+                "Information about TiKV region status can be gotten only when the storage is TiKV",
+            ));
+        };
+        let tikv_helper = tidb_store::driver::helper::Helper::from_storage(store);
+        let domain_is = Arc::clone(self.domain_is.as_ref().unwrap_or(&self.is));
+        let extractor_table_ids: Vec<i64> = self
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<TiKVRegionStatusExtractor>())
+            .map(|e| e.get_tables_id().to_vec())
+            .unwrap_or_default();
+
+        let mut request_by_table_range = false;
+        let mut all_regions_info: Option<tidb_store::driver::helper::PdRegionsInfo> = None;
+        if !extractor_table_ids.is_empty() {
+            for &table_id in &extractor_table_ids {
+                match self
+                    .get_regions_info_for_table(&tikv_helper, &domain_is, table_id)
+                    .await
+                {
+                    Ok(regions_info) => {
+                        all_regions_info = Some(tidb_store::driver::helper::PdRegionsInfo::merge(
+                            all_regions_info,
+                            Some(regions_info),
+                        ));
+                    }
+                    Err(err) if ErrTableNotExists.equal(&err) => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            request_by_table_range = true;
+        }
+        if !request_by_table_range {
+            let pd_cli = tikv_helper.try_get_pd_http_client()?;
+            all_regions_info = Some(pd_cli.get_regions().await?);
+        }
+        let Some(all_regions_info) = all_regions_info else {
+            return Ok(());
+        };
+
+        let table_infos = tikv_helper
+            .get_regions_table_info(&all_regions_info, &domain_is, None)
+            .await;
+        for region in &all_regions_info.regions {
+            let region_table_list = table_infos
+                .get(&region.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if region_table_list.is_empty() {
+                self.set_new_tikv_region_status_col(region, None)?;
+            }
+            for region_table in region_table_list {
+                if !self.has_priv(
+                    &region_table.db.name.l,
+                    &region_table.table.name.l,
+                    mysql::AllPrivMask,
+                ) {
+                    continue;
+                }
+                if extractor_table_ids.is_empty() {
+                    self.set_new_tikv_region_status_col(region, Some(region_table))?;
+                }
+                if extractor_table_ids.contains(&region_table.table.id) {
+                    self.set_new_tikv_region_status_col(region, Some(region_table))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `memtableRetriever.getRegionsInfoForTable` (`infoschema_reader.go:2120-2144`).
+    // go: memtableRetriever.getRegionsInfoForTable L1
+    async fn get_regions_info_for_table(
+        &self,
+        helper: &tidb_store::driver::helper::Helper,
+        is: &tidb_infoschema::InfoSchemaV2,
+        table_id: i64,
+    ) -> Result<tidb_store::driver::helper::PdRegionsInfo, Error> {
+        let Some(tbl) = is.table_by_id(Ctx::background(), table_id).await else {
+            return Err(ErrTableNotExists.fast_gen_by_args(go_args![table_id]));
+        };
+        let Some(pt) = tbl.meta().get_partition_info() else {
+            return self
+                .get_regions_info_for_single_table(helper, table_id)
+                .await;
+        };
+        let mut all_regions_info: Option<tidb_store::driver::helper::PdRegionsInfo> = None;
+        for def in pt.definitions.iter().flatten() {
+            let regions_info = self
+                .get_regions_info_for_single_table(helper, def.id)
+                .await?;
+            all_regions_info = Some(tidb_store::driver::helper::PdRegionsInfo::merge(
+                all_regions_info,
+                Some(regions_info),
+            ));
+        }
+        Ok(all_regions_info.unwrap_or_default())
+    }
+
+    /// `memtableRetriever.getRegionsInfoForSingleTable` (`infoschema_reader.go:2146-2169`).
+    // go: memtableRetriever.getRegionsInfoForSingleTable L1
+    async fn get_regions_info_for_single_table(
+        &self,
+        helper: &tidb_store::driver::helper::Helper,
+        table_id: i64,
+    ) -> Result<tidb_store::driver::helper::PdRegionsInfo, Error> {
+        let pd_cli = helper.try_get_pd_http_client()?;
+        let (sk_raw, ek_raw) = tidb_tablecodec::tablecodec::get_table_handle_key_range(table_id);
+        let mut enc_sk = Vec::new();
+        tidb_codec::bytes::encode_bytes(&mut enc_sk, &sk_raw);
+        let mut enc_ek = Vec::new();
+        tidb_codec::bytes::encode_bytes(&mut enc_ek, &ek_raw);
+        let s_region = pd_cli.get_region_by_key(&enc_sk).await?;
+        let e_region = pd_cli.get_region_by_key(&enc_ek).await?;
+        let sk = decode_hex_key(&s_region.start_key)?;
+        let ek = decode_hex_key(&e_region.end_key)?;
+        pd_cli.get_regions_by_key_range(&sk, &ek, -1).await
+    }
+
+    /// `memtableRetriever.setNewTiKVRegionStatusCol` (`infoschema_reader.go:2171-2210`).
+    // go: memtableRetriever.setNewTiKVRegionStatusCol L1
+    fn set_new_tikv_region_status_col(
+        &mut self,
+        region: &tidb_store::driver::helper::PdRegionInfo,
+        table: Option<&tidb_store::driver::helper::RegionTableInfo>,
+    ) -> Result<(), Error> {
+        let mut row = vec![Datum::default(); 20];
+        row[0] = new_int_datum(region.id);
+        row[1] = str_datum(&region.start_key);
+        row[2] = str_datum(&region.end_key);
+        if let Some(table) = table {
+            row[3] = new_int_datum(table.table.id);
+            row[4] = str_datum(&table.db.name.o);
+            row[5] = str_datum(&table.table.name.o);
+            if table.is_index
+                && let Some(idx) = &table.index
+            {
+                row[6] = new_int_datum(1);
+                row[7] = new_int_datum(idx.id);
+                row[8] = str_datum(&idx.name.o);
+            } else {
+                row[6] = new_int_datum(0);
+            }
+            if table.is_partition
+                && let Some(part) = &table.partition
+            {
+                row[9] = new_int_datum(1);
+                row[10] = new_int_datum(part.id);
+                row[11] = str_datum(&part.name.o);
+            } else {
+                row[9] = new_int_datum(0);
+            }
+        } else {
+            row[6] = new_int_datum(0);
+            row[9] = new_int_datum(0);
+        }
+        row[12] = new_int_datum(region.epoch.conf_ver);
+        row[13] = new_int_datum(region.epoch.version);
+        row[14] = new_uint_datum(region.written_bytes);
+        row[15] = new_uint_datum(region.read_bytes);
+        row[16] = new_int_datum(region.approximate_size);
+        row[17] = new_int_datum(region.approximate_keys);
+        if let Some(rs) = &region.replication_status {
+            row[18] = str_datum(&rs.state);
+            row[19] = new_int_datum(rs.state_id);
+        }
+        self.record_memory_consume(&row)?;
+        self.rows.push(row);
+        Ok(())
+    }
+
     // go-exception: X memtableRetriever.setDataFromIndexUsage (pkg/statistics/handle/usage/indexusage is permanently X; TIDB_INDEX_USAGE remains blocked before open() pending owner decision in specs/D12.13-infoschema-reader/runtime-local-diag-spec.md §5.2)
+}
+
+/// Parses an RFC 3339 timestamp string from PD HTTP JSON into a MySQL `DATETIME(0)` matching
+/// Go's `json.Unmarshal` into `time.Time` followed by `types.NewTime(types.FromGoTime(t), TypeDatetime, DefaultFsp)`.
+// glue: PD HTTP RFC3339 timestamp -> MySQL DATETIME(0) converter for dataForTiKVStoreStatus
+fn parse_pd_rfc3339_datetime(raw: &str) -> Result<tidb_types::time::Time, Error> {
+    let go_t = if raw.is_empty() {
+        gotime::Time::default()
+    } else {
+        gotime::Time::parse_strict_rfc3339(raw)
+            .map_err(|e| tidb_base::errors::new(format!("invalid PD timestamp '{raw}': {e}")))?
+    };
+    Ok(tidb_types::time::new_time(
+        tidb_types::time::from_go_time(&go_t),
+        mysql::TypeDatetime,
+        0,
+    ))
+}
+
+/// Decodes a hexadecimal region key string from PD HTTP JSON (matching Go `hex.DecodeString`).
+// glue: hex.DecodeString helper for getRegionsInfoForSingleTable
+fn decode_hex_key(s: &str) -> Result<Vec<u8>, Error> {
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(tidb_base::errors::new(format!(
+            "encoding/hex: odd length hex string: {s}"
+        )));
+    }
+    let hex_val = |b: u8| -> Result<u8, Error> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(tidb_base::errors::new(format!(
+                "encoding/hex: invalid byte: {:#x}",
+                b
+            ))),
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        out.push((hex_val(pair[0])? << 4) | hex_val(pair[1])?);
+    }
+    Ok(out)
 }
 
 /// Formats a label map into Go's `stringutil.BuildStringFromLabels` sorted `k1=v1,k2=v2` form
@@ -4988,5 +5287,683 @@ mod tests {
         assert_eq!(srv_rows[1][2].get_int64(), 4001);
         assert_eq!(srv_rows[1][7].get_string(), b"role=read-only,zone=us-east");
         assert!(srv_ret.retrieve().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn csd2a_tikv_store_and_region_status_retrievers() {
+        use std::time::Duration;
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem, DiagStorage,
+            DiagStoreMeta,
+        };
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+        use tidb_model::{DBInfo, PartitionDefinition, PartitionInfo};
+
+        struct MockDiagStore {
+            responses: HashMap<String, DiagHttpResponse>,
+            expose_diag: bool,
+        }
+
+        impl DiagStorage for MockDiagStore {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(vec!["http://127.0.0.1:2379".to_owned()]) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                path: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                let resp = self
+                    .responses
+                    .get(path)
+                    .cloned()
+                    .unwrap_or(DiagHttpResponse {
+                        status: 404,
+                        body: format!("missing mock path: {path}").into_bytes(),
+                    });
+                Box::pin(async move { Ok(resp) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+        }
+
+        impl Storage for MockDiagStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "mock-csd2a".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "mock-csd2a".to_owned()
+            }
+            fn describe(&self) -> String {
+                "mock-csd2a".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                self.expose_diag.then_some(self as &dyn DiagStorage)
+            }
+        }
+
+        let t1 = Arc::new(TableInfo {
+            id: 100,
+            name: CIStr::new("t1"),
+            state: StatePublic,
+            ..TableInfo::default()
+        });
+        let p0 = PartitionDefinition {
+            id: 201,
+            name: CIStr::new("p0"),
+            ..PartitionDefinition::default()
+        };
+        let p1 = PartitionDefinition {
+            id: 202,
+            name: CIStr::new("p1"),
+            ..PartitionDefinition::default()
+        };
+        let t_part = Arc::new(TableInfo {
+            id: 200,
+            name: CIStr::new("tp"),
+            state: StatePublic,
+            partition: Some(Box::new(PartitionInfo {
+                enable: true,
+                definitions: Some(vec![p0.clone(), p1.clone()]),
+                ..PartitionInfo::default()
+            })),
+            ..TableInfo::default()
+        });
+        let mut db = DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..DBInfo::default()
+        };
+        db.deprecated.tables = Some(vec![Arc::clone(&t1), Arc::clone(&t_part)]);
+
+        let mut builder = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        builder
+            .init_with_db_infos(vec![db.clone()], Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        let is = Arc::new(builder.build(u64::MAX).await);
+
+        let db_arc = Arc::new(db);
+        let t1_range = tidb_store::driver::helper::new_table_with_key_range(
+            Arc::clone(&db_arc),
+            Arc::clone(&t1),
+        );
+        let phys_hex_range = |phys_id: i64| -> (String, String) {
+            let (sk_raw, ek_raw) = tidb_tablecodec::tablecodec::get_table_handle_key_range(phys_id);
+            let mut enc_sk = Vec::new();
+            tidb_codec::bytes::encode_bytes(&mut enc_sk, &sk_raw);
+            let mut enc_ek = Vec::new();
+            tidb_codec::bytes::encode_bytes(&mut enc_ek, &ek_raw);
+            let to_hex = |b: &[u8]| -> String {
+                let mut s = String::with_capacity(b.len() * 2);
+                for &byte in b {
+                    use std::fmt::Write as _;
+                    let _ = write!(s, "{byte:02X}");
+                }
+                s
+            };
+            (to_hex(&enc_sk), to_hex(&enc_ek))
+        };
+        let (p0_sk, p0_ek) = phys_hex_range(201);
+        let (p1_sk, p1_ek) = phys_hex_range(202);
+        let stores_json = serde_json::json!({
+            "count": 2,
+            "stores": [
+                {
+                    "store": {
+                        "id": 1,
+                        "address": "127.0.0.1:20160",
+                        "state": 0,
+                        "state_name": "Up",
+                        "labels": null,
+                        "version": "8.5.8"
+                    },
+                    "status": {
+                        "capacity": "100GiB",
+                        "available": "90GiB",
+                        "leader_count": 5,
+                        "leader_weight": 1.0,
+                        "leader_score": 5.0,
+                        "leader_size": 10,
+                        "region_count": 7,
+                        "region_weight": 1.0,
+                        "region_score": 7.0,
+                        "region_size": 14,
+                        "start_ts": "2026-12-18T01:02:03Z",
+                        "last_heartbeat_ts": "2026-12-18T04:05:06+08:00",
+                        "uptime": "3h"
+                    }
+                },
+                {
+                    "store": {
+                        "id": 2,
+                        "address": "127.0.0.1:20161",
+                        "state": 0,
+                        "state_name": "Up",
+                        "labels": [{"key": "zone", "value": "z1"}],
+                        "version": "8.5.8"
+                    },
+                    "status": {
+                        "capacity": "100GiB",
+                        "available": "80GiB",
+                        "start_ts": "2026-12-18T00:00:00Z",
+                        "last_heartbeat_ts": "2026-12-18T00:00:01Z",
+                        "uptime": "1s"
+                    }
+                }
+            ]
+        });
+        let regions_json = serde_json::json!({
+            "count": 2,
+            "regions": [
+                {
+                    "id": 10,
+                    "start_key": "",
+                    "end_key": "00",
+                    "epoch": {"conf_ver": 1, "version": 2},
+                    "written_bytes": 11,
+                    "read_bytes": 22,
+                    "approximate_size": 3,
+                    "approximate_keys": 4,
+                    "replication_status": {"state": "SYNC", "state_id": 7}
+                },
+                {
+                    "id": 20,
+                    "start_key": t1_range.get_start_key(),
+                    "end_key": t1_range.get_end_key(),
+                    "epoch": {"conf_ver": 3, "version": 4},
+                    "written_bytes": 55,
+                    "read_bytes": 66,
+                    "approximate_size": 7,
+                    "approximate_keys": 8
+                }
+            ]
+        });
+
+        let mut responses = HashMap::new();
+        responses.insert(
+            "/pd/api/v1/stores".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: serde_json::to_vec(&stores_json).unwrap(),
+            },
+        );
+        responses.insert(
+            "/pd/api/v1/regions".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: serde_json::to_vec(&regions_json).unwrap(),
+            },
+        );
+        // Register per-table/partition PD HTTP key-range lookup endpoints.
+        let register_single_table_range =
+            |responses: &mut HashMap<String, DiagHttpResponse>,
+             phys_id: i64,
+             region_id: i64,
+             reg_sk_hex: &str,
+             reg_ek_hex: &str| {
+                let (sk_raw, ek_raw) =
+                    tidb_tablecodec::tablecodec::get_table_handle_key_range(phys_id);
+                let mut enc_sk = Vec::new();
+                tidb_codec::bytes::encode_bytes(&mut enc_sk, &sk_raw);
+                let mut enc_ek = Vec::new();
+                tidb_codec::bytes::encode_bytes(&mut enc_ek, &ek_raw);
+                let sk_esc = String::from_utf8_lossy(&tidb_base::gostd::url::query_escape(&enc_sk))
+                    .into_owned();
+                let ek_esc = String::from_utf8_lossy(&tidb_base::gostd::url::query_escape(&enc_ek))
+                    .into_owned();
+                let region_val = serde_json::json!({
+                    "id": region_id,
+                    "start_key": reg_sk_hex,
+                    "end_key": reg_ek_hex,
+                    "epoch": {"conf_ver": 1, "version": 1},
+                    "written_bytes": 1,
+                    "read_bytes": 2,
+                    "approximate_size": 3,
+                    "approximate_keys": 4
+                });
+                responses.insert(
+                    format!("/pd/api/v1/region/key/{sk_esc}"),
+                    DiagHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&region_val).unwrap(),
+                    },
+                );
+                responses.insert(
+                    format!("/pd/api/v1/region/key/{ek_esc}"),
+                    DiagHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&region_val).unwrap(),
+                    },
+                );
+                let decoded_sk = decode_hex_key(reg_sk_hex).unwrap();
+                let decoded_ek = decode_hex_key(reg_ek_hex).unwrap();
+                let range_sk_esc =
+                    String::from_utf8_lossy(&tidb_base::gostd::url::query_escape(&decoded_sk))
+                        .into_owned();
+                let range_ek_esc =
+                    String::from_utf8_lossy(&tidb_base::gostd::url::query_escape(&decoded_ek))
+                        .into_owned();
+                responses.insert(
+                    format!(
+                        "/pd/api/v1/regions/key?key={range_sk_esc}&end_key={range_ek_esc}&limit=-1"
+                    ),
+                    DiagHttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "count": 1,
+                            "regions": [region_val],
+                        }))
+                        .unwrap(),
+                    },
+                );
+            };
+        register_single_table_range(
+            &mut responses,
+            100,
+            20,
+            t1_range.get_start_key(),
+            t1_range.get_end_key(),
+        );
+        register_single_table_range(&mut responses, 201, 30, &p0_sk, &p0_ek);
+        register_single_table_range(&mut responses, 202, 31, &p1_sk, &p1_ek);
+        let store: Arc<dyn Storage> = Arc::new(MockDiagStore {
+            responses,
+            expose_diag: true,
+        });
+
+        // 1. TIKV_STORE_STATUS
+        let st_tbl = is
+            .table_by_name_resident(
+                &CIStr::new("INFORMATION_SCHEMA"),
+                &CIStr::new(TableTiKVStoreStatus),
+            )
+            .unwrap()
+            .expect("TIKV_STORE_STATUS registered");
+        let st_meta = Arc::clone(st_tbl.meta());
+        let st_cols = st_meta.columns.as_deref().unwrap_or(&[]).to_vec();
+        let mut st_ret = MemTableRetriever::new(
+            Arc::clone(&st_meta),
+            st_cols.clone(),
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        )
+        .with_storage(Some(Arc::clone(&store)), Some(Arc::clone(&is)));
+        let st_rows = st_ret.retrieve().await.unwrap();
+        assert_eq!(st_rows.len(), 2);
+        assert_eq!(st_rows[0][0].get_int64(), 1);
+        assert_eq!(st_rows[0][4].get_mysql_json().to_string(), "null");
+        assert_eq!(
+            st_rows[0][16].get_mysql_time().string(),
+            b"2026-12-18 01:02:03"
+        );
+        assert_eq!(
+            st_rows[0][17].get_mysql_time().string(),
+            b"2026-12-18 04:05:06"
+        );
+        assert_eq!(
+            st_rows[1][4].get_mysql_json().to_string(),
+            r#"[{"key": "zone", "value": "z1"}]"#
+        );
+
+        // Non-TiKV storage returns exact Go error message.
+        let mut st_no_tikv = MemTableRetriever::new(
+            st_meta,
+            st_cols,
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        );
+        assert_eq!(
+            st_no_tikv.retrieve().await.unwrap_err().to_string(),
+            "Information about TiKV store status can be gotten only when the storage is TiKV"
+        );
+
+        // 2. TIKV_REGION_STATUS (full scan + non-TiKV error + privilege filter)
+        let rg_tbl = is
+            .table_by_name_resident(
+                &CIStr::new("INFORMATION_SCHEMA"),
+                &CIStr::new(TableTiKVRegionStatus),
+            )
+            .unwrap()
+            .expect("TIKV_REGION_STATUS registered");
+        let rg_meta = Arc::clone(rg_tbl.meta());
+        let rg_cols = rg_meta.columns.as_deref().unwrap_or(&[]).to_vec();
+        let mut rg_ret = MemTableRetriever::new(
+            Arc::clone(&rg_meta),
+            rg_cols.clone(),
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        )
+        .with_storage(Some(Arc::clone(&store)), Some(Arc::clone(&is)));
+        let rg_rows = rg_ret.retrieve().await.unwrap();
+        assert_eq!(rg_rows.len(), 2);
+        assert_eq!(rg_rows[0][0].get_int64(), 10);
+        assert!(rg_rows[0][3].is_null());
+        assert_eq!(rg_rows[0][6].get_int64(), 0);
+        assert_eq!(rg_rows[0][9].get_int64(), 0);
+        assert_eq!(rg_rows[0][18].get_string(), b"SYNC");
+        assert_eq!(rg_rows[0][19].get_int64(), 7);
+        assert_eq!(rg_rows[1][0].get_int64(), 20);
+        assert_eq!(rg_rows[1][3].get_int64(), 100);
+        assert_eq!(rg_rows[1][4].get_string(), b"test");
+        assert_eq!(rg_rows[1][5].get_string(), b"t1");
+        assert_eq!(rg_rows[1][14].get_uint64(), 55);
+        assert!(rg_rows[1][18].is_null());
+
+        // Non-TiKV storage error on TIKV_REGION_STATUS.
+        let mut rg_no_tikv = MemTableRetriever::new(
+            Arc::clone(&rg_meta),
+            rg_cols.clone(),
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        );
+        assert_eq!(
+            rg_no_tikv.retrieve().await.unwrap_err().to_string(),
+            "Information about TiKV region status can be gotten only when the storage is TiKV"
+        );
+
+        // Privilege filtering: user without privileges on test.t1 still sees unmapped region 10.
+        struct DenyT1Priv;
+        impl PrivilegeManager for DenyT1Priv {
+            fn request_verification(
+                &self,
+                _: &[tidb_parser::auth::RoleIdentity],
+                db: &str,
+                table: &str,
+                _: &str,
+                _: tidb_base::mysql::PrivilegeType,
+            ) -> bool {
+                !(db == "test" && table == "t1")
+            }
+            fn request_verification_with_user(
+                &self,
+                db: &str,
+                table: &str,
+                _: &str,
+                _: tidb_base::mysql::PrivilegeType,
+                _: Option<&tidb_parser::auth::UserIdentity>,
+            ) -> bool {
+                !(db == "test" && table == "t1")
+            }
+            fn request_dynamic_verification(
+                &self,
+                _: &[tidb_parser::auth::RoleIdentity],
+                _: &str,
+                _: bool,
+            ) -> bool {
+                false
+            }
+            fn request_dynamic_verification_with_user(
+                &self,
+                _: &str,
+                _: bool,
+                _: Option<&tidb_parser::auth::UserIdentity>,
+            ) -> bool {
+                false
+            }
+            fn db_is_visible(&self, _: &[tidb_parser::auth::RoleIdentity], _: &str) -> bool {
+                true
+            }
+        }
+        let mut rg_priv = MemTableRetriever::new(
+            Arc::clone(&rg_meta),
+            rg_cols.clone(),
+            None,
+            Arc::clone(&is),
+            Some(Arc::new(DenyT1Priv)),
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        )
+        .with_storage(Some(Arc::clone(&store)), Some(Arc::clone(&is)));
+        let priv_rows = rg_priv.retrieve().await.unwrap();
+        assert_eq!(priv_rows.len(), 1);
+        assert_eq!(priv_rows[0][0].get_int64(), 10);
+
+        // Helper to build a TiKVRegionStatusExtractor populated with TABLE_ID IN (...).
+        let build_tid_extractor = |table_ids: &[i64]| -> Box<dyn MemTablePredicateExtractor> {
+            use tidb_expression::ast_funcs as ast;
+            use tidb_expression::scalar_function::new_function;
+            use tidb_expression::{Column, Constant, Expr, ExprRef, new_schema};
+            use tidb_planner::PlanCtx;
+            use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+            use tidb_types::field_name::FieldName;
+            struct Csd2aTestAcc;
+            impl GlobalVarAccessor for Csd2aTestAcc {
+                fn get_global_sys_var(&self, _: &str) -> Result<String, Error> {
+                    Ok(String::new())
+                }
+                fn set_global_sys_var_only(
+                    &mut self,
+                    _: &str,
+                    _: &str,
+                    _: bool,
+                ) -> Result<(), Error> {
+                    Ok(())
+                }
+                fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+                    Ok(String::new())
+                }
+                fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+                    Ok(())
+                }
+            }
+            let mut vars = SessionVars::new(Box::new(Csd2aTestAcc));
+            let ctx = PlanCtx::new(
+                &mut vars,
+                tidb_sessionctx::exprstatic::new_expr_context(vec![]),
+            );
+            let bctx = tidb_sessionctx::exprstatic::new_expr_context(vec![]);
+            let ft = tidb_types::field_type::new_field_type(mysql::TypeLonglong);
+            let col: ExprRef = Arc::new(Expr::Column(Column {
+                unique_id: 1,
+                ret_type: Arc::new(ft.clone()),
+                ..Column::default()
+            }));
+            let schema = new_schema(vec![Arc::new(Column {
+                unique_id: 1,
+                ret_type: Arc::new(ft.clone()),
+                ..Column::default()
+            })]);
+            let names = vec![Arc::new(FieldName {
+                col_name: CIStr::new("TABLE_ID"),
+                ..FieldName::default()
+            })];
+            let mut args = vec![col];
+            for &id in table_ids {
+                args.push(Arc::new(Expr::Constant(Constant::new(
+                    new_int_datum(id),
+                    ft.clone(),
+                ))));
+            }
+            let pred = new_function(
+                &*bctx,
+                ast::In,
+                tidb_types::field_type::new_field_type(mysql::TypeTiny),
+                args,
+            )
+            .unwrap();
+            let mut ex = TiKVRegionStatusExtractor::default();
+            let rem = ex.extract(&ctx, &schema, &names, vec![pred]).unwrap();
+            assert!(rem.is_empty());
+            Box::new(ex)
+        };
+
+        // 3. WHERE TABLE_ID IN (100, 9999): skips missing 9999, fetches t1 (region 20).
+        let mut rg_t1_miss = MemTableRetriever::new(
+            Arc::clone(&rg_meta),
+            rg_cols.clone(),
+            Some(build_tid_extractor(&[100, 9999])),
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        )
+        .with_storage(Some(Arc::clone(&store)), Some(Arc::clone(&is)));
+        let t1_miss_rows = rg_t1_miss.retrieve().await.unwrap();
+        assert_eq!(t1_miss_rows.len(), 1);
+        assert_eq!(t1_miss_rows[0][0].get_int64(), 20);
+        assert_eq!(t1_miss_rows[0][3].get_int64(), 100);
+        assert_eq!(t1_miss_rows[0][9].get_int64(), 0);
+
+        // 4. WHERE TABLE_ID = 9999 (all missing) -> 0 rows.
+        let mut rg_all_miss = MemTableRetriever::new(
+            Arc::clone(&rg_meta),
+            rg_cols.clone(),
+            Some(build_tid_extractor(&[9999])),
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        )
+        .with_storage(Some(Arc::clone(&store)), Some(Arc::clone(&is)));
+        assert!(rg_all_miss.retrieve().await.unwrap().is_empty());
+
+        // 5. WHERE TABLE_ID = 200 (partitioned table tp: merges p0=201 & p1=202).
+        let mut rg_part = MemTableRetriever::new(
+            rg_meta,
+            rg_cols,
+            Some(build_tid_extractor(&[200])),
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        )
+        .with_storage(Some(store), Some(is));
+        let part_rows = rg_part.retrieve().await.unwrap();
+        assert_eq!(part_rows.len(), 2);
+        assert_eq!(part_rows[0][0].get_int64(), 30);
+        assert_eq!(part_rows[0][3].get_int64(), 200);
+        assert_eq!(part_rows[0][5].get_string(), b"tp");
+        assert_eq!(part_rows[0][9].get_int64(), 1);
+        assert_eq!(part_rows[0][10].get_int64(), 201);
+        assert_eq!(part_rows[0][11].get_string(), b"p0");
+        assert_eq!(part_rows[1][0].get_int64(), 31);
+        assert_eq!(part_rows[1][3].get_int64(), 200);
+        assert_eq!(part_rows[1][9].get_int64(), 1);
+        assert_eq!(part_rows[1][10].get_int64(), 202);
+        assert_eq!(part_rows[1][11].get_string(), b"p1");
     }
 }

@@ -42,6 +42,7 @@ protobuf = { workspace = true }
 tidb-model = { workspace = true }
 tidb-tablecodec = { workspace = true }
 parking_lot = "0.12"
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 # distsql (D07.3): async SelectResult trait, zero-copy chunk bytes, metrics, types, chunk
 # decoding, datum decoding, DistSQLContext, InfoSchema placement check.

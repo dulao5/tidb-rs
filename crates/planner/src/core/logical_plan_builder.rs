@@ -8563,7 +8563,7 @@ impl<'ast> PlanBuilder<'ast> {
             InfoSchemaViewsExtractor,
         };
         use crate::core::memtable_predicate_extractor::{
-            MemTablePredicateExtractor, StatementsSummaryExtractor,
+            MemTablePredicateExtractor, StatementsSummaryExtractor, TiKVRegionStatusExtractor,
         };
         use tidb_infoschema::memtables::{
             TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
@@ -8576,8 +8576,8 @@ impl<'ast> PlanBuilder<'ast> {
             TableSchemata, TableSequences, TableStatementsSummary, TableStatementsSummaryEvicted,
             TableStatementsSummaryHistory, TableStatistics, TableTablePrivileges, TableTables,
             TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
-            TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo,
-            TableViews,
+            TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes,
+            TableUserPrivileges, TableVariablesInfo, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -8615,6 +8615,9 @@ impl<'ast> PlanBuilder<'ast> {
                     ),
                     // Ported extractor-less INFORMATION_SCHEMA tables (`p.Extractor == nil` in Go
                     // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4 + RL1–RL2).
+                    TableTiKVRegionStatus => {
+                        (true, Some(Box::new(TiKVRegionStatusExtractor::default())))
+                    }
                     TableEngines
                     | TableCharacterSets
                     | TableCollations
@@ -8640,7 +8643,8 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableDeadlocks
                     | TableRunawayWatches
                     | TableMetricTables
-                    | TableTiDBServersInfo => (true, None),
+                    | TableTiDBServersInfo
+                    | TableTiKVStoreStatus => (true, None),
                     _ => (false, None),
                 }
             } else {
