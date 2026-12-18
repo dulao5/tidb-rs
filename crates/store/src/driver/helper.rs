@@ -426,7 +426,7 @@ impl Helper {
 
 /// Optional schema filter predicate passed to `GetTablesInfoWithKeyRange` /
 /// `GetRegionsTableInfo` (e.g. `Helper::filter_mem_dbs`).
-pub type DbFilter<'a> = &'a dyn Fn(Vec<Arc<DBInfo>>) -> Vec<Arc<DBInfo>>;
+pub type DbFilter<'a> = &'a (dyn Fn(Vec<Arc<DBInfo>>) -> Vec<Arc<DBInfo>> + Sync);
 
 /// FrameItem includes a table/index frame matched from a region key (`helper.FrameItem`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
