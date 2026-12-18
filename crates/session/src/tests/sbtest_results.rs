@@ -5559,11 +5559,11 @@ fn no_steal_stats_syncload_does_not_block_worker() {
         );
 
         // Part 2: Timeout paths on the 1-worker runtime:
-        // - `s_long` (sync_wait=1500ms) opens a 400ms singleflight group (`group_deadline = +1500ms`).
+        // - `s_long` (sync_wait=1500ms) opens a 600ms singleflight group (`group_deadline = +1500ms`).
         // - `s_short` (sync_wait=100ms) joins the SAME singleflight group 20ms later; its
         //   `stmt_deadline` expires strictly before `group_deadline`, triggering
         //   `sync load stats timeout` warning fallback (`StatsLoadPseudoTimeout=true`), while
-        //   peer `SELECT 1` runs unblocked (< 90ms) and `s_long` still loads the histogram!
+        //   peer `SELECT 1` runs unblocked (< 120ms) and `s_long` still loads the histogram!
         let hist_reads2 = Arc::new(AtomicUsize::new(0));
         let is_provider2 = {
             let is_c = Arc::clone(&is);
@@ -5572,7 +5572,7 @@ fn no_steal_stats_syncload_does_not_block_worker() {
         let reader2 = Arc::new(SlowSyncLoadReader {
             table_id,
             hist_reads: Arc::clone(&hist_reads2),
-            delay: Duration::from_millis(400),
+            delay: Duration::from_millis(600),
             io_pool: None,
         });
         let handle2 = new_handle(Duration::from_millis(50), reader2, Some(is_provider2)).unwrap();
@@ -5639,9 +5639,12 @@ fn no_steal_stats_syncload_does_not_block_worker() {
                         "timeout fallback peer SELECT 1 stalled until {peer_done_at:?} (>= 120ms)"
                     ));
                 }
-                if short_done_at >= Duration::from_millis(300) {
+                // Allow headroom for debug-build DWARF backtrace symbolization inside
+                // `log_err_verbose!` on timeout while still proving `s_short` finished
+                // strictly before `s_long`'s 600ms load completed.
+                if short_done_at >= Duration::from_millis(450) {
                     return Err(format!(
-                        "short sync_wait=100ms took {short_done_at:?} (>= 300ms; expected ~120ms)"
+                        "short sync_wait=100ms took {short_done_at:?} (>= 450ms; expected < 450ms, well before 600ms load)"
                     ));
                 }
                 let warns = s_short.core.sctx.vars.stmt_ctx().get_warnings();
@@ -5670,4 +5673,202 @@ fn no_steal_stats_syncload_does_not_block_worker() {
             panic!("topology={topology:?} timeout part: {msg}");
         }
     }
+}
+
+#[test]
+fn csd6_cluster_and_tidb_servers_info_uncorrelated_subqueries() {
+    use std::time::Duration;
+    use tidb_kv::diag::{
+        DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+        DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem, DiagStorage, DiagStoreMeta,
+    };
+    use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+    use tidb_kv::version::Version;
+
+    struct MockDiagStore {
+        inner: Arc<MockStore>,
+    }
+    impl DiagStorage for MockDiagStore {
+        fn get_all_stores<'a>(&'a self, _: bool) -> KvFuture<'a, Vec<DiagStoreMeta>> {
+            Box::pin(async {
+                Ok(vec![DiagStoreMeta {
+                    id: 1,
+                    address: "10.0.0.3:20160".into(),
+                    status_address: "10.0.0.3:20180".into(),
+                    version: "v8.5.8".into(),
+                    git_hash: "tikv-hash".into(),
+                    start_timestamp: 1_700_000_000,
+                    state: 0,
+                    ..DiagStoreMeta::default()
+                }])
+            })
+        }
+        fn get_cached_tikv_stores<'a>(&'a self) -> KvFuture<'a, Vec<DiagStoreMeta>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn get_store<'a>(&'a self, _: u64) -> KvFuture<'a, DiagStoreMeta> {
+            Box::pin(async { Err(tidb_base::errors::new("unused")) })
+        }
+        fn get_region_by_id<'a>(&'a self, _: u64) -> KvFuture<'a, Option<DiagRegionInfo>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn get_members<'a>(&'a self) -> KvFuture<'a, DiagPdMembers> {
+            Box::pin(async { Ok(DiagPdMembers::default()) })
+        }
+        fn pd_http_urls<'a>(&'a self) -> KvFuture<'a, Vec<String>> {
+            Box::pin(async { Ok(vec!["http://10.0.0.2:2379".into()]) })
+        }
+        fn pd_http_get<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [(&'a str, &'a str)],
+            _: Option<&'a [u8]>,
+            _: Duration,
+        ) -> KvFuture<'a, DiagHttpResponse> {
+            Box::pin(async {
+                Ok(DiagHttpResponse {
+                    status: 404,
+                    body: b"not found".to_vec(),
+                })
+            })
+        }
+        fn http_get_node<'a>(
+            &'a self,
+            _addr: &'a str,
+            path: &'a str,
+            _: &'a [(&'a str, &'a str)],
+            _: Option<&'a [u8]>,
+            _: Duration,
+        ) -> KvFuture<'a, DiagHttpResponse> {
+            let resp = match path {
+                "/pd/api/v1/status" => DiagHttpResponse {
+                    status: 200,
+                    body:
+                        br#"{"version":"v8.5.8","git_hash":"pd-hash","start_timestamp":1700000000}"#
+                            .to_vec(),
+                },
+                "/pd/api/v1/config" => DiagHttpResponse {
+                    status: 200,
+                    body: br#"{"log":{"level":"info"},"name":"pd1"}"#.to_vec(),
+                },
+                _ => DiagHttpResponse {
+                    status: 404,
+                    body: b"not found".to_vec(),
+                },
+            };
+            Box::pin(async move { Ok(resp) })
+        }
+        fn list_resource_groups<'a>(&'a self) -> KvFuture<'a, Vec<DiagResourceGroup>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn get_lock_wait_info<'a>(
+            &'a self,
+            _: &'a str,
+            _: Duration,
+        ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn get_ti_flash_system_table<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: Duration,
+        ) -> KvFuture<'a, Vec<u8>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn fetch_server_info<'a>(
+            &'a self,
+            _: &'a str,
+            _: i32,
+            _: Duration,
+        ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn search_log<'a>(
+            &'a self,
+            _: &'a str,
+            _: DiagSearchLogRequest,
+        ) -> KvFuture<'a, DiagLogStream> {
+            Box::pin(async { Err(tidb_base::errors::new("unused")) })
+        }
+    }
+    impl Storage for MockDiagStore {
+        fn begin<'a>(&'a self, opts: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+            self.inner.begin(opts)
+        }
+        fn get_snapshot(&self, ver: Version) -> Arc<dyn Snapshot> {
+            self.inner.get_snapshot(ver)
+        }
+        fn get_client(&self) -> Arc<dyn Client> {
+            self.inner.get_client()
+        }
+        fn uuid(&self) -> String {
+            self.inner.uuid()
+        }
+        fn name(&self) -> String {
+            self.inner.name()
+        }
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn current_version<'a>(&'a self, txn_scope: &'a str) -> KvFuture<'a, Version> {
+            self.inner.current_version(txn_scope)
+        }
+        fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
+            self.inner.get_min_safe_ts(txn_scope)
+        }
+        fn close(&self) -> Result<(), Error> {
+            self.inner.close()
+        }
+        fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+            Some(self)
+        }
+    }
+
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let inner = MockStore::new(10);
+    let diag_store: Arc<dyn Storage> = Arc::new(MockDiagStore {
+        inner: Arc::clone(&inner),
+    });
+    let mut s = Session::with_store(
+        Dialect::MySQL,
+        Box::new(Defaults),
+        diag_store,
+        inner as Arc<dyn Oracle>,
+    );
+    s.core.sctx.set_connection_id(1);
+    s.set_domain_info_schema(sysbench_info_schema());
+    s.vars_mut().current_db = "test".to_owned();
+
+    // 1. CLUSTER_INFO in scalar subquery & EXISTS (previously failed with 1105 "storage is not an etcd backend").
+    let (_, rows) = run_text(
+        &mut s,
+        "SELECT (SELECT COUNT(*) FROM INFORMATION_SCHEMA.CLUSTER_INFO)",
+    )
+    .unwrap();
+    assert_eq!(rows, vec![vec!["3"]]);
+
+    let (_, rows) = run_text(
+        &mut s,
+        "SELECT 1 FROM DUAL WHERE EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.CLUSTER_INFO)",
+    )
+    .unwrap();
+    assert_eq!(rows, vec![vec!["1"]]);
+
+    // 2. CLUSTER_CONFIG in scalar subquery.
+    let (_, rows) = run_text(
+        &mut s,
+        "SELECT (SELECT COUNT(*) FROM INFORMATION_SCHEMA.CLUSTER_CONFIG WHERE TYPE='pd')",
+    )
+    .unwrap();
+    assert_eq!(rows, vec![vec!["2"]]);
+
+    // 3. TIDB_SERVERS_INFO in scalar subquery (previously returned 0 because SubquerySessionCtx didn't forward fetch_all_server_info).
+    let (_, rows) = run_text(
+        &mut s,
+        "SELECT (SELECT COUNT(*) FROM INFORMATION_SCHEMA.TIDB_SERVERS_INFO)",
+    )
+    .unwrap();
+    assert_eq!(rows, vec![vec!["1"]]);
 }

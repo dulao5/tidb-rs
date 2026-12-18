@@ -47,7 +47,8 @@ use tidb_base::gostd::is_one_of;
 use tidb_base::mysql::{
     DefaultCharset, DefaultCollationName, DeletePriv, ExtendedPriv, LockTablesPriv, MaxRealWidth,
     NotNullFlag, PrivilegeType, RangeGraph, SQLMode, SelectPriv, ShowViewPriv, TypeDouble,
-    TypeLonglong, TypeNull, TypeTiny, TypeVarchar, UpdatePriv, has_not_null_flag, has_pri_key_flag,
+    TypeLonglong, TypeNull, TypeTiny, TypeVarchar, UnsignedFlag, UpdatePriv, has_not_null_flag,
+    has_pri_key_flag,
 };
 use tidb_chunk::Row;
 use tidb_expression::aggregation::{
@@ -55,8 +56,13 @@ use tidb_expression::aggregation::{
 };
 use tidb_expression::builtin_cast::try_push_cast_into_control_function_for_hybrid_type;
 use tidb_expression::builtin_compare::{get_accurate_cmp_type, get_cmp_function};
+use tidb_expression::builtin_grouping::{GROUPING_MODE_BIT_AND, GROUPING_MODE_NUMERIC_SET};
 use tidb_expression::constant::{Constant, new_zero};
-use tidb_expression::expression::{EvalState, split_cnf_items};
+use tidb_expression::expression::{EvalState, TraverseAction, split_cnf_items};
+use tidb_expression::grouping_sets::{
+    adjust_nullability_from_grouping_sets, deduplicate_gby_expression, restore_gby_expression,
+    rollup_grouping_sets,
+};
 use tidb_expression::scalar_function::{new_function, new_function_base};
 use tidb_expression::simple_rewriter::{
     column_name_orig_col_name, column_name_string, find_field_name, find_field_name_idx_by_col_name,
@@ -111,7 +117,8 @@ use crate::core::rule::logical_rules::{
     FlagBuildKeyInfo, FlagConstantPropagation, FlagDecorrelate, FlagDeriveTopNFromWindow,
     FlagEliminateAgg, FlagEliminateOuterJoin, FlagEliminateProjection, FlagGcSubstitute,
     FlagJoinReOrder, FlagMaxMinEliminate, FlagPredicatePushDown, FlagPredicateSimplification,
-    FlagPruneColumns, FlagPushDownAgg, FlagPushDownTopN, FlagSemiJoinRewrite, FlagSkewDistinctAgg,
+    FlagPruneColumns, FlagPushDownAgg, FlagPushDownTopN, FlagResolveExpand, FlagSemiJoinRewrite,
+    FlagSkewDistinctAgg,
 };
 use crate::core::util::{AggregateFuncExtractor, WindowFuncExtractor, table_has_dirty_content};
 use crate::hint::hint::{
@@ -123,7 +130,7 @@ use crate::hint::{
 };
 use crate::logicalop::{
     CTEClass, DataSource, FrameBound, JoinType, LogicalAggregation, LogicalApply, LogicalCTE,
-    LogicalCTETable, LogicalJoin, LogicalLimit, LogicalMaxOneRow, LogicalProjection,
+    LogicalCTETable, LogicalExpand, LogicalJoin, LogicalLimit, LogicalMaxOneRow, LogicalProjection,
     LogicalSelection, LogicalSort, LogicalTableDual, LogicalTopN, LogicalWindow, WindowFrame,
 };
 use crate::planctx::PlanCtx;
@@ -544,6 +551,130 @@ fn schema_of(arena: &PlanArena, p: PlanId) -> &Schema {
 // glue: p.OutputNames() over the arena (N1)
 fn names_of(arena: &PlanArena, p: PlanId) -> &NameSlice {
     arena.get(p).output_names(arena)
+}
+
+/// buildExpandFieldName names a column of the ROLLUP Expand: `ex_<name>` for a grouping set
+/// column, `ex_<expr>` for a projected expression, and the column's string for `gid` / `gpos`.
+// go: buildExpandFieldName L1
+fn build_expand_field_name(
+    ctx: &dyn tidb_expression::EvalContext,
+    expr: &ExprRef,
+    name: Option<&Arc<FieldName>>,
+    gen_name: &str,
+) -> FieldName {
+    let is_col = expr.as_column().is_some();
+    let (mut orig_tbl_name, mut orig_col_name, mut db_name, mut tbl_name) = (
+        CIStr::default(),
+        CIStr::default(),
+        CIStr::default(),
+        CIStr::default(),
+    );
+    let col_name = if !gen_name.is_empty() {
+        // for case like: gid_, gpos_
+        CIStr::new(&String::from_utf8_lossy(
+            &expr.string_with_ctx(ctx, tidb_base::errors::RedactLogDisable),
+        ))
+    } else if is_col {
+        // col ref to original col, while its nullability may be changed.
+        let name = name.expect("the field name of a grouping set column");
+        orig_tbl_name = name.orig_tbl_name.clone();
+        orig_col_name = name.orig_col_name.clone();
+        db_name = name.db_name.clone();
+        tbl_name = CIStr::new(&format!("ex_{}", name.tbl_name.o));
+        CIStr::new(&format!("ex_{}", name.col_name.o))
+    } else {
+        // Other: complicated expression.
+        CIStr::new(&format!(
+            "ex_{}",
+            String::from_utf8_lossy(
+                &expr.string_with_ctx(ctx, tidb_base::errors::RedactLogDisable)
+            )
+        ))
+    };
+    FieldName {
+        tbl_name,
+        orig_tbl_name,
+        col_name,
+        orig_col_name,
+        db_name,
+        ..FieldName::default()
+    }
+}
+
+/// resolveGroupingTraverseAction substitutes the grouping set columns of the current block's
+/// Expand into an expression.
+struct ResolveGroupingTraverseAction<'a> {
+    current_block_expand: &'a LogicalExpand,
+}
+
+impl TraverseAction for ResolveGroupingTraverseAction<'_> {
+    // go: resolveGroupingTraverseAction.Transform L1 [M-EXPR]
+    fn transform(&mut self, expr: &ExprRef) -> ExprRef {
+        match &**expr {
+            // when meeting a column, judge whether it's a relate grouping set col.
+            // eg: select a, b from t group by a, c with rollup, here a is, while b is not.
+            // in underlying Expand schema (a,b,c,a',c'), a select list should be resolved to a'.
+            PExpr::Column(_) => {
+                self.current_block_expand
+                    .try_substitute_expr_with_grouping_set_col(expr)
+                    .0
+            }
+            // select 1 in (select t2.a from t group by t2.a, b with rollup) from t2;
+            // in this case: group by item has correlated column t2.a, and it's select list contains t2.a as well.
+            PExpr::CorrelatedColumn(_) => {
+                self.current_block_expand
+                    .try_substitute_expr_with_grouping_set_col(expr)
+                    .0
+            }
+            // constant just keep it real: select 1 from t group by a, b with rollup.
+            PExpr::Constant(_) => Arc::clone(expr),
+            // scalar function just try to resolve itself first, then if not changed, trying resolve its children.
+            PExpr::ScalarFunction(_) => {
+                let (res, substituted) = self
+                    .current_block_expand
+                    .try_substitute_expr_with_grouping_set_col(expr);
+                if substituted {
+                    return res;
+                }
+                // if not changed, try to resolve it children.
+                // select a+1, grouping(b) from t group by a+1 (projected as c), b with rollup: in this case, a+1 is resolved as c as a whole.
+                // select a+1, grouping(b) from t group by a(projected as a'), b with rollup  : in this case, a+1 is resolved as a'+ 1.
+                // Go changes the arguments in place (keeping the cached hash codes).
+                let mut res = res;
+                if let PExpr::ScalarFunction(x) = Arc::make_mut(&mut res) {
+                    for i in 0..x.function.args.len() {
+                        let arg = Arc::clone(&x.function.args[i]);
+                        x.function.args[i] = self.transform(&arg);
+                    }
+                }
+                res
+            }
+        }
+    }
+}
+
+/// Go's traverse below hashes every column of `expr` (`CanonicalHashCode` in
+/// `TrySubstituteExprWithGroupingSetCol`) and caches the hash code in the `*Column`, which is
+/// the very object of `p`'s schema the rewriter returned. A later `Schema.Clone()` that
+/// re-allocates unique ids (the projection trimming the hidden columns at the end of
+/// `buildSelect`) copies that cached hash, so the projection eliminator maps the new column
+/// back to the old one. Rust expressions hold column copies, so the hash is cached on the
+/// schema's column here too.
+// glue: M-EXPR (Go *Column shared between an expression and a schema caches one hash code)
+fn cache_hash_codes_of_shared_columns(ctx: &PlanCtx<'_>, p: PlanId, expr: &ExprRef) {
+    cache_hash_codes_of_schema_columns(&ctx.arena, p, expr);
+}
+
+/// Caches the hash code of the columns of `p`'s schema that `expr` refers to: Go hashed the
+/// shared `*Column` (see `cache_hash_codes_of_shared_columns`).
+// glue: M-EXPR (Go *Column shared between an expression and a schema caches one hash code)
+pub(crate) fn cache_hash_codes_of_schema_columns(arena: &PlanArena, p: PlanId, expr: &ExprRef) {
+    let schema = schema_of(arena, p);
+    for col in extract_columns(expr) {
+        if let Some(sc) = schema.columns.iter().find(|sc| sc.same_ptr_identity(&col)) {
+            let _ = sc.hash_code();
+        }
+    }
 }
 
 /// A model `CIStr` of an AST one.
@@ -1832,9 +1963,11 @@ impl<'ast> PlanBuilder<'ast> {
         for cond in conditions {
             let (expr, np) =
                 self.rewrite_in_plan(ctx, VisitExpr::Ast(cond), *p, agg_mapper, false)?;
+            // for case: explain SELECT year+2 as y, SUM(profit) AS profit FROM sales GROUP BY year+2, year+profit WITH ROLLUP having y > 2002;
+            // In expand, we will additionally project (year+2) out as a new column, let's say grouping_col here, and we wanna it can substitute any upper layer's (year+2)
+            let expr = expr.map(|e| self.replace_grouping_func(ctx, np, e));
+
             *p = np;
-            // b.replaceGroupingFunc(expr): the query block has no Expand (ROLLUP is
-            // blocked-by:D09.4), so it returns expr.
             let Some(expr) = expr else {
                 continue;
             };
@@ -2322,7 +2455,7 @@ impl<'ast> PlanBuilder<'ast> {
             // for case: select a+1, b, sum(b), grouping(a) from t group by a, b with rollup.
             // the column inside aggregate (only sum(b) here) should be resolved to original source column,
             // while for others, just use expanded columns if exists: a'+ 1, b', group(gid)
-            // (b.replaceGroupingFunc: no Expand here, ROLLUP is blocked-by:D09.4.)
+            let new_expr = self.replace_grouping_func(ctx, np, new_expr);
 
             // For window functions in the order by clause, we will append an field for it.
             // We need rewrite the window mapper here so order by clause could find the added field.
@@ -2343,7 +2476,7 @@ impl<'ast> PlanBuilder<'ast> {
             new_names.push(Arc::new(name));
         }
         // implicitly project expand grouping set cols, if not used later, it will being pruned out in logical column pruner.
-        // (b.implicitProjectGroupingSetCols: no Expand here, ROLLUP is blocked-by:D09.4.)
+        self.implicit_project_grouping_set_cols(ctx, &mut schema, &mut new_names, &mut proj.exprs);
 
         proj.sp.set_schema(Some(schema));
         proj.sp.set_output_names(new_names);
@@ -3092,7 +3225,12 @@ impl<'ast> PlanBuilder<'ast> {
             )?;
             let it = it.expect("asScalar rewrite returns an expression");
             // for case: select a+1, b, sum(b) from t group by a+1, b with rollup order by a+1.
-            // (b.replaceGroupingFunc: no Expand here, ROLLUP is blocked-by:D09.4.)
+            // currently, we fail to resolve (a+1) in order-by to projection item (a+1), and adding
+            // another a' in the select fields instead, leading finally resolved expr is a'+1 here.
+            //
+            // Anyway, a and a' has the same column unique id, so we can do the replacement work like
+            // we did in build projection phase.
+            let it = self.replace_grouping_func(ctx, np, it);
 
             // check whether ORDER BY items show up in SELECT DISTINCT fields, see #12442
             if has_distinct && let Some(orig) = proj_exprs {
@@ -3378,6 +3516,239 @@ fn accept_agg_extractor<'a>(extractor: &mut AggregateFuncExtractor<'a>, expr: &'
 }
 
 impl<'ast> PlanBuilder<'ast> {
+    /// buildExpand builds the ROLLUP Expand operator (and the projection below it that makes
+    /// every group-by item a column); returns the Expand and the new group-by items.
+    // go: PlanBuilder.buildExpand L2 (the grouping mode follows the distinct grouping-set count, ruling R98)
+    pub fn build_expand(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        p: PlanId,
+        gby_items: Vec<ExprRef>,
+    ) -> Result<(PlanId, Vec<ExprRef>), Error> {
+        let ectx = ctx.eval_ctx();
+        self.opt_flag |= FlagResolveExpand;
+
+        // Rollup syntax require expand OP to do the data expansion, different data replica supply the different grouping layout.
+        let (distinct_gby_exprs, gby_exprs_ref_pos) = deduplicate_gby_expression(&gby_items);
+        // build another projection below.
+        let p_schema = schema_of(&ctx.arena, p).clone_schema();
+        let mut proj = LogicalProjection::init(
+            Vec::with_capacity(p_schema.len() + distinct_gby_exprs.len()),
+            ctx,
+            self.get_select_offset(),
+        );
+        // project: child's output and distinct GbyExprs in advance. (make every group-by item to be a column)
+        let mut proj_schema = p_schema.clone_schema();
+        let mut names: NameSlice = names_of(&ctx.arena, p).clone();
+        for col in &proj_schema.columns {
+            proj.exprs
+                .push(PExpr::Column(Column::clone(col)).into_ref());
+        }
+        let mut distinct_gby_col_names: NameSlice = Vec::with_capacity(distinct_gby_exprs.len());
+        let mut distinct_gby_cols: Vec<Arc<Column>> = Vec::with_capacity(distinct_gby_exprs.len());
+        for expr in &distinct_gby_exprs {
+            // distinct group expr has been resolved in resolveGby.
+            proj.exprs.push(Arc::clone(expr));
+
+            // add the newly appended names.
+            let name = if let Some(c) = expr.as_column() {
+                let idx = p_schema.column_index(c);
+                build_expand_field_name(&*ectx, expr, Some(&names[idx as usize]), "")
+            } else {
+                build_expand_field_name(&*ectx, expr, None, "")
+            };
+            let name = Arc::new(name);
+            names.push(Arc::clone(&name));
+            distinct_gby_col_names.push(name);
+
+            // since we will change the nullability of source col, proj it with a new col id.
+            let col = Arc::new(Column {
+                unique_id: ctx.vars.alloc_plan_column_id(),
+                // clone it rather than using it directly,
+                ret_type: Arc::new(expr.get_type(&*ectx).into_owned()),
+                ..Column::default()
+            });
+
+            proj_schema.append([Arc::clone(&col)]);
+            distinct_gby_cols.push(col);
+        }
+        let mut new_gby_items = restore_gby_expression(&distinct_gby_cols, &gby_exprs_ref_pos);
+
+        // build expand.
+        let mut rollup_grouping_sets = rollup_grouping_sets(&new_gby_items);
+        // eg: <a,b,c> with rollup => {},{a},{a,b},{a,b,c}
+        // for every grouping set above, we should individually set those not-needed grouping-set col as null value.
+        let mut expand_schema = proj_schema.clone_schema();
+        adjust_nullability_from_grouping_sets(&rollup_grouping_sets, &mut expand_schema);
+        // Go aliasing (M-FT): grouping_sets.go:506 clears NotNullFlag on the *FieldType that the
+        // Proj4Expand schema, DistinctGroupByCol, RollupGroupingSets and newGbyItems share
+        // with the Expand schema; copy the cleared flags to them by UniqueID (D09.4 spec §5).
+        let cleared: HashMap<i64, Arc<FieldType>> = expand_schema
+            .columns
+            .iter()
+            .zip(&proj_schema.columns)
+            .filter(|(e, p)| e.ret_type.get_flag() != p.ret_type.get_flag())
+            .map(|(e, _)| (e.unique_id, Arc::clone(&e.ret_type)))
+            .collect();
+        if !cleared.is_empty() {
+            for col in proj_schema
+                .columns
+                .iter_mut()
+                .chain(distinct_gby_cols.iter_mut())
+            {
+                if let Some(tp) = cleared.get(&col.unique_id) {
+                    Arc::make_mut(col).ret_type = Arc::clone(tp);
+                }
+            }
+            new_gby_items = restore_gby_expression(&distinct_gby_cols, &gby_exprs_ref_pos);
+            rollup_grouping_sets = self::rollup_grouping_sets(&new_gby_items);
+        }
+        proj.sp.set_schema(Some(proj_schema));
+        proj.set_children(vec![p]);
+        proj.proj4_expand = true;
+        let proj_id = ctx.arena.alloc(Box::new(proj));
+
+        let mut expand = LogicalExpand::init(
+            rollup_grouping_sets,
+            distinct_gby_cols,
+            distinct_gby_col_names,
+            // for resolving grouping function args.
+            distinct_gby_exprs,
+            ctx,
+            self.get_select_offset(),
+        );
+
+        (
+            expand.distinct_size,
+            expand.rollup_grouping_ids,
+            expand.rollup_id2_gids,
+        ) = expand.rollup_grouping_sets.distinct_size();
+        // if we want to use bitAnd for the quick computation of grouping function, then the maximum capacity of num of grouping is about 64.
+        // Ruling R98 (owner decision, #412, D09.4 spec §9.1 item 1): Go switches to the numeric-set
+        // mode on `len(RollupGroupingSets) > 64` (logical_plan_builder.go:205-208) while
+        // `DistinctSize` fills `RollupGroupingIDs` only for more than 64 distinct grouping sets,
+        // so 64+ items with at most 64 distinct sets panic in `GenLevelProjections` (1105). Both
+        // use the distinct count here, computed first.
+        expand.grouping_mode = GROUPING_MODE_BIT_AND;
+        if expand.distinct_size > 64 {
+            expand.grouping_mode = GROUPING_MODE_NUMERIC_SET;
+        }
+        let has_duplicate_grouping_set =
+            expand.rollup_grouping_sets.0.len() as isize != expand.distinct_size;
+        // append the generated column for logical Expand.
+        let mut tp = new_field_type(TypeLonglong);
+        tp.set_flag(UnsignedFlag | NotNullFlag);
+        let tp = Arc::new(tp);
+        let gid = Arc::new(Column {
+            unique_id: ctx.vars.alloc_plan_column_id(),
+            ret_type: Arc::clone(&tp),
+            orig_name: "gid".to_owned(),
+            ..Column::default()
+        });
+        expand.gid = Some(Arc::clone(&gid));
+        expand_schema.append([Arc::clone(&gid)]);
+        expand.extra_grouping_col_names.push(gid.orig_name.clone());
+        let gid_expr = PExpr::Column(Column::clone(&gid)).into_ref();
+        names.push(Arc::new(build_expand_field_name(
+            &*ectx, &gid_expr, None, "gid_",
+        )));
+        expand.gid_name = names.last().cloned();
+        if has_duplicate_grouping_set {
+            // the last two col of the schema should be gid & gpos
+            let gpos = Arc::new(Column {
+                unique_id: ctx.vars.alloc_plan_column_id(),
+                ret_type: Arc::new(FieldType::clone(&tp)),
+                orig_name: "gpos".to_owned(),
+                ..Column::default()
+            });
+            expand.gpos = Some(Arc::clone(&gpos));
+            expand_schema.append([Arc::clone(&gpos)]);
+            expand.extra_grouping_col_names.push(gpos.orig_name.clone());
+            let gpos_expr = PExpr::Column(Column::clone(&gpos)).into_ref();
+            names.push(Arc::new(build_expand_field_name(
+                &*ectx, &gpos_expr, None, "gpos_",
+            )));
+            expand.gpos_name = names.last().cloned();
+        }
+        expand.set_children(vec![proj_id]);
+        expand.sp.set_schema(Some(expand_schema));
+        expand.sp.set_output_names(names);
+        let expand_id = ctx.arena.alloc(Box::new(expand));
+
+        // register current rollup Expand operator in current select block.
+        self.current_block_expand = Some(expand_id);
+
+        // defer generating level-projection as last logical optimization rule.
+        Ok((expand_id, new_gby_items))
+    }
+
+    /// replaceGroupingFunc resolves the grouping set columns (and `GROUPING()`) of the current
+    /// block's Expand in an expression built above it.
+    // go: PlanBuilder.replaceGroupingFunc L1 [M-PLAN]
+    ///
+    /// `p` is the plan `expr` was resolved against (glue, see
+    /// `cache_hash_codes_of_shared_columns`).
+    pub fn replace_grouping_func(&self, ctx: &PlanCtx<'_>, p: PlanId, expr: ExprRef) -> ExprRef {
+        // current block doesn't have an expand OP, just return it.
+        let Some(expand_id) = self.current_block_expand else {
+            return expr;
+        };
+        cache_hash_codes_of_shared_columns(ctx, p, &expr);
+        let expand = ctx
+            .arena
+            .downcast_ref::<LogicalExpand>(expand_id)
+            .expect("currentBlockExpand is a LogicalExpand");
+        // curExpand can supply the DistinctGbyExprs and gid col.
+        let mut traverse_action = ResolveGroupingTraverseAction {
+            current_block_expand: expand,
+        };
+        expr.traverse(&mut traverse_action)
+    }
+
+    /// implicitProjectGroupingSetCols appends the grouping set columns, gid and gpos of the
+    /// current block's Expand to a projection being built.
+    // go: PlanBuilder.implicitProjectGroupingSetCols L1 [M-PLAN]
+    pub fn implicit_project_grouping_set_cols(
+        &self,
+        ctx: &PlanCtx<'_>,
+        proj_schema: &mut Schema,
+        proj_names: &mut NameSlice,
+        proj_exprs: &mut Vec<ExprRef>,
+    ) {
+        let Some(expand_id) = self.current_block_expand else {
+            return;
+        };
+        let expand = ctx
+            .arena
+            .downcast_ref::<LogicalExpand>(expand_id)
+            .expect("currentBlockExpand is a LogicalExpand");
+        let m: HashSet<i64> = proj_schema.columns.iter().map(|c| c.unique_id).collect();
+        for (idx, g_col) in expand.distinct_group_by_col.iter().enumerate() {
+            if m.contains(&g_col.unique_id) {
+                // grouping col has been explicitly projected, not need to reserve it here for later order-by item (a+1)
+                // like: select a+1, b from t group by a+1 order by a+1.
+                continue;
+            }
+            // project the grouping col out implicitly here. If it's not used by later OP, it will be cleaned in column pruner.
+            proj_schema.append([Arc::clone(g_col)]);
+            proj_exprs.push(PExpr::Column(Column::clone(g_col)).into_ref());
+            proj_names.push(Arc::clone(&expand.distinct_gby_col_names[idx]));
+        }
+        // project GID.
+        let gid = expand.gid.as_ref().expect("Expand has a gid column");
+        proj_schema.append([Arc::clone(gid)]);
+        proj_exprs.push(PExpr::Column(Column::clone(gid)).into_ref());
+        proj_names.push(Arc::clone(expand.gid_name.as_ref().expect("gid name")));
+        // project GPos if any.
+        if let Some(gpos) = &expand.gpos {
+            proj_schema.append([Arc::clone(gpos)]);
+            proj_exprs.push(PExpr::Column(Column::clone(gpos)).into_ref());
+            proj_names.push(Arc::clone(expand.gpos_name.as_ref().expect("gpos name")));
+        }
+    }
+}
+
+impl<'ast> PlanBuilder<'ast> {
     /// buildAggregation builds a LogicalAggregation plan and returns the plan id and
     /// `aggIndexMap` (mapping input index in `agg_func_list` to deduplicated index in
     /// `plan4Agg.agg_funcs`).
@@ -3441,7 +3812,10 @@ impl<'ast> PlanBuilder<'ast> {
             self.opt_flag |= FlagSkewDistinctAgg;
         }
         // flag it if cte contain aggregation (no CTE is built yet, D09.5)
-        // rollupExpand: ROLLUP Expand is Part C (blocked before reaching here).
+        let rollup_expand = ctx
+            .arena
+            .downcast_ref::<LogicalExpand>(p)
+            .map(|expand| (expand.gid.clone(), expand.gpos.clone()));
 
         let mut plan4_agg = LogicalAggregation::init(
             Vec::with_capacity(agg_func_list.len()),
@@ -3615,7 +3989,18 @@ impl<'ast> PlanBuilder<'ast> {
         }
         plan4_agg.sp.set_output_names(names);
         plan4_agg.set_children(vec![p]);
-        plan4_agg.group_by_items = gby_items;
+        if let Some((gid, gpos)) = rollup_expand {
+            // append gid and gpos as the group keys if any.
+            let mut gby_items = gby_items;
+            let gid = gid.expect("Expand has a gid column");
+            gby_items.push(PExpr::Column(Column::clone(&gid)).into_ref());
+            if let Some(gpos) = gpos {
+                gby_items.push(PExpr::Column(Column::clone(&gpos)).into_ref());
+            }
+            plan4_agg.group_by_items = gby_items;
+        } else {
+            plan4_agg.group_by_items = gby_items;
+        }
         plan4_agg.sp.set_schema(Some(schema4_agg));
         Ok((ctx.arena.alloc(Box::new(plan4_agg)), agg_index_map))
     }
@@ -6027,11 +6412,13 @@ impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
             let outer_names = names_of(&ctx.arena, outer_plan).clone();
             self.b.outer_schemas.push(outer_schema);
             self.b.outer_names.push(outer_names);
+            self.b.outer_block_expand.push(self.b.current_block_expand);
         }
         let res = self.resolve_select(ctx, sel);
         if self.outer_plan.is_some() {
             self.b.outer_schemas.pop();
             self.b.outer_names.pop();
+            self.b.current_block_expand = self.b.outer_block_expand.pop().expect("pushed above");
         }
         res
     }
@@ -6969,6 +7356,24 @@ fn clear_not_null_in_subtree(arena: &mut PlanArena, root: PlanId, target_uid: i6
             | LogicalKind::UnionAll
             | LogicalKind::CTE
             | LogicalKind::CTETable => {}
+            LogicalKind::Expand => {
+                let expand = node.as_any_mut().downcast_mut::<LogicalExpand>().unwrap();
+                for col in &mut expand.distinct_group_by_col {
+                    if col.unique_id == target_uid && has_not_null_flag(col.ret_type.get_flag()) {
+                        Arc::make_mut(&mut Arc::make_mut(col).ret_type).del_flag(NotNullFlag);
+                    }
+                }
+                for e in expand.distinct_gby_exprs.iter_mut() {
+                    clear_not_null_in_expr(e, target_uid);
+                }
+                for set in expand.rollup_grouping_sets.0.iter_mut() {
+                    for exprs in set.0.iter_mut() {
+                        for e in exprs.0.iter_mut() {
+                            clear_not_null_in_expr(e, target_uid);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -8333,7 +8738,7 @@ impl<'ast> PlanBuilder<'ast> {
         sel: &'ast ast::SelectStmt,
         mut p: PlanId,
         fields: &[SelectFieldW<'ast>],
-        gby_cols: Vec<ExprRef>,
+        mut gby_cols: Vec<ExprRef>,
         rollup: bool,
         has_window_func_field: bool,
         window_agg_map: &AggMapper<'ast>,
@@ -8413,8 +8818,9 @@ impl<'ast> PlanBuilder<'ast> {
         if need_build_agg {
             // if rollup syntax is specified, Expand OP is required to replicate the data to feed different grouping layout.
             if rollup {
-                // glue: blocked-by:D09.4 (GROUP BY ... WITH ROLLUP: buildExpand, D09.4 part C)
-                return Err(blocked("D09.4", "GROUP BY ... WITH ROLLUP (buildExpand)"));
+                let (np, new_gby_cols) = self.build_expand(ctx, p, gby_cols)?;
+                p = np;
+                gby_cols = new_gby_cols;
             }
             let (np, agg_index_map) = self.build_aggregation(
                 ctx,
@@ -8571,21 +8977,21 @@ impl<'ast> PlanBuilder<'ast> {
             InfoSchemaViewsExtractor,
         };
         use crate::core::memtable_predicate_extractor::{
-            MemTablePredicateExtractor, StatementsSummaryExtractor,
+            ClusterTableExtractor, MemTablePredicateExtractor, StatementsSummaryExtractor,
         };
         use tidb_infoschema::memtables::{
             TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
-            TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal,
-            TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
-            TableColumns, TableConstraints, TableDDLJobs, TableDeadlocks, TableEngines,
-            TableKeyColumn, TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory,
-            TableMetricTables, TablePartitions, TablePlacementPolicies, TableProcesslist,
-            TableProfiling, TableReferConst, TableRunawayWatches, TableSchemaPrivileges,
-            TableSchemata, TableSequences, TableStatementsSummary, TableStatementsSummaryEvicted,
-            TableStatementsSummaryHistory, TableStatistics, TableTablePrivileges, TableTables,
-            TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
-            TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo,
-            TableViews,
+            TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal, TableClusterConfig,
+            TableClusterInfo, TableCollationCharacterSetApplicability, TableCollations,
+            TableColumnPrivileges, TableColumns, TableConstraints, TableDDLJobs, TableDeadlocks,
+            TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
+            TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions, TablePlacementPolicies,
+            TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches,
+            TableSchemaPrivileges, TableSchemata, TableSequences, TableStatementsSummary,
+            TableStatementsSummaryEvicted, TableStatementsSummaryHistory, TableStatistics,
+            TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBIndexes,
+            TableTiDBServersInfo, TableTiDBTrx, TableTrxSummary, TableUserAttributes,
+            TableUserPrivileges, TableVariablesInfo, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -8621,8 +9027,9 @@ impl<'ast> PlanBuilder<'ast> {
                         true,
                         Some(Box::new(InfoSchemaTiDBCheckConstraintsExtractor::new())),
                     ),
+                    TableClusterConfig => (true, Some(Box::new(ClusterTableExtractor::default()))),
                     // Ported extractor-less INFORMATION_SCHEMA tables (`p.Extractor == nil` in Go
-                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4 + RL1–RL2).
+                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4 + RL1–RL2 + CSD1/CSD6).
                     TableEngines
                     | TableCharacterSets
                     | TableCollations
@@ -8648,7 +9055,8 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableDeadlocks
                     | TableRunawayWatches
                     | TableMetricTables
-                    | TableTiDBServersInfo => (true, None),
+                    | TableTiDBServersInfo
+                    | TableClusterInfo => (true, None),
                     _ => (false, None),
                 }
             } else {
@@ -10230,6 +10638,10 @@ impl<'ast> PlanBuilder<'ast> {
             // an enclosing outer query block (matches MySQL; Go reuses the same builder).
             outer_schemas: Vec::new(),
             outer_names: Vec::new(),
+            // Go reuses the same builder: the current block's Expand (ROLLUP) is seen by, and
+            // left behind by, the view's query blocks.
+            outer_block_expand: std::mem::take(&mut self.outer_block_expand),
+            current_block_expand: self.current_block_expand,
             outer_ctes: Vec::new(),
             alloc_id_for_cte_storage: self.alloc_id_for_cte_storage,
             building_recursive_part_for_cte: false,
@@ -10266,6 +10678,8 @@ impl<'ast> PlanBuilder<'ast> {
         self.handle_helper = child.handle_helper;
         self.table_hint_info = child.table_hint_info;
         self.rowid_orig_tbl = child.rowid_orig_tbl;
+        self.outer_block_expand = child.outer_block_expand;
+        self.current_block_expand = child.current_block_expand;
         self.saved_views = child.saved_views;
         self.saved_views.pop();
         self.building_view_stack = child.building_view_stack;
@@ -10904,18 +11318,14 @@ fn mem_table_retriever_privilege(
 ) -> Result<(), Error> {
     use tidb_base::mysql::{ConfigPriv, ProcessPriv};
     use tidb_infoschema::memtables::{
-        TableClusterConfig, TableClusterHardware, TableClusterInfo, TableClusterLoad,
-        TableClusterLog, TableClusterSystemInfo,
+        TableClusterHardware, TableClusterLoad, TableClusterLog, TableClusterSystemInfo,
     };
     if db_name_l != tidb_infoschema::metadef::InformationSchemaName.l {
         return Ok(());
     }
-    let need = if table_name_l.eq_ignore_ascii_case(TableClusterConfig)
-        || table_name_l.eq_ignore_ascii_case(TableClusterHardware)
-    {
+    let need = if table_name_l.eq_ignore_ascii_case(TableClusterHardware) {
         Some((ConfigPriv, "CONFIG"))
-    } else if table_name_l.eq_ignore_ascii_case(TableClusterInfo)
-        || table_name_l.eq_ignore_ascii_case(TableClusterLoad)
+    } else if table_name_l.eq_ignore_ascii_case(TableClusterLoad)
         || table_name_l.eq_ignore_ascii_case(TableClusterSystemInfo)
         || table_name_l.eq_ignore_ascii_case(TableClusterLog)
     {

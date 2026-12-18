@@ -116,6 +116,7 @@ pub fn attach2_task(ctx: &PlanCtx<'_>, p: PhysicalPlanRef, tasks: &[Task]) -> Re
         PhysicalKind::IndexJoin => attach2_task_index_join(ctx, p, tasks),
         PhysicalKind::UnionAll => attach2_task_union_all(ctx, p, tasks),
         PhysicalKind::Window => attach2_task_window(ctx, p, tasks),
+        PhysicalKind::Expand => attach2_task_expand(ctx, p, tasks),
         PhysicalKind::PointGet | PhysicalKind::BatchPointGet => {
             panic!("runtime error: invalid memory address or nil pointer dereference")
         }
@@ -1603,6 +1604,37 @@ fn attach2_task_projection(
     }
     t = t.convert_to_root_task(ctx)?;
     t = attach_plan2_task(p, t);
+    if let Task::Root(root) = &tasks[0]
+        && root.is_empty()
+    {
+        let Task::Root(t) = &mut t else {
+            panic!("interface conversion: base.Task is not *core.RootTask");
+        };
+        t.set_empty(true);
+    }
+    Ok(t)
+}
+
+/// Attach2Task implements the PhysicalPlan interface.
+// go: PhysicalExpand.Attach2Task L1 [M-PLAN, M-CTX]
+fn attach2_task_expand(
+    ctx: &PlanCtx<'_>,
+    mut p: PhysicalPlanRef,
+    tasks: &[Task],
+) -> Result<Task, Error> {
+    let t = tasks[0].copy();
+    // current expand can only be run in MPP TiFlash mode or Root Tidb mode.
+    // if expr inside could not be pushed down to tiFlash, it will error in converting to pb side.
+    if let Task::Mpp(mut mpp) = t {
+        let child = deref(mpp.p.take());
+        make_mut_plan(&mut p).set_children(vec![child]);
+        mpp.p = Some(p);
+        return Ok(Task::Mpp(mpp));
+    }
+    // For root task
+    // since expand should be in root side accordingly, convert to root task now.
+    let root = t.convert_to_root_task(ctx)?;
+    let mut t = attach_plan2_task(p, root);
     if let Task::Root(root) = &tasks[0]
         && root.is_empty()
     {
