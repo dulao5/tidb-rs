@@ -10,7 +10,7 @@ Go 基准：v8.5.8（`8b857efa2`），下文 `file:line` 都指这棵树；clien
 
 - **历史 InfoSchema 已经有了**：`Domain::get_snapshot_info_schema` 与 `load_info_schema(ts, is_snapshot=true)` 已按 Go 移植（`crates/domain/src/domain.rs:1004`、`:1024`，D06.5 已关闭），本部分**不需要**新的 schema 加载器，也不依赖任何未完成的块来取得某个 ts 上的 InfoSchema。
 - **真正的缺口有四处**：(1) `pkg/sessiontxn/staleread` 的 38 个函数（处理器、ts 计算、provider 的进入 / 激活）；(2) 预处理器、`BEGIN`、`SET` 三个入口的接线（D09.0 / D09.16 / D12.12 / D05.3 中的 stale read 分支，现在是边界桩）；(3) **client-rust 不能发出 stale read 请求**（`CopSender` 固定 `stale_read = false`，`ReplicaSelector` 没有 stale 模式，不处理 `DataIsNotReady`），需要一个只增不改的 opt-in API；(4) 路由：`SET <系统变量>` 现在由 PoC 执行，PoC 对 `tidb_snapshot` / `tidb_read_staleness` / `tx_read_ts` / `tidb_enable_external_ts_read` 一律 1235，而 PoC 已冻结（规则 13），所以这些 `SET` 必须改由新栈执行，且会话一旦带有过期读状态就**不得回退 PoC**。
-- 拆成 7 个部分（SR0–SR6，每个非测试代码 ≤ ~1k 行），依次可独立合并；全部完成后解锁 integrationtest 中 **15 条**只读语句（另有 5 条还依赖其他块，§5.2），并去掉 17 个 D05.4 桩中的 **13 个**（其余 4 个不是 stale read，§1.3）。
+- 拆成 7 个部分（SR0–SR6，每个非测试代码 ≤ ~1k 行），依次可独立合并；全部完成后解锁 integrationtest 中 **15 条**只读语句（另有 5 条还依赖其他块，§5.2），并去掉全部 17 个 D05.4 桩：13 个 stale read 桩由实现替换，4 个"会话没有 InfoSchema"的桩改为内部不变量错误（§1.3）。
 
 ---
 
@@ -83,9 +83,9 @@ tracker `data/stubs.tsv` 中 block 为 D05.4 的 17 行：
 | 16 | `crates/planner/src/core/logical_plan_builder.rs` `build_data_source` | 否：计划构建器没有 InfoSchema | 见下 |
 | 17 | `crates/planner/src/core/preprocess.rs` `ensure_info_schema` | 否：同上 | 见下 |
 
-第 14–17 行是"没有 InfoSchema 的会话"（没有 domain 的单元测试会话；Go 中 `GetTxnInfoSchema` 从不返回 nil）的边界，与 stale read 无关，但它们挂在 D05.4 上会让 D05.4 无法关闭。处理见 §7.1 第 5 条。
+第 14–17 行是"没有 InfoSchema 的会话"的边界，与 stale read 无关。Go 中 `GetTxnInfoSchema` 从不返回 nil，所以这里不是"未移植的能力"，而是会话的不变量。SR1 把这 4 处改为**内部不变量错误**（不是 `blocked`，路由器不会把它当作回退理由），并从 `data/stubs.tsv` 中删除这 4 行（不改登记为 `permanent`）。生产路径上如果走到这里，是构造会话的一方的缺陷（会话必须带 domain 与 InfoSchema），按缺陷处理，不按边界处理。单元测试中没有 domain 的会话改为提供 InfoSchema，或断言这个内部错误（§7.1 第 5 条）。
 
-桩棘轮：SR1 −8，SR3 −3，SR4 −2，共 −13；没有新增的临时桩（SR2 把 copr 的普通错误换成真实实现，不新增桩）。
+桩棘轮：SR1 −12（8 个 stale read 桩 + 4 个改为内部不变量错误），SR3 −3，SR4 −2，共 −17；没有新增的临时桩（SR2 把 copr 的普通错误换成真实实现，不新增桩）。
 
 ---
 
@@ -164,12 +164,13 @@ tracker `data/stubs.tsv` 中 block 为 D05.4 的 17 行：
 
 Go 的处理器在预处理器遍历 AST 的过程中同步调用 PD / TiKV（`ValidateSnapshotReadTS`、`GetExternalTimestamp`、`GetSnapshotInfoSchema`）。Rust 的 `Compiler::compile` 与 `preprocess` 是同步的，这些 I/O 是 async（`validate_snapshot_read_ts`、`get_snapshot_info_schema` 都是 `async fn`），而执行器 / 规划器中禁止阻塞等待（宪章第二条 5 的 lint）。沿用现有做法（compile 之前由会话以 async 取好 InfoSchema 再交给预处理器，`compiler.rs:47`、`M-CTX`）：
 
-1. **预取**（会话的 `ExecuteStmt`，async，在 `validateStatementReadOnlyInStaleness` 之后、`compile` 之前）：按 Go 处理器会走到的条件，取好本语句可能用到的值——每个 `TableName.as_of` 的 `CalculateAsOfTsExpr` + 校验结果（成功值或错误）、`tx_read_ts` / `tidb_read_staleness` / 外部 ts 的 ts（或错误）、`EXECUTE` 的 `SnapshotTSEvaluator` 结果、`BEGIN ... AS OF` 的 ts，以及这些 ts 上的 InfoSchema。结果存在 `StaleReadInputs`（按 AST 节点键）。在事务中（`InTxn`）不预取 `AS OF`（Go 在那里直接报 8135）。
+1. **预取**（会话的 `ExecuteStmt`，async，在 `validateStatementReadOnlyInStaleness` 之后、`compile` 之前）：取好处理器会用到的值——`TableName.as_of` 的 `CalculateAsOfTsExpr` + 校验结果（成功值或错误）、`tx_read_ts` / `tidb_read_staleness` / 外部 ts 的 ts（或错误）、`EXECUTE` 的 `SnapshotTSEvaluator` 结果、`BEGIN ... AS OF` 的 ts，以及这些 ts 上的 InfoSchema。结果存在 `StaleReadInputs`。在事务中（`InTxn`）不预取 `AS OF`（Go 在那里直接报 8135）。求值 `AS OF` 有用户可见的副作用（warning；表达式可以是任意表达式，包括 `@a := …`、`sleep()`），所以预取必须满足下面三条：
+   - **按遍历顺序、遇停即停**：只对预处理器会调用 `OnSelectTable` 的表名（`stmtTp == TypeSelect`，跳过 CTE 名、建表 / 删表与 repair 中的表名，与 `handleTableName` 的条件相同），按预处理器的遍历顺序逐个求值；遇到第一个错误，或第一个与前面 ts 不同的 ts（Go 在这里报 "can not set different time in the as of"），就停止，不再求值后面的表。**不得**一次求值全部表名。
+   - **warning 随条目保存**：每个条目在自己的语句上下文副本中求值，收集它产生的 warning（例如 `ConvertTo` `TIMESTAMP(3)` 的截断 warning），先不写进语句；处理器**消费**这个条目时才按顺序追加到语句的 warning 中。Go 没有走到的条目，其 warning 永不出现。这样 warning 的内容与顺序都与 Go 相同。
+   - **键与缺失**：`AS OF` 条目以表名节点在预处理器遍历顺序中的序号（第几个调用 `OnSelectTable` 的表名）为键，并记下该节点的 `AsOf` 表达式的位置（AST `Span`）供校验；会话级条目（`tx_read_ts`、`tidb_read_staleness`、外部 ts、`EXECUTE` 求值器、`BEGIN ... AS OF`）各有固定的键；InfoSchema 以 ts 为键。处理器需要的条目不存在（或键对应的节点与记录的 `Span` 不符）时，返回**内部错误**（不是 `blocked`，不回退），**绝不**静默改成普通读。
 2. **处理器照 L1 移植**：`staleReadProcessor` 的分支、顺序、错误不变，只是"求值 / 校验 / 取 InfoSchema"三处调用改成从 `StaleReadInputs` 取出（L2，理由：async I/O 不能在同步遍历中进行）。错误在 Go 报告它的同一位置报告，所以**错误顺序与 Go 相同**。
 3. **换 provider**：预处理器只持有 `SessionVars`，不持有事务管理器。`updateStateFromStaleReadProcessor` 照 Go 在同一位置改 `TxnCtx`（`IsStaleness`、`TxnScope`、`InfoSchema`、`StaleReadTs`，即 `enterNewStaleTxnWithReplaceProvider` 的全部效果，使随后的 MDL 跳过判断与 Go 一致），并在返回值中要求"换 provider"；compile 的 `preprocess` 胶水在预处理返回后（**无论成功与否**，与 Go 中 provider 已被换掉一致）把 provider 装进事务管理器并调 `OnStmtStart`。这一支在 Go 中没有 I/O，事务管理器提供同步入口。
-4. **与 Go 的差异**：预取可能多做 Go 在更早出错时不会做的 PD 校验 / InfoSchema 加载（只多 RPC，结果与错误不变）；`GetStmtTimestamp` / stale TSO 在语句缓存中只取一次，提前取不改变值。写入 §6 已知差异第 1 条。
-
----
+4. **剩下的差异**：Go 在遍历中先于某个 `AS OF` 在**无关的节点**上出错（例如前面的子句报错）时，不会求值这个 `AS OF`；Rust 已经在预取中求值了它。结果与报告的错误相同，只有副作用不同：表达式的副作用（`@a := …` 的赋值、`sleep()` 的耗时）以及多出的 PD 校验 / InfoSchema 加载。该条目的 warning 不会出现（没有被消费）。`GetStmtTimestamp` / stale TSO 在语句缓存中只取一次，提前取不改变值。写入 §6 第 1 条，并有测试。
 
 ## 3. 与 TiKV 的交互
 
@@ -215,8 +216,9 @@ tidb-rs 侧（SR2）：`Oracle` trait 加 `get_stale_timestamp`（接 `stale_ts`
 - `staleread/provider.rs`：13 个函数，去掉 7 个桩；`activateStaleTxn` 的写路径选项照 Go 位置注释。
 - `AssertStmtStaleness`。
 - 会话：`StaleReadCtx` 的实现、`GetSessionSnapshotInfoSchema` / `getSnapshotInfoSchema` 用 `Domain::get_snapshot_info_schema`（去掉桩 8）。
+- 第 14–17 个桩改为内部不变量错误并从 `stubs.tsv` 删除（§1.3）。
 - 测试：模拟会话 / 存储 / oracle 下移植 `processor_test.go`（`TestStaleReadProcessorWithSelectTable`、`...WithExecutePreparedStmt`、`...InTxn`、`TestConsistentCalculateAsOfTsExpr`）与 `provider_test.go` 的场景；govec `sessiontxn` 领域去掉 `part2(...)` 豁免并加 §5.3 的 op。
-- 桩棘轮 −8。解锁：0（路由不变）。依赖：无。PoC replaced: none。
+- 桩棘轮 −12。解锁：0（路由不变）。依赖：无。PoC replaced: none。
 
 ### SR2 — store：stale 请求接线（`tidb-kv` / `tidb-store`，~250–350 行）
 
@@ -258,13 +260,13 @@ tidb-rs 侧（SR2）：`Oracle` trait 加 `get_stale_timestamp`（接 `stale_ts`
 | 部分 | 范围 | 非测试行（估） | 去掉的 D05.4 桩 | 解锁只读语句 | 有条件解锁 |
 |---|---|---:|---:|---:|---:|
 | SR0 | client-rust stale 请求 | ~700（fork） | 0 | 0 | 0 |
-| SR1 | `staleread` 核心 | 800–950 | 8 | 0 | 0 |
+| SR1 | `staleread` 核心 | 800–950 | 12 | 0 | 0 |
 | SR2 | store 接线 | 250–350 | 0 | 0 | 0 |
 | SR3 | `SELECT ... AS OF`、预处理语句、只读校验 | 700–900 | 3 | 6 | 2 |
 | SR4 | stale 事务、`tx_read_ts` | 600–800 | 2 | 0 | 2 |
 | SR5 | `tidb_read_staleness`、外部 ts | 400–600 | 0 | 9 | 0 |
 | SR6 | `tidb_snapshot` | 500–700 | 0 | 0 | 1 |
-| 合计 | | | 13 | **15** | 5 |
+| 合计 | | | 17 | **15** | 5 |
 
 ---
 
@@ -323,10 +325,10 @@ TS 决定结果，所以按下面的方式让两边读同一个 ts：
 
 ## 6. 已知差异与风险（每条给出处理建议）
 
-1. **预取（§2.7）**：Rust 在 compile 前 async 取值，Go 在预处理遍历中同步取值。结果、错误与错误顺序相同；Go 在更早出错时少做的 PD / TiKV 请求 Rust 可能会做。L2，在代码中标注 `preprocess.go:1653`、`:1918`、`:1994`。
-2. **client-rust 未到位前**：若 SR0 延期，不允许 SR3 以"按普通 leader 读发出 stale 请求"的方式先合并。理由：结果虽相同，但副本选择、TiKV 侧的 safe ts 路径、`stale_read` 指标标签都与 Go 不同，属于与 TiKV 的交互差异。若维护者决定先这样合并，须作为暂时差异开跟踪 issue（§7.2 第 2 条）。
+1. **预取（§2.7）**：Rust 在 compile 前 async 取值，Go 在预处理遍历中同步取值。结果、错误、错误顺序、warning 与 warning 顺序都相同（按遍历顺序预取、遇停即停、warning 在消费时才追加）。剩下的差异：Go 先在无关节点上出错时不求值的 `AS OF`，Rust 已在预取中求值，表达式的副作用（`@a := …` 赋值、`sleep()`）与多出的 PD / TiKV 请求会发生。L2，在代码中标注 `preprocess.go:1653`、`:1918`、`:1994`。测试（SR3）：(a) 一条语句先在与 `AS OF` 无关的节点上出错、`AS OF` 中有 `@a := 1`，断言返回的错误与 Go 相同，并记录 `@a` 的差异（Go 不变、Rust 被赋值）；(b) 两张表 `AS OF` 不同、第二张之后的第三张表含 `@b := 1`，断言 "can not set different time in the as of" 且 `@b` 未被赋值（遇停即停）；(c) `AS OF` 产生截断 warning 的语句，`SHOW WARNINGS` 与 Go 全行一致；(d) 删掉一个预取条目时处理器返回内部错误而不是普通读。
+2. **client-rust 未到位前**：若 SR0 延期，不允许 SR3 以"按普通 leader 读发出 stale 请求"的方式先合并（维护者已定，§7.1 第 2 条）。理由：结果虽相同，但副本选择、TiKV 侧的 safe ts 路径、`stale_read` 指标标签都与 Go 不同，属于与 TiKV 的交互差异。
 3. **`KvSnapshot` 现在静默忽略 `is_staleness`**（`tikv.rs:660`）：违反规则 3 的"不静默"。今天走不到（stale 状态都在 PoC），SR2 修正；SR2 之前不得打开任何 stale 路由。
-4. **疑似现存缺陷：全局 `tidb_enable_external_ts_read = ON`**：这个变量有全局作用域，Go 节点可以 `SET GLOBAL`。新会话继承后，`validate_statement_read_only_in_staleness` 的桩返回 `blocked`，fallback 模式下路由器回退 PoC，而 PoC 不支持外部 ts 读，会**静默读最新数据**（结果错误）；`session_condition` 也没有检查它。建议立即单独开 issue，按规则 17 写回归测试，先把它作为"会话有过期读状态"处理（新栈 `blocked` 时报 1235，不回退），不必等 SR5。需要在集群上复现确认。
+4. **疑似现存缺陷：全局 `tidb_enable_external_ts_read = ON`**：这个变量有全局作用域，Go 节点可以 `SET GLOBAL`。新会话继承后，`validate_statement_read_only_in_staleness` 的桩返回 `blocked`，fallback 模式下路由器回退 PoC，而 PoC 不支持外部 ts 读，会**静默读最新数据**（结果错误）；`session_condition` 也没有检查它。**正在单独修复**（issue 与 PR，分支 `maya/external-ts-guard`）：先把它作为"会话有过期读状态"处理（新栈 `blocked` 时报 1235，不回退），带规则 17 的回归测试。不在 SR5 中做；SR5 在它之上把外部 ts 读真正实现。
 5. **会话有过期读状态时不回退 PoC**：PoC 不理解这些状态，回退会得到错误结果。从 SR4 起，`tx_read_ts` / `tidb_read_staleness` / 外部 ts / `tidb_snapshot` / stale 事务下，新栈遇到 `blocked` 一律 1235（strict 与 fallback 相同），与 VS2-09 "事务中不回退"的规则一致。用户可见：这些会话中原来"整体回退 PoC 后 1235"的 `SET`，变成 `SET` 成功、个别未移植的语句 1235。是移植中的暂时差异，随各切片消失。
 6. **`SET` 的部分移植**：`setSysVariable` 只移植会话快照分支，其他系统变量仍由 PoC 执行后同步（`router/sync.rs`）。同一条 `SET` 中混有其他系统变量时整条仍交 PoC，PoC 对 stale 变量报 1235（明确的错误，不静默）。完整的 `SET` 执行器随 `VS-Explain-Misc`（D12.12）。
 7. **1792 与 staleness 报错的先后**：见 §2.3，§7.2 第 1 条。
@@ -341,16 +343,16 @@ TS 决定结果，所以按下面的方式让两边读同一个 ts：
 
 ### 7.1 维护者已定（宪章第九条 2；负责人评审时可以推翻）
 
-1. **同步预处理器 + async 预取**（§2.7），不把预处理器改成 async。理由：与现有"InfoSchema 由会话取好再交给预处理器"的做法一致，处理器的分支与错误顺序仍可 L1。
-2. **拆分与顺序** SR0–SR6（§4）；client-rust 的 API 先于任何 stale 路由（SR2 在 SR3 之前）。
+1. **同步预处理器 + async 预取**（§2.7），不把预处理器改成 async；维护者已接受（PR #1219 评审），条件是 §2.7 第 1 条的三项要求（按遍历顺序、遇停即停；warning 随条目保存、消费时追加；缺失条目报内部错误）与第 4 条的差异登记和测试。理由：与现有"InfoSchema 由会话取好再交给预处理器"的做法一致，处理器的分支与错误顺序仍可 L1。
+2. **拆分与顺序** SR0–SR6（§4）；client-rust 的 API 先于任何 stale 路由（SR2 在 SR3 之前）。**SR0 延期时不以普通 leader 读暂代**：那是与 TiKV 交互的差异（副本选择、safe ts 路径、`stale_read` 指标标签），SR3 等 SR0 / SR2。
 3. **过期读状态下不回退 PoC**（§6 第 5 条），过期读相关的 `SET` 由新栈执行（§6 第 6 条），不改 PoC（规则 13）。
 4. **govec 放在已有领域 `sessiontxn`**，不新开领域（§5.3）。
-5. **第 14–17 个桩**（"没有 InfoSchema"）不是 stale read：SR1 中核实它们在生产路径上是否可达（服务器的会话总有 domain）；不可达则改登记为 `permanent`（理由："没有 domain 的测试会话"），可达则改挂到真正缺的能力所在的块。两种情况都不再挂 D05.4，使 D05.4 在 SR6 后可以关闭。
+5. **第 14–17 个桩**（"没有 InfoSchema"）不是 stale read：Go 在这里从不为 nil，SR1 把它们改为内部不变量错误并从 `stubs.tsv` 删除（不登记为 `permanent`）；生产路径上走到这里是构造会话一方的缺陷（§1.3）。D05.4 在 SR6 后因此可以关闭。
 
 ### 7.2 需要确认的点
 
-1. **stale 事务中写语句的报错（建议照 Go）**：N11 D8（负责人已定）让事务中的写语句报 1792。在 stale 事务 / `tx_read_ts` / 外部 ts 下，Go 本来就拒绝写语句，报 1105 "only support read-only statement during read-only staleness transactions"（`session.go:2240`）。建议：staleness 检查在前，使这些情况与 Go 逐字一致；其他事务仍是 1792。这只是在 Go 本来报错的地方照 Go，不改变 D8 对普通事务的决定；但因为涉及负责人已定的 D8，请负责人确认（选项：A 照 Go〔建议〕；B 一律 1792）。
-2. **client-rust 延期时是否允许以普通 leader 读暂代**（§6 第 2 条）：建议不允许（维护者可定，列在这里供评审人提出异议）。
+1. **stale 事务中写语句的报错（建议照 Go）**：N11 D8（负责人已定）让事务中的写语句报 1792。在 stale 事务 / `tx_read_ts` / 外部 ts 下，Go 本来就拒绝写语句，报 1105 "only support read-only statement during read-only staleness transactions"（`session.go:2240`）。建议：staleness 检查在前，使这些情况与 Go 逐字一致；其他事务仍是 1792。这只是在 Go 本来报错的地方照 Go，不改变 D8 对普通事务的决定；但因为涉及负责人已定的 D8，请负责人确认（选项：A 照 Go〔建议〕；B 一律 1792）。**状态：待负责人回复；没有回复时按默认 A 实现**——staleness 情况下报 1105，与 Go 一致。
+2. （已定，见 §7.1 第 2 条）client-rust 延期时不以普通 leader 读暂代。
 
 需要负责人决定（宪章第九条 1）：只有上面第 1 条；其余无。
 
