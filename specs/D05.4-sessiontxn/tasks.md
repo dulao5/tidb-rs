@@ -16,7 +16,14 @@ spec：[spec.md](spec.md)。状态截至 2026-11-14：第 1 部分进行中（�
 
 tracker 豁免理由写 "D05.4 part 2"。
 
-- stale read：`staleread/processor.go` 全部、`CalculateAsOfTsExpr`、`CalculateTsWithReadStaleness`、`GetExternalTimestamp`、`StalenessTxnContextProvider` 的 `OnInitialize` / `activateStaleTxn` / `enterNewStaleTxnWithReplaceProvider` / `ActivateTxn` / `GetSnapshotWithStmtReadTS` / `OnStmtStart` / `OnStmtRetry` / `OnStmtErrorForNextAction` / `OnPessimisticStmt*` / `OnLocalTemporaryTableCreated`（需要 domain 的历史 InfoSchema，D06.5）
+- stale read（38 个函数，spec：[staleread-spec.md](staleread-spec.md)；domain 的历史 InfoSchema 已就绪，不再依赖 D06.5）：
+  - [ ] SR0 client-rust fork：stale read 请求（KV 读与 coprocessor 的 opt-in 选项、`DataIsNotReady` / 遇锁回退）
+  - [ ] SR1 `staleread` 核心：`util.go`、`processor.go`、`provider.go` 其余函数、`AssertStmtStaleness`；会话的历史 InfoSchema（桩 −8）
+  - [ ] SR2 store：`Oracle::get_stale_timestamp`，KV 快照与 coprocessor 按 `is_staleness` 发 stale 请求（依赖 SR0）
+  - [ ] SR3 自动提交的 `SELECT ... AS OF`、预处理语句的 `SnapshotTSEvaluator`、`validateStatementReadOnlyInStaleness`（桩 −3，解锁 6 条）
+  - [ ] SR4 stale 事务：`START TRANSACTION READ ONLY AS OF`、`SET TRANSACTION READ ONLY AS OF` / `tx_read_ts`（桩 −2）
+  - [ ] SR5 `tidb_read_staleness` 与外部 ts 读（解锁 9 条）
+  - [ ] SR6 `tidb_snapshot` 历史读（`SnapshotInfoschema`、`gcutil.ValidateSnapshot`）
 - `tidb_rc_read_check_ts` 的读检查（client-rust 支持 `RcCheckTs` 之后，N11 D11 (a)）
 - `failpoint.go`、`staleread/failpoint.go`（测试钩子）、`isolation/metrics`（D14.1 指标）
 - `pkg/session/txninfo`（事务摘要与 `TxnInfo.ToDatum`：`information_schema.trx_summary` / `TIDB_TRX`，D06.6 / D14.x 的读取者）
