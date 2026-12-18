@@ -8,7 +8,8 @@
 //! VAR_SAMP, STDDEV_POP / STDDEV_SAMP, JSON_ARRAYAGG, JSON_OBJECTAGG,
 //! APPROX_COUNT_DISTINCT, APPROX_PERCENTILE, and the window functions (ROW_NUMBER, RANK,
 //! DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, FIRST_VALUE, LAST_VALUE, NTH_VALUE, LEAD,
-//! LAG). The spill serialization (part S) comes later and has no entry point yet.
+//! LAG), plus spill serialization helpers and 7 aggregate families (SUM, AVG, COUNT, BIT_*,
+//! GROUP_CONCAT, JSON_ARRAYAGG, JSON_OBJECTAGG).
 //!
 //! Callers: the aggregation executors (D12.3) and the window executor (D12.9).
 
@@ -37,6 +38,8 @@ pub mod func_value;
 pub mod func_varpop;
 pub mod func_varsamp;
 pub mod row_number;
+pub(crate) mod spill_deserialize_helper;
+pub mod spill_serialize_helper;
 
 pub use aggfuncs::{
     AggFunc, AggFuncUpdateContext, AggPartialResultMapper, BaseAggFunc, MaxMinSlidingWindowAggFunc,
@@ -45,6 +48,7 @@ pub use aggfuncs::{
 };
 pub use builder::{AggFuncBuildContext, build, build_window_functions};
 pub use func_max_min::{MinMaxDeque, Pair, new_deque, new_deque_in};
+pub use spill_serialize_helper::{SerializeHelper, new_serialize_helper};
 
 #[cfg(test)]
 mod tests;

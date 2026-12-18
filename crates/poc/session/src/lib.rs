@@ -954,7 +954,11 @@ const IGNORED_SYSVARS: &[&str] = &[
     "div_precision_increment",
     "tidb_enable_noop_functions",
     "tidb_enable_parallel_apply",
+    "tidb_enable_parallel_hashagg_spill",
     "tidb_enable_pipelined_window_function",
+    "tidb_executor_concurrency",
+    "tidb_hashagg_final_concurrency",
+    "tidb_hashagg_partial_concurrency",
     "tidb_opt_advanced_join_hint",
     "tidb_opt_derive_topn",
     "tidb_opt_force_inline_cte",
@@ -2708,6 +2712,13 @@ fn build_poc_read_options(
     zone: &str,
 ) -> Result<poc_kv::ReadOptions, SqlError> {
     use tidb_kv::option as o;
+    // The prototype reads at the latest timestamp: under a stale-read state (in particular a
+    // global `tidb_enable_external_ts_read` a Go node turned on, which `--new-stack=off`
+    // sessions inherit too) a table read is refused with 1235 instead of returning the latest
+    // rows. Constant SELECTs and `SET` do not get here.
+    if let Some(state) = router::stale_read_state_of(vars) {
+        return Err(router::sql_error(&router::stale_read_unsupported(state)));
+    }
     let rr = o::ReplicaReadType(vars.replica_read);
     if rr == o::ReplicaReadLearner {
         return Err(SqlError::not_supported(
@@ -5514,6 +5525,37 @@ mod fence_tests {
             .unwrap();
         let err = build_poc_read_options(&vars, "z2").unwrap_err();
         assert_eq!(err.code, 1235);
+    }
+
+    /// A global `tidb_enable_external_ts_read = ON` (set by a Go node) reaches the prototype's
+    /// session variables, also with `--new-stack=off`; its table reads, which would return the
+    /// latest rows instead of the rows at the external ts, are refused with 1235. The other
+    /// stale-read states (restored by `SET SESSION_STATES`) likewise.
+    #[test]
+    fn stale_read_states_refuse_prototype_table_reads() {
+        let vars = build_default_vars(
+            cluster_globals(&[("tidb_enable_external_ts_read", "ON")]),
+            &[],
+        )
+        .unwrap();
+        assert!(vars.enable_external_ts_read);
+        let err = build_poc_read_options(&vars, "").unwrap_err();
+        assert_eq!(
+            (err.code, err.state, &*err.message),
+            (
+                1235,
+                "42000",
+                "This version of TiDB doesn't yet support 'tidb_enable_external_ts_read (stale reads)'"
+            )
+        );
+        let mut vars = build_default_vars(cluster_globals(&[]), &[]).unwrap();
+        assert!(build_poc_read_options(&vars, "").is_ok());
+        vars.read_staleness = -5;
+        let err = build_poc_read_options(&vars, "").unwrap_err();
+        assert_eq!(
+            err.message,
+            "This version of TiDB doesn't yet support 'tidb_read_staleness (stale reads)'"
+        );
     }
 
     /// `tidb_gc_life_time` reads through `ClusterGlobals::get_tidb_table_value` (`mysql.tidb`).
@@ -8754,6 +8796,247 @@ mod kill_and_guard_tests {
         }
     }
 
+    /// D01.10 SP2 (§5.2): pure SQL `SET` for the 4 concurrency / parallel-hashagg-spill sysvars
+    /// (`tidb_executor_concurrency`, `tidb_hashagg_partial_concurrency`,
+    /// `tidb_hashagg_final_concurrency`, `tidb_enable_parallel_hashagg_spill`) syncs cleanly into
+    /// `NewSession` under both `--new-stack=strict` and `--new-stack=fallback` without 1235
+    /// fallback or divergence.
+    #[tokio::test]
+    async fn router_strict_and_fallback_sync_hashagg_concurrency_and_spill_sysvars() {
+        use router::newstack::{ClusterGlobals, NewSession, compiled_defaults_cache};
+        use router::{BoxFut, NewStackMode, PocEngine, PocValues, Router};
+
+        for var in [
+            "tidb_executor_concurrency",
+            "tidb_hashagg_partial_concurrency",
+            "tidb_hashagg_final_concurrency",
+            "tidb_enable_parallel_hashagg_spill",
+        ] {
+            assert!(IGNORED_SYSVARS.contains(&var), "IGNORED_SYSVARS: {var}");
+            assert!(
+                router::sync::SYNCED_SYSVARS.contains(&var),
+                "SYNCED_SYSVARS: {var}"
+            );
+        }
+
+        struct RealSetPoc {
+            vars: Box<tidb_sessionctx::variable::session::SessionVars>,
+            set_applied: usize,
+            new_in_txn: bool,
+        }
+        impl RealSetPoc {
+            fn new() -> Self {
+                Self {
+                    vars: build_default_vars(ClusterGlobals::compiled_defaults(), &[]).unwrap(),
+                    set_applied: 0,
+                    new_in_txn: false,
+                }
+            }
+        }
+        impl PocEngine for RealSetPoc {
+            fn admissible_schema_version(&self) -> Option<i64> {
+                None
+            }
+            fn in_txn(&self) -> bool {
+                false
+            }
+            fn values(&self) -> PocValues {
+                PocValues {
+                    current_db: Some("test".to_owned()),
+                    collation_database: None,
+                    charset: "utf8mb4".to_owned(),
+                    collation: "utf8mb4_bin".to_owned(),
+                    results_charset: Some("utf8mb4".to_owned()),
+                }
+            }
+            fn set_applied(&self) -> usize {
+                self.set_applied
+            }
+            fn begin_command(&mut self) {}
+            fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn run<'a>(
+                &'a mut self,
+                lowered: &'a Lowered,
+            ) -> BoxFut<'a, Result<Response, SqlError>> {
+                let res = match &lowered.stmt {
+                    Statement::Set(assignments) => {
+                        let (applied, r) =
+                            run_set_in_txn(&mut self.vars, self.new_in_txn, assignments, |_| {});
+                        self.set_applied = applied;
+                        r.map(|()| ok())
+                    }
+                    _ => Err(SqlError::new(1105, "unexpected PoC statement in test")),
+                };
+                Box::pin(async move { res })
+            }
+            fn prepare(
+                &mut self,
+                _: u32,
+                _: Lowered,
+            ) -> BoxFut<'_, Result<PreparedInfo, SqlError>> {
+                Box::pin(async { Err(SqlError::new(1105, "prepare")) })
+            }
+            fn execute(&mut self, _: u32, _: Vec<Param>) -> BoxFut<'_, Result<Response, SqlError>> {
+                Box::pin(async { Err(SqlError::new(1105, "execute")) })
+            }
+            fn close(&mut self, _: u32) {}
+            fn set_prev_stmt(&mut self, _: &router::LastStmtInfo) {}
+            fn set_new_in_txn(&mut self, in_txn: bool) {
+                self.new_in_txn = in_txn;
+            }
+        }
+
+        let cell = |resp: Response| -> String {
+            match resp {
+                Response::Encoded(enc) => {
+                    assert_eq!(enc.rows.len(), 1);
+                    let len = enc.rows[0][0] as usize;
+                    String::from_utf8_lossy(&enc.rows[0][1..1 + len]).into_owned()
+                }
+                Response::ResultSet(rs) => {
+                    assert_eq!(rs.rows.len(), 1);
+                    match &rs.rows[0][0] {
+                        Value::Int(v) => v.to_string(),
+                        Value::UInt(v) => v.to_string(),
+                        Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                        other => panic!("unexpected cell: {other:?}"),
+                    }
+                }
+                other => panic!("expected Encoded or ResultSet, got {other:?}"),
+            }
+        };
+
+        for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+            let mut ns = NewSession::new_with_empty_store(compiled_defaults_cache());
+            ns.session_mut().vars_mut().current_db = "test".to_owned();
+            let mut poc = RealSetPoc::new();
+            let mut router = Router::new(mode, Box::new(ns), &poc.values());
+
+            router
+                .query(&mut poc, "SET @@tidb_executor_concurrency = 2")
+                .await
+                .unwrap();
+            assert_eq!(
+                router.new_stack().session().vars().executor_concurrency,
+                2,
+                "mode={mode:?}"
+            );
+            assert_eq!(
+                cell(
+                    router
+                        .query(&mut poc, "SELECT @@tidb_executor_concurrency")
+                        .await
+                        .unwrap()
+                ),
+                "2"
+            );
+
+            router
+                .query(&mut poc, "SET @@tidb_hashagg_partial_concurrency = 1")
+                .await
+                .unwrap();
+            router
+                .query(&mut poc, "SET @@tidb_hashagg_final_concurrency = 1")
+                .await
+                .unwrap();
+            assert_eq!(
+                router
+                    .new_stack()
+                    .session()
+                    .vars()
+                    .hash_agg_partial_concurrency(),
+                1
+            );
+            assert_eq!(
+                router
+                    .new_stack()
+                    .session()
+                    .vars()
+                    .hash_agg_final_concurrency(),
+                1
+            );
+            assert_eq!(
+                cell(
+                    router
+                        .query(&mut poc, "SELECT @@tidb_hashagg_partial_concurrency")
+                        .await
+                        .unwrap()
+                ),
+                "1"
+            );
+            assert_eq!(
+                cell(
+                    router
+                        .query(&mut poc, "SELECT @@tidb_hashagg_final_concurrency")
+                        .await
+                        .unwrap()
+                ),
+                "1"
+            );
+
+            router
+                .query(&mut poc, "SET @@tidb_enable_parallel_hashagg_spill = OFF")
+                .await
+                .unwrap();
+            assert!(
+                !router
+                    .new_stack()
+                    .session()
+                    .vars()
+                    .enable_parallel_hashagg_spill
+            );
+            assert_eq!(
+                cell(
+                    router
+                        .query(&mut poc, "SELECT @@tidb_enable_parallel_hashagg_spill")
+                        .await
+                        .unwrap()
+                ),
+                "0"
+            );
+
+            router
+                .query(&mut poc, "SET @@tidb_enable_parallel_hashagg_spill = ON")
+                .await
+                .unwrap();
+            assert!(
+                router
+                    .new_stack()
+                    .session()
+                    .vars()
+                    .enable_parallel_hashagg_spill
+            );
+            assert_eq!(
+                cell(
+                    router
+                        .query(&mut poc, "SELECT @@tidb_enable_parallel_hashagg_spill")
+                        .await
+                        .unwrap()
+                ),
+                "1"
+            );
+
+            // Reset to DEFAULT and verify GLOBAL stays fenced with 1235 without diverging.
+            router
+                .query(&mut poc, "SET @@tidb_hashagg_partial_concurrency = DEFAULT")
+                .await
+                .unwrap();
+            router
+                .query(&mut poc, "SET @@tidb_hashagg_final_concurrency = DEFAULT")
+                .await
+                .unwrap();
+            assert_eq!(
+                router
+                    .query(&mut poc, "SET GLOBAL tidb_executor_concurrency = 2")
+                    .await
+                    .unwrap_err()
+                    .code,
+                1235
+            );
+            assert_eq!(router.session_condition(&poc), None);
+        }
+    }
+
     /// Regression test for #1030 (`planner/core/plan_cache:918` and
     /// `planner/core/tests/prepare/prepare:22,32`):
     /// - `SET @@session.tidb_enable_plan_cache_for_param_limit = OFF` must be accepted and synced
@@ -9867,6 +10150,36 @@ mod kill_and_guard_tests {
 
     #[test]
     fn stmt_metrics_text_max_ts_point_get_commits_prepared_does_not() {
+        const ISOLATED_ENV: &str = "POC_SESSION_STMT_METRICS_ISOLATED";
+        if std::env::var_os(ISOLATED_ENV).is_none() {
+            // Run in an isolated child process so parallel `poc-session` tests that commit
+            // general optimistic transactions cannot bump the process-global Prometheus counter
+            // `tidb_session_transaction_duration_seconds_count` between our reads (issue #1232).
+            let exe = std::env::current_exe().expect("locate current test binary");
+            let output = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "kill_and_guard_tests::stmt_metrics_text_max_ts_point_get_commits_prepared_does_not",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(ISOLATED_ENV, "1")
+                .output()
+                .expect("spawn isolated stmt_metrics test subprocess");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "isolated stmt_metrics test failed (status={}):\nstdout:\n{stdout}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(
+                stdout.contains("1 passed; 0 failed"),
+                "expected isolated subprocess to run 1 test, got stdout:\n{stdout}"
+            );
+            return;
+        }
+
         let txn_commits = || -> f64 {
             let text = tidb_metrics::gather_text();
             text.lines()
@@ -9897,5 +10210,31 @@ mod kill_and_guard_tests {
         sm.finish(Duration::from_micros(40));
         assert_eq!(txn_commits() - before_prep, 0.0);
         assert_eq!(sm.last_sql_type(), Some(StmtType::Select));
+    }
+
+    #[test]
+    fn stmt_metrics_isolated_from_concurrent_global_txn_commits() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let noise = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                tidb_metrics::transaction(Duration::from_micros(1), true);
+                std::thread::yield_now();
+            }
+        });
+
+        let result = std::panic::catch_unwind(|| {
+            for _ in 0..3 {
+                stmt_metrics_text_max_ts_point_get_commits_prepared_does_not();
+            }
+        });
+        stop.store(true, Ordering::Relaxed);
+        noise.join().expect("noise thread panicked");
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 }

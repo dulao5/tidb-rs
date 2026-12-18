@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tidb_base::Error;
 use tidb_base::blocked::blocked_by;
 use tidb_base::contextutil::new_static_warn_handler;
-use tidb_base::gostd::time::utc;
+use tidb_base::gostd::time::local;
 use tidb_base::mysql::{self, PrivilegeType, SQLMode};
 use tidb_chunk::chunk::new_chunk_with_capacity;
 use tidb_executor::adapter::TelemetryInfo;
@@ -280,7 +280,10 @@ impl SessionContext for MockSession {
 
 fn new_session() -> MockSession {
     collate::set_new_collation_enabled_for_test(true);
-    let loc = utc();
+    // Use the process local zone so legacy `col.version == 0` TIMESTAMP literal defaults
+    // (`get_col_default_value` interprets them in `timeutil.SystemLocation() == local()`) convert
+    // `local() -> local()` identically regardless of host `$TZ` (matching CI's `UTC -> UTC`).
+    let loc = local();
     let wh = Arc::new(new_static_warn_handler(0));
     let ev = es::new_eval_context(vec![
         es::with_type_flags(tidb_types::context::DefaultStmtFlags),
@@ -914,6 +917,26 @@ async fn govec_infoschema_columns_replay() {
         diffs.len(),
         records.len(),
         diffs.into_iter().take(5).collect::<Vec<_>>().join("\n\n")
+    );
+}
+
+#[test]
+fn govec_infoschema_columns_replay_under_asia_tokyo_tz() {
+    if std::env::var_os("TIDB_RS_GOVEC_TZ_CHILD").is_some() {
+        return;
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = std::process::Command::new(exe)
+        .env("TZ", "Asia/Tokyo")
+        .env("TIDB_RS_GOVEC_TZ_CHILD", "1")
+        .args(["--exact", "govec_infoschema_columns_replay", "--nocapture"])
+        .output()
+        .expect("spawn TZ=Asia/Tokyo child");
+    assert!(
+        out.status.success(),
+        "govec_infoschema_columns_replay failed under TZ=Asia/Tokyo:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
     );
 }
 

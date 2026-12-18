@@ -27,6 +27,7 @@ pub mod mutrow;
 pub mod row;
 pub mod row_container;
 pub mod row_in_disk;
+pub mod serialization;
 
 pub use chunk::Chunk;
 pub use chunk_in_disk::DataInDiskByChunks;

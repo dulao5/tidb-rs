@@ -10,8 +10,10 @@ use tidb_expression::expression::EvalState;
 
 use super::aggfuncs::{
     AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, SlidingWindowAggFunc,
-    partial_result_mut,
+    deserialize_partial_result_common, partial_result_mut, partial_result_ref,
 };
+use super::spill_deserialize_helper::DeserializeHelper;
+use super::spill_serialize_helper::SerializeHelper;
 
 /// baseBitAggFunc, embedded in the bit functions.
 #[derive(Clone, Debug)]
@@ -19,7 +21,7 @@ pub struct BaseBitAggFunc {
     pub base: BaseAggFunc,
 }
 
-type PartialResult4BitFunc = u64;
+pub(crate) type PartialResult4BitFunc = u64;
 
 impl BaseBitAggFunc {
     // go: baseBitAggFunc.AllocPartialResult L2 (memDelta dropped, A1)
@@ -43,6 +45,35 @@ impl BaseBitAggFunc {
         let p = partial_result_mut::<PartialResult4BitFunc>(pr);
         chk.append_uint64(self.base.col(), *p);
         Ok(())
+    }
+
+    // go: baseBitAggFunc.SerializePartialResult L1
+    pub fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = *partial_result_ref::<PartialResult4BitFunc>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_bit_func(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: baseBitAggFunc.DeserializePartialResult L2 (memDelta dropped, A1)
+    pub fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+
+    // go: baseBitAggFunc.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4BitFunc>(&mut pr);
+        if !helper.deserialize_partial_result4_bit_func(result) {
+            return None;
+        }
+        Some(pr)
     }
 }
 
@@ -70,6 +101,22 @@ impl AggFunc for BitOrUint64 {
         chk: &mut Chunk,
     ) -> Result<(), Error> {
         self.base.append_final_result2_chunk(sctx, pr, chk)
+    }
+
+    // glue: baseBitAggFunc.SerializePartialResult through the embedded struct (M-SELF)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.base
+            .serialize_partial_result(partial_result, chk, spill_helper);
+    }
+
+    // glue: baseBitAggFunc.DeserializePartialResult through the embedded struct (M-SELF)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.base.deserialize_partial_result(src)
     }
 
     // go: bitOrUint64.UpdatePartialResult L2 (memDelta dropped, A1)
@@ -128,6 +175,22 @@ impl AggFunc for BitXorUint64 {
         chk: &mut Chunk,
     ) -> Result<(), Error> {
         self.base.append_final_result2_chunk(sctx, pr, chk)
+    }
+
+    // glue: baseBitAggFunc.SerializePartialResult through the embedded struct (M-SELF)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.base
+            .serialize_partial_result(partial_result, chk, spill_helper);
+    }
+
+    // glue: baseBitAggFunc.DeserializePartialResult through the embedded struct (M-SELF)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.base.deserialize_partial_result(src)
     }
 
     // go: bitXorUint64.UpdatePartialResult L2 (memDelta dropped, A1)
@@ -227,6 +290,22 @@ impl AggFunc for BitAndUint64 {
         chk: &mut Chunk,
     ) -> Result<(), Error> {
         self.base.append_final_result2_chunk(sctx, pr, chk)
+    }
+
+    // glue: baseBitAggFunc.SerializePartialResult through the embedded struct (M-SELF)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.base
+            .serialize_partial_result(partial_result, chk, spill_helper);
+    }
+
+    // glue: baseBitAggFunc.DeserializePartialResult through the embedded struct (M-SELF)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.base.deserialize_partial_result(src)
     }
 
     // go: bitAndUint64.UpdatePartialResult L2 (memDelta dropped, A1)
