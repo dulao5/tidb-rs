@@ -643,8 +643,9 @@ fn group_rows_walk_the_row_container_then_the_child_chunk() {
         }
         v
     };
+    let rc_snap = rc.snapshot_in_memory();
     let mut pos = GroupRowsIter::new(rc.num_chunks(), true);
-    let mut it = GroupRows::new(Some(&rc), &child, &mut pos);
+    let mut it = GroupRows::new(rc_snap.as_deref(), &child, &mut pos);
     assert_eq!(it.current(), it.end(), "not begun");
     assert_eq!(it.len(), 5);
     assert_eq!(values(&mut it), vec![0, 1, 3, 4, 6]);
@@ -658,7 +659,7 @@ fn group_rows_walk_the_row_container_then_the_child_chunk() {
 
     // Without the child chunk (the group ends with the last chunk added to the container).
     let mut pos = GroupRowsIter::new(rc.num_chunks(), false);
-    let mut it = GroupRows::new(Some(&rc), &child, &mut pos);
+    let mut it = GroupRows::new(rc_snap.as_deref(), &child, &mut pos);
     assert_eq!(values(&mut it), vec![0, 1, 3, 4]);
     // Only the child chunk (the outer side, or an inner group within one chunk).
     let mut pos = GroupRowsIter::new(0, true);
@@ -666,9 +667,9 @@ fn group_rows_walk_the_row_container_then_the_child_chunk() {
     assert_eq!(values(&mut it), vec![6]);
     // The position survives the borrow of the rows.
     let mut pos = GroupRowsIter::new(rc.num_chunks(), true);
-    GroupRows::new(Some(&rc), &child, &mut pos).begin();
-    GroupRows::new(Some(&rc), &child, &mut pos).next();
-    let it = GroupRows::new(Some(&rc), &child, &mut pos);
+    GroupRows::new(rc_snap.as_deref(), &child, &mut pos).begin();
+    GroupRows::new(rc_snap.as_deref(), &child, &mut pos).next();
+    let it = GroupRows::new(rc_snap.as_deref(), &child, &mut pos);
     assert_eq!(it.current().get_int64(1), 1);
 }
 

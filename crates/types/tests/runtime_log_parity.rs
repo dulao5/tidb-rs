@@ -5,6 +5,10 @@
 //! Lives in `tidb-types` (rank 2) because `tidb-runtime` and `tidb-log` are both rank 1 and
 //! `scripts/check_layers.py` forbids same-rank dev-dependencies. Dedicated integration test
 //! binary (installs global `MemorySink` and global panic hook).
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::sync::Arc;
 use std::time::Duration;

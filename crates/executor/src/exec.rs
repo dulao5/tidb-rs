@@ -49,6 +49,11 @@ pub struct ExecCtx {
     /// so `RecordSet::fields` observes widened column lengths even when `ShowExec` runs inside
     /// a multi-child join/apply task (`None` on non-`SHOW` statements: zero allocation).
     pub show_widened_flens: Option<ShowWidenedFlens>,
+    /// Test-only override for [`Self::blocking_pool`], letting unit tests inject a 1-slot
+    /// [`BlockingPool`](tidb_runtime::blocking::BlockingPool) to deterministically hold
+    /// `BlockingKind::Spill` permits across cancellation points.
+    #[cfg(test)]
+    pub(crate) blocking_pool_override: Option<tidb_runtime::blocking::BlockingPool>,
 }
 
 impl ExecCtx {
@@ -67,6 +72,8 @@ impl ExecCtx {
             kv_exec_details: None,
             eval_state: EvalState::new(),
             show_widened_flens: None,
+            #[cfg(test)]
+            blocking_pool_override: None,
         }
     }
 
@@ -87,6 +94,8 @@ impl ExecCtx {
             kv_exec_details: None,
             eval_state: EvalState::new(),
             show_widened_flens: None,
+            #[cfg(test)]
+            blocking_pool_override: None,
         }
     }
 
@@ -167,6 +176,10 @@ impl ExecCtx {
     /// this context carries an [`ExecPool`].
     // glue: N3 §3.6 Q3 blocking pool accessor
     pub fn blocking_pool(&self) -> Option<&tidb_runtime::blocking::BlockingPool> {
+        #[cfg(test)]
+        if let Some(bp) = &self.blocking_pool_override {
+            return Some(bp);
+        }
         self.pool.as_ref().map(ExecPool::blocking)
     }
 

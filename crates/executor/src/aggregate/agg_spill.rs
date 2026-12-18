@@ -161,6 +161,10 @@ impl ParallelHashAggSpillHelper {
         false
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "KNOWN HAZARD: follow-up: the hash-agg spill wait (memory-limit action) can block a tokio worker while another task spills"
+    )]
     // go: parallelHashAggSpillHelper.waitForTheEndOfSpill L1
     pub(crate) fn wait_for_the_end_of_spill(&self) {
         let mut lock = self.lock.lock();

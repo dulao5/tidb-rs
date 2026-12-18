@@ -3020,6 +3020,10 @@ impl SessionContext for SessionCore {
             plan_cache_stale_read: self.sctx.plan_cache_stale_read.clone(),
         }
     }
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "KNOWN HAZARD: Handle::block_on runs only on multi-thread (steal) runtimes and inside block_in_place; current-thread (no-steal) runtimes take the async trampoline instead (tidb-rs#1270)"
+    )]
     // glue: N2 lazy EvalSubqueryFirstRow hook builder (async trampoline, #1270)
     fn build_eval_subquery_first_row(
         &self,

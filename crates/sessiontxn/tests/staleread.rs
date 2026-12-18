@@ -4,6 +4,11 @@
 //! `TestConsistentCalculateAsOfTsExpr`) and `provider_test.go`, without a testkit store.
 //! The processor reads the values the session prefetched (`StaleReadInputs`, spec §2.7).
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: drives futures from plain test threads"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 
