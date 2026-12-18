@@ -2,6 +2,7 @@
 """Tests of check_async_blocking.py (run by CI)."""
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -144,6 +145,23 @@ class RatchetTest(unittest.TestCase):
             p = os.path.join(d, "b.tsv")
             ab.write_baseline({"executor": 2, "poc/server": 1}, p)
             self.assertEqual(ab.read_baseline(p), {"executor": 2, "poc/server": 1})
+
+    def test_every_clippy_toml_bans_the_blocking_primitives(self):
+        # Clippy reads only the clippy.toml nearest to a crate: a crate-level file must repeat
+        # the workspace list of blocking primitives, or that crate silently loses the ban.
+        root = os.path.dirname(HERE)
+
+        def paths(rel):
+            with open(os.path.join(root, rel), encoding="utf-8") as f:
+                return set(re.findall(r'path\s*=\s*"([^"]+)"', f.read()))
+
+        banned = paths("clippy.toml")
+        self.assertIn("std::thread::sleep", banned)
+        for d, _, files in os.walk(os.path.join(root, "crates")):
+            if "clippy.toml" in files and "target" not in d.split(os.sep):
+                rel = os.path.relpath(os.path.join(d, "clippy.toml"), root)
+                with self.subTest(rel=rel):
+                    self.assertLessEqual(banned, paths(rel))
 
     def test_shipped_baseline_matches_the_tree(self):
         r = subprocess.run([sys.executable, os.path.join(HERE, "check_async_blocking.py")],

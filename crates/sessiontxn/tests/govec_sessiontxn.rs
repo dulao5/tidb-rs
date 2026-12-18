@@ -3,6 +3,10 @@
 //! `ConstantFuture.Wait`), and the read-ts sources of random statement sequences (`read_ts`,
 //! N11 §4.4): per read, the provider's `ReadTsSource` and the TSO requests of the statement
 //! must be Go's, replayed on the mock session of `providers.rs`.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 mod common;
 

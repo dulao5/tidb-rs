@@ -3,6 +3,10 @@
 //! `CaptureBacktrace` panic hook (mirrors `tidb_log::set_panic_hook`; full `tidb-log` text-encoder
 //! whole-line parity is covered by `crates/types/tests/runtime_log_parity.rs` since `tidb-runtime`
 //! and `tidb-log` share rank 1).
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::backtrace::Backtrace;
 use std::io::Write;

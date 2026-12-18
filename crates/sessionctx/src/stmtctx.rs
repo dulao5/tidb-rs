@@ -2296,6 +2296,10 @@ impl StatsLoadWaiter {
         }
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "KNOWN HAZARD: follow-up: the stats sync-load wait blocks a tokio worker (#1261)"
+    )]
     /// Waits until `stmt_deadline` (or `self.group_deadline`, whichever is earlier).
     ///
     /// If `self.group_deadline` expires at or before `stmt_deadline` without a worker result,

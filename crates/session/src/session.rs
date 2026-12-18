@@ -2331,6 +2331,10 @@ impl SessionContext for SessionCore {
             eval_subquery_first_row: None,
         }
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Handle::block_on runs inside block_in_place; futures block_on only for subqueries that read no KV or outside any runtime"
+    )]
     // glue: N2 lazy EvalSubqueryFirstRow hook builder
     fn build_eval_subquery_first_row(
         &self,

@@ -1210,6 +1210,10 @@ fn column_def(c: Info) -> ColumnDef {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests: blocking waits on the test thread are fine"
+)]
 #[cfg(test)]
 mod tests {
     use super::*;

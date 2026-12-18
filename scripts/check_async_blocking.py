@@ -12,6 +12,12 @@ Example: a stats sync-load wait ported as a synchronous `recv_timeout` starved t
 waited for on the same worker pool and timed out on cold start. See the Go -> Rust concurrency
 checklist in .claude/skills/port-block/SKILL.md.
 
+This is the second layer. The first is clippy `disallowed-methods` (clippy.toml): Condvar waits,
+std mpsc `recv` / `recv_timeout`, `to_socket_addrs`, `thread::sleep` and `block_on` need a
+reviewed `#[expect(clippy::disallowed_methods, reason = ...)]` anywhere, sync or async. This
+script adds the calls that are only wrong in async code (std socket / file I/O, thread join,
+tokio `blocking_*`, ...) and catches them where they are cheap to see.
+
 The check is lexical and aims at few false positives, not completeness. A hit is one of the
 calls below, in code that runs directly on an async task: the body of an `async fn`, an `async`
 block or an `async` closure, including plain closures written there (they run on the same

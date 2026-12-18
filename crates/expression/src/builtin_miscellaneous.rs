@@ -885,6 +885,10 @@ impl FunctionClass for SleepFunctionClass {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "SLEEP() runs through ExprSessionVars::run_sleep_blocking, which the session wraps in block_in_place"
+)]
 /// `doSleep` (Go `pkg/expression/builtin_miscellaneous_vec.go`).
 ///
 /// Sleeps for `secs` seconds while polling `vars.handle_sleep_kill()` every 10ms.

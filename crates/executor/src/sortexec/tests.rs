@@ -5,6 +5,10 @@
 //! paths they do not reach (unsupported sort keys, count 0, offsets past the end, compaction
 //! of the top-n heap; the parallel sort's tasks ending on close, on an error, on an early
 //! stop and on a drop, a kill signal, both runtime topologies).
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

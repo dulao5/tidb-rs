@@ -57,6 +57,10 @@ pub fn global_server_info_provider() -> Option<Arc<dyn ServerInfoProvider>> {
     guard.as_ref().map(Arc::clone)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests: blocking waits on the test thread are fine"
+)]
 #[cfg(test)]
 mod tests {
     use super::*;
