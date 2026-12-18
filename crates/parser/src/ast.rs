@@ -1188,6 +1188,58 @@ impl FromNode for AsOfClause {
     }
 }
 
+/// `ast.SampleMethodType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SampleMethodType {
+    #[default]
+    None,
+    System,
+    Bernoulli,
+    TiDBRegion,
+}
+impl FromNode for SampleMethodType {
+    fn from_node(_: Node) -> Self {
+        SampleMethodType::None
+    }
+}
+
+/// `ast.SampleClauseUnitType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SampleClauseUnitType {
+    #[default]
+    Default,
+    Row,
+    Percent,
+}
+impl FromNode for SampleClauseUnitType {
+    fn from_node(_: Node) -> Self {
+        SampleClauseUnitType::Default
+    }
+}
+
+/// `ast.TableSample` (`TABLESAMPLE [method] (expr [unit]) [REPEATABLE (seed)]`). Go wraps
+/// `Expr` and `RepeatableSeed` with `ast.NewValueExpr`, which returns a literal unchanged; a
+/// non-literal becomes a `ValueExpr` holding the node, kept here as the expression itself
+/// (only `Restore` could tell, and it restores the node either way).
+// go: pkg/parser/ast/dml.go TableSample L2
+#[derive(Debug)]
+pub struct TableSample {
+    pub sample_method: SampleMethodType,
+    pub expr: Option<Expr>,
+    pub sample_clause_unit: SampleClauseUnitType,
+    pub repeatable_seed: Option<Expr>,
+}
+impl FromNode for TableSample {
+    fn from_node(_: Node) -> Self {
+        TableSample {
+            sample_method: SampleMethodType::None,
+            expr: None,
+            sample_clause_unit: SampleClauseUnitType::Default,
+            repeatable_seed: None,
+        }
+    }
+}
+
 /// `ast.SetNames`: `VariableAssignment.Name` of `SET NAMES`.
 pub const SET_NAMES: &str = "SetNAMES";
 /// `ast.SetCharset`: `VariableAssignment.Name` of `SET CHARSET`.

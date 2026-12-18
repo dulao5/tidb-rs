@@ -693,6 +693,8 @@ impl ExecutorBuilder {
                 );
                 return None;
             }
+            // b.buildTableSample(v): the region sampler (TableSampleExecutor) is D12.1.
+            PhysicalKind::TableSample => ("D12.1", "TABLESAMPLE REGIONS (TableSampleExecutor)"),
             _ => ("D12.0", "an executor for this plan"),
         };
         self.err = Some(blocked(block, what));
@@ -1807,6 +1809,7 @@ impl ExecutorBuilder {
                 child_exec.into_iter().collect(),
             ),
             batched: false,
+            has_sleep: false,
             filters: v.conditions.clone(),
             selected: Vec::new(),
             input_row: None,
@@ -6178,6 +6181,7 @@ impl DataReaderBuilder {
                             vec![child_exec],
                         ),
                         batched: false,
+                        has_sleep: false,
                         filters: v.conditions.clone(),
                         selected: Vec::new(),
                         input_row: None,

@@ -14,6 +14,7 @@ use super::func_varpop::{
     PartialResult4VarPopDistinctFloat64, PartialResult4VarPopFloat64, VarPop4DistinctFloat64,
     VarPop4Float64,
 };
+use super::spill_serialize_helper::SerializeHelper;
 
 /// stdDevPop4Float64.
 #[derive(Clone, Debug)]
@@ -69,6 +70,22 @@ impl AggFunc for StdDevPop4Float64 {
         // math.Sqrt: the hardware square root on amd64 and arm64.
         chk.append_float64(self.base.base.base.col(), variance.sqrt());
         Ok(())
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: forward spill serializer to embedded VarPop4Float64)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.base
+            .serialize_partial_result(partial_result, chk, spill_helper);
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: forward spill deserializer to embedded VarPop4Float64)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.base.deserialize_partial_result(src)
     }
 }
 

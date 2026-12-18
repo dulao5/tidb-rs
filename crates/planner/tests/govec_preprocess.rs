@@ -28,8 +28,9 @@ use tidb_planner::core::preprocess::{
 use tidb_planner::core::resolve::new_node_w;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 
-/// The number of records answered by each boundary stub.
-const EXPECTED_BLOCKED: [(&str, usize); 1] = [("D02.2", 4)];
+/// The number of records answered by each boundary stub (the 4 TABLESAMPLE records,
+/// blocked by D02.2 before the table sample was ported, now match Go).
+const EXPECTED_BLOCKED: [(&str, usize); 0] = [];
 
 const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
     "amd64"

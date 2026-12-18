@@ -3998,6 +3998,45 @@ impl PhysicalPlan for PhysicalMemTable {
     }
 }
 
+/// PhysicalTableSample represents a table sample plan.
+/// It returns the sample rows to its parent operand.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalTableSample {
+    /// The embedded `physicalSchemaProducer`.
+    pub sp: PhysicalSchemaProducer,
+
+    /// TableSampleInfo.
+    pub table_sample_info: Option<Arc<crate::util::tablesampler::TableSampleInfo>>,
+    /// TableInfo: Go's `table.Table`; the table's meta (the executor opens the table).
+    pub table_info: Option<Arc<TableInfo>>,
+    /// PhysicalTableID.
+    pub physical_table_id: i64,
+    /// Desc.
+    pub desc: bool,
+}
+
+impl PhysicalPlan for PhysicalTableSample {
+    crate::physical_plan_boilerplate!(TableSample, sp);
+
+    /// CloneForPlanCache: `BasePhysicalPlan.CloneForPlanCache` (PhysicalTableSample has no
+    /// generated clone), which fails.
+    // glue: A3 spec §3.3 (PhysicalTableSample is un-cacheable)
+    fn instance_cacheable(&self) -> bool {
+        false
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalTableSample
+    // go: pkg/planner/core/initialize.go PhysicalTableSample.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        const SIZE_OF_INTERFACE: i64 = 16;
+        let mut sum = self.sp.memory_usage() + SIZE_OF_INTERFACE + SIZE_OF_BOOL;
+        if let Some(info) = &self.table_sample_info {
+            sum += info.memory_usage();
+        }
+        sum
+    }
+}
+
 /// PhysicalShow represents a show plan.
 #[derive(Clone, Debug, Default)]
 pub struct PhysicalShow {
