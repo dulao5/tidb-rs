@@ -16,6 +16,10 @@ tidb-parser = { workspace = true }
 tidb-types = { workspace = true }
 # memory.Tracker (List) and the A1 allocator TrackedAlloc (N5a 3.7, M-MEM).
 tidb-memory = { workspace = true }
+# D01.10 SP4: BlockingPool::try_spawn_blocking for non-blocking ReadOnly RowContainer spill offload (rank 1 < 3).
+tidb-runtime = { workspace = true }
+# D01.10 SP4: tokio::runtime::Handle & Notify/mpsc for async RowContainer spill and RowContainerReader.
+tokio = { workspace = true }
 # Owned column buffers are allocator_api2 vectors (TrackedAlloc implements its Allocator).
 allocator-api2 = "0.2"
 # Shared column buffers: zero-copy slices of a coprocessor response (N5a 3.2, 3.4).

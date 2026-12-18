@@ -15,7 +15,7 @@ use tidb_types::set_type::Set;
 use tidb_types::time::{Duration, Time};
 
 use super::common_util::{
-    BinaryJSONType, BoolType, DurationType, FloatType, Int64Type, OpaqueType,
+    BinaryJSONType, BoolType, DurationType, FloatType, Int64Type, NilType, OpaqueType,
     SerializableInterface, StringType, TimeType, Uint64Type,
 };
 
@@ -223,6 +223,9 @@ pub fn serialize_interface(value: &SerializableInterface<'_>, buf: &mut Vec<u8>)
         SerializableInterface::Duration(v) => {
             buf.push(DurationType);
             serialize_types_duration(*v, buf);
+        }
+        SerializableInterface::Nil => {
+            buf.push(NilType);
         }
     }
 }

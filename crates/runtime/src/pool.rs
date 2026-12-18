@@ -221,6 +221,10 @@ impl Runtime {
         &self.pool
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "entry point for main and tests, called outside the runtime"
+    )]
     /// Run `fut` as a connection-level task and wait for it from outside the runtime (the
     /// process `main`, tests).
     // glue: entry point

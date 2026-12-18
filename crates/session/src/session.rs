@@ -615,6 +615,136 @@ fn stmt_warn_counts(sctx: &SessCtx) -> (i64, i64) {
     )
 }
 
+/// Handles a typed [`tidb_planner::planctx::is_stats_load_needs_async_wait`] sentinel returned
+/// by `SyncWaitStatsLoadPoint`, awaiting pending [`tidb_sessionctx::stmtctx::StatsLoadWaiter`]s
+/// natively via `.await` without blocking any Tokio worker thread (`#1270`, works identically on
+/// both `steal` and `no-steal` topologies).
+// glue: shared async SyncWaitStatsLoad retry handler for ExecuteStmt and PrepareStmt (#1270)
+#[allow(clippy::too_many_arguments)]
+async fn handle_stats_load_async_wait_retry(
+    core: &mut SessionCore,
+    err: &Error,
+    mdl_before: Option<&std::collections::HashSet<i64>>,
+    warn_count_before: i64,
+    extra_warn_count_before: i64,
+    preprocess_sub_queries_before: i64,
+    duration_preprocess_sub_query_before: i64,
+    user_vars_before: &tidb_sessionctx::variable::uservars::UserVars,
+    plan_id_before: i32,
+    plan_column_id_before: i64,
+) -> Option<Result<(), Error>> {
+    if !tidb_planner::planctx::is_stats_load_needs_async_wait(err) {
+        return None;
+    }
+    let Some(stats_handle) = core.get_domain().and_then(|d| d.stats_handle()) else {
+        return Some(Err(err.clone()));
+    };
+
+    let needed: Vec<tidb_model::TableItemID> = core
+        .sctx
+        .vars
+        .stmt_ctx()
+        .stats_load_needed_items
+        .iter()
+        .map(|it| it.table_item_id.clone())
+        .collect();
+    let waited = core
+        .sctx
+        .vars
+        .state
+        .stats_load_waited_items
+        .get_or_insert_with(std::collections::HashSet::new);
+    let mut any_new = false;
+    for id in needed {
+        if waited.insert(id) {
+            any_new = true;
+        }
+    }
+    // Unreachable under normal invariants: `CollectPredicateColumnsPoint` strips every item
+    // already in `stats_load_waited_items` before calling `request_load_stats`, and
+    // `sync_wait_stats_load` only yields `ErrStatsLoadNeedsAsyncWait` while an incomplete waiter
+    // from that request exists (after `sync_wait_stats_load_async` drained all prior waiters).
+    // Assert loudly in debug/test builds so a regression cannot silently fall back to the
+    // blocking `wait_without_starving_runtime` path under `no-steal`; retain the release-build
+    // guard solely to guarantee loop termination.
+    debug_assert!(
+        any_new,
+        "ErrStatsLoadNeedsAsyncWait returned with no new unwaited stats items"
+    );
+    if !any_new {
+        core.sctx.vars.state.stats_load_async_wait = false;
+    }
+
+    let wait_res = {
+        let stmt_ctx = core.sctx.vars.stmt_ctx_mut();
+        stats_handle.sync_wait_stats_load_async(stmt_ctx).await
+    };
+
+    let mut pseudo_timeout_warn: Option<Error> = None;
+    if let Err(wait_err) = wait_res {
+        let stmt_ctx = core.sctx.vars.stmt_ctx_mut();
+        stmt_ctx.is_sync_stats_failed = true;
+        if tidb_sessionctx::variable::tidb_vars::StatsLoadPseudoTimeout
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            stmt_ctx
+                .plan_cache_tracker
+                .set_skip_plan_cache("sync load stats fallback");
+            tidb_base::log_err_verbose!(
+                tidb_base::structured_log::LogLevel::Warn,
+                "SyncWaitStatsLoad failed",
+                "error" => &wait_err,
+            );
+            pseudo_timeout_warn = Some(wait_err);
+        } else {
+            tidb_base::log_err_verbose!(
+                tidb_base::structured_log::LogLevel::Error,
+                "SyncWaitStatsLoad failed",
+                "error" => &wait_err,
+            );
+            return Some(Err(wait_err));
+        }
+    }
+
+    if let Some(mdl_before) = mdl_before
+        && let Some(mdl) = core.sctx.vars.state.txn_ctx.related_table_for_mdl()
+    {
+        mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
+    }
+    {
+        let sc = core.sctx.vars.stmt_ctx();
+        let _ = sc.truncate_warnings(warn_count_before);
+        let _ = sc
+            .extra_warn_handler
+            .truncate_warnings(extra_warn_count_before);
+        if let Some(w) = pseudo_timeout_warn {
+            sc.append_warning(w);
+        }
+    }
+    core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
+    core.sctx.vars.duration_preprocess_sub_query = duration_preprocess_sub_query_before;
+    core.sctx.vars.state.user_vars.copy_from(user_vars_before);
+    core.sctx
+        .vars
+        .state
+        .plan_id
+        .0
+        .store(plan_id_before, std::sync::atomic::Ordering::SeqCst);
+    core.sctx
+        .vars
+        .state
+        .plan_column_id
+        .0
+        .store(plan_column_id_before, std::sync::atomic::Ordering::SeqCst);
+    core.sctx
+        .vars
+        .state
+        .map_hash_code_to_unique_id_4_extended_col
+        .clear();
+    core.reset_plan_ctx();
+    Some(Ok(()))
+}
+
 /// Handles a typed [`tidb_executor::select::is_subquery_needs_async_eval`] sentinel returned while
 /// compiling or preparing a statement on a current-thread (`no-steal`) runtime, evaluating the
 /// pending uncorrelated subquery natively via `.await` without `futures::executor::block_on`
@@ -2890,6 +3020,10 @@ impl SessionContext for SessionCore {
             plan_cache_stale_read: self.sctx.plan_cache_stale_read.clone(),
         }
     }
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "KNOWN HAZARD: Handle::block_on runs only on multi-thread (steal) runtimes and inside block_in_place; current-thread (no-steal) runtimes take the async trampoline instead (tidb-rs#1270)"
+    )]
     // glue: N2 lazy EvalSubqueryFirstRow hook builder (async trampoline, #1270)
     fn build_eval_subquery_first_row(
         &self,
@@ -4662,7 +4796,13 @@ impl Session {
         let subquery_eval_state = Arc::new(parking_lot::Mutex::new(
             SubqueryEvalState::new_from_vars(&self.core.sctx.vars),
         ));
+        let (plan_id_before, plan_column_id_before) = {
+            let st = subquery_eval_state.lock();
+            (st.plan_id_before, st.plan_column_id_before)
+        };
         self.core.sctx.subquery_eval_state = Some(Arc::clone(&subquery_eval_state));
+        self.core.sctx.vars.state.stats_load_async_wait = true;
+        self.core.sctx.vars.state.stats_load_waited_items = None;
         let mut pending_stmt = Some(stmt_node);
         let mut retries = 0usize;
         let mut tiflash_replanned = false;
@@ -4698,6 +4838,28 @@ impl Session {
                     break Ok(exec_stmt);
                 }
                 Err((Some(returned_stmt), err)) => {
+                    if let Some(wait_res) = handle_stats_load_async_wait_retry(
+                        &mut self.core,
+                        &err,
+                        Some(&mdl_before),
+                        warn_count_before,
+                        extra_warn_count_before,
+                        preprocess_sub_queries_before,
+                        duration_preprocess_sub_query_before,
+                        &user_vars_before,
+                        plan_id_before,
+                        plan_column_id_before,
+                    )
+                    .await
+                    {
+                        match wait_res {
+                            Ok(()) => {
+                                pending_stmt = Some(returned_stmt);
+                                continue;
+                            }
+                            Err(e) => break Err(e),
+                        }
+                    }
                     if !plan_cache_stale_read_prefetched
                         && tidb_planner::core::plan_cache::is_plan_cache_needs_stale_read_inputs(
                             &err,
@@ -4893,6 +5055,8 @@ impl Session {
         };
         self.core.sctx.nonexistent_domain_tables.clear();
         self.core.sctx.subquery_read_ts = None;
+        self.core.sctx.vars.state.stats_load_async_wait = false;
+        self.core.sctx.vars.state.stats_load_waited_items = None;
         self.core.sctx.stale_read_inputs = Default::default();
         self.core.sctx.plan_cache_stale_read = None;
         self.core.sctx.subquery_eval_state = None;
@@ -5166,7 +5330,13 @@ impl Session {
         let subquery_eval_state = Arc::new(parking_lot::Mutex::new(
             SubqueryEvalState::new_from_vars(&core.sctx.vars),
         ));
+        let (plan_id_before, plan_column_id_before) = {
+            let st = subquery_eval_state.lock();
+            (st.plan_id_before, st.plan_column_id_before)
+        };
         core.sctx.subquery_eval_state = Some(Arc::clone(&subquery_eval_state));
+        core.sctx.vars.state.stats_load_async_wait = true;
+        core.sctx.vars.state.stats_load_waited_items = None;
         let (prepare_exec, res) = loop {
             subquery_eval_state.lock().next_idx = 0;
             let mut prepare_exec = if name.is_empty() {
@@ -5178,6 +5348,25 @@ impl Session {
             let Err(err) = res else {
                 break (prepare_exec, res);
             };
+            if let Some(wait_res) = handle_stats_load_async_wait_retry(
+                core,
+                &err,
+                None,
+                warn_count_before,
+                extra_warn_count_before,
+                preprocess_sub_queries_before,
+                duration_preprocess_sub_query_before,
+                &user_vars_before,
+                plan_id_before,
+                plan_column_id_before,
+            )
+            .await
+            {
+                match wait_res {
+                    Ok(()) => continue,
+                    Err(e) => break (prepare_exec, Err(e)),
+                }
+            }
             if let Some(sub_res) = handle_subquery_async_eval_retry(
                 core,
                 &subquery_eval_state,
@@ -5240,6 +5429,8 @@ impl Session {
         };
         core.sctx.nonexistent_domain_tables.clear();
         core.sctx.subquery_read_ts = None;
+        core.sctx.vars.state.stats_load_async_wait = false;
+        core.sctx.vars.state.stats_load_waited_items = None;
         core.sctx.subquery_eval_state = None;
         // Rollback even if err is nil.
         core.rollback_on_error();
@@ -5736,7 +5927,13 @@ pub(crate) async fn run_stmt(
         let subquery_eval_state = Arc::new(parking_lot::Mutex::new(
             SubqueryEvalState::new_from_vars(&se.core.sctx.vars),
         ));
+        let (plan_id_before, plan_column_id_before) = {
+            let st = subquery_eval_state.lock();
+            (st.plan_id_before, st.plan_column_id_before)
+        };
         se.core.sctx.subquery_eval_state = Some(Arc::clone(&subquery_eval_state));
+        se.core.sctx.vars.state.stats_load_async_wait = true;
+        se.core.sctx.vars.state.stats_load_waited_items = None;
         let mut retries = 0usize;
         let mut subquery_read_ts_resolved = false;
         let res = loop {
@@ -5744,6 +5941,25 @@ pub(crate) async fn run_stmt(
             match s.exec(&mut se.core).await {
                 Ok(ok) => break Ok(ok),
                 Err(err) => {
+                    if let Some(wait_res) = handle_stats_load_async_wait_retry(
+                        &mut se.core,
+                        &err,
+                        None,
+                        warn_count_before,
+                        extra_warn_count_before,
+                        preprocess_sub_queries_before,
+                        duration_preprocess_sub_query_before,
+                        &user_vars_before,
+                        plan_id_before,
+                        plan_column_id_before,
+                    )
+                    .await
+                    {
+                        match wait_res {
+                            Ok(()) => continue,
+                            Err(e) => break Err(e),
+                        }
+                    }
                     if let Some(sub_res) = handle_subquery_async_eval_retry(
                         &mut se.core,
                         &subquery_eval_state,
@@ -5818,6 +6034,8 @@ pub(crate) async fn run_stmt(
         };
         se.core.sctx.nonexistent_domain_tables.clear();
         se.core.sctx.subquery_read_ts = None;
+        se.core.sctx.vars.state.stats_load_async_wait = false;
+        se.core.sctx.vars.state.stats_load_waited_items = None;
         se.core.sctx.subquery_eval_state = None;
         res
     } else {

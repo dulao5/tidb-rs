@@ -477,6 +477,10 @@ impl InfoCache {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests: blocking waits on the test thread are fine"
+)]
 #[cfg(test)]
 mod tests {
     //! `pkg/infoschema/test/cachetest/cache_test.go`. Go's

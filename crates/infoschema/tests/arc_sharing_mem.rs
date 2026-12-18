@@ -12,6 +12,10 @@
 //!    cache with the table objects); the model itself is moved in, not counted.
 //!
 //! The numbers are printed (`--nocapture`) and recorded in spec N13 §5.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 mod common;
 

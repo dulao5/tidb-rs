@@ -32,7 +32,7 @@ pub struct Backoffer {
 /// client-go `retry.NewBackofferWithVars`: the budget is `maxSleep` ms, times
 /// `vars.BackoffWeight` when vars is given and the weight is positive.
 // go-l3: ADR-0008 client-go config/retry NewBackofferWithVars
-fn tikv_new_backoffer_with_vars(
+pub(crate) fn tikv_new_backoffer_with_vars(
     max_sleep: isize,
     vars: Option<&Variables>,
 ) -> tikv_client::Backoff {
