@@ -14,8 +14,8 @@
 // Constants keep their Go names (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
@@ -57,16 +57,24 @@ const globalPanicMemoryExceed: &str = "Out Of Global Memory Limit!";
 const globalPanicAnalyzeMemoryExceed: &str = "Out Of Global Analyze Memory Limit!";
 
 /// globalPanicOnExceed panics when GlobalDisTracker storage usage exceeds storage quota.
-///
-/// Go installs it on the process-wide trackers in `init()` (`GlobalMemoryUsageTracker`,
-/// `GlobalDiskUsageTracker`, `GlobalAnalyzeMemoryTracker`), which are not part of this port
-/// yet (memory control, A1): the action exists, nothing installs it.
 #[derive(Default)]
 pub struct GlobalPanicOnExceed {
     base: BaseOOMAction,
     /// For synchronization.
     mutex: parking_lot::Mutex<()>,
 }
+
+/// GlobalDiskUsageTracker is the ancestor of all the Executors' disk tracker (`pkg/executor/select.go:95,137-138`).
+///
+/// Shares the process-wide `tidb_memory::tracker::GlobalDiskUsageTracker` instance (also read by
+/// `INFORMATION_SCHEMA.MEMORY_USAGE.DISK_USAGE`) and installs [`GlobalPanicOnExceed`] on first access.
+// glue: Go GlobalDiskUsageTracker package var + init() wiring
+pub static GLOBAL_DISK_USAGE_TRACKER: LazyLock<Arc<Tracker>> = LazyLock::new(|| {
+    let tracker = Arc::clone(&tidb_memory::tracker::GlobalDiskUsageTracker);
+    let action: ActionRef = Arc::new(GlobalPanicOnExceed::default());
+    tracker.set_action_on_exceed(Some(action));
+    tracker
+});
 
 impl ActionOnExceed for GlobalPanicOnExceed {
     /// Action panics when storage usage exceeds storage quota.
@@ -753,9 +761,7 @@ pub fn reset_context_of_stmt(
         && let Some(stmt_disk) = &sc.disk_tracker
     {
         let _ = stmt_disk.attach_to(&vars.disk_root);
-        let _ = vars
-            .disk_root
-            .attach_to(&tidb_memory::tracker::GlobalDiskUsageTracker);
+        let _ = vars.disk_root.attach_to(&GLOBAL_DISK_USAGE_TRACKER);
     }
 
     // Guard early returns inside reset_context_of_stmt before `vars.set_stmt_ctx(sc_arc)` so
@@ -1137,5 +1143,82 @@ mod eval_subquery_tests {
         assert!(!is_subquery_needs_read_ts(&tidb_base::errors::new(
             "other error"
         )));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exec_ctx_exposes_session_mem_tracker_and_blocking_handle() {
+        let mem_root = tidb_memory::tracker::new_tracker(tidb_memory::tracker::LabelForSession, -1);
+        let mut sc = tidb_sessionctx::stmtctx::new_stmt_ctx();
+        sc.init_mem_tracker(LabelForSQLText, -1);
+        sc.mem_tracker
+            .as_ref()
+            .unwrap()
+            .attach_to(&mem_root)
+            .unwrap();
+
+        let mut ctx = ExecCtx::new(Arc::new(sc));
+        let got = ctx
+            .session_mem_tracker()
+            .expect("session_mem_tracker resolves attached mem_root");
+        assert!(Arc::ptr_eq(&got, &mem_root));
+        assert!(ctx.blocking_pool().is_none());
+        assert!(ctx.blocking_handle().is_none());
+
+        let rt = tidb_runtime::Runtime::new(tidb_runtime::RuntimeConfig {
+            worker_threads: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        ctx.pool = Some(rt.pool().clone());
+        assert!(ctx.blocking_pool().is_some());
+        let (pool, handle) = ctx
+            .blocking_handle()
+            .expect("blocking_handle captures pool + current tokio handle");
+        let jh = pool
+            .try_spawn_blocking(&handle, tidb_runtime::blocking::BlockingKind::Spill, || {
+                7usize
+            })
+            .ok()
+            .expect("slot available");
+        assert_eq!(jh.await.unwrap(), 7);
+    }
+
+    #[test]
+    fn global_disk_usage_tracker_enforces_quota_on_spill_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "tidb-rs-global-disk-tracker-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let prev_limit = GLOBAL_DISK_USAGE_TRACKER.get_bytes_limit();
+        GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(512);
+
+        let sess_disk = tidb_memory::disk::new_tracker(tidb_memory::tracker::LabelForSession, -1);
+        sess_disk.attach_to(&GLOBAL_DISK_USAGE_TRACKER).unwrap();
+        let op_disk = tidb_memory::disk::new_tracker(42, -1);
+        op_disk.attach_to(&sess_disk).unwrap();
+
+        let file_path;
+        {
+            let mut sf = tidb_chunk::chunk_util::SpillFile::create_in(
+                &dir,
+                "global_quota_",
+                false,
+                Some(Arc::clone(&op_disk)),
+            )
+            .unwrap();
+            file_path = sf.path().unwrap().to_path_buf();
+            sf.write_bytes(&[b'x'; 256]).unwrap();
+            let err = sf.write_bytes(&[b'y'; 400]).unwrap_err();
+            assert_eq!(err.to_string(), globalPanicStorageExceed);
+        }
+
+        assert!(!file_path.exists());
+        assert_eq!(op_disk.bytes_consumed(), 0);
+        assert_eq!(sess_disk.bytes_consumed(), 0);
+        let _ = sess_disk.detach();
+        GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(prev_limit);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

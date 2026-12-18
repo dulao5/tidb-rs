@@ -21,8 +21,9 @@ allocator-api2 = "0.2"
 # Heap statistics in place of Go runtime.ReadMemStats (A1 3.2: jemalloc stats; the server's
 # global allocator is jemalloc).
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
-# Page size for the vm_stat parsing on macOS (gopsutil unix.Getpagesize).
-nix = { version = "0.29", default-features = false, features = ["feature"] }
+# Page size for vm_stat parsing on macOS (gopsutil unix.Getpagesize) and statfs for
+# sys_storage::get_target_directory_capacity (pkg/util/sys/storage/sys_posix.go).
+nix = { version = "0.29", default-features = false, features = ["feature", "fs"] }
 
 [dev-dependencies]
 # The govec vectors are committed as .jsonl.gz.

@@ -27,6 +27,7 @@ use std::sync::atomic::Ordering;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
+use crate::blocking::BlockingPool;
 use crate::metrics;
 use crate::slice;
 use crate::slice::SliceConfig;
@@ -148,6 +149,7 @@ struct Inner {
     next: AtomicUsize,
     slice: SliceConfig,
     topology: Topology,
+    blocking: BlockingPool,
 }
 
 /// Owns the runtime threads. Dropping it shuts the runtime down.
@@ -278,6 +280,7 @@ impl ExecPool {
                 next: AtomicUsize::new(0),
                 slice,
                 topology,
+                blocking: BlockingPool::default(),
             }),
         }
     }
@@ -290,6 +293,12 @@ impl ExecPool {
     // glue: accessor
     pub fn slice_config(&self) -> SliceConfig {
         self.inner.slice
+    }
+
+    /// Shared Q3 blocking pool for this runtime (`BlockingKind::Spill` / `BlockingKind::Other`).
+    // glue: accessor (N3 3.6 Q3)
+    pub fn blocking(&self) -> &BlockingPool {
+        &self.inner.blocking
     }
 
     /// Round robin over the runtimes (one for Steal).
