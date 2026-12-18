@@ -75,6 +75,12 @@ rust_2018_idioms = { level = "warn", priority = -1 }
 [workspace.lints.clippy]
 dbg_macro = "warn"
 todo = "warn"
+# Go -> tokio translation hazards (port-block's concurrency checklist): a std / parking_lot
+# guard or a RefCell borrow held across `.await` blocks or panics other tasks on the worker.
+# Both are on by default; listed so that they stay on. CI's `-D warnings` makes them errors.
+# Blocking calls inside async code are checked by scripts/check_async_blocking.py.
+await_holding_lock = "warn"
+await_holding_refcell_ref = "warn"
 
 # Style lints a faithful Go port may allow, module-wide (`#![allow(...)]`) in a ported file:
 # they would rewrite Go's expressions and control flow (`x+1 <= n` -> `x < n`, index loops
