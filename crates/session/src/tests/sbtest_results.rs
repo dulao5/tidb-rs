@@ -367,6 +367,8 @@ fn prepared_projection_over_point_get_reads_its_columns() {
         assert_eq!(cols, vec![col, col_c()], "{what}");
         assert_eq!(got, rows, "{what}");
     }
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+    s.clean_closed_prepared_stmts();
 }
 
 /// A projection whose input is estimated at a chunk or more runs in parallel (a fetcher and
@@ -4779,18 +4781,23 @@ fn eval_subquery_first_row_runs_end_to_end_on_new_stack() {
 
     // 4. Prepared statement: PREPARE and EXECUTE both resolve read TS on demand and skip plan
     // cache (matches Go's GeneratePlanCacheStmtWithAST calling NewPlanBuilder() without NoExecution).
-    let info = block_on(s.prepare_stmt(
-        "SELECT id FROM sbtest1 WHERE EXISTS (SELECT 1 FROM sbtest1 WHERE id = 1) AND id = ?",
-    ))
-    .unwrap();
-    let (_cols, rows) = run_prepared(
-        &mut s,
-        info.stmt_id,
-        vec![tidb_types::datum::new_int_datum(2)],
-    )
-    .unwrap();
-    assert_eq!(rows, vec![vec!["2"]]);
-    assert!(!s.core.sctx.vars.found_in_plan_cache);
+    {
+        let _serial = PREPARED_COUNT.lock();
+        let info = block_on(s.prepare_stmt(
+            "SELECT id FROM sbtest1 WHERE EXISTS (SELECT 1 FROM sbtest1 WHERE id = 1) AND id = ?",
+        ))
+        .unwrap();
+        let (_cols, rows) = run_prepared(
+            &mut s,
+            info.stmt_id,
+            vec![tidb_types::datum::new_int_datum(2)],
+        )
+        .unwrap();
+        assert_eq!(rows, vec![vec!["2"]]);
+        assert!(!s.core.sctx.vars.found_in_plan_cache);
+        s.drop_prepared_stmt(info.stmt_id).unwrap();
+        s.clean_closed_prepared_stmts();
+    }
 
     // 5. Explicit transaction shares its snapshot start_ts with EvalSubqueryFirstRow.
     assert!(
