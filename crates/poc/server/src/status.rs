@@ -103,6 +103,8 @@ pub struct StatusInfo {
     pub plaintext_health_check: bool,
     /// Optional bounded shadow-read mismatch ring buffer (`GET /shadow/mismatches`).
     pub shadow_mismatches: Option<Arc<tidb_server::shadow_compare::ShadowMismatchBuffer>>,
+    /// Configured TiDB log file path (`log.file.filename`) scanned by `Diagnostics/search_log`.
+    pub log_file: String,
 }
 
 impl StatusInfo {
@@ -589,7 +591,7 @@ where
         let peer_ip = peer_ip.clone();
         async move {
             let resp = if crate::rpc::is_grpc(&req) {
-                crate::rpc::serve(req, info.session_mgr.as_deref(), &peer_ip).await
+                crate::rpc::serve(req, info.session_mgr.as_deref(), &info.log_file, &peer_ip).await
             } else {
                 handle(req, &info).await
             };
@@ -1196,6 +1198,7 @@ pub(crate) mod tests {
             cluster_tls: None,
             plaintext_health_check: false,
             shadow_mismatches: None,
+            log_file: String::new(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -1392,13 +1395,23 @@ pub(crate) mod tests {
             EncodeType::TypeChunk
         );
 
-        // server_info: one empty response; search_log: an empty stream.
+        // server_info: live HardwareInfo items; search_log: empty log_file returns Unknown (2).
         let (_, messages, trailers) = grpc_call(addr, crate::rpc::SERVER_INFO, &[8, 1]).await;
         assert_eq!(trailers.unwrap()["grpc-status"], "0");
-        assert_eq!(messages, vec![Vec::<u8>::new()]);
-        let (_, messages, trailers) = grpc_call(addr, crate::rpc::SEARCH_LOG, &[8, 1, 16, 2]).await;
-        assert_eq!(trailers.unwrap()["grpc-status"], "0");
-        assert!(messages.is_empty());
+        assert_eq!(messages.len(), 1);
+        let si_resp = crate::rpc::ServerInfoResponse::decode(&messages[0][..]).unwrap();
+        assert!(si_resp.items.iter().any(|i| i.tp == "cpu"));
+        assert!(si_resp.items.iter().any(|i| i.tp == "memory"));
+        let (headers, messages, trailers) =
+            grpc_call(addr, crate::rpc::SEARCH_LOG, &[8, 1, 16, 2]).await;
+        assert_eq!(headers["grpc-status"], "2");
+        assert!(
+            headers["grpc-message"]
+                .to_str()
+                .unwrap()
+                .contains("empty log file")
+        );
+        assert!(messages.is_empty() && trailers.is_none());
 
         // Trailers-only answers: the status is in the headers.
         for (path, code, message) in [
@@ -1426,6 +1439,68 @@ pub(crate) mod tests {
         let (headers, _, _) = grpc_call(addr, crate::rpc::COPROCESSOR, &[0xff]).await;
         assert_eq!(headers["grpc-status"], "13");
         srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn grpc_diagnostics_search_log_reads_configured_file() {
+        use prost::Message as _;
+        let dir = std::env::temp_dir().join(format!("tidb-rs-status-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("tidb.log");
+        std::fs::write(
+            &log_path,
+            "[2026/01/01 00:01:00.000 +00:00] [INFO] [main.rs:1] [\"hello from status port\"]\n\
+             [2026/01/01 00:02:00.000 +00:00] [WARN] [main.rs:2] [\"skip me\"]\n",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let info = StatusInfo {
+            version: "8.0.11-TiDB-v8.5.8-tidb-rs".to_owned(),
+            git_hash: "abc".to_owned(),
+            listen_host: "127.0.0.1".to_owned(),
+            session_mgr: None,
+            label_updater: None,
+            upgrade_guard: None,
+            health: Arc::new(AtomicBool::new(true)),
+            cluster_tls: None,
+            plaintext_health_check: false,
+            shadow_mismatches: None,
+            log_file: log_path.to_string_lossy().into_owned(),
+        };
+        let handle = tokio::spawn(serve(listener, info, async move {
+            let _ = rx.await;
+        }));
+
+        let t0 =
+            tidb_server::diagnostics::parse_timestamp("2026/01/01 00:00:00.000 +00:00").unwrap();
+        let t1 =
+            tidb_server::diagnostics::parse_timestamp("2026/01/01 00:03:00.000 +00:00").unwrap();
+        let req = crate::rpc::SearchLogRequest {
+            start_time: t0,
+            end_time: t1,
+            levels: vec![tidb_server::diagnostics::LOG_LEVEL_INFO],
+            patterns: vec!["status port".to_owned()],
+            target: 0,
+        };
+        let (_, messages, trailers) =
+            grpc_call(addr, crate::rpc::SEARCH_LOG, &req.encode_to_vec()).await;
+        assert_eq!(trailers.unwrap()["grpc-status"], "0");
+        assert_eq!(messages.len(), 1);
+        let resp = crate::rpc::SearchLogResponse::decode(&messages[0][..]).unwrap();
+        assert_eq!(resp.messages.len(), 1);
+        assert_eq!(
+            resp.messages[0].level,
+            tidb_server::diagnostics::LOG_LEVEL_INFO
+        );
+        assert!(resp.messages[0].message.contains("hello from status port"));
+
+        let _ = tx.send(());
+        handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1573,6 +1648,7 @@ pub(crate) mod tests {
                 cluster_tls: None,
                 plaintext_health_check: false,
                 shadow_mismatches: None,
+                log_file: String::new(),
             };
             let handle = tokio::spawn(async move {
                 serve(listener, info, async move {
@@ -1658,6 +1734,7 @@ pub(crate) mod tests {
                     cluster_tls: None,
                     plaintext_health_check: false,
                     shadow_mismatches: None,
+                    log_file: String::new(),
                 };
                 let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
                 let status_ctrl = ctrl_handle.clone();
@@ -1824,6 +1901,7 @@ pub(crate) mod tests {
             cluster_tls: None,
             plaintext_health_check: false,
             shadow_mismatches: None,
+            log_file: String::new(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -2004,6 +2082,7 @@ pub(crate) mod tests {
             cluster_tls: None,
             plaintext_health_check: false,
             shadow_mismatches: None,
+            log_file: String::new(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = stop_rx.await;
@@ -2202,6 +2281,7 @@ pub(crate) mod tests {
             cluster_tls,
             plaintext_health_check,
             shadow_mismatches: None,
+            log_file: String::new(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -2814,6 +2894,7 @@ pub(crate) mod tests {
             cluster_tls: None,
             plaintext_health_check: false,
             shadow_mismatches: Some(buf),
+            log_file: String::new(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;

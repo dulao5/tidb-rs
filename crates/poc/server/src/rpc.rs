@@ -18,8 +18,9 @@
 //!   encode type, so Go merges zero rows from this node. Anything else gets Go's
 //!   `other_error`, which client-go reports at once without backoff
 //!   (`copIteratorWorker.handleCopResponse`).
-//! - Diagnostics: an empty `ServerInfoResponse` and an empty `search_log` stream, so Go adds
-//!   no rows and no warning for this node.
+//! - Diagnostics: delegates `server_info` and `search_log` to
+//!   `tidb_server::diagnostics::DiagnosticsServer` (`crates/server/src/diagnostics.rs`),
+//!   serving live host load/hardware/sysctl metrics and log search streams matching Go `sysutil`.
 //! - Other methods: `Unimplemented`, as grpc-go answers an unknown method. Go also serves
 //!   `CoprocessorStream`, `BatchCommands` (client-go batches only to TiKV),
 //!   `ReportMPPTaskStatus` (TiFlash reports to the coordinating TiDB, never this node) and
@@ -148,25 +149,73 @@ pub(crate) struct ServerInfoRequest {
     pub tp: i32,
 }
 
-/// kvproto `diagnosticspb.ServerInfoResponse`; `items` (tag 1) stays empty.
+/// kvproto `diagnosticspb.ServerInfoPair`.
 #[derive(Clone, PartialEq, prost::Message)]
-pub(crate) struct ServerInfoResponse {}
+pub(crate) struct ServerInfoPair {
+    #[prost(string, tag = "1")]
+    pub key: String,
+    #[prost(string, tag = "2")]
+    pub value: String,
+}
 
-/// kvproto `diagnosticspb.SearchLogRequest`: the fields read here.
+/// kvproto `diagnosticspb.ServerInfoItem`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct ServerInfoItem {
+    #[prost(string, tag = "1")]
+    pub tp: String,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    #[prost(message, repeated, tag = "3")]
+    pub pairs: Vec<ServerInfoPair>,
+}
+
+/// kvproto `diagnosticspb.ServerInfoResponse`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct ServerInfoResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub items: Vec<ServerInfoItem>,
+}
+
+/// kvproto `diagnosticspb.SearchLogRequest`.
 #[derive(Clone, PartialEq, prost::Message)]
 pub(crate) struct SearchLogRequest {
     #[prost(int64, tag = "1")]
     pub start_time: i64,
     #[prost(int64, tag = "2")]
     pub end_time: i64,
+    #[prost(int32, repeated, tag = "3")]
+    pub levels: Vec<i32>,
+    #[prost(string, repeated, tag = "4")]
+    pub patterns: Vec<String>,
+    #[prost(int32, tag = "5")]
+    pub target: i32,
+}
+
+/// kvproto `diagnosticspb.LogMessage`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct LogMessage {
+    #[prost(int64, tag = "1")]
+    pub time: i64,
+    #[prost(int32, tag = "2")]
+    pub level: i32,
+    #[prost(string, tag = "3")]
+    pub message: String,
+}
+
+/// kvproto `diagnosticspb.SearchLogResponse`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct SearchLogResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub messages: Vec<LogMessage>,
 }
 
 /// gRPC status codes used here (`google.golang.org/grpc/codes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Code {
-    Internal = 13,
+    Unknown = 2,
     ResourceExhausted = 8,
     Unimplemented = 12,
+    Internal = 13,
 }
 
 // glue: cmux's HTTP/2 + `content-type: application/grpc` matcher (pkg/server/server.go
@@ -184,6 +233,7 @@ pub(crate) fn is_grpc<B>(req: &Request<B>) -> bool {
 pub(crate) async fn serve(
     req: Request<Incoming>,
     session_mgr: Option<&ServerSessionManager>,
+    log_file: &str,
     source_addr: &str,
 ) -> Response<Body> {
     let path = req.uri().path().to_owned();
@@ -251,7 +301,8 @@ pub(crate) async fn serve(
                     "status port: diagnostics server_info",
                     "tp" => i64::from(r.tp),
                 );
-                reply(&[server_info(&r).encode_to_vec()])
+                let resp = server_info(&r).await;
+                reply(&[resp.encode_to_vec()])
             }
             Err(e) => unmarshal_error(e),
         },
@@ -262,7 +313,35 @@ pub(crate) async fn serve(
                     "start_time" => r.start_time,
                     "end_time" => r.end_time,
                 );
-                reply(&[])
+                let log_path = log_file.to_owned();
+                let res = tokio::task::spawn_blocking(move || {
+                    let srv = tidb_server::diagnostics::DiagnosticsServer::new(log_path);
+                    srv.search_log(r.start_time, r.end_time, &r.levels, &r.patterns)
+                })
+                .await;
+                match res {
+                    Ok(Ok(batches)) => {
+                        let frames: Vec<Vec<u8>> = batches
+                            .into_iter()
+                            .map(|msgs| {
+                                SearchLogResponse {
+                                    messages: msgs
+                                        .into_iter()
+                                        .map(|m| LogMessage {
+                                            time: m.time,
+                                            level: m.level,
+                                            message: m.message,
+                                        })
+                                        .collect(),
+                                }
+                                .encode_to_vec()
+                            })
+                            .collect();
+                        reply(&frames)
+                    }
+                    Ok(Err(e)) => status_only(Code::Unknown, &e),
+                    Err(e) => status_only(Code::Internal, &format!("search_log task failed: {e}")),
+                }
             }
             Err(e) => unmarshal_error(e),
         },
@@ -555,10 +634,24 @@ fn build_error_response(err: String) -> CopResponse {
     }
 }
 
-// go: github.com/pingcap/sysutil@v1.0.1-0.20240311050922-ae78a3e01b8b.DiagnosticsServer.ServerInfo L2
-// (no items: load, hardware and system information of this node are not collected yet)
-fn server_info(_req: &ServerInfoRequest) -> ServerInfoResponse {
-    ServerInfoResponse {}
+// glue: converts tidb_server::diagnostics::DiagnosticsServer::server_info output into kvproto ServerInfoResponse
+async fn server_info(req: &ServerInfoRequest) -> ServerInfoResponse {
+    let srv = tidb_server::diagnostics::DiagnosticsServer::new(String::new());
+    let items = srv
+        .server_info(req.tp)
+        .await
+        .into_iter()
+        .map(|item| ServerInfoItem {
+            tp: item.tp,
+            name: item.name,
+            pairs: item
+                .pairs
+                .into_iter()
+                .map(|(key, value)| ServerInfoPair { key, value })
+                .collect(),
+        })
+        .collect();
+    ServerInfoResponse { items }
 }
 
 /// The one length-prefixed message of a unary or server-streaming request.
@@ -945,6 +1038,7 @@ mod tests {
             cluster_tls: None,
             plaintext_health_check: false,
             shadow_mismatches: None,
+            log_file: String::new(),
         };
         let status_task = tokio::spawn(async move {
             crate::status::serve(listener, info, async move {
