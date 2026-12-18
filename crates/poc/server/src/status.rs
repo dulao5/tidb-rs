@@ -1065,12 +1065,29 @@ fn response(status: StatusCode, content_type: &'static str, body: String) -> Res
     resp
 }
 
-/// A response body: one data frame, then optional trailers (gRPC's status).
+/// A response body: either a static single-frame payload with optional trailers, or a bounded
+/// streaming gRPC response backed by a channel (dropping the body closes the receiver and cancels
+/// the producer).
 // glue: Go's net/http and grpc-go write bodies and trailers directly.
-#[derive(Debug, Default)]
-pub(crate) struct Body {
-    data: Option<Bytes>,
-    trailers: Option<HeaderMap>,
+#[derive(Debug)]
+pub(crate) enum Body {
+    Static {
+        data: Option<Bytes>,
+        trailers: Option<HeaderMap>,
+    },
+    Stream {
+        rx: tokio::sync::mpsc::Receiver<Result<Bytes, HeaderMap>>,
+        trailers_sent: bool,
+    },
+}
+
+impl Default for Body {
+    fn default() -> Self {
+        Self::Static {
+            data: None,
+            trailers: None,
+        }
+    }
 }
 
 impl Body {
@@ -1079,16 +1096,25 @@ impl Body {
     }
 
     pub(crate) fn full(data: Bytes) -> Self {
-        Self {
+        Self::Static {
             data: Some(data).filter(|d| !d.is_empty()),
             trailers: None,
         }
     }
 
     pub(crate) fn with_trailers(data: Bytes, trailers: HeaderMap) -> Self {
-        Self {
+        Self::Static {
+            data: Some(data).filter(|d| !d.is_empty()),
             trailers: Some(trailers),
-            ..Self::full(data)
+        }
+    }
+
+    /// Streams gRPC data frames from `rx`; emits `grpc-status: 0` trailers when `rx` closes
+    /// cleanly, or the custom error trailers on `Err(HeaderMap)`.
+    pub(crate) fn stream(rx: tokio::sync::mpsc::Receiver<Result<Bytes, HeaderMap>>) -> Self {
+        Self::Stream {
+            rx,
+            trailers_sent: false,
         }
     }
 }
@@ -1099,29 +1125,59 @@ impl hyper::body::Body for Body {
 
     fn poll_frame(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        let this = self.get_mut();
-        let frame = match this.data.take() {
-            Some(d) => Some(Frame::data(d)),
-            None => this.trailers.take().map(Frame::trailers),
-        };
-        Poll::Ready(frame.map(Ok))
+        match self.get_mut() {
+            Body::Static { data, trailers } => {
+                let frame = match data.take() {
+                    Some(d) => Some(Frame::data(d)),
+                    None => trailers.take().map(Frame::trailers),
+                };
+                Poll::Ready(frame.map(Ok))
+            }
+            Body::Stream { rx, trailers_sent } => {
+                if *trailers_sent {
+                    return Poll::Ready(None);
+                }
+                match rx.poll_recv(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Some(Ok(data))) => Poll::Ready(Some(Ok(Frame::data(data)))),
+                    Poll::Ready(Some(Err(err_trailers))) => {
+                        *trailers_sent = true;
+                        Poll::Ready(Some(Ok(Frame::trailers(err_trailers))))
+                    }
+                    Poll::Ready(None) => {
+                        *trailers_sent = true;
+                        let mut trailers = HeaderMap::new();
+                        trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                        Poll::Ready(Some(Ok(Frame::trailers(trailers))))
+                    }
+                }
+            }
+        }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.data.is_none() && self.trailers.is_none()
+        match self {
+            Body::Static { data, trailers } => data.is_none() && trailers.is_none(),
+            Body::Stream { trailers_sent, .. } => *trailers_sent,
+        }
     }
 
     fn size_hint(&self) -> SizeHint {
-        let len = self.data.as_ref().map_or(0, |d| d.len() as u64);
-        if self.trailers.is_some() {
-            // No content-length on a gRPC message stream.
-            let mut hint = SizeHint::new();
-            hint.set_lower(len);
-            hint
-        } else {
-            SizeHint::with_exact(len)
+        match self {
+            Body::Static { data, trailers } => {
+                let len = data.as_ref().map_or(0, |d| d.len() as u64);
+                if trailers.is_some() {
+                    // No content-length on a gRPC message stream.
+                    let mut hint = SizeHint::new();
+                    hint.set_lower(len);
+                    hint
+                } else {
+                    SizeHint::with_exact(len)
+                }
+            }
+            Body::Stream { .. } => SizeHint::new(),
         }
     }
 }
@@ -1443,17 +1499,35 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn grpc_diagnostics_search_log_reads_configured_file() {
+        use std::io::Write as _;
+
         use prost::Message as _;
+        let _guard = STATUS_SERVER_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("tidb-rs-status-diag-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let log_path = dir.join("tidb.log");
-        std::fs::write(
-            &log_path,
-            "[2026/01/01 00:01:00.000 +00:00] [INFO] [main.rs:1] [\"hello from status port\"]\n\
-             [2026/01/01 00:02:00.000 +00:00] [WARN] [main.rs:2] [\"skip me\"]\n",
-        )
-        .unwrap();
+        {
+            let mut f = std::fs::File::create(&log_path).unwrap();
+            writeln!(
+                f,
+                "[2026/01/01 00:01:00.000 +00:00] [INFO] [main.rs:1] [\"hello from status port\"]"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "[2026/01/01 00:02:00.000 +00:00] [WARN] [main.rs:2] [\"skip me\"]"
+            )
+            .unwrap();
+            for i in 0..1030 {
+                writeln!(
+                    f,
+                    "[2026/01/01 00:02:10.{:03} +00:00] [ERROR] [stream.rs:1] [\"batch-msg-{i}\"]",
+                    i % 1000
+                )
+                .unwrap();
+            }
+        }
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1497,6 +1571,26 @@ pub(crate) mod tests {
             tidb_server::diagnostics::LOG_LEVEL_INFO
         );
         assert!(resp.messages[0].message.contains("hello from status port"));
+
+        // Multi-frame streaming over HTTP/2: 1030 ERROR messages stream as 2 frames (1024 + 6).
+        let multi_req = crate::rpc::SearchLogRequest {
+            start_time: t0,
+            end_time: t1,
+            levels: vec![tidb_server::diagnostics::LOG_LEVEL_ERROR],
+            patterns: Vec::new(),
+            target: 0,
+        };
+        let (_, multi_msgs, multi_trailers) =
+            grpc_call(addr, crate::rpc::SEARCH_LOG, &multi_req.encode_to_vec()).await;
+        assert_eq!(multi_trailers.unwrap()["grpc-status"], "0");
+        assert_eq!(multi_msgs.len(), 2);
+        let f0 = crate::rpc::SearchLogResponse::decode(&multi_msgs[0][..]).unwrap();
+        let f1 = crate::rpc::SearchLogResponse::decode(&multi_msgs[1][..]).unwrap();
+        assert_eq!(
+            f0.messages.len(),
+            tidb_server::diagnostics::SEARCH_LOG_BATCH_SIZE
+        );
+        assert_eq!(f1.messages.len(), 6);
 
         let _ = tx.send(());
         handle.await.unwrap();

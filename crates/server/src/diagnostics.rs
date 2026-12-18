@@ -55,16 +55,31 @@ impl DiagnosticsServer {
     }
 
     /// `DiagnosticsServer.ServerInfo` (`sysutil/service.go:113-136`).
-    // go: github.com/pingcap/sysutil@v1.0.1-0.20240311050922-ae78a3e01b8b.DiagnosticsServer.ServerInfo L2 (Linux /proc + /sys + nix statvfs/getifaddrs implementation, N2)
+    ///
+    /// Runs all synchronous `/proc`, `/sys`, `statvfs`, and `getifaddrs` reads on Tokio's
+    /// blocking pool while keeping the 1 s CPU and 500 ms disk load intervals as async timers.
+    // go: github.com/pingcap/sysutil@v1.0.1-0.20240311050922-ae81ee01f3a5.DiagnosticsServer.ServerInfo L2 (Linux /proc + /sys + nix statvfs/getifaddrs offloaded via spawn_blocking, N2)
     pub async fn server_info(&self, tp: i32) -> Vec<DiagServerInfoItem> {
         let mut items = match tp {
             SERVER_INFO_TYPE_LOAD => get_load_info().await,
-            SERVER_INFO_TYPE_HARDWARE => get_hardware_info(),
-            SERVER_INFO_TYPE_SYSTEM => get_system_info(),
+            SERVER_INFO_TYPE_HARDWARE => tokio::task::spawn_blocking(get_hardware_info)
+                .await
+                .unwrap_or_default(),
+            SERVER_INFO_TYPE_SYSTEM => tokio::task::spawn_blocking(get_system_info)
+                .await
+                .unwrap_or_default(),
             SERVER_INFO_TYPE_ALL => {
-                let mut all = get_load_info().await;
-                all.extend(get_hardware_info());
-                all.extend(get_system_info());
+                let (mut all, hw, sys) = tokio::join!(
+                    get_load_info(),
+                    tokio::task::spawn_blocking(get_hardware_info),
+                    tokio::task::spawn_blocking(get_system_info),
+                );
+                if let Ok(hw) = hw {
+                    all.extend(hw);
+                }
+                if let Ok(sys) = sys {
+                    all.extend(sys);
+                }
                 all
             }
             _ => Vec::new(),
@@ -73,11 +88,25 @@ impl DiagnosticsServer {
         items
     }
 
-    /// `DiagnosticsServer.SearchLog` (`sysutil/service.go:41-110`).
+    /// Resolves log files and compiles regex filters for `DiagnosticsServer.SearchLog`
+    /// (`sysutil/service.go:41-110`), returning a pull-based [`SearchLogStream`] so callers
+    /// can stream 1024-message batches with backpressure and stop reading on cancellation.
+    // go: github.com/pingcap/sysutil@v1.0.1-0.20240311050922-ae81ee01f3a5.DiagnosticsServer.SearchLog L2 (pull-based batch stream for bounded mpsc backpressure and drop cancellation, N2)
+    pub fn prepare_search_log(
+        &self,
+        start_time: i64,
+        end_time: i64,
+        levels: &[i32],
+        patterns: &[String],
+    ) -> Result<SearchLogStream, String> {
+        prepare_search_log_in(None, &self.log_file, start_time, end_time, levels, patterns)
+    }
+
+    /// `DiagnosticsServer.SearchLog` (`sysutil/service.go:41-110`), collecting all batches.
     ///
     /// Returns batches of up to `SEARCH_LOG_BATCH_SIZE` messages ready to be encoded as
     /// `SearchLogResponse` gRPC frames (always at least one frame on success, matching Go).
-    // glue: sysutil.DiagnosticsServer.SearchLog
+    // glue: convenience collector over prepare_search_log + SearchLogStream::next_batch
     pub fn search_log(
         &self,
         start_time: i64,
@@ -85,24 +114,102 @@ impl DiagnosticsServer {
         levels: &[i32],
         patterns: &[String],
     ) -> Result<Vec<Vec<DiagLogMessage>>, String> {
-        let begin_time = start_time;
-        let end_time = if end_time == 0 { i64::MAX } else { end_time };
+        let mut stream = self.prepare_search_log(start_time, end_time, levels, patterns)?;
+        let mut batches = Vec::new();
+        while let Some(batch) = stream.next_batch(|| false)? {
+            batches.push(batch);
+        }
+        Ok(batches)
+    }
+}
 
-        let log_files = resolve_files(&self.log_file, begin_time, end_time)?;
+/// Pull-based batch reader for `DiagnosticsServer.SearchLog` (`sysutil/service.go:80-110`).
+pub struct SearchLogStream {
+    iter: LogIterator,
+    emitted_any: bool,
+    done: bool,
+}
 
-        let mut level_flag: u64 = 0;
-        for &l in levels {
-            if (0..64).contains(&l) {
-                level_flag |= 1u64 << (l as u32);
+impl SearchLogStream {
+    /// Reads the next batch of up to [`SEARCH_LOG_BATCH_SIZE`] log messages.
+    ///
+    /// Checks `is_cancelled()` while scanning lines so a dropped gRPC response stream aborts
+    /// disk reads promptly. Emits at least one frame (possibly empty) before EOF unless
+    /// cancelled, matching Go `DiagnosticsServer.SearchLog`.
+    // glue: pull-based batch step of SearchLogStream
+    pub fn next_batch<F>(
+        &mut self,
+        mut is_cancelled: F,
+    ) -> Result<Option<Vec<DiagLogMessage>>, String>
+    where
+        F: FnMut() -> bool,
+    {
+        if self.done || is_cancelled() {
+            self.done = true;
+            return Ok(None);
+        }
+        let mut messages = Vec::new();
+        let mut drained = false;
+        for _ in 0..SEARCH_LOG_BATCH_SIZE {
+            if is_cancelled() {
+                self.done = true;
+                return Ok(None);
+            }
+            match self.iter.next_item(&mut is_cancelled)? {
+                Some(item) => messages.push(item),
+                None => {
+                    drained = true;
+                    break;
+                }
             }
         }
-        let mut compiled = Vec::with_capacity(patterns.len());
-        for p in patterns {
-            let re = Regex::new(p).map_err(|e| e.to_string())?;
-            compiled.push(re);
+        if is_cancelled() {
+            self.done = true;
+            return Ok(None);
         }
+        if drained {
+            self.done = true;
+            if messages.is_empty() && self.emitted_any {
+                return Ok(None);
+            }
+        }
+        self.emitted_any = true;
+        Ok(Some(messages))
+    }
 
-        let mut iter = LogIterator {
+    /// Total raw log lines read from disk so far (used for backpressure/cancellation tests).
+    pub fn lines_read(&self) -> usize {
+        self.iter.lines_read
+    }
+}
+
+fn prepare_search_log_in(
+    base_dir: Option<&Path>,
+    log_file: &str,
+    start_time: i64,
+    end_time: i64,
+    levels: &[i32],
+    patterns: &[String],
+) -> Result<SearchLogStream, String> {
+    let begin_time = start_time;
+    let end_time = if end_time == 0 { i64::MAX } else { end_time };
+
+    let log_files = resolve_files_in(base_dir, log_file, begin_time, end_time)?;
+
+    let mut level_flag: u64 = 0;
+    for &l in levels {
+        if (0..64).contains(&l) {
+            level_flag |= 1u64 << (l as u32);
+        }
+    }
+    let mut compiled = Vec::with_capacity(patterns.len());
+    for p in patterns {
+        let re = Regex::new(p).map_err(|e| e.to_string())?;
+        compiled.push(re);
+    }
+
+    Ok(SearchLogStream {
+        iter: LogIterator {
             begin: begin_time,
             end: end_time,
             level_flag,
@@ -111,28 +218,11 @@ impl DiagnosticsServer {
             reader: None,
             pending: log_files,
             pre_log: None,
-        };
-
-        let mut batches = Vec::new();
-        loop {
-            let mut messages = Vec::new();
-            let mut drained = false;
-            for _ in 0..SEARCH_LOG_BATCH_SIZE {
-                match iter.next_item()? {
-                    Some(item) => messages.push(item),
-                    None => {
-                        drained = true;
-                        break;
-                    }
-                }
-            }
-            batches.push(messages);
-            if drained {
-                break;
-            }
-        }
-        Ok(batches)
-    }
+            lines_read: 0,
+        },
+        emitted_any: false,
+        done: false,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -204,34 +294,43 @@ fn read_cpu_times() -> Option<CpuTimes> {
     })
 }
 
+fn read_loadavg_item() -> Option<DiagServerInfoItem> {
+    let text = fs::read_to_string("/proc/loadavg").ok()?;
+    let cols: Vec<&str> = text.split_whitespace().collect();
+    if cols.len() >= 3
+        && let (Ok(l1), Ok(l5), Ok(l15)) = (
+            cols[0].parse::<f64>(),
+            cols[1].parse::<f64>(),
+            cols[2].parse::<f64>(),
+        )
+    {
+        return Some(DiagServerInfoItem {
+            tp: "cpu".to_owned(),
+            name: "cpu".to_owned(),
+            pairs: vec![
+                ("load1".to_owned(), format_go_f64_2(l1)),
+                ("load5".to_owned(), format_go_f64_2(l5)),
+                ("load15".to_owned(), format_go_f64_2(l15)),
+            ],
+        });
+    }
+    None
+}
+
 async fn get_cpu_load() -> Vec<DiagServerInfoItem> {
     let mut results = Vec::new();
-    if let Ok(text) = fs::read_to_string("/proc/loadavg") {
-        let cols: Vec<&str> = text.split_whitespace().collect();
-        if cols.len() >= 3
-            && let (Ok(l1), Ok(l5), Ok(l15)) = (
-                cols[0].parse::<f64>(),
-                cols[1].parse::<f64>(),
-                cols[2].parse::<f64>(),
-            )
-        {
-            results.push(DiagServerInfoItem {
-                tp: "cpu".to_owned(),
-                name: "cpu".to_owned(),
-                pairs: vec![
-                    ("load1".to_owned(), format_go_f64_2(l1)),
-                    ("load5".to_owned(), format_go_f64_2(l5)),
-                    ("load15".to_owned(), format_go_f64_2(l15)),
-                ],
-            });
-        }
+    let (loadavg, t1) = tokio::task::spawn_blocking(|| (read_loadavg_item(), read_cpu_times()))
+        .await
+        .unwrap_or((None, None));
+    if let Some(item) = loadavg {
+        results.push(item);
     }
 
-    let Some(t1) = read_cpu_times() else {
+    let Some(t1) = t1 else {
         return results;
     };
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let Some(t2) = read_cpu_times() else {
+    let Ok(Some(t2)) = tokio::task::spawn_blocking(read_cpu_times).await else {
         return results;
     };
     let total = t2.total() - t1.total();
@@ -439,11 +538,11 @@ fn read_disk_io_counters() -> Option<BTreeMap<String, DiskIoStat>> {
 }
 
 async fn get_disk_load() -> Vec<DiagServerInfoItem> {
-    let Some(prev) = read_disk_io_counters() else {
+    let Ok(Some(prev)) = tokio::task::spawn_blocking(read_disk_io_counters).await else {
         return Vec::new();
     };
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let Some(curr) = read_disk_io_counters() else {
+    let Ok(Some(curr)) = tokio::task::spawn_blocking(read_disk_io_counters).await else {
         return Vec::new();
     };
     let rate = |p: u64, c: u64| format_go_f64_2((c.wrapping_sub(p) as f64) / 0.5);
@@ -482,10 +581,19 @@ async fn get_disk_load() -> Vec<DiagServerInfoItem> {
 }
 
 async fn get_load_info() -> Vec<DiagServerInfoItem> {
-    let (cpu, disk) = tokio::join!(get_cpu_load(), get_disk_load());
+    let (cpu, disk, mem_and_nic) = tokio::join!(
+        get_cpu_load(),
+        get_disk_load(),
+        tokio::task::spawn_blocking(|| {
+            let mut items = get_mem_load();
+            items.extend(get_nic_load());
+            items
+        }),
+    );
     let mut results = cpu;
-    results.extend(get_mem_load());
-    results.extend(get_nic_load());
+    if let Ok(items) = mem_and_nic {
+        results.extend(items);
+    }
     results.extend(disk);
     results
 }
@@ -501,6 +609,33 @@ fn go_arch() -> &'static str {
         "x86" => "386",
         other => other,
     }
+}
+
+fn read_sysfs_physical_cores() -> Option<usize> {
+    let entries = fs::read_dir("/sys/devices/system/cpu").ok()?;
+    let mut core_groups: HashSet<String> = HashSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name_str.strip_prefix("cpu") else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let topo = entry.path().join("topology");
+        let list = fs::read_to_string(topo.join("core_cpus_list"))
+            .or_else(|_| fs::read_to_string(topo.join("thread_siblings_list")));
+        if let Ok(s) = list {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                core_groups.insert(trimmed.to_owned());
+            }
+        }
+    }
+    (!core_groups.is_empty()).then_some(core_groups.len())
 }
 
 fn read_cpu_hardware_info() -> Option<DiagServerInfoItem> {
@@ -559,10 +694,10 @@ fn read_cpu_hardware_info() -> Option<DiagServerInfoItem> {
         mhz = Some(khz / 1000.0);
     }
 
-    let physical_cores = if physical_pairs.is_empty() {
-        logical_cores
-    } else {
+    let physical_cores = if !physical_pairs.is_empty() {
         physical_pairs.len()
+    } else {
+        read_sysfs_physical_cores().unwrap_or(logical_cores)
     };
 
     Some(DiagServerInfoItem {
@@ -824,7 +959,8 @@ struct LogFile {
     compressed: bool,
 }
 
-fn resolve_files(
+fn resolve_files_in(
+    base_dir: Option<&Path>,
     log_file_path: &str,
     begin_time: i64,
     end_time: i64,
@@ -833,11 +969,15 @@ fn resolve_files(
         return Err("empty log file location configuration".to_owned());
     }
     let target = Path::new(log_file_path);
-    let log_dir = target.parent().unwrap_or_else(|| Path::new("."));
-    let log_dir = if log_dir.as_os_str().is_empty() {
+    let has_empty_parent = target.parent().is_none_or(|p| p.as_os_str().is_empty());
+    let log_dir = if has_empty_parent {
         Path::new(".")
     } else {
-        log_dir
+        target.parent().unwrap_or_else(|| Path::new("."))
+    };
+    let read_dir_path = match base_dir {
+        Some(base) if target.is_relative() => base.join(log_dir),
+        _ => log_dir.to_path_buf(),
     };
     let ext = target
         .extension()
@@ -846,7 +986,7 @@ fn resolve_files(
     let file_prefix = &log_file_path[..log_file_path.len() - ext.len()];
     let ext_gz = format!("{ext}{COMPRESS_SUFFIX}");
 
-    let entries = fs::read_dir(log_dir).map_err(|e| e.to_string())?;
+    let entries = fs::read_dir(&read_dir_path).map_err(|e| e.to_string())?;
     let mut log_files = Vec::new();
 
     for entry in entries.flatten() {
@@ -854,12 +994,24 @@ fn resolve_files(
         if path.is_dir() {
             continue;
         }
-        let path_str = path.to_string_lossy();
-        if !path_str.starts_with(file_prefix) {
+        // Match Go `filepath.Join(filepath.Dir(logFilePath), name)`: Go cleans `"." + "/" + name`
+        // to `"name"`, so a bare filename like `"tidb.log"` has `file_prefix = "tidb"` and matches
+        // `"tidb.log"` / `"tidb-2026-....log.gz"` without a leading `"./"`. Note: for paths like
+        // `"./logs/tidb.log"`, `Path::parent()` keeps `"./logs"` so `join` stays aligned with
+        // `file_prefix` (strictly more permissive than Go's cleaned `filepath.Dir`).
+        let match_path = if has_empty_parent {
+            entry.file_name().to_string_lossy().into_owned()
+        } else {
+            log_dir
+                .join(entry.file_name())
+                .to_string_lossy()
+                .into_owned()
+        };
+        if !match_path.starts_with(file_prefix) {
             continue;
         }
-        let compressed = path_str.ends_with(COMPRESS_SUFFIX);
-        if !path_str.ends_with(&ext) && !path_str.ends_with(&ext_gz) {
+        let compressed = match_path.ends_with(COMPRESS_SUFFIX);
+        if !match_path.ends_with(&ext) && !match_path.ends_with(&ext_gz) {
             continue;
         }
         let Ok(mut file) = File::open(&path) else {
@@ -1031,6 +1183,19 @@ pub fn parse_timestamp(s: &str) -> Result<i64, String> {
     {
         return Err(format!("invalid timestamp: {s}"));
     }
+    let digits_only = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    if !digits_only(0..4)
+        || !digits_only(5..7)
+        || !digits_only(8..10)
+        || !digits_only(11..13)
+        || !digits_only(14..16)
+        || !digits_only(17..19)
+        || !digits_only(20..23)
+        || !digits_only(25..27)
+        || !digits_only(28..30)
+    {
+        return Err(format!("invalid timestamp: {s}"));
+    }
     let parse_u8 = |r: std::ops::Range<usize>| {
         s[r].parse::<u8>()
             .map_err(|_| format!("invalid timestamp: {s}"))
@@ -1111,6 +1276,7 @@ struct LogIterator {
     reader: Option<LogReader>,
     pending: Vec<LogFile>,
     pre_log: Option<DiagLogMessage>,
+    lines_read: usize,
 }
 
 impl LogIterator {
@@ -1126,7 +1292,13 @@ impl LogIterator {
         Ok(())
     }
 
-    fn next_item(&mut self) -> Result<Option<DiagLogMessage>, String> {
+    fn next_item<F>(&mut self, is_cancelled: &mut F) -> Result<Option<DiagLogMessage>, String>
+    where
+        F: FnMut() -> bool,
+    {
+        if is_cancelled() {
+            return Ok(None);
+        }
         if self.reader.is_none() {
             if self.pending.is_empty() {
                 return Ok(None);
@@ -1135,6 +1307,9 @@ impl LogIterator {
         }
 
         loop {
+            if is_cancelled() {
+                return Ok(None);
+            }
             let line_opt = match self.reader.as_mut() {
                 Some(r) => r.read_line().map_err(|e| e.to_string())?,
                 None => return Ok(None),
@@ -1147,6 +1322,7 @@ impl LogIterator {
                 self.open_current()?;
                 continue;
             };
+            self.lines_read += 1;
             let line = raw_line.trim();
             if self.pre_log.is_none() && line.len() < TIMESTAMP_LAYOUT_LEN {
                 continue;
@@ -1322,5 +1498,103 @@ mod tests {
         assert_eq!(batches[1].len(), 6);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_log_bare_filename_matches_current_and_rotated_files() {
+        let dir =
+            std::env::temp_dir().join(format!("tidb-rs-diag-bare-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let rotated_gz = dir.join("tidb-2026-01-01.log.gz");
+        {
+            let f = File::create(&rotated_gz).unwrap();
+            let mut gz = GzEncoder::new(f, Compression::default());
+            writeln!(
+                gz,
+                "[2026/01/01 00:00:01.000 +00:00] [INFO] [main.rs:1] [\"bare gz msg\"]"
+            )
+            .unwrap();
+            gz.finish().unwrap();
+        }
+        let log_path = dir.join("tidb.log");
+        {
+            let mut f = File::create(&log_path).unwrap();
+            writeln!(
+                f,
+                "[2026/01/01 00:01:00.000 +00:00] [WARN] [main.rs:2] [\"bare log msg\"]"
+            )
+            .unwrap();
+        }
+        // Unrelated file in the same directory must NOT match.
+        {
+            let mut f = File::create(dir.join("other.log")).unwrap();
+            writeln!(
+                f,
+                "[2026/01/01 00:00:30.000 +00:00] [ERROR] [other.rs:1] [\"should skip\"]"
+            )
+            .unwrap();
+        }
+
+        // Bare filename `"tidb.log"` (empty parent -> `"."`) must match `"tidb.log"` and
+        // `"tidb-2026-01-01.log.gz"` without a stray `"./"` prefix breaking `starts_with("tidb")`.
+        let mut stream = prepare_search_log_in(Some(&dir), "tidb.log", 0, i64::MAX, &[], &[])
+            .expect("bare filename resolution must succeed");
+        let mut msgs = Vec::new();
+        while let Some(batch) = stream.next_batch(|| false).unwrap() {
+            msgs.extend(batch);
+        }
+        assert_eq!(msgs.len(), 2, "got {msgs:?}");
+        assert!(msgs[0].message.contains("bare gz msg"));
+        assert!(msgs[1].message.contains("bare log msg"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_log_stream_stops_early_when_cancelled() {
+        let dir =
+            std::env::temp_dir().join(format!("tidb-rs-diag-cancel-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let total_lines = 5_000usize;
+        let log_path = dir.join("tidb.log");
+        {
+            let mut f = File::create(&log_path).unwrap();
+            for i in 0..total_lines {
+                writeln!(
+                    f,
+                    "[2026/01/01 00:00:{:02}.{:03} +00:00] [INFO] [s.rs:1] [\"line-{i}\"]",
+                    (i / 1000) % 60,
+                    i % 1000
+                )
+                .unwrap();
+            }
+        }
+
+        let srv = DiagnosticsServer::new(log_path.to_string_lossy().into_owned());
+        let mut stream = srv.prepare_search_log(0, i64::MAX, &[], &[]).unwrap();
+
+        let first = stream.next_batch(|| false).unwrap().unwrap();
+        assert_eq!(first.len(), SEARCH_LOG_BATCH_SIZE);
+        assert_eq!(stream.lines_read(), SEARCH_LOG_BATCH_SIZE);
+
+        // Once cancelled, next_batch returns Ok(None) without reading further lines.
+        assert!(stream.next_batch(|| true).unwrap().is_none());
+        assert_eq!(stream.lines_read(), SEARCH_LOG_BATCH_SIZE);
+        assert!(stream.lines_read() < total_lines / 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_timestamp_rejects_signed_fields() {
+        assert!(parse_timestamp("2026/01/01 00:00:00.000 +00:00").is_ok());
+        assert!(parse_timestamp("2026/+1/01 00:00:00.000 +00:00").is_err());
+        assert!(parse_timestamp("2026/01/+1 00:00:00.000 +00:00").is_err());
+        assert!(parse_timestamp("+026/01/01 00:00:00.000 +00:00").is_err());
+        assert!(parse_timestamp("2026/01/01 00:00:00.+01 +00:00").is_err());
     }
 }

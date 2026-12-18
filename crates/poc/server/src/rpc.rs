@@ -314,30 +314,15 @@ pub(crate) async fn serve(
                     "end_time" => r.end_time,
                 );
                 let log_path = log_file.to_owned();
-                let res = tokio::task::spawn_blocking(move || {
+                let prepared = tokio::task::spawn_blocking(move || {
                     let srv = tidb_server::diagnostics::DiagnosticsServer::new(log_path);
-                    srv.search_log(r.start_time, r.end_time, &r.levels, &r.patterns)
+                    srv.prepare_search_log(r.start_time, r.end_time, &r.levels, &r.patterns)
                 })
                 .await;
-                match res {
-                    Ok(Ok(batches)) => {
-                        let frames: Vec<Vec<u8>> = batches
-                            .into_iter()
-                            .map(|msgs| {
-                                SearchLogResponse {
-                                    messages: msgs
-                                        .into_iter()
-                                        .map(|m| LogMessage {
-                                            time: m.time,
-                                            level: m.level,
-                                            message: m.message,
-                                        })
-                                        .collect(),
-                                }
-                                .encode_to_vec()
-                            })
-                            .collect();
-                        reply(&frames)
+                match prepared {
+                    Ok(Ok(stream)) => {
+                        let (resp, _producer) = start_search_log_stream(stream, None);
+                        resp
                     }
                     Ok(Err(e)) => status_only(Code::Unknown, &e),
                     Err(e) => status_only(Code::Internal, &format!("search_log task failed: {e}")),
@@ -702,6 +687,76 @@ fn unframe(body: &Bytes, encoding: Encoding) -> Result<Bytes, (Code, String)> {
     Ok(Bytes::from(out))
 }
 
+/// Bounded capacity for streaming `SearchLogResponse` gRPC frames from `spawn_blocking`.
+/// Keeping this small (1) provides immediate backpressure and stops disk scanning promptly
+/// when the client drops the stream (`LIMIT`, `KILL`, or disconnect).
+const SEARCH_LOG_STREAM_CAPACITY: usize = 1;
+
+/// Encodes one gRPC length-prefixed uncompressed message frame.
+// glue: gRPC over HTTP/2 framing.
+fn encode_grpc_frame(msg: &[u8]) -> Bytes {
+    let mut data = BytesMut::with_capacity(5 + msg.len());
+    data.put_u8(0);
+    data.put_u32(u32::try_from(msg.len()).expect("response message below 4 GiB"));
+    data.put_slice(msg);
+    data.freeze()
+}
+
+/// Builds a trailers `HeaderMap` for a mid-stream gRPC error.
+// glue: gRPC over HTTP/2 framing.
+fn error_trailers(code: Code, message: &str) -> HeaderMap {
+    let mut trailers = HeaderMap::new();
+    trailers.insert("grpc-status", HeaderValue::from(code as u16));
+    if let Ok(v) = HeaderValue::from_str(&percent_encode(message)) {
+        trailers.insert("grpc-message", v);
+    }
+    trailers
+}
+
+/// Streams `SearchLogResponse` frames from `stream` on Tokio's blocking pool over a bounded
+/// channel so memory stays O(batch) and dropping the response stops reading immediately.
+// glue: server-streaming bridge from SearchLogStream to hyper HTTP/2 Body.
+fn start_search_log_stream(
+    mut stream: tidb_server::diagnostics::SearchLogStream,
+    lines_counter: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+) -> (Response<Body>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = tokio::sync::mpsc::channel(SEARCH_LOG_STREAM_CAPACITY);
+    let producer = tokio::task::spawn_blocking(move || {
+        loop {
+            match stream.next_batch(|| tx.is_closed()) {
+                Ok(Some(msgs)) => {
+                    if let Some(c) = &lines_counter {
+                        c.store(stream.lines_read(), Ordering::Relaxed);
+                    }
+                    let encoded = SearchLogResponse {
+                        messages: msgs
+                            .into_iter()
+                            .map(|m| LogMessage {
+                                time: m.time,
+                                level: m.level,
+                                message: m.message,
+                            })
+                            .collect(),
+                    }
+                    .encode_to_vec();
+                    if tx.blocking_send(Ok(encode_grpc_frame(&encoded))).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(error_trailers(Code::Unknown, &e)));
+                    break;
+                }
+            }
+        }
+        if let Some(c) = &lines_counter {
+            c.store(stream.lines_read(), Ordering::Relaxed);
+        }
+    });
+    (grpc_response(Body::stream(rx)), producer)
+}
+
 /// An OK response carrying `messages` (none for an empty server stream).
 // glue: gRPC over HTTP/2 framing.
 fn reply(messages: &[Vec<u8>]) -> Response<Body> {
@@ -1011,6 +1066,70 @@ mod tests {
             "unknown method KvGet for service tikvpb.Tikv"
         );
         assert_eq!(unknown_method("/x.Y/Z"), "unknown service x.Y");
+    }
+
+    #[tokio::test]
+    async fn search_log_stream_drops_cancels_producer_early() {
+        use std::io::Write as _;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tidb-rs-rpc-search-log-stream-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("tidb.log");
+        let total_lines = 8_000usize;
+        {
+            let mut f = std::fs::File::create(&log_path).unwrap();
+            for i in 0..total_lines {
+                writeln!(
+                    f,
+                    "[2026/01/01 00:00:{:02}.{:03} +00:00] [INFO] [rpc.rs:1] [\"msg-{i}\"]",
+                    (i / 1000) % 60,
+                    i % 1000
+                )
+                .unwrap();
+            }
+        }
+
+        let srv = tidb_server::diagnostics::DiagnosticsServer::new(
+            log_path.to_string_lossy().into_owned(),
+        );
+        let stream = srv.prepare_search_log(0, i64::MAX, &[], &[]).unwrap();
+        let lines_read = Arc::new(AtomicUsize::new(0));
+        let (resp, producer) = start_search_log_stream(stream, Some(Arc::clone(&lines_read)));
+
+        let mut body = resp.into_body();
+        let first_frame = body
+            .frame()
+            .await
+            .expect("first frame present")
+            .expect("infallible");
+        let data = first_frame.into_data().expect("first frame is data");
+        let payload = unframe(&data, Encoding::Identity).unwrap();
+        let decoded = SearchLogResponse::decode(payload).unwrap();
+        assert_eq!(
+            decoded.messages.len(),
+            tidb_server::diagnostics::SEARCH_LOG_BATCH_SIZE
+        );
+
+        // Drop the response body right after the first frame (simulating LIMIT / KILL / client
+        // disconnect). The bounded channel closes and the blocking producer exits early.
+        drop(body);
+        tokio::time::timeout(std::time::Duration::from_secs(5), producer)
+            .await
+            .expect("producer must exit promptly after body drop")
+            .expect("producer must not panic");
+
+        let read = lines_read.load(Ordering::Relaxed);
+        assert!(
+            read < total_lines / 2,
+            "producer should stop well before EOF (read {read} of {total_lines} lines)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
