@@ -95,15 +95,17 @@ fn join_host_port(host: &str, port: &str) -> String {
     }
 }
 
-// glue: strips http:// or https:// scheme and trailing slash from PD/microservice URLs
+// glue: strips http:// or https:// scheme from PD/microservice URLs (matching Go strings.TrimPrefix)
 fn strip_http_scheme(url: &str) -> &str {
     url.strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))
         .unwrap_or(url)
-        .trim_end_matches('/')
 }
 
 /// Formats a TiDB server version string consistently with TiKV/PD (`infoschema.FormatTiDBVersion`).
+/// Note: when `is_default_version` is true and `"TiDB-"` is absent (unreachable with default
+/// version strings), Go's `strings.Index` returns `-1` and slices from index 4; Rust returns the
+/// original string unchanged.
 // glue: D06.6 infoschema.FormatTiDBVersion
 pub(crate) fn format_tidb_version(tidb_version: &str, is_default_version: bool) -> String {
     if is_default_version && let Some(pos) = tidb_version.find("TiDB-") {
@@ -220,23 +222,31 @@ async fn get_pd_server_info(
                 continue;
             }
         };
-        let GoJsonValue::Object(ref parsed) = raw_val else {
-            let err = errors::new("pd status response is not a JSON object");
-            if let Some(sc) = stmt_ctx {
-                sc.append_warning(err.clone());
+        let (version, git_hash, start_timestamp) = match &raw_val {
+            GoJsonValue::Object(parsed) => {
+                let v = json_str_field(parsed, "version");
+                let v = v.strip_prefix('v').unwrap_or(&v).to_owned();
+                (
+                    v,
+                    json_str_field(parsed, "git_hash"),
+                    json_i64_field(parsed, "start_timestamp"),
+                )
             }
-            tidb_base::log_warn!(
-                "close pd server info request error",
-                "url" => &url_str,
-                "error" => &err,
-            );
-            errs.push(err);
-            continue;
+            GoJsonValue::Null => (String::new(), String::new(), 0),
+            _ => {
+                let err = errors::new("pd status response is not a JSON object");
+                if let Some(sc) = stmt_ctx {
+                    sc.append_warning(err.clone());
+                }
+                tidb_base::log_warn!(
+                    "close pd server info request error",
+                    "url" => &url_str,
+                    "error" => &err,
+                );
+                errs.push(err);
+                continue;
+            }
         };
-        let version = json_str_field(parsed, "version");
-        let version = version.strip_prefix('v').unwrap_or(&version).to_owned();
-        let git_hash = json_str_field(parsed, "git_hash");
-        let start_timestamp = json_i64_field(parsed, "start_timestamp");
         servers.push(ClusterServerInfo {
             server_type: "pd".to_owned(),
             address: addr.clone(),
