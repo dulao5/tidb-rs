@@ -283,7 +283,7 @@ fn unknown_method(path: &str) -> String {
 
 // go: rpcServer.Coprocessor L2 (no session and no panic recovery: nothing here can panic)
 // go: rpcServer.handleCopRequest L2 (executes TypeKill when present; cluster-table executors produce no rows)
-// go: CoprocessorDAGHandler.HandleRequest L2 (executes TypeKill if present; table executors produce no rows)
+// glue: temporary PoC status-port coprocessor wrapper (replaced by tidb_executor::coprocessor in CSD8c)
 pub(crate) async fn coprocessor_with_mgr(
     req: &CopRequest,
     session_mgr: Option<&ServerSessionManager>,
@@ -315,8 +315,7 @@ pub(crate) async fn coprocessor_with_mgr(
     build_unary_response(&dag, Vec::new())
 }
 
-// go: CoprocessorDAGHandler.buildDAGExecutor L2 (user, time zone and flags are not applied: no
-// expression is evaluated; Go rejects an unknown time zone name, this accepts it)
+// glue: temporary PoC DAGRequest validator (real CoprocessorDAGHandler::buildDAGExecutor lives in crates/executor/src/coprocessor.rs)
 fn build_dag_executor(req: &CopRequest) -> Result<DagRequest, String> {
     if req.tp != REQ_TYPE_DAG {
         return Err(format!("unsupported request type {}", req.tp));
@@ -326,8 +325,7 @@ fn build_dag_executor(req: &CopRequest) -> Result<DagRequest, String> {
     Ok(dag)
 }
 
-// go: PBPlanBuilder.Build L2 (checks each executor; there is no plan to build)
-// go: PBPlanBuilder.pbToPhysicalPlan L2 (supports table scan ops, BroadcastQuery, and TypeKill)
+// glue: temporary PoC executor type checker (real PBPlanBuilder lives in crates/planner/src/core/pb_to_plan.rs)
 fn build(executors: &[Executor]) -> Result<(), String> {
     if executors.is_empty() {
         // glue: Go dereferences the nil plan and answers with its recovered panic.
@@ -527,7 +525,7 @@ fn pb_to_broadcast_query(e: &Executor) -> Result<(), String> {
     Ok(())
 }
 
-// go: CoprocessorDAGHandler.buildUnaryResponse L1
+// glue: temporary PoC empty-row response helper (real CoprocessorDAGHandler::buildUnaryResponse lives in crates/executor/src/coprocessor.rs)
 fn build_unary_response(dag: &DagRequest, chunks: Vec<tipb::Chunk>) -> CopResponse {
     let mut sel_resp = SelectResponse::default();
     sel_resp.set_chunks(chunks.into());
@@ -546,8 +544,7 @@ fn build_unary_response(dag: &DagRequest, chunks: Vec<tipb::Chunk>) -> CopRespon
     }
 }
 
-// go: CoprocessorDAGHandler.buildErrorResponse L2 (the message without errors.ErrorStack's
-// stack trace)
+// glue: temporary PoC error response helper (real CoprocessorDAGHandler::buildErrorResponse lives in crates/executor/src/coprocessor.rs)
 fn build_error_response(err: String) -> CopResponse {
     CopResponse {
         data: Vec::new(),

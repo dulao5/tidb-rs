@@ -37,6 +37,7 @@ pub mod batch_point_get;
 pub mod builder;
 pub mod compiler;
 pub mod consistency;
+pub mod coprocessor;
 pub mod cte;
 pub mod cte_table_reader;
 pub mod cteutil;

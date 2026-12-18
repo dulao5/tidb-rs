@@ -240,6 +240,7 @@ pub type IsMetricTableFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// UserPrivileges implements [`PrivilegeManager`] for a session bound to `(user, host)` backed
 /// by a live [`Handle`].
+#[derive(Clone)]
 pub struct UserPrivileges {
     pub user: String,
     pub host: String,
@@ -1160,6 +1161,26 @@ impl PrivilegeManager for UserPrivileges {
         viewer_host: &str,
     ) -> Box<dyn UserAttrFilter> {
         new_user_attr_filter_for_user_privs(active_roles, viewer_user, viewer_host, self)
+    }
+
+    // glue: immutable Arc equivalent of MatchIdentity + GetAuthWithoutVerification + GetDefaultRoles
+    fn bind_coprocessor_user(
+        &self,
+        user: &str,
+        host: &str,
+    ) -> Option<(
+        crate::PrivilegeManagerRef,
+        String,
+        String,
+        Vec<RoleIdentity>,
+    )> {
+        let (auth_name, auth_host) = self.match_identity(user, host, false)?;
+        let mut bound = self.clone();
+        if !bound.get_auth_without_verification(&auth_name, &auth_host) {
+            return None;
+        }
+        let roles = self.handle.get().get_default_roles(&auth_name, &auth_host);
+        Some((Arc::new(bound), auth_name, auth_host, roles))
     }
 }
 

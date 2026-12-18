@@ -4,7 +4,29 @@
 
 use std::sync::{Arc, Once, RwLock};
 
+use crate::Error;
 use crate::gostd::time::{self, Location};
+
+/// LoadLocation loads the named timezone, mapping `"System"` (case-insensitive) to the local
+/// system location (matching Go `timeutil.LoadLocation` / `locCa.getLoc`).
+// go: LoadLocation L1
+pub fn load_location(name: &str) -> Result<Arc<Location>, Error> {
+    if name.eq_ignore_ascii_case("System") || name.eq_ignore_ascii_case("Local") {
+        return Ok(time::local());
+    }
+    time::load_location(name).map_err(Error::plain)
+}
+
+/// ConstructTimeZone constructs timezone by name first. When the timezone name
+/// is set, the daylight saving problem must be considered. Otherwise the
+/// timezone offset in seconds east of UTC is used to construct the timezone.
+// go: ConstructTimeZone L1
+pub fn construct_time_zone(name: &str, offset: i32) -> Result<Arc<Location>, Error> {
+    if !name.is_empty() {
+        return load_location(name);
+    }
+    Ok(time::fixed_zone("", offset))
+}
 
 /// Zone returns the current timezone name and timezone offset in seconds.
 /// In compatible with MySQL, we change `SystemLocation` to `System`.
@@ -41,6 +63,14 @@ mod tests {
         } else {
             assert_eq!(local_name, local_loc.string());
         }
+        assert_eq!(construct_time_zone("UTC", 0).unwrap().string(), "UTC");
+        let fixed_tz = construct_time_zone("", 8 * 3600).unwrap();
+        assert_eq!(zone(&fixed_tz).1, 8 * 3600);
+        assert_eq!(
+            construct_time_zone("System", 0).unwrap().string(),
+            time::local().string()
+        );
+        assert!(construct_time_zone("NoSuch/Zone_XYZ", 0).is_err());
     }
 }
 
