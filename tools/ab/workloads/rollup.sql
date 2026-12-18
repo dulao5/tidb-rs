@@ -10,9 +10,10 @@ CREATE TABLE t2 (a INT, b INT);
 INSERT INTO t2 VALUES (1,1),(2,2),(5,5);
 CREATE TABLE big (id INT PRIMARY KEY, g1 INT, g2 VARCHAR(8), v DECIMAL(10,2), u BIGINT UNSIGNED NOT NULL);
 INSERT INTO big WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n < 5000) SELECT n, n % 7, CONCAT('k', n % 5), n * 1.25, n FROM s;
-ANALYZE TABLE t;
-ANALYZE TABLE t2;
-ANALYZE TABLE big;
+# No ANALYZE: the setup runs on Go only, and the strict tidb-rs compared right after it has not
+# loaded those stats yet (stats lease, fresh table ids), so Go would plan with real stats and
+# tidb-rs with pseudo ones: every slow log Plan / Binary_plan and three plan digests differed
+# (nightly 50391950141). Without it both plan with pseudo stats, like sample.sql.
 -- ab:test
 select a, sum(b) from t group by a with rollup;
 select a, sum(b) from t group by a with rollup order by a;
