@@ -19,9 +19,12 @@ use tidb_types::json::{
 };
 
 use super::aggfuncs::{
-    AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, partial_result_mut,
+    AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, deserialize_partial_result_common,
+    partial_result_mut, partial_result_ref,
 };
 use super::func_json_objectagg::{RealJsonValue, TrackedJsonValue, get_real_json_value};
+use super::spill_deserialize_helper::DeserializeHelper;
+use super::spill_serialize_helper::SerializeHelper;
 
 /// jsonArrayagg.
 #[derive(Clone, Debug)]
@@ -43,8 +46,8 @@ impl JsonArrayagg {
 }
 
 #[derive(Debug)]
-struct PartialResult4JsonArrayagg {
-    entries: AllocVec<TrackedJsonValue, ColAlloc>,
+pub(crate) struct PartialResult4JsonArrayagg {
+    pub(crate) entries: AllocVec<TrackedJsonValue, ColAlloc>,
 }
 
 impl AggFunc for JsonArrayagg {
@@ -125,8 +128,39 @@ impl AggFunc for JsonArrayagg {
         Ok(())
     }
 
+    // go: jsonArrayagg.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4JsonArrayagg>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_json_arrayagg(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: jsonArrayagg.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+
     // glue: A1 3.3 TrackedAlloc of the partial result entries and payloads (spec §5.3)
     fn set_alloc(&mut self, alloc: ColAlloc) {
         self.alloc = alloc;
+    }
+}
+
+impl JsonArrayagg {
+    // go: jsonArrayagg.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4JsonArrayagg>(&mut pr);
+        if !helper.deserialize_partial_result4_json_arrayagg(result) {
+            return None;
+        }
+        Some(pr)
     }
 }
