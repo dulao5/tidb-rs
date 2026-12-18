@@ -3616,6 +3616,49 @@ fn session_get_dist_sql_ctx_caches_and_resets_on_retry() {
     assert_ne!(dctx3.task_id, old_task_id);
 }
 
+/// The session's stale-read context (D05.4 stale read SR1): `CalculateAsOfTsExpr` evaluates
+/// the `AS OF` expression with the planner over the session's expression context, in the
+/// session's time zone, at millisecond precision; NULL is 8135; `GetExprCtx` reads the
+/// statement time (`timestamp` variable here).
+#[test]
+fn session_stale_read_ctx_evaluates_as_of() {
+    use tidb_sessiontxn::sctx::StaleReadCtx as _;
+    use tidb_sessiontxn::staleread::calculate_as_of_ts_expr;
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.vars_mut().set_system_var("time_zone", "+00:00").unwrap();
+    let expr_of = |sql: &str| {
+        let ast::Stmt::Select(mut sel) = parse(sql) else {
+            unreachable!()
+        };
+        sel.fields.fields.remove(0).expr.unwrap()
+    };
+    let e = expr_of("SELECT date_add('2021-04-27 12:00:00', interval 123456 microsecond)");
+    let ts = calculate_as_of_ts_expr(&mut s.core.sctx, &e).unwrap();
+    // oracle.GoTimeToTS(2021-04-27 12:00:00.123 UTC)
+    assert_eq!(ts, 1_619_524_800_123u64 << 18);
+
+    s.vars_mut().set_system_var("time_zone", "+08:00").unwrap();
+    let ts = calculate_as_of_ts_expr(&mut s.core.sctx, &e).unwrap();
+    assert_eq!(ts, (1_619_524_800_123u64 - 8 * 3_600_000) << 18);
+
+    let err = calculate_as_of_ts_expr(&mut s.core.sctx, &expr_of("SELECT NULL")).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "[planner:8135]invalid as of timestamp: as of timestamp cannot be NULL"
+    );
+
+    s.vars_mut().stmt_ctx_mut().reset();
+    s.vars_mut()
+        .set_system_var("timestamp", "7654321.875")
+        .unwrap();
+    let now = tidb_expression::builtin_time_clock::get_stmt_timestamp_tz(
+        &*s.core.sctx.get_expr_ctx().get_eval_ctx(),
+    )
+    .unwrap();
+    assert_eq!((now.unix(), now.nanosecond()), (7_654_321, 875_000_000));
+}
+
 /// Go `TestSessionEvalContextCurrentTime`: the stale read TSO (evaluated once), else the
 /// `timestamp` variable, else the current time.
 #[test]
@@ -9824,4 +9867,145 @@ fn csd1_metrics_tables_and_tidb_servers_info_sql_e2e() {
         "expected role=read-only label in local fallback, got: {:?}",
         servers[0]
     );
+}
+
+/// Session-scope system-variable `SET`, `SET NAMES` and `SET CHARACTER SET` run on the new stack
+/// (`SetExecutor.setSysVariable` / `setCharset` / `getVarValue`, `pkg/executor/set.go`);
+/// `SET GLOBAL`, `tidb_snapshot` and `tx_read_ts` stop at the planner boundary before open.
+#[test]
+fn session_system_variable_set() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.load_common_global_variables_if_needed().unwrap();
+    let exec = |s: &mut Session, sql: &str| -> Result<(), tidb_base::Error> {
+        let r = rt.block_on(s.execute_stmt(parse(sql), sql))?;
+        assert!(r.is_none(), "{sql} returned a result set");
+        Ok(())
+    };
+    let sys = |s: &Session, name: &str| s.vars().get_system_var(name).0;
+
+    // `SET x`, `SET SESSION x`, `SET @@session.x`, `SET LOCAL x`; the hooks run (sql_mode bits).
+    exec(&mut s, "SET sql_mode = 'ansi_quotes,no_backslash_escapes'").unwrap();
+    assert_eq!(sys(&s, "sql_mode"), "ANSI_QUOTES,NO_BACKSLASH_ESCAPES");
+    assert!(tidb_base::mysql::SQLMode(s.vars().sql_mode).has_ansi_quotes_mode());
+    exec(&mut s, "SET SESSION div_precision_increment = 8").unwrap();
+    assert_eq!(sys(&s, "div_precision_increment"), "8");
+    assert_eq!(s.vars().div_precision_increment, 8);
+    exec(&mut s, "SET @@session.time_zone = '+08:00'").unwrap();
+    assert_eq!(sys(&s, "time_zone"), "+08:00");
+    exec(&mut s, "SET LOCAL group_concat_max_len = 2048").unwrap();
+    assert_eq!(sys(&s, "group_concat_max_len"), "2048");
+    // A bare identifier is its text (`PlanBuilder.buildSet`); `ON` and `TRUE` normalize.
+    exec(&mut s, "SET sql_mode = ansi").unwrap();
+    assert_eq!(
+        sys(&s, "sql_mode"),
+        "REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ONLY_FULL_GROUP_BY,ANSI"
+    );
+    exec(
+        &mut s,
+        "SET tidb_enable_window_function = OFF, autocommit = TRUE",
+    )
+    .unwrap();
+    assert_eq!(sys(&s, "tidb_enable_window_function"), "OFF");
+    assert_eq!(sys(&s, "autocommit"), "ON");
+    // `DEFAULT` is the global value (`getVarValue` with no sysVar: `GetGlobalSystemVar`).
+    exec(
+        &mut s,
+        "SET sql_mode = DEFAULT, div_precision_increment = DEFAULT",
+    )
+    .unwrap();
+    assert_eq!(
+        sys(&s, "sql_mode"),
+        tidb_sessionctx::variable::get_sys_var("sql_mode")
+            .unwrap()
+            .value
+            .clone()
+    );
+    assert_eq!(sys(&s, "div_precision_increment"), "4");
+
+    // SET NAMES / SET CHARACTER SET (`setCharset`).
+    exec(&mut s, "SET NAMES latin1").unwrap();
+    for v in [
+        "character_set_client",
+        "character_set_connection",
+        "character_set_results",
+    ] {
+        assert_eq!(sys(&s, v), "latin1", "{v}");
+    }
+    assert_eq!(sys(&s, "collation_connection"), "latin1_bin");
+    exec(&mut s, "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci").unwrap();
+    assert_eq!(sys(&s, "character_set_connection"), "utf8mb4");
+    assert_eq!(sys(&s, "collation_connection"), "utf8mb4_general_ci");
+    exec(&mut s, "SET NAMES DEFAULT").unwrap();
+    assert_eq!(sys(&s, "character_set_client"), "utf8mb4");
+    assert_eq!(
+        sys(&s, "collation_connection"),
+        s.vars().default_collation_for_utf8mb4.clone()
+    );
+    let err = exec(&mut s, "SET NAMES utf8mb4 COLLATE latin1_bin").unwrap_err();
+    assert_eq!(err.code(), 1253, "{err}");
+    assert_eq!(
+        String::from_utf8_lossy(&err.get_msg()),
+        "COLLATION 'latin1_bin' is not valid for CHARACTER SET 'utf8mb4'"
+    );
+    exec(&mut s, "SET CHARACTER SET gbk").unwrap();
+    assert_eq!(sys(&s, "character_set_client"), "gbk");
+    assert_eq!(sys(&s, "character_set_results"), "gbk");
+    // The connection takes the database's global charset and collation.
+    assert_eq!(sys(&s, "character_set_connection"), "utf8mb4");
+    assert_eq!(sys(&s, "collation_connection"), "utf8mb4_bin");
+
+    // Errors: unknown (1193), wrong value (1231 / 1232); the assignments before the failing one
+    // stay applied (`SetExecutor.Next` returns at the first error).
+    let err = exec(&mut s, "SET div_precision_increment = 5, no_such_var = 1").unwrap_err();
+    assert_eq!(err.code(), 1193, "{err}");
+    assert_eq!(
+        String::from_utf8_lossy(&err.get_msg()),
+        "Unknown system variable 'no_such_var'"
+    );
+    assert_eq!(sys(&s, "div_precision_increment"), "5");
+    // The parser's `ErrWrongValueForVar` (`mysql.NewErr`, an `*SQLError`, not a terror).
+    let err = exec(&mut s, "SET sql_mode = 'nosuchmode'").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "ERROR 1231 (42000): Variable 'sql_mode' can't be set to the value of 'NOSUCHMODE'"
+    );
+    let err = exec(&mut s, "SET max_execution_time = 1.5").unwrap_err();
+    assert_eq!(err.code(), 1232, "{err}");
+    // A removed variable is parsed and ignored.
+    exec(&mut s, "SET tidb_enable_alter_placement = 1").unwrap();
+
+    // In a transaction the one-shot isolation level is refused (1568).
+    exec(&mut s, "BEGIN").unwrap();
+    let err = exec(&mut s, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED").unwrap_err();
+    assert_eq!(err.code(), 1568, "{err}");
+    exec(&mut s, "COMMIT").unwrap();
+    exec(&mut s, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED").unwrap();
+    assert_eq!(sys(&s, "tx_isolation_one_shot"), "READ-COMMITTED");
+
+    // Not run on the new stack yet: refused before the executor opens, nothing changes.
+    for sql in [
+        "SET GLOBAL div_precision_increment = 9",
+        "SET @@global.sql_mode = ''",
+        "SET div_precision_increment = 7, GLOBAL sql_mode = ''",
+        "SET tidb_snapshot = ''",
+        "SET tidb_read_staleness = -5",
+        "SET tidb_enable_external_ts_read = ON",
+        "SET TRANSACTION READ ONLY AS OF TIMESTAMP NOW()",
+    ] {
+        let executed = s.executed_stmts();
+        let err = exec(&mut s, sql).unwrap_err();
+        assert_eq!(
+            tidb_base::blocked::blocked_by(&err),
+            Some("D12.12"),
+            "{sql}: {err}"
+        );
+        assert_eq!(s.executed_stmts(), executed, "{sql} opened an executor");
+        assert_eq!(sys(&s, "div_precision_increment"), "5", "{sql}");
+    }
 }

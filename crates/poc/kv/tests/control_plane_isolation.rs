@@ -14,6 +14,11 @@
 //! (the gRPC connection, the `BatchCommands` send and receive loops) must therefore run on
 //! ControlRuntime, not on the runtime that happened to make the first request.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test code: the test deliberately blocks ExecPool workers with std mpsc waits"
+)]
+
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
