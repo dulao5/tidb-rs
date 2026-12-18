@@ -401,7 +401,7 @@ tracker 的 `explain` 领域（`govec/domains/explain.go`）：
 ### 12.6 与 Go 的已知差异
 
 1. **`PhysicalHashJoin.explainInfo` 不输出 runtime filter**（`explain.go:729-737`）：`runtimeFilterList` 只在 TiFlash MPP 的 hash join 上生成（DEF.MPP），Rust 不带这个字段，等同于 Go 的空列表。
-2. **`UseHashJoinV2` 时停在 `blocked`**（§12.2 第 3 条）：Go 在 `CanUseHashJoinV2()` 为假时仍用 v1，Rust 一律停下回退，不会给出不同的结果。
+2. **`UseHashJoinV2` 时停在 `blocked`**（§12.2 第 3 条）：已由 hash join v2 spec（`specs/D12.6-hash-join/v2-spec.md`）Part 0 收窄为与 Go 相同的条件——`IsHashJoinV2Supported()`（恒为真）且 `CanUseHashJoinV2()`（已移植）时才停在 `blocked-by:D12.6`，其余 hash join 照 Go 走 v1。v2 执行器移植之前，这些 join 回退，不会给出不同的结果。
 3. **分区表的 BatchPointGet**：`AccessObject` 照 Go 读 `PartitionIdxs`；分区裁剪结果不写回计划（D10.8 spec §9 第 1 条），分区表的批量点查本身停在 D06.4，到不了 EXPLAIN。
 
 ### 12.7 发现
