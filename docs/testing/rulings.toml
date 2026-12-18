@@ -1504,13 +1504,13 @@ reopen = "Upstream fixes `QuarantineRecord.getRecordKey()` (`pkg/resourcegroup/r
 # ---- DATA_LOCK_WAITS panics with OOB index when rows > 1024 (D12.13 CSD5, #1254) ----
 
 [[ruling]]
-id = "R98"
+id = "R99"
 name = "data-lock-waits-batch-digest-slice-no-oob-panic"
 class = "divergence"
 plane = "rows"
 layer = "none"
-test = "crates/executor/src/infoschema_reader.rs::r98_data_lock_waits_batch_over_1024_no_panic_and_aligned_digests"
-source = "#1254 (upstream-pitfall, go-bug-fixed); Constitution Art. 9.3 (pending maintainer confirmation and reviewer concurrence on #1254)"
+test = "crates/executor/src/infoschema_reader.rs::r99_data_lock_waits_batch_over_1024_no_panic_and_aligned_digests"
+source = "#1254 (upstream-pitfall, go-bug-fixed); Constitution Art. 9.3 (maintainer confirmed 2026-12-18 on #1254; pending reviewer concurrence)"
 evidence = "In Go TiDB v8.5.8 (8b857efa2), `dataLockWaitsTableRetriever.retrieve` (`pkg/executor/infoschema_reader.go:3153-3246`) allocates `digests = make([]string, end-start)` per 1024-row batch and then iterates `for i, lockWait := range r.lockWaits` writing `digests[i]`. Reproduced directly against pinned Go TiDB v8.5.8 `pkg/executor` (#1254) with 1025 `WaitForEntry` items carrying valid `ResourceGroupTag` and selecting `SQL_DIGEST`: batch 0 immediately panics with `panic: runtime error: index out of range [1024] with length 1024` at `infoschema_reader.go:3175`. Even when `len(r.lockWaits) <= 1024`, a second batch with `end-start < len(r.lockWaits)` panics, and batch `k > 0` misaligns `digests[rowIdx]` against `r.lockWaits[lockWaitsStart + rowIdx]`. `tidb-rs` decodes `resource_group_tag` strictly over the current batch slice `self.lock_waits[lock_waits_start..lock_waits_end]` in `crates/executor/src/infoschema_reader.rs::DataLockWaitsTableRetriever::retrieve`, returning all batches without panicking and with exact row-to-digest alignment."
 rationale = "Reproducible runtime index-out-of-range panic (and multi-batch digest misalignment) in Go TiDB v8.5.8 `dataLockWaitsTableRetriever.retrieve`; purely read-only TiDB-side `INFORMATION_SCHEMA.DATA_LOCK_WAITS` batch indexing without affecting cluster or storage wire interaction (Constitution Art. 1.2 & Art. 9.3)."
 approver = "maintainer-9.3"

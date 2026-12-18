@@ -3615,7 +3615,7 @@ impl DataLockWaitsTableRetriever {
     /// `dataLockWaitsTableRetriever.retrieve` (`pkg/executor/infoschema_reader.go:3127-3300`).
     ///
     /// Known differences vs Go v8.5.8:
-    /// - Ruling `R98` (#1254): decodes `resource_group_tag` strictly for the current batch slice
+    /// - Ruling `R99` (#1254): decodes `resource_group_tag` strictly for the current batch slice
     ///   `lock_waits[lock_waits_start..lock_waits_end]` instead of Go's `for i, lw := range r.lockWaits`
     ///   writing into `make([]string, end-start)`, which panics with index-out-of-range whenever
     ///   total rows exceed 1024.
@@ -3624,7 +3624,7 @@ impl DataLockWaitsTableRetriever {
     ///   `CSD8c`).
     /// - `resolving_locks` defaults empty because `client-rust` encapsulates `LockResolver`
     ///   internally.
-    // go: dataLockWaitsTableRetriever.retrieve L2 (R98/#1254 batch-sliced digest decode avoids >1024 OOB panic; SQL_DIGEST_TEXT uses local StmtSummaryByDigestMap without internal SQL; resolving_locks encapsulated by client-rust)
+    // go: dataLockWaitsTableRetriever.retrieve L2 (R99/#1254 batch-sliced digest decode avoids >1024 OOB panic; SQL_DIGEST_TEXT uses local StmtSummaryByDigestMap without internal SQL; resolving_locks encapsulated by client-rust)
     pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
         let _ = &self.table;
         if self.retrieved {
@@ -5599,7 +5599,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn r98_data_lock_waits_batch_over_1024_no_panic_and_aligned_digests() {
+    async fn r99_data_lock_waits_batch_over_1024_no_panic_and_aligned_digests() {
         use tidb_kv::diag::DiagLockWaitEntry;
         use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
         use tidb_kv::version::Version;
