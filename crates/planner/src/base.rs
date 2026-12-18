@@ -150,6 +150,8 @@ pub enum PhysicalKind {
     Explain,
     /// `*PhysicalMemTable`.
     MemTable,
+    /// `*PhysicalTableSample`.
+    TableSample,
     /// `*PhysicalShow`.
     Show,
     /// `*ShowNextRowID`.

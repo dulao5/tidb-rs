@@ -584,6 +584,25 @@ impl<V: Visit> Walker<'_, V> {
     // glue: AST walk (Go Accept)
     fn table_name(&mut self, n: &TableName) -> bool {
         self.node(CNode::TableName(n), |w| {
+            if let Some(ts) = &n.table_sample {
+                // `TableSample.Accept`: Expr, then RepeatableSeed.
+                let ok = w.node(CNode::Other, |w| {
+                    if let Some(e) = &ts.expr
+                        && !w.expr(e)
+                    {
+                        return false;
+                    }
+                    if let Some(e) = &ts.repeatable_seed
+                        && !w.expr(e)
+                    {
+                        return false;
+                    }
+                    true
+                });
+                if !ok {
+                    return false;
+                }
+            }
             if let Some(as_of) = &n.as_of {
                 // Go ignores the AsOfClause's ok.
                 let _ = w.node(CNode::Other, |w| w.expr(&as_of.ts_expr));
@@ -851,6 +870,7 @@ pub fn is_physical_plan_cacheable(
         | PhysicalKind::CTE
         | PhysicalKind::CTEDefinition
         | PhysicalKind::CTETable
+        | PhysicalKind::TableSample
         | PhysicalKind::Window => {}
     }
 
