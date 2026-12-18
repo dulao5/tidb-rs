@@ -200,6 +200,11 @@ impl Handle {
         self.stats_sync_load.sync_wait_stats_load(sc)
     }
 
+    // glue: promoted async SyncWaitStatsLoad on Handle (#1270)
+    pub async fn sync_wait_stats_load_async(&self, sc: &mut StatementContext) -> Result<(), Error> {
+        self.stats_sync_load.sync_wait_stats_load_async(sc).await
+    }
+
     /// Appends a single sync-load task to `NeededItemsCh` (for tests).
     // glue: promoted method StatsSyncLoad.AppendNeededItem on Handle
     pub fn append_needed_item(&self, task: NeededItemTask, timeout: Duration) -> Result<(), Error> {

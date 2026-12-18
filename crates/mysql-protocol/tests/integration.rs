@@ -1041,34 +1041,101 @@ async fn shutdown_drops_listener_immediately_and_waits_for_in_txn_drain() {
 /// When an active transaction does not finish before `drain_wait` expires, `Server::serve`
 /// refuses new connections immediately, waits the full `drain_wait` window, kills remaining
 /// connections, and only then returns so post-`serve` cleanup runs strictly afterwards (#570).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "current_thread")]
 async fn shutdown_waits_full_drain_wait_before_post_serve_cleanup() {
     use std::io;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration as StdDuration, Instant};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration as StdDuration;
+
+    struct TrackedFactory {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    struct TrackedSession {
+        inner: Session,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Drop for TrackedSession {
+        fn drop(&mut self) {
+            self.events.lock().unwrap().push("session_dropped");
+        }
+    }
+
+    impl SessionFactory for TrackedFactory {
+        type Session = TrackedSession;
+
+        async fn lookup_user(&self, user: &str, host: &str) -> Option<Credential> {
+            Factory.lookup_user(user, host).await
+        }
+
+        fn open_session(&self, info: &ConnectionInfo) -> Result<TrackedSession, SqlError> {
+            Ok(TrackedSession {
+                inner: Factory.open_session(info)?,
+                events: Arc::clone(&self.events),
+            })
+        }
+    }
+
+    impl SessionHandler for TrackedSession {
+        async fn query(&mut self, sql: &str) -> Result<Response, SqlError> {
+            self.inner.query(sql).await
+        }
+
+        async fn prepare(&mut self, stmt_id: u32, sql: &str) -> Result<PreparedInfo, SqlError> {
+            self.inner.prepare(stmt_id, sql).await
+        }
+
+        async fn execute(
+            &mut self,
+            stmt_id: u32,
+            params: Vec<Param>,
+        ) -> Result<Response, SqlError> {
+            self.inner.execute(stmt_id, params).await
+        }
+
+        fn close(&mut self, stmt_id: u32) {
+            self.inner.close(stmt_id);
+        }
+
+        async fn use_db(&mut self, db: &str) -> Result<(), SqlError> {
+            self.inner.use_db(db).await
+        }
+
+        async fn reset_connection(&mut self) -> Result<(), SqlError> {
+            self.inner.reset_connection().await
+        }
+
+        fn status_flags(&self) -> u16 {
+            self.inner.status_flags()
+        }
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let post_serve_ran = Arc::new(AtomicBool::new(false));
-    let post_serve_flag = Arc::clone(&post_serve_ran);
-    let drain_wait = StdDuration::from_millis(250);
+    let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let drain_wait = StdDuration::from_secs(60);
     let config = ServerConfig {
         drain_wait,
-        cancel_wait: StdDuration::from_secs(1),
+        cancel_wait: StdDuration::from_secs(5),
         ..ServerConfig::default()
     };
+    let factory = TrackedFactory {
+        events: Arc::clone(&events),
+    };
+    let post_serve_events = Arc::clone(&events);
     let server_task = tokio::spawn(async move {
-        Server::new(config, Factory)
+        Server::new(config, factory)
             .serve(listener, async move {
                 let _ = stop_rx.await;
             })
             .await
             .unwrap();
-        post_serve_flag.store(true, Ordering::SeqCst);
+        post_serve_events.lock().unwrap().push("post_serve_cleanup");
     });
 
+    // Establish the connection and enter an explicit transaction on real I/O before pausing time.
     let (mut c, ok) = Raw::connect(
         addr,
         BASE_CAPS,
@@ -1081,38 +1148,58 @@ async fn shutdown_waits_full_drain_wait_before_post_serve_cleanup() {
     c.command(command::QUERY, b"begin").await;
     assert_eq!(c.read().await, [0, 0, 0, 3, 0, 0, 0]);
 
-    let t0 = Instant::now();
+    // Pause Tokio's timer wheel so virtual `drain_wait` is driven solely by explicit advances,
+    // eliminating wall-clock scheduling races between shutdown, connect refusal, and cleanup.
+    tokio::time::pause();
+    let drain_start = tokio::time::Instant::now();
     stop_tx.send(()).unwrap();
+    tokio::task::yield_now().await;
 
-    // New connections are refused immediately while the transaction is still open.
-    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(2);
-    loop {
+    // 1. New connections are refused immediately while the transaction is still open.
+    for attempt in 0..200 {
         match TcpStream::connect(addr).await {
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => break,
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
             Err(e) => panic!("unexpected connect error during drain: {e}"),
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "listener stayed open after shutdown"
-        );
-        tokio::time::sleep(StdDuration::from_millis(5)).await;
+        assert!(attempt < 199, "listener stayed open after shutdown");
+        tokio::task::yield_now().await;
+    }
+    events.lock().unwrap().push("conn_refused");
+
+    // 2. Just before the full `drain_wait` window expires, the active session must still be alive
+    //    and post-serve cleanup must not have run.
+    let before_expiry = drain_start + drain_wait - StdDuration::from_millis(50);
+    let now = tokio::time::Instant::now();
+    assert!(
+        now < before_expiry,
+        "virtual clock advanced unexpectedly past drain_wait before refusal check"
+    );
+    tokio::time::advance(before_expiry - now).await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
     }
     assert!(
-        !post_serve_ran.load(Ordering::SeqCst),
-        "post-serve cleanup must wait for drain_wait"
+        !server_task.is_finished(),
+        "Server::serve returned before full drain_wait expired"
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["conn_refused"],
+        "session kill and post-serve cleanup must wait for full drain_wait"
     );
 
-    tokio::time::timeout(StdDuration::from_secs(3), server_task)
+    // 3. Advancing past `drain_wait` kills the remaining connection and only then returns so
+    //    post-serve cleanup runs strictly afterwards.
+    tokio::time::advance(StdDuration::from_millis(100)).await;
+    tokio::time::timeout(StdDuration::from_secs(5), server_task)
         .await
         .expect("Server::serve did not finish after drain_wait expired")
         .unwrap();
-    let elapsed = t0.elapsed();
-    assert!(
-        elapsed >= StdDuration::from_millis(200),
-        "Server::serve returned too early before drain_wait elapsed: {elapsed:?}"
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["conn_refused", "session_dropped", "post_serve_cleanup"],
     );
-    assert!(post_serve_ran.load(Ordering::SeqCst));
     drop(c);
 }

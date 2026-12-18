@@ -292,6 +292,9 @@ pub struct PlanBuilder<'ast> {
     /// Whether the current query built any partitioned table (`len(b.partitionedTable) > 0`),
     /// used by `build_select_lock` to attach extra `_tidb_tid` columns on partitioned DataSources.
     pub has_partitioned_table: bool,
+    /// partitionedTable: the partitioned tables built so far (only the table sample reads it;
+    /// a table found without an info schema is not listed).
+    pub partitioned_table: crate::util::tablesampler::PartitionedTables,
     /// handleHelper records the handle column position for tables. Delete/Update/SelectLock/UnionScan may need this information.
     /// It collects the information by the following procedure:
     ///

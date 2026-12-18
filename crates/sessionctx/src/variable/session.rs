@@ -292,6 +292,12 @@ pub struct SessionState {
     pub rng: super::session_state::SharedField<super::session_state::MysqlRng>,
     /// StatsLoadSyncWait indicates how long to wait for stats load before timeout.
     pub stats_load_sync_wait: i64,
+    /// When true, `SyncWaitStatsLoadPoint` yields to `Session`'s async compile loop via
+    /// `ErrStatsLoadNeedsAsyncWait` instead of blocking the calling worker thread (`#1270`).
+    pub stats_load_async_wait: bool,
+    /// Items already awaited via `handle_stats_load_async_wait_retry` during the current
+    /// statement's compile loop so timed-out/failed `DoChan` items are not re-requested on retry.
+    pub stats_load_waited_items: Option<std::collections::HashSet<tidb_model::TableItemID>>,
     /// The bytes limit of MemTracker (`MemTracker.SetBytesLimit`).
     pub mem_tracker_bytes_limit: i64,
     /// OptimizerFixControl control some details of the optimizer behavior through the tidb_opt_fix_control variable.
@@ -378,6 +384,8 @@ impl Default for SessionState {
             ),
             stats_load_sync_wait: super::tidb_vars::StatsLoadSyncWait
                 .load(std::sync::atomic::Ordering::SeqCst),
+            stats_load_async_wait: false,
+            stats_load_waited_items: None,
             mem_tracker_bytes_limit: super::tidb_vars::DefTiDBMemQuotaQuery,
             optimizer_fix_control: HashMap::new(),
             runtime_filter_types: Vec::new(),

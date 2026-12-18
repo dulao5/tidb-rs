@@ -2242,6 +2242,7 @@ impl UsedStatsInfo {
 pub struct StatsLoadWaiter {
     state: Mutex<Option<Result<StatsLoadResult, Error>>>,
     cvar: Condvar,
+    notify: tokio::sync::Notify,
     /// Per-group deadline matching Go `statsSyncLoad.SendLoadRequests`'s `DoChan` timer.
     /// When set and `<= stmt_deadline`, expiry resolves the shared group with
     /// `"sync load took too long to return"` rather than failing the statement with
@@ -2256,6 +2257,7 @@ impl StatsLoadWaiter {
         Arc::new(Self {
             state: Mutex::new(None),
             cvar: Condvar::new(),
+            notify: tokio::sync::Notify::new(),
             group_deadline: None,
         })
     }
@@ -2266,6 +2268,7 @@ impl StatsLoadWaiter {
         Arc::new(Self {
             state: Mutex::new(None),
             cvar: Condvar::new(),
+            notify: tokio::sync::Notify::new(),
             group_deadline: Some(group_deadline),
         })
     }
@@ -2276,6 +2279,7 @@ impl StatsLoadWaiter {
         Arc::new(Self {
             state: Mutex::new(Some(res)),
             cvar: Condvar::new(),
+            notify: tokio::sync::Notify::new(),
             group_deadline: None,
         })
     }
@@ -2293,6 +2297,7 @@ impl StatsLoadWaiter {
         if guard.is_none() {
             *guard = Some(res);
             self.cvar.notify_all();
+            self.notify.notify_waiters();
         }
     }
 
@@ -2324,6 +2329,7 @@ impl StatsLoadWaiter {
                     let err = Err(tidb_base::errors::new("sync load took too long to return"));
                     *guard = Some(err.clone());
                     self.cvar.notify_all();
+                    self.notify.notify_waiters();
                     return Some(err);
                 }
                 return None;
@@ -2341,9 +2347,73 @@ impl StatsLoadWaiter {
                     let err = Err(tidb_base::errors::new("sync load took too long to return"));
                     *guard = Some(err.clone());
                     self.cvar.notify_all();
+                    self.notify.notify_waiters();
                     return Some(err);
                 }
                 return None;
+            }
+        }
+    }
+
+    /// Asynchronously waits until `stmt_deadline` (or `self.group_deadline`, whichever is earlier)
+    /// without blocking the calling Tokio worker thread (`#1270`, works on both `steal` and
+    /// `no-steal` topologies).
+    ///
+    /// Preserves the exact group-deadline vs statement-deadline semantics of [`Self::wait_until`].
+    // glue: pure-async bounded wait with per-group deadline for SyncWaitStatsLoad (#1270)
+    pub async fn wait_until_async(
+        &self,
+        stmt_deadline: Instant,
+    ) -> Option<Result<StatsLoadResult, Error>> {
+        if let Some(res) = lock(&self.state).as_ref() {
+            return Some(res.clone());
+        }
+        let group_wins = self.group_deadline.is_some_and(|gd| gd <= stmt_deadline);
+        let effective_deadline = match self.group_deadline {
+            Some(gd) if gd <= stmt_deadline => gd,
+            _ => stmt_deadline,
+        };
+        let tokio_deadline = tokio::time::Instant::from_std(effective_deadline);
+        loop {
+            // Register the waiter BEFORE checking `state` so a concurrent `complete()` cannot
+            // be missed (lost-wakeup free).
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(res) = lock(&self.state).as_ref() {
+                return Some(res.clone());
+            }
+            if Instant::now() >= effective_deadline {
+                let mut guard = lock(&self.state);
+                if let Some(res) = guard.as_ref() {
+                    return Some(res.clone());
+                }
+                if group_wins {
+                    let err = Err(tidb_base::errors::new("sync load took too long to return"));
+                    *guard = Some(err.clone());
+                    self.cvar.notify_all();
+                    self.notify.notify_waiters();
+                    return Some(err);
+                }
+                return None;
+            }
+            tokio::select! {
+                biased;
+                () = notified => {}
+                () = tokio::time::sleep_until(tokio_deadline) => {
+                    let mut guard = lock(&self.state);
+                    if let Some(res) = guard.as_ref() {
+                        return Some(res.clone());
+                    }
+                    if group_wins {
+                        let err = Err(tidb_base::errors::new("sync load took too long to return"));
+                        *guard = Some(err.clone());
+                        self.cvar.notify_all();
+                        self.notify.notify_waiters();
+                        return Some(err);
+                    }
+                    return None;
+                }
             }
         }
     }
