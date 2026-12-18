@@ -4979,7 +4979,8 @@ impl Session {
     ///
     /// Prepared statements are restored first by `TiDBContext::decode_session_states` (which owns
     /// the protocol-layer `stmts` map in `tidb-server`).
-    // go: session.DecodeSessionStates L2 (prepared statements handler runs in higher-rank TiDBContext; non-empty bindings return blocked-by:D13.2)
+    // go: session.DecodeSessionStates L2 (prepared statements handler runs in higher-rank TiDBContext; non-empty bindings return blocked-by:D13.2; resource group restored after SessionVars.DecodeSessionStates, see below)
+    // go-fix: pingcap/tidb@b7e1c201db #59601
     pub fn decode_session_states(
         &mut self,
         session_states: &tidb_sessionctx::sessionstates::SessionStates,
@@ -5007,6 +5008,42 @@ impl Session {
             }
         }
 
+        // Put resource group privilege check from sessionVars to session to avoid circular dependency.
+        // Difference from Go v8.5.8 (security, ruling R103): v8.5.8 applies the resource group
+        // unconditionally in SessionVars.DecodeSessionStates; this is the later upstream fix
+        // `59601`. `SessionVars::decode_session_states` keeps the v8.5.8 behaviour (pinned by its
+        // vectors), so a denied change is undone after it returns instead of being skipped here.
+        let source_resource_group = self.core.sctx.vars.resource_group_name.clone();
+        let mut keep_resource_group = false;
+        if session_states.resource_group_name != source_resource_group {
+            let mut has_priv = true;
+            if tidb_sessionctx::variable::tidb_vars::EnableResourceControlStrictMode
+                .load(Ordering::SeqCst)
+                && let Some(checker) = &self.core.sctx.privilege_manager
+            {
+                let active_roles = &self.core.sctx.vars.active_roles;
+                let has_rg_admin_priv = checker.request_dynamic_verification(
+                    active_roles,
+                    "RESOURCE_GROUP_ADMIN",
+                    false,
+                );
+                let has_rg_user_priv = checker.request_dynamic_verification(
+                    active_roles,
+                    "RESOURCE_GROUP_USER",
+                    false,
+                );
+                has_priv = has_rg_admin_priv || has_rg_user_priv;
+            }
+            if !has_priv {
+                tidb_base::log_warn!(
+                    "set session states error, no privilege to set resource group, skip changing resource group",
+                    "source_resource_group" => source_resource_group.as_str(),
+                    "target_resource_group" => session_states.resource_group_name.as_str(),
+                );
+                keep_resource_group = true;
+            }
+        }
+
         // Preserve InSetSessionStatesStmt even if inner prepared-statement restoration ran
         // ResetContextOfStmt, so the next statement inherits PrevAffectedRows accurately.
         self.core
@@ -5016,7 +5053,14 @@ impl Session {
             .in_set_session_states_stmt = true;
 
         // Decode SessionVars and StatementContext last (Go session.go:4779).
-        self.core.sctx.vars.decode_session_states(session_states)
+        let res = self.core.sctx.vars.decode_session_states(session_states);
+        if keep_resource_group {
+            self.core
+                .sctx
+                .vars
+                .set_resource_group_name(&source_resource_group);
+        }
+        res
     }
 
     /// ExecutePreparedStmt executes a prepared statement with pre-evaluated `Datum` arguments.
