@@ -15,8 +15,9 @@
 //!   `TrackedAlloc` on `memTracker`; Go's `Consume(GetAndCleanMemoryDelta())` at the end of
 //!   `PutChunkSelected` becomes `flush` + `checkpoint` (the delta is still computed, not
 //!   consumed). The short-lived estimates of `GetMatchedRowsAndPtrs` are consumed as in Go.
-//! - The container never spills (VS-Spill): `chkBuf`, the chunk the spilled rows are read
-//!   into, stays `nil`, and the branches that compare it are not ported (L2).
+//! - Spill (`D01.10` SP8): `row_container` supports write-phase async spill and read-only
+//!   background spill; `chk_buf` batches disk-restored rows during probing and accounts
+//!   per-probe buffer growth on `mem_tracker` via `chk_buf_size_for_one_probe`.
 
 // Go identifiers for the constants (M-GONAME).
 #![allow(non_upper_case_globals)]
@@ -26,18 +27,20 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Instant;
 
 use allocator_api2::vec::Vec as AVec;
+use parking_lot::Mutex;
 use tidb_base::Error;
 use tidb_base::bitmap::{ConcurrentBitmap, new_concurrent_bitmap};
 use tidb_base::gostd::fnv;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::list::{List, RowPtr};
 use tidb_chunk::row::{Row, RowHandle};
-use tidb_chunk::row_container::{RowContainer, new_row_container};
+use tidb_chunk::row_container::{ContainerRow, RowContainer, SpillDiskAction, new_row_container};
 use tidb_codec::codec;
 use tidb_kv::hack::{GoLayout, MemAwareMap, new_mem_aware_map_in};
 use tidb_memory::TrackedAlloc;
 use tidb_memory::tracker::{LabelForRowContainer, Tracker, new_tracker};
 use tidb_parser::types::FieldType;
+use tidb_runtime::BlockingPool;
 use tidb_types::context::Context as TypeContext;
 
 use super::concurrent_map::{ConcurrentMap, ConcurrentMapShared, new_concurrent_map};
@@ -127,9 +130,9 @@ pub struct HashRowContainer {
     /// The allocator of the hash table (A1).
     alloc: TrackedAlloc,
 
-    /// chkBuf buffer the data reads from the disk if rowContainer is spilled.
-    /// Always `None`: the container never spills (module doc).
-    chk_buf: Option<Chunk>,
+    /// chkBuf buffers rows read from disk when rowContainer is spilled. Each probe worker's
+    /// shallow copy owns its own uncontended buffer.
+    chk_buf: Mutex<Option<Chunk>>,
     chk_buf_size_for_one_probe: AtomicI64,
 }
 
@@ -161,7 +164,7 @@ pub fn new_hash_row_container(
         row_container: rc,
         mem_tracker,
         alloc,
-        chk_buf: None,
+        chk_buf: Mutex::new(None),
         chk_buf_size_for_one_probe: AtomicI64::new(0),
     };
     // A fresh tracker has no parent: attaching it cannot fail.
@@ -196,10 +199,8 @@ impl HashRowContainer {
             row_container: self.row_container.shallow_copy_with_new_mutex(),
             mem_tracker: Arc::clone(&self.mem_tracker),
             alloc: self.alloc.clone(),
-            chk_buf: None,
-            chk_buf_size_for_one_probe: AtomicI64::new(
-                self.chk_buf_size_for_one_probe.load(Ordering::Relaxed),
-            ),
+            chk_buf: Mutex::new(None),
+            chk_buf_size_for_one_probe: AtomicI64::new(0),
         }
     }
 
@@ -516,12 +517,8 @@ impl HashRowContainer {
         Ok(matched_rows)
     }
 
-    /// GetOneMatchedRow get one matched rows from probeRow.
-    ///
-    /// Go resets `chkBuf` every `capacity` collisions; it is always `nil` here (module doc).
-    /// Go's `(*Chunk).Reset` on that `nil` chunk would dereference it after 128 collisions on
-    /// one key (spec §6).
-    // go: hashRowContainer.GetOneMatchedRow L2 (chkBuf is always nil, module doc)
+    /// GetOneMatchedRow get one matched row from probeRow.
+    // go: hashRowContainer.GetOneMatchedRow L2 (guards nil chkBuf reset on in-memory path; batches disk reads in worker-local chkBuf)
     pub fn get_one_matched_row(
         &self,
         probe_key: u64,
@@ -532,20 +529,46 @@ impl HashRowContainer {
         if inner_entry.is_nil() {
             return Ok(None);
         }
+
+        let mut buf = self.chk_buf.lock().take();
+        if let Some(chk) = &mut buf {
+            chk.reset();
+        }
+        let mut capacity: usize = 0;
+        let mut disk_reads: usize = 0;
+
         while !inner_entry.is_nil() {
             let e = self.hash_table.entry(inner_entry);
             let ptr = e.ptr;
-            let matched_row = self
+            match self
                 .row_container
-                .get_row_and_append_to_chunk_if_in_disk(ptr, None)?
-                .into_row_handle();
-            let ok = self.match_join_key(matched_row.row(), probe_row, h_ctx)?;
-            if ok {
-                return Ok(Some(matched_row));
+                .get_row_and_append_to_chunk_if_in_disk(ptr, buf.take())?
+            {
+                ContainerRow::InMemory { row, chk } => {
+                    buf = chk;
+                    if self.match_join_key(row.row(), probe_row, h_ctx)? {
+                        *self.chk_buf.lock() = buf;
+                        return Ok(Some(row));
+                    }
+                }
+                ContainerRow::InDisk { row_idx, mut chk } => {
+                    if self.match_join_key(chk.get_row(row_idx), probe_row, h_ctx)? {
+                        return Ok(Some(RowHandle::new(Arc::new(chk), row_idx)));
+                    }
+                    if capacity == 0 {
+                        capacity = chk.capacity().max(128);
+                    }
+                    disk_reads += 1;
+                    if disk_reads.is_multiple_of(capacity) {
+                        chk.reset();
+                    }
+                    buf = Some(chk);
+                }
             }
             self.stat.probe_collision.fetch_add(1, Ordering::Relaxed);
             inner_entry = e.next;
         }
+        *self.chk_buf.lock() = buf;
         Ok(None)
     }
 
@@ -604,28 +627,74 @@ impl HashRowContainer {
                 need_check_probe_types.push(probe_h_ctx.all_types[i].clone());
             }
         }
+        let mut buf = self.chk_buf.lock().take();
+        if let Some(chk) = &mut buf {
+            chk.reset();
+        }
+        let mut pending_disk: Vec<usize> = Vec::new();
         for ptr in inner_ptrs {
-            let may_matched_row = self
-                .row_container
-                .get_row_and_append_to_chunk_if_in_disk(ptr, None)?
-                .into_row_handle();
-            if multi {
-                // check the idxs-th value of the join columns.
-                let ok = codec::equal_chunk_row(
-                    &self.type_ctx,
-                    may_matched_row.row(),
-                    need_check_build_types,
-                    need_check_build_col_pos,
-                    probe_side_row,
-                    need_check_probe_types,
-                    need_check_probe_col_pos,
-                )?;
-                if !ok {
-                    continue;
+            if buf.as_ref().is_some_and(Chunk::is_full) {
+                if pending_disk.is_empty() {
+                    buf.as_mut().unwrap().reset();
+                } else {
+                    let full_chk = Arc::new(buf.take().unwrap());
+                    for row_idx in pending_disk.drain(..) {
+                        matched.push(RowHandle::new(Arc::clone(&full_chk), row_idx));
+                    }
                 }
-                // once ok. just append the (maybe) valid build row for latter other conditions check if any.
             }
-            matched.push(may_matched_row);
+            match self
+                .row_container
+                .get_row_and_append_to_chunk_if_in_disk(ptr, buf.take())?
+            {
+                ContainerRow::InMemory { row, chk } => {
+                    buf = chk;
+                    if multi {
+                        let ok = codec::equal_chunk_row(
+                            &self.type_ctx,
+                            row.row(),
+                            need_check_build_types,
+                            need_check_build_col_pos,
+                            probe_side_row,
+                            need_check_probe_types,
+                            need_check_probe_col_pos,
+                        )?;
+                        if !ok {
+                            continue;
+                        }
+                    }
+                    matched.push(row);
+                }
+                ContainerRow::InDisk { row_idx, chk } => {
+                    let ok = if multi {
+                        codec::equal_chunk_row(
+                            &self.type_ctx,
+                            chk.get_row(row_idx),
+                            need_check_build_types,
+                            need_check_build_col_pos,
+                            probe_side_row,
+                            need_check_probe_types,
+                            need_check_probe_col_pos,
+                        )?
+                    } else {
+                        true
+                    };
+                    buf = Some(chk);
+                    if ok {
+                        pending_disk.push(row_idx);
+                    }
+                }
+            }
+        }
+        if !pending_disk.is_empty()
+            && let Some(last_chk) = buf.take()
+        {
+            let arc_chk = Arc::new(last_chk);
+            for row_idx in pending_disk {
+                matched.push(RowHandle::new(Arc::clone(&arc_chk), row_idx));
+            }
+        } else if let Some(chk) = buf.take() {
+            *self.chk_buf.lock() = Some(chk);
         }
         Ok(matched)
     }
@@ -650,11 +719,40 @@ impl HashRowContainer {
             return Ok(matched);
         };
         let key_col_len = self.h_ctx.na_key_col_idx.len();
+        let mut buf = self.chk_buf.lock().take();
+        if let Some(chk) = &mut buf {
+            chk.reset();
+        }
+        let mut pending_disk: Vec<usize> = Vec::new();
         for null_entry in &bucket.entries {
-            let may_matched_row = self
+            if buf.as_ref().is_some_and(Chunk::is_full) {
+                if pending_disk.is_empty() {
+                    buf.as_mut().unwrap().reset();
+                } else {
+                    let full_chk = Arc::new(buf.take().unwrap());
+                    for row_idx in pending_disk.drain(..) {
+                        matched.push(RowHandle::new(Arc::clone(&full_chk), row_idx));
+                    }
+                }
+            }
+            let cr = self
                 .row_container
-                .get_row_and_append_to_chunk_if_in_disk(null_entry.ptr, None)?
-                .into_row_handle();
+                .get_row_and_append_to_chunk_if_in_disk(null_entry.ptr, buf.take())?;
+            let (may_matched_in_mem, disk_row_idx) = match cr {
+                ContainerRow::InMemory { row, chk } => {
+                    buf = chk;
+                    (Some(row), None)
+                }
+                ContainerRow::InDisk { row_idx, chk } => {
+                    buf = Some(chk);
+                    (None, Some(row_idx))
+                }
+            };
+            let may_matched_row = match (&may_matched_in_mem, disk_row_idx) {
+                (Some(r), _) => r.row(),
+                (None, Some(ri)) => buf.as_ref().unwrap().get_row(ri),
+                _ => unreachable!(),
+            };
             // since null bucket is a unified bucket. cases like below:
             // case1: left side (probe side) has null
             //    left side key <1,null>, actually we can fetch all bucket <1, ?> and filter 1 at the first join key, once
@@ -666,7 +764,7 @@ impl HashRowContainer {
             need_check_build_col_pos.clear();
             need_check_build_types.clear();
             need_check_probe_types.clear();
-            if let Some(bits) = probe_key_null_bits {
+            let ok = if let Some(bits) = probe_key_null_bits {
                 // when probeKeyNullBits is not nil, check only positions that are non-null on both sides.
                 for i in 0..key_col_len {
                     if bits.unsafe_is_set(i as isize)
@@ -679,18 +777,15 @@ impl HashRowContainer {
                     need_check_probe_col_pos.push(probe_h_ctx.na_key_col_idx[i]);
                     need_check_probe_types.push(probe_h_ctx.all_types[i].clone());
                 }
-                let ok = codec::equal_chunk_row(
+                codec::equal_chunk_row(
                     &self.type_ctx,
-                    may_matched_row.row(),
+                    may_matched_row,
                     need_check_build_types,
                     need_check_build_col_pos,
                     probe_side_row,
                     need_check_probe_types,
                     need_check_probe_col_pos,
-                )?;
-                if !ok {
-                    continue;
-                }
+                )?
             } else {
                 // when probeKeyNullBits is nil, check every position that is non-null on the build side.
                 for i in 0..key_col_len {
@@ -702,21 +797,35 @@ impl HashRowContainer {
                     need_check_probe_col_pos.push(probe_h_ctx.na_key_col_idx[i]);
                     need_check_probe_types.push(probe_h_ctx.all_types[i].clone());
                 }
-                let ok = codec::equal_chunk_row(
+                codec::equal_chunk_row(
                     &self.type_ctx,
-                    may_matched_row.row(),
+                    may_matched_row,
                     need_check_build_types,
                     need_check_build_col_pos,
                     probe_side_row,
                     need_check_probe_types,
                     need_check_probe_col_pos,
-                )?;
-                if !ok {
-                    continue;
-                }
+                )?
+            };
+            if !ok {
+                continue;
             }
             // once ok. just append the (maybe) valid build row for later other conditions check if any.
-            matched.push(may_matched_row);
+            if let Some(r) = may_matched_in_mem {
+                matched.push(r);
+            } else if let Some(ri) = disk_row_idx {
+                pending_disk.push(ri);
+            }
+        }
+        if !pending_disk.is_empty()
+            && let Some(last_chk) = buf.take()
+        {
+            let arc_chk = Arc::new(last_chk);
+            for row_idx in pending_disk {
+                matched.push(RowHandle::new(Arc::clone(&arc_chk), row_idx));
+            }
+        } else if let Some(chk) = buf.take() {
+            *self.chk_buf.lock() = Some(chk);
         }
         Ok(matched)
     }
@@ -726,8 +835,9 @@ impl HashRowContainer {
     /// h and buf.
     ///
     /// Go's deferred `Consume`s run on every return; an error of a `Consume` (Go panics
-    /// with it) is returned after them. The `chkBuf` branches are not ported (module doc).
-    // go: hashRowContainer.GetMatchedRowsAndPtrs L2 (no chkBuf branches, module doc; deferred Consumes run before returning [M-DEFER])
+    /// with it) is returned after them. When `row_container` is spilled, disk-restored rows
+    /// are batched into `chk_buf` chunks with `chk_buf_size_for_one_probe` memory accounting.
+    // go: hashRowContainer.GetMatchedRowsAndPtrs L2 (batches spilled disk rows in chk_buf with per-probe mem accounting; deferred Consumes run before returning [M-DEFER])
     pub fn get_matched_rows_and_ptrs(
         &self,
         probe_key: u64,
@@ -757,21 +867,69 @@ impl HashRowContainer {
         let need_track_mem_usage = inner_ptrs.capacity() > signalCheckpointForJoinMask;
         let mut mem_delta: i64 = 0;
         let inner_ptrs_size = inner_ptrs.capacity() as i64 * rowPtrSize;
+        let mut buf = self.chk_buf.lock().take();
+        if let Some(chk) = &mut buf {
+            chk.reset();
+        }
+        let mut pending_disk: Vec<(usize, Option<RowPtr>)> = Vec::new();
 
         let r = (|| {
-            self.mem_tracker
-                .consume(-self.chk_buf_size_for_one_probe.load(Ordering::Relaxed))?;
+            let prev_buf_size = self.chk_buf_size_for_one_probe.swap(0, Ordering::Relaxed);
+            if prev_buf_size != 0 {
+                self.mem_tracker.consume(-prev_buf_size)?;
+            }
             if need_track_mem_usage {
                 self.mem_tracker.consume(inner_ptrs_size)?;
             }
-            self.chk_buf_size_for_one_probe.store(0, Ordering::Relaxed);
 
             for (i, &ptr) in inner_ptrs.iter().enumerate() {
-                let matched_row = self
+                if buf.as_ref().is_some_and(Chunk::is_full) {
+                    if pending_disk.is_empty() {
+                        // Every row read into `buf` failed `match_join_key`: reset and reuse `buf`
+                        // in place without wrapping or charging phantom memory.
+                        buf.as_mut().unwrap().reset();
+                    } else {
+                        let full_chk = Arc::new(buf.take().unwrap());
+                        let last_chunk_size = full_chk.memory_usage();
+                        self.chk_buf_size_for_one_probe
+                            .fetch_add(last_chunk_size, Ordering::Relaxed);
+                        mem_delta += last_chunk_size;
+                        for (row_idx, opt_ptr) in pending_disk.drain(..) {
+                            matched.push(RowHandle::new(Arc::clone(&full_chk), row_idx));
+                            if let Some(p) = opt_ptr {
+                                matched_ptrs.push(p);
+                            }
+                        }
+                    }
+                }
+
+                match self
                     .row_container
-                    .get_row_and_append_to_chunk_if_in_disk(ptr, None)?
-                    .into_row_handle();
-                let ok = self.match_join_key(matched_row.row(), probe_row, h_ctx)?;
+                    .get_row_and_append_to_chunk_if_in_disk(ptr, buf.take())?
+                {
+                    ContainerRow::InMemory { row, chk } => {
+                        buf = chk;
+                        let ok = self.match_join_key(row.row(), probe_row, h_ctx)?;
+                        if ok {
+                            matched.push(row);
+                            if need_ptr {
+                                matched_ptrs.push(ptr);
+                            }
+                        } else {
+                            self.stat.probe_collision.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    ContainerRow::InDisk { row_idx, chk } => {
+                        let ok = self.match_join_key(chk.get_row(row_idx), probe_row, h_ctx)?;
+                        buf = Some(chk);
+                        if ok {
+                            pending_disk.push((row_idx, need_ptr.then_some(ptr)));
+                        } else {
+                            self.stat.probe_collision.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+
                 if need_track_mem_usage
                     && (i & signalCheckpointForJoinMask == signalCheckpointForJoinMask)
                 {
@@ -784,17 +942,30 @@ impl HashRowContainer {
                     self.mem_tracker.consume(mem_delta + 1)?;
                     mem_delta = 0;
                 }
-                if !ok {
-                    self.stat.probe_collision.fetch_add(1, Ordering::Relaxed);
-                    continue;
+            }
+
+            if !pending_disk.is_empty()
+                && let Some(last_chk) = buf.take()
+            {
+                let arc_chk = Arc::new(last_chk);
+                let last_chunk_size = arc_chk.memory_usage();
+                self.chk_buf_size_for_one_probe
+                    .fetch_add(last_chunk_size, Ordering::Relaxed);
+                mem_delta += last_chunk_size;
+                for (row_idx, opt_ptr) in pending_disk.drain(..) {
+                    matched.push(RowHandle::new(Arc::clone(&arc_chk), row_idx));
+                    if let Some(p) = opt_ptr {
+                        matched_ptrs.push(p);
+                    }
                 }
-                matched.push(matched_row);
-                if need_ptr {
-                    matched_ptrs.push(ptr);
-                }
+            } else if let Some(chk) = buf.take() {
+                *self.chk_buf.lock() = Some(chk);
             }
             Ok::<(), Error>(())
         })();
+        if let Some(chk) = buf {
+            *self.chk_buf.lock() = Some(chk);
+        }
         // The deferred Consumes, last registered first.
         let mut first_err = r.err();
         if need_track_mem_usage && let Err(e) = self.mem_tracker.consume(-inner_ptrs_size) {
@@ -868,17 +1039,48 @@ impl HashRowContainer {
         r
     }
 
-    // glue: the body of PutChunkSelected under its deferred timer (M-DEFER)
-    fn put_chunk_selected_inner(
+    /// Async variant of [`Self::put_chunk`] offloading `RowContainer` disk writes to `BlockingPool`
+    /// (`D01.10` SP8).
+    // glue: D01.10 SP8 async PutChunk offloading RowContainer spill to BlockingPool
+    pub async fn put_chunk_async(
+        &mut self,
+        chk: Chunk,
+        ignore_nulls: &[bool],
+        pool: Option<&BlockingPool>,
+    ) -> Result<(), Error> {
+        self.put_chunk_selected_async(chk, None, ignore_nulls, pool)
+            .await
+    }
+
+    /// Async variant of [`Self::put_chunk_selected`]: hashes `chk` in memory before moving it
+    /// into `row_container.add_async(...)` so spilled builds never read chunks back from disk,
+    /// and drains write-phase spill via `spill_if_needed`.
+    // glue: D01.10 SP8 async PutChunkSelected offloading RowContainer spill to BlockingPool
+    pub async fn put_chunk_selected_async(
         &mut self,
         chk: Chunk,
         selected: Option<&[bool]>,
         ignore_nulls: &[bool],
+        pool: Option<&BlockingPool>,
     ) -> Result<(), Error> {
-        let chk_idx = self.row_container.num_chunks() as u32;
+        let start = Instant::now();
+        let r = self
+            .put_chunk_selected_async_inner(chk, selected, ignore_nulls, pool)
+            .await;
+        self.stat
+            .build_table_elapse
+            .fetch_add(start.elapsed().as_nanos() as i64, Ordering::Relaxed);
+        r
+    }
+
+    // glue: shared key hashing on &Chunk prior to RowContainer::add / add_async (avoids disk read-back when spilled)
+    fn hash_build_chunk(
+        &mut self,
+        chk: &Chunk,
+        selected: Option<&[bool]>,
+        ignore_nulls: &[bool],
+    ) -> Result<(usize, bool, Vec<bool>), Error> {
         let num_rows = chk.num_rows();
-        self.row_container.add(chk)?;
-        let chk = self.row_container.get_chunk(chk_idx as usize)?;
         self.h_ctx.init_hash(num_rows);
 
         let h_ctx = &mut self.h_ctx;
@@ -888,7 +1090,7 @@ impl HashRowContainer {
             codec::hash_chunk_selected(
                 &self.type_ctx,
                 &mut h_ctx.hash_vals,
-                &chk,
+                chk,
                 &h_ctx.all_types[key_idx],
                 col_idx,
                 &mut h_ctx.buf,
@@ -905,7 +1107,7 @@ impl HashRowContainer {
             codec::hash_chunk_selected(
                 &self.type_ctx,
                 &mut h_ctx.hash_vals,
-                &chk,
+                chk,
                 &h_ctx.all_types[key_idx],
                 col_idx,
                 &mut h_ctx.buf,
@@ -924,6 +1126,19 @@ impl HashRowContainer {
                 }
             }
         }
+        Ok((num_rows, is_naaj, has_null_mark))
+    }
+
+    // glue: shared hash-table insertion + A1 checkpoint after RowContainer::add / add_async
+    fn insert_hashed_rows(
+        &mut self,
+        chk_idx: u32,
+        num_rows: usize,
+        is_naaj: bool,
+        has_null_mark: &[bool],
+        selected: Option<&[bool]>,
+    ) -> Result<(), Error> {
+        let h_ctx = &self.h_ctx;
         let hash_table = Arc::get_mut(&mut self.hash_table).ok_or_else(|| {
             Error::plain("internal error: the hash table written after ShallowCopy")
         })?;
@@ -982,6 +1197,36 @@ impl HashRowContainer {
         Ok(())
     }
 
+    // glue: async body of put_chunk_selected_async
+    async fn put_chunk_selected_async_inner(
+        &mut self,
+        chk: Chunk,
+        selected: Option<&[bool]>,
+        ignore_nulls: &[bool],
+        pool: Option<&BlockingPool>,
+    ) -> Result<(), Error> {
+        let chk_idx = self.row_container.num_chunks() as u32;
+        let (num_rows, is_naaj, has_null_mark) =
+            self.hash_build_chunk(&chk, selected, ignore_nulls)?;
+        self.row_container.add_async(chk, pool).await?;
+        self.insert_hashed_rows(chk_idx, num_rows, is_naaj, &has_null_mark, selected)?;
+        self.row_container.spill_if_needed(pool).await
+    }
+
+    // glue: the body of PutChunkSelected under its deferred timer (M-DEFER)
+    fn put_chunk_selected_inner(
+        &mut self,
+        chk: Chunk,
+        selected: Option<&[bool]>,
+        ignore_nulls: &[bool],
+    ) -> Result<(), Error> {
+        let chk_idx = self.row_container.num_chunks() as u32;
+        let (num_rows, is_naaj, has_null_mark) =
+            self.hash_build_chunk(&chk, selected, ignore_nulls)?;
+        self.row_container.add(chk)?;
+        self.insert_hashed_rows(chk_idx, num_rows, is_naaj, &has_null_mark, selected)
+    }
+
     /// NumChunks returns the number of chunks in the rowContainer
     // go: hashRowContainer.NumChunks L1
     pub fn num_chunks(&self) -> usize {
@@ -1019,10 +1264,53 @@ impl HashRowContainer {
 
     // go: hashRowContainer.Close L2 (failpoint issue60926 not ported [M-DEFER])
     pub fn close(&mut self) -> Result<(), Error> {
-        self.chk_buf = None;
+        *self.chk_buf.lock() = None;
+        let prev = self.chk_buf_size_for_one_probe.swap(0, Ordering::Relaxed);
+        if prev != 0 {
+            let _ = self.mem_tracker.consume(-prev);
+        }
         let r = self.row_container.close();
         let d = self.mem_tracker.detach();
         r.and(d)
+    }
+
+    /// Async close waiting for any in-flight `ReadOnly` background spill to finish cleanly
+    /// (`D01.10` SP8).
+    // glue: D01.10 SP8 async Close draining background spill task
+    pub async fn close_async(&mut self) -> Result<(), Error> {
+        *self.chk_buf.lock() = None;
+        let prev = self.chk_buf_size_for_one_probe.swap(0, Ordering::Relaxed);
+        if prev != 0 {
+            let _ = self.mem_tracker.consume(-prev);
+        }
+        let r = self.row_container.close_async().await;
+        let d = self.mem_tracker.detach();
+        r.and(d)
+    }
+
+    /// ActionSpill returns a SpillDiskAction for spilling over to disk.
+    // go: hashRowContainer.ActionSpill L1
+    pub fn action_spill(&self) -> Arc<SpillDiskAction> {
+        self.row_container.action_spill()
+    }
+
+    /// AlreadySpilledSafeForTest indicates that records have spilled out into disk.
+    // go: hashRowContainer.AlreadySpilledSafeForTest L1
+    pub fn already_spilled_safe_for_test(&self) -> bool {
+        self.row_container.already_spilled_safe_for_test()
+    }
+
+    /// Drains any pending write-phase spill onto `BlockingPool` (`D01.10` SP8).
+    // glue: D01.10 SP8 write-phase async spill checkpoint
+    pub async fn spill_if_needed(&mut self, pool: Option<&BlockingPool>) -> Result<(), Error> {
+        self.row_container.spill_if_needed(pool).await
+    }
+
+    /// Transitions the build-side `RowContainer` to `ReadOnly` so probe-phase / parent memory
+    /// pressure can spill it in the background via `BlockingPool::try_spawn_blocking` (`D01.10` SP8).
+    // glue: D01.10 SP8 transition build-side RowContainer to ReadOnly
+    pub fn mark_read_only(&self, blocking_pool: Option<(BlockingPool, tokio::runtime::Handle)>) {
+        self.row_container.mark_read_only(blocking_pool);
     }
 
     /// GetMemTracker returns the underlying memory usage tracker in hashRowContainer.
@@ -1035,6 +1323,16 @@ impl HashRowContainer {
     // go: hashRowContainer.GetDiskTracker L1
     pub fn get_disk_tracker(&self) -> &Arc<Tracker> {
         self.row_container.get_disk_tracker()
+    }
+}
+
+impl Drop for HashRowContainer {
+    // glue: release worker-local chk_buf_size_for_one_probe accounting when a shallow copy drops
+    fn drop(&mut self) {
+        let prev = self.chk_buf_size_for_one_probe.swap(0, Ordering::Relaxed);
+        if prev != 0 {
+            let _ = self.mem_tracker.consume(-prev);
+        }
     }
 }
 

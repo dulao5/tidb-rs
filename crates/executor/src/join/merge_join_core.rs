@@ -18,20 +18,23 @@
 //!   context, `MaxChunkSize`) are in [`MergeJoinCtx`] (N2, M-CTX).
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use tidb_base::Error;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::iterator::Iterator;
-use tidb_chunk::list::{List, RowPtr};
 use tidb_chunk::row::Row;
-use tidb_chunk::row_container::{RowContainer, new_row_container};
+use tidb_chunk::row_container::{RowContainer, SpillDiskAction, new_row_container};
 use tidb_expression::builtin_compare::CompareFunc;
 use tidb_expression::chunk_executor::vectorized_filter;
 use tidb_expression::eval::RpnState;
 use tidb_expression::expression::EvalState;
 use tidb_expression::{Column, Expr, ExprRef};
+use tidb_memory::action::{ActionOnExceed, ActionRef};
 use tidb_memory::tracker::{LabelForInnerTable, LabelForOuterTable, Tracker, new_tracker};
+use tidb_runtime::BlockingPool;
 use tidb_sessionctx::exprctx::EvalContextRef;
+use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
 
 use super::joiner::Joiner;
 use crate::internal::exec::executor::{self as exec, Executor};
@@ -59,6 +62,9 @@ pub enum GroupStep {
     /// Go calls `fetchNextChunk` here: the shell reads the child into the table's chunk and
     /// calls the step again.
     NeedChunk,
+    /// The inner group is non-empty and must move `child_chunk` into `row_container` via
+    /// `hand_over_child_chunk_async` before calling `fetchNextChunk` (`D01.10` SP8).
+    NeedHandOver,
 }
 
 /// Where `Next` stopped for the shell.
@@ -70,6 +76,9 @@ pub enum NextStep {
     FetchInnerGroup,
     /// Go calls `OuterTable.fetchNextOuterGroup` here with these required rows.
     FetchOuterGroup(isize),
+    /// Shell must load spilled inner `RowContainer` chunk `c` via `BlockingPool` and call
+    /// `inner_table.set_loaded_chunk(c, chk)` before re-entering `next_step` (`D01.10` SP8).
+    LoadInnerChunk(usize),
 }
 
 /// Where `fetchNextInnerGroup` resumes (its `goto` and its second loop).
@@ -138,83 +147,115 @@ impl GroupRowsIter {
     }
 }
 
-/// Go's `groupRowsIter` with the rows it iterates: a [`GroupRowsIter`] position over the row
-/// container's in-memory list snapshot (until SP8 wires MergeJoin spill) and the child chunk.
+/// Single-chunk [`Iterator`] slice used by `MergeJoinCore::next_body` to feed one chunk at a
+/// time (either a cached `RowContainer::get_chunk(c)` chunk — in-memory or spilled — or the
+/// trailing `child_chunk`) into `Joiner::try_to_match_inners` (`D01.10` SP8).
+///
+/// Tracks whether the joiner called `reach_end()` (e.g. Semi/AntiSemi early stop) separately
+/// from running off the end of this chunk so the caller skips the entire remaining group on
+/// `reach_end()` and advances to chunk `c + 1` otherwise.
+struct SingleChunkGroupIter<'a> {
+    chk: &'a Chunk,
+    pos: usize,
+    total_group_len: usize,
+    reached_end: bool,
+}
+
+impl<'a> SingleChunkGroupIter<'a> {
+    // glue: single-chunk inner/outer group iterator for disk-backed MergeJoin
+    fn new(chk: &'a Chunk, pos: usize, total_group_len: usize) -> Self {
+        Self {
+            chk,
+            pos,
+            total_group_len,
+            reached_end: false,
+        }
+    }
+}
+
+impl<'a> Iterator<'a> for SingleChunkGroupIter<'a> {
+    // glue: groupRowsIter.Begin
+    fn begin(&mut self) -> Row<'a> {
+        self.pos = 0;
+        self.reached_end = false;
+        self.current()
+    }
+
+    // glue: groupRowsIter.Next
+    fn next(&mut self) -> Row<'a> {
+        if self.pos < self.chk.num_rows() {
+            self.pos += 1;
+        }
+        self.current()
+    }
+
+    // glue: groupRowsIter.Len
+    fn len(&self) -> usize {
+        self.total_group_len
+    }
+
+    // glue: groupRowsIter.Current
+    fn current(&self) -> Row<'a> {
+        if self.reached_end || self.pos >= self.chk.num_rows() {
+            self.end()
+        } else {
+            self.chk.get_row(self.pos)
+        }
+    }
+
+    // glue: groupRowsIter.ReachEnd
+    fn reach_end(&mut self) {
+        self.reached_end = true;
+        self.pos = self.chk.num_rows();
+    }
+
+    // glue: groupRowsIter.Error (chunk load errors already returned via Result before iteration)
+    fn error(&self) -> Option<&Error> {
+        None
+    }
+}
+
+/// Go's `groupRowsIter` over the outer child chunk (`rc_chunks == 0`).
 pub struct GroupRows<'a, 'c> {
-    rc: Option<&'a List>,
     chk: &'a Chunk,
     it: &'c mut GroupRowsIter,
 }
 
 impl<'a, 'c> GroupRows<'a, 'c> {
-    /// The iterator at position `it` over `rc` (`None` for the outer side) and `chk`.
-    // glue: groupRowsIter over its rows (module doc)
-    pub fn new(
-        rc: Option<&'a List>,
-        chk: &'a Chunk,
-        it: &'c mut GroupRowsIter,
-    ) -> GroupRows<'a, 'c> {
-        GroupRows { rc, chk, it }
+    /// The iterator at position `it` over `chk`.
+    // glue: groupRowsIter over outer child chunk (module doc)
+    pub fn new(chk: &'a Chunk, it: &'c mut GroupRowsIter) -> GroupRows<'a, 'c> {
+        GroupRows { chk, it }
     }
 
-    /// The number of rows of chunk `c` of the group.
-    // glue: NumRowsOfChunk / NumRows of the group's chunks
+    // glue: NumRows of outer child chunk
     fn rows_of(&self, c: usize) -> usize {
-        if c < self.it.rc_chunks {
-            return self.rc.map_or(0, |rc| rc.num_rows_of_chunk(c));
+        if c == 0 && self.it.with_child {
+            self.chk.num_rows()
+        } else {
+            0
         }
-        if c == self.it.rc_chunks && self.it.with_child {
-            return self.chk.num_rows();
-        }
-        0
-    }
-
-    /// The first row at or after chunk `c` (Go's iterators move to the next non-empty one).
-    // glue: the chunk step of iterator4RowContainer.Next / multiIterator.Next
-    fn first_from(&self, mut c: usize) -> Option<(usize, usize)> {
-        let n = self.it.rc_chunks + usize::from(self.it.with_child);
-        while c < n {
-            if self.rows_of(c) > 0 {
-                return Some((c, 0));
-            }
-            c += 1;
-        }
-        None
-    }
-
-    /// The row at a position. MergeJoin does not spill before SP8, so the in-memory snapshot
-    /// serves all group rows directly.
-    // glue: iterator4RowContainer.Current / Iterator4Chunk.Current at a position
-    fn row_at(&self, (c, r): (usize, usize)) -> Row<'a> {
-        if c < self.it.rc_chunks {
-            return self
-                .rc
-                .map(|rc| {
-                    rc.get_row(RowPtr {
-                        chk_idx: c as u32,
-                        row_idx: r as u32,
-                    })
-                })
-                .unwrap_or_default();
-        }
-        self.chk.get_row(r)
     }
 }
 
 impl<'a> Iterator<'a> for GroupRows<'a, '_> {
-    // glue: groupRowsIter.Begin (Iterator4Chunk / iterator4RowContainer / multiIterator)
+    // glue: groupRowsIter.Begin (Iterator4Chunk)
     fn begin(&mut self) -> Row<'a> {
-        self.it.cur = self.first_from(0);
+        self.it.cur = if self.rows_of(0) > 0 {
+            Some((0, 0))
+        } else {
+            None
+        };
         self.current()
     }
 
-    // glue: groupRowsIter.Next (Iterator4Chunk / iterator4RowContainer / multiIterator)
+    // glue: groupRowsIter.Next (Iterator4Chunk)
     fn next(&mut self) -> Row<'a> {
-        if let Some((c, r)) = self.it.cur {
-            self.it.cur = if r + 1 < self.rows_of(c) {
-                Some((c, r + 1))
+        if let Some((0, r)) = self.it.cur {
+            self.it.cur = if r + 1 < self.rows_of(0) {
+                Some((0, r + 1))
             } else {
-                self.first_from(c + 1)
+                None
             };
         }
         self.current()
@@ -222,15 +263,14 @@ impl<'a> Iterator<'a> for GroupRows<'a, '_> {
 
     // glue: groupRowsIter.Len
     fn len(&self) -> usize {
-        let n = self.it.rc_chunks + usize::from(self.it.with_child);
-        (0..n).map(|c| self.rows_of(c)).sum()
+        self.rows_of(0)
     }
 
     // glue: groupRowsIter.Current
     fn current(&self) -> Row<'a> {
         match self.it.cur {
-            Some(pos) => self.row_at(pos),
-            None => self.end(),
+            Some((0, r)) => self.chk.get_row(r),
+            _ => self.end(),
         }
     }
 
@@ -239,7 +279,7 @@ impl<'a> Iterator<'a> for GroupRows<'a, '_> {
         self.it.reach_end();
     }
 
-    // glue: groupRowsIter.Error (the row container never spills)
+    // glue: groupRowsIter.Error
     fn error(&self) -> Option<&Error> {
         None
     }
@@ -267,8 +307,11 @@ pub struct MergeJoinTable {
 
     /// for inner table, an unbroken group may refer many chunks
     pub(crate) row_container: Option<RowContainer>,
-    /// In-memory `List` snapshot for the current inner group (bridging `GroupRows` before SP8).
-    pub(crate) rc_snapshot: Option<Arc<List>>,
+    /// Currently loaded chunk from `row_container.get_chunk(c)` (in-memory or spilled, `D01.10` SP8).
+    pub(crate) rc_cur_chunk: Option<(usize, Arc<Chunk>)>,
+    /// Registered `SpillDiskAction` and session tracker for inner `RowContainer` (`D01.10` SP8).
+    pub(crate) spill_action: Option<Arc<SpillDiskAction>>,
+    pub(crate) session_mem_tracker: Option<Arc<Tracker>>,
 
     /// for outer table, save result of filters
     pub(crate) filters_selected: Vec<bool>,
@@ -307,7 +350,9 @@ pub fn new_merge_join_table(
         spare_sel: None,
         group_rows_iter: GroupRowsIter::default(),
         row_container: None,
-        rc_snapshot: None,
+        rc_cur_chunk: None,
+        spill_action: None,
+        session_mem_tracker: None,
         filters_selected: Vec::new(),
         mem_tracker: None,
         phase: InnerGroupPhase::FetchNext,
@@ -321,14 +366,17 @@ impl MergeJoinTable {
     /// are the executor's trackers. Go's `Consume` panics when the quota is exceeded; the
     /// error is returned after the fields are set, so that `finish` releases what was
     /// consumed.
-    // go: MergeJoinTable.init L2 (the session values from MergeJoinCtx [M-CTX]; no spill action is registered, see the comment; no failpoint)
+    // go: MergeJoinTable.init L2 (the session values from MergeJoinCtx [M-CTX]; registers RowContainer.ActionSpill on session_mem_tracker when EnableTmpStorageOnOOM; no failpoint)
     pub fn init(
         &mut self,
         child: &dyn Executor,
         ctx: &MergeJoinCtx,
         exec_mem_tracker: &Arc<Tracker>,
         exec_disk_tracker: &Arc<Tracker>,
+        session_mem_tracker: Option<&Arc<Tracker>>,
     ) -> Result<(), Error> {
+        // Retire any leftover action if reopened without prior finish().
+        self.retire_spill_action();
         let child_chunk = exec::try_new_cache_chunk(child);
         // t.childChunkIter = chunk.NewIterator4Chunk(t.childChunk): part of groupRowsIter.
 
@@ -354,7 +402,16 @@ impl MergeJoinTable {
             rc.get_mem_tracker().set_label(LabelForInnerTable)?;
             rc.get_disk_tracker().attach_to(exec_disk_tracker)?;
             rc.get_disk_tracker().set_label(LabelForInnerTable)?;
-            // glue: blocked-by:D01.10 (if variable.EnableTmpStorageOnOOM.Load(): the session memory tracker's FallbackOldAndSetNewAction(rowContainer.ActionSpill()); the spill is not ported and, as for the hash join (plan §9.1 decision 2, R51), no spill action is registered: a statement over its quota is cancelled with 8175 as when the spill is disabled; spec D12.8 §6 item 1)
+            if EnableTmpStorageOnOOM.load(Ordering::SeqCst)
+                && let Some(sess) = session_mem_tracker
+            {
+                let action = rc.action_spill();
+                let action_ref: Arc<dyn tidb_memory::action::ActionOnExceed> =
+                    Arc::clone(&action) as Arc<dyn tidb_memory::action::ActionOnExceed>;
+                sess.fallback_old_and_set_new_action(Some(action_ref));
+                self.spill_action = Some(action);
+                self.session_mem_tracker = Some(Arc::clone(sess));
+            }
             self.row_container = Some(rc);
             new_tracker(LabelForInnerTable, -1)
         } else {
@@ -370,10 +427,25 @@ impl MergeJoinTable {
         consumed
     }
 
+    /// Retires any registered `SpillDiskAction` on `finish` or `Drop` (`D01.10` SP8).
+    // glue: D01.10 SP8 retire SpillDiskAction on finish / Drop
+    pub fn retire_spill_action(&mut self) {
+        if let Some(action) = self.spill_action.take() {
+            action.set_finished();
+            if let Some(sess) = self.session_mem_tracker.take() {
+                let action_ref: ActionRef = action;
+                sess.unbind_action_from_hard_limit(&action_ref);
+            }
+        } else {
+            self.session_mem_tracker = None;
+        }
+    }
+
     /// Go dereferences the nil chunk and tracker when `finish` runs a second time (a second
     /// `Close`) and panics; here the released fields are skipped.
-    // go: MergeJoinTable.finish L2 (a second call skips the released fields instead of panicking; no failpoint)
+    // go: MergeJoinTable.finish L2 (a second call skips the released fields instead of panicking; retires SpillDiskAction; no failpoint)
     pub fn finish(&mut self) -> Result<(), Error> {
+        self.retire_spill_action();
         if !self.inited {
             return Ok(());
         }
@@ -382,7 +454,7 @@ impl MergeJoinTable {
             let _ = t.consume(-chk.memory_usage());
         }
 
-        self.rc_snapshot = None;
+        self.rc_cur_chunk = None;
         if self.is_inner
             && let Some(rc) = &mut self.row_container
         {
@@ -398,6 +470,50 @@ impl MergeJoinTable {
         self.filters_selected = Vec::new();
         self.mem_tracker = None;
         Ok(())
+    }
+
+    /// Retires the spill action and closes/drops `row_container` (advancing `generation += 1`
+    /// and setting `Closed`) before `MergeJoinExec::drop` detaches its trackers (`D01.10` SP8).
+    // glue: D01.10 SP8 drop-safe RowContainer close before tracker detach
+    pub fn close_for_drop(&mut self) {
+        self.retire_spill_action();
+        self.rc_cur_chunk = None;
+        if let Some(mut rc) = self.row_container.take() {
+            let _ = rc.close();
+        }
+    }
+
+    /// Async variant of [`Self::finish`] awaiting any in-flight `ReadOnly` background spill
+    /// (`D01.10` SP8).
+    // glue: D01.10 SP8 async finish draining background spill task
+    pub async fn finish_async(&mut self) -> Result<(), Error> {
+        self.retire_spill_action();
+        if !self.inited {
+            return Ok(());
+        }
+        if let (Some(t), Some(chk)) = (&self.mem_tracker, &self.child_chunk) {
+            // Releasing memory never runs an action.
+            let _ = t.consume(-chk.memory_usage());
+        }
+
+        self.rc_cur_chunk = None;
+        let close_res = if self.is_inner
+            && let Some(rc) = &mut self.row_container
+        {
+            rc.close_async().await
+        } else {
+            Ok(())
+        };
+
+        self.executed = false;
+        self.child_chunk = None;
+        self.group_checker = None;
+        self.group_rows_selected = Vec::new();
+        self.group_rows_iter = GroupRowsIter::default();
+        self.row_container = None;
+        self.filters_selected = Vec::new();
+        self.mem_tracker = None;
+        close_res
     }
 
     // go: MergeJoinTable.selectNextGroup L1
@@ -435,11 +551,95 @@ impl MergeJoinTable {
         self.group_checker.as_ref().expect(FINISHED).is_exhausted()
     }
 
+    /// Number of rows in chunk `c` of the current group (`0..rc_chunks` in `row_container`,
+    /// `rc_chunks` in `child_chunk`).
+    // glue: group chunk row count helper
+    fn rows_of_chunk(&self, c: usize) -> usize {
+        if c < self.group_rows_iter.rc_chunks {
+            return self
+                .row_container
+                .as_ref()
+                .map_or(0, |rc| rc.num_rows_of_chunk(c));
+        }
+        if c == self.group_rows_iter.rc_chunks && self.group_rows_iter.with_child {
+            return self.child_chunk.as_ref().map_or(0, Chunk::num_rows);
+        }
+        0
+    }
+
+    /// Total rows across all chunks of the current group.
+    // glue: groupRowsIter.Len across RowContainer + child_chunk
+    fn total_group_rows(&self) -> usize {
+        let rc_rows = if self.group_rows_iter.rc_chunks > 0 {
+            self.row_container.as_ref().map_or(0, RowContainer::num_row)
+        } else {
+            0
+        };
+        let child_rows = if self.group_rows_iter.with_child {
+            self.child_chunk.as_ref().map_or(0, Chunk::num_rows)
+        } else {
+            0
+        };
+        rc_rows + child_rows
+    }
+
+    /// First non-empty `(chunk, 0)` at or after chunk `c`.
+    // glue: first non-empty chunk position in group
+    fn first_non_empty_from(&self, mut c: usize) -> Option<(usize, usize)> {
+        let n = self.group_rows_iter.rc_chunks + usize::from(self.group_rows_iter.with_child);
+        while c < n {
+            if self.rows_of_chunk(c) > 0 {
+                return Some((c, 0));
+            }
+            c += 1;
+        }
+        None
+    }
+
+    /// Zero-TOCTOU in-memory fast path for loading the current `RowContainer` chunk: caches it
+    /// in `self.rc_cur_chunk` and returns `Ok(None)` when in memory (or already cached / in
+    /// `child_chunk`), or returns `Ok(Some(c))` when spilled so the async shell can load chunk `c`
+    /// via `BlockingPool` without blocking a `NoSteal` Tokio worker (`D01.10` SP8).
+    // glue: D01.10 SP8 zero-TOCTOU NoSteal fast path for loading inner RowContainer chunk
+    fn try_prepare_current_chunk_in_memory(&mut self) -> Result<Option<usize>, Error> {
+        if let Some((c, _)) = self.group_rows_iter.cur
+            && c < self.group_rows_iter.rc_chunks
+            && self.rc_cur_chunk.as_ref().is_none_or(|(idx, _)| *idx != c)
+        {
+            let rc = self.row_container.as_ref().expect(FINISHED);
+            match rc.try_get_chunk_in_memory(c)? {
+                Some(chk) => self.rc_cur_chunk = Some((c, chk)),
+                None => return Ok(Some(c)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns a shallow handle to `row_container` for offloading spilled `get_chunk` onto
+    /// `BlockingPool` (`D01.10` SP8).
+    // glue: D01.10 SP8 shallow RowContainer clone for BlockingPool disk read
+    pub fn shallow_copy_row_container(&self) -> Option<RowContainer> {
+        self.row_container
+            .as_ref()
+            .map(RowContainer::shallow_copy_with_new_mutex)
+    }
+
+    /// Installs a chunk loaded asynchronously by the shell for `NextStep::LoadInnerChunk(c)`.
+    // glue: D01.10 SP8 install BlockingPool-loaded RowContainer chunk
+    pub fn set_loaded_chunk(&mut self, chk_idx: usize, chk: Arc<Chunk>) {
+        self.rc_cur_chunk = Some((chk_idx, chk));
+    }
+
     /// `t.groupRowsIter.Begin()`.
     // glue: t.groupRowsIter.Begin()
     fn begin_group_rows(&mut self) {
-        let chk = self.child_chunk.as_ref().expect(FINISHED);
-        GroupRows::new(self.rc_snapshot.as_deref(), chk, &mut self.group_rows_iter).begin();
+        self.group_rows_iter.cur = self.first_non_empty_from(0);
+    }
+
+    /// Advances `group_rows_iter` to the first non-empty chunk at or after `next_c`.
+    // glue: D01.10 SP8 chunk advance for disk-backed inner group
+    fn advance_to_next_chunk(&mut self, next_c: usize) {
+        self.group_rows_iter.cur = self.first_non_empty_from(next_c);
     }
 
     /// Whether the current row of the group is the end (`groupRowsIter.Current() ==
@@ -449,12 +649,22 @@ impl MergeJoinTable {
         self.group_rows_iter.at_end()
     }
 
-    /// The current row of the group (`groupRowsIter.Current()`).
+    /// The current row of the group (`groupRowsIter.Current()`) assuming `prepare_current_chunk`
+    /// already ran for `group_rows_iter.cur`.
     // glue: groupRowsIter.Current()
     fn current_group_row(&self) -> Row<'_> {
-        let mut it = self.group_rows_iter;
-        let chk = self.child_chunk.as_ref().expect(FINISHED);
-        GroupRows::new(self.rc_snapshot.as_deref(), chk, &mut it).current()
+        let Some((c, r)) = self.group_rows_iter.cur else {
+            return Row::default();
+        };
+        if c < self.group_rows_iter.rc_chunks {
+            return self
+                .rc_cur_chunk
+                .as_ref()
+                .expect("prepare_current_chunk loaded rc_cur_chunk")
+                .1
+                .get_row(r);
+        }
+        self.child_chunk.as_ref().expect(FINISHED).get_row(r)
     }
 
     /// The beginning of `fetchNextInnerGroup`, before the `fetchNext:` label. The shell then
@@ -465,16 +675,16 @@ impl MergeJoinTable {
         if let Some(sel) = self.child_chunk.as_mut().expect(FINISHED).take_sel() {
             self.spare_sel = Some(sel);
         }
-        self.rc_snapshot = None;
+        self.rc_cur_chunk = None;
         self.row_container.as_mut().expect(FINISHED).reset()?;
         self.phase = InnerGroupPhase::FetchNext;
         Ok(())
     }
 
-    /// The rest of `fetchNextInnerGroup`, from the `fetchNext:` label: returns `NeedChunk`
-    /// where Go calls `fetchNextChunk` (the shell reads the child into `child_chunk` and calls
-    /// this again), `Done` where Go returns.
-    // go: MergeJoinTable.fetchNextInnerGroup L2 (resumable at fetchNextChunk, which the shell runs; the goto and the second loop are phases)
+    /// The rest of `fetchNextInnerGroup`, from the `fetchNext:` label: returns `NeedHandOver`
+    /// when `child_chunk` must move into `row_container` (async `BlockingPool` spill),
+    /// `NeedChunk` where Go calls `fetchNextChunk`, and `Done` where Go returns.
+    // go: MergeJoinTable.fetchNextInnerGroup L2 (resumable at hand_over_child_chunk_async / fetchNextChunk, which the shell runs; the goto and the second loop are phases)
     pub fn fetch_next_inner_group(&mut self) -> Result<GroupStep, Error> {
         loop {
             match self.phase {
@@ -496,20 +706,20 @@ impl MergeJoinTable {
                 InnerGroupPhase::SameKeyLoop { is_empty } => {
                     // For inner table, all the rows have the same join keys should be put into one group.
                     if !self.executed && self.group_checker_exhausted() {
-                        if !is_empty {
-                            self.hand_over_child_chunk()?;
-                        }
                         self.phase = InnerGroupPhase::AfterFetch { is_empty };
+                        if !is_empty {
+                            return Ok(GroupStep::NeedHandOver);
+                        }
                         return Ok(GroupStep::NeedChunk);
                     }
-                    if let Some(step) = self.end_inner_group(is_empty) {
+                    if let Some(step) = self.end_inner_group(is_empty)? {
                         return Ok(step);
                     }
                 }
                 InnerGroupPhase::AfterFetch { is_empty } => {
                     if self.executed {
                         // break
-                        if let Some(step) = self.end_inner_group(is_empty) {
+                        if let Some(step) = self.end_inner_group(is_empty)? {
                             return Ok(step);
                         }
                         continue;
@@ -530,20 +740,22 @@ impl MergeJoinTable {
         }
     }
 
-    /// Group is not empty, hand over the management of childChunk to t.RowContainer.
-    ///
-    /// The chunk moves into the row container (Go keeps a pointer to it); its memory is
-    /// released from the table's tracker also when `Add` fails, as the chunk is gone then.
-    // go-part: MergeJoinTable.fetchNextInnerGroup L1 (the hand-over of the child chunk in the second loop)
-    fn hand_over_child_chunk(&mut self) -> Result<(), Error> {
+    /// Group is not empty: hand over `child_chunk` to `row_container` asynchronously via
+    /// `BlockingPool` (`add_async` + `spill_if_needed`), then allocate a fresh `child_chunk`.
+    // go-part: MergeJoinTable.fetchNextInnerGroup L2 (async BlockingPool offload for RowContainer add/spill [D01.10 SP8])
+    pub async fn hand_over_child_chunk_async(
+        &mut self,
+        pool: Option<&BlockingPool>,
+    ) -> Result<(), Error> {
         let chk = self.child_chunk.take().expect(FINISHED);
         let mem = chk.memory_usage();
         let rc = self.row_container.as_mut().expect(FINISHED);
-        let added = rc.add(chk);
+        let added = rc.add_async(chk, pool).await;
         let t = self.mem_tracker.as_ref().expect(FINISHED);
         // Releasing memory never runs an action.
         let _ = t.consume(-mem);
         added?;
+        rc.spill_if_needed(pool).await?;
         self.group_rows_selected = Vec::new();
 
         let new_chk = rc.alloc_chunk()?;
@@ -553,22 +765,37 @@ impl MergeJoinTable {
         consumed
     }
 
+    /// Drains any pending write-phase spill and transitions `row_container` to `ReadOnly`
+    /// once the inner group is complete (`D01.10` SP8, spec §3.4(2)).
+    // glue: D01.10 SP8 transition inner group RowContainer to ReadOnly
+    pub async fn mark_inner_group_read_only(
+        &mut self,
+        blocking_handle: Option<(BlockingPool, tokio::runtime::Handle)>,
+    ) -> Result<(), Error> {
+        if let Some(rc) = &mut self.row_container {
+            rc.spill_if_needed(blocking_handle.as_ref().map(|(p, _)| p))
+                .await?;
+            rc.mark_read_only(blocking_handle);
+        }
+        Ok(())
+    }
+
     /// After the second loop: `if isEmpty { goto fetchNext }`, else the group's iterator
     /// over the row container and the child chunk. `None` is the `goto`.
     // go-part: MergeJoinTable.fetchNextInnerGroup L1 (after the second loop)
-    fn end_inner_group(&mut self, is_empty: bool) -> Option<GroupStep> {
+    fn end_inner_group(&mut self, is_empty: bool) -> Result<Option<GroupStep>, Error> {
         if is_empty {
             self.phase = InnerGroupPhase::FetchNext;
-            return None;
+            return Ok(None);
         }
 
         // iterate all data in t.RowContainer and t.childChunk
         let rc = self.row_container.as_ref().expect(FINISHED);
         let rc_chunks = rc.num_chunks();
-        self.rc_snapshot = rc.snapshot_in_memory();
+        self.rc_cur_chunk = None;
         self.group_rows_iter = GroupRowsIter::new(rc_chunks, !self.group_rows_selected.is_empty());
         self.begin_group_rows();
-        Some(GroupStep::Done)
+        Ok(Some(GroupStep::Done))
     }
 
     /// `fetchNextOuterGroup` up to `fetchNextChunk`: `NeedChunk` when Go reads the child
@@ -697,6 +924,8 @@ enum BodyEnd {
     Continue,
     /// `return nil`.
     Return,
+    /// Shell must load spilled inner chunk `c` via `BlockingPool` and re-enter `Body`.
+    LoadInnerChunk(usize),
 }
 
 impl MergeJoinCore {
@@ -751,12 +980,17 @@ impl MergeJoinCore {
                     }
                     self.phase = NextPhase::Body;
                 }
-                NextPhase::Body => {
-                    self.phase = NextPhase::LoopTop;
-                    if self.next_body(req)? == BodyEnd::Return {
+                NextPhase::Body => match self.next_body(req)? {
+                    BodyEnd::Continue => self.phase = NextPhase::LoopTop,
+                    BodyEnd::Return => {
+                        self.phase = NextPhase::LoopTop;
                         return Ok(NextStep::Done);
                     }
-                }
+                    BodyEnd::LoadInnerChunk(c) => {
+                        self.phase = NextPhase::Body;
+                        return Ok(NextStep::LoadInnerChunk(c));
+                    }
+                },
             }
         }
     }
@@ -771,6 +1005,9 @@ impl MergeJoinCore {
             cmp_result = 1;
         }
         if !self.inner_table.group_rows_at_end() {
+            if let Some(c) = self.inner_table.try_prepare_current_chunk_in_memory()? {
+                return Ok(BodyEnd::LoadInnerChunk(c));
+            }
             let outer_row = self.outer_table.current_group_row();
             let inner_row = self.inner_table.current_group_row();
             cmp_result = self.compare(outer_row, inner_row)?;
@@ -790,7 +1027,7 @@ impl MergeJoinCore {
             ..
         } = self;
         let outer_chk = outer_table.child_chunk.as_ref().expect(FINISHED);
-        let mut outer_iter = GroupRows::new(None, outer_chk, &mut outer_table.group_rows_iter);
+        let mut outer_iter = GroupRows::new(outer_chk, &mut outer_table.group_rows_iter);
         // the Outer group falls behind
         if (cmp_result < 0 && !desc) || (cmp_result > 0 && desc) {
             let mut row = outer_iter.current();
@@ -802,12 +1039,6 @@ impl MergeJoinCore {
         }
 
         let filters_selected = &outer_table.filters_selected;
-        let inner_chk = inner_table.child_chunk.as_ref().expect(FINISHED);
-        let mut inner_iter = GroupRows::new(
-            inner_table.rc_snapshot.as_deref(),
-            inner_chk,
-            &mut inner_table.group_rows_iter,
-        );
         let mut row = outer_iter.current();
         while row != outer_iter.end() && !req.is_full() {
             if !filters_selected[row.idx()] {
@@ -815,14 +1046,36 @@ impl MergeJoinCore {
                 row = outer_iter.next();
                 continue;
             }
-            // compare each Outer item with each inner item
-            // the inner maybe not exhausted at one time
-            while inner_iter.current() != inner_iter.end() {
-                let (matched, is_null) = joiner.try_to_match_inners(row, &mut inner_iter, req)?;
+            // compare each Outer item with each inner item (chunk-by-chunk across RowContainer
+            // — in-memory or spilled — followed by trailing child_chunk).
+            while !inner_table.group_rows_at_end() {
+                if let Some(c) = inner_table.try_prepare_current_chunk_in_memory()? {
+                    return Ok(BodyEnd::LoadInnerChunk(c));
+                }
+                let (c, r) = inner_table.group_rows_iter.cur.unwrap();
+                let total_len = inner_table.total_group_rows();
+                let cur_chk: &Chunk = if c < inner_table.group_rows_iter.rc_chunks {
+                    &inner_table
+                        .rc_cur_chunk
+                        .as_ref()
+                        .expect("try_prepare_current_chunk_in_memory loaded rc_cur_chunk")
+                        .1
+                } else {
+                    inner_table.child_chunk.as_ref().expect(FINISHED)
+                };
+                let mut chunk_iter = SingleChunkGroupIter::new(cur_chk, r, total_len);
+                let (matched, is_null) = joiner.try_to_match_inners(row, &mut chunk_iter, req)?;
                 *has_match = *has_match || matched;
                 *has_null = *has_null || is_null;
+                if chunk_iter.reached_end {
+                    inner_table.group_rows_iter.reach_end();
+                } else if chunk_iter.pos < cur_chk.num_rows() {
+                    inner_table.group_rows_iter.cur = Some((c, chunk_iter.pos));
+                } else {
+                    inner_table.advance_to_next_chunk(c + 1);
+                }
                 if req.is_full() {
-                    if inner_iter.current() == inner_iter.end() {
+                    if inner_table.group_rows_at_end() {
                         break;
                     }
                     return Ok(BodyEnd::Return);
@@ -834,7 +1087,7 @@ impl MergeJoinCore {
             }
             *has_match = false;
             *has_null = false;
-            inner_iter.begin();
+            inner_table.begin_group_rows();
             row = outer_iter.next();
         }
         Ok(BodyEnd::Continue)
