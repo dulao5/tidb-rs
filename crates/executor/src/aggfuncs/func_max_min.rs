@@ -27,9 +27,12 @@ use tidb_types::vector::{VectorFloat32, ZeroVectorFloat32};
 
 use super::aggfuncs::{
     AggFunc, AggFuncUpdateContext, BaseAggFunc, MaxMinSlidingWindowAggFunc, PartialResult,
-    SlidingWindowAggFunc, box_bytes_in, partial_result_mut,
+    SlidingWindowAggFunc, box_bytes_in, deserialize_partial_result_common, partial_result_mut,
+    partial_result_ref,
 };
 use super::func_sum::round_to_ret_tp;
+use super::spill_deserialize_helper::DeserializeHelper;
+use super::spill_serialize_helper::SerializeHelper;
 
 /// `Pair` pairs items and their indices in [`MinMaxDeque`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,6 +330,37 @@ impl AggFunc for MaxMin4Int {
         }
         Ok(())
     }
+
+    // go: maxMin4Int.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4MaxMin<i64>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_max_min_int(pr);
+        chk.append_bytes(self.base.base.col(), res_buf);
+    }
+
+    // go: maxMin4Int.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl MaxMin4Int {
+    // go: maxMin4Int.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4MaxMin<i64>>(&mut pr);
+        if !helper.deserialize_partial_result4_max_min_int(result) {
+            return None;
+        }
+        Some(pr)
+    }
 }
 
 /// maxMin4Uint.
@@ -419,6 +453,37 @@ impl AggFunc for MaxMin4Uint {
             p2.is_null = false;
         }
         Ok(())
+    }
+
+    // go: maxMin4Uint.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4MaxMin<u64>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_max_min_uint(pr);
+        chk.append_bytes(self.base.base.col(), res_buf);
+    }
+
+    // go: maxMin4Uint.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl MaxMin4Uint {
+    // go: maxMin4Uint.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4MaxMin<u64>>(&mut pr);
+        if !helper.deserialize_partial_result4_max_min_uint(result) {
+            return None;
+        }
+        Some(pr)
     }
 }
 
@@ -513,6 +578,37 @@ impl AggFunc for MaxMin4Float32 {
         }
         Ok(())
     }
+
+    // go: maxMin4Float32.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4MaxMin<f32>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_max_min_float32(pr);
+        chk.append_bytes(self.base.base.col(), res_buf);
+    }
+
+    // go: maxMin4Float32.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl MaxMin4Float32 {
+    // go: maxMin4Float32.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4MaxMin<f32>>(&mut pr);
+        if !helper.deserialize_partial_result4_max_min_float32(result) {
+            return None;
+        }
+        Some(pr)
+    }
 }
 
 /// maxMin4Float64.
@@ -604,6 +700,37 @@ impl AggFunc for MaxMin4Float64 {
             p2.is_null = false;
         }
         Ok(())
+    }
+
+    // go: maxMin4Float64.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4MaxMin<f64>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_max_min_float64(pr);
+        chk.append_bytes(self.base.base.col(), res_buf);
+    }
+
+    // go: maxMin4Float64.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl MaxMin4Float64 {
+    // go: maxMin4Float64.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4MaxMin<f64>>(&mut pr);
+        if !helper.deserialize_partial_result4_max_min_float64(result) {
+            return None;
+        }
+        Some(pr)
     }
 }
 
@@ -697,6 +824,37 @@ impl AggFunc for MaxMin4Decimal {
             p2.is_null = false;
         }
         Ok(())
+    }
+
+    // go: maxMin4Decimal.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4MaxMin<MyDecimal>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_max_min_decimal(pr);
+        chk.append_bytes(self.base.base.col(), res_buf);
+    }
+
+    // go: maxMin4Decimal.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl MaxMin4Decimal {
+    // go: maxMin4Decimal.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4MaxMin<MyDecimal>>(&mut pr);
+        if !helper.deserialize_partial_result4_max_min_decimal(result) {
+            return None;
+        }
+        Some(pr)
     }
 }
 
@@ -794,6 +952,37 @@ impl AggFunc for MaxMin4String {
         }
         Ok(())
     }
+
+    // go: maxMin4String.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4MaxMin<Vec<u8>>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_max_min_string(pr);
+        chk.append_bytes(self.base.base.col(), res_buf);
+    }
+
+    // go: maxMin4String.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl MaxMin4String {
+    // go: maxMin4String.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4MaxMin<Vec<u8>>>(&mut pr);
+        if !helper.deserialize_partial_result4_max_min_string(result) {
+            return None;
+        }
+        Some(pr)
+    }
 }
 
 /// maxMin4Time.
@@ -886,6 +1075,37 @@ impl AggFunc for MaxMin4Time {
             p2.is_null = false;
         }
         Ok(())
+    }
+
+    // go: maxMin4Time.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4MaxMin<Time>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_max_min_time(pr);
+        chk.append_bytes(self.base.base.col(), res_buf);
+    }
+
+    // go: maxMin4Time.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl MaxMin4Time {
+    // go: maxMin4Time.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4MaxMin<Time>>(&mut pr);
+        if !helper.deserialize_partial_result4_max_min_time(result) {
+            return None;
+        }
+        Some(pr)
     }
 }
 
@@ -980,6 +1200,37 @@ impl AggFunc for MaxMin4Duration {
         }
         Ok(())
     }
+
+    // go: maxMin4Duration.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4MaxMin<Duration>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_max_min_duration(pr);
+        chk.append_bytes(self.base.base.col(), res_buf);
+    }
+
+    // go: maxMin4Duration.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl MaxMin4Duration {
+    // go: maxMin4Duration.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4MaxMin<Duration>>(&mut pr);
+        if !helper.deserialize_partial_result4_max_min_duration(result) {
+            return None;
+        }
+        Some(pr)
+    }
 }
 
 /// maxMin4JSON.
@@ -1072,6 +1323,37 @@ impl AggFunc for MaxMin4JSON {
             p2.is_null = false;
         }
         Ok(())
+    }
+
+    // go: maxMin4JSON.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4MaxMin<BinaryJSON<'static>>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_max_min_json(pr);
+        chk.append_bytes(self.base.base.col(), res_buf);
+    }
+
+    // go: maxMin4JSON.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl MaxMin4JSON {
+    // go: maxMin4JSON.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4MaxMin<BinaryJSON<'static>>>(&mut pr);
+        if !helper.deserialize_partial_result4_max_min_json(result) {
+            return None;
+        }
+        Some(pr)
     }
 }
 
@@ -1263,6 +1545,37 @@ impl AggFunc for MaxMin4Enum {
         }
         Ok(())
     }
+
+    // go: maxMin4Enum.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4MaxMin<Enum>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_max_min_enum(pr);
+        chk.append_bytes(self.base.base.col(), res_buf);
+    }
+
+    // go: maxMin4Enum.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl MaxMin4Enum {
+    // go: maxMin4Enum.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4MaxMin<Enum>>(&mut pr);
+        if !helper.deserialize_partial_result4_max_min_enum(result) {
+            return None;
+        }
+        Some(pr)
+    }
 }
 
 /// maxMin4Set.
@@ -1359,6 +1672,37 @@ impl AggFunc for MaxMin4Set {
             p2.is_null = false;
         }
         Ok(())
+    }
+
+    // go: maxMin4Set.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4MaxMin<Set>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_max_min_set(pr);
+        chk.append_bytes(self.base.base.col(), res_buf);
+    }
+
+    // go: maxMin4Set.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl MaxMin4Set {
+    // go: maxMin4Set.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4MaxMin<Set>>(&mut pr);
+        if !helper.deserialize_partial_result4_max_min_set(result) {
+            return None;
+        }
+        Some(pr)
     }
 }
 
@@ -2328,6 +2672,47 @@ impl AggFunc for MaxMin4TimeSliding {
     // glue: Go type assertion agg.(MaxMinSlidingWindowAggFunc) (spec §5.1)
     fn as_max_min_sliding_mut(&mut self) -> Option<&mut dyn MaxMinSlidingWindowAggFunc> {
         Some(self)
+    }
+
+    // go: maxMin4TimeSliding.SerializePartialResult L2 (projects val/is_null out of PartialResult4MaxMinSliding<Time>)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4MaxMinSliding<Time>>(partial_result);
+        let projected = PartialResult4MaxMin {
+            val: pr.val,
+            is_null: pr.is_null,
+        };
+        let res_buf = spill_helper.serialize_partial_result4_max_min_time(&projected);
+        chk.append_bytes(self.base.base.base.col(), res_buf);
+    }
+
+    // go: maxMin4TimeSliding.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl MaxMin4TimeSliding {
+    // go: maxMin4TimeSliding.deserializeForSpill L2 (memDelta dropped, A1; populates PartialResult4MaxMinSliding<Time>)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4MaxMinSliding<Time>>(&mut pr);
+        let mut projected = PartialResult4MaxMin {
+            val: result.val,
+            is_null: result.is_null,
+        };
+        if !helper.deserialize_partial_result4_max_min_time(&mut projected) {
+            return None;
+        }
+        result.val = projected.val;
+        result.is_null = projected.is_null;
+        Some(pr)
     }
 }
 

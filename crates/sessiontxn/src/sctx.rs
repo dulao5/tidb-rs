@@ -80,6 +80,14 @@ pub trait SessionCtx: Send {
     /// `GetStore().GetOracle()`.
     // glue: interface method kv.Storage.GetOracle (D07.1)
     fn get_oracle(&self) -> Arc<dyn Oracle>;
+    /// `domain.GetDomain(sctx).GetSnapshotInfoSchema(snapshotTS)`: the InfoSchema at a ts
+    /// (D06.5). Go's session always has a domain; a session without one is a defect of
+    /// whoever built it (an internal error, not a boundary).
+    // glue: domain.GetDomain(sctx).GetSnapshotInfoSchema (D06.5, a crate above this one, N0)
+    fn get_domain_snapshot_info_schema(
+        &self,
+        snapshot_ts: u64,
+    ) -> BoxFuture<'_, Result<InfoSchemaRef, Error>>;
     /// Optional externally supplied read-timestamp mode for shadow execution
     /// (`specs/tiproxy-shadow-reads/brief.md` §3.2).
     // glue: external read-ts hook for shadow reads (N11 §4.4)
@@ -97,6 +105,21 @@ pub trait SessionCtx: Send {
     /// snapshot (never sending `ts = 0` to TiKV).
     // glue: zero-ts KV plan divergence notification
     fn note_zero_ts_kv_plan(&mut self) {}
+}
+
+/// The calls of `staleread`'s ts calculation that reach above this crate (D05.4 stale read
+/// spec §4 SR1): the planner's AST evaluation and the session's expression context.
+/// Implemented by the session.
+pub trait StaleReadCtx: SessionCtx {
+    /// `plannerutil.EvalAstExprWithPlanCtx(sctx.GetPlanCtx(), expr)` (D09.2, rank 13).
+    // glue: planner/util EvalAstExprWithPlanCtx over the session's plan context
+    fn eval_ast_expr_with_plan_ctx(
+        &mut self,
+        expr: &tidb_parser::ast::Expr,
+    ) -> Result<tidb_types::datum::Datum, Error>;
+    /// `sctx.GetExprCtx()`.
+    // glue: interface method sessionctx.Context.GetExprCtx
+    fn get_expr_ctx(&self) -> tidb_sessionctx::exprctx::ExprContextRef;
 }
 
 /// A statement node as sessiontxn inspects it (Go `ast.StmtNode`, passed to the planner).

@@ -38,4 +38,6 @@ pub(crate) mod util;
 pub mod variable;
 pub mod varsutil;
 
+/// `oracle.GoTimeToTS` (client-go), shared with the stale-read ts calculation (D05.4).
+pub use session_hooks_state::go_time_to_ts;
 pub use variable::*;

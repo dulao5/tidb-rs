@@ -23,6 +23,7 @@ use crate::chunk::col_mut;
 use crate::chunk::msgErrSelNotNil;
 use crate::column::Column;
 use crate::encrypt;
+pub use crate::row_in_disk::ReaderWithCache;
 
 /// CopySelectedJoinRowsDirect directly copies the selected joined rows from the source Chunk
 /// to the destination Chunk.
@@ -313,49 +314,6 @@ pub fn new_column_swap_helper(used_column_index: &[usize]) -> ColumnSwapHelper {
             .push(output_index);
     }
     helper
-}
-
-/// Transparently serves unflushed tail bytes buffered in a writer cache after the underlying
-/// [`ReadAt`] reaches EOF.
-// glue: in-memory tail cache reader for SpillFile (Go row_in_disk.go ReaderWithCache; full row_in_disk markers in Part 3)
-pub struct ReaderWithCache<'a, R: ReadAt> {
-    r: R,
-    cache_off: u64,
-    cache: &'a [u8],
-}
-
-impl<'a, R: ReadAt> ReaderWithCache<'a, R> {
-    // glue: constructor
-    pub fn new(r: R, cache: &'a [u8], cache_off: i64) -> Self {
-        Self {
-            r,
-            cache_off: u64::try_from(cache_off).unwrap_or(0),
-            cache,
-        }
-    }
-}
-
-impl<R: ReadAt> ReadAt for ReaderWithCache<'_, R> {
-    // glue: Go ReaderWithCache.ReadAt
-    fn read_at(&self, p: &mut [u8], off: u64) -> io::Result<usize> {
-        let mut read_cnt = self.r.read_at(p, off)?;
-        if read_cnt == p.len() {
-            return Ok(read_cnt);
-        }
-        let rem = &mut p[read_cnt..];
-        let cur_off = off.saturating_add(read_cnt as u64);
-        if cur_off < self.cache_off {
-            return Ok(read_cnt);
-        }
-        let beg = usize::try_from(cur_off - self.cache_off).unwrap_or(usize::MAX);
-        if beg >= self.cache.len() {
-            return Ok(read_cnt);
-        }
-        let avail = (self.cache.len() - beg).min(rem.len());
-        rem[..avail].copy_from_slice(&self.cache[beg..beg + avail]);
-        read_cnt += avail;
-        Ok(read_cnt)
-    }
 }
 
 /// Go `io.SectionReader`: sequential `Read`/`Seek` and positional `ReadAt` view over `[base, limit)`.

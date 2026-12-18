@@ -3616,6 +3616,49 @@ fn session_get_dist_sql_ctx_caches_and_resets_on_retry() {
     assert_ne!(dctx3.task_id, old_task_id);
 }
 
+/// The session's stale-read context (D05.4 stale read SR1): `CalculateAsOfTsExpr` evaluates
+/// the `AS OF` expression with the planner over the session's expression context, in the
+/// session's time zone, at millisecond precision; NULL is 8135; `GetExprCtx` reads the
+/// statement time (`timestamp` variable here).
+#[test]
+fn session_stale_read_ctx_evaluates_as_of() {
+    use tidb_sessiontxn::sctx::StaleReadCtx as _;
+    use tidb_sessiontxn::staleread::calculate_as_of_ts_expr;
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.vars_mut().set_system_var("time_zone", "+00:00").unwrap();
+    let expr_of = |sql: &str| {
+        let ast::Stmt::Select(mut sel) = parse(sql) else {
+            unreachable!()
+        };
+        sel.fields.fields.remove(0).expr.unwrap()
+    };
+    let e = expr_of("SELECT date_add('2021-04-27 12:00:00', interval 123456 microsecond)");
+    let ts = calculate_as_of_ts_expr(&mut s.core.sctx, &e).unwrap();
+    // oracle.GoTimeToTS(2021-04-27 12:00:00.123 UTC)
+    assert_eq!(ts, 1_619_524_800_123u64 << 18);
+
+    s.vars_mut().set_system_var("time_zone", "+08:00").unwrap();
+    let ts = calculate_as_of_ts_expr(&mut s.core.sctx, &e).unwrap();
+    assert_eq!(ts, (1_619_524_800_123u64 - 8 * 3_600_000) << 18);
+
+    let err = calculate_as_of_ts_expr(&mut s.core.sctx, &expr_of("SELECT NULL")).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "[planner:8135]invalid as of timestamp: as of timestamp cannot be NULL"
+    );
+
+    s.vars_mut().stmt_ctx_mut().reset();
+    s.vars_mut()
+        .set_system_var("timestamp", "7654321.875")
+        .unwrap();
+    let now = tidb_expression::builtin_time_clock::get_stmt_timestamp_tz(
+        &*s.core.sctx.get_expr_ctx().get_eval_ctx(),
+    )
+    .unwrap();
+    assert_eq!((now.unix(), now.nanosecond()), (7_654_321, 875_000_000));
+}
+
 /// Go `TestSessionEvalContextCurrentTime`: the stale read TSO (evaluated once), else the
 /// `timestamp` variable, else the current time.
 #[test]
@@ -9732,5 +9775,96 @@ fn hypo_index_ddl_ends_open_txn_on_error() {
     assert!(
         ts_ac0_after > ts_ac0,
         "expected fresh snapshot under autocommit=0: {ts_ac0_after} > {ts_ac0}"
+    );
+}
+
+#[test]
+fn csd1_metrics_tables_and_tidb_servers_info_sql_e2e() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = MockStore::new(100);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema_and(1, None, Vec::new()));
+    s.load_common_global_variables_if_needed().unwrap();
+
+    let parse = |sql: &str| {
+        tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0)
+    };
+    let query_rows = |s: &mut Session, sql: &str| -> Vec<Vec<String>> {
+        let mut rs = rt
+            .block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .expect("query returns recordset");
+        let fields = rs.fields(s).unwrap();
+        let mut out = Vec::new();
+        let mut chk = rs.new_chunk().unwrap();
+        loop {
+            rt.block_on(rs.next(s, &mut chk)).unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for r in 0..chk.num_rows() {
+                let row = chk.get_row(r);
+                let mut vals = Vec::with_capacity(fields.len());
+                for (c, f) in fields.iter().enumerate() {
+                    if row.is_null(c) {
+                        vals.push("<NULL>".to_owned());
+                    } else {
+                        let d = row.get_datum(c, &f.column_type);
+                        vals.push(
+                            String::from_utf8_lossy(&d.to_string().unwrap_or_default())
+                                .into_owned(),
+                        );
+                    }
+                }
+                out.push(vals);
+            }
+        }
+        rt.block_on(rs.close(s)).unwrap();
+        out
+    };
+
+    let cnt = query_rows(
+        &mut s,
+        "SELECT COUNT(*) FROM INFORMATION_SCHEMA.METRICS_TABLES",
+    );
+    assert_eq!(
+        cnt,
+        vec![vec![
+            tidb_infoschema::metric_table_def::METRIC_TABLE_MAP
+                .len()
+                .to_string()
+        ]]
+    );
+    let wal = query_rows(
+        &mut s,
+        "SELECT TABLE_NAME, LABELS, QUANTILE FROM INFORMATION_SCHEMA.METRICS_TABLES WHERE TABLE_NAME = 'etcd_wal_fsync_duration'",
+    );
+    assert_eq!(
+        wal,
+        vec![vec![
+            "etcd_wal_fsync_duration".to_owned(),
+            "instance".to_owned(),
+            "0.99".to_owned(),
+        ]]
+    );
+
+    // Ensure no global InfoSyncer is registered so the `--schema-sync=false` fallback runs.
+    tidb_domain::infosync::clear_global_info_syncer();
+    let servers = query_rows(
+        &mut s,
+        "SELECT DDL_ID, LABELS FROM INFORMATION_SCHEMA.TIDB_SERVERS_INFO",
+    );
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0][0], "local");
+    assert!(
+        servers[0][1].contains("role=read-only"),
+        "expected role=read-only label in local fallback, got: {:?}",
+        servers[0]
     );
 }

@@ -291,6 +291,12 @@ impl<O: Oracle> Oracle for TrackedOracle<O> {
         self.inner
             .validate_read_ts(ctx, read_ts, is_stale_read, txn_scope)
     }
+
+    // The stale read ts of `AS OF` expressions (`GetStaleTimestamp`): without this forward
+    // the trait's default error makes `NOW()` in an `AS OF` fall back to the local clock.
+    fn get_stale_timestamp(&self, txn_scope: &str, prev_second: u64) -> Result<u64, Error> {
+        self.inner.get_stale_timestamp(txn_scope, prev_second)
+    }
 }
 
 /// Prunes transient statement-level `StartTsGuard`s while retaining at most one guard for an
@@ -1227,6 +1233,29 @@ mod tests {
             let ts = self.0;
             Box::pin(async move { Ok(ts) })
         }
+
+        fn get_stale_timestamp(&self, _txn_scope: &str, prev_second: u64) -> Result<u64, Error> {
+            Ok(self.0 - ((prev_second * 1000) << 18))
+        }
+    }
+
+    /// The session's oracle forwards `GetStaleTimestamp` (the stale TSO of `AS OF`
+    /// expressions) to the store's oracle instead of the trait's default error, which made
+    /// `NOW()` in an `AS OF` silently use the local clock.
+    #[test]
+    fn tracked_oracle_forwards_the_stale_timestamp() {
+        let ts = 1_700_000_000_000_u64 << 18;
+        let oracle = TrackedOracle {
+            inner: FixedOracle(ts),
+            tracker: Arc::new(Mutex::new(None)),
+            guards: Arc::new(Mutex::new(Vec::new())),
+            guards_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        assert_eq!(oracle.get_stale_timestamp("global", 0).unwrap(), ts);
+        assert_eq!(
+            oracle.get_stale_timestamp("global", 5).unwrap(),
+            ts - (5000 << 18)
+        );
     }
 
     #[test]

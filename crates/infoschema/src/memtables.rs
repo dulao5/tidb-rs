@@ -97,6 +97,10 @@ pub const TableClientErrorsSummaryGlobal: &str = "CLIENT_ERRORS_SUMMARY_GLOBAL";
 pub const TableClientErrorsSummaryByUser: &str = "CLIENT_ERRORS_SUMMARY_BY_USER";
 /// TableClientErrorsSummaryByHost is the string constant of client errors summary by host table.
 pub const TableClientErrorsSummaryByHost: &str = "CLIENT_ERRORS_SUMMARY_BY_HOST";
+/// TableTiDBServersInfo is the string constant of TiDB server information table.
+pub const TableTiDBServersInfo: &str = "TIDB_SERVERS_INFO";
+/// TableMetricTables is a table that contains all metrics table definition.
+pub const TableMetricTables: &str = "METRICS_TABLES";
 /// TableRunawayWatches is the query list of runaway watch.
 pub const TableRunawayWatches: &str = "RUNAWAY_WATCHES";
 
@@ -173,6 +177,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     ),
     (TableProcesslist, InformationSchemaDBID + 33),
     (TableTiDBIndexes, InformationSchemaDBID + 34),
+    (TableTiDBServersInfo, InformationSchemaDBID + 41),
     (TableClusterInfo, InformationSchemaDBID + 42),
     (TableClusterConfig, InformationSchemaDBID + 43),
     (TableClusterLoad, InformationSchemaDBID + 44),
@@ -183,6 +188,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TableClusterLog, InformationSchemaDBID + 48),
     (TableClusterHardware, InformationSchemaDBID + 49),
     (TableClusterSystemInfo, InformationSchemaDBID + 50),
+    (TableMetricTables, InformationSchemaDBID + 54),
     (TableDDLJobs, InformationSchemaDBID + 57),
     (TableSequences, InformationSchemaDBID + 58),
     (TableStatementsSummary, InformationSchemaDBID + 59),
@@ -2012,6 +2018,33 @@ fn table_runaway_watches_cols() -> Vec<columnInfo> {
     ]
 }
 
+/// `tableTiDBServersInfoCols` (`pkg/infoschema/tables.go:1104-1113`, 8 columns).
+// glue: Go package-level var tableTiDBServersInfoCols (pkg/infoschema/tables.go)
+fn table_tidb_servers_info_cols() -> Vec<columnInfo> {
+    vec![
+        col("DDL_ID", mysql::TypeVarchar, 64),
+        col("IP", mysql::TypeVarchar, 64),
+        col("PORT", mysql::TypeLonglong, 21),
+        col("STATUS_PORT", mysql::TypeLonglong, 21),
+        col("LEASE", mysql::TypeVarchar, 64),
+        col("VERSION", mysql::TypeVarchar, 64),
+        col("GIT_HASH", mysql::TypeVarchar, 64),
+        col("LABELS", mysql::TypeVarchar, 128),
+    ]
+}
+
+/// `tableMetricTablesCols` (`pkg/infoschema/tables.go:1249-1255`, 5 columns).
+// glue: Go package-level var tableMetricTablesCols (pkg/infoschema/tables.go)
+fn table_metric_tables_cols() -> Vec<columnInfo> {
+    vec![
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        col("PROMQL", mysql::TypeVarchar, 64),
+        col("LABELS", mysql::TypeVarchar, 64),
+        col("QUANTILE", mysql::TypeDouble, 22),
+        col("COMMENT", mysql::TypeVarchar, 256),
+    ]
+}
+
 /// Go `tableNameToColumns` after the package's `init` functions: the defined tables in Go's
 /// source order (Go iterates the map in random order; any fixed order is one Go may give,
 /// M-MAPORDER), then the cluster tables `cluster.go`'s `init` adds for them.
@@ -2041,12 +2074,14 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             ),
             (TableProcesslist, table_processlist_cols()),
             (TableTiDBIndexes, table_tidb_indexes_cols()),
+            (TableTiDBServersInfo, table_tidb_servers_info_cols()),
             (TableClusterInfo, table_cluster_info_cols()),
             (TableClusterConfig, table_cluster_config_cols()),
             (TableClusterLog, table_cluster_log_cols()),
             (TableClusterLoad, table_cluster_load_cols()),
             (TableClusterHardware, table_cluster_hardware_cols()),
             (TableClusterSystemInfo, table_cluster_system_info_cols()),
+            (TableMetricTables, table_metric_tables_cols()),
             (TableDDLJobs, table_ddl_jobs_cols()),
             (TableSequences, table_sequences_cols()),
             (TableStatementsSummary, table_statements_summary_cols()),
@@ -2955,5 +2990,85 @@ mod tests {
         let tbl = create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
         assert!(tbl.type_().is_virtual_table());
         assert!(!is_unported_information_schema_table("runaway_watches"));
+    }
+
+    #[test]
+    fn csd1_servers_info_and_metric_tables_meta_match_go() {
+        let srv_cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == TableTiDBServersInfo)
+            .unwrap()
+            .1;
+        let mut srv_meta = build_table_meta(TableTiDBServersInfo, srv_cols);
+        srv_meta.id = table_id(TableTiDBServersInfo).unwrap();
+        assert_eq!(srv_meta.id, InformationSchemaDBID + 41);
+        let srv_names: Vec<&str> = srv_meta
+            .columns
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|c| c.name.o.as_str())
+            .collect();
+        assert_eq!(
+            srv_names,
+            [
+                "DDL_ID",
+                "IP",
+                "PORT",
+                "STATUS_PORT",
+                "LEASE",
+                "VERSION",
+                "GIT_HASH",
+                "LABELS",
+            ]
+        );
+        assert_eq!(
+            srv_meta.columns.as_ref().unwrap()[2].field_type.get_type(),
+            mysql::TypeLonglong
+        );
+        assert_eq!(
+            srv_meta.columns.as_ref().unwrap()[7].field_type.get_flen(),
+            128
+        );
+        let srv_tbl =
+            create_info_schema_table(Allocators::default(), None, Arc::new(srv_meta)).unwrap();
+        assert!(srv_tbl.type_().is_virtual_table());
+        assert!(!is_unported_information_schema_table("tidb_servers_info"));
+
+        let metric_cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == TableMetricTables)
+            .unwrap()
+            .1;
+        let mut metric_meta = build_table_meta(TableMetricTables, metric_cols);
+        metric_meta.id = table_id(TableMetricTables).unwrap();
+        assert_eq!(metric_meta.id, InformationSchemaDBID + 54);
+        let metric_names: Vec<&str> = metric_meta
+            .columns
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|c| c.name.o.as_str())
+            .collect();
+        assert_eq!(
+            metric_names,
+            ["TABLE_NAME", "PROMQL", "LABELS", "QUANTILE", "COMMENT"]
+        );
+        assert_eq!(
+            metric_meta.columns.as_ref().unwrap()[3]
+                .field_type
+                .get_type(),
+            mysql::TypeDouble
+        );
+        assert_eq!(
+            metric_meta.columns.as_ref().unwrap()[4]
+                .field_type
+                .get_flen(),
+            256
+        );
+        let metric_tbl =
+            create_info_schema_table(Allocators::default(), None, Arc::new(metric_meta)).unwrap();
+        assert!(metric_tbl.type_().is_virtual_table());
+        assert!(!is_unported_information_schema_table("metrics_tables"));
     }
 }

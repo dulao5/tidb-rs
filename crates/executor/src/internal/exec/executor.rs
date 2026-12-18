@@ -511,6 +511,11 @@ impl ExecutorStats {
         self.runtime_stats.as_ref()
     }
 
+    // glue: field accessor for MemTableReaderExec.Close registering retriever runtime stats
+    pub fn stmt_ctx(&self) -> Option<&Arc<StatementContext>> {
+        self.stmt_ctx.as_ref()
+    }
+
     /// RegisterSQLAndPlanInExecForTopSQL registers the current SQL and Plan on top sql
     // go: executorStats.RegisterSQLAndPlanInExecForTopSQL L1
     pub fn register_sql_and_plan_in_exec_for_top_sql(&self) {

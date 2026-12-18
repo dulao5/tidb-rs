@@ -30,6 +30,8 @@ struct MockStore {
     resolved: AtomicUsize,
     sends: AtomicUsize,
     replica_reads: Mutex<Vec<tikv_client::ReplicaRead>>,
+    /// The stale-read setting of each request (`CopStaleRead`).
+    stale_reads: Mutex<Vec<tikv_client::CopStaleRead>>,
     region_miss_backoffs: Arc<AtomicUsize>,
     send_delay: Option<Duration>,
     in_flight: AtomicUsize,
@@ -64,6 +66,7 @@ impl MockStore {
             resolved: AtomicUsize::new(0),
             sends: AtomicUsize::new(0),
             replica_reads: Mutex::new(Vec::new()),
+            stale_reads: Mutex::new(Vec::new()),
             region_miss_backoffs: Arc::new(AtomicUsize::new(0)),
             send_delay: None,
             in_flight: AtomicUsize::new(0),
@@ -227,6 +230,7 @@ impl ClientHelper for Helper {
         region: RegionVerID,
         _timeout: Duration,
         replica_read: tikv_client::ReplicaRead,
+        stale_read: tikv_client::CopStaleRead,
     ) -> Result<(coprocessor::Response, Option<RPCContext>, String), Error> {
         let cur = self.0.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.0.max_in_flight.fetch_max(cur, Ordering::SeqCst);
@@ -242,6 +246,7 @@ impl ClientHelper for Helper {
         }
         let send_idx = self.0.sends.fetch_add(1, Ordering::SeqCst) + 1;
         self.0.replica_reads.lock().unwrap().push(replica_read);
+        self.0.stale_reads.lock().unwrap().push(stale_read);
         if self.0.backoff_on_first_send.swap(false, Ordering::SeqCst) {
             bo.backoff_with_max_sleep_txn_lock_fast(3, Error::plain("retry"))
                 .await?;
@@ -529,6 +534,75 @@ async fn lock_is_resolved_then_retried_with_the_fallback_flag() {
     assert_eq!(got, vec!["1:a-c"]);
     assert_eq!(mock.resolved.load(Ordering::SeqCst), 1);
     assert_eq!(mock.sends.load(Ordering::SeqCst), 2);
+}
+
+/// A stale read's coprocessor request (`req.IsStaleness`) is sent as client-go's stale read
+/// (`EnableStaleWithMixedReplicaRead`), and after a lock the task's retry is a leader read
+/// (`DisableStaleReadMeetLock`, coprocessor.go:1375-1379, :1576), not an error.
+#[tokio::test]
+async fn stale_read_is_sent_stale_then_falls_back_after_a_lock() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let c = calls.clone();
+    let mock = Arc::new(MockStore::new(&[], move |m, req, region| {
+        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+            return coprocessor::Response {
+                locked: Some(kvrpcpb::LockInfo {
+                    lock_version: 90,
+                    key: b"b".to_vec(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+        }
+        echo(m, req, region)
+    }));
+    let mut req = request(&[b"a", b"c"]);
+    req.is_staleness = true;
+    let got = run(mock.clone(), req).await.unwrap();
+    assert_eq!(got, vec!["1:a-c"]);
+    assert_eq!(mock.resolved.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.sends.load(Ordering::SeqCst), 2);
+    use tikv_client::CopStaleRead::*;
+    assert_eq!(
+        *mock.stale_reads.lock().unwrap(),
+        vec![StaleWithMixed, MeetLockFallback]
+    );
+}
+
+/// Go sets `DisableStaleReadMeetLock` on any task that met a lock, not only a stale one
+/// (coprocessor.go:1375, :1576): a follower read retries the locked task as a leader read.
+/// A request that is not stale and met no lock is sent as before.
+#[tokio::test]
+async fn a_task_that_met_a_lock_retries_as_a_leader_read() {
+    use tidb_kv::option::ReplicaReadFollower;
+    use tikv_client::CopStaleRead::*;
+    let calls = Arc::new(AtomicU32::new(0));
+    let c = calls.clone();
+    let mock = Arc::new(MockStore::new(&[], move |m, req, region| {
+        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+            return coprocessor::Response {
+                locked: Some(kvrpcpb::LockInfo {
+                    lock_version: 90,
+                    key: b"b".to_vec(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+        }
+        echo(m, req, region)
+    }));
+    let mut req = request(&[b"a", b"c"]);
+    req.replica_read = ReplicaReadFollower;
+    let got = run(mock.clone(), req).await.unwrap();
+    assert_eq!(got, vec!["1:a-c"]);
+    assert_eq!(
+        *mock.stale_reads.lock().unwrap(),
+        vec![Off, MeetLockFallback]
+    );
+
+    let mock = Arc::new(MockStore::new(&[], echo));
+    run(mock.clone(), request(&[b"a", b"c"])).await.unwrap();
+    assert_eq!(*mock.stale_reads.lock().unwrap(), vec![Off]);
 }
 
 #[tokio::test]
