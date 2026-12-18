@@ -59,8 +59,8 @@ tracker `func_blocks.tsv` 中 D05.4 共 157 个函数；第 1 部分已移植的
 | `pkg/expression/builtin_time.go:6756-6866`（`TIDB_BOUNDED_STALENESS`、`GetStmtMinSafeTime`、`CalAppropriateTime`）；`sessionexpr/sessionctx.go:324`（`now()` 用 stale TSO） | D08.7 / D08.1 | 已移植（`crates/expression/src/builtin_time_clock.rs:120-1507`） | — |
 | `pkg/domain/domain.go:710` `GetSnapshotInfoSchema`；`domain_sysvars.go:149` `getExternalTimestamp` | D06.5 | 已移植 | — |
 | `pkg/util/gcutil/gcutil.go:53` `ValidateSnapshot`、`:73` `GetGCSafePoint`（只用于 `SET tidb_snapshot`） | D00.3 | 未移植 | SR6 |
-| `pkg/store/copr/coprocessor.go:203`、`:1375-1379`（`EnableStaleWithMixedReplicaRead` / `DisableStaleReadMeetLock`）、`:1576`、`:1724`（`meetLockFallback`） | D07.2 | `meet_lock_fallback` 已移植；`is_staleness` 时报普通错误 "coprocessor stale read is not supported yet"（`crates/store/src/copr/coprocessor.rs:1997-2003`） | SR2 |
-| `pkg/store/driver/txn/snapshot.go:114`、`txn_driver.go:266`（`IsStalenessReadOnly` → `KVSnapshot.SetIsStalenessReadOnly`） | D07.1 | 选项被记下但**没有使用**（`crates/store/src/driver/tikv.rs:660`、`:1248`）：点查 / 扫描在 stale 下静默按普通读发出 | SR2 |
+| `pkg/store/copr/coprocessor.go:203`、`:1375-1379`（`EnableStaleWithMixedReplicaRead` / `DisableStaleReadMeetLock`）、`:1576`、`:1724`（`meetLockFallback`） | D07.2 | SR2 之前：`meet_lock_fallback` 已移植但不影响请求；`is_staleness` 时报普通错误 "coprocessor stale read is not supported yet"。SR2：`handleTaskOnce` 照 Go 选 `CopStaleRead`（§3.3） | SR2 |
+| `pkg/store/driver/txn/snapshot.go:114`、`txn_driver.go:266`（`IsStalenessReadOnly` → `KVSnapshot.SetIsStalenessReadOnly`） | D07.1 | SR2 之前：选项被记下但**没有使用**，点查在 stale 下静默按普通读发出。SR2：交给 client-rust 快照（§3.3） | SR2 |
 | `pkg/table/temptable` `AttachLocalTemporaryTableInfoSchema`、`SessionSnapshotInterceptor` | D06.4 | 未移植 | SR1（见 §2.6） |
 | `pkg/executor/infoschema_reader.go:127`（事务中的内存表用 `GetSnapshotInfoSchema(TxnCtx.StartTS)`） | D12.13 | 随 D12.13 `RL5` | 不在本部分 |
 | `pkg/session/nontransactional.go:81-91`（非事务 DML 暂时清零 `ReadStaleness`） | D05.3 | 写路径 | `X` |
@@ -164,23 +164,30 @@ tracker `data/stubs.tsv` 中 block 为 D05.4 的 17 行：
 
 Go 的处理器在预处理器遍历 AST 的过程中同步调用 PD / TiKV（`ValidateSnapshotReadTS`、`GetExternalTimestamp`、`GetSnapshotInfoSchema`）。Rust 的 `Compiler::compile` 与 `preprocess` 是同步的，这些 I/O 是 async（`validate_snapshot_read_ts`、`get_snapshot_info_schema` 都是 `async fn`），而执行器 / 规划器中禁止阻塞等待（宪章第二条 5 的 lint）。沿用现有做法（compile 之前由会话以 async 取好 InfoSchema 再交给预处理器，`compiler.rs:47`、`M-CTX`）：
 
-1. **预取**（会话的 `ExecuteStmt`，async，在 `validateStatementReadOnlyInStaleness` 之后、`compile` 之前）：取好处理器会用到的值——`TableName.as_of` 的 `CalculateAsOfTsExpr` + 校验结果（成功值或错误）、`tx_read_ts` / `tidb_read_staleness` / 外部 ts 的 ts（或错误）、`EXECUTE` 的 `SnapshotTSEvaluator` 结果、`BEGIN ... AS OF` 的 ts，以及这些 ts 上的 InfoSchema。结果存在 `StaleReadInputs`。在事务中（`InTxn`）不预取 `AS OF`（Go 在那里直接报 8135）。求值 `AS OF` 有用户可见的副作用（warning；表达式可以是任意表达式，包括 `@a := …`、`sleep()`），所以预取必须满足下面三条：
-   - **按遍历顺序、遇停即停**：只对预处理器会调用 `OnSelectTable` 的表名（`stmtTp == TypeSelect`，跳过 CTE 名、建表 / 删表与 repair 中的表名，与 `handleTableName` 的条件相同），按预处理器的遍历顺序逐个求值；遇到第一个错误，或第一个与前面 ts 不同的 ts（Go 在这里报 "can not set different time in the as of"），就停止，不再求值后面的表。**不得**一次求值全部表名。
-   - **warning 随条目保存**：每个条目在自己的语句上下文副本中求值，收集它产生的 warning（例如 `ConvertTo` `TIMESTAMP(3)` 的截断 warning），先不写进语句；处理器**消费**这个条目时才按顺序追加到语句的 warning 中。Go 没有走到的条目，其 warning 永不出现。这样 warning 的内容与顺序都与 Go 相同。
-   - **键与缺失**：`AS OF` 条目以表名节点在预处理器遍历顺序中的序号（第几个调用 `OnSelectTable` 的表名）为键，并记下该节点的 `AsOf` 表达式的位置（AST `Span`）供校验；会话级条目（`tx_read_ts`、`tidb_read_staleness`、外部 ts、`EXECUTE` 求值器、`BEGIN ... AS OF`）各有固定的键；InfoSchema 以 ts 为键。处理器需要的条目不存在（或键对应的节点与记录的 `Span` 不符）时，返回**内部错误**（不是 `blocked`，不回退），**绝不**静默改成普通读。
+1. **预取**（`prefetch_stale_read_inputs(ctx, sctx, calls)`，SR2b；async，由会话在每次 `Preprocess` 之前调用，接线在 SR3）：照 `staleReadProcessor` 的判断走一遍**这次** `Preprocess` 将发生的处理器调用（`calls`：按遍历顺序的 `OnSelectTable` 表名节点，或一次 `OnExecutePreparedStmt` 及其求值器），在 Go 求值的那次调用上、而且只在那里，求出处理器要取的值，存进 `StaleReadInputs`。求值有用户可见的副作用（warning；`AS OF` 可以是任意表达式，包括 `@a := …`、`sleep()`；PD 校验；语句缓存中的当前时间、stale TSO、外部 ts），所以预取必须满足：
+   - **在 Go 求值的位置求值**：
+     - `AS OF`：事务外的每个表名都求值（与 `OnSelectTable` 相同：已经求过值的处理器仍会求后面表名的 `AS OF` 再比较）；事务中一个都不求（Go 在那里直接报 8135）。
+     - `tx_read_ts`、`tidb_read_staleness`、外部 ts：只在事务外**第一个**表名（或 `EXECUTE`）上、按 `evaluateFromStmtTSOrSysVariable` 的顺序，只在前面的来源都没有时才求。具体地：第一个表名有 `AS OF`（或 `EXECUTE` 的求值器给出 ts）时，`tidb_read_staleness` 与外部 ts 都不求；设了 `tx_read_ts` 时 `tidb_read_staleness` 不求。`tidb_read_staleness` 的求值读语句的当前时间（第一次读取后在语句中缓存），所以它求不求、在哪个 `AS OF` 之前求，会改变后面求值看到的值，**不能**提前或多求（SR1 评审第 3 条：此前"提前取不改变值"的说法是错的）。预取只看 `tx_read_ts`（`peak`），由处理器照 Go `UseTxnReadTS`。
+     - `EXECUTE` 的 `SnapshotTSEvaluator`：只在事务外求（事务中 Go 不调用求值器，直接报 8135）。
+     - InfoSchema：只在处理器选定的 ts 上加载。
+   - **按遍历顺序、遇停即停**：预取按遍历顺序进行，在处理器会返回错误的地方停止（求值错误；与前面不同的 `AS OF` ts，即 "can not set different time in the as of"；`AS OF` 与 `tx_read_ts` 同时存在；InfoSchema 加载失败）。Go 的预处理器在 `p.err` 处停止遍历，后面的表不会被求值。
+   - **warning 随条目保存**：求值在语句自己的上下文上按 Go 的顺序进行，求值产生的 warning（例如 `ConvertTo` `TIMESTAMP(3)` 的截断 warning）立即从语句中截下，随条目保存；处理器**取用**这个条目时才追加回语句。`EXECUTE` 求值器重新求 `AS OF` 产生的 warning 同样处理（SR1 评审第 2 条：`set_prepared_ts` 带 warning）。处理器没有走到的条目，其 warning 永不出现。
+   - **条目与位置**：每个条目记下求值它的位置（`ProcessorSite`）：`OnSelectTable` 的序号**与表名节点的地址**，或 `OnExecutePreparedStmt`。处理器只在同一位置取用并移走条目；InfoSchema 以 ts 为键。处理器需要的条目不存在、已被取走、或位置不符（例如预取作用在 AST 的副本上，而不是预处理器遍历的那棵树）时，返回**内部错误**（不是 `blocked`，不回退），**绝不**静默改成普通读。
+   - **每次 `Preprocess` 一份**（SR1 评审第 4 条）：Go 每次 `Preprocess` 都新建处理器（`preprocess.go:135`），而 `Preprocess` 不止在编译语句时调用（`compiler.go:70`）：还有事务重试（`adapter.go:444`）、`PREPARE`（`plan_cache_utils.go:115`）、`rebuildFromPrepareCache` 的重新解析（`session.go:2600`），以及 `EXECUTE` 时 schema 变化后对预处理 AST 的再次预处理（`planCachePreprocess` 第 4 步，`plan_cache.go:160`）。SR3 的接线在**每一个**这样的调用之前预取一次，交给这次的处理器，`calls` 取自**这次将被遍历的同一棵 AST**（预处理 AST 在 `PlanCacheStmt` 中原地再预处理，不复制）。一次预取的条目被这次处理器取走，不能给下一次用。
 2. **处理器照 L1 移植**：`staleReadProcessor` 的分支、顺序、错误不变，只是"求值 / 校验 / 取 InfoSchema"三处调用改成从 `StaleReadInputs` 取出（L2，理由：async I/O 不能在同步遍历中进行）。错误在 Go 报告它的同一位置报告，所以**错误顺序与 Go 相同**。
 3. **换 provider**：预处理器只持有 `SessionVars`，不持有事务管理器。`updateStateFromStaleReadProcessor` 照 Go 在同一位置改 `TxnCtx`（`IsStaleness`、`TxnScope`、`InfoSchema`、`StaleReadTs`，即 `enterNewStaleTxnWithReplaceProvider` 的全部效果，使随后的 MDL 跳过判断与 Go 一致），并在返回值中要求"换 provider"；compile 的 `preprocess` 胶水在预处理返回后（**无论成功与否**，与 Go 中 provider 已被换掉一致）把 provider 装进事务管理器并调 `OnStmtStart`。这一支在 Go 中没有 I/O，事务管理器提供同步入口。
-4. **剩下的差异**：Go 在遍历中先于某个 `AS OF` 在**无关的节点**上出错（例如前面的子句报错）时，不会求值这个 `AS OF`；Rust 已经在预取中求值了它。结果与报告的错误相同，只有副作用不同：表达式的副作用（`@a := …` 的赋值、`sleep()` 的耗时）以及多出的 PD 校验 / InfoSchema 加载。该条目的 warning 不会出现（没有被消费）。`GetStmtTimestamp` / stale TSO 在语句缓存中只取一次，提前取不改变值。写入 §6 第 1 条，并有测试。
+4. **剩下的差异**：Go 在遍历中先于某个 `AS OF` 在**无关的节点**上出错（例如前面的子句报错）时，不会求值这个 `AS OF`；Rust 已经在预取中求值了它（预取只模拟处理器自己的判断，不模拟预处理器在其他节点上的错误）。结果与报告的错误相同，只有副作用不同：表达式的副作用（`@a := …` 的赋值、`sleep()` 的耗时）、多出的 PD 校验 / InfoSchema 加载，以及语句缓存中的当前时间 / stale TSO 已被读取。该条目的 warning 不会出现（没有被取用）。写入 §6 第 1 条，并有测试。
+5. **测试**（SR2b，`crates/sessiontxn/tests/staleread.rs`；模拟会话记录每次求值的顺序：`as of <字面量>` 与读语句当前时间的 `now`）：`prefetch_as_of_in_walk_order_stops_where_go_stops`、`prefetch_read_staleness_where_go_evaluates_it`、`prefetch_execute_evaluator_and_its_warnings`、`prefetch_over_a_copy_of_the_ast_is_an_internal_error`、`prefetch_per_preprocess_run_over_the_same_ast`。govec `processor` 的回放改用 `prefetch_stale_read_inputs`：Go 的 govec 操作在错误之后仍继续调用处理器，而 Go 的预处理器不会，所以回放比较到第一个错误为止（错误在最后一个事件之前时不比较最终求值器）；480 条中 81 条受此影响。govec 固定了当前时间，查不出"提前求值改变当前时间"这一类问题，所以由上面的顺序测试覆盖。
 
 ## 3. 与 TiKV 的交互
 
 ### 3.1 Go 的请求
 
-- 点查 / 批量点查 / 扫描：`KVSnapshot.SetIsStalenessReadOnly(true)`，client-go 发 `Context.stale_read = true`、replica read 类型 Mixed；`replicaSelector`（client-go `internal/locate/replica_selector.go:35-206`）对 stale read：第一次选本地（按标签匹配）副本，`DataIsNotReady`（`:507`、`region_request.go:2056-2066`）后改为不带 stale 标志读 leader，leader 忙时再试 follower；有 `tidb_tikvclient_stale_read_*` 指标，`request_seconds` 的 `stale_read` 标签取自请求。
-- coprocessor：`req.IsStaleness` 时 `EnableStaleWithMixedReplicaRead()`（client-go `tikvrpc.go:335-339`），遇锁回退 `DisableStaleReadMeetLock()`（`:342-345`，TiDB `coprocessor.go:1375-1379`、`:1576`、`:1724`）；stale 请求不把 start ts 放进 `resolvedLocks`（`:203`）。
+- 点查 / 批量点查：`KVSnapshot.SetIsStalenessReadOnly(true)`，client-go 发 `Context.stale_read = true`、replica read 类型 Mixed（`txnsnapshot/snapshot.go:627`、`:821` 的 `EnableStaleWithMixedReplicaRead`），遇锁后这次读改读 leader（`:680-682`、`:895-896`）。**扫描不发 stale read**：client-go 的 `Scanner` 不看 `isStaleness`（`txnsnapshot/scan.go`），扫描按快照的 replica read 设置发普通读，结果相同（同一个 ts）；`replicaSelector`（client-go `internal/locate/replica_selector.go:35-206`）对 stale read：第一次选本地（按标签匹配）副本，`DataIsNotReady`（`:507`、`region_request.go:2056-2066`）后改为不带 stale 标志读 leader，leader 忙时再试 follower；有 `tidb_tikvclient_stale_read_*` 指标，`request_seconds` 的 `stale_read` 标签取自请求。
+- coprocessor：`req.IsStaleness` 时 `EnableStaleWithMixedReplicaRead()`（client-go `tikvrpc.go:335-339`），遇锁回退 `DisableStaleReadMeetLock()`（`:342-345`，TiDB `coprocessor.go:1375-1379`、`:1576`、`:1724`）。注意 `task.meetLockFallback` 对**任何**遇过锁的 task 都会设置（`:1576`、`:1724` 不看 `IsStaleness`），所以非 stale 的 follower 读遇锁后同样改读 leader（`ReplicaReadType = Leader`）。stale 请求不把 start ts 放进 `resolvedLocks`（`:203`；client-rust 的锁提示本来就从空开始，D07.1 lock-resolver.md，两种请求相同）。
 - PD：`ValidateReadTS`（低精度 TSO / PD 校验）、`GetStaleTimestamp`、`GetMinSafeTS`、external ts。
 
-### 3.2 client-rust 现状（固定 rev `5a09ccc`，tidb-rs `Cargo.toml:225`）
+### 3.2 client-rust 现状（SR0 之前固定 rev `5a09ccc`；SR2 升级到 `2ee184df`，即合并了 client-rust#138 与 #141 的 master）
 
 | 能力 | 有吗 |
 |---|---|
@@ -189,15 +196,22 @@ Go 的处理器在预处理器遍历 AST 的过程中同步调用 PD / TiKV（`V
 | store min safe ts（`SafeTsCache`，PD `min-resolved-ts` HTTP） | 有（client-rust#136；tidb-rs `get_min_safe_ts` 已接） |
 | external ts | 有（client-rust#124） |
 | 指标 `stale_read` 标签取自请求 | 有（client-rust#133） |
-| **发出 stale read 请求**（`Context.stale_read = true`、Mixed 副本选择、`DataIsNotReady` 回退 leader、遇锁回退） | **没有**：`CopSender` 每次尝试固定 `stale_read = false`（`transaction/copr_sender.rs:16`、`:46` "no stale read"、`:388`）；`ReplicaSelector` 没有 stale 模式；KV 读路径（`Transaction` 的 get / batch_get / scan）没有 stale 选项 |
+| **发出 stale read 请求**（`Context.stale_read = true`、Mixed 副本选择、`DataIsNotReady` 回退 leader、遇锁回退） | `5a09ccc` **没有**（`CopSender` 固定 `stale_read = false`，`ReplicaSelector` 没有 stale 模式，KV 读没有 stale 选项）；`efeeb8c0` 有（client-rust#138，§3.3） |
 
-### 3.3 需要的只增 API（SR0，在 client-rust fork 中，按 fork 规则只增、opt-in，默认行为不变）
+### 3.3 只增 API（SR0，client-rust#138，已合并；按 fork 规则只增、opt-in，默认行为不变）
 
-1. **KV 读的 stale 选项**：`TransactionOptions`（或快照）增加 `stale_read(bool)`；打开时 get / batch_get / scan 按 client-go 的 `replicaSelector` stale 分支选副本并设置 `Context.stale_read`、`replica_read`，`DataIsNotReady` 时不退避、改读 leader 且清 `stale_read`（`replica_selector.go:160-206`、`:507`），指标照 client-go（`stale_read` 标签、`tidb_tikvclient_stale_read_counter` / `_bytes` / `_req_counter`）。
-2. **coprocessor 的 stale 选项**：`CopSender` 的请求选项增加"stale + Mixed"（`EnableStaleWithMixedReplicaRead`）与"遇锁回退"（`DisableStaleReadMeetLock`）两种设置，副本选择共用第 1 条的 stale 分支；不打开时与现在逐字节相同。
-3. govec：在 client-rust 现有的 replica-selector 向量（client-rust#61 / #63 / #64 的领域）上加 stale 序列（第一次目标、`DataIsNotReady` 后的目标与标志、遇锁回退），向量由 client-go 生成。
+SR0 实际交付的 API 与本节最初的设想有三处不同（以下按实际写；差异见 §6 第 12 条）：
 
-tidb-rs 侧（SR2）：`Oracle` trait 加 `get_stale_timestamp`（接 `stale_ts`）；`KvSnapshot` 把已记下的 `is_staleness` 交给第 1 条的选项；copr 去掉 `coprocessor.rs:1997-2003` 的普通错误，按 `meet_lock_fallback` 选第 2 条的两种设置。
+1. **KV 读的 stale 选项**：`TransactionOptions::stale_read(bool)`（只对只读事务生效，client-go 也只在 `KVSnapshot` 上有）与 `Snapshot::{set_stale_read, is_stale_read}`。打开时 **get / batch_get** 按 client-go 的 `replicaSelector` stale 分支选副本并设置 `Context.stale_read`、`replica_read`，`DataIsNotReady` 时不退避、改读 leader 且清 `stale_read`（`replica_selector.go:160-206`、`:507`），遇锁后改读 leader（`DisableStaleReadMeetLock`）。**scan / scanner 不变**（与 client-go 的 `Scanner` 相同，§3.1）。指标照 client-go（`stale_read` 标签、`tidb_tikvclient_stale_read_counter` / `_bytes` / `_req_counter`）。
+2. **coprocessor 的 stale 设置**：不是 `CopSendOptions` 的选项，而是新方法 `CopSender::send_with_stale_read(.., CopStaleRead)` 与枚举 `CopStaleRead { Off, StaleWithMixed, MeetLockFallback }`（对应 TiDB `copIteratorWorker` 的三种情况，`coprocessor.go:1375-1379`）；`send` / `send_with_options` 等于 `Off`，与之前逐字节相同。
+3. govec：client-rust 的 replica-selector 向量加了 8 条 `stale_read_sequence`（第一次目标、`DataIsNotReady` 后的目标与标志、遇锁回退），由 client-go 的 `SendReqCtx` 生成。
+
+tidb-rs 侧（SR2，SR2a 这个 PR）：
+
+- `Cargo.toml` 的 client-rust 升级到 `2ee184df`：client-rust#137、#138（stale read），#141（`send` / `send_with_options` 直接返回 `send_with_stale_read` 的 future，使 coprocessor 发送的 future 保持在 jemalloc tcache 预算 16 KiB 以内；`efeeb8c0` 下在 CI 上是 16472 B），以及本部分不用的 opt-in API #139、#140；依赖不变，`Cargo.lock` 只改 `tikv-client` 一行。
+- **`Oracle::get_stale_timestamp`**：TiKV oracle（`PdOracle`）实现为 client-go `pdOracle.GetStaleTimestamp`（`oracle/oracles/pd.go:599-632`）：client-rust 取过 TSO 时用 `stale_ts(prevSecond)`（同步得到结果，不发 PD 请求）；`invalid prevSecond` 照原样返回；还没有取过 TSO 时报 Go 的 `get stale timestamp fail, txnScope: global`，并像 Go 一样去取一次 TSO 以设置 last ts（Go 同步等它，这里在后台取，§6 第 13 条）。会话路径上的每一层 oracle（`CtxOracle`、路由器的 `TrackedOracle`、`StoreOracle`）都转发这个方法；SR1 时它们落到 trait 的默认错误，`AS OF` 中的 `NOW()` 会被 `getStmtTimestamp` 记日志后**静默改用本地时钟**（SR1 评审第 1 条）。
+- **KV 快照**：`KVSnapshot` 把 `is_staleness`（`SetIsStalenessReadOnly`）交给 `TransactionOptions::stale_read`，改动后重建 client-rust 快照；扫描照 client-go 不变。
+- **coprocessor**：去掉 `is_staleness` 时的普通错误，`handleTaskOnce` 照 Go：`meet_lock_fallback` → `MeetLockFallback`，否则 `is_staleness` → `StaleWithMixed`，否则 `Off`，经 `ClientHelper::send_req_ctx` 交给 `send_with_stale_read`。
 
 ---
 
@@ -207,7 +221,7 @@ tidb-rs 侧（SR2）：`Oracle` trait 加 `get_stale_timestamp`（接 `stale_ts`
 
 ### SR0 — client-rust：stale read 请求（fork 仓库，~700 行）
 
-§3.3 第 1–3 条。tidb-rs 侧只在 SR2 中升级 `Cargo.toml` 的 rev。解锁：0。依赖：无。
+§3.3 第 1–3 条。tidb-rs 侧只在 SR2 中升级 `Cargo.toml` 的 rev。解锁：0。依赖：无。**已完成**（client-rust#138，`efeeb8c0`）。
 
 ### SR1 — `staleread` 核心（`tidb-sessiontxn`，~800–950 行）
 
@@ -220,9 +234,10 @@ tidb-rs 侧（SR2）：`Oracle` trait 加 `get_stale_timestamp`（接 `stale_ts`
 - 测试：模拟会话 / 存储 / oracle 下移植 `processor_test.go`（`TestStaleReadProcessorWithSelectTable`、`...WithExecutePreparedStmt`、`...InTxn`、`TestConsistentCalculateAsOfTsExpr`）与 `provider_test.go` 的场景；govec `sessiontxn` 领域去掉 `part2(...)` 豁免并加 §5.3 的 op。
 - 桩棘轮 −12。解锁：0（路由不变）。依赖：无。PoC replaced: none。
 
-### SR2 — store：stale 请求接线（`tidb-kv` / `tidb-store`，~250–350 行）
+### SR2 — store 接线与处理器的预取规则（两个 PR：SR2a、SR2b）
 
-§3.3 的 tidb-rs 侧。`KvSnapshot` 不再静默忽略 `is_staleness`。依赖：SR0 合并（rev 升级）。解锁：0（路由不变；但 SR3 之前任何走到 stale 的路径都已按 Go 发请求）。PoC replaced: none。
+- **SR2a**（`tidb-kv` / `tidb-store` / 会话与路由器的 oracle 转发）：§3.3 的 tidb-rs 侧。`KvSnapshot` 不再静默忽略 `is_staleness`；TiKV oracle 实现 `get_stale_timestamp`（SR1 评审第 1 条）。依赖：SR0 合并（rev 升级）。解锁：0（路由不变；但 SR3 之前任何走到 stale 的路径都已按 Go 发请求）。PoC replaced: none。
+- **SR2b**（`tidb-sessiontxn`）：§2.7 的预取规则落成代码（`prefetch_stale_read_inputs`、`ProcessorSite`、带 warning 的 `set_prepared_ts`），SR1 评审第 2–4 条；会话中的调用随 SR3 接线。见 §2.7。解锁：0（没有生产调用方之前行为不变）。PoC replaced: none。
 
 ### SR3 — 自动提交的 `SELECT ... AS OF TIMESTAMP` 与预处理语句（~700–900 行）
 
@@ -325,9 +340,9 @@ TS 决定结果，所以按下面的方式让两边读同一个 ts：
 
 ## 6. 已知差异与风险（每条给出处理建议）
 
-1. **预取（§2.7）**：Rust 在 compile 前 async 取值，Go 在预处理遍历中同步取值。结果、错误、错误顺序、warning 与 warning 顺序都相同（按遍历顺序预取、遇停即停、warning 在消费时才追加）。剩下的差异：Go 先在无关节点上出错时不求值的 `AS OF`，Rust 已在预取中求值，表达式的副作用（`@a := …` 赋值、`sleep()`）与多出的 PD / TiKV 请求会发生。L2，在代码中标注 `preprocess.go:1653`、`:1918`、`:1994`。测试（SR3）：(a) 一条语句先在与 `AS OF` 无关的节点上出错、`AS OF` 中有 `@a := 1`，断言返回的错误与 Go 相同，并记录 `@a` 的差异（Go 不变、Rust 被赋值）；(b) 两张表 `AS OF` 不同、第二张之后的第三张表含 `@b := 1`，断言 "can not set different time in the as of" 且 `@b` 未被赋值（遇停即停）；(c) `AS OF` 产生截断 warning 的语句，`SHOW WARNINGS` 与 Go 全行一致；(d) 删掉一个预取条目时处理器返回内部错误而不是普通读。
+1. **预取（§2.7）**：Rust 在每次 `Preprocess` 前 async 取值，Go 在预处理遍历中同步取值。取值只在 Go 求值的位置、按 Go 的顺序进行（SR2b），结果、错误、错误顺序、warning 与 warning 顺序、语句缓存中的当前时间都相同。剩下的差异：Go 先在与处理器无关的节点上出错时不求值的 `AS OF`（以及 `tidb_read_staleness` / 外部 ts），Rust 已在预取中求值，表达式的副作用（`@a := …` 赋值、`sleep()`）与多出的 PD / TiKV 请求会发生。L2，在代码中标注 `preprocess.go:1653`、`:1918`、`:1994`。测试：SR2b 的顺序测试（§2.7 第 5 条）；SR3 加 (a) 一条语句先在与 `AS OF` 无关的节点上出错、`AS OF` 中有 `@a := 1`，断言返回的错误与 Go 相同，并记录 `@a` 的差异（Go 不变、Rust 被赋值）；(b) 两张表 `AS OF` 不同、第二张之后的第三张表含 `@b := 1`，断言 "can not set different time in the as of" 且 `@b` 未被赋值（遇停即停）；(c) `AS OF` 产生截断 warning 的语句，`SHOW WARNINGS` 与 Go 全行一致；(d) 删掉一个预取条目时处理器返回内部错误而不是普通读。
 2. **client-rust 未到位前**：若 SR0 延期，不允许 SR3 以"按普通 leader 读发出 stale 请求"的方式先合并（维护者已定，§7.1 第 2 条）。理由：结果虽相同，但副本选择、TiKV 侧的 safe ts 路径、`stale_read` 指标标签都与 Go 不同，属于与 TiKV 的交互差异。
-3. **`KvSnapshot` 现在静默忽略 `is_staleness`**（`tikv.rs:660`）：违反规则 3 的"不静默"。今天走不到（stale 状态都在 PoC），SR2 修正；SR2 之前不得打开任何 stale 路由。
+3. ~~**`KvSnapshot` 静默忽略 `is_staleness`**~~：SR2a 已修正（§3.3），并有回归测试 `staleness_read_only_reaches_the_client_rust_snapshot`。
 4. **疑似现存缺陷：全局 `tidb_enable_external_ts_read = ON`**：这个变量有全局作用域，Go 节点可以 `SET GLOBAL`。新会话继承后，`validate_statement_read_only_in_staleness` 的桩返回 `blocked`，fallback 模式下路由器回退 PoC，而 PoC 不支持外部 ts 读，会**静默读最新数据**（结果错误）；`session_condition` 也没有检查它。**正在单独修复**（issue 与 PR，分支 `maya/external-ts-guard`）：先把它作为"会话有过期读状态"处理（新栈 `blocked` 时报 1235，不回退），带规则 17 的回归测试。不在 SR5 中做；SR5 在它之上把外部 ts 读真正实现。
 5. **会话有过期读状态时不回退 PoC**：PoC 不理解这些状态，回退会得到错误结果。从 SR4 起，`tx_read_ts` / `tidb_read_staleness` / 外部 ts / `tidb_snapshot` / stale 事务下，新栈遇到 `blocked` 一律 1235（strict 与 fallback 相同），与 VS2-09 "事务中不回退"的规则一致。用户可见：这些会话中原来"整体回退 PoC 后 1235"的 `SET`，变成 `SET` 成功、个别未移植的语句 1235。是移植中的暂时差异，随各切片消失。
 6. **`SET` 的部分移植**：`setSysVariable` 只移植会话快照分支，其他系统变量仍由 PoC 执行后同步（`router/sync.rs`）。同一条 `SET` 中混有其他系统变量时整条仍交 PoC，PoC 对 stale 变量报 1235（明确的错误，不静默）。完整的 `SET` 执行器随 `VS-Explain-Misc`（D12.12）。
@@ -336,6 +351,10 @@ TS 决定结果，所以按下面的方式让两边读同一个 ts：
 9. **本地临时表与断言级别**：§2.6、§2.5，照 Go 的位置保留，无可见差异。
 10. **TiFlash 上的 stale read**：MPP / TiFlash 读整体延后（`DEF.MPP`），不在本部分。
 11. **`SessionExtendedInfoSchema`**：stale InfoSchema 不包会话扩展层（D06.3 第 2 部分），与第 1 部分现状相同（[spec.md](spec.md) §4 第 1 条）。
+12. **SR0 与最初设想的差异（L2，不是与 Go 的差异）**：(a) 扫描没有 stale 选项——这与 client-go 相同（`Scanner` 不发 stale read），本 spec 最初把扫描写进 stale 请求是错的；(b) coprocessor 是新方法加枚举（`send_with_stale_read`、`CopStaleRead`），不是 `CopSendOptions` 的选项；(c) **指标的位置标签**：client-rust 不解析 `req.AccessLocation`（store 的 `zone` 标签与本节点 zone 的比较），`tidb_tikvclient_stale_read_req_counter` / `_bytes` 的 `type` / `result` 标签一律是 `local`。Go 在没有配置 zone 标签时（`AccessUnknown`）同样记为 `local`；配置了 zone 标签、跨 zone 的 stale read 在 Go 记为 `cross-zone`，在 tidb-rs 记为 `local`。只影响这两个指标，读的结果与请求相同。L2，记在 client-rust `specs/locate/spec.md` §12.3 第 1 条。
+13. **`GetStaleTimestamp` 在没有 last ts 时**（L2，`PdOracle::get_stale_timestamp`）：Go 同步取一次 TSO（`pd.go:624`）再返回原错误，取 TSO 失败时返回取 TSO 的错误；tidb-rs 的 stale TSO 提供者在表达式求值中同步调用，不能等待，所以在后台取 TSO，返回原错误。两边的调用方都是 `getStmtTimestamp`，只记一条 "get stale tso failed" 日志然后用本地时钟，所以只有这条日志里的错误文本在取 TSO 失败时可能不同。生产中节点启动时就取过 TSO，这一支基本走不到。
+14. **非 stale 的 follower 读遇锁后改读 leader**（SR2a 起与 Go 相同）：Go 对任何遇过锁的 coprocessor task 都 `DisableStaleReadMeetLock()`（`coprocessor.go:1375`、`:1576`、`:1724`）。SR2 之前 tidb-rs 的 `meet_lock_fallback` 不影响请求，非 stale 的 follower / mixed 读遇锁后仍按原策略选副本；SR2a 照 Go 改为 leader 读。这是向 Go 靠拢的路由变化（结果不变），测试 `a_task_that_met_a_lock_retries_as_a_leader_read`。
+15. **PoC 事务中在全局外部 ts 变化之后的读被拒绝**（L2，#1231 的评审记录）：#1231 起，会话有过期读状态时 PoC 上的表读一律 1235。这也包括一个在 Go 节点 `SET GLOBAL tidb_enable_external_ts_read = ON` **之前**已经开始的 PoC 事务：Go 会继续按该事务的 start ts 读（`processor.go:226-230`，事务开始后打开外部 ts 不改变该事务），tidb-rs 拒绝（1235）。这是拒绝而不是错误结果，方向安全；随 SR4 / SR5 新栈接管这些状态后消失。另外，只存在于新会话中的过期读状态（由 `SET SESSION_STATES` 恢复）只有路由器一侧的检查（`Router::stale_read_state` 读新会话）能挡住，PoC 自己的 `build_poc_read_options` 兜底只看 PoC 会话的变量（代码注释在 `poc_ts_reads` 旁）。
 
 ---
 
@@ -343,7 +362,7 @@ TS 决定结果，所以按下面的方式让两边读同一个 ts：
 
 ### 7.1 维护者已定（宪章第九条 2；负责人评审时可以推翻）
 
-1. **同步预处理器 + async 预取**（§2.7），不把预处理器改成 async；维护者已接受（PR #1219 评审），条件是 §2.7 第 1 条的三项要求（按遍历顺序、遇停即停；warning 随条目保存、消费时追加；缺失条目报内部错误）与第 4 条的差异登记和测试。理由：与现有"InfoSchema 由会话取好再交给预处理器"的做法一致，处理器的分支与错误顺序仍可 L1。
+1. **同步预处理器 + async 预取**（§2.7），不把预处理器改成 async；维护者已接受（PR #1219 评审），条件是 §2.7 第 1 条的要求（在 Go 求值的位置求值；按遍历顺序、遇停即停；warning 随条目保存、取用时追加；按位置核对、缺失条目报内部错误；每次 `Preprocess` 一份）与第 4 条的差异登记和测试。理由：与现有"InfoSchema 由会话取好再交给预处理器"的做法一致，处理器的分支与错误顺序仍可 L1。
 2. **拆分与顺序** SR0–SR6（§4）；client-rust 的 API 先于任何 stale 路由（SR2 在 SR3 之前）。**SR0 延期时不以普通 leader 读暂代**：那是与 TiKV 交互的差异（副本选择、safe ts 路径、`stale_read` 指标标签），SR3 等 SR0 / SR2。
 3. **过期读状态下不回退 PoC**（§6 第 5 条），过期读相关的 `SET` 由新栈执行（§6 第 6 条），不改 PoC（规则 13）。
 4. **govec 放在已有领域 `sessiontxn`**，不新开领域（§5.3）。

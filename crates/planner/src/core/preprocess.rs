@@ -17,9 +17,8 @@
 //!   (a shared value, [`InfoSchemaHandle`]); `TableByName` gives the table's meta (Go's
 //!   `table.Table.Meta()`). The lookup is synchronous: the session loads the statement's
 //!   tables into the InfoSchema's table cache before planning (D06.3 spec §11.2). A missing
-//!   InfoSchema (`sessiontxn.GetTxnManager(...).GetTxnInfoSchema()`) is `blocked-by:D05.4`
-//!   (the transaction context). The stale-read processor (`staleread`, D05.4) is a boundary
-//!   stub too.
+//!   InfoSchema (`sessiontxn.GetTxnManager(...).GetTxnInfoSchema()`, never nil in Go) is an
+//!   internal error. The stale-read processor (`staleread`, D05.4) is a boundary stub.
 //! - The metadata lock (`tryLockMDLAndUpdateSchemaIfNecessary`, per Go v8.5.8; the gaps Go
 //!   leaves are recorded in #252, label `go-gap`): Go reads the newest InfoSchema from
 //!   `domain.GetDomain(sctx)`; the preprocessor has no session, so the caller hands the
@@ -991,9 +990,10 @@ impl Preprocessor<'_> {
         if let Some(is) = self.ret.as_ref().and_then(|r| r.info_schema.as_ref()) {
             return Ok(Arc::clone(&is.0));
         }
-        // sessiontxn.GetTxnManager(p.sctx).GetTxnInfoSchema() (D05.4, VS1-14).
-        // glue: blocked-by:D05.4 (sessiontxn GetTxnInfoSchema)
-        Err(blocked("D05.4", "GetTxnInfoSchema"))
+        // sessiontxn.GetTxnManager(p.sctx).GetTxnInfoSchema() never returns nil in Go; the
+        // caller hands the transaction's InfoSchema in, so a missing one is an internal
+        // error (D05.4 stale read spec §1.3).
+        Err(ErrInternal.gen_with_stack("the preprocessor has no transaction InfoSchema", vec![]))
     }
 
     /// The stale-read processor (`staleread.Processor`, D05.4) keeps no state for a session

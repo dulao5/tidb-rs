@@ -169,7 +169,7 @@ impl BoundedTaskQueue {
 
     #[allow(
         clippy::disallowed_methods,
-        reason = "KNOWN HAZARD: follow-up: the sync-load queue push waits on a Condvar on the caller's tokio worker"
+        reason = "KNOWN HAZARD: follow-up: the sync-load queue push waits on a condition variable on the caller's tokio worker"
     )]
     // glue: bounded-wait send matching Go `select { case ch <- task: case <-timer.C: }`
     fn push_timeout(&self, task: NeededItemTask, timeout: Duration) -> Result<(), NeededItemTask> {
