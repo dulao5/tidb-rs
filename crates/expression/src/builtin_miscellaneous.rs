@@ -920,12 +920,15 @@ fn do_sleep(secs: f64, vars: &dyn ExprSessionVars) -> bool {
 ///
 /// Returns:
 /// - `Ok(None)` when `val` is `NULL` or `< 0.0` and `err_ctx` handled it as a warning (output `0`),
-/// - `Ok(Some(secs))` when `val` is a valid non-negative duration (`<= f64::MAX / 1e9`),
+/// - `Ok(Some(secs))` when `val` is `>= 0.0` (`<= f64::MAX / 1e9`) or `NaN` (matching Go's
+///   `isNull || val < 0`, which passes `NaN` to `doSleep` -> returns `0` with no warning),
 /// - `Err(...)` when strict mode rejects `NULL`/`< 0.0` or `val > f64::MAX / 1e9`.
 // glue: shared SLEEP argument validator for sync builtin and async executor path (#1270)
 pub fn validate_sleep_arg(ctx: &dyn EvalContext, val: Option<f64>) -> Result<Option<f64>, Error> {
     let ec = err_ctx(ctx);
-    let Some(secs) = val.filter(|&v| v >= 0.0) else {
+    // Match Go's `isNull || val < 0`: `NaN < 0` is false, so `NaN` passes through to
+    // `do_sleep`/`async_do_sleep` (which returns `0` immediately without warning).
+    let Some(secs) = val.filter(|&v| v >= 0.0 || v.is_nan()) else {
         ec.handle_error_with_alias(
             errBadNull.clone(),
             errIncorrectArgs.gen_with_stack_by_args(vec![Arg::from("sleep")]),
