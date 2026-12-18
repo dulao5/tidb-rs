@@ -8571,12 +8571,13 @@ impl<'ast> PlanBuilder<'ast> {
             TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
             TableColumns, TableConstraints, TableDDLJobs, TableDeadlocks, TableEngines,
             TableKeyColumn, TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory,
-            TablePartitions, TablePlacementPolicies, TableProcesslist, TableProfiling,
-            TableReferConst, TableRunawayWatches, TableSchemaPrivileges, TableSchemata,
-            TableSequences, TableStatementsSummary, TableStatementsSummaryEvicted,
+            TableMetricTables, TablePartitions, TablePlacementPolicies, TableProcesslist,
+            TableProfiling, TableReferConst, TableRunawayWatches, TableSchemaPrivileges,
+            TableSchemata, TableSequences, TableStatementsSummary, TableStatementsSummaryEvicted,
             TableStatementsSummaryHistory, TableStatistics, TableTablePrivileges, TableTables,
-            TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBTrx, TableTrxSummary,
-            TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+            TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
+            TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo,
+            TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -8637,7 +8638,9 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableTiDBTrx
                     | TableTrxSummary
                     | TableDeadlocks
-                    | TableRunawayWatches => (true, None),
+                    | TableRunawayWatches
+                    | TableMetricTables
+                    | TableTiDBServersInfo => (true, None),
                     _ => (false, None),
                 }
             } else {
