@@ -25,6 +25,8 @@ tidb-chunk = { workspace = true }
 tidb-sessionctx = { workspace = true }
 # Physical plans the builder turns into executors (N1).
 tidb-planner = { workspace = true }
+# The stale read processor's prefetched inputs handed to Preprocess (staleread, D05.4).
+tidb-sessiontxn = { workspace = true }
 # VS1-13 (D12.0): schemas, field types and names, runtime stats, the SQL killer, the info
 # schema of ExecStmt, the parser AST, the DAG request types, the prepared statement cache lock.
 tidb-expression = { workspace = true }
