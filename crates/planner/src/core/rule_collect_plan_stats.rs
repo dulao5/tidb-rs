@@ -101,13 +101,21 @@ impl LogicalOptRule for CollectPredicateColumnsPoint {
         cols_for_indices.extend_from_slice(&depending_virtual_cols);
         let hist_needed_indices =
             collect_sync_indices(ctx, &cols_for_indices, &tbl_id2_tbl_info, &kept_index_ids);
-        let hist_needed_items =
+        let mut hist_needed_items =
             collect_hist_needed_items(&hist_needed_columns, &hist_needed_indices);
+        // On a retry pass after `handle_stats_load_async_wait_retry` already awaited an item
+        // (whether it loaded, errored, or hit the `DoChan` group deadline), do not re-request it.
+        if let Some(waited) = &ctx.vars.state.stats_load_waited_items {
+            hist_needed_items.retain(|it| !waited.contains(&it.table_item_id));
+        }
         // expandStatsNeededColumnsForStaticPruning: EXC.B1 (static partition pruning not ported).
         if hist_needed_items.is_empty() {
             return Ok((plan, plan_changed));
         }
         if sync_load_enabled {
+            if ctx.vars.stmt_ctx().is_sync_stats_failed {
+                return Ok((plan, plan_changed));
+            }
             request_load_stats(ctx, &hist_needed_items, sync_wait)?;
             return Ok((plan, plan_changed));
         }
@@ -301,9 +309,21 @@ pub fn sync_wait_stats_load(ctx: &mut PlanCtx<'_>) -> Result<(), Error> {
     let Some(stats_handle) = ctx.stats_handle.as_ref().map(Arc::clone) else {
         return Ok(());
     };
+    let async_wait = ctx.vars.state.stats_load_async_wait;
     let stmt_ctx = ctx.vars.stmt_ctx_mut();
     if stmt_ctx.stats_load_needed_items.is_empty() {
         return Ok(());
+    }
+    // When running inside Session's async compile loop (`stats_load_async_wait`) and at least one
+    // waiter has not finished yet, yield to Session via a typed retry sentinel so the wait runs
+    // natively via `StatsLoadWaiter::wait_until_async().await` without blocking the worker (#1270).
+    if async_wait
+        && stmt_ctx
+            .stats_load_result_ch
+            .iter()
+            .any(|w| !w.is_completed())
+    {
+        return Err(crate::planctx::err_stats_load_needs_async_wait());
     }
     if let Err(err) = stats_handle.sync_wait_stats_load(stmt_ctx) {
         stmt_ctx.is_sync_stats_failed = true;

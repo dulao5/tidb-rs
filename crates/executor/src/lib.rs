@@ -80,6 +80,7 @@ pub mod show_partition;
 pub mod show_stats;
 pub mod shuffle;
 pub mod simple;
+pub(crate) mod sleep;
 pub mod sortexec;
 pub mod stmtsummary;
 pub mod table_reader;

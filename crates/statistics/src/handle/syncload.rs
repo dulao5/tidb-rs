@@ -471,6 +471,42 @@ impl StatsSyncLoad {
         Ok(())
     }
 
+    /// Records one completed or timed-out waiter result for [`Self::sync_wait_stats_load`] and
+    /// [`Self::sync_wait_stats_load_async`].
+    // glue: shared waiter result handler for sync and async SyncWaitStatsLoad (#1270)
+    fn record_sync_wait_result(
+        outcome: Option<Result<StatsLoadResult, Error>>,
+        guard: &mut SyncWaitCleanupGuard<'_>,
+        result_check_map: &mut HashSet<TableItemID>,
+    ) -> Result<(), Error> {
+        match outcome {
+            Some(result) => {
+                sync_load_inc();
+                match result {
+                    Err(err) => {
+                        guard
+                            .error_msgs
+                            .push(String::from_utf8_lossy(&err.error()).into_owned());
+                    }
+                    Ok(val) => {
+                        if val.has_error() {
+                            guard
+                                .error_msgs
+                                .push(String::from_utf8_lossy(&val.error_msg()).into_owned());
+                        }
+                        result_check_map.remove(&val.item);
+                    }
+                }
+                Ok(())
+            }
+            None => {
+                sync_load_inc();
+                sync_load_timeout_inc();
+                Err(tidb_base::errors::new("sync load stats timeout"))
+            }
+        }
+    }
+
     /// SyncWaitStatsLoad synchronously waits for loading of needed columns/indices until timeout.
     // go: statsSyncLoad.SyncWaitStatsLoad L1
     pub fn sync_wait_stats_load(&self, sc: &mut StatementContext) -> Result<(), Error> {
@@ -493,37 +529,48 @@ impl StatsSyncLoad {
 
         let deadline = Instant::now() + timeout;
         for waiter in &result_waiters {
-            match wait_without_starving_runtime(waiter, deadline) {
-                Some(result) => {
-                    sync_load_inc();
-                    match result {
-                        Err(err) => {
-                            guard
-                                .error_msgs
-                                .push(String::from_utf8_lossy(&err.error()).into_owned());
-                        }
-                        Ok(val) => {
-                            if val.has_error() {
-                                guard
-                                    .error_msgs
-                                    .push(String::from_utf8_lossy(&val.error_msg()).into_owned());
-                            }
-                            result_check_map.remove(&val.item);
-                        }
-                    }
-                }
-                None => {
-                    sync_load_inc();
-                    sync_load_timeout_inc();
-                    return Err(tidb_base::errors::new("sync load stats timeout"));
-                }
-            }
+            let outcome = wait_without_starving_runtime(waiter, deadline);
+            Self::record_sync_wait_result(outcome, &mut guard, &mut result_check_map)?;
         }
-        if result_check_map.is_empty() {
-            if let Some(started) = load_start_time {
-                sync_load_latency_observe(started.elapsed().as_millis() as f64);
-            }
+        if result_check_map.is_empty()
+            && let Some(started) = load_start_time
+        {
+            sync_load_latency_observe(started.elapsed().as_millis() as f64);
+        }
+        Ok(())
+    }
+
+    /// Pure-async counterpart to [`Self::sync_wait_stats_load`]: awaits each [`StatsLoadWaiter`]
+    /// via [`StatsLoadWaiter::wait_until_async`] without blocking the calling Tokio worker thread
+    /// (`#1270`, works on both `steal` and `no-steal` topologies).
+    // glue: pure-async SyncWaitStatsLoad for Session compile loops (#1270)
+    pub async fn sync_wait_stats_load_async(&self, sc: &mut StatementContext) -> Result<(), Error> {
+        if sc.stats_load_needed_items.is_empty() {
             return Ok(());
+        }
+        let result_waiters = std::mem::take(&mut sc.stats_load_result_ch);
+        let timeout = sc.stats_load_timeout;
+        let load_start_time = sc.stats_load_start_time;
+        let mut result_check_map: HashSet<TableItemID> = sc
+            .stats_load_needed_items
+            .iter()
+            .map(|col| col.table_item_id.clone())
+            .collect();
+
+        let mut guard = SyncWaitCleanupGuard {
+            sc,
+            error_msgs: Vec::new(),
+        };
+
+        let deadline = Instant::now() + timeout;
+        for waiter in &result_waiters {
+            let outcome = waiter.wait_until_async(deadline).await;
+            Self::record_sync_wait_result(outcome, &mut guard, &mut result_check_map)?;
+        }
+        if result_check_map.is_empty()
+            && let Some(started) = load_start_time
+        {
+            sync_load_latency_observe(started.elapsed().as_millis() as f64);
         }
         Ok(())
     }
