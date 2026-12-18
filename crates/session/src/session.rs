@@ -4210,7 +4210,7 @@ impl Session {
         // `@var` field types during expression rewriting, so any compile retry (lazy subquery
         // read-TS, SIEVE cache miss, external schema lag, TiFlash replan) must restore the
         // pre-compile `UserVars` snapshot before re-planning.
-        let user_vars_before = self.core.sctx.vars.state.user_vars.deep_copy();
+        let mut user_vars_before = self.core.sctx.vars.state.user_vars.deep_copy();
         let mut pending_stmt = Some(stmt_node);
         let mut retries = 0usize;
         let mut tiflash_replanned = false;
@@ -4283,6 +4283,10 @@ impl Session {
                         {
                             break Err(e);
                         }
+                        // The prefetch evaluated the prepared statement's `AS OF` once (Go
+                        // evaluates it in step 4's Preprocess, once): later compile retries
+                        // restore the user variables of after it, keeping its assignments.
+                        user_vars_before = self.core.sctx.vars.state.user_vars.deep_copy();
                         pending_stmt = Some(returned_stmt);
                         continue;
                     }

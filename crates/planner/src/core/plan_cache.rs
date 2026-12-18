@@ -50,12 +50,13 @@ use crate::planctx::SessionPlanCtx;
 /// prepared statement's AST (the nodes this `Preprocess` walks) and compiles the statement
 /// again, and step 4 runs with them. The first compile's step 3 already brought the statement
 /// up to date, so the second one would not see the schema change again: `forced` keeps Go's
-/// decision.
+/// decision. Every later compile of the statement (the session's other compile retries) runs
+/// step 4 again with a copy of the same inputs.
 #[derive(Default)]
 pub struct PlanCacheStaleRead {
     /// Step 4 ran in an earlier compile of this statement.
     pub forced: bool,
-    /// The inputs the session evaluated (`None` before).
+    /// The inputs the session evaluated (`None` before); each step 4 run takes a copy.
     pub inputs: Option<tidb_sessiontxn::staleread::StaleReadInputs>,
 }
 
@@ -255,7 +256,9 @@ pub fn plan_cache_preprocess(
             &stmt.stmt_raw_bytes,
             tidb_parser::resolve_parse_encoding(stmt.parse_charset_client),
         );
-        let stale_read_inputs = stale_read.and_then(|s| s.lock().inputs.take());
+        // A copy: the session may compile the statement again after this one (its other compile
+        // retries), and step 4 runs again there with the same inputs.
+        let stale_read_inputs = stale_read.and_then(|s| s.lock().inputs.clone());
         let prefetched = stale_read_inputs.is_some();
         let mut opts: Vec<PreprocessOpt> = vec![
             Box::new(in_prepare),
