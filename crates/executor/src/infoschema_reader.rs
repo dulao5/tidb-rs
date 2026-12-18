@@ -3579,6 +3579,11 @@ pub(crate) struct DataLockWaitsTableRetriever {
     batch_size: usize,
 }
 
+// glue: DATA_LOCK_WAITS resolving_locks is empty until client-rust exposes LockResolver.Resolving() (#1264, blocked-by:D07.1)
+fn fetch_resolving_locks() -> Vec<DiagResolvingLock> {
+    Vec::new()
+}
+
 impl DataLockWaitsTableRetriever {
     // glue: constructor for dataLockWaitsTableRetriever
     pub(crate) fn new(
@@ -3597,7 +3602,7 @@ impl DataLockWaitsTableRetriever {
             store,
             has_process_priv,
             lock_waits: Vec::new(),
-            resolving_locks: Vec::new(),
+            resolving_locks: fetch_resolving_locks(),
             initialized: false,
             retrieved: false,
             total_rows: 0,
@@ -3620,11 +3625,13 @@ impl DataLockWaitsTableRetriever {
     ///   writing into `make([]string, end-start)`, which panics with index-out-of-range whenever
     ///   total rows exceed 1024.
     /// - `SQL_DIGEST_TEXT` resolves digests against the local `StmtSummaryByDigestMap` (no
-    ///   internal SQL `GetRestrictedSQLExecutor`; cross-node `AllTiDB` `CmdCop` lookup arrives in
-    ///   `CSD8c`).
-    /// - `resolving_locks` defaults empty because `client-rust` encapsulates `LockResolver`
-    ///   internally.
-    // go: dataLockWaitsTableRetriever.retrieve L2 (R99/#1254 batch-sliced digest decode avoids >1024 OOB panic; SQL_DIGEST_TEXT uses local StmtSummaryByDigestMap without internal SQL; resolving_locks encapsulated by client-rust)
+    ///   internal SQL `GetRestrictedSQLExecutor`). When `SQL_DIGEST_TEXT` is requested and a
+    ///   non-empty digest is not found locally, returns `ErrNotSupportedYet` (1235, naming
+    ///   `CSD8c`) rather than silently returning `NULL` where Go queries
+    ///   `CLUSTER_STATEMENTS_SUMMARY*`.
+    /// - `resolving_locks` is empty until `client-rust` exposes `LockResolver.Resolving()`
+    ///   (#1264, tracked via `blocked-by:D07.1` in `fetch_resolving_locks`).
+    // go: dataLockWaitsTableRetriever.retrieve L2 (R99/#1254 batch-sliced digest decode avoids >1024 OOB panic; SQL_DIGEST_TEXT checks local StmtSummaryByDigestMap and returns 1235 on unknown digest until CSD8c; resolving_locks tracked in #1264)
     pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
         let _ = &self.table;
         if self.retrieved {
@@ -3707,6 +3714,12 @@ impl DataLockWaitsTableRetriever {
             }
             tidb_observe::stmtsummary::StmtSummaryByDigestMap
                 .lookup_digest_texts(&mut digest_texts);
+            if digest_texts.values().any(String::is_empty) {
+                return Err(tidb_base::blocked::blocked(
+                    "D12.13",
+                    "DATA_LOCK_WAITS cross-node SQL_DIGEST_TEXT lookup (CSD8c)",
+                ));
+            }
         }
 
         let mut res = Vec::with_capacity(end - start);
@@ -3829,28 +3842,24 @@ fn bytes_to_lower_hex(bytes: &[u8]) -> String {
 
 // glue: Go ServerInfo.ResolveLoopBackAddr (pkg/infoschema/tables.go:1821-1837)
 fn resolve_loopback_addr(address: &mut String, status_addr: &mut String) {
-    let is_loopback_or_unspec = |raw: &str| -> bool {
-        raw.parse::<std::net::SocketAddr>()
-            .map(|sa| sa.ip().is_loopback() || sa.ip().is_unspecified())
-            .unwrap_or(false)
+    use std::net::{SocketAddr, ToSocketAddrs as _};
+    let resolve_tcp = |raw: &str| -> Option<SocketAddr> {
+        raw.parse::<SocketAddr>()
+            .ok()
+            .or_else(|| raw.to_socket_addrs().ok().and_then(|mut it| it.next()))
     };
-    let a_lo = is_loopback_or_unspec(address);
-    let s_lo = is_loopback_or_unspec(status_addr);
+    let Some(mut a) = resolve_tcp(address) else {
+        return;
+    };
+    let Some(mut s) = resolve_tcp(status_addr) else {
+        return;
+    };
+    let a_lo = a.ip().is_loopback() || a.ip().is_unspecified();
+    let s_lo = s.ip().is_loopback() || s.ip().is_unspecified();
     if a_lo && !s_lo {
-        if let (Ok(mut a), Ok(s)) = (
-            address.parse::<std::net::SocketAddr>(),
-            status_addr.parse::<std::net::SocketAddr>(),
-        ) {
-            a.set_ip(s.ip());
-            *address = a.to_string();
-        }
-    } else if !a_lo
-        && s_lo
-        && let (Ok(a), Ok(mut s)) = (
-            address.parse::<std::net::SocketAddr>(),
-            status_addr.parse::<std::net::SocketAddr>(),
-        )
-    {
+        a.set_ip(s.ip());
+        *address = a.to_string();
+    } else if !a_lo && s_lo {
         s.set_ip(a.ip());
         *status_addr = s.to_string();
     }
@@ -3862,6 +3871,8 @@ fn json_value_to_go_sprint(v: &tidb_base::gostd::json::Value) -> String {
     match v {
         Value::Null => "<nil>".to_owned(),
         Value::Bool(b) => b.to_string(),
+        // `gostd::json::unmarshal` always produces `Value::Number(f64)`; `Value::Int` is only
+        // reachable for programmatically constructed values.
         Value::Int(i) => i.to_string(),
         Value::Number(f) => tidb_base::gostd::strconv::format_float(*f, b'g', -1, 64),
         Value::String(s) => s.clone(),
@@ -4058,13 +4069,20 @@ impl TiFlashSystemTableRetriever {
 
         let data_rows = match obj.get("data") {
             Some(tidb_base::gostd::json::Value::Array(rows)) => rows.as_slice(),
-            _ => &[],
+            Some(tidb_base::gostd::json::Value::Null) | None => &[],
+            Some(_) => {
+                return Err(tidb_base::errors::new(
+                    "Failed to decode JSON from TiFlash: expected JSON array for data",
+                ));
+            }
         };
 
         let mut output_rows = Vec::with_capacity(data_rows.len());
         for row_val in data_rows {
             let tidb_base::gostd::json::Value::Array(row_fields) = row_val else {
-                continue;
+                return Err(tidb_base::errors::new(
+                    "Failed to decode JSON from TiFlash: expected JSON array for data row",
+                ));
             };
             if row_fields.is_empty() {
                 continue;
@@ -5690,7 +5708,8 @@ mod tests {
         let err = denied.retrieve().await.unwrap_err();
         assert!(err.to_string().contains("PROCESS"), "got: {err}");
 
-        // 2. Full 1025 lock waits + 2 resolving locks across 2 batches (1024 + 3), 0 panic, aligned digests.
+        // 2. Full 1025 lock waits + 2 resolving locks across 2 batches (1024 + 3), 0 panic, aligned digests
+        //    when SQL_DIGEST_TEXT is not requested.
         let resolving = vec![
             DiagResolvingLock {
                 txn_id: 9001,
@@ -5703,9 +5722,10 @@ mod tests {
                 key: vec![0x03, 0x04],
             },
         ];
+        let cols_no_text = cols[..5].to_vec();
         let mut ret = DataLockWaitsTableRetriever::new(
             Arc::clone(&meta),
-            cols.clone(),
+            cols_no_text,
             Arc::clone(&is),
             Some(Arc::clone(&is)),
             Some(Arc::clone(&store)),
@@ -5733,7 +5753,6 @@ mod tests {
         assert_eq!(batch2[1][2].get_uint64(), 9001);
         assert_eq!(batch2[1][3].get_uint64(), 9002);
         assert!(batch2[1][4].is_null());
-        assert!(batch2[1][5].is_null());
         assert_eq!(batch2[2][0].get_string(), b"0304");
         assert_eq!(batch2[2][2].get_uint64(), 9003);
 
@@ -5742,13 +5761,147 @@ mod tests {
 
         // 3. Column pruning (only KEY & TRX_ID requested).
         let pruned_cols = vec![Arc::clone(&cols[0]), Arc::clone(&cols[2])];
-        let mut pruned =
-            DataLockWaitsTableRetriever::new(meta, pruned_cols, is, None, Some(store), true);
+        let mut pruned = DataLockWaitsTableRetriever::new(
+            Arc::clone(&meta),
+            pruned_cols,
+            Arc::clone(&is),
+            None,
+            Some(Arc::clone(&store)),
+            true,
+        );
         let p_batch1 = pruned.retrieve().await.unwrap();
         assert_eq!(p_batch1.len(), 1024);
         assert_eq!(p_batch1[0].len(), 2);
         assert_eq!(p_batch1[0][0].get_string(), b"ABCD");
         assert_eq!(p_batch1[0][1].get_uint64(), 1);
+
+        // 4. SQL_DIGEST_TEXT: local hit succeeds; unknown non-empty digest returns 1235 (CSD8c).
+        let local_digest_bytes = [0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe];
+        let local_digest_hex = "deadbeefcafebabe";
+        {
+            struct DummyLazy;
+            impl tidb_observe::stmtsummary::StmtExecLazyInfo for DummyLazy {
+                fn get_original_sql(&self) -> Result<String, Error> {
+                    Ok("select * from csd5_local_hit".to_owned())
+                }
+                fn get_encoded_plan(&self) -> (String, String, Option<String>) {
+                    (String::new(), String::new(), None)
+                }
+                fn get_binary_plan(&self) -> Result<String, Error> {
+                    Ok(String::new())
+                }
+                fn get_plan_digest(&self) -> String {
+                    String::new()
+                }
+            }
+            let sc = tidb_sessionctx::stmtctx::new_stmt_ctx();
+            let lazy = DummyLazy;
+            let sei = tidb_observe::stmtsummary::StmtExecInfo {
+                schema_name: "test".to_owned(),
+                charset: "utf8mb4".to_owned(),
+                collation: "utf8mb4_bin".to_owned(),
+                normalized_sql: "select * from `csd5_local_hit`".to_owned(),
+                digest: local_digest_hex.to_owned(),
+                prev_sql: String::new(),
+                prev_sql_digest: String::new(),
+                plan_digest: "p_csd5".to_owned(),
+                user: "root".to_owned(),
+                total_latency: 1,
+                parse_latency: 1,
+                compile_latency: 1,
+                stmt_ctx: &sc,
+                cop_tasks: None,
+                exec_detail: Default::default(),
+                mem_max: 0,
+                disk_max: 0,
+                start_time: tidb_base::gostd::time::now(),
+                is_internal: false,
+                succeed: true,
+                plan_in_cache: false,
+                plan_in_binding: false,
+                exec_retry_count: 0,
+                exec_retry_time: 0,
+                stmt_exec_details: Default::default(),
+                result_rows: 1,
+                tikv_exec_details: Default::default(),
+                cpu_usages: Default::default(),
+                prepared: false,
+                resource_group_name: "default".to_owned(),
+                plan_cache_unqualified: String::new(),
+                lazy_info: &lazy,
+            };
+            tidb_observe::stmtsummary::StmtSummaryByDigestMap.add_statement(&sei);
+        }
+        let local_tag = tidb_store::util::resourcegrouptag::encode_resource_group_tag(
+            Some(&local_digest_bytes),
+            None,
+            tidb_store::util::resourcegrouptag::get_resource_group_label_by_key(b"k"),
+        )
+        .unwrap();
+        let unknown_tag = tidb_store::util::resourcegrouptag::encode_resource_group_tag(
+            Some(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]),
+            None,
+            tidb_store::util::resourcegrouptag::get_resource_group_label_by_key(b"k"),
+        )
+        .unwrap();
+        let local_store: Arc<dyn Storage> = Arc::new(MockLockWaitStore {
+            waits: vec![DiagLockWaitEntry {
+                txn: 1,
+                wait_for_txn: 2,
+                key_hash: 1,
+                key: vec![0xab],
+                resource_group_tag: local_tag.clone(),
+                wait_time: 0,
+            }],
+        });
+        let mut local_ret = DataLockWaitsTableRetriever::new(
+            Arc::clone(&meta),
+            cols.clone(),
+            Arc::clone(&is),
+            None,
+            Some(local_store),
+            true,
+        );
+        let local_rows = local_ret.retrieve().await.unwrap();
+        assert_eq!(local_rows.len(), 1);
+        assert_eq!(local_rows[0][4].get_string(), local_digest_hex.as_bytes());
+        assert_eq!(
+            local_rows[0][5].get_string(),
+            b"select * from `csd5_local_hit`"
+        );
+
+        let mixed_store: Arc<dyn Storage> = Arc::new(MockLockWaitStore {
+            waits: vec![
+                DiagLockWaitEntry {
+                    txn: 1,
+                    wait_for_txn: 2,
+                    key_hash: 1,
+                    key: vec![0xab],
+                    resource_group_tag: local_tag,
+                    wait_time: 0,
+                },
+                DiagLockWaitEntry {
+                    txn: 3,
+                    wait_for_txn: 4,
+                    key_hash: 2,
+                    key: vec![0xcd],
+                    resource_group_tag: unknown_tag,
+                    wait_time: 0,
+                },
+            ],
+        });
+        let mut mixed_ret =
+            DataLockWaitsTableRetriever::new(meta, cols, is, None, Some(mixed_store), true);
+        let err = mixed_ret.retrieve().await.unwrap_err();
+        assert_eq!(err.code(), 1235, "expected 1235, got: {err}");
+        assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D12.13"));
+        assert!(err.to_string().contains("CSD8c"), "got: {err}");
+
+        // 5. resolve_loopback_addr handles hostnames (e.g. localhost) like Go net.ResolveTCPAddr.
+        let mut host_addr = "localhost:3930".to_owned();
+        let mut real_status = "10.0.0.5:20170".to_owned();
+        resolve_loopback_addr(&mut host_addr, &mut real_status);
+        assert_eq!(host_addr, "10.0.0.5:3930");
     }
 
     #[tokio::test]
