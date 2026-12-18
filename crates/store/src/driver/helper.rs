@@ -831,6 +831,9 @@ pub fn new_frame_item_from_region_key(key: &[u8]) -> Result<FrameItem, Error> {
                         frame.record_id = handle.int_value();
                     } else {
                         frame.index_name = "PRIMARY".to_owned();
+                        // Note: currently stores raw encoded column bytes rather than Go's decoded
+                        // datum strings; neither TIDB_HOT_REGIONS nor TIDB_HOT_REGIONS_HISTORY
+                        // surfaces `index_values`. Decode via datum codec before any table exposes it.
                         for col_idx in 0..handle.num_cols() {
                             let col_bytes = handle.encoded_col(col_idx);
                             frame

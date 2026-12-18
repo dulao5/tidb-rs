@@ -1198,17 +1198,20 @@ impl HotRegionsHistoryRetriever {
         if let Some(table_infos) = regions_table_infos.get(&(his_hot_region.region_id as i64)) {
             for table_info in table_infos {
                 let ms = his_hot_region.update_time;
-                // Match Go memtable_reader.go:849-853 (time.UnixMilli -> TypeTimestamp, MinFsp=0).
+                // Match Go memtable_reader.go:849-853: `time.UnixMilli` returns `time.Local` and
+                // `updateTimestamp.In(tz)` discards its return value, so `FromGoTime` takes the
+                // host-local wall clock regardless of the session `_tz`.
                 let update_ts = gotime::unix(
                     ms.div_euclid(1000),
                     ms.rem_euclid(1000) * gotime::MILLISECOND,
-                );
+                )
+                .in_loc(&gotime::local());
                 let update_time = new_time(from_go_time(&update_ts), mysql::TypeTimestamp, 0);
                 let (index_name_d, index_id_d) = if table_info.is_index
                     && let Some(idx) = &table_info.index
                 {
                     (
-                        new_string_datum(idx.name.o.to_ascii_uppercase()),
+                        new_string_datum(idx.name.o.to_uppercase()),
                         new_int_datum(idx.id),
                     )
                 } else {
@@ -1216,8 +1219,8 @@ impl HotRegionsHistoryRetriever {
                 };
                 rows.push(vec![
                     new_time_datum(update_time),
-                    new_string_datum(table_info.db.name.o.to_ascii_uppercase()),
-                    new_string_datum(table_info.table.name.o.to_ascii_uppercase()),
+                    new_string_datum(table_info.db.name.o.to_uppercase()),
+                    new_string_datum(table_info.table.name.o.to_uppercase()),
                     new_int_datum(table_info.table.id),
                     index_name_d,
                     index_id_d,
@@ -1226,7 +1229,7 @@ impl HotRegionsHistoryRetriever {
                     new_int_datum(his_hot_region.peer_id as i64),
                     new_int_datum(i64::from(his_hot_region.is_learner)),
                     new_int_datum(i64::from(his_hot_region.is_leader)),
-                    new_string_datum(his_hot_region.hot_region_type.to_ascii_uppercase()),
+                    new_string_datum(his_hot_region.hot_region_type.to_uppercase()),
                     new_int_datum(his_hot_region.hot_degree),
                     new_float64_datum(his_hot_region.flow_bytes),
                     new_float64_datum(his_hot_region.key_rate),
@@ -1982,6 +1985,9 @@ mod tests {
         ex_ok.hot_region_types.insert("read".to_owned());
         ex_ok.hot_region_types.insert("write".to_owned());
 
+        // Pass a non-UTC session time zone (UTC-05:00) to verify UPDATE_TIME follows Go's
+        // host-local `time.UnixMilli` wall clock (Go discards `updateTimestamp.In(tz)`).
+        let session_tz = gotime::fixed_zone("UTC-05:00", -5 * 3600);
         let mut hist_r = HotRegionsHistoryRetriever::new(
             Arc::clone(&hist_meta),
             all_cols,
@@ -1989,11 +1995,29 @@ mod tests {
             is,
             Some(Arc::clone(&store) as Arc<dyn Storage>),
             true,
-            gotime::utc(),
+            session_tz,
         );
         let hist_rows = hist_r.retrieve(&ctx).await.unwrap();
         // Heap orders pd2's ts=1700000001000 (write, idx_a) BEFORE pd1's ts=1700000002000 (read, record)!
         assert_eq!(hist_rows.len(), 2);
+        let assert_local_wall_clock = |actual: &tidb_types::time::Time, ms: i64| {
+            let expected = gotime::unix(
+                ms.div_euclid(1000),
+                ms.rem_euclid(1000) * gotime::MILLISECOND,
+            )
+            .in_loc(&gotime::local());
+            let (ey, em, ed) = expected.date();
+            let (eh, emin, es) = expected.clock();
+            assert_eq!(actual.year() as i64, ey);
+            assert_eq!(actual.month() as i64, em);
+            assert_eq!(actual.day() as i64, ed);
+            assert_eq!(actual.hour() as i64, eh);
+            assert_eq!(actual.minute() as i64, emin);
+            assert_eq!(actual.second() as i64, es);
+            assert_eq!(actual.fsp(), 0);
+        };
+        assert_local_wall_clock(&hist_rows[0][0].get_mysql_time(), 1_700_000_001_000);
+        assert_local_wall_clock(&hist_rows[1][0].get_mysql_time(), 1_700_000_002_000);
         assert_eq!(hist_rows[0][1].get_string(), b"TEST");
         assert_eq!(hist_rows[0][2].get_string(), b"T1");
         assert_eq!(hist_rows[0][4].get_string(), b"IDX_A");
