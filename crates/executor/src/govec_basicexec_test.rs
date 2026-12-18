@@ -581,14 +581,22 @@ async fn set_user_var(cfg: &Value) -> Result<Value, Error> {
             continue;
         }
         let mut chk = exec::new_first_chunk(e.as_ref());
-        let step1 = e.as_set_mut().unwrap().next_with_sctx(&mut sctx, &mut chk);
+        let step1 = e
+            .as_set_mut()
+            .unwrap()
+            .next_with_sctx(&mut sctx, &mut chk)
+            .await;
         if let Err(err) = step1 {
             let _ = e.close().await;
             errs.push(json!(err.to_string()));
             continue;
         }
         // Second Next must be a no-op (SetExecutor.done == true).
-        let step2 = e.as_set_mut().unwrap().next_with_sctx(&mut sctx, &mut chk);
+        let step2 = e
+            .as_set_mut()
+            .unwrap()
+            .next_with_sctx(&mut sctx, &mut chk)
+            .await;
         if let Err(err) = step2 {
             let _ = e.close().await;
             errs.push(json!(err.to_string()));
@@ -684,7 +692,7 @@ async fn run_one_set(sctx: &mut MockSession, sql: &str) -> String {
     }
     let mut chk = exec::new_first_chunk(e.as_ref());
     for _ in 0..2 {
-        if let Err(err) = e.as_set_mut().unwrap().next_with_sctx(sctx, &mut chk) {
+        if let Err(err) = e.as_set_mut().unwrap().next_with_sctx(sctx, &mut chk).await {
             let _ = e.close().await;
             return err.to_string();
         }
@@ -925,7 +933,11 @@ async fn prepare_exec(cfg: &Value) -> Result<Value, Error> {
                     continue;
                 }
                 let mut chk = exec::new_first_chunk(e.as_ref());
-                let r = e.as_set_mut().unwrap().next_with_sctx(&mut sctx, &mut chk);
+                let r = e
+                    .as_set_mut()
+                    .unwrap()
+                    .next_with_sctx(&mut sctx, &mut chk)
+                    .await;
                 let _ = e.close().await;
                 match r {
                     Ok(()) => errs.push(json!("")),
@@ -965,7 +977,7 @@ async fn prepare_exec(cfg: &Value) -> Result<Value, Error> {
                 drop(ctx);
                 let prep_exec = e.as_prepare_mut().unwrap();
                 prep_exec.base_mut().stats.release_stmt_ctx();
-                let r = prep_exec.next(&mut sctx);
+                let r = prep_exec.next(&mut sctx).await;
                 let _ = e.close().await;
                 match r {
                     Ok(()) => errs.push(json!("")),

@@ -1532,3 +1532,35 @@ rationale = "Reproducible runtime index-out-of-range panic (and multi-batch dige
 approver = "maintainer-9.3"
 approved = "2026-12-18"
 reopen = "Upstream fixes `dataLockWaitsTableRetriever.retrieve` (`pkg/executor/infoschema_reader.go:3167-3177`) to decode tags over the current batch slice `r.lockWaits[lockWaitsStart:lockWaitsEnd]` and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- Parallel HashAgg spill drops rows or panics for aggfuncs missing SerializePartialResult (D01.10 SP7a, #1248) ----
+
+[[ruling]]
+id = "R101"
+name = "parallel-hashagg-spill-missing-aggfunc-serializers"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/executor/src/aggfuncs/tests/spill.rs::spill_roundtrip_issue_1248_serializers"
+source = "#1248 (upstream-pitfall, go-bug-fixed); Constitution Art. 9.3 (maintainer confirmation 2026-12-18 on #1248 / #1271)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), `VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, `STDDEV_SAMP`, `APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE`, and `VECTOR` `FIRST_ROW`/`ANY_VALUE`/`MAX`/`MIN` inherit `baseAggFunc`'s empty `SerializePartialResult`/`DeserializePartialResult` (`pkg/executor/aggfuncs/aggfuncs.go:230-235`). When parallel HashAgg spills (`pkg/executor/aggregate/agg_hash_partial_worker.go:343-371`, `pkg/executor/aggregate/agg_spill.go:272-315`), `Chunk.NumRows()` is derived from column 0, so a spilled query with one of those aggfuncs in column 0 writes 0 rows to disk and silently drops all groups; placing `VECTOR` `FIRST_ROW`/`ANY_VALUE` in a non-zero column alongside a serialized column leaves its column empty and triggers an index-out-of-range panic (`ERROR 1105`). Reproduced live on Go TiDB v8.5.8 (`--store=unistore`, `tidb_mem_quota_query=25MB`, 100k groups, 2x2 concurrency, #1248): `VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP`/`APPROX_COUNT_DISTINCT`/`APPROX_PERCENTILE`/`VECTOR MAX`/`MIN` returned `actRows=0` (`disk=0 Bytes`) instead of 100k rows, and `VECTOR ANY_VALUE` next to `FIRST_ROW(k)` failed with `ERROR 1105 (HY000): runtime error: index out of range [0] with length 0`. `tidb-rs` implements real spill serialization/deserialization for all of those aggfuncs so spilled queries return the exact in-memory rows."
+rationale = "Reproducible silent row-loss (data correctness) and runtime panic bug in Go TiDB v8.5.8 where the same query succeeds and returns all rows in memory; spill files are node-local temporary storage without affecting cluster or storage wire interaction (Constitution Art. 1.2 & Art. 9.3)."
+approver = "maintainer-9.3"
+approved = "2026-12-18"
+reopen = "Upstream adds real `SerializePartialResult`/`DeserializePartialResult` implementations for `VAR_*`, `STDDEV_*`, `APPROX_*`, and `VECTOR` `FIRST_ROW`/`MAX`/`MIN` and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- Parallel HashAgg spill panics on JSON_ARRAYAGG(NULL) / JSON_OBJECTAGG(k, NULL) due to missing NilType (D01.10 SP7a, #1249) ----
+
+[[ruling]]
+id = "R102"
+name = "parallel-hashagg-spill-json-null-interface"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/executor/src/aggfuncs/tests/spill.rs::spill_roundtrip_issue_1249_json_null"
+source = "#1249 (upstream-pitfall, go-bug-fixed); Constitution Art. 9.3 (maintainer confirmation 2026-12-18 on #1249 / #1271)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), `serialization.SerializeInterface` (`pkg/util/serialization/serialization_util.go:205-207`) has no `nil` case and panics with `\"Agg spill encounters an unexpected interface type!\"`, which `recoveryHashAgg` (`pkg/executor/aggregate/agg_util.go:90-94`) surfaces to the client as `ERROR 1105`. Reproduced live on Go TiDB v8.5.8 (`--store=unistore`, `tidb_mem_quota_query=25MB`, 100k groups, 2x2 concurrency, #1249): `JSON_ARRAYAGG(NULL)` succeeds in memory but fails with `ERROR 1105 (HY000): Agg spill encounters an unexpected interface type!` once parallel HashAgg spills. `tidb-rs` adds `NilType = 9` (`SerializableInterface::Nil`) in `tidb-chunk::serialization` and handles SQL `NULL` values symmetrically in `JSON_ARRAYAGG` / `JSON_OBJECTAGG` spill serialization so spilled queries succeed and return the exact in-memory rows."
+rationale = "Reproducible panic on a valid query only when memory pressure triggers disk spill (availability defect) where Go's own in-memory path succeeds; spill format is node-local temporary storage without affecting cluster or storage wire interaction (Constitution Art. 1.2 & Art. 9.3)."
+approver = "maintainer-9.3"
+approved = "2026-12-18"
+reopen = "Upstream adds a `nil` case to `serialization.SerializeInterface` / `DeserializeInterface` (`pkg/util/serialization/serialization_util.go:205-207`) and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."

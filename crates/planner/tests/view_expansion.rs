@@ -536,6 +536,7 @@ fn plan_sql(
         domain_accessor: None,
         stats_handle: None,
         eval_subquery_first_row: None,
+        plan_cache_stale_read: None,
     };
     optimize_ast_node(&parts, &mut vars, &mut node_w, &*is_dyn)
 }
@@ -994,6 +995,7 @@ fn prepared_plan_cache_refreshes_definer_privileges_after_view_redefine() {
             domain_accessor: None,
             stats_handle: None,
             eval_subquery_first_row: None,
+            plan_cache_stale_read: None,
         };
         vars.set_stmt_ctx(Arc::new(new_stmt_ctx()));
         let param_exprs = tidb_planner::core::plan_cache::datums_to_const_exprs(&params);

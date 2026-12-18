@@ -11,7 +11,7 @@ pub mod serialization_util;
 
 pub use common_util::{
     BinaryJSONType, BoolLen, BoolType, ByteLen, DurationType, Float32Len, Float64Len, FloatType,
-    Int8Len, Int32Len, Int64Len, Int64Type, IntLen, InterfaceTypeCodeLen, JSONTypeCodeLen,
+    Int8Len, Int32Len, Int64Len, Int64Type, IntLen, InterfaceTypeCodeLen, JSONTypeCodeLen, NilType,
     OpaqueType, SerializableInterface, StringType, TimeDurationLen, TimeLen, TimeType, Uint8Len,
     Uint32Len, Uint64Len, Uint64Type, UnsafePointerLen,
 };
@@ -191,6 +191,7 @@ mod tests {
             SerializableInterface::Opaque(op.clone()),
             SerializableInterface::Time(tm),
             SerializableInterface::Duration(dur),
+            SerializableInterface::Nil,
         ];
 
         let mut buf = Vec::new();
@@ -237,6 +238,10 @@ mod tests {
         assert!(matches!(
             deserialize_interface(&mut pab),
             SerializableInterface::Duration(d) if d == dur
+        ));
+        assert!(matches!(
+            deserialize_interface(&mut pab),
+            SerializableInterface::Nil
         ));
         assert_eq!(pab.pos as usize, buf.len());
     }
