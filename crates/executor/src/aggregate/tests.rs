@@ -904,6 +904,65 @@ async fn hash_agg_action_on_exceed_priority_chains_once() {
     }
 }
 
+/// Regression test (D01.10 SP2 follow-up): cancelling/dropping an unparallel `HashAggExec::next`
+/// future while a chunk is checked out in a background spill write must not cause a subsequent
+/// `next()` on the same executor to panic, and `close()` must leave zero disk bytes behind.
+#[tokio::test]
+async fn hash_agg_unparallel_next_after_interrupted_spill_errors_not_panics() {
+    use std::future::Future;
+    use std::sync::atomic::Ordering;
+    use std::task::{Context, Poll, Waker};
+
+    let sctx = unparallel_ctx();
+    let ctx = exec_ctx(&sctx);
+    let tps = child_types();
+    let aggs = [desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false)];
+    let rows: Vec<(i64, f64)> = (0..16_384).map(|i| (i, i as f64)).collect();
+    let input: Vec<Chunk> = rows.chunks(256).flat_map(|c| batches(&[c])).collect();
+    let (mut e, _, _) = build_hash_agg(&sctx, input, None, vec![col(&tps[0], 0)], &aggs);
+
+    e.open(&ctx).await.unwrap();
+    // Force immediate spill mode so the first full chunk enters `spill_unprocessed_data` and
+    // checks out `child_result` into `spawn_spill_blocking`.
+    e.in_spill_mode.store(1, Ordering::SeqCst);
+
+    let mut out = new_chunk_with_capacity(&[tps[1].clone()], 32);
+    {
+        let mut fut = Box::pin(e.next(&ctx, &mut out));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut hit_pending = false;
+        for _ in 0..64 {
+            if matches!(fut.as_mut().poll(&mut cx), Poll::Pending) {
+                hit_pending = true;
+                break;
+            }
+        }
+        assert!(
+            hit_pending,
+            "expected next() to yield Pending while awaiting blocking spill I/O"
+        );
+        // Drop `fut` mid-spill to simulate task cancellation / query kill.
+    }
+
+    // Calling next() again on the same executor must return an Error, never panic.
+    let err = e
+        .next(&ctx, &mut out)
+        .await
+        .expect_err("next() after interrupted spill must return an error instead of panicking");
+    assert!(
+        err.to_string().contains("interrupted"),
+        "expected interrupted-spill error, got: {err}"
+    );
+
+    // Closing the executor must succeed and release disk tracking even if the cancelled
+    // background spill task is still finishing.
+    e.close().await.unwrap();
+    if let Some(dt) = &e.disk_tracker {
+        assert_eq!(dt.bytes_consumed(), 0);
+    }
+}
+
 // ---------------------------------------------------------------- HashAgg (Part B2)
 
 fn parallel_ctx(partial: i64, final_c: i64) -> MockSession {

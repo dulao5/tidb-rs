@@ -214,12 +214,12 @@ fn cmp_float64(x: f64, y: f64) -> isize {
 
 /// `partialResult4MaxMinXxx` for non-sliding MAX/MIN.
 #[derive(Debug)]
-struct PartialResult4MaxMin<T> {
-    val: T,
+pub(crate) struct PartialResult4MaxMin<T> {
+    pub(crate) val: T,
     // isNull is used to indicates:
     // 1. whether the partial result is the initialization value which should not be compared during evaluation;
     // 2. whether all the values of arg are all null, if so, we should return null as the default value for MAX/MIN.
-    is_null: bool,
+    pub(crate) is_null: bool,
 }
 
 /// `partialResult4MaxMinXxx` with the monotonic deque for sliding-window MAX/MIN.

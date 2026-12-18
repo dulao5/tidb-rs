@@ -23,19 +23,21 @@ use tidb_types::{MODE_HALF_UP, MyDecimal, decimal_add, decimal_sub};
 
 use super::aggfuncs::{
     AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, SlidingWindowAggFunc,
-    partial_result_mut,
+    deserialize_partial_result_common, partial_result_mut, partial_result_ref,
 };
+use super::spill_deserialize_helper::DeserializeHelper;
+use super::spill_serialize_helper::SerializeHelper;
 
 #[derive(Debug, Default)]
-struct PartialResult4SumFloat64 {
-    val: f64,
-    not_null_row_count: i64,
+pub(crate) struct PartialResult4SumFloat64 {
+    pub(crate) val: f64,
+    pub(crate) not_null_row_count: i64,
 }
 
 #[derive(Debug, Default)]
-struct PartialResult4SumDecimal {
-    val: MyDecimal,
-    not_null_row_count: i64,
+pub(crate) struct PartialResult4SumDecimal {
+    pub(crate) val: MyDecimal,
+    pub(crate) not_null_row_count: i64,
 }
 
 #[derive(Debug)]
@@ -123,6 +125,37 @@ impl AggFunc for BaseSum4Float64 {
         p2.not_null_row_count = p2.not_null_row_count.wrapping_add(count);
         Ok(())
     }
+
+    // go: baseSum4Float64.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4SumFloat64>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_sum_float64(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: baseSum4Float64.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl BaseSum4Float64 {
+    // go: baseSum4Float64.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4SumFloat64>(&mut pr);
+        if !helper.deserialize_partial_result4_sum_float64(result) {
+            return None;
+        }
+        Some(pr)
+    }
 }
 
 /// `sum4Float64`: `baseSum4Float64` and a `Slide` (part W).
@@ -181,6 +214,22 @@ macro_rules! forward_base_sum4_float64 {
                 dst: &mut PartialResult,
             ) -> Result<(), Error> {
                 self.base.merge_partial_result(sctx, src, dst)
+            }
+
+            // glue: baseSum4Float64.SerializePartialResult through the embedded struct (M-SELF)
+            fn serialize_partial_result(
+                &self,
+                partial_result: &PartialResult,
+                chk: &mut Chunk,
+                spill_helper: &mut SerializeHelper,
+            ) {
+                self.base
+                    .serialize_partial_result(partial_result, chk, spill_helper);
+            }
+
+            // glue: baseSum4Float64.DeserializePartialResult through the embedded struct (M-SELF)
+            fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+                self.base.deserialize_partial_result(src)
             }
 
             $(
@@ -336,9 +385,40 @@ impl AggFunc for Sum4Decimal {
         Ok(())
     }
 
+    // go: sum4Decimal.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4SumDecimal>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_sum_decimal(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: sum4Decimal.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+
     // glue: Go type assertion agg.(SlidingWindowAggFunc) (spec §5.1)
     fn as_sliding_window(&self) -> Option<&dyn SlidingWindowAggFunc> {
         Some(self)
+    }
+}
+
+impl Sum4Decimal {
+    // go: sum4Decimal.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4SumDecimal>(&mut pr);
+        if !helper.deserialize_partial_result4_sum_decimal(result) {
+            return None;
+        }
+        Some(pr)
     }
 }
 
