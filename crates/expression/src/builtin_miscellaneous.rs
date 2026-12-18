@@ -885,9 +885,9 @@ impl FunctionClass for SleepFunctionClass {
     }
 }
 
-#[expect(
+#[allow(
     clippy::disallowed_methods,
-    reason = "SLEEP() runs through ExprSessionVars::run_sleep_blocking, which the session wraps in block_in_place"
+    reason = "KNOWN HAZARD: SLEEP() goes through run_sleep_blocking, wrapped in block_in_place only under the steal topology; under --runtime-topology no-steal (current-thread workers) it blocks the worker and stalls other connections (tidb-rs#1270)"
 )]
 /// `doSleep` (Go `pkg/expression/builtin_miscellaneous_vec.go`).
 ///

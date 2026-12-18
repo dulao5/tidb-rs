@@ -2331,9 +2331,9 @@ impl SessionContext for SessionCore {
             eval_subquery_first_row: None,
         }
     }
-    #[expect(
+    #[allow(
         clippy::disallowed_methods,
-        reason = "Handle::block_on runs inside block_in_place; futures block_on only for subqueries that read no KV or outside any runtime"
+        reason = "KNOWN HAZARD: Handle::block_on runs inside block_in_place under the steal topology; the futures block_on branch is also reached by memtables that do HTTP I/O (e.g. information_schema.cluster_info), which hangs under --runtime-topology no-steal (tidb-rs#1270)"
     )]
     // glue: N2 lazy EvalSubqueryFirstRow hook builder
     fn build_eval_subquery_first_row(
