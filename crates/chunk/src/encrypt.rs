@@ -2,15 +2,16 @@
 //!
 //! Port of Go TiDB v8.5.8 `pkg/util/encrypt/aes_layer.go` (block D00.3, ported whole into its
 //! lowest user `tidb-chunk`, N0 rank 3): 1024-byte AES-128-CTR stream encryption layer for
-//! temporary spill files.
+//! temporary spill files, backed by RustCrypto `ctr::Ctr128BE<Aes128>`.
 
 use std::io;
-use std::sync::Arc;
 
 use aes::Aes128;
-use cipher::{BlockEncrypt, KeyInit};
+use cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 
 use crate::checksum::{ReadAt, WriteCloser};
+
+type Aes128Ctr128BE = ctr::Ctr128BE<Aes128>;
 
 /// Default encrypt block size in bytes (64 AES-128 blocks).
 pub const DEFAULT_ENCRYPT_BLOCK_SIZE: i64 = 1024;
@@ -19,51 +20,32 @@ const AES_BLOCK_SIZE: usize = 16;
 /// Exact Go `errInvalidBlockSize` message (`pkg/util/encrypt/aes_layer.go:28`).
 pub const ERR_INVALID_BLOCK_SIZE: &str = "invalid encrypt block size";
 
-/// Encrypts and decrypts spill file streams using AES-128 in big-endian counter (CTR) mode,
-/// matching Go's `crypto/cipher.NewCTR` byte-for-byte.
+/// Encrypts and decrypts spill file streams using AES-128 in 128-bit big-endian counter (CTR)
+/// mode (`ctr::Ctr128BE<Aes128>`), matching Go's `crypto/cipher.NewCTR` byte-for-byte.
+///
+/// Intentionally does not implement `Debug` so key material and nonces are never logged.
+#[derive(Clone)]
 pub struct CtrCipher {
-    block: Arc<Aes128>,
+    key: [u8; AES_BLOCK_SIZE],
     nonce: u64,
     encrypt_block_size: i64,
     aes_block_count: i64,
 }
 
-impl Clone for CtrCipher {
-    // glue: cheap Arc clone of expanded AES-128 key schedule
-    fn clone(&self) -> Self {
-        Self {
-            block: Arc::clone(&self.block),
-            nonce: self.nonce,
-            encrypt_block_size: self.encrypt_block_size,
-            aes_block_count: self.aes_block_count,
-        }
-    }
-}
-
-/// Big-endian 128-bit AES-128-CTR keystream generator matching Go `cipher.NewCTR`.
+/// Wrapper around audited RustCrypto `ctr::Ctr128BE<Aes128>` exposing Go `cipher.Stream` semantics.
 pub struct CtrStream {
-    block: Arc<Aes128>,
-    iv: [u8; AES_BLOCK_SIZE],
-    keystream: [u8; AES_BLOCK_SIZE],
-    ks_pos: usize,
+    inner: Aes128Ctr128BE,
 }
 
 impl CtrStream {
     // glue: Go cipher.Stream.XORKeyStream (in-place)
     pub fn xor_key_stream(&mut self, data: &mut [u8]) {
-        for byte in data.iter_mut() {
-            if self.ks_pos == AES_BLOCK_SIZE {
-                let mut block = aes::Block::from(self.iv);
-                self.block.encrypt_block(&mut block);
-                self.keystream.copy_from_slice(&block);
-                // Big-endian 128-bit counter increment (matches Go crypto/cipher/ctr.go).
-                let next = u128::from_be_bytes(self.iv).wrapping_add(1);
-                self.iv = next.to_be_bytes();
-                self.ks_pos = 0;
-            }
-            *byte ^= self.keystream[self.ks_pos];
-            self.ks_pos += 1;
-        }
+        self.inner.apply_keystream(data);
+    }
+
+    // glue: seek stream position by byte offset relative to initial IV
+    pub fn seek_bytes(&mut self, byte_offset: u128) {
+        self.inner.seek(byte_offset);
     }
 }
 
@@ -74,12 +56,10 @@ pub fn new_ctr_cipher() -> io::Result<CtrCipher> {
 }
 
 /// Returns a [`CtrCipher`] with a custom `encrypt_block_size` (must be a positive multiple of 16).
-// go: NewCtrCipherWithBlockSize L1
+// go: NewCtrCipherWithBlockSize L2 (also rejects encrypt_block_size <= 0 to prevent division by zero in Reader::read_at)
 pub fn new_ctr_cipher_with_block_size(encrypt_block_size: i64) -> io::Result<CtrCipher> {
     let mut key = [0u8; AES_BLOCK_SIZE];
     getrandom::fill(&mut key).map_err(|e| io::Error::other(e.to_string()))?;
-    let block = Aes128::new_from_slice(&key)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     if encrypt_block_size <= 0 || encrypt_block_size % (AES_BLOCK_SIZE as i64) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -91,7 +71,7 @@ pub fn new_ctr_cipher_with_block_size(encrypt_block_size: i64) -> io::Result<Ctr
     // Match Go `rand.Int(rand.Reader, big.NewInt(math.MaxInt64))`: non-negative 63-bit nonce.
     let nonce = u64::from_be_bytes(nonce_bytes) & (i64::MAX as u64);
     Ok(CtrCipher {
-        block: Arc::new(block),
+        key,
         nonce,
         encrypt_block_size,
         aes_block_count: encrypt_block_size / (AES_BLOCK_SIZE as i64),
@@ -99,23 +79,33 @@ pub fn new_ctr_cipher_with_block_size(encrypt_block_size: i64) -> io::Result<Ctr
 }
 
 impl CtrCipher {
-    /// Returns a [`CtrStream`] positioned at AES block counter `counter`.
+    /// Returns a [`CtrStream`] positioned at AES block counter `counter` (using `seek` over
+    /// `nonce || 0` so 128-bit big-endian counter arithmetic handles carries identically to Go
+    /// `crypto/cipher.NewCTR`).
     // go: CtrCipher.stream L1
     pub fn stream(&self, counter: u64) -> CtrStream {
         let mut iv = [0u8; AES_BLOCK_SIZE];
         iv[..8].copy_from_slice(&self.nonce.to_be_bytes());
-        iv[8..].copy_from_slice(&counter.to_be_bytes());
-        CtrStream {
-            block: Arc::clone(&self.block),
-            iv,
-            keystream: [0u8; AES_BLOCK_SIZE],
-            ks_pos: AES_BLOCK_SIZE,
+        let mut inner = Aes128Ctr128BE::new(&self.key.into(), &iv.into());
+        if counter != 0 {
+            inner.seek(u128::from(counter) * (AES_BLOCK_SIZE as u128));
         }
+        CtrStream { inner }
     }
 
     // glue: accessor for block size
     pub fn encrypt_block_size(&self) -> i64 {
         self.encrypt_block_size
+    }
+
+    #[cfg(test)]
+    fn from_fixed_parts(key: [u8; AES_BLOCK_SIZE], nonce: u64, encrypt_block_size: i64) -> Self {
+        Self {
+            key,
+            nonce,
+            encrypt_block_size,
+            aes_block_count: encrypt_block_size / (AES_BLOCK_SIZE as i64),
+        }
     }
 }
 
@@ -305,6 +295,7 @@ mod tests {
     use std::io::Write;
     use std::sync::Arc;
 
+    use cipher::{BlockEncrypt, KeyInit};
     use parking_lot::Mutex;
 
     use super::*;
@@ -342,6 +333,132 @@ mod tests {
             let n = p.len().min(g.len() - off);
             p[..n].copy_from_slice(&g[off..off + n]);
             Ok(n)
+        }
+    }
+
+    #[test]
+    fn nist_sp_800_38a_f5_1_ctr_aes128_known_answer_and_low64_carry() {
+        // NIST SP 800-38A Appendix F.5.1 (CTR-AES128.Encrypt):
+        // Key:     2b7e151628aed2a6abf7158809cf4f3c
+        // InitCtr: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+        let key: [u8; 16] = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        let nonce: u64 = 0xf0f1_f2f3_f4f5_f6f7;
+        let counter: u64 = 0xf8f9_fafb_fcfd_feff;
+        let plaintext: [u8; 64] = [
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
+            0x17, 0x2a, 0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac,
+            0x45, 0xaf, 0x8e, 0x51, 0x30, 0xc8, 0x1c, 0x46, 0xa3, 0x5c, 0xe4, 0x11, 0xe5, 0xfb,
+            0xc1, 0x19, 0x1a, 0x0a, 0x52, 0xef, 0xf6, 0x9f, 0x24, 0x45, 0xdf, 0x4f, 0x9b, 0x17,
+            0xad, 0x2b, 0x41, 0x7b, 0xe6, 0x6c, 0x37, 0x10,
+        ];
+        let expected_ciphertext: [u8; 64] = [
+            0x87, 0x4d, 0x61, 0x91, 0xb6, 0x20, 0xe3, 0x26, 0x1b, 0xef, 0x68, 0x64, 0x99, 0x0d,
+            0xb6, 0xce, 0x98, 0x06, 0xf6, 0x6b, 0x79, 0x70, 0xfd, 0xff, 0x86, 0x17, 0x18, 0x7b,
+            0xb9, 0xff, 0xfd, 0xff, 0x5a, 0xe4, 0xdf, 0x3e, 0xdb, 0xd5, 0xd3, 0x5e, 0x5b, 0x4f,
+            0x09, 0x02, 0x0d, 0xb0, 0x3e, 0xab, 0x1e, 0x03, 0x1d, 0xda, 0x2f, 0xbe, 0x03, 0xd1,
+            0x79, 0x21, 0x70, 0xa0, 0xf3, 0x00, 0x9c, 0xee,
+        ];
+
+        let ctr = CtrCipher::from_fixed_parts(key, nonce, DEFAULT_ENCRYPT_BLOCK_SIZE);
+        let mut buf = plaintext;
+        let mut stream = ctr.stream(counter);
+        stream.xor_key_stream(&mut buf);
+        assert_eq!(buf, expected_ciphertext);
+
+        // Also verify byte-split streaming produces the exact same NIST vector.
+        let mut split_buf = plaintext;
+        let mut stream2 = ctr.stream(counter);
+        stream2.xor_key_stream(&mut split_buf[..7]);
+        stream2.xor_key_stream(&mut split_buf[7..25]);
+        stream2.xor_key_stream(&mut split_buf[25..]);
+        assert_eq!(split_buf, expected_ciphertext);
+
+        // Low-64 -> high-64 carry test (matches Go crypto/cipher.NewCTR 128-bit BE increment):
+        // Start at nonce = 0x0000000000000001, counter = u64::MAX - 1.
+        // Block 0: counter = 0x0000000000000001_fffffffffffffffe
+        // Block 1: counter = 0x0000000000000001_ffffffffffffffff
+        // Block 2: counter = 0x0000000000000002_0000000000000000 (carry into high 64 bits!)
+        let aes = Aes128::new(&key.into());
+        let ecb_block = |hi: u64, lo: u64| -> [u8; 16] {
+            let mut iv = [0u8; 16];
+            iv[..8].copy_from_slice(&hi.to_be_bytes());
+            iv[8..].copy_from_slice(&lo.to_be_bytes());
+            let mut b = aes::Block::from(iv);
+            aes.encrypt_block(&mut b);
+            b.into()
+        };
+
+        let carry_ctr = CtrCipher::from_fixed_parts(key, 1, DEFAULT_ENCRYPT_BLOCK_SIZE);
+        let mut zeros = [0u8; 48];
+        carry_ctr.stream(u64::MAX - 1).xor_key_stream(&mut zeros);
+        assert_eq!(&zeros[0..16], &ecb_block(1, u64::MAX - 1));
+        assert_eq!(&zeros[16..32], &ecb_block(1, u64::MAX));
+        assert_eq!(&zeros[32..48], &ecb_block(2, 0));
+    }
+
+    #[test]
+    fn fixed_key_nonce_read_at_offset_uses_counter_k_times_64() {
+        let key: [u8; 16] = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        let nonce: u64 = 0x0123_4567_89ab_cdef;
+        let ctr = CtrCipher::from_fixed_parts(key, nonce, DEFAULT_ENCRYPT_BLOCK_SIZE);
+
+        let plaintext: Vec<u8> = (0..4096usize)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let f = MemFile::default();
+        let mut w = new_writer(f.clone(), ctr.clone());
+        w.write_all(&plaintext).unwrap();
+        w.close().unwrap();
+
+        let raw = f.buf.lock().clone();
+        assert_eq!(raw.len(), 4096);
+
+        // Independently verify each 1024-byte encrypt block k uses AES block counter k * 64.
+        let aes = Aes128::new(&key.into());
+        for k in 0..4u64 {
+            let block_start = (k * 1024) as usize;
+            let mut expected_block = plaintext[block_start..block_start + 1024].to_vec();
+            for blk_idx in 0..64u64 {
+                let mut iv = [0u8; 16];
+                iv[..8].copy_from_slice(&nonce.to_be_bytes());
+                iv[8..].copy_from_slice(&(k * 64 + blk_idx).to_be_bytes());
+                let mut ks = aes::Block::from(iv);
+                aes.encrypt_block(&mut ks);
+                let off = (blk_idx * 16) as usize;
+                for j in 0..16 {
+                    expected_block[off + j] ^= ks[j];
+                }
+            }
+            assert_eq!(
+                &raw[block_start..block_start + 1024],
+                expected_block.as_slice(),
+                "encrypt block k={k} did not use counter k*64"
+            );
+        }
+
+        // Verify Reader::read_at at arbitrary offsets k*1024 + r decrypts using counter k*64.
+        let reader = new_reader(f, ctr);
+        for &(k, r, len) in &[
+            (0u64, 0usize, 32usize),
+            (1, 0, 64),
+            (1, 13, 37),
+            (2, 1000, 50), // spans block 2 -> block 3
+            (3, 511, 200),
+        ] {
+            let off = k * 1024 + r as u64;
+            let mut out = vec![0u8; len];
+            assert_eq!(reader.read_at(&mut out, off).unwrap(), len);
+            assert_eq!(
+                out.as_slice(),
+                &plaintext[off as usize..off as usize + len],
+                "ReadAt mismatch at k={k}, r={r}, len={len}"
+            );
         }
     }
 
