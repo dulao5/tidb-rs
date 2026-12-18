@@ -13,8 +13,11 @@
 //!   `NoSteal`-safe), flushes remaining worker heaps on EOF, and streams results either directly
 //!   from a single spilled file (`GenerateTopNResultsWhenSpillOnlyOnce`) or through a batched
 //!   offloaded `MultiWayMerger<DiskSource>` (`generateResultWithMultiWayMerge`).
-//! - The rank top-n (`RankInfo`, a top-n over rows already ordered by a prefix) is tracked
-//!   separately (D12.5) and remains a boundary stub.
+//! - The rank top-n (`RankInfo`, a top-n over rows already ordered by a prefix of the sort
+//!   key: the planner's `PrefixCol` of the partial-order top-n) loads rows until the prefix
+//!   of the last needed row ends, then sorts them; `executeRankTopN` runs inline like
+//!   `executeTopN`. Those rows can be the whole table, so more than one batch of them is
+//!   sorted in batches with checkpoints and merged (N3-A1 §3.1 item 5, spec §8.2).
 
 // Go identifiers for package constants (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
@@ -26,21 +29,30 @@ use std::sync::atomic::Ordering;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::errors;
 use tidb_base::gostd::sort::sort;
+use tidb_base::mysql;
 use tidb_chunk::chunk::Chunk;
+use tidb_chunk::list::RowPtr;
 use tidb_chunk::row::{Row, RowHandle};
-use tidb_expression::ExprRef;
+use tidb_codec::codec::encode_hash_chunk_row_idx;
+use tidb_expression::{Expr, ExprRef};
 use tidb_memory::action::{ActionOnExceed, ActionRef};
 use tidb_memory::tracker::{Tracker, new_tracker};
+use tidb_parser::types::FieldType;
 use tidb_planner::core::physical_plans::PhysicalLimit;
+use tidb_planner::ranger::ranger::cut_datum_by_prefix_len;
+use tidb_runtime::CheckpointStride;
 use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
+use tidb_types::collate::{Collator, get_collator};
+use tidb_types::context::Context as TypeContext;
+use tidb_types::datum::{Datum, GoValue};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::heap;
 use super::multi_way_merge::{DiskSource, MultiWayMerger, new_multi_way_merger};
+use super::parallel_sort_worker::{MAX_SORTED_ROWS_PER_BATCH, MERGE_CHECKPOINT_STRIDE};
 use super::sort::{SortExec, SortKeys, Spawner};
 use super::sort_util::{
     DataInDiskByChunks, DoneGuard, FinishCh, RowWithError, WaitGroup, new_finish_ch,
@@ -59,12 +71,30 @@ use crate::internal::exec::executor::{
 /// `topNCompactionFactor`.
 const topNCompactionFactor: usize = 4;
 
-/// `rankInfo`: the prefix keys of a rank top-n (not in this part; only the fields the
-/// builder sets are kept).
+/// The rows the rank top-n sorts at once before a checkpoint (N3-A1 §3.1 item 5): the
+/// parallel sort's batch cap (`MAX_SORTED_ROWS_PER_BATCH`, #371). Up to this many loaded rows
+/// are sorted as Go does; more are sorted in batches and merged (spec §8.2).
+// glue: N3-A1 §3.1 item 5 (the batch of the rank top-n's sort, spec §8.2)
+pub const RANK_TOP_N_ROWS_PER_BATCH: usize = MAX_SORTED_ROWS_PER_BATCH;
+
+/// `truncateKey`: one prefix key of a row (`val` is the key's bytes, Go's string).
+#[derive(Clone, PartialEq, Eq, Default)]
+struct TruncateKey {
+    val: Vec<u8>,
+    is_null: bool,
+}
+
+/// `rankInfo`: the prefix keys of a rank top-n.
 #[derive(Default)]
 pub struct RankInfo {
     pub truncate_key_exprs: Vec<ExprRef>,
+    truncate_field_types: Vec<FieldType>,
+    /// `nil` (`None`) for a key that is not a string.
+    truncate_field_collators: Vec<Option<&'static dyn Collator>>,
+    truncate_key_col_idxs: Vec<usize>,
     pub truncate_key_prefix_char_counts: Vec<isize>,
+    prev_truncate_keys: Vec<TruncateKey>,
+    truncate_key_count: usize,
 }
 
 /// Pull-driven output state machine for [`TopNExec::next`], avoiding unbounded result buffering
@@ -74,6 +104,9 @@ enum TopNOutputState {
     NotStarted,
     /// Streaming remaining rows from `self.chk_heap` (`row_ptrs[idx..]`).
     InMemory,
+    /// Streaming remaining rows of a RankTopN from `self.chk_heap` (`row_ptrs[idx..total_limit]`),
+    /// without mid-output spill checks (Go `executeRankTopN` does not spill).
+    RankInMemory,
     /// Streaming from a single spilled `DataInDiskByChunks` (`GenerateTopNResultsWhenSpillOnlyOnce`).
     SpillOnlyOnce {
         in_disk: Arc<DataInDiskByChunks>,
@@ -144,6 +177,10 @@ pub struct TopNExec {
     /// ColumnIdxsUsedByChild keep column indexes of child executor used for inline projection.
     pub column_idxs_used_by_child: Vec<usize>,
 
+    /// `typeCtx`: the statement's type context, taken in `Open` for a rank top-n (`None` is
+    /// Go's zero value, never read then).
+    type_ctx: Option<TypeContext>,
+
     pub rank_info: RankInfo,
 
     /// Optional per-instance override for `EnableTmpStorageOnOOM` so parallel unit tests can
@@ -179,6 +216,7 @@ pub fn new_top_n_exec(sort: SortExec, limit: PhysicalLimit, concurrency: isize) 
         is_spill_triggered_in_stage2_for_test: false,
         concurrency,
         column_idxs_used_by_child: Vec::new(),
+        type_ctx: None,
         rank_info: RankInfo::default(),
         #[cfg(test)]
         enable_tmp_storage_override: None,
@@ -301,12 +339,13 @@ impl TopNExec {
         }
 
         if !self.rank_info.truncate_key_exprs.is_empty() {
-            if let Err(err) = self.load_chunks_until_total_limit_for_rank_top_n(ctx) {
+            if let Err(err) = self.load_chunks_until_total_limit_for_rank_top_n(ctx).await {
                 self.finish_output_and_retire();
                 return Err(err);
             }
 
-            self.execute_rank_top_n();
+            // Go runs it on a goroutine; here it runs inline (see the file comment).
+            self.execute_rank_top_n(ctx).await;
         } else {
             if let Err(err) = self.load_chunks_until_total_limit(ctx).await {
                 self.finish_output_and_retire();
@@ -321,7 +360,7 @@ impl TopNExec {
         Ok(())
     }
 
-    // go: TopNExec.initBeforeLoadingChunks L2 (the rank top-n stops with Blocked, see the comment in the body)
+    // go: TopNExec.initBeforeLoadingChunks L1 [M-IFACE]
     fn init_before_loading_chunks(&mut self) -> Result<(), Error> {
         let eval_ctx = self.sort_expr_eval_ctx();
         self.sort.init_compare_funcs(eval_ctx.as_ref())?;
@@ -329,8 +368,37 @@ impl TopNExec {
         self.sort.build_key_columns()?;
 
         if !self.rank_info.truncate_key_exprs.is_empty() {
-            // glue: stub, blocked-by:D12.5 (the rank top-n: the collators and column indexes of the prefix keys)
-            return Err(blocked("D12.5", "the rank top-n"));
+            let rank_info = &mut self.rank_info;
+            rank_info.truncate_key_count = rank_info.truncate_key_exprs.len();
+            rank_info.truncate_field_collators = Vec::with_capacity(rank_info.truncate_key_count);
+            rank_info.truncate_field_types = Vec::with_capacity(rank_info.truncate_key_count);
+            rank_info.truncate_key_col_idxs = Vec::with_capacity(rank_info.truncate_key_count);
+            for i in 0..rank_info.truncate_key_exprs.len() {
+                let field_type = rank_info.truncate_key_exprs[i]
+                    .get_type(eval_ctx.as_ref())
+                    .into_owned();
+                match field_type.get_type() {
+                    mysql::TypeVarchar
+                    | mysql::TypeVarString
+                    | mysql::TypeString
+                    | mysql::TypeBlob
+                    | mysql::TypeTinyBlob
+                    | mysql::TypeMediumBlob
+                    | mysql::TypeLongBlob => {
+                        let collate_name = field_type.get_collate();
+                        rank_info
+                            .truncate_field_collators
+                            .push(Some(get_collator(collate_name)));
+                    }
+                    _ => rank_info.truncate_field_collators.push(None),
+                }
+                rank_info.truncate_field_types.push(field_type);
+
+                match rank_info.truncate_key_exprs[i].as_ref() {
+                    Expr::Column(col) => rank_info.truncate_key_col_idxs.push(col.index as usize),
+                    _ => return Err(Error::plain("Get unexpected expression")),
+                }
+            }
         }
 
         let ret_types = self.ret_field_types().to_vec();
@@ -394,12 +462,137 @@ impl TopNExec {
         self.heap_mut().init_ptrs()
     }
 
-    // glue: stub of TopNExec.loadChunksUntilTotalLimitForRankTopN, blocked-by:D12.5 (the rank top-n)
-    fn load_chunks_until_total_limit_for_rank_top_n(
+    // go: TopNExec.loadChunksUntilTotalLimitForRankTopN L2 (failpoint TopNRandomFail not ported: no failpoints; the list's error is returned [M-MEM])
+    async fn load_chunks_until_total_limit_for_rank_top_n(
         &mut self,
-        _ctx: &ExecCtx,
+        ctx: &ExecCtx,
     ) -> Result<(), Error> {
-        Err(blocked("D12.5", "the rank top-n"))
+        self.init_before_loading_chunks()?;
+
+        let mut need_more_chunks = true;
+        while (self.heap().chunks().len() as u64) < self.heap().total_limit || need_more_chunks {
+            let mut src_chk = try_new_cache_chunk(self.child());
+            exec::next(ctx, self.child_mut(), &mut src_chk).await?;
+            if src_chk.num_rows() == 0 {
+                break;
+            }
+
+            let end_idx = self.find_end_idx(&src_chk)?;
+
+            if end_idx < src_chk.num_rows() {
+                src_chk.truncate_to(end_idx);
+
+                // Truncation means that we have found the end row
+                // and unnecessary to receive more chunks
+                need_more_chunks = false;
+            }
+
+            if src_chk.num_rows() > 0 {
+                self.heap_mut().chunks_mut().add(src_chk)?;
+            }
+        }
+
+        self.heap_mut().init_ptrs()
+    }
+
+    // go: TopNExec.getPrefixKeys L1 [M-ERR]
+    fn get_prefix_keys(&self, row: Row<'_>) -> Result<Vec<TruncateKey>, Error> {
+        let rank_info = &self.rank_info;
+        let mut tmp_datum = Datum::default();
+        let mut prefix_keys = Vec::with_capacity(rank_info.truncate_key_count);
+        for i in 0..rank_info.truncate_field_collators.len() {
+            if row.is_null(rank_info.truncate_key_col_idxs[i]) {
+                prefix_keys.push(TruncateKey {
+                    val: Vec::new(),
+                    is_null: true,
+                });
+                continue;
+            }
+            if rank_info.truncate_key_prefix_char_counts[i] == -1 {
+                let type_ctx = self
+                    .type_ctx
+                    .as_ref()
+                    .expect("Open took the type context of a rank top-n");
+                let (_, bytes) = encode_hash_chunk_row_idx(
+                    type_ctx,
+                    row,
+                    &rank_info.truncate_field_types[i],
+                    rank_info.truncate_key_col_idxs[i],
+                )?;
+                prefix_keys.push(TruncateKey {
+                    val: bytes.into_owned(),
+                    is_null: false,
+                });
+            } else {
+                let Some(collator) = rank_info.truncate_field_collators[i] else {
+                    return Err(Error::plain(format!("Get nil collator at idx {i}")));
+                };
+                let key = row.get_string(rank_info.truncate_key_col_idxs[i]);
+                tmp_datum.set_value(
+                    GoValue::String(key.to_vec()),
+                    &rank_info.truncate_field_types[i],
+                );
+                cut_datum_by_prefix_len(
+                    &mut tmp_datum,
+                    rank_info.truncate_key_prefix_char_counts[i],
+                    &rank_info.truncate_field_types[i],
+                );
+                prefix_keys.push(TruncateKey {
+                    val: collator.key(tmp_datum.get_string()),
+                    is_null: false,
+                });
+            }
+        }
+        Ok(prefix_keys)
+    }
+
+    // go: TopNExec.findEndIdx L1 [M-ERR]
+    fn find_end_idx(&mut self, chk: &Chunk) -> Result<usize, Error> {
+        let mut idx: isize = 0;
+        let row_cnt = chk.num_rows() as isize;
+        let saved_row_count = self.heap().chunks().len() as isize;
+        let total_limit = self.heap().total_limit as isize;
+
+        let total_recv_row_cnt = saved_row_count + row_cnt;
+        if total_recv_row_cnt <= total_limit {
+            // Fast path
+            if total_recv_row_cnt == total_limit {
+                self.rank_info.prev_truncate_keys =
+                    self.get_prefix_keys(chk.get_row((row_cnt - 1) as usize))?;
+            }
+            return Ok(row_cnt as usize);
+        }
+
+        if saved_row_count < total_limit {
+            idx = total_limit - saved_row_count;
+            self.rank_info.prev_truncate_keys =
+                self.get_prefix_keys(chk.get_row((idx - 1) as usize))?;
+        }
+
+        // Now, len(e.prevPrefixKeys) must be greater than 0 when we reach to here
+
+        let last_row_prefix_keys = self.get_prefix_keys(chk.get_row((row_cnt - 1) as usize))?;
+
+        if last_row_prefix_keys == self.rank_info.prev_truncate_keys {
+            // Fast path: if the last row in the chunk is equal to the current prefix key,
+            // we can skip check and keep the whole chunk
+            return Ok(row_cnt as usize);
+        }
+
+        // Rows in the input chunk are ordered by the same sort key.
+        // So rows with the same truncate key are contiguous and we can
+        // binary search the first row whose truncate key differs.
+        let (mut left, mut right) = (idx, row_cnt);
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let current_prefix_keys = self.get_prefix_keys(chk.get_row(mid as usize))?;
+            if current_prefix_keys == self.rank_info.prev_truncate_keys {
+                left = mid + 1;
+            } else {
+                right = mid;
+            }
+        }
+        Ok(left as usize)
     }
 
     // go: TopNExec.executeTopNWhenNoSpillTriggered L2 (failpoint TopNRandomFail not ported: no failpoints; the heap's errors are returned [M-MEM])
@@ -713,13 +906,91 @@ impl TopNExec {
         self.generate_top_n_results(ctx).await
     }
 
-    // glue: stub of TopNExec.executeRankTopN, blocked-by:D12.5 (the rank top-n)
-    fn execute_rank_top_n(&mut self) {
-        self.result_channel.push_back(RowWithError {
-            row: None,
-            err: Some(blocked("D12.5", "the rank top-n")),
-        });
-        self.finish_output_and_retire();
+    /// Runs on the executor's task (Go: a goroutine started by `fetchChunks`); the result
+    /// queue is closed when it returns, as Go's deferred `close`.
+    ///
+    /// The loaded rows run to the end of the limit row's prefix group, which can be the whole
+    /// table, so the one `slices.SortFunc` of Go would run without a checkpoint (N3-A1 §3.1
+    /// item 5). Up to [`RANK_TOP_N_ROWS_PER_BATCH`] rows are sorted as Go does; more are
+    /// sorted in batches with a checkpoint after each and merged (`sort_rank_top_n_rows`), and
+    /// the kill error of a checkpoint goes to the result queue.
+    // go: TopNExec.executeRankTopN L2 (runs inline, no recover; more rows than one batch are sorted in batches and merged with checkpoints, spec §8.2 [M-GO, M-CH, M-PANIC, M-KILL])
+    async fn execute_rank_top_n(&mut self, ctx: &ExecCtx) {
+        // The input rows are prefix-ordered, it's
+        // unnecessary to receive more chunks as we
+        // have received all chunks now.
+        if let Err(err) = self.sort_rank_top_n_rows(ctx).await {
+            self.result_channel.push_back(RowWithError {
+                row: None,
+                err: Some(err),
+            });
+            self.finish_output_and_retire();
+            return;
+        }
+
+        let limit = usize::try_from(self.heap().total_limit).unwrap_or(usize::MAX);
+        self.heap_mut().row_ptrs.truncate(limit);
+        self.retire_spill_action();
+        if self.heap().idx >= self.heap().row_ptrs.len() {
+            self.finish_output_and_retire();
+        } else {
+            self.output_state = TopNOutputState::RankInMemory;
+        }
+    }
+
+    /// `slices.SortFunc(e.chkHeap.rowPtrs, e.chkHeap.keyColumnsCompare)` of
+    /// `executeRankTopN`, with checkpoints. Up to one batch of rows: Go's sort (the same
+    /// pdqsort). More: each batch of [`RANK_TOP_N_ROWS_PER_BATCH`] rows is sorted with a
+    /// checkpoint after it (as the parallel sort's batches, #371), then the sorted batches are
+    /// merged (a row of an earlier batch first among equal keys) with a checkpoint every
+    /// [`MERGE_CHECKPOINT_STRIDE`] rows, until the `totalLimit` rows `executeRankTopN` can emit
+    /// (`rowPtrs` keeps only those). Rows with equal sort keys may then come in another order
+    /// than Go's single sort (spec §8.4).
+    // glue: N3-A1 §3.1 item 5 (the checkpoints of the rank top-n's sort, spec §8.2)
+    async fn sort_rank_top_n_rows(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        let mut row_ptrs = std::mem::take(&mut self.heap_mut().row_ptrs);
+        if row_ptrs.len() <= RANK_TOP_N_ROWS_PER_BATCH {
+            let chk_heap = self.heap();
+            sort(&mut row_ptrs, |&a, &b| {
+                chk_heap.key_columns_compare(a, b) < 0
+            });
+            self.heap_mut().row_ptrs = row_ptrs;
+            return Ok(());
+        }
+
+        let mut runs: Vec<&[RowPtr]> = Vec::new();
+        for batch in row_ptrs.chunks_mut(RANK_TOP_N_ROWS_PER_BATCH) {
+            let chk_heap = self.heap();
+            sort(batch, |&a, &b| chk_heap.key_columns_compare(a, b) < 0);
+            ctx.checkpoint().await?;
+        }
+        for batch in row_ptrs.chunks(RANK_TOP_N_ROWS_PER_BATCH) {
+            runs.push(batch);
+        }
+
+        let want = (self.heap().total_limit).min(row_ptrs.len() as u64) as usize;
+        let mut merged = Vec::with_capacity(want);
+        let mut cursors = vec![0usize; runs.len()];
+        let mut stride = CheckpointStride::new(MERGE_CHECKPOINT_STRIDE);
+        while merged.len() < want {
+            stride.checkpoint(ctx).await?;
+            let chk_heap = self.heap();
+            let mut min_run: Option<usize> = None;
+            for (r, run) in runs.iter().enumerate() {
+                let Some(&ptr) = run.get(cursors[r]) else {
+                    continue;
+                };
+                match min_run {
+                    Some(m) if chk_heap.key_columns_compare(ptr, runs[m][cursors[m]]) >= 0 => {}
+                    _ => min_run = Some(r),
+                }
+            }
+            let m = min_run.expect("fewer rows than totalLimit are left in the batches");
+            merged.push(runs[m][cursors[m]]);
+            cursors[m] += 1;
+        }
+        self.heap_mut().row_ptrs = merged;
+        Ok(())
     }
 
     /// Streams up to `req.required_rows() - req.num_rows()` rows from the in-memory sorted heap
@@ -1082,6 +1353,17 @@ impl TopNExec {
         first_err
     }
 
+    /// SetTruncateKeyMetasForTest sets truncate key fields for testing the RankTopN path.
+    // go: TopNExec.SetTruncateKeyMetasForTest L1
+    pub fn set_truncate_key_metas_for_test(
+        &mut self,
+        truncate_key_exprs: Vec<ExprRef>,
+        truncate_key_char_counts: Vec<isize>,
+    ) {
+        self.rank_info.truncate_key_exprs = truncate_key_exprs;
+        self.rank_info.truncate_key_prefix_char_counts = truncate_key_char_counts;
+    }
+
     // glue: e.Children(0)
     fn child(&self) -> &dyn Executor {
         self.sort.base.base.meta.all_children()[0].as_ref()
@@ -1140,7 +1422,7 @@ impl Executor for TopNExec {
     }
 
     /// Open implements the Executor Open interface.
-    // go: TopNExec.Open L2 (registers TopNSpillAction on session_mem_tracker with FinalDetach; cleans up prior state on reopen-without-Close; rank top-n remains a D12.5 stub)
+    // go: TopNExec.Open L2 (registers TopNSpillAction on session_mem_tracker with FinalDetach; cleans up prior state on reopen-without-Close)
     async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         if self.finish_ch.is_some()
             || self.spill_helper.is_some()
@@ -1151,11 +1433,7 @@ impl Executor for TopNExec {
         }
 
         if !self.rank_info.truncate_key_prefix_char_counts.is_empty() {
-            // `e.typeCtx` of the rank top-n. It stops here, before the child opens, so the
-            // statement has read nothing yet (a boundary after Open would end it on this
-            // node instead of handing it to Go TiDB).
-            // glue: stub, blocked-by:D12.5 (the rank top-n: e.typeCtx and the prefix keys)
-            return Err(blocked("D12.5", "the rank top-n"));
+            self.type_ctx = Some(ctx.stmt.type_ctx());
         }
 
         let mem_tracker = new_tracker(self.sort.base.base.meta.id(), -1);
@@ -1284,6 +1562,19 @@ impl Executor for TopNExec {
 
         match self.output_state {
             TopNOutputState::NotStarted | TopNOutputState::Done => Ok(()),
+            TopNOutputState::RankInMemory => {
+                let row_ptr_num = self.heap().row_ptrs.len();
+                while !req.is_full() && self.heap().idx < row_ptr_num {
+                    let ptr = self.heap().row_ptrs[self.heap().idx];
+                    let row = self.heap().chunks().get_row(ptr);
+                    req.append_row(row);
+                    self.heap_mut().idx += 1;
+                }
+                if self.heap().idx >= row_ptr_num {
+                    self.finish_output_and_retire();
+                }
+                Ok(())
+            }
             TopNOutputState::InMemory => {
                 let spill_triggered = self.generate_top_n_results_when_no_spill_triggered(req);
                 if spill_triggered {

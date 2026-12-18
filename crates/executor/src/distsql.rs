@@ -3764,6 +3764,7 @@ mod tests {
                 vec![proj],
             ),
             batched: false,
+            has_sleep: false,
             filters: vec![gt_filter],
             selected: Vec::new(),
             input_row: None,

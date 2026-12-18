@@ -1,6 +1,11 @@
 //! Unit tests for the statistics cache (`MapCache`, `Lfu`, `StatsCacheImpl`),
 //! async load queue, bound conversion, healthy metrics, and read-only `Handle`.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: drives runtimes from plain test threads"
+)]
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -730,12 +735,16 @@ struct CountingSyncLoadReader {
     hist_reads: Arc<std::sync::atomic::AtomicUsize>,
     delay: Duration,
     fail_always: bool,
+    /// When set, every histogram read waits for a task spawned on this runtime, modelling a KV
+    /// read whose I/O is driven by the data-plane runtime that also runs the planning sessions.
+    io_runtime: Option<tokio::runtime::Handle>,
 }
 
 struct CountingSyncLoadSnap {
     hist_reads: Arc<std::sync::atomic::AtomicUsize>,
     delay: Duration,
     fail_always: bool,
+    io_runtime: Option<tokio::runtime::Handle>,
 }
 
 #[async_trait]
@@ -748,6 +757,7 @@ impl StatsStorageReader for CountingSyncLoadReader {
             hist_reads: Arc::clone(&self.hist_reads),
             delay: self.delay,
             fail_always: self.fail_always,
+            io_runtime: self.io_runtime.clone(),
         }))
     }
 }
@@ -815,6 +825,9 @@ impl StatsReadSnapshot for CountingSyncLoadSnap {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
+        }
+        if let Some(io) = &self.io_runtime {
+            io.spawn(async {}).await.expect("io task panicked");
         }
         if self.fail_always {
             return Err(tidb_base::errors::new("injected storage error"));
@@ -977,6 +990,7 @@ fn syncload_concurrency_by_cpu_and_singleflight_dedup() {
         hist_reads: Arc::clone(&reads),
         delay: Duration::from_millis(40),
         fail_always: false,
+        io_runtime: None,
     });
     let is = syncload_test_info_schema();
     let is_provider = {
@@ -1066,6 +1080,7 @@ fn syncload_retry_timeout_and_drop_guard_cleanup() {
         hist_reads: Arc::clone(&reads),
         delay: Duration::ZERO,
         fail_always: true,
+        io_runtime: None,
     });
     let is = syncload_test_info_schema();
     let is_provider = {
@@ -1208,6 +1223,188 @@ fn syncload_retry_timeout_and_drop_guard_cleanup() {
     assert!(res.has_error());
     assert!(String::from_utf8_lossy(&res.error_msg()).contains("injected storage error"));
     handle.close();
+}
+
+/// Planning sessions run on a multi-thread data-plane runtime with `N` workers. When more than
+/// `N` of them wait for the same sync load at once, the wait must not block the workers in a way
+/// that stops the load itself (whose I/O needs that runtime) from making progress: every waiter
+/// must see the loaded stats well before `tidb_stats_load_sync_wait` expires, as in Go where a
+/// waiting goroutine does not hold an OS thread.
+#[test]
+fn syncload_concurrent_waits_do_not_starve_the_data_plane_runtime() {
+    use tidb_model::StatsLoadItem;
+    use tidb_sessionctx::stmtctx::new_stmt_ctx;
+
+    const WORKERS: usize = 2;
+    const WAITERS: usize = 6;
+    let sync_wait = Duration::from_millis(1500);
+
+    let control_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let data_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(WORKERS)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reader = Arc::new(CountingSyncLoadReader {
+        hist_reads: Arc::clone(&reads),
+        delay: Duration::ZERO,
+        fail_always: false,
+        io_runtime: Some(data_rt.handle().clone()),
+    });
+    let is = syncload_test_info_schema();
+    let is_provider = {
+        let is = Arc::clone(&is);
+        Arc::new(move || Some(Arc::clone(&is)))
+    };
+    let handle = new_handle(Duration::from_millis(50), reader, Some(is_provider)).unwrap();
+    control_rt.block_on(async {
+        handle.init_stats_lite().await.unwrap();
+    });
+    assert!(
+        handle
+            .get_non_pseudo_physical_table_stats(500)
+            .unwrap()
+            .get_col(1)
+            .is_none()
+    );
+
+    let (exit_tx, exit_rx) = tokio::sync::watch::channel(false);
+    let worker_handle = {
+        let h = Arc::clone(&handle);
+        control_rt.spawn(async move {
+            h.sub_load_worker(exit_rx).await;
+        })
+    };
+
+    let item = StatsLoadItem {
+        table_item_id: TableItemID {
+            table_id: 500,
+            id: 1,
+            is_index: false,
+            is_sync_load_failed: false,
+        },
+        full_load: true,
+    };
+    // All waiters start together, as concurrent statements do at cold start.
+    let start_gate = Arc::new(std::sync::Barrier::new(WAITERS + 1));
+    let mut planners = Vec::with_capacity(WAITERS);
+    for _ in 0..WAITERS {
+        let h = Arc::clone(&handle);
+        let item = item.clone();
+        let gate = Arc::clone(&start_gate);
+        planners.push(std::thread::spawn({
+            let data = data_rt.handle().clone();
+            move || {
+                gate.wait();
+                data.block_on(data.spawn(async move {
+                    let started = std::time::Instant::now();
+                    let mut sc = new_stmt_ctx();
+                    h.send_load_requests(&mut sc, std::slice::from_ref(&item), sync_wait)
+                        .unwrap();
+                    h.sync_wait_stats_load(&mut sc).unwrap();
+                    let loaded = h
+                        .get_non_pseudo_physical_table_stats(500)
+                        .and_then(|t| t.get_col(1).map(|c| c.is_full_load()))
+                        .unwrap_or(false);
+                    (loaded, started.elapsed())
+                }))
+                .unwrap()
+            }
+        }));
+    }
+    start_gate.wait();
+    let results: Vec<(bool, Duration)> = planners.into_iter().map(|t| t.join().unwrap()).collect();
+    for (i, (loaded, elapsed)) in results.iter().enumerate() {
+        println!("waiter {i}: stats loaded = {loaded}, waited {elapsed:?}");
+    }
+    let starved = results
+        .iter()
+        .filter(|(loaded, elapsed)| !loaded || *elapsed >= sync_wait / 2)
+        .count();
+    assert_eq!(
+        starved, 0,
+        "{starved} of {WAITERS} waiters on a {WORKERS}-worker runtime did not get the stats \
+         promptly (sync wait {sync_wait:?}): {results:?}"
+    );
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    exit_tx.send_replace(true);
+    handle.close();
+    control_rt.block_on(worker_handle).unwrap();
+}
+
+/// Under `--runtime-topology no-steal` each session runs on a current-thread runtime, where
+/// `tokio::task::block_in_place` is not allowed: the sync-load wait must still work there
+/// (bounded blocking wait, no panic).
+#[test]
+fn syncload_wait_on_current_thread_runtime_does_not_panic() {
+    use tidb_model::StatsLoadItem;
+    use tidb_sessionctx::stmtctx::new_stmt_ctx;
+
+    let control_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reader = Arc::new(CountingSyncLoadReader {
+        hist_reads: Arc::clone(&reads),
+        delay: Duration::ZERO,
+        fail_always: false,
+        io_runtime: None,
+    });
+    let is = syncload_test_info_schema();
+    let is_provider = {
+        let is = Arc::clone(&is);
+        Arc::new(move || Some(Arc::clone(&is)))
+    };
+    let handle = new_handle(Duration::from_millis(50), reader, Some(is_provider)).unwrap();
+    control_rt.block_on(async {
+        handle.init_stats_lite().await.unwrap();
+    });
+    let (exit_tx, exit_rx) = tokio::sync::watch::channel(false);
+    let worker_handle = {
+        let h = Arc::clone(&handle);
+        control_rt.spawn(async move {
+            h.sub_load_worker(exit_rx).await;
+        })
+    };
+
+    let item = StatsLoadItem {
+        table_item_id: TableItemID {
+            table_id: 500,
+            id: 1,
+            is_index: false,
+            is_sync_load_failed: false,
+        },
+        full_load: true,
+    };
+    let session_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let loaded = session_rt.block_on(async {
+        let mut sc = new_stmt_ctx();
+        handle
+            .send_load_requests(&mut sc, std::slice::from_ref(&item), Duration::from_secs(2))
+            .unwrap();
+        handle.sync_wait_stats_load(&mut sc).unwrap();
+        handle
+            .get_non_pseudo_physical_table_stats(500)
+            .and_then(|t| t.get_col(1).map(|c| c.is_full_load()))
+            .unwrap_or(false)
+    });
+    assert!(loaded);
+
+    exit_tx.send_replace(true);
+    handle.close();
+    control_rt.block_on(worker_handle).unwrap();
 }
 
 struct CapturingLogger {

@@ -42,6 +42,13 @@ impl Default for SerializeHelper {
 }
 
 impl SerializeHelper {
+    /// Clears and returns the scratch buffer for `go-bug-fixed` aggregate serializers (`dulao5/tidb-rs#1248`).
+    // glue: tidb-rs#1248 scratch buffer accessor for go-bug-fixed partial result serializers
+    pub(crate) fn clear_and_buf_mut(&mut self) -> &mut Vec<u8> {
+        self.buf.clear();
+        &mut self.buf
+    }
+
     // go: SerializeHelper.serializePartialResult4Count L1
     pub(crate) fn serialize_partial_result4_count(&mut self, value: PartialResult4Count) -> &[u8] {
         self.buf.clear();
@@ -50,7 +57,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4MaxMinInt L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn serialize_partial_result4_max_min_int(
         &mut self,
         value: &PartialResult4MaxMin<i64>,
@@ -62,7 +68,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4MaxMinUint L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn serialize_partial_result4_max_min_uint(
         &mut self,
         value: &PartialResult4MaxMin<u64>,
@@ -74,7 +79,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4MaxMinDecimal L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn serialize_partial_result4_max_min_decimal(
         &mut self,
         value: &PartialResult4MaxMin<MyDecimal>,
@@ -86,7 +90,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4MaxMinFloat32 L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn serialize_partial_result4_max_min_float32(
         &mut self,
         value: &PartialResult4MaxMin<f32>,
@@ -98,7 +101,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4MaxMinFloat64 L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn serialize_partial_result4_max_min_float64(
         &mut self,
         value: &PartialResult4MaxMin<f64>,
@@ -110,7 +112,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4MaxMinTime L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn serialize_partial_result4_max_min_time(
         &mut self,
         value: &PartialResult4MaxMin<Time>,
@@ -122,7 +123,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4MaxMinDuration L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn serialize_partial_result4_max_min_duration(
         &mut self,
         value: &PartialResult4MaxMin<Duration>,
@@ -134,7 +134,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4MaxMinString L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn serialize_partial_result4_max_min_string(
         &mut self,
         value: &PartialResult4MaxMin<Vec<u8>>,
@@ -146,7 +145,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4MaxMinJSON L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn serialize_partial_result4_max_min_json(
         &mut self,
         value: &PartialResult4MaxMin<BinaryJSON<'static>>,
@@ -158,7 +156,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4MaxMinEnum L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn serialize_partial_result4_max_min_enum(
         &mut self,
         value: &PartialResult4MaxMin<Enum>,
@@ -170,7 +167,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4MaxMinSet L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn serialize_partial_result4_max_min_set(
         &mut self,
         value: &PartialResult4MaxMin<Set>,
@@ -286,7 +282,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializeBasePartialResult4FirstRow L2 (flattened is_null/got_first_row fields on PartialResult4FirstRow<T>)
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     fn serialize_base_partial_result4_first_row(&mut self, is_null: bool, got_first_row: bool) {
         self.buf.clear();
         util::serialize_bool(is_null, &mut self.buf);
@@ -294,7 +289,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4FirstRowDecimal L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn serialize_partial_result4_first_row_decimal(
         &mut self,
         value: &PartialResult4FirstRow<MyDecimal>,
@@ -305,7 +299,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4FirstRowInt L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn serialize_partial_result4_first_row_int(
         &mut self,
         value: &PartialResult4FirstRow<i64>,
@@ -316,7 +309,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4FirstRowTime L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn serialize_partial_result4_first_row_time(
         &mut self,
         value: &PartialResult4FirstRow<Time>,
@@ -327,7 +319,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4FirstRowString L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn serialize_partial_result4_first_row_string(
         &mut self,
         value: &PartialResult4FirstRow<Vec<u8>>,
@@ -338,7 +329,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4FirstRowFloat32 L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn serialize_partial_result4_first_row_float32(
         &mut self,
         value: &PartialResult4FirstRow<f32>,
@@ -349,7 +339,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4FirstRowFloat64 L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn serialize_partial_result4_first_row_float64(
         &mut self,
         value: &PartialResult4FirstRow<f64>,
@@ -360,7 +349,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4FirstRowDuration L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn serialize_partial_result4_first_row_duration(
         &mut self,
         value: &PartialResult4FirstRow<Duration>,
@@ -372,7 +360,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4FirstRowJSON L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn serialize_partial_result4_first_row_json(
         &mut self,
         value: &PartialResult4FirstRow<BinaryJSON<'static>>,
@@ -383,7 +370,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4FirstRowEnum L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn serialize_partial_result4_first_row_enum(
         &mut self,
         value: &PartialResult4FirstRow<Enum>,
@@ -394,7 +380,6 @@ impl SerializeHelper {
     }
 
     // go: SerializeHelper.serializePartialResult4FirstRowSet L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn serialize_partial_result4_first_row_set(
         &mut self,
         value: &PartialResult4FirstRow<Set>,

@@ -25,8 +25,9 @@ use std::sync::Arc;
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_base::dbterror::plannererrors::{
-    ErrAmbiguous, ErrColumnaccessDenied, ErrInvalidGroupFuncUse, ErrTableaccessDenied,
-    ErrTooBigPrecision, ErrUnknownColumn, ErrViewInvalid, ErrWindowInvalidWindowFuncUse,
+    ErrAmbiguous, ErrColumnaccessDenied, ErrInvalidGroupFuncUse, ErrInvalidNumberOfArgs,
+    ErrTableaccessDenied, ErrTooBigPrecision, ErrUnknownColumn, ErrViewInvalid,
+    ErrWindowInvalidWindowFuncUse,
 };
 use tidb_base::errors::{RedactLogDisable, errorf};
 use tidb_base::go_args;
@@ -66,7 +67,7 @@ use tidb_expression::function_traits::{
     DisableFoldFunctions, TryFoldFunctions, is_deferred_functions,
 };
 use tidb_expression::scalar_function::{
-    ScalarFunctionCallBack, new_function, new_function_base, new_function_try_fold,
+    ScalarFunction, ScalarFunctionCallBack, new_function, new_function_base, new_function_try_fold,
     new_function_with_init,
 };
 use tidb_expression::schema::{Schema, merge_schema, new_schema};
@@ -103,6 +104,7 @@ use crate::core::rule::logical_rules::{
     FlagEliminateAgg, FlagEliminateProjection, FlagJoinReOrder,
 };
 use crate::hint::hint::{HintFlagNoDecorrelate, HintFlagSemiJoinRewrite};
+use crate::logicalop::LogicalExpand;
 use crate::logicalop::{
     JoinType, LogicalAggregation, LogicalApply, LogicalJoin, LogicalProjection, LogicalTableDual,
 };
@@ -279,8 +281,8 @@ impl<'a, 'ast> VisitExpr<'a, 'ast> {
 
 /// exprRewriterPlanCtx.
 ///
-/// `insertPlan` (INSERT ... ON DUPLICATE KEY UPDATE) and `rollExpand` (ROLLUP) are not
-/// here: their branches are stubs (spec §4).
+/// `insertPlan` (INSERT ... ON DUPLICATE KEY UPDATE) is not here: its branch is a stub
+/// (spec §4).
 pub struct ExprRewriterPlanCtx<'b, 's, 'ast> {
     /// plan (see [`RewritePlan`]). Updated in place when subqueries wrap the outer plan.
     pub plan: Option<PlanId>,
@@ -300,6 +302,9 @@ pub struct ExprRewriterPlanCtx<'b, 's, 'ast> {
     /// colNamesForLazilyPrivilegeCheck pre-collects the visited columns during rewriting, These columns
     /// will be added to PlanBuilder.visitInfo, and be later checked in CheckPrivilege after building plan.
     pub col_names_for_lazily_privilege_check: Vec<VisitedColumn>,
+    /// rollExpand: the current block's ROLLUP Expand (`LogicalExpand` in the arena) when the
+    /// rewriter was made (`b.currentBlockExpand`).
+    pub roll_expand: Option<PlanId>,
 }
 
 impl<'b, 's, 'ast> ExprRewriterPlanCtx<'b, 's, 'ast> {
@@ -388,6 +393,7 @@ impl<'ast> PlanBuilder<'ast> {
     ) -> Result<(Option<ExprRef>, PlanId), Error> {
         let allow_build_cast_array = self.allow_build_cast_array;
         let cur_clause = self.cur_clause;
+        let roll_expand = self.current_block_expand;
         let schema = ctx.arena.get(p).schema(&ctx.arena).clone();
         let names = ctx.arena.get(p).output_names(&ctx.arena).to_vec();
         let expr_ctx = Arc::clone(&ctx.expr_ctx);
@@ -414,6 +420,7 @@ impl<'ast> PlanBuilder<'ast> {
                 aggr_map: agg_mapper,
                 window_map: window_mapper,
                 col_names_for_lazily_privilege_check: Vec::with_capacity(8),
+                roll_expand,
             }),
         };
         let (expr, new_plan) = rewrite_expr_node_in_plan(&mut rewriter, expr_node, as_scalar)?;
@@ -498,6 +505,7 @@ impl<'ast> PlanBuilder<'ast> {
         'a: 'b,
     {
         let cur_clause = self.cur_clause;
+        let roll_expand = self.current_block_expand;
         ExpressionRewriter {
             ctx_stack: Vec::new(),
             ctx_name_stk: Vec::new(),
@@ -520,6 +528,7 @@ impl<'ast> PlanBuilder<'ast> {
                 aggr_map: None,
                 window_map: None,
                 col_names_for_lazily_privilege_check: Vec::with_capacity(8),
+                roll_expand,
             }),
         }
     }
@@ -1652,11 +1661,8 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                 let l = v.fn_name.l();
                 if l == fnames::Grouping {
                     self.require_plan_ctx(in_node, "grouping function requires plan context")?;
-                    // glue: stub of expressionRewriter.funcCallToExpressionWithPlanCtx, blocked-by:D09.4 (ROLLUP's Expand)
-                    return Err(blocked(
-                        "D09.4",
-                        "GROUPING() (it needs the Expand operator of ROLLUP)",
-                    ));
+                    self.func_call_to_expression_with_plan_ctx(v)?;
+                    return Ok(());
                 }
                 if in_set(TryFoldFunctions, &l) {
                     self.try_fold_counter -= 1;
@@ -2634,6 +2640,77 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         }
     }
 
+    /// funcCallToExpressionWithPlanCtx: the functions that need the plan context (only
+    /// `GROUPING()`, which reads the grouping sets of the block's ROLLUP Expand).
+    // go: expressionRewriter.funcCallToExpressionWithPlanCtx L1 [M-PLAN]
+    fn func_call_to_expression_with_plan_ctx(
+        &mut self,
+        v: &ast::FuncCallExpr,
+    ) -> Result<(), Error> {
+        let stack_len = self.ctx_stack.len();
+        let args: Vec<ExprRef> = self.ctx_stack[stack_len - v.args.len()..].to_vec();
+        check_args_not_multi_column_row(&args)?;
+
+        self.ctx_stack_pop(v.args.len());
+        let fn_l = v.fn_name.l();
+        if fn_l == fnames::Grouping {
+            // grouping function should fetch the underlying grouping-sets meta and rewrite the args here.
+            // eg: grouping(a) actually is try to find in which grouping-set that the column 'a' is remained,
+            // collecting those gid as a collection and filling it into the grouping function meta. Besides,
+            // the first arg of grouping function should be rewritten as gid column defined/passed by Expand
+            // from the bottom up.
+            let plan_ctx = self.plan_ctx.as_ref().expect("planCtx is not nil");
+            let Some(roll_expand) = plan_ctx.roll_expand else {
+                return Err(ErrInvalidGroupFuncUse.clone());
+            };
+            let arena = plan_ctx
+                .arena()
+                .or(self.readonly_arena)
+                .expect("the arena of the plan being built");
+            let roll_expand = arena
+                .downcast_ref::<LogicalExpand>(roll_expand)
+                .expect("rollExpand is a LogicalExpand");
+            // whether there is some duplicate grouping sets, gpos is only be used in shuffle keys and group keys
+            // rather than grouping function.
+            if args.len() > 64 {
+                return Err(ErrInvalidNumberOfArgs.gen_with_stack_by_args(go_args!["GROUPING", 64]));
+            }
+            // resolve grouping args in group by items or not.
+            let resolved_cols = roll_expand.resolve_grouping_func_args_in_group_by(&args)?;
+            // Go hashed the args (`CanonicalHashCode`), which are the plan's schema columns.
+            if let Some(plan) = plan_ctx.plan {
+                for arg in &args {
+                    crate::core::logical_plan_builder::cache_hash_codes_of_schema_columns(
+                        arena, plan, arg,
+                    );
+                }
+            }
+            let mut gid = Column::clone(roll_expand.gid.as_ref().expect("Expand has a gid column"));
+            gid.detach_ptr_identity();
+            let new_arg = Expr::Column(gid).into_ref();
+            let grouping_mode = roll_expand.grouping_mode;
+            let grouping_marks = roll_expand.generate_grouping_marks(&resolved_cols);
+            let init = move |mut grouping_func: ScalarFunction| -> Result<ExprRef, Error> {
+                grouping_func
+                    .function
+                    .set_grouping_metadata(grouping_mode, grouping_marks.clone())?;
+                Ok(Expr::ScalarFunction(grouping_func).into_ref())
+            };
+            let function = self.new_function_with_init(
+                &fn_l,
+                FieldType::default(),
+                Some(&init),
+                vec![new_arg],
+            )?;
+            self.ctx_stack_append(function, EmptyName.clone());
+            return Ok(());
+        }
+        Err(go_errorf(
+            "invalid function: %s",
+            go_args![fn_l.to_string()],
+        ))
+    }
+
     // go: expressionRewriter.funcCallToExpression L1
     fn func_call_to_expression(&mut self, v: &ast::FuncCallExpr) -> Result<(), Error> {
         let stack_len = self.ctx_stack.len();
@@ -2949,6 +3026,9 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
 
         b.outer_schemas.push(outer_schema);
         b.outer_names.push(outer_names);
+        b.outer_block_expand.push(b.current_block_expand);
+        // set it to nil, otherwise, inner qb will use outer expand meta to rewrite expressions.
+        b.current_block_expand = None;
         let old_subq_ctx = b.sub_query_ctx;
         b.sub_query_ctx = subquery_ctx;
         let old_hint_flags = b.sub_query_hint_flags;
@@ -2972,6 +3052,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         b.sub_query_hint_flags = old_hint_flags;
         b.outer_schemas.pop();
         b.outer_names.pop();
+        b.current_block_expand = b.outer_block_expand.pop().expect("pushed above");
 
         let np = build_res?;
         // Pop the handle map generated by the subquery.

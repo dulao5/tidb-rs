@@ -46,4 +46,6 @@ pub use external_read_ts::{
 };
 pub use session::{Dialect, PreparedStmtInfo, SessCtx, Session, SessionCore};
 #[cfg(test)]
+mod govec_staleread_asof_test;
+#[cfg(test)]
 mod tests;

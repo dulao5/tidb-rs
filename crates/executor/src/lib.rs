@@ -35,6 +35,7 @@ pub mod analyze_utils;
 mod basic_executors_test;
 pub mod batch_point_get;
 pub mod builder;
+pub(crate) mod cluster_info;
 pub mod compiler;
 pub mod consistency;
 pub mod cte;
@@ -47,6 +48,7 @@ pub mod distsql;
 pub mod exec;
 #[cfg(test)]
 mod executor_required_rows_test;
+pub mod expand;
 pub mod explain;
 #[cfg(test)]
 mod explain_tests;
@@ -78,6 +80,7 @@ pub mod show_partition;
 pub mod show_stats;
 pub mod shuffle;
 pub mod simple;
+pub(crate) mod sleep;
 pub mod sortexec;
 pub mod stmtsummary;
 pub mod table_reader;

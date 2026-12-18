@@ -348,7 +348,7 @@ fn build_is() -> Arc<MockIs> {
             Arc::new(TableInfo {
                 id: 99,
                 dbid: 2,
-                name: CIStr::new("cluster_info"),
+                name: CIStr::new("cluster_load"),
                 columns: Some(vec![int_col(1, 0, "status_address", false)]),
                 state: StatePublic,
                 ..Default::default()
@@ -357,7 +357,7 @@ fn build_is() -> Arc<MockIs> {
                 31,
                 "v_cluster",
                 &["addr"],
-                "SELECT `information_schema`.`cluster_info`.`status_address` AS `addr` FROM `information_schema`.`cluster_info`",
+                "SELECT `information_schema`.`cluster_load`.`status_address` AS `addr` FROM `information_schema`.`cluster_load`",
                 SecurityDefiner,
                 "root",
                 None,
@@ -536,6 +536,7 @@ fn plan_sql(
         domain_accessor: None,
         stats_handle: None,
         eval_subquery_first_row: None,
+        plan_cache_stale_read: None,
     };
     optimize_ast_node(&parts, &mut vars, &mut node_w, &*is_dyn)
 }
@@ -994,6 +995,7 @@ fn prepared_plan_cache_refreshes_definer_privileges_after_view_redefine() {
             domain_accessor: None,
             stats_handle: None,
             eval_subquery_first_row: None,
+            plan_cache_stale_read: None,
         };
         vars.set_stmt_ctx(Arc::new(new_stmt_ctx()));
         let param_exprs = tidb_planner::core::plan_cache::datums_to_const_exprs(&params);
@@ -1174,7 +1176,7 @@ fn direct_build_data_source_from_view_skip_select_priv_for_show_columns() {
 #[test]
 fn view_over_cluster_table_preserves_1227_specific_access_denied() {
     // Caller has SELECT on v_cluster, NO ProcessPriv. Selecting from a view over
-    // information_schema.cluster_info must preserve 1227 ErrSpecificAccessDenied instead of
+    // information_schema.cluster_load must preserve 1227 ErrSpecificAccessDenied instead of
     // wrapping it into 1356 ErrViewInvalid.
     let mut mp = MySQLPrivilege::new();
     mp.add_user(UserRecord::new("%", "root", SelectPriv | ShowViewPriv));

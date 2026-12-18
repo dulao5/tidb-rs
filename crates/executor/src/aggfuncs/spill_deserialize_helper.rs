@@ -50,6 +50,19 @@ pub(crate) fn new_deserialize_helper<'a>(
 }
 
 impl<'a> DeserializeHelper<'a> {
+    /// Advances to the next row and returns its [`PosAndBuf`] cursor for `go-bug-fixed`
+    /// aggregate deserializers (`dulao5/tidb-rs#1248`).
+    // glue: tidb-rs#1248 cursor accessor for go-bug-fixed partial result deserializers
+    pub(crate) fn next_row_pab(&mut self) -> Option<&mut PosAndBuf<'a>> {
+        if self.read_row_index < self.total_row_cnt {
+            self.pab.reset(self.column, self.read_row_index);
+            self.read_row_index += 1;
+            Some(&mut self.pab)
+        } else {
+            None
+        }
+    }
+
     // go: deserializeHelper.deserializePartialResult4Count L1
     pub(crate) fn deserialize_partial_result4_count(
         &mut self,
@@ -65,7 +78,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4MaxMinInt L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn deserialize_partial_result4_max_min_int(
         &mut self,
         dst: &mut PartialResult4MaxMin<i64>,
@@ -81,7 +93,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4MaxMinUint L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn deserialize_partial_result4_max_min_uint(
         &mut self,
         dst: &mut PartialResult4MaxMin<u64>,
@@ -97,7 +108,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4MaxMinDecimal L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn deserialize_partial_result4_max_min_decimal(
         &mut self,
         dst: &mut PartialResult4MaxMin<MyDecimal>,
@@ -113,7 +123,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4MaxMinFloat32 L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn deserialize_partial_result4_max_min_float32(
         &mut self,
         dst: &mut PartialResult4MaxMin<f32>,
@@ -129,7 +138,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4MaxMinFloat64 L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn deserialize_partial_result4_max_min_float64(
         &mut self,
         dst: &mut PartialResult4MaxMin<f64>,
@@ -145,7 +153,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4MaxMinTime L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn deserialize_partial_result4_max_min_time(
         &mut self,
         dst: &mut PartialResult4MaxMin<Time>,
@@ -161,7 +168,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4MaxMinDuration L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn deserialize_partial_result4_max_min_duration(
         &mut self,
         dst: &mut PartialResult4MaxMin<Duration>,
@@ -177,7 +183,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4MaxMinString L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn deserialize_partial_result4_max_min_string(
         &mut self,
         dst: &mut PartialResult4MaxMin<Vec<u8>>,
@@ -193,7 +198,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4MaxMinJSON L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn deserialize_partial_result4_max_min_json(
         &mut self,
         dst: &mut PartialResult4MaxMin<BinaryJSON<'static>>,
@@ -209,7 +213,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4MaxMinEnum L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn deserialize_partial_result4_max_min_enum(
         &mut self,
         dst: &mut PartialResult4MaxMin<Enum>,
@@ -225,7 +228,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4MaxMinSet L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_max_min.rs
     pub(crate) fn deserialize_partial_result4_max_min_set(
         &mut self,
         dst: &mut PartialResult4MaxMin<Set>,
@@ -390,7 +392,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializeBasePartialResult4FirstRow L2 (flattened is_null/got_first_row fields on PartialResult4FirstRow<T>)
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     fn deserialize_base_partial_result4_first_row(&mut self) -> (bool, bool) {
         let is_null = util::deserialize_bool(&mut self.pab);
         let got_first_row = util::deserialize_bool(&mut self.pab);
@@ -398,7 +399,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4FirstRowInt L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn deserialize_partial_result4_first_row_int(
         &mut self,
         dst: &mut PartialResult4FirstRow<i64>,
@@ -414,7 +414,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4FirstRowFloat32 L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn deserialize_partial_result4_first_row_float32(
         &mut self,
         dst: &mut PartialResult4FirstRow<f32>,
@@ -430,7 +429,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4FirstRowFloat64 L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn deserialize_partial_result4_first_row_float64(
         &mut self,
         dst: &mut PartialResult4FirstRow<f64>,
@@ -446,7 +444,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4FirstRowDecimal L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn deserialize_partial_result4_first_row_decimal(
         &mut self,
         dst: &mut PartialResult4FirstRow<MyDecimal>,
@@ -462,7 +459,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4FirstRowString L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn deserialize_partial_result4_first_row_string(
         &mut self,
         dst: &mut PartialResult4FirstRow<Vec<u8>>,
@@ -478,7 +474,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4FirstRowTime L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn deserialize_partial_result4_first_row_time(
         &mut self,
         dst: &mut PartialResult4FirstRow<Time>,
@@ -494,7 +489,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4FirstRowDuration L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn deserialize_partial_result4_first_row_duration(
         &mut self,
         dst: &mut PartialResult4FirstRow<Duration>,
@@ -510,7 +504,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4FirstRowJSON L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn deserialize_partial_result4_first_row_json(
         &mut self,
         dst: &mut PartialResult4FirstRow<BinaryJSON<'static>>,
@@ -526,7 +519,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4FirstRowEnum L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn deserialize_partial_result4_first_row_enum(
         &mut self,
         dst: &mut PartialResult4FirstRow<Enum>,
@@ -542,7 +534,6 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     // go: deserializeHelper.deserializePartialResult4FirstRowSet L1
-    #[allow(dead_code)] // Wired by the follow-up change for func_first_row.rs
     pub(crate) fn deserialize_partial_result4_first_row_set(
         &mut self,
         dst: &mut PartialResult4FirstRow<Set>,

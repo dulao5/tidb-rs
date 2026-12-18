@@ -393,6 +393,10 @@ pub fn is_runtime_kill_or_oom_error(err: &Error) -> bool {
         || exeerrors::ErrMemoryExceedForInstance.equal(err)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests: blocking waits on the test thread are fine"
+)]
 #[cfg(test)]
 mod tests {
     use super::*;

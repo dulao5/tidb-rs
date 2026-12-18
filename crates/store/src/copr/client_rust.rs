@@ -253,7 +253,7 @@ pub struct ClientRustHelper(CopSender);
 impl ClientHelper for ClientRustHelper {
     type Backoffer = ClientRustBackoffer;
 
-    // glue: ClientHelper.SendReqCtx over client-rust CopSender::send_with_options
+    // glue: ClientHelper.SendReqCtx over client-rust CopSender::send_with_stale_read
     async fn send_req_ctx(
         &self,
         bo: &mut ClientRustBackoffer,
@@ -261,17 +261,19 @@ impl ClientHelper for ClientRustHelper {
         region: RegionVerID,
         timeout: Duration,
         replica_read: tikv_client::ReplicaRead,
+        stale_read: tikv_client::CopStaleRead,
     ) -> Result<(coprocessor::Response, Option<RPCContext>, String), Error> {
         let ver = to_rust_ver(region);
         let kill_cancel = bo.kill_cancel.clone();
         let exec_details = bo.exec_details.clone();
         let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
-        let fut = std::pin::pin!(self.0.send_with_options(
+        let fut = std::pin::pin!(self.0.send_with_stale_read(
             &mut bo.bo,
             &ver,
             req,
             timeout,
             tikv_client::CopSendOptions::new().replica_read(replica_read),
+            stale_read,
         ));
         let r = run_with_cancel(kill_cancel.as_ref(), &scope, fut).await?;
         let ctx = r.rpc_ctx.map(from_rust_ctx);
@@ -483,14 +485,15 @@ mod tests {
                 RegionVerID,
                 Duration,
                 tikv_client::ReplicaRead,
+                tikv_client::CopStaleRead,
             ) -> Fut,
             Fut: Future,
         {
             std::mem::size_of::<Fut>()
         }
 
-        let send_req_bytes = future_size_send_req(|helper, bo, req, region, timeout, rr| {
-            helper.send_req_ctx(bo, req, region, timeout, rr)
+        let send_req_bytes = future_size_send_req(|helper, bo, req, region, timeout, rr, st| {
+            helper.send_req_ctx(bo, req, region, timeout, rr, st)
         });
         assert!(
             send_req_bytes <= MAX_FUTURE_BYTES,

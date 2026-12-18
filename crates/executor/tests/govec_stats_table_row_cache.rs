@@ -490,6 +490,7 @@ impl SessionContext for MockSession {
             domain_accessor: None,
             stats_handle: self.stats_handle.clone(),
             eval_subquery_first_row: None,
+            plan_cache_stale_read: None,
         }
     }
     fn get_snapshot_with_stmt_read_ts(
@@ -1305,6 +1306,8 @@ async fn run_query(arg: &Value, is: &InfoSchemaRef) -> Value {
                     // recorded under TZ=UTC hold UTC instants. Normalize PARTITIONS.CREATE_TIME
                     // from `local()` to `utc()`, leaving TABLES.CREATE_TIME (which explicitly
                     // tests UTC and +08:00 session zones) untouched.
+                    // NOTE: Any future govec vectors added here that include other `time.Local`
+                    // timestamp columns must also be added to this normalization block.
                     let col_name = out_names.get(c).map(String::as_str).unwrap_or("");
                     if is_partitions_query
                         && col_name.eq_ignore_ascii_case("CREATE_TIME")
@@ -1390,21 +1393,23 @@ async fn govec_stats_table_row_cache() {
 }
 
 #[test]
-fn govec_stats_table_row_cache_under_asia_tokyo_tz() {
+fn govec_stats_table_row_cache_under_non_utc_tz() {
     if std::env::var_os("TIDB_RS_GOVEC_TZ_CHILD").is_some() {
         return;
     }
     let exe = std::env::current_exe().expect("current_exe");
-    let out = std::process::Command::new(exe)
-        .env("TZ", "Asia/Tokyo")
-        .env("TIDB_RS_GOVEC_TZ_CHILD", "1")
-        .args(["--exact", "govec_stats_table_row_cache", "--nocapture"])
-        .output()
-        .expect("spawn TZ=Asia/Tokyo child");
-    assert!(
-        out.status.success(),
-        "govec_stats_table_row_cache failed under TZ=Asia/Tokyo:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
+    for tz in ["Asia/Tokyo", "America/New_York"] {
+        let out = std::process::Command::new(&exe)
+            .env("TZ", tz)
+            .env("TIDB_RS_GOVEC_TZ_CHILD", "1")
+            .args(["--exact", "govec_stats_table_row_cache", "--nocapture"])
+            .output()
+            .unwrap_or_else(|e| panic!("spawn TZ={tz} child: {e}"));
+        assert!(
+            out.status.success(),
+            "govec_stats_table_row_cache failed under TZ={tz}:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
 }

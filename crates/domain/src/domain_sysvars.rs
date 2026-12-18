@@ -62,6 +62,10 @@ pub fn register_get_external_timestamp(
     *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() = Some(get_ext);
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "sync-over-async bridge for a synchronous hook; blocks a session thread only for rare @@global.tidb_external_ts reads (cost documented above)"
+)]
 /// Waits for `fut` from synchronous code, which may itself run on a runtime worker (the
 /// sysvar `GetGlobal` hooks are synchronous, as in Go where the goroutine blocks on the PD
 /// RPC). The future runs on the control-plane runtime (`ctrl`), where the domain store's PD

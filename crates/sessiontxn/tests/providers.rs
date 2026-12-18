@@ -4,6 +4,10 @@
 //! `TestPessimisticRCTxnContextProvider*`, `TestTidbSnapshotVar*`) that do not need a store:
 //! when a TSO is requested and waited, which ts each statement reads, the point-get MaxTS,
 //! explicit transactions, `tidb_snapshot`, and the `tidb_rc_read_check_ts` rejection.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::sync::atomic::Ordering::SeqCst;
 
@@ -217,18 +221,6 @@ fn autocommit_off_sets_in_txn_and_low_resolution_tso() {
     p.on_stmt_start(&mut s, Some(&ReadOnlyStmt)).unwrap();
     assert_eq!(block_on(p.get_stmt_read_ts(&mut s)).unwrap(), 10);
     assert_eq!(p.read_ts_source(&s), ReadTsSource::TxnStart(10));
-}
-
-/// The staleness provider skeleton: its read ts is the stale ts; entering is part 2.
-#[test]
-fn staleness_skeleton() {
-    let mut s = MockSession::new();
-    let mut p = tidb_sessiontxn::staleread::new_staleness_txn_context_provider(42, None);
-    assert_eq!(block_on(p.get_stmt_read_ts(&mut s)).unwrap(), 42);
-    assert_eq!(p.read_ts_source(&s), ReadTsSource::Stale(42));
-    let err =
-        block_on(p.on_initialize(&mut s, EnterNewTxnType::EnterNewTxnBeforeStmt)).unwrap_err();
-    assert_eq!(err.code(), 1235);
 }
 
 /// Wire contract validation for `ExternalReadTs::from_wire`.
