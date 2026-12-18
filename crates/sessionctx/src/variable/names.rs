@@ -214,6 +214,8 @@ pub const TimeZone: &str = "time_zone";
 pub const TiDBServiceScope: &str = "tidb_service_scope";
 /// Go constant `TiDBMaxDistTaskNodes`.
 pub const TiDBMaxDistTaskNodes: &str = "tidb_max_dist_task_nodes";
+/// Go constant `TiDBSnapshot`.
+pub const TiDBSnapshot: &str = "tidb_snapshot";
 /// Go constant `TiDBTxnReadTS`.
 pub const TiDBTxnReadTS: &str = "tx_read_ts";
 /// Go constant `TxnIsolation`.
