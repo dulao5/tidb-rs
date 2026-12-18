@@ -8547,11 +8547,10 @@ impl<'ast> PlanBuilder<'ast> {
             TableKeyColumn, TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory,
             TablePartitions, TablePlacementPolicies, TableProcesslist, TableProfiling,
             TableReferConst, TableRunawayWatches, TableSchemaPrivileges, TableSchemata,
-            TableSequences,
-            TableStatementsSummary, TableStatementsSummaryEvicted, TableStatementsSummaryHistory,
-            TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
-            TableTiDBIndexes, TableTiDBTrx, TableTrxSummary, TableUserAttributes,
-            TableUserPrivileges, TableVariablesInfo, TableViews,
+            TableSequences, TableStatementsSummary, TableStatementsSummaryEvicted,
+            TableStatementsSummaryHistory, TableStatistics, TableTablePrivileges, TableTables,
+            TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBTrx, TableTrxSummary,
+            TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();

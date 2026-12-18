@@ -26,10 +26,9 @@ use tidb_infoschema::memtables::{
     TableConstraints, TableDDLJobs, TableDeadlocks, TableEngines, TableKeyColumn, TableKeywords,
     TableMemoryUsage, TableMemoryUsageOpsHistory, TablePartitions, TablePlacementPolicies,
     TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches, TableSchemaPrivileges,
-    TableSchemata,
-    TableSequences, TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
-    TableTiDBIndexes, TableTiDBTrx, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
-    TableVariablesInfo, TableViews,
+    TableSchemata, TableSequences, TableStatistics, TableTablePrivileges, TableTables,
+    TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBTrx, TableTrxSummary,
+    TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
 };
 use tidb_memory::tracker::new_tracker;
 use tidb_model::TableInfo;
