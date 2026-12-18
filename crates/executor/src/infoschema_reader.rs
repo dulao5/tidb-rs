@@ -35,6 +35,10 @@ use tidb_base::incompatible_metadata::is_incompatible_metadata;
 use tidb_base::mysql;
 use tidb_chunk::chunk::Chunk;
 use tidb_expression::simple_rewriter::find_field_name_idx_by_col_name;
+use tidb_infoschema::cluster::{
+    ClusterTableMemoryUsage, ClusterTableMemoryUsageOpsHistory, ClusterTableProcesslist,
+    ClusterTableTrxSummary, append_host_info_to_rows,
+};
 use tidb_infoschema::infoschema::has_auto_increment_column;
 use tidb_infoschema::infoschema_v2::{Ctx, with_refill_option};
 use tidb_infoschema::memtables::{
@@ -49,6 +53,7 @@ use tidb_infoschema::memtables::{
     TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
     UniqueKeyType, get_sharding_info,
 };
+use tidb_infoschema::metadef::ClusterTableInstanceColumnName;
 use tidb_infoschema::metric_table_def::METRIC_TABLE_MAP;
 use tidb_infoschema::table::TableRef;
 use tidb_infoschema::table::column::{get_col_default_value, new_col_desc, to_column};
@@ -151,6 +156,7 @@ pub(crate) struct MemTableRetriever {
     stmt_time_zone: Arc<Location>,
     memory_usage_snapshot: Option<MemoryUsageSnapshot>,
     memory_usage_ops_history: Option<Vec<MemoryUsageOpsHistoryEntry>>,
+    instance_addr: Option<String>,
 }
 
 impl MemTableRetriever {
@@ -194,6 +200,7 @@ impl MemTableRetriever {
             stmt_time_zone,
             memory_usage_snapshot: None,
             memory_usage_ops_history: None,
+            instance_addr: None,
         }
     }
 
@@ -201,6 +208,13 @@ impl MemTableRetriever {
     // glue: builder setter for SessionVars.User
     pub(crate) fn with_user(mut self, user: Option<UserIdentity>) -> Self {
         self.user = user;
+        self
+    }
+
+    /// Attaches the local `IP:StatusPort` instance address for `CLUSTER_*` tables (`D12.13 CSD8c`).
+    // glue: builder setter for infoschema.GetInstanceAddr
+    pub(crate) fn with_instance_addr(mut self, instance_addr: Option<String>) -> Self {
+        self.instance_addr = instance_addr;
         self
     }
 
@@ -295,9 +309,15 @@ impl MemTableRetriever {
                 TableColumnPrivileges => self.set_data_from_column_privileges()?,
                 TableUserAttributes => self.set_data_for_user_attributes()?,
                 TableProcesslist => self.set_data_for_process_list()?,
+                ClusterTableProcesslist => self.set_data_for_cluster_process_list()?,
                 TableTrxSummary => self.set_data_for_trx_summary()?,
+                ClusterTableTrxSummary => self.set_data_for_cluster_trx_summary()?,
                 TableMemoryUsage => self.set_data_for_memory_usage()?,
+                ClusterTableMemoryUsage => self.set_data_for_cluster_memory_usage()?,
                 TableMemoryUsageOpsHistory => self.set_data_for_memory_usage_ops_history()?,
+                ClusterTableMemoryUsageOpsHistory => {
+                    self.set_data_for_cluster_memory_usage_ops_history()?
+                }
                 TableClientErrorsSummaryGlobal
                 | TableClientErrorsSummaryByUser
                 | TableClientErrorsSummaryByHost => {
@@ -2045,7 +2065,48 @@ impl MemTableRetriever {
         Ok(())
     }
 
+    /// Prepends the local `INSTANCE` (`IP:StatusPort`) column to `self.rows`.
+    // glue: calls infoschema.AppendHostInfoToRows with captured GetInstanceAddr
+    fn append_host_info(&mut self) -> Result<(), Error> {
+        let addr = self
+            .instance_addr
+            .as_deref()
+            .ok_or_else(|| tidb_base::errors::new("info syncer is not initialized"))?;
+        let rows = std::mem::take(&mut self.rows);
+        self.rows = append_host_info_to_rows(addr, rows);
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataForClusterProcessList` (`infoschema_reader.go:1888-1896`).
+    // go: memtableRetriever.setDataForClusterProcessList L1
+    fn set_data_for_cluster_process_list(&mut self) -> Result<(), Error> {
+        self.set_data_for_process_list()?;
+        self.append_host_info()
+    }
+
+    /// `memtableRetriever.setDataForClusterTrxSummary` (`infoschema_reader.go:2923-2934`).
+    // go: memtableRetriever.setDataForClusterTrxSummary L1
+    fn set_data_for_cluster_trx_summary(&mut self) -> Result<(), Error> {
+        self.set_data_for_trx_summary()?;
+        self.append_host_info()
+    }
+
+    /// `memtableRetriever.setDataForClusterMemoryUsage` (`infoschema_reader.go:2966-2977`).
+    // go: memtableRetriever.setDataForClusterMemoryUsage L1
+    fn set_data_for_cluster_memory_usage(&mut self) -> Result<(), Error> {
+        self.set_data_for_memory_usage()?;
+        self.append_host_info()
+    }
+
+    /// `memtableRetriever.setDataForClusterMemoryUsageOpsHistory` (`infoschema_reader.go:2987-2998`).
+    // go: memtableRetriever.setDataForClusterMemoryUsageOpsHistory L1
+    fn set_data_for_cluster_memory_usage_ops_history(&mut self) -> Result<(), Error> {
+        self.set_data_for_memory_usage_ops_history()?;
+        self.append_host_info()
+    }
+
     // go-exception: X memtableRetriever.setDataFromIndexUsage (pkg/statistics/handle/usage/indexusage is permanently X; TIDB_INDEX_USAGE remains blocked before open() pending owner decision in specs/D12.13-infoschema-reader/runtime-local-diag-spec.md §5.2)
+    // go-exception: X memtableRetriever.setDataFromClusterIndexUsage (pkg/statistics/handle/usage/indexusage is permanently X; CLUSTER_TIDB_INDEX_USAGE remains blocked before open() per specs/D12.13-infoschema-reader/cluster-storage-diag-spec.md §6.2)
     // go-exception: DEF.MPP memtableRetriever.dataForTableTiFlashReplica (TIFLASH_REPLICA routes via ClusterTableCopDestination::DDLOwner to the Go DDL owner; local dataForTableTiFlashReplica depends on DEF.MPP tiflash_manager.go, see specs/D12.13-infoschema-reader/cluster-storage-diag-spec.md §4.3)
 }
 
@@ -3135,6 +3196,7 @@ pub(crate) struct TiDBTrxTableRetriever {
     privilege_manager: Option<Arc<dyn PrivilegeManager>>,
     active_roles: Vec<RoleIdentity>,
     user: Option<UserIdentity>,
+    instance_addr: Option<String>,
     txn_info: Vec<tidb_sessionctx::session_mgr::TxnInfoSnapshot>,
     initialized: bool,
     retrieved: bool,
@@ -3158,12 +3220,20 @@ impl TiDBTrxTableRetriever {
             privilege_manager,
             active_roles,
             user,
+            instance_addr: None,
             txn_info: Vec::new(),
             initialized: false,
             retrieved: false,
             cursor: 0,
             batch_size: 1024,
         }
+    }
+
+    /// Attaches the local `IP:StatusPort` instance address for `CLUSTER_TIDB_TRX` (`D12.13 CSD8c`).
+    // glue: builder setter for infoschema.GetInstanceAddr on TiDBTrxTableRetriever
+    pub(crate) fn with_instance_addr(mut self, instance_addr: Option<String>) -> Self {
+        self.instance_addr = instance_addr;
+        self
     }
 
     /// Retrieves active user transactions in batches of 1024, projecting only `self.columns`.
@@ -3236,6 +3306,9 @@ impl TiDBTrxTableRetriever {
             let mut row = Vec::with_capacity(self.columns.len());
             for c in &self.columns {
                 match c.name.o.as_str() {
+                    col if col == ClusterTableInstanceColumnName => {
+                        row.push(str_datum(self.instance_addr.as_deref().unwrap_or("")));
+                    }
                     txninfo::CurrentSQLDigestTextStr => {
                         if let Some(text) = digest_texts.get(&info.current_sql_digest)
                             && !text.is_empty()
@@ -3383,6 +3456,7 @@ pub(crate) struct DeadlocksTableRetriever {
     columns: Vec<Arc<ColumnInfo>>,
     is: Arc<tidb_infoschema::infoschema_v2::InfoSchemaV2>,
     has_process_priv: bool,
+    instance_addr: Option<String>,
     deadlocks: Vec<Arc<crate::deadlock_history::DeadlockRecord>>,
     initialized: bool,
     retrieved: bool,
@@ -3409,6 +3483,7 @@ impl DeadlocksTableRetriever {
             columns,
             is,
             has_process_priv,
+            instance_addr: None,
             deadlocks: Vec::new(),
             initialized: false,
             retrieved: false,
@@ -3418,6 +3493,13 @@ impl DeadlocksTableRetriever {
             current_idx: 0,
             current_wait_chain_idx: 0,
         }
+    }
+
+    /// Attaches the local `IP:StatusPort` instance address for `CLUSTER_DEADLOCKS` (`D12.13 CSD8c`).
+    // glue: builder setter for infoschema.GetInstanceAddr on DeadlocksTableRetriever
+    pub(crate) fn with_instance_addr(mut self, instance_addr: Option<String>) -> Self {
+        self.instance_addr = instance_addr;
+        self
     }
 
     /// `deadlocksTableRetriever.nextIndexPair` (`infoschema_reader.go:3319-3329`).
@@ -3508,7 +3590,9 @@ impl DeadlocksTableRetriever {
             let wait_chain_item = &deadlock.wait_chain[self.current_wait_chain_idx];
             let mut row = Vec::with_capacity(self.columns.len());
             for c in &self.columns {
-                if c.name.o == crate::deadlock_history::ColCurrentSQLDigestTextStr {
+                if c.name.o == ClusterTableInstanceColumnName {
+                    row.push(str_datum(self.instance_addr.as_deref().unwrap_or("")));
+                } else if c.name.o == crate::deadlock_history::ColCurrentSQLDigestTextStr {
                     if let Some(text) = digest_texts.get(&wait_chain_item.sql_digest)
                         && !text.is_empty()
                     {

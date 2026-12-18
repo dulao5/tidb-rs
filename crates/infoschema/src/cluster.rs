@@ -134,6 +134,33 @@ pub fn is_cluster_table_by_name(db_name: &str, table_name: &str) -> bool {
     false
 }
 
+/// Formats `host` and `port` in Go's `net.JoinHostPort` syntax (`[host]:port` for IPv6 literals,
+/// `host:port` otherwise).
+// glue: Go net.JoinHostPort helper used by GetInstanceAddr
+pub fn join_host_port(host: &str, port: u64) -> String {
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Prepends `addr` (the `INSTANCE` column from `GetInstanceAddr`) to every row of a cluster
+/// memory table (`pkg/infoschema/cluster.go:135-148`).
+// go: AppendHostInfoToRows L2 (caller resolves GetInstanceAddr string, N2)
+pub fn append_host_info_to_rows(
+    addr: &str,
+    mut rows: Vec<Vec<tidb_types::datum::Datum>>,
+) -> Vec<Vec<tidb_types::datum::Datum>> {
+    for row in &mut rows {
+        let mut out = Vec::with_capacity(row.len() + 1);
+        out.push(tidb_types::datum::new_string_datum(addr));
+        out.append(row);
+        *row = out;
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +204,17 @@ mod tests {
             get_cluster_table_cop_destination("CLUSTER_STATEMENTS_SUMMARY"),
             ClusterTableCopDestination::AllTiDB
         );
+    }
+
+    #[test]
+    fn append_host_info_and_join_host_port() {
+        assert_eq!(join_host_port("127.0.0.1", 10080), "127.0.0.1:10080");
+        assert_eq!(join_host_port("::1", 10080), "[::1]:10080");
+        let rows = vec![vec![tidb_types::datum::new_int_datum(42)]];
+        let out = append_host_info_to_rows("127.0.0.1:10081", rows);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].len(), 2);
+        assert_eq!(out[0][0].get_string(), b"127.0.0.1:10081");
+        assert_eq!(out[0][1].get_int64(), 42);
     }
 }

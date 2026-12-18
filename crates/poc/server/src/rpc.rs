@@ -184,6 +184,7 @@ pub(crate) fn is_grpc<B>(req: &Request<B>) -> bool {
 pub(crate) async fn serve(
     req: Request<Incoming>,
     session_mgr: Option<&ServerSessionManager>,
+    cop_server: Option<&tidb_server::coprocessor::CoprocessorServer>,
     source_addr: &str,
 ) -> Response<Body> {
     let path = req.uri().path().to_owned();
@@ -235,7 +236,7 @@ pub(crate) async fn serve(
     match path.as_str() {
         COPROCESSOR => match CopRequest::decode(msg) {
             Ok(r) => {
-                let resp = coprocessor_with_mgr(&r, session_mgr, source_addr).await;
+                let resp = coprocessor_with_handler(&r, session_mgr, cop_server, source_addr).await;
                 tidb_base::log_debug!(
                     "status port: coprocessor",
                     "tp" => r.tp,
@@ -281,36 +282,65 @@ fn unknown_method(path: &str) -> String {
     }
 }
 
-// go: rpcServer.Coprocessor L2 (no session and no panic recovery: nothing here can panic)
-// go: rpcServer.handleCopRequest L2 (executes TypeKill when present; cluster-table executors produce no rows)
-// glue: temporary PoC status-port coprocessor wrapper (replaced by tidb_executor::coprocessor in CSD8c)
+// glue: test helper keeping legacy coprocessor_with_mgr callers compiling unchanged
+#[cfg(test)]
 pub(crate) async fn coprocessor_with_mgr(
     req: &CopRequest,
     session_mgr: Option<&ServerSessionManager>,
+    source_addr: &str,
+) -> CopResponse {
+    coprocessor_with_handler(req, session_mgr, None, source_addr).await
+}
+
+// glue: status-port coprocessor dispatch delegating non-Kill/non-Broadcast DAGs to tidb_server::coprocessor::CoprocessorServer
+pub(crate) async fn coprocessor_with_handler(
+    req: &CopRequest,
+    session_mgr: Option<&ServerSessionManager>,
+    cop_server: Option<&tidb_server::coprocessor::CoprocessorServer>,
     source_addr: &str,
 ) -> CopResponse {
     let dag = match build_dag_executor(req) {
         Ok(dag) => dag,
         Err(e) => return build_error_response(e),
     };
+    let mut has_control_exec = false;
     let sm_dyn: Option<&dyn SessionManager> = session_mgr.map(|m| m as &dyn SessionManager);
     for e in dag.get_executors() {
-        if e.get_tp() == ExecType::TypeKill {
-            let kill = e.get_kill();
-            let stmt = SimpleKillStmt {
-                query: kill.get_query(),
-                connection_id: kill.get_conn_id(),
-                tidb_extension: false,
-                expr_func_name: None,
-                expr_invalid: false,
-            };
-            if let Err(err) =
-                tidb_executor::simple::execute_kill_stmt(None, 0, sm_dyn, true, source_addr, &stmt)
-                    .await
-            {
-                return build_error_response(err.to_string());
+        match e.get_tp() {
+            ExecType::TypeKill => {
+                has_control_exec = true;
+                let kill = e.get_kill();
+                let stmt = SimpleKillStmt {
+                    query: kill.get_query(),
+                    connection_id: kill.get_conn_id(),
+                    tidb_extension: false,
+                    expr_func_name: None,
+                    expr_invalid: false,
+                };
+                if let Err(err) = tidb_executor::simple::execute_kill_stmt(
+                    None,
+                    0,
+                    sm_dyn,
+                    true,
+                    source_addr,
+                    &stmt,
+                )
+                .await
+                {
+                    return build_error_response(err.to_string());
+                }
             }
+            ExecType::TypeBroadcastQuery => {
+                has_control_exec = true;
+            }
+            _ => {}
         }
+    }
+    if !has_control_exec && let Some(cop) = cop_server {
+        let (data, other_error) = cop
+            .coprocessor_bytes(req.tp, req.data.clone(), source_addr)
+            .await;
+        return CopResponse { data, other_error };
     }
     build_unary_response(&dag, Vec::new())
 }
@@ -942,6 +972,7 @@ mod tests {
             cluster_tls: None,
             plaintext_health_check: false,
             shadow_mismatches: None,
+            coprocessor: None,
         };
         let status_task = tokio::spawn(async move {
             crate::status::serve(listener, info, async move {

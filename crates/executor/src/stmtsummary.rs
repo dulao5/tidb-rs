@@ -1,11 +1,11 @@
 //! go-file: pkg/executor/stmtsummary.go
 //!
 //! The reader of `information_schema.STATEMENTS_SUMMARY` / `STATEMENTS_SUMMARY_HISTORY` /
-//! `STATEMENTS_SUMMARY_EVICTED` (`MemTableReaderExec` with the statements summary retriever,
-//! D14.2 spec §3.3 + D12.13 RL2). Only the v1 retriever is ported
-//! (`tidb_stmt_summary_enable_persistent` off); when persistent mode is enabled and the request is
-//! not skipped (`SkipRequest`), `build_stmt_summary_retriever` returns `blocked-by:D14.2` before
-//! `Open`. Cluster tables remain blocked on `D10.11`.
+//! `STATEMENTS_SUMMARY_EVICTED` and their `CLUSTER_*` counterparts (`MemTableReaderExec` with
+//! the statements summary retriever, D14.2 spec §3.3 + D12.13 RL2 / CSD8c). Only the v1 retriever
+//! is ported (`tidb_stmt_summary_enable_persistent` off); when persistent mode is enabled and the
+//! request is not skipped (`SkipRequest`), `build_stmt_summary_retriever` returns
+//! `blocked-by:D14.2` before `Open`.
 //!
 //! L2: Go's retriever reads the user, the PROCESS privilege and the time zone from the session
 //! when it first reads; here they are taken when the executor is built (the same statement,
@@ -23,7 +23,7 @@ use tidb_base::gostd::time::Location;
 use tidb_execdetails::execdetails::RuntimeStats;
 use tidb_infoschema::cluster::{
     ClusterTableStatementsSummary, ClusterTableStatementsSummaryEvicted,
-    ClusterTableStatementsSummaryHistory,
+    ClusterTableStatementsSummaryHistory, append_host_info_to_rows,
 };
 use tidb_infoschema::memtables::{
     TableStatementsSummary, TableStatementsSummaryEvicted, TableStatementsSummaryHistory,
@@ -54,6 +54,8 @@ pub struct RetrieverSession {
     pub has_process_priv: bool,
     /// `vars.StmtCtx.TimeZone()`.
     pub tz: Arc<Location>,
+    /// `infoschema.GetInstanceAddr(sctx)` captured at build time for `CLUSTER_*` tables.
+    pub instance_addr: Option<String>,
 }
 
 /// hasPriv of the session (the planner's translation, with the session's privilege manager
@@ -171,7 +173,8 @@ impl StmtSummaryRetriever {
     /// `init_evicted_rows_reader` (execution time), matching Go (`EXPLAIN` / `LIMIT 0` succeed).
     // glue: the boundary checks of ensureRowsReader / initSummaryRowsReader / NewStmtSummaryReader, before Open (router fallback)
     fn check_boundaries(&self) -> Result<(), Error> {
-        let instance_addr = cluster_table_instance_addr(&self.table.name.o)?;
+        let instance_addr =
+            cluster_table_instance_addr(&self.table.name.o, self.session.instance_addr.as_deref())?;
         if is_evicted_table(&self.table.name.o) {
             return Ok(());
         }
@@ -186,13 +189,17 @@ impl StmtSummaryRetriever {
         .map(drop)
     }
 
-    // go: stmtSummaryRetriever.initEvictedRowsReader L2 (session privilege is taken at build time; cluster table AppendHostInfoToRows is blocked-by:D10.11)
+    // go: stmtSummaryRetriever.initEvictedRowsReader L2 (session privilege and instance addr are taken at build time)
     fn init_evicted_rows_reader(&self) -> Result<RowsReader, Error> {
         check_privilege(self.session.has_process_priv)?;
+        let mut rows = StmtSummaryByDigestMap.to_evicted_count_datum();
         if is_cluster_table(&self.table.name.o) {
-            let _ = cluster_table_instance_addr(&self.table.name.o)?;
+            let instance_addr = cluster_table_instance_addr(
+                &self.table.name.o,
+                self.session.instance_addr.as_deref(),
+            )?;
+            rows = append_host_info_to_rows(&instance_addr, rows);
         }
-        let rows = StmtSummaryByDigestMap.to_evicted_count_datum();
         // rows are full-columned, so we need to adjust them to the required columns.
         Ok(new_simple_rows_reader(adjust_columns(
             &rows,
@@ -204,7 +211,8 @@ impl StmtSummaryRetriever {
     // go: stmtSummaryRetriever.initSummaryRowsReader L2 (the session values are the build-time ones, module doc)
     fn init_summary_rows_reader(&self) -> Result<RowsReader, Error> {
         let columns: Vec<&str> = self.columns.iter().map(|c| c.name.o.as_str()).collect();
-        let instance_addr = cluster_table_instance_addr(&self.table.name.o)?;
+        let instance_addr =
+            cluster_table_instance_addr(&self.table.name.o, self.session.instance_addr.as_deref())?;
         let mut reader = new_stmt_summary_reader(
             self.session.user.clone(),
             self.session.has_process_priv,
@@ -301,15 +309,17 @@ fn is_evicted_table(original_table_name: &str) -> bool {
     .contains(&original_table_name)
 }
 
-/// clusterTableInstanceAddr: the cluster tables need `infoschema.GetInstanceAddr`.
-// go: clusterTableInstanceAddr L2 (GetInstanceAddr is a boundary)
-fn cluster_table_instance_addr(original_table_name: &str) -> Result<String, Error> {
+/// clusterTableInstanceAddr returns this TiDB instance's `IP:StatusPort` address for cluster
+/// statements summary tables, or empty string for local statements summary tables.
+// go: clusterTableInstanceAddr L2 (instance address captured from SessionContext::get_instance_addr at build time, N2)
+fn cluster_table_instance_addr(
+    original_table_name: &str,
+    instance_addr: Option<&str>,
+) -> Result<String, Error> {
     if is_cluster_table(original_table_name) {
-        // glue: blocked-by:D10.11 (the cluster statements summary tables: infoschema.GetInstanceAddr)
-        return Err(blocked(
-            "D10.11",
-            "the cluster statements summary tables (GetInstanceAddr)",
-        ));
+        return instance_addr
+            .map(str::to_owned)
+            .ok_or_else(|| tidb_base::errors::new("info syncer is not initialized"));
     }
     Ok(String::new())
 }
@@ -339,11 +349,17 @@ pub(crate) fn build_stmt_summary_retriever_from_plan(
         .extractor
         .as_ref()
         .and_then(|e| e.as_any().downcast_ref::<StatementsSummaryExtractor>());
+    let instance_addr = if is_cluster_table(&v.table.name.o) {
+        Some(sctx.get_instance_addr()?)
+    } else {
+        None
+    };
     let vars = sctx.get_session_vars();
     let session = RetrieverSession {
         user: vars.user.as_ref().map(|u| u.username.clone()),
         has_process_priv: has_priv(sctx, tidb_base::mysql::ProcessPriv),
         tz: vars.stmt_ctx().time_zone(),
+        instance_addr,
     };
     let retriever =
         build_stmt_summary_retriever(Arc::clone(&v.table), v.columns.clone(), extractor, session)?;
@@ -377,9 +393,14 @@ mod tests {
         assert!(is_history_table("STATEMENTS_SUMMARY_HISTORY"));
         assert!(!is_current_table("STATEMENTS_SUMMARY_HISTORY"));
         assert!(is_cluster_table("CLUSTER_STATEMENTS_SUMMARY"));
-        assert!(cluster_table_instance_addr("CLUSTER_STATEMENTS_SUMMARY").is_err());
+        assert!(cluster_table_instance_addr("CLUSTER_STATEMENTS_SUMMARY", None).is_err());
         assert_eq!(
-            cluster_table_instance_addr("STATEMENTS_SUMMARY").unwrap(),
+            cluster_table_instance_addr("CLUSTER_STATEMENTS_SUMMARY", Some("127.0.0.1:10080"))
+                .unwrap(),
+            "127.0.0.1:10080"
+        );
+        assert_eq!(
+            cluster_table_instance_addr("STATEMENTS_SUMMARY", None).unwrap(),
             ""
         );
     }
@@ -472,6 +493,7 @@ mod tests {
             user: Some("root".to_string()),
             has_process_priv,
             tz: tidb_base::gostd::time::utc(),
+            instance_addr: Some("127.0.0.1:10080".to_string()),
         }
     }
 
