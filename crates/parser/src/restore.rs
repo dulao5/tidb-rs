@@ -691,7 +691,7 @@ impl Expr {
                 Ok(())
             }
             Expr::Position(n) => {
-                out.push_str(&n.to_string());
+                out.push_str(&n.n.to_string());
                 Ok(())
             }
             Expr::Unported(n) => Err(format!("unported expr {}", n.kind)),
