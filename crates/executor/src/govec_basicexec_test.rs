@@ -965,7 +965,7 @@ async fn prepare_exec(cfg: &Value) -> Result<Value, Error> {
                 drop(ctx);
                 let prep_exec = e.as_prepare_mut().unwrap();
                 prep_exec.base_mut().stats.release_stmt_ctx();
-                let r = prep_exec.next(&mut sctx);
+                let r = prep_exec.next(&mut sctx).await;
                 let _ = e.close().await;
                 match r {
                     Ok(()) => errs.push(json!("")),

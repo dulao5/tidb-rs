@@ -307,6 +307,7 @@ fn plan_cache_key_prevents_raw_bytes_and_charset_collisions() {
         out1.param_markers,
         is.as_ref(),
         None,
+        Default::default(),
     )
     .unwrap();
 
@@ -323,6 +324,7 @@ fn plan_cache_key_prevents_raw_bytes_and_charset_collisions() {
         out2.param_markers,
         is.as_ref(),
         None,
+        Default::default(),
     )
     .unwrap();
 
@@ -362,6 +364,7 @@ fn plan_cache_key_prevents_raw_bytes_and_charset_collisions() {
         out_gbk.param_markers,
         is.as_ref(),
         None,
+        Default::default(),
     )
     .unwrap();
 
@@ -380,6 +383,7 @@ fn plan_cache_key_prevents_raw_bytes_and_charset_collisions() {
         out_u8.param_markers,
         is.as_ref(),
         None,
+        Default::default(),
     )
     .unwrap();
 
@@ -418,6 +422,7 @@ fn execute_cache_miss_after_set_names_keeps_prepare_time_client_encoding() {
         out.param_markers,
         is.as_ref(),
         None,
+        Default::default(),
     )
     .unwrap();
 
@@ -531,6 +536,7 @@ fn plan_cache_key_guards_raw_bytes_canonicalizes_charsets_and_distinguishes_conn
             out.param_markers,
             is.as_ref(),
             None,
+            Default::default(),
         )
         .unwrap();
         // Force identical execution-time connection charset/collation so only prepare-time fields vary.
