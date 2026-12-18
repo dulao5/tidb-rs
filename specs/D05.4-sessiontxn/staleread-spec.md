@@ -180,7 +180,7 @@ Go 的处理器在预处理器遍历 AST 的过程中同步调用 PD / TiKV（`V
 - coprocessor：`req.IsStaleness` 时 `EnableStaleWithMixedReplicaRead()`（client-go `tikvrpc.go:335-339`），遇锁回退 `DisableStaleReadMeetLock()`（`:342-345`，TiDB `coprocessor.go:1375-1379`、`:1576`、`:1724`）。注意 `task.meetLockFallback` 对**任何**遇过锁的 task 都会设置（`:1576`、`:1724` 不看 `IsStaleness`），所以非 stale 的 follower 读遇锁后同样改读 leader（`ReplicaReadType = Leader`）。stale 请求不把 start ts 放进 `resolvedLocks`（`:203`；client-rust 的锁提示本来就从空开始，D07.1 lock-resolver.md，两种请求相同）。
 - PD：`ValidateReadTS`（低精度 TSO / PD 校验）、`GetStaleTimestamp`、`GetMinSafeTS`、external ts。
 
-### 3.2 client-rust 现状（SR0 之前固定 rev `5a09ccc`；SR2 升级到 `efeeb8c0`，即合并了 client-rust#138 的 master）
+### 3.2 client-rust 现状（SR0 之前固定 rev `5a09ccc`；SR2 升级到 `2ee184df`，即合并了 client-rust#138 与 #141 的 master）
 
 | 能力 | 有吗 |
 |---|---|
@@ -201,7 +201,7 @@ SR0 实际交付的 API 与本节最初的设想有三处不同（以下按实�
 
 tidb-rs 侧（SR2，SR2a 这个 PR）：
 
-- `Cargo.toml` 的 client-rust 升级到 `efeeb8c0`（只有 client-rust#137、#138 两个变化）。
+- `Cargo.toml` 的 client-rust 升级到 `2ee184df`：client-rust#137、#138（stale read），#141（`send` / `send_with_options` 直接返回 `send_with_stale_read` 的 future，使 coprocessor 发送的 future 保持在 jemalloc tcache 预算 16 KiB 以内；`efeeb8c0` 下在 CI 上是 16472 B），以及本部分不用的 opt-in API #139、#140；依赖不变，`Cargo.lock` 只改 `tikv-client` 一行。
 - **`Oracle::get_stale_timestamp`**：TiKV oracle（`PdOracle`）实现为 client-go `pdOracle.GetStaleTimestamp`（`oracle/oracles/pd.go:599-632`）：client-rust 取过 TSO 时用 `stale_ts(prevSecond)`（同步得到结果，不发 PD 请求）；`invalid prevSecond` 照原样返回；还没有取过 TSO 时报 Go 的 `get stale timestamp fail, txnScope: global`，并像 Go 一样去取一次 TSO 以设置 last ts（Go 同步等它，这里在后台取，§6 第 13 条）。会话路径上的每一层 oracle（`CtxOracle`、路由器的 `TrackedOracle`、`StoreOracle`）都转发这个方法；SR1 时它们落到 trait 的默认错误，`AS OF` 中的 `NOW()` 会被 `getStmtTimestamp` 记日志后**静默改用本地时钟**（SR1 评审第 1 条）。
 - **KV 快照**：`KVSnapshot` 把 `is_staleness`（`SetIsStalenessReadOnly`）交给 `TransactionOptions::stale_read`，改动后重建 client-rust 快照；扫描照 client-go 不变。
 - **coprocessor**：去掉 `is_staleness` 时的普通错误，`handleTaskOnce` 照 Go：`meet_lock_fallback` → `MeetLockFallback`，否则 `is_staleness` → `StaleWithMixed`，否则 `Off`，经 `ClientHelper::send_req_ctx` 交给 `send_with_stale_read`。

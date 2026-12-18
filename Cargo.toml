@@ -225,8 +225,10 @@ tidb-server = { path = "crates/server" }
 # connection (`client-rust#137`), and opt-in stale reads: `TransactionOptions::stale_read` for
 # snapshot `get` / `batch_get` and `CopSender::send_with_stale_read` with `CopStaleRead`
 # (client-go's replica selector in stale-read mode, `client-rust#138`, merged; the stale read
-# spec's SR0, wired by SR2).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "efeeb8c00625b101d1dbf5bb059de5478b533097", default-features = false, features = ["client-go-metrics"] }
+# spec's SR0, wired by SR2), and the smaller coprocessor send future (`client-rust#141`: `send` /
+# `send_with_options` return `send_with_stale_read`'s future; also carries the opt-in
+# `client-rust#139` / `#140` APIs, unused here).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "2ee184df627cc48190401901cbc47ea07fd7d0e4", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"
