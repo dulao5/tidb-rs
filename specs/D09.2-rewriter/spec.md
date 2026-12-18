@@ -51,7 +51,7 @@ Go 代码：`pkg/planner/core/expression_rewriter.go`（2,876 行）。另外两
 | `Leave` | `DEFAULT(col)` | `blocked-by:D09.15` | 读列默认值的路径主要服务 INSERT / UPDATE（写路径的计划构建，D09.15） |
 | `Enter` | `VALUES(col)` | `blocked-by:D09.15` | 只在 `INSERT ... ON DUPLICATE KEY UPDATE` 中有意义（P1 移交的 `NewValuesFunc`，D08.9） |
 | `funcCallToExpressionWithPlanCtx` | `GROUPING()` | `blocked-by:D09.4` | 要 `ROLLUP` 的 Expand 算子（聚合构建，D09.4） |
-| `Leave` | `ORDER BY ?`（`PositionExpr` 的参数形式） | `blocked-by:D02.2` | Rust AST 的位置节点只有数字，没有参数标记（parser，D02.2）；数字形式已移植 |
+| `Leave` | `ORDER BY ?`（`PositionExpr` 的参数形式） | 已移植（2026-12-18，D02.2 第 1 片） | `ast::PositionExpr` 已有 `P`，`positionToScalarFunc` 按 Go L1 移植（[D02.2 spec](../D02.2-parser-ast/spec.md) §3） |
 | `rewriteInsertOnDuplicateUpdate` | INSERT 的赋值 | 不在清单 | 写路径（D09.15） |
 | `NewFunction`（表达式包） | 函数族还没有移植的内置函数（`IN`、`CASE`、`IF` / `IFNULL` / `NULLIF`、`LIKE`、字符串函数、时间函数等） | `blocked-by:<该函数族的块>`（D08.6 / D08.7 / D08.9 / D08.10） | 改写器照常建函数调用，函数注册表发现函数族没有移植时返回带块号的桩错误（原来是普通错误）。块号取自 tracker 中该函数族 `getFunction` 所在的块（`builtin_registry_blocks.rs`） |
 | `evalAstExpr`、`buildSimpleExpr` | 没有计划的改写（P1 移交） | `blocked-by:D09.2`（第 2 部分） | 第 2 部分移植 `BuildOption` 和 `ParseSimpleExpr` 时一起做 |
