@@ -5,6 +5,10 @@
 //! The planner is still a boundary stub (`Compile` returns `blocked-by:D09.13`), so a
 //! statement that reaches the executors is driven step by step as `ExecuteStmt` does, with
 //! the plan of `tidb_executor::testutil` (Go's `testutil.MockPhysicalPlan`).
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::collections::HashMap;
 use std::sync::Arc;

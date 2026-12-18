@@ -9,14 +9,9 @@
 //! - [`sort_partition`]: `sortPartition`, the rows of one partition, sorted in memory.
 //! - [`topn`] / [`topn_chunk_heap`]: `TopNExec` and its row heap.
 //! - [`sort_util`]: shared helpers and the cursor over spilled chunks.
-//! - [`sort_spill`] / [`topn_spill`]: the parts of the spill machinery the in-memory paths
-//!   touch (the spill status and the spill action of a partition); spilling itself needs the
-//!   disk container (D01.10) and returns `Blocked`.
+//! - [`sort_spill`] / [`topn_spill`]: spill actions for `SortExec` (active via D01.10 SP5a) and
+//!   `TopNExec` (wired in D01.10 SP5b).
 //! - [`heap`]: Go's `container/heap`.
-//!
-//! Spill cannot start here: the spill actions are registered on the session memory tracker
-//! in Go, and the Rust session has none yet (the memory exception A1). The spill branches of
-//! the in-memory paths are kept and stop with `Blocked` (D01.10).
 
 pub mod heap;
 pub mod multi_way_merge;
@@ -33,5 +28,7 @@ pub mod topn_spill;
 pub use sort::{SortExec, SortKeys};
 pub use topn::TopNExec;
 
+#[cfg(test)]
+mod spill_tests;
 #[cfg(test)]
 mod tests;

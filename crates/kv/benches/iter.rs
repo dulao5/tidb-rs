@@ -7,6 +7,10 @@
 //! fetch a batch; H (hybrid, #123 review), implementors provide C's `advance` / `fill` and
 //! callers use a provided `next` returning D's enum future. All refill every `BATCH` rows with
 //! an already completed fetch.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::future::Future;
 use std::hint::black_box;

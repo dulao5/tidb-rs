@@ -3,6 +3,10 @@
 //! - `ExecutePreparedStmt` `"prepared statement not found"` `[stmtID=...]`
 //!
 //! Dedicated integration test binary (installs global `MemorySink`s).
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

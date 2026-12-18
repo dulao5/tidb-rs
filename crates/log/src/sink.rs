@@ -435,6 +435,10 @@ pub struct BufferedSink {
 }
 
 impl BufferedSink {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the tidb-log-flush thread is a dedicated OS thread, not a runtime worker"
+    )]
     pub fn new(inner: Arc<dyn LogSink>, buffer_size: isize, flush_interval_ns: i64) -> Self {
         let capacity = if buffer_size > 0 {
             buffer_size as usize
