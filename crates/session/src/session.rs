@@ -205,10 +205,43 @@ pub struct SessCtx {
     /// uncorrelated subquery evaluated via `EvalSubqueryFirstRow` accesses TiKV, ensuring the
     /// subquery and outer statement share the same snapshot timestamp. Cleared after compile.
     pub(crate) subquery_read_ts: Option<SubqueryReadTsSnapshot>,
+    /// Per-compile async subquery evaluation trampoline (`#1270`). Active during the async
+    /// compile/prepare loops in `Session` so uncorrelated subqueries execute natively via
+    /// `.await` on both `steal` and `no-steal` topologies without blocking worker threads.
+    pub(crate) subquery_eval_state: Option<Arc<parking_lot::Mutex<SubqueryEvalState>>>,
 }
 
 /// Cached `(stmt_read_ts, snapshot)` used by `EvalSubqueryFirstRow` during a single compile.
 type SubqueryReadTsSnapshot = (u64, Result<Arc<dyn tidb_kv::kv::Snapshot>, Error>);
+
+/// Maximum number of uncorrelated subqueries evaluated via the async trampoline per statement.
+const MAX_SUBQUERY_EVAL_PER_STMT: usize = 64;
+
+/// Cached outcome of one asynchronously evaluated uncorrelated subquery during a single compile.
+struct SubqueryEvalCacheEntry {
+    row: Option<Vec<tidb_types::datum::Datum>>,
+    warnings: Vec<tidb_base::contextutil::SQLWarn>,
+    extra_warnings: Vec<tidb_base::contextutil::SQLWarn>,
+    elapsed_nanos: i64,
+    user_vars_after: tidb_sessionctx::variable::uservars::UserVars,
+}
+
+/// Pending uncorrelated subquery captured by `build_eval_subquery_first_row` to be awaited
+/// asynchronously by `Session`'s compile/prepare loop before retrying compilation.
+struct PendingSubqueryEval {
+    idx: usize,
+    plan: tidb_planner::PhysicalPlanRef,
+    shared: SubquerySessionShared,
+    set_var_overrides: Vec<(String, String)>,
+}
+
+/// Per-compile state backing the async `EvalSubqueryFirstRow` trampoline (`#1270`).
+#[derive(Default)]
+pub(crate) struct SubqueryEvalState {
+    next_idx: usize,
+    cache: Vec<SubqueryEvalCacheEntry>,
+    pending: Option<PendingSubqueryEval>,
+}
 
 /// `sessionctx.SessionPlanCache` (`plannercore.NewLRUPlanCache`): the cache is the plan-cache
 /// exception A3, whose spec is not confirmed, so this stand-in holds no plan (every lookup of
@@ -496,6 +529,151 @@ fn stmt_warn_counts(sctx: &SessCtx) -> (i64, i64) {
         sc.warn_handler().warning_count(),
         sc.extra_warn_handler.warning_count(),
     )
+}
+
+/// Handles a typed [`tidb_executor::select::is_subquery_needs_async_eval`] sentinel returned while
+/// compiling or preparing a statement, evaluating the pending uncorrelated subquery natively via
+/// `.await` on the active async runtime (works identically on both `steal` and `no-steal`
+/// topologies without `block_in_place` or `futures::executor::block_on`, `#1270`).
+// glue: shared async EvalSubqueryFirstRow trampoline handler for ExecuteStmt and PrepareStmt
+#[allow(clippy::too_many_arguments)]
+async fn handle_subquery_async_eval_retry(
+    core: &mut SessionCore,
+    state: &Arc<parking_lot::Mutex<SubqueryEvalState>>,
+    err: &Error,
+    subquery_read_ts_resolved: &mut bool,
+    mdl_before: Option<&std::collections::HashSet<i64>>,
+    warn_count_before: i64,
+    extra_warn_count_before: i64,
+    preprocess_sub_queries_before: i64,
+    duration_preprocess_sub_query_before: i64,
+    user_vars_before: &tidb_sessionctx::variable::uservars::UserVars,
+) -> Option<Result<(), Error>> {
+    if !tidb_executor::select::is_subquery_needs_async_eval(err) {
+        return None;
+    }
+    let mut pending = match state.lock().pending.take() {
+        Some(p) => p,
+        None => return Some(Err(err.clone())),
+    };
+    if pending.idx >= MAX_SUBQUERY_EVAL_PER_STMT {
+        return Some(Err(tidb_base::errors::new(
+            "too many uncorrelated subqueries evaluated during optimization",
+        )));
+    }
+
+    // Re-apply any SET_VAR hint overrides that optimize_stmt reverted when propagating the sentinel.
+    let mut saved_vars: Vec<(String, String)> = Vec::with_capacity(pending.set_var_overrides.len());
+    for (name, val) in &pending.set_var_overrides {
+        let (prev, ok) = core.sctx.vars.get_system_var(name);
+        if ok {
+            saved_vars.push((name.clone(), prev));
+        }
+        let _ = core.sctx.vars.set_system_var(name, val);
+    }
+
+    let (w0, ew0) = stmt_warn_counts(&core.sctx);
+    let begin = Instant::now();
+    let is_v2 = Arc::clone(&pending.shared.info_schema);
+    let mut res = {
+        let mut sub_sctx = SubquerySessionCtx {
+            vars: &mut core.sctx.vars,
+            shared: &pending.shared,
+        };
+        tidb_executor::select::eval_subquery_first_row(
+            &mut sub_sctx,
+            &pending.plan,
+            Arc::clone(&is_v2),
+        )
+        .await
+    };
+    if let Err(ref sub_err) = res
+        && !*subquery_read_ts_resolved
+        && tidb_executor::select::is_subquery_needs_read_ts(sub_err)
+    {
+        *subquery_read_ts_resolved = true;
+        match core.get_stmt_read_ts().await {
+            Ok(ts) => {
+                let snap = core.get_snapshot_with_stmt_read_ts().await;
+                core.sctx.subquery_read_ts = Some((ts, snap.clone()));
+                pending.shared.read_ts = Some((ts, snap));
+                {
+                    let sc = core.sctx.vars.stmt_ctx();
+                    let _ = sc.truncate_warnings(w0);
+                    let _ = sc.extra_warn_handler.truncate_warnings(ew0);
+                }
+                let mut sub_sctx = SubquerySessionCtx {
+                    vars: &mut core.sctx.vars,
+                    shared: &pending.shared,
+                };
+                res = tidb_executor::select::eval_subquery_first_row(
+                    &mut sub_sctx,
+                    &pending.plan,
+                    is_v2,
+                )
+                .await;
+            }
+            Err(e) => {
+                res = Err(e);
+            }
+        }
+    }
+    let elapsed_nanos = begin.elapsed().as_nanos() as i64;
+
+    for (name, prev) in saved_vars {
+        let _ = core.sctx.vars.set_system_var(&name, &prev);
+    }
+
+    let row = match res {
+        Ok(row) => row,
+        Err(e) => return Some(Err(e)),
+    };
+    let (warnings, extra_warnings) = {
+        let sc = core.sctx.vars.stmt_ctx();
+        (
+            sc.truncate_warnings(w0),
+            sc.extra_warn_handler.truncate_warnings(ew0),
+        )
+    };
+    let user_vars_after = core.sctx.vars.state.user_vars.deep_copy();
+    {
+        let mut st = state.lock();
+        if pending.idx == st.cache.len() {
+            st.cache.push(SubqueryEvalCacheEntry {
+                row,
+                warnings,
+                extra_warnings,
+                elapsed_nanos,
+                user_vars_after,
+            });
+        } else if pending.idx < st.cache.len() {
+            st.cache[pending.idx] = SubqueryEvalCacheEntry {
+                row,
+                warnings,
+                extra_warnings,
+                elapsed_nanos,
+                user_vars_after,
+            };
+        }
+    }
+
+    if let Some(mdl_before) = mdl_before
+        && let Some(mdl) = core.sctx.vars.state.txn_ctx.related_table_for_mdl()
+    {
+        mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
+    }
+    {
+        let sc = core.sctx.vars.stmt_ctx();
+        let _ = sc.truncate_warnings(warn_count_before);
+        let _ = sc
+            .extra_warn_handler
+            .truncate_warnings(extra_warn_count_before);
+    }
+    core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
+    core.sctx.vars.duration_preprocess_sub_query = duration_preprocess_sub_query_before;
+    core.sctx.vars.state.user_vars.copy_from(user_vars_before);
+    core.reset_plan_ctx();
+    Some(Ok(()))
 }
 
 /// Handles a typed SIEVE-miss sentinel error returned while compiling or preparing a statement.
@@ -2371,12 +2549,13 @@ impl SessionContext for SessionCore {
             eval_subquery_first_row: None,
         }
     }
-    // glue: N2 lazy EvalSubqueryFirstRow hook builder
+    // glue: N2 lazy EvalSubqueryFirstRow hook builder (async trampoline, #1270)
     fn build_eval_subquery_first_row(
         &self,
         base_plan_ctx: &tidb_planner::planctx::SessionPlanCtx,
     ) -> Option<tidb_planner::planctx::EvalSubqueryFirstRowFn> {
         let refresh_expr_ctx = base_plan_ctx.refresh_expr_ctx.clone()?;
+        let eval_state = self.sctx.subquery_eval_state.as_ref().map(Arc::clone);
         let sub_shared = SubquerySessionShared {
             store: Arc::clone(&self.sctx.store),
             store_wired: self.sctx.store_wired,
@@ -2405,32 +2584,53 @@ impl SessionContext for SessionCore {
             move |vars: &mut SessionVars,
                   plan: &tidb_planner::PhysicalPlanRef,
                   _is: Option<&tidb_planner::core::preprocess::InfoSchemaHandle>| {
-                let is_v2 = Arc::clone(&sub_shared.info_schema);
-                let mut sub_sctx = SubquerySessionCtx {
-                    vars,
-                    shared: &sub_shared,
+                let Some(state) = &eval_state else {
+                    return Err(tidb_executor::select::err_subquery_needs_async_eval());
                 };
-                let fut =
-                    tidb_executor::select::eval_subquery_first_row(&mut sub_sctx, plan, is_v2);
-                match tokio::runtime::Handle::try_current() {
-                    Ok(handle)
-                        if handle.runtime_flavor()
-                            == tokio::runtime::RuntimeFlavor::MultiThread =>
-                    {
-                        tokio::task::block_in_place(|| handle.block_on(fut))
+                let mut st = state.lock();
+                let idx = st.next_idx;
+                st.next_idx += 1;
+                if let Some(entry) = st.cache.get(idx) {
+                    let row = entry.row.clone();
+                    let warnings = entry.warnings.clone();
+                    let extra_warnings = entry.extra_warnings.clone();
+                    let elapsed_nanos = entry.elapsed_nanos;
+                    let user_vars_after = entry.user_vars_after.deep_copy();
+                    drop(st);
+                    vars.state.user_vars.copy_from(&user_vars_after);
+                    let sc = vars.stmt_ctx();
+                    if !warnings.is_empty() {
+                        sc.append_warnings(&warnings);
                     }
-                    Ok(_) => {
-                        // On a current-thread tokio runtime, `futures::executor::block_on`
-                        // cannot drive the tokio I/O reactor and would deadlock on a TiKV RPC.
-                        if tidb_planner::physicalop::physical_plan_reads_kv(plan.as_ref()) {
-                            return Err(tidb_base::errors::new(
-                                "EvalSubqueryFirstRow cannot execute a KV subquery on a current-thread tokio runtime",
-                            ));
-                        }
-                        futures::executor::block_on(fut)
+                    if !extra_warnings.is_empty() {
+                        sc.extra_warn_handler.append_warnings(&extra_warnings);
                     }
-                    Err(_) => futures::executor::block_on(fut),
+                    sc.plan_cache_tracker
+                        .set_skip_plan_cache("query has uncorrelated sub-queries is un-cacheable");
+                    vars.preprocess_sub_queries += 1;
+                    vars.duration_preprocess_sub_query += elapsed_nanos;
+                    return Ok(row);
                 }
+                let set_var_overrides = vars
+                    .stmt_ctx()
+                    .set_var_hint_restore
+                    .as_ref()
+                    .map(|m| {
+                        m.keys()
+                            .filter_map(|k| {
+                                let (val, ok) = vars.get_system_var(k);
+                                ok.then(|| (k.clone(), val))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                st.pending = Some(PendingSubqueryEval {
+                    idx,
+                    plan: Arc::clone(plan),
+                    shared: sub_shared.clone(),
+                    set_var_overrides,
+                });
+                Err(tidb_executor::select::err_subquery_needs_async_eval())
             },
         ))
     }
@@ -2654,6 +2854,7 @@ impl SessionContext for SessionCore {
 /// Cloned session handles shared by [`SubquerySessionCtx`] when executing an uncorrelated
 /// subquery during planning (`EvalSubqueryFirstRow`).
 // glue: N2 subquery evaluation context parts without cyclic Arc or &mut SessionCore alias
+#[derive(Clone)]
 struct SubquerySessionShared {
     store: Arc<dyn Storage>,
     store_wired: bool,
@@ -2849,6 +3050,11 @@ impl SessionContext for SubquerySessionCtx<'_> {
     }
     fn get_info_schema(&self) -> Option<InfoSchemaRef> {
         Some(Arc::clone(&self.shared.info_schema))
+    }
+    fn get_store(&self) -> Option<Arc<dyn Storage>> {
+        self.shared
+            .store_wired
+            .then(|| Arc::clone(&self.shared.store))
     }
     fn get_plan_ctx(&self) -> tidb_planner::planctx::SessionPlanCtx {
         self.shared.plan_ctx.clone()
@@ -3094,6 +3300,7 @@ impl Session {
                         tidb_execdetails::clientgo::AtomicExecDetails::default(),
                     ),
                     subquery_read_ts: None,
+                    subquery_eval_state: None,
                 },
                 txn_manager: new_txn_manager(),
             },
@@ -3960,11 +4167,14 @@ impl Session {
         // read-TS, SIEVE cache miss, external schema lag, TiFlash replan) must restore the
         // pre-compile `UserVars` snapshot before re-planning.
         let user_vars_before = self.core.sctx.vars.state.user_vars.deep_copy();
+        let subquery_eval_state = Arc::new(parking_lot::Mutex::new(SubqueryEvalState::default()));
+        self.core.sctx.subquery_eval_state = Some(Arc::clone(&subquery_eval_state));
         let mut pending_stmt = Some(stmt_node);
         let mut retries = 0usize;
         let mut tiflash_replanned = false;
         let mut subquery_read_ts_resolved = false;
         let stmt = loop {
+            subquery_eval_state.lock().next_idx = 0;
             let cur_stmt = pending_stmt
                 .take()
                 .expect("stmt_node present before compile");
@@ -3993,6 +4203,28 @@ impl Session {
                     break Ok(exec_stmt);
                 }
                 Err((Some(returned_stmt), err)) => {
+                    if let Some(sub_res) = handle_subquery_async_eval_retry(
+                        &mut self.core,
+                        &subquery_eval_state,
+                        &err,
+                        &mut subquery_read_ts_resolved,
+                        Some(&mdl_before),
+                        warn_count_before,
+                        extra_warn_count_before,
+                        preprocess_sub_queries_before,
+                        duration_preprocess_sub_query_before,
+                        &user_vars_before,
+                    )
+                    .await
+                    {
+                        match sub_res {
+                            Ok(()) => {
+                                pending_stmt = Some(returned_stmt);
+                                continue;
+                            }
+                            Err(e) => break Err(e),
+                        }
+                    }
                     if !subquery_read_ts_resolved
                         && tidb_executor::select::is_subquery_needs_read_ts(&err)
                     {
@@ -4043,6 +4275,7 @@ impl Session {
                     .await
                     {
                         Some(Ok(())) => {
+                            subquery_eval_state.lock().cache.clear();
                             self.core
                                 .sctx
                                 .vars
@@ -4064,6 +4297,7 @@ impl Session {
                             .await
                             {
                                 Some(Ok(())) => {
+                                    subquery_eval_state.lock().cache.clear();
                                     self.core
                                         .sctx
                                         .vars
@@ -4083,6 +4317,7 @@ impl Session {
                                     // anything ran: plan again with TiKV-only access paths
                                     // (ruling R62, D05.3 spec §12).
                                     tiflash_replanned = true;
+                                    subquery_eval_state.lock().cache.clear();
                                     self.core
                                         .sctx
                                         .vars
@@ -4118,6 +4353,7 @@ impl Session {
         };
         self.core.sctx.nonexistent_domain_tables.clear();
         self.core.sctx.subquery_read_ts = None;
+        self.core.sctx.subquery_eval_state = None;
         restore_tiflash_replan_engines(&mut self.core.sctx);
         // The resource group hint check (StmtCtx.ResourceGroupName): resource control, N10.
         // log-skip: session.ExecuteStmt:2118 resource group hint check is blocked-by:N10
@@ -4378,13 +4614,17 @@ impl Session {
 
         core.sctx.nonexistent_domain_tables.clear();
         core.sctx.subquery_read_ts = None;
+        core.sctx.subquery_eval_state = None;
         let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&core.sctx);
         let preprocess_sub_queries_before = core.sctx.vars.preprocess_sub_queries;
         let duration_preprocess_sub_query_before = core.sctx.vars.duration_preprocess_sub_query;
         let mut retries = 0usize;
         let mut subquery_read_ts_resolved = false;
         let user_vars_before = core.sctx.vars.state.user_vars.deep_copy();
+        let subquery_eval_state = Arc::new(parking_lot::Mutex::new(SubqueryEvalState::default()));
+        core.sctx.subquery_eval_state = Some(Arc::clone(&subquery_eval_state));
         let (prepare_exec, res) = loop {
+            subquery_eval_state.lock().next_idx = 0;
             let mut prepare_exec = if name.is_empty() {
                 new_prepare_exec_bytes(sql.to_vec(), true)
             } else {
@@ -4394,6 +4634,25 @@ impl Session {
             let Err(err) = res else {
                 break (prepare_exec, res);
             };
+            if let Some(sub_res) = handle_subquery_async_eval_retry(
+                core,
+                &subquery_eval_state,
+                &err,
+                &mut subquery_read_ts_resolved,
+                None,
+                warn_count_before,
+                extra_warn_count_before,
+                preprocess_sub_queries_before,
+                duration_preprocess_sub_query_before,
+                &user_vars_before,
+            )
+            .await
+            {
+                match sub_res {
+                    Ok(()) => continue,
+                    Err(e) => break (prepare_exec, Err(e)),
+                }
+            }
             if !subquery_read_ts_resolved && tidb_executor::select::is_subquery_needs_read_ts(&err)
             {
                 // Retry PREPARE once with the statement's shared read TS resolved (see retry
@@ -4437,6 +4696,7 @@ impl Session {
         };
         core.sctx.nonexistent_domain_tables.clear();
         core.sctx.subquery_read_ts = None;
+        core.sctx.subquery_eval_state = None;
         // Rollback even if err is nil.
         core.rollback_on_error();
         let mut tracker_guard = StmtTrackerGuard::new(core.sctx.vars.stmt_ctx_arc());
@@ -4841,12 +5101,34 @@ pub(crate) async fn run_stmt(
         let preprocess_sub_queries_before = se.core.sctx.vars.preprocess_sub_queries;
         let duration_preprocess_sub_query_before = se.core.sctx.vars.duration_preprocess_sub_query;
         let user_vars_before = se.core.sctx.vars.state.user_vars.deep_copy();
+        let subquery_eval_state = Arc::new(parking_lot::Mutex::new(SubqueryEvalState::default()));
+        se.core.sctx.subquery_eval_state = Some(Arc::clone(&subquery_eval_state));
         let mut retries = 0usize;
         let mut subquery_read_ts_resolved = false;
         let res = loop {
+            subquery_eval_state.lock().next_idx = 0;
             match s.exec(&mut se.core).await {
                 Ok(ok) => break Ok(ok),
                 Err(err) => {
+                    if let Some(sub_res) = handle_subquery_async_eval_retry(
+                        &mut se.core,
+                        &subquery_eval_state,
+                        &err,
+                        &mut subquery_read_ts_resolved,
+                        None,
+                        warn_count_before,
+                        extra_warn_count_before,
+                        preprocess_sub_queries_before,
+                        duration_preprocess_sub_query_before,
+                        &user_vars_before,
+                    )
+                    .await
+                    {
+                        match sub_res {
+                            Ok(()) => continue,
+                            Err(e) => break Err(e),
+                        }
+                    }
                     if !subquery_read_ts_resolved
                         && tidb_executor::select::is_subquery_needs_read_ts(&err)
                     {
@@ -4902,6 +5184,7 @@ pub(crate) async fn run_stmt(
         };
         se.core.sctx.nonexistent_domain_tables.clear();
         se.core.sctx.subquery_read_ts = None;
+        se.core.sctx.subquery_eval_state = None;
         res
     } else {
         s.exec(&mut se.core).await

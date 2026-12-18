@@ -1033,7 +1033,10 @@ fn is_weak_consistency_read(session_vars: &SessionVars, node: &ast::Stmt) -> Res
         && tidb_planner::optimize::is_read_only(node, session_vars)?)
 }
 
-pub use tidb_planner::planctx::{err_subquery_needs_read_ts, is_subquery_needs_read_ts};
+pub use tidb_planner::planctx::{
+    err_subquery_needs_async_eval, err_subquery_needs_read_ts, is_subquery_needs_async_eval,
+    is_subquery_needs_read_ts,
+};
 
 /// `plannercore.EvalSubqueryFirstRow` (`pkg/executor/select.go:597-643`): builds and executes an
 /// uncorrelated subquery's physical plan during optimization, returning its first row (or `None`
