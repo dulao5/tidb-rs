@@ -570,8 +570,8 @@ impl KvClient {
     }
 
     /// Connect to the PD endpoints with an explicit [`tikv_client::Config`] and optional cluster
-    /// [`tidb_kv::kv::TlsConfig`], routing `StoreLiveness` and the background GC safe-point etcd
-    /// checker onto `ctrl_handle` when supplied.
+    /// [`tidb_kv::kv::TlsConfig`], routing `StoreLiveness`, the TiKV store connections' tasks and
+    /// the background GC safe-point etcd checker onto `ctrl_handle` when supplied.
     pub async fn connect_with_config_and_control(
         pd_endpoints: Vec<String>,
         config: tikv_client::Config,
@@ -583,8 +583,15 @@ impl KvClient {
             .map_err(Error::from)?;
         // Install the control-plane liveness runtime handle immediately after client construction,
         // strictly before any store health checks or region requests can initialize StoreLiveness.
+        // Store connections are opened on `ctrl_handle` too: a connection's tasks (tonic HTTP/2
+        // driver, `BatchConn` send/receive loops) otherwise run on the runtime of the first
+        // request to the store, which for the server's control-plane client is the ExecPool
+        // (its `main` task reads `mysql.tidb` there), and control-plane reads such as the stats
+        // sync-load workers' would stall whenever every ExecPool thread is blocked.
         if let Some(ref handle) = ctrl_handle {
-            inner = inner.with_liveness_runtime(handle.clone());
+            inner = inner
+                .with_liveness_runtime(handle.clone())
+                .with_connection_runtime(handle.clone());
         }
         let safe_point = Arc::new(SafePointCache::new());
         let checker_guard = if !pd_endpoints.is_empty() {

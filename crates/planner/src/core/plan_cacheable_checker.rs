@@ -851,7 +851,8 @@ pub fn is_physical_plan_cacheable(
         | PhysicalKind::CTE
         | PhysicalKind::CTEDefinition
         | PhysicalKind::CTETable
-        | PhysicalKind::Window => {}
+        | PhysicalKind::Window
+        | PhysicalKind::Expand => {}
     }
 
     sub_plans.extend(p.children());

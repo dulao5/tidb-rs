@@ -27,11 +27,11 @@ use tidb_types::field_type::new_field_type;
 
 use crate::base::PhysicalPlan;
 use crate::core::physical_plans::{
-    BasePhysicalAgg, MPP, PhysicalHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader,
-    PhysicalIndexMergeJoin, PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalIndexScan,
-    PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalShuffle,
-    PhysicalSort, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
-    PhysicalWindow,
+    BasePhysicalAgg, MPP, PhysicalExpand, PhysicalHashJoin, PhysicalIndexJoin,
+    PhysicalIndexLookUpReader, PhysicalIndexMergeJoin, PhysicalIndexMergeReader,
+    PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit, PhysicalMergeJoin, PhysicalProjection,
+    PhysicalSelection, PhysicalShuffle, PhysicalSort, PhysicalTableDual, PhysicalTableReader,
+    PhysicalTableScan, PhysicalTopN, PhysicalWindow,
 };
 use crate::planctx::PlanCtx;
 use crate::util::ByItems;
@@ -470,6 +470,57 @@ pub fn projection_explain_info(p: &PhysicalProjection, ctx: &PlanCtx<'_>) -> Str
         expr_str.push_str(&format!(", stream_count: {stream_cnt}"));
     }
     expr_str
+}
+
+// go: PhysicalExpand.explainInfoV2 L1 [M-CTX]
+fn expand_explain_info_v2(p: &PhysicalExpand, ctx: &PlanCtx<'_>) -> String {
+    let mut sb = String::new();
+    let eval_ctx = ctx.eval_ctx();
+    let enable_redact_log = &ctx.vars.enable_redact_log;
+    for (i, one_l) in p.level_exprs.iter().enumerate() {
+        let list = explain_expression_list(&*eval_ctx, one_l, p.sp.schema(), enable_redact_log);
+        if i == 0 {
+            sb.push_str("level-projection:");
+            sb.push('[');
+        } else {
+            sb.push_str(",[");
+        }
+        sb.push_str(&String::from_utf8_lossy(&list));
+        sb.push(']');
+    }
+    sb.push_str("; schema: [");
+    let col_strs: Vec<String> = p
+        .sp
+        .schema()
+        .columns
+        .iter()
+        .map(|col| {
+            String::from_utf8_lossy(&col.string_with_ctx(&*eval_ctx, RedactLogDisable)).into_owned()
+        })
+        .collect();
+    sb.push_str(&col_strs.join(","));
+    sb.push(']');
+    sb
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalExpand.ExplainInfo L1 [M-CTX]
+pub fn expand_explain_info(p: &PhysicalExpand, ctx: &PlanCtx<'_>) -> String {
+    let ectx = ctx.eval_ctx();
+    if !p.level_exprs.is_empty() {
+        return expand_explain_info_v2(p, ctx);
+    }
+    let mut str = String::from("group set num:");
+    str.push_str(&(p.grouping_sets.0.len() as i64).to_string());
+    if let Some(gid) = &p.grouping_id_col {
+        str.push_str(", groupingID:");
+        str.push_str(&String::from_utf8_lossy(
+            &gid.string_with_ctx(&*ectx, RedactLogDisable),
+        ));
+        str.push_str(", ");
+    }
+    str.push_str(&p.grouping_sets.string_with_ctx(&*ectx, RedactLogDisable));
+    str
 }
 
 /// ExplainNormalizedInfo implements Plan interface.
