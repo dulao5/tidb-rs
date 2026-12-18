@@ -223,13 +223,16 @@ pub struct HashAggExec {
 }
 
 impl Drop for HashAggExec {
-    // glue: N3 3.5 mark registered spill actions finished if dropped without Close
+    // glue: N3 3.5 mark registered spill actions finished and reject late spill writes if dropped without Close
     fn drop(&mut self) {
         if let Some(action) = self.spill_action.take() {
             action.set_finished();
         }
         if let Some(action) = self.parallel_agg_spill_action.take() {
             action.set_finished();
+        }
+        if let Some(data_in_disk) = self.data_in_disk.take() {
+            data_in_disk.mark_closed();
         }
     }
 }
@@ -1256,9 +1259,17 @@ impl HashAggExec {
     }
 
     /// unparallelExec executes hash aggregation algorithm in single thread.
-    // go: HashAggExec.unparallelExec L2 (A1: TrackedAlloc checkpoint instead of memDelta Consume)
+    // go: HashAggExec.unparallelExec L2 (A1: TrackedAlloc checkpoint instead of memDelta Consume; guards against Next after interrupted blocking spill)
     async fn unparallel_exec(&mut self, ctx: &ExecCtx, chk: &mut Chunk) -> Result<(), Error> {
         chk.reset();
+        if self.child_result.is_none()
+            || self.tmp_chk_for_spill.is_none()
+            || self.data_in_disk.is_none()
+        {
+            return Err(Error::plain(
+                "HashAggExec unparallel spill was interrupted and cannot resume",
+            ));
+        }
         loop {
             if self.prepared {
                 let agg = AggCtx {

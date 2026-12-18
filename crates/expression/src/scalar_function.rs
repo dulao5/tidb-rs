@@ -860,8 +860,9 @@ pub fn type_infer_for_null(ctx: &dyn EvalContext, args: &mut [ExprRef]) {
     }
 }
 
-/// ScalarFunctionCallBack is the definition of callback of calling a newFunction.
-pub type ScalarFunctionCallBack = fn(ScalarFunction) -> Result<ExprRef, Error>;
+/// ScalarFunctionCallBack is the definition of callback of calling a newFunction (a borrowed
+/// closure: Go's `init` callbacks capture the caller's state, e.g. the `GROUPING()` rewrite).
+pub type ScalarFunctionCallBack<'a> = &'a dyn Fn(ScalarFunction) -> Result<ExprRef, Error>;
 
 /// newFunctionImpl creates a new scalar function or constant.
 /// fold: 1 means folding constants, while 0 means not,
@@ -880,7 +881,7 @@ pub fn new_function_impl(
     fold: i32,
     func_name: &str,
     ret_type: FieldType,
-    check_or_init: Option<ScalarFunctionCallBack>,
+    check_or_init: Option<ScalarFunctionCallBack<'_>>,
     args: Vec<ExprRef>,
 ) -> Result<ExprRef, Error> {
     let ret = new_function_impl_inner(ctx, fold, func_name, ret_type, args)?;
@@ -1025,7 +1026,7 @@ pub fn new_function_with_init(
     ctx: &dyn BuildContext,
     func_name: &str,
     ret_type: FieldType,
-    init: Option<ScalarFunctionCallBack>,
+    init: Option<ScalarFunctionCallBack<'_>>,
     args: Vec<ExprRef>,
 ) -> Result<ExprRef, Error> {
     new_function_impl(ctx, 1, func_name, ret_type, init, args)
@@ -1044,7 +1045,7 @@ pub fn new_function(
         1,
         func_name,
         ret_type,
-        Some(default_scalar_function_check),
+        Some(&default_scalar_function_check),
         args,
     )
 }
@@ -1062,7 +1063,7 @@ pub fn new_function_base(
         0,
         func_name,
         ret_type,
-        Some(default_scalar_function_check),
+        Some(&default_scalar_function_check),
         args,
     )
 }
@@ -1080,7 +1081,7 @@ pub fn new_function_try_fold(
         -1,
         func_name,
         ret_type,
-        Some(default_scalar_function_check),
+        Some(&default_scalar_function_check),
         args,
     )
 }
