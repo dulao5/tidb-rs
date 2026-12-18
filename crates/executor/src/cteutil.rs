@@ -196,7 +196,7 @@ impl StorageRC {
             s.rc.as_ref()
                 .expect("valid StorageRC has RowContainer")
                 .get_row(ptr)?;
-        f(row)
+        f(row.row())
     }
 
     /// `NumChunks` returns the number of chunks in underlying storage.
