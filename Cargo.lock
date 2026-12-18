@@ -4575,6 +4575,7 @@ name = "tidb-session"
 version = "0.0.0"
 dependencies = [
  "arc-swap 1.9.3",
+ "async-trait",
  "flate2",
  "futures",
  "parking_lot 0.12.5",
@@ -4630,6 +4631,7 @@ dependencies = [
  "tidb-runtime",
  "tidb-types",
  "tipb",
+ "tokio",
 ]
 
 [[package]]
