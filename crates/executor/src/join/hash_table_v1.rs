@@ -1300,6 +1300,13 @@ impl HashRowContainer {
         self.row_container.already_spilled_safe_for_test()
     }
 
+    /// Reports whether the build-side `RowContainer` has already spilled to disk (production
+    /// alias for [`Self::already_spilled_safe_for_test`]).
+    // glue: production-named spilled check for probe offload dispatch
+    pub fn is_spilled(&self) -> bool {
+        self.row_container.already_spilled_safe_for_test()
+    }
+
     /// Drains any pending write-phase spill onto `BlockingPool` (`D01.10` SP8).
     // glue: D01.10 SP8 write-phase async spill checkpoint
     pub async fn spill_if_needed(&mut self, pool: Option<&BlockingPool>) -> Result<(), Error> {

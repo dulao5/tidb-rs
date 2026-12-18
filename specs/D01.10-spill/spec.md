@@ -601,6 +601,10 @@ Part 1–8 在完成各自单测外，**每当对应执行器落盘上线（Part
 4. **全局磁盘超限由 `panic` 改为结构化 `Err`（`N3 §3.4`，`L2`）**：Go `pkg/executor/select.go:180` 在 `globalPanicOnExceed.Action` 直接执行 `panic("Out Of Quota For Local Temporary Space!")` 并依赖外层 `recover()` + `GetRecoverError` 转为错误；Rust `Tracker::consume` 按 `N3 §3.4` 与 `L2` 改为返回 `Result<(), Error>`（错误文本逐字相同，避免触发 `panic_guard` 产生无谓栈捕获与状态损坏）。
 5. **消除 Go `unsafe.Pointer` 内存强转**：Go `pkg/util/chunk/chunk_in_disk.go:196-326` 与 `pkg/util/serialization/*.go` 用 `unsafe.Pointer` 直接读取 `int`/`int64`/`float64` 内存字节；Rust 在维持完全一致的 64 位小端二进制格式前提下改用安全切片与 `from_le_bytes`/`to_le_bytes`，满足全栈 `#![deny(unsafe_code)]`。
 6. **临时文件权限与 RAII 清理增强**：Go 通过 `os.CreateTemp` 默认建 `0600` 文件并依赖显式 `Close()` 内 `os.Remove` 清理；Rust `SpillFile` 使用 `tempfile::Builder`（`0600` + `O_EXCL`）并通过 `Drop` 守卫确保即便发生异步任务取消、`KILL` 或提前报错退出，也即时删文件并归零 `DiskTracker`。
+7. **`HashJoinV1` 探查侧落盘细节（SP8a `#1284` 评审登记）**：
+   - `is_build_spilled` 在每个 probe chunk 开始前检查一次；若后台 `ReadOnly` 落盘恰好在该 chunk 探测中途提交，剩余少量行的磁盘读取会在当前 worker 内联完成，影响范围严格有界（至多一个 chunk）。
+   - `chk_buf` 内存记账口径：Go 在 `chkBuf` 指针切换时记账（含全部不满足 `matchJoinKey` 的块）且不记最后一个未满块；Rust 按已产出匹配行的满块与末块记账，并在下一次 probe 释放，属于纯记账口径差异（A1），不影响结果与最终归零。
+   - 若 probe 或 unmatched-scan 任务在 `spawn_blocking` 闭包执行中途被 abort，该闭包仍短暂持有 worker 与建侧 `Arc`，故 `Close` 中的 `Arc::get_mut` 可能观测到额外引用并记录日志；建侧临时文件会在该阻塞闭包退出、`Arc` 归零后由 `Drop` 自动清理。
 
 ### 6.2 偏差裁定与文档清理计划
 

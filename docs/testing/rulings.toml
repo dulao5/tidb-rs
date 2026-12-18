@@ -763,6 +763,8 @@ approver = "zhigang-du"
 approved = "2026-12-04"
 reopen = "Upstream fixes parser.endOffset to decode UTF-8 runes instead of single bytes (divergence disappears), or owner overrides this ruling."
 
+# R51 retired 2026-12-18: HashJoinV1 build-side spill implemented (tidb-rs#1284, D01.10 SP8a)
+
 [[ruling]]
 id = "R52"
 name = "derive-topn-window-without-frame-not-topn"
@@ -806,6 +808,8 @@ rationale = "Constitution Article 9.3: a reproducible wrong result in Go v8.5.8 
 approver = "zhigang-du"
 approved = "2026-12-08"
 reopen = "Upstream gives derivedBinCollator its own Clone() (divergence disappears: remove this ruling), or the owner overrides this Article 9.3 ruling."
+
+# R55 retired 2026-12-18: MergeJoin inner-group spill implemented (tidb-rs#1284, D01.10 SP8a)
 
 # ---- Go SessionPlanCache keeping BatchPointGet's deduplicated handles (#789, #756; same class as R48) ----
 

@@ -85,7 +85,7 @@ impl MergeJoinExec {
         loop {
             match t.fetch_next_inner_group()? {
                 GroupStep::Done => {
-                    t.mark_inner_group_read_only(ctx.blocking_handle()).await?;
+                    t.mark_inner_group_read_only().await?;
                     return Ok(());
                 }
                 GroupStep::NeedHandOver => {
@@ -154,6 +154,7 @@ impl Executor for MergeJoinExec {
         self.core.ctx.max_chunk_size = self.max_chunk_size().max(0) as usize;
         self.core.set_eval_state(ctx.eval_state.clone());
         let sess_mem_tracker = ctx.session_mem_tracker();
+        let blocking_handle = ctx.blocking_handle();
         let core = &mut self.core;
         let meta = &mut self.base.base.meta;
         let inner_child = meta.children(core.inner_table.child_index as isize);
@@ -163,6 +164,7 @@ impl Executor for MergeJoinExec {
             &mem_tracker,
             &disk_tracker,
             sess_mem_tracker.as_ref(),
+            blocking_handle,
         )?;
         let outer_child = meta.children(core.outer_table.child_index as isize);
         core.outer_table.init(
@@ -170,6 +172,7 @@ impl Executor for MergeJoinExec {
             &core.ctx,
             &mem_tracker,
             &disk_tracker,
+            None,
             None,
         )?;
         Ok(())

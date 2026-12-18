@@ -375,12 +375,12 @@ impl ProbeWorkerV1 {
     // glue: D01.10 SP8 check whether build side is spilled for NoSteal BlockingPool offload
     pub fn is_build_spilled(&self) -> bool {
         if let Some(rc) = &self.row_container_for_probe {
-            return rc.already_spilled_safe_for_test();
+            return rc.is_spilled();
         }
         self.build_side
             .as_ref()
             .and_then(|s| s.get())
-            .is_some_and(|b| b.row_container.already_spilled_safe_for_test())
+            .is_some_and(|b| b.row_container.is_spilled())
     }
 
     /// Drops this worker's references to the published build side (its slot and its

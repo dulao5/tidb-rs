@@ -309,6 +309,13 @@ pub struct MergeJoinTable {
     pub(crate) row_container: Option<RowContainer>,
     /// Currently loaded chunk from `row_container.get_chunk(c)` (in-memory or spilled, `D01.10` SP8).
     pub(crate) rc_cur_chunk: Option<(usize, Arc<Chunk>)>,
+    /// True once the current inner group handed at least one chunk into `row_container`
+    /// (`rc.num_chunks() > 0`). When false (single-chunk / unique-key groups), `start_inner_group`
+    /// and `mark_inner_group_read_only` skip all `RowContainer` locking and generation bumps.
+    rc_used: bool,
+    /// Cached `(BlockingPool, tokio::runtime::Handle)` captured once in `init` so per-group
+    /// `ReadOnly` transitions avoid per-group TLS lookups and handle cloning.
+    blocking_handle: Option<(BlockingPool, tokio::runtime::Handle)>,
     /// Registered `SpillDiskAction` and session tracker for inner `RowContainer` (`D01.10` SP8).
     pub(crate) spill_action: Option<Arc<SpillDiskAction>>,
     pub(crate) session_mem_tracker: Option<Arc<Tracker>>,
@@ -351,6 +358,8 @@ pub fn new_merge_join_table(
         group_rows_iter: GroupRowsIter::default(),
         row_container: None,
         rc_cur_chunk: None,
+        rc_used: false,
+        blocking_handle: None,
         spill_action: None,
         session_mem_tracker: None,
         filters_selected: Vec::new(),
@@ -374,9 +383,12 @@ impl MergeJoinTable {
         exec_mem_tracker: &Arc<Tracker>,
         exec_disk_tracker: &Arc<Tracker>,
         session_mem_tracker: Option<&Arc<Tracker>>,
+        blocking_handle: Option<(BlockingPool, tokio::runtime::Handle)>,
     ) -> Result<(), Error> {
         // Retire any leftover action if reopened without prior finish().
         self.retire_spill_action();
+        self.rc_used = false;
+        self.blocking_handle = blocking_handle;
         let child_chunk = exec::try_new_cache_chunk(child);
         // t.childChunkIter = chunk.NewIterator4Chunk(t.childChunk): part of groupRowsIter.
 
@@ -455,6 +467,8 @@ impl MergeJoinTable {
         }
 
         self.rc_cur_chunk = None;
+        self.rc_used = false;
+        self.blocking_handle = None;
         if self.is_inner
             && let Some(rc) = &mut self.row_container
         {
@@ -478,6 +492,8 @@ impl MergeJoinTable {
     pub fn close_for_drop(&mut self) {
         self.retire_spill_action();
         self.rc_cur_chunk = None;
+        self.rc_used = false;
+        self.blocking_handle = None;
         if let Some(mut rc) = self.row_container.take() {
             let _ = rc.close();
         }
@@ -497,6 +513,8 @@ impl MergeJoinTable {
         }
 
         self.rc_cur_chunk = None;
+        self.rc_used = false;
+        self.blocking_handle = None;
         let close_res = if self.is_inner
             && let Some(rc) = &mut self.row_container
         {
@@ -675,8 +693,11 @@ impl MergeJoinTable {
         if let Some(sel) = self.child_chunk.as_mut().expect(FINISHED).take_sel() {
             self.spare_sel = Some(sel);
         }
-        self.rc_cur_chunk = None;
-        self.row_container.as_mut().expect(FINISHED).reset()?;
+        if self.rc_used {
+            self.rc_cur_chunk = None;
+            self.row_container.as_mut().expect(FINISHED).reset()?;
+            self.rc_used = false;
+        }
         self.phase = InnerGroupPhase::FetchNext;
         Ok(())
     }
@@ -749,6 +770,7 @@ impl MergeJoinTable {
     ) -> Result<(), Error> {
         let chk = self.child_chunk.take().expect(FINISHED);
         let mem = chk.memory_usage();
+        self.rc_used = true;
         let rc = self.row_container.as_mut().expect(FINISHED);
         let added = rc.add_async(chk, pool).await;
         let t = self.mem_tracker.as_ref().expect(FINISHED);
@@ -766,16 +788,17 @@ impl MergeJoinTable {
     }
 
     /// Drains any pending write-phase spill and transitions `row_container` to `ReadOnly`
-    /// once the inner group is complete (`D01.10` SP8, spec §3.4(2)).
-    // glue: D01.10 SP8 transition inner group RowContainer to ReadOnly
-    pub async fn mark_inner_group_read_only(
-        &mut self,
-        blocking_handle: Option<(BlockingPool, tokio::runtime::Handle)>,
-    ) -> Result<(), Error> {
+    /// once a multi-chunk inner group is complete (`D01.10` SP8, spec §3.4(2)).
+    /// Skipped when the group fit entirely in `child_chunk` (`!self.rc_used`, i.e., `rc.num_chunks() == 0`).
+    // glue: D01.10 SP8 transition inner group RowContainer to ReadOnly (fast-skipped when rc empty)
+    pub async fn mark_inner_group_read_only(&mut self) -> Result<(), Error> {
+        if !self.rc_used {
+            return Ok(());
+        }
         if let Some(rc) = &mut self.row_container {
-            rc.spill_if_needed(blocking_handle.as_ref().map(|(p, _)| p))
-                .await?;
-            rc.mark_read_only(blocking_handle);
+            let pool = self.blocking_handle.as_ref().map(|(p, _)| p);
+            rc.spill_if_needed(pool).await?;
+            rc.mark_read_only(self.blocking_handle.clone());
         }
         Ok(())
     }
@@ -790,8 +813,11 @@ impl MergeJoinTable {
         }
 
         // iterate all data in t.RowContainer and t.childChunk
-        let rc = self.row_container.as_ref().expect(FINISHED);
-        let rc_chunks = rc.num_chunks();
+        let rc_chunks = if self.rc_used {
+            self.row_container.as_ref().expect(FINISHED).num_chunks()
+        } else {
+            0
+        };
         self.rc_cur_chunk = None;
         self.group_rows_iter = GroupRowsIter::new(rc_chunks, !self.group_rows_selected.is_empty());
         self.begin_group_rows();

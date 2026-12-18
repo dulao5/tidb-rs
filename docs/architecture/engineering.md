@@ -126,7 +126,7 @@ python3 scripts/converge.py --block D08.7 --func-blocks ../tidb-rs-tracker/data/
 
 | Ruling | 现状 | 删除条件 |
 |---|---|---|
-| R51 / R55 / R64 | HashJoin 构建侧、MergeJoin 内侧分组、CTE 存储超内存配额时返回 8175，Go 会落盘 | VS-Spill（D01.10）移植落盘 |
+| R64 | CTE 存储超内存配额时返回 8175，Go 会落盘（R51 / R55 已于 SP8a #1284 回收） | VS-Spill（D01.10）SP8b 移植 CTE 落盘 |
 | R62 | 遇到 TiFlash/MPP 边界时改用 TiKV 重新规划（行相同，EXPLAIN/性能不同） | MPP 执行 #853 |
 | R66 | DML 的 PREPARE 推迟到 EXECUTE 才检查表/列/权限（为 tiup bench） | 写路径移植 |
 | R58–R60 | EXPLAIN ANALYZE 缺 RU、cop RPC/backoff、点查快照统计 | N10 资源控制；EA2/EA3 |
@@ -196,7 +196,7 @@ N1（计划 arena + Arc 路径复制，使 plan cache 命中零拷贝，Go 每�
 1. 点查分配：client-rust region cache 和 `copr/client_rust.rs` 边界约 11 次分配/点查（`Arc<CachedRegion>`、`Bytes` key、`Arc<str>` 地址、借用 key range），目标低于 Go 的 224 次（#658、#686）。
 2. HashJoin：把 N6 的扁平表、内联定长 key、预取用到 HashJoin v1；之后 VS-HashJoinV2。
 3. 小热点：SIEVE 每次命中加 Mutex；每次 EXECUTE 分配 `param_types`。
-4. 落盘（VS-Spill）：去掉 R51/R55/R64，并按 #609 B2 做落盘文件流。
+4. 落盘（VS-Spill）：已完成 #609 B2 落盘文件流及 R51/R55 回收（#1284），剩 SP8b 去掉 R64。
 5. JSON 解析重写（A4 / #23）。
 
 **Phase 6 重设计（已登记，需证据触发，`specs/exceptions/candidates.md`）**：

@@ -1159,3 +1159,48 @@ fn d0110_sp8_merge_join_readonly_spill_and_reset_race_stress() {
         assert_eq!(stmt_disk.bytes_consumed(), 0);
     });
 }
+
+/// Release micro-benchmark matching Lucky's #1284 review check: 300k unique keys on each side,
+/// `InnerJoin`, chunk size 1024, best of 7 runs.
+#[tokio::test]
+#[ignore = "benchmark: run with --release --ignored --nocapture"]
+async fn bench_merge_join_unique_keys_300k() {
+    use std::time::{Duration, Instant};
+
+    let n = 300_000i64;
+    let left: Rows = (0..n).map(|i| (Some(i), i)).collect();
+    let right: Rows = (0..n).map(|i| (Some(i), i)).collect();
+    let mut case = Case::new(JoinType::InnerJoin, left, right);
+    case.left_chunks = vec![1024];
+    case.right_chunks = vec![1024];
+
+    let mut best = Duration::MAX;
+    for run_idx in 0..7 {
+        let mut sctx = session_with(1024);
+        let ctx = exec_ctx(&sctx);
+        let mut b = build_exec(&mut sctx, &case);
+        b.e.open(&ctx).await.unwrap();
+        let mut chk = exec::new_first_chunk(&b.e);
+        let t0 = Instant::now();
+        let mut total_rows = 0usize;
+        loop {
+            b.e.next(&ctx, &mut chk).await.unwrap();
+            let nr = chk.num_rows();
+            if nr == 0 {
+                break;
+            }
+            total_rows += nr;
+        }
+        let elapsed = t0.elapsed();
+        b.e.close().await.unwrap();
+        assert_eq!(total_rows, n as usize);
+        eprintln!("run {run_idx}: {:.2} ms", elapsed.as_secs_f64() * 1000.0);
+        if elapsed < best {
+            best = elapsed;
+        }
+    }
+    eprintln!(
+        "best of 7 (300k unique keys, InnerJoin, chunk 1024): {:.2} ms",
+        best.as_secs_f64() * 1000.0
+    );
+}
