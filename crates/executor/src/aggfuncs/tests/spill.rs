@@ -1173,3 +1173,330 @@ fn spill_roundtrip_max_min_all_types_and_time_sliding() {
     assert_eq!(out_chk.get_row(0).get_time(0), tm_hi);
     assert!(out_chk.get_row(1).is_null(0));
 }
+
+/// Regression test for `#1248`: `VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP`,
+/// `APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE` x5 types, and `FIRST_ROW`/`MAX`/`MIN` on
+/// `VectorFloat32`.
+#[test]
+fn spill_roundtrip_issue_1248_serializers() {
+    use tidb_types::datum::new_int_datum;
+    use tidb_types::vector::must_create_vector_float32;
+
+    let ctx = es::new_expr_context(vec![]);
+    let ec = ctx.get_eval_ctx();
+    let sctx: &dyn EvalContext = &*ec;
+    let st = EvalState::default();
+
+    let ft_int = new_field_type(TypeLonglong);
+    let ft_f64 = new_field_type(TypeDouble);
+    let ft_str = new_field_type(TypeVarchar);
+    let ft_dt = new_field_type(TypeDatetime);
+    let ft_dur = new_field_type(mysql::TypeDuration);
+    let ft_vec = new_field_type(mysql::TypeTiDBVectorFloat32);
+    let mut ft_dec = new_field_type(TypeNewDecimal);
+    ft_dec.set_flen(20);
+    ft_dec.set_decimal(2);
+
+    // 1. VAR_POP / VAR_SAMP / STDDEV_POP / STDDEV_SAMP (#1248)
+    {
+        let mut chk = new_chunk_with_capacity(std::slice::from_ref(&ft_f64), 5);
+        for v in [2.0_f64, 4.0, 4.0, 4.0, 5.0] {
+            chk.append_float64(0, v);
+        }
+        let rows_a = [chk.get_row(0), chk.get_row(1)];
+        let rows_b = [chk.get_row(2), chk.get_row(3), chk.get_row(4)];
+        let all_rows = [
+            chk.get_row(0),
+            chk.get_row(1),
+            chk.get_row(2),
+            chk.get_row(3),
+            chk.get_row(4),
+        ];
+
+        for name in [
+            ast::AggFuncVarPop,
+            ast::AggFuncVarSamp,
+            ast::AggFuncStddevPop,
+            ast::AggFuncStddevSamp,
+        ] {
+            let agg = build_agg(
+                name,
+                vec![col_expr(0, ft_f64.clone())],
+                AggFunctionMode::CompleteMode,
+                0,
+            );
+            let got = spill_roundtrip_and_merge(
+                &*agg,
+                &*agg,
+                sctx,
+                &st,
+                &rows_a,
+                &rows_b,
+                ft_f64.clone(),
+            );
+            let mut pr = agg.alloc_partial_result();
+            agg.update_partial_result(sctx, &st, &all_rows, &mut pr)
+                .unwrap();
+            let mut out = new_chunk_with_capacity(std::slice::from_ref(&ft_f64), 1);
+            agg.append_final_result2_chunk(sctx, &mut pr, &mut out)
+                .unwrap();
+            let want = out.get_row(0).get_datum(0, &ft_f64);
+            assert!(
+                (got.get_float64() - want.get_float64()).abs() < 1e-12,
+                "{name}: got={got:?} want={want:?}"
+            );
+        }
+    }
+
+    // 2. APPROX_COUNT_DISTINCT across Original / Partial1 / Partial2 / Final (#1248)
+    {
+        let mut chk = new_chunk_with_capacity(std::slice::from_ref(&ft_int), 6);
+        for v in [10_i64, 20, 30, 20, 40, 50] {
+            chk.append_int64(0, v);
+        }
+        let rows_a = [chk.get_row(0), chk.get_row(1), chk.get_row(2)];
+        let rows_b = [chk.get_row(3), chk.get_row(4), chk.get_row(5)];
+
+        for mode in [
+            AggFunctionMode::CompleteMode,
+            AggFunctionMode::Partial1Mode,
+            AggFunctionMode::Partial2Mode,
+            AggFunctionMode::FinalMode,
+        ] {
+            let agg = build_agg(
+                ast::AggFuncApproxCountDistinct,
+                vec![col_expr(0, ft_int.clone())],
+                mode,
+                0,
+            );
+            let mut pr_a = agg.alloc_partial_result();
+            let mut pr_b = agg.alloc_partial_result();
+            if matches!(
+                mode,
+                AggFunctionMode::CompleteMode | AggFunctionMode::Partial1Mode
+            ) {
+                agg.update_partial_result(sctx, &st, &rows_a, &mut pr_a)
+                    .unwrap();
+                agg.update_partial_result(sctx, &st, &rows_b, &mut pr_b)
+                    .unwrap();
+            }
+            let mut spill_chk = new_chunk_with_capacity(&[new_field_type(TypeBlob)], 2);
+            let mut ser = new_serialize_helper();
+            agg.serialize_partial_result(&pr_a, &mut spill_chk, &mut ser);
+            agg.serialize_partial_result(&pr_b, &mut spill_chk, &mut ser);
+            let mut restored = agg.deserialize_partial_result(&spill_chk);
+            assert_eq!(restored.len(), 2, "mode={mode:?}");
+            let mut dst = agg.alloc_partial_result();
+            for r in &mut restored {
+                agg.merge_partial_result(sctx, r, &mut dst).unwrap();
+            }
+            if mode == AggFunctionMode::CompleteMode {
+                let mut out = new_chunk_with_capacity(std::slice::from_ref(&ft_int), 1);
+                agg.append_final_result2_chunk(sctx, &mut dst, &mut out)
+                    .unwrap();
+                assert_eq!(out.get_row(0).get_int64(0), 5);
+            }
+        }
+    }
+
+    // 3. APPROX_PERCENTILE across all 5 types + TrackedAlloc verification (#1248)
+    {
+        let tracker = new_tracker(201, -1);
+        let tracked = TrackedAlloc::new(Arc::clone(&tracker));
+        let alloc = ColAlloc::Tracked(tracked.clone());
+
+        let pct = Arc::new(Expr::Constant(Constant::new(
+            new_int_datum(50),
+            new_field_type(mysql::TypeLong),
+        )));
+        let fts = vec![
+            ft_int.clone(),
+            ft_f64.clone(),
+            ft_dec.clone(),
+            ft_dt.clone(),
+            ft_dur.clone(),
+        ];
+        let mut chk = new_chunk_with_capacity(&fts, 4);
+        for i in 1..=4_i64 {
+            chk.append_int64(0, i * 10);
+            chk.append_float64(1, (i * 10) as f64);
+            let mut d = MyDecimal::default();
+            d.from_string(format!("{}.50", i * 10).as_bytes()).unwrap();
+            chk.append_my_decimal(2, &d);
+            chk.append_time(
+                3,
+                new_time(from_date(2026, 1, i as isize, 0, 0, 0, 0), TypeDatetime, 0),
+            );
+            chk.append_duration(
+                4,
+                Duration {
+                    duration: i * 1_000_000_000,
+                    fsp: 0,
+                },
+            );
+        }
+        let rows_a = [chk.get_row(0), chk.get_row(1)];
+        let rows_b = [chk.get_row(2), chk.get_row(3)];
+
+        for (col_idx, ft) in fts.iter().enumerate() {
+            let mut agg = build_agg(
+                ast::AggFuncApproxPercentile,
+                vec![col_expr(col_idx as isize, ft.clone()), Arc::clone(&pct)],
+                AggFunctionMode::CompleteMode,
+                0,
+            );
+            agg.set_alloc(alloc.clone());
+            let got =
+                spill_roundtrip_and_merge(&*agg, &*agg, sctx, &st, &rows_a, &rows_b, ft.clone());
+            let want = chk.get_row(1).get_datum(col_idx, ft);
+            assert_eq!(
+                format!("{got:?}"),
+                format!("{want:?}"),
+                "APPROX_PERCENTILE mismatch on col {col_idx}"
+            );
+            tracked.flush();
+            assert_eq!(
+                tracker.bytes_consumed(),
+                0,
+                "APPROX_PERCENTILE memory leak on col {col_idx}"
+            );
+        }
+
+        // BasePercentile fallback (unsupported input type such as VARCHAR) must still emit
+        // marker rows during spill so Chunk::num_rows() stays aligned.
+        let mut chk_s = new_chunk_with_capacity(std::slice::from_ref(&ft_str), 2);
+        chk_s.append_string(0, b"alpha");
+        chk_s.append_string(0, b"beta");
+        let base_pct = build_agg(
+            ast::AggFuncApproxPercentile,
+            vec![col_expr(0, ft_str.clone()), Arc::clone(&pct)],
+            AggFunctionMode::CompleteMode,
+            0,
+        );
+        let got_base = spill_roundtrip_and_merge(
+            &*base_pct,
+            &*base_pct,
+            sctx,
+            &st,
+            &[chk_s.get_row(0)],
+            &[chk_s.get_row(1)],
+            ft_str.clone(),
+        );
+        assert!(got_base.is_null(), "BasePercentile must yield NULL");
+    }
+
+    // 4. FIRST_ROW / MIN / MAX on VectorFloat32 (#1248)
+    {
+        let v1 = must_create_vector_float32(&[1.0_f32, 2.0, 3.0]);
+        let v2 = must_create_vector_float32(&[4.0_f32, 5.0, 6.0]);
+        let mut chk = new_chunk_with_capacity(std::slice::from_ref(&ft_vec), 3);
+        chk.append_vector_float32(0, &v1);
+        chk.append_null(0);
+        chk.append_vector_float32(0, &v2);
+
+        for (name, expected_row) in [
+            (ast::AggFuncFirstRow, 0usize),
+            (ast::AggFuncMin, 0usize),
+            (ast::AggFuncMax, 2usize),
+        ] {
+            let (p, f) = build_agg_pair(name, vec![col_expr(0, ft_vec.clone())], 0);
+            let got = spill_roundtrip_and_merge(
+                &*p,
+                &*f,
+                sctx,
+                &st,
+                &[chk.get_row(0), chk.get_row(1)],
+                &[chk.get_row(1), chk.get_row(2)],
+                ft_vec.clone(),
+            );
+            let want = chk.get_row(expected_row).get_datum(0, &ft_vec);
+            assert_eq!(
+                format!("{got:?}"),
+                format!("{want:?}"),
+                "{name} VectorFloat32"
+            );
+
+            // All-NULL spilled group stays NULL.
+            let got_null = spill_roundtrip_and_merge(
+                &*p,
+                &*f,
+                sctx,
+                &st,
+                &[chk.get_row(1)],
+                &[chk.get_row(1)],
+                ft_vec.clone(),
+            );
+            assert!(got_null.is_null(), "{name} VectorFloat32 NULL");
+        }
+    }
+}
+
+/// Regression test for `#1249`: `JSON_ARRAYAGG(NULL)` and `JSON_OBJECTAGG(k, NULL)` spill
+/// round-trip (must preserve JSON `null` instead of panicking on `None` in `SerializeInterface`).
+#[test]
+fn spill_roundtrip_issue_1249_json_null() {
+    let ctx = es::new_expr_context(vec![]);
+    let ec = ctx.get_eval_ctx();
+    let sctx: &dyn EvalContext = &*ec;
+    let st = EvalState::default();
+
+    let ft_int = new_field_type(TypeLonglong);
+    let ft_str = new_field_type(TypeVarchar);
+    let ft_json = new_field_type(mysql::TypeJSON);
+
+    {
+        let tracker = new_tracker(202, -1);
+        let tracked = TrackedAlloc::new(Arc::clone(&tracker));
+        let alloc = ColAlloc::Tracked(tracked.clone());
+
+        let mut chk = new_chunk_with_capacity(&[ft_str.clone(), ft_int.clone()], 3);
+        chk.append_string(0, b"a");
+        chk.append_int64(1, 1);
+        chk.append_string(0, b"b");
+        chk.append_null(1);
+        chk.append_string(0, b"c");
+        chk.append_int64(1, 3);
+
+        let mut arr_agg = build_agg(
+            ast::AggFuncJsonArrayagg,
+            vec![col_expr(1, ft_int.clone())],
+            AggFunctionMode::CompleteMode,
+            0,
+        );
+        arr_agg.set_alloc(alloc.clone());
+        let got_arr = spill_roundtrip_and_merge(
+            &*arr_agg,
+            &*arr_agg,
+            sctx,
+            &st,
+            &[chk.get_row(0), chk.get_row(1)],
+            &[chk.get_row(2)],
+            ft_json.clone(),
+        );
+        assert_eq!(got_arr.get_mysql_json().string(), b"[1, null, 3]");
+
+        let mut obj_agg = build_agg(
+            ast::AggFuncJsonObjectAgg,
+            vec![col_expr(0, ft_str.clone()), col_expr(1, ft_int.clone())],
+            AggFunctionMode::CompleteMode,
+            0,
+        );
+        obj_agg.set_alloc(alloc.clone());
+        let got_obj = spill_roundtrip_and_merge(
+            &*obj_agg,
+            &*obj_agg,
+            sctx,
+            &st,
+            &[chk.get_row(0), chk.get_row(1)],
+            &[chk.get_row(2)],
+            ft_json.clone(),
+        );
+        assert_eq!(
+            got_obj.get_mysql_json().string(),
+            br#"{"a": 1, "b": null, "c": 3}"#
+        );
+
+        tracked.flush();
+        assert_eq!(tracker.bytes_consumed(), 0);
+    }
+}

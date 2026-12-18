@@ -2180,9 +2180,7 @@ fn explore_enforced_plan(ctx: &PlanCtx<'_>) -> bool {
     )
 }
 
-/// `findBestTask4LogicalDataSource`. The table sample (`ds.SampleInfo`) stops in the plan
-/// builder (D02.2), so `convertToSampleTable` and `validateTableSamplePlan` are never
-/// reached. `prop` is Go's pointer argument: Go clears its sort items while exploring the
+/// `findBestTask4LogicalDataSource`. `prop` is Go's pointer argument: Go clears its sort items while exploring the
 /// enforced plans and restores it afterwards; here the explored property is a copy that
 /// keeps the cached hash code (Go's cached `hashcode` field survives the temporary changes,
 /// so the memo key is the original one).
@@ -2278,7 +2276,7 @@ pub fn find_best_task4_logical_data_source(
         t = unenforced_task;
     }
     store_task(memo, ctx, this, prop, t.clone());
-    // err = validateTableSamplePlan(ds, t, err): no table sample (doc).
+    validate_table_sample_plan(ds, &t)?;
     Ok((t, cnt_plan))
 }
 
@@ -2506,8 +2504,11 @@ fn convert_candidates(
             {
                 continue;
             }
-            // ds.SampleInfo != nil: the table sample stops in the plan builder (D02.2).
-            let tbl_task = convert_to_table_scan(ds, ctx, prop, &candidate, opt)?;
+            let tbl_task = if ds.sample_info.is_some() {
+                convert_to_sample_table(ds, ctx, prop, &candidate, opt)?
+            } else {
+                convert_to_table_scan(ds, ctx, prop, &candidate, opt)?
+            };
             if !tbl_task.invalid() {
                 cnt_plan += 1;
                 plan_counter.dec(1);
@@ -2526,7 +2527,10 @@ fn convert_candidates(
         if ds.prefer_store_type & crate::hint::hint::PreferTiFlash != 0 {
             continue;
         }
-        // TableSample do not support index scan: no table sample (doc).
+        // TableSample do not support index scan.
+        if ds.sample_info.is_some() {
+            continue;
+        }
         let idx_task = convert_to_index_scan(ds, ctx, prop, &candidate, opt)?;
         if !idx_task.invalid() {
             cnt_plan += 1;
@@ -3924,6 +3928,51 @@ fn is_point_get_path(ds: &DataSource, ctx: &PlanCtx<'_>, path: &AccessPath) -> b
         }
     }
     true
+}
+
+// go: convertToSampleTable L1
+fn convert_to_sample_table(
+    ds: &DataSource,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+    candidate: &CandidatePath,
+    _opt: &PhysicalOptimizeOp,
+) -> Result<Task, Error> {
+    if prop.task_tp == CopMultiReadTaskType {
+        return Ok(Task::invalid_task());
+    }
+    if !prop.is_sort_item_empty() && !candidate.match_prop_result.matched() {
+        return Ok(Task::invalid_task());
+    }
+    if candidate.match_prop_result.matched() {
+        // Disable keep order property for sample table path.
+        return Ok(Task::invalid_task());
+    }
+    let mut p = crate::core::physical_plans::PhysicalTableSample {
+        table_sample_info: ds.sample_info.clone(),
+        table_info: Some(Arc::clone(&ds.table_info)),
+        physical_table_id: ds.physical_table_id,
+        desc: candidate.match_prop_result.matched() && prop.sort_items[0].desc,
+        ..Default::default()
+    }
+    .init(ctx, ds.query_block_offset());
+    p.set_schema(ds.schema(&ctx.arena).clone_schema());
+    let mut rt = RootTask::default();
+    rt.set_plan(Arc::new(p));
+    Ok(Task::Root(rt))
+}
+
+// go: validateTableSamplePlan L2 (Go's err argument is the caller's error, returned first by `?`)
+fn validate_table_sample_plan(ds: &DataSource, t: &Task) -> Result<(), Error> {
+    if ds.sample_info.is_some()
+        && !t.invalid()
+        && t.plan()
+            .is_none_or(|p| p.kind() != crate::base::PhysicalKind::TableSample)
+    {
+        return Err(tidb_expression::errors::ErrInvalidTableSample
+            .gen_with_stack_by_args(tidb_base::go_args!["plan not supported"]));
+    }
+    Ok(())
 }
 
 /// convertToTableScan converts the DataSource to table scan. TiFlash table scans (the MPP

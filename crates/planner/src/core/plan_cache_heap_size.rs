@@ -483,6 +483,7 @@ impl HeapSizer {
             | PhysicalKind::ShowNextRowID
             | PhysicalKind::Explain
             | PhysicalKind::MemTable
+            | PhysicalKind::TableSample
             | PhysicalKind::Show
             | PhysicalKind::CTE
             | PhysicalKind::CTEDefinition
