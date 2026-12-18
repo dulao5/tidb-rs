@@ -2046,6 +2046,7 @@ impl MemTableRetriever {
     }
 
     // go-exception: X memtableRetriever.setDataFromIndexUsage (pkg/statistics/handle/usage/indexusage is permanently X; TIDB_INDEX_USAGE remains blocked before open() pending owner decision in specs/D12.13-infoschema-reader/runtime-local-diag-spec.md §5.2)
+    // go-exception: DEF.MPP memtableRetriever.dataForTableTiFlashReplica (TIFLASH_REPLICA routes via ClusterTableCopDestination::DDLOwner to the Go DDL owner; local dataForTableTiFlashReplica depends on DEF.MPP tiflash_manager.go, see specs/D12.13-infoschema-reader/cluster-storage-diag-spec.md §4.3)
 }
 
 /// Formats a label map into Go's `stringutil.BuildStringFromLabels` sorted `k1=v1,k2=v2` form

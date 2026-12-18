@@ -8763,8 +8763,12 @@ impl<'ast> PlanBuilder<'ast> {
 
         // b.isCreateView && tableInfo.TempTableType == model.TempTableLocal: CREATE VIEW (D09.15).
 
-        // tbl.Type().IsVirtualTable(): the tables of the memory databases.
-        if is_mem_db(&db_name.l) {
+        // tbl.Type().IsVirtualTable(): virtual memory tables go to buildMemTable, while
+        // ClusterTable tables (`CLUSTER_*` AllTiDB tables and `TIFLASH_REPLICA`) fall through
+        // into DataSource with `StoreType = kv.TiDB` (Go `logical_plan_builder.go:5109`).
+        let is_cluster_table =
+            tidb_infoschema::cluster::is_cluster_table_by_name(&db_name.o, &table_info.name.o);
+        if is_mem_db(&db_name.l) && !is_cluster_table {
             // The reads of a memory table are a boundary stub; the privilege checks Go's
             // retrievers make before reading run first, so the error order is Go's.
             mem_table_retriever_privilege(ctx, &db_name.l, &table_info.name.l)?;
@@ -9024,6 +9028,7 @@ impl<'ast> PlanBuilder<'ast> {
             self.get_select_offset(),
         );
         ds.table = full_tbl_opt;
+        ds.is_cluster_table = is_cluster_table;
         ds.table_as_name = Some(ci(as_name));
         ds.index_hints = ds_index_hints;
         ds.index_merge_hints = index_merge_hints;

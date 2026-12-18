@@ -185,13 +185,12 @@ pub fn table_scan_explain_id(p: &PhysicalTableScan, sc: Option<&StatementContext
     format!("{}_{}", table_scan_tp(p), PhysicalPlan::id(p))
 }
 
-/// TP overrides the TP in order to match different range. The memory and cluster tables of
-/// `information_schema` / `performance_schema` (`TypeMemTableScan`) stop in the plan builder
-/// (D10.11), so a scan never has their names.
-// go: PhysicalTableScan.TP L2 (memory table scans stop in the plan builder, D10.11)
+/// TP overrides the TP in order to match different range.
+// go: PhysicalTableScan.TP L1
 pub fn table_scan_tp(p: &PhysicalTableScan) -> &'static str {
-    // infoschema.IsClusterTableByName(p.DBName.O, p.Table.Name.O): never (doc).
-    if p.is_child_of_index_look_up {
+    if tidb_infoschema::cluster::is_cluster_table_by_name(&p.db_name.o, &p.table.name.o) {
+        return "MemTableScan";
+    } else if p.is_child_of_index_look_up {
         return "TableRowIDScan";
     } else if is_full_scan(p) {
         return "TableFullScan";
@@ -220,13 +219,15 @@ pub fn table_scan_explain_normalized_info(p: &PhysicalTableScan, ctx: &PlanCtx<'
 }
 
 /// OperatorInfo implements dataAccesser interface.
-// go: PhysicalTableScan.OperatorInfo L2 (cluster table scans stop in D10.11; runtimeFilterList and AnnIndexExtra are not carried on PhysicalTableScan)
+// go: PhysicalTableScan.OperatorInfo L2 (runtimeFilterList and AnnIndexExtra are not carried on PhysicalTableScan)
 pub fn table_scan_operator_info(
     p: &PhysicalTableScan,
     ctx: &PlanCtx<'_>,
     normalized: bool,
 ) -> String {
-    // infoschema.IsClusterTableByName(p.DBName.O, p.Table.Name.O): memory/cluster tables stop in D10.11.
+    if tidb_infoschema::cluster::is_cluster_table_by_name(&p.db_name.o, &p.table.name.o) {
+        return String::new();
+    }
     let ectx = ctx.eval_ctx();
     let redact = &ctx.vars.enable_redact_log;
     let mut buffer = String::new();

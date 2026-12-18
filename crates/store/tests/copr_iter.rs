@@ -20,6 +20,9 @@ use tikv_client::proto::{coprocessor, errorpb, kvrpcpb};
 type Hook =
     dyn Fn(&MockStore, &coprocessor::Request, RegionVerID) -> coprocessor::Response + Send + Sync;
 
+type TiDBHook =
+    dyn Fn(&coprocessor::Request, &str) -> Result<coprocessor::Response, Error> + Send + Sync;
+
 /// (id, start, end, ver).
 type MockRegion = (u64, Vec<u8>, Vec<u8>, u64);
 
@@ -27,6 +30,8 @@ struct MockStore {
     /// In key order.
     regions: Mutex<Vec<MockRegion>>,
     hook: Box<Hook>,
+    tidb_hook: Option<Box<TiDBHook>>,
+    tidb_addrs: Mutex<Vec<String>>,
     resolved: AtomicUsize,
     sends: AtomicUsize,
     replica_reads: Mutex<Vec<tikv_client::ReplicaRead>>,
@@ -61,6 +66,8 @@ impl MockStore {
         MockStore {
             regions: Mutex::new(regions),
             hook: Box::new(hook),
+            tidb_hook: None,
+            tidb_addrs: Mutex::new(Vec::new()),
             resolved: AtomicUsize::new(0),
             sends: AtomicUsize::new(0),
             replica_reads: Mutex::new(Vec::new()),
@@ -272,6 +279,32 @@ impl ClientHelper for Helper {
                 ..Default::default()
             }),
             "store1".into(),
+        ))
+    }
+
+    async fn send_tidb_cop_req(
+        &self,
+        _bo: &mut Bo,
+        req: coprocessor::Request,
+        store_addr: &str,
+        _timeout: Duration,
+    ) -> Result<(coprocessor::Response, Option<RPCContext>, String), Error> {
+        self.0
+            .tidb_addrs
+            .lock()
+            .unwrap()
+            .push(store_addr.to_owned());
+        let resp = match &self.0.tidb_hook {
+            Some(h) => h(&req, store_addr)?,
+            None => coprocessor::Response::default(),
+        };
+        Ok((
+            resp,
+            Some(RPCContext {
+                addr: store_addr.to_owned(),
+                ..Default::default()
+            }),
+            store_addr.to_owned(),
         ))
     }
 
@@ -1640,4 +1673,166 @@ async fn copr_unconsumed_backoff_stats_collected_on_send_error() {
     assert_eq!(d.backoff_time, 2 * MS);
     assert_eq!(d.backoff_times.get("regionMiss"), Some(&1));
     assert_eq!(d.backoff_sleep.get("regionMiss"), Some(&(2 * MS)));
+}
+
+struct StaticTiDBServers(Vec<tidb_kv::TiDBServerEndpoint>);
+
+impl tidb_kv::ServerInfoProvider for StaticTiDBServers {
+    fn get_all_server_info(&self) -> tidb_kv::kv::KvFuture<'_, Vec<tidb_kv::TiDBServerEndpoint>> {
+        let servers = self.0.clone();
+        Box::pin(async move { Ok(servers) })
+    }
+}
+
+#[tokio::test]
+async fn csd8a_tidb_cop_fanout_ddl_owner_and_send_err_warnings() {
+    use protobuf::Message;
+    use tidb_base::kv::TiDB;
+
+    let servers = Arc::new(StaticTiDBServers(vec![
+        tidb_kv::TiDBServerEndpoint {
+            ddl_id: "node-a".into(),
+            ip: "10.0.0.1".into(),
+            status_port: 10080,
+            server_id: 11,
+        },
+        tidb_kv::TiDBServerEndpoint {
+            ddl_id: "node-b".into(),
+            ip: "10.0.0.2".into(),
+            status_port: 10081,
+            server_id: 22,
+        },
+        tidb_kv::TiDBServerEndpoint {
+            ddl_id: "node-c".into(),
+            ip: "10.0.0.3".into(),
+            status_port: 10082,
+            server_id: 33,
+        },
+    ]));
+
+    // 1. Fanout (`tidb_server_id == 0`): one healthy node returns data, one times out (9002),
+    //    one fails with connection refused (1105). Surviving data and both warnings must be
+    //    returned without aborting the query.
+    let mut mock = MockStore::new(&[], |_, _, _| coprocessor::Response::default());
+    mock.tidb_hook = Some(Box::new(|_req, addr| match addr {
+        "10.0.0.1:10080" => {
+            let mut sel = tipb::SelectResponse::default();
+            let mut chunk = tipb::Chunk::default();
+            chunk.set_rows_data(b"ok-from-node-a".to_vec());
+            sel.mut_chunks().push(chunk);
+            Ok(coprocessor::Response {
+                data: sel.write_to_bytes().unwrap(),
+                ..Default::default()
+            })
+        }
+        "10.0.0.2:10081" => Err(tidb_store::driver::error::ErrTiKVServerTimeout
+            .fast_gen_by_args(tidb_base::go_args!["deadline exceeded"])),
+        "10.0.0.3:10082" => Err(Error::plain("connection refused")),
+        other => panic!("unexpected TiDB addr: {other}"),
+    }));
+    let mock = Arc::new(mock);
+    let store =
+        Arc::new(
+            new_store_with_cache(Arc::new(Shared(Arc::clone(&mock))), None, None, 0)
+                .with_server_info_provider(
+                    Arc::clone(&servers) as Arc<dyn tidb_kv::ServerInfoProvider>
+                ),
+        );
+    let client = store.get_client();
+    let mut req = request(&[b"a", b"z"]);
+    req.store_type = TiDB;
+    req.tidb_server_id = 0;
+    let mut it = client
+        .build_cop_iterator(req, Variables::default(), &ClientSendOption::default())
+        .await
+        .unwrap();
+    it.open(None);
+    let ctx = tidb_kv::Context::background();
+    let mut payloads = Vec::new();
+    let mut warnings = Vec::new();
+    while let Some(resp) = it.next(&ctx).await.unwrap() {
+        assert!(resp.err.is_none(), "unexpected resp.err: {:?}", resp.err);
+        let data = resp.pb_resp.unwrap().data;
+        let sel: tipb::SelectResponse = protobuf::parse_from_bytes(&data).unwrap();
+        for c in sel.get_chunks() {
+            payloads.push(c.get_rows_data().to_vec());
+        }
+        for w in sel.get_warnings() {
+            warnings.push((w.get_code(), w.get_msg().to_owned()));
+        }
+    }
+    it.close().await.unwrap();
+    assert_eq!(payloads, vec![b"ok-from-node-a".to_vec()]);
+    warnings.sort_by_key(|(code, _)| *code);
+    assert_eq!(warnings.len(), 2, "warnings={warnings:?}");
+    assert_eq!(warnings[0].0, tidb_base::errno::ErrUnknown as i32);
+    assert!(
+        warnings[0].1.contains("connection refused"),
+        "w={:?}",
+        warnings[0]
+    );
+    assert_eq!(warnings[1].0, tidb_base::errno::ErrTiKVServerTimeout as i32);
+    assert_eq!(
+        warnings[1].1,
+        "TiDB server timeout, address is 10.0.0.2:10081"
+    );
+
+    // 2. DDLOwner targeting (`tidb_server_id == 22`): only `10.0.0.2:10081` is contacted.
+    mock.tidb_addrs.lock().unwrap().clear();
+    let mut ddl_req = request(&[b"a", b"z"]);
+    ddl_req.store_type = TiDB;
+    ddl_req.tidb_server_id = 22;
+    let mut it2 = client
+        .build_cop_iterator(ddl_req, Variables::default(), &ClientSendOption::default())
+        .await
+        .unwrap();
+    it2.open(None);
+    let mut saw_timeout = false;
+    while let Some(resp) = it2.next(&ctx).await.unwrap() {
+        let sel: tipb::SelectResponse =
+            protobuf::parse_from_bytes(&resp.pb_resp.unwrap().data).unwrap();
+        if sel
+            .get_warnings()
+            .iter()
+            .any(|w| w.get_code() == tidb_base::errno::ErrTiKVServerTimeout as i32)
+        {
+            saw_timeout = true;
+        }
+    }
+    it2.close().await.unwrap();
+    assert!(saw_timeout);
+    assert_eq!(
+        *mock.tidb_addrs.lock().unwrap(),
+        vec!["10.0.0.2:10081".to_owned()]
+    );
+
+    // 3. Region error from a TiDB server returns resp.err directly without region-miss backoff.
+    let mut mock_err = MockStore::new(&[], |_, _, _| coprocessor::Response::default());
+    mock_err.tidb_hook = Some(Box::new(|_, _| {
+        Ok(coprocessor::Response {
+            region_error: Some(errorpb::Error {
+                message: "tidb region err".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }));
+    let mock_err = Arc::new(mock_err);
+    let store_err = Arc::new(
+        new_store_with_cache(Arc::new(Shared(Arc::clone(&mock_err))), None, None, 0)
+            .with_server_info_provider(servers as Arc<dyn tidb_kv::ServerInfoProvider>),
+    );
+    let mut req_err = request(&[b"a", b"z"]);
+    req_err.store_type = TiDB;
+    req_err.tidb_server_id = 11;
+    let mut it3 = store_err
+        .get_client()
+        .build_cop_iterator(req_err, Variables::default(), &ClientSendOption::default())
+        .await
+        .unwrap();
+    it3.open(None);
+    let err3 = it3.next(&ctx).await.unwrap_err();
+    assert!(err3.to_string().contains("tidb region err"), "{err3}");
+    assert_eq!(mock_err.region_miss_backoffs.load(Ordering::SeqCst), 0);
+    it3.close().await.unwrap();
 }

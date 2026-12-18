@@ -2071,9 +2071,9 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
             timeout = Duration::from_millis(task.tikv_client_read_timeout);
             ctx.max_execution_duration_ms = task.tikv_client_read_timeout;
         }
-        // N10: no runaway checker. `getEndPointType(task.storeType)` is TiKV here (TiFlash
-        // batch cop is DEF.MPP; TiDB tasks are a D06.5 boundary stub).
-        let _ = get_end_point_type(task.store_type);
+        // N10: no runaway checker. TiFlash batch cop is DEF.MPP; TiKV goes through
+        // `send_req_ctx` and `kv.TiDB` cluster-table tasks go through `send_tidb_cop_req`.
+        let endpoint = get_end_point_type(task.store_type);
         let start_time = Instant::now();
         if self.shared.stats.is_some() {
             self.has_pending_stats.store(true, Ordering::Relaxed);
@@ -2098,10 +2098,17 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
             } else {
                 None
             };
-            self.shared
-                .kvclient
-                .send_req_ctx(bo, cop_req, task.region, timeout, replica_read)
-                .await
+            if endpoint == super::tikv::EndpointType::TiDB {
+                self.shared
+                    .kvclient
+                    .send_tidb_cop_req(bo, cop_req, &task.store_addr, timeout)
+                    .await
+            } else {
+                self.shared
+                    .kvclient
+                    .send_req_ctx(bo, cop_req, task.region, timeout, replica_read)
+                    .await
+            }
         };
         let (cop_resp, rpc_ctx, store_addr) = match send {
             Ok(r) => r,
