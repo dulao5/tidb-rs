@@ -1501,6 +1501,22 @@ approver = "maintainer-9.3"
 approved = "2026-12-17"
 reopen = "Upstream fixes `QuarantineRecord.getRecordKey()` (`pkg/resourcegroup/runaway/record.go:106-108`) to avoid delimiter collisions between `ResourceGroupName` and `WatchText` and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
 
+# ---- ROLLUP grouping mode follows the distinct grouping-set count (D09.4 part C, #412) ----
+
+[[ruling]]
+id = "R98"
+name = "rollup-grouping-mode-distinct-count"
+class = "divergence"
+plane = "error"
+layer = "none"
+test = "crates/planner/tests/rollup_expand.rs::rollup_with_64_duplicated_items_uses_the_bit_and_mode"
+source = "Constitution Article 9.1 (owner decision 2026-11-26, option A on #412); D09.4 spec §8 item 1 and §9.1 item 1; #412"
+evidence = "In Go TiDB v8.5.8, buildExpand (pkg/planner/core/logical_plan_builder.go:205-208) switches the Expand to tipb.GroupingMode_ModeNumericSet when len(RollupGroupingSets) > 64, but GroupingSets.DistinctSize calls DistinctSizeWithThreshold(64) (pkg/expression/grouping_sets.go:557-560, 586, 615), which fills RollupGroupingIDs / RollupID2GIDS only when more than 64 distinct grouping sets remain. With 64 or more ROLLUP items that leave at most 64 distinct sets, ResolveExpand -> GenLevelProjections -> GenerateGroupingIDIncrementModeNumericSet(0) (pkg/planner/core/operator/logicalop/logical_expand.go:236, 389) indexes the nil slice: CREATE TABLE t(a INT); SELECT COUNT(*) FROM t GROUP BY a, a, ... (64 times) WITH ROLLUP returns ERROR 1105 (HY000): runtime error: index out of range [0] with length 0, while 63 copies of a, 64 / 65 distinct columns and 64 distinct columns + 1 duplicate run normally. tidb-rs computes the distinct size first and uses the numeric-set mode only when it is above 64 (bit-and otherwise, which covers up to 64 distinct sets in a uint64), so the statement returns its rows."
+rationale = "Owner decision (2026-11-26, option A on #412): removes the 1105 crash and returns the correct rows; the bit-and mode already supports up to 64 distinct grouping sets, which is what DistinctSizeWithThreshold(64) intends. The Expand that may be pushed to TiFlash changes only for statements that crash in Go."
+approver = "zhigang-du"
+approved = "2026-11-26"
+reopen = "Baseline upgraded to a Go TiDB version that uses one threshold for the grouping mode and DistinctSize in buildExpand, or owner changes the decision; add layer/unit/stmt if an integrationtest or workload statement hits it."
+
 # ---- DATA_LOCK_WAITS panics with OOB index when rows > 1024 (D12.13 CSD5, #1254) ----
 
 [[ruling]]

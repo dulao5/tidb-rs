@@ -585,6 +585,12 @@ fn run_extract(mock_is: &Arc<MockIs>, arg: &Value) -> Value {
                 ),
             );
         }
+    } else if let Some(e) = ext
+        .as_any()
+        .downcast_ref::<tidb_planner::core::memtable_predicate_extractor::TiKVRegionStatusExtractor>(
+        )
+    {
+        probes.insert("tables_id".into(), json!(e.get_tables_id()));
     }
 
     if !probes.is_empty() {

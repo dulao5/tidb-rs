@@ -7,18 +7,22 @@
 //! Region routing, `RegionMiss` retries, single-lock resolution (`ForRead = false, Lite = true`),
 //! and low-resolution TSO caching are provided by `dulao5/client-rust` (`ADR 0008`, `CR-PR2`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use tidb_base::gostd::url::query_escape;
 use tidb_base::{Error, errors, redact};
 use tidb_codec::bytes::encode_bytes;
 use tidb_infoschema::InfoSchemaV2;
 use tidb_infoschema::infoschema_v2::Ctx;
 use tidb_infoschema::metadef::is_mem_db;
+use tidb_kv::diag::DiagStorage;
 use tidb_kv::kv::{
     MvccGetByKeyResponse, MvccInfo, MvccInfoDetail, MvccLockDetail, MvccValueDetail, MvccWrite,
-    MvccWriteDetail, MvccWriteType,
+    MvccWriteDetail, MvccWriteType, Storage,
 };
 use tidb_model::{DBInfo, IndexInfo, PartitionDefinition, TableInfo};
 use tidb_tablecodec::tablecodec::{get_table_handle_key_range, get_table_index_key_range};
@@ -98,9 +102,13 @@ impl MvccBackend for KVStore {
     }
 }
 
-/// Helper is a middleware to get MVCC information from TiKV (`pkg/store/helper/helper.go`).
+/// Default timeout for PD HTTP diagnostic requests (`pd/client/http` default 30s).
+pub const DEFAULT_PD_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Helper is a middleware to get MVCC and PD diagnostic information from TiKV (`pkg/store/helper/helper.go`).
 pub struct Helper {
     backend: Option<Arc<dyn MvccBackend>>,
+    storage: Option<Arc<dyn Storage>>,
     max_backoff_ms: u64,
 }
 
@@ -109,11 +117,23 @@ pub struct Helper {
 pub fn new_helper(store: &TikvStore) -> Helper {
     Helper {
         backend: Some(Arc::clone(store.kv_store()) as Arc<dyn MvccBackend>),
+        storage: None,
         max_backoff_ms: MAX_BACKOFF_TIMEOUT_FOR_MVCC_GET,
     }
 }
 
 impl Helper {
+    /// Creates a [`Helper`] backed by a generic [`Storage`] for PD HTTP diagnostic queries
+    /// (`TryGetPDHTTPClient`, `GetPDAddr`) and pure key-range/schema helpers.
+    // glue: Storage-backed Helper constructor for D12.13 CSD2a+ retrievers
+    pub fn from_storage(store: Arc<dyn Storage>) -> Self {
+        Self {
+            backend: None,
+            storage: Some(store),
+            max_backoff_ms: MAX_BACKOFF_TIMEOUT_FOR_MVCC_GET,
+        }
+    }
+
     /// Creates a [`Helper`] without a live TiKV MVCC backend for pure key-range and schema
     /// mapping operations (`FilterMemDBs`, `GetTablesInfoWithKeyRange`, `ParseRegionsTableInfos`,
     /// `GetRegionsTableInfo`, `FindTableIndexOfRegion`).
@@ -121,6 +141,7 @@ impl Helper {
     pub fn stateless() -> Self {
         Self {
             backend: None,
+            storage: None,
             max_backoff_ms: MAX_BACKOFF_TIMEOUT_FOR_MVCC_GET,
         }
     }
@@ -129,6 +150,7 @@ impl Helper {
     fn with_backend(backend: Arc<dyn MvccBackend>) -> Self {
         Self {
             backend: Some(backend),
+            storage: None,
             max_backoff_ms: MAX_BACKOFF_TIMEOUT_FOR_MVCC_GET,
         }
     }
@@ -137,8 +159,37 @@ impl Helper {
     fn with_backend_and_budget(backend: Arc<dyn MvccBackend>, max_backoff_ms: u64) -> Self {
         Self {
             backend: Some(backend),
+            storage: None,
             max_backoff_ms,
         }
+    }
+
+    /// TryGetPDHTTPClient gets the PD HTTP diagnostic client from the underlying storage.
+    // go: Helper.TryGetPDHTTPClient L2 (wraps Storage::diag_storage instead of Go pd/client/http)
+    pub fn try_get_pd_http_client(&self) -> Result<PdHttpHelperClient<'_>, Error> {
+        let diag = self
+            .storage
+            .as_deref()
+            .and_then(Storage::diag_storage)
+            .ok_or_else(|| errors::new("pd http client unavailable"))?;
+        Ok(PdHttpHelperClient {
+            diag,
+            caller_id: "tidb-store-helper",
+            timeout: DEFAULT_PD_HTTP_TIMEOUT,
+        })
+    }
+
+    /// GetPDAddr returns the PD HTTP addresses from the underlying storage.
+    // go: Helper.GetPDAddr L2 (reads DiagStorage::pd_http_urls instead of Go kv.EtcdBackend.EtcdAddrs)
+    pub async fn get_pd_addr(&self) -> Result<Vec<String>, Error> {
+        let Some(diag) = self.storage.as_deref().and_then(Storage::diag_storage) else {
+            return Err(errors::new("not implemented"));
+        };
+        let pd_addrs = diag.pd_http_urls().await?;
+        if pd_addrs.is_empty() {
+            return Err(errors::new("pd unavailable"));
+        }
+        Ok(pd_addrs)
     }
 
     /// GetMvccByEncodedKeyWithTS gets the MVCC value by the specific encoded key; if a lock is
@@ -520,19 +571,267 @@ fn find_range_in_physical_table<R: RegionFrameMatcher + ?Sized>(
     None
 }
 
-/// Minimal PD HTTP region descriptor (`pd.RegionInfo`) for key-range intersection mapping.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PdRegionInfo {
-    pub id: i64,
-    pub start_key: String,
-    pub end_key: String,
+// glue: serde helper treating JSON null as T::default() (matching Go encoding/json nil slices)
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// Minimal PD HTTP regions collection (`pd.RegionsInfo`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// PD HTTP diagnostic client facade wrapping [`DiagStorage::pd_http_get`] (`pd/client/http`).
+pub struct PdHttpHelperClient<'a> {
+    diag: &'a dyn DiagStorage,
+    caller_id: &'static str,
+    timeout: Duration,
+}
+
+impl<'a> PdHttpHelperClient<'a> {
+    // glue: shared GET + JSON decode helper for PD HTTP diagnostic endpoints
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
+        let headers = [("X-Caller-ID", self.caller_id)];
+        let resp = self
+            .diag
+            .pd_http_get(path, &headers, None, self.timeout)
+            .await?;
+        if resp.status != 200 {
+            let body = String::from_utf8_lossy(&resp.body);
+            return Err(errors::new(format!(
+                "pd http request '{path}' failed with status {}: {}",
+                resp.status,
+                body.trim()
+            )));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| errors::new(format!("failed to decode pd http response '{path}': {e}")))
+    }
+
+    /// `pd.Client.GetStores` (`GET /pd/api/v1/stores`).
+    // glue: pd/client/http.GetStores
+    pub async fn get_stores(&self) -> Result<PdStoresInfo, Error> {
+        self.get_json("/pd/api/v1/stores").await
+    }
+
+    /// `pd.Client.GetRegions` (`GET /pd/api/v1/regions`).
+    // glue: pd/client/http.GetRegions
+    pub async fn get_regions(&self) -> Result<PdRegionsInfo, Error> {
+        self.get_json("/pd/api/v1/regions").await
+    }
+
+    /// `pd.Client.GetRegionByKey` (`GET /pd/api/v1/region/key/<url.QueryEscape(key)>`).
+    // glue: pd/client/http.GetRegionByKey
+    pub async fn get_region_by_key(&self, key: &[u8]) -> Result<PdRegionInfo, Error> {
+        let escaped = String::from_utf8_lossy(&query_escape(key)).into_owned();
+        self.get_json(&format!("/pd/api/v1/region/key/{escaped}"))
+            .await
+    }
+
+    /// `pd.Client.GetRegionsByKeyRange` (`GET /pd/api/v1/regions/key?key=...&end_key=...&limit=...`).
+    // glue: pd/client/http.GetRegionsByKeyRange
+    pub async fn get_regions_by_key_range(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        limit: i64,
+    ) -> Result<PdRegionsInfo, Error> {
+        let start_escaped = String::from_utf8_lossy(&query_escape(start_key)).into_owned();
+        let end_escaped = String::from_utf8_lossy(&query_escape(end_key)).into_owned();
+        self.get_json(&format!(
+            "/pd/api/v1/regions/key?key={start_escaped}&end_key={end_escaped}&limit={limit}"
+        ))
+        .await
+    }
+}
+
+/// PD HTTP `RegionEpoch` (`pd/client/http/types.go`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PdRegionEpoch {
+    #[serde(default)]
+    pub conf_ver: i64,
+    #[serde(default)]
+    pub version: i64,
+}
+
+/// PD HTTP `RegionPeer` (`pd/client/http/types.go`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PdRegionPeer {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub store_id: i64,
+    #[serde(default)]
+    pub is_learner: bool,
+}
+
+/// PD HTTP `RegionPeerStat` (`pd/client/http/types.go`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PdRegionPeerStat {
+    #[serde(default)]
+    pub peer: PdRegionPeer,
+    #[serde(default)]
+    pub down_seconds: i64,
+}
+
+/// PD HTTP `ReplicationStatus` (`pd/client/http/types.go`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PdReplicationStatus {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub state_id: i64,
+}
+
+/// PD HTTP region descriptor (`pd.RegionInfo`, `pd/client/http/types.go:71-86`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PdRegionInfo {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub start_key: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub end_key: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub epoch: PdRegionEpoch,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub peers: Vec<PdRegionPeer>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub leader: PdRegionPeer,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub down_peers: Vec<PdRegionPeerStat>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub pending_peers: Vec<PdRegionPeer>,
+    #[serde(default)]
+    pub written_bytes: u64,
+    #[serde(default)]
+    pub read_bytes: u64,
+    #[serde(default)]
+    pub approximate_size: i64,
+    #[serde(default)]
+    pub approximate_keys: i64,
+    #[serde(default)]
+    pub replication_status: Option<PdReplicationStatus>,
+}
+
+/// PD HTTP regions collection (`pd.RegionsInfo`, `pd/client/http/types.go:120-153`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PdRegionsInfo {
+    #[serde(default)]
     pub count: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub regions: Vec<PdRegionInfo>,
+}
+
+impl PdRegionsInfo {
+    /// Merges two [`PdRegionsInfo`] collections by region ID, returning entries in deterministic
+    /// ascending `id` order (`[M-MAPORDER]`, Go `pd.RegionsInfo.Merge`).
+    // glue: pd/client/http.RegionsInfo.Merge
+    pub fn merge(a: Option<Self>, b: Option<Self>) -> Self {
+        let mut by_id: BTreeMap<i64, PdRegionInfo> = BTreeMap::new();
+        if let Some(ri) = a {
+            for r in ri.regions {
+                by_id.insert(r.id, r);
+            }
+        }
+        if let Some(other) = b {
+            for r in other.regions {
+                by_id.insert(r.id, r);
+            }
+        }
+        let regions: Vec<PdRegionInfo> = by_id.into_values().collect();
+        let count = regions.len() as i64;
+        Self { count, regions }
+    }
+}
+
+/// PD HTTP `StoreLabel` (`pd/client/http/types.go:289-292`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PdStoreLabel {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+/// PD HTTP `MetaStore` (`pd/client/http/types.go:276-286`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PdMetaStore {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub address: String,
+    #[serde(default)]
+    pub state: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub state_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub version: String,
+    #[serde(default)]
+    pub labels: Option<Vec<PdStoreLabel>>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub status_address: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub git_hash: String,
+    #[serde(default)]
+    pub start_timestamp: i64,
+}
+
+impl PdMetaStore {
+    /// Serializes [`Self::labels`] to JSON bytes matching Go `json.Marshal(store.Labels)`
+    /// (`None` -> `null`, `Some([])` -> `[]`, `Some([...])` -> `[{"key":...,"value":...}]`).
+    // glue: json.Marshal(store.Labels) helper avoiding direct serde_json dep in tidb-executor
+    pub fn labels_json_bytes(&self) -> Result<Vec<u8>, Error> {
+        serde_json::to_vec(&self.labels).map_err(|e| errors::new(e.to_string()))
+    }
+}
+
+/// PD HTTP `StoreStatus` (`pd/client/http/types.go:295-309`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct PdStoreStatus {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub capacity: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub available: String,
+    #[serde(default)]
+    pub leader_count: i64,
+    #[serde(default)]
+    pub leader_weight: f64,
+    #[serde(default)]
+    pub leader_score: f64,
+    #[serde(default)]
+    pub leader_size: i64,
+    #[serde(default)]
+    pub region_count: i64,
+    #[serde(default)]
+    pub region_weight: f64,
+    #[serde(default)]
+    pub region_score: f64,
+    #[serde(default)]
+    pub region_size: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub start_ts: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub last_heartbeat_ts: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub uptime: String,
+}
+
+/// PD HTTP `StoreInfo` (`pd/client/http/types.go:270-273`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct PdStoreInfo {
+    #[serde(default)]
+    pub store: PdMetaStore,
+    #[serde(default)]
+    pub status: PdStoreStatus,
+}
+
+/// PD HTTP `StoresInfo` (`pd/client/http/types.go:264-267`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct PdStoresInfo {
+    #[serde(default)]
+    pub count: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub stores: Vec<PdStoreInfo>,
 }
 
 /// TableInfo stores the information of a table, partition, or index (`helper.TableInfo`).
@@ -1288,16 +1587,19 @@ mod tests {
             id: 1,
             start_key: "10".to_owned(),
             end_key: "20".to_owned(),
+            ..PdRegionInfo::default()
         };
         let r_unbounded_end = PdRegionInfo {
             id: 2,
             start_key: "20".to_owned(),
             end_key: String::new(),
+            ..PdRegionInfo::default()
         };
         let r_unbounded_both = PdRegionInfo {
             id: 3,
             start_key: String::new(),
             end_key: String::new(),
+            ..PdRegionInfo::default()
         };
 
         assert!(is_before_key_range(&r_mid, "20", "30"));
@@ -1437,16 +1739,19 @@ mod tests {
                     id: 10,
                     start_key: String::new(),
                     end_key: "00".to_owned(),
+                    ..PdRegionInfo::default()
                 },
                 PdRegionInfo {
                     id: 20,
                     start_key: t1_range.get_start_key().to_owned(),
                     end_key: t1_range.get_end_key().to_owned(),
+                    ..PdRegionInfo::default()
                 },
                 PdRegionInfo {
                     id: 30,
                     start_key: ranges[0].get_start_key().to_owned(),
                     end_key: String::new(),
+                    ..PdRegionInfo::default()
                 },
             ],
         };
@@ -1547,5 +1852,264 @@ mod tests {
         assert_eq!(f_idx.index_name, "idx_a");
         assert_eq!(f_idx.index_id, 1);
         assert!(!f_idx.is_record);
+    }
+
+    #[tokio::test]
+    async fn csd2a_try_get_pd_http_client_get_pd_addr_and_regions_merge() {
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem, DiagStoreMeta,
+        };
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+
+        struct MockDiagStore {
+            urls: Vec<String>,
+            responses: Mutex<HashMap<String, DiagHttpResponse>>,
+            seen_paths: Mutex<Vec<String>>,
+            expose_diag: bool,
+        }
+
+        impl DiagStorage for MockDiagStore {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                let urls = self.urls.clone();
+                Box::pin(async move { Ok(urls) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                path: &'a str,
+                headers: &'a [(&'a str, &'a str)],
+                _body: Option<&'a [u8]>,
+                _timeout: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                assert!(
+                    headers.contains(&("X-Caller-ID", "tidb-store-helper")),
+                    "expected X-Caller-ID header, got {headers:?}"
+                );
+                self.seen_paths.lock().push(path.to_owned());
+                let resp = self
+                    .responses
+                    .lock()
+                    .get(path)
+                    .cloned()
+                    .unwrap_or(DiagHttpResponse {
+                        status: 404,
+                        body: b"not found".to_vec(),
+                    });
+                Box::pin(async move { Ok(resp) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+        }
+
+        impl Storage for MockDiagStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "mock-diag".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "mock-diag".to_owned()
+            }
+            fn describe(&self) -> String {
+                "mock-diag".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                self.expose_diag.then_some(self as &dyn DiagStorage)
+            }
+        }
+
+        // 1. No diag_storage -> "pd http client unavailable" / "not implemented".
+        let no_diag = Arc::new(MockDiagStore {
+            urls: Vec::new(),
+            responses: Mutex::new(HashMap::new()),
+            seen_paths: Mutex::new(Vec::new()),
+            expose_diag: false,
+        });
+        let h_no_diag = Helper::from_storage(no_diag);
+        assert_eq!(
+            h_no_diag
+                .try_get_pd_http_client()
+                .err()
+                .unwrap()
+                .to_string(),
+            "pd http client unavailable"
+        );
+        assert_eq!(
+            h_no_diag.get_pd_addr().await.unwrap_err().to_string(),
+            "not implemented"
+        );
+
+        // 2. Empty PD URLs -> "pd unavailable".
+        let empty_pd = Arc::new(MockDiagStore {
+            urls: Vec::new(),
+            responses: Mutex::new(HashMap::new()),
+            seen_paths: Mutex::new(Vec::new()),
+            expose_diag: true,
+        });
+        assert_eq!(
+            Helper::from_storage(empty_pd)
+                .get_pd_addr()
+                .await
+                .unwrap_err()
+                .to_string(),
+            "pd unavailable"
+        );
+
+        // 3. Working PD HTTP client + query escaping + non-200 error + RegionsInfo::merge.
+        let mut responses = HashMap::new();
+        responses.insert(
+            "/pd/api/v1/stores".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"count":1,"stores":[{"store":{"id":1,"address":"127.0.0.1:20160","state":0,"state_name":"Up","version":"8.5.8","labels":null},"status":{"capacity":"10GiB","available":"8GiB","leader_count":2,"leader_weight":1,"leader_score":2,"leader_size":10,"region_count":3,"region_weight":1,"region_score":3,"region_size":20,"start_ts":"2026-12-18T01:02:03Z","last_heartbeat_ts":"2026-12-18T01:03:04Z","uptime":"1m"}}]}"#.to_vec(),
+            },
+        );
+        responses.insert(
+            "/pd/api/v1/region/key/a%FF+b".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"id":5,"start_key":"7480","end_key":"7481"}"#.to_vec(),
+            },
+        );
+        responses.insert(
+            "/pd/api/v1/regions/key?key=t%80&end_key=t%81&limit=-1".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"count":1,"regions":[{"id":5,"start_key":"7480","end_key":"7481","peers":null}]}"#.to_vec(),
+            },
+        );
+        let mock = Arc::new(MockDiagStore {
+            urls: vec!["http://127.0.0.1:2379".to_owned()],
+            responses: Mutex::new(responses),
+            seen_paths: Mutex::new(Vec::new()),
+            expose_diag: true,
+        });
+        let h = Helper::from_storage(Arc::clone(&mock) as Arc<dyn Storage>);
+        assert_eq!(
+            h.get_pd_addr().await.unwrap(),
+            vec!["http://127.0.0.1:2379"]
+        );
+        let cli = h.try_get_pd_http_client().unwrap();
+        let stores = cli.get_stores().await.unwrap();
+        assert_eq!(stores.stores.len(), 1);
+        assert_eq!(stores.stores[0].store.labels, None);
+        let reg = cli
+            .get_region_by_key(&[b'a', 0xff, b' ', b'b'])
+            .await
+            .unwrap();
+        assert_eq!(reg.id, 5);
+        let regs = cli
+            .get_regions_by_key_range(&[b't', 0x80], &[b't', 0x81], -1)
+            .await
+            .unwrap();
+        assert_eq!(regs.regions.len(), 1);
+        assert!(
+            cli.get_regions()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("status 404")
+        );
+
+        let merged = PdRegionsInfo::merge(
+            Some(PdRegionsInfo {
+                count: 1,
+                regions: vec![PdRegionInfo {
+                    id: 9,
+                    ..PdRegionInfo::default()
+                }],
+            }),
+            Some(PdRegionsInfo {
+                count: 2,
+                regions: vec![
+                    PdRegionInfo {
+                        id: 2,
+                        ..PdRegionInfo::default()
+                    },
+                    PdRegionInfo {
+                        id: 9,
+                        start_key: "AA".to_owned(),
+                        ..PdRegionInfo::default()
+                    },
+                ],
+            }),
+        );
+        assert_eq!(merged.count, 2);
+        assert_eq!(merged.regions[0].id, 2);
+        assert_eq!(merged.regions[1].id, 9);
+        assert_eq!(merged.regions[1].start_key, "AA");
     }
 }

@@ -76,8 +76,6 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // `SELECT NAME_CONST('n', 1) FROM t2` result-column naming hits `eval_ast_expr` (D09.2).
     ("D09.2", 2),
-    // GROUP BY ... WITH ROLLUP (D09.4 part C).
-    ("D09.4", 2),
     // 4 TiFlash replica records (`sys/tiflash`, blocked-by:D10.1 at convert_to_table_scan) +
     // 3 `sys/gc_substitute` records whose fallback TableScan needs in-place `expand_virtual_column`
     // (task_base.rs:527, blocked-by:D10.1).

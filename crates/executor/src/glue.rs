@@ -294,15 +294,31 @@ pub trait SessionContext: Send {
     }
     /// Fetches all registered TiDB servers from `InfoSyncer` (falling back to local server info
     /// when `--schema-sync=false` leaves no `InfoSyncer` initialized) for
-    /// `INFORMATION_SCHEMA.TIDB_SERVERS_INFO` (`D12.13 CSD1`).
+    /// `INFORMATION_SCHEMA.TIDB_SERVERS_INFO` (`D12.13 CSD1`) and `CLUSTER_*` (`CSD6`).
     // glue: D12.13 CSD1 infosync.GetAllServerInfo hook for MemTableRetriever
     fn fetch_all_server_info(&mut self) -> BoxFuture<'_, Result<Vec<ServerInfoEntry>, Error>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Fetches all registered TiProxy servers from `InfoSyncer` (`/topology/tiproxy`) for
+    /// `GetClusterServerInfo` (`D12.13 CSD6`).
+    // glue: D12.13 CSD6 infosync.GetTiProxyServerInfo hook
+    fn fetch_tiproxy_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<TiProxyServerInfoEntry>, Error>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Fetches all registered TiCDC servers from `InfoSyncer` (`/topology/ticdc`) for
+    /// `GetClusterServerInfo` (`D12.13 CSD6`).
+    // glue: D12.13 CSD6 infosync.GetTiCDCServerInfo hook
+    fn fetch_ticdc_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<TiCDCServerInfoEntry>, Error>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 }
 
 /// One TiDB server info row from `infosync.GetAllServerInfo` for
-/// `INFORMATION_SCHEMA.TIDB_SERVERS_INFO` (`D12.13 CSD1`).
+/// `INFORMATION_SCHEMA.TIDB_SERVERS_INFO` (`D12.13 CSD1`) and `CLUSTER_*` (`CSD6`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServerInfoEntry {
     pub ddl_id: String,
@@ -313,6 +329,28 @@ pub struct ServerInfoEntry {
     pub version: String,
     pub git_hash: String,
     pub labels: std::collections::BTreeMap<String, String>,
+    pub start_timestamp: i64,
+    pub server_id: u64,
+}
+
+/// One TiProxy server info row from `infosync.GetTiProxyServerInfo` (`D12.13 CSD6`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TiProxyServerInfoEntry {
+    pub ip: String,
+    pub port: String,
+    pub status_port: String,
+    pub version: String,
+    pub git_hash: String,
+    pub start_timestamp: i64,
+}
+
+/// One TiCDC server info row from `infosync.GetTiCDCServerInfo` (`D12.13 CSD6`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TiCDCServerInfoEntry {
+    pub address: String,
+    pub version: String,
+    pub git_hash: String,
+    pub start_timestamp: i64,
 }
 
 /// One raw `(user, host, attribute)` row scanned from `mysql.user` for

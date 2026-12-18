@@ -64,7 +64,7 @@ use crate::core::index_join_path::{
 use crate::core::logical_plan_builder::{has_mpp_join_hints, is_join_hint_supported_in_mpp_mode};
 use crate::core::physical_plans::{
     AggMppRunMode, BasePhysicalAgg, BasePhysicalJoin, NominalSort, PhysPlanPartInfo,
-    PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin,
+    PhysicalExpand, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin,
     PhysicalIndexMergeJoin, PhysicalIndexScan, PhysicalLimit, PhysicalMergeJoin,
     PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalTableScan, PhysicalTopN,
     PhysicalWindow, new_physical_hash_agg, new_physical_hash_join,
@@ -84,8 +84,8 @@ use crate::hint::hint::{
 };
 use crate::logicalop::logical_plans_misc::can_push_to_cop_impl;
 use crate::logicalop::{
-    DataSource, JoinType, LogicalAggregation, LogicalJoin, LogicalLimit, LogicalProjection,
-    LogicalSelection, LogicalSort, LogicalTopN,
+    DataSource, JoinType, LogicalAggregation, LogicalExpand, LogicalJoin, LogicalLimit,
+    LogicalProjection, LogicalSelection, LogicalSort, LogicalTopN,
 };
 use crate::physicalop::{PhysicalPlanRef, make_mut_plan};
 use crate::planctx::PlanCtx;
@@ -1230,7 +1230,8 @@ fn extract_index_join_inner_child_pattern(
             | LogicalKind::Show
             | LogicalKind::UnionAll
             | LogicalKind::CTE
-            | LogicalKind::CTETable => return None,
+            | LogicalKind::CTETable
+            | LogicalKind::Expand => return None,
         }
         cur_child = next_child(child);
     }
@@ -2849,6 +2850,75 @@ pub fn exhaust_physical_plans4_logical_join(
         return Ok((joins, false));
     }
     Ok((joins, true))
+}
+
+// go: exhaustPhysicalPlans4LogicalExpand L1 [M-CTX, M-IFACE]
+pub fn exhaust_physical_plans4_logical_expand(
+    p: &mut LogicalExpand,
+    ctx: &mut PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> Result<(Vec<PhysicalPlanRef>, bool), Error> {
+    let ctx = &*ctx;
+    // under the mpp task type, if the sort item is not empty, refuse it, cause expanded data doesn't support any sort items.
+    if !prop.is_sort_item_empty() {
+        // false, meaning we can add a sort enforcer.
+        return Ok((Vec::new(), false));
+    }
+    // when TiDB Expand execution is introduced: we can deal with two kind of physical plans.
+    // RootTaskType means expand should be run at TiDB node.
+    //	(RootTaskType is the default option, we can also generate a mpp candidate for it)
+    // MPPTaskType means expand should be run at TiFlash node.
+    if prop.task_tp != RootTaskType && prop.task_tp != MppTaskType {
+        return Ok((Vec::new(), true));
+    }
+    // now Expand mode can only be executed on TiFlash node.
+    // Upper layer shouldn't expect any mpp partition from an Expand operator.
+    // todo: data output from Expand operator should keep the origin data mpp partition.
+    if prop.task_tp == MppTaskType && prop.mpp_partition_tp != AnyType {
+        return Ok((Vec::new(), true));
+    }
+    let new_expand = |task_tp: TaskType| -> PhysicalPlanRef {
+        let mut child_prop = prop.clone_essential_fields();
+        child_prop.task_tp = task_tp;
+        let mut expand = PhysicalExpand {
+            grouping_sets: p.rollup_grouping_sets.clone(),
+            level_exprs: p.level_exprs.clone().unwrap_or_default(),
+            extra_grouping_col_names: p.extra_grouping_col_names.clone(),
+            ..Default::default()
+        }
+        .init(
+            ctx,
+            Some(stats_of(p).scale_by_expect_cnt(prop.expected_cnt)),
+            p.query_block_offset(),
+            vec![Some(Arc::new(child_prop))],
+        );
+        expand.set_schema(p.schema(&ctx.arena).clone_schema());
+        Arc::new(expand)
+    };
+    let mut physical_expands: Vec<PhysicalPlanRef> = Vec::new();
+    // for property.RootTaskType and property.MppTaskType with no partition option, we can give an MPP Expand.
+    let can_push_to_tiflash = p.can_push_to_cop(ctx, kv::TiFlash);
+    if ctx.vars.is_mpp_allowed() && can_push_to_tiflash {
+        physical_expands.push(new_expand(MppTaskType));
+        // when the MppTaskType is required, we can return the physical plan directly.
+        if prop.task_tp == MppTaskType {
+            return Ok((physical_expands, true));
+        }
+    }
+    // for property.RootTaskType, we can give a TiDB Expand.
+    {
+        let task_types = [
+            CopSingleReadTaskType,
+            CopMultiReadTaskType,
+            MppTaskType,
+            RootTaskType,
+        ];
+        for task_type in task_types {
+            // require cop task type for children.F
+            physical_expands.push(new_expand(task_type));
+        }
+    }
+    Ok((physical_expands, true))
 }
 
 /// `exhaustPhysicalPlans4LogicalProjection`.
