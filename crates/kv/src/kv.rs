@@ -1126,6 +1126,11 @@ pub trait Storage: Send + Sync {
     fn as_etcd_backend(&self) -> Option<&dyn EtcdBackend> {
         None
     }
+    // glue: N0 dependency inversion exposing DiagStorage from TikvStore (D12.13 CSD1)
+    /// Returns the read-only cluster diagnostic transport if this storage supports it.
+    fn diag_storage(&self) -> Option<&dyn crate::diag::DiagStorage> {
+        None
+    }
     // glue: type-safe downcast from `Arc<dyn Storage>` to concrete drivers (e.g. `TikvStore`)
     /// Downcasts `Arc<dyn Storage>` into an `Arc<dyn Any + Send + Sync>` for concrete driver wiring.
     fn into_any_arc(self: Arc<Self>) -> Option<Arc<dyn std::any::Any + Send + Sync>> {

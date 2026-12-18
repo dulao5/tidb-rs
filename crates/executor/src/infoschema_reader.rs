@@ -42,12 +42,14 @@ use tidb_infoschema::memtables::{
     TableCheckConstraints, TableClientErrorsSummaryByHost, TableClientErrorsSummaryByUser,
     TableClientErrorsSummaryGlobal, TableCollationCharacterSetApplicability, TableCollations,
     TableColumnPrivileges, TableConstraints, TableEngines, TableKeyColumn, TableKeywords,
-    TableMemoryUsage, TableMemoryUsageOpsHistory, TablePartitions, TablePlacementPolicies,
-    TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches, TableSchemaPrivileges,
-    TableSchemata, TableSequences, TableStatistics, TableTablePrivileges, TableTables,
-    TableTiDBCheckConstraints, TableTiDBIndexes, TableTrxSummary, TableUserAttributes,
-    TableUserPrivileges, TableVariablesInfo, TableViews, UniqueKeyType, get_sharding_info,
+    TableMemoryUsage, TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions,
+    TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches,
+    TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics, TableTablePrivileges,
+    TableTables, TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBServersInfo,
+    TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+    UniqueKeyType, get_sharding_info,
 };
+use tidb_infoschema::metric_table_def::METRIC_TABLE_MAP;
 use tidb_infoschema::table::TableRef;
 use tidb_infoschema::table::column::{get_col_default_value, new_col_desc, to_column};
 use tidb_infoschema::util::misc::is_system_view;
@@ -303,6 +305,8 @@ impl MemTableRetriever {
                     self.set_data_for_client_errors_summary(&tbl_name)?;
                 }
                 TableRunawayWatches => self.set_data_from_runaway_watches()?,
+                TableMetricTables => self.set_data_for_metric_tables()?,
+                TableTiDBServersInfo => self.set_data_for_servers_info()?,
                 other => {
                     return Err(tidb_base::errors::new(format!(
                         "unsupported information_schema table retriever: {other}"
@@ -2005,7 +2009,82 @@ impl MemTableRetriever {
         Ok(())
     }
 
+    /// `memtableRetriever.setDataForMetricTables` (`infoschema_reader.go:1930-1950`).
+    // go: memtableRetriever.setDataForMetricTables L1
+    fn set_data_for_metric_tables(&mut self) -> Result<(), Error> {
+        let mut tables: Vec<_> = METRIC_TABLE_MAP.iter().collect();
+        tables.sort_by_key(|(name, _)| *name);
+        let mut rows = Vec::with_capacity(tables.len());
+        for (name, schema) in tables {
+            let record = vec![
+                str_datum(name),
+                str_datum(schema.prom_ql),
+                str_datum(&schema.labels.join(",")),
+                tidb_types::datum::new_float64_datum(schema.quantile),
+                str_datum(schema.comment),
+            ];
+            self.record_memory_consume(&record)?;
+            rows.push(record);
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataForServersInfo` (`infoschema_reader.go:2715-2743`).
+    ///
+    /// Server info entries are fetched via `SessionContext::fetch_all_server_info` in
+    /// [`crate::memtable_reader::build_mem_table`] (N2, with `--schema-sync=false` local fallback).
+    /// Row order is deterministic by `ddl_id` (`[M-MAPORDER]`), and SEM is disabled in `tidb-rs`.
+    // go: memtableRetriever.setDataForServersInfo L2 ([M-MAPORDER] fetched via SessionContext::fetch_all_server_info in build_mem_table, N2; sorted by ddl_id; SEM disabled)
+    fn set_data_for_servers_info(&mut self) -> Result<(), Error> {
+        let rows = self.precomputed_rows.take().unwrap_or_default();
+        for row in &rows {
+            self.record_memory_consume(row)?;
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
     // go-exception: X memtableRetriever.setDataFromIndexUsage (pkg/statistics/handle/usage/indexusage is permanently X; TIDB_INDEX_USAGE remains blocked before open() pending owner decision in specs/D12.13-infoschema-reader/runtime-local-diag-spec.md §5.2)
+}
+
+/// Formats a label map into Go's `stringutil.BuildStringFromLabels` sorted `k1=v1,k2=v2` form
+/// (empty string when the map is empty).
+// glue: Go stringutil.BuildStringFromLabels helper for setDataForServersInfo
+fn build_string_from_labels(labels: &BTreeMap<String, String>) -> String {
+    let mut out = String::new();
+    for (idx, (k, v)) in labels.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+    }
+    out
+}
+
+/// Converts preloaded `infosync.GetAllServerInfo` entries to `INFORMATION_SCHEMA.TIDB_SERVERS_INFO`
+/// 8-column datums (called in `build_mem_table`, N2).
+// glue: row datum builder for setDataForServersInfo
+pub(crate) fn build_servers_info_rows(
+    mut servers: Vec<crate::glue::ServerInfoEntry>,
+) -> Vec<Vec<Datum>> {
+    servers.sort_by(|a, b| a.ddl_id.cmp(&b.ddl_id));
+    let mut rows = Vec::with_capacity(servers.len());
+    for info in servers {
+        rows.push(vec![
+            str_datum(&info.ddl_id),
+            str_datum(&info.ip),
+            new_int_datum(info.port as i64),
+            new_int_datum(info.status_port as i64),
+            str_datum(&info.lease),
+            str_datum(&info.version),
+            str_datum(&info.git_hash),
+            str_datum(&build_string_from_labels(&info.labels)),
+        ]);
+    }
+    rows
 }
 
 /// Converts preloaded `mysql.tidb_runaway_watch` rows to `INFORMATION_SCHEMA.RUNAWAY_WATCHES`
@@ -4803,5 +4882,111 @@ mod tests {
 
         GlobalDeadlockHistory.clear();
         GlobalDeadlockHistory.resize(0);
+    }
+
+    #[tokio::test]
+    async fn csd1_metric_tables_and_servers_info_retrievers() {
+        let mut builder = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        builder
+            .init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        let is = Arc::new(builder.build(u64::MAX).await);
+
+        // 1. METRICS_TABLES: sorted rows matching METRIC_TABLE_MAP.
+        let metric_tbl = is
+            .table_by_name_resident(
+                &CIStr::new("INFORMATION_SCHEMA"),
+                &CIStr::new(TableMetricTables),
+            )
+            .unwrap()
+            .expect("METRICS_TABLES registered");
+        let metric_meta = Arc::clone(metric_tbl.meta());
+        let metric_cols: Vec<Arc<ColumnInfo>> =
+            metric_meta.columns.as_deref().unwrap_or(&[]).to_vec();
+        let mut metric_ret = MemTableRetriever::new(
+            metric_meta,
+            metric_cols,
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        );
+        let metric_rows = metric_ret.retrieve().await.unwrap();
+        assert_eq!(metric_rows.len(), METRIC_TABLE_MAP.len());
+        assert_eq!(metric_rows[0][0].get_string(), b"abnormal_stores");
+        assert_eq!(metric_rows[0][2].get_string(), b"instance,type");
+        assert_eq!(metric_rows[0][3].get_float64(), 0.0);
+        let wal_dur = metric_rows
+            .iter()
+            .find(|r| r[0].get_string() == b"etcd_wal_fsync_duration")
+            .expect("etcd_wal_fsync_duration present");
+        assert_eq!(wal_dur[3].get_float64(), 0.99);
+        assert!(metric_ret.retrieve().await.unwrap().is_empty());
+
+        // 2. TIDB_SERVERS_INFO: sorted by ddl_id, formatted sorted labels, int ports.
+        let srv_tbl = is
+            .table_by_name_resident(
+                &CIStr::new("INFORMATION_SCHEMA"),
+                &CIStr::new(TableTiDBServersInfo),
+            )
+            .unwrap()
+            .expect("TIDB_SERVERS_INFO registered");
+        let srv_meta = Arc::clone(srv_tbl.meta());
+        let srv_cols: Vec<Arc<ColumnInfo>> = srv_meta.columns.as_deref().unwrap_or(&[]).to_vec();
+        let mut labels_b = BTreeMap::new();
+        labels_b.insert("zone".to_owned(), "us-east".to_owned());
+        labels_b.insert("role".to_owned(), "read-only".to_owned());
+        let precomputed = build_servers_info_rows(vec![
+            crate::glue::ServerInfoEntry {
+                ddl_id: "node-b".to_owned(),
+                ip: "10.0.0.2".to_owned(),
+                port: 4001,
+                status_port: 10081,
+                lease: "45s".to_owned(),
+                version: "8.5.8".to_owned(),
+                git_hash: "abc123".to_owned(),
+                labels: labels_b,
+            },
+            crate::glue::ServerInfoEntry {
+                ddl_id: "node-a".to_owned(),
+                ip: "10.0.0.1".to_owned(),
+                port: 4000,
+                status_port: 10080,
+                lease: "45s".to_owned(),
+                version: "8.5.8".to_owned(),
+                git_hash: "def456".to_owned(),
+                labels: BTreeMap::new(),
+            },
+        ]);
+        let mut srv_ret = MemTableRetriever::new(
+            srv_meta,
+            srv_cols,
+            None,
+            is,
+            None,
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            Some(precomputed),
+        );
+        let srv_rows = srv_ret.retrieve().await.unwrap();
+        assert_eq!(srv_rows.len(), 2);
+        assert_eq!(srv_rows[0][0].get_string(), b"node-a");
+        assert_eq!(srv_rows[0][1].get_string(), b"10.0.0.1");
+        assert_eq!(srv_rows[0][2].get_int64(), 4000);
+        assert_eq!(srv_rows[0][3].get_int64(), 10080);
+        assert_eq!(srv_rows[0][7].get_string(), b"");
+        assert_eq!(srv_rows[1][0].get_string(), b"node-b");
+        assert_eq!(srv_rows[1][2].get_int64(), 4001);
+        assert_eq!(srv_rows[1][7].get_string(), b"role=read-only,zone=us-east");
+        assert!(srv_ret.retrieve().await.unwrap().is_empty());
     }
 }
