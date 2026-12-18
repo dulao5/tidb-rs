@@ -420,8 +420,12 @@ impl ProjectionExec {
 
         // For now a Projection can not be executed vectorially only because it
         // contains "SetVar" or "GetVar" functions, in this scenario this
-        // Projection can not be executed parallelly.
-        if self.num_workers > 0 && !self.evaluator_suit.vectorizable() {
+        // Projection can not be executed parallelly. Projections containing
+        // `SLEEP()` also run serially so top-level sleeps use the async timer
+        // path in row order without blocking worker threads (#1270).
+        if self.num_workers > 0
+            && (!self.evaluator_suit.vectorizable() || self.evaluator_suit.has_sleep())
+        {
             self.num_workers = 0;
         }
 
@@ -468,6 +472,18 @@ impl ProjectionExec {
         err?;
         if child_result.num_rows() == 0 {
             return Ok(());
+        }
+        if self.evaluator_suit.has_sleep() {
+            return run_evaluator_suite_with_async_sleep(
+                &self.evaluator_suit,
+                &self.ctx,
+                &self.eval_state,
+                &mut self.rpn,
+                child_result,
+                chk,
+                ctx,
+            )
+            .await;
         }
         self.evaluator_suit.run(
             &*self.ctx.eval_ctx,
@@ -648,6 +664,163 @@ impl ProjectionExec {
             drop(item);
         }
     }
+}
+
+/// Evaluates an [`EvaluatorSuite`] that contains `SLEEP()` without blocking the Tokio worker:
+/// top-level `SLEEP(arg)` runs on a pure-async Tokio timer + [`KillCancel`], while nested
+/// `SLEEP(...)` expressions offload to `tokio::task::spawn_blocking` (`#1270`).
+// glue: async SLEEP execution path for ProjectionExec (#1270)
+async fn run_evaluator_suite_with_async_sleep(
+    suite: &Arc<EvaluatorSuite>,
+    proj_ctx: &ProjectionExecutorContext,
+    eval_state: &EvalState,
+    rpn: &mut RpnState,
+    input: &mut Chunk,
+    output: &mut Chunk,
+    ctx: &ExecCtx,
+) -> Result<(), Error> {
+    use tidb_expression::chunk_executor::{eval_one_cell, eval_one_column, eval_one_vec};
+    use tidb_expression::util::{expr_has_sleep, sleep_arg};
+
+    if let Some((output_idxes, exprs, progs)) = suite.default_eval_items() {
+        if suite.vectorizable() {
+            for i in 0..output_idxes.len() {
+                let out_idx = output_idxes[i];
+                let expr = &exprs[i];
+                if let Some(arg) = sleep_arg(expr) {
+                    crate::sleep::eval_async_sleep_column(
+                        &proj_ctx.eval_ctx,
+                        eval_state,
+                        rpn,
+                        proj_ctx.enable_vectorized_expression,
+                        arg,
+                        input,
+                        output,
+                        out_idx,
+                        &ctx.cancel,
+                    )
+                    .await?;
+                } else if expr_has_sleep(expr) {
+                    let suite_c = Arc::clone(suite);
+                    let eval_ctx_c = Arc::clone(&proj_ctx.eval_ctx);
+                    let eval_state_c = eval_state.clone();
+                    let vec_enabled = proj_ctx.enable_vectorized_expression;
+                    let mut rpn_owned = std::mem::take(rpn);
+                    let input_owned = std::mem::take(input);
+                    let mut output_owned = std::mem::take(output);
+                    let (res, rpn_back, input_back, output_back) =
+                        crate::sleep::spawn_blocking_eval(move || {
+                            let Some((idxs, exprs, progs)) = suite_c.default_eval_items() else {
+                                return (Ok(()), rpn_owned, input_owned, output_owned);
+                            };
+                            let r = if vec_enabled && exprs[i].vectorized() {
+                                eval_one_vec(
+                                    &*eval_ctx_c,
+                                    &eval_state_c,
+                                    &mut rpn_owned,
+                                    &progs[i],
+                                    &exprs[i],
+                                    &input_owned,
+                                    &mut output_owned,
+                                    idxs[i],
+                                )
+                            } else {
+                                eval_one_column(
+                                    &*eval_ctx_c,
+                                    &eval_state_c,
+                                    &exprs[i],
+                                    &input_owned,
+                                    &mut output_owned,
+                                    idxs[i],
+                                )
+                            };
+                            (r, rpn_owned, input_owned, output_owned)
+                        })
+                        .await?;
+                    *rpn = rpn_back;
+                    *input = input_back;
+                    *output = output_back;
+                    res?;
+                } else if proj_ctx.enable_vectorized_expression && expr.vectorized() {
+                    eval_one_vec(
+                        &*proj_ctx.eval_ctx,
+                        eval_state,
+                        rpn,
+                        &progs[i],
+                        expr,
+                        input,
+                        output,
+                        out_idx,
+                    )?;
+                } else {
+                    eval_one_column(
+                        &*proj_ctx.eval_ctx,
+                        eval_state,
+                        expr,
+                        input,
+                        output,
+                        out_idx,
+                    )?;
+                }
+            }
+        } else {
+            for r in 0..input.num_rows() {
+                for i in 0..output_idxes.len() {
+                    let out_idx = output_idxes[i];
+                    let expr = &exprs[i];
+                    if let Some(arg) = sleep_arg(expr)
+                        && !expr_has_sleep(arg)
+                    {
+                        crate::sleep::eval_async_sleep_cell(
+                            &proj_ctx.eval_ctx,
+                            eval_state,
+                            arg,
+                            input,
+                            r,
+                            output,
+                            out_idx,
+                            &ctx.cancel,
+                        )
+                        .await?;
+                    } else if expr_has_sleep(expr) {
+                        let suite_c = Arc::clone(suite);
+                        let eval_ctx_c = Arc::clone(&proj_ctx.eval_ctx);
+                        let eval_state_c = eval_state.clone();
+                        let input_owned = std::mem::take(input);
+                        let mut output_owned = std::mem::take(output);
+                        let (res, input_back, output_back) =
+                            crate::sleep::spawn_blocking_eval(move || {
+                                let Some((idxs, exprs, _)) = suite_c.default_eval_items() else {
+                                    return (Ok(()), input_owned, output_owned);
+                                };
+                                let row = input_owned.get_row(r);
+                                let res = eval_one_cell(
+                                    &*eval_ctx_c,
+                                    &eval_state_c,
+                                    &exprs[i],
+                                    row,
+                                    &mut output_owned,
+                                    idxs[i],
+                                );
+                                (res, input_owned, output_owned)
+                            })
+                            .await?;
+                        *input = input_back;
+                        *output = output_back;
+                        res?;
+                    } else {
+                        let row = input.get_row(r);
+                        eval_one_cell(&*proj_ctx.eval_ctx, eval_state, expr, row, output, out_idx)?;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(h) = &suite.column_swap_helper {
+        return h.swap_columns(input, output);
+    }
+    Ok(())
 }
 
 /// A statement dropped without `Close` (a cancelled future, M-DEFER): the tasks are told to

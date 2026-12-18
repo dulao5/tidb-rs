@@ -1860,6 +1860,31 @@ pub fn expr_has_set_var_or_sleep(expr: &Expr) -> bool {
         .any(|arg| expr_has_set_var_or_sleep(arg))
 }
 
+/// Returns true if `expr` or any of its descendants calls `SLEEP(...)`.
+// glue: SLEEP detector for async / non-blocking executor paths (#1270)
+pub fn expr_has_sleep(expr: &Expr) -> bool {
+    let Expr::ScalarFunction(scala_func) = expr else {
+        return false;
+    };
+    if scala_func.func_name.l == ast::Sleep {
+        return true;
+    }
+    scala_func.get_args().iter().any(|arg| expr_has_sleep(arg))
+}
+
+/// If `expr` is a top-level `SLEEP(arg)` scalar function, returns its single argument expression.
+// glue: top-level SLEEP extractor for pure-async timer execution (#1270)
+pub fn sleep_arg(expr: &Expr) -> Option<&ExprRef> {
+    let Expr::ScalarFunction(scala_func) = expr else {
+        return None;
+    };
+    if scala_func.func_name.l == ast::Sleep && scala_func.get_args().len() == 1 {
+        Some(&scala_func.get_args()[0])
+    } else {
+        None
+    }
+}
+
 /// getValidPrefix gets prefix of string which can be successfully parsed as int.
 ///
 /// Go converts each byte to a rune (`rune(s[i])`): bytes 0x80..0xFF become U+0080..U+00FF,
