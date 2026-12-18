@@ -293,14 +293,11 @@ impl CteProducer {
 
         // Reuse the single per-operator mem/disk tracker across correlated reopens so EXPLAIN
         // ANALYZE sees combined peak usage instead of duplicate child trackers under `cte_exec_id`.
-        let mem_tracker = if let Some(existing) = &self.mem_tracker {
-            Arc::clone(existing)
-        } else {
+        if self.mem_tracker.is_none() {
             let t = new_tracker(cte_exec_id, -1);
             t.attach_to(&self.stmt_mem_tracker)?;
-            self.mem_tracker = Some(Arc::clone(&t));
-            t
-        };
+            self.mem_tracker = Some(t);
+        }
         if self.disk_tracker.is_none() {
             let t = new_tracker(cte_exec_id, -1);
             t.attach_to(&self.stmt_disk_tracker)?;
@@ -321,7 +318,12 @@ impl CteProducer {
         }
 
         if self.is_distinct {
-            let alloc = TrackedAlloc::new(mem_tracker);
+            // Match Go `pkg/executor/cte.go:250,688,712`: Go creates `p.hashTbl` with
+            // `join.NewConcurrentMapHashTable()` and never charges its `Put` delta to
+            // `p.memTracker` (only the spillable `StorageRC` containers attach to `p.memTracker`).
+            // Charging this non-spillable table to `p.mem_tracker` tripped 8175 at 2 MiB where Go
+            // spills `res_tbl` to disk and succeeds (#1291).
+            let alloc = TrackedAlloc::new(new_tracker(LabelForCTEStorage, -1));
             self.hash_tbl = Some(new_concurrent_map_hash_table(&alloc));
             let all_types: Vec<FieldType> =
                 ret_field_types.iter().map(|ft| (**ft).clone()).collect();
@@ -766,11 +768,9 @@ impl CteProducer {
         }
 
         // 1. Compute hash values for chunk.
-        let alloc = self
-            .mem_tracker
-            .as_ref()
-            .map(|t| TrackedAlloc::new(Arc::clone(t)))
-            .unwrap_or_else(|| TrackedAlloc::new(new_tracker(LabelForCTEStorage, -1)));
+        // Match Go `pkg/executor/cte.go:664,688`: per-chunk dedup hash table is not charged to
+        // `p.memTracker` (#1291).
+        let alloc = TrackedAlloc::new(new_tracker(LabelForCTEStorage, -1));
         let mut chk_hash_tbl = new_concurrent_map_hash_table(&alloc);
         let sel_ori = self.compute_chunk_hash(chk)?;
 
@@ -1634,7 +1634,7 @@ mod tests {
         {
             let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
             let seed: Vec<Option<i64>> = (0..100).map(Some).collect();
-            let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) = make_quota_exec_ctx(64 << 10);
+            let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) = make_quota_exec_ctx(16 << 10);
             let lease = CteStorageLease::open(vec![new_field_type(TypeLonglong)], 100).unwrap();
             // Advance by 50 each step (50% overlap per iteration) up to 2000 -> distinct 0..2000.
             let rec = MockRecStepExec::new(Arc::clone(lease.iter_in_tbl()), 100, |x| {
@@ -1816,5 +1816,71 @@ mod tests {
                 assert_eq!(stmt_disk.bytes_consumed(), 0, "topology={topology:?}");
             });
         }
+    }
+
+    /// Rule 17 regression test for `#1291`: a 50,000-row recursive `UNION DISTINCT` CTE under a
+    /// `2 MiB` memory quota must spill `res_tbl`/`iter_in_tbl` to disk and return all 50,000
+    /// distinct rows instead of failing with `8175` (matching Go `pkg/executor/cte.go:250,664`,
+    /// where the non-spillable deduplication hash tables `hashTbl`/`chkHashTbl` are not charged
+    /// to `p.memTracker`).
+    #[tokio::test]
+    async fn issue_1291_recursive_union_distinct_2mb_quota_spills_without_8175() {
+        let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+        let total: i64 = 50_000;
+        let max_chunk_size: isize = 32;
+        let seed: Vec<Option<i64>> = vec![Some(1)];
+        let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) = make_quota_exec_ctx(2 << 20);
+        let lease =
+            CteStorageLease::open(vec![new_field_type(TypeLonglong)], max_chunk_size as usize)
+                .unwrap();
+        // Exact shape of Lydia's #1291 repro:
+        // `WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT n % 50000 + 1 FROM r WHERE n < 50000)`
+        let rec = MockRecStepExec::new(Arc::clone(lease.iter_in_tbl()), max_chunk_size, move |x| {
+            if x < total {
+                Some((x % total) + 1)
+            } else {
+                None
+            }
+        });
+        let producer = Arc::new(AsyncMutex::new(CteProducer::new(CteProducerInit {
+            seed_exec: Some(Box::new(MockIntExec::new(vec![seed], max_chunk_size))),
+            recursive_exec: Some(Box::new(rec)),
+            lease: Arc::clone(&lease),
+            is_distinct: true,
+            sel: (0..max_chunk_size as usize).collect(),
+            has_limit: false,
+            limit_beg: 0,
+            limit_end: 0,
+            type_ctx,
+            cte_max_recursion_depth: 60_000,
+            stmt_mem_tracker: Arc::clone(&stmt_mem),
+            stmt_disk_tracker: Arc::clone(&stmt_disk),
+            cor_cols: Vec::new(),
+            cor_col_hash_codes: Vec::new(),
+        })));
+        let mut cte = CTEExec::new(test_base(1291, max_chunk_size), producer);
+        exec::open(&ctx, &mut cte).await.unwrap();
+        let res = drain_ints(&mut cte, &ctx).await;
+        let killer_res = ctx.killer.handle_signal();
+        let post_consume = stmt_mem.consume(1);
+        let _ = stmt_mem.consume(-1);
+        killer_res.expect("#1291: killer must not have been tripped by 8175 under 2 MiB quota");
+        post_consume.expect("#1291: session memory must remain below 2 MiB quota");
+        let mut rows = res.expect(
+            "#1291: 50k recursive UNION DISTINCT CTE at 2 MiB must spill, not fail with 8175",
+        );
+        rows.sort();
+        let expected: Vec<Option<i64>> = (1..=total).map(Some).collect();
+        assert_eq!(rows.len(), expected.len());
+        assert_eq!(rows, expected);
+        assert!(
+            stmt_disk.max_consumed() > 0,
+            "expected res_tbl to spill to disk under 2 MiB quota"
+        );
+        exec::close(&mut cte).await.unwrap();
+        lease.close_async().await.unwrap();
+        assert_eq!(stmt_mem.bytes_consumed(), 0);
+        assert_eq!(sess_mem.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
     }
 }
