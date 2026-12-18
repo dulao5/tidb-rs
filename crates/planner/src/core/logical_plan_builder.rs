@@ -8563,21 +8563,21 @@ impl<'ast> PlanBuilder<'ast> {
             InfoSchemaViewsExtractor,
         };
         use crate::core::memtable_predicate_extractor::{
-            MemTablePredicateExtractor, StatementsSummaryExtractor,
+            ClusterTableExtractor, MemTablePredicateExtractor, StatementsSummaryExtractor,
         };
         use tidb_infoschema::memtables::{
             TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
-            TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal,
-            TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
-            TableColumns, TableConstraints, TableDDLJobs, TableDeadlocks, TableEngines,
-            TableKeyColumn, TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory,
-            TableMetricTables, TablePartitions, TablePlacementPolicies, TableProcesslist,
-            TableProfiling, TableReferConst, TableRunawayWatches, TableSchemaPrivileges,
-            TableSchemata, TableSequences, TableStatementsSummary, TableStatementsSummaryEvicted,
-            TableStatementsSummaryHistory, TableStatistics, TableTablePrivileges, TableTables,
-            TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
-            TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo,
-            TableViews,
+            TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal, TableClusterConfig,
+            TableClusterInfo, TableCollationCharacterSetApplicability, TableCollations,
+            TableColumnPrivileges, TableColumns, TableConstraints, TableDDLJobs, TableDeadlocks,
+            TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
+            TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions, TablePlacementPolicies,
+            TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches,
+            TableSchemaPrivileges, TableSchemata, TableSequences, TableStatementsSummary,
+            TableStatementsSummaryEvicted, TableStatementsSummaryHistory, TableStatistics,
+            TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBIndexes,
+            TableTiDBServersInfo, TableTiDBTrx, TableTrxSummary, TableUserAttributes,
+            TableUserPrivileges, TableVariablesInfo, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -8613,8 +8613,9 @@ impl<'ast> PlanBuilder<'ast> {
                         true,
                         Some(Box::new(InfoSchemaTiDBCheckConstraintsExtractor::new())),
                     ),
+                    TableClusterConfig => (true, Some(Box::new(ClusterTableExtractor::default()))),
                     // Ported extractor-less INFORMATION_SCHEMA tables (`p.Extractor == nil` in Go
-                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4 + RL1–RL2).
+                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4 + RL1–RL2 + CSD1/CSD6).
                     TableEngines
                     | TableCharacterSets
                     | TableCollations
@@ -8640,7 +8641,8 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableDeadlocks
                     | TableRunawayWatches
                     | TableMetricTables
-                    | TableTiDBServersInfo => (true, None),
+                    | TableTiDBServersInfo
+                    | TableClusterInfo => (true, None),
                     _ => (false, None),
                 }
             } else {
@@ -10895,18 +10897,14 @@ fn mem_table_retriever_privilege(
 ) -> Result<(), Error> {
     use tidb_base::mysql::{ConfigPriv, ProcessPriv};
     use tidb_infoschema::memtables::{
-        TableClusterConfig, TableClusterHardware, TableClusterInfo, TableClusterLoad,
-        TableClusterLog, TableClusterSystemInfo,
+        TableClusterHardware, TableClusterLoad, TableClusterLog, TableClusterSystemInfo,
     };
     if db_name_l != tidb_infoschema::metadef::InformationSchemaName.l {
         return Ok(());
     }
-    let need = if table_name_l.eq_ignore_ascii_case(TableClusterConfig)
-        || table_name_l.eq_ignore_ascii_case(TableClusterHardware)
-    {
+    let need = if table_name_l.eq_ignore_ascii_case(TableClusterHardware) {
         Some((ConfigPriv, "CONFIG"))
-    } else if table_name_l.eq_ignore_ascii_case(TableClusterInfo)
-        || table_name_l.eq_ignore_ascii_case(TableClusterLoad)
+    } else if table_name_l.eq_ignore_ascii_case(TableClusterLoad)
         || table_name_l.eq_ignore_ascii_case(TableClusterSystemInfo)
         || table_name_l.eq_ignore_ascii_case(TableClusterLog)
     {

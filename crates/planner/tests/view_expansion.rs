@@ -348,7 +348,7 @@ fn build_is() -> Arc<MockIs> {
             Arc::new(TableInfo {
                 id: 99,
                 dbid: 2,
-                name: CIStr::new("cluster_info"),
+                name: CIStr::new("cluster_load"),
                 columns: Some(vec![int_col(1, 0, "status_address", false)]),
                 state: StatePublic,
                 ..Default::default()
@@ -357,7 +357,7 @@ fn build_is() -> Arc<MockIs> {
                 31,
                 "v_cluster",
                 &["addr"],
-                "SELECT `information_schema`.`cluster_info`.`status_address` AS `addr` FROM `information_schema`.`cluster_info`",
+                "SELECT `information_schema`.`cluster_load`.`status_address` AS `addr` FROM `information_schema`.`cluster_load`",
                 SecurityDefiner,
                 "root",
                 None,
@@ -1174,7 +1174,7 @@ fn direct_build_data_source_from_view_skip_select_priv_for_show_columns() {
 #[test]
 fn view_over_cluster_table_preserves_1227_specific_access_denied() {
     // Caller has SELECT on v_cluster, NO ProcessPriv. Selecting from a view over
-    // information_schema.cluster_info must preserve 1227 ErrSpecificAccessDenied instead of
+    // information_schema.cluster_load must preserve 1227 ErrSpecificAccessDenied instead of
     // wrapping it into 1356 ErrViewInvalid.
     let mut mp = MySQLPrivilege::new();
     mp.add_user(UserRecord::new("%", "root", SelectPriv | ShowViewPriv));

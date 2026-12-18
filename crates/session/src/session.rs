@@ -2389,6 +2389,7 @@ impl SessionContext for SessionCore {
             kv_exec_details: Arc::clone(&self.sctx.kv_exec_details),
             mem_exceed_log_hook: Arc::clone(&self.sctx.mem_exceed_log_hook),
             info_schema: self.sctx.get_info_schema(),
+            domain: self.get_domain(),
             domain_info_schema: self
                 .get_domain_info_schema()
                 .unwrap_or_else(|| self.sctx.get_domain_info_schema()),
@@ -2576,79 +2577,165 @@ impl SessionContext for SessionCore {
     fn fetch_runaway_watches(
         &mut self,
     ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::RunawayWatchEntry>, Error>> {
-        let domain = self.get_domain();
-        async move {
-            match domain {
-                Some(d) => {
-                    let rows = d.fetch_runaway_watches().await?;
-                    Ok(rows
-                        .into_iter()
-                        .map(|r| tidb_executor::glue::RunawayWatchEntry {
-                            id: r.id,
-                            resource_group_name: r.resource_group_name,
-                            start_time: r.start_time,
-                            end_time: r.end_time,
-                            watch: r.watch,
-                            watch_text: r.watch_text,
-                            source: r.source,
-                            action: r.action,
-                            rule: r.rule,
-                        })
-                        .collect())
-                }
-                None => Ok(Vec::new()),
-            }
-        }
-        .boxed()
+        fetch_runaway_watches_from_domain(self.get_domain()).boxed()
     }
     // glue: D12.13 CSD1 infosync.GetAllServerInfo hook for INFORMATION_SCHEMA.TIDB_SERVERS_INFO
     fn fetch_all_server_info(
         &mut self,
     ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::ServerInfoEntry>, Error>> {
-        let domain = self.get_domain();
-        async move {
-            let syncer = domain
-                .as_ref()
-                .and_then(|d| d.info_syncer())
-                .or_else(|| tidb_domain::infosync::get_global_info_syncer().ok());
-            let mut entries: Vec<tidb_executor::glue::ServerInfoEntry> = match syncer {
-                Some(info) => info
-                    .get_all_server_info()
-                    .await?
-                    .into_values()
-                    .map(|s| tidb_executor::glue::ServerInfoEntry {
-                        ddl_id: s.ddl_id,
-                        ip: s.ip,
-                        port: s.listening_port,
-                        status_port: s.status_port,
-                        lease: s.lease,
-                        version: s.version,
-                        git_hash: s.git_hash,
-                        labels: s.labels,
-                    })
-                    .collect(),
-                None => {
-                    // `--schema-sync=false` / local-only startup has no InfoSyncer: synthesize
-                    // the local node's ServerInfo matching `InfoSyncer::get_all_server_info`
-                    // without etcd (`specs/D12.13-infoschema-reader/cluster-storage-diag-spec.md`).
-                    let s = tidb_domain::infosync::get_server_info("local", None);
-                    vec![tidb_executor::glue::ServerInfoEntry {
-                        ddl_id: s.ddl_id,
-                        ip: s.ip,
-                        port: s.listening_port,
-                        status_port: s.status_port,
-                        lease: s.lease,
-                        version: s.version,
-                        git_hash: s.git_hash,
-                        labels: s.labels,
-                    }]
-                }
-            };
-            entries.sort_by(|a, b| a.ddl_id.cmp(&b.ddl_id));
-            Ok(entries)
-        }
-        .boxed()
+        fetch_all_server_info_from_domain(self.get_domain()).boxed()
     }
+    // glue: D12.13 CSD6 infosync.GetTiProxyServerInfo hook for GetClusterServerInfo
+    fn fetch_tiproxy_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::TiProxyServerInfoEntry>, Error>> {
+        fetch_tiproxy_server_info_from_domain(self.get_domain()).boxed()
+    }
+    // glue: D12.13 CSD6 infosync.GetTiCDCServerInfo hook for GetClusterServerInfo
+    fn fetch_ticdc_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::TiCDCServerInfoEntry>, Error>> {
+        fetch_ticdc_server_info_from_domain(self.get_domain()).boxed()
+    }
+}
+
+// glue: shared Domain::fetch_runaway_watches helper for SessionCore and SubquerySessionCtx
+async fn fetch_runaway_watches_from_domain(
+    domain: Option<Arc<tidb_domain::Domain>>,
+) -> Result<Vec<tidb_executor::glue::RunawayWatchEntry>, Error> {
+    match domain {
+        Some(d) => {
+            let rows = d.fetch_runaway_watches().await?;
+            Ok(rows
+                .into_iter()
+                .map(|r| tidb_executor::glue::RunawayWatchEntry {
+                    id: r.id,
+                    resource_group_name: r.resource_group_name,
+                    start_time: r.start_time,
+                    end_time: r.end_time,
+                    watch: r.watch,
+                    watch_text: r.watch_text,
+                    source: r.source,
+                    action: r.action,
+                    rule: r.rule,
+                })
+                .collect())
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+// glue: shared infosync.GetAllServerInfo helper for SessionCore and SubquerySessionCtx
+async fn fetch_all_server_info_from_domain(
+    domain: Option<Arc<tidb_domain::Domain>>,
+) -> Result<Vec<tidb_executor::glue::ServerInfoEntry>, Error> {
+    let syncer = domain
+        .as_ref()
+        .and_then(|d| d.info_syncer())
+        .or_else(|| tidb_domain::infosync::get_global_info_syncer().ok());
+    let mut entries: Vec<tidb_executor::glue::ServerInfoEntry> = match syncer {
+        Some(info) => info
+            .get_all_server_info()
+            .await?
+            .into_values()
+            .map(|s| {
+                let server_id = s
+                    .server_id_getter
+                    .as_ref()
+                    .map_or(s.server_id, |getter| getter());
+                tidb_executor::glue::ServerInfoEntry {
+                    ddl_id: s.ddl_id,
+                    ip: s.ip,
+                    port: s.listening_port,
+                    status_port: s.status_port,
+                    lease: s.lease,
+                    version: s.version,
+                    git_hash: s.git_hash,
+                    labels: s.labels,
+                    start_timestamp: s.start_timestamp,
+                    server_id,
+                }
+            })
+            .collect(),
+        None => {
+            // `--schema-sync=false` / local-only startup has no InfoSyncer: synthesize
+            // the local node's ServerInfo matching `InfoSyncer::get_all_server_info`
+            // without etcd (`specs/D12.13-infoschema-reader/cluster-storage-diag-spec.md`).
+            let s = tidb_domain::infosync::get_server_info("local", None);
+            let server_id = s
+                .server_id_getter
+                .as_ref()
+                .map_or(s.server_id, |getter| getter());
+            vec![tidb_executor::glue::ServerInfoEntry {
+                ddl_id: s.ddl_id,
+                ip: s.ip,
+                port: s.listening_port,
+                status_port: s.status_port,
+                lease: s.lease,
+                version: s.version,
+                git_hash: s.git_hash,
+                labels: s.labels,
+                start_timestamp: s.start_timestamp,
+                server_id,
+            }]
+        }
+    };
+    entries.sort_by(|a, b| a.ddl_id.cmp(&b.ddl_id));
+    Ok(entries)
+}
+
+// glue: shared infosync.GetTiProxyServerInfo helper for SessionCore and SubquerySessionCtx
+async fn fetch_tiproxy_server_info_from_domain(
+    domain: Option<Arc<tidb_domain::Domain>>,
+) -> Result<Vec<tidb_executor::glue::TiProxyServerInfoEntry>, Error> {
+    let syncer = domain
+        .as_ref()
+        .and_then(|d| d.info_syncer())
+        .or_else(|| tidb_domain::infosync::get_global_info_syncer().ok());
+    let Some(info) = syncer else {
+        return Ok(Vec::new());
+    };
+    let mut entries: Vec<tidb_executor::glue::TiProxyServerInfoEntry> = info
+        .get_tiproxy_server_info()
+        .await?
+        .into_values()
+        .map(|s| tidb_executor::glue::TiProxyServerInfoEntry {
+            ip: s.ip,
+            port: s.port,
+            status_port: s.status_port,
+            version: s.version,
+            git_hash: s.git_hash,
+            start_timestamp: s.start_timestamp,
+        })
+        .collect();
+    entries.sort_by(|a, b| (&a.ip, &a.port).cmp(&(&b.ip, &b.port)));
+    Ok(entries)
+}
+
+// glue: shared infosync.GetTiCDCServerInfo helper for SessionCore and SubquerySessionCtx
+async fn fetch_ticdc_server_info_from_domain(
+    domain: Option<Arc<tidb_domain::Domain>>,
+) -> Result<Vec<tidb_executor::glue::TiCDCServerInfoEntry>, Error> {
+    let syncer = domain
+        .as_ref()
+        .and_then(|d| d.info_syncer())
+        .or_else(|| tidb_domain::infosync::get_global_info_syncer().ok());
+    let Some(info) = syncer else {
+        return Ok(Vec::new());
+    };
+    let mut entries: Vec<tidb_executor::glue::TiCDCServerInfoEntry> = info
+        .get_ticdc_server_info()
+        .await?
+        .into_iter()
+        .map(|s| tidb_executor::glue::TiCDCServerInfoEntry {
+            address: s.address,
+            version: s.version,
+            git_hash: s.git_hash,
+            start_timestamp: s.start_timestamp,
+        })
+        .collect();
+    entries.sort_by(|a, b| a.address.cmp(&b.address));
+    Ok(entries)
 }
 
 /// Cloned session handles shared by [`SubquerySessionCtx`] when executing an uncorrelated
@@ -2666,6 +2753,7 @@ struct SubquerySessionShared {
     kv_exec_details: Arc<tidb_execdetails::clientgo::AtomicExecDetails>,
     mem_exceed_log_hook: tidb_memory::action::LogHook,
     info_schema: InfoSchemaRef,
+    domain: Option<Arc<tidb_domain::Domain>>,
     domain_info_schema: InfoSchemaRef,
     txn_scope: String,
     read_replica_scope: String,
@@ -2868,6 +2956,29 @@ impl SessionContext for SubquerySessionCtx<'_> {
     }
     fn get_ddl_owner_fn(&self) -> Option<tidb_executor::table_reader::GetDDLOwnerFn> {
         self.shared.ddl_owner_fn.as_ref().map(Arc::clone)
+    }
+    fn get_store(&self) -> Option<Arc<dyn Storage>> {
+        Some(Arc::clone(&self.shared.store))
+    }
+    fn fetch_runaway_watches(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::RunawayWatchEntry>, Error>> {
+        fetch_runaway_watches_from_domain(self.shared.domain.clone()).boxed()
+    }
+    fn fetch_all_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::ServerInfoEntry>, Error>> {
+        fetch_all_server_info_from_domain(self.shared.domain.clone()).boxed()
+    }
+    fn fetch_tiproxy_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::TiProxyServerInfoEntry>, Error>> {
+        fetch_tiproxy_server_info_from_domain(self.shared.domain.clone()).boxed()
+    }
+    fn fetch_ticdc_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::TiCDCServerInfoEntry>, Error>> {
+        fetch_ticdc_server_info_from_domain(self.shared.domain.clone()).boxed()
     }
 }
 
