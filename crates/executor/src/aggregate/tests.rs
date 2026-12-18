@@ -691,36 +691,50 @@ async fn hash_agg_unparallel_spill_action_and_boundary_once() {
     assert_eq!(in_spill.load(Ordering::SeqCst), 0);
     assert_eq!(fb_hits.load(Ordering::SeqCst), 2);
 
-    // 2. End-to-end unparallel spill boundary: soft limit triggers inSpillMode ->
-    //    DataInDiskByChunks.Add returns blocked-by:D01.10 with zero rows emitted and
-    //    tracker back to 0 on Close.
+    // 2. End-to-end unparallel spill: soft limit triggers inSpillMode -> DataInDiskByChunks
+    //    spills and restores unprocessed groups across rounds, returning exact aggregates with
+    //    non-zero disk peak and all trackers back to 0 on Close.
     let mut sctx = unparallel_ctx();
     let sess_tracker = new_tracker(1, 16 << 10);
     let stmt_tracker = new_tracker(2, -1);
     stmt_tracker.attach_to(&sess_tracker).unwrap();
+    let stmt_disk_tracker = new_tracker(3, -1);
     sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+    sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk_tracker));
     let ctx = exec_ctx(&sctx);
     let tps = child_types();
-    let aggs = [desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false)];
+    let aggs = [
+        desc(&sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false),
+        desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false),
+    ];
     let rows: Vec<(i64, f64)> = (0..2000).map(|i| (i, i as f64)).collect();
     let input: Vec<Chunk> = rows.chunks(64).flat_map(|c| batches(&[c])).collect();
     let (mut e, _, _) = build_hash_agg(&sctx, input, None, vec![col(&tps[0], 0)], &aggs);
-    e.session_mem_tracker = Some(Arc::clone(&sess_tracker));
     e.open(&ctx).await.unwrap();
-    let (out, err) = run_exec(&ctx, &mut e).await;
-    assert!(out.is_empty(), "must emit zero rows before spill error");
-    let err = err.expect("spill must stop at D01.10 boundary");
-    assert_eq!(blocked_by(&err), Some("D01.10"), "{err}");
+    let (mut out, err) = run_exec(&ctx, &mut e).await;
+    assert!(err.is_none(), "unparallel spill must succeed: {err:?}");
+    assert_eq!(out.len(), 2000, "all 2000 groups must be restored");
+    out.sort();
+    let mut want: Vec<String> = (0..2000).map(|i| format!("{i},{i}")).collect();
+    want.sort();
+    assert_eq!(out, want);
+    assert!(
+        e.disk_tracker.as_ref().unwrap().max_consumed() > 0,
+        "expected non-zero disk peak during unparallel spill"
+    );
     e.close().await.unwrap();
     assert_eq!(e.mem_tracker.bytes_consumed(), 0);
     assert_eq!(stmt_tracker.bytes_consumed(), 0);
     assert_eq!(sess_tracker.bytes_consumed(), 0);
+    assert_eq!(e.disk_tracker.as_ref().unwrap().bytes_consumed(), 0);
+    assert_eq!(stmt_disk_tracker.bytes_consumed(), 0);
 }
 
 /// #542 Part 2: `HashAggExec` operator integration test covering `ActionOnExceed` priority chain
 /// Integration test verifying realistic Go `ActionOnExceed` priority chains with `HashAggExec`:
-/// - `CANCEL` mode: `RateLimit (4) > Spill (2) > PanicOnExceed (0)` terminates cleanly with `8175`
-///   and never hits `blocked-by:D01.10` (`session_mem_tracker` stays `None` until D01.10).
+/// - `CANCEL` mode: after unparallel soft-limit spill exhausts `maxSpillTimes`, the hard-limit
+///   chain `RateLimit (4) > Spill (2) > PanicOnExceed (0)` terminates cleanly with `8175` and
+///   never hits `blocked-by:D01.10`.
 /// - `LOG` mode: `RateLimit (4) > Spill (2) > LogOnExceed (1)` invokes the log hook and completes
 ///   without error, detaching cleanly afterward.
 #[tokio::test]
@@ -812,10 +826,13 @@ async fn hash_agg_action_on_exceed_priority_chains_once() {
         let rows: Vec<(i64, f64)> = (0..4000).map(|i| (i, i as f64)).collect();
         let input: Vec<Chunk> = rows.chunks(64).flat_map(|c| batches(&[c])).collect();
         let (mut e, _, _) = build_hash_agg(&sctx, input, None, vec![col(&tps[0], 0)], &aggs);
-        // session_mem_tracker stays None until D01.10 (no blocked-by:D01.10 mid-execution error).
         assert!(e.session_mem_tracker.is_none());
 
         e.open(&ctx).await.unwrap();
+        assert!(
+            e.spill_action.is_some(),
+            "SP2 unparallel open must wire session_mem_tracker from ctx"
+        );
         let (_, err) = run_exec(&ctx, &mut e).await;
         let err = err.expect("must terminate with 8175 PanicOnExceed after 4 > 2");
         assert_eq!(err.code(), 8175, "expected 8175, got: {err}");
@@ -2703,8 +2720,8 @@ impl Executor for SpillAtSource {
 
 /// The single-threaded path in spill mode under every kernel (the flat table looks the rows
 /// up without inserting): when only existing groups follow, the rows equal the faithful
-/// kernel's, in order; when a new group follows, every kernel stops at the disk boundary
-/// (`blocked-by:D01.10`) with the same rows (none) and error.
+/// kernel's, in order; when a new group follows, every kernel spills the unprocessed group to
+/// disk (`DataInDiskByChunks`) and restores it in the next round, producing identical rows.
 #[tokio::test]
 async fn unparallel_spill_mode_rows_match_faithful() {
     use super::core::HashAggKernel;
@@ -2715,12 +2732,17 @@ async fn unparallel_spill_mode_rows_match_faithful() {
         &[(2, 10.0), (1, 1.0), (2, 20.0)][..],
         &[(3, 5.0), (1, 2.0)][..],
     ];
-    for (after, want) in [
+    for (after, want, expect_disk) in [
         (
             [&[(1, 3.0), (3, 4.0), (2, 1.0)][..], &[(2, 2.0)][..]],
-            Some(["2,4,33", "1,3,6", "3,2,9"]),
+            vec!["2,4,33", "1,3,6", "3,2,9"],
+            false,
         ),
-        ([&[(1, 3.0), (9, 4.0), (2, 1.0)][..], &[(2, 2.0)][..]], None),
+        (
+            [&[(1, 3.0), (9, 4.0), (2, 1.0)][..], &[(2, 2.0)][..]],
+            vec!["2,4,33", "1,3,6", "3,1,5", "9,1,4"],
+            true,
+        ),
     ] {
         let mut outcomes = Vec::new();
         for k in KERNELS {
@@ -2751,24 +2773,185 @@ async fn unparallel_spill_mode_rows_match_faithful() {
             flag.set(Arc::clone(&e.in_spill_mode)).unwrap();
             e.open(&ectx).await.unwrap();
             let (rows, err) = run_exec(&ectx, &mut e).await;
-            match want {
-                Some(want) => {
-                    assert!(err.is_none(), "{k:?}: {err:?}");
-                    assert_eq!(rows, want, "{k:?}");
-                }
-                None => {
-                    assert!(rows.is_empty(), "{k:?}");
-                    let err = err.as_ref().expect("a new group spills");
-                    assert_eq!(blocked_by(err), Some("D01.10"), "{k:?}: {err}");
-                }
+            assert!(err.is_none(), "{k:?}: {err:?}");
+            assert_eq!(rows, want, "{k:?}");
+            let disk_peak = e.disk_tracker.as_ref().map_or(0, |dt| dt.max_consumed());
+            if expect_disk {
+                assert!(disk_peak > 0, "{k:?}: expected disk spill");
+            } else {
+                assert_eq!(disk_peak, 0, "{k:?}: expected no disk spill");
             }
             e.close().await.unwrap();
             assert_eq!(e.mem_tracker.bytes_consumed(), 0, "{k:?}");
+            assert_eq!(
+                e.disk_tracker.as_ref().map_or(0, |dt| dt.bytes_consumed()),
+                0,
+                "{k:?}"
+            );
             outcomes.push((rows, err.map(|e| e.to_string())));
         }
         assert_eq!(KERNELS[0], HashAggKernel::Faithful);
         for (k, o) in KERNELS.iter().zip(&outcomes) {
             assert_eq!(o, &outcomes[0], "{k:?} against faithful");
         }
+    }
+}
+
+/// D01.10 SP2: unparallel `HashAggExec` (`concurrency=1` and `DISTINCT`) spills and restores
+/// through `BlockingPool` (`BlockingKind::Spill`) under both `Topology::Steal` and
+/// `Topology::NoSteal`, cleans up on early `Drop` without `Close`, and keeps parallel `HashAgg`
+/// unwired from `ctx.session_mem_tracker()` until Part 7.
+#[test]
+fn d0110_sp2_unparallel_hash_agg_spill_steal_and_nosteal() {
+    use tidb_memory::action::ActionOnExceed;
+    use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
+
+    for topology in [Topology::Steal, Topology::NoSteal] {
+        let rt = Runtime::new(RuntimeConfig {
+            topology,
+            worker_threads: 2,
+            ..Default::default()
+        })
+        .expect("build Runtime");
+        let pool = rt.pool().clone();
+
+        rt.block_on(async move {
+            let tps = child_types();
+            // 1500 rows across 500 groups (3 rows per group, including duplicates for DISTINCT).
+            let rows: Vec<(i64, f64)> = (0..1500)
+                .map(|i| (i % 500, ((i % 500) + (i / 500)) as f64))
+                .collect();
+            let make_input =
+                || -> Vec<Chunk> { rows.chunks(64).flat_map(|c| batches(&[c])).collect() };
+
+            // (a) Unparallel via concurrency=1 (SUM + COUNT) under small session quota.
+            {
+                let mut sctx = unparallel_ctx();
+                let sess_tracker = new_tracker(1, 16 << 10);
+                let stmt_tracker = new_tracker(2, -1);
+                stmt_tracker.attach_to(&sess_tracker).unwrap();
+                let stmt_disk = new_tracker(3, -1);
+                sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+                sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+                let mut ectx = exec_ctx(&sctx);
+                ectx.pool = Some(pool.clone());
+
+                let aggs = [
+                    desc(&sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false),
+                    desc(&sctx, ast::AggFuncCount, col(&tps[1], 1), false),
+                    desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false),
+                ];
+                let (mut e, _, _) =
+                    build_hash_agg(&sctx, make_input(), None, vec![col(&tps[0], 0)], &aggs);
+                assert!(e.is_unparallel_exec);
+                assert!(e.session_mem_tracker.is_none());
+
+                e.open(&ectx).await.unwrap();
+                let (mut got, err) = run_exec(&ectx, &mut e).await;
+                assert!(err.is_none(), "topology={topology:?}: {err:?}");
+                assert_eq!(got.len(), 500);
+                got.sort();
+                let mut want: Vec<String> =
+                    (0..500).map(|g| format!("{g},3,{}", 3 * g + 3)).collect();
+                want.sort();
+                assert_eq!(got, want, "topology={topology:?} concurrency=1 parity");
+                assert!(
+                    stmt_disk.max_consumed() > 0,
+                    "topology={topology:?}: expected disk spill"
+                );
+                e.close().await.unwrap();
+                assert_eq!(stmt_disk.bytes_consumed(), 0);
+                assert_eq!(sess_tracker.bytes_consumed(), 0);
+            }
+
+            // (b) Unparallel forced by DISTINCT even with parallel concurrency 4/4.
+            {
+                let mut sctx = parallel_ctx(4, 4);
+                let sess_tracker = new_tracker(1, 16 << 10);
+                let stmt_tracker = new_tracker(2, -1);
+                stmt_tracker.attach_to(&sess_tracker).unwrap();
+                let stmt_disk = new_tracker(3, -1);
+                sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+                sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+                let mut ectx = exec_ctx(&sctx);
+                ectx.pool = Some(pool.clone());
+
+                let aggs = [
+                    desc(&sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false),
+                    desc(&sctx, ast::AggFuncCount, col(&tps[1], 1), true),
+                ];
+                let (mut e, _, _) =
+                    build_hash_agg(&sctx, make_input(), None, vec![col(&tps[0], 0)], &aggs);
+                assert!(e.is_unparallel_exec, "DISTINCT must run unparallel");
+                e.open(&ectx).await.unwrap();
+                let (mut got, err) = run_exec(&ectx, &mut e).await;
+                assert!(err.is_none(), "topology={topology:?} DISTINCT: {err:?}");
+                assert_eq!(got.len(), 500);
+                got.sort();
+                let mut want: Vec<String> = (0..500).map(|g| format!("{g},3")).collect();
+                want.sort();
+                assert_eq!(got, want, "topology={topology:?} DISTINCT parity");
+                assert!(
+                    stmt_disk.max_consumed() > 0,
+                    "topology={topology:?} DISTINCT: expected disk spill"
+                );
+                e.close().await.unwrap();
+                assert_eq!(stmt_disk.bytes_consumed(), 0);
+                assert_eq!(sess_tracker.bytes_consumed(), 0);
+            }
+
+            // (c) Early Drop mid-spill without Close marks spill_action finished and releases disk.
+            {
+                let mut sctx = unparallel_ctx();
+                let sess_tracker = new_tracker(1, 16 << 10);
+                let stmt_tracker = new_tracker(2, -1);
+                stmt_tracker.attach_to(&sess_tracker).unwrap();
+                let stmt_disk = new_tracker(3, -1);
+                sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+                sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+                let mut ectx = exec_ctx(&sctx);
+                ectx.pool = Some(pool.clone());
+
+                let aggs = [desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false)];
+                let (mut e, _, _) =
+                    build_hash_agg(&sctx, make_input(), None, vec![col(&tps[0], 0)], &aggs);
+                e.open(&ectx).await.unwrap();
+                let action = Arc::clone(e.spill_action.as_ref().expect("spill_action registered"));
+                let mut req = exec::new_first_chunk(&e);
+                e.next(&ectx, &mut req).await.unwrap();
+                assert!(stmt_disk.max_consumed() > 0, "first Next must have spilled");
+                assert!(!action.is_finished());
+                // Drop without calling close().
+                drop(e);
+                assert!(action.is_finished(), "Drop must mark spill_action finished");
+                assert_eq!(
+                    stmt_disk.bytes_consumed(),
+                    0,
+                    "Drop must release all spilled disk bytes"
+                );
+            }
+
+            // (d) Parallel HashAgg stays unwired from ctx.session_mem_tracker() until Part 7.
+            {
+                let mut sctx = parallel_ctx(2, 2);
+                let sess_tracker = new_tracker(1, 16 << 10);
+                let stmt_tracker = new_tracker(2, -1);
+                stmt_tracker.attach_to(&sess_tracker).unwrap();
+                sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+                let mut ectx = exec_ctx(&sctx);
+                ectx.pool = Some(pool.clone());
+
+                let aggs = [desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false)];
+                let (mut e, _, _) =
+                    build_hash_agg(&sctx, make_input(), None, vec![col(&tps[0], 0)], &aggs);
+                assert!(!e.is_unparallel_exec);
+                e.open(&ectx).await.unwrap();
+                assert!(
+                    e.parallel_agg_spill_action.is_none(),
+                    "parallel HashAgg must stay unwired from ctx.session_mem_tracker until Part 7"
+                );
+                e.close().await.unwrap();
+            }
+        });
     }
 }

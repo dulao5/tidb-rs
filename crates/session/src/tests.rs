@@ -5853,6 +5853,10 @@ fn full_path_detach_on_close_early_error_and_session_close() {
     assert!(s.vars().mem_root.get_children_for_test().is_empty());
 }
 
+/// Serializes tests that observe or mutate process-wide OOM / temporary-storage globals
+/// (`OOMAction`, `EnableTmpStorageOnOOM`, `temp_storage_path`, `GLOBAL_DISK_USAGE_TRACKER`).
+static GLOBAL_OOM_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 /// Should-Fix #5: `reset_context_of_stmt` installs `PanicOnExceed` (killing with `8175`) for
 /// `"CANCEL"` and lowercase `"cancel"`, and `LogOnExceed` (logging without killing) for `"LOG"`
 /// and lowercase `"log"`.
@@ -5860,8 +5864,7 @@ fn full_path_detach_on_close_early_error_and_session_close() {
 fn reset_context_of_stmt_oom_action_cancel_log_and_lowercase() {
     use std::sync::atomic::Ordering;
 
-    static OOM_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-    let _guard = OOM_TEST_LOCK.lock();
+    let _guard = GLOBAL_OOM_TEST_LOCK.lock();
 
     let prev_oom = tidb_sessionctx::variable::tidb_vars::OOMAction.load();
     let store = MockStore::new(10);

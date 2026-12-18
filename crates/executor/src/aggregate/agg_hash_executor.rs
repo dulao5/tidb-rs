@@ -3,8 +3,9 @@
 //! The hash aggregation executor (D12.3 part B; spec `specs/D12.3-agg-executors/spec.md`).
 //!
 //! Implements both single-threaded (`unparallelExec`) and parallel (`parallelExec`) execution
-//! paths plus the spill-trigger state machines; real disk writes stop at `blocked-by:D01.10`
-//! (`DataInDiskByChunks.Add` / `GetChunk` for unparallel, `HashAggExec.spill` for parallel).
+//! paths plus the spill-trigger state machines; single-threaded spill writes/reads through
+//! [`DataInDiskByChunks`] (`D01.10` Part 2 / `SP2`), while parallel spill stops at
+//! `blocked-by:D01.10` (`HashAggExec.spill`) until Part 7.
 //! The synchronous single-threaded algorithm state (group set, group keys, group table) is in
 //! [`HashAggUnparallelCore`] (N6 step 1, Rule 14 split).
 //!
@@ -60,7 +61,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::aggfuncs::AggFunc;
-use crate::exec::ExecCtx;
+use crate::exec::{ExecCtx, spawn_spill_blocking};
 use crate::internal::exec::executor::{self as exec, BaseExecutor, BaseExecutorV2, Executor};
 
 use super::agg_hash_base_worker::{new_base_hash_agg_worker, wait_finish};
@@ -192,7 +193,7 @@ pub struct HashAggExec {
     pub(crate) stats: Option<Arc<HashAggRuntimeStats>>,
     runtime_stats_coll: Option<Arc<RuntimeStatsColl>>,
 
-    data_in_disk: Option<DataInDiskByChunks>,
+    data_in_disk: Option<Arc<DataInDiskByChunks>>,
     num_of_spilled_chks: usize,
     offset_of_spilled_chks: usize,
     pub(crate) in_spill_mode: Arc<AtomicU32>,
@@ -212,13 +213,25 @@ pub struct HashAggExec {
     pub(crate) enable_parallel_hashagg_spill: bool,
     pub(crate) partial_concurrency: usize,
     pub(crate) final_concurrency: usize,
-    /// Optional session-level memory tracker (`SessionVars.MemTracker` in Go).
-    /// None until A1 wires the session tracker into `SessionVars` (spec §6 item 11, §8.2
-    /// decision 6); kept `pub(crate)` for tests in this crate only.
+    /// Optional session-level memory tracker override (`SessionVars.MemTracker` in Go).
+    /// Unparallel `HashAggExec` resolves `ctx.session_mem_tracker()` when this is `None`
+    /// (`D01.10` Part 2); parallel `HashAggExec` keeps this unwired until Part 7.
     pub(crate) session_mem_tracker: Option<Arc<Tracker>>,
 
     eval_state: EvalState,
     rpn: RpnState,
+}
+
+impl Drop for HashAggExec {
+    // glue: N3 3.5 mark registered spill actions finished if dropped without Close
+    fn drop(&mut self) {
+        if let Some(action) = self.spill_action.take() {
+            action.set_finished();
+        }
+        if let Some(action) = self.parallel_agg_spill_action.take() {
+            action.set_finished();
+        }
+    }
 }
 
 /// Constructs a `HashAggExec` from its base executor and session values captured at build
@@ -562,8 +575,16 @@ impl HashAggExec {
         self.mem_tracker.checkpoint()
     }
 
-    // go: HashAggExec.initForUnparallelExec L2 (A1: TrackedAlloc containers; session tracker optional per spec §8.2 decision 6; no failpoint)
+    // go: HashAggExec.initForUnparallelExec L2 (A1: TrackedAlloc containers; resolves session tracker via ctx.session_mem_tracker(); no failpoint)
     fn init_for_unparallel_exec(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        // Reopen without prior Close: finish any previous spill action and close old spill file.
+        if let Some(old_action) = self.spill_action.take() {
+            old_action.set_finished();
+        }
+        if let Some(old_disk) = self.data_in_disk.take() {
+            old_disk.close();
+        }
+
         let alloc = self.col_alloc();
         self.unparallel_core.reset(alloc, &self.kernel);
         self.checkpoint_mem()?;
@@ -583,7 +604,10 @@ impl HashAggExec {
             let child = self.base.base.meta.children(0);
             let child_ret_types = exec::ret_types(child.as_ref());
             (
-                new_data_in_disk_by_chunks(child_ret_types, self.file_name_prefix_for_test.clone()),
+                Arc::new(new_data_in_disk_by_chunks(
+                    child_ret_types,
+                    self.file_name_prefix_for_test.clone(),
+                )),
                 exec::try_new_cache_chunk(child.as_ref()),
             )
         };
@@ -605,13 +629,14 @@ impl HashAggExec {
                 disk_tracker.attach_to(stmt_disk)?;
             }
             data_in_disk.get_disk_tracker().attach_to(&disk_tracker)?;
-            if let Some(session_tracker) = self.session_mem_tracker.clone() {
+            let session_tracker = self
+                .session_mem_tracker
+                .clone()
+                .or_else(|| ctx.session_mem_tracker());
+            if let Some(session_tracker) = session_tracker {
                 let action = self.action_spill();
                 session_tracker.fallback_old_and_set_new_action_for_soft_limit(Some(action));
             }
-            // Otherwise: the Rust session does not yet carry SessionVars.MemTracker (A1
-            // follow-up, spec §6 item 11 and §8.2 decision 6); no soft-limit action is
-            // registered until A1 wires it into the session.
         }
         self.data_in_disk = Some(data_in_disk);
         Ok(())
@@ -1284,19 +1309,36 @@ impl HashAggExec {
     }
 
     /// execute fetches Chunks from src and updates each aggregate function for each row in Chunk.
-    // go: HashAggExec.execute L2 (A1: TrackedAlloc checkpoint; defer flush of tmpChkForSpill on Ok; no failpoints)
+    // go: HashAggExec.execute L2 (A1: TrackedAlloc checkpoint; blocking disk spill offloaded via BlockingPool; defer flush of tmpChkForSpill on Ok; no failpoints)
     async fn execute(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         let mut res = self.execute_loop(ctx).await;
         if res.is_ok()
-            && let Some(tmp) = &mut self.tmp_chk_for_spill
-            && tmp.num_rows() > 0
+            && let Some(tmp) = self.tmp_chk_for_spill.take()
         {
-            let data_in_disk = self
-                .data_in_disk
-                .as_ref()
-                .expect("Open initialized dataInDisk");
-            res = data_in_disk.add(tmp);
-            tmp.reset();
+            if tmp.num_rows() > 0 {
+                let data_in_disk = Arc::clone(
+                    self.data_in_disk
+                        .as_ref()
+                        .expect("Open initialized dataInDisk"),
+                );
+                match spawn_spill_blocking(ctx, move || {
+                    let r = data_in_disk.add(&tmp);
+                    (r, tmp)
+                })
+                .await
+                {
+                    Ok((add_res, mut tmp_back)) => {
+                        tmp_back.reset();
+                        self.tmp_chk_for_spill = Some(tmp_back);
+                        res = add_res;
+                    }
+                    Err(err) => {
+                        res = Err(err);
+                    }
+                }
+            } else {
+                self.tmp_chk_for_spill = Some(tmp);
+            }
         }
         res
     }
@@ -1304,6 +1346,7 @@ impl HashAggExec {
     // glue: body of HashAggExec.execute so the deferred spill flush runs on every Ok return
     async fn execute_loop(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         loop {
+            ctx.checkpoint().await?;
             let m_size = self
                 .child_result
                 .as_ref()
@@ -1350,38 +1393,65 @@ impl HashAggExec {
                     .as_mut()
                     .expect(CHILD_RESULT)
                     .set_sel(Some(sel));
-                self.spill_unprocessed_data(is_full_chk)?;
+                self.spill_unprocessed_data(ctx, is_full_chk).await?;
             }
 
             self.checkpoint_mem()?;
         }
     }
 
-    // go: HashAggExec.spillUnprocessedData L1
-    fn spill_unprocessed_data(&mut self, is_full_chk: bool) -> Result<(), Error> {
-        let data_in_disk = self
-            .data_in_disk
-            .as_ref()
-            .expect("Open initialized dataInDisk");
-        let child_result = self.child_result.as_ref().expect(CHILD_RESULT);
+    // go: HashAggExec.spillUnprocessedData L2 (blocking DataInDiskByChunks.Add offloaded via BlockingPool)
+    async fn spill_unprocessed_data(
+        &mut self,
+        ctx: &ExecCtx,
+        is_full_chk: bool,
+    ) -> Result<(), Error> {
+        let data_in_disk = Arc::clone(
+            self.data_in_disk
+                .as_ref()
+                .expect("Open initialized dataInDisk"),
+        );
         if is_full_chk {
-            return data_in_disk.add(child_result);
+            let child_result = self.child_result.take().expect(CHILD_RESULT);
+            let (add_res, child_back) = spawn_spill_blocking(ctx, move || {
+                let r = data_in_disk.add(&child_result);
+                (r, child_result)
+            })
+            .await?;
+            self.child_result = Some(child_back);
+            return add_res;
         }
-        let tmp = self
-            .tmp_chk_for_spill
-            .as_mut()
-            .expect("Open initialized tmpChkForSpill");
-        for i in 0..child_result.num_rows() {
-            tmp.append_row(child_result.get_row(i));
-            if tmp.is_full() {
-                data_in_disk.add(tmp)?;
-                tmp.reset();
+        let num_rows = self.child_result.as_ref().expect(CHILD_RESULT).num_rows();
+        for i in 0..num_rows {
+            let is_full = {
+                let child_result = self.child_result.as_ref().expect(CHILD_RESULT);
+                let tmp = self
+                    .tmp_chk_for_spill
+                    .as_mut()
+                    .expect("Open initialized tmpChkForSpill");
+                tmp.append_row(child_result.get_row(i));
+                tmp.is_full()
+            };
+            if is_full {
+                let tmp = self
+                    .tmp_chk_for_spill
+                    .take()
+                    .expect("Open initialized tmpChkForSpill");
+                let disk = Arc::clone(&data_in_disk);
+                let (add_res, mut tmp_back) = spawn_spill_blocking(ctx, move || {
+                    let r = disk.add(&tmp);
+                    (r, tmp)
+                })
+                .await?;
+                tmp_back.reset();
+                self.tmp_chk_for_spill = Some(tmp_back);
+                add_res?;
             }
         }
         Ok(())
     }
 
-    // go: HashAggExec.getNextChunk L1
+    // go: HashAggExec.getNextChunk L2 (blocking DataInDiskByChunks.GetChunk offloaded via BlockingPool)
     async fn get_next_chunk(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         let child_result = self.child_result.as_mut().expect(CHILD_RESULT);
         child_result.reset();
@@ -1393,11 +1463,13 @@ impl HashAggExec {
             self.is_child_drained = true;
         }
         if self.offset_of_spilled_chks < self.num_of_spilled_chks {
-            let chk = self
-                .data_in_disk
-                .as_ref()
-                .expect("Open initialized dataInDisk")
-                .get_chunk(self.offset_of_spilled_chks)?;
+            let data_in_disk = Arc::clone(
+                self.data_in_disk
+                    .as_ref()
+                    .expect("Open initialized dataInDisk"),
+            );
+            let idx = self.offset_of_spilled_chks;
+            let chk = spawn_spill_blocking(ctx, move || data_in_disk.get_chunk(idx)).await??;
             self.child_result = Some(chk);
             self.offset_of_spilled_chks += 1;
         }

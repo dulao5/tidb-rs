@@ -2007,6 +2007,8 @@ fn issue_605_group_by_mem_quota_query_returns_8175() {
     use tidb_parser::model::CIStr;
     use tidb_parser::types::FieldType;
 
+    let _oom_guard = GLOBAL_OOM_TEST_LOCK.lock();
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -2107,6 +2109,366 @@ fn issue_605_group_by_mem_quota_query_returns_8175() {
     assert_eq!(rows.len(), 17);
     let total: i64 = rows.iter().map(|r| r[0].parse::<i64>().unwrap()).sum();
     assert_eq!(total, (1..=100i64).map(|i| i * 10).sum::<i64>());
+}
+
+/// D01.10 SP2 end-to-end SQL test for unparallel `HashAggExec` spill (`concurrency=1` and
+/// `DISTINCT`):
+/// 1. Normal low-quota spill returns exact baseline results, `EXPLAIN ANALYZE` reports non-zero
+///    `disk` on `HashAgg`, and leaves 0 leaked temp files with `disk_root == 0`.
+/// 2. `EnableTmpStorageOnOOM = OFF` (`CANCEL`) fails with Go `8175` (no `blocked-by`), 0 leaked
+///    files, and normal queries succeed after restoring quota.
+/// 3. `EnableTmpStorageOnOOM = OFF` + `OOMAction = LOG` completes with exact baseline results.
+/// 4. `aes128-ctr` encryption mode spills and restores exact baseline results with 0 leaked files.
+/// 5. Tight `GLOBAL_DISK_USAGE_TRACKER` limit fails with `"Out Of Quota For Local Temporary Space!"`
+///    and leaves 0 leaked temp files / 0 global disk usage.
+#[test]
+fn d0110_sp2_unparallel_hash_agg_spill_e2e() {
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use tidb_executor::select::GLOBAL_DISK_USAGE_TRACKER;
+    use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_parser::types::FieldType;
+    use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
+    use tidb_sessionctx::variable::tidb_vars::{EnableTmpStorageOnOOM, OOMAction};
+
+    let _oom_guard = GLOBAL_OOM_TEST_LOCK.lock();
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_dir: PathBuf =
+        std::env::temp_dir().join(format!("tidb_rs_sp2_e2e_{}_{}", std::process::id(), nanos));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    struct GlobalRestoreGuard {
+        prev_cfg: Arc<tidb_base::config::Config>,
+        prev_tmp_on_oom: bool,
+        prev_oom_action: String,
+        prev_disk_limit: i64,
+        temp_dir: PathBuf,
+    }
+    impl Drop for GlobalRestoreGuard {
+        fn drop(&mut self) {
+            tidb_memory::disk::cleanup();
+            tidb_base::config::store_global_config(Arc::clone(&self.prev_cfg));
+            EnableTmpStorageOnOOM.store(self.prev_tmp_on_oom, SeqCst);
+            OOMAction.store(self.prev_oom_action.clone());
+            GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(self.prev_disk_limit);
+            let _ = std::fs::remove_dir_all(&self.temp_dir);
+        }
+    }
+    let _restore = GlobalRestoreGuard {
+        prev_cfg: tidb_base::config::get_global_config_arc(),
+        prev_tmp_on_oom: EnableTmpStorageOnOOM.load(SeqCst),
+        prev_oom_action: OOMAction.load(),
+        prev_disk_limit: GLOBAL_DISK_USAGE_TRACKER.get_bytes_limit(),
+        temp_dir: temp_dir.clone(),
+    };
+
+    tidb_base::config::update_global_config(|cfg| {
+        cfg.temp_storage_path = temp_dir.to_string_lossy().into_owned();
+        cfg.security.spilled_file_encryption_method =
+            tidb_base::config::SpilledFileEncryptionMethodPlaintext.to_owned();
+    });
+    tidb_memory::disk::initialize_temp_dir().expect("init isolated temp storage dir");
+    EnableTmpStorageOnOOM.store(true, SeqCst);
+    OOMAction.store("CANCEL".to_owned());
+    GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(-1);
+
+    let count_spill_files = |dir: &std::path::Path| -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let name = e.file_name();
+                name != "_dir.lock" && name != "record"
+            })
+            .count()
+    };
+
+    let store = MockStore::new(10);
+    let table_id = 910;
+    let col = |id: i64, name: &str| {
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset: (id - 1) as isize,
+            field_type: FieldType::new(tidb_base::mysql::TypeLong),
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let t = TableInfo {
+        id: table_id,
+        dbid: TEST_DB_ID,
+        name: CIStr::new("t_spill"),
+        columns: Some(vec![col(1, "a"), col(2, "b")]),
+        state: StatePublic,
+        version: 5,
+        max_column_id: 2,
+        ..Default::default()
+    };
+    let mut db = DBInfo {
+        id: TEST_DB_ID,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db.deprecated.tables = Some(vec![Arc::new(t)]);
+    let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+    block_on(b.init_with_db_infos(vec![db], vec![], vec![], 1)).unwrap();
+    let is = Arc::new(block_on(b.build(1)));
+
+    // Populate 3000 rows across 1500 groups (2 rows per group with distinct b values) so
+    // HashAgg's in-memory state (~300+ KiB) comfortably exceeds a 128 KiB query quota while
+    // TableReader's scan buffer stays well below 20% of the quota.
+    let mut enc = tidb_tablecodec::rowcodec::Encoder::default();
+    enc.enable = true;
+    for row_id in 1..=3000i64 {
+        let a = row_id % 1500;
+        let b_val = row_id * 3;
+        let val = tidb_tablecodec::encode_row(
+            None,
+            &[new_int_datum(a), new_int_datum(b_val)],
+            &[1, 2],
+            None,
+            Some(&mut enc),
+        )
+        .unwrap();
+        let key = tidb_tablecodec::encode_row_key_with_handle(
+            table_id,
+            &tidb_kv::Handle::Int(tidb_kv::key::IntHandle(row_id)),
+        );
+        store.rows.lock().insert(key.0, val);
+    }
+
+    tidb_sessionctx::variable::tidb_vars::EnableMDL.store(true, SeqCst);
+
+    let sum_sql = "SELECT a, SUM(b), COUNT(*) FROM t_spill GROUP BY a";
+    let distinct_sql = "SELECT a, COUNT(DISTINCT b) FROM t_spill GROUP BY a";
+    let explain_sql = "EXPLAIN ANALYZE SELECT a, SUM(b), COUNT(*) FROM t_spill GROUP BY a";
+
+    async fn run_text_async(s: &mut Session, sql: &str) -> Result<Ran, Error> {
+        let mut rs = s
+            .execute_stmt(parse(sql), sql)
+            .await?
+            .expect("a result set");
+        let fields = rs.fields(s)?;
+        let cols = fields.iter().map(col_of).collect();
+        let mut out = Vec::new();
+        let mut chk = rs.new_chunk()?;
+        loop {
+            if let Err(err) = rs.next(s, &mut chk).await {
+                let _ = rs.close(s).await;
+                return Err(err);
+            }
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for i in 0..chk.num_rows() {
+                let row = chk.get_row(i);
+                let mut r = Vec::new();
+                for (j, f) in fields.iter().enumerate() {
+                    let d = row.get_datum(j, &f.column_type);
+                    r.push(datum_text(&d));
+                }
+                out.push(r);
+            }
+        }
+        rs.close(s).await?;
+        assert!(s.is_idle(), "{sql}: {}", s.state_snapshot());
+        Ok((cols, out))
+    }
+
+    async fn exec_error_async(
+        s: &mut Session,
+        started: Result<Option<crate::ExecStmtResult>, Error>,
+    ) -> Error {
+        let mut rs = match started {
+            Err(e) => return e,
+            Ok(rs) => rs.expect("a result set"),
+        };
+        let mut chk = rs.new_chunk().unwrap();
+        let err = loop {
+            match rs.next(s, &mut chk).await {
+                Err(e) => break e,
+                Ok(()) if chk.num_rows() == 0 => panic!("the statement returned no error"),
+                Ok(()) => {}
+            }
+        };
+        rs.close(s).await.unwrap();
+        assert!(s.is_idle(), "{}", s.state_snapshot());
+        err
+    }
+
+    for topology in [Topology::Steal, Topology::NoSteal] {
+        let rt = Runtime::new(RuntimeConfig {
+            topology,
+            worker_threads: 2,
+            slice: tidb_runtime::slice::SliceConfig {
+                stall_threshold: std::time::Duration::from_secs(60),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let pool = rt.pool().clone();
+
+        let store = Arc::clone(&store);
+        let is = Arc::clone(&is);
+        let temp_dir = temp_dir.clone();
+        rt.block_on(async move {
+            let mut s = session(&store);
+            s.set_exec_pool(Some(pool));
+            s.set_domain_info_schema(is);
+            s.vars_mut().current_db = "test".to_owned();
+            s.vars_mut().init_chunk_size = 32;
+            s.vars_mut().max_chunk_size = 64;
+
+            // Unrestricted baseline.
+            s.vars_mut()
+                .set_system_var("tidb_mem_quota_query", "1073741824")
+                .unwrap();
+            s.vars_mut()
+                .set_system_var("tidb_executor_concurrency", "1")
+                .unwrap();
+            s.vars_mut()
+                .set_system_var("tidb_hashagg_partial_concurrency", "1")
+                .unwrap();
+            s.vars_mut()
+                .set_system_var("tidb_hashagg_final_concurrency", "1")
+                .unwrap();
+            let (_, mut base_sum) = run_text_async(&mut s, sum_sql).await.expect("baseline sum");
+            base_sum.sort();
+            assert_eq!(base_sum.len(), 1500);
+            let (_, mut base_distinct) = run_text_async(&mut s, distinct_sql)
+                .await
+                .expect("baseline distinct");
+            base_distinct.sort();
+            assert_eq!(base_distinct.len(), 1500);
+
+            // 1. Low quota normal spill (concurrency=1 + DISTINCT) + EXPLAIN ANALYZE disk > 0.
+            //    Baseline Projection(1) + TableReader uses ~100 KiB while full in-memory HashAgg
+            //    uses ~230 KiB (~330 KiB total), so 256 KiB (soft limit ~205 KiB, ~51 KiB
+            //    headroom above soft limit) triggers multi-round spill cleanly and triggers 8175
+            //    when spill is disabled.
+            s.vars_mut()
+                .set_system_var("tidb_mem_quota_query", "262144")
+                .unwrap();
+            let (_, mut spilled_sum) = run_text_async(&mut s, sum_sql)
+                .await
+                .expect("unparallel spill sum must succeed");
+            spilled_sum.sort();
+            assert_eq!(spilled_sum, base_sum, "topology={topology:?} sum parity");
+            assert_eq!(count_spill_files(&temp_dir), 0);
+            assert_eq!(s.vars().disk_root.bytes_consumed(), 0);
+            assert_eq!(GLOBAL_DISK_USAGE_TRACKER.bytes_consumed(), 0);
+
+            // DISTINCT runs unparallel even with parallel concurrency > 1.
+            s.vars_mut()
+                .set_system_var("tidb_hashagg_partial_concurrency", "4")
+                .unwrap();
+            s.vars_mut()
+                .set_system_var("tidb_hashagg_final_concurrency", "4")
+                .unwrap();
+            let (_, mut spilled_distinct) = run_text_async(&mut s, distinct_sql)
+                .await
+                .expect("DISTINCT spill must succeed");
+            spilled_distinct.sort();
+            assert_eq!(
+                spilled_distinct, base_distinct,
+                "topology={topology:?} distinct parity"
+            );
+            assert_eq!(count_spill_files(&temp_dir), 0);
+
+            // EXPLAIN ANALYZE reports non-zero disk on HashAgg.
+            s.vars_mut()
+                .set_system_var("tidb_hashagg_partial_concurrency", "1")
+                .unwrap();
+            s.vars_mut()
+                .set_system_var("tidb_hashagg_final_concurrency", "1")
+                .unwrap();
+            let (cols, explain_rows) = run_text_async(&mut s, explain_sql)
+                .await
+                .expect("explain analyze");
+            let disk_col = cols
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case("disk"))
+                .expect("EXPLAIN ANALYZE must have disk column");
+            let hash_agg_row = explain_rows
+                .iter()
+                .find(|r| r[0].contains("HashAgg"))
+                .expect("plan must contain HashAgg");
+            let disk_str = &hash_agg_row[disk_col];
+            assert!(
+                disk_str != "N/A" && disk_str != "0 Bytes",
+                "topology={topology:?}: expected non-zero HashAgg disk in EXPLAIN ANALYZE, got {disk_str:?} (row={hash_agg_row:?})"
+            );
+            assert_eq!(count_spill_files(&temp_dir), 0);
+
+            // Run global-switch scenarios (2-5) once under Steal to keep test runtime fast.
+            if topology == Topology::Steal {
+                // 2. EnableTmpStorageOnOOM = OFF (CANCEL) -> 8175.
+                EnableTmpStorageOnOOM.store(false, SeqCst);
+                OOMAction.store("CANCEL".to_owned());
+                let started = s.execute_stmt(parse(sum_sql), sum_sql).await;
+                let err = exec_error_async(&mut s, started).await;
+                assert_eq!(
+                    err.code(),
+                    8175,
+                    "expected 8175 when tmp storage disabled: {err}"
+                );
+                assert!(tidb_base::blocked::blocked_by(&err).is_none());
+                assert_eq!(count_spill_files(&temp_dir), 0);
+
+                // 3. EnableTmpStorageOnOOM = OFF + OOMAction = LOG -> succeeds with exact rows.
+                OOMAction.store("LOG".to_owned());
+                let (_, mut log_rows) = run_text_async(&mut s, sum_sql)
+                    .await
+                    .expect("LOG mode must succeed without 8175");
+                log_rows.sort();
+                assert_eq!(log_rows, base_sum);
+                assert_eq!(count_spill_files(&temp_dir), 0);
+
+                // 4. aes128-ctr encryption spill -> exact parity, 0 leaked files.
+                OOMAction.store("CANCEL".to_owned());
+                EnableTmpStorageOnOOM.store(true, SeqCst);
+                tidb_base::config::update_global_config(|cfg| {
+                    cfg.security.spilled_file_encryption_method =
+                        tidb_base::config::SpilledFileEncryptionMethodAES128CTR.to_owned();
+                });
+                let (_, mut enc_rows) = run_text_async(&mut s, sum_sql)
+                    .await
+                    .expect("aes128-ctr spill must succeed");
+                enc_rows.sort();
+                assert_eq!(enc_rows, base_sum);
+                assert_eq!(count_spill_files(&temp_dir), 0);
+                assert_eq!(GLOBAL_DISK_USAGE_TRACKER.bytes_consumed(), 0);
+
+                // 5. Tight GLOBAL_DISK_USAGE_TRACKER quota -> Out Of Quota error + 0 leaked files.
+                GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(256);
+                let started = s.execute_stmt(parse(sum_sql), sum_sql).await;
+                let err = exec_error_async(&mut s, started).await;
+                assert!(
+                    err.to_string()
+                        .contains("Out Of Quota For Local Temporary Space!"),
+                    "expected global disk quota error, got: {err}"
+                );
+                assert_eq!(count_spill_files(&temp_dir), 0);
+                assert_eq!(GLOBAL_DISK_USAGE_TRACKER.bytes_consumed(), 0);
+
+                // Restore defaults for second topology iteration.
+                GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(-1);
+                tidb_base::config::update_global_config(|cfg| {
+                    cfg.security.spilled_file_encryption_method =
+                        tidb_base::config::SpilledFileEncryptionMethodPlaintext.to_owned();
+                });
+            }
+        });
+    }
 }
 
 /// VS2-04a: verify `Expr::Aggregate` with `DISTINCT` inside the aggregate (`COUNT(DISTINCT k)`,
