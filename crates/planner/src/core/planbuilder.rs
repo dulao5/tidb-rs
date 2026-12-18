@@ -1348,8 +1348,11 @@ pub fn get_possible_access_paths(
 ) -> Result<Vec<AccessPath>, Error> {
     let mut public_paths: Vec<AccessPath> =
         Vec::with_capacity(tbl_info.indices.iter().flatten().count() + 2);
-    // tbl.Type().IsClusterTable(): cluster tables are memory tables (see the doc).
-    let tp = kv::TiKV;
+    let tp = if tidb_infoschema::cluster::is_cluster_table_by_name(&db_name.o, &tbl_info.name.o) {
+        kv::TiDB
+    } else {
+        kv::TiKV
+    };
     let mut table_path = AccessPath {
         store_type: tp,
         ..AccessPath::default()

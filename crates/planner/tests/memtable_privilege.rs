@@ -223,13 +223,29 @@ fn cluster_memtables_check_privileges_before_the_stub() {
             .unwrap_or_else(|e| panic!("{sql} must plan without plan-time 1227: {e}"));
     }
 
-    // `CLUSTER_DEADLOCKS` is a `ClusterTable` (coprocessor RPC in Go wraps 1227 into 1105),
-    // so it must stop at the `D10.11` boundary stub rather than returning 1227 directly.
-    let e = build_err(
+    // `CLUSTER_DEADLOCKS` is a `ClusterTable` (`DataSource` -> `TableReader(cop[tidb])` +
+    // `MemTableScan`, D12.13 CSD8a): plan-time builds succeed without plan-time `1227` or
+    // `D10.11`, and execution checks privileges on the remote TiDB node (or stops at the
+    // pre-open CSD8a guard until CSD8c).
+    try_build(
         &tables,
         "SELECT * FROM information_schema.cluster_deadlocks",
         "ccnobody",
         PrivilegeType(0),
-    );
-    assert_eq!(tidb_base::blocked::blocked_by(&e), Some("D10.11"), "{e}");
+    )
+    .expect("CLUSTER_DEADLOCKS must plan as ClusterTable without plan-time 1227");
+    try_build(
+        &tables,
+        "SELECT * FROM information_schema.cluster_slow_query ORDER BY time LIMIT 1",
+        "ccnobody",
+        PrivilegeType(0),
+    )
+    .expect("CLUSTER_SLOW_QUERY must plan as ClusterTable");
+    try_build(
+        &tables,
+        "SELECT * FROM information_schema.tiflash_replica",
+        "ccnobody",
+        PrivilegeType(0),
+    )
+    .expect("TIFLASH_REPLICA must plan as ClusterTable");
 }

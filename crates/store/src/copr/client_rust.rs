@@ -16,9 +16,10 @@ use tidb_execdetails::clientgo::AtomicExecDetails;
 use tidb_kv::KeyRange;
 use tidb_kv::option::ReplicaReadType;
 use tidb_runtime::KillCancel;
+use tikv_client::proto::tikvpb::tikv_client::TikvClient;
 use tikv_client::proto::{coprocessor, kvrpcpb};
 use tikv_client::{
-    Backoff, CopSender, Timestamp, TimestampExt, TransactionClient, TransactionOptions,
+    Backoff, CopSender, DiagClient, Timestamp, TimestampExt, TransactionClient, TransactionOptions,
 };
 
 use crate::driver::safepoint::SafePointCache;
@@ -273,9 +274,13 @@ impl TiKVRegionCache for ClientRustStore {
     }
 }
 
-/// One iterator's client helper: a client-rust [`CopSender`] at the iterator's timestamp,
-/// whose lock hints are the iterator's resolved / committed sets.
-pub struct ClientRustHelper(CopSender);
+/// One iterator's client helper: a client-rust [`CopSender`] at the iterator's timestamp
+/// (whose lock hints are the iterator's resolved / committed sets), plus a [`DiagClient`] for
+/// direct `kv.TiDB` coprocessor RPCs (`EndpointType::TiDB`).
+pub struct ClientRustHelper {
+    sender: CopSender,
+    diag: DiagClient,
+}
 
 impl ClientHelper for ClientRustHelper {
     type Backoffer = ClientRustBackoffer;
@@ -294,7 +299,7 @@ impl ClientHelper for ClientRustHelper {
         let kill_cancel = bo.kill_cancel.clone();
         let exec_details = bo.exec_details.clone();
         let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
-        let fut = std::pin::pin!(self.0.send_with_stale_read(
+        let fut = std::pin::pin!(self.sender.send_with_stale_read(
             &mut bo.bo,
             &ver,
             req,
@@ -308,6 +313,71 @@ impl ClientHelper for ClientRustHelper {
         Ok((r.resp, ctx, addr))
     }
 
+    // glue: ClientHelper.SendReqCtx (EndpointType::TiDB) over client-rust DiagClient::connect_grpc + TikvClient::coprocessor
+    async fn send_tidb_cop_req(
+        &self,
+        bo: &mut ClientRustBackoffer,
+        req: coprocessor::Request,
+        store_addr: &str,
+        timeout: Duration,
+    ) -> Result<(coprocessor::Response, Option<RPCContext>, String), Error> {
+        let kill_cancel = bo.kill_cancel.clone();
+        let exec_details = bo.exec_details.clone();
+        let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
+        let addr = store_addr.to_owned();
+        let diag = self.diag.clone();
+        let rpc_fut = std::pin::pin!(async move {
+            let fut = async {
+                let channel = diag.connect_grpc(&addr).await.map_err(to_tidb_err)?;
+                let mut client = TikvClient::new(channel)
+                    .max_decoding_message_size(usize::MAX)
+                    .max_encoding_message_size(usize::MAX);
+                let mut tonic_req = tonic::Request::new(req);
+                if !timeout.is_zero() {
+                    tonic_req.set_timeout(timeout);
+                }
+                match client.coprocessor(tonic_req).await {
+                    Ok(resp) => Ok(resp.into_inner()),
+                    Err(status) if status.code() == tonic::Code::DeadlineExceeded => {
+                        Err(crate::driver::error::ErrTiKVServerTimeout.fast_gen_by_args(
+                            tidb_base::go_args![format!("TiDB server timeout, address is {addr}")],
+                        ))
+                    }
+                    Err(status) => Err(Error::plain(status.to_string())),
+                }
+            };
+            if timeout.is_zero() {
+                fut.await
+            } else {
+                match tokio::time::timeout(timeout, fut).await {
+                    Ok(res) => res,
+                    Err(_) => Err(crate::driver::error::ErrTiKVServerTimeout.fast_gen_by_args(
+                        tidb_base::go_args![format!("TiDB server timeout, address is {addr}")],
+                    )),
+                }
+            }
+        });
+        let resp = match kill_cancel.as_ref() {
+            Some(kc) => {
+                tokio::select! {
+                    biased;
+                    _ = kc.cancelled() => {
+                        return Err(crate::driver::error::store_signal_to_error_for_cancel(Some(kc), kc.signal()));
+                    }
+                    res = scope.run(rpc_fut) => res?,
+                }
+            }
+            None => scope.run(rpc_fut).await?,
+        };
+        // Synthetic non-None RPCContext keeps handle_cop_response_keep on the TiDB path
+        // instead of falling through into region-miss backoff (coprocessor.rs:2320).
+        let ctx = RPCContext {
+            addr: store_addr.to_owned(),
+            ..Default::default()
+        };
+        Ok((resp, Some(ctx), store_addr.to_owned()))
+    }
+
     // glue: ClientHelper.ResolveLocksWithOpts + BackoffWithMaxSleepTxnLockFast over client-rust
     async fn resolve_lock_and_wait(
         &self,
@@ -317,7 +387,7 @@ impl ClientHelper for ClientRustHelper {
         let kill_cancel = bo.kill_cancel.clone();
         let exec_details = bo.exec_details.clone();
         let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
-        let fut = std::pin::pin!(self.0.resolve_lock(&mut bo.bo, lock_info));
+        let fut = std::pin::pin!(self.sender.resolve_lock(&mut bo.bo, lock_info));
         run_with_cancel(kill_cancel.as_ref(), &scope, fut).await
     }
 }
@@ -337,7 +407,10 @@ impl TiKVStore for ClientRustStore {
             )
             .cop_sender()
             .expect("keyspace disabled");
-        ClientRustHelper(sender)
+        ClientRustHelper {
+            sender,
+            diag: self.client.diag_client(),
+        }
     }
 
     // glue: backoff.NewBackofferWithVars over client-rust's time budget (D07.1)
