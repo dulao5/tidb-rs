@@ -27,7 +27,7 @@ use tidb_base::bitmap::{ConcurrentBitmap, new_concurrent_bitmap};
 use tidb_chunk::chunk::{self, Chunk};
 use tidb_chunk::iterator::{Iterator, new_iterator4_slice};
 use tidb_chunk::list::RowPtr;
-use tidb_chunk::row::Row;
+use tidb_chunk::row::{Row, RowHandle};
 use tidb_codec::codec;
 use tidb_execdetails::execdetails::{
     RuntimeStats, RuntimeStatsWithConcurrencyInfo, TpJoinRuntimeStats,
@@ -208,9 +208,8 @@ pub struct ProbeWorkerV1 {
     /// execution, to avoid the concurrency of joiner.chk and joiner.selected.
     pub joiner: Box<dyn Joiner>,
     /// We pre-alloc and reuse the Rows and RowPtrs for each probe goroutine, to avoid
-    /// allocation frequently. The rows are kept empty between calls (their lifetime is the
-    /// container's borrow), only the allocation is reused.
-    build_side_rows: Vec<Row<'static>>,
+    /// allocation frequently.
+    build_side_rows: Vec<RowHandle>,
     build_side_row_ptrs: Vec<RowPtr>,
     outer_match_status: Vec<OuterRowStatusFlag>,
     /// Reusable scratch buffers for NAAJ null-bucket and all-matched-rows filtering.
@@ -242,21 +241,10 @@ impl std::fmt::Debug for ProbeWorkerV1 {
     }
 }
 
-/// `chk.GetRow(i)` of a row container's chunk, or the empty row (Go reads the chunk again
-/// only when it is in memory).
+/// `chk.GetRow(i)` of a row container's chunk as an owned [`RowHandle`].
 // glue: hashRowContainer.GetRow with the container's error
-fn container_row(rc: &HashRowContainer, ptr: RowPtr) -> Result<Row<'_>, Error> {
+fn container_row(rc: &HashRowContainer, ptr: RowPtr) -> Result<RowHandle, Error> {
     rc.get_row(ptr)
-}
-
-/// Reuses the allocation of a row buffer across container borrows (it is empty). Keeping
-/// the allocation relies on the in-place collect optimization, not a guarantee: without it
-/// this stays correct and only allocates again.
-// glue: Go reuses the []chunk.Row slice; the rows borrow the container, so only the
-// allocation is kept (in-place collect keeps it: same element layout)
-#[allow(clippy::unnecessary_filter_map)] // filter_map changes the lifetime; filter cannot
-fn recycle_rows<'a, 'b>(v: Vec<Row<'a>>) -> Vec<Row<'b>> {
-    v.into_iter().filter_map(|_| None).collect()
 }
 
 impl ProbeWorkerV1 {
@@ -554,54 +542,56 @@ impl ProbeWorkerV1 {
 
         if probe_key_null_bits.is_none() {
             // step 1: match null bucket first (any valid rhs null rejects lhs row immediately).
-            let rows = rc.get_null_bucket_rows(
+            let mut rows = rc.get_null_bucket_rows(
                 h_ctx,
                 probe_side_row,
                 None,
-                recycle_rows(std::mem::take(build_side_rows)),
+                std::mem::take(build_side_rows),
                 need_check_build_col_pos,
                 need_check_probe_col_pos,
                 need_check_build_types,
                 need_check_probe_types,
             )?;
             if !rows.is_empty() {
-                let mut iter = new_iterator4_slice(rows);
+                let mut iter = new_iterator4_slice(rows.iter().map(RowHandle::row).collect());
                 iter.begin();
                 while iter.current() != iter.end() {
                     let (matched, _) =
                         joiner.try_to_match_inners(probe_side_row, &mut iter, chk)?;
                     if matched {
-                        *build_side_rows = recycle_rows(iter.take_rows());
+                        rows.clear();
+                        *build_side_rows = rows;
                         return Ok(());
                     }
                 }
-                *build_side_rows = recycle_rows(iter.take_rows());
-            } else {
-                *build_side_rows = recycle_rows(rows);
             }
+            rows.clear();
+            *build_side_rows = rows;
 
             // step 2: match same-key bucket.
-            let rows = rc.get_matched_rows(
+            let mut rows = rc.get_matched_rows(
                 probe_key,
                 probe_side_row,
                 h_ctx,
-                recycle_rows(std::mem::take(build_side_rows)),
+                std::mem::take(build_side_rows),
             )?;
             if rows.is_empty() {
-                *build_side_rows = recycle_rows(rows);
+                *build_side_rows = rows;
                 joiner.on_miss_match(false, probe_side_row, chk);
                 return Ok(());
             }
-            let mut iter = new_iterator4_slice(rows);
+            let mut iter = new_iterator4_slice(rows.iter().map(RowHandle::row).collect());
             iter.begin();
             while iter.current() != iter.end() {
                 let (matched, _) = joiner.try_to_match_inners(probe_side_row, &mut iter, chk)?;
                 if matched {
-                    *build_side_rows = recycle_rows(iter.take_rows());
+                    rows.clear();
+                    *build_side_rows = rows;
                     return Ok(());
                 }
             }
-            *build_side_rows = recycle_rows(iter.take_rows());
+            rows.clear();
+            *build_side_rows = rows;
 
             // step 3: no valid match in either null bucket or same-key bucket -> accept lhs row.
             joiner.on_miss_match(false, probe_side_row, chk);
@@ -610,57 +600,59 @@ impl ProbeWorkerV1 {
 
         // Left side has null: accept lhs row iff the right side has no valid matching rows at all.
         // step 1: match null bucket first.
-        let rows = rc.get_null_bucket_rows(
+        let mut rows = rc.get_null_bucket_rows(
             h_ctx,
             probe_side_row,
             probe_key_null_bits,
-            recycle_rows(std::mem::take(build_side_rows)),
+            std::mem::take(build_side_rows),
             need_check_build_col_pos,
             need_check_probe_col_pos,
             need_check_build_types,
             need_check_probe_types,
         )?;
         if !rows.is_empty() {
-            let mut iter = new_iterator4_slice(rows);
+            let mut iter = new_iterator4_slice(rows.iter().map(RowHandle::row).collect());
             iter.begin();
             while iter.current() != iter.end() {
                 let (matched, _) = joiner.try_to_match_inners(probe_side_row, &mut iter, chk)?;
                 if matched {
-                    *build_side_rows = recycle_rows(iter.take_rows());
+                    rows.clear();
+                    *build_side_rows = rows;
                     return Ok(());
                 }
             }
-            *build_side_rows = recycle_rows(iter.take_rows());
-        } else {
-            *build_side_rows = recycle_rows(rows);
         }
+        rows.clear();
+        *build_side_rows = rows;
 
         // step 2: match all hash table bucket rows (filtered by non-null probe positions).
-        let rows = rc.get_all_matched_rows(
+        let mut rows = rc.get_all_matched_rows(
             h_ctx,
             probe_side_row,
             probe_key_null_bits,
-            recycle_rows(std::mem::take(build_side_rows)),
+            std::mem::take(build_side_rows),
             need_check_build_col_pos,
             need_check_probe_col_pos,
             need_check_build_types,
             need_check_probe_types,
         )?;
         if rows.is_empty() {
-            *build_side_rows = recycle_rows(rows);
+            *build_side_rows = rows;
             joiner.on_miss_match(false, probe_side_row, chk);
             return Ok(());
         }
-        let mut iter = new_iterator4_slice(rows);
+        let mut iter = new_iterator4_slice(rows.iter().map(RowHandle::row).collect());
         iter.begin();
         while iter.current() != iter.end() {
             let (matched, _) = joiner.try_to_match_inners(probe_side_row, &mut iter, chk)?;
             if matched {
-                *build_side_rows = recycle_rows(iter.take_rows());
+                rows.clear();
+                *build_side_rows = rows;
                 return Ok(());
             }
         }
-        *build_side_rows = recycle_rows(iter.take_rows());
+        rows.clear();
+        *build_side_rows = rows;
 
         // step 3: no valid inner row passed other conditions -> empty set -> accept lhs row.
         joiner.on_miss_match(false, probe_side_row, chk);
@@ -693,14 +685,14 @@ impl ProbeWorkerV1 {
 
         if probe_key_null_bits.is_none() {
             // step 1: match same-key bucket FIRST so `<lhs, 0>` takes priority over `<lhs, NULL>`.
-            let rows = rc.get_matched_rows(
+            let mut rows = rc.get_matched_rows(
                 probe_key,
                 probe_side_row,
                 h_ctx,
-                recycle_rows(std::mem::take(build_side_rows)),
+                std::mem::take(build_side_rows),
             )?;
             if !rows.is_empty() {
-                let mut iter = new_iterator4_slice(rows);
+                let mut iter = new_iterator4_slice(rows.iter().map(RowHandle::row).collect());
                 iter.begin();
                 while iter.current() != iter.end() {
                     let (matched, _) = joiner.try_to_match_inners_na(
@@ -710,32 +702,32 @@ impl ProbeWorkerV1 {
                         NAAJType::LeftNotNullRightNotNull,
                     )?;
                     if matched {
-                        *build_side_rows = recycle_rows(iter.take_rows());
+                        rows.clear();
+                        *build_side_rows = rows;
                         return Ok(());
                     }
                 }
-                *build_side_rows = recycle_rows(iter.take_rows());
-            } else {
-                *build_side_rows = recycle_rows(rows);
             }
+            rows.clear();
+            *build_side_rows = rows;
 
             // step 2: match null bucket -> valid row emits `<lhs, NULL>`.
-            let rows = rc.get_null_bucket_rows(
+            let mut rows = rc.get_null_bucket_rows(
                 h_ctx,
                 probe_side_row,
                 None,
-                recycle_rows(std::mem::take(build_side_rows)),
+                std::mem::take(build_side_rows),
                 need_check_build_col_pos,
                 need_check_probe_col_pos,
                 need_check_build_types,
                 need_check_probe_types,
             )?;
             if rows.is_empty() {
-                *build_side_rows = recycle_rows(rows);
+                *build_side_rows = rows;
                 joiner.on_miss_match(false, probe_side_row, chk);
                 return Ok(());
             }
-            let mut iter = new_iterator4_slice(rows);
+            let mut iter = new_iterator4_slice(rows.iter().map(RowHandle::row).collect());
             iter.begin();
             while iter.current() != iter.end() {
                 let (matched, _) = joiner.try_to_match_inners_na(
@@ -745,11 +737,13 @@ impl ProbeWorkerV1 {
                     NAAJType::LeftNotNullRightHasNull,
                 )?;
                 if matched {
-                    *build_side_rows = recycle_rows(iter.take_rows());
+                    rows.clear();
+                    *build_side_rows = rows;
                     return Ok(());
                 }
             }
-            *build_side_rows = recycle_rows(iter.take_rows());
+            rows.clear();
+            *build_side_rows = rows;
 
             // step 3: no valid match in either bucket -> emit `<lhs, 1>`.
             joiner.on_miss_match(false, probe_side_row, chk);
@@ -758,18 +752,18 @@ impl ProbeWorkerV1 {
 
         // Left side has null: emit `<lhs, NULL>` if any valid inner row matches, else `<lhs, 1>`.
         // step 1: match null bucket first.
-        let rows = rc.get_null_bucket_rows(
+        let mut rows = rc.get_null_bucket_rows(
             h_ctx,
             probe_side_row,
             probe_key_null_bits,
-            recycle_rows(std::mem::take(build_side_rows)),
+            std::mem::take(build_side_rows),
             need_check_build_col_pos,
             need_check_probe_col_pos,
             need_check_build_types,
             need_check_probe_types,
         )?;
         if !rows.is_empty() {
-            let mut iter = new_iterator4_slice(rows);
+            let mut iter = new_iterator4_slice(rows.iter().map(RowHandle::row).collect());
             iter.begin();
             while iter.current() != iter.end() {
                 let (matched, _) = joiner.try_to_match_inners_na(
@@ -779,32 +773,32 @@ impl ProbeWorkerV1 {
                     NAAJType::LeftHasNullRightHasNull,
                 )?;
                 if matched {
-                    *build_side_rows = recycle_rows(iter.take_rows());
+                    rows.clear();
+                    *build_side_rows = rows;
                     return Ok(());
                 }
             }
-            *build_side_rows = recycle_rows(iter.take_rows());
-        } else {
-            *build_side_rows = recycle_rows(rows);
         }
+        rows.clear();
+        *build_side_rows = rows;
 
         // step 2: match all hash table bucket rows (filtered by non-null probe positions).
-        let rows = rc.get_all_matched_rows(
+        let mut rows = rc.get_all_matched_rows(
             h_ctx,
             probe_side_row,
             probe_key_null_bits,
-            recycle_rows(std::mem::take(build_side_rows)),
+            std::mem::take(build_side_rows),
             need_check_build_col_pos,
             need_check_probe_col_pos,
             need_check_build_types,
             need_check_probe_types,
         )?;
         if rows.is_empty() {
-            *build_side_rows = recycle_rows(rows);
+            *build_side_rows = rows;
             joiner.on_miss_match(false, probe_side_row, chk);
             return Ok(());
         }
-        let mut iter = new_iterator4_slice(rows);
+        let mut iter = new_iterator4_slice(rows.iter().map(RowHandle::row).collect());
         iter.begin();
         while iter.current() != iter.end() {
             let (matched, _) = joiner.try_to_match_inners_na(
@@ -814,11 +808,13 @@ impl ProbeWorkerV1 {
                 NAAJType::LeftHasNullRightNotNull,
             )?;
             if matched {
-                *build_side_rows = recycle_rows(iter.take_rows());
+                rows.clear();
+                *build_side_rows = rows;
                 return Ok(());
             }
         }
-        *build_side_rows = recycle_rows(iter.take_rows());
+        rows.clear();
+        *build_side_rows = rows;
 
         // step 3: no valid inner row passed other conditions -> empty set -> emit `<lhs, 1>`.
         joiner.on_miss_match(false, probe_side_row, chk);
@@ -849,7 +845,7 @@ impl ProbeWorkerV1 {
             .as_ref()
             .expect("join2Chunk took the row container");
 
-        let (mut ptrs, mut pos, mut has_match, mut has_null, rows) =
+        let (mut ptrs, mut pos, mut has_match, mut has_null, mut rows) =
             match std::mem::take(&mut cursor.phase) {
                 ProbePhase::InMatch {
                     ptrs,
@@ -857,7 +853,8 @@ impl ProbeWorkerV1 {
                     has_match,
                     has_null,
                 } => {
-                    let mut rows: Vec<Row<'_>> = recycle_rows(std::mem::take(build_side_rows));
+                    let mut rows = std::mem::take(build_side_rows);
+                    rows.clear();
                     // `GetOneMatchedRow` gives no pointer: the semi joiner without condition
                     // reaches the end of the rows, nothing is left.
                     for &p in ptrs.get(pos..).unwrap_or(&[]) {
@@ -866,7 +863,7 @@ impl ProbeWorkerV1 {
                     (ptrs, pos, has_match, has_null, rows)
                 }
                 _ => {
-                    let mut build_rows: Vec<Row<'_>> = Vec::new();
+                    let mut build_rows = Vec::new();
                     let mut ptrs = Vec::new();
                     if joiner.is_semi_join_without_condition() {
                         let row_ptr = rc.get_one_matched_row(probe_key, probe_side_row, h_ctx)?;
@@ -878,7 +875,7 @@ impl ProbeWorkerV1 {
                             probe_key,
                             probe_side_row,
                             h_ctx,
-                            recycle_rows(std::mem::take(build_side_rows)),
+                            std::mem::take(build_side_rows),
                             std::mem::take(build_side_row_ptrs),
                             true,
                         )?;
@@ -886,7 +883,7 @@ impl ProbeWorkerV1 {
                         ptrs = p;
                     }
                     if build_rows.is_empty() {
-                        *build_side_rows = recycle_rows(build_rows);
+                        *build_side_rows = build_rows;
                         *build_side_row_ptrs = ptrs;
                         joiner.on_miss_match(false, probe_side_row, chk);
                         return Ok(ProbeStep::Done);
@@ -895,7 +892,7 @@ impl ProbeWorkerV1 {
                 }
             };
 
-        let mut iter = new_iterator4_slice(rows);
+        let mut iter = new_iterator4_slice(rows.iter().map(RowHandle::row).collect());
         let start = pos;
         iter.begin();
         while iter.current() != iter.end() {
@@ -905,7 +902,9 @@ impl ProbeWorkerV1 {
 
             if chk.is_full() {
                 pos = start + iter.position();
-                *build_side_rows = recycle_rows(iter.take_rows());
+                drop(iter);
+                rows.clear();
+                *build_side_rows = rows;
                 cursor.phase = ProbePhase::InMatch {
                     ptrs: std::mem::take(&mut ptrs),
                     pos,
@@ -915,7 +914,9 @@ impl ProbeWorkerV1 {
                 return Ok(ProbeStep::Full);
             }
         }
-        *build_side_rows = recycle_rows(iter.take_rows());
+        drop(iter);
+        rows.clear();
+        *build_side_rows = rows;
         *build_side_row_ptrs = ptrs;
         if !has_match {
             joiner.on_miss_match(has_null, probe_side_row, chk);
@@ -1007,9 +1008,10 @@ impl ProbeWorkerV1 {
             .and_then(|s| s.get())
             .expect("the build side is published before the probe");
 
-        let (ptrs, pos, rows) = match std::mem::take(&mut cursor.phase) {
+        let (ptrs, pos, mut rows) = match std::mem::take(&mut cursor.phase) {
             ProbePhase::InMatch { ptrs, pos, .. } => {
-                let mut rows: Vec<Row<'_>> = recycle_rows(std::mem::take(build_side_rows));
+                let mut rows = std::mem::take(build_side_rows);
+                rows.clear();
                 for &p in &ptrs[pos..] {
                     rows.push(container_row(rc, p)?);
                 }
@@ -1020,12 +1022,12 @@ impl ProbeWorkerV1 {
                     probe_key,
                     probe_side_row,
                     h_ctx,
-                    recycle_rows(std::mem::take(build_side_rows)),
+                    std::mem::take(build_side_rows),
                     std::mem::take(build_side_row_ptrs),
                     true,
                 )?;
                 if rows.is_empty() {
-                    *build_side_rows = recycle_rows(rows);
+                    *build_side_rows = rows;
                     *build_side_row_ptrs = ptrs;
                     return Ok(ProbeStep::Done);
                 }
@@ -1033,7 +1035,7 @@ impl ProbeWorkerV1 {
             }
         };
 
-        let mut iter = new_iterator4_slice(rows);
+        let mut iter = new_iterator4_slice(rows.iter().map(RowHandle::row).collect());
         let mut row_idx = pos;
         iter.begin();
         while iter.current() != iter.end() {
@@ -1051,7 +1053,9 @@ impl ProbeWorkerV1 {
             }
             row_idx += outer_match_status.len();
             if chk.is_full() {
-                *build_side_rows = recycle_rows(iter.take_rows());
+                drop(iter);
+                rows.clear();
+                *build_side_rows = rows;
                 cursor.phase = ProbePhase::InMatch {
                     ptrs,
                     pos: row_idx,
@@ -1061,7 +1065,9 @@ impl ProbeWorkerV1 {
                 return Ok(ProbeStep::Full);
             }
         }
-        *build_side_rows = recycle_rows(iter.take_rows());
+        drop(iter);
+        rows.clear();
+        *build_side_rows = rows;
         *build_side_row_ptrs = ptrs;
         Ok(ProbeStep::Done)
     }

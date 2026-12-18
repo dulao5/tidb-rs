@@ -336,3 +336,54 @@ impl Executor for Rows {
 /// swap each other's sink while they run.
 #[cfg(test)]
 pub(crate) static PROCESS_LOGGER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Serializes tests that toggle the process-wide `EnableTmpStorageOnOOM` flag against tests that
+/// rely on it remaining `true`.
+#[cfg(test)]
+pub(crate) static TMP_STORAGE_OOM_LOCK: tokio::sync::RwLock<()> =
+    tokio::sync::RwLock::const_new(());
+
+/// RAII guard that holds the write lock on [`TMP_STORAGE_OOM_LOCK`] while `EnableTmpStorageOnOOM`
+/// is forced to `false`, restoring the previous value on drop.
+#[cfg(test)]
+pub(crate) struct TmpStorageOomOffGuard {
+    _guard: tokio::sync::RwLockWriteGuard<'static, ()>,
+    prev: bool,
+}
+
+#[cfg(test)]
+impl TmpStorageOomOffGuard {
+    pub(crate) async fn acquire() -> Self {
+        let guard = TMP_STORAGE_OOM_LOCK.write().await;
+        let prev = tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM
+            .swap(false, Ordering::SeqCst);
+        Self {
+            _guard: guard,
+            prev,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TmpStorageOomOffGuard {
+    fn drop(&mut self) {
+        tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM
+            .store(self.prev, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tmp_storage_oom_guard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tmp_storage_oom_off_guard_restores_flag() {
+        let guard = TmpStorageOomOffGuard::acquire().await;
+        assert!(
+            !tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.load(Ordering::SeqCst)
+        );
+        drop(guard);
+        let _r = TMP_STORAGE_OOM_LOCK.read().await;
+        assert!(tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.load(Ordering::SeqCst));
+    }
+}

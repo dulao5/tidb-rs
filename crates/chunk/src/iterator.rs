@@ -1,15 +1,18 @@
 //! go-file: pkg/util/chunk/iterator.go
 //!
-//! Row iterators (N5a 3.1: L1). The iterators borrow what they iterate (`Row<'a>`).
-//! `iterator4RowContainer` iterates a `RowContainer` (block D01.10) and waits for it. Go's
-//! cache-line padding of `Iterator4Slice` (`cpu.CacheLinePad`) is `#[repr(align(64))]`.
+//! Row iterators (N5a 3.1: L1). The iterators for `Slice`, `Chunk`, `List`, and `RowPtr` borrow
+//! what they iterate (`Row<'a>`). [`Iterator4RowContainer`] iterates a [`RowContainer`]
+//! (in-memory or spilled to disk) by caching the current [`RowHandle`] and lending `Row<'_>`
+//! (`M-ROW`). Go's cache-line padding of `Iterator4Slice` (`cpu.CacheLinePad`) is
+//! `#[repr(align(64))]`.
 
 use tidb_base::Error;
 
 use crate::chunk::Chunk;
 use crate::list::List;
 use crate::list::RowPtr;
-use crate::row::Row;
+use crate::row::{Row, RowHandle};
+use crate::row_container::RowContainer;
 
 /// Iterator is used to iterate a number of rows.
 ///
@@ -405,6 +408,132 @@ impl<'a> Iterator<'a> for Iterator4RowPtr<'a> {
     // go: iterator4RowPtr.Error L1
     fn error(&self) -> Option<&Error> {
         None
+    }
+}
+
+/// NewIterator4RowContainer creates a new iterator for RowContainer.
+// go: NewIterator4RowContainer L1
+pub fn new_iterator4_row_container(c: &RowContainer) -> Iterator4RowContainer<'_> {
+    Iterator4RowContainer {
+        c,
+        chk_idx: 0,
+        row_idx: -1,
+        cur_row: None,
+        err: None,
+    }
+}
+
+/// Iterator4RowContainer iterates rows in a [`RowContainer`] (in-memory or spilled to disk).
+///
+/// Because a spilled `RowContainer` materializes rows from disk on demand, this iterator caches
+/// the current [`RowHandle`] and lends `Row<'_>` tied to `&self` (mapping rule M-ROW).
+#[derive(Debug)]
+pub struct Iterator4RowContainer<'a> {
+    c: &'a RowContainer,
+    chk_idx: usize,
+    row_idx: isize,
+    cur_row: Option<RowHandle>,
+    err: Option<Error>,
+}
+
+impl Iterator4RowContainer<'_> {
+    /// Len returns the number of rows in the underlying RowContainer.
+    // go: iterator4RowContainer.Len L1
+    pub fn len(&self) -> usize {
+        self.c.num_row()
+    }
+
+    /// Whether the iterator has no rows.
+    // glue: Rust is_empty convention
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    // go: iterator4RowContainer.setNextPtr L2 (skips consecutive empty chunks defensively)
+    fn set_next_ptr(&mut self) {
+        self.row_idx += 1;
+        let num_chunks = self.c.num_chunks();
+        while self.chk_idx < num_chunks
+            && self.row_idx >= self.c.num_rows_of_chunk(self.chk_idx) as isize
+        {
+            self.row_idx = 0;
+            self.chk_idx += 1;
+        }
+    }
+
+    // glue: loads the row at (chk_idx, row_idx) into cur_row, recording error and reaching end on failure
+    fn load_current(&mut self) {
+        if self.row_idx < 0 || self.chk_idx >= self.c.num_chunks() {
+            self.cur_row = None;
+            return;
+        }
+        match self.c.get_row(RowPtr {
+            chk_idx: self.chk_idx as u32,
+            row_idx: self.row_idx as u32,
+        }) {
+            Ok(row) => self.cur_row = Some(row),
+            Err(err) => {
+                self.err = Some(err);
+                self.reach_end();
+            }
+        }
+    }
+
+    /// Begin resets the cursor of the iterator and returns the first Row.
+    // go: iterator4RowContainer.Begin L2 (lends Row<'_> from cached RowHandle [M-ROW])
+    pub fn begin(&mut self) -> Row<'_> {
+        self.err = None;
+        self.chk_idx = 0;
+        self.row_idx = -1;
+        self.cur_row = None;
+        self.next()
+    }
+
+    /// Next returns the next Row.
+    // go: iterator4RowContainer.Next L2 (lends Row<'_> from cached RowHandle [M-ROW])
+    #[allow(clippy::should_implement_trait)] // Go Iterator.Next lends Row<'_> (cannot implement std::iter::Iterator)
+    pub fn next(&mut self) -> Row<'_> {
+        if self.chk_idx >= self.c.num_chunks() {
+            self.reach_end();
+            return self.end();
+        }
+        self.set_next_ptr();
+        self.load_current();
+        self.current()
+    }
+
+    /// Current returns the current Row.
+    // go: iterator4RowContainer.Current L2 (lends Row<'_> from cached RowHandle loaded by Begin/Next [M-ROW])
+    pub fn current(&self) -> Row<'_> {
+        self.cur_row
+            .as_ref()
+            .map_or_else(|| self.end(), RowHandle::row)
+    }
+
+    /// Returns the owned [`RowHandle`] of the current row, if any.
+    // glue: owned RowHandle accessor
+    pub fn current_handle(&self) -> Option<&RowHandle> {
+        self.cur_row.as_ref()
+    }
+
+    /// End returns the invalid end Row.
+    // go: iterator4RowContainer.End L1
+    pub fn end(&self) -> Row<'static> {
+        Row::default()
+    }
+
+    /// ReachEnd reaches the end of iterator.
+    // go: iterator4RowContainer.ReachEnd L1
+    pub fn reach_end(&mut self) {
+        self.chk_idx = self.c.num_chunks();
+        self.row_idx = 0;
+        self.cur_row = None;
+    }
+
+    /// Error returns none-nil error if anything wrong happens during the iteration.
+    // go: iterator4RowContainer.Error L1
+    pub fn error(&self) -> Option<&Error> {
+        self.err.as_ref()
     }
 }
 
