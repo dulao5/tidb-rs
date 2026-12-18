@@ -101,6 +101,26 @@ pub const TableClientErrorsSummaryByHost: &str = "CLIENT_ERRORS_SUMMARY_BY_HOST"
 pub const TableTiDBServersInfo: &str = "TIDB_SERVERS_INFO";
 /// TableMetricTables is a table that contains all metrics table definition.
 pub const TableMetricTables: &str = "METRICS_TABLES";
+/// TableTiFlashTables is the string constant of tiflash tables table.
+pub const TableTiFlashTables: &str = "TIFLASH_TABLES";
+/// TableTiFlashSegments is the string constant of tiflash segments table.
+pub const TableTiFlashSegments: &str = "TIFLASH_SEGMENTS";
+/// TableTiFlashIndexes is the string constant of tiflash indexes table.
+pub const TableTiFlashIndexes: &str = "TIFLASH_INDEXES";
+/// TableDataLockWaits is current lock waiting status table.
+pub const TableDataLockWaits: &str = "DATA_LOCK_WAITS";
+/// DataLockWaitsColumnKey is the name of the KEY column of the DATA_LOCK_WAITS table.
+pub const DataLockWaitsColumnKey: &str = "KEY";
+/// DataLockWaitsColumnKeyInfo is the name of the KEY_INFO column of the DATA_LOCK_WAITS table.
+pub const DataLockWaitsColumnKeyInfo: &str = "KEY_INFO";
+/// DataLockWaitsColumnTrxID is the name of the TRX_ID column of the DATA_LOCK_WAITS table.
+pub const DataLockWaitsColumnTrxID: &str = "TRX_ID";
+/// DataLockWaitsColumnCurrentHoldingTrxID is the name of the CURRENT_HOLDING_TRX_ID column of the DATA_LOCK_WAITS table.
+pub const DataLockWaitsColumnCurrentHoldingTrxID: &str = "CURRENT_HOLDING_TRX_ID";
+/// DataLockWaitsColumnSQLDigest is the name of the SQL_DIGEST column of the DATA_LOCK_WAITS table.
+pub const DataLockWaitsColumnSQLDigest: &str = "SQL_DIGEST";
+/// DataLockWaitsColumnSQLDigestText is the name of the SQL_DIGEST_TEXT column of the DATA_LOCK_WAITS table.
+pub const DataLockWaitsColumnSQLDigestText: &str = "SQL_DIGEST_TEXT";
 /// TableRunawayWatches is the query list of runaway watch.
 pub const TableRunawayWatches: &str = "RUNAWAY_WATCHES";
 
@@ -201,6 +221,8 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
         crate::cluster::ClusterTableStatementsSummaryHistory,
         InformationSchemaDBID + 62,
     ),
+    (TableTiFlashTables, InformationSchemaDBID + 64),
+    (TableTiFlashSegments, InformationSchemaDBID + 65),
     (TableClientErrorsSummaryGlobal, InformationSchemaDBID + 67),
     (TableClientErrorsSummaryByUser, InformationSchemaDBID + 68),
     (TableClientErrorsSummaryByHost, InformationSchemaDBID + 69),
@@ -214,6 +236,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
         crate::cluster::ClusterTableDeadlocks,
         InformationSchemaDBID + 73,
     ),
+    (TableDataLockWaits, InformationSchemaDBID + 74),
     (TableStatementsSummaryEvicted, InformationSchemaDBID + 75),
     (
         crate::cluster::ClusterTableStatementsSummaryEvicted,
@@ -241,6 +264,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TableCheckConstraints, InformationSchemaDBID + 90),
     (TableTiDBCheckConstraints, InformationSchemaDBID + 91),
     (TableKeywords, InformationSchemaDBID + 92),
+    (TableTiFlashIndexes, InformationSchemaDBID + 95),
 ];
 
 /// The ID of the memory table `name` (Go `tableIDMap[name]`).
@@ -2047,6 +2071,209 @@ fn table_metric_tables_cols() -> Vec<columnInfo> {
 
 /// Go `tableNameToColumns` after the package's `init` functions: the defined tables in Go's
 /// source order (Go iterates the map in random order; any fixed order is one Go may give,
+/// `tableTableTiFlashTablesCols` (`pkg/infoschema/tables.go:1431-1490`, 54 columns).
+// glue: Go package-level var tableTableTiFlashTablesCols (pkg/infoschema/tables.go)
+fn table_tiflash_tables_cols() -> Vec<columnInfo> {
+    vec![
+        col("TIDB_DATABASE", mysql::TypeVarchar, 64),
+        col("TIDB_TABLE", mysql::TypeVarchar, 64),
+        col("TABLE_ID", mysql::TypeLonglong, 21),
+        col("IS_TOMBSTONE", mysql::TypeLonglong, 21),
+        col("COLUMN_COUNT", mysql::TypeLonglong, 21),
+        col("SEGMENT_COUNT", mysql::TypeLonglong, 21),
+        col("TOTAL_ROWS", mysql::TypeLonglong, 21),
+        col("TOTAL_SIZE", mysql::TypeLonglong, 21),
+        col("TOTAL_DELETE_RANGES", mysql::TypeLonglong, 21),
+        col("DELTA_RATE_ROWS", mysql::TypeDouble, 64),
+        col("DELTA_RATE_SEGMENTS", mysql::TypeDouble, 64),
+        col("DELTA_PLACED_RATE", mysql::TypeDouble, 64),
+        col("DELTA_CACHE_SIZE", mysql::TypeLonglong, 21),
+        col("DELTA_CACHE_ALLOC_SIZE", mysql::TypeLonglong, 21),
+        col("DELTA_CACHE_RATE", mysql::TypeDouble, 64),
+        col("DELTA_CACHE_WASTED_RATE", mysql::TypeDouble, 64),
+        col("DELTA_INDEX_SIZE", mysql::TypeLonglong, 21),
+        col("AVG_SEGMENT_ROWS", mysql::TypeDouble, 64),
+        col("AVG_SEGMENT_SIZE", mysql::TypeDouble, 64),
+        col("DELTA_COUNT", mysql::TypeLonglong, 21),
+        col("TOTAL_DELTA_ROWS", mysql::TypeLonglong, 21),
+        col("TOTAL_DELTA_SIZE", mysql::TypeLonglong, 21),
+        col("AVG_DELTA_ROWS", mysql::TypeDouble, 64),
+        col("AVG_DELTA_SIZE", mysql::TypeDouble, 64),
+        col("AVG_DELTA_DELETE_RANGES", mysql::TypeDouble, 64),
+        col("STABLE_COUNT", mysql::TypeLonglong, 21),
+        col("TOTAL_STABLE_ROWS", mysql::TypeLonglong, 21),
+        col("TOTAL_STABLE_SIZE", mysql::TypeLonglong, 21),
+        col("TOTAL_STABLE_SIZE_ON_DISK", mysql::TypeLonglong, 21),
+        col("AVG_STABLE_ROWS", mysql::TypeDouble, 64),
+        col("AVG_STABLE_SIZE", mysql::TypeDouble, 64),
+        col("TOTAL_PACK_COUNT_IN_DELTA", mysql::TypeLonglong, 21),
+        col("MAX_PACK_COUNT_IN_DELTA", mysql::TypeLonglong, 21),
+        col("AVG_PACK_COUNT_IN_DELTA", mysql::TypeDouble, 64),
+        col("AVG_PACK_ROWS_IN_DELTA", mysql::TypeDouble, 64),
+        col("AVG_PACK_SIZE_IN_DELTA", mysql::TypeDouble, 64),
+        col("TOTAL_PACK_COUNT_IN_STABLE", mysql::TypeLonglong, 21),
+        col("AVG_PACK_COUNT_IN_STABLE", mysql::TypeDouble, 64),
+        col("AVG_PACK_ROWS_IN_STABLE", mysql::TypeDouble, 64),
+        col("AVG_PACK_SIZE_IN_STABLE", mysql::TypeDouble, 64),
+        col("STORAGE_STABLE_NUM_SNAPSHOTS", mysql::TypeLonglong, 21),
+        col(
+            "STORAGE_STABLE_OLDEST_SNAPSHOT_LIFETIME",
+            mysql::TypeDouble,
+            64,
+        ),
+        col(
+            "STORAGE_STABLE_OLDEST_SNAPSHOT_THREAD_ID",
+            mysql::TypeLonglong,
+            21,
+        ),
+        col(
+            "STORAGE_STABLE_OLDEST_SNAPSHOT_TRACING_ID",
+            mysql::TypeVarchar,
+            128,
+        ),
+        col("STORAGE_DELTA_NUM_SNAPSHOTS", mysql::TypeLonglong, 21),
+        col(
+            "STORAGE_DELTA_OLDEST_SNAPSHOT_LIFETIME",
+            mysql::TypeDouble,
+            64,
+        ),
+        col(
+            "STORAGE_DELTA_OLDEST_SNAPSHOT_THREAD_ID",
+            mysql::TypeLonglong,
+            21,
+        ),
+        col(
+            "STORAGE_DELTA_OLDEST_SNAPSHOT_TRACING_ID",
+            mysql::TypeVarchar,
+            128,
+        ),
+        col("STORAGE_META_NUM_SNAPSHOTS", mysql::TypeLonglong, 21),
+        col(
+            "STORAGE_META_OLDEST_SNAPSHOT_LIFETIME",
+            mysql::TypeDouble,
+            64,
+        ),
+        col(
+            "STORAGE_META_OLDEST_SNAPSHOT_THREAD_ID",
+            mysql::TypeLonglong,
+            21,
+        ),
+        col(
+            "STORAGE_META_OLDEST_SNAPSHOT_TRACING_ID",
+            mysql::TypeVarchar,
+            128,
+        ),
+        col("BACKGROUND_TASKS_LENGTH", mysql::TypeLonglong, 21),
+        col("TIFLASH_INSTANCE", mysql::TypeVarchar, 64),
+    ]
+}
+
+/// `tableTableTiFlashSegmentsCols` (`pkg/infoschema/tables.go:1492-1529`, 32 columns).
+// glue: Go package-level var tableTableTiFlashSegmentsCols (pkg/infoschema/tables.go)
+fn table_tiflash_segments_cols() -> Vec<columnInfo> {
+    vec![
+        col("TIDB_DATABASE", mysql::TypeVarchar, 64),
+        col("TIDB_TABLE", mysql::TypeVarchar, 64),
+        col("TABLE_ID", mysql::TypeLonglong, 21),
+        col("IS_TOMBSTONE", mysql::TypeLonglong, 21),
+        col("SEGMENT_ID", mysql::TypeLonglong, 21),
+        col("RANGE", mysql::TypeVarchar, 64),
+        col("EPOCH", mysql::TypeLonglong, 21),
+        col("ROWS", mysql::TypeLonglong, 21),
+        col("SIZE", mysql::TypeLonglong, 21),
+        col("DELTA_RATE", mysql::TypeDouble, 64),
+        col("DELTA_MEMTABLE_ROWS", mysql::TypeLonglong, 21),
+        col("DELTA_MEMTABLE_SIZE", mysql::TypeLonglong, 21),
+        col("DELTA_MEMTABLE_COLUMN_FILES", mysql::TypeLonglong, 21),
+        col("DELTA_MEMTABLE_DELETE_RANGES", mysql::TypeLonglong, 21),
+        col("DELTA_PERSISTED_PAGE_ID", mysql::TypeLonglong, 21),
+        col("DELTA_PERSISTED_ROWS", mysql::TypeLonglong, 21),
+        col("DELTA_PERSISTED_SIZE", mysql::TypeLonglong, 21),
+        col("DELTA_PERSISTED_COLUMN_FILES", mysql::TypeLonglong, 21),
+        col("DELTA_PERSISTED_DELETE_RANGES", mysql::TypeLonglong, 21),
+        col("DELTA_CACHE_SIZE", mysql::TypeLonglong, 21),
+        col("DELTA_CACHE_ALLOC_SIZE", mysql::TypeLonglong, 21),
+        col("DELTA_INDEX_SIZE", mysql::TypeLonglong, 21),
+        col("STABLE_PAGE_ID", mysql::TypeLonglong, 21),
+        col("STABLE_ROWS", mysql::TypeLonglong, 21),
+        col("STABLE_SIZE", mysql::TypeLonglong, 21),
+        col("STABLE_DMFILES", mysql::TypeLonglong, 21),
+        col("STABLE_DMFILES_ID_0", mysql::TypeLonglong, 21),
+        col("STABLE_DMFILES_ROWS", mysql::TypeLonglong, 21),
+        col("STABLE_DMFILES_SIZE", mysql::TypeLonglong, 21),
+        col("STABLE_DMFILES_SIZE_ON_DISK", mysql::TypeLonglong, 21),
+        col("STABLE_DMFILES_PACKS", mysql::TypeLonglong, 21),
+        col("TIFLASH_INSTANCE", mysql::TypeVarchar, 64),
+    ]
+}
+
+/// `tableTiFlashIndexesCols` (`pkg/infoschema/tables.go:1531-1546`, 14 columns).
+// glue: Go package-level var tableTiFlashIndexesCols (pkg/infoschema/tables.go)
+fn table_tiflash_indexes_cols() -> Vec<columnInfo> {
+    vec![
+        col("TIDB_DATABASE", mysql::TypeVarchar, 64),
+        col("TIDB_TABLE", mysql::TypeVarchar, 64),
+        col("TABLE_ID", mysql::TypeLonglong, 21),
+        col("COLUMN_NAME", mysql::TypeVarchar, 64),
+        col("INDEX_NAME", mysql::TypeVarchar, 64),
+        col("COLUMN_ID", mysql::TypeLonglong, 64),
+        col("INDEX_ID", mysql::TypeLonglong, 21),
+        col("INDEX_KIND", mysql::TypeVarchar, 64),
+        col("ROWS_STABLE_INDEXED", mysql::TypeLonglong, 64),
+        col("ROWS_STABLE_NOT_INDEXED", mysql::TypeLonglong, 64),
+        col("ROWS_DELTA_INDEXED", mysql::TypeLonglong, 64),
+        col("ROWS_DELTA_NOT_INDEXED", mysql::TypeLonglong, 64),
+        col("ERROR_MESSAGE", mysql::TypeVarchar, 1024),
+        col("TIFLASH_INSTANCE", mysql::TypeVarchar, 64),
+    ]
+}
+
+/// `tableDataLockWaitsCols` (`pkg/infoschema/tables.go:1606-1613`, 6 columns).
+// glue: Go package-level var tableDataLockWaitsCols (pkg/infoschema/tables.go)
+fn table_data_lock_waits_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "The key that's being waiting on",
+            ..col(DataLockWaitsColumnKey, mysql::TypeBlob, UnspecifiedLength)
+        },
+        columnInfo {
+            comment: "Information of the key",
+            ..col(
+                DataLockWaitsColumnKeyInfo,
+                mysql::TypeBlob,
+                UnspecifiedLength,
+            )
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Current transaction that's waiting for the lock",
+            ..col(DataLockWaitsColumnTrxID, mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "The transaction that's holding the lock and blocks the current transaction",
+            ..col(
+                DataLockWaitsColumnCurrentHoldingTrxID,
+                mysql::TypeLonglong,
+                21,
+            )
+        },
+        columnInfo {
+            comment: "Digest of the SQL that's trying to acquire the lock",
+            ..col(DataLockWaitsColumnSQLDigest, mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            comment: "Digest of the SQL that's trying to acquire the lock",
+            ..col(
+                DataLockWaitsColumnSQLDigestText,
+                mysql::TypeBlob,
+                UnspecifiedLength,
+            )
+        },
+    ]
+}
+
 /// M-MAPORDER), then the cluster tables `cluster.go`'s `init` adds for them.
 pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>> =
     LazyLock::new(|| {
@@ -2107,6 +2334,10 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             ),
             (TableTiDBTrx, table_tidb_trx_cols()),
             (TableDeadlocks, table_deadlocks_cols()),
+            (TableDataLockWaits, table_data_lock_waits_cols()),
+            (TableTiFlashTables, table_tiflash_tables_cols()),
+            (TableTiFlashSegments, table_tiflash_segments_cols()),
+            (TableTiFlashIndexes, table_tiflash_indexes_cols()),
             (TablePlacementPolicies, table_placement_policies_cols()),
             (TableTrxSummary, table_trx_summary_cols()),
             (TableVariablesInfo, table_variables_info_cols()),
@@ -3070,5 +3301,33 @@ mod tests {
             create_info_schema_table(Allocators::default(), None, Arc::new(metric_meta)).unwrap();
         assert!(metric_tbl.type_().is_virtual_table());
         assert!(!is_unported_information_schema_table("metrics_tables"));
+    }
+
+    #[test]
+    fn csd5_lock_waits_and_tiflash_tables_meta_match_go() {
+        for (name, want_id, want_cols) in [
+            (TableDataLockWaits, InformationSchemaDBID + 74, 6usize),
+            (TableTiFlashTables, InformationSchemaDBID + 64, 54usize),
+            (TableTiFlashSegments, InformationSchemaDBID + 65, 32usize),
+            (TableTiFlashIndexes, InformationSchemaDBID + 95, 14usize),
+        ] {
+            let cols = &TABLE_NAME_TO_COLUMNS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap()
+                .1;
+            let mut meta = build_table_meta(name, cols);
+            meta.id = table_id(name).unwrap();
+            assert_eq!(meta.id, want_id, "table {name}");
+            assert_eq!(
+                meta.columns.as_ref().unwrap().len(),
+                want_cols,
+                "table {name}"
+            );
+            let tbl =
+                create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
+            assert!(tbl.type_().is_virtual_table());
+            assert!(!is_unported_information_schema_table(&name.to_lowercase()));
+        }
     }
 }

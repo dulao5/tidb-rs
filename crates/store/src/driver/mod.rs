@@ -757,6 +757,43 @@ impl TikvStore {
     pub fn get_oracle(&self) -> PdOracle {
         self.kv_store.get_oracle()
     }
+
+    /// GetLockWaits returns lock-wait entries from all resolved TiKV stores in the region cache
+    /// (`pkg/store/driver/tikv_driver.go:391-409`).
+    ///
+    /// Queries cached TiKV stores serially with a 30s per-store timeout, logging a warning and
+    /// continuing on per-store RPC errors (matching Go, with no SQL warning).
+    // go: tikvStore.GetLockWaits L2 (uses DiagStorage::get_cached_tikv_stores + get_lock_wait_info over client-rust)
+    pub async fn get_lock_waits(&self) -> Result<Vec<tidb_kv::diag::DiagLockWaitEntry>, Error> {
+        collect_lock_waits_from_diag(self).await
+    }
+}
+
+/// Shared implementation of `tikvStore.GetLockWaits` over any [`tidb_kv::diag::DiagStorage`],
+/// allowing unit tests to verify per-store error warning & continuation without a live cluster.
+// glue: testable helper for tikvStore.GetLockWaits
+pub(crate) async fn collect_lock_waits_from_diag(
+    diag: &dyn tidb_kv::diag::DiagStorage,
+) -> Result<Vec<tidb_kv::diag::DiagLockWaitEntry>, Error> {
+    let stores = diag.get_cached_tikv_stores().await?;
+    let mut result = Vec::new();
+    let timeout = std::time::Duration::from_secs(30);
+    for store in stores {
+        match diag.get_lock_wait_info(&store.address, timeout).await {
+            Ok(entries) => {
+                // log-skip: pkg/store/driver/tikv_driver.go:402 "lock wait info from store is nil" cannot occur because client-rust returns a typed GetLockWaitInfoResponse
+                result.extend(entries);
+            }
+            Err(err) => {
+                tidb_base::log_warn!(
+                    "query lock wait info failed",
+                    "error" => &err,
+                );
+                continue;
+            }
+        }
+    }
+    Ok(result)
 }
 
 impl Storage for TikvStore {
@@ -823,6 +860,11 @@ impl Storage for TikvStore {
     // glue: N0 dependency inversion exposing DiagStorage from TikvStore (D12.13 CSD1)
     fn diag_storage(&self) -> Option<&dyn tidb_kv::diag::DiagStorage> {
         Some(self)
+    }
+
+    // glue: dispatch (Go tikvStore.GetLockWaits, D12.13 CSD5)
+    fn get_lock_waits<'a>(&'a self) -> KvFuture<'a, Vec<tidb_kv::diag::DiagLockWaitEntry>> {
+        Box::pin(TikvStore::get_lock_waits(self))
     }
 
     // glue: downcasts Arc<dyn Storage> back to Arc<TikvStore>
@@ -1372,5 +1414,149 @@ max-batch-wait-time = 500000
             built_unary.batch.max_batch_wait_time,
             Duration::from_micros(500)
         );
+    }
+
+    #[tokio::test]
+    async fn csd5_get_lock_waits_queries_cached_stores_serially_and_skips_errors() {
+        use std::sync::Mutex;
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem, DiagStorage,
+            DiagStoreMeta,
+        };
+
+        struct MockLockWaitDiag {
+            stores: Vec<DiagStoreMeta>,
+            seen: Mutex<Vec<(String, Duration)>>,
+        }
+
+        impl DiagStorage for MockLockWaitDiag {
+            fn get_all_stores<'a>(&'a self, _: bool) -> KvFuture<'a, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores<'a>(&'a self) -> KvFuture<'a, Vec<DiagStoreMeta>> {
+                let s = self.stores.clone();
+                Box::pin(async move { Ok(s) })
+            }
+            fn get_store<'a>(&'a self, _: u64) -> KvFuture<'a, DiagStoreMeta> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_region_by_id<'a>(&'a self, _: u64) -> KvFuture<'a, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members<'a>(&'a self) -> KvFuture<'a, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls<'a>(&'a self) -> KvFuture<'a, Vec<String>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn list_resource_groups<'a>(&'a self) -> KvFuture<'a, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                store_addr: &'a str,
+                timeout: Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((store_addr.to_owned(), timeout));
+                let addr = store_addr.to_owned();
+                Box::pin(async move {
+                    match addr.as_str() {
+                        "127.0.0.1:20160" => Ok(vec![DiagLockWaitEntry {
+                            txn: 10,
+                            wait_for_txn: 20,
+                            key_hash: 1,
+                            key: b"k1".to_vec(),
+                            resource_group_tag: Vec::new(),
+                            wait_time: 0,
+                        }]),
+                        "127.0.0.1:20161" => Err(tidb_base::errors::new("store unreachable")),
+                        "127.0.0.1:20162" => Ok(vec![DiagLockWaitEntry {
+                            txn: 30,
+                            wait_for_txn: 40,
+                            key_hash: 2,
+                            key: b"k2".to_vec(),
+                            resource_group_tag: Vec::new(),
+                            wait_time: 0,
+                        }]),
+                        _ => Ok(Vec::new()),
+                    }
+                })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+        }
+
+        let mock = MockLockWaitDiag {
+            stores: vec![
+                DiagStoreMeta {
+                    id: 1,
+                    address: "127.0.0.1:20160".to_owned(),
+                    ..DiagStoreMeta::default()
+                },
+                DiagStoreMeta {
+                    id: 2,
+                    address: "127.0.0.1:20161".to_owned(),
+                    ..DiagStoreMeta::default()
+                },
+                DiagStoreMeta {
+                    id: 3,
+                    address: "127.0.0.1:20162".to_owned(),
+                    ..DiagStoreMeta::default()
+                },
+            ],
+            seen: Mutex::new(Vec::new()),
+        };
+
+        let waits = collect_lock_waits_from_diag(&mock).await.unwrap();
+        assert_eq!(waits.len(), 2);
+        assert_eq!(waits[0].txn, 10);
+        assert_eq!(waits[1].txn, 30);
+        let seen = mock.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().all(|(_, t)| *t == Duration::from_secs(30)));
     }
 }
