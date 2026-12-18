@@ -3777,24 +3777,44 @@ pub async fn build_no_range_table_reader(
     Ok(e)
 }
 
-/// Pre-open whitelist guard for `kv.TiDB` `ClusterTable` execution (`D12.13` `CSD8a`,
+/// Pre-open whitelist guard for `kv.TiDB` `ClusterTable` execution (`D12.13` `CSD8a`/`CSD8c`,
 /// `specs/D12.13-infoschema-reader/cluster-storage-diag-spec.md` §4.3).
 ///
-/// `TIFLASH_REPLICA` routes exclusively to the Go DDL owner via `DDLOwner` forwarding.
-/// All other `AllTiDB` `CLUSTER_*` tables stay blocked before `open()` until `CSD8c`
-/// replaces the empty-row `coprocessor_with_mgr` stub on `tidb-rs` nodes (and
-/// `CLUSTER_SLOW_QUERY` remains blocked until `inspection-metrics-slowlog`), preventing
-/// silent empty-set responses.
-// glue: pre-open ClusterTable execution whitelist until CSD8c remote DAG server lands (blocked-by:D12.13)
+/// Allows `TIFLASH_REPLICA` (`DDLOwner` forwarding) and all ported `AllTiDB` `CLUSTER_*`
+/// memory tables (`CLUSTER_PROCESSLIST`, `CLUSTER_TRX_SUMMARY`, `CLUSTER_MEMORY_USAGE`,
+/// `CLUSTER_MEMORY_USAGE_OPS_HISTORY`, `CLUSTER_STATEMENTS_SUMMARY*`, `CLUSTER_TIDB_TRX`,
+/// `CLUSTER_DEADLOCKS`). Blocks `CLUSTER_TIDB_INDEX_USAGE` as permanently `X` (spec §6.2) and
+/// keeps `CLUSTER_SLOW_QUERY` blocked before `open()` until `slow_query.go` is ported.
+// glue: pre-open ClusterTable execution whitelist until CLUSTER_SLOW_QUERY lands (blocked-by:D12.13)
 fn check_cluster_table_execution_supported(table_name: &str) -> Result<(), Error> {
-    if table_name.eq_ignore_ascii_case(tidb_infoschema::cluster::TABLE_TI_FLASH_REPLICA) {
+    use tidb_infoschema::cluster as cl;
+    const SUPPORTED: &[&str] = &[
+        cl::TABLE_TI_FLASH_REPLICA,
+        cl::ClusterTableProcesslist,
+        cl::ClusterTableTrxSummary,
+        cl::ClusterTableMemoryUsage,
+        cl::ClusterTableMemoryUsageOpsHistory,
+        cl::ClusterTableStatementsSummary,
+        cl::ClusterTableStatementsSummaryHistory,
+        cl::ClusterTableStatementsSummaryEvicted,
+        cl::ClusterTableTiDBTrx,
+        cl::ClusterTableDeadlocks,
+    ];
+    if SUPPORTED
+        .iter()
+        .any(|name| table_name.eq_ignore_ascii_case(name))
+    {
         return Ok(());
+    }
+    if table_name.eq_ignore_ascii_case(cl::ClusterTableTiDBIndexUsage) {
+        return Err(blocked(
+            "X",
+            "cluster table `CLUSTER_TIDB_INDEX_USAGE` (pkg/statistics/handle/usage/indexusage is permanently X)",
+        ));
     }
     Err(blocked(
         "D12.13",
-        &format!(
-            "cluster table `{table_name}` execution requires CSD8c remote TiDB coprocessor server"
-        ),
+        &format!("cluster table `{table_name}` execution awaits slow_query port"),
     ))
 }
 
@@ -9632,18 +9652,32 @@ mod tests {
 
     #[test]
     fn csd8a_cluster_table_pre_open_guard() {
-        assert!(check_cluster_table_execution_supported("TIFLASH_REPLICA").is_ok());
-        assert!(check_cluster_table_execution_supported("tiflash_replica").is_ok());
-        for name in [
+        for allowed in [
+            "TIFLASH_REPLICA",
+            "tiflash_replica",
             "CLUSTER_PROCESSLIST",
-            "CLUSTER_SLOW_QUERY",
-            "CLUSTER_DEADLOCKS",
+            "cluster_memory_usage",
+            "CLUSTER_MEMORY_USAGE_OPS_HISTORY",
+            "CLUSTER_TRX_SUMMARY",
             "CLUSTER_STATEMENTS_SUMMARY",
+            "CLUSTER_STATEMENTS_SUMMARY_HISTORY",
+            "CLUSTER_STATEMENTS_SUMMARY_EVICTED",
+            "CLUSTER_TIDB_TRX",
+            "CLUSTER_DEADLOCKS",
+        ] {
+            assert!(
+                check_cluster_table_execution_supported(allowed).is_ok(),
+                "{allowed} must be allowed in CSD8c"
+            );
+        }
+        for (name, expected_block) in [
+            ("CLUSTER_SLOW_QUERY", "D12.13"),
+            ("CLUSTER_TIDB_INDEX_USAGE", "X"),
         ] {
             let err = check_cluster_table_execution_supported(name).unwrap_err();
             assert_eq!(
                 tidb_base::blocked::blocked_by(&err),
-                Some("D12.13"),
+                Some(expected_block),
                 "{name}: {err}"
             );
         }

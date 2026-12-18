@@ -215,6 +215,9 @@ pub struct SessCtx {
     /// compile/prepare loops in `Session` so uncorrelated subqueries execute natively via
     /// `.await` on both `steal` and `no-steal` topologies without blocking worker threads.
     pub(crate) subquery_eval_state: Option<Arc<parking_lot::Mutex<SubqueryEvalState>>>,
+    /// Optional explicit `IP:StatusPort` override for `GetInstanceAddr` (used in tests and when
+    /// running with `--schema-sync=false` without a global `InfoSyncer`).
+    pub(crate) instance_addr: Option<String>,
 }
 
 /// Cached `(stmt_read_ts, snapshot)` used by `EvalSubqueryFirstRow` during a single compile.
@@ -3210,6 +3213,20 @@ impl SessionContext for SessionCore {
     // glue: privilege manager setter for CoprocessorDAGHandler
     fn set_privilege_manager(&mut self, pm: Option<tidb_privilege::PrivilegeManagerRef>) {
         self.sctx.privilege_manager = pm;
+        *self.sctx.cached_expr_ctx.lock() = None;
+        *self.sctx.cached_refresh_expr_ctx.lock() = None;
+    }
+    /// `infoschema.GetInstanceAddr` (`pkg/infoschema/cluster.go:151-164`).
+    // glue: SessionContext::get_instance_addr implementing infoschema.GetInstanceAddr (explicit override or global InfoSyncer; SEM not ported)
+    fn get_instance_addr(&self) -> Result<String, Error> {
+        if let Some(addr) = &self.sctx.instance_addr {
+            return Ok(addr.clone());
+        }
+        let info = tidb_domain::infosync::get_server_info_global()?;
+        Ok(tidb_infoschema::cluster::join_host_port(
+            &info.ip,
+            info.status_port as u64,
+        ))
     }
     // glue: interface method BindHandle.GetAllGlobalBindings for ShowExec.fetchShowBind
     fn get_all_global_bindings(
@@ -4049,6 +4066,7 @@ impl Session {
                     stale_read_inputs: Default::default(),
                     plan_cache_stale_read: None,
                     subquery_eval_state: None,
+                    instance_addr: None,
                 },
                 txn_manager: new_txn_manager(),
             },
@@ -4100,6 +4118,12 @@ impl Session {
     // go-part: GetPrivilegeManager L1
     pub fn privilege_manager(&self) -> Option<&tidb_privilege::PrivilegeManagerRef> {
         self.core.sctx.privilege_manager.as_ref()
+    }
+
+    /// Sets an explicit `IP:StatusPort` override for `GetInstanceAddr` (tests / `--schema-sync=false`).
+    // glue: optional instance_addr override for GetInstanceAddr
+    pub fn set_instance_addr(&mut self, addr: Option<String>) {
+        self.core.sctx.instance_addr = addr;
     }
 
     /// Installs external read-TS execution configuration for subsequent statements on this

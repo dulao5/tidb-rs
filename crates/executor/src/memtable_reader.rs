@@ -29,6 +29,10 @@ use tidb_base::mysql;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::mut_row_from_types;
 use tidb_execdetails::execdetails::RuntimeStats;
+use tidb_infoschema::cluster::{
+    ClusterTableDeadlocks, ClusterTableMemoryUsage, ClusterTableMemoryUsageOpsHistory,
+    ClusterTableProcesslist, ClusterTableTiDBTrx, ClusterTableTrxSummary,
+};
 use tidb_infoschema::memtables::{
     TableAnalyzeStatus, TableAttributes, TableCharacterSets, TableCheckConstraints,
     TableClientErrorsSummaryByHost, TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal,
@@ -248,12 +252,16 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
             | TableColumnPrivileges
             | TableUserAttributes
             | TableProcesslist
+            | ClusterTableProcesslist
             | TableMemoryUsage
+            | ClusterTableMemoryUsage
             | TableMemoryUsageOpsHistory
+            | ClusterTableMemoryUsageOpsHistory
             | TableClientErrorsSummaryGlobal
             | TableClientErrorsSummaryByUser
             | TableClientErrorsSummaryByHost
             | TableTrxSummary
+            | ClusterTableTrxSummary
             | TableRunawayWatches
             | TableMetricTables
             | TableTiDBServersInfo
@@ -362,13 +370,24 @@ pub async fn build_mem_table(
         let store = sctx.get_store();
         let domain_is = sctx.get_domain_info_schema();
         let session_manager = sctx.session_manager();
-        let memory_usage_snapshot = if v.table.name.o.as_str() == TableMemoryUsage {
-            Some(sctx.memory_usage_snapshot())
-        } else {
-            None
-        };
-        let memory_usage_ops_history = if v.table.name.o.as_str() == TableMemoryUsageOpsHistory {
-            Some(sctx.memory_usage_ops_history())
+        let memory_usage_snapshot = matches!(
+            v.table.name.o.as_str(),
+            TableMemoryUsage | ClusterTableMemoryUsage
+        )
+        .then(|| sctx.memory_usage_snapshot());
+        let memory_usage_ops_history = matches!(
+            v.table.name.o.as_str(),
+            TableMemoryUsageOpsHistory | ClusterTableMemoryUsageOpsHistory
+        )
+        .then(|| sctx.memory_usage_ops_history());
+        let instance_addr = if matches!(
+            v.table.name.o.as_str(),
+            ClusterTableProcesslist
+                | ClusterTableTrxSummary
+                | ClusterTableMemoryUsage
+                | ClusterTableMemoryUsageOpsHistory
+        ) {
+            Some(sctx.get_instance_addr()?)
         } else {
             None
         };
@@ -400,6 +419,7 @@ pub async fn build_mem_table(
                 precomputed_rows,
             )
             .with_user(vars.user.clone())
+            .with_instance_addr(instance_addr)
             .with_runtime_local(
                 session_manager,
                 stmt_time_zone,
@@ -475,20 +495,28 @@ pub async fn build_mem_table(
         }));
     }
 
-    if v.table.name.o.as_str() == TableTiDBTrx {
+    if matches!(v.table.name.o.as_str(), TableTiDBTrx | ClusterTableTiDBTrx) {
         if sctx.txn_valid_and_internal().0 {
             sctx.activate_txn().await?;
         }
+        let instance_addr = if v.table.name.o.as_str() == ClusterTableTiDBTrx {
+            Some(sctx.get_instance_addr()?)
+        } else {
+            None
+        };
         let plan_ctx = sctx.get_plan_ctx();
         let session_manager = sctx.session_manager();
         let vars = sctx.get_session_vars();
-        let retriever = Retriever::TiDBTrx(Box::new(TiDBTrxTableRetriever::new(
-            v.columns.clone(),
-            session_manager,
-            plan_ctx.privilege_manager,
-            vars.active_roles.clone(),
-            vars.user.clone(),
-        )));
+        let retriever = Retriever::TiDBTrx(Box::new(
+            TiDBTrxTableRetriever::new(
+                v.columns.clone(),
+                session_manager,
+                plan_ctx.privilege_manager,
+                vars.active_roles.clone(),
+                vars.user.clone(),
+            )
+            .with_instance_addr(instance_addr),
+        ));
         return Ok(Box::new(MemTableReaderExec {
             base: new_base_executor_v2(
                 vars,
@@ -533,11 +561,19 @@ pub async fn build_mem_table(
         )));
     }
 
-    if v.table.name.o.as_str() == TableDeadlocks {
+    if matches!(
+        v.table.name.o.as_str(),
+        TableDeadlocks | ClusterTableDeadlocks
+    ) {
         let is = sctx
             .get_txn_info_schema()
             .or_else(|| sctx.get_info_schema())
             .ok_or_else(|| tidb_base::errors::new("InfoSchema is not available"))?;
+        let instance_addr = if v.table.name.o.as_str() == ClusterTableDeadlocks {
+            Some(sctx.get_instance_addr()?)
+        } else {
+            None
+        };
         let plan_ctx = sctx.get_plan_ctx();
         let vars = sctx.get_session_vars();
         let has_process_priv = tidb_planner::core::logical_plan_builder::has_priv(
@@ -545,12 +581,15 @@ pub async fn build_mem_table(
             &vars.active_roles,
             tidb_base::mysql::ProcessPriv,
         );
-        let retriever = Retriever::Deadlocks(Box::new(DeadlocksTableRetriever::new(
-            Arc::clone(&v.table),
-            v.columns.clone(),
-            is,
-            has_process_priv,
-        )));
+        let retriever = Retriever::Deadlocks(Box::new(
+            DeadlocksTableRetriever::new(
+                Arc::clone(&v.table),
+                v.columns.clone(),
+                is,
+                has_process_priv,
+            )
+            .with_instance_addr(instance_addr),
+        ));
         return Ok(Box::new(MemTableReaderExec {
             base: new_base_executor_v2(
                 vars,
@@ -585,6 +624,7 @@ pub async fn build_mem_table(
             domain_is,
             store,
             has_process_priv,
+            vars.user.clone(),
         )));
         return Ok(Box::new(MemTableReaderExec {
             base: new_base_executor_v2(

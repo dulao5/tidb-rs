@@ -105,6 +105,8 @@ pub struct StatusInfo {
     pub shadow_mismatches: Option<Arc<tidb_server::shadow_compare::ShadowMismatchBuffer>>,
     /// Configured TiDB log file path (`log.file.filename`) scanned by `Diagnostics/search_log`.
     pub log_file: String,
+    /// Server-side `kv.TiDB` coprocessor DAG handler (`D12.13 CSD8c`).
+    pub coprocessor: Option<Arc<tidb_server::coprocessor::CoprocessorServer>>,
 }
 
 impl StatusInfo {
@@ -591,7 +593,14 @@ where
         let peer_ip = peer_ip.clone();
         async move {
             let resp = if crate::rpc::is_grpc(&req) {
-                crate::rpc::serve(req, info.session_mgr.as_deref(), &info.log_file, &peer_ip).await
+                crate::rpc::serve(
+                    req,
+                    info.session_mgr.as_deref(),
+                    &info.log_file,
+                    info.coprocessor.as_deref(),
+                    &peer_ip,
+                )
+                .await
             } else {
                 handle(req, &info).await
             };
@@ -1255,6 +1264,7 @@ pub(crate) mod tests {
             plaintext_health_check: false,
             shadow_mismatches: None,
             log_file: String::new(),
+            coprocessor: None,
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -1544,6 +1554,7 @@ pub(crate) mod tests {
             plaintext_health_check: false,
             shadow_mismatches: None,
             log_file: log_path.to_string_lossy().into_owned(),
+            coprocessor: None,
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -1743,6 +1754,7 @@ pub(crate) mod tests {
                 plaintext_health_check: false,
                 shadow_mismatches: None,
                 log_file: String::new(),
+                coprocessor: None,
             };
             let handle = tokio::spawn(async move {
                 serve(listener, info, async move {
@@ -1829,6 +1841,7 @@ pub(crate) mod tests {
                     plaintext_health_check: false,
                     shadow_mismatches: None,
                     log_file: String::new(),
+                    coprocessor: None,
                 };
                 let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
                 let status_ctrl = ctrl_handle.clone();
@@ -2039,6 +2052,7 @@ pub(crate) mod tests {
             plaintext_health_check: false,
             shadow_mismatches: None,
             log_file: String::new(),
+            coprocessor: None,
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -2220,6 +2234,7 @@ pub(crate) mod tests {
             plaintext_health_check: false,
             shadow_mismatches: None,
             log_file: String::new(),
+            coprocessor: None,
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = stop_rx.await;
@@ -2419,6 +2434,7 @@ pub(crate) mod tests {
             plaintext_health_check,
             shadow_mismatches: None,
             log_file: String::new(),
+            coprocessor: None,
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -3032,6 +3048,7 @@ pub(crate) mod tests {
             plaintext_health_check: false,
             shadow_mismatches: Some(buf),
             log_file: String::new(),
+            coprocessor: None,
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
