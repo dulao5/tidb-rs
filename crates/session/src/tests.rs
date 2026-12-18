@@ -1324,7 +1324,7 @@ fn random_interleaving_of_new_fallback_and_poc() {
 /// withdraws every statement instead).
 /// The global prepared-statement count and limit are process-wide: the tests that read them
 /// run one at a time.
-static PREPARED_COUNT: Mutex<()> = Mutex::new(());
+pub(crate) static PREPARED_COUNT: Mutex<()> = Mutex::new(());
 
 #[test]
 fn closed_prepared_stmt_lives_until_txn_end() {
