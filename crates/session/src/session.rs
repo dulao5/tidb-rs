@@ -214,11 +214,11 @@ pub struct SessCtx {
 /// Cached `(stmt_read_ts, snapshot)` used by `EvalSubqueryFirstRow` during a single compile.
 type SubqueryReadTsSnapshot = (u64, Result<Arc<dyn tidb_kv::kv::Snapshot>, Error>);
 
-/// Maximum number of uncorrelated subqueries evaluated via the async trampoline per statement.
-const MAX_SUBQUERY_EVAL_PER_STMT: usize = 64;
-
 /// Cached outcome of one asynchronously evaluated uncorrelated subquery during a single compile.
 struct SubqueryEvalCacheEntry {
+    /// Deterministic structural fingerprint of the subquery's physical plan, checked on replay so
+    /// a pass that visits subqueries in a different order fails fast with an internal error.
+    fingerprint: u64,
     row: Option<Vec<tidb_types::datum::Datum>>,
     warnings: Vec<tidb_base::contextutil::SQLWarn>,
     extra_warnings: Vec<tidb_base::contextutil::SQLWarn>,
@@ -230,17 +230,89 @@ struct SubqueryEvalCacheEntry {
 /// asynchronously by `Session`'s compile/prepare loop before retrying compilation.
 struct PendingSubqueryEval {
     idx: usize,
+    fingerprint: u64,
     plan: tidb_planner::PhysicalPlanRef,
     shared: SubquerySessionShared,
     set_var_overrides: Vec<(String, String)>,
+}
+
+/// Computes a cheap deterministic FNV-1a fingerprint over a subquery physical plan subtree
+/// (`id`, `tp`, `query_block_offset`, output schema column ids/types, and child subtrees) to
+/// verify replay identity across trampoline passes (`#1270`).
+// glue: replay identity fingerprint for async EvalSubqueryFirstRow trampoline (#1270)
+fn subquery_plan_fingerprint(plan: &dyn tidb_planner::PhysicalPlan) -> u64 {
+    fn feed_bytes(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn walk(h: &mut u64, p: &dyn tidb_planner::PhysicalPlan) {
+        feed_bytes(h, &p.id().to_le_bytes());
+        feed_bytes(h, p.tp().as_bytes());
+        feed_bytes(h, &[0xff]);
+        feed_bytes(h, &(p.query_block_offset() as i64).to_le_bytes());
+        let cols = &p.schema().columns;
+        feed_bytes(h, &(cols.len() as u64).to_le_bytes());
+        for col in cols {
+            feed_bytes(h, &col.unique_id.to_le_bytes());
+            feed_bytes(h, &[col.ret_type.get_type()]);
+            feed_bytes(h, &(col.ret_type.get_flen() as i64).to_le_bytes());
+        }
+        let children = p.base_physical().children();
+        feed_bytes(h, &(children.len() as u64).to_le_bytes());
+        for child in children {
+            walk(h, child.as_ref());
+        }
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    walk(&mut h, plan);
+    h
 }
 
 /// Per-compile state backing the async `EvalSubqueryFirstRow` trampoline (`#1270`).
 #[derive(Default)]
 pub(crate) struct SubqueryEvalState {
     next_idx: usize,
+    plan_id_before: i32,
+    plan_column_id_before: i64,
     cache: Vec<SubqueryEvalCacheEntry>,
     pending: Option<PendingSubqueryEval>,
+}
+
+impl SubqueryEvalState {
+    // glue: captures pre-compile PlanID / PlanColumnID counters so retries replay with identical IDs
+    fn new_from_vars(vars: &SessionVars) -> Self {
+        Self {
+            next_idx: 0,
+            plan_id_before: vars
+                .state
+                .plan_id
+                .0
+                .load(std::sync::atomic::Ordering::SeqCst),
+            plan_column_id_before: vars
+                .state
+                .plan_column_id
+                .0
+                .load(std::sync::atomic::Ordering::SeqCst),
+            cache: Vec::new(),
+            pending: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl SubqueryEvalState {
+    pub(crate) fn push_mismatched_cache_entry_for_test(&mut self, fingerprint: u64) {
+        self.cache.push(SubqueryEvalCacheEntry {
+            fingerprint,
+            row: None,
+            warnings: Vec::new(),
+            extra_warnings: Vec::new(),
+            elapsed_nanos: 0,
+            user_vars_after: tidb_sessionctx::variable::uservars::UserVars::default(),
+        });
+    }
 }
 
 /// `sessionctx.SessionPlanCache` (`plannercore.NewLRUPlanCache`): the cache is the plan-cache
@@ -532,9 +604,10 @@ fn stmt_warn_counts(sctx: &SessCtx) -> (i64, i64) {
 }
 
 /// Handles a typed [`tidb_executor::select::is_subquery_needs_async_eval`] sentinel returned while
-/// compiling or preparing a statement, evaluating the pending uncorrelated subquery natively via
-/// `.await` on the active async runtime (works identically on both `steal` and `no-steal`
-/// topologies without `block_in_place` or `futures::executor::block_on`, `#1270`).
+/// compiling or preparing a statement on a current-thread (`no-steal`) runtime, evaluating the
+/// pending uncorrelated subquery natively via `.await` without `futures::executor::block_on`
+/// (`#1270`). Multi-thread (`steal`) runtimes evaluate subqueries inline in a single pass via
+/// `block_in_place` so multi-subquery planning stays linear.
 // glue: shared async EvalSubqueryFirstRow trampoline handler for ExecuteStmt and PrepareStmt
 #[allow(clippy::too_many_arguments)]
 async fn handle_subquery_async_eval_retry(
@@ -556,10 +629,14 @@ async fn handle_subquery_async_eval_retry(
         Some(p) => p,
         None => return Some(Err(err.clone())),
     };
-    if pending.idx >= MAX_SUBQUERY_EVAL_PER_STMT {
-        return Some(Err(tidb_base::errors::new(
-            "too many uncorrelated subqueries evaluated during optimization",
-        )));
+    {
+        let cache_len = state.lock().cache.len();
+        if pending.idx != cache_len {
+            return Some(Err(tidb_base::errors::new(format!(
+                "async subquery replay invariant violated: pending index {} != cache len {cache_len}",
+                pending.idx
+            ))));
+        }
     }
 
     // Re-apply any SET_VAR hint overrides that optimize_stmt reverted when propagating the sentinel.
@@ -569,7 +646,13 @@ async fn handle_subquery_async_eval_retry(
         if ok {
             saved_vars.push((name.clone(), prev));
         }
-        let _ = core.sctx.vars.set_system_var(name, val);
+        if let Err(e) = core.sctx.vars.set_system_var(name, val) {
+            tidb_base::log_warn!(
+                "failed to re-apply SET_VAR hint override for async subquery evaluation",
+                "var" => name,
+                "error" => &e,
+            );
+        }
     }
 
     let (w0, ew0) = stmt_warn_counts(&core.sctx);
@@ -621,7 +704,13 @@ async fn handle_subquery_async_eval_retry(
     let elapsed_nanos = begin.elapsed().as_nanos() as i64;
 
     for (name, prev) in saved_vars {
-        let _ = core.sctx.vars.set_system_var(&name, &prev);
+        if let Err(e) = core.sctx.vars.set_system_var(&name, &prev) {
+            tidb_base::log_warn!(
+                "failed to restore SET_VAR hint override after async subquery evaluation",
+                "var" => &name,
+                "error" => &e,
+            );
+        }
     }
 
     let row = match res {
@@ -638,23 +727,21 @@ async fn handle_subquery_async_eval_retry(
     let user_vars_after = core.sctx.vars.state.user_vars.deep_copy();
     {
         let mut st = state.lock();
-        if pending.idx == st.cache.len() {
-            st.cache.push(SubqueryEvalCacheEntry {
-                row,
-                warnings,
-                extra_warnings,
-                elapsed_nanos,
-                user_vars_after,
-            });
-        } else if pending.idx < st.cache.len() {
-            st.cache[pending.idx] = SubqueryEvalCacheEntry {
-                row,
-                warnings,
-                extra_warnings,
-                elapsed_nanos,
-                user_vars_after,
-            };
+        if pending.idx != st.cache.len() {
+            return Some(Err(tidb_base::errors::new(format!(
+                "async subquery replay invariant violated: pending index {} != cache len {}",
+                pending.idx,
+                st.cache.len()
+            ))));
         }
+        st.cache.push(SubqueryEvalCacheEntry {
+            fingerprint: pending.fingerprint,
+            row,
+            warnings,
+            extra_warnings,
+            elapsed_nanos,
+            user_vars_after,
+        });
     }
 
     if let Some(mdl_before) = mdl_before
@@ -672,6 +759,27 @@ async fn handle_subquery_async_eval_retry(
     core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
     core.sctx.vars.duration_preprocess_sub_query = duration_preprocess_sub_query_before;
     core.sctx.vars.state.user_vars.copy_from(user_vars_before);
+    let (plan_id_before, plan_column_id_before) = {
+        let st = state.lock();
+        (st.plan_id_before, st.plan_column_id_before)
+    };
+    core.sctx
+        .vars
+        .state
+        .plan_id
+        .0
+        .store(plan_id_before, std::sync::atomic::Ordering::SeqCst);
+    core.sctx
+        .vars
+        .state
+        .plan_column_id
+        .0
+        .store(plan_column_id_before, std::sync::atomic::Ordering::SeqCst);
+    core.sctx
+        .vars
+        .state
+        .map_hash_code_to_unique_id_4_extended_col
+        .clear();
     core.reset_plan_ctx();
     Some(Ok(()))
 }
@@ -2584,13 +2692,37 @@ impl SessionContext for SessionCore {
             move |vars: &mut SessionVars,
                   plan: &tidb_planner::PhysicalPlanRef,
                   _is: Option<&tidb_planner::core::preprocess::InfoSchemaHandle>| {
+                // On multi-thread (`steal`) runtimes, evaluate inline in a single pass via
+                // `block_in_place` so planning stays O(N) instead of replanning N+1 times.
+                // On current-thread (`no-steal`) runtimes where `block_in_place` is unavailable,
+                // hand the subquery to the async compile trampoline so async I/O (memtables and
+                // TiKV) runs natively via `.await` without deadlocking the worker (#1270).
+                if let Ok(handle) = tokio::runtime::Handle::try_current()
+                    && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                {
+                    let is_v2 = Arc::clone(&sub_shared.info_schema);
+                    let mut sub_sctx = SubquerySessionCtx {
+                        vars,
+                        shared: &sub_shared,
+                    };
+                    let fut =
+                        tidb_executor::select::eval_subquery_first_row(&mut sub_sctx, plan, is_v2);
+                    return tokio::task::block_in_place(|| handle.block_on(fut));
+                }
                 let Some(state) = &eval_state else {
                     return Err(tidb_executor::select::err_subquery_needs_async_eval());
                 };
+                let fp = subquery_plan_fingerprint(plan.as_ref());
                 let mut st = state.lock();
                 let idx = st.next_idx;
                 st.next_idx += 1;
                 if let Some(entry) = st.cache.get(idx) {
+                    if entry.fingerprint != fp {
+                        return Err(tidb_base::errors::new(format!(
+                            "async subquery replay mismatch at index {idx}: expected plan fingerprint {:#x}, got {:#x}",
+                            entry.fingerprint, fp
+                        )));
+                    }
                     let row = entry.row.clone();
                     let warnings = entry.warnings.clone();
                     let extra_warnings = entry.extra_warnings.clone();
@@ -2626,6 +2758,7 @@ impl SessionContext for SessionCore {
                     .unwrap_or_default();
                 st.pending = Some(PendingSubqueryEval {
                     idx,
+                    fingerprint: fp,
                     plan: Arc::clone(plan),
                     shared: sub_shared.clone(),
                     set_var_overrides,
@@ -4167,7 +4300,9 @@ impl Session {
         // read-TS, SIEVE cache miss, external schema lag, TiFlash replan) must restore the
         // pre-compile `UserVars` snapshot before re-planning.
         let user_vars_before = self.core.sctx.vars.state.user_vars.deep_copy();
-        let subquery_eval_state = Arc::new(parking_lot::Mutex::new(SubqueryEvalState::default()));
+        let subquery_eval_state = Arc::new(parking_lot::Mutex::new(
+            SubqueryEvalState::new_from_vars(&self.core.sctx.vars),
+        ));
         self.core.sctx.subquery_eval_state = Some(Arc::clone(&subquery_eval_state));
         let mut pending_stmt = Some(stmt_node);
         let mut retries = 0usize;
@@ -4621,7 +4756,9 @@ impl Session {
         let mut retries = 0usize;
         let mut subquery_read_ts_resolved = false;
         let user_vars_before = core.sctx.vars.state.user_vars.deep_copy();
-        let subquery_eval_state = Arc::new(parking_lot::Mutex::new(SubqueryEvalState::default()));
+        let subquery_eval_state = Arc::new(parking_lot::Mutex::new(
+            SubqueryEvalState::new_from_vars(&core.sctx.vars),
+        ));
         core.sctx.subquery_eval_state = Some(Arc::clone(&subquery_eval_state));
         let (prepare_exec, res) = loop {
             subquery_eval_state.lock().next_idx = 0;
@@ -5101,7 +5238,9 @@ pub(crate) async fn run_stmt(
         let preprocess_sub_queries_before = se.core.sctx.vars.preprocess_sub_queries;
         let duration_preprocess_sub_query_before = se.core.sctx.vars.duration_preprocess_sub_query;
         let user_vars_before = se.core.sctx.vars.state.user_vars.deep_copy();
-        let subquery_eval_state = Arc::new(parking_lot::Mutex::new(SubqueryEvalState::default()));
+        let subquery_eval_state = Arc::new(parking_lot::Mutex::new(
+            SubqueryEvalState::new_from_vars(&se.core.sctx.vars),
+        ));
         se.core.sctx.subquery_eval_state = Some(Arc::clone(&subquery_eval_state));
         let mut retries = 0usize;
         let mut subquery_read_ts_resolved = false;

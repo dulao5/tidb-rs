@@ -5154,6 +5154,183 @@ fn no_steal_subquery_bridge_runs_async_memtable_and_kv_without_blocking_worker()
     rt.block_on(async move { test_handle.await.unwrap() });
 }
 
+/// Regression tests for `#1277` review findings:
+/// 1. More than 64 uncorrelated subqueries succeed on both `steal` and `no-steal` (no artificial cap).
+/// 2. A replayed cache entry whose plan fingerprint disagrees with the subquery being evaluated
+///    returns an internal mismatch error rather than silently returning another subquery's row.
+#[test]
+fn no_steal_subquery_bridge_over_64_subqueries_and_fingerprint_mismatch() {
+    use std::time::Duration;
+    use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
+
+    let sql_70 = format!(
+        "SELECT {}",
+        (0..70)
+            .map(|_| "(SELECT 1)")
+            .collect::<Vec<_>>()
+            .join(" + ")
+    );
+
+    // 1a. > 64 uncorrelated subqueries on `no-steal` (trampoline path).
+    let rt = Runtime::new(RuntimeConfig {
+        topology: Topology::NoSteal,
+        worker_threads: 1,
+        thread_name: "nosteal-subq-70".to_owned(),
+        ..RuntimeConfig::default()
+    })
+    .expect("build 1-worker no-steal runtime");
+    let pool = rt.pool();
+    let (_store, mut s) = sysbench_cached_session();
+    let sql_clone = sql_70.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<i64, String>>();
+    pool.spawn_connection("subq_70_nosteal", async move {
+        let out = async {
+            let mut rs = s
+                .execute_stmt(parse(&sql_clone), &sql_clone)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "missing result set".to_owned())?;
+            let mut chk = rs.new_chunk().map_err(|e| e.to_string())?;
+            rs.next(&mut s, &mut chk).await.map_err(|e| e.to_string())?;
+            let val = chk.get_row(0).get_int64(0);
+            rs.close(&mut s).await.map_err(|e| e.to_string())?;
+            Ok::<_, String>(val)
+        }
+        .await;
+        let _ = tx.send(out);
+    });
+    let got_nosteal = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("timed out on 70 subqueries (no-steal)")
+        .expect("70 subqueries failed on no-steal");
+    assert_eq!(got_nosteal, 70);
+    drop(rt);
+
+    // 1b. > 64 uncorrelated subqueries on `steal` (single-pass inline path).
+    let rt_steal = multi_thread_runtime();
+    let _enter = rt_steal.enter();
+    let (_store_steal, mut s_steal) = sysbench_cached_session();
+    let (_cols, rows) = run_text(&mut s_steal, &sql_70).expect("70 subqueries failed on steal");
+    assert_eq!(rows, vec![vec!["70"]]);
+    drop(_enter);
+    drop(rt_steal);
+
+    // 2. Cache fingerprint mismatch returns an internal error on replay.
+    let ct_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    ct_rt.block_on(async {
+        let (_store_fp, mut s_fp) = sysbench_cached_session();
+        let state = Arc::new(parking_lot::Mutex::new(
+            crate::session::SubqueryEvalState::default(),
+        ));
+        state
+            .lock()
+            .push_mismatched_cache_entry_for_test(0xdead_beef_cafe_babe);
+        s_fp.core.sctx.subquery_eval_state = Some(Arc::clone(&state));
+        let compiler = tidb_executor::compiler::Compiler;
+        let sql_fp = "SELECT (SELECT 1)";
+        let err = match compiler.compile(&mut s_fp.core, parse(sql_fp), sql_fp) {
+            Ok(_) => panic!("fingerprint mismatch must return an error"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("async subquery replay mismatch"),
+            "unexpected mismatch error: {err}"
+        );
+    });
+}
+
+/// Microbenchmark comparing multi-subquery planning latency on `steal` (single-pass inline) vs
+/// `no-steal` (async compile trampoline) for `#1277`.
+///
+/// Run with:
+/// `cargo test -p tidb-session --lib bench_multi_uncorrelated_subqueries_steal_vs_no_steal -- --ignored --nocapture`
+#[test]
+#[ignore = "microbenchmark: run explicitly with --ignored --nocapture"]
+fn bench_multi_uncorrelated_subqueries_steal_vs_no_steal() {
+    use std::io::Write as _;
+    use std::time::{Duration, Instant};
+    use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
+
+    async fn run_once(s: &mut Session, q: &str) {
+        let mut rs = s.execute_stmt(parse(q), q).await.unwrap().unwrap();
+        let mut chk = rs.new_chunk().unwrap();
+        loop {
+            rs.next(s, &mut chk).await.unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+        }
+        rs.close(s).await.unwrap();
+    }
+
+    let cases: &[(&str, &str)] = &[
+        ("0_subq", "SELECT id FROM sbtest1 WHERE id = 2"),
+        (
+            "1_kv_subq",
+            "SELECT id FROM sbtest1 WHERE id = (SELECT MAX(id) FROM sbtest1 WHERE id < 3)",
+        ),
+        (
+            "3_kv_subq",
+            "SELECT id FROM sbtest1 WHERE id = (SELECT MAX(id) FROM sbtest1 WHERE id < 3) \
+             AND k >= (SELECT MIN(k) FROM sbtest1 WHERE id < 5) \
+             AND id <= (SELECT MAX(id) FROM sbtest1 WHERE id < 10)",
+        ),
+    ];
+    let iters = 300usize;
+
+    // Steal (multi-thread runtime).
+    let rt_steal = multi_thread_runtime();
+    let _enter = rt_steal.enter();
+    let (_store_s, mut s_steal) = sysbench_cached_session();
+    for (name, sql) in cases {
+        let _ = run_text(&mut s_steal, sql).unwrap();
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = run_text(&mut s_steal, sql).unwrap();
+        }
+        let per_iter = t0.elapsed() / (iters as u32);
+        let _ = writeln!(
+            std::io::stderr(),
+            "bench steal   {name:10}: {per_iter:?}/iter ({iters} iters)"
+        );
+    }
+    drop(_enter);
+    drop(rt_steal);
+
+    // No-steal (1-worker current-thread runtime).
+    let rt_ns = Runtime::new(RuntimeConfig {
+        topology: Topology::NoSteal,
+        worker_threads: 1,
+        thread_name: "bench-nosteal-subq".to_owned(),
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let pool = rt_ns.pool();
+    let (_store_n, mut s_ns) = sysbench_cached_session();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let cases_owned: Vec<(&'static str, &'static str)> = cases.to_vec();
+    pool.spawn_connection("bench_nosteal", async move {
+        for (name, sql) in cases_owned {
+            run_once(&mut s_ns, sql).await;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                run_once(&mut s_ns, sql).await;
+            }
+            let per_iter = t0.elapsed() / (iters as u32);
+            let _ = writeln!(
+                std::io::stderr(),
+                "bench nosteal {name:10}: {per_iter:?}/iter ({iters} iters)"
+            );
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    drop(rt_ns);
+}
+
 #[test]
 fn view_with_uncorrelated_exists_and_definer_runs_end_to_end() {
     use tidb_base::mysql::{PrivilegeType, SelectPriv};
