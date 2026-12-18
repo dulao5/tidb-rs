@@ -323,6 +323,10 @@ impl CteProducer {
             // `p.memTracker` (only the spillable `StorageRC` containers attach to `p.memTracker`).
             // Charging this non-spillable table to `p.mem_tracker` tripped 8175 at 2 MiB where Go
             // spills `res_tbl` to disk and succeeds (#1291).
+            // Trade-off (same as Go): because `hash_tbl`/`chk_hash_tbl` are untracked, server-level
+            // OOM victim selection by highest tracked statement memory may not pick this CTE; the
+            // process-wide fallback remains the server memory cap backed by jemalloc
+            // `stats::allocated`.
             let alloc = TrackedAlloc::new(new_tracker(LabelForCTEStorage, -1));
             self.hash_tbl = Some(new_concurrent_map_hash_table(&alloc));
             let all_types: Vec<FieldType> =
@@ -1664,7 +1668,7 @@ mod tests {
             assert_eq!(rows, expected);
             assert!(
                 stmt_disk.max_consumed() > 0,
-                "recursive UNION DISTINCT CTE must spill under 64 KiB quota"
+                "recursive UNION DISTINCT CTE must spill under 16 KiB quota"
             );
             exec::close(&mut cte).await.unwrap();
             lease.close().unwrap();
