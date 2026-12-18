@@ -1,11 +1,11 @@
 # Temporary boundary stubs (blocked-by) per area: may only go down (scripts/check_stub_ratchet.py, #262).
 # Regenerate with scripts/check_stub_ratchet.py --write after removing stubs.
 area	stubs
-executor	89
+executor	81
 expression	1
 infoschema	10
 observe	2
-planner	155
+planner	150
 poc/session	2
 session	16
 sessionctx	2

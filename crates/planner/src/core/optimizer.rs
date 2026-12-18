@@ -131,12 +131,8 @@ const PUSH_DOWN_SEQUENCE_SOLVER: UnportedRule = UnportedRule {
     name: "push_down_sequence",
     block: "DEF.MPP",
 };
-// glue: blocked-by:D09.4 (ResolveExpand.Optimize: GROUP BY ... WITH ROLLUP: the Expand operator)
-// glue: blocked-by:D09.4 (ResolveExpand.Name: the Expand operator)
-const RESOLVE_EXPAND: UnportedRule = UnportedRule {
-    name: "resolve_expand",
-    block: "D09.4",
-};
+const RESOLVE_EXPAND: crate::core::rule_resolve_grouping_expand::ResolveExpand =
+    crate::core::rule_resolve_grouping_expand::ResolveExpand;
 
 const COLLECT_PREDICATE_COLUMNS_POINT:
     crate::core::rule_collect_plan_stats::CollectPredicateColumnsPoint =

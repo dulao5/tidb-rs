@@ -488,6 +488,7 @@ impl HeapSizer {
             | PhysicalKind::CTEDefinition
             | PhysicalKind::CTETable
             | PhysicalKind::Window
+            | PhysicalKind::Expand
             | PhysicalKind::Shuffle
             | PhysicalKind::ShuffleReceiverStub => {}
         }
