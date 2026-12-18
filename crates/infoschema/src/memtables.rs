@@ -2552,6 +2552,10 @@ pub fn is_unported_information_schema_table(name: &str) -> bool {
             .any(|(ported, _)| ported.eq_ignore_ascii_case(&lower))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests: blocking waits on the test thread are fine"
+)]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,6 +8,10 @@
 //! generator replays on), and each call's result and error are compared.
 //!
 //! `GOVEC_META_FILES` (comma-separated paths) replays extra-seed artifacts as well.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::collections::HashMap;
 use std::io::Read;

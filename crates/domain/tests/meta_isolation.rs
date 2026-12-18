@@ -6,6 +6,10 @@
 //! - Bounded fast jittered retries (`retry_budgeted`) recovering from transient KV timeouts on
 //!   version probes, incremental diffs, and MDL checks inside `schema_lease` while skipping retries
 //!   on incompatible metadata (`L2–L4`).
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 #[allow(dead_code)]
 mod common;

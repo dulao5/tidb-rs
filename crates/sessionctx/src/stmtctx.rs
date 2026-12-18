@@ -2301,6 +2301,10 @@ impl StatsLoadWaiter {
         }
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "KNOWN HAZARD: the stats sync-load wait blocks the calling thread; wrapped in block_in_place under the steal topology since #1261, still blocks the worker under --runtime-topology no-steal (tidb-rs#1270)"
+    )]
     /// Waits until `stmt_deadline` (or `self.group_deadline`, whichever is earlier).
     ///
     /// If `self.group_deadline` expires at or before `stmt_deadline` without a worker result,

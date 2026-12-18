@@ -9,6 +9,10 @@
 //! `prefetch_stale_read_inputs` (spec §2.7). The `AS OF` expressions of `processor` are
 //! literals (their evaluation is the literal); `CalculateAsOfTsExpr` over arbitrary
 //! expressions is the `staleread_asof` domain, replayed in tidb-session.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 mod common;
 
