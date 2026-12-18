@@ -8,35 +8,32 @@
 //! parallel one (`e.IsUnparallel = false`, sort.go:170); its unit tests switch to the
 //! unparallel one after `Open` ([`SortExec::set_unparallel_for_test`] here).
 //!
-//! - The unparallel path (VS1-36, the in-memory sort part) is ported in memory. More than one
-//!   partition only comes from a spill (`externalSorting`, the multi-way merge over spilled
-//!   partitions): a boundary stub (D01.10, the disk container).
-//! - The parallel path (the parallel sort part of D12.5, the sort executors) runs Go's
-//!   goroutines as tasks (N3-A1, the concurrency exception: M-GO, M-CH, M-WG): the chunk
-//!   fetcher ([`ChunkFetcher`]) owns the child while it runs, the workers
+//! - The unparallel path (VS1-36 + D01.10 SP5a) spills partitions to `DataInDiskByChunks` via
+//!   `BlockingPool::spawn_blocking` and merges spilled partitions with `external_sorting`.
+//! - The parallel path (D12.5 + D01.10 SP5a) runs Go's goroutines as tasks (N3-A1: M-GO, M-CH,
+//!   M-WG): the chunk fetcher ([`ChunkFetcher`]) owns the child while it runs, the workers
 //!   ([`ParallelSortWorker`]) sort, and the result generator ([`ResultGenerator`]) merges the
-//!   workers' rows into the result channel that `Next` reads. `Close` stops them through
-//!   `finishCh`, drains the channels in Go's order, then awaits every task and gets the child
-//!   back before it closes it (N3 3.5); dropping the executor without `Close` aborts the
-//!   tasks. The order of rows with equal sort keys depends on the scheduling of the
-//!   workers, as in Go.
+//!   workers' rows into the result channel that `Next` reads. Spill actions attach to the session
+//!   memory tracker (`ctx.session_mem_tracker()`) and coordinate via `tokio::sync::Notify` and
+//!   `BlockingPool::spawn_blocking` (`D01.10 §3.4`).
+//! - `Close` stops them through `finishCh`, drains the channels in Go's order, then awaits every
+//!   task and gets the child back before it closes it (N3 3.5); dropping the executor without
+//!   `Close` aborts the tasks. The order of rows with equal sort keys depends on the scheduling
+//!   of the workers, as in Go.
 //! - The executor and every task hold a share of the final zero-and-detach of the trackers
 //!   (`FinalDetach`, glue): `Close` runs it after joining the tasks, and an executor dropped
 //!   without `Close` leaves it to the last of them to go, when no task can still record.
-//! - Spill itself is not triggered (its actions are not registered: the session memory
-//!   tracker of the memory exception A1); the spill branches stop with `Blocked` (D01.10).
 
 // Go identifiers for package constants (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
 
 use std::any::Any;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::compare::{CompareFunc, get_compare_func};
 use tidb_chunk::row::{Row, RowHandle, RowSize};
@@ -53,20 +50,24 @@ use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use super::multi_way_merge::{DiskSource, MemorySource, MultiWayMerger, new_multi_way_merger};
+use super::multi_way_merge::{
+    DiskSource, MemorySource, MultiWayMerger, SortPartitionSource, new_multi_way_merger,
+};
 use super::parallel_sort_spill_helper::{ParallelSortSpillHelper, new_parallel_sort_spill_helper};
 use super::parallel_sort_worker::{
     ChunkReceiver, MERGE_CHECKPOINT_STRIDE, ParallelSortWorker, ResultSender,
-    new_parallel_sort_worker,
+    SharedWorkerSpillBuffers, WorkerSpillBuffers, new_parallel_sort_worker,
 };
 use super::sort_partition::{SortPartition, new_sort_partition};
-use super::sort_spill::SortPartitionSpillDiskAction;
+use super::sort_spill::{
+    ParallelSortSpillAction, SortPartitionSpillDiskAction, new_parallel_sort_spill_disk_action,
+};
 use super::sort_util::{
     ChunkWithMemoryUsage, DoneGuard, FinishCh, RowWithError, SharedSortedRowsIter, WaitGroup,
     err_fail_to_add_chunk, inject_parallel_sort_random_fail, new_finish_ch, new_sorted_rows_iter,
     process_panic_and_log,
 };
-use crate::exec::ExecCtx;
+use crate::exec::{ExecCtx, spawn_spill_blocking};
 use crate::final_detach::{FinalDetach, Owned, OwnedTask};
 use crate::internal::exec::executor::{
     self as exec, BaseExecutor, BaseExecutorV2, Executor, ret_types, try_new_cache_chunk,
@@ -130,6 +131,7 @@ pub struct Unparallel {
     /// sorted list.
     pub sort_partitions: Vec<SortPartition>,
     pub spill_action: Option<Arc<SortPartitionSpillDiskAction>>,
+    pub multi_way_merge: Option<MultiWayMerger<SortPartitionSource>>,
 }
 
 /// `SortExec.Parallel`: the channels, workers and merger of the parallel sort, made in
@@ -147,6 +149,8 @@ pub struct Parallel {
     fetcher_and_worker_syncer: Option<Arc<WaitGroup>>,
     /// A worker is `None` while its task runs (the task owns it) and after `Open`.
     workers: Vec<Option<ParallelSortWorker>>,
+    /// Worker-local sort buffers shared with `spill_helper` (`D01.10` SP5a).
+    worker_buffers: Vec<SharedWorkerSpillBuffers>,
 
     /// Each worker will put their results into the given iter.
     sorted_rows_iters: Vec<SharedSortedRowsIter>,
@@ -156,7 +160,7 @@ pub struct Parallel {
     result_channel: Option<mpsc::Receiver<RowWithError<RowHandle>>>,
 
     spill_helper: Option<Arc<ParallelSortSpillHelper>>,
-    // spillAction: not built (see `Open`).
+    spill_action: Option<Arc<ParallelSortSpillAction>>,
     /// The tasks Go starts as goroutines; `Close` awaits them (N3 3.5).
     tasks: ParallelTasks,
 }
@@ -240,6 +244,9 @@ pub struct SortExec {
     /// `tidb_executor_concurrency` when the executor was built: Go reads
     /// `e.Ctx().GetSessionVars().ExecutorConcurrency` in `Open`.
     executor_concurrency: i64,
+    /// Optional session-level memory tracker override for unit tests; production resolves
+    /// `ctx.session_mem_tracker()` in `open` / `switch_to_new_sort_partition` (`D01.10`).
+    pub(crate) session_mem_tracker: Option<Arc<Tracker>>,
     /// Set by [`SortExec::set_unparallel_for_test`].
     unparallel_for_test: bool,
     /// Tests: the sender handed to the next [`FinalDetach`], which sends once it has run and
@@ -284,6 +291,7 @@ pub fn new_sort_exec(
         expr_ctx,
         session_mem_bytes_limit,
         executor_concurrency,
+        session_mem_tracker: None,
         unparallel_for_test: false,
         #[cfg(test)]
         last_owner_gone_tx: parking_lot::Mutex::new(None),
@@ -324,6 +332,7 @@ impl SortExec {
     pub fn init_unparallel_mode_for_test(&mut self) {
         self.unparallel.idx = 0;
         self.unparallel.sort_partitions.clear();
+        self.unparallel.multi_way_merge = None;
     }
 
     // go: SortExec.appendResultToChunkInParallelMode L1 [M-CH, M-ROW]
@@ -349,27 +358,32 @@ impl SortExec {
         Ok(())
     }
 
-    // go: SortExec.appendResultToChunkInUnparallelMode L1
-    fn append_result_to_chunk_in_unparallel_mode(&mut self, req: &mut Chunk) -> Result<(), Error> {
+    // go: SortExec.appendResultToChunkInUnparallelMode L2 (async so spilled disk reads offload via BlockingPool)
+    async fn append_result_to_chunk_in_unparallel_mode(
+        &mut self,
+        ctx: &ExecCtx,
+        req: &mut Chunk,
+    ) -> Result<(), Error> {
         let sort_partition_list_len = self.unparallel.sort_partitions.len();
         if sort_partition_list_len == 0 {
             return Ok(());
         }
 
         if sort_partition_list_len == 1 {
-            self.one_partition_sorting(req)?;
+            self.one_partition_sorting(ctx, req).await?;
         } else {
-            self.external_sorting(req)?;
+            self.external_sorting(ctx, req).await?;
         }
         Ok(())
     }
 
-    // go: SortExec.onePartitionSorting L1
-    fn one_partition_sorting(&mut self, req: &mut Chunk) -> Result<(), Error> {
+    // go: SortExec.onePartitionSorting L2 (async disk chunk preload via BlockingPool when spilled)
+    async fn one_partition_sorting(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
         let partition = &mut self.unparallel.sort_partitions[0];
         partition.check_error()?;
 
         while !req.is_full() {
+            partition.reload_cursor_if_needed_async(ctx).await?;
             let Some(row) = partition.get_next_sorted_row()? else {
                 return Ok(());
             };
@@ -379,11 +393,61 @@ impl SortExec {
         Ok(())
     }
 
-    /// The multi-way merge of the partitions; more than one partition only comes from a
-    /// spill.
-    // glue: stub of SortExec.externalSorting, blocked-by:D01.10 (merging sort partitions spilled to disk)
-    fn external_sorting(&mut self, _req: &mut Chunk) -> Result<(), Error> {
-        Err(blocked("D01.10", "merging sort partitions spilled to disk"))
+    /// Multi-way merge of spilled (and optional final in-memory) partitions in unparallel mode.
+    // go: SortExec.externalSorting L2 (offloads disk-backed multi-way merge batches onto BlockingPool; shares SortPartitionCore with sort_partitions)
+    async fn external_sorting(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        // We only need to check error for the last partition as previous partitions
+        // have been checked when we call `switchToNewSortPartition` function.
+        if let Some(last) = self.unparallel.sort_partitions.last() {
+            last.check_error()?;
+        }
+
+        if self.unparallel.multi_way_merge.is_none() {
+            let source = SortPartitionSource {
+                sort_partitions: self
+                    .unparallel
+                    .sort_partitions
+                    .iter()
+                    .map(SortPartition::shallow_clone)
+                    .collect(),
+            };
+            let mut merger = new_multi_way_merger(source, self.sort_keys());
+            let (merger, init_res) = spawn_spill_blocking(ctx, move || {
+                let r = merger.init();
+                (merger, r)
+            })
+            .await?;
+            init_res?;
+            self.unparallel.multi_way_merge = Some(merger);
+        }
+
+        let need = req.required_rows().saturating_sub(req.num_rows());
+        if need == 0 {
+            return Ok(());
+        }
+
+        let mut merger = self
+            .unparallel
+            .multi_way_merge
+            .take()
+            .expect("external_sorting initialized multi_way_merge");
+        let (merger, batch_res) = spawn_spill_blocking(ctx, move || {
+            let mut rows = Vec::with_capacity(need);
+            for _ in 0..need {
+                match merger.next() {
+                    Ok(Some(row)) => rows.push(row),
+                    Ok(None) => break,
+                    Err(err) => return (merger, Err(err)),
+                }
+            }
+            (merger, Ok(rows))
+        })
+        .await?;
+        self.unparallel.multi_way_merge = Some(merger);
+        for row in batch_res? {
+            req.append_row(row.row());
+        }
+        Ok(())
     }
 
     // go: SortExec.fetchChunks L1
@@ -394,11 +458,10 @@ impl SortExec {
         self.fetch_chunks_parallel(ctx)
     }
 
-    /// Registering the partition's spill action on the session memory tracker
-    /// (`FallbackOldAndSetNewAction`) is left out: the Rust session has no memory tracker.
-    // go: SortExec.switchToNewSortPartition L2 (the spill action is not registered on the session tracker, see the comment in the body)
+    // go: SortExec.switchToNewSortPartition L1
     fn switch_to_new_sort_partition(
         &mut self,
+        ctx: &ExecCtx,
         fields: &[Arc<FieldType>],
         by_items_desc: &Arc<[bool]>,
         append_partition: bool,
@@ -435,7 +498,8 @@ impl SortExec {
             .expect("Open made the memory tracker");
         cur.get_mem_tracker().attach_to(mem_tracker)?;
         cur.get_mem_tracker().set_label(LabelForRowChunks)?;
-        self.unparallel.spill_action = Some(cur.action_spill());
+        let action = cur.action_spill();
+        self.unparallel.spill_action = Some(Arc::clone(&action));
         if self.enable_tmp_storage_on_oom {
             let disk_tracker = self
                 .disk_tracker
@@ -443,7 +507,13 @@ impl SortExec {
                 .expect("Open made the disk tracker");
             cur.get_disk_tracker().attach_to(disk_tracker)?;
             cur.get_disk_tracker().set_label(LabelForRowChunks)?;
-            // glue: blocked-by:D01.10 (e.Ctx().GetSessionVars().MemTracker.FallbackOldAndSetNewAction(e.Unparallel.spillAction): the spill to disk is not ported, and the session memory tracker it hangs on is not in the Rust session yet (exception A1; the missing session memory tracker is issue #344), so a sort never spills)
+            let session_tracker = self
+                .session_mem_tracker
+                .clone()
+                .or_else(|| ctx.session_mem_tracker());
+            if let Some(session_tracker) = session_tracker {
+                session_tracker.fallback_old_and_set_new_action(Some(action));
+            }
         }
         self.cur_partition = Some(cur);
         Ok(())
@@ -457,9 +527,10 @@ impl SortExec {
         Ok(())
     }
 
-    // go: SortExec.storeChunk L1 [M-ROW]
-    fn store_chunk(
+    // go: SortExec.storeChunk L2 (async safepoint checks cur_partition.is_spill_needed() and offloads spill_to_disk via BlockingPool [M-ROW])
+    async fn store_chunk(
         &mut self,
+        ctx: &ExecCtx,
         chk: Chunk,
         fields: &[Arc<FieldType>],
         by_items_desc: &Arc<[bool]>,
@@ -468,11 +539,18 @@ impl SortExec {
 
         let chk = Arc::new(chk);
         if !self.cur_partition_mut().add(&chk)? {
-            self.switch_to_new_sort_partition(fields, by_items_desc, true)?;
+            self.switch_to_new_sort_partition(ctx, fields, by_items_desc, true)?;
 
             if !self.cur_partition_mut().add(&chk)? {
                 return Err(err_fail_to_add_chunk());
             }
+        }
+        if self.cur_partition().is_spill_needed() {
+            let detach = self.final_detach.clone();
+            self.cur_partition_mut()
+                .spill_to_disk_async(ctx, detach)
+                .await?;
+            self.cur_partition().finish_spill_action();
         }
         Ok(())
     }
@@ -491,11 +569,25 @@ impl SortExec {
             .expect("invalid memory address or nil pointer dereference")
     }
 
-    // go: SortExec.handleCurrentPartitionBeforeExit L1
-    fn handle_current_partition_before_exit(&mut self) -> Result<(), Error> {
+    // go: SortExec.handleCurrentPartitionBeforeExit L2 (drains pending write-phase spill or transitions final sorted in-memory partition to ReadOnly)
+    async fn handle_current_partition_before_exit(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         self.check_error()?;
 
+        if self.cur_partition().is_spill_needed() {
+            let detach = self.final_detach.clone();
+            self.cur_partition_mut()
+                .spill_to_disk_async(ctx, detach)
+                .await?;
+            self.cur_partition().finish_spill_action();
+            return Ok(());
+        }
+
         self.cur_partition_mut().sort()?;
+        if !self.cur_partition().is_spill_triggered() {
+            let detach = self.final_detach.as_ref().map(Arc::downgrade);
+            self.cur_partition()
+                .mark_read_only(ctx.blocking_handle(), detach);
+        }
 
         Ok(())
     }
@@ -505,19 +597,20 @@ impl SortExec {
         let fields: Vec<Arc<FieldType>> = ret_types(self).to_vec();
         let by_items_desc: Arc<[bool]> = self.by_items.iter().map(|b| b.desc).collect();
 
-        self.switch_to_new_sort_partition(&fields, &by_items_desc, false)?;
+        self.switch_to_new_sort_partition(ctx, &fields, &by_items_desc, false)?;
 
         loop {
+            ctx.checkpoint().await?;
             let mut chk = try_new_cache_chunk(self.base.base.meta.all_children()[0].as_ref());
             exec::next(ctx, self.base.base.meta.children(0).as_mut(), &mut chk).await?;
             if chk.num_rows() == 0 {
                 break;
             }
 
-            self.store_chunk(chk, &fields, &by_items_desc)?;
+            self.store_chunk(ctx, chk, &fields, &by_items_desc).await?;
         }
 
-        self.handle_current_partition_before_exit()?;
+        self.handle_current_partition_before_exit(ctx).await?;
 
         let cur = self
             .cur_partition
@@ -570,6 +663,7 @@ impl SortExec {
                 .as_ref()
                 .expect("Open made the spill helper"),
         );
+        spill_helper.set_less_row_func(less_row.clone());
         let chunk_channel = Arc::clone(
             self.parallel
                 .chunk_channel
@@ -601,6 +695,7 @@ impl SortExec {
                 Arc::clone(&self.parallel.sorted_rows_iters[i]),
                 max_chunk_size,
                 Arc::clone(&spill_helper),
+                Arc::clone(&self.parallel.worker_buffers[i]),
                 ctx.clone(),
             );
             let worker = async move {
@@ -629,6 +724,7 @@ impl SortExec {
             finish_ch: finish_ch.clone(),
             mem_tracker,
             spill_helper: Arc::clone(&spill_helper),
+            final_detach: share.as_ref().map(Arc::downgrade),
         };
         self.parallel.tasks.fetcher = Some(spawner.run_in(
             &fetcher_waiter,
@@ -649,6 +745,7 @@ impl SortExec {
             finish_ch,
             spill_helper,
             max_chunk_size,
+            final_detach: share.as_ref().map(Arc::downgrade),
         };
         self.parallel.tasks.generator = Some(spawner.spawn(
             "parallel sort result generator",
@@ -699,6 +796,12 @@ impl SortExec {
     // go: SortExec.IsSpillTriggeredInOnePartitionForTest L1
     pub fn is_spill_triggered_in_one_partition_for_test(&self, idx: usize) -> bool {
         self.unparallel.sort_partitions[idx].is_spill_triggered()
+    }
+
+    /// `GetRowNumInOnePartitionDiskForTest`.
+    // go: SortExec.GetRowNumInOnePartitionDiskForTest L1
+    pub fn get_row_num_in_one_partition_disk_for_test(&self, idx: usize) -> i64 {
+        self.unparallel.sort_partitions[idx].num_row_in_disk_for_test()
     }
 
     /// `GetRowNumInOnePartitionMemoryForTest`.
@@ -780,38 +883,76 @@ impl Executor for SortExec {
     }
 
     /// Open implements the Executor Open interface.
-    ///
-    /// The statement's trackers are in the execution context (Go reads them from the session's
-    /// statement context); the spill limit and the worker count are the session values kept
-    /// when the executor was built. The sorted rows iterators are made before the merger that
-    /// reads them (Go fills the slice the merger shares after making it). The spill action is
-    /// not built: it is only registered with the session memory tracker, see the comment in
-    /// the body.
-    // go: SortExec.Open L2 (session values from the build; iterators made before the merger; no spill action, see the comment)
+    // go: SortExec.Open L2 (session values from build + live ctx.session_mem_tracker() wiring; resets & re-attaches trackers on reopen; iterators made before merger)
     async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        // Reopen without prior Close: retire prior spill actions and release stale partition/detach state.
+        if let Some(action) = self.unparallel.spill_action.take() {
+            action.set_finished();
+        }
+        if let Some(action) = self.parallel.spill_action.take() {
+            action.set_finished();
+        }
+        self.unparallel.multi_way_merge = None;
+        if let Some(mut cur) = self.cur_partition.take() {
+            let _ = cur.close();
+            cur.wait_for_background_spill().await;
+        }
+        for partition in &mut self.unparallel.sort_partitions {
+            let _ = partition.close();
+            partition.wait_for_background_spill().await;
+        }
+        self.unparallel.sort_partitions.clear();
+        if let Some(old_detach) = self.final_detach.take() {
+            let _ = old_detach.zero_and_detach();
+        }
+
         self.fetched = false;
         self.enable_tmp_storage_on_oom = EnableTmpStorageOnOOM.load(Ordering::SeqCst);
         let (finish_ch, _) = new_finish_ch();
         self.finish_ch = Some(finish_ch);
 
-        // To avoid duplicated initialization for TopNExec.
-        if self.mem_tracker.is_none() {
-            let mem_tracker = new_tracker(self.base.base.meta.id(), -1);
-            if let Some(stmt_tracker) = &ctx.stmt.mem_tracker {
-                mem_tracker.attach_to(stmt_tracker)?;
+        // Create or reset & re-attach trackers (handles reopen after Close's FinalDetach).
+        let mem_tracker = match &self.mem_tracker {
+            Some(mt) => {
+                mt.reset()?;
+                Arc::clone(mt)
             }
-            self.mem_tracker = Some(mem_tracker);
-            self.spill_limit = self.session_mem_bytes_limit / 10;
-            let disk_tracker = new_tracker(self.base.base.meta.id(), -1);
-            if let Some(stmt_tracker) = &ctx.stmt.disk_tracker {
-                disk_tracker.attach_to(stmt_tracker)?;
+            None => {
+                let mt = new_tracker(self.base.base.meta.id(), -1);
+                self.mem_tracker = Some(Arc::clone(&mt));
+                mt
             }
-            self.disk_tracker = Some(disk_tracker);
+        };
+        if let Some(stmt_tracker) = &ctx.stmt.mem_tracker {
+            mem_tracker.attach_to(stmt_tracker)?;
         }
+
+        let bytes_limit = self
+            .session_mem_tracker
+            .as_ref()
+            .map(|t| t.get_bytes_limit())
+            .or_else(|| ctx.session_mem_tracker().map(|t| t.get_bytes_limit()))
+            .filter(|&l| l > 0)
+            .unwrap_or(self.session_mem_bytes_limit);
+        self.spill_limit = bytes_limit / 10;
+
+        let disk_tracker = match &self.disk_tracker {
+            Some(dt) => {
+                dt.reset()?;
+                Arc::clone(dt)
+            }
+            None => {
+                let dt = new_tracker(self.base.base.meta.id(), -1);
+                self.disk_tracker = Some(Arc::clone(&dt));
+                dt
+            }
+        };
+        if let Some(stmt_tracker) = &ctx.stmt.disk_tracker {
+            disk_tracker.attach_to(stmt_tracker)?;
+        }
+
         // The guard of this run (`Close` runs and drops the guard of the run before).
-        if self.final_detach.is_none() {
-            self.final_detach = Some(self.new_final_detach());
-        }
+        self.final_detach = Some(self.new_final_detach());
 
         self.is_unparallel = false;
         if self.unparallel_for_test {
@@ -820,10 +961,14 @@ impl Executor for SortExec {
         if self.is_unparallel {
             self.unparallel.idx = 0;
             self.unparallel.sort_partitions.clear();
+            self.unparallel.multi_way_merge = None;
         } else {
-            let concurrency = self.executor_concurrency as usize;
+            let concurrency = self.executor_concurrency.max(1) as usize;
             self.parallel = Parallel::default();
             self.parallel.workers = (0..concurrency).map(|_| None).collect();
+            self.parallel.worker_buffers = (0..concurrency)
+                .map(|_| Arc::new(parking_lot::Mutex::new(WorkerSpillBuffers::default())))
+                .collect();
             let (chunk_channel_tx, chunk_channel) = mpsc::channel(concurrency);
             self.parallel.chunk_channel_tx = Some(chunk_channel_tx);
             self.parallel.chunk_channel = Some(Arc::new(tokio::sync::Mutex::new(chunk_channel)));
@@ -840,8 +985,32 @@ impl Executor for SortExec {
                 },
                 self.sort_keys(),
             ));
-            self.parallel.spill_helper = Some(Arc::new(new_parallel_sort_spill_helper()));
-            // glue: blocked-by:D01.10 (newParallelSortSpillDiskAction and, if e.enableTmpStorageOnOOM, e.Ctx().GetSessionVars().MemTracker.FallbackOldAndSetNewAction(e.Parallel.spillAction): the spill to disk is not ported, and the session memory tracker the action hangs on is not in the Rust session yet (exception A1; issue #344), so the parallel sort never spills)
+            let finish_rx = FinishCh::from_sender(
+                self.finish_ch
+                    .as_ref()
+                    .expect("Open made the finish channel"),
+            );
+            let spill_helper = Arc::new(new_parallel_sort_spill_helper(
+                self.parallel.worker_buffers.clone(),
+                Arc::clone(self.mem_tracker.as_ref().expect("Open made mem_tracker")),
+                Arc::clone(self.disk_tracker.as_ref().expect("Open made disk_tracker")),
+                ret_types(self).to_vec(),
+                finish_rx,
+                self.sort_keys(),
+                self.file_name_prefix_for_test.clone(),
+            ));
+            let spill_action = new_parallel_sort_spill_disk_action(Arc::clone(&spill_helper));
+            self.parallel.spill_helper = Some(spill_helper);
+            self.parallel.spill_action = Some(Arc::clone(&spill_action));
+            if self.enable_tmp_storage_on_oom {
+                let session_tracker = self
+                    .session_mem_tracker
+                    .clone()
+                    .or_else(|| ctx.session_mem_tracker());
+                if let Some(session_tracker) = session_tracker {
+                    session_tracker.fallback_old_and_set_new_action(Some(spill_action));
+                }
+            }
         }
 
         exec::open(ctx, self.base.base.meta.children(0).as_mut()).await
@@ -868,7 +1037,9 @@ impl Executor for SortExec {
 
         req.reset();
         if self.is_unparallel {
-            return self.append_result_to_chunk_in_unparallel_mode(req);
+            return self
+                .append_result_to_chunk_in_unparallel_mode(ctx, req)
+                .await;
         }
         self.append_result_to_chunk_in_parallel_mode(req).await
     }
@@ -889,11 +1060,20 @@ impl Executor for SortExec {
         if let Some(spill_action) = &self.unparallel.spill_action {
             spill_action.set_finished();
         }
+        if let Some(spill_action) = &self.parallel.spill_action {
+            spill_action.set_finished();
+        }
 
         let mut join_err: Option<Error> = None;
         if self.is_unparallel {
+            self.unparallel.multi_way_merge = None;
+            if let Some(mut cur) = self.cur_partition.take() {
+                cur.close()?;
+                cur.wait_for_background_spill().await;
+            }
             for partition in &mut self.unparallel.sort_partitions {
                 partition.close()?;
+                partition.wait_for_background_spill().await;
             }
         } else if self.finish_ch.is_some() {
             if !self.fetched {
@@ -922,7 +1102,9 @@ impl Executor for SortExec {
                 worker.reset()?;
             }
             self.parallel.merger = None;
-            // e.Parallel.spillAction is nil: it is not built (see Open).
+            if let Some(spill_action) = self.parallel.spill_action.take() {
+                spill_action.set_finished();
+            }
             if let Some(spill_helper) = &self.parallel.spill_helper {
                 spill_helper.close();
             }
@@ -971,10 +1153,23 @@ impl Drop for SortExec {
         if let Some(spill_action) = &self.unparallel.spill_action {
             spill_action.set_finished();
         }
+        if let Some(spill_action) = &self.parallel.spill_action {
+            spill_action.set_finished();
+        }
         self.parallel.tasks.abort_all();
+        self.unparallel.multi_way_merge = None;
+        for partition in &mut self.unparallel.sort_partitions {
+            let _ = partition.close();
+        }
         self.unparallel.sort_partitions.clear();
-        self.cur_partition = None;
+        if let Some(mut cur) = self.cur_partition.take() {
+            let _ = cur.close();
+        }
+        if let Some(spill_helper) = self.parallel.spill_helper.take() {
+            spill_helper.close();
+        }
         self.parallel.workers.clear();
+        self.parallel.worker_buffers.clear();
         self.parallel.sorted_rows_iters.clear();
         self.parallel.merger = None;
         self.parallel.chunk_channel = None;
@@ -1182,6 +1377,7 @@ struct ChunkFetcher {
     finish_ch: FinishCh,
     mem_tracker: Arc<Tracker>,
     spill_helper: Arc<ParallelSortSpillHelper>,
+    final_detach: Option<Weak<FinalDetach>>,
 }
 
 impl ChunkFetcher {
@@ -1193,17 +1389,20 @@ impl ChunkFetcher {
     // go: SortExec.fetchChunksFromChild L2 (a method of the fetcher task's state, which returns the child; failpoint SignalCheckpointForSort not ported: no failpoints [M-PANIC, M-CH])
     async fn run(mut self) -> Box<dyn Executor> {
         let ret = tidb_base::panic_guard::catch_unwind_future(self.fetch_loop()).await;
-        let r: Option<(Box<dyn Any + Send>, Option<String>)> = match ret {
-            Ok(Ok(())) => None,
-            Ok(Err(err)) => Some((Box::new(err), None)),
-            Err((payload, bt)) => Some((payload, bt)),
+        let (r, aborted) = match ret {
+            Ok(Ok(aborted)) => (None, aborted),
+            Ok(Err(err)) => (Some((Box::new(err) as Box<dyn Any + Send>, None)), true),
+            Err((payload, bt)) => (Some((payload, bt)), true),
         };
         if let Some((r, bt)) = r {
             process_panic_and_log(&self.result_channel, r, bt).await;
         }
 
         self.fetcher_and_worker_syncer.wait().await;
-        if let Err(err) = self.spill_remaining_rows_when_needed() {
+        if !aborted
+            && !self.finish_ch.is_closed()
+            && let Err(err) = self.spill_remaining_rows_when_needed().await
+        {
             let _ = self
                 .result_channel
                 .send(RowWithError {
@@ -1219,11 +1418,33 @@ impl ChunkFetcher {
         self.child
     }
 
-    /// The loop of `fetchChunksFromChild`. Returns the error Go panics with (a memory quota
-    /// exceeded while consuming); the other errors are sent here, as Go sends them.
+    /// The loop of `fetchChunksFromChild`. Returns `Ok(true)` if an error was already sent to
+    /// `result_channel` (so trailing spill is skipped), `Ok(false)` on normal EOF/finish, or
+    /// `Err` for the error Go panics with (a memory quota exceeded while consuming).
     // glue: the body of fetchChunksFromChild under its deferred recover (M-PANIC)
-    async fn fetch_loop(&mut self) -> Result<(), Error> {
+    async fn fetch_loop(&mut self) -> Result<bool, Error> {
         loop {
+            // D01.10 §3.4(4): park if a spill is active and execute any pending spill before
+            // fetching another chunk from child.
+            if self.spill_helper.is_in_spilling()
+                && !self
+                    .spill_helper
+                    .wait_for_spill_done(&mut self.finish_ch)
+                    .await
+            {
+                return Ok(false);
+            }
+            if let Err(err) = self.check_spill_and_execute().await {
+                let _ = self
+                    .result_channel
+                    .send(RowWithError {
+                        row: None,
+                        err: Some(err),
+                    })
+                    .await;
+                return Ok(true);
+            }
+
             let mut chk = try_new_cache_chunk(self.child.as_ref());
             if let Err(err) = exec::next(&self.ctx, self.child.as_mut(), &mut chk).await {
                 let _ = self
@@ -1233,7 +1454,7 @@ impl ChunkFetcher {
                         err: Some(err),
                     })
                     .await;
-                return Ok(());
+                return Ok(true);
             }
 
             let row_count = chk.num_rows();
@@ -1259,14 +1480,14 @@ impl ChunkFetcher {
             tokio::select! {
                 _ = self.finish_ch.closed() => {
                     self.fetcher_and_worker_syncer.done();
-                    return Ok(());
+                    return Ok(false);
                 }
                 sent = chunk_channel.send(chk_with_memory_usage) => {
                     if sent.is_err() {
                         // glue: every receiver is gone (the executor was dropped, which
                         // aborts this task too): nothing will process the chunk.
                         self.fetcher_and_worker_syncer.done();
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
             }
@@ -1279,27 +1500,39 @@ impl ChunkFetcher {
                         err: Some(err),
                     })
                     .await;
-                return Ok(());
+                return Ok(true);
             }
             inject_parallel_sort_random_fail(3);
         }
-        Ok(())
+        Ok(false)
     }
 
-    // go: SortExec.spillRemainingRowsWhenNeeded L2 (a method of the fetcher task's state)
-    fn spill_remaining_rows_when_needed(&self) -> Result<(), Error> {
+    // go: SortExec.spillRemainingRowsWhenNeeded L2 (async BlockingPool offload for spill_helper.spill)
+    async fn spill_remaining_rows_when_needed(&mut self) -> Result<(), Error> {
         if self.spill_helper.is_spill_triggered() {
-            return self.spill_helper.spill();
+            return self
+                .spill_helper
+                .spill_async(
+                    &self.ctx,
+                    self.final_detach.as_ref().and_then(Weak::upgrade),
+                )
+                .await;
         }
         Ok(())
     }
 
-    // go: SortExec.checkSpillAndExecute L2 (a method of the fetcher task's state [M-WG])
+    // go: SortExec.checkSpillAndExecute L2 (async BlockingPool offload for spill_helper.spill [M-WG])
     async fn check_spill_and_execute(&mut self) -> Result<(), Error> {
         if self.spill_helper.is_spill_needed() {
             // Wait for the stop of all workers
             self.fetcher_and_worker_syncer.wait().await;
-            return self.spill_helper.spill();
+            return self
+                .spill_helper
+                .spill_async(
+                    &self.ctx,
+                    self.final_detach.as_ref().and_then(Weak::upgrade),
+                )
+                .await;
         }
         Ok(())
     }
@@ -1318,6 +1551,7 @@ struct ResultGenerator {
     max_chunk_size: usize,
     /// `e.lessRow` (the merge of spilled rows reads it).
     less_row: SortKeys,
+    final_detach: Option<Weak<FinalDetach>>,
 }
 
 impl ResultGenerator {
@@ -1376,7 +1610,7 @@ impl ResultGenerator {
                 return;
             }
 
-            if let Err(err) = self.spill_sorted_rows_in_memory() {
+            if let Err(err) = self.spill_sorted_rows_in_memory().await {
                 self.send_error(err).await;
                 return;
             }
@@ -1389,8 +1623,16 @@ impl ResultGenerator {
 
     /// We call this function to generate result when sorted rows are in memory. Return true
     /// when spill is triggered.
-    // go: SortExec.generateResultFromMemory L2 (a method of the generator task's state; a time-sliced checkpoint every 100 merged rows [M-CH])
+    // go: SortExec.generateResultFromMemory L2 (a method of the generator task's state; awaits inSpilling if active; a time-sliced checkpoint every 100 merged rows [M-CH])
     async fn generate_result_from_memory(&mut self) -> Result<bool, Error> {
+        if self.spill_helper.is_in_spilling()
+            && !self
+                .spill_helper
+                .wait_for_spill_done(&mut self.finish_ch)
+                .await
+        {
+            return Ok(false);
+        }
         let Some(merger) = &mut self.merger else {
             // Sort has been closed
             return Ok(false);
@@ -1440,7 +1682,7 @@ impl ResultGenerator {
     }
 
     /// We call this function when sorted rows are in disk.
-    // go: SortExec.generateResultFromDisk L2 (a method of the generator task's state; the spilled chunk is shared by its rows [M-CH, M-ROW])
+    // go: SortExec.generateResultFromDisk L2 (a method of the generator task's state; disk chunk reads offloaded via BlockingPool [M-CH, M-ROW])
     async fn generate_result_from_disk(&mut self) -> Result<(), Error> {
         let sorted_rows_in_disk = self.spill_helper.sorted_rows_in_disk();
         let in_disk_num = sorted_rows_in_disk.len();
@@ -1450,10 +1692,14 @@ impl ResultGenerator {
 
         // Spill is triggered only once
         if in_disk_num == 1 {
-            let in_disk = &sorted_rows_in_disk[0];
+            let in_disk = Arc::clone(&sorted_rows_in_disk[0]);
             let chunk_num = in_disk.num_chunks();
             for i in 0..chunk_num {
-                let chk = Arc::new(in_disk.get_chunk(i)?);
+                self.ctx.checkpoint().await?;
+                let disk_ref = Arc::clone(&in_disk);
+                let chk = Arc::new(
+                    spawn_spill_blocking(&self.ctx, move || disk_ref.get_chunk(i)).await??,
+                );
 
                 inject_parallel_sort_random_fail(1);
 
@@ -1479,7 +1725,7 @@ impl ResultGenerator {
             .await
     }
 
-    // go: SortExec.generateResultWithMultiWayMerge L2 (a method of the generator task's state [M-CH])
+    // go: SortExec.generateResultWithMultiWayMerge L2 (a method of the generator task's state; batches disk merge reads on BlockingPool [M-CH])
     async fn generate_result_with_multi_way_merge(
         &mut self,
         sorted_rows_in_disk: Vec<Arc<super::sort_util::DataInDiskByChunks>>,
@@ -1492,38 +1738,71 @@ impl ResultGenerator {
             self.less_row.clone(),
         );
 
-        multi_way_merge.init()?;
+        let (mut multi_way_merge, init_res) = spawn_spill_blocking(&self.ctx, move || {
+            let r = multi_way_merge.init();
+            (multi_way_merge, r)
+        })
+        .await?;
+        init_res?;
 
+        let batch_size = self.max_chunk_size.max(1);
         loop {
-            let row = multi_way_merge.next()?;
+            self.ctx.checkpoint().await?;
+            let (m, batch_res) = spawn_spill_blocking(&self.ctx, move || {
+                let mut rows = Vec::with_capacity(batch_size);
+                for _ in 0..batch_size {
+                    match multi_way_merge.next() {
+                        Ok(Some(row)) => rows.push(row),
+                        Ok(None) => break,
+                        Err(err) => return (multi_way_merge, Err(err)),
+                    }
+                }
+                (multi_way_merge, Ok(rows))
+            })
+            .await?;
+            multi_way_merge = m;
 
-            let Some(row) = row else {
+            let rows = batch_res?;
+            if rows.is_empty() {
                 return Ok(());
-            };
+            }
 
-            let row = RowWithError {
-                row: Some(row),
-                err: None,
-            };
             let result_channel = self
                 .result_channel
                 .as_ref()
                 .expect("the result channel is open while the generator runs");
-            if !send_or_finish(&mut self.finish_ch, result_channel, row).await {
-                return Ok(());
+            for row in rows {
+                let row = RowWithError {
+                    row: Some(row),
+                    err: None,
+                };
+                if !send_or_finish(&mut self.finish_ch, result_channel, row).await {
+                    return Ok(());
+                }
+                inject_parallel_sort_random_fail(1);
             }
-            inject_parallel_sort_random_fail(1);
         }
     }
 
     /// Spill rows that are in memory.
-    // go: SortExec.spillSortedRowsInMemory L2 (a method of the generator task's state)
-    fn spill_sorted_rows_in_memory(&mut self) -> Result<(), Error> {
+    // go: SortExec.spillSortedRowsInMemory L2 (async BlockingPool offload; clears sorted_rows_iters immediately after spilling to free chunks)
+    async fn spill_sorted_rows_in_memory(&mut self) -> Result<(), Error> {
         let merger = self
             .merger
-            .as_mut()
+            .take()
             .expect("invalid memory address or nil pointer dereference");
-        self.spill_helper.spill_impl(merger)
+        let res = self
+            .spill_helper
+            .spill_merger_async(
+                &self.ctx,
+                merger,
+                self.final_detach.as_ref().and_then(Weak::upgrade),
+            )
+            .await;
+        for iter in &self.sorted_rows_iters {
+            iter.lock().reset(Vec::new());
+        }
+        res
     }
 }
 
@@ -1554,10 +1833,19 @@ mod generator_tests {
             )),
             sorted_rows_iters: runs,
             result_channel: Some(result_tx),
-            finish_ch,
-            spill_helper: Arc::new(new_parallel_sort_spill_helper()),
+            finish_ch: finish_ch.clone(),
+            spill_helper: Arc::new(new_parallel_sort_spill_helper(
+                Vec::new(),
+                new_tracker(-1, -1),
+                new_tracker(-1, -1),
+                Vec::new(),
+                finish_ch,
+                int_keys(),
+                String::new(),
+            )),
             max_chunk_size: 32,
             less_row: int_keys(),
+            final_detach: None,
         };
         let polls = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&polls);
