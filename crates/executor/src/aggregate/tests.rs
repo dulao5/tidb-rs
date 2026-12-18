@@ -3967,3 +3967,123 @@ async fn d0110_sp7_parallel_hash_agg_spill_issue_1248_1249_e2e_parity() {
     assert_eq!(ref3.len(), 500);
     assert_eq!(normalize_json(sp3), normalize_json(ref3));
 }
+
+/// Rule 17 regression test for `#1287`: dropping a parallel `HashAggExec` while a blocking
+/// spill thread holds `PartialSpillHandle.state.lock()` must NOT block the current single
+/// `Topology::NoSteal` worker, so a sibling query on the same worker stays within a tight
+/// latency bound, and the offloaded `spawn_blocking` teardown still closes and cleans up
+/// the spilled disk container once the spill thread releases the lock.
+#[test]
+fn d0110_sp7_drop_mid_spill_does_not_block_nosteal_worker() {
+    use std::time::{Duration, Instant};
+    use tidb_chunk::chunk_in_disk::new_data_in_disk_by_chunks;
+    use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
+
+    let rt = Runtime::new(RuntimeConfig {
+        topology: Topology::NoSteal,
+        worker_threads: 1,
+        ..Default::default()
+    })
+    .expect("build 1-worker NoSteal Runtime");
+    let pool = rt.pool().clone();
+
+    rt.block_on(async move {
+        let tps = child_types();
+        let mut sctx = parallel_ctx(2, 2);
+        let stmt_disk = new_tracker(42, -1);
+        sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+        let mut ectx = exec_ctx(&sctx);
+        ectx.pool = Some(pool.clone());
+
+        let aggs = [
+            desc(&sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false),
+            desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false),
+        ];
+        let input = batches(&[&[(1, 10.0), (2, 20.0)]]);
+        let (mut e, _, _) =
+            build_hash_agg(&sctx, input, None, vec![col(&tps[0], 0)], &aggs);
+        assert!(!e.is_unparallel_exec);
+
+        e.open(&ectx).await.unwrap();
+        assert!(
+            !e.partial_spill_handles.is_empty(),
+            "parallel HashAgg must register partial_spill_handles"
+        );
+
+        // Attach a real spilled DataInDiskByChunks so we also verify offloaded cleanup.
+        let spilled_io = Arc::new(new_data_in_disk_by_chunks(
+            &tps,
+            "hash_agg_drop_nonblocking_test".to_owned(),
+        ));
+        spilled_io.get_disk_tracker().attach_to(&stmt_disk).unwrap();
+        let sample_chk = batches(&[&[(1, 10.0), (2, 20.0)]]).pop().unwrap();
+        spilled_io.add(&sample_chk).unwrap();
+        assert!(
+            stmt_disk.bytes_consumed() > 0,
+            "spilled disk container must consume disk tracker bytes before drop"
+        );
+
+        let state_arc = Arc::clone(&e.partial_spill_handles[0].state);
+        {
+            let mut st = state_arc.lock();
+            st.spilled_chunks_io.push(Arc::clone(&spilled_io));
+        }
+
+        // Simulate an active BlockingPool spill holding `state.lock()` for 300ms.
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let spill_hold = Duration::from_millis(300);
+        let hold_state = Arc::clone(&state_arc);
+        let spill_thread = tokio::task::spawn_blocking(move || {
+            let _guard = hold_state.lock();
+            let _ = locked_tx.send(());
+            std::thread::sleep(spill_hold);
+        });
+        locked_rx.await.unwrap();
+
+        // Run both the executor drop and a sibling bypass task on the SAME 1-worker NoSteal pool.
+        let (drop_started_tx, drop_started_rx) = tokio::sync::oneshot::channel();
+        let drop_task = pool.spawn("drop_hash_agg", async move {
+            let _ = drop_started_tx.send(());
+            tokio::task::yield_now().await;
+            let t0 = Instant::now();
+            drop(e);
+            t0.elapsed()
+        });
+        let bypass_task = pool.spawn("bypass_sibling_query", async move {
+            let _ = drop_started_rx.await;
+            let t0 = Instant::now();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            t0.elapsed()
+        });
+
+        let drop_elapsed = drop_task.await.unwrap();
+        let bypass_elapsed = bypass_task.await.unwrap();
+
+        assert!(
+            drop_elapsed < Duration::from_millis(100),
+            "HashAggExec::drop blocked the NoSteal worker for {drop_elapsed:?} while spill held state.lock()"
+        );
+        assert!(
+            bypass_elapsed < Duration::from_millis(120),
+            "sibling task on 1-worker NoSteal pool stalled for {bypass_elapsed:?} behind HashAggExec::drop"
+        );
+
+        // Once the active spill thread finishes, the offloaded spawn_blocking cleanup must close
+        // the spilled file and return the disk tracker to 0.
+        spill_thread.await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while stmt_disk.bytes_consumed() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            stmt_disk.bytes_consumed(),
+            0,
+            "offloaded Drop cleanup must zero and detach spilled disk tracker"
+        );
+        assert_eq!(
+            spilled_io.get_disk_tracker().bytes_consumed(),
+            0,
+            "offloaded Drop cleanup must close spilled DataInDiskByChunks"
+        );
+    });
+}

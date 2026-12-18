@@ -173,7 +173,7 @@ pub struct HashAggExec {
     input_rx: Option<mpsc::Receiver<HashAggInput>>,
     partial_input_txs: Vec<mpsc::Sender<Chunk>>,
     partial_workers: Vec<HashAggPartialWorker>,
-    partial_spill_handles: Vec<PartialSpillHandle>,
+    pub(crate) partial_spill_handles: Vec<PartialSpillHandle>,
     final_workers: Vec<HashAggFinalWorker>,
     tasks: ParallelTasks,
 
@@ -241,15 +241,16 @@ impl Drop for HashAggExec {
         if let Some(action) = self.parallel_agg_spill_action.take() {
             action.set_finished();
         }
-        // 3. Non-blocking spill file teardown (offloads physical unlink/close to spawn_blocking).
+        // 3. Non-blocking spill file teardown (mark helper closed first so any active or queued
+        //    spill exits promptly; try_lock + spawn_blocking offload keeps NoSteal workers unblocked).
         if let Some(data_in_disk) = self.data_in_disk.take() {
             data_in_disk.mark_closed();
         }
-        for handle in self.partial_spill_handles.drain(..) {
-            handle.mark_closed_remaining_spilled_chunks_io();
-        }
         if let Some(helper) = self.spill_helper.take() {
             helper.mark_closed();
+        }
+        for handle in self.partial_spill_handles.drain(..) {
+            handle.mark_closed_remaining_spilled_chunks_io();
         }
         // 4. `self.final_detach` (last field) runs zero-and-detach once all aborted tasks also drop.
     }

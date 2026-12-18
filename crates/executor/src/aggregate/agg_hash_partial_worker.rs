@@ -156,6 +156,9 @@ impl PartialSpillHandle {
             .for_each_group(|key, partial_results| {
                 if seen.is_multiple_of(256) {
                     killer.handle_signal()?;
+                    if self.spill_helper.is_closed() {
+                        return Err(Error::plain("hash agg spill helper closed"));
+                    }
                 }
                 seen += 1;
 
@@ -210,11 +213,30 @@ impl PartialSpillHandle {
         }
     }
 
-    /// Non-blocking teardown for `HashAggExec::drop` (`N3 §3.5`): detaches trackers and
-    /// offloads physical `close`/`unlink` onto `spawn_blocking` when a runtime is active.
-    // glue: N3 §3.5 non-blocking Drop teardown
-    pub(crate) fn mark_closed_remaining_spilled_chunks_io(&self) {
-        let disks = self.take_spilled_chunks_io();
+    /// Non-blocking teardown for `HashAggExec::drop` (`N3 §3.5`): tries `state.try_lock()`
+    /// first so a `NoSteal` worker never blocks on an active spill thread holding `self.state`;
+    /// when contended, offloads the full teardown onto `spawn_blocking`. When uncontended,
+    /// detaches disk trackers immediately and offloads physical `close`/`unlink` onto
+    /// `spawn_blocking`.
+    // glue: N3 §3.5 non-blocking Drop teardown (try_lock + spawn_blocking offload)
+    pub(crate) fn mark_closed_remaining_spilled_chunks_io(self) {
+        let maybe_disks = self
+            .state
+            .try_lock()
+            .map(|mut st| std::mem::take(&mut st.spilled_chunks_io));
+        let disks = match maybe_disks {
+            Some(disks) => disks,
+            None => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(move || {
+                        self.close_remaining_spilled_chunks_io();
+                    });
+                } else {
+                    self.close_remaining_spilled_chunks_io();
+                }
+                return;
+            }
+        };
         if disks.is_empty() {
             return;
         }
@@ -229,6 +251,10 @@ impl PartialSpillHandle {
                     disk.close();
                 }
             });
+        } else {
+            for disk in disks {
+                disk.close();
+            }
         }
     }
 }
