@@ -198,6 +198,7 @@ planner 一侧（`matchPartialOrderProperty`、`handlePartialOrderTopN`、`Physi
 - 子执行器的行已按前缀有序。`loadChunksUntilTotalLimitForRankTopN` 读子执行器（不设 required rows，与 Go 相同），`findEndIdx` 找第 `Offset+Count` 行所在前缀组的结尾：之前的 chunk 整个保留，结尾所在的 chunk 截断（`TruncateTo`），之后不再读。`executeRankTopN` 对读到的行用同一个 pdqsort（`slices.SortFunc`，`tidb_base::gostd::sort::sort`）按完整排序键排序，输出 `[Offset, Offset+Count)`。
 - `getPrefixKeys`：前缀字符数为 -1 时用 `codec.EncodeHashChunkRowIdx`（`Open` 时取的语句 `typeCtx`）；否则按 `ranger.CutDatumByPrefixLen` 截到前缀长度，再取 collator 的 key。NULL 自成一组。
 - `executeRankTopN` 与 `executeTopN` 一样在执行器的 task 上直接运行，结果行进队列（§2 第 2 条）；Go 在 goroutine 里 `recover` 的 panic 这里没有（M-PANIC，§4 第 3 条）。
+- **排序的检查点**（Lydia 在 #1230 的评审 M1，维护者选方案 (a)）：普通 topn 的堆最多 `Offset+Count` 行，rank topn 读到的行却要到第 `Offset+Count` 行所在前缀组的结尾，前缀基数很低时就是整张表；Go 的一次 `slices.SortFunc` 在 Rust 里是一次不让出的 poll（评审在 20 万行同一前缀、`LIMIT 5` 上测到 debug 构建 1.64s 的 poll 停顿），违反 N3-A1 §3.1 第 5 条（不经过 `Next` 连续处理数据的循环要有检查点，点名了 sort）。做法照并行 sort 的 worker（§7，#371）：读到的行不超过 `RANK_TOP_N_ROWS_PER_BATCH`（= `MAX_SORTED_ROWS_PER_BATCH`，7680）时照 Go 一次排序，结果与 Go 逐行相同；超过时每 7680 行一批用同一个 pdqsort 排序，每批之后 `ctx.checkpoint()`（按时间片让出并检查 kill），再把各批归并（排序键相等时先取前面的批），归并每 100 行一个 `CheckpointStride` 检查点，只归并出 `executeRankTopN` 会输出的前 `totalLimit` 行。Q3 阻塞池只放真正阻塞的工作（N3-A1 §3.6），不用于 CPU 排序。检查点的 kill 错误进结果队列，与 `executeTopN` 的错误相同。
 - 维护者已定：rank topn 没有另建 `*Core` 类型（CLAUDE.md 第 14 条）：TopN 的已有结构没有 core/shell 之分，rank 路径是同步的装载之后的同步排序，没有 goroutine / channel 结构需要单独的 shell。
 
 ### 8.3 测试
@@ -205,8 +206,12 @@ planner 一侧（`matchPartialOrderProperty`、`handlePartialOrderTopN`、`Physi
 - `rank_top_n`：Go 的 `TestRankTopN`（`rank_topn_test.go`）。`utf8mb4_bin` 与 `utf8mb4_general_ci` 各两种用例：一个 14 字符的前缀键（按它排序），一个整列键（-1）加一个 12 字符的前缀键（按两列排序）；数据按 Go 的生成方式（`prefix前缀_<组号>_<随机后缀>`，大小写不敏感时一半行大写 `PREFIX`，每组 1–200 行，1000–9999 行，chunk 大小 32）。Go 每个用例随机取一组 offset / count，这里用固定的伪随机序列，每个用例跑 12 组（offset 0、count 0、行数以内与超过行数），用 Go 的结果检查器（按执行器的排序键排全部行，取 `[offset, offset+count)`，比较整行）。
 - `rank_top_n_stops_at_the_end_of_the_prefix`：前缀组结束后不再读子执行器（`findEndIdx` 截断 chunk、下一个 chunk 不读），NULL 前缀自成一组。
 - `rank_top_n_errors`：前缀键不是列（`Get unexpected expression`）、非字符串列取前缀（`Get nil collator at idx 0`）。
-- 端到端：§8.1 的语句及 `partial_order_topn.test` 中同类的查询，在本地 v8.5.8 集群上与 Go 对比（strict 模式）。
+- `findEndIdx` 的两个分支（评审 M2，两个变异都能被测出）：`rank_top_n_exact_fit_keeps_the_group_of_the_next_chunk`（一个 chunk 正好在第 `Offset+Count` 行结束、该行的前缀组延续到下一个 chunk：必须记下 `prevTruncateKeys`，下一个 chunk 在这一组之后截断）；`rank_top_n_binary_search_starts_after_the_limit_row`（同一个 chunk 中前缀 `a a a b c`、`LIMIT 4`：二分查找从 `idx` 开始，从 0 开始会把 chunk 截成 0 行）。
+- 分批排序：`rank_top_n_merges_the_sorted_batches`（3 批多一点、键互不相同，多组 offset / count，与 Go 的结果检查器比较）；`rank_top_n_sort_of_a_large_group_yields`（20 万行同一前缀、`LIMIT 5`，在插桩的 task 中运行（时间片 200µs，不受 tokio 预算影响）：最长的一次 poll 不到全部 poll 时间的五分之一；去掉每批之后的检查点时，最长的 poll 占 1.46s / 1.51s，测试失败）。
+- 端到端（本地 v8.5.8 集群，strict 模式，`SET GLOBAL tidb_opt_partial_ordered_index_for_topn = 'COST'`，逐字节比较行与列元数据）：`partial_order_topn.test` 的 48 条查询、两张 2 万行表（`utf8mb4_general_ci` 前缀 4、大小写混合与 NULL；`(int, utf8mb4_bin)` 前缀 3、多字节字符与 NULL）上 26 条、一张 20 万行同一前缀的表上 10 条（`LIMIT` 1–20000、offset 到 199990）：84 条中 82 条与 Go 相同，2 条（2 万行表上 `LIMIT 20000`，读到的行超过一批）只有排序键为 NULL 的相等行次序不同（§8.4 第 2 条）。release 构建上 20 万行同一前缀、`LIMIT 5`：TopN 556ms（同机 Go 1.2s，机器负载高），每批排序一次 poll 约 10–12ms（与并行 sort 的批相同，§7.8 第 9 条），不再有整段排序的停顿。
 
 ### 8.4 与 Go 的差异
 
-无新增差异；§4 第 3 条（不在 goroutine 里跑、没有 `recover`）同样适用于 `executeRankTopN`（`topn.go:685-703`）。
+1. §4 第 3 条（不在 goroutine 里跑、没有 `recover`）同样适用于 `executeRankTopN`（`topn.go:685-703`）。
+2. **分批排序与归并**（`topn.go:697`，§8.2）：读到的行超过 7680 行时，排序键完全相等的行之间的先后可能与 Go 的一次 pdqsort 不同（输出的行的集合和排序键的顺序相同；`[Offset, Offset+Count)` 的边界落在一串相等的行中间时，取到的是其中哪几行也可能不同，这几行的排序键相同）。Go 本身的这个次序取决于子执行器给出行的次序，而 rank topn 的子执行器是 IndexLookUp（表侧 `keep order:false`），各 task 完成的次序不固定，所以 Go 不保证这个次序（端到端对比中 Go 两次运行给出的次序相同，Rust 的 NULL 行次序与之不同，见 §8.3）。不超过 7680 行时与 Go 相同。只影响 ORDER BY 未定义的次序，不另立裁定；与 §7.6 并行 sort 的处理一致。
+3. **kill 的检查位置**：Go 的 rank topn 排序中不检查 kill；Rust 在每批排序之后和归并中按检查点检查（M-KILL），被 kill 的语句可能更早停下。

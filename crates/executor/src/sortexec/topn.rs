@@ -14,7 +14,8 @@
 //! - The rank top-n (`RankInfo`, a top-n over rows already ordered by a prefix of the sort
 //!   key: the planner's `PrefixCol` of the partial-order top-n) loads rows until the prefix
 //!   of the last needed row ends, then sorts them; `executeRankTopN` runs inline like
-//!   `executeTopN`.
+//!   `executeTopN`. Those rows can be the whole table, so more than one batch of them is
+//!   sorted in batches with checkpoints and merged (N3-A1 §3.1 item 5, spec §8.2).
 
 // Go identifiers for package constants (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
@@ -29,6 +30,7 @@ use tidb_base::blocked::blocked;
 use tidb_base::gostd::sort::sort;
 use tidb_base::mysql;
 use tidb_chunk::chunk::Chunk;
+use tidb_chunk::list::RowPtr;
 use tidb_chunk::row::Row;
 use tidb_codec::codec::encode_hash_chunk_row_idx;
 use tidb_expression::{Expr, ExprRef};
@@ -36,12 +38,14 @@ use tidb_memory::tracker::new_tracker;
 use tidb_parser::types::FieldType;
 use tidb_planner::core::physical_plans::PhysicalLimit;
 use tidb_planner::ranger::ranger::cut_datum_by_prefix_len;
+use tidb_runtime::CheckpointStride;
 use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
 use tidb_types::collate::{Collator, get_collator};
 use tidb_types::context::Context as TypeContext;
 use tidb_types::datum::{Datum, GoValue};
 
 use super::heap;
+use super::parallel_sort_worker::{MAX_SORTED_ROWS_PER_BATCH, MERGE_CHECKPOINT_STRIDE};
 use super::sort::{SortExec, SortKeys};
 use super::sort_util::RowWithError;
 use super::topn_chunk_heap::TopNChunkHeap;
@@ -53,6 +57,12 @@ use crate::internal::exec::executor::{
 
 /// `topNCompactionFactor`.
 const topNCompactionFactor: usize = 4;
+
+/// The rows the rank top-n sorts at once before a checkpoint (N3-A1 §3.1 item 5): the
+/// parallel sort's batch cap (`MAX_SORTED_ROWS_PER_BATCH`, #371). Up to this many loaded rows
+/// are sorted as Go does; more are sorted in batches and merged (spec §8.2).
+// glue: N3-A1 §3.1 item 5 (the batch of the rank top-n's sort, spec §8.2)
+pub const RANK_TOP_N_ROWS_PER_BATCH: usize = MAX_SORTED_ROWS_PER_BATCH;
 
 /// `truncateKey`: one prefix key of a row (`val` is the key's bytes, Go's string).
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -205,7 +215,7 @@ impl TopNExec {
             }
 
             // Go runs it on a goroutine; here it runs inline (see the file comment).
-            self.execute_rank_top_n();
+            self.execute_rank_top_n(ctx).await;
         } else {
             if let Err(err) = self.load_chunks_until_total_limit(ctx).await {
                 self.close_result_channel();
@@ -543,29 +553,94 @@ impl TopNExec {
 
     /// Runs on the executor's task (Go: a goroutine started by `fetchChunks`); the result
     /// queue is closed when it returns, as Go's deferred `close`.
-    // go: TopNExec.executeRankTopN L2 (runs inline, no recover; see the file comment [M-GO, M-CH, M-PANIC])
-    fn execute_rank_top_n(&mut self) {
-        // The input rows are prefix-ordered, it's
-        // unnecessary to receive more chunks as we
-        // have received all chunks now.
-        let chk_heap = self.heap_mut();
-        let mut row_ptrs = std::mem::take(&mut chk_heap.row_ptrs);
-        sort(&mut row_ptrs, |&a, &b| {
-            chk_heap.key_columns_compare(a, b) < 0
-        });
-        chk_heap.row_ptrs = row_ptrs;
+    ///
+    /// The loaded rows run to the end of the limit row's prefix group, which can be the whole
+    /// table, so the one `slices.SortFunc` of Go would run without a checkpoint (N3-A1 §3.1
+    /// item 5). Up to [`RANK_TOP_N_ROWS_PER_BATCH`] rows are sorted as Go does; more are
+    /// sorted in batches with a checkpoint after each and merged (`sort_rank_top_n_rows`), and
+    /// the kill error of a checkpoint goes to the result queue.
+    // go: TopNExec.executeRankTopN L2 (runs inline, no recover; more rows than one batch are sorted in batches and merged with checkpoints, spec §8.2 [M-GO, M-CH, M-PANIC, M-KILL])
+    async fn execute_rank_top_n(&mut self, ctx: &ExecCtx) {
+        'body: {
+            // The input rows are prefix-ordered, it's
+            // unnecessary to receive more chunks as we
+            // have received all chunks now.
+            if let Err(err) = self.sort_rank_top_n_rows(ctx).await {
+                self.result_channel.push_back(RowWithError {
+                    row: None,
+                    err: Some(err),
+                });
+                break 'body;
+            }
 
-        let row_count = self.heap().row_ptrs.len() as isize;
-        while self.heap().idx < self.heap().total_limit as isize && self.heap().idx < row_count {
-            let ptr = self.heap().row_ptrs[self.heap().idx as usize];
-            self.result_channel.push_back(RowWithError {
-                row: Some(ptr),
-                err: None,
-            });
-            self.heap_mut().idx += 1;
+            let row_count = self.heap().row_ptrs.len() as isize;
+            while self.heap().idx < self.heap().total_limit as isize && self.heap().idx < row_count
+            {
+                let ptr = self.heap().row_ptrs[self.heap().idx as usize];
+                self.result_channel.push_back(RowWithError {
+                    row: Some(ptr),
+                    err: None,
+                });
+                self.heap_mut().idx += 1;
+            }
         }
         // defer: close(e.resultChannel)
         self.close_result_channel();
+    }
+
+    /// `slices.SortFunc(e.chkHeap.rowPtrs, e.chkHeap.keyColumnsCompare)` of
+    /// `executeRankTopN`, with checkpoints. Up to one batch of rows: Go's sort (the same
+    /// pdqsort). More: each batch of [`RANK_TOP_N_ROWS_PER_BATCH`] rows is sorted with a
+    /// checkpoint after it (as the parallel sort's batches, #371), then the sorted batches are
+    /// merged (a row of an earlier batch first among equal keys) with a checkpoint every
+    /// [`MERGE_CHECKPOINT_STRIDE`] rows, until the `totalLimit` rows `executeRankTopN` can emit
+    /// (`rowPtrs` keeps only those). Rows with equal sort keys may then come in another order
+    /// than Go's single sort (spec §8.4).
+    // glue: N3-A1 §3.1 item 5 (the checkpoints of the rank top-n's sort, spec §8.2)
+    async fn sort_rank_top_n_rows(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        let mut row_ptrs = std::mem::take(&mut self.heap_mut().row_ptrs);
+        if row_ptrs.len() <= RANK_TOP_N_ROWS_PER_BATCH {
+            let chk_heap = self.heap();
+            sort(&mut row_ptrs, |&a, &b| {
+                chk_heap.key_columns_compare(a, b) < 0
+            });
+            self.heap_mut().row_ptrs = row_ptrs;
+            return Ok(());
+        }
+
+        let mut runs: Vec<&[RowPtr]> = Vec::new();
+        for batch in row_ptrs.chunks_mut(RANK_TOP_N_ROWS_PER_BATCH) {
+            let chk_heap = self.heap();
+            sort(batch, |&a, &b| chk_heap.key_columns_compare(a, b) < 0);
+            ctx.checkpoint().await?;
+        }
+        for batch in row_ptrs.chunks(RANK_TOP_N_ROWS_PER_BATCH) {
+            runs.push(batch);
+        }
+
+        let want = (self.heap().total_limit).min(row_ptrs.len() as u64) as usize;
+        let mut merged = Vec::with_capacity(want);
+        let mut cursors = vec![0usize; runs.len()];
+        let mut stride = CheckpointStride::new(MERGE_CHECKPOINT_STRIDE);
+        while merged.len() < want {
+            stride.checkpoint(ctx).await?;
+            let chk_heap = self.heap();
+            let mut min_run: Option<usize> = None;
+            for (r, run) in runs.iter().enumerate() {
+                let Some(&ptr) = run.get(cursors[r]) else {
+                    continue;
+                };
+                match min_run {
+                    Some(m) if chk_heap.key_columns_compare(ptr, runs[m][cursors[m]]) >= 0 => {}
+                    _ => min_run = Some(r),
+                }
+            }
+            let m = min_run.expect("fewer rows than totalLimit are left in the batches");
+            merged.push(runs[m][cursors[m]]);
+            cursors[m] += 1;
+        }
+        self.heap_mut().row_ptrs = merged;
+        Ok(())
     }
 
     /// Return true when spill is triggered.

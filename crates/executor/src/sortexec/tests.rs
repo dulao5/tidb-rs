@@ -964,6 +964,192 @@ async fn rank_top_n_stops_at_the_end_of_the_prefix() {
     assert_eq!(nexts.load(Ordering::SeqCst), 1);
 }
 
+/// A one-column-key rank top-n case: a `utf8mb4_bin` key with a prefix of `prefix_len`
+/// chars and a BIGINT, ordered by both.
+fn one_key_rank_case(prefix_len: isize) -> RankTopNCase {
+    RankTopNCase {
+        row_count: 0,
+        cols: vec![
+            tidb_types::field_type::new_field_type_with_collation(
+                TypeVarString,
+                "utf8mb4_bin",
+                255,
+            ),
+            new_field_type(TypeLonglong),
+        ],
+        order_by_idx: vec![0, 1],
+        truncate_key_prefix_char_counts: vec![prefix_len],
+    }
+}
+
+fn rank_rows(case: &RankTopNCase, keys: &[&str]) -> Chunk {
+    let mut data = chunk::new(&case.cols, keys.len(), keys.len());
+    for (i, k) in keys.iter().enumerate() {
+        data.append_string(0, k.as_bytes());
+        data.append_int64(1, i as i64);
+    }
+    data
+}
+
+async fn run_rank_top_n(
+    vars: &SessionVars,
+    case: &RankTopNCase,
+    data: &Chunk,
+    offset: u64,
+    count: u64,
+) -> (Vec<String>, usize) {
+    let child = rank_data_source(vars, &case.cols, data.clone());
+    let nexts = Arc::clone(&child.nexts);
+    let mut exe = build_rank_top_n_exec(vars, case, child.exec, offset, count);
+    let (ctx, _) = exec_ctx();
+    exe.open(&ctx).await.unwrap();
+    let result = execute(&mut exe, &ctx).await.unwrap();
+    exe.close().await.unwrap();
+    let keys = result
+        .iter()
+        .flat_map(|c| {
+            (0..c.num_rows())
+                .map(move |i| String::from_utf8_lossy(c.get_row(i).get_string(0)).into_owned())
+        })
+        .collect();
+    (keys, nexts.load(Ordering::SeqCst))
+}
+
+/// `findEndIdx`'s exact fit: the first chunk ends at the limit row (`Offset+Count` = 4), so
+/// its prefix key is kept (`prevTruncateKeys`) and the next chunk is cut after that prefix
+/// group, whose rows sort before the limit row.
+#[tokio::test]
+async fn rank_top_n_exact_fit_keeps_the_group_of_the_next_chunk() {
+    let vars = vars(4);
+    let case = one_key_rank_case(2);
+    let data = rank_rows(
+        &case,
+        &[
+            "aa1", "aa2", "ab9", "ab8", "ab1", "ab2", "ac0", "ac1", "ad0",
+        ],
+    );
+    let (keys, nexts) = run_rank_top_n(&vars, &case, &data, 0, 4).await;
+    assert_eq!(keys, vec!["aa1", "aa2", "ab1", "ab2"]);
+    // The second chunk is cut after "ab2"; the third is never read.
+    assert_eq!(nexts, 2);
+}
+
+/// `findEndIdx`'s binary search starts at the row after the limit row (`idx`): with the
+/// prefix groups `a a a b c` in one chunk and `Offset+Count` = 4, the chunk is cut after
+/// the `b` group.
+#[tokio::test]
+async fn rank_top_n_binary_search_starts_after_the_limit_row() {
+    let vars = vars(8);
+    let case = one_key_rank_case(1);
+    let data = rank_rows(&case, &["a3", "a1", "a2", "b1", "c1"]);
+    let (keys, nexts) = run_rank_top_n(&vars, &case, &data, 0, 4).await;
+    assert_eq!(keys, vec!["a1", "a2", "a3", "b1"]);
+    assert_eq!(nexts, 1);
+}
+
+/// `n` rows of one prefix group (prefix of 1 char, all `p...`) with distinct keys in a
+/// scrambled order.
+fn one_group_rows(case: &RankTopNCase, n: usize) -> Chunk {
+    let keys: Vec<String> = (0..n)
+        .map(|i| format!("p{:07}", (i * 7919) % 1_000_003))
+        .collect();
+    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    rank_rows(case, &refs)
+}
+
+/// More rows than one batch (`RANK_TOP_N_ROWS_PER_BATCH`) in the limit row's prefix group:
+/// the batches are sorted and merged, and the result is Go's (the keys are distinct, so the
+/// order is fixed).
+#[tokio::test]
+async fn rank_top_n_merges_the_sorted_batches() {
+    tidb_types::collate::set_new_collation_enabled_for_test(true);
+    let vars = vars(1024);
+    let case = one_key_rank_case(1);
+    let data = one_group_rows(&case, 3 * super::topn::RANK_TOP_N_ROWS_PER_BATCH + 17);
+    for (offset, count) in [
+        (0, 5),
+        (100, 20_000),
+        (7000, 1000),
+        (0, 30_000),
+        (23_000, 100),
+    ] {
+        let child = rank_data_source(&vars, &case.cols, data.clone());
+        let mut exe = build_rank_top_n_exec(&vars, &case, child.exec, offset, count);
+        let (ctx, _) = exec_ctx();
+        exe.open(&ctx).await.unwrap();
+        let result = execute(&mut exe, &ctx).await.unwrap();
+        exe.close().await.unwrap();
+        check_rank_top_n(&exe, &data, &result, offset, count);
+    }
+}
+
+/// Records the longest poll and the total polling time of the future it wraps.
+struct PollTimes<F> {
+    inner: std::pin::Pin<Box<F>>,
+    times: Arc<parking_lot::Mutex<(std::time::Duration, std::time::Duration, usize)>>,
+}
+
+impl<F: std::future::Future> std::future::Future for PollTimes<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        let start = std::time::Instant::now();
+        let out = self.inner.as_mut().poll(cx);
+        let elapsed = start.elapsed();
+        let mut t = self.times.lock();
+        t.0 = t.0.max(elapsed);
+        t.1 += elapsed;
+        t.2 += 1;
+        out
+    }
+}
+
+/// The sort of a large prefix group yields (N3-A1 §3.1 item 5): 200k rows of one group and
+/// `LIMIT 5` (the case where Go sorts the whole table) in an instrumented task with a
+/// 200 µs time slice. The task is unconstrained (no tokio budget). Sorted at once, the sort
+/// is one poll that takes most of the task's time; sorted in batches with a checkpoint after
+/// each (26 batches), no poll takes more than a fifth of it.
+#[test]
+fn rank_top_n_sort_of_a_large_group_yields() {
+    use super::sort_util::yield_test::runtime;
+    tidb_types::collate::set_new_collation_enabled_for_test(true);
+    let rt = runtime();
+    let pool = rt.pool().clone();
+    let vars = vars(1024);
+    let case = one_key_rank_case(1);
+    let data = one_group_rows(&case, 200_000);
+    let child = rank_data_source(&vars, &case.cols, data.clone());
+    let mut exe = build_rank_top_n_exec(&vars, &case, child.exec, 0, 5);
+    let times = Arc::new(parking_lot::Mutex::new(Default::default()));
+    let recorded = Arc::clone(&times);
+    let (exe, result) = rt.block_on(async move {
+        pool.spawn(
+            "test-rank-top-n",
+            tokio::task::unconstrained(PollTimes {
+                inner: Box::pin(async move {
+                    let (ctx, _) = exec_ctx();
+                    exe.open(&ctx).await.unwrap();
+                    let result = execute(&mut exe, &ctx).await.unwrap();
+                    exe.close().await.unwrap();
+                    (exe, result)
+                }),
+                times: recorded,
+            }),
+        )
+        .await
+        .unwrap()
+    });
+    check_rank_top_n(&exe, &data, &result, 0, 5);
+    let (longest, total, polls) = *times.lock();
+    assert!(
+        longest * 5 < total,
+        "the longest poll took {longest:?} of {total:?} ({polls} polls)"
+    );
+}
+
 /// A prefix key that is not a column fails as Go's (`Get unexpected expression`), and a
 /// prefix of a non-string key has no collator (`Get nil collator at idx 0`).
 #[tokio::test]
