@@ -10112,6 +10112,36 @@ mod kill_and_guard_tests {
 
     #[test]
     fn stmt_metrics_text_max_ts_point_get_commits_prepared_does_not() {
+        const ISOLATED_ENV: &str = "POC_SESSION_STMT_METRICS_ISOLATED";
+        if std::env::var_os(ISOLATED_ENV).is_none() {
+            // Run in an isolated child process so parallel `poc-session` tests that commit
+            // general optimistic transactions cannot bump the process-global Prometheus counter
+            // `tidb_session_transaction_duration_seconds_count` between our reads (issue #1232).
+            let exe = std::env::current_exe().expect("locate current test binary");
+            let output = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "kill_and_guard_tests::stmt_metrics_text_max_ts_point_get_commits_prepared_does_not",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(ISOLATED_ENV, "1")
+                .output()
+                .expect("spawn isolated stmt_metrics test subprocess");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "isolated stmt_metrics test failed (status={}):\nstdout:\n{stdout}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(
+                stdout.contains("1 passed; 0 failed"),
+                "expected isolated subprocess to run 1 test, got stdout:\n{stdout}"
+            );
+            return;
+        }
+
         let txn_commits = || -> f64 {
             let text = tidb_metrics::gather_text();
             text.lines()
@@ -10142,5 +10172,31 @@ mod kill_and_guard_tests {
         sm.finish(Duration::from_micros(40));
         assert_eq!(txn_commits() - before_prep, 0.0);
         assert_eq!(sm.last_sql_type(), Some(StmtType::Select));
+    }
+
+    #[test]
+    fn stmt_metrics_isolated_from_concurrent_global_txn_commits() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let noise = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                tidb_metrics::transaction(Duration::from_micros(1), true);
+                std::thread::yield_now();
+            }
+        });
+
+        let result = std::panic::catch_unwind(|| {
+            for _ in 0..3 {
+                stmt_metrics_text_max_ts_point_get_commits_prepared_does_not();
+            }
+        });
+        stop.store(true, Ordering::Relaxed);
+        noise.join().expect("noise thread panicked");
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
