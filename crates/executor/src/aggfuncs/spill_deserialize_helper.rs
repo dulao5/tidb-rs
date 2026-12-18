@@ -50,6 +50,19 @@ pub(crate) fn new_deserialize_helper<'a>(
 }
 
 impl<'a> DeserializeHelper<'a> {
+    /// Advances to the next row and returns its [`PosAndBuf`] cursor for `go-bug-fixed`
+    /// aggregate deserializers (`dulao5/tidb-rs#1248`).
+    // glue: tidb-rs#1248 cursor accessor for go-bug-fixed partial result deserializers
+    pub(crate) fn next_row_pab(&mut self) -> Option<&mut PosAndBuf<'a>> {
+        if self.read_row_index < self.total_row_cnt {
+            self.pab.reset(self.column, self.read_row_index);
+            self.read_row_index += 1;
+            Some(&mut self.pab)
+        } else {
+            None
+        }
+    }
+
     // go: deserializeHelper.deserializePartialResult4Count L1
     pub(crate) fn deserialize_partial_result4_count(
         &mut self,
