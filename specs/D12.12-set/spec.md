@@ -1,6 +1,6 @@
 # D12.12 系统变量 `SET` 与其余简单语句移出原型（新栈）：spec
 
-状态：待评审（2026-12-18，仅 spec PR；评审通过后再起 SET1 实现 PR）。基线：Go TiDB v8.5.8（`8b857efa2`）。
+状态：待评审（2026-12-18，仅 spec PR；评审通过后再起 SET1 实现 PR）。2026-12-18 补入维护者决定（§7）：`SET GLOBAL` 维持不支持、SET3 暂不做；反向同步钩子按规则 13 允许。基线：Go TiDB v8.5.8（`8b857efa2`）。
 依据：[CONSTITUTION.md](../../CONSTITUTION.md)（第一条 Go v8.5.8 是规格、第四条 3 边界桩、第五条 不支持就报错、第九条 决定权）、[CLAUDE.md](../../CLAUDE.md)（规则 3 边界桩、11 生产调用方、13 原型冻结、15 WIP 上限、20 spec 由谁写）、[D12.12-prepare spec](../D12.12-prepare/spec.md)（用户变量 `SET @var` 已在新栈，PREPARE1）、[D05.1 spec](../D05.1-sysvar/spec.md)、[D05.2 spec](../D05.2-sessionvars/spec.md)、[D06.5 spec](../D06.5-domain/spec.md) §8（集群全局变量缓存）、[VS1 计划](../VS1-vertical-slice/plan.md) §4.1（原型与新会话的状态同步）。任务表：[tasks.md](tasks.md)。
 
 ---
@@ -27,7 +27,7 @@
 
    tracker 最近一次 integrationtest 汇总（`data/rs_run.tsv`，2026-10-30，用户变量 SET 移植之前）记 `b_set_rejected` **2599** 条 / 141 个文件；其中用户变量部分已由 PREPARE1 消除，剩余主体就是上表第二行的 1390 条。被拒的 `SET` 还会让同文件后续读语句在 B 侧以错误的会话设置执行，形成连带的 `mismatch`/`unsupported`。
 4. **切片**（每片非测试代码 ≤ 约 1k 行，见 §4）：SET1 会话级 SET 走新栈（原型能照办的变量 + `SET NAMES/CHARSET` + `SET TRANSACTION`）→ SET2 其余会话级变量 + 原型回退护栏 → SET3 `SET GLOBAL` → 删除原型 SET 与正向同步。`tidb_snapshot`、`tx_read_ts`、`tidb_read_staleness`、`tidb_enable_external_ts_read` 归 stale-read 切片（D05.4 staleread spec SR4–SR6），本 spec 只留接口。
-5. **需要负责人决定的事项**：见 §7.1（`SET GLOBAL` 持久化变量的去留：沿用 #58 的"不支持"或改为写 `mysql.global_variables`）。SET1、SET2 不需要负责人决定。
+5. **需要负责人决定的事项**：无。`SET GLOBAL` 持久化变量维持负责人 #58 的决定（不支持，tidb-rs 不写 `mysql.global_variables`），SET3 暂不做（维护者 2026-12-18，见 §7）。
 
 ---
 
@@ -85,7 +85,7 @@
 |---|---|---:|---|---|
 | SET1 | §3.1 全部移植 + §3.2 路由器放行（原型能照办的变量、`SET NAMES/CHARSET`、`SET TRANSACTION`）+ 反向同步 | 约 600（执行器约 220、规划器约 60、路由器与原型反向同步约 300） | 1226 + 69 + 19 条语句改由新栈执行（今天已经成功，结果不变）；计数上 strict 模式下这 1300 余条语句从"原型执行"变为"新栈执行" | 原型 `SET` 对这些变量的执行与 `sync::sync_set` 中对应分支（SET2 后可整体删除） |
 | SET2 | 其余会话变量放行 + §3.3 回退护栏 | 约 300 | 1390 条 `b_set_rejected` → 成功；134 个文件中后续读语句不再以错误会话设置执行（连带的 mismatch 实测后在 PR 报告） | 原型 `check_set` 的会话变量分支与 `diverged` / `pending_defaults`（删除） |
-| SET3 | `SET GLOBAL`：实例作用域变量（hook 已移植）；持久化变量按 §7.1 的决定 | 约 200（选项 a）/ 约 600（选项 b，另需写路径内部 SQL 与 etcd 通知） | 373 条中实例作用域部分；其余按决定 | 原型 `supports_global_instance_set` 与 `SET GLOBAL` 分支；之后原型 `SET` 整体删除 |
+| SET3（暂不做） | `SET GLOBAL`：持久化变量维持 #58 不支持；实例作用域变量何时移出原型另行排期 | — | — | 在 SET3 之前原型保留 `SET GLOBAL` 分支（`supports_global_instance_set`） |
 | stale-read（不在本 spec） | `tidb_snapshot`、`tx_read_ts`、`tidb_read_staleness`、`tidb_enable_external_ts_read` | — | 由 D05.4 staleread spec SR4–SR6 负责 | — |
 
 **其余简单语句（`buildSimple` 桩）**：`USE` 已在新栈。`GRANT`/`REVOKE`/`CREATE|DROP|ALTER|RENAME USER`/`CREATE|DROP ROLE`/`SET PASSWORD`/`SET [DEFAULT] ROLE`（合计约 990 条）、`FLUSH`（8 条，多为 `FLUSH PRIVILEGES` / 统计信息）、`BRIE`、`LOCK/UNLOCK TABLES` 都是写路径或集群级动作，在只读阶段属于**阶段延后**（规则 15），不放进本 spec 的切片；`buildSimple` 桩保持并把说明改为"写路径 / ACL，阶段延后"。`SET ROLE` 改变本会话的活动角色、是读路径可达的，但依赖权限模块 D04.1 的角色图，单独登记到 D04.1。执行器的系统会话池 `get_sys_session` / `release_sys_session` 的 Go 调用方是 `SHOW` / `ADMIN` / `GRANT` / infoschema，与 `SET` 无关（Go 的 `SET GLOBAL` 走 `session.SetGlobalSysVar` 自己的内部 SQL），归 SHOW 与 infoschema 读取器的后续切片，本 spec 不处理。
@@ -111,10 +111,13 @@
 
 ### 7.1 需要负责人决定
 
-- **`SET GLOBAL` 持久化变量（SET3）**：(a) 维持负责人 #58 的决定：tidb-rs 上返回 `1235`，用户到 Go 节点执行（推荐：只读阶段不开写事务，混合集群一致性由 Go 节点单点写保证）；(b) 移植 `replaceGlobalVariablesTableValue` + etcd 通知，tidb-rs 也能写。SET1、SET2 不依赖这一决定。
+无。原先列出的 `SET GLOBAL` 持久化变量问题已有负责人决定 #58（只读阶段不支持），维护者 2026-12-18 确认沿用，见 §7.2。
 
 ### 7.2 维护者已定
 
+- （2026-12-18）`SET GLOBAL` 维持负责人 #58 的决定：持久化变量返回 `1235`，tidb-rs **不写** `mysql.global_variables`、不写 etcd `/tidb/sysvars`；SET3 暂不在范围内。混合集群中全局变量只由 Go 节点写，tidb-rs 经 `sysvar_loader` 读取，两侧一致（§5.1 选项 a）。
+- （2026-12-18）§3.2 的新→原型反向同步钩子（`PocEngine` 新方法与原型侧实现）按规则 13 允许：它是"移除原型职责的代码"（原型不再执行会话级 `SET`，只接收结果），与 `USE` 的 `set_db_from_new` 同一模式。
+- SET1 中 `SET` 部分失败的处理：Go `SetExecutor.Next` 遇错即返回、之前的赋值保留（`set.go:55-110`）；新栈照此执行，路由器把新会话中**所有**被该语句触及的变量（无论成功与否）的当前值回写原型，两侧不会分叉。
 - 切片 SET1→SET2→SET3 的顺序与范围；stale-read 四个变量归 D05.4 staleread spec。
 - 计划期边界函数 `set_stmt_unported` 由规划器与路由器共用。
 - 新会话是会话变量的唯一事实来源，原型只接收反向同步；原型的 `SET` 执行代码在 SET2 后删除会话分支，SET3 后整体删除。
