@@ -9,8 +9,8 @@
 //! - [`sort_partition`]: `sortPartition`, the rows of one partition, sorted in memory.
 //! - [`topn`] / [`topn_chunk_heap`]: `TopNExec` and its row heap.
 //! - [`sort_util`]: shared helpers and the cursor over spilled chunks.
-//! - [`sort_spill`] / [`topn_spill`]: spill actions for `SortExec` (active via D01.10 SP5a) and
-//!   `TopNExec` (wired in D01.10 SP5b).
+//! - [`sort_spill`] / [`topn_spill`] / [`topn_worker`]: spill actions and workers for `SortExec`
+//!   (D01.10 SP5a) and `TopNExec` (D01.10 SP5b).
 //! - [`heap`]: Go's `container/heap`.
 
 pub mod heap;
@@ -24,6 +24,7 @@ pub mod sort_util;
 pub mod topn;
 pub mod topn_chunk_heap;
 pub mod topn_spill;
+pub mod topn_worker;
 
 pub use sort::{SortExec, SortKeys};
 pub use topn::TopNExec;
@@ -32,3 +33,5 @@ pub use topn::TopNExec;
 mod spill_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod topn_spill_tests;

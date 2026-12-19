@@ -261,7 +261,7 @@ pub struct SortExec {
     /// (made by `Open`, run and dropped by `Close`; every task of the parallel sort holds a
     /// share too). It must stay the **last field**: fields are dropped in declaration order,
     /// so the executor's share goes only after everything else it owns.
-    final_detach: Option<Arc<FinalDetach>>,
+    pub(super) final_detach: Option<Arc<FinalDetach>>,
 }
 
 /// A sort executor of `by_items` over the base executor `base` (Go's composite literal in
@@ -1320,7 +1320,7 @@ fn join_error(e: tokio::task::JoinError) -> Error {
 
 /// Where the tasks of the parallel sort are spawned (mapping rule M-GO): the `ExecPool` of
 /// the execution context, or the current tokio runtime when the context has none.
-struct Spawner {
+pub(super) struct Spawner {
     pool: Option<tidb_runtime::pool::ExecPool>,
     handle: Option<tokio::runtime::Handle>,
 }
@@ -1329,7 +1329,7 @@ impl Spawner {
     /// Fails outside a tokio runtime when the context has no pool (Go can always start a
     /// goroutine; nothing is spawned then).
     // glue: M-GO
-    fn new(ctx: &ExecCtx) -> Result<Spawner, Error> {
+    pub(super) fn new(ctx: &ExecCtx) -> Result<Spawner, Error> {
         if let Some(pool) = &ctx.pool {
             return Ok(Spawner {
                 pool: Some(pool.clone()),
@@ -1364,7 +1364,7 @@ impl Spawner {
     /// `util.WaitGroupWrapper.Run`: `wg` counts the task until it ends (also when it panics
     /// or is cancelled).
     // glue: util.WaitGroupWrapper.Run as a task (M-GO, M-WG)
-    fn run_in<T: Send + 'static>(
+    pub(super) fn run_in<T: Send + 'static>(
         &self,
         wg: &Arc<WaitGroup>,
         name: &'static str,
