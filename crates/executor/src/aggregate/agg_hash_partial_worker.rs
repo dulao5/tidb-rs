@@ -1,46 +1,271 @@
 //! go-file: pkg/executor/aggregate/agg_hash_partial_worker.go
 //!
-//! Partial worker of parallel `HashAggExec` (D12.3 part B2). The worker is a shell (N6 step 1,
-//! Rule 14 split): channels, the input chunk, error reporting and stats; the synchronous
-//! `updatePartialResult` is in [`HashAggPartialCore`].
+//! Partial worker of parallel `HashAggExec` (`D12.3` parts B2 & C, `D01.10` SP7). The worker
+//! is a shell (N6 step 1, Rule 14 split): channels, the input chunk, error reporting, stats,
+//! and spill coordination; the synchronous `updatePartialResult` is in [`HashAggPartialCore`].
 //!
 //! Mapping differences from Go (spec §4):
 //! - `giveBackCh` carries `HashAggInput { chk, worker_idx }` back to the fetcher (worker
 //!   index instead of a channel sender so dropping `partial_input_txs` in the fetcher closes
 //!   every partial worker's input channel, spec §4.3).
-//! - `partialResultsBuffer` and the memory accounting: see [`HashAggPartialCore`].
+//! - Spillable worker state (`core`, `tmp_chks_for_spill`, `serialize_helpers`,
+//!   `spilled_chunks_io`, `alloc`) lives in a shared `Arc<parking_lot::Mutex<PartialSpillState>>`
+//!   (never locked across `.await`) so `HashAggExec::spill` can offload per-worker
+//!   `spill_data_to_disk()` onto `BlockingPool` once `inflight_chunk_sync` reaches 0, without
+//!   holding a raw pointer to the moved worker task (`D01.10 §3.4`).
 //! - Failpoint hooks (`intestDuringPartialWorkerRun`, `intestBeforePartialWorkerRun`, spec
-//!   §2.4) are not ported; spill-to-disk methods (`prepareForSpill`, `spillDataToDisk`,
-//!   `spillDataToDiskImpl`, `spillRemainingDataToDisk`) belong to Part C (D01.10).
+//!   §2.4) are not ported.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicI64;
 use std::time::Instant;
 
+use parking_lot::Mutex;
 use tidb_base::Error;
+use tidb_chunk::ColAlloc;
 use tidb_chunk::chunk::Chunk;
-use tidb_chunk::chunk_in_disk::DataInDiskByChunks;
+use tidb_chunk::chunk_in_disk::{DataInDiskByChunks, new_data_in_disk_by_chunks};
+use tidb_memory::TrackedAlloc;
+use tidb_memory::sqlkiller::SqlKiller;
 use tidb_runtime::{DoneGuard, WaitGroup};
 use tokio::sync::mpsc;
 
+use crate::aggfuncs::{AggFunc, SerializeHelper, new_serialize_helper};
 use crate::exec::ExecCtx;
 
 use super::agg_hash_base_worker::{BaseHashAggWorker, wait_finish};
-use super::agg_hash_executor::HashAggInput;
+use super::agg_hash_executor::{HashAggInput, nil_agg_func};
 use super::agg_hash_final_worker::AfFinalResult;
-use super::agg_spill::ParallelHashAggSpillHelper;
+use super::agg_spill::{ParallelHashAggSpillHelper, spilledPartitionNum};
 use super::agg_util::{
-    recovery_hash_agg, try_recycle_buffer, update_exec_time, update_wait_time, update_worker_time,
+    murmur3_sum32, recovery_hash_agg, try_recycle_buffer, update_exec_time, update_wait_time,
+    update_worker_time,
 };
 use super::core::{AggCtx, CoreErr, HashAggPartialCore, KernelTable};
+
+/// Spillable partial-worker state shared with `HashAggExec::fetch_child_data` via
+/// [`PartialSpillHandle`] (never locked across `.await`).
+pub(crate) struct PartialSpillState {
+    /// The synchronous algorithm state (group tables, group keys, evaluation state).
+    pub(crate) core: HashAggPartialCore,
+    pub(crate) is_spill_prepared: bool,
+    pub(crate) tmp_chks_for_spill: Vec<Chunk>,
+    pub(crate) serialize_helpers: SerializeHelper,
+    pub(crate) spilled_chunks_io: Vec<Arc<DataInDiskByChunks>>,
+    pub(crate) alloc: TrackedAlloc,
+}
+
+impl PartialSpillState {
+    // glue: construct shared spill state for a HashAggPartialWorker
+    pub(crate) fn new(core: HashAggPartialCore, alloc: TrackedAlloc) -> Self {
+        Self {
+            core,
+            is_spill_prepared: false,
+            tmp_chks_for_spill: Vec::new(),
+            serialize_helpers: new_serialize_helper(),
+            spilled_chunks_io: Vec::new(),
+            alloc,
+        }
+    }
+}
+
+/// Handle passed to `HashAggExec::fetch_child_data` so `HashAggExec::spill` can serialize and
+/// flush each partial worker's `partial_results_map` on `BlockingPool` once
+/// `inflight_chunk_sync` reaches 0.
+#[derive(Clone)]
+pub(crate) struct PartialSpillHandle {
+    pub(crate) state: Arc<Mutex<PartialSpillState>>,
+    pub(crate) agg_funcs: Vec<Option<Arc<dyn AggFunc>>>,
+    pub(crate) exec_alloc: TrackedAlloc,
+    pub(crate) spill_helper: Arc<ParallelHashAggSpillHelper>,
+    pub(crate) file_name_prefix_for_test: String,
+}
+
+impl PartialSpillHandle {
+    // go: HashAggPartialWorker.prepareForSpill L2 (returns Result on disk tracker attach or closed helper; initializes 256 DataInDiskByChunks lazily)
+    fn prepare_for_spill(&self, st: &mut PartialSpillState) -> Result<(), Error> {
+        if self.spill_helper.is_closed() {
+            return Err(Error::plain("hash agg spill helper closed"));
+        }
+        if !st.is_spill_prepared {
+            st.tmp_chks_for_spill = Vec::with_capacity(spilledPartitionNum);
+            st.spilled_chunks_io = Vec::with_capacity(spilledPartitionNum);
+            let disk_tracker = self.spill_helper.disk_tracker();
+            for _ in 0..spilledPartitionNum {
+                st.tmp_chks_for_spill
+                    .push((self.spill_helper.get_new_spill_chunk_func)());
+                let in_disk = Arc::new(new_data_in_disk_by_chunks(
+                    &self.spill_helper.spill_chunk_field_types,
+                    self.file_name_prefix_for_test.clone(),
+                ));
+                if let Some(dt) = &disk_tracker {
+                    in_disk.get_disk_tracker().attach_to(dt)?;
+                }
+                st.spilled_chunks_io.push(in_disk);
+            }
+            st.is_spill_prepared = true;
+        }
+        Ok(())
+    }
+
+    // go: HashAggPartialWorker.spillDataToDisk L2 (failpointError not ported: no failpoints; runs inside BlockingPool [N3 §3.6])
+    pub(crate) fn spill_data_to_disk(&self, killer: &SqlKiller) -> Result<(), Error> {
+        self.spill_data_to_disk_impl(killer)
+    }
+
+    // go: HashAggPartialWorker.spillDataToDiskImpl L2 (RAII post-spill map reset + A1 TrackedAlloc flush; checks SqlKiller [M-PANIC, A1])
+    fn spill_data_to_disk_impl(&self, killer: &SqlKiller) -> Result<(), Error> {
+        let mut st = self.state.lock();
+        if st.core.partial_results_map.is_empty() {
+            return Ok(());
+        }
+
+        // Always reset partial_results_map and flush TrackedAlloc on exit (even on error),
+        // matching Go's defer cleanup.
+        struct MapResetGuard<'a> {
+            st: &'a mut PartialSpillState,
+            exec_alloc: &'a TrackedAlloc,
+        }
+        impl Drop for MapResetGuard<'_> {
+            // glue: Go defer clear partialResultsMap + flush A1 TrackedAlloc (worker + shared aggfunc alloc)
+            fn drop(&mut self) {
+                let alloc = ColAlloc::Tracked(self.st.alloc.clone());
+                self.st.core.partial_results_map.reset_empty(alloc);
+                self.st.alloc.flush();
+                self.exec_alloc.flush();
+            }
+        }
+        let guard = MapResetGuard {
+            st: &mut st,
+            exec_alloc: &self.exec_alloc,
+        };
+
+        self.prepare_for_spill(guard.st)?;
+
+        let agg_funcs = &self.agg_funcs;
+        let key_col_idx = agg_funcs.len();
+        let PartialSpillState {
+            core,
+            tmp_chks_for_spill,
+            serialize_helpers,
+            spilled_chunks_io,
+            ..
+        } = &mut *guard.st;
+
+        let mut seen: usize = 0;
+        core.partial_results_map
+            .for_each_group(|key, partial_results| {
+                if seen.is_multiple_of(256) {
+                    killer.handle_signal()?;
+                    if self.spill_helper.is_closed() {
+                        return Err(Error::plain("hash agg spill helper closed"));
+                    }
+                }
+                seen += 1;
+
+                let partition_num = (murmur3_sum32(key) as usize) % spilledPartitionNum;
+                if tmp_chks_for_spill[partition_num].is_full() {
+                    spilled_chunks_io[partition_num].add(&tmp_chks_for_spill[partition_num])?;
+                    tmp_chks_for_spill[partition_num].reset();
+                }
+
+                for (i, agg_func) in agg_funcs.iter().enumerate() {
+                    nil_agg_func(agg_func)?.serialize_partial_result(
+                        &partial_results[i],
+                        &mut tmp_chks_for_spill[partition_num],
+                        serialize_helpers,
+                    );
+                }
+
+                tmp_chks_for_spill[partition_num].append_bytes(key_col_idx, key);
+                Ok(())
+            })?;
+
+        Self::spill_remaining_data_to_disk(guard.st)
+    }
+
+    /// Some tmp chunks may not be full, so we need to manually trigger the spill action.
+    // go: HashAggPartialWorker.spillRemainingDataToDisk L1
+    fn spill_remaining_data_to_disk(st: &mut PartialSpillState) -> Result<(), Error> {
+        for i in 0..spilledPartitionNum {
+            if st.tmp_chks_for_spill[i].num_rows() > 0 {
+                st.spilled_chunks_io[i].add(&st.tmp_chks_for_spill[i])?;
+                st.tmp_chks_for_spill[i].reset();
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes ownership of this worker's spilled disk containers for transfer to
+    /// [`ParallelHashAggSpillHelper::add_list_in_disks`].
+    // glue: transfer worker.spilledChunksIO to spillHelper in fetchChildData cleanup
+    pub(crate) fn take_spilled_chunks_io(&self) -> Vec<Arc<DataInDiskByChunks>> {
+        std::mem::take(&mut self.state.lock().spilled_chunks_io)
+    }
+
+    /// Closes any remaining spilled disk containers owned by this worker on error/cancel.
+    // glue: error-path disk cleanup in fetchChildData defer
+    pub(crate) fn close_remaining_spilled_chunks_io(&self) {
+        let disks = self.take_spilled_chunks_io();
+        for disk in disks {
+            disk.close();
+            let _ =
+                tidb_memory::tracker::Tracker::zero_and_detach_keeping_max(disk.get_disk_tracker());
+        }
+    }
+
+    /// Non-blocking teardown for `HashAggExec::drop` (`N3 §3.5`): tries `state.try_lock()`
+    /// first so a `NoSteal` worker never blocks on an active spill thread holding `self.state`;
+    /// when contended, offloads the full teardown onto `spawn_blocking`. When uncontended,
+    /// detaches disk trackers immediately and offloads physical `close`/`unlink` onto
+    /// `spawn_blocking`.
+    // glue: N3 §3.5 non-blocking Drop teardown (try_lock + spawn_blocking offload)
+    pub(crate) fn mark_closed_remaining_spilled_chunks_io(self) {
+        let maybe_disks = self
+            .state
+            .try_lock()
+            .map(|mut st| std::mem::take(&mut st.spilled_chunks_io));
+        let disks = match maybe_disks {
+            Some(disks) => disks,
+            None => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(move || {
+                        self.close_remaining_spilled_chunks_io();
+                    });
+                } else {
+                    self.close_remaining_spilled_chunks_io();
+                }
+                return;
+            }
+        };
+        if disks.is_empty() {
+            return;
+        }
+        for disk in &disks {
+            disk.mark_closed();
+            let _ =
+                tidb_memory::tracker::Tracker::zero_and_detach_keeping_max(disk.get_disk_tracker());
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                for disk in disks {
+                    disk.close();
+                }
+            });
+        } else {
+            for disk in disks {
+                disk.close();
+            }
+        }
+    }
+}
 
 /// `HashAggPartialWorker` indicates the partial workers of parallel hash agg execution,
 /// the number of which is controlled by `tidb_hashagg_partial_concurrency`.
 pub struct HashAggPartialWorker {
     pub(crate) base: BaseHashAggWorker,
     pub(crate) worker_id: usize,
-    /// The synchronous algorithm state (group tables, group keys, evaluation state).
-    pub(crate) core: HashAggPartialCore,
+    /// Shared spillable algorithm state (group tables, group keys, spill buffers).
+    pub(crate) state: Arc<Mutex<PartialSpillState>>,
 
     pub(crate) input_rx: mpsc::Receiver<Chunk>,
     pub(crate) output_txs: Vec<mpsc::Sender<KernelTable>>,
@@ -49,14 +274,10 @@ pub struct HashAggPartialWorker {
     /// Transmits `HashAggInput` back to the data fetcher.
     pub(crate) give_back_tx: mpsc::Sender<HashAggInput>,
 
-    #[allow(dead_code)] // Retained for Part C spill.
-    pub(crate) partial_results_map_mem: AtomicI64,
-
     /// Input chunk swapped with chunks received from the fetcher.
     pub(crate) chk: Chunk,
 
     pub(crate) spill_helper: Arc<ParallelHashAggSpillHelper>,
-    pub(crate) spilled_chunks_io: Vec<Arc<DataInDiskByChunks>>,
 
     pub(crate) inflight_chunk_sync: Arc<WaitGroup>,
 }
@@ -70,7 +291,7 @@ impl HashAggPartialWorker {
         }
     }
 
-    // go: HashAggPartialWorker.fetchChunkAndProcess L2 (async; DoneGuard for inflightChunkSync; no failpoints)
+    // go: HashAggPartialWorker.fetchChunkAndProcess L2 (async; parks on Notify while InSpilling outside DoneGuard; DoneGuard for inflightChunkSync; no failpoints)
     async fn fetch_chunk_and_process(
         &mut self,
         ctx: &ExecCtx,
@@ -79,6 +300,15 @@ impl HashAggPartialWorker {
     ) -> bool {
         if self.spill_helper.check_error() {
             *has_error = true;
+            return false;
+        }
+
+        // Park outside DoneGuard while a spill is active (`D01.10 §3.4(4)`).
+        if !self
+            .spill_helper
+            .wait_for_the_end_of_spill(&mut self.base.finish_ch)
+            .await
+        {
             return false;
         }
 
@@ -107,16 +337,18 @@ impl HashAggPartialWorker {
         }
 
         let exec_start = Instant::now();
-        let final_concurrency = self.core.partial_results_map.len();
-        let agg = AggCtx {
-            agg_funcs: &self.base.agg_funcs,
-            alloc: &self.base.alloc,
-            mem_tracker: &self.base.mem_tracker,
+        let update_res = {
+            let mut st = self.state.lock();
+            let final_concurrency = st.core.partial_results_map.len();
+            let agg = AggCtx {
+                agg_funcs: &self.base.agg_funcs,
+                alloc: &self.base.alloc,
+                mem_tracker: &self.base.mem_tracker,
+            };
+            st.core
+                .update_partial_result(ctx, &self.chk, &agg, final_concurrency)
         };
-        match self
-            .core
-            .update_partial_result(ctx, &self.chk, &agg, final_concurrency)
-        {
+        match update_res {
             Ok(()) => {}
             Err(CoreErr::Regular(err)) => {
                 *has_error = true;
@@ -124,9 +356,9 @@ impl HashAggPartialWorker {
                 return false;
             }
             Err(CoreErr::MemQuota(err)) => {
-                // Go's Consume panics and is recovered by recoveryHashAgg: reports the error
-                // to globalOutputCh without calling spillHelper.setError() or setting hasError
-                // (consistent with fetchChildData and spec §4.5).
+                // Mark spill_helper errored so fetcher skips redundant EOF spill on an already-failed
+                // query, then report the quota error on globalOutputCh.
+                self.spill_helper.set_error();
                 tokio::select! {
                     _ = wait_finish(&mut self.base.finish_ch) => {}
                     _ = self.global_output_tx.send(AfFinalResult::err(err)) => {}
@@ -195,12 +427,20 @@ impl HashAggPartialWorker {
         self.finalize_worker_process(need_shuffle, final_concurrency, has_error)
             .await;
 
-        // Close any spilled disk handles (empty in Part B) and drop any unshuffled maps so
-        // TrackedAlloc returns their bytes before signalling Done.
-        for disk in self.spilled_chunks_io.drain(..) {
-            disk.close();
+        // Close any leftover spilled disk handles and drop any unshuffled maps so TrackedAlloc
+        // returns their bytes before signalling Done.
+        {
+            let mut st = self.state.lock();
+            for disk in st.spilled_chunks_io.drain(..) {
+                disk.close();
+                let _ = disk.get_disk_tracker().detach();
+            }
+            st.tmp_chks_for_spill.clear();
+            st.core.partial_results_map.clear();
+            st.alloc.flush();
+            let core = &mut st.core;
+            try_recycle_buffer(&mut core.partial_results_buffer, &mut core.group_key_buf);
         }
-        self.core.partial_results_map.clear();
         self.base.alloc.flush();
 
         let _ = self.base.mem_tracker.consume(-self.chk.memory_usage());
@@ -209,16 +449,11 @@ impl HashAggPartialWorker {
         // Drop output senders before Done so partialOutputChs close once the last worker exits.
         self.output_txs.clear();
         drop(wg_guard);
-
-        try_recycle_buffer(
-            &mut self.core.partial_results_buffer,
-            &mut self.core.group_key_buf,
-        );
     }
 
     // go: HashAggPartialWorker.shuffleIntermData L2 (async mpsc send with finishCh select, M-CH)
     async fn shuffle_interm_data(&mut self, final_concurrency: usize) {
-        let maps = self.core.take_partitions();
+        let maps = self.state.lock().core.take_partitions();
         for (i, map) in maps.into_iter().take(final_concurrency).enumerate() {
             tokio::select! {
                 _ = wait_finish(&mut self.base.finish_ch) => return,

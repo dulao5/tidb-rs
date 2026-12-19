@@ -273,7 +273,7 @@ impl QueryCtx for LifecycleCtx {
         let up = UserPrivileges::new("", "", Arc::clone(&self.driver.priv_handle));
         up.get_user_resources(auth_user, auth_host)
     }
-    fn auth(
+    async fn auth(
         &mut self,
         user: &UserIdentity,
         auth_data: &[u8],
@@ -290,7 +290,7 @@ impl QueryCtx for LifecycleCtx {
                     if auth_data.is_empty() { "NO" } else { "YES" }
                 ))
             })?;
-        up.connection_verification(
+        up.connection_verification_async(
             user,
             &auth_user,
             &auth_host,
@@ -299,7 +299,8 @@ impl QueryCtx for LifecycleCtx {
             None,
             is_unix_socket,
             None,
-        )?;
+        )
+        .await?;
         let mut bound = user.clone();
         bound.auth_username = auth_user;
         bound.auth_hostname = auth_host;

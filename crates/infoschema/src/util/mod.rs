@@ -3,3 +3,4 @@
 
 pub mod generatedexpr;
 pub mod misc;
+pub mod rowdecoder;

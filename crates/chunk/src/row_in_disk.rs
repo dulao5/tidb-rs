@@ -19,6 +19,7 @@ use std::borrow::Borrow;
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::RwLock;
 use tidb_base::{Error, errors};
@@ -65,6 +66,7 @@ pub struct DataInDiskByRows {
     /// race on process-wide global config. `None` in production.
     temp_dir_override: Option<PathBuf>,
     encrypt_override: Option<bool>,
+    closed: AtomicBool,
     inner: RwLock<DataInDiskByRowsInner>,
 }
 
@@ -77,6 +79,7 @@ pub fn new_data_in_disk_by_rows<F: Borrow<FieldType>>(field_types: &[F]) -> Data
         disk_tracker: new_tracker(LabelForChunkDataInDiskByRows, -1),
         temp_dir_override: None,
         encrypt_override: None,
+        closed: AtomicBool::new(false),
         inner: RwLock::new(DataInDiskByRowsInner {
             num_rows_of_each_chunk: Vec::new(),
             row_num_of_each_chunk_first_row: Vec::new(),
@@ -170,7 +173,13 @@ impl DataInDiskByRows {
                 "chunk appended to List should have at least 1 row",
             ));
         }
+        if self.closed.load(Ordering::Acquire) {
+            return Err(errors::new("DataInDiskByRows is closed"));
+        }
         let mut inner = self.inner.write();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(errors::new("DataInDiskByRows is closed"));
+        }
         if inner.data_file.is_none() {
             self.init_disk_file(&mut inner)?;
         }
@@ -328,9 +337,10 @@ impl DataInDiskByRows {
     }
 
     /// Close releases the disk resource (both `dataFile` and `offsetFile`).
-    // go: DataInDiskByRows.Close L2 (delegates fd close, unlink, and DiskTracker release to SpillFile RAII)
+    // go: DataInDiskByRows.Close L2 (delegates fd close, unlink, and DiskTracker release to SpillFile RAII; marks closed so subsequent Add errors without creating a new file)
     pub fn close(&self) -> Result<(), Error> {
         let mut inner = self.inner.write();
+        self.closed.store(true, Ordering::Release);
         if let Some(mut df) = inner.data_file.take() {
             let _ = df.close();
         }
@@ -536,7 +546,13 @@ impl DiskFormatRow {
     // go: diskFormatRow.toRow L2 (returns (row_idx, Chunk) using ElemBuf::write; handles 0-column virtual rows [M-ROW])
     fn to_row(&self, fields: &[FieldType], chk: Option<Chunk>) -> Result<(usize, Chunk), Error> {
         let mut chk = match chk {
-            Some(c) if !c.is_full() => c,
+            Some(c) if !c.is_full() => {
+                debug_assert!(
+                    c.sel().is_none(),
+                    "DiskFormatRow::to_row expects an unselected destination chunk"
+                );
+                c
+            }
             _ => new_chunk_with_capacity(fields, 1024),
         };
         if fields.is_empty() {
@@ -615,7 +631,7 @@ impl<'a, R: ReadAt> ReaderWithCache<'a, R> {
 
 impl<R: ReadAt> ReadAt for ReaderWithCache<'_, R> {
     /// ReadAt reads bytes at `off`, transparently serving any unflushed tail from `self.cache`.
-    // go: ReaderWithCache.ReadAt L2 (Rust ReadAt returns Ok(n) on EOF instead of (n, io::EOF))
+    // go: ReaderWithCache.ReadAt L2 (Rust ReadAt returns Ok(n) on EOF instead of (n, io::EOF); computes `cur_off = off + read_cnt` and returns early if `cur_off < cache_off` instead of Go's `beg = max(0, off - cacheOff)`, avoiding wrong-offset cache splicing on a short underlying read before `cache_off`)
     fn read_at(&self, p: &mut [u8], off: u64) -> io::Result<usize> {
         let mut read_cnt = self.r.read_at(p, off)?;
         if read_cnt == p.len() {
@@ -1182,5 +1198,32 @@ mod tests {
         assert!(!offset_path.exists(), "Drop must delete offsetFile");
         assert_eq!(parent.bytes_consumed(), 0);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn add_after_close_errors_and_creates_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let fts = vec![new_field_type(TypeLonglong)];
+        let l = new_data_in_disk_by_rows_in_dir(&fts, dir.path(), false);
+
+        let mut chk = new_chunk(&fts, 2, 2);
+        chk.append_int64(0, 1);
+        chk.append_int64(0, 2);
+
+        l.add(&chk).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        l.close().unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let err = l.add(&chk).unwrap_err();
+        assert!(
+            err.to_string().contains("closed"),
+            "expected closed error, got: {err}"
+        );
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "add() after close() must not create new spill files"
+        );
     }
 }

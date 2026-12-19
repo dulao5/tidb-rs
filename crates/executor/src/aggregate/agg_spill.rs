@@ -1,16 +1,22 @@
 //! go-file: pkg/executor/aggregate/agg_spill.go
 //!
-//! Spill actions and spill-trigger state machine for `HashAggExec` (D12.3 part B).
+//! Spill actions, spill-trigger state machine, and 256-partition disk restore for
+//! `HashAggExec` (`D12.3` parts B & C, `D01.10` SP7).
 //!
-//! Part B ports:
 //! - Unparallel: `hasEnoughDataToSpill`, `AggSpillDiskAction.{Action, GetPriority}`.
 //! - Parallel: `newSpillHelper`, `parallelHashAggSpillHelper.{close, isSpilledChunksIOEmpty,
-//!   isNoSpill, checkNeedSpill, setNeedSpill, waitForTheEndOfSpill, checkError, setError}`,
+//!   getNextPartition, addListInDisks, getListInDisks, setInSpilling, isNoSpill,
+//!   setSpillTriggered, checkNeedSpill, setNeedSpill, waitForTheEndOfSpill, checkError,
+//!   setError, restoreOnePartition, restoreFromOneSpillFile, processRow}`,
 //!   `ParallelAggSpillDiskAction.{Action, actionImpl, GetPriority}`.
 //!
-//! Part C (blocked on D01.10) will add the disk restore/partition methods (`getNextPartition`,
-//! `addListInDisks`, `getListInDisks`, `setInSpilling`, `setSpillTriggered`,
-//! `restoreOnePartition`, `restoreFromOneSpillFile`, `processRow`).
+//! Replaces Go's blocking `sync.Cond.Wait()` in `ParallelAggSpillDiskAction.actionImpl` with a
+//! short `parking_lot::Mutex` + `tokio::sync::Notify` (`D01.10 §3.4(1)(3)`):
+//! - `ParallelAggSpillDiskAction::action` never blocks a Tokio worker thread or falls back on
+//!   stale pre-spill bytes while `NeedSpill`/`InSpilling` is active.
+//! - Partial workers and `fetch_child_data` park at `wait_for_the_end_of_spill(&mut finish_rx).await`
+//!   outside `DoneGuard` so peak memory stays below the hard quota under both `Topology::Steal`
+//!   and `Topology::NoSteal`.
 
 // Go identifiers for package constants (M-GONAME).
 #![allow(non_upper_case_globals)]
@@ -18,15 +24,25 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use parking_lot::{Condvar, Mutex};
+use allocator_api2::vec::Vec as AllocVec;
+use parking_lot::Mutex;
 use tidb_base::Error;
+use tidb_chunk::ColAlloc;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_in_disk::DataInDiskByChunks;
+use tidb_expression::context::EvalContext;
 use tidb_memory::action::{ActionOnExceed, ActionRef, BaseOOMAction, DefSpillPriority};
+use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::{QueryForceDisk, Tracker};
 use tidb_parser::types::FieldType;
+use tokio::sync::{Notify, watch};
 
-use crate::aggfuncs::AggFunc;
+use crate::aggfuncs::{AggFunc, PartialResult};
+
+use super::agg_hash_base_worker::wait_finish;
+use super::agg_hash_executor::nil_agg_func;
+use super::core::GroupTable;
+use super::core::faithful::FaithfulGroupTable;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
@@ -34,7 +50,6 @@ pub(crate) enum SpillStatus {
     NoSpill = 0,
     NeedSpill = 1,
     InSpilling = 2,
-    #[allow(dead_code)] // Used by Part C setSpillTriggered.
     SpillTriggered = 3,
 }
 
@@ -47,39 +62,44 @@ pub(crate) const spilledPartitionNum: usize = 256;
 pub(crate) const spillLogInfo: &str = "memory exceeds quota, set aggregate mode to spill-mode";
 
 struct SpillHelperLock {
-    #[allow(dead_code)] // Used by Part C getNextPartition.
     next_partition_idx: isize,
     spilled_chunks_io: Vec<Vec<Arc<DataInDiskByChunks>>>,
     status: SpillStatus,
-    #[allow(dead_code)] // Logged by Part C setInSpilling.
+    closed: bool,
     memory_consumption: i64,
-    #[allow(dead_code)] // Logged by Part C setInSpilling.
     memory_quota: i64,
+}
+
+/// Context passed into [`ParallelHashAggSpillHelper::process_row`] during disk restore.
+struct ProcessRowContext<'a> {
+    eval_ctx: &'a dyn EvalContext,
+    alloc: &'a ColAlloc,
+    chunk: &'a Chunk,
+    row_pos: usize,
+    key_col_pos: usize,
+    agg_func_num: usize,
+    restored_data: &'a mut FaithfulGroupTable,
+    partial_results_restored: &'a mut [Vec<Option<PartialResult>>],
 }
 
 /// State machine coordinating parallel HashAgg spill triggers and spilled disk partitions.
 pub struct ParallelHashAggSpillHelper {
     lock: Mutex<SpillHelperLock>,
-    wait_if_in_spilling: Condvar,
+    /// Async wakeup broadcast replacing Go's `sync.Cond` (`D01.10 §3.4(1)`).
+    spill_done: Arc<Notify>,
 
-    #[allow(dead_code)] // Used by Part C restoreOnePartition.
-    pub(crate) mem_tracker: Arc<Tracker>,
     pub(crate) disk_tracker: Mutex<Option<Arc<Tracker>>>,
     has_error: AtomicBool,
 
-    #[allow(dead_code)] // Used by Part C restoreFromOneSpillFile.
     pub(crate) agg_funcs_for_restoring: Vec<Option<Arc<dyn AggFunc>>>,
-    #[allow(dead_code)] // Used by Part C processRow.
     pub(crate) final_worker_agg_funcs: Vec<Option<Arc<dyn AggFunc>>>,
-    #[allow(dead_code)] // Used by Part C prepareForSpill.
     pub(crate) get_new_spill_chunk_func: Box<dyn Fn() -> Chunk + Send + Sync>,
-    #[allow(dead_code)] // Used by Part C prepareForSpill.
     pub(crate) spill_chunk_field_types: Vec<FieldType>,
 }
 
-// go: newSpillHelper L1
+// go: newSpillHelper L2 (tokio::sync::Notify replaces sync.Cond [D01.10 §3.4(1)]; A1 TrackedAlloc replaces manual memTracker)
 pub(crate) fn new_spill_helper(
-    tracker: Arc<Tracker>,
+    _tracker: Arc<Tracker>,
     agg_funcs_for_restoring: Vec<Option<Arc<dyn AggFunc>>>,
     final_worker_agg_funcs: Vec<Option<Arc<dyn AggFunc>>>,
     get_new_spill_chunk_func: Box<dyn Fn() -> Chunk + Send + Sync>,
@@ -96,11 +116,11 @@ pub(crate) fn new_spill_helper(
             next_partition_idx: (spilledPartitionNum as isize) - 1,
             spilled_chunks_io: (0..spilledPartitionNum).map(|_| Vec::new()).collect(),
             status: SpillStatus::NoSpill,
+            closed: false,
             memory_consumption: 0,
             memory_quota: 0,
         }),
-        wait_if_in_spilling: Condvar::new(),
-        mem_tracker: tracker,
+        spill_done: Arc::new(Notify::new()),
         disk_tracker: Mutex::new(None),
         has_error: AtomicBool::new(false),
         agg_funcs_for_restoring,
@@ -111,13 +131,60 @@ pub(crate) fn new_spill_helper(
 }
 
 impl ParallelHashAggSpillHelper {
-    // go: parallelHashAggSpillHelper.close L1
+    // go: parallelHashAggSpillHelper.close L2 (marks closed, detaches disk trackers preserving max, wakes waiters)
     pub(crate) fn close(&self) {
-        let lock = self.lock.lock();
-        for ios in &lock.spilled_chunks_io {
-            for io in ios {
+        let ios = {
+            let mut lock = self.lock.lock();
+            lock.closed = true;
+            std::mem::replace(
+                &mut lock.spilled_chunks_io,
+                (0..spilledPartitionNum).map(|_| Vec::new()).collect(),
+            )
+        };
+        for part in ios {
+            for io in part {
                 io.close();
+                let _ = Tracker::zero_and_detach_keeping_max(io.get_disk_tracker());
             }
+        }
+        self.spill_done.notify_waiters();
+    }
+
+    /// Returns whether this spill helper has been closed/dropped.
+    // glue: N3 §3.5 late-task guard in PartialSpillHandle::prepare_for_spill
+    pub(crate) fn is_closed(&self) -> bool {
+        self.lock.lock().closed
+    }
+
+    /// Non-blocking teardown for `HashAggExec::drop` (`N3 §3.5`): marks the helper closed,
+    /// immediately zeroes and detaches disk trackers, marks spill files closed without
+    /// acquiring `DataInDiskByChunks.inner.lock()`, and offloads physical `close`/`unlink`
+    /// onto `spawn_blocking` when a Tokio runtime is active so `NoSteal` threads never block.
+    // glue: N3 §3.5 non-blocking Drop teardown
+    pub(crate) fn mark_closed(&self) {
+        let ios = {
+            let mut lock = self.lock.lock();
+            lock.closed = true;
+            std::mem::replace(
+                &mut lock.spilled_chunks_io,
+                (0..spilledPartitionNum).map(|_| Vec::new()).collect(),
+            )
+        };
+        for part in &ios {
+            for io in part {
+                io.mark_closed();
+                let _ = Tracker::zero_and_detach_keeping_max(io.get_disk_tracker());
+            }
+        }
+        self.spill_done.notify_waiters();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                for part in ios {
+                    for io in part {
+                        io.close();
+                    }
+                }
+            });
         }
     }
 
@@ -132,10 +199,68 @@ impl ParallelHashAggSpillHelper {
         true
     }
 
+    // go: parallelHashAggSpillHelper.getNextPartition L1
+    pub(crate) fn get_next_partition(&self) -> (isize, bool) {
+        let mut lock = self.lock.lock();
+        let partition_idx = lock.next_partition_idx;
+        if partition_idx < 0 {
+            return (-1, false);
+        }
+        lock.next_partition_idx -= 1;
+        (partition_idx, true)
+    }
+
+    // go: parallelHashAggSpillHelper.addListInDisks L2 (closes late disks if helper already closed)
+    pub(crate) fn add_list_in_disks(&self, data_in_disk: Vec<Arc<DataInDiskByChunks>>) {
+        let mut lock = self.lock.lock();
+        if lock.closed {
+            drop(lock);
+            for data in data_in_disk {
+                data.close();
+                let _ = data.get_disk_tracker().detach();
+            }
+            return;
+        }
+        for (i, data) in data_in_disk.into_iter().enumerate() {
+            if i < lock.spilled_chunks_io.len() {
+                lock.spilled_chunks_io[i].push(data);
+            }
+        }
+    }
+
+    // go: parallelHashAggSpillHelper.getListInDisks L1
+    pub(crate) fn get_list_in_disks(&self, partition_num: usize) -> Vec<Arc<DataInDiskByChunks>> {
+        let lock = self.lock.lock();
+        lock.spilled_chunks_io[partition_num].clone()
+    }
+
+    // go: parallelHashAggSpillHelper.setInSpilling L1
+    pub(crate) fn set_in_spilling(&self) {
+        let (consumed, quota) = {
+            let mut lock = self.lock.lock();
+            lock.status = SpillStatus::InSpilling;
+            (lock.memory_consumption, lock.memory_quota)
+        };
+        tidb_base::log_info!(
+            spillLogInfo,
+            "consumed" => consumed,
+            "quota" => quota,
+        );
+    }
+
     // go: parallelHashAggSpillHelper.isNoSpill L1
     pub(crate) fn is_no_spill(&self) -> bool {
         let lock = self.lock.lock();
         lock.status == SpillStatus::NoSpill
+    }
+
+    // go: parallelHashAggSpillHelper.setSpillTriggered L2 (Notify::notify_waiters replaces sync.Cond.Broadcast)
+    pub(crate) fn set_spill_triggered(&self) {
+        {
+            let mut lock = self.lock.lock();
+            lock.status = SpillStatus::SpillTriggered;
+        }
+        self.spill_done.notify_waiters();
     }
 
     // go: parallelHashAggSpillHelper.checkNeedSpill L1
@@ -144,15 +269,37 @@ impl ParallelHashAggSpillHelper {
         lock.status == SpillStatus::NeedSpill
     }
 
-    /// Returns true if the `NeedSpill` flag was successfully set.
-    // go: parallelHashAggSpillHelper.setNeedSpill L1
+    /// Returns whether a spill is currently active (`InSpilling`) and the helper is still open.
+    // glue: D01.10 §3.4(4) worker/fetcher backpressure check
+    pub(crate) fn is_in_spilling(&self) -> bool {
+        let lock = self.lock.lock();
+        !lock.closed && lock.status == SpillStatus::InSpilling
+    }
+
+    /// Returns raw `status == InSpilling` regardless of `closed` for `Close` drain.
+    // glue: raw InSpilling check for Close drain
+    fn is_in_spilling_raw(&self) -> bool {
+        self.lock.lock().status == SpillStatus::InSpilling
+    }
+
+    /// Returns true if the `NeedSpill` flag was successfully set (or a spill is already pending
+    /// or active, so callers must not fall back on stale pre-spill bytes).
+    // go: parallelHashAggSpillHelper.setNeedSpill L2 (non-blocking: preserves NeedSpill/InSpilling and requires executor_tracker > 0 [D01.10 §3.4(3)])
     pub(crate) fn set_need_spill(
         &self,
         executor_tracker: &Tracker,
         triggered_tracker: &Tracker,
     ) -> bool {
         let mut lock = self.lock.lock();
-        if has_enough_data_to_spill(executor_tracker, triggered_tracker) {
+        if lock.closed {
+            return false;
+        }
+        if lock.status == SpillStatus::InSpilling || lock.status == SpillStatus::NeedSpill {
+            return true;
+        }
+        if executor_tracker.bytes_consumed() > 0
+            && has_enough_data_to_spill(executor_tracker, triggered_tracker)
+        {
             lock.status = SpillStatus::NeedSpill;
             lock.memory_consumption = triggered_tracker.bytes_consumed();
             lock.memory_quota = triggered_tracker.get_bytes_limit();
@@ -161,15 +308,39 @@ impl ParallelHashAggSpillHelper {
         false
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "KNOWN HAZARD: follow-up: the hash-agg spill wait (memory-limit action) can block a tokio worker while another task spills"
-    )]
-    // go: parallelHashAggSpillHelper.waitForTheEndOfSpill L1
-    pub(crate) fn wait_for_the_end_of_spill(&self) {
-        let mut lock = self.lock.lock();
-        while lock.status == SpillStatus::InSpilling {
-            self.wait_if_in_spilling.wait(&mut lock);
+    /// Parks an async task while `InSpilling` is active, waking on spill completion or
+    /// `finish_ch` close (`D01.10 §3.4(1)`). Returns `false` if `finish_ch` closed.
+    // go: parallelHashAggSpillHelper.waitForTheEndOfSpill L2 (async Notify wait replacing sync.Cond.Wait [D01.10 §3.4(1)])
+    pub(crate) async fn wait_for_the_end_of_spill(
+        &self,
+        finish_rx: &mut watch::Receiver<bool>,
+    ) -> bool {
+        loop {
+            let notified = self.spill_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_in_spilling() {
+                return !*finish_rx.borrow();
+            }
+            tokio::select! {
+                biased;
+                _ = wait_finish(finish_rx) => return false,
+                _ = notified => {}
+            }
+        }
+    }
+
+    /// Waits until any active `BlockingPool` spill finishes (`status != InSpilling`).
+    // glue: N3 §3.5 Close drain for in-flight BlockingPool spill
+    pub(crate) async fn wait_for_in_spilling_finish(&self) {
+        loop {
+            let notified = self.spill_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_in_spilling_raw() {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -189,6 +360,133 @@ impl ParallelHashAggSpillHelper {
     // glue: field write e.spillHelper.diskTracker = e.diskTracker
     pub(crate) fn set_disk_tracker(&self, disk_tracker: Arc<Tracker>) {
         *self.disk_tracker.lock() = Some(disk_tracker);
+    }
+
+    /// Clones the attached disk tracker, if any.
+    // glue: field read e.spillHelper.diskTracker
+    pub(crate) fn disk_tracker(&self) -> Option<Arc<Tracker>> {
+        self.disk_tracker.lock().clone()
+    }
+
+    /// Restores the next spilled partition (`255..=0`) into a [`FaithfulGroupTable`] allocated
+    /// in `alloc`, merging duplicate group keys across spill files. Returns `Ok(None)` once all
+    /// 256 partitions have been claimed.
+    // go: parallelHashAggSpillHelper.restoreOnePartition L2 (runs on BlockingPool; A1 TrackedAlloc replaces manual memDelta; checks SqlKiller & mem_tracker per chunk [A1, N3 §3.6])
+    pub(crate) fn restore_one_partition(
+        &self,
+        eval_ctx: &dyn EvalContext,
+        alloc: &ColAlloc,
+        exec_alloc: &tidb_memory::TrackedAlloc,
+        mem_tracker: &Arc<Tracker>,
+        killer: &SqlKiller,
+    ) -> Result<Option<FaithfulGroupTable>, Error> {
+        let (partition_idx, ok) = self.get_next_partition();
+        if !ok {
+            return Ok(None);
+        }
+
+        let mut restored_data = FaithfulGroupTable::new_in(alloc.clone(), &());
+        let spilled_files = self.get_list_in_disks(partition_idx as usize);
+        for spilled_file in spilled_files {
+            self.restore_from_one_spill_file(
+                eval_ctx,
+                alloc,
+                exec_alloc,
+                mem_tracker,
+                killer,
+                &mut restored_data,
+                &spilled_file,
+            )?;
+        }
+        Ok(Some(restored_data))
+    }
+
+    // go: parallelHashAggSpillHelper.restoreFromOneSpillFile L2 (A1 TrackedAlloc; checks SqlKiller and mem_tracker.checkpoint per chunk)
+    #[allow(clippy::too_many_arguments)]
+    fn restore_from_one_spill_file(
+        &self,
+        eval_ctx: &dyn EvalContext,
+        alloc: &ColAlloc,
+        exec_alloc: &tidb_memory::TrackedAlloc,
+        mem_tracker: &Arc<Tracker>,
+        killer: &SqlKiller,
+        restored_data: &mut FaithfulGroupTable,
+        disk_io: &DataInDiskByChunks,
+    ) -> Result<(), Error> {
+        let chunk_num = disk_io.num_chunks();
+        let agg_func_num = self.agg_funcs_for_restoring.len();
+        for i in 0..chunk_num {
+            killer.handle_signal()?;
+            let chunk = disk_io.get_chunk(i)?;
+            let row_num = chunk.num_rows();
+            if row_num == 0 {
+                continue;
+            }
+
+            let mut partial_results_restored: Vec<Vec<Option<PartialResult>>> =
+                Vec::with_capacity(agg_func_num);
+            for agg_func in &self.agg_funcs_for_restoring {
+                let f = nil_agg_func(agg_func)?;
+                let prs = f.deserialize_partial_result(&chunk);
+                if prs.len() != row_num {
+                    return Err(Error::plain(format!(
+                        "parallel hash agg spill restore row count mismatch: deserialized {} partial results for {} rows",
+                        prs.len(),
+                        row_num
+                    )));
+                }
+                partial_results_restored.push(prs.into_iter().map(Some).collect());
+            }
+
+            let mut ctx = ProcessRowContext {
+                eval_ctx,
+                alloc,
+                chunk: &chunk,
+                row_pos: 0,
+                key_col_pos: agg_func_num,
+                agg_func_num,
+                restored_data,
+                partial_results_restored: &mut partial_results_restored,
+            };
+            for row_pos in 0..row_num {
+                if row_pos.is_multiple_of(128) {
+                    killer.handle_signal()?;
+                }
+                ctx.row_pos = row_pos;
+                self.process_row(&mut ctx)?;
+            }
+
+            if let ColAlloc::Tracked(t) = alloc {
+                t.flush();
+            }
+            exec_alloc.flush();
+            mem_tracker.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    // go: parallelHashAggSpillHelper.processRow L2 (raw key bytes; A1 TrackedAlloc insert/merge)
+    fn process_row(&self, ctx: &mut ProcessRowContext<'_>) -> Result<(), Error> {
+        let key = ctx.chunk.get_row(ctx.row_pos).get_bytes(ctx.key_col_pos);
+        let mut results: AllocVec<PartialResult, ColAlloc> =
+            AllocVec::with_capacity_in(ctx.agg_func_num, ctx.alloc.clone());
+        for agg_pos in 0..ctx.agg_func_num {
+            let pr = ctx.partial_results_restored[agg_pos][ctx.row_pos]
+                .take()
+                .expect("each restored row is consumed once");
+            results.push(pr);
+        }
+        ctx.restored_data
+            .insert_or_merge_restored(key, results, |src, dst| {
+                for agg_pos in 0..ctx.agg_func_num {
+                    nil_agg_func(&self.final_worker_agg_funcs[agg_pos])?.merge_partial_result(
+                        ctx.eval_ctx,
+                        &mut src[agg_pos],
+                        &mut dst[agg_pos],
+                    )?;
+                }
+                Ok(())
+            })
     }
 }
 
@@ -298,18 +596,20 @@ impl ParallelAggSpillDiskAction {
         }
     }
 
-    /// Returns true if the spill flag was successfully set.
-    // go: ParallelAggSpillDiskAction.actionImpl L1
+    /// Returns true if the spill flag was successfully set (or a spill is already pending/active).
+    // go: ParallelAggSpillDiskAction.actionImpl L2 (non-blocking: removes Condvar::wait; async tasks park on Notify [D01.10 §3.4(1)(3)])
     fn action_impl(&self, t: &Arc<Tracker>) -> bool {
-        self.spill_helper.wait_for_the_end_of_spill();
         self.spill_helper.set_need_spill(&self.mem_tracker, t)
     }
 }
 
 impl ActionOnExceed for ParallelAggSpillDiskAction {
     /// Action sets parallel HashAgg spill mode or triggers the fallback action.
-    // go: ParallelAggSpillDiskAction.Action L1
+    // go: ParallelAggSpillDiskAction.Action L2 (forwards fallback if already finished)
     fn action(&self, t: &Arc<Tracker>) -> Result<(), Error> {
+        if self.is_finished() {
+            return self.base.trigger_fall_back_action(t);
+        }
         if self.action_impl(t) {
             return Ok(());
         }

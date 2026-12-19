@@ -218,7 +218,7 @@ svg .nt{stroke:none}
 <div class="plot" id="plot"></div>
 <p class="cap">TPC-H SF1：两边都关 copr cache，22 条单条比值 0.83×–1.07×，最差 Q21。点查数据来自 VS1 门槛 1。Go 侧剖析显示根算子 CPU 中 HashJoin 占 65%，所以它是下一个最大杠杆。</p>
 <div class="cols">
-<div><h3>近期（有数据支撑）</h3><ol><li>点查分配：region cache 与 client-rust 边界约 11 次分配可省，目标低于 Go 的 224 次</li><li>HashJoin：扁平表、内联定长 key、预取，之后 VS-HashJoinV2</li><li>小热点：SIEVE 命中加锁、每次 EXECUTE 分配 param_types</li><li>落盘 VS-Spill，同时去掉 R51/R55/R64</li><li>JSON 解析重写（#23）</li></ol></div>
+<div><h3>近期（有数据支撑）</h3><ol><li>点查分配：region cache 与 client-rust 边界约 11 次分配可省，目标低于 Go 的 224 次</li><li>HashJoin：扁平表、内联定长 key、预取，之后 VS-HashJoinV2</li><li>小热点：SIEVE 命中加锁、每次 EXECUTE 分配 param_types</li><li>落盘 VS-Spill，已完成 R51/R55 回收，剩 SP8b 去掉 R64</li><li>JSON 解析重写（#23）</li></ol></div>
 <div><h3>Phase 6（需证据触发）</h3><ul><li><b>S1</b> Morsel 流水线调度：剖析显示损失在外壳</li><li><b>S2</b> 全局内存仲裁 + 统一缓冲池：可重建缓存占内存时出现 8175</li><li><b>S3</b> Cranelift 分层 JIT：SIMD 试点后表达式仍占主导</li><li><b>S4</b> NUMA 亲和、Arrow 布局：真实多路扩展损失</li></ul></div>
 <div><h3>超越 Go 的机会</h3><ul><li>#559 缓存表：预解码列式缓存</li><li>#560 InfoSchema v2 70 万张表，也是退役 poc-domain 的门槛</li><li>#267 arena 与零释放内存纪律</li><li>#170 SIMD · #171 NUMA / 64 核以上</li></ul><p class="cap">C5 检查点（约 3 月）：TPC-H、sysbench、TPC-C 结果相同、延迟更低、CPU 更低。</p></div>
 </div>
@@ -270,7 +270,7 @@ const pts=[
 ['JSON 解析耗时',0.56,0.67,'目标 ≤0.33×',0,0.33]];
 document.getElementById('plot').innerHTML=pts.map(([n,a,b,lab,bad,tg])=>`<div class="pr"><span>${esc(n)}</span><div class="trk"><span class="one" style="left:${pc(1)}%"></span>${tg?`<span class="tg" style="left:${pc(tg)}%"></span>`:''}${a===b?`<span class="dt${bad?' bad':''}" style="left:${pc(a)}%"></span>`:`<span class="rg" style="left:${pc(a)}%;width:${pc(b)-pc(a)}%"></span>`}</div><em>${esc(lab)}</em></div>`).join('');
 
-const debt=[['R51 R55 R64','HashJoin 构建侧、MergeJoin 内侧、CTE 存储超配额时返回 8175，Go 会落盘','VS-Spill 移植落盘'],['R62','遇到 TiFlash/MPP 边界改用 TiKV 重新规划，行相同、计划不同','MPP 执行 #853'],['R66','DML 的 PREPARE 推迟到 EXECUTE 才检查','写路径移植'],['R58–R60','EXPLAIN ANALYZE 缺 RU、cop RPC/backoff、点查快照统计','N10 资源控制；EA2/EA3'],['R44','副本读拒绝 learner','client-rust 支持 learner 读']];
+const debt=[['R64','CTE 存储超配额时返回 8175，Go 会落盘（R51/R55 已于 SP8a 回收）','VS-Spill SP8b 移植 CTE 落盘'],['R62','遇到 TiFlash/MPP 边界改用 TiKV 重新规划，行相同、计划不同','MPP 执行 #853'],['R66','DML 的 PREPARE 推迟到 EXECUTE 才检查','写路径移植'],['R58–R60','EXPLAIN ANALYZE 缺 RU、cop RPC/backoff、点查快照统计','N10 资源控制；EA2/EA3'],['R44','副本读拒绝 learner','client-rust 支持 learner 读']];
 document.getElementById('debtl').innerHTML=debt.map(([a,b,c])=>`<div><b>${esc(a)}</b><span>${esc(b)}</span><span>删除条件：${esc(c)}</span></div>`).join('');
 
 const NS='http://www.w3.org/2000/svg',g=document.getElementById('lanesvg');

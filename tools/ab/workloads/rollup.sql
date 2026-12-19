@@ -9,10 +9,14 @@ INSERT INTO t VALUES (1,10,'x',1),(1,20,'y',2),(2,30,'x',3),(2,NULL,'z',4),(NULL
 CREATE TABLE t2 (a INT, b INT);
 INSERT INTO t2 VALUES (1,1),(2,2),(5,5);
 CREATE TABLE big (id INT PRIMARY KEY, g1 INT, g2 VARCHAR(8), v DECIMAL(10,2), u BIGINT UNSIGNED NOT NULL);
-INSERT INTO big WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n < 5000) SELECT n, n % 7, CONCAT('k', n % 5), n * 1.25, n FROM s;
-ANALYZE TABLE t;
-ANALYZE TABLE t2;
-ANALYZE TABLE big;
+# 5000 rows from four digits: a 5000-deep recursive CTE exceeds cte_max_recursion_depth (1000).
+INSERT INTO big WITH RECURSIVE d(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM d WHERE n < 9),
+    s(n) AS (SELECT a.n*1000 + b.n*100 + c.n*10 + e.n + 1 FROM d a, d b, d c, d e)
+    SELECT n, n % 7, CONCAT('k', n % 5), n * 1.25, n FROM s WHERE n <= 5000;
+# No ANALYZE: the setup runs on Go only, and the strict tidb-rs compared right after it has not
+# loaded those stats yet (stats lease, fresh table ids), so Go would plan with real stats and
+# tidb-rs with pseudo ones: every slow log Plan / Binary_plan and three plan digests differed
+# (nightly 50391950141). Without it both plan with pseudo stats, like sample.sql.
 -- ab:test
 select a, sum(b) from t group by a with rollup;
 select a, sum(b) from t group by a with rollup order by a;
