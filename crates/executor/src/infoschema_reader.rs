@@ -2786,15 +2786,27 @@ async fn get_remain_duration_for_analyze_status_helper(
             Err(err) => return (None, percentage, total_cnt, Some(err)),
         };
         let mut tid = 0i64;
+        let mut physical_ids = Vec::new();
         if let Some(stats_handle) = &e.stats_handle {
             let meta = tb.meta();
             let stats_tbl = if !partition_name.is_empty() {
                 if let Some(pt) = meta.get_partition_info() {
                     tid = pt.get_partition_id_by_name(partition_name);
                 }
+                if tid > 0 {
+                    physical_ids.push(tid);
+                }
                 stats_handle.get_physical_table_stats(tid, meta)
             } else {
                 tid = meta.id;
+                if let Some(pt) = meta.get_partition_info()
+                    && let Some(defs) = &pt.definitions
+                    && !defs.is_empty()
+                {
+                    physical_ids.extend(defs.iter().map(|d| d.id));
+                } else {
+                    physical_ids.push(tid);
+                }
                 stats_handle.get_physical_table_stats(tid, meta)
             };
             if stats_tbl.realtime_count != 0 {
@@ -2802,7 +2814,15 @@ async fn get_remain_duration_for_analyze_status_helper(
             }
         }
         if (tid > 0 && total_cnt == 0.0) || (processed_rows as f64) > total_cnt {
-            total_cnt = get_approximate_table_count_from_storage(e.store.as_ref(), tid).await;
+            total_cnt = get_approximate_table_count_from_storage(
+                e.store.as_ref(),
+                tid,
+                db_name,
+                table_name,
+                partition_name,
+                &physical_ids,
+            )
+            .await;
         }
         (remaining_duration, percentage) =
             cal_remain_info_for_analyze_status(total_cnt as i64, processed_rows, duration);
@@ -2837,13 +2857,125 @@ fn cal_remain_info_for_analyze_status(
     ((i as i64).saturating_mul(gotime::SECOND), percentage)
 }
 
-/// Approximates table row count from PD region stats (when `region_count > 2`) or by scanning
-/// record keys on a fresh TSO snapshot for small tables (`<= 2` regions), matching Go
-/// `pdhelper.getApproximateTableCountFromStorage` without internal SQL.
-// glue: Go pdhelper.getApproximateTableCountFromStorage fallback for ANALYZE_STATUS
+/// 30-second TTL matching Go `pdhelper.defaultPDHelper` (`pkg/executor/internal/pdhelper/pd.go:45-49`).
+const APPROX_TABLE_COUNT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// 1 MiB-entry capacity matching Go `ttlcache.WithCapacity(1024*1024)` (`pd.go:48`).
+const APPROX_TABLE_COUNT_CAP: usize = 1024 * 1024;
+
+/// Process-global TTL cache for [`get_approximate_table_count_from_storage`], mirroring Go
+/// `pdhelper.GlobalPDHelper` (`pkg/executor/internal/pdhelper/pd.go:34-85`).
+struct ApproximateTableCountCache {
+    ttl: std::time::Duration,
+    cap: usize,
+    entries: parking_lot::Mutex<HashMap<String, (f64, std::time::Instant)>>,
+}
+
+impl ApproximateTableCountCache {
+    fn new(ttl: std::time::Duration, cap: usize) -> Self {
+        Self {
+            ttl,
+            cap,
+            entries: parking_lot::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get_at(&self, key: &str, now: std::time::Instant) -> Option<f64> {
+        let mut map = self.entries.lock();
+        if let Some(&(val, expires_at)) = map.get(key) {
+            if now < expires_at {
+                return Some(val);
+            }
+            map.remove(key);
+        }
+        None
+    }
+
+    fn set_at(&self, key: String, val: f64, now: std::time::Instant) {
+        let mut map = self.entries.lock();
+        if map.len() >= self.cap && !map.contains_key(&key) {
+            map.retain(|_, (_, exp)| now < *exp);
+            if map.len() >= self.cap
+                && let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, (_, exp))| *exp)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(key, (val, now + self.ttl));
+    }
+}
+
+static APPROX_TABLE_COUNT_CACHE: std::sync::LazyLock<ApproximateTableCountCache> =
+    std::sync::LazyLock::new(|| {
+        ApproximateTableCountCache::new(APPROX_TABLE_COUNT_TTL, APPROX_TABLE_COUNT_CAP)
+    });
+
+/// Exact cache key format of Go `pdhelper.approximateTableCountKey` (`pd.go:69-71`).
+// go: approximateTableCountKey L1
+fn approximate_table_count_key(
+    tid: i64,
+    db_name: &str,
+    table_name: &str,
+    partition_name: &str,
+) -> String {
+    format!("{tid}_{db_name}_{table_name}_{partition_name}")
+}
+
+/// Cached approximate table count matching Go `PDHelper.GetApproximateTableCountFromStorage`
+/// (`pkg/executor/internal/pdhelper/pd.go:74-85`): 30 s process-global TTL keyed by
+/// `tid_db_table_partition`, caching both successes and failure `0.0` results.
+// go: PDHelper.GetApproximateTableCountFromStorage L2 (30s process-global TTL cache over direct PD region-stats + KV record count fallback replacing internal COUNT(*), N2)
 async fn get_approximate_table_count_from_storage(
     store: Option<&Arc<dyn tidb_kv::kv::Storage>>,
     tid: i64,
+    db_name: &str,
+    table_name: &str,
+    partition_name: &str,
+    physical_ids: &[i64],
+) -> f64 {
+    get_approximate_table_count_with_cache(
+        &APPROX_TABLE_COUNT_CACHE,
+        std::time::Instant::now(),
+        store,
+        tid,
+        db_name,
+        table_name,
+        partition_name,
+        physical_ids,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn get_approximate_table_count_with_cache(
+    cache: &ApproximateTableCountCache,
+    now: std::time::Instant,
+    store: Option<&Arc<dyn tidb_kv::kv::Storage>>,
+    tid: i64,
+    db_name: &str,
+    table_name: &str,
+    partition_name: &str,
+    physical_ids: &[i64],
+) -> f64 {
+    let key = approximate_table_count_key(tid, db_name, table_name, partition_name);
+    if let Some(cached) = cache.get_at(&key, now) {
+        return cached;
+    }
+    let result = compute_approximate_table_count_from_storage(store, tid, physical_ids).await;
+    cache.set_at(key, result, now);
+    result
+}
+
+/// Approximates table row count from PD region stats (when `region_count > 2`) or by scanning
+/// record keys across `physical_ids` on a fresh TSO snapshot for small tables (`<= 2` regions),
+/// matching Go `pdhelper.getApproximateTableCountFromStorage` (`pd.go:87-128`) without internal SQL.
+// glue: Go pdhelper.getApproximateTableCountFromStorage fallback for ANALYZE_STATUS
+async fn compute_approximate_table_count_from_storage(
+    store: Option<&Arc<dyn tidb_kv::kv::Storage>>,
+    tid: i64,
+    physical_ids: &[i64],
 ) -> f64 {
     let Some(store) = store.filter(|s| s.diag_storage().is_some()) else {
         return 0.0;
@@ -2862,27 +2994,37 @@ async fn get_approximate_table_count_from_storage(
         return 0.0;
     };
     let snap = store.get_snapshot(ver);
-    let start = tidb_tablecodec::tablecodec::gen_table_record_prefix(tid);
-    let end = start.prefix_next();
-    let Ok(mut it) = snap.iter(&start, &end).await else {
-        return 0.0;
+    let ids = if physical_ids.is_empty() {
+        std::slice::from_ref(&tid)
+    } else {
+        physical_ids
     };
     let mut count = 0u64;
     let mut steps = 0usize;
-    while it.valid() {
-        if tidb_tablecodec::tablecodec::is_record_key(&it.key().0) {
-            count += 1;
+    for &pid in ids {
+        if pid <= 0 {
+            continue;
         }
-        if it.next().await.is_err() {
-            it.close();
+        let start = tidb_tablecodec::tablecodec::gen_table_record_prefix(pid);
+        let end = start.prefix_next();
+        let Ok(mut it) = snap.iter(&start, &end).await else {
             return 0.0;
+        };
+        while it.valid() {
+            if tidb_tablecodec::tablecodec::is_record_key(&it.key().0) {
+                count += 1;
+            }
+            if it.next().await.is_err() {
+                it.close();
+                return 0.0;
+            }
+            steps += 1;
+            if steps.is_multiple_of(256) {
+                tokio::task::yield_now().await;
+            }
         }
-        steps += 1;
-        if steps.is_multiple_of(256) {
-            tokio::task::yield_now().await;
-        }
+        it.close();
     }
-    it.close();
     count as f64
 }
 
@@ -8189,5 +8331,356 @@ mod tests {
             String::from_utf8_lossy(&pd_err.error()),
             "failed to access resource group manager, error message is pd down"
         );
+    }
+
+    #[tokio::test]
+    async fn csd3_approx_table_count_cache_ttl_and_partitioned_table_sum() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem, DiagStorage,
+            DiagStoreMeta,
+        };
+        use tidb_kv::key::{Handle, IntHandle, Key};
+        use tidb_kv::kv::{
+            BatchGetOption, BatchGetter, Client, GetOption, Getter, Iterator as KvIterator,
+            KvFuture, OptionValue, Retriever, Snapshot, Storage, Transaction, TxnOption,
+            ValueEntry, new_value_entry,
+        };
+        use tidb_kv::version::Version;
+
+        struct MemIter {
+            pairs: Vec<(Vec<u8>, Vec<u8>)>,
+            idx: usize,
+            cur_key: Key,
+        }
+        impl KvIterator for MemIter {
+            fn valid(&self) -> bool {
+                self.idx < self.pairs.len()
+            }
+            fn key(&self) -> &Key {
+                &self.cur_key
+            }
+            fn value(&self) -> &[u8] {
+                self.pairs.get(self.idx).map_or(&[], |p| p.1.as_slice())
+            }
+            fn next(&mut self) -> KvFuture<'_, ()> {
+                self.idx += 1;
+                self.cur_key = Key(self
+                    .pairs
+                    .get(self.idx)
+                    .map(|p| p.0.clone())
+                    .unwrap_or_default());
+                Box::pin(async { Ok(()) })
+            }
+            fn close(&mut self) {}
+        }
+
+        struct CountingSnap {
+            data: BTreeMap<Vec<u8>, Vec<u8>>,
+            kv_iter_calls: Arc<AtomicUsize>,
+        }
+        impl Getter for CountingSnap {
+            fn get<'a>(
+                &'a self,
+                _: &'a tidb_kv::Context,
+                k: &'a Key,
+                _: &'a [GetOption],
+            ) -> KvFuture<'a, ValueEntry> {
+                let res = match self.data.get(&k.0) {
+                    Some(v) => Ok(new_value_entry(v.clone(), 0)),
+                    None => Err(tidb_kv::error::ErrNotExist.clone()),
+                };
+                Box::pin(async move { res })
+            }
+        }
+        impl BatchGetter for CountingSnap {
+            fn batch_get<'a>(
+                &'a self,
+                _: &'a tidb_kv::Context,
+                _: &'a [Key],
+                _: &'a [BatchGetOption],
+            ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+                unimplemented!()
+            }
+        }
+        impl Retriever for CountingSnap {
+            fn iter<'a: 'f, 'f>(
+                &'a self,
+                k: &'f Key,
+                upper: &'f Key,
+            ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+                self.kv_iter_calls.fetch_add(1, Ordering::SeqCst);
+                let pairs: Vec<_> = self
+                    .data
+                    .range(k.0.clone()..)
+                    .take_while(|(key, _)| {
+                        upper.0.is_empty() || key.as_slice() < upper.0.as_slice()
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let cur_key = Key(pairs.first().map(|p| p.0.clone()).unwrap_or_default());
+                Box::pin(async move {
+                    Ok(Box::new(MemIter {
+                        pairs,
+                        idx: 0,
+                        cur_key,
+                    }) as Box<dyn KvIterator + 'a>)
+                })
+            }
+            fn iter_reverse<'a: 'f, 'f>(
+                &'a self,
+                _: &'f Key,
+                _: &'f Key,
+            ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+                unimplemented!()
+            }
+        }
+        impl Snapshot for CountingSnap {
+            fn set_option(&self, _: isize, _: OptionValue) {}
+        }
+
+        struct CountingStore {
+            data: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+            pd_resp: Mutex<Result<DiagHttpResponse, String>>,
+            pd_calls: AtomicUsize,
+            kv_iter_calls: Arc<AtomicUsize>,
+        }
+        impl DiagStorage for CountingStore {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(vec!["http://127.0.0.1:2379".to_owned()]) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                self.pd_calls.fetch_add(1, Ordering::SeqCst);
+                let res = self.pd_resp.lock().unwrap().clone();
+                Box::pin(async move { res.map_err(tidb_base::errors::new) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+        }
+        impl Storage for CountingStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                Arc::new(CountingSnap {
+                    data: self.data.lock().unwrap().clone(),
+                    kv_iter_calls: Arc::clone(&self.kv_iter_calls),
+                })
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!()
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "counting-csd3".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 100 }) })
+            }
+            fn name(&self) -> String {
+                "counting-csd3".to_owned()
+            }
+            fn describe(&self) -> String {
+                "counting-csd3".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                Some(self)
+            }
+        }
+
+        let insert_rows = |store: &CountingStore, tid: i64, ids: std::ops::RangeInclusive<i64>| {
+            let mut map = store.data.lock().unwrap();
+            for id in ids {
+                let k = tidb_tablecodec::tablecodec::encode_row_key(
+                    tid,
+                    &Handle::Int(IntHandle(id)).encoded(),
+                );
+                map.insert(k.0, vec![1]);
+            }
+        };
+
+        let store = Arc::new(CountingStore {
+            data: Mutex::new(BTreeMap::new()),
+            pd_resp: Mutex::new(Ok(DiagHttpResponse {
+                status: 200,
+                body: br#"{"count":1,"storage_keys":7}"#.to_vec(),
+            })),
+            pd_calls: AtomicUsize::new(0),
+            kv_iter_calls: Arc::new(AtomicUsize::new(0)),
+        });
+        insert_rows(&store, 109, 1..=7);
+        let storage_arc: Arc<dyn Storage> = Arc::clone(&store) as Arc<dyn Storage>;
+
+        let cache = ApproximateTableCountCache::new(APPROX_TABLE_COUNT_TTL, 16);
+        let t0 = std::time::Instant::now();
+
+        // 1. First query hits PD + KV and returns 7.
+        let c1 = get_approximate_table_count_with_cache(
+            &cache,
+            t0,
+            Some(&storage_arc),
+            109,
+            "c3",
+            "t9",
+            "",
+            &[109],
+        )
+        .await;
+        assert_eq!(c1, 7.0);
+        assert_eq!(store.pd_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.kv_iter_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Insert 3 rows and query again within 30s TTL -> cached 7, zero PD or KV hits.
+        insert_rows(&store, 109, 8..=10);
+        let c2 = get_approximate_table_count_with_cache(
+            &cache,
+            t0 + std::time::Duration::from_secs(29),
+            Some(&storage_arc),
+            109,
+            "c3",
+            "t9",
+            "",
+            &[109],
+        )
+        .await;
+        assert_eq!(c2, 7.0);
+        assert_eq!(store.pd_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.kv_iter_calls.load(Ordering::SeqCst), 1);
+
+        // 3. After 30s TTL expires -> recomputes and returns 10.
+        let c3 = get_approximate_table_count_with_cache(
+            &cache,
+            t0 + std::time::Duration::from_secs(30),
+            Some(&storage_arc),
+            109,
+            "c3",
+            "t9",
+            "",
+            &[109],
+        )
+        .await;
+        assert_eq!(c3, 10.0);
+        assert_eq!(store.pd_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.kv_iter_calls.load(Ordering::SeqCst), 2);
+
+        // 4. Failure result (0.0) is cached within TTL without re-hitting PD (Go pd.go:82-84).
+        *store.pd_resp.lock().unwrap() = Err("pd unreachable".to_owned());
+        let f1 = get_approximate_table_count_with_cache(
+            &cache,
+            t0,
+            Some(&storage_arc),
+            110,
+            "c3",
+            "t_err",
+            "",
+            &[110],
+        )
+        .await;
+        assert_eq!(f1, 0.0);
+        assert_eq!(store.pd_calls.load(Ordering::SeqCst), 3);
+        let f2 = get_approximate_table_count_with_cache(
+            &cache,
+            t0 + std::time::Duration::from_secs(10),
+            Some(&storage_arc),
+            110,
+            "c3",
+            "t_err",
+            "",
+            &[110],
+        )
+        .await;
+        assert_eq!(f2, 0.0);
+        assert_eq!(store.pd_calls.load(Ordering::SeqCst), 3);
+
+        // 5. Partitioned table with empty partition_name sums record keys across all partition IDs
+        // (matching Go `SELECT COUNT(*) FROM db.tbl`, pd.go:113-117).
+        *store.pd_resp.lock().unwrap() = Ok(DiagHttpResponse {
+            status: 200,
+            body: br#"{"count":1,"storage_keys":0}"#.to_vec(),
+        });
+        insert_rows(&store, 501, 1..=2);
+        insert_rows(&store, 502, 1..=1);
+        let part_cnt = get_approximate_table_count_with_cache(
+            &cache,
+            t0,
+            Some(&storage_arc),
+            500,
+            "c3",
+            "tp",
+            "",
+            &[501, 502],
+        )
+        .await;
+        assert_eq!(part_cnt, 3.0);
     }
 }

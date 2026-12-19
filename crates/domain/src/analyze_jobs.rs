@@ -301,30 +301,79 @@ fn decode_analyze_job_with_schema(
     })
 }
 
-/// Sorts analyze job rows by `update_time DESC` (breaking ties by `id DESC`, matching TiDB's
-/// reverse scan of `KEY (update_time)`) and truncates to `limit`.
+/// Ordering key for `ANALYZE_STATUS`: `update_time DESC, id DESC`.
+fn analyze_job_desc_cmp(a: &AnalyzeJobRow, b: &AnalyzeJobRow) -> std::cmp::Ordering {
+    let ka = a
+        .update_time_utc
+        .as_ref()
+        .map_or((i64::MIN, 0), |t| (t.unix(), t.nanosecond()));
+    let kb = b
+        .update_time_utc
+        .as_ref()
+        .map_or((i64::MIN, 0), |t| (t.unix(), t.nanosecond()));
+    kb.cmp(&ka).then_with(|| b.id.cmp(&a.id))
+}
+
+/// Wrapper for a bounded max-heap that keeps the top-`limit` rows in descending order
+/// (`update_time DESC, id DESC`): `Ord` matches [`analyze_job_desc_cmp`] so `BinaryHeap::peek()`
+/// holds the oldest (worst-ranked) kept row and `BinaryHeap::into_sorted_vec()` emits newest first.
+struct BoundedAnalyzeJob(AnalyzeJobRow);
+
+impl PartialEq for BoundedAnalyzeJob {
+    fn eq(&self, other: &Self) -> bool {
+        analyze_job_desc_cmp(&self.0, &other.0) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for BoundedAnalyzeJob {}
+
+impl PartialOrd for BoundedAnalyzeJob {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BoundedAnalyzeJob {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        analyze_job_desc_cmp(&self.0, &other.0)
+    }
+}
+
+fn push_bounded_analyze_job(
+    heap: &mut std::collections::BinaryHeap<BoundedAnalyzeJob>,
+    row: AnalyzeJobRow,
+    limit: usize,
+) {
+    if limit == 0 {
+        return;
+    }
+    let candidate = BoundedAnalyzeJob(row);
+    if heap.len() < limit {
+        heap.push(candidate);
+    } else if let Some(worst) = heap.peek()
+        && candidate < *worst
+    {
+        heap.pop();
+        heap.push(candidate);
+    }
+}
+
+/// Sorts analyze job rows by `update_time DESC` (breaking ties by `id DESC`, matching Go's
+/// `ORDER BY update_time DESC LIMIT 30` in `pkg/executor/infoschema_reader.go:2548-2550` over
+/// `mysql.analyze_jobs`'s `KEY (update_time)` secondary index; tie-break order verified live
+/// against Go TiDB v8.5.8 with 4 tied `update_time` rows in PR #1260) and truncates to `limit`.
 // glue: matches Go ORDER BY update_time DESC LIMIT 30
 pub fn sort_and_limit_analyze_jobs(
     mut rows: Vec<AnalyzeJobRow>,
     limit: usize,
 ) -> Vec<AnalyzeJobRow> {
-    rows.sort_by(|a, b| {
-        let ka = a
-            .update_time_utc
-            .as_ref()
-            .map_or((i64::MIN, 0), |t| (t.unix(), t.nanosecond()));
-        let kb = b
-            .update_time_utc
-            .as_ref()
-            .map_or((i64::MIN, 0), |t| (t.unix(), t.nanosecond()));
-        kb.cmp(&ka).then_with(|| b.id.cmp(&a.id))
-    });
+    rows.sort_by(analyze_job_desc_cmp);
     rows.truncate(limit);
     rows
 }
 
 /// Scans `mysql.analyze_jobs` at a fresh TSO snapshot and returns up to [`MAX_ANALYZE_JOBS`]
-/// latest jobs ordered by `update_time DESC`.
+/// latest jobs ordered by `update_time DESC`, retaining only a bounded top-30 heap in memory.
 ///
 /// Returns `Ok(Vec::new())` when `InfoSchema` is not yet initialized or `mysql.analyze_jobs`
 /// does not exist.
@@ -365,19 +414,20 @@ pub async fn load_analyze_jobs(
     let start = tc::gen_table_record_prefix(tbl.id);
     let end = start.prefix_next();
     let mut it = snap.iter(&start, &end).await?;
-    let mut rows = Vec::new();
+    let mut top = std::collections::BinaryHeap::with_capacity(MAX_ANALYZE_JOBS + 1);
     let mut steps = 0usize;
     while it.valid() {
         let key_bytes = &it.key().0;
         if tc::is_record_key(key_bytes) {
-            rows.push(decode_analyze_job_with_schema(
+            let row = decode_analyze_job_with_schema(
                 key_bytes,
                 it.value(),
                 &schema,
                 &col_types,
                 &handle_cols,
                 &utc_loc,
-            )?);
+            )?;
+            push_bounded_analyze_job(&mut top, row, MAX_ANALYZE_JOBS);
         }
         it.next().await?;
         steps += 1;
@@ -387,7 +437,7 @@ pub async fn load_analyze_jobs(
     }
     it.close();
 
-    Ok(sort_and_limit_analyze_jobs(rows, MAX_ANALYZE_JOBS))
+    Ok(top.into_sorted_vec().into_iter().map(|b| b.0).collect())
 }
 
 #[cfg(test)]
@@ -552,7 +602,33 @@ mod tests {
                 process_id: None,
             });
         }
+        let mut heap = std::collections::BinaryHeap::new();
+        for r in rows.iter() {
+            push_bounded_analyze_job(
+                &mut heap,
+                AnalyzeJobRow {
+                    id: r.id,
+                    update_time_utc: r.update_time_utc.clone(),
+                    table_schema: r.table_schema.clone(),
+                    table_name: r.table_name.clone(),
+                    partition_name: r.partition_name.clone(),
+                    job_info: r.job_info.clone(),
+                    processed_rows: r.processed_rows,
+                    start_time_utc: r.start_time_utc.clone(),
+                    end_time_utc: r.end_time_utc.clone(),
+                    state: r.state.clone(),
+                    fail_reason: r.fail_reason.clone(),
+                    instance: r.instance.clone(),
+                    process_id: r.process_id,
+                },
+                MAX_ANALYZE_JOBS,
+            );
+            assert!(heap.len() <= MAX_ANALYZE_JOBS);
+        }
+        let heap_ids: Vec<u64> = heap.into_sorted_vec().into_iter().map(|b| b.0.id).collect();
         let top = sort_and_limit_analyze_jobs(rows, MAX_ANALYZE_JOBS);
+        let sort_ids: Vec<u64> = top.iter().map(|r| r.id).collect();
+        assert_eq!(heap_ids, sort_ids);
         assert_eq!(top.len(), 30);
         assert_eq!(top[0].id, 2);
         assert_eq!(top[1].id, 1);
