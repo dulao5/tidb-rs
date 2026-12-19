@@ -1515,6 +1515,18 @@ impl ExecutorBuilder {
                 | T::StatsHistograms
                 | T::StatsBuckets
                 | T::StatsTopN
+                | T::Variables
+                | T::Status
+                | T::Warnings
+                | T::Errors
+                | T::ProcessList
+                | T::SessionStates
+                | T::Triggers
+                | T::ProcedureStatus
+                | T::FunctionStatus
+                | T::Events
+                | T::Profiles
+                | T::Plugins
         ) {
             return None;
         }
@@ -1628,6 +1640,50 @@ impl ExecutorBuilder {
                 prechecked_bindings.push((hint, tables));
             }
         }
+        let kv_rows = match v.contents.tp {
+            T::Variables => {
+                let res = crate::show::collect_show_variables(
+                    sctx,
+                    v.contents.global_scope,
+                    v.extractor.as_deref(),
+                );
+                if let Err(ref err) = res
+                    && tidb_base::blocked::blocked_by(err).is_some()
+                {
+                    self.err = res.err();
+                    return None;
+                }
+                Some(res)
+            }
+            T::Status => {
+                let res = crate::show::collect_show_status(sctx, v.contents.global_scope);
+                if let Err(ref err) = res
+                    && tidb_base::blocked::blocked_by(err).is_some()
+                {
+                    self.err = res.err();
+                    return None;
+                }
+                Some(res)
+            }
+            _ => None,
+        };
+        let session_states_res = if v.contents.tp == T::SessionStates {
+            let res = crate::show::collect_show_session_states(sctx);
+            if let Err(ref err) = res
+                && tidb_base::blocked::blocked_by(err).is_some()
+            {
+                self.err = res.err();
+                return None;
+            }
+            Some(res)
+        } else {
+            None
+        };
+        let session_manager = if v.contents.tp == T::ProcessList {
+            sctx.session_manager()
+        } else {
+            None
+        };
         let vars = sctx.get_session_vars();
         let txn_start_ts = vars.state.txn_ctx.start_ts;
         let dynamic_partition_prune = vars.is_dynamic_partition_prune_enabled();
@@ -1690,7 +1746,10 @@ impl ExecutorBuilder {
             .with_global_bindings(prechecked_bindings)
             .with_dynamic_partition_prune(dynamic_partition_prune)
             .with_domain_info_schema(domain_is)
-            .with_hypo_indexes(hypo_indexes),
+            .with_hypo_indexes(hypo_indexes)
+            .with_session_manager(session_manager)
+            .with_kv_rows(kv_rows)
+            .with_session_states_res(session_states_res),
         ))
     }
 

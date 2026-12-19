@@ -7111,3 +7111,292 @@ fn csd6_cluster_and_tidb_servers_info_uncorrelated_subqueries() {
     .unwrap();
     assert_eq!(rows, vec![vec!["1"]]);
 }
+
+/// D12.12 Slice 3a (`SHOW6a`): end-to-end tests for session/status/diagnostic SHOW statements
+/// (`SHOW [GLOBAL|SESSION] VARIABLES`, `STATUS`, `COUNT(*) WARNINGS|ERRORS`, `WARNINGS|ERRORS`,
+/// `[FULL] PROCESSLIST`, `SESSION_STATES`, `TRIGGERS`, `PROCEDURE|FUNCTION STATUS`, `EVENTS`,
+/// `PROFILES`, `PLUGINS`).
+#[test]
+fn show6a_session_status_diagnostic_end_to_end() {
+    use std::collections::HashMap;
+    use std::time::SystemTime;
+
+    use tidb_parser::auth::UserIdentity;
+    use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
+    use tidb_sessionctx::sessionstates::SessionStates;
+
+    struct TestSessionMgr {
+        list: HashMap<u64, Arc<ProcessInfo>>,
+    }
+    impl SessionManager for TestSessionMgr {
+        fn show_process_list(&self) -> HashMap<u64, Arc<ProcessInfo>> {
+            self.list.clone()
+        }
+        fn get_process_info(&self, id: u64) -> Option<Arc<ProcessInfo>> {
+            self.list.get(&id).cloned()
+        }
+        fn kill(
+            &self,
+            _connection_id: u64,
+            _query: bool,
+            _max_execution_time: bool,
+            _runaway: bool,
+        ) {
+        }
+        fn kill_all_connections(&self) {}
+        fn server_id(&self) -> u64 {
+            1
+        }
+    }
+
+    fn col_names(cols: &[Col]) -> Vec<&str> {
+        cols.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    let rt = super::join_results::runtime();
+    let _enter = rt.enter();
+    // Production servers & Domain register `GetExternalTimestamp` at startup; register a
+    // stub for this domain-less unit test (and restore on drop) so `SHOW VARIABLES` reads
+    // `tidb_external_ts` cleanly.
+    struct ExtTsGuard(Option<Arc<dyn Fn() -> Result<u64, tidb_base::Error> + Send + Sync>>);
+    impl Drop for ExtTsGuard {
+        fn drop(&mut self) {
+            *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() = self.0.take();
+        }
+    }
+    let _ext_ts_guard = {
+        let mut slot = tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write();
+        let prev = slot.clone();
+        if prev.is_none() {
+            *slot = Some(Arc::new(|| Ok(0)));
+        }
+        ExtTsGuard(prev)
+    };
+    let (_store, mut s) = sysbench_session();
+
+    // 1. SHOW [GLOBAL|SESSION] VARIABLES (+ LIKE / WHERE) — every sysvar must succeed.
+    let (cols, all_sess) = run_text(&mut s, "SHOW VARIABLES").unwrap();
+    assert_eq!(col_names(&cols), ["Variable_name", "Value"]);
+    assert!(all_sess.len() > 200, "got {}", all_sess.len());
+    // Must be sorted ascending by Variable_name (PlanBuilder wraps in LogicalSort).
+    assert!(all_sess.windows(2).all(|w| w[0][0] <= w[1][0]));
+
+    let (_, all_glob) = run_text(&mut s, "SHOW GLOBAL VARIABLES").unwrap();
+    assert!(all_glob.len() > 150, "got {}", all_glob.len());
+    assert!(all_glob.len() <= all_sess.len());
+
+    let (_, like_auto) = run_text(&mut s, "SHOW VARIABLES LIKE 'autocommit'").unwrap();
+    assert_eq!(like_auto, texts(&[&["autocommit", "ON"]]));
+
+    let (_, where_mode) = run_text(
+        &mut s,
+        "SHOW SESSION VARIABLES WHERE Variable_name = 'autocommit'",
+    )
+    .unwrap();
+    assert_eq!(where_mode, texts(&[&["autocommit", "ON"]]));
+
+    // 2. SHOW [GLOBAL|SESSION] STATUS.
+    let (cols, st_rows) = run_text(&mut s, "SHOW STATUS").unwrap();
+    assert_eq!(col_names(&cols), ["Variable_name", "Value"]);
+    assert!(
+        st_rows.iter().any(|r| r[0] == "Ssl_cipher"),
+        "expected default SSL status vars: {st_rows:?}"
+    );
+    let (_, glob_st) = run_text(&mut s, "SHOW GLOBAL STATUS LIKE 'Ssl_%'").unwrap();
+    assert!(glob_st.iter().any(|r| r[0] == "Ssl_version"), "{glob_st:?}");
+
+    // 3. SHOW WARNINGS / ERRORS & SHOW COUNT(*) WARNINGS / ERRORS.
+    let (_, _) = run_text(&mut s, "SELECT 1 / 0").unwrap();
+    let (cols, cnt_w) = run_text(&mut s, "SHOW COUNT(*) WARNINGS").unwrap();
+    assert_eq!(col_names(&cols), ["Count"]);
+    assert_eq!(cnt_w, texts(&[&["1"]]));
+    let (cols, cnt_e) = run_text(&mut s, "SHOW COUNT(*) ERRORS").unwrap();
+    assert_eq!(col_names(&cols), ["Count"]);
+    assert_eq!(cnt_e, texts(&[&["0"]]));
+    let (cols, w_rows) = run_text(&mut s, "SHOW WARNINGS").unwrap();
+    assert_eq!(col_names(&cols), ["Level", "Code", "Message"]);
+    assert_eq!(w_rows.len(), 1);
+    assert_eq!(w_rows[0][0], "Warning");
+    assert_eq!(w_rows[0][1], "1365"); // Division by 0
+    let (_, e_rows) = run_text(&mut s, "SHOW ERRORS").unwrap();
+    assert!(e_rows.is_empty());
+
+    // 4. SHOW [FULL] PROCESSLIST with filtering & 100-char Info truncation.
+    let long_sql = format!("SELECT '{}'", "a".repeat(120));
+    let mut pl = HashMap::new();
+    pl.insert(
+        10,
+        Arc::new(ProcessInfo {
+            id: 10,
+            user: "alice".to_owned(),
+            host: "127.0.0.1:40000".to_owned(),
+            db: "test".to_owned(),
+            command: tidb_base::mysql::ComQuery,
+            time: SystemTime::now(),
+            state: 0,
+            info: long_sql.clone(),
+            ..Default::default()
+        }),
+    );
+    pl.insert(
+        20,
+        Arc::new(ProcessInfo {
+            id: 20,
+            user: "bob".to_owned(),
+            host: "127.0.0.1:40001".to_owned(),
+            db: String::new(),
+            command: tidb_base::mysql::ComSleep,
+            time: SystemTime::now(),
+            state: 0,
+            info: String::new(),
+            ..Default::default()
+        }),
+    );
+    s.set_session_manager(Some(Arc::new(TestSessionMgr { list: pl })));
+    s.vars_mut().user = Some(UserIdentity {
+        username: "alice".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    let (cols, pl_rows) = run_text(&mut s, "SHOW PROCESSLIST").unwrap();
+    assert_eq!(
+        col_names(&cols),
+        [
+            "Id", "User", "Host", "db", "Command", "Time", "State", "Info"
+        ]
+    );
+    // Without ProcessPriv, alice only sees her own thread (id=10), truncated to 100 chars.
+    assert_eq!(pl_rows.len(), 1);
+    assert_eq!(pl_rows[0][0], "10");
+    assert_eq!(pl_rows[0][1], "alice");
+    assert_eq!(pl_rows[0][3], "test");
+    assert_eq!(pl_rows[0][7].chars().count(), 100);
+
+    let (_, full_pl_rows) = run_text(&mut s, "SHOW FULL PROCESSLIST").unwrap();
+    assert_eq!(full_pl_rows.len(), 1);
+    assert_eq!(full_pl_rows[0][7], long_sql);
+
+    // 5. SHOW SESSION_STATES (idle -> valid JSON + null token when user == None; in txn -> 8146).
+    s.vars_mut().user = None;
+    let exec_no_rows = |s: &mut Session, sql: &str| {
+        assert!(block_on(s.execute_stmt(parse(sql), sql)).unwrap().is_none());
+    };
+    exec_no_rows(&mut s, "SET @show6a_v = 42");
+    exec_no_rows(&mut s, "PREPARE show6a_ps FROM 'SELECT 1'");
+    let (cols, ss_rows) = run_text(&mut s, "SHOW SESSION_STATES").unwrap();
+    assert_eq!(col_names(&cols), ["Session_states", "Session_token"]);
+    assert_eq!(ss_rows.len(), 1);
+    assert_eq!(ss_rows[0][1], "null");
+    let mut decoded = SessionStates::default();
+    decoded.unmarshal_json(ss_rows[0][0].as_bytes()).unwrap();
+    assert_eq!(decoded.current_db, "test");
+    assert_eq!(
+        decoded.user_vars.as_ref().unwrap()["show6a_v"].get_int64(),
+        42
+    );
+    assert!(
+        decoded
+            .prepared_stmts
+            .as_ref()
+            .unwrap()
+            .values()
+            .any(|p| p.name == "show6a_ps" && p.stmt_text == "SELECT 1"),
+        "{:?}",
+        decoded.prepared_stmts
+    );
+
+    // Inside an explicit active transaction, SHOW SESSION_STATES returns ErrCannotMigrateSession (8146) from Next().
+    exec_no_rows(&mut s, "BEGIN");
+    let mut rs = block_on(s.execute_stmt(parse("SHOW SESSION_STATES"), "SHOW SESSION_STATES"))
+        .unwrap()
+        .expect("result set");
+    let mut chk = rs.new_chunk().unwrap();
+    let err = block_on(rs.next(&mut s, &mut chk)).unwrap_err();
+    assert_eq!(
+        err.code(),
+        tidb_base::errno::ErrCannotMigrateSession as isize
+    );
+    block_on(rs.close(&mut s)).unwrap();
+    exec_no_rows(&mut s, "ROLLBACK");
+
+    // 6. Empty diagnostic SHOW statements (exact schemas, 0 rows).
+    for (sql, expected_cols) in [
+        (
+            "SHOW TRIGGERS",
+            &[
+                "Trigger",
+                "Event",
+                "Table",
+                "Statement",
+                "Timing",
+                "Created",
+                "sql_mode",
+                "Definer",
+                "character_set_client",
+                "collation_connection",
+                "Database Collation",
+            ][..],
+        ),
+        (
+            "SHOW PROCEDURE STATUS",
+            &[
+                "Db",
+                "Name",
+                "Type",
+                "Definer",
+                "Modified",
+                "Created",
+                "Security_type",
+                "Comment",
+                "character_set_client",
+                "collation_connection",
+                "Database Collation",
+            ][..],
+        ),
+        (
+            "SHOW FUNCTION STATUS",
+            &[
+                "Db",
+                "Name",
+                "Type",
+                "Definer",
+                "Modified",
+                "Created",
+                "Security_type",
+                "Comment",
+                "character_set_client",
+                "collation_connection",
+                "Database Collation",
+            ][..],
+        ),
+        (
+            "SHOW EVENTS",
+            &[
+                "Db",
+                "Name",
+                "Time zone",
+                "Definer",
+                "Type",
+                "Execute At",
+                "Interval Value",
+                "Interval Field",
+                "Starts",
+                "Ends",
+                "Status",
+                "Originator",
+                "character_set_client",
+                "collation_connection",
+                "Database Collation",
+            ][..],
+        ),
+        ("SHOW PROFILES", &["Query_ID", "Duration", "Query"][..]),
+        (
+            "SHOW PLUGINS",
+            &["Name", "Status", "Type", "Library", "License", "Version"][..],
+        ),
+    ] {
+        let (cols, rows) = run_text(&mut s, sql).unwrap();
+        assert_eq!(col_names(&cols), expected_cols, "`{sql}`");
+        assert!(rows.is_empty(), "`{sql}` expected 0 rows, got {rows:?}");
+    }
+}
