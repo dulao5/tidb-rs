@@ -3949,6 +3949,72 @@ impl PhysicalPlan for PhysicalSelection {
     }
 }
 
+/// PhysicalUnionScan represents a union scan operator.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalUnionScan {
+    /// The embedded `BasePhysicalPlan`.
+    pub base: BasePhysicalPlan,
+    /// Conditions evaluated on added / cached rows.
+    pub conditions: Vec<ExprRef>,
+    /// Handle column specification of the underlying table.
+    pub handle_cols: Option<HandleCols>,
+}
+
+impl PhysicalPlan for PhysicalUnionScan {
+    crate::physical_plan_boilerplate!(UnionScan);
+
+    /// ResolveIndices implements Plan interface.
+    // glue: dispatch (Go PhysicalUnionScan.ResolveIndices, ported in core/resolve_indices.rs)
+    fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        PhysicalUnionScan::resolve_indices(self, ctx)
+    }
+
+    /// CloneForPlanCache implements the base.Plan interface (`plan_clone_generated.go:563`).
+    // go: PhysicalUnionScan.CloneForPlanCache L1 [M-CTX, M-PLAN]
+    fn clone_for_plan_cache(&self) -> Option<PhysicalPlanRef> {
+        let base = self.base.clone_for_plan_cache_with_self()?;
+        Some(Arc::new(PhysicalUnionScan {
+            base,
+            conditions: clone_exprs(&self.conditions),
+            handle_cols: self.handle_cols.clone(),
+        }))
+    }
+
+    // glue: A3 spec §3.5
+    fn instance_cacheable(&self) -> bool {
+        crate::core::plan_cache_heap_size::children_instance_cacheable(self)
+    }
+
+    /// ExtractCorrelatedCols implements op.PhysicalPlan interface.
+    // go: PhysicalUnionScan.ExtractCorrelatedCols L1
+    fn extract_correlated_cols(&self) -> Vec<Arc<CorrelatedColumn>> {
+        let mut cor_cols = Vec::new();
+        for cond in &self.conditions {
+            cor_cols.extend(extract_cor_columns(cond));
+        }
+        cor_cols
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalUnionScan.
+    // go: PhysicalUnionScan.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        let mut sum = self.base.memory_usage() + SIZE_OF_SLICE;
+        if let Some(ref hc) = self.handle_cols {
+            sum += hc.memory_usage();
+        }
+        for cond in &self.conditions {
+            sum += cond.memory_usage();
+        }
+        sum
+    }
+
+    /// ExplainInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalUnionScan.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::union_scan_explain_info(self, ctx)
+    }
+}
+
 /// PhysicalMemTable reads memory table.
 #[derive(Clone, Debug, Default)]
 pub struct PhysicalMemTable {

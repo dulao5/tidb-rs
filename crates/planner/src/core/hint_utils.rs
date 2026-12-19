@@ -645,7 +645,7 @@ fn gen_hint_tbl_for_single_join_node(
     )
 }
 
-// go: extractTableAsName L2 (PhysicalUnionScan is not in PhysicalKind yet)
+// go: extractTableAsName L1
 fn extract_table_as_name(p: &dyn PhysicalPlan) -> Option<(CIStr, CIStr)> {
     if p.children().len() > 1 {
         return None;
@@ -689,6 +689,7 @@ fn extract_table_as_name(p: &dyn PhysicalPlan) -> Option<(CIStr, CIStr)> {
         }
         PhysicalKind::Sort
         | PhysicalKind::Selection
+        | PhysicalKind::UnionScan
         | PhysicalKind::Projection
         | PhysicalKind::HashAgg
         | PhysicalKind::StreamAgg => {

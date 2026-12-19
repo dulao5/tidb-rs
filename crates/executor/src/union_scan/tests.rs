@@ -1,0 +1,2141 @@
+//! End-to-end tests for `UnionScanExec`, `MemTableReader`, `MemIndexReader`,
+//! `MemIndexLookUpReader`, and `IndexJoin` inner `UnionScan` over cached tables (D06.4 part 2 C3).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tidb_base::Error;
+use tidb_base::kv::TiKV;
+use tidb_base::mysql::{PriKeyFlag, TypeLonglong, TypeTimestamp, TypeVarchar};
+use tidb_chunk::chunk::Chunk;
+use tidb_expression::ast_funcs;
+use tidb_expression::scalar_function::new_function;
+use tidb_expression::schema::new_schema;
+use tidb_expression::{Column, Constant, Expr, ExprRef};
+use tidb_infoschema::table::{
+    CachedTableLockType, CancellationToken, ImmutableKvCache, ImmutableKvCacheBuilder,
+    TableCacheMetaRow, TableCacheMetaStore, TableCacheMetaTxn, TableCacheRuntime,
+    TableSnapshotLoader,
+};
+use tidb_infoschema::{new_builder, new_data, table_cache_factory};
+use tidb_kv::key::{Handle, IntHandle, new_common_handle};
+use tidb_model::{
+    AnyValue, ColumnInfo, DBInfo, IndexColumn, IndexInfo, StatePublic, TableCacheStatusEnable,
+    TableInfo,
+};
+use tidb_parser::model::CIStr;
+use tidb_parser::types::{FieldType, UnspecifiedLength};
+use tidb_planner::PhysicalPlanRef;
+use tidb_planner::core::physical_plans::{
+    PhysicalIndexJoin, PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan,
+    PhysicalSelection, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan,
+    PhysicalUnionScan,
+};
+use tidb_planner::core::util::PhysicalSchemaProducer;
+use tidb_planner::property::stats_info::StatsInfo;
+use tidb_planner::util::byitem::ByItems;
+use tidb_planner::util::handle_cols::{new_common_handle_cols, new_int_handle_cols};
+use tidb_sessionctx::ranger::Range;
+use tidb_store::distsql::{SelectResult, SelectResultIter};
+use tidb_tablecodec::rowcodec::Encoder;
+use tidb_tablecodec::tablecodec;
+use tidb_types::datum::{Datum, new_int_datum};
+use tidb_types::field_type::new_field_type;
+use tokio::sync::watch;
+
+use crate::adapter::TelemetryInfo;
+use crate::adapter::tests::MockSession;
+use crate::builder::{ExecutorBuilder, new_executor_builder};
+use crate::exec::ExecCtx;
+use crate::glue::{Plan, SessionContext};
+use crate::internal::exec::executor::{self as exec, Executor};
+use crate::join::index_lookup_join_core::IndexJoinLookUpContent;
+use crate::table_reader::{SelectResultHook, TableReaderExecutor};
+
+fn ts_ms(ms: u64) -> u64 {
+    ms << 18
+}
+
+struct MockMetaStore {
+    lock_calls: AtomicUsize,
+    now_ts: u64,
+}
+
+struct MockMetaTxn {
+    start_ts: u64,
+}
+
+#[async_trait]
+impl TableCacheMetaTxn for MockMetaTxn {
+    fn start_ts(&self) -> u64 {
+        self.start_ts
+    }
+    async fn load_meta_row(&mut self, _tid: i64) -> Result<TableCacheMetaRow, Error> {
+        Ok(TableCacheMetaRow {
+            lock_type: CachedTableLockType::None,
+            lease: 0,
+            old_read_lease: 0,
+        })
+    }
+    async fn update_meta_row(
+        &mut self,
+        _tid: i64,
+        _lock_type: CachedTableLockType,
+        _lease: u64,
+        _old_read_lease: u64,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+    async fn commit(self: Box<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+    async fn rollback(self: Box<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl TableCacheMetaStore for MockMetaStore {
+    async fn begin_optimistic(&self) -> Result<Box<dyn TableCacheMetaTxn>, Error> {
+        self.lock_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(MockMetaTxn {
+            start_ts: self.now_ts,
+        }))
+    }
+    async fn load_meta_row(&self, _tid: i64) -> Result<TableCacheMetaRow, Error> {
+        Ok(TableCacheMetaRow {
+            lock_type: CachedTableLockType::None,
+            lease: 0,
+            old_read_lease: 0,
+        })
+    }
+}
+
+struct GatedSnapshotLoader {
+    pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    scan_start_ts: u64,
+    use_gate: AtomicBool,
+    entered_tx: watch::Sender<bool>,
+    release_rx: parking_lot::Mutex<watch::Receiver<bool>>,
+}
+
+#[async_trait]
+impl TableSnapshotLoader for GatedSnapshotLoader {
+    async fn scan_table_kv(
+        &self,
+        _table_id: i64,
+        max_bytes: usize,
+        _cancel: &CancellationToken,
+    ) -> Result<(ImmutableKvCache, u64), Error> {
+        if self.use_gate.load(Ordering::SeqCst) {
+            self.entered_tx.send_replace(true);
+            let mut rx = self.release_rx.lock().clone();
+            let _ = rx.wait_for(|v| *v).await;
+        }
+        let mut b = ImmutableKvCacheBuilder::new(max_bytes);
+        for (k, v) in &self.pairs {
+            b.push(k, v)?;
+        }
+        Ok((b.finish(), self.scan_start_ts))
+    }
+}
+
+struct StaticSelectResult {
+    rows: Vec<(i64, i64, String)>,
+    emitted: bool,
+}
+
+#[async_trait]
+impl SelectResult for StaticSelectResult {
+    async fn next_raw(&mut self, _ctx: &tidb_kv::Context) -> Result<Option<Vec<u8>>, Error> {
+        Ok(None)
+    }
+
+    async fn next(&mut self, _ctx: &tidb_kv::Context, chk: &mut Chunk) -> Result<(), Error> {
+        chk.reset();
+        if self.emitted {
+            return Ok(());
+        }
+        self.emitted = true;
+        for (id, k, c) in &self.rows {
+            chk.append_int64(0, *id);
+            if chk.num_cols() > 1 {
+                chk.append_int64(1, *k);
+            }
+            if chk.num_cols() > 2 {
+                chk.append_string(2, c.as_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn into_iter(
+        &mut self,
+        _field_types: Vec<Vec<Arc<FieldType>>>,
+    ) -> Result<Box<dyn SelectResultIter>, Error> {
+        Err(Error::plain("not used"))
+    }
+}
+
+fn make_cached_table_info(tid: i64) -> Arc<TableInfo> {
+    let mut id_ft = new_field_type(TypeLonglong);
+    id_ft.add_flag(PriKeyFlag);
+    let c_id = Arc::new(ColumnInfo {
+        id: 1,
+        name: CIStr::new("id"),
+        offset: 0,
+        field_type: id_ft,
+        state: StatePublic,
+        ..Default::default()
+    });
+    let c_k = Arc::new(ColumnInfo {
+        id: 2,
+        name: CIStr::new("k"),
+        offset: 1,
+        field_type: new_field_type(TypeLonglong),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let mut c_ft = FieldType::default();
+    c_ft.set_type(TypeVarchar);
+    c_ft.set_flen(32);
+    c_ft.set_charset("utf8mb4");
+    c_ft.set_collate("utf8mb4_bin");
+    let c_c = Arc::new(ColumnInfo {
+        id: 3,
+        name: CIStr::new("c"),
+        offset: 2,
+        field_type: c_ft,
+        state: StatePublic,
+        origin_default_value: AnyValue::GoString(b"def".to_vec()),
+        ..Default::default()
+    });
+    let idx_k = Arc::new(IndexInfo {
+        id: 1,
+        name: CIStr::new("idx_k"),
+        table: CIStr::new("tc"),
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("k"),
+            offset: 1,
+            length: UnspecifiedLength,
+            ..Default::default()
+        }]),
+        unique: false,
+        state: StatePublic,
+        ..Default::default()
+    });
+    Arc::new(TableInfo {
+        id: tid,
+        name: CIStr::new("tc"),
+        pk_is_handle: true,
+        state: StatePublic,
+        columns: Some(vec![c_id, c_k, c_c]),
+        indices: Some(vec![idx_k]),
+        table_cache_status_type: TableCacheStatusEnable,
+        ..Default::default()
+    })
+}
+
+fn schema_cols(tbl: &TableInfo, idxs: &[usize]) -> Vec<Arc<Column>> {
+    let cols = tbl.columns.as_deref().unwrap();
+    idxs.iter()
+        .enumerate()
+        .map(|(pos, &o)| {
+            Arc::new(Column {
+                id: cols[o].id,
+                unique_id: (o + 1) as i64,
+                index: pos as isize,
+                ret_type: Arc::new(cols[o].field_type.clone()),
+                ..Column::default()
+            })
+        })
+        .collect()
+}
+
+fn encode_row_kv(tid: i64, id: i64, k: i64, c: Option<&str>) -> (Vec<u8>, Vec<u8>) {
+    let mut enc = Encoder::default();
+    enc.enable = true;
+    let mut dk = Datum::default();
+    dk.set_int64(k);
+    let val = if let Some(cs) = c {
+        let mut dc = Datum::default();
+        dc.set_string(cs.as_bytes().to_vec(), "utf8mb4_bin".to_owned());
+        tablecodec::encode_row(None, &[dk, dc], &[2, 3], None, Some(&mut enc)).unwrap()
+    } else {
+        // Omit col 3 to exercise ADD COLUMN origin_default_value ("def") decoding!
+        tablecodec::encode_row(None, &[dk], &[2], None, Some(&mut enc)).unwrap()
+    };
+    let key = tablecodec::encode_row_key_with_handle(tid, &Handle::Int(IntHandle(id))).0;
+    (key, val)
+}
+
+fn encode_non_unique_index_kv(tid: i64, idx_id: i64, k: i64, id: i64) -> (Vec<u8>, Vec<u8>) {
+    let mut encoded = Vec::new();
+    tidb_codec::encode_key(
+        &tidb_base::gostd::time::utc(),
+        &mut encoded,
+        &[new_int_datum(k), new_int_datum(id)],
+    )
+    .unwrap();
+    let key = tablecodec::encode_index_seek_key(tid, idx_id, &encoded).0;
+    // Non-unique index value for v0 (unrestored): single byte 0x00.
+    (key, vec![0u8])
+}
+
+fn make_union_scan_over_table_reader(
+    tbl: &Arc<TableInfo>,
+    ranges: Vec<Range>,
+    desc: bool,
+    keep_order: bool,
+    conds: Vec<ExprRef>,
+) -> Plan {
+    let cols = tbl.columns.as_deref().unwrap().to_vec();
+    let scols = schema_cols(tbl, &[0, 1, 2]);
+    let schema = new_schema(scols.clone());
+    let mut ts = PhysicalTableScan {
+        table: Arc::clone(tbl),
+        columns: cols,
+        ranges,
+        desc,
+        keep_order,
+        ..PhysicalTableScan::default()
+    };
+    ts.sp.set_schema(Some(schema.clone()));
+    ts.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 10.0,
+        ..StatsInfo::default()
+    })));
+    let ts_ref: PhysicalPlanRef = Arc::new(ts);
+
+    let mut tr = PhysicalTableReader {
+        sp: PhysicalSchemaProducer::default(),
+        table_plan: Some(Arc::clone(&ts_ref)),
+        table_plans: vec![ts_ref],
+        store_type: TiKV,
+        ..PhysicalTableReader::default()
+    };
+    tr.sp.set_schema(Some(schema));
+    tr.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 10.0,
+        ..StatsInfo::default()
+    })));
+    let tr_ref: PhysicalPlanRef = Arc::new(tr);
+
+    let mut us = PhysicalUnionScan {
+        conditions: conds,
+        handle_cols: Some(new_int_handle_cols(Arc::clone(&scols[0]))),
+        ..PhysicalUnionScan::default()
+    };
+    us.base.set_children(vec![tr_ref]);
+    Arc::new(us)
+}
+
+fn make_union_scan_over_index_reader(
+    tbl: &Arc<TableInfo>,
+    ranges: Vec<Range>,
+    desc: bool,
+    keep_order: bool,
+    conds: Vec<ExprRef>,
+) -> Plan {
+    let cols = tbl.columns.as_deref().unwrap();
+    // Covering index scan outputs [k, id] matching index cols + handle.
+    let out_cols = vec![Arc::clone(&cols[1]), Arc::clone(&cols[0])];
+    let scols = schema_cols(tbl, &[1, 0]);
+    let schema = new_schema(scols.clone());
+    let idx = Arc::clone(&tbl.indices.as_deref().unwrap()[0]);
+
+    let mut is = PhysicalIndexScan {
+        table: Arc::clone(tbl),
+        index: idx,
+        columns: out_cols,
+        ranges,
+        desc,
+        keep_order,
+        ..PhysicalIndexScan::default()
+    };
+    is.sp.set_schema(Some(schema.clone()));
+    is.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 10.0,
+        ..StatsInfo::default()
+    })));
+    let is_ref: PhysicalPlanRef = Arc::new(is);
+
+    let mut ir = PhysicalIndexReader {
+        sp: PhysicalSchemaProducer::default(),
+        index_plan: Some(Arc::clone(&is_ref)),
+        index_plans: vec![is_ref],
+        output_columns: scols.clone(),
+        ..PhysicalIndexReader::default()
+    };
+    ir.sp.set_schema(Some(schema));
+    ir.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 10.0,
+        ..StatsInfo::default()
+    })));
+    let ir_ref: PhysicalPlanRef = Arc::new(ir);
+
+    let mut us = PhysicalUnionScan {
+        conditions: conds,
+        handle_cols: Some(new_int_handle_cols(Arc::clone(&scols[1]))),
+        ..PhysicalUnionScan::default()
+    };
+    us.base.set_children(vec![ir_ref]);
+    Arc::new(us)
+}
+
+fn make_union_scan_over_index_lookup(
+    tbl: &Arc<TableInfo>,
+    ranges: Vec<Range>,
+    desc: bool,
+    keep_order: bool,
+    by_items: Vec<ByItems>,
+    conds: Vec<ExprRef>,
+) -> Plan {
+    let cols = tbl.columns.as_deref().unwrap().to_vec();
+    let scols = schema_cols(tbl, &[0, 1, 2]);
+    let schema = new_schema(scols.clone());
+    let idx = Arc::clone(&tbl.indices.as_deref().unwrap()[0]);
+
+    let mut is = PhysicalIndexScan {
+        table: Arc::clone(tbl),
+        index: idx,
+        columns: vec![Arc::clone(&cols[1]), Arc::clone(&cols[0])],
+        ranges,
+        desc,
+        keep_order,
+        by_items,
+        ..PhysicalIndexScan::default()
+    };
+    is.sp
+        .set_schema(Some(new_schema(schema_cols(tbl, &[1, 0]))));
+    is.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 10.0,
+        ..StatsInfo::default()
+    })));
+    let is_ref: PhysicalPlanRef = Arc::new(is);
+
+    let mut ts = PhysicalTableScan {
+        table: Arc::clone(tbl),
+        columns: cols,
+        ..PhysicalTableScan::default()
+    };
+    ts.sp.set_schema(Some(schema.clone()));
+    ts.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 10.0,
+        ..StatsInfo::default()
+    })));
+    let ts_ref: PhysicalPlanRef = Arc::new(ts);
+
+    let mut il = PhysicalIndexLookUpReader {
+        sp: PhysicalSchemaProducer::default(),
+        index_plan: Some(Arc::clone(&is_ref)),
+        table_plan: Some(Arc::clone(&ts_ref)),
+        index_plans: vec![is_ref],
+        table_plans: vec![ts_ref],
+        keep_order,
+        ..PhysicalIndexLookUpReader::default()
+    };
+    il.sp.set_schema(Some(schema));
+    il.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 10.0,
+        ..StatsInfo::default()
+    })));
+    let il_ref: PhysicalPlanRef = Arc::new(il);
+
+    let mut us = PhysicalUnionScan {
+        conditions: conds,
+        handle_cols: Some(new_int_handle_cols(Arc::clone(&scols[0]))),
+        ..PhysicalUnionScan::default()
+    };
+    us.base.set_children(vec![il_ref]);
+    Arc::new(us)
+}
+
+fn attach_mock_hook(exec: &mut dyn Executor, hook: SelectResultHook) {
+    if let Some(us) = exec
+        .as_any_mut()
+        .and_then(|a| a.downcast_mut::<crate::union_scan::UnionScanExec>())
+        && us.base.base.meta.children_len() > 0
+    {
+        let child = us.base.base.meta.children(0).as_mut();
+        if let Some(tr) = child
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<TableReaderExecutor>())
+        {
+            tr.select_result_hook = hook;
+        } else if let Some(sel) = child
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<crate::select::SelectionExec>())
+            && sel.base().meta.children_len() > 0
+            && let Some(tr) = sel
+                .base_mut()
+                .meta
+                .children(0)
+                .as_any_mut()
+                .and_then(|a| a.downcast_mut::<TableReaderExecutor>())
+        {
+            tr.select_result_hook = hook;
+        }
+    }
+}
+
+async fn collect_rows_3(
+    e: &mut dyn Executor,
+    s: &MockSession,
+) -> Result<Vec<(i64, i64, String)>, Error> {
+    let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+    exec::open(&ctx, e).await?;
+    let mut out = Vec::new();
+    let mut chk = exec::new_first_chunk(e);
+    loop {
+        exec::next(&ctx, e, &mut chk).await?;
+        if chk.num_rows() == 0 {
+            break;
+        }
+        for r in 0..chk.num_rows() {
+            let row = chk.get_row(r);
+            out.push((
+                row.get_int64(0),
+                row.get_int64(1),
+                String::from_utf8_lossy(row.get_string(2)).into_owned(),
+            ));
+        }
+    }
+    exec::close(e).await?;
+    Ok(out)
+}
+
+async fn collect_rows_2i(e: &mut dyn Executor, s: &MockSession) -> Result<Vec<(i64, i64)>, Error> {
+    let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+    exec::open(&ctx, e).await?;
+    let mut out = Vec::new();
+    let mut chk = exec::new_first_chunk(e);
+    loop {
+        exec::next(&ctx, e, &mut chk).await?;
+        if chk.num_rows() == 0 {
+            break;
+        }
+        for r in 0..chk.num_rows() {
+            let row = chk.get_row(r);
+            out.push((row.get_int64(0), row.get_int64(1)));
+        }
+    }
+    exec::close(e).await?;
+    Ok(out)
+}
+
+#[tokio::test]
+async fn cached_table_union_scan_lifecycle_table_index_lookup_and_order() {
+    let tid = 200;
+    let tbl = make_cached_table_info(tid);
+
+    // Seed 3 rows:
+    //   id=1, k=30, c="one"
+    //   id=2, k=10, c="two"
+    //   id=3, k=20, c=<omitted -> origin default "def">
+    let mut pairs = vec![
+        encode_row_kv(tid, 1, 30, Some("one")),
+        encode_row_kv(tid, 2, 10, Some("two")),
+        encode_row_kv(tid, 3, 20, None),
+        encode_non_unique_index_kv(tid, 1, 10, 2),
+        encode_non_unique_index_kv(tid, 1, 20, 3),
+        encode_non_unique_index_kv(tid, 1, 30, 1),
+    ];
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let meta_store = Arc::new(MockMetaStore {
+        lock_calls: AtomicUsize::new(0),
+        now_ts: ts_ms(10_000),
+    });
+    let (entered_tx, mut entered_rx) = watch::channel(false);
+    let (release_tx, release_rx) = watch::channel(false);
+    let loader = Arc::new(GatedSnapshotLoader {
+        pairs,
+        scan_start_ts: ts_ms(10_000),
+        use_gate: AtomicBool::new(true),
+        entered_tx,
+        release_rx: parking_lot::Mutex::new(release_rx),
+    });
+    let rt = Arc::new(TableCacheRuntime::new(
+        Arc::clone(&meta_store) as Arc<dyn TableCacheMetaStore>,
+        Arc::clone(&loader) as Arc<dyn TableSnapshotLoader>,
+        tokio::runtime::Handle::current(),
+        CancellationToken::new(),
+    ));
+
+    let data = new_data();
+    let mut db = DBInfo {
+        id: 1,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db.deprecated.tables = Some(vec![Arc::clone(&tbl)]);
+    let mut is_builder = new_builder(None, Some(table_cache_factory(rt)), data);
+    is_builder
+        .init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1)
+        .await
+        .unwrap();
+    let is = Arc::new(is_builder.build(ts_ms(10_000)).await);
+
+    let full_int_range = Range {
+        low_val: vec![new_int_datum(i64::MIN)],
+        high_val: vec![new_int_datum(i64::MAX)],
+        low_exclude: false,
+        high_exclude: false,
+        collators: vec![tidb_types::collate::get_collator("binary")],
+    };
+
+    let rpc_calls = Arc::new(AtomicUsize::new(0));
+    let make_hook =
+        |counter: Arc<AtomicUsize>, fallback_rows: Vec<(i64, i64, String)>| SelectResultHook {
+            select_result_func: Some(Arc::new(move |_ctx, _dctx, _req, _fts, _ids| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let rows = fallback_rows.clone();
+                Box::pin(async move {
+                    Ok(Box::new(StaticSelectResult {
+                        rows,
+                        emitted: false,
+                    }) as Box<dyn SelectResult>)
+                })
+            })),
+        };
+
+    // 1. EXPLAIN on cold cache: falls back to TiKV passthrough and does NOT call UpdateLockForRead.
+    {
+        let mut s = MockSession::new(ts_ms(10_000));
+        s.vars.stmt_ctx_mut().in_explain_stmt = true;
+        let plan = make_union_scan_over_table_reader(
+            &tbl,
+            vec![full_int_range.clone()],
+            false,
+            true,
+            vec![],
+        );
+        let mut b: ExecutorBuilder = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+        assert!(
+            !s.vars
+                .stmt_ctx()
+                .read_from_table_cache
+                .load(Ordering::Relaxed)
+        );
+        attach_mock_hook(
+            exec.as_mut(),
+            make_hook(Arc::clone(&rpc_calls), vec![(99, 99, "tikv".to_owned())]),
+        );
+        let rows = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+        assert_eq!(rows, vec![(99, 99, "tikv".to_owned())]);
+        assert_eq!(rpc_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(meta_store.lock_calls.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. Non-EXPLAIN cold miss: triggers UpdateLockForRead once and falls back to TiKV.
+    {
+        let mut s = MockSession::new(ts_ms(10_000));
+        let plan = make_union_scan_over_table_reader(
+            &tbl,
+            vec![full_int_range.clone()],
+            false,
+            true,
+            vec![],
+        );
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+        assert!(
+            !s.vars
+                .stmt_ctx()
+                .read_from_table_cache
+                .load(Ordering::Relaxed)
+        );
+        attach_mock_hook(
+            exec.as_mut(),
+            make_hook(Arc::clone(&rpc_calls), vec![(99, 99, "tikv".to_owned())]),
+        );
+        let rows = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+        assert_eq!(rows, vec![(99, 99, "tikv".to_owned())]);
+        assert_eq!(rpc_calls.load(Ordering::SeqCst), 2);
+        entered_rx.wait_for(|v| *v).await.unwrap();
+        assert_eq!(meta_store.lock_calls.load(Ordering::SeqCst), 1);
+    }
+
+    // 3. Loading in progress: falls back to TiKV WITHOUT re-triggering UpdateLockForRead.
+    {
+        let mut s = MockSession::new(ts_ms(10_100));
+        let plan = make_union_scan_over_table_reader(
+            &tbl,
+            vec![full_int_range.clone()],
+            false,
+            true,
+            vec![],
+        );
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+        attach_mock_hook(
+            exec.as_mut(),
+            make_hook(Arc::clone(&rpc_calls), vec![(99, 99, "tikv".to_owned())]),
+        );
+        let _ = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+        assert_eq!(rpc_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            meta_store.lock_calls.load(Ordering::SeqCst),
+            1,
+            "Loading state must not re-trigger UpdateLockForRead"
+        );
+    }
+
+    // Release loader and wait for snapshot publication.
+    release_tx.send_replace(true);
+    let ct_ref = is
+        .table_by_id(tidb_infoschema::infoschema_v2::Ctx::default(), tid)
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if ct_ref
+            .as_cached_table()
+            .unwrap()
+            .try_read_from_cache(ts_ms(10_200), Duration::from_secs(3))
+            .0
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let panic_hook = SelectResultHook {
+        select_result_func: Some(Arc::new(|_, _, _, _, _| {
+            panic!("TiKV SelectResult must NEVER be called on cached-table hit!");
+        })),
+    };
+
+    // 4a. TableReader cache HIT (ASC full scan + ADD COLUMN default "def"): 0 TiKV RPCs!
+    {
+        let mut s = MockSession::new(ts_ms(10_200));
+        let plan = make_union_scan_over_table_reader(
+            &tbl,
+            vec![full_int_range.clone()],
+            false,
+            true,
+            vec![],
+        );
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+        assert!(
+            s.vars
+                .stmt_ctx()
+                .read_from_table_cache
+                .load(Ordering::Relaxed)
+        );
+        attach_mock_hook(exec.as_mut(), panic_hook.clone());
+        let rows = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (1, 30, "one".to_owned()),
+                (2, 10, "two".to_owned()),
+                (3, 20, "def".to_owned()),
+            ]
+        );
+    }
+
+    // 4b. TableReader cache HIT (DESC full scan + filter condition k >= 20): 0 TiKV RPCs!
+    {
+        let mut s = MockSession::new(ts_ms(10_200));
+        let scols = schema_cols(&tbl, &[0, 1, 2]);
+        let cond = new_function(
+            &*s.get_expr_ctx(),
+            ast_funcs::GE,
+            new_field_type(TypeLonglong),
+            vec![
+                Arc::new(Expr::Column((*scols[1]).clone())),
+                Arc::new(Expr::Constant(Constant::new(
+                    new_int_datum(20),
+                    new_field_type(TypeLonglong),
+                ))),
+            ],
+        )
+        .unwrap();
+        let plan = make_union_scan_over_table_reader(
+            &tbl,
+            vec![full_int_range.clone()],
+            true,
+            true,
+            vec![cond],
+        );
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+        attach_mock_hook(exec.as_mut(), panic_hook.clone());
+        let rows = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+        assert_eq!(
+            rows,
+            vec![(3, 20, "def".to_owned()), (1, 30, "one".to_owned())]
+        );
+    }
+
+    // 5a. IndexReader covering scan cache HIT (ASC): 0 TiKV RPCs!
+    {
+        let mut s = MockSession::new(ts_ms(10_200));
+        let plan = make_union_scan_over_index_reader(
+            &tbl,
+            vec![full_int_range.clone()],
+            false,
+            true,
+            vec![],
+        );
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+        assert!(
+            s.vars
+                .stmt_ctx()
+                .read_from_table_cache
+                .load(Ordering::Relaxed)
+        );
+        let rows = collect_rows_2i(exec.as_mut(), &s).await.unwrap();
+        assert_eq!(rows, vec![(10, 2), (20, 3), (30, 1)]);
+    }
+
+    // 5b. IndexReader covering scan cache HIT (DESC): 0 TiKV RPCs!
+    {
+        let mut s = MockSession::new(ts_ms(10_200));
+        let plan = make_union_scan_over_index_reader(
+            &tbl,
+            vec![full_int_range.clone()],
+            true,
+            true,
+            vec![],
+        );
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+        let rows = collect_rows_2i(exec.as_mut(), &s).await.unwrap();
+        assert_eq!(rows, vec![(30, 1), (20, 3), (10, 2)]);
+    }
+
+    // 6a. IndexLookUp cache HIT (ASC by k): returns full rows in index k order with 0 TiKV RPCs!
+    {
+        let mut s = MockSession::new(ts_ms(10_200));
+        let plan = make_union_scan_over_index_lookup(
+            &tbl,
+            vec![full_int_range.clone()],
+            false,
+            true,
+            vec![],
+            vec![],
+        );
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+        assert!(
+            s.vars
+                .stmt_ctx()
+                .read_from_table_cache
+                .load(Ordering::Relaxed)
+        );
+        let rows = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (2, 10, "two".to_owned()),
+                (3, 20, "def".to_owned()),
+                (1, 30, "one".to_owned()),
+            ]
+        );
+    }
+
+    // 6b. IndexLookUp cache HIT (DESC by k with by_items -> need_extra_sorting = true):
+    {
+        let mut s = MockSession::new(ts_ms(10_200));
+        let scols = schema_cols(&tbl, &[0, 1, 2]);
+        let by_k = vec![ByItems {
+            expr: Arc::new(Expr::Column((*scols[1]).clone())),
+            desc: true,
+        }];
+        let plan = make_union_scan_over_index_lookup(
+            &tbl,
+            vec![full_int_range.clone()],
+            true,
+            true,
+            by_k,
+            vec![],
+        );
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+        let rows = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (1, 30, "one".to_owned()),
+                (3, 20, "def".to_owned()),
+                (2, 10, "two".to_owned()),
+            ]
+        );
+    }
+
+    // 7. IndexJoin inner UnionScan cache HIT (TableReader inner): 0 TiKV RPCs!
+    {
+        let mut s = MockSession::new(ts_ms(10_200));
+        let inner_plan = make_union_scan_over_table_reader(
+            &tbl,
+            vec![full_int_range.clone()],
+            false,
+            false,
+            vec![],
+        );
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let prepared = crate::builder::prepare_index_join_inner(&mut b, &mut s, &inner_plan)
+            .await
+            .expect("prepare_index_join_inner for UnionScan");
+        let drb = crate::builder::DataReaderBuilder {
+            plan: Some(Arc::clone(&inner_plan)),
+            builder: b,
+            dctx: s.get_dist_sql_ctx(),
+            select_result_hook: panic_hook.clone(),
+            index_join_inner: Some(Arc::new(parking_lot::Mutex::new(prepared))),
+        };
+        let mut outer_chk = tidb_chunk::chunk::new(&[Arc::new(new_field_type(TypeLonglong))], 2, 2);
+        outer_chk.append_int64(0, 3);
+        outer_chk.append_int64(0, 1);
+        let lookup = [
+            IndexJoinLookUpContent {
+                keys: vec![new_int_datum(3)],
+                row: outer_chk.get_row(0),
+                key_cols: Arc::from([0usize]),
+                key_col_ids: Arc::from([]),
+            },
+            IndexJoinLookUpContent {
+                keys: vec![new_int_datum(1)],
+                row: outer_chk.get_row(1),
+                key_cols: Arc::from([0usize]),
+                key_col_ids: Arc::from([]),
+            },
+        ];
+        let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+        let st = tidb_expression::EvalState::new();
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let mut idx_ranges = vec![full_int_range.clone()];
+        let mut inner_exec = drb
+            .build_executor_for_index_join(
+                &ctx,
+                &lookup,
+                &mut idx_ranges,
+                &[0],
+                None,
+                &st,
+                true,
+                None,
+                &interrupt,
+            )
+            .await
+            .expect("build_executor_for_index_join with cached inner UnionScan");
+        assert!(
+            s.vars
+                .stmt_ctx()
+                .read_from_table_cache
+                .load(Ordering::Relaxed)
+        );
+        // Inner executor is already opened by build_union_scan_for_index_join; read directly.
+        let mut out = Vec::new();
+        let mut chk = exec::new_first_chunk(inner_exec.as_ref());
+        loop {
+            exec::next(&ctx, inner_exec.as_mut(), &mut chk)
+                .await
+                .unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for r in 0..chk.num_rows() {
+                let row = chk.get_row(r);
+                out.push((
+                    row.get_int64(0),
+                    row.get_int64(1),
+                    String::from_utf8_lossy(row.get_string(2)).into_owned(),
+                ));
+            }
+        }
+        exec::close(inner_exec.as_mut()).await.unwrap();
+        assert_eq!(
+            out,
+            vec![(1, 30, "one".to_owned()), (3, 20, "def".to_owned())]
+        );
+        let _ = PhysicalIndexJoin::default();
+    }
+}
+
+async fn build_ready_cached_is(
+    tbl: Arc<TableInfo>,
+    pairs: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Arc<tidb_infoschema::InfoSchemaV2> {
+    let tid = tbl.id;
+    let meta_store = Arc::new(MockMetaStore {
+        lock_calls: AtomicUsize::new(0),
+        now_ts: ts_ms(10_000),
+    });
+    let (entered_tx, _entered_rx) = watch::channel(false);
+    let (_release_tx, release_rx) = watch::channel(true);
+    let loader = Arc::new(GatedSnapshotLoader {
+        pairs,
+        scan_start_ts: ts_ms(10_000),
+        use_gate: AtomicBool::new(false),
+        entered_tx,
+        release_rx: parking_lot::Mutex::new(release_rx),
+    });
+    let rt = Arc::new(TableCacheRuntime::new(
+        Arc::clone(&meta_store) as Arc<dyn TableCacheMetaStore>,
+        Arc::clone(&loader) as Arc<dyn TableSnapshotLoader>,
+        tokio::runtime::Handle::current(),
+        CancellationToken::new(),
+    ));
+    let mut db = DBInfo {
+        id: 1,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db.deprecated.tables = Some(vec![tbl]);
+    let mut is_builder = new_builder(None, Some(table_cache_factory(rt)), new_data());
+    is_builder
+        .init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1)
+        .await
+        .unwrap();
+    let is = Arc::new(is_builder.build(ts_ms(10_000)).await);
+    let cached_tbl = is
+        .table_by_id(tidb_infoschema::infoschema_v2::Ctx::default(), tid)
+        .await
+        .unwrap();
+    let ct = cached_tbl.as_cached_table().unwrap();
+    ct.update_lock_for_read(ts_ms(10_100), Duration::from_secs(3));
+    for _ in 0..100 {
+        if ct
+            .try_read_from_cache(ts_ms(10_200), Duration::from_secs(3))
+            .0
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    is
+}
+
+fn make_panic_hook() -> SelectResultHook {
+    SelectResultHook {
+        select_result_func: Some(Arc::new(|_, _, _, _, _| {
+            panic!("TiKV SelectResult must NEVER be called on cached-table hit!");
+        })),
+    }
+}
+
+#[tokio::test]
+async fn cached_table_union_scan_virtual_column_and_filter() {
+    let tid = 201;
+    let mut id_ft = new_field_type(TypeLonglong);
+    id_ft.add_flag(PriKeyFlag);
+    let c_id = Arc::new(ColumnInfo {
+        id: 1,
+        name: CIStr::new("id"),
+        offset: 0,
+        field_type: id_ft,
+        state: StatePublic,
+        ..Default::default()
+    });
+    let c_k = Arc::new(ColumnInfo {
+        id: 2,
+        name: CIStr::new("k"),
+        offset: 1,
+        field_type: new_field_type(TypeLonglong),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let c_v = Arc::new(ColumnInfo {
+        id: 3,
+        name: CIStr::new("v"),
+        offset: 2,
+        field_type: new_field_type(TypeLonglong),
+        state: StatePublic,
+        generated_expr_string: "k + 1".to_owned(),
+        generated_stored: false,
+        ..Default::default()
+    });
+    let tbl = Arc::new(TableInfo {
+        id: tid,
+        name: CIStr::new("tc_vir"),
+        pk_is_handle: true,
+        state: StatePublic,
+        columns: Some(vec![c_id, c_k, c_v]),
+        table_cache_status_type: TableCacheStatusEnable,
+        ..Default::default()
+    });
+
+    let mut pairs = Vec::new();
+    for (id, k) in [(1, 10), (2, 20), (3, 30)] {
+        let mut enc = Encoder::default();
+        enc.enable = true;
+        let val =
+            tablecodec::encode_row(None, &[new_int_datum(k)], &[2], None, Some(&mut enc)).unwrap();
+        let key = tablecodec::encode_row_key_with_handle(tid, &Handle::Int(IntHandle(id))).0;
+        pairs.push((key, val));
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let is = build_ready_cached_is(Arc::clone(&tbl), pairs).await;
+    let full_int_range = Range {
+        low_val: vec![new_int_datum(i64::MIN)],
+        high_val: vec![new_int_datum(i64::MAX)],
+        low_exclude: false,
+        high_exclude: false,
+        collators: vec![tidb_types::collate::get_collator("binary")],
+    };
+
+    // Build PhysicalUnionScan with virtual column `v = k + 1` and `v >= 21`.
+    let mut s = MockSession::new(ts_ms(10_200));
+    let base_cols = schema_cols(&tbl, &[0, 1, 2]);
+    let v_expr = new_function(
+        &*s.get_expr_ctx(),
+        ast_funcs::Plus,
+        new_field_type(TypeLonglong),
+        vec![
+            Arc::new(Expr::Column((*base_cols[1]).clone())),
+            Arc::new(Expr::Constant(Constant::new(
+                new_int_datum(1),
+                new_field_type(TypeLonglong),
+            ))),
+        ],
+    )
+    .unwrap();
+    let mut v_col = (*base_cols[2]).clone();
+    v_col.virtual_expr = Some(v_expr);
+    let scols = vec![
+        Arc::clone(&base_cols[0]),
+        Arc::clone(&base_cols[1]),
+        Arc::new(v_col),
+    ];
+    let schema = new_schema(scols.clone());
+    let vir_cond = new_function(
+        &*s.get_expr_ctx(),
+        ast_funcs::GE,
+        new_field_type(TypeLonglong),
+        vec![
+            Arc::new(Expr::Column((*scols[2]).clone())),
+            Arc::new(Expr::Constant(Constant::new(
+                new_int_datum(21),
+                new_field_type(TypeLonglong),
+            ))),
+        ],
+    )
+    .unwrap();
+
+    let mut ts = PhysicalTableScan {
+        table: Arc::clone(&tbl),
+        columns: tbl.columns.as_deref().unwrap().to_vec(),
+        ranges: vec![full_int_range],
+        keep_order: true,
+        ..PhysicalTableScan::default()
+    };
+    ts.sp.set_schema(Some(schema.clone()));
+    ts.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 10.0,
+        ..StatsInfo::default()
+    })));
+    let ts_ref: PhysicalPlanRef = Arc::new(ts);
+
+    let mut tr = PhysicalTableReader {
+        sp: PhysicalSchemaProducer::default(),
+        table_plan: Some(Arc::clone(&ts_ref)),
+        table_plans: vec![ts_ref],
+        store_type: TiKV,
+        ..PhysicalTableReader::default()
+    };
+    tr.sp.set_schema(Some(schema));
+    tr.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 10.0,
+        ..StatsInfo::default()
+    })));
+    let tr_ref: PhysicalPlanRef = Arc::new(tr);
+
+    let mut us = PhysicalUnionScan {
+        conditions: vec![vir_cond],
+        handle_cols: Some(new_int_handle_cols(Arc::clone(&scols[0]))),
+        ..PhysicalUnionScan::default()
+    };
+    us.base.set_children(vec![tr_ref]);
+    let plan: Plan = Arc::new(us);
+
+    let mut b = new_executor_builder(
+        &s,
+        Some(Arc::clone(&is)),
+        Arc::new(TelemetryInfo::default()),
+    );
+    let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+    assert!(b.err.is_none());
+    attach_mock_hook(exec.as_mut(), make_panic_hook());
+
+    let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+    exec::open(&ctx, exec.as_mut()).await.unwrap();
+    let mut out = Vec::new();
+    let mut chk = exec::new_first_chunk(exec.as_ref());
+    loop {
+        exec::next(&ctx, exec.as_mut(), &mut chk).await.unwrap();
+        if chk.num_rows() == 0 {
+            break;
+        }
+        for r in 0..chk.num_rows() {
+            let row = chk.get_row(r);
+            out.push((row.get_int64(0), row.get_int64(1), row.get_int64(2)));
+        }
+    }
+    exec::close(exec.as_mut()).await.unwrap();
+    assert_eq!(out, vec![(2, 20, 21), (3, 30, 31)]);
+}
+
+#[tokio::test]
+async fn cached_table_union_scan_timestamp_cross_timezone() {
+    let tid = 202;
+    let mut id_ft = new_field_type(TypeLonglong);
+    id_ft.add_flag(PriKeyFlag);
+    let c_id = Arc::new(ColumnInfo {
+        id: 1,
+        name: CIStr::new("id"),
+        offset: 0,
+        field_type: id_ft,
+        state: StatePublic,
+        ..Default::default()
+    });
+    let mut ts_ft = new_field_type(TypeTimestamp);
+    ts_ft.set_decimal(0);
+    let c_ts = Arc::new(ColumnInfo {
+        id: 2,
+        name: CIStr::new("ts"),
+        offset: 1,
+        field_type: ts_ft,
+        state: StatePublic,
+        ..Default::default()
+    });
+    let tbl = Arc::new(TableInfo {
+        id: tid,
+        name: CIStr::new("tc_ts"),
+        pk_is_handle: true,
+        state: StatePublic,
+        columns: Some(vec![c_id, c_ts]),
+        table_cache_status_type: TableCacheStatusEnable,
+        ..Default::default()
+    });
+
+    // Encode 2026-01-01 00:00:00 UTC into TiKV raw row bytes (always stored in UTC).
+    let utc = tidb_base::gostd::time::utc();
+    let tctx_utc = tidb_types::context::new_context(
+        tidb_types::context::Flags(0),
+        Arc::clone(&utc),
+        Arc::new(tidb_types::context::IgnoreWarn),
+    );
+    let (parsed_ts, err) =
+        tidb_types::time::parse_time(&tctx_utc, b"2026-01-01 00:00:00", TypeTimestamp, 0);
+    err.unwrap();
+    let mut d_ts = Datum::default();
+    d_ts.set_mysql_time(parsed_ts);
+    let mut enc = Encoder::default();
+    enc.enable = true;
+    let val = tablecodec::encode_row(Some(&utc), &[d_ts], &[2], None, Some(&mut enc)).unwrap();
+    let key = tablecodec::encode_row_key_with_handle(tid, &Handle::Int(IntHandle(1))).0;
+
+    let is = build_ready_cached_is(Arc::clone(&tbl), vec![(key, val)]).await;
+
+    let make_plan = || -> Plan {
+        let scols = schema_cols(&tbl, &[0, 1]);
+        let schema = new_schema(scols.clone());
+        let mut ts_plan = PhysicalTableScan {
+            table: Arc::clone(&tbl),
+            columns: tbl.columns.as_deref().unwrap().to_vec(),
+            ranges: vec![Range {
+                low_val: vec![new_int_datum(i64::MIN)],
+                high_val: vec![new_int_datum(i64::MAX)],
+                low_exclude: false,
+                high_exclude: false,
+                collators: vec![tidb_types::collate::get_collator("binary")],
+            }],
+            keep_order: true,
+            ..PhysicalTableScan::default()
+        };
+        ts_plan.sp.set_schema(Some(schema.clone()));
+        ts_plan.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+            row_count: 10.0,
+            ..StatsInfo::default()
+        })));
+        let ts_ref: PhysicalPlanRef = Arc::new(ts_plan);
+        let mut tr = PhysicalTableReader {
+            sp: PhysicalSchemaProducer::default(),
+            table_plan: Some(Arc::clone(&ts_ref)),
+            table_plans: vec![ts_ref],
+            store_type: TiKV,
+            ..PhysicalTableReader::default()
+        };
+        tr.sp.set_schema(Some(schema));
+        tr.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+            row_count: 10.0,
+            ..StatsInfo::default()
+        })));
+        let tr_ref: PhysicalPlanRef = Arc::new(tr);
+        let mut us = PhysicalUnionScan {
+            handle_cols: Some(new_int_handle_cols(Arc::clone(&scols[0]))),
+            ..PhysicalUnionScan::default()
+        };
+        us.base.set_children(vec![tr_ref]);
+        Arc::new(us)
+    };
+
+    let read_ts_str = |loc: Arc<tidb_base::gostd::time::Location>| {
+        let is = Arc::clone(&is);
+        let plan = make_plan();
+        async move {
+            let mut s = MockSession::new(ts_ms(10_200));
+            s.vars.time_zone = Some(Arc::clone(&loc));
+            s.vars.stmt_ctx_mut().set_time_zone(loc);
+            let mut b = new_executor_builder(&s, Some(is), Arc::new(TelemetryInfo::default()));
+            let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+            assert!(b.err.is_none());
+            attach_mock_hook(exec.as_mut(), make_panic_hook());
+            let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+            exec::open(&ctx, exec.as_mut()).await.unwrap();
+            let mut chk = exec::new_first_chunk(exec.as_ref());
+            exec::next(&ctx, exec.as_mut(), &mut chk).await.unwrap();
+            assert_eq!(chk.num_rows(), 1);
+            let ts_str = String::from_utf8_lossy(&chk.get_row(0).get_time(1).string()).into_owned();
+            exec::close(exec.as_mut()).await.unwrap();
+            ts_str
+        }
+    };
+
+    let utc_str = read_ts_str(Arc::clone(&utc)).await;
+    let plus8 = tidb_base::gostd::time::fixed_zone("+08:00", 8 * 3600);
+    let plus8_str = read_ts_str(plus8).await;
+    assert_eq!(utc_str, "2026-01-01 00:00:00");
+    assert_eq!(plus8_str, "2026-01-01 08:00:00");
+}
+
+#[tokio::test]
+async fn cached_table_union_scan_common_handle_table_and_index_lookup() {
+    let tid = 203;
+    let mut a_ft = FieldType::default();
+    a_ft.set_type(TypeVarchar);
+    a_ft.set_flen(16);
+    a_ft.set_charset("utf8mb4");
+    a_ft.set_collate("utf8mb4_bin");
+    a_ft.add_flag(PriKeyFlag);
+    let mut b_ft = new_field_type(TypeLonglong);
+    b_ft.add_flag(PriKeyFlag);
+
+    let c_a = Arc::new(ColumnInfo {
+        id: 1,
+        name: CIStr::new("a"),
+        offset: 0,
+        field_type: a_ft,
+        state: StatePublic,
+        ..Default::default()
+    });
+    let c_b = Arc::new(ColumnInfo {
+        id: 2,
+        name: CIStr::new("b"),
+        offset: 1,
+        field_type: b_ft,
+        state: StatePublic,
+        ..Default::default()
+    });
+    let c_v = Arc::new(ColumnInfo {
+        id: 3,
+        name: CIStr::new("v"),
+        offset: 2,
+        field_type: new_field_type(TypeLonglong),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let pk_idx = Arc::new(IndexInfo {
+        id: 1,
+        name: CIStr::new("PRIMARY"),
+        table: CIStr::new("tc_ch"),
+        columns: Some(vec![
+            IndexColumn {
+                name: CIStr::new("a"),
+                offset: 0,
+                length: UnspecifiedLength,
+                ..Default::default()
+            },
+            IndexColumn {
+                name: CIStr::new("b"),
+                offset: 1,
+                length: UnspecifiedLength,
+                ..Default::default()
+            },
+        ]),
+        primary: true,
+        unique: true,
+        state: StatePublic,
+        ..Default::default()
+    });
+    let sec_idx = Arc::new(IndexInfo {
+        id: 2,
+        name: CIStr::new("idx_v"),
+        table: CIStr::new("tc_ch"),
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("v"),
+            offset: 2,
+            length: UnspecifiedLength,
+            ..Default::default()
+        }]),
+        unique: false,
+        state: StatePublic,
+        ..Default::default()
+    });
+    let tbl = Arc::new(TableInfo {
+        id: tid,
+        name: CIStr::new("tc_ch"),
+        pk_is_handle: false,
+        is_common_handle: true,
+        common_handle_version: 1,
+        state: StatePublic,
+        columns: Some(vec![c_a, c_b, c_v]),
+        indices: Some(vec![Arc::clone(&pk_idx), Arc::clone(&sec_idx)]),
+        table_cache_status_type: TableCacheStatusEnable,
+        ..Default::default()
+    });
+
+    let utc = tidb_base::gostd::time::utc();
+    let mut pairs = Vec::new();
+    for (a_str, b_val, v_val) in [
+        ("aa", 1i64, 300i64),
+        ("bb", 2i64, 100i64),
+        ("cc", 3i64, 200i64),
+    ] {
+        let mut da = Datum::default();
+        da.set_string(a_str.as_bytes().to_vec(), "utf8mb4_bin".to_owned());
+        let db = new_int_datum(b_val);
+        let dv = new_int_datum(v_val);
+        let mut ch_bytes = Vec::new();
+        tidb_codec::encode_key(&utc, &mut ch_bytes, &[da.clone(), db.clone()]).unwrap();
+        let handle = Handle::Common(Arc::new(new_common_handle(ch_bytes).unwrap()));
+
+        let mut enc = Encoder::default();
+        enc.enable = true;
+        let row_val = tablecodec::encode_row(
+            Some(&utc),
+            &[da, db, dv.clone()],
+            &[1, 2, 3],
+            None,
+            Some(&mut enc),
+        )
+        .unwrap();
+        let row_key = tablecodec::encode_row_key_with_handle(tid, &handle).0;
+        pairs.push((row_key, row_val));
+
+        let (idx_key, distinct) = tablecodec::gen_index_key(
+            &utc,
+            &tbl,
+            &sec_idx,
+            tid,
+            &mut [dv.clone()],
+            Some(&handle),
+            None,
+        )
+        .unwrap();
+        let idx_val = tablecodec::gen_index_value_portal(
+            Some(&utc),
+            &tbl,
+            &sec_idx,
+            false,
+            distinct,
+            false,
+            &[dv],
+            &handle,
+            0,
+            &[],
+            None,
+        )
+        .unwrap();
+        pairs.push((idx_key, idx_val));
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let is = build_ready_cached_is(Arc::clone(&tbl), pairs).await;
+
+    // 1. CommonHandle TableReader full scan (ASC):
+    {
+        let mut s = MockSession::new(ts_ms(10_200));
+        let scols = schema_cols(&tbl, &[0, 1, 2]);
+        let schema = new_schema(scols.clone());
+        let mut ts = PhysicalTableScan {
+            table: Arc::clone(&tbl),
+            columns: tbl.columns.as_deref().unwrap().to_vec(),
+            ranges: vec![Range {
+                low_val: vec![tidb_types::datum::min_not_null_datum()],
+                high_val: vec![tidb_types::datum::max_value_datum()],
+                low_exclude: false,
+                high_exclude: false,
+                collators: vec![tidb_types::collate::get_collator("utf8mb4_bin")],
+            }],
+            keep_order: true,
+            ..PhysicalTableScan::default()
+        };
+        ts.sp.set_schema(Some(schema.clone()));
+        ts.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+            row_count: 10.0,
+            ..StatsInfo::default()
+        })));
+        let ts_ref: PhysicalPlanRef = Arc::new(ts);
+        let mut tr = PhysicalTableReader {
+            sp: PhysicalSchemaProducer::default(),
+            table_plan: Some(Arc::clone(&ts_ref)),
+            table_plans: vec![ts_ref],
+            store_type: TiKV,
+            ..PhysicalTableReader::default()
+        };
+        tr.sp.set_schema(Some(schema));
+        tr.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+            row_count: 10.0,
+            ..StatsInfo::default()
+        })));
+        let tr_ref: PhysicalPlanRef = Arc::new(tr);
+        let ch_cols = new_common_handle_cols(Arc::clone(&tbl), Arc::clone(&pk_idx), &scols);
+        let mut us = PhysicalUnionScan {
+            handle_cols: Some(tidb_planner::util::HandleCols::Common(ch_cols)),
+            ..PhysicalUnionScan::default()
+        };
+        us.base.set_children(vec![tr_ref]);
+        let plan: Plan = Arc::new(us);
+
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+        attach_mock_hook(exec.as_mut(), make_panic_hook());
+
+        let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+        exec::open(&ctx, exec.as_mut()).await.unwrap();
+        let mut out = Vec::new();
+        let mut chk = exec::new_first_chunk(exec.as_ref());
+        loop {
+            exec::next(&ctx, exec.as_mut(), &mut chk).await.unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for r in 0..chk.num_rows() {
+                let row = chk.get_row(r);
+                out.push((
+                    String::from_utf8_lossy(row.get_string(0)).into_owned(),
+                    row.get_int64(1),
+                    row.get_int64(2),
+                ));
+            }
+        }
+        exec::close(exec.as_mut()).await.unwrap();
+        assert_eq!(
+            out,
+            vec![
+                ("aa".to_owned(), 1, 300),
+                ("bb".to_owned(), 2, 100),
+                ("cc".to_owned(), 3, 200),
+            ]
+        );
+    }
+
+    // 2. CommonHandle IndexLookUp by idx_v (ASC by v):
+    {
+        let mut s = MockSession::new(ts_ms(10_200));
+        let scols = schema_cols(&tbl, &[0, 1, 2]);
+        let schema = new_schema(scols.clone());
+        let tbl_cols = tbl.columns.as_deref().unwrap();
+        let mut is_plan = PhysicalIndexScan {
+            table: Arc::clone(&tbl),
+            index: Arc::clone(&sec_idx),
+            columns: vec![
+                Arc::clone(&tbl_cols[2]),
+                Arc::clone(&tbl_cols[0]),
+                Arc::clone(&tbl_cols[1]),
+            ],
+            ranges: vec![Range {
+                low_val: vec![new_int_datum(i64::MIN)],
+                high_val: vec![new_int_datum(i64::MAX)],
+                low_exclude: false,
+                high_exclude: false,
+                collators: vec![tidb_types::collate::get_collator("binary")],
+            }],
+            keep_order: true,
+            ..PhysicalIndexScan::default()
+        };
+        is_plan
+            .sp
+            .set_schema(Some(new_schema(schema_cols(&tbl, &[2, 0, 1]))));
+        is_plan.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+            row_count: 10.0,
+            ..StatsInfo::default()
+        })));
+        let is_ref: PhysicalPlanRef = Arc::new(is_plan);
+
+        let mut ts_plan = PhysicalTableScan {
+            table: Arc::clone(&tbl),
+            columns: tbl_cols.to_vec(),
+            ..PhysicalTableScan::default()
+        };
+        ts_plan.sp.set_schema(Some(schema.clone()));
+        ts_plan.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+            row_count: 10.0,
+            ..StatsInfo::default()
+        })));
+        let ts_ref: PhysicalPlanRef = Arc::new(ts_plan);
+
+        let mut il = PhysicalIndexLookUpReader {
+            sp: PhysicalSchemaProducer::default(),
+            index_plan: Some(Arc::clone(&is_ref)),
+            table_plan: Some(Arc::clone(&ts_ref)),
+            index_plans: vec![is_ref],
+            table_plans: vec![ts_ref],
+            keep_order: true,
+            ..PhysicalIndexLookUpReader::default()
+        };
+        il.sp.set_schema(Some(schema));
+        il.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+            row_count: 10.0,
+            ..StatsInfo::default()
+        })));
+        let il_ref: PhysicalPlanRef = Arc::new(il);
+
+        let ch_cols = new_common_handle_cols(Arc::clone(&tbl), Arc::clone(&pk_idx), &scols);
+        let mut us = PhysicalUnionScan {
+            handle_cols: Some(tidb_planner::util::HandleCols::Common(ch_cols)),
+            ..PhysicalUnionScan::default()
+        };
+        us.base.set_children(vec![il_ref]);
+        let plan: Plan = Arc::new(us);
+
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+
+        let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+        exec::open(&ctx, exec.as_mut()).await.unwrap();
+        let mut out = Vec::new();
+        let mut chk = exec::new_first_chunk(exec.as_ref());
+        loop {
+            exec::next(&ctx, exec.as_mut(), &mut chk).await.unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for r in 0..chk.num_rows() {
+                let row = chk.get_row(r);
+                out.push((
+                    String::from_utf8_lossy(row.get_string(0)).into_owned(),
+                    row.get_int64(1),
+                    row.get_int64(2),
+                ));
+            }
+        }
+        exec::close(exec.as_mut()).await.unwrap();
+        assert_eq!(
+            out,
+            vec![
+                ("bb".to_owned(), 2, 100),
+                ("cc".to_owned(), 3, 200),
+                ("aa".to_owned(), 1, 300),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn cached_table_union_scan_historical_snapshot_and_table_dual() {
+    let tid = 204;
+    let tbl = make_cached_table_info(tid);
+    let mut pairs = vec![encode_row_kv(tid, 1, 10, Some("cached"))];
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let is = build_ready_cached_is(Arc::clone(&tbl), pairs).await;
+
+    // 1. Historical read (`start_ts = 9_000 < cache.start = 10_000`, as produced by
+    //    `SET @@tidb_snapshot`) must NOT hit cache; it passes through to the child TableReader (TiKV).
+    {
+        let mut s = MockSession::new(ts_ms(9_000));
+        s.vars.snapshot_ts = ts_ms(9_000);
+        let plan = make_union_scan_over_table_reader(
+            &tbl,
+            vec![Range {
+                low_val: vec![new_int_datum(i64::MIN)],
+                high_val: vec![new_int_datum(i64::MAX)],
+                low_exclude: false,
+                high_exclude: false,
+                collators: vec![tidb_types::collate::get_collator("binary")],
+            }],
+            false,
+            true,
+            vec![],
+        );
+        let tikv_calls = Arc::new(AtomicUsize::new(0));
+        let tikv_calls_c = Arc::clone(&tikv_calls);
+        let hook = SelectResultHook {
+            select_result_func: Some(Arc::new(move |_, _, _, _, _| {
+                tikv_calls_c.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(Box::new(StaticSelectResult {
+                        rows: vec![(1, 99, "historical".to_owned())],
+                        emitted: false,
+                    }) as Box<dyn SelectResult>)
+                })
+            })),
+        };
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+        assert!(
+            !s.vars
+                .stmt_ctx()
+                .read_from_table_cache
+                .load(Ordering::Relaxed)
+        );
+        attach_mock_hook(exec.as_mut(), hook);
+        let rows = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+        assert_eq!(tikv_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(rows, vec![(1, 99, "historical".to_owned())]);
+    }
+
+    // 2. PhysicalUnionScan over PhysicalTableDual skips UnionScan cleanly and returns TableDualExec.
+    {
+        let mut s = MockSession::new(ts_ms(10_200));
+        let scols = schema_cols(&tbl, &[0, 1, 2]);
+        let schema = new_schema(scols.clone());
+        let mut dual = PhysicalTableDual {
+            sp: PhysicalSchemaProducer::default(),
+            row_count: 0,
+            names: Vec::new(),
+        };
+        dual.sp.set_schema(Some(schema));
+        let dual_ref: PhysicalPlanRef = Arc::new(dual);
+        let mut us = PhysicalUnionScan {
+            handle_cols: Some(new_int_handle_cols(Arc::clone(&scols[0]))),
+            ..PhysicalUnionScan::default()
+        };
+        us.base.set_children(vec![dual_ref]);
+        let plan: Plan = Arc::new(us);
+
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+        assert!(
+            exec.as_any()
+                .and_then(|a| a.downcast_ref::<crate::union_scan::UnionScanExec>())
+                .is_none(),
+            "TableDual child should bypass UnionScanExec"
+        );
+        let rows = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+        assert!(rows.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn cached_table_union_scan_unique_index_and_selection_child() {
+    let tid = 205;
+    let mut id_ft = new_field_type(TypeLonglong);
+    id_ft.add_flag(PriKeyFlag);
+    let c_id = Arc::new(ColumnInfo {
+        id: 1,
+        name: CIStr::new("id"),
+        offset: 0,
+        field_type: id_ft,
+        state: StatePublic,
+        ..Default::default()
+    });
+    let c_k = Arc::new(ColumnInfo {
+        id: 2,
+        name: CIStr::new("k"),
+        offset: 1,
+        field_type: new_field_type(TypeLonglong),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let mut c_ft = FieldType::default();
+    c_ft.set_type(TypeVarchar);
+    c_ft.set_flen(32);
+    c_ft.set_charset("utf8mb4");
+    c_ft.set_collate("utf8mb4_bin");
+    let c_c = Arc::new(ColumnInfo {
+        id: 3,
+        name: CIStr::new("c"),
+        offset: 2,
+        field_type: c_ft,
+        state: StatePublic,
+        ..Default::default()
+    });
+    let uk_k = Arc::new(IndexInfo {
+        id: 1,
+        name: CIStr::new("uk_k"),
+        table: CIStr::new("tc_uk"),
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("k"),
+            offset: 1,
+            length: UnspecifiedLength,
+            ..Default::default()
+        }]),
+        unique: true,
+        state: StatePublic,
+        ..Default::default()
+    });
+    let tbl = Arc::new(TableInfo {
+        id: tid,
+        name: CIStr::new("tc_uk"),
+        pk_is_handle: true,
+        state: StatePublic,
+        columns: Some(vec![c_id, c_k, c_c]),
+        indices: Some(vec![Arc::clone(&uk_k)]),
+        table_cache_status_type: TableCacheStatusEnable,
+        ..Default::default()
+    });
+
+    // Encode both row KVs and UNIQUE index KVs (8-byte handle value <= MaxOldEncodeValueLen=9).
+    let utc = tidb_base::gostd::time::utc();
+    let mut pairs = Vec::new();
+    for (id, k, c) in [(1i64, 30i64, "one"), (2, 10, "two"), (3, 20, "three")] {
+        pairs.push(encode_row_kv(tid, id, k, Some(c)));
+        let handle = Handle::Int(IntHandle(id));
+        let (idx_key, distinct) = tablecodec::gen_index_key(
+            &utc,
+            &tbl,
+            &uk_k,
+            tid,
+            &mut [new_int_datum(k)],
+            Some(&handle),
+            None,
+        )
+        .unwrap();
+        assert!(distinct);
+        let idx_val = tablecodec::gen_index_value_portal(
+            Some(&utc),
+            &tbl,
+            &uk_k,
+            false,
+            distinct,
+            false,
+            &[new_int_datum(k)],
+            &handle,
+            0,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(idx_val.len(), 8);
+        pairs.push((idx_key, idx_val));
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let is = build_ready_cached_is(Arc::clone(&tbl), pairs).await;
+    let full_int_range = Range {
+        low_val: vec![new_int_datum(i64::MIN)],
+        high_val: vec![new_int_datum(i64::MAX)],
+        low_exclude: false,
+        high_exclude: false,
+        collators: vec![tidb_types::collate::get_collator("binary")],
+    };
+
+    // 1. Unique secondary index covering scan (IndexReader) -> must decode BOTH k and 8-byte id!
+    {
+        let mut s = MockSession::new(ts_ms(10_200));
+        let plan = make_union_scan_over_index_reader(
+            &tbl,
+            vec![full_int_range.clone()],
+            false,
+            true,
+            vec![],
+        );
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+        let rows = collect_rows_2i(exec.as_mut(), &s).await.unwrap();
+        assert_eq!(rows, vec![(10, 2), (20, 3), (30, 1)]);
+    }
+
+    // 2. SelectionExec under UnionScan (`UnionScan -> Selection -> TableReader`):
+    //    - On cache hit: 0 TiKV RPCs, filtered by UnionScan conditions.
+    //    - On cache miss (historical ts): passes through to Selection -> TableReader, filtered by Selection!
+    let make_us_sel_tr = |s: &MockSession| -> Plan {
+        let scols = schema_cols(&tbl, &[0, 1, 2]);
+        let schema = new_schema(scols.clone());
+        let cond = new_function(
+            &*s.get_expr_ctx(),
+            ast_funcs::GE,
+            new_field_type(TypeLonglong),
+            vec![
+                Arc::new(Expr::Column((*scols[1]).clone())),
+                Arc::new(Expr::Constant(Constant::new(
+                    new_int_datum(20),
+                    new_field_type(TypeLonglong),
+                ))),
+            ],
+        )
+        .unwrap();
+        let mut ts = PhysicalTableScan {
+            table: Arc::clone(&tbl),
+            columns: tbl.columns.as_deref().unwrap().to_vec(),
+            ranges: vec![full_int_range.clone()],
+            keep_order: true,
+            ..PhysicalTableScan::default()
+        };
+        ts.sp.set_schema(Some(schema.clone()));
+        ts.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+            row_count: 10.0,
+            ..StatsInfo::default()
+        })));
+        let ts_ref: PhysicalPlanRef = Arc::new(ts);
+
+        let mut tr = PhysicalTableReader {
+            sp: PhysicalSchemaProducer::default(),
+            table_plan: Some(Arc::clone(&ts_ref)),
+            table_plans: vec![ts_ref],
+            store_type: TiKV,
+            ..PhysicalTableReader::default()
+        };
+        tr.sp.set_schema(Some(schema));
+        tr.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+            row_count: 10.0,
+            ..StatsInfo::default()
+        })));
+        let tr_ref: PhysicalPlanRef = Arc::new(tr);
+
+        let mut sel = PhysicalSelection {
+            conditions: vec![Arc::clone(&cond)],
+            ..PhysicalSelection::default()
+        };
+        sel.base.set_children(vec![tr_ref]);
+        let sel_ref: PhysicalPlanRef = Arc::new(sel);
+
+        let mut us = PhysicalUnionScan {
+            conditions: vec![cond],
+            handle_cols: Some(new_int_handle_cols(Arc::clone(&scols[0]))),
+            ..PhysicalUnionScan::default()
+        };
+        us.base.set_children(vec![sel_ref]);
+        Arc::new(us)
+    };
+
+    // 2a. Cache hit through Selection child (0 TiKV RPCs):
+    {
+        let mut s = MockSession::new(ts_ms(10_200));
+        let plan = make_us_sel_tr(&s);
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+        assert!(
+            s.vars
+                .stmt_ctx()
+                .read_from_table_cache
+                .load(Ordering::Relaxed)
+        );
+        attach_mock_hook(exec.as_mut(), make_panic_hook());
+        let rows = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+        assert_eq!(
+            rows,
+            vec![(1, 30, "one".to_owned()), (3, 20, "three".to_owned())]
+        );
+    }
+
+    // 2b. Cache miss through Selection child (TiKV returns 3 rows, Selection filters k >= 20):
+    {
+        let mut s = MockSession::new(ts_ms(9_000));
+        let plan = make_us_sel_tr(&s);
+        let hook = SelectResultHook {
+            select_result_func: Some(Arc::new(move |_, _, _, _, _| {
+                Box::pin(async move {
+                    Ok(Box::new(StaticSelectResult {
+                        rows: vec![
+                            (1, 30, "one".to_owned()),
+                            (2, 10, "two".to_owned()),
+                            (3, 20, "three".to_owned()),
+                        ],
+                        emitted: false,
+                    }) as Box<dyn SelectResult>)
+                })
+            })),
+        };
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+        assert!(
+            !s.vars
+                .stmt_ctx()
+                .read_from_table_cache
+                .load(Ordering::Relaxed)
+        );
+        attach_mock_hook(exec.as_mut(), hook);
+        let rows = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+        assert_eq!(
+            rows,
+            vec![(1, 30, "one".to_owned()), (3, 20, "three".to_owned())]
+        );
+    }
+
+    // 3. IndexJoin inner UnionScan over IndexLookUpReader (unique index uk_k): 0 TiKV RPCs!
+    {
+        let mut s = MockSession::new(ts_ms(10_200));
+        let inner_plan = make_union_scan_over_index_lookup(
+            &tbl,
+            vec![full_int_range.clone()],
+            false,
+            false,
+            vec![],
+            vec![],
+        );
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let prepared = crate::builder::prepare_index_join_inner(&mut b, &mut s, &inner_plan)
+            .await
+            .expect("prepare_index_join_inner for UnionScan over IndexLookUp");
+        let drb = crate::builder::DataReaderBuilder {
+            plan: Some(Arc::clone(&inner_plan)),
+            builder: b,
+            dctx: s.get_dist_sql_ctx(),
+            select_result_hook: make_panic_hook(),
+            index_join_inner: Some(Arc::new(parking_lot::Mutex::new(prepared))),
+        };
+        let mut outer_chk = tidb_chunk::chunk::new(&[Arc::new(new_field_type(TypeLonglong))], 2, 2);
+        outer_chk.append_int64(0, 20);
+        outer_chk.append_int64(0, 10);
+        let lookup = [
+            IndexJoinLookUpContent {
+                keys: vec![new_int_datum(20)],
+                row: outer_chk.get_row(0),
+                key_cols: Arc::from([0usize]),
+                key_col_ids: Arc::from([]),
+            },
+            IndexJoinLookUpContent {
+                keys: vec![new_int_datum(10)],
+                row: outer_chk.get_row(1),
+                key_cols: Arc::from([0usize]),
+                key_col_ids: Arc::from([]),
+            },
+        ];
+        let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+        let st = tidb_expression::EvalState::new();
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let mut idx_ranges = vec![full_int_range.clone()];
+        let mut inner_exec = drb
+            .build_executor_for_index_join(
+                &ctx,
+                &lookup,
+                &mut idx_ranges,
+                &[0],
+                None,
+                &st,
+                true,
+                None,
+                &interrupt,
+            )
+            .await
+            .expect("build_executor_for_index_join with cached inner UnionScan IndexLookUp");
+        assert!(
+            s.vars
+                .stmt_ctx()
+                .read_from_table_cache
+                .load(Ordering::Relaxed)
+        );
+        let mut out = Vec::new();
+        let mut chk = exec::new_first_chunk(inner_exec.as_ref());
+        loop {
+            exec::next(&ctx, inner_exec.as_mut(), &mut chk)
+                .await
+                .unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for r in 0..chk.num_rows() {
+                let row = chk.get_row(r);
+                out.push((
+                    row.get_int64(0),
+                    row.get_int64(1),
+                    String::from_utf8_lossy(row.get_string(2)).into_owned(),
+                ));
+            }
+        }
+        exec::close(inner_exec.as_mut()).await.unwrap();
+        assert_eq!(
+            out,
+            vec![(2, 10, "two".to_owned()), (3, 20, "three".to_owned())]
+        );
+    }
+}

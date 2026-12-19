@@ -67,7 +67,7 @@ use crate::core::physical_plans::{
     PhysicalExpand, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin,
     PhysicalIndexMergeJoin, PhysicalIndexScan, PhysicalLimit, PhysicalMergeJoin,
     PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalTableScan, PhysicalTopN,
-    PhysicalWindow, new_physical_hash_agg, new_physical_hash_join,
+    PhysicalUnionScan, PhysicalWindow, new_physical_hash_agg, new_physical_hash_join,
 };
 use crate::core::task::{attach2_task, check_agg_can_push_cop};
 use crate::core::task_base::{CopTask, Task};
@@ -85,7 +85,7 @@ use crate::hint::hint::{
 use crate::logicalop::logical_plans_misc::can_push_to_cop_impl;
 use crate::logicalop::{
     DataSource, JoinType, LogicalAggregation, LogicalExpand, LogicalJoin, LogicalLimit,
-    LogicalProjection, LogicalSelection, LogicalSort, LogicalTopN,
+    LogicalProjection, LogicalSelection, LogicalSort, LogicalTopN, LogicalUnionScan,
 };
 use crate::physicalop::{PhysicalPlanRef, make_mut_plan};
 use crate::planctx::PlanCtx;
@@ -1184,9 +1184,36 @@ struct IndexJoinInnerChildWrapper {
     zipped_children: Vec<PlanId>,
 }
 
-/// Go's `case *logicalop.LogicalUnionScan` (dirty write) cannot be reached: the union scan
-/// operator is not ported (no logical kind), so the kinds below are all of Go's `default`.
-// go: extractIndexJoinInnerChildPattern L2 (the LogicalUnionScan arm cannot be reached: the operator is not ported)
+/// `exhaustPhysicalPlans4LogicalUnionScan` (`exhaust_physical_plans.go:53`).
+// go: exhaustPhysicalPlans4LogicalUnionScan L1 [M-CTX, M-PLAN]
+pub fn exhaust_physical_plans4_logical_union_scan(
+    p: &LogicalUnionScan,
+    ctx: &mut PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> Result<(Vec<PhysicalPlanRef>, bool), Error> {
+    if prop.is_flash_prop() {
+        ctx.vars.raise_warning_when_mpp_enforced(
+            "MPP mode may be blocked because operator `UnionScan` is not supported now.",
+        );
+        return Ok((Vec::new(), true));
+    }
+    let child_prop = prop.clone_essential_fields();
+    let us = PhysicalUnionScan {
+        conditions: p.conditions.clone(),
+        handle_cols: p.handle_cols.clone(),
+        ..Default::default()
+    }
+    .init(
+        ctx,
+        p.base().plan.stats_info().cloned(),
+        p.query_block_offset(),
+        vec![Some(Arc::new(child_prop))],
+    );
+    Ok((vec![Arc::new(us)], true))
+}
+
+/// Go's `extractIndexJoinInnerChildPattern` (`exhaust_physical_plans.go:861`).
+// go: extractIndexJoinInnerChildPattern L1 [M-PLAN]
 fn extract_index_join_inner_child_pattern(
     ctx: &PlanCtx<'_>,
     inner_child: PlanId,
@@ -1215,6 +1242,10 @@ fn extract_index_join_inner_child_pattern(
                 if !ctx.vars.enable_inl_join_inner_multi_pattern {
                     return None;
                 }
+                wrapper.zipped_children.push(id);
+            }
+            LogicalKind::UnionScan => {
+                wrapper.has_ditry_write = true;
                 wrapper.zipped_children.push(id);
             }
             LogicalKind::Limit
@@ -1763,6 +1794,17 @@ fn construct_index_join_inner_side_task(
         let child = ctx.arena.get(zipped_children[i]);
         let cur_plan = cur_task.plan().cloned();
         match child.kind() {
+            LogicalKind::UnionScan => {
+                let x = child
+                    .as_any()
+                    .downcast_ref::<LogicalUnionScan>()
+                    .expect("a LogicalUnionScan node");
+                cur_task = attach2_task(
+                    ctx,
+                    construct_inner_union_scan(ctx, prop, Some(x), cur_plan),
+                    &[cur_task],
+                )?;
+            }
             LogicalKind::Projection => {
                 let x = child
                     .as_any()
@@ -1879,21 +1921,32 @@ fn construct_inner_proj(
     Arc::new(physical_proj)
 }
 
-/// constructInnerUnionScan: the `PhysicalUnionScan` over an index join's inner reader when the
-/// inner pattern holds a `LogicalUnionScan` (exhaust_physical_plans.go:1140-1141, 1190-1201).
-/// Go builds a `LogicalUnionScan` only in `buildDataSource` (logical_plan_builder.go:5436-5438)
-/// for a table the transaction wrote, a local temporary table or a cached table. The first is
-/// the write path (a transaction that wrote is not on the new stack, `session::get_plan_ctx`);
-/// local temporary tables (created only by this session's DDL, never in the shared InfoSchema)
-/// and cached tables are D06.4 part 2, where `build_data_source` stops today. So no inner
-/// pattern holds a union scan until that part lands.
-// glue: stub of constructInnerUnionScan, blocked-by:D06.4 (part 2: the union scan of cached and local temporary tables; the inner pattern never holds a LogicalUnionScan before it)
-#[allow(dead_code)]
-fn construct_inner_union_scan() -> Result<PhysicalPlanRef, Error> {
-    Err(blocked(
-        "D06.4",
-        "constructInnerUnionScan: the union scan of a cached or local temporary table (part 2)",
-    ))
+/// constructInnerUnionScan builds the `PhysicalUnionScan` over an index join's inner reader
+/// (`exhaust_physical_plans.go:1190`).
+// go: constructInnerUnionScan L1 [M-CTX]
+fn construct_inner_union_scan(
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+    us: Option<&LogicalUnionScan>,
+    child_plan: Option<PhysicalPlanRef>,
+) -> PhysicalPlanRef {
+    let Some(us) = us else {
+        return nil_task(child_plan);
+    };
+    let stats = child_plan.as_deref().and_then(|c| c.stats_info().cloned());
+    // Use `reader.StatsInfo()` instead of `us.StatsInfo()` because it should be more accurate.
+    let physical_union_scan = PhysicalUnionScan {
+        conditions: us.conditions.clone(),
+        handle_cols: us.handle_cols.clone(),
+        ..Default::default()
+    }
+    .init(
+        ctx,
+        stats,
+        us.query_block_offset(),
+        vec![Some(Arc::new(prop.clone()))],
+    );
+    Arc::new(physical_union_scan)
 }
 
 /// getColsNDVLowerBoundFromHistColl tries to get a lower bound of the NDV of columns (whose uniqueIDs are colUIDs).
