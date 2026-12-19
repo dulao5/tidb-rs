@@ -2426,14 +2426,6 @@ impl SessionCore {
             session_enabled_rate_limit_action: vars.enabled_rate_limit_action,
             session_mem_quota_query: vars.mem_quota_query,
         };
-        let mut cursor_start_ts = Vec::new();
-        self.sctx.cursor_tracker.range_cursor(&mut |h| {
-            let ts = h.get_state().start_ts;
-            if ts != 0 {
-                cursor_start_ts.push(ts);
-            }
-            true
-        });
         let pi = ProcessInfo {
             id: vars.connection_id,
             user,
@@ -2451,7 +2443,6 @@ impl SessionCore {
             resource_group_name: sc.resource_group_name.clone(),
             cur_txn_start_ts,
             cur_txn_create_time,
-            cursor_start_ts,
             cursor_tracker: Some(Arc::clone(&self.sctx.cursor_tracker)),
             expensive_log_time: AtomicUnixTime::none(),
             expensive_txn_log_time: AtomicUnixTime::from_option(

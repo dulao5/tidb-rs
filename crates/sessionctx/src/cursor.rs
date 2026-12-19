@@ -135,13 +135,6 @@ impl Handle for CursorHandle {
     }
 }
 
-impl Drop for CursorHandle {
-    // glue: guarantee cursor deregistration on unwind/drop
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

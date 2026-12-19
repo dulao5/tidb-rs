@@ -2053,11 +2053,6 @@ impl InfoSyncer {
             {
                 min_start_ts = info.cur_txn_start_ts;
             }
-            for &cursor_ts in &info.cursor_start_ts {
-                if cursor_ts > start_ts_lower_limit && cursor_ts < min_start_ts {
-                    min_start_ts = cursor_ts;
-                }
-            }
             if let Some(tracker) = &info.cursor_tracker {
                 tracker.range_cursor(&mut |handle| {
                     let cursor_ts = handle.get_state().start_ts;
@@ -3457,6 +3452,11 @@ mod tests {
 
         // 1) Processlist: one DDL session (ignored), one too-old session (ignored),
         //    one active user txn + older cursor.
+        let cursor_tracker: Arc<dyn tidb_sessionctx::cursor::Tracker> =
+            Arc::new(tidb_sessionctx::cursor::new_tracker());
+        let cursor_handle = cursor_tracker.new_cursor(tidb_sessionctx::cursor::State {
+            start_ts: cursor_ts,
+        });
         {
             let mut pl = sm.process_list.lock();
             let mut ddl_sc = new_stmt_ctx();
@@ -3483,7 +3483,7 @@ mod tests {
                 Arc::new(ProcessInfo {
                     id: 3,
                     cur_txn_start_ts: proc_txn_ts,
-                    cursor_start_ts: vec![cursor_ts],
+                    cursor_tracker: Some(cursor_tracker),
                     ..Default::default()
                 }),
             );
@@ -3515,10 +3515,15 @@ mod tests {
         syncer.report_min_start_ts(&store).await;
         assert_eq!(syncer.get_min_start_ts(), internal_ts);
 
-        // Delete internal session -> cursor_ts wins.
+        // Delete internal session -> cursor_ts wins via live cursor_tracker.
         delete_internal_session(42);
         syncer.report_min_start_ts(&store).await;
         assert_eq!(syncer.get_min_start_ts(), cursor_ts);
+
+        // Closing the cursor handle releases cursor_ts without refreshing ProcessInfo -> proc_txn_ts wins.
+        cursor_handle.close();
+        syncer.report_min_start_ts(&store).await;
+        assert_eq!(syncer.get_min_start_ts(), proc_txn_ts);
 
         // Extra start_ts hook (e.g. PoC MinStartTsTracker) skips ancient ts and wins if lower.
         let extra_ts = (now_ms - 250_000) << 18;

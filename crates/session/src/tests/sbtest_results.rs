@@ -7172,7 +7172,6 @@ fn try_detach_lazy_cursor_and_process_info_start_ts() {
         0,
     );
     let pi = s.show_process().expect("ProcessInfo must exist");
-    assert_eq!(pi.cursor_start_ts, vec![expected_start_ts]);
     let mut pi_ts = Vec::new();
     pi.cursor_tracker
         .as_ref()

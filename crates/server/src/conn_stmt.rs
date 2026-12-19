@@ -657,6 +657,10 @@ impl ClientConn {
         let mut drs = match detach_res {
             Ok(TryDetachResult::NotDetached) => return (false, Ok(())),
             Ok(TryDetachResult::Detached(drs)) => drs,
+            // Deliberately differs from Go's `executeWithLazyCursor` (which turns `(nil, true, err)`
+            // into `(false, err)` and falls back to the eager path): the owned DistSQL stream has
+            // already been moved into the detached record set and closed after `finishStmt` failed,
+            // so returning the error avoids reading an emptied/closed original record set.
             Ok(TryDetachResult::DetachedFinishFailed(err)) => return (true, Err(err)),
             Err(err) => return (false, Err(err)),
         };
