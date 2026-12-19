@@ -24,6 +24,7 @@ pub mod user_attributes_filter;
 pub use cache::{
     BaseRecord, ColumnsPrivRecord, DbRecord, DynamicPrivRecord, GlobalPrivRecord, GlobalPrivValue,
     Handle, MySQLPrivilege, PasswordExpireStatus, SslType, TablesPrivRecord, UserRecord,
+    parse_global_priv_value_json,
 };
 pub use privileges::{
     ErrAccessDenied, ErrAccountHasBeenLocked, ErrMustChangePasswordLogin, ErrNonexistingGrant,
