@@ -771,6 +771,14 @@ impl Executor for TableReaderExecutor {
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }
+    // glue: M-IFACE
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    // glue: M-IFACE
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
     // glue: M-SELF
     fn base_mut(&mut self) -> &mut BaseExecutorV2 {
         &mut self.base
@@ -1575,7 +1583,7 @@ mod tests {
             assert!(b.err.is_none());
         }
 
-        // 7. Cached table -> D06.4
+        // 7. Cached table now builds cleanly (D06.4 part 2 C3: UnionScan handles cache hit/miss).
         {
             let mut s = MockSession::new(10);
             let mut ctbl = (*tbl).clone();
@@ -1585,9 +1593,12 @@ mod tests {
             let plan = make_table_reader_plan(ctbl, vec![], false, false);
             let plan_ref: Plan = Arc::new(plan);
             let mut b = new_executor_builder(&s, Some(cis), Arc::new(TelemetryInfo::default()));
-            assert!(b.build(&mut s, Some(&plan_ref)).await.is_none());
-            assert_eq!(blocked_by(b.err.as_ref().unwrap()), Some("D06.4"));
-            assert!(s.vars.stmt_ctx().table_ids().is_empty());
+            assert!(
+                b.build(&mut s, Some(&plan_ref)).await.is_some(),
+                "cached table TableReader must build without D06.4 block: {:?}",
+                b.err
+            );
+            assert!(b.err.is_none());
         }
     }
 

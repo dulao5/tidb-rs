@@ -264,6 +264,7 @@ pub struct ImmutableKvCache {
 | 后台任务生命周期取消（`Weak` + `CancellationToken`） | 可用性/内存防泄漏 | **采用 Rust RAII 取消**，防止 `NOCACHE`/GC 后孤儿任务持续续租 |
 | `InfoSchemaV2` `Data::gc_old_version` 主动从 SIEVE `table_cache` 移除已不可达旧版本 `(table_id, schema_version)`（Go `GCOldVersion` 仅删 `byName`/`byID`，未清理 `tableCache`） | **与 Go 的有意差异（内存/生命周期）** | 仅移除已由新版本取代且不再被活跃快照引用的旧版本表项，使 `NOCACHE`/`DROP TABLE` 的旧 `CachedTableImpl` 及时释放 `ImmutableKvCache`（最高 64 MiB）并触发 `Drop` 取消后台任务，不依赖 SIEVE 容量压力淘汰 |
 | 加载侧 `raw_kv_bytes > 256 MiB` 保护性中止（Go 无加载侧上限，仅在写入 `AddRecord`/`UpdateRecord` 检查 `64 MiB`） | **与 Go 的有意差异（安全护栏）** | 防止其他节点异常绕过 64 MiB 写入限制导致只读节点控制面 OOM，同时保证 `ImmutableKvCache` 的 `u32` 偏移永不溢出；中止加载并回退直读 TiKV，对所有合规 `<= 64 MiB` 缓存表零影响 |
+| `IndexJoin` 内侧缓存表命中时在 `open` 前提前置 `dummy = true`（Go 先对内侧 reader 执行 `Open` 发 RPC 再 `setDummy`） | **与 Go 的有意差异（性能）** | `kv_ranges` 在两条路径下以完全相同方式填充，提前置 `dummy` 仅省去一次无用 TiKV RPC，结果与语义完全等价 |
 
 ---
 
