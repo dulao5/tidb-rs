@@ -5,6 +5,10 @@
 //!
 //! Covers both v8.5.8 clustered (`PKIsHandle` / `IsCommonHandle`) and legacy non-clustered
 //! (`_tidb_rowid` + secondary/unique index) `mysql.stats_*` table layouts.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};

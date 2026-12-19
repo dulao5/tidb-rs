@@ -462,6 +462,7 @@ fn clone_data_source(ds: &DataSource, ctx: &PlanCtx<'_>) -> DataSource {
         common_handle_lens: ds.common_handle_lens.clone(),
         prefer_store_type: ds.prefer_store_type,
         prefer_partitions: ds.prefer_partitions.clone(),
+        sample_info: ds.sample_info.clone(),
         index_hints: ds.index_hints.clone(),
         index_merge_hints: ds.index_merge_hints.clone(),
         is_for_update_read: ds.is_for_update_read,

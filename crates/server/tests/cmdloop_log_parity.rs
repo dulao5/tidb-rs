@@ -173,7 +173,13 @@ impl QueryCtx for LogParityCtx {
     fn auth_plugin_for_user(&self, _u: &str, _h: &str) -> Result<String, Error> {
         Ok(mysql::AuthNativePassword.to_owned())
     }
-    fn auth(&mut self, _u: &UserIdentity, _a: &[u8], _s: &[u8], _ux: bool) -> Result<(), Error> {
+    async fn auth(
+        &mut self,
+        _u: &UserIdentity,
+        _a: &[u8],
+        _s: &[u8],
+        _ux: bool,
+    ) -> Result<(), Error> {
         Ok(())
     }
     fn auth_without_verification(&mut self, _u: &UserIdentity) -> bool {

@@ -2909,19 +2909,19 @@ SelectStmtFromTable -> Box<SelectStmt>:
   ;
 TableSampleOpt -> Option<Box<TableSample>>:
      %prec empty { None }
-  | tableSample TableSampleMethodOpt '(' Expression TableSampleUnitOpt ')' RepeatableOpt { ph("TableSampleOpt#1", $span, vec![Box::new($2) as Item, Box::new($4) as Item, Box::new($5) as Item, Box::new($7) as Item]) }
-  | tableSample TableSampleMethodOpt '(' ')' RepeatableOpt { ph("TableSampleOpt#2", $span, vec![Box::new($2) as Item, Box::new($5) as Item]) }
+  | tableSample TableSampleMethodOpt '(' Expression TableSampleUnitOpt ')' RepeatableOpt { Some(Box::new(TableSample { sample_method: $2, expr: Some($4), sample_clause_unit: $5, repeatable_seed: $7 })) }
+  | tableSample TableSampleMethodOpt '(' ')' RepeatableOpt { Some(Box::new(TableSample { sample_method: $2, expr: None, sample_clause_unit: SampleClauseUnitType::Default, repeatable_seed: $5 })) }
   ;
 TableSampleMethodOpt -> SampleMethodType:
-     %prec empty { ph("TableSampleMethodOpt#0", $span, vec![]) }
-  | system { ph("TableSampleMethodOpt#1", $span, vec![]) }
-  | bernoulli { ph("TableSampleMethodOpt#2", $span, vec![]) }
-  | regions { ph("TableSampleMethodOpt#3", $span, vec![]) }
+     %prec empty { SampleMethodType::None }
+  | system { SampleMethodType::System }
+  | bernoulli { SampleMethodType::Bernoulli }
+  | regions { SampleMethodType::TiDBRegion }
   ;
 TableSampleUnitOpt -> SampleClauseUnitType:
-     %prec empty { ph("TableSampleUnitOpt#0", $span, vec![]) }
-  | rows { ph("TableSampleUnitOpt#1", $span, vec![]) }
-  | percent { ph("TableSampleUnitOpt#2", $span, vec![]) }
+     %prec empty { SampleClauseUnitType::Default }
+  | rows { SampleClauseUnitType::Row }
+  | percent { SampleClauseUnitType::Percent }
   ;
 RepeatableOpt -> Option<Expr>:
      %prec empty { None }

@@ -2,20 +2,17 @@
 //!
 //! Shared pieces of the sort executors: the spill states, `rowWithError`,
 //! `chunkWithMemoryUsage`, `rowWithPartition`, the panic helper, the failpoint helpers
-//! (failpoints are not ported: they do nothing) and the cursor over spilled chunks.
-//!
-//! The cursor reads chunks back from disk (`chunk.DataInDiskByChunks`, the disk container of
-//! D01.10, not ported): [`DataInDiskByChunks`] has no values, and [`reload_cursor`] is a
-//! boundary stub. The in-memory paths never reach them.
+//! (failpoints are not ported: they do nothing) and the cursor over spilled chunks
+//! ([`DataCursor`], [`reload_cursor`]) backed by [`DataInDiskByChunks`] (D01.10).
 
 // Go identifiers for package constants (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::list::RowPtr;
 use tidb_chunk::row::{Row, RowHandle};
@@ -25,6 +22,28 @@ use tokio::sync::mpsc;
 // glue: Go package-level error variable (errors.New, built on use)
 pub fn err_fail_to_add_chunk() -> Error {
     tidb_base::errors::new("fail to add chunk")
+}
+
+/// `errSpillEmptyChunk`.
+// glue: Go package-level error variable (errors.New, built on use)
+pub fn err_spill_empty_chunk() -> Error {
+    tidb_base::errors::new("can not spill empty chunk to disk")
+}
+
+/// Default rows per spilled chunk (`spillChunkSize = 1024` in Go; tests may lower via
+/// [`super::sort_partition::set_small_spill_chunk_size_for_test`]).
+static SPILL_CHUNK_SIZE: AtomicUsize = AtomicUsize::new(1024);
+
+/// Current rows per spilled chunk (`spillChunkSize`).
+// glue: Go package-level var spillChunkSize
+pub fn spill_chunk_size() -> usize {
+    SPILL_CHUNK_SIZE.load(Ordering::Relaxed)
+}
+
+/// Sets `spillChunkSize` (used by `SetSmallSpillChunkSizeForTest` and test restore guards).
+// glue: setter for Go package-level var spillChunkSize
+pub fn set_spill_chunk_size(size: usize) {
+    SPILL_CHUNK_SIZE.store(size.max(1), Ordering::Relaxed);
 }
 
 /// signalCheckpointForSort indicates the times of row comparation that a signal detection
@@ -324,18 +343,34 @@ impl DataCursor {
         self.cursor = 0;
         self.chk = Some(Arc::new(chk));
     }
+
+    /// Whether the current in-memory chunk is exhausted so the next `next()` call will need to
+    /// reload from disk.
+    // glue: helper to offload disk reload on BlockingPool before advancing cursor
+    pub fn needs_reload(&self) -> bool {
+        self.cursor >= self.num_rows
+    }
 }
 
 /// reloadCursor: loads the next spilled chunk into the cursor; false when all have been read.
-// glue: stub of reloadCursor, blocked-by:D01.10 (reading spilled chunks back needs the disk container)
+// go: reloadCursor L1
 pub fn reload_cursor(
-    _cursor: &mut DataCursor,
-    _in_disk: Option<&DataInDiskByChunks>,
+    cursor: &mut DataCursor,
+    in_disk: Option<&DataInDiskByChunks>,
 ) -> Result<bool, Error> {
-    Err(blocked(
-        "D01.10",
-        "reading the chunks a sort partition spilled to disk",
-    ))
+    let Some(in_disk) = in_disk else {
+        return Ok(false);
+    };
+    let spilled_chk_num = in_disk.num_chunks() as isize;
+    let restored_chk_id = cursor.get_chk_id() + 1;
+    if restored_chk_id >= spilled_chk_num {
+        // All data has been consumed
+        return Ok(false);
+    }
+
+    let chk = in_disk.get_chunk(restored_chk_id as usize)?;
+    cursor.set_chunk(chk, restored_chk_id);
+    Ok(true)
 }
 
 /// Helpers of the tests of the merge loops' time-sliced checkpoints (N3-A1 §3.1 item 5).

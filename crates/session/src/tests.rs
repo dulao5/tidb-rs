@@ -5,6 +5,10 @@
 //! The planner is still a boundary stub (`Compile` returns `blocked-by:D09.13`), so a
 //! statement that reaches the executors is driven step by step as `ExecuteStmt` does, with
 //! the plan of `tidb_executor::testutil` (Go's `testutil.MockPhysicalPlan`).
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -105,13 +109,51 @@ impl Getter for MockSnapshot {
         })
     }
 }
+/// An iterator over a sorted copy of the mock store's rows in a key range.
+struct MockIter {
+    rows: Vec<(Key, Vec<u8>)>,
+    pos: usize,
+}
+
+static MOCK_EMPTY_KEY: Key = Key(Vec::new());
+
+impl KvIterator for MockIter {
+    fn valid(&self) -> bool {
+        self.pos < self.rows.len()
+    }
+    fn key(&self) -> &Key {
+        self.rows.get(self.pos).map_or(&MOCK_EMPTY_KEY, |r| &r.0)
+    }
+    fn value(&self) -> &[u8] {
+        self.rows.get(self.pos).map_or(&[], |r| &r.1)
+    }
+    fn next(&mut self) -> KvFuture<'_, ()> {
+        self.pos += 1;
+        Box::pin(async { Ok(()) })
+    }
+    fn close(&mut self) {}
+}
+
 impl Retriever for MockSnapshot {
+    /// The rows in `[k, upper_bound)` (an empty upper bound is unbounded), in key order.
     fn iter<'a: 'f, 'f>(
         &'a self,
-        _: &'f Key,
-        _: &'f Key,
+        k: &'f Key,
+        upper_bound: &'f Key,
     ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
-        unimplemented!()
+        self.record_tag("iter", &k.0);
+        let mut rows: Vec<(Key, Vec<u8>)> = self
+            .rows
+            .lock()
+            .iter()
+            .filter(|(key, _)| {
+                key.as_slice() >= k.0.as_slice()
+                    && (upper_bound.0.is_empty() || key.as_slice() < upper_bound.0.as_slice())
+            })
+            .map(|(key, v)| (Key(key.clone()), v.clone()))
+            .collect();
+        rows.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+        Box::pin(async move { Ok(Box::new(MockIter { rows, pos: 0 }) as Box<dyn KvIterator>) })
     }
     fn iter_reverse<'a: 'f, 'f>(
         &'a self,
@@ -258,6 +300,38 @@ struct MockStore {
     log: Arc<Mutex<Vec<String>>>,
     rows: MockRows,
     captured_tags: CapturedTags,
+    /// The region split keys of a TiKV-like store (`store.(tikv.Storage)`): `None` is a
+    /// store without a region cache.
+    region_splits: Mutex<Option<Vec<Vec<u8>>>>,
+}
+
+impl tidb_kv::kv::RegionCacheStorage for MockStore {
+    /// The regions between consecutive split keys that overlap `[start_key, end_key)`; the
+    /// first region starts at the empty key and the last ends at it.
+    fn load_regions_in_key_range<'a>(
+        &'a self,
+        _max_sleep_ms: isize,
+        start_key: &'a Key,
+        end_key: &'a Key,
+    ) -> KvFuture<'a, Vec<tidb_kv::KeyRange>> {
+        let mut bounds = vec![Vec::new()];
+        let mut splits = self.region_splits.lock().clone().unwrap_or_default();
+        splits.sort();
+        bounds.extend(splits);
+        bounds.push(Vec::new());
+        let regions: Vec<tidb_kv::KeyRange> = bounds
+            .windows(2)
+            .filter(|w| {
+                (w[1].is_empty() || w[1].as_slice() > start_key.0.as_slice())
+                    && (end_key.0.is_empty() || w[0].as_slice() < end_key.0.as_slice())
+            })
+            .map(|w| tidb_kv::KeyRange {
+                start_key: Key(w[0].clone()),
+                end_key: Key(w[1].clone()),
+            })
+            .collect();
+        Box::pin(async move { Ok(regions) })
+    }
 }
 
 impl MockStore {
@@ -341,6 +415,13 @@ impl Storage for MockStore {
     }
     fn get_min_safe_ts(&self, _: &str) -> u64 {
         0
+    }
+    fn as_region_cache_storage(&self) -> Option<&dyn tidb_kv::kv::RegionCacheStorage> {
+        if self.region_splits.lock().is_some() {
+            Some(self)
+        } else {
+            None
+        }
     }
 }
 
@@ -6879,6 +6960,7 @@ fn vs2_09_explicit_ro_txn_text_prepared_rr_rc_autocommit_and_invariants() {
 mod derived_table_results;
 mod join_results;
 mod sbtest_results;
+mod table_sample_results;
 mod window_results;
 
 /// An equi-join on the primary key is planned as a merge join (pseudo statistics: both
@@ -10060,6 +10142,73 @@ fn session_system_variable_set() {
         );
         assert_eq!(s.executed_stmts(), executed, "{sql} opened an executor");
         assert_eq!(sys(&s, "div_precision_increment"), "5", "{sql}");
+    }
+}
+
+/// `SET SESSION_STATES` changes the session's resource group only when the user holds
+/// `RESOURCE_GROUP_ADMIN` or `RESOURCE_GROUP_USER` while `tidb_resource_control_strict_mode` is
+/// on (its default); otherwise the resource group is kept and the rest of the states are still
+/// restored. Go v8.5.8 applies the resource group unconditionally; the check is the later
+/// upstream fix `59601`.
+#[test]
+fn set_session_states_resource_group_needs_privilege_in_strict_mode() {
+    use tidb_base::mysql::PrivilegeType;
+    use tidb_parser::auth::UserIdentity;
+    use tidb_privilege::{DynamicPrivRecord, Handle, MySQLPrivilege, UserPrivileges, UserRecord};
+    use tidb_sessionctx::sessionstates::SessionStates;
+    use tidb_sessionctx::variable::tidb_vars::EnableResourceControlStrictMode;
+
+    assert!(
+        EnableResourceControlStrictMode.load(SeqCst),
+        "tidb_resource_control_strict_mode defaults to ON"
+    );
+    let mut p = MySQLPrivilege::new();
+    for u in ["u_plain", "u_rg_user", "u_rg_admin"] {
+        p.add_user(UserRecord::new("%", u, PrivilegeType(0)));
+    }
+    p.add_dynamic_priv(DynamicPrivRecord::new(
+        "u_rg_user",
+        "%",
+        "RESOURCE_GROUP_USER",
+        false,
+    ));
+    p.add_dynamic_priv(DynamicPrivRecord::new(
+        "u_rg_admin",
+        "%",
+        "RESOURCE_GROUP_ADMIN",
+        false,
+    ));
+    let handle = Arc::new(Handle::new(p));
+
+    for (user, want_rg) in [
+        ("u_plain", "default"),
+        ("u_rg_user", "rg_high"),
+        ("u_rg_admin", "rg_high"),
+    ] {
+        let store = MockStore::new(10);
+        let mut s = session(&store);
+        s.core.sctx.vars.user = Some(UserIdentity {
+            username: user.to_owned(),
+            hostname: "%".to_owned(),
+            auth_username: user.to_owned(),
+            auth_hostname: "%".to_owned(),
+            ..Default::default()
+        });
+        s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+            user,
+            "%",
+            Arc::clone(&handle),
+        ))));
+        s.vars_mut().set_resource_group_name("default");
+        let states = SessionStates {
+            resource_group_name: "rg_high".to_owned(),
+            current_db: "restored_db".to_owned(),
+            ..Default::default()
+        };
+        s.decode_session_states(&states).unwrap();
+        assert_eq!(s.vars().resource_group_name, want_rg, "{user}");
+        // The rest of the states is restored either way.
+        assert_eq!(s.vars().current_db, "restored_db", "{user}");
     }
 }
 

@@ -620,8 +620,9 @@ async fn random_cases_match_nested_loops() {
     }
 }
 
-/// The group iterator: the row container's chunks, then the child chunk with its `Sel`;
-/// `Begin` after `ReachEnd` starts again; `Len`.
+/// The group iterator: walks the current chunk with its `Sel`; `Begin` after `ReachEnd`
+/// starts again; `Len`; and position survives the borrow of the rows. Multi-chunk row
+/// containers (both in-memory and spilled) are stepped chunk-by-chunk by `MergeJoinTable`.
 #[test]
 fn group_rows_walk_the_row_container_then_the_child_chunk() {
     let rows: Rows = (0..7).map(|i| (Some(1), i)).collect();
@@ -643,32 +644,38 @@ fn group_rows_walk_the_row_container_then_the_child_chunk() {
         }
         v
     };
-    let mut pos = GroupRowsIter::new(rc.num_chunks(), true);
-    let mut it = GroupRows::new(Some(&rc), &child, &mut pos);
-    assert_eq!(it.current(), it.end(), "not begun");
-    assert_eq!(it.len(), 5);
-    assert_eq!(values(&mut it), vec![0, 1, 3, 4, 6]);
-    assert_eq!(it.current(), it.end());
+    // Walk each chunk of the row container followed by the child chunk.
+    let mut all = Vec::new();
+    for c in 0..rc.num_chunks() {
+        let chk = rc.get_chunk(c).unwrap();
+        let mut pos = GroupRowsIter::new(0, true);
+        let mut it = GroupRows::new(&chk, &mut pos);
+        assert_eq!(it.current(), it.end(), "not begun");
+        all.extend(values(&mut it));
+        assert_eq!(it.current(), it.end());
+    }
+    let mut pos = GroupRowsIter::new(0, true);
+    let mut it = GroupRows::new(&child, &mut pos);
+    assert_eq!(it.len(), 1);
+    all.extend(values(&mut it));
+    assert_eq!(all, vec![0, 1, 3, 4, 6]);
+
+    // Begin after ReachEnd starts again and position survives the borrow.
+    let first = rc.get_chunk(0).unwrap();
+    let mut pos = GroupRowsIter::new(0, true);
+    let mut it = GroupRows::new(&first, &mut pos);
+    assert_eq!(it.len(), 2);
     it.begin();
     it.next();
     assert_eq!(it.current().get_int64(1), 1);
     it.reach_end();
     assert_eq!(it.current(), it.end());
-    assert_eq!(values(&mut it), vec![0, 1, 3, 4, 6]);
+    assert_eq!(values(&mut it), vec![0, 1]);
 
-    // Without the child chunk (the group ends with the last chunk added to the container).
-    let mut pos = GroupRowsIter::new(rc.num_chunks(), false);
-    let mut it = GroupRows::new(Some(&rc), &child, &mut pos);
-    assert_eq!(values(&mut it), vec![0, 1, 3, 4]);
-    // Only the child chunk (the outer side, or an inner group within one chunk).
     let mut pos = GroupRowsIter::new(0, true);
-    let mut it = GroupRows::new(None, &child, &mut pos);
-    assert_eq!(values(&mut it), vec![6]);
-    // The position survives the borrow of the rows.
-    let mut pos = GroupRowsIter::new(rc.num_chunks(), true);
-    GroupRows::new(Some(&rc), &child, &mut pos).begin();
-    GroupRows::new(Some(&rc), &child, &mut pos).next();
-    let it = GroupRows::new(Some(&rc), &child, &mut pos);
+    GroupRows::new(&first, &mut pos).begin();
+    GroupRows::new(&first, &mut pos).next();
+    let it = GroupRows::new(&first, &mut pos);
     assert_eq!(it.current().get_int64(1), 1);
 }
 
@@ -767,14 +774,17 @@ async fn drop_in_the_middle_releases_the_statement_memory() {
     assert_eq!(lf.closed.load(Ordering::SeqCst), 0);
 }
 
-/// A large inner group over the statement's quota: no spill action (spec §6 item 1), the
-/// quota's action cancels with 8175; `Close` gives the memory back.
+/// A large inner group over the session quota with `EnableTmpStorageOnOOM = OFF`: no spill action
+/// is registered, the quota's action cancels with 8175, and `Close` gives the memory back.
 #[tokio::test]
 async fn memory_quota_exceeded_without_spill() {
+    let _off = crate::testutil::TmpStorageOomOffGuard::acquire().await;
     let mut sctx = session_with(1024);
+    let sess_tracker = new_tracker(tidb_memory::tracker::LabelForSession, 32 << 10);
+    sess_tracker.set_action_on_exceed(Some(PanicOnExceed::new(Some(sctx.sql_killer()), 0)));
     let stmt_tracker = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
-    stmt_tracker.set_bytes_limit(32 << 10);
-    stmt_tracker.set_action_on_exceed(Some(PanicOnExceed::new(Some(sctx.sql_killer()), 0)));
+    stmt_tracker.attach_to(&sess_tracker).unwrap();
+    sctx.vars.stmt_ctx_mut().disk_tracker = Some(new_tracker(-1, -1));
     let ctx = exec_ctx(&sctx);
     let left: Rows = vec![(Some(1), 1)];
     let right: Rows = (0..20_000).map(|i| (Some(1), i)).collect();
@@ -788,6 +798,7 @@ async fn memory_quota_exceeded_without_spill() {
     assert!(stmt_tracker.max_consumed() > 32 << 10);
     b.e.close().await.unwrap();
     assert_eq!(stmt_tracker.bytes_consumed(), 0);
+    assert_eq!(sess_tracker.bytes_consumed(), 0);
 }
 
 // ------------------------------------------------------------------ the builder
@@ -901,4 +912,295 @@ async fn builder_errors() {
         assert!(built.is_some(), "{jt:?}: {:?}", b.err);
         assert!(b.err.is_none());
     }
+}
+
+/// D01.10 SP8: MergeJoin write-phase spill for large multi-chunk inner groups across join types,
+/// verifying exact row parity, non-zero disk peak (retained for EXPLAIN ANALYZE after Close),
+/// and zero memory/disk leaks.
+#[tokio::test]
+async fn d0110_sp8_merge_join_write_phase_spill_and_parity() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+    // Key 0 (small), key 1 (large 2500-row inner group spanning 25 chunks), key 2 (outer-only),
+    // key 3 (matched small group).
+    let left_rows: Rows = vec![
+        (Some(0), 10),
+        (Some(1), 20),
+        (Some(1), 21),
+        (Some(2), 30),
+        (Some(3), 40),
+    ];
+    let mut right_rows: Rows = vec![(Some(0), 100)];
+    right_rows.extend((0..2500).map(|i| (Some(1), 1000 + i)));
+    right_rows.push((Some(3), 4000));
+
+    for jt in [
+        JoinType::InnerJoin,
+        JoinType::LeftOuterJoin,
+        JoinType::RightOuterJoin,
+        JoinType::SemiJoin,
+        JoinType::AntiSemiJoin,
+    ] {
+        let (l, r) = if jt == JoinType::RightOuterJoin {
+            // For RightOuterJoin, inner is the left child; put the large group on the left side.
+            (right_rows.clone(), left_rows.clone())
+        } else {
+            (left_rows.clone(), right_rows.clone())
+        };
+        let mut case = Case::new(jt, l, r);
+        case.left_chunks = vec![100];
+        case.right_chunks = vec![100];
+        let expected = case.expected();
+
+        let mut sctx = session_with(128);
+        let sess_tracker = new_tracker(tidb_memory::tracker::LabelForSession, 16 << 10);
+        sess_tracker.set_action_on_exceed(Some(PanicOnExceed::new(Some(sctx.sql_killer()), 0)));
+        let stmt_mem = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
+        stmt_mem.attach_to(&sess_tracker).unwrap();
+        let stmt_disk = new_tracker(-1, -1);
+        sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+        let ctx = exec_ctx(&sctx);
+
+        let mut b = build_exec(&mut sctx, &case);
+        b.e.open(&ctx).await.unwrap();
+        let (rows, err) = run(&ctx, &mut b.e, case.out_cols()).await;
+        assert!(err.is_none(), "jt={jt:?}: {err:?}");
+        assert_eq!(rows, expected, "jt={jt:?}");
+        assert!(
+            stmt_disk.max_consumed() > 0,
+            "jt={jt:?}: expected inner group spill disk > 0"
+        );
+        b.e.close().await.unwrap();
+        assert_eq!(stmt_mem.bytes_consumed(), 0, "jt={jt:?}");
+        assert_eq!(sess_tracker.bytes_consumed(), 0, "jt={jt:?}");
+        assert_eq!(stmt_disk.bytes_consumed(), 0, "jt={jt:?}");
+        // Verify closed_child_max_consumed retains the operator's disk peak for EXPLAIN ANALYZE.
+        assert!(
+            stmt_disk.closed_child_max_consumed(b.e.base().meta.id()) > Some(0),
+            "jt={jt:?}: EXPLAIN ANALYZE closed_child_max_consumed must preserve disk peak"
+        );
+    }
+}
+
+/// D01.10 SP8: MergeJoin (A) single large group ReadOnly external-pressure spill under both
+/// `Topology::Steal` and `Topology::NoSteal`, and (B) rapid small-group `rc.reset()` vs
+/// high-frequency external `action()` race stress test under `Topology::Steal` asserting zero
+/// wrong rows and zero memory/disk tracker leaks.
+#[test]
+fn d0110_sp8_merge_join_readonly_spill_and_reset_race_stress() {
+    use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
+
+    // Part A: Single large inner group enters ReadOnly below quota, then external memory pressure
+    // spills it mid-iteration under both Steal and NoSteal topologies.
+    for topology in [Topology::Steal, Topology::NoSteal] {
+        let rt = Runtime::new(RuntimeConfig {
+            topology,
+            worker_threads: 2,
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+        let pool = rt.pool().clone();
+
+        rt.block_on(async move {
+            let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+            let left: Rows = (0..12).map(|i| (Some(1), i)).collect();
+            let right: Rows = (0..2500).map(|i| (Some(1), 1000 + i)).collect();
+            let mut case = Case::new(JoinType::InnerJoin, left, right);
+            case.left_chunks = vec![4];
+            case.right_chunks = vec![250];
+            let expected = case.expected();
+
+            let quota: i64 = 512 << 10;
+            let mut sctx = session_with(64);
+            let sess_tracker = new_tracker(tidb_memory::tracker::LabelForSession, quota);
+            sess_tracker.set_action_on_exceed(Some(PanicOnExceed::new(Some(sctx.sql_killer()), 0)));
+            let stmt_mem = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
+            stmt_mem.attach_to(&sess_tracker).unwrap();
+            let stmt_disk = new_tracker(-1, -1);
+            sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+            let mut ctx = exec_ctx(&sctx);
+            ctx.pool = Some(pool);
+
+            let mut b = build_exec(&mut sctx, &case);
+            b.e.open(&ctx).await.unwrap();
+            let mut chk = exec::new_first_chunk(&b.e);
+            let mut out = Vec::new();
+            let types = b.e.base().meta.ret_field_types().to_vec();
+
+            // First Next fetches the entire inner group and transitions it to ReadOnly below quota.
+            b.e.next(&ctx, &mut chk).await.unwrap();
+            assert!(chk.num_rows() > 0, "topology={topology:?}");
+            assert_eq!(
+                stmt_disk.max_consumed(),
+                0,
+                "topology={topology:?}: inner group must stay under quota before external pressure"
+            );
+            for i in 0..chk.num_rows() {
+                let row = chk.get_row(i);
+                let mut cells = Vec::with_capacity(types.len());
+                for (c, tp) in types.iter().enumerate() {
+                    let d = row.get_datum(c, tp);
+                    cells.push(if d.is_null() {
+                        "NULL".to_owned()
+                    } else {
+                        String::from_utf8(d.to_string().unwrap()).unwrap()
+                    });
+                }
+                out.push(cells.join(","));
+            }
+
+            // Trigger ReadOnly background spill via external tracker and await its completion so
+            // remaining Next calls deterministically read from disk.
+            let ext = new_tracker(998, -1);
+            ext.attach_to(&sess_tracker).unwrap();
+            ext.consume(quota - (16 << 10)).unwrap();
+            let spill_action = b.e.core.inner_table.spill_action.clone();
+            if let Some(action) = spill_action {
+                action.wait_for_in_flight_async().await;
+            }
+
+            loop {
+                b.e.next(&ctx, &mut chk).await.unwrap();
+                if chk.num_rows() == 0 {
+                    break;
+                }
+                for i in 0..chk.num_rows() {
+                    let row = chk.get_row(i);
+                    let mut cells = Vec::with_capacity(types.len());
+                    for (c, tp) in types.iter().enumerate() {
+                        let d = row.get_datum(c, tp);
+                        cells.push(if d.is_null() {
+                            "NULL".to_owned()
+                        } else {
+                            String::from_utf8(d.to_string().unwrap()).unwrap()
+                        });
+                    }
+                    out.push(cells.join(","));
+                }
+            }
+            assert_eq!(out, expected, "topology={topology:?}");
+            assert!(
+                stmt_disk.max_consumed() > 0,
+                "topology={topology:?}: expected ReadOnly spill disk > 0"
+            );
+            b.e.close().await.unwrap();
+            let _ = ext.replace_bytes_used(0);
+            let _ = ext.detach();
+            assert_eq!(stmt_mem.bytes_consumed(), 0, "topology={topology:?}");
+            assert_eq!(sess_tracker.bytes_consumed(), 0, "topology={topology:?}");
+            assert_eq!(stmt_disk.bytes_consumed(), 0, "topology={topology:?}");
+        });
+    }
+
+    // Part B: Rapid small-group `rc.reset()` vs concurrent external `action()` race stress test
+    // under `Topology::Steal` (spec §4.2 SP8 item 2).
+    let rt = Runtime::new(RuntimeConfig {
+        topology: Topology::Steal,
+        worker_threads: 4,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let pool = rt.pool().clone();
+
+    rt.block_on(async move {
+        let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+        // 300 distinct keys, 25 inner rows per key with chunk_size=8 so every group spans
+        // multiple chunks in `RowContainer` and calls `rc.reset()` 300 times.
+        let left: Rows = (0..300).map(|k| (Some(k), k * 10)).collect();
+        let mut right: Rows = Vec::with_capacity(300 * 25);
+        for k in 0..300 {
+            for j in 0..25 {
+                right.push((Some(k), k * 100 + j));
+            }
+        }
+        let mut case = Case::new(JoinType::InnerJoin, left, right);
+        case.left_chunks = vec![16];
+        case.right_chunks = vec![8];
+        let expected = case.expected();
+
+        let quota: i64 = 16 << 10;
+        let mut sctx = session_with(32);
+        let sess_tracker = new_tracker(tidb_memory::tracker::LabelForSession, quota);
+        // Attach no fatal fallback on the stress driver (only the spill action), so the external
+        // hammer exercises generation-checked ReadOnly background spills concurrently with rapid
+        // `rc.reset()` transitions without aborting the join.
+        let stmt_mem = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
+        stmt_mem.attach_to(&sess_tracker).unwrap();
+        let stmt_disk = new_tracker(-1, -1);
+        sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+        let mut ctx = exec_ctx(&sctx);
+        ctx.pool = Some(pool);
+
+        let mut b = build_exec(&mut sctx, &case);
+        b.e.open(&ctx).await.unwrap();
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let sess_bg = Arc::clone(&sess_tracker);
+        let hammer = tokio::spawn(async move {
+            let ext = new_tracker(997, -1);
+            ext.attach_to(&sess_bg).unwrap();
+            while !stop_bg.load(Ordering::Relaxed) {
+                let _ = ext.consume(quota + 4096);
+                let _ = ext.replace_bytes_used(0);
+                tokio::task::yield_now().await;
+            }
+            let _ = ext.detach();
+        });
+
+        let (rows, err) = run(&ctx, &mut b.e, case.out_cols()).await;
+        stop.store(true, Ordering::Relaxed);
+        hammer.await.unwrap();
+
+        assert!(err.is_none(), "reset vs action race failed: {err:?}");
+        assert_eq!(rows, expected, "zero wrong rows allowed under reset race");
+        b.e.close().await.unwrap();
+        assert_eq!(stmt_mem.bytes_consumed(), 0);
+        assert_eq!(sess_tracker.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
+    });
+}
+
+/// Release micro-benchmark matching Lucky's #1284 review check: 300k unique keys on each side,
+/// `InnerJoin`, chunk size 1024, best of 7 runs.
+#[tokio::test]
+#[ignore = "benchmark: run with --release --ignored --nocapture"]
+async fn bench_merge_join_unique_keys_300k() {
+    use std::time::{Duration, Instant};
+
+    let n = 300_000i64;
+    let left: Rows = (0..n).map(|i| (Some(i), i)).collect();
+    let right: Rows = (0..n).map(|i| (Some(i), i)).collect();
+    let mut case = Case::new(JoinType::InnerJoin, left, right);
+    case.left_chunks = vec![1024];
+    case.right_chunks = vec![1024];
+
+    let mut best = Duration::MAX;
+    for run_idx in 0..7 {
+        let mut sctx = session_with(1024);
+        let ctx = exec_ctx(&sctx);
+        let mut b = build_exec(&mut sctx, &case);
+        b.e.open(&ctx).await.unwrap();
+        let mut chk = exec::new_first_chunk(&b.e);
+        let t0 = Instant::now();
+        let mut total_rows = 0usize;
+        loop {
+            b.e.next(&ctx, &mut chk).await.unwrap();
+            let nr = chk.num_rows();
+            if nr == 0 {
+                break;
+            }
+            total_rows += nr;
+        }
+        let elapsed = t0.elapsed();
+        b.e.close().await.unwrap();
+        assert_eq!(total_rows, n as usize);
+        eprintln!("run {run_idx}: {:.2} ms", elapsed.as_secs_f64() * 1000.0);
+        if elapsed < best {
+            best = elapsed;
+        }
+    }
+    eprintln!(
+        "best of 7 (300k unique keys, InnerJoin, chunk 1024): {:.2} ms",
+        best.as_secs_f64() * 1000.0
+    );
 }

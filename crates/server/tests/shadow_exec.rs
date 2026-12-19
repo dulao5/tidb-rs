@@ -2209,14 +2209,14 @@ impl QueryCtx for HookedQueryCtx {
     fn auth_plugin_for_user(&self, auth_user: &str, auth_host: &str) -> Result<String, Error> {
         self.inner.auth_plugin_for_user(auth_user, auth_host)
     }
-    fn auth(
+    async fn auth(
         &mut self,
         user: &tidb_parser::auth::UserIdentity,
         auth_data: &[u8],
         salt: &[u8],
         is_unix_socket: bool,
     ) -> Result<(), Error> {
-        self.inner.auth(user, auth_data, salt, is_unix_socket)
+        self.inner.auth(user, auth_data, salt, is_unix_socket).await
     }
     fn set_port(&mut self, port: &str) {
         self.inner.set_port(port)

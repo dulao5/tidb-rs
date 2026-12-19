@@ -273,3 +273,23 @@ fn shadow_metrics_have_expected_names_and_labels() {
         assert!(text.contains(want), "missing {want}\n{text}");
     }
 }
+
+#[test]
+fn table_cache_metrics_match_go_names_and_increment() {
+    let before_reads = read_from_table_cache_total();
+    let before_loads = load_table_cache_duration_count();
+    read_from_table_cache_inc();
+    observe_load_table_cache_duration(0.012);
+    assert_eq!(read_from_table_cache_total(), before_reads + 1);
+    assert_eq!(load_table_cache_duration_count(), before_loads + 1);
+
+    let text = gather_text();
+    for want in [
+        "# TYPE tidb_server_read_from_tablecache_total counter",
+        "tidb_server_read_from_tablecache_total",
+        "# TYPE tidb_server_load_table_cache_seconds histogram",
+        "tidb_server_load_table_cache_seconds_count",
+    ] {
+        assert!(text.contains(want), "missing {want}\n{text}");
+    }
+}

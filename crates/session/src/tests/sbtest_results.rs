@@ -2473,6 +2473,336 @@ fn d0110_sp2_unparallel_hash_agg_spill_e2e() {
     }
 }
 
+/// D01.10 SP5a end-to-end SQL test for parallel `SortExec` spill (`SELECT ... ORDER BY ...`):
+/// 1. Low-quota spill under both `Topology::Steal` and `Topology::NoSteal` returns exact baseline
+///    sorted rows, `EXPLAIN ANALYZE` reports non-zero `disk` on `Sort`, and leaves 0 leaked temp
+///    files with `GLOBAL_DISK_USAGE_TRACKER == 0`.
+/// 2. `EnableTmpStorageOnOOM = OFF` (`CANCEL`) fails with Go `8175` (no `blocked-by`), 0 leaked
+///    files.
+/// 3. `EnableTmpStorageOnOOM = OFF` + `OOMAction = LOG` completes with exact baseline sorted rows.
+/// 4. `aes128-ctr` encryption spill restores exact baseline sorted rows with 0 leaked files.
+/// 5. Tight `GLOBAL_DISK_USAGE_TRACKER` limit fails with `"Out Of Quota For Local Temporary Space!"`
+///    and leaves 0 leaked temp files / 0 global disk usage.
+#[test]
+fn d0110_sp5a_sort_spill_e2e() {
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use tidb_executor::select::GLOBAL_DISK_USAGE_TRACKER;
+    use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_parser::types::FieldType;
+    use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
+    use tidb_sessionctx::variable::tidb_vars::{EnableTmpStorageOnOOM, OOMAction};
+
+    let _oom_guard = GLOBAL_OOM_TEST_LOCK.lock();
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_dir: PathBuf =
+        std::env::temp_dir().join(format!("tidb_rs_sp5a_e2e_{}_{}", std::process::id(), nanos));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    struct GlobalRestoreGuard {
+        prev_cfg: Arc<tidb_base::config::Config>,
+        prev_tmp_on_oom: bool,
+        prev_oom_action: String,
+        prev_disk_limit: i64,
+        temp_dir: PathBuf,
+    }
+    impl Drop for GlobalRestoreGuard {
+        fn drop(&mut self) {
+            tidb_memory::disk::cleanup();
+            tidb_base::config::store_global_config(Arc::clone(&self.prev_cfg));
+            EnableTmpStorageOnOOM.store(self.prev_tmp_on_oom, SeqCst);
+            OOMAction.store(self.prev_oom_action.clone());
+            GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(self.prev_disk_limit);
+            let _ = std::fs::remove_dir_all(&self.temp_dir);
+        }
+    }
+    let _restore = GlobalRestoreGuard {
+        prev_cfg: tidb_base::config::get_global_config_arc(),
+        prev_tmp_on_oom: EnableTmpStorageOnOOM.load(SeqCst),
+        prev_oom_action: OOMAction.load(),
+        prev_disk_limit: GLOBAL_DISK_USAGE_TRACKER.get_bytes_limit(),
+        temp_dir: temp_dir.clone(),
+    };
+
+    tidb_base::config::update_global_config(|cfg| {
+        cfg.temp_storage_path = temp_dir.to_string_lossy().into_owned();
+        cfg.security.spilled_file_encryption_method =
+            tidb_base::config::SpilledFileEncryptionMethodPlaintext.to_owned();
+    });
+    tidb_memory::disk::initialize_temp_dir().expect("init isolated temp storage dir");
+    EnableTmpStorageOnOOM.store(true, SeqCst);
+    OOMAction.store("CANCEL".to_owned());
+    GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(-1);
+
+    let count_spill_files = |dir: &std::path::Path| -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let name = e.file_name();
+                name != "_dir.lock" && name != "record"
+            })
+            .count()
+    };
+
+    let store = MockStore::new(10);
+    let table_id = 911;
+    let col = |id: i64, name: &str, ft: FieldType| {
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset: (id - 1) as isize,
+            field_type: ft,
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let mut pad_ft = FieldType::new(tidb_base::mysql::TypeVarchar);
+    pad_ft.set_flen(256);
+    pad_ft.set_charset("utf8mb4");
+    pad_ft.set_collate("utf8mb4_bin");
+    let t = TableInfo {
+        id: table_id,
+        dbid: TEST_DB_ID,
+        name: CIStr::new("t_sort"),
+        columns: Some(vec![
+            col(1, "id", FieldType::new(tidb_base::mysql::TypeLonglong)),
+            col(2, "k", FieldType::new(tidb_base::mysql::TypeLonglong)),
+            col(3, "pad", pad_ft),
+        ]),
+        state: StatePublic,
+        version: 5,
+        max_column_id: 3,
+        ..Default::default()
+    };
+    let mut db = DBInfo {
+        id: TEST_DB_ID,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db.deprecated.tables = Some(vec![Arc::new(t)]);
+    let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+    block_on(b.init_with_db_infos(vec![db], vec![], vec![], 1)).unwrap();
+    let is = Arc::new(block_on(b.build(1)));
+
+    // Populate 2500 rows with 180-byte VARCHAR payloads (~500+ KiB total) so SortExec exceeds
+    // a 256 KiB query quota and triggers multi-round spill cleanly.
+    let mut enc = tidb_tablecodec::rowcodec::Encoder::default();
+    enc.enable = true;
+    let pad_suffix = "p".repeat(180);
+    for row_id in 1..=2500i64 {
+        let k = (row_id * 997) % 503;
+        let pad = format!("s{row_id:05}-{pad_suffix}");
+        let val = tidb_tablecodec::encode_row(
+            None,
+            &[
+                new_int_datum(row_id),
+                new_int_datum(k),
+                new_string_datum(pad),
+            ],
+            &[1, 2, 3],
+            None,
+            Some(&mut enc),
+        )
+        .unwrap();
+        let key = tidb_tablecodec::encode_row_key_with_handle(
+            table_id,
+            &tidb_kv::Handle::Int(tidb_kv::key::IntHandle(row_id)),
+        );
+        store.rows.lock().insert(key.0, val);
+    }
+
+    tidb_sessionctx::variable::tidb_vars::EnableMDL.store(true, SeqCst);
+
+    let sort_sql = "SELECT id, k, pad FROM t_sort ORDER BY k ASC, id DESC";
+    let explain_sql = "EXPLAIN ANALYZE SELECT id, k, pad FROM t_sort ORDER BY k ASC, id DESC";
+
+    async fn run_text_async(s: &mut Session, sql: &str) -> Result<Ran, Error> {
+        let mut rs = s
+            .execute_stmt(parse(sql), sql)
+            .await?
+            .expect("a result set");
+        let fields = rs.fields(s)?;
+        let cols = fields.iter().map(col_of).collect();
+        let mut out = Vec::new();
+        let mut chk = rs.new_chunk()?;
+        loop {
+            if let Err(err) = rs.next(s, &mut chk).await {
+                let _ = rs.close(s).await;
+                return Err(err);
+            }
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for i in 0..chk.num_rows() {
+                let row = chk.get_row(i);
+                let mut r = Vec::new();
+                for (j, f) in fields.iter().enumerate() {
+                    let d = row.get_datum(j, &f.column_type);
+                    r.push(datum_text(&d));
+                }
+                out.push(r);
+            }
+        }
+        rs.close(s).await?;
+        assert!(s.is_idle(), "{sql}: {}", s.state_snapshot());
+        Ok((cols, out))
+    }
+
+    async fn exec_error_async(
+        s: &mut Session,
+        started: Result<Option<crate::ExecStmtResult>, Error>,
+    ) -> Error {
+        let mut rs = match started {
+            Err(e) => return e,
+            Ok(rs) => rs.expect("a result set"),
+        };
+        let mut chk = rs.new_chunk().unwrap();
+        let err = loop {
+            match rs.next(s, &mut chk).await {
+                Err(e) => break e,
+                Ok(()) if chk.num_rows() == 0 => panic!("the statement returned no error"),
+                Ok(()) => {}
+            }
+        };
+        rs.close(s).await.unwrap();
+        assert!(s.is_idle(), "{}", s.state_snapshot());
+        err
+    }
+
+    for topology in [Topology::Steal, Topology::NoSteal] {
+        let rt = Runtime::new(RuntimeConfig {
+            topology,
+            worker_threads: 2,
+            slice: tidb_runtime::slice::SliceConfig {
+                stall_threshold: std::time::Duration::from_secs(60),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let pool = rt.pool().clone();
+
+        let store = Arc::clone(&store);
+        let is = Arc::clone(&is);
+        let temp_dir = temp_dir.clone();
+        rt.block_on(async move {
+            let mut s = session(&store);
+            s.set_exec_pool(Some(pool));
+            s.set_domain_info_schema(is);
+            s.vars_mut().current_db = "test".to_owned();
+            s.vars_mut().init_chunk_size = 32;
+            s.vars_mut().max_chunk_size = 64;
+            s.vars_mut()
+                .set_system_var("tidb_executor_concurrency", "4")
+                .unwrap();
+
+            // Baseline with generous quota (no spill).
+            s.vars_mut()
+                .set_system_var("tidb_mem_quota_query", "1073741824")
+                .unwrap();
+            let (_, base_rows) = run_text_async(&mut s, sort_sql)
+                .await
+                .expect("baseline sort");
+            assert_eq!(base_rows.len(), 2500);
+
+            // 1. Small quota (768 KiB: above TableReader's single MockStore response buffer of
+            //    ~500 KiB, below TableReader + full in-memory SortExec ~1.1+ MiB) triggers
+            //    parallel Sort spill cleanly and triggers 8175 when spill is disabled.
+            s.vars_mut()
+                .set_system_var("tidb_mem_quota_query", "786432")
+                .unwrap();
+            let (_, spilled_rows) = run_text_async(&mut s, sort_sql)
+                .await
+                .unwrap_or_else(|e| panic!("topology={topology:?}: sort spill failed: {e}"));
+            assert_eq!(spilled_rows, base_rows, "topology={topology:?} sort parity");
+            assert_eq!(count_spill_files(&temp_dir), 0);
+            assert_eq!(GLOBAL_DISK_USAGE_TRACKER.bytes_consumed(), 0);
+
+            // EXPLAIN ANALYZE reports non-zero disk on Sort.
+            let (cols, explain_rows) = run_text_async(&mut s, explain_sql)
+                .await
+                .expect("explain analyze sort");
+            let disk_col = cols
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case("disk"))
+                .expect("EXPLAIN ANALYZE must have disk column");
+            let sort_row = explain_rows
+                .iter()
+                .find(|r| r[0].contains("Sort"))
+                .expect("plan must contain Sort");
+            let disk_str = &sort_row[disk_col];
+            assert!(
+                disk_str != "N/A" && disk_str != "0 Bytes",
+                "topology={topology:?}: expected non-zero Sort disk in EXPLAIN ANALYZE, got {disk_str:?} (row={sort_row:?})"
+            );
+            assert_eq!(count_spill_files(&temp_dir), 0);
+
+            if topology == Topology::Steal {
+                // 2. EnableTmpStorageOnOOM = OFF (CANCEL) -> 8175.
+                EnableTmpStorageOnOOM.store(false, SeqCst);
+                OOMAction.store("CANCEL".to_owned());
+                let started = s.execute_stmt(parse(sort_sql), sort_sql).await;
+                let err = exec_error_async(&mut s, started).await;
+                assert_eq!(
+                    err.code(),
+                    8175,
+                    "expected 8175 when tmp storage disabled: {err}"
+                );
+                assert!(tidb_base::blocked::blocked_by(&err).is_none());
+                assert_eq!(count_spill_files(&temp_dir), 0);
+
+                // 3. EnableTmpStorageOnOOM = OFF + OOMAction = LOG -> exact rows.
+                OOMAction.store("LOG".to_owned());
+                let (_, log_rows) = run_text_async(&mut s, sort_sql)
+                    .await
+                    .expect("LOG mode must succeed without 8175");
+                assert_eq!(log_rows, base_rows);
+                assert_eq!(count_spill_files(&temp_dir), 0);
+
+                // 4. aes128-ctr encryption spill -> exact parity, 0 leaked files.
+                OOMAction.store("CANCEL".to_owned());
+                EnableTmpStorageOnOOM.store(true, SeqCst);
+                tidb_base::config::update_global_config(|cfg| {
+                    cfg.security.spilled_file_encryption_method =
+                        tidb_base::config::SpilledFileEncryptionMethodAES128CTR.to_owned();
+                });
+                let (_, enc_rows) = run_text_async(&mut s, sort_sql)
+                    .await
+                    .expect("aes128-ctr sort spill must succeed");
+                assert_eq!(enc_rows, base_rows);
+                assert_eq!(count_spill_files(&temp_dir), 0);
+                assert_eq!(GLOBAL_DISK_USAGE_TRACKER.bytes_consumed(), 0);
+
+                // 5. Tight GLOBAL_DISK_USAGE_TRACKER quota -> Out Of Quota error + 0 leaked files.
+                GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(256);
+                let started = s.execute_stmt(parse(sort_sql), sort_sql).await;
+                let err = exec_error_async(&mut s, started).await;
+                assert!(
+                    err.to_string()
+                        .contains("Out Of Quota For Local Temporary Space!"),
+                    "expected global disk quota error, got: {err}"
+                );
+                assert_eq!(count_spill_files(&temp_dir), 0);
+                assert_eq!(GLOBAL_DISK_USAGE_TRACKER.bytes_consumed(), 0);
+
+                GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(-1);
+                tidb_base::config::update_global_config(|cfg| {
+                    cfg.security.spilled_file_encryption_method =
+                        tidb_base::config::SpilledFileEncryptionMethodPlaintext.to_owned();
+                });
+            }
+        });
+    }
+}
+
 /// VS2-04a: verify `Expr::Aggregate` with `DISTINCT` inside the aggregate (`COUNT(DISTINCT k)`,
 /// `SUM(DISTINCT k)`, `AVG(DISTINCT k)`) executes cleanly on the new stack (text and prepared).
 #[test]
@@ -6247,7 +6577,7 @@ fn no_steal_stats_syncload_does_not_block_worker() {
 /// SLEEP(...) = 0`), and `SET @v = SLEEP(...)` — and must also work cleanly under `steal`.
 #[test]
 fn no_steal_sleep_does_not_block_worker_and_honors_kill() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tidb_memory::sqlkiller::QueryInterrupted;
     use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
     use tidb_runtime::slice::SliceConfig;
@@ -6307,125 +6637,180 @@ fn no_steal_sleep_does_not_block_worker_and_honors_kill() {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         pool.spawn_connection("sleep_worker_test", async move {
             let res: Result<(), String> = async {
-                // Helper: run `sleep_sql` (350ms) on `s_sleep` while concurrently scheduling
-                // `SELECT 1` on `s_peer` after 30ms on the same 1-worker runtime. Measure wall
-                // time from `t_start` until `s_peer` finishes: if the worker is blocked by
-                // `SLEEP(0.35)`, `s_peer` cannot run until >= 350ms; non-blocking finishes < 200ms.
+                // Helper: verify both (a) normal completion with `normal_sql` (`SLEEP(0.02)`)
+                // returns `expected_rows`, and (b) non-blocking concurrency on the 1-worker
+                // runtime with `long_sleep_sql` (`SLEEP(30)`): `s_peer` executes `SELECT 1` while
+                // `SLEEP(30)` is active, asserts `!sleep_done` (impossible if `SLEEP(30)` blocked
+                // the 1-worker thread), then immediately cancels `SLEEP(30)` via `killer` so the
+                // check finishes in milliseconds; because 30 s >> 5 s timeout, a broken kill path
+                // cannot race the 5 s timeout and pass by finishing normally.
                 async fn check_non_blocking(
                     s_sleep: &mut Session,
                     s_peer: &mut Session,
+                    killer: &tidb_memory::sqlkiller::SqlKiller,
                     label: &str,
-                    sleep_sql: &str,
+                    normal_sql: &str,
+                    long_sleep_sql: &str,
                     expected_rows: Vec<Vec<&str>>,
                 ) -> Result<(), String> {
-                    let t_start = Instant::now();
-                    let sleep_fut = exec_text_async(s_sleep, sleep_sql);
-                    let peer_fut = async {
-                        tokio::time::sleep(Duration::from_millis(30)).await;
-                        let rows = exec_text_async(s_peer, "SELECT 1")
-                            .await
-                            .map_err(|e| format!("{label} peer SELECT 1 failed: {e}"))?;
-                        Ok::<_, String>((t_start.elapsed(), rows))
-                    };
-                    let (sleep_res, peer_res) = tokio::join!(sleep_fut, peer_fut);
-                    let sleep_rows =
-                        sleep_res.map_err(|e| format!("{label} ({sleep_sql}) failed: {e}"))?;
-                    let (peer_done_at, peer_rows) = peer_res?;
+                    // (a) Normal completion & exact rows.
+                    let normal_rows = exec_text_async(s_sleep, normal_sql)
+                        .await
+                        .map_err(|e| format!("{label} ({normal_sql}) failed: {e}"))?;
                     let expected: Vec<Vec<String>> = expected_rows
                         .into_iter()
                         .map(|r| r.into_iter().map(str::to_owned).collect())
                         .collect();
-                    if sleep_rows != expected {
+                    if normal_rows != expected {
                         return Err(format!(
-                            "{label}: expected rows {expected:?}, got {sleep_rows:?}"
+                            "{label}: expected rows {expected:?}, got {normal_rows:?}"
                         ));
                     }
+
+                    // (b) Non-blocking 5 s gate: `peer_fut` must complete `SELECT 1` strictly
+                    // before `SLEEP(5)` finishes, then send KILL QUERY to wake it immediately.
+                    let sleep_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let sleep_done_writer = Arc::clone(&sleep_done);
+                    let sleep_fut = async move {
+                        let res = exec_text_async(s_sleep, long_sleep_sql).await;
+                        sleep_done_writer.store(true, std::sync::atomic::Ordering::SeqCst);
+                        res
+                    };
+                    let peer_fut = async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let rows = exec_text_async(s_peer, "SELECT 1")
+                            .await
+                            .map_err(|e| format!("{label} peer SELECT 1 failed: {e}"))?;
+                        let finished_while_sleeping =
+                            !sleep_done.load(std::sync::atomic::Ordering::SeqCst);
+                        killer.send_kill_signal(QueryInterrupted);
+                        Ok::<_, String>((finished_while_sleeping, rows))
+                    };
+                    let (sleep_res, peer_res) =
+                        tokio::time::timeout(Duration::from_secs(5), async {
+                            tokio::join!(sleep_fut, peer_fut)
+                        })
+                        .await
+                        .map_err(|_| {
+                            format!(
+                                "{label}: 1-worker runtime stalled > 5s during `{long_sleep_sql}`"
+                            )
+                        })?;
+                    killer.reset();
+                    // Killed SLEEP either returns an interrupted row (e.g. SLEEP -> 1) or
+                    // QueryInterrupted (1317) from executor Next(); both are valid on KILL.
+                    if let Err(err) = sleep_res
+                        && !err.to_string().contains("Query execution was interrupted")
+                    {
+                        return Err(format!(
+                            "{label} ({long_sleep_sql}) unexpected error on KILL: {err}"
+                        ));
+                    }
+                    let (finished_while_sleeping, peer_rows) = peer_res?;
                     if peer_rows != vec![vec!["1".to_owned()]] {
                         return Err(format!("{label}: unexpected peer rows {peer_rows:?}"));
                     }
-                    if peer_done_at >= Duration::from_millis(200) {
+                    if !finished_while_sleeping {
                         return Err(format!(
-                            "{label}: peer SELECT 1 finished at {peer_done_at:?} (>= 200ms) while `{sleep_sql}` ran on 1-worker runtime"
+                            "{label}: peer SELECT 1 did not finish while `{long_sleep_sql}` was active on 1-worker runtime"
                         ));
                     }
                     Ok(())
                 }
 
-                // 1. Top-level SELECT SLEEP(0.35) (pure-async timer fast path).
+                // 1. Top-level SELECT SLEEP (pure-async timer fast path).
                 check_non_blocking(
                     &mut s_sleep,
                     &mut s_peer,
+                    &killer,
                     "top-level SELECT SLEEP",
-                    "SELECT SLEEP(0.35)",
+                    "SELECT SLEEP(0.02)",
+                    "SELECT SLEEP(30)",
                     vec![vec!["0"]],
                 )
                 .await?;
 
-                // 2. KILL QUERY on SELECT SLEEP(5) wakes promptly via KillCancel and returns 1.
-                let kill_t0 = Instant::now();
-                let kill_fut = exec_text_async(&mut s_sleep, "SELECT SLEEP(5)");
+                // 2. KILL QUERY on SELECT SLEEP(30) wakes promptly via KillCancel and returns 1.
+                let kill_sleep_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let kill_sleep_done_w = Arc::clone(&kill_sleep_done);
+                let kill_fut = async {
+                    let res = exec_text_async(&mut s_sleep, "SELECT SLEEP(30)").await;
+                    kill_sleep_done_w.store(true, std::sync::atomic::Ordering::SeqCst);
+                    res
+                };
                 let trigger_fut = async {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                     let peer_rows = exec_text_async(&mut s_peer, "SELECT 1")
                         .await
                         .map_err(|e| format!("kill peer SELECT 1 failed: {e}"))?;
-                    let peer_done_at = kill_t0.elapsed();
+                    let peer_ran_while_sleeping =
+                        !kill_sleep_done.load(std::sync::atomic::Ordering::SeqCst);
                     killer.send_kill_signal(QueryInterrupted);
-                    Ok::<_, String>((peer_done_at, peer_rows))
+                    Ok::<_, String>((peer_ran_while_sleeping, peer_rows))
                 };
-                let (kill_res, trig_res) = tokio::join!(kill_fut, trigger_fut);
-                let kill_elapsed = kill_t0.elapsed();
+                let (kill_res, trig_res) =
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        tokio::join!(kill_fut, trigger_fut)
+                    })
+                    .await
+                    .map_err(|_| "killed SELECT SLEEP(30) did not wake within 5s".to_owned())?;
+                killer.reset();
                 let kill_rows =
-                    kill_res.map_err(|e| format!("killed SELECT SLEEP(5) failed: {e}"))?;
-                let (peer_done_at, peer_rows) = trig_res?;
+                    kill_res.map_err(|e| format!("killed SELECT SLEEP(30) failed: {e}"))?;
+                let (peer_ran_while_sleeping, peer_rows) = trig_res?;
                 if peer_rows != vec![vec!["1".to_owned()]] {
                     return Err(format!("kill peer rows mismatch: {peer_rows:?}"));
                 }
-                if peer_done_at >= Duration::from_millis(250) {
-                    return Err(format!(
-                        "kill peer SELECT 1 finished at {peer_done_at:?} (>= 250ms)"
-                    ));
+                if !peer_ran_while_sleeping {
+                    return Err(
+                        "kill peer SELECT 1 did not finish while SELECT SLEEP(30) was active"
+                            .to_owned(),
+                    );
                 }
                 if kill_rows != vec![vec!["1".to_owned()]] {
                     return Err(format!(
-                        "killed SELECT SLEEP(5) expected [[1]], got {kill_rows:?}"
-                    ));
-                }
-                if kill_elapsed >= Duration::from_millis(600) {
-                    return Err(format!(
-                        "killed SELECT SLEEP(5) took {kill_elapsed:?} (>= 600ms)"
+                        "killed SELECT SLEEP(30) expected [[1]], got {kill_rows:?}"
                     ));
                 }
 
-                // 3. Nested SLEEP in ProjectionExec (`SELECT 1 + SLEEP(0.35)`).
+                // 3. Nested SLEEP in ProjectionExec (`SELECT 1 + SLEEP(...)`).
                 check_non_blocking(
                     &mut s_sleep,
                     &mut s_peer,
+                    &killer,
                     "nested SELECT 1 + SLEEP",
-                    "SELECT 1 + SLEEP(0.35)",
+                    "SELECT 1 + SLEEP(0.02)",
+                    "SELECT 1 + SLEEP(30)",
                     vec![vec!["1"]],
                 )
                 .await?;
 
-                // 4. SLEEP inside SelectionExec (`WHERE id = 1 AND SLEEP(0.35) = 0`).
+                // 4. SLEEP inside SelectionExec (`WHERE id = 1 AND SLEEP(...) = 0`).
                 check_non_blocking(
                     &mut s_sleep,
                     &mut s_peer,
+                    &killer,
                     "SelectionExec WHERE SLEEP",
-                    "SELECT id FROM sbtest1 WHERE id = 1 AND SLEEP(0.35) = 0",
+                    "SELECT id FROM sbtest1 WHERE id = 1 AND SLEEP(0.02) = 0",
+                    "SELECT id FROM sbtest1 WHERE id = 1 AND SLEEP(30) = 0",
                     vec![vec!["1"]],
                 )
                 .await?;
 
-                // 5. SET @a = SLEEP(0.35) in SetExecutor.
+                // 5. SET @a = SLEEP(...) in SetExecutor.
                 check_non_blocking(
                     &mut s_sleep,
                     &mut s_peer,
+                    &killer,
                     "SetExecutor SET @a = SLEEP",
-                    "SET @a = SLEEP(0.35)",
+                    "SET @a = SLEEP(0.02)",
+                    "SET @a = SLEEP(30)",
                     vec![],
                 )
                 .await?;
+                exec_text_async(&mut s_sleep, "SET @a = SLEEP(0.02)")
+                    .await
+                    .map_err(|e| format!("SET @a = SLEEP(0.02) failed: {e}"))?;
                 let var_rows = exec_text_async(&mut s_sleep, "SELECT @a")
                     .await
                     .map_err(|e| format!("SELECT @a failed: {e}"))?;
@@ -6472,36 +6857,44 @@ fn no_steal_sleep_does_not_block_worker_and_honors_kill() {
                     move || alive_probe.load(std::sync::atomic::Ordering::SeqCst),
                 )
                     as tidb_memory::sqlkiller::AliveFn)));
-                let disc_t0 = Instant::now();
-                let disc_sleep_fut = exec_text_async(&mut s_sleep, "SELECT SLEEP(10)");
+                let disc_sleep_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let disc_sleep_done_w = Arc::clone(&disc_sleep_done);
+                let disc_sleep_fut = async {
+                    let res = exec_text_async(&mut s_sleep, "SELECT SLEEP(10)").await;
+                    disc_sleep_done_w.store(true, std::sync::atomic::Ordering::SeqCst);
+                    res
+                };
                 let disc_trigger_fut = async {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                     let peer_rows = exec_text_async(&mut s_peer, "SELECT 1")
                         .await
                         .map_err(|e| format!("disconnect peer SELECT 1 failed: {e}"))?;
-                    let peer_done_at = disc_t0.elapsed();
+                    let peer_ran_while_sleeping =
+                        !disc_sleep_done.load(std::sync::atomic::Ordering::SeqCst);
                     alive.store(false, std::sync::atomic::Ordering::SeqCst);
-                    Ok::<_, String>((peer_done_at, peer_rows))
+                    Ok::<_, String>((peer_ran_while_sleeping, peer_rows))
                 };
-                let (disc_res, disc_trig_res) = tokio::join!(disc_sleep_fut, disc_trigger_fut);
-                let disc_elapsed = disc_t0.elapsed();
+                let (disc_res, disc_trig_res) =
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        tokio::join!(disc_sleep_fut, disc_trigger_fut)
+                    })
+                    .await
+                    .map_err(|_| {
+                        "disconnected SELECT SLEEP(10) did not terminate within 5s".to_owned()
+                    })?;
                 killer.is_connection_alive.store(None);
                 let disc_rows =
                     disc_res.map_err(|e| format!("disconnected SELECT SLEEP(10) failed: {e}"))?;
-                let (disc_peer_at, _) = disc_trig_res?;
-                if disc_peer_at >= Duration::from_millis(250) {
-                    return Err(format!(
-                        "disconnect peer SELECT 1 stalled until {disc_peer_at:?} (>= 250ms)"
-                    ));
+                let (disc_peer_ran_while_sleeping, _) = disc_trig_res?;
+                if !disc_peer_ran_while_sleeping {
+                    return Err(
+                        "disconnect peer SELECT 1 did not finish while SELECT SLEEP(10) was active"
+                            .to_owned(),
+                    );
                 }
                 if disc_rows != vec![vec!["1".to_owned()]] {
                     return Err(format!(
                         "disconnected SELECT SLEEP(10) expected [[1]], got {disc_rows:?}"
-                    ));
-                }
-                if disc_elapsed >= Duration::from_secs(3) {
-                    return Err(format!(
-                        "disconnected SELECT SLEEP(10) took {disc_elapsed:?} (>= 3s; probe not polled)"
                     ));
                 }
 

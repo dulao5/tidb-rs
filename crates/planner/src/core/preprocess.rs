@@ -474,12 +474,19 @@ impl Preprocessor<'_> {
                     self.err = Some(ErrDerivedMustHaveAlias.gen_with_stack_by_args(vec![]));
                 }
                 if let ResultSetNode::TableName(v) = &node.source
-                    && v.table_sample.is_some()
+                    && let Some(ts) = &v.table_sample
                 {
-                    // The AST's TableSample is not ported (D02.2): the sampling method is
-                    // unknown, so the REGIONS check cannot run.
-                    // glue: blocked-by:D02.2 (ast.TableSample)
-                    self.err = Some(blocked("D02.2", "TABLESAMPLE (ast.TableSample)"));
+                    match ts.sample_method {
+                        ast::SampleMethodType::TiDBRegion => {}
+                        _ => {
+                            self.err = Some(
+                                tidb_expression::errors::ErrInvalidTableSample
+                                    .gen_with_stack_by_args(go_args![
+                                        "Only supports REGIONS sampling method"
+                                    ]),
+                            );
+                        }
+                    }
                 }
             }
             PNode::GroupBy(node) => self.check_group_by(node),
@@ -2130,6 +2137,25 @@ impl Walker<'_, '_> {
     fn table_name(&mut self, n: &mut TableName) -> bool {
         if self.0.enter(PNode::TableName(n)) {
             return self.0.leave(PNode::TableName(n));
+        }
+        if let Some(ts) = &mut n.table_sample {
+            // `TableSample.Accept`: Expr, then RepeatableSeed.
+            let ok = self.other(|w| {
+                if let Some(e) = &mut ts.expr
+                    && !w.expr(e)
+                {
+                    return false;
+                }
+                if let Some(e) = &mut ts.repeatable_seed
+                    && !w.expr(e)
+                {
+                    return false;
+                }
+                true
+            });
+            if !ok {
+                return false;
+            }
         }
         if let Some(as_of) = &mut n.as_of {
             // Go treats the AsOfClause's ok as skipChildren and leaves either way.

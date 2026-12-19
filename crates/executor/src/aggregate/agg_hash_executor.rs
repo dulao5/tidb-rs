@@ -1,11 +1,11 @@
 //! go-file: pkg/executor/aggregate/agg_hash_executor.go
 //!
-//! The hash aggregation executor (D12.3 part B; spec `specs/D12.3-agg-executors/spec.md`).
+//! The hash aggregation executor (`D12.3` parts B & C, `D01.10` SP2 & SP7).
 //!
 //! Implements both single-threaded (`unparallelExec`) and parallel (`parallelExec`) execution
-//! paths plus the spill-trigger state machines; single-threaded spill writes/reads through
-//! [`DataInDiskByChunks`] (`D01.10` Part 2 / `SP2`), while parallel spill stops at
-//! `blocked-by:D01.10` (`HashAggExec.spill`) until Part 7.
+//! paths plus full spill-to-disk through [`DataInDiskByChunks`] (`D01.10` SP2 single-threaded,
+//! SP7 parallel 256-partition spill & restore with `tokio::sync::Notify` backpressure and
+//! `BlockingPool::spawn_blocking(BlockingKind::Spill, ...)` I/O offload).
 //! The synchronous single-threaded algorithm state (group set, group keys, group table) is in
 //! [`HashAggUnparallelCore`] (N6 step 1, Rule 14 split).
 //!
@@ -38,8 +38,8 @@ use std::time::Instant;
 use allocator_api2::boxed::Box as AllocBox;
 use allocator_api2::vec::Vec as AllocVec;
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::mysql;
 use tidb_chunk::ColAlloc;
 use tidb_chunk::chunk::{self, Chunk};
@@ -62,11 +62,12 @@ use tokio::task::JoinHandle;
 
 use crate::aggfuncs::AggFunc;
 use crate::exec::{ExecCtx, spawn_spill_blocking};
+use crate::final_detach::{FinalDetach, Owned, OwnedTask};
 use crate::internal::exec::executor::{self as exec, BaseExecutor, BaseExecutorV2, Executor};
 
 use super::agg_hash_base_worker::{new_base_hash_agg_worker, wait_finish};
 use super::agg_hash_final_worker::{AfFinalResult, HashAggFinalWorker};
-use super::agg_hash_partial_worker::HashAggPartialWorker;
+use super::agg_hash_partial_worker::{HashAggPartialWorker, PartialSpillHandle, PartialSpillState};
 use super::agg_spill::{
     AggSpillDiskAction, ParallelAggSpillDiskAction, ParallelHashAggSpillHelper, new_spill_helper,
 };
@@ -94,9 +95,9 @@ type FetcherReturn = (Box<dyn Executor>, mpsc::Receiver<HashAggInput>);
 #[derive(Default)]
 struct ParallelTasks {
     finish_tx: Option<watch::Sender<bool>>,
-    fetcher: Option<JoinHandle<FetcherReturn>>,
-    partial_workers: Vec<JoinHandle<()>>,
-    final_workers: Vec<JoinHandle<()>>,
+    fetcher: Option<JoinHandle<Owned<FetcherReturn>>>,
+    partial_workers: Vec<JoinHandle<Owned<()>>>,
+    final_workers: Vec<JoinHandle<Owned<()>>>,
     aux_tasks: Vec<JoinHandle<()>>,
 }
 
@@ -172,6 +173,7 @@ pub struct HashAggExec {
     input_rx: Option<mpsc::Receiver<HashAggInput>>,
     partial_input_txs: Vec<mpsc::Sender<Chunk>>,
     partial_workers: Vec<HashAggPartialWorker>,
+    pub(crate) partial_spill_handles: Vec<PartialSpillHandle>,
     final_workers: Vec<HashAggFinalWorker>,
     tasks: ParallelTasks,
 
@@ -214,26 +216,43 @@ pub struct HashAggExec {
     pub(crate) partial_concurrency: usize,
     pub(crate) final_concurrency: usize,
     /// Optional session-level memory tracker override (`SessionVars.MemTracker` in Go).
-    /// Unparallel `HashAggExec` resolves `ctx.session_mem_tracker()` when this is `None`
-    /// (`D01.10` Part 2); parallel `HashAggExec` keeps this unwired until Part 7.
+    /// Both unparallel (`D01.10` SP2) and parallel (`D01.10` SP7) paths resolve
+    /// `ctx.session_mem_tracker()` when this is `None`.
     pub(crate) session_mem_tracker: Option<Arc<Tracker>>,
 
     eval_state: EvalState,
     rpn: RpnState,
+
+    /// Last field (dropped after all other fields): zeroes and detaches `mem_tracker` and
+    /// `disk_tracker` once this executor and every spawned task have exited on drop-without-Close
+    /// (`N3 §3.5`, `A1`).
+    final_detach: Option<Arc<FinalDetach>>,
 }
 
 impl Drop for HashAggExec {
-    // glue: N3 3.5 mark registered spill actions finished and reject late spill writes if dropped without Close
+    // glue: N3 3.5 abort live tasks first, mark spill actions finished, non-blocking spill teardown (NoSteal-safe)
     fn drop(&mut self) {
+        // 1. Signal finishCh and abort all spawned tasks before tearing down spill state.
+        self.tasks = ParallelTasks::default();
+        // 2. Retire registered OOM/spill actions immediately.
         if let Some(action) = self.spill_action.take() {
             action.set_finished();
         }
         if let Some(action) = self.parallel_agg_spill_action.take() {
             action.set_finished();
         }
+        // 3. Non-blocking spill file teardown (mark helper closed first so any active or queued
+        //    spill exits promptly; try_lock + spawn_blocking offload keeps NoSteal workers unblocked).
         if let Some(data_in_disk) = self.data_in_disk.take() {
             data_in_disk.mark_closed();
         }
+        if let Some(helper) = self.spill_helper.take() {
+            helper.mark_closed();
+        }
+        for handle in self.partial_spill_handles.drain(..) {
+            handle.mark_closed_remaining_spilled_chunks_io();
+        }
+        // 4. `self.final_detach` (last field) runs zero-and-detach once all aborted tasks also drop.
     }
 }
 
@@ -268,6 +287,7 @@ pub fn new_hash_agg_exec(
         input_rx: None,
         partial_input_txs: Vec::new(),
         partial_workers: Vec::new(),
+        partial_spill_handles: Vec::new(),
         final_workers: Vec::new(),
         tasks: ParallelTasks::default(),
         default_val: None,
@@ -302,6 +322,7 @@ pub fn new_hash_agg_exec(
         session_mem_tracker: None,
         eval_state: EvalState::default(),
         rpn: RpnState::default(),
+        final_detach: None,
     }
 }
 
@@ -399,6 +420,9 @@ impl Executor for HashAggExec {
                 for w in self.partial_workers.drain(..) {
                     let _ = self.mem_tracker.consume(-w.chk.memory_usage());
                 }
+                for handle in self.partial_spill_handles.drain(..) {
+                    handle.close_remaining_spilled_chunks_io();
+                }
                 self.final_workers.clear();
                 if let Some(mut input_rx) = self.input_rx.take() {
                     while let Some(input) = input_rx.recv().await {
@@ -422,7 +446,8 @@ impl Executor for HashAggExec {
             let mut returned_input_rx: Option<mpsc::Receiver<HashAggInput>> = None;
             if let Some(h) = self.tasks.fetcher.as_mut() {
                 match h.await {
-                    Ok((child, input_rx)) => {
+                    Ok(owned) => {
+                        let (child, input_rx) = owned.into_value();
                         let mut children = self.base.base.meta.take_all_children();
                         children.insert(0, child);
                         self.base.base.meta.set_all_children(children);
@@ -460,6 +485,23 @@ impl Executor for HashAggExec {
                 }
             }
 
+            // Retire spill action and drop all partial_spill_handles (which hold
+            // `Arc<Mutex<PartialSpillState>>` with worker `TrackedAlloc`s) BEFORE flushing
+            // `self.alloc` and zeroing `self.mem_tracker`, so no freed bytes flush afterward.
+            if let Some(action) = self.parallel_agg_spill_action.take() {
+                action.set_finished();
+            }
+            for handle in self.partial_spill_handles.drain(..) {
+                handle.mark_closed_remaining_spilled_chunks_io();
+            }
+            if let Some(helper) = self.spill_helper.take() {
+                helper.wait_for_in_spilling_finish().await;
+                let _ = tokio::task::spawn_blocking(move || helper.close()).await;
+            }
+            if let Some(dt) = &self.disk_tracker {
+                let _ = Tracker::zero_and_detach_keeping_max(dt);
+            }
+
             self.alloc.flush();
 
             self.executed = false;
@@ -472,11 +514,8 @@ impl Executor for HashAggExec {
             }
             let _ = self.mem_tracker.replace_bytes_used(0);
             self.parallel_exec_valid = false;
-            if let Some(action) = self.parallel_agg_spill_action.take() {
-                action.set_finished();
-            }
-            if let Some(helper) = self.spill_helper.take() {
-                helper.close();
+            if let Some(fd) = self.final_detach.take() {
+                fd.leave_attached();
             }
         }
 
@@ -685,6 +724,7 @@ impl HashAggExec {
         let max_chunk_size = self.base.base.alloc.max_chunk_size() as usize;
 
         self.partial_workers = Vec::with_capacity(partial_concurrency);
+        self.partial_spill_handles = Vec::with_capacity(partial_concurrency);
         let mut worker_stats = Vec::new();
 
         for (i, input_rx) in partial_input_rxs.into_iter().enumerate() {
@@ -718,28 +758,37 @@ impl HashAggExec {
             );
             mem_usage += chk.memory_usage();
 
+            let core = HashAggPartialCore {
+                eval_ctx: Arc::clone(&self.eval_ctx),
+                enable_vectorized_expression: self.enable_vectorized_expression,
+                partial_results_buffer,
+                partial_result_num_in_row,
+                partial_results_map,
+                group_by_items: self.group_by_items.clone(),
+                group_key_buf,
+                eval_state: self.eval_state.clone(),
+                rpn: RpnState::default(),
+            };
+            let state = Arc::new(Mutex::new(PartialSpillState::new(core, alloc.clone())));
+            let spill_handle = PartialSpillHandle {
+                state: Arc::clone(&state),
+                agg_funcs: self.partial_agg_funcs.clone(),
+                exec_alloc: self.alloc.clone(),
+                spill_helper: Arc::clone(&spill_helper),
+                file_name_prefix_for_test: self.file_name_prefix_for_test.clone(),
+            };
+            self.partial_spill_handles.push(spill_handle);
+
             let worker = HashAggPartialWorker {
                 base: base_worker,
                 worker_id: i,
-                core: HashAggPartialCore {
-                    eval_ctx: Arc::clone(&self.eval_ctx),
-                    enable_vectorized_expression: self.enable_vectorized_expression,
-                    partial_results_buffer,
-                    partial_result_num_in_row,
-                    partial_results_map,
-                    group_by_items: self.group_by_items.clone(),
-                    group_key_buf,
-                    eval_state: self.eval_state.clone(),
-                    rpn: RpnState::default(),
-                },
+                state,
                 input_rx,
                 output_txs: partial_output_txs.to_vec(),
                 global_output_tx: final_output_tx.clone(),
                 give_back_tx: input_tx.clone(),
-                partial_results_map_mem: AtomicI64::new(0),
                 chk,
                 spill_helper: Arc::clone(&spill_helper),
-                spilled_chunks_io: Vec::new(),
                 inflight_chunk_sync: Arc::clone(&inflight_chunk_sync),
             };
             self.partial_workers.push(worker);
@@ -820,6 +869,7 @@ impl HashAggExec {
                 final_result_holder_rx: holder_rx,
                 final_result_holder_tx: holder_tx,
                 spill_helper: Arc::clone(&spill_helper),
+                exec_alloc: self.alloc.clone(),
                 eval_ctx: Arc::clone(&self.eval_ctx),
                 exec_ctx: ctx.clone(),
             };
@@ -839,6 +889,21 @@ impl HashAggExec {
         let final_concurrency = self.final_concurrency;
         if partial_concurrency == 0 || final_concurrency == 0 {
             return Err(Error::plain("partialConcurrency or finalConcurrency is 0"));
+        }
+
+        // Retire any leftover parallel state if reopened without a prior Close.
+        self.tasks = ParallelTasks::default();
+        if let Some(old_action) = self.parallel_agg_spill_action.take() {
+            old_action.set_finished();
+        }
+        for handle in self.partial_spill_handles.drain(..) {
+            handle.mark_closed_remaining_spilled_chunks_io();
+        }
+        if let Some(old_helper) = self.spill_helper.take() {
+            old_helper.mark_closed();
+        }
+        if let Some(old_fd) = self.final_detach.take() {
+            old_fd.leave_attached();
         }
 
         self.is_child_return_empty = true;
@@ -915,12 +980,14 @@ impl HashAggExec {
                 disk_tracker.attach_to(stmt_disk)?;
             }
             spill_helper.set_disk_tracker(disk_tracker);
-            if let Some(session_tracker) = self.session_mem_tracker.clone() {
+            let session_tracker = self
+                .session_mem_tracker
+                .clone()
+                .or_else(|| ctx.session_mem_tracker());
+            if let Some(session_tracker) = session_tracker {
                 let action = self.action_spill();
                 session_tracker.fallback_old_and_set_new_action_for_soft_limit(Some(action));
             }
-            // Otherwise: the Rust session does not yet carry SessionVars.MemTracker (A1
-            // follow-up, spec §6 item 11 and §8.2 decision 6).
         }
 
         self.init_runtime_stats();
@@ -931,6 +998,14 @@ impl HashAggExec {
             &partial_output_txs,
         )?;
         self.init_final_workers(ctx, final_concurrency, partial_output_rxs)?;
+        let mut detach_trackers = vec![Arc::clone(&self.mem_tracker)];
+        if let Some(dt) = &self.disk_tracker {
+            detach_trackers.push(Arc::clone(dt));
+        }
+        self.final_detach = Some(Arc::new(FinalDetach::new(
+            detach_trackers,
+            Some(self.alloc.clone()),
+        )));
         self.parallel_exec_valid = true;
         self.executed = false;
         Ok(())
@@ -939,13 +1014,14 @@ impl HashAggExec {
     /// Reads chunks from the child executor and dispatches them to partial workers.
     /// Returns `(child, input_rx)` so `Close` puts the child back and drains `input_rx`
     /// after partial workers exit (spec §4.3, §4.5).
-    // go: HashAggExec.fetchChildData L2 (async task; takes and returns child + input_rx; ordered cleanup matching Go defer; no failpoint)
+    // go: HashAggExec.fetchChildData L2 (async task; takes and returns child + input_rx; Notify backpressure + BlockingPool spill offload; ordered cleanup matching Go defer; no failpoint)
     #[allow(clippy::too_many_arguments)]
     async fn fetch_child_data(
         ctx: ExecCtx,
         mut child: Box<dyn Executor>,
         mut input_rx: mpsc::Receiver<HashAggInput>,
         mut partial_input_txs: Vec<mpsc::Sender<Chunk>>,
+        partial_spill_handles: Vec<PartialSpillHandle>,
         mut finish_rx: watch::Receiver<bool>,
         final_output_tx: mpsc::Sender<AfFinalResult>,
         mem_tracker: Arc<Tracker>,
@@ -957,6 +1033,22 @@ impl HashAggExec {
 
         let res = tidb_base::panic_guard::catch_unwind_future(async {
             loop {
+                if !spill_helper.wait_for_the_end_of_spill(&mut finish_rx).await {
+                    return;
+                }
+                if Self::spill_if_need(
+                    &ctx,
+                    &partial_spill_handles,
+                    &inflight_chunk_sync,
+                    &spill_helper,
+                    &final_output_tx,
+                    &mut finish_rx,
+                )
+                .await
+                {
+                    return;
+                }
+
                 let input = tokio::select! {
                     _ = wait_finish(&mut finish_rx) => return,
                     res = input_rx.recv() => match res {
@@ -968,7 +1060,22 @@ impl HashAggExec {
                 let worker_idx = input.worker_idx;
 
                 let m_size = chk.memory_usage();
+                if Self::spill_if_need(
+                    &ctx,
+                    &partial_spill_handles,
+                    &inflight_chunk_sync,
+                    &spill_helper,
+                    &final_output_tx,
+                    &mut finish_rx,
+                )
+                .await
+                {
+                    let _ = mem_tracker.consume(-m_size);
+                    return;
+                }
+
                 if let Err(err) = exec::next(&ctx, child.as_mut(), &mut chk).await {
+                    spill_helper.set_error();
                     tokio::select! {
                         _ = wait_finish(&mut finish_rx) => {}
                         _ = final_output_tx.send(AfFinalResult::err(err)) => {}
@@ -984,6 +1091,7 @@ impl HashAggExec {
 
                 let new_size = chk.memory_usage();
                 if let Err(err) = mem_tracker.consume(new_size - m_size) {
+                    spill_helper.set_error();
                     // Quota action error in task is treated like Go's panic (spec §4.5).
                     recovery_hash_agg(&final_output_tx, Box::new(err), None).await;
                     let _ = mem_tracker.consume(-new_size);
@@ -1001,7 +1109,15 @@ impl HashAggExec {
                     return;
                 }
 
-                if Self::spill_if_need(&inflight_chunk_sync, &spill_helper, &final_output_tx).await
+                if Self::spill_if_need(
+                    &ctx,
+                    &partial_spill_handles,
+                    &inflight_chunk_sync,
+                    &spill_helper,
+                    &final_output_tx,
+                    &mut finish_rx,
+                )
+                .await
                 {
                     return;
                 }
@@ -1010,29 +1126,54 @@ impl HashAggExec {
         .await;
 
         // Ordered cleanup matching Go's defer (spec §4.5):
-        // 1. Recover panic -> send to finalOutputCh.
+        // 1. Recover panic -> mark spill_helper errored and send to finalOutputCh.
         if let Err((payload, bt)) = res {
+            spill_helper.set_error();
             recovery_hash_agg(&final_output_tx, payload, bt).await;
         }
         // 2. Wait for all in-flight chunks to finish in partial workers.
         inflight_chunk_sync.wait().await;
-        // 3. Spill remaining data if spill was triggered without error (blocked-by:D01.10).
-        if !spill_helper.is_no_spill() && !spill_helper.check_error() {
-            Self::spill(&spill_helper, &final_output_tx).await;
+        // 3. Spill remaining partial worker data and transfer 256-partition disk handles to
+        //    spillHelper before closing partialInputChs so final workers observe spilled files.
+        if !spill_helper.is_no_spill() && !spill_helper.check_error() && !*finish_rx.borrow() {
+            Self::spill(
+                &ctx,
+                &partial_spill_handles,
+                &spill_helper,
+                &final_output_tx,
+                &mut finish_rx,
+            )
+            .await;
+
+            if !spill_helper.check_error() {
+                for handle in &partial_spill_handles {
+                    let disks = handle.take_spilled_chunks_io();
+                    if !disks.is_empty() {
+                        spill_helper.add_list_in_disks(disks);
+                    }
+                }
+            }
         }
-        // 4. Close all partialInputChs by dropping their senders.
+        // 4. Close any leftover per-worker disk handles (error / early-stop path).
+        for handle in &partial_spill_handles {
+            handle.close_remaining_spilled_chunks_io();
+        }
+        // 5. Close all partialInputChs by dropping their senders.
         partial_input_txs.clear();
-        // 5. waitGroup.Done().
+        // 6. waitGroup.Done().
         drop(wg_guard);
 
         (child, input_rx)
     }
 
-    // go: HashAggExec.spillIfNeed L2 (async wait on inflightChunkSync; calls spill stub)
+    // go: HashAggExec.spillIfNeed L2 (async wait on inflightChunkSync; calls BlockingPool-offloaded spill)
     async fn spill_if_need(
+        ctx: &ExecCtx,
+        partial_spill_handles: &[PartialSpillHandle],
         inflight_chunk_sync: &WaitGroup,
-        spill_helper: &ParallelHashAggSpillHelper,
+        spill_helper: &Arc<ParallelHashAggSpillHelper>,
         final_output_tx: &mpsc::Sender<AfFinalResult>,
+        finish_rx: &mut watch::Receiver<bool>,
     ) -> bool {
         if spill_helper.check_error() {
             return true;
@@ -1044,26 +1185,72 @@ impl HashAggExec {
 
         // Wait for the finish of all partial workers.
         inflight_chunk_sync.wait().await;
-        Self::spill(spill_helper, final_output_tx).await;
-        // In Part B, `spill` always fails with blocked-by:D01.10 and sets error; stop the
-        // fetcher immediately instead of reading another chunk.
+        Self::spill(
+            ctx,
+            partial_spill_handles,
+            spill_helper,
+            final_output_tx,
+            finish_rx,
+        )
+        .await;
         spill_helper.check_error()
     }
 
-    /// Parallel spill-to-disk entry point: whole-function stub returning `blocked-by:D01.10`
-    /// along Go's `worker.processError` path (`finalOutputCh` + `spillHelper.setError`, spec
-    /// §3 and §8.2 decision 5).
-    // glue: stub of HashAggExec.spill, blocked-by:D01.10 (spilling parallel hash aggregation partial results to disk)
+    /// Spills every partial worker's accumulated groups into 256 partitioned `DataInDiskByChunks`
+    /// files in parallel on `BlockingPool::spawn_blocking(BlockingKind::Spill, ...)`.
+    // go: HashAggExec.spill L2 (parallel BlockingPool offload per partial worker with pre-spawn SpillEndGuard [M-GO, M-WG, N3 §3.6])
     async fn spill(
-        spill_helper: &ParallelHashAggSpillHelper,
+        ctx: &ExecCtx,
+        partial_spill_handles: &[PartialSpillHandle],
+        spill_helper: &Arc<ParallelHashAggSpillHelper>,
         final_output_tx: &mpsc::Sender<AfFinalResult>,
+        finish_rx: &mut watch::Receiver<bool>,
     ) {
-        let err = blocked(
-            "D01.10",
-            "spilling parallel hash aggregation partial results to disk (HashAggExec.spill)",
-        );
-        spill_helper.set_error();
-        let _ = final_output_tx.send(AfFinalResult::err(err)).await;
+        struct SpillEndGuard(Arc<ParallelHashAggSpillHelper>);
+        impl Drop for SpillEndGuard {
+            // glue: Go defer e.spillHelper.setSpillTriggered() (panic- and cancel-safe)
+            fn drop(&mut self) {
+                self.0.set_spill_triggered();
+            }
+        }
+
+        spill_helper.set_in_spilling();
+        let end_guard = Arc::new(SpillEndGuard(Arc::clone(spill_helper)));
+
+        let spawner = TaskSpawner {
+            pool: ctx.pool.clone(),
+        };
+        let mut handles: Vec<JoinHandle<Result<(), Error>>> =
+            Vec::with_capacity(partial_spill_handles.len());
+        for handle in partial_spill_handles {
+            let handle = handle.clone();
+            let ctx = ctx.clone();
+            let guard = Arc::clone(&end_guard);
+            handles.push(spawner.spawn("hash agg spill worker", async move {
+                let killer = Arc::clone(&ctx.killer);
+                spawn_spill_blocking(&ctx, move || {
+                    let _guard = guard;
+                    handle.spill_data_to_disk(&killer)
+                })
+                .await?
+            }));
+        }
+        drop(end_guard);
+
+        for h in handles {
+            let err = match h.await {
+                Ok(Ok(())) => continue,
+                Ok(Err(err)) => err,
+                Err(join_err) => Error::plain(format!(
+                    "parallel hash agg spill worker did not complete: {join_err}"
+                )),
+            };
+            spill_helper.set_error();
+            tokio::select! {
+                _ = wait_finish(finish_rx) => {}
+                _ = final_output_tx.send(AfFinalResult::err(err)) => {}
+            }
+        }
     }
 
     /// Waits for all partial workers to finish (their `output_txs` drop with them, closing
@@ -1108,6 +1295,8 @@ impl HashAggExec {
         self.input_tx = None;
 
         let partial_input_txs = std::mem::take(&mut self.partial_input_txs);
+        let partial_spill_handles = self.partial_spill_handles.clone();
+        let final_detach = self.final_detach.clone();
         let finish_rx = self
             .finish_rx
             .take()
@@ -1128,20 +1317,22 @@ impl HashAggExec {
                 .expect("initForParallelExec initialized spillHelper"),
         );
 
+        let fetcher_fut = Self::fetch_child_data(
+            ctx.clone(),
+            child,
+            input_rx,
+            partial_input_txs,
+            partial_spill_handles,
+            finish_rx,
+            final_output_tx.clone(),
+            mem_tracker,
+            inflight_chunk_sync,
+            spill_helper,
+            Arc::clone(&fetch_child_worker_wg),
+        );
         let fetcher_handle = spawner.spawn(
             "hash agg fetcher",
-            Self::fetch_child_data(
-                ctx.clone(),
-                child,
-                input_rx,
-                partial_input_txs,
-                finish_rx,
-                final_output_tx.clone(),
-                mem_tracker,
-                inflight_chunk_sync,
-                spill_helper,
-                Arc::clone(&fetch_child_worker_wg),
-            ),
+            OwnedTask::new(fetcher_fut, final_detach.clone()),
         );
         self.tasks.fetcher = Some(fetcher_handle);
 
@@ -1153,13 +1344,14 @@ impl HashAggExec {
         partial_worker_wg.add(partial_workers.len() as i64);
         let partial_start = Instant::now();
         for worker in partial_workers {
+            let fut = worker.run(
+                ctx.clone(),
+                Arc::clone(&partial_worker_wg),
+                final_concurrency,
+            );
             let h = spawner.spawn(
                 "hash agg partial worker",
-                worker.run(
-                    ctx.clone(),
-                    Arc::clone(&partial_worker_wg),
-                    final_concurrency,
-                ),
+                OwnedTask::new(fut, final_detach.clone()),
             );
             self.tasks.partial_workers.push(h);
         }
@@ -1181,9 +1373,10 @@ impl HashAggExec {
         final_worker_wg.add(final_workers.len() as i64);
         let final_start = Instant::now();
         for worker in final_workers {
+            let fut = worker.run(Arc::clone(&final_worker_wg), Arc::clone(&partial_worker_wg));
             let h = spawner.spawn(
                 "hash agg final worker",
-                worker.run(Arc::clone(&final_worker_wg), Arc::clone(&partial_worker_wg)),
+                OwnedTask::new(fut, final_detach.clone()),
             );
             self.tasks.final_workers.push(h);
         }
@@ -1500,6 +1693,14 @@ impl HashAggExec {
             };
             self.stats = Some(Arc::new(stats));
         }
+    }
+
+    /// Returns whether parallel HashAgg spill was triggered during execution
+    /// (matches Go's `HashAggExec.IsSpillTriggeredForTest`, block `X`).
+    // glue: D01.10 SP7 test helper matching Go IsSpillTriggeredForTest
+    #[cfg(test)]
+    pub(crate) fn is_spill_triggered_for_test(&self) -> bool {
+        self.spill_helper.as_ref().is_some_and(|h| !h.is_no_spill())
     }
 }
 

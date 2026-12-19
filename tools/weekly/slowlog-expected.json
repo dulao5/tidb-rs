@@ -209,6 +209,233 @@
     }
    }
   },
+  "rollup": {
+   "06f5629b8435172e698075eb23d85feba0987b1df71b9a7a80b7bd7ab1983799": {
+    "text": "select g1, g2, grouping(g1, g2) from big group by g1, g2 with rollup having grouping(g1, g2) > 0;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "0889bf051f7d1915e40a6b35260a5872a39e6d9272bcb11632c769d2802a7194": {
+    "text": "select a, sum(b) from t group by a with rollup limit 2;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "1c8d50f89642575b61347bb6b0d694fda61f85950e444242b8e43161d16a7c6d": {
+    "text": "select a, max(c), min(b) from t group by a with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "1f8638712496dc8d8890e651a1f58d7febafa4896652546d8b1a785e240c65c2": {
+    "text": "select a, c, sum(d) from t group by a, c with rollup order by grouping(a), a, c, sum(d);",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "2af8f810feda2d8e1e83d3558125840fedbb3e1e0092e10f82f89fa350b9c547": {
+    "text": "select a, sum(b) from t group by a with rollup having a is null;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "36f6206f88855c87ae21fe7db6a207e1525b8095e83747ae2c5c8bb7f870eb3f": {
+    "text": "select a, sum(b) from t where d > 2 group by a with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "39df385b759de2c4bfffb1375ecd83f2794f67f2b3825d397b67405eecbf0c2f": {
+    "text": "select * from (select a, sum(b) s from t group by a with rollup) x where s > 20;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "3bae5bff5dd856f02c72f59f1617bb8bb19afe367e2cc9b3c64062072d534091": {
+    "text": "select g1, grouping(g1), sum(u) from big group by g1 with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "5463055aa0262a99da44ac0adf4163840257234963afc8fc18de2e20ee18dee5": {
+    "text": "select count(distinct b), a from t group by a with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "5d14c78714be895e349000af5c513702f1f813139d9aa4a2e3482dea541090f5": {
+    "text": "select a+1, sum(b) from t group by a+1 with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "6880a4dafc5fd5c74a8e1ca0ef791cb619783605358fa19a7d5313cb3ad0ac12": {
+    "text": "select a+1, grouping(a+1) from t group by a+1 with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "6e9b40070815ae371c7879e965fa28252bc6f593df4abf139e3ceba7d76282c5": {
+    "text": "select a, c from t group by a, c with rollup order by a, c;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "7469e58dc178063052dfd2e732c96d667902fc5eaf413a878c4d3370c385d226": {
+    "text": "select g1 % 2 as m, sum(v) from big group by m with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "74da90e048d0fe47641e3448bce183a8d2b7345730721ad1823d0e807ac03988": {
+    "text": "select t.a, t2.b, count(*) from t join t2 on t.a = t2.a group by t.a, t2.b with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "7908806cf1fcf238246ca1794ac08236354d82cd0a674decf63a4291057a0514": {
+    "text": "select a, sum(b) from t group by a with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked",
+     "_pairing": "partial"
+    }
+   },
+   "822b53a9711612ba2ca9ca57654cc66661f066878df114a5c3e85d7df50959f7": {
+    "text": "select t2.b, (select count(*) from t where t.a = t2.a) from t2 group by t2.b with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "869490978d57d9548c403d70a7754753929971af4058c1aeefa691ef66cc08bb": {
+    "text": "select a, grouping(a) from t group by a with rollup having grouping(a) = 1;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "8cab9f5b31cc8cc61f7bbab2986fd84f3dd0c646eaa79b6490534355dafe81df": {
+    "text": "select a, sum(b), rank() over (order by sum(b)) from t group by a with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "91303c9c685a54ec8456e661a467d948761b79f7da58076f9c6dae5d8a5a1255": {
+    "text": "select a, sum(b) from t group by a with rollup order by a;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "cb518933e413b49ce81555e9eeaaf1862b5aced8e7947e8b961414a21045a766": {
+    "text": "select a, c, grouping(a), grouping(c), grouping(a,c), sum(b) from t group by a, c with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "cbce954ddd3b316da40a8394903852827b4b3c3f5424a9eb68469bc495a3f166": {
+    "text": "select a, sum(b) over () from t group by a, b with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "d976fb0c31e33125acb22c720b6a3d92233a62665c830e64387b621474b3098e": {
+    "text": "select g2, g1, max(v), min(u) from big where id between 100 and 3000 group by g2, g1 with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "e862d4d26dd5a71042001001a1db5bb472a1a0112ad1c832825ccbc1ae7562f2": {
+    "text": "select (select max(b) from t2 where t2.a = x.a) from t x group by a with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "eaffa87cf5ece72e18b8fa81d8b47f4dee263be14b19a1798ba9b4a273a9b983": {
+    "text": "select a, c, sum(b), count(*) from t group by a, c with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "edbc4a2b82db3add50754120bcf5eaf226f1bf40f0bd8efd390f4b3a14679e74": {
+    "text": "select a, b, count(*) from t group by a, a, b with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "eec334457a3758437630cfeaee4150f610cec2657e737cb514f54e28054f7234": {
+    "text": "select g1, g2, sum(v), count(*), avg(v) from big group by g1, g2 with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "f4b1ef89feacdc9fdde2a0081bcada26de73af9dcb9c6739cc2d3606208ce08e": {
+    "text": "select a, sum(b) from t group by a with rollup having grouping(a) = 0 and a > 1;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "f50b1a6c8af5e7e4363f0208c432f6ebbfc7abf78aa8e37e4024a58e3fd5595d": {
+    "text": "select 1 from t group by a with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "f5dcc69d935a48d880db2ebd4a9c59dcb503e7a41bc15fb4fa6ac65e657c3a46": {
+    "text": "select a, count(*) from t group by a with rollup order by a desc limit 3;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "f61c62466cb665e65c43b76d7e2ad5f203a048b9967413e5abb9cac4f35fd394": {
+    "text": "select a, b, sum(d) from t group by a, b with rollup having grouping(b) = 1 order by a;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "fb1e960cbd72529c4d2e39e805230ce4fe6ec14cff1403c782d8a1e6a890309b": {
+    "text": "select a from t group by a with rollup having sum(b) > 30;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "fdbb78c7eea53ff6c3fb16d94f1fb72c7757d90bc898fc34e99043c70b251cce": {
+    "text": "select distinct a from t group by a, b with rollup;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   }
+  },
   "sample": {
    "04d2f692545a9a07d73d851ffc71119d19a4f638cade3bbc7c4f8a4b13665c9d": {
     "text": "SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY a;",
@@ -1059,6 +1286,16 @@
    "91bb55b99d9ccebd9d3e91e7d886ebeb10da840894ad349e760d63b7d65d8a2f": {
     "text": "select ? , `c` from `sbtest1` where `id` = ?",
     "fields": {
+     "PLAN_CACHE_HITS": "mismatch",
+     "PLAN_IN_CACHE": "mismatch"
+    }
+   }
+  },
+  "rollup": {
+   "7908806cf1fcf238246ca1794ac08236354d82cd0a674decf63a4291057a0514": {
+    "text": "select `a` , sum ( `b` ) from `t` group by `a` with rollup",
+    "fields": {
+     "EXEC_COUNT": "mismatch",
      "PLAN_CACHE_HITS": "mismatch",
      "PLAN_IN_CACHE": "mismatch"
     }
