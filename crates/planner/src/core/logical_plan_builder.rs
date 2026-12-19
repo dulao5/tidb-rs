@@ -8978,7 +8978,8 @@ impl<'ast> PlanBuilder<'ast> {
         };
         use crate::core::memtable_predicate_extractor::{
             ClusterTableExtractor, HotRegionsHistoryTableExtractor, MemTablePredicateExtractor,
-            StatementsSummaryExtractor, TiKVRegionStatusExtractor,
+            StatementsSummaryExtractor, TableStorageStatsExtractor, TiKVRegionStatusExtractor,
+            TikvRegionPeersExtractor,
         };
         use tidb_infoschema::memtables::{
             TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
@@ -8990,10 +8991,11 @@ impl<'ast> PlanBuilder<'ast> {
             TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches,
             TableSchemaPrivileges, TableSchemata, TableSequences, TableStatementsSummary,
             TableStatementsSummaryEvicted, TableStatementsSummaryHistory, TableStatistics,
-            TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions,
-            TableTiDBHotRegionsHistory, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
-            TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes,
-            TableUserPrivileges, TableVariablesInfo, TableViews,
+            TableStorageStats, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
+            TableTiDBHotRegions, TableTiDBHotRegionsHistory, TableTiDBIndexes,
+            TableTiDBServersInfo, TableTiDBTrx, TableTiKVRegionPeers, TableTiKVRegionStatus,
+            TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
+            TableVariablesInfo, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -9037,6 +9039,12 @@ impl<'ast> PlanBuilder<'ast> {
                         true,
                         Some(Box::new(HotRegionsHistoryTableExtractor::default())),
                     ),
+                    TableTiKVRegionPeers => {
+                        (true, Some(Box::new(TikvRegionPeersExtractor::default())))
+                    }
+                    TableStorageStats => {
+                        (true, Some(Box::new(TableStorageStatsExtractor::default())))
+                    }
                     // Ported extractor-less INFORMATION_SCHEMA tables (`p.Extractor == nil` in Go
                     // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4 + RL1–RL2 + CSD1/CSD2a/CSD6).
                     TableEngines

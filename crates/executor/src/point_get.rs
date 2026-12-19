@@ -213,8 +213,16 @@ impl ExecutorBuilder {
             }
         };
         if p.tbl_info.table_cache_status_type == TableCacheStatusEnable {
-            // The cache table snapshot (`cacheTableSnapshot`): D06.4 part 2.
-            self.get_cache_table(&p.tbl_info, snapshot_ts)?;
+            if let Some(cache_table) = self.get_cache_table(sctx, &p.tbl_info, snapshot_ts).await {
+                if let Some(snap) = e.snapshot.take() {
+                    e.snapshot = Some(Arc::new(crate::batch_point_get::CacheTableSnapshot::new(
+                        snap,
+                        Some(cache_table),
+                    )));
+                }
+            } else if self.err.is_some() {
+                return None;
+            }
         }
 
         if e.lock {

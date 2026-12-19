@@ -20,11 +20,13 @@
 //! - **The transaction's mem buffer**: a tidb-rs transaction never writes (the node is
 //!   read-only, N11), so Go's `driver.NewBufferBatchGetter(txn.GetMemBuffer(), nil, snapshot)`
 //!   over an empty buffer reads the snapshot: the batch getter is the snapshot.
-//! - **Cached tables and the store's memory cache** of a `LOCK TABLES ... READ` table
-//!   (`cacheTableSnapshot`, `newCacheBatchGetter`) are D06.4 part 2: the builder stops at
-//!   `getCacheTable` and `Open` at the cache getter.
+//! - **Cached tables** (`cacheTableSnapshot` / `getCacheTable`, D06.4 part 2 C2): a hit wraps
+//!   `e.snapshot` in [`CacheTableSnapshot`], serving `Get` / `BatchGet` from the lock-free
+//!   `ImmutableKvCache` while rejecting `WithReturnCommitTS` with Go's exact error text.
+//!   The store's memory cache of a `LOCK TABLES ... READ` table (`newCacheBatchGetter`) remains
+//!   a D06.4 stub in `Open`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
@@ -33,10 +35,14 @@ use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_base::mysql;
 use tidb_chunk::chunk::Chunk;
+use tidb_infoschema::table::ImmutableKvCache;
 use tidb_infoschema::table::column::fill_virtual_column_value;
 use tidb_kv::error::ErrNotExist;
 use tidb_kv::key::{Handle, Key};
-use tidb_kv::kv::Snapshot;
+use tidb_kv::kv::{
+    BatchGetOption, BatchGetter, GetOption, Getter, KvFuture, OptionValue, Retriever, Snapshot,
+    ValueEntry, new_value_entry,
+};
 use tidb_kv::option as kvopt;
 use tidb_model::{ColumnInfo, IndexInfo, TableCacheStatusEnable, TableInfo, TempTableNone};
 use tidb_parser::model::{CIStr, TableLockRead, TableLockReadOnly};
@@ -230,8 +236,13 @@ impl ExecutorBuilder {
             }
         };
         if plan.tbl_info.table_cache_status_type == TableCacheStatusEnable {
-            // The cache table snapshot (`cacheTableSnapshot`): D06.4 part 2.
-            b.get_cache_table(&plan.tbl_info, snapshot_ts)?;
+            if let Some(cache_table) = b.get_cache_table(sctx, &plan.tbl_info, snapshot_ts).await {
+                if let Some(snap) = e.snapshot.take() {
+                    e.snapshot = Some(Arc::new(CacheTableSnapshot::new(snap, Some(cache_table))));
+                }
+            } else if b.err.is_some() {
+                return None;
+            }
         }
 
         if plan.tbl_info.temp_table_type != TempTableNone {
@@ -268,6 +279,113 @@ impl ExecutorBuilder {
         // `e.Ctx().Txn(false)` of Open (N2).
         e.txn_valid = sctx.txn_start_ts().map(|ts| ts.is_some());
         Some(Box::new(e))
+    }
+}
+
+/// Wraps an underlying [`Snapshot`] with a cached table's [`ImmutableKvCache`]
+/// (`pkg/executor/batch_point_get.go:125` `cacheTableSnapshot`, D12.1 / D06.4 part 2 C2).
+///
+/// Serves `Get` and `BatchGet` directly from `cache` with zero TiKV RPCs, rejecting
+/// `WithReturnCommitTS` with Go's exact error strings; `SetOption` and range iterators delegate
+/// to the embedded snapshot (matching Go's embedded `kv.Snapshot`).
+pub struct CacheTableSnapshot {
+    snapshot: Arc<dyn Snapshot>,
+    cache: Option<Arc<ImmutableKvCache>>,
+}
+
+impl CacheTableSnapshot {
+    /// Creates a [`CacheTableSnapshot`] wrapping `snapshot` and `cache`.
+    // glue: constructor for CacheTableSnapshot
+    pub fn new(snapshot: Arc<dyn Snapshot>, cache: Option<Arc<ImmutableKvCache>>) -> Self {
+        Self { snapshot, cache }
+    }
+}
+
+impl BatchGetter for CacheTableSnapshot {
+    // go: cacheTableSnapshot.BatchGet L1
+    fn batch_get<'a>(
+        &'a self,
+        _ctx: &'a tidb_kv::Context,
+        keys: &'a [Key],
+        options: &'a [BatchGetOption],
+    ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+        if options.contains(&BatchGetOption::ReturnCommitTS) {
+            return Box::pin(async {
+                Err(tidb_base::errors::new(
+                    "WithReturnCommitTS option is not supported for cacheTableSnapshot.BatchGet",
+                ))
+            });
+        }
+        let mut values = HashMap::new();
+        if let Some(cache) = self.cache.as_deref() {
+            for key in keys {
+                if let Some(val) = cache.get(&key.0)
+                    && !val.is_empty()
+                {
+                    values.insert(key.0.clone(), new_value_entry(val.to_vec(), 0));
+                }
+            }
+        }
+        Box::pin(async move { Ok(values) })
+    }
+}
+
+impl Getter for CacheTableSnapshot {
+    // go: cacheTableSnapshot.Get L1
+    fn get<'a>(
+        &'a self,
+        _ctx: &'a tidb_kv::Context,
+        key: &'a Key,
+        options: &'a [GetOption],
+    ) -> KvFuture<'a, ValueEntry> {
+        if options.contains(&GetOption::ReturnCommitTS) {
+            return Box::pin(async {
+                Err(tidb_base::errors::new(
+                    "WithReturnCommitTS option is not supported for cacheTableSnapshot.Get",
+                ))
+            });
+        }
+        let res = match self.cache.as_deref().and_then(|c| c.get(&key.0)) {
+            Some(val) => Ok(new_value_entry(val.to_vec(), 0)),
+            None => Err(ErrNotExist.clone()),
+        };
+        Box::pin(async move { res })
+    }
+}
+
+/// `MockNewCacheTableSnapShot` only serves for test (`batch_point_get.go:176`).
+// go: MockNewCacheTableSnapShot L1
+pub fn mock_new_cache_table_snapshot(
+    snapshot: Arc<dyn Snapshot>,
+    cache: Option<Arc<ImmutableKvCache>>,
+) -> CacheTableSnapshot {
+    CacheTableSnapshot::new(snapshot, cache)
+}
+
+impl Retriever for CacheTableSnapshot {
+    // glue: embedded kv.Snapshot.Iter
+    fn iter<'a: 'f, 'f>(
+        &'a self,
+        k: &'f Key,
+        upper_bound: &'f Key,
+    ) -> KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+        self.snapshot.iter(k, upper_bound)
+    }
+
+    // glue: embedded kv.Snapshot.IterReverse
+    fn iter_reverse<'a: 'f, 'f>(
+        &'a self,
+        k: &'f Key,
+        lower_bound: &'f Key,
+    ) -> KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+        self.snapshot.iter_reverse(k, lower_bound)
+    }
+}
+
+impl Snapshot for CacheTableSnapshot {
+    // glue: embedded kv.Snapshot.SetOption
+    fn set_option(&self, opt: isize, val: OptionValue) {
+        self.snapshot.set_option(opt, val);
     }
 }
 

@@ -34,17 +34,18 @@ use tidb_infoschema::memtables::{
     TableConstraints, TableDDLJobs, TableDeadlocks, TableEngines, TableKeyColumn, TableKeywords,
     TableMemoryUsage, TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions,
     TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches,
-    TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics, TableTablePrivileges,
-    TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions, TableTiDBHotRegionsHistory,
-    TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx, TableTiKVRegionStatus,
-    TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
-    TableVariablesInfo, TableViews,
+    TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics, TableStorageStats,
+    TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions,
+    TableTiDBHotRegionsHistory, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
+    TableTiKVRegionPeers, TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary,
+    TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
 };
 use tidb_memory::tracker::new_tracker;
 use tidb_model::{ColumnInfo, TableInfo};
 use tidb_planner::PhysicalPlan;
 use tidb_planner::core::memtable_predicate_extractor::{
-    ClusterTableExtractor, HotRegionsHistoryTableExtractor,
+    ClusterTableExtractor, HotRegionsHistoryTableExtractor, TableStorageStatsExtractor,
+    TikvRegionPeersExtractor,
 };
 use tidb_planner::core::physical_plans::PhysicalMemTable;
 use tidb_sessionctx::stmtctx::StatementContext;
@@ -67,8 +68,8 @@ use crate::exec::ExecCtx;
 use crate::glue::{InfoSchemaRef, SessionContext};
 use crate::infoschema_reader::{
     DDLJobsReaderExec, DeadlocksTableRetriever, HugeMemTableRetriever, MemTableRetriever,
-    TiDBTrxTableRetriever, adjust_columns, build_runaway_watches_rows, build_servers_info_rows,
-    build_user_attributes_rows, build_variables_info_rows,
+    TableStorageStatsRetriever, TiDBTrxTableRetriever, adjust_columns, build_runaway_watches_rows,
+    build_servers_info_rows, build_user_attributes_rows, build_variables_info_rows,
 };
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor_v2,
@@ -112,6 +113,10 @@ pub(crate) enum Retriever {
     Deadlocks(Box<DeadlocksTableRetriever>),
     /// `clusterConfigRetriever` (`D12.13` `CSD6`: `INFORMATION_SCHEMA.CLUSTER_CONFIG`).
     ClusterConfig(Box<ClusterConfigRetriever>),
+    /// `tikvRegionPeersRetriever` (`D12.13` `CSD2b`: `INFORMATION_SCHEMA.TIKV_REGION_PEERS`).
+    TikvRegionPeers(Box<TikvRegionPeersRetriever>),
+    /// `tableStorageStatsRetriever` (`D12.13` `CSD2b`: `INFORMATION_SCHEMA.TABLE_STORAGE_STATS`).
+    TableStorageStats(Box<TableStorageStatsRetriever>),
     /// `hotRegionsHistoryRetriver` (`D12.13` `CSD4`: `INFORMATION_SCHEMA.TIDB_HOT_REGIONS_HISTORY`).
     HotRegionsHistory(Box<HotRegionsHistoryRetriever>),
     /// Test-only retriever double for verifying `MemTableReaderExec.Close` stats registration.
@@ -134,6 +139,8 @@ impl Retriever {
             | Retriever::TiDBTrx(_)
             | Retriever::Deadlocks(_)
             | Retriever::ClusterConfig(_)
+            | Retriever::TikvRegionPeers(_)
+            | Retriever::TableStorageStats(_)
             | Retriever::HotRegionsHistory(_) => DummyCloser.close(),
             #[cfg(test)]
             Retriever::CustomStats {
@@ -158,6 +165,8 @@ impl Retriever {
             | Retriever::TiDBTrx(_)
             | Retriever::Deadlocks(_)
             | Retriever::ClusterConfig(_)
+            | Retriever::TikvRegionPeers(_)
+            | Retriever::TableStorageStats(_)
             | Retriever::HotRegionsHistory(_) => DummyCloser.get_runtime_stats(),
             #[cfg(test)]
             Retriever::CustomStats { stats, .. } => stats.as_ref().map(|s| s.clone_stats()),
@@ -565,6 +574,72 @@ pub async fn build_mem_table(
         }));
     }
 
+    if v.table.name.o.as_str() == TableTiKVRegionPeers {
+        if sctx.txn_valid_and_internal().0 {
+            sctx.activate_txn().await?;
+        }
+        let extractor = v
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<TikvRegionPeersExtractor>())
+            .cloned()
+            .unwrap_or_default();
+        let store = sctx.get_store();
+        let vars = sctx.get_session_vars();
+        let retriever =
+            Retriever::TikvRegionPeers(Box::new(TikvRegionPeersRetriever::new(extractor, store)));
+        return Ok(Box::new(MemTableReaderExec {
+            base: new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            table: Arc::clone(&v.table),
+            retriever,
+        }));
+    }
+
+    if v.table.name.o.as_str() == TableStorageStats {
+        if sctx.txn_valid_and_internal().0 {
+            sctx.activate_txn().await?;
+        }
+        let is = sctx
+            .get_txn_info_schema()
+            .or_else(|| sctx.get_info_schema())
+            .ok_or_else(|| tidb_base::errors::new("InfoSchema is not available"))?;
+        let plan_ctx = sctx.get_plan_ctx();
+        let store = sctx.get_store();
+        let extractor = v
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<TableStorageStatsExtractor>())
+            .cloned()
+            .unwrap_or_default();
+        let vars = sctx.get_session_vars();
+        let retriever = Retriever::TableStorageStats(Box::new(TableStorageStatsRetriever::new(
+            Arc::clone(&v.table),
+            v.columns.clone(),
+            extractor,
+            is,
+            plan_ctx.privilege_manager,
+            vars.active_roles.clone(),
+            store,
+        )));
+        return Ok(Box::new(MemTableReaderExec {
+            base: new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            table: Arc::clone(&v.table),
+            retriever,
+        }));
+    }
+
     if v.table.name.o.as_str() == TableTiDBHotRegionsHistory {
         if sctx.txn_valid_and_internal().0 {
             sctx.activate_txn().await?;
@@ -648,6 +723,8 @@ impl Executor for MemTableReaderExec {
             Retriever::HugeMemTable(r) => r.retrieve(ctx)?,
             Retriever::TiDBTrx(r) => r.retrieve()?,
             Retriever::Deadlocks(r) => r.retrieve().await?,
+            Retriever::TikvRegionPeers(r) => r.retrieve().await?,
+            Retriever::TableStorageStats(r) => r.retrieve().await?,
             Retriever::HotRegionsHistory(r) => r.retrieve(ctx).await?,
             Retriever::ClusterConfig(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
             #[cfg(test)]
@@ -878,7 +955,149 @@ fn parse_failpoint_server_info(s: &str) -> Vec<ClusterServerInfo> {
     servers_info
 }
 
-/// `hotRegionsHistoryBatchSize` (`pkg/executor/memtable_reader.go:59`).
+const normalPeer: &str = "NORMAL";
+const pendingPeer: &str = "PENDING";
+const downPeer: &str = "DOWN";
+
+/// `tikvRegionPeersRetriever` reads `INFORMATION_SCHEMA.TIKV_REGION_PEERS`
+/// (`pkg/executor/memtable_reader.go:891-1025`).
+pub(crate) struct TikvRegionPeersRetriever {
+    extractor: TikvRegionPeersExtractor,
+    store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    retrieved: bool,
+}
+
+impl TikvRegionPeersRetriever {
+    // glue: constructor capturing session storage in build_mem_table (N2)
+    pub(crate) fn new(
+        extractor: TikvRegionPeersExtractor,
+        store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    ) -> Self {
+        Self {
+            extractor,
+            store,
+            retrieved: false,
+        }
+    }
+
+    /// `tikvRegionPeersRetriever.retrieve` (`pkg/executor/memtable_reader.go:897-966`).
+    // go: tikvRegionPeersRetriever.retrieve L2 (session storage captured in build_mem_table, N2)
+    pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
+        if self.extractor.skip_request || self.retrieved {
+            return Ok(Vec::new());
+        }
+        self.retrieved = true;
+        let Some(store) = self
+            .store
+            .as_ref()
+            .filter(|s| s.diag_storage().is_some())
+            .cloned()
+        else {
+            return Err(tidb_base::errors::new(
+                "Information about hot region can be gotten only when the storage is TiKV",
+            ));
+        };
+        let tikv_helper = Helper::from_storage(store);
+        let pd_cli = tikv_helper.try_get_pd_http_client()?;
+
+        let mut regions_info: Vec<PdRegionInfo> = Vec::new();
+        let mut regions_info_by_store_id: Vec<PdRegionInfo> = Vec::new();
+        let mut region_map: HashMap<i64, PdRegionInfo> = HashMap::new();
+        let mut store_map: HashSet<i64> = HashSet::new();
+
+        if self.extractor.store_ids.is_empty() && self.extractor.region_ids.is_empty() {
+            let all_regions = pd_cli.get_regions().await?;
+            return self.pack_tikv_region_peers_rows(&all_regions.regions, &store_map);
+        }
+
+        for &store_id in &self.extractor.store_ids {
+            // if a region_id located in 1, 4, 7 store we will get all of them when request any store_id,
+            // storeMap is used to filter peers on unexpected stores.
+            store_map.insert(store_id as i64);
+            let store_regions_info = pd_cli.get_regions_by_store_id(store_id).await?;
+            for region_info in store_regions_info.regions {
+                // regionMap is used to remove dup regions and record the region in regionsInfoByStoreID.
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    region_map.entry(region_info.id)
+                {
+                    e.insert(region_info.clone());
+                    regions_info_by_store_id.push(region_info);
+                }
+            }
+        }
+
+        if self.extractor.region_ids.is_empty() {
+            return self.pack_tikv_region_peers_rows(&regions_info_by_store_id, &store_map);
+        }
+
+        for &region_id in &self.extractor.region_ids {
+            if let Some(region_info_by_store_id) = region_map.get(&(region_id as i64)) {
+                regions_info.push(region_info_by_store_id.clone());
+            } else if self.extractor.store_ids.is_empty() {
+                // if there is storeIDs, target region_id is fetched by storeIDs,
+                // otherwise we need to fetch it from PD.
+                let region_info = pd_cli.get_region_by_id(region_id).await?;
+                regions_info.push(region_info);
+            }
+        }
+
+        self.pack_tikv_region_peers_rows(&regions_info, &store_map)
+    }
+
+    /// `tikvRegionPeersRetriever.isUnexpectedStoreID` (`pkg/executor/memtable_reader.go:968-976`).
+    // go: tikvRegionPeersRetriever.isUnexpectedStoreID L1
+    fn is_unexpected_store_id(&self, store_id: i64, store_map: &HashSet<i64>) -> bool {
+        if self.extractor.store_ids.is_empty() {
+            return false;
+        }
+        !store_map.contains(&store_id)
+    }
+
+    /// `tikvRegionPeersRetriever.packTiKVRegionPeersRows` (`pkg/executor/memtable_reader.go:978-1025`).
+    // go: tikvRegionPeersRetriever.packTiKVRegionPeersRows L1
+    fn pack_tikv_region_peers_rows(
+        &self,
+        regions_info: &[PdRegionInfo],
+        store_map: &HashSet<i64>,
+    ) -> Result<Vec<Vec<Datum>>, Error> {
+        let mut rows = Vec::new();
+        for region in regions_info {
+            let mut records = Vec::with_capacity(region.peers.len());
+            let mut pending_peer_id_set = HashSet::with_capacity(region.pending_peers.len());
+            for peer in &region.pending_peers {
+                pending_peer_id_set.insert(peer.id);
+            }
+            let mut down_peer_map = HashMap::with_capacity(region.down_peers.len());
+            for peer_stat in &region.down_peers {
+                down_peer_map.insert(peer_stat.peer.id, peer_stat.down_seconds);
+            }
+            for peer in &region.peers {
+                // isUnexpectedStoreID returns true if we should filter this peer.
+                if self.is_unexpected_store_id(peer.store_id, store_map) {
+                    continue;
+                }
+                let mut row = vec![Datum::default(); 7];
+                row[0] = new_int_datum(region.id);
+                row[1] = new_int_datum(peer.id);
+                row[2] = new_int_datum(peer.store_id);
+                row[3] = new_int_datum(i64::from(peer.is_learner));
+                row[4] = new_int_datum(i64::from(peer.id == region.leader.id));
+                if let Some(&down_sec) = down_peer_map.get(&peer.id) {
+                    row[5] = new_string_datum(downPeer);
+                    row[6] = new_int_datum(down_sec);
+                } else if pending_peer_id_set.contains(&peer.id) {
+                    row[5] = new_string_datum(pendingPeer);
+                } else {
+                    row[5] = new_string_datum(normalPeer);
+                }
+                records.push(row);
+            }
+            rows.extend(records);
+        }
+        Ok(rows)
+    }
+}
+
 const HOT_REGIONS_HISTORY_BATCH_SIZE: usize = 256;
 
 /// `hotRegionsResult` (`pkg/executor/memtable_reader.go:612-616`).
@@ -1591,6 +1810,258 @@ mod tests {
         assert_eq!(parsed[0].address, "127.0.0.1:4000");
         assert_eq!(parsed[0].status_addr, "127.0.0.1:10080");
         assert_eq!(parsed[1].server_type, "pd");
+    }
+
+    #[tokio::test]
+    async fn csd2b_tikv_region_peers_retriever_covers_filters_and_statuses() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem, DiagStorage,
+            DiagStoreMeta,
+        };
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+
+        struct PeersMockStore {
+            responses: HashMap<String, DiagHttpResponse>,
+            seen_paths: Mutex<Vec<String>>,
+        }
+
+        impl DiagStorage for PeersMockStore {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(vec!["http://127.0.0.1:2379".to_owned()]) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                path: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                self.seen_paths.lock().unwrap().push(path.to_owned());
+                let resp = self
+                    .responses
+                    .get(path)
+                    .cloned()
+                    .unwrap_or(DiagHttpResponse {
+                        status: 404,
+                        body: b"not found".to_vec(),
+                    });
+                Box::pin(async move { Ok(resp) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+        }
+
+        impl Storage for PeersMockStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "peers-mock".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "peers-mock".to_owned()
+            }
+            fn describe(&self) -> String {
+                "peers-mock".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                Some(self)
+            }
+        }
+
+        // 1. skip_request -> empty immediately without storage.
+        let mut skip_r = TikvRegionPeersRetriever::new(
+            TikvRegionPeersExtractor {
+                skip_request: true,
+                ..TikvRegionPeersExtractor::default()
+            },
+            None,
+        );
+        assert!(skip_r.retrieve().await.unwrap().is_empty());
+
+        // 2. Non-TiKV storage -> exact Go error string.
+        let mut no_tikv = TikvRegionPeersRetriever::new(TikvRegionPeersExtractor::default(), None);
+        assert_eq!(
+            no_tikv.retrieve().await.unwrap_err().to_string(),
+            "Information about hot region can be gotten only when the storage is TiKV"
+        );
+
+        let reg10 = r#"{"id":10,"peers":[{"id":101,"store_id":1,"is_learner":false},{"id":102,"store_id":2,"is_learner":false},{"id":103,"store_id":3,"is_learner":true}],"leader":{"id":101,"store_id":1},"down_peers":[{"peer":{"id":102,"store_id":2},"down_seconds":45}],"pending_peers":[{"id":103,"store_id":3,"is_learner":true}]}"#;
+        let reg20 = r#"{"id":20,"peers":[{"id":201,"store_id":1,"is_learner":false}],"leader":{"id":201,"store_id":1}}"#;
+        let mut responses = HashMap::new();
+        responses.insert(
+            "/pd/api/v1/regions".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: format!(r#"{{"count":2,"regions":[{reg10},{reg20}]}}"#).into_bytes(),
+            },
+        );
+        responses.insert(
+            "/pd/api/v1/regions/store/1".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: format!(r#"{{"count":2,"regions":[{reg10},{reg20}]}}"#).into_bytes(),
+            },
+        );
+        responses.insert(
+            "/pd/api/v1/regions/store/2".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: format!(r#"{{"count":1,"regions":[{reg10}]}}"#).into_bytes(),
+            },
+        );
+        responses.insert(
+            "/pd/api/v1/region/id/10".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: reg10.as_bytes().to_vec(),
+            },
+        );
+        let mock = Arc::new(PeersMockStore {
+            responses,
+            seen_paths: Mutex::new(Vec::new()),
+        });
+        let store: Arc<dyn Storage> = Arc::clone(&mock) as Arc<dyn Storage>;
+
+        // 3. Full scan: NORMAL, DOWN (with down_seconds=45), PENDING (NULL down_seconds).
+        let mut full_r = TikvRegionPeersRetriever::new(
+            TikvRegionPeersExtractor::default(),
+            Some(Arc::clone(&store)),
+        );
+        let rows = full_r.retrieve().await.unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0][0].get_int64(), 10);
+        assert_eq!(rows[0][1].get_int64(), 101);
+        assert_eq!(rows[0][3].get_int64(), 0);
+        assert_eq!(rows[0][4].get_int64(), 1);
+        assert_eq!(rows[0][5].get_string(), b"NORMAL");
+        assert!(rows[0][6].is_null());
+        assert_eq!(rows[1][1].get_int64(), 102);
+        assert_eq!(rows[1][4].get_int64(), 0);
+        assert_eq!(rows[1][5].get_string(), b"DOWN");
+        assert_eq!(rows[1][6].get_int64(), 45);
+        assert_eq!(rows[2][1].get_int64(), 103);
+        assert_eq!(rows[2][3].get_int64(), 1);
+        assert_eq!(rows[2][5].get_string(), b"PENDING");
+        assert!(rows[2][6].is_null());
+        // Second call returns empty.
+        assert!(full_r.retrieve().await.unwrap().is_empty());
+
+        // 4. Filter by store_ids=[1, 2]: deduplicates region 10 and filters out store 3 peer.
+        let mut by_store = TikvRegionPeersRetriever::new(
+            TikvRegionPeersExtractor {
+                store_ids: vec![1, 2],
+                ..TikvRegionPeersExtractor::default()
+            },
+            Some(Arc::clone(&store)),
+        );
+        let store_rows = by_store.retrieve().await.unwrap();
+        assert_eq!(store_rows.len(), 3);
+        assert!(store_rows.iter().all(|r| r[2].get_int64() != 3));
+
+        // 5. Filter by region_ids=[10] only -> GetRegionByID(10).
+        let mut by_reg = TikvRegionPeersRetriever::new(
+            TikvRegionPeersExtractor {
+                region_ids: vec![10],
+                ..TikvRegionPeersExtractor::default()
+            },
+            Some(Arc::clone(&store)),
+        );
+        let reg_rows = by_reg.retrieve().await.unwrap();
+        assert_eq!(reg_rows.len(), 3);
+
+        // 6. Filter by both store_ids=[2] and region_ids=[10, 20]: region 20 absent from store 2, no GetRegionByID call.
+        mock.seen_paths.lock().unwrap().clear();
+        let mut by_both = TikvRegionPeersRetriever::new(
+            TikvRegionPeersExtractor {
+                store_ids: vec![2],
+                region_ids: vec![10, 20],
+                ..TikvRegionPeersExtractor::default()
+            },
+            Some(store),
+        );
+        let both_rows = by_both.retrieve().await.unwrap();
+        assert_eq!(both_rows.len(), 1);
+        assert_eq!(both_rows[0][1].get_int64(), 102);
+        assert_eq!(
+            *mock.seen_paths.lock().unwrap(),
+            vec!["/pd/api/v1/regions/store/2".to_owned()]
+        );
     }
 
     #[tokio::test]
