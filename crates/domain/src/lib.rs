@@ -10,6 +10,7 @@
 // N13 rule 5 (M-SHARE): a clone of an `Arc` is written `Arc::clone(&x)`.
 #![warn(clippy::clone_on_ref_ptr)]
 
+pub mod analyze_jobs;
 pub mod bind_info;
 pub mod domain;
 pub mod domain_sysvars;
@@ -25,6 +26,10 @@ pub mod syncer;
 pub mod upgrade_guard;
 pub mod user_attributes;
 
+pub use analyze_jobs::{
+    AnalyzeJobRow, MAX_ANALYZE_JOBS, decode_analyze_job_row, load_analyze_jobs,
+    sort_and_limit_analyze_jobs,
+};
 pub use bind_info::{
     BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK, BindInfoCache, BindInfoRow, BindInfoSnapshot,
     DEFAULT_BIND_INFO_LEASE, load_bind_info_snapshot, load_bind_info_snapshot_with_loc,
