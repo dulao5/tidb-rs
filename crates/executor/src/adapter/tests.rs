@@ -450,8 +450,13 @@ async fn drain(rs: &mut RecordSet, stmt: &mut ExecStmt, s: &mut MockSession) -> 
     }
 }
 
-fn point_stmt(plan: Plan) -> ExecStmt {
-    let mut stmt = ExecStmt::new("select c from t where id = 1".to_owned(), Some(plan), None);
+async fn point_stmt(plan: Plan) -> crate::testutil::TestExecStmt {
+    let mut stmt = crate::testutil::TestExecStmt::new(
+        "select c from t where id = 1".to_owned(),
+        Some(plan),
+        None,
+    )
+    .await;
     stmt.ps_stmt = Some(Arc::new(parking_lot::Mutex::new(PlanCacheStmt::default())));
     stmt
 }
@@ -464,7 +469,7 @@ async fn point_get_with_max_ts_caches_the_executor() {
     let counters = Arc::new(Counters::default());
     let plan = mock_plan(2, 1, true, &counters);
     let mut s = MockSession::new(u64::MAX);
-    let mut stmt = point_stmt(plan);
+    let mut stmt = point_stmt(plan).await;
 
     let mut rs = stmt.point_get(&mut s).await.unwrap();
     assert_eq!(s.vars.stmt_ctx().priority, HighPriority);
@@ -498,7 +503,7 @@ async fn point_get_with_a_tso_does_not_cache() {
     let counters = Arc::new(Counters::default());
     let plan = mock_plan(1, 1, true, &counters);
     let mut s = MockSession::new(449_000_000_000_000_000);
-    let mut stmt = point_stmt(Arc::clone(&plan));
+    let mut stmt = point_stmt(Arc::clone(&plan)).await;
     crate::glue::set_cached_point_get_executor(
         &mut stmt.ps_stmt.as_ref().unwrap().lock(),
         Some(
@@ -533,7 +538,7 @@ async fn point_get_does_not_cache_other_executors() {
     let counters = Arc::new(Counters::default());
     let plan = mock_plan(0, 1, false, &counters);
     let mut s = MockSession::new(u64::MAX);
-    let mut stmt = point_stmt(plan);
+    let mut stmt = point_stmt(plan).await;
     let mut rs = stmt.point_get(&mut s).await.unwrap();
     assert!(drain(&mut rs, &mut stmt, &mut s).await.is_empty());
     rs.close(&mut stmt, &mut s).await.unwrap();
@@ -552,48 +557,58 @@ async fn point_get_does_not_cache_other_executors() {
 async fn exec_returns_a_record_set_or_runs_without_delay() {
     let counters = Arc::new(Counters::default());
     let mut s = MockSession::new(42);
-    let mut stmt = ExecStmt::new(
-        "select".to_owned(),
-        Some(mock_plan(3, 1, false, &counters)),
-        None,
-    );
-    let mut rs = stmt.exec(&mut s).await.unwrap().expect("a record set");
-    assert_eq!(rs.txn_start_ts(), 42);
-    assert_eq!(drain(&mut rs, &mut stmt, &mut s).await, vec![0, 1, 2]);
-    assert_eq!(s.vars.stmt_ctx().found_rows(), 3);
-    rs.close(&mut stmt, &mut s).await.unwrap();
-    assert!(
-        stmt.phase_build_durations[0] > std::time::Duration::ZERO
-            || counters.built.load(Ordering::SeqCst) == 1
-    );
+    {
+        let mut stmt = crate::testutil::TestExecStmt::new(
+            "select".to_owned(),
+            Some(mock_plan(3, 1, false, &counters)),
+            None,
+        )
+        .await;
+        let mut rs = stmt.exec(&mut s).await.unwrap().expect("a record set");
+        assert_eq!(rs.txn_start_ts(), 42);
+        assert_eq!(drain(&mut rs, &mut stmt, &mut s).await, vec![0, 1, 2]);
+        assert_eq!(s.vars.stmt_ctx().found_rows(), 3);
+        rs.close(&mut stmt, &mut s).await.unwrap();
+        assert!(
+            stmt.phase_build_durations[0] > std::time::Duration::ZERO
+                || counters.built.load(Ordering::SeqCst) == 1
+        );
+    }
 
     // An executor without columns runs in Exec and returns no record set.
-    let mut stmt = ExecStmt::new(
-        "do".to_owned(),
-        Some(mock_plan(3, 0, false, &counters)),
-        None,
-    );
-    assert!(stmt.exec(&mut s).await.unwrap().is_none());
+    {
+        let mut stmt = crate::testutil::TestExecStmt::new(
+            "do".to_owned(),
+            Some(mock_plan(3, 0, false, &counters)),
+            None,
+        )
+        .await;
+        assert!(stmt.exec(&mut s).await.unwrap().is_none());
+    }
 
     // A plan without an executor yet fails with its block.
-    let mut stmt = ExecStmt::new(
-        "select".to_owned(),
-        Some(test_plan(PhysicalKind::NominalSort)),
-        None,
-    );
-    let err = stmt.exec(&mut s).await.err().unwrap();
-    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D12.0"));
+    {
+        let mut stmt = crate::testutil::TestExecStmt::new(
+            "select".to_owned(),
+            Some(test_plan(PhysicalKind::NominalSort)),
+            None,
+        )
+        .await;
+        let err = stmt.exec(&mut s).await.err().unwrap();
+        assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D12.0"));
+    }
 }
 
 #[tokio::test]
 async fn killed_statement_stops_next() {
     let counters = Arc::new(Counters::default());
     let mut s = MockSession::new(1);
-    let mut stmt = ExecStmt::new(
+    let mut stmt = crate::testutil::TestExecStmt::new(
         "select".to_owned(),
         Some(mock_plan(3, 1, false, &counters)),
         None,
-    );
+    )
+    .await;
     let mut rs = stmt.exec(&mut s).await.unwrap().unwrap();
     s.killer
         .send_kill_signal(tidb_memory::sqlkiller::QueryInterrupted);
@@ -661,19 +676,22 @@ fn result_fields() {
 
 #[test]
 fn format_sql_truncates_and_replaces() {
-    use tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen;
-    assert_eq!(format_sql("select\t1\r\n"), "select 1  ");
-    let old = QueryLogMaxLen.swap(6, Ordering::SeqCst);
+    {
+        let _obs = crate::testutil::ObserveGlobalsFixture::acquire_blocking();
+        assert_eq!(format_sql("select\t1\r\n"), "select 1  ");
+    }
+    let max_len = crate::testutil::QueryLogMaxLenGuard::acquire_blocking(6);
     assert_eq!(format_sql("select 1\n"), "select(len:9)");
-    QueryLogMaxLen.store(0, Ordering::SeqCst);
+    max_len.set(0);
     assert_eq!(format_sql("select 1\n"), "select 1 ");
-    QueryLogMaxLen.store(old, Ordering::SeqCst);
+    drop(max_len);
+    let _obs = crate::testutil::ObserveGlobalsFixture::acquire_blocking();
     assert_eq!(format_sql_lazy("a\tb".to_owned())(), "a b");
 }
 
 #[test]
 fn phase_durations() {
-    let mut stmt = ExecStmt::new(String::new(), None, None);
+    let mut stmt = crate::testutil::TestExecStmt::new_blocking(String::new(), None, None);
     stmt.phase_open_durations[0] = std::time::Duration::from_millis(3);
     stmt.reset_phase_durations();
     assert_eq!(
@@ -749,6 +767,7 @@ impl crate::glue::PlanReplayerHandle for MockPlanReplayerHandle {
 /// is never captured.
 #[tokio::test]
 async fn plan_replayer_capture_stops_only_with_a_matching_task() {
+    let _obs = crate::testutil::ObserveGlobalsFixture::acquire().await;
     let counters = Arc::new(Counters::default());
     let select = |counters: &Arc<Counters>| {
         ExecStmt::new(
@@ -829,7 +848,12 @@ async fn plan_replayer_capture_stops_only_with_a_matching_task() {
         tasks: vec![task(&sql_digest, "*")],
     }));
     s.read_ts = u64::MAX;
-    let mut stmt = point_stmt(mock_plan(1, 1, true, &counters));
+    let mut stmt = ExecStmt::new(
+        "select c from t where id = 1".to_owned(),
+        Some(mock_plan(1, 1, true, &counters)),
+        None,
+    );
+    stmt.ps_stmt = Some(Arc::new(parking_lot::Mutex::new(PlanCacheStmt::default())));
     let err = stmt.point_get(&mut s).await.err().unwrap();
     assert_eq!(tidb_base::blocked::blocked_by(&err), Some("X"), "{err}");
     assert_eq!(s.vars.stmt_ctx().priority, NoPriority);
@@ -879,26 +903,30 @@ async fn plan_digest_is_computed_before_execution() {
     let counters = Arc::new(Counters::default());
 
     // Exec: the physical plan, depth 0.
-    let mut s = MockSession::new(42);
-    let plan = mock_plan(1, 1, false, &counters);
-    s.vars
-        .stmt_ctx_mut()
-        .set_plan(Some(Arc::new(Arc::clone(&plan))));
-    let mut stmt = ExecStmt::new("select".to_owned(), Some(plan), None);
-    let mut rs = stmt.exec(&mut s).await.unwrap().expect("a record set");
     let (normalized, digest) = {
-        let (n, d) = s.vars.stmt_ctx().get_plan_digest();
-        (n.to_owned(), d.cloned().expect("a plan digest"))
+        let mut s = MockSession::new(42);
+        let plan = mock_plan(1, 1, false, &counters);
+        s.vars
+            .stmt_ctx_mut()
+            .set_plan(Some(Arc::new(Arc::clone(&plan))));
+        let mut stmt =
+            crate::testutil::TestExecStmt::new("select".to_owned(), Some(plan), None).await;
+        let mut rs = stmt.exec(&mut s).await.unwrap().expect("a record set");
+        let (normalized, digest) = {
+            let (n, d) = s.vars.stmt_ctx().get_plan_digest();
+            (n.to_owned(), d.cloned().expect("a plan digest"))
+        };
+        assert!(normalized.starts_with("0\t"), "{normalized:?}");
+        assert_eq!(digest, tidb_parser::digest_normalized(&normalized));
+        assert!(s.vars.stmt_ctx().get_flat_plan().is_some());
+        // A second call returns the kept digest.
+        assert_eq!(
+            get_plan_digest(&mut s),
+            (normalized.clone(), digest.clone())
+        );
+        rs.close(&mut stmt, &mut s).await.unwrap();
+        (normalized, digest)
     };
-    assert!(normalized.starts_with("0\t"), "{normalized:?}");
-    assert_eq!(digest, tidb_parser::digest_normalized(&normalized));
-    assert!(s.vars.stmt_ctx().get_flat_plan().is_some());
-    // A second call returns the kept digest.
-    assert_eq!(
-        get_plan_digest(&mut s),
-        (normalized.clone(), digest.clone())
-    );
-    rs.close(&mut stmt, &mut s).await.unwrap();
 
     // PointGet with the Execute plan in the statement context: the same operator at depth 1.
     let mut s = MockSession::new(u64::MAX);
@@ -912,7 +940,7 @@ async fn plan_digest_is_computed_before_execution() {
         stmt_text: String::new(),
     };
     s.vars.stmt_ctx_mut().set_plan(Some(Arc::new(execute)));
-    let mut stmt = point_stmt(plan);
+    let mut stmt = point_stmt(plan).await;
     let mut rs = stmt.point_get(&mut s).await.unwrap();
     let (exec_normalized, exec_digest) = {
         let (n, d) = s.vars.stmt_ctx().get_plan_digest();
@@ -930,7 +958,7 @@ async fn plan_digest_is_computed_before_execution() {
 #[test]
 fn text_to_log_with_redact_on_is_the_normalized_sql() {
     let counters = Arc::new(Counters::default());
-    let stmt = ExecStmt::new(
+    let stmt = crate::testutil::TestExecStmt::new_blocking(
         "select".to_owned(),
         Some(mock_plan(1, 1, false, &counters)),
         None,

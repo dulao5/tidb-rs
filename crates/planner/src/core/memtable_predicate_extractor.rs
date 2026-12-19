@@ -1508,6 +1508,157 @@ impl MemTablePredicateExtractor for HotRegionsHistoryTableExtractor {
     }
 }
 
+/// Formats a Unix millisecond timestamp using Go `util.MetricTableTimeFormat`
+/// (`"2006-01-02 15:04:05.999"`, omitting trailing fractional zeros and decimal point).
+// glue: Go util.MetricTableTimeFormat formatter for ClusterLogTableExtractor.ExplainInfo
+fn format_metric_table_time_ms(ms: i64, tz: &Arc<Location>) -> String {
+    let sec = ms.div_euclid(1000);
+    let sub_ms = ms.rem_euclid(1000);
+    let t = gotime::unix(sec, sub_ms * gotime::MILLISECOND).in_loc(tz);
+    let (y, m, d) = t.date();
+    let (h, min, s) = t.clock();
+    if sub_ms == 0 {
+        format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}")
+    } else {
+        let frac = format!("{sub_ms:03}");
+        let trimmed = frac.trim_end_matches('0');
+        format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}.{trimmed}")
+    }
+}
+
+/// `ClusterLogTableExtractor` (`memtable_predicate_extractor.go:756-857`).
+#[derive(Clone, Debug, Default)]
+pub struct ClusterLogTableExtractor {
+    pub helper: ExtractHelper,
+    pub skip_request: bool,
+    pub node_types: BTreeSet<String>,
+    pub instances: BTreeSet<String>,
+    pub start_time: i64,
+    pub end_time: i64,
+    pub patterns: Vec<String>,
+    pub log_levels: BTreeSet<String>,
+    explain_tz: Option<Arc<Location>>,
+}
+
+impl MemTablePredicateExtractor for ClusterLogTableExtractor {
+    /// `ClusterLogTableExtractor.Extract` (`memtable_predicate_extractor.go:789-823`).
+    // go: ClusterLogTableExtractor.Extract L1
+    fn extract(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+    ) -> Result<Vec<ExprRef>, Error> {
+        self.explain_tz = Some(ctx.vars.stmt_ctx().time_zone());
+
+        let (remained, type_skip, node_types) = self
+            .helper
+            .extract_col(ctx, schema, names, predicates, "type", true);
+        let (remained, addr_skip, instances) = self
+            .helper
+            .extract_col(ctx, schema, names, remained, "instance", false);
+        let (remained, level_skip, log_levels) = self
+            .helper
+            .extract_col(ctx, schema, names, remained, "level", true);
+        self.skip_request = type_skip || addr_skip || level_skip;
+        self.node_types = node_types
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        self.instances = instances
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        self.log_levels = log_levels
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        if self.skip_request {
+            return Ok(Vec::new());
+        }
+
+        // Go line 806 uses `time.Local` when parsing `time` predicates for `CLUSTER_LOG`.
+        let local_tz = gotime::local();
+        let (remained, start_ns, end_ns) = self
+            .helper
+            .extract_time_range(ctx, schema, names, remained, "time", &local_tz);
+        let start_ms = start_ns / gotime::MILLISECOND;
+        let end_ms = end_ns / gotime::MILLISECOND;
+        self.start_time = start_ms;
+        self.end_time = end_ms;
+        if start_ms != 0 && end_ms != 0 {
+            self.skip_request = start_ms > end_ms;
+        }
+        if self.skip_request {
+            return Ok(Vec::new());
+        }
+
+        let (remained, patterns) = self
+            .helper
+            .extract_like_pattern_col(ctx, schema, names, &remained, "message", false, true);
+        self.patterns = patterns
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        Ok(remained)
+    }
+
+    /// `ClusterLogTableExtractor.ExplainInfo` (`memtable_predicate_extractor.go:826-857`).
+    // go: ClusterLogTableExtractor.ExplainInfo L2 (uses StmtCtx time zone captured during Extract, N2)
+    fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
+        if self.skip_request {
+            return "skip_request: true".to_owned();
+        }
+        let tz = self.explain_tz.clone().unwrap_or_else(gotime::local);
+        let mut r = String::new();
+        if self.start_time > 0 {
+            r.push_str(&format!(
+                "start_time:{}, ",
+                format_metric_table_time_ms(self.start_time, &tz)
+            ));
+        }
+        if self.end_time > 0 {
+            r.push_str(&format!(
+                "end_time:{}, ",
+                format_metric_table_time_ms(self.end_time, &tz)
+            ));
+        }
+        if !self.node_types.is_empty() {
+            r.push_str(&format!(
+                "node_types:[{}], ",
+                extract_string_from_string_set(&self.node_types)
+            ));
+        }
+        if !self.instances.is_empty() {
+            r.push_str(&format!(
+                "instances:[{}], ",
+                extract_string_from_string_set(&self.instances)
+            ));
+        }
+        if !self.log_levels.is_empty() {
+            r.push_str(&format!(
+                "log_levels:[{}], ",
+                extract_string_from_string_set(&self.log_levels)
+            ));
+        }
+        if r.len() > 2 {
+            r.truncate(r.len() - 2);
+        }
+        r
+    }
+
+    // glue: M-IFACE
+    fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor> {
+        Box::new(self.clone())
+    }
+
+    // glue: M-IFACE
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

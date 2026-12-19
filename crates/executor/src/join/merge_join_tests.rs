@@ -326,6 +326,7 @@ struct Built {
     e: MergeJoinExec,
     left: Flags,
     right: Flags,
+    _spill: Option<crate::testutil::SpillGlobalsFixture>,
 }
 
 /// A mock child plan with the schema `(k, v)` (only its schema is read: the child executors
@@ -341,8 +342,22 @@ fn child_plan() -> Plan {
     Arc::new(mock)
 }
 
-/// The executor `buildMergeJoin` makes for the case's plan, over two mock children.
-fn build_exec(sctx: &mut MockSession, case: &Case) -> Built {
+/// The executor `buildMergeJoin` makes for the case's plan, over two mock children, holding a
+/// shared [`crate::testutil::SpillGlobalsFixture`] read guard for its lifetime.
+async fn build_exec(sctx: &mut MockSession, case: &Case) -> Built {
+    let spill = crate::testutil::SpillGlobalsFixture::acquire().await;
+    let mut built = build_exec_with_access(&spill, sctx, case);
+    built._spill = Some(spill);
+    built
+}
+
+/// Variant of [`build_exec`] for tests that already hold a [`crate::testutil::SpillGlobalsAccess`]
+/// guard (such as [`crate::testutil::TmpStorageOomOffGuard`]).
+fn build_exec_with_access(
+    _access: &impl crate::testutil::SpillGlobalsAccess,
+    sctx: &mut MockSession,
+    case: &Case,
+) -> Built {
     let (left, lf) = source(
         sctx,
         chunks_of(&case.left, &case.left_chunks),
@@ -390,6 +405,7 @@ fn build_exec(sctx: &mut MockSession, case: &Case) -> Built {
         e,
         left: lf,
         right: rf,
+        _spill: None,
     }
 }
 
@@ -419,7 +435,7 @@ async fn check(case: &Case) {
     let mut sctx = session_with(case.max_chunk_size);
     let stmt_tracker = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
     let ctx = exec_ctx(&sctx);
-    let mut b = build_exec(&mut sctx, case);
+    let mut b = build_exec(&mut sctx, case).await;
     b.e.open(&ctx).await.unwrap();
     let (rows, err) = run(&ctx, &mut b.e, case.out_cols()).await;
     assert!(err.is_none(), "{case:?}: {err:?}");
@@ -698,7 +714,7 @@ async fn child_errors_reach_next() {
             let mut case = Case::new(jt, left.clone(), right.clone());
             case.left_err_at = le;
             case.right_err_at = re;
-            let mut b = build_exec(&mut sctx, &case);
+            let mut b = build_exec(&mut sctx, &case).await;
             b.e.open(&ctx).await.unwrap();
             let (_, err) = run(&ctx, &mut b.e, 4).await;
             assert_eq!(
@@ -722,7 +738,7 @@ async fn close_in_the_middle_then_reopen() {
     let mut sctx = session_with(3);
     let stmt_tracker = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
     let ctx = exec_ctx(&sctx);
-    let mut b = build_exec(&mut sctx, &case);
+    let mut b = build_exec(&mut sctx, &case).await;
     b.e.open(&ctx).await.unwrap();
     let mut chk = exec::new_first_chunk(&b.e);
     for _ in 0..3 {
@@ -751,7 +767,7 @@ async fn drop_in_the_middle_releases_the_statement_memory() {
     let mut sctx = session_with(5);
     let stmt_tracker = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
     let ctx = exec_ctx(&sctx);
-    let mut b = build_exec(&mut sctx, &case);
+    let mut b = build_exec(&mut sctx, &case).await;
     b.e.open(&ctx).await.unwrap();
     let mut chk = exec::new_first_chunk(&b.e);
     b.e.next(&ctx, &mut chk).await.unwrap();
@@ -778,7 +794,7 @@ async fn drop_in_the_middle_releases_the_statement_memory() {
 /// is registered, the quota's action cancels with 8175, and `Close` gives the memory back.
 #[tokio::test]
 async fn memory_quota_exceeded_without_spill() {
-    let _off = crate::testutil::TmpStorageOomOffGuard::acquire().await;
+    let off = crate::testutil::TmpStorageOomOffGuard::acquire().await;
     let mut sctx = session_with(1024);
     let sess_tracker = new_tracker(tidb_memory::tracker::LabelForSession, 32 << 10);
     sess_tracker.set_action_on_exceed(Some(PanicOnExceed::new(Some(sctx.sql_killer()), 0)));
@@ -790,7 +806,7 @@ async fn memory_quota_exceeded_without_spill() {
     let right: Rows = (0..20_000).map(|i| (Some(1), i)).collect();
     let mut case = Case::new(JoinType::InnerJoin, left, right);
     case.right_chunks = vec![1000];
-    let mut b = build_exec(&mut sctx, &case);
+    let mut b = build_exec_with_access(&off, &mut sctx, &case);
     b.e.open(&ctx).await.unwrap();
     let (_, err) = run(&ctx, &mut b.e, 4).await;
     let err = err.expect("the quota action's error");
@@ -919,7 +935,6 @@ async fn builder_errors() {
 /// and zero memory/disk leaks.
 #[tokio::test]
 async fn d0110_sp8_merge_join_write_phase_spill_and_parity() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     // Key 0 (small), key 1 (large 2500-row inner group spanning 25 chunks), key 2 (outer-only),
     // key 3 (matched small group).
     let left_rows: Rows = vec![
@@ -960,7 +975,7 @@ async fn d0110_sp8_merge_join_write_phase_spill_and_parity() {
         sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
         let ctx = exec_ctx(&sctx);
 
-        let mut b = build_exec(&mut sctx, &case);
+        let mut b = build_exec(&mut sctx, &case).await;
         b.e.open(&ctx).await.unwrap();
         let (rows, err) = run(&ctx, &mut b.e, case.out_cols()).await;
         assert!(err.is_none(), "jt={jt:?}: {err:?}");
@@ -1001,7 +1016,6 @@ fn d0110_sp8_merge_join_readonly_spill_and_reset_race_stress() {
         let pool = rt.pool().clone();
 
         rt.block_on(async move {
-            let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
             let left: Rows = (0..12).map(|i| (Some(1), i)).collect();
             let right: Rows = (0..2500).map(|i| (Some(1), 1000 + i)).collect();
             let mut case = Case::new(JoinType::InnerJoin, left, right);
@@ -1020,7 +1034,7 @@ fn d0110_sp8_merge_join_readonly_spill_and_reset_race_stress() {
             let mut ctx = exec_ctx(&sctx);
             ctx.pool = Some(pool);
 
-            let mut b = build_exec(&mut sctx, &case);
+            let mut b = build_exec(&mut sctx, &case).await;
             b.e.open(&ctx).await.unwrap();
             let mut chk = exec::new_first_chunk(&b.e);
             let mut out = Vec::new();
@@ -1102,7 +1116,6 @@ fn d0110_sp8_merge_join_readonly_spill_and_reset_race_stress() {
     let pool = rt.pool().clone();
 
     rt.block_on(async move {
-        let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
         // 300 distinct keys, 25 inner rows per key with chunk_size=8 so every group spans
         // multiple chunks in `RowContainer` and calls `rc.reset()` 300 times.
         let left: Rows = (0..300).map(|k| (Some(k), k * 10)).collect();
@@ -1130,7 +1143,7 @@ fn d0110_sp8_merge_join_readonly_spill_and_reset_race_stress() {
         let mut ctx = exec_ctx(&sctx);
         ctx.pool = Some(pool);
 
-        let mut b = build_exec(&mut sctx, &case);
+        let mut b = build_exec(&mut sctx, &case).await;
         b.e.open(&ctx).await.unwrap();
 
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1178,7 +1191,7 @@ async fn bench_merge_join_unique_keys_300k() {
     for run_idx in 0..7 {
         let mut sctx = session_with(1024);
         let ctx = exec_ctx(&sctx);
-        let mut b = build_exec(&mut sctx, &case);
+        let mut b = build_exec(&mut sctx, &case).await;
         b.e.open(&ctx).await.unwrap();
         let mut chk = exec::new_first_chunk(&b.e);
         let t0 = Instant::now();

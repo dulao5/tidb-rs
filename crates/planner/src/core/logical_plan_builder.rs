@@ -8978,14 +8978,15 @@ impl<'ast> PlanBuilder<'ast> {
             InfoSchemaViewsExtractor,
         };
         use crate::core::memtable_predicate_extractor::{
-            ClusterTableExtractor, HotRegionsHistoryTableExtractor, MemTablePredicateExtractor,
-            StatementsSummaryExtractor, TableStorageStatsExtractor, TiFlashSystemTableExtractor,
-            TiKVRegionStatusExtractor, TikvRegionPeersExtractor,
+            ClusterLogTableExtractor, ClusterTableExtractor, HotRegionsHistoryTableExtractor,
+            MemTablePredicateExtractor, StatementsSummaryExtractor, TableStorageStatsExtractor,
+            TiFlashSystemTableExtractor, TiKVRegionStatusExtractor, TikvRegionPeersExtractor,
         };
         use tidb_infoschema::memtables::{
             TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
             TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal, TableClusterConfig,
-            TableClusterInfo, TableCollationCharacterSetApplicability, TableCollations,
+            TableClusterHardware, TableClusterInfo, TableClusterLoad, TableClusterLog,
+            TableClusterSystemInfo, TableCollationCharacterSetApplicability, TableCollations,
             TableColumnPrivileges, TableColumns, TableConstraints, TableDDLJobs,
             TableDataLockWaits, TableDeadlocks, TableEngines, TableKeyColumn, TableKeywords,
             TableMemoryUsage, TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions,
@@ -9036,7 +9037,13 @@ impl<'ast> PlanBuilder<'ast> {
                     TableTiFlashTables | TableTiFlashSegments | TableTiFlashIndexes => {
                         (true, Some(Box::new(TiFlashSystemTableExtractor::default())))
                     }
-                    TableClusterConfig => (true, Some(Box::new(ClusterTableExtractor::default()))),
+                    TableClusterConfig
+                    | TableClusterLoad
+                    | TableClusterHardware
+                    | TableClusterSystemInfo => {
+                        (true, Some(Box::new(ClusterTableExtractor::default())))
+                    }
+                    TableClusterLog => (true, Some(Box::new(ClusterLogTableExtractor::default()))),
                     TableTiKVRegionStatus => {
                         (true, Some(Box::new(TiKVRegionStatusExtractor::default())))
                     }
@@ -9207,9 +9214,6 @@ impl<'ast> PlanBuilder<'ast> {
 
         // tbl.Type().IsVirtualTable(): the tables of the memory databases.
         if is_mem_db(&db_name.l) {
-            // The reads of a memory table are a boundary stub; the privilege checks Go's
-            // retrievers make before reading run first, so the error order is Go's.
-            mem_table_retriever_privilege(ctx, &db_name.l, &table_info.name.l)?;
             if tn.table_sample.is_some() {
                 return Err(
                     tidb_expression::errors::ErrInvalidTableSample.gen_with_stack_by_args(
@@ -10732,8 +10736,7 @@ impl<'ast> PlanBuilder<'ast> {
                     || ErrFieldNotInGroupBy.equal(&err)
                     || ErrMixOfGroupFuncAndFields.equal(&err)
                     || ErrViewNoExplain.equal(&err)
-                    || ErrNotSupportedYet.equal(&err)
-                    || tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied.equal(&err);
+                    || ErrNotSupportedYet.equal(&err);
                 if !preserve {
                     return Err(ErrViewInvalid.gen_with_stack_by_args(go_args![
                         db_name.o.clone(),
@@ -11321,55 +11324,6 @@ pub fn has_priv(
         return true;
     };
     pm.request_verification(active_roles, "", "", "", priv_)
-}
-
-/// The privilege checks of the memory-table retrievers (`pkg/executor/memtable_reader.go`
-/// `fetchClusterConfig`, `clusterServerInfoRetriever.retrieve`, `clusterLogRetriever.initialize`;
-/// `pkg/executor/infoschema_reader.go` `memtableRetriever.retrieve` for `CLUSTER_INFO`,
-/// `deadlocksTableRetriever.retrieve` for `DEADLOCKS`), made
-/// where tidb-rs stops at the memory-table boundary stub (D10.11 / D12.13): the table then
-/// gives Go's `1227` instead of the stub. (`CLUSTER_DEADLOCKS` is a `ClusterTable` whose
-/// TiDB coprocessor RPC wraps the retriever error into `1105`, so it stays on the `D10.11`
-/// stub.) Go makes them while executing, so where Go reads
-/// nothing a query still gets `1227` here (a known difference until the reads are ported):
-/// `cluster_config` / `cluster_log` with predicates the extractor finds contradictory
-/// (`SkipRequest`), a plan that never opens the reader (`LIMIT 0`), and `EXPLAIN`.
-// glue: the retrievers' privilege checks, made before the memory-table boundary stub (D10.11)
-fn mem_table_retriever_privilege(
-    ctx: &PlanCtx<'_>,
-    db_name_l: &str,
-    table_name_l: &str,
-) -> Result<(), Error> {
-    use tidb_base::mysql::{ConfigPriv, ProcessPriv};
-    use tidb_infoschema::memtables::{
-        TableClusterHardware, TableClusterLoad, TableClusterLog, TableClusterSystemInfo,
-    };
-    if db_name_l != tidb_infoschema::metadef::InformationSchemaName.l {
-        return Ok(());
-    }
-    let need = if table_name_l.eq_ignore_ascii_case(TableClusterHardware) {
-        Some((ConfigPriv, "CONFIG"))
-    } else if table_name_l.eq_ignore_ascii_case(TableClusterLoad)
-        || table_name_l.eq_ignore_ascii_case(TableClusterSystemInfo)
-        || table_name_l.eq_ignore_ascii_case(TableClusterLog)
-    {
-        Some((ProcessPriv, "PROCESS"))
-    } else {
-        None
-    };
-    match need {
-        Some((priv_, name))
-            if !has_priv(
-                ctx.privilege_manager.as_deref(),
-                &ctx.vars.active_roles,
-                priv_,
-            ) =>
-        {
-            Err(tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied
-                .gen_with_stack_by_args(tidb_base::go_args![name]))
-        }
-        _ => Ok(()),
-    }
 }
 
 #[cfg(test)]

@@ -498,7 +498,6 @@ mod cached_table_point_get_tests {
     use tokio::sync::watch;
 
     use super::*;
-    use crate::adapter::ExecStmt;
 
     fn ts_ms(ms: u64) -> u64 {
         ms << 18
@@ -891,14 +890,15 @@ mod cached_table_point_get_tests {
             );
 
             // Drop the executor (releasing its shared StmtCtx Arc) before finish_execute_stmt,
-            // matching ExecStmt::close_record_set's lifecycle. Pass `Some(pg_plan)` so concurrent
-            // tests that toggle global slow-log / stmt-summary settings can encode the plan.
+            // matching ExecStmt::close_record_set's lifecycle. Wrap in TestExecStmt so concurrent
+            // tests that toggle global logger / slow-log / stmt-summary settings are isolated.
             drop(e);
-            let mut stmt = ExecStmt::new(
+            let mut stmt = crate::testutil::TestExecStmt::new(
                 "SELECT id, c FROM t WHERE id = 1".to_owned(),
                 Some(pg_plan),
                 Some(Arc::clone(&is)),
-            );
+            )
+            .await;
             stmt.finish_execute_stmt(&mut s, ts_ms(10_200), None, false);
             assert_eq!(
                 tidb_metrics::read_from_table_cache_total(),

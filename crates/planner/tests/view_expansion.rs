@@ -1174,10 +1174,11 @@ fn direct_build_data_source_from_view_skip_select_priv_for_show_columns() {
 }
 
 #[test]
-fn view_over_cluster_table_preserves_1227_specific_access_denied() {
-    // Caller has SELECT on v_cluster, NO ProcessPriv. Selecting from a view over
-    // information_schema.cluster_load must preserve 1227 ErrSpecificAccessDenied instead of
-    // wrapping it into 1356 ErrViewInvalid.
+fn view_over_cluster_table_plans_and_defers_process_priv_to_execution() {
+    // Caller has SELECT on v_cluster, NO ProcessPriv. With all 6 CLUSTER_* diagnostic tables
+    // ported (CSD6 + CSD7a), Go v8.5.8 defers PROCESS privilege enforcement to the execution-time
+    // retriever (`clusterServerInfoRetriever.retrieve`) rather than failing at plan time, so
+    // planning `SELECT addr FROM v_cluster` succeeds (allowing `EXPLAIN` and `LIMIT 0` parity).
     let mut mp = MySQLPrivilege::new();
     mp.add_user(UserRecord::new("%", "root", SelectPriv | ShowViewPriv));
     mp.add_user(UserRecord::new("%", "u_cluster_view", PrivilegeType(0)));
@@ -1190,12 +1191,12 @@ fn view_over_cluster_table_preserves_1227_specific_access_denied() {
     ));
     let h = Arc::new(Handle::new(mp));
 
-    let err = plan_sql(
+    let plan = plan_sql(
         Some("u_cluster_view"),
         "SELECT addr FROM v_cluster",
         false,
         Some(h),
     )
-    .unwrap_err();
-    assert_eq!(err.code(), 1227, "{err}");
+    .expect("view over ported information_schema.cluster_load must plan without plan-time 1227");
+    let _ = plan;
 }

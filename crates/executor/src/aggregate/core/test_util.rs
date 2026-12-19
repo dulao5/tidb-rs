@@ -101,26 +101,18 @@ pub(crate) fn insert_keys(t: &mut KernelTable, kernel: &KernelCtx, keys: &[&[u8]
 }
 
 /// The process-wide `tidb_log` logger writing text lines at debug level into a memory sink,
-/// for as long as the capture lives (the other tests that install their own sink wait).
+/// for as long as the capture lives (holding the exclusive observe-globals write lock and
+/// restoring the previous log level on drop).
 pub(crate) struct LogCapture {
-    sink: Arc<tidb_log::sink::MemorySink>,
-    _lock: tokio::sync::MutexGuard<'static, ()>,
+    guard: crate::testutil::ProcessLoggerGuard,
 }
 
 impl LogCapture {
     /// Installs the logger (call before the code under test runs).
     pub(crate) async fn start() -> LogCapture {
-        let lock = crate::testutil::PROCESS_LOGGER.lock().await;
-        let sink = tidb_log::sink::MemorySink::new();
-        let cfg = tidb_base::config::LogConfig {
-            level: "debug".to_owned(),
-            format: "text".to_owned(),
-            disable_timestamp: false,
-            disable_error_verbose: true,
-            ..tidb_base::config::LogConfig::default()
-        };
-        tidb_log::init_logger_with_sinks(&cfg, "", Arc::clone(&sink) as _, None).unwrap();
-        LogCapture { sink, _lock: lock }
+        LogCapture {
+            guard: crate::testutil::ProcessLoggerGuard::install("debug").await,
+        }
     }
 
     /// The lines logged so far that end with ` [seed=<seed>]` or carry that field (tests
@@ -128,7 +120,7 @@ impl LogCapture {
     /// number of its caller by `<LINE>`; the rest of the line is kept byte for byte.
     pub(crate) fn lines_with_seed(&self, seed: u64) -> Vec<String> {
         let field = format!(" [seed={seed}]");
-        String::from_utf8(self.sink.snapshot())
+        String::from_utf8(self.guard.sink().snapshot())
             .unwrap()
             .lines()
             .filter(|l| l.contains(&field))
