@@ -24,6 +24,8 @@ tidb-kv = { workspace = true }
 tikv-client = { workspace = true }
 # copTask.respChan (`make(chan *copResponse, n)`, M-CH).
 tokio = { workspace = true, features = ["sync", "macros", "rt", "time"] }
+# CancellationToken for cached-table control-plane snapshot loading (D06.4 part 2).
+tokio-util = "0.7"
 # copResponse.MemSize (encoded size of the prost response), as tikv-client's prost.
 prost = "0.13"
 # CopRuntimeStats (CopExecDetails, TimeDetail, ScanDetail).

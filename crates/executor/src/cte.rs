@@ -15,6 +15,7 @@
 //!   post-`open()` fallback.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use tidb_base::Error;
@@ -29,6 +30,7 @@ use tidb_expression::expression::EvalState;
 use tidb_memory::TrackedAlloc;
 use tidb_memory::tracker::{LabelForCTEStorage, Tracker, new_tracker};
 use tidb_parser::types::FieldType;
+use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
 use tidb_types::context::Context as TypeContext;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -97,7 +99,7 @@ impl Executor for CTEExec {
 
         let mut p = self.producer.lock().await;
         if p.check_and_update_cor_col_hash_code(&ctx.eval_state) {
-            p.reset()?;
+            p.reset_async().await?;
         }
         if let Some(err) = &p.open_err {
             return Err(err.clone());
@@ -130,12 +132,14 @@ impl Executor for CTEExec {
             }
             p.gen_cte_result(ctx).await?;
         }
-        p.get_chunk(
+        p.get_chunk_async(
+            ctx,
             &mut self.chk_idx,
             &mut self.cursor,
             &mut self.meet_first_batch,
             req,
         )
+        .await
     }
 
     // go: CTEExec.Close L1 [M-LOCK]
@@ -149,7 +153,7 @@ impl Executor for CTEExec {
                 first_err = set_first_err(first_err, err.err(), "close cte producer error");
                 if !p.has_cte_result() {
                     // CTE result is not generated, in this case, we reset it.
-                    let err = p.reset();
+                    let err = p.reset_async().await;
                     first_err = set_first_err(first_err, err.err(), "close cte producer error");
                 }
             }
@@ -287,13 +291,18 @@ impl CteProducer {
         };
         exec::open(ctx, seed_exec).await?;
 
-        self.reset_tracker();
-        let mem_tracker = new_tracker(cte_exec_id, -1);
-        let disk_tracker = new_tracker(cte_exec_id, -1);
-        mem_tracker.attach_to(&self.stmt_mem_tracker)?;
-        disk_tracker.attach_to(&self.stmt_disk_tracker)?;
-        self.mem_tracker = Some(Arc::clone(&mem_tracker));
-        self.disk_tracker = Some(disk_tracker);
+        // Reuse the single per-operator mem/disk tracker across correlated reopens so EXPLAIN
+        // ANALYZE sees combined peak usage instead of duplicate child trackers under `cte_exec_id`.
+        if self.mem_tracker.is_none() {
+            let t = new_tracker(cte_exec_id, -1);
+            t.attach_to(&self.stmt_mem_tracker)?;
+            self.mem_tracker = Some(t);
+        }
+        if self.disk_tracker.is_none() {
+            let t = new_tracker(cte_exec_id, -1);
+            t.attach_to(&self.stmt_disk_tracker)?;
+            self.disk_tracker = Some(t);
+        }
 
         if let Some(recursive_exec) = self.recursive_exec.as_deref_mut() {
             exec::open(ctx, recursive_exec).await?;
@@ -309,7 +318,16 @@ impl CteProducer {
         }
 
         if self.is_distinct {
-            let alloc = TrackedAlloc::new(mem_tracker);
+            // Match Go `pkg/executor/cte.go:250,688,712`: Go creates `p.hashTbl` with
+            // `join.NewConcurrentMapHashTable()` and never charges its `Put` delta to
+            // `p.memTracker` (only the spillable `StorageRC` containers attach to `p.memTracker`).
+            // Charging this non-spillable table to `p.mem_tracker` tripped 8175 at 2 MiB where Go
+            // spills `res_tbl` to disk and succeeds (#1291).
+            // Trade-off (same as Go): because `hash_tbl`/`chk_hash_tbl` are untracked, server-level
+            // OOM victim selection by highest tracked statement memory may not pick this CTE; the
+            // process-wide fallback remains the server memory cap backed by jemalloc
+            // `stats::allocated`.
+            let alloc = TrackedAlloc::new(new_tracker(LabelForCTEStorage, -1));
             self.hash_tbl = Some(new_concurrent_map_hash_table(&alloc));
             let all_types: Vec<FieldType> =
                 ret_field_types.iter().map(|ft| (**ft).clone()).collect();
@@ -337,13 +355,14 @@ impl CteProducer {
             // `iterInTbl` and `resTbl` are shared by multiple operators,
             // so they are closed when the SQL finishes (or on CteStorageLease drop).
             if let Some(mut guard) = self.iter_out_tbl.take() {
-                let err = guard.close();
+                let err = guard.close_async().await;
                 first_err = set_first_err(first_err, err.err(), "deref iterOutTbl err");
             }
         }
-        // Reset to None instead of detaching, because ExplainExec still reads mem usage.
-        self.mem_tracker = None;
-        self.disk_tracker = None;
+        // Release dedup hash table so its TrackedAlloc memory returns to 0 on Close.
+        self.hash_tbl = None;
+        // Keep `mem_tracker` / `disk_tracker` attached (and reusable on correlated reopen) because
+        // ExplainExec reads their max_consumed peaks after Close.
         self.executor_opened = false;
         match first_err {
             Some(e) => Err(e),
@@ -351,9 +370,10 @@ impl CteProducer {
         }
     }
 
-    // go: cteProducer.getChunk L1
-    fn get_chunk(
-        &self,
+    // go: cteProducer.getChunk L2 (async BlockingPool offload for spilled res_tbl [D01.10 SP8])
+    async fn get_chunk_async(
+        &mut self,
+        ctx: &ExecCtx,
         chk_idx: &mut usize,
         cursor: &mut u64,
         meet_first_batch: &mut bool,
@@ -361,10 +381,12 @@ impl CteProducer {
     ) -> Result<(), Error> {
         req.reset();
         if self.has_limit {
-            return self.next_chunk_limit(chk_idx, cursor, meet_first_batch, req);
+            return self
+                .next_chunk_limit_async(ctx, chk_idx, cursor, meet_first_batch, req)
+                .await;
         }
         if *chk_idx < self.res_tbl.num_chunks() {
-            let mut copied = self.res_tbl.get_chunk_copy_sel(*chk_idx)?;
+            let mut copied = self.res_tbl.get_chunk_copy_sel_async(*chk_idx, ctx).await?;
             // Copy chunk so upper operators will not mutate chunks in resTbl,
             // and materialize selection because Projection does not swap chunks with sel != None.
             req.swap_columns(&mut copied);
@@ -373,9 +395,10 @@ impl CteProducer {
         Ok(())
     }
 
-    // go: cteProducer.nextChunkLimit L1
-    fn next_chunk_limit(
-        &self,
+    // go: cteProducer.nextChunkLimit L2 (async BlockingPool offload for spilled res_tbl [D01.10 SP8])
+    async fn next_chunk_limit_async(
+        &mut self,
+        ctx: &ExecCtx,
         chk_idx: &mut usize,
         cursor: &mut u64,
         meet_first_batch: &mut bool,
@@ -383,7 +406,7 @@ impl CteProducer {
     ) -> Result<(), Error> {
         if !*meet_first_batch {
             while *chk_idx < self.res_tbl.num_chunks() {
-                let tmp_chk = self.res_tbl.get_chunk_copy_sel(*chk_idx)?;
+                let tmp_chk = self.res_tbl.get_chunk_copy_sel_async(*chk_idx, ctx).await?;
                 *chk_idx += 1;
                 let num_rows = tmp_chk.num_rows() as u64;
                 let new_cursor = *cursor + num_rows;
@@ -406,7 +429,7 @@ impl CteProducer {
             }
         }
         if *chk_idx < self.res_tbl.num_chunks() && *cursor < self.limit_end {
-            let mut copied = self.res_tbl.get_chunk_copy_sel(*chk_idx)?;
+            let mut copied = self.res_tbl.get_chunk_copy_sel_async(*chk_idx, ctx).await?;
             *chk_idx += 1;
             let mut num_rows = copied.num_rows() as u64;
             if *cursor + num_rows > self.limit_end {
@@ -425,26 +448,30 @@ impl CteProducer {
         self.res_tbl.done()
     }
 
-    // go: cteProducer.genCTEResult L1 [M-PANIC]
+    // go: cteProducer.genCTEResult L2 (registers ActionSpill; transitions res_tbl to ReadOnly before set_done [M-PANIC, D01.10 SP8])
     async fn gen_cte_result(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         if let Some(err) = self.res_tbl.error() {
             return Err(err);
         }
+        let sess_mem_tracker = ctx.session_mem_tracker();
         setup_cte_storage_tracker(
             &self.res_tbl,
             self.mem_tracker.as_ref(),
             self.disk_tracker.as_ref(),
+            sess_mem_tracker.as_ref(),
         )?;
         setup_cte_storage_tracker(
             &self.iter_in_tbl,
             self.mem_tracker.as_ref(),
             self.disk_tracker.as_ref(),
+            sess_mem_tracker.as_ref(),
         )?;
         if let Some(iter_out) = &self.iter_out_tbl {
             setup_cte_storage_tracker(
                 iter_out.storage(),
                 self.mem_tracker.as_ref(),
                 self.disk_tracker.as_ref(),
+                sess_mem_tracker.as_ref(),
             )?;
         }
 
@@ -456,15 +483,22 @@ impl CteProducer {
             self.res_tbl.set_error(err.clone());
             return Err(err);
         }
+        if let Err(err) = self.res_tbl.spill_if_needed(ctx.blocking_pool()).await {
+            self.res_tbl.set_error(err.clone());
+            return Err(err);
+        }
+        // Keep res_tbl's SpillDiskAction active in ReadOnly phase so downstream/parent
+        // operators can spill it in the background via BlockingPool::try_spawn_blocking.
+        self.res_tbl.mark_read_only(ctx.blocking_handle());
         self.res_tbl.set_done();
         Ok(())
     }
 
-    // go: cteProducer.computeSeedPart L1 [M-PANIC]
+    // go: cteProducer.computeSeedPart L2 (streams seed chunks via iter_in_tbl without untracked RAM Vec; async BlockingPool spill & ReadOnly handoff [M-PANIC, D01.10 SP8])
     async fn compute_seed_part(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         self.cur_iter = 0;
         self.iter_in_tbl.set_iter(self.cur_iter);
-        let mut chks: Vec<Chunk> = Vec::with_capacity(10);
+        let pool = ctx.blocking_pool();
         loop {
             if self.limit_done(&self.iter_in_tbl) {
                 break;
@@ -487,26 +521,31 @@ impl CteProducer {
                     .hash_tbl
                     .take()
                     .expect("is_distinct CTEProducer must have hash_tbl");
-                let dedup_res = self.deduplicate(&mut chk, &iter_in_tbl, &mut hash_tbl);
+                let dedup_res = self
+                    .deduplicate_async(ctx, &mut chk, &iter_in_tbl, &mut hash_tbl)
+                    .await;
                 self.hash_tbl = Some(hash_tbl);
                 dedup_res?;
             }
             if chk.num_rows() > 0 {
-                let chk_for_res = chk.copy_construct_sel();
-                self.iter_in_tbl.add(chk)?;
-                chks.push(chk_for_res);
+                self.iter_in_tbl.add_async(chk, pool).await?;
             }
         }
-        // Initial resTbl is empty, so no need to deduplicate chk using resTbl.
-        for chk in chks {
-            self.res_tbl.add(chk)?;
+        self.iter_in_tbl.spill_if_needed(pool).await?;
+        self.iter_in_tbl.mark_read_only(ctx.blocking_handle());
+        // Initial resTbl is empty, so no need to deduplicate chk using resTbl; stream from
+        // iter_in_tbl (in-memory or spilled) rather than staging an untracked Vec<Chunk> in RAM.
+        let seed_chunks = self.iter_in_tbl.num_chunks();
+        for i in 0..seed_chunks {
+            let chk = self.iter_in_tbl.get_chunk_copy_sel_async(i, ctx).await?;
+            self.res_tbl.add_async(chk, pool).await?;
         }
         self.cur_iter += 1;
         self.iter_in_tbl.set_iter(self.cur_iter);
         Ok(())
     }
 
-    // go: cteProducer.computeRecursivePart L1 [M-PANIC]
+    // go: cteProducer.computeRecursivePart L2 (async BlockingPool spill on iter_out_tbl & iteration swap [M-PANIC, D01.10 SP8])
     async fn compute_recursive_part(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         if self.recursive_exec.is_none() || self.iter_in_tbl.num_chunks() == 0 {
             return Ok(());
@@ -523,6 +562,7 @@ impl CteProducer {
             return Ok(());
         }
 
+        let pool = ctx.blocking_pool();
         let mut iter_num: u64 = 0;
         loop {
             let chk = {
@@ -540,7 +580,7 @@ impl CteProducer {
                 }
                 iter_num += 1;
 
-                self.setup_tbls_for_new_iteration()?;
+                self.setup_tbls_for_new_iteration(ctx).await?;
                 // Exact Go v8.5.8 order: limitDone -> empty iterInTbl -> curIter++ & depth check -> Close/Open.
                 if self.limit_done(&self.res_tbl) {
                     break;
@@ -567,74 +607,87 @@ impl CteProducer {
                     .iter_out_tbl
                     .as_ref()
                     .ok_or_else(|| Error::plain("iterOutTbl for recursive CTE is nil"))?;
-                iter_out.storage().add(chk)?;
+                iter_out.storage().add_async(chk, pool).await?;
+                // Drain `res_tbl` if an OOM event marked it `NeedSpill` while `iter_out_tbl` grew,
+                // so `res_tbl` frees memory and never parks in `NeedSpill` blocking the action chain.
+                self.res_tbl.spill_if_needed(pool).await?;
             }
         }
         Ok(())
     }
 
-    // go: cteProducer.setupTblsForNewIteration L1
-    fn setup_tbls_for_new_iteration(&mut self) -> Result<(), Error> {
+    // go: cteProducer.setupTblsForNewIteration L2 (streams distinct chunks via res_tbl without untracked RAM Vec; async BlockingPool spill & ReadOnly handoff [D01.10 SP8])
+    async fn setup_tbls_for_new_iteration(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         let iter_out_storage = Arc::clone(
             self.iter_out_tbl
                 .as_ref()
                 .ok_or_else(|| Error::plain("iterOutTbl for recursive CTE is nil"))?
                 .storage(),
         );
+        let pool = ctx.blocking_pool();
+        let sess_mem_tracker = ctx.session_mem_tracker();
+        iter_out_storage.spill_if_needed(pool).await?;
         let num = iter_out_storage.num_chunks();
-        let mut chks: Vec<Chunk> = Vec::with_capacity(if self.is_distinct { num } else { 0 });
+        let res_start = self.res_tbl.num_chunks();
 
         // Setup resTbl's data.
         for i in 0..num {
-            let mut chk = iter_out_storage.get_chunk_copy(i)?;
+            let mut chk = iter_out_storage.get_chunk_copy_async(i, ctx).await?;
             if self.is_distinct {
                 let res_tbl = Arc::clone(&self.res_tbl);
                 let mut hash_tbl = self
                     .hash_tbl
                     .take()
                     .expect("is_distinct CTEProducer must have hash_tbl");
-                let dedup_res = self.deduplicate(&mut chk, &res_tbl, &mut hash_tbl);
+                let dedup_res = self
+                    .deduplicate_async(ctx, &mut chk, &res_tbl, &mut hash_tbl)
+                    .await;
                 self.hash_tbl = Some(hash_tbl);
                 dedup_res?;
                 if chk.num_rows() > 0 {
-                    let chk_for_iter_in = chk.copy_construct_sel();
-                    self.res_tbl.add(chk)?;
-                    chks.push(chk_for_iter_in);
+                    self.res_tbl.add_async(chk, pool).await?;
                 }
             } else {
-                self.res_tbl.add(chk)?;
+                self.res_tbl.add_async(chk, pool).await?;
             }
         }
 
         // Setup new iteration data in iterInTbl.
-        self.iter_in_tbl.reopen()?;
+        self.iter_in_tbl.reopen_async().await?;
         setup_cte_storage_tracker(
             &self.iter_in_tbl,
             self.mem_tracker.as_ref(),
             self.disk_tracker.as_ref(),
+            sess_mem_tracker.as_ref(),
         )?;
 
         if self.is_distinct {
-            // Already deduplicated by resTbl, adding directly is ok.
-            for chk in chks {
-                self.iter_in_tbl.add(chk)?;
+            // Stream newly added deduplicated chunks from `res_tbl` into `iter_in_tbl` without
+            // keeping an untracked `Vec<Chunk>` in RAM.
+            let res_end = self.res_tbl.num_chunks();
+            for i in res_start..res_end {
+                let chk = self.res_tbl.get_chunk_copy_sel_async(i, ctx).await?;
+                self.iter_in_tbl.add_async(chk, pool).await?;
             }
         } else {
             self.iter_in_tbl.swap_data(&iter_out_storage)?;
         }
+        self.iter_in_tbl.spill_if_needed(pool).await?;
+        self.iter_in_tbl.mark_read_only(ctx.blocking_handle());
 
         // Clear data in iterOutTbl.
-        iter_out_storage.reopen()?;
+        iter_out_storage.reopen_async().await?;
         setup_cte_storage_tracker(
             &iter_out_storage,
             self.mem_tracker.as_ref(),
             self.disk_tracker.as_ref(),
+            sess_mem_tracker.as_ref(),
         )?;
         Ok(())
     }
 
-    // go: cteProducer.reset L1
-    fn reset(&mut self) -> Result<(), Error> {
+    // go: cteProducer.reset L2 (async reopen draining any in-flight background spill [D01.10 SP8])
+    async fn reset_async(&mut self) -> Result<(), Error> {
         self.cur_iter = 0;
         self.hash_tbl = None;
         self.executor_opened = false;
@@ -642,17 +695,19 @@ impl CteProducer {
 
         // Normally we need to setup tracker after calling Reopen(),
         // but reopening resTbl means genCTEResult() will run again and attach trackers.
-        self.res_tbl.reopen()?;
-        self.iter_in_tbl.reopen()
+        self.res_tbl.reopen_async().await?;
+        self.iter_in_tbl.reopen_async().await?;
+        self.reset_tracker();
+        Ok(())
     }
 
-    // go: cteProducer.resetTracker L1
+    // go: cteProducer.resetTracker L2 (zeros bytes while keeping mem/disk trackers attached and reusable across correlated reopens for EXPLAIN ANALYZE)
     fn reset_tracker(&mut self) {
-        if let Some(t) = self.mem_tracker.take() {
-            let _ = t.reset();
+        if let Some(t) = &self.mem_tracker {
+            let _ = t.replace_bytes_used(0);
         }
-        if let Some(t) = self.disk_tracker.take() {
-            let _ = t.reset();
+        if let Some(t) = &self.disk_tracker {
+            let _ = t.replace_bytes_used(0);
         }
     }
 
@@ -703,9 +758,10 @@ impl CteProducer {
         Ok(sel_ori)
     }
 
-    // go: cteProducer.deduplicate L1
-    fn deduplicate(
+    // go: cteProducer.deduplicate L2 (async BlockingPool offload for spilled storage GetRow [D01.10 SP8])
+    async fn deduplicate_async(
         &mut self,
+        ctx: &ExecCtx,
         chk: &mut Chunk,
         storage: &StorageRC,
         hash_tbl: &mut ConcurrentMapHashTable,
@@ -716,20 +772,19 @@ impl CteProducer {
         }
 
         // 1. Compute hash values for chunk.
-        let alloc = self
-            .mem_tracker
-            .as_ref()
-            .map(|t| TrackedAlloc::new(Arc::clone(t)))
-            .unwrap_or_else(|| TrackedAlloc::new(new_tracker(LabelForCTEStorage, -1)));
+        // Match Go `pkg/executor/cte.go:664,688`: per-chunk dedup hash table is not charged to
+        // `p.memTracker` (#1291).
+        let alloc = TrackedAlloc::new(new_tracker(LabelForCTEStorage, -1));
         let mut chk_hash_tbl = new_concurrent_map_hash_table(&alloc);
         let sel_ori = self.compute_chunk_hash(chk)?;
 
-        // 2. Filter rows duplicated within input chunk.
+        // 2. Filter rows duplicated within input chunk (in-memory only).
         let mut sel_chk = Vec::with_capacity(num_rows);
         for (i, &phys_idx) in sel_ori.iter().enumerate() {
             let key = self.h_ctx.hash_vals[phys_idx].sum64();
             let row = chk.get_row(i);
-            let has_dup = self.check_has_dup(key, row, Some(chk), storage, &chk_hash_tbl)?;
+            let has_dup =
+                check_has_dup_in_chunk(&self.type_ctx, &self.h_ctx, key, row, chk, &chk_hash_tbl)?;
             if has_dup {
                 continue;
             }
@@ -743,12 +798,21 @@ impl CteProducer {
         chk.set_sel(Some(sel_chk.clone()));
         let chk_idx = storage.num_chunks();
 
-        // 3. Filter rows duplicated in RowContainer storage.
+        // 3. Filter rows duplicated in RowContainer storage (async BlockingPool read if spilled).
         let mut sel_storage = Vec::with_capacity(sel_chk.len());
         for (i, &phys_idx) in sel_chk.iter().enumerate() {
             let key = self.h_ctx.hash_vals[phys_idx].sum64();
-            let row = chk.get_row(i);
-            let has_dup = self.check_has_dup(key, row, None, storage, hash_tbl)?;
+            let has_dup = check_has_dup_in_storage_async(
+                &self.type_ctx,
+                &self.h_ctx,
+                ctx,
+                key,
+                chk,
+                i,
+                storage,
+                hash_tbl,
+            )
+            .await?;
             if has_dup {
                 continue;
             }
@@ -763,51 +827,6 @@ impl CteProducer {
 
         chk.set_sel(Some(sel_storage));
         Ok(())
-    }
-
-    // go: cteProducer.checkHasDup L1
-    fn check_has_dup(
-        &self,
-        probe_key: u64,
-        row: Row<'_>,
-        cur_chk: Option<&Chunk>,
-        storage: &StorageRC,
-        hash_tbl: &ConcurrentMapHashTable,
-    ) -> Result<bool, Error> {
-        let mut entry = hash_tbl.get(probe_key);
-        while !entry.is_nil() {
-            let e = hash_tbl.entry(entry);
-            let ptr = e.ptr;
-            let is_equal = if let Some(chk) = cur_chk {
-                let matched_row = chk.get_row(ptr.row_idx as usize);
-                codec::equal_chunk_row(
-                    &self.type_ctx,
-                    row,
-                    &self.h_ctx.all_types,
-                    &self.h_ctx.key_col_idx,
-                    matched_row,
-                    &self.h_ctx.all_types,
-                    &self.h_ctx.key_col_idx,
-                )?
-            } else {
-                storage.with_row(ptr, |matched_row| {
-                    codec::equal_chunk_row(
-                        &self.type_ctx,
-                        row,
-                        &self.h_ctx.all_types,
-                        &self.h_ctx.key_col_idx,
-                        matched_row,
-                        &self.h_ctx.all_types,
-                        &self.h_ctx.key_col_idx,
-                    )
-                })?
-            };
-            if is_equal {
-                return Ok(true);
-            }
-            entry = e.next;
-        }
-        Ok(false)
     }
 
     // go: cteProducer.checkAndUpdateCorColHashCode L1
@@ -849,11 +868,76 @@ pub(crate) fn get_cor_col_hash_code(cor_col: &CorrelatedColumn, eval_state: &Eva
     res
 }
 
-// go: setupCTEStorageTracker L2 (in-memory RowContainer: no SpillDiskAction until VS-Spill; ruling R64)
+// glue: in-chunk half of cteProducer.checkHasDup (never spills, runs inline)
+fn check_has_dup_in_chunk(
+    type_ctx: &TypeContext,
+    h_ctx: &HashContext,
+    probe_key: u64,
+    row: Row<'_>,
+    cur_chk: &Chunk,
+    hash_tbl: &ConcurrentMapHashTable,
+) -> Result<bool, Error> {
+    let mut entry = hash_tbl.get(probe_key);
+    while !entry.is_nil() {
+        let e = hash_tbl.entry(entry);
+        let matched_row = cur_chk.get_row(e.ptr.row_idx as usize);
+        if codec::equal_chunk_row(
+            type_ctx,
+            row,
+            &h_ctx.all_types,
+            &h_ctx.key_col_idx,
+            matched_row,
+            &h_ctx.all_types,
+            &h_ctx.key_col_idx,
+        )? {
+            return Ok(true);
+        }
+        entry = e.next;
+    }
+    Ok(false)
+}
+
+// go: cteProducer.checkHasDup L2 (offloads spilled StorageRC.GetRow onto BlockingPool for Topology::NoSteal safety [D01.10 SP8])
+#[allow(clippy::too_many_arguments)]
+async fn check_has_dup_in_storage_async(
+    type_ctx: &TypeContext,
+    h_ctx: &HashContext,
+    ctx: &ExecCtx,
+    probe_key: u64,
+    chk: &Chunk,
+    row_idx: usize,
+    storage: &StorageRC,
+    hash_tbl: &ConcurrentMapHashTable,
+) -> Result<bool, Error> {
+    let mut entry = hash_tbl.get(probe_key);
+    while !entry.is_nil() {
+        let e = hash_tbl.entry(entry);
+        let ptr = e.ptr;
+        let next = e.next;
+        let matched = storage.get_row_async(ptr, ctx).await?;
+        let row = chk.get_row(row_idx);
+        if codec::equal_chunk_row(
+            type_ctx,
+            row,
+            &h_ctx.all_types,
+            &h_ctx.key_col_idx,
+            matched.row(),
+            &h_ctx.all_types,
+            &h_ctx.key_col_idx,
+        )? {
+            return Ok(true);
+        }
+        entry = next;
+    }
+    Ok(false)
+}
+
+// go: setupCTEStorageTracker L2 (registers StorageRC.ActionSpill on session_mem_tracker when EnableTmpStorageOnOOM [D01.10 SP8])
 fn setup_cte_storage_tracker(
     tbl: &StorageRC,
     parent_mem_tracker: Option<&Arc<Tracker>>,
     parent_disk_tracker: Option<&Arc<Tracker>>,
+    session_mem_tracker: Option<&Arc<Tracker>>,
 ) -> Result<(), Error> {
     if let Some(mem_tracker) = tbl.get_mem_tracker() {
         mem_tracker.set_label(LabelForCTEStorage)?;
@@ -866,6 +950,11 @@ fn setup_cte_storage_tracker(
         if let Some(parent) = parent_disk_tracker {
             disk_tracker.attach_to(parent)?;
         }
+    }
+    if EnableTmpStorageOnOOM.load(Ordering::SeqCst)
+        && let Some(sess) = session_mem_tracker
+    {
+        tbl.register_spill_action(sess);
     }
     Ok(())
 }
@@ -1427,5 +1516,375 @@ mod tests {
             exec::close(&mut cte).await.unwrap();
         }
         lease.close().unwrap();
+    }
+
+    fn make_quota_exec_ctx(
+        quota: i64,
+    ) -> (
+        ExecCtx,
+        TypeContext,
+        Arc<Tracker>,
+        Arc<Tracker>,
+        Arc<Tracker>,
+    ) {
+        let mut sc = new_stmt_ctx();
+        let sess_tracker = new_tracker(tidb_memory::tracker::LabelForSession, quota);
+        let killer = tidb_memory::sqlkiller::SqlKiller::new();
+        sess_tracker.set_action_on_exceed(Some(tidb_memory::action::PanicOnExceed::new(
+            Some(Arc::clone(&killer)),
+            0,
+        )));
+        let stmt_mem = new_tracker(-1, -1);
+        stmt_mem.attach_to(&sess_tracker).unwrap();
+        let stmt_disk = new_tracker(-1, -1);
+        sc.mem_tracker = Some(Arc::clone(&stmt_mem));
+        sc.disk_tracker = Some(Arc::clone(&stmt_disk));
+        let tc = sc.type_ctx();
+        let cancel =
+            tidb_runtime::KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle());
+        let ctx = ExecCtx::with_killer(Arc::new(sc), killer, cancel);
+        (ctx, tc, sess_tracker, stmt_mem, stmt_disk)
+    }
+
+    /// D01.10 SP8: Normal CTE, recursive UNION ALL CTE, and recursive UNION DISTINCT CTE spill
+    /// cleanly under tight memory quotas with exact parity, non-zero disk peak, and zero leaks;
+    /// disabling `EnableTmpStorageOnOOM` returns 8175.
+    #[tokio::test]
+    async fn d0110_sp8_cte_write_phase_spill_normal_recursive_and_distinct() {
+        // 1. Normal (non-recursive) CTE write-phase spill.
+        {
+            let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+            let batches: Vec<Vec<Option<i64>>> = (0..30)
+                .map(|b| (0..100).map(|j| Some(b * 100 + j)).collect())
+                .collect();
+            let expected: Vec<Option<i64>> = (0..3000).map(Some).collect();
+            let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) = make_quota_exec_ctx(16 << 10);
+            let lease = CteStorageLease::open(vec![new_field_type(TypeLonglong)], 100).unwrap();
+            let producer = Arc::new(AsyncMutex::new(CteProducer::new(CteProducerInit {
+                seed_exec: Some(Box::new(MockIntExec::new(batches, 100))),
+                recursive_exec: None,
+                lease: Arc::clone(&lease),
+                is_distinct: false,
+                sel: Vec::new(),
+                has_limit: false,
+                limit_beg: 0,
+                limit_end: 0,
+                type_ctx,
+                cte_max_recursion_depth: 1000,
+                stmt_mem_tracker: Arc::clone(&stmt_mem),
+                stmt_disk_tracker: Arc::clone(&stmt_disk),
+                cor_cols: Vec::new(),
+                cor_col_hash_codes: Vec::new(),
+            })));
+            let mut cte = CTEExec::new(test_base(1, 100), producer);
+            exec::open(&ctx, &mut cte).await.unwrap();
+            let rows = drain_ints(&mut cte, &ctx).await.unwrap();
+            assert_eq!(rows, expected);
+            assert!(
+                stmt_disk.max_consumed() > 0,
+                "normal CTE must spill under 16 KiB quota"
+            );
+            exec::close(&mut cte).await.unwrap();
+            lease.close().unwrap();
+            assert_eq!(stmt_mem.bytes_consumed(), 0);
+            assert_eq!(sess_mem.bytes_consumed(), 0);
+            assert_eq!(stmt_disk.bytes_consumed(), 0);
+        }
+
+        // 2. Recursive UNION ALL CTE multi-iteration spill (25 iterations * 100 rows = 2500 rows).
+        {
+            let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+            let seed: Vec<Option<i64>> = (0..100).map(Some).collect();
+            let mut expected: Vec<Option<i64>> = (0..2500).map(Some).collect();
+            let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) = make_quota_exec_ctx(16 << 10);
+            let lease = CteStorageLease::open(vec![new_field_type(TypeLonglong)], 100).unwrap();
+            let rec = MockRecStepExec::new(Arc::clone(lease.iter_in_tbl()), 100, |x| {
+                if x + 100 < 2500 { Some(x + 100) } else { None }
+            });
+            let producer = Arc::new(AsyncMutex::new(CteProducer::new(CteProducerInit {
+                seed_exec: Some(Box::new(MockIntExec::new(vec![seed], 100))),
+                recursive_exec: Some(Box::new(rec)),
+                lease: Arc::clone(&lease),
+                is_distinct: false,
+                sel: Vec::new(),
+                has_limit: false,
+                limit_beg: 0,
+                limit_end: 0,
+                type_ctx,
+                cte_max_recursion_depth: 1000,
+                stmt_mem_tracker: Arc::clone(&stmt_mem),
+                stmt_disk_tracker: Arc::clone(&stmt_disk),
+                cor_cols: Vec::new(),
+                cor_col_hash_codes: Vec::new(),
+            })));
+            let mut cte = CTEExec::new(test_base(2, 100), producer);
+            exec::open(&ctx, &mut cte).await.unwrap();
+            let mut rows = drain_ints(&mut cte, &ctx).await.unwrap();
+            rows.sort();
+            expected.sort();
+            assert_eq!(rows, expected);
+            assert!(
+                stmt_disk.max_consumed() > 0,
+                "recursive UNION ALL CTE must spill under 16 KiB quota"
+            );
+            exec::close(&mut cte).await.unwrap();
+            lease.close().unwrap();
+            assert_eq!(stmt_mem.bytes_consumed(), 0);
+            assert_eq!(sess_mem.bytes_consumed(), 0);
+            assert_eq!(stmt_disk.bytes_consumed(), 0);
+        }
+
+        // 3. Recursive UNION DISTINCT CTE spill with deduplication across iterations.
+        {
+            let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+            let seed: Vec<Option<i64>> = (0..100).map(Some).collect();
+            let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) = make_quota_exec_ctx(16 << 10);
+            let lease = CteStorageLease::open(vec![new_field_type(TypeLonglong)], 100).unwrap();
+            // Advance by 50 each step (50% overlap per iteration) up to 2000 -> distinct 0..2000.
+            let rec = MockRecStepExec::new(Arc::clone(lease.iter_in_tbl()), 100, |x| {
+                if x + 50 < 2000 { Some(x + 50) } else { None }
+            });
+            let producer = Arc::new(AsyncMutex::new(CteProducer::new(CteProducerInit {
+                seed_exec: Some(Box::new(MockIntExec::new(vec![seed], 100))),
+                recursive_exec: Some(Box::new(rec)),
+                lease: Arc::clone(&lease),
+                is_distinct: true,
+                sel: (0..100).collect(),
+                has_limit: false,
+                limit_beg: 0,
+                limit_end: 0,
+                type_ctx,
+                cte_max_recursion_depth: 1000,
+                stmt_mem_tracker: Arc::clone(&stmt_mem),
+                stmt_disk_tracker: Arc::clone(&stmt_disk),
+                cor_cols: Vec::new(),
+                cor_col_hash_codes: Vec::new(),
+            })));
+            let mut cte = CTEExec::new(test_base(3, 100), producer);
+            exec::open(&ctx, &mut cte).await.unwrap();
+            let mut rows = drain_ints(&mut cte, &ctx).await.unwrap();
+            rows.sort();
+            let expected: Vec<Option<i64>> = (0..2000).map(Some).collect();
+            assert_eq!(rows, expected);
+            assert!(
+                stmt_disk.max_consumed() > 0,
+                "recursive UNION DISTINCT CTE must spill under 16 KiB quota"
+            );
+            exec::close(&mut cte).await.unwrap();
+            lease.close().unwrap();
+            assert_eq!(stmt_mem.bytes_consumed(), 0);
+            assert_eq!(sess_mem.bytes_consumed(), 0);
+            assert_eq!(stmt_disk.bytes_consumed(), 0);
+        }
+
+        // 4. EnableTmpStorageOnOOM = OFF returns 8175 cleanly.
+        {
+            let _off = crate::testutil::TmpStorageOomOffGuard::acquire().await;
+            let batches: Vec<Vec<Option<i64>>> = (0..40)
+                .map(|b| (0..100).map(|j| Some(b * 100 + j)).collect())
+                .collect();
+            let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) = make_quota_exec_ctx(16 << 10);
+            let lease = CteStorageLease::open(vec![new_field_type(TypeLonglong)], 100).unwrap();
+            let producer = Arc::new(AsyncMutex::new(CteProducer::new(CteProducerInit {
+                seed_exec: Some(Box::new(MockIntExec::new(batches, 100))),
+                recursive_exec: None,
+                lease: Arc::clone(&lease),
+                is_distinct: false,
+                sel: Vec::new(),
+                has_limit: false,
+                limit_beg: 0,
+                limit_end: 0,
+                type_ctx,
+                cte_max_recursion_depth: 1000,
+                stmt_mem_tracker: Arc::clone(&stmt_mem),
+                stmt_disk_tracker: Arc::clone(&stmt_disk),
+                cor_cols: Vec::new(),
+                cor_col_hash_codes: Vec::new(),
+            })));
+            let mut cte = CTEExec::new(test_base(4, 100), producer);
+            exec::open(&ctx, &mut cte).await.unwrap();
+            let err = drain_ints(&mut cte, &ctx).await.unwrap_err();
+            assert!(
+                err.to_string().starts_with("[executor:8175]"),
+                "expected 8175 when EnableTmpStorageOnOOM=OFF, got {err}"
+            );
+            exec::close(&mut cte).await.unwrap();
+            lease.close().unwrap();
+            assert_eq!(stmt_mem.bytes_consumed(), 0);
+            assert_eq!(sess_mem.bytes_consumed(), 0);
+            assert_eq!(stmt_disk.bytes_consumed(), 0);
+        }
+    }
+
+    /// D01.10 SP8: CTE ReadOnly-phase non-blocking background spill under BOTH `Topology::Steal`
+    /// and `Topology::NoSteal`. Producer materializes `res_tbl` below quota (zero write-phase
+    /// spill), marks it `ReadOnly`, then an external parent tracker pushes session memory past
+    /// quota while two `CTEExec` consumers read from `res_tbl` -> background `try_spawn_blocking`
+    /// spill frees memory with zero 8175, zero poll-stall, exact parity on both consumers,
+    /// non-zero disk peak, and zero leaks after `close()`.
+    #[test]
+    fn d0110_sp8_cte_readonly_background_spill_steal_and_nosteal() {
+        use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
+
+        for topology in [Topology::Steal, Topology::NoSteal] {
+            let rt = Runtime::new(RuntimeConfig {
+                topology,
+                worker_threads: 2,
+                ..RuntimeConfig::default()
+            })
+            .unwrap();
+            let pool = rt.pool().clone();
+
+            rt.block_on(async move {
+                let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+                let batches: Vec<Vec<Option<i64>>> = (0..40)
+                    .map(|b| (0..100).map(|j| Some(b * 100 + j)).collect())
+                    .collect();
+                let expected: Vec<Option<i64>> = (0..4000).map(Some).collect();
+
+                // 512 KiB quota: 4000 BIGINT rows consume ~40-64 KiB, well under quota during
+                // materialization (0 write-phase spill).
+                let quota: i64 = 512 << 10;
+                let (mut ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) =
+                    make_quota_exec_ctx(quota);
+                ctx.pool = Some(pool);
+                let lease =
+                    CteStorageLease::open(vec![new_field_type(TypeLonglong)], 100).unwrap();
+                let producer = Arc::new(AsyncMutex::new(CteProducer::new(CteProducerInit {
+                    seed_exec: Some(Box::new(MockIntExec::new(batches, 100))),
+                    recursive_exec: None,
+                    lease: Arc::clone(&lease),
+                    is_distinct: false,
+                    sel: Vec::new(),
+                    has_limit: false,
+                    limit_beg: 0,
+                    limit_end: 0,
+                    type_ctx,
+                    cte_max_recursion_depth: 1000,
+                    stmt_mem_tracker: Arc::clone(&stmt_mem),
+                    stmt_disk_tracker: Arc::clone(&stmt_disk),
+                    cor_cols: Vec::new(),
+                    cor_col_hash_codes: Vec::new(),
+                })));
+                let mut c1 = CTEExec::new(test_base(10, 100), Arc::clone(&producer));
+                let mut c2 = CTEExec::new(test_base(11, 100), Arc::clone(&producer));
+                exec::open(&ctx, &mut c1).await.unwrap();
+                exec::open(&ctx, &mut c2).await.unwrap();
+
+                // First Next materializes `res_tbl` under quota and transitions it to ReadOnly.
+                let mut chk = new_chunk_with_capacity(&[new_field_type(TypeLonglong)], 100);
+                exec::next(&ctx, &mut c1, &mut chk).await.unwrap();
+                assert_eq!(chk.num_rows(), 100, "topology={topology:?}");
+                assert_eq!(
+                    stmt_disk.max_consumed(),
+                    0,
+                    "topology={topology:?}: CTE res_tbl must stay under quota before parent pressure"
+                );
+                let mut rows1: Vec<Option<i64>> = (0..chk.num_rows())
+                    .map(|i| Some(chk.get_row(i).get_int64(0)))
+                    .collect();
+
+                // External parent operator pushes session memory past quota -> triggers ReadOnly
+                // background spill across the CTE action chain (`iter_in_tbl`, then `res_tbl`).
+                let parent_pressure = new_tracker(996, -1);
+                parent_pressure.attach_to(&sess_mem).unwrap();
+                // Push past quota even after `iter_in_tbl` (~37 KiB) spills, while staying under
+                // quota once `res_tbl` (~37 KiB) also spills.
+                parent_pressure.consume(quota - (16 << 10)).unwrap();
+                lease.iter_in_tbl().wait_for_in_flight_async().await;
+                // Second allocation after `iter_in_tbl` finishes spilling falls through to `res_tbl`.
+                parent_pressure.consume(1).unwrap();
+                lease.res_tbl().wait_for_in_flight_async().await;
+                assert!(
+                    lease.res_tbl().already_spilled_safe_for_test(),
+                    "topology={topology:?}: expected res_tbl to spill in ReadOnly phase"
+                );
+
+                // Both consumers drain all remaining rows cleanly from the spilled res_tbl.
+                rows1.extend(drain_ints(&mut c1, &ctx).await.unwrap());
+                let rows2 = drain_ints(&mut c2, &ctx).await.unwrap();
+                assert_eq!(rows1, expected, "topology={topology:?} consumer 1");
+                assert_eq!(rows2, expected, "topology={topology:?} consumer 2");
+                assert!(
+                    stmt_disk.max_consumed() > 0,
+                    "topology={topology:?}: expected ReadOnly CTE spill disk > 0"
+                );
+
+                exec::close(&mut c1).await.unwrap();
+                exec::close(&mut c2).await.unwrap();
+                lease.close_async().await.unwrap();
+                let _ = parent_pressure.replace_bytes_used(0);
+                let _ = parent_pressure.detach();
+                assert_eq!(stmt_mem.bytes_consumed(), 0, "topology={topology:?}");
+                assert_eq!(sess_mem.bytes_consumed(), 0, "topology={topology:?}");
+                assert_eq!(stmt_disk.bytes_consumed(), 0, "topology={topology:?}");
+            });
+        }
+    }
+
+    /// Rule 17 regression test for `#1291`: a 50,000-row recursive `UNION DISTINCT` CTE under a
+    /// `2 MiB` memory quota must spill `res_tbl`/`iter_in_tbl` to disk and return all 50,000
+    /// distinct rows instead of failing with `8175` (matching Go `pkg/executor/cte.go:250,664`,
+    /// where the non-spillable deduplication hash tables `hashTbl`/`chkHashTbl` are not charged
+    /// to `p.memTracker`).
+    #[tokio::test]
+    async fn issue_1291_recursive_union_distinct_2mb_quota_spills_without_8175() {
+        let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+        let total: i64 = 50_000;
+        let max_chunk_size: isize = 32;
+        let seed: Vec<Option<i64>> = vec![Some(1)];
+        let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) = make_quota_exec_ctx(2 << 20);
+        let lease =
+            CteStorageLease::open(vec![new_field_type(TypeLonglong)], max_chunk_size as usize)
+                .unwrap();
+        // Exact shape of Lydia's #1291 repro:
+        // `WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT n % 50000 + 1 FROM r WHERE n < 50000)`
+        let rec = MockRecStepExec::new(Arc::clone(lease.iter_in_tbl()), max_chunk_size, move |x| {
+            if x < total {
+                Some((x % total) + 1)
+            } else {
+                None
+            }
+        });
+        let producer = Arc::new(AsyncMutex::new(CteProducer::new(CteProducerInit {
+            seed_exec: Some(Box::new(MockIntExec::new(vec![seed], max_chunk_size))),
+            recursive_exec: Some(Box::new(rec)),
+            lease: Arc::clone(&lease),
+            is_distinct: true,
+            sel: (0..max_chunk_size as usize).collect(),
+            has_limit: false,
+            limit_beg: 0,
+            limit_end: 0,
+            type_ctx,
+            cte_max_recursion_depth: 60_000,
+            stmt_mem_tracker: Arc::clone(&stmt_mem),
+            stmt_disk_tracker: Arc::clone(&stmt_disk),
+            cor_cols: Vec::new(),
+            cor_col_hash_codes: Vec::new(),
+        })));
+        let mut cte = CTEExec::new(test_base(1291, max_chunk_size), producer);
+        exec::open(&ctx, &mut cte).await.unwrap();
+        let res = drain_ints(&mut cte, &ctx).await;
+        let killer_res = ctx.killer.handle_signal();
+        let post_consume = stmt_mem.consume(1);
+        let _ = stmt_mem.consume(-1);
+        killer_res.expect("#1291: killer must not have been tripped by 8175 under 2 MiB quota");
+        post_consume.expect("#1291: session memory must remain below 2 MiB quota");
+        let mut rows = res.expect(
+            "#1291: 50k recursive UNION DISTINCT CTE at 2 MiB must spill, not fail with 8175",
+        );
+        rows.sort();
+        let expected: Vec<Option<i64>> = (1..=total).map(Some).collect();
+        assert_eq!(rows.len(), expected.len());
+        assert_eq!(rows, expected);
+        assert!(
+            stmt_disk.max_consumed() > 0,
+            "expected res_tbl to spill to disk under 2 MiB quota"
+        );
+        exec::close(&mut cte).await.unwrap();
+        lease.close_async().await.unwrap();
+        assert_eq!(stmt_mem.bytes_consumed(), 0);
+        assert_eq!(sess_mem.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
     }
 }

@@ -2494,6 +2494,10 @@ impl FunctionClass for TidbMvccInfoFunctionClass {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Handle::block_on runs inside block_in_place on a multi-thread runtime"
+)]
 /// N3-safe sync bridge for `MvccStorage::get_mvcc_by_encoded_key` called from sync `evalString`.
 // glue: N3 sync bridge for MvccStorage::get_mvcc_by_encoded_key
 fn run_mvcc_sync<F>(fut: F) -> Result<MvccGetByKeyResponse, Error>

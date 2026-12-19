@@ -277,13 +277,44 @@ pub trait PartitionedTable: Table {
     -> Result<Option<Arc<crate::tables::partition::PartitionExpr>>, Error>;
 }
 
+pub use crate::tables::cache::{
+    ImmutableKvCache, ImmutableKvCacheBuilder, ImmutableKvCacheIter, ImmutableKvCacheRevIter,
+    MAX_CACHED_TABLE_LOAD_BYTES, TableCacheRuntime, TableSnapshotLoader,
+};
+pub use crate::tables::state_remote::{
+    CachedTableLockType, TableCacheMetaRow, TableCacheMetaStore, TableCacheMetaTxn,
+};
+
 /// CachedTable is a Table, and it has a UpdateLockForRead() method. UpdateLockForRead()
 /// according to the reasons for not meeting the read conditions, update the lock information,
 /// And at the same time reload data from the original table.
 ///
-/// Part 1 marker: Go's methods (`Init`, `TryReadFromCache`, `UpdateLockForRead`,
-/// `WriteLockAndKeepAlive`) come with `cache.go` in part 2 (blocked-by:D06.4).
-pub trait CachedTable: Table {}
+/// Write-path `WriteLockAndKeepAlive` is not ported on read-only nodes (`X`, Rule 11).
+pub trait CachedTable: Table {
+    /// Initializes the cached table with control-plane runtime dependencies (Go `CachedTable.Init`).
+    // glue: interface method CachedTable.Init
+    fn init(&self, runtime: Arc<TableCacheRuntime>) -> Result<(), Error>;
+
+    /// Lock-free read of the cached KV snapshot at `ts`. Returns `(Some(cache), false)` on a
+    /// cache hit, `(None, true)` while an async load is in flight under a valid lease, or
+    /// `(None, false)` on a miss/expired lease. Triggers background lease renewal when remaining
+    /// lease `<= lease_duration / 2`.
+    // glue: interface method CachedTable.TryReadFromCache
+    fn try_read_from_cache(
+        &self,
+        ts: u64,
+        lease_duration: std::time::Duration,
+    ) -> (Option<Arc<ImmutableKvCache>>, bool);
+
+    /// Asynchronously acquires/extends a `READ` lease on `mysql.table_cache_meta` and loads the
+    /// table snapshot on `ControlRuntime`. Returns immediately without blocking `ExecPool`.
+    // glue: interface method CachedTable.UpdateLockForRead
+    fn update_lock_for_read(&self, ts: u64, lease_duration: std::time::Duration);
+
+    /// Whether [`CachedTable::init`] has installed a [`TableCacheRuntime`].
+    // glue: diagnostic state check
+    fn is_initialized(&self) -> bool;
+}
 
 /// TableFromMeta builds a table.Table from *model.TableInfo. Currently, it is assigned to
 /// tables.TableFromMeta in tidb package's init function.

@@ -17,7 +17,11 @@ spec：[spec.md](spec.md)。状态截至 2026-11-14：第 1 部分进行中（�
 tracker 豁免理由写 "D06.4 part 2"。
 
 - 分区表：`tables/partition.go` 全部（`newPartitionedTable` 在第 1 部分是只做检查的桩，见 spec §3）、`BuildPartitionTableScanFromInfos`
-- 缓存表：`tables/cache.go`、`tables/state_remote.go`（`newCachedTable` 是标记桩；InfoSchema 中 `cachedTable.Init` 跳过）
+- 缓存表：`tables/cache.go`、`tables/state_remote.go`（详细设计与已定方案 A 的 C1–C4 切片见 [cached-table-spec.md](cached-table-spec.md) §2.1、§6）：
+  - [x] C1 读侧核心状态机（24 移植 + 11 写路径桩）、无内部 SQL 会话的 `mysql.table_cache_meta` KV 承载、`ImmutableKvCache`、`ControlRuntime` 隔离接线、InfoSchema 生命周期与系统变量/指标同步
+  - [ ] C2 `get_cache_table`、`CacheTableSnapshot`、`PointGet` / `BatchPointGet` 接线、`WithReturnCommitTS` 契约与 `ReadFromTableCacheCounter`
+  - [ ] C3 `LogicalUnionScan` / `PhysicalUnionScan` / `UnionScanExec`（`memTableReader`/`memIndexReader`/`memIndexLookUpReader`）缓存表范围与索引扫描、`IndexJoin` 内侧支持及全套 Go 对齐集成测试
+  - [ ] C4 `#559` 对照 Go TiDB `v8.5.8` 性能基准测试与报告（未达目标再单独开列存缓存 spec）
 - 临时表：`temptable/*`、`TempTableFromMeta`（桩）、`TemporaryTable.*`、`Allocators` 的 `AllocatorContext`
 - 索引读取辅助函数（索引读取路径，D10.2 / D12.1 用）：`index.GenIndexKey`、`getIndexedValue`、`FetchValues`、`fetchIndexRow`、`NeedRestoredData`、`BuildRowcodecColInfoForIndexColumns`、`BuildFieldTypesForIndexColumns`、`TryAppendCommonHandleRowcodecColInfos`、`GenIndexValueFromIndex`
 - 部分索引条件（规划器用）：`ExtractColumnsFromCondition`、`DedupIndexColumns`、`extractColumnsFromExpr`

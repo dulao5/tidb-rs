@@ -27,8 +27,8 @@ use tidb_base::gostd::url;
 use tidb_base::{Error, errors};
 use tidb_kv::Context;
 use tidb_kv::kv::{
-    Client, Driver, EtcdBackend, KvFuture, MvccInfo, MvccStorage, Oracle, Snapshot, Storage,
-    TlsConfig, Transaction, TxnOption,
+    Client, Driver, EtcdBackend, KvFuture, MvccInfo, MvccStorage, Oracle, RegionCacheStorage,
+    Snapshot, Storage, TlsConfig, Transaction, TxnOption,
 };
 use tidb_kv::version::{Version, new_version};
 use tidb_runtime::pool::ExecPool;
@@ -820,6 +820,11 @@ impl Storage for TikvStore {
         Some(self)
     }
 
+    // glue: N0 dependency inversion exposing RegionCacheStorage from TikvStore
+    fn as_region_cache_storage(&self) -> Option<&dyn RegionCacheStorage> {
+        Some(self)
+    }
+
     // glue: N0 dependency inversion exposing DiagStorage from TikvStore (D12.13 CSD1)
     fn diag_storage(&self) -> Option<&dyn tidb_kv::diag::DiagStorage> {
         Some(self)
@@ -828,6 +833,35 @@ impl Storage for TikvStore {
     // glue: downcasts Arc<dyn Storage> back to Arc<TikvStore>
     fn into_any_arc(self: Arc<Self>) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         Some(self)
+    }
+}
+
+impl RegionCacheStorage for TikvStore {
+    /// `s.GetRegionCache().LoadRegionsInKeyRange(bo, startKey, endKey)` with client-go's
+    /// `tikv.NewBackofferWithVars(context.Background(), maxSleep, nil)`: no session
+    /// cancellation, as Go's background context.
+    // glue: dispatch (Go tikv.KVStore.GetRegionCache().LoadRegionsInKeyRange)
+    fn load_regions_in_key_range<'a>(
+        &'a self,
+        max_sleep_ms: isize,
+        start_key: &'a tidb_kv::Key,
+        end_key: &'a tidb_kv::Key,
+    ) -> KvFuture<'a, Vec<tidb_kv::KeyRange>> {
+        Box::pin(async move {
+            let mut bo = backoff::tikv_new_backoffer_with_vars(max_sleep_ms, None);
+            let locs = self
+                .copr_store
+                .kv_store
+                .load_regions_in_key_range(&mut bo, &start_key.0, &end_key.0)
+                .await?;
+            Ok(locs
+                .into_iter()
+                .map(|l| tidb_kv::KeyRange {
+                    start_key: tidb_kv::Key(l.start_key),
+                    end_key: tidb_kv::Key(l.end_key),
+                })
+                .collect())
+        })
     }
 }
 

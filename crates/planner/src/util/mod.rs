@@ -16,6 +16,7 @@ pub mod null_misc;
 pub mod null_misc_builtins;
 pub mod optimizetrace;
 pub mod path;
+pub mod tablesampler;
 
 pub use byitem::ByItems;
 pub use handle_cols::{CommonHandleCols, HandleCols, IntHandleCols};

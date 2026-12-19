@@ -296,4 +296,63 @@ impl Partitions {
             Partitions::Compare(p) => p.tables.drain(..).map(KernelTable::Compare).collect(),
         }
     }
+
+    /// Whether every partition table is empty.
+    // glue: D01.10 SP7 skip spill preparation when worker holds no groups
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Partitions::Faithful(p) => p.tables.iter().all(GroupTable::is_empty),
+            Partitions::Flat(p, _) => p.tables.iter().all(GroupTable::is_empty),
+            Partitions::Compare(p) => p.tables.iter().all(GroupTable::is_empty),
+        }
+    }
+
+    /// Iterates every `(key, partial_results)` across all partition tables (`D01.10` SP7).
+    // glue: D01.10 SP7 iterate all partition tables for spill serialization
+    pub(crate) fn for_each_group<F>(&self, mut f: F) -> Result<(), tidb_base::Error>
+    where
+        F: FnMut(&[u8], &[crate::aggfuncs::PartialResult]) -> Result<(), tidb_base::Error>,
+    {
+        match self {
+            Partitions::Faithful(p) => {
+                for t in &p.tables {
+                    t.for_each_group(&mut f)?;
+                }
+            }
+            Partitions::Flat(p, _) => {
+                for t in &p.tables {
+                    t.for_each_group(&mut f)?;
+                }
+            }
+            Partitions::Compare(p) => {
+                for t in &p.tables {
+                    t.for_each_group(&mut f)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces every partition table with a fresh empty table in `alloc`, preserving
+    /// `final_concurrency` (`D01.10` SP7 post-spill clear).
+    // glue: D01.10 SP7 clear and reinitialize partialResultsMap after spilling
+    pub(crate) fn reset_empty(&mut self, alloc: ColAlloc) {
+        match self {
+            Partitions::Faithful(p) => {
+                for t in &mut p.tables {
+                    *t = t.new_like(alloc.clone());
+                }
+            }
+            Partitions::Flat(p, _) => {
+                for t in &mut p.tables {
+                    *t = t.new_like(alloc.clone());
+                }
+            }
+            Partitions::Compare(p) => {
+                for t in &mut p.tables {
+                    *t = t.new_like(alloc.clone());
+                }
+            }
+        }
+    }
 }

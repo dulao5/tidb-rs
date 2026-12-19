@@ -173,6 +173,10 @@ impl<T> Owned<T> {
 }
 
 /// Test helpers for the executors that use [`FinalDetach`].
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests: blocking waits on the test thread are fine"
+)]
 #[cfg(test)]
 pub(crate) mod testutil {
     use std::sync::Arc;

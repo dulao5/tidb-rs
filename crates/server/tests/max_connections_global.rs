@@ -186,7 +186,7 @@ impl QueryCtx for WireCtx {
         let up = UserPrivileges::new("", "", Arc::clone(&self.priv_handle));
         up.get_auth_plugin_for_connection(auth_user, auth_host)
     }
-    fn auth(
+    async fn auth(
         &mut self,
         user: &UserIdentity,
         auth_data: &[u8],
@@ -197,7 +197,7 @@ impl QueryCtx for WireCtx {
         let (auth_user, auth_host) = up
             .match_identity(&user.username, &user.hostname, true)
             .ok_or_else(|| errors::new("access denied"))?;
-        up.connection_verification(
+        up.connection_verification_async(
             user,
             &auth_user,
             &auth_host,
@@ -206,7 +206,8 @@ impl QueryCtx for WireCtx {
             None,
             is_unix_socket,
             None,
-        )?;
+        )
+        .await?;
         let mut bound = user.clone();
         bound.auth_username = auth_user;
         bound.auth_hostname = auth_host;

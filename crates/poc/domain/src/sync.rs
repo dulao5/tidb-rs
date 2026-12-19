@@ -460,6 +460,18 @@ impl SchemaSync {
                 domain.set_tidb_table(Arc::clone(table));
             }
             domain.set_ctrl_handle(ctrl_handle.clone());
+            if let Some(tikv_store) = Arc::clone(&storage)
+                .into_any_arc()
+                .and_then(|a| a.downcast::<tidb_store::driver::TikvStore>().ok())
+            {
+                let rt = tidb_store::cached_table::new_tikv_table_cache_runtime(
+                    tikv_store,
+                    domain.info_cache_arc(),
+                    ctrl_handle.clone(),
+                    domain.table_cache_shutdown_token(),
+                );
+                domain.set_table_cache_runtime(rt);
+            }
             domain.set_meta_read_policy(cfg.meta_read_policy.clone());
             domain.set_stats_lease(Some(cfg.stats_lease));
             domain

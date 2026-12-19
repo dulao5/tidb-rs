@@ -102,7 +102,7 @@ impl QueryCtx for BlockingCtx {
     fn auth_plugin_for_user(&self, _u: &str, _h: &str) -> Result<String, Error> {
         Ok(mysql::AuthNativePassword.to_owned())
     }
-    fn auth(
+    async fn auth(
         &mut self,
         _user: &UserIdentity,
         _auth_data: &[u8],
