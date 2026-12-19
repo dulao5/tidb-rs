@@ -1448,6 +1448,7 @@ fn main() {
                 cluster_tls: status_cluster_tls,
                 plaintext_health_check: tidb_cfg.status.plaintext_health_check,
                 shadow_mismatches,
+                log_file: tidb_cfg.log.file.file_log_config.filename.clone(),
             };
             let status_ctrl = ctrl_handle.clone();
             ctrl_handle.spawn(async move {

@@ -80,7 +80,7 @@ use tidb_planner::core::memtable_infoschema_extractor::{
     InfoSchemaTiDBCheckConstraintsExtractor, InfoSchemaViewsExtractor, parse_ids,
 };
 use tidb_planner::core::memtable_predicate_extractor::{
-    MemTablePredicateExtractor, TiKVRegionStatusExtractor,
+    MemTablePredicateExtractor, TableStorageStatsExtractor, TiKVRegionStatusExtractor,
 };
 use tidb_planner::core::plan_cache_utils::{InfoSchemaLookup, statement_table_names};
 use tidb_planner::core::planbuilder::{PlanBuilderOptNoExecution, new_plan_builder};
@@ -3948,6 +3948,210 @@ impl DeadlocksTableRetriever {
     }
 }
 
+/// Entry cached in [`TableStorageStatsRetriever::initial_tables`] (`pkg/executor/infoschema_reader.go:2407-2410`).
+struct InitialTable {
+    db: String,
+    table: Arc<TableInfo>,
+}
+
+/// `tableStorageStatsRetriever` reads `INFORMATION_SCHEMA.TABLE_STORAGE_STATS`
+/// (`pkg/executor/infoschema_reader.go:2361-2519`).
+pub(crate) struct TableStorageStatsRetriever {
+    table: Arc<TableInfo>,
+    output_cols: Vec<Arc<ColumnInfo>>,
+    retrieved: bool,
+    initialized: bool,
+    extractor: TableStorageStatsExtractor,
+    initial_tables: Vec<InitialTable>,
+    cur_table: usize,
+    is: InfoSchemaRef,
+    priv_mgr: Option<Arc<dyn PrivilegeManager>>,
+    active_roles: Vec<RoleIdentity>,
+    store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    helper: Option<tidb_store::driver::helper::Helper>,
+}
+
+impl TableStorageStatsRetriever {
+    // glue: constructor capturing session state in build_mem_table (N2)
+    pub(crate) fn new(
+        table: Arc<TableInfo>,
+        output_cols: Vec<Arc<ColumnInfo>>,
+        extractor: TableStorageStatsExtractor,
+        is: InfoSchemaRef,
+        priv_mgr: Option<Arc<dyn PrivilegeManager>>,
+        active_roles: Vec<RoleIdentity>,
+        store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    ) -> Self {
+        Self {
+            table,
+            output_cols,
+            retrieved: false,
+            initialized: false,
+            extractor,
+            initial_tables: Vec::new(),
+            cur_table: 0,
+            is,
+            priv_mgr,
+            active_roles,
+            store,
+            helper: None,
+        }
+    }
+
+    /// `tableStorageStatsRetriever.retrieve` (`pkg/executor/infoschema_reader.go:2374-2405`).
+    // go: tableStorageStatsRetriever.retrieve L2 (session/infoschema/privs/storage captured in build_mem_table, N2)
+    pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
+        if self.retrieved {
+            return Ok(Vec::new());
+        }
+        if !self.initialized {
+            self.initialize().await?;
+        }
+        if self.initial_tables.is_empty() || self.cur_table >= self.initial_tables.len() {
+            self.retrieved = true;
+            return Ok(Vec::new());
+        }
+
+        let rows = self.set_data_for_table_storage_stats().await?;
+        let table_col_len = self.table.columns.as_ref().map_or(0, Vec::len);
+        if self.output_cols.len() == table_col_len {
+            return Ok(rows);
+        }
+        let mut ret_rows = Vec::with_capacity(rows.len());
+        for full_row in rows {
+            let mut row = Vec::with_capacity(self.output_cols.len());
+            for col in &self.output_cols {
+                row.push(full_row[col.offset as usize].clone());
+            }
+            ret_rows.push(row);
+        }
+        Ok(ret_rows)
+    }
+
+    /// `tableStorageStatsRetriever.initialize` (`pkg/executor/infoschema_reader.go:2412-2478`).
+    // go: tableStorageStatsRetriever.initialize L2 (session/infoschema/privs/storage captured in build_mem_table, N2)
+    async fn initialize(&mut self) -> Result<(), Error> {
+        // If not specify the table_schema, return an error to avoid traverse all schemas and their tables.
+        if self.extractor.table_schema.is_empty() {
+            return Err(tidb_base::errors::new(
+                "Please add where clause to filter the column TABLE_SCHEMA. For example, where TABLE_SCHEMA = 'xxx' or where TABLE_SCHEMA in ('xxx', 'yyy')",
+            ));
+        }
+
+        // Filter the sys or memory schema.
+        let mut databases = Vec::new();
+        for schema in &self.extractor.table_schema {
+            if !tidb_infoschema::metadef::is_mem_db(schema) {
+                databases.push(schema.clone());
+            }
+        }
+
+        // Privilege checker.
+        let checker = |db: &str, table: &str| -> bool {
+            if let Some(pm) = &self.priv_mgr {
+                return pm.request_verification(
+                    &self.active_roles,
+                    db,
+                    table,
+                    "",
+                    mysql::AllPrivMask,
+                );
+            }
+            true
+        };
+
+        // Extract the tables to the initialTable.
+        for db in databases {
+            if self.extractor.table_name.is_empty() {
+                let tbs = self
+                    .is
+                    .schema_table_infos(Ctx::background(), &CIStr::new(&db))
+                    .await?
+                    .unwrap_or_default();
+                for tb in tbs {
+                    if checker(&db, &tb.name.l) {
+                        self.initial_tables.push(InitialTable {
+                            db: db.clone(),
+                            table: tb,
+                        });
+                    }
+                }
+            } else {
+                for tb_name in &self.extractor.table_name {
+                    if let Ok(tb) = self
+                        .is
+                        .table_by_name(Ctx::background(), &CIStr::new(&db), &CIStr::new(tb_name))
+                        .await
+                    {
+                        let meta = tb.meta();
+                        if checker(&db, &meta.name.l) {
+                            self.initial_tables.push(InitialTable {
+                                db: db.clone(),
+                                table: Arc::clone(meta),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cache the helper and return an error if PD unavailable.
+        let Some(store) = self
+            .store
+            .as_ref()
+            .filter(|s| s.diag_storage().is_some())
+            .cloned()
+        else {
+            return Err(tidb_base::errors::new(
+                "Information about TiKV region status can be gotten only when the storage is TiKV",
+            ));
+        };
+        let helper = tidb_store::driver::helper::Helper::from_storage(store);
+        let _ = helper.get_pd_addr().await?;
+        self.helper = Some(helper);
+        self.initialized = true;
+        Ok(())
+    }
+
+    /// `tableStorageStatsRetriever.setDataForTableStorageStats` (`pkg/executor/infoschema_reader.go:2480-2519`).
+    // go: tableStorageStatsRetriever.setDataForTableStorageStats L1
+    async fn set_data_for_table_storage_stats(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
+        let helper = self
+            .helper
+            .as_ref()
+            .ok_or_else(|| tidb_base::errors::new("helper not initialized"))?;
+        let mut rows = Vec::with_capacity(1024);
+        let mut count = 0usize;
+        while self.cur_table < self.initial_tables.len() && count < 1024 {
+            let tbl = &self.initial_tables[self.cur_table];
+            let mut tbl_ids = Vec::with_capacity(1);
+            tbl_ids.push(tbl.table.id);
+            if let Some(part_info) = tbl.table.get_partition_info() {
+                for part_def in part_info.definitions.iter().flatten() {
+                    tbl_ids.push(part_def.id);
+                }
+            }
+            for table_id in tbl_ids {
+                let stats = helper.get_pd_region_stats(table_id, false).await?;
+                let peer_count: i64 = stats.store_peer_count.values().copied().sum();
+                rows.push(vec![
+                    str_datum(&tbl.db),
+                    str_datum(&tbl.table.name.o),
+                    new_int_datum(table_id),
+                    new_int_datum(peer_count),
+                    new_int_datum(stats.count),
+                    new_int_datum(stats.empty_count),
+                    new_int_datum(stats.storage_size),
+                    new_int_datum(stats.storage_keys),
+                ]);
+            }
+            count += 1;
+            self.cur_table += 1;
+        }
+        Ok(rows)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6333,5 +6537,379 @@ mod tests {
         assert!(!rows[1][6].get_string().is_empty());
         assert_eq!(rows[2][0].get_string(), b"tiflash_write");
         assert!(ok_r.retrieve().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn csd2b_table_storage_stats_retriever_covers_filters_privs_partitions_and_projection() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem, DiagStorage,
+            DiagStoreMeta,
+        };
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+        use tidb_privilege::PrivilegeManager;
+
+        struct StatsMockStore {
+            responses: HashMap<String, DiagHttpResponse>,
+            seen_paths: Mutex<Vec<String>>,
+        }
+
+        impl DiagStorage for StatsMockStore {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(vec!["http://127.0.0.1:2379".to_owned()]) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                path: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                self.seen_paths.lock().unwrap().push(path.to_owned());
+                let resp = self
+                    .responses
+                    .get(path)
+                    .cloned()
+                    .unwrap_or(DiagHttpResponse {
+                        status: 404,
+                        body: b"not found".to_vec(),
+                    });
+                Box::pin(async move { Ok(resp) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+        }
+
+        impl Storage for StatsMockStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "stats-mock".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "stats-mock".to_owned()
+            }
+            fn describe(&self) -> String {
+                "stats-mock".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                Some(self)
+            }
+        }
+
+        struct AllowOnlyT1Priv;
+        impl PrivilegeManager for AllowOnlyT1Priv {
+            fn request_verification(
+                &self,
+                _: &[RoleIdentity],
+                db: &str,
+                table: &str,
+                _: &str,
+                _: mysql::PrivilegeType,
+            ) -> bool {
+                db == "test" && table == "t1"
+            }
+            fn request_verification_with_user(
+                &self,
+                db: &str,
+                table: &str,
+                _: &str,
+                _: mysql::PrivilegeType,
+                _: Option<&UserIdentity>,
+            ) -> bool {
+                db == "test" && table == "t1"
+            }
+            fn request_dynamic_verification(&self, _: &[RoleIdentity], _: &str, _: bool) -> bool {
+                false
+            }
+            fn request_dynamic_verification_with_user(
+                &self,
+                _: &str,
+                _: bool,
+                _: Option<&UserIdentity>,
+            ) -> bool {
+                false
+            }
+            fn db_is_visible(&self, _: &[RoleIdentity], _: &str) -> bool {
+                true
+            }
+        }
+
+        let t1 = Arc::new(TableInfo {
+            id: 100,
+            name: CIStr::new("T1"),
+            state: StatePublic,
+            ..TableInfo::default()
+        });
+        let tp = Arc::new(TableInfo {
+            id: 200,
+            name: CIStr::new("tp"),
+            state: StatePublic,
+            partition: Some(Box::new(PartitionInfo {
+                enable: true,
+                definitions: Some(vec![
+                    PartitionDefinition {
+                        id: 201,
+                        name: CIStr::new("p0"),
+                        ..PartitionDefinition::default()
+                    },
+                    PartitionDefinition {
+                        id: 202,
+                        name: CIStr::new("p1"),
+                        ..PartitionDefinition::default()
+                    },
+                ]),
+                ..PartitionInfo::default()
+            })),
+            ..TableInfo::default()
+        });
+        let mut db = DBInfo {
+            id: 10,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..DBInfo::default()
+        };
+        db.deprecated.tables = Some(vec![t1, tp]);
+        let mut builder = new_builder(None, None, new_data());
+        builder
+            .init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        let is: InfoSchemaRef = Arc::new(builder.build(u64::MAX).await);
+        let meta = Arc::clone(
+            is.table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new(tidb_infoschema::memtables::TableStorageStats),
+            )
+            .await
+            .unwrap()
+            .meta(),
+        );
+        let all_cols = meta.columns.clone().unwrap();
+
+        let stats_path = |tid: i64| -> String {
+            let start_key = tidb_tablecodec::encode_table_prefix(tid);
+            let end_key = start_key.clone().prefix_next();
+            let mut sk = Vec::new();
+            tidb_codec::bytes::encode_bytes(&mut sk, &start_key);
+            let mut ek = Vec::new();
+            tidb_codec::bytes::encode_bytes(&mut ek, &end_key);
+            let s = String::from_utf8_lossy(&tidb_base::gostd::url::query_escape(&sk)).into_owned();
+            let e = String::from_utf8_lossy(&tidb_base::gostd::url::query_escape(&ek)).into_owned();
+            format!("/pd/api/v1/stats/region?start_key={s}&end_key={e}")
+        };
+
+        let mut responses = HashMap::new();
+        responses.insert(
+            stats_path(100),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"count":2,"empty_count":1,"storage_size":3,"storage_keys":40,"store_peer_count":{"1":2,"2":2}}"#.to_vec(),
+            },
+        );
+        responses.insert(
+            stats_path(200),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"count":0,"empty_count":0,"storage_size":0,"storage_keys":0}"#.to_vec(),
+            },
+        );
+        responses.insert(
+            stats_path(201),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"count":1,"empty_count":0,"storage_size":7,"storage_keys":70,"store_peer_count":{"1":3}}"#.to_vec(),
+            },
+        );
+        responses.insert(
+            stats_path(202),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"count":2,"empty_count":1,"storage_size":8,"storage_keys":80,"store_peer_count":{"1":1,"2":2}}"#.to_vec(),
+            },
+        );
+        let store: Arc<dyn Storage> = Arc::new(StatsMockStore {
+            responses,
+            seen_paths: Mutex::new(Vec::new()),
+        });
+
+        // 1. Missing TABLE_SCHEMA -> exact Go error.
+        let mut no_schema = TableStorageStatsRetriever::new(
+            Arc::clone(&meta),
+            all_cols.clone(),
+            TableStorageStatsExtractor::default(),
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            Some(Arc::clone(&store)),
+        );
+        assert_eq!(
+            no_schema.retrieve().await.unwrap_err().to_string(),
+            "Please add where clause to filter the column TABLE_SCHEMA. For example, where TABLE_SCHEMA = 'xxx' or where TABLE_SCHEMA in ('xxx', 'yyy')"
+        );
+
+        // 2. Non-TiKV storage error.
+        let mut no_tikv = TableStorageStatsRetriever::new(
+            Arc::clone(&meta),
+            all_cols.clone(),
+            TableStorageStatsExtractor {
+                table_schema: ["test".to_owned()].into_iter().collect(),
+                ..TableStorageStatsExtractor::default()
+            },
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+        );
+        assert_eq!(
+            no_tikv.retrieve().await.unwrap_err().to_string(),
+            "Information about TiKV region status can be gotten only when the storage is TiKV"
+        );
+
+        // 3. MemDB schema filtered out -> 0 rows.
+        let mut mem_only = TableStorageStatsRetriever::new(
+            Arc::clone(&meta),
+            all_cols.clone(),
+            TableStorageStatsExtractor {
+                table_schema: ["information_schema".to_owned()].into_iter().collect(),
+                ..TableStorageStatsExtractor::default()
+            },
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            Some(Arc::clone(&store)),
+        );
+        assert!(mem_only.retrieve().await.unwrap().is_empty());
+
+        // 4. Schema + privilege check: only T1 visible (tp denied).
+        let mut priv_r = TableStorageStatsRetriever::new(
+            Arc::clone(&meta),
+            all_cols.clone(),
+            TableStorageStatsExtractor {
+                table_schema: ["test".to_owned()].into_iter().collect(),
+                ..TableStorageStatsExtractor::default()
+            },
+            Arc::clone(&is),
+            Some(Arc::new(AllowOnlyT1Priv)),
+            Vec::new(),
+            Some(Arc::clone(&store)),
+        );
+        let priv_rows = priv_r.retrieve().await.unwrap();
+        assert_eq!(priv_rows.len(), 1);
+        assert_eq!(priv_rows[0][0].get_string(), b"test");
+        assert_eq!(priv_rows[0][1].get_string(), b"T1");
+        assert_eq!(priv_rows[0][2].get_int64(), 100);
+        assert_eq!(priv_rows[0][3].get_int64(), 4);
+        assert_eq!(priv_rows[0][4].get_int64(), 2);
+        assert_eq!(priv_rows[0][5].get_int64(), 1);
+        assert_eq!(priv_rows[0][6].get_int64(), 3);
+        assert_eq!(priv_rows[0][7].get_int64(), 40);
+        assert!(priv_r.retrieve().await.unwrap().is_empty());
+
+        // 5. Partitioned table `tp` with output column projection `[TABLE_ID, PEER_COUNT, TABLE_SIZE]`.
+        let proj_cols = vec![
+            Arc::clone(&all_cols[2]),
+            Arc::clone(&all_cols[3]),
+            Arc::clone(&all_cols[6]),
+        ];
+        let mut part_r = TableStorageStatsRetriever::new(
+            meta,
+            proj_cols,
+            TableStorageStatsExtractor {
+                table_schema: ["test".to_owned()].into_iter().collect(),
+                table_name: ["tp".to_owned()].into_iter().collect(),
+                ..TableStorageStatsExtractor::default()
+            },
+            is,
+            None,
+            Vec::new(),
+            Some(store),
+        );
+        let part_rows = part_r.retrieve().await.unwrap();
+        assert_eq!(part_rows.len(), 3);
+        assert_eq!(
+            part_rows
+                .iter()
+                .map(|r| (r[0].get_int64(), r[1].get_int64(), r[2].get_int64()))
+                .collect::<Vec<_>>(),
+            vec![(200, 0, 0), (201, 3, 7), (202, 3, 8)]
+        );
+        assert!(part_r.retrieve().await.unwrap().is_empty());
     }
 }

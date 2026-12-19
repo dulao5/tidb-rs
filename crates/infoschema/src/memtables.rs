@@ -101,6 +101,10 @@ pub const TableClientErrorsSummaryByHost: &str = "CLIENT_ERRORS_SUMMARY_BY_HOST"
 pub const TableTiKVStoreStatus: &str = "TIKV_STORE_STATUS";
 /// TableTiKVRegionStatus is the string constant of infoschema table.
 pub const TableTiKVRegionStatus: &str = "TIKV_REGION_STATUS";
+/// TableTiKVRegionPeers is the string constant of infoschema table.
+pub const TableTiKVRegionPeers: &str = "TIKV_REGION_PEERS";
+/// TableStorageStats is a table that would be used to store the stats of table storage.
+pub const TableStorageStats: &str = "TABLE_STORAGE_STATS";
 /// TableTiDBServersInfo is the string constant of TiDB server information table.
 pub const TableTiDBServersInfo: &str = "TIDB_SERVERS_INFO";
 /// TableMetricTables is a table that contains all metrics table definition.
@@ -183,6 +187,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TableTiDBIndexes, InformationSchemaDBID + 34),
     (TableTiKVStoreStatus, InformationSchemaDBID + 37),
     (TableTiKVRegionStatus, InformationSchemaDBID + 39),
+    (TableTiKVRegionPeers, InformationSchemaDBID + 40),
     (TableTiDBServersInfo, InformationSchemaDBID + 41),
     (TableClusterInfo, InformationSchemaDBID + 42),
     (TableClusterConfig, InformationSchemaDBID + 43),
@@ -207,6 +212,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
         crate::cluster::ClusterTableStatementsSummaryHistory,
         InformationSchemaDBID + 62,
     ),
+    (TableStorageStats, InformationSchemaDBID + 63),
     (TableClientErrorsSummaryGlobal, InformationSchemaDBID + 67),
     (TableClientErrorsSummaryByUser, InformationSchemaDBID + 68),
     (TableClientErrorsSummaryByHost, InformationSchemaDBID + 69),
@@ -2086,6 +2092,62 @@ fn table_tikv_region_status_cols() -> Vec<columnInfo> {
     ]
 }
 
+/// `TableTiKVRegionPeersCols` (`pkg/infoschema/tables.go:1086-1094`, 7 columns).
+// glue: Go package-level var TableTiKVRegionPeersCols (pkg/infoschema/tables.go)
+fn table_tikv_region_peers_cols() -> Vec<columnInfo> {
+    let def_zero = || AnyValue::Value(tidb_base::gostd::json::Value::Int(0));
+    vec![
+        col("REGION_ID", mysql::TypeLonglong, 21),
+        col("PEER_ID", mysql::TypeLonglong, 21),
+        col("STORE_ID", mysql::TypeLonglong, 21),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_zero(),
+            ..col("IS_LEARNER", mysql::TypeTiny, 1)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_zero(),
+            ..col("IS_LEADER", mysql::TypeTiny, 1)
+        },
+        columnInfo {
+            deflt: def_zero(),
+            ..col("STATUS", mysql::TypeVarchar, 10)
+        },
+        columnInfo {
+            deflt: def_zero(),
+            ..col("DOWN_SECONDS", mysql::TypeLonglong, 21)
+        },
+    ]
+}
+
+/// `tableStorageStatsCols` (`pkg/infoschema/tables.go:1420-1429`, 8 columns).
+// glue: Go package-level var tableStorageStatsCols (pkg/infoschema/tables.go)
+fn table_storage_stats_cols() -> Vec<columnInfo> {
+    vec![
+        col("TABLE_SCHEMA", mysql::TypeVarchar, 64),
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        col("TABLE_ID", mysql::TypeLonglong, 21),
+        col("PEER_COUNT", mysql::TypeLonglong, 21),
+        columnInfo {
+            comment: "The region count of single replica of the table",
+            ..col("REGION_COUNT", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            comment: "The region count of single replica of the table",
+            ..col("EMPTY_REGION_COUNT", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            comment: "The disk usage(MB) of single replica of the table, if the table size is empty or less than 1MB, it would show 1MB ",
+            ..col("TABLE_SIZE", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            comment: "The count of keys of single replica of the table",
+            ..col("TABLE_KEYS", mysql::TypeLonglong, 21)
+        },
+    ]
+}
+
 /// `tableTiDBServersInfoCols` (`pkg/infoschema/tables.go:1104-1113`, 8 columns).
 // glue: Go package-level var tableTiDBServersInfoCols (pkg/infoschema/tables.go)
 fn table_tidb_servers_info_cols() -> Vec<columnInfo> {
@@ -2144,6 +2206,8 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             (TableTiDBIndexes, table_tidb_indexes_cols()),
             (TableTiKVStoreStatus, table_tikv_store_status_cols()),
             (TableTiKVRegionStatus, table_tikv_region_status_cols()),
+            (TableTiKVRegionPeers, table_tikv_region_peers_cols()),
+            (TableStorageStats, table_storage_stats_cols()),
             (TableTiDBServersInfo, table_tidb_servers_info_cols()),
             (TableClusterInfo, table_cluster_info_cols()),
             (TableClusterConfig, table_cluster_config_cols()),
@@ -3192,5 +3256,47 @@ mod tests {
             create_info_schema_table(Allocators::default(), None, Arc::new(reg_meta)).unwrap();
         assert!(reg_tbl.type_().is_virtual_table());
         assert!(!is_unported_information_schema_table("tikv_region_status"));
+    }
+
+    #[test]
+    fn csd2b_tikv_region_peers_and_table_storage_stats_meta_match_go() {
+        let peers_cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == TableTiKVRegionPeers)
+            .unwrap()
+            .1;
+        let mut peers_meta = build_table_meta(TableTiKVRegionPeers, peers_cols);
+        peers_meta.id = table_id(TableTiKVRegionPeers).unwrap();
+        assert_eq!(peers_meta.id, InformationSchemaDBID + 40);
+        let pcols = peers_meta.columns.as_ref().unwrap();
+        assert_eq!(pcols.len(), 7);
+        assert_eq!(pcols[0].name.o, "REGION_ID");
+        assert_eq!(pcols[3].field_type.get_flag(), mysql::NotNullFlag);
+        assert_eq!(pcols[4].field_type.get_flag(), mysql::NotNullFlag);
+        assert_eq!(pcols[5].field_type.get_flen(), 10);
+        assert_eq!(pcols[6].name.o, "DOWN_SECONDS");
+        let peers_tbl =
+            create_info_schema_table(Allocators::default(), None, Arc::new(peers_meta)).unwrap();
+        assert!(peers_tbl.type_().is_virtual_table());
+        assert!(!is_unported_information_schema_table("tikv_region_peers"));
+
+        let stats_cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == TableStorageStats)
+            .unwrap()
+            .1;
+        let mut stats_meta = build_table_meta(TableStorageStats, stats_cols);
+        stats_meta.id = table_id(TableStorageStats).unwrap();
+        assert_eq!(stats_meta.id, InformationSchemaDBID + 63);
+        let scols = stats_meta.columns.as_ref().unwrap();
+        assert_eq!(scols.len(), 8);
+        assert_eq!(scols[0].name.o, "TABLE_SCHEMA");
+        assert_eq!(scols[6].name.o, "TABLE_SIZE");
+        assert!(scols[6].comment.ends_with("1MB "));
+        assert_eq!(scols[7].name.o, "TABLE_KEYS");
+        let stats_tbl =
+            create_info_schema_table(Allocators::default(), None, Arc::new(stats_meta)).unwrap();
+        assert!(stats_tbl.type_().is_virtual_table());
+        assert!(!is_unported_information_schema_table("table_storage_stats"));
     }
 }

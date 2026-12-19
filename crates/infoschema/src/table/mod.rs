@@ -284,6 +284,7 @@ pub use crate::tables::cache::{
 pub use crate::tables::state_remote::{
     CachedTableLockType, TableCacheMetaRow, TableCacheMetaStore, TableCacheMetaTxn,
 };
+pub use tokio_util::sync::CancellationToken;
 
 /// CachedTable is a Table, and it has a UpdateLockForRead() method. UpdateLockForRead()
 /// according to the reasons for not meeting the read conditions, update the lock information,

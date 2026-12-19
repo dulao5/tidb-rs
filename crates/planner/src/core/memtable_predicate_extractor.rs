@@ -26,7 +26,7 @@ use tidb_types::field_name::FieldName;
 use tidb_types::field_type::new_field_type;
 
 use crate::base::PhysicalPlan;
-use crate::core::util::extract_string_from_string_set;
+use crate::core::util::{extract_string_from_string_set, extract_string_from_uint64_slice};
 use crate::planctx::PlanCtx;
 
 /// MemTablePredicateExtractor is used to extract some predicates from `WHERE` clause and push
@@ -587,6 +587,57 @@ impl ExtractHelper {
         }
     }
 
+    /// The comparisons `extractTimeRange` would take for `col_name` (`col op constant`, `op`
+    /// one of `>`, `>=`, `<`, `<=`, `=`), without converting the constant.
+    // glue: boundary of extractHelper.extractTimeRange (its datetime conversion is not ported)
+    fn has_time_range_predicate(
+        &self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: &[ExprRef],
+        col_name: &str,
+    ) -> bool {
+        let extract_cols = self.find_column(schema, names, col_name);
+        if extract_cols.is_empty() {
+            return false;
+        }
+        predicates.iter().any(|expr| {
+            let Some(f) = as_scalar_function(expr) else {
+                return false;
+            };
+            // getTimeFunctionName is getStringFunctionName for the time signatures.
+            matches!(
+                f.func_name.l.as_str(),
+                ast::GT | ast::GE | ast::LT | ast::LE | ast::EQ
+            ) && self
+                .extract_col_binary_op_cons_expr(ctx, &extract_cols, f)
+                .0
+                == col_name
+        })
+    }
+    /// `extractHelper.parseUint64` (`pkg/planner/core/memtable_predicate_extractor.go:634-646`).
+    /// Parses base-10 unsigned 64-bit integers from `uint64_set` (matching Go `strconv.ParseUint(k, 10, 64)`),
+    /// ignores unparseable entries, and returns the values sorted ascending.
+    // go: extractHelper.parseUint64 L1
+    pub(crate) fn parse_uint64(&self, uint64_set: &BTreeSet<Vec<u8>>) -> Vec<u64> {
+        let mut uint64s = Vec::with_capacity(uint64_set.len());
+        for k in uint64_set {
+            let Ok(s) = std::str::from_utf8(k) else {
+                continue;
+            };
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(v) = s.parse::<u64>() else {
+                continue;
+            };
+            uint64s.push(v);
+        }
+        uint64s.sort_unstable();
+        uint64s
+    }
+
     /// `extractHelper.getTimeFunctionName` (`memtable_predicate_extractor.go:490-505`).
     // go: extractHelper.getTimeFunctionName L1
     pub fn get_time_function_name(&self, f: &ScalarFunction) -> String {
@@ -694,36 +745,6 @@ impl ExtractHelper {
             }
         }
         (remained, start_time, end_time)
-    }
-
-    /// The comparisons `extractTimeRange` would take for `col_name` (`col op constant`, `op`
-    /// one of `>`, `>=`, `<`, `<=`, `=`), without converting the constant.
-    // glue: boundary of extractHelper.extractTimeRange (its datetime conversion is not ported)
-    fn has_time_range_predicate(
-        &self,
-        ctx: &PlanCtx<'_>,
-        schema: &Schema,
-        names: &[Arc<FieldName>],
-        predicates: &[ExprRef],
-        col_name: &str,
-    ) -> bool {
-        let extract_cols = self.find_column(schema, names, col_name);
-        if extract_cols.is_empty() {
-            return false;
-        }
-        predicates.iter().any(|expr| {
-            let Some(f) = as_scalar_function(expr) else {
-                return false;
-            };
-            // getTimeFunctionName is getStringFunctionName for the time signatures.
-            matches!(
-                f.func_name.l.as_str(),
-                ast::GT | ast::GE | ast::LT | ast::LE | ast::EQ
-            ) && self
-                .extract_col_binary_op_cons_expr(ctx, &extract_cols, f)
-                .0
-                == col_name
-        })
     }
 }
 
@@ -996,6 +1017,165 @@ impl MemTablePredicateExtractor for ClusterTableExtractor {
             r.push_str(&format!(
                 "instances:[{}], ",
                 extract_string_from_string_set(&self.instances)
+            ));
+        }
+        // remove the last ", " in the message info
+        if r.len() > 2 {
+            r.truncate(r.len() - 2);
+        }
+        r
+    }
+
+    // glue: M-IFACE
+    fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor> {
+        Box::new(self.clone())
+    }
+
+    // glue: M-IFACE
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// `TableStorageStatsExtractor` is used to extract `table_schema` and `table_name` predicates
+/// on `INFORMATION_SCHEMA.TABLE_STORAGE_STATS` (`pkg/planner/core/memtable_predicate_extractor.go:1388-1436`).
+#[derive(Clone, Debug, Default)]
+pub struct TableStorageStatsExtractor {
+    pub helper: ExtractHelper,
+    /// SkipRequest means the where clause is always false; no component request is needed.
+    pub skip_request: bool,
+    /// TableSchema represents the lowercased schema names extracted from predicates.
+    pub table_schema: BTreeSet<String>,
+    /// TableName represents the lowercased table names extracted from predicates.
+    pub table_name: BTreeSet<String>,
+}
+
+impl MemTablePredicateExtractor for TableStorageStatsExtractor {
+    /// Extract implements the MemTablePredicateExtractor Extract interface.
+    // go: TableStorageStatsExtractor.Extract L1
+    fn extract(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+    ) -> Result<Vec<ExprRef>, Error> {
+        // Extract the `table_schema` columns.
+        let (remained, schema_skip, table_schema) =
+            self.helper
+                .extract_col(ctx, schema, names, predicates, "table_schema", true);
+        // Extract the `table_name` columns.
+        let (remained, table_skip, table_name) =
+            self.helper
+                .extract_col(ctx, schema, names, remained, "table_name", true);
+        self.skip_request = schema_skip || table_skip;
+        if self.skip_request {
+            return Ok(Vec::new());
+        }
+        self.table_schema = table_schema
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        self.table_name = table_name
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        Ok(remained)
+    }
+
+    /// ExplainInfo implements base.MemTablePredicateExtractor interface.
+    // go: TableStorageStatsExtractor.ExplainInfo L1
+    fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
+        if self.skip_request {
+            return "skip_request: true".to_owned();
+        }
+        let mut r = String::new();
+        if !self.table_schema.is_empty() {
+            r.push_str(&format!(
+                "schema:[{}]",
+                extract_string_from_string_set(&self.table_schema)
+            ));
+        }
+        if !r.is_empty() && !self.table_name.is_empty() {
+            r.push_str(", ");
+        }
+        if !self.table_name.is_empty() {
+            r.push_str(&format!(
+                "table:[{}]",
+                extract_string_from_string_set(&self.table_name)
+            ));
+        }
+        r
+    }
+
+    // glue: M-IFACE
+    fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor> {
+        Box::new(self.clone())
+    }
+
+    // glue: M-IFACE
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// `TikvRegionPeersExtractor` is used to extract `region_id` and `store_id` predicates on
+/// `INFORMATION_SCHEMA.TIKV_REGION_PEERS` (`pkg/planner/core/memtable_predicate_extractor.go:1625-1676`).
+#[derive(Clone, Debug, Default)]
+pub struct TikvRegionPeersExtractor {
+    pub helper: ExtractHelper,
+    /// SkipRequest means the where clause is always false; no component request is needed.
+    pub skip_request: bool,
+    /// RegionIDs represents all region IDs to filter in PD to reduce network IO.
+    pub region_ids: Vec<u64>,
+    /// StoreIDs represents all store IDs to filter in PD to reduce network IO.
+    pub store_ids: Vec<u64>,
+}
+
+impl MemTablePredicateExtractor for TikvRegionPeersExtractor {
+    /// Extract implements the MemTablePredicateExtractor Extract interface.
+    // go: TikvRegionPeersExtractor.Extract L1
+    fn extract(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+    ) -> Result<Vec<ExprRef>, Error> {
+        // Extract the `region_id/store_id` columns.
+        let (remained, region_id_skip_request, region_ids) =
+            self.helper
+                .extract_col(ctx, schema, names, predicates, "region_id", false);
+        let (remained, store_id_skip_request, store_ids) = self
+            .helper
+            .extract_col(ctx, schema, names, remained, "store_id", false);
+        self.region_ids = self.helper.parse_uint64(&region_ids);
+        self.store_ids = self.helper.parse_uint64(&store_ids);
+
+        self.skip_request = region_id_skip_request || store_id_skip_request;
+        if self.skip_request {
+            return Ok(Vec::new());
+        }
+        Ok(remained)
+    }
+
+    /// ExplainInfo implements base.MemTablePredicateExtractor interface.
+    // go: TikvRegionPeersExtractor.ExplainInfo L1
+    fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
+        if self.skip_request {
+            return "skip_request:true".to_owned();
+        }
+        let mut r = String::new();
+        if !self.region_ids.is_empty() {
+            r.push_str(&format!(
+                "region_ids:[{}], ",
+                extract_string_from_uint64_slice(&self.region_ids)
+            ));
+        }
+        if !self.store_ids.is_empty() {
+            r.push_str(&format!(
+                "store_ids:[{}], ",
+                extract_string_from_uint64_slice(&self.store_ids)
             ));
         }
         // remove the last ", " in the message info
@@ -1570,5 +1750,189 @@ mod tests {
         assert!(rem_skip.is_empty());
         assert!(ex_skip.skip_request);
         assert_eq!(ex_skip.explain_info(&dummy_plan), "skip_request:true");
+    }
+
+    #[test]
+    fn csd2b_table_storage_stats_and_region_peers_extractors() {
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        let ctx = PlanCtx::new(
+            &mut vars,
+            tidb_sessionctx::exprstatic::new_expr_context(vec![]),
+        );
+        let bctx = tidb_sessionctx::exprstatic::new_expr_context(vec![]);
+        let dummy_plan = crate::core::physical_plans::PhysicalMemTable::default();
+
+        // 1. TableStorageStatsExtractor: schema + table (lowercased) & skip_request.
+        let s_col = Arc::new(Column {
+            unique_id: 1,
+            ret_type: Arc::new(new_field_type(mysql::TypeVarchar)),
+            ..Column::default()
+        });
+        let t_col = Arc::new(Column {
+            unique_id: 2,
+            ret_type: Arc::new(new_field_type(mysql::TypeVarchar)),
+            ..Column::default()
+        });
+        let ss_schema = new_schema(vec![Arc::clone(&s_col), Arc::clone(&t_col)]);
+        let ss_names = vec![
+            Arc::new(FieldName {
+                col_name: tidb_parser::model::CIStr::new("TABLE_SCHEMA"),
+                ..FieldName::default()
+            }),
+            Arc::new(FieldName {
+                col_name: tidb_parser::model::CIStr::new("TABLE_NAME"),
+                ..FieldName::default()
+            }),
+        ];
+        let s_expr: ExprRef = Arc::new(Expr::Column((*s_col).clone()));
+        let t_expr: ExprRef = Arc::new(Expr::Column((*t_col).clone()));
+        let p_schema = new_function(
+            &*bctx,
+            ast::In,
+            new_field_type(mysql::TypeTiny),
+            vec![
+                Arc::clone(&s_expr),
+                bytes_const(b"Test"),
+                bytes_const(b"MYSQL"),
+            ],
+        )
+        .unwrap();
+        let p_table = new_function(
+            &*bctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&t_expr), bytes_const(b"T1")],
+        )
+        .unwrap();
+        let mut ex_ss = TableStorageStatsExtractor::default();
+        let rem = ex_ss
+            .extract(&ctx, &ss_schema, &ss_names, vec![p_schema, p_table])
+            .unwrap();
+        assert!(rem.is_empty());
+        assert!(!ex_ss.skip_request);
+        assert_eq!(
+            ex_ss.explain_info(&dummy_plan),
+            r#"schema:["mysql","test"], table:["t1"]"#
+        );
+
+        let p_s1 = new_function(
+            &*bctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&s_expr), bytes_const(b"a")],
+        )
+        .unwrap();
+        let p_s2 = new_function(
+            &*bctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![s_expr, bytes_const(b"b")],
+        )
+        .unwrap();
+        let mut ex_ss_skip = TableStorageStatsExtractor::default();
+        let rem_skip = ex_ss_skip
+            .extract(&ctx, &ss_schema, &ss_names, vec![p_s1, p_s2])
+            .unwrap();
+        assert!(rem_skip.is_empty());
+        assert!(ex_ss_skip.skip_request);
+        assert_eq!(ex_ss_skip.explain_info(&dummy_plan), "skip_request: true");
+
+        // 2. TikvRegionPeersExtractor: region_ids + store_ids, lexicographic ExplainInfo, invalid uint64 ignored, skip_request:true.
+        let r_col = Arc::new(Column {
+            unique_id: 11,
+            ret_type: Arc::new(new_field_type(mysql::TypeLonglong)),
+            ..Column::default()
+        });
+        let st_col = Arc::new(Column {
+            unique_id: 12,
+            ret_type: Arc::new(new_field_type(mysql::TypeLonglong)),
+            ..Column::default()
+        });
+        let rp_schema = new_schema(vec![Arc::clone(&r_col), Arc::clone(&st_col)]);
+        let rp_names = vec![
+            Arc::new(FieldName {
+                col_name: tidb_parser::model::CIStr::new("REGION_ID"),
+                ..FieldName::default()
+            }),
+            Arc::new(FieldName {
+                col_name: tidb_parser::model::CIStr::new("STORE_ID"),
+                ..FieldName::default()
+            }),
+        ];
+        let r_expr: ExprRef = Arc::new(Expr::Column((*r_col).clone()));
+        let st_expr: ExprRef = Arc::new(Expr::Column((*st_col).clone()));
+        let int_const = |v: i64| -> ExprRef {
+            Arc::new(Expr::Constant(Constant::new(
+                new_int_datum(v),
+                new_field_type(mysql::TypeLonglong),
+            )))
+        };
+        let p_reg = new_function(
+            &*bctx,
+            ast::In,
+            new_field_type(mysql::TypeTiny),
+            vec![
+                Arc::clone(&r_expr),
+                int_const(10),
+                int_const(2),
+                int_const(-5),
+            ],
+        )
+        .unwrap();
+        let p_store = new_function(
+            &*bctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&st_expr), int_const(4)],
+        )
+        .unwrap();
+        let mut ex_rp = TikvRegionPeersExtractor::default();
+        let rem_rp = ex_rp
+            .extract(&ctx, &rp_schema, &rp_names, vec![p_reg, p_store])
+            .unwrap();
+        assert!(rem_rp.is_empty());
+        assert!(!ex_rp.skip_request);
+        assert_eq!(ex_rp.region_ids, vec![2, 10]);
+        assert_eq!(ex_rp.store_ids, vec![4]);
+        // extractStringFromUint64Slice sorts stringified digits lexicographically ("10,2").
+        assert_eq!(
+            ex_rp.explain_info(&dummy_plan),
+            "region_ids:[10,2], store_ids:[4]"
+        );
+
+        // parse_uint64 rejects non-digit strings (including Go-rejected "+7" and "-5").
+        let raw_set: BTreeSet<Vec<u8>> = [
+            b"10".to_vec(),
+            b"2".to_vec(),
+            b"+7".to_vec(),
+            b"-5".to_vec(),
+            b"abc".to_vec(),
+            b"".to_vec(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(ExtractHelper::default().parse_uint64(&raw_set), vec![2, 10]);
+
+        let p_r1 = new_function(
+            &*bctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&r_expr), int_const(1)],
+        )
+        .unwrap();
+        let p_r2 = new_function(
+            &*bctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![r_expr, int_const(2)],
+        )
+        .unwrap();
+        let mut ex_rp_skip = TikvRegionPeersExtractor::default();
+        let rem_rp_skip = ex_rp_skip
+            .extract(&ctx, &rp_schema, &rp_names, vec![p_r1, p_r2])
+            .unwrap();
+        assert!(rem_rp_skip.is_empty());
+        assert!(ex_rp_skip.skip_request);
+        assert_eq!(ex_rp_skip.explain_info(&dummy_plan), "skip_request:true");
     }
 }

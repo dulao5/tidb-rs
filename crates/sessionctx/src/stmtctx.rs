@@ -487,7 +487,8 @@ pub struct StatementContext {
     /// SetVarHintRestore record the variables that need to be restored after the statement.
     pub set_var_hint_restore: Option<HashMap<String, String>>,
     /// ReadFromTableCache indicates whether the statement is read from table cache.
-    pub read_from_table_cache: bool,
+    /// Written during executor build (including inner workers) through the shared statement context.
+    pub read_from_table_cache: AtomicBool,
     /// InVerboseExplain indicates the statement is "explain format='verbose' ...".
     pub in_verbose_explain: bool,
     /// EnableOptimizeTrace indicates whether enable optimizer trace by 'trace plan statement'
@@ -700,7 +701,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         task_map_bak_ts: 0,
         stmt_cache: Arc::new(Mutex::new(StmtCache::default())),
         set_var_hint_restore: None,
-        read_from_table_cache: false,
+        read_from_table_cache: AtomicBool::new(false),
         in_verbose_explain: false,
         enable_optimize_trace: false,
         enable_optimizer_ce_trace: false,
@@ -1062,7 +1063,7 @@ impl StatementContext {
         lock(stmt_cache).reset();
         *stmt_cache = Arc::new(Mutex::new(StmtCache::default()));
         *set_var_hint_restore = None;
-        *read_from_table_cache = false;
+        read_from_table_cache.store(false, Ordering::SeqCst);
         *in_verbose_explain = false;
         *enable_optimize_trace = false;
         *enable_optimizer_ce_trace = false;
