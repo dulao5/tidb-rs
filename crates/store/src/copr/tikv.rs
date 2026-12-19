@@ -316,6 +316,17 @@ pub trait ClientHelper: Send + Sync + 'static {
         stale_read: tikv_client::CopStaleRead,
     ) -> impl Future<Output = Result<(coprocessor::Response, Option<RPCContext>, String), Error>> + Send;
 
+    /// Direct `tikvrpc.CmdCop` sent to a TiDB node's status gRPC endpoint (`EndpointType::TiDB`,
+    /// `store_addr = "ip:status_port"`), returning `(resp, Some(synthetic_rpc_ctx), store_addr)`.
+    // go-l3: ADR-0008 client-go txnkv/txnsnapshot ClientHelper.SendReqCtx (EndpointType::TiDB)
+    fn send_tidb_cop_req(
+        &self,
+        bo: &mut Self::Backoffer,
+        req: coprocessor::Request,
+        store_addr: &str,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<(coprocessor::Response, Option<RPCContext>, String), Error>> + Send;
+
     /// `ClientHelper.ResolveLocksWithOpts` for the locks of `lock_info` (a shared-lock
     /// wrapper through its members), then `bo.BackoffWithMaxSleepTxnLockFast(msBeforeExpired)`
     /// while a lock is alive: the two steps of `copIteratorWorker.handleLockErr` after the
