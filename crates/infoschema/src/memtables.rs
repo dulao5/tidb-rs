@@ -97,6 +97,10 @@ pub const TableClientErrorsSummaryGlobal: &str = "CLIENT_ERRORS_SUMMARY_GLOBAL";
 pub const TableClientErrorsSummaryByUser: &str = "CLIENT_ERRORS_SUMMARY_BY_USER";
 /// TableClientErrorsSummaryByHost is the string constant of client errors summary by host table.
 pub const TableClientErrorsSummaryByHost: &str = "CLIENT_ERRORS_SUMMARY_BY_HOST";
+/// TableTiDBHotRegions is the string constant of infoschema table.
+pub const TableTiDBHotRegions: &str = "TIDB_HOT_REGIONS";
+/// TableTiDBHotRegionsHistory is the string constant of infoschema table.
+pub const TableTiDBHotRegionsHistory: &str = "TIDB_HOT_REGIONS_HISTORY";
 /// TableTiKVStoreStatus is the string constant of infoschema table.
 pub const TableTiKVStoreStatus: &str = "TIKV_STORE_STATUS";
 /// TableTiKVRegionStatus is the string constant of infoschema table.
@@ -185,6 +189,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     ),
     (TableProcesslist, InformationSchemaDBID + 33),
     (TableTiDBIndexes, InformationSchemaDBID + 34),
+    (TableTiDBHotRegions, InformationSchemaDBID + 36),
     (TableTiKVStoreStatus, InformationSchemaDBID + 37),
     (TableTiKVRegionStatus, InformationSchemaDBID + 39),
     (TableTiKVRegionPeers, InformationSchemaDBID + 40),
@@ -231,6 +236,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
         crate::cluster::ClusterTableStatementsSummaryEvicted,
         InformationSchemaDBID + 76,
     ),
+    (TableTiDBHotRegionsHistory, InformationSchemaDBID + 78),
     (TablePlacementPolicies, InformationSchemaDBID + 79),
     (TableTrxSummary, InformationSchemaDBID + 80),
     (
@@ -2030,6 +2036,58 @@ fn table_runaway_watches_cols() -> Vec<columnInfo> {
     ]
 }
 
+/// `TableTiDBHotRegionsCols` (`pkg/infoschema/tables.go:980-991`, 10 columns).
+// glue: Go package-level var TableTiDBHotRegionsCols (pkg/infoschema/tables.go)
+fn table_tidb_hot_regions_cols() -> Vec<columnInfo> {
+    vec![
+        col("TABLE_ID", mysql::TypeLonglong, 21),
+        col("INDEX_ID", mysql::TypeLonglong, 21),
+        col("DB_NAME", mysql::TypeVarchar, 64),
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        col("INDEX_NAME", mysql::TypeVarchar, 64),
+        col("REGION_ID", mysql::TypeLonglong, 21),
+        col("TYPE", mysql::TypeVarchar, 64),
+        col("MAX_HOT_DEGREE", mysql::TypeLonglong, 21),
+        col("REGION_COUNT", mysql::TypeLonglong, 21),
+        col("FLOW_BYTES", mysql::TypeLonglong, 21),
+    ]
+}
+
+/// `TableTiDBHotRegionsHistoryCols` (`pkg/infoschema/tables.go:994-1011`, 16 columns).
+// glue: Go package-level var TableTiDBHotRegionsHistoryCols (pkg/infoschema/tables.go)
+fn table_tidb_hot_regions_history_cols() -> Vec<columnInfo> {
+    let def_zero = || AnyValue::Value(tidb_base::gostd::json::Value::Int(0));
+    vec![
+        columnInfo {
+            decimal: 6,
+            ..col("UPDATE_TIME", mysql::TypeTimestamp, 26)
+        },
+        col("DB_NAME", mysql::TypeVarchar, 64),
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        col("TABLE_ID", mysql::TypeLonglong, 21),
+        col("INDEX_NAME", mysql::TypeVarchar, 64),
+        col("INDEX_ID", mysql::TypeLonglong, 21),
+        col("REGION_ID", mysql::TypeLonglong, 21),
+        col("STORE_ID", mysql::TypeLonglong, 21),
+        col("PEER_ID", mysql::TypeLonglong, 21),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_zero(),
+            ..col("IS_LEARNER", mysql::TypeTiny, 1)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_zero(),
+            ..col("IS_LEADER", mysql::TypeTiny, 1)
+        },
+        col("TYPE", mysql::TypeVarchar, 64),
+        col("HOT_DEGREE", mysql::TypeLonglong, 21),
+        col("FLOW_BYTES", mysql::TypeDouble, 22),
+        col("KEY_RATE", mysql::TypeDouble, 22),
+        col("QUERY_RATE", mysql::TypeDouble, 22),
+    ]
+}
+
 /// `TableTiKVStoreStatusCols` (`pkg/infoschema/tables.go:1022-1042`, 19 columns).
 // glue: Go package-level var TableTiKVStoreStatusCols (pkg/infoschema/tables.go)
 fn table_tikv_store_status_cols() -> Vec<columnInfo> {
@@ -2204,6 +2262,11 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             ),
             (TableProcesslist, table_processlist_cols()),
             (TableTiDBIndexes, table_tidb_indexes_cols()),
+            (TableTiDBHotRegions, table_tidb_hot_regions_cols()),
+            (
+                TableTiDBHotRegionsHistory,
+                table_tidb_hot_regions_history_cols(),
+            ),
             (TableTiKVStoreStatus, table_tikv_store_status_cols()),
             (TableTiKVRegionStatus, table_tikv_region_status_cols()),
             (TableTiKVRegionPeers, table_tikv_region_peers_cols()),
@@ -3256,6 +3319,46 @@ mod tests {
             create_info_schema_table(Allocators::default(), None, Arc::new(reg_meta)).unwrap();
         assert!(reg_tbl.type_().is_virtual_table());
         assert!(!is_unported_information_schema_table("tikv_region_status"));
+    }
+
+    #[test]
+    fn csd4_hot_regions_meta_match_go() {
+        let hot_cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == TableTiDBHotRegions)
+            .unwrap()
+            .1;
+        let mut hot_meta = build_table_meta(TableTiDBHotRegions, hot_cols);
+        hot_meta.id = table_id(TableTiDBHotRegions).unwrap();
+        assert_eq!(hot_meta.id, InformationSchemaDBID + 36);
+        assert_eq!(hot_meta.columns.as_ref().unwrap().len(), 10);
+        assert_eq!(hot_meta.columns.as_ref().unwrap()[9].name.o, "FLOW_BYTES");
+        let hot_tbl =
+            create_info_schema_table(Allocators::default(), None, Arc::new(hot_meta)).unwrap();
+        assert!(hot_tbl.type_().is_virtual_table());
+        assert!(!is_unported_information_schema_table("tidb_hot_regions"));
+
+        let hist_cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == TableTiDBHotRegionsHistory)
+            .unwrap()
+            .1;
+        let mut hist_meta = build_table_meta(TableTiDBHotRegionsHistory, hist_cols);
+        hist_meta.id = table_id(TableTiDBHotRegionsHistory).unwrap();
+        assert_eq!(hist_meta.id, InformationSchemaDBID + 78);
+        let hcols = hist_meta.columns.as_ref().unwrap();
+        assert_eq!(hcols.len(), 16);
+        assert_eq!(hcols[0].field_type.get_type(), mysql::TypeTimestamp);
+        assert_eq!(hcols[0].field_type.get_decimal(), 6);
+        assert_eq!(hcols[9].field_type.get_flag(), mysql::NotNullFlag);
+        assert_eq!(hcols[10].field_type.get_flag(), mysql::NotNullFlag);
+        assert_eq!(hcols[13].field_type.get_type(), mysql::TypeDouble);
+        let hist_tbl =
+            create_info_schema_table(Allocators::default(), None, Arc::new(hist_meta)).unwrap();
+        assert!(hist_tbl.type_().is_virtual_table());
+        assert!(!is_unported_information_schema_table(
+            "tidb_hot_regions_history"
+        ));
     }
 
     #[test]
