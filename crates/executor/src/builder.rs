@@ -1722,9 +1722,15 @@ impl ExecutorBuilder {
                 | T::CreateView
                 | T::CreateSequence
                 | T::CreateDatabase
+                | T::CreatePlacementPolicy
+                | T::CreateResourceGroup
+                | T::CreateUser
                 | T::Databases
+                | T::Engines
+                | T::Config
                 | T::OpenTables
                 | T::Tables
+                | T::TableStatus
                 | T::Columns
                 | T::Index
                 | T::Charset
@@ -1735,14 +1741,21 @@ impl ExecutorBuilder {
                 | T::Grants
                 | T::Builtins
                 | T::Bindings
+                | T::BindingCacheStatus
+                | T::StatsMeta
+                | T::StatsHealthy
+                | T::StatsExtended
                 | T::StatsLocked
                 | T::StatsHistograms
                 | T::StatsBuckets
                 | T::StatsTopN
+                | T::HistogramsInFlight
+                | T::AnalyzeStatus
+                | T::ColumnStatsUsage
         ) {
             return None;
         }
-        if v.contents.tp == T::Tables
+        if matches!(v.contents.tp, T::Tables | T::TableStatus)
             && v.contents
                 .db_name
                 .eq_ignore_ascii_case("information_schema")
@@ -1874,9 +1887,140 @@ impl ExecutorBuilder {
         let pm = plan_ctx.privilege_manager;
         let stats_handle = plan_ctx.stats_handle;
         let domain_is = sctx.get_domain_info_schema();
+        let store = sctx.get_store();
+        let table_status_is = if v.contents.tp == T::TableStatus {
+            let mut snapshot_ts = 0u64;
+            if sctx.txn_valid_and_internal().0 {
+                match sctx.txn_start_ts() {
+                    Ok(Some(ts)) => snapshot_ts = ts,
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.err = Some(err);
+                        return None;
+                    }
+                }
+            }
+            let sess_snap = sctx.get_session_vars().snapshot_ts;
+            if sess_snap != 0 {
+                snapshot_ts = sess_snap;
+            }
+            if snapshot_ts != 0 {
+                match sctx.get_snapshot_info_schema(snapshot_ts).await {
+                    Ok(is_opt) => is_opt,
+                    Err(err) => {
+                        self.err = Some(err);
+                        return None;
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let cluster_config_ctx = if v.contents.tp == T::Config {
+            let has_config_priv = tidb_planner::core::logical_plan_builder::has_priv(
+                pm.as_deref(),
+                &active_roles,
+                tidb_base::mysql::ConfigPriv,
+            );
+            let topo = if has_config_priv {
+                match crate::memtable_reader::fetch_cluster_topology(sctx).await {
+                    Ok(t) => t,
+                    Err(err) => {
+                        self.err = Some(err);
+                        return None;
+                    }
+                }
+            } else {
+                crate::cluster_info::ClusterTopologyInput::default()
+            };
+            Some((has_config_priv, topo))
+        } else {
+            None
+        };
+        let analyze_jobs = if v.contents.tp == T::AnalyzeStatus {
+            match sctx.fetch_analyze_jobs().await {
+                Ok(jobs) => Some(jobs),
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let column_stats_usage = if v.contents.tp == T::ColumnStatsUsage {
+            match sctx.fetch_column_stats_usage().await {
+                Ok(rows) => Some(rows),
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let binding_cache_status = if v.contents.tp == T::BindingCacheStatus {
+            match sctx.fetch_binding_cache_status().await {
+                Ok((in_cache, in_table, mem_capacity)) => {
+                    let entries = match sctx.get_all_global_bindings().await {
+                        Ok(entries) => entries,
+                        Err(err) => {
+                            self.err = Some(err);
+                            return None;
+                        }
+                    };
+                    let mem_usage = crate::show::calc_bind_cache_mem_usage(&entries);
+                    Some((in_cache, in_table, mem_usage, mem_capacity))
+                }
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let show_create_user = if v.contents.tp == T::CreateUser
+            && let (Some(checker), Some(u)) = (&pm, &v.contents.user)
+            && (u.current_user
+                || checker.request_verification(
+                    &active_roles,
+                    tidb_base::mysql::SystemDB,
+                    tidb_base::mysql::UserTable,
+                    "",
+                    tidb_base::mysql::SelectPriv,
+                )) {
+            let (lookup_user, lookup_host) = if u.current_user {
+                match &session_user {
+                    Some(su) => (su.auth_username.clone(), su.auth_hostname.clone()),
+                    None => (u.username.clone(), u.hostname.clone()),
+                }
+            } else {
+                (u.username.clone(), u.hostname.clone())
+            };
+            match sctx
+                .fetch_show_create_user(&lookup_user, &lookup_host)
+                .await
+            {
+                Ok(entry) => entry,
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
         if matches!(
             v.contents.tp,
-            T::StatsHistograms | T::StatsBuckets | T::StatsTopN
+            T::StatsMeta
+                | T::StatsHealthy
+                | T::StatsExtended
+                | T::StatsHistograms
+                | T::StatsBuckets
+                | T::StatsTopN
         ) && let (Some(h), Some(is)) = (&stats_handle, domain_is.as_ref().or(self.is.as_ref()))
         {
             let _ = h.update(is).await;
@@ -1914,7 +2058,14 @@ impl ExecutorBuilder {
             .with_global_bindings(prechecked_bindings)
             .with_dynamic_partition_prune(dynamic_partition_prune)
             .with_domain_info_schema(domain_is)
-            .with_hypo_indexes(hypo_indexes),
+            .with_hypo_indexes(hypo_indexes)
+            .with_store(store)
+            .with_table_status_is(table_status_is)
+            .with_cluster_config_ctx(cluster_config_ctx)
+            .with_analyze_jobs(analyze_jobs)
+            .with_column_stats_usage(column_stats_usage)
+            .with_show_create_user(show_create_user)
+            .with_binding_cache_status(binding_cache_status),
         ))
     }
 

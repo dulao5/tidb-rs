@@ -12,6 +12,7 @@
 
 pub mod analyze_jobs;
 pub mod bind_info;
+pub mod column_stats_usage;
 pub mod domain;
 pub mod domain_sysvars;
 pub mod infosync;
@@ -34,6 +35,9 @@ pub use bind_info::{
     BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK, BindInfoCache, BindInfoRow, BindInfoSnapshot,
     DEFAULT_BIND_INFO_LEASE, load_bind_info_snapshot, load_bind_info_snapshot_with_loc,
     parse_bind_info_lease,
+};
+pub use column_stats_usage::{
+    ColumnStatsUsageRow, decode_column_stats_usage_row, load_column_stats_usage,
 };
 pub use domain::{
     AcquireServerIdFn, DEFAULT_SCHEMA_LEASE, DEFAULT_SCHEMA_RELOAD_INTERVAL, DEFAULT_STATS_LEASE,
@@ -85,7 +89,10 @@ pub use upgrade_guard::{
     classify_systable_error, classify_systable_error_msg, decode_and_validate_core_systable,
     extract_core_systable_from_error, validate_core_systable_schema,
 };
-pub use user_attributes::{UserAttributeRow, decode_user_attributes_row, load_user_attributes};
+pub use user_attributes::{
+    ShowCreateUserRow, UserAttributeRow, decode_show_create_user_row, decode_user_attributes_row,
+    load_show_create_user, load_user_attributes,
+};
 
 /// Serializes unit tests in this crate that mutate or assert on process-global state
 /// (`EnableMDL`, `maxDeltaSchemaCount`, retry atomics, and Prometheus metrics).

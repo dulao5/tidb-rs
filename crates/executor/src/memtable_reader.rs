@@ -267,8 +267,8 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
     )
 }
 
-// glue: prefetches etcd-backed TiDB/TiProxy/TiCDC topology in build_mem_table (N2)
-async fn fetch_cluster_topology(
+// glue: prefetches etcd-backed TiDB/TiProxy/TiCDC topology in build_mem_table / build_show (N2)
+pub(crate) async fn fetch_cluster_topology(
     sctx: &mut dyn SessionContext,
 ) -> Result<ClusterTopologyInput, Error> {
     let tidb_nodes = sctx.fetch_all_server_info().await?;
@@ -1020,7 +1020,7 @@ impl ClusterConfigRetriever {
 
 /// `fetchClusterConfig` (`pkg/executor/memtable_reader.go:179-313`).
 // go: fetchClusterConfig L2 (uses Storage::diag_storage::http_get_node + pre-fetched etcd topology, N2; failpoint mockClusterConfigServerInfo omitted)
-async fn fetch_cluster_config(
+pub(crate) async fn fetch_cluster_config(
     has_config_priv: bool,
     cluster_topo: &ClusterTopologyInput,
     store: Option<&dyn tidb_kv::kv::Storage>,

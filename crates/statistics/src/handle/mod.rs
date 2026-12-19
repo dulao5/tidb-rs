@@ -333,6 +333,13 @@ impl Handle {
         guard.len()
     }
 
+    /// Removes expired/stale fake items from the stats cache and returns the count of
+    /// histograms currently in flight (`SHOW HISTOGRAMS_IN_FLIGHT`).
+    // glue: forwards to storage_read::clean_fake_items_for_show_hist_in_flights
+    pub fn clean_fake_items_for_show_hist_in_flights(&self) -> usize {
+        storage_read::clean_fake_items_for_show_hist_in_flights(&self.stats_cache)
+    }
+
     /// GetPhysicalTableStats retrieves the statistics for a physical table from cache or
     /// creates a pseudo statistics table.
     // go: Handle.GetPhysicalTableStats L1
