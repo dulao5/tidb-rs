@@ -1041,6 +1041,7 @@ fn govec_explain() {
     let mut blocked: BTreeMap<String, usize> = BTreeMap::new();
     let mut diffs = Vec::new();
     let mut records = 0usize;
+    let mut batch_point_get_redact_ruled = 0usize;
 
     for (idx, line) in lines.enumerate() {
         let rec: Value = serde_json::from_str(line).unwrap();
@@ -1096,6 +1097,8 @@ fn govec_explain() {
             *blocked.entry(b.to_owned()).or_default() += 1;
         } else if &got == out {
             *counts.entry(op.to_owned()).or_default() += 1;
+        } else if is_batch_point_get_redact_ruling_diff(op, args, out, &got) {
+            batch_point_get_redact_ruled += 1;
         } else {
             let label = if op == "plan"
                 || op == "plan_digest"
@@ -1122,11 +1125,72 @@ fn govec_explain() {
         eprintln!("{d}");
     }
     assert!(diffs.is_empty(), "{} differences", diffs.len());
+    assert_eq!(
+        batch_point_get_redact_ruled, EXPECTED_BATCH_POINT_GET_REDACT_RULED,
+        "records ruled by R105 (Batch_Point_Get handles redacted under tidb_redact_log)"
+    );
     let pinned: BTreeMap<String, usize> = EXPECTED_BLOCKED
         .iter()
         .map(|(k, v)| (k.to_string(), *v))
         .collect();
     assert_eq!(blocked, pinned, "boundary counts changed");
+}
+
+/// Records on which ruling R105 (security fix from upstream `61069`, pending the owner) changes
+/// the result: `EXPLAIN` of a batch point get with `tidb_redact_log` `ON` / `MARKER`, where Go
+/// v8.5.8 writes the raw handles and tidb-rs writes `?` / `‹h›`. The count is pinned, so a new
+/// difference of this shape is not absorbed silently.
+const EXPECTED_BATCH_POINT_GET_REDACT_RULED: usize = 2;
+
+/// Redacts the handle list of every `handle:[...]` in `s` as tidb-rs does under `mode`.
+fn redact_handle_lists(s: &str, mode: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(pos) = rest.find("handle:[") {
+        let start = pos + "handle:[".len();
+        let Some(len) = rest[start..].find(']') else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let handles: Vec<String> = rest[start..start + len]
+            .split(' ')
+            .map(|h| match mode {
+                "ON" => "?".to_owned(),
+                _ => format!("‹{h}›"),
+            })
+            .collect();
+        out.push_str(&handles.join(" "));
+        rest = &rest[start + len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether `got` differs from Go's `out` only as ruling R105 says: a "plan" record run with
+/// `tidb_redact_log` `ON` or `MARKER` whose output, with every `handle:[...]` list redacted
+/// that way, is exactly tidb-rs's.
+fn is_batch_point_get_redact_ruling_diff(
+    op: &str,
+    args: &[Value],
+    out: &Value,
+    got: &Value,
+) -> bool {
+    fn walk(v: &Value, mode: &str) -> Value {
+        match v {
+            Value::String(s) => Value::String(redact_handle_lists(s, mode)),
+            Value::Array(a) => Value::Array(a.iter().map(|x| walk(x, mode)).collect()),
+            Value::Object(m) => {
+                Value::Object(m.iter().map(|(k, x)| (k.clone(), walk(x, mode))).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    let mode = args
+        .get(2)
+        .and_then(|o| o.get("redact"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    op == "plan" && matches!(mode, "ON" | "MARKER") && walk(out, mode) == *got
 }
 
 /// Records whose Rust result is a boundary stub, per block. A change (a stub removed or a new
