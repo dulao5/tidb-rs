@@ -8980,7 +8980,7 @@ impl<'ast> PlanBuilder<'ast> {
         use crate::core::memtable_predicate_extractor::{
             ClusterLogTableExtractor, ClusterTableExtractor, HotRegionsHistoryTableExtractor,
             MemTablePredicateExtractor, StatementsSummaryExtractor, TableStorageStatsExtractor,
-            TiKVRegionStatusExtractor, TikvRegionPeersExtractor,
+            TiFlashSystemTableExtractor, TiKVRegionStatusExtractor, TikvRegionPeersExtractor,
         };
         use tidb_infoschema::memtables::{
             TableAnalyzeStatus, TableAttributes, TableCharacterSets, TableCheckConstraints,
@@ -8988,15 +8988,16 @@ impl<'ast> PlanBuilder<'ast> {
             TableClientErrorsSummaryGlobal, TableClusterConfig, TableClusterHardware,
             TableClusterInfo, TableClusterLoad, TableClusterLog, TableClusterSystemInfo,
             TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
-            TableColumns, TableConstraints, TableDDLJobs, TableDeadlocks, TableEngines,
-            TableKeyColumn, TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory,
-            TableMetricTables, TablePartitions, TablePlacementPolicies, TableProcesslist,
-            TableProfiling, TableReferConst, TableResourceGroups, TableRunawayWatches,
-            TableSchemaPrivileges, TableSchemata, TableSequences, TableStatementsSummary,
-            TableStatementsSummaryEvicted, TableStatementsSummaryHistory, TableStatistics,
-            TableStorageStats, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
-            TableTiDBHotRegions, TableTiDBHotRegionsHistory, TableTiDBIndexes,
-            TableTiDBServersInfo, TableTiDBTrx, TableTiKVRegionPeers, TableTiKVRegionStatus,
+            TableColumns, TableConstraints, TableDDLJobs, TableDataLockWaits, TableDeadlocks,
+            TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
+            TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions, TablePlacementPolicies,
+            TableProcesslist, TableProfiling, TableReferConst, TableResourceGroups,
+            TableRunawayWatches, TableSchemaPrivileges, TableSchemata, TableSequences,
+            TableStatementsSummary, TableStatementsSummaryEvicted, TableStatementsSummaryHistory,
+            TableStatistics, TableStorageStats, TableTablePrivileges, TableTables,
+            TableTiDBCheckConstraints, TableTiDBHotRegions, TableTiDBHotRegionsHistory,
+            TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx, TableTiFlashIndexes,
+            TableTiFlashSegments, TableTiFlashTables, TableTiKVRegionPeers, TableTiKVRegionStatus,
             TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
             TableVariablesInfo, TableViews,
         };
@@ -9034,6 +9035,9 @@ impl<'ast> PlanBuilder<'ast> {
                         true,
                         Some(Box::new(InfoSchemaTiDBCheckConstraintsExtractor::new())),
                     ),
+                    TableTiFlashTables | TableTiFlashSegments | TableTiFlashIndexes => {
+                        (true, Some(Box::new(TiFlashSystemTableExtractor::default())))
+                    }
                     TableClusterConfig
                     | TableClusterLoad
                     | TableClusterHardware
@@ -9055,7 +9059,7 @@ impl<'ast> PlanBuilder<'ast> {
                         (true, Some(Box::new(TableStorageStatsExtractor::default())))
                     }
                     // Ported extractor-less INFORMATION_SCHEMA tables (`p.Extractor == nil` in Go
-                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4 + RL1–RL2 + CSD1/CSD2a/CSD6).
+                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4 + RL1–RL2 + CSD1/CSD2a/CSD5/CSD6).
                     TableEngines
                     | TableCharacterSets
                     | TableCollations
@@ -9079,6 +9083,7 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableTiDBTrx
                     | TableTrxSummary
                     | TableDeadlocks
+                    | TableDataLockWaits
                     | TableRunawayWatches
                     | TableMetricTables
                     | TableTiDBServersInfo

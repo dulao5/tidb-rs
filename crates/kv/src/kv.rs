@@ -1166,6 +1166,11 @@ pub trait Storage: Send + Sync {
     fn diag_storage(&self) -> Option<&dyn crate::diag::DiagStorage> {
         None
     }
+    // glue: Go interface method Storage.GetLockWaits (pkg/kv/kv.go, D12.13 CSD5)
+    /// Returns lock-wait entries from all cached TiKV stores.
+    fn get_lock_waits<'a>(&'a self) -> KvFuture<'a, Vec<crate::diag::DiagLockWaitEntry>> {
+        Box::pin(async { Err(crate::error::ErrNotImplemented.clone()) })
+    }
     // glue: type-safe downcast from `Arc<dyn Storage>` to concrete drivers (e.g. `TikvStore`)
     /// Downcasts `Arc<dyn Storage>` into an `Arc<dyn Any + Send + Sync>` for concrete driver wiring.
     fn into_any_arc(self: Arc<Self>) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
