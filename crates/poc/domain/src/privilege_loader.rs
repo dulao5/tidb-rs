@@ -2586,7 +2586,7 @@ mod tests {
 
     #[test]
     fn privilege_reload_outcome_tracks_full_vs_lightweight_and_transient_errors() {
-        let _metric_lock = crate::UPGRADE_METRIC_TEST_LOCK.blocking_lock();
+        let _metric_lock = crate::UPGRADE_METRIC_TEST_LOCK.blocking_write();
         let guard = UpgradeGuard::new();
         let full_flag = AtomicBool::new(false);
         let pwd_flag = AtomicBool::new(false);

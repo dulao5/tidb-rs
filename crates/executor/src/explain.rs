@@ -10,6 +10,17 @@
 //!   "渲染时机").
 //! - EXPLAIN ANALYZE of a statement without a result (DML, `getAnalyzeExecToExecutedNoDelay`)
 //!   is the write path (X): the router does not send it to the new stack.
+//! - The memory debug mode (`tidb_memory_debug_mode_min_heap_inuse` and
+//!   `tidb_memory_debug_mode_alarm_ratio` both non-zero) relies on Go's `runtime.GC()`,
+//!   `runtime.ReadMemStats`, and `runtime/pprof.WriteHeapProfile` and is permanently out of
+//!   scope (`X`).
+// go-exception: X ExplainExec.getAnalyzeExecToExecutedNoDelay (DML write path only, D12.12 EXPLAIN ANALYZE spec §1.2)
+// go-exception: X getHeapProfile (Go runtime/pprof heap profiling has no Rust counterpart, D12.12 EXPLAIN ANALYZE spec §1.2)
+// go-exception: X memoryDebugModeHandler.fetchCurrentMemoryUsage (Go runtime.GC() and MemStats have no Rust counterpart, D12.12 EXPLAIN ANALYZE spec §1.2)
+// go-exception: X memoryDebugModeHandler.genInfo (Go memory debug mode, D12.12 EXPLAIN ANALYZE spec §1.2)
+// go-exception: X memoryDebugModeHandler.getTrackerTreeMemUseLogs (Go memory debug mode, D12.12 EXPLAIN ANALYZE spec §1.2)
+// go-exception: X memoryDebugModeHandler.run (Go memory debug mode, D12.12 EXPLAIN ANALYZE spec §1.2)
+// go-exception: X updateTriggerIntervalByHeapInUse (Go memory debug mode, D12.12 EXPLAIN ANALYZE spec §1.2)
 
 use async_trait::async_trait;
 use tidb_base::Error;
