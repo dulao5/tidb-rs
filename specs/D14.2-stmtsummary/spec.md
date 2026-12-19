@@ -640,22 +640,22 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - `parts.py check` 允许 `blocks_done.tsv` 中的块在 `block_parts.tsv` 保留 `planned` part（`metrics.py:546` 会按 `blocks_done.tsv` 跳过）；
 - **关键硬约束（`parts.py:247, 256-258`）**：`data/stubs.tsv` 中不允许任何处于 `blocks_done.tsv` 的块残留 `kind == "temporary"` 的桩，且桩的 `block` 字段必须已在 `data/blocks.tsv` 注册（不能写未注册的切片名如 `D12.13-slow-query`）。当前 `data/stubs.tsv` 存在 **1** 条 `D12.13` `temporary` 桩：`crates/executor/src/memtable_reader.rs:692`（`build_mem_table` 对其余未移植内存表的兜底 `blocked("D12.13", ...)`）。因此关闭 `D12.13` 时必须同步处置该兜底桩。
 
-`CSD8b`（#1274）与 `CSD8c`（#1276）合入后，`cluster-storage-diag`（87/87）标为 `done`，剩余 125 函数及 `build_mem_table` 兜底桩提供两条关闭路径供维护者确认（见 §7.7 第 1 项）：
+`CSD8b`（#1274）与 `CSD8c`（#1276）合入后，`cluster-storage-diag`（87/87）标为 `done`，剩余 125 函数及 `build_mem_table` 兜底桩提供两条关闭路径（维护者已选定 **路径 A**）：
 
-- **路径 A（推荐：合入 `CSD8b`/`CSD8c` 后立即关闭 `D12.13`，释放 WIP 给 `D14.2`）**：
-  1. `stmtsummary-v2`（10 函数）：移交至 **`D14.2`**，与 `pkg/util/stmtsummary/v2`（125 函数）由 §7.4 的同一决策统一处置（选 V2-A 则一并登记为架构豁免/延后边界；选 V2-B 则一并在 `D14.2` 内移植）。
-  2. `inspection-metrics-slowlog`（115 函数）按外部依赖拆为两部分并在关闭证据中登记：
-     - **`pkg/executor/slow_query.go`（41 函数，`INFORMATION_SCHEMA.SLOW_QUERY` / `CLUSTER_SLOW_QUERY` 本地读取器）**：无 Prometheus 依赖，与慢日志写出天然成对；移交至 **`D14.2`** 作为后续切片（或登记为 `D12.13` 后续切片并在 `build_mem_table` 将 `SLOW_QUERY` / `CLUSTER_SLOW_QUERY` 显式路由至 `blocked-by:D14.2`）。
-     - **`metrics_reader.go`（7）+ `inspection_*.go`（67）= 74 函数**：依赖外部 Prometheus HTTP API 与 `METRICS_SCHEMA.*` 巡检框架；保持显式拒绝不静默降级，在 `build_mem_table` 将其拆出并在 `data/stubs.tsv` 登记为 `kind = delegated`（交由集群 Go TiDB 节点或待后续 Prometheus 客户端切片接入，符合 `parts.py:256-258`）。
-  3. 随 `CSD8c`（或紧随其后的独立 close-out PR）处理 `memtable_reader.rs:692` 兜底桩后，在 `tidb-rs-tracker/data/blocks_done.tsv` 登记 `D12.13`（`161/286`，写明上述 10 + 41 + 74 函数的确切归属与 PR 证据），`parts.py check` 全绿。WIP 降至 14/15，随后正式开启 `D14.2`。
-- **路径 B（备选：先在 `D12.13` 内补齐 `slow_query.go` 41 函数，再关闭 `D12.13`）**：
-  - 唯一区别是在关闭 `D12.13` 前先完成 `INFORMATION_SCHEMA.SLOW_QUERY` / `CLUSTER_SLOW_QUERY`（使 `D12.13` 以 `202/286` 关闭，只留 `stmtsummary-v2` 10 函数移交 `D14.2` 与 74 个 Prometheus 巡检函数在 `build_mem_table` 中标 `delegated`），然后再开启 `D14.2`。优点是慢日志“写 + 读”在 `D14.2` 开块前就形成闭环；缺点是 `D14.2` 4 个已就绪的 Planner `HashCode` 桩与 `READONLY_MEMORY_GLOBAL_SYSVARS` 同步修复会晚 1–2 个 PR 落地。
+- **路径 A（已选定：合入 `CSD8b`/`CSD8c` 后立即关闭 `D12.13`，释放 WIP 给 `D14.2`）**：
+  1. **`stmtsummary-v2`（10 函数）移交 `D14.2`**：与 `pkg/util/stmtsummary/v2`（119 未移植函数）由 §7.4 的同一决策统一处置（选 V2-A 则一并登记为架构豁免，且将 `stmt_summary_v2_blocked` 转为 `permanent`；选 V2-B 则一并在 `D14.2` `O-2b` 内移植）。
+  2. **`pkg/executor/slow_query.go`（41 函数，`INFORMATION_SCHEMA.SLOW_QUERY` / `CLUSTER_SLOW_QUERY` 本地读取器）移交 `D14.2`**：无 Prometheus 依赖，与慢日志写出天然成对；在 `build_mem_table` 将 `SLOW_QUERY` / `CLUSTER_SLOW_QUERY` 显式路由至 `blocked-by:D14.2`（成为 `D14.2` 第 9 个临时桩），并由本块新增切片 **`O-3a` + `O-3b`**（§7.8）完成移植与消桩。
+  3. **`metrics_reader.go`（7）+ `inspection_*.go`（67）= 74 函数**：依赖外部 Prometheus HTTP API 与 `METRICS_SCHEMA.*` 巡检框架；保持显式拒绝不静默降级，在 `build_mem_table` 将其拆出并在 `data/stubs.tsv` 登记为 `block = D12.13, kind = delegated`（交由集群 Go TiDB 节点或待后续 Prometheus 客户端切片接入；`parts.py:256-258` 仅禁止已完成块残留 `temporary` 桩，`delegated` 合法）。
+  4. **Tracker 移交记录方式**：沿用 `D07.1` / `D11.1` / `D11.2` 的 `blocks_done.tsv` 先例，**不改写** `data/func_blocks.tsv` 中的原始块归属（`D14.2` 在 `func_blocks.tsv` 保持 390 函数，`D12.13` 保持 286 函数），而是在 `D12.13` 的 `blocks_done.tsv` 证据行与 `block_parts.tsv`（`stmtsummary-v2`、`inspection-metrics-slowlog`）明确写清“51 个函数移交 D14.2（`O-2`/`O-3a`/`O-3b` 承接），74 个 Prometheus 函数标 `delegated`”；待 `O-3a`/`O-3b` 合入后在 `D12.13` 与 `D14.2` 的 `block_parts.tsv` 证据中同步交叉标注（消除全部 `D14.2` 临时桩后方可将 `D14.2` 写入 `blocks_done.tsv`）。
+  5. 随 `CSD8c`（或紧随其后的独立 close-out PR）处理 `memtable_reader.rs:692` 兜底桩后，在 `tidb-rs-tracker/data/blocks_done.tsv` 登记 `D12.13`（`161/286`），`parts.py check` 全绿。WIP 降至 14/15，随后正式开启 `D14.2`。（注：在 `D14.2` 正式开块之前，仅 `READONLY_MEMORY_GLOBAL_SYSVARS` 遗漏同步修复作为独立 bugfix PR 提前提交，不违反 Rule 15。）
+- **路径 B（未选，留档备查：先在 `D12.13` 内补齐 `slow_query.go` 41 函数，再关闭 `D12.13`）**：
+  - 在关闭 `D12.13` 前先完成 `INFORMATION_SCHEMA.SLOW_QUERY` / `CLUSTER_SLOW_QUERY`（使 `D12.13` 以 `202/286` 关闭，只留 `stmtsummary-v2` 10 函数移交 `D14.2` 与 74 个 Prometheus 巡检函数标 `delegated`），然后再开启 `D14.2`。
 
 ---
 
-### 7.2 D14.2 全量函数盘点（390 函数）与 8 个 Tracker 边界桩现状
+### 7.2 D14.2 全量函数盘点（390 原属 + 51 路径 A 移交）与 9 个 Tracker 边界桩现状
 
-#### 7.2.1 `data/func_blocks.tsv` 中的全部 390 个 D14.2 函数
+#### 7.2.1 `data/func_blocks.tsv` 中的全部 390 个 D14.2 函数与路径 A 移交的 51 函数
 
 | 子模块（Go 路径） | 总函数数 | 已移植 | 未移植 | 说明 |
 |---|---:|---:|---:|---|
@@ -665,20 +665,24 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 | `pkg/util/stmtsummary/v2/`（`column.go` 6 + `logger.go` 31 + `reader.go` 38 + `record.go` 10 + `stmtsummary.go` 40） | 125 | 6 | 119 | 已匹配 6 个仅是 `session_hooks_b2.rs:895-972` 的 `go-dep:` 系统变量包装（`SetEnabled`/`SetEnableInternalQuery`/`SetRefreshInterval`/`SetHistorySize`/`SetMaxStmtCount`/`SetMaxSQLLength`，均仅走 `!stmt_summary_persistent()` v1 分支）；其余 119 个为本地 JSONL 持久化写入/滚动/并发读端（归 §7.4 决策 V2-A / V2-B） |
 | `pkg/util/topsql/**`（`collector/cpu.go` 15 + `reporter/*` 91 + `reporter/mock/*` 21 + `reporter/metrics` 2 + `state` 3 + `stmtstats` 30 + `topsql.go` 13） | 175 | 4 | 171 | 已匹配 4 个为 `reporter/metrics`（`InitMetricsVars`/`init`）与 `topsql`（`Close`/`init`，`hook_state.rs` 另有 `state` 常量/原子 `go-dep:`）；`reporter/mock/*` 21 个为纯测试 mock（与已标 `X` 的 `collector/mock` 对称）；其余 150 个归 §7.5 决策 TS-A / TS-B / TS-C |
 | **Trace 相关文件** | **0** | — | — | **澄清**：`data/blocks.tsv` 简介虽写了 `trace`，但 `func_blocks.tsv` 中 D14.2 含 **0** 个 trace 函数（`pkg/executor/trace.go` 11 函数归 `D12.12`，`pkg/util/tracing/` 32 函数归 `D14.0`，见 §7.6） |
-| **合计** | **390** | **87** | **303** | — |
+| **D14.2 原属小计（`func_blocks.tsv`）** | **390** | **87** | **303** | — |
+| *(路径 A 自 D12.13 移交)* `pkg/executor/slow_query.go` | 41 | 0 | 41 | `INFORMATION_SCHEMA.SLOW_QUERY` / `CLUSTER_SLOW_QUERY` 本地读取器（约 1,286 行 Go）；由本块 **`O-3a` + `O-3b`** 移植（§7.8） |
+| *(路径 A 自 D12.13 移交)* `pkg/executor/stmtsummary.go`（`stmtsummary-v2`） | 10 | 0 | 10 | `stmtSummaryRetrieverV2.*`、`newRowsReader`、`rowsReader.{pull,close}`、`buildTimeRanges`；随 §7.4 V2-A/B 决策一并处置（V2-A 下随 `v2/` 119 函数一并豁免，V2-B 下归 `O-2b`） |
+| **含移交工作量总计** | **441** | **87** | **354** | `func_blocks.tsv` 保持原归属不变，移交关系在 `blocks_done.tsv` 与 `block_parts.tsv` 交叉记录（§7.1.2） |
 
-#### 7.2.2 `data/stubs.tsv` 中全部 8 个 `D14.2` 边界桩与处置计划
+#### 7.2.2 `data/stubs.tsv` 中全部 `D14.2` 边界桩（现有 8 个 + 路径 A 关闭 D12.13 时新增第 9 个）
 
 | # | Rust 位置 | 桩函数 | 触发条件与根因 | 处置切片 / 归属 |
 |---|---|---|---|---|
-| 1 | `crates/executor/src/adapter_slow_log.rs:428` | `set_slow_log_items` | `keyspace_name` 非空时把 `Keyspace_ID` 写入 `Blocked_fields`（缺 `Store.GetCodec().GetKeyspaceID()`）。但 `crates/store/src/driver/mod.rs:295-301` 按 N11 §1（API v1-only）已拒绝非空 `keyspaceName`，生产不可达。 | **O-1**：参照同函数 L406（`blocked-by:N10`）惯例，重标为 `// glue: blocked-by:N11` 反映真实依赖，移出 D14.2 桩表 |
+| 1 | `crates/executor/src/adapter_slow_log.rs:428` | `set_slow_log_items` | `keyspace_name` 非空时把 `Keyspace_ID` 写入 `Blocked_fields`（缺 `Store.GetCodec().GetKeyspaceID()`）。但 `crates/store/src/driver/mod.rs:295-301` 按 N11 §1（API v1-only）已拒绝非空 `keyspaceName`，生产不可达。 | **O-1**：参照同函数 L406（`blocked-by:N10`）惯例，重标为 `// glue: blocked-by:N11`。注：`parts.py:53` `BLOCK_ID` 仅识别 `D*`/`EXC.*`/`X`/`DEF.*`，因此重标后该行将从 `stubs.tsv` 移除（D14.2 桩数减 1，不保留 `permanent` 行，仅由源码注释跟踪 N11 缺口） |
 | 2 | `crates/executor/src/internal/exec/executor.rs:495` | `top_sql_enabled` | 恒返回 `false`，跳过 `topsql.RegisterSQL`/`RegisterPlan`。 | **O-2**：随 §7.5 裁决落定（选 TS-A 则正式按架构豁免收口并移除临时桩） |
-| 3 | `crates/executor/src/stmtsummary.rs:255` | `stmt_summary_v2_blocked` | `tidb_stmt_summary_enable_persistent=ON` 且非 `SkipRequest` 时在 `Open` 前报 `blocked-by:D14.2`。 | **O-2**：随 §7.4 裁决落定（选 V2-A 则转正式架构豁免或保留命名边界；选 V2-B 则移植移除） |
-| 4 | `crates/observe/src/stmtsummary/reader.rs:417` | `uncollected`（`AVG_TIDB_CPU_TIME`） | 读取 `STATEMENTS_SUMMARY*` 的 `AVG_TIDB_CPU_TIME` 列时在 `Open` 前报 `blocked-by:D14.2`（注：同函数内另有 6 个 `N10` RU 列继续归 `N10`）。 | **O-2**：随 §7.5 + §7.7 第 4 项裁决落定（推荐 A1：解除 D14.2 边界，按 Go 默认返回 `0`） |
-| 5 | `crates/planner/src/logicalop/logical_limit.rs:90` | `limit_hash_code_boundary` | `LogicalLimit.HashCode` 等 `plancodec.TypeStringToPhysicalID`；**依赖已全部移植**（`tidb_observe::plancodec::id::type_string_to_physical_id` + 8 字节大端 `u64` 编码）。 | **O-1**：直接移植并删桩（~15 行） |
+| 3 | `crates/executor/src/stmtsummary.rs:255` | `stmt_summary_v2_blocked` | `tidb_stmt_summary_enable_persistent=ON` 且非 `SkipRequest` 时在 `Open` 前报 `blocked-by:D14.2`。 | **O-2**：随 §7.4 裁决落定（选 V2-A 则在 `stubs.tsv` 转为 `kind = permanent` 正式豁免；选 V2-B 则在 `O-2b` 移植移除） |
+| 4 | `crates/observe/src/stmtsummary/reader.rs:417` | `uncollected`（`AVG_TIDB_CPU_TIME`） | 读取 `STATEMENTS_SUMMARY*` 的 `AVG_TIDB_CPU_TIME` 列时在 `Open` 前报 `blocked-by:D14.2`（注：同函数内另有 6 个 `N10` RU 列继续归 `N10`）。 | **O-2**：随 §7.5 + §7.7 第 4 项裁决落定（推荐 A1-strict：解除 D14.2 临时桩，`OFF` 返回 `0`，`ON` 报边界） |
+| 5 | `crates/planner/src/logicalop/logical_limit.rs:90` | `limit_hash_code_boundary` | `LogicalLimit.HashCode` 等 `plancodec.TypeStringToPhysicalID`；**依赖已全部移植**（`tidb_observe::plancodec::id::type_string_to_physical_id` 4 字节大端 `u32` 类型 ID + 4 字节 `QueryBlockOffset` + 8 字节大端 `u64` `Offset`/`Count`，见 §7.6）。 | **O-1**：直接移植并删桩（~15 行） |
 | 6 | `crates/planner/src/logicalop/logical_projection.rs:227,229,510` | `projection_boundary` | `LogicalProjection.HashCode`；依赖（含 `Expression::hash_code`）**已全部移植**。 | **O-1**：直接移植并删桩（~20 行） |
 | 7 | `crates/planner/src/logicalop/logical_selection.rs:62,64,225` | `selection_boundary` | `LogicalSelection.HashCode`；依赖（含条件哈希按 `[u8]::cmp` 排序 + `Expression::hash_code`）**已全部移植**。 | **O-1**：直接移植并删桩（~25 行） |
 | 8 | `crates/planner/src/logicalop/logical_table_dual.rs:52` | `table_dual_hash_code_boundary` | `LogicalTableDual.HashCode`；依赖**已全部移植**。 | **O-1**：直接移植并删桩（~12 行） |
+| 9 *(路径 A 关闭 D12.13 时新增)* | `crates/executor/src/memtable_reader.rs` | `build_mem_table`（`SLOW_QUERY` / `CLUSTER_SLOW_QUERY`） | 路径 A 关闭 `D12.13` 时从 `build_mem_table` 兜底桩拆出并路由至 `blocked-by:D14.2`。 | **`O-3a` + `O-3b`**：移植 `pkg/executor/slow_query.go`（41 函数）并在 `O-3b` 移除该临时桩，之后方可在 tracker 关闭 `D14.2` |
 
 > 顺带清理的过期文档项（随本 spec PR 同步修正）：
 > - `tasks.md` 中 `P1-2`（`ResourceGroupTagBuilder.EncodeTagWithKey` 已在 `crates/kv/src/copr.rs:156` 与 `crates/store/src/util/resourcegrouptag.rs:76` 移植并接入全链路）、`PE-1`/`PE-2`/`WK-1`/`SL-1`/`WK-2`、以及 `S-5` 的 `STATEMENTS_SUMMARY_EVICTED`（已于 D12.13 RL2 `#1210` 完成）均补勾 `[x]`；
@@ -701,7 +705,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 | 字段 | Go v8.5.8 写出条件 | tidb-rs 当前行为 | 归属与处置 |
 |---|---|---|---|
 | `Keyspace_ID` | `keyspace_name != ""` 时写 `# Keyspace_ID: <u32>` | 写入 `# Blocked_fields: Keyspace_ID`（`adapter_slow_log.rs:428`） | **生产不可达**：`TiKVDriver::open_with_options`（`crates/store/src/driver/mod.rs:295-301`）按 N11 §1 拒绝非空 `keyspaceName`。O-1 重标桩为 `N11`。 |
-| `Request_unit_read`（`RRU`）与 `Time_queued_by_rc` | `> 0` 时写出 | 读取过存储（TiKV/TiFlash）时写入 `# Blocked_fields:`（`adapter_slow_log.rs:402-409`） | `blocked-by:N10`（资源管控），不属 D14.2；`Request_unit_write` 只读节点恒为 0，与 Go 一致不写。 |
+| `Request_unit_read`（`RRU`）与 `Time_queued_by_rc` | `> 0` 时写出 | 读取过存储（TiKV/TiFlash）时写入 `# Blocked_fields:`（`adapter_slow_log.rs:402-409`） | `blocked-by:N10`（资源管控），不属 D14.2；`Request_unit_write` 因 tidb-rs 不执行写语句，恒为 0 不写出。 |
 | `Binary_plan` | `tidb_generate_binary_plan=ON` 且编码成功 | 正常查询与 Go 解码后逐行一致；遇 cost-v1（EXC.B5）或未移植分区子路径时写入 `# Blocked_fields: Binary_plan`（`adapter_slow_log.rs:411-423`） | 已有预期边界，非 D14.2 缺口。 |
 | `Tidb_cpu_time` | Top SQL 开启且 `> 0` 时写出（默认关闭不写） | 恒为 0 不写出，**不入** `Blocked_fields`（§5.7，`Tikv_cpu_time` 已全路径采集） | 与 §7.5 Top SQL 决策绑定：选 TS-A 则默认 `tidb_enable_top_sql=OFF` 下与 Go 逐字节一致；开启 `ON` 时的说明写入架构豁免文档。 |
 | `Mem_max` / `Disk_max` | `> 0` 时写出 | 已接入 `SessionVars.mem_root` / `disk_root`；数值反映 Rust 内存/落盘计账字节数而非 Go 运行时字节数（§5.7） | 已有预期差异，周跑比较“是否出现及是否为 0 一致”。 |
@@ -710,7 +714,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 
 1. **与 Go `INFORMATION_SCHEMA.SLOW_QUERY` 的双向兼容**：`# Blocked_fields:` 仅在存在未采集字段时出现在 `# Succ:` 之前；Go `pkg/executor/slow_query.go:750-765` 对未知字段返回 `true` 静默跳过，不产生 warning（已由 `slow_query_reader_ignores_blocked_fields_line` 与 tracker Go 测试共同钉住）。
 2. **非 UTC 时区契约**：`# Time:` 必须使用服务器本地时区（`crates/log/src/slow_query_logger.rs:33` 调用 `tidb_base::gostd::time::now()`，取本地时区）输出 RFC3339Nano（与 Go `slow_query_logger.go:65` 一致）。O-1 补充 `TZ=Asia/Tokyo` 下的慢日志时间格式单测与 E2E 核对。
-3. **不在 D14.2 的慢日志周边**：`Domain.LogSlowQuery`（内存 top-N，仅 `ADMIN SHOW SLOW` 消费）归 `D12.12`；`pkg/executor/slow_query.go`（`SLOW_QUERY` / `CLUSTER_SLOW_QUERY` 读取器）归 `D12.13`（见 §7.1）。
+3. **慢日志周边归属**：`Domain.LogSlowQuery`（内存 top-N，仅 `ADMIN SHOW SLOW` 消费）归 `D12.12`；`pkg/executor/slow_query.go`（`SLOW_QUERY` / `CLUSTER_SLOW_QUERY` 读取器，41 函数）原属 `D12.13`，按维护者已选定的路径 A（§7.1.2）移交本块并在切片 **`O-3a` + `O-3b`**（§7.8）完成移植。
 
 ---
 
@@ -751,14 +755,17 @@ Go v8.5.8 v1（`pkg/util/stmtsummary/`）与 `tidb-rs`（`crates/observe/src/stm
 **Go v8.5.8 实况与 tidb-rs 当前静默缺陷**：
 - Go 默认**关闭**（`pkg/config/config.go:960`：`StmtSummaryEnablePersistent: false`，TOML/JSON 配置键名为 `tidb_stmt_summary_enable_persistent`，对应 `crates/base/src/config/types_gen.rs:1322-1325`），启动时只读实例配置（`tidb-statements.log`、保留 3 天、单文件 64 MB、无 gzip 压缩、每行一条 JSON `StmtRecord`、`tidb_stmt_summary_history_size` 在 v2 下无作用）。
 - 依赖本地可写 POSIX 磁盘与 `lumberjack.v2` 轮转；在只读磁盘上 `v2/logger.go:37-41` 会静默退化为 `zap.NewNop()` 丢弃所有轮转窗口；且 `STATEMENTS_SUMMARY_EVICTED` 在 v2 中仅返回当前内存窗口。
-- **tidb-rs 当前已定位的写路径静默缺陷**：`ExecStmt::summary_stmt`（`crates/executor/src/adapter.rs:1404-1421, 1554`）目前**未检查** `stmt_summary_enable_persistent`，直接读写 v1 内存 `MAP`；与此同时，6 个 `sg_tidb_*stmt_summary*` 钩子（`session_hooks_b2.rs:896-982`）在 `stmt_summary_persistent() == true` 时全部静默空操作（`if !stmt_summary_persistent()`），导致开启 `tidb_stmt_summary_enable_persistent = true` 时：读端在 `stmt_summary_v2_blocked` 报错，而写端仍在悄悄往 v1 `MAP` 写内存数据且无法通过 `SET GLOBAL tidb_enable_stmt_summary = OFF` 关停或通过 `max_stmt_count` 限流！`crates/poc/server/src/main.rs` 也没有启动校验或告警。
+- **tidb-rs 当前已定位的写路径缺陷（属 rs 相对 Go 的正确性 bug，与 V2-A/B 决策无关，划入 O-1 优先修复）**：
+  - **Go v8.5.8 行为**：`ExecStmt.SummaryStmt`（`pkg/executor/adapter.go:2004`）调用 `stmtsummaryv2.Enabled()`，写入走 `stmtsummaryv2.Add`（`pkg/util/stmtsummary/v2/stmtsummary.go:505-509`）；开启 `Instance.StmtSummaryEnablePersistent` 后只操作 `GlobalStmtSummary`，**永不触碰 v1 `StmtSummaryByDigestMap`**（6 个 `Set*` 包装同理只走 v2 分支）。
+  - **tidb-rs 当前行为**：`ExecStmt::summary_stmt`（`crates/executor/src/adapter.rs:1404-1421, 1554`）未检查 `stmt_summary_enable_persistent`，总是读 v1 `enabled()`/`enabled_internal()` 并调用 `StmtSummaryByDigestMap.add_statement(...)`；与此同时 6 个 `sg_tidb_*stmt_summary*` 钩子（`session_hooks_b2.rs:896-982`）在 `stmt_summary_persistent() == true` 时全部空操作。结果是开启持久化时：读端在 `stmt_summary_v2_blocked` 报错，而写端仍在不断填充一份无人可读、且无法通过 `SET GLOBAL tidb_enable_stmt_summary = OFF` 关停或 `max_stmt_count` 缩容的 v1 map（其内存虽仍受 v1 默认值 3000 digests × 24 windows 上界约束、并非无界增长，但属于无效浪费且偏离 Go 行为）。
+  - **O-1 修复（不依赖 V2-A/B 决策）**：无论后续选 V2-A 还是 V2-B，开启持久化时均不得触碰 v1 `StmtSummaryByDigestMap`——使 `enabled()` / `enabled_internal()` 在 `stmt_summary_enable_persistent == true`（且尚未移植 v2 写入端）时返回 `false`，让 `ExecStmt::summary_stmt` 走 Go 的 `!Enabled()` 分支（跳过 `add_statement` 并清空 `PrevStmtDigest`），并补单测验证开启持久化配置时 v1 map 始终为空。仅“启动时报错拒绝或告警”部分取决于 V2-A/B 裁决，留在 O-2 处理。
 
 **方案对比（提请 §7.7 第 2 项拍板）**：
 
 | 方案 | 内容与行为 | 优点 | 缺点 / 风险 |
 |---|---|---|---|
-| **V2-A（推荐）** | 不移植 135 个 v2 本地磁盘持久化函数；默认保持 `tidb_stmt_summary_enable_persistent = false`（与 Go 默认一致）。当用户显式开启该实例配置时：(1) 启动时显式报 `blocked` 拒绝或打出明确错误/告警（符合宪章第五条）；(2) `ExecStmt::summary_stmt` 在持久化模式下显式跳过 v1 `MAP` 写入（杜绝无法通过 `SET GLOBAL` 关停的静默内存增长）；(3) `STATEMENTS_SUMMARY*` 读取在 `Open` 前显式返回 `blocked`（已有 `stmt_summary_v2_blocked`），并在 tracker 登记为架构豁免（或命名延后切片）。 | 贴合 Go 默认配置与无状态只读计算节点定位；彻底消除当前写端静默写 v1 + 钩子空转的缺陷；避免维护 ~3,000+ 行 JSONL 滚动写入器、1s 后台旋转协程与并发文件扫描管线；零静默降级（宪章第五条）。 | 显式开启 `tidb_stmt_summary_enable_persistent = true` 的集群在 `tidb-rs` 节点上无法读取磁盘历史摘要。 |
-| **V2-B** | 完整移植 `pkg/util/stmtsummary/v2`（119 未移植函数）与 `D12.13` `stmtSummaryRetrieverV2`（10 函数）。 | 覆盖 `tidb_stmt_summary_enable_persistent = true` 场景。 | 需 4–5 个大 PR，引入本地文件滚动与后台持久化线程，对默认配置无收益，且在无状态/只读卷部署下本就不可靠。 |
+| **V2-A（推荐）** | 不移植 `pkg/util/stmtsummary/v2`（119 未移植函数）及路径 A 移交的 `D12.13` `stmtSummaryRetrieverV2`（10 函数）；默认保持 `tidb_stmt_summary_enable_persistent = false`（与 Go 默认一致）。当用户显式开启该实例配置时：(1) O-1 已确保不触碰 v1 `MAP`；(2) O-2 补启动时显式拒绝/告警（符合宪章第五条）；(3) `STATEMENTS_SUMMARY*` 读取保持在 `Open` 前返回 `stmt_summary_v2_blocked` 并在 `data/stubs.tsv` 将该桩转为 `kind = permanent`，119 + 10 个函数在 tracker 一并登记为架构豁免。 | 贴合 Go 默认配置与无状态只读计算节点定位；避免维护 ~3,000+ 行 JSONL 滚动写入器、1s 后台旋转协程与并发文件扫描管线；零静默降级（宪章第五条）。 | 显式开启 `tidb_stmt_summary_enable_persistent = true` 的集群在 `tidb-rs` 节点上无法读取磁盘历史摘要。 |
+| **V2-B** | 完整移植 `pkg/util/stmtsummary/v2`（119 未移植函数）与路径 A 移交的 `stmtSummaryRetrieverV2`（10 函数）（切片 `O-2a` + `O-2b`）。 | 覆盖 `tidb_stmt_summary_enable_persistent = true` 场景。 | 需 4–5 个大 PR，引入本地文件滚动与后台持久化线程，对默认配置无收益，且在无状态/只读卷部署下本就不可靠。 |
 
 ---
 
@@ -811,19 +818,18 @@ Go v8.5.8 的 Top SQL 分为 4 层：
 
 ---
 
-### 7.7 需要维护者 / 负责人决定的事项（开工前拍板）
+### 7.7 维护者 / 负责人决策清单
 
-1. **D12.13 关闭路径（§7.1.2，关系 Rule 15 开块顺序与 `parts.py check`）**：
-   - **(路径 A，推荐)**：`CSD8b`（#1274）与 `CSD8c`（#1276）合入后，将 `stmtsummary-v2`（10 函数）与 `pkg/executor/slow_query.go`（41 函数）移交 `D14.2`（`build_mem_table` 将 `SLOW_QUERY` / `CLUSTER_SLOW_QUERY` 指向 `blocked-by:D14.2`），将依赖 Prometheus 的 74 个 `METRICS_*`/`INSPECTION_*` 函数在 `build_mem_table` 拆出并在 `data/stubs.tsv` 标为 `kind = delegated`（解决 `parts.py:256-258` 对 `blocks_done` 不得残留 `temporary` 桩的硬约束），立即关闭 `D12.13` 进入 `blocks_done.tsv`（WIP 15 → 14）并开启 `D14.2`。
-   - **(路径 B)**：先在 `D12.13` 内补齐 `pkg/executor/slow_query.go`（41 函数，`INFORMATION_SCHEMA.SLOW_QUERY` / `CLUSTER_SLOW_QUERY`）再将 Prometheus 74 函数标 `delegated` 并关闭 `D12.13`，随后开 `D14.2`。
-2. **Statements Summary v2 持久化（§7.4.4，125 + 10 = 135 函数）**：
-   - **(V2-A，推荐)**：默认保持 `tidb_stmt_summary_enable_persistent = false`（与 Go v8.5.8 默认一致）；不移植本地 JSONL 滚动写入/并发文件读端，修复 `ExecStmt::summary_stmt` 在持久化模式下静默写 v1 `MAP` 的缺陷并补启动拒绝/告警，在 tracker 登记为架构豁免或命名延后切片。
+1. **D12.13 关闭路径（§7.1.2，维护者已定：选路径 A）**：
+   - **(路径 A，已定)**：`CSD8b`（#1274）与 `CSD8c`（#1276）合入后，将 `stmtsummary-v2`（10 函数）与 `pkg/executor/slow_query.go`（41 函数）移交 `D14.2`（`build_mem_table` 将 `SLOW_QUERY` / `CLUSTER_SLOW_QUERY` 路由至 `blocked-by:D14.2` 并在本块 `O-3a`+`O-3b` 移植消桩；`func_blocks.tsv` 保持原归属，移交关系记录在 `blocks_done.tsv` 与 `block_parts.tsv`），将依赖 Prometheus 的 74 个 `METRICS_*`/`INSPECTION_*` 函数在 `build_mem_table` 拆出并在 `data/stubs.tsv` 标为 `block = D12.13, kind = delegated`，随即关闭 `D12.13` 进入 `blocks_done.tsv`（WIP 15 → 14）并正式开启 `D14.2`。
+2. **Statements Summary v2 持久化（§7.4.4，119 + 10 = 129 未移植函数；待负责人拍板）**：
+   - **(V2-A，推荐)**：默认保持 `tidb_stmt_summary_enable_persistent = false`；不移植本地 JSONL 滚动写入/并发文件读端与 10 个 `stmtSummaryRetrieverV2` 函数；O-1 已修复写端误写 v1 `MAP` 缺陷，O-2 补启动拒绝/告警并将 `stmt_summary_v2_blocked` 标为 `permanent`，119 + 10 函数统一登记为架构豁免。
    - **(V2-B)**：完整移植 `pkg/util/stmtsummary/v2` 与 `stmtSummaryRetrieverV2`（4–5 个 PR）。
-3. **Top SQL 架构（§7.5.2，175 函数，含 21 个测试 mock）**：
+3. **Top SQL 架构（§7.5.2，175 函数，含 21 个测试 mock；待负责人拍板）**：
    - **(TS-A，推荐)**：仅保留系统变量开关 + `READONLY_MEMORY_GLOBAL_SYSVARS` 同步 + 已有 TiKV `ResourceGroupTag` 染色；不做 `SIGPROF` CPU 采样与 ng-monitoring gRPC 上报（将 `reporter/mock` 21 函数标 `X`，其余 150 函数按架构豁免收口）。
    - **(TS-B)**：折中方案，仅实现 `SQLMeta`/`PlanMeta` + `stmtstats` + `tipb.TopSQLPubSub` 服务端流（`cpu_time_ms = 0`），保证 ng-monitoring 可订阅并反解 TiKV TopSQL 文本。
    - **(TS-C)**：全量移植 Rust CPU 采样器 + `stmtstats` + `TopSQLPubSub` / `TopSQLAgent`。
-4. **若选 TS-A，`STATEMENTS_SUMMARY.AVG_TIDB_CPU_TIME` 列行为（§7.5.2）**：
+4. **若选 TS-A，`STATEMENTS_SUMMARY.AVG_TIDB_CPU_TIME` 列行为（§7.5.2；待负责人拍板）**：
    - **(A1-strict，推荐)**：`tidb_enable_top_sql = OFF`（默认）时返回 `0`（与 Go v8.5.8 默认行为一致，解除 D14.2 阻塞）；读取已同步的 `tidb_enable_top_sql`，当集群设为 `ON` 时返回 `blocked`（严守宪章第五条）。
    - **(A1-exempt)**：由负责人按宪章第三条第 3 款与第九条第 1 款 (a) 批准为正式架构豁免，始终返回 `0`。
    - **(A2)**：维持始终返回 `blocked-by:D14.2`。
@@ -832,13 +838,16 @@ Go v8.5.8 的 Top SQL 分为 4 层：
 
 ### 7.8 实施切分、对外契约核对与验证计划
 
-> **前提**：本节代码切片均在 **`D12.13` 关闭进 `blocks_done.tsv`** 且 **§7.7 裁决落定** 后执行，严守 Rule 15 与单 PR ≤ ~1k 非测试行约定。
+> **Rule 15 顺序**：仅 `Pre-fix`（`READONLY_MEMORY_GLOBAL_SYSVARS` 遗漏同步修复）可作为独立 bugfix PR 提前提交；`O-1`、`O-2`、`O-3a`、`O-3b` 均须在 **`D12.13` 关闭进 `blocks_done.tsv`** 且 `D14.2` 正式开块后提交（`O-2` 另须等待 §7.7 第 2–4 项负责人裁决），单 PR 均控制在 ≤ ~1k 非测试行。**所有 9 个 D14.2 临时桩清零（含 `O-3b` 清除 `SLOW_QUERY` 桩）后，方可将 `D14.2` 关闭进入 `blocks_done.tsv`。**
 
 | 切片 | 内容 | 消除的 D14.2 桩 | 预估规模（非测试 Rust） | 验证要求 |
 |---|---|---|---|---|
-| **O-1 基础清理与同步修复** | 1. 移植 4 个 Planner `HashCode`（`LogicalLimit`/`Projection`/`Selection`/`TableDual`）；<br>2. 补齐 `plancodec::DecodeNormalizedPlan`（`plancodec` 29/29）；<br>3. 将 6 个 `tidb_*stmt_summary*` 与 2 个 `tidb_top_sql_max_*` 加入 `READONLY_MEMORY_GLOBAL_SYSVARS`（覆盖 `"0"`、`"-1"`、`""` 与缩容回归测试）；<br>4. 将 `adapter_slow_log.rs:428` 的 `Keyspace_ID` 桩重标为 `N11`；<br>5. 补齐非 UTC 时区（`TZ=Asia/Tokyo`）慢日志格式与 stmt summary 内存上限/缩容/淘汰回归测试 | 5/8（4 个 `HashCode` + `Keyspace_ID` 重归 `N11`） | ~350–450 行 | `govec explain`（含 `DecodeNormalizedPlan` 与 4 个 `HashCode` 向量，arm64 + amd64）；`tidb-sessionctx` + `tidb-observe` + `tidb-executor` 单元/集成测试（UTC + `TZ=Asia/Tokyo`）；独立 `tiup playground v8.5.8` live strict E2E（验证跨节点 `SET GLOBAL tidb_stmt_summary_*` 同步、LRU 淘汰至 `STATEMENTS_SUMMARY_EVICTED`、以及 Go `INFORMATION_SCHEMA.SLOW_QUERY` 读取 tidb-rs 慢日志文件 0 warning） |
-| **O-2 按 §7.7 裁决收口 Top SQL 与 v2 边界（推荐路径 V2-A + TS-A + A1-strict）** | 1. 落定 `top_sql_enabled` 与 `AVG_TIDB_CPU_TIME` 行为（默认 `OFF` 返回 `0`，按裁决决定 `ON` 行为）；<br>2. 修复 `ExecStmt::summary_stmt` 在 `tidb_stmt_summary_enable_persistent = true` 下静默写 v1 `MAP` 的缺陷，补齐启动拒绝/告警并落定 `stmt_summary_v2_blocked`；<br>3. `tidb-rs-tracker` 完成 `topsql/reporter/mock`（21 函数 `X`）、TopSQL / v2 / SPM / N10 正式分类，将 **`D14.2` 关闭进入 `blocks_done.tsv`** | 3/8（清零全部 D14.2 临时桩） | ~150–250 行 + tracker 收尾 | `tidb-observe` / `tidb-session` 单元测试更新；live strict E2E 对照 Go v8.5.8（含 `AVG_TIDB_CPU_TIME`、慢日志逐字段、TopSQL sysvar 读写与 `tidb-slow.log` 互读）；`tools/weekly/slowlog_match.py` 0 新增回归 |
-| *(若选 V2-B 或 TS-B/TS-C)* | 拆分为独立子切片 `O-2a`（`stmtsummary/v2` 写入/滚动）、`O-2b`（`stmtsummary/v2` 并发读取器 + `stmtSummaryRetrieverV2`）、`O-3a`（`stmtstats` + `SQLMeta`/`PlanMeta` 缓存）、`O-3b`（`tipb.TopSQLPubSub` gRPC 服务端） | 同上 | 每片 ≤ ~1,000 行 | 每片独立 govec / 单元测试 + 与 Go v8.5.8 live E2E 逐项对照 |
+| **Pre-fix 独立 bugfix** | 将 6 个 `tidb_*stmt_summary*` 与 2 个 `tidb_top_sql_max_*` 加入 `READONLY_MEMORY_GLOBAL_SYSVARS`（含 Rule 17 修复前失败/修复后通过回归测试，覆盖 `"0"`、`"-1"`、`""`、缩容、`OFF` 清空 map 与 `internal_query=OFF`） | 0（独立 bugfix，不占 WIP） | ~40 行 | `tidb-sessionctx` + `tidb-observe` 单元测试；独立 `tiup playground v8.5.8` live strict E2E（验证 Go 侧 `SET GLOBAL tidb_stmt_summary_*` 同步，含 `SET GLOBAL tidb_enable_stmt_summary=OFF` 触发 rs 节点 `m.clear()` 清空摘要） |
+| **O-1 基础清理与 Go 正确性修复** | 1. 修复持久化写路径 bug（与 V2-A/B 无关）：`tidb_stmt_summary_enable_persistent = true` 时 `enabled()`/`enabled_internal()` 返回 `false`，`ExecStmt::summary_stmt` 走 Go `!Enabled()` 分支跳过 v1 `add_statement` 并清 `PrevStmtDigest`（补单测证明 v1 map 保持为空）；<br>2. 移植 4 个 Planner `HashCode`（`LogicalLimit`/`Projection`/`Selection`/`TableDual`）；<br>3. 补齐 `plancodec::DecodeNormalizedPlan`（`plancodec` 29/29）；<br>4. 将 `adapter_slow_log.rs:428` 的 `Keyspace_ID` 桩重标为 `// glue: blocked-by:N11`（按 `parts.py:53` 从 `stubs.tsv` 移除，D14.2 桩数减 1，仅由源码注释跟踪）；<br>5. 补齐非 UTC 时区（`TZ=Asia/Tokyo`）慢日志格式与 stmt summary 内存上限/缩容/淘汰回归测试 | 5/9（4 个 `HashCode` + `Keyspace_ID` 移出 `stubs.tsv`） | ~350–450 行 | `govec explain`（含 `DecodeNormalizedPlan` 与 4 个 `HashCode` 向量，arm64 + amd64）；`tidb-sessionctx` + `tidb-observe` + `tidb-executor` 单元/集成测试（UTC + `TZ=Asia/Tokyo`）；独立 `tiup playground v8.5.8` live strict E2E（验证 Go `SET GLOBAL tidb_enable_stmt_summary=OFF` 清空 rs 摘要、LRU 淘汰至 `STATEMENTS_SUMMARY_EVICTED`、以及 Go `INFORMATION_SCHEMA.SLOW_QUERY` 读取 tidb-rs 慢日志文件 0 warning） |
+| **O-2 按 §7.7 裁决收口 Top SQL 与 v2 边界（推荐路径 V2-A + TS-A + A1-strict）** | 1. 落定 `top_sql_enabled` 与 `AVG_TIDB_CPU_TIME` 行为（默认 `OFF` 返回 `0`，`ON` 按裁决报 `blocked` 或豁免）；<br>2. 补齐 `tidb_stmt_summary_enable_persistent = true` 的启动拒绝/告警，在 `stubs.tsv` 将 `stmt_summary_v2_blocked` 转为 `kind = permanent`（119 + 10 个 v2 函数统一登记为架构豁免）；<br>3. `tidb-rs-tracker` 完成 `topsql/reporter/mock`（21 函数 `X`）、TopSQL / v2 / SPM / N10 正式分类 | 3/9（清零 `top_sql_enabled`、`AVG_TIDB_CPU_TIME`、`stmt_summary_v2_blocked` 临时桩） | ~150–250 行 | `tidb-observe` / `tidb-session` 单元测试更新；live strict E2E 对照 Go v8.5.8（含 `AVG_TIDB_CPU_TIME`、慢日志逐字段、TopSQL sysvar 读写与 `tidb-slow.log` 互读）；`tools/weekly/slowlog_match.py` 0 新增回归 |
+| **O-3a `slow_query.go` 文件解析引擎（路径 A 移交 41 函数，第 1/2 PR）** | 移植 `pkg/executor/slow_query.go`（约 1,286 行 Go）的文件发现、轮转与 `.gz` 解压、起止时间探测与时间范围剪枝、正/逆向读取、并发批量行解析（`ParseSlowLogBatchSize = 64`）、行字段解析（含 `# Blocked_fields:` 静默忽略）与 `plancodec` 计划/二进制计划解码 | 0（解析引擎就绪） | ~650 行 | 单元测试覆盖正常/轮转/`.gz`/逆序/截断/非 UTC 时区（`TZ=Asia/Tokyo`）与 Go v8.5.8 真实慢日志样例逐行对比 |
+| **O-3b `SLOW_QUERY` 检索器接入与 D14.2 关闭（路径 A 移交 41 函数，第 2/2 PR）** | 移植 `slowQueryRetriever` 并接入 `build_mem_table`（`INFORMATION_SCHEMA.SLOW_QUERY` 与 `CLUSTER_SLOW_QUERY` 本节点侧）、`PROCESS` 权限过滤与内存记账；删除第 9 个 D14.2 临时桩（`build_mem_table` `SLOW_QUERY` 边界）；**更新 tracker 并将 `D14.2` 关闭进入 `blocks_done.tsv`**（同步在 `D12.13` `block_parts.tsv` 交叉标注 `slow_query.go` 已由 D14.2 完成） | 1/9（清零全部 9 个 D14.2 临时桩，**关闭 D14.2**） | ~500 行 | `tidb-executor` 单元/集成测试；live strict E2E 对照 Go v8.5.8（`INFORMATION_SCHEMA.SLOW_QUERY` 与 `CLUSTER_SLOW_QUERY` 含时间范围下推、降序、`PROCESS` 权限、双向读取 Go 与 tidb-rs 慢日志文件 0 diff） |
+| *(若选 V2-B 或 TS-B/TS-C)* | 拆分为独立子切片 `O-2a`（`stmtsummary/v2` 写入/滚动）、`O-2b`（`stmtsummary/v2` 并发读取器 + 10 个 `stmtSummaryRetrieverV2`）、`O-3c`/`O-3d`（`stmtstats` + `SQLMeta`/`PlanMeta` + `tipb.TopSQLPubSub`） | 同上 | 每片 ≤ ~1,000 行 | 每片独立 govec / 单元测试 + 与 Go v8.5.8 live E2E 逐项对照 |
 
 #### 对外契约核对摘要（按 CLAUDE.md 要求）
 - **etcd keys / lease 顺序**：不新增或变更（`tidb_enable_top_sql` 沿用现有 `global_config_name = "enable_resource_metering"`）。
