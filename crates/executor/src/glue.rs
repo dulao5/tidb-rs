@@ -392,6 +392,11 @@ pub trait SessionContext: Send {
     ) -> BoxFuture<'_, Result<Option<InfoSchemaRef>, Error>> {
         Box::pin(async { Ok(None) })
     }
+    /// Fetches `(ddl_owner_id, owner_address, self_id)` for `ADMIN SHOW DDL` (`D12.12 Slice 4`).
+    // glue: D12.12 ADMIN SHOW DDL Domain::fetch_ddl_owner_info hook
+    fn fetch_ddl_owner_info(&mut self) -> BoxFuture<'_, Result<(String, String, String), Error>> {
+        Box::pin(async { Ok((String::new(), String::new(), String::new())) })
+    }
 }
 
 /// One column stats usage row scanned from `mysql.column_stats_usage` (`D12.12 SHOW6b`).

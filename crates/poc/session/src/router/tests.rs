@@ -9425,6 +9425,47 @@ fn set1_session_states_reset_clears_the_guard() {
     assert_eq!(rows(&res).map(|r| r.0), Some(3));
 }
 
+#[test]
+fn admin_show_routes_to_new_stack_and_non_show_stays_on_poc() {
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let new = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+    let mut r = Router::new(NewStackMode::Strict, Box::new(new), &p.values());
+
+    for sql in [
+        "ADMIN SHOW DDL",
+        "ADMIN SHOW DDL JOBS",
+        "ADMIN SHOW DDL JOBS 5 WHERE JOB_ID > 1",
+        "ADMIN SHOW DDL JOB QUERIES 1, 2",
+        "ADMIN SHOW DDL JOB QUERIES LIMIT 5",
+        "ADMIN SHOW DDL JOB QUERIES LIMIT 2 OFFSET 1",
+        "ADMIN SHOW BDR ROLE",
+    ] {
+        // Real `NewSession` with `UnwiredStore`: reaching `unwired test store` proves the
+        // statement passed precheck, planner, and executor construction on `Engine::New`
+        // (rather than `Blocked` or falling back to PoC) and reached KV snapshot acquisition.
+        let err = block_on(r.query(&mut p, sql)).unwrap_err();
+        assert_eq!(
+            err.message, "unwired test store",
+            "expected `{sql}` to reach new-stack executor KV read, got {err:?}"
+        );
+        assert_eq!(r.last_stmt().engine, Engine::New, "{sql}");
+    }
+
+    // Write / unported ADMIN statements are not admitted to the new stack.
+    let parsed_cancel = tidb_parser::parse("ADMIN CANCEL DDL JOBS 1", &Default::default()).unwrap();
+    assert!(matches!(parsed_cancel.stmts[0], ast::Stmt::Unported { .. }));
+
+    // Prepared ADMIN SHOW is not admitted to the new stack.
+    let parsed_ddl = tidb_parser::parse("ADMIN SHOW DDL", &Default::default()).unwrap();
+    let ast::Stmt::Admin(ref admin) = parsed_ddl.stmts[0] else {
+        panic!("expected Stmt::Admin");
+    };
+    assert!(precheck::admin_precheck(admin, false).is_ok());
+    assert!(precheck::admin_precheck(admin, true).is_err());
+    assert!(precheck::check_prepared_inner_stmt(&parsed_ddl.stmts[0], "test").is_err());
+}
+
 /// SET2 (`specs/D12.12-set` §3.4): all remaining session-scoped system variables run on the new
 /// stack; any unsynced non-noop variable whose value differs from its compile-time default guards
 /// both COM_QUERY fallback and COM_STMT_EXECUTE on PoC-prepared statements with `1235

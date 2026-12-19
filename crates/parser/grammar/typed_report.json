@@ -29,9 +29,9 @@
  },
  "option_wrapped": 41,
  "action_kinds": {
-  "placeholder": 1108,
+  "placeholder": 1097,
   "implicit_passthrough": 960,
-  "ported": 663,
+  "ported": 674,
   "bool_const": 93,
   "nil": 51,
   "explicit_passthrough": 35,
@@ -44,7 +44,7 @@
   "Item -> Box<FieldType>": 3,
   "TOKEN -> Item": 2
  },
- "stub_types_generated": 98,
+ "stub_types_generated": 97,
  "catch_all_nonterminals": [
   "CharsetOpt",
   "ConstraintWithVectorIndex",

@@ -157,10 +157,22 @@ impl Retriever for MockSnapshot {
     }
     fn iter_reverse<'a: 'f, 'f>(
         &'a self,
-        _: &'f Key,
-        _: &'f Key,
+        k: &'f Key,
+        lower_bound: &'f Key,
     ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
-        unimplemented!()
+        self.record_tag("iter_reverse", &k.0);
+        let mut rows: Vec<(Key, Vec<u8>)> = self
+            .rows
+            .lock()
+            .iter()
+            .filter(|(key, _)| {
+                (k.0.is_empty() || key.as_slice() < k.0.as_slice())
+                    && key.as_slice() >= lower_bound.0.as_slice()
+            })
+            .map(|(key, v)| (Key(key.clone()), v.clone()))
+            .collect();
+        rows.sort_by(|a, b| b.0.0.cmp(&a.0.0));
+        Box::pin(async move { Ok(Box::new(MockIter { rows, pos: 0 }) as Box<dyn KvIterator>) })
     }
 }
 impl BatchGetter for MockSnapshot {
@@ -405,8 +417,12 @@ impl Storage for MockStore {
         "mock".into()
     }
     fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
-        let ver = self.next.load(SeqCst).max(1);
-        Box::pin(async move { Ok(Version { ver }) })
+        let ts = if self.step == 0 {
+            100
+        } else {
+            self.next.fetch_add(self.step, SeqCst) + self.step
+        };
+        Box::pin(async move { Ok(Version { ver: ts }) })
     }
     fn name(&self) -> String {
         "mock".into()

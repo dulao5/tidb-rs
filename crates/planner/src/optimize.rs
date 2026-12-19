@@ -92,6 +92,16 @@ pub fn ast_is_read_only(node: &Stmt) -> Result<bool, Error> {
         Stmt::Select(st) => select_is_read_only(st),
         Stmt::Explain(st) => Ok(!st.analyze || ast_is_read_only(&st.stmt)?),
         Stmt::Show(_) => Ok(true),
+        Stmt::Admin(st) => {
+            use tidb_parser::ast::AdminStmtType as A;
+            Ok(matches!(
+                st.tp,
+                A::AdminShowDDL
+                    | A::AdminShowDDLJobs
+                    | A::AdminShowDDLJobQueries
+                    | A::AdminShowDDLJobQueriesWithRange
+            ))
+        }
         Stmt::SetOpr(st) => {
             for sel in &st.select_list.selects {
                 if !set_opr_node_is_read_only(sel)? {
@@ -802,6 +812,19 @@ fn build_and_optimize_with_builder<'ast>(
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
         let names = ddl.output_names();
         return Ok((Arc::new(ddl) as PhysicalPlanRef, names, 0.0));
+    }
+    if let Stmt::Admin(ref admin) = *node.node
+        && admin.tp != tidb_parser::ast::AdminStmtType::AdminShowDDLJobs
+    {
+        reset_for_build(ctx.vars);
+        builder.resolve_ctx = Some(node.get_resolve_context());
+        let begin_rewrite = std::time::Instant::now();
+        let plan = builder.build_admin(ctx, admin)?;
+        ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
+        ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
+        check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
+        let names = plan.output_names();
+        return Ok((plan, names, 0.0));
     }
     if let Stmt::Show(ref show) = *node.node
         && show.tp == tidb_parser::ast::ShowStmtType::TableNextRowId

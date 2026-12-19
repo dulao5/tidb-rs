@@ -2728,6 +2728,16 @@ impl Domain {
         }
     }
 
+    /// Returns `(owner_id, owner_address, self_id)` for `ADMIN SHOW DDL` (`D12.12 Slice 4`).
+    // glue: D12.12 ADMIN SHOW DDL owner info lookup via Domain::info_syncer or global InfoSyncer
+    pub async fn fetch_ddl_owner_info(&self) -> Result<(String, String, String), Error> {
+        if let Some(info) = self.info_syncer() {
+            return info.fetch_ddl_owner_info().await;
+        }
+        let info = crate::infosync::get_global_info_syncer()?;
+        info.fetch_ddl_owner_info().await
+    }
+
     /// `InfoSyncer` returns the attached [`InfoSyncer`], if any.
     // go: Domain.InfoSyncer L1
     pub fn info_syncer(&self) -> Option<Arc<InfoSyncer>> {

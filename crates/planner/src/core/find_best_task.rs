@@ -194,6 +194,29 @@ pub fn find_best_task4_logical_show(
     Ok((Task::Root(rt), 1))
 }
 
+// go: findBestTask4LogicalShowDDLJobs L1 [M-CTX]
+pub fn find_best_task4_logical_show_ddl_jobs(
+    p: &crate::logicalop::LogicalShowDDLJobs,
+    ctx: &mut PlanCtx<'_>,
+    prop: &PhysicalProperty,
+    plan_counter: &mut PlanCounterTp,
+    _opt: &PhysicalOptimizeOp,
+) -> Result<(Task, i64), Error> {
+    if !prop.is_sort_item_empty() || plan_counter.empty() {
+        return Ok((Task::invalid_task(), 0));
+    }
+    let mut p_show = crate::core::physical_plans::PhysicalShowDDLJobs {
+        job_number: p.job_number,
+        ..Default::default()
+    }
+    .init(ctx);
+    p_show.set_schema(p.schema(&ctx.arena).clone_schema());
+    plan_counter.dec(1);
+    let mut rt = RootTask::default();
+    rt.set_plan(Arc::new(p_show));
+    Ok((Task::Root(rt), 1))
+}
+
 /// findBestTask4LogicalMemTable. Go mutates `prop` around its recursive call and restores
 /// it; here the recursion gets a copy.
 // go: findBestTask4LogicalMemTable L2 (the property is copied instead of mutated and restored)

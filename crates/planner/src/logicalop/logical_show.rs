@@ -1,8 +1,8 @@
 //! go-file: pkg/planner/core/operator/logicalop/logical_show.go
 //! go-file: pkg/planner/core/operator/logicalop/logical_show_ddl_jobs.go
 //!
-//! `LogicalShow` (`SHOW` statements, `specs/D12.12-show/spec.md`) and the remaining
-//! `LogicalShowDDLJobs.FindBestTask` boundary (`ADMIN SHOW DDL JOBS`).
+//! `LogicalShow` (`SHOW` statements, `specs/D12.12-show/spec.md`) and
+//! `LogicalShowDDLJobs` (`ADMIN SHOW DDL JOBS`, D12.12 Slice 4).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -164,8 +164,61 @@ pub fn get_fake_stats(schema: &Schema) -> StatsInfo {
     }
 }
 
-// glue: stub of LogicalShowDDLJobs.FindBestTask, blocked-by:D12.12 (LogicalShowDDLJobs is built only for ADMIN SHOW DDL JOBS)
-/// The FindBestTask of `LogicalShowDDLJobs`: a boundary.
-pub fn show_ddl_jobs_find_best_task_boundary() -> tidb_base::Error {
-    tidb_base::blocked::blocked("D12.12", "the FindBestTask of ADMIN SHOW DDL JOBS")
+/// LogicalShowDDLJobs is for showing DDL job list (`pkg/planner/core/operator/logicalop/logical_show_ddl_jobs.go:27`).
+#[derive(Debug)]
+pub struct LogicalShowDDLJobs {
+    pub base: BaseLogicalPlan,
+    pub sp: LogicalSchemaProducer,
+    pub job_number: i64,
+}
+
+impl LogicalShowDDLJobs {
+    /// Init initializes LogicalShowDDLJobs.
+    // go: LogicalShowDDLJobs.Init L1 [M-SELF]
+    pub fn init(ctx: &PlanCtx<'_>, job_number: i64) -> LogicalShowDDLJobs {
+        LogicalShowDDLJobs {
+            base: new_base_logical_plan(ctx, tidb_observe::plancodec::id::TypeShowDDLJobs, 0),
+            sp: LogicalSchemaProducer::default(),
+            job_number,
+        }
+    }
+}
+
+impl LogicalPlan for LogicalShowDDLJobs {
+    crate::logical_plan_boilerplate!(ShowDDLJobs, producer);
+
+    // go: LogicalShowDDLJobs.FindBestTask L1
+    fn find_best_task(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        _this: PlanId,
+        _memo: &mut crate::logicalop::base_logical_plan::TaskMap,
+        prop: &crate::property::PhysicalProperty,
+        plan_counter: &mut tidb_sessionctx::planbase::PlanCounterTp,
+        opt: &crate::util::optimizetrace::PhysicalOptimizeOp,
+    ) -> Result<(crate::core::task_base::Task, i64), Error> {
+        crate::core::find_best_task::find_best_task4_logical_show_ddl_jobs(
+            self,
+            ctx,
+            prop,
+            plan_counter,
+            opt,
+        )
+    }
+
+    // go: LogicalShowDDLJobs.DeriveStats L1 [M-PLAN]
+    fn derive_stats(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        _this: PlanId,
+        _child_stats: &[Arc<StatsInfo>],
+        _col_groups: &[Vec<Arc<Column>>],
+    ) -> Result<Arc<StatsInfo>, Error> {
+        if let Some(s) = self.base.plan.stats_info() {
+            return Ok(Arc::clone(s));
+        }
+        let stats = Arc::new(get_fake_stats(self.schema(&ctx.arena)));
+        self.base.plan.set_stats(Some(Arc::clone(&stats)));
+        Ok(stats)
+    }
 }
