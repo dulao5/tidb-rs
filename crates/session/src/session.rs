@@ -2639,9 +2639,9 @@ impl SessionCore {
     }
 
     /// `GetTableCtx()`.
-    // glue: stub of session.GetTableCtx, blocked-by:D06.4 (tblctx: the table context of writes)
+    // glue: stub of session.GetTableCtx, blocked-by:X (tblctx.MutateContext: write-path table context; read-path Table::allocators needs no AllocatorContext)
     pub fn get_table_ctx(&self) -> Result<(), Error> {
-        Err(blocked("D06.4", "the session's table context"))
+        Err(blocked("X", "the session's write-path table context"))
     }
 
     /// `GetDomain()`.
@@ -3327,6 +3327,20 @@ impl SessionContext for SessionCore {
         &mut self,
     ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::TiCDCServerInfoEntry>, Error>> {
         fetch_ticdc_server_info_from_domain(self.get_domain()).boxed()
+    }
+    // glue: D12.12 ADMIN SHOW DDL Domain::fetch_ddl_owner_info hook
+    fn fetch_ddl_owner_info(&mut self) -> BoxFuture<'_, Result<(String, String, String), Error>> {
+        let domain = self.get_domain();
+        async move {
+            match domain {
+                Some(d) => d.fetch_ddl_owner_info().await,
+                None => match tidb_domain::infosync::get_global_info_syncer() {
+                    Ok(info) => info.fetch_ddl_owner_info().await,
+                    Err(_) => Ok((String::new(), String::new(), String::new())),
+                },
+            }
+        }
+        .boxed()
     }
 }
 

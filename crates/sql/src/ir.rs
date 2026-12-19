@@ -517,6 +517,9 @@ pub fn lower_statement_bytes(
         ast::Stmt::DropIndex(_) => {
             return Err(unsupported("DROP INDEX statements (read-only prototype)"));
         }
+        ast::Stmt::Admin(_) => {
+            return Err(unsupported("ADMIN statements (read-only prototype)"));
+        }
         ast::Stmt::Unported(n) => {
             return Err(unsupported(format!(
                 "{} statements (read-only prototype)",

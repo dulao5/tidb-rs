@@ -22,7 +22,7 @@ use std::sync::LazyLock;
 use tidb_base::Error;
 use tidb_base::errors;
 use tidb_base::gofmt::Arg;
-use tidb_base::gostd::time::{Location, utc};
+use tidb_base::gostd::time::{Location, is_utc, utc_ref};
 use tidb_base::mysql;
 use tidb_model::ColumnInfo;
 use tidb_parser::types::FieldType;
@@ -328,9 +328,9 @@ fn append_datum_for_checksum_inner(
             let mut t = dat.get_mysql_time();
             if t.tp() == mysql::TypeTimestamp
                 && let Some(loc) = loc
-                && !Arc::ptr_eq(loc, &utc())
+                && !is_utc(loc)
             {
-                t.convert_time_zone(loc, &utc())?;
+                t.convert_time_zone(loc, utc_ref())?;
             }
             append_length_value(&mut buf, &t.string());
         }

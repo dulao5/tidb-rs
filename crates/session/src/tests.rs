@@ -157,10 +157,22 @@ impl Retriever for MockSnapshot {
     }
     fn iter_reverse<'a: 'f, 'f>(
         &'a self,
-        _: &'f Key,
-        _: &'f Key,
+        k: &'f Key,
+        lower_bound: &'f Key,
     ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
-        unimplemented!()
+        self.record_tag("iter_reverse", &k.0);
+        let mut rows: Vec<(Key, Vec<u8>)> = self
+            .rows
+            .lock()
+            .iter()
+            .filter(|(key, _)| {
+                (k.0.is_empty() || key.as_slice() < k.0.as_slice())
+                    && key.as_slice() >= lower_bound.0.as_slice()
+            })
+            .map(|(key, v)| (Key(key.clone()), v.clone()))
+            .collect();
+        rows.sort_by(|a, b| b.0.0.cmp(&a.0.0));
+        Box::pin(async move { Ok(Box::new(MockIter { rows, pos: 0 }) as Box<dyn KvIterator>) })
     }
 }
 impl BatchGetter for MockSnapshot {
@@ -405,7 +417,12 @@ impl Storage for MockStore {
         "mock".into()
     }
     fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
-        unimplemented!()
+        let ts = if self.step == 0 {
+            100
+        } else {
+            self.next.fetch_add(self.step, SeqCst) + self.step
+        };
+        Box::pin(async move { Ok(Version { ver: ts }) })
     }
     fn name(&self) -> String {
         "mock".into()
@@ -10124,20 +10141,20 @@ fn session_system_variable_set() {
     assert_eq!(sys(&s, "tx_isolation_one_shot"), "READ-COMMITTED");
 
     // Not run on the new stack yet: refused before the executor opens, nothing changes.
-    for sql in [
-        "SET GLOBAL div_precision_increment = 9",
-        "SET @@global.sql_mode = ''",
-        "SET div_precision_increment = 7, GLOBAL sql_mode = ''",
-        "SET tidb_snapshot = ''",
-        "SET tidb_read_staleness = -5",
-        "SET tidb_enable_external_ts_read = ON",
-        "SET TRANSACTION READ ONLY AS OF TIMESTAMP NOW()",
+    for (sql, want_block) in [
+        ("SET GLOBAL div_precision_increment = 9", "X"),
+        ("SET @@global.sql_mode = ''", "X"),
+        ("SET div_precision_increment = 7, GLOBAL sql_mode = ''", "X"),
+        ("SET tidb_snapshot = ''", "D05.4"),
+        ("SET tidb_read_staleness = -5", "D05.4"),
+        ("SET tidb_enable_external_ts_read = ON", "D05.4"),
+        ("SET TRANSACTION READ ONLY AS OF TIMESTAMP NOW()", "D05.4"),
     ] {
         let executed = s.executed_stmts();
         let err = exec(&mut s, sql).unwrap_err();
         assert_eq!(
             tidb_base::blocked::blocked_by(&err),
-            Some("D12.12"),
+            Some(want_block),
             "{sql}: {err}"
         );
         assert_eq!(s.executed_stmts(), executed, "{sql} opened an executor");

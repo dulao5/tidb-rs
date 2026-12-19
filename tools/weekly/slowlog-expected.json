@@ -921,6 +921,219 @@
     }
    }
   },
+  "tablesample": {
+   "01a773d11e346ff862f667b1c023e4181e35c8862c6fd6d1de18763e9204a799": {
+    "text": "SELECT * FROM t4 x TABLESAMPLE REGIONS() WHERE x.id > (SELECT MIN(id) FROM tp);",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "07bce6d9f0701cebf5ccd5a33dceda1e18e42f376f2ca3595ee10e82e0b6fb8f": {
+    "text": "SELECT a FROM tc TABLESAMPLE REGIONS() LIMIT 2;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "0a4ca117ad725c2a3cbc1c9f9503f54c932e21f241b7ab0e9313268cd99b5eed": {
+    "text": "SELECT * FROM t TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "1c3718c9733c008f2fb7916aed4e4bd96618a088c9db97018efb8945640c24c0": {
+    "text": "SELECT * FROM tp TABLESAMPLE REGIONS(), tr TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "1fb5a0bd760a68c9ca5343b5f47721709af11f7988ba6c9e5159558457be5de4": {
+    "text": "SELECT COUNT(*) FROM te TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "230d9dd476512bac7baba0176bb81b969d4179fe951c67a9a78f0ec29c11c54d": {
+    "text": "SELECT * FROM th TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "411e907867fb7316dbb1784b75f6373654023e179b31deebe81addf1eec58a1c": {
+    "text": "SELECT * FROM t4 TABLESAMPLE REGIONS() WHERE b IS NULL OR a IS NULL;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "4688f9317d2ffd51bf230d54e938d5aaded17e1de91f36203ceed8f0bffaa324": {
+    "text": "SELECT a, b FROM t4 TABLESAMPLE REGIONS() WHERE a > 100;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "4717ec8c2a16bc7e87fbdf461c70e7f9745cdde9432eaef87a16ced144a56935": {
+    "text": "SELECT id FROM t4 TABLESAMPLE REGIONS() LIMIT 1, 2;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "63a0338438786c4423b7edd856ce51c1b882cb86ff00dc36ba24f1b1a39c235e": {
+    "text": "SELECT b FROM t4 TABLESAMPLE REGIONS() REPEATABLE (5);",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "6b41e92de7677e29a1672d84231b514cdef4de228d65ddb75365d88a98851129": {
+    "text": "SELECT id FROM t4 TABLESAMPLE REGIONS() ORDER BY id DESC LIMIT 2;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "7126b91030afb76b59c94667256f32be55b963a805f1b9edd142cead6fbfbd69": {
+    "text": "SELECT b FROM t TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "729c22c04a77d7245a1db2e65c015dd5ab10f2ee34dc09624a289de085d089ce": {
+    "text": "SELECT id, d, e FROM t4 TABLESAMPLE REGIONS() ORDER BY id DESC;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "8f0a7d75f59816e32ffd04851f5a348c91a410c4052d468b19c472dc48ae55a5": {
+    "text": "SELECT * FROM tp TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "921cec3774978038a800b4a2a0d666470acd85828eaccb1d669280089161d2d0": {
+    "text": "SELECT * FROM t4 TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "968f51de4137b32227511d24a5fecf08be97247f54059d45ea38b79a4868a474": {
+    "text": "SELECT x.id, y.id FROM t4 x TABLESAMPLE REGIONS() JOIN t4 y TABLESAMPLE REGIONS() ON x.id = y.id ORDER BY x.id;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "a008666a5f94823d8b1e32f931e4ddfc10fcec27a81fe2ad514893bb056ae98c": {
+    "text": "SELECT * FROM tr TABLESAMPLE REGIONS() WHERE id IN (SELECT id FROM tp TABLESAMPLE REGIONS()) ORDER BY id;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "a242f5eab19b69e8c9335822b6d3be1d1dc3ded72976c34075c379bd595d265d": {
+    "text": "SELECT id FROM t4 TABLESAMPLE REGIONS() LIMIT 1;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "a9df8e4844ee591a90cbc98edbf4ba67b56e5dd7dff73722215e8d74f1eebff1": {
+    "text": "SELECT * FROM tp PARTITION (p0, p1) TABLESAMPLE REGIONS() WHERE a > 100;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "b2e9b9abf3260015826557b98cd9dbb512eb1f3db67e84c394a84bdb7f392159": {
+    "text": "SELECT * FROM tr TABLESAMPLE REGIONS(), tp TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "bca929446e1eab34d090c1b0304cf848ce7991f793f1c697bdcf8553f70a2287": {
+    "text": "SELECT COUNT(*), SUM(a), MAX(e) FROM t4 TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "c13b480b8fa3c324dae49a86aef62764d658363066b249492f7ef456f7c7a29e": {
+    "text": "SELECT * FROM tp TABLESAMPLE REGIONS(), th TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "d9676a925642fb97c754e4a5dc936c010c73b8e73af98ed53f07142b6455bb78": {
+    "text": "SELECT COUNT(*) FROM t4 TABLESAMPLE REGIONS(), t4 y TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "df92c8e3844fef82aa65c8038f304005a6a30a91157e8aaf634add258be918ac": {
+    "text": "SELECT c, _tidb_rowid FROM t TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "e63efc91df71ce09f4ca7230e20d302702d596ab2f8f54b2668c3ec8e4d88bff": {
+    "text": "SELECT c FROM t TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "f77ad3e9b25904d2c14a8d495626096dc905cf733ad528e0c4503a7fdd69ebdb": {
+    "text": "SELECT * FROM te TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "f8cf3983ee2afb6ad711041a5acbcfff9f9ae18ce361117115068a1688a8c8e0": {
+    "text": "SELECT * FROM tc TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "faa4f07d5582a66ea1311a405578d2f126b8a4d4a1d4c7c13f18d8eca3726d70": {
+    "text": "SELECT * FROM tp PARTITION (p1) TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   },
+   "fe5c1f748bf7af2f88ff8131a3f9a97281eca58a8beb6f6e58293c90d20f7590": {
+    "text": "SELECT * FROM tg TABLESAMPLE REGIONS();",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked",
+     "_pairing": "partial"
+    }
+   },
+   "ff1707b4428377577dc301cf4f7a4c0d006af90f71978cfa8543687689c29022": {
+    "text": "SELECT (SELECT COUNT(*) FROM t4 TABLESAMPLE REGIONS()) AS c;",
+    "fields": {
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
+    }
+   }
+  },
   "tpcc": {
    "03132fee5399ce87f59456e96aef3849347106f7e848646b3148d9cdc2abad84": {
     "text": "SELECT o_d_id, o_c_id FROM orders WHERE o_w_id = 1 AND o_d_id = 1 AND o_id = 0;",
@@ -1352,6 +1565,15 @@
     "text": "select `c` from `sbtest1` where `id` between ? and ? order by `c`",
     "fields": {
      "PLAN_CACHE_HITS": "mismatch",
+     "SUM_WARNINGS": "mismatch"
+    }
+   }
+  },
+  "tablesample": {
+   "fe5c1f748bf7af2f88ff8131a3f9a97281eca58a8beb6f6e58293c90d20f7590": {
+    "text": "select * from `tg` tablesample regions ( )",
+    "fields": {
+     "EXEC_COUNT": "mismatch",
      "SUM_WARNINGS": "mismatch"
     }
    }

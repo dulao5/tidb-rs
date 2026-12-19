@@ -24,7 +24,7 @@
 //!   `e.snapshot` in [`CacheTableSnapshot`], serving `Get` / `BatchGet` from the lock-free
 //!   `ImmutableKvCache` while rejecting `WithReturnCommitTS` with Go's exact error text.
 //!   The store's memory cache of a `LOCK TABLES ... READ` table (`newCacheBatchGetter`) remains
-//!   a D06.4 stub in `Open`.
+//!   an `X` stub in `Open` (Go `pkg/kv/cachedb.go` `cacheDB.UnionGet` is `X`, matching `point_get.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
@@ -807,10 +807,10 @@ impl Executor for BatchPointGetExec {
                 && (lock.tp == TableLockRead || lock.tp == TableLockReadOnly)
                 && self.sess.enable_point_get_cache
             {
-                // newCacheBatchGetter: cacheDB.UnionGet, the store's memory cache of a table
-                // under LOCK TABLES READ.
+                // newCacheBatchGetter: cacheDB.UnionGet (X), the store's memory cache of a table
+                // under LOCK TABLES READ (matching point_get.rs).
                 return Err(blocked(
-                    "D06.4",
+                    "X",
                     "the batch point get cache of a table locked by LOCK TABLES",
                 ));
             } else {

@@ -1179,6 +1179,7 @@ impl Router {
             ast::Stmt::CreateIndex(c) if c.is_hypo() && !allow_params => Ok(()),
             ast::Stmt::DropIndex(d) if d.is_hypo && !allow_params => Ok(()),
             ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params, current_db),
+            ast::Stmt::Admin(admin) => precheck::admin_precheck(admin, allow_params),
             ast::Stmt::Explain(explain) => match &explain.stmt {
                 ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params, current_db),
                 _ => Err(precheck::Reject::reason(Reason::Kind)),
@@ -1435,10 +1436,24 @@ impl Router {
     }
 
     /// The error of a statement that would run on the PoC while the new session holds a value
-    /// the PoC cannot honour (`specs/D12.12-set` §3.3): never run it there silently.
-    // glue: router guard of PoC execution after a new-stack SET
-    fn poc_unfit_error(&self) -> Option<SqlError> {
-        let name = self.poc_unfit.first()?;
+    /// the PoC cannot honour (`specs/D12.12-set` §3.3 & §3.4): never run it there silently.
+    ///
+    /// Skipped before global variables load (step 0, §3.3 item 5). Checks both:
+    /// 1. `self.poc_unfit` (SET1: synced variables whose value the PoC rejected), and
+    /// 2. `sync::unsynced_non_default_sysvar` (SET2: any unsynced, non-noop session variable
+    ///    whose current value differs from its compile-time default, covering session `SET`,
+    ///    non-default cluster global values, `COM_RESET_CONNECTION`, and `SET x = DEFAULT`).
+    // glue: router guard of PoC execution after a new-stack SET or non-default unsynced sysvar
+    fn poc_unfit_error(&self, poc: &dyn PocEngine) -> Option<SqlError> {
+        if !self.globals_loaded {
+            return None;
+        }
+        let name = self.poc_unfit.first().map(String::as_str).or_else(|| {
+            sync::unsynced_non_default_sysvar(
+                self.new.session().vars(),
+                poc.values().collation_database.as_deref(),
+            )
+        })?;
         Some(sql_error(&tidb_base::blocked::blocked(
             "D12.12",
             &format!(
@@ -2021,7 +2036,7 @@ impl Router {
         if !matches!(
             lowered.stmt,
             Statement::Set(_) | Statement::ShowWarnings { .. }
-        ) && let Some(e) = self.poc_unfit_error()
+        ) && let Some(e) = self.poc_unfit_error(poc)
         {
             return self.fail(poc, e);
         }
@@ -3302,8 +3317,8 @@ impl Router {
             self.poc_warnings_stale = true;
             return Err(e);
         }
-        // A new-stack `SET` left a value the PoC cannot honour (`specs/D12.12-set` §3.3).
-        if let Some(e) = self.poc_unfit_error() {
+        // A new-stack `SET` or non-default unsynced sysvar left a value the PoC cannot honour (`specs/D12.12-set` §3.3 & §3.4).
+        if let Some(e) = self.poc_unfit_error(poc) {
             return Err(e);
         }
         exec_params.run_poc(poc, stmt_id).await

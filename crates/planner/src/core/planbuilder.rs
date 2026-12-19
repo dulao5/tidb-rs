@@ -473,26 +473,32 @@ pub fn collect_kill_visit_info(
 
 /// The `SET` assignments the new stack does not run yet (system-variable SET, D12.12 spec
 /// `specs/D12.12-set` §3.1), shared by `PlanBuilder::build_set` and the router's precheck:
-/// `SET GLOBAL` (Go persists it to `mysql.global_variables` or runs an instance hook,
-/// `SetExecutor.setSysVariable` `set.go:146-186`); any instance-scope variable, whatever
-/// `tidb_enable_legacy_instance_scope` is (Go turns a non-GLOBAL one into a GLOBAL one when
-/// the switch is on, `set.go:139-144`, and the switch may change earlier in the same
-/// statement, so the answer must not depend on it); and the stale-read variables
-/// `tidb_snapshot` / `tx_read_ts` (snapshot read-TS validation and the snapshot InfoSchema,
-/// `set.go:198-247`), `tidb_read_staleness` and `tidb_enable_external_ts_read`, which the
-/// stale-read slices (D05.4) own. `None`: the assignment is built.
-// glue: boundary of system-variable SET (GLOBAL, instance scope, stale-read variables)
-pub fn set_stmt_unported(var: &tidb_parser::ast::VariableAssignment) -> Option<&'static str> {
+/// - `SET GLOBAL` (`X`, owner #58: Go persists it to `mysql.global_variables` or runs an instance
+///   hook, `SetExecutor.setSysVariable` `set.go:146-186`) and any instance-scope variable, whatever
+///   `tidb_enable_legacy_instance_scope` is (Go turns a non-GLOBAL one into a GLOBAL one when
+///   the switch is on, `set.go:139-144`, and the switch may change earlier in the same
+///   statement, so the answer must not depend on it);
+/// - the stale-read variables (`D05.4`: `tidb_snapshot`, `tx_read_ts`, `tidb_read_staleness`,
+///   `tidb_enable_external_ts_read`), which the stale-read slices (D05.4 SR4–SR6) own.
+///
+/// Returns `Some((block, reason))` when refused, or `None` when the assignment is built.
+// glue: boundary of system-variable SET (GLOBAL/instance scope X, stale-read variables D05.4)
+pub fn set_stmt_unported(
+    var: &tidb_parser::ast::VariableAssignment,
+) -> Option<(&'static str, &'static str)> {
     use tidb_sessionctx::variable::names::{TiDBSnapshot, TiDBTxnReadTS};
     if var.unported.is_some() {
-        return Some("this SET assignment syntax");
+        return Some(("X", "this SET assignment syntax"));
     }
     if !var.is_system {
         return None;
     }
     let sys_var = tidb_sessionctx::variable::get_sys_var(&var.name);
     if var.is_global || sys_var.as_deref().is_some_and(|sv| sv.has_instance_scope()) {
-        return Some("SET GLOBAL (system-variable SET of global or instance scope)");
+        return Some((
+            "X",
+            "SET GLOBAL (system-variable SET of global or instance scope)",
+        ));
     }
     if sys_var.as_deref().is_some_and(|sv| {
         [
@@ -503,10 +509,11 @@ pub fn set_stmt_unported(var: &tidb_parser::ast::VariableAssignment) -> Option<&
         ]
         .contains(&sv.name)
     }) {
-        return Some(
+        return Some((
+            "D05.4",
             "SET of a stale-read variable (tidb_snapshot, tx_read_ts, tidb_read_staleness, \
              tidb_enable_external_ts_read)",
-        );
+        ));
     }
     None
 }
@@ -593,6 +600,9 @@ impl<'ast> PlanBuilder<'ast> {
                 Err(blocked("D12.12", "the Simple plan"))
             }
             Stmt::Show(x) => self.build_show(ctx, x),
+            Stmt::Admin(x) if x.tp == tidb_parser::ast::AdminStmtType::AdminShowDDLJobs => {
+                self.build_admin_show_ddl_jobs(ctx, x)
+            }
             Stmt::Explain(x) => match &x.stmt {
                 Stmt::Show(s) => self.build_show(ctx, s),
                 _ => Err(blocked("D12.12", "the Explain plan")),
@@ -616,8 +626,9 @@ impl<'ast> PlanBuilder<'ast> {
     ) -> Result<crate::core::common_plans::Set, Error> {
         let mut var_assigns = Vec::with_capacity(v.variables.len());
         for var in &v.variables {
-            if let Some(reason) = set_stmt_unported(var) {
-                return Err(blocked("D12.12", reason));
+            // glue: stub, blocked-by:D05.4, X (stale-read variables D05.4 SR4-SR6; SET GLOBAL / legacy instance scope X per #58)
+            if let Some((block, reason)) = set_stmt_unported(var) {
+                return Err(blocked(block, reason));
             }
             let mut assign = tidb_expression::VarAssignment {
                 name: var.name.clone(),
@@ -1348,8 +1359,11 @@ pub fn get_possible_access_paths(
 ) -> Result<Vec<AccessPath>, Error> {
     let mut public_paths: Vec<AccessPath> =
         Vec::with_capacity(tbl_info.indices.iter().flatten().count() + 2);
-    // tbl.Type().IsClusterTable(): cluster tables are memory tables (see the doc).
-    let tp = kv::TiKV;
+    let tp = if tidb_infoschema::cluster::is_cluster_table_by_name(&db_name.o, &tbl_info.name.o) {
+        kv::TiDB
+    } else {
+        kv::TiKV
+    };
     let mut table_path = AccessPath {
         store_type: tp,
         ..AccessPath::default()
@@ -2243,6 +2257,139 @@ fn build_show_warnings_schema() -> (tidb_expression::Schema, NameSlice) {
     (schema.col2_schema(), schema.names)
 }
 
+// go: buildShowDDLFields L1
+pub fn build_show_ddl_fields() -> (tidb_expression::Schema, NameSlice) {
+    let mut schema = new_columns_with_names(6);
+    schema.append(build_column_with_name(
+        "",
+        "SCHEMA_VER",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "OWNER_ID",
+        mysql::TypeVarchar,
+        64,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "OWNER_ADDRESS",
+        mysql::TypeVarchar,
+        32,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "RUNNING_JOBS",
+        mysql::TypeVarchar,
+        256,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "SELF_ID",
+        mysql::TypeVarchar,
+        64,
+    ));
+    schema.append(build_column_with_name("", "QUERY", mysql::TypeVarchar, 256));
+    (schema.col2_schema(), schema.names)
+}
+
+// go: buildShowDDLJobsFields L1
+pub fn build_show_ddl_jobs_fields() -> (tidb_expression::Schema, NameSlice) {
+    let mut schema = new_columns_with_names(13);
+    schema.append(build_column_with_name("", "JOB_ID", mysql::TypeLonglong, 4));
+    schema.append(build_column_with_name(
+        "",
+        "DB_NAME",
+        mysql::TypeVarchar,
+        64,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "TABLE_NAME",
+        mysql::TypeVarchar,
+        64,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "JOB_TYPE",
+        mysql::TypeVarchar,
+        64,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "SCHEMA_STATE",
+        mysql::TypeVarchar,
+        64,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "SCHEMA_ID",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "TABLE_ID",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "ROW_COUNT",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "CREATE_TIME",
+        mysql::TypeDatetime,
+        19,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "START_TIME",
+        mysql::TypeDatetime,
+        19,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "END_TIME",
+        mysql::TypeDatetime,
+        19,
+    ));
+    schema.append(build_column_with_name("", "STATE", mysql::TypeVarchar, 64));
+    schema.append(build_column_with_name(
+        "",
+        "COMMENTS",
+        mysql::TypeVarchar,
+        65535,
+    ));
+    (schema.col2_schema(), schema.names)
+}
+
+// go: buildShowDDLJobQueriesFields L1
+pub fn build_show_ddl_job_queries_fields() -> (tidb_expression::Schema, NameSlice) {
+    let mut schema = new_columns_with_names(1);
+    schema.append(build_column_with_name("", "QUERY", mysql::TypeVarchar, 256));
+    (schema.col2_schema(), schema.names)
+}
+
+// go: buildShowDDLJobQueriesWithRangeFields L1
+pub fn build_show_ddl_job_queries_with_range_fields() -> (tidb_expression::Schema, NameSlice) {
+    let mut schema = new_columns_with_names(2);
+    schema.append(build_column_with_name("", "JOB_ID", mysql::TypeVarchar, 64));
+    schema.append(build_column_with_name("", "QUERY", mysql::TypeVarchar, 256));
+    (schema.col2_schema(), schema.names)
+}
+
+// go: buildAdminShowBDRRoleFields L1
+pub fn build_admin_show_bdr_role_fields() -> (tidb_expression::Schema, NameSlice) {
+    let mut schema = new_columns_with_names(1);
+    schema.append(build_column_with_name("", "BDR_ROLE", mysql::TypeString, 1));
+    (schema.col2_schema(), schema.names)
+}
+
 // go: buildShowNextRowID L1
 pub fn build_show_next_row_id() -> (tidb_expression::Schema, NameSlice) {
     let mut schema = new_columns_with_names(4);
@@ -2993,6 +3140,105 @@ pub fn build_show_schema(
 }
 
 impl<'ast> PlanBuilder<'ast> {
+    /// Builds a leaf physical plan for read-only `ADMIN SHOW` statements other than
+    /// `ADMIN SHOW DDL JOBS` (which goes through [`Self::build_admin_show_ddl_jobs`] so a
+    /// `WHERE` clause compiles as a `LogicalSelection`).
+    // go: PlanBuilder.buildAdmin L2 (read-only ADMIN SHOW subset; write/other ADMIN forms remain unported D02.2/X)
+    pub fn build_admin(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        admin: &tidb_parser::ast::AdminStmt,
+    ) -> Result<PhysicalPlanRef, Error> {
+        use crate::core::common_plans::{
+            AdminShowBDRRole, ShowDDL, ShowDDLJobQueries, ShowDDLJobQueriesWithRange,
+        };
+        use crate::core::logical_plan_builder::append_visit_info;
+        use crate::physicalop::new_base_physical_plan;
+        use tidb_parser::ast::AdminStmtType as A;
+
+        let alloc_ids = |ctx: &mut PlanCtx<'_>, mut schema: tidb_expression::Schema| {
+            for col in &mut schema.columns {
+                let mut c = (**col).clone();
+                c.unique_id = ctx.vars.alloc_plan_column_id();
+                *col = Arc::new(c);
+            }
+            schema
+        };
+
+        let plan: PhysicalPlanRef = match admin.tp {
+            A::AdminShowDDL => {
+                let (schema, output_names) = build_show_ddl_fields();
+                Arc::new(ShowDDL {
+                    base: new_base_physical_plan(ctx, "", 0),
+                    schema: alloc_ids(ctx, schema),
+                    output_names,
+                })
+            }
+            A::AdminShowDDLJobQueries => {
+                let (schema, output_names) = build_show_ddl_job_queries_fields();
+                Arc::new(ShowDDLJobQueries {
+                    base: new_base_physical_plan(ctx, "", 0),
+                    schema: alloc_ids(ctx, schema),
+                    output_names,
+                    job_ids: admin.job_ids.clone(),
+                })
+            }
+            A::AdminShowDDLJobQueriesWithRange => {
+                let (schema, output_names) = build_show_ddl_job_queries_with_range_fields();
+                Arc::new(ShowDDLJobQueriesWithRange {
+                    base: new_base_physical_plan(ctx, "", 0),
+                    schema: alloc_ids(ctx, schema),
+                    output_names,
+                    limit: admin.limit_simple.count,
+                    offset: admin.limit_simple.offset,
+                })
+            }
+            A::AdminShowBDRRole => {
+                let (schema, output_names) = build_admin_show_bdr_role_fields();
+                Arc::new(AdminShowBDRRole {
+                    base: new_base_physical_plan(ctx, "", 0),
+                    schema: alloc_ids(ctx, schema),
+                    output_names,
+                })
+            }
+            A::AdminShowDDLJobs => {
+                return Err(tidb_base::errors::new(
+                    "AdminShowDDLJobs must be built via build_admin_show_ddl_jobs",
+                ));
+            }
+        };
+        // Admin command can only be executed by administrator.
+        append_visit_info(&mut self.visit_info, mysql::SuperPriv.0, "", "", "", None);
+        Ok(plan)
+    }
+
+    /// Logical plan arm of `PlanBuilder.buildAdmin` for `ADMIN SHOW DDL JOBS [num] [WHERE ...]`.
+    // glue: PlanBuilder.buildAdmin AdminShowDDLJobs arm returning LogicalShowDDLJobs (+ optional LogicalSelection)
+    pub fn build_admin_show_ddl_jobs(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        admin: &'ast tidb_parser::ast::AdminStmt,
+    ) -> Result<PlanId, Error> {
+        use crate::core::logical_plan_builder::append_visit_info;
+        use crate::logicalop::LogicalShowDDLJobs;
+
+        let mut p_node = LogicalShowDDLJobs::init(ctx, admin.job_number);
+        let (mut schema, names) = build_show_ddl_jobs_fields();
+        for col in &mut schema.columns {
+            let mut c = (**col).clone();
+            c.unique_id = ctx.vars.alloc_plan_column_id();
+            *col = Arc::new(c);
+        }
+        p_node.sp.set_schema(Some(schema));
+        p_node.sp.set_output_names(names);
+        let mut ret = ctx.arena.alloc(Box::new(p_node));
+        if let Some(ref w) = admin.where_ {
+            ret = self.build_selection(ctx, ret, w, None)?;
+        }
+        append_visit_info(&mut self.visit_info, mysql::SuperPriv.0, "", "", "", None);
+        Ok(ret)
+    }
+
     /// Builds a [`ShowNextRowID`](crate::core::common_plans::ShowNextRowID) physical plan for
     /// `SHOW TABLE ... NEXT_ROW_ID` (`pkg/planner/core/planbuilder.go:3740-3744`).
     // glue: PlanBuilder.buildShow ShowTableNextRowId arm returning non-logical ShowNextRowID
@@ -3423,7 +3669,7 @@ fn set_extra_phys_tbl_id_cols_on_data_source(
     }
 }
 
-// glue: stub of tryGetCommonHandleCols, blocked-by:D06.4 (tables.TryGetCommonPkColumns; only ADMIN CHECK and the DML statements read it)
+// glue: stub of tryGetCommonHandleCols, blocked-by:X (D12.14 ADMIN CHECK only: planbuilder.go:1763 -> 1963/1972 -> 2016/2018)
 // glue: stub of PlanBuilder.addColumnsWithVirtualExprs, blocked-by:D09.17 (ANALYZE: the virtual columns of the analyzed indexes)
 // glue: stub of checkIsAllSpecialGlobalIndex, blocked-by:D09.17 (ANALYZE of global indexes)
 /// The planbuilder helpers of ADMIN, ANALYZE, the DML statements and partitioned tables

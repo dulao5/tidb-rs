@@ -1259,6 +1259,7 @@ fn extract_index_join_inner_child_pattern(
             | LogicalKind::Lock
             | LogicalKind::MemTable
             | LogicalKind::Show
+            | LogicalKind::ShowDDLJobs
             | LogicalKind::UnionAll
             | LogicalKind::CTE
             | LogicalKind::CTETable
