@@ -2323,6 +2323,16 @@ impl Domain {
         crate::runaway_watches::load_runaway_watches(&self.store, &self.info_cache, &policy).await
     }
 
+    /// Scans `mysql.analyze_jobs` at a fresh TSO snapshot and returns up to 30 latest analyze
+    /// jobs ordered by `update_time DESC` for `INFORMATION_SCHEMA.ANALYZE_STATUS` (`D12.13 CSD3`).
+    // glue: D12.13 CSD3 fresh mysql.analyze_jobs snapshot scan replacing ExecRestrictedSQL
+    pub async fn fetch_analyze_jobs(
+        &self,
+    ) -> Result<Vec<crate::analyze_jobs::AnalyzeJobRow>, Error> {
+        let policy = self.meta_read_policy();
+        crate::analyze_jobs::load_analyze_jobs(&self.store, &self.info_cache, &policy).await
+    }
+
     /// Background loop that periodically reloads `mysql.bind_info` every `bind_info_lease`.
     // glue: D13.2 periodic mysql.bind_info loader (Option 2 fallback; full LoadBindInfoLoop is D13.2)
     async fn load_bind_info_loop(self: Arc<Self>) {
