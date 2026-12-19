@@ -466,6 +466,16 @@ impl HeapSizer {
             }
             // MaxOneRow holds only BasePhysicalPlan (children walked by visit).
             PhysicalKind::MaxOneRow => {}
+            PhysicalKind::UnionScan => {
+                if let Some(x) =
+                    any.downcast_ref::<crate::core::physical_plans::PhysicalUnionScan>()
+                {
+                    self.exprs(&x.conditions);
+                    if let Some(ref hc) = x.handle_cols {
+                        self.bytes += hc.memory_usage();
+                    }
+                }
+            }
             PhysicalKind::UnionAll => {
                 if let Some(x) = any.downcast_ref::<crate::core::physical_plans::PhysicalUnionAll>()
                 {

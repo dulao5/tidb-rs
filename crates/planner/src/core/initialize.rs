@@ -90,6 +90,8 @@ pub(crate) const TypeWindow: &str = "Window";
 pub(crate) const TypeShuffle: &str = "Shuffle";
 /// `plancodec.TypeShuffleReceiver`.
 pub(crate) const TypeShuffleReceiver: &str = "ShuffleReceiver";
+/// `plancodec.TypeUnionScan`.
+pub(crate) const TypeUnionScan: &str = "UnionScan";
 
 impl PhysicalSelection {
     /// Init initializes PhysicalSelection.
@@ -102,6 +104,23 @@ impl PhysicalSelection {
         props: Vec<Option<Arc<PhysicalProperty>>>,
     ) -> PhysicalSelection {
         self.base = new_base_physical_plan(ctx, TypeSel, qb_offset);
+        self.base.set_children_req_props(props);
+        self.base.plan.set_stats(stats);
+        self
+    }
+}
+
+impl crate::core::physical_plans::PhysicalUnionScan {
+    /// Init initializes PhysicalUnionScan.
+    // go: PhysicalUnionScan.Init L1 [M-SELF, M-CTX]
+    pub fn init(
+        mut self,
+        ctx: &PlanCtx<'_>,
+        stats: Option<Arc<StatsInfo>>,
+        qb_offset: isize,
+        props: Vec<Option<Arc<PhysicalProperty>>>,
+    ) -> crate::core::physical_plans::PhysicalUnionScan {
+        self.base = new_base_physical_plan(ctx, TypeUnionScan, qb_offset);
         self.base.set_children_req_props(props);
         self.base.plan.set_stats(stats);
         self

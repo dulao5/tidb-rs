@@ -559,6 +559,14 @@ impl ExecutorBuilder {
                     return self.build_max_one_row(sctx, v).await;
                 }
             }
+            PhysicalKind::UnionScan => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::physical_plans::PhysicalUnionScan>()
+                {
+                    return Box::pin(self.build_union_scan_exec(sctx, v)).await;
+                }
+            }
             PhysicalKind::Window => {
                 if let Some(v) = v.as_any().downcast_ref::<PhysicalWindow>() {
                     return self.build_window(sctx, v).await;
@@ -2862,6 +2870,352 @@ impl ExecutorBuilder {
         }
         None
     }
+
+    /// `buildUnionScanExec` builds a [`crate::union_scan::UnionScanExec`] (`builder.go:1370`).
+    // go: executorBuilder.buildUnionScanExec L1 [M-CTX]
+    pub async fn build_union_scan_exec(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::physical_plans::PhysicalUnionScan,
+    ) -> Option<Box<dyn Executor>> {
+        let ori_encounter = self.encounter_union_scan;
+        self.encounter_union_scan = true;
+        let child_plan = v.children().first().cloned();
+        let reader = self.build(sctx, child_plan.as_ref()).await;
+        self.encounter_union_scan = ori_encounter;
+        if self.err.is_some() {
+            return None;
+        }
+        let reader = reader?;
+        self.build_union_scan_from_reader(sctx, reader, v).await
+    }
+
+    /// `buildUnionScanFromReader` builds a [`crate::union_scan::UnionScanExec`] around `reader`
+    /// (`builder.go:1404`).
+    // go: executorBuilder.buildUnionScanFromReader L1 [M-CTX]
+    pub async fn build_union_scan_from_reader(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        reader: Box<dyn Executor>,
+        v: &tidb_planner::core::physical_plans::PhysicalUnionScan,
+    ) -> Option<Box<dyn Executor>> {
+        let start_ts = match self.get_snapshot_ts(sctx).await {
+            Ok(ts) => ts,
+            Err(err) => {
+                self.err = Some(err);
+                return None;
+            }
+        };
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        let expr_ctx = sctx.get_expr_ctx();
+        let stmt_ctx = vars.stmt_ctx_arc();
+        let loc = vars.location();
+        let sql_mode = tidb_base::mysql::SQLMode(vars.sql_mode);
+        let connection_id = vars.connection_id;
+        let in_dml = self.in_update_stmt || self.in_delete_stmt || self.in_insert_stmt;
+        match build_union_scan_from_reader_inner(
+            reader,
+            v,
+            base,
+            expr_ctx,
+            stmt_ctx,
+            loc,
+            sql_mode,
+            connection_id,
+            start_ts,
+            in_dml,
+            None,
+        ) {
+            Ok(exec) => Some(exec),
+            Err(err) => {
+                self.err = Some(err);
+                None
+            }
+        }
+    }
+}
+
+// go: collectColIdxFromByItems L1
+fn collect_col_idx_from_by_items(
+    by_items: &[tidb_planner::util::ByItems],
+    cols: &[Arc<ColumnInfo>],
+) -> Result<Vec<usize>, Error> {
+    let mut col_idxs = Vec::new();
+    for item in by_items {
+        let tidb_expression::Expr::Column(col) = &*item.expr else {
+            return Err(Error::plain(
+                "Not support non-column in orderBy pushed down",
+            ));
+        };
+        for (i, c) in cols.iter().enumerate() {
+            if c.id == col.id {
+                col_idxs.push(i);
+                break;
+            }
+        }
+    }
+    Ok(col_idxs)
+}
+
+/// Shared implementation of `buildUnionScanFromReader` used by both `ExecutorBuilder` and
+/// `DataReaderBuilder::build_union_scan_for_index_join` (which runs without `&mut SessionContext`
+/// under N2).
+#[allow(clippy::too_many_arguments)]
+// glue: shared helper for executorBuilder.buildUnionScanFromReader & dataReaderBuilder.buildUnionScanForIndexJoin (N2)
+fn build_union_scan_from_reader_inner(
+    mut reader: Box<dyn Executor>,
+    v: &tidb_planner::core::physical_plans::PhysicalUnionScan,
+    base: exec::BaseExecutorV2,
+    expr_ctx: ExprContextRef,
+    stmt_ctx: Arc<tidb_sessionctx::stmtctx::StatementContext>,
+    loc: Arc<tidb_base::gostd::time::Location>,
+    sql_mode: tidb_base::mysql::SQLMode,
+    connection_id: u64,
+    start_ts: u64,
+    in_dml: bool,
+    pre_resolved_cache: Option<Option<Arc<tidb_infoschema::table::ImmutableKvCache>>>,
+) -> Result<Box<dyn Executor>, Error> {
+    // If reader is UnionExec (partition table), wrap each child recursively.
+    if reader
+        .as_any()
+        .and_then(|a| a.downcast_ref::<crate::unionexec::UnionExec>())
+        .is_some()
+    {
+        let children = reader.base_mut().meta.replace_children(Vec::new());
+        let mut wrapped = Vec::with_capacity(children.len());
+        for child in children {
+            let child_base = base.clone_without_children();
+            wrapped.push(build_union_scan_from_reader_inner(
+                child,
+                v,
+                child_base,
+                Arc::clone(&expr_ctx),
+                Arc::clone(&stmt_ctx),
+                Arc::clone(&loc),
+                sql_mode,
+                connection_id,
+                start_ts,
+                in_dml,
+                pre_resolved_cache
+                    .as_ref()
+                    .map(|o| o.as_ref().map(Arc::clone)),
+            )?);
+        }
+        let _ = reader.base_mut().meta.replace_children(wrapped);
+        return Ok(reader);
+    }
+
+    // Check skip cases first (Go `builder.go:1534-1537`): PointGet, BatchPointGet, TableDual,
+    // TableSample are returned unchanged without wrapping in UnionScanExec.
+    let skip_union_scan = {
+        let target: &dyn Executor = if let Some(sel) = reader
+            .as_any()
+            .and_then(|a| a.downcast_ref::<crate::select::SelectionExec>())
+        {
+            sel.base().meta.child_ref(0).unwrap_or(reader.as_ref())
+        } else {
+            reader.as_ref()
+        };
+        target.as_any().is_some_and(|a| {
+            a.downcast_ref::<crate::point_get::PointGetExecutor>()
+                .is_some()
+                || a.downcast_ref::<crate::batch_point_get::BatchPointGetExec>()
+                    .is_some()
+                || a.downcast_ref::<crate::select::TableDualExec>().is_some()
+                || a.downcast_ref::<crate::sample::TableSampleExecutor>()
+                    .is_some()
+        })
+    };
+    if skip_union_scan {
+        return Ok(reader);
+    }
+
+    let collators: Vec<&'static dyn tidb_types::collate::Collator> = base
+        .meta
+        .ret_field_types()
+        .iter()
+        .map(|tp| tidb_types::collate::get_collator(tp.get_collate()))
+        .collect();
+    let (conditions, conditions_with_vir_col) =
+        tidb_planner::core::find_best_task::split_sel_conds_with_virtual_column(&v.conditions);
+
+    let mut us = crate::union_scan::UnionScanExec {
+        base: exec::BaseExecutor { base },
+        expr_ctx,
+        stmt_ctx: Arc::clone(&stmt_ctx),
+        loc,
+        sql_mode,
+        connection_id,
+        conditions,
+        conditions_with_vir_col,
+        columns: Vec::new(),
+        table: None,
+        added_rows_iter: None,
+        cursor4_add_rows: None,
+        virtual_column_index: Vec::new(),
+        cache_table: None,
+        phys_tbl_id_idx: -1,
+        partition_id_map: HashSet::new(),
+        keep_order: false,
+        compare_exec: crate::union_scan::CompareExec {
+            collators,
+            used_index: Vec::new(),
+            desc: false,
+            need_extra_sorting: false,
+            handle_cols: v.handle_cols.clone(),
+        },
+    };
+
+    // Unwrap optional SelectionExec to inspect/mutate the underlying data source reader.
+    let inner_reader: &mut dyn Executor = if reader
+        .as_any()
+        .and_then(|a| a.downcast_ref::<crate::select::SelectionExec>())
+        .is_some()
+    {
+        if reader.base().meta.children_len() == 0 {
+            return Err(Error::plain("SelectionExec under UnionScan missing child"));
+        }
+        reader.base_mut().meta.children(0).as_mut()
+    } else {
+        reader.as_mut()
+    };
+
+    let any = inner_reader
+        .as_any_mut()
+        .ok_or_else(|| Error::plain("unexpected operator under UnionScan"))?;
+
+    if let Some(x) = any.downcast_mut::<TableReaderExecutor>() {
+        us.compare_exec.desc = x.desc;
+        us.keep_order = x.keep_order;
+        let col_idxes = collect_col_idx_from_by_items(&x.by_items, &x.columns)?;
+        if !col_idxes.is_empty() {
+            us.compare_exec.need_extra_sorting = true;
+        }
+        us.compare_exec.used_index = col_idxes;
+        us.columns = x.columns.clone();
+        us.table = x.table.as_ref().map(Arc::clone);
+        us.virtual_column_index = x.virtual_column_index.clone();
+        if let Some(pre) = pre_resolved_cache {
+            us.cache_table = pre;
+        } else if let Some(tbl) = x.table.as_ref().map(Arc::clone) {
+            handle_cached_table(&mut us, &tbl, &stmt_ctx, start_ts, in_dml, || {
+                x.set_dummy();
+            });
+        }
+    } else if let Some(x) = any.downcast_mut::<IndexReaderExecutor>() {
+        us.compare_exec.desc = x.desc;
+        us.keep_order = x.keep_order;
+        let col_idxes = collect_col_idx_from_by_items(&x.by_items, &x.columns)?;
+        if !col_idxes.is_empty() {
+            us.compare_exec.used_index = col_idxes;
+            us.compare_exec.need_extra_sorting = true;
+        } else {
+            for ic in x.index.columns.as_deref().unwrap_or(&[]) {
+                for (i, col) in x.columns.iter().enumerate() {
+                    if col.name.l == ic.name.l {
+                        us.compare_exec.used_index.push(i);
+                        break;
+                    }
+                }
+            }
+        }
+        us.columns = x.columns.clone();
+        us.partition_id_map = x.partition_id_map.clone();
+        us.table = x.table.as_ref().map(Arc::clone);
+        if let Some(pre) = pre_resolved_cache {
+            us.cache_table = pre;
+        } else if let Some(tbl) = x.table.as_ref().map(Arc::clone) {
+            handle_cached_table(&mut us, &tbl, &stmt_ctx, start_ts, in_dml, || {
+                x.set_dummy();
+            });
+        }
+    } else if let Some(x) = any.downcast_mut::<IndexLookUpExecutor>() {
+        us.compare_exec.desc = x.desc;
+        us.keep_order = x.keep_order;
+        let col_idxes = collect_col_idx_from_by_items(&x.by_items, &x.columns)?;
+        if !col_idxes.is_empty() {
+            us.compare_exec.used_index = col_idxes;
+            us.compare_exec.need_extra_sorting = true;
+        } else {
+            for ic in x.index.columns.as_deref().unwrap_or(&[]) {
+                for (i, col) in x.columns.iter().enumerate() {
+                    if col.name.l == ic.name.l {
+                        us.compare_exec.used_index.push(i);
+                        break;
+                    }
+                }
+            }
+        }
+        us.columns = x.columns.clone();
+        us.table = x.table.as_ref().map(Arc::clone);
+        us.partition_id_map = x.partition_id_map.clone();
+        let us_schema = us.schema();
+        us.virtual_column_index =
+            crate::table_reader::build_virtual_column_index(&us_schema, &us.columns);
+        if let Some(pre) = pre_resolved_cache {
+            us.cache_table = pre;
+        } else if let Some(tbl) = x.table.as_ref().map(Arc::clone) {
+            handle_cached_table(&mut us, &tbl, &stmt_ctx, start_ts, in_dml, || {
+                x.set_dummy();
+            });
+        }
+    } else if let Some(x) = any.downcast_mut::<IndexMergeReaderExecutor>() {
+        if !x.by_items.is_empty() {
+            us.keep_order = x.keep_order;
+            us.compare_exec.desc = x.by_items[0].desc;
+            us.compare_exec.used_index = collect_col_idx_from_by_items(&x.by_items, &x.columns)?;
+            us.compare_exec.need_extra_sorting = true;
+        }
+        us.partition_id_map = x.partition_id_map.clone();
+        us.columns = x.columns.clone();
+        us.table = Some(Arc::clone(&x.table));
+        let us_schema = us.schema();
+        us.virtual_column_index =
+            crate::table_reader::build_virtual_column_index(&us_schema, &us.columns);
+        // Go `builder.go:1517`: IndexMerge does NOT call handleCachedTable; reads TiKV directly.
+    } else {
+        return Err(Error::plain("unexpected operator under UnionScan"));
+    }
+
+    let _ = us.base.base.meta.replace_children(vec![reader]);
+    Ok(Box::new(us))
+}
+
+/// Checks cached-table state for a `UnionScanExec` child reader (`builder.go:1551`).
+// go: UnionScanExec.handleCachedTable L1 [M-CTX]
+fn handle_cached_table(
+    us: &mut crate::union_scan::UnionScanExec,
+    tbl: &TableRef,
+    stmt_ctx: &tidb_sessionctx::stmtctx::StatementContext,
+    start_ts: u64,
+    in_dml: bool,
+    set_dummy: impl FnOnce(),
+) {
+    if tbl.meta().table_cache_status_type == tidb_model::TableCacheStatusEnable
+        && let Some(cached_tbl) = tbl.as_cached_table()
+    {
+        let lease_secs = tidb_sessionctx::variable::tidb_vars::TableCacheLease
+            .load(Ordering::SeqCst)
+            .max(0) as u64;
+        let lease_duration = std::time::Duration::from_secs(lease_secs);
+        let (cache_data, loading) = cached_tbl.try_read_from_cache(start_ts, lease_duration);
+        if let Some(cache_data) = cache_data {
+            stmt_ctx
+                .read_from_table_cache
+                .store(true, Ordering::Relaxed);
+            set_dummy();
+            us.cache_table = Some(cache_data);
+        } else if !loading && !in_dml && !stmt_ctx.in_explain_stmt {
+            cached_tbl.update_lock_for_read(start_ts, lease_duration);
+        }
+    }
 }
 
 /// buildIndexUsageReporter: the index usage reporter of a reader, when the statement
@@ -2942,7 +3296,7 @@ impl ExecutorBuilder {
 /// are immutable). Static partitioned tables stop at `blocked("EXC.B", ...)` (B1) and cached
 /// tables stop at `blocked("D06.4", ...)`.
 /// TiDB cluster memory table `User` identity propagation is omitted (`User` is D04.1).
-// go: buildNoRangeTableReader L2 (read-only table_reader_schema per A3; static partition blocked-by:EXC.B (B1); cached table blocked-by:D06.4; cluster table User is D04.1)
+// go: buildNoRangeTableReader L2 (read-only table_reader_schema per A3; static partition blocked-by:EXC.B (B1); cluster table User is D04.1)
 pub async fn build_no_range_table_reader(
     b: &mut ExecutorBuilder,
     sctx: &mut dyn SessionContext,
@@ -2969,12 +3323,6 @@ pub async fn build_no_range_table_reader(
     };
     let (is_partition, _physical_table_id) = ts.is_partition();
     check_no_static_partition(is_partition)?;
-    if ts.table.table_cache_status_type != TableCacheStatusDisable
-        || tbl.as_cached_table().is_some()
-    {
-        // Cached table read in TableReader requires cached table support (D06.4).
-        return Err(blocked("D06.4", "reading a cached table in TableReader"));
-    }
 
     let start_ts = b.get_snapshot_ts(sctx).await?;
     let schema = table_reader_schema(v);
@@ -3332,9 +3680,9 @@ impl ExecutorBuilder {
 
 /// buildNoRangeIndexReader constructs an [`IndexReaderExecutor`] without setting its ranges.
 ///
-/// Static partitioned tables stop at `blocked("EXC.B", ...)` (B1) and cached tables stop at
-/// `blocked("D06.4", ...)` before any `StatementContext` mutation (spec §11.1–§11.2).
-// go: buildNoRangeIndexReader L2 (static partition blocked-by:EXC.B (B1) and cached table blocked-by:D06.4 before mutating StatementContext)
+/// Static partitioned tables stop at `blocked("EXC.B", ...)` (B1) before any
+/// `StatementContext` mutation (spec §11.1–§11.2).
+// go: buildNoRangeIndexReader L2 (static partition blocked-by:EXC.B (B1) before mutating StatementContext)
 pub async fn build_no_range_index_reader(
     b: &mut ExecutorBuilder,
     sctx: &mut dyn SessionContext,
@@ -3367,11 +3715,6 @@ pub async fn build_no_range_index_reader(
     let (is_partition, _physical_table_id) = is.is_partition();
     check_no_static_partition(is_partition)?;
     let physical_table_id = is.table.id;
-    if is.table.table_cache_status_type != TableCacheStatusDisable
-        || tbl.as_cached_table().is_some()
-    {
-        return Err(blocked("D06.4", "reading a cached table in IndexReader"));
-    }
 
     let start_ts = b.get_snapshot_ts(sctx).await?;
     let vars = sctx.get_session_vars();
@@ -3480,10 +3823,6 @@ impl ExecutorBuilder {
         // mutating StatementContext or opening any executor.
         if let Err(err) = check_no_static_partition(is.is_partition().0) {
             self.err = Some(err);
-            return None;
-        }
-        if is.table.table_cache_status_type != TableCacheStatusDisable {
-            self.err = Some(blocked("D06.4", "reading a cached table in IndexReader"));
             return None;
         }
 
@@ -3664,14 +4003,6 @@ impl ExecutorBuilder {
             self.err = Some(err);
             return None;
         }
-        if is.table.table_cache_status_type != TableCacheStatusDisable {
-            // glue: blocked-by:D06.4 (reading a cached table in buildIndexLookUpReader)
-            self.err = Some(blocked(
-                "D06.4",
-                "reading a cached table in IndexLookUpReader",
-            ));
-            return None;
-        }
 
         // Write TelemetryInfo / StatementContext metadata before build_no_range_index_look_up_reader
         // shares StatementContext with BaseExecutorV2; restore all fields on error so fallback
@@ -3797,7 +4128,7 @@ impl ExecutorBuilder {
     /// Unsupported branches (static partitioned tables, cached tables) stop here
     /// before mutating `StatementContext` or `TelemetryInfo` (and roll back on later error) so
     /// the router can fall back cleanly.
-    // go: executorBuilder.buildIndexMergeReader L2 (pre-Open boundary guards for static partition blocked-by:EXC.B (B1) and cached table blocked-by:D06.4 before mutating StatementContext/TelemetryInfo; omits D14.1 counter)
+    // go: executorBuilder.buildIndexMergeReader L2 (pre-Open boundary guard for static partition blocked-by:EXC.B (B1) before mutating StatementContext/TelemetryInfo; omits D14.1 counter)
     pub async fn build_index_merge_reader(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -3822,13 +4153,6 @@ impl ExecutorBuilder {
         // Pre-Open boundary guards before mutating StatementContext / TelemetryInfo.
         if let Err(err) = check_no_static_partition(ts.is_partition().0) {
             self.err = Some(err);
-            return None;
-        }
-        if ts.table.table_cache_status_type != TableCacheStatusDisable {
-            self.err = Some(blocked(
-                "D06.4",
-                "reading a cached table in IndexMergeReader",
-            ));
             return None;
         }
         for partial_plan in &v.partial_plans_flat {
@@ -4164,8 +4488,11 @@ impl DataReaderBuilder {
             .set_conn_id_and_conn_alias(e.ctx.dctx.connection_id, e.ctx.dctx.session_alias.clone())
             .build()?;
 
-        if let Some(krs) = &kv_req.key_ranges {
-            e.kv_ranges.extend(krs.ranges().iter().cloned());
+        if e.dummy {
+            if let Some(krs) = &kv_req.key_ranges {
+                e.kv_ranges.extend(krs.ranges().iter().cloned());
+            }
+            return Ok(e);
         }
         let result = self
             .select_result_hook
@@ -4217,7 +4544,7 @@ impl DataReaderBuilder {
 }
 
 /// buildTableReq builds the table-side DAG request and looks up the target table.
-// go: buildTableReq L2 (static partition blocked-by:EXC.B (B1); cached table blocked-by:D06.4)
+// go: buildTableReq L2 (static partition blocked-by:EXC.B (B1))
 pub async fn build_table_req(
     b: &ExecutorBuilder,
     sctx: &mut dyn SessionContext,
@@ -4252,11 +4579,6 @@ pub async fn build_table_req(
     };
     let (is_partition, _physical_table_id) = ts.is_partition();
     check_no_static_partition(is_partition)?;
-    if ts.table.table_cache_status_type != TableCacheStatusDisable
-        || tbl.as_cached_table().is_some()
-    {
-        return Err(blocked("D06.4", "reading a cached table in buildTableReq"));
-    }
     Ok((table_req, tbl))
 }
 
@@ -5493,6 +5815,18 @@ pub enum IndexJoinInner {
         env: AggBuildEnv,
         child: Box<IndexJoinInner>,
     },
+    UnionScan {
+        plan: Plan,
+        base: exec::BaseExecutorV2,
+        expr_ctx: ExprContextRef,
+        stmt_ctx: Arc<tidb_sessionctx::stmtctx::StatementContext>,
+        loc: Arc<tidb_base::gostd::time::Location>,
+        sql_mode: tidb_base::mysql::SQLMode,
+        connection_id: u64,
+        start_ts: u64,
+        in_dml: bool,
+        child: Box<IndexJoinInner>,
+    },
 }
 
 impl IndexJoinInner {
@@ -5572,6 +5906,29 @@ impl IndexJoinInner {
             IndexJoinInner::StreamAgg { plan, env, child } => IndexJoinInner::StreamAgg {
                 plan: Arc::clone(plan),
                 env: env.copy(),
+                child: Box::new(child.copy_for_task()),
+            },
+            IndexJoinInner::UnionScan {
+                plan,
+                base,
+                expr_ctx,
+                stmt_ctx,
+                loc,
+                sql_mode,
+                connection_id,
+                start_ts,
+                in_dml,
+                child,
+            } => IndexJoinInner::UnionScan {
+                plan: Arc::clone(plan),
+                base: base.clone_without_children(),
+                expr_ctx: Arc::clone(expr_ctx),
+                stmt_ctx: Arc::clone(stmt_ctx),
+                loc: Arc::clone(loc),
+                sql_mode: *sql_mode,
+                connection_id: *connection_id,
+                start_ts: *start_ts,
+                in_dml: *in_dml,
                 child: Box::new(child.copy_for_task()),
             },
         }
@@ -5711,9 +6068,33 @@ pub async fn prepare_index_join_inner(
             part_state,
         });
     }
-    // case *plannercore.PhysicalUnionScan: the plan does not exist yet (the planner stops at
-    // `constructInnerUnionScan`, blocked-by:D06.4 part 2); its builder is the
-    // `build_union_scan_for_index_join` stub.
+    if let Some(v) = any.downcast_ref::<tidb_planner::core::physical_plans::PhysicalUnionScan>() {
+        let ori_encounter = b.encounter_union_scan;
+        b.encounter_union_scan = true;
+        let child_res = Box::pin(prepare_index_join_inner(b, sctx, &v.children()[0])).await;
+        b.encounter_union_scan = ori_encounter;
+        let child = child_res?;
+        let start_ts = b.get_snapshot_ts(sctx).await?;
+        let vars = sctx.get_session_vars();
+        return Ok(IndexJoinInner::UnionScan {
+            plan: Arc::clone(plan),
+            base: new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            expr_ctx: sctx.get_expr_ctx(),
+            stmt_ctx: vars.stmt_ctx_arc(),
+            loc: vars.location(),
+            sql_mode: tidb_base::mysql::SQLMode(vars.sql_mode),
+            connection_id: vars.connection_id,
+            start_ts,
+            in_dml: b.in_update_stmt || b.in_delete_stmt || b.in_insert_stmt,
+            child: Box::new(child),
+        });
+    }
     if let Some(v) = any.downcast_ref::<PhysicalProjection>() {
         let child = Box::pin(prepare_index_join_inner(b, sctx, &v.children()[0])).await?;
         let vars = sctx.get_session_vars();
@@ -5896,15 +6277,64 @@ fn copy_index_look_up_reader(e: &IndexLookUpExecutor) -> IndexLookUpExecutor {
     }
 }
 
-/// buildUnionScanForIndexJoin: the inner side under a UnionScan (a dirty transaction, the
-/// write path). The planner stops before (`constructInnerUnionScan`, `blocked-by:D06.4`).
-// glue: stub of dataReaderBuilder.buildUnionScanForIndexJoin, blocked-by:X (the UnionScan of a dirty transaction: the write path, spec D12.7 §3)
-pub fn build_union_scan_for_index_join(v: &Plan) -> Error {
-    let _ = v;
-    blocked(
-        "X",
-        "an index join's inner side under a UnionScan (write path)",
-    )
+/// Inspects a prepared `IndexJoinInner` template to check whether its leaf reader targets a
+/// cached table and, if so, resolves its snapshot and sets `dummy = true` on the template
+/// BEFORE the inner reader opens so zero TiKV RPCs are issued on cache hit.
+// glue: pre-open cached table check for IndexJoin inner UnionScan (zero TiKV RPCs on cache hit)
+fn resolve_cached_table_for_index_join_inner(
+    inner: &mut IndexJoinInner,
+    stmt_ctx: &tidb_sessionctx::stmtctx::StatementContext,
+    start_ts: u64,
+    in_dml: bool,
+) -> Option<Arc<tidb_infoschema::table::ImmutableKvCache>> {
+    match inner {
+        IndexJoinInner::Selection { child, .. } => {
+            resolve_cached_table_for_index_join_inner(child, stmt_ctx, start_ts, in_dml)
+        }
+        IndexJoinInner::TableReader { reader, .. } => {
+            let tbl = reader.table.as_ref().map(Arc::clone)?;
+            resolve_cache_and_mark_dummy(&tbl, stmt_ctx, start_ts, in_dml, || reader.set_dummy())
+        }
+        IndexJoinInner::IndexReader { reader, .. } => {
+            let tbl = reader.table.as_ref().map(Arc::clone)?;
+            resolve_cache_and_mark_dummy(&tbl, stmt_ctx, start_ts, in_dml, || reader.set_dummy())
+        }
+        IndexJoinInner::IndexLookUpReader { reader, .. } => {
+            let tbl = reader.table.as_ref().map(Arc::clone)?;
+            resolve_cache_and_mark_dummy(&tbl, stmt_ctx, start_ts, in_dml, || reader.set_dummy())
+        }
+        _ => None,
+    }
+}
+
+// glue: helper shared by resolve_cached_table_for_index_join_inner
+fn resolve_cache_and_mark_dummy(
+    tbl: &TableRef,
+    stmt_ctx: &tidb_sessionctx::stmtctx::StatementContext,
+    start_ts: u64,
+    in_dml: bool,
+    set_dummy: impl FnOnce(),
+) -> Option<Arc<tidb_infoschema::table::ImmutableKvCache>> {
+    if tbl.meta().table_cache_status_type != tidb_model::TableCacheStatusEnable {
+        return None;
+    }
+    let cached_tbl = tbl.as_cached_table()?;
+    let lease_secs = tidb_sessionctx::variable::tidb_vars::TableCacheLease
+        .load(Ordering::SeqCst)
+        .max(0) as u64;
+    let lease_duration = std::time::Duration::from_secs(lease_secs);
+    let (cache_data, loading) = cached_tbl.try_read_from_cache(start_ts, lease_duration);
+    if let Some(cache_data) = cache_data {
+        stmt_ctx
+            .read_from_table_cache
+            .store(true, Ordering::Relaxed);
+        set_dummy();
+        return Some(cache_data);
+    }
+    if !loading && !in_dml && !stmt_ctx.in_explain_stmt {
+        cached_tbl.update_lock_for_read(start_ts, lease_duration);
+    }
+    None
 }
 
 /// `dataReaderBuilder.partitionPruning`: condition-based dynamic partition pruning for an
@@ -6310,8 +6740,110 @@ impl DataReaderBuilder {
                     e.open_self(ctx)?;
                     Ok(Box::new(e) as Box<dyn Executor>)
                 }
+                IndexJoinInner::UnionScan {
+                    plan,
+                    base,
+                    expr_ctx,
+                    stmt_ctx,
+                    loc,
+                    sql_mode,
+                    connection_id,
+                    start_ts,
+                    in_dml,
+                    child,
+                } => {
+                    let v = plan
+                        .as_any()
+                        .downcast_ref::<tidb_planner::core::physical_plans::PhysicalUnionScan>()
+                        .expect("a UnionScan inner side");
+                    self.build_union_scan_for_index_join(
+                        ctx,
+                        v,
+                        base,
+                        expr_ctx,
+                        stmt_ctx,
+                        loc,
+                        sql_mode,
+                        connection_id,
+                        start_ts,
+                        in_dml,
+                        *child,
+                        lookup_contents,
+                        index_ranges,
+                        key_off2_idx_off,
+                        cwc,
+                        st,
+                        can_reorder_handles,
+                        mem_tracker,
+                        interrupt_signal,
+                    )
+                    .await
+                }
             }
         })
+    }
+
+    /// Builds an inner `UnionScanExec` for an IndexJoin task (`builder.go:4677`).
+    #[allow(clippy::too_many_arguments)]
+    // go: dataReaderBuilder.buildUnionScanForIndexJoin L1 [M-GOCTX]
+    async fn build_union_scan_for_index_join(
+        &self,
+        ctx: &ExecCtx,
+        v: &tidb_planner::core::physical_plans::PhysicalUnionScan,
+        base: exec::BaseExecutorV2,
+        expr_ctx: ExprContextRef,
+        stmt_ctx: Arc<tidb_sessionctx::stmtctx::StatementContext>,
+        loc: Arc<tidb_base::gostd::time::Location>,
+        sql_mode: tidb_base::mysql::SQLMode,
+        connection_id: u64,
+        start_ts: u64,
+        in_dml: bool,
+        mut child: IndexJoinInner,
+        lookup_contents: &[IndexJoinLookUpContent<'_>],
+        index_ranges: &mut [Range],
+        key_off2_idx_off: &[isize],
+        cwc: Option<&mut ColWithCmpFuncManager>,
+        st: &EvalState,
+        can_reorder_handles: bool,
+        mem_tracker: Option<&Arc<Tracker>>,
+        interrupt_signal: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Box<dyn Executor>, Error> {
+        let resolved_cache =
+            resolve_cached_table_for_index_join_inner(&mut child, &stmt_ctx, start_ts, in_dml);
+        let reader = self
+            .build_executor_for_index_join_internal(
+                ctx,
+                child,
+                lookup_contents,
+                index_ranges,
+                key_off2_idx_off,
+                cwc,
+                st,
+                can_reorder_handles,
+                mem_tracker,
+                interrupt_signal,
+            )
+            .await?;
+        let mut ret = build_union_scan_from_reader_inner(
+            reader,
+            v,
+            base,
+            expr_ctx,
+            stmt_ctx,
+            loc,
+            sql_mode,
+            connection_id,
+            start_ts,
+            in_dml,
+            Some(resolved_cache),
+        )?;
+        if let Some(us) = ret
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<crate::union_scan::UnionScanExec>())
+        {
+            us.open_self(ctx)?;
+        }
+        Ok(ret)
     }
 
     /// The table reader of a task: the prepared reader's copy (Go's `buildNoRangeTableReader`)
@@ -6671,7 +7203,9 @@ impl DataReaderBuilder {
                 key_ranges: kv_range,
             }];
             yield_between_phases().await;
-            e.open_internal(ctx)?;
+            if !e.dummy {
+                e.open_internal(ctx)?;
+            }
             return Ok(Box::new(e));
         }
 

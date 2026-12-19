@@ -512,6 +512,14 @@ impl Executor for IndexReaderExecutor {
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }
+    // glue: M-IFACE
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    // glue: M-IFACE
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
     // glue: M-SELF
     fn base_mut(&mut self) -> &mut BaseExecutorV2 {
         &mut self.base
@@ -2099,6 +2107,14 @@ impl Executor for IndexLookUpExecutor {
     // glue: M-SELF embedded BaseExecutorV2
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
+    }
+    // glue: M-IFACE
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    // glue: M-IFACE
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
 
     // glue: M-SELF embedded BaseExecutorV2
@@ -3917,7 +3933,7 @@ mod tests {
             assert!(s.vars.stmt_ctx().index_names().is_empty());
         }
 
-        // 3. Cached table -> blocked-by:D06.4
+        // 3. Cached table now builds cleanly (D06.4 part 2 C3: UnionScan handles cache hit/miss).
         {
             let (tbl_orig, mut plan) =
                 make_index_table_and_plan(vec![int_range(1, 10)], vec![], vec![], &[0]);
@@ -3937,13 +3953,12 @@ mod tests {
             let is = make_info_schema(tbl).await;
             let mut s = MockSession::new(100);
             let mut b = new_executor_builder(&s, Some(is), Arc::new(TelemetryInfo::default()));
-            assert!(b.build_index_reader(&mut s, &plan).await.is_none());
-            assert_eq!(
-                tidb_base::blocked::blocked_by(&b.err.unwrap()),
-                Some("D06.4")
+            assert!(
+                b.build_index_reader(&mut s, &plan).await.is_some(),
+                "cached table IndexReader must build without D06.4 block: {:?}",
+                b.err
             );
-            assert!(!s.vars.stmt_ctx().is_tikv.load(Ordering::SeqCst));
-            assert!(s.vars.stmt_ctx().index_names().is_empty());
+            assert!(b.err.is_none());
         }
 
         // 4. Correlated column in access condition builds cleanly with cor_col_in_access = true.
@@ -4892,7 +4907,7 @@ mod tests {
             assert!(s.vars.stmt_ctx().table_ids().is_empty());
         }
 
-        // 3. Cached table -> blocked-by:D06.4
+        // 3. Cached table now builds cleanly (D06.4 part 2 C3: UnionScan handles cache hit/miss).
         {
             let (tbl_orig, mut plan) = make_lookup_table_and_plan(true, false, false);
             let mut tbl = (*tbl_orig).clone();
@@ -4907,17 +4922,16 @@ mod tests {
             let scan_ref: PhysicalPlanRef = Arc::new(scan);
             plan.index_plan = Some(Arc::clone(&scan_ref));
             plan.index_plans = vec![scan_ref];
+            let is = make_info_schema(tbl).await;
             let mut s = MockSession::new(100);
             let ti = Arc::new(TelemetryInfo::default());
-            let mut b = new_executor_builder(&s, None, Arc::clone(&ti));
-            assert!(b.build_index_look_up_reader(&mut s, &plan).await.is_none());
-            assert_eq!(
-                tidb_base::blocked::blocked_by(&b.err.unwrap()),
-                Some("D06.4")
+            let mut b = new_executor_builder(&s, Some(is), Arc::clone(&ti));
+            assert!(
+                b.build_index_look_up_reader(&mut s, &plan).await.is_some(),
+                "cached table IndexLookUpReader must build without D06.4 block: {:?}",
+                b.err
             );
-            assert!(!ti.use_table_look_up.load(Ordering::SeqCst));
-            assert!(s.vars.stmt_ctx().index_names().is_empty());
-            assert!(s.vars.stmt_ctx().table_ids().is_empty());
+            assert!(b.err.is_none());
         }
 
         // 4. Correlated column in access condition builds cleanly with cor_col_in_access = true.

@@ -221,6 +221,19 @@ pub trait Executor: Send {
     fn is_union_exec(&self) -> bool {
         false
     }
+    /// Downcast hook (`M-IFACE`) used by `UnionScanExec` / `buildUnionScanFromReader` to
+    /// inspect child reader executors (`TableReaderExecutor`, `IndexReaderExecutor`,
+    /// `IndexLookUpExecutor`, `IndexMergeReaderExecutor`, `SelectionExec`, etc.).
+    // glue: M-IFACE (type-switch in UnionScanExec / buildUnionScanFromReader)
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+    /// Mutable downcast hook (`M-IFACE`) used by `buildUnionScanFromReader` to call `set_dummy`
+    /// on cached-table data source executors or rewrite children of `UnionExec`.
+    // glue: M-IFACE (type-switch in buildUnionScanFromReader)
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
 }
 
 /// Go's `retFieldTypes []*types.FieldType`, shared by an executor's meta and its chunk
@@ -428,6 +441,21 @@ impl ExecutorMeta {
     // go: executorMeta.Children L1
     pub fn children(&mut self, idx: isize) -> &mut Box<dyn Executor> {
         &mut self.children[idx as usize]
+    }
+
+    /// Immutable reference to child `idx`.
+    // glue: read-only child access for UnionScanExec
+    pub(crate) fn child_ref(&self, idx: usize) -> Option<&dyn Executor> {
+        self.children.get(idx).map(|c| c.as_ref())
+    }
+
+    /// Replaces the children list and returns the old children.
+    // glue: child list swap for buildUnionScanFromReader / UnionExec wrapping
+    pub(crate) fn replace_children(
+        &mut self,
+        children: Vec<Box<dyn Executor>>,
+    ) -> Vec<Box<dyn Executor>> {
+        std::mem::replace(&mut self.children, children)
     }
 
     /// Schema returns the current BaseExecutor's schema. If it is nil, then create and return

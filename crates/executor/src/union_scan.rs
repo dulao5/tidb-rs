@@ -1,0 +1,352 @@
+//! go-file: pkg/executor/union_scan.go
+//!
+//! `UnionScanExec` merges rows from an in-memory source (a cached table's [`ImmutableKvCache`]
+//! on this read-only server) and its child reader executor.
+//!
+//! - On cache hit (`cache_table.is_some()`): the child reader is marked `dummy` (zero TiKV RPCs;
+//!   it computes `kv_ranges` / `grouped_kv_ranges` only), and `UnionScanExec` streams rows from
+//!   `MemTableReader` / `MemIndexReader` / `MemIndexLookUpReader`, evaluates virtual generated
+//!   columns and `conditions_with_vir_col`, and appends matching rows to `req`.
+//! - On cache miss / loading / `IndexMerge` (`cache_table.is_none()`): because this read-only
+//!   node never has uncommitted transaction writes, `UnionScanExec::next` passes chunks through
+//!   zero-copy from the child reader.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use tidb_base::Error;
+use tidb_base::gostd::time::Location;
+use tidb_base::mysql::{self, SQLMode};
+use tidb_chunk::chunk::Chunk;
+use tidb_chunk::mutrow::mut_row_from_types;
+use tidb_expression::expression::eval_bool;
+use tidb_expression::{EvalState, ExprRef};
+use tidb_infoschema::table::column::{cast_value_with_stmt_ctx, get_zero_value};
+use tidb_infoschema::table::{ImmutableKvCache, TableRef};
+use tidb_model::{ColumnInfo, ExtraPhysTblID};
+use tidb_parser::types::FieldType;
+use tidb_planner::util::HandleCols;
+use tidb_sessionctx::stmtctx::StatementContext;
+use tidb_types::collate::Collator;
+use tidb_types::datum::Datum;
+
+use crate::distsql::{IndexLookUpExecutor, IndexReaderExecutor};
+use crate::exec::ExecCtx;
+use crate::index_merge::IndexMergeReaderExecutor;
+use crate::internal::exec::executor::{self as exec, BaseExecutor, BaseExecutorV2, Executor};
+use crate::mem_reader::{
+    MemRowsIter, build_mem_index_look_up_reader, build_mem_index_reader, build_mem_table_reader,
+};
+use crate::select::SelectionExec;
+use crate::table_reader::TableReaderExecutor;
+use tidb_sessionctx::exprctx::ExprContextRef;
+
+/// UnionScanExec reads from a cached table's in-memory KV snapshot or passes through from its
+/// child DistSQL reader (`union_scan.go:38`).
+pub struct UnionScanExec {
+    pub base: BaseExecutor,
+    pub expr_ctx: ExprContextRef,
+    pub stmt_ctx: Arc<StatementContext>,
+    pub loc: Arc<Location>,
+    pub sql_mode: SQLMode,
+    pub connection_id: u64,
+
+    pub conditions: Vec<ExprRef>,
+    pub conditions_with_vir_col: Vec<ExprRef>,
+    pub columns: Vec<Arc<ColumnInfo>>,
+    pub table: Option<TableRef>,
+
+    pub added_rows_iter: Option<Box<dyn MemRowsIter + Send>>,
+    pub cursor4_add_rows: Option<Vec<Datum>>,
+    /// Indices of virtual columns sorted in definition order.
+    pub virtual_column_index: Vec<usize>,
+
+    /// `Some` means reading from cached table snapshot (child reader is marked `dummy`).
+    pub cache_table: Option<Arc<ImmutableKvCache>>,
+
+    /// Column index of `ExtraPhysTblID` if present, else `-1`.
+    pub phys_tbl_id_idx: isize,
+    /// Partition ID filter required by union scan with global index.
+    pub partition_id_map: HashSet<i64>,
+
+    pub keep_order: bool,
+    pub compare_exec: CompareExec,
+}
+
+impl UnionScanExec {
+    /// Open implements the Executor Open interface (`union_scan.go:75`).
+    // go: UnionScanExec.Open L1 [M-GOCTX]
+    pub async fn open_impl(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        self.base.base.open(ctx).await?;
+        self.open_self(ctx)
+    }
+
+    /// Initializes the in-memory reader iterator from the already-opened child reader
+    /// (`union_scan.go:85`). Also called by `build_union_scan_for_index_join`.
+    // go: UnionScanExec.open L2 (read-only server has empty txn MemBuffer; builds mem reader when cache_table is Some)
+    pub fn open_self(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+        self.phys_tbl_id_idx = -1;
+        for (i, col) in self.columns.iter().enumerate().rev() {
+            if col.id == ExtraPhysTblID as i64 {
+                self.phys_tbl_id_idx = i as isize;
+                break;
+            }
+        }
+        self.cursor4_add_rows = None;
+        self.added_rows_iter = None;
+
+        // Read-only server never has dirty txn MemBuffer writes; when not hitting table cache,
+        // `next_impl` passes chunks straight through from `children[0]`.
+        if self.cache_table.is_none() {
+            return Ok(());
+        }
+
+        let eval_ctx = self.expr_ctx.get_eval_ctx();
+        let child = self
+            .base
+            .base
+            .meta
+            .child_ref(0)
+            .ok_or_else(|| tidb_base::errors::new("UnionScanExec missing child"))?;
+        let reader: &dyn Executor = if let Some(sel) = child
+            .as_any()
+            .and_then(|a| a.downcast_ref::<SelectionExec>())
+        {
+            sel.base().meta.child_ref(0).ok_or_else(|| {
+                tidb_base::errors::new("SelectionExec under UnionScan missing child")
+            })?
+        } else {
+            child
+        };
+
+        let any = reader
+            .as_any()
+            .ok_or_else(|| tidb_base::errors::new("unexpected union scan child executor"))?;
+        let iter = if let Some(tr) = any.downcast_ref::<TableReaderExecutor>() {
+            let kv_ranges = tr
+                .kv_ranges
+                .iter()
+                .flat_map(|part| part.iter().cloned())
+                .collect();
+            build_mem_table_reader(self, kv_ranges).get_mem_rows_iter(eval_ctx.as_ref())?
+        } else if let Some(ir) = any.downcast_ref::<IndexReaderExecutor>() {
+            build_mem_index_reader(self, ir).get_mem_rows_iter(eval_ctx.as_ref())?
+        } else if let Some(il) = any.downcast_ref::<IndexLookUpExecutor>() {
+            build_mem_index_look_up_reader(self, il).get_mem_rows_iter(eval_ctx.as_ref())?
+        } else if any.downcast_ref::<IndexMergeReaderExecutor>().is_some() {
+            // Go's buildUnionScanFromReader does not call handleCachedTable for IndexMerge,
+            // so cache_table is always None for IndexMergeReaderExecutor.
+            return Ok(());
+        } else {
+            return Err(tidb_base::errors::new(
+                "unexpected union scan child executor",
+            ));
+        };
+        self.added_rows_iter = Some(iter);
+        Ok(())
+    }
+
+    /// Next implements the Executor Next interface (`union_scan.go:139`).
+    // go: UnionScanExec.Next L2 (zero-copy passthrough on cache miss since txn MemBuffer is empty on read-only server)
+    pub async fn next_impl(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        if self.cache_table.is_none() {
+            // Safe to pass child chunks straight through: `conditions_with_vir_col` is always
+            // empty (`PredicatePushDown` keeps virtual-column predicates in the parent Selection)
+            // and the underlying readers already fill virtual columns.
+            return exec::next(ctx, self.base.base.meta.children(0).as_mut(), req).await;
+        }
+
+        let max_chunk_size = self.max_chunk_size().max(1) as usize;
+        req.grow_and_reset(max_chunk_size);
+        let ret_types: Vec<FieldType> = exec::ret_types(self)
+            .iter()
+            .map(|ft| (**ft).clone())
+            .collect();
+        let mut mutable_row = mut_row_from_types(&ret_types);
+        let eval_ctx = self.expr_ctx.get_eval_ctx();
+        let eval_state = EvalState::new();
+        let schema = self.schema();
+
+        let batch_size = req.capacity();
+        while req.num_rows() < batch_size {
+            let Some(row) = self.get_one_row(ctx, eval_ctx.as_ref()).await? else {
+                return Ok(());
+            };
+            mutable_row.set_datums(&row);
+
+            for &idx in &self.virtual_column_index {
+                let col_expr = &schema.columns[idx];
+                let datum = col_expr.eval_virtual_column(
+                    eval_ctx.as_ref(),
+                    &eval_state,
+                    mutable_row.to_row(),
+                )?;
+                let (mut cast_datum, err) = cast_value_with_stmt_ctx(
+                    &self.stmt_ctx,
+                    self.sql_mode,
+                    self.connection_id,
+                    datum,
+                    &self.columns[idx],
+                    false,
+                    true,
+                );
+                err?;
+                let flag = self.columns[idx].field_type.get_flag();
+                if (mysql::has_not_null_flag(flag) || mysql::has_prevent_null_insert_flag(flag))
+                    && cast_datum.is_null()
+                {
+                    cast_datum = get_zero_value(&self.columns[idx]);
+                }
+                mutable_row.set_datum(idx, &cast_datum);
+            }
+
+            let (matched, _) = eval_bool(
+                eval_ctx.as_ref(),
+                &eval_state,
+                &self.conditions_with_vir_col,
+                mutable_row.to_row(),
+            )?;
+            if matched {
+                req.append_row(mutable_row.to_row());
+            }
+        }
+        Ok(())
+    }
+
+    /// Close implements the Executor Close interface (`union_scan.go:190`).
+    // go: UnionScanExec.Close L1
+    pub async fn close_impl(&mut self) -> Result<(), Error> {
+        self.cursor4_add_rows = None;
+        if let Some(ref mut iter) = self.added_rows_iter {
+            iter.close();
+        }
+        self.added_rows_iter = None;
+        if self.base.base.meta.children_len() > 0 {
+            return exec::close(self.base.base.meta.children(0).as_mut()).await;
+        }
+        Ok(())
+    }
+
+    // go: UnionScanExec.getOneRow L2 (on cache hit snapshot row is always None)
+    async fn get_one_row(
+        &mut self,
+        ctx: &ExecCtx,
+        eval_ctx: &dyn tidb_expression::EvalContext,
+    ) -> Result<Option<Vec<Datum>>, Error> {
+        let snapshot_row = self.get_snapshot_row(ctx).await?;
+        let added_row = self.get_added_row(eval_ctx)?;
+        match (snapshot_row, added_row) {
+            (None, None) => Ok(None),
+            (Some(s), None) => Ok(Some(s)),
+            (None, Some(a)) => Ok(Some(a)),
+            (Some(s), Some(a)) => {
+                let cmp = self.compare_exec.compare(&self.stmt_ctx, &s, &a)?;
+                if cmp < 0 {
+                    self.cursor4_add_rows = Some(a);
+                    Ok(Some(s))
+                } else {
+                    Ok(Some(a))
+                }
+            }
+        }
+    }
+
+    // go: UnionScanExec.getSnapshotRow L2 (returns None when reading from cache_table)
+    async fn get_snapshot_row(&mut self, _ctx: &ExecCtx) -> Result<Option<Vec<Datum>>, Error> {
+        if self.cache_table.is_some() {
+            return Ok(None);
+        }
+        Ok(None)
+    }
+
+    // go: UnionScanExec.getAddedRow L1
+    fn get_added_row(
+        &mut self,
+        eval_ctx: &dyn tidb_expression::EvalContext,
+    ) -> Result<Option<Vec<Datum>>, Error> {
+        if let Some(row) = self.cursor4_add_rows.take() {
+            return Ok(Some(row));
+        }
+        let Some(ref mut iter) = self.added_rows_iter else {
+            return Ok(None);
+        };
+        iter.next(eval_ctx)
+    }
+}
+
+#[async_trait::async_trait]
+impl Executor for UnionScanExec {
+    // glue: M-SELF
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.base.base
+    }
+    // glue: M-SELF
+    fn base_mut(&mut self) -> &mut BaseExecutorV2 {
+        &mut self.base.base
+    }
+    // glue: M-IFACE
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    // glue: M-IFACE
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+    // glue: Go interface method Executor.Open
+    async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        self.open_impl(ctx).await
+    }
+    // glue: Go interface method Executor.Next
+    async fn next(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        self.next_impl(ctx, req).await
+    }
+    // glue: Go interface method Executor.Close
+    async fn close(&mut self) -> Result<(), Error> {
+        self.close_impl().await
+    }
+}
+
+/// Sort comparator embedded in `UnionScanExec` (`union_scan.go:294`).
+#[derive(Clone, Default)]
+pub struct CompareExec {
+    pub collators: Vec<&'static dyn Collator>,
+    /// Column offsets of the index/order-by columns used by the child executor.
+    pub used_index: Vec<usize>,
+    pub desc: bool,
+    pub need_extra_sorting: bool,
+    pub handle_cols: Option<HandleCols>,
+}
+
+impl CompareExec {
+    // go: compareExec.compare L1
+    pub fn compare(
+        &self,
+        sctx: &StatementContext,
+        a: &[Datum],
+        b: &[Datum],
+    ) -> Result<isize, Error> {
+        let tc = sctx.type_ctx();
+        for &col_off in &self.used_index {
+            let (cmp, err) = a[col_off].compare(&tc, &b[col_off], self.collators[col_off]);
+            err?;
+            if cmp == 0 {
+                continue;
+            }
+            if self.desc {
+                return Ok(-cmp);
+            }
+            return Ok(cmp);
+        }
+        if let Some(ref hc) = self.handle_cols {
+            let cmp = hc.compare(a, b, &self.collators, &tc)?;
+            if self.desc {
+                return Ok(-cmp);
+            }
+            return Ok(cmp);
+        }
+        Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -244,7 +244,7 @@ pub fn can_push_to_cop_impl<P: LogicalPlan + ?Sized>(
                 ret = ret && c.can_push_to_cop(ctx, store_tp);
             }
             // These operators can be partially push down to TiFlash, so we don't raise warning for them.
-            LogicalKind::Limit | LogicalKind::TopN => {
+            LogicalKind::Limit | LogicalKind::TopN | LogicalKind::UnionScan => {
                 return false;
             }
             LogicalKind::CTE => {
