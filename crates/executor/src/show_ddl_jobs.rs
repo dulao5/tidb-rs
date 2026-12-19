@@ -121,20 +121,16 @@ impl Executor for ShowDDLJobsExec {
         }
 
         // Append history ddl jobs.
-        if count < req.capacity() && self.retriever.history_job_iter.is_some() {
+        if count < req.capacity() {
             let num = req.capacity() - count;
             let remain_num = self
                 .job_number
                 .saturating_sub(self.retriever.cursor.saturating_sub(running_len));
             let fetch_num = num.min(remain_num);
-            if fetch_num > 0 {
-                let history_jobs = self
-                    .retriever
-                    .history_job_iter
-                    .as_mut()
-                    .expect("checked is_some")
-                    .get_last_jobs(fetch_num)
-                    .await?;
+            if fetch_num > 0
+                && let Some(iter) = self.retriever.history_job_iter.as_mut()
+            {
+                let history_jobs = iter.get_last_jobs(fetch_num).await?;
                 for job in &history_jobs {
                     self.retriever
                         .append_job_to_chunk(req, job, None, true)
