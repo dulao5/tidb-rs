@@ -644,18 +644,6 @@ impl RowContainerShared {
         }
     }
 
-    // glue: in-memory snapshot accessor for MergeJoin until SP8a migrates to try_get_chunk_in_memory
-    fn snapshot_in_memory(&self) -> Option<Arc<List>> {
-        let st = self.r_lock();
-        let res = if st.spill_error.is_none() && st.in_disk.is_none() {
-            st.in_memory.as_ref().map(Arc::clone)
-        } else {
-            None
-        };
-        self.r_unlock(st);
-        res
-    }
-
     /// Zero-TOCTOU in-memory snapshot: checks `spill_error` first, returns `Ok(None)` when
     /// already spilled, `Ok(Some(Arc<List>))` when in memory, or `Err` on `spill_error` / closed.
     // glue: per-batch in-memory snapshot accessor (spec §3.4(2))
@@ -678,7 +666,6 @@ impl RowContainerShared {
         self.r_unlock(st);
         Ok(Some(list))
     }
-
     /// Captures `(phase, generation, in_disk, in_memory, blocking_pool, temp_dir, encrypt)` under
     /// nanosecond read lock.
     #[allow(clippy::type_complexity)]
@@ -835,12 +822,6 @@ impl RowContainer {
             .is_some_and(|ac| ac.base.get_status() == SpillStatus::NeedSpill)
     }
 
-    /// Returns a cloned `Arc<List>` when the container is still in memory and has no spill error.
-    // glue: in-memory snapshot accessor for MergeJoin until SP8a migrates to try_get_chunk_in_memory
-    pub fn snapshot_in_memory(&self) -> Option<Arc<List>> {
-        self.shared.snapshot_in_memory()
-    }
-
     /// Zero-TOCTOU in-memory snapshot for hot batch readers (e.g. `HashJoinV1` probe chunks,
     /// `MergeJoin`, `Iterator4RowContainer`).
     ///
@@ -855,7 +836,6 @@ impl RowContainer {
     pub fn try_snapshot_in_memory(&self) -> Result<Option<Arc<List>>, Error> {
         self.shared.try_snapshot_in_memory()
     }
-
     /// SpillToDisk spills data to disk synchronously.
     // go: RowContainer.SpillToDisk L1
     pub fn spill_to_disk(&self) {
@@ -1638,6 +1618,10 @@ impl BaseSpillDiskAction {
 
     /// WaitForTest waits until all in-flight background spill tasks have exited.
     // go: baseSpillDiskAction.WaitForTest L2 (waits on Condvar until in_flight == 0)
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sync WaitForTest helper; async callers use wait_for_in_flight_async"
+    )]
     pub fn wait_for_test(&self) {
         let mut s = self.state_mu.lock();
         while s.in_flight > 0 {

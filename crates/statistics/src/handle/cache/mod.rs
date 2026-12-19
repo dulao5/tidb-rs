@@ -167,6 +167,10 @@ impl StatsCache {
         false
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "KNOWN HAZARD: follow-up: the stats cache put retry sleeps on the caller's thread, forever once the LFU cache is closed"
+    )]
     // go: pkg/statistics/handle/cache/statscacheinner.go StatsCache.put L1
     fn put_inner(&self, id: i64, t: Arc<Table>) {
         let ver = t.version;

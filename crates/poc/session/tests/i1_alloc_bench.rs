@@ -5,6 +5,10 @@
 //!
 //! Run with:
 //! `cargo test --release --locked -p poc-session --test i1_alloc_bench -- --ignored --nocapture`
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

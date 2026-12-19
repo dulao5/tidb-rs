@@ -22,9 +22,9 @@ use crate::column::Column;
 
 use super::common_util::{
     BinaryJSONType, BoolLen, BoolType, DurationType, Float32Len, Float64Len, FloatType, Int8Len,
-    Int32Len, Int64Len, Int64Type, IntLen, InterfaceTypeCodeLen, JSONTypeCodeLen, OpaqueType,
-    SerializableInterface, StringType, TimeDurationLen, TimeLen, TimeType, Uint8Len, Uint32Len,
-    Uint64Len, Uint64Type,
+    Int32Len, Int64Len, Int64Type, IntLen, InterfaceTypeCodeLen, JSONTypeCodeLen, NilType,
+    OpaqueType, SerializableInterface, StringType, TimeDurationLen, TimeLen, TimeType, Uint8Len,
+    Uint32Len, Uint64Len, Uint64Type,
 };
 
 /// PosAndBuf is the cursor parameter of all `deserialize_*` functions.
@@ -285,6 +285,7 @@ pub fn deserialize_interface(pos_and_buf: &mut PosAndBuf<'_>) -> SerializableInt
         OpaqueType => SerializableInterface::Opaque(deserialize_opaque(pos_and_buf)),
         TimeType => SerializableInterface::Time(deserialize_time(pos_and_buf)),
         DurationType => SerializableInterface::Duration(deserialize_types_duration(pos_and_buf)),
+        NilType => SerializableInterface::Nil,
         _ => panic!("Invalid data type happens in agg spill deserializing!"),
     }
 }

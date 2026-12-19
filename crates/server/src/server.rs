@@ -168,6 +168,10 @@ fn join_host_port(host: &str, port: usize) -> String {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "KNOWN HAZARD: follow-up: blocking DNS (to_socket_addrs) while binding the listener; resolve with tokio::net::lookup_host or before the runtime starts"
+)]
 /// Binds a TCP listener honoring Go's dual-stack default (`0.0.0.0` / `::` with `IPV6_V6ONLY=0`)
 /// versus `enable-tcp4-only`.
 // glue: binds TCP listener honoring dual-stack default vs enable-tcp4-only

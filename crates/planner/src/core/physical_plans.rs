@@ -43,6 +43,7 @@ use tidb_execdetails::tracing::opt_trace::{CandidatePlanTrace, PlanTrace};
 use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode, WindowFuncDesc};
 use tidb_expression::ast_funcs as ast;
 use tidb_expression::builtin_compare::CompareFunc;
+use tidb_expression::grouping_sets::GroupingSets;
 use tidb_expression::util::{extract_cor_columns, extract_dependent_columns};
 use tidb_expression::{Column, CorrelatedColumn, ExprRef, Schema};
 use tidb_model::{
@@ -2596,6 +2597,113 @@ impl PhysicalPlan for PhysicalMaxOneRow {
     }
 }
 
+/// PhysicalExpand is used to expand underlying data sources to feed different grouping sets.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalExpand {
+    /// data after repeat-OP will generate a new grouping-ID column to indicate what grouping
+    /// set is it for. (The embedded `physicalSchemaProducer`.)
+    pub sp: PhysicalSchemaProducer,
+
+    /// generated grouping ID column itself (Go's nil is `None`; ROLLUP never sets it).
+    pub grouping_id_col: Option<Arc<Column>>,
+
+    /// GroupingSets is used to define what kind of group layout should the underlying data follow.
+    /// For simple case: select count(distinct a), count(distinct b) from t; the grouping expressions are [a] and [b].
+    pub grouping_sets: GroupingSets,
+
+    /// The level projections is generated from grouping sets，make execution more clearly.
+    pub level_exprs: Vec<Vec<ExprRef>>,
+
+    /// The generated column names. Eg: "grouping_id" and so on.
+    pub extra_grouping_col_names: Vec<String>,
+}
+
+impl PhysicalExpand {
+    // go: PhysicalExpand.cloneV2 L1 [M-CTX]
+    fn clone_v2(&self) -> Result<PhysicalPlanRef, Error> {
+        let sp = self.sp.clone_with_self()?;
+        let mut np = PhysicalExpand {
+            sp,
+            ..PhysicalExpand::default()
+        };
+        // clone level projection expressions.
+        for one_level_proj_exprs in &self.level_exprs {
+            np.level_exprs.push(clone_exprs(one_level_proj_exprs));
+        }
+
+        // clone generated column names.
+        for name in &self.extra_grouping_col_names {
+            np.extra_grouping_col_names.push(name.clone());
+        }
+        Ok(Arc::new(np))
+    }
+}
+
+impl PhysicalPlan for PhysicalExpand {
+    crate::physical_plan_boilerplate!(Expand, sp);
+
+    /// `ResolveIndices` (`resolve_indices.go`).
+    // glue: dispatch (Go PhysicalExpand.ResolveIndices, ported in core/resolve_indices.rs)
+    fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        PhysicalExpand::resolve_indices(self, ctx)
+    }
+
+    /// `ToPB` (`plan_to_pb.go`).
+    // glue: dispatch (Go PhysicalExpand.ToPB, ported in core/plan_to_pb.rs)
+    fn to_pb(&self, ctx: &BuildPBContext, store_type: StoreType) -> Result<tipb::Executor, Error> {
+        PhysicalExpand::to_pb(self, ctx, store_type)
+    }
+
+    /// Clone implements op.PhysicalPlan interface.
+    // go: PhysicalExpand.Clone L1 [M-CTX]
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        if !self.level_exprs.is_empty() {
+            return self.clone_v2();
+        }
+        let sp = self.sp.clone_with_self()?;
+        // clone ID cols (Go dereferences the nil GroupingIDCol of a plan without one).
+        let grouping_id_col =
+            Some(Arc::clone(self.grouping_id_col.as_ref().expect(
+                "runtime error: invalid memory address or nil pointer dereference",
+            )));
+        // clone grouping expressions (Go clones them and keeps the original slice).
+        let mut cloned_grouping_sets = Vec::with_capacity(self.grouping_sets.0.len());
+        for one in &self.grouping_sets.0 {
+            cloned_grouping_sets.push(one.clone_set());
+        }
+        let _ = cloned_grouping_sets;
+        Ok(Arc::new(PhysicalExpand {
+            sp,
+            grouping_id_col,
+            grouping_sets: self.grouping_sets.clone(),
+            level_exprs: Vec::new(),
+            extra_grouping_col_names: Vec::new(),
+        }))
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalExpand
+    // go: PhysicalExpand.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        let mut sum = self.sp.memory_usage()
+            + SIZE_OF_SLICE
+            + self.grouping_sets.0.capacity() as i64 * SIZE_OF_POINTER;
+        for gs in &self.grouping_sets.0 {
+            sum += gs.memory_usage();
+        }
+        sum += self
+            .grouping_id_col
+            .as_ref()
+            .map_or(0, |c| c.memory_usage());
+        sum
+    }
+
+    /// ExplainInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalExpand.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::expand_explain_info(self, ctx)
+    }
+}
+
 /// PhysicalUnionAll is the physical operator of UnionAll.
 #[derive(Clone, Debug, Default)]
 pub struct PhysicalUnionAll {
@@ -3887,6 +3995,45 @@ impl PhysicalPlan for PhysicalMemTable {
     // glue: dispatch (Go PhysicalMemTable.ExplainInfo, ported in core/explain.rs)
     fn explain_info(&self, _ctx: &PlanCtx<'_>) -> String {
         crate::core::explain::mem_table_explain_info(self)
+    }
+}
+
+/// PhysicalTableSample represents a table sample plan.
+/// It returns the sample rows to its parent operand.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalTableSample {
+    /// The embedded `physicalSchemaProducer`.
+    pub sp: PhysicalSchemaProducer,
+
+    /// TableSampleInfo.
+    pub table_sample_info: Option<Arc<crate::util::tablesampler::TableSampleInfo>>,
+    /// TableInfo: Go's `table.Table`; the table's meta (the executor opens the table).
+    pub table_info: Option<Arc<TableInfo>>,
+    /// PhysicalTableID.
+    pub physical_table_id: i64,
+    /// Desc.
+    pub desc: bool,
+}
+
+impl PhysicalPlan for PhysicalTableSample {
+    crate::physical_plan_boilerplate!(TableSample, sp);
+
+    /// CloneForPlanCache: `BasePhysicalPlan.CloneForPlanCache` (PhysicalTableSample has no
+    /// generated clone), which fails.
+    // glue: A3 spec §3.3 (PhysicalTableSample is un-cacheable)
+    fn instance_cacheable(&self) -> bool {
+        false
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalTableSample
+    // go: pkg/planner/core/initialize.go PhysicalTableSample.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        const SIZE_OF_INTERFACE: i64 = 16;
+        let mut sum = self.sp.memory_usage() + SIZE_OF_INTERFACE + SIZE_OF_BOOL;
+        if let Some(info) = &self.table_sample_info {
+            sum += info.memory_usage();
+        }
+        sum
     }
 }
 

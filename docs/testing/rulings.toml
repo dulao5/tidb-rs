@@ -763,21 +763,7 @@ approver = "zhigang-du"
 approved = "2026-12-04"
 reopen = "Upstream fixes parser.endOffset to decode UTF-8 runes instead of single bytes (divergence disappears), or owner overrides this ruling."
 
-# ---- Hash join v1 over the memory quota before the row container spill is ported (VS-Join plan §9.1 decision 2) ----
-
-[[ruling]]
-id = "R51"
-name = "hash-join-build-side-over-quota-without-spill"
-class = "divergence"
-plane = "behaviour"
-layer = "none"
-test = "crates/executor/src/join/tests.rs::shell_memory_quota_exceeded_without_spill"
-source = "Owner decision 2026-12-05 on specs/VS-Join/plan.md §9.1 decision 2 (option A); specs/D12.6-hash-join/spec.md §4.7 and §6"
-evidence = "In Go TiDB v8.5.8, BuildWorkerV1.BuildHashTableForList (pkg/executor/join/hash_join_v1.go:1109-1118) registers rowContainer.ActionSpill() on the session memory tracker with FallbackOldAndSetNewAction when tidb_enable_tmp_storage_on_oom = ON (the default), so a hash join whose build side goes over tidb_mem_quota_query first spills the row container to disk and keeps running. tidb-rs has not ported the row container spill (VS-Spill) and registers no spill action: the statement tracker's remaining action chain runs as in Go with the spill disabled, and the statement fails with error 8175 (Go's text). #702 measured all 22 TPC-H SF1 queries on Go v8.5.8 at peak <= 336.7 MiB with 0 bytes spilled under the default 1 GiB quota."
-rationale = "Owner decision 2026-12-05 (VS-Join plan §9.1 decision 2, option A): until the spill is ported, a hash join over its memory quota ends with Go's 8175 error instead of spilling; recorded here as a temporary divergence, not a fence."
-approver = "zhigang-du"
-approved = "2026-12-05"
-reopen = "VS-Spill ports the row container spill and the hash join v1 build side spill action (divergence disappears: remove this ruling), or owner overrides plan §9.1 decision 2."
+# R51 retired 2026-12-18: HashJoinV1 build-side spill implemented (tidb-rs#1284, D01.10 SP8a)
 
 [[ruling]]
 id = "R52"
@@ -823,19 +809,7 @@ approver = "zhigang-du"
 approved = "2026-12-08"
 reopen = "Upstream gives derivedBinCollator its own Clone() (divergence disappears: remove this ruling), or the owner overrides this Article 9.3 ruling."
 
-[[ruling]]
-id = "R55"
-name = "merge-join-inner-group-over-quota-without-spill"
-class = "divergence"
-plane = "behaviour"
-layer = "none"
-test = "crates/executor/src/join/merge_join_tests.rs::memory_quota_exceeded_without_spill"
-source = "Extends the owner decision 2026-12-05 on specs/VS-Join/plan.md §9.1 decision 2 (option A, recorded for the hash join as R51) to the merge join; specs/D12.8-merge-join/spec.md §6 item 1"
-evidence = "In Go TiDB v8.5.8, mergeJoinTable.init (pkg/executor/join/merge_join.go:100-108) registers the inner row container's ActionSpill() on the session memory tracker with FallbackOldAndSetNewAction when tidb_enable_tmp_storage_on_oom = ON (the default), so a merge join whose inner group goes over tidb_mem_quota_query first spills the row container to disk and keeps running. tidb-rs has not ported the row container spill (VS-Spill) and registers no spill action: the statement tracker's remaining action chain runs as in Go with the spill disabled, and the statement fails with error 8175 (Go's text)."
-rationale = "Same temporary divergence as R51 (VS-Join plan §9.1 decision 2, option A), applied to the merge join executor ported in VSJ-11: until the spill is ported, a merge join over its memory quota ends with Go's 8175 error instead of spilling. The owner's decision named the hash join and the index join; the owner approved this extension to the merge join on 2026-12-08."
-approver = "zhigang-du"
-approved = "2026-12-08"
-reopen = "VS-Spill ports the row container spill and the merge join registers its spill action (remove this ruling together with R51)."
+# R55 retired 2026-12-18: MergeJoin inner-group spill implemented (tidb-rs#1284, D01.10 SP8a)
 
 # ---- Go SessionPlanCache keeping BatchPointGet's deduplicated handles (#789, #756; same class as R48) ----
 
@@ -1484,3 +1458,115 @@ rationale = "Reproducible wrong-rows (and destructive row-deletion) bug in Go Ti
 approver = "maintainer-9.3"
 approved = "2026-12-17"
 reopen = "Upstream fixes `QuarantineRecord.getRecordKey()` (`pkg/resourcegroup/runaway/record.go:106-108`) to avoid delimiter collisions between `ResourceGroupName` and `WatchText` and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- ROLLUP grouping mode follows the distinct grouping-set count (D09.4 part C, #412) ----
+
+[[ruling]]
+id = "R98"
+name = "rollup-grouping-mode-distinct-count"
+class = "divergence"
+plane = "error"
+layer = "none"
+test = "crates/planner/tests/rollup_expand.rs::rollup_with_64_duplicated_items_uses_the_bit_and_mode"
+source = "Constitution Article 9.1 (owner decision 2026-11-26, option A on #412); D09.4 spec §8 item 1 and §9.1 item 1; #412"
+evidence = "In Go TiDB v8.5.8, buildExpand (pkg/planner/core/logical_plan_builder.go:205-208) switches the Expand to tipb.GroupingMode_ModeNumericSet when len(RollupGroupingSets) > 64, but GroupingSets.DistinctSize calls DistinctSizeWithThreshold(64) (pkg/expression/grouping_sets.go:557-560, 586, 615), which fills RollupGroupingIDs / RollupID2GIDS only when more than 64 distinct grouping sets remain. With 64 or more ROLLUP items that leave at most 64 distinct sets, ResolveExpand -> GenLevelProjections -> GenerateGroupingIDIncrementModeNumericSet(0) (pkg/planner/core/operator/logicalop/logical_expand.go:236, 389) indexes the nil slice: CREATE TABLE t(a INT); SELECT COUNT(*) FROM t GROUP BY a, a, ... (64 times) WITH ROLLUP returns ERROR 1105 (HY000): runtime error: index out of range [0] with length 0, while 63 copies of a, 64 / 65 distinct columns and 64 distinct columns + 1 duplicate run normally. tidb-rs computes the distinct size first and uses the numeric-set mode only when it is above 64 (bit-and otherwise, which covers up to 64 distinct sets in a uint64), so the statement returns its rows."
+rationale = "Owner decision (2026-11-26, option A on #412): removes the 1105 crash and returns the correct rows; the bit-and mode already supports up to 64 distinct grouping sets, which is what DistinctSizeWithThreshold(64) intends. The Expand that may be pushed to TiFlash changes only for statements that crash in Go."
+approver = "zhigang-du"
+approved = "2026-11-26"
+reopen = "Baseline upgraded to a Go TiDB version that uses one threshold for the grouping mode and DistinctSize in buildExpand, or owner changes the decision; add layer/unit/stmt if an integrationtest or workload statement hits it."
+
+# ---- Parallel HashAgg spill drops rows or panics for aggfuncs missing SerializePartialResult (D01.10 SP7a, #1248) ----
+
+[[ruling]]
+id = "R101"
+name = "parallel-hashagg-spill-missing-aggfunc-serializers"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/executor/src/aggfuncs/tests/spill.rs::spill_roundtrip_issue_1248_serializers"
+source = "#1248 (upstream-pitfall, go-bug-fixed); Constitution Art. 9.3 (maintainer confirmation 2026-12-18 on #1248 / #1271)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), `VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, `STDDEV_SAMP`, `APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE`, and `VECTOR` `FIRST_ROW`/`ANY_VALUE`/`MAX`/`MIN` inherit `baseAggFunc`'s empty `SerializePartialResult`/`DeserializePartialResult` (`pkg/executor/aggfuncs/aggfuncs.go:230-235`). When parallel HashAgg spills (`pkg/executor/aggregate/agg_hash_partial_worker.go:343-371`, `pkg/executor/aggregate/agg_spill.go:272-315`), `Chunk.NumRows()` is derived from column 0, so a spilled query with one of those aggfuncs in column 0 writes 0 rows to disk and silently drops all groups; placing `VECTOR` `FIRST_ROW`/`ANY_VALUE` in a non-zero column alongside a serialized column leaves its column empty and triggers an index-out-of-range panic (`ERROR 1105`). Reproduced live on Go TiDB v8.5.8 (`--store=unistore`, `tidb_mem_quota_query=25MB`, 100k groups, 2x2 concurrency, #1248): `VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP`/`APPROX_COUNT_DISTINCT`/`APPROX_PERCENTILE`/`VECTOR MAX`/`MIN` returned `actRows=0` (`disk=0 Bytes`) instead of 100k rows, and `VECTOR ANY_VALUE` next to `FIRST_ROW(k)` failed with `ERROR 1105 (HY000): runtime error: index out of range [0] with length 0`. `tidb-rs` implements real spill serialization/deserialization for all of those aggfuncs so spilled queries return the exact in-memory rows."
+rationale = "Reproducible silent row-loss (data correctness) and runtime panic bug in Go TiDB v8.5.8 where the same query succeeds and returns all rows in memory; spill files are node-local temporary storage without affecting cluster or storage wire interaction (Constitution Art. 1.2 & Art. 9.3)."
+approver = "maintainer-9.3"
+approved = "2026-12-18"
+reopen = "Upstream adds real `SerializePartialResult`/`DeserializePartialResult` implementations for `VAR_*`, `STDDEV_*`, `APPROX_*`, and `VECTOR` `FIRST_ROW`/`MAX`/`MIN` and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- Parallel HashAgg spill panics on JSON_ARRAYAGG(NULL) / JSON_OBJECTAGG(k, NULL) due to missing NilType (D01.10 SP7a, #1249) ----
+
+[[ruling]]
+id = "R102"
+name = "parallel-hashagg-spill-json-null-interface"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/executor/src/aggfuncs/tests/spill.rs::spill_roundtrip_issue_1249_json_null"
+source = "#1249 (upstream-pitfall, go-bug-fixed); Constitution Art. 9.3 (maintainer confirmation 2026-12-18 on #1249 / #1271)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), `serialization.SerializeInterface` (`pkg/util/serialization/serialization_util.go:205-207`) has no `nil` case and panics with `\"Agg spill encounters an unexpected interface type!\"`, which `recoveryHashAgg` (`pkg/executor/aggregate/agg_util.go:90-94`) surfaces to the client as `ERROR 1105`. Reproduced live on Go TiDB v8.5.8 (`--store=unistore`, `tidb_mem_quota_query=25MB`, 100k groups, 2x2 concurrency, #1249): `JSON_ARRAYAGG(NULL)` succeeds in memory but fails with `ERROR 1105 (HY000): Agg spill encounters an unexpected interface type!` once parallel HashAgg spills. `tidb-rs` adds `NilType = 9` (`SerializableInterface::Nil`) in `tidb-chunk::serialization` and handles SQL `NULL` values symmetrically in `JSON_ARRAYAGG` / `JSON_OBJECTAGG` spill serialization so spilled queries succeed and return the exact in-memory rows."
+rationale = "Reproducible panic on a valid query only when memory pressure triggers disk spill (availability defect) where Go's own in-memory path succeeds; spill format is node-local temporary storage without affecting cluster or storage wire interaction (Constitution Art. 1.2 & Art. 9.3)."
+approver = "maintainer-9.3"
+approved = "2026-12-18"
+reopen = "Upstream adds a `nil` case to `serialization.SerializeInterface` / `DeserializeInterface` (`pkg/util/serialization/serialization_util.go:205-207`) and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- SET SESSION_STATES checks the resource-group privilege in strict mode (go-fix, security) ----
+
+[[ruling]]
+id = "R103"
+name = "set-session-states-resource-group-privilege"
+class = "divergence"
+plane = "session"
+layer = "none"
+test = "crates/session/src/tests.rs::set_session_states_resource_group_needs_privilege_in_strict_mode"
+source = "Constitution Article 1 item 2 (security exception: upstream fix after v8.5.8, master only); upstream PR `59601` (master commit b7e1c201db, issue `59600`); docs/compatibility.md go-fix table"
+evidence = "In Go TiDB v8.5.8, SessionVars.DecodeSessionStates (pkg/sessionctx/variable/session.go) calls SetResourceGroupName(sessionStates.ResourceGroupName) unconditionally, so with tidb_resource_control_strict_mode = ON (the default) a user without RESOURCE_GROUP_ADMIN or RESOURCE_GROUP_USER, who gets error 1227 from SET RESOURCE GROUP rg_high, can still switch the session to rg_high with SET SESSION_STATES '{\"rs-group\":\"rg_high\"}'. tidb-rs runs SET SESSION_STATES on the new stack (TiDBContext::execute_stmt_inner -> Session::decode_session_states). Before the fix, the regression test (Session::decode_session_states as a user with no dynamic privilege) left resource_group_name = \"rg_high\"; after it, \"default\" with the WARN `set session states error, no privilege to set resource group, skip changing resource group`, while RESOURCE_GROUP_USER / RESOURCE_GROUP_ADMIN holders still switch. As upstream, the check is skipped when strict mode is OFF or no privilege manager is attached, and the other session states are restored either way. SessionVars::decode_session_states keeps the v8.5.8 behaviour (its govec vectors pin it); Session::decode_session_states restores the previous group after it when the change is denied."
+rationale = "Security fix ported from upstream master after v8.5.8 (privilege bypass of resource-control strict mode). Visible change: SET SESSION_STATES by a user without the resource-group privileges no longer changes CURRENT_RESOURCE_GROUP(); it still succeeds."
+approver = "zhigang-du"
+approved = "2026-12-18"
+reopen = "Baseline upgraded to a Go TiDB version containing b7e1c201db (difference disappears, delete this ruling), or the owner decides not to port the fix."
+
+# ---- BatchPointGet operator info honours tidb_redact_log (go-fix, security) ----
+
+[[ruling]]
+id = "R105"
+name = "batch-point-get-redacts-handles"
+class = "divergence"
+plane = "explain"
+layer = "none"
+test = "crates/planner/src/core/point_get_plan/tests.rs::batch_explain_info_redacts_handles"
+source = "Constitution Article 1 item 2 (security exception: upstream fix after v8.5.8, master only); upstream PR `61069` (master commit fb99c74752, issue `61060`); docs/compatibility.md go-fix table"
+evidence = "In Go TiDB v8.5.8, BatchPointGetPlan.OperatorInfo (pkg/planner/core/point_get_plan.go) writes the raw handle values (handle:[1001 1002]) whatever tidb_redact_log is, while PointGetPlan.OperatorInfo already writes handle:? under ON and handle:‹1001› under MARKER; the text reaches EXPLAIN, the slow log plan and the statement summary. tidb-rs follows the upstream fix: under ON each handle is ?, under MARKER each is wrapped in ‹›, OFF and the normalized text are unchanged. Before the fix the regression test (BatchPointGetPlan::explain_info with enable_redact_log = ON) returned `table:t, handle:[1001 1002], keep order:false, desc:false`; after it `table:t, handle:[? ?], keep order:false, desc:false`. The two govec explain records with tidb_redact_log ON / MARKER on a batch point get (crates/planner/tests/govec_explain.rs) differ from Go v8.5.8 only in the redacted handle lists; the test counts them as ruled and pins the count (2)."
+rationale = "Security fix ported from upstream master after v8.5.8 (data values leaking into logs with redaction on). Visible change: EXPLAIN and the plan in the slow log / statement summary show redacted handles for Batch_Point_Get when tidb_redact_log is ON or MARKER."
+approver = "zhigang-du"
+approved = "2026-12-18"
+reopen = "Baseline upgraded to a Go TiDB version containing fb99c74752 (difference disappears, delete this ruling), or the owner decides not to port the fix."
+
+# ---- COM_CHANGE_USER always checks the account's authentication plugin (go-fix, security) ----
+
+[[ruling]]
+id = "R106"
+name = "change-user-always-checks-account-plugin"
+class = "divergence"
+plane = "protocol"
+layer = "none"
+test = "crates/server/tests/cmdloop_part2c.rs::com_change_user_to_auth_socket_over_tcp_is_denied_without_plugin_name"
+source = "Constitution Article 1 item 2 (security exception: upstream fix after v8.5.8); upstream PR `72990`, release-8.5 cherry-pick `73015` (commit f688aad6db); docs/compatibility.md go-fix table; specs/D03.1-server/spec.md §6 item 17"
+evidence = "In Go TiDB v8.5.8, clientConn.handleChangeUser (pkg/server/conn.go:2645-2658) calls checkAuthPlugin only when the COM_CHANGE_USER packet names an auth plugin. When the client sends no plugin name (legacy client without CLIENT_PLUGIN_AUTH, an empty name, or no name), the client's auth bytes go straight to openSessionAndDoAuth with an empty plugin, the TCP auth_socket guard (conn.go:839-841) does not fire, and connectionVerification (pkg/privilege/privileges/privileges.go:681) accepts an auth_socket account when the bytes equal the account name or its mapped OS name: a logged-in TCP user switches to any `IDENTIFIED WITH auth_socket` account (with an empty authentication string, also with empty auth data). Reproduced in tidb-rs before the fix: COM_CHANGE_USER to an auth_socket account over TCP with auth data = the user name and no plugin returned OK. tidb-rs follows the upstream fix: the account's plugin is always checked (auth_socket over TCP fails with 1045; otherwise an AuthSwitchRequest is sent when the client's plugin does not match the account's), a non-nil switch response replaces the auth data even when empty, and caching_sha2_password / tidb_sm3_password then run full authentication (under R39, TLS or Unix socket only for a non-empty password)."
+rationale = "Security fix ported from upstream release-8.5 after v8.5.8 (authentication bypass). Visible change: COM_CHANGE_USER without a plugin name may now get an AuthSwitchRequest, and to a caching_sha2_password / tidb_sm3_password account it runs the AuthMoreData full-authentication round trip, as in fixed Go."
+approver = "zhigang-du"
+approved = "2026-12-18"
+reopen = "Baseline upgraded to a Go TiDB 8.5 release containing f688aad6db (difference disappears, delete this ruling), or the owner decides not to port the fix."
+
+# ---- caching_sha2_password / tidb_sm3_password digest DP hashed incrementally (go-fix, resource) ----
+
+[[ruling]]
+id = "R107"
+name = "hash-crypt-linear-password-allocation"
+class = "divergence"
+plane = "behaviour"
+layer = "none"
+test = "crates/privilege/tests/hash_crypt_allocations.rs::hash_crypt_allocations_are_linear_in_password_length"
+source = "Constitution Article 1 item 2 (security exception: upstream fix after v8.5.8, master only); upstream PR `73240` (master commit 54f06aa594); docs/compatibility.md go-fix table; specs/D03.1-server/spec.md §6 item 18"
+evidence = "In Go TiDB v8.5.8, hashCrypt (pkg/parser/auth/caching_sha2.go:108-114) builds digest DP by appending the password to a buffer len(password) times, allocating len(password)^2 bytes, and sm3.Write (pkg/parser/auth/tidb_sm3.go:171-179) copies everything buffered on every call. caching_sha2_password and tidb_sm3_password full authentication runs it on the cleartext password the client sends, before the password is known to be right: an unauthenticated client sending a ~200 KB password makes the server allocate ~40 GB. tidb-rs follows the upstream fix: digest DP is computed with a streaming hasher (SHA-256 or SM3) fed the password len(password) times, and SM3 Write buffers only the trailing partial block. Digests are unchanged (the upstream fixture vectors pass, including NUL / invalid UTF-8 passwords and lengths 0-256 and 257-512). Before the fix the allocation test measured 567,906 bytes for a 512-byte password (budget 103,778); after it, 18,450 bytes, and 69,138 bytes for 2048 bytes."
+rationale = "Security fix ported from upstream master after v8.5.8 (pre-authentication memory exhaustion). No result changes; only memory use of password verification changes (resource behaviour), hence owner approval."
+approver = "zhigang-du"
+approved = "2026-12-18"
+reopen = "Baseline upgraded to a Go TiDB version containing 54f06aa594 (difference disappears, delete this ruling), or the owner decides not to port the fix."

@@ -322,6 +322,14 @@ jobs:
         run: |
           python3 scripts/test_check_stub_ratchet.py
           python3 scripts/check_stub_ratchet.py
+      # Go -> tokio translation hazards: no new synchronous blocking call (std mpsc recv,
+      # thread::sleep, block_on, blocking DNS / file / socket I/O, Condvar waits) in async code
+      # per crate (scripts/async_blocking_ratchet.tsv, may only go down). Escape with
+      # `// async-blocking-ok: <reason>`; see port-block's concurrency translation checklist.
+      - name: blocking calls in async code ratchet (and its tests)
+        run: |
+          python3 scripts/test_check_async_blocking.py
+          python3 scripts/check_async_blocking.py
       - uses: actions/checkout@v4
         if: github.event_name == 'pull_request'
         with:

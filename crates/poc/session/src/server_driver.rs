@@ -1869,7 +1869,7 @@ impl QueryCtx for PocSessionCtx {
         up.get_user_resources(auth_user, auth_host)
     }
 
-    fn auth(
+    async fn auth(
         &mut self,
         user: &UserIdentity,
         auth_data: &[u8],
@@ -1937,16 +1937,18 @@ impl QueryCtx for PocSessionCtx {
                 )),
             );
         };
-        let info = up.connection_verification(
-            user,
-            &auth_user,
-            &auth_host,
-            auth_data,
-            salt,
-            self.tls_state.as_deref(),
-            is_unix_socket,
-            None,
-        )?;
+        let info = up
+            .connection_verification_async(
+                user,
+                &auth_user,
+                &auth_host,
+                auth_data,
+                salt,
+                self.tls_state.as_deref(),
+                is_unix_socket,
+                None,
+            )
+            .await?;
         up.auth_success(&auth_user, &auth_host);
         let default_roles = handle.get().get_default_roles(&auth_user, &auth_host);
         let pm: tidb_privilege::PrivilegeManagerRef = Arc::new(up);
@@ -3123,7 +3125,7 @@ mod tests {
         fn auth_plugin_for_user(&self, _u: &str, _h: &str) -> Result<String, Error> {
             Ok(mysql::AuthNativePassword.to_owned())
         }
-        fn auth(
+        async fn auth(
             &mut self,
             _user: &UserIdentity,
             _auth_data: &[u8],
@@ -3402,7 +3404,8 @@ mod tests {
             "StreamingNewStackResultSet::finish must finalize Router to Engine::New"
         );
 
-        // 2. PoC SET syncs into the SAME shared tidb_session::Session (`max_execution_time = 250`).
+        // 2. A session SET runs on the new stack (D12.12) in the SAME shared
+        //    tidb_session::Session (`max_execution_time = 250`).
         let (mut stmts, _) = cc
             .get_ctx_mut()
             .unwrap()
@@ -3457,7 +3460,7 @@ mod tests {
             .as_any()
             .downcast_ref::<TestDualStackCtx>()
             .unwrap();
-        assert_eq!(dual.poc.poc_runs, 2);
+        assert_eq!(dual.poc.poc_runs, 1);
         assert_eq!(dual.router.last_stmt().engine, Engine::Poc);
     }
 
@@ -5157,14 +5160,14 @@ mod tests {
             fn auth_plugin_for_user(&self, u: &str, h: &str) -> Result<String, Error> {
                 self.0.auth_plugin_for_user(u, h)
             }
-            fn auth(
+            async fn auth(
                 &mut self,
                 u: &tidb_parser::auth::UserIdentity,
                 d: &[u8],
                 s: &[u8],
                 sock: bool,
             ) -> Result<(), Error> {
-                self.0.auth(u, d, s, sock)
+                self.0.auth(u, d, s, sock).await
             }
             fn set_port(&mut self, p: &str) {
                 self.0.set_port(p)
@@ -5401,9 +5404,10 @@ mod tests {
                                     "Unknown system variable 'no_such_var_628'",
                                 ));
                             }
-                            if name.eq_ignore_ascii_case("warn_then_fail_628") {
+                            if name.eq_ignore_ascii_case("tidb_opt_agg_push_down") {
                                 // Emit a warning before failing to verify warning-before-error
-                                // count parity across Off, Fallback, and Strict.
+                                // count parity across Off, Fallback, and Strict (a variable
+                                // outside the PoC-honoured set, whose SET stays on the PoC).
                                 self.warnings.push(SQLWarn {
                                     level: WarnLevelWarning.into(),
                                     err: tidb_base::errors::new(
@@ -5963,7 +5967,13 @@ mod tests {
         fn auth_plugin_for_user(&self, _: &str, _: &str) -> Result<String, Error> {
             Ok(mysql::AuthNativePassword.to_owned())
         }
-        fn auth(&mut self, _: &UserIdentity, _: &[u8], _: &[u8], _: bool) -> Result<(), Error> {
+        async fn auth(
+            &mut self,
+            _: &UserIdentity,
+            _: &[u8],
+            _: &[u8],
+            _: bool,
+        ) -> Result<(), Error> {
             Ok(())
         }
         fn set_port(&mut self, _: &str) {}
@@ -6714,16 +6724,17 @@ mod tests {
                 );
 
                 // The OK info after a PoC-owned statement stays too. The PoC answers this
-                // `SET` (with 8048) in both modes.
+                // `SET` (with 1054) in both modes (D12.12: a variable outside the PoC-honoured
+                // set stays on the PoC).
                 assert_eq!(
                     parity_query(
                         &mut cc,
                         &mut client,
-                        "SET @@session.tx_isolation = 'SERIALIZABLE'",
+                        "SET @@session.tidb_opt_agg_push_down = 1",
                     )
                     .await
                     .map_err(|e| e.0),
-                    Err(8048),
+                    Err(1054),
                     "mode={mode:?} PoC-owned statement"
                 );
                 let before = parity_show_warnings(&mut cc, &mut client).await;
@@ -6932,10 +6943,13 @@ mod tests {
 
             // 5. Warning-before-error on PoC path keeps @@warning_count == SHOW WARNINGS rows (2, 1).
             {
-                let err =
-                    parity_query(&mut cc, &mut client, "SET @@session.warn_then_fail_628 = 1")
-                        .await
-                        .unwrap_err();
+                let err = parity_query(
+                    &mut cc,
+                    &mut client,
+                    "SET @@session.tidb_opt_agg_push_down = 1",
+                )
+                .await
+                .unwrap_err();
                 assert_eq!(err.0, 1054);
                 let warns = parity_show_warnings(&mut cc, &mut client).await;
                 assert_eq!(
@@ -7521,8 +7535,8 @@ mod tests {
             .router;
         assert_eq!(
             router.last_stmt().engine,
-            Engine::Poc,
-            "the PoC ran the SET"
+            Engine::New,
+            "the new stack ran the SET (D12.12)"
         );
         let label = router.new_stack().session().vars().stmt_ctx().stmt_type();
         let after = [stmts("Use"), stmts("Set"), commands("Use"), commands("Set")];

@@ -5,10 +5,14 @@
 //! must be Go's, replayed on the mock session of `providers.rs`. The stale read ops (D05.4
 //! stale read spec §5.3): `read_staleness_ts` (`CalculateTsWithReadStaleness`) and
 //! `processor` (one statement's `OnSelectTable` / `OnExecutePreparedStmt` calls on a
-//! `staleReadProcessor`), with the values the session prefetches for the processor (spec
-//! §2.7) evaluated here the way the session does. The `AS OF` expressions of `processor` are
+//! `staleReadProcessor`), with the values prefetched for the processor by the session's
+//! `prefetch_stale_read_inputs` (spec §2.7). The `AS OF` expressions of `processor` are
 //! literals (their evaluation is the literal); `CalculateAsOfTsExpr` over arbitrary
 //! expressions is the `staleread_asof` domain, replayed in tidb-session.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 mod common;
 
@@ -26,8 +30,8 @@ use tidb_sessiontxn::isolation::{
 };
 use tidb_sessiontxn::sctx::ReadTsSource;
 use tidb_sessiontxn::staleread::{
-    Processor, StaleReadInputs, StalenessTSEvaluator, calculate_ts_with_read_staleness,
-    get_ts_from_external_ts, new_stale_read_processor, parse_and_validate_as_of,
+    Processor, ProcessorCalls, StalenessTSEvaluator, calculate_ts_with_read_staleness,
+    new_stale_read_processor, parse_and_validate_as_of, prefetch_stale_read_inputs,
 };
 use tidb_sessiontxn::{
     ConstantFuture, EnterNewTxnType, TxnContextProvider, error_action, no_idea, retry_ready,
@@ -212,23 +216,11 @@ fn processor(cfg: &Value, events: &[Value]) -> Value {
         }
     }));
 
-    // The session's prefetch (spec §2.7): every AS OF of the statement's table names, the
-    // prepared evaluator, `tidb_read_staleness`, the external ts and the InfoSchema at each
-    // candidate ts.
     let tables: Vec<TableName> = events
         .iter()
         .filter(|e| e["kind"] == "table")
         .map(|e| table_name(e["as_of"].as_str().unwrap()))
         .collect();
-    let mut inputs = StaleReadInputs::default();
-    let mut tss = vec![tx_read_ts];
-    for (i, tn) in tables.iter().enumerate() {
-        if let Some(as_of) = tn.as_of.as_deref() {
-            let ts = eval_as_of(&mut s, as_of);
-            tss.extend(ts.as_ref().ok());
-            inputs.set_as_of(i, as_of, ts, vec![]);
-        }
-    }
     let exec_as_of = events
         .iter()
         .find(|e| e["kind"] == "execute")
@@ -242,45 +234,32 @@ fn processor(cfg: &Value, events: &[Value]) -> Value {
         "ts" => Some(StalenessTSEvaluator::Constant(e["ts"].as_u64().unwrap())),
         _ => None,
     };
-    let evaluator = events
-        .iter()
-        .find(|e| e["kind"] == "execute")
-        .and_then(evaluator_of);
-    if let Some(ev) = &evaluator {
-        let ts = match ev {
-            StalenessTSEvaluator::AsOf { .. } => eval_as_of(
-                &mut s,
-                exec_as_of.as_ref().unwrap().as_of.as_deref().unwrap(),
-            ),
-            ev => block_on(ev.evaluate(&ctx, &mut s, None)),
-        };
-        tss.extend(ts.as_ref().ok());
-        inputs.set_prepared_ts(ts);
-    }
-    if s.vars.read_staleness != 0 {
-        let rs = s.vars.read_staleness;
-        let ts = block_on(calculate_ts_with_read_staleness(&ctx, &mut s, rs));
-        tss.extend(ts.as_ref().ok());
-        inputs.set_read_staleness_ts(ts);
-    }
-    if s.vars.enable_external_ts_read {
-        let ts = get_ts_from_external_ts(&s.vars);
-        tss.extend(ts.as_ref().ok());
-        inputs.set_external_ts(ts);
-    }
-    for ts in tss {
-        inputs.set_info_schema(ts, Ok(s.snapshot_is.clone()));
-    }
 
+    // The session's prefetch (spec §2.7) over the calls of this `Preprocess` run.
+    let calls = match events.iter().find(|e| e["kind"] == "execute") {
+        Some(e) => ProcessorCalls::ExecutePrepared {
+            evaluator: evaluator_of(e),
+            as_of: exec_as_of.as_ref().and_then(|tn| tn.as_of.as_deref()),
+        },
+        None => ProcessorCalls::SelectTables(tables.iter().collect()),
+    };
+    let inputs = block_on(prefetch_stale_read_inputs(&ctx, &mut s, calls));
+
+    // The preprocessor's calls. Go's preprocessor stops walking at the first error
+    // (`p.err`); the govec op goes on calling the processor, which a statement never does,
+    // so the replay compares the events up to the first error and, when there is one before
+    // the last event, not the final evaluator (it depends on the calls after the error).
     let mut p = new_stale_read_processor(inputs);
     let mut out = vec![];
     let mut tables_iter = tables.iter();
+    let mut stopped = false;
     for e in events {
         let r = if e["kind"] == "table" {
             p.on_select_table(&mut s.vars, tables_iter.next().unwrap())
         } else {
             p.on_execute_prepared_stmt(&mut s.vars, evaluator_of(e).as_ref())
         };
+        let failed = r.is_err();
         out.push(json!([
             p.is_staleness(),
             p.get_staleness_read_ts(),
@@ -288,17 +267,41 @@ fn processor(cfg: &Value, events: &[Value]) -> Value {
             p.get_staleness_info_schema().is_some(),
             r.err().map(|e| e.to_string()),
         ]));
+        if failed {
+            stopped = out.len() < events.len();
+            break;
+        }
     }
-    out.push(match p.get_staleness_ts_evaluator_for_prepare() {
-        None => Value::Null,
-        Some(StalenessTSEvaluator::AsOf { table_ordinal }) => result(eval_as_of(
-            &mut s,
-            tables[table_ordinal].as_of.as_deref().unwrap(),
-        )),
-        Some(ev) => result(block_on(ev.evaluate(&ctx, &mut s, None))),
+    out.push(if stopped {
+        Value::Null
+    } else {
+        match p.get_staleness_ts_evaluator_for_prepare() {
+            None => Value::Null,
+            Some(StalenessTSEvaluator::AsOf { table_ordinal }) => result(eval_as_of(
+                &mut s,
+                tables[table_ordinal].as_of.as_deref().unwrap(),
+            )),
+            Some(ev) => result(block_on(ev.evaluate(&ctx, &mut s, None))),
+        }
     });
     *GetExternalTimestamp.write() = None;
     Value::Array(out)
+}
+
+/// A `processor` record's output as a statement sees it: the events up to the first error
+/// (Go's preprocessor stops there), then the final evaluator's result, or null when an
+/// error came before the last event.
+fn processor_until_first_error(out: &Value) -> Value {
+    let out = out.as_array().unwrap();
+    let (events, last) = out.split_at(out.len() - 1);
+    match events.iter().position(|e| !e[4].is_null()) {
+        Some(i) if i + 1 < events.len() => {
+            let mut v = events[..=i].to_vec();
+            v.push(Value::Null);
+            Value::Array(v)
+        }
+        _ => Value::Array(events.iter().chain(last).cloned().collect()),
+    }
 }
 
 const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
@@ -355,7 +358,12 @@ fn govec_sessiontxn() {
         n += 1;
         let rec: Value = serde_json::from_str(line).unwrap();
         let got = exec(rec["op"].as_str().unwrap(), rec["args"].as_array().unwrap());
-        assert_eq!(got, rec["out"], "{line}");
+        let want = if rec["op"] == "processor" {
+            processor_until_first_error(&rec["out"])
+        } else {
+            rec["out"].clone()
+        };
+        assert_eq!(got, want, "{line}");
         assert!(rec["err"].is_null());
     }
     assert_eq!(n as u64, header["records"].as_u64().unwrap());

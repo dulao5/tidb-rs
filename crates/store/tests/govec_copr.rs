@@ -8,6 +8,10 @@
 //! [`TiKVRegionCache`] with client-go's `BatchLocateKeyRanges` result for a static layout.
 //!
 //! `GOVEC_COPR_FILES` (comma-separated paths) replays extra-seed artifacts as well.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::collections::BTreeMap;
 use std::io::Read;

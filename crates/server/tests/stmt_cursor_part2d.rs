@@ -1653,7 +1653,13 @@ impl QueryCtx for CursorMockCtx {
     fn auth_plugin_for_user(&self, _u: &str, _h: &str) -> Result<String, Error> {
         Ok(mysql::AuthNativePassword.to_owned())
     }
-    fn auth(&mut self, _u: &UserIdentity, _a: &[u8], _s: &[u8], _unix: bool) -> Result<(), Error> {
+    async fn auth(
+        &mut self,
+        _u: &UserIdentity,
+        _a: &[u8],
+        _s: &[u8],
+        _unix: bool,
+    ) -> Result<(), Error> {
         Ok(())
     }
     fn auth_without_verification(&mut self, _u: &UserIdentity) -> bool {
@@ -2188,7 +2194,7 @@ async fn execute_plan_cache_stmt_retries_and_replaces_txn_err_via_on_stmt_error(
         fn auth_plugin_for_user(&self, _u: &str, _h: &str) -> Result<String, Error> {
             Ok(mysql::AuthNativePassword.to_owned())
         }
-        fn auth(
+        async fn auth(
             &mut self,
             _u: &UserIdentity,
             _a: &[u8],

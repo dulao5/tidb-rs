@@ -581,14 +581,22 @@ async fn set_user_var(cfg: &Value) -> Result<Value, Error> {
             continue;
         }
         let mut chk = exec::new_first_chunk(e.as_ref());
-        let step1 = e.as_set_mut().unwrap().next_with_sctx(&mut sctx, &mut chk);
+        let step1 = e
+            .as_set_mut()
+            .unwrap()
+            .next_with_sctx(&mut sctx, &mut chk)
+            .await;
         if let Err(err) = step1 {
             let _ = e.close().await;
             errs.push(json!(err.to_string()));
             continue;
         }
         // Second Next must be a no-op (SetExecutor.done == true).
-        let step2 = e.as_set_mut().unwrap().next_with_sctx(&mut sctx, &mut chk);
+        let step2 = e
+            .as_set_mut()
+            .unwrap()
+            .next_with_sctx(&mut sctx, &mut chk)
+            .await;
         if let Err(err) = step2 {
             let _ = e.close().await;
             errs.push(json!(err.to_string()));
@@ -626,6 +634,121 @@ async fn set_user_var(cfg: &Value) -> Result<Value, Error> {
         }
     }
     Ok(json!({ "errs": errs, "vars": vals }))
+}
+
+/// Go's `variable.MockGlobalAccessor` (the `mock.Context` one): a global value is the
+/// variable's compiled default, `""` for an unknown name.
+struct DefaultsAcc;
+
+impl tidb_sessionctx::variable::session::GlobalVarAccessor for DefaultsAcc {
+    fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+        Ok(tidb_sessionctx::variable::get_sys_var(name)
+            .map(|sv| sv.value.to_string())
+            .unwrap_or_default())
+    }
+    fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+        Ok(())
+    }
+    fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+        Ok(String::new())
+    }
+    fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// One `SET` statement planned and run as Go's `beRunSet` runs it (Open, Next twice, Close):
+/// `""` when it succeeds, else the error text.
+async fn run_one_set(sctx: &mut MockSession, sql: &str) -> String {
+    let parsed = match tidb_parser::parse(sql, &tidb_parser::ParseOptions::default()) {
+        Ok(mut r) if !r.stmts.is_empty() => r.stmts.remove(0),
+        Ok(_) => return "empty statement".to_owned(),
+        // Go's parser error is a terror of its class (`[parser:1115]...`).
+        Err(tidb_parser::ParseError::Semantic(d)) => {
+            return d.class.synthesize(d.code, d.msg).to_string();
+        }
+        Err(e) => return e.to_string(),
+    };
+    let tidb_parser::ast::Stmt::Set(ref set_stmt) = parsed else {
+        return "expected Set stmt".to_owned();
+    };
+    let plan_res = {
+        let expr_ctx = sctx.get_expr_ctx();
+        let mut pctx = tidb_planner::PlanCtx::new(&mut sctx.vars, expr_ctx);
+        let mut pb = tidb_planner::core::planbuilder::PlanBuilder::default();
+        pb.build_set(&mut pctx, set_stmt)
+    };
+    let set_plan = match plan_res {
+        Ok(p) => Arc::new(p) as Plan,
+        Err(e) => return e.to_string(),
+    };
+    let mut b = new_executor_builder(sctx, None, Arc::new(TelemetryInfo::default()));
+    let Some(mut e) = b.build(sctx, Some(&set_plan)).await else {
+        return b.err.expect("no executor without an error").to_string();
+    };
+    let ctx = ExecCtx::new(sctx.vars.stmt_ctx_arc());
+    if let Err(err) = e.open(&ctx).await {
+        return err.to_string();
+    }
+    let mut chk = exec::new_first_chunk(e.as_ref());
+    for _ in 0..2 {
+        if let Err(err) = e.as_set_mut().unwrap().next_with_sctx(sctx, &mut chk).await {
+            let _ = e.close().await;
+            return err.to_string();
+        }
+    }
+    match e.close().await {
+        Ok(()) => String::new(),
+        Err(err) => err.to_string(),
+    }
+}
+
+/// `set_sys_var`: system-variable `SET` and `SET NAMES` / `CHARSET` (D12.12 SET1) on one
+/// session over Go's mock global accessor; the statements' errors, the statement context's
+/// warnings and the probed session values (`GetSessionOrGlobalSystemVar`).
+async fn set_sys_var(cfg: &Value) -> Result<Value, Error> {
+    use tidb_sessionctx::expropt::{StaticExprSessionVars, new_session_vars_provider};
+    use tidb_sessionctx::exprstatic as es;
+
+    let mut sctx = ctx_with_max(1024);
+    sctx.vars.global_vars_accessor =
+        tidb_sessionctx::variable::session::SharedGlobalVarAccessor::new(Box::new(DefaultsAcc));
+    // `SET sql_mode = @a`: the expression context reads the session's user variables.
+    let uv = Arc::clone(&sctx.vars.state.user_vars);
+    let prov = Arc::new(new_session_vars_provider(Arc::new(
+        StaticExprSessionVars::new(Arc::clone(&uv), "utf8mb4", "utf8mb4_bin"),
+    )));
+    let ev = es::new_eval_context(vec![
+        es::with_sql_mode(tidb_base::mysql::SQLMode(0)),
+        es::with_user_vars_reader(Arc::clone(&uv) as _),
+        es::with_optional_property(vec![prov]),
+    ]);
+    sctx.expr_ctx = es::new_expr_context(vec![
+        es::with_eval_ctx(ev),
+        es::with_charset("utf8mb4".to_owned(), "utf8mb4_bin".to_owned()),
+        es::with_default_collation_for_utf8mb4("utf8mb4_bin".to_owned()),
+    ]);
+
+    let mut errs = Vec::new();
+    for sql in cfg["sqls"].as_array().unwrap() {
+        errs.push(json!(run_one_set(&mut sctx, sql.as_str().unwrap()).await));
+    }
+    let warns: Vec<Value> = sctx
+        .vars
+        .stmt_ctx()
+        .get_warnings()
+        .iter()
+        .map(|w| json!([w.level.as_ref(), w.err.to_string()]))
+        .collect();
+    let mut vals = Vec::new();
+    for name in cfg["probe"].as_array().unwrap() {
+        let name = name.as_str().unwrap();
+        match sctx.vars.get_session_or_global_system_var(name) {
+            Ok(v) => vals.push(json!([name, v, Value::Null])),
+            Err(e) => vals.push(json!([name, Value::Null, e.to_string()])),
+        }
+    }
+    Ok(json!({ "errs": errs, "vars": vals, "warns": warns }))
 }
 
 async fn prepare_exec(cfg: &Value) -> Result<Value, Error> {
@@ -810,7 +933,11 @@ async fn prepare_exec(cfg: &Value) -> Result<Value, Error> {
                     continue;
                 }
                 let mut chk = exec::new_first_chunk(e.as_ref());
-                let r = e.as_set_mut().unwrap().next_with_sctx(&mut sctx, &mut chk);
+                let r = e
+                    .as_set_mut()
+                    .unwrap()
+                    .next_with_sctx(&mut sctx, &mut chk)
+                    .await;
                 let _ = e.close().await;
                 match r {
                     Ok(()) => errs.push(json!("")),
@@ -850,7 +977,7 @@ async fn prepare_exec(cfg: &Value) -> Result<Value, Error> {
                 drop(ctx);
                 let prep_exec = e.as_prepare_mut().unwrap();
                 prep_exec.base_mut().stats.release_stmt_ctx();
-                let r = prep_exec.next(&mut sctx);
+                let r = prep_exec.next(&mut sctx).await;
                 let _ = e.close().await;
                 match r {
                     Ok(()) => errs.push(json!("")),
@@ -983,6 +1110,7 @@ async fn govec_basicexec() {
             "table_dual" => table_dual(a).await,
             "max_one_row" => max_one_row(&a[0]).await,
             "set_user_var" => set_user_var(&a[0]).await,
+            "set_sys_var" => set_sys_var(&a[0]).await,
             "prepare_exec" => prepare_exec(&a[0]).await,
             op => panic!("unknown op {op}"),
         };

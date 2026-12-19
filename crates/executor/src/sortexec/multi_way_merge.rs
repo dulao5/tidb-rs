@@ -7,8 +7,7 @@
 //!
 //! Go's sources hand out `chunk.Row`s that point into chunks the sources keep; here a row is a
 //! [`RowHandle`] that holds its chunk (mapping rule M-ROW), `None` for Go's empty `Row{}`.
-//! The disk source reads chunks back from the disk container (D01.10, not ported): it never
-//! has data (see [`DataInDiskByChunks`]).
+//! [`DiskSource`] reads chunks back from [`DataInDiskByChunks`] (`D01.10`).
 
 use std::sync::Arc;
 
@@ -142,14 +141,16 @@ pub struct SortPartitionSource {
 }
 
 impl MultiWayMergeSource for SortPartitionSource {
-    // go: sortPartitionSource.init L1
+    // go: sortPartitionSource.init L2 (skips empty partitions defensively as MemorySource/DiskSource do)
     fn init(&mut self, multi_way_merge: &mut MultiWayMergeImpl) -> Result<(), Error> {
         let partition_num = self.get_partition_num();
         for i in 0..partition_num {
-            let row = self.sort_partitions[i].get_next_sorted_row()?;
+            let Some(row) = self.sort_partitions[i].get_next_sorted_row()? else {
+                continue;
+            };
 
             multi_way_merge.elements.push(RowWithPartition {
-                row,
+                row: Some(row),
                 partition_id: i,
             });
         }

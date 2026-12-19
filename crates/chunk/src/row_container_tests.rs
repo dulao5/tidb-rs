@@ -364,6 +364,10 @@ fn row_container_readonly_inline_fallback_and_full_slot_queueing_and_dead_runtim
                 bpool
                     .spawn_blocking(BlockingKind::Spill, move || {
                         started_bg.notify_one();
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "test: runs on dedicated BlockingPool thread"
+                        )]
                         handle.block_on(release_bg.notified());
                     })
                     .await
@@ -751,6 +755,10 @@ fn row_container_generation_races_reset_mark_write_close_and_error_isolation() {
                 bpool
                     .spawn_blocking(BlockingKind::Spill, move || {
                         started_bg.notify_one();
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "test: runs on dedicated BlockingPool thread"
+                        )]
                         handle.block_on(release_bg.notified());
                     })
                     .await
@@ -816,6 +824,10 @@ fn row_container_generation_races_reset_mark_write_close_and_error_isolation() {
                 bpool
                     .spawn_blocking(BlockingKind::Spill, move || {
                         started_bg.notify_one();
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "test: runs on dedicated BlockingPool thread"
+                        )]
                         handle.block_on(release_bg.notified());
                     })
                     .await
@@ -964,7 +976,7 @@ fn sorted_row_container_generation_race_does_not_mark_next_gen_sorted() {
 
         // Occupy the single BlockingKind::Spill slot so the Gen 0 SortAndSpill job queues
         // before running its pre_spill_hook (`sort_for_generation`).
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let blocker = one_slot
             .try_spawn_blocking(
@@ -972,12 +984,16 @@ fn sorted_row_container_generation_race_does_not_mark_next_gen_sorted() {
                 BlockingKind::Spill,
                 move || {
                     let _ = entered_tx.send(());
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "test: runs on dedicated BlockingPool thread"
+                    )]
                     let _ = release_rx.recv();
                 },
             )
             .ok()
             .expect("single slot available");
-        entered_rx.recv().unwrap();
+        entered_rx.await.unwrap();
 
         // Trigger ReadOnly SortAndSpillDiskAction for Gen 0 -> queues behind `blocker`.
         let ext = new_tracker(930, -1);
@@ -1141,14 +1157,16 @@ fn row_container_close_and_drop_during_inflight_readonly_spill_zero_tracker_drif
     let dir_path = dir.path().to_path_buf();
 
     rt.block_on(async move {
-        let one_slot = BlockingPool::new(BlockingConfig {
-            spill: 1,
-            ..BlockingConfig::default()
-        });
         let fts = kv_fields();
 
         // Subcase 1: synchronous `close()` while ReadOnly spill job is queued in flight.
         {
+            // Dedicated 1-slot pool per subcase so Subcase 1's blocking task tearing down its
+            // semaphore permit after `wait_for_in_flight_async()` cannot race with Subcase 2.
+            let one_slot = BlockingPool::new(BlockingConfig {
+                spill: 1,
+                ..BlockingConfig::default()
+            });
             let mut rc = new_row_container_in_dir(fts.clone(), 8, &dir_path, false);
             let sess = new_tracker(LabelForSession, 512);
             let disk_parent = new_tracker(LabelForSession, -1);
@@ -1160,7 +1178,7 @@ fn row_container_close_and_drop_during_inflight_readonly_spill_zero_tracker_drif
             rc.add(make_kv_chunk(&fts, 1, 8, 48)).unwrap();
             rc.mark_read_only(Some((one_slot.clone(), tokio::runtime::Handle::current())));
 
-            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
             let blocker = one_slot
                 .try_spawn_blocking(
@@ -1168,12 +1186,16 @@ fn row_container_close_and_drop_during_inflight_readonly_spill_zero_tracker_drif
                     BlockingKind::Spill,
                     move || {
                         let _ = entered_tx.send(());
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "test: runs on dedicated BlockingPool thread"
+                        )]
                         let _ = release_rx.recv();
                     },
                 )
                 .ok()
                 .expect("single slot available");
-            entered_rx.recv().unwrap();
+            entered_rx.await.unwrap();
 
             let ext = new_tracker(940, -1);
             ext.attach_to(&sess).unwrap();
@@ -1196,6 +1218,10 @@ fn row_container_close_and_drop_during_inflight_readonly_spill_zero_tracker_drif
 
         // Subcase 2: `Drop` (without calling `close()`) while ReadOnly spill is queued in flight.
         {
+            let one_slot = BlockingPool::new(BlockingConfig {
+                spill: 1,
+                ..BlockingConfig::default()
+            });
             let sess = new_tracker(LabelForSession, 512);
             let disk_parent = new_tracker(LabelForSession, -1);
             let action = {
@@ -1208,7 +1234,7 @@ fn row_container_close_and_drop_during_inflight_readonly_spill_zero_tracker_drif
                 rc.add(make_kv_chunk(&fts, 1, 8, 48)).unwrap();
                 rc.mark_read_only(Some((one_slot.clone(), tokio::runtime::Handle::current())));
 
-                let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
                 let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
                 let blocker = one_slot
                     .try_spawn_blocking(
@@ -1216,12 +1242,16 @@ fn row_container_close_and_drop_during_inflight_readonly_spill_zero_tracker_drif
                         BlockingKind::Spill,
                         move || {
                             let _ = entered_tx.send(());
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "test: runs on dedicated BlockingPool thread"
+                            )]
                             let _ = release_rx.recv();
                         },
                     )
                     .ok()
                     .expect("single slot available");
-                entered_rx.recv().unwrap();
+                entered_rx.await.unwrap();
 
                 let ext = new_tracker(941, -1);
                 ext.attach_to(&sess).unwrap();

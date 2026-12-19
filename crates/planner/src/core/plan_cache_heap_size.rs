@@ -483,11 +483,13 @@ impl HeapSizer {
             | PhysicalKind::ShowNextRowID
             | PhysicalKind::Explain
             | PhysicalKind::MemTable
+            | PhysicalKind::TableSample
             | PhysicalKind::Show
             | PhysicalKind::CTE
             | PhysicalKind::CTEDefinition
             | PhysicalKind::CTETable
             | PhysicalKind::Window
+            | PhysicalKind::Expand
             | PhysicalKind::Shuffle
             | PhysicalKind::ShuffleReceiverStub => {}
         }

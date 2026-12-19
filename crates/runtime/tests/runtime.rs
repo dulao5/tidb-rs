@@ -1,5 +1,9 @@
 //! Runtime tests. The ones that run tasks run on both topologies (N3 §5 "两种拓扑").
 //! Stall detection is in `tests/stall.rs`, a separate process, because it stalls on purpose.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::sync::Arc;
 use std::sync::Mutex;

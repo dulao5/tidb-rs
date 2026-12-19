@@ -5,7 +5,7 @@
 
 use tidb_parser::ast::{
     Expr, ResultSetNode, SelectLockType, SelectStmt, SelectStmtKind, SetOprNode, SetOprSelectList,
-    SetOprStmt, Stmt, TableName, WithClause,
+    SetOprStmt, Stmt, WithClause,
 };
 
 /// A query statement candidate for the new stack: `SELECT` or a set operation (`UNION` /
@@ -185,11 +185,6 @@ fn ast_precheck_inner(
     if !in_set_opr && sel.after_set_operator.is_some() {
         return v.reject("set operation");
     }
-    if let Some(g) = &sel.group_by
-        && g.rollup
-    {
-        return v.reject("WITH ROLLUP");
-    }
     for spec in &sel.window_specs {
         window_spec(spec, v)?;
     }
@@ -261,9 +256,8 @@ pub(super) fn show_precheck(
         return Err(Reject::reason(super::Reason::Kind));
     }
     let mut v = Walker::new(false);
-    if let Some(t) = &show.table {
-        table_name(t).map_err(|msg| Reject::reason(super::Reason::Ast(msg)))?;
-        if matches!(
+    if let Some(t) = &show.table
+        && matches!(
             show.tp,
             T::Columns
                 | T::Index
@@ -271,19 +265,19 @@ pub(super) fn show_precheck(
                 | T::CreateView
                 | T::CreateSequence
                 | T::TableNextRowId
-        ) {
-            let schema = if !t.schema.o.is_empty() {
-                t.schema.o.as_str()
-            } else if !show.db_name.is_empty() {
-                show.db_name.as_str()
-            } else {
-                current_db
-            };
-            if schema.eq_ignore_ascii_case("information_schema")
-                && tidb_infoschema::memtables::is_unported_information_schema_table(&t.name.o)
-            {
-                return Err(Reject::reason(super::Reason::Blocked("D06.6".to_owned())));
-            }
+        )
+    {
+        let schema = if !t.schema.o.is_empty() {
+            t.schema.o.as_str()
+        } else if !show.db_name.is_empty() {
+            show.db_name.as_str()
+        } else {
+            current_db
+        };
+        if schema.eq_ignore_ascii_case("information_schema")
+            && tidb_infoschema::memtables::is_unported_information_schema_table(&t.name.o)
+        {
+            return Err(Reject::reason(super::Reason::Blocked("D06.6".to_owned())));
         }
     }
     if let Some(pat) = &show.pattern {
@@ -307,21 +301,29 @@ pub(super) fn show_precheck(
     Ok(())
 }
 
-/// Step 1–2 for `SET` statements (`specs/D12.12-prepare/spec.md` §1.6):
-/// - Any assignment touching a system variable (`v.is_system`) or unported syntax stays on the
-///   PoC+sync path (`Reason::Kind`).
-/// - Pure user-variable `SET @var = <expr>` statements route to the new stack after checking
-///   each RHS expression with [`Walker`] (keeping `@a := ...` blocked inside any subquery body).
+/// Step 1–2 for `SET` statements (`specs/D12.12-prepare/spec.md` §1.6, `specs/D12.12-set`
+/// §3.2):
+/// - An assignment `set_stmt_unported` refuses, or one of a session variable the PoC cannot
+///   honour, keeps the statement on the PoC+sync path (`Reason::Kind`).
+/// - Other statements (user variables, PoC-honoured session variables, `SET NAMES` /
+///   `SET CHARACTER SET`) route to the new stack after checking each RHS expression with
+///   [`Walker`] (keeping `@a := ...` blocked inside any subquery body).
 pub(super) fn set_precheck(
     set: &tidb_parser::ast::SetStmt,
     _allow_params: bool,
 ) -> Result<(), Reject> {
+    // System-variable SET (D12.12 spec `specs/D12.12-set` §3.2): an assignment the planner
+    // refuses (`set_stmt_unported`: GLOBAL, instance scope, stale-read variables) keeps the
+    // whole statement on the PoC, as does a session variable the PoC cannot honour (SET2 admits
+    // those). `SET NAMES` / `SET CHARACTER SET`, the PoC-honoured variables, removed variables
+    // (ignored) and unknown names (1193) run on the new stack; the router copies the values
+    // back to the PoC (`Router::sync_set_back`).
     if set.variables.is_empty()
         || set.variables.iter().any(|v| {
-            v.is_system
-                || v.unported.is_some()
-                || v.name == tidb_parser::ast::SET_NAMES
-                || v.name == tidb_parser::ast::SET_CHARSET
+            tidb_planner::core::planbuilder::set_stmt_unported(v).is_some()
+                || (v.is_system
+                    && tidb_sessionctx::variable::get_sys_var(&v.name)
+                        .is_some_and(|sv| !super::sync::is_synced(sv.name)))
         })
     {
         return Err(Reject::reason(super::Reason::Kind));
@@ -402,12 +404,14 @@ fn table_refs(j: &tidb_parser::ast::Join, v: &mut Walker) -> Result<(), &'static
 }
 
 /// One side of a join: a base table (with or without an alias), a derived table or a nested
-/// join.
+/// join. A base table with `AS OF TIMESTAMP` is admitted (D05.4 stale read spec §4 SR3: the
+/// new stack runs the stale read, and the router never falls back to the PoC for it,
+/// [`super::Router::stale_read_as_of`]).
 fn result_set_node(n: &ResultSetNode, v: &mut Walker) -> Result<(), &'static str> {
     match n {
-        ResultSetNode::TableName(t) => table_name(t).or_else(|m| v.reject(m)),
+        ResultSetNode::TableName(_) => Ok(()),
         ResultSetNode::TableSource(ts) => match &ts.source {
-            ResultSetNode::TableName(t) => table_name(t).or_else(|m| v.reject(m)),
+            ResultSetNode::TableName(_) => Ok(()),
             ResultSetNode::Join(inner) => table_refs(inner, v),
             ResultSetNode::Select(sel) => ast_precheck_inner(sel, false, v),
             ResultSetNode::SetOpr(set) => set_opr_precheck_stmt(set, v),
@@ -420,13 +424,6 @@ fn result_set_node(n: &ResultSetNode, v: &mut Walker) -> Result<(), &'static str
         ResultSetNode::SetOpr(set) => set_opr_precheck_stmt(set, v),
         ResultSetNode::Unported(_) => v.reject("unported syntax"),
     }
-}
-
-fn table_name(t: &TableName) -> Result<(), &'static str> {
-    if t.as_of.is_some() {
-        return Err("AS OF");
-    }
-    Ok(())
 }
 
 struct Walker {

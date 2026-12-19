@@ -1136,6 +1136,21 @@ pub fn global_system_variable_initial_value_for_store(
     val
 }
 
+/// SetNamesVariables is the system variable names related to set names statements
+/// (Go `variable.SetNamesVariables`, `pkg/sessionctx/variable/sysvar.go:3775`).
+pub const SetNamesVariables: [&str; 3] = [
+    super::names::CharacterSetClient,
+    super::names::CharacterSetConnection,
+    super::names::CharacterSetResults,
+];
+
+/// SetCharsetVariables is the system variable names related to set charset statements
+/// (Go `variable.SetCharsetVariables`, `pkg/sessionctx/variable/sysvar.go:3782`).
+pub const SetCharsetVariables: [&str; 2] = [
+    super::names::CharacterSetClient,
+    super::names::CharacterSetResults,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
