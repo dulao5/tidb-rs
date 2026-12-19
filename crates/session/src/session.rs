@@ -3328,6 +3328,20 @@ impl SessionContext for SessionCore {
     ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::TiCDCServerInfoEntry>, Error>> {
         fetch_ticdc_server_info_from_domain(self.get_domain()).boxed()
     }
+    // glue: D12.12 ADMIN SHOW DDL Domain::fetch_ddl_owner_info hook
+    fn fetch_ddl_owner_info(&mut self) -> BoxFuture<'_, Result<(String, String, String), Error>> {
+        let domain = self.get_domain();
+        async move {
+            match domain {
+                Some(d) => d.fetch_ddl_owner_info().await,
+                None => match tidb_domain::infosync::get_global_info_syncer() {
+                    Ok(info) => info.fetch_ddl_owner_info().await,
+                    Err(_) => Ok((String::new(), String::new(), String::new())),
+                },
+            }
+        }
+        .boxed()
+    }
 }
 
 // glue: shared Domain::fetch_runaway_watches helper for SessionCore and SubquerySessionCtx

@@ -627,6 +627,158 @@ impl PhysicalPlan for ShowNextRowID {
     }
 }
 
+/// ShowDDL is for showing DDL information (`pkg/planner/core/common_plans.go:88`).
+#[derive(Clone)]
+pub struct ShowDDL {
+    pub base: BasePhysicalPlan,
+    pub schema: Schema,
+    pub output_names: NameSlice,
+}
+
+impl PhysicalPlan for ShowDDL {
+    crate::physical_plan_boilerplate!(ShowDDL);
+
+    // glue: baseimpl.Plan.Schema
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    // glue: accessor for schema mutation
+    fn set_schema(&mut self, schema: Schema) {
+        self.schema = schema;
+    }
+
+    // glue: baseimpl.Plan.OutputNames
+    fn output_names(&self) -> NameSlice {
+        self.output_names.clone()
+    }
+
+    // glue: baseimpl.Plan.SetOutputNames
+    fn set_output_names(&mut self, names: NameSlice) {
+        self.output_names = names;
+    }
+
+    // glue: BasePhysicalPlan.Clone
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+/// ShowDDLJobQueries is for showing DDL job queries (`pkg/planner/core/common_plans.go:93`).
+#[derive(Clone)]
+pub struct ShowDDLJobQueries {
+    pub base: BasePhysicalPlan,
+    pub schema: Schema,
+    pub output_names: NameSlice,
+    pub job_ids: Vec<i64>,
+}
+
+impl PhysicalPlan for ShowDDLJobQueries {
+    crate::physical_plan_boilerplate!(ShowDDLJobQueries);
+
+    // glue: baseimpl.Plan.Schema
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    // glue: accessor for schema mutation
+    fn set_schema(&mut self, schema: Schema) {
+        self.schema = schema;
+    }
+
+    // glue: baseimpl.Plan.OutputNames
+    fn output_names(&self) -> NameSlice {
+        self.output_names.clone()
+    }
+
+    // glue: baseimpl.Plan.SetOutputNames
+    fn set_output_names(&mut self, names: NameSlice) {
+        self.output_names = names;
+    }
+
+    // glue: BasePhysicalPlan.Clone
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+/// ShowDDLJobQueriesWithRange is for showing DDL job queries with offset/limit
+/// (`pkg/planner/core/common_plans.go:100`).
+#[derive(Clone)]
+pub struct ShowDDLJobQueriesWithRange {
+    pub base: BasePhysicalPlan,
+    pub schema: Schema,
+    pub output_names: NameSlice,
+    pub limit: u64,
+    pub offset: u64,
+}
+
+impl PhysicalPlan for ShowDDLJobQueriesWithRange {
+    crate::physical_plan_boilerplate!(ShowDDLJobQueriesWithRange);
+
+    // glue: baseimpl.Plan.Schema
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    // glue: accessor for schema mutation
+    fn set_schema(&mut self, schema: Schema) {
+        self.schema = schema;
+    }
+
+    // glue: baseimpl.Plan.OutputNames
+    fn output_names(&self) -> NameSlice {
+        self.output_names.clone()
+    }
+
+    // glue: baseimpl.Plan.SetOutputNames
+    fn set_output_names(&mut self, names: NameSlice) {
+        self.output_names = names;
+    }
+
+    // glue: BasePhysicalPlan.Clone
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+/// AdminShowBDRRole is for showing the cluster BDR role (`pkg/planner/core/common_plans.go`).
+#[derive(Clone)]
+pub struct AdminShowBDRRole {
+    pub base: BasePhysicalPlan,
+    pub schema: Schema,
+    pub output_names: NameSlice,
+}
+
+impl PhysicalPlan for AdminShowBDRRole {
+    crate::physical_plan_boilerplate!(AdminShowBDRRole);
+
+    // glue: baseimpl.Plan.Schema
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    // glue: accessor for schema mutation
+    fn set_schema(&mut self, schema: Schema) {
+        self.schema = schema;
+    }
+
+    // glue: baseimpl.Plan.OutputNames
+    fn output_names(&self) -> NameSlice {
+        self.output_names.clone()
+    }
+
+    // glue: baseimpl.Plan.SetOutputNames
+    fn set_output_names(&mut self, names: NameSlice) {
+        self.output_names = names;
+    }
+
+    // glue: BasePhysicalPlan.Clone
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
 /// Execute represents prepare plan (`pkg/planner/core/common_plans.go:222`).
 ///
 /// - `params`: Go's `[]expression.Expression` of the arguments (`Constant` for binary
@@ -787,6 +939,10 @@ fn is_physical_plan(p: &dyn PhysicalPlan) -> bool {
             | PhysicalKind::Deallocate
             | PhysicalKind::DDL
             | PhysicalKind::ShowNextRowID
+            | PhysicalKind::ShowDDL
+            | PhysicalKind::ShowDDLJobQueries
+            | PhysicalKind::ShowDDLJobQueriesWithRange
+            | PhysicalKind::AdminShowBDRRole
             | PhysicalKind::CTEDefinition
     )
 }

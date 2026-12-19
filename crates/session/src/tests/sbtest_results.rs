@@ -7190,3 +7190,293 @@ fn csd6_cluster_and_tidb_servers_info_uncorrelated_subqueries() {
     .unwrap();
     assert_eq!(rows, vec![vec!["1"]]);
 }
+
+/// D12.12 Slice 4 (`ADMIN-SHOW`): end-to-end verification of `ADMIN SHOW DDL`,
+/// `ADMIN SHOW DDL JOBS [N] [WHERE ...]`, `ADMIN SHOW DDL JOB QUERIES <ids|LIMIT ...>`,
+/// `ADMIN SHOW BDR ROLE`, Go `TestIssue42298` huge-LIMIT safety, and `SuperPriv` enforcement.
+#[test]
+fn admin_show_ddl_jobs_queries_bdr_end_to_end() {
+    use tidb_base::mysql::{SuperPriv, TypeBlob, TypeTiny};
+    use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
+    use tidb_parser::auth::UserIdentity;
+    use tidb_parser::model::CIStr;
+    use tidb_privilege::{Handle, MySQLPrivilege, UserPrivileges, UserRecord};
+    use tidb_tablecodec as tc;
+    use tidb_types::datum::{new_bytes_datum, new_int_datum};
+    use tidb_types::field_type::new_field_type;
+
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+
+    let ddl_tbl_id = 55i64;
+    let job_meta_col = Arc::new(ColumnInfo {
+        id: 3,
+        name: CIStr::new("job_meta"),
+        offset: 0,
+        field_type: new_field_type(TypeBlob),
+        state: StatePublic,
+        ..ColumnInfo::default()
+    });
+    let reorg_col = Arc::new(ColumnInfo {
+        id: 2,
+        name: CIStr::new("reorg"),
+        offset: 1,
+        field_type: new_field_type(TypeTiny),
+        state: StatePublic,
+        ..ColumnInfo::default()
+    });
+    let ddl_tbl = Arc::new(TableInfo {
+        id: ddl_tbl_id,
+        dbid: 1,
+        name: CIStr::new("tidb_ddl_job"),
+        columns: Some(vec![job_meta_col, reorg_col]),
+        state: StatePublic,
+        ..TableInfo::default()
+    });
+    let mut mysql_db = DBInfo {
+        id: 1,
+        name: CIStr::new("mysql"),
+        state: StatePublic,
+        ..DBInfo::default()
+    };
+    mysql_db.deprecated.tables = Some(vec![ddl_tbl]);
+
+    let is = rt.block_on(async {
+        let mut b = tidb_infoschema::builder::new_builder(
+            None,
+            None,
+            tidb_infoschema::infoschema_v2::new_data(),
+        );
+        b.init_with_db_infos(vec![mysql_db], Vec::new(), Vec::new(), 42)
+            .await
+            .unwrap();
+        Arc::new(b.build(42).await)
+    });
+
+    let store = MockStore::new(100);
+    let put_running = |id: i64, reorg: i64, tbl: &str, query: &str| {
+        let payload = format!(
+            r#"{{"id":{id},"type":3,"schema_name":"test","table_name":"{tbl}","state":2,"schema_state":1,"start_ts":{},"query":"{query}"}}"#,
+            (1_700_000_100_000u64 + id as u64 * 1000) << 18
+        );
+        let rk = tc::encode_row_key_with_handle(
+            ddl_tbl_id,
+            &tidb_kv::key::Handle::Int(tidb_kv::key::IntHandle(id)),
+        );
+        let val = tc::encode_row(
+            None,
+            &[new_bytes_datum(payload.into_bytes()), new_int_datum(reorg)],
+            &[3, 2],
+            None,
+            None,
+        )
+        .unwrap();
+        store.rows.lock().insert(rk.0, val);
+    };
+    // Two non-reorg running jobs (301, 302) and one reorg running job (303).
+    // ADMIN SHOW DDL must pick min job_id per queue: 301 (general) + 303 (reorg).
+    put_running(302, 0, "t_gen_2", "CREATE TABLE t_gen_2 (a INT)");
+    put_running(301, 0, "t_gen_1", "CREATE TABLE t_gen_1 (a INT)");
+    put_running(303, 1, "t_reorg", "ALTER TABLE t_reorg ADD INDEX idx(a)");
+
+    let encoder = tidb_infoschema::structure::new_structure(
+        store.get_snapshot(tidb_kv::version::Version { ver: 100 }),
+        b"m",
+    );
+    store.rows.lock().insert(
+        encoder.encode_string_data_key(b"SchemaVersionKey"),
+        b"42".to_vec(),
+    );
+    let diff_key = tidb_infoschema::meta::new_reader(
+        store.get_snapshot(tidb_kv::version::Version { ver: 100 }),
+    )
+    .encode_schema_diff_key(42);
+    store
+        .rows
+        .lock()
+        .insert(diff_key, b"{\"version\":42,\"type\":3}".to_vec());
+    for (id, tbl, query) in [
+        (101i64, "t_hist_1", "CREATE TABLE t_hist_1 (a INT)"),
+        (102, "t_hist_2", "CREATE TABLE t_hist_2 (a INT)"),
+        (103, "t_hist_3", "CREATE TABLE t_hist_3 (a INT)"),
+    ] {
+        let payload = format!(
+            r#"{{"id":{id},"type":3,"schema_name":"test","table_name":"{tbl}","state":5,"schema_state":5,"start_ts":{},"query":"{query}"}}"#,
+            (1_700_000_000_000u64 + id as u64 * 1000) << 18
+        );
+        let k = encoder.encode_hash_data_key(b"DDLJobHistory", &(id as u64).to_be_bytes());
+        store.rows.lock().insert(k, payload.into_bytes());
+    }
+
+    let mut s = session(&store);
+    s.set_domain_info_schema(Arc::clone(&is));
+    s.vars_mut().current_db = "test".to_owned();
+
+    // 1. ADMIN SHOW DDL (6 cols, picks min non-reorg 301 + min reorg 303).
+    let (cols, rows) = run_text(&mut s, "ADMIN SHOW DDL").unwrap();
+    let col_names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        col_names,
+        vec![
+            "SCHEMA_VER",
+            "OWNER_ID",
+            "OWNER_ADDRESS",
+            "RUNNING_JOBS",
+            "SELF_ID",
+            "QUERY"
+        ]
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], "42");
+    assert!(
+        rows[0][3].contains("ID:301,") && rows[0][3].contains("ID:303,"),
+        "expected running jobs 301 and 303, got {:?}",
+        rows[0][3]
+    );
+    assert!(
+        !rows[0][3].contains("ID:302,"),
+        "general queue should pick min job_id 301 only, got {:?}",
+        rows[0][3]
+    );
+    assert_eq!(
+        rows[0][5],
+        "CREATE TABLE t_gen_1 (a INT)\nALTER TABLE t_reorg ADD INDEX idx(a)"
+    );
+
+    // 2. ADMIN SHOW DDL JOBS [N] [WHERE ...] (13 cols).
+    let (cols, rows) = run_text(&mut s, "ADMIN SHOW DDL JOBS").unwrap();
+    assert_eq!(cols.len(), 13);
+    let ids: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
+    // 3 running jobs (301, 302, 303 asc) followed by 3 history jobs (103, 102, 101 desc).
+    assert_eq!(ids, vec!["301", "302", "303", "103", "102", "101"]);
+
+    let (_, rows) = run_text(&mut s, "ADMIN SHOW DDL JOBS 1").unwrap();
+    let ids: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
+    // All 3 running jobs + top 1 history job.
+    assert_eq!(ids, vec!["301", "302", "303", "103"]);
+
+    let (_, rows) = run_text(
+        &mut s,
+        "ADMIN SHOW DDL JOBS WHERE JOB_ID = 301 OR JOB_ID = 102",
+    )
+    .unwrap();
+    let ids: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
+    assert_eq!(ids, vec!["301", "102"]);
+
+    // 3. ADMIN SHOW DDL JOB QUERIES <ids> (including Go v8.5.8 len(jobIDs) >= len(jobs) early-return parity, #1331).
+    let (cols, rows) = run_text(&mut s, "ADMIN SHOW DDL JOB QUERIES 102, 301").unwrap();
+    assert_eq!(cols.len(), 1);
+    assert_eq!(cols[0].name, "QUERY");
+    assert_eq!(
+        rows,
+        vec![
+            vec!["CREATE TABLE t_hist_2 (a INT)"],
+            vec!["CREATE TABLE t_gen_1 (a INT)"],
+        ]
+    );
+    let (_, all_rows) = run_text(
+        &mut s,
+        "ADMIN SHOW DDL JOB QUERIES 301, 302, 303, 103, 102, 101",
+    )
+    .unwrap();
+    assert!(
+        all_rows.is_empty(),
+        "Go v8.5.8 returns 0 rows when len(jobIDs) >= len(jobs) (#1331)"
+    );
+
+    // 4. ADMIN SHOW DDL JOB QUERIES LIMIT ... (including Go TestIssue42298 huge LIMIT/OFFSET).
+    let (cols, rows) = run_text(&mut s, "ADMIN SHOW DDL JOB QUERIES LIMIT 2").unwrap();
+    assert_eq!(cols.len(), 2);
+    assert_eq!(cols[0].name, "JOB_ID");
+    assert_eq!(cols[1].name, "QUERY");
+    assert_eq!(
+        rows,
+        vec![
+            vec!["301", "CREATE TABLE t_gen_1 (a INT)"],
+            vec!["302", "CREATE TABLE t_gen_2 (a INT)"],
+        ]
+    );
+    let (_, rows) = run_text(&mut s, "ADMIN SHOW DDL JOB QUERIES LIMIT 3, 2").unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec!["103", "CREATE TABLE t_hist_3 (a INT)"],
+            vec!["102", "CREATE TABLE t_hist_2 (a INT)"],
+        ]
+    );
+    let (_, rows) = run_text(&mut s, "ADMIN SHOW DDL JOB QUERIES LIMIT 2 OFFSET 4").unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec!["102", "CREATE TABLE t_hist_2 (a INT)"],
+            vec!["101", "CREATE TABLE t_hist_1 (a INT)"],
+        ]
+    );
+    let (_, rows) = run_text(&mut s, "ADMIN SHOW DDL JOB QUERIES LIMIT 268430000").unwrap();
+    assert_eq!(rows.len(), 6);
+    let (_, rows) = run_text(
+        &mut s,
+        "ADMIN SHOW DDL JOB QUERIES LIMIT 999 OFFSET 268430000",
+    )
+    .unwrap();
+    assert!(rows.is_empty());
+
+    // 5. ADMIN SHOW BDR ROLE (empty, then "primary").
+    let (cols, rows) = run_text(&mut s, "ADMIN SHOW BDR ROLE").unwrap();
+    assert_eq!(cols.len(), 1);
+    assert_eq!(cols[0].name, "BDR_ROLE");
+    assert_eq!(rows, vec![vec![""]]);
+
+    let bdr_key = encoder.encode_string_data_key(b"BDRRole");
+    store.rows.lock().insert(bdr_key, b"primary".to_vec());
+    let (_, rows) = run_text(&mut s, "ADMIN SHOW BDR ROLE").unwrap();
+    assert_eq!(rows, vec![vec!["primary"]]);
+
+    // 6. SuperPriv enforcement: non-super user gets 8121 (`privilege check for 'Super' fail`), super user succeeds.
+    let mut privs = MySQLPrivilege::new();
+    privs.add_user(UserRecord::new(
+        "%",
+        "u_plain",
+        tidb_base::mysql::PrivilegeType(0),
+    ));
+    privs.add_user(UserRecord::new("%", "u_super", SuperPriv));
+    let handle = Arc::new(Handle::new(privs));
+
+    s.core.sctx.vars.user = Some(UserIdentity {
+        username: "u_plain".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+        "u_plain",
+        "%",
+        Arc::clone(&handle),
+    ))));
+    for sql in [
+        "ADMIN SHOW DDL",
+        "ADMIN SHOW DDL JOBS",
+        "ADMIN SHOW DDL JOB QUERIES 301",
+        "ADMIN SHOW DDL JOB QUERIES LIMIT 1",
+        "ADMIN SHOW BDR ROLE",
+    ] {
+        let err = run_text(&mut s, sql).unwrap_err();
+        assert_eq!(
+            err.code(),
+            8121,
+            "expected 8121 privilege check for 'Super' fail for non-super `{sql}`, got {err}"
+        );
+    }
+
+    s.core.sctx.vars.user = Some(UserIdentity {
+        username: "u_super".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+        "u_super",
+        "%",
+        Arc::clone(&handle),
+    ))));
+    let (_, rows) = run_text(&mut s, "ADMIN SHOW BDR ROLE").unwrap();
+    assert_eq!(rows, vec![vec!["primary"]]);
+}
