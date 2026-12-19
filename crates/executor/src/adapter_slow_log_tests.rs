@@ -747,7 +747,7 @@ fn slow_log_ctx_prefers_statement_captured_exec_details() {
         wait_kv_resp_duration: 7 * MILLISECOND,
         wait_pd_resp_duration: 5 * MILLISECOND,
     });
-    let mut stmt = ExecStmt::new("select 1".to_owned(), None, None);
+    let mut stmt = crate::testutil::TestExecStmt::new_blocking("select 1".to_owned(), None, None);
     stmt.kv_exec_details = Some(Arc::clone(&stmt_details));
 
     let ctx = slow_log_ctx(&stmt, &s);

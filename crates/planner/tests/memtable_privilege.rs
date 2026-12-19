@@ -1,18 +1,17 @@
-//! The privilege checks of the unported cluster diagnostics memory tables (`CLUSTER_HARDWARE`:
-//! CONFIG; `CLUSTER_LOAD`, `CLUSTER_SYSTEMINFO`, `CLUSTER_LOG`: PROCESS) come before the
-//! memory-table boundary stub, so a user without the privilege gets Go's 1227
-//! (`executor/memtable_reader.go`, `infoschema_reader.go`) and a user with it reaches the stub
-//! (1235). Ported tables (`CLUSTER_CONFIG`, `CLUSTER_INFO`, `DEADLOCKS`) plan without plan-time
-//! `1227` so `EXPLAIN` and `LIMIT 0` match Go v8.5.8; `1227` is enforced at execution time.
-//! (`CLUSTER_DEADLOCKS` is a `ClusterTable` whose coprocessor RPC in Go wraps `1227` into `1105`,
-//! so it stays on the `D10.11` stub.) Go's `privilege/privileges.test` lines 700-746 and
-//! `infoschema/tables.test` lines 151-166.
+//! Plan-time privilege boundary tests for cluster diagnostic and deadlock memory tables:
+//! all 6 `CLUSTER_*` diagnostic tables (`CLUSTER_CONFIG`, `CLUSTER_HARDWARE`, `CLUSTER_INFO`,
+//! `CLUSTER_LOAD`, `CLUSTER_SYSTEMINFO`, `CLUSTER_LOG`) and `DEADLOCKS` are ported (`RL4` +
+//! `CSD6` + `CSD7a`), so plan-time builds succeed without `PROCESS`/`CONFIG` (matching Go v8.5.8
+//! for `EXPLAIN`, `LIMIT 0`, and `SkipRequest`), and `1227` is enforced at execution time inside
+//! each retriever. (`CLUSTER_DEADLOCKS` is a `ClusterTable` whose coprocessor RPC in Go wraps
+//! `1227` into `1105`, so it stays on the `D10.11` stub until CSD8.)
+//! Go's `privilege/privileges.test` lines 700-746 and `infoschema/tables.test` lines 151-166.
 
 use std::sync::Arc;
 
 use tidb_base::Error;
 use tidb_base::gostd::time::utc;
-use tidb_base::mysql::{ConfigPriv, PrivilegeType, ProcessPriv, SQLMode};
+use tidb_base::mysql::{PrivilegeType, SQLMode};
 use tidb_model::TableInfo;
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::model::CIStr;
@@ -149,78 +148,25 @@ fn build_err(tables: &Arc<MemIs>, sql: &str, user: &str, privs: PrivilegeType) -
     }
 }
 
-fn code_and_message(e: &Error) -> (isize, String) {
-    let sql_err = tidb_base::terror::to_sql_error(e);
-    (
-        e.code(),
-        String::from_utf8_lossy(&sql_err.message).into_owned(),
-    )
-}
-
 #[test]
 fn cluster_memtables_check_privileges_before_the_stub() {
     let tables = mem_tables();
-    let config =
-        "Access denied; you need (at least one of) the CONFIG privilege(s) for this operation";
-    let process =
-        "Access denied; you need (at least one of) the PROCESS privilege(s) for this operation";
-    let cases = [
-        ("SELECT * FROM information_schema.cluster_HARDWARE", config),
-        ("SELECT * FROM information_schema.cluster_load", process),
-        (
-            "SELECT * FROM information_schema.cluster_systeminfo",
-            process,
-        ),
-        (
-            "SELECT * FROM information_schema.cluster_log WHERE time BETWEEN '2021-07-13 00:00:00' AND '2021-07-13 02:00:00' AND message like '%'",
-            process,
-        ),
-    ];
-    for (sql, msg) in cases {
-        // No privilege: Go's 1227.
-        assert_eq!(
-            code_and_message(&build_err(&tables, sql, "ccnobody", PrivilegeType(0))),
-            (1227, msg.to_owned()),
-            "{sql}"
-        );
-        // The other privilege only: still 1227.
-        let other = if msg == config {
-            ProcessPriv
-        } else {
-            ConfigPriv
-        };
-        assert_eq!(
-            build_err(&tables, sql, "ccother", other).code(),
-            1227,
-            "{sql}"
-        );
-        // The privilege: the memory-table boundary stub.
-        let needed = if msg == config {
-            ConfigPriv
-        } else {
-            ProcessPriv
-        };
-        let e = build_err(&tables, sql, "ccpriv", needed);
-        assert_eq!(
-            tidb_base::blocked::blocked_by(&e),
-            Some("D10.11"),
-            "{sql}: {e}"
-        );
-    }
-
-    // `DEADLOCKS` (D12.13 RL4), `CLUSTER_CONFIG`, and `CLUSTER_INFO` (D12.13 CSD6) are now ported:
-    // plan-time builds succeed even without privileges so `EXPLAIN` and `LIMIT 0` match Go v8.5.8;
-    // `1227` is enforced in their execution-time retrievers.
-    for sql in [
+    // All 6 CLUSTER_* diagnostic tables + DEADLOCKS are now ported (`RL4` + `CSD6` + `CSD7a`):
+    // plan-time builds succeed even without PROCESS/CONFIG so `EXPLAIN`, `LIMIT 0`, and
+    // `SkipRequest` match Go v8.5.8; `1227` is enforced at execution time inside each retriever.
+    let ported_cases = [
+        "SELECT * FROM information_schema.cluster_config",
+        "SELECT * FROM information_schema.cluster_HARDWARE",
+        "SELECT * FROM information_schema.CLUSTER_info",
+        "SELECT * FROM information_schema.cluster_load",
+        "SELECT * FROM information_schema.cluster_systeminfo",
+        "SELECT * FROM information_schema.cluster_log WHERE time BETWEEN '2021-07-13 00:00:00' AND '2021-07-13 02:00:00' AND message like '%'",
         "SELECT * FROM information_schema.deadlocks",
         "SELECT * FROM information_schema.deadlocks LIMIT 0",
-        "SELECT * FROM information_schema.cluster_config",
-        "SELECT * FROM information_schema.cluster_config LIMIT 0",
-        "SELECT * FROM information_schema.CLUSTER_info",
-        "SELECT * FROM information_schema.CLUSTER_info LIMIT 0",
-    ] {
+    ];
+    for sql in ported_cases {
         try_build(&tables, sql, "ccnobody", PrivilegeType(0))
-            .unwrap_or_else(|e| panic!("{sql} must plan without plan-time 1227: {e}"));
+            .unwrap_or_else(|e| panic!("{sql} must plan without plan-time 1227, got: {e}"));
     }
 
     // `CLUSTER_DEADLOCKS` is a `ClusterTable` (coprocessor RPC in Go wraps 1227 into 1105),

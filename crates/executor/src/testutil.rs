@@ -331,38 +331,77 @@ impl Executor for Rows {
     }
 }
 
-/// Held by the tests of this crate that install the process-wide `tidb_log` logger with a
-/// sink of their own (`init_logger_with_sinks`) and read it back, so that two of them never
-/// swap each other's sink while they run.
+/// Private lock serializing tests that mutate process-wide spill/disk globals
+/// (`EnableTmpStorageOnOOM`, `GLOBAL_DISK_USAGE_TRACKER`) against tests that rely on their
+/// default values (`EnableTmpStorageOnOOM == true`, unlimited global disk quota).
+///
+/// Kept private to `testutil` so callers must go through [`SpillGlobalsFixture`] or the RAII
+/// mutator guards rather than ad-hoc raw lock calls.
 #[cfg(test)]
-pub(crate) static PROCESS_LOGGER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SPILL_GLOBALS_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
-/// Serializes tests that toggle the process-wide `EnableTmpStorageOnOOM` flag against tests that
-/// rely on it remaining `true`.
+/// Marker trait proving that the holder owns a lock on [`SPILL_GLOBALS_LOCK`] (either a shared
+/// read lock via [`SpillGlobalsFixture`] or an exclusive write lock via [`TmpStorageOomOffGuard`]
+/// / [`GlobalDiskQuotaGuard`]).
+///
+/// Shared spill test-context constructors accept `&impl SpillGlobalsAccess` (or embed
+/// [`SpillGlobalsFixture`] directly) so new spill tests cannot accidentally omit isolation and
+/// write-guard tests cannot deadlock by re-acquiring the read lock.
 #[cfg(test)]
-pub(crate) static TMP_STORAGE_OOM_LOCK: tokio::sync::RwLock<()> =
-    tokio::sync::RwLock::const_new(());
+pub(crate) trait SpillGlobalsAccess {}
 
-/// RAII guard that holds the write lock on [`TMP_STORAGE_OOM_LOCK`] while `EnableTmpStorageOnOOM`
-/// is forced to `false`, restoring the previous value on drop.
+/// Shared read fixture for spill tests that rely on default process-wide spill/disk settings
+/// (`EnableTmpStorageOnOOM == true` and unlimited `GLOBAL_DISK_USAGE_TRACKER`).
+///
+/// Multiple readers run concurrently; mutator guards ([`TmpStorageOomOffGuard`],
+/// [`GlobalDiskQuotaGuard`]) wait until all active [`SpillGlobalsFixture`]s drop.
+#[cfg(test)]
+pub(crate) struct SpillGlobalsFixture {
+    _guard: tokio::sync::RwLockReadGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl SpillGlobalsFixture {
+    pub(crate) async fn acquire() -> Self {
+        Self {
+            _guard: SPILL_GLOBALS_LOCK.read().await,
+        }
+    }
+
+    pub(crate) fn acquire_blocking() -> Self {
+        Self {
+            _guard: SPILL_GLOBALS_LOCK.blocking_read(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl SpillGlobalsAccess for SpillGlobalsFixture {}
+
+/// RAII guard that holds the exclusive write lock on [`SPILL_GLOBALS_LOCK`] while
+/// `EnableTmpStorageOnOOM` is forced to `false`, restoring the previous value on drop (including
+/// unwind) before releasing the lock.
 #[cfg(test)]
 pub(crate) struct TmpStorageOomOffGuard {
-    _guard: tokio::sync::RwLockWriteGuard<'static, ()>,
     prev: bool,
+    _guard: tokio::sync::RwLockWriteGuard<'static, ()>,
 }
 
 #[cfg(test)]
 impl TmpStorageOomOffGuard {
     pub(crate) async fn acquire() -> Self {
-        let guard = TMP_STORAGE_OOM_LOCK.write().await;
+        let guard = SPILL_GLOBALS_LOCK.write().await;
         let prev = tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM
             .swap(false, Ordering::SeqCst);
         Self {
-            _guard: guard,
             prev,
+            _guard: guard,
         }
     }
 }
+
+#[cfg(test)]
+impl SpillGlobalsAccess for TmpStorageOomOffGuard {}
 
 #[cfg(test)]
 impl Drop for TmpStorageOomOffGuard {
@@ -372,18 +411,423 @@ impl Drop for TmpStorageOomOffGuard {
     }
 }
 
+/// RAII guard that holds the exclusive write lock on [`SPILL_GLOBALS_LOCK`] while
+/// `GLOBAL_DISK_USAGE_TRACKER`'s bytes limit is overridden, restoring the previous limit on drop
+/// (including unwind) before releasing the lock.
 #[cfg(test)]
-mod tmp_storage_oom_guard_tests {
+pub(crate) struct GlobalDiskQuotaGuard {
+    prev_limit: i64,
+    _guard: tokio::sync::RwLockWriteGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl GlobalDiskQuotaGuard {
+    pub(crate) fn acquire_blocking(limit: i64) -> Self {
+        let guard = SPILL_GLOBALS_LOCK.blocking_write();
+        Self::install(guard, limit)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn acquire(limit: i64) -> Self {
+        let guard = SPILL_GLOBALS_LOCK.write().await;
+        Self::install(guard, limit)
+    }
+
+    fn install(guard: tokio::sync::RwLockWriteGuard<'static, ()>, limit: i64) -> Self {
+        let prev_limit = crate::select::GLOBAL_DISK_USAGE_TRACKER.get_bytes_limit();
+        crate::select::GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(limit);
+        Self {
+            prev_limit,
+            _guard: guard,
+        }
+    }
+}
+
+#[cfg(test)]
+impl SpillGlobalsAccess for GlobalDiskQuotaGuard {}
+
+#[cfg(test)]
+impl Drop for GlobalDiskQuotaGuard {
+    fn drop(&mut self) {
+        crate::select::GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(self.prev_limit);
+    }
+}
+
+/// Private lock serializing tests that mutate process-wide observability/logging/config globals
+/// (`tidb_log` level/sinks, `tidb_base::config` global config, `StmtSummaryByDigestMap`,
+/// `QueryLogMaxLen`) against tests that read them (e.g., `ExecStmt::finish_execute_stmt`,
+/// `log_slow_query`, `summary_stmt`, `format_sql`, stmt-summary retrievers).
+///
+/// Kept private to `testutil` so all mutators restore state on drop under the exclusive write
+/// lock and readers share the read lock concurrently.
+#[cfg(test)]
+static OBSERVE_GLOBALS_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// Shared read fixture for tests that read process-wide observability/logging/config globals.
+#[cfg(test)]
+pub(crate) struct ObserveGlobalsFixture {
+    _guard: tokio::sync::RwLockReadGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl ObserveGlobalsFixture {
+    pub(crate) async fn acquire() -> Self {
+        Self {
+            _guard: OBSERVE_GLOBALS_LOCK.read().await,
+        }
+    }
+
+    pub(crate) fn acquire_blocking() -> Self {
+        Self {
+            _guard: OBSERVE_GLOBALS_LOCK.blocking_read(),
+        }
+    }
+}
+
+/// Test fixture wrapping [`crate::adapter::ExecStmt`] with an [`ObserveGlobalsFixture`] read
+/// guard so `exec` / `point_get` / `finish_execute_stmt` / `close_record_set` cannot race with
+/// concurrent tests that toggle global logger level, slow-log / stmt-summary config, or
+/// `QueryLogMaxLen`.
+#[cfg(test)]
+pub(crate) struct TestExecStmt {
+    pub(crate) stmt: crate::adapter::ExecStmt,
+    _obs: ObserveGlobalsFixture,
+}
+
+#[cfg(test)]
+impl TestExecStmt {
+    pub(crate) async fn new(
+        sql: String,
+        plan: Option<Plan>,
+        is: Option<crate::glue::InfoSchemaRef>,
+    ) -> Self {
+        let obs = ObserveGlobalsFixture::acquire().await;
+        Self {
+            stmt: crate::adapter::ExecStmt::new(sql, plan, is),
+            _obs: obs,
+        }
+    }
+
+    pub(crate) fn new_blocking(
+        sql: String,
+        plan: Option<Plan>,
+        is: Option<crate::glue::InfoSchemaRef>,
+    ) -> Self {
+        let obs = ObserveGlobalsFixture::acquire_blocking();
+        Self {
+            stmt: crate::adapter::ExecStmt::new(sql, plan, is),
+            _obs: obs,
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TestExecStmt {
+    type Target = crate::adapter::ExecStmt;
+
+    fn deref(&self) -> &Self::Target {
+        &self.stmt
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for TestExecStmt {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.stmt
+    }
+}
+
+/// RAII guard that holds the exclusive write lock on [`OBSERVE_GLOBALS_LOCK`] while installing a
+/// process-wide `tidb_log` `MemorySink` at `level` (with an in-memory slow-query sink so tests
+/// never create a stray `tidb-slow.log` file on disk). Restores the previous global log level on
+/// drop (including unwind) before releasing the lock.
+#[cfg(test)]
+pub(crate) struct ProcessLoggerGuard {
+    sink: Arc<tidb_log::sink::MemorySink>,
+    prev_level: tidb_base::structured_log::LogLevel,
+    _guard: tokio::sync::RwLockWriteGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl ProcessLoggerGuard {
+    pub(crate) async fn install(level: &str) -> Self {
+        let guard = OBSERVE_GLOBALS_LOCK.write().await;
+        let prev_level = tidb_log::get_level();
+        let sink = tidb_log::sink::MemorySink::new();
+        let slow_sink = tidb_log::sink::MemorySink::new();
+        let cfg = tidb_base::config::LogConfig {
+            level: level.to_owned(),
+            format: "text".to_owned(),
+            disable_timestamp: false,
+            disable_error_verbose: true,
+            ..tidb_base::config::LogConfig::default()
+        };
+        tidb_log::init_logger_with_slow_query_sink(
+            &cfg,
+            "",
+            Arc::clone(&sink) as _,
+            slow_sink as _,
+        )
+        .unwrap();
+        Self {
+            sink,
+            prev_level,
+            _guard: guard,
+        }
+    }
+
+    pub(crate) fn sink(&self) -> &Arc<tidb_log::sink::MemorySink> {
+        &self.sink
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProcessLoggerGuard {
+    fn drop(&mut self) {
+        let _ = tidb_log::set_level_enum(self.prev_level);
+    }
+}
+
+/// RAII guard that holds the exclusive write lock on [`OBSERVE_GLOBALS_LOCK`] while mutating
+/// `tidb_base::config` global configuration, restoring the full previous snapshot on drop
+/// (including unwind) before releasing the lock.
+#[cfg(test)]
+pub(crate) struct GlobalConfigGuard {
+    prev: tidb_base::config::Config,
+    _guard: tokio::sync::RwLockWriteGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl GlobalConfigGuard {
+    pub(crate) fn update_blocking(f: impl FnOnce(&mut tidb_base::config::Config)) -> Self {
+        let guard = OBSERVE_GLOBALS_LOCK.blocking_write();
+        Self::install(guard, f)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn update(f: impl FnOnce(&mut tidb_base::config::Config)) -> Self {
+        let guard = OBSERVE_GLOBALS_LOCK.write().await;
+        Self::install(guard, f)
+    }
+
+    fn install(
+        guard: tokio::sync::RwLockWriteGuard<'static, ()>,
+        f: impl FnOnce(&mut tidb_base::config::Config),
+    ) -> Self {
+        let prev = (**tidb_base::config::get_global_config()).clone();
+        tidb_base::config::update_global(f);
+        Self {
+            prev,
+            _guard: guard,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for GlobalConfigGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.clone();
+        tidb_base::config::update_global(|c| *c = prev);
+    }
+}
+
+/// RAII guard that holds the exclusive write lock on [`OBSERVE_GLOBALS_LOCK`] while mutating the
+/// process-wide `StmtSummaryByDigestMap` (clearing and optionally lowering `max_stmt_count`),
+/// restoring the default capacity (`3000`) and clearing the map on drop (including unwind) before
+/// releasing the lock.
+#[cfg(test)]
+pub(crate) struct StmtSummaryMapGuard {
+    _guard: tokio::sync::RwLockWriteGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl StmtSummaryMapGuard {
+    const DEFAULT_MAX_STMT_COUNT: u32 = 3000;
+
+    pub(crate) fn acquire_blocking() -> Self {
+        let guard = OBSERVE_GLOBALS_LOCK.blocking_write();
+        tidb_observe::stmtsummary::StmtSummaryByDigestMap.clear();
+        Self { _guard: guard }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn acquire() -> Self {
+        let guard = OBSERVE_GLOBALS_LOCK.write().await;
+        tidb_observe::stmtsummary::StmtSummaryByDigestMap.clear();
+        Self { _guard: guard }
+    }
+
+    pub(crate) fn set_max_stmt_count(&self, count: u32) -> Result<(), Error> {
+        tidb_observe::stmtsummary::StmtSummaryByDigestMap.set_max_stmt_count(count)
+    }
+}
+
+#[cfg(test)]
+impl Drop for StmtSummaryMapGuard {
+    fn drop(&mut self) {
+        let _ = tidb_observe::stmtsummary::StmtSummaryByDigestMap
+            .set_max_stmt_count(Self::DEFAULT_MAX_STMT_COUNT);
+        tidb_observe::stmtsummary::StmtSummaryByDigestMap.clear();
+    }
+}
+
+/// RAII guard that holds the exclusive write lock on [`OBSERVE_GLOBALS_LOCK`] while mutating the
+/// process-wide `QueryLogMaxLen` atomic, restoring its previous value on drop (including unwind)
+/// before releasing the lock.
+#[cfg(test)]
+pub(crate) struct QueryLogMaxLenGuard {
+    prev: i32,
+    _guard: tokio::sync::RwLockWriteGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl QueryLogMaxLenGuard {
+    pub(crate) fn acquire_blocking(value: i32) -> Self {
+        let guard = OBSERVE_GLOBALS_LOCK.blocking_write();
+        let prev =
+            tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.swap(value, Ordering::SeqCst);
+        Self {
+            prev,
+            _guard: guard,
+        }
+    }
+
+    pub(crate) fn set(&self, value: i32) {
+        tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.store(value, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+impl Drop for QueryLogMaxLenGuard {
+    fn drop(&mut self) {
+        tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.store(self.prev, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod global_test_fixtures_tests {
     use super::*;
 
     #[tokio::test]
-    async fn tmp_storage_oom_off_guard_restores_flag() {
+    async fn tmp_storage_oom_off_guard_restores_flag_and_blocks_readers() {
         let guard = TmpStorageOomOffGuard::acquire().await;
         assert!(
             !tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.load(Ordering::SeqCst)
         );
+        assert!(
+            SPILL_GLOBALS_LOCK.try_read().is_err(),
+            "exclusive write guard must block SpillGlobalsFixture readers"
+        );
         drop(guard);
-        let _r = TMP_STORAGE_OOM_LOCK.read().await;
-        assert!(tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.load(Ordering::SeqCst));
+        let t1 = tokio::spawn(async {
+            let _r = SpillGlobalsFixture::acquire().await;
+            assert!(
+                tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.load(Ordering::SeqCst)
+            );
+        });
+        let t2 = tokio::spawn(async {
+            let _r = SpillGlobalsFixture::acquire().await;
+            assert!(
+                tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.load(Ordering::SeqCst)
+            );
+        });
+        t1.await.unwrap();
+        t2.await.unwrap();
+    }
+
+    #[test]
+    fn global_disk_quota_guard_restores_limit_on_unwind() {
+        let before = {
+            let _r = SpillGlobalsFixture::acquire_blocking();
+            crate::select::GLOBAL_DISK_USAGE_TRACKER.get_bytes_limit()
+        };
+        let res = std::panic::catch_unwind(|| {
+            let _guard = GlobalDiskQuotaGuard::acquire_blocking(512);
+            assert_eq!(
+                crate::select::GLOBAL_DISK_USAGE_TRACKER.get_bytes_limit(),
+                512
+            );
+            assert!(SPILL_GLOBALS_LOCK.try_read().is_err());
+            panic!("simulated test failure");
+        });
+        assert!(res.is_err());
+        let _r = SpillGlobalsFixture::acquire_blocking();
+        assert_eq!(
+            crate::select::GLOBAL_DISK_USAGE_TRACKER.get_bytes_limit(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn process_logger_guard_restores_level_and_blocks_observe_readers() {
+        let before = {
+            let _r = ObserveGlobalsFixture::acquire().await;
+            tidb_log::get_level()
+        };
+        let guard = ProcessLoggerGuard::install("debug").await;
+        assert_eq!(
+            tidb_log::get_level(),
+            tidb_base::structured_log::LogLevel::Debug
+        );
+        assert!(
+            OBSERVE_GLOBALS_LOCK.try_read().is_err(),
+            "ProcessLoggerGuard must block ObserveGlobalsFixture / TestExecStmt readers"
+        );
+        drop(guard);
+        let _r = ObserveGlobalsFixture::acquire().await;
+        assert_eq!(tidb_log::get_level(), before);
+    }
+
+    #[test]
+    fn global_config_and_query_log_max_len_guards_restore_on_unwind() {
+        let (before_persistent, before_max_len) = {
+            let _r = ObserveGlobalsFixture::acquire_blocking();
+            (
+                tidb_base::config::get_global_config()
+                    .instance
+                    .stmt_summary_enable_persistent,
+                tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.load(Ordering::SeqCst),
+            )
+        };
+        let res = std::panic::catch_unwind(|| {
+            let _cfg = GlobalConfigGuard::update_blocking(|c| {
+                c.instance.stmt_summary_enable_persistent = !before_persistent;
+            });
+            assert_eq!(
+                tidb_base::config::get_global_config()
+                    .instance
+                    .stmt_summary_enable_persistent,
+                !before_persistent
+            );
+            panic!("simulated config test panic");
+        });
+        assert!(res.is_err());
+
+        let res = std::panic::catch_unwind(|| {
+            let max_len = QueryLogMaxLenGuard::acquire_blocking(6);
+            assert_eq!(
+                tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.load(Ordering::SeqCst),
+                6
+            );
+            max_len.set(0);
+            assert_eq!(
+                tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.load(Ordering::SeqCst),
+                0
+            );
+            panic!("simulated QueryLogMaxLen test panic");
+        });
+        assert!(res.is_err());
+
+        let _r = ObserveGlobalsFixture::acquire_blocking();
+        assert_eq!(
+            tidb_base::config::get_global_config()
+                .instance
+                .stmt_summary_enable_persistent,
+            before_persistent
+        );
+        assert_eq!(
+            tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.load(Ordering::SeqCst),
+            before_max_len
+        );
     }
 }
