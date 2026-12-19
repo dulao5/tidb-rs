@@ -1154,7 +1154,9 @@ impl ExecStmt {
         sc.mpp_query_ts.store(0, Ordering::SeqCst);
         sc.mpp_allocated_task_id.store(0, Ordering::SeqCst);
         sc.mpp_allocated_gather_id.store(0, Ordering::SeqCst);
-        // ReadFromTableCacheCounter: cached tables are D06.4's (not on the new stack).
+        if sc.read_from_table_cache.load(Ordering::Relaxed) {
+            tidb_metrics::read_from_table_cache_inc();
+        }
         // Fair locking counters: the write path. a.Ctx.ReportUsageStats(): telemetry.
     }
 

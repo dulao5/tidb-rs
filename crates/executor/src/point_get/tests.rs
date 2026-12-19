@@ -352,10 +352,13 @@ async fn locks_and_unported_paths_stop_at_their_blocks() {
     gp.index_info = Some(Arc::new(gidx));
     assert!(build(&mut s, gp).await.is_ok());
 
-    // Cached table: D06.4 part 2.
+    // Cached table with no InfoSchema attached: Go `getCacheTable` reports ErrTableNotExists.
     let ct = tweak(|t| t.table_cache_status_type = tidb_model::TableCacheStatusEnable);
     let err = build(&mut s, plan(&ct, &[0], 5)).await.err().unwrap();
-    assert_eq!(blocked_by(&err), Some("D06.4"));
+    assert!(
+        tidb_infoschema::error::ErrTableNotExists.equal(&err),
+        "expected ErrTableNotExists without InfoSchema, got {err}"
+    );
 
     // Local temporary table under tidb_snapshot: Go's error.
     let lt = tweak(|t| t.temp_table_type = tidb_model::TempTableLocal);
