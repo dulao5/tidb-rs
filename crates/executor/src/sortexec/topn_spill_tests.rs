@@ -147,7 +147,7 @@ fn gen_chunks_and_expected(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_topn_with_quota(
+async fn build_topn_with_quota(
     chunks: Vec<Chunk>,
     schema: &Schema,
     offset: u64,
@@ -156,7 +156,15 @@ fn build_topn_with_quota(
     max_chunk_size: isize,
     quota_bytes: i64,
     pool: Option<ExecPool>,
-) -> (TopNExec, ExecCtx, Arc<Tracker>, Arc<Tracker>, Arc<Tracker>) {
+) -> (
+    TopNExec,
+    ExecCtx,
+    Arc<Tracker>,
+    Arc<Tracker>,
+    Arc<Tracker>,
+    crate::testutil::SpillGlobalsFixture,
+) {
+    let spill = crate::testutil::SpillGlobalsFixture::acquire().await;
     let mut vars = SessionVars::new(Box::new(NoGlobals));
     vars.init_chunk_size = max_chunk_size as i64;
     vars.max_chunk_size = max_chunk_size as i64;
@@ -215,7 +223,7 @@ fn build_topn_with_quota(
         ..PhysicalLimit::default()
     };
     let topn = new_top_n_exec(sort, limit, concurrency);
-    (topn, ctx, sess_root, stmt_mem, stmt_disk)
+    (topn, ctx, sess_root, stmt_mem, stmt_disk, spill)
 }
 
 async fn drain_topn(
@@ -246,7 +254,6 @@ async fn drain_topn(
 /// Tests Stage 1 (`loadChunksUntilTotalLimit`) spill + multi-way merge + `Offset`/`Count` parity.
 #[test]
 fn topn_stage1_spill_and_offset_count_parity() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -260,8 +267,8 @@ fn topn_stage1_spill_and_offset_count_parity() {
 
     rt.block_on(async move {
         // Offset=50, Count=400 (totalLimit=450) -> Stage 1 loads ~450 rows (~100 KB), exceeding 32 KB quota.
-        let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) =
-            build_topn_with_quota(chunks, &schema, 50, 400, 4, 32, 32 << 10, Some(pool));
+        let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) =
+            build_topn_with_quota(chunks, &schema, 50, 400, 4, 32, 32 << 10, Some(pool)).await;
         topn.open(&ctx).await.unwrap();
         let got = drain_topn(&ctx, &mut topn).await.unwrap();
 
@@ -288,7 +295,6 @@ fn topn_stage1_spill_and_offset_count_parity() {
 /// (`in_memory_then_spill_flag = false`, retaining offset-skip logic).
 #[test]
 fn topn_stage2_spill_preserves_offset_and_results() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -320,8 +326,8 @@ fn topn_stage2_spill_preserves_offset_and_results() {
     rt.block_on(async move {
         // totalLimit = 10 + 50 = 60 rows (~16 KB fits in 40 KB quota during Stage 1);
         // Stage 2 appends ~3*60 = 180+ rows (~55 KB) before compaction -> triggers spill in Stage 2!
-        let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) =
-            build_topn_with_quota(chunks, &schema, 10, 50, 2, 32, 40 << 10, Some(pool));
+        let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) =
+            build_topn_with_quota(chunks, &schema, 10, 50, 2, 32, 40 << 10, Some(pool)).await;
         topn.open(&ctx).await.unwrap();
         let got = drain_topn(&ctx, &mut topn).await.unwrap();
 
@@ -350,7 +356,6 @@ fn topn_stage2_spill_preserves_offset_and_results() {
 /// WITHOUT re-skipping `offset` or losing/duplicating equal keys across the boundary.
 #[test]
 fn topn_mid_output_spill_sets_in_memory_then_spill_flag_and_preserves_equal_keys() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -380,8 +385,8 @@ fn topn_mid_output_spill_sets_in_memory_then_spill_flag_and_preserves_equal_keys
 
     rt.block_on(async move {
         // Quota 128 KB: full 200 rows (~45 KB) easily fit in memory during Stage 1 & 2.
-        let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) =
-            build_topn_with_quota(chunks, &schema, 15, 120, 2, 20, 128 << 10, Some(pool));
+        let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) =
+            build_topn_with_quota(chunks, &schema, 15, 120, 2, 20, 128 << 10, Some(pool)).await;
         topn.open(&ctx).await.unwrap();
 
         let mut got = Vec::new();
@@ -501,7 +506,6 @@ fn topn_generate_results_when_spill_only_once_offset_boundaries() {
 /// reference row-for-row, and trackers zero cleanly after `close()`.
 #[test]
 fn topn_spill_peak_memory_backpressure_steal_and_no_steal() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let (fts, schema) = two_col_schema();
     // 120 chunks * 32 rows = 3,840 rows (~850 KB total); quota = 48 KB -> many spill rounds.
     let (chunks, expected_all) = gen_chunks_and_expected(&fts, 120, 32, 180);
@@ -527,7 +531,7 @@ fn topn_spill_peak_memory_backpressure_steal_and_no_steal() {
 
         rt.block_on(async move {
             let quota = 48 << 10;
-            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) = build_topn_with_quota(
+            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) = build_topn_with_quota(
                 chunks_copy,
                 &schema_clone,
                 25,
@@ -536,7 +540,8 @@ fn topn_spill_peak_memory_backpressure_steal_and_no_steal() {
                 32,
                 quota,
                 Some(pool),
-            );
+            )
+            .await;
             topn.open(&ctx).await.unwrap();
             let got = drain_topn(&ctx, &mut topn).await.unwrap();
 
@@ -571,7 +576,6 @@ fn topn_spill_peak_memory_backpressure_steal_and_no_steal() {
 /// aborts with `ErrQueryInterrupted` (`1317`).
 #[test]
 fn topn_kill_signal_during_spill_heap_returns_1317() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -583,8 +587,8 @@ fn topn_kill_signal_during_spill_heap_returns_1317() {
     let (chunks, _) = gen_chunks_and_expected(&fts, 2, 32, 64);
 
     rt.block_on(async move {
-        let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) =
-            build_topn_with_quota(chunks, &schema, 0, 32, 2, 32, 1 << 20, Some(pool));
+        let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) =
+            build_topn_with_quota(chunks, &schema, 0, 32, 2, 32, 1 << 20, Some(pool)).await;
         let err = test_kill_signal_in_top_n(&ctx, &mut topn)
             .await
             .expect_err("TestKillSignalInTopN must return ErrQueryInterrupted");
@@ -601,7 +605,6 @@ fn topn_kill_signal_during_spill_heap_returns_1317() {
 /// Tests `< 10%` threshold fallback to `8175` AND `tidb_enable_tmp_storage_on_oom = OFF -> 8175`.
 #[test]
 fn topn_below_10pct_and_oom_off_return_8175() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -616,7 +619,7 @@ fn topn_below_10pct_and_oom_off_return_8175() {
     rt.block_on(async move {
         // Subcase 1: external tracker holds 96% of 100 KB quota, TopN holds < 10% -> fallback 8175.
         {
-            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) = build_topn_with_quota(
+            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) = build_topn_with_quota(
                 chunks_a,
                 &schema,
                 0,
@@ -625,7 +628,8 @@ fn topn_below_10pct_and_oom_off_return_8175() {
                 16,
                 100 << 10,
                 Some(pool.clone()),
-            );
+            )
+            .await;
             let ext = new_tracker(702, -1);
             ext.attach_to(&sess_mem).unwrap();
             ext.consume(96 << 10).unwrap();
@@ -646,8 +650,8 @@ fn topn_below_10pct_and_oom_off_return_8175() {
 
         // Subcase 2: tidb_enable_tmp_storage_on_oom = OFF -> 8175 without spilling.
         {
-            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) =
-                build_topn_with_quota(chunks_b, &schema, 0, 200, 2, 32, 32 << 10, Some(pool));
+            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) =
+                build_topn_with_quota(chunks_b, &schema, 0, 200, 2, 32, 32 << 10, Some(pool)).await;
             topn.set_enable_tmp_storage_on_oom_for_test(false);
             topn.open(&ctx).await.unwrap();
             let err = drain_topn(&ctx, &mut topn)
@@ -667,7 +671,6 @@ fn topn_below_10pct_and_oom_off_return_8175() {
 /// dropping a `next()` future mid-execution (subsequent `next()` errors rather than replaying).
 #[test]
 fn topn_drop_without_close_and_dropped_next_future_guard() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -682,7 +685,7 @@ fn topn_drop_without_close_and_dropped_next_future_guard() {
     rt.block_on(async move {
         // Subcase 1: drop without Close after pulling 1 chunk from spilled TopN.
         {
-            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) = build_topn_with_quota(
+            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) = build_topn_with_quota(
                 chunks_a,
                 &schema,
                 0,
@@ -691,7 +694,8 @@ fn topn_drop_without_close_and_dropped_next_future_guard() {
                 32,
                 32 << 10,
                 Some(pool.clone()),
-            );
+            )
+            .await;
             {
                 topn.open(&ctx).await.unwrap();
                 let mut req = new_first_chunk(&topn);
@@ -706,8 +710,8 @@ fn topn_drop_without_close_and_dropped_next_future_guard() {
 
         // Subcase 2: drop a `next()` future mid-await -> subsequent `next()` returns interrupted error.
         {
-            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) =
-                build_topn_with_quota(chunks_b, &schema, 0, 200, 2, 32, 32 << 10, Some(pool));
+            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) =
+                build_topn_with_quota(chunks_b, &schema, 0, 200, 2, 32, 32 << 10, Some(pool)).await;
             topn.open(&ctx).await.unwrap();
             let mut req = new_first_chunk(&topn);
 
@@ -746,7 +750,6 @@ fn topn_drop_without_close_and_dropped_next_future_guard() {
 /// Stage 1 so only 1 disk file exists and `fill_from_spill_only_once` must skip `offset` rows).
 #[test]
 fn topn_spill_only_once_via_next_with_offset() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -762,8 +765,8 @@ fn topn_spill_only_once_via_next_with_offset() {
     let (chunks, expected_all) = gen_chunks_and_expected(&fts, 6, 32, 180);
 
     rt.block_on(async move {
-        let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) =
-            build_topn_with_quota(chunks, &schema, 45, 200, 2, 32, 36 << 10, Some(pool));
+        let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) =
+            build_topn_with_quota(chunks, &schema, 45, 200, 2, 32, 36 << 10, Some(pool)).await;
         topn.open(&ctx).await.unwrap();
         let got = drain_topn(&ctx, &mut topn).await.unwrap();
 
@@ -786,7 +789,6 @@ fn topn_spill_only_once_via_next_with_offset() {
 /// spill, and huge `Offset = u64::MAX - 5` (no `u64`/`isize` overflow panic or wrap).
 #[test]
 fn topn_spill_true_tied_keys_primary_desc_nulls_and_offset_past_end() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -839,7 +841,7 @@ fn topn_spill_true_tied_keys_primary_desc_nulls_and_offset_past_end() {
                     cloned
                 })
                 .collect();
-            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) = build_topn_with_quota(
+            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) = build_topn_with_quota(
                 chunks_copy,
                 &schema,
                 50,
@@ -848,7 +850,8 @@ fn topn_spill_true_tied_keys_primary_desc_nulls_and_offset_past_end() {
                 32,
                 32 << 10,
                 Some(pool.clone()),
-            );
+            )
+            .await;
             // Override by_items to single key `col0 DESC` so ties are true full-key ties.
             topn.sort.by_items = vec![ByItems {
                 expr: Expr::Column((*schema.columns[0]).clone()).into_ref(),
@@ -877,7 +880,7 @@ fn topn_spill_true_tied_keys_primary_desc_nulls_and_offset_past_end() {
                     cloned
                 })
                 .collect();
-            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) = build_topn_with_quota(
+            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) = build_topn_with_quota(
                 chunks_copy,
                 &schema,
                 5000,
@@ -886,7 +889,8 @@ fn topn_spill_true_tied_keys_primary_desc_nulls_and_offset_past_end() {
                 32,
                 32 << 10,
                 Some(pool.clone()),
-            );
+            )
+            .await;
             topn.open(&ctx).await.unwrap();
             let got = drain_topn(&ctx, &mut topn).await.unwrap();
             assert!(topn.is_spill_triggered_for_test());
@@ -899,7 +903,7 @@ fn topn_spill_true_tied_keys_primary_desc_nulls_and_offset_past_end() {
 
         // Subcase 3: Huge `Offset = u64::MAX - 5, Count = 10` does not overflow or panic.
         {
-            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) = build_topn_with_quota(
+            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) = build_topn_with_quota(
                 chunks,
                 &schema,
                 u64::MAX - 5,
@@ -908,7 +912,8 @@ fn topn_spill_true_tied_keys_primary_desc_nulls_and_offset_past_end() {
                 32,
                 32 << 10,
                 Some(pool),
-            );
+            )
+            .await;
             topn.open(&ctx).await.unwrap();
             let got = drain_topn(&ctx, &mut topn).await.unwrap();
             assert!(got.is_empty());
@@ -925,7 +930,6 @@ fn topn_spill_true_tied_keys_primary_desc_nulls_and_offset_past_end() {
 /// unbinding, tracker zeroing, and identical results across runs.
 #[test]
 fn topn_apply_reopen_and_reopen_without_close_under_spill() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -937,8 +941,8 @@ fn topn_apply_reopen_and_reopen_without_close_under_spill() {
     let (chunks, expected_all) = gen_chunks_and_expected(&fts, 45, 32, 180);
 
     rt.block_on(async move {
-        let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) =
-            build_topn_with_quota(chunks, &schema, 20, 200, 2, 32, 32 << 10, Some(pool));
+        let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) =
+            build_topn_with_quota(chunks, &schema, 20, 200, 2, 32, 32 << 10, Some(pool)).await;
 
         // Run 1: open -> drain -> close
         topn.open(&ctx).await.unwrap();
@@ -973,7 +977,6 @@ fn topn_apply_reopen_and_reopen_without_close_under_spill() {
 /// silently suppressed.
 #[test]
 fn topn_retired_action_does_not_suppress_parent_8175_and_count_zero() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -988,8 +991,8 @@ fn topn_retired_action_does_not_suppress_parent_8175_and_count_zero() {
     rt.block_on(async move {
         // Subcase 1: Count == 0 under tiny quota (8 bytes, where quota / 10 == 0).
         {
-            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) =
-                build_topn_with_quota(chunks_a, &schema, 0, 0, 2, 16, 8, Some(pool.clone()));
+            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) =
+                build_topn_with_quota(chunks_a, &schema, 0, 0, 2, 16, 8, Some(pool.clone())).await;
             topn.open(&ctx).await.unwrap();
             let got = drain_topn(&ctx, &mut topn).await.unwrap();
             assert!(got.is_empty());
@@ -1011,8 +1014,9 @@ fn topn_retired_action_does_not_suppress_parent_8175_and_count_zero() {
 
         // Subcase 2: Spilled TopN enters MultiWayMerge -> parent operator exceeding quota gets 8175.
         {
-            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) =
-                build_topn_with_quota(chunks_b, &schema, 10, 200, 2, 32, 32 << 10, Some(pool));
+            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) =
+                build_topn_with_quota(chunks_b, &schema, 10, 200, 2, 32, 32 << 10, Some(pool))
+                    .await;
             topn.open(&ctx).await.unwrap();
             let mut req = new_first_chunk(&topn);
             topn.next(&ctx, &mut req).await.unwrap();
@@ -1042,7 +1046,6 @@ fn topn_retired_action_does_not_suppress_parent_8175_and_count_zero() {
 /// the 10% spill threshold).
 #[test]
 fn topn_disk_quota_exceeded_and_oom_log_action_8001() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     struct QuotaErrAction {
         base: BaseOOMAction,
     }
@@ -1081,7 +1084,7 @@ fn topn_disk_quota_exceeded_and_oom_log_action_8001() {
     rt.block_on(async move {
         // Subcase 1: tiny 512 B disk quota -> returns "Out Of Quota For Local Temporary Space!".
         {
-            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) = build_topn_with_quota(
+            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) = build_topn_with_quota(
                 chunks_a,
                 &schema,
                 0,
@@ -1090,7 +1093,8 @@ fn topn_disk_quota_exceeded_and_oom_log_action_8001() {
                 32,
                 32 << 10,
                 Some(pool.clone()),
-            );
+            )
+            .await;
             stmt_disk.set_bytes_limit(512);
             stmt_disk.set_action_on_exceed(Some(Arc::new(QuotaErrAction {
                 base: BaseOOMAction::default(),
@@ -1113,8 +1117,9 @@ fn topn_disk_quota_exceeded_and_oom_log_action_8001() {
         // Subcase 2: `LogOnExceed` (tidb_mem_oom_action = LOG) when TopN is < 10% of quota logs
         // and succeeds without returning 8175.
         {
-            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) =
-                build_topn_with_quota(chunks_b, &schema, 0, 100, 2, 16, 100 << 10, Some(pool));
+            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) =
+                build_topn_with_quota(chunks_b, &schema, 0, 100, 2, 16, 100 << 10, Some(pool))
+                    .await;
             let logged = Arc::new(AtomicBool::new(false));
             let logged_hook = Arc::clone(&logged);
             let log_action = LogOnExceed::new(77);
@@ -1152,7 +1157,6 @@ fn topn_disk_quota_exceeded_and_oom_log_action_8001() {
 ///    `wait_for_in_spilling_finish()` before detaching trackers.
 #[test]
 fn topn_stage2_worker_error_kill_and_concurrent_close_while_spilling() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     struct HookedChunkSource {
         base: BaseExecutorV2,
         chunks: Vec<Chunk>,
@@ -1372,8 +1376,9 @@ fn topn_stage2_worker_error_kill_and_concurrent_close_while_spilling() {
         let closed_ok = AtomicUsize::new(0);
         for use_close in [true, false] {
             let (chunks, _) = gen_chunks_and_expected(&fts, 60, 32, 180);
-            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk) =
-                build_topn_with_quota(chunks, &schema, 0, 500, 4, 32, 32 << 10, Some(pool.clone()));
+            let (mut topn, ctx, sess_mem, _stmt_mem, stmt_disk, _spill) =
+                build_topn_with_quota(chunks, &schema, 0, 500, 4, 32, 32 << 10, Some(pool.clone()))
+                    .await;
             topn.open(&ctx).await.unwrap();
             let mut req = new_first_chunk(&topn);
             {

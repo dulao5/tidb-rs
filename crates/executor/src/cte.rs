@@ -1519,6 +1519,7 @@ mod tests {
     }
 
     fn make_quota_exec_ctx(
+        _access: &impl crate::testutil::SpillGlobalsAccess,
         quota: i64,
     ) -> (
         ExecCtx,
@@ -1553,12 +1554,13 @@ mod tests {
     async fn d0110_sp8_cte_write_phase_spill_normal_recursive_and_distinct() {
         // 1. Normal (non-recursive) CTE write-phase spill.
         {
-            let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+            let spill = crate::testutil::SpillGlobalsFixture::acquire().await;
             let batches: Vec<Vec<Option<i64>>> = (0..30)
                 .map(|b| (0..100).map(|j| Some(b * 100 + j)).collect())
                 .collect();
             let expected: Vec<Option<i64>> = (0..3000).map(Some).collect();
-            let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) = make_quota_exec_ctx(16 << 10);
+            let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) =
+                make_quota_exec_ctx(&spill, 16 << 10);
             let lease = CteStorageLease::open(vec![new_field_type(TypeLonglong)], 100).unwrap();
             let producer = Arc::new(AsyncMutex::new(CteProducer::new(CteProducerInit {
                 seed_exec: Some(Box::new(MockIntExec::new(batches, 100))),
@@ -1593,10 +1595,11 @@ mod tests {
 
         // 2. Recursive UNION ALL CTE multi-iteration spill (25 iterations * 100 rows = 2500 rows).
         {
-            let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+            let spill = crate::testutil::SpillGlobalsFixture::acquire().await;
             let seed: Vec<Option<i64>> = (0..100).map(Some).collect();
             let mut expected: Vec<Option<i64>> = (0..2500).map(Some).collect();
-            let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) = make_quota_exec_ctx(16 << 10);
+            let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) =
+                make_quota_exec_ctx(&spill, 16 << 10);
             let lease = CteStorageLease::open(vec![new_field_type(TypeLonglong)], 100).unwrap();
             let rec = MockRecStepExec::new(Arc::clone(lease.iter_in_tbl()), 100, |x| {
                 if x + 100 < 2500 { Some(x + 100) } else { None }
@@ -1636,9 +1639,10 @@ mod tests {
 
         // 3. Recursive UNION DISTINCT CTE spill with deduplication across iterations.
         {
-            let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+            let spill = crate::testutil::SpillGlobalsFixture::acquire().await;
             let seed: Vec<Option<i64>> = (0..100).map(Some).collect();
-            let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) = make_quota_exec_ctx(16 << 10);
+            let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) =
+                make_quota_exec_ctx(&spill, 16 << 10);
             let lease = CteStorageLease::open(vec![new_field_type(TypeLonglong)], 100).unwrap();
             // Advance by 50 each step (50% overlap per iteration) up to 2000 -> distinct 0..2000.
             let rec = MockRecStepExec::new(Arc::clone(lease.iter_in_tbl()), 100, |x| {
@@ -1679,11 +1683,12 @@ mod tests {
 
         // 4. EnableTmpStorageOnOOM = OFF returns 8175 cleanly.
         {
-            let _off = crate::testutil::TmpStorageOomOffGuard::acquire().await;
+            let off = crate::testutil::TmpStorageOomOffGuard::acquire().await;
             let batches: Vec<Vec<Option<i64>>> = (0..40)
                 .map(|b| (0..100).map(|j| Some(b * 100 + j)).collect())
                 .collect();
-            let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) = make_quota_exec_ctx(16 << 10);
+            let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) =
+                make_quota_exec_ctx(&off, 16 << 10);
             let lease = CteStorageLease::open(vec![new_field_type(TypeLonglong)], 100).unwrap();
             let producer = Arc::new(AsyncMutex::new(CteProducer::new(CteProducerInit {
                 seed_exec: Some(Box::new(MockIntExec::new(batches, 100))),
@@ -1736,7 +1741,7 @@ mod tests {
             let pool = rt.pool().clone();
 
             rt.block_on(async move {
-                let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+                let spill = crate::testutil::SpillGlobalsFixture::acquire().await;
                 let batches: Vec<Vec<Option<i64>>> = (0..40)
                     .map(|b| (0..100).map(|j| Some(b * 100 + j)).collect())
                     .collect();
@@ -1746,7 +1751,7 @@ mod tests {
                 // materialization (0 write-phase spill).
                 let quota: i64 = 512 << 10;
                 let (mut ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) =
-                    make_quota_exec_ctx(quota);
+                    make_quota_exec_ctx(&spill, quota);
                 ctx.pool = Some(pool);
                 let lease =
                     CteStorageLease::open(vec![new_field_type(TypeLonglong)], 100).unwrap();
@@ -1829,11 +1834,11 @@ mod tests {
     /// to `p.memTracker`).
     #[tokio::test]
     async fn issue_1291_recursive_union_distinct_2mb_quota_spills_without_8175() {
-        let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+        let spill = crate::testutil::SpillGlobalsFixture::acquire().await;
         let total: i64 = 50_000;
         let max_chunk_size: isize = 32;
         let seed: Vec<Option<i64>> = vec![Some(1)];
-        let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) = make_quota_exec_ctx(2 << 20);
+        let (ctx, type_ctx, sess_mem, stmt_mem, stmt_disk) = make_quota_exec_ctx(&spill, 2 << 20);
         let lease =
             CteStorageLease::open(vec![new_field_type(TypeLonglong)], max_chunk_size as usize)
                 .unwrap();
