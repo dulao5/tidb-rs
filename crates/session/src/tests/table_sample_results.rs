@@ -432,5 +432,5 @@ fn table_sample_temporary_tables() {
     assert!(rows.is_empty());
     let err = run_text(&mut s, "select * from tl tablesample regions()").unwrap_err();
     assert_eq!(err.code(), 1235, "{err}");
-    assert!(err.to_string().starts_with("[blocked-by:D06.4]"), "{err}");
+    assert!(err.to_string().starts_with("[blocked-by:X]"), "{err}");
 }

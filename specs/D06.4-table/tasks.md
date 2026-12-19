@@ -16,18 +16,18 @@ spec：[spec.md](spec.md)。状态截至 2026-11-14：第 1 部分进行中（�
 
 tracker 豁免理由写 "D06.4 part 2"。
 
-- 分区表：`tables/partition.go` 全部（`newPartitionedTable` 在第 1 部分是只做检查的桩，见 spec §3）、`BuildPartitionTableScanFromInfos`
+- [x] 分区表：`tables/partition.go`（A3 `#958`/`#960`/`#963` + `#1158`，77 移植 + 13 `go-exception` = 90/90）；`BuildPartitionTableScanFromInfos` 仅 TiFlash 调用（`plan_to_pb.go:314`），已移交 `DEF.MPP`
 - 缓存表：`tables/cache.go`、`tables/state_remote.go`（详细设计与已定方案 A 的 C1–C4 切片见 [cached-table-spec.md](cached-table-spec.md) §2.1、§6）：
   - [x] C1 读侧核心状态机（24 移植 + 11 写路径桩）、无内部 SQL 会话的 `mysql.table_cache_meta` KV 承载、`ImmutableKvCache`、`ControlRuntime` 隔离接线、InfoSchema 生命周期与系统变量/指标同步
   - [x] C2 `get_cache_table`、`CacheTableSnapshot`、`PointGet` / `BatchPointGet` 接线、`WithReturnCommitTS` 契约与 `ReadFromTableCacheCounter`
   - [x] C3 `LogicalUnionScan` / `PhysicalUnionScan` / `UnionScanExec`（`memTableReader`/`memIndexReader`/`memIndexLookUpReader`）缓存表范围与索引扫描、`IndexJoin` 内侧支持及全套 Go 对齐集成测试
-  - [ ] C4 `#559` 对照 Go TiDB `v8.5.8` 性能基准测试与报告（未达目标再单独开列存缓存 spec）
-- 临时表：`temptable/*`、`TempTableFromMeta`（桩）、`TemporaryTable.*`、`Allocators` 的 `AllocatorContext`
-- 索引读取辅助函数（索引读取路径，D10.2 / D12.1 用）：`index.GenIndexKey`、`getIndexedValue`、`FetchValues`、`fetchIndexRow`、`NeedRestoredData`、`BuildRowcodecColInfoForIndexColumns`、`BuildFieldTypesForIndexColumns`、`TryAppendCommonHandleRowcodecColInfos`、`GenIndexValueFromIndex`
-- 部分索引条件（规划器用）：`ExtractColumnsFromCondition`、`DedupIndexColumns`、`extractColumnsFromExpr`
-- `RowWithCols`（需要会话的 `Txn`，D05.3）、`IterRecords`、`tryDecodeColumnFromCommonHandle`（只被 `IterRecords` 调用）
-- SHOW COLUMNS：`NewColDesc`、`ColDescFieldNames`
-- 默认值表达式：`EvalColDefaultExpr`、`getColDefaultExprValue`（桩，等 `EvalSimpleAst`，D09.2）
+  - [x] C4 `#559` 对照 Go TiDB `v8.5.8` 性能基准测试与报告（见 `docs/perf/cached-table-benchmark.md`；9 类查询 × 10k/100k × t=1/t=8 全量 36/36 超越 Go，无需另开列存缓存 spec）
+- [x] 临时表：`temptable/*`、`TempTableFromMeta`、`TemporaryTable.*`、`Allocators` 的 `AllocatorContext` — 读侧临时表已按 Go `distsql.go:393-396` 作为 dummy reader 处理（`crates/executor/src/distsql.rs:235-293`），不发 TiKV 请求；其余均为写侧/DDL（`CREATE TEMPORARY TABLE` / `tblsession`），已改标 `X`
+- [x] 索引读取辅助函数：`index.GenIndexKey`、`BuildRowcodecColInfoForIndexColumns`、`BuildFieldTypesForIndexColumns`、`TryAppendCommonHandleRowcodecColInfos` 已移植；`getIndexedValue`、`FetchValues`、`fetchIndexRow`、`NeedRestoredData`、`GenIndexValueFromIndex` 经核查均仅由写路径/DDL/Lightning/`mutation_checker` 调用，已标 `go-exception: X`
+- [x] 部分索引条件：`ExtractColumnsFromCondition`、`DedupIndexColumns`、`extractColumnsFromExpr` 经核查仅由 DDL 部分索引回填调用（`ddl/index.go:3977,3981`、`ddl/copr/copr_ctx.go`），已标 `go-exception: X`
+- [x] `RowWithCols`（0 非测试调用方）、`IterRecords`（仅 `ddl/testutil/testutil.go:88`）：已标 `go-exception: X`
+- [x] SHOW COLUMNS：`NewColDesc`、`ColDescFieldNames`（B3-2 SHOW2 已移植）
+- [x] 默认值表达式：`EvalColDefaultExpr`、`getColDefaultExprValue` 已保持 `blocked-by:D09.2` 桩并在 `func_blocks.tsv` 移交 `D09.2`
 
 ## 从 P1 继承
 

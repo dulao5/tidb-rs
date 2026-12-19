@@ -38,6 +38,46 @@ use crate::table::{
 };
 use crate::util::generatedexpr;
 
+// go-exception: X checkDataForModifyColumn (DDL only, D06.4 spec §1.2)
+// go-exception: X asIndex (write path only, D06.4 spec §1.2)
+// go-exception: X GetWritableIndexByName (write path only, D06.4 spec §1.2)
+// go-exception: X TableCommon.WritableConstraint (write path only, D06.4 spec §1.2)
+// go-exception: X TableCommon.UpdateRecord (write path only, D06.4 spec §1.2)
+// go-exception: X TableCommon.updateRecord (write path only, D06.4 spec §1.2)
+// go-exception: X TableCommon.rebuildUpdateRecordIndices (write path only, D06.4 spec §1.2)
+// go-exception: X addTemporaryTable (write path temporary table tracking, D06.4 spec §1.2)
+// go-exception: X handleTempTableSize (write path temporary table size cap, D06.4 spec §1.2)
+// go-exception: X checkTempTableSize (write path temporary table size cap, D06.4 spec §1.2)
+// go-exception: X TableCommon.AddRecord (write path only, D06.4 spec §1.2)
+// go-exception: X TableCommon.addRecord (write path only, D06.4 spec §1.2)
+// go-exception: X genIndexKeyStrs (write path duplicate-key error helper, D06.4 spec §1.2)
+// go-exception: X TableCommon.addIndices (write path only, D06.4 spec §1.2)
+// go-exception: X RowWithCols (0 non-test callers in Go pkg/, D06.4 close-out)
+// go-exception: X TableCommon.RemoveRecord (write path only, D06.4 spec §1.2)
+// go-exception: X TableCommon.removeRecord (write path only, D06.4 spec §1.2)
+// go-exception: X TableCommon.removeRowData (write path only, D06.4 spec §1.2)
+// go-exception: X TableCommon.removeRowIndices (write path only, D06.4 spec §1.2)
+// go-exception: X TableCommon.buildIndexForRow (write path only, D06.4 spec §1.2)
+// go-exception: X IterRecords (only called by Go ddl/testutil/testutil.go:88, D06.4 close-out)
+// go-exception: X AllocHandle (write path only, D06.4 spec §1.2)
+// go-exception: X AllocHandleIDs (write path only, D06.4 spec §1.2)
+// go-exception: X OverflowShardBits (write path only, D06.4 spec §1.2)
+// go-exception: X getDuplicateError (write path only, D06.4 spec §1.2)
+// go-exception: X sequenceCommon.GetSequenceBaseEndRound (sequence mutation write path, D06.4 spec §1.2)
+// go-exception: X TableCommon.GetSequenceNextVal (sequence mutation write path, D06.4 spec §1.2)
+// go-exception: X TableCommon.SetSequenceVal (sequence mutation write path, D06.4 spec §1.2)
+// go-exception: X sequenceCommon.getOffset (sequence mutation write path, D06.4 spec §1.2)
+// go-exception: X TableCommon.GetSequenceID (read-path LASTVAL inlined in crates/session/src/sessionexpr.rs via TableInfo.id)
+// go-exception: X TableCommon.GetSequenceCommon (test-only helper per Go tables.go:1771)
+// go-exception: X getSequenceAllocator (sequence mutation write path, D06.4 spec §1.2)
+// go-exception: X TemporaryTable.GetAutoIDAllocator (write-path temp-table holder, Go tblsession/table.go:53,182)
+// go-exception: X TemporaryTable.SetModified (write-path temp-table holder, D06.4 close-out)
+// go-exception: X TemporaryTable.GetModified (write-path temp-table holder, D06.4 close-out)
+// go-exception: X TemporaryTable.GetStats (write-path temp-table holder, D06.4 close-out)
+// go-exception: X TemporaryTable.GetSize (write-path temp-table holder, D06.4 close-out)
+// go-exception: X TemporaryTable.SetSize (write-path temp-table holder, D06.4 close-out)
+// go-exception: X TemporaryTable.GetMeta (write-path temp-table holder, D06.4 close-out)
+
 /// TableCommon is shared by both Table and partition.
 /// NOTE: when copying this struct, use Copy() to clear its columns cache.
 #[derive(Clone)]
@@ -889,7 +929,7 @@ pub fn set_pb_columns_default_value(
 }
 
 /// TempTableFromMeta builds a TempTable from model.TableInfo.
-// glue: stub of TempTableFromMeta, blocked-by:D06.4 (part 2: temporary tables)
+// glue: stub of TempTableFromMeta, blocked-by:X (write-path temp-table session state; read-side temporary tables use dummy readers per Go distsql.go:393-396 / crates/executor/src/distsql.rs:235-293)
 pub fn temp_table_from_meta(_tbl_info: &TableInfo) -> Result<(), Error> {
-    Err(tidb_base::blocked::blocked("D06.4", "temporary tables"))
+    Err(tidb_base::blocked::blocked("X", "temp-table write state"))
 }

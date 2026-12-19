@@ -501,7 +501,7 @@ fn produce_dec(
     f: &BuiltinFunc,
     res: MyDecimal,
 ) -> Result<Option<MyDecimal>, Error> {
-    let (res, err) = produce_dec_with_specified_tp(&type_ctx(ctx), res, &f.tp);
+    let (res, err) = produce_dec_with_specified_tp(&ctx.type_ctx_ref(), res, &f.tp);
     if let Err(e) = err {
         err_ctx(ctx).handle_error(e)?;
     }

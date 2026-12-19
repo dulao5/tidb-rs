@@ -395,7 +395,7 @@ async fn boundaries_stop_at_their_blocks() {
     s.vars.enable_point_get_cache = true;
     let mut e = build(&mut s, plan(&lt, &[1])).await.unwrap();
     let err = rows(&mut *e, &s).await.unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D06.4"));
+    assert_eq!(blocked_by(&err), Some("X"));
     s.vars.enable_point_get_cache = false;
 }
 
