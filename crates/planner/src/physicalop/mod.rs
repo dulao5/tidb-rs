@@ -141,6 +141,7 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
             .downcast_ref::<crate::core::physical_plans::PhysicalShuffleReceiverStub>()
             .is_some_and(|s| s.data_source.as_deref().is_some_and(physical_plan_reads_kv)),
         PhysicalKind::Selection
+        | PhysicalKind::UnionScan
         | PhysicalKind::Projection
         | PhysicalKind::Limit
         | PhysicalKind::Sort

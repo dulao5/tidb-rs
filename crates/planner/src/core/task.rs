@@ -116,6 +116,7 @@ pub fn attach2_task(ctx: &PlanCtx<'_>, p: PhysicalPlanRef, tasks: &[Task]) -> Re
         PhysicalKind::IndexJoin => attach2_task_index_join(ctx, p, tasks),
         PhysicalKind::UnionAll => attach2_task_union_all(ctx, p, tasks),
         PhysicalKind::Window => attach2_task_window(ctx, p, tasks),
+        PhysicalKind::UnionScan => attach2_task_union_scan(ctx, p, tasks),
         PhysicalKind::Expand => attach2_task_expand(ctx, p, tasks),
         PhysicalKind::PointGet | PhysicalKind::BatchPointGet => {
             panic!("runtime error: invalid memory address or nil pointer dereference")
@@ -2429,6 +2430,73 @@ fn attach2_task_window(
     }
     let t = tasks[0].convert_to_root_task(ctx)?;
     Ok(attach_plan2_task(p, t))
+}
+
+/// Attach2Task implements PhysicalPlan interface (`task.go:103`).
+// go: PhysicalUnionScan.Attach2Task L1 [M-CTX, M-PLAN]
+fn attach2_task_union_scan(
+    ctx: &PlanCtx<'_>,
+    mut p: PhysicalPlanRef,
+    tasks: &[Task],
+) -> Result<Task, Error> {
+    // We need to pull the projection under unionScan upon unionScan.
+    // Since the projection only prunes columns, it's ok to put it upon unionScan.
+    if let Some(plan0) = tasks[0].plan()
+        && plan0.kind() == PhysicalKind::Selection
+        && let Some(grandchild) = plan0.children().first()
+        && grandchild.kind() == PhysicalKind::Projection
+    {
+        // Convert unionScan->selection->projection to projection->unionScan->selection.
+        let mut sel = Arc::clone(plan0);
+        let mut pj = Arc::clone(grandchild);
+        let pj_children = pj.children().to_vec();
+        make_mut_plan(&mut sel).set_children(pj_children);
+        let stats = plan0.stats_info().cloned();
+        {
+            let pm = make_mut_plan(&mut p);
+            pm.set_children(vec![sel]);
+            pm.base_physical_mut().plan.set_stats(stats);
+        }
+        let mut t0 = tasks[0].clone();
+        if let Task::Root(rt) = &mut t0 {
+            rt.set_plan(Arc::clone(&p));
+        }
+        make_mut_plan(&mut pj).set_children(vec![p]);
+        return attach2_task(ctx, pj, &[t0]);
+    }
+    if let Some(plan0) = tasks[0].plan()
+        && plan0.kind() == PhysicalKind::Projection
+    {
+        // Convert unionScan->projection to projection->unionScan, because unionScan can't handle
+        // projection as its children.
+        let mut pj = Arc::clone(plan0);
+        let pj_children = pj.children().to_vec();
+        let stats = plan0.stats_info().cloned();
+        {
+            let pm = make_mut_plan(&mut p);
+            pm.set_children(pj_children.clone());
+            pm.base_physical_mut().plan.set_stats(stats);
+        }
+        let mut t0 = tasks[0].clone();
+        if let Task::Root(rt) = &mut t0
+            && let Some(first) = pj_children.into_iter().next()
+        {
+            rt.set_plan(first);
+        }
+        let us_task = crate::physicalop::base_physical_plan::attach2_task(ctx, p, &[t0])?;
+        if let Some(us_plan) = us_task.plan() {
+            make_mut_plan(&mut pj).set_children(vec![Arc::clone(us_plan)]);
+        }
+        return attach2_task(ctx, pj, &[us_task]);
+    }
+    if let Some(plan0) = tasks[0].plan() {
+        let stats = plan0.stats_info().cloned();
+        make_mut_plan(&mut p)
+            .base_physical_mut()
+            .plan
+            .set_stats(stats);
+    }
+    crate::physicalop::base_physical_plan::attach2_task(ctx, p, tasks)
 }
 
 #[cfg(test)]

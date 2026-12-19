@@ -353,6 +353,14 @@ impl Executor for UnionExec {
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }
+    // glue: M-IFACE
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    // glue: M-IFACE
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
     fn base_mut(&mut self) -> &mut BaseExecutorV2 {
         &mut self.base
     }

@@ -434,6 +434,17 @@ pub fn index_merge_reader_explain_info(p: &PhysicalIndexMergeReader) -> String {
     str_s
 }
 
+/// ExplainInfo implements Plan interface (`explain.go:391`).
+// go: PhysicalUnionScan.ExplainInfo L1 [M-CTX]
+pub fn union_scan_explain_info(
+    p: &crate::core::physical_plans::PhysicalUnionScan,
+    ctx: &PlanCtx<'_>,
+) -> String {
+    let ectx = ctx.eval_ctx();
+    let s = sorted_explain_expression_list(&*ectx, &p.conditions);
+    String::from_utf8_lossy(&s).into_owned()
+}
+
 /// ExplainInfo implements Plan interface.
 // go: PhysicalSelection.ExplainInfo L1 [M-CTX]
 pub fn selection_explain_info(p: &PhysicalSelection, ctx: &PlanCtx<'_>) -> String {

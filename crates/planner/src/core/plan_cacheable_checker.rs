@@ -845,6 +845,7 @@ pub fn is_physical_plan_cacheable(
         PhysicalKind::PointGet
         | PhysicalKind::BatchPointGet
         | PhysicalKind::Selection
+        | PhysicalKind::UnionScan
         | PhysicalKind::Projection
         | PhysicalKind::Limit
         | PhysicalKind::MaxOneRow

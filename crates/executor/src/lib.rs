@@ -64,6 +64,7 @@ pub mod infoschema_reader;
 pub mod internal;
 pub mod join;
 pub mod keydecoder;
+pub mod mem_reader;
 pub mod memtable_reader;
 pub mod metrics;
 pub mod pipelined_window;
@@ -87,6 +88,7 @@ pub mod stmtsummary;
 pub mod table_reader;
 #[cfg(any(test, feature = "test-util"))]
 pub mod testutil;
+pub mod union_scan;
 pub mod unionexec;
 pub mod utils;
 pub mod window;
