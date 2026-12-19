@@ -10724,8 +10724,7 @@ impl<'ast> PlanBuilder<'ast> {
                     || ErrFieldNotInGroupBy.equal(&err)
                     || ErrMixOfGroupFuncAndFields.equal(&err)
                     || ErrViewNoExplain.equal(&err)
-                    || ErrNotSupportedYet.equal(&err)
-                    || tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied.equal(&err);
+                    || ErrNotSupportedYet.equal(&err);
                 if !preserve {
                     return Err(ErrViewInvalid.gen_with_stack_by_args(go_args![
                         db_name.o.clone(),
