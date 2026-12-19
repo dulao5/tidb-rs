@@ -21,6 +21,8 @@ use tidb_base::blocked::blocked;
 use tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied;
 use tidb_base::go_args;
 use tidb_base::gostd::json::{self as gojson, Value as GoJsonValue};
+use tidb_base::gostd::time::{self as gotime, Location};
+use tidb_base::mysql;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::mut_row_from_types;
 use tidb_execdetails::execdetails::RuntimeStats;
@@ -34,21 +36,29 @@ use tidb_infoschema::memtables::{
     TableMetricTables, TablePartitions, TablePlacementPolicies, TableProcesslist, TableProfiling,
     TableReferConst, TableResourceGroups, TableRunawayWatches, TableSchemaPrivileges,
     TableSchemata, TableSequences, TableStatistics, TableStorageStats, TableTablePrivileges,
-    TableTables, TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
-    TableTiKVRegionPeers, TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary,
-    TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+    TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions, TableTiDBHotRegionsHistory,
+    TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx, TableTiKVRegionPeers,
+    TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes,
+    TableUserPrivileges, TableVariablesInfo, TableViews,
 };
 use tidb_memory::tracker::new_tracker;
-use tidb_model::TableInfo;
+use tidb_model::{ColumnInfo, TableInfo};
 use tidb_planner::PhysicalPlan;
 use tidb_planner::core::memtable_predicate_extractor::{
-    ClusterTableExtractor, TableStorageStatsExtractor, TikvRegionPeersExtractor,
+    ClusterTableExtractor, HotRegionsHistoryTableExtractor, TableStorageStatsExtractor,
+    TikvRegionPeersExtractor,
 };
 use tidb_planner::core::physical_plans::PhysicalMemTable;
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::varsutil::tidb_opt_on;
-use tidb_store::driver::helper::{Helper, PdRegionInfo};
-use tidb_types::datum::{Datum, new_int_datum, new_string_datum};
+use tidb_store::driver::helper::{
+    Helper, HistoryHotRegion, HistoryHotRegions, HistoryHotRegionsRequest, PdRegionInfo,
+    RegionTableInfo, TableInfoWithKeyRange, fetch_history_hot_regions_from_node,
+};
+use tidb_types::datum::{
+    Datum, new_float64_datum, new_int_datum, new_string_datum, new_time_datum,
+};
+use tidb_types::time::{from_go_time, new_time};
 
 use crate::cluster_info::{
     ClusterServerInfo, ClusterTopologyInput, INTERNAL_HTTP_TIMEOUT, filter_cluster_server_info,
@@ -56,10 +66,10 @@ use crate::cluster_info::{
 };
 
 use crate::exec::ExecCtx;
-use crate::glue::SessionContext;
+use crate::glue::{InfoSchemaRef, SessionContext};
 use crate::infoschema_reader::{
     DDLJobsReaderExec, DeadlocksTableRetriever, HugeMemTableRetriever, MemTableRetriever,
-    TableStorageStatsRetriever, TiDBTrxTableRetriever, build_runaway_watches_rows,
+    TableStorageStatsRetriever, TiDBTrxTableRetriever, adjust_columns, build_runaway_watches_rows,
     build_servers_info_rows, build_user_attributes_rows, build_variables_info_rows,
 };
 use crate::internal::exec::executor::{
@@ -108,6 +118,8 @@ pub(crate) enum Retriever {
     TikvRegionPeers(Box<TikvRegionPeersRetriever>),
     /// `tableStorageStatsRetriever` (`D12.13` `CSD2b`: `INFORMATION_SCHEMA.TABLE_STORAGE_STATS`).
     TableStorageStats(Box<TableStorageStatsRetriever>),
+    /// `hotRegionsHistoryRetriver` (`D12.13` `CSD4`: `INFORMATION_SCHEMA.TIDB_HOT_REGIONS_HISTORY`).
+    HotRegionsHistory(Box<HotRegionsHistoryRetriever>),
     /// Test-only retriever double for verifying `MemTableReaderExec.Close` stats registration.
     #[cfg(test)]
     CustomStats {
@@ -129,7 +141,8 @@ impl Retriever {
             | Retriever::Deadlocks(_)
             | Retriever::ClusterConfig(_)
             | Retriever::TikvRegionPeers(_)
-            | Retriever::TableStorageStats(_) => DummyCloser.close(),
+            | Retriever::TableStorageStats(_)
+            | Retriever::HotRegionsHistory(_) => DummyCloser.close(),
             #[cfg(test)]
             Retriever::CustomStats {
                 closed, close_err, ..
@@ -154,7 +167,8 @@ impl Retriever {
             | Retriever::Deadlocks(_)
             | Retriever::ClusterConfig(_)
             | Retriever::TikvRegionPeers(_)
-            | Retriever::TableStorageStats(_) => DummyCloser.get_runtime_stats(),
+            | Retriever::TableStorageStats(_)
+            | Retriever::HotRegionsHistory(_) => DummyCloser.get_runtime_stats(),
             #[cfg(test)]
             Retriever::CustomStats { stats, .. } => stats.as_ref().map(|s| s.clone_stats()),
         }
@@ -223,6 +237,7 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
             | TableTiDBServersInfo
             | TableTiKVStoreStatus
             | TableTiKVRegionStatus
+            | TableTiDBHotRegions
             | TableClusterInfo
             | TableAnalyzeStatus
             | TableAttributes
@@ -635,6 +650,55 @@ pub async fn build_mem_table(
         }));
     }
 
+    if v.table.name.o.as_str() == TableTiDBHotRegionsHistory {
+        if sctx.txn_valid_and_internal().0 {
+            sctx.activate_txn().await?;
+        }
+        let is = sctx
+            .get_txn_info_schema()
+            .or_else(|| sctx.get_info_schema())
+            .ok_or_else(|| tidb_base::errors::new("InfoSchema is not available"))?;
+        let plan_ctx = sctx.get_plan_ctx();
+        let store = sctx.get_store();
+        let vars = sctx.get_session_vars();
+        let has_process_priv = tidb_planner::core::logical_plan_builder::has_priv(
+            plan_ctx.privilege_manager.as_deref(),
+            &vars.active_roles,
+            mysql::ProcessPriv,
+        );
+        let time_zone = vars
+            .time_zone
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(gotime::local);
+        let extractor = v
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<HotRegionsHistoryTableExtractor>())
+            .cloned()
+            .unwrap_or_default();
+        let retriever = Retriever::HotRegionsHistory(Box::new(HotRegionsHistoryRetriever::new(
+            Arc::clone(&v.table),
+            v.columns.clone(),
+            extractor,
+            is,
+            store,
+            has_process_priv,
+            time_zone,
+        )));
+        return Ok(Box::new(MemTableReaderExec {
+            base: new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            table: Arc::clone(&v.table),
+            retriever,
+        }));
+    }
+
     // glue: blocked-by:D12.13 (the retrievers of the other memory tables)
     Err(blocked("D12.13", "a memory table (buildMemTable)"))
 }
@@ -671,6 +735,7 @@ impl Executor for MemTableReaderExec {
             Retriever::Deadlocks(r) => r.retrieve().await?,
             Retriever::TikvRegionPeers(r) => r.retrieve().await?,
             Retriever::TableStorageStats(r) => r.retrieve().await?,
+            Retriever::HotRegionsHistory(r) => r.retrieve(ctx).await?,
             Retriever::ClusterConfig(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
             #[cfg(test)]
             Retriever::CustomStats { .. } => Vec::new(),
@@ -1041,6 +1106,401 @@ impl TikvRegionPeersRetriever {
         }
         Ok(rows)
     }
+}
+
+const HOT_REGIONS_HISTORY_BATCH_SIZE: usize = 256;
+
+/// `hotRegionsResult` (`pkg/executor/memtable_reader.go:612-616`).
+#[derive(Debug)]
+struct HotRegionsResult {
+    _addr: String,
+    messages: Option<HistoryHotRegions>,
+    err: Option<Error>,
+}
+
+/// `hotRegionsResponseHeap` (`pkg/executor/memtable_reader.go:618-646`).
+#[derive(Debug, Default)]
+struct HotRegionsResponseHeap(Vec<HotRegionsResult>);
+
+impl HotRegionsResponseHeap {
+    /// `hotRegionsResponseHeap.Len` (`pkg/executor/memtable_reader.go:620-622`).
+    // go: hotRegionsResponseHeap.Len L1
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// `hotRegionsResponseHeap.Less` (`pkg/executor/memtable_reader.go:624-630`).
+    // go: hotRegionsResponseHeap.Less L1
+    fn less(&self, i: usize, j: usize) -> bool {
+        let lhs = &self.0[i].messages.as_ref().unwrap().history_hot_region[0];
+        let rhs = &self.0[j].messages.as_ref().unwrap().history_hot_region[0];
+        if lhs.update_time != rhs.update_time {
+            return lhs.update_time < rhs.update_time;
+        }
+        lhs.hot_degree < rhs.hot_degree
+    }
+
+    /// `hotRegionsResponseHeap.Swap` (`pkg/executor/memtable_reader.go:632-634`).
+    // go: hotRegionsResponseHeap.Swap L1
+    fn swap(&mut self, i: usize, j: usize) {
+        self.0.swap(i, j);
+    }
+
+    /// `hotRegionsResponseHeap.Push` (`pkg/executor/memtable_reader.go:636-638`).
+    // go: hotRegionsResponseHeap.Push L1
+    fn push(&mut self, x: HotRegionsResult) {
+        self.0.push(x);
+    }
+
+    /// `hotRegionsResponseHeap.Pop` (`pkg/executor/memtable_reader.go:640-646`).
+    // go: hotRegionsResponseHeap.Pop L1
+    fn pop(&mut self) -> Option<HotRegionsResult> {
+        self.0.pop()
+    }
+
+    // glue: Go container/heap.Init over Len/Less/Swap
+    fn heap_init(&mut self) {
+        let n = self.len();
+        for i in (0..n / 2).rev() {
+            self.sift_down(i, n);
+        }
+    }
+
+    // glue: Go container/heap.Push over Push/Less/Swap
+    fn heap_push(&mut self, x: HotRegionsResult) {
+        self.push(x);
+        let idx = self.len() - 1;
+        self.sift_up(idx);
+    }
+
+    // glue: Go container/heap.Pop over Pop/Less/Swap
+    fn heap_pop(&mut self) -> Option<HotRegionsResult> {
+        let n = self.len();
+        if n == 0 {
+            return None;
+        }
+        let last = n - 1;
+        self.swap(0, last);
+        self.sift_down(0, last);
+        self.pop()
+    }
+
+    // glue: container/heap.up
+    fn sift_up(&mut self, mut j: usize) {
+        while j > 0 {
+            let i = (j - 1) / 2;
+            if !self.less(j, i) {
+                break;
+            }
+            self.swap(i, j);
+            j = i;
+        }
+    }
+
+    // glue: container/heap.down
+    fn sift_down(&mut self, i0: usize, n: usize) {
+        let mut i = i0;
+        loop {
+            let j1 = 2 * i + 1;
+            if j1 >= n {
+                break;
+            }
+            let mut j = j1;
+            let j2 = j1 + 1;
+            if j2 < n && self.less(j2, j1) {
+                j = j2;
+            }
+            if !self.less(j, i) {
+                break;
+            }
+            self.swap(i, j);
+            i = j;
+        }
+    }
+}
+
+/// `hotRegionsHistoryRetriver` (`pkg/executor/memtable_reader.go:648-889`).
+pub(crate) struct HotRegionsHistoryRetriever {
+    table: Arc<TableInfo>,
+    columns: Vec<Arc<ColumnInfo>>,
+    is_drained: bool,
+    retrieving: bool,
+    heap: HotRegionsResponseHeap,
+    extractor: HotRegionsHistoryTableExtractor,
+    is: InfoSchemaRef,
+    store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    has_process_priv: bool,
+    time_zone: Arc<Location>,
+}
+
+impl HotRegionsHistoryRetriever {
+    // glue: constructor capturing session state in build_mem_table (N2)
+    pub(crate) fn new(
+        table: Arc<TableInfo>,
+        columns: Vec<Arc<ColumnInfo>>,
+        extractor: HotRegionsHistoryTableExtractor,
+        is: InfoSchemaRef,
+        store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+        has_process_priv: bool,
+        time_zone: Arc<Location>,
+    ) -> Self {
+        Self {
+            table,
+            columns,
+            is_drained: false,
+            retrieving: false,
+            heap: HotRegionsResponseHeap::default(),
+            extractor,
+            is,
+            store,
+            has_process_priv,
+            time_zone,
+        }
+    }
+
+    /// `hotRegionsHistoryRetriver.initialize` (`pkg/executor/memtable_reader.go:692-720`).
+    // go: hotRegionsHistoryRetriver.initialize L2 (uses DiagStorage::get_members/pd_http_urls and async join_all instead of Go channels, N2)
+    async fn initialize(&self) -> Result<Vec<HotRegionsResult>, Error> {
+        if !self.has_process_priv {
+            return Err(ErrSpecificAccessDenied.gen_with_stack_by_args(go_args!("PROCESS")));
+        }
+        let Some(diag) = self.store.as_ref().and_then(|s| s.diag_storage()) else {
+            return Err(tidb_base::errors::new(
+                "Information about hot region can be gotten only when the storage is TiKV",
+            ));
+        };
+        let pd_addrs = collect_pd_status_addrs(diag).await?;
+        if self.extractor.start_time == 0 {
+            return Err(tidb_base::errors::new(
+                "denied to scan hot regions, please specified the start time, such as `update_time > '2020-01-01 00:00:00'`",
+            ));
+        }
+        if self.extractor.end_time == 0 {
+            return Err(tidb_base::errors::new(
+                "denied to scan hot regions, please specified the end time, such as `update_time < '2020-01-01 00:00:00'`",
+            ));
+        }
+        let req = HistoryHotRegionsRequest {
+            start_time: self.extractor.start_time,
+            end_time: self.extractor.end_time,
+            region_ids: self.extractor.region_ids.clone(),
+            store_ids: self.extractor.store_ids.clone(),
+            peer_ids: self.extractor.peer_ids.clone(),
+            is_learners: self.extractor.is_learners.clone(),
+            is_leaders: self.extractor.is_leaders.clone(),
+            hot_region_type: Vec::new(),
+        };
+        self.start_retrieving(diag, &pd_addrs, &req).await
+    }
+
+    /// `hotRegionsHistoryRetriver.startRetrieving` (`pkg/executor/memtable_reader.go:722-770`).
+    // go: hotRegionsHistoryRetriver.startRetrieving L2 (concurrent per-PD HTTP fan-out via futures::future::join_all)
+    async fn start_retrieving(
+        &self,
+        diag: &dyn tidb_kv::diag::DiagStorage,
+        pd_addrs: &[String],
+        base_req: &HistoryHotRegionsRequest,
+    ) -> Result<Vec<HotRegionsResult>, Error> {
+        let mut futs = Vec::new();
+        for addr in pd_addrs {
+            for typ in &self.extractor.hot_region_types {
+                let mut req = base_req.clone();
+                req.hot_region_type = vec![typ.clone()];
+                let addr_owned = addr.clone();
+                futs.push(async move {
+                    match fetch_history_hot_regions_from_node(diag, &addr_owned, &req).await {
+                        Ok(messages) => HotRegionsResult {
+                            _addr: addr_owned,
+                            messages: Some(messages),
+                            err: None,
+                        },
+                        Err(err) => HotRegionsResult {
+                            _addr: addr_owned,
+                            messages: None,
+                            err: Some(err),
+                        },
+                    }
+                });
+            }
+        }
+        Ok(futures::future::join_all(futs).await)
+    }
+
+    /// `hotRegionsHistoryRetriver.retrieve` (`pkg/executor/memtable_reader.go:772-829`).
+    // go: hotRegionsHistoryRetriver.retrieve L2 (adjusts output columns to PhysicalMemTable projection, N2)
+    pub(crate) async fn retrieve(&mut self, ctx: &ExecCtx) -> Result<Vec<Vec<Datum>>, Error> {
+        if self.extractor.skip_request || self.is_drained {
+            return Ok(Vec::new());
+        }
+        if !self.retrieving {
+            self.retrieving = true;
+            let results = match self.initialize().await {
+                Ok(res) => res,
+                Err(err) => {
+                    self.is_drained = true;
+                    return Err(err);
+                }
+            };
+            self.heap = HotRegionsResponseHeap::default();
+            for res in results {
+                if let Some(err) = res.err {
+                    ctx.stmt.append_warning(err);
+                    continue;
+                }
+                if res
+                    .messages
+                    .as_ref()
+                    .is_none_or(|m| m.history_hot_region.is_empty())
+                {
+                    continue;
+                }
+                self.heap.push(res);
+            }
+            self.heap.heap_init();
+        }
+
+        let Some(store) = self
+            .store
+            .as_ref()
+            .filter(|s| s.diag_storage().is_some())
+            .cloned()
+        else {
+            return Err(tidb_base::errors::new(
+                "Information about hot region can be gotten only when the storage is TiKV",
+            ));
+        };
+        let tikv_helper = Helper::from_storage(store);
+        let tables = tikv_helper
+            .get_tables_info_with_key_range(&self.is, Some(&|dbs| tikv_helper.filter_mem_dbs(dbs)))
+            .await;
+
+        let mut final_rows = Vec::new();
+        while self.heap.len() > 0 && final_rows.len() < HOT_REGIONS_HISTORY_BATCH_SIZE {
+            let mut min_item = self.heap.heap_pop().unwrap();
+            let first = min_item
+                .messages
+                .as_mut()
+                .unwrap()
+                .history_hot_region
+                .remove(0);
+            let rows = self.get_hot_region_row_with_schema_info(
+                &first,
+                &tikv_helper,
+                &tables,
+                &self.time_zone,
+            );
+            final_rows.extend(rows);
+            if !min_item
+                .messages
+                .as_ref()
+                .unwrap()
+                .history_hot_region
+                .is_empty()
+            {
+                self.heap.heap_push(min_item);
+            }
+        }
+        self.is_drained = self.heap.len() == 0;
+        Ok(adjust_columns(&final_rows, &self.columns, &self.table))
+    }
+
+    /// `hotRegionsHistoryRetriver.getHotRegionRowWithSchemaInfo` (`pkg/executor/memtable_reader.go:831-889`).
+    // go: hotRegionsHistoryRetriver.getHotRegionRowWithSchemaInfo L1
+    fn get_hot_region_row_with_schema_info(
+        &self,
+        his_hot_region: &HistoryHotRegion,
+        tikv_helper: &Helper,
+        tables: &[TableInfoWithKeyRange],
+        _tz: &Arc<Location>,
+    ) -> Vec<Vec<Datum>> {
+        let region_info = PdRegionInfo {
+            id: his_hot_region.region_id as i64,
+            start_key: his_hot_region.start_key.clone(),
+            end_key: his_hot_region.end_key.clone(),
+            ..PdRegionInfo::default()
+        };
+        let mut regions = vec![&region_info];
+        let regions_table_infos: HashMap<i64, Vec<RegionTableInfo>> =
+            tikv_helper.parse_regions_table_infos(&mut regions, tables);
+
+        let mut rows = Vec::new();
+        if let Some(table_infos) = regions_table_infos.get(&(his_hot_region.region_id as i64)) {
+            for table_info in table_infos {
+                let ms = his_hot_region.update_time;
+                // Match Go memtable_reader.go:849-853: `time.UnixMilli` returns `time.Local` and
+                // `updateTimestamp.In(tz)` discards its return value, so `FromGoTime` takes the
+                // host-local wall clock regardless of the session `_tz`.
+                let update_ts = gotime::unix(
+                    ms.div_euclid(1000),
+                    ms.rem_euclid(1000) * gotime::MILLISECOND,
+                )
+                .in_loc(&gotime::local());
+                let update_time = new_time(from_go_time(&update_ts), mysql::TypeTimestamp, 0);
+                let (index_name_d, index_id_d) = if table_info.is_index
+                    && let Some(idx) = &table_info.index
+                {
+                    (
+                        new_string_datum(idx.name.o.to_uppercase()),
+                        new_int_datum(idx.id),
+                    )
+                } else {
+                    (Datum::default(), Datum::default())
+                };
+                rows.push(vec![
+                    new_time_datum(update_time),
+                    new_string_datum(table_info.db.name.o.to_uppercase()),
+                    new_string_datum(table_info.table.name.o.to_uppercase()),
+                    new_int_datum(table_info.table.id),
+                    index_name_d,
+                    index_id_d,
+                    new_int_datum(his_hot_region.region_id as i64),
+                    new_int_datum(his_hot_region.store_id as i64),
+                    new_int_datum(his_hot_region.peer_id as i64),
+                    new_int_datum(i64::from(his_hot_region.is_learner)),
+                    new_int_datum(i64::from(his_hot_region.is_leader)),
+                    new_string_datum(his_hot_region.hot_region_type.to_uppercase()),
+                    new_int_datum(his_hot_region.hot_degree),
+                    new_float64_datum(his_hot_region.flow_bytes),
+                    new_float64_datum(his_hot_region.key_rate),
+                    new_float64_datum(his_hot_region.query_rate),
+                ]);
+            }
+        }
+        rows
+    }
+}
+
+// glue: resolve per-PD host:port addresses from DiagStorage::get_members / pd_http_urls
+async fn collect_pd_status_addrs(
+    diag: &dyn tidb_kv::diag::DiagStorage,
+) -> Result<Vec<String>, Error> {
+    let strip_scheme = |u: &str| -> String {
+        u.trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_owned()
+    };
+    let mut addrs = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(members) = diag.get_members().await {
+        for m in members.members {
+            if let Some(u) = m.client_urls.first() {
+                let host = strip_scheme(u);
+                if !host.is_empty() && seen.insert(host.clone()) {
+                    addrs.push(host);
+                }
+            }
+        }
+    }
+    if addrs.is_empty() {
+        for u in diag.pd_http_urls().await.unwrap_or_default() {
+            let host = strip_scheme(&u);
+            if !host.is_empty() && seen.insert(host.clone()) {
+                addrs.push(host);
+            }
+        }
+    }
+    Ok(addrs)
 }
 
 #[cfg(test)]
@@ -1612,5 +2072,449 @@ mod tests {
             *mock.seen_paths.lock().unwrap(),
             vec!["/pd/api/v1/regions/store/2".to_owned()]
         );
+    }
+
+    #[tokio::test]
+    async fn csd4_hot_regions_and_history_retrievers() {
+        use std::sync::Mutex;
+        use tidb_infoschema::builder::new_builder;
+        use tidb_infoschema::infoschema_v2::{Ctx, new_data};
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMember, DiagPdMembers,
+            DiagRegionInfo, DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem,
+            DiagStorage, DiagStoreMeta,
+        };
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+        use tidb_model::{DBInfo, IndexInfo, StatePublic};
+        use tidb_parser::model::CIStr;
+        use tidb_planner::core::memtable_predicate_extractor::HotRegionsHistoryTableExtractor;
+
+        struct MockCsd4Store {
+            pd_http: HashMap<String, DiagHttpResponse>,
+            node_http: HashMap<String, Result<DiagHttpResponse, String>>,
+            regions: HashMap<u64, DiagRegionInfo>,
+            members: Vec<DiagPdMember>,
+            seen_nodes: Mutex<Vec<(String, String)>>,
+        }
+
+        impl DiagStorage for MockCsd4Store {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, region_id: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                let r = self.regions.get(&region_id).cloned();
+                Box::pin(async move { Ok(r) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                let m = DiagPdMembers {
+                    members: self.members.clone(),
+                    leader: self.members.first().cloned(),
+                };
+                Box::pin(async move { Ok(m) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(vec!["http://127.0.0.1:2379".to_owned()]) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                path: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                let resp = self.pd_http.get(path).cloned().unwrap_or(DiagHttpResponse {
+                    status: 404,
+                    body: b"not found".to_vec(),
+                });
+                Box::pin(async move { Ok(resp) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                addr: &'a str,
+                path: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                body: Option<&'a [u8]>,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                let body_str = body
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                self.seen_nodes
+                    .lock()
+                    .unwrap()
+                    .push((addr.to_owned(), path.to_owned()));
+                let typ = if body_str.contains("\"read\"") {
+                    "read"
+                } else {
+                    "write"
+                };
+                let key = format!("{addr}|{typ}");
+                let res = self.node_http.get(&key).cloned().unwrap_or_else(|| {
+                    Ok(DiagHttpResponse {
+                        status: 200,
+                        body: br#"{"history_hot_region":[]}"#.to_vec(),
+                    })
+                });
+                Box::pin(async move { res.map_err(tidb_base::errors::new) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+        }
+
+        impl Storage for MockCsd4Store {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "mock-csd4".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "mock-csd4".to_owned()
+            }
+            fn describe(&self) -> String {
+                "mock-csd4".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                Some(self)
+            }
+        }
+
+        // Build InfoSchema with test.t1 (id=100, index idx_a id=1).
+        let t1 = Arc::new(TableInfo {
+            id: 100,
+            dbid: 1,
+            name: CIStr::new("t1"),
+            state: StatePublic,
+            indices: Some(vec![Arc::new(IndexInfo {
+                id: 1,
+                name: CIStr::new("idx_a"),
+                state: StatePublic,
+                ..IndexInfo::default()
+            })]),
+            ..TableInfo::default()
+        });
+        let mut db = DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..DBInfo::default()
+        };
+        db.deprecated.tables = Some(vec![Arc::clone(&t1)]);
+        let mut builder = new_builder(None, None, new_data());
+        builder
+            .init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        let is: InfoSchemaRef = Arc::new(builder.build(u64::MAX).await);
+
+        let encode_mem_key = |raw: &[u8]| -> Vec<u8> {
+            let mut dst = Vec::new();
+            tidb_codec::bytes::encode_bytes(&mut dst, raw);
+            dst
+        };
+        let to_hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02X}")).collect() };
+
+        // Region 10: record range of t1 (id=100). Region 20: index 1 range of t1.
+        let rec_start_raw = tidb_tablecodec::tablecodec::encode_row_key(
+            100,
+            &tidb_kv::key::Handle::Int(tidb_kv::key::IntHandle(1)).encoded(),
+        );
+        let rec_end_raw = tidb_tablecodec::tablecodec::encode_row_key(
+            100,
+            &tidb_kv::key::Handle::Int(tidb_kv::key::IntHandle(100)).encoded(),
+        );
+        let idx_start_raw = tidb_tablecodec::tablecodec::encode_table_index_prefix(100, 1);
+        let idx_end_raw = tidb_tablecodec::tablecodec::encode_table_index_prefix(100, 2);
+
+        let rec_start_enc = encode_mem_key(&rec_start_raw);
+        let rec_end_enc = encode_mem_key(&rec_end_raw);
+        let idx_start_enc = encode_mem_key(&idx_start_raw);
+        let idx_end_enc = encode_mem_key(&idx_end_raw);
+
+        let mut regions = HashMap::new();
+        regions.insert(
+            10,
+            DiagRegionInfo {
+                id: 10,
+                start_key: rec_start_enc.clone(),
+                end_key: rec_end_enc.clone(),
+                leader_store_id: Some(1),
+            },
+        );
+        regions.insert(
+            20,
+            DiagRegionInfo {
+                id: 20,
+                start_key: idx_start_enc.clone(),
+                end_key: idx_end_enc.clone(),
+                leader_store_id: Some(1),
+            },
+        );
+
+        let mut pd_http = HashMap::new();
+        pd_http.insert(
+            "/pd/api/v1/hotspot/regions/read".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"as_leader":{"1":{"statistics":[{"region_id":10,"hot_degree":5,"flow_bytes":1234.5},{"region_id":999,"hot_degree":1,"flow_bytes":10}]}}}"#.to_vec(),
+            },
+        );
+        pd_http.insert(
+            "/pd/api/v1/hotspot/regions/write".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"as_leader":{"1":{"statistics":[{"region_id":20,"hot_degree":9,"flow_bytes":5678}]}}}"#.to_vec(),
+            },
+        );
+
+        let rec_sk_hex = to_hex(&rec_start_enc);
+        let rec_ek_hex = to_hex(&rec_end_enc);
+        let idx_sk_hex = to_hex(&idx_start_enc);
+        let idx_ek_hex = to_hex(&idx_end_enc);
+
+        let mut node_http = HashMap::new();
+        node_http.insert(
+            "pd1:2379|read".to_owned(),
+            Ok(DiagHttpResponse {
+                status: 200,
+                body: format!(
+                    r#"{{"history_hot_region":[{{"update_time":1700000002000,"region_id":10,"store_id":1,"peer_id":11,"is_learner":false,"is_leader":true,"hot_region_type":"read","hot_degree":7,"flow_bytes":100.5,"key_rate":20.0,"query_rate":5.0,"start_key":"{rec_sk_hex}","end_key":"{rec_ek_hex}"}}]}}"#
+                )
+                .into_bytes(),
+            }),
+        );
+        node_http.insert(
+            "pd2:2379|write".to_owned(),
+            Ok(DiagHttpResponse {
+                status: 200,
+                body: format!(
+                    r#"{{"history_hot_region":[{{"update_time":1700000001000,"region_id":20,"store_id":2,"peer_id":22,"is_learner":true,"is_leader":false,"hot_region_type":"write","hot_degree":3,"flow_bytes":250.0,"key_rate":30.0,"query_rate":6.0,"start_key":"{idx_sk_hex}","end_key":"{idx_ek_hex}"}}]}}"#
+                )
+                .into_bytes(),
+            }),
+        );
+        node_http.insert(
+            "pd2:2379|read".to_owned(),
+            Err("pd2 read timeout".to_owned()),
+        );
+
+        let store = Arc::new(MockCsd4Store {
+            pd_http,
+            node_http,
+            regions,
+            members: vec![
+                DiagPdMember {
+                    name: "pd1".into(),
+                    client_urls: vec!["http://pd1:2379".into()],
+                    ..DiagPdMember::default()
+                },
+                DiagPdMember {
+                    name: "pd2".into(),
+                    client_urls: vec!["http://pd2:2379".into()],
+                    ..DiagPdMember::default()
+                },
+            ],
+            seen_nodes: Mutex::new(Vec::new()),
+        });
+
+        // 1. TIDB_HOT_REGIONS via MemTableRetriever (missing region 999 skipped; read record + write index returned).
+        let hot_meta = Arc::clone(
+            is.table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new(TableTiDBHotRegions),
+            )
+            .await
+            .unwrap()
+            .meta(),
+        );
+        let mut hot_r = MemTableRetriever::new(
+            Arc::clone(&hot_meta),
+            hot_meta.columns.clone().unwrap_or_default(),
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        )
+        .with_storage(Some(Arc::clone(&store) as Arc<dyn Storage>), None);
+        let hot_rows = hot_r.retrieve().await.unwrap();
+        assert_eq!(hot_rows.len(), 2);
+        // Row 0: read on record of test.t1
+        assert_eq!(hot_rows[0][0].get_int64(), 100);
+        assert!(hot_rows[0][1].is_null() && hot_rows[0][4].is_null());
+        assert_eq!(hot_rows[0][2].get_string(), b"test");
+        assert_eq!(hot_rows[0][3].get_string(), b"t1");
+        assert_eq!(hot_rows[0][5].get_uint64(), 10);
+        assert_eq!(hot_rows[0][6].get_string(), b"read");
+        assert_eq!(hot_rows[0][7].get_int64(), 5);
+        assert_eq!(hot_rows[0][9].get_uint64(), 1234);
+        // Row 1: write on idx_a of test.t1
+        assert_eq!(hot_rows[1][0].get_int64(), 100);
+        assert_eq!(hot_rows[1][1].get_int64(), 1);
+        assert_eq!(hot_rows[1][4].get_string(), b"idx_a");
+        assert_eq!(hot_rows[1][5].get_uint64(), 20);
+        assert_eq!(hot_rows[1][6].get_string(), b"write");
+        assert_eq!(hot_rows[1][7].get_int64(), 9);
+        assert_eq!(hot_rows[1][9].get_uint64(), 5678);
+
+        // 2. TIDB_HOT_REGIONS_HISTORY: privilege denied (1227), missing start/end time, skip_request, and multi-PD heap merge + warning.
+        let hist_meta = Arc::clone(
+            is.table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new(TableTiDBHotRegionsHistory),
+            )
+            .await
+            .unwrap()
+            .meta(),
+        );
+        let all_cols = hist_meta.columns.clone().unwrap_or_default();
+        let sc = Arc::new(tidb_sessionctx::stmtctx::new_stmt_ctx());
+        let ctx = ExecCtx::new(Arc::clone(&sc));
+
+        let mut no_priv = HotRegionsHistoryRetriever::new(
+            Arc::clone(&hist_meta),
+            all_cols.clone(),
+            HotRegionsHistoryTableExtractor::default(),
+            Arc::clone(&is),
+            Some(Arc::clone(&store) as Arc<dyn Storage>),
+            false,
+            gotime::utc(),
+        );
+        let priv_err = no_priv.retrieve(&ctx).await.unwrap_err();
+        assert!(
+            String::from_utf8_lossy(&priv_err.error()).contains("PROCESS"),
+            "{priv_err}"
+        );
+
+        let mut no_start = HotRegionsHistoryRetriever::new(
+            Arc::clone(&hist_meta),
+            all_cols.clone(),
+            HotRegionsHistoryTableExtractor::default(),
+            Arc::clone(&is),
+            Some(Arc::clone(&store) as Arc<dyn Storage>),
+            true,
+            gotime::utc(),
+        );
+        let start_err = no_start.retrieve(&ctx).await.unwrap_err();
+        assert!(
+            String::from_utf8_lossy(&start_err.error()).contains("start time"),
+            "{start_err}"
+        );
+
+        let mut ex_ok = HotRegionsHistoryTableExtractor::default();
+        ex_ok.start_time = 1_700_000_000_000;
+        ex_ok.end_time = 1_700_000_010_000;
+        ex_ok.hot_region_types.insert("read".to_owned());
+        ex_ok.hot_region_types.insert("write".to_owned());
+
+        // Pass a non-UTC session time zone (UTC-05:00) to verify UPDATE_TIME follows Go's
+        // host-local `time.UnixMilli` wall clock (Go discards `updateTimestamp.In(tz)`).
+        let session_tz = gotime::fixed_zone("UTC-05:00", -5 * 3600);
+        let mut hist_r = HotRegionsHistoryRetriever::new(
+            Arc::clone(&hist_meta),
+            all_cols,
+            ex_ok,
+            is,
+            Some(Arc::clone(&store) as Arc<dyn Storage>),
+            true,
+            session_tz,
+        );
+        let hist_rows = hist_r.retrieve(&ctx).await.unwrap();
+        // Heap orders pd2's ts=1700000001000 (write, idx_a) BEFORE pd1's ts=1700000002000 (read, record)!
+        assert_eq!(hist_rows.len(), 2);
+        let assert_local_wall_clock = |actual: &tidb_types::time::Time, ms: i64| {
+            let expected = gotime::unix(
+                ms.div_euclid(1000),
+                ms.rem_euclid(1000) * gotime::MILLISECOND,
+            )
+            .in_loc(&gotime::local());
+            let (ey, em, ed) = expected.date();
+            let (eh, emin, es) = expected.clock();
+            assert_eq!(actual.year() as i64, ey);
+            assert_eq!(actual.month() as i64, em);
+            assert_eq!(actual.day() as i64, ed);
+            assert_eq!(actual.hour() as i64, eh);
+            assert_eq!(actual.minute() as i64, emin);
+            assert_eq!(actual.second() as i64, es);
+            assert_eq!(actual.fsp(), 0);
+        };
+        assert_local_wall_clock(&hist_rows[0][0].get_mysql_time(), 1_700_000_001_000);
+        assert_local_wall_clock(&hist_rows[1][0].get_mysql_time(), 1_700_000_002_000);
+        assert_eq!(hist_rows[0][1].get_string(), b"TEST");
+        assert_eq!(hist_rows[0][2].get_string(), b"T1");
+        assert_eq!(hist_rows[0][4].get_string(), b"IDX_A");
+        assert_eq!(hist_rows[0][5].get_int64(), 1);
+        assert_eq!(hist_rows[0][6].get_int64(), 20);
+        assert_eq!(hist_rows[0][9].get_int64(), 1); // is_learner
+        assert_eq!(hist_rows[0][10].get_int64(), 0); // is_leader
+        assert_eq!(hist_rows[0][11].get_string(), b"WRITE");
+        assert_eq!(hist_rows[1][1].get_string(), b"TEST");
+        assert_eq!(hist_rows[1][2].get_string(), b"T1");
+        assert!(hist_rows[1][4].is_null() && hist_rows[1][5].is_null());
+        assert_eq!(hist_rows[1][6].get_int64(), 10);
+        assert_eq!(hist_rows[1][11].get_string(), b"READ");
+        assert!(hist_r.retrieve(&ctx).await.unwrap().is_empty());
+        // Per-PD error on pd2|read recorded as statement warning.
+        assert!(sc.warning_count() >= 1);
+        assert_eq!(store.seen_nodes.lock().unwrap().len(), 4);
     }
 }

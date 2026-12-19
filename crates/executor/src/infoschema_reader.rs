@@ -47,9 +47,10 @@ use tidb_infoschema::memtables::{
     TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions, TablePlacementPolicies,
     TableProcesslist, TableProfiling, TableReferConst, TableResourceGroups, TableRunawayWatches,
     TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics, TableTablePrivileges,
-    TableTables, TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBServersInfo,
-    TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes,
-    TableUserPrivileges, TableVariablesInfo, TableViews, UniqueKeyType, get_sharding_info,
+    TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions, TableTiDBIndexes,
+    TableTiDBServersInfo, TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary,
+    TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews, UniqueKeyType,
+    get_sharding_info,
 };
 use tidb_infoschema::metric_table_def::METRIC_TABLE_MAP;
 use tidb_infoschema::table::TableRef;
@@ -375,6 +376,7 @@ impl MemTableRetriever {
                 TableAnalyzeStatus => self.set_data_for_analyze_status().await?,
                 TableAttributes => self.set_data_for_attributes().await?,
                 TableResourceGroups => self.set_data_from_resource_groups().await?,
+                TableTiDBHotRegions => self.set_data_for_tidb_hot_regions().await?,
                 other => {
                     return Err(tidb_base::errors::new(format!(
                         "unsupported information_schema table retriever: {other}"
@@ -2243,6 +2245,66 @@ impl MemTableRetriever {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataForTiDBHotRegions` (`infoschema_reader.go:2218-2239`).
+    // go: memtableRetriever.setDataForTiDBHotRegions L2 (uses Storage::diag_storage PD HTTP + region lookup via Helper::from_storage, N2)
+    async fn set_data_for_tidb_hot_regions(&mut self) -> Result<(), Error> {
+        let Some(store) = self
+            .store
+            .as_ref()
+            .filter(|s| s.diag_storage().is_some())
+            .cloned()
+        else {
+            return Err(tidb_base::errors::new(
+                "Information about hot region can be gotten only when the storage is TiKV",
+            ));
+        };
+        let tikv_helper = tidb_store::driver::helper::Helper::from_storage(store);
+        let read_metrics = tikv_helper
+            .scrape_hot_info(
+                tidb_store::driver::helper::HOT_READ,
+                &self.is,
+                Some(&|dbs| tikv_helper.filter_mem_dbs(dbs)),
+            )
+            .await?;
+        self.set_data_for_hot_region_by_metrics(&read_metrics, "read")?;
+        let write_metrics = tikv_helper
+            .scrape_hot_info(tidb_store::driver::helper::HOT_WRITE, &self.is, None)
+            .await?;
+        self.set_data_for_hot_region_by_metrics(&write_metrics, "write")?;
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataForHotRegionByMetrics` (`infoschema_reader.go:2241-2269`).
+    // go: memtableRetriever.setDataForHotRegionByMetrics L1
+    fn set_data_for_hot_region_by_metrics(
+        &mut self,
+        metrics: &[tidb_store::driver::helper::HotTableIndex],
+        tp: &str,
+    ) -> Result<(), Error> {
+        let mut rows = Vec::with_capacity(metrics.len());
+        for tbl_index in metrics {
+            let mut row = vec![Datum::default(); 10];
+            row[0] = new_int_datum(tbl_index.table_id);
+            if !tbl_index.index_name.is_empty() {
+                row[1] = new_int_datum(tbl_index.index_id);
+                row[4] = str_datum(&tbl_index.index_name);
+            }
+            row[2] = str_datum(&tbl_index.db_name);
+            row[3] = str_datum(&tbl_index.table_name);
+            row[5] = new_uint_datum(tbl_index.region_id);
+            row[6] = str_datum(tp);
+            if let Some(m) = &tbl_index.region_metric {
+                row[7] = new_int_datum(m.max_hot_degree);
+                row[8] = new_int_datum(m.count);
+                row[9] = new_uint_datum(m.flow_bytes);
+            }
+            self.record_memory_consume(&row)?;
+            rows.push(row);
+        }
+        self.rows.extend(rows);
         Ok(())
     }
 

@@ -8977,8 +8977,9 @@ impl<'ast> PlanBuilder<'ast> {
             InfoSchemaViewsExtractor,
         };
         use crate::core::memtable_predicate_extractor::{
-            ClusterTableExtractor, MemTablePredicateExtractor, StatementsSummaryExtractor,
-            TableStorageStatsExtractor, TiKVRegionStatusExtractor, TikvRegionPeersExtractor,
+            ClusterTableExtractor, HotRegionsHistoryTableExtractor, MemTablePredicateExtractor,
+            StatementsSummaryExtractor, TableStorageStatsExtractor, TiKVRegionStatusExtractor,
+            TikvRegionPeersExtractor,
         };
         use tidb_infoschema::memtables::{
             TableAnalyzeStatus, TableAttributes, TableCharacterSets, TableCheckConstraints,
@@ -8992,9 +8993,10 @@ impl<'ast> PlanBuilder<'ast> {
             TableSchemaPrivileges, TableSchemata, TableSequences, TableStatementsSummary,
             TableStatementsSummaryEvicted, TableStatementsSummaryHistory, TableStatistics,
             TableStorageStats, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
-            TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx, TableTiKVRegionPeers,
-            TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes,
-            TableUserPrivileges, TableVariablesInfo, TableViews,
+            TableTiDBHotRegions, TableTiDBHotRegionsHistory, TableTiDBIndexes,
+            TableTiDBServersInfo, TableTiDBTrx, TableTiKVRegionPeers, TableTiKVRegionStatus,
+            TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
+            TableVariablesInfo, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -9034,6 +9036,10 @@ impl<'ast> PlanBuilder<'ast> {
                     TableTiKVRegionStatus => {
                         (true, Some(Box::new(TiKVRegionStatusExtractor::default())))
                     }
+                    TableTiDBHotRegionsHistory => (
+                        true,
+                        Some(Box::new(HotRegionsHistoryTableExtractor::default())),
+                    ),
                     TableTiKVRegionPeers => {
                         (true, Some(Box::new(TikvRegionPeersExtractor::default())))
                     }
@@ -9069,6 +9075,7 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableMetricTables
                     | TableTiDBServersInfo
                     | TableTiKVStoreStatus
+                    | TableTiDBHotRegions
                     | TableClusterInfo
                     | TableAnalyzeStatus
                     | TableAttributes

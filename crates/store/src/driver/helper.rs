@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tidb_base::gostd::url::query_escape;
 use tidb_base::{Error, errors, redact};
-use tidb_codec::bytes::encode_bytes;
+use tidb_codec::bytes::{decode_bytes, encode_bytes};
 use tidb_infoschema::InfoSchemaV2;
 use tidb_infoschema::infoschema_v2::Ctx;
 use tidb_infoschema::metadef::is_mem_db;
@@ -26,8 +26,8 @@ use tidb_kv::kv::{
 };
 use tidb_model::{DBInfo, IndexInfo, PartitionDefinition, TableInfo};
 use tidb_tablecodec::tablecodec::{
-    encode_table_prefix, gen_table_record_prefix, get_table_handle_key_range,
-    get_table_index_key_range,
+    decode_index_key, decode_key_head, decode_record_key, decode_table_id, encode_table_prefix,
+    gen_table_record_prefix, get_table_handle_key_range, get_table_index_key_range,
 };
 use tikv_client::metrics::BackoffType;
 use tikv_client::proto::kvrpcpb;
@@ -36,6 +36,30 @@ use tikv_client::{Backoff, TimestampExt};
 use super::TikvStore;
 use super::error::to_tidb_err;
 use super::tikv::KVStore;
+
+/// `HotRead` / `HotWrite` constants (`pkg/store/helper/helper.go:300-303`).
+pub const HOT_READ: &str = "read";
+pub const HOT_WRITE: &str = "write";
+
+/// `RegionMetric` stores hot region traffic metrics (`pkg/store/helper/helper.go`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegionMetric {
+    pub flow_bytes: u64,
+    pub max_hot_degree: i64,
+    pub count: i64,
+}
+
+/// `HotTableIndex` contains a hot region and its resolved table/index info (`helper.go:372-380`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HotTableIndex {
+    pub region_id: u64,
+    pub region_metric: Option<RegionMetric>,
+    pub db_name: String,
+    pub table_name: String,
+    pub table_id: i64,
+    pub index_name: String,
+    pub index_id: i64,
+}
 
 /// MaxBackoffTimeoutForMvccGet is a derived value from previous implementation possible
 /// experiencing value 5000ms (`pkg/store/helper/helper.go:113`).
@@ -356,6 +380,102 @@ impl Helper {
         self.get_mvcc_by_encoded_key_with_ts(encoded_key, 0).await
     }
 
+    /// ScrapeHotInfo gets the needed hot region information for `"read"` or `"write"`.
+    // go: Helper.ScrapeHotInfo L2 (async PD HTTP + DiagStorage::get_region_by_id)
+    pub async fn scrape_hot_info(
+        &self,
+        rw: &str,
+        is: &InfoSchemaV2,
+        filter: Option<DbFilter<'_>>,
+    ) -> Result<Vec<HotTableIndex>, Error> {
+        let region_metrics = self.fetch_hot_region(rw).await?;
+        self.fetch_region_table_index(&region_metrics, is, filter)
+            .await
+    }
+
+    /// FetchHotRegion fetches the hot region information from PD's HTTP API.
+    // go: Helper.FetchHotRegion L2 ([M-MAPORDER] returns BTreeMap<u64, RegionMetric> for deterministic ordering)
+    pub async fn fetch_hot_region(&self, rw: &str) -> Result<BTreeMap<u64, RegionMetric>, Error> {
+        let pd_cli = self.try_get_pd_http_client()?;
+        let region_resp = match rw {
+            HOT_READ => pd_cli.get_hot_read_regions().await?,
+            HOT_WRITE => pd_cli.get_hot_write_regions().await?,
+            _ => PdStoreHotPeersInfos::default(),
+        };
+        let mut metric = BTreeMap::new();
+        for hot_regions in region_resp.as_leader.values().flatten() {
+            for region in &hot_regions.stats {
+                metric.insert(
+                    region.region_id,
+                    RegionMetric {
+                        flow_bytes: region.byte_rate as u64,
+                        max_hot_degree: region.hot_degree,
+                        count: 0,
+                    },
+                );
+            }
+        }
+        Ok(metric)
+    }
+
+    /// FetchRegionTableIndex maps raw hot region metrics to table/index info.
+    // go: Helper.FetchRegionTableIndex L2 (locates regions via DiagStorage::get_region_by_id and decodes memcomparable region bounds)
+    pub async fn fetch_region_table_index(
+        &self,
+        metrics: &BTreeMap<u64, RegionMetric>,
+        is: &InfoSchemaV2,
+        _filter: Option<DbFilter<'_>>,
+    ) -> Result<Vec<HotTableIndex>, Error> {
+        let Some(diag) = self.storage.as_deref().and_then(Storage::diag_storage) else {
+            return Err(errors::new(
+                "Information about hot region can be gotten only when the storage is TiKV",
+            ));
+        };
+        let mut hot_tables = Vec::with_capacity(metrics.len());
+        for (&region_id, region_metric) in metrics {
+            let mut t = HotTableIndex {
+                region_id,
+                region_metric: Some(region_metric.clone()),
+                ..HotTableIndex::default()
+            };
+            let region = match diag.get_region_by_id(region_id).await {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    let err = errors::new(format!("region {region_id} is not found"));
+                    tidb_base::log_error!("locate region failed", "error" => &err);
+                    continue;
+                }
+                Err(err) => {
+                    tidb_base::log_error!("locate region failed", "error" => &err);
+                    continue;
+                }
+            };
+            // PD metapb.Region stores memcomparable-encoded keys; Go RegionCache.LocateRegionByID
+            // calls codec.DecodeBytes before constructing KeyLocation.
+            let decode_bound = |raw: &[u8]| -> Vec<u8> {
+                if raw.is_empty() {
+                    Vec::new()
+                } else if let Ok((_, bs)) = decode_bytes(raw, None) {
+                    bs
+                } else {
+                    raw.to_vec()
+                }
+            };
+            let start_key = decode_bound(&region.start_key);
+            let end_key = decode_bound(&region.end_key);
+            let mut hot_range = new_region_frame_range(&start_key, &end_key)?;
+            if let Some(f) = self.find_table_index_of_region(is, &mut hot_range).await {
+                t.db_name = f.db_name;
+                t.table_name = f.table_name;
+                t.table_id = f.table_id;
+                t.index_name = f.index_name;
+                t.index_id = f.index_id;
+            }
+            hot_tables.push(t);
+        }
+        Ok(hot_tables)
+    }
+
     /// FindTableIndexOfRegion finds what table or index is involved in this hot region.
     // go: Helper.FindTableIndexOfRegion L2 (takes RegionFrameMatcher seam for D03.2 RegionFrameRange; InfoSchemaV2::schema_table_infos is async)
     pub async fn find_table_index_of_region<R: RegionFrameMatcher + ?Sized>(
@@ -670,6 +790,18 @@ impl<'a> PdHttpHelperClient<'a> {
         .await
     }
 
+    /// `pd.Client.GetHotReadRegions` (`GET /pd/api/v1/hotspot/regions/read`).
+    // glue: pd/client/http.GetHotReadRegions
+    pub async fn get_hot_read_regions(&self) -> Result<PdStoreHotPeersInfos, Error> {
+        self.get_json("/pd/api/v1/hotspot/regions/read").await
+    }
+
+    /// `pd.Client.GetHotWriteRegions` (`GET /pd/api/v1/hotspot/regions/write`).
+    // glue: pd/client/http.GetHotWriteRegions
+    pub async fn get_hot_write_regions(&self) -> Result<PdStoreHotPeersInfos, Error> {
+        self.get_json("/pd/api/v1/hotspot/regions/write").await
+    }
+
     /// `pd.Client.GetRegionByID` (`GET /pd/api/v1/region/id/<id>`).
     // glue: pd/client/http.GetRegionByID
     pub async fn get_region_by_id(&self, region_id: u64) -> Result<PdRegionInfo, Error> {
@@ -714,6 +846,324 @@ impl<'a> PdHttpHelperClient<'a> {
             .map(PdLabelRule::from_raw)
             .collect())
     }
+}
+
+/// RegionFrameRange contains the start and end frames covered by a region (`helper.go:365-369`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegionFrameRange {
+    pub first: FrameItem,
+    pub last: FrameItem,
+}
+
+/// `NewRegionFrameRange` (`pkg/store/helper/helper.go:452-488`).
+// go: NewRegionFrameRange L1
+pub fn new_region_frame_range(start_key: &[u8], end_key: &[u8]) -> Result<RegionFrameRange, Error> {
+    let first = if !start_key.is_empty() {
+        new_frame_item_from_region_key(start_key)?
+    } else {
+        FrameItem {
+            index_id: i64::MIN,
+            is_record: false,
+            table_id: i64::MIN,
+            ..FrameItem::default()
+        }
+    };
+    let last = if !end_key.is_empty() {
+        new_frame_item_from_region_key(end_key)?
+    } else {
+        FrameItem {
+            table_id: i64::MAX,
+            index_id: i64::MAX,
+            is_record: true,
+            ..FrameItem::default()
+        }
+    };
+    Ok(RegionFrameRange { first, last })
+}
+
+/// `NewFrameItemFromRegionKey` (`pkg/store/helper/helper.go:492-552`).
+// go: NewFrameItemFromRegionKey L1
+pub fn new_frame_item_from_region_key(key: &[u8]) -> Result<FrameItem, Error> {
+    const TABLE_PREFIX: &[u8] = b"t";
+    const TABLE_SPLIT_KEY_LEN: usize = 9; // len("t") + 8-byte encoded int64
+
+    let mut frame = FrameItem::default();
+    let (table_id, index_id, is_record, head_res) = decode_key_head(key);
+    frame.table_id = table_id;
+    frame.index_id = index_id;
+    frame.is_record = is_record;
+    if head_res.is_ok() {
+        let sub_err = if frame.is_record {
+            match decode_record_key(key) {
+                Ok((_, handle)) => {
+                    if handle.is_int() {
+                        frame.record_id = handle.int_value();
+                    } else {
+                        frame.index_name = "PRIMARY".to_owned();
+                        // Note: currently stores raw encoded column bytes rather than Go's decoded
+                        // datum strings; neither TIDB_HOT_REGIONS nor TIDB_HOT_REGIONS_HISTORY
+                        // surfaces `index_values`. Decode via datum codec before any table exposes it.
+                        for col_idx in 0..handle.num_cols() {
+                            let col_bytes = handle.encoded_col(col_idx);
+                            frame
+                                .index_values
+                                .push(String::from_utf8_lossy(&col_bytes).into_owned());
+                        }
+                    }
+                    None
+                }
+                Err(err) => Some(err),
+            }
+        } else {
+            match decode_index_key(key) {
+                Ok((_, _, vals)) => {
+                    frame.index_values = vals
+                        .into_iter()
+                        .map(|v| String::from_utf8_lossy(&v).into_owned())
+                        .collect();
+                    None
+                }
+                Err(err) => Some(err),
+            }
+        };
+        if let Some(err) = sub_err {
+            let key_hex = bytes_key_to_hex(key);
+            tidb_base::log_warn!(
+                "decode region key failed",
+                "key" => &key_hex,
+                "error" => &err,
+            );
+        }
+        return Ok(frame);
+    }
+    if key.starts_with(TABLE_PREFIX) {
+        if key.len() == TABLE_SPLIT_KEY_LEN {
+            frame.table_id = decode_table_id(key);
+            return Ok(frame);
+        }
+        return Err(head_res.unwrap_err());
+    }
+    if key < TABLE_PREFIX {
+        frame.table_id = i64::MIN;
+        frame.index_id = i64::MIN;
+        frame.is_record = false;
+        return Ok(frame);
+    }
+    frame.table_id = i64::MAX;
+    frame.is_record = true;
+    Ok(frame)
+}
+
+impl RegionFrameMatcher for RegionFrameRange {
+    /// `RegionFrameRange.GetRecordFrame` (`pkg/store/helper/helper.go:556-575`).
+    // go: RegionFrameRange.GetRecordFrame L1
+    fn get_record_frame(
+        &mut self,
+        table_id: i64,
+        db_name: &str,
+        table_name: &str,
+        is_common_handle: bool,
+    ) -> Option<FrameItem> {
+        let mut f = if table_id == self.first.table_id && self.first.is_record {
+            self.first.db_name = db_name.to_owned();
+            self.first.table_name = table_name.to_owned();
+            Some(self.first.clone())
+        } else if table_id == self.last.table_id && self.last.is_record {
+            self.last.db_name = db_name.to_owned();
+            self.last.table_name = table_name.to_owned();
+            Some(self.last.clone())
+        } else if table_id >= self.first.table_id && table_id < self.last.table_id {
+            Some(FrameItem {
+                db_name: db_name.to_owned(),
+                table_name: table_name.to_owned(),
+                table_id,
+                is_record: true,
+                ..FrameItem::default()
+            })
+        } else {
+            None
+        };
+        if let Some(ref mut item) = f
+            && item.is_record
+            && is_common_handle
+        {
+            item.index_name = "PRIMARY".to_owned();
+        }
+        f
+    }
+
+    /// `RegionFrameRange.GetIndexFrame` (`pkg/store/helper/helper.go:579-602`).
+    // go: RegionFrameRange.GetIndexFrame L1
+    fn get_index_frame(
+        &mut self,
+        table_id: i64,
+        index_id: i64,
+        db_name: &str,
+        table_name: &str,
+        index_name: &str,
+    ) -> Option<FrameItem> {
+        if table_id == self.first.table_id
+            && !self.first.is_record
+            && index_id == self.first.index_id
+        {
+            self.first.db_name = db_name.to_owned();
+            self.first.table_name = table_name.to_owned();
+            self.first.index_name = index_name.to_owned();
+            return Some(self.first.clone());
+        }
+        if table_id == self.last.table_id && index_id == self.last.index_id {
+            self.last.db_name = db_name.to_owned();
+            self.last.table_name = table_name.to_owned();
+            self.last.index_name = index_name.to_owned();
+            return Some(self.last.clone());
+        }
+        let greater_than_first = table_id > self.first.table_id
+            || (table_id == self.first.table_id
+                && !self.first.is_record
+                && index_id > self.first.index_id);
+        let less_than_last = table_id < self.last.table_id
+            || (table_id == self.last.table_id
+                && (self.last.is_record || index_id < self.last.index_id));
+        if greater_than_first && less_than_last {
+            return Some(FrameItem {
+                db_name: db_name.to_owned(),
+                table_name: table_name.to_owned(),
+                table_id,
+                is_record: false,
+                index_name: index_name.to_owned(),
+                index_id,
+                ..FrameItem::default()
+            });
+        }
+        None
+    }
+}
+
+/// PD HTTP `HotPeerStatShow` (`pd/client/http/types.go:179-192`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct PdHotPeerStatShow {
+    #[serde(default)]
+    pub store_id: u64,
+    #[serde(default)]
+    pub region_id: u64,
+    #[serde(default)]
+    pub hot_degree: i64,
+    #[serde(default, rename = "flow_bytes")]
+    pub byte_rate: f64,
+}
+
+/// PD HTTP `HotPeersStat` (`pd/client/http/types.go:165-176`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct PdHotPeersStat {
+    #[serde(
+        default,
+        rename = "statistics",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub stats: Vec<PdHotPeerStatShow>,
+}
+
+/// PD HTTP `StoreHotPeersInfos` (`pd/client/http/types.go:156-159`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct PdStoreHotPeersInfos {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub as_leader: BTreeMap<String, Option<PdHotPeersStat>>,
+}
+
+/// Request payload for PD `GET /pd/api/v1/hotspot/regions/history` (`memtable_reader.go:657-666`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryHotRegionsRequest {
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub start_time: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub end_time: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub region_ids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub store_ids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_ids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub is_learners: Vec<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub is_leaders: Vec<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hot_region_type: Vec<String>,
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+/// One historical hot region entry from PD (`memtable_reader.go:676-690`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct HistoryHotRegion {
+    #[serde(default)]
+    pub update_time: i64,
+    #[serde(default)]
+    pub region_id: u64,
+    #[serde(default)]
+    pub store_id: u64,
+    #[serde(default)]
+    pub peer_id: u64,
+    #[serde(default)]
+    pub is_learner: bool,
+    #[serde(default)]
+    pub is_leader: bool,
+    #[serde(default)]
+    pub hot_region_type: String,
+    #[serde(default)]
+    pub hot_degree: i64,
+    #[serde(default)]
+    pub flow_bytes: f64,
+    #[serde(default)]
+    pub key_rate: f64,
+    #[serde(default)]
+    pub query_rate: f64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub start_key: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub end_key: String,
+}
+
+/// Response payload from PD `GET /pd/api/v1/hotspot/regions/history` (`memtable_reader.go:670-672`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct HistoryHotRegions {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub history_hot_region: Vec<HistoryHotRegion>,
+}
+
+/// Queries one PD member's `/pd/api/v1/hotspot/regions/history` endpoint with
+/// `PD-Allow-follower-handle: true` (`memtable_reader.go:730-764`).
+// glue: per-PD HTTP client call for hotRegionsHistoryRetriver.startRetrieving
+pub async fn fetch_history_hot_regions_from_node(
+    diag: &dyn DiagStorage,
+    addr: &str,
+    req: &HistoryHotRegionsRequest,
+) -> Result<HistoryHotRegions, Error> {
+    const HOT_HISTORY_PATH: &str = "/pd/api/v1/hotspot/regions/history";
+    let body = serde_json::to_vec(req)
+        .map_err(|e| errors::new(format!("marshal HistoryHotRegionsRequest failed: {e}")))?;
+    let resp = diag
+        .http_get_node(
+            addr,
+            HOT_HISTORY_PATH,
+            &[("PD-Allow-follower-handle", "true")],
+            Some(&body),
+            Duration::from_secs(30),
+        )
+        .await?;
+    if resp.status != 200 {
+        return Err(errors::new(format!(
+            "request http://{addr}{HOT_HISTORY_PATH} failed: {}",
+            resp.status
+        )));
+    }
+    serde_json::from_slice(&resp.body).map_err(|e| {
+        errors::new(format!(
+            "decode history hot regions response from {addr} failed: {e}"
+        ))
+    })
 }
 
 /// PD HTTP `RegionEpoch` (`pd/client/http/types.go`).
