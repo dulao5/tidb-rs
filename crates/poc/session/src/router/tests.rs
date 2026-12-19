@@ -742,8 +742,8 @@ fn kind_and_ast_precheck() {
         assert_eq!(route(ok), Route::New, "{ok}");
     }
     for (sql, want) in [
-        // D12.12: GLOBAL / instance scope, stale-read variables and variables outside the
-        // PoC-honoured set stay on the PoC.
+        // D12.12 SET2: GLOBAL / instance scope and stale-read variables stay on the PoC;
+        // all other session-scope system variables route to the new stack.
         ("SET GLOBAL sql_mode = ''", Reason::Kind),
         ("SET @@global.sql_mode = '', @a = 1", Reason::Kind),
         (
@@ -755,8 +755,6 @@ fn kind_and_ast_precheck() {
         ("SET tidb_read_staleness = -5", Reason::Kind),
         ("SET tx_read_ts = 1", Reason::Kind),
         ("SET tidb_enable_external_ts_read = ON", Reason::Kind),
-        ("SET tidb_opt_agg_push_down = ON", Reason::Kind),
-        ("SET tidb_txn_mode = 'optimistic'", Reason::Kind),
         (
             "WITH c AS (SELECT json_schema_valid('{}', c) FROM t) SELECT * FROM c",
             Reason::Ast("function not ported"),
@@ -905,6 +903,11 @@ fn kind_and_ast_precheck() {
         "SELECT @a := @a + 1 FROM t",
         "SET @a = 1, @b = @a + 5",
         "SET @v = (SELECT COUNT(*) FROM t)",
+        "SET tidb_opt_agg_push_down = ON",
+        "SET tidb_txn_mode = 'optimistic'",
+        "SET tidb_cost_model_version = 1",
+        "SET tidb_enable_non_prepared_plan_cache = ON",
+        "SET tidb_max_chunk_size = 64",
         "SELECT @tidb_current_ts, EXISTS (SELECT 1 FROM t)",
         "SELECT SLEEP(0)",
         "SELECT GET_LOCK('k', 0), RELEASE_LOCK('k'), RELEASE_ALL_LOCKS()",
@@ -1940,7 +1943,7 @@ fn failing_set_keeps_the_earlier_assignments_in_the_new_session() {
     assert_eq!(get(&mut r, "character_set_client"), "utf8mb4");
     let res = block_on(r.query(
         &mut p,
-        "SET NAMES latin1, tidb_txn_mode = 'optimistic', NAMES ascii",
+        "SET NAMES latin1, GLOBAL tidb_txn_mode = 'optimistic', NAMES ascii",
     ));
     assert_eq!(res.unwrap_err().code, 1235);
     assert_eq!(p.set_applied, 1);
@@ -1954,13 +1957,16 @@ fn failing_set_keeps_the_earlier_assignments_in_the_new_session() {
     }
     assert_eq!(get(&mut r, "collation_connection"), "latin1_bin");
     // A SET that fails at its first assignment changes nothing.
-    let res = block_on(r.query(&mut p, "SET tidb_txn_mode = 'optimistic', NAMES ascii"));
+    let res = block_on(r.query(
+        &mut p,
+        "SET GLOBAL tidb_txn_mode = 'optimistic', NAMES ascii",
+    ));
     assert_eq!(res.unwrap_err().code, 1235);
     assert_eq!(get(&mut r, "character_set_client"), "latin1");
     // A variable only the new session models keeps its value too.
     let res = block_on(r.query(
         &mut p,
-        "SET time_zone = '+01:00', tidb_txn_mode = 'optimistic'",
+        "SET time_zone = '+01:00', GLOBAL tidb_txn_mode = 'optimistic'",
     ));
     assert_eq!(res.unwrap_err().code, 1235);
     assert_eq!(get(&mut r, "time_zone"), "+01:00");
@@ -2257,7 +2263,7 @@ fn last_stmt_new_then_poc() {
     assert_eq!(last.query_info.start_ts, 99, "@@tidb_last_query_info");
     assert_eq!(last.txn_info, "{\"start_ts\":99}", "@@tidb_last_txn_info");
     // A PoC statement next: it sees nothing new; a SET keeps FOUND_ROWS and LAST_INSERT_ID.
-    block_on(r.query(&mut p, "SET tidb_opt_agg_push_down = ON")).unwrap();
+    block_on(r.query(&mut p, "SET tidb_general_log = 0")).unwrap();
     let last = r.last_stmt().clone();
     assert_eq!(last.engine, Engine::Poc);
     assert_eq!((last.found_rows, last.last_insert_id), (5, 7));
@@ -2296,7 +2302,7 @@ fn show_warnings_go_to_the_engine_that_ran_the_previous_statement() {
         "the new stack ran only the SELECT"
     );
     // A PoC statement next: SHOW WARNINGS is the PoC's again.
-    block_on(r.query(&mut p, "SET tidb_opt_agg_push_down = ON")).unwrap();
+    block_on(r.query(&mut p, "SET tidb_general_log = 0")).unwrap();
     assert!(block_on(r.query(&mut p, "SHOW WARNINGS")).is_err());
 }
 
@@ -9351,9 +9357,12 @@ fn set1_a_poc_set_of_the_variable_lifts_the_guard() {
     let mut r = real(NewStackMode::Fallback, &p);
     block_on(r.query(&mut p, "SET NAMES gbk")).unwrap();
     assert_eq!(block_on(r.query(&mut p, POINT)).unwrap_err().code, 1235);
-    // `tidb_txn_mode` keeps the statement on the PoC, which applies NAMES and then fails.
-    let e =
-        block_on(r.query(&mut p, "SET NAMES utf8mb4, tidb_txn_mode = 'optimistic'")).unwrap_err();
+    // `GLOBAL tidb_txn_mode` keeps the statement on the PoC, which applies NAMES and then fails.
+    let e = block_on(r.query(
+        &mut p,
+        "SET NAMES utf8mb4, GLOBAL tidb_txn_mode = 'optimistic'",
+    ))
+    .unwrap_err();
     assert_eq!(e.code, 1235);
     assert!(p.log.iter().any(|l| l == "run set"), "{:?}", p.log);
     assert_eq!(get(&mut r, "character_set_client"), "utf8mb4");
@@ -9415,4 +9424,155 @@ fn admin_show_routes_to_new_stack_and_non_show_stays_on_poc() {
     assert!(precheck::admin_precheck(admin, false).is_ok());
     assert!(precheck::admin_precheck(admin, true).is_err());
     assert!(precheck::check_prepared_inner_stmt(&parsed_ddl.stmts[0], "test").is_err());
+}
+
+/// SET2 (`specs/D12.12-set` §3.4): all remaining session-scoped system variables run on the new
+/// stack; any unsynced non-noop variable whose value differs from its compile-time default guards
+/// both COM_QUERY fallback and COM_STMT_EXECUTE on PoC-prepared statements with `1235
+/// blocked-by:D12.12`, while `SET` and `SHOW WARNINGS` continue to run, and setting the variable
+/// back to its default (or `DEFAULT`) lifts the guard automatically.
+#[test]
+fn set2_unsynced_session_vars_run_on_new_stack_and_guard_poc_fallback() {
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    p.show_warnings_enabled = true;
+    let mut r = real(NewStackMode::Fallback, &p);
+
+    // Prepare a statement that falls back to PoC on the stand-in store (`Owner::Both`).
+    block_on(r.prepare(&mut p, 77, POINT)).unwrap();
+    if let Some(Owner::Both { columns, .. }) = r.owner(77).cloned() {
+        p.columns = columns;
+    }
+
+    // Unsynced session variables execute on the new stack (not PoC).
+    block_on(r.query(&mut p, "SET tidb_max_chunk_size = 64")).unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert_eq!(get(&mut r, "tidb_max_chunk_size"), "64");
+    assert!(!p.log.iter().any(|l| l == "run set"), "{:?}", p.log);
+
+    // COM_QUERY fallback to PoC is refused with 1235 naming the non-default variable.
+    let e = block_on(r.query(&mut p, POINT)).unwrap_err();
+    assert_eq!(e.code, 1235);
+    assert!(e.message.contains("D12.12"), "{}", e.message);
+    assert!(e.message.contains("tidb_max_chunk_size"), "{}", e.message);
+    assert!(!p.log.iter().any(|l| l == "run select"), "{:?}", p.log);
+
+    // COM_STMT_EXECUTE fallback to PoC is likewise refused.
+    let e = block_on(r.execute(&mut p, 77, vec![])).unwrap_err();
+    assert_eq!(e.code, 1235);
+    assert!(e.message.contains("tidb_max_chunk_size"), "{}", e.message);
+
+    // SHOW WARNINGS still runs while guarded.
+    assert!(block_on(r.query(&mut p, "SHOW WARNINGS")).is_ok());
+
+    // Setting back to compile-time default lifts the guard immediately.
+    block_on(r.query(&mut p, "SET tidb_max_chunk_size = DEFAULT")).unwrap();
+    assert_eq!(get(&mut r, "tidb_max_chunk_size"), "1024");
+    let res = block_on(r.query(&mut p, POINT));
+    assert_eq!(rows(&res).map(|r| r.0), Some(3));
+    let exec_res = block_on(r.execute(&mut p, 77, vec![]));
+    assert_eq!(
+        rows(&exec_res).map(|r| r.0),
+        Some(3),
+        "exec_res={exec_res:?}"
+    );
+}
+
+/// SET2 (`specs/D12.12-set` §3.4): a non-default cluster global value (e.g. Go TiDB ran
+/// `SET GLOBAL tidb_cost_model_version = 1`) loads into the new session and guards PoC fallback
+/// even without a session `SET`; overriding back to the compile-time default (`2`) lifts the
+/// guard, and `SET ... = DEFAULT` (restoring the non-default global `1`) re-arms it.
+#[test]
+fn set2_non_default_global_value_guards_poc_fallback() {
+    let cache = tidb_systable::sysvar_cache::SysVarCache::new();
+    cache
+        .rebuild(None, &mut || {
+            Ok(std::collections::HashMap::from([(
+                "tidb_cost_model_version".to_owned(),
+                "1".to_owned(),
+            )]))
+        })
+        .unwrap();
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let mut new = NewSession::new(None, None, None, Arc::new(cache));
+    new.session_mut()
+        .set_domain_info_schema(sbtest_info_schema());
+    let mut r = Router::new(NewStackMode::Fallback, Box::new(new), &p.values());
+    assert_eq!(get(&mut r, "tidb_cost_model_version"), "1");
+
+    // Fallback refused without any session SET.
+    let e = block_on(r.query(&mut p, POINT)).unwrap_err();
+    assert_eq!(e.code, 1235);
+    assert!(
+        e.message.contains("tidb_cost_model_version"),
+        "{}",
+        e.message
+    );
+
+    // Overriding to compile-time default (2) lifts the guard.
+    block_on(r.query(&mut p, "SET tidb_cost_model_version = 2")).unwrap();
+    let res = block_on(r.query(&mut p, POINT));
+    assert_eq!(rows(&res).map(|r| r.0), Some(3));
+
+    // `SET ... = DEFAULT` restores global value `1`, re-arming the guard.
+    block_on(r.query(&mut p, "SET tidb_cost_model_version = DEFAULT")).unwrap();
+    assert_eq!(get(&mut r, "tidb_cost_model_version"), "1");
+    let e = block_on(r.query(&mut p, POINT)).unwrap_err();
+    assert_eq!(e.code, 1235);
+    assert!(
+        e.message.contains("tidb_cost_model_version"),
+        "{}",
+        e.message
+    );
+}
+
+/// SET2: TiKV bootstrap `GlobalSystemVariableInitialValue` defaults (the 6 write-path variables
+/// whose initial table rows differ from `SysVar.value`) and `USE <db>` database collations synced
+/// to the PoC must NOT spuriously trip the guard, whereas an explicit `SET collation_database`
+/// that diverges from the PoC's database collation MUST trip it.
+#[test]
+fn set2_tikv_bootstrap_defaults_and_use_db_collation_do_not_trip_guard() {
+    let cache = tidb_systable::sysvar_cache::SysVarCache::new();
+    cache
+        .rebuild(None, &mut || {
+            Ok(std::collections::HashMap::from([
+                ("tidb_enable_async_commit".to_owned(), "ON".to_owned()),
+                ("tidb_enable_1pc".to_owned(), "ON".to_owned()),
+                ("tidb_row_format_version".to_owned(), "2".to_owned()),
+                ("tidb_txn_assertion_level".to_owned(), "FAST".to_owned()),
+                ("tidb_enable_mutation_checker".to_owned(), "ON".to_owned()),
+                (
+                    "tidb_pessimistic_txn_fair_locking".to_owned(),
+                    "ON".to_owned(),
+                ),
+            ]))
+        })
+        .unwrap();
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    p.values.collation_database = Some("latin1_bin".into());
+    let mut new = NewSession::new(None, None, None, Arc::new(cache));
+    new.session_mut()
+        .set_domain_info_schema(sbtest_info_schema());
+    let mut r = Router::new(NewStackMode::Fallback, Box::new(new), &p.values());
+    // Mirror `USE` having set `collation_database` + `character_set_database` to match `poc`.
+    tidb_executor::simple::set_use_db_collation(r.new.session_mut().vars_mut(), "latin1_bin")
+        .unwrap();
+    assert_eq!(get(&mut r, "collation_database"), "latin1_bin");
+    assert_eq!(get(&mut r, "character_set_database"), "latin1");
+
+    // Neither TiKV bootstrap defaults nor PoC-synced `collation_database` trip the guard.
+    let res = block_on(r.query(&mut p, POINT));
+    assert_eq!(rows(&res).map(|r| r.0), Some(3));
+
+    // Explicit `SET collation_database` diverging from PoC DOES trip the guard.
+    block_on(r.query(&mut p, "SET collation_database = 'utf8_bin'")).unwrap();
+    let e = block_on(r.query(&mut p, POINT)).unwrap_err();
+    assert_eq!(e.code, 1235);
+    assert!(
+        e.message.contains("character_set_database") || e.message.contains("collation_database"),
+        "{}",
+        e.message
+    );
 }

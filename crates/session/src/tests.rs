@@ -10141,20 +10141,20 @@ fn session_system_variable_set() {
     assert_eq!(sys(&s, "tx_isolation_one_shot"), "READ-COMMITTED");
 
     // Not run on the new stack yet: refused before the executor opens, nothing changes.
-    for sql in [
-        "SET GLOBAL div_precision_increment = 9",
-        "SET @@global.sql_mode = ''",
-        "SET div_precision_increment = 7, GLOBAL sql_mode = ''",
-        "SET tidb_snapshot = ''",
-        "SET tidb_read_staleness = -5",
-        "SET tidb_enable_external_ts_read = ON",
-        "SET TRANSACTION READ ONLY AS OF TIMESTAMP NOW()",
+    for (sql, want_block) in [
+        ("SET GLOBAL div_precision_increment = 9", "X"),
+        ("SET @@global.sql_mode = ''", "X"),
+        ("SET div_precision_increment = 7, GLOBAL sql_mode = ''", "X"),
+        ("SET tidb_snapshot = ''", "D05.4"),
+        ("SET tidb_read_staleness = -5", "D05.4"),
+        ("SET tidb_enable_external_ts_read = ON", "D05.4"),
+        ("SET TRANSACTION READ ONLY AS OF TIMESTAMP NOW()", "D05.4"),
     ] {
         let executed = s.executed_stmts();
         let err = exec(&mut s, sql).unwrap_err();
         assert_eq!(
             tidb_base::blocked::blocked_by(&err),
-            Some("D12.12"),
+            Some(want_block),
             "{sql}: {err}"
         );
         assert_eq!(s.executed_stmts(), executed, "{sql} opened an executor");
