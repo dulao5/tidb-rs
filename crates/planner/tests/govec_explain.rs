@@ -566,7 +566,7 @@ fn run_plan(tables: &Arc<Tables>, args: &[Value]) -> Value {
         // "analyze": the runtime stats of the record, read after rendering the static
         // columns, as the EXPLAIN executor does once the target plan ran.
         Some(stats) => {
-            let sc = analyze_stmt_ctx(ex_plan, stats);
+            let sc = Arc::new(analyze_stmt_ctx(ex_plan, stats));
             ex_plan
                 .render_result_deferred(&ctx)
                 .and_then(|r| r.finish(&sc, ex_plan.runtime_stats_coll.as_ref()))

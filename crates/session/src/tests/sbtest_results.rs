@@ -3301,20 +3301,99 @@ fn explain_analyze_end_to_end() {
     );
     assert_eq!(json, &want);
 
-    // 5. Boundary stubs: the memory debug mode, true_card_cost. The session runs the next
-    // statement normally.
+    // 5. Boundary stub: memory debug mode (`X`). The session runs the next statement normally.
     s.vars_mut().memory_debug_mode_min_heap_in_use = 1 << 30;
     s.vars_mut().memory_debug_mode_alarm_ratio = 1;
     let err = run_text(&mut s, "EXPLAIN ANALYZE SELECT c FROM sbtest1 WHERE id = 1").unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D12.12"), "{err}");
+    assert_eq!(blocked_by(&err), Some("X"), "{err}");
     s.vars_mut().memory_debug_mode_min_heap_in_use = 0;
     s.vars_mut().memory_debug_mode_alarm_ratio = 0;
-    let err = run_text(
+
+    // 6. FORMAT = 'true_card_cost': recalculates cost with true cardinality after execution and
+    // emits the three calibration warnings (`cost formula`, `factor costs`, `factor weights`).
+    let (cols, rows) = run_text(
         &mut s,
         "EXPLAIN ANALYZE FORMAT = 'true_card_cost' SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 5",
     )
-    .unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D12.12"), "{err}");
+    .unwrap();
+    assert_eq!(
+        cols,
+        cols_of(&[
+            "id",
+            "estRows",
+            "estCost",
+            "costFormula",
+            "actRows",
+            "task",
+            "access object",
+            "execution info",
+            "operator info",
+            "memory",
+            "disk",
+        ])
+    );
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[0][4], "5", "TableReader actRows");
+    assert!(
+        rows[0][3].contains("tikv_scan_factor(") && rows[0][3].contains("tidb_kv_net_factor("),
+        "TableReader costFormula should contain calibrated cost formula: {}",
+        rows[0][3]
+    );
+    let warns: Vec<String> = s
+        .vars()
+        .stmt_ctx()
+        .get_warnings()
+        .into_iter()
+        .map(|w| w.err.to_string())
+        .collect();
+    assert_eq!(warns.len(), 3, "expected 3 calibration warnings: {warns:?}");
+    assert_eq!(warns[0], format!("cost formula: {}", rows[0][3]));
+    assert!(warns[1].starts_with("factor costs: {"), "{warns:?}");
+    assert!(warns[2].starts_with("factor weights: {"), "{warns:?}");
+
+    // Root Sort over TableReader uses TableReader's true actRows (5) in its recalculated costFormula.
+    let (_, sort_rows) = run_text(
+        &mut s,
+        "EXPLAIN ANALYZE FORMAT = 'true_card_cost' SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 5 ORDER BY c",
+    )
+    .unwrap();
+    assert!(sort_rows[0][0].starts_with("Sort_"), "{sort_rows:?}");
+    assert_eq!(sort_rows[0][4], "5", "Sort actRows");
+    assert!(
+        sort_rows[0][3].contains("orderCPU(5*log(5)*tidb_cpu_factor(49.9))"),
+        "Sort costFormula should use true cardinality 5: {}",
+        sort_rows[0][3]
+    );
+    let sort_warns: Vec<String> = s
+        .vars()
+        .stmt_ctx()
+        .get_warnings()
+        .into_iter()
+        .map(|w| w.err.to_string())
+        .collect();
+    assert_eq!(sort_warns.len(), 3, "{sort_warns:?}");
+    assert_eq!(sort_warns[0], format!("cost formula: {}", sort_rows[0][3]));
+    assert!(
+        sort_warns[1].contains("\"tidb_cpu_factor\":"),
+        "{sort_warns:?}"
+    );
+    assert!(
+        sort_warns[2].contains("\"tidb_cpu_factor\":"),
+        "{sort_warns:?}"
+    );
+
+    // Fast-plan PointGet under true_card_cost produces 0.00 cost and N/A costFormula with no warnings.
+    let (_, pg_rows) = run_text(
+        &mut s,
+        "EXPLAIN ANALYZE FORMAT = 'true_card_cost' SELECT c FROM sbtest1 WHERE id = 1",
+    )
+    .unwrap();
+    assert_eq!(pg_rows.len(), 1);
+    assert_eq!(pg_rows[0][2], "0.00");
+    assert_eq!(pg_rows[0][3], "N/A");
+    assert_eq!(pg_rows[0][4], "1");
+    assert!(s.vars().stmt_ctx().get_warnings().is_empty());
+
     let (_, rows) = run_text(&mut s, "SELECT c FROM sbtest1 WHERE id = 3").unwrap();
     assert_eq!(rows, texts(&[&["c3"]]));
 }
