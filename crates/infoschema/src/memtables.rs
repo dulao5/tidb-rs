@@ -189,6 +189,8 @@ pub const TableMemoryUsage: &str = "MEMORY_USAGE";
 pub const TableMemoryUsageOpsHistory: &str = "MEMORY_USAGE_OPS_HISTORY";
 /// TableTiDBIndexUsage is a table to show the usage stats of indexes in the current instance.
 pub const TableTiDBIndexUsage: &str = "TIDB_INDEX_USAGE";
+/// TableTiFlashReplica is the string constant of tiflash replica table.
+pub const TableTiFlashReplica: &str = "TIFLASH_REPLICA";
 
 /// The IDs of the defined tables (Go `tableIDMap`, the entries of the tables defined here).
 const TABLE_ID_MAP: &[(&str, i64)] = &[
@@ -215,6 +217,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     ),
     (TableProcesslist, InformationSchemaDBID + 33),
     (TableTiDBIndexes, InformationSchemaDBID + 34),
+    (TableSlowQuery, InformationSchemaDBID + 35),
     (TableTiDBHotRegions, InformationSchemaDBID + 36),
     (TableTiKVStoreStatus, InformationSchemaDBID + 37),
     (TableAnalyzeStatus, InformationSchemaDBID + 38),
@@ -224,6 +227,11 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TableClusterInfo, InformationSchemaDBID + 42),
     (TableClusterConfig, InformationSchemaDBID + 43),
     (TableClusterLoad, InformationSchemaDBID + 44),
+    (TableTiFlashReplica, InformationSchemaDBID + 45),
+    (
+        crate::cluster::ClusterTableSlowLog,
+        InformationSchemaDBID + 46,
+    ),
     (
         crate::cluster::ClusterTableProcesslist,
         InformationSchemaDBID + 47,
@@ -1226,6 +1234,149 @@ fn partitions_cols() -> Vec<columnInfo> {
         col("TIDB_PARTITION_ID", mysql::TypeLonglong, 21),
         col("TIDB_PLACEMENT_POLICY_NAME", mysql::TypeVarchar, 64),
         col("TIDB_AFFINITY", mysql::TypeVarchar, 128),
+    ]
+}
+
+/// `slowQueryCols` (`pkg/infoschema/tables.go:892-977`, 84 columns).
+fn slow_query_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            decimal: 6,
+            flag: mysql::PriKeyFlag | mysql::NotNullFlag | mysql::BinaryFlag,
+            ..col("Time", mysql::TypeTimestamp, 26)
+        },
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("Txn_start_ts", mysql::TypeLonglong, 20)
+        },
+        col("User", mysql::TypeVarchar, 64),
+        col("Host", mysql::TypeVarchar, 64),
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("Conn_ID", mysql::TypeLonglong, 20)
+        },
+        col("Session_alias", mysql::TypeVarchar, 64),
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("Exec_retry_count", mysql::TypeLonglong, 20)
+        },
+        col("Exec_retry_time", mysql::TypeDouble, 22),
+        col("Query_time", mysql::TypeDouble, 22),
+        col("Parse_time", mysql::TypeDouble, 22),
+        col("Compile_time", mysql::TypeDouble, 22),
+        col("Rewrite_time", mysql::TypeDouble, 22),
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("Preproc_subqueries", mysql::TypeLonglong, 20)
+        },
+        col("Preproc_subqueries_time", mysql::TypeDouble, 22),
+        col("Optimize_time", mysql::TypeDouble, 22),
+        col("Wait_TS", mysql::TypeDouble, 22),
+        col("Prewrite_time", mysql::TypeDouble, 22),
+        col("Wait_prewrite_binlog_time", mysql::TypeDouble, 22),
+        col("Commit_time", mysql::TypeDouble, 22),
+        col("Get_commit_ts_time", mysql::TypeDouble, 22),
+        col("Commit_backoff_time", mysql::TypeDouble, 22),
+        col("Backoff_types", mysql::TypeVarchar, 64),
+        col("Resolve_lock_time", mysql::TypeDouble, 22),
+        col("Local_latch_wait_time", mysql::TypeDouble, 22),
+        col("Write_keys", mysql::TypeLonglong, 22),
+        col("Write_size", mysql::TypeLonglong, 22),
+        col("Prewrite_region", mysql::TypeLonglong, 22),
+        col("Txn_retry", mysql::TypeLonglong, 22),
+        col("Cop_time", mysql::TypeDouble, 22),
+        col("Process_time", mysql::TypeDouble, 22),
+        col("Wait_time", mysql::TypeDouble, 22),
+        col("Backoff_time", mysql::TypeDouble, 22),
+        col("LockKeys_time", mysql::TypeDouble, 22),
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("Request_count", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("Total_keys", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("Process_keys", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("Rocksdb_delete_skipped_count", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("Rocksdb_key_skipped_count", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("Rocksdb_block_cache_hit_count", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("Rocksdb_block_read_count", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("Rocksdb_block_read_byte", mysql::TypeLonglong, 20)
+        },
+        col("DB", mysql::TypeVarchar, 64),
+        col("Index_names", mysql::TypeVarchar, 100),
+        col("Is_internal", mysql::TypeTiny, 1),
+        col("Digest", mysql::TypeVarchar, 64),
+        col("Stats", mysql::TypeVarchar, 512),
+        col("Cop_proc_avg", mysql::TypeDouble, 22),
+        col("Cop_proc_p90", mysql::TypeDouble, 22),
+        col("Cop_proc_max", mysql::TypeDouble, 22),
+        col("Cop_proc_addr", mysql::TypeVarchar, 64),
+        col("Cop_wait_avg", mysql::TypeDouble, 22),
+        col("Cop_wait_p90", mysql::TypeDouble, 22),
+        col("Cop_wait_max", mysql::TypeDouble, 22),
+        col("Cop_wait_addr", mysql::TypeVarchar, 64),
+        col("Mem_max", mysql::TypeLonglong, 20),
+        col("Disk_max", mysql::TypeLonglong, 20),
+        col("KV_total", mysql::TypeDouble, 22),
+        col("PD_total", mysql::TypeDouble, 22),
+        col("Backoff_total", mysql::TypeDouble, 22),
+        col("Write_sql_response_total", mysql::TypeDouble, 22),
+        col("Result_rows", mysql::TypeLonglong, 22),
+        col("Warnings", mysql::TypeLongBlob, UnspecifiedLength),
+        col("Backoff_Detail", mysql::TypeVarchar, 4096),
+        col("Prepared", mysql::TypeTiny, 1),
+        col("Succ", mysql::TypeTiny, 1),
+        col("IsExplicitTxn", mysql::TypeTiny, 1),
+        col("IsWriteCacheTable", mysql::TypeTiny, 1),
+        col("Plan_from_cache", mysql::TypeTiny, 1),
+        col("Plan_from_binding", mysql::TypeTiny, 1),
+        col("Has_more_results", mysql::TypeTiny, 1),
+        col("Resource_group", mysql::TypeVarchar, 64),
+        col("Request_unit_read", mysql::TypeDouble, 22),
+        col("Request_unit_write", mysql::TypeDouble, 22),
+        col("Time_queued_by_rc", mysql::TypeDouble, 22),
+        col("Tidb_cpu_time", mysql::TypeDouble, 22),
+        col("Tikv_cpu_time", mysql::TypeDouble, 22),
+        col("Storage_from_kv", mysql::TypeTiny, 1),
+        col("Storage_from_mpp", mysql::TypeTiny, 1),
+        col("Plan", mysql::TypeLongBlob, UnspecifiedLength),
+        col("Plan_digest", mysql::TypeVarchar, 128),
+        col("Binary_plan", mysql::TypeLongBlob, UnspecifiedLength),
+        col("Prev_stmt", mysql::TypeLongBlob, UnspecifiedLength),
+        col("Session_connect_attrs", mysql::TypeJSON, UnspecifiedLength),
+        col("Query", mysql::TypeLongBlob, UnspecifiedLength),
+    ]
+}
+
+/// `tableTableTiFlashReplicaCols` (`pkg/infoschema/tables.go:1209-1217`, 7 columns).
+fn table_tiflash_replica_cols() -> Vec<columnInfo> {
+    vec![
+        col("TABLE_SCHEMA", mysql::TypeVarchar, 64),
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        col("TABLE_ID", mysql::TypeLonglong, 21),
+        col("REPLICA_COUNT", mysql::TypeLonglong, 21),
+        col("LOCATION_LABELS", mysql::TypeVarchar, 64),
+        col("AVAILABLE", mysql::TypeTiny, 1),
+        col("PROGRESS", mysql::TypeDouble, 22),
     ]
 }
 
@@ -2564,6 +2715,7 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             ),
             (TableProcesslist, table_processlist_cols()),
             (TableTiDBIndexes, table_tidb_indexes_cols()),
+            (TableSlowQuery, slow_query_cols()),
             (TableTiDBHotRegions, table_tidb_hot_regions_cols()),
             (
                 TableTiDBHotRegionsHistory,
@@ -2583,6 +2735,7 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             (TableClusterLoad, table_cluster_load_cols()),
             (TableClusterHardware, table_cluster_hardware_cols()),
             (TableClusterSystemInfo, table_cluster_system_info_cols()),
+            (TableTiFlashReplica, table_tiflash_replica_cols()),
             (TableMetricTables, table_metric_tables_cols()),
             (TableDDLJobs, table_ddl_jobs_cols()),
             (TableSequences, table_sequences_cols()),
@@ -3771,5 +3924,77 @@ mod tests {
             assert!(tbl.type_().is_virtual_table());
             assert!(!is_unported_information_schema_table(lower));
         }
+    }
+
+    #[test]
+    fn csd8a_slow_query_and_tiflash_replica_meta_match_go() {
+        let slow_cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == TableSlowQuery)
+            .unwrap()
+            .1;
+        assert_eq!(slow_cols.len(), 84);
+        let mut slow_meta = build_table_meta(TableSlowQuery, slow_cols);
+        slow_meta.id = table_id(TableSlowQuery).unwrap();
+        assert_eq!(slow_meta.id, InformationSchemaDBID + 35);
+        assert!(!slow_meta.is_common_handle);
+        let slow_tbl =
+            create_info_schema_table(Allocators::default(), None, Arc::new(slow_meta)).unwrap();
+        assert!(slow_tbl.type_().is_virtual_table());
+        assert!(!is_unported_information_schema_table("slow_query"));
+
+        let cslow_cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == crate::cluster::ClusterTableSlowLog)
+            .unwrap()
+            .1;
+        assert_eq!(cslow_cols.len(), 85);
+        let mut cslow_meta = build_table_meta(crate::cluster::ClusterTableSlowLog, cslow_cols);
+        cslow_meta.id = table_id(crate::cluster::ClusterTableSlowLog).unwrap();
+        assert_eq!(cslow_meta.id, InformationSchemaDBID + 46);
+        assert_eq!(cslow_meta.columns.as_ref().unwrap()[0].name.o, "INSTANCE");
+        assert_eq!(cslow_meta.columns.as_ref().unwrap()[1].name.o, "Time");
+        assert!(cslow_meta.is_common_handle);
+        assert_eq!(cslow_meta.common_handle_version, 1);
+        let pk_idx = &cslow_meta.indices.as_ref().unwrap()[0];
+        assert!(pk_idx.primary);
+        assert_eq!(pk_idx.columns.as_ref().unwrap()[0].name.o, "Time");
+        assert_eq!(pk_idx.columns.as_ref().unwrap()[0].offset, 1);
+        let cslow_tbl =
+            create_info_schema_table(Allocators::default(), None, Arc::new(cslow_meta)).unwrap();
+        assert!(cslow_tbl.type_().is_cluster_table());
+        assert!(!is_unported_information_schema_table("cluster_slow_query"));
+
+        let tfr_cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == TableTiFlashReplica)
+            .unwrap()
+            .1;
+        let mut tfr_meta = build_table_meta(TableTiFlashReplica, tfr_cols);
+        tfr_meta.id = table_id(TableTiFlashReplica).unwrap();
+        assert_eq!(tfr_meta.id, InformationSchemaDBID + 45);
+        let tfr_names: Vec<&str> = tfr_meta
+            .columns
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|c| c.name.o.as_str())
+            .collect();
+        assert_eq!(
+            tfr_names,
+            [
+                "TABLE_SCHEMA",
+                "TABLE_NAME",
+                "TABLE_ID",
+                "REPLICA_COUNT",
+                "LOCATION_LABELS",
+                "AVAILABLE",
+                "PROGRESS",
+            ]
+        );
+        let tfr_tbl =
+            create_info_schema_table(Allocators::default(), None, Arc::new(tfr_meta)).unwrap();
+        assert!(tfr_tbl.type_().is_cluster_table());
+        assert!(!is_unported_information_schema_table("tiflash_replica"));
     }
 }

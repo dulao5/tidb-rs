@@ -16,9 +16,10 @@ use tidb_execdetails::clientgo::AtomicExecDetails;
 use tidb_kv::KeyRange;
 use tidb_kv::option::ReplicaReadType;
 use tidb_runtime::KillCancel;
+use tikv_client::proto::tikvpb::tikv_client::TikvClient;
 use tikv_client::proto::{coprocessor, kvrpcpb};
 use tikv_client::{
-    Backoff, CopSender, Timestamp, TimestampExt, TransactionClient, TransactionOptions,
+    Backoff, CopSender, DiagClient, Timestamp, TimestampExt, TransactionClient, TransactionOptions,
 };
 
 use crate::driver::safepoint::SafePointCache;
@@ -32,6 +33,26 @@ use super::tikv::{
 // glue: client-rust error to TiDB error (D07.1 driver/error)
 fn to_tidb_err(e: tikv_client::Error) -> Error {
     crate::driver::error::to_tidb_err(e.into())
+}
+
+/// Formats a TiDB coprocessor connection or non-timeout RPC error in client-go's
+/// `ErrConn.Error()` form (`[%s](%d) %s`, `internal/client/client.go:137`), appending the
+/// deduplicated `std::error::Error::source` chain so `handle_tidb_send_req_err` reports the
+/// failing node address and root cause (for example, `connection refused`) rather than bare
+/// `gRPC error: transport error`.
+// glue: client-go internal/client.ErrConn.Error formatting for EndpointType::TiDB errors
+fn format_tidb_conn_err(addr: &str, err: &dyn std::error::Error) -> Error {
+    let mut detail = err.to_string();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && !detail.contains(&s) {
+            detail.push_str(": ");
+            detail.push_str(&s);
+        }
+        cur = src.source();
+    }
+    Error::plain(format!("[{addr}](1) {detail}"))
 }
 
 // glue: RegionVerID conversion between the copr boundary and client-rust
@@ -273,9 +294,13 @@ impl TiKVRegionCache for ClientRustStore {
     }
 }
 
-/// One iterator's client helper: a client-rust [`CopSender`] at the iterator's timestamp,
-/// whose lock hints are the iterator's resolved / committed sets.
-pub struct ClientRustHelper(CopSender);
+/// One iterator's client helper: a client-rust [`CopSender`] at the iterator's timestamp
+/// (whose lock hints are the iterator's resolved / committed sets), plus a [`DiagClient`] for
+/// direct `kv.TiDB` coprocessor RPCs (`EndpointType::TiDB`).
+pub struct ClientRustHelper {
+    sender: CopSender,
+    diag: DiagClient,
+}
 
 impl ClientHelper for ClientRustHelper {
     type Backoffer = ClientRustBackoffer;
@@ -294,7 +319,7 @@ impl ClientHelper for ClientRustHelper {
         let kill_cancel = bo.kill_cancel.clone();
         let exec_details = bo.exec_details.clone();
         let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
-        let fut = std::pin::pin!(self.0.send_with_stale_read(
+        let fut = std::pin::pin!(self.sender.send_with_stale_read(
             &mut bo.bo,
             &ver,
             req,
@@ -308,6 +333,74 @@ impl ClientHelper for ClientRustHelper {
         Ok((r.resp, ctx, addr))
     }
 
+    // glue: ClientHelper.SendReqCtx (EndpointType::TiDB) over client-rust DiagClient::connect_grpc + TikvClient::coprocessor
+    async fn send_tidb_cop_req(
+        &self,
+        bo: &mut ClientRustBackoffer,
+        req: coprocessor::Request,
+        store_addr: &str,
+        timeout: Duration,
+    ) -> Result<(coprocessor::Response, Option<RPCContext>, String), Error> {
+        let kill_cancel = bo.kill_cancel.clone();
+        let exec_details = bo.exec_details.clone();
+        let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
+        let addr = store_addr.to_owned();
+        let diag = self.diag.clone();
+        let rpc_fut = std::pin::pin!(async move {
+            let fut = async {
+                let channel = diag
+                    .connect_grpc(&addr)
+                    .await
+                    .map_err(|e| format_tidb_conn_err(&addr, &e))?;
+                let mut client = TikvClient::new(channel)
+                    .max_decoding_message_size(usize::MAX)
+                    .max_encoding_message_size(usize::MAX);
+                let mut tonic_req = tonic::Request::new(req);
+                if !timeout.is_zero() {
+                    tonic_req.set_timeout(timeout);
+                }
+                match client.coprocessor(tonic_req).await {
+                    Ok(resp) => Ok(resp.into_inner()),
+                    Err(status) if status.code() == tonic::Code::DeadlineExceeded => {
+                        Err(crate::driver::error::ErrTiKVServerTimeout.fast_gen_by_args(
+                            tidb_base::go_args![format!("TiDB server timeout, address is {addr}")],
+                        ))
+                    }
+                    Err(status) => Err(format_tidb_conn_err(&addr, &status)),
+                }
+            };
+            if timeout.is_zero() {
+                fut.await
+            } else {
+                match tokio::time::timeout(timeout, fut).await {
+                    Ok(res) => res,
+                    Err(_) => Err(crate::driver::error::ErrTiKVServerTimeout.fast_gen_by_args(
+                        tidb_base::go_args![format!("TiDB server timeout, address is {addr}")],
+                    )),
+                }
+            }
+        });
+        let resp = match kill_cancel.as_ref() {
+            Some(kc) => {
+                tokio::select! {
+                    biased;
+                    _ = kc.cancelled() => {
+                        return Err(crate::driver::error::store_signal_to_error_for_cancel(Some(kc), kc.signal()));
+                    }
+                    res = scope.run(rpc_fut) => res?,
+                }
+            }
+            None => scope.run(rpc_fut).await?,
+        };
+        // Synthetic non-None RPCContext keeps handle_cop_response_keep on the TiDB path
+        // instead of falling through into region-miss backoff (coprocessor.rs:2320).
+        let ctx = RPCContext {
+            addr: store_addr.to_owned(),
+            ..Default::default()
+        };
+        Ok((resp, Some(ctx), store_addr.to_owned()))
+    }
+
     // glue: ClientHelper.ResolveLocksWithOpts + BackoffWithMaxSleepTxnLockFast over client-rust
     async fn resolve_lock_and_wait(
         &self,
@@ -317,7 +410,7 @@ impl ClientHelper for ClientRustHelper {
         let kill_cancel = bo.kill_cancel.clone();
         let exec_details = bo.exec_details.clone();
         let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
-        let fut = std::pin::pin!(self.0.resolve_lock(&mut bo.bo, lock_info));
+        let fut = std::pin::pin!(self.sender.resolve_lock(&mut bo.bo, lock_info));
         run_with_cancel(kill_cancel.as_ref(), &scope, fut).await
     }
 }
@@ -337,7 +430,10 @@ impl TiKVStore for ClientRustStore {
             )
             .cop_sender()
             .expect("keyspace disabled");
-        ClientRustHelper(sender)
+        ClientRustHelper {
+            sender,
+            diag: self.client.diag_client(),
+        }
     }
 
     // glue: backoff.NewBackofferWithVars over client-rust's time budget (D07.1)
@@ -526,6 +622,44 @@ mod tests {
             send_req_bytes <= MAX_FUTURE_BYTES,
             "ClientRustHelper::send_req_ctx future is {send_req_bytes} bytes, exceeding \
              {MAX_FUTURE_BYTES} B guardrail (jemalloc tcache_max is 32 KiB)"
+        );
+    }
+
+    #[tokio::test]
+    async fn format_tidb_conn_err_includes_addr_and_cause_chain() {
+        // Bind and immediately drop a loopback listener so the port refuses TCP connections.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        let transport_err = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .expect_err("connect to closed port must fail");
+        let tikv_err = tikv_client::Error::from(transport_err);
+        let formatted = format_tidb_conn_err(&addr, &tikv_err).to_string();
+        let prefix = format!("[{addr}](1) ");
+        assert!(
+            formatted.starts_with(&prefix),
+            "expected client-go ErrConn prefix `{prefix}`, got: {formatted}"
+        );
+        assert!(
+            formatted
+                .to_ascii_lowercase()
+                .contains("connection refused"),
+            "expected root cause (`connection refused`) in formatted error, got: {formatted}"
+        );
+
+        let status = tonic::Status::unavailable("remote node shutting down");
+        let status_formatted = format_tidb_conn_err(&addr, &status).to_string();
+        assert!(
+            status_formatted.starts_with(&prefix),
+            "expected client-go ErrConn prefix `{prefix}`, got: {status_formatted}"
+        );
+        assert!(
+            status_formatted.contains("remote node shutting down"),
+            "expected status message in formatted error, got: {status_formatted}"
         );
     }
 }

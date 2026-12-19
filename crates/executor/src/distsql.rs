@@ -3055,16 +3055,16 @@ impl TableWorker {
         }
     }
 
-    // go: tableWorker.compareData L2 (boundary stub for ADMIN CHECK, blocked-by:D06.4)
+    // go: tableWorker.compareData L2 (boundary stub for ADMIN CHECK, blocked-by:X)
     async fn compare_data(
         &self,
         _exec_ctx: &ExecCtx,
         _table_reader: &mut TableReaderExecutor,
     ) -> Result<LookupTableTaskResult, Error> {
-        // glue: blocked-by:D06.4 (ADMIN CHECK tables.CompareIndexAndVal in IndexLookUp compareData)
+        // glue: blocked-by:X (D12.14 ADMIN CHECK tables.CompareIndexAndVal; only set by buildIndexLookUpChecker)
         Err(blocked(
-            "D06.4",
-            "tables.CompareIndexAndVal in IndexLookUp compareData",
+            "X",
+            "tables.CompareIndexAndVal in IndexLookUp compareData (ADMIN CHECK)",
         ))
     }
 
