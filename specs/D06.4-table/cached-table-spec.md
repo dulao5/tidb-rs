@@ -262,6 +262,7 @@ pub struct ImmutableKvCache {
 | 首次查询缓存表走 TiKV 并在后台异步加载、`EXPLAIN` 不触发加载、仅在读命中 `distance <= leaseDuration/2` 时触发续租 | Go 设计语义 | **原样保留** |
 | Go `cache.go:294` `renewLease` 覆盖 `cacheData` 时可能把刚加载完成的 `MemBuffer` 覆写回 `nil`（`TryReadFromCache` 随后返回 `loading == true`，至多一个租约周期内退回直读 TiKV，无错行也无可用性损失） | **纯性能竞态（非致命 Go bug）** | 依据 `#1273` “惯用 Rust 自然正确之处不刻意复现 Go bug”条款：采用 `generation` + `AtomicU64::fetch_max` 原位续租（§3.3），不作为致命修复处理 |
 | 后台任务生命周期取消（`Weak` + `CancellationToken`） | 可用性/内存防泄漏 | **采用 Rust RAII 取消**，防止 `NOCACHE`/GC 后孤儿任务持续续租 |
+| `InfoSchemaV2` `Data::gc_old_version` 主动从 SIEVE `table_cache` 移除已不可达旧版本 `(table_id, schema_version)`（Go `GCOldVersion` 仅删 `byName`/`byID`，未清理 `tableCache`） | **与 Go 的有意差异（内存/生命周期）** | 仅移除已由新版本取代且不再被活跃快照引用的旧版本表项，使 `NOCACHE`/`DROP TABLE` 的旧 `CachedTableImpl` 及时释放 `ImmutableKvCache`（最高 64 MiB）并触发 `Drop` 取消后台任务，不依赖 SIEVE 容量压力淘汰 |
 | 加载侧 `raw_kv_bytes > 256 MiB` 保护性中止（Go 无加载侧上限，仅在写入 `AddRecord`/`UpdateRecord` 检查 `64 MiB`） | **与 Go 的有意差异（安全护栏）** | 防止其他节点异常绕过 64 MiB 写入限制导致只读节点控制面 OOM，同时保证 `ImmutableKvCache` 的 `u32` 偏移永不溢出；中止加载并回退直读 TiKV，对所有合规 `<= 64 MiB` 缓存表零影响 |
 
 ---

@@ -796,4 +796,75 @@ mod tests {
             "Retryable key error must be classified retryable: {err}"
         );
     }
+
+    /// Pinned Go TiDB v8.5.8 `tablecodec.EncodeRow` (RowCodec v2, `rowcodec.Encoder{Enable: true}`)
+    /// golden wire bytes for `mysql.table_cache_meta` (`col_ids = [2, 3, 4]` for `lock_type`,
+    /// `lease`, `oldReadLease`; verified byte-for-byte against Go v8.5.8 in #1309 review).
+    #[test]
+    fn meta_row_v2_matches_pinned_go_v858_golden_bytes() {
+        let tbl = make_meta_table_info(45, [1, 2, 3, 4]);
+        let layout = MetaTableLayout::from_table_info(&tbl).unwrap();
+        let lease: u64 = 1_766_000_000_000u64 << 18; // 0x066c_b735_f000_0000
+        let old_lease: u64 = 1_765_999_990_000u64 << 18; // 0x066c_b735_53c0_0000
+
+        // RowCodec v2 layout (verified byte-for-byte against Go TiDB v8.5.8 tablecodec.EncodeRow):
+        // [0x80 (ver), 0x00 (flags), 0x03,0x00 (3 not-null), 0x00,0x00 (0 null),
+        //  0x02,0x03,0x04 (col_ids),
+        //  0x01,0x00 (end of col2), 0x09,0x00 (end of col3), 0x11,0x00 (end of col4),
+        //  enum_val (1B), lease (8B LE), oldReadLease (8B LE)]
+        let cases: &[(CachedTableLockType, u64, u64, &[u8])] = &[
+            (
+                CachedTableLockType::None,
+                0,
+                0,
+                &[
+                    0x80, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02, 0x03, 0x04, 0x01, 0x00, 0x02, 0x00,
+                    0x03, 0x00, 0x01, 0x00, 0x00,
+                ],
+            ),
+            (
+                CachedTableLockType::Read,
+                lease,
+                old_lease,
+                &[
+                    0x80, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02, 0x03, 0x04, 0x01, 0x00, 0x09, 0x00,
+                    0x11, 0x00, 0x02, 0x00, 0x00, 0x00, 0xf0, 0x35, 0xb7, 0x6c, 0x06, 0x00, 0x00,
+                    0xc0, 0x53, 0x35, 0xb7, 0x6c, 0x06,
+                ],
+            ),
+            (
+                CachedTableLockType::Intend,
+                lease,
+                old_lease,
+                &[
+                    0x80, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02, 0x03, 0x04, 0x01, 0x00, 0x09, 0x00,
+                    0x11, 0x00, 0x03, 0x00, 0x00, 0x00, 0xf0, 0x35, 0xb7, 0x6c, 0x06, 0x00, 0x00,
+                    0xc0, 0x53, 0x35, 0xb7, 0x6c, 0x06,
+                ],
+            ),
+            (
+                CachedTableLockType::Write,
+                lease,
+                0,
+                &[
+                    0x80, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02, 0x03, 0x04, 0x01, 0x00, 0x09, 0x00,
+                    0x0a, 0x00, 0x04, 0x00, 0x00, 0x00, 0xf0, 0x35, 0xb7, 0x6c, 0x06, 0x00,
+                ],
+            ),
+        ];
+
+        for &(lt, l, ol, golden) in cases {
+            let encoded = encode_meta_row_value(&layout, lt, l, ol).unwrap();
+            assert_eq!(encoded.as_slice(), golden, "golden mismatch for {lt:?}");
+            let decoded = decode_meta_row_value(&layout, golden).unwrap();
+            assert_eq!(
+                decoded,
+                TableCacheMetaRow {
+                    lock_type: lt,
+                    lease: l,
+                    old_read_lease: ol,
+                }
+            );
+        }
+    }
 }
