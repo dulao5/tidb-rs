@@ -13,7 +13,7 @@ mod zoneinfo;
 pub use instant::{Month, Time, Weekday, date, now, unix, weekday_string};
 pub use zoneinfo::{
     Location, TzError, ZoneInfo, fixed_zone, is_local, is_utc, load_location,
-    load_location_from_tzdata, load_tzinfo_from_dir_or_zip, local, utc,
+    load_location_from_tzdata, load_tzinfo_from_dir_or_zip, local, utc, utc_ref,
 };
 
 /// `time.Duration` (nanoseconds).
