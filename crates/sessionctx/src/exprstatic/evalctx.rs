@@ -358,6 +358,10 @@ impl EvalContextTrait for EvalContext {
     fn type_ctx(&self) -> TypeContext {
         self.state.type_ctx.clone()
     }
+    // glue: borrowed TypeCtx accessor avoiding per-row Arc refcount bouncing
+    fn type_ctx_ref(&self) -> std::borrow::Cow<'_, TypeContext> {
+        std::borrow::Cow::Borrowed(&self.state.type_ctx)
+    }
 
     /// ErrCtx returns the errctx.Context
     // go: EvalContext.ErrCtx L1

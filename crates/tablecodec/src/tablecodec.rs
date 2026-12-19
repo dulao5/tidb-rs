@@ -37,7 +37,7 @@ use tidb_base::dbterror::ClassXEval;
 use tidb_base::errno;
 use tidb_base::errors;
 use tidb_base::gofmt::Arg;
-use tidb_base::gostd::time::{Location, utc};
+use tidb_base::gostd::time::{Location, is_utc, utc, utc_ref};
 use tidb_base::gostd::{decode_rune, rune_count};
 use tidb_base::mysql;
 use tidb_base::terror;
@@ -475,9 +475,9 @@ fn flatten(loc: Option<&Arc<Location>>, data: &Datum) -> Result<Datum, Error> {
             let mut t = data.get_mysql_time();
             if t.tp() == mysql::TypeTimestamp
                 && let Some(loc) = loc
-                && !Arc::ptr_eq(loc, &utc())
+                && !is_utc(loc)
             {
-                t.convert_time_zone(loc, &utc())?;
+                t.convert_time_zone(loc, utc_ref())?;
             }
             let (v, err) = match t.to_packed_uint() {
                 Ok(v) => (v, Ok(())),
@@ -885,7 +885,7 @@ fn re_encode_handle_to<'a>(
     }
     let mut int_handle_bytes = buf.to_vec();
     let err = encode_value(
-        &utc(),
+        utc_ref(),
         &mut int_handle_bytes,
         std::slice::from_ref(&handle_datum),
     );
@@ -1576,7 +1576,7 @@ fn partition_id_bytes(partition_id: &[u8]) -> Result<Vec<u8>, Error> {
     let (_, pid) = decode_int(partition_id)?;
     let datum = new_int_datum(pid);
     let mut pid_bytes = Vec::new();
-    encode_value(&utc(), &mut pid_bytes, std::slice::from_ref(&datum))?;
+    encode_value(utc_ref(), &mut pid_bytes, std::slice::from_ref(&datum))?;
     Ok(pid_bytes)
 }
 

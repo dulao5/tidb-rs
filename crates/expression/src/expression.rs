@@ -607,8 +607,27 @@ pub fn eval_bool(
     expr_list: &[ExprRef],
     row: Row<'_>,
 ) -> Result<(bool, bool), Error> {
+    if expr_list.is_empty() {
+        return Ok((true, false));
+    }
+    let tc = ctx.type_ctx_ref();
+    eval_bool_with_type_ctx(ctx, st, &tc, expr_list, row)
+}
+
+/// Evaluates `expr_list` like [`eval_bool`] using a caller-hoisted [`TypeContext`], avoiding
+/// per-row `Arc<Location>` / `WarnHandler` refcount bouncing in tight scan loops.
+// glue: batch-hoisted variant of EvalBool avoiding per-row TypeContext Arc clones
+pub fn eval_bool_with_type_ctx(
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    tc: &tidb_types::context::Context,
+    expr_list: &[ExprRef],
+    row: Row<'_>,
+) -> Result<(bool, bool), Error> {
+    if expr_list.is_empty() {
+        return Ok((true, false));
+    }
     let mut has_null = false;
-    let tc = type_ctx(ctx);
     for expr in expr_list {
         let data = expr.eval(ctx, st, row)?;
         if data.is_null() {
@@ -624,7 +643,7 @@ pub fn eval_bool(
             continue;
         }
 
-        let (i, r) = data.to_bool(&tc);
+        let (i, r) = data.to_bool(tc);
         r?;
         if i == 0 {
             return Ok((false, false));
