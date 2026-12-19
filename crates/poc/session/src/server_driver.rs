@@ -6724,13 +6724,13 @@ mod tests {
                 );
 
                 // The OK info after a PoC-owned statement stays too. The PoC answers this
-                // `SET` (with 1054) in both modes (D12.12: a variable outside the PoC-honoured
-                // set stays on the PoC).
+                // `SET` (with 1054) in both modes (D12.12 SET2: GLOBAL / instance-scope SET
+                // stays on the PoC).
                 assert_eq!(
                     parity_query(
                         &mut cc,
                         &mut client,
-                        "SET @@session.tidb_opt_agg_push_down = 1",
+                        "SET @@global.tidb_opt_agg_push_down = 1",
                     )
                     .await
                     .map_err(|e| e.0),
@@ -6946,7 +6946,7 @@ mod tests {
                 let err = parity_query(
                     &mut cc,
                     &mut client,
-                    "SET @@session.tidb_opt_agg_push_down = 1",
+                    "SET @@global.tidb_opt_agg_push_down = 1",
                 )
                 .await
                 .unwrap_err();

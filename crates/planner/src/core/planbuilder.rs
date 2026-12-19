@@ -473,26 +473,32 @@ pub fn collect_kill_visit_info(
 
 /// The `SET` assignments the new stack does not run yet (system-variable SET, D12.12 spec
 /// `specs/D12.12-set` §3.1), shared by `PlanBuilder::build_set` and the router's precheck:
-/// `SET GLOBAL` (Go persists it to `mysql.global_variables` or runs an instance hook,
-/// `SetExecutor.setSysVariable` `set.go:146-186`); any instance-scope variable, whatever
-/// `tidb_enable_legacy_instance_scope` is (Go turns a non-GLOBAL one into a GLOBAL one when
-/// the switch is on, `set.go:139-144`, and the switch may change earlier in the same
-/// statement, so the answer must not depend on it); and the stale-read variables
-/// `tidb_snapshot` / `tx_read_ts` (snapshot read-TS validation and the snapshot InfoSchema,
-/// `set.go:198-247`), `tidb_read_staleness` and `tidb_enable_external_ts_read`, which the
-/// stale-read slices (D05.4) own. `None`: the assignment is built.
-// glue: boundary of system-variable SET (GLOBAL, instance scope, stale-read variables)
-pub fn set_stmt_unported(var: &tidb_parser::ast::VariableAssignment) -> Option<&'static str> {
+/// - `SET GLOBAL` (`X`, owner #58: Go persists it to `mysql.global_variables` or runs an instance
+///   hook, `SetExecutor.setSysVariable` `set.go:146-186`) and any instance-scope variable, whatever
+///   `tidb_enable_legacy_instance_scope` is (Go turns a non-GLOBAL one into a GLOBAL one when
+///   the switch is on, `set.go:139-144`, and the switch may change earlier in the same
+///   statement, so the answer must not depend on it);
+/// - the stale-read variables (`D05.4`: `tidb_snapshot`, `tx_read_ts`, `tidb_read_staleness`,
+///   `tidb_enable_external_ts_read`), which the stale-read slices (D05.4 SR4–SR6) own.
+///
+/// Returns `Some((block, reason))` when refused, or `None` when the assignment is built.
+// glue: boundary of system-variable SET (GLOBAL/instance scope X, stale-read variables D05.4)
+pub fn set_stmt_unported(
+    var: &tidb_parser::ast::VariableAssignment,
+) -> Option<(&'static str, &'static str)> {
     use tidb_sessionctx::variable::names::{TiDBSnapshot, TiDBTxnReadTS};
     if var.unported.is_some() {
-        return Some("this SET assignment syntax");
+        return Some(("X", "this SET assignment syntax"));
     }
     if !var.is_system {
         return None;
     }
     let sys_var = tidb_sessionctx::variable::get_sys_var(&var.name);
     if var.is_global || sys_var.as_deref().is_some_and(|sv| sv.has_instance_scope()) {
-        return Some("SET GLOBAL (system-variable SET of global or instance scope)");
+        return Some((
+            "X",
+            "SET GLOBAL (system-variable SET of global or instance scope)",
+        ));
     }
     if sys_var.as_deref().is_some_and(|sv| {
         [
@@ -503,10 +509,11 @@ pub fn set_stmt_unported(var: &tidb_parser::ast::VariableAssignment) -> Option<&
         ]
         .contains(&sv.name)
     }) {
-        return Some(
+        return Some((
+            "D05.4",
             "SET of a stale-read variable (tidb_snapshot, tx_read_ts, tidb_read_staleness, \
              tidb_enable_external_ts_read)",
-        );
+        ));
     }
     None
 }
@@ -616,8 +623,9 @@ impl<'ast> PlanBuilder<'ast> {
     ) -> Result<crate::core::common_plans::Set, Error> {
         let mut var_assigns = Vec::with_capacity(v.variables.len());
         for var in &v.variables {
-            if let Some(reason) = set_stmt_unported(var) {
-                return Err(blocked("D12.12", reason));
+            // glue: stub, blocked-by:D05.4, X (stale-read variables D05.4 SR4-SR6; SET GLOBAL / legacy instance scope X per #58)
+            if let Some((block, reason)) = set_stmt_unported(var) {
+                return Err(blocked(block, reason));
             }
             let mut assign = tidb_expression::VarAssignment {
                 name: var.name.clone(),

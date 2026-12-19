@@ -340,6 +340,82 @@ pub(super) fn poc_visible_sysvars() -> &'static [&'static str] {
     &NAMES
 }
 
+/// Every writable session-scoped variable NOT in [`SYNCED_SYSVARS`], NOT noop, and NOT one of
+/// the 4 stale-read variables already guarded by `Router::stale_read_refusal`.
+///
+/// Each entry stores `(name, compile_default, tikv_bootstrap_default)`: on a fresh TiKV cluster
+/// Go's `bootstrap.go:3767` populates `mysql.global_variables` with
+/// `GlobalSystemVariableInitialValue(name, value)` (which differs from `sv.value` on 6
+/// write-path-only variables such as `tidb_enable_async_commit`, `tidb_enable_1pc`, and
+/// `tidb_row_format_version`).
+fn unsynced_session_sysvars() -> &'static [(&'static str, String, String)] {
+    static ENTRIES: std::sync::LazyLock<Vec<(&'static str, String, String)>> =
+        std::sync::LazyLock::new(|| {
+            use tidb_sessionctx::variable::names::{TiDBSnapshot, TiDBTxnReadTS};
+            let mut entries: Vec<(&'static str, String, String)> =
+                tidb_sessionctx::variable::get_sys_vars()
+                    .filter(|sv| {
+                        sv.has_session_scope()
+                            && !sv.read_only
+                            && !sv.is_noop
+                            && !sv.has_instance_scope()
+                            && !SYNCED_SYSVARS.contains(&sv.name)
+                            && ![
+                                TiDBSnapshot,
+                                TiDBTxnReadTS,
+                                "tidb_read_staleness",
+                                "tidb_enable_external_ts_read",
+                            ]
+                            .contains(&sv.name)
+                    })
+                    .map(|sv| {
+                        let tikv_init =
+                            tidb_sessionctx::variable::global_system_variable_initial_value_for_store(
+                                sv.name, &sv.value, "tikv", false,
+                            );
+                        (sv.name, sv.value.clone(), tikv_init)
+                    })
+                    .collect();
+            entries.sort_unstable_by_key(|(name, _, _)| *name);
+            entries
+        });
+    &ENTRIES
+}
+
+/// SET2 PoC-unfit guard (`specs/D12.12-set` §3.4): returns the lexicographically first
+/// unsynced, non-noop session variable whose current value in `vars` differs from its
+/// compile-time default (and TiKV bootstrap initial value).
+///
+/// `collation_database` and `character_set_database` are synced to the PoC on `USE <db>`
+/// (`Router::sync_new_db_to_poc` / `sync_db`), so values matching `poc_collation_database` do
+/// not trip the guard; an explicit `SET collation_database` / `SET character_set_database` that
+/// diverges from the PoC's database collation still trips it.
+pub(super) fn unsynced_non_default_sysvar(
+    vars: &SessionVars,
+    poc_collation_database: Option<&str>,
+) -> Option<&'static str> {
+    for &(name, ref compile_default, ref tikv_init) in unsynced_session_sysvars() {
+        let Some(val) = vars.get_system_var_ref(name) else {
+            continue;
+        };
+        if name == tidb_sessionctx::variable::names::CollationDatabase {
+            if poc_collation_database == Some(val) {
+                continue;
+            }
+        } else if name == tidb_sessionctx::variable::names::CharsetDatabase
+            && let Some(co) = poc_collation_database
+            && let Ok(coll) = tidb_types::collate::get_collation_by_name(co)
+            && coll.charset_name.eq_ignore_ascii_case(val)
+        {
+            continue;
+        }
+        if val != compile_default.as_str() && val != tikv_init.as_str() {
+            return Some(name);
+        }
+    }
+    None
+}
+
 /// The session variables the PoC itself wrote with `assignments` (a `SET` it ran and accepted,
 /// so their values are ones it honours): `SET NAMES` / `SET CHARACTER SET` write the
 /// connection charset variables, a system variable writes its name and aliases. A new-stack

@@ -302,29 +302,27 @@ pub(super) fn show_precheck(
 }
 
 /// Step 1–2 for `SET` statements (`specs/D12.12-prepare/spec.md` §1.6, `specs/D12.12-set`
-/// §3.2):
-/// - An assignment `set_stmt_unported` refuses, or one of a session variable the PoC cannot
-///   honour, keeps the statement on the PoC+sync path (`Reason::Kind`).
-/// - Other statements (user variables, PoC-honoured session variables, `SET NAMES` /
-///   `SET CHARACTER SET`) route to the new stack after checking each RHS expression with
-///   [`Walker`] (keeping `@a := ...` blocked inside any subquery body).
+/// §3.2 & §3.4):
+/// - An assignment `set_stmt_unported` refuses (GLOBAL, legacy instance scope, stale-read
+///   variables) keeps the statement on the PoC+sync path (`Reason::Kind`).
+/// - All other statements (user variables, all session-scope system variables, `SET NAMES` /
+///   `SET CHARACTER SET`, `SET TRANSACTION`) route to the new stack after checking each RHS
+///   expression with [`Walker`] (keeping `@a := ...` blocked inside any subquery body).
 pub(super) fn set_precheck(
     set: &tidb_parser::ast::SetStmt,
     _allow_params: bool,
 ) -> Result<(), Reject> {
-    // System-variable SET (D12.12 spec `specs/D12.12-set` §3.2): an assignment the planner
-    // refuses (`set_stmt_unported`: GLOBAL, instance scope, stale-read variables) keeps the
-    // whole statement on the PoC, as does a session variable the PoC cannot honour (SET2 admits
-    // those). `SET NAMES` / `SET CHARACTER SET`, the PoC-honoured variables, removed variables
-    // (ignored) and unknown names (1193) run on the new stack; the router copies the values
-    // back to the PoC (`Router::sync_set_back`).
+    // System-variable SET (D12.12 SET2, `specs/D12.12-set` §3.2 & §3.4): an assignment the
+    // planner refuses (`set_stmt_unported`: GLOBAL, instance scope, stale-read variables) keeps
+    // the whole statement on the PoC. All session-scope system variables, `SET NAMES` / `SET
+    // CHARACTER SET`, removed variables (ignored) and unknown names (1193) run on the new stack;
+    // the router copies PoC-visible changes back (`Router::sync_set_back`) and guards PoC
+    // fallback whenever any unsynced session variable differs from its compile-time default.
     if set.variables.is_empty()
-        || set.variables.iter().any(|v| {
-            tidb_planner::core::planbuilder::set_stmt_unported(v).is_some()
-                || (v.is_system
-                    && tidb_sessionctx::variable::get_sys_var(&v.name)
-                        .is_some_and(|sv| !super::sync::is_synced(sv.name)))
-        })
+        || set
+            .variables
+            .iter()
+            .any(|v| tidb_planner::core::planbuilder::set_stmt_unported(v).is_some())
     {
         return Err(Reject::reason(super::Reason::Kind));
     }
