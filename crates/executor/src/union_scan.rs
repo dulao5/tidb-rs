@@ -19,7 +19,7 @@ use tidb_base::gostd::time::Location;
 use tidb_base::mysql::{self, SQLMode};
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::mut_row_from_types;
-use tidb_expression::expression::eval_bool;
+use tidb_expression::expression::eval_bool_with_type_ctx;
 use tidb_expression::{EvalState, ExprRef};
 use tidb_infoschema::table::column::{cast_value_with_stmt_ctx, get_zero_value};
 use tidb_infoschema::table::{ImmutableKvCache, TableRef};
@@ -158,16 +158,31 @@ impl UnionScanExec {
 
         let max_chunk_size = self.max_chunk_size().max(1) as usize;
         req.grow_and_reset(max_chunk_size);
+        let eval_ctx = self.expr_ctx.get_eval_ctx();
+        let batch_size = req.capacity();
+
+        // Fast path for cached-table reads without virtual columns or post-virtual predicates:
+        // decode directly into `req` in a tight batch without per-row `Vec<Datum>` / `MutRow`
+        // round-trips or redundant `TypeContext` `Arc` clones.
+        if self.virtual_column_index.is_empty()
+            && self.conditions_with_vir_col.is_empty()
+            && self.cursor4_add_rows.is_none()
+            && req.num_cols() > 0
+            && let Some(ref mut iter) = self.added_rows_iter
+            && iter.next_batch(eval_ctx.as_ref(), req, batch_size)?
+        {
+            return Ok(());
+        }
+
         let ret_types: Vec<FieldType> = exec::ret_types(self)
             .iter()
             .map(|ft| (**ft).clone())
             .collect();
         let mut mutable_row = mut_row_from_types(&ret_types);
-        let eval_ctx = self.expr_ctx.get_eval_ctx();
         let eval_state = EvalState::new();
         let schema = self.schema();
+        let vir_tc = (!self.conditions_with_vir_col.is_empty()).then(|| eval_ctx.type_ctx_ref());
 
-        let batch_size = req.capacity();
         while req.num_rows() < batch_size {
             let Some(row) = self.get_one_row(ctx, eval_ctx.as_ref()).await? else {
                 return Ok(());
@@ -200,15 +215,19 @@ impl UnionScanExec {
                 mutable_row.set_datum(idx, &cast_datum);
             }
 
-            let (matched, _) = eval_bool(
-                eval_ctx.as_ref(),
-                &eval_state,
-                &self.conditions_with_vir_col,
-                mutable_row.to_row(),
-            )?;
-            if matched {
-                req.append_row(mutable_row.to_row());
+            if let Some(ref tc) = vir_tc {
+                let (matched, _) = eval_bool_with_type_ctx(
+                    eval_ctx.as_ref(),
+                    &eval_state,
+                    tc,
+                    &self.conditions_with_vir_col,
+                    mutable_row.to_row(),
+                )?;
+                if !matched {
+                    continue;
+                }
             }
+            req.append_row(mutable_row.to_row());
         }
         Ok(())
     }

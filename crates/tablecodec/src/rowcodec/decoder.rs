@@ -23,7 +23,7 @@ use std::sync::Arc;
 use tidb_base::Error;
 use tidb_base::errors;
 use tidb_base::gofmt::Arg;
-use tidb_base::gostd::time::{Location, utc};
+use tidb_base::gostd::time::{Location, utc, utc_ref};
 use tidb_base::mysql;
 use tidb_chunk::Chunk;
 use tidb_codec::{decode_decimal, decode_float, encode_compact_bytes, encode_int, encode_uint};
@@ -53,14 +53,14 @@ use super::row::Row;
 // glue: Go *time.Location that may be nil
 pub(crate) fn convert_from_utc(t: &mut Time, loc: Option<&Arc<Location>>) -> Result<(), Error> {
     match loc {
-        Some(loc) => t.convert_time_zone(&utc(), loc),
+        Some(loc) => t.convert_time_zone(utc_ref(), loc),
         None => {
             if t.is_zero() {
                 return Ok(());
             }
             // UTC to UTC runs GoTime only: its error is Go's.
             let mut probe = *t;
-            probe.convert_time_zone(&utc(), &utc())?;
+            probe.convert_time_zone(utc_ref(), utc_ref())?;
             panic!("time: missing Location in call to Time.In")
         }
     }
@@ -431,7 +431,7 @@ impl ChunkDecoder {
                     && let Some(loc) = &self.decoder.loc
                     && !t.is_zero()
                 {
-                    t.convert_time_zone(&utc(), loc)?;
+                    t.convert_time_zone(utc_ref(), loc)?;
                 }
                 chk.append_time(col_idx, t);
             }
