@@ -30,19 +30,20 @@ use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::mut_row_from_types;
 use tidb_execdetails::execdetails::RuntimeStats;
 use tidb_infoschema::memtables::{
-    TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
-    TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal, TableClusterConfig,
-    TableClusterHardware, TableClusterInfo, TableClusterLoad, TableClusterLog,
+    TableAnalyzeStatus, TableAttributes, TableCharacterSets, TableCheckConstraints,
+    TableClientErrorsSummaryByHost, TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal,
+    TableClusterConfig, TableClusterHardware, TableClusterInfo, TableClusterLoad, TableClusterLog,
     TableClusterSystemInfo, TableCollationCharacterSetApplicability, TableCollations,
-    TableColumnPrivileges, TableColumns, TableConstraints, TableDDLJobs, TableDeadlocks,
-    TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory,
-    TableMetricTables, TablePartitions, TablePlacementPolicies, TableProcesslist, TableProfiling,
-    TableReferConst, TableRunawayWatches, TableSchemaPrivileges, TableSchemata, TableSequences,
-    TableStatistics, TableStorageStats, TableTablePrivileges, TableTables,
-    TableTiDBCheckConstraints, TableTiDBHotRegions, TableTiDBHotRegionsHistory, TableTiDBIndexes,
-    TableTiDBServersInfo, TableTiDBTrx, TableTiKVRegionPeers, TableTiKVRegionStatus,
-    TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
-    TableVariablesInfo, TableViews,
+    TableColumnPrivileges, TableColumns, TableConstraints, TableDDLJobs, TableDataLockWaits,
+    TableDeadlocks, TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
+    TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions, TablePlacementPolicies,
+    TableProcesslist, TableProfiling, TableReferConst, TableResourceGroups, TableRunawayWatches,
+    TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics, TableStorageStats,
+    TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions,
+    TableTiDBHotRegionsHistory, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
+    TableTiFlashIndexes, TableTiFlashSegments, TableTiFlashTables, TableTiKVRegionPeers,
+    TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes,
+    TableUserPrivileges, TableVariablesInfo, TableViews,
 };
 use tidb_kv::diag::{DiagLogMessage, DiagLogStream, DiagSearchLogRequest};
 use tidb_memory::tracker::new_tracker;
@@ -50,7 +51,7 @@ use tidb_model::{ColumnInfo, TableInfo};
 use tidb_planner::PhysicalPlan;
 use tidb_planner::core::memtable_predicate_extractor::{
     ClusterLogTableExtractor, ClusterTableExtractor, HotRegionsHistoryTableExtractor,
-    TableStorageStatsExtractor, TikvRegionPeersExtractor,
+    TableStorageStatsExtractor, TiFlashSystemTableExtractor, TikvRegionPeersExtractor,
 };
 use tidb_planner::core::physical_plans::PhysicalMemTable;
 use tidb_sessionctx::stmtctx::StatementContext;
@@ -72,8 +73,9 @@ use crate::cluster_info::{
 use crate::exec::ExecCtx;
 use crate::glue::{InfoSchemaRef, SessionContext};
 use crate::infoschema_reader::{
-    DDLJobsReaderExec, DeadlocksTableRetriever, HugeMemTableRetriever, MemTableRetriever,
-    TableStorageStatsRetriever, TiDBTrxTableRetriever, adjust_columns, build_runaway_watches_rows,
+    DDLJobsReaderExec, DataLockWaitsTableRetriever, DeadlocksTableRetriever, HugeMemTableRetriever,
+    MemTableRetriever, TableStorageStatsRetriever, TiDBTrxTableRetriever,
+    TiFlashSystemTableRetriever, adjust_columns, build_runaway_watches_rows,
     build_servers_info_rows, build_user_attributes_rows, build_variables_info_rows,
 };
 use crate::internal::exec::executor::{
@@ -116,6 +118,10 @@ pub(crate) enum Retriever {
     TiDBTrx(Box<TiDBTrxTableRetriever>),
     /// `deadlocksTableRetriever` (`D12.13` `RL4`: `INFORMATION_SCHEMA.DEADLOCKS`).
     Deadlocks(Box<DeadlocksTableRetriever>),
+    /// `dataLockWaitsTableRetriever` (`D12.13` `CSD5`: `INFORMATION_SCHEMA.DATA_LOCK_WAITS`).
+    DataLockWaits(Box<DataLockWaitsTableRetriever>),
+    /// `TiFlashSystemTableRetriever` (`D12.13` `CSD5`: `INFORMATION_SCHEMA.TIFLASH_{TABLES,SEGMENTS,INDEXES}`).
+    TiFlashSystemTable(Box<TiFlashSystemTableRetriever>),
     /// `clusterConfigRetriever` (`D12.13` `CSD6`: `INFORMATION_SCHEMA.CLUSTER_CONFIG`).
     ClusterConfig(Box<ClusterConfigRetriever>),
     /// `tikvRegionPeersRetriever` (`D12.13` `CSD2b`: `INFORMATION_SCHEMA.TIKV_REGION_PEERS`).
@@ -147,6 +153,8 @@ impl Retriever {
             | Retriever::HugeMemTable(_)
             | Retriever::TiDBTrx(_)
             | Retriever::Deadlocks(_)
+            | Retriever::DataLockWaits(_)
+            | Retriever::TiFlashSystemTable(_)
             | Retriever::ClusterConfig(_)
             | Retriever::TikvRegionPeers(_)
             | Retriever::TableStorageStats(_)
@@ -175,6 +183,8 @@ impl Retriever {
             | Retriever::HugeMemTable(_)
             | Retriever::TiDBTrx(_)
             | Retriever::Deadlocks(_)
+            | Retriever::DataLockWaits(_)
+            | Retriever::TiFlashSystemTable(_)
             | Retriever::ClusterConfig(_)
             | Retriever::TikvRegionPeers(_)
             | Retriever::TableStorageStats(_)
@@ -251,6 +261,9 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
             | TableTiKVRegionStatus
             | TableTiDBHotRegions
             | TableClusterInfo
+            | TableAnalyzeStatus
+            | TableAttributes
+            | TableResourceGroups
     )
 }
 
@@ -341,6 +354,11 @@ pub async fn build_mem_table(
         } else {
             None
         };
+        let analyze_jobs = if v.table.name.o.as_str() == TableAnalyzeStatus {
+            Some(sctx.fetch_analyze_jobs().await?)
+        } else {
+            None
+        };
         let store = sctx.get_store();
         let domain_is = sctx.get_domain_info_schema();
         let session_manager = sctx.session_manager();
@@ -389,7 +407,8 @@ pub async fn build_mem_table(
                 memory_usage_ops_history,
             )
             .with_storage(store.clone(), domain_is)
-            .with_cluster_context(store, cluster_topo),
+            .with_cluster_context(store, cluster_topo)
+            .with_analyze_jobs(analyze_jobs),
         ));
         return Ok(Box::new(MemTableReaderExec {
             base: new_base_executor_v2(
@@ -531,6 +550,77 @@ pub async fn build_mem_table(
             v.columns.clone(),
             is,
             has_process_priv,
+        )));
+        return Ok(Box::new(MemTableReaderExec {
+            base: new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            table: Arc::clone(&v.table),
+            retriever,
+        }));
+    }
+
+    if v.table.name.o.as_str() == TableDataLockWaits {
+        let is = sctx
+            .get_txn_info_schema()
+            .or_else(|| sctx.get_info_schema())
+            .ok_or_else(|| tidb_base::errors::new("InfoSchema is not available"))?;
+        let domain_is = sctx.get_domain_info_schema();
+        let store = sctx.get_store();
+        let plan_ctx = sctx.get_plan_ctx();
+        let vars = sctx.get_session_vars();
+        let has_process_priv = tidb_planner::core::logical_plan_builder::has_priv(
+            plan_ctx.privilege_manager.as_deref(),
+            &vars.active_roles,
+            tidb_base::mysql::ProcessPriv,
+        );
+        let retriever = Retriever::DataLockWaits(Box::new(DataLockWaitsTableRetriever::new(
+            Arc::clone(&v.table),
+            v.columns.clone(),
+            is,
+            domain_is,
+            store,
+            has_process_priv,
+        )));
+        return Ok(Box::new(MemTableReaderExec {
+            base: new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            table: Arc::clone(&v.table),
+            retriever,
+        }));
+    }
+
+    if matches!(
+        v.table.name.o.as_str(),
+        TableTiFlashTables | TableTiFlashSegments | TableTiFlashIndexes
+    ) {
+        let is = sctx
+            .get_txn_info_schema()
+            .or_else(|| sctx.get_info_schema())
+            .ok_or_else(|| tidb_base::errors::new("InfoSchema is not available"))?;
+        let store = sctx.get_store();
+        let extractor = v
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<TiFlashSystemTableExtractor>())
+            .cloned()
+            .unwrap_or_default();
+        let vars = sctx.get_session_vars();
+        let retriever = Retriever::TiFlashSystemTable(Box::new(TiFlashSystemTableRetriever::new(
+            Arc::clone(&v.table),
+            v.columns.clone(),
+            is,
+            store,
+            extractor,
         )));
         return Ok(Box::new(MemTableReaderExec {
             base: new_base_executor_v2(
@@ -830,6 +920,8 @@ impl Executor for MemTableReaderExec {
             Retriever::HugeMemTable(r) => r.retrieve(ctx)?,
             Retriever::TiDBTrx(r) => r.retrieve()?,
             Retriever::Deadlocks(r) => r.retrieve().await?,
+            Retriever::DataLockWaits(r) => r.retrieve().await?,
+            Retriever::TiFlashSystemTable(r) => r.retrieve().await?,
             Retriever::TikvRegionPeers(r) => r.retrieve().await?,
             Retriever::TableStorageStats(r) => r.retrieve().await?,
             Retriever::HotRegionsHistory(r) => r.retrieve(ctx).await?,

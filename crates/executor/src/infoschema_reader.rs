@@ -39,12 +39,15 @@ use tidb_infoschema::error::ErrTableNotExists;
 use tidb_infoschema::infoschema::has_auto_increment_column;
 use tidb_infoschema::infoschema_v2::{Ctx, with_refill_option};
 use tidb_infoschema::memtables::{
-    CatalogVal, ForeignKeyType, PrimaryConstraint, PrimaryKeyType, TableCharacterSets,
-    TableCheckConstraints, TableClientErrorsSummaryByHost, TableClientErrorsSummaryByUser,
-    TableClientErrorsSummaryGlobal, TableClusterInfo, TableCollationCharacterSetApplicability,
-    TableCollations, TableColumnPrivileges, TableConstraints, TableEngines, TableKeyColumn,
-    TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory, TableMetricTables,
-    TablePartitions, TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst,
+    CatalogVal, DataLockWaitsColumnCurrentHoldingTrxID, DataLockWaitsColumnKey,
+    DataLockWaitsColumnKeyInfo, DataLockWaitsColumnSQLDigest, DataLockWaitsColumnSQLDigestText,
+    DataLockWaitsColumnTrxID, ForeignKeyType, PrimaryConstraint, PrimaryKeyType,
+    TableAnalyzeStatus, TableAttributes, TableCharacterSets, TableCheckConstraints,
+    TableClientErrorsSummaryByHost, TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal,
+    TableClusterInfo, TableCollationCharacterSetApplicability, TableCollations,
+    TableColumnPrivileges, TableConstraints, TableEngines, TableKeyColumn, TableKeywords,
+    TableMemoryUsage, TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions,
+    TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst, TableResourceGroups,
     TableRunawayWatches, TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics,
     TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions,
     TableTiDBIndexes, TableTiDBServersInfo, TableTiKVRegionStatus, TableTiKVStoreStatus,
@@ -80,7 +83,8 @@ use tidb_planner::core::memtable_infoschema_extractor::{
     InfoSchemaTiDBCheckConstraintsExtractor, InfoSchemaViewsExtractor, parse_ids,
 };
 use tidb_planner::core::memtable_predicate_extractor::{
-    MemTablePredicateExtractor, TableStorageStatsExtractor, TiKVRegionStatusExtractor,
+    MemTablePredicateExtractor, TableStorageStatsExtractor, TiFlashSystemTableExtractor,
+    TiKVRegionStatusExtractor,
 };
 use tidb_planner::core::plan_cache_utils::{InfoSchemaLookup, statement_table_names};
 use tidb_planner::core::planbuilder::{PlanBuilderOptNoExecution, new_plan_builder};
@@ -112,7 +116,9 @@ use tidb_types::mydecimal::MyDecimal;
 use tidb_types::time::{ZeroDatetimeStr, from_go_time, new_time};
 
 use crate::exec::ExecCtx;
-use crate::glue::{InfoSchemaRef, MemoryUsageOpsHistoryEntry, MemoryUsageSnapshot};
+use crate::glue::{
+    AnalyzeJobEntry, InfoSchemaRef, MemoryUsageOpsHistoryEntry, MemoryUsageSnapshot,
+};
 
 /// Empty fallback row-stats cache used when no `StatsHandle` is bound (unit/mock sessions),
 /// preserving `IsSequence() => row_count = 1` parity.
@@ -158,6 +164,7 @@ pub(crate) struct MemTableRetriever {
     store: Option<Arc<dyn tidb_kv::kv::Storage>>,
     domain_is: Option<InfoSchemaRef>,
     cluster_topo: Option<crate::cluster_info::ClusterTopologyInput>,
+    analyze_jobs: Option<Vec<AnalyzeJobEntry>>,
 }
 
 impl MemTableRetriever {
@@ -204,6 +211,7 @@ impl MemTableRetriever {
             store: None,
             domain_is: None,
             cluster_topo: None,
+            analyze_jobs: None,
         }
     }
 
@@ -228,6 +236,13 @@ impl MemTableRetriever {
     ) -> Self {
         self.store = store;
         self.cluster_topo = cluster_topo;
+        self
+    }
+
+    /// Attaches analyze jobs scanned from `mysql.analyze_jobs` in `build_mem_table` (`D12.13 CSD3`, N2).
+    // glue: builder setter for AnalyzeJobEntry rows
+    pub(crate) fn with_analyze_jobs(mut self, analyze_jobs: Option<Vec<AnalyzeJobEntry>>) -> Self {
+        self.analyze_jobs = analyze_jobs;
         self
     }
 
@@ -361,6 +376,9 @@ impl MemTableRetriever {
                 TableTiDBServersInfo => self.set_data_for_servers_info()?,
                 TableTiKVStoreStatus => self.data_for_tikv_store_status().await?,
                 TableTiKVRegionStatus => self.set_data_for_tikv_region_status().await?,
+                TableAnalyzeStatus => self.set_data_for_analyze_status().await?,
+                TableAttributes => self.set_data_for_attributes().await?,
+                TableResourceGroups => self.set_data_from_resource_groups().await?,
                 TableTiDBHotRegions => self.set_data_for_tidb_hot_regions().await?,
                 other => {
                     return Err(tidb_base::errors::new(format!(
@@ -2461,7 +2479,738 @@ impl MemTableRetriever {
         Ok(())
     }
 
+    /// `memtableRetriever.setDataForAnalyzeStatus` (`infoschema_reader.go:2682-2685`).
+    // go: memtableRetriever.setDataForAnalyzeStatus L2 (rows fetched via SessionContext::fetch_analyze_jobs in build_mem_table, N2)
+    async fn set_data_for_analyze_status(&mut self) -> Result<(), Error> {
+        let rows = data_for_analyze_status_helper(self).await?;
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataForAttributes` (`infoschema_reader.go:3685-3777`).
+    // go: memtableRetriever.setDataForAttributes L2 (fetches PD region-label rules via Helper::try_get_pd_http_client, N2)
+    async fn set_data_for_attributes(&mut self) -> Result<(), Error> {
+        let Some(store) = self
+            .store
+            .as_ref()
+            .filter(|s| s.diag_storage().is_some())
+            .cloned()
+        else {
+            return Err(tidb_base::errors::new(
+                "get the label rules failed: pd http client is not initialized",
+            ));
+        };
+        let tikv_helper = tidb_store::driver::helper::Helper::from_storage(store);
+        let pd_cli = tikv_helper
+            .try_get_pd_http_client()
+            .map_err(|err| tidb_base::errors::annotate(err, "get the label rules failed"))?;
+        let rules = pd_cli
+            .get_all_region_label_rules()
+            .await
+            .map_err(|err| tidb_base::errors::annotate(err, "get the label rules failed"))?;
+
+        let mut rows = Vec::with_capacity(rules.len());
+        for rule in rules {
+            let (db_name, table_name, partition_name) = match check_rule(&rule) {
+                Ok(parts) => parts,
+                Err(err) => {
+                    tidb_base::log_warn!(
+                        "check table-rule failed",
+                        "ID" => &rule.id,
+                        "error" => &err,
+                    );
+                    continue;
+                }
+            };
+            let table_id = match decode_table_id_from_rule(&rule) {
+                Ok(id) => id,
+                Err(err) => {
+                    tidb_base::log_warn!(
+                        "decode table ID from rule failed",
+                        "ID" => &rule.id,
+                        "error" => &err,
+                    );
+                    continue;
+                }
+            };
+            if table_or_partition_not_exist(
+                &db_name,
+                &table_name,
+                &partition_name,
+                &self.is,
+                table_id,
+            )
+            .await
+            {
+                continue;
+            }
+            if table_name.is_empty()
+                || db_name.is_empty()
+                || !self.has_priv(
+                    &db_name.to_ascii_lowercase(),
+                    &table_name.to_ascii_lowercase(),
+                    mysql::SelectPriv,
+                )
+            {
+                continue;
+            }
+            let labels = restore_region_labels(&rule.labels);
+            let mut ranges = Vec::new();
+            for item in rule.data.as_deref().unwrap_or(&[]) {
+                if item.is_object {
+                    let start_key = item.start_key.as_deref().unwrap_or("%!s(<nil>)");
+                    let end_key = item.end_key.as_deref().unwrap_or("%!s(<nil>)");
+                    ranges.push(format!("[{start_key}, {end_key}]"));
+                }
+            }
+            let kr = ranges.join(", ");
+            let row = vec![
+                str_datum(&rule.id),
+                str_datum(&rule.rule_type),
+                str_datum(&labels),
+                str_datum(&kr),
+            ];
+            self.record_memory_consume(&row)?;
+            rows.push(row);
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataFromResourceGroups` (`infoschema_reader.go:3855-3970`).
+    // go: memtableRetriever.setDataFromResourceGroups L2 (fetches PD resource groups via Storage::diag_storage::list_resource_groups, N2)
+    async fn set_data_from_resource_groups(&mut self) -> Result<(), Error> {
+        const BURSTABLE_STR: &str = "YES";
+        const BURST_DISABLE_STR: &str = "NO";
+        const UNLIMITED_FILL_RATE: &str = "UNLIMITED";
+        // Matches kvproto resource_manager.GroupMode_RUMode = 1.
+        const RM_GROUP_MODE_RU_MODE: i32 = 1;
+
+        let Some(diag) = self.store.as_ref().and_then(|s| s.diag_storage()) else {
+            return Err(tidb_base::errors::new(
+                "failed to access resource group manager, error message is resource group client is not initialized",
+            ));
+        };
+        let resource_groups = diag.list_resource_groups().await.map_err(|err| {
+            tidb_base::errors::new(format!(
+                "failed to access resource group manager, error message is {}",
+                String::from_utf8_lossy(&err.error())
+            ))
+        })?;
+
+        let mut rows = Vec::with_capacity(resource_groups.len());
+        for group in resource_groups {
+            let mut burstable = BURST_DISABLE_STR;
+            let priority = tidb_parser::model::priority_value_to_name(group.priority as u64);
+            let fillrate = if group.fill_rate == i32::MAX as u64 {
+                UNLIMITED_FILL_RATE.to_owned()
+            } else {
+                group.fill_rate.to_string()
+            };
+
+            let mut limit_builder = String::new();
+            if let Some(setting) = &group.runaway_settings {
+                let Some(rule) = &setting.rule else {
+                    return Err(tidb_base::errors::new(
+                        "unexpected runaway config in resource group",
+                    ));
+                };
+                let mut first_param = true;
+                if rule.exec_elapsed_time_ms > 0 {
+                    let dur =
+                        (rule.exec_elapsed_time_ms as i64).saturating_mul(gotime::MILLISECOND);
+                    limit_builder
+                        .push_str(&format!("EXEC_ELAPSED='{}'", gotime::duration_string(dur)));
+                    first_param = false;
+                }
+                if rule.processed_keys > 0 {
+                    if !first_param {
+                        limit_builder.push_str(", ");
+                    }
+                    limit_builder.push_str(&format!("PROCESSED_KEYS={}", rule.processed_keys));
+                    first_param = false;
+                }
+                if rule.request_unit > 0 {
+                    if !first_param {
+                        limit_builder.push_str(", ");
+                    }
+                    limit_builder.push_str(&format!("RU={}", rule.request_unit));
+                }
+                let action_type = tidb_parser::model::RunawayActionType(setting.action);
+                match action_type {
+                    tidb_parser::model::RunawayActionDryRun
+                    | tidb_parser::model::RunawayActionCooldown
+                    | tidb_parser::model::RunawayActionKill => {
+                        limit_builder.push_str(&format!(", ACTION={}", action_type.to_string()));
+                    }
+                    tidb_parser::model::RunawayActionSwitchGroup => {
+                        limit_builder.push_str(&format!(
+                            ", ACTION={}({})",
+                            action_type.to_string(),
+                            setting.switch_group_name
+                        ));
+                    }
+                    _ => {}
+                }
+                if let Some(watch) = &setting.watch {
+                    let watch_str = tidb_parser::model::RunawayWatchType(watch.tp).to_string();
+                    if watch.lasting_duration_ms > 0 {
+                        let dur = watch
+                            .lasting_duration_ms
+                            .saturating_mul(gotime::MILLISECOND);
+                        limit_builder.push_str(&format!(
+                            ", WATCH={watch_str} DURATION='{}'",
+                            gotime::duration_string(dur)
+                        ));
+                    } else {
+                        limit_builder.push_str(&format!(", WATCH={watch_str} DURATION=UNLIMITED"));
+                    }
+                }
+            }
+
+            let mut bg_builder = String::new();
+            if let Some(setting) = &group.background_settings {
+                let mut first = true;
+                if !setting.job_types.is_empty() {
+                    bg_builder.push_str(&format!("TASK_TYPES='{}'", setting.job_types.join(",")));
+                    first = false;
+                }
+                if setting.utilization_limit > 0 {
+                    if !first {
+                        bg_builder.push_str(", ");
+                    }
+                    bg_builder
+                        .push_str(&format!("UTILIZATION_LIMIT={}", setting.utilization_limit));
+                }
+            }
+
+            let row = if group.mode == RM_GROUP_MODE_RU_MODE {
+                if group.burst_limit < 0 {
+                    burstable = BURSTABLE_STR;
+                }
+                vec![
+                    str_datum(&group.name),
+                    str_datum(&fillrate),
+                    str_datum(priority),
+                    str_datum(burstable),
+                    if limit_builder.is_empty() {
+                        Datum::default()
+                    } else {
+                        str_datum(&limit_builder)
+                    },
+                    if bg_builder.is_empty() {
+                        Datum::default()
+                    } else {
+                        str_datum(&bg_builder)
+                    },
+                ]
+            } else {
+                vec![
+                    str_datum(&group.name),
+                    Datum::default(),
+                    Datum::default(),
+                    Datum::default(),
+                    Datum::default(),
+                    Datum::default(),
+                ]
+            };
+            self.record_memory_consume(&row)?;
+            rows.push(row);
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
     // go-exception: X memtableRetriever.setDataFromIndexUsage (pkg/statistics/handle/usage/indexusage is permanently X; TIDB_INDEX_USAGE remains blocked before open() pending owner decision in specs/D12.13-infoschema-reader/runtime-local-diag-spec.md §5.2)
+}
+
+/// `dataForAnalyzeStatusHelper` (`pkg/executor/infoschema_reader.go:2522-2611`).
+///
+/// Formats analyze jobs scanned at a fresh TSO from `mysql.analyze_jobs`, applying per-table
+/// `AllPrivMask` checks, UTC-to-session-timezone `DATETIME(0)` conversion, and running-job
+/// remaining duration / progress / estimated row count computation.
+// go: dataForAnalyzeStatusHelper L2 (reads pre-scanned mysql.analyze_jobs entries instead of ExecRestrictedSQL, N2)
+async fn data_for_analyze_status_helper(
+    e: &mut MemTableRetriever,
+) -> Result<Vec<Vec<Datum>>, Error> {
+    const ANALYZE_RUNNING: &str = "running";
+
+    let jobs = e.analyze_jobs.take().unwrap_or_default();
+    let mut rows = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        if !e.has_priv(
+            &job.table_schema.to_ascii_lowercase(),
+            &job.table_name.to_ascii_lowercase(),
+            mysql::AllPrivMask,
+        ) {
+            continue;
+        }
+        let start_time_datum = match &job.start_time_utc {
+            Some(t) => new_time_datum(new_time(
+                from_go_time(&t.in_loc(&e.time_zone)),
+                mysql::TypeDatetime,
+                0,
+            )),
+            None => Datum::default(),
+        };
+        let end_time_datum = match &job.end_time_utc {
+            Some(t) => new_time_datum(new_time(
+                from_go_time(&t.in_loc(&e.time_zone)),
+                mysql::TypeDatetime,
+                0,
+            )),
+            None => Datum::default(),
+        };
+        let fail_reason_datum = match &job.fail_reason {
+            Some(reason) => str_datum(reason),
+            None => Datum::default(),
+        };
+        let proc_id_datum = match job.process_id {
+            Some(pid) => new_uint_datum(pid),
+            None => Datum::default(),
+        };
+
+        let mut remain_duration_datum = Datum::default();
+        let mut progress_datum = Datum::default();
+        let mut estimated_row_cnt_datum = Datum::default();
+        if job.state == ANALYZE_RUNNING && !job.job_info.starts_with("merge global stats") {
+            let Some(start_utc) = job.start_time_utc.as_ref() else {
+                return Err(tidb_base::errors::new("invalid start time"));
+            };
+            let (remaining_duration, progress, estimated_row_cnt, remain_err) =
+                get_remain_duration_for_analyze_status_helper(
+                    e,
+                    Some(start_utc),
+                    &job.table_schema,
+                    &job.table_name,
+                    &job.partition_name,
+                    job.processed_rows,
+                )
+                .await;
+            if let Some(err) = remain_err {
+                tidb_base::log_warn!(
+                    "get remaining duration failed",
+                    "error" => &err,
+                );
+            }
+            if let Some(rem) = remaining_duration {
+                remain_duration_datum =
+                    str_datum(&tidb_execdetails::execdetails::format_duration(rem));
+            }
+            progress_datum = tidb_types::datum::new_float64_datum(progress);
+            estimated_row_cnt_datum = new_int_datum(estimated_row_cnt as i64);
+        }
+
+        let row = vec![
+            str_datum(&job.table_schema),
+            str_datum(&job.table_name),
+            str_datum(&job.partition_name),
+            str_datum(&job.job_info),
+            new_int_datum(job.processed_rows),
+            start_time_datum,
+            end_time_datum,
+            str_datum(&job.state),
+            fail_reason_datum,
+            str_datum(&job.instance),
+            proc_id_datum,
+            remain_duration_datum,
+            progress_datum,
+            estimated_row_cnt_datum,
+        ];
+        e.record_memory_consume(&row)?;
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// `getRemainDurationForAnalyzeStatusHelper` (`pkg/executor/infoschema_reader.go:2613-2656`).
+// go: getRemainDurationForAnalyzeStatusHelper L2 (direct PD region-stats + KV record count fallback replacing internal COUNT(*), N2)
+async fn get_remain_duration_for_analyze_status_helper(
+    e: &MemTableRetriever,
+    start_time_utc: Option<&gotime::Time>,
+    db_name: &str,
+    table_name: &str,
+    partition_name: &str,
+    processed_rows: i64,
+) -> (Option<gotime::Duration>, f64, f64, Option<Error>) {
+    let mut remaining_duration: gotime::Duration = 0;
+    let mut percentage = 0.0f64;
+    let mut total_cnt = 0.0f64;
+    if let Some(start_utc) = start_time_utc {
+        let duration = gotime::now().sub(start_utc);
+        let tb = match e
+            .is
+            .table_by_name(
+                Ctx::background(),
+                &CIStr::new(db_name),
+                &CIStr::new(table_name),
+            )
+            .await
+        {
+            Ok(tb) => tb,
+            Err(err) => return (None, percentage, total_cnt, Some(err)),
+        };
+        let mut tid = 0i64;
+        let mut physical_ids = Vec::new();
+        if let Some(stats_handle) = &e.stats_handle {
+            let meta = tb.meta();
+            let stats_tbl = if !partition_name.is_empty() {
+                if let Some(pt) = meta.get_partition_info() {
+                    tid = pt.get_partition_id_by_name(partition_name);
+                }
+                if tid > 0 {
+                    physical_ids.push(tid);
+                }
+                stats_handle.get_physical_table_stats(tid, meta)
+            } else {
+                tid = meta.id;
+                if let Some(pt) = meta.get_partition_info()
+                    && let Some(defs) = &pt.definitions
+                    && !defs.is_empty()
+                {
+                    physical_ids.extend(defs.iter().map(|d| d.id));
+                } else {
+                    physical_ids.push(tid);
+                }
+                stats_handle.get_physical_table_stats(tid, meta)
+            };
+            if stats_tbl.realtime_count != 0 {
+                total_cnt = stats_tbl.realtime_count as f64;
+            }
+        }
+        if (tid > 0 && total_cnt == 0.0) || (processed_rows as f64) > total_cnt {
+            total_cnt = get_approximate_table_count_from_storage(
+                e.store.as_ref(),
+                tid,
+                db_name,
+                table_name,
+                partition_name,
+                &physical_ids,
+            )
+            .await;
+        }
+        (remaining_duration, percentage) =
+            cal_remain_info_for_analyze_status(total_cnt as i64, processed_rows, duration);
+    }
+    (Some(remaining_duration), percentage, total_cnt, None)
+}
+
+/// `calRemainInfoForAnalyzeStatus` (`pkg/executor/infoschema_reader.go:2658-2679`).
+// go: calRemainInfoForAnalyzeStatus L1
+fn cal_remain_info_for_analyze_status(
+    total_cnt: i64,
+    processed_rows: i64,
+    duration: gotime::Duration,
+) -> (gotime::Duration, f64) {
+    if total_cnt == 0 {
+        return (0, 100.0);
+    }
+    let remain_line = total_cnt - processed_rows;
+    let processed = if processed_rows == 0 {
+        1
+    } else {
+        processed_rows
+    };
+    let dur = if duration == 0 {
+        gotime::SECOND
+    } else {
+        duration
+    };
+    let dur_secs = (dur as f64) / (gotime::SECOND as f64);
+    let i = (remain_line as f64) * dur_secs / (processed as f64);
+    let percentage = (processed as f64) / (total_cnt as f64);
+    ((i as i64).saturating_mul(gotime::SECOND), percentage)
+}
+
+/// 30-second TTL matching Go `pdhelper.defaultPDHelper` (`pkg/executor/internal/pdhelper/pd.go:45-49`).
+const APPROX_TABLE_COUNT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// 1 MiB-entry capacity matching Go `ttlcache.WithCapacity(1024*1024)` (`pd.go:48`).
+const APPROX_TABLE_COUNT_CAP: usize = 1024 * 1024;
+
+/// Process-global TTL cache for [`get_approximate_table_count_from_storage`], mirroring Go
+/// `pdhelper.GlobalPDHelper` (`pkg/executor/internal/pdhelper/pd.go:34-85`).
+struct ApproximateTableCountCache {
+    ttl: std::time::Duration,
+    cap: usize,
+    entries: parking_lot::Mutex<HashMap<String, (f64, std::time::Instant)>>,
+}
+
+impl ApproximateTableCountCache {
+    fn new(ttl: std::time::Duration, cap: usize) -> Self {
+        Self {
+            ttl,
+            cap,
+            entries: parking_lot::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get_at(&self, key: &str, now: std::time::Instant) -> Option<f64> {
+        let mut map = self.entries.lock();
+        if let Some(&(val, expires_at)) = map.get(key) {
+            if now < expires_at {
+                return Some(val);
+            }
+            map.remove(key);
+        }
+        None
+    }
+
+    fn set_at(&self, key: String, val: f64, now: std::time::Instant) {
+        let mut map = self.entries.lock();
+        if map.len() >= self.cap && !map.contains_key(&key) {
+            map.retain(|_, (_, exp)| now < *exp);
+            if map.len() >= self.cap
+                && let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, (_, exp))| *exp)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(key, (val, now + self.ttl));
+    }
+}
+
+static APPROX_TABLE_COUNT_CACHE: std::sync::LazyLock<ApproximateTableCountCache> =
+    std::sync::LazyLock::new(|| {
+        ApproximateTableCountCache::new(APPROX_TABLE_COUNT_TTL, APPROX_TABLE_COUNT_CAP)
+    });
+
+/// Exact cache key format of Go `pdhelper.approximateTableCountKey` (`pd.go:69-71`).
+// go: approximateTableCountKey L1
+fn approximate_table_count_key(
+    tid: i64,
+    db_name: &str,
+    table_name: &str,
+    partition_name: &str,
+) -> String {
+    format!("{tid}_{db_name}_{table_name}_{partition_name}")
+}
+
+/// Cached approximate table count matching Go `PDHelper.GetApproximateTableCountFromStorage`
+/// (`pkg/executor/internal/pdhelper/pd.go:74-85`): 30 s process-global TTL keyed by
+/// `tid_db_table_partition`, caching both successes and failure `0.0` results.
+// go: PDHelper.GetApproximateTableCountFromStorage L2 (30s process-global TTL cache over direct PD region-stats + KV record count fallback replacing internal COUNT(*), N2)
+async fn get_approximate_table_count_from_storage(
+    store: Option<&Arc<dyn tidb_kv::kv::Storage>>,
+    tid: i64,
+    db_name: &str,
+    table_name: &str,
+    partition_name: &str,
+    physical_ids: &[i64],
+) -> f64 {
+    get_approximate_table_count_with_cache(
+        &APPROX_TABLE_COUNT_CACHE,
+        std::time::Instant::now(),
+        store,
+        tid,
+        db_name,
+        table_name,
+        partition_name,
+        physical_ids,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn get_approximate_table_count_with_cache(
+    cache: &ApproximateTableCountCache,
+    now: std::time::Instant,
+    store: Option<&Arc<dyn tidb_kv::kv::Storage>>,
+    tid: i64,
+    db_name: &str,
+    table_name: &str,
+    partition_name: &str,
+    physical_ids: &[i64],
+) -> f64 {
+    let key = approximate_table_count_key(tid, db_name, table_name, partition_name);
+    if let Some(cached) = cache.get_at(&key, now) {
+        return cached;
+    }
+    let result = compute_approximate_table_count_from_storage(store, tid, physical_ids).await;
+    cache.set_at(key, result, now);
+    result
+}
+
+/// Approximates table row count from PD region stats (when `region_count > 2`) or by scanning
+/// record keys across `physical_ids` on a fresh TSO snapshot for small tables (`<= 2` regions),
+/// matching Go `pdhelper.getApproximateTableCountFromStorage` (`pd.go:87-128`) without internal SQL.
+// glue: Go pdhelper.getApproximateTableCountFromStorage fallback for ANALYZE_STATUS
+async fn compute_approximate_table_count_from_storage(
+    store: Option<&Arc<dyn tidb_kv::kv::Storage>>,
+    tid: i64,
+    physical_ids: &[i64],
+) -> f64 {
+    let Some(store) = store.filter(|s| s.diag_storage().is_some()) else {
+        return 0.0;
+    };
+    let helper = tidb_store::driver::helper::Helper::from_storage(Arc::clone(store));
+    let Ok(region_stats) = helper.get_pd_region_stats(tid, true).await else {
+        return 0.0;
+    };
+    if region_stats.count > 2 {
+        return region_stats.storage_keys as f64;
+    }
+    let Ok(ver) = store
+        .current_version(tidb_kv::txn_scope_var::GlobalTxnScope)
+        .await
+    else {
+        return 0.0;
+    };
+    let snap = store.get_snapshot(ver);
+    let ids = if physical_ids.is_empty() {
+        std::slice::from_ref(&tid)
+    } else {
+        physical_ids
+    };
+    let mut count = 0u64;
+    let mut steps = 0usize;
+    for &pid in ids {
+        if pid <= 0 {
+            continue;
+        }
+        let start = tidb_tablecodec::tablecodec::gen_table_record_prefix(pid);
+        let end = start.prefix_next();
+        let Ok(mut it) = snap.iter(&start, &end).await else {
+            return 0.0;
+        };
+        while it.valid() {
+            if tidb_tablecodec::tablecodec::is_record_key(&it.key().0) {
+                count += 1;
+            }
+            if it.next().await.is_err() {
+                it.close();
+                return 0.0;
+            }
+            steps += 1;
+            if steps.is_multiple_of(256) {
+                tokio::task::yield_now().await;
+            }
+        }
+        it.close();
+    }
+    count as f64
+}
+
+/// `checkRule` (`pkg/executor/infoschema_reader.go:4094-4118`).
+// go: checkRule L1
+fn check_rule(
+    rule: &tidb_store::driver::helper::PdLabelRule,
+) -> Result<(String, String, String), Error> {
+    let s: Vec<&str> = rule.id.split('/').collect();
+    if s.len() < 3 {
+        return Err(tidb_base::errors::new(format!(
+            "invalid label rule ID: {}",
+            rule.id
+        )));
+    }
+    if rule.rule_type.is_empty() {
+        return Err(tidb_base::errors::new("empty label rule type"));
+    }
+    if rule.labels.is_empty() {
+        return Err(tidb_base::errors::new("the label rule has no label"));
+    }
+    if rule.data.is_none() {
+        return Err(tidb_base::errors::new("the label rule has no data"));
+    }
+    let db_name = s[1].to_owned();
+    let table_name = s[2].to_owned();
+    let partition_name = if s.len() > 3 {
+        s[3].to_owned()
+    } else {
+        String::new()
+    };
+    Ok((db_name, table_name, partition_name))
+}
+
+/// `decodeTableIDFromRule` (`pkg/executor/infoschema_reader.go:4120-4147`).
+// go: decodeTableIDFromRule L1
+fn decode_table_id_from_rule(rule: &tidb_store::driver::helper::PdLabelRule) -> Result<i64, Error> {
+    let datas = rule
+        .data
+        .as_deref()
+        .ok_or_else(|| tidb_base::errors::new(format!("there is no data in rule {}", rule.id)))?;
+    if datas.is_empty() {
+        return Err(tidb_base::errors::new(format!(
+            "there is no data in rule {}",
+            rule.id
+        )));
+    }
+    let data = &datas[0];
+    if !data.is_object {
+        return Err(tidb_base::errors::new(format!(
+            "get the label rules {} failed",
+            rule.id
+        )));
+    }
+    let start_key_str = data.start_key.as_deref().unwrap_or("%!s(<nil>)");
+    let mut key = decode_hex_key(start_key_str).map_err(|_| {
+        tidb_base::errors::new(format!(
+            "decode key from start_key {start_key_str} in rule {} failed",
+            rule.id
+        ))
+    })?;
+    if let Ok((_, bs)) = tidb_codec::bytes::decode_bytes(&key, None) {
+        key = bs;
+    }
+    let table_id = tidb_tablecodec::tablecodec::decode_table_id(&key);
+    if table_id == 0 {
+        return Err(tidb_base::errors::new(format!(
+            "decode tableID from key {} in rule {} failed",
+            String::from_utf8_lossy(&key),
+            rule.id
+        )));
+    }
+    Ok(table_id)
+}
+
+/// `tableOrPartitionNotExist` (`pkg/executor/infoschema_reader.go:4149-4165`).
+// go: tableOrPartitionNotExist L1
+async fn table_or_partition_not_exist(
+    db_name: &str,
+    table_name: &str,
+    partition_name: &str,
+    is: &InfoSchemaRef,
+    table_id: i64,
+) -> bool {
+    if partition_name.is_empty() {
+        match is
+            .table_by_name(
+                Ctx::background(),
+                &CIStr::new(db_name),
+                &CIStr::new(table_name),
+            )
+            .await
+        {
+            Ok(cur_table) => cur_table.meta().id != table_id,
+            Err(_) => true,
+        }
+    } else {
+        let (_, _, part_info) = is.find_table_by_partition_id(table_id).await;
+        part_info.is_none()
+    }
+}
+
+/// Formats PD region labels into the `ATTRIBUTES` string matching Go `label.RestoreRegionLabels`
+/// (`pkg/ddl/label/attributes.go:100-117`).
+// glue: Go pkg/ddl/label.RestoreRegionLabels
+fn restore_region_labels(labels: &[tidb_store::driver::helper::PdRegionLabel]) -> String {
+    let mut sb = String::new();
+    for (i, label) in labels.iter().enumerate() {
+        if matches!(label.key.as_str(), "db" | "table" | "partition") {
+            continue;
+        }
+        if i > 0 {
+            sb.push(',');
+        }
+        sb.push('"');
+        sb.push_str(&label.key);
+        sb.push('=');
+        sb.push_str(&label.value);
+        sb.push('"');
+    }
+    sb
 }
 
 /// Parses an RFC 3339 timestamp string from PD HTTP JSON into a MySQL `DATETIME(0)` matching
@@ -4210,6 +4959,635 @@ impl TableStorageStatsRetriever {
             self.cur_table += 1;
         }
         Ok(rows)
+    }
+}
+
+/// Optimistic lock-resolution entry corresponding to client-go `txnlock.ResolvingLock`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DiagResolvingLock {
+    pub(crate) txn_id: u64,
+    pub(crate) lock_txn_id: u64,
+    pub(crate) key: Vec<u8>,
+}
+
+/// `dataLockWaitsTableRetriever` (`pkg/executor/infoschema_reader.go:3117-3300`).
+pub(crate) struct DataLockWaitsTableRetriever {
+    table: Arc<TableInfo>,
+    columns: Vec<Arc<ColumnInfo>>,
+    is: InfoSchemaRef,
+    domain_is: Option<InfoSchemaRef>,
+    store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    has_process_priv: bool,
+    lock_waits: Vec<tidb_kv::diag::DiagLockWaitEntry>,
+    resolving_locks: Vec<DiagResolvingLock>,
+    initialized: bool,
+    retrieved: bool,
+    total_rows: usize,
+    processed_rows: usize,
+    batch_size: usize,
+}
+
+// glue: DATA_LOCK_WAITS resolving_locks is empty until client-rust exposes LockResolver.Resolving() (#1264, blocked-by:D12.13)
+fn fetch_resolving_locks() -> Vec<DiagResolvingLock> {
+    Vec::new()
+}
+
+impl DataLockWaitsTableRetriever {
+    // glue: constructor for dataLockWaitsTableRetriever
+    pub(crate) fn new(
+        table: Arc<TableInfo>,
+        columns: Vec<Arc<ColumnInfo>>,
+        is: InfoSchemaRef,
+        domain_is: Option<InfoSchemaRef>,
+        store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+        has_process_priv: bool,
+    ) -> Self {
+        Self {
+            table,
+            columns,
+            is,
+            domain_is,
+            store,
+            has_process_priv,
+            lock_waits: Vec::new(),
+            resolving_locks: Vec::new(),
+            initialized: false,
+            retrieved: false,
+            total_rows: 0,
+            processed_rows: 0,
+            batch_size: 1024,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_resolving_locks(mut self, resolving_locks: Vec<DiagResolvingLock>) -> Self {
+        self.resolving_locks = resolving_locks;
+        self
+    }
+
+    /// `dataLockWaitsTableRetriever.retrieve` (`pkg/executor/infoschema_reader.go:3127-3300`).
+    ///
+    /// Known differences vs Go v8.5.8:
+    /// - Ruling `R99` (#1254): decodes `resource_group_tag` strictly for the current batch slice
+    ///   `lock_waits[lock_waits_start..lock_waits_end]` instead of Go's `for i, lw := range r.lockWaits`
+    ///   writing into `make([]string, end-start)`, which panics with index-out-of-range whenever
+    ///   total rows exceed 1024.
+    /// - `SQL_DIGEST_TEXT` resolves digests against the local `StmtSummaryByDigestMap` (no
+    ///   internal SQL `GetRestrictedSQLExecutor`). When `SQL_DIGEST_TEXT` is requested and a
+    ///   non-empty digest is not found locally, returns `ErrNotSupportedYet` (1235, naming
+    ///   `CSD8c`) rather than silently returning `NULL` where Go queries
+    ///   `CLUSTER_STATEMENTS_SUMMARY*`.
+    /// - `resolving_locks` is empty until `client-rust` exposes `LockResolver.Resolving()`
+    ///   (#1264, tracked via `blocked-by:D12.13` in `fetch_resolving_locks`).
+    // go: dataLockWaitsTableRetriever.retrieve L2 (R99/#1254 batch-sliced digest decode avoids >1024 OOB panic; SQL_DIGEST_TEXT checks local StmtSummaryByDigestMap and returns 1235 on unknown digest until CSD8c; resolving_locks tracked in #1264)
+    pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
+        let _ = &self.table;
+        if self.retrieved {
+            return Ok(Vec::new());
+        }
+        if !self.initialized {
+            if !self.has_process_priv {
+                return Err(ErrSpecificAccessDenied.gen_with_stack_by_args(go_args!["PROCESS"]));
+            }
+            self.initialized = true;
+            let Some(store) = self.store.as_ref() else {
+                self.retrieved = true;
+                return Err(tidb_kv::error::ErrNotImplemented.clone());
+            };
+            match store.get_lock_waits().await {
+                Ok(waits) => self.lock_waits = waits,
+                Err(err) => {
+                    self.retrieved = true;
+                    return Err(err);
+                }
+            }
+            if self.resolving_locks.is_empty() {
+                self.resolving_locks = fetch_resolving_locks();
+            }
+            self.total_rows = self.lock_waits.len() + self.resolving_locks.len();
+            self.batch_size = 1024;
+        }
+
+        if self.processed_rows >= self.total_rows {
+            self.retrieved = true;
+            return Ok(Vec::new());
+        }
+        let start = self.processed_rows;
+        let end = (start + self.batch_size).min(self.total_rows);
+        self.processed_rows = end;
+        if self.processed_rows >= self.total_rows {
+            self.retrieved = true;
+        }
+
+        let mut need_digest = false;
+        let mut need_sql_text = false;
+        for c in &self.columns {
+            if c.name.o == DataLockWaitsColumnSQLDigestText {
+                need_sql_text = true;
+            } else if c.name.o == DataLockWaitsColumnSQLDigest {
+                need_digest = true;
+            }
+        }
+
+        let lock_waits_start = start.min(self.lock_waits.len());
+        let resolving_start = start - lock_waits_start;
+        let lock_waits_end = end.min(self.lock_waits.len());
+        let resolving_end = end - lock_waits_end;
+        let batch_lock_waits = &self.lock_waits[lock_waits_start..lock_waits_end];
+
+        let mut digests: Vec<String> = Vec::new();
+        if need_digest || need_sql_text {
+            digests = Vec::with_capacity(batch_lock_waits.len());
+            for lw in batch_lock_waits {
+                match tidb_store::util::resourcegrouptag::decode_resource_group_tag(
+                    &lw.resource_group_tag,
+                ) {
+                    Ok(digest_bytes) => {
+                        digests.push(bytes_to_lower_hex(&digest_bytes));
+                    }
+                    Err(err) => {
+                        tidb_base::log_warn!(
+                            "failed to decode resource group tag",
+                            "error" => &err,
+                        );
+                        digests.push(String::new());
+                    }
+                }
+            }
+        }
+
+        let mut digest_texts: HashMap<String, String> = HashMap::new();
+        if need_sql_text {
+            for digest in &digests {
+                if !digest.is_empty() {
+                    digest_texts.entry(digest.clone()).or_default();
+                }
+            }
+            tidb_observe::stmtsummary::StmtSummaryByDigestMap
+                .lookup_digest_texts(&mut digest_texts);
+            if digest_texts.values().any(String::is_empty) {
+                return Err(tidb_base::blocked::blocked(
+                    "D12.13",
+                    "DATA_LOCK_WAITS cross-node SQL_DIGEST_TEXT lookup (CSD8c)",
+                ));
+            }
+        }
+
+        let mut res = Vec::with_capacity(end - start);
+        for (row_idx, lw) in batch_lock_waits.iter().enumerate() {
+            let mut row = Vec::with_capacity(self.columns.len());
+            for col in &self.columns {
+                match col.name.o.as_str() {
+                    DataLockWaitsColumnKey => row.push(str_datum(&bytes_to_upper_hex(&lw.key))),
+                    DataLockWaitsColumnKeyInfo => {
+                        let mut value = Datum::default();
+                        match crate::keydecoder::decode_key(&lw.key, &self.is).await {
+                            Ok(decoded) => match decoded.to_json_string() {
+                                Ok(json) => value = str_datum(&json),
+                                Err(err) => {
+                                    tidb_base::log_warn!(
+                                        "marshal decoded key info to JSON failed",
+                                        "error" => &err,
+                                    );
+                                }
+                            },
+                            Err(err) => {
+                                tidb_base::log_warn!(
+                                    "decode key failed",
+                                    "error" => &err,
+                                );
+                            }
+                        }
+                        row.push(value);
+                    }
+                    DataLockWaitsColumnTrxID => row.push(new_uint_datum(lw.txn)),
+                    DataLockWaitsColumnCurrentHoldingTrxID => {
+                        row.push(new_uint_datum(lw.wait_for_txn))
+                    }
+                    DataLockWaitsColumnSQLDigest => {
+                        let digest = &digests[row_idx];
+                        if digest.is_empty() {
+                            row.push(Datum::default());
+                        } else {
+                            row.push(str_datum(digest));
+                        }
+                    }
+                    DataLockWaitsColumnSQLDigestText => {
+                        if let Some(text) = digest_texts.get(&digests[row_idx])
+                            && !text.is_empty()
+                        {
+                            row.push(str_datum(text));
+                        } else {
+                            row.push(Datum::default());
+                        }
+                    }
+                    _ => row.push(Datum::default()),
+                }
+            }
+            res.push(row);
+        }
+
+        let domain_is = self.domain_is.as_ref().unwrap_or(&self.is);
+        for resolving in &self.resolving_locks[resolving_start..resolving_end] {
+            let mut row = Vec::with_capacity(self.columns.len());
+            for col in &self.columns {
+                match col.name.o.as_str() {
+                    DataLockWaitsColumnKey => {
+                        row.push(str_datum(&bytes_to_upper_hex(&resolving.key)))
+                    }
+                    DataLockWaitsColumnKeyInfo => {
+                        let mut value = Datum::default();
+                        match crate::keydecoder::decode_key(&resolving.key, domain_is).await {
+                            Ok(decoded) => match decoded.to_json_string() {
+                                Ok(json) => value = str_datum(&json),
+                                Err(err) => {
+                                    tidb_base::log_warn!(
+                                        "marshal decoded key info to JSON failed",
+                                        "error" => &err,
+                                    );
+                                }
+                            },
+                            Err(err) => {
+                                tidb_base::log_warn!(
+                                    "decode key failed",
+                                    "error" => &err,
+                                );
+                            }
+                        }
+                        row.push(value);
+                    }
+                    DataLockWaitsColumnTrxID => row.push(new_uint_datum(resolving.txn_id)),
+                    DataLockWaitsColumnCurrentHoldingTrxID => {
+                        row.push(new_uint_datum(resolving.lock_txn_id))
+                    }
+                    DataLockWaitsColumnSQLDigest | DataLockWaitsColumnSQLDigestText => {
+                        row.push(Datum::default());
+                    }
+                    _ => row.push(Datum::default()),
+                }
+            }
+            res.push(row);
+        }
+        Ok(res)
+    }
+}
+
+// glue: hex encoding helpers for DATA_LOCK_WAITS KEY / SQL_DIGEST
+fn bytes_to_upper_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(s, "{b:02X}");
+    }
+    s
+}
+
+fn bytes_to_lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+// glue: async Go net.ResolveTCPAddr("", raw) helper preferring first IPv4 unless literal IPv6
+async fn resolve_tcp_addr(raw: &str) -> Option<std::net::SocketAddr> {
+    if let Ok(sa) = raw.parse::<std::net::SocketAddr>() {
+        return Some(sa);
+    }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(raw).await.ok()?.collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .copied()
+        .or_else(|| addrs.first().copied())
+}
+
+// glue: Go ServerInfo.ResolveLoopBackAddr (pkg/infoschema/tables.go:1821-1837)
+async fn resolve_loopback_addr(address: &mut String, status_addr: &mut String) {
+    let Some(a) = resolve_tcp_addr(address).await else {
+        return;
+    };
+    let Some(s) = resolve_tcp_addr(status_addr).await else {
+        return;
+    };
+    let a_lo = a.ip().is_loopback() || a.ip().is_unspecified();
+    let s_lo = s.ip().is_loopback() || s.ip().is_unspecified();
+    if a_lo && !s_lo {
+        *address = std::net::SocketAddr::new(s.ip(), a.port()).to_string();
+    } else if !a_lo && s_lo {
+        *status_addr = std::net::SocketAddr::new(a.ip(), s.port()).to_string();
+    }
+}
+
+// glue: Go fmt.Sprint formatter over gostd::json::Value for TiFlash JSONCompact cells
+fn json_value_to_go_sprint(v: &tidb_base::gostd::json::Value) -> String {
+    use tidb_base::gostd::json::Value;
+    match v {
+        Value::Null => "<nil>".to_owned(),
+        Value::Bool(b) => b.to_string(),
+        // `gostd::json::unmarshal` always produces `Value::Number(f64)`; `Value::Int` is only
+        // reachable for programmatically constructed values.
+        Value::Int(i) => i.to_string(),
+        Value::Number(f) => tidb_base::gostd::strconv::format_float(*f, b'g', -1, 64),
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr.iter().map(json_value_to_go_sprint).collect();
+            format!("[{}]", parts.join(" "))
+        }
+        Value::Object(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{k}:{}", json_value_to_go_sprint(v)))
+                .collect();
+            format!("map[{}]", parts.join(" "))
+        }
+    }
+}
+
+/// `TiFlashSystemTableRetriever` (`pkg/executor/infoschema_reader.go:3465-3683`) serves
+/// `INFORMATION_SCHEMA.TIFLASH_{TABLES,SEGMENTS,INDEXES}` via `DiagStorage::get_ti_flash_system_table`.
+pub(crate) struct TiFlashSystemTableRetriever {
+    table: Arc<TableInfo>,
+    output_cols: Vec<Arc<ColumnInfo>>,
+    is: InfoSchemaRef,
+    store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    extractor: TiFlashSystemTableExtractor,
+    instance_ids: Vec<String>,
+    instance_count: usize,
+    instance_idx: usize,
+    row_idx: usize,
+    initialized: bool,
+    retrieved: bool,
+}
+
+impl TiFlashSystemTableRetriever {
+    // glue: constructor for TiFlashSystemTableRetriever
+    pub(crate) fn new(
+        table: Arc<TableInfo>,
+        output_cols: Vec<Arc<ColumnInfo>>,
+        is: InfoSchemaRef,
+        store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+        extractor: TiFlashSystemTableExtractor,
+    ) -> Self {
+        Self {
+            table,
+            output_cols,
+            is,
+            store,
+            extractor,
+            instance_ids: Vec::new(),
+            instance_count: 0,
+            instance_idx: 0,
+            row_idx: 0,
+            initialized: false,
+            retrieved: false,
+        }
+    }
+
+    /// `TiFlashSystemTableRetriever.retrieve` (`pkg/executor/infoschema_reader.go:3478-3502`).
+    // go: TiFlashSystemTableRetriever.retrieve L1
+    pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
+        if self.extractor.skip_request || self.retrieved {
+            return Ok(Vec::new());
+        }
+        if !self.initialized {
+            self.initialize().await?;
+        }
+        if self.instance_count == 0 || self.instance_idx >= self.instance_count {
+            self.retrieved = true;
+            return Ok(Vec::new());
+        }
+        loop {
+            let rows = self.data_for_ti_flash_system_tables().await?;
+            if !rows.is_empty() || self.instance_idx >= self.instance_count {
+                return Ok(rows);
+            }
+        }
+    }
+
+    /// `TiFlashSystemTableRetriever.initialize` (`pkg/executor/infoschema_reader.go:3504-3527`).
+    // go: TiFlashSystemTableRetriever.initialize L2 (uses DiagStorage::get_all_stores(true) instead of infoschema.GetStoreServerInfo)
+    async fn initialize(&mut self) -> Result<(), Error> {
+        let Some(diag) = self
+            .store
+            .as_deref()
+            .and_then(tidb_kv::kv::Storage::diag_storage)
+        else {
+            return Err(tidb_base::errors::new(
+                "not an TiKV or TiFlash store instance",
+            ));
+        };
+        let stores = diag.get_all_stores(true).await?;
+        for store in stores {
+            let is_tiflash = store
+                .labels
+                .iter()
+                .any(|l| l.key == "engine" && l.value == "tiflash");
+            if !is_tiflash {
+                continue;
+            }
+            let mut address = store.address;
+            let mut status_addr = store.status_address;
+            resolve_loopback_addr(&mut address, &mut status_addr).await;
+            if !self.extractor.tiflash_instances.is_empty()
+                && !self.extractor.tiflash_instances.contains(&address)
+            {
+                continue;
+            }
+            if status_addr.split(':').count() != 2 {
+                return Err(tidb_base::errors::new(format!(
+                    "node status addr: {status_addr} format illegal"
+                )));
+            }
+            self.instance_ids.push(address);
+            self.instance_count += 1;
+        }
+        self.initialized = true;
+        Ok(())
+    }
+
+    /// `TiFlashSystemTableRetriever.dataForTiFlashSystemTables` (`pkg/executor/infoschema_reader.go:3545-3683`).
+    // go: TiFlashSystemTableRetriever.dataForTiFlashSystemTables L2 (uses DiagStorage::get_ti_flash_system_table; keyspace not enabled in tidb-rs)
+    async fn data_for_ti_flash_system_tables(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
+        const MAX_COUNT: usize = 1024;
+        let target_table = match self.table.name.l.as_str() {
+            "tiflash_tables" => "dt_tables",
+            "tiflash_segments" => "dt_segments",
+            "tiflash_indexes" => "dt_local_indexes",
+            _ => "",
+        };
+
+        let mut filters = Vec::new();
+        if !self.extractor.tidb_databases.is_empty() {
+            filters.push(format!(
+                "tidb_database IN ({})",
+                self.extractor.tidb_databases.replace('"', "'")
+            ));
+        }
+        if !self.extractor.tidb_tables.is_empty() {
+            filters.push(format!(
+                "tidb_table IN ({})",
+                self.extractor.tidb_tables.replace('"', "'")
+            ));
+        }
+        let mut sql = format!("SELECT * FROM system.{target_table}");
+        if !filters.is_empty() {
+            sql = format!("{sql} WHERE {}", filters.join(" AND "));
+        }
+        sql = format!("{sql} LIMIT {}, {MAX_COUNT}", self.row_idx);
+
+        let Some(diag) = self
+            .store
+            .as_deref()
+            .and_then(tidb_kv::kv::Storage::diag_storage)
+        else {
+            return Err(tidb_base::errors::new(
+                "Get tiflash system tables can only run with tikv compatible storage",
+            ));
+        };
+        let instance_id = self.instance_ids[self.instance_idx].clone();
+        let timeout = std::time::Duration::from_secs(5 * 60);
+        let raw_data = diag
+            .get_ti_flash_system_table(&instance_id, &sql, timeout)
+            .await?;
+
+        let root = tidb_base::gostd::json::unmarshal(&raw_data).map_err(|e| {
+            tidb_base::errors::new(format!("Failed to decode JSON from TiFlash: {e}"))
+        })?;
+        let obj = match &root {
+            tidb_base::gostd::json::Value::Object(map) => map,
+            _ => {
+                return Err(tidb_base::errors::new(
+                    "Failed to decode JSON from TiFlash: expected JSON object",
+                ));
+            }
+        };
+
+        let mut output_col_index_map: HashMap<&str, usize> =
+            HashMap::with_capacity(self.output_cols.len());
+        for (idx, c) in self.output_cols.iter().enumerate() {
+            output_col_index_map.insert(c.name.l.as_str(), idx);
+        }
+
+        let mut tiflash_col_index_map: HashMap<usize, usize> = HashMap::new();
+        if let Some(tidb_base::gostd::json::Value::Array(meta_arr)) = obj.get("meta") {
+            for (ti_idx, col_val) in meta_arr.iter().enumerate() {
+                if let tidb_base::gostd::json::Value::Object(col_map) = col_val
+                    && let Some(tidb_base::gostd::json::Value::String(name)) = col_map.get("name")
+                    && let Some(&out_idx) = output_col_index_map.get(name.to_lowercase().as_str())
+                {
+                    tiflash_col_index_map.insert(ti_idx, out_idx);
+                }
+            }
+        }
+
+        let data_rows = match obj.get("data") {
+            Some(tidb_base::gostd::json::Value::Array(rows)) => rows.as_slice(),
+            Some(tidb_base::gostd::json::Value::Null) | None => &[],
+            Some(_) => {
+                return Err(tidb_base::errors::new(
+                    "Failed to decode JSON from TiFlash: expected JSON array for data",
+                ));
+            }
+        };
+
+        let mut output_rows = Vec::with_capacity(data_rows.len());
+        for row_val in data_rows {
+            let tidb_base::gostd::json::Value::Array(row_fields) = row_val else {
+                return Err(tidb_base::errors::new(
+                    "Failed to decode JSON from TiFlash: expected JSON array for data row",
+                ));
+            };
+            if row_fields.is_empty() {
+                continue;
+            }
+            let mut output_row = vec![Datum::default(); self.output_cols.len()];
+            for (ti_idx, field_val) in row_fields.iter().enumerate() {
+                let Some(&out_idx) = tiflash_col_index_map.get(&ti_idx) else {
+                    continue;
+                };
+                if matches!(field_val, tidb_base::gostd::json::Value::Null) {
+                    continue;
+                }
+                let val_str = json_value_to_go_sprint(field_val);
+                let col = &self.output_cols[out_idx];
+                match col.field_type.get_type() {
+                    mysql::TypeVarchar => output_row[out_idx] = str_datum(&val_str),
+                    mysql::TypeLonglong => {
+                        let v: i64 = val_str.parse().map_err(|e| {
+                            tidb_base::errors::new(format!("parse int64 '{val_str}': {e}"))
+                        })?;
+                        output_row[out_idx] = new_int_datum(v);
+                    }
+                    mysql::TypeDouble => {
+                        let v: f64 = val_str.parse().map_err(|e| {
+                            tidb_base::errors::new(format!("parse float64 '{val_str}': {e}"))
+                        })?;
+                        output_row[out_idx] = tidb_types::datum::new_float64_datum(v);
+                    }
+                    tp => {
+                        return Err(tidb_base::errors::new(format!(
+                            "Meet column of unknown type {tp}"
+                        )));
+                    }
+                }
+            }
+            if let Some(last) = output_row.last_mut() {
+                *last = str_datum(&instance_id);
+            }
+
+            // For TIFLASH_INDEXES, fill column_name and index_name from local InfoSchema.
+            if self.table.name.l == "tiflash_indexes" {
+                let mut logical_table_id = output_col_index_map
+                    .get("table_id")
+                    .map(|&i| output_row[i].get_int64())
+                    .unwrap_or(0);
+                if let Some(&belong_idx) = output_col_index_map.get("belonging_table_id")
+                    && !output_row[belong_idx].is_null()
+                {
+                    let belonging_id = output_row[belong_idx].get_int64();
+                    if belonging_id != -1 && belonging_id != 0 {
+                        logical_table_id = belonging_id;
+                    }
+                }
+                if let Some(tbl) = self
+                    .is
+                    .table_by_id(Ctx::background(), logical_table_id)
+                    .await
+                {
+                    let table_info = tbl.meta();
+                    let get_i64 = |col_name: &str, default_val: i64| -> i64 {
+                        output_col_index_map
+                            .get(col_name)
+                            .and_then(|&i| {
+                                (!output_row[i].is_null()).then(|| output_row[i].get_int64())
+                            })
+                            .unwrap_or(default_val)
+                    };
+                    let column_id = get_i64("column_id", 0);
+                    let index_id = get_i64("index_id", 0);
+                    if let Some(&col_name_idx) = output_col_index_map.get("column_name") {
+                        output_row[col_name_idx] =
+                            str_datum(&table_info.find_column_name_by_id(column_id));
+                    }
+                    if let Some(&idx_name_idx) = output_col_index_map.get("index_name") {
+                        output_row[idx_name_idx] =
+                            str_datum(&table_info.find_index_name_by_id(index_id));
+                    }
+                }
+            }
+
+            output_rows.push(output_row);
+        }
+
+        self.row_idx += output_rows.len();
+        if output_rows.len() < MAX_COUNT {
+            self.instance_idx += 1;
+            self.row_idx = 0;
+        }
+        Ok(output_rows)
     }
 }
 
@@ -6973,5 +8351,1638 @@ mod tests {
             vec![(200, 0, 0), (201, 3, 7), (202, 3, 8)]
         );
         assert!(part_r.retrieve().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn csd3_analyze_status_attributes_and_resource_groups() {
+        use std::sync::Mutex;
+        use tidb_infoschema::infoschema_v2::new_data;
+        use tidb_kv::diag::{
+            DiagBackgroundSettings, DiagHttpResponse, DiagLockWaitEntry, DiagLogStream,
+            DiagPdMembers, DiagRegionInfo, DiagResourceGroup, DiagRunawayRule, DiagRunawaySettings,
+            DiagRunawayWatch, DiagSearchLogRequest, DiagServerInfoItem, DiagStorage, DiagStoreMeta,
+        };
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+        use tidb_model::{DBInfo, PartitionDefinition, PartitionInfo};
+
+        struct MockCsd3Store {
+            http_responses: Mutex<HashMap<String, Result<DiagHttpResponse, String>>>,
+            resource_groups: Mutex<Result<Vec<DiagResourceGroup>, String>>,
+        }
+
+        impl DiagStorage for MockCsd3Store {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(vec!["http://127.0.0.1:2379".to_owned()]) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                path: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                let res = self
+                    .http_responses
+                    .lock()
+                    .unwrap()
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| Err(format!("unmocked path: {path}")));
+                Box::pin(async move { res.map_err(tidb_base::errors::new) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                let res = self.resource_groups.lock().unwrap().clone();
+                Box::pin(async move { res.map_err(tidb_base::errors::new) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+        }
+
+        impl Storage for MockCsd3Store {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "mock-csd3".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "mock-csd3".to_owned()
+            }
+            fn describe(&self) -> String {
+                "mock-csd3".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                Some(self)
+            }
+        }
+
+        // Build InfoSchema with test.t1 (id=100) and partitioned test.tp (id=200, p0=201).
+        let t1 = Arc::new(TableInfo {
+            id: 100,
+            dbid: 1,
+            name: CIStr::new("t1"),
+            state: StatePublic,
+            ..Default::default()
+        });
+        let tp = Arc::new(TableInfo {
+            id: 200,
+            dbid: 1,
+            name: CIStr::new("tp"),
+            state: StatePublic,
+            partition: Some(Box::new(PartitionInfo {
+                enable: true,
+                definitions: Some(vec![PartitionDefinition {
+                    id: 201,
+                    name: CIStr::new("p0"),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let mut db = DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..Default::default()
+        };
+        db.deprecated.tables = Some(vec![Arc::clone(&t1), Arc::clone(&tp)]);
+        let mut builder = new_builder(None, None, new_data());
+        builder
+            .init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        let is: InfoSchemaRef = Arc::new(builder.build(u64::MAX).await);
+
+        // 1. cal_remain_info_for_analyze_status unit cases.
+        assert_eq!(
+            cal_remain_info_for_analyze_status(0, 50, gotime::SECOND),
+            (0, 100.0)
+        );
+        assert_eq!(
+            cal_remain_info_for_analyze_status(100, 25, 10 * gotime::SECOND),
+            (30 * gotime::SECOND, 0.25)
+        );
+        assert_eq!(
+            cal_remain_info_for_analyze_status(100, 0, 0),
+            (100 * gotime::SECOND, 0.01)
+        );
+
+        // Encode PD stats path for tid=100 record prefix.
+        let encode_stats_path = |tid: i64| -> String {
+            let prefix = tidb_tablecodec::tablecodec::gen_table_record_prefix(tid);
+            let end_key = prefix.clone().prefix_next();
+            let mut sk = Vec::new();
+            tidb_codec::bytes::encode_bytes(&mut sk, &prefix);
+            let mut ek = Vec::new();
+            tidb_codec::bytes::encode_bytes(&mut ek, &end_key);
+            let s = String::from_utf8_lossy(&tidb_base::gostd::url::query_escape(&sk)).into_owned();
+            let e = String::from_utf8_lossy(&tidb_base::gostd::url::query_escape(&ek)).into_owned();
+            format!("/pd/api/v1/stats/region?start_key={s}&end_key={e}")
+        };
+        let hex_encode =
+            |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+        let encode_rule_hex = |tid: i64| -> (String, String) {
+            let start = tidb_tablecodec::tablecodec::encode_table_prefix(tid);
+            let end = start.clone().prefix_next();
+            let mut sk = Vec::new();
+            tidb_codec::bytes::encode_bytes(&mut sk, &start);
+            let mut ek = Vec::new();
+            tidb_codec::bytes::encode_bytes(&mut ek, &end);
+            (hex_encode(&sk), hex_encode(&ek))
+        };
+        let (t1_sk, t1_ek) = encode_rule_hex(100);
+        let (p0_sk, p0_ek) = encode_rule_hex(201);
+        let (stale_sk, stale_ek) = encode_rule_hex(999);
+
+        let mut http_responses = HashMap::new();
+        http_responses.insert(
+            encode_stats_path(100),
+            Ok(DiagHttpResponse {
+                status: 200,
+                body: br#"{"count":4,"storage_keys":1000}"#.to_vec(),
+            }),
+        );
+        let rules_json = format!(
+            r#"[
+              {{"id":"schema/test/t1","labels":[{{"key":"merge_option","value":"allow"}},{{"key":"key2","value":"v2"}},{{"key":"db","value":"test"}},{{"key":"table","value":"t1"}}],"rule_type":"key-range","data":[{{"start_key":"{t1_sk}","end_key":"{t1_ek}"}}]}},
+              {{"id":"schema/test/tp/p0","labels":[{{"key":"merge_option","value":"deny"}},{{"key":"db","value":"test"}},{{"key":"table","value":"tp"}},{{"key":"partition","value":"p0"}}],"rule_type":"key-range","data":[{{"start_key":"{p0_sk}","end_key":"{p0_ek}"}}]}},
+              {{"id":"invalidIDtest","labels":[{{"key":"merge_option","value":"allow"}}],"rule_type":"key-range","data":[{{"start_key":"{t1_sk}","end_key":"{t1_ek}"}}]}},
+              {{"id":"schema/test/t1","labels":[{{"key":"merge_option","value":"allow"}}],"rule_type":"key-range","data":[{{"start_key":"aaaaa","end_key":"bbbbb"}}]}},
+              {{"id":"schema/test/t1","labels":[{{"key":"merge_option","value":"allow"}}],"rule_type":"key-range","data":[{{"start_key":"{stale_sk}","end_key":"{stale_ek}"}}]}},
+              {{"id":"schema/test/missing","labels":[{{"key":"merge_option","value":"allow"}}],"rule_type":"key-range","data":[{{"start_key":"{t1_sk}","end_key":"{t1_ek}"}}]}}
+            ]"#
+        );
+        http_responses.insert(
+            "/pd/api/v1/config/region-label/rules".to_owned(),
+            Ok(DiagHttpResponse {
+                status: 200,
+                body: rules_json.into_bytes(),
+            }),
+        );
+
+        let store = Arc::new(MockCsd3Store {
+            http_responses: Mutex::new(http_responses),
+            resource_groups: Mutex::new(Ok(vec![
+                DiagResourceGroup {
+                    name: "default".to_owned(),
+                    mode: 1,
+                    fill_rate: i32::MAX as u64,
+                    burst_limit: -1,
+                    priority: 8,
+                    runaway_settings: None,
+                    background_settings: None,
+                },
+                DiagResourceGroup {
+                    name: "rg1".to_owned(),
+                    mode: 1,
+                    fill_rate: 500,
+                    burst_limit: 0,
+                    priority: 16,
+                    runaway_settings: Some(DiagRunawaySettings {
+                        rule: Some(DiagRunawayRule {
+                            exec_elapsed_time_ms: 1000,
+                            processed_keys: 1000,
+                            request_unit: 500,
+                        }),
+                        action: 4, // SwitchGroup
+                        watch: Some(DiagRunawayWatch {
+                            tp: 2, // Similar
+                            lasting_duration_ms: 10_000,
+                        }),
+                        switch_group_name: "rg_slow".to_owned(),
+                    }),
+                    background_settings: Some(DiagBackgroundSettings {
+                        job_types: vec!["lightning".to_owned(), "br".to_owned()],
+                        utilization_limit: 50,
+                    }),
+                },
+                DiagResourceGroup {
+                    name: "rg_kill".to_owned(),
+                    mode: 1,
+                    fill_rate: 200,
+                    burst_limit: -1,
+                    priority: 1,
+                    runaway_settings: Some(DiagRunawaySettings {
+                        rule: Some(DiagRunawayRule {
+                            exec_elapsed_time_ms: 5000,
+                            processed_keys: 0,
+                            request_unit: 0,
+                        }),
+                        action: 3, // Kill
+                        watch: Some(DiagRunawayWatch {
+                            tp: 1, // Exact
+                            lasting_duration_ms: 0,
+                        }),
+                        switch_group_name: String::new(),
+                    }),
+                    background_settings: None,
+                },
+                DiagResourceGroup {
+                    name: "raw_rg".to_owned(),
+                    mode: 2, // RawMode -> NULLs
+                    fill_rate: 100,
+                    burst_limit: 0,
+                    priority: 8,
+                    runaway_settings: None,
+                    background_settings: None,
+                },
+            ])),
+        });
+
+        struct AllowOnlyT1Priv;
+        impl PrivilegeManager for AllowOnlyT1Priv {
+            fn request_verification(
+                &self,
+                _: &[RoleIdentity],
+                db: &str,
+                table: &str,
+                _: &str,
+                _: mysql::PrivilegeType,
+            ) -> bool {
+                db == "test" && table == "t1"
+            }
+            fn request_verification_with_user(
+                &self,
+                db: &str,
+                table: &str,
+                _: &str,
+                _: mysql::PrivilegeType,
+                _: Option<&UserIdentity>,
+            ) -> bool {
+                db == "test" && table == "t1"
+            }
+            fn request_dynamic_verification(&self, _: &[RoleIdentity], _: &str, _: bool) -> bool {
+                false
+            }
+            fn request_dynamic_verification_with_user(
+                &self,
+                _: &str,
+                _: bool,
+                _: Option<&UserIdentity>,
+            ) -> bool {
+                false
+            }
+            fn db_is_visible(&self, _: &[RoleIdentity], db: &str) -> bool {
+                db == "test"
+            }
+        }
+
+        // 2. ANALYZE_STATUS: TZ conversion (+08:00), finished/merge-global/running-missing-table/running-pd-fallback, priv filter.
+        let tz_plus8 = gotime::fixed_zone("UTC+8", 8 * 3600);
+        let analyze_meta = Arc::clone(
+            is.table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new(TableAnalyzeStatus),
+            )
+            .await
+            .unwrap()
+            .meta(),
+        );
+        let start_utc = gotime::unix(1_700_000_000, 0).in_loc(&gotime::utc());
+        let end_utc = gotime::unix(1_700_000_060, 0).in_loc(&gotime::utc());
+        let recent_start = gotime::now().add(-10 * gotime::SECOND);
+        let jobs = vec![
+            AnalyzeJobEntry {
+                table_schema: "test".into(),
+                table_name: "t1".into(),
+                partition_name: String::new(),
+                job_info: "analyze table all columns".into(),
+                processed_rows: 100,
+                start_time_utc: Some(start_utc.clone()),
+                end_time_utc: Some(end_utc.clone()),
+                state: "finished".into(),
+                fail_reason: None,
+                instance: "127.0.0.1:4000".into(),
+                process_id: Some(77),
+            },
+            AnalyzeJobEntry {
+                table_schema: "test".into(),
+                table_name: "t1".into(),
+                partition_name: String::new(),
+                job_info: "merge global stats for test.t1".into(),
+                processed_rows: 100,
+                start_time_utc: Some(recent_start.clone()),
+                end_time_utc: None,
+                state: "running".into(),
+                fail_reason: None,
+                instance: "127.0.0.1:4000".into(),
+                process_id: Some(78),
+            },
+            AnalyzeJobEntry {
+                table_schema: "test".into(),
+                table_name: "t1".into(),
+                partition_name: String::new(),
+                job_info: "analyze table all columns".into(),
+                processed_rows: 250,
+                start_time_utc: Some(recent_start.clone()),
+                end_time_utc: None,
+                state: "running".into(),
+                fail_reason: None,
+                instance: "127.0.0.1:4000".into(),
+                process_id: Some(79),
+            },
+            AnalyzeJobEntry {
+                table_schema: "test".into(),
+                table_name: "deleted_tbl".into(),
+                partition_name: String::new(),
+                job_info: "analyze table all columns".into(),
+                processed_rows: 50,
+                start_time_utc: Some(recent_start.clone()),
+                end_time_utc: None,
+                state: "running".into(),
+                fail_reason: None,
+                instance: "127.0.0.1:4000".into(),
+                process_id: None,
+            },
+        ];
+        let mut r = MemTableRetriever::new(
+            Arc::clone(&analyze_meta),
+            analyze_meta.columns.clone().unwrap_or_default(),
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            Arc::clone(&tz_plus8),
+            None,
+            false,
+            None,
+        )
+        .with_storage(Some(Arc::clone(&store) as Arc<dyn Storage>), None)
+        .with_analyze_jobs(Some(jobs.clone()));
+        let rows = r.retrieve().await.unwrap();
+        assert_eq!(rows.len(), 4);
+        // Finished row: UTC 2023-11-14 22:13:20 -> +08:00 2023-11-15 06:13:20.
+        assert_eq!(rows[0][5].get_mysql_time().string(), b"2023-11-15 06:13:20");
+        assert_eq!(rows[0][6].get_mysql_time().string(), b"2023-11-15 06:14:20");
+        assert!(rows[0][8].is_null());
+        assert_eq!(rows[0][10].get_uint64(), 77);
+        assert!(rows[0][11].is_null() && rows[0][12].is_null() && rows[0][13].is_null());
+        // merge global stats skips remaining duration calculation.
+        assert!(rows[1][11].is_null() && rows[1][12].is_null() && rows[1][13].is_null());
+        // Running job on t1 with PD count>2 fallback (storage_keys=1000, processed=250).
+        // Without StatsHandle, tid stays 0 so storage fallback queries tid=0 (not mocked -> 0.0 -> 100.0%).
+        assert!(!rows[2][11].is_null());
+        assert_eq!(rows[2][12].get_float64(), 100.0);
+        assert_eq!(rows[2][13].get_int64(), 0);
+        // Running job on deleted_tbl: table_by_name error -> REMAINING_SECONDS NULL, PROGRESS 0.0, ESTIMATED 0.
+        assert!(rows[3][11].is_null());
+        assert_eq!(rows[3][12].get_float64(), 0.0);
+        assert_eq!(rows[3][13].get_int64(), 0);
+
+        // Privilege filter keeps only test.t1 (3 rows, drops deleted_tbl).
+        let mut r_priv = MemTableRetriever::new(
+            Arc::clone(&analyze_meta),
+            analyze_meta.columns.clone().unwrap_or_default(),
+            None,
+            Arc::clone(&is),
+            Some(Arc::new(AllowOnlyT1Priv)),
+            Vec::new(),
+            None,
+            Arc::clone(&tz_plus8),
+            None,
+            false,
+            None,
+        )
+        .with_storage(Some(Arc::clone(&store) as Arc<dyn Storage>), None)
+        .with_analyze_jobs(Some(jobs));
+        assert_eq!(r_priv.retrieve().await.unwrap().len(), 3);
+
+        // Running job without start_time_utc returns "invalid start time".
+        let mut r_err = MemTableRetriever::new(
+            Arc::clone(&analyze_meta),
+            analyze_meta.columns.clone().unwrap_or_default(),
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            Arc::clone(&tz_plus8),
+            None,
+            false,
+            None,
+        )
+        .with_analyze_jobs(Some(vec![AnalyzeJobEntry {
+            table_schema: "test".into(),
+            table_name: "t1".into(),
+            partition_name: String::new(),
+            job_info: "analyze table".into(),
+            processed_rows: 10,
+            start_time_utc: None,
+            end_time_utc: None,
+            state: "running".into(),
+            fail_reason: None,
+            instance: "127.0.0.1:4000".into(),
+            process_id: None,
+        }]));
+        let err = r_err.retrieve().await.unwrap_err();
+        assert!(
+            String::from_utf8_lossy(&err.error()).contains("invalid start time"),
+            "{err}"
+        );
+
+        // 3. ATTRIBUTES: valid table + partition rules, invalid/bad-hex/stale/missing skipped, priv filter.
+        let attrs_meta = Arc::clone(
+            is.table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new(TableAttributes),
+            )
+            .await
+            .unwrap()
+            .meta(),
+        );
+        let mut ra = MemTableRetriever::new(
+            Arc::clone(&attrs_meta),
+            attrs_meta.columns.clone().unwrap_or_default(),
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        )
+        .with_storage(Some(Arc::clone(&store) as Arc<dyn Storage>), None);
+        let attr_rows = ra.retrieve().await.unwrap();
+        assert_eq!(attr_rows.len(), 2);
+        assert_eq!(attr_rows[0][0].get_string(), b"schema/test/t1");
+        assert_eq!(attr_rows[0][1].get_string(), b"key-range");
+        assert_eq!(
+            attr_rows[0][2].get_string(),
+            br#""merge_option=allow","key2=v2""#
+        );
+        assert_eq!(
+            attr_rows[0][3].get_string(),
+            format!("[{t1_sk}, {t1_ek}]").as_bytes()
+        );
+        assert_eq!(attr_rows[1][0].get_string(), b"schema/test/tp/p0");
+        assert_eq!(attr_rows[1][2].get_string(), br#""merge_option=deny""#);
+
+        // Privilege filter keeps only test.t1.
+        let mut ra_priv = MemTableRetriever::new(
+            Arc::clone(&attrs_meta),
+            attrs_meta.columns.clone().unwrap_or_default(),
+            None,
+            Arc::clone(&is),
+            Some(Arc::new(AllowOnlyT1Priv)),
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        )
+        .with_storage(Some(Arc::clone(&store) as Arc<dyn Storage>), None);
+        let attr_priv_rows = ra_priv.retrieve().await.unwrap();
+        assert_eq!(attr_priv_rows.len(), 1);
+        assert_eq!(attr_priv_rows[0][0].get_string(), b"schema/test/t1");
+
+        // 4. RESOURCE_GROUPS: default, custom RU+runaway+background, kill+unlimited watch, RawMode NULLs, error cases.
+        let rg_meta = Arc::clone(
+            is.table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new(TableResourceGroups),
+            )
+            .await
+            .unwrap()
+            .meta(),
+        );
+        let mut rg_r = MemTableRetriever::new(
+            Arc::clone(&rg_meta),
+            rg_meta.columns.clone().unwrap_or_default(),
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        )
+        .with_storage(Some(Arc::clone(&store) as Arc<dyn Storage>), None);
+        let rg_rows = rg_r.retrieve().await.unwrap();
+        assert_eq!(rg_rows.len(), 4);
+        assert_eq!(rg_rows[0][0].get_string(), b"default");
+        assert_eq!(rg_rows[0][1].get_string(), b"UNLIMITED");
+        assert_eq!(rg_rows[0][2].get_string(), b"MEDIUM");
+        assert_eq!(rg_rows[0][3].get_string(), b"YES");
+        assert!(rg_rows[0][4].is_null() && rg_rows[0][5].is_null());
+
+        assert_eq!(rg_rows[1][0].get_string(), b"rg1");
+        assert_eq!(rg_rows[1][1].get_string(), b"500");
+        assert_eq!(rg_rows[1][2].get_string(), b"HIGH");
+        assert_eq!(rg_rows[1][3].get_string(), b"NO");
+        assert_eq!(
+            rg_rows[1][4].get_string(),
+            b"EXEC_ELAPSED='1s', PROCESSED_KEYS=1000, RU=500, ACTION=SWITCH_GROUP(rg_slow), WATCH=SIMILAR DURATION='10s'"
+        );
+        assert_eq!(
+            rg_rows[1][5].get_string(),
+            b"TASK_TYPES='lightning,br', UTILIZATION_LIMIT=50"
+        );
+
+        assert_eq!(rg_rows[2][0].get_string(), b"rg_kill");
+        assert_eq!(rg_rows[2][2].get_string(), b"LOW");
+        assert_eq!(rg_rows[2][3].get_string(), b"YES");
+        assert_eq!(
+            rg_rows[2][4].get_string(),
+            b"EXEC_ELAPSED='5s', ACTION=KILL, WATCH=EXACT DURATION=UNLIMITED"
+        );
+        assert!(rg_rows[2][5].is_null());
+
+        assert_eq!(rg_rows[3][0].get_string(), b"raw_rg");
+        assert!(rg_rows[3][1..].iter().all(|d| d.is_null()));
+
+        // Runaway settings with missing rule returns error.
+        *store.resource_groups.lock().unwrap() = Ok(vec![DiagResourceGroup {
+            name: "bad_rg".to_owned(),
+            mode: 1,
+            fill_rate: 100,
+            burst_limit: 0,
+            priority: 8,
+            runaway_settings: Some(DiagRunawaySettings {
+                rule: None,
+                action: 1,
+                watch: None,
+                switch_group_name: String::new(),
+            }),
+            background_settings: None,
+        }]);
+        let mut rg_bad = MemTableRetriever::new(
+            Arc::clone(&rg_meta),
+            rg_meta.columns.clone().unwrap_or_default(),
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        )
+        .with_storage(Some(Arc::clone(&store) as Arc<dyn Storage>), None);
+        let bad_err = rg_bad.retrieve().await.unwrap_err();
+        assert!(
+            String::from_utf8_lossy(&bad_err.error())
+                .contains("unexpected runaway config in resource group"),
+            "{bad_err}"
+        );
+
+        // PD RPC error is wrapped with exact Go prefix.
+        *store.resource_groups.lock().unwrap() = Err("pd down".to_owned());
+        let mut rg_pd_err = MemTableRetriever::new(
+            Arc::clone(&rg_meta),
+            rg_meta.columns.clone().unwrap_or_default(),
+            None,
+            is,
+            None,
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        )
+        .with_storage(Some(store), None);
+        let pd_err = rg_pd_err.retrieve().await.unwrap_err();
+        assert_eq!(
+            String::from_utf8_lossy(&pd_err.error()),
+            "failed to access resource group manager, error message is pd down"
+        );
+    }
+
+    #[tokio::test]
+    async fn csd3_approx_table_count_cache_ttl_and_partitioned_table_sum() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem, DiagStorage,
+            DiagStoreMeta,
+        };
+        use tidb_kv::key::{Handle, IntHandle, Key};
+        use tidb_kv::kv::{
+            BatchGetOption, BatchGetter, Client, GetOption, Getter, Iterator as KvIterator,
+            KvFuture, OptionValue, Retriever, Snapshot, Storage, Transaction, TxnOption,
+            ValueEntry, new_value_entry,
+        };
+        use tidb_kv::version::Version;
+
+        struct MemIter {
+            pairs: Vec<(Vec<u8>, Vec<u8>)>,
+            idx: usize,
+            cur_key: Key,
+        }
+        impl KvIterator for MemIter {
+            fn valid(&self) -> bool {
+                self.idx < self.pairs.len()
+            }
+            fn key(&self) -> &Key {
+                &self.cur_key
+            }
+            fn value(&self) -> &[u8] {
+                self.pairs.get(self.idx).map_or(&[], |p| p.1.as_slice())
+            }
+            fn next(&mut self) -> KvFuture<'_, ()> {
+                self.idx += 1;
+                self.cur_key = Key(self
+                    .pairs
+                    .get(self.idx)
+                    .map(|p| p.0.clone())
+                    .unwrap_or_default());
+                Box::pin(async { Ok(()) })
+            }
+            fn close(&mut self) {}
+        }
+
+        struct CountingSnap {
+            data: BTreeMap<Vec<u8>, Vec<u8>>,
+            kv_iter_calls: Arc<AtomicUsize>,
+        }
+        impl Getter for CountingSnap {
+            fn get<'a>(
+                &'a self,
+                _: &'a tidb_kv::Context,
+                k: &'a Key,
+                _: &'a [GetOption],
+            ) -> KvFuture<'a, ValueEntry> {
+                let res = match self.data.get(&k.0) {
+                    Some(v) => Ok(new_value_entry(v.clone(), 0)),
+                    None => Err(tidb_kv::error::ErrNotExist.clone()),
+                };
+                Box::pin(async move { res })
+            }
+        }
+        impl BatchGetter for CountingSnap {
+            fn batch_get<'a>(
+                &'a self,
+                _: &'a tidb_kv::Context,
+                _: &'a [Key],
+                _: &'a [BatchGetOption],
+            ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+                unimplemented!()
+            }
+        }
+        impl Retriever for CountingSnap {
+            fn iter<'a: 'f, 'f>(
+                &'a self,
+                k: &'f Key,
+                upper: &'f Key,
+            ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+                self.kv_iter_calls.fetch_add(1, Ordering::SeqCst);
+                let pairs: Vec<_> = self
+                    .data
+                    .range(k.0.clone()..)
+                    .take_while(|(key, _)| {
+                        upper.0.is_empty() || key.as_slice() < upper.0.as_slice()
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let cur_key = Key(pairs.first().map(|p| p.0.clone()).unwrap_or_default());
+                Box::pin(async move {
+                    Ok(Box::new(MemIter {
+                        pairs,
+                        idx: 0,
+                        cur_key,
+                    }) as Box<dyn KvIterator + 'a>)
+                })
+            }
+            fn iter_reverse<'a: 'f, 'f>(
+                &'a self,
+                _: &'f Key,
+                _: &'f Key,
+            ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+                unimplemented!()
+            }
+        }
+        impl Snapshot for CountingSnap {
+            fn set_option(&self, _: isize, _: OptionValue) {}
+        }
+
+        struct CountingStore {
+            data: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+            pd_resp: Mutex<Result<DiagHttpResponse, String>>,
+            pd_calls: AtomicUsize,
+            kv_iter_calls: Arc<AtomicUsize>,
+        }
+        impl DiagStorage for CountingStore {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(vec!["http://127.0.0.1:2379".to_owned()]) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                self.pd_calls.fetch_add(1, Ordering::SeqCst);
+                let res = self.pd_resp.lock().unwrap().clone();
+                Box::pin(async move { res.map_err(tidb_base::errors::new) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+        }
+        impl Storage for CountingStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                Arc::new(CountingSnap {
+                    data: self.data.lock().unwrap().clone(),
+                    kv_iter_calls: Arc::clone(&self.kv_iter_calls),
+                })
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!()
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "counting-csd3".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 100 }) })
+            }
+            fn name(&self) -> String {
+                "counting-csd3".to_owned()
+            }
+            fn describe(&self) -> String {
+                "counting-csd3".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                Some(self)
+            }
+        }
+
+        let insert_rows = |store: &CountingStore, tid: i64, ids: std::ops::RangeInclusive<i64>| {
+            let mut map = store.data.lock().unwrap();
+            for id in ids {
+                let k = tidb_tablecodec::tablecodec::encode_row_key(
+                    tid,
+                    &Handle::Int(IntHandle(id)).encoded(),
+                );
+                map.insert(k.0, vec![1]);
+            }
+        };
+
+        let store = Arc::new(CountingStore {
+            data: Mutex::new(BTreeMap::new()),
+            pd_resp: Mutex::new(Ok(DiagHttpResponse {
+                status: 200,
+                body: br#"{"count":1,"storage_keys":7}"#.to_vec(),
+            })),
+            pd_calls: AtomicUsize::new(0),
+            kv_iter_calls: Arc::new(AtomicUsize::new(0)),
+        });
+        insert_rows(&store, 109, 1..=7);
+        let storage_arc: Arc<dyn Storage> = Arc::clone(&store) as Arc<dyn Storage>;
+
+        let cache = ApproximateTableCountCache::new(APPROX_TABLE_COUNT_TTL, 16);
+        let t0 = std::time::Instant::now();
+
+        // 1. First query hits PD + KV and returns 7.
+        let c1 = get_approximate_table_count_with_cache(
+            &cache,
+            t0,
+            Some(&storage_arc),
+            109,
+            "c3",
+            "t9",
+            "",
+            &[109],
+        )
+        .await;
+        assert_eq!(c1, 7.0);
+        assert_eq!(store.pd_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.kv_iter_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Insert 3 rows and query again within 30s TTL -> cached 7, zero PD or KV hits.
+        insert_rows(&store, 109, 8..=10);
+        let c2 = get_approximate_table_count_with_cache(
+            &cache,
+            t0 + std::time::Duration::from_secs(29),
+            Some(&storage_arc),
+            109,
+            "c3",
+            "t9",
+            "",
+            &[109],
+        )
+        .await;
+        assert_eq!(c2, 7.0);
+        assert_eq!(store.pd_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.kv_iter_calls.load(Ordering::SeqCst), 1);
+
+        // 3. After 30s TTL expires -> recomputes and returns 10.
+        let c3 = get_approximate_table_count_with_cache(
+            &cache,
+            t0 + std::time::Duration::from_secs(30),
+            Some(&storage_arc),
+            109,
+            "c3",
+            "t9",
+            "",
+            &[109],
+        )
+        .await;
+        assert_eq!(c3, 10.0);
+        assert_eq!(store.pd_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.kv_iter_calls.load(Ordering::SeqCst), 2);
+
+        // 4. Failure result (0.0) is cached within TTL without re-hitting PD (Go pd.go:82-84).
+        *store.pd_resp.lock().unwrap() = Err("pd unreachable".to_owned());
+        let f1 = get_approximate_table_count_with_cache(
+            &cache,
+            t0,
+            Some(&storage_arc),
+            110,
+            "c3",
+            "t_err",
+            "",
+            &[110],
+        )
+        .await;
+        assert_eq!(f1, 0.0);
+        assert_eq!(store.pd_calls.load(Ordering::SeqCst), 3);
+        let f2 = get_approximate_table_count_with_cache(
+            &cache,
+            t0 + std::time::Duration::from_secs(10),
+            Some(&storage_arc),
+            110,
+            "c3",
+            "t_err",
+            "",
+            &[110],
+        )
+        .await;
+        assert_eq!(f2, 0.0);
+        assert_eq!(store.pd_calls.load(Ordering::SeqCst), 3);
+
+        // 5. Partitioned table with empty partition_name sums record keys across all partition IDs
+        // (matching Go `SELECT COUNT(*) FROM db.tbl`, pd.go:113-117).
+        *store.pd_resp.lock().unwrap() = Ok(DiagHttpResponse {
+            status: 200,
+            body: br#"{"count":1,"storage_keys":0}"#.to_vec(),
+        });
+        insert_rows(&store, 501, 1..=2);
+        insert_rows(&store, 502, 1..=1);
+        let part_cnt = get_approximate_table_count_with_cache(
+            &cache,
+            t0,
+            Some(&storage_arc),
+            500,
+            "c3",
+            "tp",
+            "",
+            &[501, 502],
+        )
+        .await;
+        assert_eq!(part_cnt, 3.0);
+    }
+
+    #[tokio::test]
+    async fn r99_data_lock_waits_batch_over_1024_no_panic_and_aligned_digests() {
+        use tidb_kv::diag::DiagLockWaitEntry;
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+
+        struct MockLockWaitStore {
+            waits: Vec<DiagLockWaitEntry>,
+        }
+        impl Storage for MockLockWaitStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "mock-csd5-lw".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "mock-csd5-lw".to_owned()
+            }
+            fn describe(&self) -> String {
+                "mock-csd5-lw".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn get_lock_waits<'a>(&'a self) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                let waits = self.waits.clone();
+                Box::pin(async move { Ok(waits) })
+            }
+        }
+
+        let mut builder = new_builder(None, None, new_data());
+        builder
+            .init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        let is = Arc::new(builder.build(u64::MAX).await);
+        let tbl = is
+            .table_by_name_resident(
+                &CIStr::new("INFORMATION_SCHEMA"),
+                &CIStr::new(tidb_infoschema::memtables::TableDataLockWaits),
+            )
+            .unwrap()
+            .expect("DATA_LOCK_WAITS registered");
+        let meta = Arc::clone(tbl.meta());
+        let cols = meta.columns.as_deref().unwrap_or(&[]).to_vec();
+
+        // Build 1025 lock-wait entries with distinct ResourceGroupTag SQL digests + 2 resolving locks.
+        // Go TiDB v8.5.8 panics at index 1024 on batch 0 (`infoschema_reader.go:3167-3175`, #1254).
+        let mut waits = Vec::with_capacity(1025);
+        for i in 0u32..1025 {
+            let digest_bytes = i.to_be_bytes().to_vec();
+            let tag = tidb_store::util::resourcegrouptag::encode_resource_group_tag(
+                Some(&digest_bytes),
+                None,
+                tidb_store::util::resourcegrouptag::get_resource_group_label_by_key(b"k"),
+            );
+            waits.push(DiagLockWaitEntry {
+                txn: u64::from(i) + 1,
+                wait_for_txn: u64::from(i) + 10_000,
+                key_hash: u64::from(i),
+                key: vec![0xab, 0xcd],
+                resource_group_tag: tag.unwrap(),
+                wait_time: 0,
+            });
+        }
+        let store: Arc<dyn Storage> = Arc::new(MockLockWaitStore { waits });
+
+        // 1. Missing PROCESS privilege -> 1227.
+        let mut denied = DataLockWaitsTableRetriever::new(
+            Arc::clone(&meta),
+            cols.clone(),
+            Arc::clone(&is),
+            None,
+            Some(Arc::clone(&store)),
+            false,
+        );
+        let err = denied.retrieve().await.unwrap_err();
+        assert!(err.to_string().contains("PROCESS"), "got: {err}");
+
+        // 2. Full 1025 lock waits + 2 resolving locks across 2 batches (1024 + 3), 0 panic, aligned digests
+        //    when SQL_DIGEST_TEXT is not requested.
+        let resolving = vec![
+            DiagResolvingLock {
+                txn_id: 9001,
+                lock_txn_id: 9002,
+                key: vec![0x01, 0x02],
+            },
+            DiagResolvingLock {
+                txn_id: 9003,
+                lock_txn_id: 9004,
+                key: vec![0x03, 0x04],
+            },
+        ];
+        let cols_no_text = cols[..5].to_vec();
+        let mut ret = DataLockWaitsTableRetriever::new(
+            Arc::clone(&meta),
+            cols_no_text,
+            Arc::clone(&is),
+            Some(Arc::clone(&is)),
+            Some(Arc::clone(&store)),
+            true,
+        )
+        .with_resolving_locks(resolving);
+
+        let batch1 = ret.retrieve().await.unwrap();
+        assert_eq!(batch1.len(), 1024);
+        assert_eq!(batch1[0][0].get_string(), b"ABCD");
+        assert_eq!(batch1[0][2].get_uint64(), 1);
+        assert_eq!(batch1[0][3].get_uint64(), 10_000);
+        assert_eq!(batch1[0][4].get_string(), b"00000000");
+        assert_eq!(batch1[1023][2].get_uint64(), 1024);
+        assert_eq!(batch1[1023][4].get_string(), b"000003ff");
+
+        let batch2 = ret.retrieve().await.unwrap();
+        assert_eq!(batch2.len(), 3);
+        // Row 0 of batch 2 is lockWait[1024] -> digest 0x00000400 (NOT 0x00000000!).
+        assert_eq!(batch2[0][2].get_uint64(), 1025);
+        assert_eq!(batch2[0][3].get_uint64(), 11_024);
+        assert_eq!(batch2[0][4].get_string(), b"00000400");
+        // Rows 1 & 2 of batch 2 are the 2 resolving locks with NULL digests.
+        assert_eq!(batch2[1][0].get_string(), b"0102");
+        assert_eq!(batch2[1][2].get_uint64(), 9001);
+        assert_eq!(batch2[1][3].get_uint64(), 9002);
+        assert!(batch2[1][4].is_null());
+        assert_eq!(batch2[2][0].get_string(), b"0304");
+        assert_eq!(batch2[2][2].get_uint64(), 9003);
+
+        // Batch 3 -> EOF.
+        assert!(ret.retrieve().await.unwrap().is_empty());
+
+        // 3. Column pruning (only KEY & TRX_ID requested).
+        let pruned_cols = vec![Arc::clone(&cols[0]), Arc::clone(&cols[2])];
+        let mut pruned = DataLockWaitsTableRetriever::new(
+            Arc::clone(&meta),
+            pruned_cols,
+            Arc::clone(&is),
+            None,
+            Some(Arc::clone(&store)),
+            true,
+        );
+        let p_batch1 = pruned.retrieve().await.unwrap();
+        assert_eq!(p_batch1.len(), 1024);
+        assert_eq!(p_batch1[0].len(), 2);
+        assert_eq!(p_batch1[0][0].get_string(), b"ABCD");
+        assert_eq!(p_batch1[0][1].get_uint64(), 1);
+
+        // 4. SQL_DIGEST_TEXT: local hit succeeds; unknown non-empty digest returns 1235 (CSD8c).
+        let local_digest_bytes = [0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe];
+        let local_digest_hex = "deadbeefcafebabe";
+        {
+            struct DummyLazy;
+            impl tidb_observe::stmtsummary::StmtExecLazyInfo for DummyLazy {
+                fn get_original_sql(&self) -> Result<String, Error> {
+                    Ok("select * from csd5_local_hit".to_owned())
+                }
+                fn get_encoded_plan(&self) -> (String, String, Option<String>) {
+                    (String::new(), String::new(), None)
+                }
+                fn get_binary_plan(&self) -> Result<String, Error> {
+                    Ok(String::new())
+                }
+                fn get_plan_digest(&self) -> String {
+                    String::new()
+                }
+            }
+            let sc = tidb_sessionctx::stmtctx::new_stmt_ctx();
+            let lazy = DummyLazy;
+            let sei = tidb_observe::stmtsummary::StmtExecInfo {
+                schema_name: "test".to_owned(),
+                charset: "utf8mb4".to_owned(),
+                collation: "utf8mb4_bin".to_owned(),
+                normalized_sql: "select * from `csd5_local_hit`".to_owned(),
+                digest: local_digest_hex.to_owned(),
+                prev_sql: String::new(),
+                prev_sql_digest: String::new(),
+                plan_digest: "p_csd5".to_owned(),
+                user: "root".to_owned(),
+                total_latency: 1,
+                parse_latency: 1,
+                compile_latency: 1,
+                stmt_ctx: &sc,
+                cop_tasks: None,
+                exec_detail: Default::default(),
+                mem_max: 0,
+                disk_max: 0,
+                start_time: tidb_base::gostd::time::now(),
+                is_internal: false,
+                succeed: true,
+                plan_in_cache: false,
+                plan_in_binding: false,
+                exec_retry_count: 0,
+                exec_retry_time: 0,
+                stmt_exec_details: Default::default(),
+                result_rows: 1,
+                tikv_exec_details: Default::default(),
+                cpu_usages: Default::default(),
+                prepared: false,
+                resource_group_name: "default".to_owned(),
+                plan_cache_unqualified: String::new(),
+                lazy_info: &lazy,
+            };
+            tidb_observe::stmtsummary::StmtSummaryByDigestMap.add_statement(&sei);
+        }
+        let local_tag = tidb_store::util::resourcegrouptag::encode_resource_group_tag(
+            Some(&local_digest_bytes),
+            None,
+            tidb_store::util::resourcegrouptag::get_resource_group_label_by_key(b"k"),
+        )
+        .unwrap();
+        let unknown_tag = tidb_store::util::resourcegrouptag::encode_resource_group_tag(
+            Some(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]),
+            None,
+            tidb_store::util::resourcegrouptag::get_resource_group_label_by_key(b"k"),
+        )
+        .unwrap();
+        let local_store: Arc<dyn Storage> = Arc::new(MockLockWaitStore {
+            waits: vec![DiagLockWaitEntry {
+                txn: 1,
+                wait_for_txn: 2,
+                key_hash: 1,
+                key: vec![0xab],
+                resource_group_tag: local_tag.clone(),
+                wait_time: 0,
+            }],
+        });
+        let mut local_ret = DataLockWaitsTableRetriever::new(
+            Arc::clone(&meta),
+            cols.clone(),
+            Arc::clone(&is),
+            None,
+            Some(local_store),
+            true,
+        );
+        let local_rows = local_ret.retrieve().await.unwrap();
+        assert_eq!(local_rows.len(), 1);
+        assert_eq!(local_rows[0][4].get_string(), local_digest_hex.as_bytes());
+        assert_eq!(
+            local_rows[0][5].get_string(),
+            b"select * from `csd5_local_hit`"
+        );
+
+        let mixed_store: Arc<dyn Storage> = Arc::new(MockLockWaitStore {
+            waits: vec![
+                DiagLockWaitEntry {
+                    txn: 1,
+                    wait_for_txn: 2,
+                    key_hash: 1,
+                    key: vec![0xab],
+                    resource_group_tag: local_tag,
+                    wait_time: 0,
+                },
+                DiagLockWaitEntry {
+                    txn: 3,
+                    wait_for_txn: 4,
+                    key_hash: 2,
+                    key: vec![0xcd],
+                    resource_group_tag: unknown_tag,
+                    wait_time: 0,
+                },
+            ],
+        });
+        let mut mixed_ret =
+            DataLockWaitsTableRetriever::new(meta, cols, is, None, Some(mixed_store), true);
+        let err = mixed_ret.retrieve().await.unwrap_err();
+        assert_eq!(err.code(), 1235, "expected 1235, got: {err}");
+        assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D12.13"));
+        assert!(err.to_string().contains("CSD8c"), "got: {err}");
+
+        // 5. Async resolve_tcp_addr / resolve_loopback_addr: prefers first IPv4 for dual-stack
+        //    hostnames (matching Go net.ResolveTCPAddr) and handles cross-family replacement.
+        let resolved_lo = resolve_tcp_addr("localhost:3930").await.unwrap();
+        assert!(
+            resolved_lo.is_ipv4(),
+            "expected IPv4 preference for localhost, got {resolved_lo}"
+        );
+        assert_eq!(resolved_lo.port(), 3930);
+
+        let mut host_addr = "localhost:3930".to_owned();
+        let mut real_status = "10.0.0.5:20170".to_owned();
+        resolve_loopback_addr(&mut host_addr, &mut real_status).await;
+        assert_eq!(host_addr, "10.0.0.5:3930");
+
+        let mut lo_v4 = "127.0.0.1:3930".to_owned();
+        let mut real_v6 = "[2001:db8::1]:20170".to_owned();
+        resolve_loopback_addr(&mut lo_v4, &mut real_v6).await;
+        assert_eq!(lo_v4, "[2001:db8::1]:3930");
+    }
+
+    #[tokio::test]
+    async fn csd5_tiflash_system_tables_retriever() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem, DiagStorage,
+            DiagStoreLabel, DiagStoreMeta,
+        };
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+
+        struct MockTiFlashStore {
+            stores: Vec<DiagStoreMeta>,
+            responses: HashMap<String, Vec<u8>>,
+            seen_sql: Mutex<Vec<(String, String)>>,
+        }
+        impl DiagStorage for MockTiFlashStore {
+            fn get_all_stores<'a>(&'a self, _: bool) -> KvFuture<'a, Vec<DiagStoreMeta>> {
+                let s = self.stores.clone();
+                Box::pin(async move { Ok(s) })
+            }
+            fn get_cached_tikv_stores<'a>(&'a self) -> KvFuture<'a, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store<'a>(&'a self, _: u64) -> KvFuture<'a, DiagStoreMeta> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_region_by_id<'a>(&'a self, _: u64) -> KvFuture<'a, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members<'a>(&'a self) -> KvFuture<'a, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls<'a>(&'a self) -> KvFuture<'a, Vec<String>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn list_resource_groups<'a>(&'a self) -> KvFuture<'a, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                store_addr: &'a str,
+                sql: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                self.seen_sql
+                    .lock()
+                    .unwrap()
+                    .push((store_addr.to_owned(), sql.to_owned()));
+                let resp = self.responses.get(store_addr).cloned();
+                Box::pin(async move {
+                    resp.ok_or_else(|| tidb_base::errors::new("unexpected tiflash store"))
+                })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+        }
+        impl Storage for MockTiFlashStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "mock-csd5-tf".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "mock-csd5-tf".to_owned()
+            }
+            fn describe(&self) -> String {
+                "mock-csd5-tf".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                Some(self)
+            }
+        }
+
+        let t1 = Arc::new(TableInfo {
+            id: 500,
+            name: CIStr::new("t_vec"),
+            state: StatePublic,
+            columns: Some(vec![Arc::new(ColumnInfo {
+                id: 7,
+                name: CIStr::new("emb"),
+                state: StatePublic,
+                ..ColumnInfo::default()
+            })]),
+            indices: Some(vec![Arc::new(tidb_model::IndexInfo {
+                id: 3,
+                name: CIStr::new("idx_emb"),
+                state: StatePublic,
+                ..tidb_model::IndexInfo::default()
+            })]),
+            ..TableInfo::default()
+        });
+        let mut db = DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..DBInfo::default()
+        };
+        db.deprecated.tables = Some(vec![t1]);
+        let mut builder = new_builder(None, None, new_data());
+        builder
+            .init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        let is = Arc::new(builder.build(u64::MAX).await);
+
+        // 1. No TiFlash stores -> returns 0 rows cleanly.
+        let no_tf_store: Arc<dyn Storage> = Arc::new(MockTiFlashStore {
+            stores: vec![DiagStoreMeta {
+                id: 1,
+                address: "127.0.0.1:20160".to_owned(),
+                status_address: "127.0.0.1:20180".to_owned(),
+                ..DiagStoreMeta::default()
+            }],
+            responses: HashMap::new(),
+            seen_sql: Mutex::new(Vec::new()),
+        });
+        let tf_tbl = is
+            .table_by_name_resident(
+                &CIStr::new("INFORMATION_SCHEMA"),
+                &CIStr::new(tidb_infoschema::memtables::TableTiFlashTables),
+            )
+            .unwrap()
+            .unwrap();
+        let tf_meta = Arc::clone(tf_tbl.meta());
+        let tf_cols = tf_meta.columns.as_deref().unwrap_or(&[]).to_vec();
+        let mut empty_ret = TiFlashSystemTableRetriever::new(
+            Arc::clone(&tf_meta),
+            tf_cols.clone(),
+            Arc::clone(&is),
+            Some(no_tf_store),
+            TiFlashSystemTableExtractor::default(),
+        );
+        assert!(empty_ret.retrieve().await.unwrap().is_empty());
+
+        // 2. TIFLASH_TABLES with extractor filters + JSON parsing + TIFLASH_INSTANCE last col.
+        let mut responses = HashMap::new();
+        responses.insert(
+            "10.0.0.5:3930".to_owned(),
+            serde_json::to_vec(&serde_json::json!({
+                "meta": [
+                    {"name": "tidb_database", "type": "String"},
+                    {"name": "tidb_table", "type": "String"},
+                    {"name": "table_id", "type": "Int64"},
+                    {"name": "delta_rate_rows", "type": "Float64"},
+                    {"name": "unknown_future_col", "type": "String"}
+                ],
+                "data": [
+                    ["test", "t_vec", "500", "1.25", "ignored"]
+                ]
+            }))
+            .unwrap(),
+        );
+        let mock = Arc::new(MockTiFlashStore {
+            stores: vec![DiagStoreMeta {
+                id: 10,
+                address: "0.0.0.0:3930".to_owned(),
+                status_address: "10.0.0.5:20292".to_owned(),
+                labels: vec![DiagStoreLabel {
+                    key: "engine".to_owned(),
+                    value: "tiflash".to_owned(),
+                }],
+                ..DiagStoreMeta::default()
+            }],
+            responses,
+            seen_sql: Mutex::new(Vec::new()),
+        });
+        let mut ex = TiFlashSystemTableExtractor::default();
+        ex.tidb_databases = "\"test\"".to_owned();
+        ex.tidb_tables = "\"t_vec\"".to_owned();
+        let mut tf_ret = TiFlashSystemTableRetriever::new(
+            tf_meta,
+            tf_cols,
+            Arc::clone(&is),
+            Some(Arc::clone(&mock) as Arc<dyn Storage>),
+            ex,
+        );
+        let rows = tf_ret.retrieve().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].get_string(), b"test");
+        assert_eq!(rows[0][1].get_string(), b"t_vec");
+        assert_eq!(rows[0][2].get_int64(), 500);
+        assert!((rows[0][9].get_float64() - 1.25).abs() < 1e-12);
+        assert_eq!(rows[0].last().unwrap().get_string(), b"10.0.0.5:3930");
+        assert!(tf_ret.retrieve().await.unwrap().is_empty());
+        {
+            let seen = mock.seen_sql.lock().unwrap();
+            assert_eq!(
+                seen[0].1,
+                "SELECT * FROM system.dt_tables WHERE tidb_database IN ('test') AND tidb_table IN ('t_vec') LIMIT 0, 1024"
+            );
+        }
+
+        // 3. TIFLASH_INDEXES enriches column_name and index_name from local InfoSchema.
+        let mut idx_responses = HashMap::new();
+        idx_responses.insert(
+            "10.0.0.5:3930".to_owned(),
+            serde_json::to_vec(&serde_json::json!({
+                "meta": [
+                    {"name": "tidb_database", "type": "String"},
+                    {"name": "tidb_table", "type": "String"},
+                    {"name": "table_id", "type": "Int64"},
+                    {"name": "column_id", "type": "Int64"},
+                    {"name": "index_id", "type": "Int64"},
+                    {"name": "index_kind", "type": "String"}
+                ],
+                "data": [
+                    ["test", "t_vec", "500", "7", "3", "VECTOR"]
+                ]
+            }))
+            .unwrap(),
+        );
+        let idx_store: Arc<dyn Storage> = Arc::new(MockTiFlashStore {
+            stores: vec![DiagStoreMeta {
+                id: 10,
+                address: "10.0.0.5:3930".to_owned(),
+                status_address: "10.0.0.5:20292".to_owned(),
+                labels: vec![DiagStoreLabel {
+                    key: "engine".to_owned(),
+                    value: "tiflash".to_owned(),
+                }],
+                ..DiagStoreMeta::default()
+            }],
+            responses: idx_responses,
+            seen_sql: Mutex::new(Vec::new()),
+        });
+        let idx_tbl = is
+            .table_by_name_resident(
+                &CIStr::new("INFORMATION_SCHEMA"),
+                &CIStr::new(tidb_infoschema::memtables::TableTiFlashIndexes),
+            )
+            .unwrap()
+            .unwrap();
+        let idx_meta = Arc::clone(idx_tbl.meta());
+        let idx_cols = idx_meta.columns.as_deref().unwrap_or(&[]).to_vec();
+        let mut idx_ret = TiFlashSystemTableRetriever::new(
+            idx_meta,
+            idx_cols,
+            is,
+            Some(idx_store),
+            TiFlashSystemTableExtractor::default(),
+        );
+        let idx_rows = idx_ret.retrieve().await.unwrap();
+        assert_eq!(idx_rows.len(), 1);
+        assert_eq!(idx_rows[0][3].get_string(), b"emb");
+        assert_eq!(idx_rows[0][4].get_string(), b"idx_emb");
+        assert_eq!(idx_rows[0][7].get_string(), b"VECTOR");
+        assert_eq!(idx_rows[0][13].get_string(), b"10.0.0.5:3930");
     }
 }
