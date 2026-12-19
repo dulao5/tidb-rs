@@ -5,6 +5,10 @@
 //! The planner is still a boundary stub (`Compile` returns `blocked-by:D09.13`), so a
 //! statement that reaches the executors is driven step by step as `ExecuteStmt` does, with
 //! the plan of `tidb_executor::testutil` (Go's `testutil.MockPhysicalPlan`).
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -105,13 +109,51 @@ impl Getter for MockSnapshot {
         })
     }
 }
+/// An iterator over a sorted copy of the mock store's rows in a key range.
+struct MockIter {
+    rows: Vec<(Key, Vec<u8>)>,
+    pos: usize,
+}
+
+static MOCK_EMPTY_KEY: Key = Key(Vec::new());
+
+impl KvIterator for MockIter {
+    fn valid(&self) -> bool {
+        self.pos < self.rows.len()
+    }
+    fn key(&self) -> &Key {
+        self.rows.get(self.pos).map_or(&MOCK_EMPTY_KEY, |r| &r.0)
+    }
+    fn value(&self) -> &[u8] {
+        self.rows.get(self.pos).map_or(&[], |r| &r.1)
+    }
+    fn next(&mut self) -> KvFuture<'_, ()> {
+        self.pos += 1;
+        Box::pin(async { Ok(()) })
+    }
+    fn close(&mut self) {}
+}
+
 impl Retriever for MockSnapshot {
+    /// The rows in `[k, upper_bound)` (an empty upper bound is unbounded), in key order.
     fn iter<'a: 'f, 'f>(
         &'a self,
-        _: &'f Key,
-        _: &'f Key,
+        k: &'f Key,
+        upper_bound: &'f Key,
     ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
-        unimplemented!()
+        self.record_tag("iter", &k.0);
+        let mut rows: Vec<(Key, Vec<u8>)> = self
+            .rows
+            .lock()
+            .iter()
+            .filter(|(key, _)| {
+                key.as_slice() >= k.0.as_slice()
+                    && (upper_bound.0.is_empty() || key.as_slice() < upper_bound.0.as_slice())
+            })
+            .map(|(key, v)| (Key(key.clone()), v.clone()))
+            .collect();
+        rows.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+        Box::pin(async move { Ok(Box::new(MockIter { rows, pos: 0 }) as Box<dyn KvIterator>) })
     }
     fn iter_reverse<'a: 'f, 'f>(
         &'a self,
@@ -258,6 +300,38 @@ struct MockStore {
     log: Arc<Mutex<Vec<String>>>,
     rows: MockRows,
     captured_tags: CapturedTags,
+    /// The region split keys of a TiKV-like store (`store.(tikv.Storage)`): `None` is a
+    /// store without a region cache.
+    region_splits: Mutex<Option<Vec<Vec<u8>>>>,
+}
+
+impl tidb_kv::kv::RegionCacheStorage for MockStore {
+    /// The regions between consecutive split keys that overlap `[start_key, end_key)`; the
+    /// first region starts at the empty key and the last ends at it.
+    fn load_regions_in_key_range<'a>(
+        &'a self,
+        _max_sleep_ms: isize,
+        start_key: &'a Key,
+        end_key: &'a Key,
+    ) -> KvFuture<'a, Vec<tidb_kv::KeyRange>> {
+        let mut bounds = vec![Vec::new()];
+        let mut splits = self.region_splits.lock().clone().unwrap_or_default();
+        splits.sort();
+        bounds.extend(splits);
+        bounds.push(Vec::new());
+        let regions: Vec<tidb_kv::KeyRange> = bounds
+            .windows(2)
+            .filter(|w| {
+                (w[1].is_empty() || w[1].as_slice() > start_key.0.as_slice())
+                    && (end_key.0.is_empty() || w[0].as_slice() < end_key.0.as_slice())
+            })
+            .map(|w| tidb_kv::KeyRange {
+                start_key: Key(w[0].clone()),
+                end_key: Key(w[1].clone()),
+            })
+            .collect();
+        Box::pin(async move { Ok(regions) })
+    }
 }
 
 impl MockStore {
@@ -341,6 +415,13 @@ impl Storage for MockStore {
     }
     fn get_min_safe_ts(&self, _: &str) -> u64 {
         0
+    }
+    fn as_region_cache_storage(&self) -> Option<&dyn tidb_kv::kv::RegionCacheStorage> {
+        if self.region_splits.lock().is_some() {
+            Some(self)
+        } else {
+            None
+        }
     }
 }
 
@@ -1326,6 +1407,23 @@ fn random_interleaving_of_new_fallback_and_poc() {
 /// run one at a time.
 pub(crate) static PREPARED_COUNT: Mutex<()> = Mutex::new(());
 
+/// Restores `MaxPreparedStmtCountValue` when dropped (including on panic).
+/// Declare immediately after `let _serial = PREPARED_COUNT.lock();` so LIFO drop order
+/// restores the global limit before releasing the mutex.
+struct MaxPreparedStmtCountGuard(i64);
+
+impl MaxPreparedStmtCountGuard {
+    fn save() -> Self {
+        Self(tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue.load(SeqCst))
+    }
+}
+
+impl Drop for MaxPreparedStmtCountGuard {
+    fn drop(&mut self) {
+        tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue.store(self.0, SeqCst);
+    }
+}
+
 #[test]
 fn closed_prepared_stmt_lives_until_txn_end() {
     use tidb_sessionctx::variable::session_methods::PreparedStmtCount;
@@ -1455,10 +1553,10 @@ fn max_prepared_stmt_count_counts_closed_stmts() {
     use tidb_sessionctx::variable::session_methods::PreparedStmtCount;
     use tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue;
     let _serial = PREPARED_COUNT.lock();
+    let _max_guard = MaxPreparedStmtCountGuard::save();
     let store = MockStore::new(10);
     let mut s = session(&store);
     s.vars_mut().set_in_txn(true); // BEGIN
-    let old_max = MaxPreparedStmtCountValue.load(SeqCst);
     MaxPreparedStmtCountValue.store(PreparedStmtCount.load(SeqCst) + 1, SeqCst);
     s.vars_mut()
         .add_prepared_stmt(1, plan_cache_stmt("select 1"))
@@ -1468,7 +1566,6 @@ fn max_prepared_stmt_count_counts_closed_stmts() {
         .vars_mut()
         .add_prepared_stmt(2, plan_cache_stmt("select 2"))
         .unwrap_err();
-    MaxPreparedStmtCountValue.store(old_max, SeqCst);
     assert_eq!(e.code(), 1461, "{e}");
     s.core.rollback_txn();
     assert!(s.vars().state.prepared_stmts.is_empty());
@@ -1483,7 +1580,7 @@ fn sync_readonly_memory_globals_enforces_max_prepared_stmt_count() {
     use tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue;
 
     let _serial = PREPARED_COUNT.lock();
-    let old_max = MaxPreparedStmtCountValue.load(SeqCst);
+    let _max_guard = MaxPreparedStmtCountGuard::save();
     let cap = PreparedStmtCount.load(SeqCst) + 2;
     let cap_str = cap.to_string();
     sync_readonly_memory_globals(|name| {
@@ -1507,7 +1604,21 @@ fn sync_readonly_memory_globals_enforces_max_prepared_stmt_count() {
 
     s.drop_prepared_stmt(1).unwrap();
     s.drop_prepared_stmt(2).unwrap();
-    MaxPreparedStmtCountValue.store(old_max, SeqCst);
+    s.clean_closed_prepared_stmts();
+}
+
+#[test]
+fn max_prepared_stmt_count_guard_restores_on_panic() {
+    use tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue;
+    let _serial = PREPARED_COUNT.lock();
+    let before = MaxPreparedStmtCountValue.load(SeqCst);
+    let res = std::panic::catch_unwind(|| {
+        let _guard = MaxPreparedStmtCountGuard::save();
+        MaxPreparedStmtCountValue.store(1, SeqCst);
+        panic!("simulated failure after lowering max_prepared_stmt_count");
+    });
+    assert!(res.is_err());
+    assert_eq!(MaxPreparedStmtCountValue.load(SeqCst), before);
 }
 
 /// The real `PrepareStmt` runs the prepare executor: a SELECT without a table is built by
@@ -1699,6 +1810,7 @@ fn mdl_entries(s: &Session) -> Option<Vec<(i64, i64)>> {
 /// stub (see `prepare_of_the_sbtest_point_select_stops_after_the_lock`).
 #[test]
 fn prepare_registers_the_table_and_clears_it_at_the_end() {
+    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let mut s = sbtest_session(&store);
     // PrepareStmt's steps up to the prepare executor.
@@ -1723,6 +1835,7 @@ fn prepare_registers_the_table_and_clears_it_at_the_end() {
     // A failing PREPARE (a table that does not exist) leaves nothing either.
     let _ = block_on(s.prepare_stmt("SELECT c FROM nosuch WHERE id=?"));
     assert_eq!(mdl_entries(&s), None);
+    s.close();
 }
 
 /// Which path an EXECUTE of the session's running statement took (D05.3 spec §10.1).
@@ -2633,6 +2746,8 @@ fn plan_replayer_capture_records_the_table_stats_and_goes_on() {
     assert!(stats.hist_coll.pseudo);
     assert_eq!(stats.hist_coll.physical_id, 110);
     assert!(s.is_idle());
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+    s.clean_closed_prepared_stmts();
 }
 
 /// The binary protocol's EXECUTE of a prepared statement runs through `ExecuteStmt` with an
@@ -2714,6 +2829,10 @@ fn execute_of_a_prepared_stmt_reaches_the_planner() {
     s.vars_mut().add_prepared_stmt(3, Arc::new(())).unwrap();
     let e = block_on(s.execute_prepared_stmt(3, vec![])).err().unwrap();
     assert!(e.to_string().contains("invalid PlanCacheStmt type"), "{e}");
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+    s.drop_prepared_stmt(2).unwrap();
+    s.drop_prepared_stmt(3).unwrap();
+    s.clean_closed_prepared_stmts();
 }
 
 /// A BIGINT overflow inside a coprocessor request: `id + 9223372036854775807 > 0` is pushed
@@ -4765,6 +4884,8 @@ fn plan_cache_entry_memory_is_what_its_drop_frees() {
             .unwrap()
             .values();
         assert_eq!(values.len(), 1);
+        s.drop_prepared_stmt(p.stmt_id).unwrap();
+        s.clean_closed_prepared_stmts();
         drop(s);
         cache.delete_all();
         let v = values.into_iter().next().unwrap();
@@ -6839,6 +6960,7 @@ fn vs2_09_explicit_ro_txn_text_prepared_rr_rc_autocommit_and_invariants() {
 mod derived_table_results;
 mod join_results;
 mod sbtest_results;
+mod table_sample_results;
 mod window_results;
 
 /// An equi-join on the primary key is planned as a merge join (pseudo statistics: both
@@ -7838,6 +7960,7 @@ fn plan_hint_preserves_original_table_hints_in_statements_summary() {
 #[test]
 fn summary_stmt_skips_prepare_and_records_execute() {
     use tidb_parser::auth::UserIdentity;
+    let _serial = PREPARED_COUNT.lock();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -7885,6 +8008,12 @@ fn summary_stmt_skips_prepare_and_records_execute() {
         rows,
         vec![vec!["Select".to_owned(), "select ?".to_owned()]],
         "EXECUTE should be recorded in statements_summary"
+    );
+    let dealloc_sql = "DEALLOCATE PREPARE s_skip";
+    assert!(
+        block_on(s.execute_stmt(parse(dealloc_sql), dealloc_sql))
+            .unwrap_or_else(|e| panic!("{dealloc_sql}: {e}"))
+            .is_none()
     );
 }
 
@@ -8565,6 +8694,7 @@ fn statements_summary_table_names_matches_go_membership_and_order() {
     // Prepared path: PlanCacheStmt.visit_infos must preserve `table_read_check_only` across
     // PREPARE -> EXECUTE.
     {
+        let _serial = PREPARED_COUNT.lock();
         let store = MockStore::new(10);
         let mut s = session(&store);
         s.set_domain_info_schema(Arc::clone(&is));
@@ -8584,6 +8714,8 @@ fn statements_summary_table_names_matches_go_membership_and_order() {
         .expect("prepared join record set");
         drain_text(&mut s, &mut rs);
         block_on(rs.close(&mut s)).unwrap();
+        s.drop_prepared_stmt(info.stmt_id).unwrap();
+        s.clean_closed_prepared_stmts();
 
         let query = "SELECT TABLE_NAMES FROM information_schema.statements_summary \
                      WHERE SCHEMA_NAME = 'tablenamestpccprep'";
@@ -9146,6 +9278,7 @@ fn set_subquery_and_multi_row_user_vars() {
 
 #[test]
 fn text_protocol_prepare_execute_deallocate_parity() {
+    let _serial = PREPARED_COUNT.lock();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -9401,6 +9534,8 @@ fn text_protocol_prepare_execute_deallocate_parity() {
         err_1105.to_string().contains("invalid PlanCacheStmt type"),
         "{err_1105}"
     );
+    // Withdraw the three intentionally leaked `leak_s` statements from global `PreparedStmtCount`.
+    s.close();
 }
 
 #[test]
@@ -10007,6 +10142,73 @@ fn session_system_variable_set() {
         );
         assert_eq!(s.executed_stmts(), executed, "{sql} opened an executor");
         assert_eq!(sys(&s, "div_precision_increment"), "5", "{sql}");
+    }
+}
+
+/// `SET SESSION_STATES` changes the session's resource group only when the user holds
+/// `RESOURCE_GROUP_ADMIN` or `RESOURCE_GROUP_USER` while `tidb_resource_control_strict_mode` is
+/// on (its default); otherwise the resource group is kept and the rest of the states are still
+/// restored. Go v8.5.8 applies the resource group unconditionally; the check is the later
+/// upstream fix `59601`.
+#[test]
+fn set_session_states_resource_group_needs_privilege_in_strict_mode() {
+    use tidb_base::mysql::PrivilegeType;
+    use tidb_parser::auth::UserIdentity;
+    use tidb_privilege::{DynamicPrivRecord, Handle, MySQLPrivilege, UserPrivileges, UserRecord};
+    use tidb_sessionctx::sessionstates::SessionStates;
+    use tidb_sessionctx::variable::tidb_vars::EnableResourceControlStrictMode;
+
+    assert!(
+        EnableResourceControlStrictMode.load(SeqCst),
+        "tidb_resource_control_strict_mode defaults to ON"
+    );
+    let mut p = MySQLPrivilege::new();
+    for u in ["u_plain", "u_rg_user", "u_rg_admin"] {
+        p.add_user(UserRecord::new("%", u, PrivilegeType(0)));
+    }
+    p.add_dynamic_priv(DynamicPrivRecord::new(
+        "u_rg_user",
+        "%",
+        "RESOURCE_GROUP_USER",
+        false,
+    ));
+    p.add_dynamic_priv(DynamicPrivRecord::new(
+        "u_rg_admin",
+        "%",
+        "RESOURCE_GROUP_ADMIN",
+        false,
+    ));
+    let handle = Arc::new(Handle::new(p));
+
+    for (user, want_rg) in [
+        ("u_plain", "default"),
+        ("u_rg_user", "rg_high"),
+        ("u_rg_admin", "rg_high"),
+    ] {
+        let store = MockStore::new(10);
+        let mut s = session(&store);
+        s.core.sctx.vars.user = Some(UserIdentity {
+            username: user.to_owned(),
+            hostname: "%".to_owned(),
+            auth_username: user.to_owned(),
+            auth_hostname: "%".to_owned(),
+            ..Default::default()
+        });
+        s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+            user,
+            "%",
+            Arc::clone(&handle),
+        ))));
+        s.vars_mut().set_resource_group_name("default");
+        let states = SessionStates {
+            resource_group_name: "rg_high".to_owned(),
+            current_db: "restored_db".to_owned(),
+            ..Default::default()
+        };
+        s.decode_session_states(&states).unwrap();
+        assert_eq!(s.vars().resource_group_name, want_rg, "{user}");
+        // The rest of the states is restored either way.
+        assert_eq!(s.vars().current_db, "restored_db", "{user}");
     }
 }
 

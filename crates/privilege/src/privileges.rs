@@ -24,7 +24,9 @@ use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::{X509Certificate, X509Name, parse_x509_certificate};
 
 use crate::PrivilegeManager;
-use crate::auth_crypto::{check_hashing_password, check_scrambled_password, decode_password};
+use crate::auth_crypto::{
+    check_hashing_password, check_hashing_password_async, check_scrambled_password, decode_password,
+};
 use crate::cache::{GlobalPrivRecord, Handle, PasswordExpireStatus, SslType, UserRecord};
 use crate::session_token::{GLOBAL_SESSION_TOKEN_CERT, SessionTokenCertStore};
 use crate::tidb_auth_token::{DEFAULT_TOKEN_LIFE, GLOBAL_JWKS, JwksImpl, check_auth_token_claims};
@@ -62,6 +64,109 @@ enum CheckResult {
     NotCheck,
     Pass,
     Fail,
+}
+
+/// Snapshot of account state checked after credential verification succeeds.
+struct PostHashChecks {
+    account_locked: bool,
+    resource_group: String,
+    expire_status: PasswordExpireStatus,
+}
+
+/// Owned inputs needed to run `check_hashing_password` (synchronously or on `spawn_blocking`)
+/// and complete post-password verification without holding a borrow on `MySQLPrivilege`.
+struct PendingHashingCheck {
+    pwhash: Vec<u8>,
+    password: String,
+    plugin: String,
+    post: PostHashChecks,
+    info: VerificationInfo,
+}
+
+enum VerifyPlan {
+    Done(VerificationInfo),
+    NeedsHashing(PendingHashingCheck),
+}
+
+// glue: shared post-hash completion for sync and async connection_verification (#1293)
+fn finish_hashing_verification(
+    user: &UserIdentity,
+    auth_user: &str,
+    auth_host: &str,
+    has_password: &'static str,
+    mut pending: PendingHashingCheck,
+    hash_res: Result<bool, Error>,
+) -> Result<VerificationInfo, Error> {
+    let auth_ok = match hash_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            tidb_base::log_error!(
+                "Failed to check caching_sha2_password",
+                "error" => &err,
+            );
+            false
+        }
+    };
+    if !auth_ok {
+        pending.info.failed_due_to_wrong_password = true;
+        return Err(ErrAccessDenied.fast_gen_by_args(go_args!(
+            user.username.clone(),
+            user.hostname.clone(),
+            has_password
+        )));
+    }
+    finalize_connection_verification(
+        user,
+        auth_user,
+        auth_host,
+        has_password,
+        pending.post,
+        pending.info,
+    )
+}
+
+// glue: shared post-credential account lock, resource group, and expiry checks (#1293)
+fn finalize_connection_verification(
+    user: &UserIdentity,
+    auth_user: &str,
+    auth_host: &str,
+    has_password: &'static str,
+    post: PostHashChecks,
+    mut info: VerificationInfo,
+) -> Result<VerificationInfo, Error> {
+    // #538 follow-up #1: log Go's exact INFO message using the matched (auth_user, auth_host)
+    // before returning 3118 (bound to a variable to satisfy Rule B).
+    if post.account_locked {
+        let msg =
+            format!("Access denied for authUser '{auth_user}'@'{auth_host}'. Account is locked.");
+        tidb_base::log_info!(&msg);
+        return Err(ErrAccountHasBeenLocked
+            .fast_gen_by_args(go_args!(user.username.clone(), user.hostname.clone())));
+    }
+
+    if !post.resource_group.is_empty() {
+        info.resource_group_name = post.resource_group;
+    }
+
+    // Skip checking password expiration if the session is migrated via tidb_session_token
+    // (Go `pkg/privilege/privileges/privileges.go:739`).
+    if user.auth_plugin == mysql::AuthTiDBSessionToken {
+        return Ok(info);
+    }
+
+    // #538 follow-up #2: evaluate password expiration after password and lock checks.
+    // Expired returns 1862; InvalidConfig fails closed with 1045 per D04.1 §6.2 #8.
+    match post.expire_status {
+        PasswordExpireStatus::Active => Ok(info),
+        PasswordExpireStatus::Expired => {
+            Err(ErrMustChangePasswordLogin.gen_with_stack_by_args(vec![]))
+        }
+        PasswordExpireStatus::InvalidConfig => Err(ErrAccessDenied.fast_gen_by_args(go_args!(
+            user.username.clone(),
+            user.hostname.clone(),
+            has_password
+        ))),
+    }
 }
 
 /// Maps an X.509 OID string to its OpenSSL `X509_NAME_oneline` short name, matching Go
@@ -569,6 +674,36 @@ impl UserPrivileges {
         )
     }
 
+    /// Async variant of [`Self::connection_verification`] that offloads `caching_sha2_password`
+    /// and `tidb_sm3_password` full-auth hashing onto Tokio's blocking pool (`spawn_blocking`)
+    /// so async workers (including single-worker `no-steal` runtimes) are never blocked (`#1293`).
+    // glue: default-store wrapper around connection_verification_with_session_token_store_async (#1293)
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connection_verification_async(
+        &mut self,
+        user: &UserIdentity,
+        auth_user: &str,
+        auth_host: &str,
+        authentication: &[u8],
+        salt: &[u8],
+        tls_state: Option<&TlsConnectionState>,
+        is_unix_socket: bool,
+        jwks: Option<&JwksImpl>,
+    ) -> Result<VerificationInfo, Error> {
+        self.connection_verification_with_session_token_store_async(
+            user,
+            auth_user,
+            auth_host,
+            authentication,
+            salt,
+            tls_state,
+            is_unix_socket,
+            jwks,
+            None,
+        )
+        .await
+    }
+
     /// Variant of [`Self::connection_verification`] accepting an explicit [`SessionTokenCertStore`]
     /// (for isolated tests without mutating [`GLOBAL_SESSION_TOKEN_CERT`]).
     // go: UserPrivileges.ConnectionVerification L2 (D03.1-D1/D2 fail-closed policies, R39 unified TLS+Unix channel, R40 ring JWKS & session token, #538 follow-ups)
@@ -585,6 +720,106 @@ impl UserPrivileges {
         jwks: Option<&JwksImpl>,
         session_token_store: Option<&SessionTokenCertStore>,
     ) -> Result<VerificationInfo, Error> {
+        let has_password = if authentication.is_empty() {
+            "NO"
+        } else {
+            "YES"
+        };
+        match self.prepare_connection_verification(
+            user,
+            auth_user,
+            auth_host,
+            authentication,
+            salt,
+            tls_state,
+            is_unix_socket,
+            jwks,
+            session_token_store,
+            has_password,
+        )? {
+            VerifyPlan::Done(info) => Ok(info),
+            VerifyPlan::NeedsHashing(pending) => {
+                let hash_res =
+                    check_hashing_password(&pending.pwhash, &pending.password, &pending.plugin);
+                finish_hashing_verification(
+                    user,
+                    auth_user,
+                    auth_host,
+                    has_password,
+                    pending,
+                    hash_res,
+                )
+            }
+        }
+    }
+
+    /// Async variant of [`Self::connection_verification_with_session_token_store`] that runs
+    /// `check_hashing_password` on `spawn_blocking` (`#1293`).
+    // glue: async connection verification offloading check_hashing_password to spawn_blocking (#1293)
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connection_verification_with_session_token_store_async(
+        &mut self,
+        user: &UserIdentity,
+        auth_user: &str,
+        auth_host: &str,
+        authentication: &[u8],
+        salt: &[u8],
+        tls_state: Option<&TlsConnectionState>,
+        is_unix_socket: bool,
+        jwks: Option<&JwksImpl>,
+        session_token_store: Option<&SessionTokenCertStore>,
+    ) -> Result<VerificationInfo, Error> {
+        let has_password = if authentication.is_empty() {
+            "NO"
+        } else {
+            "YES"
+        };
+        let plan = self.prepare_connection_verification(
+            user,
+            auth_user,
+            auth_host,
+            authentication,
+            salt,
+            tls_state,
+            is_unix_socket,
+            jwks,
+            session_token_store,
+            has_password,
+        )?;
+        match plan {
+            VerifyPlan::Done(info) => Ok(info),
+            VerifyPlan::NeedsHashing(mut pending) => {
+                let pwhash = std::mem::take(&mut pending.pwhash);
+                let password = std::mem::take(&mut pending.password);
+                let plugin = std::mem::take(&mut pending.plugin);
+                let hash_res = check_hashing_password_async(pwhash, password, plugin).await;
+                finish_hashing_verification(
+                    user,
+                    auth_user,
+                    auth_host,
+                    has_password,
+                    pending,
+                    hash_res,
+                )
+            }
+        }
+    }
+
+    // glue: shared pre-hash verification step for sync and async connection_verification (#1293)
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_connection_verification(
+        &mut self,
+        user: &UserIdentity,
+        auth_user: &str,
+        auth_host: &str,
+        authentication: &[u8],
+        salt: &[u8],
+        tls_state: Option<&TlsConnectionState>,
+        is_unix_socket: bool,
+        jwks: Option<&JwksImpl>,
+        session_token_store: Option<&SessionTokenCertStore>,
+        has_password: &'static str,
+    ) -> Result<VerifyPlan, Error> {
         let now = gotime::now();
         let jwks = jwks.unwrap_or(&GLOBAL_JWKS);
         let session_token_store = session_token_store.unwrap_or(&GLOBAL_SESSION_TOKEN_CERT);
@@ -592,14 +827,9 @@ impl UserPrivileges {
         if self.skip_with_grant {
             self.user = auth_user.to_owned();
             self.host = auth_host.to_owned();
-            return Ok(info);
+            return Ok(VerifyPlan::Done(info));
         }
 
-        let has_password = if authentication.is_empty() {
-            "NO"
-        } else {
-            "YES"
-        };
         let access_denied = || {
             ErrAccessDenied.fast_gen_by_args(go_args!(
                 user.username.clone(),
@@ -639,6 +869,14 @@ impl UserPrivileges {
         if !self.is_valid_hash(record) {
             return Err(access_denied());
         }
+
+        // Pure snapshot of post-password account checks evaluated against `now` captured above,
+        // allowing the async path to drop `mysql_priv` before awaiting `spawn_blocking`.
+        let post_checks = || PostHashChecks {
+            account_locked: record.account_locked,
+            resource_group: record.resource_group.clone(),
+            expire_status: mysql_priv.check_password_expired_at(record, &now),
+        };
 
         // go-fix: release-8.5 commit abefcc607a06 (upstream PR `73253` / `72996`, tidb-rs #678, R46)
         if user.auth_plugin == mysql::AuthTiDBSessionToken {
@@ -710,25 +948,14 @@ impl UserPrivileges {
                         info.failed_due_to_wrong_password = true;
                         return Err(access_denied());
                     }
-                    let auth_str = String::from_utf8_lossy(authentication);
-                    let auth_ok = match check_hashing_password(
-                        pwd.as_bytes(),
-                        &auth_str,
-                        &record.auth_plugin,
-                    ) {
-                        Ok(ok) => ok,
-                        Err(err) => {
-                            tidb_base::log_error!(
-                                "Failed to check caching_sha2_password",
-                                "error" => &err,
-                            );
-                            false
-                        }
-                    };
-                    if !auth_ok {
-                        info.failed_due_to_wrong_password = true;
-                        return Err(access_denied());
-                    }
+                    let password = String::from_utf8_lossy(authentication).into_owned();
+                    return Ok(VerifyPlan::NeedsHashing(PendingHashingCheck {
+                        pwhash: pwd.as_bytes().to_vec(),
+                        password,
+                        plugin: record.auth_plugin.clone(),
+                        post: post_checks(),
+                        info,
+                    }));
                 }
                 _ => {
                     tidb_base::log_warn!(
@@ -744,36 +971,15 @@ impl UserPrivileges {
             return Err(access_denied());
         }
 
-        // #538 follow-up #1: log Go's exact INFO message using the matched (auth_user, auth_host)
-        // before returning 3118 (bound to a variable to satisfy Rule B).
-        if record.account_locked {
-            let msg = format!(
-                "Access denied for authUser '{auth_user}'@'{auth_host}'. Account is locked."
-            );
-            tidb_base::log_info!(&msg);
-            return Err(ErrAccountHasBeenLocked
-                .fast_gen_by_args(go_args!(user.username.clone(), user.hostname.clone())));
-        }
-
-        if !record.resource_group.is_empty() {
-            info.resource_group_name = record.resource_group.clone();
-        }
-
-        // Skip checking password expiration if the session is migrated via tidb_session_token
-        // (Go `pkg/privilege/privileges/privileges.go:739`).
-        if user.auth_plugin == mysql::AuthTiDBSessionToken {
-            return Ok(info);
-        }
-
-        // #538 follow-up #2: evaluate password expiration after password and lock checks.
-        // Expired returns 1862; InvalidConfig fails closed with 1045 per D04.1 §6.2 #8.
-        match mysql_priv.check_password_expired_at(record, &now) {
-            PasswordExpireStatus::Active => Ok(info),
-            PasswordExpireStatus::Expired => {
-                Err(ErrMustChangePasswordLogin.gen_with_stack_by_args(vec![]))
-            }
-            PasswordExpireStatus::InvalidConfig => Err(access_denied()),
-        }
+        finalize_connection_verification(
+            user,
+            auth_user,
+            auth_host,
+            has_password,
+            post_checks(),
+            info,
+        )
+        .map(VerifyPlan::Done)
     }
 
     /// Binds `(auth_user, auth_host)` onto this `UserPrivileges` instance after authentication succeeds.

@@ -4049,8 +4049,10 @@ dependencies = [
  "tidb-base",
  "tidb-memory",
  "tidb-parser",
+ "tidb-runtime",
  "tidb-types",
  "tikv-jemallocator",
+ "tokio",
  "triomphe",
  "zerocopy",
 ]
@@ -4120,6 +4122,7 @@ dependencies = [
  "tidb-types",
  "tipb",
  "tokio",
+ "tokio-util",
  "uuid 1.28.0",
 ]
 
@@ -4260,6 +4263,8 @@ dependencies = [
 name = "tidb-infoschema"
 version = "0.0.0"
 dependencies = [
+ "arc-swap 1.9.3",
+ "async-trait",
  "flate2",
  "futures",
  "parking_lot 0.12.5",
@@ -4281,6 +4286,7 @@ dependencies = [
  "tikv-jemallocator",
  "tipb",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -4587,6 +4593,7 @@ name = "tidb-session"
 version = "0.0.0"
 dependencies = [
  "arc-swap 1.9.3",
+ "async-trait",
  "flate2",
  "futures",
  "parking_lot 0.12.5",
@@ -4642,6 +4649,7 @@ dependencies = [
  "tidb-runtime",
  "tidb-types",
  "tipb",
+ "tokio",
 ]
 
 [[package]]
@@ -4732,6 +4740,7 @@ dependencies = [
  "tikv-client",
  "tipb",
  "tokio",
+ "tokio-util",
  "tonic",
 ]
 

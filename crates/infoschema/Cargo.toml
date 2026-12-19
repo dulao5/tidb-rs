@@ -30,9 +30,15 @@ tidb-sessionctx = { workspace = true }
 parking_lot = "0.12"
 # BoxFuture / Shared: ApplyDiff's recursion, loadTableInfo's singleflight.
 futures = { workspace = true }
-# The 200 ms waits of the "in flashback progress" retries (time.Sleep) and sync bridge for
-# resident-miss blocking lookups (expression_codec_fn / sequence_operator_prop).
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
+# The 200 ms waits of the "in flashback progress" retries (time.Sleep), sync bridge for
+# resident-miss blocking lookups, and cached-table tokenLimit mutex (D06.4 part 2).
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
+# Lock-free cached-table entry reads (D06.4 part 2, cached-table-spec.md §3.2).
+arc-swap = "1"
+# Cooperative cancellation for cached-table background tasks on drop/shutdown (D06.4 part 2).
+tokio-util = "0.7"
+# Async traits for TableCacheMetaStore / TableCacheMetaTxn / TableSnapshotLoader (D06.4 part 2).
+async-trait = { workspace = true }
 # logutil.BgLogger().Error of the bundle builder.
 # Table abstraction (D06.4): column casts and defaults (CastColumnValue, GetTimeValue),
 # expression.Column of virtual columns, BuildContext.

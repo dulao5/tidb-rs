@@ -394,6 +394,38 @@ static HANDSHAKE_ERROR_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     )
 });
 
+static READ_FROM_TABLE_CACHE_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::with_opts(
+            Opts::new(
+                "read_from_tablecache_total",
+                "Counter of query read from table cache.",
+            )
+            .namespace("tidb")
+            .subsystem("server"),
+        )
+        .expect("valid metric"),
+    )
+});
+
+/// Go `metrics.LoadTableCacheDurationHistogram` (`pkg/metrics/server.go:373`).
+/// Keeps Go's exact name, Help text, buckets (`ExponentialBuckets(1, 2, 30)`), and seconds
+/// observation unit per `#1273` / `specs/D06.4-table/cached-table-spec.md` §5.
+static LOAD_TABLE_CACHE_DURATION_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
+    register(
+        Histogram::with_opts(
+            HistogramOpts::new(
+                "load_table_cache_seconds",
+                "Duration (us) for loading table cache.",
+            )
+            .namespace("tidb")
+            .subsystem("server")
+            .buckets(exp_buckets(1.0, 2.0, 30)),
+        )
+        .expect("valid metric"),
+    )
+});
+
 static ONGOING_TXN_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     histogram_vec(
         ("tidb", "executor", "ongoing_txn_duration_seconds"),
@@ -1088,6 +1120,8 @@ fn register_all() {
     }
     LazyLock::force(&INTERNAL_SESSIONS);
     LazyLock::force(&HANDSHAKE_ERROR_TOTAL);
+    LazyLock::force(&READ_FROM_TABLE_CACHE_TOTAL);
+    LazyLock::force(&LOAD_TABLE_CACHE_DURATION_SECONDS);
     for t in ["prepared", "non-prepared"] {
         PLAN_CACHE_TOTAL.with_label_values(&[t]);
     }
@@ -1355,6 +1389,26 @@ pub fn handshake_error_inc() {
 /// Current `tidb_server_handshake_error_total` value (tests).
 pub fn handshake_error_total() -> u64 {
     HANDSHAKE_ERROR_TOTAL.get()
+}
+
+/// Go `metrics.ReadFromTableCacheCounter.Inc()`.
+pub fn read_from_table_cache_inc() {
+    READ_FROM_TABLE_CACHE_TOTAL.inc();
+}
+
+/// Current `tidb_server_read_from_tablecache_total` value (tests).
+pub fn read_from_table_cache_total() -> u64 {
+    READ_FROM_TABLE_CACHE_TOTAL.get()
+}
+
+/// Go `metrics.LoadTableCacheDurationHistogram.Observe(secs)`.
+pub fn observe_load_table_cache_duration(secs: f64) {
+    LOAD_TABLE_CACHE_DURATION_SECONDS.observe(secs);
+}
+
+/// Current `tidb_server_load_table_cache_seconds` sample count (tests).
+pub fn load_table_cache_duration_count() -> u64 {
+    LOAD_TABLE_CACHE_DURATION_SECONDS.get_sample_count()
 }
 
 /// Go `metrics.CriticalErrorCounter.Add(1)`.

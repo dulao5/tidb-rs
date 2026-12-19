@@ -61,6 +61,7 @@ serde_json = { workspace = true }
 tipb = { workspace = true }
 protobuf = { workspace = true }
 tikv-jemallocator = { workspace = true }
+async-trait = { workspace = true }
 
 [lints]
 workspace = true

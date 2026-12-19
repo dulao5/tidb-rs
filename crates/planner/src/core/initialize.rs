@@ -435,6 +435,24 @@ impl PhysicalTableDual {
     }
 }
 
+impl crate::core::physical_plans::PhysicalTableSample {
+    /// Init initializes PhysicalTableSample.
+    // go: PhysicalTableSample.Init L1 [M-SELF, M-CTX]
+    pub fn init(
+        mut self,
+        ctx: &PlanCtx<'_>,
+        offset: isize,
+    ) -> crate::core::physical_plans::PhysicalTableSample {
+        self.sp.base =
+            new_base_physical_plan(ctx, tidb_observe::plancodec::id::TypeTableSample, offset);
+        self.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+            row_count: 1.0,
+            ..Default::default()
+        })));
+        self
+    }
+}
+
 impl crate::core::physical_plans::PhysicalMemTable {
     /// Init initializes PhysicalMemTable.
     // go: PhysicalMemTable.Init L1 [M-SELF, M-CTX]

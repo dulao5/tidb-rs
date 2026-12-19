@@ -69,6 +69,28 @@ impl FaithfulGroupTable {
     pub(crate) fn contains(&self, key: &[u8]) -> bool {
         self.m.m.contains_key(key)
     }
+
+    /// Inserts a deserialized group or merges it into an existing group during parallel HashAgg
+    /// disk restore (`D01.10` SP7).
+    // glue: D01.10 SP7 parallelHashAggSpillHelper.processRow restore insert/merge
+    pub(crate) fn insert_or_merge_restored<F>(
+        &mut self,
+        key: &[u8],
+        mut results: AllocVec<PartialResult, ColAlloc>,
+        mut merge: F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(&mut [PartialResult], &mut [PartialResult]) -> Result<(), Error>,
+    {
+        if let Some(dst_val) = self.m.m.get_mut(key) {
+            merge(&mut results, dst_val)?;
+        } else {
+            let alloc = self.m.m.allocator().clone();
+            let key_box = tracked_key_box(key, alloc);
+            self.m.set(key_box, results);
+        }
+        Ok(())
+    }
 }
 
 impl GroupTable for FaithfulGroupTable {
@@ -205,6 +227,17 @@ impl GroupTable for FaithfulGroupTable {
             }
         }
         Ok((n, false))
+    }
+
+    // glue: D01.10 SP7 iterate groups for parallel HashAgg spill
+    fn for_each_group<F>(&self, mut f: F) -> Result<(), Error>
+    where
+        F: FnMut(&[u8], &[PartialResult]) -> Result<(), Error>,
+    {
+        for (key, results) in &self.m.m {
+            f(key.as_ref(), results.as_slice())?;
+        }
+        Ok(())
     }
 
     // glue: N6 step 1 (Rule 14 split: L1 table)

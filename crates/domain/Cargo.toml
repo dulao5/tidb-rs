@@ -43,6 +43,8 @@ tidb-systable = { workspace = true }
 # Domain.m (Reload runs once at a time, held across the loads' awaits); the instance plan
 # cache's background loops (time, rt); InfoSyncer etcd & Prometheus HTTP helpers (net, io-util).
 tokio = { workspace = true, features = ["sync", "time", "rt", "net", "io-util"] }
+# CancellationToken for cached-table background task shutdown on Domain::close (D06.4 part 2).
+tokio-util = "0.7"
 # The instance plan cache gauges.
 tidb-metrics = { workspace = true }
 # The concurrent fetch of schema groups (errgroup).

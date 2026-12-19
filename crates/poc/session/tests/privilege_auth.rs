@@ -15,7 +15,7 @@ use tidb_base::mysql::{PrivilegeType, SelectPriv};
 use tidb_base::{Error, errno, errors, mysql, terror};
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_parser::auth::UserIdentity;
-use tidb_privilege::auth_crypto::{hash_crypt, sha256_hash};
+use tidb_privilege::auth_crypto::{hash_crypt, new_sha256_hash, sha256_hash};
 use tidb_privilege::{
     DbRecord, GlobalPrivRecord, Handle, MySQLPrivilege, PrivilegeManager, UserPrivileges,
     UserRecord,
@@ -69,7 +69,14 @@ fn native_scramble(password: &str, salt: &[u8]) -> Vec<u8> {
 
 fn sha2_hash(password: &str) -> String {
     let salt = b"01234567890123456789";
-    String::from_utf8(hash_crypt(password, salt, 5000, sha256_hash)).unwrap()
+    String::from_utf8(hash_crypt(
+        password.as_bytes(),
+        salt,
+        5000,
+        sha256_hash,
+        new_sha256_hash,
+    ))
+    .unwrap()
 }
 
 struct PrivTestDriver {
@@ -173,7 +180,7 @@ impl QueryCtx for PrivTestCtx {
         let up = UserPrivileges::new("", "", Arc::clone(&self.handle));
         up.get_auth_plugin_for_connection(auth_user, auth_host)
     }
-    fn auth(
+    async fn auth(
         &mut self,
         user: &UserIdentity,
         auth_data: &[u8],
@@ -192,16 +199,18 @@ impl QueryCtx for PrivTestCtx {
                 )),
             );
         };
-        let _info = up.connection_verification(
-            user,
-            &auth_user,
-            &auth_host,
-            auth_data,
-            salt,
-            None,
-            is_unix_socket,
-            None,
-        )?;
+        let _info = up
+            .connection_verification_async(
+                user,
+                &auth_user,
+                &auth_host,
+                auth_data,
+                salt,
+                None,
+                is_unix_socket,
+                None,
+            )
+            .await?;
         up.auth_success(&auth_user, &auth_host);
         self.auth_user = auth_user.clone();
         self.auth_host = auth_host.clone();

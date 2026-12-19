@@ -935,6 +935,17 @@ impl Data {
             }
             dels
         };
+        // Intentional Rust improvement over Go `Data.GCOldVersion` (D06.4 part 2): evict
+        // unreachable `(table_id, schema_version)` entries from SIEVE once `by_name`/`by_id`
+        // drop them so superseded `CachedTableImpl` instances release their `ImmutableKvCache`
+        // and trigger RAII `CancellationToken` cleanup promptly instead of lingering until SIEVE
+        // capacity pressure. Safe because `dels` only holds versions superseded at `<= schema_version`.
+        for ti in &dels {
+            self.table_cache.remove(&TableCacheKey {
+                table_id: ti.table_id,
+                schema_version: ti.schema_version,
+            });
+        }
 
         // collect and remove old referredForeignKeyItems
         let _ = self.gc_old_fk_version(schema_version);
@@ -1664,6 +1675,10 @@ impl InfoSchemaV2 {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Handle::block_on runs inside block_in_place; futures block_on only for in-memory loads (no I/O) or outside any runtime"
+)]
 /// Runs an async InfoSchema cache-miss load synchronously from an expression evaluation
 /// callback:
 /// - Inside a multi-thread Tokio runtime, uses `tokio::task::block_in_place` so worker
@@ -2767,6 +2782,10 @@ pub fn with_refill_option(mut ctx: Ctx, refill: bool) -> Ctx {
     ctx
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests: blocking waits on the test thread are fine"
+)]
 #[cfg(test)]
 mod tests {
     //! go-file: pkg/infoschema/infoschema_v2_test.go (the tests on `Data` alone)

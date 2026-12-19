@@ -7,6 +7,10 @@
 //! [`NewSession`] or a scripted one ([`FakeNew`]) around a real `tidb_session::Session`, so
 //! that the paths the phase-0 session never takes (answers, Go-ported errors, `Blocked` after
 //! writing session state) are covered too.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -6960,11 +6964,19 @@ fn cte_end_to_end_execution_recursion_limit_no_fallback_and_sysvars() {
     }
 }
 
-/// Ruling R64: CTE storage over `tidb_mem_quota_query` without spill returns 8175 directly
-/// after `open()`, with no PoC fallback in either `Fallback` or `Strict` mode, and clears
-/// `StmtCtx.cte_storage_map`.
+/// CTE storage over `tidb_mem_quota_query` spills to disk and succeeds when
+/// `tidb_enable_tmp_storage_on_oom` is ON (default, reporting non-zero `disk` in `EXPLAIN ANALYZE`),
+/// and returns 8175 directly after `open()` with no PoC fallback when OFF.
 #[test]
-fn cte_storage_over_quota_without_spill_returns_8175() {
+fn cte_storage_over_quota_spills_when_enabled_and_returns_8175_when_disabled() {
+    struct RestoreOomFlag(bool);
+    impl Drop for RestoreOomFlag {
+        fn drop(&mut self) {
+            tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM
+                .store(self.0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -7006,17 +7018,23 @@ fn cte_storage_over_quota_without_spill_returns_8175() {
         );
         assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
 
-        // 2. Large recursive CTE exceeds 1 MiB in CTE StorageRC -> 8175, no fallback, clean map.
+        // 2. Large recursive CTE exceeds 1 MiB in CTE StorageRC: with spill ON (default), it
+        // spills to disk and returns all 4000 rows on the new stack with no PoC fallback.
         p.log.clear();
         let large_sql = format!(
             "WITH RECURSIVE r(n, s) AS (SELECT 1, '{pad}' UNION ALL SELECT n + 1, s FROM r WHERE n < 4000) SELECT COUNT(*) FROM r"
         );
-        let err = rt.block_on(r.query(&mut p, &large_sql)).unwrap_err();
-        assert_eq!(err.code, 8175, "mode={mode:?}: {err:?}");
+        let (_, large_rows) =
+            decode_encoded_rows(rt.block_on(r.query(&mut p, &large_sql)).unwrap());
+        assert_eq!(
+            large_rows,
+            vec![vec![Some("4000".to_owned())]],
+            "mode={mode:?}: spilled recursive CTE must return all 4000 rows"
+        );
         assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
         assert!(
             !p.log.iter().any(|l| l.starts_with("run")),
-            "mode={mode:?}: 8175 after open() must NEVER fall back to PoC: {:?}",
+            "mode={mode:?}: spilled CTE must run on new stack without PoC fallback: {:?}",
             p.log
         );
         assert!(
@@ -7026,8 +7044,52 @@ fn cte_storage_over_quota_without_spill_returns_8175() {
                 .stmt_ctx()
                 .take_cte_storage_map()
                 .is_none(),
-            "CTEStorageMap must be cleared after 8175 OOM error (mode={mode:?})"
+            "CTEStorageMap must be cleared after spilled CTE completes (mode={mode:?})"
         );
+
+        // 3. EXPLAIN ANALYZE reports non-zero spilled disk usage for the CTE operator.
+        let explain_sql = format!("EXPLAIN ANALYZE {large_sql}");
+        let (cols, explain_rows) =
+            decode_encoded_rows(rt.block_on(r.query(&mut p, &explain_sql)).unwrap());
+        let disk_col = cols
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case("disk"))
+            .expect("EXPLAIN ANALYZE must have disk column");
+        let has_nonzero_disk = explain_rows.iter().any(|row| {
+            row.get(disk_col)
+                .and_then(|v| v.as_deref())
+                .is_some_and(|d| d != "N/A" && d != "0 Bytes" && !d.is_empty())
+        });
+        assert!(
+            has_nonzero_disk,
+            "mode={mode:?}: EXPLAIN ANALYZE must show non-zero disk usage: {explain_rows:?}"
+        );
+
+        // 4. With EnableTmpStorageOnOOM=OFF, the same large recursive CTE fails cleanly with 8175,
+        // no PoC fallback, and clears CTEStorageMap.
+        {
+            let prev = tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
+            let _restore = RestoreOomFlag(prev);
+            p.log.clear();
+            let err = rt.block_on(r.query(&mut p, &large_sql)).unwrap_err();
+            assert_eq!(err.code, 8175, "mode={mode:?}: {err:?}");
+            assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
+            assert!(
+                !p.log.iter().any(|l| l.starts_with("run")),
+                "mode={mode:?}: 8175 after open() must NEVER fall back to PoC: {:?}",
+                p.log
+            );
+            assert!(
+                r.new
+                    .session()
+                    .vars()
+                    .stmt_ctx()
+                    .take_cte_storage_map()
+                    .is_none(),
+                "CTEStorageMap must be cleared after 8175 OOM error (mode={mode:?})"
+            );
+        }
     }
 }
 

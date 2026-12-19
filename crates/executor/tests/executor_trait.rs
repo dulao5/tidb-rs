@@ -1,5 +1,9 @@
 //! The N3 executor interface as a trait object: Open / Next / Close through
 //! `Box<dyn Executor>`, a child driven by its parent, and the context handed to both.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::sync::Arc;
 

@@ -57,8 +57,8 @@ impl Executor for CTETableReaderExec {
         self.base.open(ctx).await
     }
 
-    // go: CTETableReaderExec.Next L1
-    async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+    // go: CTETableReaderExec.Next L2 (async BlockingPool offload for spilled iter_in_tbl [D01.10 SP8])
+    async fn next(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
         req.reset();
 
         // We should read `iterInTbl` from the beginning when the next iteration starts.
@@ -76,7 +76,10 @@ impl Executor for CTETableReaderExec {
             self.cur_iter = iter;
         }
         if self.chk_idx < self.iter_in_tbl.num_chunks() {
-            let mut copied = self.iter_in_tbl.get_chunk_copy_sel(self.chk_idx)?;
+            let mut copied = self
+                .iter_in_tbl
+                .get_chunk_copy_sel_async(self.chk_idx, ctx)
+                .await?;
             // Need to copy chunk to make sure upper operators will not change chunk in iterInTbl.
             req.swap_columns(&mut copied);
             self.chk_idx += 1;

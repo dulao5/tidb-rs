@@ -1795,7 +1795,7 @@ pub(crate) mod tests {
     fn status_server_and_watchdogs_run_on_control_runtime_under_blocked_exec_pool() {
         use std::sync::Barrier;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         use tidb_runtime::{ControlRuntime, Runtime, RuntimeConfig, Topology};
         use tidb_sessionctx::session_mgr::SessionManager;
@@ -1881,51 +1881,82 @@ pub(crate) mod tests {
             });
         assert_eq!(wd_threads, "tidb-rs-ctrl");
 
-        // Block BOTH data-plane worker threads 100%.
-        let stop_spin = Arc::new(AtomicBool::new(false));
-        let barrier = Arc::new(Barrier::new(3));
+        // Unwind-safe guard ensuring `release_barrier.wait()` is called exactly once before
+        // `data_rt` drops (NoSteal `Runtime::drop` joins worker threads without timeout), even
+        // if an unexpected panic occurs inside the client block.
+        struct BarrierReleaseGuard(Option<Arc<Barrier>>);
+        impl BarrierReleaseGuard {
+            fn release(&mut self) {
+                if let Some(b) = self.0.take() {
+                    b.wait();
+                }
+            }
+        }
+        impl Drop for BarrierReleaseGuard {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
+        // Block BOTH data-plane worker threads 100% using OS barriers (no busy-spin CPU burn that
+        // could starve the OS scheduler on a 2-vCPU CI runner). `release_barrier` is only reached
+        // after all HTTP requests complete, so any status accept/connection task accidentally
+        // spawned onto `data_rt` deterministically deadlocks until the 2 s timeout.
+        let entered_barrier = Arc::new(Barrier::new(3));
+        let release_barrier = Arc::new(Barrier::new(3));
         let mut hogs = Vec::new();
         for _ in 0..2 {
-            let stop = Arc::clone(&stop_spin);
-            let b = Arc::clone(&barrier);
-            hogs.push(data_rt.pool().spawn_connection("cpu-hog", async move {
-                b.wait();
-                while !stop.load(Ordering::Relaxed) {
-                    std::hint::spin_loop();
-                }
-            }));
+            let entered = Arc::clone(&entered_barrier);
+            let release = Arc::clone(&release_barrier);
+            hogs.push(
+                data_rt
+                    .pool()
+                    .spawn_connection("worker-blocker", async move {
+                        entered.wait();
+                        release.wait();
+                    }),
+            );
         }
-        barrier.wait();
+        entered_barrier.wait();
+        let mut release_guard = BarrierReleaseGuard(Some(Arc::clone(&release_barrier)));
+
+        // Spawn a probe on `data_rt` while both worker threads are blocked; it must remain
+        // unpolled until `release_barrier.wait()` proves the data-plane pool was genuinely frozen.
+        let data_probe_ran = Arc::new(AtomicBool::new(false));
+        let probe_flag = Arc::clone(&data_probe_ran);
+        let data_probe = data_rt.pool().spawn_connection("data-probe", async move {
+            probe_flag.store(true, Ordering::SeqCst);
+        });
 
         // Hit /status and /metrics from an independent client runtime while ExecPool is frozen.
+        // Return `Result` rather than panicking here so workers are always released before any
+        // assertion unwinds.
         let client_rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let max_latency = client_rt.block_on(async {
-            let mut worst = Duration::ZERO;
+        let client_res: Result<(), String> = client_rt.block_on(async {
             for path in ["/status", "/metrics", "/status", "/metrics", "/status"] {
-                let t0 = Instant::now();
                 let resp = tokio::time::timeout(Duration::from_secs(2), get(addr, path))
                     .await
-                    .expect("status endpoint must not stall under blocked ExecPool");
-                let elapsed = t0.elapsed();
-                assert!(resp.starts_with("HTTP/1.1 200 OK"), "{path}: {resp}");
-                if elapsed > worst {
-                    worst = elapsed;
+                    .map_err(|e| {
+                        format!("status endpoint {path} stalled under blocked ExecPool: {e}")
+                    })?;
+                if !resp.starts_with("HTTP/1.1 200 OK") {
+                    return Err(format!("{path}: unexpected response: {resp}"));
                 }
             }
-            worst
+            Ok(())
         });
+        let probe_ran_during_block = data_probe_ran.load(Ordering::SeqCst);
 
-        stop_spin.store(true, Ordering::Relaxed);
+        // Release blocked data-plane workers and join them BEFORE asserting on results.
+        release_guard.release();
         for h in hogs {
             let _ = data_rt.block_on(h);
         }
-        assert!(
-            max_latency < Duration::from_millis(50),
-            "status server latency exceeded 50ms under blocked ExecPool: {max_latency:?}"
-        );
+        let _ = data_rt.block_on(data_probe);
+        let probe_ran_after_release = data_probe_ran.load(Ordering::SeqCst);
 
         let _ = stop_status.send(());
         let _ = stop_wd.send(true);
@@ -1937,12 +1968,24 @@ pub(crate) mod tests {
             )
         });
         drop(_guard);
-        assert_eq!(serve_t, "tidb-rs-ctrl");
-        assert_eq!(eq_t, "tidb-rs-ctrl");
-        assert_eq!(sml_t, "tidb-rs-ctrl");
 
         ctrl_rt.shutdown_timeout(Duration::from_secs(2));
         drop(data_rt);
+
+        if let Err(err) = client_res {
+            panic!("{err}");
+        }
+        assert!(
+            !probe_ran_during_block,
+            "data_rt probe must not run while both ExecPool workers are blocked"
+        );
+        assert!(
+            probe_ran_after_release,
+            "data_rt probe must complete once ExecPool workers are released"
+        );
+        assert_eq!(serve_t, "tidb-rs-ctrl");
+        assert_eq!(eq_t, "tidb-rs-ctrl");
+        assert_eq!(sml_t, "tidb-rs-ctrl");
     }
 
     async fn post_json(addr: std::net::SocketAddr, path: &str, body: &str) -> String {

@@ -133,10 +133,11 @@ mod tests {
     fn test_hash_sha2(pwd: &str) -> String {
         let salt = b"01234567890123456789";
         let bytes = tidb_privilege::auth_crypto::hash_crypt(
-            pwd,
+            pwd.as_bytes(),
             salt,
             5000,
             tidb_privilege::auth_crypto::sha256_hash,
+            tidb_privilege::auth_crypto::new_sha256_hash,
         );
         String::from_utf8(bytes).expect("hash_crypt output is ASCII")
     }
@@ -1459,14 +1460,14 @@ mod tests {
         ) -> Result<i64, tidb_base::Error> {
             self.0.get_user_resources(auth_user, auth_host)
         }
-        fn auth(
+        async fn auth(
             &mut self,
             user: &tidb_server::driver::UserIdentity,
             auth_data: &[u8],
             salt: &[u8],
             is_unix_socket: bool,
         ) -> Result<(), tidb_base::Error> {
-            self.0.auth(user, auth_data, salt, is_unix_socket)
+            self.0.auth(user, auth_data, salt, is_unix_socket).await
         }
         fn auth_without_verification(&mut self, user: &tidb_server::driver::UserIdentity) -> bool {
             self.0.auth_without_verification(user)

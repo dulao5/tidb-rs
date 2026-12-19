@@ -126,7 +126,6 @@ python3 scripts/converge.py --block D08.7 --func-blocks ../tidb-rs-tracker/data/
 
 | Ruling | 现状 | 删除条件 |
 |---|---|---|
-| R51 / R55 / R64 | HashJoin 构建侧、MergeJoin 内侧分组、CTE 存储超内存配额时返回 8175，Go 会落盘 | VS-Spill（D01.10）移植落盘 |
 | R62 | 遇到 TiFlash/MPP 边界时改用 TiKV 重新规划（行相同，EXPLAIN/性能不同） | MPP 执行 #853 |
 | R66 | DML 的 PREPARE 推迟到 EXECUTE 才检查表/列/权限（为 tiup bench） | 写路径移植 |
 | R58–R60 | EXPLAIN ANALYZE 缺 RU、cop RPC/backoff、点查快照统计 | N10 资源控制；EA2/EA3 |
@@ -146,7 +145,7 @@ python3 scripts/converge.py --block D08.7 --func-blocks ../tidb-rs-tracker/data/
 |---|---|
 | 写路径、DDL、ANALYZE、悲观/乐观事务 | 不移植（X），由同集群 Go TiDB 承担；预设计见 §8 |
 | TiFlash/MPP | 12-07 起重新纳入；规划器 #852（spec 待评审），执行 #853 |
-| 落盘（spill） | 算子侧代码已有，底层 `chunk_in_disk` 读写是桩 |
+| 落盘（spill） | 已完成（D01.10 SP1–SP8）：覆盖 `HashAgg`（单线程与并行）、`Sort`、`TopN`、`HashJoinV1`、`MergeJoin`、`CTE` 落盘，并移除 R51/R55/R64 |
 | 窗口函数 | 规划器有，物理枚举是桩，无执行器 |
 | JSON 函数（D08.10） | Nora 下一项；JSON 类型本身已完成，但解析速度只有 Go 的 1.5–1.8×（目标 ≥3×，#23） |
 | 生成列 | 虚拟生成列是桩（约 205 条语句被阻塞） |
@@ -196,7 +195,7 @@ N1（计划 arena + Arc 路径复制，使 plan cache 命中零拷贝，Go 每�
 1. 点查分配：client-rust region cache 和 `copr/client_rust.rs` 边界约 11 次分配/点查（`Arc<CachedRegion>`、`Bytes` key、`Arc<str>` 地址、借用 key range），目标低于 Go 的 224 次（#658、#686）。
 2. HashJoin：把 N6 的扁平表、内联定长 key、预取用到 HashJoin v1；之后 VS-HashJoinV2。
 3. 小热点：SIEVE 每次命中加 Mutex；每次 EXECUTE 分配 `param_types`。
-4. 落盘（VS-Spill）：去掉 R51/R55/R64，并按 #609 B2 做落盘文件流。
+4. 落盘（VS-Spill）：已完成 D01.10 SP1–SP8 并去掉 R51/R55/R64。
 5. JSON 解析重写（A4 / #23）。
 
 **Phase 6 重设计（已登记，需证据触发，`specs/exceptions/candidates.md`）**：

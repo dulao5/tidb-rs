@@ -380,7 +380,7 @@ pub trait QueryCtx: Send {
 
     /// Authenticates `user` with `auth_data` and `salt` against the privilege manager.
     // glue: QueryCtx auth
-    fn auth(
+    async fn auth(
         &mut self,
         user: &UserIdentity,
         auth_data: &[u8],

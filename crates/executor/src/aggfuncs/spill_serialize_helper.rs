@@ -42,6 +42,13 @@ impl Default for SerializeHelper {
 }
 
 impl SerializeHelper {
+    /// Clears and returns the scratch buffer for `go-bug-fixed` aggregate serializers (`dulao5/tidb-rs#1248`).
+    // glue: tidb-rs#1248 scratch buffer accessor for go-bug-fixed partial result serializers
+    pub(crate) fn clear_and_buf_mut(&mut self) -> &mut Vec<u8> {
+        self.buf.clear();
+        &mut self.buf
+    }
+
     // go: SerializeHelper.serializePartialResult4Count L1
     pub(crate) fn serialize_partial_result4_count(&mut self, value: PartialResult4Count) -> &[u8] {
         self.buf.clear();
