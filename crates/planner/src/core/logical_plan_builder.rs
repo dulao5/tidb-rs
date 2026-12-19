@@ -8983,14 +8983,15 @@ impl<'ast> PlanBuilder<'ast> {
             TiFlashSystemTableExtractor, TiKVRegionStatusExtractor, TikvRegionPeersExtractor,
         };
         use tidb_infoschema::memtables::{
-            TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
-            TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal, TableClusterConfig,
-            TableClusterHardware, TableClusterInfo, TableClusterLoad, TableClusterLog,
-            TableClusterSystemInfo, TableCollationCharacterSetApplicability, TableCollations,
-            TableColumnPrivileges, TableColumns, TableConstraints, TableDDLJobs,
-            TableDataLockWaits, TableDeadlocks, TableEngines, TableKeyColumn, TableKeywords,
-            TableMemoryUsage, TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions,
-            TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst,
+            TableAnalyzeStatus, TableAttributes, TableCharacterSets, TableCheckConstraints,
+            TableClientErrorsSummaryByHost, TableClientErrorsSummaryByUser,
+            TableClientErrorsSummaryGlobal, TableClusterConfig, TableClusterHardware,
+            TableClusterInfo, TableClusterLoad, TableClusterLog, TableClusterSystemInfo,
+            TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
+            TableColumns, TableConstraints, TableDDLJobs, TableDataLockWaits, TableDeadlocks,
+            TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
+            TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions, TablePlacementPolicies,
+            TableProcesslist, TableProfiling, TableReferConst, TableResourceGroups,
             TableRunawayWatches, TableSchemaPrivileges, TableSchemata, TableSequences,
             TableStatementsSummary, TableStatementsSummaryEvicted, TableStatementsSummaryHistory,
             TableStatistics, TableStorageStats, TableTablePrivileges, TableTables,
@@ -9088,7 +9089,10 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableTiDBServersInfo
                     | TableTiKVStoreStatus
                     | TableTiDBHotRegions
-                    | TableClusterInfo => (true, None),
+                    | TableClusterInfo
+                    | TableAnalyzeStatus
+                    | TableAttributes
+                    | TableResourceGroups => (true, None),
                     _ => (false, None),
                 }
             } else {

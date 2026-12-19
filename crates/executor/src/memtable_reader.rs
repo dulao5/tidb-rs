@@ -30,20 +30,20 @@ use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::mut_row_from_types;
 use tidb_execdetails::execdetails::RuntimeStats;
 use tidb_infoschema::memtables::{
-    TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
-    TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal, TableClusterConfig,
-    TableClusterHardware, TableClusterInfo, TableClusterLoad, TableClusterLog,
+    TableAnalyzeStatus, TableAttributes, TableCharacterSets, TableCheckConstraints,
+    TableClientErrorsSummaryByHost, TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal,
+    TableClusterConfig, TableClusterHardware, TableClusterInfo, TableClusterLoad, TableClusterLog,
     TableClusterSystemInfo, TableCollationCharacterSetApplicability, TableCollations,
     TableColumnPrivileges, TableColumns, TableConstraints, TableDDLJobs, TableDataLockWaits,
     TableDeadlocks, TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
     TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions, TablePlacementPolicies,
-    TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches, TableSchemaPrivileges,
-    TableSchemata, TableSequences, TableStatistics, TableStorageStats, TableTablePrivileges,
-    TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions, TableTiDBHotRegionsHistory,
-    TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx, TableTiFlashIndexes,
-    TableTiFlashSegments, TableTiFlashTables, TableTiKVRegionPeers, TableTiKVRegionStatus,
-    TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
-    TableVariablesInfo, TableViews,
+    TableProcesslist, TableProfiling, TableReferConst, TableResourceGroups, TableRunawayWatches,
+    TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics, TableStorageStats,
+    TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions,
+    TableTiDBHotRegionsHistory, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
+    TableTiFlashIndexes, TableTiFlashSegments, TableTiFlashTables, TableTiKVRegionPeers,
+    TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes,
+    TableUserPrivileges, TableVariablesInfo, TableViews,
 };
 use tidb_kv::diag::{DiagLogMessage, DiagLogStream, DiagSearchLogRequest};
 use tidb_memory::tracker::new_tracker;
@@ -261,6 +261,9 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
             | TableTiKVRegionStatus
             | TableTiDBHotRegions
             | TableClusterInfo
+            | TableAnalyzeStatus
+            | TableAttributes
+            | TableResourceGroups
     )
 }
 
@@ -351,6 +354,11 @@ pub async fn build_mem_table(
         } else {
             None
         };
+        let analyze_jobs = if v.table.name.o.as_str() == TableAnalyzeStatus {
+            Some(sctx.fetch_analyze_jobs().await?)
+        } else {
+            None
+        };
         let store = sctx.get_store();
         let domain_is = sctx.get_domain_info_schema();
         let session_manager = sctx.session_manager();
@@ -399,7 +407,8 @@ pub async fn build_mem_table(
                 memory_usage_ops_history,
             )
             .with_storage(store.clone(), domain_is)
-            .with_cluster_context(store, cluster_topo),
+            .with_cluster_context(store, cluster_topo)
+            .with_analyze_jobs(analyze_jobs),
         ));
         return Ok(Box::new(MemTableReaderExec {
             base: new_base_executor_v2(
