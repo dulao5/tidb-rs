@@ -21,7 +21,7 @@ tracker 豁免理由写 "D06.4 part 2"。
   - [x] C1 读侧核心状态机（24 移植 + 11 写路径桩）、无内部 SQL 会话的 `mysql.table_cache_meta` KV 承载、`ImmutableKvCache`、`ControlRuntime` 隔离接线、InfoSchema 生命周期与系统变量/指标同步
   - [x] C2 `get_cache_table`、`CacheTableSnapshot`、`PointGet` / `BatchPointGet` 接线、`WithReturnCommitTS` 契约与 `ReadFromTableCacheCounter`
   - [x] C3 `LogicalUnionScan` / `PhysicalUnionScan` / `UnionScanExec`（`memTableReader`/`memIndexReader`/`memIndexLookUpReader`）缓存表范围与索引扫描、`IndexJoin` 内侧支持及全套 Go 对齐集成测试
-  - [ ] C4 `#559` 对照 Go TiDB `v8.5.8` 性能基准测试与报告（未达目标再单独开列存缓存 spec）
+  - [x] C4 `#559` 对照 Go TiDB `v8.5.8` 性能基准测试与报告（见 `docs/perf/cached-table-benchmark.md`；9 类查询 × 10k/100k × t=1/t=8 全量 36/36 超越 Go，无需另开列存缓存 spec）
 - [x] 临时表：`temptable/*`、`TempTableFromMeta`、`TemporaryTable.*`、`Allocators` 的 `AllocatorContext` — 读侧临时表已按 Go `distsql.go:393-396` 作为 dummy reader 处理（`crates/executor/src/distsql.rs:235-293`），不发 TiKV 请求；其余均为写侧/DDL（`CREATE TEMPORARY TABLE` / `tblsession`），已改标 `X`
 - [x] 索引读取辅助函数：`index.GenIndexKey`、`BuildRowcodecColInfoForIndexColumns`、`BuildFieldTypesForIndexColumns`、`TryAppendCommonHandleRowcodecColInfos` 已移植；`getIndexedValue`、`FetchValues`、`fetchIndexRow`、`NeedRestoredData`、`GenIndexValueFromIndex` 经核查均仅由写路径/DDL/Lightning/`mutation_checker` 调用，已标 `go-exception: X`
 - [x] 部分索引条件：`ExtractColumnsFromCondition`、`DedupIndexColumns`、`extractColumnsFromExpr` 经核查仅由 DDL 部分索引回填调用（`ddl/index.go:3977,3981`、`ddl/copr/copr_ctx.go`），已标 `go-exception: X`

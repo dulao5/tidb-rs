@@ -88,6 +88,12 @@ pub fn utc() -> Arc<Location> {
     Arc::clone(&UTC)
 }
 
+/// Borrowed `&'static Arc<Location>` for `time.UTC`, avoiding atomic refcount bouncing in hot paths.
+// glue: borrowed UTC Location accessor
+pub fn utc_ref() -> &'static Arc<Location> {
+    &UTC
+}
+
 /// `time.Local`, initialised on first use from `$TZ` / `/etc/localtime` like Go.
 // go-std: time.Local L1
 pub fn local() -> Arc<Location> {
