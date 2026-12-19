@@ -7284,7 +7284,7 @@ fn admin_show_ddl_jobs_queries_bdr_end_to_end() {
     let ids: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
     assert_eq!(ids, vec!["301", "102"]);
 
-    // 3. ADMIN SHOW DDL JOB QUERIES <ids> (including querying all N=6 jobs).
+    // 3. ADMIN SHOW DDL JOB QUERIES <ids> (including Go v8.5.8 len(jobIDs) >= len(jobs) early-return parity, #1331).
     let (cols, rows) = run_text(&mut s, "ADMIN SHOW DDL JOB QUERIES 102, 301").unwrap();
     assert_eq!(cols.len(), 1);
     assert_eq!(cols[0].name, "QUERY");
@@ -7300,7 +7300,10 @@ fn admin_show_ddl_jobs_queries_bdr_end_to_end() {
         "ADMIN SHOW DDL JOB QUERIES 301, 302, 303, 103, 102, 101",
     )
     .unwrap();
-    assert_eq!(all_rows.len(), 6);
+    assert!(
+        all_rows.is_empty(),
+        "Go v8.5.8 returns 0 rows when len(jobIDs) >= len(jobs) (#1331)"
+    );
 
     // 4. ADMIN SHOW DDL JOB QUERIES LIMIT ... (including Go TestIssue42298 huge LIMIT/OFFSET).
     let (cols, rows) = run_text(&mut s, "ADMIN SHOW DDL JOB QUERIES LIMIT 2").unwrap();

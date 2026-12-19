@@ -123,10 +123,15 @@ impl Executor for ShowDDLJobQueriesExec {
     }
 
     /// Next implements the Executor Next interface.
-    // go: ShowDDLJobQueriesExec.Next L2 (drops Go v8.5.8's `len(jobIDs) >= len(jobs)` early-return bug where querying all N jobs returned 0 rows)
+    // go: ShowDDLJobQueriesExec.Next L1
     async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
         req.grow_and_reset(self.max_chunk_size().max(0) as usize);
         if self.cursor >= self.jobs.len() {
+            return Ok(());
+        }
+        // Go TiDB v8.5.8 (`pkg/executor/show_ddl_job_queries.go:104`, tracked in tidb-rs#1331):
+        // returns 0 rows when `len(e.jobIDs) >= len(e.jobs)`.
+        if self.job_ids.len() >= self.jobs.len() {
             return Ok(());
         }
         let num_cur_batch = req.capacity().min(self.jobs.len() - self.cursor);
