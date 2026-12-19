@@ -896,6 +896,114 @@ impl StatementsSummaryExtractor {
     }
 }
 
+/// Formats a byte-string set as sorted `"s1","s2"` CSV matching Go
+/// `extractStringFromStringSet` (`pkg/planner/core/util.go:285-295`).
+// glue: Go extractStringFromStringSet helper for memtable predicate extractors
+pub(crate) fn format_quoted_string_set(set: &BTreeSet<Vec<u8>>) -> String {
+    if set.is_empty() {
+        return String::new();
+    }
+    let mut quoted: Vec<String> = set
+        .iter()
+        .map(|k| format!("\"{}\"", String::from_utf8_lossy(k)))
+        .collect();
+    quoted.sort();
+    quoted.join(",")
+}
+
+/// `TiFlashSystemTableExtractor` extracts predicates (`tiflash_instance`, `tidb_database`,
+/// `tidb_table`) for `INFORMATION_SCHEMA.TIFLASH_{TABLES,SEGMENTS,INDEXES}`
+/// (`pkg/planner/core/memtable_predicate_extractor.go:1454-1516`).
+#[derive(Clone, Debug, Default)]
+pub struct TiFlashSystemTableExtractor {
+    helper: ExtractHelper,
+    /// `SkipRequest` means the WHERE clause is always false; no TiFlash RPC is needed.
+    pub skip_request: bool,
+    /// Case-sensitive TiFlash instance addresses (`tiflash_instance`).
+    pub tiflash_instances: BTreeSet<String>,
+    /// Lowercased quoted CSV of extracted `tidb_database` values (e.g. `"test","db2"`).
+    pub tidb_databases: String,
+    /// Lowercased quoted CSV of extracted `tidb_table` values (e.g. `"t1","t2"`).
+    pub tidb_tables: String,
+}
+
+impl MemTablePredicateExtractor for TiFlashSystemTableExtractor {
+    /// Extract implements the MemTablePredicateExtractor Extract interface.
+    // go: TiFlashSystemTableExtractor.Extract L1
+    fn extract(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+    ) -> Result<Vec<ExprRef>, Error> {
+        let (remained, instance_skip, tiflash_instances) =
+            self.helper
+                .extract_col(ctx, schema, names, predicates, "tiflash_instance", false);
+        let (remained, database_skip, tidb_databases) =
+            self.helper
+                .extract_col(ctx, schema, names, remained, "tidb_database", true);
+        let (remained, table_skip, tidb_tables) =
+            self.helper
+                .extract_col(ctx, schema, names, remained, "tidb_table", true);
+        self.skip_request = instance_skip || database_skip || table_skip;
+        if self.skip_request {
+            return Ok(Vec::new());
+        }
+        self.tiflash_instances = tiflash_instances
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        self.tidb_databases = format_quoted_string_set(&tidb_databases);
+        self.tidb_tables = format_quoted_string_set(&tidb_tables);
+        Ok(remained)
+    }
+
+    /// ExplainInfo implements base.MemTablePredicateExtractor interface.
+    // go: TiFlashSystemTableExtractor.ExplainInfo L1
+    fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
+        if self.skip_request {
+            return "skip_request:true".to_owned();
+        }
+        let mut out = String::new();
+        if !self.tiflash_instances.is_empty() {
+            let mut quoted: Vec<String> = self
+                .tiflash_instances
+                .iter()
+                .map(|s| format!("\"{s}\""))
+                .collect();
+            quoted.sort();
+            out.push_str("tiflash_instances:[");
+            out.push_str(&quoted.join(","));
+            out.push_str("], ");
+        }
+        if !self.tidb_databases.is_empty() {
+            out.push_str("tidb_databases:[");
+            out.push_str(&self.tidb_databases);
+            out.push_str("], ");
+        }
+        if !self.tidb_tables.is_empty() {
+            out.push_str("tidb_tables:[");
+            out.push_str(&self.tidb_tables);
+            out.push_str("], ");
+        }
+        if out.len() > 2 {
+            out.truncate(out.len() - 2);
+        }
+        out
+    }
+
+    // glue: M-IFACE
+    fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor> {
+        Box::new(self.clone())
+    }
+
+    // glue: M-IFACE
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// `TiKVRegionStatusExtractor` is used to extract `table_id` predicates from `WHERE` clauses on
 /// `INFORMATION_SCHEMA.TIKV_REGION_STATUS` (`pkg/planner/core/memtable_predicate_extractor.go:1679-1727`).
 #[derive(Clone, Debug, Default)]
@@ -1802,6 +1910,120 @@ mod tests {
             ex.explain_info(&dummy_plan),
             "digests: [\"\u{fffd}\",\"\u{fffd}\"]"
         );
+    }
+
+    #[test]
+    fn tiflash_system_table_extractor_extracts_and_explains() {
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        let ctx = PlanCtx::new(
+            &mut vars,
+            tidb_sessionctx::exprstatic::new_expr_context(vec![]),
+        );
+        let bctx = tidb_sessionctx::exprstatic::new_expr_context(vec![]);
+        let ft = new_field_type(mysql::TypeVarchar);
+        let mk_col = |id: i64| -> ExprRef {
+            Arc::new(Expr::Column(Column {
+                unique_id: id,
+                ret_type: Arc::new(ft.clone()),
+                ..Column::default()
+            }))
+        };
+        let schema = new_schema(vec![
+            Arc::new(Column {
+                unique_id: 1,
+                ret_type: Arc::new(ft.clone()),
+                ..Column::default()
+            }),
+            Arc::new(Column {
+                unique_id: 2,
+                ret_type: Arc::new(ft.clone()),
+                ..Column::default()
+            }),
+            Arc::new(Column {
+                unique_id: 3,
+                ret_type: Arc::new(ft.clone()),
+                ..Column::default()
+            }),
+        ]);
+        let names = vec![
+            Arc::new(FieldName {
+                col_name: tidb_parser::model::CIStr::new("TIFLASH_INSTANCE"),
+                ..FieldName::default()
+            }),
+            Arc::new(FieldName {
+                col_name: tidb_parser::model::CIStr::new("TIDB_DATABASE"),
+                ..FieldName::default()
+            }),
+            Arc::new(FieldName {
+                col_name: tidb_parser::model::CIStr::new("TIDB_TABLE"),
+                ..FieldName::default()
+            }),
+        ];
+        let str_c = |s: &str| -> ExprRef {
+            Arc::new(Expr::Constant(Constant::new(
+                new_string_datum(s),
+                ft.clone(),
+            )))
+        };
+        let p_inst = new_function(
+            &*bctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![mk_col(1), str_c("127.0.0.1:3930")],
+        )
+        .unwrap();
+        let p_db = new_function(
+            &*bctx,
+            ast::In,
+            new_field_type(mysql::TypeTiny),
+            vec![mk_col(2), str_c("DB2"), str_c("Test")],
+        )
+        .unwrap();
+        let p_tbl = new_function(
+            &*bctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![mk_col(3), str_c("Orders")],
+        )
+        .unwrap();
+
+        let mut ex = TiFlashSystemTableExtractor::default();
+        let rem = ex
+            .extract(&ctx, &schema, &names, vec![p_inst, p_db, p_tbl])
+            .unwrap();
+        assert!(rem.is_empty());
+        assert!(!ex.skip_request);
+        assert!(ex.tiflash_instances.contains("127.0.0.1:3930"));
+        assert_eq!(ex.tidb_databases, "\"db2\",\"test\"");
+        assert_eq!(ex.tidb_tables, "\"orders\"");
+        let dummy_plan = crate::core::physical_plans::PhysicalMemTable::default();
+        assert_eq!(
+            ex.explain_info(&dummy_plan),
+            "tiflash_instances:[\"127.0.0.1:3930\"], tidb_databases:[\"db2\",\"test\"], tidb_tables:[\"orders\"]"
+        );
+
+        // Contradiction -> skip_request:true
+        let p_a = new_function(
+            &*bctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![mk_col(2), str_c("db1")],
+        )
+        .unwrap();
+        let p_b = new_function(
+            &*bctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![mk_col(2), str_c("db2")],
+        )
+        .unwrap();
+        let mut ex_skip = TiFlashSystemTableExtractor::default();
+        let rem_skip = ex_skip
+            .extract(&ctx, &schema, &names, vec![p_a, p_b])
+            .unwrap();
+        assert!(rem_skip.is_empty());
+        assert!(ex_skip.skip_request);
+        assert_eq!(ex_skip.explain_info(&dummy_plan), "skip_request:true");
     }
 
     #[test]
