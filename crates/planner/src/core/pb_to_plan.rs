@@ -43,7 +43,7 @@ use crate::core::physical_plans::{
 };
 use crate::physicalop::{PhysicalPlanRef, map_children};
 use crate::planctx::PlanCtx;
-use crate::property::PhysicalProperty;
+use crate::property::{PhysicalProperty, StatsInfo};
 
 /// PBPlanBuilder uses to build physical plan from dag protocol buffers.
 pub struct PBPlanBuilder<'a> {
@@ -174,7 +174,7 @@ impl<'a> PBPlanBuilder<'a> {
             extractor,
             ..PhysicalMemTable::default()
         }
-        .init(self.sctx, None, 0);
+        .init(self.sctx, Some(Arc::new(StatsInfo::default())), 0);
         p.set_schema(schema);
         Ok(Arc::new(p))
     }
@@ -212,7 +212,7 @@ impl<'a> PBPlanBuilder<'a> {
         }
         .init(
             self.sctx,
-            None,
+            Some(Arc::new(StatsInfo::default())),
             0,
             vec![Some(Arc::new(PhysicalProperty::default()))],
         );
@@ -237,7 +237,7 @@ impl<'a> PBPlanBuilder<'a> {
         }
         .init(
             self.sctx,
-            None,
+            Some(Arc::new(StatsInfo::default())),
             0,
             vec![Some(Arc::new(PhysicalProperty::default()))],
         );
@@ -252,7 +252,7 @@ impl<'a> PBPlanBuilder<'a> {
         }
         .init(
             self.sctx,
-            None,
+            Some(Arc::new(StatsInfo::default())),
             0,
             vec![Some(Arc::new(PhysicalProperty::default()))],
         );
@@ -269,11 +269,12 @@ impl<'a> PBPlanBuilder<'a> {
             ..BasePhysicalAgg::default()
         };
         base_agg.sp.set_schema(Some(schema));
+        let stats = Some(Arc::new(StatsInfo::default()));
         let props = vec![Some(Arc::new(PhysicalProperty::default()))];
         let partial_agg: PhysicalPlanRef = if is_stream_agg {
-            Arc::new(base_agg.init_for_stream(self.sctx, None, 0, props))
+            Arc::new(base_agg.init_for_stream(self.sctx, stats, 0, props))
         } else {
-            Arc::new(base_agg.init_for_hash(self.sctx, None, 0, props))
+            Arc::new(base_agg.init_for_hash(self.sctx, stats, 0, props))
         };
         Ok(partial_agg)
     }
@@ -639,5 +640,127 @@ mod tests {
         let agg_plan = bp6.build(&[e_scan, e_agg]).unwrap();
         assert_eq!(agg_plan.kind(), PhysicalKind::StreamAgg);
         assert_eq!(agg_plan.schema().columns.len(), 1);
+    }
+
+    fn assert_tree_has_stats(plan: &PhysicalPlanRef) -> bool {
+        assert!(
+            plan.stats_info().is_some(),
+            "plan node {:?} missing stats_info",
+            plan.kind()
+        );
+        let _ = plan.stats_count();
+        let mut saw_projection = plan.kind() == PhysicalKind::Projection;
+        for child in plan.children() {
+            saw_projection |= assert_tree_has_stats(child);
+        }
+        saw_projection
+    }
+
+    #[tokio::test]
+    async fn csd8b_pb_plan_builder_stats_populated_after_inject_extra_projection() {
+        use crate::core::rule_inject_extra_projection::inject_extra_projection;
+
+        let is = test_infoschema().await;
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        let ctx = PlanCtx::new(
+            &mut vars,
+            tidb_sessionctx::exprstatic::new_expr_context(vec![]),
+        );
+
+        let mut ts_pb = TableScan::default();
+        ts_pb.set_table_id(InformationSchemaDBID + 47); // CLUSTER_PROCESSLIST
+        let mut c0 = PbColInfo::default();
+        c0.set_column_id(1); // INSTANCE
+        let mut c1 = PbColInfo::default();
+        c1.set_column_id(2); // ID (bigint unsigned)
+        ts_pb.set_columns(vec![c0, c1].into());
+        let mut e_scan = tipb::Executor::default();
+        e_scan.set_tp(ExecType::TypeTableScan);
+        e_scan.set_tbl_scan(ts_pb);
+
+        // Non-column expression `ID + 1` (col_1 + 1) triggers inject_extra_projection for TopN and Agg.
+        let mut col1_ref = tipb::Expr::default();
+        col1_ref.set_tp(tipb::ExprType::ColumnRef);
+        let mut col1_val = Vec::new();
+        tidb_codec::encode_int(&mut col1_val, 1);
+        col1_ref.set_val(col1_val);
+
+        let mut int_lit = tipb::Expr::default();
+        int_lit.set_tp(tipb::ExprType::Int64);
+        let mut one_val = Vec::new();
+        tidb_codec::encode_int(&mut one_val, 1);
+        int_lit.set_val(one_val);
+        let mut int_ft = tipb::FieldType::default();
+        int_ft.set_tp(i32::from(mysql::TypeLonglong));
+        int_lit.set_field_type(int_ft.clone());
+
+        let mut plus_expr = tipb::Expr::default();
+        plus_expr.set_tp(tipb::ExprType::ScalarFunc);
+        plus_expr.set_sig(tipb::ScalarFuncSig::PlusInt);
+        plus_expr.set_field_type(int_ft.clone());
+        plus_expr.set_children(vec![col1_ref.clone(), int_lit].into());
+
+        // 1. TableScan -> Selection -> TopN(ID + 1) -> Limit
+        let mut sel_pb = Selection::default();
+        sel_pb.set_conditions(vec![plus_expr.clone()].into());
+        let mut e_sel = tipb::Executor::default();
+        e_sel.set_tp(ExecType::TypeSelection);
+        e_sel.set_selection(sel_pb);
+
+        let mut by_item = tipb::ByItem::default();
+        by_item.set_expr(plus_expr.clone());
+        by_item.set_desc(true);
+        let mut topn_pb = TopN::default();
+        topn_pb.set_order_by(vec![by_item].into());
+        topn_pb.set_limit(3);
+        let mut e_topn = tipb::Executor::default();
+        e_topn.set_tp(ExecType::TypeTopN);
+        e_topn.set_top_n(topn_pb);
+
+        let mut lim_pb = Limit::default();
+        lim_pb.set_limit(2);
+        let mut e_lim = tipb::Executor::default();
+        e_lim.set_tp(ExecType::TypeLimit);
+        e_lim.set_limit(lim_pb);
+
+        let mut bp1 = new_pb_plan_builder(&ctx, &is, Vec::new());
+        let topn_plan = bp1.build(&[e_scan.clone(), e_sel, e_topn, e_lim]).unwrap();
+        let topn_plan = inject_extra_projection(&ctx, topn_plan).unwrap();
+        assert!(
+            assert_tree_has_stats(&topn_plan),
+            "expected inject_extra_projection to insert a PhysicalProjection for TopN(ID + 1)"
+        );
+
+        // 2. TableScan -> HashAgg(COUNT(ID + 1)) and StreamAgg(COUNT(ID + 1))
+        let mut cnt_expr = tipb::Expr::default();
+        cnt_expr.set_tp(tipb::ExprType::Count);
+        cnt_expr.set_field_type(int_ft);
+        cnt_expr.set_children(vec![plus_expr].into());
+
+        let mut agg_pb = Aggregation::default();
+        agg_pb.set_agg_func(vec![cnt_expr].into());
+        let mut e_hash_agg = tipb::Executor::default();
+        e_hash_agg.set_tp(ExecType::TypeAggregation);
+        e_hash_agg.set_aggregation(agg_pb.clone());
+
+        let mut bp2 = new_pb_plan_builder(&ctx, &is, Vec::new());
+        let hash_agg = bp2.build(&[e_scan.clone(), e_hash_agg]).unwrap();
+        let hash_agg = inject_extra_projection(&ctx, hash_agg).unwrap();
+        assert!(
+            assert_tree_has_stats(&hash_agg),
+            "expected inject_extra_projection to insert a PhysicalProjection for HashAgg(COUNT(ID + 1))"
+        );
+
+        let mut e_stream_agg = tipb::Executor::default();
+        e_stream_agg.set_tp(ExecType::TypeStreamAgg);
+        e_stream_agg.set_aggregation(agg_pb);
+
+        let mut bp3 = new_pb_plan_builder(&ctx, &is, Vec::new());
+        let stream_agg = bp3.build(&[e_scan, e_stream_agg]).unwrap();
+        let stream_agg = inject_extra_projection(&ctx, stream_agg).unwrap();
+        assert!(
+            assert_tree_has_stats(&stream_agg),
+            "expected inject_extra_projection to insert a PhysicalProjection for StreamAgg(COUNT(ID + 1))"
+        );
     }
 }
