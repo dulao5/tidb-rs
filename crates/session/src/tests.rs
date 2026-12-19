@@ -10145,6 +10145,73 @@ fn session_system_variable_set() {
     }
 }
 
+/// `SET SESSION_STATES` changes the session's resource group only when the user holds
+/// `RESOURCE_GROUP_ADMIN` or `RESOURCE_GROUP_USER` while `tidb_resource_control_strict_mode` is
+/// on (its default); otherwise the resource group is kept and the rest of the states are still
+/// restored. Go v8.5.8 applies the resource group unconditionally; the check is the later
+/// upstream fix `59601`.
+#[test]
+fn set_session_states_resource_group_needs_privilege_in_strict_mode() {
+    use tidb_base::mysql::PrivilegeType;
+    use tidb_parser::auth::UserIdentity;
+    use tidb_privilege::{DynamicPrivRecord, Handle, MySQLPrivilege, UserPrivileges, UserRecord};
+    use tidb_sessionctx::sessionstates::SessionStates;
+    use tidb_sessionctx::variable::tidb_vars::EnableResourceControlStrictMode;
+
+    assert!(
+        EnableResourceControlStrictMode.load(SeqCst),
+        "tidb_resource_control_strict_mode defaults to ON"
+    );
+    let mut p = MySQLPrivilege::new();
+    for u in ["u_plain", "u_rg_user", "u_rg_admin"] {
+        p.add_user(UserRecord::new("%", u, PrivilegeType(0)));
+    }
+    p.add_dynamic_priv(DynamicPrivRecord::new(
+        "u_rg_user",
+        "%",
+        "RESOURCE_GROUP_USER",
+        false,
+    ));
+    p.add_dynamic_priv(DynamicPrivRecord::new(
+        "u_rg_admin",
+        "%",
+        "RESOURCE_GROUP_ADMIN",
+        false,
+    ));
+    let handle = Arc::new(Handle::new(p));
+
+    for (user, want_rg) in [
+        ("u_plain", "default"),
+        ("u_rg_user", "rg_high"),
+        ("u_rg_admin", "rg_high"),
+    ] {
+        let store = MockStore::new(10);
+        let mut s = session(&store);
+        s.core.sctx.vars.user = Some(UserIdentity {
+            username: user.to_owned(),
+            hostname: "%".to_owned(),
+            auth_username: user.to_owned(),
+            auth_hostname: "%".to_owned(),
+            ..Default::default()
+        });
+        s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+            user,
+            "%",
+            Arc::clone(&handle),
+        ))));
+        s.vars_mut().set_resource_group_name("default");
+        let states = SessionStates {
+            resource_group_name: "rg_high".to_owned(),
+            current_db: "restored_db".to_owned(),
+            ..Default::default()
+        };
+        s.decode_session_states(&states).unwrap();
+        assert_eq!(s.vars().resource_group_name, want_rg, "{user}");
+        // The rest of the states is restored either way.
+        assert_eq!(s.vars().current_db, "restored_db", "{user}");
+    }
+}
+
 // ---------------------------------------------------------------- stale reads (D05.4 SR3a)
 
 /// Go `TestValidateReadOnlyInStalenessTransaction` (`validateStatementReadOnlyInStaleness`):

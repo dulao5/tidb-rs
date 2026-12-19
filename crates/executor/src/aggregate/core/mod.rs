@@ -217,6 +217,12 @@ pub(crate) trait GroupTable: Send + Sized + 'static {
     where
         F: FnMut(&mut [PartialResult]) -> Result<bool, Error>;
 
+    /// Visits every `(key, partial_results)` group in the table without removing it
+    /// (used by parallel HashAgg spill serialization, `D01.10` SP7).
+    fn for_each_group<F>(&self, f: F) -> Result<(), Error>
+    where
+        F: FnMut(&[u8], &[PartialResult]) -> Result<(), Error>;
+
     /// Drops every group and frees the table.
     fn clear_and_shrink(&mut self);
 }

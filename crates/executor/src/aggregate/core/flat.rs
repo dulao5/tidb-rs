@@ -104,6 +104,15 @@ impl<T> Segs<T> {
     }
 
     /// The values of group `g`.
+    // glue: D01.10 SP7 immutable group slice for parallel HashAgg spill
+    #[inline(always)]
+    fn group(&self, g: usize) -> &[T] {
+        let w = self.width;
+        let o = (g & BLOCK_MASK) * w;
+        &self.blocks[g >> BLOCK_SHIFT][o..o + w]
+    }
+
+    /// The values of group `g`.
     // glue: N6 step 2 (blocked per-group column)
     #[inline(always)]
     fn group_mut(&mut self, g: usize) -> &mut [T] {
@@ -597,6 +606,18 @@ impl GroupTable for FlatGroupTable {
         }
         src.table.results.release_before(src.next);
         Ok((n, full))
+    }
+
+    // glue: D01.10 SP7 iterate flat-table groups for parallel HashAgg spill
+    fn for_each_group<F>(&self, mut f: F) -> Result<(), Error>
+    where
+        F: FnMut(&[u8], &[PartialResult]) -> Result<(), Error>,
+    {
+        for g in 0..self.hashes.groups {
+            let key = key_of(&self.pages, &self.locs, g as u32);
+            f(key, self.results.group(g))?;
+        }
+        Ok(())
     }
 
     // glue: N6 step 2 (flat table)

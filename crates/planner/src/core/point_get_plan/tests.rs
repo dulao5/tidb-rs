@@ -488,26 +488,64 @@ fn batch_operator_info() {
         .map(|h| Handle::Int(IntHandle(h)))
         .collect();
     assert_eq!(
-        p.operator_info(false),
+        p.operator_info(false, "OFF"),
         "handle:[3 1 9], keep order:false, desc:false"
     );
     assert_eq!(
-        p.operator_info(true),
+        p.operator_info(true, "OFF"),
         "handle:?, keep order:false, desc:false"
     );
     p.lock = true;
     assert_eq!(
-        p.operator_info(false),
+        p.operator_info(false, "OFF"),
         "handle:[3 1 9], keep order:false, desc:false, lock"
     );
     assert_eq!(
-        p.operator_info(true),
+        p.operator_info(true, "OFF"),
         "handle:?, keep order:false, desc:false, lock"
     );
     p.keep_order = true;
     p.desc = true;
     p.index_info = Some(Arc::clone(&t.indices.as_ref().unwrap()[0]));
-    assert_eq!(p.operator_info(false), "keep order:true, desc:true, lock");
+    assert_eq!(
+        p.operator_info(false, "OFF"),
+        "keep order:true, desc:true, lock"
+    );
+}
+
+/// `tidb_redact_log` redacts the handles of a batch point get in its explain text (the plan
+/// EXPLAIN, the slow log and the statement summary show), as it already does for a point get:
+/// `ON` writes `?` per handle, `MARKER` wraps each handle in `‹›`, `OFF` keeps them. The
+/// normalized text never shows handles. Go v8.5.8 writes the raw handles in every mode; the
+/// redaction is the later upstream fix `61069`.
+#[test]
+fn batch_explain_info_redacts_handles() {
+    let mut p = batch_of(table());
+    p.handles = [1001, 1002]
+        .into_iter()
+        .map(|h| Handle::Int(IntHandle(h)))
+        .collect();
+    let mut vars = SessionVars::new(Box::new(Acc));
+    for (mode, want) in [
+        ("ON", "table:t, handle:[? ?], keep order:false, desc:false"),
+        (
+            "MARKER",
+            "table:t, handle:[‹1001› ‹1002›], keep order:false, desc:false",
+        ),
+        (
+            "OFF",
+            "table:t, handle:[1001 1002], keep order:false, desc:false",
+        ),
+    ] {
+        vars.enable_redact_log = mode.to_owned();
+        let ctx = crate::PlanCtx::new(&mut vars, es::new_expr_context(Vec::new()));
+        assert_eq!(p.explain_info(&ctx), want, "tidb_redact_log={mode}");
+        assert_eq!(
+            p.explain_normalized_info(&ctx),
+            "table:t, handle:?, keep order:false, desc:false",
+            "tidb_redact_log={mode}"
+        );
+    }
 }
 
 /// EXPLAIN shows the handles the executor build leaves in the plan: Go v8.5.8 explains
@@ -535,13 +573,13 @@ fn explain_shows_the_deduplicated_handles_of_the_build() {
         .downcast_ref::<BatchPointGetPlan>()
         .unwrap();
     assert_eq!(
-        bpg.operator_info(false),
+        bpg.operator_info(false, "OFF"),
         "handle:[3 1 9], keep order:false, desc:false"
     );
     assert!(!Arc::ptr_eq(written, &shared));
     let orig = shared.as_any().downcast_ref::<BatchPointGetPlan>().unwrap();
     assert_eq!(
-        orig.operator_info(false),
+        orig.operator_info(false, "OFF"),
         "handle:[3 1 9 3], keep order:false, desc:false"
     );
 }

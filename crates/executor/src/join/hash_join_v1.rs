@@ -26,7 +26,9 @@ use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::bitmap::ConcurrentBitmap;
 use tidb_chunk::chunk::Chunk;
+use tidb_chunk::row_container::SpillDiskAction;
 use tidb_execdetails::execdetails::RuntimeStatsColl;
+use tidb_memory::action::{ActionOnExceed, ActionRef};
 use tidb_memory::tracker::{Tracker, new_tracker};
 use tidb_planner::logicalop::logical_join::JoinType;
 use tidb_runtime::{DoneGuard, WaitGroup};
@@ -105,6 +107,30 @@ struct RunState {
     build_side: BuildSideSlot,
     required_rows: Arc<std::sync::atomic::AtomicI64>,
     tasks: HashJoinTasks,
+    /// Registered build-side `SpillDiskAction` and the session tracker it was bound to (`D01.10` SP8).
+    spill_action: Arc<parking_lot::Mutex<Option<Arc<SpillDiskAction>>>>,
+    session_mem_tracker: Option<Arc<Tracker>>,
+}
+
+impl RunState {
+    // glue: D01.10 SP8 retire registered SpillDiskAction on Close and Drop
+    fn retire_spill_action(&self) {
+        if let Some(action) = self.spill_action.lock().take() {
+            action.set_finished();
+            if let Some(sess) = &self.session_mem_tracker {
+                let action_ref: ActionRef = action;
+                sess.unbind_action_from_hard_limit(&action_ref);
+            }
+        }
+    }
+}
+
+impl Drop for RunState {
+    // glue: N3 §3.5 abort live tasks and retire SpillDiskAction when dropped without Close
+    fn drop(&mut self) {
+        self.tasks = HashJoinTasks::default();
+        self.retire_spill_action();
+    }
 }
 
 /// HashJoinV1Exec implements the hash join algorithm.
@@ -257,6 +283,8 @@ impl HashJoinV1Exec {
         let mut tasks = HashJoinTasks::default();
         let share = self.final_detach.clone();
 
+        let spill_action: Arc<parking_lot::Mutex<Option<Arc<SpillDiskAction>>>> =
+            Arc::new(parking_lot::Mutex::new(None));
         // The build.
         let build = run_in(
             ctx,
@@ -276,6 +304,7 @@ impl HashJoinV1Exec {
                     Arc::clone(&self.worker_wg),
                     Arc::clone(&tasks.aborts),
                     share.clone(),
+                    Arc::clone(&spill_action),
                 ),
                 share.clone(),
             ),
@@ -300,6 +329,8 @@ impl HashJoinV1Exec {
             build_side,
             required_rows,
             tasks,
+            spill_action,
+            session_mem_tracker: ctx.session_mem_tracker(),
         });
         Ok(())
     }
@@ -412,8 +443,9 @@ impl HashJoinV1Exec {
             let stats = self.stats.clone();
             let worker = async move {
                 let mut wb = wb;
+                let mut w_slot = Some(w);
                 let ret = tidb_base::panic_guard::catch_unwind_future(run_join_worker(
-                    &mut w,
+                    &mut w_slot,
                     &mut wb,
                     &ctx2,
                     &ctx_v1,
@@ -423,7 +455,7 @@ impl HashJoinV1Exec {
                 .await;
                 handle_probe_worker_panic(&base2, ret.err().map(|(r, _)| r)).await;
                 drop(base2);
-                (w, wb)
+                (w_slot, wb)
             };
             let h = run_in(
                 ctx,
@@ -540,6 +572,7 @@ async fn fetch_and_build_hash_table(
     worker_wg: Arc<WaitGroup>,
     aborts: TaskAborts,
     share: Option<Arc<FinalDetach>>,
+    spill_action: Arc<parking_lot::Mutex<Option<Arc<SpillDiskAction>>>>,
 ) -> (Option<Box<dyn Executor>>, BuildWorkerV1) {
     let start = Instant::now();
     let mut outer_matched_status: Vec<ConcurrentBitmap> = Vec::new();
@@ -556,6 +589,7 @@ async fn fetch_and_build_hash_table(
         &worker_wg,
         &aborts,
         &share,
+        &spill_action,
         &mut fetcher,
     ))
     .await;
@@ -564,6 +598,10 @@ async fn fetch_and_build_hash_table(
             .fetch_and_build_hash_table
             .store(start.elapsed().as_nanos() as i64, Ordering::SeqCst);
     }
+    // Transition build-side RowContainer to ReadOnly before publishing to probe workers
+    // (without calling set_finished, so probe-phase / parent-operator memory pressure can
+    // spill it in the background via BlockingPool::try_spawn_blocking, spec §3.4(2)).
+    row_container.mark_read_only(ctx.blocking_handle());
     let _ = build_side.set(BuildSide {
         row_container,
         outer_matched_status,
@@ -641,6 +679,7 @@ async fn fetch_and_build_hash_table_body(
     worker_wg: &Arc<WaitGroup>,
     aborts: &TaskAborts,
     share: &Option<Arc<FinalDetach>>,
+    spill_action: &Arc<parking_lot::Mutex<Option<Arc<SpillDiskAction>>>>,
     fetcher_handle: &mut Option<JoinHandle<Owned<Box<dyn Executor>>>>,
 ) {
     // buildSideResultCh transfers build side chunk from build side fetch to build hash table.
@@ -683,12 +722,14 @@ async fn fetch_and_build_hash_table_body(
 
     // TODO: Parallel build hash table. Currently not support because `unsafeHashTable` is not thread-safe.
     let mut err = build_hash_table_for_list(
+        ctx,
         build_worker,
         ctx_v1,
         base,
         row_container,
         outer_matched_status,
         &mut build_side_result_ch,
+        spill_action,
     )
     .await
     .err();
@@ -713,30 +754,47 @@ async fn fetch_and_build_hash_table_body(
 }
 
 /// BuildHashTableForList builds hash table from `list`.
-// go: BuildWorkerV1.BuildHashTableForList L2 (the loop over buildSideResultCh; the tracker setup and the loop body are go-parts in the core, hash_join_v1_core.rs)
+#[allow(clippy::too_many_arguments)]
+// go: BuildWorkerV1.BuildHashTableForList L2 (the loop over buildSideResultCh with async BlockingPool spill; tracker setup and loop body are go-parts in hash_join_v1_core.rs)
 async fn build_hash_table_for_list(
+    ctx: &ExecCtx,
     w: &mut BuildWorkerV1,
     ctx_v1: &HashJoinCtxV1,
     base: &HashJoinCtxBase,
     row_container: &mut HashRowContainer,
     outer_matched_status: &mut Vec<ConcurrentBitmap>,
     build_side_result_ch: &mut mpsc::Receiver<Chunk>,
+    spill_action: &Arc<parking_lot::Mutex<Option<Arc<SpillDiskAction>>>>,
 ) -> Result<(), Error> {
-    w.prepare_row_container(row_container, &base.mem_tracker, &base.disk_tracker)?;
+    let sess_tracker = ctx.session_mem_tracker();
+    if let Some(action) = w.prepare_row_container(
+        row_container,
+        &base.mem_tracker,
+        &base.disk_tracker,
+        sess_tracker.as_ref(),
+    )? {
+        *spill_action.lock() = Some(action);
+    }
+    let pool = ctx.blocking_pool();
     while let Some(chk) = build_side_result_ch.recv().await {
         if base.finished.load(Ordering::SeqCst) {
             return Ok(());
         }
-        w.build_hash_table_for_chunk(
+        w.build_hash_table_for_chunk_async(
             ctx_v1,
             row_container,
             outer_matched_status,
             &base.mem_tracker,
             chk,
-        )?;
+            pool,
+        )
+        .await?;
     }
-    Ok(())
+    // Drain any pending write-phase spill before transitioning to ReadOnly.
+    row_container.spill_if_needed(pool).await
 }
+
+type ProbeWorkerHandle = JoinHandle<Owned<(Option<ProbeWorkerV1>, ProbeWorkerBase)>>;
 
 /// The waiter: waits for the build, the fetchers and the probe workers, runs the scan of
 /// the unmatched build rows with `UseOuterToBuild`, then closes the result channel (drops
@@ -746,7 +804,7 @@ async fn build_hash_table_for_list(
 async fn wait_join_workers_and_close_result_chan(
     ctx: ExecCtx,
     worker_wg: Arc<WaitGroup>,
-    worker_handles: Vec<JoinHandle<Owned<(ProbeWorkerV1, ProbeWorkerBase)>>>,
+    worker_handles: Vec<ProbeWorkerHandle>,
     ctx_v1: Arc<HashJoinCtxV1>,
     base: HashJoinCtxBase,
     join_result_ch: mpsc::Sender<HashjoinWorkerResult>,
@@ -759,25 +817,38 @@ async fn wait_join_workers_and_close_result_chan(
     // This task keeps its own share while it holds the workers.
     let mut workers: Vec<Option<(ProbeWorkerV1, ProbeWorkerBase)>> = Vec::with_capacity(n);
     for h in worker_handles {
-        workers.push(h.await.ok().map(Owned::into_value));
+        workers.push(
+            h.await
+                .ok()
+                .map(Owned::into_value)
+                .and_then(|(w, wb)| w.map(|w| (w, wb))),
+        );
     }
     if ctx_v1.use_outer_to_build {
         // Concurrently handling unmatched rows from the hash table at the tail
         let mut handles = Vec::with_capacity(n);
         for w in workers.drain(..) {
-            let Some((mut w, mut wb)) = w else {
+            let Some((w, mut wb)) = w else {
                 handles.push(None);
                 continue;
             };
             let base2 = base.clone();
+            let ctx2 = ctx.clone();
             let scan = async move {
+                let mut w_slot = Some(w);
                 let ret = tidb_base::panic_guard::catch_unwind_future(
-                    handle_unmatched_rows_from_hash_table(&mut w, &mut wb, &base2, concurrency),
+                    handle_unmatched_rows_from_hash_table(
+                        &mut w_slot,
+                        &mut wb,
+                        &ctx2,
+                        &base2,
+                        concurrency,
+                    ),
                 )
                 .await;
                 handle_join_worker_panic(&base2, ret.err().map(|(r, _)| r)).await;
                 drop(base2);
-                (w, wb)
+                (w_slot, wb)
             };
             let h = run_in(
                 &ctx,
@@ -791,7 +862,11 @@ async fn wait_join_workers_and_close_result_chan(
         worker_wg.wait().await;
         for h in handles {
             workers.push(match h {
-                Some(h) => h.await.ok().map(Owned::into_value),
+                Some(h) => h
+                    .await
+                    .ok()
+                    .map(Owned::into_value)
+                    .and_then(|(w, wb)| w.map(|w| (w, wb))),
                 None => None,
             });
         }
@@ -807,10 +882,10 @@ async fn wait_join_workers_and_close_result_chan(
 /// The worker's statistics are added when it returns (Go's deferred function).
 // go: ProbeWorkerV1.runJoinWorker L2 (the join of a chunk is driven over the resumable core; failpoint ConsumeRandomPanic not ported [M-CH, M-DEFER])
 async fn run_join_worker(
-    w: &mut ProbeWorkerV1,
+    w: &mut Option<ProbeWorkerV1>,
     wb: &mut ProbeWorkerBase,
     ctx: &ExecCtx,
-    ctx_v1: &HashJoinCtxV1,
+    ctx_v1: &Arc<HashJoinCtxV1>,
     base: &HashJoinCtxBase,
     stats: Option<&HashJoinRuntimeStats>,
 ) {
@@ -828,10 +903,10 @@ async fn run_join_worker(
 /// The body of `runJoinWorker` under its deferred statistics.
 // glue: the body of runJoinWorker under its deferred function (M-DEFER)
 async fn run_join_worker_body(
-    w: &mut ProbeWorkerV1,
+    w: &mut Option<ProbeWorkerV1>,
     wb: &mut ProbeWorkerBase,
     ctx: &ExecCtx,
-    ctx_v1: &HashJoinCtxV1,
+    ctx_v1: &Arc<HashJoinCtxV1>,
     base: &HashJoinCtxBase,
     probe_time: &mut i64,
 ) {
@@ -899,10 +974,10 @@ async fn run_join_worker_body(
 /// `(ok, waitTime, joinResult)`.
 // glue: the shell side of join2Chunk / join2ChunkForOuterHashJoin (rule 14: the core returns Full where Go sends)
 async fn join2_chunk_shell(
-    w: &mut ProbeWorkerV1,
+    w: &mut Option<ProbeWorkerV1>,
     wb: &mut ProbeWorkerBase,
     ctx: &ExecCtx,
-    ctx_v1: &HashJoinCtxV1,
+    ctx_v1: &Arc<HashJoinCtxV1>,
     base: &HashJoinCtxBase,
     probe_side_chk: &mut Chunk,
     mut join_result: HashjoinWorkerResult,
@@ -910,18 +985,69 @@ async fn join2_chunk_shell(
     let type_ctx = ctx.stmt.type_ctx();
     let mut wait_time = 0i64;
     loop {
-        let chk = join_result
-            .chk
-            .as_mut()
-            .expect("getNewJoinResult gave a chunk");
-        let step = if ctx_v1.use_outer_to_build {
-            w.join2_chunk_for_outer_hash_join(&type_ctx, &ctx.killer, probe_side_chk, chk)
+        let step = if w.as_ref().is_some_and(ProbeWorkerV1::is_build_spilled)
+            && let Some(pool) = ctx.blocking_pool()
+        {
+            // Build side is spilled: offload disk-backed probe lookups onto `BlockingPool` so
+            // `Topology::NoSteal` Tokio workers never stall on file I/O (D01.10 SP8).
+            let mut w_owned = w.take().expect("probe worker present");
+            let mut chk_owned = join_result
+                .chk
+                .take()
+                .expect("getNewJoinResult gave a chunk");
+            let mut probe_owned = std::mem::take(probe_side_chk);
+            let ctx_v1_bg = Arc::clone(ctx_v1);
+            let type_ctx_bg = type_ctx.clone();
+            let killer_bg = Arc::clone(&ctx.killer);
+            let joined = pool
+                .spawn_blocking(tidb_runtime::BlockingKind::Spill, move || {
+                    let s = if ctx_v1_bg.use_outer_to_build {
+                        w_owned.join2_chunk_for_outer_hash_join(
+                            &type_ctx_bg,
+                            &killer_bg,
+                            &probe_owned,
+                            &mut chk_owned,
+                        )
+                    } else {
+                        w_owned.join2_chunk(
+                            &ctx_v1_bg,
+                            &type_ctx_bg,
+                            &killer_bg,
+                            &mut probe_owned,
+                            &mut chk_owned,
+                        )
+                    };
+                    (w_owned, probe_owned, chk_owned, s)
+                })
+                .await;
+            match joined {
+                Ok((w_back, probe_back, chk_back, s)) => {
+                    *w = Some(w_back);
+                    *probe_side_chk = probe_back;
+                    join_result.chk = Some(chk_back);
+                    s
+                }
+                Err(e) => Err(Error::plain(format!(
+                    "hash join spilled probe blocking task failed: {e}"
+                ))),
+            }
         } else {
-            w.join2_chunk(ctx_v1, &type_ctx, &ctx.killer, probe_side_chk, chk)
+            let chk = join_result
+                .chk
+                .as_mut()
+                .expect("getNewJoinResult gave a chunk");
+            let w_ref = w.as_mut().expect("probe worker present");
+            if ctx_v1.use_outer_to_build {
+                w_ref.join2_chunk_for_outer_hash_join(&type_ctx, &ctx.killer, probe_side_chk, chk)
+            } else {
+                w_ref.join2_chunk(ctx_v1, &type_ctx, &ctx.killer, probe_side_chk, chk)
+            }
         };
         match step {
             Err(err) => {
-                w.abandon_probe();
+                if let Some(w_ref) = w.as_mut() {
+                    w_ref.abandon_probe();
+                }
                 join_result.err = Some(err);
                 return (false, wait_time, join_result);
             }
@@ -932,7 +1058,9 @@ async fn join2_chunk_shell(
                 wait_time += one_wait_time;
                 join_result = new_join_result;
                 if !ok {
-                    w.abandon_probe();
+                    if let Some(w_ref) = w.as_mut() {
+                        w_ref.abandon_probe();
+                    }
                     return (false, wait_time, join_result);
                 }
             }
@@ -995,10 +1123,11 @@ async fn sending_result_and_check_signal(
 }
 
 /// Concurrently handling unmatched rows from the hash table
-// go: ProbeWorkerV1.handleUnmatchedRowsFromHashTable L2 (the sends; the scan is a go-part in the core, hash_join_v1_core.rs [M-CH])
+// go: ProbeWorkerV1.handleUnmatchedRowsFromHashTable L2 (the sends; the scan is a go-part in the core, hash_join_v1_core.rs; offloads spilled disk reads to BlockingPool [M-CH, M-BLOCK])
 async fn handle_unmatched_rows_from_hash_table(
-    w: &mut ProbeWorkerV1,
+    w: &mut Option<ProbeWorkerV1>,
     wb: &mut ProbeWorkerBase,
+    ctx: &ExecCtx,
     base: &HashJoinCtxBase,
     concurrency: usize,
 ) {
@@ -1008,11 +1137,41 @@ async fn handle_unmatched_rows_from_hash_table(
         return;
     }
     loop {
-        let chk = join_result
-            .chk
-            .as_mut()
-            .expect("getNewJoinResult gave a chunk");
-        match w.handle_unmatched_rows_from_hash_table(concurrency, chk) {
+        let step = if w.as_ref().is_some_and(ProbeWorkerV1::is_build_spilled)
+            && let Some(pool) = ctx.blocking_pool()
+        {
+            let mut w_owned = w.take().expect("probe worker present");
+            let mut chk_owned = join_result
+                .chk
+                .take()
+                .expect("getNewJoinResult gave a chunk");
+            let joined = pool
+                .spawn_blocking(tidb_runtime::BlockingKind::Spill, move || {
+                    let s =
+                        w_owned.handle_unmatched_rows_from_hash_table(concurrency, &mut chk_owned);
+                    (w_owned, chk_owned, s)
+                })
+                .await;
+            match joined {
+                Ok((w_back, chk_back, s)) => {
+                    *w = Some(w_back);
+                    join_result.chk = Some(chk_back);
+                    s
+                }
+                Err(e) => Err(Error::plain(format!(
+                    "hash join spilled unmatched scan blocking task failed: {e}"
+                ))),
+            }
+        } else {
+            let chk = join_result
+                .chk
+                .as_mut()
+                .expect("getNewJoinResult gave a chunk");
+            w.as_mut()
+                .expect("probe worker present")
+                .handle_unmatched_rows_from_hash_table(concurrency, chk)
+        };
+        match step {
             Err(err) => {
                 // Catching the error and send it
                 join_result.err = Some(err);
@@ -1142,8 +1301,8 @@ impl Executor for HashJoinV1Exec {
     /// Go's order (spec §4.5), with one step Go does not have: after the result channel is
     /// drained, every task is awaited and the children are taken back before they are
     /// closed. Go's `util.WithRecovery` around `RowContainer.Close` is not ported (it does
-    /// not panic); its error is logged as in Go. The spill action is not bound (R51), so it
-    /// is not unbound.
+    /// not panic); its error is logged as in Go. The build-side spill action is retired and
+    /// unbound before closing `row_container`.
     // go: HashJoinV1Exec.Close L2 (the tasks are awaited and the children taken back, see the comment; IsChildCloseCalledForTest not ported [M-CH, M-WG, M-DEFER])
     async fn close(&mut self) -> Result<(), Error> {
         if let Some(close_ch) = &self.close_ch {
@@ -1168,7 +1327,10 @@ impl Executor for HashJoinV1Exec {
             for w in self.probe_workers.iter_mut().flatten() {
                 w.release_build_side();
             }
-            let mut build_side = run.build_side;
+            run.retire_spill_action();
+            let mut build_side = Arc::clone(&run.build_side);
+            // Drop `run`'s reference to `build_side` so `Arc::get_mut` succeeds below.
+            drop(run);
             if Arc::get_mut(&mut build_side).is_none() {
                 // Every task has been joined and every probe worker released its handle, so
                 // the build side must be unshared here; otherwise its row container would be
@@ -1179,7 +1341,7 @@ impl Executor for HashJoinV1Exec {
                     "references" => Arc::strong_count(&build_side));
             }
             if let Some(side) = Arc::get_mut(&mut build_side).and_then(OnceLock::get_mut) {
-                if let Err(err) = side.row_container.close() {
+                if let Err(err) = side.row_container.close_async().await {
                     let stack = tidb_base::errors::format_backtrace_string(
                         &std::backtrace::Backtrace::force_capture(),
                     );
@@ -1188,8 +1350,6 @@ impl Executor for HashJoinV1Exec {
                 }
                 hash_stat = Some(side.row_container.stat.values());
             }
-            // e.HashJoinCtxV1.SessCtx.GetSessionVars().MemTracker.UnbindActionFromHardLimit(e.RowContainer.ActionSpill()):
-            // no spill action is bound (R51).
             // e.outerMatchedStatus = e.outerMatchedStatus[:0]: dropped with the build side.
             drop(build_side);
         }
@@ -1302,5 +1462,13 @@ impl HashJoinV1Exec {
         let (tx, rx) = tokio::sync::oneshot::channel();
         *self.last_owner_gone_tx.lock() = Some(tx);
         rx
+    }
+
+    /// Returns the registered build-side `SpillDiskAction`, if any.
+    // glue: test hook for deterministic ReadOnly background spill observation
+    pub(crate) fn spill_action_for_test(&self) -> Option<Arc<SpillDiskAction>> {
+        self.run
+            .as_ref()
+            .and_then(|r| r.spill_action.lock().clone())
     }
 }

@@ -19,6 +19,7 @@
 //!   task and published, read-only, to the probe workers after the build (spec §4.4); each
 //!   probe worker takes its shallow copy when it first needs it.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -28,6 +29,7 @@ use tidb_chunk::chunk::{self, Chunk};
 use tidb_chunk::iterator::{Iterator, new_iterator4_slice};
 use tidb_chunk::list::{List, RowPtr};
 use tidb_chunk::row::{Row, RowHandle};
+use tidb_chunk::row_container::SpillDiskAction;
 use tidb_codec::codec;
 use tidb_execdetails::execdetails::{
     RuntimeStats, RuntimeStatsWithConcurrencyInfo, TpJoinRuntimeStats,
@@ -40,6 +42,8 @@ use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::Tracker;
 use tidb_parser::types::FieldType;
 use tidb_planner::logicalop::logical_join::JoinType;
+use tidb_runtime::BlockingPool;
+use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
 use tidb_types::context::Context as TypeContext;
 
 use super::hash_join_base::{HashStatistic, HashStatisticValues};
@@ -113,15 +117,16 @@ impl BuildWorkerV1 {
         }
     }
 
-    /// The trackers of the hash row container, before the loop. The spill action is not
-    /// registered (plan §9.1 decision 2, R51).
-    // go-part: BuildWorkerV1.BuildHashTableForList L2 (the tracker setup before the loop; the spill action is not registered, see the comment)
+    /// The trackers of the hash row container, before the loop. Registers `ActionSpill` on
+    /// `session_mem_tracker` when `tidb_enable_tmp_storage_on_oom` is enabled (`D01.10` SP8).
+    // go-part: BuildWorkerV1.BuildHashTableForList L1 (the tracker and spill action setup before the loop)
     pub fn prepare_row_container(
         &self,
         row_container: &HashRowContainer,
         mem_tracker: &Arc<Tracker>,
         disk_tracker: &Arc<Tracker>,
-    ) -> Result<(), Error> {
+        session_mem_tracker: Option<&Arc<Tracker>>,
+    ) -> Result<Option<Arc<SpillDiskAction>>, Error> {
         row_container.get_mem_tracker().attach_to(mem_tracker)?;
         row_container
             .get_mem_tracker()
@@ -130,7 +135,58 @@ impl BuildWorkerV1 {
         row_container
             .get_disk_tracker()
             .set_label(tidb_memory::tracker::LabelForBuildSideResult)?;
-        // glue: blocked-by:D01.10 (if variable.EnableTmpStorageOnOOM.Load(): the session memory tracker's FallbackOldAndSetNewAction(rowContainer.ActionSpill()); the spill is not ported and, by the owner's decision of plan §9.1 decision 2 (R51), no spill action is registered: a statement over its quota is cancelled with 8175 as when the spill is disabled)
+        if EnableTmpStorageOnOOM.load(Ordering::SeqCst)
+            && let Some(sess) = session_mem_tracker
+        {
+            let action = row_container.action_spill();
+            let action_ref: Arc<dyn tidb_memory::action::ActionOnExceed> =
+                Arc::clone(&action) as Arc<dyn tidb_memory::action::ActionOnExceed>;
+            sess.fallback_old_and_set_new_action(Some(action_ref));
+            return Ok(Some(action));
+        }
+        Ok(None)
+    }
+
+    /// Async variant of [`Self::build_hash_table_for_chunk`] offloading `RowContainer` disk
+    /// writes and write-phase spill onto `BlockingPool` (`D01.10` SP8).
+    // glue: D01.10 SP8 async build loop body offloading RowContainer spill to BlockingPool
+    pub async fn build_hash_table_for_chunk_async(
+        &mut self,
+        ctx: &HashJoinCtxV1,
+        row_container: &mut HashRowContainer,
+        outer_matched_status: &mut Vec<ConcurrentBitmap>,
+        mem_tracker: &Arc<Tracker>,
+        mut chk: Chunk,
+        pool: Option<&BlockingPool>,
+    ) -> Result<(), Error> {
+        if !ctx.use_outer_to_build {
+            row_container
+                .put_chunk_async(chk, &ctx.is_null_eq, pool)
+                .await?;
+        } else {
+            let bit_map = new_concurrent_bitmap(chk.num_rows());
+            let bytes = bit_map.bytes_consumed();
+            outer_matched_status.push(bit_map);
+            mem_tracker.consume(bytes)?;
+            if ctx.outer_filter.is_empty() {
+                row_container
+                    .put_chunk_async(chk, &ctx.is_null_eq, pool)
+                    .await?;
+            } else {
+                self.selected = vectorized_filter(
+                    &*ctx.sess_ctx.eval_ctx,
+                    &self.eval_state,
+                    &mut self.rpn,
+                    ctx.sess_ctx.enable_vectorized_expression,
+                    &ctx.outer_filter,
+                    &mut chk,
+                    std::mem::take(&mut self.selected),
+                )?;
+                row_container
+                    .put_chunk_selected_async(chk, Some(&self.selected), &ctx.is_null_eq, pool)
+                    .await?;
+            }
+        }
         Ok(())
     }
 
@@ -312,6 +368,19 @@ impl ProbeWorkerV1 {
         self.build_side_row_ptrs = Vec::new();
         self.inner_ptrs_buf = Vec::new();
         self.release_build_side();
+    }
+
+    /// Returns whether the build-side `RowContainer` has already spilled to disk (used by the
+    /// shell to offload spilled probe / unmatched-row disk reads onto `BlockingPool`, `D01.10` SP8).
+    // glue: D01.10 SP8 check whether build side is spilled for NoSteal BlockingPool offload
+    pub fn is_build_spilled(&self) -> bool {
+        if let Some(rc) = &self.row_container_for_probe {
+            return rc.is_spilled();
+        }
+        self.build_side
+            .as_ref()
+            .and_then(|s| s.get())
+            .is_some_and(|b| b.row_container.is_spilled())
     }
 
     /// Drops this worker's references to the published build side (its slot and its

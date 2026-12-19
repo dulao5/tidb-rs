@@ -1,16 +1,18 @@
 //! go-file: pkg/executor/aggregate/agg_hash_final_worker.go
 //!
-//! Final worker of parallel `HashAggExec` (D12.3 part B2). The worker is a shell (N6 step 1,
-//! Rule 14 split): channels, error reporting, stats and the `CheckpointStride` awaits; the
-//! merge and the emission run as budgeted synchronous steps of [`HashAggFinalCore`].
+//! Final worker of parallel `HashAggExec` (`D12.3` parts B2 & C, `D01.10` SP7). The worker
+//! is a shell (N6 step 1, Rule 14 split): channels, error reporting, stats, disk restore, and
+//! the `CheckpointStride` awaits; the merge and the emission run as budgeted synchronous steps
+//! of [`HashAggFinalCore`].
 //!
 //! Mapping differences from Go (spec §4):
 //! - Per-row loops (`mergeInputIntoResultMap` and `generateResultAndSend`) include
 //!   `CheckpointStride` (N3-A1 §3.1 item 5, spec §4.7) so long merges and emissions yield
 //!   cooperatively.
 //! - Memory accounting uses A1 `TrackedAlloc` + `mem_tracker.checkpoint()?` (spec §4.6).
-//! - Disk-restore branches (`!isSpilledChunksIOEmpty()`) return `blocked-by:D01.10` until
-//!   Part C (`getInputFromDisk`, `restoreDataFromDisk`).
+//! - Disk-restore (`getInputFromDisk` / `restoreDataFromDisk`) offloads `restoreOnePartition`
+//!   onto `BlockingPool::spawn_blocking(BlockingKind::Spill, ...)` (`N3 §3.6`), releasing the
+//!   previous partition via `clear_and_shrink()` + `alloc.flush()` before restoring the next.
 //! - Failpoint hooks (`intestBeforeFinalWorkerStart`, `intestDuringFinalWorkerRun`, spec
 //!   §2.4) are not ported.
 
@@ -19,20 +21,20 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_chunk::ColAlloc;
 use tidb_chunk::chunk::Chunk;
 use tidb_runtime::{CheckpointStride, DoneGuard, WaitGroup};
 use tidb_sessionctx::exprctx::EvalContextRef;
 use tokio::sync::mpsc;
 
-use crate::exec::ExecCtx;
+use crate::exec::{ExecCtx, spawn_spill_blocking};
 
 use super::agg_hash_base_worker::{BaseHashAggWorker, wait_finish};
 use super::agg_spill::ParallelHashAggSpillHelper;
 use super::agg_util::{
     AggWorkerStat, recovery_hash_agg, update_exec_time, update_wait_time, update_worker_time,
 };
+use super::core::faithful::FaithfulGroupTable;
 use super::core::{HashAggFinalCore, KernelTable};
 
 /// Checkpoint stride for per-group loops in the final worker (spec §4.7, N3-A1 §3.1 item 5):
@@ -93,11 +95,38 @@ pub struct HashAggFinalWorker {
     pub(crate) final_result_holder_tx: mpsc::Sender<Chunk>,
 
     pub(crate) spill_helper: Arc<ParallelHashAggSpillHelper>,
+    /// Shared `HashAggExec.alloc` used by `Arc<dyn AggFunc>` instances; flushed alongside
+    /// `base.alloc` at quota checkpoints and cleanup (A1).
+    pub(crate) exec_alloc: tidb_memory::TrackedAlloc,
     pub(crate) eval_ctx: EvalContextRef,
     pub(crate) exec_ctx: ExecCtx,
 }
 
 impl HashAggFinalWorker {
+    // go: HashAggFinalWorker.getInputFromDisk L2 (offloads restoreOnePartition onto BlockingPool; A1 TrackedAlloc replaces manual restoredMem [N3 §3.6])
+    async fn get_input_from_disk(&mut self) -> Result<Option<FaithfulGroupTable>, Error> {
+        let spill_helper = Arc::clone(&self.spill_helper);
+        let eval_ctx = Arc::clone(&self.eval_ctx);
+        let alloc = ColAlloc::Tracked(self.base.alloc.clone());
+        let exec_alloc = self.exec_alloc.clone();
+        let mem_tracker = Arc::clone(&self.base.mem_tracker);
+        let killer = Arc::clone(&self.exec_ctx.killer);
+        let restored = spawn_spill_blocking(&self.exec_ctx, move || {
+            spill_helper.restore_one_partition(
+                &*eval_ctx,
+                &alloc,
+                &exec_alloc,
+                &mem_tracker,
+                &killer,
+            )
+        })
+        .await??;
+        self.base.alloc.flush();
+        self.exec_alloc.flush();
+        self.base.mem_tracker.checkpoint()?;
+        Ok(restored)
+    }
+
     // go: HashAggFinalWorker.getPartialInput L2 (async tokio::select!; WaitTimeGuard for defer updateWaitTime)
     async fn get_partial_input(&mut self) -> Option<KernelTable> {
         let _wait_guard = WaitTimeGuard {
@@ -205,10 +234,10 @@ impl HashAggFinalWorker {
         Ok(Some(result))
     }
 
-    // go: HashAggFinalWorker.sendFinalResult L2 (async; disk restore branch is blocked-by:D01.10; no failpoint)
+    // go: HashAggFinalWorker.sendFinalResult L2 (async; streams either in-memory map or partition-by-partition disk restore; no failpoint)
     async fn send_final_result(&mut self) {
         let wait_start = Instant::now();
-        let Some(result) = self.receive_final_result_holder().await else {
+        let Some(mut result) = self.receive_final_result_holder().await else {
             update_wait_time(self.base.stats.as_deref(), wait_start);
             return;
         };
@@ -219,31 +248,71 @@ impl HashAggFinalWorker {
 
         if self.spill_helper.is_spilled_chunks_io_empty() {
             match self.generate_result_and_send(result).await {
-                Ok(Some(result)) => {
-                    let send_msg =
-                        AfFinalResult::chunk(result, self.final_result_holder_tx.clone());
-                    tokio::select! {
-                        _ = wait_finish(&mut self.base.finish_ch) => {}
-                        _ = self.output_tx.send(send_msg) => {}
-                    }
-                }
-                Ok(None) => {}
+                Ok(Some(rem)) => result = rem,
+                Ok(None) => return,
                 Err(err) => {
                     tokio::select! {
                         _ = wait_finish(&mut self.base.finish_ch) => {}
                         _ = self.output_tx.send(AfFinalResult::err(err)) => {}
                     }
+                    return;
                 }
             }
         } else {
-            // glue: stub of HashAggFinalWorker.sendFinalResult disk restore, blocked-by:D01.10 (restoring spilled partitions from disk)
-            let err = blocked(
-                "D01.10",
-                "restoring spilled parallel hash aggregation partitions from disk",
-            );
-            tokio::select! {
-                _ = wait_finish(&mut self.base.finish_ch) => {}
-                _ = self.output_tx.send(AfFinalResult::err(err)) => {}
+            loop {
+                if self.base.check_finish_ch_closed() {
+                    return;
+                }
+                let (eof, has_error) = self.restore_data_from_disk().await;
+                if has_error {
+                    return;
+                }
+                if eof {
+                    break;
+                }
+                match self.generate_result_and_send(result).await {
+                    Ok(Some(rem)) => result = rem,
+                    Ok(None) => return,
+                    Err(err) => {
+                        tokio::select! {
+                            _ = wait_finish(&mut self.base.finish_ch) => {}
+                            _ = self.output_tx.send(AfFinalResult::err(err)) => {}
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        let send_msg = AfFinalResult::chunk(result, self.final_result_holder_tx.clone());
+        tokio::select! {
+            _ = wait_finish(&mut self.base.finish_ch) => {}
+            _ = self.output_tx.send(send_msg) => {}
+        }
+    }
+
+    // go: HashAggFinalWorker.restoreDataFromDisk L2 (async BlockingPool restore; releases previous partition via A1 TrackedAlloc flush before loading next partition)
+    async fn restore_data_from_disk(&mut self) -> (bool, bool) {
+        // Release the memory used by the previous partition before restoring the next one.
+        self.core.clear_and_shrink();
+        self.base.alloc.flush();
+        self.exec_alloc.flush();
+
+        match self.get_input_from_disk().await {
+            Ok(Some(restored)) => {
+                self.core.set_restored_table(restored);
+                (false, false)
+            }
+            Ok(None) => {
+                // All 256 partitions have been restored.
+                (true, false)
+            }
+            Err(err) => {
+                tokio::select! {
+                    _ = wait_finish(&mut self.base.finish_ch) => {}
+                    _ = self.output_tx.send(AfFinalResult::err(err)) => {}
+                }
+                (false, true)
             }
         }
     }
@@ -256,7 +325,7 @@ impl HashAggFinalWorker {
         }
     }
 
-    // go: HashAggFinalWorker.run L2 (async task; catch_unwind + cleanup matching Go defer; disk restore branch blocked-by:D01.10)
+    // go: HashAggFinalWorker.run L2 (async task; catch_unwind + cleanup matching Go defer)
     pub(crate) async fn run(
         mut self,
         wait_group: Arc<WaitGroup>,
@@ -268,23 +337,12 @@ impl HashAggFinalWorker {
         let res = tidb_base::panic_guard::catch_unwind_future(async {
             partial_worker_waiter.wait().await;
 
-            if self.spill_helper.is_spilled_chunks_io_empty() {
-                if let Err(err) = self.consume_interm_data().await {
-                    tokio::select! {
-                        _ = wait_finish(&mut self.base.finish_ch) => {}
-                        _ = self.output_tx.send(AfFinalResult::err(err)) => {}
-                    }
-                    return;
-                }
-            } else {
-                if self.spill_helper.check_error() {
-                    return;
-                }
-                // glue: stub of HashAggFinalWorker.run disk restore branch, blocked-by:D01.10 (reading spilled partitions from disk)
-                let err = blocked(
-                    "D01.10",
-                    "reading spilled parallel hash aggregation partitions from disk",
-                );
+            if self.spill_helper.check_error() {
+                return;
+            }
+            if self.spill_helper.is_spilled_chunks_io_empty()
+                && let Err(err) = self.consume_interm_data().await
+            {
                 tokio::select! {
                     _ = wait_finish(&mut self.base.finish_ch) => {}
                     _ = self.output_tx.send(AfFinalResult::err(err)) => {}
@@ -311,6 +369,7 @@ impl HashAggFinalWorker {
         // Release partialResultMap bytes into TrackedAlloc before Done.
         self.core.clear_and_shrink();
         self.base.alloc.flush();
+        self.exec_alloc.flush();
         update_worker_time(self.base.stats.as_deref(), start);
         drop(wg_guard);
     }
