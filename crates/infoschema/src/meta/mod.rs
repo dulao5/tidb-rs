@@ -614,7 +614,7 @@ impl HLastJobIterator<'_> {
     /// GetLastJobs gets last several jobs matching the optional schema/table name filters.
     // go: HLastJobIterator.GetLastJobs L1
     pub async fn get_last_jobs(&mut self, num: usize) -> Result<Vec<Job>, Error> {
-        let mut jobs: Vec<Job> = Vec::with_capacity(num);
+        let mut jobs: Vec<Job> = Vec::with_capacity(num.min(1024));
         while self.iter.valid() && jobs.len() < num {
             let matched = is_job_match(self.iter.value(), &self.schema_names, &self.table_names)?;
             if !matched {
@@ -654,7 +654,7 @@ impl OwnedHLastJobIterator {
             .reader()
             .iter_reverse(&self.upper_bound, &self.lower_bound)
             .await?;
-        let mut jobs = Vec::with_capacity(num);
+        let mut jobs = Vec::with_capacity(num.min(1024));
         let mut last_key: Option<Vec<u8>> = None;
         while it.valid() && jobs.len() < num {
             let k = it.key();

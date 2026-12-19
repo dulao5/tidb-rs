@@ -7353,6 +7353,7 @@ fn clear_not_null_in_subtree(arena: &mut PlanArena, root: PlanId, target_uid: i6
             | LogicalKind::TableDual
             | LogicalKind::MemTable
             | LogicalKind::Show
+            | LogicalKind::ShowDDLJobs
             | LogicalKind::UnionAll
             | LogicalKind::UnionScan
             | LogicalKind::CTE

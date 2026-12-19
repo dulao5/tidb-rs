@@ -354,6 +354,9 @@ impl<V: Visit> Walker<'_, V> {
             // preloads it into InfoSchemaV2 before Preprocess.
             Stmt::CreateIndex(c) => self.node(CNode::Other, |w| w.table_name(&c.table)),
             Stmt::DropIndex(d) => self.node(CNode::Other, |w| w.table_name(&d.table)),
+            Stmt::Admin(a) => self.node(CNode::Other, |w| {
+                a.where_.as_ref().is_none_or(|e| w.expr(e))
+            }),
             _ => self.node(CNode::Other, |_| true),
         }
     }
@@ -865,6 +868,11 @@ pub fn is_physical_plan_cacheable(
         | PhysicalKind::Deallocate
         | PhysicalKind::DDL
         | PhysicalKind::ShowNextRowID
+        | PhysicalKind::ShowDDL
+        | PhysicalKind::ShowDDLJobs
+        | PhysicalKind::ShowDDLJobQueries
+        | PhysicalKind::ShowDDLJobQueriesWithRange
+        | PhysicalKind::AdminShowBDRRole
         | PhysicalKind::Explain
         | PhysicalKind::Show
         | PhysicalKind::UnionAll

@@ -369,6 +369,11 @@ pub trait SessionContext: Send {
     fn fetch_analyze_jobs(&mut self) -> BoxFuture<'_, Result<Vec<AnalyzeJobEntry>, Error>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    /// Fetches `(ddl_owner_id, owner_address, self_id)` for `ADMIN SHOW DDL` (`D12.12 Slice 4`).
+    // glue: D12.12 ADMIN SHOW DDL Domain::fetch_ddl_owner_info hook
+    fn fetch_ddl_owner_info(&mut self) -> BoxFuture<'_, Result<(String, String, String), Error>> {
+        Box::pin(async { Ok((String::new(), String::new(), String::new())) })
+    }
 }
 
 /// One analyze job row scanned from `mysql.analyze_jobs` for `INFORMATION_SCHEMA.ANALYZE_STATUS`

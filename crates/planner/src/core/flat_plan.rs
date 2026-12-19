@@ -293,6 +293,10 @@ impl FlatPhysicalPlan {
                 | PhysicalKind::Deallocate
                 | PhysicalKind::DDL
                 | PhysicalKind::ShowNextRowID
+                | PhysicalKind::ShowDDL
+                | PhysicalKind::ShowDDLJobQueries
+                | PhysicalKind::ShowDDLJobQueriesWithRange
+                | PhysicalKind::AdminShowBDRRole
                 | PhysicalKind::CTEDefinition
         );
         Some(FlatOperator {
@@ -345,6 +349,10 @@ impl FlatPhysicalPlan {
                 | PhysicalKind::Deallocate
                 | PhysicalKind::DDL
                 | PhysicalKind::ShowNextRowID
+                | PhysicalKind::ShowDDL
+                | PhysicalKind::ShowDDLJobQueries
+                | PhysicalKind::ShowDDLJobQueriesWithRange
+                | PhysicalKind::AdminShowBDRRole
         ) {
             let orig_children = p.children();
             let mut label = vec![OperatorLabel::Empty; orig_children.len()];

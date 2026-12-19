@@ -1577,6 +1577,27 @@ act("KillStmt", "KillOrKillTiDB query NUM",
 act("KillStmt", "KillOrKillTiDB BuiltinFunction",
     "Stmt::Kill(Box::new(KillStmt { tidb_extension: $1, expr: Some($2), ..Default::default() }))")
 
+# --- AdminStmt (read-only ADMIN SHOW subset; write/other ADMIN forms stay placeholders) ----------
+act("NumList", "Int64Num", "vec![$1]")
+act("NumList", "NumList ',' Int64Num", "{ let mut v = $1; v.push($3); v }")
+act("AdminStmtLimitOpt", "limit LengthNum", "Box::new(LimitSimple { offset: 0, count: $2 })")
+act("AdminStmtLimitOpt", "limit LengthNum ',' LengthNum",
+    "Box::new(LimitSimple { offset: $2, count: $4 })")
+act("AdminStmtLimitOpt", "limit LengthNum offset LengthNum",
+    "Box::new(LimitSimple { offset: $4, count: $2 })")
+act("AdminStmt", "admin show ddl",
+    "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowDDL, ..Default::default() }))")
+act("AdminStmt", "admin show ddl jobs WhereClauseOptional",
+    "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowDDLJobs, where_: $5, ..Default::default() }))")
+act("AdminStmt", "admin show ddl jobs Int64Num WhereClauseOptional",
+    "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowDDLJobs, job_number: $5, where_: $6, ..Default::default() }))")
+act("AdminStmt", "admin show ddl job queries NumList",
+    "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowDDLJobQueries, job_ids: $6, ..Default::default() }))")
+act("AdminStmt", "admin show ddl job queries AdminStmtLimitOpt",
+    "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowDDLJobQueriesWithRange, limit_simple: *$6, ..Default::default() }))")
+act("AdminStmt", "admin show bdr role",
+    "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowBDRRole, ..Default::default() }))")
+
 # --- ExplainStmt ---------------------------------------------------------------------------------
 act("ExplainStmt", "ExplainSym TableName",
     "Stmt::Explain(Box::new(ExplainStmt { stmt: Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Columns, table: Some($2), ..Default::default() })), format: String::new(), analyze: false }))")

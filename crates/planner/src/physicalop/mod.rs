@@ -104,6 +104,11 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::Deallocate
         | PhysicalKind::DDL
         | PhysicalKind::ShowNextRowID
+        | PhysicalKind::ShowDDL
+        | PhysicalKind::ShowDDLJobs
+        | PhysicalKind::ShowDDLJobQueries
+        | PhysicalKind::ShowDDLJobQueriesWithRange
+        | PhysicalKind::AdminShowBDRRole
         | PhysicalKind::MemTable => false,
         PhysicalKind::Show => plan
             .as_any()

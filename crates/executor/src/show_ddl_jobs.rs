@@ -1,9 +1,7 @@
 //! go-file: pkg/executor/show_ddl_jobs.go
 //!
-//! `DDLJobRetriever` and helpers for `INFORMATION_SCHEMA.DDL_JOBS` (`D12.13` `RL5`,
-//! `specs/D12.13-infoschema-reader/runtime-local-diag-spec.md` §3.5).
-//!
-//! `ShowDDLJobsExec` (`ADMIN SHOW DDL JOBS`) remains in `D12.12`. Running DDL jobs are scanned
+//! `DDLJobRetriever` (`INFORMATION_SCHEMA.DDL_JOBS`, `D12.13 RL5`) and `ShowDDLJobsExec`
+//! (`ADMIN SHOW DDL JOBS`, `D12.12 Slice 4`). Running DDL jobs are scanned
 //! directly from `mysql.tidb_ddl_job` over a fresh-TSO snapshot using `tidb-tablecodec`, and
 //! history DDL jobs are streamed in descending job-ID order from `mDDLJobHistoryKey` via
 //! [`tidb_infoschema::meta::OwnedHLastJobIterator`].
@@ -14,6 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::gostd::time as gotime;
 use tidb_base::mysql;
@@ -39,6 +38,118 @@ use tidb_sessionctx::variable::tidb_vars::{DefTiDBDDLReorgBatchSize, DefTiDBDDLR
 use tidb_tablecodec as tc;
 use tidb_types::fsp::MaxFsp;
 use tidb_types::time::{Time, from_go_time, new_time};
+
+use crate::exec::ExecCtx;
+use crate::internal::exec::executor::{BaseExecutorV2, Executor};
+
+/// Default number of history DDL jobs shown when no count is specified (`ddl.DefNumHistoryJobs`).
+pub(crate) const DEF_NUM_HISTORY_JOBS: usize = 10;
+
+/// ShowDDLJobsExec represents a show DDL jobs executor (`pkg/executor/show_ddl_jobs.go:44`).
+pub struct ShowDDLJobsExec {
+    pub base: BaseExecutorV2,
+    pub retriever: DDLJobRetriever,
+    pub job_number: usize,
+    pub is: Option<Arc<InfoSchemaV2>>,
+    pub store: Option<Arc<dyn Storage>>,
+}
+
+impl ShowDDLJobsExec {
+    // glue: Go composite literal &ShowDDLJobsExec{...}
+    pub fn new(
+        base: BaseExecutorV2,
+        job_number: i64,
+        is: Option<Arc<InfoSchemaV2>>,
+        store: Option<Arc<dyn Storage>>,
+        tz_loc: Arc<gotime::Location>,
+    ) -> Self {
+        Self {
+            base,
+            retriever: DDLJobRetriever::new(tz_loc, None),
+            job_number: usize::try_from(job_number).unwrap_or(0),
+            is,
+            store,
+        }
+    }
+}
+
+#[async_trait]
+impl Executor for ShowDDLJobsExec {
+    // glue: M-SELF
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.base
+    }
+
+    // glue: M-SELF
+    fn base_mut(&mut self) -> &mut BaseExecutorV2 {
+        &mut self.base
+    }
+
+    /// Open implements the Executor Open interface.
+    // go: ShowDDLJobsExec.Open L2 (uses fresh-TSO internal KV snapshot via DDLJobRetriever.initial instead of GetSysSession, N2)
+    async fn open(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+        self.retriever.is = self.is.clone();
+        if self.job_number == 0 {
+            self.job_number = DEF_NUM_HISTORY_JOBS;
+        }
+        self.retriever.initial(self.store.as_ref()).await
+    }
+
+    /// Next implements the Executor Next interface.
+    // go: ShowDDLJobsExec.Next L1
+    async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        req.grow_and_reset(self.max_chunk_size().max(0) as usize);
+        let running_len = self.retriever.running_jobs.len();
+        if self.retriever.cursor.saturating_sub(running_len) >= self.job_number {
+            return Ok(());
+        }
+        let mut count = 0usize;
+
+        // Append running ddl jobs.
+        if self.retriever.cursor < running_len {
+            let num_cur_batch = req.capacity().min(running_len - self.retriever.cursor);
+            let start = self.retriever.cursor;
+            let end = start + num_cur_batch;
+            for i in start..end {
+                let job = &self.retriever.running_jobs[i];
+                self.retriever
+                    .append_job_to_chunk(req, job, None, true)
+                    .await;
+            }
+            self.retriever.cursor += num_cur_batch;
+            count += num_cur_batch;
+        }
+
+        // Append history ddl jobs.
+        if count < req.capacity() {
+            let num = req.capacity() - count;
+            let remain_num = self
+                .job_number
+                .saturating_sub(self.retriever.cursor.saturating_sub(running_len));
+            let fetch_num = num.min(remain_num);
+            if fetch_num > 0
+                && let Some(iter) = self.retriever.history_job_iter.as_mut()
+            {
+                let history_jobs = iter.get_last_jobs(fetch_num).await?;
+                for job in &history_jobs {
+                    self.retriever
+                        .append_job_to_chunk(req, job, None, true)
+                        .await;
+                }
+                self.retriever.cursor += history_jobs.len();
+            }
+        }
+        Ok(())
+    }
+
+    /// Close implements the Executor Close interface.
+    // go: ShowDDLJobsExec.Close L2 (drops history_job_iter without GetSysSession/ReleaseSysSession)
+    async fn close(&mut self) -> Result<(), Error> {
+        self.retriever.history_job_iter = None;
+        self.retriever.running_jobs.clear();
+        Ok(())
+    }
+}
 
 /// `DDLJobRetriever` retrieves running and history DDL jobs (`pkg/executor/show_ddl_jobs.go:126`).
 pub struct DDLJobRetriever {
@@ -270,7 +381,10 @@ impl DDLJobRetriever {
 /// Scans `mysql.tidb_ddl_job` over `snap` and decodes running jobs ordered by `job_id` ascending
 /// (replacing Go `ddl.GetAllDDLJobs`).
 // glue: read-only KV scan of mysql.tidb_ddl_job replacing ddl.GetAllDDLJobs (D12.13 RL5)
-async fn load_running_ddl_jobs(snap: &dyn Snapshot, is: &InfoSchemaV2) -> Result<Vec<Job>, Error> {
+pub(crate) async fn load_running_ddl_jobs(
+    snap: &dyn Snapshot,
+    is: &InfoSchemaV2,
+) -> Result<Vec<Job>, Error> {
     let tbl_ref = match is
         .table_by_name(
             Ctx::background(),
@@ -312,6 +426,73 @@ async fn load_running_ddl_jobs(snap: &dyn Snapshot, is: &InfoSchemaV2) -> Result
     it.close();
     jobs.sort_by_key(|j| j.id);
     Ok(jobs)
+}
+
+/// Loads up to two running DDL jobs (first non-reorg job + first reorg job ordered by `job_id`),
+/// matching Go `ddl.get2JobsFromTable` (`pkg/ddl/ddl.go:1385`) for `ADMIN SHOW DDL`.
+// glue: read-only KV scan of mysql.tidb_ddl_job replacing ddl.get2JobsFromTable
+pub(crate) async fn load_ddl_info_jobs(
+    snap: &dyn Snapshot,
+    is: &InfoSchemaV2,
+) -> Result<Vec<Job>, Error> {
+    let tbl_ref = match is
+        .table_by_name(
+            Ctx::background(),
+            &CIStr::new("mysql"),
+            &CIStr::new("tidb_ddl_job"),
+        )
+        .await
+    {
+        Ok(t) => t,
+        Err(e) if ErrTableNotExists.equal(&e) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let tbl = tbl_ref.meta();
+    let cols = tbl.columns.as_deref().unwrap_or(&[]);
+    let Some(job_meta_col) = cols.iter().find(|c| c.name.l == "job_meta") else {
+        return Ok(Vec::new());
+    };
+    let reorg_col = cols.iter().find(|c| c.name.l == "reorg");
+    let mut cols_map = HashMap::with_capacity(2);
+    cols_map.insert(job_meta_col.id, job_meta_col.field_type.clone());
+    if let Some(rc) = reorg_col {
+        cols_map.insert(rc.id, rc.field_type.clone());
+    }
+
+    let start = tc::gen_table_record_prefix(tbl.id);
+    let end = start.prefix_next();
+    let mut it = snap.iter(&start, &end).await?;
+    let mut general: Option<Job> = None;
+    let mut reorg: Option<Job> = None;
+    while it.valid() {
+        let key_bytes = &it.key().0;
+        if tc::is_record_key(key_bytes) {
+            let row = tc::decode_row_to_datum_map(it.value(), &cols_map, None)?;
+            if let Some(d) = row.get(&job_meta_col.id)
+                && !d.is_null()
+            {
+                let mut job = Job::default();
+                job.decode(d.get_bytes())?;
+                let is_reorg = reorg_col
+                    .and_then(|rc| row.get(&rc.id))
+                    .is_some_and(|rd| !rd.is_null() && rd.get_int64() != 0);
+                let slot = if is_reorg { &mut reorg } else { &mut general };
+                if slot.as_ref().is_none_or(|cur| job.id < cur.id) {
+                    *slot = Some(job);
+                }
+            }
+        }
+        it.next().await?;
+    }
+    it.close();
+    let mut out = Vec::with_capacity(2);
+    if let Some(j) = general {
+        out.push(j);
+    }
+    if let Some(j) = reorg {
+        out.push(j);
+    }
+    Ok(out)
 }
 
 /// Formats `SHOW DDL JOBS` comments for a parent job (`pkg/executor/show_ddl_jobs.go:294`).
