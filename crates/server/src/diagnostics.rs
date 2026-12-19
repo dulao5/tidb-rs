@@ -60,26 +60,39 @@ impl DiagnosticsServer {
     /// blocking pool while keeping the 1 s CPU and 500 ms disk load intervals as async timers.
     // go: github.com/pingcap/sysutil@v1.0.1-0.20240311050922-ae81ee01f3a5.DiagnosticsServer.ServerInfo L2 (Linux /proc + /sys + nix statvfs/getifaddrs offloaded via spawn_blocking, N2)
     pub async fn server_info(&self, tp: i32) -> Vec<DiagServerInfoItem> {
+        let unwrap_blocking = |kind: &'static str,
+                               res: Result<Vec<DiagServerInfoItem>, tokio::task::JoinError>|
+         -> Vec<DiagServerInfoItem> {
+            match res {
+                Ok(v) => v,
+                Err(err) => {
+                    let msg = err.to_string();
+                    tidb_base::log_warn!(
+                        "diagnostics server_info blocking task failed",
+                        "kind" => kind,
+                        "error" => msg.as_str()
+                    );
+                    Vec::new()
+                }
+            }
+        };
         let mut items = match tp {
             SERVER_INFO_TYPE_LOAD => get_load_info().await,
-            SERVER_INFO_TYPE_HARDWARE => tokio::task::spawn_blocking(get_hardware_info)
-                .await
-                .unwrap_or_default(),
-            SERVER_INFO_TYPE_SYSTEM => tokio::task::spawn_blocking(get_system_info)
-                .await
-                .unwrap_or_default(),
+            SERVER_INFO_TYPE_HARDWARE => unwrap_blocking(
+                "hardware",
+                tokio::task::spawn_blocking(get_hardware_info).await,
+            ),
+            SERVER_INFO_TYPE_SYSTEM => {
+                unwrap_blocking("system", tokio::task::spawn_blocking(get_system_info).await)
+            }
             SERVER_INFO_TYPE_ALL => {
                 let (mut all, hw, sys) = tokio::join!(
                     get_load_info(),
                     tokio::task::spawn_blocking(get_hardware_info),
                     tokio::task::spawn_blocking(get_system_info),
                 );
-                if let Ok(hw) = hw {
-                    all.extend(hw);
-                }
-                if let Ok(sys) = sys {
-                    all.extend(sys);
-                }
+                all.extend(unwrap_blocking("hardware", hw));
+                all.extend(unwrap_blocking("system", sys));
                 all
             }
             _ => Vec::new(),
@@ -105,7 +118,8 @@ impl DiagnosticsServer {
     /// `DiagnosticsServer.SearchLog` (`sysutil/service.go:41-110`), collecting all batches.
     ///
     /// Returns batches of up to `SEARCH_LOG_BATCH_SIZE` messages ready to be encoded as
-    /// `SearchLogResponse` gRPC frames (always at least one frame on success, matching Go).
+    /// `SearchLogResponse` gRPC frames (always ending with a final partial or empty batch on
+    /// success, matching Go `sysutil/service.go:80-110`).
     // glue: convenience collector over prepare_search_log + SearchLogStream::next_batch
     pub fn search_log(
         &self,
@@ -126,7 +140,6 @@ impl DiagnosticsServer {
 /// Pull-based batch reader for `DiagnosticsServer.SearchLog` (`sysutil/service.go:80-110`).
 pub struct SearchLogStream {
     iter: LogIterator,
-    emitted_any: bool,
     done: bool,
 }
 
@@ -134,8 +147,9 @@ impl SearchLogStream {
     /// Reads the next batch of up to [`SEARCH_LOG_BATCH_SIZE`] log messages.
     ///
     /// Checks `is_cancelled()` while scanning lines so a dropped gRPC response stream aborts
-    /// disk reads promptly. Emits at least one frame (possibly empty) before EOF unless
-    /// cancelled, matching Go `DiagnosticsServer.SearchLog`.
+    /// disk reads promptly. Matches Go `sysutil/service.go:80-110`: whenever the iterator reaches
+    /// EOF, emits the remaining buffer — including an empty trailing frame when the total match
+    /// count is `0` or an exact positive multiple of [`SEARCH_LOG_BATCH_SIZE`].
     // glue: pull-based batch step of SearchLogStream
     pub fn next_batch<F>(
         &mut self,
@@ -169,11 +183,7 @@ impl SearchLogStream {
         }
         if drained {
             self.done = true;
-            if messages.is_empty() && self.emitted_any {
-                return Ok(None);
-            }
         }
-        self.emitted_any = true;
         Ok(Some(messages))
     }
 
@@ -220,7 +230,6 @@ fn prepare_search_log_in(
             pre_log: None,
             lines_read: 0,
         },
-        emitted_any: false,
         done: false,
     })
 }
@@ -1585,6 +1594,57 @@ mod tests {
         assert!(stream.next_batch(|| true).unwrap().is_none());
         assert_eq!(stream.lines_read(), SEARCH_LOG_BATCH_SIZE);
         assert!(stream.lines_read() < total_lines / 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_log_exact_batch_multiple_emits_trailing_empty_frame() {
+        let dir =
+            std::env::temp_dir().join(format!("tidb-rs-diag-exact-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let log_path = dir.join("tidb.log");
+        let write_lines = |count: usize| {
+            let mut f = File::create(&log_path).unwrap();
+            for i in 0..count {
+                writeln!(
+                    f,
+                    "[2026/01/01 00:00:{:02}.{:03} +00:00] [INFO] [s.rs:1] [\"line-{i}\"]",
+                    (i / 1000) % 60,
+                    i % 1000
+                )
+                .unwrap();
+            }
+        };
+
+        let srv = DiagnosticsServer::new(log_path.to_string_lossy().into_owned());
+
+        // 0 matching lines: Go always emits one empty final frame.
+        write_lines(0);
+        let batches = srv.search_log(0, i64::MAX, &[], &[]).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].is_empty());
+
+        // Exactly 1 * 1024 matching lines: Go emits 1 full frame + 1 trailing empty frame.
+        write_lines(SEARCH_LOG_BATCH_SIZE);
+        let batches = srv.search_log(0, i64::MAX, &[], &[]).unwrap();
+        assert_eq!(batches.len(), 2, "expected 1024 + trailing empty frame");
+        assert_eq!(batches[0].len(), SEARCH_LOG_BATCH_SIZE);
+        assert!(batches[1].is_empty());
+
+        // Exactly 2 * 1024 matching lines: Go emits 2 full frames + 1 trailing empty frame.
+        write_lines(SEARCH_LOG_BATCH_SIZE * 2);
+        let batches = srv.search_log(0, i64::MAX, &[], &[]).unwrap();
+        assert_eq!(
+            batches.len(),
+            3,
+            "expected 1024 + 1024 + trailing empty frame"
+        );
+        assert_eq!(batches[0].len(), SEARCH_LOG_BATCH_SIZE);
+        assert_eq!(batches[1].len(), SEARCH_LOG_BATCH_SIZE);
+        assert!(batches[2].is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
