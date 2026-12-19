@@ -167,6 +167,10 @@ fn nonblocking_unix_pair() -> (StdUnixStream, StdUnixStream) {
 /// handshake is hashing, both a peer timer/task and a peer MySQL handshake scheduled on the same
 /// single-worker runtime must still make progress within a small bound.
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test: the synchronous #[test] thread waits on mpsc channels and drives the runtimes; it is not an async worker"
+)]
 fn no_steal_full_auth_password_hashing_does_not_block_worker() {
     let mut mp = MySQLPrivilege::new();
     mp.add_user(
