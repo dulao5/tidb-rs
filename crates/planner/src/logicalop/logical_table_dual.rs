@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_expression::{Column, ExprRef, get_used_list};
+use tidb_observe::plancodec::id::type_string_to_physical_id;
 
 use crate::arena::PlanId;
 use crate::base::LogicalPlan;
@@ -45,15 +45,6 @@ impl LogicalTableDual {
             self.base.set_max_one_row(true);
         }
     }
-}
-
-// glue: stub of LogicalTableDual.HashCode, blocked-by:D14.2 (plancodec.TypeStringToPhysicalID, util/plancodec)
-/// The boundary of the stubbed `LogicalTableDual.HashCode`.
-pub fn table_dual_hash_code_boundary() -> Error {
-    blocked(
-        "D14.2",
-        "plancodec.TypeStringToPhysicalID (LogicalTableDual.HashCode)",
-    )
 }
 
 impl LogicalPlan for LogicalTableDual {
@@ -120,9 +111,14 @@ impl LogicalPlan for LogicalTableDual {
     }
 
     /// HashCode implements base.LogicalPlan.<0th> interface.
-    // glue: dispatch to the HashCode boundary stub above
+    // go: LogicalTableDual.HashCode L1
     fn hash_code(&self) -> Result<Vec<u8>, Error> {
-        Err(table_dual_hash_code_boundary())
+        // PlanType + SelectOffset + RowCount
+        let mut result = Vec::with_capacity(12);
+        crate::util::misc::encode_int_as_uint32(&mut result, type_string_to_physical_id(self.tp()));
+        crate::util::misc::encode_int_as_uint32(&mut result, self.query_block_offset());
+        crate::util::misc::encode_int_as_uint32(&mut result, self.row_count);
+        Ok(result)
     }
 
     /// PredicatePushDown implements base.LogicalPlan.<1st> interface.

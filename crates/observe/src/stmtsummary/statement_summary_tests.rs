@@ -540,3 +540,43 @@ fn sync_readonly_memory_globals_propagates_to_live_stmt_summary_map() {
     assert!(m.snapshot().0.is_empty());
     assert!(m.to_evicted_count_datum().is_empty());
 }
+
+#[test]
+fn persistent_mode_skips_v1_map_writes() {
+    let _g = OPTS_LOCK.lock();
+    let _o = Opts::set(1800, 24, 4096);
+
+    struct ConfigRestore(std::sync::Arc<tidb_base::config::Config>);
+    impl Drop for ConfigRestore {
+        fn drop(&mut self) {
+            tidb_base::config::store_global_config(Arc::clone(&self.0));
+            opts::Enabled.store(true, Ordering::SeqCst);
+            opts::EnableInternalQuery.store(false, Ordering::SeqCst);
+        }
+    }
+    let prev: Arc<tidb_base::config::Config> = Arc::clone(&tidb_base::config::get_global_config());
+    let _restore = ConfigRestore(Arc::clone(&prev));
+
+    opts::Enabled.store(true, Ordering::SeqCst);
+    opts::EnableInternalQuery.store(true, Ordering::SeqCst);
+    assert!(enabled());
+    assert!(enabled_internal());
+
+    let mut persistent_cfg = (*prev).clone();
+    persistent_cfg.instance.stmt_summary_enable_persistent = true;
+    tidb_base::config::store_global_config(Arc::new(persistent_cfg));
+
+    // Go stmtsummaryv2 never touches the v1 map when persistent mode is enabled.
+    assert!(!enabled());
+    assert!(!enabled_internal());
+
+    let m = new_map();
+    let sc = stmt_ctx();
+    let li = lazy("SELECT 1");
+    let sei = exec_info(&sc, &li);
+    m.add_statement_at(&sei, 1_600_000_100);
+    assert!(
+        m.snapshot().0.is_empty(),
+        "v1 map must stay empty when tidb_stmt_summary_enable_persistent is true"
+    );
+}
