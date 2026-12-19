@@ -5,14 +5,14 @@
 
 #![allow(non_upper_case_globals)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use tidb_base::Error;
 use tidb_base::blocked::{blocked, blocked_by};
 use tidb_base::errors;
 use tidb_base::gofmt::Arg;
-use tidb_base::gostd::json::append_string_opts;
+use tidb_base::gostd::json::{append_string, append_string_opts, encode_float};
 use tidb_base::gostd::strconv::format_float;
 use tidb_base::kv;
 use tidb_base::mysql::{MaxBlobWidth, TypeString};
@@ -30,8 +30,10 @@ use tidb_observe::tipb_explain::marshal_explain_data;
 use tidb_parser::ast::{
     self, BeginStmt, CommitStmt, KillStmt, RollbackStmt, SetSessionStatesStmt, UseStmt,
 };
+use tidb_sessionctx::exprctx::ExprContextRef;
 use tidb_sessionctx::stmtctx::StatementContext;
-use tidb_sessionctx::variable::session::SessionVars;
+use tidb_sessionctx::variable::session::{SessionVars, SharedGlobalVarAccessor};
+use tidb_sessionctx::variable::session_fields::SessionVarsFields;
 use tidb_types::explain_format::{
     ExplainFormatBinary, ExplainFormatBrief, ExplainFormatCostTrace, ExplainFormatDOT,
     ExplainFormatHint, ExplainFormatPlanCache, ExplainFormatROW, ExplainFormatTiDBJSON,
@@ -51,12 +53,13 @@ use crate::core::physical_plans::{
     PhysicalTableReader, PhysicalTableScan,
 };
 use crate::core::plan_cache_utils::PlanCacheStmtRef;
-use crate::core::plan_cost_ver2::{get_plan_cost, get_plan_cost_impl};
+use crate::core::plan_cost_ver2::{defaultVer2Factors, get_plan_cost, get_plan_cost_impl};
 use crate::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use crate::core::resolve::ContextRef;
 use crate::physicalop::{BasePhysicalPlan, new_base_physical_plan};
 use crate::planctx::PlanCtx;
 use crate::property::RootTaskType;
+use crate::util::costusage::{CostFlagRecalculate, CostFlagTrace, CostFlagUseTrueCardinality};
 use crate::util::optimizetrace::new_default_plan_cost_option;
 
 /// Cost model version 2 constant (Go `modelVer2 = 2`).
@@ -771,6 +774,143 @@ pub fn json_to_string(j: Option<&[ExplainInfoForEncode]>) -> Result<String, Erro
     Ok(out)
 }
 
+/// Whether `p` is a `base.PhysicalPlan` in Go (`Explain`, `Simple`, `Set`, `Prepare`,
+/// `Deallocate`, `DDL`, `ShowNextRowID`, and `CTEDefinition` implement only `base.Plan`).
+// glue: Go type assertion `p.(base.PhysicalPlan)`
+fn is_physical_plan(p: &dyn PhysicalPlan) -> bool {
+    !matches!(
+        p.kind(),
+        PhysicalKind::Explain
+            | PhysicalKind::Simple
+            | PhysicalKind::Set
+            | PhysicalKind::Prepare
+            | PhysicalKind::Deallocate
+            | PhysicalKind::DDL
+            | PhysicalKind::ShowNextRowID
+            | PhysicalKind::CTEDefinition
+    )
+}
+
+/// Deep-clones `p` into a fresh, private, unsealed plan tree (`sealed = false`, private cost
+/// memo per node) so `EXPLAIN ANALYZE FORMAT='true_card_cost'` can recalculate costs with
+/// `CostFlagRecalculate | CostFlagUseTrueCardinality | CostFlagTrace` after execution without
+/// mutating shared/sealed `Arc` plan nodes (CLAUDE.md rule 9 / A3 spec §3.6).
+// glue: private unsealed plan tree for post-execution true_card_cost recalculation (N13 / A3 §3.6)
+fn deep_clone_unsealed(p: &PhysicalPlanRef) -> PhysicalPlanRef {
+    let mut cloned = p.clone_node();
+    crate::physicalop::map_children(&mut cloned, |child| deep_clone_unsealed(&child));
+    match cloned.kind() {
+        PhysicalKind::TableReader => {
+            if let Some(tr) = crate::physicalop::make_mut_plan(&mut cloned)
+                .as_any_mut()
+                .downcast_mut::<PhysicalTableReader>()
+                && let Some(tp) = tr.table_plan.as_ref()
+            {
+                tr.table_plan = Some(deep_clone_unsealed(tp));
+            }
+        }
+        PhysicalKind::IndexReader => {
+            if let Some(ir) = crate::physicalop::make_mut_plan(&mut cloned)
+                .as_any_mut()
+                .downcast_mut::<PhysicalIndexReader>()
+                && let Some(ip) = ir.index_plan.as_ref()
+            {
+                ir.index_plan = Some(deep_clone_unsealed(ip));
+            }
+        }
+        PhysicalKind::IndexLookUpReader => {
+            if let Some(ilr) = crate::physicalop::make_mut_plan(&mut cloned)
+                .as_any_mut()
+                .downcast_mut::<PhysicalIndexLookUpReader>()
+            {
+                if let Some(ip) = ilr.index_plan.as_ref() {
+                    ilr.index_plan = Some(deep_clone_unsealed(ip));
+                }
+                if let Some(tp) = ilr.table_plan.as_ref() {
+                    ilr.table_plan = Some(deep_clone_unsealed(tp));
+                }
+            }
+        }
+        PhysicalKind::IndexMergeReader => {
+            if let Some(imr) = crate::physicalop::make_mut_plan(&mut cloned)
+                .as_any_mut()
+                .downcast_mut::<PhysicalIndexMergeReader>()
+            {
+                imr.partial_plans = imr.partial_plans.iter().map(deep_clone_unsealed).collect();
+                if let Some(tp) = imr.table_plan.as_ref() {
+                    imr.table_plan = Some(deep_clone_unsealed(tp));
+                }
+            }
+        }
+        PhysicalKind::Shuffle => {
+            if let Some(sh) = crate::physicalop::make_mut_plan(&mut cloned)
+                .as_any_mut()
+                .downcast_mut::<PhysicalShuffle>()
+            {
+                sh.data_sources = sh.data_sources.iter().map(deep_clone_unsealed).collect();
+            }
+        }
+        PhysicalKind::ShuffleReceiverStub => {
+            if let Some(stub) = crate::physicalop::make_mut_plan(&mut cloned)
+                .as_any_mut()
+                .downcast_mut::<PhysicalShuffleReceiverStub>()
+                && let Some(ds) = stub.data_source.as_ref()
+            {
+                stub.data_source = Some(deep_clone_unsealed(ds));
+            }
+        }
+        _ => {}
+    }
+    cloned
+}
+
+/// Go `encoding/json.Marshal(map[string]float64)`: sorted keys, Go float formatting, and Go's
+/// unsupported-value error on NaN / ±Inf.
+// glue: Go json.Marshal(map[string]float64) for true_card_cost calibration warnings
+fn marshal_float_map(map: &BTreeMap<&str, f64>) -> Result<String, String> {
+    let mut out = String::new();
+    out.push('{');
+    for (i, (&k, &v)) in map.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        append_string(&mut out, k);
+        out.push(':');
+        encode_float(&mut out, v)?;
+    }
+    out.push('}');
+    Ok(out)
+}
+
+/// Deferred state for `EXPLAIN ANALYZE FORMAT='true_card_cost'` post-execution cost calibration
+/// (`common_plans.go:931-969`). Captured at build time from `PlanCtx` and executed in
+/// [`ExplainRendered::finish`] once the target plan's runtime stats have been recorded.
+#[derive(Clone)]
+struct TrueCardCostDeferred {
+    /// Private deep-cloned unsealed copy of `Explain.target_plan`.
+    target_plan: PhysicalPlanRef,
+    /// Snapshot of scalar session variables read by `get_plan_cost` / `GetPlanCostVer2`.
+    vars_fields: Box<SessionVarsFields>,
+    /// Snapshot of `SessionVars.state.mem_tracker_bytes_limit` (read by `PhysicalSort` cost).
+    mem_tracker_bytes_limit: i64,
+    /// Shared global-var accessor handle for constructing the temporary `SessionVars`.
+    global_vars_accessor: SharedGlobalVarAccessor,
+    /// Shared expression context (interior-mutable, `Send + Sync`).
+    expr_ctx: ExprContextRef,
+    /// `(row_idx, operator_ref)` inside `target_plan` whose `estCost` (col 2) and `costFormula`
+    /// (col 3) are refreshed from the recalculated cost memo in `finish`.
+    cost_slots: Vec<(usize, PhysicalPlanRef)>,
+}
+
+impl std::fmt::Debug for TrueCardCostDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrueCardCostDeferred")
+            .field("target_plan", &self.target_plan)
+            .field("cost_slots_len", &self.cost_slots.len())
+            .finish()
+    }
+}
+
 /// Where the runtime columns of one rendered `EXPLAIN ANALYZE` row go: the row, the plan
 /// whose runtime stats fill it, and the column of `actRows` (`execution info` is 3 columns
 /// later, `memory` 5 and `disk` 6, as `prepareOperatorInfo` appends them).
@@ -783,25 +923,121 @@ struct RuntimeRowSlot {
 
 /// The result of `Explain.RenderResult` before the runtime columns are read: the static
 /// columns are rendered with the session (`PlanCtx`) when the executor is built, the runtime
-/// ones (`getRuntimeInfoStr`) from the statement context once the target plan ran (spec
-/// D12.12 §4.1 "渲染时机": the executor does not hold the session, N2).
+/// ones (`getRuntimeInfoStr`) and `true_card_cost` cost calibration from the statement context
+/// once the target plan ran (spec D12.12 §4.1 "渲染时机": the executor does not hold the
+/// session, N2).
 #[derive(Clone, Debug, Default)]
 pub struct ExplainRendered {
     rows: Vec<Vec<String>>,
     row_slots: Vec<RuntimeRowSlot>,
     /// `tidb_json`: the encode trees, serialized (`JSONToString`) by `finish`.
     json: Option<Option<Vec<ExplainInfoForEncode>>>,
+    /// `EXPLAIN ANALYZE FORMAT='true_card_cost'`: post-execution cost recalculation & warnings.
+    true_card_cost: Option<TrueCardCostDeferred>,
 }
 
 impl ExplainRendered {
-    /// The rows, with the runtime columns read from `sc` (and `runtime_stats_coll`, Go's
-    /// `e.RuntimeStatsColl`, when given) as `getRuntimeInfoStr` reads them.
-    // glue: the getRuntimeInfoStr calls of Explain.prepareOperatorInfo / prepareOperatorInfoForJSONFormat and the JSONToString of Explain.RenderResult, after the target plan ran
+    /// The rows, with `true_card_cost` cost calibration (when applicable) and the runtime columns
+    /// read from `sc` (and `runtime_stats_coll`, Go's `e.RuntimeStatsColl`, when given) as
+    /// `Explain.RenderResult` / `getRuntimeInfoStr` read them.
+    // glue: the true_card_cost recalc + warnings, getRuntimeInfoStr calls of Explain.prepareOperatorInfo / prepareOperatorInfoForJSONFormat, and JSONToString of Explain.RenderResult, after the target plan ran
     pub fn finish(
         mut self,
-        sc: &StatementContext,
+        sc: &Arc<StatementContext>,
         runtime_stats_coll: Option<&Arc<RuntimeStatsColl>>,
     ) -> Result<Vec<Vec<String>>, Error> {
+        if let Some(tcc) = self.true_card_cost.take() {
+            if is_physical_plan(tcc.target_plan.as_ref()) {
+                let mut temp_vars = SessionVars::new(Box::new(tcc.global_vars_accessor));
+                temp_vars.fields = *tcc.vars_fields;
+                temp_vars.state.mem_tracker_bytes_limit = tcc.mem_tracker_bytes_limit;
+                temp_vars.set_stmt_ctx(Arc::clone(sc));
+                let cost_ctx = PlanCtx::new(&mut temp_vars, tcc.expr_ctx);
+                let mut recalc_opt = new_default_plan_cost_option();
+                recalc_opt.with_cost_flag(
+                    CostFlagRecalculate | CostFlagUseTrueCardinality | CostFlagTrace,
+                );
+                get_plan_cost(
+                    &cost_ctx,
+                    tcc.target_plan.as_ref(),
+                    RootTaskType,
+                    &recalc_opt,
+                )?;
+                let default_opt = new_default_plan_cost_option();
+                if cost_ctx.vars.cost_model_version == MODEL_VER2 {
+                    // output cost formula and factor costs through warning under model ver2 and
+                    // true_card_cost mode for cost calibration (common_plans.go:939-965).
+                    if let Ok(cost) =
+                        tcc.target_plan
+                            .get_plan_cost_ver2(&cost_ctx, RootTaskType, &default_opt)
+                        && let Some(trace) = cost.get_trace()
+                    {
+                        sc.append_warning(errors::new(format!(
+                            "cost formula: {}",
+                            trace.get_formula()
+                        )));
+                        let sorted_costs: BTreeMap<&str, f64> = trace
+                            .get_factor_costs()
+                            .iter()
+                            .map(|(k, &v)| (k.as_str(), v))
+                            .collect();
+                        let data = match marshal_float_map(&sorted_costs) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                sc.append_warning(errors::new(format!(
+                                    "marshal factor costs error {err}"
+                                )));
+                                String::new()
+                            }
+                        };
+                        sc.append_warning(errors::new(format!("factor costs: {data}")));
+
+                        // output cost factor weights for cost calibration
+                        let factors = defaultVer2Factors.tolist();
+                        let mut weights: BTreeMap<&str, f64> = BTreeMap::new();
+                        for factor in &factors {
+                            if let Some(&factor_cost) = trace.get_factor_costs().get(&factor.name)
+                                && factor.value > 0.0
+                            {
+                                // cost = [factors] * [weights]
+                                weights.insert(factor.name.as_str(), factor_cost / factor.value);
+                            }
+                        }
+                        match marshal_float_map(&weights) {
+                            Err(err) => {
+                                sc.append_warning(errors::new(format!(
+                                    "marshal weights error {err}"
+                                )));
+                            }
+                            Ok(wstr) => {
+                                sc.append_warning(errors::new(format!("factor weights: {wstr}")));
+                            }
+                        }
+                    }
+                }
+                for (row_idx, op_ref) in &tcc.cost_slots {
+                    if cost_ctx.vars.cost_model_version == MODEL_VER2 {
+                        let cost_ver2 = op_ref
+                            .get_plan_cost_ver2(&cost_ctx, RootTaskType, &default_opt)
+                            .unwrap_or_default();
+                        self.rows[*row_idx][2] = format_float(cost_ver2.get_cost(), b'f', 2, 64);
+                        self.rows[*row_idx][3] = cost_ver2
+                            .get_trace()
+                            .map(|t| t.get_formula().to_owned())
+                            .unwrap_or_else(|| "N/A".to_owned());
+                    } else {
+                        let plan_cost =
+                            get_plan_cost(&cost_ctx, op_ref.as_ref(), RootTaskType, &default_opt)
+                                .unwrap_or(0.0);
+                        self.rows[*row_idx][2] = format_float(plan_cost, b'f', 2, 64);
+                    }
+                }
+            } else {
+                sc.append_warning(errors::new(
+                    "'explain format=true_card_cost' cannot support this plan",
+                ));
+            }
+        }
         for slot in &self.row_slots {
             let (act_rows, analyze_info, memory_info, disk_info) =
                 get_runtime_info_str(sc, slot.plan_id, runtime_stats_coll);
@@ -842,10 +1078,10 @@ impl ExplainRendered {
 
 /// The boundary stub of the memory debug mode of `EXPLAIN ANALYZE`
 /// (`tidb_memory_debug_mode_min_heap_inuse` and `tidb_memory_debug_mode_alarm_ratio` set).
-// glue: stub of Explain.RenderResult's memory debug mode total, blocked-by:D12.12 (Go's heap statistics and GC have no Rust counterpart)
+// glue: stub of Explain.RenderResult's memory debug mode total, blocked-by:X (Go's runtime.GC() and runtime/pprof heap profiling have no Rust counterpart)
 pub fn memory_debug_mode_blocked() -> Error {
     blocked(
-        "D12.12",
+        "X",
         "EXPLAIN ANALYZE in the memory debug mode (tidb_memory_debug_mode_min_heap_inuse and tidb_memory_debug_mode_alarm_ratio): Go's heap statistics and GC",
     )
 }
@@ -1314,41 +1550,53 @@ impl Explain {
     /// shared plans immutable (N13 / CLAUDE.md rule 9).
     // glue: Explain.RenderResult in one step (render_result_deferred, then ExplainRendered::finish)
     pub fn render_result(&self, ctx: &PlanCtx<'_>) -> Result<Vec<Vec<String>>, Error> {
+        let sc = ctx.vars.stmt_ctx_arc();
         self.render_result_deferred(ctx)?
-            .finish(ctx.vars.stmt_ctx(), self.runtime_stats_coll.as_ref())
+            .finish(&sc, self.runtime_stats_coll.as_ref())
     }
 
     /// RenderResult renders the explain result as specified format.
     ///
-    /// The runtime columns are not read here: Go renders after the target plan ran, but the
-    /// executor does not hold the session (N2) that the static columns need, so the executor
-    /// builder renders the static columns before the plan runs and the EXPLAIN executor fills
-    /// the runtime ones afterwards ([`ExplainRendered::finish`], spec D12.12 §4.1 "渲染时机").
-    // go: Explain.RenderResult L2 (runtime columns are filled later by ExplainRendered::finish; true_card_cost cost calibration and the memory debug mode total, hint and binary formats are boundary stubs)
+    /// The runtime columns and `FORMAT='true_card_cost'` post-execution cost calibration are not
+    /// read here: Go renders after the target plan ran, but the executor does not hold the session
+    /// (N2) that the static columns need, so the executor builder renders the static columns
+    /// before the plan runs and the EXPLAIN executor fills the runtime ones and recalculates
+    /// `true_card_cost` afterwards ([`ExplainRendered::finish`], spec D12.12 §4.1 "渲染时机").
+    // go: Explain.RenderResult L2 (runtime columns and true_card_cost cost calibration are filled later by ExplainRendered::finish; memory debug mode and binary format are boundary stubs)
     pub fn render_result_deferred(&self, ctx: &PlanCtx<'_>) -> Result<ExplainRendered, Error> {
         let mut out = ExplainRendered::default();
         let Some(target_plan) = &self.target_plan else {
             return Ok(out);
         };
 
-        if self.analyze && self.format == ExplainFormatTrueCardCost {
-            // true_card_cost mode is used to calibrate the cost model.
-            // Go recalculates the cost of the executed plan (common_plans.go:931-969:
-            // getPlanCost with CostFlagRecalculate | CostFlagUseTrueCardinality | CostFlagTrace,
-            // which reads the actual rows of the runtime stats and rewrites the plan's cost
-            // memo, then the "cost formula" / "factor costs" / "factor weights" warnings). The
-            // cost functions and flags are ported (D10.5); what is missing is the EXPLAIN
-            // ANALYZE side: these static columns are rendered before the target plan runs
-            // (`ExplainRendered::finish` fills the runtime ones), and the shared plan must not be
-            // written by the executor (CLAUDE.md rule 9), so the recalculation needs the
-            // post-execution rendering of the EXPLAIN ANALYZE executor (D12.12, the later slice
-            // VS-Explain-Misc), like the memory debug mode below.
-            // glue: stub of Explain.RenderResult's true_card_cost cost calibration, blocked-by:D12.12 (EXPLAIN ANALYZE: recalculating the executed plan's cost with the true cardinality after it ran, and the cost trace warnings; later slice VS-Explain-Misc)
-            return Err(blocked(
-                "D12.12",
-                "EXPLAIN ANALYZE FORMAT='true_card_cost' (recalculating the plan cost with the true cardinality, cost calibration)",
-            ));
-        }
+        let render_target_owned: PhysicalPlanRef;
+        let render_target: &PhysicalPlanRef = if self.analyze
+            && self.format == ExplainFormatTrueCardCost
+        {
+            // true_card_cost mode is used to calibrate the cost model (common_plans.go:931-969).
+            // Cost model v1 (`tidb_cost_model_version=1`) is exception EXC.B; surface its
+            // boundary error before the executor opens so the router can fall back cleanly.
+            if is_physical_plan(target_plan.as_ref()) && ctx.vars.cost_model_version != MODEL_VER2 {
+                get_plan_cost(
+                    ctx,
+                    target_plan.as_ref(),
+                    RootTaskType,
+                    &new_default_plan_cost_option(),
+                )?;
+            }
+            render_target_owned = deep_clone_unsealed(target_plan);
+            out.true_card_cost = Some(TrueCardCostDeferred {
+                target_plan: Arc::clone(&render_target_owned),
+                vars_fields: Box::new(ctx.vars.fields.clone()),
+                mem_tracker_bytes_limit: ctx.vars.state.mem_tracker_bytes_limit,
+                global_vars_accessor: ctx.vars.global_vars_accessor.clone(),
+                expr_ctx: Arc::clone(&ctx.expr_ctx),
+                cost_slots: Vec::new(),
+            });
+            &render_target_owned
+        } else {
+            target_plan
+        };
 
         let memory_debug_mode = self.analyze
             && ctx.vars.memory_debug_mode_min_heap_in_use != 0
@@ -1362,7 +1610,7 @@ impl Explain {
             | ExplainFormatCostTrace
             | ExplainFormatPlanCache => {
                 if self.rows.is_none() || self.analyze {
-                    if let Some(flat) = flatten_physical_plan(Some(target_plan), true) {
+                    if let Some(flat) = flatten_physical_plan(Some(render_target), true) {
                         self.explain_flat_plan_in_row_format(ctx, &flat, &mut out)?;
                     }
                     if memory_debug_mode {
@@ -1534,13 +1782,7 @@ impl Explain {
             &flat_op.text_tree_indent,
             flat_op.is_last_child,
         );
-        self.prepare_operator_info(
-            ctx,
-            flat_op.origin.as_ref(),
-            &task_tp,
-            &text_tree_explain_id,
-            rows,
-        )
+        self.prepare_operator_info(ctx, &flat_op.origin, &task_tp, &text_tree_explain_id, rows)
     }
 
     /// prepareOperatorInfo generates the following information for every plan:
@@ -1549,7 +1791,7 @@ impl Explain {
     fn prepare_operator_info(
         &self,
         ctx: &PlanCtx<'_>,
-        p: &dyn PhysicalPlan,
+        p: &PhysicalPlanRef,
         task_type: &str,
         id: &str,
         out: &mut ExplainRendered,
@@ -1559,7 +1801,7 @@ impl Explain {
         }
 
         let (est_rows, est_cost, cost_formula, access_object, operator_info) =
-            self.get_operator_info(ctx, p, id)?;
+            self.get_operator_info(ctx, p.as_ref(), id)?;
 
         // The format as the non-ANALYZE path has compared it (lower case).
         let fmt = self.format.to_lowercase();
@@ -1574,6 +1816,12 @@ impl Explain {
             }
             if fmt == ExplainFormatTrueCardCost || fmt == ExplainFormatCostTrace {
                 row.push(cost_formula);
+            }
+            if let Some(tcc) = &mut out.true_card_cost
+                && self.explain_rows.is_empty()
+                && is_physical_plan(p.as_ref())
+            {
+                tcc.cost_slots.push((out.rows.len(), Arc::clone(p)));
             }
             // actRows, analyzeInfo, memoryInfo, diskInfo := getRuntimeInfoStr(...): filled
             // once the target plan ran.
@@ -1664,17 +1912,7 @@ impl Explain {
             }
         }
 
-        let is_physical_plan = !matches!(
-            p.kind(),
-            PhysicalKind::Explain
-                | PhysicalKind::Simple
-                | PhysicalKind::Set
-                | PhysicalKind::Prepare
-                | PhysicalKind::Deallocate
-                | PhysicalKind::DDL
-                | PhysicalKind::ShowNextRowID
-                | PhysicalKind::CTEDefinition
-        );
+        let is_physical_plan = is_physical_plan(p);
         let mut est_rows = "N/A".to_owned();
         let mut est_cost = "N/A".to_owned();
         let mut cost_formula = "N/A".to_owned();
@@ -2401,5 +2639,293 @@ mod runtime_info_tests {
         // Another plan id: nothing.
         let (_, _, memory, disk_info) = get_runtime_info_str(&sc, 5, None);
         assert_eq!((memory.as_str(), disk_info.as_str()), ("N/A", "N/A"));
+    }
+
+    #[test]
+    fn cost_ver2_factors_tolist_matches_go_order() {
+        let factors = super::defaultVer2Factors.tolist();
+        let names: Vec<&str> = factors.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "tidb_temp_table_factor",
+                "tikv_scan_factor",
+                "tikv_desc_scan_factor",
+                "tiflash_scan_factor",
+                "tidb_cpu_factor",
+                "tikv_cpu_factor",
+                "tiflash_cpu_factor",
+                "tidb_kv_net_factor",
+                "tidb_flash_net_factor",
+                "tiflash_mpp_net_factor",
+                "tidb_mem_factor",
+                "tikv_mem_factor",
+                "tiflash_mem_factor",
+                "tidb_disk_factor",
+                "tidb_request_factor",
+            ]
+        );
+    }
+
+    #[test]
+    fn marshal_float_map_matches_go_json() {
+        use std::collections::BTreeMap;
+
+        let empty: BTreeMap<&str, f64> = BTreeMap::new();
+        assert_eq!(super::marshal_float_map(&empty).unwrap(), "{}");
+
+        let mut m: BTreeMap<&str, f64> = BTreeMap::new();
+        m.insert("tikv_scan_factor", 100.0);
+        m.insert("tidb_kv_net_factor", 0.0);
+        m.insert("tidb_cpu_factor", 49.9);
+        assert_eq!(
+            super::marshal_float_map(&m).unwrap(),
+            r#"{"tidb_cpu_factor":49.9,"tidb_kv_net_factor":0,"tikv_scan_factor":100}"#
+        );
+
+        let mut bad = BTreeMap::new();
+        bad.insert("x", f64::NAN);
+        assert_eq!(
+            super::marshal_float_map(&bad).unwrap_err(),
+            "json: unsupported value: NaN"
+        );
+        bad.insert("x", f64::INFINITY);
+        assert_eq!(
+            super::marshal_float_map(&bad).unwrap_err(),
+            "json: unsupported value: +Inf"
+        );
+        bad.insert("x", f64::NEG_INFINITY);
+        assert_eq!(
+            super::marshal_float_map(&bad).unwrap_err(),
+            "json: unsupported value: -Inf"
+        );
+    }
+
+    struct DummyGlobalAcc;
+    impl tidb_sessionctx::variable::session::GlobalVarAccessor for DummyGlobalAcc {
+        fn get_global_sys_var(&self, _name: &str) -> Result<String, tidb_base::Error> {
+            Ok(String::new())
+        }
+        fn set_global_sys_var_only(
+            &mut self,
+            _name: &str,
+            _val: &str,
+            _is_init: bool,
+        ) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn get_tidb_table_value(&self, _name: &str) -> Result<String, tidb_base::Error> {
+            Ok(String::new())
+        }
+        fn set_tidb_table_value(
+            &mut self,
+            _name: &str,
+            _val: &str,
+            _comment: &str,
+        ) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn true_card_cost_recalculates_without_mutating_sealed_plan_and_emits_warnings() {
+        use tidb_expression::{Column, new_schema};
+        use tidb_model::{ColumnInfo, TableInfo};
+        use tidb_parser::model::CIStr;
+        use tidb_sessionctx::exprstatic::new_expr_context;
+        use tidb_sessionctx::variable::session::SessionVars;
+        use tidb_statistics::HistColl;
+        use tidb_types::field_type::new_field_type;
+
+        use crate::PhysicalPlanRef;
+        use crate::base::PhysicalPlan;
+        use crate::core::common_plans::{Explain, ExplainFormatTrueCardCost};
+        use crate::core::physical_plans::{PhysicalTableReader, PhysicalTableScan};
+        use crate::core::plan_cache_heap_size::seal_plan;
+        use crate::core::plan_cost_ver2::get_plan_cost;
+        use crate::planctx::PlanCtx;
+        use crate::property::{RootTaskType, StatsInfo};
+        use crate::util::optimizetrace::new_default_plan_cost_option;
+
+        let mut vars = SessionVars::new(Box::new(DummyGlobalAcc));
+        let ctx = PlanCtx::new(&mut vars, new_expr_context(vec![]));
+
+        let col = Arc::new(Column {
+            id: 1,
+            unique_id: 1,
+            ret_type: Arc::new(new_field_type(tidb_base::mysql::TypeLonglong)),
+            ..Default::default()
+        });
+        let schema = new_schema(vec![Arc::clone(&col)]);
+        let col_info = Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("id"),
+            field_type: new_field_type(tidb_base::mysql::TypeLonglong),
+            ..Default::default()
+        });
+        let tbl = Arc::new(TableInfo {
+            id: 10,
+            name: CIStr::new("t"),
+            columns: Some(vec![Arc::clone(&col_info)]),
+            ..Default::default()
+        });
+        let stats = Arc::new(StatsInfo {
+            row_count: 10_000.0,
+            hist_coll: Some(Arc::new(HistColl::default())),
+            ..Default::default()
+        });
+        let mut ts = PhysicalTableScan {
+            table: Arc::clone(&tbl),
+            columns: vec![col_info],
+            tbl_cols: vec![col],
+            db_name: CIStr::new("test"),
+            store_type: TiKV,
+            tbl_col_hists: Some(Arc::new(HistColl::default())),
+            ..Default::default()
+        }
+        .init(&ctx, 0);
+        ts.set_schema(schema.clone());
+        ts.set_stats(Some(Arc::clone(&stats)));
+        let ts_id = ts.id();
+        let ts_ref: PhysicalPlanRef = Arc::new(ts);
+
+        let mut tr = PhysicalTableReader {
+            table_plan: Some(Arc::clone(&ts_ref)),
+            table_plans: vec![Arc::clone(&ts_ref)],
+            store_type: TiKV,
+            ..Default::default()
+        }
+        .init(&ctx, 0);
+        tr.set_schema(schema);
+        tr.set_stats(Some(stats));
+        let tr_id = tr.id();
+        let tr_ref: PhysicalPlanRef = Arc::new(tr);
+
+        // Compute pre-execution (estimated) cost and seal the plan tree (simulating plan cache).
+        let est_cost_before = get_plan_cost(
+            &ctx,
+            tr_ref.as_ref(),
+            RootTaskType,
+            &new_default_plan_cost_option(),
+        )
+        .unwrap();
+        let ts_cost_before = get_plan_cost(
+            &ctx,
+            ts_ref.as_ref(),
+            RootTaskType,
+            &new_default_plan_cost_option(),
+        )
+        .unwrap();
+        seal_plan(tr_ref.as_ref());
+
+        let mut explain = Explain {
+            target_plan: Some(Arc::clone(&tr_ref)),
+            format: ExplainFormatTrueCardCost.to_owned(),
+            analyze: true,
+            ..Default::default()
+        };
+        explain.prepare_schema().unwrap();
+        let deferred = explain.render_result_deferred(&ctx).unwrap();
+
+        // Populate post-execution runtime stats with actual rows = 7 (vs estRows = 10000).
+        let coll = RuntimeStatsColl::new(None);
+        coll.get_basic_runtime_stats(i64::from(tr_id))
+            .record(1000, 7);
+        coll.get_basic_runtime_stats(i64::from(ts_id))
+            .record(500, 7);
+        let mut sc = new_stmt_ctx();
+        sc.runtime_stats_coll = Some(coll);
+        let sc = Arc::new(sc);
+
+        let rows = deferred.finish(&sc, None).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 11);
+        assert_eq!(rows[0][4], "7", "root actRows");
+        assert_eq!(rows[1][4], "7", "scan actRows");
+
+        let recalc_root_cost: f64 = rows[0][2].parse().unwrap();
+        assert!(
+            recalc_root_cost < est_cost_before / 100.0,
+            "true_card_cost ({recalc_root_cost}) must reflect 7 actual rows, not 10000 estimated ({est_cost_before})"
+        );
+        assert!(
+            rows[0][3].contains("7"),
+            "root costFormula should reference true cardinality 7: {}",
+            rows[0][3]
+        );
+        assert!(
+            rows[1][3].contains("scan(7*"),
+            "scan costFormula should reference true cardinality 7: {}",
+            rows[1][3]
+        );
+
+        // Original sealed plan's memos must NOT have been mutated (CLAUDE.md rule 9).
+        assert_eq!(
+            tr_ref.base_physical().cost.lock().plan_cost_ver2.get_cost(),
+            est_cost_before
+        );
+        assert_eq!(
+            ts_ref.base_physical().cost.lock().plan_cost_ver2.get_cost(),
+            ts_cost_before
+        );
+
+        // Verify the 3 calibration warnings on sc.
+        let warns: Vec<String> = sc
+            .get_warnings()
+            .into_iter()
+            .map(|w| w.err.to_string())
+            .collect();
+        assert_eq!(warns.len(), 3, "expected 3 calibration warnings: {warns:?}");
+        assert!(warns[0].starts_with("cost formula: "), "{:?}", warns[0]);
+        assert!(warns[1].starts_with("factor costs: {"), "{:?}", warns[1]);
+        assert!(warns[2].starts_with("factor weights: {"), "{:?}", warns[2]);
+        assert!(warns[1].contains("\"tikv_scan_factor\":"), "{:?}", warns[1]);
+        assert!(warns[2].contains("\"tikv_scan_factor\":"), "{:?}", warns[2]);
+    }
+
+    #[test]
+    fn true_card_cost_non_physical_plan_and_cost_model_v1() {
+        use tidb_base::blocked::blocked_by;
+        use tidb_sessionctx::exprstatic::new_expr_context;
+        use tidb_sessionctx::variable::session::SessionVars;
+
+        use crate::core::common_plans::{Explain, ExplainFormatTrueCardCost};
+        use crate::core::physical_plans::PhysicalTableScan;
+        use crate::planctx::PlanCtx;
+
+        // 1. Non-physical plan (Explain wrapping Explain) appends Go's warning.
+        let mut vars = SessionVars::new(Box::new(DummyGlobalAcc));
+        let ctx = PlanCtx::new(&mut vars, new_expr_context(vec![]));
+        let explain = Explain {
+            target_plan: Some(Arc::new(Explain::default())),
+            format: ExplainFormatTrueCardCost.to_owned(),
+            analyze: true,
+            ..Default::default()
+        };
+        let sc = Arc::new(new_stmt_ctx());
+        let deferred = explain.render_result_deferred(&ctx).unwrap();
+        let _rows = deferred.finish(&sc, None).unwrap();
+        let warns: Vec<String> = sc
+            .get_warnings()
+            .into_iter()
+            .map(|w| w.err.to_string())
+            .collect();
+        assert_eq!(
+            warns,
+            vec!["'explain format=true_card_cost' cannot support this plan"]
+        );
+
+        // 2. Cost model v1 returns EXC.B boundary error at deferred render (build time).
+        let mut vars = SessionVars::new(Box::new(DummyGlobalAcc));
+        vars.cost_model_version = 1;
+        let ctx = PlanCtx::new(&mut vars, new_expr_context(vec![]));
+        let explain = Explain {
+            target_plan: Some(Arc::new(PhysicalTableScan::default())),
+            format: ExplainFormatTrueCardCost.to_owned(),
+            analyze: true,
+            ..Default::default()
+        };
+        let err = explain.render_result_deferred(&ctx).unwrap_err();
+        assert_eq!(blocked_by(&err), Some("EXC.B"), "{err}");
     }
 }
