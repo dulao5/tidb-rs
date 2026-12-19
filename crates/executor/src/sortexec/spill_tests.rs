@@ -233,6 +233,7 @@ async fn drain_two_col_rows(
 
 #[tokio::test]
 async fn unparallel_sort_multi_partition_spill_and_external_merge() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     let (fts, schema) = two_col_schema();
     let (chunks, expected) = gen_chunks_and_expected(&fts, 40, 32, 128);
     // ~250 KiB total data; quota 48 KiB triggers multiple partitions and externalSorting merge.
@@ -274,6 +275,7 @@ async fn unparallel_sort_multi_partition_spill_and_external_merge() {
 
 #[test]
 fn unparallel_sort_readonly_background_spill_mid_scan_and_close_race() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -439,6 +441,7 @@ fn unparallel_sort_readonly_background_spill_mid_scan_and_close_race() {
 
 #[tokio::test]
 async fn parallel_sort_multi_round_spill_and_single_round_spill() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     let (fts, schema) = two_col_schema();
 
     // 1. Multi-round spill (triggers generateResultWithMultiWayMerge).
@@ -525,6 +528,7 @@ async fn parallel_sort_multi_round_spill_and_single_round_spill() {
 /// deadlocks, exact row-for-row sorted output, and zero leaked tracker bytes.
 #[test]
 fn parallel_sort_backpressure_steal_and_no_steal() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let (fts, schema) = two_col_schema();
     let (base_chunks, expected) = gen_chunks_and_expected(&fts, 64, 32, 160);
 
@@ -563,6 +567,7 @@ fn parallel_sort_backpressure_steal_and_no_steal() {
 
 #[tokio::test]
 async fn sort_below_10_percent_threshold_falls_back_to_8175() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     let (fts, schema) = two_col_schema();
 
     for unparallel in [true, false] {
@@ -594,6 +599,7 @@ async fn sort_below_10_percent_threshold_falls_back_to_8175() {
 
 #[tokio::test]
 async fn sort_disk_quota_exceeded_propagates_error_and_cleans_up() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     struct QuotaErrAction {
         base: BaseOOMAction,
     }
@@ -691,6 +697,7 @@ fn sort_partition_small_spill_chunk_size_and_drop_cleanup() {
 /// 3. `SortPartition::get_next_sorted_row` resolves physical indices when child `Chunk` has `sel`.
 #[tokio::test]
 async fn sort_audit_regressions_required_rows_reopen_and_sel() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     let (fts, schema) = two_col_schema();
 
     // 1. external_sorting respects req.required_rows() = 7 (capacity = 64).
@@ -848,6 +855,7 @@ fn sp5a_followup_1_dropped_readonly_spill_job_resets_status() {
 /// and still close all remaining partitions, detach trackers, and close the child executor.
 #[tokio::test]
 async fn sp5a_followup_2_close_continues_cleanup_after_first_error() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     use std::sync::atomic::AtomicBool;
 
     struct TrackCloseChild {
@@ -986,6 +994,7 @@ async fn sp5a_followup_2_close_continues_cleanup_after_first_error() {
 /// from chunk 0 and emitting duplicate rows.
 #[tokio::test]
 async fn sp5a_followup_3a_dropped_next_during_external_sorting_errors_not_duplicates() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     use std::task::{Context, Poll, Waker};
 
     let (fts, schema) = two_col_schema();
@@ -1065,6 +1074,7 @@ async fn sp5a_followup_3a_dropped_next_during_external_sorting_errors_not_duplic
 /// from row 0 and emitting duplicate rows.
 #[test]
 fn sp5a_followup_3b_dropped_next_during_pending_disk_skip_errors_not_duplicates() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     use std::task::{Context, Poll, Waker};
 
     let rt = Runtime::new(RuntimeConfig {
@@ -1163,6 +1173,7 @@ fn sp5a_followup_3b_dropped_next_during_pending_disk_skip_errors_not_duplicates(
 /// and then complete the spill once a slot frees up.
 #[test]
 fn sp5a_followup_5_full_spill_slots_queues_without_blocking_try_action() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -1274,6 +1285,7 @@ fn sp5a_followup_5_full_spill_slots_queues_without_blocking_try_action() {
 /// must fail cleanly on subsequent `next()` (unparallel) and clean up all trackers on `close()`.
 #[tokio::test]
 async fn sp5a_followup_6a_dropped_next_mid_spill_cleans_up() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     use std::task::{Context, Waker};
 
     let (fts, schema) = two_col_schema();
@@ -1315,6 +1327,7 @@ async fn sp5a_followup_6a_dropped_next_mid_spill_cleans_up() {
 /// order and exact row multiset without dropping or duplicating rows.
 #[tokio::test]
 async fn sp5a_followup_6b_equal_keys_preserve_all_rows_and_order() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     let (fts, schema) = two_col_schema();
     let pad = "p".repeat(128);
     let mut chunks = Vec::new();

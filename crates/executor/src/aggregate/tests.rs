@@ -622,6 +622,7 @@ async fn hash_agg_unparallel_empty_input_and_distinct_once() {
 
 #[tokio::test]
 async fn hash_agg_unparallel_spill_action_and_boundary() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     each_kernel(hash_agg_unparallel_spill_action_and_boundary_once).await;
 }
 
@@ -739,6 +740,7 @@ async fn hash_agg_unparallel_spill_action_and_boundary_once() {
 ///   without error, detaching cleanly afterward.
 #[tokio::test]
 async fn hash_agg_action_on_exceed_priority_chains() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     each_kernel(hash_agg_action_on_exceed_priority_chains_once).await;
 }
 
@@ -909,6 +911,7 @@ async fn hash_agg_action_on_exceed_priority_chains_once() {
 /// `next()` on the same executor to panic, and `close()` must leave zero disk bytes behind.
 #[tokio::test]
 async fn hash_agg_unparallel_next_after_interrupted_spill_errors_not_panics() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     use std::future::Future;
     use std::sync::atomic::Ordering;
     use std::task::{Context, Poll, Waker};
@@ -1537,6 +1540,7 @@ async fn hash_agg_parallel_on_single_thread_runtime_once() {
 ///    spilling.
 #[tokio::test]
 async fn hash_agg_parallel_spill_boundary_and_fallback() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     each_kernel(hash_agg_parallel_spill_boundary_and_fallback_once).await;
 }
 
@@ -1669,6 +1673,7 @@ async fn hash_agg_parallel_spill_boundary_and_fallback_once() {
 /// and disk tracker returns to 0 (`D01.10` SP7).
 #[tokio::test]
 async fn hash_agg_parallel_1mib_quota_with_worker_accounts() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     each_kernel(hash_agg_parallel_1mib_quota_with_worker_accounts_once).await;
 }
 
@@ -2825,6 +2830,7 @@ impl Executor for SpillAtSource {
 /// disk (`DataInDiskByChunks`) and restores it in the next round, producing identical rows.
 #[tokio::test]
 async fn unparallel_spill_mode_rows_match_faithful() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     use super::core::HashAggKernel;
     use super::test_util::KERNELS;
 
@@ -2904,6 +2910,7 @@ async fn unparallel_spill_mode_rows_match_faithful() {
 /// unwired from `ctx.session_mem_tracker()` until Part 7.
 #[test]
 fn d0110_sp2_unparallel_hash_agg_spill_steal_and_nosteal() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     use tidb_memory::action::ActionOnExceed;
     use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
 
@@ -3072,6 +3079,7 @@ fn d0110_sp2_unparallel_hash_agg_spill_steal_and_nosteal() {
 /// - Memory and disk trackers return to 0 on `close()`.
 #[test]
 fn d0110_sp7_parallel_hash_agg_spill_steal_and_nosteal_backpressure() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     use std::sync::atomic::AtomicUsize;
     use tidb_base::mysql::{TypeJSON, TypeVarchar};
     use tidb_expression::Constant;
@@ -3339,6 +3347,7 @@ fn d0110_sp7_parallel_hash_agg_spill_steal_and_nosteal_backpressure() {
 /// `JSON_OBJECTAGG(k, NULL)`).
 #[tokio::test]
 async fn d0110_sp7_parallel_hash_agg_spill_issue_1248_1249_parity() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     each_kernel(d0110_sp7_parallel_hash_agg_spill_issue_1248_1249_parity_once).await;
 }
 
@@ -3574,6 +3583,7 @@ async fn d0110_sp7_parallel_hash_agg_spill_issue_1248_1249_parity_once() {
 /// (f) Empty input with `default_val` emits default row without spilling.
 #[tokio::test]
 async fn d0110_sp7_parallel_hash_agg_spill_edge_cases() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     use tidb_memory::action::ActionOnExceed;
 
     let tps = child_types();
@@ -3782,6 +3792,7 @@ async fn d0110_sp7_parallel_hash_agg_spill_edge_cases() {
 ///    `Agg spill encounters an unexpected interface type!`).
 #[tokio::test]
 async fn d0110_sp7_parallel_hash_agg_spill_issue_1248_1249_e2e_parity() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     use tidb_base::mysql::{TypeJSON, TypeTiDBVectorFloat32, TypeVarchar};
     use tidb_types::vector::must_create_vector_float32;
 
@@ -4022,6 +4033,7 @@ async fn d0110_sp7_parallel_hash_agg_spill_issue_1248_1249_e2e_parity() {
 /// the spilled disk container once the spill thread releases the lock.
 #[test]
 fn d0110_sp7_drop_mid_spill_does_not_block_nosteal_worker() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     use std::time::{Duration, Instant};
     use tidb_chunk::chunk_in_disk::new_data_in_disk_by_chunks;
     use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
