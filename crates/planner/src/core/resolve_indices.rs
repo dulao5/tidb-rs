@@ -643,6 +643,23 @@ fn copy_resolved_indices(reader: &mut [Arc<Column>], resolved: &Schema) {
     }
 }
 
+impl crate::core::physical_plans::PhysicalUnionScan {
+    /// ResolveIndices implements Plan interface (`resolve_indices.go:360`).
+    // go: PhysicalUnionScan.ResolveIndices L1 [M-CTX, M-EXPR]
+    pub fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        self.base.resolve_indices(ctx)?;
+        let child = Arc::clone(&self.base.children[0]);
+        for i in 0..self.conditions.len() {
+            let expr = Arc::clone(&self.conditions[i]);
+            self.conditions[i] = expr.resolve_indices(child.schema())?;
+        }
+        if let Some(ref hc) = self.handle_cols {
+            self.handle_cols = Some(hc.resolve_indices(child.schema())?);
+        }
+        Ok(())
+    }
+}
+
 impl PhysicalSelection {
     /// ResolveIndices implements Plan interface.
     // go: PhysicalSelection.ResolveIndices L1 [M-CTX, M-EXPR]
