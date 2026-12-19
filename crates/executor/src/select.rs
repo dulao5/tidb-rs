@@ -1255,14 +1255,12 @@ mod eval_subquery_tests {
 
     #[test]
     fn global_disk_usage_tracker_enforces_quota_on_spill_file() {
+        let _quota = crate::testutil::GlobalDiskQuotaGuard::acquire_blocking(512);
         let dir = std::env::temp_dir().join(format!(
             "tidb-rs-global-disk-tracker-test-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-
-        let prev_limit = GLOBAL_DISK_USAGE_TRACKER.get_bytes_limit();
-        GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(512);
 
         let sess_disk = tidb_memory::disk::new_tracker(tidb_memory::tracker::LabelForSession, -1);
         sess_disk.attach_to(&GLOBAL_DISK_USAGE_TRACKER).unwrap();
@@ -1288,7 +1286,6 @@ mod eval_subquery_tests {
         assert_eq!(op_disk.bytes_consumed(), 0);
         assert_eq!(sess_disk.bytes_consumed(), 0);
         let _ = sess_disk.detach();
-        GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(prev_limit);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

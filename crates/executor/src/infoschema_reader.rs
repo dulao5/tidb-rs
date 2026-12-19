@@ -5474,6 +5474,7 @@ mod tests {
         let dl_tbl = Arc::clone(dl_tbl_ref.meta());
         let cols = dl_tbl.columns.as_ref().unwrap().clone();
 
+        let _obs = crate::testutil::ObserveGlobalsFixture::acquire().await;
         // 1. Without PROCESS privilege: retrieve() fails with 1227.
         let mut r_nopriv =
             DeadlocksTableRetriever::new(Arc::clone(&dl_tbl), cols.clone(), Arc::clone(&is), false);
