@@ -9217,8 +9217,12 @@ impl<'ast> PlanBuilder<'ast> {
 
         // b.isCreateView && tableInfo.TempTableType == model.TempTableLocal: CREATE VIEW (D09.15).
 
-        // tbl.Type().IsVirtualTable(): the tables of the memory databases.
-        if is_mem_db(&db_name.l) {
+        // tbl.Type().IsVirtualTable(): virtual memory tables go to buildMemTable, while
+        // ClusterTable tables (`CLUSTER_*` AllTiDB tables and `TIFLASH_REPLICA`) fall through
+        // into DataSource with `StoreType = kv.TiDB` (Go `logical_plan_builder.go:5109`).
+        let is_cluster_table =
+            tidb_infoschema::cluster::is_cluster_table_by_name(&db_name.o, &table_info.name.o);
+        if is_mem_db(&db_name.l) && !is_cluster_table {
             if tn.table_sample.is_some() {
                 return Err(
                     tidb_expression::errors::ErrInvalidTableSample.gen_with_stack_by_args(
@@ -9478,6 +9482,7 @@ impl<'ast> PlanBuilder<'ast> {
             self.get_select_offset(),
         );
         ds.table = full_tbl_opt;
+        ds.is_cluster_table = is_cluster_table;
         ds.table_as_name = Some(ci(as_name));
         ds.index_hints = ds_index_hints;
         ds.index_merge_hints = index_merge_hints;
@@ -9652,7 +9657,7 @@ impl<'ast> PlanBuilder<'ast> {
         let handle_cols = ds.handle_cols.clone();
         let ds_id = ctx.arena.alloc(Box::new(ds));
         if table_info.temp_table_type == TempTableLocal {
-            return Err(blocked("D06.4", "UnionScan for local temporary table"));
+            return Err(blocked("X", "UnionScan for local temporary table"));
         }
         if dirty || table_info.table_cache_status_type == TableCacheStatusEnable {
             let mut us = crate::logicalop::LogicalUnionScan::init(

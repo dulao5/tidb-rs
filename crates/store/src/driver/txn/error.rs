@@ -30,19 +30,20 @@ pub fn gen_key_exists_error(name: &str, value: &[u8], err: Option<&Error>) -> Er
 
 /// ExtractKeyExistsErrFromHandle returns a ErrKeyExists error from a handle key.
 ///
-/// The write path (a duplicate primary key on insert): needs `tables.FindPrimaryIndex` and
-/// `kv.GenKeyExistsErr`.
-// go: ExtractKeyExistsErrFromHandle L2 (boundary stub, blocked-by:D06.4)
+/// The write path (a duplicate primary key on DML insert/update; sole Go caller is
+/// `tikvTxn.extractKeyExistsErr` at `pkg/store/driver/txn/txn_driver.go:384`): needs
+/// `kv.GenKeyExistsErr` (X); not ported on read-only node per Rule 11.
+// go: ExtractKeyExistsErrFromHandle L2 (boundary stub, blocked-by:X)
 pub fn extract_key_exists_err_from_handle(key: &Key, value: &[u8], tbl_info: &TableInfo) -> Error {
     let _ = (key, value, tbl_info);
-    blocked("D06.4", "duplicate-key errors of the write path")
+    blocked("X", "duplicate-key errors of the write path")
 }
 
 /// ExtractKeyExistsErrFromIndex returns a ErrKeyExists error from a index key.
 ///
-/// The write path (a duplicate unique key on insert): needs
-/// `tables.BuildRowcodecColInfoForIndexColumns`.
-// go: ExtractKeyExistsErrFromIndex L2 (boundary stub, blocked-by:D06.4)
+/// The write/DDL path (duplicate unique key on DML or `ADD UNIQUE INDEX` backfill; Go callers
+/// `txn_driver.go:386` and `ddl/index_merge_tmp.go:59`): not ported on read-only node per Rule 11.
+// go: ExtractKeyExistsErrFromIndex L2 (boundary stub, blocked-by:X)
 pub fn extract_key_exists_err_from_index(
     key: &Key,
     value: &[u8],
@@ -50,7 +51,7 @@ pub fn extract_key_exists_err_from_index(
     index_id: i64,
 ) -> Error {
     let _ = (key, value, tbl_info, index_id);
-    blocked("D06.4", "duplicate-key errors of the write path")
+    blocked("X", "duplicate-key errors of the write path")
 }
 
 /// `extractKeyErr`: the write conflict and retryable errors of a key error, then

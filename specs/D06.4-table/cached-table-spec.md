@@ -243,11 +243,11 @@ pub struct ImmutableKvCache {
        - **`IndexMerge`**：按 Go `pkg/executor/builder.go:1517` 不调用 `handle_cached_table`，直读 TiKV（移除 `build_index_merge_reader:3711` 阻断）。
 4. **防 OOM 安全护栏与 `u32` 偏移边界**：若加载过程中 `raw_kv_bytes > 256 MiB`（其他节点异常绕过 64 MiB 写入限制），中止本次加载、记告警日志并回退直读 TiKV（在 §5 明确登记为与 Go 的差异）；该上限同时保证了 `ImmutableKvCache` 中 `u32` 字节偏移（上限 `4 GiB`）永不溢出。
 
-### 4.2 `#559` 性能验证与后续演进门槛（Part C4）
+### 4.2 `#559` 性能验证与后续演进门槛（Part C4，已完成）
 
-- 在 Part C4 中，基于 C1–C3 的 `ImmutableKvCache` + 既有解码路径，在同环境对照 Go TiDB `v8.5.8` 跑全套缓存表基准测试（`PointGet`、`BatchPointGet`、全表/范围扫描 `TableReader`、二级索引覆盖扫描 `IndexReader`、二级索引回表 `IndexLookUp`、缓存表 `Join`）。
-- 若 `ImmutableKvCache` 借助 Rust 零 GC + 扁平有序数组已全面超越 Go `v8.5.8`，则直接达成 `#559` 并收敛报告，无需增加第二套读路径维护成本。
-- **仅当 C4 实测显示某类查询（如宽范围扫描）仍未达到 `#559` 目标时**，以 C4 实测火焰图和基准数据为依据，另行提交列存缓存（`ColumnarTableCache`）的独立 spec 并评审后实施。
+- Part C4 实测报告见 [`docs/perf/cached-table-benchmark.md`](../../docs/perf/cached-table-benchmark.md)（同机单集群 `tiup playground v8.5.8`、`100.0%` 稳态缓存命中，覆盖 `PointGet` PK/UK、`BatchPointGet`、`range_scan`、`idx_covering`、`idx_lookup`、`IndexJoin`、`full_scan` 与 `full_scan_tbl` 共 9 类查询 × `10k`/`100k` 行 × `t=1`/`t=8`；最终裸机确认待 `.251` 空闲重测）。
+- 经 C4 火焰图/热点定位并补齐 `MemRowsIter::next_batch` 直写 `Chunk`、`EvalContext::type_ctx_ref`、`utc_ref()`、`Constant::eval_int` 参数快路径与 `intern_name` 快路径后，`ImmutableKvCache` 在 **36/36 项指标**上全面超越 Go `v8.5.8`（`tc_100k` `t=8`：`PointGet`/`BatchPointGet` `1.10x–1.13x`、范围/索引/`IndexJoin` `1.17x–1.23x`、全索引扫描 `1.37x`、全表扫描 `1.75x`，冷加载 `3.24x` 更快，RSS 缩小 `3.7x`）。
+- **结论**：已达成 `#559` 目标，**无需另开列存缓存（`ColumnarTableCache`）spec**，保留单一零拷贝 `ImmutableKvCache` 读路径以最小化长期维护成本。
 
 ---
 

@@ -245,6 +245,6 @@ async fn memory_debug_mode_is_a_boundary_stub() {
     let mut b = new_executor_builder(&sctx, None, Arc::new(TelemetryInfo::default()));
     assert!(b.build(&mut sctx, Some(&plan)).await.is_none());
     let err = b.err.expect("an error");
-    assert_eq!(blocked_by(&err), Some("D12.12"), "{err}");
+    assert_eq!(blocked_by(&err), Some("X"), "{err}");
     assert_eq!(counters.built.load(Ordering::SeqCst), 0);
 }
