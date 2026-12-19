@@ -25,7 +25,10 @@ use tidb_kv::kv::{
     MvccWriteDetail, MvccWriteType, Storage,
 };
 use tidb_model::{DBInfo, IndexInfo, PartitionDefinition, TableInfo};
-use tidb_tablecodec::tablecodec::{get_table_handle_key_range, get_table_index_key_range};
+use tidb_tablecodec::tablecodec::{
+    encode_table_prefix, gen_table_record_prefix, get_table_handle_key_range,
+    get_table_index_key_range,
+};
 use tikv_client::metrics::BackoffType;
 use tikv_client::proto::kvrpcpb;
 use tikv_client::{Backoff, TimestampExt};
@@ -190,6 +193,30 @@ impl Helper {
             return Err(errors::new("pd unavailable"));
         }
         Ok(pd_addrs)
+    }
+
+    /// GetPDRegionStats gets the RegionStats by tableID from PD via HTTP API
+    /// (`pkg/store/helper/helper.go:806-824`).
+    // go: Helper.GetPDRegionStats L1
+    pub async fn get_pd_region_stats(
+        &self,
+        table_id: i64,
+        no_index_stats: bool,
+    ) -> Result<PdRegionStats, Error> {
+        let pd_cli = self.try_get_pd_http_client()?;
+        let start_key = if no_index_stats {
+            gen_table_record_prefix(table_id)
+        } else {
+            encode_table_prefix(table_id)
+        };
+        let end_key = start_key.prefix_next();
+        let mut enc_start = Vec::new();
+        encode_bytes(&mut enc_start, &start_key);
+        let mut enc_end = Vec::new();
+        encode_bytes(&mut enc_end, &end_key);
+        pd_cli
+            .get_region_status_by_key_range(&enc_start, &enc_end, false)
+            .await
     }
 
     /// GetMvccByEncodedKeyWithTS gets the MVCC value by the specific encoded key; if a lock is
@@ -642,6 +669,38 @@ impl<'a> PdHttpHelperClient<'a> {
         ))
         .await
     }
+
+    /// `pd.Client.GetRegionByID` (`GET /pd/api/v1/region/id/<id>`).
+    // glue: pd/client/http.GetRegionByID
+    pub async fn get_region_by_id(&self, region_id: u64) -> Result<PdRegionInfo, Error> {
+        self.get_json(&format!("/pd/api/v1/region/id/{region_id}"))
+            .await
+    }
+
+    /// `pd.Client.GetRegionsByStoreID` (`GET /pd/api/v1/regions/store/<store_id>`).
+    // glue: pd/client/http.GetRegionsByStoreID
+    pub async fn get_regions_by_store_id(&self, store_id: u64) -> Result<PdRegionsInfo, Error> {
+        self.get_json(&format!("/pd/api/v1/regions/store/{store_id}"))
+            .await
+    }
+
+    /// `pd.Client.GetRegionStatusByKeyRange` (`GET /pd/api/v1/stats/region?start_key=...&end_key=...[&count]`).
+    // glue: pd/client/http.GetRegionStatusByKeyRange
+    pub async fn get_region_status_by_key_range(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        only_count: bool,
+    ) -> Result<PdRegionStats, Error> {
+        let start_escaped = String::from_utf8_lossy(&query_escape(start_key)).into_owned();
+        let end_escaped = String::from_utf8_lossy(&query_escape(end_key)).into_owned();
+        let path = if only_count {
+            format!("/pd/api/v1/stats/region?start_key={start_escaped}&end_key={end_escaped}&count")
+        } else {
+            format!("/pd/api/v1/stats/region?start_key={start_escaped}&end_key={end_escaped}")
+        };
+        self.get_json(&path).await
+    }
 }
 
 /// PD HTTP `RegionEpoch` (`pd/client/http/types.go`).
@@ -832,6 +891,23 @@ pub struct PdStoresInfo {
     pub count: i64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stores: Vec<PdStoreInfo>,
+}
+
+/// PD HTTP `RegionStats` (`pd/client/http/types.go:312-331`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PdRegionStats {
+    #[serde(default)]
+    pub count: i64,
+    #[serde(default)]
+    pub empty_count: i64,
+    #[serde(default)]
+    pub storage_size: i64,
+    #[serde(default)]
+    pub storage_keys: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub store_leader_count: BTreeMap<u64, i64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub store_peer_count: BTreeMap<u64, i64>,
 }
 
 /// TableInfo stores the information of a table, partition, or index (`helper.TableInfo`).
@@ -2111,5 +2187,242 @@ mod tests {
         assert_eq!(merged.regions[0].id, 2);
         assert_eq!(merged.regions[1].id, 9);
         assert_eq!(merged.regions[1].start_key, "AA");
+    }
+
+    #[tokio::test]
+    async fn csd2b_pd_http_region_peers_and_storage_stats_helpers() {
+        use std::collections::HashMap;
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem, DiagStorage,
+            DiagStoreMeta,
+        };
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+
+        struct MockCsd2bDiagStore {
+            responses: Mutex<HashMap<String, DiagHttpResponse>>,
+            seen_paths: Mutex<Vec<String>>,
+        }
+
+        impl DiagStorage for MockCsd2bDiagStore {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(vec!["http://127.0.0.1:2379".to_owned()]) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                path: &'a str,
+                _headers: &'a [(&'a str, &'a str)],
+                _body: Option<&'a [u8]>,
+                _timeout: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                self.seen_paths.lock().push(path.to_owned());
+                let resp = self
+                    .responses
+                    .lock()
+                    .get(path)
+                    .cloned()
+                    .unwrap_or(DiagHttpResponse {
+                        status: 404,
+                        body: b"not found".to_vec(),
+                    });
+                Box::pin(async move { Ok(resp) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+        }
+
+        impl Storage for MockCsd2bDiagStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "mock-csd2b-diag".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "mock-csd2b-diag".to_owned()
+            }
+            fn describe(&self) -> String {
+                "mock-csd2b-diag".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                Some(self)
+            }
+        }
+
+        let encode_stats_path = |prefix: tidb_kv::Key, only_count: bool| -> String {
+            let end_key = prefix.clone().prefix_next();
+            let mut sk = Vec::new();
+            encode_bytes(&mut sk, &prefix);
+            let mut ek = Vec::new();
+            encode_bytes(&mut ek, &end_key);
+            let start_escaped = String::from_utf8_lossy(&query_escape(&sk)).into_owned();
+            let end_escaped = String::from_utf8_lossy(&query_escape(&ek)).into_owned();
+            if only_count {
+                format!(
+                    "/pd/api/v1/stats/region?start_key={start_escaped}&end_key={end_escaped}&count"
+                )
+            } else {
+                format!("/pd/api/v1/stats/region?start_key={start_escaped}&end_key={end_escaped}")
+            }
+        };
+
+        let table_path = encode_stats_path(encode_table_prefix(100), false);
+        let record_path = encode_stats_path(gen_table_record_prefix(100), false);
+        let count_path = "/pd/api/v1/stats/region?start_key=a&end_key=b&count".to_owned();
+
+        let mut responses = HashMap::new();
+        responses.insert(
+            "/pd/api/v1/region/id/42".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"id":42,"peers":[{"id":43,"store_id":1,"is_learner":false}],"leader":{"id":43,"store_id":1}}"#.to_vec(),
+            },
+        );
+        responses.insert(
+            "/pd/api/v1/regions/store/7".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"count":1,"regions":[{"id":42,"peers":[{"id":43,"store_id":7}]}]}"#
+                    .to_vec(),
+            },
+        );
+        responses.insert(
+            table_path.clone(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"count":3,"empty_count":1,"storage_size":12,"storage_keys":456,"store_leader_count":{"1":2,"2":1},"store_peer_count":{"1":3,"2":3,"3":3}}"#.to_vec(),
+            },
+        );
+        responses.insert(
+            record_path.clone(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"count":1,"empty_count":0,"storage_size":5,"storage_keys":100,"store_leader_count":null,"store_peer_count":null}"#.to_vec(),
+            },
+        );
+        responses.insert(
+            count_path.clone(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"count":9}"#.to_vec(),
+            },
+        );
+
+        let mock = Arc::new(MockCsd2bDiagStore {
+            responses: Mutex::new(responses),
+            seen_paths: Mutex::new(Vec::new()),
+        });
+        let h = Helper::from_storage(Arc::clone(&mock) as Arc<dyn Storage>);
+        let cli = h.try_get_pd_http_client().unwrap();
+
+        let region = cli.get_region_by_id(42).await.unwrap();
+        assert_eq!(region.id, 42);
+        assert_eq!(region.peers.len(), 1);
+
+        let by_store = cli.get_regions_by_store_id(7).await.unwrap();
+        assert_eq!(by_store.count, 1);
+        assert_eq!(by_store.regions[0].peers[0].store_id, 7);
+
+        let only_cnt = cli
+            .get_region_status_by_key_range(b"a", b"b", true)
+            .await
+            .unwrap();
+        assert_eq!(only_cnt.count, 9);
+
+        let full_stats = h.get_pd_region_stats(100, false).await.unwrap();
+        assert_eq!(full_stats.count, 3);
+        assert_eq!(full_stats.empty_count, 1);
+        assert_eq!(full_stats.storage_size, 12);
+        assert_eq!(full_stats.storage_keys, 456);
+        assert_eq!(full_stats.store_peer_count.values().sum::<i64>(), 9);
+
+        let rec_stats = h.get_pd_region_stats(100, true).await.unwrap();
+        assert_eq!(rec_stats.count, 1);
+        assert_eq!(rec_stats.storage_size, 5);
+        assert!(rec_stats.store_peer_count.is_empty());
+
+        let seen = mock.seen_paths.lock().clone();
+        assert_eq!(
+            seen,
+            vec![
+                "/pd/api/v1/region/id/42".to_owned(),
+                "/pd/api/v1/regions/store/7".to_owned(),
+                count_path,
+                table_path,
+                record_path,
+            ]
+        );
     }
 }
