@@ -13,6 +13,7 @@ use tidb_base::{Error, errors as goerrors};
 use tidb_chunk::ColAlloc;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
+use tidb_chunk::serialization as util;
 use tidb_expression::expression::EvalState;
 use tidb_parser::types::FieldType;
 use tidb_types::MyDecimal;
@@ -23,7 +24,7 @@ use tidb_types::json::{BinaryJSON, compare_binary_json};
 use tidb_types::set_type::Set;
 use tidb_types::stringutil;
 use tidb_types::time::{Duration, Time};
-use tidb_types::vector::{VectorFloat32, ZeroVectorFloat32};
+use tidb_types::vector::{VectorFloat32, ZeroVectorFloat32, zero_copy_deserialize_vector_float32};
 
 use super::aggfuncs::{
     AggFunc, AggFuncUpdateContext, BaseAggFunc, MaxMinSlidingWindowAggFunc, PartialResult,
@@ -1448,6 +1449,34 @@ impl AggFunc for MaxMin4VectorFloat32 {
         }
         Ok(())
     }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: Go v8.5.8 omits maxMin4VectorFloat32 spill serializer, silently dropping all rows on parallel HashAgg spill)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4MaxMin<VectorFloat32<'static>>>(partial_result);
+        let buf = spill_helper.clear_and_buf_mut();
+        util::serialize_bool(pr.is_null, buf);
+        util::serialize_bytes_buffer(pr.val.zero_copy_serialize(), buf);
+        chk.append_bytes(self.base.base.col(), buf);
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: deserialize PartialResult4MaxMin<VectorFloat32> on parallel HashAgg restore)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            let pab = helper.next_row_pab()?;
+            let mut pr = self.alloc_partial_result();
+            let dst = partial_result_mut::<PartialResult4MaxMin<VectorFloat32<'static>>>(&mut pr);
+            dst.is_null = util::deserialize_bool(pab);
+            let raw = util::deserialize_bytes_slice(pab);
+            let (vec, _) = zero_copy_deserialize_vector_float32(raw).ok()?;
+            dst.val = vec.clone();
+            Some(pr)
+        })
+    }
 }
 
 /// maxMin4Enum.
@@ -1707,6 +1736,11 @@ impl MaxMin4Set {
 }
 
 // ---------------------------------------------------------------- Sliding MAX / MIN (part W)
+// Note on spill serialization: only `MaxMin4TimeSliding` overrides
+// `SerializePartialResult`/`DeserializePartialResult` explicitly in Go. The other 7
+// `MaxMin4*Sliding` types use `AggFunc`'s default no-op serializer in Rust (rather than
+// inheriting the embedded `maxMin4X` serializer as in Go) — unreachable in practice because
+// sliding-window aggfuncs only run in window executors and never take the hash-agg spill path.
 
 /// `maxMin4IntSliding`.
 #[derive(Clone)]

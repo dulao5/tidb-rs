@@ -259,7 +259,7 @@ impl QueryCtx for CompressionTestCtx {
     fn auth_plugin_for_user(&self, _auth_user: &str, _auth_host: &str) -> Result<String, Error> {
         Ok(mysql::AuthNativePassword.to_owned())
     }
-    fn auth(
+    async fn auth(
         &mut self,
         user: &UserIdentity,
         _auth_data: &[u8],

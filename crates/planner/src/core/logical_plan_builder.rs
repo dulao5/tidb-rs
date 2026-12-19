@@ -6551,7 +6551,9 @@ impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
                 Ok(())
             }
             Err(e)
-                if blocked_by(&e).is_some() || crate::planctx::is_subquery_retry_sentinel(&e) =>
+                if blocked_by(&e).is_some()
+                    || crate::planctx::is_subquery_retry_sentinel(&e)
+                    || crate::planctx::is_stats_load_needs_async_wait(&e) =>
             {
                 Err(e)
             }
@@ -6580,7 +6582,9 @@ impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
                 Ok(())
             }
             Err(e)
-                if blocked_by(&e).is_some() || crate::planctx::is_subquery_retry_sentinel(&e) =>
+                if blocked_by(&e).is_some()
+                    || crate::planctx::is_subquery_retry_sentinel(&e)
+                    || crate::planctx::is_stats_load_needs_async_wait(&e) =>
             {
                 Err(e)
             }
@@ -9273,6 +9277,9 @@ impl<'ast> PlanBuilder<'ast> {
             } else {
                 full_tbl_opt = tbl_ref;
             }
+            if let Some(pt) = &full_tbl_opt {
+                self.partitioned_table.0.push(Arc::clone(pt));
+            }
         } else if !tn.partition_names.is_empty() {
             return Err(ErrPartitionClauseOnNonpartitioned.clone());
         }
@@ -9348,8 +9355,8 @@ impl<'ast> PlanBuilder<'ast> {
 
         if table_info.is_sequence() {
             if tn.table_sample.is_some() {
-                // glue: blocked-by:D02.2 (TABLESAMPLE)
-                return Err(blocked("D02.2", "TABLESAMPLE"));
+                return Err(tidb_expression::errors::ErrInvalidTableSample
+                    .gen_with_stack_by_args(go_args!["Unsupported TABLESAMPLE in sequences"]));
             }
             // When the source is a Sequence, we convert it to a TableDual, as what most databases do.
             return Ok(self.build_table_dual(ctx));
@@ -9524,18 +9531,20 @@ impl<'ast> PlanBuilder<'ast> {
         handle_map.insert(table_info.id, vec![handle_cols]);
         self.handle_helper.push_map(Some(handle_map));
         let mut schema_cols = schema.columns.clone();
+        // NewTableSampleInfo clones the schema set here (computed first: the schema moves).
+        let sample_info = crate::util::tablesampler::new_table_sample_info(
+            tn.table_sample.as_deref(),
+            &schema,
+            &self.partitioned_table,
+        );
         ds.sp.set_schema(Some(schema));
         ds.sp.set_output_names(names);
         // setPreferredStoreType will mark user preferred path, which should be shared by all ds alternative. Here
         // we only mark it for the AllPossibleAccessPaths(since the element inside is shared by PossibleAccessPaths),
         // and the following ds alternative will clone/inherit this mark from DS copying.
         set_preferred_store_type(&mut ds, ctx, self.table_hints().map(Arc::as_ref));
-        if tn.table_sample.is_some() {
-            // ds.SampleInfo = tablesampler.NewTableSampleInfo(tn.TableSample, ...)
-            // glue: blocked-by:D02.2 (TABLESAMPLE)
-            return Err(blocked("D02.2", "TABLESAMPLE"));
-        }
-        self.is_sampling = false;
+        ds.sample_info = sample_info;
+        self.is_sampling = ds.sample_info.is_some();
 
         let origin_col_priv = self.check_col_priv;
         for i in 0..schema_cols.len() {
@@ -10632,6 +10641,7 @@ impl<'ast> PlanBuilder<'ast> {
             col_mapper: HashMap::new(),
             in_straight_join: self.in_straight_join,
             has_partitioned_table: false,
+            partitioned_table: Default::default(),
             handle_helper: std::mem::take(&mut self.handle_helper),
             all_names: Vec::new(),
             hint_processor: Some(Arc::clone(&view_hp)),
@@ -10702,6 +10712,7 @@ impl<'ast> PlanBuilder<'ast> {
                 // table-cache miss) must propagate unmodified without logging or remapping to
                 // 1356 ErrViewInvalid so Session can resolve and retry compilation.
                 if crate::planctx::is_subquery_retry_sentinel(&err)
+                    || crate::planctx::is_stats_load_needs_async_wait(&err)
                     || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
                 {
                     return Err(err);

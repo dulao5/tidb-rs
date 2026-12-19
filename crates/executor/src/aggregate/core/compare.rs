@@ -295,6 +295,14 @@ impl GroupTable for CompareGroupTable {
         FaithfulGroupTable::emit_step(&mut src.faithful, budget, emit)
     }
 
+    // glue: D01.10 SP7 compare-table delegates spill iteration to faithful table
+    fn for_each_group<F>(&self, f: F) -> Result<(), Error>
+    where
+        F: FnMut(&[u8], &[PartialResult]) -> Result<(), Error>,
+    {
+        self.faithful.for_each_group(f)
+    }
+
     // glue: N6 step 2 (compare table)
     fn clear_and_shrink(&mut self) {
         self.faithful.clear_and_shrink();

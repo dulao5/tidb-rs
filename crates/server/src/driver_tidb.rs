@@ -1544,7 +1544,7 @@ impl QueryCtx for TiDBContext {
     }
 
     // glue: QueryCtx.auth
-    fn auth(
+    async fn auth(
         &mut self,
         user: &UserIdentity,
         auth_data: &[u8],
@@ -1581,16 +1581,18 @@ impl QueryCtx for TiDBContext {
             .tls_connection_state
             .as_ref()
             .map(Arc::clone);
-        let info = up.connection_verification(
-            user,
-            &auth_user,
-            &auth_host,
-            auth_data,
-            salt,
-            tls_state.as_deref(),
-            is_unix_socket,
-            None,
-        )?;
+        let info = up
+            .connection_verification_async(
+                user,
+                &auth_user,
+                &auth_host,
+                auth_data,
+                salt,
+                tls_state.as_deref(),
+                is_unix_socket,
+                None,
+            )
+            .await?;
         up.auth_success(&auth_user, &auth_host);
         let default_roles = handle.get().get_default_roles(&auth_user, &auth_host);
         self.session.set_privilege_manager(Some(Arc::new(up)));

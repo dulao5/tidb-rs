@@ -969,6 +969,18 @@ for syms, ct in [("and chain no release", "Chain"), ("and no chain release", "Re
                  ("and no chain", "Default"), ("release", "Release"), ("no release", "Default")]:
     act("CompletionTypeWithinTransaction", syms, "CompletionType::" + ct)
 act("AsOfClause", "asof timestampType Expression", "Box::new(AsOfClause { ts_expr: $3 })")
+# TABLESAMPLE: Go wraps both expressions with ast.NewValueExpr (a ValueExpr stays as is).
+act("TableSampleOpt", "tableSample TableSampleMethodOpt '(' Expression TableSampleUnitOpt ')' RepeatableOpt",
+    "Some(Box::new(TableSample { sample_method: $2, expr: Some($4), sample_clause_unit: $5, repeatable_seed: $7 }))")
+act("TableSampleOpt", "tableSample TableSampleMethodOpt '(' ')' RepeatableOpt",
+    "Some(Box::new(TableSample { sample_method: $2, expr: None, sample_clause_unit: SampleClauseUnitType::Default, repeatable_seed: $5 }))")
+act("TableSampleMethodOpt", "", "SampleMethodType::None")
+act("TableSampleMethodOpt", "system", "SampleMethodType::System")
+act("TableSampleMethodOpt", "bernoulli", "SampleMethodType::Bernoulli")
+act("TableSampleMethodOpt", "regions", "SampleMethodType::TiDBRegion")
+act("TableSampleUnitOpt", "", "SampleClauseUnitType::Default")
+act("TableSampleUnitOpt", "rows", "SampleClauseUnitType::Row")
+act("TableSampleUnitOpt", "percent", "SampleClauseUnitType::Percent")
 
 # --- USE / SET -----------------------------------------------------------------------------------
 act("UseStmt", "use DBName", "Stmt::Use(Box::new(UseStmt { db_name: $2 }))")

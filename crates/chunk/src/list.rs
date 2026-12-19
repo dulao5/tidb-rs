@@ -183,6 +183,32 @@ impl List {
         Ok(())
     }
 
+    /// Returns the unconsumed bytes of the trailing chunk (if grown via `append_row`) plus
+    /// `chk_bytes`, allowing [`crate::RowContainer`] to call `mem_tracker.consume(...)` outside
+    /// its storage lock before calling [`Self::add_preconsumed`].
+    // glue: companion to add_preconsumed (avoids holding RowContainer storage.write() across ActionOnExceed)
+    pub(crate) fn pending_consume_bytes(&self, chk_bytes: i64) -> i64 {
+        let chk_idx = self.chunks.len() as isize - 1;
+        let tail = if self.consumed_idx != chk_idx && chk_idx >= 0 {
+            self.chunks[chk_idx as usize].memory_usage()
+        } else {
+            0
+        };
+        tail + chk_bytes
+    }
+
+    /// Appends a chunk whose memory usage (including any unconsumed tail chunk) has already been
+    /// accounted on `self.mem_tracker` outside any container lock.
+    // glue: lock-free-consume companion for RowContainer::add
+    pub(crate) fn add_preconsumed(&mut self, chk: Chunk) {
+        if chk.num_rows() == 0 {
+            panic!("chunk appended to List should have at least 1 row");
+        }
+        self.consumed_idx = self.chunks.len() as isize;
+        self.length += chk.num_rows();
+        self.chunks.push(chk);
+    }
+
     /// AllocChunk allocates a chunk from the freelist or creates a new one.
     // go: List.AllocChunk L1
     pub fn alloc_chunk(&mut self) -> Result<Chunk, Error> {

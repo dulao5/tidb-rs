@@ -979,6 +979,24 @@ pub trait MvccStorage: Send + Sync {
     ) -> KvFuture<'a, MvccGetByKeyResponse>;
 }
 
+/// The part of client-go's `tikv.Storage` that TiDB reaches by the type assertion
+/// `store.(tikv.Storage)` to read region boundaries (`GetRegionCache().LoadRegionsInKeyRange`,
+/// the TABLESAMPLE region sampler). Exposed from [`Storage::as_region_cache_storage`] so the
+/// executor reads it without the store's client types (`N0`).
+pub trait RegionCacheStorage: Send + Sync {
+    // glue: N0 dependency inversion for client-go tikv.Storage GetRegionCache().LoadRegionsInKeyRange
+    /// `GetRegionCache().LoadRegionsInKeyRange(bo, startKey, endKey)` with
+    /// `bo = tikv.NewBackofferWithVars(context.Background(), maxSleepMs, nil)`: the
+    /// `(StartKey, EndKey)` of every region overlapping `[start_key, end_key)`, in key order.
+    /// The last region's end key (Go's nil) is empty.
+    fn load_regions_in_key_range<'a>(
+        &'a self,
+        max_sleep_ms: isize,
+        start_key: &'a Key,
+        end_key: &'a Key,
+    ) -> KvFuture<'a, Vec<KeyRange>>;
+}
+
 /// A timestamp future (`oracle.Future`): waited once.
 pub type TsFuture = BoxFuture<'static, Result<u64, Error>>;
 
@@ -1137,6 +1155,12 @@ pub trait Storage: Send + Sync {
     fn as_etcd_backend(&self) -> Option<&dyn EtcdBackend> {
         None
     }
+    // glue: N0 dependency inversion for Go `store.(tikv.Storage)` type assertion
+    /// Returns the region cache view if this storage is a TiKV store (`store.(tikv.Storage)`).
+    fn as_region_cache_storage(&self) -> Option<&dyn RegionCacheStorage> {
+        None
+    }
+
     // glue: N0 dependency inversion exposing DiagStorage from TikvStore (D12.13 CSD1)
     /// Returns the read-only cluster diagnostic transport if this storage supports it.
     fn diag_storage(&self) -> Option<&dyn crate::diag::DiagStorage> {

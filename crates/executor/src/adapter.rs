@@ -184,7 +184,7 @@ impl RecordSet {
                 result = exec::close(e).await;
             }
             self.schema = live;
-            if let Err(cte_err) = reset_cte_storage_map(sctx) {
+            if let Err(cte_err) = reset_cte_storage_map(sctx).await {
                 tidb_base::log_error!(
                     "got error when reset cte storage, should check if the spill disk file deleted or not",
                     "error" => &cte_err,
@@ -285,20 +285,27 @@ fn execute_sql_panic_fields<'a>(
 // go-std: errors.Join L1
 /// `resetCTEStorageMap` closes all CTE storage leases registered on the statement context
 /// and clears `StmtCtx.cte_storage_map`.
-// go: resetCTEStorageMap L1 [M-LOCK]
-pub(crate) fn reset_cte_storage_map(sctx: &dyn SessionContext) -> Result<(), Error> {
+// go: resetCTEStorageMap L2 (async close_async drains in-flight ReadOnly background CTE spills before tracker detach [M-LOCK, D01.10 SP8])
+pub(crate) async fn reset_cte_storage_map(sctx: &mut dyn SessionContext) -> Result<(), Error> {
     let Some(raw) = sctx.get_session_vars().stmt_ctx().take_cte_storage_map() else {
         return Ok(());
     };
     let leases = raw
         .downcast::<Vec<std::sync::Weak<crate::cteutil::CteStorageLease>>>()
         .map_err(|_| Error::plain("type assertion for CTEStorageMap failed"))?;
+    let mut first_err: Option<Error> = None;
     for weak in *leases {
-        if let Some(lease) = weak.upgrade() {
-            lease.close()?;
+        if let Some(lease) = weak.upgrade()
+            && let Err(err) = lease.close_async().await
+            && first_err.is_none()
+        {
+            first_err = Some(err);
         }
     }
-    Ok(())
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn join_errors(errs: &[Error]) -> Option<Error> {
@@ -660,7 +667,7 @@ impl ExecStmt {
     ) -> Result<Option<RecordSet>, Error> {
         let mut res = self.exec_inner(sctx).await;
         if let Err(err) = &mut res {
-            let _ = reset_cte_storage_map(sctx);
+            let _ = reset_cte_storage_map(sctx).await;
             if (tidb_base::dbterror::exeerrors::ErrMemoryExceedForQuery.equal(err)
                 || tidb_base::dbterror::exeerrors::ErrMemoryExceedForInstance.equal(err))
                 && let Err(kill_err) = sctx.sql_killer().handle_signal()
@@ -863,15 +870,16 @@ impl ExecStmt {
             }
             let mut r = self.handle_no_delay_executor(sctx, ctx, to_check).await;
             if handled {
-                // Go adapter.go:864-866: explicitly detach from session root (`children` holds
-                // strong `Arc<Tracker>` references, so dropping `StatementContext` does not detach)
-                // and close any CTE storage leases.
-                sctx.get_session_vars().stmt_ctx().detach_mem_disk_tracker();
-                if let Err(cte_err) = reset_cte_storage_map(sctx)
+                // Close any CTE storage leases (awaiting in-flight ReadOnly spills) BEFORE
+                // detaching the statement trackers from the session root.
+                if let Err(cte_err) = reset_cte_storage_map(sctx).await
                     && r.is_ok()
                 {
                     r = Err(cte_err);
                 }
+                // Go adapter.go:864-866: explicitly detach from session root (`children` holds
+                // strong `Arc<Tracker>` references, so dropping `StatementContext` does not detach).
+                sctx.get_session_vars().stmt_ctx().detach_mem_disk_tracker();
             }
             return (handled, r);
         }
@@ -883,12 +891,12 @@ impl ExecStmt {
             // the Projection has two expressions and two columns in the schema, but we should
             // not return the result of the two expressions.
             let mut r = self.handle_no_delay_executor(sctx, ctx, to_check).await;
-            sctx.get_session_vars().stmt_ctx().detach_mem_disk_tracker();
-            if let Err(cte_err) = reset_cte_storage_map(sctx)
+            if let Err(cte_err) = reset_cte_storage_map(sctx).await
                 && r.is_ok()
             {
                 r = Err(cte_err);
             }
+            sctx.get_session_vars().stmt_ctx().detach_mem_disk_tracker();
             return (true, r);
         }
 
@@ -914,7 +922,7 @@ impl ExecStmt {
             r
         } else if let Some(set_exec) = e.as_set_mut() {
             let start = Instant::now();
-            let r = set_exec.next_with_sctx(sctx, &mut chk);
+            let r = set_exec.next_with_sctx(sctx, &mut chk).await;
             self.phase_next_durations[0] += start.elapsed();
             r
         } else if let Some(prep_exec) = e.as_prepare_mut() {

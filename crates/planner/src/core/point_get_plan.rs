@@ -730,14 +730,18 @@ impl PhysicalPlan for BatchPointGetPlan {
         self.names = names;
     }
     /// ExplainInfo implements Plan interface.
-    // go: BatchPointGetPlan.ExplainInfo L1
-    fn explain_info(&self, _ctx: &PlanCtx<'_>) -> String {
-        self.access_object().to_string() + ", " + &self.operator_info(false)
+    // go: BatchPointGetPlan.ExplainInfo L1 [M-CTX]
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        self.access_object().to_string()
+            + ", "
+            + &self.operator_info(false, &ctx.vars.enable_redact_log)
     }
     /// ExplainNormalizedInfo implements Plan interface.
-    // go: BatchPointGetPlan.ExplainNormalizedInfo L1
-    fn explain_normalized_info(&self, _ctx: &PlanCtx<'_>) -> String {
-        self.access_object().normalized_string() + ", " + &self.operator_info(true)
+    // go: BatchPointGetPlan.ExplainNormalizedInfo L1 [M-CTX]
+    fn explain_normalized_info(&self, ctx: &PlanCtx<'_>) -> String {
+        self.access_object().normalized_string()
+            + ", "
+            + &self.operator_info(true, &ctx.vars.enable_redact_log)
     }
     /// GetChildReqProps gets the required property by child index.
     // go: BatchPointGetPlan.GetChildReqProps L1
@@ -912,31 +916,44 @@ impl BatchPointGetPlan {
     }
 
     /// OperatorInfo implements dataAccesser interface.
-    // go: BatchPointGetPlan.OperatorInfo L1
-    pub fn operator_info(&self, normalized: bool) -> String {
-        let mut buffer = String::new();
+    ///
+    /// `enable_redact_log` is `p.SCtx().GetSessionVars().EnableRedactLog` (`M-CTX`).
+    ///
+    /// Difference from Go v8.5.8 (security, ruling R105): the handles are redacted under
+    /// `tidb_redact_log` (`?` for `ON`, `‹h›` for `MARKER`), as `PointGetPlan.OperatorInfo`
+    /// already does; v8.5.8 writes them raw. Ported from the later upstream fix `61069`.
+    // go: BatchPointGetPlan.OperatorInfo L1 [M-CTX]
+    // go-fix: pingcap/tidb@fb99c74752 #61069
+    pub fn operator_info(&self, normalized: bool, enable_redact_log: &str) -> String {
+        let mut buffer: Vec<u8> = Vec::new();
         if self.index_info.is_none() {
             if normalized {
-                buffer.push_str("handle:?, ");
+                buffer.extend_from_slice(b"handle:?, ");
             } else {
-                buffer.push_str("handle:[");
+                let redact_mode = enable_redact_log;
+                let redact_on = redact_mode == RedactLogEnable;
+                buffer.extend_from_slice(b"handle:[");
                 for (i, handle) in self.handles.iter().enumerate() {
                     if i != 0 {
-                        buffer.push(' ');
+                        buffer.push(b' ');
                     }
-                    buffer.push_str(&handle.string());
+                    if redact_on {
+                        buffer.push(b'?');
+                    } else {
+                        redact::write_redact(&mut buffer, handle.string().as_bytes(), redact_mode);
+                    }
                 }
-                buffer.push_str("], ");
+                buffer.extend_from_slice(b"], ");
             }
         }
-        buffer.push_str("keep order:");
-        buffer.push_str(if self.keep_order { "true" } else { "false" });
-        buffer.push_str(", desc:");
-        buffer.push_str(if self.desc { "true" } else { "false" });
+        buffer.extend_from_slice(b"keep order:");
+        buffer.extend_from_slice(if self.keep_order { b"true" } else { b"false" });
+        buffer.extend_from_slice(b", desc:");
+        buffer.extend_from_slice(if self.desc { b"true" } else { b"false" });
         if self.lock {
-            buffer.push_str(", lock");
+            buffer.extend_from_slice(b", lock");
         }
-        buffer
+        String::from_utf8(buffer).expect("operator info is UTF-8")
     }
 
     /// LoadTableStats preloads the stats data for the physical table

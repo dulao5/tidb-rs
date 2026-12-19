@@ -3,8 +3,8 @@
 //! null-safe keys, duplicate keys, `UseOuterToBuild`, other conditions, a full result chunk
 //! in the middle of a probe row — and the worker shell (`hash_join_v1.rs`) as an executor:
 //! several probe workers, a child error on either side, `Close` before / in the middle of
-//! the execution, a drop without `Close`, a re-open, and the memory quota (8175, ruling R51:
-//! no spill action).
+//! the execution, a drop without `Close`, a re-open, and the memory quota (spill to disk when
+//! `EnableTmpStorageOnOOM` is ON; 8175 when OFF).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -244,6 +244,11 @@ impl Case {
     fn out_types(&self) -> Vec<FieldType> {
         match self.join_type {
             JoinType::SemiJoin | JoinType::AntiSemiJoin => side_types(),
+            JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin => {
+                let mut t = side_types();
+                t.push(new_field_type(TypeTiny));
+                t
+            }
             _ => [side_types(), side_types()].concat(),
         }
     }
@@ -333,7 +338,7 @@ fn core_join(sctx: &MockSession, case: &Case, out_cap: usize) -> Vec<String> {
     let mut rc = new_hash_row_container(ctx.stmt.type_ctx(), 1024, h_ctx, side_types());
     let mem = new_tracker(-1, -1);
     let disk = new_tracker(-1, -1);
-    bw.prepare_row_container(&rc, &mem, &disk).unwrap();
+    bw.prepare_row_container(&rc, &mem, &disk, None).unwrap();
     let mut status = Vec::new();
     for chk in build {
         bw.build_hash_table_for_chunk(&ctx_v1, &mut rc, &mut status, &mem, chk.clone())
@@ -1434,14 +1439,17 @@ async fn shell_every_unmatched_rows_scan_holds_a_share_of_the_final_detach() {
     assert_zeroed_and_detached(&sctx, &mem, &disk);
 }
 
-/// Over the statement's quota the build fails with the quota action's error (8175): no
-/// spill action is registered (ruling R51, plan §9.1 decision 2).
+/// Over the session quota with `EnableTmpStorageOnOOM = OFF`, no spill action is registered and
+/// the build fails with the quota action's error (8175).
 #[tokio::test]
 async fn shell_memory_quota_exceeded_without_spill() {
-    let sctx = session();
+    let _off = crate::testutil::TmpStorageOomOffGuard::acquire().await;
+    let mut sctx = session();
+    let sess_tracker = new_tracker(tidb_memory::tracker::LabelForSession, 32 << 10);
+    sess_tracker.set_action_on_exceed(Some(PanicOnExceed::new(Some(sctx.sql_killer()), 0)));
     let stmt_tracker = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
-    stmt_tracker.set_bytes_limit(32 << 10);
-    stmt_tracker.set_action_on_exceed(Some(PanicOnExceed::new(Some(sctx.sql_killer()), 0)));
+    stmt_tracker.attach_to(&sess_tracker).unwrap();
+    sctx.vars.stmt_ctx_mut().disk_tracker = Some(new_tracker(-1, -1));
     let ctx = exec_ctx(&sctx);
     let mut case = Case::new(JoinType::InnerJoin, 1);
     let build: Vec<(Option<i64>, i64)> = (0..20_000).map(|i| (Some(i), i)).collect();
@@ -1454,6 +1462,7 @@ async fn shell_memory_quota_exceeded_without_spill() {
     assert!(stmt_tracker.max_consumed() > 32 << 10);
     b.e.close().await.unwrap();
     assert_eq!(stmt_tracker.bytes_consumed(), 0);
+    assert_eq!(sess_tracker.bytes_consumed(), 0);
 }
 
 type NaajRow = (Option<i64>, Option<i64>, i64);
@@ -1947,5 +1956,715 @@ async fn optimized_hash_join_version_runs_go_v1_joins_on_v1() {
         let mut legacy = session();
         assert!(!legacy.vars.use_hash_join_v2);
         assert!(!build_and_run(&mut legacy, &plan).await.unwrap().is_empty());
+    }
+}
+
+/// D01.10 SP8: HashJoinV1 write-phase spill across all join types (Inner, LeftOuter, RightOuter,
+/// Semi, AntiSemi, LeftOuterSemi, AntiLeftOuterSemi, UseOuterToBuild, and NAAJ), plus early drop
+/// without `Close`, asserting exact row parity, non-zero disk usage, and zero memory/disk leaks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d0110_sp8_hash_join_v1_write_phase_spill_all_join_types() {
+    use tidb_base::mysql::TypeVarchar;
+
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+
+    // Use a 3-column `(k BIGINT, v BIGINT, pad VARCHAR(256))` schema so the build RowContainer
+    // (~350 KiB for 1500 rows with 200-byte payload) dominates the non-spillable hash table
+    // (~40 KiB), matching real SQL tables where spilling RowContainer frees enough memory to stay
+    // below a 128 KiB quota.
+    let wide_types = || {
+        vec![
+            new_field_type(TypeLonglong),
+            new_field_type(TypeLonglong),
+            new_field_type(TypeVarchar),
+        ]
+    };
+    let make_wide_chunks = |rows: &[(Option<i64>, Option<i64>)], pad_byte: u8| -> Vec<Chunk> {
+        let tps = wide_types();
+        let pad = vec![pad_byte; 200];
+        rows.chunks(100)
+            .map(|batch| {
+                let mut chk = new_chunk_with_capacity(&tps, batch.len().max(1));
+                for &(a, b) in batch {
+                    match a {
+                        Some(v) => chk.append_int64(0, v),
+                        None => chk.append_null(0),
+                    }
+                    match b {
+                        Some(v) => chk.append_int64(1, v),
+                        None => chk.append_null(1),
+                    }
+                    chk.append_bytes(2, &pad);
+                }
+                chk
+            })
+            .collect()
+    };
+    let make_wide_exec = |sctx: &MockSession,
+                          jt: JoinType,
+                          build_side: usize,
+                          use_outer_to_build: bool,
+                          is_null_aware: bool,
+                          left_chks: Vec<Chunk>,
+                          right_chks: Vec<Chunk>,
+                          concurrency: usize|
+     -> HashJoinV1Exec {
+        let side_tp = wide_types();
+        let key_tp = if is_null_aware {
+            vec![new_field_type(TypeLonglong), new_field_type(TypeLonglong)]
+        } else {
+            vec![new_field_type(TypeLonglong)]
+        };
+        let out_tp = match jt {
+            JoinType::SemiJoin | JoinType::AntiSemiJoin => side_tp.clone(),
+            JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin => {
+                let mut t = side_tp.clone();
+                t.push(new_field_type(TypeTiny));
+                t
+            }
+            _ => [side_tp.clone(), side_tp.clone()].concat(),
+        };
+        let mk_src = |batches: Vec<Chunk>, id: isize| {
+            Box::new(BatchSource {
+                base: new_base_executor_v2(
+                    &sctx.vars,
+                    &sctx.sql_killer(),
+                    Some(schema_of(&side_tp)),
+                    id,
+                    vec![],
+                ),
+                batches,
+                ptr: 0,
+                err_at: None,
+                flags: Flags::default(),
+                gate: None,
+            })
+        };
+        let left_exec = mk_src(left_chks, 10);
+        let right_exec = mk_src(right_chks, 11);
+        let jctx = joiner_ctx(sctx);
+        let inner_child = if use_outer_to_build {
+            1 - build_side
+        } else {
+            build_side
+        };
+        let defaults = vec![Datum::default(); 3];
+        let (key_idxs, na_key_idxs) = if is_null_aware {
+            (vec![], vec![0, 1])
+        } else {
+            (vec![0], vec![])
+        };
+        let workers: Vec<_> = (0..concurrency)
+            .map(|id| {
+                let joiner = new_joiner(
+                    &jctx,
+                    jt,
+                    inner_child == 0,
+                    &defaults,
+                    vec![],
+                    &side_tp,
+                    &side_tp,
+                    None,
+                    is_null_aware,
+                )
+                .unwrap();
+                ProbeWorkerV1::new(id, key_idxs.clone(), na_key_idxs.clone(), joiner)
+            })
+            .collect();
+        let hj_ctx = HashJoinCtxV1 {
+            sess_ctx: jctx,
+            concurrency,
+            is_null_eq: if is_null_aware { vec![] } else { vec![false] },
+            join_type: jt,
+            is_null_aware,
+            use_outer_to_build,
+            is_outer_join: matches!(jt, JoinType::LeftOuterJoin | JoinType::RightOuterJoin),
+            probe_types: key_tp.clone(),
+            build_types: key_tp,
+            outer_filter: vec![],
+        };
+        let base = new_base_executor(
+            &sctx.vars,
+            &sctx.sql_killer(),
+            Some(schema_of(&out_tp)),
+            1,
+            vec![left_exec, right_exec],
+        );
+        new_hash_join_v1_exec(
+            base,
+            hj_ctx,
+            build_side,
+            BuildWorkerV1::new(key_idxs, na_key_idxs),
+            workers,
+        )
+    };
+    let setup_quota = |quota: i64| {
+        let mut sctx = session();
+        let sess_tracker = new_tracker(tidb_memory::tracker::LabelForSession, quota);
+        sess_tracker.set_action_on_exceed(Some(PanicOnExceed::new(Some(sctx.sql_killer()), 0)));
+        let stmt_mem = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
+        stmt_mem.attach_to(&sess_tracker).unwrap();
+        let stmt_disk = new_tracker(-1, -1);
+        sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+        (sctx, sess_tracker, stmt_mem, stmt_disk)
+    };
+
+    // 1. Standard join types (Inner, LeftOuter, RightOuter, Semi, AntiSemi, LeftOuterSemi,
+    //    AntiLeftOuterSemi, UseOuterToBuild) + NAAJ (AntiSemiJoin, AntiLeftOuterSemiJoin).
+    let build_rows: Vec<(Option<i64>, Option<i64>)> = (0..1500)
+        .map(|i| {
+            let k = if i % 15 == 0 {
+                None
+            } else {
+                Some((i % 200) * 2)
+            };
+            (k, Some(-i))
+        })
+        .collect();
+    let probe_rows: Vec<(Option<i64>, Option<i64>)> = (0..1000)
+        .map(|i| (if i % 17 == 0 { None } else { Some(i % 500) }, Some(i)))
+        .collect();
+    let naaj_build: Vec<(Option<i64>, Option<i64>)> = (0..1500)
+        .map(|i| {
+            let a = if i % 20 == 0 { None } else { Some(i % 200) };
+            let b = if i % 30 == 0 { None } else { Some(i % 100) };
+            (a, b)
+        })
+        .collect();
+    let naaj_probe: Vec<(Option<i64>, Option<i64>)> = (0..400)
+        .map(|i| {
+            let a = if i % 13 == 0 { None } else { Some(i % 250) };
+            let b = if i % 19 == 0 { None } else { Some(i % 120) };
+            (a, b)
+        })
+        .collect();
+
+    let cases = [
+        (JoinType::InnerJoin, 1, false, false),
+        (JoinType::LeftOuterJoin, 1, false, false),
+        (JoinType::RightOuterJoin, 0, false, false),
+        (JoinType::SemiJoin, 1, false, false),
+        (JoinType::AntiSemiJoin, 1, false, false),
+        (JoinType::LeftOuterSemiJoin, 1, false, false),
+        (JoinType::AntiLeftOuterSemiJoin, 1, false, false),
+        (JoinType::LeftOuterJoin, 0, true, false),
+        (JoinType::AntiSemiJoin, 1, false, true),
+        (JoinType::AntiLeftOuterSemiJoin, 1, false, true),
+    ];
+
+    for (jt, build_side, use_outer_to_build, is_null_aware) in cases {
+        let (p_rows, b_rows) = if is_null_aware {
+            (&naaj_probe, &naaj_build)
+        } else {
+            (&probe_rows, &build_rows)
+        };
+        let mk_sides = || {
+            if build_side == 1 {
+                (
+                    make_wide_chunks(p_rows, b'p'),
+                    make_wide_chunks(b_rows, b'b'),
+                )
+            } else {
+                (
+                    make_wide_chunks(b_rows, b'b'),
+                    make_wide_chunks(p_rows, b'p'),
+                )
+            }
+        };
+
+        // Unspilled baseline (no quota limit).
+        let (l_ref, r_ref) = mk_sides();
+        let ref_sctx = session();
+        let ref_ctx = exec_ctx(&ref_sctx);
+        let mut ref_e = make_wide_exec(
+            &ref_sctx,
+            jt,
+            build_side,
+            use_outer_to_build,
+            is_null_aware,
+            l_ref,
+            r_ref,
+            1,
+        );
+        ref_e.open(&ref_ctx).await.unwrap();
+        let (expected_raw, ref_err) = run(&ref_ctx, &mut ref_e).await;
+        assert!(ref_err.is_none(), "baseline {jt:?}: {ref_err:?}");
+        ref_e.close().await.unwrap();
+        let expected = sorted(expected_raw);
+
+        // Spilled run under 128 KiB quota.
+        let (l_sp, r_sp) = mk_sides();
+        let (sctx, sess_tracker, stmt_mem, stmt_disk) = setup_quota(128 << 10);
+        let ctx = exec_ctx(&sctx);
+        let mut e = make_wide_exec(
+            &sctx,
+            jt,
+            build_side,
+            use_outer_to_build,
+            is_null_aware,
+            l_sp,
+            r_sp,
+            2,
+        );
+        e.open(&ctx).await.unwrap();
+        let (rows, err) = run(&ctx, &mut e).await;
+        assert!(
+            err.is_none(),
+            "jt={jt:?} outer_build={use_outer_to_build} naaj={is_null_aware}: {err:?}"
+        );
+        assert_eq!(
+            sorted(rows),
+            expected,
+            "jt={jt:?} outer_build={use_outer_to_build} naaj={is_null_aware}"
+        );
+        assert!(
+            stmt_disk.max_consumed() > 0,
+            "jt={jt:?} outer_build={use_outer_to_build} naaj={is_null_aware}: expected disk > 0"
+        );
+        e.close().await.unwrap();
+        assert_eq!(stmt_disk.bytes_consumed(), 0, "jt={jt:?}");
+        drop(e);
+        assert_eq!(stmt_mem.bytes_consumed(), 0, "jt={jt:?}");
+        assert_eq!(sess_tracker.bytes_consumed(), 0, "jt={jt:?}");
+    }
+
+    // 2. Early Drop without Close while spilled zeroes both memory and disk trackers cleanly.
+    let (sctx, sess_tracker, stmt_mem, stmt_disk) = setup_quota(128 << 10);
+    let ctx = exec_ctx(&sctx);
+    let mut e = make_wide_exec(
+        &sctx,
+        JoinType::InnerJoin,
+        1,
+        false,
+        false,
+        make_wide_chunks(&probe_rows, b'p'),
+        make_wide_chunks(&build_rows, b'b'),
+        2,
+    );
+    let gone = e.last_owner_gone();
+    e.open(&ctx).await.unwrap();
+    let mut chk = exec::new_first_chunk(&e);
+    e.next(&ctx, &mut chk).await.unwrap();
+    assert!(stmt_disk.max_consumed() > 0, "expected spill before drop");
+    drop(e);
+    wait_last_owner_gone(gone).await;
+    assert_eq!(stmt_mem.bytes_consumed(), 0);
+    assert_eq!(sess_tracker.bytes_consumed(), 0);
+    assert_eq!(stmt_disk.bytes_consumed(), 0);
+}
+
+/// D01.10 SP8: HashJoinV1 ReadOnly-phase non-blocking background spill under BOTH
+/// `Topology::Steal` and `Topology::NoSteal`. The build side stays below `tidb_mem_quota_query`
+/// during build (zero write-phase spill), then an external tracker pushes session memory over
+/// quota during probe while the build side is in `ReadOnly` phase: `SpillDiskAction` offloads
+/// via `BlockingPool::try_spawn_blocking` with zero 8175, zero poll-stall, exact row parity,
+/// non-zero disk peak, and zero leaked bytes after `close()`.
+#[test]
+fn d0110_sp8_hash_join_v1_readonly_background_spill_steal_and_nosteal() {
+    use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
+
+    for topology in [Topology::Steal, Topology::NoSteal] {
+        let rt = Runtime::new(RuntimeConfig {
+            topology,
+            worker_threads: 2,
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+        let pool = rt.pool().clone();
+
+        rt.block_on(async move {
+            let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+            let build_rows: Vec<(Option<i64>, i64)> =
+                (0..3000).map(|i| (Some((i % 500) * 2), -i)).collect();
+            let probe_rows: Vec<(Option<i64>, i64)> =
+                (0..6000).map(|i| (Some(i % 1200), i)).collect();
+
+            let mk_case = |concurrency: usize| {
+                let mut case = Case::new(JoinType::InnerJoin, 1);
+                case.left = probe_rows.chunks(200).flat_map(|c| chunks(&[c])).collect();
+                case.right = build_rows.chunks(200).flat_map(|c| chunks(&[c])).collect();
+                case.concurrency = concurrency;
+                case
+            };
+
+            let ref_sctx = session();
+            let expected = sorted(core_join(&ref_sctx, &mk_case(1), 1024));
+
+            // 512 KiB quota: 3000 build rows fit well under quota during build (~160 KiB total:
+            // ~80 KiB RowContainer + ~80 KiB hash table), so zero write-phase spill occurs.
+            let quota: i64 = 512 << 10;
+            let mut sctx = session();
+            let sess_tracker = new_tracker(tidb_memory::tracker::LabelForSession, quota);
+            sess_tracker.set_action_on_exceed(Some(PanicOnExceed::new(Some(sctx.sql_killer()), 0)));
+            let stmt_mem = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
+            stmt_mem.attach_to(&sess_tracker).unwrap();
+            let stmt_disk = new_tracker(-1, -1);
+            sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+            let mut ctx = exec_ctx(&sctx);
+            ctx.pool = Some(pool);
+
+            let mut b = build_exec(&sctx, mk_case(2), None, None);
+            b.e.open(&ctx).await.unwrap();
+
+            let types: Vec<FieldType> =
+                b.e.base()
+                    .meta
+                    .ret_field_types()
+                    .iter()
+                    .map(|t| (**t).clone())
+                    .collect();
+            let mut chk = exec::new_first_chunk(&b.e);
+            let mut out = Vec::new();
+            // First Next triggers build + marks RowContainer ReadOnly, producing first probe batch.
+            b.e.next(&ctx, &mut chk).await.unwrap();
+            assert!(
+                chk.num_rows() > 0,
+                "topology={topology:?}: expected first batch"
+            );
+            assert_eq!(
+                stmt_disk.max_consumed(),
+                0,
+                "topology={topology:?}: build side must fit under quota before probe pressure"
+            );
+            row_strings(&chk, &types, &mut out);
+
+            // Simulate a parent operator (e.g. SortExec) allocating past the session quota while
+            // HashJoinV1 build side is in ReadOnly phase: consumes enough to cross 512 KiB now,
+            // while leaving headroom for the hash table + probe chunks once RowContainer spills.
+            let parent_pressure = new_tracker(999, -1);
+            parent_pressure.attach_to(&sess_tracker).unwrap();
+            let cur = sess_tracker.bytes_consumed();
+            let push = (quota - cur + (16 << 10)).max(quota / 2);
+            parent_pressure.consume(push).unwrap();
+            // Deterministically wait for the spawned ReadOnly background spill to finish so
+            // subsequent probe reads exercise the spilled disk path with zero timing flakes.
+            if let Some(action) = b.e.spill_action_for_test() {
+                action.wait_for_in_flight_async().await;
+            }
+
+            loop {
+                b.e.next(&ctx, &mut chk).await.unwrap();
+                if chk.num_rows() == 0 {
+                    break;
+                }
+                row_strings(&chk, &types, &mut out);
+            }
+
+            assert_eq!(sorted(out), expected, "topology={topology:?}");
+            assert!(
+                stmt_disk.max_consumed() > 0,
+                "topology={topology:?}: expected ReadOnly background spill disk > 0"
+            );
+            b.e.close().await.unwrap();
+            let _ = parent_pressure.replace_bytes_used(0);
+            let _ = parent_pressure.detach();
+            assert_eq!(stmt_mem.bytes_consumed(), 0, "topology={topology:?}");
+            assert_eq!(sess_tracker.bytes_consumed(), 0, "topology={topology:?}");
+            assert_eq!(stmt_disk.bytes_consumed(), 0, "topology={topology:?}");
+        });
+    }
+}
+
+/// D01.10 SP8 (Lucky #1272 review advice): mid-probe forced ReadOnly spill vs in-memory parity
+/// across every HashJoinV1 joiner variant (Inner, LeftOuter, RightOuter, Semi, AntiSemi,
+/// LeftOuterSemi, AntiLeftOuterSemi, UseOuterToBuild, and NAAJ AntiSemi / AntiLeftOuterSemi).
+/// Build completes fully in memory (0 disk bytes), the first probe batch runs in memory, then
+/// external memory pressure forces `RowContainer` into ReadOnly background spill mid-probe and
+/// remaining probe batches read from disk, verifying exact row parity and zero tracker leaks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d0110_sp8_hash_join_v1_mid_probe_forced_spill_all_joiners_parity() {
+    use tidb_base::mysql::TypeVarchar;
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+    let side_tp = vec![
+        new_field_type(TypeLonglong),
+        new_field_type(TypeLonglong),
+        new_field_type(TypeVarchar),
+    ];
+    let make_wide_chunks = |rows: &[(Option<i64>, Option<i64>)], tag: u8| -> Vec<Chunk> {
+        let pad = vec![tag; 128];
+        rows.chunks(64)
+            .map(|batch| {
+                let mut chk = new_chunk_with_capacity(&side_tp, batch.len().max(1));
+                for &(a, b) in batch {
+                    match a {
+                        Some(v) => chk.append_int64(0, v),
+                        None => chk.append_null(0),
+                    }
+                    match b {
+                        Some(v) => chk.append_int64(1, v),
+                        None => chk.append_null(1),
+                    }
+                    chk.append_bytes(2, &pad);
+                }
+                chk
+            })
+            .collect()
+    };
+    let make_wide_exec = |sctx: &MockSession,
+                          join_type: JoinType,
+                          build_side: usize,
+                          use_outer_to_build: bool,
+                          is_null_aware: bool,
+                          left: Vec<Chunk>,
+                          right: Vec<Chunk>,
+                          concurrency: usize| {
+        let mk_src = |batches: Vec<Chunk>, id: isize| {
+            Box::new(BatchSource {
+                base: new_base_executor_v2(
+                    &sctx.vars,
+                    &sctx.sql_killer(),
+                    Some(schema_of(&side_tp)),
+                    id,
+                    vec![],
+                ),
+                batches,
+                ptr: 0,
+                err_at: None,
+                flags: Flags::default(),
+                gate: None,
+            })
+        };
+        let is_outer = matches!(
+            join_type,
+            JoinType::LeftOuterJoin | JoinType::RightOuterJoin
+        );
+        let out_tp = match join_type {
+            JoinType::SemiJoin | JoinType::AntiSemiJoin => side_tp.clone(),
+            JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin => {
+                let mut t = side_tp.clone();
+                t.push(new_field_type(TypeTiny));
+                t
+            }
+            _ => {
+                let mut t = side_tp.clone();
+                t.extend(side_tp.clone());
+                t
+            }
+        };
+        let (key_idxs, na_key_idxs, key_tp) = if is_null_aware {
+            (
+                vec![],
+                vec![0, 1],
+                vec![side_tp[0].clone(), side_tp[1].clone()],
+            )
+        } else {
+            (vec![0], vec![], vec![side_tp[0].clone()])
+        };
+        let jctx = joiner_ctx(sctx);
+        let defaults = vec![Datum::default(); side_tp.len()];
+        let mut workers = Vec::with_capacity(concurrency);
+        for id in 0..concurrency {
+            let joiner = new_joiner(
+                &jctx,
+                join_type,
+                build_side == 0,
+                &defaults,
+                vec![],
+                &side_tp,
+                &side_tp,
+                None,
+                use_outer_to_build,
+            )
+            .unwrap();
+            workers.push(ProbeWorkerV1::new(
+                id,
+                key_idxs.clone(),
+                na_key_idxs.clone(),
+                joiner,
+            ));
+        }
+        let hj_ctx = HashJoinCtxV1 {
+            sess_ctx: jctx,
+            concurrency,
+            is_null_eq: if is_null_aware { vec![] } else { vec![false] },
+            join_type,
+            is_null_aware,
+            use_outer_to_build,
+            is_outer_join: is_outer,
+            probe_types: key_tp.clone(),
+            build_types: key_tp,
+            outer_filter: vec![],
+        };
+        let base = new_base_executor(
+            &sctx.vars,
+            &sctx.sql_killer(),
+            Some(schema_of(&out_tp)),
+            1,
+            vec![mk_src(left, 10), mk_src(right, 11)],
+        );
+        new_hash_join_v1_exec(
+            base,
+            hj_ctx,
+            build_side,
+            BuildWorkerV1::new(key_idxs, na_key_idxs),
+            workers,
+        )
+    };
+
+    let build_rows: Vec<(Option<i64>, Option<i64>)> = (0..1200)
+        .map(|i| {
+            let k = if i % 15 == 0 {
+                None
+            } else {
+                Some((i % 200) * 2)
+            };
+            (k, Some(-i))
+        })
+        .collect();
+    let probe_rows: Vec<(Option<i64>, Option<i64>)> = (0..1600)
+        .map(|i| (if i % 17 == 0 { None } else { Some(i % 500) }, Some(i)))
+        .collect();
+    // Partial-NULL keys `(NULL, b)` and `(a, NULL)` without an all-NULL `(NULL, NULL)` build row,
+    // so NAAJ AntiSemiJoin emits multiple batches and exercises both matched and partial-NULL paths.
+    let naaj_build: Vec<(Option<i64>, Option<i64>)> = (0..1200)
+        .map(|i| {
+            let a = if i % 20 == 1 { None } else { Some(i % 200) };
+            let b = if i % 30 == 2 { None } else { Some(i % 100) };
+            (a, b)
+        })
+        .collect();
+    let naaj_probe: Vec<(Option<i64>, Option<i64>)> = (0..1600)
+        .map(|i| {
+            let a = if i % 13 == 0 { None } else { Some(i % 250) };
+            let b = if i % 19 == 0 { None } else { Some(i % 120) };
+            (a, b)
+        })
+        .collect();
+
+    let cases = [
+        (JoinType::InnerJoin, 1, false, false),
+        (JoinType::LeftOuterJoin, 1, false, false),
+        (JoinType::RightOuterJoin, 0, false, false),
+        (JoinType::SemiJoin, 1, false, false),
+        (JoinType::AntiSemiJoin, 1, false, false),
+        (JoinType::LeftOuterSemiJoin, 1, false, false),
+        (JoinType::AntiLeftOuterSemiJoin, 1, false, false),
+        (JoinType::LeftOuterJoin, 0, true, false),
+        (JoinType::AntiSemiJoin, 1, false, true),
+        (JoinType::AntiLeftOuterSemiJoin, 1, false, true),
+    ];
+
+    // Generous quota (4 MiB) so build stays 100% in memory; then external pressure crosses it mid-probe.
+    let quota: i64 = 4 << 20;
+    for (jt, build_side, use_outer_to_build, is_null_aware) in cases {
+        let (p_rows, b_rows) = if is_null_aware {
+            (&naaj_probe, &naaj_build)
+        } else {
+            (&probe_rows, &build_rows)
+        };
+        let mk_sides = || {
+            if build_side == 1 {
+                (
+                    make_wide_chunks(p_rows, b'p'),
+                    make_wide_chunks(b_rows, b'b'),
+                )
+            } else {
+                (
+                    make_wide_chunks(b_rows, b'b'),
+                    make_wide_chunks(p_rows, b'p'),
+                )
+            }
+        };
+
+        // In-memory baseline.
+        let (l_ref, r_ref) = mk_sides();
+        let ref_sctx = session();
+        let ref_ctx = exec_ctx(&ref_sctx);
+        let mut ref_e = make_wide_exec(
+            &ref_sctx,
+            jt,
+            build_side,
+            use_outer_to_build,
+            is_null_aware,
+            l_ref,
+            r_ref,
+            1,
+        );
+        ref_e.open(&ref_ctx).await.unwrap();
+        let (expected_raw, ref_err) = run(&ref_ctx, &mut ref_e).await;
+        assert!(ref_err.is_none(), "baseline {jt:?}: {ref_err:?}");
+        ref_e.close().await.unwrap();
+        let expected = sorted(expected_raw);
+
+        // Mid-probe forced ReadOnly spill run.
+        let (l_sp, r_sp) = mk_sides();
+        let mut sctx = session();
+        sctx.vars.init_chunk_size = 64;
+        sctx.vars.max_chunk_size = 64;
+        let sess_tracker = new_tracker(tidb_memory::tracker::LabelForSession, quota);
+        sess_tracker.set_action_on_exceed(Some(PanicOnExceed::new(Some(sctx.sql_killer()), 0)));
+        let stmt_mem = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
+        stmt_mem.attach_to(&sess_tracker).unwrap();
+        let stmt_disk = new_tracker(-1, -1);
+        sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+        let ctx = exec_ctx(&sctx);
+        let mut e = make_wide_exec(
+            &sctx,
+            jt,
+            build_side,
+            use_outer_to_build,
+            is_null_aware,
+            l_sp,
+            r_sp,
+            2,
+        );
+        e.open(&ctx).await.unwrap();
+
+        let types: Vec<FieldType> = e
+            .base()
+            .meta
+            .ret_field_types()
+            .iter()
+            .map(|t| (**t).clone())
+            .collect();
+        let mut chk = exec::new_first_chunk(&e);
+        let mut out = Vec::new();
+        // First batch runs with RowContainer in memory (0 disk bytes).
+        e.next(&ctx, &mut chk).await.unwrap();
+        assert!(
+            chk.num_rows() > 0,
+            "jt={jt:?} outer_build={use_outer_to_build} naaj={is_null_aware}: expected first batch"
+        );
+        assert_eq!(
+            stmt_disk.max_consumed(),
+            0,
+            "jt={jt:?} outer_build={use_outer_to_build} naaj={is_null_aware}: build must stay in memory"
+        );
+        row_strings(&chk, &types, &mut out);
+
+        // Force ReadOnly background spill mid-probe and wait deterministically for it to finish.
+        let parent_pressure = new_tracker(999, -1);
+        parent_pressure.attach_to(&sess_tracker).unwrap();
+        let push = (quota - sess_tracker.bytes_consumed() + (16 << 10)).max(quota / 2);
+        parent_pressure.consume(push).unwrap();
+        if let Some(action) = e.spill_action_for_test() {
+            action.wait_for_in_flight_async().await;
+        }
+
+        // Drain remaining probe batches (and unmatched build scan if UseOuterToBuild) from disk.
+        loop {
+            e.next(&ctx, &mut chk).await.unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            row_strings(&chk, &types, &mut out);
+        }
+
+        assert_eq!(
+            sorted(out),
+            expected,
+            "jt={jt:?} outer_build={use_outer_to_build} naaj={is_null_aware}: mid-probe spill parity"
+        );
+        assert!(
+            stmt_disk.max_consumed() > 0,
+            "jt={jt:?} outer_build={use_outer_to_build} naaj={is_null_aware}: expected mid-probe disk > 0"
+        );
+        e.close().await.unwrap();
+        let _ = parent_pressure.replace_bytes_used(0);
+        let _ = parent_pressure.detach();
+        drop(e);
+        assert_eq!(stmt_disk.bytes_consumed(), 0, "jt={jt:?}");
+        assert_eq!(stmt_mem.bytes_consumed(), 0, "jt={jt:?}");
+        assert_eq!(sess_tracker.bytes_consumed(), 0, "jt={jt:?}");
     }
 }

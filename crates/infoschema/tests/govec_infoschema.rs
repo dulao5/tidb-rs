@@ -9,6 +9,10 @@
 //! nil and empty slices compare equal).
 //!
 //! `GOVEC_INFOSCHEMA_FILES` (comma-separated paths) replays extra-seed artifacts as well.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::collections::BTreeMap;
 use std::io::Read;

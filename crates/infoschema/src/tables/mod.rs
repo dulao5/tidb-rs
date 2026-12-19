@@ -6,13 +6,15 @@
 //!
 //! Not here: the record mutations and their helpers (`AddRecord`, `UpdateRecord`,
 //! `RemoveRecord`, handle allocation, duplicate-key errors, sequences) — permanent exemption
-//! "write path"; and part 2: partitioned / cached / temporary tables (`newPartitionedTable`,
-//! `newCachedTable`, `TempTableFromMeta` are boundary stubs below), `IterRecords`,
-//! `BuildPartitionTableScanFromInfos`. Check constraints (`table.LoadCheckConstraint`) are
-//! enforced only by writes: `TableFromMeta` does not load them (D06.4 spec §4).
+//! "write path"; and remaining part-2 items: temporary tables (`TempTableFromMeta` is a
+//! boundary stub below), `IterRecords`, `BuildPartitionTableScanFromInfos`. Check constraints
+//! (`table.LoadCheckConstraint`) are enforced only by writes: `TableFromMeta` does not load them
+//! (D06.4 spec §4).
 
+pub mod cache;
 pub mod index;
 pub mod partition;
+pub mod state_remote;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -267,7 +269,7 @@ pub fn mock_table_from_meta(tbl_info: Arc<TableInfo>) -> Option<TableRef> {
 
     let mut t = init_table_common(&tbl_info, tbl_info.id, columns, Allocators::default());
     if tbl_info.table_cache_status_type != TableCacheStatusDisable {
-        return new_cached_table(t).ok();
+        return cache::new_cached_table(t).ok();
     }
     if tbl_info.get_partition_info().is_none() {
         if init_table_indices(&mut t).is_err() {
@@ -282,8 +284,7 @@ pub fn mock_table_from_meta(tbl_info: Arc<TableInfo>) -> Option<TableRef> {
 /// TableFromMeta creates a Table instance from model.TableInfo.
 ///
 /// Check constraints are not loaded (module docs). Partitioned tables are built by
-/// [`partition::new_partitioned_table`]; cached tables return the part-2 stub
-/// [`new_cached_table`].
+/// [`partition::new_partitioned_table`]; cached tables are built by [`cache::new_cached_table`].
 // go: TableFromMeta L2 (check constraints are not loaded: write path)
 pub fn table_from_meta(allocs: Allocators, tbl_info: Arc<TableInfo>) -> Result<TableRef, Error> {
     if tbl_info.state == StateNone {
@@ -346,7 +347,7 @@ pub fn table_from_meta(allocs: Allocators, tbl_info: Arc<TableInfo>) -> Result<T
     if tbl_info.get_partition_info().is_none() {
         init_table_indices(&mut t)?;
         if tbl_info.table_cache_status_type != TableCacheStatusDisable {
-            return new_cached_table(t);
+            return cache::new_cached_table(t);
         }
         return Ok(Arc::new(t));
     }
@@ -450,124 +451,6 @@ pub(crate) fn init_table_common_with_indices_slice(
     init_table_indices_with_slice(&mut t, indices)?;
     Ok(t)
 }
-
-/// The table of a cached table (`cache.go` `newCachedTable`, part 2): a [`CachedTable`]
-/// marker without the cache (`Init`, `TryReadFromCache`, ... come with part 2).
-// glue: stub, blocked-by:D06.4 (part 2: newCachedTable, cache.go)
-fn new_cached_table(tbl: TableCommon) -> Result<TableRef, Error> {
-    Ok(Arc::new(CachedTableStub(tbl)))
-}
-
-/// See [`new_cached_table`].
-// glue: stub, blocked-by:D06.4 (part 2: cachedTable)
-pub struct CachedTableStub(TableCommon);
-
-/// The `Table` methods of the part-2 stubs: Go's `partitionedTable` and `cachedTable` embed
-/// `TableCommon`.
-macro_rules! embed_table_common {
-    ($t:ty) => {
-        impl Table for $t {
-            // glue: embedded TableCommon.Cols
-            fn cols(&self) -> &[ColumnRef] {
-                self.0.cols()
-            }
-            // glue: embedded TableCommon.VisibleCols
-            fn visible_cols(&self) -> &[ColumnRef] {
-                self.0.visible_cols()
-            }
-            // glue: embedded TableCommon.HiddenCols
-            fn hidden_cols(&self) -> &[ColumnRef] {
-                self.0.hidden_cols()
-            }
-            // glue: embedded TableCommon.WritableCols
-            fn writable_cols(&self) -> &[ColumnRef] {
-                self.0.writable_cols()
-            }
-            // glue: embedded TableCommon.DeletableCols
-            fn deletable_cols(&self) -> &[ColumnRef] {
-                self.0.deletable_cols()
-            }
-            // glue: embedded TableCommon.FullHiddenColsAndVisibleCols
-            fn full_hidden_cols_and_visible_cols(&self) -> &[ColumnRef] {
-                self.0.full_hidden_cols_and_visible_cols()
-            }
-            // glue: embedded TableCommon.Indices
-            fn indices(&self) -> &[IndexRef] {
-                self.0.indices()
-            }
-            // glue: embedded TableCommon.DeletableIndices
-            fn deletable_indices(&self) -> &[IndexRef] {
-                self.0.deletable_indices()
-            }
-            // glue: embedded TableCommon.RecordPrefix
-            fn record_prefix(&self) -> &Key {
-                self.check_record_prefix();
-                self.0.record_prefix()
-            }
-            // glue: embedded TableCommon.IndexPrefix
-            fn index_prefix(&self) -> &Key {
-                self.0.index_prefix()
-            }
-            // glue: embedded TableCommon.Allocators
-            fn allocators(&self) -> Allocators {
-                self.0.allocators()
-            }
-            // glue: embedded TableCommon.Meta
-            fn meta(&self) -> &Arc<TableInfo> {
-                self.0.meta()
-            }
-            // glue: embedded TableCommon.Type
-            fn type_(&self) -> Type {
-                self.0.type_()
-            }
-            // glue: embedded TableCommon.GetPartitionedTable
-            fn get_partitioned_table(&self) -> Option<&dyn PartitionedTable> {
-                self.partitioned()
-            }
-            // glue: type assertion t.(table.PhysicalTable) (M-IFACE)
-            fn as_physical_table(&self) -> Option<&dyn PhysicalTable> {
-                Some(self)
-            }
-            // glue: type assertion t.(table.CachedTable) (M-IFACE)
-            fn as_cached_table(&self) -> Option<&dyn CachedTable> {
-                self.cached()
-            }
-            // glue: A3
-            fn mem_size(&self) -> u64 {
-                self.0.mem_size()
-            }
-            // glue: type assertion (M-IFACE)
-            fn as_any(&self) -> &dyn std::any::Any {
-                self
-            }
-        }
-
-        impl PhysicalTable for $t {
-            // glue: embedded TableCommon.GetPhysicalID
-            fn get_physical_id(&self) -> i64 {
-                self.0.get_physical_id()
-            }
-        }
-    };
-}
-
-embed_table_common!(CachedTableStub);
-
-impl CachedTableStub {
-    // glue: a cached table reads its own record prefix (no check)
-    fn check_record_prefix(&self) {}
-
-    // glue: cachedTable embeds TableCommon: GetPartitionedTable is nil
-    fn partitioned(&self) -> Option<&dyn PartitionedTable> {
-        None
-    }
-    // glue: stub, blocked-by:D06.4 (part 2: cachedTable)
-    fn cached(&self) -> Option<&dyn CachedTable> {
-        Some(self)
-    }
-}
-
-impl CachedTable for CachedTableStub {}
 
 /// FindPrimaryIndex uses to find primary index in tableInfo.
 // go: FindPrimaryIndex L1

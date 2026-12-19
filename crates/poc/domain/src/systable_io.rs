@@ -10,6 +10,10 @@
 //! mutation without assertion under any `tidb_txn_assertion_level`), and the PD
 //! GlobalConfig write (no GlobalConfig API in the fork: [`EtcdNotifier::global_config_put`]
 //! returns an error, which the writer logs as Go logs a failed sync).
+#![expect(
+    clippy::disallowed_methods,
+    reason = "SET GLOBAL I/O: called only from a blocking-pool or plain thread, never a runtime worker (module doc)"
+)]
 
 use std::collections::HashMap;
 use std::sync::Arc;
