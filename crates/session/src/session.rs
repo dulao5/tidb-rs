@@ -131,6 +131,8 @@ pub struct SessCtx {
     mem_exceed_log_hook: tidb_memory::action::LogHook,
     /// Lock-free `ProcessInfo` slot shared with `ServerSessionManager`.
     pub(crate) process_info: Arc<ArcSwapOption<ProcessInfo>>,
+    /// Per-session cursor tracker (`session.cursorTracker`) for detached lazy cursors.
+    pub(crate) cursor_tracker: Arc<dyn tidb_sessionctx::cursor::Tracker>,
     store: Arc<dyn Storage>,
     /// Pre-built `KVStorePropProvider` for `self.store` (immutable for the session lifetime),
     /// reused across every `ExprContext` built by this session.
@@ -2358,7 +2360,7 @@ impl SessionCore {
 
     /// SetProcessInfo sets the process info of the session (SHOW PROCESSLIST, KILL, the
     /// expensive query checker).
-    // go: session.SetProcessInfo L2 (omits PlanExplainRows/RunawayChecker/CursorTracker fields not yet on ProcessInfo)
+    // go: session.SetProcessInfo L2 (omits PlanExplainRows/RunawayChecker fields not yet on ProcessInfo)
     pub fn set_process_info(
         &mut self,
         sql: &str,
@@ -2424,6 +2426,14 @@ impl SessionCore {
             session_enabled_rate_limit_action: vars.enabled_rate_limit_action,
             session_mem_quota_query: vars.mem_quota_query,
         };
+        let mut cursor_start_ts = Vec::new();
+        self.sctx.cursor_tracker.range_cursor(&mut |h| {
+            let ts = h.get_state().start_ts;
+            if ts != 0 {
+                cursor_start_ts.push(ts);
+            }
+            true
+        });
         let pi = ProcessInfo {
             id: vars.connection_id,
             user,
@@ -2441,7 +2451,8 @@ impl SessionCore {
             resource_group_name: sc.resource_group_name.clone(),
             cur_txn_start_ts,
             cur_txn_create_time,
-            cursor_start_ts: Vec::new(),
+            cursor_start_ts,
+            cursor_tracker: Some(Arc::clone(&self.sctx.cursor_tracker)),
             expensive_log_time: AtomicUnixTime::none(),
             expensive_txn_log_time: AtomicUnixTime::from_option(
                 old_pi
@@ -3906,6 +3917,7 @@ impl Session {
                     session_manager: None,
                     mem_exceed_log_hook: build_mem_exceed_log_hook(None),
                     process_info: Arc::new(ArcSwapOption::empty()),
+                    cursor_tracker: Arc::new(tidb_sessionctx::cursor::new_tracker()),
                     kv_store_prop: crate::sessionexpr::new_kv_store_prop(Arc::clone(&store)),
                     cached_current_db: parking_lot::Mutex::new(initial_db),
                     cached_expr_ctx: parking_lot::Mutex::new(None),
@@ -4369,6 +4381,12 @@ impl Session {
     // go: session.ShowProcess L1
     pub fn show_process(&self) -> Option<Arc<ProcessInfo>> {
         self.core.show_process_info()
+    }
+
+    /// GetCursorTracker returns the internal `cursor.Tracker`.
+    // go: session.GetCursorTracker L1
+    pub fn get_cursor_tracker(&self) -> Arc<dyn tidb_sessionctx::cursor::Tracker> {
+        Arc::clone(&self.core.sctx.cursor_tracker)
     }
 
     /// `session.TxnInfo` (`pkg/session/session.go:473`): returns a read-only copy of the active

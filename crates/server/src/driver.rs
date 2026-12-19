@@ -87,6 +87,16 @@ pub trait IDriver: Send + Sync {
     ) -> Result<Box<dyn QueryCtx>, Error>;
 }
 
+/// Outcome of [`ResultSet::try_detach`] (`pkg/server/internal/resultset/resultset.go:41`).
+pub enum TryDetachResult {
+    /// Not detachable; caller may fall back to eager execution using the original result set.
+    NotDetached,
+    /// Detached into a session-independent result set (autocommit statement already finished).
+    Detached(Box<dyn ResultSet>),
+    /// Detached, but `finishStmt` failed; original result set is consumed and must not be reused.
+    DetachedFinishFailed(Error),
+}
+
 /// Streaming row source returned by statement execution.
 ///
 /// Methods receive the owning [`QueryCtx`] per call so implementations backed by
@@ -130,6 +140,13 @@ pub trait ResultSet: Send {
     // glue: Go type assertion `rs.(resultset.CursorResultSet)` in writeResultSet
     fn as_cursor_mut(&mut self) -> Option<&mut dyn CursorResultSet> {
         None
+    }
+
+    /// Attempts to detach this result set from the session for lazy cursor fetch
+    /// (`pkg/server/internal/resultset/resultset.go:41`).
+    // glue: trait method for ResultSet.TryDetach
+    async fn try_detach(&mut self, _ctx: &mut dyn QueryCtx) -> Result<TryDetachResult, Error> {
+        Ok(TryDetachResult::NotDetached)
     }
 
     /// Returns a direct materialized row serializer when rows are already in memory, skipping
@@ -731,10 +748,22 @@ pub trait QueryCtx: Send {
         -1
     }
 
+    /// Returns `@@tidb_init_chunk_size`.
+    // glue: QueryCtx init_chunk_size accessor
+    fn init_chunk_size(&self) -> usize {
+        32
+    }
+
     /// Returns `@@tidb_max_chunk_size`.
     // glue: QueryCtx max_chunk_size accessor
     fn max_chunk_size(&self) -> usize {
         1024
+    }
+
+    /// Returns `@@tidb_enable_lazy_cursor_fetch`.
+    // glue: QueryCtx enable_lazy_cursor_fetch accessor
+    fn enable_lazy_cursor_fetch(&self) -> bool {
+        false
     }
 
     /// Prepares session state at the start of `COM_STMT_FETCH` (resetting start time,

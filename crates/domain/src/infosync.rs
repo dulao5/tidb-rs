@@ -2058,6 +2058,15 @@ impl InfoSyncer {
                     min_start_ts = cursor_ts;
                 }
             }
+            if let Some(tracker) = &info.cursor_tracker {
+                tracker.range_cursor(&mut |handle| {
+                    let cursor_ts = handle.get_state().start_ts;
+                    if cursor_ts > start_ts_lower_limit && cursor_ts < min_start_ts {
+                        min_start_ts = cursor_ts;
+                    }
+                    true
+                });
+            }
         }
 
         // Optional transition hook (PoC MinStartTsTracker): clone Arc and release read lock

@@ -15,9 +15,10 @@ use tidb_planner::core::plan_cache_utils::PlanCacheStmtRef;
 
 use crate::conn::{ClientConn, should_install_connection_alive_during_execute};
 use crate::cursor::{
-    CursorResultSet, CursorRowContainer, CursorRowContainerReader, wrap_with_row_container_cursor,
+    CursorResultSet, CursorRowContainer, CursorRowContainerReader, wrap_with_lazy_cursor,
+    wrap_with_row_container_cursor,
 };
-use crate::driver::{PreparedStatement, ResultSet};
+use crate::driver::{PreparedStatement, ResultSet, TryDetachResult};
 use crate::dump;
 use crate::params::parse_binary_params;
 use crate::parse;
@@ -500,20 +501,30 @@ impl ClientConn {
         (false, Ok(()))
     }
 
-    /// Opens an eager server-side cursor on `stmt` for `rs`, materializing all rows into an
+    /// Opens a server-side cursor on `stmt` for `rs`: tries lazy cursor fetch when
+    /// `@@tidb_enable_lazy_cursor_fetch` is `ON`, falling back to eager materialization into an
     /// in-memory [`CursorRowContainer`] (tracked by the session `MemTracker`) and closing `rs`
     /// (`conn_stmt.go:373-460`).
-    ///
-    /// Lazy cursor fetch (`tidb_enable_lazy_cursor_fetch`) behaves as `OFF` until `D12.12`
-    /// implements `ExecStmtResult::TryDetach`, and cursor disk spill is deferred until
-    /// `D01.10` ports `chunk.ListInDisk` (see `docs/compatibility.md`).
-    // go: clientConn.executeWithCursor L2 (omits lazy cursor path until D12.12 implements ExecStmtResult::TryDetach)
+    // go: clientConn.executeWithCursor L1
     pub async fn execute_with_cursor(
         &mut self,
         stmt: &mut dyn PreparedStatement,
         mut rs: Box<dyn ResultSet>,
         mut stmt_detail: Option<&mut StmtExecDetails>,
     ) -> Result<(), Error> {
+        if self
+            .ctx
+            .as_deref()
+            .is_some_and(|ctx| ctx.enable_lazy_cursor_fetch())
+        {
+            let (ok, err) = self
+                .execute_with_lazy_cursor(stmt, &mut *rs, stmt_detail.as_deref_mut())
+                .await;
+            if ok {
+                return err;
+            }
+        }
+
         self.init_result_encoder();
 
         let (field_types, max_chunk_size, mem_root) = {
@@ -625,7 +636,53 @@ impl ClientConn {
         Ok(())
     }
 
-    // go-exception: D12.12 clientConn.executeWithLazyCursor (ExecStmtResult::try_detach is blocked-by:D12.12)
+    /// Attempts to detach `rs` and open a lazy server-side cursor (`conn_stmt.go:466-476`).
+    ///
+    /// Returns `(false, _)` if `rs` could not be detached and remains usable for eager cursor fetch,
+    /// or `(true, res)` if detachment consumed `rs` (in which case the caller must not reuse or
+    /// close `rs`).
+    // go: clientConn.executeWithLazyCursor L1
+    pub async fn execute_with_lazy_cursor(
+        &mut self,
+        stmt: &mut dyn PreparedStatement,
+        rs: &mut dyn ResultSet,
+        stmt_detail: Option<&mut StmtExecDetails>,
+    ) -> (bool, Result<(), Error>) {
+        let detach_res = {
+            let Some(ctx) = self.ctx.as_deref_mut() else {
+                return (false, Err(errors::new("clientConn has no QueryCtx")));
+            };
+            rs.try_detach(ctx).await
+        };
+        let mut drs = match detach_res {
+            Ok(TryDetachResult::NotDetached) => return (false, Ok(())),
+            Ok(TryDetachResult::Detached(drs)) => drs,
+            Ok(TryDetachResult::DetachedFinishFailed(err)) => return (true, Err(err)),
+            Err(err) => return (false, Err(err)),
+        };
+
+        let (field_types, init_chunk_size, max_chunk_size) = {
+            let Some(ctx) = self.ctx.as_deref() else {
+                return (true, Err(errors::new("clientConn has no QueryCtx")));
+            };
+            let fts = match drs.field_types(ctx) {
+                Ok(fts) => fts,
+                Err(err) => {
+                    if let Some(ctx_mut) = self.ctx.as_deref_mut() {
+                        let _ = drs.close(ctx_mut).await;
+                    }
+                    return (true, Err(err));
+                }
+            };
+            (fts, ctx.init_chunk_size(), ctx.max_chunk_size())
+        };
+
+        let crs = wrap_with_lazy_cursor(drs, field_types, init_chunk_size, max_chunk_size);
+        let res = self
+            .write_execute_result_with_cursor(stmt, crs, stmt_detail)
+            .await;
+        (true, res)
+    }
 
     /// Stores `rs` on `stmt`, activates the cursor, and sends column metadata + EOF (carrying
     /// `SERVER_STATUS_CURSOR_EXISTS`) to the client (`conn_stmt.go:480-502`).

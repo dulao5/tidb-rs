@@ -50,7 +50,7 @@ use crate::adapter_slow_log::{
     set_slow_log_items, should_write_slow_log, slow_log_ctx, slow_log_forced,
 };
 use crate::builder::new_executor_builder;
-use crate::detach::detach;
+use crate::detach::detach_opened;
 use crate::exec::ExecCtx;
 use crate::glue::{InfoSchemaRef, Plan, PlanCacheStmtRef, ResultField, SessionContext};
 use crate::internal::exec::executor::{self as exec, Executor};
@@ -239,19 +239,32 @@ impl RecordSet {
         stmt.log_slow_query(sctx, self.txn_start_ts, self.last_errs.is_empty(), true);
     }
 
-    /// TryDetach creates a new `RecordSet` which doesn't depend on the current session
+    /// TryDetach creates a new [`StaticRecordSet`] which doesn't depend on the current session
     /// context. `Ok(None)` is Go's `(nil, false, nil)`.
     // go: recordSet.TryDetach L1
-    pub fn try_detach(&self) -> Result<Option<RecordSet>, Error> {
-        let Some(e) = self.executor.as_deref() else {
+    pub fn try_detach(
+        &mut self,
+        stmt: &ExecStmt,
+        sctx: &dyn SessionContext,
+    ) -> Result<Option<crate::staticrecordset::StaticRecordSet>, Error> {
+        let Some(e) = self.executor.as_deref_mut() else {
             return Ok(None);
         };
-        let Some(_e) = detach(e) else {
+        let Some(detached_exec) = detach_opened(e) else {
             return Ok(None);
         };
-        // staticrecordset.New(a.Fields(), e, a.stmt.GetTextToLog(false)): the record set of a
-        // cursor (D12.12).
-        Err(blocked("D12.12", "detached record sets (cursor fetch)"))
+        let exec_ctx = self
+            .exec_ctx
+            .clone()
+            .unwrap_or_else(|| ExecCtx::new(sctx.get_session_vars().stmt_ctx_arc()));
+        let fields = self.fields(stmt, sctx).to_vec();
+        let sql_text = stmt.get_text_to_log(sctx, false);
+        Ok(Some(crate::staticrecordset::new(
+            fields,
+            detached_exec,
+            exec_ctx,
+            sql_text,
+        )))
     }
 
     /// GetExecutor4Test exports the internal executor for test purpose.

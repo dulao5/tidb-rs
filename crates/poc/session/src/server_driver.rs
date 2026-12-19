@@ -35,6 +35,7 @@ use tidb_server::column::{Info, ResultEncoder, format_i64_ascii, format_u64_asci
 use tidb_server::cursor::{CursorResultSet, CursorRowContainer};
 use tidb_server::driver::{
     DirectRowSource, IDriver, PreparedStatement, QueryCtx, QueryStmt, ResultSet as ServerResultSet,
+    TryDetachResult,
 };
 use tidb_server::driver_tidb::{PreparedStmtCore, TombstonePreparedStatement};
 use tidb_server::dump;
@@ -1017,6 +1018,18 @@ impl ServerResultSet for StreamingNewStackResultSet {
 
     fn on_fetch_returned(&mut self, ctx: &mut dyn QueryCtx) {
         ServerResultSet::on_fetch_returned(&mut self.inner, ctx);
+    }
+
+    async fn try_detach(&mut self, ctx: &mut dyn QueryCtx) -> Result<TryDetachResult, Error> {
+        let res = ServerResultSet::try_detach(&mut self.inner, ctx).await?;
+        if matches!(
+            res,
+            TryDetachResult::Detached(_) | TryDetachResult::DetachedFinishFailed(_)
+        ) {
+            self.finish_router_once(ctx);
+            self._guards = None;
+        }
+        Ok(res)
     }
 }
 
@@ -2588,6 +2601,16 @@ impl QueryCtx for PocSessionCtx {
             .map_or(1024, |v| v.max_chunk_size.max(1) as usize)
     }
 
+    fn init_chunk_size(&self) -> usize {
+        self.active_or_default_vars()
+            .map_or(32, |v| v.init_chunk_size.max(1) as usize)
+    }
+
+    fn enable_lazy_cursor_fetch(&self) -> bool {
+        self.active_or_default_vars()
+            .is_some_and(|v| v.enable_lazy_cursor_fetch)
+    }
+
     fn prepare_for_stmt_fetch(&mut self) {
         prepare_for_stmt_fetch_adapter(self);
     }
@@ -3315,6 +3338,21 @@ mod tests {
                 .vars()
                 .max_chunk_size
                 .max(1) as usize
+        }
+        fn init_chunk_size(&self) -> usize {
+            self.router
+                .new_stack()
+                .session()
+                .vars()
+                .init_chunk_size
+                .max(1) as usize
+        }
+        fn enable_lazy_cursor_fetch(&self) -> bool {
+            self.router
+                .new_stack()
+                .session()
+                .vars()
+                .enable_lazy_cursor_fetch
         }
         fn prepare_for_stmt_fetch(&mut self) {
             let vars = self.router.new_stack_mut().session_mut().vars_mut();

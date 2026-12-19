@@ -94,7 +94,6 @@ Owner decisions of 2026-11-29 ([#573](https://github.com/dulao5/tidb-rs/issues/5
 | Feature | v8.5.8 behavior | tidb-rs behavior | Tracking / lift condition |
 |---|---|---|---|
 | Cursor row container OOM spill (`CursorRowContainer`) | Spills materialized cursor chunks to encrypted/checksummed temporary disk storage (`chunk.RowContainer` + `chunk.NewRowContainerReader`) when exceeding the query memory quota and `tidb_enable_tmp_storage_on_oom` is enabled. | Keeps materialized cursor rows strictly in memory tracked by the session's `MemTracker` (`LabelForCursorFetch`); no temporary disk spill is performed on OOM, so the session's configured OOM action (`tidb_mem_oom_action`: `CANCEL` / `LOG`) applies directly on memory pressure. | Temporary until `tidb-server` wires `tidb_chunk::RowContainer` + `RowContainerReader` (optional `D01.10` Part 9). |
-| `tidb_enable_lazy_cursor_fetch` | When `ON` and the record set supports detaching, cursor `COM_STMT_EXECUTE` keeps the detached record set open and pulls chunks lazily on `COM_STMT_FETCH`. | `tidb_enable_lazy_cursor_fetch` behaves as `OFF` (all cursors use eager fetch, materializing rows into `CursorRowContainer` during `COM_STMT_EXECUTE`). | Temporary until block `D12.12` implements `ExecStmtResult::TryDetach` and lazy cursor execution can be wired. |
 
 ### Stale reads (D05.4 part 2, temporary gaps)
 

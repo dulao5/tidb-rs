@@ -7111,3 +7111,158 @@ fn csd6_cluster_and_tidb_servers_info_uncorrelated_subqueries() {
     .unwrap();
     assert_eq!(rows, vec![vec!["1"]]);
 }
+
+/// D12.12 Slice 5a (`TryDetach` + `staticrecordset` + `cursor::Tracker`):
+/// - Detachable `TableReader` query in autocommit mode detaches into a session-independent
+///   `CursorRecordSet`, registers its `StartTS` on `Session::get_cursor_tracker()` and
+///   `ProcessInfo.cursor_tracker`, allows an interleaved query on the same session, streams
+///   exact rows lazily, and deregisters on `close()`.
+/// - Non-autocommit (`BEGIN`) and non-detachable (`SELECT 1`) queries return `NotDetached`
+///   and leave the original `ExecStmtResult` usable.
+#[test]
+fn try_detach_lazy_cursor_and_process_info_start_ts() {
+    use tidb_base::mysql::ServerStatusCursorExists;
+
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_cached_session();
+    s.core.sctx.set_connection_id(77);
+
+    let parse_one = |sql: &str| {
+        tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0)
+    };
+
+    // 1. Detachable TableReader query in autocommit mode.
+    s.vars_mut().set_status_flag(ServerStatusCursorExists, true);
+    let stmt = parse_one("SELECT id, k FROM sbtest1");
+    let mut rs = block_on(s.execute_stmt(stmt, "SELECT id, k FROM sbtest1"))
+        .unwrap()
+        .expect("SELECT must return a record set");
+    let expected_start_ts = s.vars().state.txn_ctx.start_ts;
+    assert_ne!(expected_start_ts, 0);
+
+    let mut crs = match block_on(rs.try_detach(&mut s)).unwrap() {
+        crate::TryDetachOutcome::Detached(crs) => crs,
+        other => panic!(
+            "expected Detached for TableReader autocommit query, got {}",
+            match other {
+                crate::TryDetachOutcome::NotDetached => "NotDetached",
+                crate::TryDetachOutcome::DetachedFinishFailed(_) => "DetachedFinishFailed",
+                crate::TryDetachOutcome::Detached(_) => unreachable!(),
+            }
+        ),
+    };
+    assert_eq!(crs.fields().len(), 2);
+
+    // Tracker & ProcessInfo both expose the detached cursor's StartTS.
+    let mut tracked_ts = Vec::new();
+    s.get_cursor_tracker().range_cursor(&mut |h| {
+        tracked_ts.push(h.get_state().start_ts);
+        true
+    });
+    assert_eq!(tracked_ts, vec![expected_start_ts]);
+
+    s.core.set_process_info(
+        "SELECT id, k FROM sbtest1",
+        std::time::SystemTime::now(),
+        tidb_base::mysql::ComStmtExecute,
+        0,
+    );
+    let pi = s.show_process().expect("ProcessInfo must exist");
+    assert_eq!(pi.cursor_start_ts, vec![expected_start_ts]);
+    let mut pi_ts = Vec::new();
+    pi.cursor_tracker
+        .as_ref()
+        .expect("ProcessInfo.cursor_tracker must be populated")
+        .range_cursor(&mut |h| {
+            pi_ts.push(h.get_state().start_ts);
+            true
+        });
+    assert_eq!(pi_ts, vec![expected_start_ts]);
+
+    // Interleaved query on the SAME session succeeds while detached cursor is open.
+    s.vars_mut()
+        .set_status_flag(ServerStatusCursorExists, false);
+    let (_, cnt_rows) = run_text(&mut s, "SELECT COUNT(*) FROM sbtest1").unwrap();
+    assert_eq!(cnt_rows, vec![vec!["100"]]);
+
+    // Read all rows from the detached cursor lazily.
+    let mut chk = crs.new_chunk(None).unwrap();
+    let mut got = Vec::new();
+    loop {
+        block_on(crs.next(&mut chk)).unwrap();
+        if chk.num_rows() == 0 {
+            break;
+        }
+        for i in 0..chk.num_rows() {
+            let row = chk.get_row(i);
+            got.push((row.get_int64(0), row.get_int64(1)));
+        }
+    }
+    got.sort_unstable();
+    assert_eq!(got.len(), 100);
+    assert_eq!(got[0].0, 1);
+    assert_eq!(got[99].0, 100);
+
+    // Closing detached cursor removes it from CursorTracker.
+    block_on(crs.close()).unwrap();
+    let mut remaining = Vec::new();
+    s.get_cursor_tracker().range_cursor(&mut |h| {
+        remaining.push(h.id());
+        true
+    });
+    assert!(remaining.is_empty());
+
+    // 2. Non-autocommit (inside BEGIN) returns NotDetached and keeps original ExecStmtResult usable.
+    assert!(
+        block_on(s.execute_stmt(parse_one("BEGIN"), "BEGIN"))
+            .unwrap()
+            .is_none()
+    );
+    s.vars_mut().set_status_flag(ServerStatusCursorExists, true);
+    let stmt2 = parse_one("SELECT id FROM sbtest1");
+    let mut rs2 = block_on(s.execute_stmt(stmt2, "SELECT id FROM sbtest1"))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        block_on(rs2.try_detach(&mut s)).unwrap(),
+        crate::TryDetachOutcome::NotDetached
+    ));
+    let mut chk2 = rs2.new_chunk().unwrap();
+    let mut total2 = 0usize;
+    loop {
+        block_on(rs2.next(&mut s, &mut chk2)).unwrap();
+        if chk2.num_rows() == 0 {
+            break;
+        }
+        total2 += chk2.num_rows();
+    }
+    assert_eq!(total2, 100);
+    block_on(rs2.close(&mut s)).unwrap();
+    s.vars_mut()
+        .set_status_flag(ServerStatusCursorExists, false);
+    assert!(
+        block_on(s.execute_stmt(parse_one("COMMIT"), "COMMIT"))
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. Non-detachable executor (SELECT 1 -> ProjectionExec) returns NotDetached and stays usable.
+    s.vars_mut().set_status_flag(ServerStatusCursorExists, true);
+    let stmt3 = parse_one("SELECT 1");
+    let mut rs3 = block_on(s.execute_stmt(stmt3, "SELECT 1"))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        block_on(rs3.try_detach(&mut s)).unwrap(),
+        crate::TryDetachOutcome::NotDetached
+    ));
+    let mut chk3 = rs3.new_chunk().unwrap();
+    block_on(rs3.next(&mut s, &mut chk3)).unwrap();
+    assert_eq!(chk3.num_rows(), 1);
+    assert_eq!(chk3.get_row(0).get_int64(0), 1);
+    block_on(rs3.close(&mut s)).unwrap();
+}
