@@ -1739,7 +1739,17 @@ impl ExecutorBuilder {
         };
         let binding_cache_status = if v.contents.tp == T::BindingCacheStatus {
             match sctx.fetch_binding_cache_status().await {
-                Ok(st) => Some(st),
+                Ok((in_cache, in_table, mem_capacity)) => {
+                    let entries = match sctx.get_all_global_bindings().await {
+                        Ok(entries) => entries,
+                        Err(err) => {
+                            self.err = Some(err);
+                            return None;
+                        }
+                    };
+                    let mem_usage = crate::show::calc_bind_cache_mem_usage(&entries);
+                    Some((in_cache, in_table, mem_usage, mem_capacity))
+                }
                 Err(err) => {
                     self.err = Some(err);
                     return None;

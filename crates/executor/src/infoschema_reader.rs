@@ -2880,9 +2880,27 @@ pub(crate) async fn compute_table_status_rows(
         name: CIStr::new(TableTables),
         ..Default::default()
     };
+    // Pass the stats-backed TABLES columns so `update_stats_cache_if_need` refreshes
+    // row/length counts even when the stats cache is cold right after startup (Go runs
+    // `SELECT table_rows, avg_row_length, data_length, index_length, ... FROM
+    // information_schema.tables`, `pkg/executor/show.go:656-662`).
+    let stats_cols: Vec<Arc<tidb_model::ColumnInfo>> = [
+        "TABLE_ROWS",
+        "AVG_ROW_LENGTH",
+        "DATA_LENGTH",
+        "INDEX_LENGTH",
+    ]
+    .into_iter()
+    .map(|name| {
+        Arc::new(tidb_model::ColumnInfo {
+            name: CIStr::new(name),
+            ..Default::default()
+        })
+    })
+    .collect();
     let retriever = MemTableRetriever::new(
         Arc::new(dummy_tbl),
-        Vec::new(),
+        stats_cols,
         None,
         is,
         privilege_manager,

@@ -3367,7 +3367,7 @@ impl SessionContext for SessionCore {
         .boxed()
     }
     // glue: D12.12 SHOW6b Domain::fetch_binding_cache_status hook for SHOW BINDING_CACHE STATUS
-    fn fetch_binding_cache_status(&mut self) -> BoxFuture<'_, Result<(i64, i64, i64, i64), Error>> {
+    fn fetch_binding_cache_status(&mut self) -> BoxFuture<'_, Result<(i64, i64, i64), Error>> {
         let domain = self.get_domain();
         async move {
             match domain {
@@ -3375,7 +3375,7 @@ impl SessionContext for SessionCore {
                 None => {
                     let cap = tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
                         .load(std::sync::atomic::Ordering::SeqCst);
-                    Ok((0, 0, 0, cap))
+                    Ok((0, 0, cap))
                 }
             }
         }

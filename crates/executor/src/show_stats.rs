@@ -670,6 +670,14 @@ impl ShowExec {
             .as_deref()
             .and_then(|e| e.field_pattern_like());
         let dynamic_prune = self.dynamic_partition_prune;
+        let table_info_result =
+            is.list_tables_with_special_attribute(tidb_infoschema::context::partition_attribute);
+        let mut partitioned_tables: HashMap<i64, Arc<TableInfo>> = HashMap::new();
+        for res in table_info_result {
+            for tbl in res.table_infos {
+                partitioned_tables.insert(tbl.id, tbl);
+            }
+        }
         for db in dbs {
             if !field_filter.is_empty() && db.l != field_filter {
                 continue;
@@ -679,31 +687,36 @@ impl ShowExec {
             {
                 continue;
             }
-            let tables = match is.schema_table_infos(IsCtx::background(), &db).await {
-                Ok(Some(t)) => t,
-                _ => continue,
-            };
-            for tbl in tables {
-                if let Some(pi) = tbl.get_partition_info() {
+            let table_names = is.schema_simple_table_infos(&db).unwrap_or_default();
+            for name_info in table_names {
+                if let Some(partitioned_table) = partitioned_tables.get(&name_info.id) {
                     if dynamic_prune
-                        && let Some(stats) = h.get_non_pseudo_physical_table_stats(tbl.id)
+                        && let Some(stats) =
+                            h.get_non_pseudo_physical_table_stats(partitioned_table.id)
                     {
-                        self.append_table_for_stats_meta(&db.o, &tbl.name.o, "global", &stats);
+                        self.append_table_for_stats_meta(
+                            &db.o,
+                            &partitioned_table.name.o,
+                            "global",
+                            &stats,
+                        );
                     }
-                    if let Some(defs) = &pi.definitions {
+                    if let Some(pi) = partitioned_table.get_partition_info()
+                        && let Some(defs) = &pi.definitions
+                    {
                         for def in defs {
                             if let Some(stats) = h.get_non_pseudo_physical_table_stats(def.id) {
                                 self.append_table_for_stats_meta(
                                     &db.o,
-                                    &tbl.name.o,
+                                    &partitioned_table.name.o,
                                     &def.name.o,
                                     &stats,
                                 );
                             }
                         }
                     }
-                } else if let Some(stats) = h.get_non_pseudo_physical_table_stats(tbl.id) {
-                    self.append_table_for_stats_meta(&db.o, &tbl.name.o, "", &stats);
+                } else if let Some(stats) = h.get_non_pseudo_physical_table_stats(name_info.id) {
+                    self.append_table_for_stats_meta(&db.o, &name_info.name.o, "", &stats);
                 }
             }
         }
@@ -756,6 +769,14 @@ impl ShowExec {
             .as_deref()
             .and_then(|e| e.field_pattern_like());
         let dynamic_prune = self.dynamic_partition_prune;
+        let table_info_result =
+            is.list_tables_with_special_attribute(tidb_infoschema::context::partition_attribute);
+        let mut partitioned_tables: HashMap<i64, Arc<TableInfo>> = HashMap::new();
+        for res in table_info_result {
+            for tbl in res.table_infos {
+                partitioned_tables.insert(tbl.id, tbl);
+            }
+        }
         for db in dbs {
             if !field_filter.is_empty() && db.l != field_filter {
                 continue;
@@ -765,31 +786,36 @@ impl ShowExec {
             {
                 continue;
             }
-            let tables = match is.schema_table_infos(IsCtx::background(), &db).await {
-                Ok(Some(t)) => t,
-                _ => continue,
-            };
-            for tbl in tables {
-                if let Some(pi) = tbl.get_partition_info() {
+            let table_names = is.schema_simple_table_infos(&db).unwrap_or_default();
+            for name_info in table_names {
+                if let Some(partitioned_table) = partitioned_tables.get(&name_info.id) {
                     if dynamic_prune
-                        && let Some(stats) = h.get_non_pseudo_physical_table_stats(tbl.id)
+                        && let Some(stats) =
+                            h.get_non_pseudo_physical_table_stats(partitioned_table.id)
                     {
-                        self.append_table_for_stats_healthy(&db.o, &tbl.name.o, "global", &stats);
+                        self.append_table_for_stats_healthy(
+                            &db.o,
+                            &partitioned_table.name.o,
+                            "global",
+                            &stats,
+                        );
                     }
-                    if let Some(defs) = &pi.definitions {
+                    if let Some(pi) = partitioned_table.get_partition_info()
+                        && let Some(defs) = &pi.definitions
+                    {
                         for def in defs {
                             if let Some(stats) = h.get_non_pseudo_physical_table_stats(def.id) {
                                 self.append_table_for_stats_healthy(
                                     &db.o,
-                                    &tbl.name.o,
+                                    &partitioned_table.name.o,
                                     &def.name.o,
                                     &stats,
                                 );
                             }
                         }
                     }
-                } else if let Some(stats) = h.get_non_pseudo_physical_table_stats(tbl.id) {
-                    self.append_table_for_stats_healthy(&db.o, &tbl.name.o, "", &stats);
+                } else if let Some(stats) = h.get_non_pseudo_physical_table_stats(name_info.id) {
+                    self.append_table_for_stats_healthy(&db.o, &name_info.name.o, "", &stats);
                 }
             }
         }

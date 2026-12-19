@@ -375,13 +375,13 @@ pub trait SessionContext: Send {
     ) -> BoxFuture<'a, Result<Option<ShowCreateUserEntry>, Error>> {
         Box::pin(async { Ok(None) })
     }
-    /// Refreshes global SQL bindings and returns `(bindings_in_cache, bindings_in_table, mem_usage_bytes, mem_capacity_bytes)`
+    /// Refreshes global SQL bindings and returns `(bindings_in_cache, bindings_in_table, mem_capacity_bytes)`
     /// for `SHOW BINDING_CACHE STATUS` (`D12.12 SHOW6b`).
     // glue: D12.12 SHOW6b Domain::fetch_binding_cache_status hook for ShowExec
-    fn fetch_binding_cache_status(&mut self) -> BoxFuture<'_, Result<(i64, i64, i64, i64), Error>> {
+    fn fetch_binding_cache_status(&mut self) -> BoxFuture<'_, Result<(i64, i64, i64), Error>> {
         let cap = tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
             .load(std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async move { Ok((0, 0, 0, cap)) })
+        Box::pin(async move { Ok((0, 0, cap)) })
     }
     /// Loads the historical [`InfoSchemaRef`] at `snapshot_ts` from the domain when present
     /// (`SHOW TABLE STATUS` snapshot precedence: `SnapshotTS > txn.StartTS`).

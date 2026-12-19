@@ -2361,10 +2361,10 @@ impl Domain {
         .await
     }
 
-    /// Refreshes global SQL bindings and returns `(bindings_in_cache, bindings_in_table, mem_usage_bytes, mem_capacity_bytes)`
+    /// Refreshes global SQL bindings and returns `(bindings_in_cache, bindings_in_table, mem_capacity_bytes)`
     /// for `SHOW BINDING_CACHE STATUS` (`D12.12 SHOW6b`).
     // glue: D12.12 SHOW6b binding cache status snapshot
-    pub async fn fetch_binding_cache_status(&self) -> Result<(i64, i64, i64, i64), Error> {
+    pub async fn fetch_binding_cache_status(&self) -> Result<(i64, i64, i64), Error> {
         self.reload_bind_info().await?;
         let snap = self.bind_info_cache.load();
         let mem_capacity = tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
@@ -2372,7 +2372,6 @@ impl Domain {
         Ok((
             snap.enabled_count() as i64,
             snap.raw_enabled_table_count(),
-            snap.mem_usage(),
             mem_capacity,
         ))
     }

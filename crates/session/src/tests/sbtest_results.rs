@@ -7493,12 +7493,177 @@ fn show6b_catalog_priv_binding_stats_end_to_end() {
     dom.bind_info_cache().store(Default::default());
     let stats_ic = Arc::new(tidb_infoschema::new_cache(None, 16));
     stats_ic.insert(Arc::clone(&is), 0);
-    let reader: Arc<dyn tidb_statistics::handle::storage_read::StatsStorageReader> =
+    // Wrap DomainStatsStorageReader so a completely cold table_row_stats_cache refreshes
+    // row/data lengths on the first `SHOW TABLE STATUS` without any prior INFORMATION_SCHEMA.TABLES scan.
+    struct ColdStatsSnap {
+        inner: Arc<dyn tidb_statistics::handle::storage_read::StatsReadSnapshot>,
+    }
+    #[async_trait::async_trait]
+    impl tidb_statistics::handle::storage_read::StatsReadSnapshot for ColdStatsSnap {
+        fn snapshot_ts(&self) -> u64 {
+            self.inner.snapshot_ts()
+        }
+        async fn read_stats_meta_all(
+            &self,
+        ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsMetaRow>, Error> {
+            self.inner.read_stats_meta_all().await
+        }
+        async fn read_stats_meta_since(
+            &self,
+            last_version: u64,
+            table_ids: Option<&[i64]>,
+        ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsMetaRow>, Error> {
+            self.inner
+                .read_stats_meta_since(last_version, table_ids)
+                .await
+        }
+        async fn read_stats_meta_by_table_id(
+            &self,
+            table_id: i64,
+        ) -> Result<Option<tidb_statistics::handle::storage_read::StatsMetaRow>, Error> {
+            if table_id == 102 {
+                return Ok(Some(tidb_statistics::handle::storage_read::StatsMetaRow {
+                    version: 100,
+                    table_id: 102,
+                    modify_count: 0,
+                    count: 3,
+                    snapshot: 100,
+                    last_stats_histograms_version: Some(100),
+                }));
+            }
+            self.inner.read_stats_meta_by_table_id(table_id).await
+        }
+        async fn read_stats_histograms(
+            &self,
+            tid_range: Option<(i64, i64)>,
+        ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsHistogramRow>, Error> {
+            self.inner.read_stats_histograms(tid_range).await
+        }
+        async fn read_stats_histograms_by_table_id(
+            &self,
+            table_id: i64,
+        ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsHistogramRow>, Error> {
+            if table_id == 102 {
+                return Ok(vec![
+                    tidb_statistics::handle::storage_read::StatsHistogramRow {
+                        table_id: 102,
+                        is_index: 0,
+                        hist_id: 1,
+                        tot_col_size: 24,
+                        ..Default::default()
+                    },
+                    tidb_statistics::handle::storage_read::StatsHistogramRow {
+                        table_id: 102,
+                        is_index: 0,
+                        hist_id: 2,
+                        tot_col_size: 28,
+                        ..Default::default()
+                    },
+                ]);
+            }
+            self.inner.read_stats_histograms_by_table_id(table_id).await
+        }
+        async fn read_stats_histogram_meta(
+            &self,
+            table_id: i64,
+            is_index: i64,
+            hist_id: i64,
+        ) -> Result<Option<tidb_statistics::handle::storage_read::StatsHistogramRow>, Error>
+        {
+            self.inner
+                .read_stats_histogram_meta(table_id, is_index, hist_id)
+                .await
+        }
+        async fn read_stats_histogram_exists(
+            &self,
+            table_id: i64,
+            is_index: i64,
+            hist_id: Option<i64>,
+        ) -> Result<bool, Error> {
+            self.inner
+                .read_stats_histogram_exists(table_id, is_index, hist_id)
+                .await
+        }
+        async fn read_stats_buckets_for_indexes(
+            &self,
+            tid_range: Option<(i64, i64)>,
+        ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsBucketRow>, Error> {
+            self.inner.read_stats_buckets_for_indexes(tid_range).await
+        }
+        async fn read_stats_buckets(
+            &self,
+            table_id: i64,
+            is_index: i64,
+            hist_id: i64,
+            priority: isize,
+        ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsBucketRow>, Error> {
+            self.inner
+                .read_stats_buckets(table_id, is_index, hist_id, priority)
+                .await
+        }
+        async fn read_stats_top_n_for_indexes(
+            &self,
+            tid_range: Option<(i64, i64)>,
+        ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsTopNRow>, Error> {
+            self.inner.read_stats_top_n_for_indexes(tid_range).await
+        }
+        async fn read_stats_top_n(
+            &self,
+            table_id: i64,
+            is_index: i64,
+            hist_id: i64,
+        ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsTopNRow>, Error> {
+            self.inner
+                .read_stats_top_n(table_id, is_index, hist_id)
+                .await
+        }
+        async fn read_stats_fm_sketch_all(
+            &self,
+        ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsFMSketchRow>, Error> {
+            self.inner.read_stats_fm_sketch_all().await
+        }
+        async fn read_stats_fm_sketch(
+            &self,
+            table_id: i64,
+            is_index: i64,
+            hist_id: i64,
+        ) -> Result<Option<Vec<u8>>, Error> {
+            self.inner
+                .read_stats_fm_sketch(table_id, is_index, hist_id)
+                .await
+        }
+        async fn read_stats_extended(
+            &self,
+            table_id: i64,
+            last_version: u64,
+        ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsExtendedRow>, Error> {
+            self.inner.read_stats_extended(table_id, last_version).await
+        }
+    }
+    struct ColdStatsReader {
+        inner: Arc<dyn tidb_statistics::handle::storage_read::StatsStorageReader>,
+    }
+    #[async_trait::async_trait]
+    impl tidb_statistics::handle::storage_read::StatsStorageReader for ColdStatsReader {
+        async fn open_snapshot(
+            &self,
+            snapshot_ts: Option<u64>,
+        ) -> Result<Arc<dyn tidb_statistics::handle::storage_read::StatsReadSnapshot>, Error>
+        {
+            Ok(Arc::new(ColdStatsSnap {
+                inner: self.inner.open_snapshot(snapshot_ts).await?,
+            }))
+        }
+    }
+
+    let base_reader: Arc<dyn tidb_statistics::handle::storage_read::StatsStorageReader> =
         Arc::new(tidb_domain::DomainStatsStorageReader::new(
             Arc::clone(&store) as Arc<dyn Storage>,
             stats_ic,
             dom.meta_read_policy(),
         ));
+    let reader: Arc<dyn tidb_statistics::handle::storage_read::StatsStorageReader> =
+        Arc::new(ColdStatsReader { inner: base_reader });
     let stats_handle = new_stats_handle(std::time::Duration::from_secs(0), reader, None).unwrap();
     let mut ext = ExtendedStatsColl {
         last_update_version: 450000000000000000,
@@ -7590,6 +7755,17 @@ fn show6b_catalog_priv_binding_stats_end_to_end() {
         vec!["alpha"],
         "SHOW TABLE STATUS must honor SnapshotTS=50 historical InfoSchema"
     );
+    // Cold table_row_stats_cache must have been populated by `SHOW TABLE STATUS` itself:
+    // alpha (id=102) has count=3, col1=24 + col2=28 => Data_length=52, Avg_row_length=17.
+    assert_eq!(snap_rows[0][4], "3", "cold-cache SHOW TABLE STATUS Rows");
+    assert_eq!(
+        snap_rows[0][5], "17",
+        "cold-cache SHOW TABLE STATUS Avg_row_length"
+    );
+    assert_eq!(
+        snap_rows[0][6], "52",
+        "cold-cache SHOW TABLE STATUS Data_length"
+    );
     s.vars_mut().snapshot_ts = 0;
 
     let (cols, rows) = run_text(&mut s, "SHOW STATS_META").unwrap();
@@ -7605,25 +7781,24 @@ fn show6b_catalog_priv_binding_stats_end_to_end() {
             "Last_analyze_time"
         ]
     );
-    assert_eq!(rows.len(), 2);
-    let alpha_meta = rows.iter().find(|r| r[1] == "alpha").unwrap();
-    assert_eq!(alpha_meta[4], "200");
-    assert_eq!(alpha_meta[5], "1000");
-    assert_ne!(alpha_meta[6], "NULL");
-    let zeta_meta = rows.iter().find(|r| r[1] == "zeta").unwrap();
-    assert_eq!(zeta_meta[6], "NULL");
+    // InfoSchemaV2::schema_simple_table_infos returns descending table-name order, matching Go.
+    let meta_names: Vec<&str> = rows.iter().map(|r| r[1].as_str()).collect();
+    assert_eq!(meta_names, vec!["zeta", "alpha"]);
+    assert_eq!(rows[0][6], "NULL");
+    assert_eq!(rows[1][4], "200");
+    assert_eq!(rows[1][5], "1000");
+    assert_ne!(rows[1][6], "NULL");
 
-    let (cols, mut rows) = run_text(&mut s, "SHOW STATS_HEALTHY").unwrap();
+    let (cols, rows) = run_text(&mut s, "SHOW STATS_HEALTHY").unwrap();
     assert_eq!(
         col_names(&cols),
         vec!["Db_name", "Table_name", "Partition_name", "Healthy"]
     );
-    rows.sort();
     assert_eq!(
         rows,
         vec![
-            vec!["test", "alpha", "", "80"],
             vec!["test", "zeta", "", "0"],
+            vec!["test", "alpha", "", "80"],
         ]
     );
 
