@@ -103,12 +103,18 @@ pub const TableTiDBHotRegions: &str = "TIDB_HOT_REGIONS";
 pub const TableTiDBHotRegionsHistory: &str = "TIDB_HOT_REGIONS_HISTORY";
 /// TableTiKVStoreStatus is the string constant of infoschema table.
 pub const TableTiKVStoreStatus: &str = "TIKV_STORE_STATUS";
+/// TableAnalyzeStatus is the string constant of Analyze Status.
+pub const TableAnalyzeStatus: &str = "ANALYZE_STATUS";
 /// TableTiKVRegionStatus is the string constant of infoschema table.
 pub const TableTiKVRegionStatus: &str = "TIKV_REGION_STATUS";
 /// TableTiKVRegionPeers is the string constant of infoschema table.
 pub const TableTiKVRegionPeers: &str = "TIKV_REGION_PEERS";
 /// TableStorageStats is a table that would be used to store the stats of table storage.
 pub const TableStorageStats: &str = "TABLE_STORAGE_STATS";
+/// TableAttributes is the string constant of attributes table.
+pub const TableAttributes: &str = "ATTRIBUTES";
+/// TableResourceGroups is the metadata of resource groups.
+pub const TableResourceGroups: &str = "RESOURCE_GROUPS";
 /// TableTiDBServersInfo is the string constant of TiDB server information table.
 pub const TableTiDBServersInfo: &str = "TIDB_SERVERS_INFO";
 /// TableMetricTables is a table that contains all metrics table definition.
@@ -194,6 +200,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TableSlowQuery, InformationSchemaDBID + 35),
     (TableTiDBHotRegions, InformationSchemaDBID + 36),
     (TableTiKVStoreStatus, InformationSchemaDBID + 37),
+    (TableAnalyzeStatus, InformationSchemaDBID + 38),
     (TableTiKVRegionStatus, InformationSchemaDBID + 39),
     (TableTiKVRegionPeers, InformationSchemaDBID + 40),
     (TableTiDBServersInfo, InformationSchemaDBID + 41),
@@ -244,6 +251,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
         crate::cluster::ClusterTableStatementsSummaryEvicted,
         InformationSchemaDBID + 76,
     ),
+    (TableAttributes, InformationSchemaDBID + 77),
     (TableTiDBHotRegionsHistory, InformationSchemaDBID + 78),
     (TablePlacementPolicies, InformationSchemaDBID + 79),
     (TableTrxSummary, InformationSchemaDBID + 80),
@@ -263,6 +271,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
         crate::cluster::ClusterTableMemoryUsageOpsHistory,
         InformationSchemaDBID + 87,
     ),
+    (TableResourceGroups, InformationSchemaDBID + 88),
     (TableRunawayWatches, InformationSchemaDBID + 89),
     (TableCheckConstraints, InformationSchemaDBID + 90),
     (TableTiDBCheckConstraints, InformationSchemaDBID + 91),
@@ -2357,6 +2366,72 @@ fn table_storage_stats_cols() -> Vec<columnInfo> {
     ]
 }
 
+/// `tableAnalyzeStatusCols` (`pkg/infoschema/tables.go:1044-1059`, 14 columns).
+// glue: Go package-level var tableAnalyzeStatusCols (pkg/infoschema/tables.go)
+fn table_analyze_status_cols() -> Vec<columnInfo> {
+    vec![
+        col("TABLE_SCHEMA", mysql::TypeVarchar, 64),
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        col("PARTITION_NAME", mysql::TypeVarchar, 64),
+        col("JOB_INFO", mysql::TypeLongBlob, UnspecifiedLength),
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("PROCESSED_ROWS", mysql::TypeLonglong, 21)
+        },
+        col("START_TIME", mysql::TypeDatetime, 0),
+        col("END_TIME", mysql::TypeDatetime, 0),
+        col("STATE", mysql::TypeVarchar, 64),
+        col("FAIL_REASON", mysql::TypeLongBlob, UnspecifiedLength),
+        col("INSTANCE", mysql::TypeVarchar, 512),
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("PROCESS_ID", mysql::TypeLonglong, 21)
+        },
+        col("REMAINING_SECONDS", mysql::TypeVarchar, 512),
+        columnInfo {
+            decimal: 6,
+            ..col("PROGRESS", mysql::TypeDouble, 22)
+        },
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("ESTIMATED_TOTAL_ROWS", mysql::TypeLonglong, 21)
+        },
+    ]
+}
+
+/// `tableAttributesCols` (`pkg/infoschema/tables.go:1621-1626`, 4 columns).
+// glue: Go package-level var tableAttributesCols (pkg/infoschema/tables.go)
+fn table_attributes_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("ID", mysql::TypeVarchar, UnspecifiedLength)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TYPE", mysql::TypeVarchar, 16)
+        },
+        col("ATTRIBUTES", mysql::TypeVarchar, UnspecifiedLength),
+        col("RANGES", mysql::TypeBlob, UnspecifiedLength),
+    ]
+}
+
+/// `tableResourceGroupsCols` (`pkg/infoschema/tables.go:1694-1701`, 6 columns).
+// glue: Go package-level var tableResourceGroupsCols (pkg/infoschema/tables.go)
+fn table_resource_groups_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("NAME", mysql::TypeVarchar, 32)
+        },
+        col("RU_PER_SEC", mysql::TypeVarchar, 21),
+        col("PRIORITY", mysql::TypeVarchar, 6),
+        col("BURSTABLE", mysql::TypeVarchar, 3),
+        col("QUERY_LIMIT", mysql::TypeVarchar, 256),
+        col("BACKGROUND", mysql::TypeVarchar, 256),
+    ]
+}
+
 /// `tableTiDBServersInfoCols` (`pkg/infoschema/tables.go:1104-1113`, 8 columns).
 // glue: Go package-level var tableTiDBServersInfoCols (pkg/infoschema/tables.go)
 fn table_tidb_servers_info_cols() -> Vec<columnInfo> {
@@ -2420,9 +2495,12 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
                 table_tidb_hot_regions_history_cols(),
             ),
             (TableTiKVStoreStatus, table_tikv_store_status_cols()),
+            (TableAnalyzeStatus, table_analyze_status_cols()),
             (TableTiKVRegionStatus, table_tikv_region_status_cols()),
             (TableTiKVRegionPeers, table_tikv_region_peers_cols()),
             (TableStorageStats, table_storage_stats_cols()),
+            (TableAttributes, table_attributes_cols()),
+            (TableResourceGroups, table_resource_groups_cols()),
             (TableTiDBServersInfo, table_tidb_servers_info_cols()),
             (TableClusterInfo, table_cluster_info_cols()),
             (TableClusterConfig, table_cluster_config_cols()),
@@ -3554,6 +3632,39 @@ mod tests {
             create_info_schema_table(Allocators::default(), None, Arc::new(stats_meta)).unwrap();
         assert!(stats_tbl.type_().is_virtual_table());
         assert!(!is_unported_information_schema_table("table_storage_stats"));
+    }
+
+    #[test]
+    fn csd3_analyze_attributes_resource_groups_meta_match_go() {
+        for (name, expected_id, expected_cols, lower) in [
+            (
+                TableAnalyzeStatus,
+                InformationSchemaDBID + 38,
+                14,
+                "analyze_status",
+            ),
+            (TableAttributes, InformationSchemaDBID + 77, 4, "attributes"),
+            (
+                TableResourceGroups,
+                InformationSchemaDBID + 88,
+                6,
+                "resource_groups",
+            ),
+        ] {
+            let cols = &TABLE_NAME_TO_COLUMNS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap()
+                .1;
+            let mut meta = build_table_meta(name, cols);
+            meta.id = table_id(name).unwrap();
+            assert_eq!(meta.id, expected_id);
+            assert_eq!(meta.columns.as_ref().unwrap().len(), expected_cols);
+            let tbl =
+                create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
+            assert!(tbl.type_().is_virtual_table());
+            assert!(!is_unported_information_schema_table(lower));
+        }
     }
 
     #[test]
