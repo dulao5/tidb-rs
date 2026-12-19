@@ -2268,3 +2268,221 @@ async fn com_stmt_opcodes_dispatch_and_unknown_opcode_returns_1105() {
     send_pkt(&mut cli, 0, &[mysql::ComQuit]).await;
     task.await.unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// COM_CHANGE_USER always checks the account's plugin (upstream fix `72990` / `73015`, R106)
+// ---------------------------------------------------------------------------
+
+fn build_change_user_payload(user: &str, auth: &[u8], plugin: Option<&[u8]>) -> Vec<u8> {
+    let mut p = vec![mysql::ComChangeUser];
+    p.extend_from_slice(user.as_bytes());
+    p.push(0);
+    p.push(auth.len() as u8);
+    p.extend_from_slice(auth);
+    p.push(0); // empty database
+    p.extend_from_slice(&45u16.to_le_bytes());
+    if let Some(plugin) = plugin {
+        p.extend_from_slice(plugin);
+    }
+    p
+}
+
+fn err_message(pkt: &[u8]) -> String {
+    assert_eq!(pkt[0], mysql::ErrHeader, "expected ERR packet, got {pkt:?}");
+    // 0xff, 2-byte code, '#', 5-byte SQLSTATE, message.
+    String::from_utf8_lossy(&pkt[9..]).into_owned()
+}
+
+/// Mirrors Go `TestChangeUserAuthSocket` (upstream fix `72990` / `73015`): a TCP user must not
+/// switch to an `auth_socket` account by sending the account (or mapped OS) name as auth data,
+/// whatever the client says about the plugin. Before the fix the plugin was checked only when
+/// the client named one, and `auth_socket` verification accepted the forged bytes.
+#[tokio::test]
+async fn com_change_user_to_auth_socket_over_tcp_is_denied_without_plugin_name() {
+    let _global_lock = GLOBAL_METRICS_AND_CONFIG_MUTEX.lock().await;
+    let mut socket_user = UserRecord::new("%", "socket_user", SelectPriv)
+        .with_auth_plugin(mysql::AuthSocket)
+        .with_auth_string("");
+    socket_user.resource_group = "default".to_owned();
+    let mut socket_mapped = UserRecord::new("%", "socket_mapped", SelectPriv)
+        .with_auth_plugin(mysql::AuthSocket)
+        .with_auth_string("socket_os_user");
+    socket_mapped.resource_group = "default".to_owned();
+    let mp = build_privilege(vec![
+        make_user("low_priv", "pw1", SelectPriv, "default"),
+        socket_user,
+        socket_mapped,
+    ]);
+    let driver = CmdTestDriver::new(mp);
+    let mgr = ServerSessionManager::new_simple();
+    let server = Server::new(
+        Arc::clone(&driver) as Arc<dyn IDriver>,
+        Arc::clone(&mgr),
+        None,
+    );
+    let salt = [b's'; 20];
+
+    let native_plugin = [mysql::AuthNativePassword.as_bytes(), b"\0"].concat();
+    let protocols: [(&str, u32, Option<&[u8]>); 4] = [
+        (
+            "legacy",
+            mysql::ClientProtocol41 | mysql::ClientDeprecateEOF,
+            None,
+        ),
+        (
+            "empty_plugin",
+            mysql::ClientProtocol41 | mysql::ClientPluginAuth | mysql::ClientDeprecateEOF,
+            Some(b"\0"),
+        ),
+        (
+            "omitted_plugin",
+            mysql::ClientProtocol41 | mysql::ClientPluginAuth | mysql::ClientDeprecateEOF,
+            None,
+        ),
+        (
+            "native_plugin",
+            mysql::ClientProtocol41 | mysql::ClientPluginAuth | mysql::ClientDeprecateEOF,
+            Some(&native_plugin),
+        ),
+    ];
+    let cases: [(&str, &str, &str); 3] = [
+        ("tcp_forged_username", "socket_user", "socket_user"),
+        ("tcp_empty_auth", "socket_user", ""),
+        ("tcp_forged_mapping", "socket_mapped", "socket_os_user"),
+    ];
+
+    let mut conn_id = 700u64;
+    for (proto_name, cap, plugin) in protocols {
+        for (case_name, user, auth) in cases {
+            conn_id += 1;
+            let ctx = open_authed_ctx(&driver, conn_id, cap, "low_priv", "pw1", &salt, "db1").await;
+            let (mut cli, task) = start_conn(
+                Arc::clone(&server),
+                conn_id,
+                cap,
+                "low_priv",
+                "db1",
+                salt,
+                ctx,
+            );
+
+            send_pkt(
+                &mut cli,
+                0,
+                &build_change_user_payload(user, auth.as_bytes(), plugin),
+            )
+            .await;
+            let (_, resp) = recv_pkt(&mut cli).await;
+            assert_eq!(
+                resp[0],
+                mysql::ErrHeader,
+                "{proto_name}/{case_name}: COM_CHANGE_USER to auth_socket over TCP must fail, got {resp:?}"
+            );
+            assert_eq!(
+                parse_err_code(&resp),
+                errno::ErrAccessDenied,
+                "{proto_name}/{case_name}"
+            );
+            let has_password = if auth.is_empty() { "NO" } else { "YES" };
+            assert_eq!(
+                err_message(&resp),
+                format!(
+                    "Access denied for user '{user}'@'127.0.0.1' (using password: {has_password})"
+                ),
+                "{proto_name}/{case_name}"
+            );
+
+            // The old session is restored (CLIENT_DEPRECATE_EOF: no EOF after the column).
+            let pi = mgr.get_process_info(conn_id).expect("process info");
+            assert_eq!(pi.user, "low_priv", "{proto_name}/{case_name}");
+            assert_eq!(pi.db, "db1", "{proto_name}/{case_name}");
+            send_pkt(&mut cli, 0, b"\x03SELECT DATABASE()").await;
+            let _ = recv_pkt(&mut cli).await;
+            let _ = recv_pkt(&mut cli).await;
+            let (_, row) = recv_pkt(&mut cli).await;
+            assert_eq!(row, b"\x03db1", "{proto_name}/{case_name}");
+            let _ = recv_pkt(&mut cli).await;
+
+            send_pkt(&mut cli, 0, &[mysql::ComQuit]).await;
+            task.await.unwrap();
+        }
+    }
+}
+
+/// Mirrors the native cases of Go `TestChangeUserAuthSwitch` (upstream fix `72990` / `73015`):
+/// without a plugin name the server checks the account's plugin and sends an AuthSwitchRequest;
+/// the switch response replaces the auth data even when it is empty, so an empty response is
+/// denied although the initial auth data was a valid scramble.
+#[tokio::test]
+async fn com_change_user_without_plugin_name_switches_to_the_account_plugin() {
+    let _global_lock = GLOBAL_METRICS_AND_CONFIG_MUTEX.lock().await;
+    let mp = build_privilege(vec![
+        make_user("low_priv", "pw1", SelectPriv, "default"),
+        make_user("native_user", "password", SelectPriv, "default"),
+    ]);
+    let driver = CmdTestDriver::new(mp);
+    let mgr = ServerSessionManager::new_simple();
+    let server = Server::new(
+        Arc::clone(&driver) as Arc<dyn IDriver>,
+        Arc::clone(&mgr),
+        None,
+    );
+    let salt = [b'n'; 20];
+    let cap = mysql::ClientProtocol41 | mysql::ClientPluginAuth;
+    let scramble = scramble_native_password(&salt, "password");
+    let mut expected_switch = vec![mysql::AuthSwitchRequest];
+    expected_switch.extend_from_slice(mysql::AuthNativePassword.as_bytes());
+    expected_switch.push(0);
+    expected_switch.extend_from_slice(&salt);
+    expected_switch.push(0);
+
+    for (case_name, plugin, empty_switch) in [
+        ("native_empty_response/omitted_plugin", None, true),
+        ("native_empty_response/empty_plugin", Some(&b"\0"[..]), true),
+        ("native/omitted_plugin", None, false),
+        ("native/empty_plugin", Some(&b"\0"[..]), false),
+    ] {
+        let conn_id = if empty_switch { 801 } else { 811 } + u64::from(plugin.is_some());
+        let ctx = open_authed_ctx(&driver, conn_id, cap, "low_priv", "pw1", &salt, "db1").await;
+        let (mut cli, task) = start_conn(
+            Arc::clone(&server),
+            conn_id,
+            cap,
+            "low_priv",
+            "db1",
+            salt,
+            ctx,
+        );
+
+        send_pkt(
+            &mut cli,
+            0,
+            &build_change_user_payload("native_user", &scramble, plugin),
+        )
+        .await;
+        let (seq, switch) = recv_pkt(&mut cli).await;
+        assert_eq!(
+            switch, expected_switch,
+            "{case_name}: expected AuthSwitchRequest"
+        );
+        let response: &[u8] = if empty_switch { &[] } else { &scramble };
+        send_pkt(&mut cli, seq + 1, response).await;
+        let (_, resp) = recv_pkt(&mut cli).await;
+        let pi = mgr.get_process_info(conn_id).expect("process info");
+        if empty_switch {
+            assert_eq!(parse_err_code(&resp), errno::ErrAccessDenied, "{case_name}");
+            assert_eq!(
+                err_message(&resp),
+                "Access denied for user 'native_user'@'127.0.0.1' (using password: NO)",
+                "{case_name}"
+            );
+            assert_eq!(pi.user, "low_priv", "{case_name}");
+        } else {
+            assert_eq!(resp[0], mysql::OKHeader, "{case_name}: {resp:?}");
+            assert_eq!(pi.user, "native_user", "{case_name}");
+        }
+
+        send_pkt(&mut cli, 0, &[mysql::ComQuit]).await;
+        task.await.unwrap();
+    }
+}

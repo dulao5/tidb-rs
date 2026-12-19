@@ -1223,7 +1223,9 @@ impl ClientConn {
                     return Err(err);
                 }
             };
-            if !new_auth.is_empty() {
+            if let Some(new_auth) = new_auth
+                && !new_auth.is_empty()
+            {
                 resp.auth = new_auth;
             }
             match resp.auth_plugin.as_str() {
@@ -1470,14 +1472,21 @@ impl ClientConn {
     /// Resolves the user's configured authentication plugin and triggers `authSwitchRequest`
     /// (including empty-password fallback to `mysql_native_password`, `tidb_auth_token` ->
     /// `mysql_clear_password`, and Unix `SO_PEERCRED` lookup for `auth_socket`).
+    ///
+    /// Returns `None` where Go returns a nil slice and `Some(data)` where Go returns a non-nil
+    /// one (possibly empty, e.g. an empty auth-switch response): `handleChangeUser` replaces the
+    /// client's auth data whenever the result is non-nil.
     // go: clientConn.checkAuthPlugin L1
-    pub async fn check_auth_plugin(&mut self, resp: &mut Response41) -> Result<Vec<u8>, Error> {
+    pub async fn check_auth_plugin(
+        &mut self,
+        resp: &mut Response41,
+    ) -> Result<Option<Vec<u8>>, Error> {
         if self.ctx.is_none() {
             self.open_session().await?;
         }
 
         if resp.auth_plugin == mysql::AuthTiDBSessionToken {
-            return Ok(resp.auth.clone());
+            return Ok(Some(resp.auth.clone()));
         }
 
         let has_password = if resp.auth.is_empty() { "NO" } else { "YES" };
@@ -1529,7 +1538,7 @@ impl ClientConn {
             }
             resp.auth_plugin = mysql::AuthSocket.to_owned();
             let uname = self.resolve_unix_socket_username()?;
-            return Ok(uname.into_bytes());
+            return Ok(Some(uname.into_bytes()));
         }
 
         if user_plugin.is_empty() {
@@ -1538,9 +1547,9 @@ impl ClientConn {
             {
                 resp.auth_plugin = mysql::AuthNativePassword.to_owned();
                 let auth_data = self.auth_switch_request(mysql::AuthNativePassword).await?;
-                return Ok(auth_data);
+                return Ok(Some(auth_data));
             }
-            return Ok(Vec::new());
+            return Ok(None);
         }
 
         if self.auth_plugin != user_plugin || self.auth_plugin != resp.auth_plugin {
@@ -1552,13 +1561,13 @@ impl ClientConn {
             if resp.capability & mysql::ClientPluginAuth > 0 {
                 let auth_data = self.auth_switch_request(target_plugin).await?;
                 resp.auth_plugin = target_plugin.to_owned();
-                return Ok(auth_data);
+                return Ok(Some(auth_data));
             } else if target_plugin != mysql::AuthNativePassword {
                 return Err(ErrNotSupportedAuthMode.clone());
             }
         }
 
-        Ok(Vec::new())
+        Ok(None)
     }
 
     /// Resolves and caches the peer `(host, port)`. On Unix domain sockets, sets `peer_host` and
@@ -3608,8 +3617,11 @@ impl ClientConn {
     /// Handles `COM_CHANGE_USER` (`0x11`): parses credentials, skips the 2-byte charset without
     /// changing `self.collation`, re-checks `max-connections` (`1040`), authenticates with
     /// `zstd_level = 0`, and rolls back completely to the previous session on any error
-    /// (Go `pkg/server/conn.go:2592-2670`).
+    /// (Go `pkg/server/conn.go:2592-2670`). The account's plugin is always checked, also when
+    /// the client names none, followed by SHA-2 / SM3 full authentication (upstream fix
+    /// `72990` / `73015`, after v8.5.8).
     // go: clientConn.handleChangeUser L1
+    // go-fix: release-8.5 commit f688aad6db (upstream PR `72990` / `73015`, R106)
     pub async fn handle_change_user(&mut self, data: &[u8]) -> Result<(), Error> {
         let old_resource_group = self.current_resource_group_name();
         let old_user = self.user.clone();
@@ -3656,11 +3668,21 @@ impl ClientConn {
                 zstd_level: 0,
                 ..Response41::default()
             };
-            if !fake_resp.auth_plugin.is_empty() {
-                let new_pass = self.check_auth_plugin(&mut fake_resp).await?;
-                if !new_pass.is_empty() {
-                    fake_resp.auth = new_pass;
+            // go-fix upstream PR `72990` / `73015` (R106):
+            // check the account's plugin even if the client omits it, so auth_socket always
+            // validates the transport and uses the Unix peer's OS credentials.
+            if let Some(new_pass) = self.check_auth_plugin(&mut fake_resp).await? {
+                fake_resp.auth = new_pass;
+            }
+            // SHA-2 and SM3 need full authentication even when no plugin switch occurs.
+            match fake_resp.auth_plugin.as_str() {
+                mysql::AuthCachingSha2Password => {
+                    fake_resp.auth = self.auth_sha(&fake_resp).await?;
                 }
+                mysql::AuthTiDBSM3Password => {
+                    fake_resp.auth = self.auth_sm3(&fake_resp).await?;
+                }
+                _ => {}
             }
             self.open_session_and_do_auth(
                 &fake_resp.auth,
