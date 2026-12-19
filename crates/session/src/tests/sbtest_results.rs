@@ -8263,3 +8263,226 @@ fn show6b_catalog_priv_binding_stats_end_to_end() {
     );
     assert!(rows.is_empty());
 }
+
+/// D12.12 Slice 5b (Close-out): `SHOW [FULL] COLUMNS FROM <view>` and `DESC <view>` expand view
+/// column types via `try_fill_view_column_type` without mutating shared `InfoSchema` `TableInfo`,
+/// normalize `TypeVarString` -> `TypeVarchar`, and surface `1356` (`ErrViewInvalid`) for broken views.
+#[test]
+fn show_columns_and_desc_view_end_to_end() {
+    use tidb_base::mysql::{TypeLonglong, TypeUnspecified, TypeVarchar};
+    use tidb_infoschema::infoschema_v2::TableItem;
+    use tidb_infoschema::tables::table_from_meta;
+    use tidb_model::{
+        ColumnInfo, DBInfo, StatePublic, TableCacheStatusDisable, TableInfo, TableInfoVersion5,
+        ViewInfo,
+    };
+    use tidb_parser::auth::UserIdentity;
+    use tidb_parser::model::{AlgorithmUndefined, CIStr, SecurityDefiner};
+    use tidb_types::field_type::new_field_type;
+
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+
+    let data = tidb_infoschema::new_data();
+    let mut db_test = DBInfo {
+        id: 1,
+        name: CIStr::new("test"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: StatePublic,
+        ..DBInfo::default()
+    };
+    let mut base_cols = vec![
+        Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("id"),
+            offset: 0,
+            field_type: new_field_type(TypeLonglong),
+            state: StatePublic,
+            ..ColumnInfo::default()
+        }),
+        Arc::new(ColumnInfo {
+            id: 2,
+            name: CIStr::new("name"),
+            offset: 1,
+            field_type: {
+                let mut ft = new_field_type(TypeVarchar);
+                ft.set_flen(32);
+                ft.set_charset("utf8mb4");
+                ft.set_collate("utf8mb4_bin");
+                ft
+            },
+            state: StatePublic,
+            ..ColumnInfo::default()
+        }),
+    ];
+    Arc::make_mut(&mut base_cols[0]).field_type.set_flen(20);
+    let t_base = Arc::new(TableInfo {
+        id: 101,
+        name: CIStr::new("t_base"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: StatePublic,
+        version: TableInfoVersion5,
+        table_cache_status_type: TableCacheStatusDisable,
+        columns: Some(base_cols),
+        ..TableInfo::default()
+    });
+    // View columns have TypeUnspecified in metadata (just like TiDB stores views) until expanded.
+    let v_ok = Arc::new(TableInfo {
+        id: 102,
+        name: CIStr::new("v_ok"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: StatePublic,
+        version: TableInfoVersion5,
+        table_cache_status_type: TableCacheStatusDisable,
+        columns: Some(vec![
+            Arc::new(ColumnInfo {
+                id: 1,
+                name: CIStr::new("id"),
+                offset: 0,
+                field_type: new_field_type(TypeUnspecified),
+                state: StatePublic,
+                ..ColumnInfo::default()
+            }),
+            Arc::new(ColumnInfo {
+                id: 2,
+                name: CIStr::new("label"),
+                offset: 1,
+                field_type: new_field_type(TypeUnspecified),
+                state: StatePublic,
+                ..ColumnInfo::default()
+            }),
+        ]),
+        view: Some(Box::new(ViewInfo {
+            algorithm: AlgorithmUndefined,
+            definer: Some(Box::new(UserIdentity {
+                username: "root".into(),
+                hostname: "%".into(),
+                ..UserIdentity::default()
+            })),
+            security: SecurityDefiner,
+            select_stmt: "SELECT `id`, CONCAT(`name`, '!') AS `label` FROM `test`.`t_base`".into(),
+            check_option: tidb_parser::model::CheckOptionLocal,
+            cols: Some(vec![CIStr::new("id"), CIStr::new("label")]),
+        })),
+        ..TableInfo::default()
+    });
+    let v_broken = Arc::new(TableInfo {
+        id: 103,
+        name: CIStr::new("v_broken"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: StatePublic,
+        version: TableInfoVersion5,
+        table_cache_status_type: TableCacheStatusDisable,
+        columns: Some(vec![Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("x"),
+            offset: 0,
+            field_type: new_field_type(TypeUnspecified),
+            state: StatePublic,
+            ..ColumnInfo::default()
+        })]),
+        view: Some(Box::new(ViewInfo {
+            algorithm: AlgorithmUndefined,
+            definer: Some(Box::new(UserIdentity {
+                username: "root".into(),
+                hostname: "%".into(),
+                ..UserIdentity::default()
+            })),
+            security: SecurityDefiner,
+            select_stmt: "SELECT `x` FROM `test`.`does_not_exist`".into(),
+            check_option: tidb_parser::model::CheckOptionLocal,
+            cols: Some(vec![CIStr::new("x")]),
+        })),
+        ..TableInfo::default()
+    });
+
+    db_test.deprecated.tables = Some(vec![
+        Arc::clone(&t_base),
+        Arc::clone(&v_ok),
+        Arc::clone(&v_broken),
+    ]);
+    let mut b = tidb_infoschema::new_builder(None, None, Arc::clone(&data));
+    rt.block_on(b.init_with_db_infos(vec![db_test], vec![], vec![], 1))
+        .unwrap();
+    for ti in [&t_base, &v_ok, &v_broken] {
+        let tbl = table_from_meta(
+            tidb_infoschema::autoid::new_allocators_from_tbl_info(None, 1, ti),
+            Arc::clone(ti),
+        )
+        .unwrap();
+        data.add(
+            TableItem {
+                db_name: CIStr::new("test"),
+                db_id: 1,
+                table_name: ti.name.clone(),
+                table_id: ti.id,
+                schema_version: 1,
+                tomb: false,
+            },
+            tbl,
+        );
+    }
+    let is = Arc::new(rt.block_on(b.build(1)));
+    let col_names = |cs: &[Col]| -> Vec<String> { cs.iter().map(|c| c.name.clone()).collect() };
+
+    let store = MockStore::new(100);
+    let mut s = Session::with_store(
+        Dialect::MySQL,
+        Box::new(Defaults),
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Arc::clone(&store) as Arc<dyn Oracle>,
+    );
+    s.set_domain_info_schema(Arc::clone(&is));
+    s.vars_mut().current_db = "test".to_owned();
+
+    let (cols, rows) = run_text(&mut s, "SHOW COLUMNS FROM v_ok").unwrap();
+    assert_eq!(
+        col_names(&cols),
+        vec!["Field", "Type", "Null", "Key", "Default", "Extra"]
+    );
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][0], "id");
+    assert_eq!(rows[0][1], "bigint(20)");
+    assert_eq!(rows[1][0], "label");
+    assert!(
+        rows[1][1].starts_with("varchar("),
+        "expected TypeVarString normalized to varchar(...), got {}",
+        rows[1][1]
+    );
+
+    let (_, desc_rows) = run_text(&mut s, "DESC v_ok").unwrap();
+    assert_eq!(desc_rows, rows);
+
+    let (full_cols, full_rows) = run_text(&mut s, "SHOW FULL COLUMNS FROM v_ok").unwrap();
+    assert_eq!(full_cols.len(), 9);
+    assert_eq!(full_rows.len(), 2);
+    assert_eq!(full_rows[0][0], "id");
+    assert_eq!(full_rows[1][0], "label");
+
+    // Shared InfoSchema TableInfo must remain untouched (TypeUnspecified, no shared mutation).
+    assert_eq!(
+        v_ok.columns.as_ref().unwrap()[0].field_type.get_type(),
+        TypeUnspecified
+    );
+
+    // Broken view surfaces MySQL error 1356 (ErrViewInvalid) on first chunk fetch, matching Go
+    // `ShowExec.Next` -> `fetchShowColumns` -> `tryFillViewColumnType`.
+    let mut rs = block_on(s.execute_stmt(
+        parse("SHOW COLUMNS FROM v_broken"),
+        "SHOW COLUMNS FROM v_broken",
+    ))
+    .unwrap()
+    .expect("a result set");
+    let mut chk = rs.new_chunk().unwrap();
+    let err = block_on(rs.next(&mut s, &mut chk)).unwrap_err();
+    block_on(rs.close(&mut s)).unwrap();
+    assert_eq!(
+        err.code(),
+        1356,
+        "expected ErrViewInvalid (1356), got {err}"
+    );
+}

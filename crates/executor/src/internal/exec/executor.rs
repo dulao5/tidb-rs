@@ -740,16 +740,19 @@ impl BaseExecutor {
         Err(blocked("X", "table delta of the write path"))
     }
 
-    /// GetSysSession gets a system session context from executor.
-    // go: BaseExecutor.GetSysSession L2 (boundary stub, blocked-by:D12.12: its callers are SHOW / ADMIN / GRANT executors)
+    /// GetSysSession gets a system session context from executor (block X: read-only
+    /// SHOW / INFORMATION_SCHEMA executors use direct `PlanCtx` / domain readers instead of
+    /// Go's internal-SQL system session pool).
+    // go: BaseExecutor.GetSysSession L2 (boundary stub, blocked-by:X: Go internal-SQL system session pool not used on read-only node)
     pub fn get_sys_session(&self) -> Result<(), Error> {
-        Err(blocked("D12.12", "the domain's system session pool"))
+        Err(blocked("X", "the domain's system session pool"))
     }
 
-    /// ReleaseSysSession releases a system session context to executor.
-    // go: BaseExecutor.ReleaseSysSession L2 (boundary stub, blocked-by:D12.12: its callers are SHOW / ADMIN / GRANT executors)
+    /// ReleaseSysSession releases a system session context to executor (block X: see
+    /// [`Self::get_sys_session`]).
+    // go: BaseExecutor.ReleaseSysSession L2 (boundary stub, blocked-by:X: Go internal-SQL system session pool not used on read-only node)
     pub fn release_sys_session(&self) -> Result<(), Error> {
-        Err(blocked("D12.12", "the domain's system session pool"))
+        Err(blocked("X", "the domain's system session pool"))
     }
 }
 

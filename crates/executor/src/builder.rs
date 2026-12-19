@@ -647,23 +647,26 @@ impl ExecutorBuilder {
             }
             _ => {}
         }
-        // glue: stub, blocked-by:D12.0, D12.12, D06.6 (the buildXxx of each executor)
+        // glue: stub, blocked-by:D12.0, X, D06.6 (the buildXxx of each executor)
         let (block, what) = match v.kind() {
             PhysicalKind::PointGet | PhysicalKind::BatchPointGet => unreachable!("built above"),
             PhysicalKind::Show
                 if v.as_any()
                     .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShow>()
                     .is_some_and(|ps| {
-                        ps.contents.tp == tidb_parser::ast::ShowStmtType::Tables
-                            && ps
-                                .contents
-                                .db_name
-                                .eq_ignore_ascii_case("information_schema")
+                        matches!(
+                            ps.contents.tp,
+                            tidb_parser::ast::ShowStmtType::Tables
+                                | tidb_parser::ast::ShowStmtType::TableStatus
+                        ) && ps
+                            .contents
+                            .db_name
+                            .eq_ignore_ascii_case("information_schema")
                     }) =>
             {
                 (
                     "D06.6",
-                    "SHOW TABLES FROM information_schema (remaining INFORMATION_SCHEMA table definitions)",
+                    "SHOW TABLES/TABLE STATUS FROM information_schema (remaining INFORMATION_SCHEMA table definitions)",
                 )
             }
             PhysicalKind::Show
@@ -671,7 +674,7 @@ impl ExecutorBuilder {
                     .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShow>()
                     .is_some() =>
             {
-                ("D12.12", "unported SHOW statement")
+                ("X", "unported admin/write SHOW statement")
             }
             // A plan of these kinds that is not their physical plan type (only a test mock):
             // Go's type switch takes the `default` branch.
@@ -1786,6 +1789,7 @@ impl ExecutorBuilder {
             self.err = Some(err);
             return None;
         }
+        let mut expanded_view_table: Option<Result<Arc<tidb_model::TableInfo>, Error>> = None;
         if v.contents.tp == T::Columns
             && let (Some(is), Some(tbl_w)) = (&self.is, &v.contents.table)
             && let Some(tb) = is
@@ -1796,9 +1800,35 @@ impl ExecutorBuilder {
                 .await
         {
             if tb.meta().is_view() {
-                return None;
-            }
-            if let Err(err) = crate::show::check_show_columns_supported(
+                let view_is = sctx.get_domain_info_schema();
+                let view_is_ref = view_is.as_ref().unwrap_or(is);
+                let tz = expr_ctx.get_eval_ctx().location();
+                let parse_opts = tidb_parser::ParseOptions {
+                    sql_mode: tidb_base::mysql::SQLMode(sctx.get_session_vars().sql_mode),
+                    ..tidb_parser::ParseOptions::default()
+                };
+                match crate::show::try_fill_view_column_type(
+                    view_is_ref,
+                    &tidb_parser::model::CIStr::new(&v.contents.db_name),
+                    tb.meta(),
+                    &tz,
+                    &parse_opts,
+                )
+                .await
+                {
+                    Ok(Some(meta)) => expanded_view_table = Some(Ok(meta)),
+                    Ok(None) => {}
+                    Err(err) => {
+                        if tidb_base::blocked::blocked_by(&err).is_some()
+                            || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+                        {
+                            self.err = Some(err);
+                            return None;
+                        }
+                        expanded_view_table = Some(Err(err));
+                    }
+                }
+            } else if let Err(err) = crate::show::check_show_columns_supported(
                 &*expr_ctx,
                 tb.as_ref(),
                 v.contents.extended,
@@ -2065,7 +2095,8 @@ impl ExecutorBuilder {
             .with_analyze_jobs(analyze_jobs)
             .with_column_stats_usage(column_stats_usage)
             .with_show_create_user(show_create_user)
-            .with_binding_cache_status(binding_cache_status),
+            .with_binding_cache_status(binding_cache_status)
+            .with_expanded_view_table(expanded_view_table),
         ))
     }
 

@@ -6253,6 +6253,8 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             ("SHOW HISTOGRAMS_IN_FLIGHT", 1),
             ("SHOW ANALYZE STATUS", 0),
             ("SHOW COLUMN_STATS_USAGE", 0),
+            ("SHOW COLUMNS FROM v1", 1),
+            ("DESC v1", 1),
         ] {
             p.log.clear();
             let Ok(Response::Encoded(rs)) = block_on(r.query(&mut p, sql)) else {
@@ -6284,14 +6286,12 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         // (`executed_stmts` unchanged) in Strict mode.
         let exec_before = r.new.session().executed_stmts();
         for (sql, expected_block) in [
-            ("SHOW TRIGGERS", "blocked-by:D12.12"),
+            ("SHOW PLACEMENT", "blocked-by:X"),
             ("SHOW CREATE TABLE t_cache1", "blocked-by:D06.2"),
             ("SHOW TABLE t_cache1 NEXT_ROW_ID", "blocked-by:D06.2"),
             ("SHOW CREATE TABLE t_ts_expr", "blocked-by:D09.2"),
             ("SHOW COLUMNS FROM t_ts_expr", "blocked-by:D09.2"),
             ("DESC t_ts_expr", "blocked-by:D09.2"),
-            ("SHOW COLUMNS FROM v1", "blocked-by:D12.12"),
-            ("DESC v1", "blocked-by:D12.12"),
             ("SHOW TABLES FROM information_schema", "blocked-by:D06.6"),
             (
                 "SHOW FULL TABLES FROM information_schema LIKE 'STATEMENTS_SUMMARY'",
@@ -6342,14 +6342,12 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         const POC_EXPLAIN: &str =
             "This version of TiDB doesn't yet support 'EXPLAIN statements (read-only prototype)'";
         for (sql, expected_poc_msg) in [
-            ("SHOW TRIGGERS", POC_SHOW),
+            ("SHOW PLACEMENT", POC_SHOW),
             ("SHOW CREATE TABLE t_cache1", POC_SHOW),
             ("SHOW TABLE t_cache1 NEXT_ROW_ID", POC_SHOW),
             ("SHOW CREATE TABLE t_ts_expr", POC_SHOW),
             ("SHOW COLUMNS FROM t_ts_expr", POC_SHOW),
             ("DESC t_ts_expr", POC_EXPLAIN),
-            ("SHOW COLUMNS FROM v1", POC_SHOW),
-            ("DESC v1", POC_EXPLAIN),
             ("SHOW TABLES FROM information_schema", POC_SHOW),
             ("SHOW COLUMNS FROM information_schema.triggers", POC_SHOW),
             ("SHOW INDEX FROM information_schema.routines", POC_SHOW),

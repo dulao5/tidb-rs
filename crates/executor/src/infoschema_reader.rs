@@ -4017,7 +4017,7 @@ async fn preload_view_tables(
 }
 
 /// Pre-expanded view outcome recorded in `build_mem_table` (before `Executor::open`).
-enum ViewExpandResult {
+pub(crate) enum ViewExpandResult {
     /// View expanded cleanly: holds `(output_names, column_types)` parallel slices.
     Expanded {
         output_names: Vec<Arc<FieldName>>,
@@ -4034,8 +4034,8 @@ enum ViewExpandResult {
 /// Propagates `blocked-by:*` and incompatible-metadata errors directly so they stop before
 /// `Executor::open` (zero `bug_blocked_after_open`); wraps ordinary view errors into
 /// [`ViewExpandResult::Warning`].
-// glue: pre-open runWithSystemSession view expansion for INFORMATION_SCHEMA.COLUMNS
-async fn expand_view_for_columns(
+// glue: pre-open runWithSystemSession view expansion for INFORMATION_SCHEMA.COLUMNS / SHOW COLUMNS
+pub(crate) async fn expand_view_for_columns(
     is: &InfoSchemaRef,
     schema: &CIStr,
     view_tbl: &Arc<TableInfo>,
