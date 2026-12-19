@@ -103,8 +103,8 @@ impl LogicalPlan for LogicalMemTable {
             ClusterTableStatementsSummaryHistory, ClusterTableTiDBTrx,
         };
         use tidb_infoschema::memtables::{
-            TableDeadlocks, TableSlowQuery, TableStatementsSummary, TableStatementsSummaryHistory,
-            TableTables, TableTiDBTrx,
+            TableDataLockWaits, TableDeadlocks, TableSlowQuery, TableStatementsSummary,
+            TableStatementsSummaryHistory, TableTables, TableTiDBTrx,
         };
         let prunable = [
             TableStatementsSummary,
@@ -115,7 +115,7 @@ impl LogicalPlan for LogicalMemTable {
             ClusterTableSlowLog,
             TableTiDBTrx,
             ClusterTableTiDBTrx,
-            "DATA_LOCK_WAITS", // infoschema.TableDataLockWaits (not defined yet)
+            TableDataLockWaits,
             TableDeadlocks,
             ClusterTableDeadlocks,
             TableTables,
