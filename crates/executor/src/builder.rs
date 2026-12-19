@@ -3444,10 +3444,8 @@ impl ExecutorBuilder {
 /// buildNoRangeTableReader constructs a [`TableReaderExecutor`] without setting its ranges.
 ///
 /// Uses [`table_reader_schema`] instead of mutating `v`'s schema (exception A3: shared plans
-/// are immutable). Static partitioned tables stop at `blocked("EXC.B", ...)` (B1) and cached
-/// tables stop at `blocked("D06.4", ...)`.
-/// TiDB cluster memory table `User` identity propagation is omitted (`User` is D04.1).
-// go: buildNoRangeTableReader L2 (read-only table_reader_schema per A3; static partition blocked-by:EXC.B (B1); cluster table User is D04.1)
+/// are immutable). Static partitioned tables stop at `blocked("EXC.B", ...)` (B1).
+// go: buildNoRangeTableReader L2 (read-only table_reader_schema per A3; static partition blocked-by:EXC.B (B1))
 pub async fn build_no_range_table_reader(
     b: &mut ExecutorBuilder,
     sctx: &mut dyn SessionContext,
@@ -3532,6 +3530,16 @@ pub async fn build_no_range_table_reader(
     };
     e.build_virtual_column_info();
 
+    if v.store_type == tidb_base::kv::TiDB
+        && let Some(u) = sctx.get_session_vars().user.as_ref()
+    {
+        // User info is used to do privilege check. It is only used in TiDB cluster memory table.
+        let mut user = tipb::UserIdentity::default();
+        user.set_user_name(u.username.clone());
+        user.set_user_host(u.hostname.clone());
+        e.dag_pb.set_user(user);
+    }
+
     for i in 0..schema.columns.len() {
         e.dag_pb.mut_output_offsets().push(i as u32);
     }
@@ -3543,6 +3551,27 @@ pub async fn build_no_range_table_reader(
     }
 
     Ok(e)
+}
+
+/// Pre-open whitelist guard for `kv.TiDB` `ClusterTable` execution (`D12.13` `CSD8a`,
+/// `specs/D12.13-infoschema-reader/cluster-storage-diag-spec.md` §4.3).
+///
+/// `TIFLASH_REPLICA` routes exclusively to the Go DDL owner via `DDLOwner` forwarding.
+/// All other `AllTiDB` `CLUSTER_*` tables stay blocked before `open()` until `CSD8c`
+/// replaces the empty-row `coprocessor_with_mgr` stub on `tidb-rs` nodes (and
+/// `CLUSTER_SLOW_QUERY` remains blocked until `inspection-metrics-slowlog`), preventing
+/// silent empty-set responses.
+// glue: pre-open ClusterTable execution whitelist until CSD8c remote DAG server lands (blocked-by:D12.13)
+fn check_cluster_table_execution_supported(table_name: &str) -> Result<(), Error> {
+    if table_name.eq_ignore_ascii_case(tidb_infoschema::cluster::TABLE_TI_FLASH_REPLICA) {
+        return Ok(());
+    }
+    Err(blocked(
+        "D12.13",
+        &format!(
+            "cluster table `{table_name}` execution requires CSD8c remote TiDB coprocessor server"
+        ),
+    ))
 }
 
 /// assertByItemsAreColumns asserts that all expressions in `by_items` are `Column` types.
@@ -3732,6 +3761,12 @@ impl ExecutorBuilder {
                 return None;
             }
         };
+        if v.store_type == tidb_base::kv::TiDB
+            && let Err(err) = check_cluster_table_execution_supported(&ts.table.name.o)
+        {
+            self.err = Some(err);
+            return None;
+        }
         assert_by_items_are_columns(&ts.by_items);
 
         // Pre-Open fallback guards (spec §11.1, §11.2): detect unsupported branches before
@@ -9367,6 +9402,25 @@ mod tests {
             assert!(
                 tids.iter().all(|&tid| tid == 77),
                 "global-index IndexLookUp inner must scan base table 77, got {tids:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn csd8a_cluster_table_pre_open_guard() {
+        assert!(check_cluster_table_execution_supported("TIFLASH_REPLICA").is_ok());
+        assert!(check_cluster_table_execution_supported("tiflash_replica").is_ok());
+        for name in [
+            "CLUSTER_PROCESSLIST",
+            "CLUSTER_SLOW_QUERY",
+            "CLUSTER_DEADLOCKS",
+            "CLUSTER_STATEMENTS_SUMMARY",
+        ] {
+            let err = check_cluster_table_execution_supported(name).unwrap_err();
+            assert_eq!(
+                tidb_base::blocked::blocked_by(&err),
+                Some("D12.13"),
+                "{name}: {err}"
             );
         }
     }

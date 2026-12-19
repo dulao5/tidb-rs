@@ -1016,6 +1016,22 @@ impl Clone for FieldType {
 /// [`interned_name_count`] and spec N13 §8.
 // glue: N13 §8 interned FieldType charset / collation names (Go strings share their bytes)
 pub fn intern_name(s: &str) -> &'static str {
+    // Fast path for common charset/collation names to avoid HashSet/SipHash overhead in hot paths.
+    match s {
+        "" => return "",
+        "binary" => return "binary",
+        "utf8mb4" => return "utf8mb4",
+        "utf8mb4_bin" => return "utf8mb4_bin",
+        "utf8mb4_general_ci" => return "utf8mb4_general_ci",
+        "utf8mb4_0900_ai_ci" => return "utf8mb4_0900_ai_ci",
+        "utf8" => return "utf8",
+        "utf8_bin" => return "utf8_bin",
+        "latin1" => return "latin1",
+        "latin1_bin" => return "latin1_bin",
+        "ascii" => return "ascii",
+        "ascii_bin" => return "ascii_bin",
+        _ => {}
+    }
     static KNOWN: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         use crate::charset_gen::{COLLATIONS, KNOWN_CHARSETS, SUPPORTED_CHARSETS};
         let mut set: HashSet<&'static str> = HashSet::new();
