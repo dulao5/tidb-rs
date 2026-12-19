@@ -543,6 +543,46 @@ impl ExecutorBuilder {
                     return self.build_show_next_row_id(sctx, v).await;
                 }
             }
+            PhysicalKind::ShowDDL => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::ShowDDL>()
+                {
+                    return self.build_show_ddl(sctx, v).await;
+                }
+            }
+            PhysicalKind::ShowDDLJobs => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShowDDLJobs>()
+                {
+                    return self.build_show_ddl_jobs(sctx, v);
+                }
+            }
+            PhysicalKind::ShowDDLJobQueries => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::ShowDDLJobQueries>()
+                {
+                    return self.build_show_ddl_job_queries(sctx, v);
+                }
+            }
+            PhysicalKind::ShowDDLJobQueriesWithRange => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::ShowDDLJobQueriesWithRange>(
+                ) {
+                    return self.build_show_ddl_job_queries_with_range(sctx, v);
+                }
+            }
+            PhysicalKind::AdminShowBDRRole => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::AdminShowBDRRole>()
+                {
+                    return self.build_admin_show_bdr_role(sctx, v);
+                }
+            }
             PhysicalKind::Apply => {
                 if let Some(v) = v
                     .as_any()
@@ -645,6 +685,11 @@ impl ExecutorBuilder {
             | PhysicalKind::Deallocate
             | PhysicalKind::DDL
             | PhysicalKind::ShowNextRowID
+            | PhysicalKind::ShowDDL
+            | PhysicalKind::ShowDDLJobs
+            | PhysicalKind::ShowDDLJobQueries
+            | PhysicalKind::ShowDDLJobQueriesWithRange
+            | PhysicalKind::AdminShowBDRRole
             | PhysicalKind::Explain
             | PhysicalKind::MemTable
             | PhysicalKind::Show
@@ -1482,6 +1527,185 @@ impl ExecutorBuilder {
             v.table_schema.clone(),
             v.table_name.clone(),
             is,
+        )))
+    }
+
+    // go: executorBuilder.buildShowDDL L2 (uses Domain::fetch_ddl_owner_info + fresh-TSO KV snapshot instead of GetSysSession, N2)
+    async fn build_show_ddl(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::common_plans::ShowDDL,
+    ) -> Option<Box<dyn Executor>> {
+        let (ddl_owner_id, owner_address, self_id) = match sctx.fetch_ddl_owner_info().await {
+            Ok(info) => info,
+            Err(err) => {
+                self.err = Some(err);
+                return None;
+            }
+        };
+        let is = sctx
+            .get_domain_info_schema()
+            .or_else(|| self.is.as_ref().map(Arc::clone));
+        let store = sctx.get_store();
+        let (schema_ver, jobs) = if let Some(store) = store {
+            let ver = match store
+                .current_version(tidb_kv::txn_scope_var::GlobalTxnScope)
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            };
+            let snap: Arc<dyn tidb_kv::kv::Snapshot> = store.get_snapshot(ver);
+            snap.set_option(tidb_kv::option::RequestSourceInternal, Box::new(true));
+            snap.set_option(
+                tidb_kv::option::RequestSourceType,
+                Box::new(tidb_kv::option::InternalTxnDDL.to_owned()),
+            );
+            let jobs = if let Some(ref is) = is {
+                match crate::show_ddl_jobs::load_ddl_info_jobs(snap.as_ref(), is.as_ref()).await {
+                    Ok(j) => j,
+                    Err(err) => {
+                        self.err = Some(err);
+                        return None;
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            let schema_ver = match tidb_infoschema::meta::new_reader(snap)
+                .get_schema_version_with_non_empty_diff()
+                .await
+            {
+                Ok(sv) => sv,
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            };
+            (schema_ver, jobs)
+        } else {
+            let sv = is.as_ref().map_or(0, |is| is.schema_meta_version());
+            (sv, Vec::new())
+        };
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(crate::show_ddl::ShowDDLExec::new(
+            base,
+            schema_ver,
+            ddl_owner_id,
+            owner_address,
+            jobs,
+            self_id,
+        )))
+    }
+
+    // go: executorBuilder.buildShowDDLJobs L2 (passes store + InfoSchema directly for fresh-TSO snapshot, N2)
+    fn build_show_ddl_jobs(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::physical_plans::PhysicalShowDDLJobs,
+    ) -> Option<Box<dyn Executor>> {
+        let is = sctx
+            .get_domain_info_schema()
+            .or_else(|| self.is.as_ref().map(Arc::clone));
+        let store = sctx.get_store();
+        let vars = sctx.get_session_vars();
+        let loc = vars.location();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(crate::show_ddl_jobs::ShowDDLJobsExec::new(
+            base,
+            v.job_number,
+            is,
+            store,
+            loc,
+        )))
+    }
+
+    // go: executorBuilder.buildShowDDLJobQueries L2 (passes store + InfoSchema directly for fresh-TSO snapshot, N2)
+    fn build_show_ddl_job_queries(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::common_plans::ShowDDLJobQueries,
+    ) -> Option<Box<dyn Executor>> {
+        let is = sctx
+            .get_domain_info_schema()
+            .or_else(|| self.is.as_ref().map(Arc::clone));
+        let store = sctx.get_store();
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(
+            crate::show_ddl_job_queries::ShowDDLJobQueriesExec::new(
+                base,
+                store,
+                is,
+                v.job_ids.clone(),
+            ),
+        ))
+    }
+
+    // go: executorBuilder.buildShowDDLJobQueriesWithRange L2 (passes store + InfoSchema directly for fresh-TSO snapshot, N2)
+    fn build_show_ddl_job_queries_with_range(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::common_plans::ShowDDLJobQueriesWithRange,
+    ) -> Option<Box<dyn Executor>> {
+        let is = sctx
+            .get_domain_info_schema()
+            .or_else(|| self.is.as_ref().map(Arc::clone));
+        let store = sctx.get_store();
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(
+            crate::show_ddl_job_queries::ShowDDLJobQueriesWithRangeExec::new(
+                base, store, is, v.offset, v.limit,
+            ),
+        ))
+    }
+
+    // go: executorBuilder.buildAdminShowBDRRole L2 (passes store directly for fresh-TSO snapshot, N2)
+    fn build_admin_show_bdr_role(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::common_plans::AdminShowBDRRole,
+    ) -> Option<Box<dyn Executor>> {
+        let store = sctx.get_store();
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(crate::show_bdr_role::AdminShowBDRRoleExec::new(
+            base, store,
         )))
     }
 

@@ -301,6 +301,24 @@ pub(super) fn show_precheck(
     Ok(())
 }
 
+/// Step 1–2 for read-only `ADMIN SHOW` statements (`D12.12 Slice 4`):
+/// - Prepared `ADMIN SHOW` (`allow_params == true`) stays on PoC (`Reason::Kind`).
+/// - Validates any `WHERE` expression on `ADMIN SHOW DDL JOBS [num] WHERE ...`.
+pub(super) fn admin_precheck(
+    admin: &tidb_parser::ast::AdminStmt,
+    allow_params: bool,
+) -> Result<(), Reject> {
+    if allow_params {
+        return Err(Reject::reason(super::Reason::Kind));
+    }
+    if let Some(w) = &admin.where_ {
+        let mut v = Walker::new(false);
+        v.step(w)?;
+        v.finish(Ok(()))?;
+    }
+    Ok(())
+}
+
 /// Step 1–2 for `SET` statements (`specs/D12.12-prepare/spec.md` §1.6, `specs/D12.12-set`
 /// §3.2):
 /// - An assignment `set_stmt_unported` refuses, or one of a session variable the PoC cannot
@@ -377,6 +395,7 @@ pub(super) fn check_prepared_inner_stmt(stmt: &Stmt, current_db: &str) -> Result
         Stmt::SetOpr(set) => ast_precheck(QueryStmt::SetOpr(set), true),
         Stmt::Set(set) => set_precheck(set, true),
         Stmt::Show(show) => show_precheck(show, true, current_db),
+        Stmt::Admin(admin) => admin_precheck(admin, true),
         Stmt::Explain(ex) => check_prepared_inner_stmt(&ex.stmt, current_db),
         _ => Ok(()),
     }

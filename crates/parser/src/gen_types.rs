@@ -170,9 +170,6 @@ impl FromNode for SelectIntoOption { fn from_node(n: Node) -> Self { SelectIntoO
 /// Go: ast.SetRoleStmt
 #[derive(Debug, Default)] pub struct SetRoleStmt(pub Option<Box<Node>>);
 impl FromNode for SetRoleStmt { fn from_node(n: Node) -> Self { SetRoleStmt(Some(Box::new(n))) } }
-/// Go: ast.LimitSimple
-#[derive(Debug, Default)] pub struct LimitSimple(pub Option<Box<Node>>);
-impl FromNode for LimitSimple { fn from_node(n: Node) -> Self { LimitSimple(Some(Box::new(n))) } }
 /// Go: ast.BDRRole
 #[derive(Debug, Default)] pub struct BDRRole(pub Option<Box<Node>>);
 impl FromNode for BDRRole { fn from_node(n: Node) -> Self { BDRRole(Some(Box::new(n))) } }

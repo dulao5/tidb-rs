@@ -29,7 +29,7 @@ use crate::core::physical_plans::{
     PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin,
     PhysicalIndexLookUpReader, PhysicalIndexMergeJoin, PhysicalIndexMergeReader,
     PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit, PhysicalMaxOneRow, PhysicalMergeJoin,
-    PhysicalProjection, PhysicalSelection, PhysicalShow, PhysicalShuffle,
+    PhysicalProjection, PhysicalSelection, PhysicalShow, PhysicalShowDDLJobs, PhysicalShuffle,
     PhysicalShuffleReceiverStub, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual,
     PhysicalTableReader, PhysicalTableScan, PhysicalTopN, PhysicalUnionAll, PhysicalWindow,
     set_mpp_or_batch_cop_for_table_scan,
@@ -235,6 +235,20 @@ impl PhysicalShow {
     // go: PhysicalShow.Init L1 [M-SELF, M-CTX]
     pub fn init(mut self, ctx: &PlanCtx<'_>) -> PhysicalShow {
         self.sp.base = new_base_physical_plan(ctx, tidb_observe::plancodec::id::TypeShow, 0);
+        // Just use pseudo stats to avoid panic.
+        self.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+            row_count: 1.0,
+            ..Default::default()
+        })));
+        self
+    }
+}
+
+impl PhysicalShowDDLJobs {
+    /// Init initializes PhysicalShowDDLJobs.
+    // go: PhysicalShowDDLJobs.Init L1 [M-SELF, M-CTX]
+    pub fn init(mut self, ctx: &PlanCtx<'_>) -> PhysicalShowDDLJobs {
+        self.sp.base = new_base_physical_plan(ctx, tidb_observe::plancodec::id::TypeShowDDLJobs, 0);
         // Just use pseudo stats to avoid panic.
         self.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
             row_count: 1.0,
