@@ -69,8 +69,16 @@ use crate::infoschema_v2::{
 use crate::meta::Mutator;
 use crate::table::{self, TableRef};
 
-/// The session factory of cached tables (Go `func() (pools.Resource, error)`).
-pub type Factory = Arc<dyn Fn() -> Result<Box<dyn std::any::Any + Send>, Error> + Send + Sync>;
+/// The control-plane runtime factory for cached tables (Go `func() (pools.Resource, error)`,
+/// adapted in D06.4 part 2 to return `Arc<TableCacheRuntime>`).
+pub type Factory =
+    Arc<dyn Fn() -> Result<Arc<crate::table::TableCacheRuntime>, Error> + Send + Sync>;
+
+/// Wraps a shared [`crate::table::TableCacheRuntime`] into an InfoSchema [`Factory`].
+// glue: helper constructing InfoSchema Factory from TableCacheRuntime
+pub fn table_cache_factory(runtime: Arc<crate::table::TableCacheRuntime>) -> Factory {
+    Arc::new(move || Ok(Arc::clone(&runtime)))
+}
 
 /// Builder builds a new InfoSchema.
 pub struct Builder {
@@ -1107,17 +1115,21 @@ impl Builder {
     }
 }
 
-/// The CachedTable branch of Go (`t.Init(factory session's SQLExecutor)`, loading the
-/// cache through an internal session) is D06.4 part 2 (`cache.go`): a cached table is the
-/// part-1 [`table::CachedTable`] marker without a cache, so it is returned without `Init`
-/// and its readers stop at their boundary stubs (blocked-by:D06.4).
+/// Builds a table from `tbl_info` and initializes cached tables through `factory` when provided
+/// (Go `infoschema/builder.go:1077` `tableFromMeta`).
 // go: tableFromMeta L1
 pub(crate) fn table_from_meta(
     alloc: Allocators,
-    _factory: Option<&Factory>,
+    factory: Option<&Factory>,
     tbl_info: Arc<TableInfo>,
 ) -> Result<TableRef, Error> {
     let ret = table::table_from_meta(alloc, tbl_info)?;
+    if let Some(t) = ret.as_cached_table()
+        && let Some(factory) = factory
+    {
+        let rt = factory()?;
+        t.init(rt)?;
+    }
     Ok(ret)
 }
 

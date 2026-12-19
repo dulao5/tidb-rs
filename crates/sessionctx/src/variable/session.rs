@@ -986,9 +986,10 @@ impl SessionVars {
 /// the memory/OOM/log atomics, `tidb_generate_binary_plan`, whose hook only stores
 /// `GenerateBinaryPlan` (read by the statements summary's `BINARY_PLAN` and the slow log),
 /// the slow log rules and rate limit, whose hooks only store `GlobalSlowLogRules` and
-/// `GlobalSlowLogRateLimiter` (read by the slow log), and `max_prepared_stmt_count`, whose
-/// hook only stores `MaxPreparedStmtCountValue` (instance-wide prepared-statement cap, #964).
-pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 9] = [
+/// `GlobalSlowLogRateLimiter` (read by the slow log), `max_prepared_stmt_count`, whose
+/// hook only stores `MaxPreparedStmtCountValue` (instance-wide prepared-statement cap, #964),
+/// and `tidb_table_cache_lease`, whose hook only stores `TableCacheLease` (D06.4 part 2).
+pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 10] = [
     super::names::TiDBServerMemoryLimit,
     super::names::TiDBServerMemoryLimitSessMinSize,
     "tidb_mem_oom_action",
@@ -998,6 +999,7 @@ pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 9] = [
     "tidb_slow_log_rules",
     "tidb_slow_log_max_per_sec",
     "max_prepared_stmt_count",
+    "tidb_table_cache_lease",
 ];
 
 struct DefaultOnlyGlobalAccessor;
@@ -1074,3 +1076,23 @@ impl<T: ?Sized + Sync> AmbiguousIfSync<Invalid> for T {}
 const _: fn() = || {
     let _ = <SessionVars as AmbiguousIfSync<_>>::some_item;
 };
+
+#[cfg(test)]
+mod readonly_global_sync_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn sync_readonly_memory_globals_updates_table_cache_lease() {
+        let prev = super::super::tidb_vars::TableCacheLease.load(Ordering::SeqCst);
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_table_cache_lease").then(|| "7".to_owned())
+        });
+        assert_eq!(
+            super::super::tidb_vars::TableCacheLease.load(Ordering::SeqCst),
+            7
+        );
+        // Restore previous value so other tests see the default.
+        super::super::tidb_vars::TableCacheLease.store(prev, Ordering::SeqCst);
+    }
+}
