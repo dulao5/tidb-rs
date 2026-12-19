@@ -214,6 +214,12 @@ impl HashAggFinalCore {
         }
     }
 
+    /// Installs a disk-restored partition table for emission (`D01.10` SP7).
+    // glue: D01.10 SP7 HashAggFinalWorker.restoreDataFromDisk sets restored partition map
+    pub(crate) fn set_restored_table(&mut self, table: FaithfulGroupTable) {
+        self.partial_result_map = KernelTable::Faithful(table);
+    }
+
     /// Drops the result table's groups and frees it.
     // glue: N6 step 1 (Rule 14 split: release of partialResultMap in HashAggFinalWorker.cleanup)
     pub(crate) fn clear_and_shrink(&mut self) {
