@@ -7354,6 +7354,7 @@ fn clear_not_null_in_subtree(arena: &mut PlanArena, root: PlanId, target_uid: i6
             | LogicalKind::MemTable
             | LogicalKind::Show
             | LogicalKind::UnionAll
+            | LogicalKind::UnionScan
             | LogicalKind::CTE
             | LogicalKind::CTETable => {}
             LogicalKind::Expand => {
@@ -9621,31 +9622,24 @@ impl<'ast> PlanBuilder<'ast> {
         ds.possible_access_paths = ds.all_possible_access_paths.clone();
 
         let dirty = table_has_dirty_content(ctx, &table_info)?;
-        if dirty
-            || table_info.temp_table_type == TempTableLocal
-            || table_info.table_cache_status_type == TableCacheStatusEnable
-        {
-            // us := logicalop.LogicalUnionScan{HandleCols: handleCols}.Init(...)
-            // (logical_plan_builder.go:5436-5438). Of the three cases only the cached table
-            // reaches here on the read-only node: `dirty` is always false (a transaction that
-            // wrote runs on the PoC, and `table_has_dirty_content` stops at D09.13 without the
-            // answer), and a local temporary table exists only in the session that created it
-            // (CREATE TEMPORARY TABLE, never in the shared InfoSchema; not supported here). The
-            // union scan of cached and local temporary tables (and its reader over the table
-            // cache) is D06.4 part 2 (spec D06.4 tasks "第 2 部分": tables/cache.go, temptable/*).
-            // glue: blocked-by:D06.4 (part 2: LogicalUnionScan over a cached table or a local temporary table; the dirty-transaction case is the write path)
-            return Err(blocked(
-                "D06.4",
-                "a union scan (a cached table or a local temporary table, part 2)",
-            ));
+        let handle_cols = ds.handle_cols.clone();
+        let ds_id = ctx.arena.alloc(Box::new(ds));
+        if table_info.temp_table_type == TempTableLocal {
+            return Err(blocked("D06.4", "UnionScan for local temporary table"));
+        }
+        if dirty || table_info.table_cache_status_type == TableCacheStatusEnable {
+            let mut us = crate::logicalop::LogicalUnionScan::init(
+                ctx,
+                self.get_select_offset(),
+                handle_cols,
+            );
+            us.base.set_children(vec![ds_id]);
+            return Ok(ctx.arena.alloc(Box::new(us)));
         }
 
         // Adding ExtraPhysTblIDCol for SelectLock (SELECT FOR UPDATE) is done when building SelectLock
 
-        // sessionVars.StmtCtx.TblInfo2UnionScan[tableInfo] = dirty: dirty is false here (a
-        // dirty table stopped above), and the union scan that reads the map is not built
-        // (D09.1 spec §5).
-        Ok(ctx.arena.alloc(Box::new(ds)))
+        Ok(ds_id)
     }
 
     /// buildApplyWithJoinType builds apply plan with outerPlan and innerPlan, which apply join with

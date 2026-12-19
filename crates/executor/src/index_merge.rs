@@ -873,6 +873,14 @@ impl Executor for IndexMergeReaderExecutor {
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }
+    // glue: M-IFACE
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    // glue: M-IFACE
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
 
     // glue: M-SELF embedded BaseExecutorV2
     fn base_mut(&mut self) -> &mut BaseExecutorV2 {
@@ -2789,7 +2797,9 @@ mod tests {
             assert_eq!(sctx.get_session_vars().stmt_ctx().table_ids_len(), 0);
         }
 
-        // Guard 2: cached table stops with blocked-by:D06.4 before mutating TelemetryInfo/StmtCtx.
+        // Guard 2: cached table is no longer blocked by D06.4 (IndexMerge bypasses cache and
+        // reads TiKV directly per Go `builder.go:1517`). Without InfoSchema, build fails with
+        // table-not-found rather than blocked-by:D06.4 and restores TelemetryInfo/StmtCtx.
         {
             let mut sctx = MockSession::new(100);
             let tbl_info = test_table_with_two_indexes(100, false, true);
@@ -2821,7 +2831,10 @@ mod tests {
             let mut b = new_executor_builder(&sctx, None, Arc::clone(&ti));
             let res = b.build_index_merge_reader(&mut sctx, &im).await;
             assert!(res.is_none());
-            assert!(b.err.unwrap().to_string().contains("blocked-by:D06.4"));
+            assert!(
+                !b.err.unwrap().to_string().contains("blocked-by:D06.4"),
+                "IndexMerge on cached table must not be blocked by D06.4"
+            );
             assert!(!ti.use_index_merge.load(Ordering::SeqCst));
             assert_eq!(sctx.get_session_vars().stmt_ctx().table_ids_len(), 0);
         }

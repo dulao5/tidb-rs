@@ -1506,10 +1506,9 @@ fn rewrite_avoid_column_evaluator_for_proj_below_union(p: &mut PhysicalPlanRef) 
 
 /// eliminateUnionScanAndLock set lock property for PointGet and BatchPointGet and eliminates UnionScan and Lock.
 ///
-/// `PhysicalLock` and `PhysicalUnionScan` are not ported (the locking read, write path X; the
-/// union scan of cached / local temporary tables, D06.4 part 2): with neither a lock nor a union scan in the plan, Go
-/// returns the plan unchanged.
-// go: eliminateUnionScanAndLock L2 (the Lock / UnionScan arms come with those operators)
+/// `PhysicalLock` is not ported (the locking read, write path X); `PhysicalUnionScan` above a
+/// `PointGetPlan` or `BatchPointGetPlan` is eliminated here (`optimizer.go:1125`).
+// go: eliminateUnionScanAndLock L2 (PhysicalLock is write path X)
 fn eliminate_union_scan_and_lock(
     ctx: &PlanCtx<'_>,
     p: PhysicalPlanRef,
@@ -1517,6 +1516,7 @@ fn eliminate_union_scan_and_lock(
     let _ = ctx;
     let mut point_get = false;
     let mut batch_point_get = false;
+    let mut union_scan_id: Option<i32> = None;
     iterate_physical_plan(&p, &mut |p| {
         if p.children().len() > 1 {
             return false;
@@ -1524,6 +1524,7 @@ fn eliminate_union_scan_and_lock(
         match p.kind() {
             PhysicalKind::PointGet => point_get = true,
             PhysicalKind::BatchPointGet => batch_point_get = true,
+            PhysicalKind::UnionScan => union_scan_id = Some(p.id()),
             _ => {}
         }
         true
@@ -1531,8 +1532,15 @@ fn eliminate_union_scan_and_lock(
     if !point_get && !batch_point_get {
         return Ok(p);
     }
-    // physLock == nil && unionScan == nil: neither operator is ported.
-    Ok(p)
+    let Some(us_id) = union_scan_id else {
+        return Ok(p);
+    };
+    Ok(transform_physical_plan(p, &mut |node| {
+        if node.kind() == PhysicalKind::UnionScan && node.id() == us_id {
+            return Arc::clone(&node.children()[0]);
+        }
+        node
+    }))
 }
 
 // go: iteratePhysicalPlan L1
@@ -1545,10 +1553,8 @@ fn iterate_physical_plan(p: &PhysicalPlanRef, f: &mut dyn FnMut(&dyn PhysicalPla
     }
 }
 
-/// `transformPhysicalPlan`: Go's only caller (`eliminateUnionScanAndLock`) removes Lock /
-/// UnionScan nodes, which are not ported.
+/// `transformPhysicalPlan`: post-order transform over a physical plan tree (`optimizer.go:1185`).
 // go: transformPhysicalPlan L1 [M-PLAN]
-#[allow(dead_code)]
 fn transform_physical_plan(
     mut p: PhysicalPlanRef,
     f: &mut dyn FnMut(PhysicalPlanRef) -> PhysicalPlanRef,
