@@ -1516,6 +1516,9 @@ pub(crate) fn collect_show_variables(
         if sv.is_noop && !enable_noop {
             continue;
         }
+        // SEM (`D00.3`) is disabled on tidb-rs (`enable_sem = false`), so Go's
+        // `SysVarHiddenForSem` filter is always false (matching `infoschema_reader.rs`
+        // `VARIABLES_INFO` and `expression_rewriter.rs`).
         if !field_filter.is_empty() && sv.name != field_filter {
             continue;
         }
@@ -1552,6 +1555,9 @@ pub(crate) fn collect_show_status(
         if global_scope && val.scope == ScopeSession {
             continue;
         }
+        // SEM (`D00.3`) is disabled on tidb-rs (`enable_sem = false`), so Go's
+        // `sem.IsEnabled() && sem.IsInvisibleStatusVar(name)` / `RESTRICTED_STATUS_ADMIN`
+        // privilege filter is never active.
         rows.push((name, val.value.to_string()));
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1568,6 +1574,9 @@ pub(crate) fn collect_show_session_states(
     use tidb_sessionctx::variable::variable::get_sys_vars;
 
     // Active transactions cannot be migrated (Go session.go:4668-4673).
+    // Go's remaining migration-rejection checks (local temporary tables, advisory locks via
+    // `GET_LOCK`, `LOCK TABLES`, and open server-side cursors) are unreachable on a read-only
+    // tidb-rs node because none of those stateful write/lock/cursor sessions can exist here.
     if sctx.txn_valid_and_internal().0 {
         return Err(ErrCannotMigrateSession
             .gen_with_stack_by_args(go_args!("session has an active transaction")));
@@ -1592,6 +1601,9 @@ pub(crate) fn collect_show_session_states(
     states.system_vars = Some(sys_vars);
 
     // Encode prepared statements (Go TiDBContext.EncodeSessionStates, driver_tidb.go:440-458).
+    // `param_types` stays empty because `tidb-session`'s `prepared_stmts` only stores SQL-text
+    // `PREPARE` statements; binary `COM_STMT_PREPARE` protocol parameter metadata lives in the
+    // server layer (`D03.1`) / PoC server rather than `SessionVars`.
     if !vars.state.prepared_stmts.is_empty() {
         let mut pstmts: HashMap<u32, PreparedStmtInfo> =
             HashMap::with_capacity(vars.state.prepared_stmts.len());
