@@ -4500,17 +4500,8 @@ mod tests {
 
     #[tokio::test]
     async fn index_lookup_lifecycle_panic_oom_cancel_and_detach() {
-        let _logger = crate::testutil::PROCESS_LOGGER.lock().await;
-        let sink = tidb_log::sink::MemorySink::new();
-        let cfg = tidb_base::config::LogConfig {
-            level: "info".to_owned(),
-            format: "text".to_owned(),
-            disable_timestamp: false,
-            disable_error_verbose: true,
-            ..tidb_base::config::LogConfig::default()
-        };
-        let log_sink = Arc::clone(&sink);
-        tidb_log::init_logger_with_sinks(&cfg, "", log_sink, None).unwrap();
+        let logger = crate::testutil::ProcessLoggerGuard::install("info").await;
+        let sink = Arc::clone(logger.sink());
         tidb_log::set_panic_hook();
 
         // Normalizes the dynamic timestamp, caller line number, and captured backtrace in a

@@ -140,7 +140,49 @@ impl GlobalVarAccessor for NoGlobals {
     }
 }
 
-fn build_sort_with_quota(
+async fn build_sort_with_quota(
+    chunks: Vec<Chunk>,
+    schema: &Schema,
+    concurrency: i64,
+    quota_bytes: i64,
+    unparallel: bool,
+    pool: Option<tidb_runtime::pool::ExecPool>,
+) -> (
+    SortExec,
+    ExecCtx,
+    Arc<Tracker>,
+    Arc<Tracker>,
+    Arc<Tracker>,
+    crate::testutil::SpillGlobalsFixture,
+) {
+    let spill = crate::testutil::SpillGlobalsFixture::acquire().await;
+    let (exe, ctx, sess_root, stmt_mem, stmt_disk) =
+        build_sort_with_quota_inner(chunks, schema, concurrency, quota_bytes, unparallel, pool);
+    (exe, ctx, sess_root, stmt_mem, stmt_disk, spill)
+}
+
+fn build_sort_with_quota_blocking(
+    chunks: Vec<Chunk>,
+    schema: &Schema,
+    concurrency: i64,
+    quota_bytes: i64,
+    unparallel: bool,
+    pool: Option<tidb_runtime::pool::ExecPool>,
+) -> (
+    SortExec,
+    ExecCtx,
+    Arc<Tracker>,
+    Arc<Tracker>,
+    Arc<Tracker>,
+    crate::testutil::SpillGlobalsFixture,
+) {
+    let spill = crate::testutil::SpillGlobalsFixture::acquire_blocking();
+    let (exe, ctx, sess_root, stmt_mem, stmt_disk) =
+        build_sort_with_quota_inner(chunks, schema, concurrency, quota_bytes, unparallel, pool);
+    (exe, ctx, sess_root, stmt_mem, stmt_disk, spill)
+}
+
+fn build_sort_with_quota_inner(
     chunks: Vec<Chunk>,
     schema: &Schema,
     concurrency: i64,
@@ -233,12 +275,11 @@ async fn drain_two_col_rows(
 
 #[tokio::test]
 async fn unparallel_sort_multi_partition_spill_and_external_merge() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     let (fts, schema) = two_col_schema();
     let (chunks, expected) = gen_chunks_and_expected(&fts, 40, 32, 128);
     // ~250 KiB total data; quota 48 KiB triggers multiple partitions and externalSorting merge.
-    let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) =
-        build_sort_with_quota(chunks, &schema, 1, 48 << 10, true, None);
+    let (mut exe, ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+        build_sort_with_quota(chunks, &schema, 1, 48 << 10, true, None).await;
 
     exe.open(&ctx).await.unwrap();
     let got = drain_two_col_rows(&mut exe, &ctx).await.unwrap();
@@ -275,7 +316,6 @@ async fn unparallel_sort_multi_partition_spill_and_external_merge() {
 
 #[test]
 fn unparallel_sort_readonly_background_spill_mid_scan_and_close_race() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -288,7 +328,7 @@ fn unparallel_sort_readonly_background_spill_mid_scan_and_close_race() {
     let (chunks, expected) = gen_chunks_and_expected(&fts, 10, 32, 128);
     // Large enough quota that fetch finishes in memory (1 ReadOnly partition), then an external
     // consumer triggers ReadOnly background offload mid-scan.
-    let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) = build_sort_with_quota(
+    let (mut exe, ctx, sess_root, stmt_mem, stmt_disk, spill1) = build_sort_with_quota_blocking(
         chunks.clone(),
         &schema,
         1,
@@ -361,12 +401,13 @@ fn unparallel_sort_readonly_background_spill_mid_scan_and_close_race() {
         got
     });
     assert_eq!(res, expected);
+    drop(spill1);
 
     // Subcase 2: Close deterministically while a ReadOnly background spill is provably in flight
     // (holding the single BlockingKind::Spill permit via a barrier) -> generation mismatch
     // discards the new file and leaves 0 leaked disk/mem bytes.
-    let (mut exe2, ctx2, sess_root2, stmt_mem2, stmt_disk2) =
-        build_sort_with_quota(chunks, &schema, 1, 256 << 10, true, Some(pool));
+    let (mut exe2, ctx2, sess_root2, stmt_mem2, stmt_disk2, _spill) =
+        build_sort_with_quota_blocking(chunks, &schema, 1, 256 << 10, true, Some(pool));
     rt.block_on(async move {
         exe2.open(&ctx2).await.unwrap();
         let mut req = new_first_chunk(&exe2);
@@ -441,14 +482,13 @@ fn unparallel_sort_readonly_background_spill_mid_scan_and_close_race() {
 
 #[tokio::test]
 async fn parallel_sort_multi_round_spill_and_single_round_spill() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     let (fts, schema) = two_col_schema();
 
     // 1. Multi-round spill (triggers generateResultWithMultiWayMerge).
     {
         let (chunks, expected) = gen_chunks_and_expected(&fts, 48, 32, 128);
-        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) =
-            build_sort_with_quota(chunks, &schema, 4, 48 << 10, false, None);
+        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+            build_sort_with_quota(chunks, &schema, 4, 48 << 10, false, None).await;
         exe.open(&ctx).await.unwrap();
         let got = drain_two_col_rows(&mut exe, &ctx).await.unwrap();
         assert_eq!(got, expected);
@@ -468,8 +508,8 @@ async fn parallel_sort_multi_round_spill_and_single_round_spill() {
     //    generateResultFromMemory -> spillSortedRowsInMemory -> generateResultFromDisk).
     {
         let (chunks, expected) = gen_chunks_and_expected(&fts, 16, 32, 128);
-        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) =
-            build_sort_with_quota(chunks, &schema, 2, 256 << 10, false, None);
+        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+            build_sort_with_quota(chunks, &schema, 2, 256 << 10, false, None).await;
         exe.open(&ctx).await.unwrap();
         let mut req = new_first_chunk(&exe);
         exe.next(&ctx, &mut req).await.unwrap();
@@ -528,7 +568,6 @@ async fn parallel_sort_multi_round_spill_and_single_round_spill() {
 /// deadlocks, exact row-for-row sorted output, and zero leaked tracker bytes.
 #[test]
 fn parallel_sort_backpressure_steal_and_no_steal() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let (fts, schema) = two_col_schema();
     let (base_chunks, expected) = gen_chunks_and_expected(&fts, 64, 32, 160);
 
@@ -545,8 +584,8 @@ fn parallel_sort_backpressure_steal_and_no_steal() {
         let expected_clone = expected.clone();
 
         rt.block_on(async move {
-            let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) =
-                build_sort_with_quota(chunks, &schema_clone, 4, 48 << 10, false, Some(pool));
+            let (mut exe, ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+                build_sort_with_quota(chunks, &schema_clone, 4, 48 << 10, false, Some(pool)).await;
             exe.open(&ctx).await.unwrap();
             let got = drain_two_col_rows(&mut exe, &ctx)
                 .await
@@ -567,14 +606,13 @@ fn parallel_sort_backpressure_steal_and_no_steal() {
 
 #[tokio::test]
 async fn sort_below_10_percent_threshold_falls_back_to_8175() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     let (fts, schema) = two_col_schema();
 
     for unparallel in [true, false] {
         let (chunks, _) = gen_chunks_and_expected(&fts, 10, 32, 64);
         // Quota 1 MiB; external tracker occupies 990 KiB (>90%), leaving SortExec < 10% threshold.
-        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) =
-            build_sort_with_quota(chunks, &schema, 2, 1 << 20, unparallel, None);
+        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+            build_sort_with_quota(chunks, &schema, 2, 1 << 20, unparallel, None).await;
         let external = new_tracker(777, -1);
         external.attach_to(&sess_root).unwrap();
         external.consume(1_040_000).unwrap();
@@ -599,7 +637,6 @@ async fn sort_below_10_percent_threshold_falls_back_to_8175() {
 
 #[tokio::test]
 async fn sort_disk_quota_exceeded_propagates_error_and_cleans_up() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     struct QuotaErrAction {
         base: BaseOOMAction,
     }
@@ -627,8 +664,8 @@ async fn sort_disk_quota_exceeded_propagates_error_and_cleans_up() {
     let (fts, schema) = two_col_schema();
     for unparallel in [true, false] {
         let (chunks, _) = gen_chunks_and_expected(&fts, 32, 32, 128);
-        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) =
-            build_sort_with_quota(chunks, &schema, 2, 32 << 10, unparallel, None);
+        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+            build_sort_with_quota(chunks, &schema, 2, 32 << 10, unparallel, None).await;
         // Put a tiny 512 B disk quota on stmt_disk so spilling fails immediately.
         stmt_disk.set_bytes_limit(512);
         stmt_disk.set_action_on_exceed(Some(Arc::new(QuotaErrAction {
@@ -697,14 +734,13 @@ fn sort_partition_small_spill_chunk_size_and_drop_cleanup() {
 /// 3. `SortPartition::get_next_sorted_row` resolves physical indices when child `Chunk` has `sel`.
 #[tokio::test]
 async fn sort_audit_regressions_required_rows_reopen_and_sel() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     let (fts, schema) = two_col_schema();
 
     // 1. external_sorting respects req.required_rows() = 7 (capacity = 64).
     {
         let (chunks, expected) = gen_chunks_and_expected(&fts, 40, 32, 128);
-        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) =
-            build_sort_with_quota(chunks, &schema, 1, 48 << 10, true, None);
+        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+            build_sort_with_quota(chunks, &schema, 1, 48 << 10, true, None).await;
         exe.open(&ctx).await.unwrap();
         let mut req = new_first_chunk(&exe);
         req.set_required_rows(7, 64);
@@ -740,8 +776,8 @@ async fn sort_audit_regressions_required_rows_reopen_and_sel() {
     // 2. Reopening SortExec (unparallel & parallel) re-attaches trackers and spills on run #2.
     for unparallel in [true, false] {
         let (chunks, expected) = gen_chunks_and_expected(&fts, 40, 32, 128);
-        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) =
-            build_sort_with_quota(chunks, &schema, 2, 48 << 10, unparallel, None);
+        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+            build_sort_with_quota(chunks, &schema, 2, 48 << 10, unparallel, None).await;
         for run in 0..2 {
             stmt_disk.reset().unwrap();
             exe.open(&ctx).await.unwrap();
@@ -855,7 +891,7 @@ fn sp5a_followup_1_dropped_readonly_spill_job_resets_status() {
 /// and still close all remaining partitions, detach trackers, and close the child executor.
 #[tokio::test]
 async fn sp5a_followup_2_close_continues_cleanup_after_first_error() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+    let _spill = crate::testutil::SpillGlobalsFixture::acquire().await;
     use std::sync::atomic::AtomicBool;
 
     struct TrackCloseChild {
@@ -994,13 +1030,12 @@ async fn sp5a_followup_2_close_continues_cleanup_after_first_error() {
 /// from chunk 0 and emitting duplicate rows.
 #[tokio::test]
 async fn sp5a_followup_3a_dropped_next_during_external_sorting_errors_not_duplicates() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     use std::task::{Context, Poll, Waker};
 
     let (fts, schema) = two_col_schema();
     let (chunks, _) = gen_chunks_and_expected(&fts, 40, 32, 128);
-    let (mut exe, mut ctx, sess_root, stmt_mem, stmt_disk) =
-        build_sort_with_quota(chunks, &schema, 1, 48 << 10, true, None);
+    let (mut exe, mut ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+        build_sort_with_quota(chunks, &schema, 1, 48 << 10, true, None).await;
     let bpool = tidb_runtime::blocking::BlockingPool::new(tidb_runtime::blocking::BlockingConfig {
         spill: 1,
         other: 2,
@@ -1074,7 +1109,6 @@ async fn sp5a_followup_3a_dropped_next_during_external_sorting_errors_not_duplic
 /// from row 0 and emitting duplicate rows.
 #[test]
 fn sp5a_followup_3b_dropped_next_during_pending_disk_skip_errors_not_duplicates() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     use std::task::{Context, Poll, Waker};
 
     let rt = Runtime::new(RuntimeConfig {
@@ -1087,8 +1121,8 @@ fn sp5a_followup_3b_dropped_next_during_pending_disk_skip_errors_not_duplicates(
 
     let (fts, schema) = two_col_schema();
     let (chunks, _) = gen_chunks_and_expected(&fts, 10, 32, 128);
-    let (mut exe, mut ctx, sess_root, stmt_mem, stmt_disk) =
-        build_sort_with_quota(chunks, &schema, 1, 256 << 10, true, Some(pool));
+    let (mut exe, mut ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+        build_sort_with_quota_blocking(chunks, &schema, 1, 256 << 10, true, Some(pool));
     let bpool = tidb_runtime::blocking::BlockingPool::new(tidb_runtime::blocking::BlockingConfig {
         spill: 1,
         other: 2,
@@ -1173,7 +1207,6 @@ fn sp5a_followup_3b_dropped_next_during_pending_disk_skip_errors_not_duplicates(
 /// and then complete the spill once a slot frees up.
 #[test]
 fn sp5a_followup_5_full_spill_slots_queues_without_blocking_try_action() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -1184,8 +1217,8 @@ fn sp5a_followup_5_full_spill_slots_queues_without_blocking_try_action() {
 
     let (fts, schema) = two_col_schema();
     let (chunks, expected) = gen_chunks_and_expected(&fts, 10, 32, 128);
-    let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) =
-        build_sort_with_quota(chunks, &schema, 1, 256 << 10, true, Some(pool));
+    let (mut exe, ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+        build_sort_with_quota_blocking(chunks, &schema, 1, 256 << 10, true, Some(pool));
 
     let got = rt.block_on(async move {
         exe.open(&ctx).await.unwrap();
@@ -1285,14 +1318,13 @@ fn sp5a_followup_5_full_spill_slots_queues_without_blocking_try_action() {
 /// must fail cleanly on subsequent `next()` (unparallel) and clean up all trackers on `close()`.
 #[tokio::test]
 async fn sp5a_followup_6a_dropped_next_mid_spill_cleans_up() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
     use std::task::{Context, Waker};
 
     let (fts, schema) = two_col_schema();
     for unparallel in [true, false] {
         let (chunks, _) = gen_chunks_and_expected(&fts, 48, 32, 128);
-        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) =
-            build_sort_with_quota(chunks, &schema, 2, 48 << 10, unparallel, None);
+        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+            build_sort_with_quota(chunks, &schema, 2, 48 << 10, unparallel, None).await;
         exe.open(&ctx).await.unwrap();
 
         let mut req = new_first_chunk(&exe);
@@ -1327,7 +1359,7 @@ async fn sp5a_followup_6a_dropped_next_mid_spill_cleans_up() {
 /// order and exact row multiset without dropping or duplicating rows.
 #[tokio::test]
 async fn sp5a_followup_6b_equal_keys_preserve_all_rows_and_order() {
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+    let _spill = crate::testutil::SpillGlobalsFixture::acquire().await;
     let (fts, schema) = two_col_schema();
     let pad = "p".repeat(128);
     let mut chunks = Vec::new();

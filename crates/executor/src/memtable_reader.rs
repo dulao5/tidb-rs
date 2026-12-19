@@ -12,10 +12,13 @@
 // Constants keep their Go names (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied;
@@ -29,23 +32,25 @@ use tidb_execdetails::execdetails::RuntimeStats;
 use tidb_infoschema::memtables::{
     TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
     TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal, TableClusterConfig,
-    TableClusterHardware, TableClusterInfo, TableClusterLoad, TableClusterSystemInfo,
-    TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges, TableColumns,
-    TableConstraints, TableDDLJobs, TableDeadlocks, TableEngines, TableKeyColumn, TableKeywords,
-    TableMemoryUsage, TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions,
-    TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches,
-    TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics, TableStorageStats,
-    TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions,
-    TableTiDBHotRegionsHistory, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
-    TableTiKVRegionPeers, TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary,
-    TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+    TableClusterHardware, TableClusterInfo, TableClusterLoad, TableClusterLog,
+    TableClusterSystemInfo, TableCollationCharacterSetApplicability, TableCollations,
+    TableColumnPrivileges, TableColumns, TableConstraints, TableDDLJobs, TableDeadlocks,
+    TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory,
+    TableMetricTables, TablePartitions, TablePlacementPolicies, TableProcesslist, TableProfiling,
+    TableReferConst, TableRunawayWatches, TableSchemaPrivileges, TableSchemata, TableSequences,
+    TableStatistics, TableStorageStats, TableTablePrivileges, TableTables,
+    TableTiDBCheckConstraints, TableTiDBHotRegions, TableTiDBHotRegionsHistory, TableTiDBIndexes,
+    TableTiDBServersInfo, TableTiDBTrx, TableTiKVRegionPeers, TableTiKVRegionStatus,
+    TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
+    TableVariablesInfo, TableViews,
 };
+use tidb_kv::diag::{DiagLogMessage, DiagLogStream, DiagSearchLogRequest};
 use tidb_memory::tracker::new_tracker;
 use tidb_model::{ColumnInfo, TableInfo};
 use tidb_planner::PhysicalPlan;
 use tidb_planner::core::memtable_predicate_extractor::{
-    ClusterTableExtractor, HotRegionsHistoryTableExtractor, TableStorageStatsExtractor,
-    TikvRegionPeersExtractor,
+    ClusterLogTableExtractor, ClusterTableExtractor, HotRegionsHistoryTableExtractor,
+    TableStorageStatsExtractor, TikvRegionPeersExtractor,
 };
 use tidb_planner::core::physical_plans::PhysicalMemTable;
 use tidb_sessionctx::stmtctx::StatementContext;
@@ -119,6 +124,10 @@ pub(crate) enum Retriever {
     TableStorageStats(Box<TableStorageStatsRetriever>),
     /// `hotRegionsHistoryRetriver` (`D12.13` `CSD4`: `INFORMATION_SCHEMA.TIDB_HOT_REGIONS_HISTORY`).
     HotRegionsHistory(Box<HotRegionsHistoryRetriever>),
+    /// `clusterServerInfoRetriever` (`D12.13` `CSD7a`: `CLUSTER_{LOAD,HARDWARE,SYSTEMINFO}`).
+    ClusterServerInfo(Box<ClusterServerInfoRetriever>),
+    /// `clusterLogRetriever` (`D12.13` `CSD7a`: `INFORMATION_SCHEMA.CLUSTER_LOG`).
+    ClusterLog(Box<ClusterLogRetriever>),
     /// Test-only retriever double for verifying `MemTableReaderExec.Close` stats registration.
     #[cfg(test)]
     CustomStats {
@@ -141,7 +150,9 @@ impl Retriever {
             | Retriever::ClusterConfig(_)
             | Retriever::TikvRegionPeers(_)
             | Retriever::TableStorageStats(_)
-            | Retriever::HotRegionsHistory(_) => DummyCloser.close(),
+            | Retriever::HotRegionsHistory(_)
+            | Retriever::ClusterServerInfo(_) => DummyCloser.close(),
+            Retriever::ClusterLog(r) => r.close(),
             #[cfg(test)]
             Retriever::CustomStats {
                 closed, close_err, ..
@@ -167,7 +178,9 @@ impl Retriever {
             | Retriever::ClusterConfig(_)
             | Retriever::TikvRegionPeers(_)
             | Retriever::TableStorageStats(_)
-            | Retriever::HotRegionsHistory(_) => DummyCloser.get_runtime_stats(),
+            | Retriever::HotRegionsHistory(_)
+            | Retriever::ClusterServerInfo(_) => DummyCloser.get_runtime_stats(),
+            Retriever::ClusterLog(r) => r.get_runtime_stats(),
             #[cfg(test)]
             Retriever::CustomStats { stats, .. } => stats.as_ref().map(|s| s.clone_stats()),
         }
@@ -689,6 +702,100 @@ pub async fn build_mem_table(
         }));
     }
 
+    if matches!(
+        v.table.name.o.as_str(),
+        TableClusterLoad | TableClusterHardware | TableClusterSystemInfo
+    ) {
+        if sctx.txn_valid_and_internal().0 {
+            sctx.activate_txn().await?;
+        }
+        let plan_ctx = sctx.get_plan_ctx();
+        let extractor = v
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<ClusterTableExtractor>())
+            .cloned()
+            .unwrap_or_default();
+        let (server_info_type, req_priv) =
+            cluster_server_info_type_and_priv(v.table.name.o.as_str());
+        let has_req_priv = tidb_planner::core::logical_plan_builder::has_priv(
+            plan_ctx.privilege_manager.as_deref(),
+            &sctx.get_session_vars().active_roles,
+            req_priv,
+        );
+        let cluster_topo = if has_req_priv && !extractor.skip_request {
+            fetch_cluster_topology(sctx).await?
+        } else {
+            ClusterTopologyInput::default()
+        };
+        let store = sctx.get_store();
+        let vars = sctx.get_session_vars();
+        let retriever = Retriever::ClusterServerInfo(Box::new(ClusterServerInfoRetriever::new(
+            Arc::clone(&v.table),
+            v.columns.clone(),
+            extractor,
+            server_info_type,
+            has_req_priv,
+            cluster_topo,
+            store,
+        )));
+        return Ok(Box::new(MemTableReaderExec {
+            base: new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            table: Arc::clone(&v.table),
+            retriever,
+        }));
+    }
+
+    if v.table.name.o.as_str() == TableClusterLog {
+        if sctx.txn_valid_and_internal().0 {
+            sctx.activate_txn().await?;
+        }
+        let plan_ctx = sctx.get_plan_ctx();
+        let extractor = v
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<ClusterLogTableExtractor>())
+            .cloned()
+            .unwrap_or_default();
+        let has_process_priv = tidb_planner::core::logical_plan_builder::has_priv(
+            plan_ctx.privilege_manager.as_deref(),
+            &sctx.get_session_vars().active_roles,
+            tidb_base::mysql::ProcessPriv,
+        );
+        let cluster_topo = if !extractor.skip_request && has_process_priv {
+            fetch_cluster_topology(sctx).await?
+        } else {
+            ClusterTopologyInput::default()
+        };
+        let store = sctx.get_store();
+        let vars = sctx.get_session_vars();
+        let retriever = Retriever::ClusterLog(Box::new(ClusterLogRetriever::new(
+            Arc::clone(&v.table),
+            v.columns.clone(),
+            extractor,
+            has_process_priv,
+            cluster_topo,
+            store,
+        )));
+        return Ok(Box::new(MemTableReaderExec {
+            base: new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            table: Arc::clone(&v.table),
+            retriever,
+        }));
+    }
+
     // glue: blocked-by:D12.13 (the retrievers of the other memory tables)
     Err(blocked("D12.13", "a memory table (buildMemTable)"))
 }
@@ -726,6 +833,8 @@ impl Executor for MemTableReaderExec {
             Retriever::TikvRegionPeers(r) => r.retrieve().await?,
             Retriever::TableStorageStats(r) => r.retrieve().await?,
             Retriever::HotRegionsHistory(r) => r.retrieve(ctx).await?,
+            Retriever::ClusterServerInfo(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
+            Retriever::ClusterLog(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
             Retriever::ClusterConfig(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
             #[cfg(test)]
             Retriever::CustomStats { .. } => Vec::new(),
@@ -935,6 +1044,95 @@ async fn fetch_cluster_config(
         }
     }
     Ok(final_rows)
+}
+
+/// `diagnosticspb.ServerInfoType` discriminants (`client-rust/src/generated/diagnosticspb.rs`).
+const SERVER_INFO_TYPE_HARDWARE: i32 = 1;
+const SERVER_INFO_TYPE_SYSTEM: i32 = 2;
+const SERVER_INFO_TYPE_LOAD: i32 = 3;
+
+// glue: maps CLUSTER_{HARDWARE,SYSTEMINFO,LOAD} to diagnosticspb.ServerInfoType and required privilege
+fn cluster_server_info_type_and_priv(table_name: &str) -> (i32, tidb_base::mysql::PrivilegeType) {
+    match table_name {
+        TableClusterHardware => (SERVER_INFO_TYPE_HARDWARE, tidb_base::mysql::ConfigPriv),
+        TableClusterSystemInfo => (SERVER_INFO_TYPE_SYSTEM, tidb_base::mysql::ProcessPriv),
+        _ => (SERVER_INFO_TYPE_LOAD, tidb_base::mysql::ProcessPriv),
+    }
+}
+
+/// `clusterLogBatchSize` (`pkg/executor/memtable_reader.go:58`).
+const CLUSTER_LOG_BATCH_SIZE: usize = 256;
+
+/// `clusterServerInfoRetriever` (`pkg/executor/memtable_reader.go:315-345`).
+pub(crate) struct ClusterServerInfoRetriever {
+    table: Arc<TableInfo>,
+    columns: Vec<Arc<ColumnInfo>>,
+    extractor: ClusterTableExtractor,
+    server_info_type: i32,
+    has_req_priv: bool,
+    cluster_topo: ClusterTopologyInput,
+    store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    retrieved: bool,
+}
+
+impl ClusterServerInfoRetriever {
+    // glue: constructor capturing session state in build_mem_table (N2)
+    pub(crate) fn new(
+        table: Arc<TableInfo>,
+        columns: Vec<Arc<ColumnInfo>>,
+        extractor: ClusterTableExtractor,
+        server_info_type: i32,
+        has_req_priv: bool,
+        cluster_topo: ClusterTopologyInput,
+        store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    ) -> Self {
+        Self {
+            table,
+            columns,
+            extractor,
+            server_info_type,
+            has_req_priv,
+            cluster_topo,
+            store,
+            retrieved: false,
+        }
+    }
+
+    /// `clusterServerInfoRetriever.retrieve` (`pkg/executor/memtable_reader.go:323-345`).
+    // go: clusterServerInfoRetriever.retrieve L2 (enforces PROCESS/CONFIG before SkipRequest matching Go; fetches via DiagStorage::fetch_server_info, N2)
+    pub(crate) async fn retrieve(
+        &mut self,
+        stmt_ctx: Option<&StatementContext>,
+    ) -> Result<Vec<Vec<Datum>>, Error> {
+        match self.server_info_type {
+            SERVER_INFO_TYPE_LOAD | SERVER_INFO_TYPE_SYSTEM if !self.has_req_priv => {
+                return Err(ErrSpecificAccessDenied.gen_with_stack_by_args(go_args!("PROCESS")));
+            }
+            SERVER_INFO_TYPE_HARDWARE if !self.has_req_priv => {
+                return Err(ErrSpecificAccessDenied.gen_with_stack_by_args(go_args!("CONFIG")));
+            }
+            _ => {}
+        }
+        if self.extractor.skip_request || self.retrieved {
+            return Ok(Vec::new());
+        }
+        self.retrieved = true;
+        let servers_info =
+            get_cluster_server_info(&self.cluster_topo, self.store.as_deref(), stmt_ctx).await?;
+        let filtered = filter_cluster_server_info(
+            servers_info,
+            &self.extractor.node_types,
+            &self.extractor.instances,
+        );
+        let rows = fetch_cluster_server_info_without_privilege_check(
+            self.store.as_ref(),
+            &filtered,
+            self.server_info_type,
+            stmt_ctx,
+        )
+        .await?;
+        Ok(adjust_columns(&rows, &self.columns, &self.table))
+    }
 }
 
 /// `parseFailpointServerInfo` (`pkg/executor/memtable_reader.go:347-359`).
@@ -1491,6 +1689,470 @@ async fn collect_pd_status_addrs(
         }
     }
     Ok(addrs)
+}
+
+/// Fetches hardware/load/system info from each node via `DiagStorage::fetch_server_info`
+/// concurrently, preserving input node order and recording per-node failures as warnings
+/// (`pkg/infoschema/tables.go:2629-2697`).
+// glue: Go infoschema.FetchClusterServerInfoWithoutPrivilegeCheck
+async fn fetch_cluster_server_info_without_privilege_check(
+    store: Option<&Arc<dyn tidb_kv::kv::Storage>>,
+    servers_info: &[ClusterServerInfo],
+    server_info_type: i32,
+    stmt_ctx: Option<&StatementContext>,
+) -> Result<Vec<Vec<Datum>>, Error> {
+    let Some(diag) = store.and_then(|s| s.diag_storage()) else {
+        return Ok(Vec::new());
+    };
+    let timeout = Duration::from_secs(10);
+    let mut futs = Vec::with_capacity(servers_info.len());
+    for (idx, srv) in servers_info.iter().enumerate() {
+        let remote = if srv.server_type == "tidb" || srv.server_type == "tiproxy" {
+            srv.status_addr.clone()
+        } else {
+            srv.address.clone()
+        };
+        let server_tp = srv.server_type.clone();
+        let addr = srv.address.clone();
+        futs.push(async move {
+            match diag
+                .fetch_server_info(&remote, server_info_type, timeout)
+                .await
+            {
+                Ok(items) => {
+                    let mut rows = Vec::new();
+                    for item in items {
+                        for (k, v) in item.pairs {
+                            rows.push(vec![
+                                new_string_datum(server_tp.as_str()),
+                                new_string_datum(addr.as_str()),
+                                new_string_datum(item.tp.as_str()),
+                                new_string_datum(item.name.as_str()),
+                                new_string_datum(k),
+                                new_string_datum(v),
+                            ]);
+                        }
+                    }
+                    (idx, Ok(rows))
+                }
+                Err(err) => (idx, Err(err)),
+            }
+        });
+    }
+    let mut results = futures::future::join_all(futs).await;
+    results.sort_by_key(|(idx, _)| *idx);
+    let mut final_rows = Vec::new();
+    for (_, res) in results {
+        match res {
+            Ok(rows) => final_rows.extend(rows),
+            Err(err) => {
+                if let Some(sc) = stmt_ctx {
+                    sc.append_warning(err);
+                }
+            }
+        }
+    }
+    Ok(final_rows)
+}
+
+/// `logStreamResult` (`pkg/executor/memtable_reader.go:369-377`).
+struct LogStreamResult {
+    stream: Option<DiagLogStream>,
+    addr: String,
+    typ: String,
+    messages: VecDeque<DiagLogMessage>,
+    err: Option<Error>,
+}
+
+/// `logResponseHeap` (`pkg/executor/memtable_reader.go:379-406`).
+#[derive(Default)]
+struct LogResponseHeap(Vec<LogStreamResult>);
+
+impl LogResponseHeap {
+    /// `logResponseHeap.Len` (`pkg/executor/memtable_reader.go:381-383`).
+    // go: logResponseHeap.Len L1
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// `logResponseHeap.Less` (`pkg/executor/memtable_reader.go:385-390`).
+    // go: logResponseHeap.Less L1
+    fn less(&self, i: usize, j: usize) -> bool {
+        let lhs = self.0[i].messages[0].time;
+        let rhs = self.0[j].messages[0].time;
+        if lhs != rhs {
+            return lhs < rhs;
+        }
+        self.0[i].typ < self.0[j].typ
+    }
+
+    /// `logResponseHeap.Swap` (`pkg/executor/memtable_reader.go:392-394`).
+    // go: logResponseHeap.Swap L1
+    fn swap(&mut self, i: usize, j: usize) {
+        self.0.swap(i, j);
+    }
+
+    /// `logResponseHeap.Push` (`pkg/executor/memtable_reader.go:396-398`).
+    // go: logResponseHeap.Push L1
+    fn push(&mut self, x: LogStreamResult) {
+        self.0.push(x);
+    }
+
+    /// `logResponseHeap.Pop` (`pkg/executor/memtable_reader.go:400-406`).
+    // go: logResponseHeap.Pop L1
+    fn pop(&mut self) -> Option<LogStreamResult> {
+        self.0.pop()
+    }
+
+    // glue: Go container/heap.Init over Len/Less/Swap
+    fn heap_init(&mut self) {
+        let n = self.len();
+        for i in (0..n / 2).rev() {
+            self.sift_down(i, n);
+        }
+    }
+
+    // glue: Go container/heap.Push over Push/Less/Swap
+    fn heap_push(&mut self, x: LogStreamResult) {
+        self.push(x);
+        let idx = self.len() - 1;
+        self.sift_up(idx);
+    }
+
+    // glue: Go container/heap.Pop over Pop/Less/Swap
+    fn heap_pop(&mut self) -> Option<LogStreamResult> {
+        let n = self.len();
+        if n == 0 {
+            return None;
+        }
+        let last = n - 1;
+        self.swap(0, last);
+        self.sift_down(0, last);
+        self.pop()
+    }
+
+    // glue: container/heap.up
+    fn sift_up(&mut self, mut j: usize) {
+        while j > 0 {
+            let i = (j - 1) / 2;
+            if !self.less(j, i) {
+                break;
+            }
+            self.swap(i, j);
+            j = i;
+        }
+    }
+
+    // glue: container/heap.down
+    fn sift_down(&mut self, i0: usize, n: usize) {
+        let mut i = i0;
+        loop {
+            let j1 = 2 * i + 1;
+            if j1 >= n {
+                break;
+            }
+            let mut j = j1;
+            let j2 = j1 + 1;
+            if j2 < n && self.less(j2, j1) {
+                j = j2;
+            }
+            if !self.less(j, i) {
+                break;
+            }
+            self.swap(i, j);
+            i = j;
+        }
+    }
+}
+
+/// Maps a log level string to `diagnosticspb.LogLevel` (`sysutil.ParseLogLevel`).
+// glue: Go sysutil.ParseLogLevel
+fn parse_log_level(s: &str) -> i32 {
+    match s {
+        "debug" | "DEBUG" => 1,
+        "info" | "INFO" => 2,
+        "warn" | "WARN" => 3,
+        "trace" | "TRACE" => 4,
+        "critical" | "CRITICAL" => 5,
+        "error" | "ERROR" => 6,
+        _ => 0,
+    }
+}
+
+/// Maps `diagnosticspb.LogLevel` discriminant to `strings.ToUpper(level.String())`.
+// glue: Go strings.ToUpper(diagnosticspb.LogLevel.String())
+fn log_level_to_upper_str(level: i32) -> Cow<'static, str> {
+    match level {
+        0 => Cow::Borrowed("UNKNOWN"),
+        1 => Cow::Borrowed("DEBUG"),
+        2 => Cow::Borrowed("INFO"),
+        3 => Cow::Borrowed("WARN"),
+        4 => Cow::Borrowed("TRACE"),
+        5 => Cow::Borrowed("CRITICAL"),
+        6 => Cow::Borrowed("ERROR"),
+        other => Cow::Owned(other.to_string()),
+    }
+}
+
+/// Formats a Unix millisecond timestamp as Go `"2006/01/02 15:04:05.000"` in server local TZ.
+// glue: Go time.UnixMilli(ms).Format("2006/01/02 15:04:05.000")
+fn format_cluster_log_time(ms: i64) -> String {
+    format_cluster_log_time_in(ms, &gotime::local())
+}
+
+// glue: helper for format_cluster_log_time allowing fixed non-UTC zone unit tests
+fn format_cluster_log_time_in(ms: i64, loc: &Arc<gotime::Location>) -> String {
+    let sec = ms.div_euclid(1000);
+    let sub_ms = ms.rem_euclid(1000);
+    let t = gotime::unix(sec, sub_ms * gotime::MILLISECOND).in_loc(loc);
+    let (y, m, d) = t.date();
+    let (h, min, s) = t.clock();
+    format!("{y:04}/{m:02}/{d:02} {h:02}:{min:02}:{s:02}.{sub_ms:03}")
+}
+
+/// `clusterLogRetriever` (`pkg/executor/memtable_reader.go:361-610`).
+pub(crate) struct ClusterLogRetriever {
+    table: Arc<TableInfo>,
+    columns: Vec<Arc<ColumnInfo>>,
+    is_drained: bool,
+    retrieving: bool,
+    heap: LogResponseHeap,
+    extractor: ClusterLogTableExtractor,
+    has_process_priv: bool,
+    cluster_topo: ClusterTopologyInput,
+    store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+}
+
+impl ClusterLogRetriever {
+    // glue: constructor capturing session state in build_mem_table (N2)
+    pub(crate) fn new(
+        table: Arc<TableInfo>,
+        columns: Vec<Arc<ColumnInfo>>,
+        extractor: ClusterLogTableExtractor,
+        has_process_priv: bool,
+        cluster_topo: ClusterTopologyInput,
+        store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    ) -> Self {
+        Self {
+            table,
+            columns,
+            is_drained: false,
+            retrieving: false,
+            heap: LogResponseHeap::default(),
+            extractor,
+            has_process_priv,
+            cluster_topo,
+            store,
+        }
+    }
+
+    /// `clusterLogRetriever.initialize` (`pkg/executor/memtable_reader.go:408-454`).
+    // go: clusterLogRetriever.initialize L2 (uses DiagStorage::search_log streams instead of Go channels, N2)
+    async fn initialize(
+        &mut self,
+        stmt_ctx: Option<&StatementContext>,
+    ) -> Result<Vec<LogStreamResult>, Error> {
+        if !self.has_process_priv {
+            return Err(ErrSpecificAccessDenied.gen_with_stack_by_args(go_args!("PROCESS")));
+        }
+        let servers_info =
+            get_cluster_server_info(&self.cluster_topo, self.store.as_deref(), stmt_ctx).await?;
+        let filtered = filter_cluster_server_info(
+            servers_info,
+            &self.extractor.node_types,
+            &self.extractor.instances,
+        );
+        let levels: Vec<i32> = self
+            .extractor
+            .log_levels
+            .iter()
+            .map(|l| parse_log_level(l))
+            .collect();
+
+        if self.extractor.start_time == 0 {
+            return Err(tidb_base::errors::new(
+                "denied to scan logs, please specified the start time, such as `time > '2020-01-01 00:00:00'`",
+            ));
+        }
+        if self.extractor.end_time == 0 {
+            return Err(tidb_base::errors::new(
+                "denied to scan logs, please specified the end time, such as `time < '2020-01-01 00:00:00'`",
+            ));
+        }
+        if self.extractor.patterns.is_empty()
+            && levels.is_empty()
+            && self.extractor.instances.is_empty()
+            && self.extractor.node_types.is_empty()
+        {
+            return Err(tidb_base::errors::new(
+                "denied to scan full logs (use `SELECT * FROM cluster_log WHERE message LIKE '%'` explicitly if intentionally)",
+            ));
+        }
+
+        let req = DiagSearchLogRequest {
+            start_time: self.extractor.start_time,
+            end_time: self.extractor.end_time,
+            levels,
+            patterns: self.extractor.patterns.clone(),
+            target: 0,
+        };
+        self.start_retrieving(&filtered, &req, stmt_ctx).await
+    }
+
+    /// `clusterLogRetriever.startRetrieving` (`pkg/executor/memtable_reader.go:456-536`).
+    // go: clusterLogRetriever.startRetrieving L2 (opens DiagLogStream per node via DiagStorage::search_log and pulls first batch concurrently)
+    async fn start_retrieving(
+        &mut self,
+        servers_info: &[ClusterServerInfo],
+        req: &DiagSearchLogRequest,
+        stmt_ctx: Option<&StatementContext>,
+    ) -> Result<Vec<LogStreamResult>, Error> {
+        let Some(diag) = self.store.as_ref().and_then(|s| s.diag_storage()) else {
+            return Ok(Vec::new());
+        };
+        let mut futs = Vec::new();
+        for srv in servers_info {
+            if srv.status_addr.is_empty() {
+                if let Some(sc) = stmt_ctx {
+                    sc.append_warning(tidb_base::errors::new(format!(
+                        "{} node {} does not contain status address",
+                        srv.server_type, srv.address
+                    )));
+                }
+                continue;
+            }
+            let remote = if srv.server_type == "tidb" || srv.server_type == "tiproxy" {
+                srv.status_addr.clone()
+            } else {
+                srv.address.clone()
+            };
+            let typ = srv.server_type.clone();
+            let addr = srv.address.clone();
+            let req_cloned = req.clone();
+            futs.push(async move {
+                match diag.search_log(&remote, req_cloned).await {
+                    Ok(mut stream) => match stream.next().await {
+                        Some(Ok(msgs)) => LogStreamResult {
+                            stream: Some(stream),
+                            addr,
+                            typ,
+                            messages: VecDeque::from(msgs),
+                            err: None,
+                        },
+                        Some(Err(err)) => LogStreamResult {
+                            stream: None,
+                            addr,
+                            typ,
+                            messages: VecDeque::new(),
+                            err: Some(err),
+                        },
+                        None => LogStreamResult {
+                            stream: None,
+                            addr,
+                            typ,
+                            messages: VecDeque::new(),
+                            err: None,
+                        },
+                    },
+                    Err(err) => LogStreamResult {
+                        stream: None,
+                        addr,
+                        typ,
+                        messages: VecDeque::new(),
+                        err: Some(err),
+                    },
+                }
+            });
+        }
+        Ok(futures::future::join_all(futs).await)
+    }
+
+    /// `clusterLogRetriever.retrieve` (`pkg/executor/memtable_reader.go:538-599`).
+    // go: clusterLogRetriever.retrieve L2 (pulls subsequent batches lazily from DiagLogStream and projects output columns, N2)
+    pub(crate) async fn retrieve(
+        &mut self,
+        stmt_ctx: Option<&StatementContext>,
+    ) -> Result<Vec<Vec<Datum>>, Error> {
+        if self.extractor.skip_request || self.is_drained {
+            return Ok(Vec::new());
+        }
+        if !self.retrieving {
+            self.retrieving = true;
+            let results = match self.initialize(stmt_ctx).await {
+                Ok(res) => res,
+                Err(err) => {
+                    self.is_drained = true;
+                    return Err(err);
+                }
+            };
+            self.heap = LogResponseHeap::default();
+            for res in results {
+                if let Some(err) = res.err {
+                    if let Some(sc) = stmt_ctx {
+                        sc.append_warning(err);
+                    }
+                    continue;
+                }
+                if res.messages.is_empty() {
+                    continue;
+                }
+                self.heap.push(res);
+            }
+            self.heap.heap_init();
+        }
+
+        let mut final_rows = Vec::new();
+        while self.heap.len() > 0 && final_rows.len() < CLUSTER_LOG_BATCH_SIZE {
+            let mut min_item = self.heap.heap_pop().unwrap();
+            let head = min_item.messages.pop_front().unwrap();
+            final_rows.push(vec![
+                new_string_datum(format_cluster_log_time(head.time)),
+                new_string_datum(min_item.typ.as_str()),
+                new_string_datum(min_item.addr.as_str()),
+                new_string_datum(log_level_to_upper_str(head.level).as_ref()),
+                new_string_datum(head.message),
+            ]);
+            if min_item.messages.is_empty() {
+                if let Some(mut stream) = min_item.stream.take()
+                    && let Some(next_batch) = stream.next().await
+                {
+                    match next_batch {
+                        Ok(msgs) if !msgs.is_empty() => {
+                            min_item.messages = VecDeque::from(msgs);
+                            min_item.stream = Some(stream);
+                            self.heap.heap_push(min_item);
+                        }
+                        Ok(_) => {
+                            // Go `memtable_reader.go:587`: an empty batch drops this node from the heap.
+                        }
+                        Err(err) => {
+                            if let Some(sc) = stmt_ctx {
+                                sc.append_warning(err);
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.heap.heap_push(min_item);
+            }
+        }
+        self.is_drained = self.heap.len() == 0;
+        Ok(adjust_columns(&final_rows, &self.columns, &self.table))
+    }
+
+    /// `clusterLogRetriever.close` (`pkg/executor/memtable_reader.go:601-606`).
+    // go: clusterLogRetriever.close L2 (drops active DiagLogStreams to cancel tonic RPCs)
+    pub(crate) fn close(&mut self) -> Result<(), Error> {
+        self.heap.0.clear();
+        self.is_drained = true;
+        Ok(())
+    }
+
+    /// `clusterLogRetriever.getRuntimeStats` (`pkg/executor/memtable_reader.go:608-610`).
+    // go: clusterLogRetriever.getRuntimeStats L1
+    pub(crate) fn get_runtime_stats(&self) -> Option<Box<dyn RuntimeStats>> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -2506,5 +3168,535 @@ mod tests {
         // Per-PD error on pd2|read recorded as statement warning.
         assert!(sc.warning_count() >= 1);
         assert_eq!(store.seen_nodes.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn csd7a_cluster_server_info_and_log_retrievers() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use tidb_infoschema::builder::new_builder;
+        use tidb_infoschema::infoschema_v2::{Ctx, new_data};
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagPdMember, DiagPdMembers, DiagRegionInfo,
+            DiagResourceGroup, DiagServerInfoItem, DiagStorage, DiagStoreMeta,
+        };
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+        use tidb_parser::model::CIStr;
+
+        type LogBatchMap = HashMap<String, Vec<Result<Vec<DiagLogMessage>, String>>>;
+
+        struct MockCsd7aStore {
+            server_info: HashMap<String, Result<Vec<DiagServerInfoItem>, String>>,
+            log_batches: Mutex<LogBatchMap>,
+        }
+
+        impl DiagStorage for MockCsd7aStore {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async {
+                    Ok(vec![
+                        DiagStoreMeta {
+                            id: 1,
+                            address: "10.0.0.3:20160".into(),
+                            status_address: "10.0.0.3:20180".into(),
+                            version: "8.5.8".into(),
+                            state: 0,
+                            ..DiagStoreMeta::default()
+                        },
+                        DiagStoreMeta {
+                            id: 2,
+                            address: "10.0.0.4:20160".into(),
+                            status_address: String::new(), // triggers missing status_addr warning in CLUSTER_LOG
+                            version: "8.5.8".into(),
+                            state: 0,
+                            ..DiagStoreMeta::default()
+                        },
+                    ])
+                })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async {
+                    Ok(DiagPdMembers {
+                        members: vec![DiagPdMember {
+                            name: "pd1".into(),
+                            client_urls: vec!["http://10.0.0.2:2379".into()],
+                            binary_version: "8.5.8".into(),
+                            ..DiagPdMember::default()
+                        }],
+                        leader: None,
+                    })
+                })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(vec!["http://10.0.0.2:2379".into()]) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async {
+                    Ok(DiagHttpResponse {
+                        status: 404,
+                        body: b"not found".to_vec(),
+                    })
+                })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                path: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                let resp = if path == "/pd/api/v1/status" {
+                    DiagHttpResponse {
+                        status: 200,
+                        body: br#"{"start_timestamp":1700000000}"#.to_vec(),
+                    }
+                } else {
+                    DiagHttpResponse {
+                        status: 404,
+                        body: b"not found".to_vec(),
+                    }
+                };
+                Box::pin(async move { Ok(resp) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                addr: &'a str,
+                _: i32,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                let res = self
+                    .server_info
+                    .get(addr)
+                    .cloned()
+                    .unwrap_or_else(|| Err(format!("node {addr} down")));
+                Box::pin(async move { res.map_err(tidb_base::errors::new) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                addr: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                let batches = self
+                    .log_batches
+                    .lock()
+                    .unwrap()
+                    .get(addr)
+                    .cloned()
+                    .unwrap_or_default();
+                let stream = futures::stream::iter(
+                    batches
+                        .into_iter()
+                        .map(|r| r.map_err(tidb_base::errors::new)),
+                );
+                Box::pin(async move { Ok(Box::pin(stream) as DiagLogStream) })
+            }
+        }
+
+        impl Storage for MockCsd7aStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "mock-csd7a".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "mock-csd7a".to_owned()
+            }
+            fn describe(&self) -> String {
+                "mock-csd7a".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                Some(self)
+            }
+        }
+
+        let mut builder = new_builder(None, None, new_data());
+        builder
+            .init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        let is = Arc::new(builder.build(u64::MAX).await);
+        let load_meta = Arc::clone(
+            is.table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new(TableClusterLoad),
+            )
+            .await
+            .unwrap()
+            .meta(),
+        );
+        let sys_meta = Arc::clone(
+            is.table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new(TableClusterSystemInfo),
+            )
+            .await
+            .unwrap()
+            .meta(),
+        );
+        let hw_meta = Arc::clone(
+            is.table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new(TableClusterHardware),
+            )
+            .await
+            .unwrap()
+            .meta(),
+        );
+        let log_meta = Arc::clone(
+            is.table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new(TableClusterLog),
+            )
+            .await
+            .unwrap()
+            .meta(),
+        );
+
+        let mut server_info = HashMap::new();
+        server_info.insert(
+            "10.0.0.1:10080".to_owned(),
+            Ok(vec![DiagServerInfoItem {
+                tp: "cpu".into(),
+                name: "cpu".into(),
+                pairs: vec![("load1".into(), "0.50".into())],
+            }]),
+        );
+        server_info.insert(
+            "10.0.0.2:2379".to_owned(),
+            Ok(vec![DiagServerInfoItem {
+                tp: "memory".into(),
+                name: "virtual".into(),
+                pairs: vec![("used".into(), "1024".into())],
+            }]),
+        );
+        // 10.0.0.3:20160 and 10.0.0.4:20160 return error -> appended as warnings.
+
+        let mut log_batches = HashMap::new();
+        log_batches.insert(
+            "10.0.0.1:10080".to_owned(),
+            vec![
+                Ok(vec![DiagLogMessage {
+                    time: 1_700_000_002_000,
+                    level: 2, // INFO
+                    message: "tidb second".into(),
+                }]),
+                Ok(vec![DiagLogMessage {
+                    time: 1_700_000_004_000,
+                    level: 6, // ERROR
+                    message: "tidb fourth".into(),
+                }]),
+                // Empty non-EOF batch drops the node like Go `memtable_reader.go:587`;
+                // the following non-empty batch must not be read.
+                Ok(vec![]),
+                Ok(vec![DiagLogMessage {
+                    time: 1_700_000_005_000,
+                    level: 2,
+                    message: "tidb after empty batch must be dropped".into(),
+                }]),
+            ],
+        );
+        log_batches.insert(
+            "10.0.0.2:2379".to_owned(),
+            vec![Ok(vec![
+                DiagLogMessage {
+                    time: 1_700_000_001_000,
+                    level: 3, // WARN
+                    message: "pd first".into(),
+                },
+                DiagLogMessage {
+                    time: 1_700_000_002_000,
+                    level: 1, // DEBUG
+                    message: "pd tie-before-tidb".into(),
+                },
+            ])],
+        );
+        log_batches.insert(
+            "10.0.0.3:20160".to_owned(),
+            vec![Err("tikv stream broken".to_owned())],
+        );
+
+        let store = Arc::new(MockCsd7aStore {
+            server_info,
+            log_batches: Mutex::new(log_batches),
+        });
+        let topo = ClusterTopologyInput {
+            tidb_nodes: vec![crate::glue::ServerInfoEntry {
+                ddl_id: "tidb-1".into(),
+                ip: "10.0.0.1".into(),
+                port: 4000,
+                status_port: 10080,
+                version: "8.5.8".into(),
+                ..Default::default()
+            }],
+            ..ClusterTopologyInput::default()
+        };
+
+        // 1. CLUSTER_{HARDWARE,LOAD,SYSTEMINFO}: 1227 enforced BEFORE SkipRequest, including
+        //    no-privilege, PROCESS-only (denied on HARDWARE), and CONFIG-only (denied on LOAD/SYSTEMINFO).
+        {
+            use tidb_base::mysql::{ConfigPriv, PrivilegeType, ProcessPriv};
+            use tidb_privilege::{
+                Handle, MySQLPrivilege, PrivilegeManager, UserPrivileges, UserRecord,
+            };
+
+            let mut mp = MySQLPrivilege::new();
+            mp.add_user(UserRecord::new("%", "u_none", PrivilegeType(0)));
+            mp.add_user(UserRecord::new("%", "u_proc", ProcessPriv));
+            mp.add_user(UserRecord::new("%", "u_cfg", ConfigPriv));
+            let h = Arc::new(Handle::new(mp));
+
+            let pm_none = UserPrivileges::new("u_none", "%", Arc::clone(&h));
+            let pm_proc = UserPrivileges::new("u_proc", "%", Arc::clone(&h));
+            let pm_cfg = UserPrivileges::new("u_cfg", "%", Arc::clone(&h));
+
+            let skip_ex = ClusterTableExtractor {
+                skip_request: true,
+                ..Default::default()
+            };
+            type PrivCase<'a> = (
+                &'a str,
+                &'a Arc<TableInfo>,
+                &'a dyn PrivilegeManager,
+                Option<&'a str>,
+            );
+            let priv_cases: [PrivCase<'_>; 7] = [
+                (TableClusterHardware, &hw_meta, &pm_none, Some("CONFIG")),
+                (TableClusterHardware, &hw_meta, &pm_proc, Some("CONFIG")),
+                (TableClusterHardware, &hw_meta, &pm_cfg, None),
+                (TableClusterLoad, &load_meta, &pm_none, Some("PROCESS")),
+                (TableClusterLoad, &load_meta, &pm_cfg, Some("PROCESS")),
+                (TableClusterSystemInfo, &sys_meta, &pm_none, Some("PROCESS")),
+                (TableClusterSystemInfo, &sys_meta, &pm_cfg, Some("PROCESS")),
+            ];
+            for (table_name, meta, pm, want_denied) in priv_cases {
+                let (tp, req_priv) = cluster_server_info_type_and_priv(table_name);
+                let has_req_priv =
+                    tidb_planner::core::logical_plan_builder::has_priv(Some(pm), &[], req_priv);
+                let mut r = ClusterServerInfoRetriever::new(
+                    Arc::clone(meta),
+                    meta.columns.clone().unwrap_or_default(),
+                    skip_ex.clone(),
+                    tp,
+                    has_req_priv,
+                    topo.clone(),
+                    Some(Arc::clone(&store) as Arc<dyn Storage>),
+                );
+                match want_denied {
+                    Some(priv_name) => {
+                        let err = r.retrieve(None).await.unwrap_err();
+                        assert_eq!(err.code(), 1227, "{table_name}: {err}");
+                        assert!(
+                            String::from_utf8_lossy(&err.error()).contains(priv_name),
+                            "{table_name}: {err}"
+                        );
+                    }
+                    None => {
+                        assert!(
+                            r.retrieve(None).await.unwrap().is_empty(),
+                            "{table_name} with skip_request and required priv must succeed"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. CLUSTER_LOAD: concurrent fetch, node order preserved (tidb before pd), failed tikv recorded as warnings, projection works.
+        let sc_load = tidb_sessionctx::stmtctx::new_stmt_ctx();
+        let all_load_cols = load_meta.columns.clone().unwrap_or_default();
+        let proj_load_cols = vec![
+            Arc::clone(&all_load_cols[0]),
+            Arc::clone(&all_load_cols[4]),
+            Arc::clone(&all_load_cols[5]),
+        ];
+        let mut load_r = ClusterServerInfoRetriever::new(
+            Arc::clone(&load_meta),
+            proj_load_cols,
+            ClusterTableExtractor::default(),
+            SERVER_INFO_TYPE_LOAD,
+            true,
+            topo.clone(),
+            Some(Arc::clone(&store) as Arc<dyn Storage>),
+        );
+        let load_rows = load_r.retrieve(Some(&sc_load)).await.unwrap();
+        assert_eq!(load_rows.len(), 2);
+        assert_eq!(load_rows[0][0].get_string(), b"tidb");
+        assert_eq!(load_rows[0][1].get_string(), b"load1");
+        assert_eq!(load_rows[0][2].get_string(), b"0.50");
+        assert_eq!(load_rows[1][0].get_string(), b"pd");
+        assert_eq!(load_rows[1][1].get_string(), b"used");
+        assert_eq!(load_rows[1][2].get_string(), b"1024");
+        assert_eq!(sc_load.warning_count(), 2);
+        assert!(load_r.retrieve(Some(&sc_load)).await.unwrap().is_empty());
+
+        // 3. CLUSTER_LOG: SkipRequest beats 1227, 1227 without PROCESS, missing start/end/filter errors.
+        let mut log_skip_ex = ClusterLogTableExtractor::default();
+        log_skip_ex.skip_request = true;
+        let mut log_skip = ClusterLogRetriever::new(
+            Arc::clone(&log_meta),
+            log_meta.columns.clone().unwrap_or_default(),
+            log_skip_ex,
+            false,
+            topo.clone(),
+            Some(Arc::clone(&store) as Arc<dyn Storage>),
+        );
+        assert!(log_skip.retrieve(None).await.unwrap().is_empty());
+
+        let mut log_no_priv = ClusterLogRetriever::new(
+            Arc::clone(&log_meta),
+            log_meta.columns.clone().unwrap_or_default(),
+            ClusterLogTableExtractor::default(),
+            false,
+            topo.clone(),
+            Some(Arc::clone(&store) as Arc<dyn Storage>),
+        );
+        assert!(
+            String::from_utf8_lossy(&log_no_priv.retrieve(None).await.unwrap_err().error())
+                .contains("PROCESS")
+        );
+
+        let mut log_full_ex = ClusterLogTableExtractor::default();
+        log_full_ex.start_time = 1_700_000_000_000;
+        log_full_ex.end_time = 1_700_000_010_000;
+        let mut log_full = ClusterLogRetriever::new(
+            Arc::clone(&log_meta),
+            log_meta.columns.clone().unwrap_or_default(),
+            log_full_ex,
+            true,
+            topo.clone(),
+            Some(Arc::clone(&store) as Arc<dyn Storage>),
+        );
+        assert!(
+            String::from_utf8_lossy(&log_full.retrieve(None).await.unwrap_err().error())
+                .contains("denied to scan full logs")
+        );
+
+        // 4. CLUSTER_LOG: multi-node streaming merge ordered by (time ASC, typ ASC) + warnings + close().
+        let sc_log = tidb_sessionctx::stmtctx::new_stmt_ctx();
+        let mut log_ok_ex = ClusterLogTableExtractor::default();
+        log_ok_ex.start_time = 1_700_000_000_000;
+        log_ok_ex.end_time = 1_700_000_010_000;
+        log_ok_ex.patterns.push(".*".to_owned());
+        let mut log_r = ClusterLogRetriever::new(
+            Arc::clone(&log_meta),
+            log_meta.columns.clone().unwrap_or_default(),
+            log_ok_ex,
+            true,
+            topo,
+            Some(store),
+        );
+        let expected_local_time = |ms: i64| -> String {
+            let t = gotime::unix(
+                ms.div_euclid(1000),
+                ms.rem_euclid(1000) * gotime::MILLISECOND,
+            )
+            .in_loc(&gotime::local());
+            let (y, m, d) = t.date();
+            let (h, min, s) = t.clock();
+            format!(
+                "{y:04}/{m:02}/{d:02} {h:02}:{min:02}:{s:02}.{:03}",
+                ms.rem_euclid(1000)
+            )
+        };
+        let log_rows = log_r.retrieve(Some(&sc_log)).await.unwrap();
+        assert_eq!(log_rows.len(), 4);
+        assert_eq!(
+            log_rows[0][0].get_string(),
+            expected_local_time(1_700_000_001_000).as_bytes()
+        );
+        assert_eq!(log_rows[0][1].get_string(), b"pd");
+        assert_eq!(log_rows[0][3].get_string(), b"WARN");
+        assert_eq!(log_rows[0][4].get_string(), b"pd first");
+        // Tie at ts=1700000002000: "pd" < "tidb"
+        assert_eq!(
+            log_rows[1][0].get_string(),
+            expected_local_time(1_700_000_002_000).as_bytes()
+        );
+        assert_eq!(log_rows[1][1].get_string(), b"pd");
+        assert_eq!(log_rows[1][3].get_string(), b"DEBUG");
+        assert_eq!(log_rows[1][4].get_string(), b"pd tie-before-tidb");
+        assert_eq!(
+            log_rows[2][0].get_string(),
+            expected_local_time(1_700_000_002_000).as_bytes()
+        );
+        assert_eq!(log_rows[2][1].get_string(), b"tidb");
+        assert_eq!(log_rows[2][3].get_string(), b"INFO");
+        assert_eq!(log_rows[2][4].get_string(), b"tidb second");
+        // Pulled from tidb's second stream batch (and stopped on the empty third batch)
+        assert_eq!(
+            log_rows[3][0].get_string(),
+            expected_local_time(1_700_000_004_000).as_bytes()
+        );
+        assert_eq!(log_rows[3][1].get_string(), b"tidb");
+        assert_eq!(log_rows[3][3].get_string(), b"ERROR");
+        assert_eq!(log_rows[3][4].get_string(), b"tidb fourth");
+        // Fixed non-UTC zone check (independent of host TZ):
+        // 1_700_000_001_740 ms = 2023-11-14 22:13:21.740 UTC = 2023-11-15 07:13:21.740 Asia/Tokyo (+09:00).
+        let tokyo = gotime::fixed_zone("Asia/Tokyo", 9 * 3600);
+        assert_eq!(
+            format_cluster_log_time_in(1_700_000_001_740, &tokyo),
+            "2023/11/15 07:13:21.740"
+        );
+        // Unknown protobuf LogLevel prints the decimal value (Go `Level.String()`).
+        assert_eq!(log_level_to_upper_str(0), "UNKNOWN");
+        assert_eq!(log_level_to_upper_str(99), "99");
+        // Warnings: tikv 10.0.0.4 missing status_addr + tikv 10.0.0.3 broken stream.
+        assert_eq!(sc_log.warning_count(), 2);
+        assert!(log_r.get_runtime_stats().is_none());
+        log_r.close().unwrap();
+        assert!(log_r.retrieve(Some(&sc_log)).await.unwrap().is_empty());
     }
 }
