@@ -56,7 +56,7 @@ pub mod table;
 pub mod tables;
 pub mod util;
 
-pub use builder::{Builder, new_builder};
+pub use builder::{Builder, Factory, new_builder, table_cache_factory};
 pub use cache::{ExternalTsSchema, InfoCache, new_cache};
 pub use infoschema_v2::{Data, InfoSchemaV2, new_data};
 

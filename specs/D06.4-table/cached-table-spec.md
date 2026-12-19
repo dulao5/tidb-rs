@@ -197,7 +197,7 @@ CREATE TABLE IF NOT EXISTS mysql.table_cache_meta (
 1. **消除 `renewLease` 与 `loadDataFromOriginalTable` 的竞态覆盖**：
    - 每次 `update_lock_for_read` 申请 `READ` 租约成功时，递增 `next_gen: AtomicU64` 得到 `gen`，先发布 `CacheEntry { generation: gen, start: ts, lease: AtomicU64::new(lease), snapshot: None }`。
    - **`renew_lease` 完成时**：仅当当前槽位 `entry.generation == captured_gen` 时，通过 `entry.lease.fetch_max(new_lease, Ordering::AcqRel)` 原位推进租约——绝不覆盖已加载完成的 `snapshot`，也不会误更新已被新 `update_lock_for_read` 替换的 `gen + 1` 槽位。
-   - **`load_data_from_original_table` 完成时**：读取当前槽位 `cur`；仅当 `cur.generation == captured_gen` 时，以 `cur.lease.load(Ordering::Acquire)`（保留加载期间已被 `renew_lease` 延长的租约）与 `scan_start_ts` 发布带 `snapshot: Some(arc_cache)` 的新 `CacheEntry`；否则丢弃陈旧快照。注：若某次 `renew_lease` 恰在 `load` 拷贝 `cur.lease` 并发布新 `Arc<CacheEntry>` 之后才对旧 `Arc<CacheEntry>` 执行 `fetch_max`，该次续租延长值会丢失；这属于**保守安全**（本地租约偏短只会导致提前一次续租或重新加载，绝不造成陈旧读），亦可通过槽位 RCU（`compare_exchange`）彻底闭环。
+   - **`load_data_from_original_table` 完成时**：通过共享 `lease: Arc<AtomicU64>`（同一 `generation` 的 loading 占位与已加载 `CacheEntry` 共享同一个 `Arc<AtomicU64>`）配合 `ArcSwapOption::compare_and_swap` 发布 `snapshot: Some(arc_cache)`；无论 `renew_lease` 发生在加载前、加载中还是 `compare_and_swap` 之后，均原位推进同一 `AtomicU64`，彻底消除续租与快照发布竞态。若 `cur.generation != captured_gen` 则丢弃陈旧快照。
 2. **后台任务取消与零泄漏**：
    - `CachedTableInner` 内置 `table_cancel: CancellationToken`（作为 `Domain` 级 `shutdown` token 的子 token）；`CachedTableImpl::drop` 调用 `table_cancel.cancel()`。
    - 所有 spawn 到 `ControlRuntime` 的后台任务均持有 `Weak<CachedTableInner>` 与 `table_cancel.clone()`。表因 `ALTER TABLE ... NOCACHE`、`DROP TABLE`、旧 InfoSchema GC 或进程停机释放时，后台任务立刻退出，不泄漏任务也不滞留内存。

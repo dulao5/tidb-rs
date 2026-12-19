@@ -935,6 +935,17 @@ impl Data {
             }
             dels
         };
+        // Intentional Rust improvement over Go `Data.GCOldVersion` (D06.4 part 2): evict
+        // unreachable `(table_id, schema_version)` entries from SIEVE once `by_name`/`by_id`
+        // drop them so superseded `CachedTableImpl` instances release their `ImmutableKvCache`
+        // and trigger RAII `CancellationToken` cleanup promptly instead of lingering until SIEVE
+        // capacity pressure. Safe because `dels` only holds versions superseded at `<= schema_version`.
+        for ti in &dels {
+            self.table_cache.remove(&TableCacheKey {
+                table_id: ti.table_id,
+                schema_version: ti.schema_version,
+            });
+        }
 
         // collect and remove old referredForeignKeyItems
         let _ = self.gc_old_fk_version(schema_version);
