@@ -321,6 +321,9 @@ pub(crate) async fn serve(
                 .await;
                 match prepared {
                     Ok(Ok(stream)) => {
+                        // Producer handle is intentionally detached: the HTTP/2 response body owns
+                        // the bounded mpsc receiver, so dropping/closing the response cancels the
+                        // producer promptly via `tx.is_closed()`.
                         let (resp, _producer) = start_search_log_stream(stream, None);
                         resp
                     }
@@ -1127,6 +1130,67 @@ mod tests {
         assert!(
             read < total_lines / 2,
             "producer should stop well before EOF (read {read} of {total_lines} lines)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn search_log_stream_exact_batch_multiple_sends_trailing_empty_grpc_frame() {
+        use http_body_util::BodyExt as _;
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tidb-rs-rpc-searchlog-exact-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("tidb.log");
+        {
+            let mut f = std::fs::File::create(&log_path).unwrap();
+            for i in 0..tidb_server::diagnostics::SEARCH_LOG_BATCH_SIZE {
+                writeln!(
+                    f,
+                    "[2026/01/01 00:00:{:02}.{:03} +00:00] [INFO] [rpc.rs:1] [\"msg-{i}\"]",
+                    (i / 1000) % 60,
+                    i % 1000
+                )
+                .unwrap();
+            }
+        }
+
+        let srv = tidb_server::diagnostics::DiagnosticsServer::new(
+            log_path.to_string_lossy().into_owned(),
+        );
+        let stream = srv.prepare_search_log(0, i64::MAX, &[], &[]).unwrap();
+        let (resp, producer) = start_search_log_stream(stream, None);
+
+        let mut body = resp.into_body();
+        let mut decoded_lens = Vec::new();
+        let mut saw_ok_trailers = false;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.expect("infallible");
+            match frame.into_data() {
+                Ok(data) => {
+                    let payload = unframe(&data, Encoding::Identity).unwrap();
+                    let decoded = SearchLogResponse::decode(payload).unwrap();
+                    decoded_lens.push(decoded.messages.len());
+                }
+                Err(frame) => {
+                    if let Ok(trailers) = frame.into_trailers() {
+                        assert_eq!(trailers.get("grpc-status").unwrap(), "0");
+                        saw_ok_trailers = true;
+                    }
+                }
+            }
+        }
+        producer.await.expect("producer must not panic");
+        assert!(saw_ok_trailers, "expected grpc-status: 0 trailers");
+        assert_eq!(
+            decoded_lens,
+            vec![tidb_server::diagnostics::SEARCH_LOG_BATCH_SIZE, 0],
+            "exact 1024 matches must emit [1024, 0] frames matching Go sysutil/service.go:80-110"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
