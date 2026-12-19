@@ -25,6 +25,36 @@ use tidb_types::datum::{Datum, new_int_datum, new_string_datum};
 /// `TableInfo` of `test.sbtest1` (see the module doc).
 const SBTEST1_TABLE_INFO: &str = include_str!("sbtest1_table_info.json");
 
+/// Serializes unit tests in this binary that mutate or read the process-global
+/// `hook_state::GetExternalTimestamp` slot (including `tidb_domain::new_domain`, which installs
+/// a weak-ref closure tied to the test's temporary store, and `SHOW VARIABLES`, which invokes it).
+static EXTERNAL_TS_HOOK_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+struct ExternalTsHookGuard {
+    prev: Option<Arc<dyn Fn() -> Result<u64, tidb_base::Error> + Send + Sync>>,
+    _lock: parking_lot::MutexGuard<'static, ()>,
+}
+
+impl ExternalTsHookGuard {
+    fn lock_and_install(
+        override_fn: Option<Arc<dyn Fn() -> Result<u64, tidb_base::Error> + Send + Sync>>,
+    ) -> Self {
+        let lock = EXTERNAL_TS_HOOK_LOCK.lock();
+        let mut slot = tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write();
+        let prev = slot.clone();
+        if let Some(f) = override_fn {
+            *slot = Some(f);
+        }
+        Self { prev, _lock: lock }
+    }
+}
+
+impl Drop for ExternalTsHookGuard {
+    fn drop(&mut self) {
+        *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() = self.prev.take();
+    }
+}
+
 /// The id of the database `test` (the InfoSchema loader sets it on the table).
 const TEST_DB_ID: i64 = 2;
 
@@ -6075,6 +6105,7 @@ fn time_format_and_str_to_date_run_on_new_stack_with_exact_metadata() {
 /// the worker thread or starve peer queries / data-plane I/O needed by the stats load itself.
 #[test]
 fn no_steal_stats_syncload_does_not_block_worker() {
+    let _ext_ts_guard = ExternalTsHookGuard::lock_and_install(None);
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -7155,23 +7186,10 @@ fn show6a_session_status_diagnostic_end_to_end() {
 
     let rt = super::join_results::runtime();
     let _enter = rt.enter();
-    // Production servers & Domain register `GetExternalTimestamp` at startup; register a
-    // stub for this domain-less unit test (and restore on drop) so `SHOW VARIABLES` reads
-    // `tidb_external_ts` cleanly.
-    struct ExtTsGuard(Option<Arc<dyn Fn() -> Result<u64, tidb_base::Error> + Send + Sync>>);
-    impl Drop for ExtTsGuard {
-        fn drop(&mut self) {
-            *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() = self.0.take();
-        }
-    }
-    let _ext_ts_guard = {
-        let mut slot = tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write();
-        let prev = slot.clone();
-        if prev.is_none() {
-            *slot = Some(Arc::new(|| Ok(0)));
-        }
-        ExtTsGuard(prev)
-    };
+    // Production servers & Domain register `GetExternalTimestamp` at startup; unconditionally
+    // install a stub under `EXTERNAL_TS_HOOK_LOCK` (and restore on drop) so `SHOW VARIABLES`
+    // reads `tidb_external_ts` cleanly without racing `tidb_domain::new_domain` in sibling tests.
+    let _ext_ts_guard = ExternalTsHookGuard::lock_and_install(Some(Arc::new(|| Ok(0))));
     let (_store, mut s) = sysbench_session();
 
     // 1. SHOW [GLOBAL|SESSION] VARIABLES (+ LIKE / WHERE) — every sysvar must succeed.
