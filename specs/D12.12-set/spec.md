@@ -98,6 +98,7 @@
 - 同时覆盖来自全局表的值、`COM_RESET_CONNECTION` 之后的值和 `SET x = DEFAULT`；
 - 也补上**今天已经存在的缺口**：Go 节点执行 `SET GLOBAL tidb_cost_model_version = 1` 后，tidb-rs 新会话的值是 1，但回退到原型的语句按默认值 2 执行，结果可能静默不同。SET2 上线后这类回退改为 `1235`。
 - 检查点与 §3.3 第 5 条相同。
+- 实现细节（SET2）：只核对可写会话变量（排除 `read_only`、`ScopeInstance` 以及已有独立 `stale_read_refusal` 护栏的四项 stale-read 变量）；对 Go `bootstrap.go:3767` 在新 TiKV 集群写入 `GlobalSystemVariableInitialValue` 与 `SysVar.Value` 不同的 6 项纯写路径变量（`tidb_enable_async_commit`、`tidb_enable_1pc`、`tidb_row_format_version`、`tidb_txn_assertion_level`、`tidb_enable_mutation_checker`、`tidb_pessimistic_txn_fair_locking`），同时接受两项初始默认值，避免新集群误拦；对 `USE <db>` 已通过 `sync_new_db_to_poc` / `sync_db` 同步给原型的 `collation_database` / `character_set_database`，仅当其与原型当前 `collation_database` 不一致（如显式 `SET collation_database`）时触发护栏。
 
 ## 4. 切片
 
