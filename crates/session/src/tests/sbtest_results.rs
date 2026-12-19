@@ -7182,8 +7182,11 @@ fn show6b_catalog_priv_binding_stats_end_to_end() {
         table_cache_status_type: TableCacheStatusDisable,
         ..Default::default()
     };
-    let tbl_zeta = Arc::new(mk_tbl(101, "zeta", "z-comment"));
-    let tbl_alpha = Arc::new(mk_tbl(102, "alpha", "a-comment"));
+    // Give `alpha` the smaller table ID (101) and `zeta` the larger ID (102) so
+    // ascending-by-ID order (`["alpha", "zeta"]`) is opposite to InfoSchemaV2's
+    // descending-by-name order (`["zeta", "alpha"]`, matching Go `SHOW STATS_META`/`HEALTHY`).
+    let tbl_alpha = Arc::new(mk_tbl(101, "alpha", "a-comment"));
+    let tbl_zeta = Arc::new(mk_tbl(102, "zeta", "z-comment"));
     let tbl_view = Arc::new(TableInfo {
         id: 103,
         name: CIStr::new("v_beta"),
@@ -7224,7 +7227,48 @@ fn show6b_catalog_priv_binding_stats_end_to_end() {
         Arc::clone(&tbl_alpha),
         Arc::clone(&tbl_view),
     ]);
-    let mut b = tidb_infoschema::new_builder(None, None, Arc::clone(&data));
+    let store = MockStore::new(10);
+    // Seed KV meta (`DBs` + `DB:1`/`DB:2` table hashes) and attach `StoreReq` so `InfoSchemaV2`
+    // runs its real KV-backed `schema_table_infos` path (which scans `Table:<id>` ascending:
+    // `alpha`(101) -> `zeta`(102)), distinguishing it from `schema_simple_table_infos`
+    // (descending table-name order: `zeta` -> `alpha`, matching Go `SHOW STATS_META`/`HEALTHY`).
+    struct StoreReq(Arc<MockStore>);
+    impl tidb_infoschema::autoid::Requirement for StoreReq {
+        fn store(&self) -> Arc<dyn Storage> {
+            Arc::clone(&self.0) as Arc<dyn Storage>
+        }
+    }
+    {
+        let enc = tidb_infoschema::structure::new_structure(
+            store.get_snapshot(tidb_kv::version::Version { ver: 1 }),
+            b"m",
+        );
+        let mut rows = store.rows.lock();
+        for db in [&db_test, &db_mysql] {
+            rows.insert(
+                enc.encode_hash_data_key(b"DBs", &tidb_infoschema::meta::db_key_of(db.id)),
+                db.marshal_json().unwrap().into_bytes(),
+            );
+        }
+        for tbl in [&tbl_alpha, &tbl_zeta, &tbl_view] {
+            rows.insert(
+                enc.encode_hash_data_key(
+                    &tidb_infoschema::meta::db_key_of(db_test.id),
+                    &tidb_infoschema::meta::table_key_of(tbl.id),
+                ),
+                tbl.marshal_json().unwrap().into_bytes(),
+            );
+        }
+        rows.insert(
+            enc.encode_hash_data_key(
+                &tidb_infoschema::meta::db_key_of(db_mysql.id),
+                &tidb_infoschema::meta::table_key_of(tbl_stats_meta.id),
+            ),
+            tbl_stats_meta.marshal_json().unwrap().into_bytes(),
+        );
+    }
+    let req: Arc<dyn tidb_infoschema::autoid::Requirement> = Arc::new(StoreReq(Arc::clone(&store)));
+    let mut b = tidb_infoschema::new_builder(Some(Arc::clone(&req)), None, Arc::clone(&data));
     rt.block_on(b.init_with_db_infos(
         vec![db_test, db_mysql],
         vec![PolicyInfo {
@@ -7286,7 +7330,6 @@ fn show6b_catalog_priv_binding_stats_end_to_end() {
     let is = Arc::new(rt.block_on(b.build(2)));
     let col_names = |cs: &[Col]| -> Vec<String> { cs.iter().map(|c| c.name.clone()).collect() };
 
-    let store = MockStore::new(10);
     let mut s = Session::with_store(
         Dialect::MySQL,
         Box::new(Defaults),
@@ -7521,10 +7564,10 @@ fn show6b_catalog_priv_binding_stats_end_to_end() {
             &self,
             table_id: i64,
         ) -> Result<Option<tidb_statistics::handle::storage_read::StatsMetaRow>, Error> {
-            if table_id == 102 {
+            if table_id == 101 {
                 return Ok(Some(tidb_statistics::handle::storage_read::StatsMetaRow {
                     version: 100,
-                    table_id: 102,
+                    table_id: 101,
                     modify_count: 0,
                     count: 3,
                     snapshot: 100,
@@ -7543,17 +7586,17 @@ fn show6b_catalog_priv_binding_stats_end_to_end() {
             &self,
             table_id: i64,
         ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsHistogramRow>, Error> {
-            if table_id == 102 {
+            if table_id == 101 {
                 return Ok(vec![
                     tidb_statistics::handle::storage_read::StatsHistogramRow {
-                        table_id: 102,
+                        table_id: 101,
                         is_index: 0,
                         hist_id: 1,
                         tot_col_size: 24,
                         ..Default::default()
                     },
                     tidb_statistics::handle::storage_read::StatsHistogramRow {
-                        table_id: 102,
+                        table_id: 101,
                         is_index: 0,
                         hist_id: 2,
                         tot_col_size: 28,
@@ -7693,11 +7736,11 @@ fn show6b_catalog_priv_binding_stats_end_to_end() {
         extended_stats: Some(Arc::new(ext)),
         ..Default::default()
     };
-    st_alpha.hist_coll.physical_id = 102;
+    st_alpha.hist_coll.physical_id = 101;
     st_alpha.hist_coll.pseudo = false;
     st_alpha.hist_coll.realtime_count = 1000;
     st_alpha.hist_coll.modify_count = 200;
-    stats_handle.stats_cache().put(102, Arc::new(st_alpha));
+    stats_handle.stats_cache().put(101, Arc::new(st_alpha));
 
     // Unanalyzed non-pseudo table (`last_analyze_version == 0` -> Last_analyze_time is NULL,
     // Healthy is 0 per Go `Table.GetStatsHealthy`)
@@ -7705,11 +7748,11 @@ fn show6b_catalog_priv_binding_stats_end_to_end() {
         version: 450000000000000000,
         ..Default::default()
     };
-    st_zeta.hist_coll.physical_id = 101;
+    st_zeta.hist_coll.physical_id = 102;
     st_zeta.hist_coll.pseudo = false;
     st_zeta.hist_coll.realtime_count = 50;
     st_zeta.hist_coll.modify_count = 10;
-    stats_handle.stats_cache().put(101, Arc::new(st_zeta));
+    stats_handle.stats_cache().put(102, Arc::new(st_zeta));
     dom.set_stats_handle(Some(Arc::clone(&stats_handle)));
 
     // Register a historical snapshot InfoSchema at snapshot_ts=50 containing ONLY `alpha`,
@@ -7756,7 +7799,7 @@ fn show6b_catalog_priv_binding_stats_end_to_end() {
         "SHOW TABLE STATUS must honor SnapshotTS=50 historical InfoSchema"
     );
     // Cold table_row_stats_cache must have been populated by `SHOW TABLE STATUS` itself:
-    // alpha (id=102) has count=3, col1=24 + col2=28 => Data_length=52, Avg_row_length=17.
+    // alpha (id=101) has count=3, col1=24 + col2=28 => Data_length=52, Avg_row_length=17.
     assert_eq!(snap_rows[0][4], "3", "cold-cache SHOW TABLE STATUS Rows");
     assert_eq!(
         snap_rows[0][5], "17",
