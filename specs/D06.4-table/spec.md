@@ -1,6 +1,6 @@
 # D06.4 table 抽象（spec）
 
-状态：第 1 部分（读取路径中 VS1 需要的部分）进行中（2026-11-14）。块：D06.4（ROADMAP P2，#49），crate `tidb-infoschema`（N0：D06.2–D06.4、D06.6 同一 crate）。相关：[VS1 plan](../VS1-vertical-slice/plan.md) §3（VS1-12）、§9；[D06.3 spec](../D06.3-infoschema/spec.md)（InfoSchema 中存放的 `table.Table`）。
+状态：已完成闭环（`2026-12-19`，D06.4 close-out 移入 `blocks_done.tsv`，Lydia 审定）。块：D06.4（ROADMAP P2，#49），crate `tidb-infoschema`（N0：D06.2–D06.4、D06.6 同一 crate）。相关：[VS1 plan](../VS1-vertical-slice/plan.md) §3（VS1-12）、§9；[D06.3 spec](../D06.3-infoschema/spec.md)（InfoSchema 中存放的 `table.Table`）；[cached-table-spec.md](cached-table-spec.md)。
 
 ## 1. 范围
 
@@ -51,7 +51,15 @@ InfoSchema 为每张表调用 `TableFromMeta`，所以第 1 部分不能对这�
 
 - `newPartitionedTable`：照 Go 检查分区信息（`ErrUnknownPartition`）并初始化索引，**不构造分区表达式和分区**；返回的表在 `GetPartitionedTable()` 中给出 `PartitionedTable` 标记（没有方法）。调用方据此停在自己的边界桩（VS1 plan §3.2：分区表 `blocked-by:D09.12` / `D06.4`），不会把分区表当普通表读。分区表达式的构造错误在第 1 部分不报告。
 - `newCachedTable`：返回 `CachedTable` 标记，没有缓存。InfoSchema `tableFromMeta` 中 Go 对缓存表调用的 `Init`（经内部会话加载缓存）属于第 2 部分，跳过。
-- `TempTableFromMeta`：`blocked-by:D06.4` 的桩。
+- `TempTableFromMeta`：已改标永久 `X`（只读路径无调用方；Go 把临时表当作 dummy reader 处理，`pkg/executor/distsql.go:393-396` "Treat temporary table as dummy table, avoid sending distsql request to TiKV"，根本不向 TiKV 发请求，`tidb-rs` 已在 `crates/executor/src/distsql.rs:235-293` 移植该 dummy 处理；`TempTableFromMeta` / `SessionVars.GetTemporaryTable` 仅服务于写侧 `tblsession/table.go:53,182`）。
+
+### 3.1 块收口核查与残余桩处置（2026-12-19 close-out）
+
+基于 Go `v8.5.8`（`8b857efa`）全量非测试调用方核查：
+- 分区表（`pkg/table/tables/partition.go`，77 移植 + 13 `go-exception` = 90/90）与缓存表（`cache.go` + `state_remote.go` + `LogicalUnionScan`，C1–C3 已合入，C4 基准报告见 `#1319`）全部读路径已完成。
+- 8 个原 `D06.4` 临时桩均确认 0 只读 SQL 调用方，全部改标 `X`（permanent）：临时表写态/DDL 3 项（`temp_table_from_meta`、`on_local_temporary_table_created_base`、`build_data_source` `TempTableLocal` 分支）、`D12.14` `ADMIN CHECK` 2 项（`tableWorker.compareData`、`tryGetCommonHandleCols`）、写路径/DDL 重复键报错 2 项（`extract_key_exists_err_from_{handle,index}`，Rule 11 不移植无调用方代码，且依赖 `kv.GenKeyExistsErr` `X`）、`tblctx.MutateContext` 1 项（`session.get_table_ctx`）。另将 `batch_point_get.rs` 中 `LOCK TABLES ... READ` 内存缓存桩（`newCacheBatchGetter` / `pkg/kv/cachedb.go` `cacheDB.UnionGet` = `X`）同步从 `"D06.4"` 改标 `"X"`，与 `point_get.rs` 对齐。
+- 函数归属清理：`pkg/table/column.go::{EvalColDefaultExpr, getColDefaultExprValue}`（2）移交 `D09.2`（与既有 `blocked-by:D09.2` 桩一致）；`pkg/table/tables/tables.go::BuildPartitionTableScanFromInfos`（1）移交 `DEF.MPP`（仅 `partitionTableScanToPBForFlash` TiFlash 调用）；8 个全写路径/DDL/临时表文件（`constraint.go`、`mutation_checker.go`、`tblctx/*`、`tblsession/*`、`temptable/*`，共 89 函数）在 `func_blocks.tsv` 移入 `X`；其余 114 个写路径/死辅助函数在对应 Rust 文件以 `// go-exception: X` 显式登记，`converge.py --block D06.4` 全量收敛（0 missing / 0 extra / 0 dup）。
+- 已知读侧差异（既有行为）：Go `TableFromMeta`（`pkg/table/tables/tables.go:212`）会调用 `LoadCheckConstraint`（`pkg/table/tables/constraint.go`），其中的 `removeInvalidCheckConstraintsInfo` 会从共享 `TableInfo` 中移除引用不存在列的 check 约束，理论上可影响 `SHOW CREATE TABLE` 输出；`tidb-rs` 不加载 check 约束（写路径/DDL 范围，`constraint.go` 归 `X`），此差异自 D06.4 part 1 即存在，记录于此备查。
 
 ## 4. 与 Go 的差异（均已在代码中标注）
 
