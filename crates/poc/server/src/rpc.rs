@@ -18,8 +18,9 @@
 //!   encode type, so Go merges zero rows from this node. Anything else gets Go's
 //!   `other_error`, which client-go reports at once without backoff
 //!   (`copIteratorWorker.handleCopResponse`).
-//! - Diagnostics: an empty `ServerInfoResponse` and an empty `search_log` stream, so Go adds
-//!   no rows and no warning for this node.
+//! - Diagnostics: delegates `server_info` and `search_log` to
+//!   `tidb_server::diagnostics::DiagnosticsServer` (`crates/server/src/diagnostics.rs`),
+//!   serving live host load/hardware/sysctl metrics and log search streams matching Go `sysutil`.
 //! - Other methods: `Unimplemented`, as grpc-go answers an unknown method. Go also serves
 //!   `CoprocessorStream`, `BatchCommands` (client-go batches only to TiKV),
 //!   `ReportMPPTaskStatus` (TiFlash reports to the coordinating TiDB, never this node) and
@@ -148,25 +149,73 @@ pub(crate) struct ServerInfoRequest {
     pub tp: i32,
 }
 
-/// kvproto `diagnosticspb.ServerInfoResponse`; `items` (tag 1) stays empty.
+/// kvproto `diagnosticspb.ServerInfoPair`.
 #[derive(Clone, PartialEq, prost::Message)]
-pub(crate) struct ServerInfoResponse {}
+pub(crate) struct ServerInfoPair {
+    #[prost(string, tag = "1")]
+    pub key: String,
+    #[prost(string, tag = "2")]
+    pub value: String,
+}
 
-/// kvproto `diagnosticspb.SearchLogRequest`: the fields read here.
+/// kvproto `diagnosticspb.ServerInfoItem`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct ServerInfoItem {
+    #[prost(string, tag = "1")]
+    pub tp: String,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    #[prost(message, repeated, tag = "3")]
+    pub pairs: Vec<ServerInfoPair>,
+}
+
+/// kvproto `diagnosticspb.ServerInfoResponse`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct ServerInfoResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub items: Vec<ServerInfoItem>,
+}
+
+/// kvproto `diagnosticspb.SearchLogRequest`.
 #[derive(Clone, PartialEq, prost::Message)]
 pub(crate) struct SearchLogRequest {
     #[prost(int64, tag = "1")]
     pub start_time: i64,
     #[prost(int64, tag = "2")]
     pub end_time: i64,
+    #[prost(int32, repeated, tag = "3")]
+    pub levels: Vec<i32>,
+    #[prost(string, repeated, tag = "4")]
+    pub patterns: Vec<String>,
+    #[prost(int32, tag = "5")]
+    pub target: i32,
+}
+
+/// kvproto `diagnosticspb.LogMessage`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct LogMessage {
+    #[prost(int64, tag = "1")]
+    pub time: i64,
+    #[prost(int32, tag = "2")]
+    pub level: i32,
+    #[prost(string, tag = "3")]
+    pub message: String,
+}
+
+/// kvproto `diagnosticspb.SearchLogResponse`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct SearchLogResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub messages: Vec<LogMessage>,
 }
 
 /// gRPC status codes used here (`google.golang.org/grpc/codes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Code {
-    Internal = 13,
+    Unknown = 2,
     ResourceExhausted = 8,
     Unimplemented = 12,
+    Internal = 13,
 }
 
 // glue: cmux's HTTP/2 + `content-type: application/grpc` matcher (pkg/server/server.go
@@ -184,6 +233,7 @@ pub(crate) fn is_grpc<B>(req: &Request<B>) -> bool {
 pub(crate) async fn serve(
     req: Request<Incoming>,
     session_mgr: Option<&ServerSessionManager>,
+    log_file: &str,
     source_addr: &str,
 ) -> Response<Body> {
     let path = req.uri().path().to_owned();
@@ -251,7 +301,8 @@ pub(crate) async fn serve(
                     "status port: diagnostics server_info",
                     "tp" => i64::from(r.tp),
                 );
-                reply(&[server_info(&r).encode_to_vec()])
+                let resp = server_info(&r).await;
+                reply(&[resp.encode_to_vec()])
             }
             Err(e) => unmarshal_error(e),
         },
@@ -262,7 +313,20 @@ pub(crate) async fn serve(
                     "start_time" => r.start_time,
                     "end_time" => r.end_time,
                 );
-                reply(&[])
+                let log_path = log_file.to_owned();
+                let prepared = tokio::task::spawn_blocking(move || {
+                    let srv = tidb_server::diagnostics::DiagnosticsServer::new(log_path);
+                    srv.prepare_search_log(r.start_time, r.end_time, &r.levels, &r.patterns)
+                })
+                .await;
+                match prepared {
+                    Ok(Ok(stream)) => {
+                        let (resp, _producer) = start_search_log_stream(stream, None);
+                        resp
+                    }
+                    Ok(Err(e)) => status_only(Code::Unknown, &e),
+                    Err(e) => status_only(Code::Internal, &format!("search_log task failed: {e}")),
+                }
             }
             Err(e) => unmarshal_error(e),
         },
@@ -555,10 +619,24 @@ fn build_error_response(err: String) -> CopResponse {
     }
 }
 
-// go: github.com/pingcap/sysutil@v1.0.1-0.20240311050922-ae78a3e01b8b.DiagnosticsServer.ServerInfo L2
-// (no items: load, hardware and system information of this node are not collected yet)
-fn server_info(_req: &ServerInfoRequest) -> ServerInfoResponse {
-    ServerInfoResponse {}
+// glue: converts tidb_server::diagnostics::DiagnosticsServer::server_info output into kvproto ServerInfoResponse
+async fn server_info(req: &ServerInfoRequest) -> ServerInfoResponse {
+    let srv = tidb_server::diagnostics::DiagnosticsServer::new(String::new());
+    let items = srv
+        .server_info(req.tp)
+        .await
+        .into_iter()
+        .map(|item| ServerInfoItem {
+            tp: item.tp,
+            name: item.name,
+            pairs: item
+                .pairs
+                .into_iter()
+                .map(|(key, value)| ServerInfoPair { key, value })
+                .collect(),
+        })
+        .collect();
+    ServerInfoResponse { items }
 }
 
 /// The one length-prefixed message of a unary or server-streaming request.
@@ -607,6 +685,76 @@ fn unframe(body: &Bytes, encoding: Encoding) -> Result<Bytes, (Code, String)> {
         ));
     }
     Ok(Bytes::from(out))
+}
+
+/// Bounded capacity for streaming `SearchLogResponse` gRPC frames from `spawn_blocking`.
+/// Keeping this small (1) provides immediate backpressure and stops disk scanning promptly
+/// when the client drops the stream (`LIMIT`, `KILL`, or disconnect).
+const SEARCH_LOG_STREAM_CAPACITY: usize = 1;
+
+/// Encodes one gRPC length-prefixed uncompressed message frame.
+// glue: gRPC over HTTP/2 framing.
+fn encode_grpc_frame(msg: &[u8]) -> Bytes {
+    let mut data = BytesMut::with_capacity(5 + msg.len());
+    data.put_u8(0);
+    data.put_u32(u32::try_from(msg.len()).expect("response message below 4 GiB"));
+    data.put_slice(msg);
+    data.freeze()
+}
+
+/// Builds a trailers `HeaderMap` for a mid-stream gRPC error.
+// glue: gRPC over HTTP/2 framing.
+fn error_trailers(code: Code, message: &str) -> HeaderMap {
+    let mut trailers = HeaderMap::new();
+    trailers.insert("grpc-status", HeaderValue::from(code as u16));
+    if let Ok(v) = HeaderValue::from_str(&percent_encode(message)) {
+        trailers.insert("grpc-message", v);
+    }
+    trailers
+}
+
+/// Streams `SearchLogResponse` frames from `stream` on Tokio's blocking pool over a bounded
+/// channel so memory stays O(batch) and dropping the response stops reading immediately.
+// glue: server-streaming bridge from SearchLogStream to hyper HTTP/2 Body.
+fn start_search_log_stream(
+    mut stream: tidb_server::diagnostics::SearchLogStream,
+    lines_counter: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+) -> (Response<Body>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = tokio::sync::mpsc::channel(SEARCH_LOG_STREAM_CAPACITY);
+    let producer = tokio::task::spawn_blocking(move || {
+        loop {
+            match stream.next_batch(|| tx.is_closed()) {
+                Ok(Some(msgs)) => {
+                    if let Some(c) = &lines_counter {
+                        c.store(stream.lines_read(), Ordering::Relaxed);
+                    }
+                    let encoded = SearchLogResponse {
+                        messages: msgs
+                            .into_iter()
+                            .map(|m| LogMessage {
+                                time: m.time,
+                                level: m.level,
+                                message: m.message,
+                            })
+                            .collect(),
+                    }
+                    .encode_to_vec();
+                    if tx.blocking_send(Ok(encode_grpc_frame(&encoded))).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(error_trailers(Code::Unknown, &e)));
+                    break;
+                }
+            }
+        }
+        if let Some(c) = &lines_counter {
+            c.store(stream.lines_read(), Ordering::Relaxed);
+        }
+    });
+    (grpc_response(Body::stream(rx)), producer)
 }
 
 /// An OK response carrying `messages` (none for an empty server stream).
@@ -921,6 +1069,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_log_stream_drops_cancels_producer_early() {
+        use std::io::Write as _;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tidb-rs-rpc-search-log-stream-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("tidb.log");
+        let total_lines = 8_000usize;
+        {
+            let mut f = std::fs::File::create(&log_path).unwrap();
+            for i in 0..total_lines {
+                writeln!(
+                    f,
+                    "[2026/01/01 00:00:{:02}.{:03} +00:00] [INFO] [rpc.rs:1] [\"msg-{i}\"]",
+                    (i / 1000) % 60,
+                    i % 1000
+                )
+                .unwrap();
+            }
+        }
+
+        let srv = tidb_server::diagnostics::DiagnosticsServer::new(
+            log_path.to_string_lossy().into_owned(),
+        );
+        let stream = srv.prepare_search_log(0, i64::MAX, &[], &[]).unwrap();
+        let lines_read = Arc::new(AtomicUsize::new(0));
+        let (resp, producer) = start_search_log_stream(stream, Some(Arc::clone(&lines_read)));
+
+        let mut body = resp.into_body();
+        let first_frame = body
+            .frame()
+            .await
+            .expect("first frame present")
+            .expect("infallible");
+        let data = first_frame.into_data().expect("first frame is data");
+        let payload = unframe(&data, Encoding::Identity).unwrap();
+        let decoded = SearchLogResponse::decode(payload).unwrap();
+        assert_eq!(
+            decoded.messages.len(),
+            tidb_server::diagnostics::SEARCH_LOG_BATCH_SIZE
+        );
+
+        // Drop the response body right after the first frame (simulating LIMIT / KILL / client
+        // disconnect). The bounded channel closes and the blocking producer exits early.
+        drop(body);
+        tokio::time::timeout(std::time::Duration::from_secs(5), producer)
+            .await
+            .expect("producer must exit promptly after body drop")
+            .expect("producer must not panic");
+
+        let read = lines_read.load(Ordering::Relaxed);
+        assert!(
+            read < total_lines / 2,
+            "producer should stop well before EOF (read {read} of {total_lines} lines)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn send_remote_kill_over_http2_coprocessor_against_real_etcd() {
         let Ok(pd) = std::env::var("TIDB_RS_PD") else {
             return;
@@ -945,6 +1157,7 @@ mod tests {
             cluster_tls: None,
             plaintext_health_check: false,
             shadow_mismatches: None,
+            log_file: String::new(),
         };
         let status_task = tokio::spawn(async move {
             crate::status::serve(listener, info, async move {
