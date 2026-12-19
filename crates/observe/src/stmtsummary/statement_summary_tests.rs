@@ -459,3 +459,84 @@ fn digest_key_bytes() {
     k.init("", "x", "", "", "");
     assert_eq!(k.hash(), b"x".to_vec());
 }
+
+#[test]
+fn sync_readonly_memory_globals_propagates_to_live_stmt_summary_map() {
+    use tidb_sessionctx::variable::hook_state::stmt_summary;
+    use tidb_sessionctx::variable::session::sync_readonly_memory_globals;
+
+    let _g = OPTS_LOCK.lock();
+    let _o = Opts::set(1800, 24, 4096);
+    let m = *StmtSummaryByDigestMap;
+    struct MapRestore(&'static StmtSummaryByDigestMap);
+    impl Drop for MapRestore {
+        fn drop(&mut self) {
+            self.0.clear();
+            let _ = self.0.set_max_stmt_count(3000);
+            stmt_summary::Enabled.store(true, Ordering::SeqCst);
+            stmt_summary::EnableInternalQuery.store(false, Ordering::SeqCst);
+        }
+    }
+    let _restore = MapRestore(m);
+    m.clear();
+
+    // Enable internal queries and populate 3 distinct digests (1 internal, 2 user) + long SQL.
+    sync_readonly_memory_globals(|name| match name {
+        "tidb_enable_stmt_summary" => Some("ON".to_owned()),
+        "tidb_stmt_summary_internal_query" => Some("ON".to_owned()),
+        "tidb_stmt_summary_max_stmt_count" => Some("10".to_owned()),
+        "tidb_stmt_summary_max_sql_length" => Some("5".to_owned()),
+        _ => None,
+    });
+    assert!(enabled_internal());
+    assert_eq!(format_sql(b"SELECT 123456"), b"SELEC(len:13)");
+
+    let sc = stmt_ctx();
+    let li = lazy("SELECT 123456");
+    for (digest, is_internal) in [("d1", false), ("d2", true), ("d3", false)] {
+        let mut sei = exec_info(&sc, &li);
+        sei.digest = digest.to_string();
+        sei.is_internal = is_internal;
+        m.add_statement_at(&sei, 1_600_000_100);
+    }
+    assert_eq!(m.snapshot().0.len(), 3);
+
+    // Turning internal_query OFF via global sync blocks new internal statements
+    // (matching Go v8.5.8: existing entries have `isInternal = false && sei.IsInternal`, so
+    // `clearInternal` leaves existing entries intact and new internal statements are ignored).
+    sync_readonly_memory_globals(|name| match name {
+        "tidb_stmt_summary_internal_query" => Some("OFF".to_owned()),
+        "tidb_stmt_summary_max_stmt_count" => Some("10".to_owned()),
+        _ => None,
+    });
+    assert!(!enabled_internal());
+    let mut sei_internal = exec_info(&sc, &li);
+    sei_internal.digest = "d_internal_after_off".to_string();
+    sei_internal.is_internal = true;
+    m.add_statement_at(&sei_internal, 1_600_000_100);
+    assert_eq!(m.snapshot().0.len(), 3);
+
+    // Shrinking max_stmt_count to 1 via global sync drops the oldest entries (no eviction callback),
+    // and inserting a new digest then evicts into `other`.
+    sync_readonly_memory_globals(|name| match name {
+        "tidb_stmt_summary_max_stmt_count" => Some("1".to_owned()),
+        _ => None,
+    });
+    assert_eq!(m.snapshot().0.len(), 1);
+    assert!(m.to_evicted_count_datum().is_empty());
+
+    let mut sei = exec_info(&sc, &li);
+    sei.digest = "d4".to_string();
+    m.add_statement_at(&sei, 1_600_000_100);
+    assert_eq!(m.snapshot().0.len(), 1);
+    assert_eq!(m.to_evicted_count_datum().len(), 1);
+
+    // Turning tidb_enable_stmt_summary OFF via global sync clears both map and evicted bucket.
+    sync_readonly_memory_globals(|name| match name {
+        "tidb_enable_stmt_summary" => Some("OFF".to_owned()),
+        _ => None,
+    });
+    assert!(!enabled());
+    assert!(m.snapshot().0.is_empty());
+    assert!(m.to_evicted_count_datum().is_empty());
+}
