@@ -347,6 +347,14 @@ impl Executor for TableDualExec {
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }
+    // glue: M-IFACE
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    // glue: M-IFACE
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
     // glue: M-SELF
     fn base_mut(&mut self) -> &mut BaseExecutorV2 {
         &mut self.base
@@ -426,6 +434,14 @@ impl Executor for SelectionExec {
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
+    }
+    // glue: M-IFACE
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    // glue: M-IFACE
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
     // glue: M-SELF
     fn base_mut(&mut self) -> &mut BaseExecutorV2 {

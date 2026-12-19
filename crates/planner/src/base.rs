@@ -76,6 +76,8 @@ pub enum LogicalKind {
     Show,
     /// `*logicalop.LogicalUnionAll`.
     UnionAll,
+    /// `*logicalop.LogicalUnionScan`.
+    UnionScan,
     /// `*logicalop.LogicalCTE`.
     CTE,
     /// `*logicalop.LogicalCTETable`.
@@ -138,6 +140,8 @@ pub enum PhysicalKind {
     Apply,
     /// `*PhysicalMaxOneRow`.
     MaxOneRow,
+    /// `*PhysicalUnionScan`.
+    UnionScan,
     /// `*PhysicalExpand`.
     Expand,
     /// `*Simple`.

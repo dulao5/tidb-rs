@@ -186,3 +186,29 @@ pub fn build_field_types_for_index_columns(
     }
     tps
 }
+
+/// TryAppendCommonHandleRowcodecColInfos appends the primary key columns' `rowcodec.ColInfo`
+/// to `col_info` when `tbl_info` uses a version >= 1 common handle.
+// go: TryAppendCommonHandleRowcodecColInfos L1
+pub fn try_append_common_handle_rowcodec_col_infos(
+    mut col_info: Vec<ColInfo>,
+    tbl_info: &TableInfo,
+) -> Vec<ColInfo> {
+    if !tbl_info.is_common_handle || tbl_info.common_handle_version == 0 {
+        return col_info;
+    }
+    if let Some(pk_idx) = crate::tables::find_primary_index(tbl_info) {
+        let pk_cols = pk_idx.columns.as_deref().unwrap_or(&[]);
+        let tbl_cols = tbl_info.columns.as_deref().unwrap_or(&[]);
+        for idx_col in pk_cols {
+            let col = &tbl_cols[idx_col.offset as usize];
+            col_info.push(ColInfo {
+                id: col.id,
+                is_pk_handle: false,
+                virtual_gen_col: false,
+                ft: Arc::new(col.field_type.clone()),
+            });
+        }
+    }
+    col_info
+}
