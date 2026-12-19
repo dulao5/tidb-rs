@@ -16,8 +16,8 @@ use tidb_base::{Error, mysql};
 use tidb_chunk::Row;
 use tidb_types::collate::get_binary_collator;
 use tidb_types::datum::{
-    Datum, KindBinaryLiteral, KindMysqlBit, KindMysqlDecimal, KindString, new_int_datum,
-    new_string_datum, new_uint_datum,
+    Datum, KindBinaryLiteral, KindInt64, KindMysqlBit, KindMysqlDecimal, KindString, KindUint64,
+    new_int_datum, new_string_datum, new_uint_datum,
 };
 use tidb_types::etc::FieldType;
 use tidb_types::field_type::{infer_param_type_from_datum, new_field_type};
@@ -323,18 +323,27 @@ impl Constant {
         row: Row<'_>,
     ) -> Result<Option<i64>, Error> {
         let dt = self.datum_for_eval(ctx, st, row)?;
-        if self.ty(ctx).get_type() == mysql::TypeNull || dt.is_null() {
+        if dt.is_null() {
+            return Ok(None);
+        }
+        // For integer param markers, `infer_param_type_from_datum` yields TypeLonglong (neither
+        // TypeNull nor hybrid), so skip redundant `get_param_value` + `FieldType` allocations.
+        if self.param_marker.is_some() && (dt.kind() == KindInt64 || dt.kind() == KindUint64) {
+            return Ok(Some(dt.get_int64()));
+        }
+        let ty = self.ty(ctx);
+        if ty.get_type() == mysql::TypeNull {
             return Ok(None);
         } else if dt.kind() == KindBinaryLiteral {
-            let (val, r) = dt.get_binary_literal().to_int(&type_ctx(ctx));
+            let (val, r) = dt.get_binary_literal().to_int(&ctx.type_ctx_ref());
             r?;
             return Ok(Some(val as i64));
-        } else if self.ty(ctx).hybrid() || dt.kind() == KindString {
-            let (res, r) = dt.to_int64(&type_ctx(ctx));
+        } else if ty.hybrid() || dt.kind() == KindString {
+            let (res, r) = dt.to_int64(&ctx.type_ctx_ref());
             r?;
             return Ok(Some(res));
         } else if dt.kind() == KindMysqlBit {
-            let (uint_val, r) = dt.get_binary_literal().to_int(&type_ctx(ctx));
+            let (uint_val, r) = dt.get_binary_literal().to_int(&ctx.type_ctx_ref());
             r?;
             return Ok(Some(uint_val as i64));
         }

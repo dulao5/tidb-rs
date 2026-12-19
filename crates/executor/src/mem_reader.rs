@@ -19,7 +19,7 @@ use tidb_chunk::mutrow::{MutRow, mut_row_from_types};
 use tidb_codec::codec::NilFlag;
 use tidb_codec::number::decode_int;
 use tidb_codec::{encode_key, encode_value};
-use tidb_expression::expression::eval_bool;
+use tidb_expression::expression::{eval_bool, eval_bool_with_type_ctx};
 use tidb_expression::{EvalContext, EvalState, ExprRef, Schema};
 use tidb_infoschema::table::column::get_col_origin_default_value_without_strict_sql_mode;
 use tidb_infoschema::table::{ImmutableKvCache, TableRef};
@@ -55,6 +55,17 @@ pub trait MemRowsIter: Send {
     /// Returns the next matching decoded datum row, or `Ok(None)` at EOF.
     // glue: M-IFACE
     fn next(&mut self, eval_ctx: &dyn EvalContext) -> Result<Option<Vec<Datum>>, Error>;
+    /// Fills up to `batch_size` rows directly into `req` without per-row `Vec<Datum>` round-trips.
+    /// Returns `Ok(true)` if handled, or `Ok(false)` to fall back to [`Self::next`].
+    // glue: M-IFACE
+    fn next_batch(
+        &mut self,
+        _eval_ctx: &dyn EvalContext,
+        _req: &mut Chunk,
+        _batch_size: usize,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
     /// Releases any underlying iterator state.
     // glue: M-IFACE
     fn close(&mut self);
@@ -412,21 +423,26 @@ impl MemIndexReader {
         let col_infos = try_append_common_handle_rowcodec_col_infos(col_infos, &self.table);
         let mut mutable_row = mut_row_from_types(&self.ret_field_types_val);
         let eval_state = EvalState::new();
+        let tc = (!self.conditions.is_empty()).then(|| eval_ctx.type_ctx_ref());
         let cache = self.cache_table.as_ref().map(Arc::clone);
         let kv_ranges = self.kv_ranges.clone();
         let desc = self.compare_exec.desc;
         iter_cache_kv_ranges(cache.as_ref(), &kv_ranges, desc, |key, value| {
             let data = self.decode_index_key_value(key, value, &tps, &col_infos)?;
-            mutable_row.set_datums(&data);
-            let (matched, _) = eval_bool(
-                eval_ctx,
-                &eval_state,
-                &self.conditions,
-                mutable_row.to_row(),
-            )?;
-            if matched {
-                self.added_rows.push(data);
+            if let Some(ref tc) = tc {
+                mutable_row.set_datums(&data);
+                let (matched, _) = eval_bool_with_type_ctx(
+                    eval_ctx,
+                    &eval_state,
+                    tc,
+                    &self.conditions,
+                    mutable_row.to_row(),
+                )?;
+                if !matched {
+                    return Ok(());
+                }
             }
+            self.added_rows.push(data);
             Ok(())
         })?;
 
@@ -436,6 +452,59 @@ impl MemIndexReader {
             fallible_merge_sort(&mut self.added_rows, &mut |a, b| ce.compare(stmt_ctx, a, b))?;
         }
         Ok(std::mem::take(&mut self.added_rows))
+    }
+
+    // glue: decode index KV directly into a reusable MutRow without allocating Vec<Datum>
+    fn decode_index_key_value_into_mut_row(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        tps: &[FieldType],
+        col_infos: &[ColInfo],
+        mutable_row: &mut MutRow,
+    ) -> Result<(), Error> {
+        let cols_len = self.index.columns.as_deref().map_or(0, |c| c.len());
+        let mut hd_status = HandleStatus::HandleDefault;
+        if let Some(hd_tp) = tps.get(cols_len)
+            && mysql::has_unsigned_flag(hd_tp.get_flag())
+        {
+            hd_status = HandleStatus::HandleIsUnsigned;
+        }
+        let mut pre_alloc: Vec<Cow<'_, [u8]>> = Vec::with_capacity(cols_len + col_infos.len());
+        pre_alloc.resize(cols_len, Cow::Borrowed(&[][..]));
+        let values = decode_index_kv_ex(
+            key,
+            value,
+            cols_len,
+            hd_status,
+            col_infos,
+            &self.buf[..0],
+            pre_alloc,
+        )?;
+
+        let phys_tbl_id_col_idx = if self.phys_tbl_id_idx >= 0 {
+            self.output_offset[self.phys_tbl_id_idx as usize]
+        } else {
+            usize::MAX
+        };
+
+        for (i, &raw_offset) in self.output_offset.iter().enumerate() {
+            if self.phys_tbl_id_idx == i as isize {
+                let (tid, _, _, _) = decode_key_head(key);
+                let mut d = Datum::default();
+                d.set_int64(tid);
+                mutable_row.set_datum(i, &d);
+                continue;
+            }
+            let offset = if raw_offset > phys_tbl_id_col_idx {
+                raw_offset - 1
+            } else {
+                raw_offset
+            };
+            let d = decode_column_value(&values[offset], &tps[offset], Some(&self.loc))?;
+            mutable_row.set_datum(i, &d);
+        }
+        Ok(())
     }
 
     // go: memIndexReader.decodeIndexKeyValue L1
@@ -544,6 +613,7 @@ impl MemRowsIter for MemRowsIterForIndex {
     // glue: M-IFACE
     fn next(&mut self, eval_ctx: &dyn EvalContext) -> Result<Option<Vec<Datum>>, Error> {
         let is_global = self.reader.index.global;
+        let has_conditions = !self.reader.conditions.is_empty();
         while let Some((key, value)) = self.kv_iter.next_entry() {
             if is_global {
                 let split = split_index_value(value);
@@ -555,19 +625,69 @@ impl MemRowsIter for MemRowsIterForIndex {
             let data =
                 self.reader
                     .decode_index_key_value(key, value, &self.tps, &self.col_infos)?;
-            self.mutable_row.set_datums(&data);
-            let (matched, _) = eval_bool(
-                eval_ctx,
-                &self.eval_state,
-                &self.reader.conditions,
-                self.mutable_row.to_row(),
-            )?;
-            if !matched {
-                continue;
+            if has_conditions {
+                self.mutable_row.set_datums(&data);
+                let (matched, _) = eval_bool(
+                    eval_ctx,
+                    &self.eval_state,
+                    &self.reader.conditions,
+                    self.mutable_row.to_row(),
+                )?;
+                if !matched {
+                    continue;
+                }
             }
             return Ok(Some(data));
         }
         Ok(None)
+    }
+
+    // glue: M-IFACE
+    fn next_batch(
+        &mut self,
+        eval_ctx: &dyn EvalContext,
+        req: &mut Chunk,
+        batch_size: usize,
+    ) -> Result<bool, Error> {
+        if req.num_cols() != self.reader.ret_field_types_val.len() {
+            return Ok(false);
+        }
+        let is_global = self.reader.index.global;
+        let tc = (!self.reader.conditions.is_empty()).then(|| eval_ctx.type_ctx_ref());
+        while req.num_rows() < batch_size {
+            let Some((key, value)) = self.kv_iter.next_entry() else {
+                break;
+            };
+            if is_global {
+                let split = split_index_value(value);
+                let (_, pid) = decode_int(split.partition_id.unwrap_or(&[]))?;
+                if !self.reader.partition_id_map.contains(&pid) {
+                    continue;
+                }
+            }
+            self.reader.decode_index_key_value_into_mut_row(
+                key,
+                value,
+                &self.tps,
+                &self.col_infos,
+                &mut self.mutable_row,
+            )?;
+            let row = self.mutable_row.to_row();
+            if let Some(ref tc) = tc {
+                let (matched, _) = eval_bool_with_type_ctx(
+                    eval_ctx,
+                    &self.eval_state,
+                    tc,
+                    &self.reader.conditions,
+                    row,
+                )?;
+                if !matched {
+                    continue;
+                }
+            }
+            req.append_row(row);
+        }
+        Ok(true)
     }
 
     // glue: M-IFACE
@@ -708,22 +828,27 @@ impl MemTableReader {
     pub fn get_mem_rows(&mut self, eval_ctx: &dyn EvalContext) -> Result<Vec<Vec<Datum>>, Error> {
         let mut mutable_row = mut_row_from_types(&self.ret_field_types_val);
         let eval_state = EvalState::new();
+        let tc = (!self.conditions.is_empty()).then(|| eval_ctx.type_ctx_ref());
         let cache = self.cache_table.as_ref().map(Arc::clone);
         let kv_ranges = self.kv_ranges.clone();
         let desc = self.compare_exec.desc;
         iter_cache_kv_ranges(cache.as_ref(), &kv_ranges, desc, |key, value| {
             let mut result_row = vec![Datum::default(); self.columns.len()];
             self.decode_record_key_value(key, value, &mut result_row)?;
-            mutable_row.set_datums(&result_row);
-            let (matched, _) = eval_bool(
-                eval_ctx,
-                &eval_state,
-                &self.conditions,
-                mutable_row.to_row(),
-            )?;
-            if matched {
-                self.added_rows.push(result_row);
+            if let Some(ref tc) = tc {
+                mutable_row.set_datums(&result_row);
+                let (matched, _) = eval_bool_with_type_ctx(
+                    eval_ctx,
+                    &eval_state,
+                    tc,
+                    &self.conditions,
+                    mutable_row.to_row(),
+                )?;
+                if !matched {
+                    return Ok(());
+                }
             }
+            self.added_rows.push(result_row);
             Ok(())
         })?;
 
@@ -849,22 +974,25 @@ struct MemRowsIterForTable {
 impl MemRowsIter for MemRowsIterForTable {
     // glue: M-IFACE
     fn next(&mut self, eval_ctx: &dyn EvalContext) -> Result<Option<Vec<Datum>>, Error> {
+        let has_conditions = !self.reader.conditions.is_empty();
         while let Some((key, value)) = self.kv_iter.next_entry() {
             let handle = decode_row_key(key)?;
             self.chk.reset();
             if !is_new_format(value) {
                 let mut row = vec![Datum::default(); self.reader.columns.len()];
                 self.reader.decode_row_data(&handle, value, &mut row)?;
-                let mut mr = mut_row_from_types(&self.reader.ret_field_types_val);
-                mr.set_datums(&row);
-                let (matched, _) = eval_bool(
-                    eval_ctx,
-                    &self.eval_state,
-                    &self.reader.conditions,
-                    mr.to_row(),
-                )?;
-                if !matched {
-                    continue;
+                if has_conditions {
+                    let mut mr = mut_row_from_types(&self.reader.ret_field_types_val);
+                    mr.set_datums(&row);
+                    let (matched, _) = eval_bool(
+                        eval_ctx,
+                        &self.eval_state,
+                        &self.reader.conditions,
+                        mr.to_row(),
+                    )?;
+                    if !matched {
+                        continue;
+                    }
                 }
                 return Ok(Some(row));
             }
@@ -872,15 +1000,87 @@ impl MemRowsIter for MemRowsIterForTable {
                 .cd
                 .decode_to_chunk(value, 0, Some(&handle), &mut self.chk)?;
             let row = self.chk.get_row(0);
-            let (matched, _) = eval_bool(eval_ctx, &self.eval_state, &self.reader.conditions, row)?;
-            if !matched {
-                continue;
+            if has_conditions {
+                let (matched, _) =
+                    eval_bool(eval_ctx, &self.eval_state, &self.reader.conditions, row)?;
+                if !matched {
+                    continue;
+                }
             }
             let out = row
                 .get_datum_row_with_buffer(&self.reader.ret_field_types_val, &mut self.datum_row);
             return Ok(Some(out.to_vec()));
         }
         Ok(None)
+    }
+
+    // glue: M-IFACE
+    fn next_batch(
+        &mut self,
+        eval_ctx: &dyn EvalContext,
+        req: &mut Chunk,
+        batch_size: usize,
+    ) -> Result<bool, Error> {
+        if req.num_cols() != self.reader.ret_field_types.len() {
+            return Ok(false);
+        }
+        let tc = (!self.reader.conditions.is_empty()).then(|| eval_ctx.type_ctx_ref());
+        let mut old_fmt_mr: Option<MutRow> = None;
+        while req.num_rows() < batch_size {
+            let Some((key, value)) = self.kv_iter.next_entry() else {
+                break;
+            };
+            let handle = decode_row_key(key)?;
+            if !is_new_format(value) {
+                if self.datum_row.len() != self.reader.columns.len() {
+                    self.datum_row
+                        .resize(self.reader.columns.len(), Datum::default());
+                }
+                self.reader
+                    .decode_row_data(&handle, value, &mut self.datum_row)?;
+                let mr = old_fmt_mr
+                    .get_or_insert_with(|| mut_row_from_types(&self.reader.ret_field_types_val));
+                mr.set_datums(&self.datum_row);
+                let row = mr.to_row();
+                if let Some(ref tc) = tc {
+                    let (matched, _) = eval_bool_with_type_ctx(
+                        eval_ctx,
+                        &self.eval_state,
+                        tc,
+                        &self.reader.conditions,
+                        row,
+                    )?;
+                    if !matched {
+                        continue;
+                    }
+                }
+                req.append_row(row);
+                continue;
+            }
+            if let Some(ref tc) = tc {
+                self.chk.reset();
+                self.reader
+                    .cd
+                    .decode_to_chunk(value, 0, Some(&handle), &mut self.chk)?;
+                let row = self.chk.get_row(0);
+                let (matched, _) = eval_bool_with_type_ctx(
+                    eval_ctx,
+                    &self.eval_state,
+                    tc,
+                    &self.reader.conditions,
+                    row,
+                )?;
+                if !matched {
+                    continue;
+                }
+                req.append_row(row);
+            } else {
+                self.reader
+                    .cd
+                    .decode_to_chunk(value, 0, Some(&handle), req)?;
+            }
+        }
+        Ok(true)
     }
 
     // glue: M-IFACE

@@ -80,6 +80,12 @@ pub trait EvalContext: WarnHandler + ParamValues + Send + Sync {
     /// TypeCtx returns the types.Context
     // glue: interface method of exprctx.EvalContext
     fn type_ctx(&self) -> TypeContext;
+    /// Borrows `TypeContext` without cloning its inner `Arc<Location>` / `WarnHandler`
+    /// (avoiding cross-core refcount contention on per-row expression evaluation).
+    // glue: borrowed TypeCtx accessor avoiding per-row Arc refcount bouncing
+    fn type_ctx_ref(&self) -> std::borrow::Cow<'_, TypeContext> {
+        std::borrow::Cow::Owned(self.type_ctx())
+    }
     /// ErrCtx returns the errctx.Context
     // glue: interface method of exprctx.EvalContext
     fn err_ctx(&self) -> errctx::Context;
@@ -406,6 +412,10 @@ impl EvalContext for InnerOverrideEvalContext {
     // go: innerOverrideEvalContext.TypeCtx L1
     fn type_ctx(&self) -> TypeContext {
         self.type_ctx.clone()
+    }
+    // glue: borrowed TypeCtx accessor avoiding per-row Arc refcount bouncing
+    fn type_ctx_ref(&self) -> std::borrow::Cow<'_, TypeContext> {
+        std::borrow::Cow::Borrowed(&self.type_ctx)
     }
     /// ErrCtx implements EvalContext.GetEvalCtx
     // go: innerOverrideEvalContext.ErrCtx L1
