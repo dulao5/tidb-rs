@@ -2806,13 +2806,60 @@ impl ExecutorBuilder {
         Ok(())
     }
 
-    /// The cache of a cached table (`table.CachedTable.TryReadFromCache` /
-    /// `UpdateLockForRead`): cached tables are D06.4 part 2 (their `TableFromMeta` gives a
-    /// marker without a cache), so the builder stops here with `b.err` set.
-    // glue: stub of executorBuilder.getCacheTable, blocked-by:D06.4 (the cache of a cached table)
-    pub fn get_cache_table(&mut self, tbl_info: &TableInfo, start_ts: u64) -> Option<()> {
-        let _ = (tbl_info, start_ts);
-        self.err = Some(blocked("D06.4", "reading a cached table"));
+    /// Looks up a cached table's snapshot at `start_ts` (`pkg/executor/builder.go:5955`
+    /// `getCacheTable`, D12.1 / D06.4 part 2 C2).
+    ///
+    /// - Cache hit: marks `StmtCtx.read_from_table_cache = true` and returns `Some(cache_data)`.
+    /// - Loading in progress: returns `None` without re-triggering `update_lock_for_read`.
+    /// - Cache miss: triggers async `update_lock_for_read` on `ControlRuntime` unless in
+    ///   `EXPLAIN` / `DELETE` / `UPDATE`, and returns `None` (caller falls back to TiKV).
+    /// - Missing table in InfoSchema: records `ErrTableNotExists` in `self.err` and returns `None`.
+    // go: executorBuilder.getCacheTable L1
+    pub async fn get_cache_table(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        tbl_info: &TableInfo,
+        start_ts: u64,
+    ) -> Option<Arc<tidb_infoschema::table::ImmutableKvCache>> {
+        let tbl = match self.is.as_ref() {
+            Some(is) => {
+                is.table_by_id(tidb_infoschema::infoschema_v2::Ctx::default(), tbl_info.id)
+                    .await
+            }
+            None => None,
+        };
+        let Some(tbl) = tbl else {
+            let current_db = sctx.get_session_vars().current_db.clone();
+            self.err = Some(
+                tidb_infoschema::error::ErrTableNotExists.gen_with_stack_by_args(vec![
+                    tidb_base::gofmt::Arg::from(current_db),
+                    tidb_base::gofmt::Arg::from(tbl_info.name.o.clone()),
+                ]),
+            );
+            return None;
+        };
+        let cached_tbl = tbl.as_cached_table()?;
+        let lease_secs = tidb_sessionctx::variable::tidb_vars::TableCacheLease
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .max(0) as u64;
+        let lease_duration = std::time::Duration::from_secs(lease_secs);
+        let (cache_data, loading) = cached_tbl.try_read_from_cache(start_ts, lease_duration);
+        if let Some(cache_data) = cache_data {
+            sctx.get_session_vars()
+                .stmt_ctx()
+                .read_from_table_cache
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Some(cache_data);
+        }
+        if loading {
+            return None;
+        }
+        if !sctx.get_session_vars().stmt_ctx().in_explain_stmt
+            && !self.in_delete_stmt
+            && !self.in_update_stmt
+        {
+            cached_tbl.update_lock_for_read(start_ts, lease_duration);
+        }
         None
     }
 }

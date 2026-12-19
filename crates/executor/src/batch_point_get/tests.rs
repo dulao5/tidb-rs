@@ -38,6 +38,7 @@ use crate::internal::exec::executor as exec;
 #[derive(Default)]
 struct MemSnapshot {
     data: HashMap<Vec<u8>, Vec<u8>>,
+    gets: Mutex<Vec<Vec<u8>>>,
     batch_gets: Mutex<Vec<Vec<Vec<u8>>>>,
     runtime_stats: Mutex<Option<Arc<SnapshotRuntimeStats>>>,
     process_time_ns: std::sync::atomic::AtomicI64,
@@ -50,6 +51,7 @@ impl Getter for MemSnapshot {
         k: &'a Key,
         _: &'a [GetOption],
     ) -> KvFuture<'a, ValueEntry> {
+        self.gets.lock().push(k.0.clone());
         let v = self.data.get(&k.0).cloned();
         Box::pin(async move {
             match v {
@@ -374,10 +376,13 @@ async fn boundaries_stop_at_their_blocks() {
     gp.index_info = Some(Arc::new(gidx));
     assert!(build(&mut s, gp).await.is_ok());
 
-    // Cached table: D06.4 part 2.
+    // Cached table with no InfoSchema attached: Go `getCacheTable` reports ErrTableNotExists.
     let ct = tweak(|t| t.table_cache_status_type = tidb_model::TableCacheStatusEnable);
     let err = build(&mut s, plan(&ct, &[1])).await.err().unwrap();
-    assert_eq!(blocked_by(&err), Some("D06.4"));
+    assert!(
+        tidb_infoschema::error::ErrTableNotExists.equal(&err),
+        "expected ErrTableNotExists without InfoSchema, got {err}"
+    );
 
     // A table under LOCK TABLES READ with tidb_enable_point_get_cache: the store's memory
     // cache (newCacheBatchGetter) in Open.
@@ -468,4 +473,548 @@ async fn close_merges_snapshot_tikv_cpu_time_when_runtime_stats_enabled() {
         s.vars.sql_cpu_usages.get_cpu_usages().tikv_cpu_time,
         Duration::from_nanos(3_200_000)
     );
+}
+
+mod cached_table_point_get_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use tidb_infoschema::table::{
+        CachedTableLockType, CancellationToken, ImmutableKvCache, ImmutableKvCacheBuilder,
+        TableCacheMetaRow, TableCacheMetaStore, TableCacheMetaTxn, TableCacheRuntime,
+        TableSnapshotLoader,
+    };
+    use tidb_infoschema::{new_builder, new_data, table_cache_factory};
+    use tidb_kv::context::Context;
+    use tidb_kv::error::ErrNotExist;
+    use tidb_kv::key::{Handle, IntHandle, Key};
+    use tidb_kv::kv::{BatchGetOption, BatchGetter, GetOption, Getter, Snapshot};
+    use tidb_model::{
+        DBInfo, StatePublic, TableCacheStatusEnable, TableCacheStatusSwitching, TableInfo,
+    };
+    use tidb_parser::model::CIStr;
+    use tidb_planner::core::point_get_plan::PointGetPlan;
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::adapter::ExecStmt;
+
+    fn ts_ms(ms: u64) -> u64 {
+        ms << 18
+    }
+
+    struct MockMetaStore {
+        lock_calls: AtomicUsize,
+        now_ts: u64,
+    }
+
+    struct MockMetaTxn {
+        start_ts: u64,
+    }
+
+    #[async_trait]
+    impl TableCacheMetaTxn for MockMetaTxn {
+        fn start_ts(&self) -> u64 {
+            self.start_ts
+        }
+        async fn load_meta_row(&mut self, _tid: i64) -> Result<TableCacheMetaRow, Error> {
+            Ok(TableCacheMetaRow {
+                lock_type: CachedTableLockType::None,
+                lease: 0,
+                old_read_lease: 0,
+            })
+        }
+        async fn update_meta_row(
+            &mut self,
+            _tid: i64,
+            _lock_type: CachedTableLockType,
+            _lease: u64,
+            _old_read_lease: u64,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+        async fn commit(self: Box<Self>) -> Result<(), Error> {
+            Ok(())
+        }
+        async fn rollback(self: Box<Self>) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl TableCacheMetaStore for MockMetaStore {
+        async fn begin_optimistic(&self) -> Result<Box<dyn TableCacheMetaTxn>, Error> {
+            self.lock_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(MockMetaTxn {
+                start_ts: self.now_ts,
+            }))
+        }
+        async fn load_meta_row(&self, _tid: i64) -> Result<TableCacheMetaRow, Error> {
+            Ok(TableCacheMetaRow {
+                lock_type: CachedTableLockType::None,
+                lease: 0,
+                old_read_lease: 0,
+            })
+        }
+    }
+
+    struct GatedSnapshotLoader {
+        pairs: Vec<(Vec<u8>, Vec<u8>)>,
+        scan_start_ts: u64,
+        use_gate: AtomicBool,
+        entered_tx: watch::Sender<bool>,
+        release_rx: parking_lot::Mutex<watch::Receiver<bool>>,
+    }
+
+    #[async_trait]
+    impl TableSnapshotLoader for GatedSnapshotLoader {
+        async fn scan_table_kv(
+            &self,
+            _table_id: i64,
+            max_bytes: usize,
+            _cancel: &CancellationToken,
+        ) -> Result<(ImmutableKvCache, u64), Error> {
+            if self.use_gate.load(Ordering::SeqCst) {
+                self.entered_tx.send_replace(true);
+                let mut rx = self.release_rx.lock().clone();
+                let _ = rx.wait_for(|v| *v).await;
+            }
+            let mut b = ImmutableKvCacheBuilder::new(max_bytes);
+            for (k, v) in &self.pairs {
+                b.push(k, v)?;
+            }
+            Ok((b.finish(), self.scan_start_ts))
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_table_snapshot_get_batch_get_and_return_commit_ts_errors() {
+        let base_snap: Arc<dyn Snapshot> = Arc::new(MemSnapshot::default());
+        let mut b = ImmutableKvCacheBuilder::new(1024);
+        b.push(b"k1", b"v1").unwrap();
+        b.push(b"k2", b"").unwrap();
+        b.push(b"k3", b"v3").unwrap();
+        let cache = Arc::new(b.finish());
+
+        let snap = mock_new_cache_table_snapshot(Arc::clone(&base_snap), Some(cache));
+        let ctx = Context::background();
+
+        // Get hit / miss.
+        let v1 = snap.get(&ctx, &Key(b"k1".to_vec()), &[]).await.unwrap();
+        assert_eq!(v1.value, b"v1");
+        assert_eq!(v1.commit_ts, 0);
+        let err = snap
+            .get(&ctx, &Key(b"missing".to_vec()), &[])
+            .await
+            .unwrap_err();
+        assert!(ErrNotExist.equal(&err));
+
+        // Get WithReturnCommitTS returns Go's exact error message.
+        let err = snap
+            .get(&ctx, &Key(b"k1".to_vec()), &[GetOption::ReturnCommitTS])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "WithReturnCommitTS option is not supported for cacheTableSnapshot.Get"
+        );
+
+        // BatchGet hit / skip empty / skip missing.
+        let map = snap
+            .batch_get(
+                &ctx,
+                &[
+                    Key(b"k1".to_vec()),
+                    Key(b"k2".to_vec()),
+                    Key(b"k3".to_vec()),
+                    Key(b"missing".to_vec()),
+                ],
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(b"k1".as_slice()).unwrap().value, b"v1");
+        assert_eq!(map.get(b"k3".as_slice()).unwrap().value, b"v3");
+        assert!(!map.contains_key(b"k2".as_slice()));
+
+        // BatchGet WithReturnCommitTS returns Go's exact error message.
+        let err = snap
+            .batch_get(
+                &ctx,
+                &[Key(b"k1".to_vec())],
+                &[BatchGetOption::ReturnCommitTS],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "WithReturnCommitTS option is not supported for cacheTableSnapshot.BatchGet"
+        );
+
+        // Empty cache (None) returns empty map on BatchGet and ErrNotExist on Get.
+        let empty_snap = mock_new_cache_table_snapshot(base_snap, None);
+        assert!(
+            empty_snap
+                .batch_get(&ctx, &[Key(b"k1".to_vec())], &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            ErrNotExist.equal(
+                &empty_snap
+                    .get(&ctx, &Key(b"k1".to_vec()), &[])
+                    .await
+                    .unwrap_err()
+            )
+        );
+    }
+
+    fn make_point_get_plan(tbl: &Arc<TableInfo>, handle: i64) -> PointGetPlan {
+        let cols = tbl.columns.as_deref().unwrap();
+        let schema = new_schema(
+            [0usize, 1]
+                .iter()
+                .map(|&o| {
+                    Arc::new(Column {
+                        ret_type: Arc::new(cols[o].field_type.clone()),
+                        id: cols[o].id,
+                        unique_id: 10 + o as i64,
+                        index: o as isize,
+                        ..Column::default()
+                    })
+                })
+                .collect(),
+        );
+        let mut p = PointGetPlan {
+            schema,
+            tbl_info: Arc::clone(tbl),
+            handle: Some(Handle::Int(IntHandle(handle))),
+            columns: cols.to_vec(),
+            ..PointGetPlan::default()
+        };
+        p.set_id(8);
+        p
+    }
+
+    fn make_point_get_index_plan(tbl: &Arc<TableInfo>, u_val: i64) -> PointGetPlan {
+        let mut p = make_point_get_plan(tbl, 0);
+        p.handle = None;
+        p.index_info = Some(Arc::clone(&tbl.indices.as_deref().unwrap()[1]));
+        p.index_values = vec![new_int_datum(u_val)];
+        p
+    }
+
+    #[tokio::test]
+    async fn cached_table_point_get_and_batch_point_get_full_lifecycle_and_metrics() {
+        let mut tbl_raw: TableInfo = (*table()).clone();
+        tbl_raw.id = 100;
+        tbl_raw.table_cache_status_type = TableCacheStatusEnable;
+        let tbl = Arc::new(tbl_raw);
+
+        // Seed 2 rows (id=1, id=2) + unique index entries (u=10 -> id=1, u=20 -> id=2)
+        // using the exact tablecodec encoding helpers exercised by batch_point_get tests.
+        let mut batch_snap_raw = MemSnapshot::default();
+        put_row(&mut batch_snap_raw, 1, "alpha");
+        put_row(&mut batch_snap_raw, 2, "beta");
+        put_index(&mut batch_snap_raw, 10, 1);
+        put_index(&mut batch_snap_raw, 20, 2);
+
+        let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = batch_snap_raw
+            .data
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let tikv_batch_snap = Arc::new(batch_snap_raw);
+        let tikv_point_snap = Arc::clone(&tikv_batch_snap);
+
+        let meta_store = Arc::new(MockMetaStore {
+            lock_calls: AtomicUsize::new(0),
+            now_ts: ts_ms(10_000),
+        });
+        let (entered_tx, mut entered_rx) = watch::channel(false);
+        let (release_tx, release_rx) = watch::channel(false);
+        let loader = Arc::new(GatedSnapshotLoader {
+            pairs: pairs.clone(),
+            scan_start_ts: ts_ms(10_000),
+            use_gate: AtomicBool::new(true),
+            entered_tx,
+            release_rx: parking_lot::Mutex::new(release_rx),
+        });
+        let rt = Arc::new(TableCacheRuntime::new(
+            Arc::clone(&meta_store) as Arc<dyn TableCacheMetaStore>,
+            Arc::clone(&loader) as Arc<dyn TableSnapshotLoader>,
+            tokio::runtime::Handle::current(),
+            CancellationToken::new(),
+        ));
+
+        let data = new_data();
+        let mut db = DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..Default::default()
+        };
+        db.deprecated.tables = Some(vec![Arc::clone(&tbl)]);
+        let mut is_builder = new_builder(None, Some(table_cache_factory(rt)), data);
+        is_builder
+            .init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        let is = Arc::new(is_builder.build(ts_ms(10_000)).await);
+
+        async fn build_pg(
+            s: &mut MockSession,
+            is: &Arc<tidb_infoschema::infoschema_v2::InfoSchemaV2>,
+            p: PointGetPlan,
+        ) -> Result<Box<dyn Executor>, Error> {
+            let mut b =
+                new_executor_builder(s, Some(Arc::clone(is)), Arc::new(TelemetryInfo::default()));
+            let e = b.build_point_get(s, &p).await;
+            if let Some(err) = b.err {
+                Err(err)
+            } else {
+                Ok(e.unwrap())
+            }
+        }
+
+        // 1. EXPLAIN on cold cache: reads TiKV, must NOT call UpdateLockForRead.
+        {
+            let mut s = MockSession::new(ts_ms(10_000));
+            s.snapshot = Some(Arc::clone(&tikv_point_snap) as Arc<dyn Snapshot>);
+            s.vars.stmt_ctx_mut().in_explain_stmt = true;
+            let mut e = build_pg(&mut s, &is, make_point_get_plan(&tbl, 1))
+                .await
+                .unwrap();
+            assert!(
+                !s.vars
+                    .stmt_ctx()
+                    .read_from_table_cache
+                    .load(Ordering::Relaxed)
+            );
+            let out = rows(e.as_mut(), &s).await.unwrap();
+            assert_eq!(out, vec!["1:alpha"]);
+            assert_eq!(meta_store.lock_calls.load(Ordering::SeqCst), 0);
+        }
+
+        // 2. Non-EXPLAIN cold miss: reads TiKV AND triggers UpdateLockForRead once.
+        {
+            let mut s = MockSession::new(ts_ms(10_000));
+            s.snapshot = Some(Arc::clone(&tikv_point_snap) as Arc<dyn Snapshot>);
+            let gets_before = tikv_point_snap.gets.lock().len();
+            let mut e = build_pg(&mut s, &is, make_point_get_plan(&tbl, 1))
+                .await
+                .unwrap();
+            assert!(
+                !s.vars
+                    .stmt_ctx()
+                    .read_from_table_cache
+                    .load(Ordering::Relaxed)
+            );
+            let out = rows(e.as_mut(), &s).await.unwrap();
+            assert_eq!(out, vec!["1:alpha"]);
+            assert!(tikv_point_snap.gets.lock().len() > gets_before);
+            entered_rx.wait_for(|v| *v).await.unwrap();
+            assert_eq!(meta_store.lock_calls.load(Ordering::SeqCst), 1);
+        }
+
+        // 3. Loading in progress: falls back to TiKV WITHOUT re-triggering UpdateLockForRead.
+        {
+            let mut s = MockSession::new(ts_ms(10_100));
+            s.snapshot = Some(Arc::clone(&tikv_point_snap) as Arc<dyn Snapshot>);
+            let gets_before = tikv_point_snap.gets.lock().len();
+            let mut e = build_pg(&mut s, &is, make_point_get_plan(&tbl, 1))
+                .await
+                .unwrap();
+            assert!(
+                !s.vars
+                    .stmt_ctx()
+                    .read_from_table_cache
+                    .load(Ordering::Relaxed)
+            );
+            let out = rows(e.as_mut(), &s).await.unwrap();
+            assert_eq!(out, vec!["1:alpha"]);
+            assert!(tikv_point_snap.gets.lock().len() > gets_before);
+            assert_eq!(
+                meta_store.lock_calls.load(Ordering::SeqCst),
+                1,
+                "Loading state must NOT re-trigger UpdateLockForRead"
+            );
+        }
+
+        // Release loader and wait for snapshot publication.
+        release_tx.send_replace(true);
+        let ct_ref = is
+            .table_by_id(tidb_infoschema::infoschema_v2::Ctx::default(), 100)
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if ct_ref
+                .as_cached_table()
+                .unwrap()
+                .try_read_from_cache(ts_ms(10_200), Duration::from_secs(3))
+                .0
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 4. Cache hit on PointGet (PK) + ReadFromTableCacheCounter metric.
+        {
+            let mut s = MockSession::new(ts_ms(10_200));
+            s.snapshot = Some(Arc::clone(&tikv_point_snap) as Arc<dyn Snapshot>);
+            let gets_before = tikv_point_snap.gets.lock().len();
+            let metric_before = tidb_metrics::read_from_table_cache_total();
+
+            let mut e = build_pg(&mut s, &is, make_point_get_plan(&tbl, 1))
+                .await
+                .unwrap();
+            assert!(
+                s.vars
+                    .stmt_ctx()
+                    .read_from_table_cache
+                    .load(Ordering::Relaxed)
+            );
+            let out = rows(e.as_mut(), &s).await.unwrap();
+            assert_eq!(out, vec!["1:alpha"]);
+            assert_eq!(
+                tikv_point_snap.gets.lock().len(),
+                gets_before,
+                "PointGet PK cache hit must issue 0 TiKV Get RPCs"
+            );
+
+            // Drop the executor (releasing its shared StmtCtx Arc) before finish_execute_stmt,
+            // matching ExecStmt::close_record_set's lifecycle.
+            drop(e);
+            let mut stmt = ExecStmt::new("SELECT id, c FROM t WHERE id = 1".to_owned(), None, None);
+            stmt.finish_execute_stmt(&mut s, ts_ms(10_200), None, false);
+            assert_eq!(
+                tidb_metrics::read_from_table_cache_total(),
+                metric_before + 1
+            );
+        }
+
+        // 4b. Cache hit on PointGet (Unique Index u = 10) with 0 TiKV RPCs.
+        {
+            let mut s = MockSession::new(ts_ms(10_200));
+            s.snapshot = Some(Arc::clone(&tikv_point_snap) as Arc<dyn Snapshot>);
+            let gets_before = tikv_point_snap.gets.lock().len();
+            let mut e = build_pg(&mut s, &is, make_point_get_index_plan(&tbl, 10))
+                .await
+                .unwrap();
+            assert!(
+                s.vars
+                    .stmt_ctx()
+                    .read_from_table_cache
+                    .load(Ordering::Relaxed)
+            );
+            let out = rows(e.as_mut(), &s).await.unwrap();
+            assert_eq!(out, vec!["1:alpha"]);
+            assert_eq!(
+                tikv_point_snap.gets.lock().len(),
+                gets_before,
+                "PointGet Unique Index cache hit must issue 0 TiKV Get RPCs"
+            );
+        }
+
+        // 5. Cache hit on BatchPointGet (PK handles [1, 2]) with 0 TiKV BatchGet RPCs.
+        {
+            let mut s = MockSession::new(ts_ms(10_200));
+            s.snapshot = Some(Arc::clone(&tikv_batch_snap) as Arc<dyn Snapshot>);
+            let calls_before = tikv_batch_snap.batch_gets.lock().len();
+            let mut b = new_executor_builder(
+                &s,
+                Some(Arc::clone(&is)),
+                Arc::new(TelemetryInfo::default()),
+            );
+            let mut e = b
+                .build_batch_point_get(&mut s, &plan(&tbl, &[1, 2]))
+                .await
+                .unwrap();
+            assert!(b.err.is_none());
+            assert!(
+                s.vars
+                    .stmt_ctx()
+                    .read_from_table_cache
+                    .load(Ordering::Relaxed)
+            );
+            let out = rows(e.as_mut(), &s).await.unwrap();
+            assert_eq!(out, vec!["1:alpha", "2:beta"]);
+            assert_eq!(
+                tikv_batch_snap.batch_gets.lock().len(),
+                calls_before,
+                "BatchPointGet PK cache hit must issue 0 TiKV BatchGet RPCs"
+            );
+        }
+
+        // 5b. Cache hit on BatchPointGet (Unique Index u IN (20, 10)) with 0 TiKV BatchGet RPCs.
+        {
+            let mut s = MockSession::new(ts_ms(10_200));
+            s.snapshot = Some(Arc::clone(&tikv_batch_snap) as Arc<dyn Snapshot>);
+            let calls_before = tikv_batch_snap.batch_gets.lock().len();
+            let mut b = new_executor_builder(
+                &s,
+                Some(Arc::clone(&is)),
+                Arc::new(TelemetryInfo::default()),
+            );
+            let mut e = b
+                .build_batch_point_get(&mut s, &index_plan(&tbl, &[20, 10]))
+                .await
+                .unwrap();
+            assert!(b.err.is_none());
+            assert!(
+                s.vars
+                    .stmt_ctx()
+                    .read_from_table_cache
+                    .load(Ordering::Relaxed)
+            );
+            let out = rows(e.as_mut(), &s).await.unwrap();
+            assert_eq!(out, vec!["2:beta", "1:alpha"]);
+            assert_eq!(
+                tikv_batch_snap.batch_gets.lock().len(),
+                calls_before,
+                "BatchPointGet Unique Index cache hit must issue 0 TiKV BatchGet RPCs"
+            );
+        }
+
+        // 6. TableCacheStatusSwitching skips cache and reads TiKV directly.
+        {
+            let mut sw_tbl = (*tbl).clone();
+            sw_tbl.table_cache_status_type = TableCacheStatusSwitching;
+            let sw_tbl = Arc::new(sw_tbl);
+            let mut s = MockSession::new(ts_ms(10_200));
+            s.snapshot = Some(Arc::clone(&tikv_point_snap) as Arc<dyn Snapshot>);
+            let gets_before = tikv_point_snap.gets.lock().len();
+            let mut e = build_pg(&mut s, &is, make_point_get_plan(&sw_tbl, 1))
+                .await
+                .unwrap();
+            assert!(
+                !s.vars
+                    .stmt_ctx()
+                    .read_from_table_cache
+                    .load(Ordering::Relaxed)
+            );
+            let out = rows(e.as_mut(), &s).await.unwrap();
+            assert_eq!(out, vec!["1:alpha"]);
+            assert!(tikv_point_snap.gets.lock().len() > gets_before);
+        }
+
+        // 7. Stale read on cached table is rejected with Go's exact error.
+        {
+            let mut s = MockSession::new(ts_ms(10_200));
+            s.snapshot = Some(Arc::clone(&tikv_point_snap) as Arc<dyn Snapshot>);
+            s.vars.state.txn_ctx.is_staleness = true;
+            let err = build_pg(&mut s, &is, make_point_get_plan(&tbl, 1))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.to_string(), "can not stale read cache table");
+        }
+    }
 }
