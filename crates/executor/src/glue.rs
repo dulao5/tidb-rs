@@ -353,6 +353,29 @@ pub trait SessionContext: Send {
     ) -> BoxFuture<'_, Result<Vec<TiCDCServerInfoEntry>, Error>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    /// Fresh-TSO scan of `mysql.analyze_jobs` returning up to 30 latest analyze jobs ordered by
+    /// `update_time DESC` for `INFORMATION_SCHEMA.ANALYZE_STATUS` (`D12.13 CSD3`).
+    // glue: D12.13 CSD3 Domain::fetch_analyze_jobs hook for MemTableRetriever
+    fn fetch_analyze_jobs(&mut self) -> BoxFuture<'_, Result<Vec<AnalyzeJobEntry>, Error>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// One analyze job row scanned from `mysql.analyze_jobs` for `INFORMATION_SCHEMA.ANALYZE_STATUS`
+/// (`D12.13 CSD3`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnalyzeJobEntry {
+    pub table_schema: String,
+    pub table_name: String,
+    pub partition_name: String,
+    pub job_info: String,
+    pub processed_rows: i64,
+    pub start_time_utc: Option<tidb_base::gostd::time::Time>,
+    pub end_time_utc: Option<tidb_base::gostd::time::Time>,
+    pub state: String,
+    pub fail_reason: Option<String>,
+    pub instance: String,
+    pub process_id: Option<u64>,
 }
 
 /// One TiDB server info row from `infosync.GetAllServerInfo` for
