@@ -246,6 +246,7 @@ async fn drain_topn(
 /// Tests Stage 1 (`loadChunksUntilTotalLimit`) spill + multi-way merge + `Offset`/`Count` parity.
 #[test]
 fn topn_stage1_spill_and_offset_count_parity() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -287,6 +288,7 @@ fn topn_stage1_spill_and_offset_count_parity() {
 /// (`in_memory_then_spill_flag = false`, retaining offset-skip logic).
 #[test]
 fn topn_stage2_spill_preserves_offset_and_results() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -348,6 +350,7 @@ fn topn_stage2_spill_preserves_offset_and_results() {
 /// WITHOUT re-skipping `offset` or losing/duplicating equal keys across the boundary.
 #[test]
 fn topn_mid_output_spill_sets_in_memory_then_spill_flag_and_preserves_equal_keys() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -498,6 +501,7 @@ fn topn_generate_results_when_spill_only_once_offset_boundaries() {
 /// reference row-for-row, and trackers zero cleanly after `close()`.
 #[test]
 fn topn_spill_peak_memory_backpressure_steal_and_no_steal() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let (fts, schema) = two_col_schema();
     // 120 chunks * 32 rows = 3,840 rows (~850 KB total); quota = 48 KB -> many spill rounds.
     let (chunks, expected_all) = gen_chunks_and_expected(&fts, 120, 32, 180);
@@ -567,6 +571,7 @@ fn topn_spill_peak_memory_backpressure_steal_and_no_steal() {
 /// aborts with `ErrQueryInterrupted` (`1317`).
 #[test]
 fn topn_kill_signal_during_spill_heap_returns_1317() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -596,6 +601,7 @@ fn topn_kill_signal_during_spill_heap_returns_1317() {
 /// Tests `< 10%` threshold fallback to `8175` AND `tidb_enable_tmp_storage_on_oom = OFF -> 8175`.
 #[test]
 fn topn_below_10pct_and_oom_off_return_8175() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -661,6 +667,7 @@ fn topn_below_10pct_and_oom_off_return_8175() {
 /// dropping a `next()` future mid-execution (subsequent `next()` errors rather than replaying).
 #[test]
 fn topn_drop_without_close_and_dropped_next_future_guard() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -739,6 +746,7 @@ fn topn_drop_without_close_and_dropped_next_future_guard() {
 /// Stage 1 so only 1 disk file exists and `fill_from_spill_only_once` must skip `offset` rows).
 #[test]
 fn topn_spill_only_once_via_next_with_offset() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -778,6 +786,7 @@ fn topn_spill_only_once_via_next_with_offset() {
 /// spill, and huge `Offset = u64::MAX - 5` (no `u64`/`isize` overflow panic or wrap).
 #[test]
 fn topn_spill_true_tied_keys_primary_desc_nulls_and_offset_past_end() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -916,6 +925,7 @@ fn topn_spill_true_tied_keys_primary_desc_nulls_and_offset_past_end() {
 /// unbinding, tracker zeroing, and identical results across runs.
 #[test]
 fn topn_apply_reopen_and_reopen_without_close_under_spill() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -963,6 +973,7 @@ fn topn_apply_reopen_and_reopen_without_close_under_spill() {
 /// silently suppressed.
 #[test]
 fn topn_retired_action_does_not_suppress_parent_8175_and_count_zero() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     let rt = Runtime::new(RuntimeConfig {
         topology: Topology::Steal,
         worker_threads: 2,
@@ -1031,6 +1042,7 @@ fn topn_retired_action_does_not_suppress_parent_8175_and_count_zero() {
 /// the 10% spill threshold).
 #[test]
 fn topn_disk_quota_exceeded_and_oom_log_action_8001() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     struct QuotaErrAction {
         base: BaseOOMAction,
     }
@@ -1140,6 +1152,7 @@ fn topn_disk_quota_exceeded_and_oom_log_action_8001() {
 ///    `wait_for_in_spilling_finish()` before detaching trackers.
 #[test]
 fn topn_stage2_worker_error_kill_and_concurrent_close_while_spilling() {
+    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.blocking_read();
     struct HookedChunkSource {
         base: BaseExecutorV2,
         chunks: Vec<Chunk>,
