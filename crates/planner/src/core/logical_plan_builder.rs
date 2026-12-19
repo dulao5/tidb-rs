@@ -9656,7 +9656,7 @@ impl<'ast> PlanBuilder<'ast> {
         let handle_cols = ds.handle_cols.clone();
         let ds_id = ctx.arena.alloc(Box::new(ds));
         if table_info.temp_table_type == TempTableLocal {
-            return Err(blocked("D06.4", "UnionScan for local temporary table"));
+            return Err(blocked("X", "UnionScan for local temporary table"));
         }
         if dirty || table_info.table_cache_status_type == TableCacheStatusEnable {
             let mut us = crate::logicalop::LogicalUnionScan::init(

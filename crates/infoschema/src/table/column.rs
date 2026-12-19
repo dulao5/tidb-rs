@@ -33,6 +33,12 @@ use tidb_parser::types::FieldType;
 use tidb_sessionctx::errctx::{self, ErrGroupDupKey};
 use tidb_sessionctx::exprctx::BuildContext;
 use tidb_sessionctx::stmtctx::StatementContext;
+
+// go-exception: X FindOnUpdateCols (write path only, D06.4 spec §1.2)
+// go-exception: X CheckOnce (write path only, D06.4 spec §1.2)
+// go-exception: X Column.CheckNotNull (write path only, D06.4 spec §1.2)
+// go-exception: X Column.HandleBadNull (write path only, D06.4 spec §1.2)
+// go-exception: X CheckNoDefaultValueForInsert (write path only, D06.4 spec §1.2)
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_types::context::Context as TypeContext;
 use tidb_types::datum::{

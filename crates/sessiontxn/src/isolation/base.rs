@@ -343,11 +343,11 @@ impl BaseTxnContextProvider {
 
     /// OnLocalTemporaryTableCreated is the hook that should be called when a local
     /// temporary table created.
-    // glue: stub of baseTxnContextProvider.OnLocalTemporaryTableCreated, blocked-by:D06.4 (part 2: temptable.AttachLocalTemporaryTableInfoSchema)
+    // glue: stub of baseTxnContextProvider.OnLocalTemporaryTableCreated, blocked-by:X (CREATE TEMPORARY TABLE DDL only, Go executor/ddl.go:302)
     pub fn on_local_temporary_table_created_base(&mut self) -> Result<(), Error> {
         Err(tidb_base::blocked::blocked(
-            "D06.4",
-            "local temporary tables",
+            "X",
+            "local temporary tables (CREATE TEMPORARY TABLE DDL, out of read-only scope)",
         ))
     }
 

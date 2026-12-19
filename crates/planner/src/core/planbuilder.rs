@@ -3434,7 +3434,7 @@ fn set_extra_phys_tbl_id_cols_on_data_source(
     }
 }
 
-// glue: stub of tryGetCommonHandleCols, blocked-by:D06.4 (tables.TryGetCommonPkColumns; only ADMIN CHECK and the DML statements read it)
+// glue: stub of tryGetCommonHandleCols, blocked-by:X (D12.14 ADMIN CHECK only: planbuilder.go:1763 -> 1963/1972 -> 2016/2018)
 // glue: stub of PlanBuilder.addColumnsWithVirtualExprs, blocked-by:D09.17 (ANALYZE: the virtual columns of the analyzed indexes)
 // glue: stub of checkIsAllSpecialGlobalIndex, blocked-by:D09.17 (ANALYZE of global indexes)
 /// The planbuilder helpers of ADMIN, ANALYZE, the DML statements and partitioned tables

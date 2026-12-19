@@ -2639,9 +2639,9 @@ impl SessionCore {
     }
 
     /// `GetTableCtx()`.
-    // glue: stub of session.GetTableCtx, blocked-by:D06.4 (tblctx: the table context of writes)
+    // glue: stub of session.GetTableCtx, blocked-by:X (tblctx.MutateContext: write-path table context; read-path Table::allocators needs no AllocatorContext)
     pub fn get_table_ctx(&self) -> Result<(), Error> {
-        Err(blocked("D06.4", "the session's table context"))
+        Err(blocked("X", "the session's write-path table context"))
     }
 
     /// `GetDomain()`.
