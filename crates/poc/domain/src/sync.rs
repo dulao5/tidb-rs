@@ -2470,16 +2470,19 @@ async fn timeout<T>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
 
-    /// Serializes tests that assert on process-global `tidb_domain_load_schema_total` counters.
-    static METRIC_TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// Serializes tests that assert on process-global `tidb_domain_load_schema_total` counters
+    /// (exclusive write guard) against tests that start a `ported_domain` / `use_domain_sync_loop`
+    /// `SchemaSync` whose `tidb_domain::Domain` reloads drive `SchemaValidator::{reset,stop,restart}`
+    /// (shared read guard via [`test_support::TestSchemaSync`]).
+    ///
+    /// Lock order: `TEST_ENABLE_MDL_LOCK` / `UPGRADE_METRIC_TEST_LOCK` -> `LOAD_SCHEMA_METRIC_LOCK`.
+    static LOAD_SCHEMA_METRIC_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
     #[test]
     fn ported_validator_lifecycle_matches_go_stop_and_restart_rules() {
-        let _guard = METRIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = LOAD_SCHEMA_METRIC_LOCK.blocking_write();
         let v = tidb_domain::new_schema_validator(Duration::from_secs(45), Some(Arc::new(|| 12)));
         let ts = 1_000u64 << 18;
         v.update(ts, 0, 12, None);
@@ -2539,7 +2542,7 @@ mod tests {
 
     #[test]
     fn poc_registry_validator_never_emits_prometheus_metrics() {
-        let _guard = METRIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = LOAD_SCHEMA_METRIC_LOCK.blocking_write();
         let t0 = Instant::now();
         let r = Registry::new(Limits::default());
         let reset_before = tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESET);
@@ -3567,6 +3570,63 @@ mod tests {
             );
             Arc::new(MemSnap(pairs))
         }
+
+        /// Test wrapper around [`super::SchemaSync`] that automatically acquires a shared read guard on
+        /// [`super::LOAD_SCHEMA_METRIC_LOCK`] whenever `should_build_ported_domain(&cfg)` is true,
+        /// and holds it until [`TestSchemaSync::shutdown`] has awaited all background tasks.
+        pub(super) struct TestSchemaSync {
+            sync: super::SchemaSync,
+            load_schema_metric_guard:
+                parking_lot::Mutex<Option<tokio::sync::RwLockReadGuard<'static, ()>>>,
+        }
+
+        impl std::ops::Deref for TestSchemaSync {
+            type Target = super::SchemaSync;
+            fn deref(&self) -> &super::SchemaSync {
+                &self.sync
+            }
+        }
+
+        impl TestSchemaSync {
+            #[allow(clippy::too_many_arguments)]
+            pub(super) async fn start(
+                kv: Arc<dyn SyncKvBackend>,
+                storage: Arc<dyn tidb_kv::kv::Storage>,
+                etcd: Option<super::EtcdClient>,
+                etcd_backend: Arc<dyn tidb_domain::infosync::EtcdBackend>,
+                cfg: super::SyncConfig,
+                ctrl_handle: tokio::runtime::Handle,
+                server_id_hooks: Option<(
+                    tidb_domain::AcquireServerIdFn,
+                    tidb_domain::ReleaseServerIdFn,
+                )>,
+            ) -> Result<Self> {
+                let metric_guard = if super::should_build_ported_domain(&cfg) {
+                    Some(super::LOAD_SCHEMA_METRIC_LOCK.read().await)
+                } else {
+                    None
+                };
+                let sync = super::SchemaSync::start_with_backends_inner(
+                    kv,
+                    storage,
+                    etcd,
+                    etcd_backend,
+                    cfg,
+                    ctrl_handle,
+                    server_id_hooks,
+                )
+                .await?;
+                Ok(Self {
+                    sync,
+                    load_schema_metric_guard: parking_lot::Mutex::new(metric_guard),
+                })
+            }
+
+            pub(super) async fn shutdown(&self) {
+                self.sync.shutdown().await;
+                self.load_schema_metric_guard.lock().take();
+            }
+        }
     }
 
     /// `SyncConfig::stats_lease` (the server's `[performance] stats-lease`)
@@ -3594,7 +3654,7 @@ mod tests {
         cfg.limits.max_staleness = Duration::from_secs(15);
         cfg.stats_lease = Duration::from_millis(100);
 
-        let sync = SchemaSync::start_with_backends_inner(
+        let sync = test_support::TestSchemaSync::start(
             kv,
             storage as Arc<dyn Storage>,
             None,
@@ -3647,7 +3707,7 @@ mod tests {
         poc_cfg.limits.schema_lease = Duration::from_secs(15);
         poc_cfg.limits.max_staleness = Duration::from_secs(15);
 
-        let poc_sync = SchemaSync::start_with_backends_inner(
+        let poc_sync = test_support::TestSchemaSync::start(
             poc_kv,
             poc_storage as Arc<dyn Storage>,
             None,
@@ -3735,7 +3795,7 @@ mod tests {
             })
         });
 
-        let dom_sync = SchemaSync::start_with_backends_inner(
+        let dom_sync = test_support::TestSchemaSync::start(
             dom_kv,
             dom_storage as Arc<dyn Storage>,
             None,
@@ -4020,7 +4080,7 @@ mod tests {
         cfg.limits.max_staleness = Duration::from_secs(15);
         cfg.session_mgr = Some(Arc::clone(&sm) as Arc<dyn SessionManager>);
 
-        let sync = SchemaSync::start_with_backends_inner(
+        let sync = test_support::TestSchemaSync::start(
             kv,
             Arc::clone(&store) as Arc<dyn Storage>,
             None,
@@ -4246,7 +4306,7 @@ mod tests {
         cfg.limits.schema_lease = Duration::from_millis(80);
         cfg.limits.max_staleness = Duration::from_secs(15);
 
-        let sync = SchemaSync::start_with_backends_inner(
+        let sync = test_support::TestSchemaSync::start(
             kv,
             Arc::clone(&storage) as Arc<dyn Storage>,
             None,
@@ -4368,7 +4428,7 @@ mod tests {
         cfg.limits.schema_lease = Duration::from_secs(30);
         cfg.limits.max_staleness = Duration::from_secs(30);
 
-        let sync = SchemaSync::start_with_backends_inner(
+        let sync = test_support::TestSchemaSync::start(
             kv,
             Arc::clone(&storage) as Arc<dyn Storage>,
             None,
@@ -4461,7 +4521,7 @@ mod tests {
         cfg.limits.schema_lease = Duration::from_secs(30);
         cfg.limits.max_staleness = Duration::from_secs(30);
 
-        let sync = SchemaSync::start_with_backends_inner(
+        let sync = test_support::TestSchemaSync::start(
             kv,
             storage as Arc<dyn Storage>,
             None,
@@ -4740,7 +4800,7 @@ mod tests {
             max_retry_budget: None,
         };
 
-        let sync = SchemaSync::start_with_backends_inner(
+        let sync = test_support::TestSchemaSync::start(
             Arc::clone(&flaky) as Arc<dyn SyncKvBackend>,
             Arc::new(DummyStorage) as Arc<dyn tidb_kv::kv::Storage>,
             None,
@@ -4824,7 +4884,7 @@ mod tests {
         cfg.limits.schema_lease = Duration::from_millis(250);
         cfg.limits.max_staleness = Duration::from_millis(300);
 
-        let sync = SchemaSync::start_with_backends_inner(
+        let sync = test_support::TestSchemaSync::start(
             kv,
             Arc::clone(&storage) as Arc<dyn Storage>,
             None,
@@ -4903,5 +4963,105 @@ mod tests {
         etcd.fail_all_ops.store(false, Ordering::Release);
         sync.set_stalled(false);
         sync.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ported_sync_serializes_with_load_schema_metric_assertions() {
+        use test_support::{
+            RecordedEtcd, StorageSyncKv, SwappableStorage, TestSchemaSync, build_snap,
+        };
+        use tidb_domain::infosync::EtcdBackend;
+        use tidb_kv::kv::Storage;
+
+        let _mdl_guard = crate::TEST_ENABLE_MDL_LOCK.lock().await;
+
+        // 1. A ported_domain sync acquires a shared read guard on LOAD_SCHEMA_METRIC_LOCK,
+        //    blocking exclusive metric-assertion tests (try_write() fails) while allowing
+        //    other ported-domain tests to share the read lock concurrently.
+        let etcd = RecordedEtcd::new();
+        let storage = Arc::new(SwappableStorage::new(build_snap(1, None)));
+        let kv: Arc<dyn SyncKvBackend> = Arc::new(StorageSyncKv::new(Arc::clone(&storage)));
+        let mut cfg = SyncConfig::new(
+            vec!["127.0.0.1:2379".to_owned()],
+            ServerInfo::new("127.0.0.1".to_owned(), 4019, 10099),
+            DagContext::select_utc(),
+        );
+        cfg.ported_domain = true;
+        cfg.use_domain_sync_loop = false;
+        cfg.limits.schema_lease = Duration::from_secs(15);
+        cfg.limits.max_staleness = Duration::from_secs(15);
+
+        let sync = TestSchemaSync::start(
+            kv,
+            storage as Arc<dyn Storage>,
+            None,
+            Arc::clone(&etcd) as Arc<dyn EtcdBackend>,
+            cfg,
+            tokio::runtime::Handle::current(),
+            None,
+        )
+        .await
+        .expect("sync starts");
+        assert!(sync.wait_admissible(Duration::from_secs(5)).await);
+        assert!(
+            LOAD_SCHEMA_METRIC_LOCK.try_write().is_err(),
+            "exclusive load_schema metric assertions must be blocked while a ported_domain sync is active"
+        );
+        let concurrent_reader = LOAD_SCHEMA_METRIC_LOCK.try_read();
+        assert!(
+            concurrent_reader.is_ok(),
+            "ported_domain tests must be able to share the read guard concurrently"
+        );
+        drop(concurrent_reader);
+
+        // 2. Once shutdown completes, the read guard is released so an exclusive writer can
+        //    proceed, and no lingering background task moves `SCHEMA_VALIDATOR_RESET`.
+        sync.shutdown().await;
+        let write_guard =
+            tokio::time::timeout(Duration::from_secs(5), LOAD_SCHEMA_METRIC_LOCK.write())
+                .await
+                .expect("shutdown must release LOAD_SCHEMA_METRIC_LOCK");
+        let reset_after = tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESET);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESET),
+            reset_after
+        );
+
+        // 3. While the exclusive write guard is still held, starting a PoC-only sync
+        //    (`ported_domain = false && use_domain_sync_loop = false`) must not block on
+        //    `LOAD_SCHEMA_METRIC_LOCK` and must not move `SCHEMA_VALIDATOR_RESET`.
+        let poc_etcd = RecordedEtcd::new();
+        let poc_storage = Arc::new(SwappableStorage::new(build_snap(1, None)));
+        let poc_kv: Arc<dyn SyncKvBackend> = Arc::new(StorageSyncKv::new(Arc::clone(&poc_storage)));
+        let mut poc_cfg = SyncConfig::new(
+            vec!["127.0.0.1:2379".to_owned()],
+            ServerInfo::new("127.0.0.1".to_owned(), 4020, 10100),
+            DagContext::select_utc(),
+        );
+        poc_cfg.ported_domain = false;
+        poc_cfg.use_domain_sync_loop = false;
+        poc_cfg.skip_register_to_dashboard = true;
+        let poc_sync = tokio::time::timeout(
+            Duration::from_secs(5),
+            TestSchemaSync::start(
+                poc_kv,
+                poc_storage as Arc<dyn Storage>,
+                None,
+                Arc::clone(&poc_etcd) as Arc<dyn EtcdBackend>,
+                poc_cfg,
+                tokio::runtime::Handle::current(),
+                None,
+            ),
+        )
+        .await
+        .expect("PoC-only sync must not block on LOAD_SCHEMA_METRIC_LOCK")
+        .expect("poc sync starts");
+        poc_sync.shutdown().await;
+        assert_eq!(
+            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESET),
+            reset_after
+        );
+        drop(write_guard);
     }
 }
