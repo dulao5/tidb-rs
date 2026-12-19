@@ -16,14 +16,20 @@ use std::sync::Arc;
 
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
+use tidb_base::gostd::time::{self as gotime, Location};
+use tidb_base::mysql;
 use tidb_expr_pushdown::tipb_sig;
 use tidb_expression::ast_funcs as ast;
 use tidb_expression::{Column, Expr, ExprRef, ScalarFunction, Schema};
 use tidb_types::datum::Datum;
 use tidb_types::field_name::FieldName;
+use tidb_types::field_type::new_field_type;
 
 use crate::base::PhysicalPlan;
-use crate::core::util::{extract_string_from_string_set, extract_string_from_uint64_slice};
+use crate::core::util::{
+    extract_string_from_bool_slice, extract_string_from_string_set,
+    extract_string_from_uint64_slice,
+};
 use crate::planctx::PlanCtx;
 
 /// MemTablePredicateExtractor is used to extract some predicates from `WHERE` clause and push
@@ -613,11 +619,120 @@ impl ExtractHelper {
                 == col_name
         })
     }
+    /// `extractHelper.getTimeFunctionName` (`memtable_predicate_extractor.go:490-505`).
+    // go: extractHelper.getTimeFunctionName L1
+    pub fn get_time_function_name(&self, f: &ScalarFunction) -> String {
+        match f.function.pb_code() {
+            tipb_sig::GTTime => ast::GT.to_owned(),
+            tipb_sig::GETime => ast::GE.to_owned(),
+            tipb_sig::LTTime => ast::LT.to_owned(),
+            tipb_sig::LETime => ast::LE.to_owned(),
+            tipb_sig::EQTime => ast::EQ.to_owned(),
+            _ => f.func_name.l.clone(),
+        }
+    }
+
+    /// `extractHelper.extractTimeRange` (`memtable_predicate_extractor.go:531-618`).
+    ///
+    /// Returns `(remained, start_time_ns, end_time_ns)`.
+    // go: extractHelper.extractTimeRange L1
+    pub fn extract_time_range(
+        &self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+        extract_col_name: &str,
+        timezone: &Arc<Location>,
+    ) -> (Vec<ExprRef>, i64, i64) {
+        let mut start_time: i64 = 0;
+        let mut end_time: i64 = 0;
+        let extract_cols = self.find_column(schema, names, extract_col_name);
+        if extract_cols.is_empty() {
+            return (predicates, start_time, end_time);
+        }
+        let mut remained = Vec::with_capacity(predicates.len());
+        let type_ctx = ctx.vars.stmt_ctx().type_ctx();
+        let mut time_type = new_field_type(mysql::TypeDatetime);
+        time_type.set_decimal(6);
+
+        for expr in predicates {
+            let Some(f) = as_scalar_function(&expr) else {
+                remained.push(expr);
+                continue;
+            };
+            let fn_name = self.get_time_function_name(f);
+            let (col_name, mut datums) = match fn_name.as_str() {
+                ast::GT | ast::GE | ast::LT | ast::LE | ast::EQ => {
+                    self.extract_col_binary_op_cons_expr(ctx, &extract_cols, f)
+                }
+                _ => (String::new(), Vec::new()),
+            };
+            if col_name == extract_col_name && !datums.is_empty() {
+                let (time_datum, conv_res) = datums[0].convert_to(&type_ctx, &time_type);
+                if conv_res.is_err() || time_datum.is_null() {
+                    remained.push(expr);
+                    continue;
+                }
+                let mt = time_datum.get_mysql_time();
+                let go_t = gotime::date(
+                    mt.year() as i64,
+                    mt.month() as i64,
+                    mt.day() as i64,
+                    mt.hour() as i64,
+                    mt.minute() as i64,
+                    mt.second() as i64,
+                    (mt.microsecond() as i64) * 1000,
+                    timezone,
+                );
+                let timestamp = go_t
+                    .unix()
+                    .saturating_mul(gotime::SECOND)
+                    .saturating_add(go_t.nanosecond());
+                match fn_name.as_str() {
+                    ast::EQ => {
+                        start_time = start_time.max(timestamp);
+                        if end_time == 0 {
+                            end_time = timestamp;
+                        } else {
+                            end_time = end_time.min(timestamp);
+                        }
+                    }
+                    ast::GT => {
+                        start_time = start_time.max(timestamp.saturating_add(gotime::MILLISECOND));
+                    }
+                    ast::GE => {
+                        start_time = start_time.max(timestamp);
+                    }
+                    ast::LT => {
+                        let bound = timestamp.saturating_sub(gotime::MILLISECOND);
+                        if end_time == 0 {
+                            end_time = bound;
+                        } else {
+                            end_time = end_time.min(bound);
+                        }
+                    }
+                    ast::LE => {
+                        if end_time == 0 {
+                            end_time = timestamp;
+                        } else {
+                            end_time = end_time.min(timestamp);
+                        }
+                    }
+                    _ => remained.push(expr),
+                }
+            } else {
+                remained.push(expr);
+            }
+        }
+        (remained, start_time, end_time)
+    }
+
     /// `extractHelper.parseUint64` (`pkg/planner/core/memtable_predicate_extractor.go:634-646`).
     /// Parses base-10 unsigned 64-bit integers from `uint64_set` (matching Go `strconv.ParseUint(k, 10, 64)`),
     /// ignores unparseable entries, and returns the values sorted ascending.
     // go: extractHelper.parseUint64 L1
-    pub(crate) fn parse_uint64(&self, uint64_set: &BTreeSet<Vec<u8>>) -> Vec<u64> {
+    pub fn parse_uint64(&self, uint64_set: &BTreeSet<Vec<u8>>) -> Vec<u64> {
         let mut uint64s = Vec::with_capacity(uint64_set.len());
         for k in uint64_set {
             let Ok(s) = std::str::from_utf8(k) else {
@@ -633,6 +748,25 @@ impl ExtractHelper {
         }
         uint64s.sort_unstable();
         uint64s
+    }
+
+    /// `extractHelper.convertToBoolSlice` (`memtable_predicate_extractor.go:683-699`).
+    // go: extractHelper.convertToBoolSlice L1
+    pub fn convert_to_bool_slice(&self, uint64_slice: &[u64]) -> Vec<bool> {
+        if uint64_slice.is_empty() {
+            return vec![false, true];
+        }
+        let mut seen = [false; 2];
+        let mut res = Vec::with_capacity(2);
+        for &l in uint64_slice {
+            let b = l == 1;
+            let idx = usize::from(b);
+            if !seen[idx] {
+                seen[idx] = true;
+                res.push(b);
+            }
+        }
+        res
     }
 }
 
@@ -1175,6 +1309,188 @@ impl MemTablePredicateExtractor for TikvRegionPeersExtractor {
             ));
         }
         // remove the last ", " in the message info
+        if r.len() > 2 {
+            r.truncate(r.len() - 2);
+        }
+        r
+    }
+
+    // glue: M-IFACE
+    fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor> {
+        Box::new(self.clone())
+    }
+
+    // glue: M-IFACE
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// `HotRegionTypeRead` / `HotRegionTypeWrite` (`memtable_predicate_extractor.go:861-863`).
+pub const HOT_REGION_TYPE_READ: &str = "read";
+pub const HOT_REGION_TYPE_WRITE: &str = "write";
+
+/// `HotRegionsHistoryTableExtractor` (`memtable_predicate_extractor.go:867-1001`).
+#[derive(Clone, Debug, Default)]
+pub struct HotRegionsHistoryTableExtractor {
+    pub helper: ExtractHelper,
+    pub skip_request: bool,
+    pub start_time: i64,
+    pub end_time: i64,
+    pub region_ids: Vec<u64>,
+    pub store_ids: Vec<u64>,
+    pub peer_ids: Vec<u64>,
+    pub is_learners: Vec<bool>,
+    pub is_leaders: Vec<bool>,
+    pub hot_region_types: BTreeSet<String>,
+    explain_tz: Option<Arc<Location>>,
+}
+
+// glue: format Unix millisecond timestamp in tz using Go time.DateTime layout
+fn format_unix_milli_datetime(ms: i64, tz: &Arc<Location>) -> String {
+    let sec = ms.div_euclid(1000);
+    let nsec = ms.rem_euclid(1000) * gotime::MILLISECOND;
+    let t = gotime::unix(sec, nsec).in_loc(tz);
+    let (y, m, d) = t.date();
+    let (h, min, s) = t.clock();
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}")
+}
+
+impl MemTablePredicateExtractor for HotRegionsHistoryTableExtractor {
+    /// `HotRegionsHistoryTableExtractor.Extract` (`memtable_predicate_extractor.go:904-959`).
+    // go: HotRegionsHistoryTableExtractor.Extract L1
+    fn extract(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+    ) -> Result<Vec<ExprRef>, Error> {
+        let tz = ctx.vars.stmt_ctx().time_zone();
+        self.explain_tz = Some(Arc::clone(&tz));
+
+        let (remained, region_skip, region_ids) =
+            self.helper
+                .extract_col(ctx, schema, names, predicates, "region_id", false);
+        let (remained, store_skip, store_ids) = self
+            .helper
+            .extract_col(ctx, schema, names, remained, "store_id", false);
+        let (remained, peer_skip, peer_ids) = self
+            .helper
+            .extract_col(ctx, schema, names, remained, "peer_id", false);
+        self.region_ids = self.helper.parse_uint64(&region_ids);
+        self.store_ids = self.helper.parse_uint64(&store_ids);
+        self.peer_ids = self.helper.parse_uint64(&peer_ids);
+        self.skip_request = region_skip || store_skip || peer_skip;
+        if self.skip_request {
+            return Ok(Vec::new());
+        }
+
+        let (remained, learner_skip, is_learners) =
+            self.helper
+                .extract_col(ctx, schema, names, remained, "is_learner", false);
+        let (remained, leader_skip, is_leaders) =
+            self.helper
+                .extract_col(ctx, schema, names, remained, "is_leader", false);
+        let learners_u64 = self.helper.parse_uint64(&is_learners);
+        let leaders_u64 = self.helper.parse_uint64(&is_leaders);
+        self.skip_request = learner_skip || leader_skip;
+        if self.skip_request {
+            return Ok(Vec::new());
+        }
+        self.is_learners = self.helper.convert_to_bool_slice(&learners_u64);
+        self.is_leaders = self.helper.convert_to_bool_slice(&leaders_u64);
+
+        let (remained, type_skip, types) = self
+            .helper
+            .extract_col(ctx, schema, names, remained, "type", false);
+        self.hot_region_types = types
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        self.skip_request = type_skip;
+        if self.skip_request {
+            return Ok(Vec::new());
+        }
+        if self.hot_region_types.is_empty() {
+            self.hot_region_types
+                .insert(HOT_REGION_TYPE_READ.to_owned());
+            self.hot_region_types
+                .insert(HOT_REGION_TYPE_WRITE.to_owned());
+        }
+
+        let (remained, start_ns, end_ns) =
+            self.helper
+                .extract_time_range(ctx, schema, names, remained, "update_time", &tz);
+        let start_ms = start_ns / gotime::MILLISECOND;
+        let end_ms = end_ns / gotime::MILLISECOND;
+        self.start_time = start_ms;
+        self.end_time = end_ms;
+        if start_ms != 0 && end_ms != 0 {
+            self.skip_request = start_ms > end_ms;
+        }
+        if self.skip_request {
+            return Ok(Vec::new());
+        }
+        Ok(remained)
+    }
+
+    /// `HotRegionsHistoryTableExtractor.ExplainInfo` (`memtable_predicate_extractor.go:962-1001`).
+    // go: HotRegionsHistoryTableExtractor.ExplainInfo L2 (uses StmtCtx time zone captured during Extract, N2)
+    fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
+        if self.skip_request {
+            return "skip_request: true".to_owned();
+        }
+        let tz = self.explain_tz.clone().unwrap_or_else(gotime::local);
+        let mut r = String::new();
+        if self.start_time > 0 {
+            r.push_str(&format!(
+                "start_time:{}, ",
+                format_unix_milli_datetime(self.start_time, &tz)
+            ));
+        }
+        if self.end_time > 0 {
+            r.push_str(&format!(
+                "end_time:{}, ",
+                format_unix_milli_datetime(self.end_time, &tz)
+            ));
+        }
+        if !self.region_ids.is_empty() {
+            r.push_str(&format!(
+                "region_ids:[{}], ",
+                extract_string_from_uint64_slice(&self.region_ids)
+            ));
+        }
+        if !self.store_ids.is_empty() {
+            r.push_str(&format!(
+                "store_ids:[{}], ",
+                extract_string_from_uint64_slice(&self.store_ids)
+            ));
+        }
+        if !self.peer_ids.is_empty() {
+            r.push_str(&format!(
+                "peer_ids:[{}], ",
+                extract_string_from_uint64_slice(&self.peer_ids)
+            ));
+        }
+        if !self.is_learners.is_empty() {
+            r.push_str(&format!(
+                "learner_roles:[{}], ",
+                extract_string_from_bool_slice(&self.is_learners)
+            ));
+        }
+        if !self.is_leaders.is_empty() {
+            r.push_str(&format!(
+                "leader_roles:[{}], ",
+                extract_string_from_bool_slice(&self.is_leaders)
+            ));
+        }
+        if !self.hot_region_types.is_empty() {
+            r.push_str(&format!(
+                "hot_region_types:[{}], ",
+                extract_string_from_string_set(&self.hot_region_types)
+            ));
+        }
         if r.len() > 2 {
             r.truncate(r.len() - 2);
         }

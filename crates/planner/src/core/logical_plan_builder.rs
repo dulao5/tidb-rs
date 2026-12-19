@@ -8977,9 +8977,9 @@ impl<'ast> PlanBuilder<'ast> {
             InfoSchemaViewsExtractor,
         };
         use crate::core::memtable_predicate_extractor::{
-            ClusterTableExtractor, MemTablePredicateExtractor, StatementsSummaryExtractor,
-            TableStorageStatsExtractor, TiFlashSystemTableExtractor, TiKVRegionStatusExtractor,
-            TikvRegionPeersExtractor,
+            ClusterTableExtractor, HotRegionsHistoryTableExtractor, MemTablePredicateExtractor,
+            StatementsSummaryExtractor, TableStorageStatsExtractor, TiFlashSystemTableExtractor,
+            TiKVRegionStatusExtractor, TikvRegionPeersExtractor,
         };
         use tidb_infoschema::memtables::{
             TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
@@ -8992,10 +8992,11 @@ impl<'ast> PlanBuilder<'ast> {
             TableRunawayWatches, TableSchemaPrivileges, TableSchemata, TableSequences,
             TableStatementsSummary, TableStatementsSummaryEvicted, TableStatementsSummaryHistory,
             TableStatistics, TableStorageStats, TableTablePrivileges, TableTables,
-            TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
-            TableTiFlashIndexes, TableTiFlashSegments, TableTiFlashTables, TableTiKVRegionPeers,
-            TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes,
-            TableUserPrivileges, TableVariablesInfo, TableViews,
+            TableTiDBCheckConstraints, TableTiDBHotRegions, TableTiDBHotRegionsHistory,
+            TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx, TableTiFlashIndexes,
+            TableTiFlashSegments, TableTiFlashTables, TableTiKVRegionPeers, TableTiKVRegionStatus,
+            TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
+            TableVariablesInfo, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -9038,6 +9039,10 @@ impl<'ast> PlanBuilder<'ast> {
                     TableTiKVRegionStatus => {
                         (true, Some(Box::new(TiKVRegionStatusExtractor::default())))
                     }
+                    TableTiDBHotRegionsHistory => (
+                        true,
+                        Some(Box::new(HotRegionsHistoryTableExtractor::default())),
+                    ),
                     TableTiKVRegionPeers => {
                         (true, Some(Box::new(TikvRegionPeersExtractor::default())))
                     }
@@ -9074,6 +9079,7 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableMetricTables
                     | TableTiDBServersInfo
                     | TableTiKVStoreStatus
+                    | TableTiDBHotRegions
                     | TableClusterInfo => (true, None),
                     _ => (false, None),
                 }
