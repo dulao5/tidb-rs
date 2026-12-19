@@ -384,8 +384,6 @@ mod tests {
         );
     }
 
-    static TEST_GLOBAL_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
     fn make_table_info(name: &str, col_names: &[&str]) -> Arc<TableInfo> {
         let cols: Vec<Arc<ColumnInfo>> = col_names
             .iter()
@@ -477,7 +475,7 @@ mod tests {
 
     #[test]
     fn evicted_retriever_privilege_projection_and_lifecycle() {
-        let _guard = TEST_GLOBAL_LOCK.lock();
+        let summary_guard = crate::testutil::StmtSummaryMapGuard::acquire_blocking();
         let table = make_table_info(
             TableStatementsSummaryEvicted,
             &["BEGIN_TIME", "END_TIME", "EVICTED_COUNT"],
@@ -505,8 +503,7 @@ mod tests {
         );
 
         // Trigger an eviction in the global StmtSummaryByDigestMap and verify projection.
-        StmtSummaryByDigestMap.clear();
-        let _ = StmtSummaryByDigestMap.set_max_stmt_count(1);
+        let _ = summary_guard.set_max_stmt_count(1);
         let sc = tidb_sessionctx::stmtctx::new_stmt_ctx();
         let lazy1 = TestLazyInfo("select 1");
         let lazy2 = TestLazyInfo("select 2");
@@ -541,28 +538,11 @@ mod tests {
         // Second read exhausts the batch; close clears state cleanly.
         assert!(r_priv.retrieve().unwrap().is_empty());
         assert!(r_priv.close().is_ok());
-
-        // Restore default capacity & clear.
-        let _ = StmtSummaryByDigestMap.set_max_stmt_count(3000);
-        StmtSummaryByDigestMap.clear();
     }
 
     #[test]
     fn persistent_v2_guard_covers_all_three_tables_and_respects_skip_request() {
-        let _guard = TEST_GLOBAL_LOCK.lock();
-        struct RestorePersistent(bool);
-        impl Drop for RestorePersistent {
-            fn drop(&mut self) {
-                tidb_base::config::update_global(|c| {
-                    c.instance.stmt_summary_enable_persistent = self.0;
-                });
-            }
-        }
-        let prev = tidb_base::config::get_global_config()
-            .instance
-            .stmt_summary_enable_persistent;
-        let _restore = RestorePersistent(prev);
-        tidb_base::config::update_global(|c| {
+        let _cfg_guard = crate::testutil::GlobalConfigGuard::update_blocking(|c| {
             c.instance.stmt_summary_enable_persistent = true;
         });
 

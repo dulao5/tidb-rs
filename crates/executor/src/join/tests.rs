@@ -598,6 +598,7 @@ struct Built {
     e: HashJoinV1Exec,
     left: Flags,
     right: Flags,
+    _spill: Option<crate::testutil::SpillGlobalsFixture>,
 }
 
 fn source(
@@ -622,22 +623,47 @@ fn source(
     }
 }
 
-fn build_exec(
+async fn build_exec(
     sctx: &MockSession,
     case: Case,
     left_err: Option<usize>,
     right_err: Option<usize>,
 ) -> Built {
-    build_exec_gated(sctx, case, left_err, right_err, None)
+    build_exec_gated(sctx, case, left_err, right_err, None).await
 }
 
-/// [`build_exec`] with a gate at the `n`-th `Next` (counted from 1) of child `idx`.
-fn build_exec_gated(
+/// Variant of [`build_exec`] for tests that already hold a [`crate::testutil::SpillGlobalsAccess`]
+/// guard (such as [`crate::testutil::TmpStorageOomOffGuard`]).
+fn build_exec_with_access(
+    _access: &impl crate::testutil::SpillGlobalsAccess,
+    sctx: &MockSession,
+    case: Case,
+    left_err: Option<usize>,
+    right_err: Option<usize>,
+) -> Built {
+    build_exec_gated_inner(sctx, case, left_err, right_err, None, None)
+}
+
+/// [`build_exec`] with a gate at the `n`-th `Next` (counted from 1) of child `idx`, holding a
+/// shared [`crate::testutil::SpillGlobalsFixture`] read guard for the lifetime of [`Built`].
+async fn build_exec_gated(
     sctx: &MockSession,
     case: Case,
     left_err: Option<usize>,
     right_err: Option<usize>,
     gate: Option<(usize, usize, Arc<Gate>)>,
+) -> Built {
+    let spill = crate::testutil::SpillGlobalsFixture::acquire().await;
+    build_exec_gated_inner(sctx, case, left_err, right_err, gate, Some(spill))
+}
+
+fn build_exec_gated_inner(
+    sctx: &MockSession,
+    case: Case,
+    left_err: Option<usize>,
+    right_err: Option<usize>,
+    gate: Option<(usize, usize, Arc<Gate>)>,
+    spill: Option<crate::testutil::SpillGlobalsFixture>,
 ) -> Built {
     let mut l = source(sctx, case.left.clone(), left_err, 1);
     let mut r = source(sctx, case.right.clone(), right_err, 2);
@@ -670,6 +696,7 @@ fn build_exec_gated(
         e,
         left: lf,
         right: rf,
+        _spill: spill,
     }
 }
 
@@ -711,7 +738,7 @@ async fn shell_several_probe_workers_give_the_core_result() {
         JoinType::AntiSemiJoin,
     ] {
         let expected = sorted(core_join(&sctx, &big_case(jt, 1), 1024));
-        let mut b = build_exec(&sctx, big_case(jt, 5), None, None);
+        let mut b = build_exec(&sctx, big_case(jt, 5), None, None).await;
         b.e.open(&ctx).await.unwrap();
         let (rows, err) = run(&ctx, &mut b.e).await;
         assert!(err.is_none(), "{jt:?}: {err:?}");
@@ -734,7 +761,7 @@ async fn shell_use_outer_to_build_with_several_workers() {
     case.use_outer_to_build = true;
     let expected = sorted(core_join(&sctx, &case, 1024));
     case.concurrency = 3;
-    let mut b = build_exec(&sctx, case, None, None);
+    let mut b = build_exec(&sctx, case, None, None).await;
     b.e.open(&ctx).await.unwrap();
     let (rows, err) = run(&ctx, &mut b.e).await;
     assert!(err.is_none(), "{err:?}");
@@ -766,7 +793,7 @@ async fn shell_use_outer_to_build_unmatched_rows_with_several_workers() {
     for concurrency in [3, 5] {
         let mut case = mk();
         case.concurrency = concurrency;
-        let mut b = build_exec(&sctx, case, None, None);
+        let mut b = build_exec(&sctx, case, None, None).await;
         b.e.open(&ctx).await.unwrap();
         let (rows, err) = run(&ctx, &mut b.e).await;
         assert!(err.is_none(), "{concurrency}: {err:?}");
@@ -800,7 +827,7 @@ async fn shell_small_cases_match_the_core() {
     for (case, again) in cases().into_iter().zip(cases()) {
         let jt = case.join_type;
         let expected = core_join(&sctx, &case, 1024);
-        let mut b = build_exec(&sctx, again, None, None);
+        let mut b = build_exec(&sctx, again, None, None).await;
         b.e.open(&ctx).await.unwrap();
         let (rows, err) = run(&ctx, &mut b.e).await;
         assert!(err.is_none(), "{jt:?}: {err:?}");
@@ -813,7 +840,7 @@ async fn shell_small_cases_match_the_core() {
 async fn shell_build_side_error_then_close() {
     let sctx = session();
     let ctx = exec_ctx(&sctx);
-    let mut b = build_exec(&sctx, big_case(JoinType::InnerJoin, 2), None, Some(3));
+    let mut b = build_exec(&sctx, big_case(JoinType::InnerJoin, 2), None, Some(3)).await;
     b.e.open(&ctx).await.unwrap();
     let (_, err) = run(&ctx, &mut b.e).await;
     assert_eq!(
@@ -830,7 +857,7 @@ async fn shell_build_side_error_then_close() {
 async fn shell_probe_side_error_then_close() {
     let sctx = session();
     let ctx = exec_ctx(&sctx);
-    let mut b = build_exec(&sctx, big_case(JoinType::LeftOuterJoin, 3), Some(5), None);
+    let mut b = build_exec(&sctx, big_case(JoinType::LeftOuterJoin, 3), Some(5), None).await;
     b.e.open(&ctx).await.unwrap();
     let (_, err) = run(&ctx, &mut b.e).await;
     assert_eq!(
@@ -847,7 +874,7 @@ async fn shell_probe_side_error_then_close() {
 async fn shell_close_before_next() {
     let sctx = session();
     let ctx = exec_ctx(&sctx);
-    let mut b = build_exec(&sctx, Case::new(JoinType::InnerJoin, 1), None, None);
+    let mut b = build_exec(&sctx, Case::new(JoinType::InnerJoin, 1), None, None).await;
     b.e.open(&ctx).await.unwrap();
     assert!(b.left.opened.load(Ordering::SeqCst));
     b.e.close().await.unwrap();
@@ -860,7 +887,7 @@ async fn shell_close_in_the_middle_then_reopen() {
     let sctx = session();
     let ctx = exec_ctx(&sctx);
     let expected = sorted(core_join(&sctx, &big_case(JoinType::InnerJoin, 1), 1024));
-    let mut b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), None, None);
+    let mut b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), None, None).await;
     b.e.open(&ctx).await.unwrap();
     let mut chk = exec::new_first_chunk(&b.e);
     b.e.next(&ctx, &mut chk).await.unwrap();
@@ -885,7 +912,7 @@ async fn shell_close_in_the_middle_then_reopen() {
 async fn shell_drop_without_close_aborts_the_tasks() {
     let sctx = session();
     let ctx = exec_ctx(&sctx);
-    let mut b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), None, None);
+    let mut b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), None, None).await;
     b.e.open(&ctx).await.unwrap();
     let mut chk = exec::new_first_chunk(&b.e);
     b.e.next(&ctx, &mut chk).await.unwrap();
@@ -985,7 +1012,7 @@ async fn shell_drop_at_every_await_zeroes_memory_and_preserves_killer() {
         let sctx = session_with_disk_tracker();
         let ctx = exec_ctx(&sctx);
         let killer = sctx.sql_killer();
-        let b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), None, None);
+        let b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), None, None).await;
         let (left, right) = (b.left.clone(), b.right.clone());
         let mut e = b.e;
         let gone = e.last_owner_gone();
@@ -1067,7 +1094,8 @@ async fn shell_dropped_while_a_task_is_inside_a_poll_detaches_after_it() {
         None,
         None,
         Some((build_child, 1, Arc::clone(&gate))),
-    );
+    )
+    .await;
     let (left, right) = (b.left.clone(), b.right.clone());
     let build_flags = if build_child == 0 {
         left.clone()
@@ -1130,7 +1158,7 @@ async fn shell_dropped_while_a_task_is_inside_a_poll_detaches_after_it() {
 async fn shell_dropped_before_its_tasks_start_detaches_after_its_fields() {
     let sctx = session_with_disk_tracker();
     let ctx = exec_ctx(&sctx);
-    let b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), None, None);
+    let b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), None, None).await;
     let left = b.left.clone();
     let mut e = b.e;
     let gone = e.last_owner_gone();
@@ -1159,7 +1187,7 @@ async fn shell_dropped_on_an_error_or_early_return_detaches_after_its_last_task(
     for (left_err, right_err) in [(None, Some(3)), (Some(3), None), (None, None)] {
         let sctx = session_with_disk_tracker();
         let ctx = exec_ctx(&sctx);
-        let b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), left_err, right_err);
+        let b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), left_err, right_err).await;
         let (left, right) = (b.left.clone(), b.right.clone());
         let mut e = b.e;
         let gone = e.last_owner_gone();
@@ -1195,7 +1223,7 @@ async fn shell_close_then_drop_runs_the_final_detach() {
     for right_err in [None, Some(3)] {
         let sctx = session_with_disk_tracker();
         let ctx = exec_ctx(&sctx);
-        let mut b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), None, right_err);
+        let mut b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), None, right_err).await;
         let gone = b.e.last_owner_gone();
         b.e.open(&ctx).await.unwrap();
         let (mem, disk) = join_trackers(&b.e);
@@ -1366,7 +1394,8 @@ async fn shell_every_task_holds_a_share_of_the_final_detach() {
         None,
         None,
         Some((build_child, 1, Arc::clone(&gate))),
-    );
+    )
+    .await;
     let mut e = b.e;
     let gone = e.last_owner_gone();
     e.open(&ctx).await.unwrap();
@@ -1409,7 +1438,7 @@ async fn shell_every_unmatched_rows_scan_holds_a_share_of_the_final_detach() {
     case.right = Vec::new();
     case.use_outer_to_build = true;
     case.concurrency = WORKERS;
-    let b = build_exec(&sctx, case, None, None);
+    let b = build_exec(&sctx, case, None, None).await;
     let mut e = b.e;
     let gone = e.last_owner_gone();
     e.open(&ctx).await.unwrap();
@@ -1443,7 +1472,7 @@ async fn shell_every_unmatched_rows_scan_holds_a_share_of_the_final_detach() {
 /// the build fails with the quota action's error (8175).
 #[tokio::test]
 async fn shell_memory_quota_exceeded_without_spill() {
-    let _off = crate::testutil::TmpStorageOomOffGuard::acquire().await;
+    let off = crate::testutil::TmpStorageOomOffGuard::acquire().await;
     let mut sctx = session();
     let sess_tracker = new_tracker(tidb_memory::tracker::LabelForSession, 32 << 10);
     sess_tracker.set_action_on_exceed(Some(PanicOnExceed::new(Some(sctx.sql_killer()), 0)));
@@ -1454,7 +1483,7 @@ async fn shell_memory_quota_exceeded_without_spill() {
     let mut case = Case::new(JoinType::InnerJoin, 1);
     let build: Vec<(Option<i64>, i64)> = (0..20_000).map(|i| (Some(i), i)).collect();
     case.right = build.chunks(1000).flat_map(|c| chunks(&[c])).collect();
-    let mut b = build_exec(&sctx, case, None, None);
+    let mut b = build_exec_with_access(&off, &sctx, case, None, None);
     b.e.open(&ctx).await.unwrap();
     let (_, err) = run(&ctx, &mut b.e).await;
     let err = err.expect("the quota action's error");
@@ -1966,7 +1995,7 @@ async fn optimized_hash_join_version_runs_go_v1_joins_on_v1() {
 async fn d0110_sp8_hash_join_v1_write_phase_spill_all_join_types() {
     use tidb_base::mysql::TypeVarchar;
 
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+    let _spill = crate::testutil::SpillGlobalsFixture::acquire().await;
 
     // Use a 3-column `(k BIGINT, v BIGINT, pad VARCHAR(256))` schema so the build RowContainer
     // (~350 KiB for 1500 rows with 200-byte payload) dominates the non-spillable hash table
@@ -2273,7 +2302,7 @@ fn d0110_sp8_hash_join_v1_readonly_background_spill_steal_and_nosteal() {
         let pool = rt.pool().clone();
 
         rt.block_on(async move {
-            let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+            let spill = crate::testutil::SpillGlobalsFixture::acquire().await;
             let build_rows: Vec<(Option<i64>, i64)> =
                 (0..3000).map(|i| (Some((i % 500) * 2), -i)).collect();
             let probe_rows: Vec<(Option<i64>, i64)> =
@@ -2303,7 +2332,7 @@ fn d0110_sp8_hash_join_v1_readonly_background_spill_steal_and_nosteal() {
             let mut ctx = exec_ctx(&sctx);
             ctx.pool = Some(pool);
 
-            let mut b = build_exec(&sctx, mk_case(2), None, None);
+            let mut b = build_exec_with_access(&spill, &sctx, mk_case(2), None, None);
             b.e.open(&ctx).await.unwrap();
 
             let types: Vec<FieldType> =
@@ -2374,7 +2403,7 @@ fn d0110_sp8_hash_join_v1_readonly_background_spill_steal_and_nosteal() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d0110_sp8_hash_join_v1_mid_probe_forced_spill_all_joiners_parity() {
     use tidb_base::mysql::TypeVarchar;
-    let _oom_on = crate::testutil::TMP_STORAGE_OOM_LOCK.read().await;
+    let _spill = crate::testutil::SpillGlobalsFixture::acquire().await;
     let side_tp = vec![
         new_field_type(TypeLonglong),
         new_field_type(TypeLonglong),
