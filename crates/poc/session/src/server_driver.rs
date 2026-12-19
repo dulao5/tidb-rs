@@ -1869,7 +1869,7 @@ impl QueryCtx for PocSessionCtx {
         up.get_user_resources(auth_user, auth_host)
     }
 
-    fn auth(
+    async fn auth(
         &mut self,
         user: &UserIdentity,
         auth_data: &[u8],
@@ -1937,16 +1937,18 @@ impl QueryCtx for PocSessionCtx {
                 )),
             );
         };
-        let info = up.connection_verification(
-            user,
-            &auth_user,
-            &auth_host,
-            auth_data,
-            salt,
-            self.tls_state.as_deref(),
-            is_unix_socket,
-            None,
-        )?;
+        let info = up
+            .connection_verification_async(
+                user,
+                &auth_user,
+                &auth_host,
+                auth_data,
+                salt,
+                self.tls_state.as_deref(),
+                is_unix_socket,
+                None,
+            )
+            .await?;
         up.auth_success(&auth_user, &auth_host);
         let default_roles = handle.get().get_default_roles(&auth_user, &auth_host);
         let pm: tidb_privilege::PrivilegeManagerRef = Arc::new(up);
@@ -3123,7 +3125,7 @@ mod tests {
         fn auth_plugin_for_user(&self, _u: &str, _h: &str) -> Result<String, Error> {
             Ok(mysql::AuthNativePassword.to_owned())
         }
-        fn auth(
+        async fn auth(
             &mut self,
             _user: &UserIdentity,
             _auth_data: &[u8],
@@ -5158,14 +5160,14 @@ mod tests {
             fn auth_plugin_for_user(&self, u: &str, h: &str) -> Result<String, Error> {
                 self.0.auth_plugin_for_user(u, h)
             }
-            fn auth(
+            async fn auth(
                 &mut self,
                 u: &tidb_parser::auth::UserIdentity,
                 d: &[u8],
                 s: &[u8],
                 sock: bool,
             ) -> Result<(), Error> {
-                self.0.auth(u, d, s, sock)
+                self.0.auth(u, d, s, sock).await
             }
             fn set_port(&mut self, p: &str) {
                 self.0.set_port(p)
@@ -5965,7 +5967,13 @@ mod tests {
         fn auth_plugin_for_user(&self, _: &str, _: &str) -> Result<String, Error> {
             Ok(mysql::AuthNativePassword.to_owned())
         }
-        fn auth(&mut self, _: &UserIdentity, _: &[u8], _: &[u8], _: bool) -> Result<(), Error> {
+        async fn auth(
+            &mut self,
+            _: &UserIdentity,
+            _: &[u8],
+            _: &[u8],
+            _: bool,
+        ) -> Result<(), Error> {
             Ok(())
         }
         fn set_port(&mut self, _: &str) {}

@@ -624,6 +624,21 @@ pub fn check_hashing_password(pwhash: &[u8], password: &str, plugin: &str) -> Re
     Ok(bool::from(pwhash.ct_eq(&computed)))
 }
 
+/// Async wrapper around [`check_hashing_password`] that runs the CPU-intensive
+/// `password_len × rounds` hashing loop on Tokio's blocking thread pool (`spawn_blocking`)
+/// so full authentication never pins an async worker thread (especially under
+/// `--runtime-topology no-steal`, `#1293`).
+// glue: spawn_blocking wrapper around check_hashing_password (#1293)
+pub async fn check_hashing_password_async(
+    pwhash: Vec<u8>,
+    password: String,
+    plugin: String,
+) -> Result<bool, Error> {
+    tokio::task::spawn_blocking(move || check_hashing_password(&pwhash, &password, &plugin))
+        .await
+        .map_err(|err| errors::new(format!("password verification task failed: {err}")))?
+}
+
 /// Generates a new `$A$005$...` password hash for `caching_sha2_password` or `tidb_sm3_password`.
 // glue: test helper
 #[cfg(test)]
@@ -901,5 +916,45 @@ mod tests {
         let auth = scramble_native_password(&salt, "secret");
         assert!(check_scrambled_password(&salt, &hpwd, &auth));
         assert!(!check_scrambled_password(&salt, &hpwd, &[0u8; 20]));
+    }
+
+    #[test]
+    fn check_hashing_password_async_matches_sync_on_current_thread_runtime() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for plugin in [mysql::AuthCachingSha2Password, mysql::AuthTiDBSM3Password] {
+                let digest = new_hash_password("async_secret", plugin);
+                assert!(
+                    check_hashing_password_async(
+                        digest.as_bytes().to_vec(),
+                        "async_secret".to_owned(),
+                        plugin.to_owned(),
+                    )
+                    .await
+                    .unwrap()
+                );
+                assert!(
+                    !check_hashing_password_async(
+                        digest.as_bytes().to_vec(),
+                        "wrong_secret".to_owned(),
+                        plugin.to_owned(),
+                    )
+                    .await
+                    .unwrap()
+                );
+                assert!(
+                    check_hashing_password_async(
+                        b"malformed".to_vec(),
+                        "x".to_owned(),
+                        plugin.to_owned(),
+                    )
+                    .await
+                    .is_err()
+                );
+            }
+        });
     }
 }

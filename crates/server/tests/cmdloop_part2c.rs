@@ -534,7 +534,7 @@ impl QueryCtx for CmdTestCtx {
         let up = UserPrivileges::new("", "", Arc::clone(&self.driver.priv_handle));
         up.get_auth_plugin_for_connection(auth_user, auth_host)
     }
-    fn auth(
+    async fn auth(
         &mut self,
         user: &UserIdentity,
         auth_data: &[u8],
@@ -549,16 +549,18 @@ impl QueryCtx for CmdTestCtx {
                 if auth_data.is_empty() { "NO" } else { "YES" }
             )));
         };
-        let info = up.connection_verification(
-            user,
-            &au,
-            &ah,
-            auth_data,
-            salt,
-            None,
-            is_unix_socket,
-            None,
-        )?;
+        let info = up
+            .connection_verification_async(
+                user,
+                &au,
+                &ah,
+                auth_data,
+                salt,
+                None,
+                is_unix_socket,
+                None,
+            )
+            .await?;
         up.auth_success(&au, &ah);
         self.pm = Some(Arc::new(up));
         self.user = Some(UserIdentity {
@@ -1033,7 +1035,7 @@ async fn open_authed_ctx(
     } else {
         scramble_native_password(salt, pwd).to_vec()
     };
-    ctx.auth(&uid, &auth, salt, false).unwrap();
+    ctx.auth(&uid, &auth, salt, false).await.unwrap();
     ctx.set_process_info("", SystemTime::now(), mysql::ComSleep, 0);
     ctx
 }
@@ -1633,7 +1635,7 @@ async fn com_field_list_returns_default_values_and_enforces_1142_privilege() {
         auth_plugin: mysql::AuthNativePassword.to_owned(),
         ..UserIdentity::default()
     };
-    ctx.auth(&uid, &[], &salt, false).unwrap();
+    ctx.auth(&uid, &[], &salt, false).await.unwrap();
 
     let (mut cli, task) = start_conn(
         Arc::clone(&server),
@@ -1696,7 +1698,7 @@ async fn com_field_list_returns_default_values_and_enforces_1142_privilege() {
         auth_plugin: mysql::AuthNativePassword.to_owned(),
         ..UserIdentity::default()
     };
-    ctx_d.auth(&uid_d, &[], &salt, false).unwrap();
+    ctx_d.auth(&uid_d, &[], &salt, false).await.unwrap();
 
     let (mut cli_d, task_d) = start_conn(
         Arc::clone(&server),

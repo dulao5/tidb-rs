@@ -244,7 +244,7 @@ impl QueryCtx for TestQueryCtx {
         let up = UserPrivileges::new("", "", Arc::clone(&self.driver.priv_handle));
         up.get_auth_plugin_for_connection(auth_user, auth_host)
     }
-    fn auth(
+    async fn auth(
         &mut self,
         user: &UserIdentity,
         auth_data: &[u8],
@@ -263,16 +263,18 @@ impl QueryCtx for TestQueryCtx {
                 )),
             );
         };
-        let _info = up.connection_verification(
-            user,
-            &auth_user,
-            &auth_host,
-            auth_data,
-            salt,
-            self.tls_state.as_deref(),
-            is_unix_socket,
-            self.driver.jwks.as_deref(),
-        )?;
+        let _info = up
+            .connection_verification_async(
+                user,
+                &auth_user,
+                &auth_host,
+                auth_data,
+                salt,
+                self.tls_state.as_deref(),
+                is_unix_socket,
+                self.driver.jwks.as_deref(),
+            )
+            .await?;
         up.auth_success(&auth_user, &auth_host);
         self.active_roles = self
             .driver
