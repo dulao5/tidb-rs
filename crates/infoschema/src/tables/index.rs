@@ -21,6 +21,31 @@ use tidb_types::datum::Datum;
 use crate::table::column::cast_column_value_with_strict_mode;
 use crate::table::{Index, IndexRef};
 
+// go-exception: X NeedRestoredData (write path / mutation_checker only, D06.4 spec §1.2)
+// go-exception: X index.GenIndexValue (write path only, D06.4 spec §1.2)
+// go-exception: X index.getIndexedValue (write path only, D06.4 spec §1.2)
+// go-exception: X index.MeetPartialCondition (write path only, D06.4 spec §1.2)
+// go-exception: X index.MeetPartialConditionWithChunk (write path only, D06.4 spec §1.2)
+// go-exception: X index.Create (write path only, D06.4 spec §1.2)
+// go-exception: X index.create (write path only, D06.4 spec §1.2)
+// go-exception: X index.Delete (write path only, D06.4 spec §1.2)
+// go-exception: X index.mayDDLMergingTempIndex (DDL / write path only, D06.4 spec §1.2)
+// go-exception: X index.GenIndexKVIter (write path only, D06.4 spec §1.2)
+// go-exception: X GenTempIdxKeyByState (DDL / write path only, D06.4 spec §1.2)
+// go-exception: X index.Exist (write path only, D06.4 spec §1.2)
+// go-exception: X FetchDuplicatedHandle (write path only, D06.4 spec §1.2)
+// go-exception: X FetchDuplicatedHandleForTempIndexKey (DDL / write path only, D06.4 spec §1.2)
+// go-exception: X getKeyInTxn (write path only, D06.4 spec §1.2)
+// go-exception: X index.FetchValues (write path / lightning only, D06.4 spec §1.2)
+// go-exception: X fetchIndexRow (write path only, D06.4 spec §1.2)
+// go-exception: X FindChangingCol (0 non-test callers in Go pkg/, D06.4 close-out)
+// go-exception: X IsIndexWritable (write path / batch_checker only, D06.4 spec §1.2)
+// go-exception: X GenIndexValueFromIndex (DDL / lightning duplicate check only, D06.4 close-out)
+// go-exception: X ExtractColumnsFromCondition (DDL partial-index backfill only, Go ddl/index.go:3977 & ddl/copr/copr_ctx.go)
+// go-exception: X DedupIndexColumns (DDL partial-index backfill only, Go ddl/index.go:3981 & ddl/copr/copr_ctx.go)
+// go-exception: X extractColumnsFromExpr (helper of ExtractColumnsFromCondition, DDL only)
+// go-exception: X init (Go package init wiring tableutil.TempTableFromMeta, compile-time replaced)
+
 /// index is the data structure for index data in the KV store.
 ///
 /// Go also keeps the parsed partial-index condition (`indexPartialCondition`, built with

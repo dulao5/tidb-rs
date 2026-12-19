@@ -13,6 +13,16 @@ use tidb_model::{IndexInfo, TableInfo};
 use tidb_sessionctx::errctx;
 use tidb_types::datum::Datum;
 
+// go-exception: X NewCreateIdxOpt (write path only, D06.4 spec §1.2)
+// go-exception: X CreateIdxOpt.IgnoreAssertion (write path only, D06.4 spec §1.2)
+// go-exception: X CreateIdxOpt.FromBackFill (write path only, D06.4 spec §1.2)
+// go-exception: X withIgnoreAssertion.applyCreateIdxOpt (write path only, D06.4 spec §1.2)
+// go-exception: X fromBackfill.applyCreateIdxOpt (write path only, D06.4 spec §1.2)
+// go-exception: X NewMultiValueIndexKVGenerator (write path only, D06.4 spec §1.2)
+// go-exception: X NewPlainIndexKVGenerator (write path only, D06.4 spec §1.2)
+// go-exception: X IndexKVGenerator.Next (write path only, D06.4 spec §1.2)
+// go-exception: X IndexKVGenerator.Valid (write path only, D06.4 spec §1.2)
+
 /// Index is the interface for index data on KV store.
 ///
 /// The read half of Go's interface. `Create`, `Delete`, `GenIndexKVIter`, `Exist`,
