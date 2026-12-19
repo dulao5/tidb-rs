@@ -415,15 +415,7 @@ impl MemIndexReader {
         let cache = self.cache_table.as_ref().map(Arc::clone);
         let kv_ranges = self.kv_ranges.clone();
         let desc = self.compare_exec.desc;
-        let is_global = self.index.global;
         iter_cache_kv_ranges(cache.as_ref(), &kv_ranges, desc, |key, value| {
-            if is_global {
-                let split = split_index_value(value);
-                let (_, pid) = decode_int(split.partition_id.unwrap_or(&[]))?;
-                if !self.partition_id_map.contains(&pid) {
-                    return Ok(());
-                }
-            }
             let data = self.decode_index_key_value(key, value, &tps, &col_infos)?;
             mutable_row.set_datums(&data);
             let (matched, _) = eval_bool(

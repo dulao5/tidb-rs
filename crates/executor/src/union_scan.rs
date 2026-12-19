@@ -150,6 +150,9 @@ impl UnionScanExec {
     // go: UnionScanExec.Next L2 (zero-copy passthrough on cache miss since txn MemBuffer is empty on read-only server)
     pub async fn next_impl(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
         if self.cache_table.is_none() {
+            // Safe to pass child chunks straight through: `conditions_with_vir_col` is always
+            // empty (`PredicatePushDown` keeps virtual-column predicates in the parent Selection)
+            // and the underlying readers already fill virtual columns.
             return exec::next(ctx, self.base.base.meta.children(0).as_mut(), req).await;
         }
 
