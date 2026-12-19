@@ -21,7 +21,7 @@ tracker 豁免理由写 "D06.4 part 2"。
   - [x] C1 读侧核心状态机（24 移植 + 11 写路径桩）、无内部 SQL 会话的 `mysql.table_cache_meta` KV 承载、`ImmutableKvCache`、`ControlRuntime` 隔离接线、InfoSchema 生命周期与系统变量/指标同步
   - [x] C2 `get_cache_table`、`CacheTableSnapshot`、`PointGet` / `BatchPointGet` 接线、`WithReturnCommitTS` 契约与 `ReadFromTableCacheCounter`
   - [x] C3 `LogicalUnionScan` / `PhysicalUnionScan` / `UnionScanExec`（`memTableReader`/`memIndexReader`/`memIndexLookUpReader`）缓存表范围与索引扫描、`IndexJoin` 内侧支持及全套 Go 对齐集成测试
-  - [ ] C4 `#559` 对照 Go TiDB `v8.5.8` 性能基准测试与报告（未达目标再单独开列存缓存 spec）
+  - [x] C4 `#559` 对照 Go TiDB `v8.5.8` 性能基准测试与报告（见 `docs/perf/cached-table-benchmark.md`；9 类查询 × 10k/100k × t=1/t=8 全量 36/36 超越 Go，无需另开列存缓存 spec）
 - 临时表：`temptable/*`、`TempTableFromMeta`（桩）、`TemporaryTable.*`、`Allocators` 的 `AllocatorContext`
 - 索引读取辅助函数（索引读取路径，D10.2 / D12.1 用）：`index.GenIndexKey`、`getIndexedValue`、`FetchValues`、`fetchIndexRow`、`NeedRestoredData`、`BuildRowcodecColInfoForIndexColumns`、`BuildFieldTypesForIndexColumns`、`TryAppendCommonHandleRowcodecColInfos`、`GenIndexValueFromIndex`
 - 部分索引条件（规划器用）：`ExtractColumnsFromCondition`、`DedupIndexColumns`、`extractColumnsFromExpr`
