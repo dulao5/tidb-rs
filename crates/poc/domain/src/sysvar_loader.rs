@@ -1439,7 +1439,7 @@ mod tests {
     #[test]
     fn sysvar_loader_l1_bootstrap_version_and_l4_refusal_vs_transient_kv_error() {
         let _guard = SYSVAR_TEST_LOCK.lock();
-        let _metric_lock = crate::UPGRADE_METRIC_TEST_LOCK.blocking_lock();
+        let _metric_lock = crate::UPGRADE_METRIC_TEST_LOCK.blocking_write();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
