@@ -39,18 +39,20 @@ use tidb_infoschema::error::ErrTableNotExists;
 use tidb_infoschema::infoschema::has_auto_increment_column;
 use tidb_infoschema::infoschema_v2::{Ctx, with_refill_option};
 use tidb_infoschema::memtables::{
-    CatalogVal, ForeignKeyType, PrimaryConstraint, PrimaryKeyType, TableAnalyzeStatus,
-    TableAttributes, TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
-    TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal, TableClusterInfo,
-    TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
-    TableConstraints, TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
-    TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions, TablePlacementPolicies,
-    TableProcesslist, TableProfiling, TableReferConst, TableResourceGroups, TableRunawayWatches,
-    TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics, TableTablePrivileges,
-    TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions, TableTiDBIndexes,
-    TableTiDBServersInfo, TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary,
-    TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews, UniqueKeyType,
-    get_sharding_info,
+    CatalogVal, DataLockWaitsColumnCurrentHoldingTrxID, DataLockWaitsColumnKey,
+    DataLockWaitsColumnKeyInfo, DataLockWaitsColumnSQLDigest, DataLockWaitsColumnSQLDigestText,
+    DataLockWaitsColumnTrxID, ForeignKeyType, PrimaryConstraint, PrimaryKeyType,
+    TableAnalyzeStatus, TableAttributes, TableCharacterSets, TableCheckConstraints,
+    TableClientErrorsSummaryByHost, TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal,
+    TableClusterInfo, TableCollationCharacterSetApplicability, TableCollations,
+    TableColumnPrivileges, TableConstraints, TableEngines, TableKeyColumn, TableKeywords,
+    TableMemoryUsage, TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions,
+    TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst, TableResourceGroups,
+    TableRunawayWatches, TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics,
+    TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions,
+    TableTiDBIndexes, TableTiDBServersInfo, TableTiKVRegionStatus, TableTiKVStoreStatus,
+    TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+    UniqueKeyType, get_sharding_info,
 };
 use tidb_infoschema::metric_table_def::METRIC_TABLE_MAP;
 use tidb_infoschema::table::TableRef;
@@ -81,7 +83,8 @@ use tidb_planner::core::memtable_infoschema_extractor::{
     InfoSchemaTiDBCheckConstraintsExtractor, InfoSchemaViewsExtractor, parse_ids,
 };
 use tidb_planner::core::memtable_predicate_extractor::{
-    MemTablePredicateExtractor, TableStorageStatsExtractor, TiKVRegionStatusExtractor,
+    MemTablePredicateExtractor, TableStorageStatsExtractor, TiFlashSystemTableExtractor,
+    TiKVRegionStatusExtractor,
 };
 use tidb_planner::core::plan_cache_utils::{InfoSchemaLookup, statement_table_names};
 use tidb_planner::core::planbuilder::{PlanBuilderOptNoExecution, new_plan_builder};
@@ -4959,6 +4962,635 @@ impl TableStorageStatsRetriever {
     }
 }
 
+/// Optimistic lock-resolution entry corresponding to client-go `txnlock.ResolvingLock`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DiagResolvingLock {
+    pub(crate) txn_id: u64,
+    pub(crate) lock_txn_id: u64,
+    pub(crate) key: Vec<u8>,
+}
+
+/// `dataLockWaitsTableRetriever` (`pkg/executor/infoschema_reader.go:3117-3300`).
+pub(crate) struct DataLockWaitsTableRetriever {
+    table: Arc<TableInfo>,
+    columns: Vec<Arc<ColumnInfo>>,
+    is: InfoSchemaRef,
+    domain_is: Option<InfoSchemaRef>,
+    store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    has_process_priv: bool,
+    lock_waits: Vec<tidb_kv::diag::DiagLockWaitEntry>,
+    resolving_locks: Vec<DiagResolvingLock>,
+    initialized: bool,
+    retrieved: bool,
+    total_rows: usize,
+    processed_rows: usize,
+    batch_size: usize,
+}
+
+// glue: DATA_LOCK_WAITS resolving_locks is empty until client-rust exposes LockResolver.Resolving() (#1264, blocked-by:D12.13)
+fn fetch_resolving_locks() -> Vec<DiagResolvingLock> {
+    Vec::new()
+}
+
+impl DataLockWaitsTableRetriever {
+    // glue: constructor for dataLockWaitsTableRetriever
+    pub(crate) fn new(
+        table: Arc<TableInfo>,
+        columns: Vec<Arc<ColumnInfo>>,
+        is: InfoSchemaRef,
+        domain_is: Option<InfoSchemaRef>,
+        store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+        has_process_priv: bool,
+    ) -> Self {
+        Self {
+            table,
+            columns,
+            is,
+            domain_is,
+            store,
+            has_process_priv,
+            lock_waits: Vec::new(),
+            resolving_locks: Vec::new(),
+            initialized: false,
+            retrieved: false,
+            total_rows: 0,
+            processed_rows: 0,
+            batch_size: 1024,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_resolving_locks(mut self, resolving_locks: Vec<DiagResolvingLock>) -> Self {
+        self.resolving_locks = resolving_locks;
+        self
+    }
+
+    /// `dataLockWaitsTableRetriever.retrieve` (`pkg/executor/infoschema_reader.go:3127-3300`).
+    ///
+    /// Known differences vs Go v8.5.8:
+    /// - Ruling `R99` (#1254): decodes `resource_group_tag` strictly for the current batch slice
+    ///   `lock_waits[lock_waits_start..lock_waits_end]` instead of Go's `for i, lw := range r.lockWaits`
+    ///   writing into `make([]string, end-start)`, which panics with index-out-of-range whenever
+    ///   total rows exceed 1024.
+    /// - `SQL_DIGEST_TEXT` resolves digests against the local `StmtSummaryByDigestMap` (no
+    ///   internal SQL `GetRestrictedSQLExecutor`). When `SQL_DIGEST_TEXT` is requested and a
+    ///   non-empty digest is not found locally, returns `ErrNotSupportedYet` (1235, naming
+    ///   `CSD8c`) rather than silently returning `NULL` where Go queries
+    ///   `CLUSTER_STATEMENTS_SUMMARY*`.
+    /// - `resolving_locks` is empty until `client-rust` exposes `LockResolver.Resolving()`
+    ///   (#1264, tracked via `blocked-by:D12.13` in `fetch_resolving_locks`).
+    // go: dataLockWaitsTableRetriever.retrieve L2 (R99/#1254 batch-sliced digest decode avoids >1024 OOB panic; SQL_DIGEST_TEXT checks local StmtSummaryByDigestMap and returns 1235 on unknown digest until CSD8c; resolving_locks tracked in #1264)
+    pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
+        let _ = &self.table;
+        if self.retrieved {
+            return Ok(Vec::new());
+        }
+        if !self.initialized {
+            if !self.has_process_priv {
+                return Err(ErrSpecificAccessDenied.gen_with_stack_by_args(go_args!["PROCESS"]));
+            }
+            self.initialized = true;
+            let Some(store) = self.store.as_ref() else {
+                self.retrieved = true;
+                return Err(tidb_kv::error::ErrNotImplemented.clone());
+            };
+            match store.get_lock_waits().await {
+                Ok(waits) => self.lock_waits = waits,
+                Err(err) => {
+                    self.retrieved = true;
+                    return Err(err);
+                }
+            }
+            if self.resolving_locks.is_empty() {
+                self.resolving_locks = fetch_resolving_locks();
+            }
+            self.total_rows = self.lock_waits.len() + self.resolving_locks.len();
+            self.batch_size = 1024;
+        }
+
+        if self.processed_rows >= self.total_rows {
+            self.retrieved = true;
+            return Ok(Vec::new());
+        }
+        let start = self.processed_rows;
+        let end = (start + self.batch_size).min(self.total_rows);
+        self.processed_rows = end;
+        if self.processed_rows >= self.total_rows {
+            self.retrieved = true;
+        }
+
+        let mut need_digest = false;
+        let mut need_sql_text = false;
+        for c in &self.columns {
+            if c.name.o == DataLockWaitsColumnSQLDigestText {
+                need_sql_text = true;
+            } else if c.name.o == DataLockWaitsColumnSQLDigest {
+                need_digest = true;
+            }
+        }
+
+        let lock_waits_start = start.min(self.lock_waits.len());
+        let resolving_start = start - lock_waits_start;
+        let lock_waits_end = end.min(self.lock_waits.len());
+        let resolving_end = end - lock_waits_end;
+        let batch_lock_waits = &self.lock_waits[lock_waits_start..lock_waits_end];
+
+        let mut digests: Vec<String> = Vec::new();
+        if need_digest || need_sql_text {
+            digests = Vec::with_capacity(batch_lock_waits.len());
+            for lw in batch_lock_waits {
+                match tidb_store::util::resourcegrouptag::decode_resource_group_tag(
+                    &lw.resource_group_tag,
+                ) {
+                    Ok(digest_bytes) => {
+                        digests.push(bytes_to_lower_hex(&digest_bytes));
+                    }
+                    Err(err) => {
+                        tidb_base::log_warn!(
+                            "failed to decode resource group tag",
+                            "error" => &err,
+                        );
+                        digests.push(String::new());
+                    }
+                }
+            }
+        }
+
+        let mut digest_texts: HashMap<String, String> = HashMap::new();
+        if need_sql_text {
+            for digest in &digests {
+                if !digest.is_empty() {
+                    digest_texts.entry(digest.clone()).or_default();
+                }
+            }
+            tidb_observe::stmtsummary::StmtSummaryByDigestMap
+                .lookup_digest_texts(&mut digest_texts);
+            if digest_texts.values().any(String::is_empty) {
+                return Err(tidb_base::blocked::blocked(
+                    "D12.13",
+                    "DATA_LOCK_WAITS cross-node SQL_DIGEST_TEXT lookup (CSD8c)",
+                ));
+            }
+        }
+
+        let mut res = Vec::with_capacity(end - start);
+        for (row_idx, lw) in batch_lock_waits.iter().enumerate() {
+            let mut row = Vec::with_capacity(self.columns.len());
+            for col in &self.columns {
+                match col.name.o.as_str() {
+                    DataLockWaitsColumnKey => row.push(str_datum(&bytes_to_upper_hex(&lw.key))),
+                    DataLockWaitsColumnKeyInfo => {
+                        let mut value = Datum::default();
+                        match crate::keydecoder::decode_key(&lw.key, &self.is).await {
+                            Ok(decoded) => match decoded.to_json_string() {
+                                Ok(json) => value = str_datum(&json),
+                                Err(err) => {
+                                    tidb_base::log_warn!(
+                                        "marshal decoded key info to JSON failed",
+                                        "error" => &err,
+                                    );
+                                }
+                            },
+                            Err(err) => {
+                                tidb_base::log_warn!(
+                                    "decode key failed",
+                                    "error" => &err,
+                                );
+                            }
+                        }
+                        row.push(value);
+                    }
+                    DataLockWaitsColumnTrxID => row.push(new_uint_datum(lw.txn)),
+                    DataLockWaitsColumnCurrentHoldingTrxID => {
+                        row.push(new_uint_datum(lw.wait_for_txn))
+                    }
+                    DataLockWaitsColumnSQLDigest => {
+                        let digest = &digests[row_idx];
+                        if digest.is_empty() {
+                            row.push(Datum::default());
+                        } else {
+                            row.push(str_datum(digest));
+                        }
+                    }
+                    DataLockWaitsColumnSQLDigestText => {
+                        if let Some(text) = digest_texts.get(&digests[row_idx])
+                            && !text.is_empty()
+                        {
+                            row.push(str_datum(text));
+                        } else {
+                            row.push(Datum::default());
+                        }
+                    }
+                    _ => row.push(Datum::default()),
+                }
+            }
+            res.push(row);
+        }
+
+        let domain_is = self.domain_is.as_ref().unwrap_or(&self.is);
+        for resolving in &self.resolving_locks[resolving_start..resolving_end] {
+            let mut row = Vec::with_capacity(self.columns.len());
+            for col in &self.columns {
+                match col.name.o.as_str() {
+                    DataLockWaitsColumnKey => {
+                        row.push(str_datum(&bytes_to_upper_hex(&resolving.key)))
+                    }
+                    DataLockWaitsColumnKeyInfo => {
+                        let mut value = Datum::default();
+                        match crate::keydecoder::decode_key(&resolving.key, domain_is).await {
+                            Ok(decoded) => match decoded.to_json_string() {
+                                Ok(json) => value = str_datum(&json),
+                                Err(err) => {
+                                    tidb_base::log_warn!(
+                                        "marshal decoded key info to JSON failed",
+                                        "error" => &err,
+                                    );
+                                }
+                            },
+                            Err(err) => {
+                                tidb_base::log_warn!(
+                                    "decode key failed",
+                                    "error" => &err,
+                                );
+                            }
+                        }
+                        row.push(value);
+                    }
+                    DataLockWaitsColumnTrxID => row.push(new_uint_datum(resolving.txn_id)),
+                    DataLockWaitsColumnCurrentHoldingTrxID => {
+                        row.push(new_uint_datum(resolving.lock_txn_id))
+                    }
+                    DataLockWaitsColumnSQLDigest | DataLockWaitsColumnSQLDigestText => {
+                        row.push(Datum::default());
+                    }
+                    _ => row.push(Datum::default()),
+                }
+            }
+            res.push(row);
+        }
+        Ok(res)
+    }
+}
+
+// glue: hex encoding helpers for DATA_LOCK_WAITS KEY / SQL_DIGEST
+fn bytes_to_upper_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(s, "{b:02X}");
+    }
+    s
+}
+
+fn bytes_to_lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+// glue: async Go net.ResolveTCPAddr("", raw) helper preferring first IPv4 unless literal IPv6
+async fn resolve_tcp_addr(raw: &str) -> Option<std::net::SocketAddr> {
+    if let Ok(sa) = raw.parse::<std::net::SocketAddr>() {
+        return Some(sa);
+    }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(raw).await.ok()?.collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .copied()
+        .or_else(|| addrs.first().copied())
+}
+
+// glue: Go ServerInfo.ResolveLoopBackAddr (pkg/infoschema/tables.go:1821-1837)
+async fn resolve_loopback_addr(address: &mut String, status_addr: &mut String) {
+    let Some(a) = resolve_tcp_addr(address).await else {
+        return;
+    };
+    let Some(s) = resolve_tcp_addr(status_addr).await else {
+        return;
+    };
+    let a_lo = a.ip().is_loopback() || a.ip().is_unspecified();
+    let s_lo = s.ip().is_loopback() || s.ip().is_unspecified();
+    if a_lo && !s_lo {
+        *address = std::net::SocketAddr::new(s.ip(), a.port()).to_string();
+    } else if !a_lo && s_lo {
+        *status_addr = std::net::SocketAddr::new(a.ip(), s.port()).to_string();
+    }
+}
+
+// glue: Go fmt.Sprint formatter over gostd::json::Value for TiFlash JSONCompact cells
+fn json_value_to_go_sprint(v: &tidb_base::gostd::json::Value) -> String {
+    use tidb_base::gostd::json::Value;
+    match v {
+        Value::Null => "<nil>".to_owned(),
+        Value::Bool(b) => b.to_string(),
+        // `gostd::json::unmarshal` always produces `Value::Number(f64)`; `Value::Int` is only
+        // reachable for programmatically constructed values.
+        Value::Int(i) => i.to_string(),
+        Value::Number(f) => tidb_base::gostd::strconv::format_float(*f, b'g', -1, 64),
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr.iter().map(json_value_to_go_sprint).collect();
+            format!("[{}]", parts.join(" "))
+        }
+        Value::Object(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{k}:{}", json_value_to_go_sprint(v)))
+                .collect();
+            format!("map[{}]", parts.join(" "))
+        }
+    }
+}
+
+/// `TiFlashSystemTableRetriever` (`pkg/executor/infoschema_reader.go:3465-3683`) serves
+/// `INFORMATION_SCHEMA.TIFLASH_{TABLES,SEGMENTS,INDEXES}` via `DiagStorage::get_ti_flash_system_table`.
+pub(crate) struct TiFlashSystemTableRetriever {
+    table: Arc<TableInfo>,
+    output_cols: Vec<Arc<ColumnInfo>>,
+    is: InfoSchemaRef,
+    store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    extractor: TiFlashSystemTableExtractor,
+    instance_ids: Vec<String>,
+    instance_count: usize,
+    instance_idx: usize,
+    row_idx: usize,
+    initialized: bool,
+    retrieved: bool,
+}
+
+impl TiFlashSystemTableRetriever {
+    // glue: constructor for TiFlashSystemTableRetriever
+    pub(crate) fn new(
+        table: Arc<TableInfo>,
+        output_cols: Vec<Arc<ColumnInfo>>,
+        is: InfoSchemaRef,
+        store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+        extractor: TiFlashSystemTableExtractor,
+    ) -> Self {
+        Self {
+            table,
+            output_cols,
+            is,
+            store,
+            extractor,
+            instance_ids: Vec::new(),
+            instance_count: 0,
+            instance_idx: 0,
+            row_idx: 0,
+            initialized: false,
+            retrieved: false,
+        }
+    }
+
+    /// `TiFlashSystemTableRetriever.retrieve` (`pkg/executor/infoschema_reader.go:3478-3502`).
+    // go: TiFlashSystemTableRetriever.retrieve L1
+    pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
+        if self.extractor.skip_request || self.retrieved {
+            return Ok(Vec::new());
+        }
+        if !self.initialized {
+            self.initialize().await?;
+        }
+        if self.instance_count == 0 || self.instance_idx >= self.instance_count {
+            self.retrieved = true;
+            return Ok(Vec::new());
+        }
+        loop {
+            let rows = self.data_for_ti_flash_system_tables().await?;
+            if !rows.is_empty() || self.instance_idx >= self.instance_count {
+                return Ok(rows);
+            }
+        }
+    }
+
+    /// `TiFlashSystemTableRetriever.initialize` (`pkg/executor/infoschema_reader.go:3504-3527`).
+    // go: TiFlashSystemTableRetriever.initialize L2 (uses DiagStorage::get_all_stores(true) instead of infoschema.GetStoreServerInfo)
+    async fn initialize(&mut self) -> Result<(), Error> {
+        let Some(diag) = self
+            .store
+            .as_deref()
+            .and_then(tidb_kv::kv::Storage::diag_storage)
+        else {
+            return Err(tidb_base::errors::new(
+                "not an TiKV or TiFlash store instance",
+            ));
+        };
+        let stores = diag.get_all_stores(true).await?;
+        for store in stores {
+            let is_tiflash = store
+                .labels
+                .iter()
+                .any(|l| l.key == "engine" && l.value == "tiflash");
+            if !is_tiflash {
+                continue;
+            }
+            let mut address = store.address;
+            let mut status_addr = store.status_address;
+            resolve_loopback_addr(&mut address, &mut status_addr).await;
+            if !self.extractor.tiflash_instances.is_empty()
+                && !self.extractor.tiflash_instances.contains(&address)
+            {
+                continue;
+            }
+            if status_addr.split(':').count() != 2 {
+                return Err(tidb_base::errors::new(format!(
+                    "node status addr: {status_addr} format illegal"
+                )));
+            }
+            self.instance_ids.push(address);
+            self.instance_count += 1;
+        }
+        self.initialized = true;
+        Ok(())
+    }
+
+    /// `TiFlashSystemTableRetriever.dataForTiFlashSystemTables` (`pkg/executor/infoschema_reader.go:3545-3683`).
+    // go: TiFlashSystemTableRetriever.dataForTiFlashSystemTables L2 (uses DiagStorage::get_ti_flash_system_table; keyspace not enabled in tidb-rs)
+    async fn data_for_ti_flash_system_tables(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
+        const MAX_COUNT: usize = 1024;
+        let target_table = match self.table.name.l.as_str() {
+            "tiflash_tables" => "dt_tables",
+            "tiflash_segments" => "dt_segments",
+            "tiflash_indexes" => "dt_local_indexes",
+            _ => "",
+        };
+
+        let mut filters = Vec::new();
+        if !self.extractor.tidb_databases.is_empty() {
+            filters.push(format!(
+                "tidb_database IN ({})",
+                self.extractor.tidb_databases.replace('"', "'")
+            ));
+        }
+        if !self.extractor.tidb_tables.is_empty() {
+            filters.push(format!(
+                "tidb_table IN ({})",
+                self.extractor.tidb_tables.replace('"', "'")
+            ));
+        }
+        let mut sql = format!("SELECT * FROM system.{target_table}");
+        if !filters.is_empty() {
+            sql = format!("{sql} WHERE {}", filters.join(" AND "));
+        }
+        sql = format!("{sql} LIMIT {}, {MAX_COUNT}", self.row_idx);
+
+        let Some(diag) = self
+            .store
+            .as_deref()
+            .and_then(tidb_kv::kv::Storage::diag_storage)
+        else {
+            return Err(tidb_base::errors::new(
+                "Get tiflash system tables can only run with tikv compatible storage",
+            ));
+        };
+        let instance_id = self.instance_ids[self.instance_idx].clone();
+        let timeout = std::time::Duration::from_secs(5 * 60);
+        let raw_data = diag
+            .get_ti_flash_system_table(&instance_id, &sql, timeout)
+            .await?;
+
+        let root = tidb_base::gostd::json::unmarshal(&raw_data).map_err(|e| {
+            tidb_base::errors::new(format!("Failed to decode JSON from TiFlash: {e}"))
+        })?;
+        let obj = match &root {
+            tidb_base::gostd::json::Value::Object(map) => map,
+            _ => {
+                return Err(tidb_base::errors::new(
+                    "Failed to decode JSON from TiFlash: expected JSON object",
+                ));
+            }
+        };
+
+        let mut output_col_index_map: HashMap<&str, usize> =
+            HashMap::with_capacity(self.output_cols.len());
+        for (idx, c) in self.output_cols.iter().enumerate() {
+            output_col_index_map.insert(c.name.l.as_str(), idx);
+        }
+
+        let mut tiflash_col_index_map: HashMap<usize, usize> = HashMap::new();
+        if let Some(tidb_base::gostd::json::Value::Array(meta_arr)) = obj.get("meta") {
+            for (ti_idx, col_val) in meta_arr.iter().enumerate() {
+                if let tidb_base::gostd::json::Value::Object(col_map) = col_val
+                    && let Some(tidb_base::gostd::json::Value::String(name)) = col_map.get("name")
+                    && let Some(&out_idx) = output_col_index_map.get(name.to_lowercase().as_str())
+                {
+                    tiflash_col_index_map.insert(ti_idx, out_idx);
+                }
+            }
+        }
+
+        let data_rows = match obj.get("data") {
+            Some(tidb_base::gostd::json::Value::Array(rows)) => rows.as_slice(),
+            Some(tidb_base::gostd::json::Value::Null) | None => &[],
+            Some(_) => {
+                return Err(tidb_base::errors::new(
+                    "Failed to decode JSON from TiFlash: expected JSON array for data",
+                ));
+            }
+        };
+
+        let mut output_rows = Vec::with_capacity(data_rows.len());
+        for row_val in data_rows {
+            let tidb_base::gostd::json::Value::Array(row_fields) = row_val else {
+                return Err(tidb_base::errors::new(
+                    "Failed to decode JSON from TiFlash: expected JSON array for data row",
+                ));
+            };
+            if row_fields.is_empty() {
+                continue;
+            }
+            let mut output_row = vec![Datum::default(); self.output_cols.len()];
+            for (ti_idx, field_val) in row_fields.iter().enumerate() {
+                let Some(&out_idx) = tiflash_col_index_map.get(&ti_idx) else {
+                    continue;
+                };
+                if matches!(field_val, tidb_base::gostd::json::Value::Null) {
+                    continue;
+                }
+                let val_str = json_value_to_go_sprint(field_val);
+                let col = &self.output_cols[out_idx];
+                match col.field_type.get_type() {
+                    mysql::TypeVarchar => output_row[out_idx] = str_datum(&val_str),
+                    mysql::TypeLonglong => {
+                        let v: i64 = val_str.parse().map_err(|e| {
+                            tidb_base::errors::new(format!("parse int64 '{val_str}': {e}"))
+                        })?;
+                        output_row[out_idx] = new_int_datum(v);
+                    }
+                    mysql::TypeDouble => {
+                        let v: f64 = val_str.parse().map_err(|e| {
+                            tidb_base::errors::new(format!("parse float64 '{val_str}': {e}"))
+                        })?;
+                        output_row[out_idx] = tidb_types::datum::new_float64_datum(v);
+                    }
+                    tp => {
+                        return Err(tidb_base::errors::new(format!(
+                            "Meet column of unknown type {tp}"
+                        )));
+                    }
+                }
+            }
+            if let Some(last) = output_row.last_mut() {
+                *last = str_datum(&instance_id);
+            }
+
+            // For TIFLASH_INDEXES, fill column_name and index_name from local InfoSchema.
+            if self.table.name.l == "tiflash_indexes" {
+                let mut logical_table_id = output_col_index_map
+                    .get("table_id")
+                    .map(|&i| output_row[i].get_int64())
+                    .unwrap_or(0);
+                if let Some(&belong_idx) = output_col_index_map.get("belonging_table_id")
+                    && !output_row[belong_idx].is_null()
+                {
+                    let belonging_id = output_row[belong_idx].get_int64();
+                    if belonging_id != -1 && belonging_id != 0 {
+                        logical_table_id = belonging_id;
+                    }
+                }
+                if let Some(tbl) = self
+                    .is
+                    .table_by_id(Ctx::background(), logical_table_id)
+                    .await
+                {
+                    let table_info = tbl.meta();
+                    let get_i64 = |col_name: &str, default_val: i64| -> i64 {
+                        output_col_index_map
+                            .get(col_name)
+                            .and_then(|&i| {
+                                (!output_row[i].is_null()).then(|| output_row[i].get_int64())
+                            })
+                            .unwrap_or(default_val)
+                    };
+                    let column_id = get_i64("column_id", 0);
+                    let index_id = get_i64("index_id", 0);
+                    if let Some(&col_name_idx) = output_col_index_map.get("column_name") {
+                        output_row[col_name_idx] =
+                            str_datum(&table_info.find_column_name_by_id(column_id));
+                    }
+                    if let Some(&idx_name_idx) = output_col_index_map.get("index_name") {
+                        output_row[idx_name_idx] =
+                            str_datum(&table_info.find_index_name_by_id(index_id));
+                    }
+                }
+            }
+
+            output_rows.push(output_row);
+        }
+
+        self.row_idx += output_rows.len();
+        if output_rows.len() < MAX_COUNT {
+            self.instance_idx += 1;
+            self.row_idx = 0;
+        }
+        Ok(output_rows)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8745,5 +9377,612 @@ mod tests {
         )
         .await;
         assert_eq!(part_cnt, 3.0);
+    }
+
+    #[tokio::test]
+    async fn r99_data_lock_waits_batch_over_1024_no_panic_and_aligned_digests() {
+        use tidb_kv::diag::DiagLockWaitEntry;
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+
+        struct MockLockWaitStore {
+            waits: Vec<DiagLockWaitEntry>,
+        }
+        impl Storage for MockLockWaitStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "mock-csd5-lw".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "mock-csd5-lw".to_owned()
+            }
+            fn describe(&self) -> String {
+                "mock-csd5-lw".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn get_lock_waits<'a>(&'a self) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                let waits = self.waits.clone();
+                Box::pin(async move { Ok(waits) })
+            }
+        }
+
+        let mut builder = new_builder(None, None, new_data());
+        builder
+            .init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        let is = Arc::new(builder.build(u64::MAX).await);
+        let tbl = is
+            .table_by_name_resident(
+                &CIStr::new("INFORMATION_SCHEMA"),
+                &CIStr::new(tidb_infoschema::memtables::TableDataLockWaits),
+            )
+            .unwrap()
+            .expect("DATA_LOCK_WAITS registered");
+        let meta = Arc::clone(tbl.meta());
+        let cols = meta.columns.as_deref().unwrap_or(&[]).to_vec();
+
+        // Build 1025 lock-wait entries with distinct ResourceGroupTag SQL digests + 2 resolving locks.
+        // Go TiDB v8.5.8 panics at index 1024 on batch 0 (`infoschema_reader.go:3167-3175`, #1254).
+        let mut waits = Vec::with_capacity(1025);
+        for i in 0u32..1025 {
+            let digest_bytes = i.to_be_bytes().to_vec();
+            let tag = tidb_store::util::resourcegrouptag::encode_resource_group_tag(
+                Some(&digest_bytes),
+                None,
+                tidb_store::util::resourcegrouptag::get_resource_group_label_by_key(b"k"),
+            );
+            waits.push(DiagLockWaitEntry {
+                txn: u64::from(i) + 1,
+                wait_for_txn: u64::from(i) + 10_000,
+                key_hash: u64::from(i),
+                key: vec![0xab, 0xcd],
+                resource_group_tag: tag.unwrap(),
+                wait_time: 0,
+            });
+        }
+        let store: Arc<dyn Storage> = Arc::new(MockLockWaitStore { waits });
+
+        // 1. Missing PROCESS privilege -> 1227.
+        let mut denied = DataLockWaitsTableRetriever::new(
+            Arc::clone(&meta),
+            cols.clone(),
+            Arc::clone(&is),
+            None,
+            Some(Arc::clone(&store)),
+            false,
+        );
+        let err = denied.retrieve().await.unwrap_err();
+        assert!(err.to_string().contains("PROCESS"), "got: {err}");
+
+        // 2. Full 1025 lock waits + 2 resolving locks across 2 batches (1024 + 3), 0 panic, aligned digests
+        //    when SQL_DIGEST_TEXT is not requested.
+        let resolving = vec![
+            DiagResolvingLock {
+                txn_id: 9001,
+                lock_txn_id: 9002,
+                key: vec![0x01, 0x02],
+            },
+            DiagResolvingLock {
+                txn_id: 9003,
+                lock_txn_id: 9004,
+                key: vec![0x03, 0x04],
+            },
+        ];
+        let cols_no_text = cols[..5].to_vec();
+        let mut ret = DataLockWaitsTableRetriever::new(
+            Arc::clone(&meta),
+            cols_no_text,
+            Arc::clone(&is),
+            Some(Arc::clone(&is)),
+            Some(Arc::clone(&store)),
+            true,
+        )
+        .with_resolving_locks(resolving);
+
+        let batch1 = ret.retrieve().await.unwrap();
+        assert_eq!(batch1.len(), 1024);
+        assert_eq!(batch1[0][0].get_string(), b"ABCD");
+        assert_eq!(batch1[0][2].get_uint64(), 1);
+        assert_eq!(batch1[0][3].get_uint64(), 10_000);
+        assert_eq!(batch1[0][4].get_string(), b"00000000");
+        assert_eq!(batch1[1023][2].get_uint64(), 1024);
+        assert_eq!(batch1[1023][4].get_string(), b"000003ff");
+
+        let batch2 = ret.retrieve().await.unwrap();
+        assert_eq!(batch2.len(), 3);
+        // Row 0 of batch 2 is lockWait[1024] -> digest 0x00000400 (NOT 0x00000000!).
+        assert_eq!(batch2[0][2].get_uint64(), 1025);
+        assert_eq!(batch2[0][3].get_uint64(), 11_024);
+        assert_eq!(batch2[0][4].get_string(), b"00000400");
+        // Rows 1 & 2 of batch 2 are the 2 resolving locks with NULL digests.
+        assert_eq!(batch2[1][0].get_string(), b"0102");
+        assert_eq!(batch2[1][2].get_uint64(), 9001);
+        assert_eq!(batch2[1][3].get_uint64(), 9002);
+        assert!(batch2[1][4].is_null());
+        assert_eq!(batch2[2][0].get_string(), b"0304");
+        assert_eq!(batch2[2][2].get_uint64(), 9003);
+
+        // Batch 3 -> EOF.
+        assert!(ret.retrieve().await.unwrap().is_empty());
+
+        // 3. Column pruning (only KEY & TRX_ID requested).
+        let pruned_cols = vec![Arc::clone(&cols[0]), Arc::clone(&cols[2])];
+        let mut pruned = DataLockWaitsTableRetriever::new(
+            Arc::clone(&meta),
+            pruned_cols,
+            Arc::clone(&is),
+            None,
+            Some(Arc::clone(&store)),
+            true,
+        );
+        let p_batch1 = pruned.retrieve().await.unwrap();
+        assert_eq!(p_batch1.len(), 1024);
+        assert_eq!(p_batch1[0].len(), 2);
+        assert_eq!(p_batch1[0][0].get_string(), b"ABCD");
+        assert_eq!(p_batch1[0][1].get_uint64(), 1);
+
+        // 4. SQL_DIGEST_TEXT: local hit succeeds; unknown non-empty digest returns 1235 (CSD8c).
+        let local_digest_bytes = [0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe];
+        let local_digest_hex = "deadbeefcafebabe";
+        {
+            struct DummyLazy;
+            impl tidb_observe::stmtsummary::StmtExecLazyInfo for DummyLazy {
+                fn get_original_sql(&self) -> Result<String, Error> {
+                    Ok("select * from csd5_local_hit".to_owned())
+                }
+                fn get_encoded_plan(&self) -> (String, String, Option<String>) {
+                    (String::new(), String::new(), None)
+                }
+                fn get_binary_plan(&self) -> Result<String, Error> {
+                    Ok(String::new())
+                }
+                fn get_plan_digest(&self) -> String {
+                    String::new()
+                }
+            }
+            let sc = tidb_sessionctx::stmtctx::new_stmt_ctx();
+            let lazy = DummyLazy;
+            let sei = tidb_observe::stmtsummary::StmtExecInfo {
+                schema_name: "test".to_owned(),
+                charset: "utf8mb4".to_owned(),
+                collation: "utf8mb4_bin".to_owned(),
+                normalized_sql: "select * from `csd5_local_hit`".to_owned(),
+                digest: local_digest_hex.to_owned(),
+                prev_sql: String::new(),
+                prev_sql_digest: String::new(),
+                plan_digest: "p_csd5".to_owned(),
+                user: "root".to_owned(),
+                total_latency: 1,
+                parse_latency: 1,
+                compile_latency: 1,
+                stmt_ctx: &sc,
+                cop_tasks: None,
+                exec_detail: Default::default(),
+                mem_max: 0,
+                disk_max: 0,
+                start_time: tidb_base::gostd::time::now(),
+                is_internal: false,
+                succeed: true,
+                plan_in_cache: false,
+                plan_in_binding: false,
+                exec_retry_count: 0,
+                exec_retry_time: 0,
+                stmt_exec_details: Default::default(),
+                result_rows: 1,
+                tikv_exec_details: Default::default(),
+                cpu_usages: Default::default(),
+                prepared: false,
+                resource_group_name: "default".to_owned(),
+                plan_cache_unqualified: String::new(),
+                lazy_info: &lazy,
+            };
+            tidb_observe::stmtsummary::StmtSummaryByDigestMap.add_statement(&sei);
+        }
+        let local_tag = tidb_store::util::resourcegrouptag::encode_resource_group_tag(
+            Some(&local_digest_bytes),
+            None,
+            tidb_store::util::resourcegrouptag::get_resource_group_label_by_key(b"k"),
+        )
+        .unwrap();
+        let unknown_tag = tidb_store::util::resourcegrouptag::encode_resource_group_tag(
+            Some(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]),
+            None,
+            tidb_store::util::resourcegrouptag::get_resource_group_label_by_key(b"k"),
+        )
+        .unwrap();
+        let local_store: Arc<dyn Storage> = Arc::new(MockLockWaitStore {
+            waits: vec![DiagLockWaitEntry {
+                txn: 1,
+                wait_for_txn: 2,
+                key_hash: 1,
+                key: vec![0xab],
+                resource_group_tag: local_tag.clone(),
+                wait_time: 0,
+            }],
+        });
+        let mut local_ret = DataLockWaitsTableRetriever::new(
+            Arc::clone(&meta),
+            cols.clone(),
+            Arc::clone(&is),
+            None,
+            Some(local_store),
+            true,
+        );
+        let local_rows = local_ret.retrieve().await.unwrap();
+        assert_eq!(local_rows.len(), 1);
+        assert_eq!(local_rows[0][4].get_string(), local_digest_hex.as_bytes());
+        assert_eq!(
+            local_rows[0][5].get_string(),
+            b"select * from `csd5_local_hit`"
+        );
+
+        let mixed_store: Arc<dyn Storage> = Arc::new(MockLockWaitStore {
+            waits: vec![
+                DiagLockWaitEntry {
+                    txn: 1,
+                    wait_for_txn: 2,
+                    key_hash: 1,
+                    key: vec![0xab],
+                    resource_group_tag: local_tag,
+                    wait_time: 0,
+                },
+                DiagLockWaitEntry {
+                    txn: 3,
+                    wait_for_txn: 4,
+                    key_hash: 2,
+                    key: vec![0xcd],
+                    resource_group_tag: unknown_tag,
+                    wait_time: 0,
+                },
+            ],
+        });
+        let mut mixed_ret =
+            DataLockWaitsTableRetriever::new(meta, cols, is, None, Some(mixed_store), true);
+        let err = mixed_ret.retrieve().await.unwrap_err();
+        assert_eq!(err.code(), 1235, "expected 1235, got: {err}");
+        assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D12.13"));
+        assert!(err.to_string().contains("CSD8c"), "got: {err}");
+
+        // 5. Async resolve_tcp_addr / resolve_loopback_addr: prefers first IPv4 for dual-stack
+        //    hostnames (matching Go net.ResolveTCPAddr) and handles cross-family replacement.
+        let resolved_lo = resolve_tcp_addr("localhost:3930").await.unwrap();
+        assert!(
+            resolved_lo.is_ipv4(),
+            "expected IPv4 preference for localhost, got {resolved_lo}"
+        );
+        assert_eq!(resolved_lo.port(), 3930);
+
+        let mut host_addr = "localhost:3930".to_owned();
+        let mut real_status = "10.0.0.5:20170".to_owned();
+        resolve_loopback_addr(&mut host_addr, &mut real_status).await;
+        assert_eq!(host_addr, "10.0.0.5:3930");
+
+        let mut lo_v4 = "127.0.0.1:3930".to_owned();
+        let mut real_v6 = "[2001:db8::1]:20170".to_owned();
+        resolve_loopback_addr(&mut lo_v4, &mut real_v6).await;
+        assert_eq!(lo_v4, "[2001:db8::1]:3930");
+    }
+
+    #[tokio::test]
+    async fn csd5_tiflash_system_tables_retriever() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem, DiagStorage,
+            DiagStoreLabel, DiagStoreMeta,
+        };
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+
+        struct MockTiFlashStore {
+            stores: Vec<DiagStoreMeta>,
+            responses: HashMap<String, Vec<u8>>,
+            seen_sql: Mutex<Vec<(String, String)>>,
+        }
+        impl DiagStorage for MockTiFlashStore {
+            fn get_all_stores<'a>(&'a self, _: bool) -> KvFuture<'a, Vec<DiagStoreMeta>> {
+                let s = self.stores.clone();
+                Box::pin(async move { Ok(s) })
+            }
+            fn get_cached_tikv_stores<'a>(&'a self) -> KvFuture<'a, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store<'a>(&'a self, _: u64) -> KvFuture<'a, DiagStoreMeta> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_region_by_id<'a>(&'a self, _: u64) -> KvFuture<'a, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members<'a>(&'a self) -> KvFuture<'a, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls<'a>(&'a self) -> KvFuture<'a, Vec<String>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn list_resource_groups<'a>(&'a self) -> KvFuture<'a, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                store_addr: &'a str,
+                sql: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                self.seen_sql
+                    .lock()
+                    .unwrap()
+                    .push((store_addr.to_owned(), sql.to_owned()));
+                let resp = self.responses.get(store_addr).cloned();
+                Box::pin(async move {
+                    resp.ok_or_else(|| tidb_base::errors::new("unexpected tiflash store"))
+                })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+        }
+        impl Storage for MockTiFlashStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "mock-csd5-tf".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "mock-csd5-tf".to_owned()
+            }
+            fn describe(&self) -> String {
+                "mock-csd5-tf".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                Some(self)
+            }
+        }
+
+        let t1 = Arc::new(TableInfo {
+            id: 500,
+            name: CIStr::new("t_vec"),
+            state: StatePublic,
+            columns: Some(vec![Arc::new(ColumnInfo {
+                id: 7,
+                name: CIStr::new("emb"),
+                state: StatePublic,
+                ..ColumnInfo::default()
+            })]),
+            indices: Some(vec![Arc::new(tidb_model::IndexInfo {
+                id: 3,
+                name: CIStr::new("idx_emb"),
+                state: StatePublic,
+                ..tidb_model::IndexInfo::default()
+            })]),
+            ..TableInfo::default()
+        });
+        let mut db = DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..DBInfo::default()
+        };
+        db.deprecated.tables = Some(vec![t1]);
+        let mut builder = new_builder(None, None, new_data());
+        builder
+            .init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        let is = Arc::new(builder.build(u64::MAX).await);
+
+        // 1. No TiFlash stores -> returns 0 rows cleanly.
+        let no_tf_store: Arc<dyn Storage> = Arc::new(MockTiFlashStore {
+            stores: vec![DiagStoreMeta {
+                id: 1,
+                address: "127.0.0.1:20160".to_owned(),
+                status_address: "127.0.0.1:20180".to_owned(),
+                ..DiagStoreMeta::default()
+            }],
+            responses: HashMap::new(),
+            seen_sql: Mutex::new(Vec::new()),
+        });
+        let tf_tbl = is
+            .table_by_name_resident(
+                &CIStr::new("INFORMATION_SCHEMA"),
+                &CIStr::new(tidb_infoschema::memtables::TableTiFlashTables),
+            )
+            .unwrap()
+            .unwrap();
+        let tf_meta = Arc::clone(tf_tbl.meta());
+        let tf_cols = tf_meta.columns.as_deref().unwrap_or(&[]).to_vec();
+        let mut empty_ret = TiFlashSystemTableRetriever::new(
+            Arc::clone(&tf_meta),
+            tf_cols.clone(),
+            Arc::clone(&is),
+            Some(no_tf_store),
+            TiFlashSystemTableExtractor::default(),
+        );
+        assert!(empty_ret.retrieve().await.unwrap().is_empty());
+
+        // 2. TIFLASH_TABLES with extractor filters + JSON parsing + TIFLASH_INSTANCE last col.
+        let mut responses = HashMap::new();
+        responses.insert(
+            "10.0.0.5:3930".to_owned(),
+            serde_json::to_vec(&serde_json::json!({
+                "meta": [
+                    {"name": "tidb_database", "type": "String"},
+                    {"name": "tidb_table", "type": "String"},
+                    {"name": "table_id", "type": "Int64"},
+                    {"name": "delta_rate_rows", "type": "Float64"},
+                    {"name": "unknown_future_col", "type": "String"}
+                ],
+                "data": [
+                    ["test", "t_vec", "500", "1.25", "ignored"]
+                ]
+            }))
+            .unwrap(),
+        );
+        let mock = Arc::new(MockTiFlashStore {
+            stores: vec![DiagStoreMeta {
+                id: 10,
+                address: "0.0.0.0:3930".to_owned(),
+                status_address: "10.0.0.5:20292".to_owned(),
+                labels: vec![DiagStoreLabel {
+                    key: "engine".to_owned(),
+                    value: "tiflash".to_owned(),
+                }],
+                ..DiagStoreMeta::default()
+            }],
+            responses,
+            seen_sql: Mutex::new(Vec::new()),
+        });
+        let mut ex = TiFlashSystemTableExtractor::default();
+        ex.tidb_databases = "\"test\"".to_owned();
+        ex.tidb_tables = "\"t_vec\"".to_owned();
+        let mut tf_ret = TiFlashSystemTableRetriever::new(
+            tf_meta,
+            tf_cols,
+            Arc::clone(&is),
+            Some(Arc::clone(&mock) as Arc<dyn Storage>),
+            ex,
+        );
+        let rows = tf_ret.retrieve().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].get_string(), b"test");
+        assert_eq!(rows[0][1].get_string(), b"t_vec");
+        assert_eq!(rows[0][2].get_int64(), 500);
+        assert!((rows[0][9].get_float64() - 1.25).abs() < 1e-12);
+        assert_eq!(rows[0].last().unwrap().get_string(), b"10.0.0.5:3930");
+        assert!(tf_ret.retrieve().await.unwrap().is_empty());
+        {
+            let seen = mock.seen_sql.lock().unwrap();
+            assert_eq!(
+                seen[0].1,
+                "SELECT * FROM system.dt_tables WHERE tidb_database IN ('test') AND tidb_table IN ('t_vec') LIMIT 0, 1024"
+            );
+        }
+
+        // 3. TIFLASH_INDEXES enriches column_name and index_name from local InfoSchema.
+        let mut idx_responses = HashMap::new();
+        idx_responses.insert(
+            "10.0.0.5:3930".to_owned(),
+            serde_json::to_vec(&serde_json::json!({
+                "meta": [
+                    {"name": "tidb_database", "type": "String"},
+                    {"name": "tidb_table", "type": "String"},
+                    {"name": "table_id", "type": "Int64"},
+                    {"name": "column_id", "type": "Int64"},
+                    {"name": "index_id", "type": "Int64"},
+                    {"name": "index_kind", "type": "String"}
+                ],
+                "data": [
+                    ["test", "t_vec", "500", "7", "3", "VECTOR"]
+                ]
+            }))
+            .unwrap(),
+        );
+        let idx_store: Arc<dyn Storage> = Arc::new(MockTiFlashStore {
+            stores: vec![DiagStoreMeta {
+                id: 10,
+                address: "10.0.0.5:3930".to_owned(),
+                status_address: "10.0.0.5:20292".to_owned(),
+                labels: vec![DiagStoreLabel {
+                    key: "engine".to_owned(),
+                    value: "tiflash".to_owned(),
+                }],
+                ..DiagStoreMeta::default()
+            }],
+            responses: idx_responses,
+            seen_sql: Mutex::new(Vec::new()),
+        });
+        let idx_tbl = is
+            .table_by_name_resident(
+                &CIStr::new("INFORMATION_SCHEMA"),
+                &CIStr::new(tidb_infoschema::memtables::TableTiFlashIndexes),
+            )
+            .unwrap()
+            .unwrap();
+        let idx_meta = Arc::clone(idx_tbl.meta());
+        let idx_cols = idx_meta.columns.as_deref().unwrap_or(&[]).to_vec();
+        let mut idx_ret = TiFlashSystemTableRetriever::new(
+            idx_meta,
+            idx_cols,
+            is,
+            Some(idx_store),
+            TiFlashSystemTableExtractor::default(),
+        );
+        let idx_rows = idx_ret.retrieve().await.unwrap();
+        assert_eq!(idx_rows.len(), 1);
+        assert_eq!(idx_rows[0][3].get_string(), b"emb");
+        assert_eq!(idx_rows[0][4].get_string(), b"idx_emb");
+        assert_eq!(idx_rows[0][7].get_string(), b"VECTOR");
+        assert_eq!(idx_rows[0][13].get_string(), b"10.0.0.5:3930");
     }
 }
