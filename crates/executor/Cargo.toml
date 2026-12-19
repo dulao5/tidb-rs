@@ -52,7 +52,7 @@ rand = "0.8"
 # D12.2): spawned on the N3 ExecPool or the current runtime (M-GO), their channels (M-CH),
 # `select!` and the wait groups' notifications.
 tidb-runtime = { workspace = true }
-tokio = { workspace = true, features = ["sync", "macros", "rt", "time", "net"] }
+tokio = { workspace = true, features = ["sync", "macros", "rt", "time"] }
 # VS1-12 (D12.1 point get): snapshots and handles (D07.0), the row decoders and record keys
 # (D01.11), the old row format's chunk decoder (D01.8), the session's store labels of a
 # closest replica read (kvproto `metapb.StoreLabel` is client-rust's, ADR 0008).

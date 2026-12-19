@@ -1811,7 +1811,9 @@ async fn csd8a_tidb_cop_fanout_ddl_owner_and_send_err_warnings() {
         }
         "10.0.0.2:10081" => Err(tidb_store::driver::error::ErrTiKVServerTimeout
             .fast_gen_by_args(tidb_base::go_args!["deadline exceeded"])),
-        "10.0.0.3:10082" => Err(Error::plain("connection refused")),
+        "10.0.0.3:10082" => Err(Error::plain(
+            "[10.0.0.3:10082](1) gRPC error: transport error: tcp connect error: connection refused",
+        )),
         other => panic!("unexpected TiDB addr: {other}"),
     }));
     let mock = Arc::new(mock);
@@ -1851,7 +1853,8 @@ async fn csd8a_tidb_cop_fanout_ddl_owner_and_send_err_warnings() {
     assert_eq!(warnings.len(), 2, "warnings={warnings:?}");
     assert_eq!(warnings[0].0, tidb_base::errno::ErrUnknown as i32);
     assert!(
-        warnings[0].1.contains("connection refused"),
+        warnings[0].1.starts_with("[10.0.0.3:10082](1) ")
+            && warnings[0].1.contains("connection refused"),
         "w={:?}",
         warnings[0]
     );

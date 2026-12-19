@@ -35,6 +35,26 @@ fn to_tidb_err(e: tikv_client::Error) -> Error {
     crate::driver::error::to_tidb_err(e.into())
 }
 
+/// Formats a TiDB coprocessor connection or non-timeout RPC error in client-go's
+/// `ErrConn.Error()` form (`[%s](%d) %s`, `internal/client/client.go:137`), appending the
+/// deduplicated `std::error::Error::source` chain so `handle_tidb_send_req_err` reports the
+/// failing node address and root cause (for example, `connection refused`) rather than bare
+/// `gRPC error: transport error`.
+// glue: client-go internal/client.ErrConn.Error formatting for EndpointType::TiDB errors
+fn format_tidb_conn_err(addr: &str, err: &dyn std::error::Error) -> Error {
+    let mut detail = err.to_string();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && !detail.contains(&s) {
+            detail.push_str(": ");
+            detail.push_str(&s);
+        }
+        cur = src.source();
+    }
+    Error::plain(format!("[{addr}](1) {detail}"))
+}
+
 // glue: RegionVerID conversion between the copr boundary and client-rust
 fn to_rust_ver(r: RegionVerID) -> tikv_client::RegionVerId {
     tikv_client::RegionVerId {
@@ -328,7 +348,10 @@ impl ClientHelper for ClientRustHelper {
         let diag = self.diag.clone();
         let rpc_fut = std::pin::pin!(async move {
             let fut = async {
-                let channel = diag.connect_grpc(&addr).await.map_err(to_tidb_err)?;
+                let channel = diag
+                    .connect_grpc(&addr)
+                    .await
+                    .map_err(|e| format_tidb_conn_err(&addr, &e))?;
                 let mut client = TikvClient::new(channel)
                     .max_decoding_message_size(usize::MAX)
                     .max_encoding_message_size(usize::MAX);
@@ -343,7 +366,7 @@ impl ClientHelper for ClientRustHelper {
                             tidb_base::go_args![format!("TiDB server timeout, address is {addr}")],
                         ))
                     }
-                    Err(status) => Err(Error::plain(status.to_string())),
+                    Err(status) => Err(format_tidb_conn_err(&addr, &status)),
                 }
             };
             if timeout.is_zero() {
@@ -599,6 +622,44 @@ mod tests {
             send_req_bytes <= MAX_FUTURE_BYTES,
             "ClientRustHelper::send_req_ctx future is {send_req_bytes} bytes, exceeding \
              {MAX_FUTURE_BYTES} B guardrail (jemalloc tcache_max is 32 KiB)"
+        );
+    }
+
+    #[tokio::test]
+    async fn format_tidb_conn_err_includes_addr_and_cause_chain() {
+        // Bind and immediately drop a loopback listener so the port refuses TCP connections.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        let transport_err = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .expect_err("connect to closed port must fail");
+        let tikv_err = tikv_client::Error::from(transport_err);
+        let formatted = format_tidb_conn_err(&addr, &tikv_err).to_string();
+        let prefix = format!("[{addr}](1) ");
+        assert!(
+            formatted.starts_with(&prefix),
+            "expected client-go ErrConn prefix `{prefix}`, got: {formatted}"
+        );
+        assert!(
+            formatted
+                .to_ascii_lowercase()
+                .contains("connection refused"),
+            "expected root cause (`connection refused`) in formatted error, got: {formatted}"
+        );
+
+        let status = tonic::Status::unavailable("remote node shutting down");
+        let status_formatted = format_tidb_conn_err(&addr, &status).to_string();
+        assert!(
+            status_formatted.starts_with(&prefix),
+            "expected client-go ErrConn prefix `{prefix}`, got: {status_formatted}"
+        );
+        assert!(
+            status_formatted.contains("remote node shutting down"),
+            "expected status message in formatted error, got: {status_formatted}"
         );
     }
 }

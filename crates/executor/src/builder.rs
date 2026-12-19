@@ -3294,8 +3294,7 @@ impl ExecutorBuilder {
 ///
 /// Uses [`table_reader_schema`] instead of mutating `v`'s schema (exception A3: shared plans
 /// are immutable). Static partitioned tables stop at `blocked("EXC.B", ...)` (B1).
-/// TiDB cluster memory table `User` identity propagation is omitted (`User` is D04.1).
-// go: buildNoRangeTableReader L2 (read-only table_reader_schema per A3; static partition blocked-by:EXC.B (B1); cluster table User is D04.1)
+// go: buildNoRangeTableReader L2 (read-only table_reader_schema per A3; static partition blocked-by:EXC.B (B1))
 pub async fn build_no_range_table_reader(
     b: &mut ExecutorBuilder,
     sctx: &mut dyn SessionContext,

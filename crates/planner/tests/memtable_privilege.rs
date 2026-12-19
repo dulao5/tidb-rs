@@ -140,14 +140,6 @@ fn try_build(
     builder.build(&mut ctx, &stmt).map(|_| ())
 }
 
-/// Builds `sql` as `user` holding the global privileges `privs`; the build's error.
-fn build_err(tables: &Arc<MemIs>, sql: &str, user: &str, privs: PrivilegeType) -> Error {
-    match try_build(tables, sql, user, privs) {
-        Ok(()) => panic!("{sql}: the memory table read is a boundary stub"),
-        Err(e) => e,
-    }
-}
-
 #[test]
 fn cluster_memtables_check_privileges_before_the_stub() {
     let tables = mem_tables();
