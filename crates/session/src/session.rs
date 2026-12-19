@@ -3310,6 +3310,91 @@ impl SessionContext for SessionCore {
         }
         .boxed()
     }
+    // glue: D12.12 SHOW6b Domain::fetch_column_stats_usage hook for SHOW COLUMN_STATS_USAGE
+    fn fetch_column_stats_usage(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::ColumnStatsUsageEntry>, Error>> {
+        let domain = self.get_domain();
+        async move {
+            match domain {
+                Some(d) => {
+                    let rows = d.fetch_column_stats_usage().await?;
+                    Ok(rows
+                        .into_iter()
+                        .map(|r| tidb_executor::glue::ColumnStatsUsageEntry {
+                            table_id: r.table_id,
+                            column_id: r.column_id,
+                            last_used_at_utc: r.last_used_at_utc,
+                            last_analyzed_at_utc: r.last_analyzed_at_utc,
+                        })
+                        .collect())
+                }
+                None => Ok(Vec::new()),
+            }
+        }
+        .boxed()
+    }
+    // glue: D12.12 SHOW6b Domain::fetch_show_create_user hook for SHOW CREATE USER
+    fn fetch_show_create_user<'a>(
+        &'a mut self,
+        user: &'a str,
+        host: &'a str,
+    ) -> BoxFuture<'a, Result<Option<tidb_executor::glue::ShowCreateUserEntry>, Error>> {
+        let domain = self.get_domain();
+        async move {
+            match domain {
+                Some(d) => {
+                    let row = d.fetch_show_create_user(user, host).await?;
+                    Ok(row.map(|r| tidb_executor::glue::ShowCreateUserEntry {
+                        plugin: r.plugin,
+                        account_locked: r.account_locked,
+                        user_attributes_metadata: r.user_attributes_metadata,
+                        token_issuer: r.token_issuer,
+                        password_reuse_history: r.password_reuse_history,
+                        password_reuse_time: r.password_reuse_time,
+                        password_expired: r.password_expired,
+                        password_lifetime: r.password_lifetime,
+                        failed_login_attempts: r.failed_login_attempts,
+                        password_lock_time_days: r.password_lock_time_days,
+                        authentication_string: r.authentication_string,
+                        max_user_connections: r.max_user_connections,
+                        global_priv_json: r.global_priv_json,
+                    }))
+                }
+                None => Ok(None),
+            }
+        }
+        .boxed()
+    }
+    // glue: D12.12 SHOW6b Domain::fetch_binding_cache_status hook for SHOW BINDING_CACHE STATUS
+    fn fetch_binding_cache_status(&mut self) -> BoxFuture<'_, Result<(i64, i64, i64, i64), Error>> {
+        let domain = self.get_domain();
+        async move {
+            match domain {
+                Some(d) => d.fetch_binding_cache_status().await,
+                None => {
+                    let cap = tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    Ok((0, 0, 0, cap))
+                }
+            }
+        }
+        .boxed()
+    }
+    // glue: D12.12 SHOW6b Domain::get_snapshot_info_schema hook for SHOW TABLE STATUS
+    fn get_snapshot_info_schema(
+        &mut self,
+        snapshot_ts: u64,
+    ) -> BoxFuture<'_, Result<Option<InfoSchemaRef>, Error>> {
+        let domain = self.get_domain();
+        async move {
+            match domain {
+                Some(d) => d.get_snapshot_info_schema(snapshot_ts).await.map(Some),
+                None => Ok(None),
+            }
+        }
+        .boxed()
+    }
     // glue: D12.13 CSD1 infosync.GetAllServerInfo hook for INFORMATION_SCHEMA.TIDB_SERVERS_INFO
     fn fetch_all_server_info(
         &mut self,

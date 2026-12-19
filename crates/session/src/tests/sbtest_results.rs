@@ -7111,3 +7111,568 @@ fn csd6_cluster_and_tidb_servers_info_uncorrelated_subqueries() {
     .unwrap();
     assert_eq!(rows, vec![vec!["1"]]);
 }
+
+#[test]
+fn show6b_catalog_priv_binding_stats_end_to_end() {
+    use tidb_base::mysql::{AllPrivMask, ConfigPriv, SelectPriv, TypeLonglong, TypeVarchar};
+    use tidb_infoschema::infoschema_v2::TableItem;
+    use tidb_infoschema::tables::table_from_meta;
+    use tidb_model::{
+        ColumnInfo, DBInfo, PlacementSettings, PolicyInfo, ResourceGroupInfo,
+        ResourceGroupSettings, StatePublic, TableCacheStatusDisable, TableInfo, TableInfoVersion5,
+        ViewInfo,
+    };
+    use tidb_parser::auth::UserIdentity;
+    use tidb_parser::model::{AlgorithmUndefined, CIStr, SecurityDefiner};
+    use tidb_privilege::{
+        DbRecord, Handle as PrivHandle, MySQLPrivilege, TablesPrivRecord, UserPrivileges,
+        UserRecord,
+    };
+    use tidb_statistics::handle::new_handle as new_stats_handle;
+    use tidb_statistics::table::{ExtendedStatsColl, ExtendedStatsItem, Table as StatsTable};
+    use tidb_types::field_type::new_field_type;
+
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+
+    // Build InfoSchema with 2 base tables (`zeta`, `alpha`), 1 view (`v_beta`),
+    // 1 placement policy (`p1`), and 1 resource group (`rg1`).
+    let data = tidb_infoschema::new_data();
+    let mut db_test = DBInfo {
+        id: 1,
+        name: CIStr::new("test"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    let mut id_ft = new_field_type(TypeLonglong);
+    id_ft.set_flen(20);
+    let mut name_ft = new_field_type(TypeVarchar);
+    name_ft.set_flen(64);
+    name_ft.set_charset("utf8mb4");
+    name_ft.set_collate("utf8mb4_bin");
+
+    let mk_tbl = |id: i64, name: &str, comment: &str| TableInfo {
+        id,
+        name: CIStr::new(name),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        comment: comment.into(),
+        columns: Some(vec![
+            Arc::new(ColumnInfo {
+                id: 1,
+                name: CIStr::new("id"),
+                offset: 0,
+                field_type: id_ft.clone(),
+                state: StatePublic,
+                ..Default::default()
+            }),
+            Arc::new(ColumnInfo {
+                id: 2,
+                name: CIStr::new("name"),
+                offset: 1,
+                field_type: name_ft.clone(),
+                state: StatePublic,
+                ..Default::default()
+            }),
+        ]),
+        state: StatePublic,
+        version: TableInfoVersion5,
+        table_cache_status_type: TableCacheStatusDisable,
+        ..Default::default()
+    };
+    let tbl_zeta = Arc::new(mk_tbl(101, "zeta", "z-comment"));
+    let tbl_alpha = Arc::new(mk_tbl(102, "alpha", "a-comment"));
+    let tbl_view = Arc::new(TableInfo {
+        id: 103,
+        name: CIStr::new("v_beta"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        columns: Some(vec![Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("id"),
+            offset: 0,
+            field_type: id_ft.clone(),
+            state: StatePublic,
+            ..Default::default()
+        })]),
+        view: Some(Box::new(ViewInfo {
+            algorithm: AlgorithmUndefined,
+            security: SecurityDefiner,
+            select_stmt: "SELECT 1 AS id".into(),
+            ..Default::default()
+        })),
+        state: StatePublic,
+        version: TableInfoVersion5,
+        ..Default::default()
+    });
+
+    let tbl_stats_meta = Arc::new(mk_tbl(201, "stats_meta", ""));
+    let mut db_mysql = DBInfo {
+        id: 2,
+        name: CIStr::new("mysql"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db_mysql.deprecated.tables = Some(vec![Arc::clone(&tbl_stats_meta)]);
+
+    db_test.deprecated.tables = Some(vec![
+        Arc::clone(&tbl_zeta),
+        Arc::clone(&tbl_alpha),
+        Arc::clone(&tbl_view),
+    ]);
+    let mut b = tidb_infoschema::new_builder(None, None, Arc::clone(&data));
+    rt.block_on(b.init_with_db_infos(
+        vec![db_test, db_mysql],
+        vec![PolicyInfo {
+            id: 1,
+            name: CIStr::new("p1"),
+            placement_settings: Some(Box::new(PlacementSettings {
+                followers: 2,
+                ..Default::default()
+            })),
+            state: StatePublic,
+        }],
+        vec![ResourceGroupInfo {
+            id: 1,
+            name: CIStr::new("rg1"),
+            resource_group_settings: Some(Box::new(ResourceGroupSettings {
+                ru_rate: 500,
+                priority: tidb_parser::model::MediumPriorityValue,
+                ..Default::default()
+            })),
+            state: StatePublic,
+        }],
+        2,
+    ))
+    .unwrap();
+    for tbl in [&tbl_zeta, &tbl_alpha, &tbl_view] {
+        let t = table_from_meta(
+            tidb_infoschema::autoid::new_allocators_from_tbl_info(None, 1, tbl),
+            Arc::clone(tbl),
+        )
+        .unwrap();
+        data.add(
+            TableItem {
+                db_name: CIStr::new("test"),
+                db_id: 1,
+                table_name: tbl.name.clone(),
+                table_id: tbl.id,
+                schema_version: 2,
+                tomb: false,
+            },
+            t,
+        );
+    }
+    let t_sm = table_from_meta(
+        tidb_infoschema::autoid::new_allocators_from_tbl_info(None, 2, &tbl_stats_meta),
+        Arc::clone(&tbl_stats_meta),
+    )
+    .unwrap();
+    data.add(
+        TableItem {
+            db_name: CIStr::new("mysql"),
+            db_id: 2,
+            table_name: tbl_stats_meta.name.clone(),
+            table_id: tbl_stats_meta.id,
+            schema_version: 2,
+            tomb: false,
+        },
+        t_sm,
+    );
+    let is = Arc::new(rt.block_on(b.build(2)));
+    let col_names = |cs: &[Col]| -> Vec<String> { cs.iter().map(|c| c.name.clone()).collect() };
+
+    let store = MockStore::new(10);
+    let mut s = Session::with_store(
+        Dialect::MySQL,
+        Box::new(Defaults),
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Arc::clone(&store) as Arc<dyn Oracle>,
+    );
+    s.set_domain_info_schema(Arc::clone(&is));
+    s.vars_mut().current_db = "test".to_owned();
+
+    // 1. SHOW ENGINES
+    let (cols, rows) = run_text(&mut s, "SHOW ENGINES").unwrap();
+    assert_eq!(
+        col_names(&cols),
+        vec![
+            "Engine",
+            "Support",
+            "Comment",
+            "Transactions",
+            "XA",
+            "Savepoints"
+        ]
+    );
+    assert_eq!(
+        rows,
+        vec![vec![
+            "InnoDB",
+            "DEFAULT",
+            "Supports transactions, row-level locking, and foreign keys",
+            "YES",
+            "YES",
+            "YES",
+        ]]
+    );
+
+    // 2. SHOW TABLE STATUS (ORDER BY table_name utf8mb4_bin, IFNULL(checksum,'') == "", VIEW NULL cols, LIKE, ErrBadDB)
+    let (cols, rows) = run_text(&mut s, "SHOW TABLE STATUS").unwrap();
+    assert_eq!(cols.len(), 18);
+    assert_eq!(cols[0].name, "Name");
+    assert_eq!(cols[15].name, "Checksum");
+    let names: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
+    assert_eq!(names, vec!["alpha", "v_beta", "zeta"]);
+    // IFNULL(checksum, '') must be empty string "", NOT "NULL"
+    assert_eq!(rows[0][15], "");
+    assert_eq!(rows[0][17], "a-comment");
+    assert_eq!(rows[1][1], "NULL"); // VIEW Engine is NULL
+    assert_eq!(rows[1][15], ""); // IFNULL(checksum, '') on VIEW is ""
+    assert_eq!(rows[1][17], "VIEW");
+    assert_eq!(rows[2][17], "z-comment");
+
+    let (_, rows_like) = run_text(&mut s, "SHOW TABLE STATUS LIKE 'a%'").unwrap();
+    assert_eq!(rows_like.len(), 1);
+    assert_eq!(rows_like[0][0], "alpha");
+
+    let run_err = |s: &mut Session, sql: &str| {
+        let started = block_on(s.execute_stmt(parse(sql), sql));
+        exec_error(s, started)
+    };
+
+    let err_bad_db = run_err(&mut s, "SHOW TABLE STATUS FROM no_such_db");
+    assert!(
+        err_bad_db.to_string().contains("Unknown database"),
+        "expected ErrBadDB, got: {err_bad_db}"
+    );
+
+    // 2b. SHOW TABLE STATUS per-table privilege filtering (current user only sees granted table)
+    let mut mp = MySQLPrivilege::new();
+    mp.add_user(UserRecord::new(
+        "%",
+        "limited",
+        tidb_base::mysql::PrivilegeType(0),
+    ));
+    mp.add_table_priv(TablesPrivRecord::new(
+        "limited", "%", "test", "alpha", SelectPriv,
+    ));
+    mp.add_db(DbRecord::new(
+        "limited",
+        "%",
+        "test",
+        tidb_base::mysql::PrivilegeType(0),
+    ));
+    let priv_handle = Arc::new(PrivHandle::new(mp));
+    let limited_priv = Arc::new(UserPrivileges::new(
+        "limited",
+        "%",
+        Arc::clone(&priv_handle),
+    ));
+    s.set_privilege_manager(Some(limited_priv));
+    s.vars_mut().user = Some(UserIdentity {
+        username: "limited".into(),
+        hostname: "%".into(),
+        auth_username: "limited".into(),
+        auth_hostname: "%".into(),
+        ..Default::default()
+    });
+    let (_, rows_priv) = run_text(&mut s, "SHOW TABLE STATUS").unwrap();
+    let priv_names: Vec<&str> = rows_priv.iter().map(|r| r[0].as_str()).collect();
+    assert_eq!(priv_names, vec!["alpha"]);
+
+    // 2c. SHOW CONFIG without CONFIG priv -> 1227 Access denied
+    let err_cfg = run_err(&mut s, "SHOW CONFIG");
+    assert!(
+        err_cfg.to_string().contains("CONFIG"),
+        "expected CONFIG access denied, got: {err_cfg}"
+    );
+
+    // 2d. SHOW CREATE USER without SELECT on mysql.user -> 1142 table access denied
+    let err_cu_priv = run_err(&mut s, "SHOW CREATE USER 'root'@'%'");
+    assert!(
+        err_cu_priv.to_string().contains("SELECT command denied"),
+        "expected SELECT command denied, got: {err_cu_priv}"
+    );
+
+    // Restore root privs for remaining checks.
+    let mut mp_root = MySQLPrivilege::new();
+    mp_root.add_user(UserRecord::new("%", "root", AllPrivMask | ConfigPriv));
+    let root_handle = Arc::new(PrivHandle::new(mp_root));
+    let root_priv = Arc::new(UserPrivileges::new("root", "%", Arc::clone(&root_handle)));
+    s.set_privilege_manager(Some(root_priv));
+    s.vars_mut().user = Some(UserIdentity {
+        username: "root".into(),
+        hostname: "%".into(),
+        auth_username: "root".into(),
+        auth_hostname: "%".into(),
+        ..Default::default()
+    });
+
+    // Missing user in SHOW CREATE USER -> 1396 ErrCannotUser
+    let err_no_user = run_err(&mut s, "SHOW CREATE USER 'ghost'@'%'");
+    assert!(
+        err_no_user
+            .to_string()
+            .contains("Operation SHOW CREATE USER failed"),
+        "expected ErrCannotUser, got: {err_no_user}"
+    );
+
+    // 3. SHOW CREATE PLACEMENT POLICY & SHOW CREATE RESOURCE GROUP
+    let (cols, rows) = run_text(&mut s, "SHOW CREATE PLACEMENT POLICY p1").unwrap();
+    assert_eq!(col_names(&cols), vec!["Policy", "Create Policy"]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], "p1");
+    assert_eq!(rows[0][1], "CREATE PLACEMENT POLICY `p1` FOLLOWERS=2");
+
+    let err_pol = run_err(&mut s, "SHOW CREATE PLACEMENT POLICY no_pol");
+    assert!(
+        err_pol.to_string().contains("no_pol"),
+        "expected ErrPlacementPolicyNotExists, got: {err_pol}"
+    );
+
+    let (cols, rows) = run_text(&mut s, "SHOW CREATE RESOURCE GROUP rg1").unwrap();
+    assert_eq!(
+        col_names(&cols),
+        vec!["Resource_Group", "Create Resource Group"]
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], "rg1");
+    assert!(
+        rows[0][1].starts_with("CREATE RESOURCE GROUP `rg1` RU_PER_SEC=500"),
+        "unexpected resource group DDL: {}",
+        rows[0][1]
+    );
+
+    let err_rg = run_err(&mut s, "SHOW CREATE RESOURCE GROUP no_rg");
+    assert!(
+        err_rg.to_string().contains("no_rg"),
+        "expected ErrResourceGroupNotExists, got: {err_rg}"
+    );
+
+    // 4. SHOW BINDING_CACHE STATUS
+    let (cols, rows) = run_text(&mut s, "SHOW BINDING_CACHE STATUS").unwrap();
+    assert_eq!(
+        col_names(&cols),
+        vec![
+            "bindings_in_cache",
+            "bindings_in_table",
+            "memory_usage",
+            "memory_quota"
+        ]
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], "0");
+    assert_eq!(rows[0][1], "0");
+    assert_eq!(rows[0][2], "0 Bytes");
+    assert_eq!(rows[0][3], "64 MB");
+
+    // 5. Stats SHOW statements: STATS_META, STATS_HEALTHY, STATS_EXTENDED, HISTOGRAMS_IN_FLIGHT, ANALYZE STATUS, COLUMN_STATS_USAGE
+    //    plus SHOW TABLE STATUS SnapshotTS > txn.StartTS precedence via Domain.
+    //    Save & restore `GetExternalTimestamp` because `tidb_domain::new_domain` installs a
+    //    weak-ref closure tied to `store`.
+    struct ExtTsRestore(Option<Arc<dyn Fn() -> Result<u64, Error> + Send + Sync>>);
+    impl Drop for ExtTsRestore {
+        fn drop(&mut self) {
+            *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() = self.0.take();
+        }
+    }
+    let _ext_ts_restore = ExtTsRestore(
+        tidb_sessionctx::variable::hook_state::GetExternalTimestamp
+            .read()
+            .clone(),
+    );
+    let dom = Arc::new(tidb_domain::new_domain(
+        Arc::clone(&store) as Arc<dyn Storage>
+    ));
+    dom.info_cache().insert(Arc::clone(&is), 100);
+    dom.bind_info_cache().store(Default::default());
+    let stats_ic = Arc::new(tidb_infoschema::new_cache(None, 16));
+    stats_ic.insert(Arc::clone(&is), 0);
+    let reader: Arc<dyn tidb_statistics::handle::storage_read::StatsStorageReader> =
+        Arc::new(tidb_domain::DomainStatsStorageReader::new(
+            Arc::clone(&store) as Arc<dyn Storage>,
+            stats_ic,
+            dom.meta_read_policy(),
+        ));
+    let stats_handle = new_stats_handle(std::time::Duration::from_secs(0), reader, None).unwrap();
+    let mut ext = ExtendedStatsColl {
+        last_update_version: 450000000000000000,
+        ..Default::default()
+    };
+    ext.stats.insert(
+        "s_corr".into(),
+        Arc::new(ExtendedStatsItem {
+            col_ids: vec![1, 2],
+            tp: 2, // correlation
+            scalar_vals: 0.75,
+            string_vals: String::new(),
+        }),
+    );
+    ext.stats.insert(
+        "s_dropped".into(),
+        Arc::new(ExtendedStatsItem {
+            col_ids: vec![1, 999], // dropped column -> skipped
+            tp: 2,
+            scalar_vals: 0.5,
+            string_vals: String::new(),
+        }),
+    );
+    let mut st_alpha = StatsTable {
+        version: 450000000000000000,
+        last_analyze_version: 450000000000000000,
+        extended_stats: Some(Arc::new(ext)),
+        ..Default::default()
+    };
+    st_alpha.hist_coll.physical_id = 102;
+    st_alpha.hist_coll.pseudo = false;
+    st_alpha.hist_coll.realtime_count = 1000;
+    st_alpha.hist_coll.modify_count = 200;
+    stats_handle.stats_cache().put(102, Arc::new(st_alpha));
+
+    // Unanalyzed non-pseudo table (`last_analyze_version == 0` -> Last_analyze_time is NULL,
+    // Healthy is 0 per Go `Table.GetStatsHealthy`)
+    let mut st_zeta = StatsTable {
+        version: 450000000000000000,
+        ..Default::default()
+    };
+    st_zeta.hist_coll.physical_id = 101;
+    st_zeta.hist_coll.pseudo = false;
+    st_zeta.hist_coll.realtime_count = 50;
+    st_zeta.hist_coll.modify_count = 10;
+    stats_handle.stats_cache().put(101, Arc::new(st_zeta));
+    dom.set_stats_handle(Some(Arc::clone(&stats_handle)));
+
+    // Register a historical snapshot InfoSchema at snapshot_ts=50 containing ONLY `alpha`,
+    // and verify `SnapshotTS > txn.StartTS` precedence in `SHOW TABLE STATUS`.
+    let snap_data = tidb_infoschema::new_data();
+    let mut snap_db = DBInfo {
+        id: 1,
+        name: CIStr::new("test"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    snap_db.deprecated.tables = Some(vec![Arc::clone(&tbl_alpha)]);
+    let mut snap_b = tidb_infoschema::new_builder(None, None, Arc::clone(&snap_data));
+    rt.block_on(snap_b.init_with_db_infos(vec![snap_db], vec![], vec![], 1))
+        .unwrap();
+    let snap_t = table_from_meta(
+        tidb_infoschema::autoid::new_allocators_from_tbl_info(None, 1, &tbl_alpha),
+        Arc::clone(&tbl_alpha),
+    )
+    .unwrap();
+    snap_data.add(
+        TableItem {
+            db_name: CIStr::new("test"),
+            db_id: 1,
+            table_name: tbl_alpha.name.clone(),
+            table_id: tbl_alpha.id,
+            schema_version: 1,
+            tomb: false,
+        },
+        snap_t,
+    );
+    let snap_is = Arc::new(rt.block_on(snap_b.build(1)));
+    dom.info_cache().insert(snap_is, 50);
+    s.set_domain(Some(dom));
+
+    s.vars_mut().snapshot_ts = 50;
+    let (_, snap_rows) = run_text(&mut s, "SHOW TABLE STATUS").unwrap();
+    let snap_names: Vec<&str> = snap_rows.iter().map(|r| r[0].as_str()).collect();
+    assert_eq!(
+        snap_names,
+        vec!["alpha"],
+        "SHOW TABLE STATUS must honor SnapshotTS=50 historical InfoSchema"
+    );
+    s.vars_mut().snapshot_ts = 0;
+
+    let (cols, rows) = run_text(&mut s, "SHOW STATS_META").unwrap();
+    assert_eq!(
+        col_names(&cols),
+        vec![
+            "Db_name",
+            "Table_name",
+            "Partition_name",
+            "Update_time",
+            "Modify_count",
+            "Row_count",
+            "Last_analyze_time"
+        ]
+    );
+    assert_eq!(rows.len(), 2);
+    let alpha_meta = rows.iter().find(|r| r[1] == "alpha").unwrap();
+    assert_eq!(alpha_meta[4], "200");
+    assert_eq!(alpha_meta[5], "1000");
+    assert_ne!(alpha_meta[6], "NULL");
+    let zeta_meta = rows.iter().find(|r| r[1] == "zeta").unwrap();
+    assert_eq!(zeta_meta[6], "NULL");
+
+    let (cols, mut rows) = run_text(&mut s, "SHOW STATS_HEALTHY").unwrap();
+    assert_eq!(
+        col_names(&cols),
+        vec!["Db_name", "Table_name", "Partition_name", "Healthy"]
+    );
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![
+            vec!["test", "alpha", "", "80"],
+            vec!["test", "zeta", "", "0"],
+        ]
+    );
+
+    let (cols, rows) = run_text(&mut s, "SHOW STATS_EXTENDED").unwrap();
+    assert_eq!(
+        col_names(&cols),
+        vec![
+            "Db_name",
+            "Table_name",
+            "Stats_name",
+            "Column_names",
+            "Stats_type",
+            "Stats_val",
+            "Last_update_version"
+        ]
+    );
+    assert_eq!(
+        rows,
+        vec![vec![
+            "test",
+            "alpha",
+            "s_corr",
+            "[id,name]",
+            "correlation",
+            "0.750000",
+            "450000000000000000",
+        ]]
+    );
+
+    let (cols, rows) = run_text(&mut s, "SHOW HISTOGRAMS_IN_FLIGHT").unwrap();
+    assert_eq!(col_names(&cols), vec!["HistogramsInFlight"]);
+    assert_eq!(rows, vec![vec!["0"]]);
+
+    let (cols, rows) = run_text(&mut s, "SHOW ANALYZE STATUS").unwrap();
+    assert_eq!(cols.len(), 14);
+    assert_eq!(cols[0].name, "Table_schema");
+    assert!(rows.is_empty());
+
+    let (cols, rows) = run_text(&mut s, "SHOW COLUMN_STATS_USAGE").unwrap();
+    assert_eq!(
+        col_names(&cols),
+        vec![
+            "Db_name",
+            "Table_name",
+            "Partition_name",
+            "Column_name",
+            "Last_used_at",
+            "Last_analyzed_at"
+        ]
+    );
+    assert!(rows.is_empty());
+}

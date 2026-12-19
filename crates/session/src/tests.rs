@@ -405,7 +405,8 @@ impl Storage for MockStore {
         "mock".into()
     }
     fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
-        unimplemented!()
+        let ver = self.next.load(SeqCst).max(1);
+        Box::pin(async move { Ok(Version { ver }) })
     }
     fn name(&self) -> String {
         "mock".into()

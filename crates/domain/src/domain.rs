@@ -2333,6 +2333,50 @@ impl Domain {
         crate::analyze_jobs::load_analyze_jobs(&self.store, &self.info_cache, &policy).await
     }
 
+    /// Scans `mysql.column_stats_usage` at a fresh TSO snapshot for `SHOW COLUMN_STATS_USAGE` (`D12.12 SHOW6b`).
+    // glue: D12.12 SHOW6b fresh mysql.column_stats_usage snapshot scan replacing ExecRows
+    pub async fn fetch_column_stats_usage(
+        &self,
+    ) -> Result<Vec<crate::column_stats_usage::ColumnStatsUsageRow>, Error> {
+        let policy = self.meta_read_policy();
+        crate::column_stats_usage::load_column_stats_usage(&self.store, &self.info_cache, &policy)
+            .await
+    }
+
+    /// Scans `mysql.user` and `mysql.global_priv` at a single fresh TSO snapshot for `SHOW CREATE USER` (`D12.12 SHOW6b`).
+    // glue: D12.12 SHOW6b fresh mysql.user + mysql.global_priv snapshot read replacing ExecRestrictedSQL
+    pub async fn fetch_show_create_user(
+        &self,
+        user: &str,
+        host: &str,
+    ) -> Result<Option<crate::user_attributes::ShowCreateUserRow>, Error> {
+        let policy = self.meta_read_policy();
+        crate::user_attributes::load_show_create_user(
+            &self.store,
+            &self.info_cache,
+            &policy,
+            user,
+            host,
+        )
+        .await
+    }
+
+    /// Refreshes global SQL bindings and returns `(bindings_in_cache, bindings_in_table, mem_usage_bytes, mem_capacity_bytes)`
+    /// for `SHOW BINDING_CACHE STATUS` (`D12.12 SHOW6b`).
+    // glue: D12.12 SHOW6b binding cache status snapshot
+    pub async fn fetch_binding_cache_status(&self) -> Result<(i64, i64, i64, i64), Error> {
+        self.reload_bind_info().await?;
+        let snap = self.bind_info_cache.load();
+        let mem_capacity = tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
+            .load(std::sync::atomic::Ordering::SeqCst);
+        Ok((
+            snap.enabled_count() as i64,
+            snap.raw_enabled_table_count(),
+            snap.mem_usage(),
+            mem_capacity,
+        ))
+    }
+
     /// Background loop that periodically reloads `mysql.bind_info` every `bind_info_lease`.
     // glue: D13.2 periodic mysql.bind_info loader (Option 2 fallback; full LoadBindInfoLoop is D13.2)
     async fn load_bind_info_loop(self: Arc<Self>) {

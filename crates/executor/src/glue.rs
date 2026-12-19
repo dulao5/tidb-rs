@@ -359,6 +359,66 @@ pub trait SessionContext: Send {
     fn fetch_analyze_jobs(&mut self) -> BoxFuture<'_, Result<Vec<AnalyzeJobEntry>, Error>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    /// Fresh-TSO scan of `mysql.column_stats_usage` for `SHOW COLUMN_STATS_USAGE` (`D12.12 SHOW6b`).
+    // glue: D12.12 SHOW6b Domain::fetch_column_stats_usage hook for ShowExec
+    fn fetch_column_stats_usage(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<ColumnStatsUsageEntry>, Error>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Fresh-TSO read of `mysql.user` and `mysql.global_priv` for `SHOW CREATE USER` (`D12.12 SHOW6b`).
+    // glue: D12.12 SHOW6b Domain::fetch_show_create_user hook for ShowExec
+    fn fetch_show_create_user<'a>(
+        &'a mut self,
+        _user: &'a str,
+        _host: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ShowCreateUserEntry>, Error>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Refreshes global SQL bindings and returns `(bindings_in_cache, bindings_in_table, mem_usage_bytes, mem_capacity_bytes)`
+    /// for `SHOW BINDING_CACHE STATUS` (`D12.12 SHOW6b`).
+    // glue: D12.12 SHOW6b Domain::fetch_binding_cache_status hook for ShowExec
+    fn fetch_binding_cache_status(&mut self) -> BoxFuture<'_, Result<(i64, i64, i64, i64), Error>> {
+        let cap = tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
+            .load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { Ok((0, 0, 0, cap)) })
+    }
+    /// Loads the historical [`InfoSchemaRef`] at `snapshot_ts` from the domain when present
+    /// (`SHOW TABLE STATUS` snapshot precedence: `SnapshotTS > txn.StartTS`).
+    // glue: D12.12 SHOW6b Domain::get_snapshot_info_schema hook for ShowExec.fetchShowTableStatus
+    fn get_snapshot_info_schema(
+        &mut self,
+        _snapshot_ts: u64,
+    ) -> BoxFuture<'_, Result<Option<InfoSchemaRef>, Error>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// One column stats usage row scanned from `mysql.column_stats_usage` (`D12.12 SHOW6b`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnStatsUsageEntry {
+    pub table_id: i64,
+    pub column_id: i64,
+    pub last_used_at_utc: Option<tidb_base::gostd::time::Time>,
+    pub last_analyzed_at_utc: Option<tidb_base::gostd::time::Time>,
+}
+
+/// One user + global_priv record read from `mysql.user` / `mysql.global_priv` for `SHOW CREATE USER` (`D12.12 SHOW6b`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShowCreateUserEntry {
+    pub plugin: String,
+    pub account_locked: String,
+    pub user_attributes_metadata: String,
+    pub token_issuer: String,
+    pub password_reuse_history: Option<u64>,
+    pub password_reuse_time: Option<u64>,
+    pub password_expired: String,
+    pub password_lifetime: Option<i64>,
+    pub failed_login_attempts: String,
+    pub password_lock_time_days: String,
+    pub authentication_string: String,
+    pub max_user_connections: i64,
+    pub global_priv_json: Option<String>,
 }
 
 /// One analyze job row scanned from `mysql.analyze_jobs` for `INFORMATION_SCHEMA.ANALYZE_STATUS`

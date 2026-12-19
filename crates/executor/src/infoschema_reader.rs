@@ -2823,6 +2823,117 @@ async fn data_for_analyze_status_helper(
     Ok(rows)
 }
 
+/// Computes `SHOW ANALYZE STATUS` rows by reusing [`data_for_analyze_status_helper`] (`D12.12 SHOW6b`).
+// glue: shared helper calling data_for_analyze_status_helper for ShowExec.fetchShowAnalyzeStatus
+pub(crate) async fn compute_analyze_status_rows(
+    analyze_jobs: Vec<AnalyzeJobEntry>,
+    is: InfoSchemaRef,
+    privilege_manager: Option<Arc<dyn PrivilegeManager>>,
+    active_roles: Vec<RoleIdentity>,
+    stats_handle: Option<Arc<StatsHandle>>,
+    time_zone: Arc<Location>,
+    store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+) -> Result<Vec<Vec<Datum>>, Error> {
+    let dummy_tbl = TableInfo {
+        name: CIStr::new(TableAnalyzeStatus),
+        ..Default::default()
+    };
+    let mut retriever = MemTableRetriever::new(
+        Arc::new(dummy_tbl),
+        Vec::new(),
+        None,
+        is,
+        privilege_manager,
+        active_roles,
+        stats_handle,
+        time_zone,
+        None,
+        false,
+        None,
+    )
+    .with_storage(store, None)
+    .with_analyze_jobs(Some(analyze_jobs));
+    data_for_analyze_status_helper(&mut retriever).await
+}
+
+/// Computes `SHOW TABLE STATUS` rows for `db_name` by reusing [`MemTableRetriever::set_data_from_one_table`]
+/// (`D12.12 SHOW6b`), projecting the 18 `SHOW TABLE STATUS` columns with `IFNULL(checksum, '')`
+/// and sorting by `table_name` (`ORDER BY table_name` under `utf8mb4_bin`).
+// glue: shared helper projecting INFORMATION_SCHEMA.TABLES rows for ShowExec.fetchShowTableStatus
+pub(crate) async fn compute_table_status_rows(
+    is: InfoSchemaRef,
+    db_name: &CIStr,
+    privilege_manager: Option<Arc<dyn PrivilegeManager>>,
+    active_roles: Vec<RoleIdentity>,
+    stats_handle: Option<Arc<StatsHandle>>,
+    time_zone: Arc<Location>,
+) -> Result<Vec<Vec<Datum>>, Error> {
+    let schema = is
+        .schema_by_name(db_name)
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| db_name.clone());
+    let tables = is
+        .schema_table_infos(Ctx::background(), &schema)
+        .await?
+        .unwrap_or_default();
+    let dummy_tbl = TableInfo {
+        name: CIStr::new(TableTables),
+        ..Default::default()
+    };
+    let retriever = MemTableRetriever::new(
+        Arc::new(dummy_tbl),
+        Vec::new(),
+        None,
+        is,
+        privilege_manager,
+        active_roles,
+        stats_handle,
+        time_zone,
+        None,
+        false,
+        None,
+    );
+    retriever.update_stats_cache_if_need(&tables).await;
+    let mut raw_rows = Vec::with_capacity(tables.len());
+    for tbl in &tables {
+        retriever.set_data_from_one_table(&schema, tbl, &mut raw_rows);
+    }
+    let mut out = Vec::with_capacity(raw_rows.len());
+    for mut row in raw_rows {
+        if row.len() < 21 {
+            continue;
+        }
+        let checksum = if row[18].is_null() {
+            str_datum("")
+        } else {
+            std::mem::take(&mut row[18])
+        };
+        out.push(vec![
+            std::mem::take(&mut row[2]),  // table_name
+            std::mem::take(&mut row[4]),  // engine
+            std::mem::take(&mut row[5]),  // version
+            std::mem::take(&mut row[6]),  // row_format
+            std::mem::take(&mut row[7]),  // table_rows
+            std::mem::take(&mut row[8]),  // avg_row_length
+            std::mem::take(&mut row[9]),  // data_length
+            std::mem::take(&mut row[10]), // max_data_length
+            std::mem::take(&mut row[11]), // index_length
+            std::mem::take(&mut row[12]), // data_free
+            std::mem::take(&mut row[13]), // auto_increment
+            std::mem::take(&mut row[14]), // create_time
+            std::mem::take(&mut row[15]), // update_time
+            std::mem::take(&mut row[16]), // check_time
+            std::mem::take(&mut row[17]), // table_collation
+            checksum,                     // IFNULL(checksum, '')
+            std::mem::take(&mut row[19]), // create_options
+            std::mem::take(&mut row[20]), // table_comment
+        ]);
+    }
+    // `information_schema.tables.table_name` uses `utf8mb4_bin` collation.
+    out.sort_by(|a, b| a[0].get_bytes().cmp(b[0].get_bytes()));
+    Ok(out)
+}
+
 /// `getRemainDurationForAnalyzeStatusHelper` (`pkg/executor/infoschema_reader.go:2613-2656`).
 // go: getRemainDurationForAnalyzeStatusHelper L2 (direct PD region-stats + KV record count fallback replacing internal COUNT(*), N2)
 async fn get_remain_duration_for_analyze_status_helper(
