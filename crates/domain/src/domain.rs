@@ -50,7 +50,10 @@ use tidb_infoschema::builder::{
 };
 use tidb_infoschema::infoschema_v2::{IncompatibleTableEntry, is_special_db};
 use tidb_infoschema::meta::{self, Mutator};
-use tidb_infoschema::{InfoCache, InfoSchemaV2, new_builder, new_cache, new_data};
+use tidb_infoschema::table::TableCacheRuntime;
+use tidb_infoschema::{
+    Factory, InfoCache, InfoSchemaV2, new_builder, new_cache, new_data, table_cache_factory,
+};
 use tidb_kv::kv::{Snapshot, Storage};
 use tidb_kv::version::new_version;
 use tidb_model::{
@@ -71,6 +74,7 @@ use tidb_statistics::handle::{Handle as StatsHandle, InfoSchemaProvider, new_han
 use tidb_systable::sysvar_cache::SysVarCache;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::bind_info::{BindInfoCache, load_bind_info_snapshot_with_loc, parse_bind_info_lease};
 use crate::infosync::{InfoSyncer, ReportInterval, TopologyTimeToRefresh};
@@ -364,6 +368,11 @@ pub struct Domain {
     /// Singleflight channel for detached external-TS schema-lag reloads so `N` concurrent
     /// callers coalesce onto 1 reload and a caller timeout never cancels `Domain::reload()`.
     external_reload_flight: Mutex<Option<watch::Receiver<bool>>>,
+    /// Control-plane runtime injected into cached tables on InfoSchema load / SIEVE reload
+    /// (D06.4 part 2, `specs/D06.4-table/cached-table-spec.md` §3.3).
+    table_cache_runtime: RwLock<Option<Arc<TableCacheRuntime>>>,
+    /// Parent cancellation token cancelled on `Domain::close()` to stop all cached-table tasks.
+    table_cache_shutdown: CancellationToken,
 }
 
 /// `NewDomain`: constructs a [`Domain`] with the default 45 s schema lease
@@ -499,6 +508,8 @@ pub fn new_domain_with_lease_and_guard(
         last_l1_bootstrap_check: Mutex::new(None),
         last_l1_peer_check: Mutex::new(None),
         external_reload_flight: Mutex::new(None),
+        table_cache_runtime: RwLock::new(None),
+        table_cache_shutdown: CancellationToken::new(),
     };
     domain.init_domain_sys_vars();
     domain
@@ -561,6 +572,28 @@ impl Domain {
     // glue: Arc accessor for Domain.info_cache
     pub fn info_cache_arc(&self) -> Arc<InfoCache> {
         Arc::clone(&self.info_cache)
+    }
+
+    /// Returns the domain-level cached-table shutdown token (cancelled in [`Domain::close`]).
+    // glue: cached-table lifecycle shutdown token
+    pub fn table_cache_shutdown_token(&self) -> CancellationToken {
+        self.table_cache_shutdown.clone()
+    }
+
+    /// Installs the control-plane [`TableCacheRuntime`] passed to every `InfoSchema` [`Builder`]
+    /// and `InfoSchemaV2` SIEVE reload so cached tables initialize with `CachedTable::init`
+    /// (`specs/D06.4-table/cached-table-spec.md` §3.3).
+    // glue: install TableCacheRuntime for InfoSchema cached-table Factory
+    pub fn set_table_cache_runtime(&self, runtime: Arc<TableCacheRuntime>) {
+        *self.table_cache_runtime.write() = Some(runtime);
+    }
+
+    // glue: build InfoSchema cached-table Factory from installed TableCacheRuntime
+    fn table_cache_factory(&self) -> Option<Factory> {
+        self.table_cache_runtime
+            .read()
+            .as_ref()
+            .map(|rt| table_cache_factory(Arc::clone(rt)))
     }
 
     /// Returns this domain's [`SchemaValidator`].
@@ -1282,8 +1315,11 @@ impl Domain {
             let resource_groups = self.fetch_resource_groups(&full_m).await?;
             // Throwaway snapshot `Data` never enables live `kind="table"` gauge updates.
             let data = new_data();
-            let mut builder =
-                new_builder(Some(Arc::clone(&self.requirement)), None, Arc::clone(&data));
+            let mut builder = new_builder(
+                Some(Arc::clone(&self.requirement)),
+                self.table_cache_factory(),
+                Arc::clone(&data),
+            );
             builder.set_refuse_unknown_actions(true);
             builder
                 .init_with_db_infos(schemas, policies, resource_groups, needed_schema_version)
@@ -1418,7 +1454,11 @@ impl Domain {
         };
 
         let data = Arc::clone(&self.info_cache.data);
-        let mut builder = new_builder(Some(Arc::clone(&self.requirement)), None, Arc::clone(&data));
+        let mut builder = new_builder(
+            Some(Arc::clone(&self.requirement)),
+            self.table_cache_factory(),
+            Arc::clone(&data),
+        );
         builder.set_refuse_unknown_actions(true);
         if let Err(err) = builder
             .init_with_db_infos(schemas, policies, resource_groups, needed_schema_version)
@@ -1661,7 +1701,7 @@ impl Domain {
 
         let mut builder = new_builder(
             Some(Arc::clone(&self.requirement)),
-            None,
+            self.table_cache_factory(),
             Arc::clone(&self.info_cache.data),
         );
         let latest = self.info_cache.get_latest().ok_or_else(|| {
@@ -2118,6 +2158,10 @@ impl Domain {
             release_fn().await;
         }
         self.exit_tx.send_replace(true);
+        self.table_cache_shutdown.cancel();
+        if let Some(rt) = self.table_cache_runtime.read().as_ref() {
+            rt.shutdown();
+        }
         self.info_cache.set_gc_trigger(None);
         let mut handles: Vec<JoinHandle<()>> = [
             self.schema_loop_handle.lock().take(),
@@ -2331,6 +2375,13 @@ impl Domain {
     // go: Domain.StatsHandle L1
     pub fn stats_handle(&self) -> Option<Arc<StatsHandle>> {
         self.stats_handle.read().clone()
+    }
+
+    /// Replaces the statistics handle attached to this domain (used by tests to inject a
+    /// controlled `StatsStorageReader`).
+    // glue: test/setup setter for Domain.statsHandle
+    pub fn set_stats_handle(&self, handle: Option<Arc<StatsHandle>>) {
+        *self.stats_handle.write() = handle;
     }
 
     /// CreateStatsHandle creates and stores a read-only statistics handle backed by direct KV snapshots.

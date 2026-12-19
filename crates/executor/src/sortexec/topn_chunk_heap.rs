@@ -11,15 +11,18 @@
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::list::{List, RowPtr, RowPtrSize, new_list};
 use tidb_chunk::row::Row;
+use tidb_memory::sqlkiller::QueryInterrupted;
 use tidb_memory::tracker::{LabelForRowChunks, Tracker};
 use tidb_parser::types::FieldType;
 
 use super::heap::{self, Interface};
 use super::sort::SortKeys;
+use super::topn::TopNExec;
+use crate::exec::ExecCtx;
+use crate::internal::exec::executor::{self as exec, Executor, try_new_cache_chunk};
 
 /// topNChunkHeap implements heap.Interface.
 #[derive(Default)]
@@ -31,14 +34,20 @@ pub struct TopNChunkHeap {
     pub row_chunks: Option<List>,
     /// rowPointer store the chunk index and row index for each row.
     pub row_ptrs: Vec<RowPtr>,
+    /// Exact bytes currently consumed on `mem_tracker` for `row_ptrs` so `clear()` never
+    /// underflows `mem_tracker` when `init_ptrs_impl()` ran without `consume`.
+    tracked_ptr_bytes: i64,
 
     pub is_initialized: bool,
     pub is_row_ptrs_init: bool,
+    /// Set once `row_ptrs` has been sorted ascending so output-phase spill does not re-sort
+    /// across `idx` (preserving equal-key multiset ordering).
+    pub is_sorted: bool,
 
     pub mem_tracker: Option<Arc<Tracker>>,
 
     pub total_limit: u64,
-    pub idx: isize,
+    pub idx: usize,
 
     pub field_types: Vec<Arc<FieldType>>,
 }
@@ -46,7 +55,7 @@ pub struct TopNChunkHeap {
 impl TopNChunkHeap {
     /// Go takes the executor for its return types, chunk sizes and `compareRow`, and the
     /// `greaterRow` to use; here their values are passed (`keys` for both comparisons).
-    // go: topNChunkHeap.init L2 (the executor's values are passed; compareRow / greaterRow are the sort keys)
+    // go: topNChunkHeap.init L2 (the executor's values are passed; compareRow / greaterRow are the sort keys; detaches prior row_chunks tracker without resetting killer on re-init)
     #[allow(clippy::too_many_arguments)]
     pub fn init(
         &mut self,
@@ -56,9 +65,22 @@ impl TopNChunkHeap {
         keys: SortKeys,
         mem_tracker: &Arc<Tracker>,
         total_limit: u64,
-        idx: isize,
+        idx: usize,
         field_types: &[Arc<FieldType>],
     ) -> Result<(), Error> {
+        if let Some(old_list) = self.row_chunks.take() {
+            let _ = old_list.get_mem_tracker().detach_without_resetting_killer();
+        }
+        if self.tracked_ptr_bytes != 0
+            && let Some(old_tracker) = &self.mem_tracker
+        {
+            let _ = old_tracker.consume(-self.tracked_ptr_bytes);
+        }
+        self.tracked_ptr_bytes = 0;
+        self.row_ptrs.clear();
+        self.is_row_ptrs_init = false;
+        self.is_sorted = false;
+
         self.mem_tracker = Some(Arc::clone(mem_tracker));
 
         let row_chunks = new_list(
@@ -80,10 +102,11 @@ impl TopNChunkHeap {
         Ok(())
     }
 
-    // go: topNChunkHeap.initPtrs L2 (the tracker's error is returned [M-MEM])
+    // go: topNChunkHeap.initPtrs L2 (the tracker's error is returned; tracked_ptr_bytes updated before consume so clear() refunds bytes even if consume triggers an OOM error [M-MEM])
     pub fn init_ptrs(&mut self) -> Result<(), Error> {
-        self.tracker()
-            .consume((RowPtrSize as i64).wrapping_mul(self.chunks().len() as i64))?;
+        let delta = (RowPtrSize as i64).wrapping_mul(self.chunks().len() as i64);
+        self.tracked_ptr_bytes += delta;
+        self.tracker().consume(delta)?;
         self.init_ptrs_impl();
         Ok(())
     }
@@ -103,16 +126,24 @@ impl TopNChunkHeap {
         }
         self.row_ptrs = row_ptrs;
         self.is_row_ptrs_init = true;
+        self.is_sorted = false;
     }
 
-    // go: topNChunkHeap.clear L2 (the tracker's error is returned [M-MEM])
+    // go: topNChunkHeap.clear L2 (the tracker's error is returned; subtracts exact tracked_ptr_bytes to avoid negative drift [M-MEM])
     pub fn clear(&mut self) -> Result<(), Error> {
-        self.chunks_mut().clear()?;
-        self.tracker()
-            .consume(-(RowPtrSize as i64).wrapping_mul(self.row_ptrs.len() as i64))?;
+        if let Some(chunks) = self.row_chunks.as_mut() {
+            chunks.clear()?;
+        }
+        let tracked = std::mem::take(&mut self.tracked_ptr_bytes);
+        if tracked != 0
+            && let Some(tracker) = &self.mem_tracker
+        {
+            tracker.consume(-tracked)?;
+        }
         self.row_ptrs = Vec::new();
         self.is_row_ptrs_init = false;
         self.is_initialized = false;
+        self.is_sorted = false;
         self.idx = 0;
         Ok(())
     }
@@ -129,6 +160,7 @@ impl TopNChunkHeap {
         if greater {
             // Evict heap max, keep the next row.
             self.row_ptrs[0] = self.chunks_mut().append_row(new_row)?;
+            self.is_sorted = false;
             heap::fix(self, 0);
         }
         Ok(())
@@ -168,16 +200,17 @@ impl TopNChunkHeap {
         new_row_chunks
             .get_mem_tracker()
             .set_label(LabelForRowChunks)?;
-        self.tracker().replace_child(
+        let replace_res = self.tracker().replace_child(
             self.chunks().get_mem_tracker(),
             Some(new_row_chunks.get_mem_tracker()),
-        )?;
+        );
         self.row_chunks = Some(new_row_chunks);
+        replace_res?;
 
-        self.tracker()
-            .consume((RowPtrSize as i64).wrapping_mul(
-                (new_row_ptrs.len() as i64).wrapping_sub(self.row_ptrs.len() as i64),
-            ))?;
+        let delta = (RowPtrSize as i64)
+            .wrapping_mul((new_row_ptrs.len() as i64).wrapping_sub(self.row_ptrs.len() as i64));
+        self.tracked_ptr_bytes += delta;
+        self.tracker().consume(delta)?;
         self.row_ptrs = new_row_ptrs;
         Ok(())
     }
@@ -253,9 +286,53 @@ impl TopNChunkHeap {
     }
 }
 
-/// TestKillSignalInTopN is for test: it spills a heap after a kill signal and expects the
-/// kill error.
-// glue: stub of TestKillSignalInTopN, blocked-by:D01.10 (the test helper spills the heap to disk)
-pub fn test_kill_signal_in_top_n() -> Result<(), Error> {
-    Err(blocked("D01.10", "spilling the top-n heap to disk"))
+/// TestKillSignalInTopN is for test: it spills a heap after a kill signal and returns the
+/// resulting error (expected to be `ErrQueryInterrupted`).
+// go: TestKillSignalInTopN L2 (async ExecCtx + returns Result instead of Go *testing.T assertions)
+pub async fn test_kill_signal_in_top_n(
+    ctx: &ExecCtx,
+    topn_exec: &mut TopNExec,
+) -> Result<(), Error> {
+    exec::open(ctx, topn_exec).await?;
+    topn_exec.init_sort_keys_for_test()?;
+
+    let ret_types = topn_exec.ret_field_types().to_vec();
+    let init_cap = topn_exec.init_cap();
+    let max_chunk_size = topn_exec.max_chunk_size();
+    let keys = topn_exec.sort.sort_keys();
+    let mem_tracker = Arc::clone(
+        topn_exec
+            .sort
+            .mem_tracker
+            .as_ref()
+            .expect("Open made mem_tracker"),
+    );
+    let total_limit = topn_exec.limit.offset.saturating_add(topn_exec.limit.count);
+
+    let mut chk_heap = TopNChunkHeap::default();
+    // Offset of heap in worker should be 0, as we need to spill all data
+    chk_heap.init(
+        &ret_types,
+        init_cap,
+        max_chunk_size,
+        keys,
+        &mem_tracker,
+        total_limit,
+        0,
+        &ret_types,
+    )?;
+
+    let mut src_chk = try_new_cache_chunk(topn_exec.child_for_test());
+    exec::next(ctx, topn_exec.child_mut_for_test(), &mut src_chk).await?;
+    if src_chk.num_rows() > 0 {
+        chk_heap.chunks_mut().add(src_chk)?;
+    }
+
+    ctx.killer.send_kill_signal(QueryInterrupted);
+    let res = topn_exec
+        .spill_helper_for_test()
+        .spill_heap(&mut chk_heap, &ctx.killer);
+    let _ = chk_heap.clear();
+    let _ = exec::close(topn_exec).await;
+    res
 }

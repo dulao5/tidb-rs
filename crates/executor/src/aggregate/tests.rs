@@ -1529,10 +1529,10 @@ async fn hash_agg_parallel_on_single_thread_runtime_once() {
 }
 
 /// Converted parallel spill tests (Go `TestGetCorrectResult` & `TestFallBackAction` in
-/// `agg_spill_test.go`, spec §5.1 & §5.3):
+/// `agg_spill_test.go`, spec §5.1 & §5.3, `D01.10` SP7):
 /// 1. Tight soft limit triggers `ParallelAggSpillDiskAction` -> `needSpill` ->
-///    `HashAggExec.spill` returns `blocked-by:D01.10`, zero rows emitted, all workers exit,
-///    tracker returns to 0.
+///    `HashAggExec.spill` spills to disk and restores all 4,000 exact rows, workers exit,
+///    and memory/disk trackers return to 0.
 /// 2. Pre-consumed 80% of limit -> agg tracker < 20% -> fallback action fires instead of
 ///    spilling.
 #[tokio::test]
@@ -1573,13 +1573,15 @@ async fn hash_agg_parallel_spill_boundary_and_fallback_once() {
 
     let tps = child_types();
 
-    // 1. Trigger parallel spill -> blocked-by:D01.10, zero rows, workers exit, tracker == 0.
+    // 1. Trigger parallel spill -> spills to disk, restores exact 4,000 rows, trackers == 0.
     {
         let mut sctx = parallel_ctx(4, 4);
         let sess_tracker = new_tracker(1, 32 << 10);
         let stmt_tracker = new_tracker(2, -1);
+        let stmt_disk = new_tracker(3, -1);
         stmt_tracker.attach_to(&sess_tracker).unwrap();
         sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+        sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
         let ectx = exec_ctx(&sctx);
         let aggs = [
             desc(&sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false),
@@ -1598,15 +1600,34 @@ async fn hash_agg_parallel_spill_boundary_and_fallback_once() {
             e.parallel_agg_spill_action.as_ref().unwrap().get_priority(),
             DefSpillPriority
         );
-        let (out, err) = run_exec(&ectx, &mut e).await;
-        assert!(out.is_empty(), "must emit zero rows before spill error");
-        let err = err.expect("parallel spill must stop at D01.10 boundary");
-        assert_eq!(blocked_by(&err), Some("D01.10"), "{err}");
+        let (mut out, err) = run_exec(&ectx, &mut e).await;
+        assert!(err.is_none(), "parallel spill must succeed: {err:?}");
+        assert!(
+            e.is_spill_triggered_for_test(),
+            "parallel spill must have triggered"
+        );
+        assert!(
+            stmt_disk.max_consumed() > 0,
+            "parallel spill must have written to disk"
+        );
+        assert_eq!(out.len(), 4000, "must emit all 4,000 groups");
+        out.sort_by_key(|r| {
+            r.split(',')
+                .next()
+                .unwrap()
+                .parse::<i64>()
+                .expect("first_row key")
+        });
+        for (i, row) in out.iter().enumerate() {
+            let expected = format!("{i},{i},1,{i},{i},{i}");
+            assert_eq!(row, &expected);
+        }
         e.close().await.unwrap();
         assert!(closed.load(Ordering::SeqCst));
         assert_eq!(e.mem_tracker.bytes_consumed(), 0);
         assert_eq!(stmt_tracker.bytes_consumed(), 0);
         assert_eq!(sess_tracker.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
     }
 
     // 2. Fallback action when agg tracker holds < 20% of session limit (TestFallBackAction).
@@ -1643,8 +1664,9 @@ async fn hash_agg_parallel_spill_boundary_and_fallback_once() {
 }
 
 /// N6 §6.2 B1 / B2 at step 0b (one `TrackedAlloc` account per worker): a 1 MiB quota with
-/// parallel spill off ends in `8175`, and with it on triggers the spill (`blocked-by:D01.10`
-/// until D01.10), at partial / final concurrency 2/2 and 5/5; every tracker is back to 0.
+/// parallel spill off ends in `8175`, and with it on triggers parallel spill to disk and
+/// restores all 60,000 exact rows at partial / final concurrency 2/2 and 5/5; every memory
+/// and disk tracker returns to 0 (`D01.10` SP7).
 #[tokio::test]
 async fn hash_agg_parallel_1mib_quota_with_worker_accounts() {
     each_kernel(hash_agg_parallel_1mib_quota_with_worker_accounts_once).await;
@@ -1678,13 +1700,15 @@ async fn hash_agg_parallel_1mib_quota_with_worker_accounts_once() {
             assert_eq!(e.mem_tracker.bytes_consumed(), 0, "{p}/{f}");
             assert_eq!(stmt_tracker.bytes_consumed(), 0, "{p}/{f}");
         }
-        // Spill on: the session's limit triggers the parallel spill action.
+        // Spill on: the session's limit triggers parallel spill and restores all 60,000 rows.
         {
             let mut sctx = parallel_ctx(p, f);
             let sess_tracker = new_tracker(1, 1 << 20);
             let stmt_tracker = new_tracker(2, -1);
+            let stmt_disk = new_tracker(3, -1);
             stmt_tracker.attach_to(&sess_tracker).unwrap();
             sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+            sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
             let ectx = exec_ctx(&sctx);
             let aggs = [desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false)];
             let input: Vec<Chunk> = rows.chunks(256).flat_map(|c| batches(&[c])).collect();
@@ -1693,14 +1717,31 @@ async fn hash_agg_parallel_1mib_quota_with_worker_accounts_once() {
             e.session_mem_tracker = Some(Arc::clone(&sess_tracker));
             e.open(&ectx).await.unwrap();
             let (out, err) = run_exec(&ectx, &mut e).await;
-            assert!(out.is_empty(), "{p}/{f}: rows before the spill error");
-            let err = err.expect("parallel spill must stop at the D01.10 boundary");
-            assert_eq!(blocked_by(&err), Some("D01.10"), "{p}/{f}: {err}");
+            assert!(
+                err.is_none(),
+                "{p}/{f}: parallel spill must succeed: {err:?}"
+            );
+            assert!(
+                e.is_spill_triggered_for_test(),
+                "{p}/{f}: spill must trigger"
+            );
+            assert!(
+                stmt_disk.max_consumed() > 0,
+                "{p}/{f}: disk bytes must be recorded"
+            );
+            assert_eq!(out.len(), 60_000, "{p}/{f}: exact group count");
+            let total_sum: f64 = out
+                .iter()
+                .map(|r| r.parse::<f64>().expect("sum float64"))
+                .sum();
+            let expected_sum: f64 = (0..60_000i64).map(|i| i as f64).sum();
+            assert_eq!(total_sum, expected_sum, "{p}/{f}: exact sum parity");
             e.close().await.unwrap();
             assert!(closed.load(Ordering::SeqCst));
             assert_eq!(e.mem_tracker.bytes_consumed(), 0, "{p}/{f}");
             assert_eq!(stmt_tracker.bytes_consumed(), 0, "{p}/{f}");
             assert_eq!(sess_tracker.bytes_consumed(), 0, "{p}/{f}");
+            assert_eq!(stmt_disk.bytes_consumed(), 0, "{p}/{f}");
         }
     }
 }
@@ -2111,6 +2152,7 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill_once() {
             final_result_holder_rx: holder_rx,
             final_result_holder_tx: holder_tx,
             spill_helper,
+            exec_alloc: alloc.clone(),
             eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
             exec_ctx: ExecCtx::with_killer(
                 sctx.vars.stmt_ctx_arc(),
@@ -2990,7 +3032,7 @@ fn d0110_sp2_unparallel_hash_agg_spill_steal_and_nosteal() {
                 );
             }
 
-            // (d) Parallel HashAgg stays unwired from ctx.session_mem_tracker() until Part 7.
+            // (d) Parallel HashAgg resolves ctx.session_mem_tracker() and registers its spill action (D01.10 SP7).
             {
                 let mut sctx = parallel_ctx(2, 2);
                 let sess_tracker = new_tracker(1, 16 << 10);
@@ -3006,11 +3048,1093 @@ fn d0110_sp2_unparallel_hash_agg_spill_steal_and_nosteal() {
                 assert!(!e.is_unparallel_exec);
                 e.open(&ectx).await.unwrap();
                 assert!(
-                    e.parallel_agg_spill_action.is_none(),
-                    "parallel HashAgg must stay unwired from ctx.session_mem_tracker until Part 7"
+                    e.parallel_agg_spill_action.is_some(),
+                    "parallel HashAgg must wire spill action via ctx.session_mem_tracker in SP7"
                 );
                 e.close().await.unwrap();
             }
         });
     }
+}
+
+/// D01.10 SP7 acceptance test (spec §3.4 & §5.3):
+/// Parallel `HashAggExec` spills through `BlockingPool` under BOTH `Topology::Steal` and
+/// `Topology::NoSteal` with a non-cancelling root action (matching Go `agg_spill_test.go:274-282`
+/// `initCtx` using `testutil.MockActionOnExceed`) + `ParallelAggSpillDiskAction` soft limit wired
+/// via `ctx.session_mem_tracker()`:
+/// - Soft-limit spill triggers multi-round disk spill and keeps peak memory well below the
+///   unspilled peak (transient ~3–8% overshoot over a 1 MiB hard limit while `inflight_chunk_sync`
+///   drains up to `2 * partial_concurrency` already-dispatched chunks + per-worker 64 KiB
+///   `TrackedAlloc` batching is inherent to Go's design too; see `agg_spill_test.go:274-282,330-361`),
+/// - Multi-round spill across 256 partitions matches an unspilled run row-for-row across
+///   `FIRST_ROW`, `SUM`, `COUNT`, `AVG`, `MIN`, `MAX`, `GROUP_CONCAT`, `JSON_ARRAYAGG(NULL)`,
+///   and `JSON_OBJECTAGG(k, NULL)`,
+/// - Memory and disk trackers return to 0 on `close()`.
+#[test]
+fn d0110_sp7_parallel_hash_agg_spill_steal_and_nosteal_backpressure() {
+    use std::sync::atomic::AtomicUsize;
+    use tidb_base::mysql::{TypeJSON, TypeVarchar};
+    use tidb_expression::Constant;
+    use tidb_expression::aggregation::new_agg_func_desc;
+    use tidb_memory::action::{ActionOnExceed, BaseOOMAction, DefLogPriority};
+    use tidb_memory::tracker::Tracker;
+    use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
+    use tidb_types::datum::new_string_datum;
+
+    // Non-cancelling counting root action mirroring Go `testutil.MockActionOnExceed`
+    // (`pkg/executor/aggregate/agg_spill_test.go:274-282`).
+    struct CountingRootAction {
+        base: BaseOOMAction,
+        hits: AtomicUsize,
+    }
+    impl ActionOnExceed for CountingRootAction {
+        fn action(&self, _t: &Arc<Tracker>) -> Result<(), tidb_base::Error> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn set_fallback(&self, a: Option<tidb_memory::action::ActionRef>) {
+            self.base.set_fallback(a);
+        }
+        fn get_fallback(&self) -> Option<tidb_memory::action::ActionRef> {
+            self.base.get_fallback()
+        }
+        fn get_priority(&self) -> i64 {
+            DefLogPriority
+        }
+        fn set_finished(&self) {
+            self.base.set_finished();
+        }
+        fn is_finished(&self) -> bool {
+            self.base.is_finished()
+        }
+    }
+
+    for topology in [Topology::Steal, Topology::NoSteal] {
+        let rt = Runtime::new(RuntimeConfig {
+            topology,
+            worker_threads: 2,
+            ..Default::default()
+        })
+        .expect("build Runtime");
+        let pool = rt.pool().clone();
+
+        rt.block_on(async move {
+            let tps = vec![
+                new_field_type(TypeLonglong), // col 0: group key
+                new_field_type(TypeDouble),   // col 1: numeric val (some NULL)
+                new_field_type(TypeVarchar),  // col 2: string key/val (some NULL)
+            ];
+
+            // 6,000 rows across 2,000 groups (3 rows per group, including NULLs for #1249).
+            let make_input = || -> Vec<Chunk> {
+                let mut chunks = Vec::new();
+                for batch in 0..100 {
+                    let mut chk = new_chunk_with_capacity(&tps, 60);
+                    for j in 0..60 {
+                        let row_idx = batch * 60 + j;
+                        let g = (row_idx % 2000) as i64;
+                        let round = row_idx / 2000;
+                        chk.append_int64(0, g);
+                        if round == 1 {
+                            chk.append_null(1);
+                        } else {
+                            chk.append_float64(1, (g + round as i64) as f64);
+                        }
+                        let s = format!("k{round}_{g:04}");
+                        chk.append_string(2, s.as_bytes());
+                    }
+                    chunks.push(chk);
+                }
+                chunks
+            };
+
+            let make_aggs = |sctx: &MockSession| -> Vec<AggFuncDesc> {
+                let ectx = sctx.get_expr_ctx();
+                let sep = Expr::Constant(Constant::new(
+                    new_string_datum(b"|"),
+                    new_field_type(TypeVarchar),
+                ))
+                .into_ref();
+                let mut gc = new_agg_func_desc(
+                    &*ectx,
+                    ast::AggFuncGroupConcat,
+                    vec![col(&tps[2], 2), sep],
+                    false,
+                )
+                .unwrap();
+                gc.base.ret_tp = Arc::new(new_field_type(TypeVarchar));
+
+                let mut jarr = new_agg_func_desc(
+                    &*ectx,
+                    ast::AggFuncJsonArrayagg,
+                    vec![col(&tps[1], 1)],
+                    false,
+                )
+                .unwrap();
+                jarr.base.ret_tp = Arc::new(new_field_type(TypeJSON));
+
+                let mut jobj = new_agg_func_desc(
+                    &*ectx,
+                    ast::AggFuncJsonObjectAgg,
+                    vec![col(&tps[2], 2), col(&tps[1], 1)],
+                    false,
+                )
+                .unwrap();
+                jobj.base.ret_tp = Arc::new(new_field_type(TypeJSON));
+
+                vec![
+                    desc(sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false),
+                    desc(sctx, ast::AggFuncSum, col(&tps[1], 1), false),
+                    desc(sctx, ast::AggFuncCount, col(&tps[1], 1), false),
+                    desc(sctx, ast::AggFuncAvg, col(&tps[1], 1), false),
+                    desc(sctx, ast::AggFuncMin, col(&tps[1], 1), false),
+                    desc(sctx, ast::AggFuncMax, col(&tps[1], 1), false),
+                    gc,
+                    jarr,
+                    jobj,
+                ]
+            };
+
+            let build_custom = |sctx: &MockSession, input: Vec<Chunk>, aggs: &[AggFuncDesc]| {
+                let src = BatchSource {
+                    base: new_base_executor_v2(
+                        sctx.get_session_vars(),
+                        &sctx.sql_killer(),
+                        Some(schema_of(&tps)),
+                        1,
+                        Vec::new(),
+                    ),
+                    batches: input,
+                    ptr: 0,
+                    err_at: None,
+                    opened: Arc::new(AtomicBool::new(false)),
+                    closed: Arc::new(AtomicBool::new(false)),
+                    dropped: None,
+                };
+                build_hash_agg_over(sctx, Box::new(src), &[col(&tps[0], 0)], aggs)
+            };
+
+            // Normalize JSON_ARRAYAGG & GROUP_CONCAT order since parallel partial workers
+            // visit batches concurrently; compare deterministic fields + canonicalized sets.
+            let canonicalize = |rows: Vec<String>| -> Vec<String> {
+                let mut norm: Vec<String> = rows
+                    .into_iter()
+                    .map(|line| {
+                        // Columns: 0=key, 1=sum, 2=cnt, 3=avg, 4=min, 5=max, 6=gc, 7=jarr, 8=jobj
+                        let parts: Vec<&str> = line.splitn(7, ',').collect();
+                        let head = parts[..6].join(",");
+                        let rest = parts[6];
+                        let (gc_part, json_tail) = rest.split_once(',').unwrap();
+                        let mut gc_items: Vec<&str> = gc_part.split('|').collect();
+                        gc_items.sort_unstable();
+                        // Split json_arrayagg ([...]) and json_objectagg ({...})
+                        let arr_end = json_tail.find("],").unwrap();
+                        let arr_inner = &json_tail[1..arr_end];
+                        let mut arr_items: Vec<&str> =
+                            arr_inner.split(',').map(str::trim).collect();
+                        arr_items.sort_unstable();
+                        let obj_part = &json_tail[arr_end + 2..];
+                        format!(
+                            "{head}|gc={}|arr=[{}]|obj={obj_part}",
+                            gc_items.join("|"),
+                            arr_items.join(",")
+                        )
+                    })
+                    .collect();
+                norm.sort();
+                norm
+            };
+
+            // 1. Unspilled reference run (track peak memory to verify spill reduces peak).
+            let (ref_rows, unspilled_peak) = {
+                let mut sctx = parallel_ctx(4, 4);
+                let ref_sess = new_tracker(1, -1);
+                let ref_stmt = new_tracker(2, -1);
+                ref_stmt.attach_to(&ref_sess).unwrap();
+                sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&ref_stmt));
+                let mut ectx = exec_ctx(&sctx);
+                ectx.pool = Some(pool.clone());
+                let aggs = make_aggs(&sctx);
+                let mut e = build_custom(&sctx, make_input(), &aggs);
+                assert!(!e.is_unparallel_exec);
+                e.open(&ectx).await.unwrap();
+                let (rows, err) = run_exec(&ectx, &mut e).await;
+                assert!(err.is_none(), "reference run failed: {err:?}");
+                assert!(!e.is_spill_triggered_for_test());
+                let peak = ref_sess.max_consumed();
+                e.close().await.unwrap();
+                assert_eq!(ref_sess.bytes_consumed(), 0);
+                (canonicalize(rows), peak)
+            };
+            assert_eq!(ref_rows.len(), 2000);
+
+            // 2. Spilled run with non-cancelling root action (matching Go `agg_spill_test.go`
+            //    `initCtx`) + soft-limit `ParallelAggSpillDiskAction`.
+            {
+                let hard_limit: i64 = 1 << 20; // 1 MiB hard limit -> 80% soft limit (~819 KiB)
+                assert!(
+                    unspilled_peak > hard_limit,
+                    "topology={topology:?}: unspilled peak ({unspilled_peak}) must exceed hard_limit ({hard_limit}) so spill actually reduces memory"
+                );
+                let mut sctx = parallel_ctx(4, 4);
+                let sess_tracker = new_tracker(1, hard_limit);
+                let root_action = Arc::new(CountingRootAction {
+                    base: BaseOOMAction::default(),
+                    hits: AtomicUsize::new(0),
+                });
+                sess_tracker.set_action_on_exceed(Some(root_action));
+                let stmt_tracker = new_tracker(2, -1);
+                stmt_tracker.attach_to(&sess_tracker).unwrap();
+                let stmt_disk = new_tracker(3, -1);
+                sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+                sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+                let mut ectx = exec_ctx(&sctx);
+                ectx.pool = Some(pool.clone());
+
+                let aggs = make_aggs(&sctx);
+                let mut e = build_custom(&sctx, make_input(), &aggs);
+                assert!(!e.is_unparallel_exec);
+                assert!(
+                    e.session_mem_tracker.is_none(),
+                    "must resolve session tracker from ctx.session_mem_tracker()"
+                );
+                e.open(&ectx).await.unwrap();
+                let (rows, err) = run_exec(&ectx, &mut e).await;
+                assert!(
+                    err.is_none(),
+                    "topology={topology:?}: parallel spill hit error (peak={} / hard={hard_limit}): {err:?}",
+                    sess_tracker.max_consumed()
+                );
+                assert!(
+                    e.is_spill_triggered_for_test(),
+                    "topology={topology:?}: parallel spill must trigger"
+                );
+                assert!(
+                    stmt_disk.max_consumed() > 0,
+                    "topology={topology:?}: disk bytes must be recorded"
+                );
+                assert!(
+                    sess_tracker.max_consumed() < unspilled_peak,
+                    "topology={topology:?}: spilled peak {} must stay below unspilled peak {unspilled_peak}",
+                    sess_tracker.max_consumed()
+                );
+                assert_eq!(
+                    canonicalize(rows),
+                    ref_rows,
+                    "topology={topology:?}: spilled vs unspilled parity mismatch"
+                );
+                e.close().await.unwrap();
+                assert_eq!(e.mem_tracker.bytes_consumed(), 0);
+                assert_eq!(stmt_tracker.bytes_consumed(), 0);
+                assert_eq!(sess_tracker.bytes_consumed(), 0);
+                assert_eq!(stmt_disk.bytes_consumed(), 0);
+            }
+        });
+    }
+}
+
+/// D01.10 SP7 end-to-end parallel spill parity for `#1248` (`VAR_POP`/`VAR_SAMP`/
+/// `STDDEV_POP`/`STDDEV_SAMP`, `APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE` x5 types,
+/// `FIRST_ROW`/`MIN`/`MAX` on `VectorFloat32`) and `#1249` (`JSON_ARRAYAGG(NULL)` /
+/// `JSON_OBJECTAGG(k, NULL)`).
+#[tokio::test]
+async fn d0110_sp7_parallel_hash_agg_spill_issue_1248_1249_parity() {
+    each_kernel(d0110_sp7_parallel_hash_agg_spill_issue_1248_1249_parity_once).await;
+}
+
+async fn d0110_sp7_parallel_hash_agg_spill_issue_1248_1249_parity_once() {
+    use tidb_base::mysql::{
+        TypeDatetime, TypeDuration, TypeJSON, TypeLong, TypeNewDecimal, TypeTiDBVectorFloat32,
+        TypeVarchar,
+    };
+    use tidb_expression::Constant;
+    use tidb_expression::aggregation::new_agg_func_desc;
+    use tidb_types::datum::new_int_datum;
+    use tidb_types::mydecimal::MyDecimal;
+    use tidb_types::time::{Duration, from_date, new_time};
+    use tidb_types::vector::must_create_vector_float32;
+
+    let mut ft_dec = new_field_type(TypeNewDecimal);
+    ft_dec.set_flen(20);
+    ft_dec.set_decimal(2);
+    let tps = vec![
+        new_field_type(TypeLonglong),          // 0: group key
+        new_field_type(TypeDouble),            // 1: float64 (for var/stddev/percentile/json)
+        new_field_type(TypeLonglong),          // 2: int64 (for approx_count_distinct/percentile)
+        ft_dec.clone(),                        // 3: decimal (for percentile)
+        new_field_type(TypeDatetime),          // 4: datetime (for percentile)
+        new_field_type(TypeDuration),          // 5: duration (for percentile)
+        new_field_type(TypeTiDBVectorFloat32), // 6: vector (for first_row/min/max)
+        new_field_type(TypeVarchar),           // 7: string key for json_objectagg
+    ];
+
+    let make_input = || -> Vec<Chunk> {
+        let mut chunks = Vec::new();
+        for batch in 0..40 {
+            let mut chk = new_chunk_with_capacity(&tps, 50);
+            for j in 0..50 {
+                let idx = batch * 50 + j;
+                let g = (idx % 500) as i64;
+                let r = (idx / 500) as i64;
+                chk.append_int64(0, g);
+                if r == 1 {
+                    chk.append_null(1);
+                } else {
+                    chk.append_float64(1, (g + r * 3 + 1) as f64);
+                }
+                chk.append_int64(2, g * 10 + r);
+                let mut d = MyDecimal::default();
+                d.from_string(format!("{}.25", g + r).as_bytes()).unwrap();
+                chk.append_my_decimal(3, &d);
+                chk.append_time(
+                    4,
+                    new_time(
+                        from_date(2026, 1, ((g % 28) + 1) as isize, (r % 24) as isize, 0, 0, 0),
+                        TypeDatetime,
+                        0,
+                    ),
+                );
+                chk.append_duration(
+                    5,
+                    Duration {
+                        duration: (g + r + 1) * 1_000_000_000,
+                        fsp: 0,
+                    },
+                );
+                let v = must_create_vector_float32(&[(g + r) as f32, (r + 1) as f32]);
+                chk.append_vector_float32(6, &v);
+                chk.append_string(7, format!("k{r}").as_bytes());
+            }
+            chunks.push(chk);
+        }
+        chunks
+    };
+
+    let make_aggs = |sctx: &MockSession| -> Vec<AggFuncDesc> {
+        let ectx = sctx.get_expr_ctx();
+        let pct =
+            Expr::Constant(Constant::new(new_int_datum(50), new_field_type(TypeLong))).into_ref();
+        let mut jarr = new_agg_func_desc(
+            &*ectx,
+            ast::AggFuncJsonArrayagg,
+            vec![col(&tps[1], 1)],
+            false,
+        )
+        .unwrap();
+        jarr.base.ret_tp = Arc::new(new_field_type(TypeJSON));
+        let mut jobj = new_agg_func_desc(
+            &*ectx,
+            ast::AggFuncJsonObjectAgg,
+            vec![col(&tps[7], 7), col(&tps[1], 1)],
+            false,
+        )
+        .unwrap();
+        jobj.base.ret_tp = Arc::new(new_field_type(TypeJSON));
+
+        vec![
+            // Put BasePercentile (VARCHAR input) at col 0 to guarantee Chunk::num_rows() advances!
+            new_agg_func_desc(
+                &*ectx,
+                ast::AggFuncApproxPercentile,
+                vec![col(&tps[7], 7), Arc::clone(&pct)],
+                false,
+            )
+            .unwrap(),
+            desc(sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false),
+            desc(sctx, ast::AggFuncVarPop, col(&tps[1], 1), false),
+            desc(sctx, ast::AggFuncVarSamp, col(&tps[1], 1), false),
+            desc(sctx, ast::AggFuncStddevPop, col(&tps[1], 1), false),
+            desc(sctx, ast::AggFuncStddevSamp, col(&tps[1], 1), false),
+            desc(
+                sctx,
+                ast::AggFuncApproxCountDistinct,
+                col(&tps[2], 2),
+                false,
+            ),
+            new_agg_func_desc(
+                &*ectx,
+                ast::AggFuncApproxPercentile,
+                vec![col(&tps[2], 2), Arc::clone(&pct)],
+                false,
+            )
+            .unwrap(),
+            new_agg_func_desc(
+                &*ectx,
+                ast::AggFuncApproxPercentile,
+                vec![col(&tps[1], 1), Arc::clone(&pct)],
+                false,
+            )
+            .unwrap(),
+            new_agg_func_desc(
+                &*ectx,
+                ast::AggFuncApproxPercentile,
+                vec![col(&tps[3], 3), Arc::clone(&pct)],
+                false,
+            )
+            .unwrap(),
+            new_agg_func_desc(
+                &*ectx,
+                ast::AggFuncApproxPercentile,
+                vec![col(&tps[4], 4), Arc::clone(&pct)],
+                false,
+            )
+            .unwrap(),
+            new_agg_func_desc(
+                &*ectx,
+                ast::AggFuncApproxPercentile,
+                vec![col(&tps[5], 5), Arc::clone(&pct)],
+                false,
+            )
+            .unwrap(),
+            desc(sctx, ast::AggFuncMin, col(&tps[6], 6), false),
+            desc(sctx, ast::AggFuncMax, col(&tps[6], 6), false),
+            jarr,
+            jobj,
+        ]
+    };
+
+    let run_once = |quota: Option<i64>| {
+        let tps = tps.clone();
+        let input = make_input();
+        async move {
+            let mut sctx = parallel_ctx(3, 3);
+            let stmt_disk = new_tracker(3, -1);
+            let _sess_tracker = quota.map(|limit| {
+                let sess_tracker = new_tracker(1, limit);
+                let stmt_tracker = new_tracker(2, -1);
+                stmt_tracker.attach_to(&sess_tracker).unwrap();
+                sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+                sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+                sess_tracker
+            });
+            let ectx = exec_ctx(&sctx);
+            let aggs = make_aggs(&sctx);
+            let src = BatchSource {
+                base: new_base_executor_v2(
+                    sctx.get_session_vars(),
+                    &sctx.sql_killer(),
+                    Some(schema_of(&tps)),
+                    1,
+                    Vec::new(),
+                ),
+                batches: input,
+                ptr: 0,
+                err_at: None,
+                opened: Arc::new(AtomicBool::new(false)),
+                closed: Arc::new(AtomicBool::new(false)),
+                dropped: None,
+            };
+            let mut e = build_hash_agg_over(&sctx, Box::new(src), &[col(&tps[0], 0)], &aggs);
+            e.open(&ectx).await.unwrap();
+            let (rows, err) = run_exec(&ectx, &mut e).await;
+            assert!(err.is_none(), "quota={quota:?}: {err:?}");
+            let spilled = e.is_spill_triggered_for_test();
+            e.close().await.unwrap();
+            assert_eq!(e.mem_tracker.bytes_consumed(), 0);
+            assert_eq!(stmt_disk.bytes_consumed(), 0);
+            (rows, spilled, stmt_disk.max_consumed())
+        }
+    };
+
+    // Normalize JSON_ARRAYAGG array order while verifying every numeric/vector/object column exactly.
+    let normalize = |rows: Vec<String>| -> Vec<String> {
+        let mut out: Vec<String> = rows
+            .into_iter()
+            .map(|line| {
+                // Find the JSON_ARRAYAGG `[...]` (last `[` before `{`, skipping vector `[a,b]`).
+                let obj_pos = line.rfind(",{").expect("json_objectagg at end");
+                let arr_start = line[..obj_pos].rfind(",[").expect("json_arrayagg");
+                let prefix = &line[..arr_start];
+                let arr_str = &line[arr_start + 2..obj_pos - 1];
+                let mut arr_elems: Vec<&str> = arr_str.split(',').map(str::trim).collect();
+                arr_elems.sort_unstable();
+                let obj_str = &line[obj_pos + 1..];
+                format!("{prefix}|arr=[{}]|obj={obj_str}", arr_elems.join(","))
+            })
+            .collect();
+        out.sort();
+        out
+    };
+
+    let (ref_rows, ref_spilled, _) = run_once(None).await;
+    assert!(!ref_spilled);
+    let (spilled_rows, spilled, disk_peak) = run_once(Some(64 << 10)).await;
+    assert!(spilled, "must trigger parallel spill");
+    assert!(disk_peak > 0, "must write spill files to disk");
+    assert_eq!(ref_rows.len(), 500);
+    assert_eq!(normalize(spilled_rows), normalize(ref_rows));
+}
+
+/// D01.10 SP7 edge cases for parallel `HashAggExec` spill:
+/// (a) `KILL QUERY` (1317) mid-spill/execution exits cleanly and zeroes trackers;
+/// (b) Disk quota exceeded returns out-of-quota error and zeroes trackers;
+/// (c) `Apply` reopen (`open -> spill -> close -> open -> spill -> close`) succeeds twice;
+/// (d) Early `Drop` without `close()` retires `parallel_agg_spill_action` and releases disk;
+/// (e) 0-agg-func `GROUP BY` spills and restores exact group count;
+/// (f) Empty input with `default_val` emits default row without spilling.
+#[tokio::test]
+async fn d0110_sp7_parallel_hash_agg_spill_edge_cases() {
+    use tidb_memory::action::ActionOnExceed;
+
+    let tps = child_types();
+    let rows: Vec<(i64, f64)> = (0..3000).map(|i| (i, i as f64)).collect();
+    let make_input = || -> Vec<Chunk> { rows.chunks(64).flat_map(|c| batches(&[c])).collect() };
+
+    // (a) KILL QUERY (1317) during parallel spill/execution.
+    {
+        let mut sctx = parallel_ctx(3, 3);
+        let sess_tracker = new_tracker(1, 32 << 10);
+        let stmt_tracker = new_tracker(2, -1);
+        stmt_tracker.attach_to(&sess_tracker).unwrap();
+        let stmt_disk = new_tracker(3, -1);
+        sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+        sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+        let ectx = exec_ctx(&sctx);
+        let aggs = [desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false)];
+        let (mut e, _, _) = build_hash_agg(&sctx, make_input(), None, vec![col(&tps[0], 0)], &aggs);
+        e.open(&ectx).await.unwrap();
+        sctx.sql_killer().send_kill_signal(1);
+        let (_, err) = run_exec(&ectx, &mut e).await;
+        let err = err.expect("killed parallel HashAgg must return error");
+        assert!(
+            err.to_string().contains("1317") || err.to_string().contains("interrupted"),
+            "unexpected kill error: {err}"
+        );
+        e.close().await.unwrap();
+        assert_eq!(e.mem_tracker.bytes_consumed(), 0);
+        assert_eq!(stmt_tracker.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
+    }
+
+    // (b) Disk quota exceeded during parallel spill.
+    {
+        let mut sctx = parallel_ctx(3, 3);
+        let sess_tracker = new_tracker(1, 32 << 10);
+        let stmt_tracker = new_tracker(2, -1);
+        stmt_tracker.attach_to(&sess_tracker).unwrap();
+        let stmt_disk = new_tracker(3, 1024); // 1 KiB disk quota -> guaranteed overflow
+        stmt_disk.set_action_on_exceed(Some(PanicOnExceed::new(Some(sctx.sql_killer()), 0)));
+        sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+        sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+        let ectx = exec_ctx(&sctx);
+        let aggs = [
+            desc(&sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false),
+            desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false),
+        ];
+        let (mut e, _, _) = build_hash_agg(&sctx, make_input(), None, vec![col(&tps[0], 0)], &aggs);
+        e.open(&ectx).await.unwrap();
+        let (_, err) = run_exec(&ectx, &mut e).await;
+        assert!(err.is_some(), "tight disk quota must fail parallel spill");
+        e.close().await.unwrap();
+        assert_eq!(e.mem_tracker.bytes_consumed(), 0);
+        assert_eq!(stmt_tracker.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
+    }
+
+    // (c) Apply reopen: open -> spill -> close -> open -> spill -> close.
+    {
+        let mut sctx = parallel_ctx(3, 3);
+        let sess_tracker = new_tracker(1, 32 << 10);
+        let stmt_tracker = new_tracker(2, -1);
+        stmt_tracker.attach_to(&sess_tracker).unwrap();
+        let stmt_disk = new_tracker(3, -1);
+        sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+        sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+        let ectx = exec_ctx(&sctx);
+        let aggs = [
+            desc(&sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false),
+            desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false),
+        ];
+        let (mut e, _, _) = build_hash_agg(&sctx, make_input(), None, vec![col(&tps[0], 0)], &aggs);
+
+        for pass in 0..2 {
+            e.open(&ectx).await.unwrap();
+            let (mut out, err) = run_exec(&ectx, &mut e).await;
+            assert!(err.is_none(), "reopen pass {pass}: {err:?}");
+            assert!(
+                e.is_spill_triggered_for_test(),
+                "reopen pass {pass}: must spill"
+            );
+            assert_eq!(out.len(), 3000, "reopen pass {pass}: exact group count");
+            out.sort();
+            assert_eq!(out[0], "0,0");
+            e.close().await.unwrap();
+            assert_eq!(e.mem_tracker.bytes_consumed(), 0, "pass {pass}");
+            assert_eq!(stmt_tracker.bytes_consumed(), 0, "pass {pass}");
+            assert_eq!(stmt_disk.bytes_consumed(), 0, "pass {pass}");
+            assert!(
+                stmt_disk
+                    .closed_child_max_consumed(e.base.base.meta.id())
+                    .unwrap_or(0)
+                    > 0,
+                "pass {pass}: EXPLAIN ANALYZE disk peak must be preserved after close()"
+            );
+        }
+    }
+
+    // (d) Early Drop mid-spill without Close marks parallel_agg_spill_action finished and releases mem + disk.
+    {
+        let mut sctx = parallel_ctx(3, 3);
+        let sess_tracker = new_tracker(1, 32 << 10);
+        let stmt_tracker = new_tracker(2, -1);
+        stmt_tracker.attach_to(&sess_tracker).unwrap();
+        let stmt_disk = new_tracker(3, -1);
+        sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+        sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+        let ectx = exec_ctx(&sctx);
+        let aggs = [desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false)];
+        let (mut e, _, _) = build_hash_agg(&sctx, make_input(), None, vec![col(&tps[0], 0)], &aggs);
+        e.open(&ectx).await.unwrap();
+        let action = Arc::clone(
+            e.parallel_agg_spill_action
+                .as_ref()
+                .expect("parallel_agg_spill_action registered"),
+        );
+        let mut req = exec::new_first_chunk(&e);
+        e.next(&ectx, &mut req).await.unwrap();
+        assert!(
+            stmt_disk.max_consumed() > 0,
+            "parallel spill must have written to disk"
+        );
+        drop(e);
+        // Let aborted worker tasks drop their OwnedTask FinalDetach handles.
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+            if stmt_tracker.bytes_consumed() == 0 && stmt_disk.bytes_consumed() == 0 {
+                break;
+            }
+        }
+        assert!(
+            action.is_finished(),
+            "Drop must mark parallel_agg_spill_action finished"
+        );
+        assert_eq!(
+            stmt_disk.bytes_consumed(),
+            0,
+            "Drop must release all spilled disk bytes"
+        );
+        assert_eq!(
+            stmt_tracker.bytes_consumed(),
+            0,
+            "Drop must zero and detach mem_tracker via FinalDetach"
+        );
+        assert_eq!(
+            sess_tracker.bytes_consumed(),
+            0,
+            "Drop must return session mem_tracker to 0"
+        );
+    }
+
+    // (e) 0-agg-func GROUP BY spills and restores exact group count.
+    {
+        let mut sctx = parallel_ctx(3, 3);
+        let sess_tracker = new_tracker(1, 16 << 10);
+        let stmt_tracker = new_tracker(2, -1);
+        stmt_tracker.attach_to(&sess_tracker).unwrap();
+        let stmt_disk = new_tracker(3, -1);
+        sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+        sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+        let ectx = exec_ctx(&sctx);
+        let (mut e, _, _) = build_hash_agg(&sctx, make_input(), None, vec![col(&tps[0], 0)], &[]);
+        e.open(&ectx).await.unwrap();
+        let (out, err) = run_exec(&ectx, &mut e).await;
+        assert!(err.is_none(), "0-agg parallel spill failed: {err:?}");
+        assert!(e.is_spill_triggered_for_test());
+        assert_eq!(out.len(), 3000);
+        e.close().await.unwrap();
+        assert_eq!(e.mem_tracker.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
+    }
+
+    // (f) Empty input with default_val emits 1 default row without spilling.
+    {
+        let mut sctx = parallel_ctx(3, 3);
+        let sess_tracker = new_tracker(1, 32 << 10);
+        let stmt_tracker = new_tracker(2, -1);
+        stmt_tracker.attach_to(&sess_tracker).unwrap();
+        let stmt_disk = new_tracker(3, -1);
+        sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+        sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+        let ectx = exec_ctx(&sctx);
+        let aggs = [
+            desc(&sctx, ast::AggFuncCount, col(&tps[1], 1), false),
+            desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false),
+        ];
+        let (mut e, _, _) = build_hash_agg(&sctx, Vec::new(), None, Vec::new(), &aggs);
+        e.open(&ectx).await.unwrap();
+        let (out, err) = run_exec(&ectx, &mut e).await;
+        assert!(err.is_none(), "empty default_val failed: {err:?}");
+        assert!(!e.is_spill_triggered_for_test());
+        assert_eq!(out, vec!["0,NULL"]);
+        e.close().await.unwrap();
+        assert_eq!(e.mem_tracker.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
+    }
+}
+
+/// End-to-end parallel HashAgg spill parity tests for the exact #1248 / #1249 queries
+/// (R101 / R102, Lucky #1271 review follow-up):
+/// 1. `VAR_POP(v)` alone in col 0 (in Go v8.5.8, `Chunk.NumRows()` comes from col 0 and silently
+///    drops all spilled groups to 0 rows).
+/// 2. `FIRST_ROW(k)` in col 0 alongside `FIRST_ROW(vec)` (the lowered form of vector `ANY_VALUE`)
+///    in col 1 (in Go v8.5.8, col 1 stays empty and panics with index out of range [0] with length 0).
+/// 3. `JSON_ARRAYAGG(NULL)` and `JSON_OBJECTAGG(k, NULL)` (in Go v8.5.8, panics with
+///    `Agg spill encounters an unexpected interface type!`).
+#[tokio::test]
+async fn d0110_sp7_parallel_hash_agg_spill_issue_1248_1249_e2e_parity() {
+    use tidb_base::mysql::{TypeJSON, TypeTiDBVectorFloat32, TypeVarchar};
+    use tidb_types::vector::must_create_vector_float32;
+
+    let tps = vec![
+        new_field_type(TypeLonglong),          // 0: group key k
+        new_field_type(TypeDouble),            // 1: float64 v (with NULLs)
+        new_field_type(TypeTiDBVectorFloat32), // 2: vector vec (with NULLs)
+        new_field_type(TypeVarchar),           // 3: string key for JSON_OBJECTAGG
+    ];
+
+    let make_input = || -> Vec<Chunk> {
+        let mut chunks = Vec::new();
+        for batch in 0..40 {
+            let mut chk = new_chunk_with_capacity(&tps, 50);
+            for j in 0..50 {
+                let idx = batch * 50 + j;
+                let g = (idx % 500) as i64;
+                let r = (idx / 500) as i64;
+                chk.append_int64(0, g);
+                if r == 1 {
+                    chk.append_null(1);
+                } else {
+                    chk.append_float64(1, (g + r * 5 + 1) as f64);
+                }
+                if r == 2 {
+                    chk.append_null(2);
+                } else {
+                    let v = must_create_vector_float32(&[(g + r) as f32, (r + 1) as f32]);
+                    chk.append_vector_float32(2, &v);
+                }
+                chk.append_string(3, format!("k{r}").as_bytes());
+            }
+            chunks.push(chk);
+        }
+        chunks
+    };
+
+    let run_case = |aggs_fn: fn(&MockSession, &[FieldType]) -> Vec<AggFuncDesc>,
+                    quota: Option<i64>| {
+        let tps = tps.clone();
+        let input = make_input();
+        async move {
+            let mut sctx = parallel_ctx(3, 3);
+            let stmt_disk = new_tracker(3, -1);
+            let _sess_tracker = quota.map(|limit| {
+                let sess_tracker = new_tracker(1, limit);
+                let stmt_tracker = new_tracker(2, -1);
+                stmt_tracker.attach_to(&sess_tracker).unwrap();
+                sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+                sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+                sess_tracker
+            });
+            let ectx = exec_ctx(&sctx);
+            let aggs = aggs_fn(&sctx, &tps);
+            let src = BatchSource {
+                base: new_base_executor_v2(
+                    sctx.get_session_vars(),
+                    &sctx.sql_killer(),
+                    Some(schema_of(&tps)),
+                    1,
+                    Vec::new(),
+                ),
+                batches: input,
+                ptr: 0,
+                err_at: None,
+                opened: Arc::new(AtomicBool::new(false)),
+                closed: Arc::new(AtomicBool::new(false)),
+                dropped: None,
+            };
+            let mut e = build_hash_agg_over(&sctx, Box::new(src), &[col(&tps[0], 0)], &aggs);
+            e.open(&ectx).await.unwrap();
+            let (mut rows, err) = run_exec(&ectx, &mut e).await;
+            assert!(err.is_none(), "quota={quota:?}: {err:?}");
+            let spilled = e.is_spill_triggered_for_test();
+            e.close().await.unwrap();
+            assert_eq!(e.mem_tracker.bytes_consumed(), 0);
+            assert_eq!(stmt_disk.bytes_consumed(), 0);
+            rows.sort();
+            (rows, spilled, stmt_disk.max_consumed())
+        }
+    };
+
+    // Case 1 (#1248): VAR_POP alone in col 0.
+    fn var_pop_only(sctx: &MockSession, tps: &[FieldType]) -> Vec<AggFuncDesc> {
+        vec![desc(sctx, ast::AggFuncVarPop, col(&tps[1], 1), false)]
+    }
+    let (ref1, ref1_sp, _) = run_case(var_pop_only, None).await;
+    assert!(!ref1_sp);
+    let (sp1, sp1_sp, sp1_disk) = run_case(var_pop_only, Some(32 << 10)).await;
+    assert!(sp1_sp && sp1_disk > 0, "VAR_POP-only must spill to disk");
+    assert_eq!(ref1.len(), 500);
+    assert_eq!(sp1.len(), ref1.len());
+    for (got, want) in sp1.iter().zip(ref1.iter()) {
+        let g: f64 = got.parse().expect("spilled var_pop float");
+        let w: f64 = want.parse().expect("in-memory var_pop float");
+        assert!(
+            (g - w).abs() < 1e-12,
+            "VAR_POP mismatch beyond FP merge ULP: got={got}, want={want}"
+        );
+    }
+
+    // Case 2 (#1248): FIRST_ROW(k) in col 0 next to vector ANY_VALUE (lowered to FIRST_ROW) in col 1.
+    // Input has 1 unique non-null vector per group? Use 1 row per group? No, multiple rows per group
+    // with identical vector per group so parallel first_row order is deterministic!
+    {
+        let mut vec_input = Vec::new();
+        for batch in 0..40 {
+            let mut chk = new_chunk_with_capacity(&tps, 50);
+            for j in 0..50 {
+                let idx = batch * 50 + j;
+                let g = (idx % 500) as i64;
+                let r = (idx / 500) as i64;
+                chk.append_int64(0, g);
+                chk.append_float64(1, g as f64);
+                let v = must_create_vector_float32(&[g as f32, (g * 2) as f32]);
+                chk.append_vector_float32(2, &v);
+                chk.append_string(3, format!("k{r}").as_bytes());
+            }
+            vec_input.push(chk);
+        }
+        let run_vec = |quota: Option<i64>| {
+            let tps = tps.clone();
+            let input = vec_input.clone();
+            async move {
+                let mut sctx = parallel_ctx(3, 3);
+                let stmt_disk = new_tracker(3, -1);
+                let _sess_tracker = quota.map(|limit| {
+                    let sess_tracker = new_tracker(1, limit);
+                    let stmt_tracker = new_tracker(2, -1);
+                    stmt_tracker.attach_to(&sess_tracker).unwrap();
+                    sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+                    sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+                    sess_tracker
+                });
+                let ectx = exec_ctx(&sctx);
+                let aggs = vec![
+                    desc(&sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false),
+                    desc(&sctx, ast::AggFuncFirstRow, col(&tps[2], 2), false),
+                ];
+                let src = BatchSource {
+                    base: new_base_executor_v2(
+                        sctx.get_session_vars(),
+                        &sctx.sql_killer(),
+                        Some(schema_of(&tps)),
+                        1,
+                        Vec::new(),
+                    ),
+                    batches: input,
+                    ptr: 0,
+                    err_at: None,
+                    opened: Arc::new(AtomicBool::new(false)),
+                    closed: Arc::new(AtomicBool::new(false)),
+                    dropped: None,
+                };
+                let mut e = build_hash_agg_over(&sctx, Box::new(src), &[col(&tps[0], 0)], &aggs);
+                e.open(&ectx).await.unwrap();
+                let (mut rows, err) = run_exec(&ectx, &mut e).await;
+                assert!(err.is_none(), "quota={quota:?}: {err:?}");
+                let spilled = e.is_spill_triggered_for_test();
+                e.close().await.unwrap();
+                assert_eq!(e.mem_tracker.bytes_consumed(), 0);
+                assert_eq!(stmt_disk.bytes_consumed(), 0);
+                rows.sort();
+                (rows, spilled, stmt_disk.max_consumed())
+            }
+        };
+        let (ref2, ref2_sp, _) = run_vec(None).await;
+        assert!(!ref2_sp);
+        let (sp2, sp2_sp, sp2_disk) = run_vec(Some(32 << 10)).await;
+        assert!(
+            sp2_sp && sp2_disk > 0,
+            "FIRST_ROW(k) + vector ANY_VALUE must spill to disk"
+        );
+        assert_eq!(ref2.len(), 500);
+        assert_eq!(sp2, ref2);
+    }
+
+    // Case 3 (#1249): JSON_ARRAYAGG with NULLs + JSON_OBJECTAGG with NULL values.
+    fn json_nulls(sctx: &MockSession, tps: &[FieldType]) -> Vec<AggFuncDesc> {
+        let ectx = sctx.get_expr_ctx();
+        let mut jarr = new_agg_func_desc(
+            &*ectx,
+            ast::AggFuncJsonArrayagg,
+            vec![col(&tps[1], 1)],
+            false,
+        )
+        .unwrap();
+        jarr.base.ret_tp = Arc::new(new_field_type(TypeJSON));
+        let mut jobj = new_agg_func_desc(
+            &*ectx,
+            ast::AggFuncJsonObjectAgg,
+            vec![col(&tps[3], 3), col(&tps[1], 1)],
+            false,
+        )
+        .unwrap();
+        jobj.base.ret_tp = Arc::new(new_field_type(TypeJSON));
+        vec![
+            desc(sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false),
+            jarr,
+            jobj,
+        ]
+    }
+    let normalize_json = |rows: Vec<String>| -> Vec<String> {
+        let mut out: Vec<String> = rows
+            .into_iter()
+            .map(|line| {
+                let obj_pos = line.rfind(",{").expect("json_objectagg");
+                let arr_start = line[..obj_pos].rfind(",[").expect("json_arrayagg");
+                let prefix = &line[..arr_start];
+                let arr_str = &line[arr_start + 2..obj_pos - 1];
+                let mut elems: Vec<&str> = arr_str.split(',').map(str::trim).collect();
+                elems.sort_unstable();
+                format!(
+                    "{prefix}|arr=[{}]|obj={}",
+                    elems.join(","),
+                    &line[obj_pos + 1..]
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let (ref3, ref3_sp, _) = run_case(json_nulls, None).await;
+    assert!(!ref3_sp);
+    let (sp3, sp3_sp, sp3_disk) = run_case(json_nulls, Some(32 << 10)).await;
+    assert!(
+        sp3_sp && sp3_disk > 0,
+        "JSON_ARRAYAGG/OBJECTAGG NULL must spill"
+    );
+    assert_eq!(ref3.len(), 500);
+    assert_eq!(normalize_json(sp3), normalize_json(ref3));
+}
+
+/// Rule 17 regression test for `#1287`: dropping a parallel `HashAggExec` while a blocking
+/// spill thread holds `PartialSpillHandle.state.lock()` must NOT block the current single
+/// `Topology::NoSteal` worker, so a sibling query on the same worker stays within a tight
+/// latency bound, and the offloaded `spawn_blocking` teardown still closes and cleans up
+/// the spilled disk container once the spill thread releases the lock.
+#[test]
+fn d0110_sp7_drop_mid_spill_does_not_block_nosteal_worker() {
+    use std::time::{Duration, Instant};
+    use tidb_chunk::chunk_in_disk::new_data_in_disk_by_chunks;
+    use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
+
+    let rt = Runtime::new(RuntimeConfig {
+        topology: Topology::NoSteal,
+        worker_threads: 1,
+        ..Default::default()
+    })
+    .expect("build 1-worker NoSteal Runtime");
+    let pool = rt.pool().clone();
+
+    rt.block_on(async move {
+        let tps = child_types();
+        let mut sctx = parallel_ctx(2, 2);
+        let stmt_disk = new_tracker(42, -1);
+        sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+        let mut ectx = exec_ctx(&sctx);
+        ectx.pool = Some(pool.clone());
+
+        let aggs = [
+            desc(&sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false),
+            desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false),
+        ];
+        let input = batches(&[&[(1, 10.0), (2, 20.0)]]);
+        let (mut e, _, _) =
+            build_hash_agg(&sctx, input, None, vec![col(&tps[0], 0)], &aggs);
+        assert!(!e.is_unparallel_exec);
+
+        e.open(&ectx).await.unwrap();
+        assert!(
+            !e.partial_spill_handles.is_empty(),
+            "parallel HashAgg must register partial_spill_handles"
+        );
+
+        // Attach a real spilled DataInDiskByChunks so we also verify offloaded cleanup.
+        let spilled_io = Arc::new(new_data_in_disk_by_chunks(
+            &tps,
+            "hash_agg_drop_nonblocking_test".to_owned(),
+        ));
+        spilled_io.get_disk_tracker().attach_to(&stmt_disk).unwrap();
+        let sample_chk = batches(&[&[(1, 10.0), (2, 20.0)]]).pop().unwrap();
+        spilled_io.add(&sample_chk).unwrap();
+        assert!(
+            stmt_disk.bytes_consumed() > 0,
+            "spilled disk container must consume disk tracker bytes before drop"
+        );
+
+        let state_arc = Arc::clone(&e.partial_spill_handles[0].state);
+        {
+            let mut st = state_arc.lock();
+            st.spilled_chunks_io.push(Arc::clone(&spilled_io));
+        }
+
+        // Simulate an active BlockingPool spill holding `state.lock()` for 300ms.
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let spill_hold = Duration::from_millis(300);
+        let hold_state = Arc::clone(&state_arc);
+        let spill_thread = tokio::task::spawn_blocking(move || {
+            let _guard = hold_state.lock();
+            let _ = locked_tx.send(());
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test: runs on tokio spawn_blocking thread to simulate slow spill"
+            )]
+            std::thread::sleep(spill_hold);
+        });
+        locked_rx.await.unwrap();
+
+        // Run both the executor drop and a sibling bypass task on the SAME 1-worker NoSteal pool.
+        let (drop_started_tx, drop_started_rx) = tokio::sync::oneshot::channel();
+        let drop_task = pool.spawn("drop_hash_agg", async move {
+            let _ = drop_started_tx.send(());
+            tokio::task::yield_now().await;
+            let t0 = Instant::now();
+            drop(e);
+            t0.elapsed()
+        });
+        let bypass_task = pool.spawn("bypass_sibling_query", async move {
+            let _ = drop_started_rx.await;
+            let t0 = Instant::now();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            t0.elapsed()
+        });
+
+        let drop_elapsed = drop_task.await.unwrap();
+        let bypass_elapsed = bypass_task.await.unwrap();
+
+        assert!(
+            drop_elapsed < Duration::from_millis(100),
+            "HashAggExec::drop blocked the NoSteal worker for {drop_elapsed:?} while spill held state.lock()"
+        );
+        assert!(
+            bypass_elapsed < Duration::from_millis(120),
+            "sibling task on 1-worker NoSteal pool stalled for {bypass_elapsed:?} behind HashAggExec::drop"
+        );
+
+        // Once the active spill thread finishes, the offloaded spawn_blocking cleanup must close
+        // the spilled file and return the disk tracker to 0.
+        spill_thread.await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while stmt_disk.bytes_consumed() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            stmt_disk.bytes_consumed(),
+            0,
+            "offloaded Drop cleanup must zero and detach spilled disk tracker"
+        );
+        assert_eq!(
+            spilled_io.get_disk_tracker().bytes_consumed(),
+            0,
+            "offloaded Drop cleanup must close spilled DataInDiskByChunks"
+        );
+    });
 }

@@ -50,7 +50,7 @@ impl SetExecutor {
 
     /// Next implements the Executor Next interface with `&mut dyn SessionContext` (N2).
     // go: SetExecutor.Next L1 [M-CTX]
-    pub fn next_with_sctx(
+    pub async fn next_with_sctx(
         &mut self,
         sctx: &mut dyn SessionContext,
         req: &mut Chunk,
@@ -61,13 +61,34 @@ impl SetExecutor {
         }
         self.done = true;
         let vars = std::mem::take(&mut self.vars);
-        let r = self.next_assignments(sctx, &vars);
+        let r = self.next_assignments(sctx, &vars).await;
         self.vars = vars;
         r
     }
 
+    // glue: async expression evaluation for SET assignments containing SLEEP (#1270)
+    async fn eval_set_expr(
+        eval_ctx: tidb_sessionctx::exprctx::EvalContextRef,
+        cancel: tidb_runtime::cancel::KillCancel,
+        expr: &tidb_expression::expression::ExprRef,
+    ) -> Result<tidb_types::datum::Datum, Error> {
+        if let Some(arg) = tidb_expression::util::sleep_arg(expr)
+            && !tidb_expression::util::expr_has_sleep(arg)
+        {
+            return crate::sleep::eval_async_sleep_scalar(&eval_ctx, arg, &cancel).await;
+        }
+        if tidb_expression::util::expr_has_sleep(expr) {
+            let expr_c = std::sync::Arc::clone(expr);
+            return crate::sleep::spawn_blocking_eval(move || {
+                expr_c.eval(&*eval_ctx, &EvalState::default(), Row::default())
+            })
+            .await?;
+        }
+        expr.eval(&*eval_ctx, &EvalState::default(), Row::default())
+    }
+
     // glue: the loop body of SetExecutor.Next (split out so `self.vars` is borrowed once)
-    fn next_assignments(
+    async fn next_assignments(
         &mut self,
         sctx: &mut dyn SessionContext,
         vars: &[VarAssignment],
@@ -85,11 +106,12 @@ impl SetExecutor {
                     )?;
                     continue;
                 }
-                let eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
                 let expr = v.expr.as_ref().ok_or_else(|| {
                     tidb_base::errors::new("SET NAMES/CHARSET missing expression".to_owned())
                 })?;
-                let dt = expr.eval(&*eval_ctx, &EvalState::default(), Row::default())?;
+                let eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
+                let cancel = sctx.kill_cancel();
+                let dt = Self::eval_set_expr(eval_ctx, cancel, expr).await?;
                 let cs = String::from_utf8_lossy(dt.get_string()).into_owned();
                 let co = v
                     .extend_value
@@ -102,11 +124,13 @@ impl SetExecutor {
             let name = tidb_base::gostd::to_lower(&v.name);
             if !v.is_system {
                 // Set user variable.
-                let eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
                 let expr = v.expr.as_ref().ok_or_else(|| {
                     tidb_base::errors::new("SET user variable missing expression".to_owned())
                 })?;
-                let value = expr.eval(&*eval_ctx, &EvalState::default(), Row::default())?;
+                let eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
+                let cancel = sctx.kill_cancel();
+                let value = Self::eval_set_expr(eval_ctx, cancel, expr).await?;
+                let eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
                 let ret_tp = expr.get_type(&*eval_ctx).into_owned();
                 let session_vars = sctx.get_session_vars_mut();
                 if value.is_null() {
@@ -121,13 +145,13 @@ impl SetExecutor {
                 continue;
             }
 
-            self.set_sys_variable(sctx, &name, v)?;
+            self.set_sys_variable(sctx, &name, v).await?;
         }
         Ok(())
     }
 
     // go: SetExecutor.setSysVariable L2 (the GLOBAL branch, the legacy instance scope and the snapshot read-TS validation of tidb_snapshot / tx_read_ts are refused by PlanBuilder::build_set before open; RequireDynamicPrivileges is set only by extension sysvars, which tidb-rs does not register)
-    fn set_sys_variable(
+    async fn set_sys_variable(
         &mut self,
         sctx: &mut dyn SessionContext,
         name: &str,
@@ -166,7 +190,7 @@ impl SetExecutor {
             return Err(refused_by_planner("SET GLOBAL"));
         }
         // Set session variable
-        let val_str = self.get_var_value(sctx, v, None)?;
+        let val_str = self.get_var_value(sctx, v, None).await?;
         let session_vars = sctx.get_session_vars_mut();
         if session_vars.in_txn() {
             if name == TxnIsolationOneShot || name == TiDBTxnReadTS {
@@ -244,7 +268,7 @@ impl SetExecutor {
     }
 
     // go: SetExecutor.getVarValue L2 (the session context as in M-CTX; the value text is a Rust String: sysvar values are UTF-8 in the session variables port, so invalid UTF-8 bytes become U+FFFD)
-    fn get_var_value(
+    async fn get_var_value(
         &mut self,
         sctx: &mut dyn SessionContext,
         v: &VarAssignment,
@@ -264,11 +288,12 @@ impl SetExecutor {
             }
             return sctx.get_session_vars_mut().get_global_system_var(&v.name);
         }
-        let eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
         let expr = v.expr.as_ref().ok_or_else(|| {
             tidb_base::errors::new("SET system variable missing expression".to_owned())
         })?;
-        let native_val = expr.eval(&*eval_ctx, &EvalState::default(), Row::default())?;
+        let eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
+        let cancel = sctx.kill_cancel();
+        let native_val = Self::eval_set_expr(eval_ctx, cancel, expr).await?;
         if native_val.is_null() {
             return Ok(String::new());
         }

@@ -5,6 +5,10 @@
 //! These hooks are process-global and every domain construction overwrites them, so the tests
 //! live in their own test binary: no other test in this process builds a domain, and the tests
 //! here are serialized by `HOOK_TEST_LOCK`.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

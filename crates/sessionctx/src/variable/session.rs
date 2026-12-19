@@ -292,6 +292,12 @@ pub struct SessionState {
     pub rng: super::session_state::SharedField<super::session_state::MysqlRng>,
     /// StatsLoadSyncWait indicates how long to wait for stats load before timeout.
     pub stats_load_sync_wait: i64,
+    /// When true, `SyncWaitStatsLoadPoint` yields to `Session`'s async compile loop via
+    /// `ErrStatsLoadNeedsAsyncWait` instead of blocking the calling worker thread (`#1270`).
+    pub stats_load_async_wait: bool,
+    /// Items already awaited via `handle_stats_load_async_wait_retry` during the current
+    /// statement's compile loop so timed-out/failed `DoChan` items are not re-requested on retry.
+    pub stats_load_waited_items: Option<std::collections::HashSet<tidb_model::TableItemID>>,
     /// The bytes limit of MemTracker (`MemTracker.SetBytesLimit`).
     pub mem_tracker_bytes_limit: i64,
     /// OptimizerFixControl control some details of the optimizer behavior through the tidb_opt_fix_control variable.
@@ -378,6 +384,8 @@ impl Default for SessionState {
             ),
             stats_load_sync_wait: super::tidb_vars::StatsLoadSyncWait
                 .load(std::sync::atomic::Ordering::SeqCst),
+            stats_load_async_wait: false,
+            stats_load_waited_items: None,
             mem_tracker_bytes_limit: super::tidb_vars::DefTiDBMemQuotaQuery,
             optimizer_fix_control: HashMap::new(),
             runtime_filter_types: Vec::new(),
@@ -978,9 +986,10 @@ impl SessionVars {
 /// the memory/OOM/log atomics, `tidb_generate_binary_plan`, whose hook only stores
 /// `GenerateBinaryPlan` (read by the statements summary's `BINARY_PLAN` and the slow log),
 /// the slow log rules and rate limit, whose hooks only store `GlobalSlowLogRules` and
-/// `GlobalSlowLogRateLimiter` (read by the slow log), and `max_prepared_stmt_count`, whose
-/// hook only stores `MaxPreparedStmtCountValue` (instance-wide prepared-statement cap, #964).
-pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 9] = [
+/// `GlobalSlowLogRateLimiter` (read by the slow log), `max_prepared_stmt_count`, whose
+/// hook only stores `MaxPreparedStmtCountValue` (instance-wide prepared-statement cap, #964),
+/// and `tidb_table_cache_lease`, whose hook only stores `TableCacheLease` (D06.4 part 2).
+pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 10] = [
     super::names::TiDBServerMemoryLimit,
     super::names::TiDBServerMemoryLimitSessMinSize,
     "tidb_mem_oom_action",
@@ -990,6 +999,7 @@ pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 9] = [
     "tidb_slow_log_rules",
     "tidb_slow_log_max_per_sec",
     "max_prepared_stmt_count",
+    "tidb_table_cache_lease",
 ];
 
 struct DefaultOnlyGlobalAccessor;
@@ -1066,3 +1076,23 @@ impl<T: ?Sized + Sync> AmbiguousIfSync<Invalid> for T {}
 const _: fn() = || {
     let _ = <SessionVars as AmbiguousIfSync<_>>::some_item;
 };
+
+#[cfg(test)]
+mod readonly_global_sync_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn sync_readonly_memory_globals_updates_table_cache_lease() {
+        let prev = super::super::tidb_vars::TableCacheLease.load(Ordering::SeqCst);
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_table_cache_lease").then(|| "7".to_owned())
+        });
+        assert_eq!(
+            super::super::tidb_vars::TableCacheLease.load(Ordering::SeqCst),
+            7
+        );
+        // Restore previous value so other tests see the default.
+        super::super::tidb_vars::TableCacheLease.store(prev, Ordering::SeqCst);
+    }
+}
