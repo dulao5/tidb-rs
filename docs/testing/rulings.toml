@@ -1586,3 +1586,18 @@ rationale = "Security fix ported from upstream master after v8.5.8 (pre-authenti
 approver = "zhigang-du"
 approved = "2026-12-18"
 reopen = "Baseline upgraded to a Go TiDB version containing 54f06aa594 (difference disappears, delete this ruling), or the owner decides not to port the fix."
+
+# ---- /optimize_trace/dump missing-file 404 instead of Go plan_replayer.go:192 nil-err panic (#1357) ----
+
+[[ruling]]
+id = "R109"
+name = "optimize-trace-dump-missing-file-404-no-nil-panic"
+class = "divergence"
+plane = "protocol"
+layer = "none"
+test = "crates/poc/server/src/status.rs::optimize_trace_dump_local_hit_validation_miss_and_peer_forward"
+source = "Issue #1357 (upstream-pitfall, go-bug-fixed); PR #1359 (D14.2 O-4b-1)"
+evidence = "In Go TiDB v8.5.8, downloadFileHandler.handleDownloadFile (pkg/server/handler/optimizor/plan_replayer.go:190-192) writes HTTP 404 and the body \"can't find dump file <name> in any remote server\" via fmt.Fprintf, then unconditionally calls handler.WriteError(w, err) without checking `if err != nil`. When fmt.Fprintf succeeds (`err == nil`), handler.WriteError dereferences nil, causing net/http to recover the panic and abruptly close the TCP connection (reproduced live on Go TiDB v8.5.8: RemoteDisconnected). tidb-rs cleanly returns HTTP 404 Not Found with Content-Type: text/plain; charset=utf-8 and body \"can't find dump file <name> in any remote server\"."
+rationale = "Avoids replicating an unintended nil-pointer dereference panic in the status HTTP handler and returns the exact HTTP 404 status and error text Go's lines 190-191 intended to send."
+approver = "pending-owner"
+reopen = "Owner chooses option B (replicate Go's connection drop), or baseline is upgraded to a Go TiDB version that guards plan_replayer.go:192 with `if err != nil` (difference disappears, delete this ruling)."
