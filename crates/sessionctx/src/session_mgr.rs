@@ -77,6 +77,96 @@ pub struct OOMAlarmVariablesInfo {
     pub session_mem_quota_query: i64,
 }
 
+/// Per-connection slot holding the latest [`ProcessInfo`] snapshot (D16.1 Item 1, `rs-native-opt`).
+///
+/// Uses a per-connection `parking_lot::Mutex` rather than `ArcSwapOption` to eliminate
+/// cross-core atomic debt/refcount coordination on every query, and supports in-place
+/// `Arc::get_mut` reuse of `String` buffers when no concurrent reader holds a snapshot clone.
+// glue: per-connection ProcessInfo slot with in-place reuse fast path
+#[derive(Default)]
+pub struct ProcessInfoSlot {
+    inner: parking_lot::Mutex<Option<Arc<ProcessInfo>>>,
+}
+
+impl ProcessInfoSlot {
+    /// Creates an empty [`ProcessInfoSlot`].
+    // glue: constructor for empty ProcessInfoSlot
+    pub fn empty() -> Self {
+        Self {
+            inner: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// Returns a cloned snapshot of the current [`ProcessInfo`], if any.
+    // glue: reader accessor for SHOW PROCESSLIST / KILL / watchdog
+    pub fn load_full(&self) -> Option<Arc<ProcessInfo>> {
+        self.inner.lock().clone()
+    }
+
+    /// Replaces the stored [`ProcessInfo`] snapshot.
+    // glue: direct slot replacement for teardown or cold sync
+    pub fn store(&self, val: Option<Arc<ProcessInfo>>) {
+        *self.inner.lock() = val;
+    }
+
+    /// Updates the stored [`ProcessInfo`] in place via `Arc::get_mut` when uniquely owned
+    /// (zero `Arc`/buffer reallocations on the steady-state query path), falling back to
+    /// copy-on-write construction via `build_cow` whenever the slot is empty or a concurrent
+    /// reader holds a snapshot clone.
+    // glue: in-place reuse or COW ProcessInfo update under per-connection mutex
+    pub fn update_in_place_or_cow<F, B>(&self, update_in_place: F, build_cow: B)
+    where
+        F: FnOnce(&mut ProcessInfo),
+        B: FnOnce(Option<&ProcessInfo>) -> ProcessInfo,
+    {
+        let mut guard = self.inner.lock();
+        if let Some(arc) = guard.as_mut()
+            && let Some(pi) = Arc::get_mut(arc)
+        {
+            update_in_place(pi);
+            return;
+        }
+        let next = build_cow(guard.as_deref());
+        *guard = Some(Arc::new(next));
+    }
+
+    /// Mutates an existing [`ProcessInfo`] in place when uniquely owned, or clones and
+    /// updates it when shared; returns without doing anything if the slot is empty or
+    /// `should_update` returns `false`.
+    // glue: conditional in-place or COW mutation for UpdateProcessInfo / mark_in_select
+    pub fn mutate_if_present<P, F>(&self, should_update: P, mutate: F)
+    where
+        P: FnOnce(&ProcessInfo) -> bool,
+        F: FnOnce(&mut ProcessInfo),
+    {
+        let mut guard = self.inner.lock();
+        let Some(arc) = guard.as_mut() else {
+            return;
+        };
+        if !should_update(arc) {
+            return;
+        }
+        if let Some(pi) = Arc::get_mut(arc) {
+            mutate(pi);
+        } else {
+            let mut cloned = (**arc).clone();
+            mutate(&mut cloned);
+            *arc = Arc::new(cloned);
+        }
+    }
+}
+
+/// Copies `src` into `dst` without reallocating when `dst` already equals `src` or has
+/// sufficient capacity.
+// glue: reusable String assignment helper for in-place ProcessInfo updates
+#[inline]
+pub fn assign_str(dst: &mut String, src: &str) {
+    if dst != src {
+        dst.clear();
+        dst.push_str(src);
+    }
+}
+
 /// ProcessInfo is a struct used for show processlist, kill, and expensive-query monitoring.
 #[derive(Clone)]
 pub struct ProcessInfo {

@@ -384,7 +384,7 @@ async fn kill_query_during_write_result_set_exits_at_packet_boundary_without_tea
             killer.signal_handle(),
             killer.conn_id_handle(),
         ),
-        Arc::new(arc_swap::ArcSwapOption::empty()),
+        Arc::new(tidb_sessionctx::session_mgr::ProcessInfoSlot::empty()),
     );
     mgr.register_conn(Arc::clone(&ctrl));
     let finish_cancel = ctrl.install_finish_cancel();
@@ -622,8 +622,8 @@ async fn catch_unwind_future_recovers_four_runtime_errors_and_rethrows_others() 
             "in_write_result_set must be cleared on recovery"
         );
         assert!(
-            killer.is_connection_alive.load().is_none(),
-            "connection alive probe must be cleared on recovery"
+            !killer.has_active_connection_alive_probe(),
+            "connection alive probe must be inactive on recovery"
         );
     }
 
@@ -649,8 +649,8 @@ async fn catch_unwind_future_recovers_four_runtime_errors_and_rethrows_others() 
             "in_write_result_set must be cleared even when rethrowing"
         );
         assert!(
-            killer.is_connection_alive.load().is_none(),
-            "connection alive probe must be cleared even when rethrowing"
+            !killer.has_active_connection_alive_probe(),
+            "connection alive probe must be inactive even when rethrowing"
         );
     }
 }
@@ -867,7 +867,7 @@ async fn kill_query_during_sleep_resets_killer_and_returns_row_not_1317() {
             conn_id,
             Arc::clone(&killer),
             tidb_ctx.kill_cancel(),
-            Arc::new(arc_swap::ArcSwapOption::empty()),
+            Arc::new(tidb_sessionctx::session_mgr::ProcessInfoSlot::empty()),
         );
         mgr.register_conn(Arc::clone(&ctrl));
         let finish_cancel = ctrl.install_finish_cancel();

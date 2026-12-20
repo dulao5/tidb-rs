@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::contextutil::{SQLWarn, WarnLevelWarning};
@@ -2135,7 +2134,7 @@ impl QueryCtx for PocSessionCtx {
         true
     }
 
-    fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
+    fn process_info_slot(&self) -> Arc<tidb_sessionctx::session_mgr::ProcessInfoSlot> {
         Arc::clone(&self.session.state.ctrl.process_info)
     }
 

@@ -433,7 +433,7 @@ struct CompatCtx {
     next_stmt_id: u32,
     stmts: HashMap<u32, Box<dyn PreparedStatement>>,
     killer: Arc<SqlKiller>,
-    proc_info: Arc<arc_swap::ArcSwapOption<ProcessInfo>>,
+    proc_info: Arc<tidb_sessionctx::session_mgr::ProcessInfoSlot>,
 }
 
 #[async_trait]
@@ -461,7 +461,7 @@ impl IDriver for CompatDriver {
             next_stmt_id: 1,
             stmts: HashMap::new(),
             killer,
-            proc_info: Arc::new(arc_swap::ArcSwapOption::empty()),
+            proc_info: Arc::new(tidb_sessionctx::session_mgr::ProcessInfoSlot::empty()),
         }))
     }
 }
@@ -587,7 +587,7 @@ impl QueryCtx for CompatCtx {
     fn sql_killer(&self) -> Arc<SqlKiller> {
         Arc::clone(&self.killer)
     }
-    fn process_info_slot(&self) -> Arc<arc_swap::ArcSwapOption<ProcessInfo>> {
+    fn process_info_slot(&self) -> Arc<tidb_sessionctx::session_mgr::ProcessInfoSlot> {
         Arc::clone(&self.proc_info)
     }
     fn user(&self) -> Option<UserIdentity> {

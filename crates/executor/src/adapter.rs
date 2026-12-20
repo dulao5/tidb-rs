@@ -603,8 +603,18 @@ impl ExecStmt {
         let cmd = sctx.get_session_vars().command_value as u8;
         let sql = self.origin_text().to_owned();
         let max_execution_time = sctx.get_session_vars().get_max_execution_time();
-        // Update processinfo, ShowProcess() will use it.
-        sctx.set_process_info(&sql, SystemTime::now(), cmd, max_execution_time);
+        // Update processinfo, ShowProcess() will use it. Reuse statement start time on fast
+        // OLTP compiles (<= 1ms, no max_execution_time) to avoid an extra clock_gettime
+        // (D16.1 Item 1, rs-native-opt).
+        let process_time = if max_execution_time > 0
+            || sctx.get_session_vars().duration_compile > tidb_base::gostd::time::MILLISECOND
+            || sctx.get_session_vars().start_time.unix() <= 0
+        {
+            SystemTime::now()
+        } else {
+            sctx.get_session_vars().start_time.to_system_time()
+        };
+        sctx.set_process_info(&sql, process_time, cmd, max_execution_time);
         if sctx.get_session_vars().stmt_ctx().stmt_type().is_empty() {
             let label = self.stmt_label()?;
             sctx.get_session_vars().stmt_ctx().set_stmt_type(label);
@@ -750,7 +760,15 @@ impl ExecStmt {
         if !sctx.get_session_vars().stmt_ctx().in_select_stmt {
             max_execution_time = 0;
         }
-        sctx.set_process_info(&sql, SystemTime::now(), cmd, max_execution_time);
+        let process_time = if max_execution_time > 0
+            || sctx.get_session_vars().duration_compile > tidb_base::gostd::time::MILLISECOND
+            || sctx.get_session_vars().start_time.unix() <= 0
+        {
+            SystemTime::now()
+        } else {
+            sctx.get_session_vars().start_time.to_system_time()
+        };
+        sctx.set_process_info(&sql, process_time, cmd, max_execution_time);
 
         let mut ctx = Some(self.exec_ctx(sctx));
         if let Err(err) = self

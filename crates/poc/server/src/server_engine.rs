@@ -1502,11 +1502,7 @@ mod tests {
         fn kill_cancel(&self) -> tidb_runtime::cancel::KillCancel {
             self.0.kill_cancel()
         }
-        fn process_info_slot(
-            &self,
-        ) -> Arc<
-            tidb_server::driver::QueryCtxArcSwapOption<tidb_sessionctx::session_mgr::ProcessInfo>,
-        > {
+        fn process_info_slot(&self) -> Arc<tidb_server::driver::QueryCtxProcessInfoSlot> {
             self.0.process_info_slot()
         }
         fn in_txn(&self) -> bool {

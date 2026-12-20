@@ -52,7 +52,7 @@ struct KillTestCtx {
     user: Option<UserIdentity>,
     killer: Arc<SqlKiller>,
     kill_cancel: KillCancel,
-    proc_info: Arc<arc_swap::ArcSwapOption<ProcessInfo>>,
+    proc_info: Arc<tidb_sessionctx::session_mgr::ProcessInfoSlot>,
     mode: TestMode,
 }
 
@@ -165,7 +165,7 @@ impl IDriver for KillTestDriver {
             user: None,
             killer,
             kill_cancel,
-            proc_info: Arc::new(arc_swap::ArcSwapOption::empty()),
+            proc_info: Arc::new(tidb_sessionctx::session_mgr::ProcessInfoSlot::empty()),
             mode: self.mode.clone(),
         }))
     }
@@ -263,7 +263,7 @@ impl QueryCtx for KillTestCtx {
     fn check_connection_alive_during_execute(&self) -> bool {
         matches!(self.mode, TestMode::SlowUntilKill { .. })
     }
-    fn process_info_slot(&self) -> Arc<arc_swap::ArcSwapOption<ProcessInfo>> {
+    fn process_info_slot(&self) -> Arc<tidb_sessionctx::session_mgr::ProcessInfoSlot> {
         Arc::clone(&self.proc_info)
     }
     fn user(&self) -> Option<UserIdentity> {

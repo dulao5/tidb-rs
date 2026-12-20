@@ -22,7 +22,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use tidb_base::contextutil::SQLWarn;
 use tidb_base::mysql::{self, PrivilegeType, ReloadPriv, SelectPriv, ShutdownPriv};
@@ -409,7 +408,7 @@ struct CmdTestCtx {
     idle_txn_timeout: i64,
     killer: Arc<SqlKiller>,
     kill_cancel: KillCancel,
-    process_info: Arc<ArcSwapOption<ProcessInfo>>,
+    process_info: Arc<tidb_sessionctx::session_mgr::ProcessInfoSlot>,
     retrying: bool,
     driver: Arc<CmdTestDriver>,
 }
@@ -456,7 +455,7 @@ impl IDriver for CmdTestDriver {
             idle_txn_timeout: idle_txn,
             killer,
             kill_cancel,
-            process_info: Arc::new(ArcSwapOption::empty()),
+            process_info: Arc::new(tidb_sessionctx::session_mgr::ProcessInfoSlot::empty()),
             retrying: false,
             driver: Arc::new(CmdTestDriver {
                 priv_handle: Arc::clone(&self.priv_handle),
@@ -621,7 +620,7 @@ impl QueryCtx for CmdTestCtx {
     fn kill_cancel(&self) -> KillCancel {
         self.kill_cancel.clone()
     }
-    fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
+    fn process_info_slot(&self) -> Arc<tidb_sessionctx::session_mgr::ProcessInfoSlot> {
         Arc::clone(&self.process_info)
     }
     fn set_process_info(&mut self, sql: &str, t: SystemTime, command: u8, max_execution_time: u64) {

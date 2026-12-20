@@ -72,9 +72,13 @@ pub fn unix(mut sec: i64, mut nsec: i64) -> Time {
 /// Now returns the current local time.
 // go-std: time.Now L2 (wall clock only, see the file comment)
 pub fn now() -> Time {
-    let d = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+    from_system_time(std::time::SystemTime::now())
+}
+
+/// Converts a `std::time::SystemTime` into a local [`Time`] matching [`now`].
+// glue: D16.1 Item 1 reuse already-sampled SystemTime without an extra clock_gettime
+pub fn from_system_time(st: std::time::SystemTime) -> Time {
+    let d = st.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let mut t = unix_time(d.as_secs() as i64, d.subsec_nanos() as i32);
     t.set_loc(super::local());
     t
@@ -323,6 +327,20 @@ impl Time {
     // go-std: time.Time.Unix L1
     pub fn unix(&self) -> i64 {
         self.unix_sec()
+    }
+
+    /// Converts this [`Time`] into a [`std::time::SystemTime`].
+    // glue: D16.1 Item 1 reuse SessionVars.start_time as SystemTime without an extra clock_gettime
+    pub fn to_system_time(&self) -> std::time::SystemTime {
+        let secs = self.unix_sec();
+        let nsec = self.nanosecond() as u32;
+        if secs >= 0 {
+            std::time::UNIX_EPOCH + std::time::Duration::new(secs as u64, nsec)
+        } else {
+            let neg_secs = secs.unsigned_abs();
+            let base = std::time::UNIX_EPOCH - std::time::Duration::from_secs(neg_secs);
+            base + std::time::Duration::from_nanos(u64::from(nsec))
+        }
     }
 
     /// ZoneBounds returns the bounds of the time zone in effect at time t.

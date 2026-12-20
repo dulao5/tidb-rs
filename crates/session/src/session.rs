@@ -19,7 +19,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Instant, SystemTime};
 
-use arc_swap::ArcSwapOption;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use tidb_base::Error;
@@ -40,8 +39,8 @@ use tidb_planner::core::plan_cache_utils::{
 };
 use tidb_runtime::cancel::KillCancel;
 use tidb_sessionctx::session_mgr::{
-    AtomicUnixTime, OOMAlarmVariablesInfo, ProcessInfo, SessionManager, TxnInfoProvider,
-    TxnInfoSnapshot,
+    AtomicUnixTime, OOMAlarmVariablesInfo, ProcessInfo, ProcessInfoSlot, SessionManager,
+    TxnInfoProvider, TxnInfoSnapshot, assign_str,
 };
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 use tidb_sessionctx::variable::session_methods::prepare_dedup_cache_key;
@@ -129,8 +128,8 @@ pub struct SessCtx {
     /// Cached `LogHook` bound to `session_manager` so `ResetContextOfStmt` does not allocate a
     /// new closure `Arc` on every statement (#685 / I1).
     mem_exceed_log_hook: tidb_memory::action::LogHook,
-    /// Lock-free `ProcessInfo` slot shared with `ServerSessionManager`.
-    pub(crate) process_info: Arc<ArcSwapOption<ProcessInfo>>,
+    /// Per-connection `ProcessInfo` slot shared with `ServerSessionManager`.
+    pub(crate) process_info: Arc<ProcessInfoSlot>,
     /// Per-session cursor tracker (`session.cursorTracker`) for detached lazy cursors.
     pub(crate) cursor_tracker: Arc<dyn tidb_sessionctx::cursor::Tracker>,
     store: Arc<dyn Storage>,
@@ -2397,15 +2396,22 @@ impl SessionCore {
         command: u8,
         max_execution_time: u64,
     ) {
-        self.sctx.process = Some(ProcessArgs {
-            sql: sql.to_owned(),
-            time: t,
-            command,
-            max_execution_time,
-        });
+        if let Some(args) = self.sctx.process.as_mut() {
+            assign_str(&mut args.sql, sql);
+            args.time = t;
+            args.command = command;
+            args.max_execution_time = max_execution_time;
+        } else {
+            self.sctx.process = Some(ProcessArgs {
+                sql: sql.to_owned(),
+                time: t,
+                command,
+                max_execution_time,
+            });
+        }
 
         let vars = &self.sctx.vars;
-        let sc = vars.stmt_ctx_arc();
+        let sc = vars.stmt_ctx();
         let mut cur_txn_start_ts = 0;
         let mut cur_txn_create_time = None;
         if command != tidb_base::mysql::ComSleep || vars.in_txn() {
@@ -2424,93 +2430,182 @@ impl SessionCore {
         {
             cur_txn_start_ts = ext_ts;
         }
-        let sql_cpu_usage = if command == tidb_base::mysql::ComSleep {
-            None
-        } else {
-            Some(Arc::clone(&vars.sql_cpu_usages))
-        };
-        let stats_info = format_stats_info(self.sctx.current_plan.as_ref());
-        let old_pi = self.sctx.process_info.load();
-        let time = match old_pi.as_deref() {
-            Some(old) if old.info == sql && old.command == command => old.time,
-            _ => t,
-        };
-        let (user, host) = match &vars.user {
-            Some(u) => (u.username.clone(), u.hostname.clone()),
-            None => match old_pi.as_deref() {
-                Some(old) => (old.user.clone(), old.host.clone()),
-                None => (String::new(), String::new()),
-            },
-        };
-        let port = if !vars.port.is_empty() {
-            vars.port.clone()
-        } else {
-            old_pi
-                .as_deref()
-                .map(|old| old.port.clone())
-                .unwrap_or_default()
-        };
         let oom_alarm_variables_info = OOMAlarmVariablesInfo {
             session_analyze_version: vars.analyze_version as isize,
             session_enabled_rate_limit_action: vars.enabled_rate_limit_action,
             session_mem_quota_query: vars.mem_quota_query,
         };
-        let pi = ProcessInfo {
-            id: vars.connection_id,
-            user,
-            host,
-            port,
-            db: vars.current_db.clone(),
-            command,
-            time,
-            state: vars.status(),
-            info: sql.to_owned(),
-            digest: sc.sql_digest().1.string().to_owned(),
-            max_execution_time,
-            redact_sql: vars.enable_redact_log.clone(),
-            session_alias: vars.session_alias.clone(),
-            resource_group_name: sc.resource_group_name.clone(),
-            cur_txn_start_ts,
-            cur_txn_create_time,
-            cursor_tracker: Some(Arc::clone(&self.sctx.cursor_tracker)),
-            expensive_log_time: AtomicUnixTime::none(),
-            expensive_txn_log_time: AtomicUnixTime::from_option(
-                old_pi
-                    .as_deref()
-                    .filter(|old| {
-                        old.cur_txn_start_ts != 0 && old.cur_txn_start_ts == cur_txn_start_ts
-                    })
-                    .and_then(|old| old.expensive_txn_log_time.load()),
-            ),
-            // Keep vars.stmt_ctx unshared (strong_count == 1) so Compiler/PlanBuilder/ExecStmt
-            // can continue calling vars.stmt_ctx_mut().
-            stmt_ctx: None,
-            has_stmt_ctx: true,
-            mem_tracker: Some(Arc::clone(&vars.mem_root)),
-            disk_tracker: Some(Arc::clone(&vars.disk_root)),
-            sql_cpu_usage,
-            runtime_stats_coll: sc.runtime_stats_coll.clone(),
-            sync_exec_details: Some(Arc::clone(&sc.sync_exec_details)),
-            in_restricted_sql: sc.in_restricted_sql,
-            affected_rows: sc.affected_rows(),
-            table_ids: sc.table_ids(),
-            index_names: sc.index_names(),
-            stats_info,
-            oom_alarm_variables_info,
-        };
+        let state = vars.status();
+        let affected_rows = sc.affected_rows();
+        let (_, digest_obj) = sc.sql_digest();
+        let digest_str = digest_obj.string();
+        let current_plan = self.sctx.current_plan.as_ref();
+        let cursor_tracker = &self.sctx.cursor_tracker;
+
+        self.sctx.process_info.update_in_place_or_cow(
+            |pi| {
+                // Rule (c): preserve `time` ONLY when both `info` and `command` match.
+                if pi.info != sql || pi.command != command {
+                    pi.time = t;
+                }
+                // Rule (a): ALWAYS reset `expensive_log_time` per statement.
+                pi.expensive_log_time.store(None);
+                // Rule (b): carry `expensive_txn_log_time` ONLY across same non-zero txn.
+                if !(pi.cur_txn_start_ts != 0 && pi.cur_txn_start_ts == cur_txn_start_ts) {
+                    pi.expensive_txn_log_time.store(None);
+                }
+
+                pi.id = vars.connection_id;
+                if let Some(u) = &vars.user {
+                    assign_str(&mut pi.user, &u.username);
+                    assign_str(&mut pi.host, &u.hostname);
+                }
+                if !vars.port.is_empty() {
+                    assign_str(&mut pi.port, &vars.port);
+                }
+                assign_str(&mut pi.db, &vars.current_db);
+                pi.command = command;
+                pi.state = state;
+                assign_str(&mut pi.info, sql);
+                assign_str(&mut pi.digest, digest_str);
+                pi.max_execution_time = max_execution_time;
+                assign_str(&mut pi.redact_sql, &vars.enable_redact_log);
+                assign_str(&mut pi.session_alias, &vars.session_alias);
+                assign_str(&mut pi.resource_group_name, &sc.resource_group_name);
+                pi.cur_txn_start_ts = cur_txn_start_ts;
+                pi.cur_txn_create_time = cur_txn_create_time;
+                if !pi
+                    .cursor_tracker
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, cursor_tracker))
+                {
+                    pi.cursor_tracker = Some(Arc::clone(cursor_tracker));
+                }
+                pi.stmt_ctx = None;
+                pi.has_stmt_ctx = true;
+                if !pi
+                    .mem_tracker
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &vars.mem_root))
+                {
+                    pi.mem_tracker = Some(Arc::clone(&vars.mem_root));
+                }
+                if !pi
+                    .disk_tracker
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &vars.disk_root))
+                {
+                    pi.disk_tracker = Some(Arc::clone(&vars.disk_root));
+                }
+                if command == tidb_base::mysql::ComSleep {
+                    pi.sql_cpu_usage = None;
+                } else if !pi
+                    .sql_cpu_usage
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &vars.sql_cpu_usages))
+                {
+                    pi.sql_cpu_usage = Some(Arc::clone(&vars.sql_cpu_usages));
+                }
+                match (&mut pi.runtime_stats_coll, &sc.runtime_stats_coll) {
+                    (Some(cur), Some(next)) if Arc::ptr_eq(cur, next) => {}
+                    (dst, src) => *dst = src.clone(),
+                }
+                if !pi
+                    .sync_exec_details
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &sc.sync_exec_details))
+                {
+                    pi.sync_exec_details = Some(Arc::clone(&sc.sync_exec_details));
+                }
+                pi.in_restricted_sql = sc.in_restricted_sql;
+                pi.affected_rows = affected_rows;
+                sc.copy_table_ids_into(&mut pi.table_ids);
+                sc.copy_index_names_into(&mut pi.index_names);
+                write_stats_info_into(current_plan, &mut pi.stats_info);
+                pi.oom_alarm_variables_info = oom_alarm_variables_info.clone();
+            },
+            |old_pi| {
+                let sql_cpu_usage = if command == tidb_base::mysql::ComSleep {
+                    None
+                } else {
+                    Some(Arc::clone(&vars.sql_cpu_usages))
+                };
+                let time = match old_pi {
+                    Some(old) if old.info == sql && old.command == command => old.time,
+                    _ => t,
+                };
+                let (user, host) = match &vars.user {
+                    Some(u) => (u.username.clone(), u.hostname.clone()),
+                    None => match old_pi {
+                        Some(old) => (old.user.clone(), old.host.clone()),
+                        None => (String::new(), String::new()),
+                    },
+                };
+                let port = if !vars.port.is_empty() {
+                    vars.port.clone()
+                } else {
+                    old_pi.map(|old| old.port.clone()).unwrap_or_default()
+                };
+                let mut stats_info = String::new();
+                write_stats_info_into(current_plan, &mut stats_info);
+                ProcessInfo {
+                    id: vars.connection_id,
+                    user,
+                    host,
+                    port,
+                    db: vars.current_db.clone(),
+                    command,
+                    time,
+                    state,
+                    info: sql.to_owned(),
+                    digest: digest_str.to_owned(),
+                    max_execution_time,
+                    redact_sql: vars.enable_redact_log.clone(),
+                    session_alias: vars.session_alias.clone(),
+                    resource_group_name: sc.resource_group_name.clone(),
+                    cur_txn_start_ts,
+                    cur_txn_create_time,
+                    cursor_tracker: Some(Arc::clone(cursor_tracker)),
+                    expensive_log_time: AtomicUnixTime::none(),
+                    expensive_txn_log_time: AtomicUnixTime::from_option(
+                        old_pi
+                            .filter(|old| {
+                                old.cur_txn_start_ts != 0
+                                    && old.cur_txn_start_ts == cur_txn_start_ts
+                            })
+                            .and_then(|old| old.expensive_txn_log_time.load()),
+                    ),
+                    // Keep vars.stmt_ctx unshared (strong_count == 1) so Compiler/PlanBuilder/ExecStmt
+                    // can continue calling vars.stmt_ctx_mut().
+                    stmt_ctx: None,
+                    has_stmt_ctx: true,
+                    mem_tracker: Some(Arc::clone(&vars.mem_root)),
+                    disk_tracker: Some(Arc::clone(&vars.disk_root)),
+                    sql_cpu_usage,
+                    runtime_stats_coll: sc.runtime_stats_coll.clone(),
+                    sync_exec_details: Some(Arc::clone(&sc.sync_exec_details)),
+                    in_restricted_sql: sc.in_restricted_sql,
+                    affected_rows,
+                    table_ids: sc.table_ids(),
+                    index_names: sc.index_names(),
+                    stats_info,
+                    oom_alarm_variables_info: oom_alarm_variables_info.clone(),
+                }
+            },
+        );
         if command == tidb_base::mysql::ComSleep {
             self.sctx.current_plan = None;
         }
-        self.sctx.process_info.store(Some(Arc::new(pi)));
     }
 }
 
-/// Formats `plannercore.GetStatsInfo(plan)` into Go's `GenLogFields` `stats` string
-/// (`table:pseudo` when version == 0, else `table:<version>`, comma-separated).
+/// Formats `plannercore.GetStatsInfo(plan)` into `dst` (`table:pseudo` when version == 0,
+/// else `table:<version>`, comma-separated), reusing `dst`'s buffer.
 // go-part: pkg/planner/core/util.go GetStatsInfo + pkg/util/util.go GenLogFields
-fn format_stats_info(plan: Option<&Plan>) -> String {
+fn write_stats_info_into(plan: Option<&Plan>, dst: &mut String) {
+    dst.clear();
     let Some(plan) = plan else {
-        return String::new();
+        return;
     };
     let mut stats_infos = HashMap::new();
     let collect_ok =
@@ -2522,24 +2617,23 @@ fn format_stats_info(plan: Option<&Plan>) -> String {
         }))
         .is_ok();
     if !collect_ok || stats_infos.is_empty() {
-        return String::new();
+        return;
     }
     let mut entries: Vec<(&String, &u64)> = stats_infos.iter().collect();
     entries.sort_unstable_by_key(|(a, _)| *a);
-    let mut buf = String::new();
     for (i, (k, v)) in entries.into_iter().enumerate() {
         if i > 0 {
-            buf.push(',');
+            dst.push(',');
         }
-        buf.push_str(k);
-        buf.push(':');
+        dst.push_str(k);
+        dst.push(':');
         if *v == 0 {
-            buf.push_str("pseudo");
+            dst.push_str("pseudo");
         } else {
-            buf.push_str(&v.to_string());
+            use std::fmt::Write as _;
+            let _ = write!(dst, "{v}");
         }
     }
-    buf
 }
 
 /// The getters of the session's contexts and of the server's objects that blocks not ported
@@ -2731,32 +2825,32 @@ impl SessionCore {
     /// `UpdateProcessInfo()`.
     // go: session.UpdateProcessInfo L2 (omits TableIDs/IndexNames until D05.2 collects them on StmtCtx)
     pub fn update_process_info(&mut self) {
-        let Some(old) = self.sctx.process_info.load_full() else {
-            return;
-        };
         let ext_pinned_ts = self
             .sctx
             .external_read
             .config
             .and_then(|c| c.mode.pinned_ts());
-        let needs_lower_ext_ts = ext_pinned_ts
-            .is_some_and(|ext_ts| old.cur_txn_start_ts == 0 || ext_ts < old.cur_txn_start_ts);
-        if old.cur_txn_start_ts != 0 && !needs_lower_ext_ts {
-            return;
-        }
-        let mut updated = (*old).clone();
         let vars = &self.sctx.vars;
-        updated.cur_txn_start_ts = vars.state.txn_ctx.start_ts;
-        updated.cur_txn_create_time = vars.state.txn_ctx.create_time;
-        if vars.snapshot_ts != 0 {
-            updated.cur_txn_start_ts = vars.snapshot_ts;
-        }
-        if let Some(ext_ts) = ext_pinned_ts
-            && (updated.cur_txn_start_ts == 0 || ext_ts < updated.cur_txn_start_ts)
-        {
-            updated.cur_txn_start_ts = ext_ts;
-        }
-        self.sctx.process_info.store(Some(Arc::new(updated)));
+        self.sctx.process_info.mutate_if_present(
+            |old| {
+                let needs_lower_ext_ts = ext_pinned_ts.is_some_and(|ext_ts| {
+                    old.cur_txn_start_ts == 0 || ext_ts < old.cur_txn_start_ts
+                });
+                old.cur_txn_start_ts == 0 || needs_lower_ext_ts
+            },
+            |updated| {
+                updated.cur_txn_start_ts = vars.state.txn_ctx.start_ts;
+                updated.cur_txn_create_time = vars.state.txn_ctx.create_time;
+                if vars.snapshot_ts != 0 {
+                    updated.cur_txn_start_ts = vars.snapshot_ts;
+                }
+                if let Some(ext_ts) = ext_pinned_ts
+                    && (updated.cur_txn_start_ts == 0 || ext_ts < updated.cur_txn_start_ts)
+                {
+                    updated.cur_txn_start_ts = ext_ts;
+                }
+            },
+        );
     }
 }
 
@@ -4062,7 +4156,7 @@ impl Session {
                     kill_cancel,
                     session_manager: None,
                     mem_exceed_log_hook: build_mem_exceed_log_hook(None),
-                    process_info: Arc::new(ArcSwapOption::empty()),
+                    process_info: Arc::new(ProcessInfoSlot::empty()),
                     cursor_tracker: Arc::new(tidb_sessionctx::cursor::new_tracker()),
                     kv_store_prop: crate::sessionexpr::new_kv_store_prop(Arc::clone(&store)),
                     cached_current_db: parking_lot::Mutex::new(initial_db),
@@ -4397,13 +4491,13 @@ impl Session {
         self.core.sctx.session_manager.as_ref()
     }
 
-    /// Binds a shared lock-free `ProcessInfo` slot so `ServerSessionManager` reads live updates.
+    /// Binds a shared per-connection `ProcessInfo` slot so `ServerSessionManager` reads live updates.
     // glue: shared ProcessInfo slot with ConnControl
-    pub fn set_process_info_slot(&mut self, slot: Arc<ArcSwapOption<ProcessInfo>>) {
+    pub fn set_process_info_slot(&mut self, slot: Arc<ProcessInfoSlot>) {
         self.core.sctx.process_info = slot;
     }
 
-    /// Binds a connection's shared `SqlKiller`, `KillCancel`, `SessionManager`, and lock-free
+    /// Binds a connection's shared `SqlKiller`, `KillCancel`, `SessionManager`, and per-connection
     /// `ProcessInfo` slot so the protocol loop, PoC session, and new-stack session share one
     /// source of truth for `KILL` and `SHOW PROCESSLIST`.
     // glue: shared ConnControl binding across connection loop, poc-session, and tidb-session
@@ -4412,7 +4506,7 @@ impl Session {
         killer: Arc<SqlKiller>,
         kill_cancel: KillCancel,
         session_manager: Option<Arc<dyn SessionManager>>,
-        process_info: Arc<ArcSwapOption<ProcessInfo>>,
+        process_info: Arc<ProcessInfoSlot>,
     ) {
         killer
             .conn_id
@@ -4428,9 +4522,9 @@ impl Session {
         self.core.sctx.process_info = process_info;
     }
 
-    /// Returns the session's lock-free `ProcessInfo` slot.
+    /// Returns the session's shared `ProcessInfo` slot.
     // glue: accessor
-    pub fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
+    pub fn process_info_slot(&self) -> Arc<ProcessInfoSlot> {
         Arc::clone(&self.core.sctx.process_info)
     }
 
@@ -4777,10 +4871,13 @@ impl Session {
         self.core.prepare_txn_ctx().await?;
         self.core.sctx.load_common_global_variables_if_needed()?;
 
-        // sessVars.StartTime = time.Now() (the statements summary's latency and first/last
-        // seen time read it).
-        self.core.sctx.vars.start_time = tidb_base::gostd::time::now();
-        self.core.sctx.start_time = Some(Instant::now());
+        // sessVars.StartTime = time.Now() (taken at statement start — after admission token
+        // acquisition and SQL parsing, matching Go session.go:2031 — so Query_time and
+        // statement-summary latency do not double-count parse time or include token wait).
+        let stmt_sys = SystemTime::now();
+        let stmt_instant = Instant::now();
+        self.core.sctx.vars.start_time = tidb_base::gostd::time::from_system_time(stmt_sys);
+        self.core.sctx.start_time = Some(stmt_instant);
 
         // Write DML statements are still `Stmt::Unported` in the Rust AST (D09.15), so
         // `reset_context_of_stmt` would otherwise fail with `blocked-by:D09.15` before reaching
@@ -4857,10 +4954,7 @@ impl Session {
         // `ProcessInfo` with the unpacked SQL text and `max_execution_time`, resetting `pi.time`
         // so planning time is not charged to execution time.
         guard.se.core.sctx.current_plan = None; // reset current plan
-        guard
-            .se
-            .core
-            .set_process_info(text, SystemTime::now(), cmd_byte, 0);
+        guard.se.core.set_process_info(text, stmt_sys, cmd_byte, 0);
         guard.se.core.sctx.txn.on_stmt_start(&digest);
         let res = guard
             .se

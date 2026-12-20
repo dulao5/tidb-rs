@@ -91,7 +91,7 @@ struct PrivTestCtx {
     pm: Option<UserPrivileges>,
     user: Option<UserIdentity>,
     killer: Arc<SqlKiller>,
-    proc_info: Arc<arc_swap::ArcSwapOption<ProcessInfo>>,
+    proc_info: Arc<tidb_sessionctx::session_mgr::ProcessInfoSlot>,
     cap: u32,
 }
 
@@ -117,7 +117,7 @@ impl IDriver for PrivTestDriver {
             pm: None,
             user: None,
             killer,
-            proc_info: Arc::new(arc_swap::ArcSwapOption::empty()),
+            proc_info: Arc::new(tidb_sessionctx::session_mgr::ProcessInfoSlot::empty()),
             cap: capability,
         }))
     }
@@ -244,7 +244,7 @@ impl QueryCtx for PrivTestCtx {
     fn sql_killer(&self) -> Arc<SqlKiller> {
         Arc::clone(&self.killer)
     }
-    fn process_info_slot(&self) -> Arc<arc_swap::ArcSwapOption<ProcessInfo>> {
+    fn process_info_slot(&self) -> Arc<tidb_sessionctx::session_mgr::ProcessInfoSlot> {
         Arc::clone(&self.proc_info)
     }
     fn user(&self) -> Option<UserIdentity> {
