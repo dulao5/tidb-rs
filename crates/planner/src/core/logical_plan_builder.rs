@@ -8980,8 +8980,9 @@ impl<'ast> PlanBuilder<'ast> {
         };
         use crate::core::memtable_predicate_extractor::{
             ClusterLogTableExtractor, ClusterTableExtractor, HotRegionsHistoryTableExtractor,
-            MemTablePredicateExtractor, StatementsSummaryExtractor, TableStorageStatsExtractor,
-            TiFlashSystemTableExtractor, TiKVRegionStatusExtractor, TikvRegionPeersExtractor,
+            MemTablePredicateExtractor, SlowQueryExtractor, StatementsSummaryExtractor,
+            TableStorageStatsExtractor, TiFlashSystemTableExtractor, TiKVRegionStatusExtractor,
+            TikvRegionPeersExtractor,
         };
         use tidb_infoschema::memtables::{
             TableAnalyzeStatus, TableAttributes, TableCharacterSets, TableCheckConstraints,
@@ -8994,13 +8995,13 @@ impl<'ast> PlanBuilder<'ast> {
             TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions, TablePlacementPolicies,
             TableProcesslist, TableProfiling, TableReferConst, TableResourceGroups,
             TableRunawayWatches, TableSchemaPrivileges, TableSchemata, TableSequences,
-            TableStatementsSummary, TableStatementsSummaryEvicted, TableStatementsSummaryHistory,
-            TableStatistics, TableStorageStats, TableTablePrivileges, TableTables,
-            TableTiDBCheckConstraints, TableTiDBHotRegions, TableTiDBHotRegionsHistory,
-            TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx, TableTiFlashIndexes,
-            TableTiFlashSegments, TableTiFlashTables, TableTiKVRegionPeers, TableTiKVRegionStatus,
-            TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
-            TableVariablesInfo, TableViews,
+            TableSlowQuery, TableStatementsSummary, TableStatementsSummaryEvicted,
+            TableStatementsSummaryHistory, TableStatistics, TableStorageStats,
+            TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions,
+            TableTiDBHotRegionsHistory, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
+            TableTiFlashIndexes, TableTiFlashSegments, TableTiFlashTables, TableTiKVRegionPeers,
+            TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes,
+            TableUserPrivileges, TableVariablesInfo, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -9059,6 +9060,13 @@ impl<'ast> PlanBuilder<'ast> {
                     TableStorageStats => {
                         (true, Some(Box::new(TableStorageStatsExtractor::default())))
                     }
+                    TableSlowQuery => (
+                        true,
+                        Some(Box::new(SlowQueryExtractor::with_explain_ctx(
+                            ctx.vars.stmt_ctx().time_zone(),
+                            ctx.vars.fields.slow_query_file.clone(),
+                        ))),
+                    ),
                     // Ported extractor-less INFORMATION_SCHEMA tables (`p.Extractor == nil` in Go
                     // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4 + RL1–RL2 + CSD1/CSD2a/CSD5/CSD6).
                     TableEngines

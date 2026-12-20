@@ -597,6 +597,15 @@ impl SessionVars {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let disk_root =
             tidb_memory::tracker::new_tracker(tidb_memory::tracker::LabelForSession, -1);
+        // Go `pkg/sessionctx/variable/session.go:2270`: initialize from global config so
+        // `--log-slow-query` / `log.slow-query-file` propagates to every SQL & Coprocessor session.
+        let fields = super::session_fields::SessionVarsFields {
+            slow_query_file: tidb_base::config::get_global_config()
+                .log
+                .slow_query_file
+                .clone(),
+            ..Default::default()
+        };
         SessionVars {
             stmt_ctx_slot: Arc::new(parking_lot::Mutex::new(stmt_ctx.use_chunk_alloc_cell())),
             stmt_ctx,
@@ -607,7 +616,7 @@ impl SessionVars {
                 (CharacterSetConnection.to_owned(), "utf8mb4".to_owned()),
                 (CollationConnection.to_owned(), "utf8mb4_bin".to_owned()),
             ]),
-            fields: super::session_fields::SessionVarsFields::default(),
+            fields,
             time_zone: None,
             tls_connection_state: None,
             state: SessionState::default(),
@@ -1253,5 +1262,25 @@ mod readonly_global_sync_tests {
         });
         assert_eq!(TopSQLMaxStatementCount.load(Ordering::SeqCst), 1);
         assert_eq!(TopSQLMaxCollect.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn session_vars_new_reads_global_config_slow_query_file() {
+        let _lock = SYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = tidb_base::config::get_global_config_arc();
+        struct Restore(Arc<tidb_base::config::Config>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                tidb_base::config::store_global_config(Arc::clone(&self.0));
+            }
+        }
+        let _restore = Restore(Arc::clone(&prev));
+
+        let mut custom = (*prev).clone();
+        custom.log.slow_query_file = "/tmp/custom-tidb-slow.log".to_owned();
+        tidb_base::config::store_global_config(Arc::new(custom));
+
+        let vars = SessionVars::new(Box::new(DefaultOnlyGlobalAccessor));
+        assert_eq!(vars.fields.slow_query_file, "/tmp/custom-tidb-slow.log");
     }
 }

@@ -1,15 +1,15 @@
 //! go-file: pkg/executor/slow_query.go
 //!
 //! `INFORMATION_SCHEMA.SLOW_QUERY` / `CLUSTER_SLOW_QUERY` local slow-log file discovery,
-//! timestamp probing, line/field parsing, column value factories, and runtime statistics
-//! (`D14.2 O-3a`, `specs/D14.2-stmtsummary/spec.md` §7.8; 23/41 Go functions in
-//! `pkg/executor/slow_query.go`, with the streaming `slowQueryRetriever` and planner/executor
-//! wiring following in `O-3b`).
+//! timestamp probing, line/field parsing, column value factories, runtime statistics, and
+//! concurrent streaming [`SlowQueryRetriever`] (`D14.2 O-3a`/`O-3b`,
+//! `specs/D14.2-stmtsummary/spec.md` §7.8; 41/41 Go functions in `pkg/executor/slow_query.go`).
 
 // Constants keep their Go names (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -33,27 +33,32 @@ use tidb_execdetails::execdetails::{
     TpSlowQueryRuntimeStat, TxnRetryStr, WaitPrewriteBinlogTimeStr, WaitTimeStr, WriteKeysStr,
     WriteSizeStr, format_duration,
 };
+use tidb_infoschema::metadef::ClusterTableInstanceColumnName;
+use tidb_infoschema::table::column::get_zero_value;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::{Tracker, format_bytes};
+use tidb_model::{ColumnInfo, TableInfo};
 use tidb_observe::plancodec::codec::decode_plan;
 use tidb_parser::auth::UserIdentity;
+use tidb_runtime::cancel::KillCancel;
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::slow_log::{
     SlowLogBackoffDetail, SlowLogBackoffTotal, SlowLogBinaryPlan, SlowLogBinaryPlanPrefix,
-    SlowLogCompileTimeStr, SlowLogCopProcAddr, SlowLogCopProcAvg, SlowLogCopProcMax,
-    SlowLogCopProcP90, SlowLogCopWaitAddr, SlowLogCopWaitAvg, SlowLogCopWaitMax, SlowLogCopWaitP90,
-    SlowLogDBStr, SlowLogDigestStr, SlowLogDiskMax, SlowLogExecRetryCount, SlowLogExecRetryTime,
-    SlowLogHasMoreResults, SlowLogHostStr, SlowLogIndexNamesStr, SlowLogIsExplicitTxn,
-    SlowLogIsInternalStr, SlowLogIsWriteCacheTable, SlowLogKVTotal, SlowLogMemMax,
-    SlowLogOptimizeTimeStr, SlowLogPDTotal, SlowLogParseTimeStr, SlowLogPlan, SlowLogPlanDigest,
-    SlowLogPlanFromBinding, SlowLogPlanFromCache, SlowLogPlanPrefix, SlowLogPlanSuffix,
-    SlowLogPreProcSubQueryTimeStr, SlowLogPrepared, SlowLogPreprocSubQueriesStr, SlowLogPrevStmt,
-    SlowLogQuerySQLStr, SlowLogQueryTimeStr, SlowLogRRU, SlowLogResourceGroup, SlowLogResultRows,
-    SlowLogRewriteTimeStr, SlowLogSessAliasStr, SlowLogSessionConnectAttrs, SlowLogStartPrefixStr,
-    SlowLogStatsInfoStr, SlowLogStorageFromKV, SlowLogStorageFromMPP, SlowLogSucc,
-    SlowLogTidbCPUUsageDuration, SlowLogTikvCPUUsageDuration, SlowLogTimeStr, SlowLogTxnStartTSStr,
-    SlowLogUserStr, SlowLogWRU, SlowLogWaitRUDuration, SlowLogWaitTSTimeStr, SlowLogWarnings,
-    SlowLogWriteSQLRespTotal,
+    SlowLogCompileTimeStr, SlowLogCopBackoffPrefix, SlowLogCopProcAddr, SlowLogCopProcAvg,
+    SlowLogCopProcMax, SlowLogCopProcP90, SlowLogCopWaitAddr, SlowLogCopWaitAvg, SlowLogCopWaitMax,
+    SlowLogCopWaitP90, SlowLogDBStr, SlowLogDigestStr, SlowLogDiskMax, SlowLogExecRetryCount,
+    SlowLogExecRetryTime, SlowLogHasMoreResults, SlowLogHostStr, SlowLogIndexNamesStr,
+    SlowLogIsExplicitTxn, SlowLogIsInternalStr, SlowLogIsWriteCacheTable, SlowLogKVTotal,
+    SlowLogMemMax, SlowLogOptimizeTimeStr, SlowLogPDTotal, SlowLogParseTimeStr, SlowLogPlan,
+    SlowLogPlanDigest, SlowLogPlanFromBinding, SlowLogPlanFromCache, SlowLogPlanPrefix,
+    SlowLogPlanSuffix, SlowLogPreProcSubQueryTimeStr, SlowLogPrepared, SlowLogPreprocSubQueriesStr,
+    SlowLogPrevStmt, SlowLogPrevStmtPrefix, SlowLogQuerySQLStr, SlowLogQueryTimeStr, SlowLogRRU,
+    SlowLogResourceGroup, SlowLogResultRows, SlowLogRewriteTimeStr, SlowLogRowPrefixStr,
+    SlowLogSQLSuffixStr, SlowLogSessAliasStr, SlowLogSessionConnectAttrs, SlowLogSpaceMarkStr,
+    SlowLogStartPrefixStr, SlowLogStatsInfoStr, SlowLogStorageFromKV, SlowLogStorageFromMPP,
+    SlowLogSucc, SlowLogTidbCPUUsageDuration, SlowLogTikvCPUUsageDuration, SlowLogTimeStr,
+    SlowLogTxnStartTSStr, SlowLogUserAndHostStr, SlowLogUserStr, SlowLogWRU, SlowLogWaitRUDuration,
+    SlowLogWaitTSTimeStr, SlowLogWarnings, SlowLogWriteSQLRespTotal,
 };
 use tidb_sessionctx::variable::slow_log_rules::{SlowLogConnIDStr, parse_bool_str};
 use tidb_sessionctx::variable::tidb_vars::MaxOfMaxAllowedPacket;
@@ -64,6 +69,8 @@ use tidb_types::datum::{
 use tidb_types::fsp::MaxFsp;
 use tidb_types::json::parse_binary_json_from_string;
 use tidb_types::time::{Time as MysqlTime, from_go_time, new_time};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::exec::ExecCtx;
 use crate::glue::SessionContext;
@@ -153,20 +160,45 @@ pub type SlowQueryColumnValueFactory = Arc<
 pub type InstanceColumnValueFactory = Arc<dyn Fn(&mut [Datum]) + Send + Sync>;
 
 /// Cancellation flag shared across background file/parse tasks (M-GOCTX).
-#[derive(Clone, Default)]
-pub struct CancelFlag(Arc<AtomicBool>);
+#[derive(Clone)]
+pub struct CancelFlag {
+    cancelled: Arc<AtomicBool>,
+    notify_tx: Arc<watch::Sender<bool>>,
+}
+
+impl Default for CancelFlag {
+    // glue: M-GOCTX default CancelFlag constructor
+    fn default() -> Self {
+        let (tx, _) = watch::channel(false);
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            notify_tx: Arc::new(tx),
+        }
+    }
+}
 
 impl CancelFlag {
     /// Signal cancellation.
     // glue: M-GOCTX cancellation trigger
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
+        let _ = self.notify_tx.send(true);
     }
 
     /// Check whether cancellation has been signalled.
     // glue: M-GOCTX cancellation check
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Asynchronously wait until [`Self::cancel`] is called.
+    // glue: M-GOCTX async cancellation wait for tokio::select!
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut rx = self.notify_tx.subscribe();
+        let _ = rx.wait_for(|&v| v).await;
     }
 }
 
@@ -1173,6 +1205,947 @@ pub fn calculate_log_size(log: &[String]) -> i64 {
 // go: calculateDatumsSize L1
 pub fn calculate_datums_size(rows: &[Vec<Datum>]) -> i64 {
     rows.iter().map(|row| estimated_mem_usage(row, 1)).sum()
+}
+
+/// Parsed slow-log batch result sent from a worker to the retriever (`parsedSlowLog`).
+struct ParsedSlowLog {
+    rows: Vec<Vec<Datum>>,
+    err: Option<Error>,
+}
+
+/// Channel handle for one ordered slow-log parse batch (`slowLogTask`).
+struct SlowLogTask {
+    result_rx: oneshot::Receiver<ParsedSlowLog>,
+}
+
+/// Immutable parse context shared across concurrent worker tasks.
+struct SlowQueryShared {
+    output_cols: Vec<Arc<ColumnInfo>>,
+    column_value_factory_map: HashMap<String, SlowQueryColumnValueFactory>,
+    checker: SlowLogChecker,
+    tz: Arc<Location>,
+    stmt_ctx: Arc<StatementContext>,
+    stats: Arc<SlowQueryRuntimeStats>,
+    mem_tracker: Option<Arc<Tracker>>,
+    concurrency: usize,
+    desc: bool,
+    cancel: CancelFlag,
+    killer: Arc<SqlKiller>,
+    kill_cancel: KillCancel,
+}
+
+/// Blocking file-cursor state owned exclusively by the producer's `spawn_blocking` calls.
+struct FileScanState {
+    files: Vec<LogFile>,
+    file_idx: usize,
+    file_line: usize,
+    reader: Option<SlowLogBufReader>,
+    stats: Arc<SlowQueryRuntimeStats>,
+}
+
+impl FileScanState {
+    // glue: constructor transferring discovered LogFiles into the producer scan state
+    fn new(files: Vec<LogFile>, stats: Arc<SlowQueryRuntimeStats>) -> Self {
+        Self {
+            files,
+            file_idx: 0,
+            file_line: 0,
+            reader: None,
+            stats,
+        }
+    }
+
+    /// Advance to the next slow-log file and record `read_file_size` / `read_file_num`.
+    // go: slowQueryRetriever.getNextFile L1
+    fn get_next_file(&mut self) -> Option<LogFile> {
+        if self.file_idx >= self.files.len() {
+            return None;
+        }
+        let lf = &self.files[self.file_idx];
+        self.file_idx += 1;
+        if let Ok(meta) = lf.file.metadata() {
+            self.stats
+                .read_file_size
+                .fetch_add(meta.len() as i64, Ordering::Relaxed);
+            self.stats.read_file_num.fetch_add(1, Ordering::Relaxed);
+        }
+        lf.try_clone_handle().ok()
+    }
+
+    /// Re-open the previous file (`file_idx - 2`) from byte 0 for reverse-scan split-record
+    /// continuation (`slowQueryRetriever.getPreviousReader`).
+    // go: slowQueryRetriever.getPreviousReader L1
+    fn get_previous_reader(&mut self) -> Result<Option<SlowLogBufReader>, Error> {
+        if self.file_idx < 2 {
+            return Ok(None);
+        }
+        let prev_idx = self.file_idx - 2;
+        let lf = &mut self.files[prev_idx];
+        lf.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| errors::new(e.to_string()))?;
+        let cloned = lf
+            .try_clone_handle()
+            .map_err(|e| errors::new(e.to_string()))?;
+        open_log_reader(cloned).map(Some)
+    }
+
+    /// Open a buffered reader for the next file (`slowQueryRetriever.getNextReader`).
+    // go: slowQueryRetriever.getNextReader L1
+    fn get_next_reader(&mut self) -> Result<Option<SlowLogBufReader>, Error> {
+        let Some(lf) = self.get_next_file() else {
+            return Ok(None);
+        };
+        open_log_reader(lf).map(Some)
+    }
+
+    /// Read up to `num` slow-log statements sequentially across files (`slowQueryRetriever.getBatchLog`).
+    // go: slowQueryRetriever.getBatchLog L1 [M-GOCTX]
+    fn get_batch_log(
+        &mut self,
+        cancel: &CancelFlag,
+        killer: &SqlKiller,
+        offset: &mut LogOffset,
+        num: usize,
+    ) -> Result<Vec<Vec<String>>, Error> {
+        let Some(mut reader) = self.reader.take() else {
+            return Ok(Vec::new());
+        };
+        let mut log: Vec<String> = Vec::with_capacity(num);
+        let mut out_err: Option<Error> = None;
+        let mut reader_exhausted = false;
+        'outer: for _ in 0..num {
+            loop {
+                if cancel.is_cancelled() {
+                    self.reader = Some(reader);
+                    return Err(errors::new("context canceled"));
+                }
+                if let Err(e) = killer.handle_signal() {
+                    self.reader = Some(reader);
+                    return Err(e);
+                }
+                self.file_line += 1;
+                match get_one_line(&mut reader) {
+                    Ok(None) => {
+                        self.file_line = 0;
+                        match self.get_next_reader() {
+                            Ok(Some(new_reader)) => {
+                                offset.length = log.len();
+                                reader = new_reader;
+                                continue;
+                            }
+                            Ok(None) => {
+                                reader_exhausted = true;
+                                break 'outer;
+                            }
+                            Err(e) => {
+                                reader_exhausted = true;
+                                out_err = Some(e);
+                                break 'outer;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        out_err = Some(e);
+                        break 'outer;
+                    }
+                    Ok(Some(line_bytes)) => {
+                        let line = String::from_utf8_lossy(&line_bytes).into_owned();
+                        let done = line.ends_with(SlowLogSQLSuffixStr)
+                            && !line.starts_with("use")
+                            && !line.starts_with(SlowLogRowPrefixStr);
+                        log.push(line);
+                        if done {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !reader_exhausted {
+            self.reader = Some(reader);
+        }
+        if let Some(err) = out_err {
+            return Err(err);
+        }
+        Ok(vec![log])
+    }
+
+    /// Read an entire file's slow-log blocks and decompose them in reverse chronological order
+    /// (`slowQueryRetriever.getBatchLogForReversedScan`).
+    // go: slowQueryRetriever.getBatchLogForReversedScan L1 [M-GOCTX]
+    fn get_batch_log_for_reversed_scan(
+        &mut self,
+        cancel: &CancelFlag,
+        killer: &SqlKiller,
+        offset: &mut LogOffset,
+        num: usize,
+    ) -> Result<Vec<Vec<String>>, Error> {
+        let Some(mut reader) = self.reader.take() else {
+            return Ok(Vec::new());
+        };
+        let mut logs: Vec<SlowLogBlock> = Vec::new();
+        let mut log: Vec<String> = Vec::new();
+        let mut has_start_flag = false;
+        let mut scan_previous_file = false;
+        let result = loop {
+            if cancel.is_cancelled() {
+                break Err(errors::new("context canceled"));
+            }
+            if let Err(e) = killer.handle_signal() {
+                break Err(e);
+            }
+            self.file_line += 1;
+            match get_one_line(&mut reader) {
+                Ok(None) => {
+                    if log.is_empty() {
+                        let decomposed = decompose_to_slow_log_tasks(logs, num);
+                        offset.length = decomposed.len();
+                        break Ok(decomposed);
+                    }
+                    self.file_line = 0;
+                    match self.get_previous_reader() {
+                        Ok(Some(prev_reader)) => {
+                            reader = prev_reader;
+                            scan_previous_file = true;
+                            continue;
+                        }
+                        Ok(None) | Err(_) => {
+                            break Ok(decompose_to_slow_log_tasks(logs, num));
+                        }
+                    }
+                }
+                Err(e) => break Err(e),
+                Ok(Some(line_bytes)) => {
+                    let line = String::from_utf8_lossy(&line_bytes).into_owned();
+                    if !has_start_flag && line.starts_with(SlowLogStartPrefixStr) {
+                        has_start_flag = true;
+                    }
+                    if has_start_flag {
+                        let is_sql_end = line.ends_with(SlowLogSQLSuffixStr)
+                            && !line.starts_with("use")
+                            && !line.starts_with(SlowLogRowPrefixStr);
+                        log.push(line);
+                        if is_sql_end {
+                            logs.push(std::mem::replace(&mut log, Vec::with_capacity(8)));
+                            if scan_previous_file {
+                                break Ok(decompose_to_slow_log_tasks(logs, num));
+                            }
+                            has_start_flag = false;
+                        }
+                    }
+                }
+            }
+        };
+        // Go `defer`: advance `self.reader` to the next (older) file for the next iteration.
+        if let Ok(Some(next_reader)) = self.get_next_reader() {
+            self.reader = Some(next_reader);
+        }
+        result
+    }
+}
+
+impl SlowQueryShared {
+    // glue: tracker memory accounting helper shared by parse workers
+    fn mem_consume_delta(&self, bytes: i64) {
+        if let Some(tracker) = &self.mem_tracker {
+            let _ = tracker.consume(bytes);
+        }
+    }
+
+    /// Parse a single batch of slow-log lines into datum rows (`slowQueryRetriever.parseLog`).
+    // go: slowQueryRetriever.parseLog L1 [M-GOCTX]
+    fn parse_log(&self, log: Vec<String>, offset: LogOffset) -> Result<Vec<Vec<Datum>>, Error> {
+        let start = Instant::now();
+        let log_size = calculate_log_size(&log);
+        self.mem_consume_delta(log_size);
+
+        struct ParseGuard<'a> {
+            shared: &'a SlowQueryShared,
+            log_size: i64,
+            start: Instant,
+        }
+        impl Drop for ParseGuard<'_> {
+            // glue: M-DEFER release log_size and record parseLog duration
+            fn drop(&mut self) {
+                self.shared.mem_consume_delta(-self.log_size);
+                self.shared
+                    .stats
+                    .parse_log_ns
+                    .fetch_add(self.start.elapsed().as_nanos() as i64, Ordering::Relaxed);
+            }
+        }
+        let _guard = ParseGuard {
+            shared: self,
+            log_size,
+            start,
+        };
+
+        let caught =
+            tidb_base::panic_guard::catch_unwind_capture(std::panic::AssertUnwindSafe(|| {
+                let mut data: Vec<Vec<Datum>> = Vec::new();
+                let mut row: Vec<Datum> = Vec::new();
+                let mut user = String::new();
+                let mut start_flag = false;
+
+                for (index, line) in log.iter().enumerate() {
+                    if self.cancel.is_cancelled() {
+                        return Err(errors::new("context canceled"));
+                    }
+                    self.killer.handle_signal()?;
+                    let file_line = get_line_index(offset, index);
+                    if !start_flag && let Some(rest) = line.strip_prefix(SlowLogStartPrefixStr) {
+                        row = vec![Datum::default(); self.output_cols.len()];
+                        user.clear();
+                        let valid = self.set_column_value(
+                            &mut row,
+                            &self.tz,
+                            SlowLogTimeStr,
+                            rest,
+                            Some(&self.checker),
+                            file_line,
+                        );
+                        if valid {
+                            start_flag = true;
+                        }
+                        continue;
+                    }
+                    if start_flag {
+                        if let Some(mut body) = line.strip_prefix(SlowLogRowPrefixStr) {
+                            let mut valid = true;
+                            if let Some(rest) = body.strip_prefix(SlowLogPrevStmtPrefix) {
+                                valid = self.set_column_value(
+                                    &mut row,
+                                    &self.tz,
+                                    SlowLogPrevStmt,
+                                    rest,
+                                    Some(&self.checker),
+                                    file_line,
+                                );
+                            } else if let Some(value) = body
+                                .strip_prefix(SlowLogUserAndHostStr)
+                                .and_then(|s| s.strip_prefix(SlowLogSpaceMarkStr))
+                            {
+                                let mut parts = value.splitn(2, '@');
+                                let Some(u_raw) = parts.next() else {
+                                    continue;
+                                };
+                                let Some(h_raw) = parts.next() else {
+                                    continue;
+                                };
+                                user = parse_user_or_host_value(u_raw);
+                                if !self.checker.has_privilege(&user) {
+                                    start_flag = false;
+                                    continue;
+                                }
+                                valid = self.set_column_value(
+                                    &mut row,
+                                    &self.tz,
+                                    SlowLogUserStr,
+                                    &user,
+                                    Some(&self.checker),
+                                    file_line,
+                                );
+                                if !valid {
+                                    start_flag = false;
+                                    continue;
+                                }
+                                let host = parse_user_or_host_value(h_raw);
+                                valid = self.set_column_value(
+                                    &mut row,
+                                    &self.tz,
+                                    SlowLogHostStr,
+                                    &host,
+                                    Some(&self.checker),
+                                    file_line,
+                                );
+                            } else if body.starts_with(SlowLogCopBackoffPrefix) {
+                                valid = self.set_column_value(
+                                    &mut row,
+                                    &self.tz,
+                                    SlowLogBackoffDetail,
+                                    body,
+                                    Some(&self.checker),
+                                    file_line,
+                                );
+                            } else if let Some(rest) = body.strip_prefix(SlowLogWarnings) {
+                                body = rest.strip_prefix(SlowLogSpaceMarkStr).unwrap_or("");
+                                valid = self.set_column_value(
+                                    &mut row,
+                                    &self.tz,
+                                    SlowLogWarnings,
+                                    body,
+                                    Some(&self.checker),
+                                    file_line,
+                                );
+                            } else if let Some(rest) = body
+                                .strip_prefix(SlowLogSessionConnectAttrs)
+                                .and_then(|s| s.strip_prefix(SlowLogSpaceMarkStr))
+                            {
+                                valid = self.set_column_value(
+                                    &mut row,
+                                    &self.tz,
+                                    SlowLogSessionConnectAttrs,
+                                    rest,
+                                    Some(&self.checker),
+                                    file_line,
+                                );
+                            } else if let Some(rest) = body
+                                .strip_prefix(SlowLogDBStr)
+                                .and_then(|s| s.strip_prefix(SlowLogSpaceMarkStr))
+                            {
+                                valid = self.set_column_value(
+                                    &mut row,
+                                    &self.tz,
+                                    SlowLogDBStr,
+                                    rest,
+                                    Some(&self.checker),
+                                    file_line,
+                                );
+                            } else {
+                                let (fields, values) = split_by_colon(body);
+                                for i in 0..fields.len() {
+                                    let ok = self.set_column_value(
+                                        &mut row,
+                                        &self.tz,
+                                        &fields[i],
+                                        &values[i],
+                                        Some(&self.checker),
+                                        file_line,
+                                    );
+                                    if !ok {
+                                        start_flag = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !valid {
+                                start_flag = false;
+                            }
+                        } else if line.ends_with(SlowLogSQLSuffixStr) {
+                            if line.starts_with("use") {
+                                continue;
+                            }
+                            if !self.checker.has_privilege(&user) {
+                                start_flag = false;
+                                continue;
+                            }
+                            let _ = self.set_column_value(
+                                &mut row,
+                                &self.tz,
+                                SlowLogQuerySQLStr,
+                                line,
+                                Some(&self.checker),
+                                file_line,
+                            );
+                            self.set_default_value(&mut row);
+                            self.mem_consume_delta(estimated_mem_usage(&row, 1));
+                            data.push(std::mem::take(&mut row));
+                            start_flag = false;
+                        } else {
+                            start_flag = false;
+                        }
+                    }
+                }
+                Ok(data)
+            }));
+
+        match caught {
+            Ok(res) => res,
+            Err((payload, captured_bt)) => {
+                let err = errors::new(tidb_base::panic_guard::panic_payload_message(&*payload));
+                let bt = captured_bt
+                    .unwrap_or_else(|| std::backtrace::Backtrace::force_capture().to_string());
+                tidb_base::log_warn!(
+                    "slow query parse slow log panic",
+                    "error" => &err,
+                    "stack" => bt.as_str(),
+                );
+                Err(err)
+            }
+        }
+    }
+
+    /// Populate one column value (or enforce `# Time:` filter even when `Time` is pruned,
+    /// Go issue #34320) (`slowQueryRetriever.setColumnValue`).
+    // go: slowQueryRetriever.setColumnValue L1
+    fn set_column_value(
+        &self,
+        row: &mut [Datum],
+        tz: &Arc<Location>,
+        field: &str,
+        value: &str,
+        checker: Option<&SlowLogChecker>,
+        line_num: usize,
+    ) -> bool {
+        let Some(factory) = self.column_value_factory_map.get(field) else {
+            if field == SlowLogTimeStr
+                && let Some(checker) = checker
+            {
+                let t = match parse_time(value) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        let w = errors::errorf(
+                            "Parse slow log at line %v, failed field is %v, failed value is %v, error is %v",
+                            &[
+                                Arg::from(line_num as i64),
+                                Arg::from(field.to_owned()),
+                                Arg::from(value.to_owned()),
+                                Arg::from(err.to_string()),
+                            ],
+                        );
+                        self.stmt_ctx.append_warning(w);
+                        return false;
+                    }
+                };
+                let time_value =
+                    new_time(from_go_time(&t.in_loc(tz)), mysql::TypeTimestamp, MaxFsp);
+                return checker.is_time_valid(&time_value);
+            }
+            return true;
+        };
+        match factory(row, value, tz, checker) {
+            Ok(valid) => valid,
+            Err(err) => {
+                let w = errors::errorf(
+                    "Parse slow log at line %v, failed field is %v, failed value is %v, error is %v",
+                    &[
+                        Arg::from(line_num as i64),
+                        Arg::from(field.to_owned()),
+                        Arg::from(value.to_owned()),
+                        Arg::from(err.to_string()),
+                    ],
+                );
+                self.stmt_ctx.append_warning(w);
+                true
+            }
+        }
+    }
+
+    /// Fill any unset (`Null`) output columns with their table zero values
+    /// (`slowQueryRetriever.setDefaultValue`).
+    // go: slowQueryRetriever.setDefaultValue L1
+    fn set_default_value(&self, row: &mut [Datum]) {
+        for (i, d) in row.iter_mut().enumerate() {
+            if !d.is_null() {
+                continue;
+            }
+            *d = get_zero_value(&self.output_cols[i]);
+        }
+    }
+}
+
+/// Non-blocking result handoff matching Go `slowQueryRetriever.sendParsedSlowLogCh`.
+// go: slowQueryRetriever.sendParsedSlowLogCh L1
+fn send_parsed_slow_log_ch(tx: oneshot::Sender<ParsedSlowLog>, re: ParsedSlowLog) {
+    let _ = tx.send(re);
+}
+
+/// Streaming retriever for `INFORMATION_SCHEMA.SLOW_QUERY` and `CLUSTER_SLOW_QUERY`
+/// (`slowQueryRetriever`, `pkg/executor/slow_query.go:57-269`).
+pub struct SlowQueryRetriever {
+    table: Arc<TableInfo>,
+    output_cols: Vec<Arc<ColumnInfo>>,
+    extractor: SlowQueryExtractInput,
+    session: SlowQuerySessionInput,
+    initialized: bool,
+    instance_factory: Option<InstanceColumnValueFactory>,
+    stats: Arc<SlowQueryRuntimeStats>,
+    last_fetch_size: i64,
+    cancel: CancelFlag,
+    task_rx: Option<mpsc::Receiver<SlowLogTask>>,
+    producer_handle: Option<JoinHandle<()>>,
+    pending_files: Vec<LogFile>,
+    shared: Option<Arc<SlowQueryShared>>,
+}
+
+impl SlowQueryRetriever {
+    /// Construct a new `SlowQueryRetriever` from plan metadata and N2 session inputs.
+    // glue: constructor for MemTableReaderExec::SlowQuery
+    pub fn new(
+        table: Arc<TableInfo>,
+        output_cols: Vec<Arc<ColumnInfo>>,
+        extractor: SlowQueryExtractInput,
+        session: SlowQuerySessionInput,
+    ) -> Self {
+        Self {
+            table,
+            output_cols,
+            extractor,
+            session,
+            initialized: false,
+            instance_factory: None,
+            stats: Arc::new(SlowQueryRuntimeStats::default()),
+            last_fetch_size: 0,
+            cancel: CancelFlag::default(),
+            task_rx: None,
+            producer_handle: None,
+            pending_files: Vec::new(),
+            shared: None,
+        }
+    }
+
+    /// Retrieve the next batch of slow-query rows (`slowQueryRetriever.retrieve`).
+    // go: slowQueryRetriever.retrieve L1 [M-GOCTX]
+    pub async fn retrieve(&mut self, ctx: &ExecCtx) -> Result<Vec<Vec<Datum>>, Error> {
+        let _ = &self.table;
+        if !self.initialized {
+            self.initialize(ctx).await?;
+            self.initialize_async_parsing(ctx);
+        }
+        self.data_for_slow_log(ctx).await
+    }
+
+    /// Build column value factories, checker, and discover/prune matching slow-log files
+    /// (`slowQueryRetriever.initialize`).
+    // go: slowQueryRetriever.initialize L1 [M-GOCTX]
+    async fn initialize(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        let mut column_value_factory_map = HashMap::with_capacity(self.output_cols.len());
+        for (idx, col) in self.output_cols.iter().enumerate() {
+            if col.name.o == ClusterTableInstanceColumnName {
+                let addr = self.session.instance_addr.clone().ok_or_else(|| {
+                    errors::new("instance address not captured for CLUSTER_SLOW_QUERY")
+                })?;
+                self.instance_factory = Some(get_instance_column_value_factory(addr, idx));
+                continue;
+            }
+            let factory = get_column_value_factory_by_name(&col.name.o, idx)?;
+            let Some(factory) = factory else {
+                panic!(
+                    "should never happen, should register new column {} into getColumnValueFactoryByName function",
+                    col.name.o
+                );
+            };
+            column_value_factory_map.insert(col.name.o.clone(), factory);
+        }
+
+        let mut checker = SlowLogChecker {
+            has_process_priv: self.session.has_process_priv,
+            user: self.session.user.clone(),
+            enable_time_check: self.extractor.enable,
+            time_ranges: Vec::with_capacity(self.extractor.time_ranges.len()),
+        };
+        for (s, e) in &self.extractor.time_ranges {
+            let start_time = new_time(
+                from_go_time(&s.in_loc(&self.session.tz)),
+                mysql::TypeDatetime,
+                MaxFsp,
+            );
+            let end_time = new_time(
+                from_go_time(&e.in_loc(&self.session.tz)),
+                mysql::TypeDatetime,
+                MaxFsp,
+            );
+            checker.time_ranges.push(SlowLogTimeRange {
+                start_time,
+                end_time,
+            });
+        }
+
+        self.stats = Arc::new(SlowQueryRuntimeStats::default());
+        self.initialized = true;
+        let mut files = get_all_files(
+            ctx,
+            &self.session.slow_query_file,
+            Arc::clone(&self.session.tz),
+            Arc::clone(&self.session.stmt_ctx),
+            checker.clone(),
+            Arc::clone(&self.stats),
+            self.cancel.clone(),
+        )
+        .await?;
+        if self.extractor.desc {
+            files.reverse();
+        }
+        self.pending_files = files;
+        self.shared = Some(Arc::new(SlowQueryShared {
+            output_cols: self.output_cols.clone(),
+            column_value_factory_map,
+            checker,
+            tz: Arc::clone(&self.session.tz),
+            stmt_ctx: Arc::clone(&self.session.stmt_ctx),
+            stats: Arc::clone(&self.stats),
+            mem_tracker: self.session.mem_tracker.clone(),
+            concurrency: self.session.concurrency.max(1),
+            desc: self.extractor.desc,
+            cancel: self.cancel.clone(),
+            killer: Arc::clone(&ctx.killer),
+            kill_cancel: ctx.cancel.clone(),
+        }));
+        Ok(())
+    }
+
+    /// Spawn the background producer task (`slowQueryRetriever.initializeAsyncParsing`).
+    // go: slowQueryRetriever.initializeAsyncParsing L1 [M-GOCTX]
+    fn initialize_async_parsing(&mut self, _ctx: &ExecCtx) {
+        let (task_tx, task_rx) = mpsc::channel(1);
+        self.task_rx = Some(task_rx);
+        let files = std::mem::take(&mut self.pending_files);
+        let Some(shared) = self.shared.clone() else {
+            return;
+        };
+        let stats = Arc::clone(&self.stats);
+        self.producer_handle = Some(tokio::spawn(async move {
+            Self::parse_data_for_slow_log(FileScanState::new(files, stats), shared, task_tx).await;
+        }));
+    }
+
+    /// Producer entry point: open the first reader and drive batch parsing
+    /// (`slowQueryRetriever.parseDataForSlowLog`).
+    // go: slowQueryRetriever.parseDataForSlowLog L1 [M-GOCTX]
+    async fn parse_data_for_slow_log(
+        state: FileScanState,
+        shared: Arc<SlowQueryShared>,
+        task_tx: mpsc::Sender<SlowLogTask>,
+    ) {
+        let open_res = tokio::task::spawn_blocking(move || {
+            let mut state = state;
+            let reader = state.get_next_reader().ok().flatten();
+            state.reader = reader;
+            state
+        })
+        .await;
+        let Ok(state) = open_res else {
+            return;
+        };
+        if state.reader.is_none() {
+            return;
+        }
+        Self::parse_slow_log(state, shared, task_tx, ParseSlowLogBatchSize).await;
+    }
+
+    /// Read log batches and fan out up to `concurrency` parallel parse workers while preserving
+    /// FIFO output order via `task_tx` (`slowQueryRetriever.parseSlowLog`).
+    // go: slowQueryRetriever.parseSlowLog L1 [M-GOCTX]
+    async fn parse_slow_log(
+        mut state: FileScanState,
+        shared: Arc<SlowQueryShared>,
+        task_tx: mpsc::Sender<SlowLogTask>,
+        log_num: usize,
+    ) {
+        let concurrency = shared.concurrency.max(1);
+        shared
+            .stats
+            .concurrent
+            .store(concurrency as i64, Ordering::Relaxed);
+        let sem = Arc::new(Semaphore::new(concurrency));
+        let mut workers: JoinSet<()> = JoinSet::new();
+        let mut offset = LogOffset::default();
+
+        loop {
+            while workers.try_join_next().is_some() {}
+
+            let start_time = Instant::now();
+            let desc = shared.desc;
+            let cancel_for_io = shared.cancel.clone();
+            let killer_for_io = Arc::clone(&shared.killer);
+            let mut batch_offset = offset;
+            let io_res = tokio::task::spawn_blocking(move || {
+                let res = if !desc {
+                    state.get_batch_log(&cancel_for_io, &killer_for_io, &mut batch_offset, log_num)
+                } else {
+                    state.get_batch_log_for_reversed_scan(
+                        &cancel_for_io,
+                        &killer_for_io,
+                        &mut batch_offset,
+                        log_num,
+                    )
+                };
+                (state, batch_offset, res)
+            })
+            .await;
+
+            let (next_state, next_offset, batch_res) = match io_res {
+                Ok(v) => v,
+                Err(e) => {
+                    let (result_tx, result_rx) = oneshot::channel();
+                    let err = errors::new(format!("slow_query batch reader panicked: {e}"));
+                    send_parsed_slow_log_ch(
+                        result_tx,
+                        ParsedSlowLog {
+                            rows: Vec::new(),
+                            err: Some(err),
+                        },
+                    );
+                    let _ = task_tx.send(SlowLogTask { result_rx }).await;
+                    break;
+                }
+            };
+            state = next_state;
+            offset = next_offset;
+
+            let logs = match batch_res {
+                Ok(logs) => logs,
+                Err(err) => {
+                    let (result_tx, result_rx) = oneshot::channel();
+                    let sent = tokio::select! {
+                        _ = shared.cancel.cancelled() => false,
+                        _ = shared.kill_cancel.cancelled() => false,
+                        r = task_tx.send(SlowLogTask { result_rx }) => r.is_ok(),
+                    };
+                    if sent {
+                        send_parsed_slow_log_ch(
+                            result_tx,
+                            ParsedSlowLog {
+                                rows: Vec::new(),
+                                err: Some(err),
+                            },
+                        );
+                    }
+                    break;
+                }
+            };
+
+            if logs.is_empty() || logs[0].is_empty() {
+                break;
+            }
+            shared
+                .stats
+                .read_file_ns
+                .fetch_add(start_time.elapsed().as_nanos() as i64, Ordering::Relaxed);
+
+            let mut aborted = false;
+            for log in logs {
+                let permit = tokio::select! {
+                    _ = shared.cancel.cancelled() => {
+                        aborted = true;
+                        break;
+                    }
+                    _ = shared.kill_cancel.cancelled() => {
+                        aborted = true;
+                        break;
+                    }
+                    p = Arc::clone(&sem).acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => {
+                            aborted = true;
+                            break;
+                        }
+                    }
+                };
+                let (result_tx, result_rx) = oneshot::channel();
+                let sent = tokio::select! {
+                    _ = shared.cancel.cancelled() => false,
+                    _ = shared.kill_cancel.cancelled() => false,
+                    r = task_tx.send(SlowLogTask { result_rx }) => r.is_ok(),
+                };
+                if !sent {
+                    drop(permit);
+                    aborted = true;
+                    break;
+                }
+                let start = offset;
+                let shared_worker = Arc::clone(&shared);
+                workers.spawn_blocking(move || {
+                    let _permit = permit;
+                    let res = shared_worker.parse_log(log, start);
+                    let parsed = match res {
+                        Ok(rows) => ParsedSlowLog { rows, err: None },
+                        Err(err) => ParsedSlowLog {
+                            rows: Vec::new(),
+                            err: Some(err),
+                        },
+                    };
+                    send_parsed_slow_log_ch(result_tx, parsed);
+                });
+                offset.offset = state.file_line;
+                offset.length = 0;
+                if shared.cancel.is_cancelled() || shared.kill_cancel.is_killed() {
+                    aborted = true;
+                    break;
+                }
+            }
+            if aborted {
+                break;
+            }
+        }
+
+        // Drop `task_tx` first so any consumer sees EOF, then await all worker tasks (Go `wg.Wait()`).
+        drop(task_tx);
+        while workers.join_next().await.is_some() {}
+    }
+
+    /// Consume the next non-empty parsed batch from `task_rx`, applying `INSTANCE` if present
+    /// and updating memory tracking (`slowQueryRetriever.dataForSlowLog`).
+    // go: slowQueryRetriever.dataForSlowLog L1 [M-GOCTX]
+    async fn data_for_slow_log(&mut self, ctx: &ExecCtx) -> Result<Vec<Vec<Datum>>, Error> {
+        self.mem_consume(-self.last_fetch_size);
+        self.last_fetch_size = 0;
+        let Some(rx) = self.task_rx.as_mut() else {
+            return Ok(Vec::new());
+        };
+        loop {
+            let task = tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => {
+                    ctx.killer.handle_signal()?;
+                    return Err(errors::new("context canceled"));
+                }
+                t = rx.recv() => t,
+            };
+            let Some(task) = task else {
+                return Ok(Vec::new());
+            };
+            let result = tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => {
+                    ctx.killer.handle_signal()?;
+                    return Err(errors::new("context canceled"));
+                }
+                r = task.result_rx => match r {
+                    Ok(res) => res,
+                    Err(_) => return Ok(Vec::new()),
+                },
+            };
+            if let Some(err) = result.err {
+                return Err(err);
+            }
+            let mut rows = result.rows;
+            if rows.is_empty() {
+                continue;
+            }
+            // Compute `last_fetch_size` before populating `INSTANCE` so the release on the next
+            // fetch matches the exact bytes consumed by `parse_log` (avoids negative drift).
+            self.last_fetch_size = calculate_datums_size(&rows);
+            if let Some(inst_factory) = &self.instance_factory {
+                for row in &mut rows {
+                    inst_factory(row);
+                }
+            }
+            return Ok(rows);
+        }
+    }
+
+    /// Cancel background workers, wait for them to drain, and close all file handles
+    /// (`slowQueryRetriever.close`).
+    // go: slowQueryRetriever.close L1 [M-GOCTX]
+    pub async fn close(&mut self) -> Result<(), Error> {
+        self.cancel.cancel();
+        self.task_rx.take();
+        if let Some(handle) = self.producer_handle.take() {
+            let _ = handle.await;
+        }
+        self.pending_files.clear();
+        Ok(())
+    }
+
+    /// Return a snapshot of runtime statistics for `EXPLAIN ANALYZE`
+    /// (`slowQueryRetriever.getRuntimeStats`).
+    // go: slowQueryRetriever.getRuntimeStats L1
+    pub fn get_runtime_stats(&self) -> Option<Box<dyn RuntimeStats>> {
+        if !self.initialized {
+            return None;
+        }
+        Some(self.stats.clone_stats())
+    }
+
+    /// Account delta bytes against the retriever's memory tracker (`slowQueryRetriever.memConsume`).
+    // go: slowQueryRetriever.memConsume L1
+    fn mem_consume(&self, bytes: i64) {
+        if let Some(tracker) = &self.session.mem_tracker {
+            let _ = tracker.consume(bytes);
+        }
+    }
 }
 
 #[cfg(test)]
