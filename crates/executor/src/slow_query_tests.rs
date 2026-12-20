@@ -65,6 +65,27 @@ fn parse_time_supports_rfc3339_and_legacy_format() {
     let t3 = parse_time("2019-04-28-07:24:04 +0000").expect("old format without frac");
     assert_eq!(t3.in_loc(&gotime::utc()).clock(), (7, 24, 4));
 
+    // Legacy Go `time.Parse` edge cases: 1-digit hour, >9 fractional digits (first 9 kept),
+    // `+2400` and `+0060` offsets, and exact Go `ParseError` wording.
+    let t4 = parse_time("2020-01-02-3:04:05 +0000").expect("1-digit hour");
+    assert_eq!(t4.in_loc(&gotime::utc()).clock(), (3, 4, 5));
+
+    let t5 = parse_time("2020-01-02-03:04:05.123456789999 +0000").expect(">9 frac digits");
+    assert_eq!(t5.in_loc(&gotime::utc()).nanosecond(), 123_456_789);
+
+    let t6 = parse_time("2020-01-02-03:04:05 +2400").expect("+2400 offset");
+    assert_eq!(t6.in_loc(&gotime::utc()).date(), (2020, 1, 1));
+    assert_eq!(t6.in_loc(&gotime::utc()).clock(), (3, 4, 5));
+
+    let t7 = parse_time("2020-01-02-03:04:05 +0060").expect("+0060 offset");
+    assert_eq!(t7.in_loc(&gotime::utc()).clock(), (2, 4, 5));
+
+    let err_t = parse_time("2020-01-02T00:00:00").unwrap_err();
+    assert_eq!(
+        err_t.to_string(),
+        r#"string "2020-01-02T00:00:00" doesn't has a prefix that matches format "2006-01-02T15:04:05.999999999Z07:00", err: parsing time "2020-01-02T00:00:00" as "2006-01-02-15:04:05.999999999 -0700": cannot parse "T00:00:00" as "-""#
+    );
+
     let err = parse_time("not-a-timestamp").unwrap_err();
     assert!(
         err.to_string()
@@ -72,6 +93,7 @@ fn parse_time_supports_rfc3339_and_legacy_format() {
         "unexpected error text: {err}"
     );
     assert!(parse_time("2024-02-30-07:24:04 +0000").is_err());
+    assert!(parse_time("2020-01-02-03:04:05.123.456 +0000").is_err());
 }
 
 #[test]
@@ -100,6 +122,14 @@ fn bracket_matching_and_split_by_colon() {
     let (fields, values) = split_by_colon("Bad: {unclosed");
     assert!(fields.is_empty());
     assert!(values.is_empty());
+
+    // Regression (#1344 review): `SET tidb_session_alias='x y:中'` writes `# Session_alias: x y:中`.
+    // Go's byte slicing advances `current += 2` into the middle of `中` without panicking, yielding
+    // `Session_alias="x"` and stray unknown field `y`.
+    let (fields, values) = split_by_colon("Session_alias: x y:中");
+    assert_eq!(fields, vec!["Session_alias", "y"]);
+    assert_eq!(values[0], "x");
+    assert_eq!(values.len(), 2);
 }
 
 #[test]
@@ -311,6 +341,7 @@ async fn get_all_files_discovers_sorts_prunes_plain_and_gzip_and_warns_on_malfor
     let dir = TempDir::new("slow-query-files");
     let base_path = dir.path().join("tidb-slow.log");
     let gz_old = dir.path().join("tidb-slow-2024-06-01T00-00-00.log.gz");
+    let gz_empty = dir.path().join("tidb-slow-empty.log.gz");
     let plain_mid = dir.path().join("tidb-slow-2024-06-01T01-00-00.log");
     let empty_eof = dir.path().join("tidb-slow-empty.log");
     let malformed = dir.path().join("tidb-slow-malformed.log");
@@ -322,6 +353,8 @@ async fn get_all_files_discovers_sorts_prunes_plain_and_gzip_and_warns_on_malfor
         write!(enc, "# Time: 2024-06-01T00:00:01Z\nselect 1;\n").unwrap();
         enc.finish().unwrap();
     }
+    // Empty `.gz` file returns EOF (no warning), matching Go `gzip.NewReader`.
+    std::fs::write(&gz_empty, b"").unwrap();
     std::fs::write(
         &plain_mid,
         "# Time: 2024-06-01T01:00:01Z\nselect 2;\n# Time: 2024-06-01T01:30:00Z\nselect 3;\n",
@@ -360,7 +393,7 @@ async fn get_all_files_discovers_sorts_prunes_plain_and_gzip_and_warns_on_malfor
             "tidb-slow.log",
         ]
     );
-    assert_eq!(stats.total_file_num.load(Ordering::Relaxed), 5);
+    assert_eq!(stats.total_file_num.load(Ordering::Relaxed), 6);
     assert_eq!(stmt_ctx.warning_count(), 1);
 
     // Prune to [01:15:00, 01:45:00]: drops both gz_old (via next file start 01:00:01) and base_path (02:00:01).
@@ -403,6 +436,38 @@ async fn get_all_files_discovers_sorts_prunes_plain_and_gzip_and_warns_on_malfor
     assert_eq!(stats.tp(), TpSlowQueryRuntimeStat);
     let mut merged = SlowQueryRuntimeStats::default();
     merged.merge(stats.clone_stats().as_ref());
-    assert_eq!(merged.total_file_num.load(Ordering::Relaxed), 5);
-    assert!(merged.string().contains("total_file: 5"));
+    assert_eq!(merged.total_file_num.load(Ordering::Relaxed), 6);
+    assert!(merged.string().contains("total_file: 6"));
+
+    // Go v8.5.8 `filepath.Join` cleaning parity (#1345): uncleaned paths such as
+    // `/..././tidb-slow.log` or `/.../sub/../sub/tidb-slow.log` clean to a path that does not
+    // share the uncleaned prefix and therefore match 0 files, matching Go v8.5.8.
+    let sub_dir = dir.path().join("sqrev");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    std::fs::write(
+        sub_dir.join("tidb-slow.log"),
+        "# Time: 2024-06-01T02:00:01Z\nselect 1;\n",
+    )
+    .unwrap();
+    let clean_abs = sub_dir.join("tidb-slow.log").to_string_lossy().into_owned();
+    let dot_abs = format!("{}/./tidb-slow.log", sub_dir.display());
+    let dotdot_abs = format!("{}/sqrev/../sqrev/tidb-slow.log", dir.path().display());
+    for (path, expected_len) in [
+        (&clean_abs, 1usize),
+        (&dot_abs, 0usize),
+        (&dotdot_abs, 0usize),
+    ] {
+        let matched = get_all_files(
+            &ctx,
+            path,
+            gotime::utc(),
+            Arc::new(new_stmt_ctx()),
+            SlowLogChecker::default(),
+            Arc::new(SlowQueryRuntimeStats::default()),
+            CancelFlag::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(matched.len(), expected_len, "path={path}");
+    }
 }

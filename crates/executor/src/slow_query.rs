@@ -229,6 +229,11 @@ pub fn open_log_reader(lf: LogFile) -> Result<SlowLogBufReader, Error> {
     if !lf.compressed {
         Ok(SlowLogBufReader::Plain(BufReader::new(lf.file)))
     } else {
+        // Match Go `gzip.NewReader`: an empty `.gz` file yields `io.EOF` (ignored by
+        // `handleErr` without warning) rather than `gzip: invalid header`.
+        if lf.file.metadata().is_ok_and(|m| m.len() == 0) {
+            return Err(errors::new("EOF"));
+        }
         let dec = GzDecoder::new(lf.file);
         if dec.header().is_none() {
             return Err(errors::new("gzip: invalid header"));
@@ -382,10 +387,14 @@ pub fn is_letter_or_numeric(b: u8) -> bool {
 }
 
 /// `splitByColon` splits a `# `-stripped slow-log metadata line (`"field: value field: value..."`).
+///
+/// Works on raw bytes just like Go's string byte slicing so `current += 2` (bypassing `": "`)
+/// cannot panic when a user-controlled field (such as `# Session_alias: x y:中`) places a
+/// multi-byte UTF-8 character immediately after a colon.
 // go: splitByColon L1
-pub fn split_by_colon(line: &str) -> (Vec<&str>, Vec<&str>) {
-    let mut fields: Vec<&str> = Vec::with_capacity(1);
-    let mut values: Vec<&str> = Vec::with_capacity(1);
+pub fn split_by_colon(line: &str) -> (Vec<String>, Vec<String>) {
+    let mut fields: Vec<String> = Vec::with_capacity(1);
+    let mut values: Vec<String> = Vec::with_capacity(1);
 
     let bytes = line.as_bytes();
     let line_length = bytes.len();
@@ -405,11 +414,11 @@ pub fn split_by_colon(line: &str) -> (Vec<&str>, Vec<&str>) {
             while current < line_length && bytes[current] != b':' {
                 current += 1;
             }
-            fields.push(&line[start..current]);
+            fields.push(String::from_utf8_lossy(&bytes[start..current]).into_owned());
             parse_key = false;
             current += 2; // bypass ": "
             if current >= line_length {
-                values.push("");
+                values.push(String::new());
             }
         } else {
             let start = current;
@@ -425,13 +434,15 @@ pub fn split_by_colon(line: &str) -> (Vec<&str>, Vec<&str>) {
                 }
                 // Empty value case: "Key: Key:"
                 if current > 0 && bytes[current - 1] == b':' {
-                    values.push("");
+                    values.push(String::new());
                     current = start;
                     parse_key = true;
                     continue;
                 }
             }
-            values.push(&line[start..current.min(line_length)]);
+            values.push(
+                String::from_utf8_lossy(&bytes[start..current.min(line_length)]).into_owned(),
+            );
             parse_key = true;
         }
     }
@@ -510,6 +521,9 @@ pub fn get_column_value_factory_by_name(
             Ok(true)
         }),
         SlowLogBinaryPlan => Arc::new(move |row, value, _tz, _checker| {
+            // Unlike Go (which slices unconditionally when prefix matches and panics on short
+            // malformed input), guard the combined prefix+suffix length so truncated lines
+            // pass through unchanged instead of panicking.
             let trimmed = if value.starts_with(SlowLogBinaryPlanPrefix)
                 && value.len() >= SlowLogBinaryPlanPrefix.len() + SlowLogPlanSuffix.len()
             {
@@ -668,7 +682,7 @@ pub fn parse_time(s: &str) -> Result<gotime::Time, Error> {
     if let Ok(t) = gotime::Time::parse_strict_rfc3339(s) {
         return Ok(t);
     }
-    match parse_old_slow_log_time(s) {
+    match gotime::Time::parse_old_slow_log_time(s) {
         Ok(t) => Ok(t),
         Err(err) => Err(errors::errorf(
             "string \"%v\" doesn't has a prefix that matches format \"%v\", err: %v",
@@ -679,70 +693,6 @@ pub fn parse_time(s: &str) -> Result<gotime::Time, Error> {
             ],
         )),
     }
-}
-
-/// Parse legacy `OldSlowLogTimeFormat = "2006-01-02-15:04:05.999999999 -0700"`.
-// go-std: time.Parse L2 (OldSlowLogTimeFormat layout only)
-fn parse_old_slow_log_time(s: &str) -> Result<gotime::Time, String> {
-    let b = s.as_bytes();
-    let bad = |msg: &str| format!("parsing time {s:?} as {OldSlowLogTimeFormat:?}: {msg}");
-    if b.len() < 25
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || b[10] != b'-'
-        || b[13] != b':'
-        || b[16] != b':'
-    {
-        return Err(bad("cannot parse"));
-    }
-    let parse_u = |slice: &[u8], min: i64, max: i64| -> Result<i64, String> {
-        let mut v = 0i64;
-        for &c in slice {
-            if !c.is_ascii_digit() {
-                return Err(bad("cannot parse"));
-            }
-            v = v * 10 + i64::from(c - b'0');
-        }
-        if v < min || v > max {
-            return Err(bad("value out of range"));
-        }
-        Ok(v)
-    };
-    let year = parse_u(&b[0..4], 0, 9999)?;
-    let month = parse_u(&b[5..7], 1, 12)?;
-    let day = parse_u(&b[8..10], 1, 31)?;
-    let hour = parse_u(&b[11..13], 0, 23)?;
-    let min = parse_u(&b[14..16], 0, 59)?;
-    let sec = parse_u(&b[17..19], 0, 59)?;
-
-    let mut rest = &b[19..];
-    let mut nsec = 0i64;
-    if rest.starts_with(b".") {
-        let n = 1 + rest[1..].iter().take_while(|c| c.is_ascii_digit()).count();
-        let frac = &rest[1..n];
-        if frac.is_empty() || frac.len() > 9 {
-            return Err(bad("cannot parse fractional seconds"));
-        }
-        for &c in frac {
-            nsec = nsec * 10 + i64::from(c - b'0');
-        }
-        for _ in frac.len()..9 {
-            nsec *= 10;
-        }
-        rest = &rest[n..];
-    }
-    if rest.len() != 6 || rest[0] != b' ' || (rest[1] != b'+' && rest[1] != b'-') {
-        return Err(bad("cannot parse timezone"));
-    }
-    let sign = if rest[1] == b'-' { -1 } else { 1 };
-    let zh = parse_u(&rest[2..4], 0, 23)?;
-    let zm = parse_u(&rest[4..6], 0, 59)?;
-    let loc = gotime::fixed_zone("", (sign * (zh * 3600 + zm * 60)) as i32);
-    let t = gotime::date(year, month, day, hour, min, sec, nsec, &loc);
-    if t.date() != (year, month, day) {
-        return Err(bad("day out of range"));
-    }
-    Ok(t)
 }
 
 /// An opened slow-log file candidate with its probed start timestamp (`logFile`).
@@ -776,20 +726,6 @@ impl LogFile {
     pub fn path(&self) -> &Path {
         &self.path
     }
-}
-
-/// Go `filepath.Dir` / `filepath.Ext` / `filepath.Join` prefix matching helper.
-// glue: matches Go filepath.Dir/Ext/Join clean-path semantics for relative paths
-fn go_dir_and_prefix(log_file_path: &str) -> (PathBuf, String, bool) {
-    let p = Path::new(log_file_path);
-    let dir = match p.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    let is_dot_dir = dir == Path::new(".") && !log_file_path.starts_with("./");
-    let ext_len = p.extension().map(|e| e.len() + 1).unwrap_or(0);
-    let prefix = log_file_path[..log_file_path.len() - ext_len].to_owned();
-    (dir, prefix, is_dot_dir)
 }
 
 /// Discover, probe, filter, and sort all slow-log files matching `log_file_path`'s prefix
@@ -856,7 +792,14 @@ fn get_all_files_blocking(
         total: &total_file_num,
     };
 
-    let (log_dir, prefix, is_dot_dir) = go_dir_and_prefix(log_file_path);
+    // Go v8.5.8 computes `prefix` from the uncleaned `logFilePath` and compares it against
+    // the cleaned `filepath.Join(logDir, entry.Name())` (upstream-pitfall #1345, go-bug-kept:
+    // `./dir/tidb-slow.log` and `dir/../dir/tidb-slow.log` clean to `dir/tidb-slow.log` and
+    // return 0 files, matching Go v8.5.8).
+    let log_dir_str = tidb_base::gostd::path::dir(log_file_path);
+    let log_dir = PathBuf::from(&log_dir_str);
+    let ext = tidb_base::gostd::path::ext(log_file_path);
+    let prefix = &log_file_path[..log_file_path.len() - ext.len()];
     let entries = std::fs::read_dir(&log_dir).map_err(|e| errors::new(e.to_string()))?;
 
     let mut dir_entries: Vec<std::fs::DirEntry> = Vec::new();
@@ -880,12 +823,9 @@ fn get_all_files_blocking(
             continue;
         }
         let file_name = entry.file_name();
-        let joined_str = if is_dot_dir {
-            file_name.to_string_lossy().into_owned()
-        } else {
-            log_dir.join(&file_name).to_string_lossy().into_owned()
-        };
-        if !joined_str.starts_with(&prefix) {
+        let file_name_str = file_name.to_string_lossy();
+        let joined_str = tidb_base::gostd::path::join(&[&log_dir_str, file_name_str.as_ref()]);
+        if !joined_str.starts_with(prefix) {
             continue;
         }
         let compressed = joined_str.ends_with(".gz");
@@ -895,7 +835,7 @@ fn get_all_files_blocking(
         killer.handle_signal()?;
         total_file_num.fetch_add(1, Ordering::Relaxed);
 
-        let full_path = log_dir.join(&file_name);
+        let full_path = PathBuf::from(&joined_str);
         let mut file = match File::open(&full_path) {
             Ok(f) => f,
             Err(e) => {
