@@ -144,4 +144,46 @@ mod tests {
             "# Time: 2019-04-28T07:24:04Z\nm\n"
         );
     }
+
+    #[test]
+    fn slow_query_logger_warn_uses_local_timezone() {
+        use std::sync::Mutex;
+
+        struct CaptureSink(Mutex<Vec<u8>>);
+        impl LogSink for CaptureSink {
+            fn write_entry(&self, bytes: &[u8]) -> std::io::Result<()> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(())
+            }
+            fn sync(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sink = Arc::new(CaptureSink(Mutex::new(Vec::new())));
+        let logger = SlowQueryLogger::with_sink(sink.clone());
+        let before = tidb_base::gostd::time::now();
+        logger.warn("# Query_time: 0.1\nselect 1;");
+        let raw = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        let first_line = raw.lines().next().expect("time header line");
+        assert!(
+            first_line.starts_with("# Time: "),
+            "unexpected header: {first_line}"
+        );
+        let (_, expected_offset) = before.zone();
+        if expected_offset == 0 {
+            assert!(
+                first_line.ends_with('Z'),
+                "expected UTC 'Z' suffix in {first_line}"
+            );
+        } else {
+            let sign = if expected_offset >= 0 { '+' } else { '-' };
+            let abs = expected_offset.unsigned_abs();
+            let suffix = format!("{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60);
+            assert!(
+                first_line.ends_with(&suffix),
+                "expected local TZ suffix {suffix} in {first_line}"
+            );
+        }
+    }
 }
