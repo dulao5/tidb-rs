@@ -6118,13 +6118,36 @@ pub(crate) async fn run_stmt(
         crate::tidb::check_stmt_limit(&mut se.core, false).await?;
     }
 
-    let r = if matches!(s.stmt_node.as_deref(), Some(ast::Stmt::Prepare(_))) {
-        // Text-protocol `PREPARE <name> FROM ...` runs inner parsing and planning inside
-        // `PrepareExec::next`, so attach the same bounded lazy subquery-read-TS and SIEVE-miss
-        // retry loop used by `Session::prepare_stmt_bytes`.
+    let needs_inner_compile_retry = matches!(
+        s.stmt_node.as_deref(),
+        Some(ast::Stmt::Prepare(_) | ast::Stmt::Trace(_))
+    ) || s
+        .plan
+        .as_ref()
+        .is_some_and(|p| p.as_any().is::<tidb_planner::core::common_plans::Trace>())
+        || s.execute_plan
+            .as_ref()
+            .and_then(|e| e.plan.as_ref())
+            .is_some_and(|p| p.as_any().is::<tidb_planner::core::common_plans::Trace>());
+
+    let r = if needs_inner_compile_retry {
+        // Text-protocol `PREPARE <name> FROM ...` and `TRACE PLAN [TARGET='estimation'] ...` run
+        // inner planning inside `s.exec` (`PrepareExec::next` / `executorBuilder::build_trace`),
+        // so attach the same bounded lazy subquery-read-TS, async-subquery, stats-load, and
+        // SIEVE-miss retry loop used by `Session::execute_stmt_started` / `prepare_stmt_bytes`.
         let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&se.core.sctx);
         let preprocess_sub_queries_before = se.core.sctx.vars.preprocess_sub_queries;
         let duration_preprocess_sub_query_before = se.core.sctx.vars.duration_preprocess_sub_query;
+        let mdl_before: std::collections::HashSet<i64> = se
+            .core
+            .sctx
+            .vars
+            .state
+            .txn_ctx
+            .related_table_for_mdl()
+            .map_or_else(Default::default, |mdl| {
+                mdl.0.lock().keys().copied().collect()
+            });
         let user_vars_before = se.core.sctx.vars.state.user_vars.deep_copy();
         let subquery_eval_state = Arc::new(parking_lot::Mutex::new(
             SubqueryEvalState::new_from_vars(&se.core.sctx.vars),
@@ -6146,7 +6169,7 @@ pub(crate) async fn run_stmt(
                     if let Some(wait_res) = handle_stats_load_async_wait_retry(
                         &mut se.core,
                         &err,
-                        None,
+                        Some(&mdl_before),
                         warn_count_before,
                         extra_warn_count_before,
                         preprocess_sub_queries_before,
@@ -6167,7 +6190,7 @@ pub(crate) async fn run_stmt(
                         &subquery_eval_state,
                         &err,
                         &mut subquery_read_ts_resolved,
-                        None,
+                        Some(&mdl_before),
                         warn_count_before,
                         extra_warn_count_before,
                         preprocess_sub_queries_before,
@@ -6191,6 +6214,9 @@ pub(crate) async fn run_stmt(
                         };
                         let snap = se.core.get_snapshot_with_stmt_read_ts().await;
                         se.core.sctx.subquery_read_ts = Some((ts, snap));
+                        if let Some(mdl) = se.core.sctx.vars.state.txn_ctx.related_table_for_mdl() {
+                            mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
+                        }
                         {
                             let sc = se.core.sctx.vars.stmt_ctx();
                             let _ = sc.truncate_warnings(warn_count_before);
@@ -6207,6 +6233,26 @@ pub(crate) async fn run_stmt(
                             .state
                             .user_vars
                             .copy_from(&user_vars_before);
+                        se.core
+                            .sctx
+                            .vars
+                            .state
+                            .plan_id
+                            .0
+                            .store(plan_id_before, std::sync::atomic::Ordering::SeqCst);
+                        se.core
+                            .sctx
+                            .vars
+                            .state
+                            .plan_column_id
+                            .0
+                            .store(plan_column_id_before, std::sync::atomic::Ordering::SeqCst);
+                        se.core
+                            .sctx
+                            .vars
+                            .state
+                            .map_hash_code_to_unique_id_4_extended_col
+                            .clear();
                         se.core.reset_plan_ctx();
                         continue;
                     }
@@ -6220,12 +6266,38 @@ pub(crate) async fn run_stmt(
                     .await
                     {
                         Some(Ok(())) => {
+                            subquery_eval_state.lock().cache.clear();
+                            if let Some(mdl) =
+                                se.core.sctx.vars.state.txn_ctx.related_table_for_mdl()
+                            {
+                                mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
+                            }
                             se.core
                                 .sctx
                                 .vars
                                 .state
                                 .user_vars
                                 .copy_from(&user_vars_before);
+                            se.core
+                                .sctx
+                                .vars
+                                .state
+                                .plan_id
+                                .0
+                                .store(plan_id_before, std::sync::atomic::Ordering::SeqCst);
+                            se.core
+                                .sctx
+                                .vars
+                                .state
+                                .plan_column_id
+                                .0
+                                .store(plan_column_id_before, std::sync::atomic::Ordering::SeqCst);
+                            se.core
+                                .sctx
+                                .vars
+                                .state
+                                .map_hash_code_to_unique_id_4_extended_col
+                                .clear();
                             continue;
                         }
                         Some(Err(mapped)) => break Err(mapped),
