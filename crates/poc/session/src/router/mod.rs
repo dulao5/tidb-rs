@@ -1454,12 +1454,10 @@ impl Router {
                 poc.values().collation_database.as_deref(),
             )
         })?;
-        Some(sql_error(&tidb_base::blocked::blocked(
-            "D12.12",
-            &format!(
-                "this statement on the PoC while the session variable '{name}' has a value the PoC cannot honour"
-            ),
-        )))
+        let msg = format!(
+            "this statement on the PoC while the session variable '{name}' has a value the PoC cannot honour"
+        );
+        Some(sql_error(&tidb_base::blocked::blocked("D06.5", &msg)))
     }
 
     /// The new stack finished a statement: record its state and copy it to the PoC side.
