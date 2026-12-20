@@ -747,9 +747,12 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         | Stmt::Explain(_)
         | Stmt::Admin(_)
         | Stmt::Kill(_)
-        | Stmt::SetSessionStates(_)
-        | Stmt::CreateIndex(_)
-        | Stmt::DropIndex(_) => {}
+        | Stmt::SetSessionStates(_) => {}
+        Stmt::CreateIndex(c) if c.is_hypo() => {}
+        Stmt::DropIndex(d) if d.is_hypo => {}
+        Stmt::CreateIndex(_) | Stmt::DropIndex(_) => {
+            return Err(blocked("D09.17", "preparing non-hypothetical DDL"));
+        }
         // Unported statements: primarily DML/DDL write-path statements, plus a small set of
         // unported non-DML statements (e.g. DO, SHOW PROFILE). Temporary stub until those
         // statements enter the Rust AST.
@@ -891,7 +894,14 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
                     output_names: simple.output_names.clone(),
                 })
             }
-            Stmt::CreateIndex(_) | Stmt::DropIndex(_) => {
+            Stmt::CreateIndex(c) if c.is_hypo() => {
+                let ddl = dest_builder.build_ddl(ctx, &prepared.stmt)?;
+                Some(BuiltPlanInfo {
+                    schema: ddl.schema.clone(),
+                    output_names: ddl.output_names.clone(),
+                })
+            }
+            Stmt::DropIndex(d) if d.is_hypo => {
                 let ddl = dest_builder.build_ddl(ctx, &prepared.stmt)?;
                 Some(BuiltPlanInfo {
                     schema: ddl.schema.clone(),

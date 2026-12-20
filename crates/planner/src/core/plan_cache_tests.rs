@@ -1507,14 +1507,23 @@ fn d022_slice4_prepare_accept_walk_and_dispatch() {
         "expected plan-cache skip warning, got {warns:?}"
     );
 
-    // 6. Non-hypothetical CREATE INDEX WHERE b = ? does NOT hit 8116 or D02.2; build_ddl returns
-    //    ErrNotSupportedYet (1235).
+    // 6. Non-hypothetical CREATE INDEX WHERE b = ? does NOT hit 8116 or D02.2; non-hypo DDL
+    //    returns a labelled `blocked-by:D09.17` (and non-hypo DROP INDEX does likewise).
     let (res, _) = run("CREATE INDEX i ON t(a) WHERE b = ?");
+    let err = res.err().expect("non-hypo CREATE INDEX should hit D09.17");
+    assert_eq!(blocked_by(&err), Some("D09.17"), "{err}");
+
+    let (res, _) = run("DROP INDEX i ON t");
+    let err = res.err().expect("non-hypo DROP INDEX should hit D09.17");
+    assert_eq!(blocked_by(&err), Some("D09.17"), "{err}");
+
+    // Non-hypothetical CREATE INDEX with an expression-part `?` still hits ErrPrepareDDL (8116)
+    // before the D09.17 admission gate, matching Go v8.5.8.
+    let (res, _) = run("CREATE INDEX i ON t((a + ?))");
     let err = res
         .err()
-        .expect("non-hypo CREATE INDEX should return ErrNotSupportedYet");
-    assert_eq!(blocked_by(&err), None, "{err}");
-    assert_eq!(err.code(), 1235, "{err}");
+        .expect("non-hypo CREATE INDEX with expr ? must hit 8116");
+    assert_eq!(err.code(), 8116, "{err}");
 
     // 7. DROP HYPO INDEX succeeds with 0 params.
     let (res, _) = run("DROP HYPO INDEX i ON t");
