@@ -472,6 +472,279 @@ impl SessionStates {
         *self = out;
         Ok(())
     }
+
+    /// Encodes `self` into Go `encoding/json.Marshal(sessionStates)` format for
+    /// `SHOW SESSION_STATES` (kebab-case tags, `omitempty`, sorted map keys, exact 64-bit
+    /// integers, base64 `[]byte`, and `Datum` / `FieldType` / `SQLWarn` / `IndexInfo` marshalers).
+    // glue: Go encoding/json.Marshal(&SessionStates) for SHOW SESSION_STATES
+    pub fn marshal_json(&self) -> Result<Vec<u8>, Error> {
+        let mut out = String::new();
+        out.push('{');
+        let mut first = true;
+        let sep = |out: &mut String, first: &mut bool, key: &str| {
+            if !*first {
+                out.push(',');
+            }
+            *first = false;
+            json::append_string(out, key);
+            out.push(':');
+        };
+
+        if let Some(ref m) = self.user_vars
+            && !m.is_empty()
+        {
+            sep(&mut out, &mut first, "user-var-values");
+            out.push('{');
+            let sorted: BTreeMap<&str, &Datum> = m.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            for (i, (k, d)) in sorted.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json::append_string(&mut out, k);
+                out.push(':');
+                let bs = d.marshal_json()?;
+                out.push_str(std::str::from_utf8(&bs).map_err(|e| errors::new(e.to_string()))?);
+            }
+            out.push('}');
+        }
+
+        if let Some(ref m) = self.user_var_types
+            && !m.is_empty()
+        {
+            sep(&mut out, &mut first, "user-var-types");
+            out.push('{');
+            let sorted: BTreeMap<&str, &FieldType> =
+                m.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            for (i, (k, ft)) in sorted.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json::append_string(&mut out, k);
+                out.push(':');
+                out.push_str(&ft.marshal_json());
+            }
+            out.push('}');
+        }
+
+        if let Some(ref m) = self.system_vars
+            && !m.is_empty()
+        {
+            sep(&mut out, &mut first, "sys-vars");
+            out.push('{');
+            let sorted: BTreeMap<&str, &str> =
+                m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            for (i, (k, v)) in sorted.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json::append_string(&mut out, k);
+                out.push(':');
+                json::append_string(&mut out, v);
+            }
+            out.push('}');
+        }
+
+        if let Some(ref m) = self.prepared_stmts
+            && !m.is_empty()
+        {
+            sep(&mut out, &mut first, "prepared-stmts");
+            out.push('{');
+            let sorted: BTreeMap<u32, &PreparedStmtInfo> = m.iter().map(|(&k, v)| (k, v)).collect();
+            for (i, (k, info)) in sorted.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                out.push_str(&k.to_string());
+                out.push_str("\":{");
+                let mut pf = true;
+                if !info.name.is_empty() {
+                    sep(&mut out, &mut pf, "name");
+                    json::append_string(&mut out, &info.name);
+                }
+                sep(&mut out, &mut pf, "text");
+                json::append_string(&mut out, &info.stmt_text);
+                if !info.stmt_db.is_empty() {
+                    sep(&mut out, &mut pf, "db");
+                    json::append_string(&mut out, &info.stmt_db);
+                }
+                if !info.param_types.is_empty() {
+                    sep(&mut out, &mut pf, "types");
+                    json::append_string(&mut out, &json::base64_std_encode(&info.param_types));
+                }
+                out.push('}');
+            }
+            out.push('}');
+        }
+
+        if self.prepared_stmt_id != 0 {
+            sep(&mut out, &mut first, "prepared-stmt-id");
+            out.push_str(&self.prepared_stmt_id.to_string());
+        }
+        if self.status != 0 {
+            sep(&mut out, &mut first, "status");
+            out.push_str(&self.status.to_string());
+        }
+        if !self.current_db.is_empty() {
+            sep(&mut out, &mut first, "current-db");
+            json::append_string(&mut out, &self.current_db);
+        }
+        if !self.last_txn_info.is_empty() {
+            sep(&mut out, &mut first, "txn-info");
+            json::append_string(&mut out, &self.last_txn_info);
+        }
+        if let Some(ref qi) = self.last_query_info {
+            sep(&mut out, &mut first, "query-info");
+            out.push('{');
+            let mut qf = true;
+            sep(&mut out, &mut qf, "txn_scope");
+            json::append_string(&mut out, &qi.txn_scope);
+            sep(&mut out, &mut qf, "start_ts");
+            out.push_str(&qi.start_ts.to_string());
+            sep(&mut out, &mut qf, "for_update_ts");
+            out.push_str(&qi.for_update_ts.to_string());
+            sep(&mut out, &mut qf, "ru_consumption");
+            json::encode_float(&mut out, qi.ru_consumption).map_err(errors::new)?;
+            if !qi.err_msg.is_empty() {
+                sep(&mut out, &mut qf, "error");
+                json::append_string(&mut out, &qi.err_msg);
+            }
+            out.push('}');
+        }
+        if let Some(ref di) = self.last_ddl_info {
+            sep(&mut out, &mut first, "ddl-info");
+            out.push('{');
+            let mut df = true;
+            sep(&mut out, &mut df, "query");
+            json::append_string(&mut out, &di.query);
+            sep(&mut out, &mut df, "seq_num");
+            out.push_str(&di.seq_num.to_string());
+            out.push('}');
+        }
+        if self.last_found_rows != 0 {
+            sep(&mut out, &mut first, "found-rows");
+            out.push_str(&self.last_found_rows.to_string());
+        }
+        if self.found_in_plan_cache {
+            sep(&mut out, &mut first, "in-plan-cache");
+            out.push_str("true");
+        }
+        if self.found_in_binding {
+            sep(&mut out, &mut first, "in-binding");
+            out.push_str("true");
+        }
+        if let Some(ref m) = self.sequence_latest_values
+            && !m.is_empty()
+        {
+            sep(&mut out, &mut first, "seq-values");
+            out.push('{');
+            let sorted: BTreeMap<i64, i64> = m.iter().map(|(&k, &v)| (k, v)).collect();
+            for (i, (k, v)) in sorted.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                out.push_str(&k.to_string());
+                out.push_str("\":");
+                out.push_str(&v.to_string());
+            }
+            out.push('}');
+        }
+        if self.last_affected_rows != 0 {
+            sep(&mut out, &mut first, "affected-rows");
+            out.push_str(&self.last_affected_rows.to_string());
+        }
+        if self.last_insert_id != 0 {
+            sep(&mut out, &mut first, "last-insert-id");
+            out.push_str(&self.last_insert_id.to_string());
+        }
+        if !self.warnings.is_empty() {
+            sep(&mut out, &mut first, "warnings");
+            out.push('[');
+            for (i, w) in self.warnings.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let bs = w.marshal_json()?;
+                out.push_str(std::str::from_utf8(&bs).map_err(|e| errors::new(e.to_string()))?);
+            }
+            out.push(']');
+        }
+        if !self.bindings.is_empty() {
+            sep(&mut out, &mut first, "bindings");
+            json::append_string(&mut out, &self.bindings);
+        }
+        if !self.resource_group_name.is_empty() {
+            sep(&mut out, &mut first, "rs-group");
+            json::append_string(&mut out, &self.resource_group_name);
+        }
+        if let Some(ref dbs) = self.hypo_indexes
+            && !dbs.is_empty()
+        {
+            sep(&mut out, &mut first, "hypo-indexes");
+            out.push('{');
+            let sorted_dbs: BTreeMap<&str, &HashMap<String, HashMap<String, IndexInfo>>> =
+                dbs.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            for (di, (db, tbls)) in sorted_dbs.into_iter().enumerate() {
+                if di > 0 {
+                    out.push(',');
+                }
+                json::append_string(&mut out, db);
+                out.push_str(":{");
+                let sorted_tbls: BTreeMap<&str, &HashMap<String, IndexInfo>> =
+                    tbls.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                for (ti, (tbl, idxs)) in sorted_tbls.into_iter().enumerate() {
+                    if ti > 0 {
+                        out.push(',');
+                    }
+                    json::append_string(&mut out, tbl);
+                    out.push_str(":{");
+                    let sorted_idxs: BTreeMap<&str, &IndexInfo> =
+                        idxs.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                    for (ii, (name, idx)) in sorted_idxs.into_iter().enumerate() {
+                        if ii > 0 {
+                            out.push(',');
+                        }
+                        json::append_string(&mut out, name);
+                        out.push(':');
+                        idx.encode_json(&mut out)?;
+                    }
+                    out.push('}');
+                }
+                out.push('}');
+            }
+            out.push('}');
+        }
+        if let Some(ref dbs) = self.hypo_tiflash_replicas
+            && !dbs.is_empty()
+        {
+            sep(&mut out, &mut first, "hypo-tiflash-replicas");
+            out.push('{');
+            let sorted_dbs: BTreeMap<&str, &HashSet<String>> =
+                dbs.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            for (di, (db, tbls)) in sorted_dbs.into_iter().enumerate() {
+                if di > 0 {
+                    out.push(',');
+                }
+                json::append_string(&mut out, db);
+                out.push_str(":{");
+                let mut sorted_tbls: Vec<&str> = tbls.iter().map(String::as_str).collect();
+                sorted_tbls.sort_unstable();
+                for (ti, tbl) in sorted_tbls.into_iter().enumerate() {
+                    if ti > 0 {
+                        out.push(',');
+                    }
+                    json::append_string(&mut out, tbl);
+                    out.push_str(":{}");
+                }
+                out.push('}');
+            }
+            out.push('}');
+        }
+
+        out.push('}');
+        Ok(out.into_bytes())
+    }
 }
 
 /// Validates `SessionStates.bindings` per Go `pkg/bindinfo/session_handle.go:138-151` and the
@@ -597,6 +870,34 @@ mod tests {
         assert_eq!(st.warnings[0].level.as_ref(), "Warning");
         assert_eq!(st.resource_group_name, "default");
         assert!(st.hypo_tiflash_replicas.as_ref().unwrap()["sbtest"].contains("sbtest1"));
+
+        // Marshal back to JSON and round-trip through unmarshal_json.
+        let encoded = st.marshal_json().unwrap();
+        let mut st2 = SessionStates::default();
+        st2.unmarshal_json(&encoded).unwrap();
+        assert_eq!(
+            st2.user_vars.as_ref().unwrap()["x"].get_int64(),
+            9007199254740993
+        );
+        assert_eq!(st2.user_vars.as_ref().unwrap()["s"].get_bytes(), b"hello");
+        assert_eq!(st2.system_vars, st.system_vars);
+        assert_eq!(st2.prepared_stmts, st.prepared_stmts);
+        assert_eq!(st2.prepared_stmt_id, st.prepared_stmt_id);
+        assert_eq!(st2.status, st.status);
+        assert_eq!(st2.current_db, st.current_db);
+        assert_eq!(st2.last_txn_info, st.last_txn_info);
+        assert_eq!(st2.last_query_info, st.last_query_info);
+        assert_eq!(st2.last_ddl_info, st.last_ddl_info);
+        assert_eq!(st2.last_found_rows, st.last_found_rows);
+        assert_eq!(st2.found_in_plan_cache, st.found_in_plan_cache);
+        assert_eq!(st2.sequence_latest_values, st.sequence_latest_values);
+        assert_eq!(st2.last_affected_rows, st.last_affected_rows);
+        assert_eq!(st2.last_insert_id, st.last_insert_id);
+        assert_eq!(st2.warnings.len(), 1);
+        assert_eq!(st2.warnings[0].err.to_string(), "truncated value");
+        assert_eq!(st2.bindings, st.bindings);
+        assert_eq!(st2.resource_group_name, st.resource_group_name);
+        assert_eq!(st2.hypo_tiflash_replicas, st.hypo_tiflash_replicas);
     }
 
     #[test]

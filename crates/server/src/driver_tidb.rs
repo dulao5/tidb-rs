@@ -2011,9 +2011,19 @@ impl QueryCtx for TiDBContext {
         self.session.vars().mem_quota_query
     }
 
+    // glue: QueryCtx.init_chunk_size
+    fn init_chunk_size(&self) -> usize {
+        self.session.vars().init_chunk_size.max(1) as usize
+    }
+
     // glue: QueryCtx.max_chunk_size
     fn max_chunk_size(&self) -> usize {
         self.session.vars().max_chunk_size.max(1) as usize
+    }
+
+    // glue: QueryCtx.enable_lazy_cursor_fetch
+    fn enable_lazy_cursor_fetch(&self) -> bool {
+        self.session.vars().enable_lazy_cursor_fetch
     }
 
     // glue: QueryCtx.prepare_for_stmt_fetch
@@ -2160,6 +2170,19 @@ impl driver::ResultSet for crate::resultset::ResultSet {
         if let Some(se) = ctx.as_tidb_session_mut() {
             crate::resultset::ResultSet::on_fetch_returned(self, se);
         }
+    }
+
+    // glue: driver::ResultSet bridge for crate::resultset::ResultSet::try_detach
+    async fn try_detach(
+        &mut self,
+        ctx: &mut dyn QueryCtx,
+    ) -> Result<driver::TryDetachResult, Error> {
+        let se = ctx.as_tidb_session_mut().ok_or_else(|| {
+            tidb_base::errors::new(
+                "TiDBResultSet requires a QueryCtx backed by tidb_session::Session",
+            )
+        })?;
+        crate::resultset::ResultSet::try_detach(self, se).await
     }
 }
 

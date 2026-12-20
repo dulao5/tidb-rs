@@ -100,6 +100,16 @@ pub struct ExecStmtResult {
     seq: u64,
 }
 
+/// Outcome of [`ExecStmtResult::try_detach`], preserving Go's `(RecordSet, ok, err)` contract.
+pub enum TryDetachOutcome {
+    /// Not detachable; caller may fall back to eager execution using the original result set.
+    NotDetached,
+    /// Detached successfully into a session-independent cursor record set (`finishStmt` succeeded).
+    Detached(tidb_executor::staticrecordset::CursorRecordSet),
+    /// Detached, but `finishStmt` failed; the original result set is consumed and must not be reused.
+    DetachedFinishFailed(Error),
+}
+
 impl ExecStmtResult {
     // glue: constructor
     pub(crate) fn new(slot: RecordSetSlot, seq: u64) -> ExecStmtResult {
@@ -215,35 +225,64 @@ impl ExecStmtResult {
         close_running(se, &mut rs).await
     }
 
-    /// TryDetach: a cursor's record set (`COM_STMT_FETCH`, D12.12). The VS1 router keeps
-    /// cursors on the PoC (plan §4.3 step 0).
-    // go: execStmtResult.TryDetach L2 (the cursor tracker is D05.2 P1-4, the static record set D12.12)
-    pub fn try_detach(&self, se: &Session) -> Result<Option<ExecStmtResult>, Error> {
+    /// TryDetach creates a session-independent [`CursorRecordSet`] for lazy cursor fetch
+    /// (`COM_STMT_FETCH`) and finishes the current autocommit read-only statement on `se`.
+    // go: execStmtResult.TryDetach L1
+    pub async fn try_detach(&mut self, se: &mut Session) -> Result<TryDetachOutcome, Error> {
         let vars = se.vars();
-        // intest.Assert(ServerStatusCursorExists)
-        let run = se
+        debug_assert!(
+            vars.has_status_flag(tidb_base::mysql::ServerStatusCursorExists),
+            "TryDetach requires ServerStatusCursorExists so StatementContext is not reused"
+        );
+        let run_matches = se.running.as_ref().is_some_and(|r| r.seq == self.seq);
+        if !run_matches {
+            return Err(closed_error());
+        }
+        let read_only = se
             .running
             .as_ref()
-            .filter(|r| r.seq == self.seq)
-            .ok_or_else(closed_error)?;
-        if !run.stmt.is_read_only(vars)? {
-            return Ok(None);
+            .expect("checked above")
+            .stmt
+            .is_read_only(vars)?;
+        if !read_only {
+            return Ok(TryDetachOutcome::NotDetached);
         }
         if !tidb_planner::core::common_plans::is_auto_commit_txn(vars) {
-            return Ok(None);
+            return Ok(TryDetachOutcome::NotDetached);
         }
-        let slot = self.slot.lock();
-        let rs = slot.as_ref().ok_or_else(closed_error)?;
-        match rs.try_detach()? {
-            None => Ok(None),
-            // cursorTracker.NewCursor + WrapRecordSetWithCursor + finishStmt: the record
-            // set's TryDetach already returns blocked-by:D12.12.
-            // log-skip: execStmtResult.TryDetach:2462 detached cursor record sets are blocked-by:D12.12
-            Some(_) => Err(tidb_base::blocked::blocked(
-                "D12.12",
-                "detached record sets (cursor fetch)",
-            )),
+        let detached_rs = {
+            let mut slot = self.slot.lock();
+            let rs = slot.as_mut().ok_or_else(closed_error)?;
+            let run = se.running.as_ref().expect("checked above");
+            match rs.try_detach(&run.stmt, &se.core)? {
+                None => return Ok(TryDetachOutcome::NotDetached),
+                Some(drs) => drs,
+            }
+        };
+
+        let start_ts = se.core.sctx.vars.state.txn_ctx.start_ts;
+        let cursor_handle = se
+            .get_cursor_tracker()
+            .new_cursor(tidb_sessionctx::cursor::State { start_ts });
+        let mut crs =
+            tidb_executor::staticrecordset::wrap_record_set_with_cursor(cursor_handle, detached_rs);
+
+        // Detach owns execution now: mark the original ExecStmtResult consumed and finish the
+        // session's autocommit transaction cleanly so subsequent statements can run on `se`.
+        self.closed = true;
+        self.slot.lock().take();
+        let run = se.running.take().expect("checked above");
+        if let Err(err) = finish_stmt(&mut se.core, None, &run.stmt).await {
+            if let Err(err2) = crs.close().await {
+                tidb_base::log_error!(
+                    "close detached record set failed",
+                    "error" => &err2,
+                );
+            }
+            return Ok(TryDetachOutcome::DetachedFinishFailed(err));
         }
+
+        Ok(TryDetachOutcome::Detached(crs))
     }
 
     /// GetExecutor4Test exports the internal executor for test purpose (the record set is

@@ -25,6 +25,36 @@ use tidb_types::datum::{Datum, new_int_datum, new_string_datum};
 /// `TableInfo` of `test.sbtest1` (see the module doc).
 const SBTEST1_TABLE_INFO: &str = include_str!("sbtest1_table_info.json");
 
+/// Serializes unit tests in this binary that mutate or read the process-global
+/// `hook_state::GetExternalTimestamp` slot (including `tidb_domain::new_domain`, which installs
+/// a weak-ref closure tied to the test's temporary store, and `SHOW VARIABLES`, which invokes it).
+static EXTERNAL_TS_HOOK_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+struct ExternalTsHookGuard {
+    prev: Option<Arc<dyn Fn() -> Result<u64, tidb_base::Error> + Send + Sync>>,
+    _lock: parking_lot::MutexGuard<'static, ()>,
+}
+
+impl ExternalTsHookGuard {
+    fn lock_and_install(
+        override_fn: Option<Arc<dyn Fn() -> Result<u64, tidb_base::Error> + Send + Sync>>,
+    ) -> Self {
+        let lock = EXTERNAL_TS_HOOK_LOCK.lock();
+        let mut slot = tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write();
+        let prev = slot.clone();
+        if let Some(f) = override_fn {
+            *slot = Some(f);
+        }
+        Self { prev, _lock: lock }
+    }
+}
+
+impl Drop for ExternalTsHookGuard {
+    fn drop(&mut self) {
+        *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() = self.prev.take();
+    }
+}
+
 /// The id of the database `test` (the InfoSchema loader sets it on the table).
 const TEST_DB_ID: i64 = 2;
 
@@ -6154,6 +6184,7 @@ fn time_format_and_str_to_date_run_on_new_stack_with_exact_metadata() {
 /// the worker thread or starve peer queries / data-plane I/O needed by the stats load itself.
 #[test]
 fn no_steal_stats_syncload_does_not_block_worker() {
+    let _ext_ts_guard = ExternalTsHookGuard::lock_and_install(None);
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -7191,6 +7222,160 @@ fn csd6_cluster_and_tidb_servers_info_uncorrelated_subqueries() {
     assert_eq!(rows, vec![vec!["1"]]);
 }
 
+/// D12.12 Slice 5a (`TryDetach` + `staticrecordset` + `cursor::Tracker`):
+/// - Detachable `TableReader` query in autocommit mode detaches into a session-independent
+///   `CursorRecordSet`, registers its `StartTS` on `Session::get_cursor_tracker()` and
+///   `ProcessInfo.cursor_tracker`, allows an interleaved query on the same session, streams
+///   exact rows lazily, and deregisters on `close()`.
+/// - Non-autocommit (`BEGIN`) and non-detachable (`SELECT 1`) queries return `NotDetached`
+///   and leave the original `ExecStmtResult` usable.
+#[test]
+fn try_detach_lazy_cursor_and_process_info_start_ts() {
+    use tidb_base::mysql::ServerStatusCursorExists;
+
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_cached_session();
+    s.core.sctx.set_connection_id(77);
+
+    let parse_one = |sql: &str| {
+        tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0)
+    };
+
+    // 1. Detachable TableReader query in autocommit mode.
+    s.vars_mut().set_status_flag(ServerStatusCursorExists, true);
+    let stmt = parse_one("SELECT id, k FROM sbtest1");
+    let mut rs = block_on(s.execute_stmt(stmt, "SELECT id, k FROM sbtest1"))
+        .unwrap()
+        .expect("SELECT must return a record set");
+    let expected_start_ts = s.vars().state.txn_ctx.start_ts;
+    assert_ne!(expected_start_ts, 0);
+
+    let mut crs = match block_on(rs.try_detach(&mut s)).unwrap() {
+        crate::TryDetachOutcome::Detached(crs) => crs,
+        other => panic!(
+            "expected Detached for TableReader autocommit query, got {}",
+            match other {
+                crate::TryDetachOutcome::NotDetached => "NotDetached",
+                crate::TryDetachOutcome::DetachedFinishFailed(_) => "DetachedFinishFailed",
+                crate::TryDetachOutcome::Detached(_) => unreachable!(),
+            }
+        ),
+    };
+    assert_eq!(crs.fields().len(), 2);
+
+    // Tracker & ProcessInfo both expose the detached cursor's StartTS.
+    let mut tracked_ts = Vec::new();
+    s.get_cursor_tracker().range_cursor(&mut |h| {
+        tracked_ts.push(h.get_state().start_ts);
+        true
+    });
+    assert_eq!(tracked_ts, vec![expected_start_ts]);
+
+    s.core.set_process_info(
+        "SELECT id, k FROM sbtest1",
+        std::time::SystemTime::now(),
+        tidb_base::mysql::ComStmtExecute,
+        0,
+    );
+    let pi = s.show_process().expect("ProcessInfo must exist");
+    let mut pi_ts = Vec::new();
+    pi.cursor_tracker
+        .as_ref()
+        .expect("ProcessInfo.cursor_tracker must be populated")
+        .range_cursor(&mut |h| {
+            pi_ts.push(h.get_state().start_ts);
+            true
+        });
+    assert_eq!(pi_ts, vec![expected_start_ts]);
+
+    // Interleaved query on the SAME session succeeds while detached cursor is open.
+    s.vars_mut()
+        .set_status_flag(ServerStatusCursorExists, false);
+    let (_, cnt_rows) = run_text(&mut s, "SELECT COUNT(*) FROM sbtest1").unwrap();
+    assert_eq!(cnt_rows, vec![vec!["100"]]);
+
+    // Read all rows from the detached cursor lazily.
+    let mut chk = crs.new_chunk(None).unwrap();
+    let mut got = Vec::new();
+    loop {
+        block_on(crs.next(&mut chk)).unwrap();
+        if chk.num_rows() == 0 {
+            break;
+        }
+        for i in 0..chk.num_rows() {
+            let row = chk.get_row(i);
+            got.push((row.get_int64(0), row.get_int64(1)));
+        }
+    }
+    got.sort_unstable();
+    assert_eq!(got.len(), 100);
+    assert_eq!(got[0].0, 1);
+    assert_eq!(got[99].0, 100);
+
+    // Closing detached cursor removes it from CursorTracker.
+    block_on(crs.close()).unwrap();
+    let mut remaining = Vec::new();
+    s.get_cursor_tracker().range_cursor(&mut |h| {
+        remaining.push(h.id());
+        true
+    });
+    assert!(remaining.is_empty());
+
+    // 2. Non-autocommit (inside BEGIN) returns NotDetached and keeps original ExecStmtResult usable.
+    assert!(
+        block_on(s.execute_stmt(parse_one("BEGIN"), "BEGIN"))
+            .unwrap()
+            .is_none()
+    );
+    s.vars_mut().set_status_flag(ServerStatusCursorExists, true);
+    let stmt2 = parse_one("SELECT id FROM sbtest1");
+    let mut rs2 = block_on(s.execute_stmt(stmt2, "SELECT id FROM sbtest1"))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        block_on(rs2.try_detach(&mut s)).unwrap(),
+        crate::TryDetachOutcome::NotDetached
+    ));
+    let mut chk2 = rs2.new_chunk().unwrap();
+    let mut total2 = 0usize;
+    loop {
+        block_on(rs2.next(&mut s, &mut chk2)).unwrap();
+        if chk2.num_rows() == 0 {
+            break;
+        }
+        total2 += chk2.num_rows();
+    }
+    assert_eq!(total2, 100);
+    block_on(rs2.close(&mut s)).unwrap();
+    s.vars_mut()
+        .set_status_flag(ServerStatusCursorExists, false);
+    assert!(
+        block_on(s.execute_stmt(parse_one("COMMIT"), "COMMIT"))
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. Non-detachable executor (SELECT 1 -> ProjectionExec) returns NotDetached and stays usable.
+    s.vars_mut().set_status_flag(ServerStatusCursorExists, true);
+    let stmt3 = parse_one("SELECT 1");
+    let mut rs3 = block_on(s.execute_stmt(stmt3, "SELECT 1"))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        block_on(rs3.try_detach(&mut s)).unwrap(),
+        crate::TryDetachOutcome::NotDetached
+    ));
+    let mut chk3 = rs3.new_chunk().unwrap();
+    block_on(rs3.next(&mut s, &mut chk3)).unwrap();
+    assert_eq!(chk3.num_rows(), 1);
+    assert_eq!(chk3.get_row(0).get_int64(0), 1);
+    block_on(rs3.close(&mut s)).unwrap();
+}
+
 /// D12.12 Slice 4 (`ADMIN-SHOW`): end-to-end verification of `ADMIN SHOW DDL`,
 /// `ADMIN SHOW DDL JOBS [N] [WHERE ...]`, `ADMIN SHOW DDL JOB QUERIES <ids|LIMIT ...>`,
 /// `ADMIN SHOW BDR ROLE`, Go `TestIssue42298` huge-LIMIT safety, and `SuperPriv` enforcement.
@@ -7479,6 +7664,282 @@ fn admin_show_ddl_jobs_queries_bdr_end_to_end() {
     ))));
     let (_, rows) = run_text(&mut s, "ADMIN SHOW BDR ROLE").unwrap();
     assert_eq!(rows, vec![vec!["primary"]]);
+}
+
+/// D12.12 Slice 3a (`SHOW6a`): end-to-end tests for session/status/diagnostic SHOW statements
+/// (`SHOW [GLOBAL|SESSION] VARIABLES`, `STATUS`, `COUNT(*) WARNINGS|ERRORS`, `WARNINGS|ERRORS`,
+/// `[FULL] PROCESSLIST`, `SESSION_STATES`, `TRIGGERS`, `PROCEDURE|FUNCTION STATUS`, `EVENTS`,
+/// `PROFILES`, `PLUGINS`).
+#[test]
+fn show6a_session_status_diagnostic_end_to_end() {
+    use std::collections::HashMap;
+    use std::time::SystemTime;
+
+    use tidb_parser::auth::UserIdentity;
+    use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
+    use tidb_sessionctx::sessionstates::SessionStates;
+
+    struct TestSessionMgr {
+        list: HashMap<u64, Arc<ProcessInfo>>,
+    }
+    impl SessionManager for TestSessionMgr {
+        fn show_process_list(&self) -> HashMap<u64, Arc<ProcessInfo>> {
+            self.list.clone()
+        }
+        fn get_process_info(&self, id: u64) -> Option<Arc<ProcessInfo>> {
+            self.list.get(&id).cloned()
+        }
+        fn kill(
+            &self,
+            _connection_id: u64,
+            _query: bool,
+            _max_execution_time: bool,
+            _runaway: bool,
+        ) {
+        }
+        fn kill_all_connections(&self) {}
+        fn server_id(&self) -> u64 {
+            1
+        }
+    }
+
+    fn col_names(cols: &[Col]) -> Vec<&str> {
+        cols.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    let rt = super::join_results::runtime();
+    let _enter = rt.enter();
+    // Production servers & Domain register `GetExternalTimestamp` at startup; unconditionally
+    // install a stub under `EXTERNAL_TS_HOOK_LOCK` (and restore on drop) so `SHOW VARIABLES`
+    // reads `tidb_external_ts` cleanly without racing `tidb_domain::new_domain` in sibling tests.
+    let _ext_ts_guard = ExternalTsHookGuard::lock_and_install(Some(Arc::new(|| Ok(0))));
+    let (_store, mut s) = sysbench_session();
+
+    // 1. SHOW [GLOBAL|SESSION] VARIABLES (+ LIKE / WHERE) — every sysvar must succeed.
+    let (cols, all_sess) = run_text(&mut s, "SHOW VARIABLES").unwrap();
+    assert_eq!(col_names(&cols), ["Variable_name", "Value"]);
+    assert!(all_sess.len() > 200, "got {}", all_sess.len());
+    // Must be sorted ascending by Variable_name (PlanBuilder wraps in LogicalSort).
+    assert!(all_sess.windows(2).all(|w| w[0][0] <= w[1][0]));
+
+    let (_, all_glob) = run_text(&mut s, "SHOW GLOBAL VARIABLES").unwrap();
+    assert!(all_glob.len() > 150, "got {}", all_glob.len());
+    assert!(all_glob.len() <= all_sess.len());
+
+    let (_, like_auto) = run_text(&mut s, "SHOW VARIABLES LIKE 'autocommit'").unwrap();
+    assert_eq!(like_auto, texts(&[&["autocommit", "ON"]]));
+
+    let (_, where_mode) = run_text(
+        &mut s,
+        "SHOW SESSION VARIABLES WHERE Variable_name = 'autocommit'",
+    )
+    .unwrap();
+    assert_eq!(where_mode, texts(&[&["autocommit", "ON"]]));
+
+    // 2. SHOW [GLOBAL|SESSION] STATUS.
+    let (cols, st_rows) = run_text(&mut s, "SHOW STATUS").unwrap();
+    assert_eq!(col_names(&cols), ["Variable_name", "Value"]);
+    assert!(
+        st_rows.iter().any(|r| r[0] == "Ssl_cipher"),
+        "expected default SSL status vars: {st_rows:?}"
+    );
+    let (_, glob_st) = run_text(&mut s, "SHOW GLOBAL STATUS LIKE 'Ssl_%'").unwrap();
+    assert!(glob_st.iter().any(|r| r[0] == "Ssl_version"), "{glob_st:?}");
+
+    // 3. SHOW WARNINGS / ERRORS & SHOW COUNT(*) WARNINGS / ERRORS.
+    let (_, _) = run_text(&mut s, "SELECT 1 / 0").unwrap();
+    let (cols, cnt_w) = run_text(&mut s, "SHOW COUNT(*) WARNINGS").unwrap();
+    assert_eq!(col_names(&cols), ["Count"]);
+    assert_eq!(cnt_w, texts(&[&["1"]]));
+    let (cols, cnt_e) = run_text(&mut s, "SHOW COUNT(*) ERRORS").unwrap();
+    assert_eq!(col_names(&cols), ["Count"]);
+    assert_eq!(cnt_e, texts(&[&["0"]]));
+    let (cols, w_rows) = run_text(&mut s, "SHOW WARNINGS").unwrap();
+    assert_eq!(col_names(&cols), ["Level", "Code", "Message"]);
+    assert_eq!(w_rows.len(), 1);
+    assert_eq!(w_rows[0][0], "Warning");
+    assert_eq!(w_rows[0][1], "1365"); // Division by 0
+    let (_, e_rows) = run_text(&mut s, "SHOW ERRORS").unwrap();
+    assert!(e_rows.is_empty());
+
+    // 4. SHOW [FULL] PROCESSLIST with filtering & 100-char Info truncation.
+    let long_sql = format!("SELECT '{}'", "a".repeat(120));
+    let mut pl = HashMap::new();
+    pl.insert(
+        10,
+        Arc::new(ProcessInfo {
+            id: 10,
+            user: "alice".to_owned(),
+            host: "127.0.0.1:40000".to_owned(),
+            db: "test".to_owned(),
+            command: tidb_base::mysql::ComQuery,
+            time: SystemTime::now(),
+            state: 0,
+            info: long_sql.clone(),
+            ..Default::default()
+        }),
+    );
+    pl.insert(
+        20,
+        Arc::new(ProcessInfo {
+            id: 20,
+            user: "bob".to_owned(),
+            host: "127.0.0.1:40001".to_owned(),
+            db: String::new(),
+            command: tidb_base::mysql::ComSleep,
+            time: SystemTime::now(),
+            state: 0,
+            info: String::new(),
+            ..Default::default()
+        }),
+    );
+    s.set_session_manager(Some(Arc::new(TestSessionMgr { list: pl })));
+    s.vars_mut().user = Some(UserIdentity {
+        username: "alice".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    let (cols, pl_rows) = run_text(&mut s, "SHOW PROCESSLIST").unwrap();
+    assert_eq!(
+        col_names(&cols),
+        [
+            "Id", "User", "Host", "db", "Command", "Time", "State", "Info"
+        ]
+    );
+    // Without ProcessPriv, alice only sees her own thread (id=10), truncated to 100 chars.
+    assert_eq!(pl_rows.len(), 1);
+    assert_eq!(pl_rows[0][0], "10");
+    assert_eq!(pl_rows[0][1], "alice");
+    assert_eq!(pl_rows[0][3], "test");
+    assert_eq!(pl_rows[0][7].chars().count(), 100);
+
+    let (_, full_pl_rows) = run_text(&mut s, "SHOW FULL PROCESSLIST").unwrap();
+    assert_eq!(full_pl_rows.len(), 1);
+    assert_eq!(full_pl_rows[0][7], long_sql);
+
+    // 5. SHOW SESSION_STATES (idle -> valid JSON + null token when user == None; in txn -> 8146).
+    s.vars_mut().user = None;
+    let exec_no_rows = |s: &mut Session, sql: &str| {
+        assert!(block_on(s.execute_stmt(parse(sql), sql)).unwrap().is_none());
+    };
+    exec_no_rows(&mut s, "SET @show6a_v = 42");
+    exec_no_rows(&mut s, "PREPARE show6a_ps FROM 'SELECT 1'");
+    let (cols, ss_rows) = run_text(&mut s, "SHOW SESSION_STATES").unwrap();
+    assert_eq!(col_names(&cols), ["Session_states", "Session_token"]);
+    assert_eq!(ss_rows.len(), 1);
+    assert_eq!(ss_rows[0][1], "null");
+    let mut decoded = SessionStates::default();
+    decoded.unmarshal_json(ss_rows[0][0].as_bytes()).unwrap();
+    assert_eq!(decoded.current_db, "test");
+    assert_eq!(
+        decoded.user_vars.as_ref().unwrap()["show6a_v"].get_int64(),
+        42
+    );
+    assert!(
+        decoded
+            .prepared_stmts
+            .as_ref()
+            .unwrap()
+            .values()
+            .any(|p| p.name == "show6a_ps" && p.stmt_text == "SELECT 1"),
+        "{:?}",
+        decoded.prepared_stmts
+    );
+
+    // Inside an explicit active transaction, SHOW SESSION_STATES returns ErrCannotMigrateSession (8146) from Next().
+    exec_no_rows(&mut s, "BEGIN");
+    let mut rs = block_on(s.execute_stmt(parse("SHOW SESSION_STATES"), "SHOW SESSION_STATES"))
+        .unwrap()
+        .expect("result set");
+    let mut chk = rs.new_chunk().unwrap();
+    let err = block_on(rs.next(&mut s, &mut chk)).unwrap_err();
+    assert_eq!(
+        err.code(),
+        tidb_base::errno::ErrCannotMigrateSession as isize
+    );
+    block_on(rs.close(&mut s)).unwrap();
+    exec_no_rows(&mut s, "ROLLBACK");
+
+    // 6. Empty diagnostic SHOW statements (exact schemas, 0 rows).
+    for (sql, expected_cols) in [
+        (
+            "SHOW TRIGGERS",
+            &[
+                "Trigger",
+                "Event",
+                "Table",
+                "Statement",
+                "Timing",
+                "Created",
+                "sql_mode",
+                "Definer",
+                "character_set_client",
+                "collation_connection",
+                "Database Collation",
+            ][..],
+        ),
+        (
+            "SHOW PROCEDURE STATUS",
+            &[
+                "Db",
+                "Name",
+                "Type",
+                "Definer",
+                "Modified",
+                "Created",
+                "Security_type",
+                "Comment",
+                "character_set_client",
+                "collation_connection",
+                "Database Collation",
+            ][..],
+        ),
+        (
+            "SHOW FUNCTION STATUS",
+            &[
+                "Db",
+                "Name",
+                "Type",
+                "Definer",
+                "Modified",
+                "Created",
+                "Security_type",
+                "Comment",
+                "character_set_client",
+                "collation_connection",
+                "Database Collation",
+            ][..],
+        ),
+        (
+            "SHOW EVENTS",
+            &[
+                "Db",
+                "Name",
+                "Time zone",
+                "Definer",
+                "Type",
+                "Execute At",
+                "Interval Value",
+                "Interval Field",
+                "Starts",
+                "Ends",
+                "Status",
+                "Originator",
+                "character_set_client",
+                "collation_connection",
+                "Database Collation",
+            ][..],
+        ),
+        ("SHOW PROFILES", &["Query_ID", "Duration", "Query"][..]),
+        (
+            "SHOW PLUGINS",
+            &["Name", "Status", "Type", "Library", "License", "Version"][..],
+        ),
+    ] {
+        let (cols, rows) = run_text(&mut s, sql).unwrap();
+        assert_eq!(col_names(&cols), expected_cols, "`{sql}`");
+        assert!(rows.is_empty(), "`{sql}` expected 0 rows, got {rows:?}");
+    }
 }
 
 #[test]
@@ -7885,19 +8346,9 @@ fn show6b_catalog_priv_binding_stats_end_to_end() {
 
     // 5. Stats SHOW statements: STATS_META, STATS_HEALTHY, STATS_EXTENDED, HISTOGRAMS_IN_FLIGHT, ANALYZE STATUS, COLUMN_STATS_USAGE
     //    plus SHOW TABLE STATUS SnapshotTS > txn.StartTS precedence via Domain.
-    //    Save & restore `GetExternalTimestamp` because `tidb_domain::new_domain` installs a
+    //    Serialize and restore `GetExternalTimestamp` because `tidb_domain::new_domain` installs a
     //    weak-ref closure tied to `store`.
-    struct ExtTsRestore(Option<Arc<dyn Fn() -> Result<u64, Error> + Send + Sync>>);
-    impl Drop for ExtTsRestore {
-        fn drop(&mut self) {
-            *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() = self.0.take();
-        }
-    }
-    let _ext_ts_restore = ExtTsRestore(
-        tidb_sessionctx::variable::hook_state::GetExternalTimestamp
-            .read()
-            .clone(),
-    );
+    let _ext_ts_guard = ExternalTsHookGuard::lock_and_install(None);
     let dom = Arc::new(tidb_domain::new_domain(
         Arc::clone(&store) as Arc<dyn Storage>
     ));
