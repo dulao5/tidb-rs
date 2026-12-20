@@ -5989,11 +5989,17 @@ fn new_stack_use_syncs_db_and_collation_to_poc() {
 ///   returning widened wire `ColumnDef.column_length` (> 20) without invoking PoC.
 /// - `SHOW WARNINGS`, `SHOW ERRORS`, and `SHOW VARIABLES` stay on the PoC path (`Reason::Kind`)
 ///   even in `Strict` mode (zero regressions on the 72 existing PoC SHOW statements).
-/// - Unported `SHOW TRIGGERS` returns `1235` (`blocked-by:D12.12`) in `Strict` mode, restores
+/// - Unported `SHOW ENGINES` returns `1235` (`blocked-by:D12.12`) in `Strict` mode, restores
 ///   `StmtCheckpoint` (`state_snapshot()` unchanged) and falls back to PoC in `Fallback` mode,
 ///   and never touches the new stack in `Off` mode.
 #[test]
 fn show_spine_routing_strict_fallback_and_checkpoint() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
     use tidb_base::mysql::{
         AutoIncrementFlag, NotNullFlag, PriKeyFlag, TypeLong, TypeLonglong, TypeTimestamp,
         TypeVarchar,
@@ -6196,8 +6202,9 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             "SHOW CREATE DATABASE IF NOT EXISTS test",
         ] {
             p.log.clear();
-            let Ok(Response::Encoded(rs)) = block_on(r.query(&mut p, sql)) else {
-                panic!("expected new-stack encoded response for `{sql}`");
+            let res = block_on(r.query(&mut p, sql));
+            let Ok(Response::Encoded(rs)) = res else {
+                panic!("expected new-stack encoded response for `{sql}`, got {res:?}");
             };
             assert_eq!(
                 p.log,
@@ -6243,6 +6250,19 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             ("SHOW BINDINGS", 0),
             ("SHOW SESSION BINDINGS", 0),
             ("SHOW GLOBAL BINDINGS", 0),
+            ("SHOW STATUS", 1),
+            ("SHOW GLOBAL STATUS", 1),
+            ("SHOW PROCESSLIST", 0),
+            ("SHOW FULL PROCESSLIST", 0),
+            ("SHOW COUNT(*) WARNINGS", 1),
+            ("SHOW COUNT(*) ERRORS", 1),
+            ("SHOW SESSION_STATES", 1),
+            ("SHOW TRIGGERS", 0),
+            ("SHOW PROCEDURE STATUS", 0),
+            ("SHOW FUNCTION STATUS", 0),
+            ("SHOW EVENTS", 0),
+            ("SHOW PROFILES", 0),
+            ("SHOW PLUGINS", 0),
             ("SHOW ENGINES", 1),
             ("SHOW TABLE STATUS", 5),
             ("SHOW TABLE STATUS LIKE 't%'", 2),
@@ -6255,8 +6275,9 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             ("SHOW COLUMN_STATS_USAGE", 0),
         ] {
             p.log.clear();
-            let Ok(Response::Encoded(rs)) = block_on(r.query(&mut p, sql)) else {
-                panic!("expected new-stack encoded response for `{sql}`");
+            let res = block_on(r.query(&mut p, sql));
+            let Ok(Response::Encoded(rs)) = res else {
+                panic!("expected new-stack encoded response for `{sql}`, got {res:?}");
             };
             assert!(
                 rs.rows.len() >= min_rows,
@@ -6284,7 +6305,7 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         // (`executed_stmts` unchanged) in Strict mode.
         let exec_before = r.new.session().executed_stmts();
         for (sql, expected_block) in [
-            ("SHOW TRIGGERS", "blocked-by:D12.12"),
+            ("SHOW PLACEMENT", "blocked-by:D12.12"),
             ("SHOW CREATE TABLE t_cache1", "blocked-by:D06.2"),
             ("SHOW TABLE t_cache1 NEXT_ROW_ID", "blocked-by:D06.2"),
             ("SHOW CREATE TABLE t_ts_expr", "blocked-by:D09.2"),
@@ -6342,7 +6363,7 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         const POC_EXPLAIN: &str =
             "This version of TiDB doesn't yet support 'EXPLAIN statements (read-only prototype)'";
         for (sql, expected_poc_msg) in [
-            ("SHOW TRIGGERS", POC_SHOW),
+            ("SHOW PLACEMENT", POC_SHOW),
             ("SHOW CREATE TABLE t_cache1", POC_SHOW),
             ("SHOW TABLE t_cache1 NEXT_ROW_ID", POC_SHOW),
             ("SHOW CREATE TABLE t_ts_expr", POC_SHOW),
