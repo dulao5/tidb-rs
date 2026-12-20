@@ -4078,7 +4078,7 @@ async fn preload_view_tables(
 }
 
 /// Pre-expanded view outcome recorded in `build_mem_table` (before `Executor::open`).
-enum ViewExpandResult {
+pub(crate) enum ViewExpandResult {
     /// View expanded cleanly: holds `(output_names, column_types)` parallel slices.
     Expanded {
         output_names: Vec<Arc<FieldName>>,
@@ -4095,8 +4095,8 @@ enum ViewExpandResult {
 /// Propagates `blocked-by:*` and incompatible-metadata errors directly so they stop before
 /// `Executor::open` (zero `bug_blocked_after_open`); wraps ordinary view errors into
 /// [`ViewExpandResult::Warning`].
-// glue: pre-open runWithSystemSession view expansion for INFORMATION_SCHEMA.COLUMNS
-async fn expand_view_for_columns(
+// glue: pre-open runWithSystemSession view expansion for INFORMATION_SCHEMA.COLUMNS / SHOW COLUMNS
+pub(crate) async fn expand_view_for_columns(
     is: &InfoSchemaRef,
     schema: &CIStr,
     view_tbl: &Arc<TableInfo>,
@@ -4105,6 +4105,23 @@ async fn expand_view_for_columns(
 ) -> Result<ViewExpandResult, Error> {
     let preloaded = preload_view_tables(is, schema, view_tbl, parse_opts).await?;
 
+    let mut sys_vars = SessionVars::new(Box::new(NoopGlobalVarAccessor));
+    sys_vars.time_zone = Some(Arc::clone(time_zone));
+    sys_vars.stmt_ctx_mut().set_time_zone(Arc::clone(time_zone));
+    sys_vars.current_db.clear();
+
+    let uv = Arc::clone(&sys_vars.state.user_vars);
+    let sess_vars_prov: tidb_sessionctx::exprctx::OptionalEvalPropProviderRef =
+        Arc::new(tidb_sessionctx::expropt::new_session_vars_provider(
+            Arc::new(tidb_sessionctx::expropt::StaticExprSessionVars::new(
+                Arc::clone(&uv),
+                mysql::DefaultCharset,
+                mysql::DefaultCollationName,
+            )),
+        ));
+    let curr_user_prov: tidb_sessionctx::exprctx::OptionalEvalPropProviderRef = Arc::new(
+        tidb_sessionctx::expropt::CurrentUserPropProvider(Arc::new(|| (None, Vec::new()))),
+    );
     let wh = Arc::new(new_static_warn_handler(0));
     let ev = es::new_eval_context(vec![
         es::with_type_flags(tidb_types::context::DefaultStmtFlags),
@@ -4112,19 +4129,25 @@ async fn expand_view_for_columns(
         es::with_location(Some(Arc::clone(time_zone))),
         es::with_current_db(String::new()),
         es::with_warn_handler(Some(wh)),
+        es::with_user_vars_reader(uv as _),
+        // Mirror Go's fresh system session optional eval properties so foldable session-info
+        // functions (`CONNECTION_ID()`, `CURRENT_RESOURCE_GROUP()`, `LAST_INSERT_ID()`,
+        // `ROW_COUNT()`, `CURRENT_ROLE()`) fold during view expansion and keep `NotNullFlag`.
+        es::with_optional_property(vec![sess_vars_prov, curr_user_prov]),
     ]);
+    let cache_tracker = Arc::new(tidb_base::contextutil::new_plan_cache_tracker(None));
     let sys_expr_ctx: ExprContextRef = es::new_expr_context(vec![
         es::with_eval_ctx(ev),
+        // Mirror Go's fresh system session (`UseCache() == false`): `es::new_expr_context` enables
+        // plan cache by default, which defers `NOW()`/`CURDATE()`/`CURTIME()`/`UTC_TIMESTAMP()`/
+        // `UNIX_TIMESTAMP()` without folding them and drops their `NotNullFlag` in `SHOW COLUMNS`.
+        es::with_plan_cache_tracker(cache_tracker),
         es::with_charset(
             mysql::DefaultCharset.to_owned(),
             mysql::DefaultCollationName.to_owned(),
         ),
         es::with_default_collation_for_utf8mb4(mysql::DefaultCollationName.to_owned()),
     ]);
-    let mut sys_vars = SessionVars::new(Box::new(NoopGlobalVarAccessor));
-    sys_vars.time_zone = Some(Arc::clone(time_zone));
-    sys_vars.stmt_ctx_mut().set_time_zone(Arc::clone(time_zone));
-    sys_vars.current_db.clear();
 
     let is_handle = InfoSchemaHandle(Arc::new(preloaded) as Arc<dyn InfoSchemaLookup>);
     let hp = Arc::new(new_qb_hint_handler());

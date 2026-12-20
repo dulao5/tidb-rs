@@ -200,6 +200,10 @@ pub struct ShowExec {
 
     /// Pre-captured `(bindings_in_cache, bindings_in_table, mem_usage, mem_capacity)` for `SHOW BINDING_CACHE STATUS` (`N2`).
     pub binding_cache_status: Option<(i64, i64, i64, i64)>,
+
+    /// Pre-expanded view [`TableInfo`] (or SQL error such as `ErrViewInvalid`) computed in
+    /// `ExecutorBuilder::build_show` for `SHOW COLUMNS` / `DESC` on a view (`N2`).
+    pub(crate) expanded_view_table: Option<Result<Arc<TableInfo>, Error>>,
 }
 
 /// Pre-captured `(name, value)` rows for `SHOW VARIABLES` / `SHOW STATUS`.
@@ -290,17 +294,54 @@ pub fn is_utf8mb4_and_default_collation(
     (true, co == default_collation_for_utf8mb4)
 }
 
-/// Expands view column types via `runWithSystemSession` + `PlanBuilder.BuildDataSourceFromView`
-/// (views are stopped before `Executor::open` in `ExecutorBuilder::build_show` until
-/// `runWithSystemSession` / `BaseExecutor.GetSysSession` is wired).
-// go: tryFillViewColumnType L2 (view column expansion needs runWithSystemSession / BaseExecutor.GetSysSession internal session pool; views are stopped pre-open in ExecutorBuilder::build_show)
-fn try_fill_view_column_type(table_info: &TableInfo) -> Result<(), Error> {
+/// Expands view column types via a fresh read-only system session (`PlanBuilder.BuildDataSourceFromView`),
+/// cloning `table_info` so the shared `InfoSchema` `Arc<TableInfo>` is never mutated (`N2` / `A3` rule 9).
+///
+/// Mirrors Go `pkg/executor/show.go:2616-2645` (`tryFillViewColumnType`), including normalizing
+/// `TypeVarString` to `TypeVarchar`.
+// go: tryFillViewColumnType L2 (reuses fresh system-session PlanBuilder::build_data_source_from_view via expand_view_for_columns; clones TableInfo instead of mutating shared InfoSchema)
+pub(crate) async fn try_fill_view_column_type(
+    is: &InfoSchemaRef,
+    db_name: &CIStr,
+    table_info: &Arc<TableInfo>,
+    time_zone: &Arc<tidb_base::gostd::time::Location>,
+    parse_opts: &tidb_parser::ParseOptions,
+) -> Result<Option<Arc<TableInfo>>, Error> {
     if !table_info.is_view() {
-        return Ok(());
+        return Ok(None);
     }
-    Err(Error::plain(
-        "tryFillViewColumnType requires runWithSystemSession (stopped in build_show)".to_owned(),
-    ))
+    match crate::infoschema_reader::expand_view_for_columns(
+        is, db_name, table_info, time_zone, parse_opts,
+    )
+    .await?
+    {
+        crate::infoschema_reader::ViewExpandResult::Expanded {
+            output_names,
+            col_types,
+        } => {
+            let mut filled = (**table_info).clone();
+            if let Some(cols) = filled.columns.as_mut() {
+                for col_arc in cols {
+                    let col = Arc::make_mut(col_arc);
+                    let idx = tidb_expression::simple_rewriter::find_field_name_idx_by_col_name(
+                        &output_names,
+                        &col.name.l,
+                    );
+                    if idx >= 0
+                        && let Some(ft) = col_types.get(idx as usize)
+                    {
+                        col.field_type = ft.clone();
+                    }
+                    if col.field_type.get_type() == mysql::TypeVarString {
+                        col.field_type.set_type(mysql::TypeVarchar);
+                    }
+                }
+            }
+            Ok(Some(Arc::new(filled)))
+        }
+        crate::infoschema_reader::ViewExpandResult::Warning(Some(err)) => Err(err),
+        crate::infoschema_reader::ViewExpandResult::Warning(None) => Ok(None),
+    }
 }
 
 // glue: ASCII case-insensitive byte prefix check
@@ -309,9 +350,9 @@ fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
 }
 
 /// Build-time preflight check invoked by `ExecutorBuilder::build_show` before `Executor::open`
-/// for `SHOW [FULL] [EXTENDED] COLUMNS` / `DESC <tbl> [col]`: stops on views (`blocked-by:D09.4`)
-/// and on visible/selected `TIMESTAMP` columns with expression defaults (`blocked-by:D09.2`) so
-/// `--new-stack=fallback` restores `StmtCheckpoint` cleanly without post-`open` `1235` errors.
+/// for `SHOW [FULL] [EXTENDED] COLUMNS` / `DESC <tbl> [col]`: stops on visible/selected
+/// `TIMESTAMP` columns with expression defaults (`blocked-by:D09.2`) so `--new-stack=fallback`
+/// restores `StmtCheckpoint` cleanly without post-`open` `1235` errors.
 // glue: pre-open build-time preflight for ShowColumns / DESC
 pub(crate) fn check_show_columns_supported(
     expr_ctx: &dyn tidb_sessionctx::exprctx::BuildContext,
@@ -319,7 +360,9 @@ pub(crate) fn check_show_columns_supported(
     extended: bool,
     extractor: Option<&ShowBaseExtractor>,
 ) -> Result<(), Error> {
-    try_fill_view_column_type(tbl.meta())?;
+    if tbl.meta().is_view() {
+        return Ok(());
+    }
     let (field_filter, field_pattern_like) = match extractor {
         Some(ext) => (ext.field().to_owned(), ext.field_pattern_like()),
         None => (String::new(), None),
@@ -430,6 +473,7 @@ impl ShowExec {
             column_stats_usage: None,
             show_create_user: None,
             binding_cache_status: None,
+            expanded_view_table: None,
         }
     }
 
@@ -527,6 +571,15 @@ impl ShowExec {
     // glue: attach pre-captured binding cache status onto ShowExec for SHOW BINDING_CACHE STATUS
     pub fn with_binding_cache_status(mut self, status: Option<(i64, i64, i64, i64)>) -> Self {
         self.binding_cache_status = status;
+        self
+    }
+
+    // glue: attach pre-expanded view TableInfo (or SQL error) onto ShowExec for SHOW COLUMNS / DESC
+    pub(crate) fn with_expanded_view_table(
+        mut self,
+        expanded: Option<Result<Arc<TableInfo>, Error>>,
+    ) -> Self {
+        self.expanded_view_table = expanded;
         self
     }
 
@@ -832,14 +885,37 @@ impl ShowExec {
             pass_tbl_priv_check = true;
         }
 
-        try_fill_view_column_type(tb.meta())?;
+        let tb_view: Option<TableRef> = if tb.meta().is_view() {
+            let filled_meta = if let Some(res) = self.expanded_view_table.take() {
+                Some(res?)
+            } else if let Some(is) = self.domain_is.as_ref().or(self.is.as_ref()) {
+                let tz = self.expr_ctx.get_eval_ctx().location();
+                let parse_opts = tidb_parser::ParseOptions {
+                    sql_mode: self.sql_mode,
+                    ..tidb_parser::ParseOptions::default()
+                };
+                try_fill_view_column_type(is, &self.db_name, tb.meta(), &tz, &parse_opts).await?
+            } else {
+                None
+            };
+            match filled_meta {
+                Some(meta) => Some(tidb_infoschema::tables::table_from_meta(
+                    Allocators::default(),
+                    meta,
+                )?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let tb_cols = tb_view.as_deref().unwrap_or(tb.as_ref());
 
         // NOTE: keep this column-selection and filter loop (`self.extended`, `field_filter`,
         // `field_patterns_like`) in sync with `check_show_columns_supported` above.
         let cols = if self.extended {
-            tb.cols()
+            tb_cols.cols()
         } else {
-            tb.visible_cols()
+            tb_cols.visible_cols()
         };
         let mut rows_to_append: Vec<Vec<ShowCell<'static>>> = Vec::new();
         for col in cols {
