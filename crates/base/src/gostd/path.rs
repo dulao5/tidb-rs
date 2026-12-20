@@ -52,6 +52,31 @@ pub fn join_bytes(elem: &[&[u8]]) -> Vec<u8> {
     clean_bytes(&parts.join(&b'/'))
 }
 
+/// `filepath.Dir` (Unix): slice up to the final `/` and apply `filepath.Clean`.
+// go-std: path/filepath.Dir L1 (Unix)
+pub fn dir(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 && bytes[i - 1] != b'/' {
+        i -= 1;
+    }
+    clean(&path[..i])
+}
+
+/// `filepath.Ext` (Unix): suffix from the final `.` in the last path element.
+// go-std: path/filepath.Ext L1 (Unix)
+pub fn ext(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 && bytes[i - 1] != b'/' {
+        i -= 1;
+        if bytes[i] == b'.' {
+            return &path[i..];
+        }
+    }
+    ""
+}
+
 /// `filepath.Rel(basepath, targpath)` (Unix): a path that is lexically equivalent to
 /// `targpath` when joined to `basepath`, or Go's error text.
 // go-std: path/filepath.Rel L1 (Unix: no volume names, sameWord is ==)
