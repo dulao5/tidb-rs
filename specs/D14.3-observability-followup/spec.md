@@ -7,7 +7,7 @@
 > - `specs/D14.2-stmtsummary/spec.md`（§7.5 / §7.7 / §7.8）
 > - `specs/D14.2-stmtsummary/trace-spec.md`（1A / 2A 裁决）
 > - `#116`（负责人 2026-11-13 已决：N9 D3 窗口分摊替代 Go pprof 采样 + 动态采样率）
-> - `#122`（待负责人确认：Top SQL 开启时慢日志 / 语句摘要 `Tidb_cpu_time` 始终全量计算，采样率仅用于 Top SQL 聚合与外推）
+> - `#122`（负责人 2026-12-20 已决选 1，dm `661b76ea` `msg=41adf777`：Top SQL 开启时每条语句均累计 `Tidb_cpu_time`，采样率仅用于 Top SQL 聚合与外推；明确替换 `#116` 中“Statement-level fields appear only for sampled executions”一条）
 > - 负责人 2026-12-20 05:12Z 批准 `D14.2` A/A/A 并要求 `D14.2` 关块后紧接着开启 `D14.3`，**Top SQL 优先于 Statements Summary v2 文件持久化**。
 
 ---
@@ -252,7 +252,7 @@ pub struct TopSqlTagInner {
   4. `SET GLOBAL tidb_enable_top_sql = OFF` → `ng-monitoring` 断流 → RAII guard 调 `deregister(ds)` → sink 归零时 `disable_top_sql()` 置 `false`。
   5. 若配置了 `[top-sql] receiver-address`（非空），`SingleTargetDataSink` 每 1s 轮询配置自动注册/注销，同样驱动 `TopSQLEnabled()`。
 
-### 4.2 动态采样率（`#116` 已决 + `#122` 待确认）
+### 4.2 动态采样率（`#116` 与 `#122` 均已由负责人裁决）
 
 - **新系统变量（严格按 `#116` 设计：GLOBAL 动态系统变量，写入 `docs/compatibility.md` 与 `docs/testing/rulings.toml`）**：
   - 名称：`tidb_top_sql_sample_rate`，作用域 **`ScopeGlobal`**，类型 `TypeFloat`（`f64`），范围 `0.0..=100.0`（百分比，默认 `100.0`）。
@@ -270,9 +270,8 @@ pub struct TopSqlTagInner {
   2. **按语句快照权重累计，杜绝跨秒改率错算**：`weight` 保存在本次执行的 `TopSqlTaskTag` 与 `stmtstats` 写入调用中，累加到 1s CPU 桶与 `StatementStatsItem` 时直接按本次执行的 `weight` 缩放（`weight == 1.0` 走整数精确快路径，不碰浮点；`< 100%` 四舍五入并饱和截断至 `u32::MAX` / `u64::MAX`）。由此运行中通过 `SET GLOBAL` 修改 `tidb_top_sql_sample_rate` 绝不会把已采中语句按新采样率错误缩放。须在 `docs/compatibility.md` 注明：当 `tidb_top_sql_sample_rate < 100` 时，上报的 Top SQL 统计值（CPU、`exec_count`、`duration_sum`、`kv_exec_count`、网络字节）为按 `100 / rate` 外推的估算值（默认 `100` 时为精确值）。
   3. **`stmtstats` 与 `KvExecCounter` 同步门控**：未采中（`!sampled`）的语句跳过 `StatementStats::{on_execution_begin, on_execution_finished}` 与 `KvExecCounter` 挂载，避免外推时对全量统计重复乘以 `100 / rate` 造成虚高。
   4. **SQL/Plan 元数据保持全量注册（不抽样）**：`RegisterSQL` / `RegisterPlan` 在 `top_sql_enabled()` 时**不抽样**。因为 TiKV `ResourceGroupTag` 永不抽样（N9 §6.1a），若元数据跟着抽样，TiKV Top SQL 在 Dashboard 上会出现 `(100 - rate)%` 的低频查询无法反解为 SQL/Plan 文本。
-- **待确认项（`#122`，见 §9 Q1）**：
-  - **方案 1（推荐）**：`top_sql_enabled() && sample_rate > 0` 时，所有语句置 `account_stmt_cpu = true`（慢日志 `Tidb_cpu_time`、`STATEMENTS_SUMMARY.AVG_TIDB_CPU_TIME`、`PROCESSLIST` 始终全量计算），`sample_rate` 仅控制 `sampled_for_topsql`（Top SQL 聚合与外推上报）。**注意**：若负责人选择方案 1，`#122` 的裁决记录须明确写明**替换 `#116` 中“Statement-level fields appear only for sampled executions”一条**。
-  - **方案 2**：保持 `#116` 原始表述，未采中语句同时置 `account_stmt_cpu = false`（1% 采样时约 99% 慢日志无 `Tidb_cpu_time`）。
+- **语句级 `Tidb_cpu_time` 范围（`#122` 负责人 2026-12-20 已决选方案 1，dm `661b76ea` `msg=41adf777`）**：
+  - `top_sql_enabled() && sample_rate > 0` 时，所有语句置 `account_stmt_cpu = true`（慢日志 `Tidb_cpu_time`、`STATEMENTS_SUMMARY.AVG_TIDB_CPU_TIME`、`PROCESSLIST` 始终全量计算），`sample_rate` 仅控制 `sampled_for_topsql`（Top SQL 聚合与外推上报）。本裁决明确替换 `#116` 中“Statement-level fields appear only for sampled executions”一条。
 
 ### 4.3 `STATEMENTS_SUMMARY.AVG_TIDB_CPU_TIME` 与慢日志 `Tidb_cpu_time`
 
@@ -414,7 +413,7 @@ Go 中 `KvExecCounter` 在**每次 KV / Coprocessor RPC 发起前**（`kv_exec_c
 
 | # | 议题 | 结论 / 建议方案 | 状态 |
 |---|---|---|---|
-| **Q1** | **`#122`**：当 `top_sql_enabled() && tidb_top_sql_sample_rate < 100` 时，`Tidb_cpu_time`（慢日志 / `STATEMENTS_SUMMARY.AVG_TIDB_CPU_TIME` / `PROCESSLIST`）是否仍全量计算？ | **建议选方案 1**：Top SQL 开启时始终全量计算语句级 `Tidb_cpu_time`（100% 窗口分摊上界已测 ≤ 0.66%，尾段折算 0 系统调用）；`tidb_top_sql_sample_rate` 仅作用于 Top SQL 聚合与外推上报。若负责人选方案 1，`#122` 的裁决记录须明确写明**替换 `#116` 中“Statement-level fields appear only for sampled executions”一条**。 | **待负责人回复（Maya 已上呈 `#122`）** |
+| **Q1** | **`#122`**：当 `top_sql_enabled() && tidb_top_sql_sample_rate < 100` 时，`Tidb_cpu_time`（慢日志 / `STATEMENTS_SUMMARY.AVG_TIDB_CPU_TIME` / `PROCESSLIST`）是否仍全量计算？ | **选方案 1**：Top SQL 开启时始终全量计算每条语句的 `Tidb_cpu_time`（100% 窗口分摊上界已测 ≤ 0.66%，尾段折算 0 系统调用）；`tidb_top_sql_sample_rate` 仅作用于 Top SQL 聚合与外推上报。明确替换 `#116` 中“Statement-level fields appear only for sampled executions”一条。 | **负责人已决（2026-12-20，选 1，dm `661b76ea` `msg=41adf777`，`#122` 已关）** |
 | **Q2** | `tidb_top_sql_sample_rate` 的表面形式、混部行为与治理登记（§4.2） | 严格按 `#116` 实现为 **`ScopeGlobal` 动态系统变量**（`TypeFloat` `0.0..=100.0`，默认 `100.0`，通过手写 overlay 注册、不改 `sysvar_data.rs`），由 `SET GLOBAL` 设置并持久化在 `mysql.global_variables`，所有 `tidb-rs` 节点经 `SysVarCache` 同步（不设单节点 config / `POST /settings` 通道）；混部下 Go 节点忽略未知变量名，仅可在 `tidb-rs` 节点执行 `SET GLOBAL`。实现切片 PR（`T-4`）须打 **`rs-native-opt`** label，并在 `docs/testing/rulings.toml`（引用 `N9` / `#116` 批准）及 `docs/compatibility.md`（注明 `< 100` 为外推估算值）登记。 | **Maya 已更正并确认（2026-12-20，与 Lucky 对齐 `#116`）** |
 | **Q3** | `TopSQLEnabled()` 开关控制权（§4.1） | 严格回归 Go `datasink.go:88/104`（仅由 `DataSinkRegisterer` 注册/注销驱动），在 `T-5` 随 `poc-server` 上线原子移除 `D14.2 O-2` 的 `sync_readonly_memory_globals` 临时镜像及 `AVG_TIDB_CPU_TIME` 桩。 | **Maya / Lucky 均已同意（2026-12-20）** |
 | **Q4** | 遗留推模式 `SingleTargetDataSink`（`[top-sql] receiver-address`，14 函数）是否一并移植？ | **一并移植（T-4）**：Go v8.5.8 已有组件，复用 `hyper` HTTP/2 客户端约 200 行，使 `pkg/util/topsql` 151/151 全量收敛；`single_target.go:199,342` 两个非致命 Go 缺陷按 `go-bug-kept` 保留。 | **Maya / Lucky 均已同意（2026-12-20）** |
