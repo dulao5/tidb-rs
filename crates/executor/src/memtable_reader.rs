@@ -294,7 +294,7 @@ pub(crate) async fn fetch_cluster_topology(
 /// Lazy transaction activation (`sctx.activate_txn()`) and session context capture happen here,
 /// before `Executor::open`, because `open(&mut self, _ctx: &ExecCtx)` does not hold the session
 /// (N2).
-// go: executorBuilder.buildMemTable L2 (D12.13 IS/SM/RL/CSD and statements_summary v1 implemented; SLOW_QUERY / CLUSTER_SLOW_QUERY handed to D14.2; Prometheus metrics/inspection delegated to Go TiDB)
+// go: executorBuilder.buildMemTable L2 (D12.13 IS/SM/RL/CSD and statements_summary v1 implemented; SLOW_QUERY / CLUSTER_SLOW_QUERY moved to D14.2; fallback catch-all for remaining D12.13 Prometheus metrics/inspection tables is defense in depth since precheck D06.6 and extractor D10.11 stop them first)
 pub async fn build_mem_table(
     sctx: &mut dyn SessionContext,
     v: &PhysicalMemTable,
@@ -934,7 +934,10 @@ pub async fn build_mem_table(
         return Err(blocked("D14.2", "SLOW_QUERY / CLUSTER_SLOW_QUERY"));
     }
 
-    Err(blocked("D12.13", "metrics/inspection (delegated)"))
+    // Defense in depth: precheck (D06.6) and extractor (D10.11) stop unported Prometheus
+    // metrics/inspection tables earlier; keep this temporary D12.13 catch-all pending owner
+    // decision on the remaining 74 metrics_reader / inspection_* functions.
+    Err(blocked("D12.13", "a memory table (buildMemTable)"))
 }
 
 #[async_trait]
