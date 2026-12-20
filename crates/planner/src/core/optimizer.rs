@@ -472,7 +472,7 @@ pub fn do_optimize(
     let final_plan = post_optimize(ctx, physical)?;
 
     if ctx.vars.stmt_ctx().enable_optimizer_ce_trace {
-        refine_ce_trace()?;
+        refine_ce_trace(ctx);
     }
     if ctx.vars.stmt_ctx().enable_optimize_trace {
         let final_trace = final_plan.build_plan_trace(ctx);
@@ -537,14 +537,37 @@ pub fn do_optimize_plan(
     Ok((final_plan, cost))
 }
 
-/// refineCETrace will adjust the content of CETrace. The cardinality estimation trace is
-/// only switched on by `TRACE PLAN TARGET = 'estimation'`, owned by D14.2 observability.
-// glue: stub of refineCETrace, blocked-by:D14.2 (the cardinality estimation trace is only switched on by TRACE PLAN TARGET='estimation')
-fn refine_ce_trace() -> Result<(), Error> {
-    Err(blocked(
-        "D14.2",
-        "the cardinality estimation trace (TRACE PLAN)",
-    ))
+/// `refineCETrace` deduplicates, sorts, and populates table names on the collected CE trace
+/// records (`TRACE PLAN TARGET = 'estimation'`).
+// go: refineCETrace L1
+fn refine_ce_trace(ctx: &PlanCtx<'_>) {
+    let Some(slot) = ctx.vars.stmt_ctx().optimizer_ce_trace.as_ref() else {
+        return;
+    };
+    let mut guard = slot.lock();
+    let raw = guard.take().unwrap_or_default();
+    let mut records = tidb_execdetails::tracing::opt_trace::dedup_ce_trace(&raw);
+    records.sort_by(|a, b| {
+        a.table_id
+            .cmp(&b.table_id)
+            .then_with(|| a.tp.cmp(&b.tp))
+            .then_with(|| a.expr.cmp(&b.expr))
+            .then_with(|| a.row_count.cmp(&b.row_count))
+    });
+    if let Some(is) = ctx.domain_info_schema.as_ref() {
+        for rec in &mut records {
+            if let Ok(Some(tbl)) = is.find_table_by_tbl_or_part_id(rec.table_id) {
+                rec.table_name.clone_from(&tbl.name.o);
+                continue;
+            }
+            tidb_base::log_warn!(
+                "Failed to find table in infoschema",
+                "category" => "OptimizerTrace",
+                "table id" => rec.table_id
+            );
+        }
+    }
+    *guard = Some(records);
 }
 
 /// mergeContinuousSelections merge continuous selections which may occur after changing plans.

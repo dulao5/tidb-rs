@@ -2230,10 +2230,6 @@ impl ExecutorBuilder {
             ));
             return None;
         }
-        if v.optimizer_trace_target == TRACE_PLAN_TARGET_ESTIMATION {
-            self.err = Some(crate::trace::trace_estimation_deferred_to_o4b2());
-            return None;
-        }
         let Some(mut inner_stmt) = v.stmt_node.lock().take() else {
             self.err = Some(tidb_base::errors::new("Trace plan missing inner stmtNode"));
             return None;
@@ -2256,6 +2252,56 @@ impl ExecutorBuilder {
         let mut parts = sctx.get_plan_ctx();
         if crate::compiler::stmt_may_eval_subquery(&node_w) {
             parts.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&parts);
+        }
+
+        if v.optimizer_trace_target == TRACE_PLAN_TARGET_ESTIMATION {
+            let origin = sctx.get_session_vars().stmt_ctx().enable_optimizer_ce_trace;
+            let prev_ce = sctx
+                .get_session_vars_mut()
+                .stmt_ctx_mut()
+                .optimizer_ce_trace
+                .replace(Arc::new(parking_lot::Mutex::new(None)));
+            sctx.get_session_vars_mut()
+                .stmt_ctx_mut()
+                .enable_optimizer_ce_trace = true;
+            let opt_res = tidb_planner::optimize::optimize_ast_node(
+                &parts,
+                sctx.get_session_vars_mut(),
+                &mut node_w,
+                is.as_ref(),
+            );
+            let collected_ce = {
+                let sc = sctx.get_session_vars_mut().stmt_ctx_mut();
+                sc.enable_optimizer_ce_trace = origin;
+                std::mem::replace(&mut sc.optimizer_ce_trace, prev_ce)
+            };
+            drop(node_w);
+            *v.stmt_node.lock() = Some(inner_stmt);
+            if let Err(err) = opt_res {
+                self.err = Some(err);
+                return None;
+            }
+            let json_str = match collected_ce {
+                Some(slot) => {
+                    let guard = slot.lock();
+                    tidb_execdetails::tracing::opt_trace::encode_ce_trace_no_escape_html(
+                        guard.as_deref(),
+                    )
+                }
+                None => "null\n".to_owned(),
+            };
+            let killer = sctx.sql_killer();
+            let base = new_base_executor_v2(
+                sctx.get_session_vars(),
+                &killer,
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            );
+            return Some(Box::new(crate::trace::TraceExec::new(
+                base,
+                crate::trace::TracePayload::CeTraceJson(json_str.into_bytes()),
+            )));
         }
 
         let origin = sctx.get_session_vars().stmt_ctx().enable_optimize_trace;

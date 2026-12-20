@@ -10460,8 +10460,7 @@ fn trace_plan_end_to_end_errors_d143_guards_and_super_read_only() {
         "{err_fmt}"
     );
 
-    // 4. Deferred variants (TRACE [FORMAT=...] and TRACE PLAN TARGET='debug') return blocked-by:D14.3 before Open,
-    //    and TRACE PLAN TARGET='estimation' returns blocked-by:D14.2 before Open until O-4b-2 lands.
+    // 4. Deferred variants (TRACE [FORMAT=...] and TRACE PLAN TARGET='debug') return blocked-by:D14.3 before Open.
     for deferred_sql in [
         "TRACE SELECT 1",
         "TRACE FORMAT = 'json' SELECT 1",
@@ -10473,11 +10472,49 @@ fn trace_plan_end_to_end_errors_d143_guards_and_super_read_only() {
             .expect(deferred_sql);
         assert_eq!(blocked(&err), Some("D14.3"), "{deferred_sql}: {err}");
     }
+
+    // 4b. TRACE PLAN TARGET = 'estimation' returns deduplicated, sorted CETraceRecord JSON array
+    //     with table_name populated and escape_html = false, and "null\n" when doOptimize is skipped.
     let est_sql = "TRACE PLAN TARGET = 'estimation' SELECT id FROM sbtest1 WHERE id < 10";
-    let est_err = block_on(s.execute_stmt(parse(est_sql), est_sql))
-        .err()
-        .expect(est_sql);
-    assert_eq!(blocked(&est_err), Some("D14.2"), "{est_sql}: {est_err}");
+    let mut est_rs = block_on(s.execute_stmt(parse(est_sql), est_sql))
+        .unwrap()
+        .expect("rows");
+    let mut est_chk = est_rs.new_chunk().unwrap();
+    block_on(est_rs.next(&mut s, &mut est_chk)).unwrap();
+    assert_eq!(est_chk.num_rows(), 1);
+    let ce_json = std::str::from_utf8(est_chk.get_row(0).get_bytes(0))
+        .unwrap()
+        .to_owned();
+    block_on(est_rs.close(&mut s)).unwrap();
+    assert!(
+        ce_json.ends_with('\n'),
+        "expected trailing newline: {ce_json}"
+    );
+    assert!(
+        !ce_json.contains("\\u003c"),
+        "SetEscapeHTML(false) must not escape '<': {ce_json}"
+    );
+    let ce_val: serde_json::Value = serde_json::from_str(&ce_json).expect("valid CE trace JSON");
+    let ce_arr = ce_val.as_array().expect("CE trace should be JSON array");
+    assert!(!ce_arr.is_empty(), "expected non-empty CE trace: {ce_json}");
+    assert!(
+        ce_arr.iter().any(|rec| rec["table_name"] == "sbtest1"),
+        "expected table_name=sbtest1 in CE trace: {ce_json}"
+    );
+    assert!(!s.vars().stmt_ctx().enable_optimizer_ce_trace);
+    assert!(s.vars().stmt_ctx().optimizer_ce_trace.is_none());
+
+    let est_set_sql = "TRACE PLAN TARGET = 'estimation' SET @a = 1";
+    let mut est_set_rs = block_on(s.execute_stmt(parse(est_set_sql), est_set_sql))
+        .unwrap()
+        .expect("rows");
+    let mut est_set_chk = est_set_rs.new_chunk().unwrap();
+    block_on(est_set_rs.next(&mut s, &mut est_set_chk)).unwrap();
+    let ce_set_json = std::str::from_utf8(est_set_chk.get_row(0).get_bytes(0))
+        .unwrap()
+        .to_owned();
+    block_on(est_set_rs.close(&mut s)).unwrap();
+    assert_eq!(ce_set_json, "null\n");
 
     // 5. tidb_super_read_only=ON with privilege manager rejects TRACE PLAN with ErrSQLInReadOnlyMode (1836).
     struct DenyDynamicPrivMgr;
@@ -10535,6 +10572,143 @@ fn trace_plan_end_to_end_errors_d143_guards_and_super_read_only() {
         sro_err.to_string().contains("read-only mode"),
         "expected ErrSQLInReadOnlyMode, got: {sro_err}"
     );
+}
+
+#[test]
+fn trace_plan_uncorrelated_scalar_subquery_resolves_read_ts() {
+    use std::io::Read as _;
+
+    let store = MockStore::new(10);
+    put_row(&store, 110, 1, 10, "one");
+    put_row(&store, 110, 2, 20, "two");
+    put_row(&store, 110, 3, 30, "three");
+
+    let mut s = session(&store);
+    s.set_domain_info_schema(join_info_schema());
+    s.load_common_global_variables_if_needed().unwrap();
+    s.vars_mut().current_db = "test".to_owned();
+
+    let est_sql =
+        "TRACE PLAN TARGET = 'estimation' SELECT a FROM t2 WHERE a = (SELECT max(id) FROM sbtest1)";
+    let plan_sql = "TRACE PLAN SELECT a FROM t2 WHERE a = (SELECT max(id) FROM sbtest1)";
+
+    let assert_trace_zip = |file_name: &str| {
+        assert!(file_name.starts_with("optimizer_trace_"), "{file_name}");
+        assert!(file_name.ends_with(".zip"), "{file_name}");
+        let zip_path = tidb_domain::optimize_trace::get_optimizer_trace_dir_name().join(file_name);
+        let zip = std::fs::read(&zip_path).expect("optimizer trace zip should exist");
+        let _ = std::fs::remove_file(&zip_path);
+        assert_eq!(&zip[0..4], b"PK\x03\x04");
+        let name_len = u16::from_le_bytes([zip[26], zip[27]]) as usize;
+        assert_eq!(&zip[30..30 + name_len], b"trace.json");
+        let comp_len = u32::from_le_bytes([zip[18], zip[19], zip[20], zip[21]]) as usize;
+        let mut decoder =
+            flate2::read::DeflateDecoder::new(&zip[30 + name_len..30 + name_len + comp_len]);
+        let mut trace_json = String::new();
+        decoder.read_to_string(&mut trace_json).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&trace_json).expect("valid JSON");
+        assert!(parsed.get("final").is_some(), "{trace_json}");
+        assert!(parsed.get("logical").is_some(), "{trace_json}");
+        assert!(parsed.get("physical").is_some(), "{trace_json}");
+        assert!(
+            trace_json.contains("eq(test.t2.a, 3)"),
+            "expected folded subquery max(id)=3 in trace.json: {trace_json}"
+        );
+    };
+
+    let assert_ce_json = |ce_json: &str| {
+        assert!(
+            ce_json.ends_with('\n'),
+            "expected trailing newline: {ce_json}"
+        );
+        let ce_val: serde_json::Value = serde_json::from_str(ce_json).expect("valid CE trace JSON");
+        let ce_arr = ce_val.as_array().expect("CE trace should be JSON array");
+        assert!(!ce_arr.is_empty(), "expected non-empty CE trace: {ce_json}");
+        assert!(
+            ce_arr.iter().any(|rec| {
+                rec["table_name"] == "t2"
+                    && rec["expr"].as_str().is_some_and(|e| e.contains("a = 3"))
+            }),
+            "expected folded subquery constant a = 3 on t2 in CE trace: {ce_json}"
+        );
+    };
+
+    // 1. Multi-thread runtime (live server path: `block_in_place` + `is_subquery_needs_read_ts`).
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    {
+        let mut rs = rt
+            .block_on(s.execute_stmt(parse(est_sql), est_sql))
+            .unwrap_or_else(|e| panic!("multi-thread estimation trace failed: {e}"))
+            .expect("rows");
+        let mut chk = rs.new_chunk().unwrap();
+        rt.block_on(rs.next(&mut s, &mut chk)).unwrap();
+        let ce_json = std::str::from_utf8(chk.get_row(0).get_bytes(0))
+            .unwrap()
+            .to_owned();
+        rt.block_on(rs.close(&mut s)).unwrap();
+        assert_ce_json(&ce_json);
+
+        let mut rs = rt
+            .block_on(s.execute_stmt(parse(plan_sql), plan_sql))
+            .unwrap_or_else(|e| panic!("multi-thread default TRACE PLAN failed: {e}"))
+            .expect("rows");
+        let mut chk = rs.new_chunk().unwrap();
+        rt.block_on(rs.next(&mut s, &mut chk)).unwrap();
+        let file_name = std::str::from_utf8(chk.get_row(0).get_bytes(0))
+            .unwrap()
+            .to_owned();
+        rt.block_on(rs.close(&mut s)).unwrap();
+        assert_trace_zip(&file_name);
+
+        // Explicit transaction preserves its start_ts across TRACE PLAN subquery evaluation.
+        rt.block_on(s.execute_stmt(parse("BEGIN"), "BEGIN"))
+            .unwrap();
+        let txn_start_ts = s.vars().state.txn_ctx.start_ts;
+        assert!(txn_start_ts > 0);
+        let mut rs = rt
+            .block_on(s.execute_stmt(parse(est_sql), est_sql))
+            .unwrap_or_else(|e| panic!("explicit txn estimation trace failed: {e}"))
+            .expect("rows");
+        let mut chk = rs.new_chunk().unwrap();
+        rt.block_on(rs.next(&mut s, &mut chk)).unwrap();
+        let ce_json = std::str::from_utf8(chk.get_row(0).get_bytes(0))
+            .unwrap()
+            .to_owned();
+        rt.block_on(rs.close(&mut s)).unwrap();
+        assert_ce_json(&ce_json);
+        assert_eq!(s.vars().state.txn_ctx.start_ts, txn_start_ts);
+        rt.block_on(s.execute_stmt(parse("COMMIT"), "COMMIT"))
+            .unwrap();
+    }
+
+    // 2. Non-multi-thread runtime (async subquery trampoline path: `handle_subquery_async_eval_retry`).
+    {
+        let mut rs = block_on(s.execute_stmt(parse(est_sql), est_sql))
+            .unwrap_or_else(|e| panic!("async-trampoline estimation trace failed: {e}"))
+            .expect("rows");
+        let mut chk = rs.new_chunk().unwrap();
+        block_on(rs.next(&mut s, &mut chk)).unwrap();
+        let ce_json = std::str::from_utf8(chk.get_row(0).get_bytes(0))
+            .unwrap()
+            .to_owned();
+        block_on(rs.close(&mut s)).unwrap();
+        assert_ce_json(&ce_json);
+
+        let mut rs = block_on(s.execute_stmt(parse(plan_sql), plan_sql))
+            .unwrap_or_else(|e| panic!("async-trampoline default TRACE PLAN failed: {e}"))
+            .expect("rows");
+        let mut chk = rs.new_chunk().unwrap();
+        block_on(rs.next(&mut s, &mut chk)).unwrap();
+        let file_name = std::str::from_utf8(chk.get_row(0).get_bytes(0))
+            .unwrap()
+            .to_owned();
+        block_on(rs.close(&mut s)).unwrap();
+        assert_trace_zip(&file_name);
+    }
 }
 
 #[tokio::test]

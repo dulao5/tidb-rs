@@ -1071,7 +1071,7 @@ pub fn ranges_to_string(
 /// charset introducer and integers are never booleans. `ValueExpr` is D02.2 (the Rust
 /// parser's `ValueExpr` carries its own literal type, not a `types.Datum`).
 // glue: parser_driver ValueExpr.Restore with a zero Type and DefaultRestoreFlags (owned by D02.2)
-fn restore_value(buf: &mut Vec<u8>, d: &Datum) -> Result<(), Error> {
+pub(crate) fn restore_value(buf: &mut Vec<u8>, d: &Datum) -> Result<(), Error> {
     // glue: format.RestoreCtx.WriteString with RestoreStringSingleQuotes (parser format, D02.2)
     fn write_string(buf: &mut Vec<u8>, s: &[u8]) {
         buf.push(b'\'');

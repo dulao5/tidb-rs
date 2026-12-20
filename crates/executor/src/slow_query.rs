@@ -1999,6 +1999,8 @@ impl SlowQueryRetriever {
                             },
                         );
                     }
+                    // Go slow_query.go:455-465 continues parsing the partial batch without `break`;
+                    // breaking here avoids redundant work while still surfacing the same error first.
                     break;
                 }
             };
@@ -2074,7 +2076,7 @@ impl SlowQueryRetriever {
 
     /// Consume the next non-empty parsed batch from `task_rx`, applying `INSTANCE` if present
     /// and updating memory tracking (`slowQueryRetriever.dataForSlowLog`).
-    // go: slowQueryRetriever.dataForSlowLog L1 [M-GOCTX]
+    // go: slowQueryRetriever.dataForSlowLog L2 (computes last_fetch_size before applying INSTANCE so the memory tracker accounts for the real batch size instead of Go slow_query.go:275-278's slight drift; M-GOCTX)
     async fn data_for_slow_log(&mut self, ctx: &ExecCtx) -> Result<Vec<Vec<Datum>>, Error> {
         self.mem_consume(-self.last_fetch_size);
         self.last_fetch_size = 0;

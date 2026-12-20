@@ -100,9 +100,6 @@ pub struct StoreLabel {
     pub value: String,
 }
 
-/// ResourceGroupTagBuilder builds a `tipb.ResourceGroupTag` for KV / coprocessor requests
-/// (Go `pkg/kv/kv.go:836-900`, D07.0 T8).
-///
 /// Inline-small digest buffer avoiding per-statement heap allocations for 32-byte SHA-256 digests.
 // glue: inline digest storage matching Go's zero-copy *parser.Digest reference in ResourceGroupTagBuilder
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +138,9 @@ impl DigestBytes {
     }
 }
 
+/// ResourceGroupTagBuilder builds a `tipb.ResourceGroupTag` for KV / coprocessor requests
+/// (Go `pkg/kv/kv.go:836-900`, D07.0 T8).
+///
 /// Go keeps `*parser.Digest` values; the builder keeps their bytes (`Digest.Bytes`), the only
 /// part `EncodeTagWithKey` reads (`None` is Go's nil digest).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
