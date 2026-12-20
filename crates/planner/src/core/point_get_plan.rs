@@ -1405,14 +1405,20 @@ pub fn try_fast_plan(
                 ));
                 p = None;
             }
-            if ctx.vars.stmt_ctx().enable_optimize_trace && p.is_some() {
-                // vars.StmtCtx.OptimizeTracer.SetFastPlan(p.BuildPlanTrace()): the trace
-                // reads ExplainInfo, which needs the access object.
-                // glue: blocked-by:D10.9 (the optimizer trace of the fast plan)
-                return Err(blocked(
-                    "D10.9",
-                    "the optimizer trace of a fast plan (ExplainInfo)",
-                ));
+            if ctx.vars.stmt_ctx().enable_optimize_trace
+                && let Some(ref plan) = p
+            {
+                let trace = plan.build_plan_trace(ctx);
+                let opt_tracer = ctx
+                    .vars
+                    .stmt_ctx_mut()
+                    .optimize_tracer
+                    .get_or_insert_with(|| {
+                        Arc::new(parking_lot::Mutex::new(
+                            tidb_execdetails::tracing::opt_trace::OptimizeTracer::default(),
+                        ))
+                    });
+                opt_tracer.lock().set_fast_plan(&trace);
             }
             if let Some(ref plan) = p {
                 if let Some(pg) = plan.as_any().downcast_ref::<PointGetPlan>() {

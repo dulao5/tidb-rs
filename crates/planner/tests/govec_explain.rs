@@ -1196,18 +1196,11 @@ fn is_batch_point_get_redact_ruling_diff(
 /// Records whose Rust result is a boundary stub, per block. A change (a stub removed or a new
 /// one hit) must update this table.
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    // FORMAT = 'cost_trace' turns on the optimizer trace (planbuilder.go:5894), which is not
-    // ported: the EXPLAIN ANALYZE cost_trace records of the tracker's explain domain stop in
-    // the optimizer (crates/planner/src/core/optimizer.rs, blocked-by:D02.2) ...
-    ("D02.2", 8),
     // The TiFlash replica records (specs/DEF.MPP-mpp-planner/spec.md §6.2, part MP0): a table
     // with a TiFlash replica stops at the TiFlash table scan
     // (crates/planner/src/core/find_best_task.rs convert_to_table_scan, blocked-by:D10.1;
     // MP2 removes it).
     ("D10.1", 4),
-    // ... or, for the point get and batch point get, in the fast plan's trace
-    // (crates/planner/src/core/point_get_plan.rs, blocked-by:D10.9).
-    ("D10.9", 2),
 ];
 
 /// The ops of `explain_encode.go`, replayed by their own tests.

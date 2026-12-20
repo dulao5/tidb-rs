@@ -163,7 +163,7 @@ pub fn find_best_task4_logical_table_dual(
     dual.set_schema(p.schema(&ctx.arena).clone_schema());
     plan_counter.dec(1);
     let dual: PhysicalPlanRef = Arc::new(dual);
-    append_candidate4_physical_optimize_op(opt, Some(&dual), prop);
+    append_candidate4_physical_optimize_op(ctx, opt, p, Some(&dual), prop);
     let mut rt = RootTask::default();
     rt.set_plan(dual);
     rt.set_empty(p.row_count == 0);
@@ -264,7 +264,7 @@ pub fn find_best_task4_logical_mem_table(
         mem_table.set_schema(p.schema(&ctx.arena).clone_schema());
         plan_counter.dec(1);
         let mem_table: PhysicalPlanRef = Arc::new(mem_table);
-        append_candidate4_physical_optimize_op(opt, Some(&mem_table), prop);
+        append_candidate4_physical_optimize_op(ctx, opt, p, Some(&mem_table), prop);
         let mut rt = RootTask::default();
         rt.set_plan(mem_table);
         (Task::Root(rt), 1)
@@ -430,7 +430,7 @@ fn enumerate_physical_plans4_task<P: LogicalPlan + ?Sized>(
             best_task = cur_task;
             break;
         }
-        append_candidate4_physical_optimize_op(opt, cur_task.plan(), prop);
+        append_candidate4_physical_optimize_op(ctx, opt, p, cur_task.plan(), prop);
         // Get the most efficient one.
         if compare_task_cost(ctx, &cur_task, &best_task, opt)? {
             best_task = cur_task;
@@ -505,14 +505,11 @@ pub fn compare_task_cost(
 /// getTaskPlanCost returns the cost of this task.
 /// The new cost interface will be used if EnableNewCostInterface is true.
 /// The second returned value indicates whether this task is valid.
-///
-/// Go's `WithOptimizeTracer(pop)`: the optimizer trace is a boundary before the physical
-/// optimization (TRACE PLAN), so the option never carries a tracer.
 // go: getTaskPlanCost L1 [M-CTX]
 fn get_task_plan_cost(
     ctx: &PlanCtx<'_>,
     t: &Task,
-    _pop: &PhysicalOptimizeOp,
+    pop: &PhysicalOptimizeOp,
 ) -> Result<(f64, bool), Error> {
     if t.invalid() {
         return Ok((f64::MAX, true));
@@ -520,7 +517,8 @@ fn get_task_plan_cost(
 
     // use the new cost interface
     let mut index_partial_cost = 0.0;
-    let option = new_default_plan_cost_option();
+    let mut option = new_default_plan_cost_option();
+    option.with_optimize_tracer(Some(pop.clone()));
     let cost = |p: &PhysicalPlanRef, tt: TaskType| {
         crate::core::plan_cost_ver2::get_plan_cost_impl(ctx, &**p, tt, &option)
     };
@@ -589,30 +587,101 @@ fn get_task_plan_cost(
     Ok((c + index_partial_cost, false))
 }
 
-/// `appendCandidate4PhysicalOptimizeOp`: records a candidate in the optimizer trace. The
-/// trace is a boundary before the physical optimization (TRACE PLAN), so there is never a
-/// tracer and Go returns at the first check.
-// go: appendCandidate4PhysicalOptimizeOp L2 (the optimizer trace stops before physicalOptimize, D02.2)
-fn append_candidate4_physical_optimize_op(
+/// `appendCandidate4PhysicalOptimizeOp`: records a physical candidate in the optimizer trace.
+// go: appendCandidate4PhysicalOptimizeOp L1 [M-CTX]
+fn append_candidate4_physical_optimize_op<LP: LogicalPlan + ?Sized>(
+    ctx: &PlanCtx<'_>,
     pop: &PhysicalOptimizeOp,
+    lp: &LP,
     pp: Option<&PhysicalPlanRef>,
     prop: &PhysicalProperty,
 ) {
-    let _ = prop;
-    if pop.get_tracer().is_none() || pp.is_none() {
+    let Some(tracer) = pop.get_tracer() else {
         return;
+    };
+    let Some(pp) = pp else {
+        return;
+    };
+    let prop_str = String::from_utf8_lossy(&prop.to_string()).into_owned();
+    let mut pt = tidb_execdetails::tracing::opt_trace::PlanTrace::default();
+    pt.tp = pp.tp().to_owned();
+    pt.id = pp.id() as i64;
+    pt.explain_info = pp.explain_info(ctx);
+    pt.proper_type = prop_str.clone();
+    let candidate = tidb_execdetails::tracing::opt_trace::CandidatePlanTrace {
+        plan_trace: Some(pt),
+        mapping_logical_plan: tidb_execdetails::tracing::opt_trace::codec_plan_name(
+            lp.tp(),
+            lp.id() as i64,
+        ),
+    };
+    tracer.lock().append_candidate(candidate);
+
+    // for PhysicalIndexMergeJoin/PhysicalIndexHashJoin/PhysicalIndexJoin, it will use innerTask
+    // as a child instead of calling findBestTask, and innerTask.plan() will be appended to
+    // planTree in appendChildCandidate using empty MappingLogicalPlan field, so it won't map
+    // with the logic plan, that will cause no physical plan when the logic plan got selected.
+    // the fix to add innerTask.plan() to planTree and mapping correct logic plan
+    let inner: Option<(isize, &PhysicalPlanRef)> = if let Some(j) =
+        pp.as_any()
+            .downcast_ref::<crate::core::physical_plans::PhysicalIndexMergeJoin>()
+    {
+        j.index_join
+            .inner_plan
+            .as_ref()
+            .map(|p| (j.index_join.inner_child_idx, p))
+    } else if let Some(j) = pp
+        .as_any()
+        .downcast_ref::<crate::core::physical_plans::PhysicalIndexHashJoin>()
+    {
+        j.index_join
+            .inner_plan
+            .as_ref()
+            .map(|p| (j.index_join.inner_child_idx, p))
+    } else if let Some(j) = pp
+        .as_any()
+        .downcast_ref::<crate::core::physical_plans::PhysicalIndexJoin>()
+    {
+        j.inner_plan.as_ref().map(|p| (j.inner_child_idx, p))
+    } else {
+        None
+    };
+    if let Some((index, plan)) = inner
+        && index >= 0
+        && let Some(&child_id) = lp.children().get(index as usize)
+    {
+        let child = ctx.arena.get(child_id);
+        let mut child_pt = tidb_execdetails::tracing::opt_trace::PlanTrace::default();
+        child_pt.tp = plan.tp().to_owned();
+        child_pt.id = plan.id() as i64;
+        child_pt.explain_info = plan.explain_info(ctx);
+        child_pt.proper_type = prop_str;
+        let candidate = tidb_execdetails::tracing::opt_trace::CandidatePlanTrace {
+            plan_trace: Some(child_pt),
+            mapping_logical_plan: tidb_execdetails::tracing::opt_trace::codec_plan_name(
+                child.tp(),
+                child.id() as i64,
+            ),
+        };
+        tracer.lock().append_candidate(candidate);
     }
-    unreachable!("the optimizer trace stops before physicalOptimize (D02.2)");
+    pp.append_child_candidate(ctx, pop);
 }
 
-/// `appendPlanCostDetail4PhysicalOptimizeOp`: the plan cost detail of the optimizer trace,
-/// never set (see [`append_candidate4_physical_optimize_op`]).
-// go: appendPlanCostDetail4PhysicalOptimizeOp L2 (the optimizer trace stops before physicalOptimize, D02.2)
-pub fn append_plan_cost_detail4_physical_optimize_op(pop: &PhysicalOptimizeOp) {
-    if pop.get_tracer().is_none() {
+/// `appendPlanCostDetail4PhysicalOptimizeOp`: records a physical plan cost detail in the
+/// optimizer trace.
+// go: appendPlanCostDetail4PhysicalOptimizeOp L1
+pub fn append_plan_cost_detail4_physical_optimize_op(
+    pop: &PhysicalOptimizeOp,
+    detail: tidb_execdetails::tracing::opt_trace::PhysicalPlanCostDetail,
+) {
+    let Some(tracer) = pop.get_tracer() else {
         return;
+    };
+    let key = format!("{}_{}", detail.get_plan_type(), detail.get_plan_id());
+    if let Some(details) = tracer.lock().physical_plan_cost_details.as_mut() {
+        details.insert(key, detail);
     }
-    unreachable!("the optimizer trace stops before physicalOptimize (D02.2)");
 }
 
 /// findBestTask is key workflow that drive logic plan tree to generate optimal physical
@@ -716,7 +785,7 @@ pub fn find_best_task<P: LogicalPlan + ?Sized>(
         if plan_counter.empty() {
             best_task = cur_task;
         } else {
-            append_candidate4_physical_optimize_op(opt, cur_task.plan(), prop);
+            append_candidate4_physical_optimize_op(ctx, opt, p, cur_task.plan(), prop);
             if compare_task_cost(ctx, &cur_task, &best_task, opt)? {
                 best_task = cur_task;
             }
@@ -2315,7 +2384,7 @@ fn find_best_task4_data_source_paths(
 ) -> Result<(Task, i64), Error> {
     if let Some(t) = try_to_get_dual_task(ds, ctx)? {
         plan_counter.dec(1);
-        append_candidate(Some(&t), prop, opt);
+        append_candidate(ctx, ds, Some(&t), prop, opt);
         return Ok((t, 1));
     }
 
@@ -2373,7 +2442,7 @@ fn convert_candidates(
                 cnt_plan += 1;
                 plan_counter.dec(1);
             }
-            append_candidate(Some(&idx_merge_task), prop, opt);
+            append_candidate(ctx, ds, Some(&idx_merge_task), prop, opt);
 
             let cur_is_better = compare_task_cost(ctx, &idx_merge_task, t, opt)?;
             if cur_is_better || plan_counter.empty() {
@@ -2404,7 +2473,7 @@ fn convert_candidates(
             let mut rt = RootTask::default();
             rt.set_plan(Arc::new(dual));
             let task = Task::Root(rt);
-            append_candidate(Some(&task), prop, opt);
+            append_candidate(ctx, ds, Some(&task), prop, opt);
             *t = task;
             return Ok(cnt_plan);
         }
@@ -2499,7 +2568,7 @@ fn convert_candidates(
                         .set_skip_plan_cache("Batch/PointGet plans may be over-optimized");
                 }
 
-                append_candidate(Some(&point_get_task), prop, opt);
+                append_candidate(ctx, ds, Some(&point_get_task), prop, opt);
                 if !point_get_task.invalid() {
                     cnt_plan += 1;
                     plan_counter.dec(1);
@@ -2536,7 +2605,7 @@ fn convert_candidates(
                 cnt_plan += 1;
                 plan_counter.dec(1);
             }
-            append_candidate(Some(&tbl_task), prop, opt);
+            append_candidate(ctx, ds, Some(&tbl_task), prop, opt);
             let cur_is_better = compare_task_cost(ctx, &tbl_task, t, opt)?;
             if cur_is_better || plan_counter.empty() {
                 *t = tbl_task;
@@ -2559,7 +2628,7 @@ fn convert_candidates(
             cnt_plan += 1;
             plan_counter.dec(1);
         }
-        append_candidate(Some(&idx_task), prop, opt);
+        append_candidate(ctx, ds, Some(&idx_task), prop, opt);
         let cur_is_better = compare_task_cost(ctx, &idx_task, t, opt)?;
         if cur_is_better || plan_counter.empty() {
             *t = idx_task;
@@ -4475,13 +4544,19 @@ fn get_original_physical_table_scan(
     Ok((ts, row_count))
 }
 
-// go: appendCandidate L1
-fn append_candidate(task: Option<&Task>, prop: &PhysicalProperty, opt: &PhysicalOptimizeOp) {
+// go: appendCandidate L1 [M-CTX]
+fn append_candidate<LP: LogicalPlan + ?Sized>(
+    ctx: &PlanCtx<'_>,
+    lp: &LP,
+    task: Option<&Task>,
+    prop: &PhysicalProperty,
+    opt: &PhysicalOptimizeOp,
+) {
     let Some(task) = task else { return };
     if task.invalid() {
         return;
     }
-    append_candidate4_physical_optimize_op(opt, task.plan(), prop);
+    append_candidate4_physical_optimize_op(ctx, opt, lp, task.plan(), prop);
 }
 
 /// PushDownNot here can convert condition 'not (a != 1)' to 'a = 1'. When we build range from

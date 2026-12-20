@@ -48,14 +48,7 @@ use tidb_types::datum::{self as dm, Datum};
 use tidb_types::field_name::NameSlice;
 
 /// The records answered by each boundary stub, and Go's outcome for them.
-///
-/// - D10.9: the optimizer trace of the fast plan (`tidb_enable_optimize_trace`), for a point
-///   get, a batch point get, or a `TableDual`.
-const EXPECTED_BLOCKED: &[(&str, &str, usize)] = &[
-    ("D10.9", "Batch_Point_Get", 23),
-    ("D10.9", "Point_Get", 39),
-    ("D10.9", "TableDual", 2),
-];
+const EXPECTED_BLOCKED: &[(&str, &str, usize)] = &[];
 
 const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
     "amd64"
