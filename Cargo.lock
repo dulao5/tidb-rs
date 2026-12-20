@@ -4429,6 +4429,7 @@ dependencies = [
  "tidb-kv",
  "tidb-memory",
  "tidb-metrics",
+ "tidb-parser",
  "tidb-runtime",
  "tidb-sessionctx",
  "tidb-types",

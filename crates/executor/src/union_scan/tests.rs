@@ -2777,7 +2777,7 @@ async fn d161_cached_table_vectorized_filter_null_short_circuit_and_warnings() {
         }
     }
 
-    // 2. NULL short-circuiting anti-regression + R110 multi-conjunct warning count/content parity.
+    // 2. NULL short-circuiting anti-regression + #1370 multi-conjunct warning count/content parity.
     {
         let mut pairs = Vec::new();
         // Rows 1 & 2 have `k = NULL` and `c = "bad_num"`: conjunct 1 (`k > 0`) evaluates to NULL

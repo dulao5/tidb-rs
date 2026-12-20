@@ -8,6 +8,8 @@
 //! `attach_sql_and_plan_digest`, `attach_process_info`).
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -15,7 +17,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tidb_runtime::topsql_cpu::{self, SmallDigest};
 use tidb_sessionctx::topsql_state;
-use tokio::runtime::Handle;
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::watch;
 
 use super::{Collector, CpuCollectorController, ProcessCpuTimeUpdater, SqlCpuTimeRecord};
@@ -45,6 +47,7 @@ struct SqlCpuCollectorInner {
     registered: AtomicBool,
     stop_tx: Mutex<Option<watch::Sender<bool>>>,
     join_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    runtime_handle: Mutex<Option<Handle>>,
     collect_interval_override: Mutex<Option<Duration>>,
 }
 
@@ -66,6 +69,7 @@ pub fn new_sql_cpu_collector(collector: Arc<dyn Collector>) -> Arc<SqlCpuCollect
             registered: AtomicBool::new(false),
             stop_tx: Mutex::new(None),
             join_handle: Mutex::new(None),
+            runtime_handle: Mutex::new(None),
             collect_interval_override: Mutex::new(None),
         }),
     })
@@ -83,6 +87,7 @@ pub(crate) fn new_sql_cpu_collector_weak(collector: Weak<dyn Collector>) -> Arc<
             registered: AtomicBool::new(false),
             stop_tx: Mutex::new(None),
             join_handle: Mutex::new(None),
+            runtime_handle: Mutex::new(None),
             collect_interval_override: Mutex::new(None),
         }),
     })
@@ -119,6 +124,7 @@ impl SqlCpuCollector {
         }
         let (stop_tx, stop_rx) = watch::channel(false);
         *self.inner.stop_tx.lock() = Some(stop_tx);
+        *self.inner.runtime_handle.lock() = Some(handle.clone());
         let this = SqlCpuCollector {
             inner: Arc::clone(&self.inner),
         };
@@ -129,8 +135,8 @@ impl SqlCpuCollector {
         tidb_base::log_info!("sql cpu collector started");
     }
 
-    /// Stops the collector loop, disables `tidb-runtime::topsql_cpu` accounting if registered,
-    /// and aborts the background task.
+    /// Stops the collector loop, waits for it to exit cleanly (matching Go `c.cancel(); <-c.stopped`),
+    /// and ensures `tidb-runtime::topsql_cpu` accounting is unregistered.
     // go: SQLCPUCollector.Stop L1
     pub fn stop(&self) {
         if !self.inner.started.swap(false, Ordering::SeqCst) {
@@ -139,8 +145,27 @@ impl SqlCpuCollector {
         if let Some(tx) = self.inner.stop_tx.lock().take() {
             let _ = tx.send(true);
         }
-        if let Some(join) = self.inner.join_handle.lock().take() {
-            join.abort();
+        let join = self.inner.join_handle.lock().take();
+        let rt = self.inner.runtime_handle.lock().take();
+        if let (Some(join), Some(rt)) = (join, rt) {
+            match Handle::try_current() {
+                Err(_) => {
+                    // Sync shutdown joins the collector loop without aborting (matches Go `<-c.stopped`).
+                    #[allow(clippy::disallowed_methods)]
+                    let _ = rt.block_on(join);
+                }
+                Ok(current) if current.runtime_flavor() == RuntimeFlavor::MultiThread => {
+                    // Wrapped in `block_in_place` so a multi-thread Tokio worker never stalls other tasks.
+                    tokio::task::block_in_place(|| {
+                        #[allow(clippy::disallowed_methods)]
+                        let _ = rt.block_on(join);
+                    });
+                }
+                Ok(_) => {
+                    // On a current-thread runtime, blocking this thread would starve the collector
+                    // task running on the same thread; async callers should use `stop_async()`.
+                }
+            }
         }
         self.do_unregister();
         tidb_base::log_info!("sql cpu collector stopped");
@@ -155,6 +180,7 @@ impl SqlCpuCollector {
         if let Some(tx) = self.inner.stop_tx.lock().take() {
             let _ = tx.send(true);
         }
+        let _ = self.inner.runtime_handle.lock().take();
         let join = self.inner.join_handle.lock().take();
         if let Some(join) = join {
             let _ = join.await;
@@ -343,6 +369,11 @@ impl CpuCollectorController for SqlCpuCollector {
     // glue: CpuCollectorController trait impl
     fn stop(&self) {
         SqlCpuCollector::stop(self);
+    }
+
+    // glue: CpuCollectorController async shutdown impl
+    fn stop_async(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(SqlCpuCollector::stop_async(self))
     }
 
     // glue: CpuCollectorController trait impl
@@ -584,6 +615,40 @@ mod tests {
         }
 
         collector.stop_async().await;
+        assert!(!topsql_cpu::is_enabled());
+    }
+
+    // glue: verifies sync `stop()` signals stop and waits for loop exit without aborting
+    #[test]
+    fn collector_stop_joins_loop_without_abort() {
+        let _g = TopSqlRuntimeGuard::lock();
+        topsql_state::enable_top_sql();
+        topsql_cpu::set_enabled(false);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mock = MockCollector::new();
+        let collector = new_sql_cpu_collector(mock);
+        collector.set_collect_interval_for_test(Some(Duration::from_millis(20)));
+        collector.start_on(rt.handle());
+
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !topsql_cpu::is_enabled() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "collector loop failed to enable runtime flag"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        // Sync stop() from a non-Tokio thread must join collect_sql_cpu_loop cleanly without abort.
+        collector.stop();
+        assert!(collector.inner.join_handle.lock().is_none());
         assert!(!topsql_cpu::is_enabled());
     }
 }

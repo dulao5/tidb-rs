@@ -353,12 +353,12 @@ fn normalized_sql_and_plan_maps_max_collect_metrics_and_to_proto() {
 
     let before_sql_ignored = reporter_metrics().ignore_exceed_sql_counter.get();
     let sql_map = new_normalized_sql_map();
-    sql_map.register(b"SQL-1", "select 1", true);
+    sql_map.register(b"SQL-1", b"select 1", true);
     // Duplicate digest does not double-count length.
-    sql_map.register(b"SQL-1", "select 1", true);
+    sql_map.register(b"SQL-1", b"select 1", true);
     assert_eq!(sql_map.len(), 1);
-    sql_map.register(b"SQL-2", "select 2", false);
-    sql_map.register(b"SQL-3", "select 3", true);
+    sql_map.register(b"SQL-2", b"select 2", false);
+    sql_map.register(b"SQL-3", b"select 3", true);
     assert_eq!(sql_map.len(), 2);
     assert!(sql_map.get(b"SQL-1").is_some_and(|m| m.is_internal));
     assert!(sql_map.get(b"SQL-3").is_none());
@@ -372,7 +372,7 @@ fn normalized_sql_and_plan_maps_max_collect_metrics_and_to_proto() {
     assert_eq!(taken_sql.len(), 2);
     let sql_protos = taken_sql.to_proto();
     assert_eq!(sql_protos.len(), 2);
-    assert!(sql_protos.iter().all(|m| m.get_keyspace_name().is_empty()));
+    assert!(sql_protos.iter().all(|m| m.keyspace_name.is_empty()));
 
     let before_plan_ignored = reporter_metrics().ignore_exceed_plan_counter.get();
     let plan_map = new_normalized_plan_map();
@@ -470,7 +470,7 @@ fn default_data_sink_registerer_cap_and_top_sql_toggle() {
     );
     assert!(
         ReportData {
-            sql_metas: vec![tipb::SqlMeta::new()],
+            sql_metas: vec![SqlMetaItem::default()],
             ..Default::default()
         }
         .has_data()
@@ -772,7 +772,7 @@ async fn remote_reporter_async_workers_and_closing() {
 
     reporter.start_on(&tokio::runtime::Handle::current());
     assert!(controller.started.load(Ordering::SeqCst));
-    reporter.register_sql(b"sql_async", "select ?", false);
+    reporter.register_sql(b"sql_async", b"select ?", false);
     reporter.register_plan(b"plan_async", "Point_Get", false);
     reporter.collect(vec![SqlCpuTimeRecord {
         sql_digest: b"sql_async".to_vec(),
@@ -805,9 +805,7 @@ async fn remote_reporter_async_workers_and_closing() {
         b.data_records
             .iter()
             .any(|r| r.get_sql_digest() == b"sql_async")
-            && b.sql_metas
-                .iter()
-                .any(|m| m.get_normalized_sql() == "select ?")
+            && b.sql_metas.iter().any(|m| m.normalized_sql == b"select ?")
             && b.plan_metas
                 .iter()
                 .any(|m| m.get_normalized_plan() == "[decoded] Point_Get")
@@ -854,7 +852,7 @@ fn normalized_sql_map_concurrent_promotion_and_take_no_duplicates() {
                 for round in 0..10 {
                     for (i, key) in keys_ref.iter().enumerate() {
                         let sql = format!("select {i} /* round {round} */");
-                        map.register(key, &sql, i % 2 == 0);
+                        map.register(key, sql.as_bytes(), i % 2 == 0);
                     }
                 }
             });
@@ -868,7 +866,7 @@ fn normalized_sql_map_concurrent_promotion_and_take_no_duplicates() {
     let protos = taken.to_proto();
     assert_eq!(protos.len(), num_keys);
     let unique: std::collections::HashSet<Vec<u8>> =
-        protos.iter().map(|p| p.get_sql_digest().to_vec()).collect();
+        protos.iter().map(|p| p.sql_digest.clone()).collect();
     assert_eq!(unique.len(), num_keys);
 
     // Phase 2: truly concurrent register() + take() across threads; every taken snapshot
@@ -895,7 +893,7 @@ fn normalized_sql_map_concurrent_promotion_and_take_no_duplicates() {
                     for round in 0..8 {
                         for (i, key) in keys_ref.iter().enumerate() {
                             let sql = format!("select {i} /* t={tid} r={round} */");
-                            map.register(key, &sql, i % 2 == 0);
+                            map.register(key, sql.as_bytes(), i % 2 == 0);
                         }
                     }
                 });
@@ -908,7 +906,7 @@ fn normalized_sql_map_concurrent_promotion_and_take_no_duplicates() {
     for snap in taken_snapshots.lock().drain(..) {
         let protos = snap.to_proto();
         let unique: std::collections::HashSet<Vec<u8>> =
-            protos.iter().map(|p| p.get_sql_digest().to_vec()).collect();
+            protos.iter().map(|p| p.sql_digest.clone()).collect();
         assert_eq!(
             unique.len(),
             protos.len(),
