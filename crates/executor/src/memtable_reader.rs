@@ -611,6 +611,7 @@ pub async fn build_mem_table(
         let domain_is = sctx.get_domain_info_schema();
         let store = sctx.get_store();
         let plan_ctx = sctx.get_plan_ctx();
+        let kv_vars = sctx.get_dist_sql_ctx().kv_vars.clone();
         let vars = sctx.get_session_vars();
         let has_process_priv = tidb_planner::core::logical_plan_builder::has_priv(
             plan_ctx.privilege_manager.as_deref(),
@@ -625,6 +626,7 @@ pub async fn build_mem_table(
             store,
             has_process_priv,
             vars.user.clone(),
+            kv_vars,
         )));
         return Ok(Box::new(MemTableReaderExec {
             base: new_base_executor_v2(

@@ -5193,6 +5193,7 @@ pub(crate) struct DataLockWaitsTableRetriever {
     store: Option<Arc<dyn tidb_kv::kv::Storage>>,
     has_process_priv: bool,
     user: Option<UserIdentity>,
+    kv_vars: tidb_kv::copr::Variables,
     lock_waits: Vec<tidb_kv::diag::DiagLockWaitEntry>,
     resolving_locks: Vec<DiagResolvingLock>,
     initialized: bool,
@@ -5209,6 +5210,7 @@ fn fetch_resolving_locks() -> Vec<DiagResolvingLock> {
 
 impl DataLockWaitsTableRetriever {
     // glue: constructor for dataLockWaitsTableRetriever
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         table: Arc<TableInfo>,
         columns: Vec<Arc<ColumnInfo>>,
@@ -5217,6 +5219,7 @@ impl DataLockWaitsTableRetriever {
         store: Option<Arc<dyn tidb_kv::kv::Storage>>,
         has_process_priv: bool,
         user: Option<UserIdentity>,
+        kv_vars: tidb_kv::copr::Variables,
     ) -> Self {
         Self {
             table,
@@ -5226,6 +5229,7 @@ impl DataLockWaitsTableRetriever {
             store,
             has_process_priv,
             user,
+            kv_vars,
             lock_waits: Vec::new(),
             resolving_locks: Vec::new(),
             initialized: false,
@@ -5391,6 +5395,10 @@ impl DataLockWaitsTableRetriever {
 
             let mut req = Request {
                 tp: ReqTypeDAG,
+                start_ts: u64::MAX,
+                key_ranges: Some(tidb_kv::kv::new_non_partitioned_key_ranges(vec![
+                    tidb_kv::key::KeyRange::default(),
+                ])),
                 data,
                 concurrency: 4,
                 store_type: tidb_base::kv::TiDB,
@@ -5399,7 +5407,12 @@ impl DataLockWaitsTableRetriever {
             req.request_source.request_source_internal = true;
 
             let mut resp = client
-                .send_async(&ctx, &req, None, &ClientSendOption::default())
+                .send_async(
+                    &ctx,
+                    &req,
+                    Some(Box::new(self.kv_vars.clone())),
+                    &ClientSendOption::default(),
+                )
                 .await?;
             let mut next_err: Option<Error> = None;
             loop {
@@ -9824,51 +9837,67 @@ mod tests {
         use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
         use tidb_kv::version::Version;
 
-        struct MockCopSubset(Vec<u8>, tidb_kv::Key);
-        impl tidb_kv::kv::ResultSubset for MockCopSubset {
-            fn get_data(&self) -> &[u8] {
-                &self.0
-            }
-            fn get_start_key(&self) -> &tidb_kv::Key {
-                &self.1
-            }
-            fn mem_size(&self) -> i64 {
-                self.0.len() as i64
-            }
-            fn resp_time(&self) -> std::time::Duration {
-                std::time::Duration::ZERO
-            }
-        }
-        struct MockCopResp(Option<Vec<u8>>);
-        impl tidb_kv::kv::Response for MockCopResp {
-            fn next<'a>(
-                &'a mut self,
-                _: &'a tidb_kv::Context,
-            ) -> KvFuture<'a, Option<Box<dyn tidb_kv::kv::ResultSubset>>> {
-                let item = self.0.take().map(|b| {
-                    Box::new(MockCopSubset(b, tidb_kv::Key::default()))
-                        as Box<dyn tidb_kv::kv::ResultSubset>
-                });
-                Box::pin(async move { Ok(item) })
-            }
-            fn close(&mut self) -> Result<(), Error> {
+        struct FakeBackoffer;
+        impl tidb_store::copr::tikv::Backoffer for FakeBackoffer {
+            async fn backoff_region_miss(&mut self, _err: Error) -> Result<(), Error> {
                 Ok(())
             }
+            async fn backoff_with_max_sleep_txn_lock_fast(
+                &mut self,
+                _max_sleep_ms: i64,
+                _err: Error,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+            fn get_total_sleep(&self) -> i64 {
+                0
+            }
+            fn get_backoff_times(&self) -> HashMap<String, isize> {
+                HashMap::new()
+            }
+            fn get_backoff_sleep_ms(&self) -> HashMap<String, isize> {
+                HashMap::new()
+            }
         }
-        struct MockClusterCopClient {
+        struct FakeCopHelper {
             remote_digests: HashMap<String, String>,
             seen_requests: Arc<std::sync::Mutex<Vec<tipb::DagRequest>>>,
         }
-        impl Client for MockClusterCopClient {
-            fn send(
+        impl tidb_store::copr::tikv::ClientHelper for FakeCopHelper {
+            type Backoffer = FakeBackoffer;
+            async fn send_req_ctx(
                 &self,
-                _: &tidb_kv::Context,
-                req: &tidb_kv::kv::Request,
-                _: Option<tidb_kv::kv::OptionValue>,
-                _: &tidb_kv::kv::ClientSendOption,
-            ) -> Box<dyn tidb_kv::kv::Response> {
+                _bo: &mut Self::Backoffer,
+                _req: tikv_client::proto::coprocessor::Request,
+                _region: tidb_store::copr::tikv::RegionVerID,
+                _timeout: std::time::Duration,
+                _replica_read: tikv_client::ReplicaRead,
+                _stale_read: tikv_client::CopStaleRead,
+            ) -> Result<
+                (
+                    tikv_client::proto::coprocessor::Response,
+                    Option<tidb_store::copr::tikv::RPCContext>,
+                    String,
+                ),
+                Error,
+            > {
+                unreachable!("DATA_LOCK_WAITS digest lookup must use EndpointType::TiDB")
+            }
+            async fn send_tidb_cop_req(
+                &self,
+                _bo: &mut Self::Backoffer,
+                req: tikv_client::proto::coprocessor::Request,
+                store_addr: &str,
+                _timeout: std::time::Duration,
+            ) -> Result<
+                (
+                    tikv_client::proto::coprocessor::Response,
+                    Option<tidb_store::copr::tikv::RPCContext>,
+                    String,
+                ),
+                Error,
+            > {
                 use protobuf::Message as _;
-                assert_eq!(req.store_type, tidb_base::kv::TiDB);
                 assert_eq!(req.tp, tidb_kv::kv::ReqTypeDAG);
                 let dag: tipb::DagRequest = protobuf::parse_from_bytes(&req.data).unwrap();
                 self.seen_requests.lock().unwrap().push(dag);
@@ -9889,10 +9918,92 @@ mod tests {
                     ch.set_rows_data(rows_data);
                     sel_resp.set_chunks(vec![ch].into());
                 }
-                Box::new(MockCopResp(Some(sel_resp.write_to_bytes().unwrap())))
+                let resp = tikv_client::proto::coprocessor::Response {
+                    data: sel_resp.write_to_bytes().unwrap(),
+                    ..Default::default()
+                };
+                let ctx = tidb_store::copr::tikv::RPCContext {
+                    addr: store_addr.to_owned(),
+                    ..Default::default()
+                };
+                Ok((resp, Some(ctx), store_addr.to_owned()))
             }
-            fn is_request_type_supported(&self, req_type: i64, _sub_type: i64) -> bool {
-                req_type == tidb_kv::kv::ReqTypeDAG
+            async fn resolve_lock_and_wait(
+                &self,
+                _bo: &mut Self::Backoffer,
+                _lock_info: tikv_client::proto::kvrpcpb::LockInfo,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+        struct FakeTiDBCopStore {
+            remote_digests: HashMap<String, String>,
+            seen_requests: Arc<std::sync::Mutex<Vec<tipb::DagRequest>>>,
+            safe_point: u64,
+        }
+        impl tidb_store::copr::tikv::TiKVRegionCache for FakeTiDBCopStore {
+            type Backoffer = FakeBackoffer;
+            async fn batch_locate_key_ranges(
+                &self,
+                _bo: &mut Self::Backoffer,
+                _key_ranges: &[tidb_kv::key::KeyRange],
+                _need_leader: bool,
+                _need_buckets: bool,
+            ) -> Result<Vec<tidb_store::copr::tikv::KeyLocation>, Error> {
+                unreachable!("kv.TiDB memtable tasks do not locate TiKV regions")
+            }
+            async fn get_tikv_rpc_context(
+                &self,
+                _bo: &mut Self::Backoffer,
+                _id: tidb_store::copr::tikv::RegionVerID,
+                _replica_read: tidb_kv::option::ReplicaReadType,
+                _follower_store_seed: u32,
+            ) -> Result<Option<tidb_store::copr::tikv::RPCContext>, Error> {
+                Ok(None)
+            }
+            async fn update_buckets_if_needed(
+                &self,
+                _region: tidb_store::copr::tikv::RegionVerID,
+                _latest_buckets_ver: u64,
+            ) {
+            }
+        }
+        impl tidb_store::copr::tikv::TiKVStore for FakeTiDBCopStore {
+            type Helper = FakeCopHelper;
+            fn new_client_helper(&self, _start_ts: u64, _resolved_start_ts: bool) -> Self::Helper {
+                FakeCopHelper {
+                    remote_digests: self.remote_digests.clone(),
+                    seen_requests: Arc::clone(&self.seen_requests),
+                }
+            }
+            fn new_backoffer(
+                &self,
+                _max_sleep_ms: i64,
+                _vars: &tidb_kv::copr::Variables,
+            ) -> Self::Backoffer {
+                FakeBackoffer
+            }
+            fn check_visibility(&self, start_ts: u64) -> Result<(), Error> {
+                if start_ts < self.safe_point {
+                    return Err(tidb_base::errors::new(format!(
+                        "GC life time is shorter than transaction duration: start_ts={start_ts} < safe_point={}",
+                        self.safe_point
+                    )));
+                }
+                Ok(())
+            }
+        }
+        struct FakeServerInfoProvider;
+        impl tidb_kv::ServerInfoProvider for FakeServerInfoProvider {
+            fn get_all_server_info(&self) -> KvFuture<'_, Vec<tidb_kv::TiDBServerEndpoint>> {
+                Box::pin(async {
+                    Ok(vec![tidb_kv::TiDBServerEndpoint {
+                        ddl_id: "peer-go-1".to_owned(),
+                        ip: "127.0.0.1".to_owned(),
+                        status_port: 10080,
+                        server_id: 1,
+                    }])
+                })
             }
         }
         struct MockLockWaitStore {
@@ -9985,6 +10096,7 @@ mod tests {
             Some(Arc::clone(&store)),
             false,
             None,
+            tidb_kv::copr::Variables::default(),
         );
         let err = denied.retrieve().await.unwrap_err();
         assert!(err.to_string().contains("PROCESS"), "got: {err}");
@@ -10012,6 +10124,7 @@ mod tests {
             Some(Arc::clone(&store)),
             true,
             None,
+            tidb_kv::copr::Variables::default(),
         )
         .with_resolving_locks(resolving);
 
@@ -10051,6 +10164,7 @@ mod tests {
             Some(Arc::clone(&store)),
             true,
             None,
+            tidb_kv::copr::Variables::default(),
         );
         let p_batch1 = pruned.retrieve().await.unwrap();
         assert_eq!(p_batch1.len(), 1024);
@@ -10152,6 +10266,7 @@ mod tests {
             Some(local_store),
             true,
             None,
+            tidb_kv::copr::Variables::default(),
         );
         let local_rows = local_ret.retrieve().await.unwrap();
         assert_eq!(local_rows.len(), 1);
@@ -10167,10 +10282,20 @@ mod tests {
             "1122334455667788".to_owned(),
             "update `t` set `v` = ? where `id` = ?".to_owned(),
         );
-        let mock_client: Arc<dyn Client> = Arc::new(MockClusterCopClient {
-            remote_digests,
-            seen_requests: Arc::clone(&seen_requests),
-        });
+        let cop_store = Arc::new(
+            tidb_store::copr::store::new_store_with_cache(
+                Arc::new(FakeTiDBCopStore {
+                    remote_digests,
+                    seen_requests: Arc::clone(&seen_requests),
+                    safe_point: 1_000_000,
+                }),
+                None,
+                None,
+                0,
+            )
+            .with_server_info_provider(Arc::new(FakeServerInfoProvider)),
+        );
+        let mock_client: Arc<dyn Client> = Arc::new(cop_store.get_client());
         let mixed_store: Arc<dyn Storage> = Arc::new(MockLockWaitStore {
             waits: vec![
                 DiagLockWaitEntry {
@@ -10213,6 +10338,7 @@ mod tests {
             Some(mixed_store),
             true,
             Some(user),
+            tidb_kv::copr::Variables::default(),
         );
         let mixed_rows = mixed_ret.retrieve().await.unwrap();
         assert_eq!(mixed_rows.len(), 3);

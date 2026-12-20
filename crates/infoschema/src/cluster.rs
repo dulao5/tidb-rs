@@ -134,11 +134,11 @@ pub fn is_cluster_table_by_name(db_name: &str, table_name: &str) -> bool {
     false
 }
 
-/// Formats `host` and `port` in Go's `net.JoinHostPort` syntax (`[host]:port` for IPv6 literals,
-/// `host:port` otherwise).
+/// Formats `host` and `port` matching Go's `net.JoinHostPort` (`[host]:port` whenever `host`
+/// contains `:`, `host:port` otherwise).
 // glue: Go net.JoinHostPort helper used by GetInstanceAddr
 pub fn join_host_port(host: &str, port: u64) -> String {
-    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+    if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
