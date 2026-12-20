@@ -1618,19 +1618,3 @@ rationale = "Avoids replicating an unintended nil-pointer dereference panic in t
 approver = "zhigang-du"
 approved = "2026-12-20"
 reopen = "Baseline is upgraded to a Go TiDB version that guards plan_replayer.go:192 with `if err != nil` (difference disappears, delete this ruling), or owner reverses the ruling."
-
-# ---- Cached-table MemRowsIterForTable multi-conjunct intra-batch warning order (D16.1 Item 3, rs-native-opt) ----
-
-[[ruling]]
-id = "R110"
-name = "cached-table-vec-filter-intra-batch-warning-order"
-class = "divergence"
-plane = "warnings"
-layer = "none"
-test = "crates/executor/src/union_scan/tests.rs::d161_cached_table_vectorized_filter_null_short_circuit_and_warnings"
-source = "specs/D16.1-read-path-perf/spec.md §4.3.4 Option A; owner decision 2026-12-20 (Option A, dm 661b76ea msg=9781357d)"
-evidence = "In Go TiDB v8.5.8, cached-table `memTableReader` evaluates `conditions` row-by-row via `expression.EvalBool` (`pkg/executor/mem_reader.go:943,959`), whereas TiKV-backed scans evaluate the same predicates via vectorized `SelectionExec`. When a cached-table scan has >= 2 conjuncts that both emit warnings within the same 1024-row batch, Go `memTableReader` interleaves warnings row-by-row (row 0 conjunct 1, row 0 conjunct 2, row 1 conjunct 1, ...), while `tidb-rs`'s vectorized `MemRowsIterForTable::next_batch` (`vectorized_filter_short_circuit_null`) evaluates conjunct 1 across the 1024-row batch and then conjunct 2 across surviving rows (matching Go's own TiKV `SelectionExec` order). NULL short-circuiting (`drop_null_immediately = true`, preserving `is_eq_cond_from_in`) guarantees identical surviving row sets, identical error behavior, identical warning count, and identical warning content; single-conjunct queries and `tidb_enable_vectorized_expression = 0` have zero ordering difference."
-rationale = "Approved Option A (`rs-native-opt`): eliminates 33% row-by-row `eval_bool` and 10% single-row scratch chunk overhead on cached-table scans while keeping exact filter results, errors, warning counts, and warning contents, and aligning intra-batch warning order with Go's own vectorized `SelectionExec`."
-approver = "zhigang-du"
-approved = "2026-12-20"
-reopen = "Owner revokes Option A (fall back to Option B: enable 1024-row vectorized filter only for `conditions.len() == 1` and row-by-row for `conditions.len() > 1`), or Go vectorizes `memTableReader` so the intra-batch order matches."

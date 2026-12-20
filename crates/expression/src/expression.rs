@@ -885,49 +885,7 @@ pub fn vec_eval_bool(
     // The caller will handle the input.Sel() and selected slices.
     let saved = input.sel().map(<[usize]>::to_vec);
     input.set_sel(None);
-    let r = vec_eval_bool_inner(
-        ctx,
-        st,
-        rpn,
-        vec_enabled,
-        expr_list,
-        input,
-        selected,
-        nulls,
-        false,
-    );
-    input.set_sel(saved);
-    r
-}
-
-/// Variant of [`vec_eval_bool`] matching row-by-row [`eval_bool`] NULL short-circuiting
-/// (`D16.1 Item 3`, `rs-native-opt`): drops NULL rows from `sel` after any conjunct that is not
-/// `is_eq_cond_from_in` so subsequent conjuncts never emit extra warnings or errors on NULL rows.
-// glue: memTableReader-aligned NULL short-circuiting variant of VecEvalBool (D16.1 Item 3)
-#[allow(clippy::too_many_arguments)]
-pub fn vec_eval_bool_short_circuit_null(
-    ctx: &dyn EvalContext,
-    st: &EvalState,
-    rpn: &mut crate::eval::RpnState,
-    vec_enabled: bool,
-    expr_list: &[ExprRef],
-    input: &mut tidb_chunk::Chunk,
-    selected: Vec<bool>,
-    nulls: Vec<bool>,
-) -> Result<(Vec<bool>, Vec<bool>), Error> {
-    let saved = input.sel().map(<[usize]>::to_vec);
-    input.set_sel(None);
-    let r = vec_eval_bool_inner(
-        ctx,
-        st,
-        rpn,
-        vec_enabled,
-        expr_list,
-        input,
-        selected,
-        nulls,
-        true,
-    );
+    let r = vec_eval_bool_inner(ctx, st, rpn, vec_enabled, expr_list, input, selected, nulls);
     input.set_sel(saved);
     r
 }
@@ -944,7 +902,6 @@ fn vec_eval_bool_inner(
     input: &mut tidb_chunk::Chunk,
     mut selected: Vec<bool>,
     mut nulls: Vec<bool>,
-    drop_null_immediately: bool,
 ) -> Result<(Vec<bool>, Vec<bool>), Error> {
     use tidb_parser::types::{ETInt, ETReal};
     let n = input.num_rows();
@@ -980,7 +937,7 @@ fn vec_eval_bool_inner(
         let is_eq_cond_from_in = is_eq_cond_from_in(expr);
         for i in 0..sel.len() {
             if is_zero[i] == -1 {
-                if (drop_null_immediately || e_type != ETInt) && !is_eq_cond_from_in {
+                if e_type != ETInt && !is_eq_cond_from_in {
                     continue;
                 }
                 // In this case, we set this row to null and let it pass this filter.
@@ -999,9 +956,6 @@ fn vec_eval_bool_inner(
         }
         sel.truncate(j);
         input.set_sel(Some(sel.clone()));
-        if drop_null_immediately && sel.is_empty() {
-            break;
-        }
     }
 
     for &i in &sel {

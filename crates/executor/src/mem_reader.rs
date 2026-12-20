@@ -19,7 +19,7 @@ use tidb_chunk::mutrow::{MutRow, mut_row_from_types};
 use tidb_codec::codec::NilFlag;
 use tidb_codec::number::{decode_int, encode_int};
 use tidb_codec::{encode_key, encode_value};
-use tidb_expression::chunk_executor::vectorized_filter_short_circuit_null;
+use tidb_expression::chunk_executor::vectorized_filter;
 use tidb_expression::eval::RpnState;
 use tidb_expression::expression::{eval_bool, eval_bool_with_type_ctx};
 use tidb_expression::{EvalContext, EvalState, ExprRef, Schema};
@@ -1124,11 +1124,12 @@ struct MemRowsIterForTable {
     reader: MemTableReader,
 }
 
-// glue: vectorized batch filter flush helper for MemRowsIterForTable::next_batch (D16.1 Item 3)
+// glue: batch filter flush helper for MemRowsIterForTable::next_batch (D16.1 Item 3, Option B)
 #[allow(clippy::too_many_arguments)]
 fn flush_filtered_chunk(
     eval_ctx: &dyn EvalContext,
     eval_state: &EvalState,
+    tc: &tidb_types::context::Context,
     rpn: &mut RpnState,
     enable_vec: bool,
     conditions: &[ExprRef],
@@ -1136,19 +1137,33 @@ fn flush_filtered_chunk(
     selected: &mut Vec<bool>,
     req: &mut Chunk,
 ) -> Result<(), Error> {
-    if chk.num_rows() == 0 {
+    let n = chk.num_rows();
+    if n == 0 {
         return Ok(());
     }
-    let sel_buf = std::mem::take(selected);
-    let sel = vectorized_filter_short_circuit_null(
-        eval_ctx, eval_state, rpn, enable_vec, conditions, chk, sel_buf,
-    )?;
-    for (i, &keep) in sel.iter().enumerate() {
-        if keep {
-            req.append_row(chk.get_row(i));
+    if conditions.len() == 1 {
+        let sel_buf = std::mem::take(selected);
+        let sel = vectorized_filter(
+            eval_ctx, eval_state, rpn, enable_vec, conditions, chk, sel_buf,
+        )?;
+        for (i, &keep) in sel.iter().enumerate() {
+            if keep {
+                req.append_row(chk.get_row(i));
+            }
+        }
+        *selected = sel;
+    } else {
+        // Multi-conjunct (>1): evaluate row-by-row via `eval_bool_with_type_ctx` so first-error
+        // identity, NULL short-circuiting, warning count before error, and warning ordering stay
+        // 100% identical to Go `memTableReader` in both `vec=1` and `vec=0`.
+        for i in 0..n {
+            let row = chk.get_row(i);
+            let (matched, _) = eval_bool_with_type_ctx(eval_ctx, eval_state, tc, conditions, row)?;
+            if matched {
+                req.append_row(row);
+            }
         }
     }
-    *selected = sel;
     chk.reset();
     Ok(())
 }
@@ -1236,7 +1251,8 @@ impl MemRowsIter for MemRowsIterForTable {
         }
 
         // Batch-decode up to `min(batch_size - req.num_rows(), 1024)` new-format rows into
-        // `self.chk` and filter with `vectorized_filter_short_circuit_null`, so even 100% pass
+        // `self.chk` and filter via `flush_filtered_chunk` (`vectorized_filter` for single
+        // conjunct, row-major `eval_bool_with_type_ctx` for >1 conjuncts), so even 100% pass
         // rate never overflows `req` and old-format rows interleave in exact scan order
         // (D16.1 Item 3, rs-native-opt).
         let tc = eval_ctx.type_ctx_ref();
@@ -1256,6 +1272,7 @@ impl MemRowsIter for MemRowsIterForTable {
                     flush_filtered_chunk(
                         eval_ctx,
                         &self.eval_state,
+                        &tc,
                         &mut self.rpn,
                         self.reader.enable_vectorized_expression,
                         &self.reader.conditions,
@@ -1293,6 +1310,7 @@ impl MemRowsIter for MemRowsIterForTable {
             flush_filtered_chunk(
                 eval_ctx,
                 &self.eval_state,
+                &tc,
                 &mut self.rpn,
                 self.reader.enable_vectorized_expression,
                 &self.reader.conditions,
