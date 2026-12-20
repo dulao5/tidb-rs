@@ -1406,8 +1406,8 @@ impl ExecStmt {
             sctx.get_session_vars().in_restricted_sql,
         );
         // dom.LogSlowQuery(&domain.SlowQueryInfo{...}): the domain's top-N slow queries of
-        // ADMIN SHOW SLOW.
-        // glue: stub of pkg/domain/domain.go Domain.LogSlowQuery, blocked-by:D12.12 (ADMIN SHOW SLOW's in-memory slow query list is not on the executor's session)
+        // ADMIN SHOW SLOW (tracked under D14.2 observability).
+        // glue: stub of pkg/domain/domain.go Domain.LogSlowQuery, blocked-by:D14.2 (ADMIN SHOW SLOW's in-memory slow query list is not on the executor's session)
     }
 
     /// SummaryStmt collects statements for information_schema.statements_summary
