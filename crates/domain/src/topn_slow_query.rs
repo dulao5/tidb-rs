@@ -286,6 +286,8 @@ impl TopNSlowQueries {
                 let mut tmp = Vec::with_capacity(inner.user.len() + inner.internal.len());
                 tmp.extend(inner.user.data.iter().map(Arc::clone));
                 tmp.extend(inner.internal.data.iter().map(Arc::clone));
+                // Note: Rust's `sort_by_key` is stable whereas Go's `sort.Sort` is unstable
+                // (ties on identical `Duration` preserve insertion order rather than pdqsort order).
                 tmp.sort_by_key(|item| item.duration);
                 take_last_n(&tmp, count)
             }
@@ -294,6 +296,12 @@ impl TopNSlowQueries {
     }
 
     // glue: dispatch ShowSlow request (matches Domain.topNSlowQueryLoop msgCh switch)
+    // Go: `Domain.topNSlowQueryLoop` (`pkg/domain/domain.go:908,910`) casts `req.Count` (uint64)
+    // to signed `int(req.Count)`. For count >= 2^63, `int(req.Count)` becomes negative and
+    // `takeLastN` panics (`makeslice: cap out of range`), terminating `topNSlowQueryLoop` and
+    // hanging the statement and every subsequent `ADMIN SHOW SLOW`. Per ruling R108 (#1352,
+    // Constitution Art. 9.3, go-bug-fixed), tidb-rs saturates to `usize::MAX` and returns all
+    // available rows safely.
     pub(crate) fn query(&self, show_slow: &ShowSlow) -> Vec<SlowQueryInfo> {
         let count = usize::try_from(show_slow.count).unwrap_or(usize::MAX);
         match show_slow.tp {
@@ -408,5 +416,74 @@ mod tests {
         q.append(mk("q1", 10, 1000, false));
         assert!(q.query_recent(5).is_empty());
         assert!(q.query_top(5, ShowSlowKind::ShowSlowKindAll).is_empty());
+    }
+
+    /// Ruling R108 (#1352, Constitution Art. 9.3): counts >= 2^63 return all available rows
+    /// instead of overflowing to negative `int` and panicking/killing `topNSlowQueryLoop`.
+    #[test]
+    fn count_ge_i64_max_returns_all_rows_without_panic() {
+        let q = TopNSlowQueries::new(5, TopNSlowQueries::DEFAULT_PERIOD, 5);
+        q.append(mk("u1", 10, 1000, false));
+        q.append(mk("u2", 50, 1001, false));
+        q.append(mk("i1", 30, 1002, true));
+
+        for count in [1u64 << 63, u64::MAX] {
+            let recent: Vec<String> = q
+                .query(&ShowSlow {
+                    tp: ShowSlowType::ShowSlowRecent,
+                    count,
+                    kind: ShowSlowKind::ShowSlowKindDefault,
+                })
+                .into_iter()
+                .map(|s| s.sql)
+                .collect();
+            assert_eq!(recent, vec!["i1", "u2", "u1"]);
+
+            let top_user: Vec<String> = q
+                .query(&ShowSlow {
+                    tp: ShowSlowType::ShowSlowTop,
+                    count,
+                    kind: ShowSlowKind::ShowSlowKindDefault,
+                })
+                .into_iter()
+                .map(|s| s.sql)
+                .collect();
+            assert_eq!(top_user, vec!["u2", "u1"]);
+
+            let top_int: Vec<String> = q
+                .query(&ShowSlow {
+                    tp: ShowSlowType::ShowSlowTop,
+                    count,
+                    kind: ShowSlowKind::ShowSlowKindInternal,
+                })
+                .into_iter()
+                .map(|s| s.sql)
+                .collect();
+            assert_eq!(top_int, vec!["i1"]);
+
+            let top_all: Vec<String> = q
+                .query(&ShowSlow {
+                    tp: ShowSlowType::ShowSlowTop,
+                    count,
+                    kind: ShowSlowKind::ShowSlowKindAll,
+                })
+                .into_iter()
+                .map(|s| s.sql)
+                .collect();
+            assert_eq!(top_all, vec!["u2", "i1", "u1"]);
+        }
+
+        // Subsequent appends and queries keep working after count >= 2^63.
+        q.append(mk("u3", 100, 1003, false));
+        let top1: Vec<String> = q
+            .query(&ShowSlow {
+                tp: ShowSlowType::ShowSlowTop,
+                count: 1,
+                kind: ShowSlowKind::ShowSlowKindDefault,
+            })
+            .into_iter()
+            .map(|s| s.sql)
+            .collect();
+        assert_eq!(top1, vec!["u3"]);
     }
 }
