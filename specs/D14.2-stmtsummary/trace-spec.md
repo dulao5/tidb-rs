@@ -44,7 +44,7 @@ Diana 的 `D02.2` Slice 3（`EXPLAIN FORMAT = 'cost_trace'`，见 `specs/D02.2-p
 1. **Parser & AST（`crates/parser`）**：
    - 新增 `ast::TraceStmt { stmt: Box<Stmt>, format: String, trace_plan: bool, trace_plan_target: String }` 与 `Stmt::Trace(Box<TraceStmt>)`。
    - 补齐 `tidb_typed.y:1117-1122` 4 条 `TraceStmt` 产生式（`TRACE <stmt>`、`TRACE FORMAT = '<fmt>' <stmt>`、`TRACE PLAN <stmt>`、`TRACE PLAN TARGET = '<target>' <stmt>`）及 `TraceableStmt` 16 条分支（含 `SubSelect` 需置 `is_in_braces = true`；DDL/`SHOW`/`EXPLAIN` 在 Go 语法层面即报 syntax error）；实现 `TraceStmt.Restore`（L1，对齐 `pkg/parser/ast/misc.go:137-158`）。
-   - **只读边界与 `ast_is_read_only` 有意差异**：Go `ast.IsReadOnly`（`pkg/parser/ast/util.go:24-71`）对 `*ast.TraceStmt` 落入 `default: return false`。`tidb-rs` 在 `crates/planner/src/optimize.rs` 对 `Stmt::Trace(st)` 返回 `Ok(st.trace_plan && ast_is_read_only(&st.stmt)?)`（仅放行只读内层 `TRACE PLAN`，拒绝 `SELECT ... FOR UPDATE`/`FOR SHARE` 及写语句），并在 `crates/poc/session/src/router/precheck.rs`（`query_of` L22-33 与 `check_prepared_inner_stmt` L390-400）按只读内层语句准入。对 `PREPARE s FROM 'TRACE ...'`：与 `EXPLAIN` 一致（`precheck.rs:26`），在 `allow_params == true` 时暂不走新栈预处理缓存路径（保留现有边界，避免引入未覆盖的带参 `TRACE` 行为）。
+   - **只读边界与 `ast_is_read_only` 对齐 Go**：Go `ast.IsReadOnly`（`pkg/parser/ast/util.go:24-71`）对 `*ast.TraceStmt` 返回 `false`（影响外层严格模式下 `optimize.go:230` 过滤 TiFlash 候选以及只读模式拒绝 `TRACE PLAN`）。`crates/planner/src/optimize.rs::ast_is_read_only` **保持对 `Stmt::Trace` 返回 `false`**（与 Go v8.5.8 一致）。仅在 `crates/poc/session/src/router/precheck.rs`（`query_of` L22-33 与 `check_prepared_inner_stmt` L390-400）中对内层语句做只读准入检查（放行只读内层 `TRACE PLAN`，拒绝 `SELECT ... FOR UPDATE`/`FOR SHARE` 及写语句）。对 `PREPARE s FROM 'TRACE ...'`：与 `EXPLAIN` 一致（`precheck.rs:26`），在 `allow_params == true` 时暂不走新栈预处理缓存路径（保留现有边界，避免引入未覆盖的带参 `TRACE` 行为）。
 2. **Planner（`crates/planner`）**：
    - 新增 `common_plans::Trace { base, schema, output_names, stmt_node, format, optimizer_trace, optimizer_trace_target }` 与 `PhysicalKind::Trace`。
    - 移植 `PlanBuilder.buildTrace`（`pkg/planner/core/planbuilder.go:5781-5837`，标 `D09.16`）；注意 Go `buildTrace` **不做 `SuperPriv` 或额外权限校验**（仅在优化内层语句时按内层表权限校验）：
@@ -62,13 +62,13 @@ Diana 的 `D02.2` Slice 3（`EXPLAIN FORMAT = 'cost_trace'`，见 `specs/D02.2-p
    - 落盘路径：移植 `GetOptimizerTraceDirName()`（`crates/domain/src/optimize_trace.rs`，标 `D06.5`）→ `<std::env::temp_dir()>/optimizer_trace/<pid>`。
    - 文件名格式：`optimizer_trace_<base64_url_safe_padded(16B random)>_<unix_nano>.zip`（使用标准 `URL_SAFE` **带 `==` 填充**，24 字符，精确对齐 Go `base64.URLEncoding.EncodeToString` `trace.go:405-406`），内含单文件 `trace.json`。仅在内层优化成功后再落盘（或在失败时清理临时文件），避免 Go `trace.go:165-194` 优化报错后残留空 zip 的缺陷。
    - **ZIP 写入选型**：复用 lockfile 中已有的 `flate2` + `crc32fast` + `base64`（在 `crates/executor/Cargo.toml` 声明 `crc32fast` 与 `base64`，零新增第三方 crate 进 lockfile），封装约 60 行标准单文件 deflate ZIP 写入器，并以 `unzip` / Go `archive/zip` 验证互操作。
-   - **临时目录 GC**：在 `Domain::start` 新增后台任务 + `Domain::close` 停机回收句柄，对齐 Go `dumpFileGcChecker`（`pkg/session/tidb.go:104,157`、`pkg/domain/domain.go:1357,2408,2420`、`pkg/domain/plan_replayer.go:55-69`）：每 **10 分钟**（`dumpFileGcLease`）扫描一次，按文件名末尾最后一个 `_` 与最后一个 `.` 之间的 `<unix_nano>`（`parseTime`）判定过期，删除超过 **1 小时**（`gcDurationDefault`）的临时 zip（不依赖文件系统 `mtime`）。
+   - **临时目录 GC**：在 `Domain::start` 新增后台任务 + `Domain::close` 停机回收句柄，对齐 Go `dumpFileGcChecker`（`pkg/session/tidb.go:104,157`、`pkg/domain/domain.go:1357,2408,2420`、`pkg/domain/plan_replayer.go:55-69`）：接受目录路径列表 `paths: Vec<PathBuf>`（当前传入 `[get_optimizer_trace_dir_name()]`，后续可扩展其他 dump 目录），每 **10 分钟**（`dumpFileGcLease`）扫描一次，按文件名末尾最后一个 `_` 与最后一个 `.` 之间的 `<unix_nano>`（`parseTime`）判定过期，删除超过 **1 小时**（`gcDurationDefault`）的临时 zip（不依赖文件系统 `mtime`）。
 5. **Status HTTP 路由（`crates/poc/server/src/status.rs` / `crates/poc/server/src/main.rs`）**：
    - 注册前缀路由 `GET /optimize_trace/dump/{filename}`（对齐 `pkg/server/http_status.go:228`、`optimize_trace.go:45-59`、`plan_replayer.go:87-193`，标 `D03.2`）。
-   - **前置接线**：在 `StatusInfo` 与 `main.rs` 注入 `info_syncer: Option<Arc<InfoSyncer>>`、本机 `advertise_address` + `status_port`（用于转发时跳过自身，对齐 `plan_replayer.go:150`，兼容 IPv6 `[addr]:port` 拼接）以及基于 `security.cluster_ssl_*` / `cluster_verify_cn` 构建的出站 `rustls::ClientConfig`（复用 `poc-server/Cargo.toml` 已有的 `hyper` client + `tokio-rustls`）。
+   - **前置接线**：在 `StatusInfo` 与 `main.rs` 注入 `info_syncer: Option<Arc<InfoSyncer>>`、本机 `advertise_address` + `status_port`（按 Go `plan_replayer.go:150` `net.JoinHostPort(advertise_address, status_port)` 规则跳过自身，正确处理 IPv6 `[addr]:port`）以及基于 `security.cluster_ssl_*` / `cluster_verify_cn` 构建的出站 `rustls::ClientConfig`（复用 `poc-server/Cargo.toml` 已有的 `hyper` client + `tokio-rustls`）。
    - **安全校验**：严格校验 `{filename}` 为单层合法文件名（拒绝空、含 `/`、`\`、`..` 的请求，统一返回 `400 Bad Request`），仅从 `GetOptimizerTraceDirName()` 下读取。
-   - **本地命中**：返回 `200 OK`，先设响应头 `Content-Type: application/zip` 与 `Content-Disposition: attachment; filename="optimize_trace.zip"`（注意：URL/Header 用 `optimize_trace`，磁盘文件名用 `optimizer_trace_*`，与 Go 拼写一致；Go `plan_replayer.go:122-128,176-183` 在 `w.Write(content)` 之后才调用 `w.Header().Set(...)` 导致 Go 实际丢弃 `Content-Disposition`，Rust 按正确顺序先设头再写体，混合集群测试需注明该 Go 缺陷）。
-   - **跨节点转发（混合集群 Go <-> tidb-rs 互通）**：本地不存在且查询参数 `forward` 为空（对齐 Go `len(req.URL.Query().Get("forward")) > 0`，任意非空值均视为已转发）且 `info_syncer` 可用时，向 `InfoSyncer::get_all_tidb_topology` 返回的其它在线 TiDB 节点发起 `GET <http|https>://<peer>/optimize_trace/dump/<filename>?forward=true`（带单次请求超时，且对非 200 响应显式关闭/丢弃响应体，避免 Go `plan_replayer.go:155` 的泄漏）；首个 `200 OK` 原样透传，全部未命中返回 `404`（本地直接未命中或 `forward` 非空返回空体 `404`，广播均未命中返回 `"can't find dump file <name> in any remote server"`）。
+   - **本地命中（对齐 Go v8.5.8 行为，`go-bug-kept`）**：Go `plan_replayer.go:122-128,176-183` 在 `w.Write(content)` 之后才调用 `w.Header().Set(...)`，导致 Go 实际通过内容嗅探返回 `Content-Type: application/zip` 且**不发送 `Content-Disposition` 响应头**。按 v8.5.8 锚定原则（`#1273`），`tidb-rs` 保持与 Go 一致的对外线协议行为：返回 `200 OK` + `Content-Type: application/zip`（不设 `Content-Disposition`），并在实现 PR 登记为 `go-bug-kept`（注意 URL 路径用 `optimize_trace`，磁盘文件名用 `optimizer_trace_*`，与 Go 拼写一致）。
+   - **跨节点转发（混合集群 Go <-> tidb-rs 互通）**：本地不存在且查询参数 `forward` 为空（对齐 Go `len(req.URL.Query().Get("forward")) > 0`，任意非空值均视为已转发）且 `info_syncer` 可用时，向 `InfoSyncer::get_all_tidb_topology` 返回的其它在线 TiDB 节点（按 `JoinHostPort` 跳过自身）发起 `GET <http|https>://<JoinHostPort(ip, status_port)>/optimize_trace/dump/<filename>?forward=true`（带单次请求超时，且对非 200 响应显式关闭/丢弃响应体，避免 Go `plan_replayer.go:155` 的泄漏）；首个 `200 OK` 原样透传，全部未命中返回 `404`（本地直接未命中或 `forward` 非空返回空体 `404`，广播均未命中返回 `"can't find dump file <name> in any remote server"`）。
 
 ### 2.3 子目标 `TARGET = 'estimation'` 与 `TARGET = 'debug'` 的拆分
 
@@ -116,7 +116,7 @@ Diana 的 `D02.2` Slice 3（`EXPLAIN FORMAT = 'cost_trace'`，见 `specs/D02.2-p
 
 | 方案 | 范围与做法 | 工作量与跨仓影响 | 优点 | 缺点与风险 |
 |---|---|---|---|---|
-| **方案 T-A（推荐）：延后至 `D14.0` 后续切片（或 `D14.3`），`D14.2` 明确报 `blocked-by:D14.0`** | `D14.2` 保留 `TraceStmt` 解析与 `PlanBuilder.buildTrace` 的 `FORMAT` 合法性校验；对 `optimizer_trace == false`（即 `TRACE [FORMAT='row'\|'json'\|'log']`）在 `executorBuilder.buildTrace`（`Open` 前）显式返回 `ErrUnsupported`（`blocked-by:D14.0`）。将 `trace.go` 中 6 个执行期函数与 `pkg/util/tracing/util.go`（11 函数）统一归入 `D14.0` 后续切片（或 `D14.3`），并约定后续采用方案 C2。 | 0 额外埋点；**不阻塞 `D14.2` 关块** | 1. 边界诚实（`Open` 前报错，不返回空树误导用户）；<br>2. 避免在 `D14.2` 收尾期跨 6 个 crate + `client-rust` 仓铺 65 处埋点；<br>3. 与 `D14.0` 既定对 `util.go` 的豁免口径一致。 | 在 `D14.0`/`D14.3` 落地前，`--new-stack strict` 下执行 `TRACE SELECT ...` 返回 unsupported（无法替代 Go 做单语句实时 span 树分析）。 |
+| **方案 T-A（推荐）：延后至 `D14.3`，`D14.2` 明确报 `blocked-by:D14.3`** | `D14.2` 保留 `TraceStmt` 解析与 `PlanBuilder.buildTrace` 的 `FORMAT` 合法性校验；对 `optimizer_trace == false`（即 `TRACE [FORMAT='row'\|'json'\|'log']`）在 `executorBuilder.buildTrace`（`Open` 前）显式返回 `ErrUnsupported`（`blocked-by:D14.3`）。将 `trace.go` 中 6 个执行期函数（`nextRowJSON`/`nextTraceLog`/`executeChild`/`drainRecordSet`/`dfsTree`/`generateLogResult`）连同 `pkg/util/tracing/util.go`（11 函数）统一归入 **`D14.3`**（不回退 `D14.0` 已确认的 `util.go` 豁免），并约定后续采用方案 C2。 | 0 额外埋点；**不阻塞 `D14.2` 关块** | 1. 边界诚实（`Open` 前报错，不返回空树误导用户）；<br>2. 避免在 `D14.2` 收尾期跨 6 个 crate + `client-rust` 仓铺 65 处埋点；<br>3. 保持 `D14.0` 关块豁免不变，全部延后可观测性收口至单一块 `D14.3`。 | 在 `D14.3` 落地前，`--new-stack strict` 下执行 `TRACE SELECT ...` 返回 unsupported（无法替代 Go 做单语句实时 span 树分析）。 |
 | **方案 T-B：本块做骨架 + SQL/DistSQL 核心埋点，TiKV 合成 span 延后** | 在 `D14.2` 实现方案 C2 `SpanRecorder` + `trace.go` 全部 6 个执行期函数，在 `session`/`planner`/`executor`/`distsql` 铺约 25–30 处核心 span 与 4 处 `Eventf`；暂不改 `client-rust`，不合成 `tikv.*` 子 span。 | ~900–1,200 行 Rust，跨 5 个 crate（1–2 PR） | `TRACE [FORMAT=row/json/log]` 立即可用，能看到编译、优化、执行器与 DistSQL 耗时拆解。 | **核心价值打折**：生产 `TRACE` 最常用于拆解 TiKV `Wait`/`Process`/`Suspend` 耗时，缺少 `client-rust` 合成 span 会让用户看到半截树；同时拖慢 `D14.2` 关块。 |
 | **方案 T-C：本块全量移植（含 `client-rust` 跨仓 TiKV 合成 span）** | 在 `D14.2` 同步改动 `dulao5/client-rust`（20 处 `StartSpan` + `buildSpanInfoFromResp` 从 `ExecDetailsV2` 合成 `tikv.*`）与 `dulao5/tidb-rs`（45 处 `StartRegion*` + 8 处 `Eventf` + `trace.go` 全量）。 | ~1,500–2,000 行 Rust，跨 2 仓、至少 3 个 PR + `client-rust` bump | 一次完整对齐 Go v8.5.8 `TRACE` 全部 3 种格式与 TiKV 子树。 | 体量相当于一个独立中等块，远超 `D14.2` 收尾定位；强耦合 `client-rust` 发布节奏。 |
 
@@ -128,10 +128,10 @@ Diana 的 `D02.2` Slice 3（`EXPLAIN FORMAT = 'cost_trace'`，见 `specs/D02.2-p
 2. **`TRACE PLAN TARGET = 'debug'`**：推荐**选项 P2**（随 `PLAN REPLAYER` 相关 debug trace 延后至 `D14.3`，在 `Open` 前显式返回 `blocked-by:D14.3`，同步将 `D02.2` Slice 6 的 `enable_optimizer_debug_trace` 桩与 `nextOptimizerDebugPlanTrace` 归至 `D14.3`）；若负责人希望本块覆盖全部 `TRACE PLAN TARGET`，则拆独立 `O-4b-2`。
 3. **Part B（`TRACE [FORMAT='row'|'json'|'log']`）**：
    - 采集层定型为 **方案 C2（轻量请求级 `SpanRecorder`）**，不引入全局 `tracing` span 采集。
-   - 落地方案推荐 **方案 T-A（延后至 `D14.0` 后续切片或 `D14.3`，`D14.2` 在 `Open` 前显式返回 `blocked-by:D14.0`）**，使 `D14.2` 在完成 `O-4a`（`ADMIN SHOW SLOW`）与 `O-4b`（`TRACE PLAN`）后干净关块进入 `blocks_done.tsv`。
+   - 落地方案推荐 **方案 T-A（延后至 `D14.3`，`D14.2` 在 `Open` 前显式返回 `blocked-by:D14.3`，不破坏 `D14.0` 对 `util.go` 的已批豁免）**，使 `D14.2` 在完成 `O-4a`（`ADMIN SHOW SLOW`）与 `O-4b`（`TRACE PLAN`）后干净关块进入 `blocks_done.tsv`。
 
 > **需负责人拍板的两项范围取舍**（若 Lucky 评审认可上述分析，由 Maya 提交负责人确认）：
-> 1. `TRACE [FORMAT = 'row' | 'json' | 'log']`：选 **T-A（推荐，延后并报 `blocked-by:D14.0`）** / T-B / T-C？
+> 1. `TRACE [FORMAT = 'row' | 'json' | 'log']`：选 **T-A（推荐，延后至 `D14.3` 并报 `blocked-by:D14.3`）** / T-B / T-C？
 > 2. `TRACE PLAN TARGET = 'debug'`：选 **P2（推荐，延后至 `D14.3` 并报 `blocked-by:D14.3`）** / P1（本块 `O-4b-2` 补齐）？
 
 ---
@@ -142,14 +142,14 @@ Diana 的 `D02.2` Slice 3（`EXPLAIN FORMAT = 'cost_trace'`，见 `specs/D02.2-p
 - **HTTP / gRPC 路由**：
   - 新增 `GET /optimize_trace/dump/{filename}`（Status HTTP 端口，遵循现有 cluster TLS 与 `plaintext-health-check` 隔离规则）；不新增 gRPC 路由。
   - 路径校验：非法文件名（空、`/`、`\`、`..`）返回 `400 Bad Request`。
-  - 响应头：`Content-Type: application/zip`、`Content-Disposition: attachment; filename="optimize_trace.zip"`（按正确顺序在写 body 前设头；注：Go `plan_replayer.go:122-128` 写体后设头导致丢弃 `Content-Disposition`）。
-  - 转发与 404：`forward` 查询参数非空时跳过广播；本地未命中且跳过广播返回空体 `404`，广播全未命中返回 `404` + `"can't find dump file <name> in any remote server"`。
+  - 响应头：对齐 Go v8.5.8 实际对外行为（`go-bug-kept`，`plan_replayer.go:122-128` 写体后设头导致 `Content-Disposition` 丢失），仅返回 `Content-Type: application/zip`，不发送 `Content-Disposition`。
+  - 转发与 404：`forward` 查询参数非空时跳过广播；转发按 `JoinHostPort(advertise_address, status_port)` 跳过自身并拼装 peer URL；本地未命中且跳过广播返回空体 `404`，广播全未命中返回 `404` + `"can't find dump file <name> in any remote server"`。
 - **线协议 / 权限 / 错误格式**：
   - `PlanBuilder.buildTrace` 无额外 `SuperPriv` 校验（与 Go 一致；仅走内层语句的表权限校验）。
-  - `ast_is_read_only` 对 `Stmt::Trace` 返回 `st.trace_plan && ast_is_read_only(&st.stmt)?`（相对 Go `ast.IsReadOnly` 返回 `false` 的有意只读准入差异）；`PREPARE TRACE ...` 暂不走新栈带参预处理路径。
+  - `ast_is_read_only` 对 `Stmt::Trace` 保持返回 `false`（与 Go `ast.IsReadOnly` 一致，保留严格模式 TiFlash 过滤与只读模式拒绝行为）；内层语句只读准入仅放在 `router/precheck.rs`；`PREPARE TRACE ...` 暂不走新栈带参预处理路径。
   - `TRACE PLAN` 返回 1 列 `Dump_link`（文件名 `optimizer_trace_<base64_url_padded>_<unix_nano>.zip`，内含 `trace.json`，`escape_html=false` + 尾随 `\n`，无 tracer 时输出 `"null\n"`）；`TARGET='estimation'` 返回 1 列 `CE_trace`。
   - 非法 `TARGET` 返回 `"trace plan target should only be 'estimation'"`；非法 `FORMAT` 先于 `blocked-by` 检查返回 `"trace format should be one of 'row', 'log' or 'json'"`。
-  - 未支持分支（方案 T-A 下的 `TRACE [FORMAT=...]`、方案 P2 下的 `TARGET='debug'`）在 `Open` 前返回带 `blocked-by` 标签的 `ErrUnsupported`，不修改会话状态。
-- **资源阈值（内存、时间、并发）**：`optimizer_trace` 临时文件写入 `<os.TempDir>/optimizer_trace/<pid>`，优化失败不留残文件；`Domain` 新增后台 GC 任务每 **10 分钟**扫描一次，按文件名 `<unix_nano>` 删除超过 **1 小时**的临时 zip；单次跨节点 HTTP 转发设显式超时并关闭非 200 响应体。
+  - 未支持分支（方案 T-A 下的 `TRACE [FORMAT=...]`、方案 P2 下的 `TARGET='debug'`）在 `Open` 前统一返回 `blocked-by:D14.3` 的 `ErrUnsupported`，不修改会话状态。
+- **资源阈值（内存、时间、并发）**：`optimizer_trace` 临时文件写入 `<os.TempDir>/optimizer_trace/<pid>`，优化失败不留残文件；`Domain` 新增接受路径列表的后台 GC 任务（`paths: Vec<PathBuf>`），每 **10 分钟**扫描一次，按文件名 `<unix_nano>` 删除超过 **1 小时**的临时 zip；单次跨节点 HTTP 转发设显式超时并关闭非 200 响应体。
 - **Metrics 名称与标签**：不变更现有 metrics。
 - **混合集群兼容性**：Go 与 `tidb-rs` 节点共享一致的 `/optimize_trace/dump/{filename}?forward=true` HTTP 协议与 zip 内容（`trace.json`），客户端可连接任一节点下载另一节点生成的优化器 trace 压缩包。
