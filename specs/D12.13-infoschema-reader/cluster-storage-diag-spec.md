@@ -307,3 +307,171 @@
   - `pkg/executor/infoschema_reader.go` (1): `memtableRetriever.dataForTableTiFlashReplica`（`go-exception: DEF.MPP`）
 - **`CSD8c`（5）**：
   - `pkg/executor/infoschema_reader.go` (5): `memtableRetriever.setDataForClusterMemoryUsage`, `memtableRetriever.setDataForClusterMemoryUsageOpsHistory`, `memtableRetriever.setDataForClusterProcessList`, `memtableRetriever.setDataForClusterTrxSummary`, `memtableRetriever.setDataFromClusterIndexUsage`（`go-exception: X`）
+
+---
+
+## §7 关块核对与迁入 `D12.15` 函数清单（CONSTITUTION §4.2）
+
+`D12.13` 保留范围内的 161 个函数已在 `core-8-tables`、`infoschema-static-meta`、`runtime-local-diag`、`cluster-storage-diag` 与 `stmtsummary-v1` 五个部分全部收敛。关块时将以下 158 个未在本块交付的函数明确移交至具名后续块（均无静默丢弃）：
+
+- **移交 `D14.2`（51 个函数）**：`pkg/executor/slow_query.go`（41 个，`INFORMATION_SCHEMA.SLOW_QUERY` / `CLUSTER_SLOW_QUERY`，由 `D14.2 O-3a/O-3b` 实现）与 `pkg/executor/stmtsummary.go` 持久化 v2 路径（10 个：`stmtSummaryRetrieverV2.*`、`newRowsReader`、`rowsReader.{pull,close}`、`buildTimeRanges`，由 `D14.2 O-2` 实现）。
+- **移交新建后续块 `D12.15`（107 个函数 + `fetch_resolving_locks` `#1264` 临时桩）**：负责人于 2026-12-20 批准选项 B（DM 卡片 `6050facb`：以后移植，不作为永久不移植项），同时维护者将 `D12.12 Slice 5b`（`tracker#355`）转入的 33 个集群/Placement `SHOW` 读取函数一并划归 `D12.15`。按 CONSTITUTION §4.2 逐函数列明如下。
+
+### §7.1 A 组：Prometheus 诊断表（74 个函数，迁入 `D12.15`）
+
+共同前置原因：依赖外部 Prometheus HTTP API（PromQL 查询与 `METRICS_SCHEMA` 视图/规则）及 `D06.6` `METRICS_SCHEMA` 表定义与 `D10.11` 对应谓词提取器；负责人 2026-12-20 批准（DM 卡片 `6050facb`，选项 B）在后续块 `D12.15` 移植。
+
+#### `pkg/executor/metrics_reader.go`（7 个）
+
+| Go 符号 | Go 行号 | 迁入 `D12.15` 原因 |
+|---|---|---|
+| `MetricRetriever.retrieve` | 54 | 查询 `METRICS_SCHEMA.*` 监控视图主入口，依赖 Prometheus PromQL 客户端 |
+| `MetricRetriever.queryMetric` | 96 | 执行 Prometheus range query 并解析时间序列样本 |
+| `MetricRetriever.getQueryRange` | 138 | 构造 Prometheus 查询时间窗口与步长（`MetricTableExtractor`） |
+| `MetricRetriever.genRows` | 144 | 将 Prometheus 矩阵样本转为 `METRICS_SCHEMA` 行集 |
+| `MetricRetriever.genRecord` | 158 | 将单个 Prometheus 样本点格式化为 `Datum` 行 |
+| `MetricsSummaryRetriever.retrieve` | 196 | 查询 `INFORMATION_SCHEMA.METRICS_SUMMARY`，聚合 Prometheus 指标分位数 |
+| `MetricsSummaryByLabelRetriever.retrieve` | 273 | 查询 `INFORMATION_SCHEMA.METRICS_SUMMARY_BY_LABEL`，按标签聚合 Prometheus 指标 |
+
+#### `pkg/executor/inspection_common.go`（1 个）
+
+| Go 符号 | Go 行号 | 迁入 `D12.15` 原因 |
+|---|---|---|
+| `inspectionRuleRetriever.retrieve` | 37 | 查询 `INFORMATION_SCHEMA.INSPECTION_RULES`，返回 `inspection` 与 `summary` 诊断规则目录 |
+
+#### `pkg/executor/inspection_summary.go`（1 个）
+
+| Go 符号 | Go 行号 | 迁入 `D12.15` 原因 |
+|---|---|---|
+| `inspectionSummaryRetriever.retrieve` | 412 | 查询 `INFORMATION_SCHEMA.INSPECTION_SUMMARY`，对 `METRICS_SCHEMA` 规则表执行内部 SQL 汇总 |
+
+#### `pkg/executor/inspection_profile.go`（25 个）
+
+| Go 符号 | Go 行号 | 迁入 `D12.15` 原因 |
+|---|---|---|
+| `metricValueType.String` | 78 | `INSPECTION` 火焰图/调用树指标值类型（duration/count）名称格式化 |
+| `metricValue.getValue` | 89 | 读取 `profileBuilder` 从 `METRICS_SCHEMA` 拉取的聚合指标值 |
+| `metricValue.getComment` | 110 | 生成 `profileBuilder` 节点注释（调用次数与耗时占比） |
+| `metricNode.getName` | 137 | 返回 `profileBuilder` 指标节点名称 |
+| `metricNode.getValue` | 148 | 计算 `profileBuilder` 指标节点汇总值 |
+| `metricNode.getLabelValue` | 159 | 按标签过滤提取 `profileBuilder` 指标节点值 |
+| `metricNode.queryRowsByLabel` | 168 | 通过 `METRICS_SCHEMA` 内部 SQL 查询带标签的指标行 |
+| `metricNode.initializeMetricValue` | 199 | 初始化 `profileBuilder` 指标节点的 Prometheus 采样值 |
+| `NewProfileBuilder` | 300 | 构造 `INSPECTION` 性能剖析图构建器（依赖 `METRICS_SCHEMA`） |
+| `profileBuilder.Collect` | 328 | 并发采集整棵诊断树所需的 Prometheus 指标 |
+| `profileBuilder.Build` | 346 | 将采集到的指标树渲染为 DOT 性能图 |
+| `profileBuilder.getNameID` | 351 | 为 DOT 图节点分配唯一稳定 ID |
+| `profileBuilder.init` | 361 | 初始化 `profileBuilder` 颜色/阈值配置与节点映射 |
+| `profileBuilder.GetTotalValue` | 390 | 汇总根节点总耗时用于百分比标注 |
+| `profileBuilder.GetMaxNodeValue` | 403 | 计算最大节点值用于热力着色归一化 |
+| `profileBuilder.traversal` | 435 | 深度优先遍历指标树并生成节点与边 |
+| `profileBuilder.addNodeEdge` | 479 | 向 DOT 图追加父子节点边与占比标签 |
+| `profileBuilder.addNode` | 503 | 向 DOT 图写入单个性能节点 |
+| `profileBuilder.addNodeDef` | 531 | 输出节点样式与指标汇总文本 |
+| `profileBuilder.addEdge` | 546 | 输出有向边属性（线宽/耗时） |
+| `profileBuilder.ignoreFraction` | 560 | 过滤占比低于阈值的细碎节点 |
+| `profileBuilder.formatValueByTp` | 565 | 按指标类型格式化耗时或计数 |
+| `profileBuilder.dotColor` | 589 | 按节点耗时比例计算 DOT RGB 颜色 |
+| `profileBuilder.genTiDBGCTree` | 640 | 构造 TiDB GC 诊断指标树 |
+| `profileBuilder.genTiDBQueryTree` | 655 | 构造 TiDB Query 诊断指标树 |
+
+#### `pkg/executor/inspection_result.go`（40 个）
+
+| Go 符号 | Go 行号 | 迁入 `D12.15` 原因 |
+|---|---|---|
+| `inspectionName.name` | 71 | 返回 `INSPECTION_RESULT` 子检查器名称 |
+| `inspectionFilter.enable` | 75 | 按 `InspectionResultTableExtractor` 过滤待执行的诊断规则 |
+| `inspectionResultRetriever.retrieve` | 117 | 查询 `INFORMATION_SCHEMA.INSPECTION_RESULT` 主入口，串联各项诊断规则 |
+| `configInspection.inspect` | 213 | 集群配置一致性与合规性诊断入口 |
+| `configInspection.inspectDiffConfig` | 220 | 比对同类型节点配置差异（依赖内部 SQL 查询 `CLUSTER_CONFIG`） |
+| `configInspection.inspectCheckConfig` | 301 | 校验 TiDB/TiKV/PD 关键配置项阈值 |
+| `configInspection.checkTiKVBlockCacheSizeConfig` | 369 | 校验 TiKV `block-cache.capacity` 与主机内存比例 |
+| `configInspection.convertReadableSizeToByteSize` | 431 | 解析人类可读容量配置字符串为字节数 |
+| `versionInspection.inspect` | 454 | 检查集群各节点版本一致性 |
+| `nodeLoadInspection.inspect` | 480 | 节点 CPU/内存/磁盘/Swap 负载诊断入口 |
+| `inspectVirtualMemUsage.genSQL` | 494 | 生成查询 `CLUSTER_LOAD` 虚拟内存使用率的内部 SQL |
+| `inspectVirtualMemUsage.genResult` | 499 | 判定虚拟内存使用率是否超阈值并生成诊断项 |
+| `inspectVirtualMemUsage.getItem` | 511 | 返回虚拟内存检查项名称 |
+| `inspectSwapMemoryUsed.genSQL` | 517 | 生成查询 `CLUSTER_LOAD` Swap 使用量的内部 SQL |
+| `inspectSwapMemoryUsed.genResult` | 522 | 判定 Swap 使用量并生成诊断项 |
+| `inspectSwapMemoryUsed.getItem` | 533 | 返回 Swap 检查项名称 |
+| `inspectDiskUsage.genSQL` | 539 | 生成查询 `CLUSTER_LOAD` 磁盘使用率的内部 SQL |
+| `inspectDiskUsage.genResult` | 544 | 判定磁盘使用率超限并生成诊断项 |
+| `inspectDiskUsage.getItem` | 556 | 返回磁盘使用率检查项名称 |
+| `inspectCPULoad.genSQL` | 565 | 生成查询 `CLUSTER_LOAD` CPU 负载的内部 SQL |
+| `inspectCPULoad.genResult` | 573 | 判定 CPU 负载超限并生成诊断项 |
+| `inspectCPULoad.getItem` | 585 | 返回 CPU 负载检查项名称 |
+| `criticalErrorInspection.inspect` | 589 | 关键错误与宕机事件诊断入口（依赖 `METRICS_SCHEMA`） |
+| `criticalErrorInspection.inspectError` | 594 | 查询 Prometheus 关键错误计数器增量 |
+| `criticalErrorInspection.inspectForServerDown` | 663 | 查询 `METRICS_SCHEMA.up` 判定节点重启/宕机 |
+| `thresholdCheckInspection.inspect` | 723 | 指标阈值检查总入口（依赖 `METRICS_SCHEMA`） |
+| `thresholdCheckInspection.inspectThreshold1` | 739 | 一类绝对值阈值检查（延迟/错误/队列等 `METRICS_SCHEMA` 表） |
+| `thresholdCheckInspection.inspectThreshold2` | 864 | 二类时间分布/占比阈值检查 |
+| `compareStoreStatus.genSQL` | 1054 | 生成比对 TiKV Store 状态的 `METRICS_SCHEMA` 内部 SQL |
+| `compareStoreStatus.genResult` | 1076 | 判定 Store 间负载倾斜并生成诊断项 |
+| `compareStoreStatus.getItem` | 1095 | 返回 Store 均衡检查项名称 |
+| `checkRegionHealth.genSQL` | 1101 | 生成查询 Region 健康度的 `METRICS_SCHEMA` 内部 SQL |
+| `checkRegionHealth.genResult` | 1107 | 判定不健康 Region 数量并生成诊断项 |
+| `checkRegionHealth.getItem` | 1123 | 返回 Region 健康检查项名称 |
+| `checkStoreRegionTooMuch.genSQL` | 1129 | 生成查询单 Store Region 数量的 `METRICS_SCHEMA` 内部 SQL |
+| `checkStoreRegionTooMuch.genResult` | 1134 | 判定单 Store Region 过多并生成诊断项 |
+| `checkStoreRegionTooMuch.getItem` | 1149 | 返回 Store Region 数量检查项名称 |
+| `thresholdCheckInspection.inspectThreshold3` | 1153 | 三类自定义规则（Store 对比/Region 健康/Region 数量）调度入口 |
+| `checkRules` | 1176 | 统一执行 `thresholdCheckRule` 列表并汇总诊断结果 |
+| `thresholdCheckInspection.inspectForLeaderDrop` | 1196 | 查询 `METRICS_SCHEMA.tikv_raftstore_region_count` 检测 Leader 骤降 |
+
+### §7.2 B 组：集群 / Placement / Affinity `SHOW` 读取（33 个函数，迁入 `D12.15`）
+
+共同前置原因：原属 `D12.12 Slice 5b` 遗留只读 `SHOW` 集群调度与 Placement 规则语句（`tracker#355` 改挂 `D12.13`），均依赖 PD HTTP 调度/Placement/Affinity API，维护者决定与 A 组一并迁入 `D12.15`（对应 `crates/executor/src/builder.rs build` 临时桩改标 `D12.15`）。
+
+#### `pkg/executor/show.go`（9 个）
+
+| Go 符号 | Go 行号 | 迁入 `D12.15` 原因 |
+|---|---|---|
+| `ShowExec.fetchShowDistributions` | 2124 | `SHOW TABLE ... REGIONS / DISTRIBUTIONS` 分布查询，依赖 PD 调度信息 |
+| `ShowExec.fetchShowTableRegions` | 2169 | `SHOW TABLE ... REGIONS` 主入口，汇总表/分区/索引 Region 分布 |
+| `ShowExec.fetchSchedulingInfo` | 2247 | 向 PD 查询 Region 调度状态与 pending peer 信息 |
+| `getTableRegions` | 2300 | 按表/分区键范围查询 TiKV Region 列表 |
+| `getTableIndexRegions` | 2313 | 按索引键范围查询 TiKV Region 列表 |
+| `ShowExec.fillDistributionsToChunk` | 2326 | 将表分布结果写入 `SHOW DISTRIBUTIONS` 输出 Chunk |
+| `ShowExec.fillRegionsToChunk` | 2345 | 将 Region 元数据与调度信息写入 `SHOW TABLE REGIONS` 输出 Chunk |
+| `ShowExec.fetchShowDistributionJobs` | 2475 | `SHOW DISTRIBUTION JOBS`，查询 PD 分布任务状态 |
+| `fillDistributionJobToChunk` | 2514 | 将分布任务行写入输出 Chunk |
+
+#### `pkg/executor/show_affinity.go`（1 个）
+
+| Go 符号 | Go 行号 | 迁入 `D12.15` 原因 |
+|---|---|---|
+| `ShowExec.fetchShowAffinity` | 31 | `SHOW AFFINITY`，依赖 PD Affinity Group 元数据与 HTTP 查询 |
+
+#### `pkg/executor/show_placement.go`（23 个）
+
+| Go 符号 | Go 行号 | 迁入 `D12.15` 原因 |
+|---|---|---|
+| `showPlacementLabelsResultBuilder.AppendStoreLabels` | 47 | `SHOW PLACEMENT LABELS` 汇总 TiKV Store 标签集合 |
+| `showPlacementLabelsResultBuilder.BuildRows` | 82 | 构造 `SHOW PLACEMENT LABELS` 排序输出行 |
+| `showPlacementLabelsResultBuilder.sortMapKeys` | 103 | 对 Store 标签键做确定性字典序排序 |
+| `ShowExec.fetchShowPlacementLabels` | 113 | `SHOW PLACEMENT LABELS` 主入口，依赖 PD Store 标签查询 |
+| `ShowExec.fetchShowPlacementForDB` | 140 | `SHOW PLACEMENT FOR DATABASE` 查询数据库级 Placement 规则 |
+| `ShowExec.fetchShowPlacementForTable` | 169 | `SHOW PLACEMENT FOR TABLE` 查询表级 Placement 规则 |
+| `ShowExec.fetchShowPlacementForPartition` | 193 | `SHOW PLACEMENT FOR TABLE ... PARTITION` 查询分区级 Placement 规则 |
+| `ShowExec.fetchShowPlacement` | 243 | `SHOW PLACEMENT` 主入口，汇总 Policy/DB/Table/Partition 规则与调度进度 |
+| `ShowExec.fetchAllPlacementPolicies` | 260 | 枚举所有 Placement Policy 定义 |
+| `ShowExec.fetchRangesPlacementPlocy` | 272 | 汇总范围 Placement 规则及调度状态 |
+| `ShowExec.fetchAllDBPlacements` | 302 | 枚举带 Placement 规则的数据库 |
+| `ShowExec.fetchDBScheduleState` | 334 | 聚合数据库下各表/分区的 PD 调度完成状态 |
+| `ShowExec.fetchAllTablePlacements` | 358 | 枚举带 Placement 规则的表与分区 |
+| `ShowExec.getDBPlacement` | 432 | 获取数据库直接关联的 Placement 选项 |
+| `ShowExec.getTablePlacement` | 436 | 获取表级 Placement 选项（含继承解析） |
+| `ShowExec.getPartitionPlacement` | 440 | 获取分区级 Placement 选项 |
+| `ShowExec.getPolicyPlacement` | 453 | 解析 Placement Policy 名称对应的选项 |
+| `ShowExec.fetchTableScheduleStateByTableID` | 467 | 按表 ID 查询 PD Placement 调度状态 |
+| `fetchScheduleState` | 486 | 查询指定键范围在 PD 的 Placement 调度状态 |
+| `fetchPartitionScheduleState` | 499 | 查询单分区的 Placement 调度状态 |
+| `fetchTablePartitionScheduleState` | 503 | 聚合分区表全部分区的调度状态 |
+| `fetchTableScheduleState` | 520 | 聚合非分区表的调度状态 |
+| `accumulateState` | 535 | 合并多个 Region 范围的 Placement 调度状态（PENDING/INPROGRESS/SCHEDULED） |
+
+### §7.3 遗留临时桩（`#1264`）
+
+- `crates/executor/src/infoschema_reader.rs` `fetch_resolving_locks`（`blocked-by:D12.15`，`temporary`）：`INFORMATION_SCHEMA.DATA_LOCK_WAITS` 中 `resolving_locks` 依赖 `client-rust` 暴露 `LockResolver.Resolving()`（追踪见 `#1264`），随 `D12.13` 关块一并挂入 `D12.15`。

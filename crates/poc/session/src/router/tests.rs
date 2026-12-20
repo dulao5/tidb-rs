@@ -6307,7 +6307,7 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         // (`executed_stmts` unchanged) in Strict mode.
         let exec_before = r.new.session().executed_stmts();
         for (sql, expected_block) in [
-            ("SHOW PLACEMENT", "blocked-by:D12.13"),
+            ("SHOW PLACEMENT", "blocked-by:D12.15"),
             ("SHOW CREATE TABLE t_cache1", "blocked-by:D06.2"),
             ("SHOW TABLE t_cache1 NEXT_ROW_ID", "blocked-by:D06.2"),
             ("SHOW CREATE TABLE t_ts_expr", "blocked-by:D09.2"),
