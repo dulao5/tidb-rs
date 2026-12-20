@@ -491,6 +491,11 @@ impl HeapSizer {
             | PhysicalKind::Deallocate
             | PhysicalKind::DDL
             | PhysicalKind::ShowNextRowID
+            | PhysicalKind::ShowDDL
+            | PhysicalKind::ShowDDLJobs
+            | PhysicalKind::ShowDDLJobQueries
+            | PhysicalKind::ShowDDLJobQueriesWithRange
+            | PhysicalKind::AdminShowBDRRole
             | PhysicalKind::Explain
             | PhysicalKind::MemTable
             | PhysicalKind::TableSample

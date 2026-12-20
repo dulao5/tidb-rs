@@ -3734,18 +3734,18 @@ RolenameList -> Vec<AuthRoleIdentity>:
   | RolenameList ',' Rolename { { let mut v = $1; v.push(*$3); v } }
   ;
 AdminStmtLimitOpt -> Box<LimitSimple>:
-    limit LengthNum { ph("AdminStmtLimitOpt#0", $span, vec![Box::new($2) as Item]) }
-  | limit LengthNum ',' LengthNum { ph("AdminStmtLimitOpt#1", $span, vec![Box::new($2) as Item, Box::new($4) as Item]) }
-  | limit LengthNum offset LengthNum { ph("AdminStmtLimitOpt#2", $span, vec![Box::new($2) as Item, Box::new($4) as Item]) }
+    limit LengthNum { Box::new(LimitSimple { offset: 0, count: $2 }) }
+  | limit LengthNum ',' LengthNum { Box::new(LimitSimple { offset: $2, count: $4 }) }
+  | limit LengthNum offset LengthNum { Box::new(LimitSimple { offset: $4, count: $2 }) }
   ;
 BDRRole -> BDRRole:
     primary { ph("BDRRole#0", $span, vec![]) }
   | secondary { ph("BDRRole#1", $span, vec![]) }
   ;
 AdminStmt -> Stmt:
-    admin show ddl { ph("AdminStmt#0", $span, vec![]) }
-  | admin show ddl jobs WhereClauseOptional { ph("AdminStmt#1", $span, vec![Box::new($5) as Item]) }
-  | admin show ddl jobs Int64Num WhereClauseOptional { ph("AdminStmt#2", $span, vec![Box::new($5) as Item, Box::new($6) as Item]) }
+    admin show ddl { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowDDL, ..Default::default() })) }
+  | admin show ddl jobs WhereClauseOptional { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowDDLJobs, where_: $5, ..Default::default() })) }
+  | admin show ddl jobs Int64Num WhereClauseOptional { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowDDLJobs, job_number: $5, where_: $6, ..Default::default() })) }
   | admin show TableName next_row_id { ph("AdminStmt#3", $span, vec![Box::new($3) as Item]) }
   | admin check tableKwd TableNameList { ph("AdminStmt#4", $span, vec![Box::new($4) as Item]) }
   | admin check index TableName Identifier { ph("AdminStmt#5", $span, vec![Box::new($4) as Item, Box::new($5) as Item]) }
@@ -3756,8 +3756,8 @@ AdminStmt -> Stmt:
   | admin cancel ddl jobs NumList { ph("AdminStmt#10", $span, vec![Box::new($5) as Item]) }
   | admin pause ddl jobs NumList { ph("AdminStmt#11", $span, vec![Box::new($5) as Item]) }
   | admin resume ddl jobs NumList { ph("AdminStmt#12", $span, vec![Box::new($5) as Item]) }
-  | admin show ddl job queries NumList { ph("AdminStmt#13", $span, vec![Box::new($6) as Item]) }
-  | admin show ddl job queries AdminStmtLimitOpt { ph("AdminStmt#14", $span, vec![Box::new($6) as Item]) }
+  | admin show ddl job queries NumList { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowDDLJobQueries, job_ids: $6, ..Default::default() })) }
+  | admin show ddl job queries AdminStmtLimitOpt { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowDDLJobQueriesWithRange, limit_simple: *$6, ..Default::default() })) }
   | admin show slow AdminShowSlow { ph("AdminStmt#15", $span, vec![Box::new($4) as Item]) }
   | admin reload exprPushdownBlacklist { ph("AdminStmt#16", $span, vec![]) }
   | admin reload optRuleBlacklist { ph("AdminStmt#17", $span, vec![]) }
@@ -3773,7 +3773,7 @@ AdminStmt -> Stmt:
   | admin reload statistics { ph("AdminStmt#27", $span, vec![]) }
   | admin flush StatementScope planCache { ph("AdminStmt#28", $span, vec![Box::new($3) as Item]) }
   | admin set bdr role BDRRole { ph("AdminStmt#29", $span, vec![Box::new($5) as Item]) }
-  | admin show bdr role { ph("AdminStmt#30", $span, vec![]) }
+  | admin show bdr role { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowBDRRole, ..Default::default() })) }
   | admin unset bdr role { ph("AdminStmt#31", $span, vec![]) }
   | admin alter ddl jobs Int64Num AlterJobOptionList { ph("AdminStmt#32", $span, vec![Box::new($5) as Item, Box::new($6) as Item]) }
   ;
@@ -3798,8 +3798,8 @@ HandleRange -> HandleRange:
     '(' Int64Num ',' Int64Num ')' { ph("HandleRange#0", $span, vec![Box::new($2) as Item, Box::new($4) as Item]) }
   ;
 NumList -> Vec<i64>:
-    Int64Num { ph("NumList#0", $span, vec![Box::new($1) as Item]) }
-  | NumList ',' Int64Num { ph("NumList#1", $span, vec![Box::new($1) as Item, Box::new($3) as Item]) }
+    Int64Num { vec![$1] }
+  | NumList ',' Int64Num { { let mut v = $1; v.push($3); v } }
   ;
 ShowStmt -> Stmt:
     show ShowTargetFilterable ShowLikeOrWhereOpt { {

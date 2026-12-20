@@ -24,6 +24,7 @@ pub mod user_attributes_filter;
 pub use cache::{
     BaseRecord, ColumnsPrivRecord, DbRecord, DynamicPrivRecord, GlobalPrivRecord, GlobalPrivValue,
     Handle, MySQLPrivilege, PasswordExpireStatus, SslType, TablesPrivRecord, UserRecord,
+    parse_global_priv_value_json,
 };
 pub use privileges::{
     ErrAccessDenied, ErrAccountHasBeenLocked, ErrMustChangePasswordLogin, ErrNonexistingGrant,
@@ -164,6 +165,18 @@ pub trait PrivilegeManager: Send + Sync {
         _viewer_host: &str,
     ) -> Box<dyn UserAttrFilter> {
         Box::new(user_attributes_filter::UserAttrFilterImpl::allow_all())
+    }
+
+    /// Binds a remote `dagReq.User` identity onto a cloned [`PrivilegeManager`]
+    /// (`MatchIdentity`, `GetAuthWithoutVerification`, and `GetDefaultRoles` in Go
+    /// `CoprocessorDAGHandler`), returning `(bound_pm, auth_user, auth_host, default_roles)`.
+    // glue: immutable Arc equivalent of MatchIdentity + GetAuthWithoutVerification + GetDefaultRoles
+    fn bind_coprocessor_user(
+        &self,
+        _user: &str,
+        _host: &str,
+    ) -> Option<(PrivilegeManagerRef, String, String, Vec<RoleIdentity>)> {
+        None
     }
 }
 

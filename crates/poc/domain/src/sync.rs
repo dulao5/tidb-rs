@@ -2477,7 +2477,7 @@ mod tests {
     /// `SchemaSync` whose `tidb_domain::Domain` reloads drive `SchemaValidator::{reset,stop,restart}`
     /// (shared read guard via [`test_support::TestSchemaSync`]).
     ///
-    /// Lock order: `TEST_ENABLE_MDL_LOCK` / `UPGRADE_METRIC_TEST_LOCK` -> `LOAD_SCHEMA_METRIC_LOCK`.
+    /// Lock order: `SYSVAR_TEST_LOCK` -> `TEST_ENABLE_MDL_LOCK` -> `UPGRADE_METRIC_TEST_LOCK` -> `LOAD_SCHEMA_METRIC_LOCK`.
     static LOAD_SCHEMA_METRIC_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
     #[test]
@@ -3571,12 +3571,28 @@ mod tests {
             Arc::new(MemSnap(pairs))
         }
 
-        /// Test wrapper around [`super::SchemaSync`] that automatically acquires a shared read guard on
-        /// [`super::LOAD_SCHEMA_METRIC_LOCK`] whenever `should_build_ported_domain(&cfg)` is true,
-        /// and holds it until [`TestSchemaSync::shutdown`] has awaited all background tasks.
+        /// Proof that the caller already holds [`crate::UPGRADE_METRIC_TEST_LOCK`] (in either
+        /// shared or exclusive mode), so [`TestSchemaSync::start_with_held_upgrade_lock`] does not
+        /// re-acquire it and preserves strict lock ordering (`UPGRADE_METRIC_TEST_LOCK` ->
+        /// `LOAD_SCHEMA_METRIC_LOCK`).
+        pub(super) trait HeldUpgradeLock {}
+        impl HeldUpgradeLock for tokio::sync::RwLockReadGuard<'static, ()> {}
+        impl HeldUpgradeLock for tokio::sync::RwLockWriteGuard<'static, ()> {}
+
+        /// Test wrapper around [`super::SchemaSync`] that automatically acquires:
+        /// 1. A shared read guard on [`crate::UPGRADE_METRIC_TEST_LOCK`] (unless the caller
+        ///    already holds it via [`TestSchemaSync::start_with_held_upgrade_lock`]), because
+        ///    every `SchemaSync` background loop writes `tidbrs_unknown_metadata{kind="systable"}`
+        ///    via `UpgradeGuard::clear_systable_refusal(SystableSource::Mdl)`.
+        /// 2. A shared read guard on [`super::LOAD_SCHEMA_METRIC_LOCK`] whenever
+        ///    `should_build_ported_domain(&cfg)` is true.
+        ///
+        /// Both guards are held until [`TestSchemaSync::shutdown`] has awaited all background tasks.
         pub(super) struct TestSchemaSync {
             sync: super::SchemaSync,
             load_schema_metric_guard:
+                parking_lot::Mutex<Option<tokio::sync::RwLockReadGuard<'static, ()>>>,
+            upgrade_metric_guard:
                 parking_lot::Mutex<Option<tokio::sync::RwLockReadGuard<'static, ()>>>,
         }
 
@@ -3601,7 +3617,62 @@ mod tests {
                     tidb_domain::ReleaseServerIdFn,
                 )>,
             ) -> Result<Self> {
-                let metric_guard = if super::should_build_ported_domain(&cfg) {
+                let upgrade_guard = crate::UPGRADE_METRIC_TEST_LOCK.read().await;
+                Self::start_inner(
+                    Some(upgrade_guard),
+                    kv,
+                    storage,
+                    etcd,
+                    etcd_backend,
+                    cfg,
+                    ctrl_handle,
+                    server_id_hooks,
+                )
+                .await
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            pub(super) async fn start_with_held_upgrade_lock(
+                _held: &impl HeldUpgradeLock,
+                kv: Arc<dyn SyncKvBackend>,
+                storage: Arc<dyn tidb_kv::kv::Storage>,
+                etcd: Option<super::EtcdClient>,
+                etcd_backend: Arc<dyn tidb_domain::infosync::EtcdBackend>,
+                cfg: super::SyncConfig,
+                ctrl_handle: tokio::runtime::Handle,
+                server_id_hooks: Option<(
+                    tidb_domain::AcquireServerIdFn,
+                    tidb_domain::ReleaseServerIdFn,
+                )>,
+            ) -> Result<Self> {
+                Self::start_inner(
+                    None,
+                    kv,
+                    storage,
+                    etcd,
+                    etcd_backend,
+                    cfg,
+                    ctrl_handle,
+                    server_id_hooks,
+                )
+                .await
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            async fn start_inner(
+                upgrade_guard: Option<tokio::sync::RwLockReadGuard<'static, ()>>,
+                kv: Arc<dyn SyncKvBackend>,
+                storage: Arc<dyn tidb_kv::kv::Storage>,
+                etcd: Option<super::EtcdClient>,
+                etcd_backend: Arc<dyn tidb_domain::infosync::EtcdBackend>,
+                cfg: super::SyncConfig,
+                ctrl_handle: tokio::runtime::Handle,
+                server_id_hooks: Option<(
+                    tidb_domain::AcquireServerIdFn,
+                    tidb_domain::ReleaseServerIdFn,
+                )>,
+            ) -> Result<Self> {
+                let load_schema_guard = if super::should_build_ported_domain(&cfg) {
                     Some(super::LOAD_SCHEMA_METRIC_LOCK.read().await)
                 } else {
                     None
@@ -3618,13 +3689,23 @@ mod tests {
                 .await?;
                 Ok(Self {
                     sync,
-                    load_schema_metric_guard: parking_lot::Mutex::new(metric_guard),
+                    load_schema_metric_guard: parking_lot::Mutex::new(load_schema_guard),
+                    upgrade_metric_guard: parking_lot::Mutex::new(upgrade_guard),
                 })
+            }
+
+            pub(super) fn holds_load_schema_read_guard(&self) -> bool {
+                self.load_schema_metric_guard.lock().is_some()
+            }
+
+            pub(super) fn holds_upgrade_read_guard(&self) -> bool {
+                self.upgrade_metric_guard.lock().is_some()
             }
 
             pub(super) async fn shutdown(&self) {
                 self.sync.shutdown().await;
                 self.load_schema_metric_guard.lock().take();
+                self.upgrade_metric_guard.lock().take();
             }
         }
     }
@@ -4275,7 +4356,7 @@ mod tests {
 
     #[tokio::test]
     async fn poc_mode_mdl_refusal_rollback_auto_recovery_and_backoff() {
-        let _metric_lock = crate::UPGRADE_METRIC_TEST_LOCK.lock().await;
+        let metric_lock = crate::UPGRADE_METRIC_TEST_LOCK.write().await;
         use std::sync::atomic::Ordering;
 
         use test_support::{
@@ -4306,7 +4387,8 @@ mod tests {
         cfg.limits.schema_lease = Duration::from_millis(80);
         cfg.limits.max_staleness = Duration::from_secs(15);
 
-        let sync = test_support::TestSchemaSync::start(
+        let sync = test_support::TestSchemaSync::start_with_held_upgrade_lock(
+            &metric_lock,
             kv,
             Arc::clone(&storage) as Arc<dyn Storage>,
             None,
@@ -4402,7 +4484,6 @@ mod tests {
 
     #[tokio::test]
     async fn poc_sync_loop_recovers_immediately_when_sysvar_clears_during_blocked_revoke() {
-        let _metric_lock = crate::UPGRADE_METRIC_TEST_LOCK.lock().await;
         use std::sync::atomic::Ordering;
 
         use test_support::{RecordedEtcd, StorageSyncKv, SwappableStorage, build_snap};
@@ -4492,7 +4573,6 @@ mod tests {
 
     #[tokio::test]
     async fn poc_register_vs_revoke_race_never_leaves_refused_node_registered() {
-        let _metric_lock = crate::UPGRADE_METRIC_TEST_LOCK.lock().await;
         use std::sync::atomic::Ordering;
 
         use test_support::{RecordedEtcd, StorageSyncKv, SwappableStorage, build_snap};
@@ -5003,20 +5083,41 @@ mod tests {
         .await
         .expect("sync starts");
         assert!(sync.wait_admissible(Duration::from_secs(5)).await);
+        // Simulate a parallel exclusive metric test queued for the write lock (under tokio's
+        // fair/write-preferring RwLock, a queued writer causes global `try_read()` to return Err
+        // even while shared read guards are held; asserting via `holds_load_schema_read_guard()`
+        // on the statically-typed `RwLockReadGuard` field is deterministic regardless of queue state).
+        let queued_writer = tokio::spawn(async {
+            let _w = LOAD_SCHEMA_METRIC_LOCK.write().await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            sync.holds_load_schema_read_guard(),
+            "ported_domain TestSchemaSync must hold a shared RwLockReadGuard on LOAD_SCHEMA_METRIC_LOCK"
+        );
+        assert!(
+            !queued_writer.is_finished(),
+            "queued writer must stay blocked while a ported_domain sync is active"
+        );
         assert!(
             LOAD_SCHEMA_METRIC_LOCK.try_write().is_err(),
             "exclusive load_schema metric assertions must be blocked while a ported_domain sync is active"
         );
-        let concurrent_reader = LOAD_SCHEMA_METRIC_LOCK.try_read();
-        assert!(
-            concurrent_reader.is_ok(),
-            "ported_domain tests must be able to share the read guard concurrently"
-        );
-        drop(concurrent_reader);
 
         // 2. Once shutdown completes, the read guard is released so an exclusive writer can
         //    proceed, and no lingering background task moves `SCHEMA_VALIDATOR_RESET`.
         sync.shutdown().await;
+        assert!(
+            !sync.holds_load_schema_read_guard(),
+            "shutdown must drop the LOAD_SCHEMA_METRIC_LOCK read guard"
+        );
+        tokio::time::timeout(Duration::from_secs(5), queued_writer)
+            .await
+            .expect("shutdown must unblock queued LOAD_SCHEMA_METRIC_LOCK writer")
+            .expect("queued writer task must not panic");
+        // Acquire UPGRADE_METRIC_TEST_LOCK before LOAD_SCHEMA_METRIC_LOCK to respect strict
+        // global lock ordering before starting the PoC-only sync below.
+        let upgrade_read = crate::UPGRADE_METRIC_TEST_LOCK.read().await;
         let write_guard =
             tokio::time::timeout(Duration::from_secs(5), LOAD_SCHEMA_METRIC_LOCK.write())
                 .await
@@ -5044,7 +5145,8 @@ mod tests {
         poc_cfg.skip_register_to_dashboard = true;
         let poc_sync = tokio::time::timeout(
             Duration::from_secs(5),
-            TestSchemaSync::start(
+            TestSchemaSync::start_with_held_upgrade_lock(
+                &upgrade_read,
                 poc_kv,
                 poc_storage as Arc<dyn Storage>,
                 None,
@@ -5057,10 +5159,115 @@ mod tests {
         .await
         .expect("PoC-only sync must not block on LOAD_SCHEMA_METRIC_LOCK")
         .expect("poc sync starts");
+        assert!(
+            !poc_sync.holds_load_schema_read_guard(),
+            "PoC-only TestSchemaSync must not hold LOAD_SCHEMA_METRIC_LOCK"
+        );
         poc_sync.shutdown().await;
         assert_eq!(
             tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESET),
             reset_after
+        );
+        drop(write_guard);
+        drop(upgrade_read);
+    }
+
+    /// Regression test for `#1334`: every `TestSchemaSync` (including PoC-only syncs) runs a
+    /// background loop that calls `UpgradeGuard::clear_systable_refusal(SystableSource::Mdl)`,
+    /// which writes `tidbrs_unknown_metadata{kind="systable"}`. Holding a shared read guard on
+    /// `UPGRADE_METRIC_TEST_LOCK` until `shutdown().await` blocks exclusive gauge-assertion tests
+    /// in `sysvar_loader` / `privilege_loader` / `sync` from racing with background resets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_schema_sync_holds_upgrade_metric_lock_until_shutdown() {
+        use test_support::{
+            RecordedEtcd, StorageSyncKv, SwappableStorage, TestSchemaSync, build_snap,
+        };
+        use tidb_domain::infosync::EtcdBackend;
+        use tidb_kv::kv::Storage;
+
+        let etcd = RecordedEtcd::new();
+        let storage = Arc::new(SwappableStorage::new(build_snap(1, None)));
+        let kv: Arc<dyn SyncKvBackend> = Arc::new(StorageSyncKv::new(Arc::clone(&storage)));
+        let mut cfg = SyncConfig::new(
+            vec!["127.0.0.1:2379".to_owned()],
+            ServerInfo::new("127.0.0.1".to_owned(), 4021, 10101),
+            DagContext::select_utc(),
+        );
+        cfg.ported_domain = false;
+        cfg.use_domain_sync_loop = false;
+        cfg.skip_register_to_dashboard = true;
+        cfg.tick = Duration::from_millis(10);
+        cfg.mdl_recheck = Duration::from_millis(10);
+
+        let sync = TestSchemaSync::start(
+            kv,
+            storage as Arc<dyn Storage>,
+            None,
+            Arc::clone(&etcd) as Arc<dyn EtcdBackend>,
+            cfg,
+            tokio::runtime::Handle::current(),
+            None,
+        )
+        .await
+        .expect("sync starts");
+        assert!(sync.wait_admissible(Duration::from_secs(5)).await);
+
+        // 1. While the sync loop is active, `TestSchemaSync` holds a shared RwLockReadGuard on
+        //    `UPGRADE_METRIC_TEST_LOCK`, blocking exclusive writers (`sysvar_loader` /
+        //    `privilege_loader` L4 gauge assertions). Avoid calling global `try_read()`, which
+        //    returns Err whenever a parallel writer is queued under tokio's fair RwLock.
+        let queued_writer = tokio::spawn(async {
+            let _w = crate::UPGRADE_METRIC_TEST_LOCK.write().await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            sync.holds_upgrade_read_guard(),
+            "TestSchemaSync must hold a shared RwLockReadGuard on UPGRADE_METRIC_TEST_LOCK"
+        );
+        assert!(
+            !queued_writer.is_finished(),
+            "queued UPGRADE_METRIC_TEST_LOCK writer must stay blocked while a SchemaSync is active"
+        );
+        assert!(
+            crate::UPGRADE_METRIC_TEST_LOCK.try_write().is_err(),
+            "exclusive unknown-metadata gauge assertions must be blocked while a SchemaSync is active"
+        );
+
+        // 2. Once `shutdown().await` finishes joining the background tasks, an exclusive writer
+        //    acquires `UPGRADE_METRIC_TEST_LOCK` and no lingering task resets `UNKNOWN_META_SYSTABLE`.
+        sync.shutdown().await;
+        assert!(
+            !sync.holds_upgrade_read_guard(),
+            "shutdown must drop the UPGRADE_METRIC_TEST_LOCK read guard"
+        );
+        tokio::time::timeout(Duration::from_secs(5), queued_writer)
+            .await
+            .expect("shutdown must unblock queued UPGRADE_METRIC_TEST_LOCK writer")
+            .expect("queued writer task must not panic");
+        let write_guard = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::UPGRADE_METRIC_TEST_LOCK.write(),
+        )
+        .await
+        .expect("shutdown must release UPGRADE_METRIC_TEST_LOCK");
+        let guard = tidb_domain::UpgradeGuard::new();
+        guard.trigger_systable_refusal(
+            tidb_domain::SystableSource::SysVar,
+            "mysql",
+            "global_variables",
+            2,
+            6,
+            "",
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            crate::read_unknown_metadata_gauge(tidb_metrics::UNKNOWN_META_SYSTABLE),
+            1
+        );
+        guard.clear_systable_refusal(tidb_domain::SystableSource::SysVar);
+        assert_eq!(
+            crate::read_unknown_metadata_gauge(tidb_metrics::UNKNOWN_META_SYSTABLE),
+            0
         );
         drop(write_guard);
     }

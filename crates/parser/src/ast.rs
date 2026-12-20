@@ -526,7 +526,7 @@ pub fn get_stmt_label(stmt_node: &Stmt) -> Option<&'static str> {
         Stmt::Use(_) => "Use",
         Stmt::CreateIndex(_) => "CreateIndex",
         Stmt::DropIndex(_) => "DropIndex",
-        Stmt::SetOpr(_) | Stmt::SetSessionStates(_) | Stmt::Kill(_) => "other",
+        Stmt::SetOpr(_) | Stmt::SetSessionStates(_) | Stmt::Kill(_) | Stmt::Admin(_) => "other",
         Stmt::Unported(_) => return None,
     })
 }
@@ -929,7 +929,44 @@ pub enum Stmt {
     CreateIndex(Box<CreateIndexStmt>),
     /// `DropIndexStmt` (`DROP [HYPO] INDEX [IF EXISTS] ... ON ...`).
     DropIndex(Box<DropIndexStmt>),
+    /// `AdminStmt` (read-only `ADMIN SHOW DDL / DDL JOBS / DDL JOB QUERIES / BDR ROLE`;
+    /// write/other `ADMIN` forms remain `Stmt::Unported`).
+    Admin(Box<AdminStmt>),
     Unported(Box<Node>),
+}
+
+/// `ast.AdminStmtType` (`pkg/parser/ast/misc.go:2463`, read-only `ADMIN SHOW` subset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AdminStmtType {
+    #[default]
+    AdminShowDDL,
+    AdminShowDDLJobs,
+    AdminShowDDLJobQueries,
+    AdminShowDDLJobQueriesWithRange,
+    AdminShowBDRRole,
+}
+
+/// `ast.LimitSimple` (`pkg/parser/ast/misc.go:2589`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LimitSimple {
+    pub count: u64,
+    pub offset: u64,
+}
+impl FromNode for LimitSimple {
+    fn from_node(_: Node) -> Self {
+        Self::default()
+    }
+}
+
+/// `ast.AdminStmt` (`pkg/parser/ast/misc.go:2604`, read-only `ADMIN SHOW` forms).
+// go: pkg/parser/ast/misc.go AdminStmt L2 (read-only ADMIN SHOW subset; write/other ADMIN forms stay Unported)
+#[derive(Debug, Default)]
+pub struct AdminStmt {
+    pub tp: AdminStmtType,
+    pub job_ids: Vec<i64>,
+    pub job_number: i64,
+    pub where_: Option<Expr>,
+    pub limit_simple: LimitSimple,
 }
 
 /// `ast.NullString` (`pkg/parser/ast/ddl.go:70`).

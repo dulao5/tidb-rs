@@ -111,3 +111,62 @@ again   : {again:?}",
         "only {covered} cases inside the ported subset"
     );
 }
+
+#[test]
+fn admin_show_parse_and_restore() {
+    let cases = [
+        ("admin show ddl", "ADMIN SHOW DDL"),
+        ("admin show ddl jobs", "ADMIN SHOW DDL JOBS"),
+        ("admin show ddl jobs 20", "ADMIN SHOW DDL JOBS 20"),
+        (
+            "admin show ddl jobs where job_id > 1",
+            "ADMIN SHOW DDL JOBS WHERE `job_id`>1",
+        ),
+        (
+            "admin show ddl jobs 5 where job_type = 'create table'",
+            "ADMIN SHOW DDL JOBS 5 WHERE `job_type`=_UTF8MB4'create table'",
+        ),
+        (
+            "admin show ddl job queries 1, 2, 3",
+            "ADMIN SHOW DDL JOB QUERIES 1, 2, 3",
+        ),
+        (
+            "admin show ddl job queries limit 5",
+            "ADMIN SHOW DDL JOB QUERIES LIMIT 0, 5",
+        ),
+        (
+            "admin show ddl job queries limit 5, 10",
+            "ADMIN SHOW DDL JOB QUERIES LIMIT 5, 10",
+        ),
+        (
+            "admin show ddl job queries limit 3 offset 2",
+            "ADMIN SHOW DDL JOB QUERIES LIMIT 2, 3",
+        ),
+        ("admin show bdr role", "ADMIN SHOW BDR ROLE"),
+    ];
+    let opts = ParseOptions::default();
+    for (src, want) in cases {
+        let out = parse(src, &opts).unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert_eq!(out.stmts.len(), 1, "{src}");
+        assert!(
+            matches!(out.stmts[0], Stmt::Admin(_)),
+            "expected Stmt::Admin for {src}, got {:?}",
+            out.stmts[0]
+        );
+        let got = restore_all(&out.stmts).unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert_eq!(got, want, "restore mismatch for {src}");
+    }
+    // Non-read-only ADMIN statements must stay Stmt::Unported so existing callers are unaffected.
+    for unported in [
+        "ADMIN FLUSH SESSION PLAN_CACHE",
+        "ADMIN CANCEL DDL JOBS 1",
+        "ADMIN CHECKSUM TABLE t",
+    ] {
+        let out = parse(unported, &opts).unwrap_or_else(|e| panic!("{unported}: {e}"));
+        assert!(
+            matches!(out.stmts[0], Stmt::Unported { .. }),
+            "expected Stmt::Unported for {unported}, got {:?}",
+            out.stmts[0]
+        );
+    }
+}

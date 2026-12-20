@@ -600,6 +600,9 @@ impl<'ast> PlanBuilder<'ast> {
                 Err(blocked("D12.12", "the Simple plan"))
             }
             Stmt::Show(x) => self.build_show(ctx, x),
+            Stmt::Admin(x) if x.tp == tidb_parser::ast::AdminStmtType::AdminShowDDLJobs => {
+                self.build_admin_show_ddl_jobs(ctx, x)
+            }
             Stmt::Explain(x) => match &x.stmt {
                 Stmt::Show(s) => self.build_show(ctx, s),
                 _ => Err(blocked("D12.12", "the Explain plan")),
@@ -2254,6 +2257,139 @@ fn build_show_warnings_schema() -> (tidb_expression::Schema, NameSlice) {
     (schema.col2_schema(), schema.names)
 }
 
+// go: buildShowDDLFields L1
+pub fn build_show_ddl_fields() -> (tidb_expression::Schema, NameSlice) {
+    let mut schema = new_columns_with_names(6);
+    schema.append(build_column_with_name(
+        "",
+        "SCHEMA_VER",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "OWNER_ID",
+        mysql::TypeVarchar,
+        64,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "OWNER_ADDRESS",
+        mysql::TypeVarchar,
+        32,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "RUNNING_JOBS",
+        mysql::TypeVarchar,
+        256,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "SELF_ID",
+        mysql::TypeVarchar,
+        64,
+    ));
+    schema.append(build_column_with_name("", "QUERY", mysql::TypeVarchar, 256));
+    (schema.col2_schema(), schema.names)
+}
+
+// go: buildShowDDLJobsFields L1
+pub fn build_show_ddl_jobs_fields() -> (tidb_expression::Schema, NameSlice) {
+    let mut schema = new_columns_with_names(13);
+    schema.append(build_column_with_name("", "JOB_ID", mysql::TypeLonglong, 4));
+    schema.append(build_column_with_name(
+        "",
+        "DB_NAME",
+        mysql::TypeVarchar,
+        64,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "TABLE_NAME",
+        mysql::TypeVarchar,
+        64,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "JOB_TYPE",
+        mysql::TypeVarchar,
+        64,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "SCHEMA_STATE",
+        mysql::TypeVarchar,
+        64,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "SCHEMA_ID",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "TABLE_ID",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "ROW_COUNT",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "CREATE_TIME",
+        mysql::TypeDatetime,
+        19,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "START_TIME",
+        mysql::TypeDatetime,
+        19,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "END_TIME",
+        mysql::TypeDatetime,
+        19,
+    ));
+    schema.append(build_column_with_name("", "STATE", mysql::TypeVarchar, 64));
+    schema.append(build_column_with_name(
+        "",
+        "COMMENTS",
+        mysql::TypeVarchar,
+        65535,
+    ));
+    (schema.col2_schema(), schema.names)
+}
+
+// go: buildShowDDLJobQueriesFields L1
+pub fn build_show_ddl_job_queries_fields() -> (tidb_expression::Schema, NameSlice) {
+    let mut schema = new_columns_with_names(1);
+    schema.append(build_column_with_name("", "QUERY", mysql::TypeVarchar, 256));
+    (schema.col2_schema(), schema.names)
+}
+
+// go: buildShowDDLJobQueriesWithRangeFields L1
+pub fn build_show_ddl_job_queries_with_range_fields() -> (tidb_expression::Schema, NameSlice) {
+    let mut schema = new_columns_with_names(2);
+    schema.append(build_column_with_name("", "JOB_ID", mysql::TypeVarchar, 64));
+    schema.append(build_column_with_name("", "QUERY", mysql::TypeVarchar, 256));
+    (schema.col2_schema(), schema.names)
+}
+
+// go: buildAdminShowBDRRoleFields L1
+pub fn build_admin_show_bdr_role_fields() -> (tidb_expression::Schema, NameSlice) {
+    let mut schema = new_columns_with_names(1);
+    schema.append(build_column_with_name("", "BDR_ROLE", mysql::TypeString, 1));
+    (schema.col2_schema(), schema.names)
+}
+
 // go: buildShowNextRowID L1
 pub fn build_show_next_row_id() -> (tidb_expression::Schema, NameSlice) {
     let mut schema = new_columns_with_names(4);
@@ -3004,6 +3140,105 @@ pub fn build_show_schema(
 }
 
 impl<'ast> PlanBuilder<'ast> {
+    /// Builds a leaf physical plan for read-only `ADMIN SHOW` statements other than
+    /// `ADMIN SHOW DDL JOBS` (which goes through [`Self::build_admin_show_ddl_jobs`] so a
+    /// `WHERE` clause compiles as a `LogicalSelection`).
+    // go: PlanBuilder.buildAdmin L2 (read-only ADMIN SHOW subset; write/other ADMIN forms remain unported D02.2/X)
+    pub fn build_admin(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        admin: &tidb_parser::ast::AdminStmt,
+    ) -> Result<PhysicalPlanRef, Error> {
+        use crate::core::common_plans::{
+            AdminShowBDRRole, ShowDDL, ShowDDLJobQueries, ShowDDLJobQueriesWithRange,
+        };
+        use crate::core::logical_plan_builder::append_visit_info;
+        use crate::physicalop::new_base_physical_plan;
+        use tidb_parser::ast::AdminStmtType as A;
+
+        let alloc_ids = |ctx: &mut PlanCtx<'_>, mut schema: tidb_expression::Schema| {
+            for col in &mut schema.columns {
+                let mut c = (**col).clone();
+                c.unique_id = ctx.vars.alloc_plan_column_id();
+                *col = Arc::new(c);
+            }
+            schema
+        };
+
+        let plan: PhysicalPlanRef = match admin.tp {
+            A::AdminShowDDL => {
+                let (schema, output_names) = build_show_ddl_fields();
+                Arc::new(ShowDDL {
+                    base: new_base_physical_plan(ctx, "", 0),
+                    schema: alloc_ids(ctx, schema),
+                    output_names,
+                })
+            }
+            A::AdminShowDDLJobQueries => {
+                let (schema, output_names) = build_show_ddl_job_queries_fields();
+                Arc::new(ShowDDLJobQueries {
+                    base: new_base_physical_plan(ctx, "", 0),
+                    schema: alloc_ids(ctx, schema),
+                    output_names,
+                    job_ids: admin.job_ids.clone(),
+                })
+            }
+            A::AdminShowDDLJobQueriesWithRange => {
+                let (schema, output_names) = build_show_ddl_job_queries_with_range_fields();
+                Arc::new(ShowDDLJobQueriesWithRange {
+                    base: new_base_physical_plan(ctx, "", 0),
+                    schema: alloc_ids(ctx, schema),
+                    output_names,
+                    limit: admin.limit_simple.count,
+                    offset: admin.limit_simple.offset,
+                })
+            }
+            A::AdminShowBDRRole => {
+                let (schema, output_names) = build_admin_show_bdr_role_fields();
+                Arc::new(AdminShowBDRRole {
+                    base: new_base_physical_plan(ctx, "", 0),
+                    schema: alloc_ids(ctx, schema),
+                    output_names,
+                })
+            }
+            A::AdminShowDDLJobs => {
+                return Err(tidb_base::errors::new(
+                    "AdminShowDDLJobs must be built via build_admin_show_ddl_jobs",
+                ));
+            }
+        };
+        // Admin command can only be executed by administrator.
+        append_visit_info(&mut self.visit_info, mysql::SuperPriv.0, "", "", "", None);
+        Ok(plan)
+    }
+
+    /// Logical plan arm of `PlanBuilder.buildAdmin` for `ADMIN SHOW DDL JOBS [num] [WHERE ...]`.
+    // glue: PlanBuilder.buildAdmin AdminShowDDLJobs arm returning LogicalShowDDLJobs (+ optional LogicalSelection)
+    pub fn build_admin_show_ddl_jobs(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        admin: &'ast tidb_parser::ast::AdminStmt,
+    ) -> Result<PlanId, Error> {
+        use crate::core::logical_plan_builder::append_visit_info;
+        use crate::logicalop::LogicalShowDDLJobs;
+
+        let mut p_node = LogicalShowDDLJobs::init(ctx, admin.job_number);
+        let (mut schema, names) = build_show_ddl_jobs_fields();
+        for col in &mut schema.columns {
+            let mut c = (**col).clone();
+            c.unique_id = ctx.vars.alloc_plan_column_id();
+            *col = Arc::new(c);
+        }
+        p_node.sp.set_schema(Some(schema));
+        p_node.sp.set_output_names(names);
+        let mut ret = ctx.arena.alloc(Box::new(p_node));
+        if let Some(ref w) = admin.where_ {
+            ret = self.build_selection(ctx, ret, w, None)?;
+        }
+        append_visit_info(&mut self.visit_info, mysql::SuperPriv.0, "", "", "", None);
+        Ok(ret)
+    }
+
     /// Builds a [`ShowNextRowID`](crate::core::common_plans::ShowNextRowID) physical plan for
     /// `SHOW TABLE ... NEXT_ROW_ID` (`pkg/planner/core/planbuilder.go:3740-3744`).
     // glue: PlanBuilder.buildShow ShowTableNextRowId arm returning non-logical ShowNextRowID
@@ -3434,7 +3669,7 @@ fn set_extra_phys_tbl_id_cols_on_data_source(
     }
 }
 
-// glue: stub of tryGetCommonHandleCols, blocked-by:D06.4 (tables.TryGetCommonPkColumns; only ADMIN CHECK and the DML statements read it)
+// glue: stub of tryGetCommonHandleCols, blocked-by:X (D12.14 ADMIN CHECK only: planbuilder.go:1763 -> 1963/1972 -> 2016/2018)
 // glue: stub of PlanBuilder.addColumnsWithVirtualExprs, blocked-by:D09.17 (ANALYZE: the virtual columns of the analyzed indexes)
 // glue: stub of checkIsAllSpecialGlobalIndex, blocked-by:D09.17 (ANALYZE of global indexes)
 /// The planbuilder helpers of ADMIN, ANALYZE, the DML statements and partitioned tables

@@ -74,6 +74,8 @@ pub enum LogicalKind {
     MemTable,
     /// `*logicalop.LogicalShow`.
     Show,
+    /// `*logicalop.LogicalShowDDLJobs`.
+    ShowDDLJobs,
     /// `*logicalop.LogicalUnionAll`.
     UnionAll,
     /// `*logicalop.LogicalUnionScan`.
@@ -162,6 +164,16 @@ pub enum PhysicalKind {
     TableSample,
     /// `*PhysicalShow`.
     Show,
+    /// `*PhysicalShowDDLJobs`.
+    ShowDDLJobs,
+    /// `*ShowDDL`.
+    ShowDDL,
+    /// `*ShowDDLJobQueries`.
+    ShowDDLJobQueries,
+    /// `*ShowDDLJobQueriesWithRange`.
+    ShowDDLJobQueriesWithRange,
+    /// `*AdminShowBDRRole`.
+    AdminShowBDRRole,
     /// `*ShowNextRowID`.
     ShowNextRowID,
     /// `*PhysicalUnionAll`.

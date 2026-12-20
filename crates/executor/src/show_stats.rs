@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tidb_base::errors::trace;
 use tidb_base::{Error, gostd, mysql};
 use tidb_infoschema::infoschema_v2::Ctx as IsCtx;
+use tidb_model::TableInfo;
 use tidb_planner::cardinality::avg_col_size;
 use tidb_statistics::cmsketch::TopN;
 use tidb_statistics::histogram::{Histogram, value_to_string_with_loc};
@@ -16,7 +17,17 @@ use tidb_statistics::table::{CacheItemMemoryUsage, Table};
 use tidb_types::datum::{Datum, new_bytes_datum};
 use tidb_types::time::{Time, from_go_time, new_time};
 
+/// Go `ast.StatsTypeCardinality` (`pkg/parser/ast/misc.go:2314`).
+const STATS_TYPE_CARDINALITY: u8 = 0;
+/// Go `ast.StatsTypeDependency` (`pkg/parser/ast/misc.go:2315`).
+const STATS_TYPE_DEPENDENCY: u8 = 1;
+/// Go `ast.StatsTypeCorrelation` (`pkg/parser/ast/misc.go:2316`).
+const STATS_TYPE_CORRELATION: u8 = 2;
+
 use crate::show::{ShowCell, ShowExec};
+
+/// Mapping `(physical_table_id, column_id) -> (last_used_at, last_analyzed_at)` in session TZ.
+type ColumnStatsUsageMap = HashMap<(i64, i64), (Option<Time>, Option<Time>)>;
 
 struct LockedTableInfo {
     db_name: String,
@@ -552,5 +563,417 @@ impl ShowExec {
             ]);
         }
         Ok(())
+    }
+
+    // go: ShowExec.fetchShowStatsExtended L1
+    pub(crate) async fn fetch_show_stats_extended(&mut self) -> Result<(), Error> {
+        let (Some(is), Some(h)) = (
+            self.domain_is.as_ref().or(self.is.as_ref()).map(Arc::clone),
+            self.stats_handle.as_ref().map(Arc::clone),
+        ) else {
+            return Ok(());
+        };
+        let dbs = is.all_schema_names();
+        for db in dbs {
+            let tables = is
+                .schema_table_infos(IsCtx::background(), &db)
+                .await
+                .map_err(trace)?
+                .unwrap_or_default();
+            for tbl in tables {
+                // Extended statistics for partitioned table is not supported now.
+                if tbl.get_partition_info().is_some() {
+                    continue;
+                }
+                let stats_tbl = h.get_physical_table_stats(tbl.id, &tbl);
+                self.append_table_for_stats_extended(&db.l, &tbl, &stats_tbl);
+            }
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.appendTableForStatsExtended L1
+    fn append_table_for_stats_extended(
+        &mut self,
+        db_name: &str,
+        tbl: &TableInfo,
+        stats_tbl: &Table,
+    ) {
+        if stats_tbl.pseudo {
+            return;
+        }
+        let Some(ext) = stats_tbl.extended_stats.as_ref() else {
+            return;
+        };
+        if ext.stats.is_empty() {
+            return;
+        }
+        let cols = tbl.columns.as_deref().unwrap_or(&[]);
+        let mut col_id_to_name: HashMap<i64, &str> = HashMap::with_capacity(cols.len());
+        for col in cols {
+            col_id_to_name.insert(col.id, col.name.l.as_str());
+        }
+        let mut sb = String::new();
+        for (stats_name, item) in &ext.stats {
+            sb.clear();
+            sb.push('[');
+            let mut all_cols_exist = true;
+            for (i, col_id) in item.col_ids.iter().enumerate() {
+                let Some(name) = col_id_to_name.get(col_id) else {
+                    all_cols_exist = false;
+                    break;
+                };
+                sb.push_str(name);
+                if i + 1 != item.col_ids.len() {
+                    sb.push(',');
+                }
+            }
+            // The column may have been dropped while extended stats have not been GC'd yet.
+            if !all_cols_exist {
+                continue;
+            }
+            sb.push(']');
+            let (stats_type, stats_val) = match item.tp {
+                STATS_TYPE_CORRELATION => ("correlation", format!("{:.6}", item.scalar_vals)),
+                STATS_TYPE_DEPENDENCY => ("dependency", item.string_vals.clone()),
+                STATS_TYPE_CARDINALITY => ("cardinality", item.string_vals.clone()),
+                _ => ("", String::new()),
+            };
+            self.append_row(&[
+                ShowCell::Str(db_name.to_owned()),
+                ShowCell::Str(tbl.name.l.clone()),
+                ShowCell::Str(stats_name.clone()),
+                ShowCell::Str(sb.clone()),
+                ShowCell::Str(stats_type.to_owned()),
+                ShowCell::Str(stats_val),
+                ShowCell::Uint64(ext.last_update_version),
+            ]);
+        }
+    }
+
+    // go: ShowExec.fetchShowStatsMeta L2 (reads build-time dynamic_partition_prune snapshot, N2)
+    pub(crate) async fn fetch_show_stats_meta(&mut self) -> Result<(), Error> {
+        let (Some(is), Some(h)) = (
+            self.domain_is.as_ref().or(self.is.as_ref()).map(Arc::clone),
+            self.stats_handle.as_ref().map(Arc::clone),
+        ) else {
+            return Ok(());
+        };
+        let dbs = is.all_schema_names();
+        let field_filter = self
+            .extractor
+            .as_deref()
+            .map(|e| e.field().to_owned())
+            .unwrap_or_default();
+        let field_pattern_like = self
+            .extractor
+            .as_deref()
+            .and_then(|e| e.field_pattern_like());
+        let dynamic_prune = self.dynamic_partition_prune;
+        let table_info_result =
+            is.list_tables_with_special_attribute(tidb_infoschema::context::partition_attribute);
+        let mut partitioned_tables: HashMap<i64, Arc<TableInfo>> = HashMap::new();
+        for res in table_info_result {
+            for tbl in res.table_infos {
+                partitioned_tables.insert(tbl.id, tbl);
+            }
+        }
+        for db in dbs {
+            if !field_filter.is_empty() && db.l != field_filter {
+                continue;
+            }
+            if let Some(ref pat) = field_pattern_like
+                && !pat.do_match(db.l.as_bytes())
+            {
+                continue;
+            }
+            let table_names = is.schema_simple_table_infos(&db).unwrap_or_default();
+            for name_info in table_names {
+                if let Some(partitioned_table) = partitioned_tables.get(&name_info.id) {
+                    if dynamic_prune
+                        && let Some(stats) =
+                            h.get_non_pseudo_physical_table_stats(partitioned_table.id)
+                    {
+                        self.append_table_for_stats_meta(
+                            &db.o,
+                            &partitioned_table.name.o,
+                            "global",
+                            &stats,
+                        );
+                    }
+                    if let Some(pi) = partitioned_table.get_partition_info()
+                        && let Some(defs) = &pi.definitions
+                    {
+                        for def in defs {
+                            if let Some(stats) = h.get_non_pseudo_physical_table_stats(def.id) {
+                                self.append_table_for_stats_meta(
+                                    &db.o,
+                                    &partitioned_table.name.o,
+                                    &def.name.o,
+                                    &stats,
+                                );
+                            }
+                        }
+                    }
+                } else if let Some(stats) = h.get_non_pseudo_physical_table_stats(name_info.id) {
+                    self.append_table_for_stats_meta(&db.o, &name_info.name.o, "", &stats);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.appendTableForStatsMeta L1
+    fn append_table_for_stats_meta(
+        &mut self,
+        db_name: &str,
+        tbl_name: &str,
+        partition_name: &str,
+        stats_tbl: &Table,
+    ) {
+        if stats_tbl.pseudo {
+            return;
+        }
+        let last_analyze = if stats_tbl.is_analyzed() {
+            ShowCell::Time(Self::version_to_time(stats_tbl.last_analyze_version))
+        } else {
+            ShowCell::Null
+        };
+        self.append_row(&[
+            ShowCell::Str(db_name.to_owned()),
+            ShowCell::Str(tbl_name.to_owned()),
+            ShowCell::Str(partition_name.to_owned()),
+            ShowCell::Time(Self::version_to_time(stats_tbl.version)),
+            ShowCell::Int64(stats_tbl.modify_count),
+            ShowCell::Int64(stats_tbl.realtime_count),
+            last_analyze,
+        ]);
+    }
+
+    // go: ShowExec.fetchShowStatsHealthy L2 (reads build-time dynamic_partition_prune snapshot, N2)
+    pub(crate) async fn fetch_show_stats_healthy(&mut self) -> Result<(), Error> {
+        let (Some(is), Some(h)) = (
+            self.domain_is.as_ref().or(self.is.as_ref()).map(Arc::clone),
+            self.stats_handle.as_ref().map(Arc::clone),
+        ) else {
+            return Ok(());
+        };
+        let dbs = is.all_schema_names();
+        let field_filter = self
+            .extractor
+            .as_deref()
+            .map(|e| e.field().to_owned())
+            .unwrap_or_default();
+        let field_pattern_like = self
+            .extractor
+            .as_deref()
+            .and_then(|e| e.field_pattern_like());
+        let dynamic_prune = self.dynamic_partition_prune;
+        let table_info_result =
+            is.list_tables_with_special_attribute(tidb_infoschema::context::partition_attribute);
+        let mut partitioned_tables: HashMap<i64, Arc<TableInfo>> = HashMap::new();
+        for res in table_info_result {
+            for tbl in res.table_infos {
+                partitioned_tables.insert(tbl.id, tbl);
+            }
+        }
+        for db in dbs {
+            if !field_filter.is_empty() && db.l != field_filter {
+                continue;
+            }
+            if let Some(ref pat) = field_pattern_like
+                && !pat.do_match(db.l.as_bytes())
+            {
+                continue;
+            }
+            let table_names = is.schema_simple_table_infos(&db).unwrap_or_default();
+            for name_info in table_names {
+                if let Some(partitioned_table) = partitioned_tables.get(&name_info.id) {
+                    if dynamic_prune
+                        && let Some(stats) =
+                            h.get_non_pseudo_physical_table_stats(partitioned_table.id)
+                    {
+                        self.append_table_for_stats_healthy(
+                            &db.o,
+                            &partitioned_table.name.o,
+                            "global",
+                            &stats,
+                        );
+                    }
+                    if let Some(pi) = partitioned_table.get_partition_info()
+                        && let Some(defs) = &pi.definitions
+                    {
+                        for def in defs {
+                            if let Some(stats) = h.get_non_pseudo_physical_table_stats(def.id) {
+                                self.append_table_for_stats_healthy(
+                                    &db.o,
+                                    &partitioned_table.name.o,
+                                    &def.name.o,
+                                    &stats,
+                                );
+                            }
+                        }
+                    }
+                } else if let Some(stats) = h.get_non_pseudo_physical_table_stats(name_info.id) {
+                    self.append_table_for_stats_healthy(&db.o, &name_info.name.o, "", &stats);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.appendTableForStatsHealthy L1
+    fn append_table_for_stats_healthy(
+        &mut self,
+        db_name: &str,
+        tbl_name: &str,
+        partition_name: &str,
+        stats_tbl: &Table,
+    ) {
+        let (healthy, ok) = Table::get_stats_healthy(Some(stats_tbl));
+        if !ok {
+            return;
+        }
+        self.append_row(&[
+            ShowCell::Str(db_name.to_owned()),
+            ShowCell::Str(tbl_name.to_owned()),
+            ShowCell::Str(partition_name.to_owned()),
+            ShowCell::Int64(healthy),
+        ]);
+    }
+
+    // go: ShowExec.fetchShowHistogramsInFlight L1
+    pub(crate) fn fetch_show_histograms_in_flight(&mut self) {
+        let count = self
+            .stats_handle
+            .as_ref()
+            .map(|h| h.clean_fake_items_for_show_hist_in_flights() as i64)
+            .unwrap_or(0);
+        self.append_row(&[ShowCell::Int64(count)]);
+    }
+
+    // go: ShowExec.fetchShowAnalyzeStatus L2 (reuses data_for_analyze_status_helper on build-time mysql.analyze_jobs snapshot, N2)
+    pub(crate) async fn fetch_show_analyze_status(&mut self) -> Result<(), Error> {
+        let Some(is) = self.domain_is.as_ref().or(self.is.as_ref()).map(Arc::clone) else {
+            return Ok(());
+        };
+        let jobs = self.analyze_jobs.take().unwrap_or_default();
+        let loc = self.expr_ctx.get_eval_ctx().location();
+        let rows = crate::infoschema_reader::compute_analyze_status_rows(
+            jobs,
+            is,
+            self.privilege_manager.as_ref().map(Arc::clone),
+            self.active_roles.clone(),
+            self.stats_handle.as_ref().map(Arc::clone),
+            loc,
+            self.store.as_ref().map(Arc::clone),
+        )
+        .await?;
+        for row in rows {
+            self.append_datum_row(&row);
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowColumnStatsUsage L2 (reads build-time mysql.column_stats_usage KV snapshot, N2)
+    pub(crate) async fn fetch_show_column_stats_usage(&mut self) -> Result<(), Error> {
+        let Some(is) = self.domain_is.as_ref().or(self.is.as_ref()).map(Arc::clone) else {
+            return Ok(());
+        };
+        let raw = self.column_stats_usage.take().unwrap_or_default();
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let loc = self.expr_ctx.get_eval_ctx().location();
+        let mut usage_map: ColumnStatsUsageMap = HashMap::with_capacity(raw.len());
+        for r in raw {
+            let last_used = r
+                .last_used_at_utc
+                .as_ref()
+                .map(|t| new_time(from_go_time(&t.in_loc(&loc)), mysql::TypeTimestamp, 0));
+            let last_analyzed = r
+                .last_analyzed_at_utc
+                .as_ref()
+                .map(|t| new_time(from_go_time(&t.in_loc(&loc)), mysql::TypeTimestamp, 0));
+            usage_map.insert((r.table_id, r.column_id), (last_used, last_analyzed));
+        }
+
+        let dbs = is.all_schema_names();
+        let dynamic_prune = self.dynamic_partition_prune;
+        for db in dbs {
+            let tables = is
+                .schema_table_infos(IsCtx::background(), &db)
+                .await
+                .map_err(trace)?
+                .unwrap_or_default();
+            for tbl in tables {
+                let pi = tbl.get_partition_info();
+                if pi.is_none() || dynamic_prune {
+                    let part_name = if pi.is_some() { "global" } else { "" };
+                    self.append_column_stats_usage_rows(&db.o, &tbl, tbl.id, part_name, &usage_map);
+                    if let Some(pi) = pi
+                        && let Some(defs) = &pi.definitions
+                    {
+                        for def in defs {
+                            self.append_column_stats_usage_rows(
+                                &db.o,
+                                &tbl,
+                                def.id,
+                                &def.name.o,
+                                &usage_map,
+                            );
+                        }
+                    }
+                } else if let Some(pi) = pi
+                    && let Some(defs) = &pi.definitions
+                {
+                    for def in defs {
+                        self.append_column_stats_usage_rows(
+                            &db.o,
+                            &tbl,
+                            def.id,
+                            &def.name.o,
+                            &usage_map,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // glue: inner loop of ShowExec.fetchShowColumnStatsUsage (`appendTableForColumnStatsUsage`)
+    fn append_column_stats_usage_rows(
+        &mut self,
+        db_name: &str,
+        tbl: &TableInfo,
+        physical_id: i64,
+        partition_name: &str,
+        usage_map: &ColumnStatsUsageMap,
+    ) {
+        let Some(cols) = tbl.columns.as_deref() else {
+            return;
+        };
+        for col in cols {
+            let Some((last_used, last_analyzed)) = usage_map.get(&(physical_id, col.id)) else {
+                continue;
+            };
+            let used_cell = match last_used {
+                Some(t) => ShowCell::Time(*t),
+                None => ShowCell::Null,
+            };
+            let analyzed_cell = match last_analyzed {
+                Some(t) => ShowCell::Time(*t),
+                None => ShowCell::Null,
+            };
+            self.append_row(&[
+                ShowCell::Str(db_name.to_owned()),
+                ShowCell::Str(tbl.name.o.clone()),
+                ShowCell::Str(partition_name.to_owned()),
+                ShowCell::Str(col.name.o.clone()),
+                used_cell,
+                analyzed_cell,
+            ]);
+        }
     }
 }

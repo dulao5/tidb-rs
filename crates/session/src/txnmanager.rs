@@ -381,7 +381,7 @@ impl TxnManager {
     // go: txnManager.OnLocalTemporaryTableCreated L1
     pub fn on_local_temporary_table_created(&mut self, sctx: &mut SessCtx) -> Result<(), Error> {
         if let Some(p) = self.ctx_provider.as_mut() {
-            // The providers' hook is a blocked-by:D06.4 stub (temporary tables).
+            // The providers' hook is a blocked-by:X stub (CREATE TEMPORARY TABLE DDL).
             return p.on_local_temporary_table_created(sctx);
         }
         Ok(())

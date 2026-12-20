@@ -1609,6 +1609,17 @@ impl Walker<'_, '_> {
             Stmt::Set(set) => self.set_stmt(set),
             Stmt::CreateIndex(create_idx) => self.create_index(create_idx),
             Stmt::DropIndex(drop_idx) => self.drop_index(drop_idx),
+            Stmt::Admin(admin) => {
+                if self.0.enter(PNode::Other) {
+                    return self.0.leave(PNode::Other);
+                }
+                if let Some(w) = &mut admin.where_
+                    && !self.expr(w)
+                {
+                    return false;
+                }
+                self.0.leave(PNode::Other)
+            }
             _ => {
                 if self.0.enter(PNode::Other) {
                     return self.0.leave(PNode::Other);
@@ -2443,6 +2454,11 @@ impl<'a> CallSiteCollector<'a, '_> {
                 }
             }
             Stmt::DropIndex(n) => self.table_name(&n.table, false),
+            Stmt::Admin(n) => {
+                if let Some(w) = &n.where_ {
+                    self.expr(w);
+                }
+            }
             _ => {}
         }
     }
