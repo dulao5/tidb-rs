@@ -201,6 +201,40 @@ pub trait DomainAccessor: Send + Sync {
         let _ = (exact_digest, fuzzy_digest);
         SqlBindingLookup::None
     }
+
+    /// Records a slow query in the domain's in-memory top-N / recent lists (`ADMIN SHOW SLOW`).
+    // glue: N0 interface inversion for domain.Domain.LogSlowQuery
+    fn log_slow_query(&self, _query: SlowQueryInfo) {}
+
+    /// Returns slow queries from the domain's in-memory lists (`ADMIN SHOW SLOW`).
+    // glue: N0 interface inversion for domain.Domain.ShowSlowQuery
+    fn show_slow_query(&self, _show_slow: &tidb_parser::ast::ShowSlow) -> Vec<SlowQueryInfo> {
+        Vec::new()
+    }
+}
+
+/// SlowQueryInfo is a struct to record slow query info (`pkg/domain/topn_slow_query.go:209`).
+///
+/// Defined in `tidb-sessionctx` (rank 7) and re-exported by `tidb-domain` (rank 12) so
+/// `tidb-executor` can pass and read slow query records through [`DomainAccessor`] without
+/// inverting the crate DAG (`N0`).
+// glue: N0 shared SlowQueryInfo matching domain.SlowQueryInfo
+#[derive(Clone, Debug, Default)]
+pub struct SlowQueryInfo {
+    pub sql: String,
+    pub start: tidb_base::gostd::time::Time,
+    pub duration: tidb_base::gostd::time::Duration,
+    pub detail: tidb_execdetails::execdetails::ExecDetails,
+    pub conn_id: u64,
+    pub sess_alias: String,
+    pub txn_ts: u64,
+    pub user: String,
+    pub db: String,
+    pub table_ids: String,
+    pub index_names: String,
+    pub digest: String,
+    pub internal: bool,
+    pub succ: bool,
 }
 
 /// InstancePlanCache represents the instance/node level plan cache.

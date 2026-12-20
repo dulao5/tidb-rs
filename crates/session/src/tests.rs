@@ -10331,3 +10331,132 @@ fn taken_prepared_ast_is_put_back_on_drop_and_cancel() {
         ast::Stmt::Select(_)
     ));
 }
+
+#[tokio::test]
+async fn admin_show_slow_end_to_end_records_and_queries_domain() {
+    async fn exec_show_slow(s: &mut Session, sql: &str) -> Vec<Vec<String>> {
+        let mut rs = s
+            .execute_stmt(parse(sql), sql)
+            .await
+            .unwrap()
+            .expect("rows");
+        let mut rows = Vec::new();
+        loop {
+            let mut chk = rs.new_chunk().unwrap();
+            rs.next(s, &mut chk).await.unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for i in 0..chk.num_rows() {
+                let row = chk.get_row(i);
+                let mut cols = Vec::with_capacity(chk.num_cols());
+                for c in 0..chk.num_cols() {
+                    let s = match c {
+                        1 => String::from_utf8_lossy(&row.get_time(c).string()).into_owned(),
+                        2 => String::from_utf8_lossy(&row.get_duration(c, 6).string()).into_owned(),
+                        4 | 11 => row.get_int64(c).to_string(),
+                        5 | 6 => row.get_uint64(c).to_string(),
+                        _ => String::from_utf8_lossy(row.get_string(c)).into_owned(),
+                    };
+                    cols.push(s);
+                }
+                rows.push(cols);
+            }
+        }
+        rs.close(s).await.unwrap();
+        rows
+    }
+
+    let store = MockStore::new(10);
+    let domain = Arc::new(tidb_domain::new_domain(
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>
+    ));
+    domain
+        .bind_info_cache()
+        .store(tidb_domain::BindInfoSnapshot::default());
+
+    // Record user and internal slow queries through the real DomainAccessor path.
+    let mut s = session(&store);
+    s.set_domain(Some(Arc::clone(&domain)));
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.vars_mut().current_db = "test".to_owned();
+    s.vars_mut().connection_id = 77;
+    s.vars_mut()
+        .set_system_var("tidb_session_alias", "o4a")
+        .unwrap();
+    s.core.sctx.vars.user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "127.0.0.1".to_owned(),
+        auth_username: "root".to_owned(),
+        auth_hostname: "%".to_owned(),
+        ..Default::default()
+    });
+
+    // Lower slow threshold to 0ms temporarily so our test query triggers LogSlowQuery.
+    let prev_threshold = tidb_base::config::get_global_config()
+        .instance
+        .slow_threshold;
+    tidb_base::config::update_global(|cfg| {
+        cfg.instance.slow_threshold = 0;
+    });
+    let sql_probe = "SELECT 1 AS o4a_user_probe";
+    let mut rs = s
+        .execute_stmt(parse(sql_probe), sql_probe)
+        .await
+        .unwrap()
+        .expect("rows");
+    let mut chk = rs.new_chunk().unwrap();
+    rs.next(&mut s, &mut chk).await.unwrap();
+    rs.close(&mut s).await.unwrap();
+    tidb_base::config::update_global(|cfg| {
+        cfg.instance.slow_threshold = prev_threshold;
+    });
+
+    // Also seed an internal slow query directly on Domain to exercise TOP INTERNAL / TOP ALL.
+    domain.log_slow_query(tidb_domain::SlowQueryInfo {
+        sql: "SELECT 99 AS o4a_internal_probe".to_owned(),
+        start: tidb_base::gostd::time::now(),
+        duration: 5 * tidb_base::gostd::time::SECOND,
+        conn_id: 0,
+        user: String::new(),
+        db: "mysql".to_owned(),
+        digest: "internal_digest".to_owned(),
+        internal: true,
+        succ: true,
+        ..Default::default()
+    });
+
+    // ADMIN SHOW SLOW RECENT 5 returns newest first (internal then user).
+    let recent = exec_show_slow(&mut s, "ADMIN SHOW SLOW RECENT 5").await;
+    assert_eq!(
+        recent.len(),
+        2,
+        "expected 2 recent slow queries: {recent:?}"
+    );
+    assert_eq!(recent[0].len(), 14);
+    assert_eq!(recent[0][0], "SELECT 99 AS o4a_internal_probe");
+    assert_eq!(recent[0][11], "1");
+    assert_eq!(recent[1][0], "SELECT 1 AS o4a_user_probe");
+    assert_eq!(recent[1][4], "1");
+    assert_eq!(recent[1][5], "77");
+    assert_eq!(recent[1][7], "root@%");
+    assert_eq!(recent[1][8], "test");
+    assert_eq!(recent[1][11], "0");
+    assert_eq!(recent[1][13], "o4a");
+
+    // ADMIN SHOW SLOW TOP 5 returns only user queries (not internal).
+    let top_user = exec_show_slow(&mut s, "ADMIN SHOW SLOW TOP 5").await;
+    assert_eq!(top_user.len(), 1);
+    assert_eq!(top_user[0][0], "SELECT 1 AS o4a_user_probe");
+
+    // ADMIN SHOW SLOW TOP INTERNAL 5 returns only internal queries.
+    let top_int = exec_show_slow(&mut s, "ADMIN SHOW SLOW TOP INTERNAL 5").await;
+    assert_eq!(top_int.len(), 1);
+    assert_eq!(top_int[0][0], "SELECT 99 AS o4a_internal_probe");
+
+    // ADMIN SHOW SLOW TOP ALL 5 returns both sorted by duration descending (5s internal first).
+    let top_all = exec_show_slow(&mut s, "ADMIN SHOW SLOW TOP ALL 5").await;
+    assert_eq!(top_all.len(), 2);
+    assert_eq!(top_all[0][0], "SELECT 99 AS o4a_internal_probe");
+    assert_eq!(top_all[1][0], "SELECT 1 AS o4a_user_probe");
+}
