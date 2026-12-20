@@ -3843,8 +3843,8 @@ pub async fn build_no_range_table_reader(
 /// memory tables (`CLUSTER_PROCESSLIST`, `CLUSTER_TRX_SUMMARY`, `CLUSTER_MEMORY_USAGE`,
 /// `CLUSTER_MEMORY_USAGE_OPS_HISTORY`, `CLUSTER_STATEMENTS_SUMMARY*`, `CLUSTER_TIDB_TRX`,
 /// `CLUSTER_DEADLOCKS`). Blocks `CLUSTER_TIDB_INDEX_USAGE` as permanently `X` (spec §6.2) and
-/// keeps `CLUSTER_SLOW_QUERY` blocked before `open()` until `slow_query.go` is ported.
-// glue: pre-open ClusterTable execution whitelist until CLUSTER_SLOW_QUERY lands (blocked-by:D12.13)
+/// keeps `CLUSTER_SLOW_QUERY` blocked before `open()` until `slow_query.go` is ported (`D14.2`).
+// glue: pre-open ClusterTable execution whitelist until CLUSTER_SLOW_QUERY lands (blocked-by:D14.2)
 fn check_cluster_table_execution_supported(table_name: &str) -> Result<(), Error> {
     use tidb_infoschema::cluster as cl;
     const SUPPORTED: &[&str] = &[
@@ -3872,7 +3872,7 @@ fn check_cluster_table_execution_supported(table_name: &str) -> Result<(), Error
         ));
     }
     Err(blocked(
-        "D12.13",
+        "D14.2",
         &format!("cluster table `{table_name}` execution awaits slow_query port"),
     ))
 }
@@ -9730,7 +9730,7 @@ mod tests {
             );
         }
         for (name, expected_block) in [
-            ("CLUSTER_SLOW_QUERY", "D12.13"),
+            ("CLUSTER_SLOW_QUERY", "D14.2"),
             ("CLUSTER_TIDB_INDEX_USAGE", "X"),
         ] {
             let err = check_cluster_table_execution_supported(name).unwrap_err();

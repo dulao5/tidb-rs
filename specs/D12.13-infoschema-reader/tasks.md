@@ -39,7 +39,7 @@
 | **`RL5`** | `DDL_JOBS` 流式快照读取 | `nora/d1213-rl5-ddl-jobs` | `DDL_JOBS` + `InfoSchemaDDLExtractor` + 新鲜 TSO 直读 `mysql.tidb_ddl_job` & `mDDLJobHistoryKey` + `R96`（`#1215`，空权限批次不提前 EOF） | **+10** | **已完成**（`#1213` + `tracker#314`） |
 | **`RL6`** | `RUNAWAY_WATCHES` 方案 A 只读快照 | `nora/d1213-rl6-runaway-watches` | `RUNAWAY_WATCHES`（新鲜 TSO 直读 `mysql.tidb_runaway_watch`，`start_time < now` / `end_time` 过滤、`(start_time, id ASC)` 去重、10k 上限）+ `R97`（`#1216`，结构化二元组键防 `/` 碰撞） | +0 | **已完成**（`#1211` + `tracker#316`） |
 
-## D12.13 块内函数与剩余切片（共 286 个函数，D12.13 保持在途）
+## D12.13 块内函数与剩余切片（共 286 个函数，已按 Path A 收口关闭进入 `blocks_done.tsv`）
 
 | 切片（`block_parts.tsv`） | 状态 | 优先级 | 函数数 | 范围 |
 |---|---|---|---:|---|
@@ -47,9 +47,9 @@
 | `stmtsummary-v1` | `done` | — | 11 | `stmtsummary.go` v1 内存读路径（D14.2 + IS2） |
 | `infoschema-static-meta` | `done` | — | 20 | `infoschema_reader.go` 纯本地元数据/静态/权限表（`SM1`–`SM4` 20/20 收敛）：`ENGINES`、`CHARACTER_SETS`、`COLLATIONS`、`COLLATION_CHARACTER_SET_APPLICABILITY`、`PROFILING`、`VARIABLES_INFO`、`KEYWORDS`、`VIEWS`、`SEQUENCES`、`TABLE_CONSTRAINTS`、`CHECK_CONSTRAINTS`、`TIDB_CHECK_CONSTRAINTS`、`PLACEMENT_POLICIES`、`USER_PRIVILEGES`、`SCHEMA_PRIVILEGES`、`TABLE_PRIVILEGES`、`COLUMN_PRIVILEGES`、`USER_ATTRIBUTES`、`getAutoIncrementID`、`recordMemoryConsume` |
 | `runtime-local-diag` | `done` | — | 18 | `RL1`–`RL6` 17 个已移植纯本机诊断函数 + 1 个 `go-exception: X`（`setDataFromIndexUsage`，`TIDB_INDEX_USAGE` 待负责人决策，默认 `open()` 前拦截）：`PROCESSLIST`、`MEMORY_USAGE`、`MEMORY_USAGE_OPS_HISTORY`、`CLIENT_ERRORS_SUMMARY_*`、`STATEMENTS_SUMMARY_EVICTED`（+ `stmtsummary.go` v1 其余 4 函数）、`TIDB_TRX`、`TRX_SUMMARY`、`DEADLOCKS`、`DDL_JOBS`、`RUNAWAY_WATCHES`（+ `R96` `#1215`、`R97` `#1216`） |
-| `stmtsummary-v2` | `planned` | 待排（等 `D14.2` S-5） | 10 | `stmtsummary.go` v2 持久化文件读路径（`stmtSummaryRetrieverV2.*`、`newRowsReader`、`rowsReader.{pull,close}`、`buildTimeRanges`）；开启 `tidb_stmt_summary_enable_persistent=ON` 时 `open()` 前返回 `blocked-by:D14.2` |
-| `cluster-storage-diag` | `planned` | 待排 | 87 | `infoschema_reader.go` (32) + `memtable_reader.go` (30) + `pkg/store/helper/helper.go` (24) + `pkg/store/driver/tikv_driver.go::GetLockWaits` (1)：原 76 函数 + 从 `runtime-local-diag` 转入的 11 个 PD/TiKV/跨节点函数（`DATA_LOCK_WAITS` 2、`CLUSTER_{PROCESSLIST,MEMORY_USAGE,MEMORY_USAGE_OPS_HISTORY,TRX_SUMMARY,TIDB_INDEX_USAGE}` 5、`ANALYZE_STATUS` 4）；注：`ATTRIBUTES`/`RESOURCE_GROUPS` 需选定 L2 数据源或 ruling，`setDataFromClusterIndexUsage` 依赖 `X` `indexusage` 采集器，需与 `TIDB_INDEX_USAGE` 同步由负责人决策 |
-| `inspection-metrics-slowlog` | `planned` | 待排 | 115 | `inspection_{common,profile,result,summary}.go` (67) + `metrics_reader.go` (7) + `slow_query.go` (41)：`INSPECTION_*`、`METRICS_SUMMARY`、`SLOW_QUERY` |
+| `cluster-storage-diag` | `done` | — | 87 | `CSD1`–`CSD8c`（`#1247`/`#1253`/`#1258`/`#1259`/`#1260`/`#1262`/`#1263`/`#1265`/`#1266`/`#1274`/`#1276` + `client-rust#139/#141`）：85 移植 + 2 `go-exception`（`setDataFromClusterIndexUsage` `X`、`dataForTableTiFlashReplica` `DEF.MPP`），87/87 收敛，Live Mixed-Cluster Strict E2E 26/26 0 diff；`DATA_LOCK_WAITS` `fetch_resolving_locks` 标 `delegated`（跟踪于 `#1264`） |
+| `stmtsummary-v2` | `planned`（移交 `D14.2`） | — | 10 | Path A 移交 `D14.2`（`O-2` 与 `pkg/util/stmtsummary/v2` 统一裁决处置）：`stmtsummary.go` v2 持久化文件读路径（`stmtSummaryRetrieverV2.*`、`newRowsReader`、`rowsReader.{pull,close}`、`buildTimeRanges`）；开启 `tidb_stmt_summary_enable_persistent=ON` 时 `open()` 前返回 `blocked-by:D14.2` |
+| `inspection-metrics-slowlog` | `planned`（Path A 拆分移交） | — | 115 | `slow_query.go`（41 函数，`SLOW_QUERY`/`CLUSTER_SLOW_QUERY`）移交 `D14.2`（`O-3a`/`O-3b`，`build_mem_table` 与 `check_cluster_table_execution_supported` 均路由至 `blocked-by:D14.2`）；`inspection_{common,profile,result,summary}.go`（67）+ `metrics_reader.go`（7）= 74 个依赖 Prometheus HTTP API 的函数标 `delegated`（交由集群 Go TiDB 节点，`build_mem_table` 显式拒绝不静默降级） |
 
 ---
 
