@@ -255,29 +255,33 @@ impl DiagStorage for TikvStore {
         })
     }
 
-    // glue: DiagStorage -> client-rust DiagClient::connect_grpc + DiagnosticsClient::server_info
+    // glue: DiagStorage -> cached DiagClient::connect_grpc + DiagnosticsClient::server_info
     fn fetch_server_info<'a>(
         &'a self,
         addr: &'a str,
         info_tp: i32,
         timeout: Duration,
     ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
-        let diag = self.kv_store().client().diag_client();
+        let copr_store = std::sync::Arc::clone(self.copr_client_store());
         Box::pin(async move {
             let deadline = tokio::time::Instant::now() + timeout;
-            let ch = tokio::time::timeout(timeout, diag.connect_grpc(addr))
+            let ch = tokio::time::timeout(timeout, copr_store.connect_grpc_cached(addr))
                 .await
                 .map_err(|_| errors::new(format!("connect to {addr} timed out after {timeout:?}")))?
-                .map_err(map_client_err)?;
+                .map_err(|e| map_client_err(*e))?;
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let mut client = diagnosticspb::diagnostics_client::DiagnosticsClient::new(ch);
             let mut req = tonic::Request::new(diagnosticspb::ServerInfoRequest { tp: info_tp });
             req.set_timeout(remaining);
-            let resp = client
-                .server_info(req)
-                .await
-                .map_err(|s| errors::new(s.to_string()))?
-                .into_inner();
+            let resp = match client.server_info(req).await {
+                Ok(resp) => resp.into_inner(),
+                Err(status) => {
+                    if status.code() != tonic::Code::DeadlineExceeded {
+                        copr_store.evict_grpc_channel(addr).await;
+                    }
+                    return Err(errors::new(status.to_string()));
+                }
+            };
             Ok(resp
                 .items
                 .into_iter()
@@ -290,15 +294,18 @@ impl DiagStorage for TikvStore {
         })
     }
 
-    // glue: DiagStorage -> client-rust DiagClient::connect_grpc + DiagnosticsClient::search_log
+    // glue: DiagStorage -> cached DiagClient::connect_grpc + DiagnosticsClient::search_log
     fn search_log<'a>(
         &'a self,
         addr: &'a str,
         req: DiagSearchLogRequest,
     ) -> KvFuture<'a, DiagLogStream> {
-        let diag = self.kv_store().client().diag_client();
+        let copr_store = std::sync::Arc::clone(self.copr_client_store());
         Box::pin(async move {
-            let ch = diag.connect_grpc(addr).await.map_err(map_client_err)?;
+            let ch = copr_store
+                .connect_grpc_cached(addr)
+                .await
+                .map_err(|e| map_client_err(*e))?;
             let mut client = diagnosticspb::diagnostics_client::DiagnosticsClient::new(ch);
             let pb_req = diagnosticspb::SearchLogRequest {
                 start_time: req.start_time,
@@ -307,11 +314,15 @@ impl DiagStorage for TikvStore {
                 patterns: req.patterns,
                 target: req.target,
             };
-            let stream = client
-                .search_log(tonic::Request::new(pb_req))
-                .await
-                .map_err(|s| errors::new(s.to_string()))?
-                .into_inner();
+            let stream = match client.search_log(tonic::Request::new(pb_req)).await {
+                Ok(resp) => resp.into_inner(),
+                Err(status) => {
+                    if status.code() != tonic::Code::DeadlineExceeded {
+                        copr_store.evict_grpc_channel(addr).await;
+                    }
+                    return Err(errors::new(status.to_string()));
+                }
+            };
             let mapped = stream.map(|res| {
                 res.map(|batch| {
                     batch
