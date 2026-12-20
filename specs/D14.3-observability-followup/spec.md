@@ -145,14 +145,14 @@ MySQL 连接 (tidb-server conn.rs)
 | `tidb-runtime` | 1 | 新增 `topsql_cpu.rs`（`SmallDigest`、`StmtCpuSink` trait、`TopSqlTaskTag`、`ThreadCpuWindow`），接入 `slice.rs`、`pool.rs`（`on_thread_park`）与 `blocking.rs`（`try_spawn_blocking`） | 通过注入的 `&'static AtomicBool`（或 `Arc<AtomicBool>`）开关与 `Arc<dyn StmtCpuSink>` 解耦，不依赖 `sessionctx`/`observe` |
 | `tidb-execdetails` | 4 | 已有 `ppcpuusage::SQLCPUUsages`（不变） | — |
 | `tidb-kv` | 5 | 新增 `pub trait KvExecCounterHook: Send + Sync { fn mark(&self, target: &str); }` 及 `option::RPCInterceptor` 承载 `Arc<dyn KvExecCounterHook>` | 让 `tidb-sessionctx`(7) 与 `tidb-store`(11) 共享接口，无反向依赖 |
-| `tidb-sessionctx` | 7 | `topsql_state.rs` 新增 `TopSQLSampleRate` 原子（`AtomicU64` 存 `f64::to_bits`，默认 `100.0`）；`stmtctx.rs` 与 `distsql_ctx.rs:28` 新增 `kv_exec_counter: Option<Arc<dyn KvExecCounterHook>>`；手工 overlay 注册 `tidb_top_sql_sample_rate`（**不改生成的 `sysvar_data.rs`**）；**T-5 同步移除 `O-2` 的 `sync_readonly_memory_globals` 临时开关镜像** | `StatementContext`/`DistSQLContext` 仅持有 `tidb-kv` trait object |
+| `tidb-sessionctx` | 7 | `topsql_state.rs` 新增 `TopSQLSampleRate` 原子（`AtomicU64` 存 `f64::to_bits`，默认 `100.0`）；`stmtctx.rs` 与 `distsql_ctx.rs:28` 新增 `kv_exec_counter: Option<Arc<dyn KvExecCounterHook>>`；手工 overlay 注册 GLOBAL 动态系统变量 `tidb_top_sql_sample_rate`（`ScopeGlobal`、`SetGlobal` 写 `TopSQLSampleRate` 并加入 `READONLY_MEMORY_GLOBAL_SYSVARS` 经 `SysVarCache` 同步，**不改生成的 `sysvar_data.rs`**）；**T-5 同步移除 `O-2` 的 `sync_readonly_memory_globals` 临时开关镜像** | `StatementContext`/`DistSQLContext` 仅持有 `tidb-kv` trait object |
 | `tidb-observe` | 10 | 新增 `topsql/` 全套模块：`stmtstats`（30）、`collector`（15 映射）、`reporter`（91 + `metrics` 2）、`mod.rs`（13）；**T-5 同步解除 `stmtsummary/reader.rs:414` 中 `AVG_TIDB_CPU_TIME` 的 `D14.3` 桩** | `tidb-observe/Cargo.toml` 新增 `tidb-metrics`、`tidb-runtime`、`tidb-kv`、`tokio`、`hyper`、`http`、`bytes`、`fastrand`（以及轻量 HTTP/2 客户端所需 `hyper-util`/`http-body-util`；元数据表双缓冲用 `parking_lot::RwLock<Arc<...>>` 或 workspace 已有 `arc-swap`，避免无谓新增依赖） |
 | `dulao5/client-rust` | 外部 fork | `Snapshot`、`Transaction` 与 `CopSender::send_with_stale_read`（`copr_sender.rs:598`）新增可选 `rpc_target_observer: Option<Arc<dyn Fn(&str) + Send + Sync>>`，**每次 KV/Coprocessor RPC 发起前**回调 `region_store.store_address()`（`None` 零开销） | 补齐 Coprocessor（含失败/重试）与 `Get`/`BatchGet`/`Scan` 全路径按 store 打点 |
 | `tidb-store` | 11 | `distsql/mod.rs:200`（`with_sql_kv_exec_counter_interceptor`）、`copr::Request`、`driver/txn/{snapshot,txn_driver}.rs`（含 `KVSnapshot` 切 tag 重建与 `TikvTxn::snapshot()`）全链路透传 `o::RPCInterceptor` → `client-rust` `rpc_target_observer` | `tidb-store` rank 11 > `tidb-kv` rank 5 |
 | `tidb-executor` | 14 | 接入 `observe_stmt_begin_for_top_sql`、`observe_stmt_finished_for_top_sql`、`register_sql_and_plan_in_exec_for_top_sql`（补齐 `ExecutorStats` 惰性元数据字段，保证 OFF 态 0 额外分配）、`set_option_for_top_sql`（`o::RPCInterceptor`）、`reset_context_of_stmt`（`select.rs`）、`PrepareExec` | 依赖 `tidb-observe`(10) 与 `tidb-runtime`(1) |
 | `tidb-session` | 15 | `Session` 持有 `Arc<StatementStats>`（创建注册、关闭 `set_finished()`）；`execute_stmt` 调 `attach_and_register_sql_info`；`finish_execute_stmt` 写慢日志/摘要前调 `credit_current_stmt_tail_and_seal()` | — |
 | `tidb-server` | 16 | `conn.rs` `dispatch` 入口（已有 `reset_cpu_times()`）分配 `sql_id`、快照抽样权重并绑定 `TopSqlTaskTag`；`conn.rs` multi-stmt prefetch 与 `conn_stmt.rs` `handle_stmt_fetch` 调 `attach_and_register_sql_info` | — |
-| `poc-server` | legacy | `Cargo.toml` 新增 `tidb-observe`；`rpc.rs` 注册 `/tipb.TopSQLPubSub/Subscribe`（同步更新 `matches!` L241、`unknown_method` L344 与模块注释）；`status.rs` `POST /settings` 支持 `top_sql_sample_rate`；`main.rs` 启动/关闭 `topsql::setup_top_sql` / `topsql::close` 并支持手写 `[top-sql] sample-rate` CLI/配置覆盖（**不改生成的 `types_gen.rs`/`defaults_gen.rs`**） | 复用现有 HTTP/2 + `Body::stream` + TLS CN 校验 |
+| `poc-server` | legacy | `Cargo.toml` 新增 `tidb-observe`；`rpc.rs` 注册 `/tipb.TopSQLPubSub/Subscribe`（同步更新 `matches!` L241、`unknown_method` L344 与模块注释）；`main.rs` 启动/关闭 `topsql::setup_top_sql` / `topsql::close` | 复用现有 HTTP/2 + `Body::stream` + TLS CN 校验 |
 
 ---
 
@@ -197,7 +197,10 @@ pub struct TopSqlTagInner {
 
 - **热路径零锁、零跨核原子写**（落实 Lucky `#121` 评审建议）：
   - `TaskState`（`crates/runtime/src/slice.rs:97`）新增 `topsql_tag: RefCell<Option<Arc<TopSqlTagInner>>>`。
-  - **OFF 态零开销门控（解决中途开启归因的冲突）**：即便 `!top_sql_enabled()` 时非 fast plan 仍会挂载 `TopSqlTaskTag`（以便中途开启 Top SQL 时立即生效，对齐 Go `adapter.go:2242`），`Instrumented::poll` **先检查注入的全局 `top_sql_enabled` 原子（1 次 `Ordering::Relaxed` 读）**；若为 `false`，直接跳过 `CPU_WINDOW` 与 `CLOCK_THREAD_CPUTIME_ID`，保证关闭态 0 系统调用、0 窗口条目、0 共享桶写入。
+  - **OFF 态零开销门控与中途开启归因的协调**：
+    - 在 `dispatch` 入口，仅当 `top_sql_enabled() == true` 时创建并挂载 `TopSqlTaskTag`（避免在关闭态给每条点查增加堆分配，严守 `prepared_point_select_allocs_per_stmt_guardrail`）；
+    - 当 `top_sql_enabled() == false` 时，`observe_stmt_begin_for_top_sql` 跳过 fast plan（点查零分配），仅对非 fast plan 惰性创建并挂载 `TopSqlTaskTag`（对齐 Go `adapter.go:2242`，便于长查询运行中途开启 Top SQL 时立即归因）；
+    - `Instrumented::poll` **先检查注入的全局 `top_sql_enabled` 原子（1 次 `Ordering::Relaxed` 读）**；若为 `false`，即便当前任务挂有非 fast plan 的 `TopSqlTaskTag`，也直接跳过 `CPU_WINDOW` 与 `CLOCK_THREAD_CPUTIME_ID`，保证关闭态 0 系统调用、0 窗口条目、0 共享桶写入。
   - **子任务与阻塞池全覆盖（对齐 N9 §8 #1）**：
     1. `ExecPool::spawn` / `instrument()`（`crates/runtime/src/pool.rs:345`）：派生子任务时克隆 `Option<Arc<TopSqlTagInner>>`（仅 spawn 一次），HashJoin / IndexLookUp / Coprocessor worker 自动继承同一 `tag_id` 与最新 `digests`；
     2. `BlockingPool::try_spawn_blocking`（`crates/runtime/src/blocking.rs:153`）：若调用方处于 `TASK` 作用域且 `top_sql_enabled()`，捕获 `Option<Arc<TopSqlTagInner>>`，在阻塞闭包前后用 RAII `BlockingCpuGuard` 读取两次 `CLOCK_THREAD_CPUTIME_ID`（阻塞任务频率极低，非热路径 poll）并记入 1s CPU 桶与 `StmtCpuSink`；
@@ -251,23 +254,25 @@ pub struct TopSqlTagInner {
 
 ### 4.2 动态采样率（`#116` 已决 + `#122` 待确认）
 
-- **新系统变量（功能例外，写入 `docs/compatibility.md` 与 `docs/testing/rulings.toml`）**：
-  - 名称：`tidb_top_sql_sample_rate`，类型 `TypeFloat`（`f64`），范围 `0.0..=100.0`（百分比，默认 `100.0`）。
+- **新系统变量（严格按 `#116` 设计：GLOBAL 动态系统变量，写入 `docs/compatibility.md` 与 `docs/testing/rulings.toml`）**：
+  - 名称：`tidb_top_sql_sample_rate`，作用域 **`ScopeGlobal`**，类型 `TypeFloat`（`f64`），范围 `0.0..=100.0`（百分比，默认 `100.0`）。
   - **治理要求（Maya 2026-12-20 确认）**：`tidb_top_sql_sample_rate` 是 Go v8.5.8 没有的 `tidb-rs` 自有开关，实现该变量的切片 PR（`T-4`）须打 **`rs-native-opt`** label，并在 `docs/testing/rulings.toml`（及 `docs/testing/rulings_pushdown.tsv`）登记此新增系统变量（引用 `N9` / `#116` 负责人 2026-11-13 批准）及记入 `docs/compatibility.md`。
-  - **禁止修改生成文件**：`crates/sessionctx/src/variable/sysvar_data.rs`（`DEFAULT_SYSVAR_COUNT = 499`，受 `govec sysvar` 校验）与 `crates/base/src/config/{types_gen,defaults_gen}.rs`（受 `govec config` 校验）均为 `rsgen` 生成文件，**严禁直接修改**。改为在 `tidb-sessionctx` 的系统变量注册层通过手写 overlay 列表追加 `tidb_top_sql_sample_rate`（保证 `govec sysvar` 不受影响），并在 `poc-server` 通过手写配置 overlay / CLI 参数支持 `[top-sql] sample-rate`。
+  - **禁止修改生成文件**：`crates/sessionctx/src/variable/sysvar_data.rs`（`DEFAULT_SYSVAR_COUNT = 499`，受 `govec sysvar` 校验）为 `rsgen` 生成文件，**严禁直接修改**。在 `tidb-sessionctx` 的系统变量注册层通过手写 overlay 列表追加 `tidb_top_sql_sample_rate`（保证 `govec sysvar` 不受影响），挂 `SetGlobal` 钩子原子更新 `TopSQLSampleRate` 并加入 `READONLY_MEMORY_GLOBAL_SYSVARS` 经 `SysVarCache` 同步到所有 `tidb-rs` 节点。
+  - **集群一致与混合集群行为（不再设单节点 config / `POST /settings` 通道）**：
+    - 该变量通过 `SET GLOBAL tidb_top_sql_sample_rate = <0..=100>` 设置，持久化在 `mysql.global_variables`，所有 `tidb-rs` 节点经现有 `SysVarCache` 自动同步（避免节点间采样率漂移）；
+    - **混部行为**：Go TiDB 节点在重建 sysvar 缓存时会自动忽略 `mysql.global_variables` 中的未知变量名；`SET GLOBAL tidb_top_sql_sample_rate` 只能在 `tidb-rs` 节点上执行（Go 节点不认识该变量名；在只读阶段 `tidb-rs` 尚未开放写路径 `SET GLOBAL` 持久化之前，若 `mysql.global_variables` 已存在该行，所有 `tidb-rs` 节点仍可经 `SysVarCache` 同步读取）。
   - **生效公式**：`effective_rate = if top_sql_enabled() { sample_rate } else { 0.0 }`（Dashboard 关掉 `tidb_enable_top_sql` 永远生效，Lucky `#118`）。
-  - **只读节点零重启热更新**：复用 `crates/poc/server/src/status.rs:743` 现有 `POST /settings` 表单接口新增 `top_sql_sample_rate=<0..=100>`（校验合法并原子写 `TopSQLSampleRate`）；SQL 层 `SELECT @@tidb_top_sql_sample_rate` / `SHOW GLOBAL VARIABLES LIKE 'tidb_top_sql_sample_rate'` 实时返回当前值。
 - **抽样、元数据与外推一致性规则（修复中途改率竞态）**：
   1. **语句入口一次性决策并快照权重**：在 `conn.rs` `dispatch` 入口读一次 `rate = top_sql_sample_rate()`：
      - `rate >= 100.0`：`sampled = true, weight = 1.0`；
      - `rate <= 0.0`：`sampled = false, weight = 0.0`；
      - `0.0 < rate < 100.0`：`sampled = fastrand::f64() * 100.0 < rate`（独立随机抽样，避免周期对齐），`weight = 100.0 / rate`。
-  2. **按语句快照权重累计，杜绝跨秒改率错算**：`weight` 保存在本次执行的 `TopSqlTaskTag` 与 `stmtstats` 写入调用中，累加到 1s CPU 桶与 `StatementStatsItem` 时直接按本次执行的 `weight` 缩放（`weight == 1.0` 走整数精确快路径，不碰浮点；`< 100%` 四舍五入并饱和截断至 `u32::MAX` / `u64::MAX`）。由此运行中修改 `top_sql_sample_rate` 绝不会把已采中语句按新采样率错误缩放。
+  2. **按语句快照权重累计，杜绝跨秒改率错算**：`weight` 保存在本次执行的 `TopSqlTaskTag` 与 `stmtstats` 写入调用中，累加到 1s CPU 桶与 `StatementStatsItem` 时直接按本次执行的 `weight` 缩放（`weight == 1.0` 走整数精确快路径，不碰浮点；`< 100%` 四舍五入并饱和截断至 `u32::MAX` / `u64::MAX`）。由此运行中通过 `SET GLOBAL` 修改 `tidb_top_sql_sample_rate` 绝不会把已采中语句按新采样率错误缩放。须在 `docs/compatibility.md` 注明：当 `tidb_top_sql_sample_rate < 100` 时，上报的 Top SQL 统计值（CPU、`exec_count`、`duration_sum`、`kv_exec_count`、网络字节）为按 `100 / rate` 外推的估算值（默认 `100` 时为精确值）。
   3. **`stmtstats` 与 `KvExecCounter` 同步门控**：未采中（`!sampled`）的语句跳过 `StatementStats::{on_execution_begin, on_execution_finished}` 与 `KvExecCounter` 挂载，避免外推时对全量统计重复乘以 `100 / rate` 造成虚高。
   4. **SQL/Plan 元数据保持全量注册（不抽样）**：`RegisterSQL` / `RegisterPlan` 在 `top_sql_enabled()` 时**不抽样**。因为 TiKV `ResourceGroupTag` 永不抽样（N9 §6.1a），若元数据跟着抽样，TiKV Top SQL 在 Dashboard 上会出现 `(100 - rate)%` 的低频查询无法反解为 SQL/Plan 文本。
 - **待确认项（`#122`，见 §9 Q1）**：
-  - **方案 1（推荐）**：`top_sql_enabled() && sample_rate > 0` 时，所有语句置 `account_stmt_cpu = true`（慢日志 `Tidb_cpu_time`、`STATEMENTS_SUMMARY.AVG_TIDB_CPU_TIME`、`PROCESSLIST` 始终全量计算），`sample_rate` 仅控制 `sampled_for_topsql`（Top SQL 聚合与外推上报）。
-  - **方案 2**：未采中语句同时置 `account_stmt_cpu = false`（1% 采样时约 99% 慢日志无 `Tidb_cpu_time`）。
+  - **方案 1（推荐）**：`top_sql_enabled() && sample_rate > 0` 时，所有语句置 `account_stmt_cpu = true`（慢日志 `Tidb_cpu_time`、`STATEMENTS_SUMMARY.AVG_TIDB_CPU_TIME`、`PROCESSLIST` 始终全量计算），`sample_rate` 仅控制 `sampled_for_topsql`（Top SQL 聚合与外推上报）。**注意**：若负责人选择方案 1，`#122` 的裁决记录须明确写明**替换 `#116` 中“Statement-level fields appear only for sampled executions”一条**。
+  - **方案 2**：保持 `#116` 原始表述，未采中语句同时置 `account_stmt_cpu = false`（1% 采样时约 99% 慢日志无 `Tidb_cpu_time`）。
 
 ### 4.3 `STATEMENTS_SUMMARY.AVG_TIDB_CPU_TIME` 与慢日志 `Tidb_cpu_time`
 
@@ -290,10 +295,10 @@ Go 中 `KvExecCounter` 在**每次 KV / Coprocessor RPC 发起前**（`kv_exec_c
 
 - `tidb-kv`（rank 5）定义 `pub trait KvExecCounterHook: Send + Sync { fn mark(&self, target: &str); }`，并在 `option::RPCInterceptor` 支持传递 `Arc<dyn KvExecCounterHook>`。
 - `tidb-observe::topsql::stmtstats::KvExecCounter` 实现 `KvExecCounterHook`：内部 `Mutex<HashSet<String>>` + `sample_weight`；外层拦截回调先查 `top_sql_enabled()`，首次命中 `target` 时调用 `stats.add_kv_exec_count(sql_digest, plan_digest, target, weighted_one)`。
-- **全路径覆盖（Slice T-0 `dulao5/client-rust` ~60 行 + `tidb-store` 透传）**：
-  - 注：`crates/store/src/copr/coprocessor.rs:2113-2132` 仅在 `send_req_ctx` 返回 `Ok` 后才得到 `store_addr`，会漏掉失败/重试的 TiKV 请求。因此 **Slice T-0** 在 `dulao5/client-rust` 同时为以下两处增加可选 `rpc_target_observer: Option<Arc<dyn Fn(&str) + Send + Sync>>`（`None` 零开销）：
-    1. `Snapshot` / `Transaction`（`Get` / `BatchGet` / `Scan` 在 `RegionStore` 分发前回调 `region_store.store_address()`）；
-    2. `CopSender::send_with_stale_read`（`client-rust/src/transaction/copr_sender.rs:598` 已有 `region_store.store_address()`，每次 cop 尝试发起前回调）。
+- **全路径覆盖（Slice T-0：独立 `dulao5/client-rust` PR ~60 行 + `tidb-store` 透传）**：
+  - 注：`crates/store/src/copr/coprocessor.rs:2113-2132` 仅在 `send_req_ctx` 返回 `Ok` 后才得到 `store_addr`，会漏掉失败/重试的 TiKV 请求。因此 **Slice T-0** 作为独立 `dulao5/client-rust` PR，在以下两处的**每次重试尝试发起之前**增加可选 `rpc_target_observer: Option<Arc<dyn Fn(&str) + Send + Sync>>`（`None` 零开销），保证失败/重试尝试与 Go `RPCInterceptor` 一样被计入：
+    1. `Snapshot` / `Transaction`（`Get` / `BatchGet` / `Scan` 在 `RegionStore` 每次 RPC 尝试发起前回调 `region_store.store_address()`）；
+    2. `CopSender::send_with_stale_read`（`client-rust/src/transaction/copr_sender.rs:598` 已有 `region_store.store_address()`，每次 cop 重试尝试发起前回调）。
   - `tidb-store` 透传清单（确保无遗漏）：
     1. `crates/sessionctx/src/distsql_ctx.rs:28`（`DistSQLContext` 新增 `kv_exec_counter`）；
     2. `crates/store/src/distsql/mod.rs:200`（实现 `with_sql_kv_exec_counter_interceptor` 替换现有 no-op）与 `copr::Request`；
@@ -307,7 +312,7 @@ Go 中 `KvExecCounter` 在**每次 KV / Coprocessor RPC 发起前**（`kv_exec_c
 | `crates/server/src/conn.rs` `dispatch` | `pkg/server/conn.go:1341-1346, 1385` | **入口**保留已有 `sql_cpu_usages.reset_cpu_times()`（`conn.rs:2100`，不在出口重置以免覆盖 cursor 读）；若 `top_sql_enabled()`：`sql_id = alloc_new_sql_id()`，快照抽样权重并创建 `TopSqlTaskTag`，调 `attach_and_register_process_info(conn_id, sql_id, WeakStmtCpuSink)`；退出时 RAII 摘除 `TopSqlTaskTag` |
 | `crates/server/src/conn.rs` `set_resource_group_tagger_for_multi_stmt_prefetch` & `conn_stmt.rs` `handle_stmt_fetch` | `conn.go:2033-2038`, `conn_stmt.go:541-546` | 若 `top_sql_enabled()`，调 `attach_and_register_sql_info` |
 | `crates/session/src/session.rs` `new` / `close` (`:4692`) / `execute_stmt` (`:4713`) | `session.go:4007, 4071, 2744, 2049` | 创建/持有 `Arc<StatementStats>`；关闭时 `set_finished()`；`execute_stmt` 在 `top_sql_enabled()` 时置 `sc.is_sql_registered = true` 并调 `attach_and_register_sql_info` |
-| `crates/executor/src/adapter.rs` `exec` / `point_get` / `finish_execute_stmt` | `adapter.go:354, 609, 1600, 2219-2273` | 移植 `observe_stmt_begin_for_top_sql`（关闭态跳过 fast plan，非 fast plan 仍挂标签以便中途开启归因；采中才调 `on_execution_begin` 与建 `KvExecCounter`）、`observe_stmt_finished_for_top_sql`；`finish_execute_stmt` 在 `log_slow_query`/`summary_stmt` 前调 `credit_current_stmt_tail_and_seal()` |
+| `crates/executor/src/adapter.rs` `exec` / `point_get` / `finish_execute_stmt` | `adapter.go:354, 609, 1600, 2219-2273` | 移植 `observe_stmt_begin_for_top_sql`（关闭态跳过 fast plan 保证点查 0 分配，非 fast plan 惰性挂载 `TopSqlTaskTag` 便于中途开启归因；**L2 偏差**：Go `adapter.go:2238-2241` 在关闭态仍对非 fast plan 调 `stats.OnExecutionBegin`，Rust 仅在 `top_sql_enabled() && sampled` 时调 `on_execution_begin` 与建 `KvExecCounter`，仅影响开关切换瞬间正在运行的长查询的首次执行计数）、`observe_stmt_finished_for_top_sql`；`finish_execute_stmt` 在 `log_slow_query`/`summary_stmt` 前调 `credit_current_stmt_tail_and_seal()` |
 | `crates/executor/src/internal/exec/executor.rs:507-565` | `internal/exec/executor.go:253-259, 455` | 扩展 `ExecutorStats` 惰性持有注册元数据（仅在非 fast plan 或 Top SQL 开启时填充，**严守 `prepared_point_select_allocs_per_stmt_guardrail` 零额外分配**），激活 `register_sql_and_plan_in_exec_for_top_sql()` |
 | `crates/executor/src/select.rs` `reset_context_of_stmt` / `set_option_for_top_sql` & `prepared.rs` `PrepareExec` | `select.go:1062, 1313`, `prepared.go:135` | `set_option_for_top_sql` 绑定 `o::RPCInterceptor`；`reset_context_of_stmt`（EXECUTE）与 `PrepareExec` 调 `attach_and_register_sql_info` |
 | `crates/sessiontxn/src/isolation/base.rs` | `sessiontxn/isolation/base.go:486, 585` | `set_options_on_txn_active` / 快照初始化透传 `o::RPCInterceptor` |
@@ -327,7 +332,7 @@ Go 中 `KvExecCounter` 在**每次 KV / Coprocessor RPC 发起前**（`kv_exec_c
   - 双缓冲表 + `AtomicI64` 长度计数，每次上报周期整体 `take()` 替换新表，并在 `report_worker` 等待 **100ms** 宽限期再转 proto（对齐 Go `reporter.go:319`）。
   - 容量上限为 `GlobalState.MaxCollect`（默认 `5000`），超限递增 `tidb_topsql_ignored_total{type="ignore_exceed_sql"|"ignore_exceed_plan"}` 并丢弃。
   - **文本上限与编码**：
-    - `normalizedSQL`：`len > 4096` 时按 UTF-8 `floor_char_boundary(4096)` 截断（ASCII 与 Go `[:4096]` 逐字节一致，多字节 UTF-8 避免生成非法 proto3 `string`；该细微差异登记在 `docs/compatibility.md`）。
+    - `normalizedSQL`：`len > 4096` 时按 UTF-8 `floor_char_boundary(4096)` 截断（ASCII 与 Go `[:4096]` 逐字节一致；Go 按原始字节切片可能切碎多字节 UTF-8，而 `rust-protobuf 2.8` 的 `String` 字段要求合法 UTF-8。因该差异在线协议面上可见，在 `T-4` 同时登记为 `docs/testing/rulings.toml` 协议面裁决并由负责人审批，同步记入 `docs/compatibility.md`）。
     - `normalizedPlan`：若 `len(binary_normalized_plan) > 2048`（`MaxBinaryPlanSize`），置 `encoded_normalized_plan = plancodec::compress(binary)`（snappy + base64）；否则调用 `plancodec::decode_normalized_plan(binary)` 并将返回的 `Vec<u8>` 转为 UTF-8 `String` 填入 `normalized_plan`。
 
 ### 6.2 `RemoteTopSQLReporter` 后台任务（`reporter.rs` 20 函数，L1）
@@ -358,7 +363,7 @@ Go 中 `KvExecCounter` 在**每次 KV / Coprocessor RPC 发起前**（`kv_exec_c
     - `/tipb.TopSQLAgent/ReportSQLMeta`
     - `/tipb.TopSQLAgent/ReportPlanMeta`
     - `/tipb.TopSQLAgent/ReportTopSQLRecords`
-  - 正确绑定 sink 取消 token（不复制 Go `single_target.go:199` 使用 `context.Background()` 导致关闭阻塞的缺陷，亦不复制 `single_target.go:342` `err == nil` 打 WARN 日志的缺陷）。
+  - **遵循负责人锚定规则（`go-bug-kept`）**：Go `single_target.go:199` 使用仅带 40s deadline 的 `context.WithDeadline(context.Background(), task.deadline)`（不随 `ds.ctx` 取消，有界于 40s 非致命缺陷）以及 `single_target.go:342` 在 `conn.Close()` 返回 `nil` 时仍记录 WARN 日志（仅日志缺陷，参照 `#1269`）；两者均**非致命缺陷**，按 Go v8.5.8 原样移植并登记为 `go-bug-kept`（在 `T-4` 可按需补建 `upstream-pitfall` issue 留档，不私自修复）。
 
 ### 6.5 Prometheus 指标（`tidb-metrics` + `reporter/metrics.rs`，2 函数，L1）
 
@@ -377,15 +382,14 @@ Go 中 `KvExecCounter` 在**每次 KV / Coprocessor RPC 发起前**（`kv_exec_c
 1. **etcd keys / lease 顺序**：不新增或变更 etcd key。沿用 `tidb-domain` 现有 `/topology/tidb/<ip>:<listening_port>/{info,ttl}` 注册（`status_port` 供 `ng-monitoring` 自动发现）及 `tidb_enable_top_sql` 的 `global_config_name = "enable_resource_metering"`。
 2. **HTTP / gRPC 路由**：
    - Status 端口新增 gRPC 服务端流 `/tipb.TopSQLPubSub/Subscribe`（沿用现有 HTTP/2 + cluster TLS CN 校验）；
-   - Status 端口现有 `POST /settings` 新增 `top_sql_sample_rate=<0..=100>` 表单参数；
    - 客户端可选出向 gRPC（仅当 `[top-sql] receiver-address` 非空）：`/tipb.TopSQLAgent/{ReportSQLMeta,ReportPlanMeta,ReportTopSQLRecords}`（明文 HTTP/2，同 Go）。
 3. **线协议 / 日志与错误格式**：
-   - `tipb.TopSQLSubResponse` / `TopSQLRecord` / `TopSQLRecordItem` / `SQLMeta` / `PlanMeta` 严格符合 `topsql_agent.proto`（`TopSQLRecord`/`SQLMeta`/`PlanMeta` 的 `keyspace_name` 字段为空，UTF-8 安全截断 `<= 4096` 字节，`plan > 2048` 走 snappy+base64 `encoded_normalized_plan`）；
+   - `tipb.TopSQLSubResponse` / `TopSQLRecord` / `TopSQLRecordItem` / `SQLMeta` / `PlanMeta` 严格符合 `topsql_agent.proto`（`TopSQLRecord`/`SQLMeta`/`PlanMeta` 的 `keyspace_name` 字段为空，UTF-8 `floor_char_boundary(4096)` 截断差异登记于 `docs/testing/rulings.toml`，`plan > 2048` 走 snappy+base64 `encoded_normalized_plan`）；
    - 慢日志 `# Tidb_cpu_time:` 与 `STATEMENTS_SUMMARY.AVG_TIDB_CPU_TIME` 在 Top SQL 关闭时为 0/不写出，开启时输出真实窗口分摊值；`datasink` 超限报错文本与 Go 一致（`"too many datasinks"`）。
 4. **资源阈值（内存、时间、并发）**：
    - `MaxSQLTextSize = 4 KiB`、`MaxBinaryPlanSize = 2 KiB`、`maxStmtStatsSize = 1_000_000`、`maxDataSinks = 10`、`maxTsItemsCapacity = 1000`、`DefTiDBTopSQLMaxTimeSeriesCount = 100`（`1..=5000`）、`DefTiDBTopSQLMaxMetaCount = 5000`（`1..=10000`）、`DefTiDBTopSQLReportIntervalSeconds = 60`、`reportTimeout = 40s`、`collectChanBufferSize = 2`、`100ms` 元数据写宽限、运行期窗口 `10ms`。
 5. **Prometheus 指标名称与标签**：3 个指标名、标签值、指数桶与 Go v8.5.8 逐字一致（§6.5）。
-6. **混合集群元数据与系统变量**：`tidb_enable_top_sql`、`tidb_top_sql_max_time_series_count`、`tidb_top_sql_max_meta_count` 已在 `D14.2` 接入跨节点同步；新增 `tidb-rs` 独有 `tidb_top_sql_sample_rate`（手写 overlay 注册，不改 `sysvar_data.rs`，写入 `docs/compatibility.md`）。
+6. **混合集群元数据与系统变量**：`tidb_enable_top_sql`、`tidb_top_sql_max_time_series_count`、`tidb_top_sql_max_meta_count` 已在 `D14.2` 接入跨节点同步；新增 `tidb-rs` 独有 GLOBAL 动态系统变量 `tidb_top_sql_sample_rate`（手写 overlay 注册，不改 `sysvar_data.rs`，持久化在 `mysql.global_variables` 并经 `SysVarCache` 同步，Go 节点自动忽略未知变量名，仅可在 `tidb-rs` 节点执行 `SET GLOBAL`，写入 `docs/testing/rulings.toml` 与 `docs/compatibility.md`，并注明 `< 100` 时 Top SQL 统计为外推估算值）。
 
 ---
 
@@ -395,12 +399,12 @@ Go 中 `KvExecCounter` 在**每次 KV / Coprocessor RPC 发起前**（`kv_exec_c
 
 | 切片 | 仓库 / 改动范围 | 预估非测试行数 | 覆盖 Go 函数 / 消桩 | 必须验证项 |
 |---|---|---:|---|---|
-| **T-0** | `dulao5/client-rust` + `tidb-rs` rev bump | ~60 行 | `KvExecCounter` 底层地址回调（`Snapshot`/`Transaction` + `CopSender::send_with_stale_read`） | `client-rust` mock store 单测验证 `Get`/`BatchGet`/`Scan`/`Coprocessor`（含重试）均在 RPC 发起前上报 `store_address`，`None` 时零分配 |
+| **T-0** | 独立 `dulao5/client-rust` PR + `tidb-rs` rev bump | ~60 行 | `KvExecCounter` 底层地址回调（`Snapshot`/`Transaction` + `CopSender::send_with_stale_read`，**放在每次重试尝试之前**） | `client-rust` mock store 单测验证 `Get`/`BatchGet`/`Scan`/`Coprocessor`（含失败/重试尝试）均在每次 RPC 尝试发起前上报 `store_address`，`None` 时零分配 |
 | **T-1** | `tidb-runtime`（`topsql_cpu.rs` + `slice.rs` + `pool.rs` `on_thread_park` + `blocking.rs`）+ `tidb-metrics`（`topsql.rs`） | ~480 行 | N9 D3 窗口分摊核心 + `BlockingPool` 传播 + 3 个 Prometheus 指标 | `tidb-runtime` 单元测试（关闭态零时钟读、多线程 10ms 分摊、子任务继承、`BlockingPool`、`credit_current_stmt_tail_and_seal` 零系统调用与封存防重、`on_thread_park` 与线程退出刷出）；重跑 `cargo bench -p tidb-runtime --bench cpu_accounting` 与 `poc-session` `prepared_point_select_allocs_per_stmt_guardrail` |
 | **T-2** | `tidb-kv`（`KvExecCounterHook`）+ `tidb-sessionctx`（`stmtctx` & `distsql_ctx` 字段）+ `tidb-observe::topsql::stmtstats` + `tidb-store`（`distsql/mod.rs`、`copr`、`driver/txn/{snapshot,txn_driver}.rs`） | ~650 行 | `stmtstats/` **30/30** 函数 | `tidb-observe` 单元测试（对照 Go `stmtstats_test.go` / `aggregator_test.go` / `kv_exec_count_test.go`：1s 聚合、关闭态泄放、`maxStmtStatsSize` 上限、按 store 去重计数）；`tidb-store` mock store 集成测试覆盖 Coprocessor（含重试）、PointGet、BatchPointGet、Scan 及 `KVSnapshot` 切 tag 重建保留 observer |
 | **T-3** | `tidb-observe::topsql::collector`（公共类型 `SqlCpuTimeRecord`/`Collector`/`ProcessCPUTimeUpdater`）+ `tidb-observe::topsql::reporter`（`datamodel`、`datasink`、`reporter`、`metrics`） | ~850 行 | `reporter/` **67/91** + `metrics` **2/2** | `tidb-observe` 单元测试（对照 Go `datamodel_test.go` / `datasink_test.go` / `reporter_test.go`：Top-N CPU 与网络字节补偿、`get_report_records` 先移 `others` 再 `remove_invalid_plan_record`、保留 `0ms` 条目、`MaxCollect` 超限指标、4KiB UTF-8 截断、2KiB 大计划 snappy+base64 压缩、`DataSink` 注册/注销唯一控制 `TopSQLEnabled()` 与 10 sink 上限） |
-| **T-4** | `tidb-observe::topsql::{mod, collector, pubsub, single_target}` + `tidb-sessionctx`（`TopSQLSampleRate` + 手写 overlay `tidb_top_sql_sample_rate`）+ `docs/testing/rulings.toml`（登记 `tidb_top_sql_sample_rate`，PR 打 **`rs-native-opt`** label） | ~720 行 | `topsql.go` **13/13** + `collector/cpu.go` **15/15** + `pubsub` **10** + `single_target` **14**（Top SQL 库侧 **151/151 全部收敛**） | `create_sql_stats` + `sqlStats.tune()` 全分支单测（空 plan 不占 `s.plans` 槽、0/1/多 plan、保留 0ms）；内存 HTTP/2 `PubSub` 推流 / 40s 超时 / 断流 RAII `Deregister` / `COLLECTOR_TYPE_TOPRU` 拒绝；`SingleTargetDataSink` mock receiver 并发 3 流上报 + `A -> B` 切地址 + `grpc-status` 错误处理；`govec sysvar` 与 `check_rulings.py` 保持 100% 绿 |
-| **T-5** | `tidb-executor` + `tidb-session` + `tidb-server` + `poc-server`（`rpc.rs`, `status.rs`, `main.rs`）+ **移除 `O-2` 临时开关镜像 & 清零 `AVG_TIDB_CPU_TIME` `D14.3` 桩** + `docs/compatibility.md` | ~680 行 | 全链路接线与原子切换；`D14.3` `AVG_TIDB_CPU_TIME` 桩清零 | 1. 单元/集成测试：完整生命周期（`SQLMeta`、`PlanMeta`、`TopSQLRecord`、`Tidb_cpu_time`、`AVG_TIDB_CPU_TIME`、中途开启 Top SQL 惰性注册、采样率 0%/50%/100% 快照权重外推、OFF 态 `prepared_point_select_allocs_per_stmt_guardrail` 零回归）；<br>2. **实机混合集群 Strict E2E**（独立 `tiup playground v8.5.8` + patched TiKV，含真实 `ng-monitoring` 或独立 gRPC 订阅客户端，对比 Go v8.5.8 与 `tidb-rs` 的 `TopSQLSubResponse` 流、`SQLMeta`/`PlanMeta` 解码、`stmt_kv_exec_count`、`Tidb_cpu_time`、`AVG_TIDB_CPU_TIME`、`SingleTargetDataSink`）；<br>3. 真实 TiKV 集群 sysbench 性能复测（`Steal` 与 `NoSteal`，验证关闭态 ≤ 1%、100% 开启态再增 ≤ 1%，兑现 N9 §6.1b / §9 验收预算） |
+| **T-4** | `tidb-observe::topsql::{mod, collector, pubsub, single_target}` + `tidb-sessionctx`（`TopSQLSampleRate` + 手写 overlay GLOBAL 动态 `tidb_top_sql_sample_rate` 及 `SysVarCache` 同步）+ `docs/testing/rulings.toml`（登记 `tidb_top_sql_sample_rate` 与 4 KiB UTF-8 截断协议面裁决，PR 打 **`rs-native-opt`** label） | ~720 行 | `topsql.go` **13/13** + `collector/cpu.go` **15/15** + `pubsub` **10** + `single_target` **14**（Top SQL 库侧 **151/151 全部收敛**；`single_target.go:199,342` 按 `go-bug-kept` 保留） | `create_sql_stats` + `sqlStats.tune()` 全分支单测（空 plan 不占 `s.plans` 槽、0/1/多 plan、保留 0ms）；内存 HTTP/2 `PubSub` 推流 / 40s 超时 / 断流 RAII `Deregister` / `COLLECTOR_TYPE_TOPRU` 拒绝；`SingleTargetDataSink` mock receiver 并发 3 流上报 + `A -> B` 切地址 + `grpc-status` 错误处理；`govec sysvar` 与 `check_rulings.py` 保持 100% 绿 |
+| **T-5** | `tidb-executor` + `tidb-session` + `tidb-server` + `poc-server`（`rpc.rs`, `main.rs`）+ **移除 `O-2` 临时开关镜像 & 清零 `AVG_TIDB_CPU_TIME` `D14.3` 桩** + `docs/compatibility.md` | ~680 行 | 全链路接线与原子切换；`D14.3` `AVG_TIDB_CPU_TIME` 桩清零 | 1. 单元/集成测试：完整生命周期（`SQLMeta`、`PlanMeta`、`TopSQLRecord`、`Tidb_cpu_time`、`AVG_TIDB_CPU_TIME`、中途开启 Top SQL 惰性注册、采样率 0%/50%/100% 快照权重外推、OFF 态 `prepared_point_select_allocs_per_stmt_guardrail` 零回归）；<br>2. **实机混合集群 Strict E2E**（独立 `tiup playground v8.5.8` + patched TiKV，含真实 `ng-monitoring` 或独立 gRPC 订阅客户端，对比 Go v8.5.8 与 `tidb-rs` 的 `TopSQLSubResponse` 流、`SQLMeta`/`PlanMeta` 解码、`stmt_kv_exec_count`、`Tidb_cpu_time`、`AVG_TIDB_CPU_TIME`、`SingleTargetDataSink`）；<br>3. 真实 TiKV 集群 sysbench 性能复测（`Steal` 与 `NoSteal`，验证关闭态 ≤ 1%、100% 开启态再增 ≤ 1%，兑现 N9 §6.1b / §9 验收预算） |
 
 > **收口里程碑**：`T-0`–`T-5` 完成后，Top SQL 部分 151/151 函数全部闭环、TiDB Dashboard / `ng-monitoring` 完整可用，随后继续编写并实施 Part 2（`stmtsummary/v2`）与 Part 3（`TRACE` / `TARGET='debug'`），最终关闭 `D14.3`。
 
@@ -410,7 +414,7 @@ Go 中 `KvExecCounter` 在**每次 KV / Coprocessor RPC 发起前**（`kv_exec_c
 
 | # | 议题 | 结论 / 建议方案 | 状态 |
 |---|---|---|---|
-| **Q1** | **`#122`**：当 `top_sql_enabled() && tidb_top_sql_sample_rate < 100` 时，`Tidb_cpu_time`（慢日志 / `STATEMENTS_SUMMARY.AVG_TIDB_CPU_TIME` / `PROCESSLIST`）是否仍全量计算？ | **建议选方案 1**：Top SQL 开启时始终全量计算语句级 `Tidb_cpu_time`（100% 窗口分摊上界已测 ≤ 0.66%，尾段折算 0 系统调用）；`tidb_top_sql_sample_rate` 仅作用于 Top SQL 聚合与外推上报。避免 1% 采样时 99% 慢日志丢失 TiDB CPU。 | **待负责人回复（Maya 已上呈 `#122`）** |
-| **Q2** | `tidb_top_sql_sample_rate` 的值域、只读节点热更新方式与治理登记（§4.2） | 浮点百分比 `0.0..=100.0`（默认 `100.0`），通过手写 overlay 注册（不改生成的 `sysvar_data.rs`/`types_gen.rs`），支持启动配置 `[top-sql] sample-rate` + 状态端口 `POST /settings`（`top_sql_sample_rate=...`）零重启热更新 + SQL 层只读可见（`SELECT @@tidb_top_sql_sample_rate`）；实现切片 PR（`T-4`）须打 **`rs-native-opt`** label，并在 `docs/testing/rulings.toml`（引用 `N9` / `#116` 批准）及 `docs/compatibility.md` 登记。 | **Maya 已同意（2026-12-20）** |
-| **Q3** | `TopSQLEnabled()` 开关控制权（§4.1） | 严格回归 Go `datasink.go:88/104`（仅由 `DataSinkRegisterer` 注册/注销驱动），在 `T-5` 随 `poc-server` 上线原子移除 `D14.2 O-2` 的 `sync_readonly_memory_globals` 临时镜像及 `AVG_TIDB_CPU_TIME` 桩。 | **Maya 已同意（2026-12-20，对齐 Lucky `#1349` 建议）** |
-| **Q4** | 遗留推模式 `SingleTargetDataSink`（`[top-sql] receiver-address`，14 函数）是否一并移植？ | **一并移植（T-4）**：Go v8.5.8 已有组件，复用 `hyper` HTTP/2 客户端约 200 行，既使 `pkg/util/topsql` 151/151 全量收敛，也便于离线/单节点 E2E 测试。 | **Maya 已同意（2026-12-20）** |
+| **Q1** | **`#122`**：当 `top_sql_enabled() && tidb_top_sql_sample_rate < 100` 时，`Tidb_cpu_time`（慢日志 / `STATEMENTS_SUMMARY.AVG_TIDB_CPU_TIME` / `PROCESSLIST`）是否仍全量计算？ | **建议选方案 1**：Top SQL 开启时始终全量计算语句级 `Tidb_cpu_time`（100% 窗口分摊上界已测 ≤ 0.66%，尾段折算 0 系统调用）；`tidb_top_sql_sample_rate` 仅作用于 Top SQL 聚合与外推上报。若负责人选方案 1，`#122` 的裁决记录须明确写明**替换 `#116` 中“Statement-level fields appear only for sampled executions”一条**。 | **待负责人回复（Maya 已上呈 `#122`）** |
+| **Q2** | `tidb_top_sql_sample_rate` 的表面形式、混部行为与治理登记（§4.2） | 严格按 `#116` 实现为 **`ScopeGlobal` 动态系统变量**（`TypeFloat` `0.0..=100.0`，默认 `100.0`，通过手写 overlay 注册、不改 `sysvar_data.rs`），由 `SET GLOBAL` 设置并持久化在 `mysql.global_variables`，所有 `tidb-rs` 节点经 `SysVarCache` 同步（不设单节点 config / `POST /settings` 通道）；混部下 Go 节点忽略未知变量名，仅可在 `tidb-rs` 节点执行 `SET GLOBAL`。实现切片 PR（`T-4`）须打 **`rs-native-opt`** label，并在 `docs/testing/rulings.toml`（引用 `N9` / `#116` 批准）及 `docs/compatibility.md`（注明 `< 100` 为外推估算值）登记。 | **Maya 已更正并确认（2026-12-20，与 Lucky 对齐 `#116`）** |
+| **Q3** | `TopSQLEnabled()` 开关控制权（§4.1） | 严格回归 Go `datasink.go:88/104`（仅由 `DataSinkRegisterer` 注册/注销驱动），在 `T-5` 随 `poc-server` 上线原子移除 `D14.2 O-2` 的 `sync_readonly_memory_globals` 临时镜像及 `AVG_TIDB_CPU_TIME` 桩。 | **Maya / Lucky 均已同意（2026-12-20）** |
+| **Q4** | 遗留推模式 `SingleTargetDataSink`（`[top-sql] receiver-address`，14 函数）是否一并移植？ | **一并移植（T-4）**：Go v8.5.8 已有组件，复用 `hyper` HTTP/2 客户端约 200 行，使 `pkg/util/topsql` 151/151 全量收敛；`single_target.go:199,342` 两个非致命 Go 缺陷按 `go-bug-kept` 保留。 | **Maya / Lucky 均已同意（2026-12-20）** |
