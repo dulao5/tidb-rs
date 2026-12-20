@@ -1502,11 +1502,7 @@ mod tests {
         fn kill_cancel(&self) -> tidb_runtime::cancel::KillCancel {
             self.0.kill_cancel()
         }
-        fn process_info_slot(
-            &self,
-        ) -> Arc<
-            tidb_server::driver::QueryCtxArcSwapOption<tidb_sessionctx::session_mgr::ProcessInfo>,
-        > {
+        fn process_info_slot(&self) -> Arc<tidb_server::driver::QueryCtxProcessInfoSlot> {
             self.0.process_info_slot()
         }
         fn in_txn(&self) -> bool {
@@ -1572,6 +1568,12 @@ mod tests {
         }
         fn as_tidb_session_mut(&mut self) -> Option<&mut Session> {
             self.0.as_tidb_session_mut()
+        }
+        fn set_dispatch_time(&mut self, instant: std::time::Instant, sys: std::time::SystemTime) {
+            self.0.set_dispatch_time(instant, sys);
+        }
+        fn clear_dispatch_time(&mut self) {
+            self.0.clear_dispatch_time();
         }
         fn set_process_info(
             &mut self,

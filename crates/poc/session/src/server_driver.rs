@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::contextutil::{SQLWarn, WarnLevelWarning};
@@ -2135,7 +2134,7 @@ impl QueryCtx for PocSessionCtx {
         true
     }
 
-    fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
+    fn process_info_slot(&self) -> Arc<tidb_sessionctx::session_mgr::ProcessInfoSlot> {
         Arc::clone(&self.session.state.ctrl.process_info)
     }
 
@@ -2459,6 +2458,20 @@ impl QueryCtx for PocSessionCtx {
     fn set_command_value(&mut self, cmd: u8) {
         if let Some(se) = self.as_tidb_session_mut() {
             se.set_command_value(cmd);
+        }
+    }
+
+    fn set_dispatch_time(&mut self, instant: std::time::Instant, sys: std::time::SystemTime) {
+        self.session.state.dispatch_sys_time = Some(sys);
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.set_dispatch_time(instant, sys);
+        }
+    }
+
+    fn clear_dispatch_time(&mut self) {
+        self.session.state.dispatch_sys_time = None;
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.clear_dispatch_time();
         }
     }
 
@@ -5239,6 +5252,16 @@ mod tests {
             }
             fn in_txn(&self) -> bool {
                 self.0.in_txn()
+            }
+            fn set_dispatch_time(
+                &mut self,
+                instant: std::time::Instant,
+                sys: std::time::SystemTime,
+            ) {
+                self.0.set_dispatch_time(instant, sys)
+            }
+            fn clear_dispatch_time(&mut self) {
+                self.0.clear_dispatch_time()
             }
             fn set_process_info(&mut self, s: &str, t: std::time::SystemTime, c: u8, ts: u64) {
                 self.0.set_process_info(s, t, c, ts)

@@ -1452,6 +1452,16 @@ impl StatementContext {
         lock(&self.table_ids).clone()
     }
 
+    /// Copies TableIDs into `dst`, reusing its buffer when unchanged or sized.
+    // glue: D16.1 Item 1 zero-alloc copy for in-place ProcessInfo reuse
+    pub fn copy_table_ids_into(&self, dst: &mut Vec<i64>) {
+        let src = lock(&self.table_ids);
+        if dst.as_slice() != src.as_slice() {
+            dst.clear();
+            dst.extend_from_slice(&src);
+        }
+    }
+
     /// Appends to TableIDs (Go `sc.TableIDs = append(sc.TableIDs, id)`).
     // glue: accessor of the TableIDs field (locked, see the field)
     pub fn append_table_id(&self, id: i64) {
@@ -1474,6 +1484,16 @@ impl StatementContext {
     // glue: accessor of the IndexNames field (locked, see the field)
     pub fn index_names(&self) -> Vec<String> {
         lock(&self.index_names).clone()
+    }
+
+    /// Copies IndexNames into `dst`, reusing its buffer when unchanged or sized.
+    // glue: D16.1 Item 1 zero-alloc copy for in-place ProcessInfo reuse
+    pub fn copy_index_names_into(&self, dst: &mut Vec<String>) {
+        let src = lock(&self.index_names);
+        if dst.as_slice() != src.as_slice() {
+            dst.clear();
+            dst.extend(src.iter().cloned());
+        }
     }
 
     /// Appends to IndexNames (Go `sc.IndexNames = append(sc.IndexNames, name)`).

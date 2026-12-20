@@ -114,7 +114,7 @@ struct KillCleanupGuard<'a> {
 impl Drop for KillCleanupGuard<'_> {
     fn drop(&mut self) {
         if let Some(ctrl) = self.ctrl {
-            ctrl.killer.is_connection_alive.store(None);
+            ctrl.killer.set_connection_alive_probe(None);
             ctrl.killer
                 .in_write_result_set
                 .store(false, Ordering::SeqCst);
@@ -152,7 +152,8 @@ fn install_connection_alive<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 ) {
     if let Some(ctrl) = ctrl {
         let probe = io.is_connection_alive_probe();
-        ctrl.killer.is_connection_alive.store(Some(Arc::new(probe)));
+        ctrl.killer
+            .set_connection_alive_probe(Some(Arc::new(probe)));
     }
 }
 

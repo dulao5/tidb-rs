@@ -10839,3 +10839,160 @@ async fn admin_show_slow_end_to_end_records_and_queries_domain() {
     assert_eq!(top_all[0][0], "SELECT 99 AS o4a_internal_probe");
     assert_eq!(top_all[1][0], "SELECT 1 AS o4a_user_probe");
 }
+
+/// D16.1 PR-2 (Item 1): verifies all 3 Go `session.go:1464-1481` `SetProcessInfo` carry-over
+/// and reset rules on BOTH the in-place `Arc::get_mut` reuse fast path (`strong_count == 1`)
+/// and the COW fallback path (while a reader holds an `Arc<ProcessInfo>` snapshot clone).
+#[test]
+fn d161_set_process_info_carryover_reset_rules_in_place_and_cow() {
+    use std::time::{Duration, SystemTime};
+
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_001);
+    let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_002);
+    let t3 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_003);
+    let log_t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_010);
+    let txn_log_t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_020);
+
+    // Seed initial ProcessInfo inside txn 100.
+    s.vars_mut().state.txn_ctx.start_ts = 100;
+    s.set_process_info("SELECT 1", t1, tidb_base::mysql::ComQuery, 0);
+    let ptr_initial = {
+        let snap = s.core().show_process_info().expect("initial pi");
+        snap.expensive_log_time.store(Some(log_t1));
+        snap.expensive_txn_log_time.store(Some(txn_log_t1));
+        assert_eq!(snap.time, t1);
+        Arc::as_ptr(&snap)
+    };
+
+    // 1. In-place fast path (strong_count == 1): same (info, command) and same txn 100.
+    //    - Rule (a): expensive_log_time MUST reset to None.
+    //    - Rule (b): expensive_txn_log_time MUST carry over (cur_txn_start_ts == 100 != 0).
+    //    - Rule (c): time MUST carry over (info & command match).
+    s.set_process_info("SELECT 1", t2, tidb_base::mysql::ComQuery, 0);
+    let ptr_reused = {
+        let snap = s.core().show_process_info().expect("in-place pi");
+        assert_eq!(
+            Arc::as_ptr(&snap),
+            ptr_initial,
+            "unique Arc<ProcessInfo> must reuse allocation in place"
+        );
+        assert_eq!(snap.expensive_log_time.load(), None);
+        assert_eq!(snap.expensive_txn_log_time.load(), Some(txn_log_t1));
+        assert_eq!(snap.time, t1);
+        snap.expensive_log_time.store(Some(log_t1));
+        Arc::as_ptr(&snap)
+    };
+
+    // 2. In-place fast path: different SQL, same txn 100 -> time updates, txn_log_time kept,
+    //    expensive_log_time reset.
+    s.set_process_info("SELECT 2", t2, tidb_base::mysql::ComQuery, 0);
+    {
+        let snap = s.core().show_process_info().expect("in-place sql change");
+        assert_eq!(Arc::as_ptr(&snap), ptr_reused);
+        assert_eq!(snap.time, t2);
+        assert_eq!(snap.expensive_log_time.load(), None);
+        assert_eq!(snap.expensive_txn_log_time.load(), Some(txn_log_t1));
+    }
+
+    // 3. In-place fast path: switching to txn 200 -> expensive_txn_log_time MUST reset.
+    s.vars_mut().state.txn_ctx.start_ts = 200;
+    s.set_process_info("SELECT 2", t3, tidb_base::mysql::ComQuery, 0);
+    {
+        let snap = s.core().show_process_info().expect("in-place txn switch");
+        assert_eq!(Arc::as_ptr(&snap), ptr_reused);
+        assert_eq!(snap.time, t2, "same (info, command) keeps time");
+        assert_eq!(snap.cur_txn_start_ts, 200);
+        assert_eq!(snap.expensive_txn_log_time.load(), None);
+        // Set both timestamps again for COW check below.
+        snap.expensive_log_time.store(Some(log_t1));
+        snap.expensive_txn_log_time.store(Some(txn_log_t1));
+    }
+
+    // 4. COW fallback path (strong_count > 1): hold an outstanding snapshot clone while updating.
+    let held = s.core().show_process_info().expect("held snapshot");
+    s.set_process_info("SELECT 2", t3, tidb_base::mysql::ComStmtExecute, 50);
+    let after_cow = s.core().show_process_info().expect("cow snapshot");
+    assert!(
+        !Arc::ptr_eq(&held, &after_cow),
+        "held snapshot must trigger COW without mutating reader's Arc"
+    );
+    // Held snapshot remains intact.
+    assert_eq!(held.command, tidb_base::mysql::ComQuery);
+    assert_eq!(held.time, t2);
+    assert_eq!(held.expensive_log_time.load(), Some(log_t1));
+    // New COW snapshot follows all 3 rules (command changed -> time = t3; same txn 200 -> kept;
+    // expensive_log_time -> None).
+    assert_eq!(after_cow.command, tidb_base::mysql::ComStmtExecute);
+    assert_eq!(after_cow.time, t3);
+    assert_eq!(after_cow.max_execution_time, 50);
+    assert_eq!(after_cow.expensive_log_time.load(), None);
+    assert_eq!(after_cow.expensive_txn_log_time.load(), Some(txn_log_t1));
+
+    // 5. cur_txn_start_ts == 0 must NEVER carry expensive_txn_log_time across non-txn calls.
+    drop(held);
+    drop(after_cow);
+    s.vars_mut().state.txn_ctx.start_ts = 0;
+    s.set_process_info("SELECT 3", t3, tidb_base::mysql::ComQuery, 0);
+    {
+        let snap = s.core().show_process_info().expect("zero txn pi");
+        assert_eq!(snap.cur_txn_start_ts, 0);
+        assert_eq!(snap.expensive_txn_log_time.load(), None);
+        snap.expensive_txn_log_time.store(Some(txn_log_t1));
+    }
+    s.set_process_info("SELECT 4", t3, tidb_base::mysql::ComQuery, 0);
+    let snap_after_zero = s.core().show_process_info().expect("zero txn pi 2");
+    assert_eq!(snap_after_zero.expensive_txn_log_time.load(), None);
+}
+
+/// D16.1 PR-2 (Item 1): concurrent writer (`set_process_info`) + 4 readers (`load_full`)
+/// exercising both in-place `Arc::get_mut` and COW paths without torn reads or panics.
+#[test]
+fn d161_process_info_slot_concurrent_in_place_and_cow_stress() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, SystemTime};
+
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    let slot = s.process_info_slot();
+    let done = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let sl = Arc::clone(&slot);
+        let d = Arc::clone(&done);
+        readers.push(std::thread::spawn(move || {
+            let mut seen = 0usize;
+            while !d.load(Ordering::Acquire) {
+                if let Some(pi) = sl.load_full() {
+                    assert!(
+                        pi.info.is_empty() || pi.info.starts_with("SELECT "),
+                        "unexpected torn sql: {:?}",
+                        pi.info
+                    );
+                    seen += 1;
+                }
+            }
+            seen
+        }));
+    }
+
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for i in 0..4_000u64 {
+        s.vars_mut().state.txn_ctx.start_ts = (i / 10) + 1;
+        let sql = if i % 2 == 0 {
+            "SELECT k FROM tc WHERE id = ?"
+        } else {
+            ""
+        };
+        let cmd = if i % 2 == 0 {
+            tidb_base::mysql::ComStmtExecute
+        } else {
+            tidb_base::mysql::ComSleep
+        };
+        s.set_process_info(sql, base + Duration::from_millis(i), cmd, i % 100);
+    }
+    done.store(true, Ordering::Release);
+    let total_reads: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
+    assert!(total_reads > 0);
+}

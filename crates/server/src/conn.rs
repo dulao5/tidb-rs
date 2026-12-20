@@ -65,20 +65,18 @@ pub const CONN_STATUS_SHUTDOWN: i32 = 2;
 /// Connection status: notified by server (`KILL CONNECTION` / drain) to close.
 pub const CONN_STATUS_WAIT_SHUTDOWN: i32 = 3;
 
-/// Zero-alloc RAII guard restoring `SqlKiller.is_connection_alive` on drop.
+/// Zero-alloc RAII guard toggling `SqlKiller` connection-alive probing on enter/drop
+/// without per-query `ArcSwapOption::store` cross-core coordination (D16.1 Item 1, `rs-native-opt`).
 pub(crate) struct ConnectionAliveGuard {
     killer: Arc<SqlKiller>,
-    probe: Arc<AliveFn>,
+    prev_enabled: bool,
 }
 
 impl Drop for ConnectionAliveGuard {
-    // glue: restore is_connection_alive probe on exit, error, cancel, or unwind
+    // glue: restore alive_probe_enabled flag on exit, error, cancel, or unwind
     fn drop(&mut self) {
-        let current = self.killer.is_connection_alive.load();
-        if let Some(cur) = current.as_ref()
-            && Arc::ptr_eq(cur, &self.probe)
-        {
-            self.killer.is_connection_alive.store(None);
+        if !self.prev_enabled {
+            self.killer.set_alive_probe_enabled(false);
         }
     }
 }
@@ -155,6 +153,7 @@ pub struct ClientConn {
     /// (`SetAlloc` / `ClearAlloc`).
     pub(crate) chunk_alloc: Arc<dyn tidb_chunk::alloc::Allocator>,
     cached_alive_probe: Option<Arc<AliveFn>>,
+    installed_alive_killer_ptr: usize,
     reusable_dispatch_cancel: Option<CancellationToken>,
     fallback_finish_cancel: Option<Arc<ChildToken>>,
     conn_ctrl_static_synced: AtomicBool,
@@ -289,6 +288,15 @@ pub fn err_str_for_log(err: &Error, redact_mode: &str) -> Vec<u8> {
     }
 }
 
+impl Drop for ClientConn {
+    // glue: clear persistent SqlKiller connection-alive probe when ClientConn drops
+    fn drop(&mut self) {
+        if let Some(ctx) = self.ctx.as_ref() {
+            ctx.sql_killer().install_connection_alive_probe(None);
+        }
+    }
+}
+
 /// Idempotently closes `cc`, releasing its connection ID, closing the underlying transport,
 /// decrementing `tidb_server_connections{resource_group}`, and closing its `QueryCtx`.
 // go: closeConn L1
@@ -304,6 +312,11 @@ pub fn close_conn(cc: &mut ClientConn) -> Result<(), Error> {
     }
     // Drop PacketIO before closing BufferedReadConn so the write half disconnects immediately.
     cc.pkt = None;
+    if let Some(ctx) = cc.ctx.as_ref() {
+        ctx.sql_killer().install_connection_alive_probe(None);
+    }
+    cc.cached_alive_probe = None;
+    cc.installed_alive_killer_ptr = 0;
     if let Some(buf_conn) = cc.buf_read_conn.as_ref()
         && let Err(io_err) = buf_conn.close()
     {
@@ -448,6 +461,7 @@ impl ClientConn {
             stmt_args: Vec::new(),
             chunk_alloc: tidb_chunk::alloc::new_allocator(),
             cached_alive_probe: None,
+            installed_alive_killer_ptr: 0,
             reusable_dispatch_cancel: None,
             fallback_finish_cancel: None,
             conn_ctrl_static_synced: AtomicBool::new(false),
@@ -501,6 +515,10 @@ impl ClientConn {
     /// Replaces the attached [`QueryCtx`].
     // go: clientConn.SetCtx L1
     pub fn set_ctx(&mut self, ctx: Option<Box<dyn QueryCtx>>) {
+        if let Some(old_ctx) = self.ctx.as_ref() {
+            old_ctx.sql_killer().install_connection_alive_probe(None);
+        }
+        self.installed_alive_killer_ptr = 0;
         self.ctx = ctx;
         self.rs_encoder = None;
         self.input_decoder = None;
@@ -2060,6 +2078,9 @@ impl ClientConn {
         self.clear_shadow_state();
         let now_instant = Instant::now();
         let now_sys = SystemTime::now();
+        if let Some(ctx) = self.ctx.as_deref_mut() {
+            ctx.set_dispatch_time(now_instant, now_sys);
+        }
         let in_txn = self
             .ctx
             .as_ref()
@@ -2200,12 +2221,16 @@ impl ClientConn {
             )),
         };
 
+        let mut end_instant = None;
         if let Some(ctx) = self.ctx.as_deref_mut() {
+            ctx.clear_dispatch_time();
             if matches!(
                 cmd,
                 mysql::ComQuery | mysql::ComStmtExecute | COM_SHADOW_EXEC
             ) {
-                ctx.command_done(now_instant.elapsed());
+                let end = Instant::now();
+                ctx.command_done(end.saturating_duration_since(now_instant));
+                end_instant = Some(end);
             }
             ctx.set_process_info("", now_sys, mysql::ComSleep, 0);
             ctx.reset_packet_bytes();
@@ -2215,7 +2240,7 @@ impl ClientConn {
         {
             self.reusable_dispatch_cancel = Some(tok);
         }
-        self.last_active = Instant::now();
+        self.last_active = end_instant.unwrap_or_else(Instant::now);
         res
     }
 
@@ -3016,33 +3041,44 @@ impl ClientConn {
                 None => Arc::new(Box::new(|| true) as AliveFn),
             },
         };
-        killer.is_connection_alive.store(Some(Arc::clone(&probe)));
+        killer.set_connection_alive_probe(Some(Arc::clone(&probe)));
         Box::new(move || {
             let current = killer.is_connection_alive.load();
             if let Some(cur) = current.as_ref()
                 && Arc::ptr_eq(cur, &probe)
             {
-                killer.is_connection_alive.store(None);
+                killer.set_connection_alive_probe(None);
             }
         })
     }
 
-    // glue: zero-alloc installation of cached connection-alive probe returning stack guard
+    // glue: one-time probe install + zero-CAS AtomicBool guard activation (D16.1 Item 1, rs-native-opt)
     pub(crate) fn install_connection_alive_guard(&mut self) -> Option<ConnectionAliveGuard> {
         let killer = self.ctx.as_ref()?.sql_killer();
-        let probe = match self.cached_alive_probe.as_ref() {
-            Some(p) => Arc::clone(p),
-            None => {
-                let p = match self.buf_read_conn.as_ref() {
-                    Some(conn) => Arc::new(conn.is_alive_probe()),
-                    None => Arc::new(Box::new(|| true) as AliveFn),
-                };
-                self.cached_alive_probe = Some(Arc::clone(&p));
-                p
-            }
-        };
-        killer.is_connection_alive.store(Some(Arc::clone(&probe)));
-        Some(ConnectionAliveGuard { killer, probe })
+        let killer_ptr = Arc::as_ptr(&killer) as usize;
+        if self.cached_alive_probe.is_none()
+            || self.installed_alive_killer_ptr != killer_ptr
+            || killer.is_connection_alive.load().is_none()
+        {
+            let probe = match self.cached_alive_probe.as_ref() {
+                Some(p) => Arc::clone(p),
+                None => {
+                    let p = match self.buf_read_conn.as_ref() {
+                        Some(conn) => Arc::new(conn.is_alive_probe()),
+                        None => Arc::new(Box::new(|| true) as AliveFn),
+                    };
+                    self.cached_alive_probe = Some(Arc::clone(&p));
+                    p
+                }
+            };
+            killer.install_connection_alive_probe(Some(probe));
+            self.installed_alive_killer_ptr = killer_ptr;
+        }
+        let prev_enabled = killer.enable_alive_probe();
+        Some(ConnectionAliveGuard {
+            killer,
+            prev_enabled,
+        })
     }
 
     /// Returns whether the underlying connection is still alive (treating unknown `-1` as alive).
@@ -3117,19 +3153,15 @@ impl ClientConn {
                 }
                 return (false, self.flush(stmt_detail).await);
             }
-            let (retryable, res) = self
-                .write_chunks_with_cancel(
-                    rs,
-                    binary,
-                    server_status,
-                    stmt_detail.as_deref_mut(),
-                    Some(&finish_tok),
-                )
-                .await;
-            if let Err(err) = res {
-                return (retryable, Err(err));
-            }
-            (false, self.flush(stmt_detail).await)
+            self.write_chunks_with_cancel(
+                rs,
+                binary,
+                server_status,
+                stmt_detail,
+                Some(&finish_tok),
+                true,
+            )
+            .await
         })
         .await;
 
@@ -3237,7 +3269,7 @@ impl ClientConn {
         server_status: u16,
         stmt_detail: Option<&mut StmtExecDetails>,
     ) -> (bool, Result<(), Error>) {
-        self.write_chunks_with_cancel(rs, binary, server_status, stmt_detail, None)
+        self.write_chunks_with_cancel(rs, binary, server_status, stmt_detail, None, false)
             .await
     }
 
@@ -3249,13 +3281,16 @@ impl ClientConn {
         server_status: u16,
         mut stmt_detail: Option<&mut StmtExecDetails>,
         finish_tok: Option<&ChildToken>,
+        flush_after_eof: bool,
     ) -> (bool, Result<(), Error>) {
         if let Some(direct) = rs.as_direct_row_source() {
             if let Err(err) = self.check_kill_boundary(finish_tok) {
                 return (true, Err(err));
             }
             let mut data = self.take_write_buf();
-            let start_meta = stmt_detail.as_ref().map(|_| Instant::now());
+            // Merge adjacent column-metadata + row-encoding timing spans into one pair
+            // (D16.1 Item 1, rs-native-opt), keeping `rs.finish` outside the timed span.
+            let start_write = stmt_detail.as_ref().map(|_| Instant::now());
             let (bytes_out, meta_res) = Self::write_column_info_parts(
                 &mut self.pkt,
                 self.shadow_sink.as_deref_mut(),
@@ -3273,26 +3308,13 @@ impl ClientConn {
             }
             if self.capability & mysql::ClientDeprecateEOF == 0 && self.shadow_sink.is_none() {
                 self.restore_write_buf(data);
-                if let Err(err) = self
-                    .write_eof(server_status, stmt_detail.as_deref_mut())
-                    .await
-                {
+                if let Err(err) = self.write_eof(server_status, None).await {
                     return (false, Err(err));
                 }
                 data = self.take_write_buf();
             }
-            if let (Some(detail), Some(s)) = (stmt_detail.as_deref_mut(), start_meta) {
-                detail.write_sql_resp_duration = detail
-                    .write_sql_resp_duration
-                    .saturating_add(i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX));
-            }
 
             let total_rows = direct.num_rows();
-            let start_rows = if total_rows > 0 {
-                stmt_detail.as_ref().map(|_| Instant::now())
-            } else {
-                None
-            };
             for row_idx in 0..total_rows {
                 if row_idx > 0
                     && row_idx % 1024 == 0
@@ -3321,7 +3343,7 @@ impl ClientConn {
                 }
             }
             self.restore_write_buf(data);
-            if let (Some(detail), Some(s)) = (stmt_detail.as_deref_mut(), start_rows) {
+            if let (Some(detail), Some(s)) = (stmt_detail.as_deref_mut(), start_write) {
                 detail.write_sql_resp_duration = detail
                     .write_sql_resp_duration
                     .saturating_add(i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX));
@@ -3338,18 +3360,20 @@ impl ClientConn {
                 direct.clear_closed();
             }
             let start_eof = stmt_detail.as_ref().map(|_| Instant::now());
-            if let Err(err) = self
-                .write_eof(server_status, stmt_detail.as_deref_mut())
-                .await
-            {
+            if let Err(err) = self.write_eof(server_status, None).await {
                 return (false, Err(err));
             }
+            let flush_res = if flush_after_eof {
+                self.flush(None).await
+            } else {
+                Ok(())
+            };
             if let (Some(detail), Some(s)) = (stmt_detail, start_eof) {
                 detail.write_sql_resp_duration = detail
                     .write_sql_resp_duration
                     .saturating_add(i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX));
             }
-            return (false, Ok(()));
+            return (false, flush_res);
         }
 
         let mut data = self.take_write_buf();
@@ -3395,10 +3419,18 @@ impl ClientConn {
                 }
             }
 
+            // Coalesce adjacent column-metadata + first-chunk row writes into a single
+            // `Instant::now()` pair (D16.1 Item 1, rs-native-opt).
+            let row_count = req.num_rows();
+            let start = if !got_column_info || row_count > 0 {
+                stmt_detail.as_ref().map(|_| Instant::now())
+            } else {
+                None
+            };
+
             if !got_column_info {
                 // We need to call Next before we get columns.
                 // Otherwise, we will get incorrect columns info.
-                let start = stmt_detail.as_ref().map(|_| Instant::now());
                 let cols_res = {
                     let cols_slice = {
                         let Some(ctx_ref) = self.ctx.as_deref() else {
@@ -3432,29 +3464,24 @@ impl ClientConn {
                 if self.capability & mysql::ClientDeprecateEOF == 0 && self.shadow_sink.is_none() {
                     // Metadata only needs EOF marker for old clients without ClientDeprecateEOF.
                     self.restore_write_buf(data);
-                    if let Err(err) = self
-                        .write_eof(server_status, stmt_detail.as_deref_mut())
-                        .await
-                    {
+                    if let Err(err) = self.write_eof(server_status, None).await {
                         return (false, Err(err));
                     }
                     data = self.take_write_buf();
                 }
+                got_column_info = true;
+            }
+
+            if row_count == 0 {
                 if let (Some(detail), Some(s)) = (stmt_detail.as_deref_mut(), start) {
                     detail.write_sql_resp_duration = detail
                         .write_sql_resp_duration
                         .saturating_add(i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX));
                 }
-                got_column_info = true;
-            }
-
-            let row_count = req.num_rows();
-            if row_count == 0 {
                 break;
             }
             first_next = false;
 
-            let start = stmt_detail.as_ref().map(|_| Instant::now());
             for i in 0..row_count {
                 data.truncate(4);
                 let dump_res = {
@@ -3511,18 +3538,20 @@ impl ClientConn {
         }
 
         let start = stmt_detail.as_ref().map(|_| Instant::now());
-        if let Err(err) = self
-            .write_eof(server_status, stmt_detail.as_deref_mut())
-            .await
-        {
+        if let Err(err) = self.write_eof(server_status, None).await {
             return (false, Err(err));
         }
+        let flush_res = if flush_after_eof {
+            self.flush(None).await
+        } else {
+            Ok(())
+        };
         if let (Some(detail), Some(s)) = (stmt_detail, start) {
             detail.write_sql_resp_duration = detail
                 .write_sql_resp_duration
                 .saturating_add(i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX));
         }
-        (false, Ok(()))
+        (false, flush_res)
     }
 
     /// Writes up to `fetch_size` binary-protocol rows from a server-side [`crate::cursor::CursorResultSet`]
@@ -3814,7 +3843,11 @@ impl ClientConn {
     /// attach or preserving the packet sequence number when replacing it (e.g. TLS upgrade).
     // go: clientConn.setConn L1
     pub fn set_conn(&mut self, conn: Arc<BufferedReadConn>) {
+        if let Some(ctx) = self.ctx.as_ref() {
+            ctx.sql_killer().install_connection_alive_probe(None);
+        }
         self.cached_alive_probe = None;
+        self.installed_alive_killer_ptr = 0;
         self.buf_read_conn = Some(Arc::clone(&conn));
         match self.pkt.as_mut() {
             None => {
@@ -3834,7 +3867,11 @@ impl ClientConn {
     /// the negotiated [`TlsConnectionState`].
     // go: clientConn.upgradeToTLS L1
     pub async fn upgrade_to_tls(&mut self, tls_cfg: Arc<TlsServerConfig>) -> Result<(), Error> {
+        if let Some(ctx) = self.ctx.as_ref() {
+            ctx.sql_killer().install_connection_alive_probe(None);
+        }
         self.cached_alive_probe = None;
+        self.installed_alive_killer_ptr = 0;
         let pkt_conn = self.pkt.as_mut().and_then(|p| p.take_conn_for_upgrade());
         let conn = self
             .buf_read_conn
@@ -4667,5 +4704,132 @@ mod tests {
         assert_eq!(pkt[3], b'#');
         assert_eq!(&pkt[4..9], go_err.state.as_bytes());
         assert_eq!(&pkt[9..], go_msg.as_bytes());
+    }
+
+    /// D16.1 PR-2 (Item 1): `ConnectionAliveGuard` installs the Weak probe once, handles
+    /// nested guards via `prev_enabled`, refreshes cleanly across `set_conn`, and clears the
+    /// probe on `close_conn` and `Drop`.
+    #[tokio::test]
+    async fn d161_connection_alive_guard_nested_set_conn_and_close_lifecycle() {
+        let (server1, _client1) = tokio::io::duplex(4096);
+        let mut cc = ClientConn::new(95);
+        let brc1 = BufferedReadConn::new(server1);
+        cc.set_conn(Arc::clone(&brc1));
+        struct DummyStore;
+        impl tidb_sessiontxn::sctx::Oracle for DummyStore {
+            fn get_timestamp_async(&self, _: &str) -> tidb_sessiontxn::sctx::TsFuture {
+                Box::pin(async { Ok(1) })
+            }
+            fn get_low_resolution_timestamp_async(
+                &self,
+                _: &str,
+            ) -> tidb_sessiontxn::sctx::TsFuture {
+                Box::pin(async { Ok(1) })
+            }
+        }
+        impl tidb_kv::kv::Storage for DummyStore {
+            fn begin<'a>(
+                &'a self,
+                _: &'a [tidb_kv::kv::TxnOption],
+            ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
+                unreachable!()
+            }
+            fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+                unreachable!()
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "dummy".to_owned()
+            }
+            fn current_version<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+                Box::pin(async { Ok(tidb_kv::version::new_version(1)) })
+            }
+            fn name(&self) -> String {
+                "dummy".to_owned()
+            }
+            fn describe(&self) -> String {
+                "dummy".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+        }
+        struct DummyGlobals;
+        impl tidb_sessionctx::variable::session::GlobalVarAccessor for DummyGlobals {
+            fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+                Ok(tidb_sessionctx::variable::get_sys_var(name)
+                    .map(|v| v.value.clone())
+                    .unwrap_or_default())
+            }
+            fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+                Ok(())
+            }
+            fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+                Ok(String::new())
+            }
+            fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+        let store = Arc::new(DummyStore);
+        let ctx = crate::driver_tidb::TiDBContext::from_session(tidb_session::Session::with_store(
+            tidb_session::Dialect::MySQL,
+            Box::new(DummyGlobals),
+            Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
+            store,
+        ));
+        let killer = ctx.sql_killer();
+        cc.set_ctx(Some(Box::new(ctx)));
+        assert!(!killer.has_active_connection_alive_probe());
+
+        // Outer guard installs probe once and activates it.
+        let outer = cc.install_connection_alive_guard().expect("outer guard");
+        assert!(killer.has_active_connection_alive_probe());
+        let first_probe_ptr = Arc::as_ptr(killer.is_connection_alive.load().as_ref().unwrap());
+        // Nested inner guard keeps outer active after inner drops.
+        let inner = cc.install_connection_alive_guard().expect("inner guard");
+        assert!(killer.has_active_connection_alive_probe());
+        drop(inner);
+        assert!(
+            killer.has_active_connection_alive_probe(),
+            "dropping nested inner guard must keep outer guard active"
+        );
+        drop(outer);
+        assert!(
+            !killer.has_active_connection_alive_probe(),
+            "dropping outer guard must deactivate probing"
+        );
+        // Probe stays installed (dormant) so the next query does zero ArcSwapOption::store.
+        let guard2 = cc.install_connection_alive_guard().expect("second guard");
+        let second_probe_ptr = Arc::as_ptr(killer.is_connection_alive.load().as_ref().unwrap());
+        assert_eq!(first_probe_ptr, second_probe_ptr);
+        drop(guard2);
+
+        // Replacing connection via `set_conn` (as in `upgrade_to_tls`) clears old probe so next
+        // guard installs a fresh Weak probe for the new connection.
+        let (server2, _client2) = tokio::io::duplex(4096);
+        cc.set_conn(BufferedReadConn::new(server2));
+        assert!(killer.is_connection_alive.load().is_none());
+        let guard3 = cc.install_connection_alive_guard().expect("third guard");
+        assert!(killer.has_active_connection_alive_probe());
+        let third_probe_ptr = Arc::as_ptr(killer.is_connection_alive.load().as_ref().unwrap());
+        assert_ne!(first_probe_ptr, third_probe_ptr);
+        drop(guard3);
+
+        // `close_conn` explicitly clears the probe from `SqlKiller`.
+        close_conn(&mut cc).unwrap();
+        assert!(killer.is_connection_alive.load().is_none());
+        assert!(!killer.has_active_connection_alive_probe());
+        // `brc1` was never retained strongly by `SqlKiller`.
+        drop(cc);
+        assert_eq!(Arc::strong_count(&brc1), 1);
     }
 }

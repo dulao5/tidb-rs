@@ -7,9 +7,6 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use arc_swap::ArcSwapOption;
-// glue: re-export trait signature helper types for external QueryCtx test adapters
-pub use arc_swap::ArcSwapOption as QueryCtxArcSwapOption;
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::contextutil::SQLWarn;
@@ -24,8 +21,9 @@ pub use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
 use tidb_runtime::cancel::KillCancel;
 use tidb_session::Session;
+pub use tidb_sessionctx::session_mgr::ProcessInfoSlot as QueryCtxProcessInfoSlot;
 use tidb_sessionctx::session_mgr::{
-    ProcessInfo, SessionManager, SessionMdlState, TxnInfoProvider, TxnInfoSnapshot,
+    ProcessInfo, ProcessInfoSlot, SessionManager, SessionMdlState, TxnInfoProvider, TxnInfoSnapshot,
 };
 use tidb_sessionctx::variable::session_state::RelatedTableForMDL;
 use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint, error_action};
@@ -466,11 +464,11 @@ pub trait QueryCtx: Send {
         false
     }
 
-    /// Returns the session's live lock-free `ProcessInfo` slot shared with
+    /// Returns the session's shared per-connection `ProcessInfo` slot for
     /// `ServerSessionManager`.
     // glue: QueryCtx process_info_slot accessor for ConnControl registration
-    fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
-        Arc::new(ArcSwapOption::empty())
+    fn process_info_slot(&self) -> Arc<ProcessInfoSlot> {
+        Arc::new(ProcessInfoSlot::empty())
     }
 
     /// Returns a lazy copy-on-read provider for [`TxnInfoSnapshot`] (`TIDB_TRX`),
@@ -655,6 +653,16 @@ pub trait QueryCtx: Send {
     /// Sets the active MySQL command byte (`SessionVars.command_value`).
     // glue: QueryCtx set_command_value updater
     fn set_command_value(&mut self, _cmd: u8) {}
+
+    /// Supplies a single-use dispatch clock anchor `(Instant, SystemTime)` for the first
+    /// statement in `ClientConn::dispatch` to avoid redundant `clock_gettime` calls
+    /// (D16.1 Item 1, `rs-native-opt`).
+    // glue: QueryCtx set_dispatch_time updater
+    fn set_dispatch_time(&mut self, _instant: std::time::Instant, _sys: std::time::SystemTime) {}
+
+    /// Clears any unconsumed dispatch clock anchor at dispatch exit.
+    // glue: QueryCtx clear_dispatch_time updater
+    fn clear_dispatch_time(&mut self) {}
 
     /// Updates `ProcessInfo` for the current command (`Session.SetProcessInfo`).
     // glue: QueryCtx set_process_info updater

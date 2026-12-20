@@ -6963,7 +6963,7 @@ fn no_steal_sleep_does_not_block_worker_and_honors_kill() {
                 //    both `no-steal` and `steal` without blocking peer queries (#1279 review).
                 let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
                 let alive_probe = Arc::clone(&alive);
-                killer.is_connection_alive.store(Some(Arc::new(Box::new(
+                killer.set_connection_alive_probe(Some(Arc::new(Box::new(
                     move || alive_probe.load(std::sync::atomic::Ordering::SeqCst),
                 )
                     as tidb_memory::sqlkiller::AliveFn)));
@@ -6992,7 +6992,7 @@ fn no_steal_sleep_does_not_block_worker_and_honors_kill() {
                     .map_err(|_| {
                         "disconnected SELECT SLEEP(10) did not terminate within 5s".to_owned()
                     })?;
-                killer.is_connection_alive.store(None);
+                killer.set_connection_alive_probe(None);
                 let disc_rows =
                     disc_res.map_err(|e| format!("disconnected SELECT SLEEP(10) failed: {e}"))?;
                 let (disc_peer_ran_while_sleeping, _) = disc_trig_res?;

@@ -6,8 +6,8 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Instant, SystemTime};
 
-use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::blocked::blocked_by;
@@ -1701,7 +1701,7 @@ impl QueryCtx for TiDBContext {
     }
 
     // glue: QueryCtx.process_info_slot
-    fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
+    fn process_info_slot(&self) -> Arc<tidb_sessionctx::session_mgr::ProcessInfoSlot> {
         self.session.process_info_slot()
     }
 
@@ -1932,6 +1932,16 @@ impl QueryCtx for TiDBContext {
     // glue: QueryCtx.set_command_value
     fn set_command_value(&mut self, cmd: u8) {
         self.session.set_command_value(cmd);
+    }
+
+    // glue: QueryCtx.set_dispatch_time
+    fn set_dispatch_time(&mut self, instant: Instant, sys: SystemTime) {
+        self.session.set_dispatch_time(instant, sys);
+    }
+
+    // glue: QueryCtx.clear_dispatch_time
+    fn clear_dispatch_time(&mut self) {
+        self.session.clear_dispatch_time();
     }
 
     // glue: QueryCtx.set_process_info

@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::Ordering::{self, SeqCst};
 use std::time::Duration;
 use std::time::Instant;
 
@@ -73,6 +73,10 @@ pub struct SqlKiller {
     /// Per-statement / per-second throttle for `8176` NeedKill WARN logs so high-frequency
     /// Rust checkpoints do not flood logs while still logging immediately on first receipt.
     last_server_mem_kill_log: AtomicInstant,
+    /// Whether `is_connection_alive` is active for the current statement/result-set write.
+    /// Toggled with Release/Acquire stores by `ConnectionAliveGuard` instead of per-query
+    /// `ArcSwapOption::store` debt coordination (D16.1 Item 1, `rs-native-opt`).
+    alive_probe_enabled: AtomicBool,
     /// Go `IsConnectionAlive`.
     pub is_connection_alive: ArcSwapOption<AliveFn>,
     on_kill: ArcSwapOption<FinishFn>,
@@ -308,12 +312,60 @@ impl SqlKiller {
         *self.finish.lock() = None;
     }
 
+    /// Installs or clears the connection-alive probe and toggles `alive_probe_enabled`
+    /// (`true` when `Some`, `false` when `None`).
+    // glue: install/clear connection-alive probe and toggle enabled flag together
+    pub fn set_connection_alive_probe(&self, probe: Option<Arc<AliveFn>>) {
+        let enabled = probe.is_some();
+        self.is_connection_alive.store(probe);
+        self.alive_probe_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Installs or clears the persistent connection-alive probe without enabling it (clearing
+    /// with `None` also disables it). Used by `ClientConn` so per-query guards only toggle
+    /// `alive_probe_enabled`.
+    // glue: one-time probe installation for ConnectionAliveGuard fast path
+    pub fn install_connection_alive_probe(&self, probe: Option<Arc<AliveFn>>) {
+        if probe.is_none() {
+            self.alive_probe_enabled.store(false, Ordering::Release);
+        }
+        self.is_connection_alive.store(probe);
+    }
+
+    /// Enables the installed connection-alive probe and returns its previous enabled state.
+    // glue: zero-CAS activation for ConnectionAliveGuard
+    #[inline]
+    pub fn enable_alive_probe(&self) -> bool {
+        let prev = self.alive_probe_enabled.load(Ordering::Relaxed);
+        if !prev {
+            self.alive_probe_enabled.store(true, Ordering::Release);
+        }
+        prev
+    }
+
+    /// Restores or disables the connection-alive probe enabled flag.
+    // glue: zero-CAS deactivation for ConnectionAliveGuard::drop
+    #[inline]
+    pub fn set_alive_probe_enabled(&self, enabled: bool) {
+        self.alive_probe_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Reports whether a connection-alive probe is currently installed and active.
+    // glue: introspection helper for tests verifying guard teardown
+    #[inline]
+    pub fn has_active_connection_alive_probe(&self) -> bool {
+        self.alive_probe_enabled.load(Ordering::Acquire)
+            && self.is_connection_alive.load().is_some()
+    }
+
     /// Go `HandleSignal`: the error of the current kill signal, `Ok` when there is none.
     // go: SQLKiller.HandleSignal L1
     pub fn handle_signal(&self) -> Result<(), Error> {
         // Checks if the connection is alive. For performance reasons, the check interval
         // should be at least `checkConnectionAliveDur` (1 second).
-        if let Some(f) = self.is_connection_alive.load().as_ref() {
+        if self.alive_probe_enabled.load(Ordering::Acquire)
+            && let Some(f) = self.is_connection_alive.load().as_ref()
+        {
             let check_connection_alive_dur = if in_test() {
                 Duration::from_millis(1)
             } else {
@@ -356,7 +408,8 @@ impl SqlKiller {
 
     // go: SQLKiller.CheckConnectionAlive L1
     pub fn check_connection_alive(&self) {
-        if let Some(f) = self.is_connection_alive.load().as_ref()
+        if self.alive_probe_enabled.load(Ordering::Acquire)
+            && let Some(f) = self.is_connection_alive.load().as_ref()
             && !f()
         {
             self.send_kill_signal(QueryInterrupted);
@@ -434,12 +487,22 @@ mod tests {
     #[test]
     fn connection_alive_check() {
         let k = SqlKiller::new();
-        k.is_connection_alive
-            .store(Some(Arc::new(Box::new(|| false) as AliveFn)));
+        k.set_connection_alive_probe(Some(Arc::new(Box::new(|| false) as AliveFn)));
+        assert!(k.has_active_connection_alive_probe());
         // The first call only records the time.
         assert!(k.handle_signal().is_ok());
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(k.handle_signal().unwrap_err().code(), 1317);
+
+        // Disabling via `set_alive_probe_enabled(false)` skips the probe even when installed.
+        k.reset();
+        k.set_alive_probe_enabled(false);
+        assert!(!k.has_active_connection_alive_probe());
+        assert!(k.handle_signal().is_ok());
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(k.handle_signal().is_ok());
+        k.check_connection_alive();
+        assert!(k.handle_signal().is_ok());
     }
 
     /// Go `testfailpoint.EnableCall`: sets the callback of `fp` until the guard is dropped.
