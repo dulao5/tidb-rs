@@ -18,8 +18,8 @@ use tidb_memory::sqlkiller::{
 use tidb_parser::auth::UserIdentity;
 use tidb_runtime::cancel::{ChildToken, KillCancel};
 use tidb_sessionctx::session_mgr::{
-    InternalSession, KillRemoteFuture, ProcessInfo, SessionManager, SessionMdlState,
-    TxnInfoProvider, TxnInfoSnapshot,
+    InternalSession, KillRemoteFuture, ProcessInfo, ProcessInfoSlot, SessionManager,
+    SessionMdlState, TxnInfoProvider, TxnInfoSnapshot,
 };
 use tidb_sessionctx::variable::session_state::RelatedTableForMDL;
 use tokio::sync::Notify;
@@ -59,8 +59,8 @@ pub struct ConnControl {
     /// Marks whether `KILL CONNECTION` has requested loop exit after current command cleanup
     /// (shared across session swaps on the same connection).
     pub wait_shutdown: Arc<AtomicBool>,
-    /// Live lock-free process list entry shared with sessions running on this connection.
-    pub process_info: Arc<ArcSwapOption<ProcessInfo>>,
+    /// Live per-connection process list entry shared with sessions running on this connection.
+    pub process_info: Arc<ProcessInfoSlot>,
     /// Live per-session MDL state slots inspected by [`ServerSessionManager::check_old_running_txn`].
     pub live_mdl_slots: Arc<RwLock<Vec<Arc<parking_lot::Mutex<SessionMdlState>>>>>,
     /// Shared connection status (`CONN_STATUS_*`), read by `DrainClients` and updated by `Kill`.
@@ -115,7 +115,7 @@ impl ConnControl {
             finish_cancel: Arc::new(ArcSwapOption::empty()),
             conn_shutdown: ChildToken::new(),
             wait_shutdown: Arc::new(AtomicBool::new(false)),
-            process_info: Arc::new(ArcSwapOption::empty()),
+            process_info: Arc::new(ProcessInfoSlot::empty()),
             live_mdl_slots: Arc::new(RwLock::new(Vec::new())),
             status: Arc::new(AtomicI32::new(CONN_STATUS_DISPATCHING)),
             in_txn: Arc::new(AtomicBool::new(false)),
@@ -141,7 +141,7 @@ impl ConnControl {
         conn_id: u64,
         killer: Arc<SqlKiller>,
         kill_cancel: KillCancel,
-        process_info: Arc<ArcSwapOption<ProcessInfo>>,
+        process_info: Arc<ProcessInfoSlot>,
     ) -> Arc<Self> {
         Self::from_parts_with_shutdown(
             conn_id,
@@ -162,7 +162,7 @@ impl ConnControl {
         conn_id: u64,
         killer: Arc<SqlKiller>,
         kill_cancel: KillCancel,
-        process_info: Arc<ArcSwapOption<ProcessInfo>>,
+        process_info: Arc<ProcessInfoSlot>,
         conn_shutdown: ChildToken,
         wait_shutdown: Arc<AtomicBool>,
     ) -> Arc<Self> {
@@ -202,7 +202,7 @@ impl ConnControl {
         conn_id: u64,
         killer: Arc<SqlKiller>,
         kill_cancel: KillCancel,
-        process_info: Arc<ArcSwapOption<ProcessInfo>>,
+        process_info: Arc<ProcessInfoSlot>,
         conn_shutdown: ChildToken,
         wait_shutdown: Arc<AtomicBool>,
         status: Arc<AtomicI32>,
@@ -256,7 +256,7 @@ impl ConnControl {
             conn_id,
             killer,
             kill_cancel,
-            Arc::new(ArcSwapOption::empty()),
+            Arc::new(ProcessInfoSlot::empty()),
         )
     }
 

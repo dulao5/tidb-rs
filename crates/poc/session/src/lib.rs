@@ -2165,7 +2165,7 @@ async fn execute_poc_kill(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 fn store_process_info_entry(
     ctrl: &ConnControl,
     user: &str,
@@ -2182,65 +2182,91 @@ fn store_process_info_entry(
     max_execution_time: u64,
     oom_alarm_variables_info: OOMAlarmVariablesInfo,
 ) {
-    let old = ctrl.process_info.load();
-    let time = match old.as_deref() {
-        Some(prev) if prev.info == sql && prev.command == command => prev.time,
-        _ => SystemTime::now(),
-    };
-    let expensive_txn_log_time = tidb_sessionctx::session_mgr::AtomicUnixTime::from_option(
-        old.as_deref()
-            .filter(|prev| prev.cur_txn_start_ts != 0 && prev.cur_txn_start_ts == txn_start_ts)
-            .and_then(|prev| prev.expensive_txn_log_time.load()),
+    use tidb_sessionctx::session_mgr::assign_str;
+
+    ctrl.process_info.update_in_place_or_cow(
+        |pi| {
+            if pi.info != sql || pi.command != command {
+                pi.time = SystemTime::now();
+            }
+            pi.expensive_log_time.store(None);
+            if !(pi.cur_txn_start_ts != 0 && pi.cur_txn_start_ts == txn_start_ts) {
+                pi.expensive_txn_log_time.store(None);
+            }
+            pi.id = ctrl.conn_id;
+            assign_str(&mut pi.user, user);
+            assign_str(&mut pi.host, host);
+            assign_str(&mut pi.port, port);
+            assign_str(&mut pi.db, db);
+            pi.command = command;
+            pi.state = state_flags;
+            assign_str(&mut pi.info, sql);
+            pi.digest.clear();
+            pi.max_execution_time = max_execution_time;
+            assign_str(&mut pi.redact_sql, redact_sql);
+            assign_str(&mut pi.session_alias, session_alias);
+            pi.resource_group_name.clear();
+            pi.cur_txn_start_ts = txn_start_ts;
+            pi.cur_txn_create_time = txn_create_time;
+            pi.cursor_tracker = None;
+            pi.stmt_ctx = None;
+            pi.has_stmt_ctx = false;
+            pi.mem_tracker = None;
+            pi.disk_tracker = None;
+            pi.sql_cpu_usage = None;
+            pi.runtime_stats_coll = None;
+            pi.sync_exec_details = None;
+            pi.in_restricted_sql = false;
+            pi.affected_rows = 0;
+            pi.table_ids.clear();
+            pi.index_names.clear();
+            pi.stats_info.clear();
+            pi.oom_alarm_variables_info = oom_alarm_variables_info.clone();
+        },
+        |old| {
+            let time = match old {
+                Some(prev) if prev.info == sql && prev.command == command => prev.time,
+                _ => SystemTime::now(),
+            };
+            let expensive_txn_log_time = tidb_sessionctx::session_mgr::AtomicUnixTime::from_option(
+                old.filter(|prev| {
+                    prev.cur_txn_start_ts != 0 && prev.cur_txn_start_ts == txn_start_ts
+                })
+                .and_then(|prev| prev.expensive_txn_log_time.load()),
+            );
+            ProcessInfo {
+                id: ctrl.conn_id,
+                user: user.to_owned(),
+                host: host.to_owned(),
+                port: port.to_owned(),
+                db: db.to_owned(),
+                command,
+                time,
+                state: state_flags,
+                info: sql.to_owned(),
+                max_execution_time,
+                redact_sql: redact_sql.to_owned(),
+                session_alias: session_alias.to_owned(),
+                cur_txn_start_ts: txn_start_ts,
+                cur_txn_create_time: txn_create_time,
+                expensive_txn_log_time,
+                oom_alarm_variables_info: oom_alarm_variables_info.clone(),
+                ..ProcessInfo::default()
+            }
+        },
     );
-    ctrl.process_info.store(Some(Arc::new(ProcessInfo {
-        id: ctrl.conn_id,
-        user: user.to_owned(),
-        host: host.to_owned(),
-        port: port.to_owned(),
-        db: db.to_owned(),
-        command,
-        time,
-        state: state_flags,
-        info: sql.to_owned(),
-        max_execution_time,
-        redact_sql: redact_sql.to_owned(),
-        session_alias: session_alias.to_owned(),
-        cur_txn_start_ts: txn_start_ts,
-        cur_txn_create_time: txn_create_time,
-        expensive_txn_log_time,
-        oom_alarm_variables_info,
-        ..ProcessInfo::default()
-    })));
 }
 
 fn mark_process_info_in_select_entry(ctrl: &ConnControl, max_execution_time: u64) {
     if max_execution_time == 0 {
         return;
     }
-    let Some(prev) = ctrl.process_info.load_full() else {
-        return;
-    };
-    ctrl.process_info.store(Some(Arc::new(ProcessInfo {
-        id: prev.id,
-        user: prev.user.clone(),
-        host: prev.host.clone(),
-        port: prev.port.clone(),
-        db: prev.db.clone(),
-        command: prev.command,
-        time: prev.time,
-        state: prev.state,
-        info: prev.info.clone(),
-        max_execution_time,
-        redact_sql: prev.redact_sql.clone(),
-        session_alias: prev.session_alias.clone(),
-        cur_txn_start_ts: prev.cur_txn_start_ts,
-        cur_txn_create_time: prev.cur_txn_create_time,
-        expensive_txn_log_time: tidb_sessionctx::session_mgr::AtomicUnixTime::from_option(
-            prev.expensive_txn_log_time.load(),
-        ),
-        oom_alarm_variables_info: prev.oom_alarm_variables_info.clone(),
-        ..ProcessInfo::default()
-    })));
+    ctrl.process_info.mutate_if_present(
+        |_| true,
+        |pi| {
+            pi.max_execution_time = max_execution_time;
+        },
+    );
 }
 
 /// Whether the writes `values` of one `SET` assignment turn `autocommit` on from off (Go's

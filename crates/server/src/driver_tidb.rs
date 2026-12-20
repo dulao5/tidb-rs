@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::blocked::blocked_by;
@@ -1701,7 +1700,7 @@ impl QueryCtx for TiDBContext {
     }
 
     // glue: QueryCtx.process_info_slot
-    fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
+    fn process_info_slot(&self) -> Arc<tidb_sessionctx::session_mgr::ProcessInfoSlot> {
         self.session.process_info_slot()
     }
 

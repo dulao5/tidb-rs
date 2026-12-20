@@ -386,11 +386,14 @@ impl BufferedReadConn {
 
     /// Builds a synchronous [`AliveFn`] probe suitable for `SqlKiller.is_connection_alive`.
     ///
-    /// Matches Go `clientConn.isConnectionAlive`: treats unknown (`-1`) as alive (`!= 0`).
-    // glue: constructs SqlKiller AliveFn sharing only the reader handle
+    /// Uses a `Weak<Self>` so persistent installation on `SqlKiller` neither extends the
+    /// underlying socket lifetime nor blocks [`Self::into_parts`] during TLS upgrade
+    /// (D16.1 Item 1, `rs-native-opt`). Matches Go `clientConn.isConnectionAlive`: treats
+    /// unknown (`-1`) as alive (`!= 0`), and a dropped connection as closed (`false`).
+    // glue: constructs Weak-backed SqlKiller AliveFn without extending socket lifetime
     pub fn is_alive_probe(self: &Arc<Self>) -> AliveFn {
-        let conn = Arc::clone(self);
-        Box::new(move || conn.is_alive() != 0)
+        let weak = Arc::downgrade(self);
+        Box::new(move || weak.upgrade().is_some_and(|conn| conn.is_alive() != 0))
     }
 
     /// Drains and returns any already-buffered unread bytes without touching the underlying stream.
@@ -520,5 +523,33 @@ mod tests {
             .expect_err("oversized peek must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         let _client = writer.await.unwrap();
+    }
+
+    /// D16.1 PR-2 (Item 1): `is_alive_probe` holds only a `Weak<BufferedReadConn>` so
+    /// persistent installation on `SqlKiller` neither bumps `Arc::strong_count` nor blocks
+    /// `into_parts()` during TLS upgrade, and returns `false` once the connection drops.
+    #[tokio::test]
+    async fn d161_is_alive_probe_uses_weak_ref_allows_into_parts_and_detects_drop() {
+        let (server, _client) = tokio::io::duplex(4096);
+        let conn = BufferedReadConn::new(server);
+        let probe = conn.is_alive_probe();
+        assert_eq!(
+            Arc::strong_count(&conn),
+            1,
+            "is_alive_probe must hold Weak, not Arc"
+        );
+        assert!(probe(), "open duplex connection must report alive");
+
+        // `into_parts` succeeds even while `probe` is still alive (as during TLS upgrade).
+        let (buffered, _r, w) = conn
+            .into_parts()
+            .ok()
+            .expect("into_parts must succeed while Weak probe exists");
+        assert!(buffered.is_empty());
+        assert!(w.is_some());
+        assert!(
+            !probe(),
+            "probe must report not alive after BufferedReadConn is consumed/dropped"
+        );
     }
 }
