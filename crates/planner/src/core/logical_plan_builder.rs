@@ -9211,7 +9211,10 @@ impl<'ast> PlanBuilder<'ast> {
             &db_name,
             tbl,
             &*is.0,
-            self.domain_is.as_ref().map(|d| &*d.0),
+            self.domain_is
+                .as_ref()
+                .map(|d| &*d.0)
+                .or(ctx.domain_info_schema.as_deref()),
             ctx.domain_accessor.as_deref(),
         )?;
 

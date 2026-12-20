@@ -672,6 +672,10 @@ fn build_and_optimize_logical_plan_round(
         Some(InfoSchemaHandle(is.snapshot())),
         Some(Arc::clone(hint_processor)),
     );
+    builder.domain_is = ctx
+        .domain_info_schema
+        .as_ref()
+        .map(|d| InfoSchemaHandle(Arc::clone(d)));
     // The Rust AST keeps byte spans into the raw bytes it was parsed from (Go: ast.Node.SetText).
     builder.raw_sql = node.raw_sql();
     builder.client_enc = Some(node.client_enc());
