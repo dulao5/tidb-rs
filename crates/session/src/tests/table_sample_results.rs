@@ -434,3 +434,90 @@ fn table_sample_temporary_tables() {
     assert_eq!(err.code(), 1235, "{err}");
     assert!(err.to_string().starts_with("[blocked-by:X]"), "{err}");
 }
+
+/// Regression test for #1337: binary `COM_STMT_PREPARE` + `COM_STMT_EXECUTE` on a global
+/// temporary table (`TempTableGlobal`) with MDL and prepared plan cache enabled must succeed
+/// on the new stack (never returning `blocked-by:D06.3`), emit Go's plan-cache warning
+/// `skip prepared plan-cache: query accesses temporary tables is un-cacheable` on both
+/// PREPARE and EXECUTE, and skip MDL locking.
+#[test]
+fn global_temporary_table_binary_prepare_and_execute_warnings() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let rt = runtime();
+    let _enter = rt.enter();
+    let store = sample_store(true);
+    let mut global = table_info(TE_INFO);
+    global.id = 130;
+    global.name = tidb_parser::model::CIStr::new("tg");
+    global.temp_table_type = tidb_model::TempTableGlobal;
+    // A row under the global temporary table's ID is never read.
+    put_row(&store, 130, 1, &[new_int_datum(7)], &[1]);
+
+    tidb_sessionctx::variable::tidb_vars::EnableMDL.store(true, SeqCst);
+    let mut s = sample_session(&store, vec![global]);
+    s.vars_mut().enable_prepared_plan_cache = true;
+    s.set_instance_plan_cache(Some(new_test_cache()));
+
+    let expected_warn = "skip prepared plan-cache: query accesses temporary tables is un-cacheable";
+    let warn_texts = |s: &Session| -> Vec<String> {
+        s.vars()
+            .stmt_ctx()
+            .get_warnings()
+            .into_iter()
+            .map(|w| w.err.to_string())
+            .collect()
+    };
+
+    for sql in [
+        "SELECT * FROM tg",
+        "SELECT * FROM tg WHERE a > 1",
+        "SELECT * FROM tg TABLESAMPLE REGIONS()",
+    ] {
+        let info =
+            block_on(s.prepare_stmt(sql)).unwrap_or_else(|e| panic!("prepare `{sql}` failed: {e}"));
+        assert_eq!(info.fields.len(), 1, "{sql}");
+        assert_eq!(info.fields[0].column_as_name.o, "a", "{sql}");
+        assert_eq!(
+            warn_texts(&s),
+            vec![expected_warn.to_owned()],
+            "PREPARE `{sql}` must emit plan-cache skip warning"
+        );
+        assert!(
+            s.vars_mut().get_related_table_for_mdl().0.lock().is_empty(),
+            "PREPARE `{sql}` must not lock MDL for global temporary table"
+        );
+
+        let mut rs = block_on(s.execute_prepared_stmt(info.stmt_id, vec![]))
+            .unwrap_or_else(|e| panic!("execute `{sql}` failed: {e}"))
+            .expect("result set");
+        let mut chk = rs.new_chunk().unwrap();
+        block_on(rs.next(&mut s, &mut chk)).unwrap();
+        assert_eq!(chk.num_rows(), 0, "{sql}");
+        block_on(rs.close(&mut s)).unwrap();
+        assert!(s.is_idle(), "{sql}: {}", s.state_snapshot());
+        assert_eq!(
+            warn_texts(&s),
+            vec![expected_warn.to_owned()],
+            "EXECUTE `{sql}` must emit plan-cache skip warning"
+        );
+        assert!(
+            s.vars_mut().get_related_table_for_mdl().0.lock().is_empty(),
+            "EXECUTE `{sql}` must not lock MDL for global temporary table"
+        );
+    }
+
+    // Explicit transaction reading a global temporary table also skips MDL locking.
+    block_on(s.execute_stmt(parse("BEGIN"), "BEGIN")).unwrap();
+    let mut rs = block_on(s.execute_stmt(parse("SELECT * FROM tg"), "SELECT * FROM tg"))
+        .unwrap()
+        .expect("result set");
+    let mut chk = rs.new_chunk().unwrap();
+    block_on(rs.next(&mut s, &mut chk)).unwrap();
+    assert_eq!(chk.num_rows(), 0);
+    block_on(rs.close(&mut s)).unwrap();
+    assert!(s.vars().in_txn());
+    assert!(s.vars_mut().get_related_table_for_mdl().0.lock().is_empty());
+    block_on(s.execute_stmt(parse("COMMIT"), "COMMIT")).unwrap();
+    assert!(s.is_idle(), "{}", s.state_snapshot());
+}

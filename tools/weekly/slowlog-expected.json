@@ -1122,8 +1122,7 @@
     "text": "SELECT * FROM tg TABLESAMPLE REGIONS();",
     "fields": {
      "Request_unit_read": "blocked",
-     "Time_queued_by_rc": "blocked",
-     "_pairing": "partial"
+     "Time_queued_by_rc": "blocked"
     }
    },
    "ff1707b4428377577dc301cf4f7a4c0d006af90f71978cfa8543687689c29022": {
@@ -1569,15 +1568,7 @@
     }
    }
   },
-  "tablesample": {
-   "fe5c1f748bf7af2f88ff8131a3f9a97281eca58a8beb6f6e58293c90d20f7590": {
-    "text": "select * from `tg` tablesample regions ( )",
-    "fields": {
-     "EXEC_COUNT": "mismatch",
-     "SUM_WARNINGS": "mismatch"
-    }
-   }
-  },
+  "tablesample": {},
   "tpcc": {
    "8fc2693c087b808a998479386825b759ecb7f4cf69e761677567736f40b0152c": {
     "text": "select `i_price` , `i_name` , `i_data` , `i_id` from `item` where `i_id` in ( ... )",
