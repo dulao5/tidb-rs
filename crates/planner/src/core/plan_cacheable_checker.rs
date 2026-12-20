@@ -873,6 +873,7 @@ pub fn is_physical_plan_cacheable(
         | PhysicalKind::ShowDDLJobQueries
         | PhysicalKind::ShowDDLJobQueriesWithRange
         | PhysicalKind::AdminShowBDRRole
+        | PhysicalKind::ShowSlow
         | PhysicalKind::Explain
         | PhysicalKind::Show
         | PhysicalKind::UnionAll
