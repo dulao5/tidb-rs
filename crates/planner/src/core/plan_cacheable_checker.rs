@@ -350,10 +350,31 @@ impl<V: Visit> Walker<'_, V> {
                     show.limit.as_ref().is_none_or(|l| w.limit(l))
                 })
             }
-            // CreateIndexStmt.Accept / DropIndexStmt.Accept: visit Table so TableNameCollector
-            // preloads it into InfoSchemaV2 before Preprocess.
-            Stmt::CreateIndex(c) => self.node(CNode::Other, |w| w.table_name(&c.table)),
+            // BeginStmt.Accept (pkg/parser/ast/misc.go:642-657): visit AsOf.TsExpr when present.
+            Stmt::Begin(b) => self.node(CNode::Other, |w| {
+                b.as_of
+                    .as_ref()
+                    .is_none_or(|as_of| w.node(CNode::Other, |w| w.expr(&as_of.ts_expr)))
+            }),
+            // CreateIndexStmt.Accept (pkg/parser/ast/ddl.go:1902-1917): visit Table and each
+            // IndexPartSpecification.Expr (ddl.go:330-343). Go's IndexOption.Accept
+            // (ddl.go:841-848) intentionally does NOT visit Condition, so c.index_option.condition
+            // is intentionally skipped here.
+            Stmt::CreateIndex(c) => self.node(CNode::Other, |w| {
+                if !w.table_name(&c.table) {
+                    return false;
+                }
+                c.index_part_specifications.iter().all(|spec| {
+                    w.node(CNode::Other, |w| {
+                        spec.expr.as_ref().is_none_or(|e| w.expr(e))
+                    })
+                })
+            }),
+            // DropIndexStmt.Accept: visit Table so TableNameCollector preloads it before Preprocess.
             Stmt::DropIndex(d) => self.node(CNode::Other, |w| w.table_name(&d.table)),
+            // KillStmt.Accept (pkg/parser/ast/misc.go:1051-1058) intentionally does NOT visit
+            // Expr (so `PREPARE s FROM 'KILL ABS(?)'` yields 0 params on Go v8.5.8).
+            Stmt::Kill(_) => self.node(CNode::Other, |_| true),
             Stmt::Admin(a) => self.node(CNode::Other, |w| {
                 a.where_.as_ref().is_none_or(|e| w.expr(e))
             }),
