@@ -44,8 +44,8 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
 | Item 1 | PR-2 | `ProcessInfo` / `ConnectionAliveGuard` 去跨核争用 + 减 `clock_gettime` | `idx_lookup t=8`：`4.8% (9.5 µs/q)` 原子争用 + `2.4% (4.7 µs/q)` 时钟读取（VM 无快 vDSO） | 通用 OLTP 降 CPU `~4%–6%`（以实测为准，时钟收益在裸金属低于 VM） | 零用户可见差异（保留逐语句 `expensive_log_time` 重置与同事务结转） | 中 |
 | Item 2 | PR-3 | 缓存表回表 handle 排序 + 分治有序批查找 | `idx_lookup t=8`：缓存查找 `15.8% (31.0 µs/q)`（50 handle → 100 次独立二分） | `idx_lookup` 降 CPU `~7%–11%`（`14–21 µs/q`），QPS `+8%–12%` | 零差异（一律按 `orig_idx` 回填，输出行序与 Go 完全一致） | 低-中 |
 | Item 3 | PR-4 | 缓存表全表扫描 1024 行批解码 + 向量化过滤 | `full_scan_tbl t=8`：逐行 `eval_bool` `33.15%` + 逐行 `mem_chk` `9.71%` = `42.86%` | `full_scan_tbl` 降 CPU `~35%–39%`，QPS `+1.5x–1.6x` | 单谓词零差异；多谓词 NULL 短路与 Go `memTableReader` 一致，仅批内告警顺序需负责人裁决或回退逐行 | 低-中 |
-| Item 4 | PR-1 | `#658` 统计信息缓存 LFU 去全局 `Mutex` + `StatsCacheImpl` 改 `ArcSwap` | `lfu.rs:176` 全局 `Mutex`；`cache/mod.rs:314` `RwLock::read` 计数弹跳 | 消除高并发规划期统计读取互斥阻塞（`tc_100k` 收益小，多表并发显著） | 零差异（单线程淘汰序与指标完全一致） | 低 |
-| Item 5 | PR-1 | `#658` Schema 缓存 SIEVE 去全局 `Mutex` + hook 移出锁外 | `sieve.rs:230` 全局 `parking_lot::Mutex` 且锁内调指标 hook | 消除高并发多表 `table_cache.get` 排他锁阻塞 | 零差异（写锁内驱逐逻辑不变） | 低 |
+| Item 4 | PR-1 | `#658` 统计信息缓存 LFU 64 分片无锁读快照 + `StatsCacheImpl` `ArcSwap` + 预缓存 hit/miss 指标 | `lfu.rs` 全局 `Mutex`；`cache/mod.rs` `RwLock::read` 计数弹跳；`tidb-metrics` 每次查 `MetricVec` 读锁 | 消除高并发规划期统计读取互斥阻塞（`tc_100k` 收益小，多表并发 3.7x–5.2x） | 热点项（`freq >= 16`）1/64 采样近似排序（同 Go `ristretto` TinyLFU 采样口径）；冷项淘汰序与指标口径不变 | 低 |
+| Item 5 | PR-1 | `#658` Schema 缓存 SIEVE 64 分片无锁读快照 + hook 移出锁外 | `sieve.rs` 全局 `parking_lot::Mutex` 且锁内调指标 hook | 消除高并发多表 `table_cache.get` 排他锁阻塞（纯缓存查表 57–88 Mops/s） | 零语义差异（写锁内驱逐逻辑不变；`Entry::size()` 计入 `SharedSlot<V>` 属 A3 口径） | 低 |
 
 ---
 
@@ -204,27 +204,34 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
   2. `crates/statistics/src/handle/cache/mod.rs:314`：`StatsCacheImpl::inner` 为 `std::sync::RwLock<Arc<StatsCache>>`。每次 `StatsCacheImpl::get`（`:622-624`）先调用 `load()`（`:402-404`）获取读锁并 `Arc::clone`，导致 `RwLock` 读计数与 `Arc` 引用计数缓存行在多核间反复弹跳，而写入（`replace_inner` `:563-571`）仅在后台统计刷新或 `clear()` 时发生。
 
 #### 4.4.2 优化方案
-1. **`Lfu` 读多写少改造（`crates/statistics/src/handle/cache/lfu.rs`）**：
-   - 将 `Lfu::primary` 从 `Mutex<PrimaryCache>` 改为 `RwLock<PrimaryCache>`（保留 `std::sync::RwLock` 以与同文件 `KeySet` `:23` 一致，避免新增 `crates/statistics/Cargo.toml` 依赖；若后续实测写锁饿死再评估 `parking_lot::RwLock`）。
-   - 将 `PrimaryEntry::freq`、`PrimaryEntry::last_touch`（`:149-150`）改为 `AtomicU64`；将 `hits`、`misses`（`:158-159`）从 `PrimaryCache` 上移至 `Lfu` 为 `AtomicU64`；启用 `Lfu` 已存在但未使用的 `touch_seq: AtomicU64`（`:181-182, 214`）替代 `guard.clock`，`get` 与 `put` 共用 `touch_seq.fetch_add(1, Ordering::Relaxed)` 保持全局访问序。
-   - **合规标记**：`scripts/check_model_mutability.py:46` 扫描整个 `crates/statistics/src`，所有新增 `RwLock` / `AtomicU64` / `ArcSwap`（含构造点）必须在同行添加 `// N13-allow: <reason>` 注释。
-   - `Lfu::get(tid)`（`:385-405`）：获取 `self.primary.read()`，命中时 `Arc::clone(&entry.value)` + 原子递增 `freq`（使用 `Relaxed`；注：无竞争的 `RwLock::read` 本身仍对共享状态字做原子 RMW，且全局 `touch_seq.fetch_add` / `hits` 在高频单表多核下仍有跨核原子流量；本次先消除互斥阻塞与写锁串行，若 8 线程 microbench 显示收益偏小，按需将 `touch_seq` 改为采样更新或分片计数器）与更新 `last_touch`。
-   - `evict_over_capacity`（`:231-255`）与 `put` / `del` / `clear` / `set_capacity` 持有写锁，读取 `e.freq.load(Relaxed)` / `e.last_touch.load(Relaxed)` 时无并发修改者，淘汰选择完全确定且无撕裂读；`metrics()`（`:350-362`）读 `primary.read()` 与 `hits`/`misses` 原子值。
+> **为什么放弃初版 `RwLock` 方案，改用 64 分片 `ArcSwapOption` 无锁读快照 + 均摊重建？**
+> 1. 8 线程 `--profile release-checked`（ARM64 Linux）实测显示，初版朴素 `RwLock` 在 `t=8` 反而退化（`StatsCacheImpl::get [64-keys] t=8` `4.98 → 4.32 Mops/s`，`Sieve::get [64-keys] t=8` `17.87 → 5.75 Mops/s`）：根因是 `RwLock::read` 每次仍对共享状态字做跨核原子 CAS 弹跳，叠加 `tidb-metrics` 每次 `stats_cache_op_inc` 查 `MetricVec` 读锁与共享 `hits/misses/touch_seq` 原子写入。
+> 2. 单一大快照在写入后若固定 2 次读即在互斥锁内全量克隆 `O(N)`，则在读写混合 churn 负载（`N = 50k`，1 写 + 3 读/轮）下会放大至 `~782 µs/iter`。采用 **64 分片快照 + 每分片均摊重建阈值 `max(2, shard.len())`** 后，单次写仅失效 1/64 分片（其余 63/64 维持无锁读），且每个分片重建成本上限缩小 64 倍并均摊为 O(1)/读，churn 负载不再触发锁内全量拷贝。
+
+1. **`Lfu` 64 分片无锁读快照 + 分片计数 + 热点采样（`crates/statistics/src/handle/cache/lfu.rs`）**：
+   - 将 `PrimaryCache` 主表拆为 64 分片 `shards: Box<[HashMap<i64, Arc<PrimaryEntry>>; 64]>`（按 Fibonacci 哈希定位分片），在 `Lfu` 上配对 `read_snaps: Box<[ArcSwapOption<HashMap<i64, Arc<PrimaryEntry>>>; 64]>`（带 `// N13-allow:`）。
+   - `PrimaryEntry::freq`、`PrimaryEntry::last_touch` 改为 `AtomicU64`；`hits`、`misses` 上移至 `Lfu` 为 32 个 128 字节对齐分片计数器 `StripedCounter`（`metrics()` 求和保持精确计数）；启用 `touch_seq: AtomicU64`。
+   - **合规标记**：`scripts/check_model_mutability.py:46` 扫描整个 `crates/statistics/src`，所有新增 `ArcSwapOption` / `AtomicU64` / `ArcSwap` / `thread_local!`（含构造点）必须在同行添加 `// N13-allow: <reason>` 注释。
+   - **读路径（`Lfu::get(tid)`）**：先无锁读取 `read_snaps[shard].load()`；命中时调用 `touch_entry`（`freq < 16` 精确递增 `touch_seq`/`freq`/`last_touch`，`freq >= 16` 按线程本地 tick 1/64 采样更新，避免热点表跨核原子写风暴）并克隆 `Arc<Table>`。仅当该分片快照被近期写失效时回退 `primary.lock()`，累加 `reads_since_write[shard]`，并在 `reads_since_write[shard] >= max(2, shard.len())` 且 `shard.len() <= 4096` 时在锁内发布该分片快照。
+   - **写路径（`put` / `del` / `evict_over_capacity` / `clear`）**：在 `primary.lock()` 内完成变更并仅失效被修改的分片快照（`clear` 失效全部 64 分片），消除发布/失效 TOCTOU 竞态。`evict_over_capacity` 仍按 `(freq, last_touch, k)` 在全部分片中选出全局最低频受害者。`put` 覆写已有键时复制旧 `Arc<PrimaryEntry>` 的 `freq`，与并发快路径 touch 竞态时可能丢失单次采样计数（对采样 LFU 排序无害）。
 2. **`StatsCacheImpl::inner` 改 `ArcSwap<StatsCache>`（`crates/statistics/src/handle/cache/mod.rs`）**：
    - 在 `crates/statistics/Cargo.toml` 增加 `arc-swap = "1"`（与 `crates/infoschema/Cargo.toml:37` 同版本），将 `StatsCacheImpl::inner`（`:314`）改为 `ArcSwap<StatsCache>`（带 `// N13-allow:`）。
    - `StatsCacheImpl::load()`（`:402`）保持 `-> Arc<StatsCache>` 签名（内部改 `self.inner.load_full()`）供冷调用方兼容；而 `StatsCacheImpl::get`（`:622`）等热读路径直接通过 `self.inner.load().get(table_id)` 借用 `Guard`，省去 `RwLock::read` 计数修改和 `Arc<StatsCache>` 引用计数弹跳；`replace_inner`（`:563`）调用 `let old = self.inner.swap(new_cache); old.close();`（仅后台低频刷新，不触发 Item 1 的高频 `store` 争用）。
+3. **`tidb-metrics` 预缓存统计缓存 hit/miss 计数器（`crates/metrics/src/lib.rs`）**：
+   - 通过 `LazyLock<IntCounter>` 预缓存 `STATS_CACHE_HIT_COUNTER` 与 `STATS_CACHE_MISS_COUNTER`（对齐 Go `HitCounter`/`MissCounter`），消除每次 `stats_cache_op_inc("hit" | "miss")` 访问全局 `MetricVec` 读锁与标签哈希的开销；指标名称、标签与语义完全不变。
 
 #### 4.4.3 预期收益
-- 消除并发规划期对 `Lfu::get` 的互斥阻塞，并减少 `StatsCacheImpl::get` 的 `RwLock`/`Arc` 缓存行弹跳；在多表高频编译（plan cache miss 或短生命周期连接）场景下降低锁等待尾延迟（以 8 线程 microbench 实测验收）。
+- 消除并发规划期对 `Lfu::get` 的互斥阻塞及 `StatsCacheImpl::get` / `MetricVec` 的跨核锁争用；在多表并发读下 `StatsCacheImpl::get [64-keys]` 达 3.7x–5.2x 吞吐提升，同时在 `N = 1k/10k/50k` 读写混合 churn 场景下维持 O(1) 均摊写读开销、无相对 `main` 的显著退化（以 8 线程读 + 单线程 churn microbench 实测验收）。
 
 #### 4.4.4 对 Go 行为的影响
-- **零用户可见差异**：
-  - 单线程下 `touch_seq` 在 `get`/`put` 上与原 `guard.clock` 严格一致，驱逐顺序与 `LfuMetrics` 完全相同（兼容 `crates/statistics/tests/stats_handle_unit.rs:233, 644`）。
+- **与 Go 语义等价（含采样说明）**：
+  - 冷却/低频表（`freq < 16`）的 `touch_seq`/`freq`/`last_touch` 精确更新，单线程淘汰序与原实现一致；热点表（`freq >= 16`）采用 1/64 采样更新，会改变极高频表之间的精确单线程淘汰相对次序（与 Go 上游 `dgraph-io/ristretto` TinyLFU 采样估算口径一致，对功能正确性无影响）。
+  - `LfuMetrics` 的 `hits`/`misses` 通过 32 分片精确求和保持零误差（兼容 `crates/statistics/tests/stats_handle_unit.rs`）。
   - `ArcSwap::swap` + `old.close()` 与原 `std::mem::replace` + `old.close()` 拥有完全一致的生命周期与并发可见性；`Arc<Table>` 仍为只读不可变快照（N13）。
 
 #### 4.4.5 验证方法
 - 运行 `python3 scripts/check_model_mutability.py` 验证新增 `N13-allow` 全部通过。
-- 在 `crates/statistics/tests/stats_handle_unit.rs` 增加多线程并发 `get` / `put` / `del` / `replace_inner` / `clear` 压测（验证无死锁、成本与指标一致、无 panic）与并发 microbench（8 线程 `Lfu::get` QPS 前后对比）。
+- 在 `crates/statistics/tests/stats_handle_unit.rs` 增加多线程并发 `get` / `put` / `del` / `replace_inner` / `clear` 压测、快照失效与精确指标单测、8 线程 `StatsCacheImpl::get` 读微基准，以及 `N = 1k/10k/50k` 读写混合 churn 基准（`put + 3*get` 交替，确认相对 `main` 无退化）。
 
 ---
 
@@ -235,34 +242,36 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
 - 所有 `infoschema_v2.rs:1321, 1423, 1555, 1629, 1741` 的 `table_cache.get` 都进入 `Sieve::get`（`sieve.rs:322-332`），在排他锁内执行：查表 → 写 `e.visited = true` → **调用 `s.hook.on_hit()` / `on_miss()`（`:327, 330`）** → `e.value.clone()`。
 
 #### 4.5.2 优化方案
-1. **读写锁 + `AtomicBool` 惰性置位（`crates/infoschema/src/sieve.rs`）**：
-   - 将 `Sieve::mu`（`:230`）从 `parking_lot::Mutex<Inner<K, V>>` 改为 `parking_lot::RwLock<Inner<K, V>>`（`parking_lot = "0.12"` 已在 `crates/infoschema/Cargo.toml:30` 中）。
-   - 将 `Entry::visited`（`:46`）从 `bool` 改为 `AtomicBool`。
-   - `Sieve::get`（`:322-332`）获取 `self.mu.read()`：命中时采用 **check-before-write**避免重复脏写缓存行：
+> 同 §4.4.2，实测初版朴素 `RwLock` 在 8 核 ARM64 上 `Sieve::get` 反退化（`17.87 → 5.75 Mops/s`），故采用 **64 分片无锁 `ArcSwapOption` 读快照 + 每分片均摊重建**。
+
+1. **64 分片无锁读快照 + `SharedSlot<V>` 共享 `visited` 位（`crates/infoschema/src/sieve.rs`）**：
+   - 将每个条目拆为共享不可变值与原子访问位 `struct SharedSlot<V> { value: V, visited: AtomicBool }`，`Entry<K, V>` 持有 `slot: Arc<SharedSlot<V>>`。
+   - 将 `Inner::items` 拆为 64 分片 `shards: Box<[HashMap<K, Entry<K, V>>; 64]>`（按 `RandomState` 哈希定位分片，SIEVE 全局双向链表 `ll` 与 `hand` 仍由 `mu: Mutex<Inner<K, V>>` 保护），在 `Sieve` 上配对 `read_snaps: Box<[ArcSwapOption<HashMap<K, Arc<SharedSlot<V>>>>; 64]>` 与无锁 `len: AtomicUsize`。
+   - `Sieve::get(&key)`：先无锁读取 `read_snaps[shard].load()`，命中时采用 **check-before-write** 避免重复脏写缓存行：
      ```rust
-     if !e.visited.load(Ordering::Relaxed) {
-         e.visited.store(true, Ordering::Relaxed);
+     if !slot.visited.load(Ordering::Relaxed) {
+         slot.visited.store(true, Ordering::Relaxed);
      }
      ```
-     克隆 `V`（`Arc<Table>`）后**先释放读锁，再调用指标 hook**。
-   - `contains`（`:356`）、`peek`（`:361`）、`capacity`（`:286`）、`size`（`:366`）、`len`（`:371`）同步切为 `self.mu.read()`。
-   - `set`（`:291`）、`remove`（`:335`）、`purge`（`:382`）、`evict`（`:423`）继续持有写锁；`evict` 中清零使用 `e.visited.store(false, Ordering::Relaxed)`（或 `*get_mut() = false`），`set` 更新已存在键用 `store(true, Ordering::Relaxed)`。`Entry::size(&mut self)`（`:54`）仅在写锁内调用，签名不变。
+     克隆 `V`（`Arc<Table>`）后在锁外调用指标 hook。仅当该分片快照因近期写而失效时回退 `self.mu.lock()`，累加 `reads_since_write[shard]`，并在 `reads_since_write[shard] >= max(2, shard.len())` 且 `shard.len() <= 4096` 时发布该分片快照（均摊 O(1)/读，避免 churn 负载下的锁内全量拷贝）。
+   - `contains`、`peek` 同步走分片无锁快照（未发布时回退 `mu`）；`len` 直接读取 `AtomicUsize`；`set`、`remove`、`evict`、`set_capacity_and_wait_evict` 持有 `mu` 并仅失效涉及分片（`purge` 失效全部 64 分片）。`Entry::size(&mut self)` 仅在写锁内调用，签名不变。
 2. **将 `hook` 移出 `Inner`**：
-   - `crates/infoschema/Cargo.toml:37` 已依赖 `arc-swap = "1"`。定义 `struct HookSlot(Arc<dyn SieveStatusHook>);`，将 `hook: ArcSwap<HookSlot>` 移到 `Sieve` 顶层字段（`:229-231`）；`set_status_hook`（`:258`）经 `Arc::from(hook)` 包装写入，保持外部签名不变。
-   - `get()` 释放 `self.mu.read()` 后执行 `self.hook.load().0.on_hit()` / `on_miss()`，避免在持锁期间更新 Prometheus 计数器（`crates/infoschema/src/metrics.rs:25-50`）。
-   - 冷写路径 `set` / `remove_entry` / `evict` / `set_capacity` 仍可在写锁内调用 `on_update_size` / `on_update_limit`（以保持 gauge 更新顺序单调一致，避免并发 `set`/`remove` 乱序覆盖最新 size）；`on_evict` 移出锁外或保持原地均可。
+   - `crates/infoschema/Cargo.toml:37` 已依赖 `arc-swap = "1"`。定义 `struct HookSlot(Arc<dyn SieveStatusHook>);`，将 `hook: ArcSwap<HookSlot>` 移到 `Sieve` 顶层字段；`set_status_hook` 经 `Arc::from(hook)` 包装写入，保持外部签名不变。
+   - `get()` 完全在锁外执行 `self.hook.load().0.on_hit()` / `on_miss()`，避免在持锁期间更新 Prometheus 计数器（`crates/infoschema/src/metrics.rs:25-50`）。
+   - 冷写路径 `set` / `remove_entry` / `evict` / `set_capacity` 仍在写锁内调用 `on_update_size` / `on_update_limit`（以保持 gauge 更新顺序单调一致，避免并发 `set`/`remove` 乱序覆盖最新 size）。
 
 #### 4.5.3 预期收益
-- 消除高并发多核表元数据查询在 `table_cache.get` 上的排他锁串行等待及重复命中时的 `visited` 缓存行脏写（注：`RwLock::read` 仍有共享读计数原子 RMW，以 8 线程 microbench 实测验收）；在冷规划/DDL 刷新后多表并发 lookup 场景改善尾延迟。
+- 消除高并发多核表元数据查询在 `table_cache.get` 上的排他锁串行等待及重复命中时的 `visited` 缓存行脏写；纯缓存查表（`noop-hook`）达 `57–88 Mops/s`，`metrics-hook` 较 `RwLock` 提升 `3.4x` 且在 `N = 1k/10k/50k` churn 场景下维持 `0.24–0.33 µs/iter`、无相对 `main` 的 O(N) 退化。
 
 #### 4.5.4 对 Go 行为的影响
-- **零用户可见差异**：
-  - SIEVE 链表（`List<K>`）、`Hand::{None, Node, Stale}`、`Purge` 保留 stale hand、每次 `Set` 最多驱逐 10 项、`SieveSize`（A3）及所有 Prometheus 指标名称/语义（`metrics.rs:3-5`）全部保持不变。
-  - `evict` 在写锁下运行，`RwLock` 的 unlock-release / lock-acquire 保证 `visited` 清零与后续 `get` 之间存在 happens-before。
+- **零语义差异（含 A3 容量口径说明）**：
+  - SIEVE 链表（`List<K>`）、`Hand::{None, Node, Stale}`、`Purge` 保留 stale hand、每次 `Set` 最多驱逐 10 项及所有 Prometheus 指标名称/语义（`metrics.rs:3-5`）全部保持不变。
+  - **A3 说明**：`Entry::size()` 新增计入 `std::mem::size_of::<SharedSlot<V>>()`（不含 16 字节 `Arc` 控制块头）；由于单条计账字节数略有增加，相同字节容量上限下可容纳的条目数会略少于改前，属于既有 A3 例外（Rust 内存布局估算替代 Go 反射 `Sizeof`）的预期口径。
+  - `evict` 在写锁下运行，`visited` 通过共享 `Arc<SharedSlot<V>>` 被写锁与无锁读快照共同观测，驱逐顺序与语义不变。
 
 #### 4.5.5 验证方法
-- 保留并跑通 `sieve.rs:463-557` 全部单测（含 `test_sieve_policy`、`test_purge`、`test_cache_size`）。
-- 新增多线程并发 `get` + `set` + `remove` + `purge` + `set_status_hook` 压测（验证无死锁、无 panic、size 账目最终一致）及 8 线程 `table_cache.get` microbench 前后对比。
+- 保留并跑通 `sieve.rs` 全部单测（含 `test_sieve_policy`、`test_purge`、`test_cache_size`）。
+- 新增快照失效线性一致性单测、多线程并发 `get` + `set` + `remove` + `purge` + `set_status_hook` 压测（验证无死锁、无 panic、size 账目最终一致）、8 线程 `Sieve::get` 读微基准，以及 `N = 1k/10k/50k` 读写混合 churn 基准（`miss + set + 3*get` 交替，确认相对 `main` 无退化）。
 
 ---
 
@@ -272,7 +281,7 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
 
 | 顺序 | PR | 包含项 | 改动文件 | 预估规模 |
 | :---: | :---: | --- | --- | :---: |
-| 1 | PR-1 | Item 4 + Item 5（全局锁消除） | `crates/statistics/Cargo.toml`, `crates/statistics/src/handle/cache/{lfu,mod}.rs`, `crates/statistics/tests/stats_handle_unit.rs`, `crates/infoschema/src/sieve.rs` | ~250 行 |
+| 1 | PR-1 | Item 4 + Item 5（全局锁消除） | `crates/metrics/src/lib.rs`, `crates/statistics/Cargo.toml`, `crates/statistics/src/handle/cache/{lfu,mod}.rs`, `crates/statistics/tests/stats_handle_unit.rs`, `crates/infoschema/src/sieve.rs`, `specs/D16.1-read-path-perf/spec.md` | ~450 行 |
 | 2 | PR-2 | Item 1（`ProcessInfo` / `AliveGuard` / `clock_gettime`） | `crates/memory/src/sqlkiller.rs`, `crates/server/src/{buffered_read_conn,conn,conn_stmt,session_mgr}.rs`, `crates/session/src/session.rs`, `crates/poc/session/src/lib.rs`, `crates/executor/src/adapter.rs` | ~350–450 行 |
 | 3 | PR-3 | Item 2（`ImmutableKvCache` 分治批查找） | `crates/infoschema/src/tables/cache.rs`, `crates/executor/src/mem_reader.rs`, `crates/executor/src/union_scan/tests.rs` | ~250 行 |
 | 4 | PR-4 | Item 3（`MemRowsIterForTable::next_batch` 向量化过滤） | `crates/expression/src/{chunk_executor,expression}.rs`, `crates/executor/src/{mem_reader,union_scan}.rs`, `crates/executor/src/union_scan/tests.rs` | ~250 行 |

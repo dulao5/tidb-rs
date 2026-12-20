@@ -1886,9 +1886,18 @@ pub fn update_self_version_sample_count(ok: bool) -> u64 {
         .get_sample_count()
 }
 
+static STATS_CACHE_HIT_COUNTER: LazyLock<IntCounter> =
+    LazyLock::new(|| STATS_CACHE_COUNTER.with_label_values(&["hit"]));
+static STATS_CACHE_MISS_COUNTER: LazyLock<IntCounter> =
+    LazyLock::new(|| STATS_CACHE_COUNTER.with_label_values(&["miss"]));
+
 /// Increment `tidb_statistics_stats_cache_op{type}` (Go `cache/internal/metrics`).
 pub fn stats_cache_op_inc(typ: &str) {
-    STATS_CACHE_COUNTER.with_label_values(&[typ]).inc();
+    match typ {
+        "hit" => STATS_CACHE_HIT_COUNTER.inc(),
+        "miss" => STATS_CACHE_MISS_COUNTER.inc(),
+        _ => STATS_CACHE_COUNTER.with_label_values(&[typ]).inc(),
+    }
 }
 
 /// Add `v` to `tidb_statistics_stats_cache_op{type}`.
