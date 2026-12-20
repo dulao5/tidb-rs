@@ -52,7 +52,7 @@ use super::row_count_column::{
     get_column_row_count, get_row_count_by_column_ranges, get_row_count_by_int_column_ranges,
 };
 use super::row_count_index::{get_row_count_by_index_ranges, out_of_range_on_index};
-use super::trace::{StatsItem, check_no_trace, record_used_item_stats_status};
+use super::trace::{StatsItem, ce_trace_expr, check_no_trace, record_used_item_stats_status};
 use crate::PlanCtx;
 use crate::ranger::{self, RangeType};
 use crate::util::path::AccessPath;
@@ -82,11 +82,24 @@ pub fn selectivity(
     }
     let mut ret = 1.0;
     let vars = &*ctx.vars;
+    let sc = vars.stmt_ctx();
     let table_id = coll.physical_id;
     // TODO: If len(exprs) is bigger than 63, we could use bitset structure to replace the int64.
     // This will simplify some code and speed up if we use this rather than a boolean slice.
     if exprs.len() > 63 || (coll.col_num() == 0 && coll.idx_num() == 0) {
         ret = pseudo_selectivity(ctx, coll, exprs);
+        if sc.enable_optimizer_ce_trace
+            && let Some(composed) =
+                tidb_expression::expression::compose_cnf_condition(&*ctx.expr_ctx, exprs)
+        {
+            ce_trace_expr(
+                ctx,
+                table_id,
+                "Table Stats-Pseudo-Expression",
+                &composed,
+                ret * coll.realtime_count as f64,
+            );
+        }
         return Ok((ret, Vec::new()));
     }
 
@@ -237,6 +250,7 @@ pub fn selectivity(
         .wrapping_shl(remained_exprs.len() as u32)
         .wrapping_sub(1);
 
+    let mut cur_expr: Vec<ExprRef> = Vec::new();
     for &set in &used_sets {
         let set = &nodes[set];
         mask &= !set.mask;
@@ -247,6 +261,25 @@ pub fn selectivity(
         // conditions.
         if set.part_cover {
             ret *= selectionFactor;
+        }
+        if sc.enable_optimizer_ce_trace {
+            // Tracing for the expression estimation results after applying this StatsNode.
+            for (i, e) in remained_exprs.iter().enumerate() {
+                if set.mask & (1i64 << i) > 0 {
+                    cur_expr.push(Arc::clone(e));
+                }
+            }
+            if let Some(composed) =
+                tidb_expression::expression::compose_cnf_condition(&*ctx.expr_ctx, &cur_expr)
+            {
+                ce_trace_expr(
+                    ctx,
+                    table_id,
+                    "Table Stats-Expression-CNF",
+                    &composed,
+                    ret * coll.realtime_count as f64,
+                );
+            }
         }
     }
 
@@ -380,10 +413,36 @@ pub fn selectivity(
             selectivity = msub(selectivity + cur_selectivity, selectivity, cur_selectivity);
         }
 
+        if sc.enable_optimizer_ce_trace {
+            // Tracing for the expression estimation results of this DNF.
+            ce_trace_expr(
+                ctx,
+                table_id,
+                "Table Stats-Expression-DNF",
+                &remained_exprs[i],
+                selectivity * coll.realtime_count as f64,
+            );
+        }
+
         if selectivity != 0.0 {
             ret *= selectivity;
             mask &= !(1i64 << i);
             not_covered_dnf.remove(&i);
+        }
+        if sc.enable_optimizer_ce_trace {
+            // Tracing for the expression estimation results after applying the DNF estimation result.
+            cur_expr.push(Arc::clone(&remained_exprs[i]));
+            if let Some(composed) =
+                tidb_expression::expression::compose_cnf_condition(&*ctx.expr_ctx, &cur_expr)
+            {
+                ce_trace_expr(
+                    ctx,
+                    table_id,
+                    "Table Stats-Expression-CNF",
+                    &composed,
+                    ret * coll.realtime_count as f64,
+                );
+            }
         }
     }
 
@@ -458,6 +517,20 @@ pub fn selectivity(
             );
         }
         ret *= min_selectivity;
+    }
+
+    if sc.enable_optimizer_ce_trace
+        && let Some(total_expr) =
+            tidb_expression::expression::compose_cnf_condition(&*ctx.expr_ctx, &remained_exprs)
+    {
+        // Tracing for the expression estimation results after applying the default selectivity.
+        ce_trace_expr(
+            ctx,
+            table_id,
+            "Table Stats-Expression-CNF",
+            &total_expr,
+            ret * coll.realtime_count as f64,
+        );
     }
 
     Ok((ret, nodes))

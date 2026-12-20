@@ -499,6 +499,13 @@ pub struct StatementContext {
     /// EnableOptimizerCETrace indicate if cardinality estimation internal process needs to be
     /// traced.
     pub enable_optimizer_ce_trace: bool,
+    /// OptimizerCETrace holds the cardinality estimation trace collected when
+    /// `enable_optimizer_ce_trace` is set (`None` on normal statements for zero hot-path overhead;
+    /// inner `None` encodes as `"null\n"` when no record was collected and `refineCETrace` did not
+    /// run, matching Go's nil `[]*CETraceRecord` slice).
+    pub optimizer_ce_trace: Option<
+        Arc<parking_lot::Mutex<Option<Vec<tidb_execdetails::tracing::opt_trace::CETraceRecord>>>>,
+    >,
     /// EnableOptimizerDebugTrace indicate if optimizer debug trace should be enabled.
     pub enable_optimizer_debug_trace: bool,
     /// WaitLockLeaseTime is the duration of cached table read lease expiration time.
@@ -709,6 +716,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         enable_optimize_trace: false,
         optimize_tracer: None,
         enable_optimizer_ce_trace: false,
+        optimizer_ce_trace: None,
         enable_optimizer_debug_trace: false,
         wait_lock_lease_time: Duration::ZERO,
         weak_consistency: false,
@@ -916,6 +924,7 @@ impl StatementContext {
             enable_optimize_trace,
             optimize_tracer,
             enable_optimizer_ce_trace,
+            optimizer_ce_trace,
             enable_optimizer_debug_trace,
             wait_lock_lease_time,
             weak_consistency,
@@ -1073,6 +1082,7 @@ impl StatementContext {
         *enable_optimize_trace = false;
         *optimize_tracer = None;
         *enable_optimizer_ce_trace = false;
+        *optimizer_ce_trace = None;
         *enable_optimizer_debug_trace = false;
         *wait_lock_lease_time = Duration::ZERO;
         *weak_consistency = false;

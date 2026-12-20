@@ -1,10 +1,8 @@
 //! go-file: pkg/planner/cardinality/trace.go
 //!
-//! The estimation traces (`TRACE PLAN TARGET='estimation'`, the optimizer debug trace) remain
-//! a boundary (`blocked-by:D10.6`, specs/D10.6-cardinality §1.2): the entry points return a
-//! boundary error when either trace is on. `recordUsedItemStatsStatus` (VS2-05) records
-//! non-`FullLoad` column/index statistics into `StatementContext.UsedStatsInfo` (D00.1 P1-1),
-//! resolving table/partition names via `crate::core::stats::get_tbl_info_for_used_stats_by_physical_id`.
+//! Cardinality estimation tracing (`ceTraceExpr`, `exprToString`, `ceTraceRange`,
+//! `TRACE PLAN TARGET = 'estimation'`) and `recordUsedItemStatsStatus` (VS2-05).
+//! Optimizer debug tracing (`enable_optimizer_debug_trace`) remains a boundary (`blocked-by:D14.3`).
 
 // Go package-level names (pseudoEqualRate, TypeLonglong, ...), mapping rule M-GONAME.
 #![allow(non_upper_case_globals)]
@@ -13,6 +11,14 @@ use std::sync::{Arc, Mutex};
 
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
+use tidb_base::errors::RedactLogDisable;
+use tidb_chunk::Row;
+use tidb_execdetails::tracing::opt_trace::CETraceRecord;
+use tidb_expression::expression::EvalState;
+use tidb_expression::{Expr, ExprRef};
+use tidb_parser::ast;
+use tidb_sessionctx::exprctx::EvalContext;
+use tidb_sessionctx::ranger::types::Range;
 use tidb_sessionctx::stmtctx::UsedStatsInfoForTable;
 use tidb_statistics::histogram::StatsLoadedStatus;
 use tidb_statistics::table::ColAndIdxExistenceMap;
@@ -27,18 +33,141 @@ pub(crate) enum StatsItem<'a> {
     Index(Option<&'a Index>),
 }
 
-/// The optimizer debug trace and the CE trace are not ported (module doc): a statement with
-/// either on gets a boundary error instead of an estimate without its trace.
-// glue: boundary of the trace functions of trace.go / debugtrace (D10.6 part 2)
+/// The optimizer debug trace is not ported (`D14.3`): a statement with
+/// `enable_optimizer_debug_trace` on gets a boundary error instead of an estimate without its trace.
+// glue: boundary of the debug trace functions of trace.go / debugtrace
 pub(crate) fn check_no_trace(sctx: &PlanCtx<'_>) -> Result<(), Error> {
     let sc = sctx.vars.stmt_ctx();
-    if sc.enable_optimizer_debug_trace || sc.enable_optimizer_ce_trace {
-        return Err(blocked(
-            "D10.6",
-            "optimizer debug trace / CE trace of the estimation",
-        ));
+    if sc.enable_optimizer_debug_trace {
+        return Err(blocked("D14.3", "optimizer debug trace of the estimation"));
     }
     Ok(())
+}
+
+/// `ceTraceExpr` appends an expression and related information into CE trace.
+// go: ceTraceExpr L1
+pub(crate) fn ce_trace_expr(
+    sctx: &PlanCtx<'_>,
+    table_id: i64,
+    tp: &str,
+    expr: &ExprRef,
+    row_count: f64,
+) {
+    let eval_ctx = sctx.expr_ctx.get_eval_ctx();
+    let eval_state = EvalState::new();
+    let expr_str = match expr_to_string(eval_ctx.as_ref(), &eval_state, expr) {
+        Ok(s) => s,
+        Err(_) => {
+            tidb_base::log_debug!(
+                "Failed to trace CE of an expression",
+                "category" => "OptimizerTrace"
+            );
+            return;
+        }
+    };
+    let rec = CETraceRecord {
+        table_name: String::new(),
+        tp: tp.to_owned(),
+        expr: expr_str,
+        table_id,
+        row_count: row_count as u64,
+    };
+    if let Some(slot) = sctx.vars.stmt_ctx().optimizer_ce_trace.as_ref() {
+        slot.lock().get_or_insert_with(Vec::new).push(rec);
+    }
+}
+
+/// `exprToString` prints an `Expression` into a string which can appear in a SQL.
+// go: exprToString L1
+pub(crate) fn expr_to_string(
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    e: &Expr,
+) -> Result<String, Error> {
+    match e {
+        Expr::ScalarFunction(sf) => {
+            let mut buffer = String::new();
+            buffer.push('`');
+            buffer.push_str(&sf.func_name.l);
+            buffer.push_str("`(");
+            if sf.func_name.l == ast::funcs::Cast {
+                for arg in sf.get_args() {
+                    let arg_str = expr_to_string(ctx, st, arg)?;
+                    buffer.push_str(&arg_str);
+                    buffer.push_str(", ");
+                    buffer.push_str(&sf.ret_type().to_string());
+                }
+            } else {
+                let args = sf.get_args();
+                for (i, arg) in args.iter().enumerate() {
+                    let arg_str = expr_to_string(ctx, st, arg)?;
+                    buffer.push_str(&arg_str);
+                    if i + 1 != args.len() {
+                        buffer.push_str(", ");
+                    }
+                }
+            }
+            buffer.push(')');
+            Ok(buffer)
+        }
+        Expr::Column(col) => {
+            Ok(String::from_utf8_lossy(&col.string_with_ctx(ctx, RedactLogDisable)).into_owned())
+        }
+        Expr::CorrelatedColumn(_) => Err(tidb_base::errors::new(
+            "tracing for correlated columns not supported now",
+        )),
+        Expr::Constant(c) => {
+            let value = c.eval(ctx, st, Row::default())?;
+            let mut buf = Vec::new();
+            crate::ranger::ranger::restore_value(&mut buf, &value)?;
+            Ok(String::from_utf8_lossy(&buf).into_owned())
+        }
+    }
+}
+
+/// `ceTraceRange` appends a list of ranges and related information into CE trace.
+// go: ceTraceRange L1
+pub(crate) fn ce_trace_range(
+    sctx: &PlanCtx<'_>,
+    table_id: i64,
+    col_names: &[String],
+    ranges: &[Range],
+    tp: &str,
+    row_count: u64,
+) {
+    let sc = sctx.vars.stmt_ctx();
+    let tc = sc.type_ctx();
+    let all_point = ranges.iter().all(|ran| ran.is_point_nullable(&tc));
+    let full_tp = if all_point {
+        format!("{tp}-Point")
+    } else {
+        format!("{tp}-Range")
+    };
+    let expr = match crate::ranger::ranges_to_string(sc, ranges, col_names) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(err) => {
+            tidb_base::log_debug!(
+                "Failed to trace CE of ranges",
+                "category" => "OptimizerTrace",
+                "error" => &err
+            );
+            String::new()
+        }
+    };
+    // We don't need to record meaningless expressions.
+    if expr.is_empty() || expr == "true" || expr == "false" {
+        return;
+    }
+    let rec = CETraceRecord {
+        table_name: String::new(),
+        tp: full_tp,
+        expr,
+        table_id,
+        row_count,
+    };
+    if let Some(slot) = sc.optimizer_ce_trace.as_ref() {
+        slot.lock().get_or_insert_with(Vec::new).push(rec);
+    }
 }
 
 /// recordUsedItemStatsStatus only records un-FullLoad item load status during user query.

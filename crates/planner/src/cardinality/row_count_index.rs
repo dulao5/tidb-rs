@@ -37,7 +37,7 @@ use super::selectivity::{
     get_equal_cond_selectivity, is_last_bucket_end_value_underrepresented,
     out_of_range_eq_selectivity, outOfRangeBetweenRate,
 };
-use super::trace::{StatsItem, check_no_trace, record_used_item_stats_status};
+use super::trace::{StatsItem, ce_trace_range, check_no_trace, record_used_item_stats_status};
 use crate::PlanCtx;
 use crate::core::cost::ToleranceFactor;
 use crate::util::fixcontrol::{self, Fix47400};
@@ -61,6 +61,14 @@ pub fn get_row_count_by_index_ranges(
     let vars = &*sctx.vars;
     let sc = vars.stmt_ctx();
     let idx = coll.get_idx(idx_id).map(Arc::as_ref);
+    let col_names: Vec<String> = if sc.enable_optimizer_ce_trace {
+        idx.and_then(|i| i.info.as_ref())
+            .and_then(|info| info.columns.as_ref())
+            .map(|cols| cols.iter().map(|c| c.name.o.clone()).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     record_used_item_stats_status(sctx, StatsItem::Index(idx), coll.physical_id, idx_id);
     // Fast-path: a full-range scan over a non-MV index returns exactly RealtimeCount
     // regardless of histogram availability, so we can short-circuit before
@@ -85,16 +93,27 @@ pub fn get_row_count_by_index_ranges(
                 .as_ref()
                 .map_or(0, Vec::len) as isize;
         }
-        return get_pseudo_row_count_by_index_ranges(
+        let result = get_pseudo_row_count_by_index_ranges(
             &sc.type_ctx(),
             index_ranges,
             coll.realtime_count as f64,
             cols_len,
-        );
+        )?;
+        if sc.enable_optimizer_ce_trace && idx.is_some() {
+            ce_trace_range(
+                sctx,
+                coll.physical_id,
+                &col_names,
+                index_ranges,
+                "Index Stats-Pseudo",
+                result as u64,
+            );
+        }
+        return Ok(result);
     }
     let idx = idx.expect("valid index stats");
     let (realtime_cnt, modify_count) = coll.get_scaled_realtime_and_modify_cnt(Some(idx));
-    if idx.cm_sketch.is_some() && idx.stats_ver == Version1 {
+    let res = if idx.cm_sketch.is_some() && idx.stats_ver == Version1 {
         get_index_row_count_for_stats_v1(sctx, coll, idx_id, index_ranges)
     } else {
         get_index_row_count_for_stats_v2(
@@ -106,7 +125,19 @@ pub fn get_row_count_by_index_ranges(
             realtime_cnt,
             modify_count,
         )
+    };
+    if sc.enable_optimizer_ce_trace {
+        let cnt = res.as_ref().copied().unwrap_or(0.0);
+        ce_trace_range(
+            sctx,
+            coll.physical_id,
+            &col_names,
+            index_ranges,
+            "Index Stats",
+            cnt as u64,
+        );
     }
+    res
 }
 
 /// getIndexRowCountForStatsV1 estimates the row count for stats version 1 index ranges.

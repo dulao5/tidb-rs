@@ -10460,8 +10460,7 @@ fn trace_plan_end_to_end_errors_d143_guards_and_super_read_only() {
         "{err_fmt}"
     );
 
-    // 4. Deferred variants (TRACE [FORMAT=...] and TRACE PLAN TARGET='debug') return blocked-by:D14.3 before Open,
-    //    and TRACE PLAN TARGET='estimation' returns blocked-by:D14.2 before Open until O-4b-2 lands.
+    // 4. Deferred variants (TRACE [FORMAT=...] and TRACE PLAN TARGET='debug') return blocked-by:D14.3 before Open.
     for deferred_sql in [
         "TRACE SELECT 1",
         "TRACE FORMAT = 'json' SELECT 1",
@@ -10473,11 +10472,49 @@ fn trace_plan_end_to_end_errors_d143_guards_and_super_read_only() {
             .expect(deferred_sql);
         assert_eq!(blocked(&err), Some("D14.3"), "{deferred_sql}: {err}");
     }
+
+    // 4b. TRACE PLAN TARGET = 'estimation' returns deduplicated, sorted CETraceRecord JSON array
+    //     with table_name populated and escape_html = false, and "null\n" when doOptimize is skipped.
     let est_sql = "TRACE PLAN TARGET = 'estimation' SELECT id FROM sbtest1 WHERE id < 10";
-    let est_err = block_on(s.execute_stmt(parse(est_sql), est_sql))
-        .err()
-        .expect(est_sql);
-    assert_eq!(blocked(&est_err), Some("D14.2"), "{est_sql}: {est_err}");
+    let mut est_rs = block_on(s.execute_stmt(parse(est_sql), est_sql))
+        .unwrap()
+        .expect("rows");
+    let mut est_chk = est_rs.new_chunk().unwrap();
+    block_on(est_rs.next(&mut s, &mut est_chk)).unwrap();
+    assert_eq!(est_chk.num_rows(), 1);
+    let ce_json = std::str::from_utf8(est_chk.get_row(0).get_bytes(0))
+        .unwrap()
+        .to_owned();
+    block_on(est_rs.close(&mut s)).unwrap();
+    assert!(
+        ce_json.ends_with('\n'),
+        "expected trailing newline: {ce_json}"
+    );
+    assert!(
+        !ce_json.contains("\\u003c"),
+        "SetEscapeHTML(false) must not escape '<': {ce_json}"
+    );
+    let ce_val: serde_json::Value = serde_json::from_str(&ce_json).expect("valid CE trace JSON");
+    let ce_arr = ce_val.as_array().expect("CE trace should be JSON array");
+    assert!(!ce_arr.is_empty(), "expected non-empty CE trace: {ce_json}");
+    assert!(
+        ce_arr.iter().any(|rec| rec["table_name"] == "sbtest1"),
+        "expected table_name=sbtest1 in CE trace: {ce_json}"
+    );
+    assert!(!s.vars().stmt_ctx().enable_optimizer_ce_trace);
+    assert!(s.vars().stmt_ctx().optimizer_ce_trace.is_none());
+
+    let est_set_sql = "TRACE PLAN TARGET = 'estimation' SET @a = 1";
+    let mut est_set_rs = block_on(s.execute_stmt(parse(est_set_sql), est_set_sql))
+        .unwrap()
+        .expect("rows");
+    let mut est_set_chk = est_set_rs.new_chunk().unwrap();
+    block_on(est_set_rs.next(&mut s, &mut est_set_chk)).unwrap();
+    let ce_set_json = std::str::from_utf8(est_set_chk.get_row(0).get_bytes(0))
+        .unwrap()
+        .to_owned();
+    block_on(est_set_rs.close(&mut s)).unwrap();
+    assert_eq!(ce_set_json, "null\n");
 
     // 5. tidb_super_read_only=ON with privilege manager rejects TRACE PLAN with ErrSQLInReadOnlyMode (1836).
     struct DenyDynamicPrivMgr;

@@ -29,7 +29,7 @@ use super::pseudo::{
 };
 use super::row_count_index::estimate_row_count_with_uniform_distribution;
 use super::selectivity::{is_last_bucket_end_value_underrepresented, out_of_range_eq_selectivity};
-use super::trace::{StatsItem, check_no_trace, record_used_item_stats_status};
+use super::trace::{StatsItem, ce_trace_range, check_no_trace, record_used_item_stats_status};
 use crate::PlanCtx;
 use crate::core::cost::ToleranceFactor;
 use crate::util::fixcontrol::{self, Fix47400};
@@ -56,22 +56,50 @@ pub fn get_row_count_by_column_ranges(
     }
     record_used_item_stats_status(sctx, StatsItem::Column(c), coll.physical_id, col_info_id);
     if column_stats_is_invalid(c, Some(vars), coll, col_unique_id) {
-        return get_pseudo_row_count_by_column_ranges(
+        let result = get_pseudo_row_count_by_column_ranges(
             &sc.type_ctx(),
             coll.realtime_count as f64,
             col_ranges,
             0,
-        );
+        )?;
+        if sc.enable_optimizer_ce_trace
+            && let Some(col) = c
+            && let Some(info) = col.info.as_ref()
+        {
+            ce_trace_range(
+                sctx,
+                coll.physical_id,
+                std::slice::from_ref(&info.name.o),
+                col_ranges,
+                "Column Stats-Pseudo",
+                result as u64,
+            );
+        }
+        return Ok(result);
     }
     let c = c.expect("valid column stats");
-    get_column_row_count(
+    let res = get_column_row_count(
         sctx,
         c,
         col_ranges,
         coll.realtime_count,
         coll.modify_count,
         false,
-    )
+    );
+    if sc.enable_optimizer_ce_trace
+        && let Some(info) = c.info.as_ref()
+    {
+        let cnt = res.as_ref().copied().unwrap_or(0.0);
+        ce_trace_range(
+            sctx,
+            coll.physical_id,
+            std::slice::from_ref(&info.name.o),
+            col_ranges,
+            "Column Stats",
+            cnt as u64,
+        );
+    }
+    res
 }
 
 /// GetRowCountByIntColumnRanges estimates the row count by a slice of IntColumnRange.
@@ -84,6 +112,7 @@ pub fn get_row_count_by_int_column_ranges(
 ) -> Result<f64, Error> {
     check_no_trace(sctx)?;
     let vars = &*sctx.vars;
+    let sc = vars.stmt_ctx();
     let c = coll.get_col(col_unique_id).map(Arc::as_ref);
     let mut col_info_id = col_unique_id;
     if !coll.unique_id2_col_info_id.is_empty() {
@@ -103,17 +132,44 @@ pub fn get_row_count_by_int_column_ranges(
         } else {
             get_pseudo_row_count_by_unsigned_int_ranges(int_ranges, coll.realtime_count as f64)
         };
+        if sc.enable_optimizer_ce_trace
+            && let Some(col) = c
+            && let Some(info) = col.info.as_ref()
+        {
+            ce_trace_range(
+                sctx,
+                coll.physical_id,
+                std::slice::from_ref(&info.name.o),
+                int_ranges,
+                "Column Stats-Pseudo",
+                result as u64,
+            );
+        }
         return Ok(result);
     }
     let c = c.expect("valid column stats");
-    get_column_row_count(
+    let res = get_column_row_count(
         sctx,
         c,
         int_ranges,
         coll.realtime_count,
         coll.modify_count,
         true,
-    )
+    );
+    if sc.enable_optimizer_ce_trace
+        && let Some(info) = c.info.as_ref()
+    {
+        let cnt = res.as_ref().copied().unwrap_or(0.0);
+        ce_trace_range(
+            sctx,
+            coll.physical_id,
+            std::slice::from_ref(&info.name.o),
+            int_ranges,
+            "Column Stats",
+            cnt as u64,
+        );
+    }
+    res
 }
 
 /// equalRowCountOnColumn estimates the row count by a slice of Range and a Datum.
