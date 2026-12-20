@@ -232,13 +232,13 @@ impl ImmutableKvCache {
         }
     }
 
-    /// Lower-bound binary search: returns the first index `i` such that `key_at(i) >= target`
-    /// (or `self.len()` if all keys are `< target`).
-    // glue: binary search lower bound
+    /// Lower-bound binary search within `[lo, hi)`: returns the first index `i` in `[lo, hi]`
+    /// such that `key_at(i) >= target` (or `hi` if all keys in `[lo, hi)` are `< target`).
+    // glue: bounded binary search lower bound (D16.1 Item 2, rs-native-opt)
     #[inline]
-    pub fn partition_point(&self, target: &[u8]) -> usize {
-        let mut lo = 0usize;
-        let mut hi = self.ends.len();
+    pub fn partition_point_in(&self, lo: usize, hi: usize, target: &[u8]) -> usize {
+        let mut hi = hi.min(self.ends.len());
+        let mut lo = lo.min(hi);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             if self.key_at(mid) < target {
@@ -248,6 +248,146 @@ impl ImmutableKvCache {
             }
         }
         lo
+    }
+
+    /// Lower-bound binary search: returns the first index `i` such that `key_at(i) >= target`
+    /// (or `self.len()` if all keys are `< target`).
+    // glue: binary search lower bound
+    #[inline]
+    pub fn partition_point(&self, target: &[u8]) -> usize {
+        self.partition_point_in(0, self.ends.len(), target)
+    }
+
+    // glue: single-key lookup within non-empty `[lo, hi)` with O(1) adjacent fast path (D16.1 Item 2)
+    #[inline]
+    fn lookup_one_in(&self, lo: usize, hi: usize, key: &[u8]) -> (usize, Option<usize>) {
+        debug_assert!(lo < hi && hi <= self.ends.len());
+        match self.key_at(lo).cmp(key) {
+            std::cmp::Ordering::Equal => (lo, Some(lo)),
+            std::cmp::Ordering::Greater => (lo, None),
+            std::cmp::Ordering::Less => {
+                let pos = self.partition_point_in(lo + 1, hi, key);
+                if pos < hi && self.key_at(pos) == key {
+                    (pos, Some(pos))
+                } else {
+                    (pos, None)
+                }
+            }
+        }
+    }
+
+    // glue: divide-and-conquer recursive step for lookup_sorted_exact_by (D16.1 Item 2)
+    fn lookup_sorted_exact_rec<'a, F>(
+        &self,
+        k_lo: usize,
+        k_hi: usize,
+        key_fn: &F,
+        lo: usize,
+        hi: usize,
+        out: &mut [Option<usize>],
+    ) where
+        F: Fn(usize) -> &'a [u8],
+    {
+        if k_lo >= k_hi {
+            return;
+        }
+        if lo >= hi {
+            out[k_lo..k_hi].fill(None);
+            return;
+        }
+        let mid = k_lo + (k_hi - k_lo) / 2;
+        let key = key_fn(mid);
+
+        let mut dup_l = mid;
+        while dup_l > k_lo && key_fn(dup_l - 1) == key {
+            dup_l -= 1;
+        }
+        let mut dup_r = mid + 1;
+        while dup_r < k_hi && key_fn(dup_r) == key {
+            dup_r += 1;
+        }
+
+        let (pos, res) = self.lookup_one_in(lo, hi, key);
+        out[dup_l..dup_r].fill(res);
+
+        if k_lo < dup_l {
+            self.lookup_sorted_exact_rec(k_lo, dup_l, key_fn, lo, pos, out);
+        }
+        if dup_r < k_hi {
+            let right_lo = pos + usize::from(res.is_some());
+            self.lookup_sorted_exact_rec(dup_r, k_hi, key_fn, right_lo, hi, out);
+        }
+    }
+
+    /// Batch exact-key lookup for keys in non-decreasing lexicographical order supplied by
+    /// `key_fn(0..k_len)` within `[lo, hi)` (D16.1 Item 2, `rs-native-opt`).
+    ///
+    /// Narrows `[lo, hi)` using the first and last keys first, then recurses by divide-and-conquer
+    /// on the remaining keys so both uniformly distributed and clustered batches minimize
+    /// comparisons and cache misses without allocating a temporary slice of key references.
+    // glue: zero-allocation divide-and-conquer sorted batch lookup (D16.1 Item 2, rs-native-opt)
+    pub fn lookup_sorted_exact_by<'a, F>(
+        &self,
+        k_len: usize,
+        key_fn: &F,
+        lo: usize,
+        hi: usize,
+        out: &mut [Option<usize>],
+    ) where
+        F: Fn(usize) -> &'a [u8],
+    {
+        assert_eq!(out.len(), k_len);
+        if k_len == 0 {
+            return;
+        }
+        let hi = hi.min(self.ends.len());
+        let lo = lo.min(hi);
+        if lo >= hi {
+            out.fill(None);
+            return;
+        }
+
+        // Narrow search window with first key and propagate across leading duplicates.
+        let first_key = key_fn(0);
+        let mut first_end = 1usize;
+        while first_end < k_len && key_fn(first_end) == first_key {
+            first_end += 1;
+        }
+        let (pos_first, res_first) = self.lookup_one_in(lo, hi, first_key);
+        out[..first_end].fill(res_first);
+        if first_end == k_len {
+            return;
+        }
+        let inner_lo = pos_first + usize::from(res_first.is_some());
+        if inner_lo >= hi {
+            out[first_end..].fill(None);
+            return;
+        }
+
+        // Narrow upper bound with last key and propagate across trailing duplicates.
+        let last_key = key_fn(k_len - 1);
+        let mut last_start = k_len - 1;
+        while last_start > first_end && key_fn(last_start - 1) == last_key {
+            last_start -= 1;
+        }
+        let (pos_last, res_last) = self.lookup_one_in(inner_lo, hi, last_key);
+        out[last_start..].fill(res_last);
+        if first_end < last_start {
+            self.lookup_sorted_exact_rec(first_end, last_start, key_fn, inner_lo, pos_last, out);
+        }
+    }
+
+    /// Batch exact-key lookup for a slice of keys sorted in non-decreasing lexicographical order
+    /// within `[lo, hi)` (D16.1 Item 2, `rs-native-opt`).
+    // glue: slice wrapper over lookup_sorted_exact_by (D16.1 Item 2, rs-native-opt)
+    pub fn lookup_sorted_exact(
+        &self,
+        sorted_keys: &[&[u8]],
+        lo: usize,
+        hi: usize,
+        out: &mut [Option<usize>],
+    ) {
+        self.lookup_sorted_exact_by(sorted_keys.len(), &|i| sorted_keys[i], lo, hi, out);
     }
 
     /// Point lookup for `key` in O(log N) with zero heap allocations.
@@ -892,5 +1032,177 @@ impl PhysicalTable for CachedTableImpl {
     // glue: embedded TableCommon.GetPhysicalID
     fn get_physical_id(&self) -> i64 {
         self.common.get_physical_id()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_cache(keys: &[&[u8]]) -> ImmutableKvCache {
+        let mut b = ImmutableKvCacheBuilder::new(MAX_CACHED_TABLE_LOAD_BYTES);
+        for (i, k) in keys.iter().enumerate() {
+            let v = format!("v{i}");
+            b.push(k, v.as_bytes()).expect("push sorted key");
+        }
+        b.finish()
+    }
+
+    #[test]
+    fn d161_lookup_sorted_exact_edge_cases() {
+        // Empty cache.
+        let empty = ImmutableKvCache::empty();
+        let mut out = vec![Some(99); 2];
+        empty.lookup_sorted_exact(&[b"a", b"b"], 0, 0, &mut out);
+        assert_eq!(out, vec![None, None]);
+        let mut empty_out: Vec<Option<usize>> = Vec::new();
+        empty.lookup_sorted_exact(&[], 0, 0, &mut empty_out);
+
+        // Single-entry cache.
+        let one = build_cache(&[b"m"]);
+        let mut out1 = vec![None; 4];
+        one.lookup_sorted_exact(&[b"a", b"m", b"m", b"z"], 0, one.len(), &mut out1);
+        assert_eq!(out1, vec![None, Some(0), Some(0), None]);
+
+        // Multi-entry cache: boundaries, duplicates, all-hit, all-miss, sub-window, clamped bounds.
+        let cache = build_cache(&[b"k01", b"k03", b"k05", b"k07", b"k09", b"k11"]);
+        let mut out = vec![None; 6];
+        cache.lookup_sorted_exact(
+            &[b"k01", b"k03", b"k05", b"k07", b"k09", b"k11"],
+            0,
+            cache.len(),
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)]
+        );
+
+        // All miss (before, between, after).
+        let mut out_miss = vec![Some(0); 5];
+        cache.lookup_sorted_exact(
+            &[b"k00", b"k02", b"k04", b"k08", b"k99"],
+            0,
+            cache.len(),
+            &mut out_miss,
+        );
+        assert_eq!(out_miss, vec![None; 5]);
+
+        // All identical keys (hit and miss).
+        let mut out_dup_hit = vec![None; 4];
+        cache.lookup_sorted_exact(
+            &[b"k05", b"k05", b"k05", b"k05"],
+            0,
+            cache.len(),
+            &mut out_dup_hit,
+        );
+        assert_eq!(out_dup_hit, vec![Some(2); 4]);
+        let mut out_dup_miss = vec![Some(1); 3];
+        cache.lookup_sorted_exact(&[b"k06", b"k06", b"k06"], 0, cache.len(), &mut out_dup_miss);
+        assert_eq!(out_dup_miss, vec![None; 3]);
+
+        // Leading, middle, and trailing duplicates mixed with hits & misses.
+        let mixed: [&[u8]; 10] = [
+            b"k01", b"k01", b"k02", b"k05", b"k05", b"k05", b"k08", b"k11", b"k11", b"k12",
+        ];
+        let mut out_mixed = vec![None; mixed.len()];
+        cache.lookup_sorted_exact(&mixed, 0, cache.len(), &mut out_mixed);
+        assert_eq!(
+            out_mixed,
+            vec![
+                Some(0),
+                Some(0),
+                None,
+                Some(2),
+                Some(2),
+                Some(2),
+                None,
+                Some(5),
+                Some(5),
+                None,
+            ]
+        );
+
+        // Restricted sub-window [1, 4) only sees k03, k05, k07.
+        let mut out_win = vec![None; 5];
+        cache.lookup_sorted_exact(
+            &[b"k01", b"k03", b"k05", b"k07", b"k09"],
+            1,
+            4,
+            &mut out_win,
+        );
+        assert_eq!(out_win, vec![None, Some(1), Some(2), Some(3), None]);
+
+        // Clamped out-of-bounds [lo, hi) never panics.
+        let mut out_clamped = vec![None; 2];
+        cache.lookup_sorted_exact(&[b"k01", b"k11"], 0, 999, &mut out_clamped);
+        assert_eq!(out_clamped, vec![Some(0), Some(5)]);
+        cache.lookup_sorted_exact(&[b"k01", b"k11"], 99, 50, &mut out_clamped);
+        assert_eq!(out_clamped, vec![None, None]);
+    }
+
+    #[test]
+    fn d161_lookup_sorted_exact_fuzz_matches_get() {
+        // Build a 4,096-entry cache with gaps (even keys 0, 2, 4, ..., 8190).
+        let mut builder = ImmutableKvCacheBuilder::new(MAX_CACHED_TABLE_LOAD_BYTES);
+        for i in 0u32..4096 {
+            let k = (i * 2).to_be_bytes();
+            let v = i.to_le_bytes();
+            builder.push(&k, &v).unwrap();
+        }
+        let cache = builder.finish();
+
+        // Deterministic xorshift64* PRNG across uniform, clustered, boundary, and duplicate batches.
+        let mut rng: u64 = 0xD161_0003_CAFE_BABEu64;
+        let mut next_u64 = || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+
+        for round in 0..200 {
+            let k_len = match round % 5 {
+                0 => 1,
+                1 => 2,
+                2 => 50,
+                3 => 128,
+                _ => (next_u64() % 64) as usize,
+            };
+            let mut raw_keys: Vec<[u8; 4]> = Vec::with_capacity(k_len);
+            let cluster_base = (next_u64() % 8000) as u32;
+            for _ in 0..k_len {
+                let v = match round % 4 {
+                    // Uniform across entire domain including misses & out-of-bounds (>8190).
+                    0 => (next_u64() % 8500) as u32,
+                    // Tight cluster (sequential / adjacent keys).
+                    1 => cluster_base + (next_u64() % 32) as u32,
+                    // Heavy duplicates.
+                    2 => ((next_u64() % 12) as u32) * 200,
+                    // Exact hits + immediate neighbors.
+                    _ => (next_u64() % 4096) as u32 * 2 + (next_u64() % 2) as u32,
+                };
+                raw_keys.push(v.to_be_bytes());
+            }
+            raw_keys.sort_unstable();
+            let refs: Vec<&[u8]> = raw_keys.iter().map(|k| &k[..]).collect();
+            let mut out = vec![Some(usize::MAX); k_len];
+            cache.lookup_sorted_exact(&refs, 0, cache.len(), &mut out);
+
+            for (i, &k) in refs.iter().enumerate() {
+                let expected = cache.get(k);
+                match (out[i], expected) {
+                    (Some(idx), Some(val)) => {
+                        let (got_k, got_v) = cache.entry_at(idx).expect("valid index");
+                        assert_eq!(got_k, k, "round {round} idx {i}");
+                        assert_eq!(got_v, val, "round {round} idx {i}");
+                    }
+                    (None, None) => {}
+                    (got, exp) => {
+                        panic!("round {round} idx {i} key={k:?}: got={got:?}, expected={exp:?}");
+                    }
+                }
+            }
+        }
     }
 }

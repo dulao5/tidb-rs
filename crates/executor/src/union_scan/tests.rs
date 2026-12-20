@@ -2139,3 +2139,459 @@ async fn cached_table_union_scan_unique_index_and_selection_child() {
         );
     }
 }
+
+/// D16.1 PR-3 (Item 2): verifies `MemIndexLookUpReader` sorted batch lookup preserves exact
+/// original index order for both `keep_order=false` and `keep_order=true`, handles `desc=true`,
+/// `i64::MIN`/`i64::MAX`, duplicate handles, `v.is_empty()` tombstones, `CommonHandle`, and
+/// multi-partition `grouped_kv_ranges`.
+#[tokio::test]
+async fn d161_mem_index_lookup_batch_order_tombstone_common_handle_and_multipart() {
+    let tid = 290;
+    let tbl = make_cached_table_info(tid);
+    let idx_id = tbl.indices.as_deref().unwrap()[0].id;
+
+    // 1. IntHandle: scrambled handle order (incl. i64::MIN/MAX) + empty-value tombstone (id=400).
+    let rows_spec: &[(i64, i64, &str, bool)] = &[
+        (500, 10, "r500", false),
+        (i64::MIN, 20, "rmin", false),
+        (400, 30, "rtomb", true), // tombstone: empty record value
+        (10, 40, "r10", false),
+        (i64::MAX, 50, "rmax", false),
+        (200, 60, "r200", false),
+    ];
+    let mut pairs = Vec::new();
+    for &(id, k, c, is_tombstone) in rows_spec {
+        let (rk, rv) = encode_row_kv(tid, id, k, Some(c));
+        pairs.push((rk, if is_tombstone { Vec::new() } else { rv }));
+        pairs.push(encode_non_unique_index_kv(tid, idx_id, k, id));
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let is = build_ready_cached_is(Arc::clone(&tbl), pairs).await;
+
+    let full_range = Range {
+        low_val: vec![new_int_datum(i64::MIN)],
+        high_val: vec![new_int_datum(i64::MAX)],
+        high_exclude: false,
+        ..Range::default()
+    };
+    let expected_asc = vec![
+        (500, 10, "r500".to_owned()),
+        (i64::MIN, 20, "rmin".to_owned()),
+        (10, 40, "r10".to_owned()),
+        (i64::MAX, 50, "rmax".to_owned()),
+        (200, 60, "r200".to_owned()),
+    ];
+    let mut expected_desc = expected_asc.clone();
+    expected_desc.reverse();
+
+    for (keep_order, desc, expected) in [
+        (false, false, &expected_asc),
+        (true, false, &expected_asc),
+        (false, true, &expected_desc),
+        (true, true, &expected_desc),
+    ] {
+        let mut s = MockSession::new(ts_ms(10_200));
+        let plan = make_union_scan_over_index_lookup(
+            &tbl,
+            vec![full_range.clone()],
+            desc,
+            keep_order,
+            vec![],
+            vec![],
+        );
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        assert!(b.err.is_none());
+        attach_mock_hook(exec.as_mut(), make_panic_hook());
+        let rows = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+        assert_eq!(
+            &rows, expected,
+            "IntHandle mismatch for keep_order={keep_order} desc={desc}"
+        );
+    }
+
+    // Duplicate handles across overlapping index ranges preserve duplicates in exact order.
+    {
+        let mut s = MockSession::new(ts_ms(10_200));
+        let plan = make_union_scan_over_index_lookup(
+            &tbl,
+            vec![full_range.clone(), full_range.clone()],
+            false,
+            false,
+            vec![],
+            vec![],
+        );
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+        attach_mock_hook(exec.as_mut(), make_panic_hook());
+        let rows = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+        let mut expected_dup = expected_asc.clone();
+        expected_dup.extend(expected_asc.iter().cloned());
+        assert_eq!(
+            rows, expected_dup,
+            "duplicate handle lookup must preserve order"
+        );
+    }
+
+    // 2. CommonHandle scrambled order + tombstone across keep_order={false,true}, desc={false,true}.
+    {
+        let ch_tid = 291;
+        let mut a_ft = FieldType::default();
+        a_ft.set_type(TypeVarchar);
+        a_ft.set_flen(16);
+        a_ft.set_charset("utf8mb4");
+        a_ft.set_collate("utf8mb4_bin");
+        a_ft.add_flag(PriKeyFlag);
+        let mut b_ft = new_field_type(TypeLonglong);
+        b_ft.add_flag(PriKeyFlag);
+        let c_a = Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("a"),
+            offset: 0,
+            field_type: a_ft,
+            state: StatePublic,
+            ..Default::default()
+        });
+        let c_b = Arc::new(ColumnInfo {
+            id: 2,
+            name: CIStr::new("b"),
+            offset: 1,
+            field_type: b_ft,
+            state: StatePublic,
+            ..Default::default()
+        });
+        let c_v = Arc::new(ColumnInfo {
+            id: 3,
+            name: CIStr::new("v"),
+            offset: 2,
+            field_type: new_field_type(TypeLonglong),
+            state: StatePublic,
+            ..Default::default()
+        });
+        let pk_idx = Arc::new(IndexInfo {
+            id: 1,
+            name: CIStr::new("PRIMARY"),
+            table: CIStr::new("tc_ch_d161"),
+            columns: Some(vec![
+                IndexColumn {
+                    name: CIStr::new("a"),
+                    offset: 0,
+                    length: UnspecifiedLength,
+                    ..Default::default()
+                },
+                IndexColumn {
+                    name: CIStr::new("b"),
+                    offset: 1,
+                    length: UnspecifiedLength,
+                    ..Default::default()
+                },
+            ]),
+            primary: true,
+            unique: true,
+            state: StatePublic,
+            ..Default::default()
+        });
+        let sec_idx = Arc::new(IndexInfo {
+            id: 2,
+            name: CIStr::new("idx_v"),
+            table: CIStr::new("tc_ch_d161"),
+            columns: Some(vec![IndexColumn {
+                name: CIStr::new("v"),
+                offset: 2,
+                length: UnspecifiedLength,
+                ..Default::default()
+            }]),
+            unique: false,
+            state: StatePublic,
+            ..Default::default()
+        });
+        let ch_tbl = Arc::new(TableInfo {
+            id: ch_tid,
+            name: CIStr::new("tc_ch_d161"),
+            pk_is_handle: false,
+            is_common_handle: true,
+            common_handle_version: 1,
+            state: StatePublic,
+            columns: Some(vec![c_a, c_b, c_v]),
+            indices: Some(vec![Arc::clone(&pk_idx), Arc::clone(&sec_idx)]),
+            table_cache_status_type: TableCacheStatusEnable,
+            ..Default::default()
+        });
+
+        let utc = tidb_base::gostd::time::utc();
+        let mut ch_pairs = Vec::new();
+        for (a_str, b_val, v_val, is_tombstone) in [
+            ("zz", 9i64, 100i64, false),
+            ("mm", 5i64, 200i64, true), // tombstone
+            ("aa", 1i64, 300i64, false),
+            ("kk", 3i64, 400i64, false),
+        ] {
+            let mut da = Datum::default();
+            da.set_string(a_str.as_bytes().to_vec(), "utf8mb4_bin".to_owned());
+            let db = new_int_datum(b_val);
+            let dv = new_int_datum(v_val);
+            let mut ch_bytes = Vec::new();
+            tidb_codec::encode_key(&utc, &mut ch_bytes, &[da.clone(), db.clone()]).unwrap();
+            let handle = Handle::Common(Arc::new(new_common_handle(ch_bytes).unwrap()));
+
+            let mut enc = Encoder::default();
+            enc.enable = true;
+            let row_val = if is_tombstone {
+                Vec::new()
+            } else {
+                tablecodec::encode_row(
+                    Some(&utc),
+                    &[da, db, dv.clone()],
+                    &[1, 2, 3],
+                    None,
+                    Some(&mut enc),
+                )
+                .unwrap()
+            };
+            ch_pairs.push((
+                tablecodec::encode_row_key_with_handle(ch_tid, &handle).0,
+                row_val,
+            ));
+
+            let (idx_key, distinct) = tablecodec::gen_index_key(
+                &utc,
+                &ch_tbl,
+                &sec_idx,
+                ch_tid,
+                &mut [dv.clone()],
+                Some(&handle),
+                None,
+            )
+            .unwrap();
+            let idx_val = tablecodec::gen_index_value_portal(
+                Some(&utc),
+                &ch_tbl,
+                &sec_idx,
+                false,
+                distinct,
+                false,
+                &[dv],
+                &handle,
+                0,
+                &[],
+                None,
+            )
+            .unwrap();
+            ch_pairs.push((idx_key, idx_val));
+        }
+        ch_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let ch_is = build_ready_cached_is(Arc::clone(&ch_tbl), ch_pairs).await;
+
+        let cols = ch_tbl.columns.as_deref().unwrap().to_vec();
+        let scols = schema_cols(&ch_tbl, &[0, 1, 2]);
+        let schema = new_schema(scols.clone());
+        let expected_ch_asc = vec![
+            ("zz".to_owned(), 9i64, 100i64),
+            ("aa".to_owned(), 1i64, 300i64),
+            ("kk".to_owned(), 3i64, 400i64),
+        ];
+        let mut expected_ch_desc = expected_ch_asc.clone();
+        expected_ch_desc.reverse();
+
+        for (keep_order, desc, expected) in [
+            (false, false, &expected_ch_asc),
+            (true, false, &expected_ch_asc),
+            (false, true, &expected_ch_desc),
+            (true, true, &expected_ch_desc),
+        ] {
+            let mut s = MockSession::new(ts_ms(10_200));
+            let mut idx_scan = PhysicalIndexScan {
+                table: Arc::clone(&ch_tbl),
+                index: Arc::clone(&sec_idx),
+                columns: vec![
+                    Arc::clone(&cols[2]),
+                    Arc::clone(&cols[0]),
+                    Arc::clone(&cols[1]),
+                ],
+                ranges: vec![full_range.clone()],
+                desc,
+                keep_order,
+                ..PhysicalIndexScan::default()
+            };
+            idx_scan
+                .sp
+                .set_schema(Some(new_schema(schema_cols(&ch_tbl, &[2, 0, 1]))));
+            idx_scan.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+                row_count: 10.0,
+                ..StatsInfo::default()
+            })));
+            let is_ref: PhysicalPlanRef = Arc::new(idx_scan);
+
+            let mut ts = PhysicalTableScan {
+                table: Arc::clone(&ch_tbl),
+                columns: cols.clone(),
+                ..PhysicalTableScan::default()
+            };
+            ts.sp.set_schema(Some(schema.clone()));
+            ts.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+                row_count: 10.0,
+                ..StatsInfo::default()
+            })));
+            let ts_ref: PhysicalPlanRef = Arc::new(ts);
+
+            let mut il = PhysicalIndexLookUpReader {
+                sp: PhysicalSchemaProducer::default(),
+                index_plan: Some(Arc::clone(&is_ref)),
+                table_plan: Some(Arc::clone(&ts_ref)),
+                index_plans: vec![is_ref],
+                table_plans: vec![ts_ref],
+                keep_order,
+                ..PhysicalIndexLookUpReader::default()
+            };
+            il.sp.set_schema(Some(schema.clone()));
+            il.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+                row_count: 10.0,
+                ..StatsInfo::default()
+            })));
+            let il_ref: PhysicalPlanRef = Arc::new(il);
+
+            let ch_cols = new_common_handle_cols(Arc::clone(&ch_tbl), Arc::clone(&pk_idx), &scols);
+            let mut us = PhysicalUnionScan {
+                handle_cols: Some(tidb_planner::util::HandleCols::Common(ch_cols)),
+                ..PhysicalUnionScan::default()
+            };
+            us.base.set_children(vec![il_ref]);
+            let plan: Plan = Arc::new(us);
+
+            let mut b = new_executor_builder(
+                &s,
+                Some(Arc::clone(&ch_is)),
+                Arc::new(TelemetryInfo::default()),
+            );
+            let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+            assert!(b.err.is_none());
+            attach_mock_hook(exec.as_mut(), make_panic_hook());
+
+            let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+            exec::open(&ctx, exec.as_mut()).await.unwrap();
+            let mut chk = exec::new_first_chunk(exec.as_ref());
+            let mut got = Vec::new();
+            loop {
+                exec::next(&ctx, exec.as_mut(), &mut chk).await.unwrap();
+                if chk.num_rows() == 0 {
+                    break;
+                }
+                for r in 0..chk.num_rows() {
+                    let row = chk.get_row(r);
+                    got.push((
+                        String::from_utf8_lossy(row.get_string(0)).into_owned(),
+                        row.get_int64(1),
+                        row.get_int64(2),
+                    ));
+                }
+            }
+            exec::close(exec.as_mut()).await.unwrap();
+            assert_eq!(
+                &got, expected,
+                "CommonHandle mismatch for keep_order={keep_order} desc={desc}"
+            );
+        }
+    }
+
+    // 3. Multi-partition MemIndexLookUpReader via grouped_kv_ranges (physical IDs 301 & 302).
+    {
+        let p1 = 301i64;
+        let p2 = 302i64;
+        let mut mp_pairs = Vec::new();
+        for (pid, id, k, c) in [
+            (p1, 90, 10, "p1_90"),
+            (p1, 20, 20, "p1_20"),
+            (p2, 70, 5, "p2_70"),
+            (p2, 15, 30, "p2_15"),
+        ] {
+            mp_pairs.push(encode_row_kv(pid, id, k, Some(c)));
+            mp_pairs.push(encode_non_unique_index_kv(pid, idx_id, k, id));
+        }
+        mp_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut bld = ImmutableKvCacheBuilder::new(1024 * 1024);
+        for (k, v) in &mp_pairs {
+            bld.push(k, v).unwrap();
+        }
+        let cache = Arc::new(bld.finish());
+        let p1_range = tidb_kv::key::KeyRange {
+            start_key: tablecodec::encode_index_seek_key(p1, idx_id, &[]),
+            end_key: tablecodec::encode_index_seek_key(p1, idx_id + 1, &[]),
+        };
+        let p2_range = tidb_kv::key::KeyRange {
+            start_key: tablecodec::encode_index_seek_key(p2, idx_id, &[]),
+            end_key: tablecodec::encode_index_seek_key(p2, idx_id + 1, &[]),
+        };
+        for (desc, expected_ids) in [(false, vec![90, 20, 70, 15]), (true, vec![15, 70, 20, 90])] {
+            let mut s = MockSession::new(ts_ms(10_200));
+            let plan = make_union_scan_over_index_lookup(
+                &tbl,
+                vec![full_range.clone()],
+                desc,
+                false,
+                vec![],
+                vec![],
+            );
+            let mut b = new_executor_builder(
+                &s,
+                Some(Arc::clone(&is)),
+                Arc::new(TelemetryInfo::default()),
+            );
+            let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+            assert!(b.err.is_none());
+            let us = exec
+                .as_any_mut()
+                .expect("any")
+                .downcast_mut::<crate::union_scan::UnionScanExec>()
+                .expect("UnionScanExec");
+            us.cache_table = Some(Arc::clone(&cache));
+            us.compare_exec.desc = desc;
+            let idx_lookup = us
+                .base
+                .base
+                .meta
+                .children(0)
+                .as_mut()
+                .as_any_mut()
+                .expect("any")
+                .downcast_mut::<crate::distsql::IndexLookUpExecutor>()
+                .expect("IndexLookUpExecutor");
+            idx_lookup.grouped_kv_ranges = vec![
+                crate::distsql::KvRangesWithPhysicalTblID {
+                    physical_table_id: p1,
+                    key_ranges: vec![p1_range.clone()],
+                },
+                crate::distsql::KvRangesWithPhysicalTblID {
+                    physical_table_id: p2,
+                    key_ranges: vec![p2_range.clone()],
+                },
+            ];
+            let child_ref = us
+                .base
+                .base
+                .meta
+                .child_ref(0)
+                .expect("child ref")
+                .as_any()
+                .expect("any")
+                .downcast_ref::<crate::distsql::IndexLookUpExecutor>()
+                .expect("IndexLookUpExecutor");
+            let reader = crate::mem_reader::build_mem_index_look_up_reader(us, child_ref);
+            let eval_ctx = us.expr_ctx.get_eval_ctx();
+            let mut iter = reader.get_mem_rows_iter(eval_ctx.as_ref()).unwrap();
+            let mut ids = Vec::new();
+            while let Some(row) = iter.next(eval_ctx.as_ref()).unwrap() {
+                ids.push(row[0].get_int64());
+            }
+            iter.close();
+            assert_eq!(ids, expected_ids, "multi-partition mismatch desc={desc}");
+        }
+    }
+}

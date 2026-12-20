@@ -1246,7 +1246,7 @@ pub fn encode_table_prefix(table_id: i64) -> Key {
 
 /// appendTableRecordPrefix appends table record prefix  "t[tableID]_r".
 // go: appendTableRecordPrefix L1
-fn append_table_record_prefix(buf: &mut Vec<u8>, table_id: i64) {
+pub fn append_table_record_prefix(buf: &mut Vec<u8>, table_id: i64) {
     buf.extend_from_slice(tablePrefix);
     encode_int(buf, table_id);
     buf.extend_from_slice(recordPrefixSep);

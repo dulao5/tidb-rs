@@ -17,7 +17,7 @@ use tidb_base::mysql;
 use tidb_chunk::chunk::{self, Chunk};
 use tidb_chunk::mutrow::{MutRow, mut_row_from_types};
 use tidb_codec::codec::NilFlag;
-use tidb_codec::number::decode_int;
+use tidb_codec::number::{decode_int, encode_int};
 use tidb_codec::{encode_key, encode_value};
 use tidb_expression::expression::{eval_bool, eval_bool_with_type_ctx};
 use tidb_expression::{EvalContext, EvalState, ExprRef, Schema};
@@ -31,14 +31,14 @@ use tidb_kv::key::{Handle, KeyRange, new_common_handle, new_partition_handle};
 use tidb_model::{ColumnInfo, ExtraHandleID, IndexInfo, TableInfo};
 use tidb_parser::types::FieldType;
 use tidb_sessionctx::stmtctx::StatementContext;
-use tidb_store::distsql::table_handles_to_kv_ranges;
 use tidb_tablecodec::rowcodec::{
     BytesDecoder, ChunkDecoder, ColInfo, DefBytesFn, field_type_from_model_column, is_new_format,
     new_byte_decoder,
 };
 use tidb_tablecodec::tablecodec::{
-    HandleStatus, cut_row_new, decode_column_value, decode_column_value_with_datum,
-    decode_index_handle, decode_index_kv_ex, decode_key_head, decode_row_key, split_index_value,
+    HandleStatus, append_table_record_prefix, cut_row_new, decode_column_value,
+    decode_column_value_with_datum, decode_index_handle, decode_index_kv_ex, decode_key_head,
+    decode_row_key, split_index_value,
 };
 use tidb_types::datum::Datum;
 use tidb_types::etc::need_restored_data;
@@ -258,6 +258,75 @@ impl CacheRangeIter {
         self.lo = 0;
         self.hi = 0;
         self.inited = false;
+    }
+}
+
+/// Owned, zero-copy cursor over pre-resolved [`ImmutableKvCache`] entry indices produced by
+/// sorted batch lookup (`D16.1 Item 2`, `rs-native-opt`).
+pub(crate) struct CacheIndexIter {
+    cache: Option<Arc<ImmutableKvCache>>,
+    indices: Vec<usize>,
+    pos: usize,
+}
+
+impl CacheIndexIter {
+    // glue: constructor for pre-resolved index cursor (D16.1 Item 2, rs-native-opt)
+    pub(crate) fn new(cache: Option<Arc<ImmutableKvCache>>, indices: Vec<usize>) -> Self {
+        Self {
+            cache,
+            indices,
+            pos: 0,
+        }
+    }
+
+    // glue: step to next non-tombstone cache entry by resolved index (D16.1 Item 2)
+    #[inline]
+    pub(crate) fn next_entry(&mut self) -> Option<(&[u8], &[u8])> {
+        let cache = self.cache.as_deref()?;
+        while self.pos < self.indices.len() {
+            let idx = self.indices[self.pos];
+            self.pos += 1;
+            if let Some((k, v)) = cache.entry_at(idx) {
+                if v.is_empty() {
+                    continue;
+                }
+                return Some((k, v));
+            }
+        }
+        None
+    }
+
+    // glue: release cache Arc and resolved indices
+    pub(crate) fn close(&mut self) {
+        self.cache = None;
+        self.indices.clear();
+        self.pos = 0;
+    }
+}
+
+/// Entry cursor for [`MemRowsIterForTable`]: either range-based (`CacheRangeIter`) or
+/// pre-resolved batch indices (`CacheIndexIter`).
+pub(crate) enum TableCacheIter {
+    Range(CacheRangeIter),
+    Indices(CacheIndexIter),
+}
+
+impl TableCacheIter {
+    // glue: dispatch next_entry to range or index cursor (D16.1 Item 2)
+    #[inline]
+    pub(crate) fn next_entry(&mut self) -> Option<(&[u8], &[u8])> {
+        match self {
+            Self::Range(it) => it.next_entry(),
+            Self::Indices(it) => it.next_entry(),
+        }
+    }
+
+    // glue: release underlying cursor
+    pub(crate) fn close(&mut self) {
+        match self {
+            Self::Range(it) => it.close(),
+            Self::Indices(it) => it.close(),
+        }
     }
 }
 
@@ -808,11 +877,11 @@ impl MemTableReader {
             let data = self.get_mem_rows(eval_ctx)?;
             return Ok(Box::new(DefaultRowsIter::new(data)));
         }
-        let kv_iter = CacheRangeIter::new(
+        let kv_iter = TableCacheIter::Range(CacheRangeIter::new(
             self.cache_table.as_ref().map(Arc::clone),
             std::mem::take(&mut self.kv_ranges),
             self.compare_exec.desc,
-        );
+        ));
         let chk = chunk::new(&self.ret_field_types, 1, 1);
         let datum_row = vec![Datum::default(); self.ret_field_types.len()];
         Ok(Box::new(MemRowsIterForTable {
@@ -822,6 +891,77 @@ impl MemTableReader {
             eval_state: EvalState::new(),
             reader: self,
         }))
+    }
+
+    /// Streams rows from pre-resolved [`ImmutableKvCache`] entry indices (D16.1 Item 2,
+    /// `rs-native-opt`), preserving the `keep_order && need_extra_sorting` merge-sort path.
+    // glue: MemTableReader iterator over pre-resolved batch lookup indices (D16.1 Item 2)
+    fn get_mem_rows_iter_from_indices(
+        mut self,
+        eval_ctx: &dyn EvalContext,
+        indices: Vec<usize>,
+    ) -> Result<Box<dyn MemRowsIter + Send>, Error> {
+        if self.keep_order && self.compare_exec.need_extra_sorting {
+            let data = self.get_mem_rows_from_indices(eval_ctx, &indices)?;
+            return Ok(Box::new(DefaultRowsIter::new(data)));
+        }
+        let kv_iter = TableCacheIter::Indices(CacheIndexIter::new(
+            self.cache_table.as_ref().map(Arc::clone),
+            indices,
+        ));
+        let chk = chunk::new(&self.ret_field_types, 1, 1);
+        let datum_row = vec![Datum::default(); self.ret_field_types.len()];
+        Ok(Box::new(MemRowsIterForTable {
+            kv_iter,
+            chk,
+            datum_row,
+            eval_state: EvalState::new(),
+            reader: self,
+        }))
+    }
+
+    // glue: decode & filter pre-resolved cache indices for keep_order && need_extra_sorting
+    fn get_mem_rows_from_indices(
+        &mut self,
+        eval_ctx: &dyn EvalContext,
+        indices: &[usize],
+    ) -> Result<Vec<Vec<Datum>>, Error> {
+        let mut mutable_row = mut_row_from_types(&self.ret_field_types_val);
+        let eval_state = EvalState::new();
+        let tc = (!self.conditions.is_empty()).then(|| eval_ctx.type_ctx_ref());
+        let cache = self.cache_table.as_ref().map(Arc::clone);
+        if let Some(cache) = cache {
+            for &idx in indices {
+                let Some((key, value)) = cache.entry_at(idx) else {
+                    continue;
+                };
+                if value.is_empty() {
+                    continue;
+                }
+                let mut result_row = vec![Datum::default(); self.columns.len()];
+                self.decode_record_key_value(key, value, &mut result_row)?;
+                if let Some(ref tc) = tc {
+                    mutable_row.set_datums(&result_row);
+                    let (matched, _) = eval_bool_with_type_ctx(
+                        eval_ctx,
+                        &eval_state,
+                        tc,
+                        &self.conditions,
+                        mutable_row.to_row(),
+                    )?;
+                    if !matched {
+                        continue;
+                    }
+                }
+                self.added_rows.push(result_row);
+            }
+        }
+        if self.keep_order && self.compare_exec.need_extra_sorting {
+            let stmt_ctx = &self.stmt_ctx;
+            let ce = &self.compare_exec;
+            fallible_merge_sort(&mut self.added_rows, &mut |a, b| ce.compare(stmt_ctx, a, b))?;
+        }
+        Ok(std::mem::take(&mut self.added_rows))
     }
 
     // go: memTableReader.getMemRows L1 [M-GOCTX]
@@ -964,7 +1104,7 @@ impl MemTableReader {
 }
 
 struct MemRowsIterForTable {
-    kv_iter: CacheRangeIter,
+    kv_iter: TableCacheIter,
     chk: Chunk,
     datum_row: Vec<Datum>,
     eval_state: EvalState,
@@ -1154,41 +1294,129 @@ pub(crate) fn build_mem_index_look_up_reader(
     }
 }
 
+/// Encoded key span inside a flat batch buffer, paired with its original handle index so
+/// sorted batch lookup can scatter hits back into original index order (`D16.1 Item 2`).
+#[derive(Clone, Copy)]
+struct EncodedKeySpan {
+    start: u32,
+    end: u32,
+    orig_idx: usize,
+}
+
+// glue: encode a single row record key into `buf` without per-handle heap allocation (D16.1 Item 2)
+#[inline]
+fn append_encoded_row_key(buf: &mut Vec<u8>, tid: &mut i64, handle: &Handle) {
+    let inner = match handle {
+        Handle::Partition(ph) => {
+            *tid = ph.partition_id;
+            ph.handle.as_ref()
+        }
+        other => other,
+    };
+    append_table_record_prefix(buf, *tid);
+    match inner {
+        Handle::Int(ih) => encode_int(buf, ih.0),
+        Handle::Common(ch) => buf.extend_from_slice(ch.encoded()),
+        Handle::Partition(ph) => {
+            // Defensive fallback for nested PartitionHandle (should never occur).
+            buf.extend_from_slice(&ph.handle.encoded());
+        }
+    }
+}
+
 impl MemIndexLookUpReader {
     // go: memIndexLookUpReader.getMemRowsIter L1 [M-GOCTX]
     pub fn get_mem_rows_iter(
         mut self,
         eval_ctx: &dyn EvalContext,
     ) -> Result<Box<dyn MemRowsIter + Send>, Error> {
-        let mut kv_ranges_per_part: Vec<Vec<KeyRange>> = Vec::new();
-        let mut physical_table_ids: Vec<i64> = Vec::new();
+        let mut kv_ranges_per_part: Vec<(i64, Vec<KeyRange>)> = Vec::new();
         if !self.grouped_kv_ranges.is_empty() {
-            for pr in &self.grouped_kv_ranges {
-                kv_ranges_per_part.push(pr.key_ranges.clone());
-                physical_table_ids.push(pr.physical_table_id);
+            for pr in std::mem::take(&mut self.grouped_kv_ranges) {
+                kv_ranges_per_part.push((pr.physical_table_id, pr.key_ranges));
             }
         } else {
-            kv_ranges_per_part.push(std::mem::take(&mut self.idx_reader.kv_ranges));
-            physical_table_ids.push(get_physical_table_id(self.table.as_ref()));
+            kv_ranges_per_part.push((
+                get_physical_table_id(self.table.as_ref()),
+                std::mem::take(&mut self.idx_reader.kv_ranges),
+            ));
         }
 
-        let mut tbl_kv_ranges: Vec<KeyRange> = Vec::new();
-        let mut num_handles = 0usize;
-        for (i, ranges) in kv_ranges_per_part.into_iter().enumerate() {
+        // Encode all handle record keys into one contiguous buffer (zero per-handle heap allocs),
+        // sort spans by key bytes, resolve via divide-and-conquer batch lookup, and scatter hits
+        // back to original index order regardless of `keep_order` (D16.1 Item 2, rs-native-opt).
+        let mut key_buf: Vec<u8> = Vec::new();
+        let mut spans: Vec<EncodedKeySpan> = Vec::new();
+        for (phys_tid, ranges) in kv_ranges_per_part {
             self.idx_reader.kv_ranges = ranges;
             let handles = self.idx_reader.get_mem_rows_handle()?;
             if handles.is_empty() {
                 continue;
             }
-            num_handles += handles.len();
-            let (row_ranges, _) = table_handles_to_kv_ranges(physical_table_ids[i], &handles);
-            tbl_kv_ranges.extend(row_ranges);
+            // Reserve 19 bytes/handle (1 't' + 8 tid + 2 "_r" + 8 IntHandle) to avoid reallocs.
+            key_buf.reserve(handles.len() * 19);
+            spans.reserve(handles.len());
+            let mut tid = phys_tid;
+            for handle in &handles {
+                let start = u32::try_from(key_buf.len())
+                    .map_err(|_| tidb_base::errors::new("cached lookup key buffer u32 overflow"))?;
+                append_encoded_row_key(&mut key_buf, &mut tid, handle);
+                let end = u32::try_from(key_buf.len())
+                    .map_err(|_| tidb_base::errors::new("cached lookup key buffer u32 overflow"))?;
+                let orig_idx = spans.len();
+                spans.push(EncodedKeySpan {
+                    start,
+                    end,
+                    orig_idx,
+                });
+            }
         }
+        let num_handles = spans.len();
         if num_handles == 0 {
             return Ok(Box::new(DefaultRowsIter::empty()));
         }
+        let Some(cache) = self.cache_table.as_ref() else {
+            return Ok(Box::new(DefaultRowsIter::empty()));
+        };
+
+        spans.sort_unstable_by(|a, b| {
+            key_buf[a.start as usize..a.end as usize]
+                .cmp(&key_buf[b.start as usize..b.end as usize])
+        });
+        let mut sorted_hits: Vec<Option<usize>> = vec![None; num_handles];
+        cache.lookup_sorted_exact_by(
+            num_handles,
+            &|i| {
+                let sp = spans[i];
+                &key_buf[sp.start as usize..sp.end as usize]
+            },
+            0,
+            cache.len(),
+            &mut sorted_hits,
+        );
+
+        // Scatter hits back into original index order (preserving duplicates & skipping tombstones).
+        let mut ordered: Vec<Option<usize>> = vec![None; num_handles];
+        for (sp, hit) in spans.iter().zip(sorted_hits) {
+            if let Some(idx) = hit
+                && let Some((_, val)) = cache.entry_at(idx)
+                && !val.is_empty()
+            {
+                ordered[sp.orig_idx] = Some(idx);
+            }
+        }
+        let mut cache_indices = Vec::with_capacity(num_handles);
         if self.compare_exec.desc {
-            tbl_kv_ranges.reverse();
+            for idx in ordered.into_iter().rev().flatten() {
+                cache_indices.push(idx);
+            }
+        } else {
+            for idx in ordered.into_iter().flatten() {
+                cache_indices.push(idx);
+            }
+        }
+        if cache_indices.is_empty() {
+            return Ok(Box::new(DefaultRowsIter::empty()));
         }
 
         let tbl_meta = Arc::clone(self.table.meta());
@@ -1211,9 +1439,9 @@ impl MemIndexLookUpReader {
             loc: Arc::clone(&self.loc),
             table: tbl_meta,
             columns: self.columns,
-            kv_ranges: tbl_kv_ranges,
+            kv_ranges: Vec::new(),
             conditions: self.conditions,
-            added_rows: Vec::with_capacity(num_handles),
+            added_rows: Vec::with_capacity(cache_indices.len()),
             ret_field_types: self.ret_field_types,
             ret_field_types_val: self.ret_field_types_val,
             col_ids,
@@ -1225,7 +1453,7 @@ impl MemIndexLookUpReader {
             keep_order: self.keep_order,
             compare_exec: self.compare_exec,
         };
-        mem_tbl_reader.get_mem_rows_iter(eval_ctx)
+        mem_tbl_reader.get_mem_rows_iter_from_indices(eval_ctx, cache_indices)
     }
 
     // go: memIndexLookUpReader.getMemRowsHandle L1
