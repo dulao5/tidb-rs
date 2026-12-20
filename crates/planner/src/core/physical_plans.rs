@@ -4133,6 +4133,31 @@ impl PhysicalPlan for PhysicalShow {
     }
 }
 
+/// PhysicalShowDDLJobs is for showing DDL job list (`pkg/planner/core/physical_plans.go`).
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalShowDDLJobs {
+    /// The embedded `physicalSchemaProducer`.
+    pub sp: PhysicalSchemaProducer,
+
+    /// Maximum number of history DDL jobs to show (`0` -> default 10).
+    pub job_number: i64,
+}
+
+impl PhysicalPlan for PhysicalShowDDLJobs {
+    crate::physical_plan_boilerplate!(ShowDDLJobs, sp);
+
+    // glue: PhysicalShowDDLJobs is un-cacheable (BasePhysicalPlan.CloneForPlanCache)
+    fn instance_cacheable(&self) -> bool {
+        false
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalShowDDLJobs
+    // go: PhysicalShowDDLJobs.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        self.sp.memory_usage() + 8
+    }
+}
+
 /// PhysicalTableDual is the physical operator of dual.
 #[derive(Clone, Debug, Default)]
 pub struct PhysicalTableDual {

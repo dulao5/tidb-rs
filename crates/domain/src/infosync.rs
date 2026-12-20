@@ -1666,6 +1666,29 @@ impl InfoSyncer {
         self.ddl_owner_cache.ddl_owner_fn()
     }
 
+    /// Queries `/tidb/ddl/fg/owner` and `/tidb/server/info/<owner_id>` to return
+    /// `(owner_id, owner_address, self_id)` for `ADMIN SHOW DDL` (`D12.12 Slice 4`).
+    // glue: D12.12 ADMIN SHOW DDL owner + server address lookup
+    pub async fn fetch_ddl_owner_info(&self) -> Result<(String, String, String), Error> {
+        let local = self.get_local_server_info();
+        let self_id = local.ddl_id.clone();
+        let Some(etcd) = self.etcd_cli.as_deref() else {
+            let addr = format!("{}:{}", local.ip, local.listening_port);
+            return Ok((self_id.clone(), addr, self_id));
+        };
+        let kvs = etcd
+            .get(DDL_OWNER_KEY, true, true, Duration::from_secs(3))
+            .await?;
+        if kvs.is_empty() {
+            return Err(errors::new("election: no leader"));
+        }
+        let (owner_id_bytes, _op) = split_owner_values(&kvs[0].value);
+        let owner_id = String::from_utf8_lossy(owner_id_bytes).into_owned();
+        let owner_info = self.get_server_info_by_id(&owner_id).await?;
+        let owner_address = format!("{}:{}", owner_info.ip, owner_info.listening_port);
+        Ok((owner_id, owner_address, self_id))
+    }
+
     /// Queries `/tidb/ddl/fg/owner` (`WithFirstCreate()`), splits `<ddl_id>_<op>`, maps `ddl_id`
     /// to `server_id` via [`Self::get_server_info_by_id`], and updates the local DDL owner cache
     /// (preserving Go's exact errors and allowing `server_id == 0`).

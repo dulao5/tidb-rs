@@ -543,6 +543,46 @@ impl ExecutorBuilder {
                     return self.build_show_next_row_id(sctx, v).await;
                 }
             }
+            PhysicalKind::ShowDDL => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::ShowDDL>()
+                {
+                    return self.build_show_ddl(sctx, v).await;
+                }
+            }
+            PhysicalKind::ShowDDLJobs => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShowDDLJobs>()
+                {
+                    return self.build_show_ddl_jobs(sctx, v);
+                }
+            }
+            PhysicalKind::ShowDDLJobQueries => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::ShowDDLJobQueries>()
+                {
+                    return self.build_show_ddl_job_queries(sctx, v);
+                }
+            }
+            PhysicalKind::ShowDDLJobQueriesWithRange => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::ShowDDLJobQueriesWithRange>(
+                ) {
+                    return self.build_show_ddl_job_queries_with_range(sctx, v);
+                }
+            }
+            PhysicalKind::AdminShowBDRRole => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::AdminShowBDRRole>()
+                {
+                    return self.build_admin_show_bdr_role(sctx, v);
+                }
+            }
             PhysicalKind::Apply => {
                 if let Some(v) = v
                     .as_any()
@@ -645,6 +685,11 @@ impl ExecutorBuilder {
             | PhysicalKind::Deallocate
             | PhysicalKind::DDL
             | PhysicalKind::ShowNextRowID
+            | PhysicalKind::ShowDDL
+            | PhysicalKind::ShowDDLJobs
+            | PhysicalKind::ShowDDLJobQueries
+            | PhysicalKind::ShowDDLJobQueriesWithRange
+            | PhysicalKind::AdminShowBDRRole
             | PhysicalKind::Explain
             | PhysicalKind::MemTable
             | PhysicalKind::Show
@@ -1485,6 +1530,185 @@ impl ExecutorBuilder {
         )))
     }
 
+    // go: executorBuilder.buildShowDDL L2 (uses Domain::fetch_ddl_owner_info + fresh-TSO KV snapshot instead of GetSysSession, N2)
+    async fn build_show_ddl(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::common_plans::ShowDDL,
+    ) -> Option<Box<dyn Executor>> {
+        let (ddl_owner_id, owner_address, self_id) = match sctx.fetch_ddl_owner_info().await {
+            Ok(info) => info,
+            Err(err) => {
+                self.err = Some(err);
+                return None;
+            }
+        };
+        let is = sctx
+            .get_domain_info_schema()
+            .or_else(|| self.is.as_ref().map(Arc::clone));
+        let store = sctx.get_store();
+        let (schema_ver, jobs) = if let Some(store) = store {
+            let ver = match store
+                .current_version(tidb_kv::txn_scope_var::GlobalTxnScope)
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            };
+            let snap: Arc<dyn tidb_kv::kv::Snapshot> = store.get_snapshot(ver);
+            snap.set_option(tidb_kv::option::RequestSourceInternal, Box::new(true));
+            snap.set_option(
+                tidb_kv::option::RequestSourceType,
+                Box::new(tidb_kv::option::InternalTxnDDL.to_owned()),
+            );
+            let jobs = if let Some(ref is) = is {
+                match crate::show_ddl_jobs::load_ddl_info_jobs(snap.as_ref(), is.as_ref()).await {
+                    Ok(j) => j,
+                    Err(err) => {
+                        self.err = Some(err);
+                        return None;
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            let schema_ver = match tidb_infoschema::meta::new_reader(snap)
+                .get_schema_version_with_non_empty_diff()
+                .await
+            {
+                Ok(sv) => sv,
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            };
+            (schema_ver, jobs)
+        } else {
+            let sv = is.as_ref().map_or(0, |is| is.schema_meta_version());
+            (sv, Vec::new())
+        };
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(crate::show_ddl::ShowDDLExec::new(
+            base,
+            schema_ver,
+            ddl_owner_id,
+            owner_address,
+            jobs,
+            self_id,
+        )))
+    }
+
+    // go: executorBuilder.buildShowDDLJobs L2 (passes store + InfoSchema directly for fresh-TSO snapshot, N2)
+    fn build_show_ddl_jobs(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::physical_plans::PhysicalShowDDLJobs,
+    ) -> Option<Box<dyn Executor>> {
+        let is = sctx
+            .get_domain_info_schema()
+            .or_else(|| self.is.as_ref().map(Arc::clone));
+        let store = sctx.get_store();
+        let vars = sctx.get_session_vars();
+        let loc = vars.location();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(crate::show_ddl_jobs::ShowDDLJobsExec::new(
+            base,
+            v.job_number,
+            is,
+            store,
+            loc,
+        )))
+    }
+
+    // go: executorBuilder.buildShowDDLJobQueries L2 (passes store + InfoSchema directly for fresh-TSO snapshot, N2)
+    fn build_show_ddl_job_queries(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::common_plans::ShowDDLJobQueries,
+    ) -> Option<Box<dyn Executor>> {
+        let is = sctx
+            .get_domain_info_schema()
+            .or_else(|| self.is.as_ref().map(Arc::clone));
+        let store = sctx.get_store();
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(
+            crate::show_ddl_job_queries::ShowDDLJobQueriesExec::new(
+                base,
+                store,
+                is,
+                v.job_ids.clone(),
+            ),
+        ))
+    }
+
+    // go: executorBuilder.buildShowDDLJobQueriesWithRange L2 (passes store + InfoSchema directly for fresh-TSO snapshot, N2)
+    fn build_show_ddl_job_queries_with_range(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::common_plans::ShowDDLJobQueriesWithRange,
+    ) -> Option<Box<dyn Executor>> {
+        let is = sctx
+            .get_domain_info_schema()
+            .or_else(|| self.is.as_ref().map(Arc::clone));
+        let store = sctx.get_store();
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(
+            crate::show_ddl_job_queries::ShowDDLJobQueriesWithRangeExec::new(
+                base, store, is, v.offset, v.limit,
+            ),
+        ))
+    }
+
+    // go: executorBuilder.buildAdminShowBDRRole L2 (passes store directly for fresh-TSO snapshot, N2)
+    fn build_admin_show_bdr_role(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::common_plans::AdminShowBDRRole,
+    ) -> Option<Box<dyn Executor>> {
+        let store = sctx.get_store();
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(crate::show_bdr_role::AdminShowBDRRoleExec::new(
+            base, store,
+        )))
+    }
+
     // go: executorBuilder.buildShow L2 (unported ShowStmtType variants and unported table dependencies stop here before Executor::open so fallback restores StmtCheckpoint cleanly)
     async fn build_show(
         &mut self,
@@ -1498,9 +1722,15 @@ impl ExecutorBuilder {
                 | T::CreateView
                 | T::CreateSequence
                 | T::CreateDatabase
+                | T::CreatePlacementPolicy
+                | T::CreateResourceGroup
+                | T::CreateUser
                 | T::Databases
+                | T::Engines
+                | T::Config
                 | T::OpenTables
                 | T::Tables
+                | T::TableStatus
                 | T::Columns
                 | T::Index
                 | T::Charset
@@ -1511,14 +1741,33 @@ impl ExecutorBuilder {
                 | T::Grants
                 | T::Builtins
                 | T::Bindings
+                | T::BindingCacheStatus
+                | T::StatsMeta
+                | T::StatsHealthy
+                | T::StatsExtended
                 | T::StatsLocked
                 | T::StatsHistograms
                 | T::StatsBuckets
                 | T::StatsTopN
+                | T::Variables
+                | T::Status
+                | T::Warnings
+                | T::Errors
+                | T::ProcessList
+                | T::SessionStates
+                | T::Triggers
+                | T::ProcedureStatus
+                | T::FunctionStatus
+                | T::Events
+                | T::Profiles
+                | T::Plugins
+                | T::HistogramsInFlight
+                | T::AnalyzeStatus
+                | T::ColumnStatsUsage
         ) {
             return None;
         }
-        if v.contents.tp == T::Tables
+        if matches!(v.contents.tp, T::Tables | T::TableStatus)
             && v.contents
                 .db_name
                 .eq_ignore_ascii_case("information_schema")
@@ -1628,6 +1877,50 @@ impl ExecutorBuilder {
                 prechecked_bindings.push((hint, tables));
             }
         }
+        let kv_rows = match v.contents.tp {
+            T::Variables => {
+                let res = crate::show::collect_show_variables(
+                    sctx,
+                    v.contents.global_scope,
+                    v.extractor.as_deref(),
+                );
+                if let Err(ref err) = res
+                    && tidb_base::blocked::blocked_by(err).is_some()
+                {
+                    self.err = res.err();
+                    return None;
+                }
+                Some(res)
+            }
+            T::Status => {
+                let res = crate::show::collect_show_status(sctx, v.contents.global_scope);
+                if let Err(ref err) = res
+                    && tidb_base::blocked::blocked_by(err).is_some()
+                {
+                    self.err = res.err();
+                    return None;
+                }
+                Some(res)
+            }
+            _ => None,
+        };
+        let session_states_res = if v.contents.tp == T::SessionStates {
+            let res = crate::show::collect_show_session_states(sctx);
+            if let Err(ref err) = res
+                && tidb_base::blocked::blocked_by(err).is_some()
+            {
+                self.err = res.err();
+                return None;
+            }
+            Some(res)
+        } else {
+            None
+        };
+        let session_manager = if v.contents.tp == T::ProcessList {
+            sctx.session_manager()
+        } else {
+            None
+        };
         let vars = sctx.get_session_vars();
         let txn_start_ts = vars.state.txn_ctx.start_ts;
         let dynamic_partition_prune = vars.is_dynamic_partition_prune_enabled();
@@ -1650,9 +1943,140 @@ impl ExecutorBuilder {
         let pm = plan_ctx.privilege_manager;
         let stats_handle = plan_ctx.stats_handle;
         let domain_is = sctx.get_domain_info_schema();
+        let store = sctx.get_store();
+        let table_status_is = if v.contents.tp == T::TableStatus {
+            let mut snapshot_ts = 0u64;
+            if sctx.txn_valid_and_internal().0 {
+                match sctx.txn_start_ts() {
+                    Ok(Some(ts)) => snapshot_ts = ts,
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.err = Some(err);
+                        return None;
+                    }
+                }
+            }
+            let sess_snap = sctx.get_session_vars().snapshot_ts;
+            if sess_snap != 0 {
+                snapshot_ts = sess_snap;
+            }
+            if snapshot_ts != 0 {
+                match sctx.get_snapshot_info_schema(snapshot_ts).await {
+                    Ok(is_opt) => is_opt,
+                    Err(err) => {
+                        self.err = Some(err);
+                        return None;
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let cluster_config_ctx = if v.contents.tp == T::Config {
+            let has_config_priv = tidb_planner::core::logical_plan_builder::has_priv(
+                pm.as_deref(),
+                &active_roles,
+                tidb_base::mysql::ConfigPriv,
+            );
+            let topo = if has_config_priv {
+                match crate::memtable_reader::fetch_cluster_topology(sctx).await {
+                    Ok(t) => t,
+                    Err(err) => {
+                        self.err = Some(err);
+                        return None;
+                    }
+                }
+            } else {
+                crate::cluster_info::ClusterTopologyInput::default()
+            };
+            Some((has_config_priv, topo))
+        } else {
+            None
+        };
+        let analyze_jobs = if v.contents.tp == T::AnalyzeStatus {
+            match sctx.fetch_analyze_jobs().await {
+                Ok(jobs) => Some(jobs),
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let column_stats_usage = if v.contents.tp == T::ColumnStatsUsage {
+            match sctx.fetch_column_stats_usage().await {
+                Ok(rows) => Some(rows),
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let binding_cache_status = if v.contents.tp == T::BindingCacheStatus {
+            match sctx.fetch_binding_cache_status().await {
+                Ok((in_cache, in_table, mem_capacity)) => {
+                    let entries = match sctx.get_all_global_bindings().await {
+                        Ok(entries) => entries,
+                        Err(err) => {
+                            self.err = Some(err);
+                            return None;
+                        }
+                    };
+                    let mem_usage = crate::show::calc_bind_cache_mem_usage(&entries);
+                    Some((in_cache, in_table, mem_usage, mem_capacity))
+                }
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let show_create_user = if v.contents.tp == T::CreateUser
+            && let (Some(checker), Some(u)) = (&pm, &v.contents.user)
+            && (u.current_user
+                || checker.request_verification(
+                    &active_roles,
+                    tidb_base::mysql::SystemDB,
+                    tidb_base::mysql::UserTable,
+                    "",
+                    tidb_base::mysql::SelectPriv,
+                )) {
+            let (lookup_user, lookup_host) = if u.current_user {
+                match &session_user {
+                    Some(su) => (su.auth_username.clone(), su.auth_hostname.clone()),
+                    None => (u.username.clone(), u.hostname.clone()),
+                }
+            } else {
+                (u.username.clone(), u.hostname.clone())
+            };
+            match sctx
+                .fetch_show_create_user(&lookup_user, &lookup_host)
+                .await
+            {
+                Ok(entry) => entry,
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
         if matches!(
             v.contents.tp,
-            T::StatsHistograms | T::StatsBuckets | T::StatsTopN
+            T::StatsMeta
+                | T::StatsHealthy
+                | T::StatsExtended
+                | T::StatsHistograms
+                | T::StatsBuckets
+                | T::StatsTopN
         ) && let (Some(h), Some(is)) = (&stats_handle, domain_is.as_ref().or(self.is.as_ref()))
         {
             let _ = h.update(is).await;
@@ -1690,7 +2114,17 @@ impl ExecutorBuilder {
             .with_global_bindings(prechecked_bindings)
             .with_dynamic_partition_prune(dynamic_partition_prune)
             .with_domain_info_schema(domain_is)
-            .with_hypo_indexes(hypo_indexes),
+            .with_hypo_indexes(hypo_indexes)
+            .with_session_manager(session_manager)
+            .with_kv_rows(kv_rows)
+            .with_session_states_res(session_states_res)
+            .with_store(store)
+            .with_table_status_is(table_status_is)
+            .with_cluster_config_ctx(cluster_config_ctx)
+            .with_analyze_jobs(analyze_jobs)
+            .with_column_stats_usage(column_stats_usage)
+            .with_show_create_user(show_create_user)
+            .with_binding_cache_status(binding_cache_status),
         ))
     }
 

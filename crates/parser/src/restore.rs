@@ -947,8 +947,50 @@ impl Stmt {
             Stmt::Explain(e) => e.restore(out),
             Stmt::CreateIndex(c) => c.restore(out),
             Stmt::DropIndex(d) => d.restore(out),
+            Stmt::Admin(a) => a.restore(out),
             Stmt::Unported(n) => Err(format!("unported stmt {}", n.kind)),
         }
+    }
+}
+
+impl AdminStmt {
+    // go: AdminStmt.Restore L2 (read-only ADMIN SHOW variants)
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("ADMIN ");
+        match self.tp {
+            AdminStmtType::AdminShowDDL => out.push_str("SHOW DDL"),
+            AdminStmtType::AdminShowDDLJobs => {
+                out.push_str("SHOW DDL JOBS");
+                if self.job_number != 0 {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, " {}", self.job_number);
+                }
+                if let Some(w) = &self.where_ {
+                    out.push_str(" WHERE ");
+                    w.restore(out)?;
+                }
+            }
+            AdminStmtType::AdminShowDDLJobQueries => {
+                out.push_str("SHOW DDL JOB QUERIES ");
+                for (i, id) in self.job_ids.iter().enumerate() {
+                    if i != 0 {
+                        out.push_str(", ");
+                    }
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "{id}");
+                }
+            }
+            AdminStmtType::AdminShowDDLJobQueriesWithRange => {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    out,
+                    "SHOW DDL JOB QUERIES LIMIT {}, {}",
+                    self.limit_simple.offset, self.limit_simple.count
+                );
+            }
+            AdminStmtType::AdminShowBDRRole => out.push_str("SHOW BDR ROLE"),
+        }
+        Ok(())
     }
 }
 

@@ -558,6 +558,163 @@ impl GlobalPrivValue {
             || !self.x509_subject.is_empty()
             || !self.san.is_empty()
     }
+
+    /// Formats the `REQUIRE ...` clause for `SHOW CREATE USER` (`pkg/privilege/privileges/cache.go:183-213`).
+    // go: GlobalPrivValue.RequireStr L1
+    pub fn require_str(&self) -> String {
+        match self.ssl_type {
+            SslType::Any => "SSL".to_owned(),
+            SslType::X509 => "X509".to_owned(),
+            SslType::Specified => {
+                let mut parts: Vec<String> = Vec::new();
+                if !self.ssl_cipher.is_empty() {
+                    parts.push("CIPHER".to_owned());
+                    parts.push(format!("'{}'", self.ssl_cipher));
+                }
+                if !self.x509_issuer.is_empty() {
+                    parts.push("ISSUER".to_owned());
+                    parts.push(format!("'{}'", self.x509_issuer));
+                }
+                if !self.x509_subject.is_empty() {
+                    parts.push("SUBJECT".to_owned());
+                    parts.push(format!("'{}'", self.x509_subject));
+                }
+                if !self.san.is_empty() {
+                    parts.push("SAN".to_owned());
+                    parts.push(format!("'{}'", self.san));
+                }
+                if parts.is_empty() {
+                    "NONE".to_owned()
+                } else {
+                    parts.join(" ")
+                }
+            }
+            SslType::NotSpecified | SslType::None => "NONE".to_owned(),
+        }
+    }
+}
+
+/// Unicode simple case-folding match against an ASCII lowercase target, matching Go
+/// `encoding/json`'s `strings.EqualFold` field-name matching (including Latin long s `ſ` -> `s`
+/// and Kelvin sign `K` -> `k`).
+// glue: Go strings.EqualFold against ASCII lowercase JSON struct tags
+fn go_equal_fold_ascii(key: &str, ascii_lower_target: &str) -> bool {
+    let mut key_chars = key.chars();
+    let mut target_bytes = ascii_lower_target.bytes();
+    loop {
+        match (key_chars.next(), target_bytes.next()) {
+            (None, None) => return true,
+            (Some(c), Some(t)) => {
+                let folded = match c {
+                    '\u{017F}' => 's',
+                    '\u{212A}' => 'k',
+                    other => other.to_ascii_lowercase(),
+                };
+                if folded != char::from(t) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Streaming `serde::Deserialize` target for `mysql.global_priv.Priv` matching Go's
+/// `encoding/json.Unmarshal` semantics on `privileges.GlobalPrivValue`.
+struct RawGlobalPrivJson {
+    ssl_type: SslType,
+    ssl_cipher: String,
+    x509_issuer: String,
+    x509_subject: String,
+    san: String,
+}
+
+impl Default for RawGlobalPrivJson {
+    fn default() -> Self {
+        Self {
+            ssl_type: SslType::None,
+            ssl_cipher: String::new(),
+            x509_issuer: String::new(),
+            x509_subject: String::new(),
+            san: String::new(),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RawGlobalPrivJson {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct GlobalPrivVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for GlobalPrivVisitor {
+            type Value = RawGlobalPrivJson;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object or null for mysql.global_priv.Priv")
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RawGlobalPrivJson::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out = RawGlobalPrivJson::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if go_equal_fold_ascii(&key, "ssl_type") {
+                        if let Some(n) = map.next_value::<Option<i64>>()? {
+                            out.ssl_type = SslType::from_i64(n).ok_or_else(|| {
+                                serde::de::Error::custom(format!("invalid ssl_type {n}"))
+                            })?;
+                        }
+                    } else if go_equal_fold_ascii(&key, "ssl_cipher") {
+                        if let Some(s) = map.next_value::<Option<String>>()? {
+                            out.ssl_cipher = s;
+                        }
+                    } else if go_equal_fold_ascii(&key, "x509_issuer") {
+                        if let Some(s) = map.next_value::<Option<String>>()? {
+                            out.x509_issuer = s;
+                        }
+                    } else if go_equal_fold_ascii(&key, "x509_subject") {
+                        if let Some(s) = map.next_value::<Option<String>>()? {
+                            out.x509_subject = s;
+                        }
+                    } else if go_equal_fold_ascii(&key, "san") {
+                        if let Some(s) = map.next_value::<Option<String>>()? {
+                            out.san = s;
+                        }
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_any(GlobalPrivVisitor)
+    }
+}
+
+/// Decodes `mysql.global_priv.Priv` JSON into [`GlobalPrivValue`] matching Go's
+/// `encoding/json.Unmarshal` semantics (without SAN validation).
+// glue: Go json.Unmarshal semantics for mysql.global_priv.Priv
+pub fn parse_global_priv_value_json(priv_data: &str) -> Result<GlobalPrivValue, String> {
+    let raw = serde_json::from_str::<RawGlobalPrivJson>(priv_data).map_err(|e| e.to_string())?;
+    Ok(GlobalPrivValue {
+        ssl_type: raw.ssl_type,
+        ssl_cipher: raw.ssl_cipher,
+        x509_issuer: raw.x509_issuer,
+        x509_subject: raw.x509_subject,
+        san: raw.san,
+        sans: BTreeMap::new(),
+    })
 }
 
 /// GlobalPrivRecord represents a row in `mysql.global_priv` (TLS/SSL/X509/SAN requirements).
@@ -2147,6 +2304,60 @@ mod password_expiry_tests {
         assert_eq!(
             mp.check_password_expired_at(&u_leap, &unix(leap_day.unix() + 1, 0)),
             PasswordExpireStatus::Expired
+        );
+    }
+
+    #[test]
+    fn global_priv_value_require_str_matches_go() {
+        let none = GlobalPrivValue {
+            ssl_type: SslType::None,
+            ..Default::default()
+        };
+        let tls = GlobalPrivValue {
+            ssl_type: SslType::Any,
+            ..Default::default()
+        };
+        let x509 = GlobalPrivValue {
+            ssl_type: SslType::X509,
+            ..Default::default()
+        };
+        let spec = GlobalPrivValue {
+            ssl_type: SslType::Specified,
+            ssl_cipher: "c1".to_owned(),
+            x509_issuer: "i1".to_owned(),
+            x509_subject: "s1".to_owned(),
+            ..Default::default()
+        };
+        let spec2 = GlobalPrivValue {
+            ssl_type: SslType::Specified,
+            x509_issuer: "i1".to_owned(),
+            x509_subject: "s1".to_owned(),
+            ..Default::default()
+        };
+        let spec3 = GlobalPrivValue {
+            ssl_type: SslType::Specified,
+            x509_issuer: "i1".to_owned(),
+            ..Default::default()
+        };
+        let spec4 = GlobalPrivValue {
+            ssl_type: SslType::Specified,
+            ..Default::default()
+        };
+        let spec_san = GlobalPrivValue {
+            ssl_type: SslType::Specified,
+            san: "URI:spiffe://mesh.example/ns/default/sa/app".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(none.require_str(), "NONE");
+        assert_eq!(tls.require_str(), "SSL");
+        assert_eq!(x509.require_str(), "X509");
+        assert_eq!(spec.require_str(), "CIPHER 'c1' ISSUER 'i1' SUBJECT 's1'");
+        assert_eq!(spec2.require_str(), "ISSUER 'i1' SUBJECT 's1'");
+        assert_eq!(spec3.require_str(), "ISSUER 'i1'");
+        assert_eq!(spec4.require_str(), "NONE");
+        assert_eq!(
+            spec_san.require_str(),
+            "SAN 'URI:spiffe://mesh.example/ns/default/sa/app'"
         );
     }
 }

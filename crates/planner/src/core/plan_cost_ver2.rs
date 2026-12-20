@@ -1791,7 +1791,29 @@ pub struct CostVer2Factors {
     pub ann_index_no_topk: CostVer2Factor,
 }
 
-// `costVer2Factors.tolist`: only Go tests call it.
+impl CostVer2Factors {
+    /// Returns the list of cost factors calibrated by `EXPLAIN ANALYZE FORMAT='true_card_cost'`.
+    // go: costVer2Factors.tolist L1
+    pub fn tolist(&self) -> Vec<CostVer2Factor> {
+        vec![
+            self.tidb_temp.clone(),
+            self.tikv_scan.clone(),
+            self.tikv_desc_scan.clone(),
+            self.tiflash_scan.clone(),
+            self.tidb_cpu.clone(),
+            self.tikv_cpu.clone(),
+            self.tiflash_cpu.clone(),
+            self.tidb2_kv_net.clone(),
+            self.tidb2_flash_net.clone(),
+            self.tiflash_mpp_net.clone(),
+            self.tidb_mem.clone(),
+            self.tikv_mem.clone(),
+            self.tiflash_mem.clone(),
+            self.tidb_disk.clone(),
+            self.tidb_request.clone(),
+        ]
+    }
+}
 
 /// A factor of the table.
 // glue: Go composite literal costusage.CostVer2Factor{Name: ..., Value: ...}

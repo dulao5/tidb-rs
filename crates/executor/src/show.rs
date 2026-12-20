@@ -5,13 +5,14 @@
 
 #![allow(non_upper_case_globals)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use tidb_base::dbterror::exeerrors::{
-    ErrBadDB, ErrDBaccessDenied, ErrRoleNotGranted, ErrTableaccessDenied, ErrWrongObject,
+    ErrBadDB, ErrCannotUser, ErrDBaccessDenied, ErrRoleNotGranted, ErrTableaccessDenied,
+    ErrWrongObject,
 };
 use tidb_base::gofmt;
 use tidb_base::mysql::SQLMode;
@@ -23,15 +24,18 @@ use tidb_infoschema::autoid::{
     Allocators, AutoIncrementType, AutoRandomRangeBitsDefault, AutoRandomType,
     table_allocators_for_read,
 };
-use tidb_infoschema::error::{ErrDatabaseNotExists, ErrTableNotExists};
+use tidb_infoschema::error::{
+    ErrDatabaseNotExists, ErrPlacementPolicyNotExists, ErrResourceGroupNotExists, ErrTableNotExists,
+};
 use tidb_infoschema::infoschema_v2::Ctx as IsCtx;
 use tidb_infoschema::metadef::InformationSchemaName;
 use tidb_infoschema::table::TableRef;
 use tidb_infoschema::table::column::{get_col_default_value, new_col_desc, optional_fsp};
 use tidb_infoschema::util::misc::is_system_view;
 use tidb_model::{
-    AnyValue, ColumnInfo, DBInfo, DefaultJobIntervalStr, DefaultValueRef, FKVersion1, StatePublic,
-    TableCacheStatusEnable, TableInfo, TempTableGlobal, TempTableLocal,
+    AnyValue, ColumnInfo, DBInfo, DefaultJobIntervalStr, DefaultValueRef, FKVersion1, PolicyInfo,
+    ResourceGroupInfo, StatePublic, TableCacheStatusEnable, TableInfo, TempTableGlobal,
+    TempTableLocal,
 };
 use tidb_parser::ast::{ShowStmtType, TimeUnitType};
 use tidb_parser::auth::{RoleIdentity, UserIdentity};
@@ -44,9 +48,12 @@ use tidb_privilege::PrivilegeManagerRef;
 use tidb_privilege::privileges::get_dynamic_privileges;
 use tidb_sessionctx::context::SqlBindingEntry;
 use tidb_sessionctx::exprctx::ExprContextRef;
+use tidb_sessionctx::session_mgr::SessionManager;
+use tidb_sessionctx::sessionstates::{PreparedStmtInfo, SessionStates, TombstonePreparedStmt};
 use tidb_statistics::handle::Handle as StatsHandle;
 use tidb_types::binary_literal::BinaryLiteral;
 use tidb_types::collate;
+use tidb_types::datum::Datum;
 use tidb_types::enum_type::Enum;
 use tidb_types::etc::is_type_varchar;
 use tidb_types::json::BinaryJSON;
@@ -56,8 +63,11 @@ use tidb_types::stringutil;
 use tidb_types::time::{Duration, Time, ZeroDatetimeStr};
 use tidb_types::vector::VectorFloat32;
 
+use crate::cluster_info::ClusterTopologyInput;
 use crate::exec::ExecCtx;
-use crate::glue::InfoSchemaRef;
+use crate::glue::{
+    AnalyzeJobEntry, ColumnStatsUsageEntry, InfoSchemaRef, SessionContext, ShowCreateUserEntry,
+};
 use crate::internal::exec::executor::{self as exec, BaseExecutorV2, Executor};
 use crate::show_ddl::is_auto_random_column_id;
 use crate::show_partition::append_partition_info;
@@ -160,7 +170,43 @@ pub struct ShowExec {
 
     /// Session-local hypothetical indexes snapshot captured at build time for `SHOW CREATE TABLE` (`N2`).
     pub hypo_indexes: Option<tidb_sessionctx::sessionstates::HypoIndexes>,
+
+    /// Session manager for `SHOW [FULL] PROCESSLIST`.
+    pub session_manager: Option<Arc<dyn SessionManager>>,
+
+    /// Pre-captured `(name, value)` rows for `SHOW [GLOBAL|SESSION] VARIABLES` / `STATUS` (`N2`).
+    pub kv_rows: Option<ShowKvRows>,
+
+    /// Pre-encoded `(session_states_json, session_token_json)` bytes for `SHOW SESSION_STATES` (`N2`).
+    pub session_states_res: Option<SessionStatesPayload>,
+
+    /// Storage handle for `SHOW CONFIG` and `SHOW ANALYZE STATUS` (`N2`).
+    pub store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+
+    /// Snapshot InfoSchema resolved with `SnapshotTS > txn.StartTS` precedence for `SHOW TABLE STATUS` (`N2`).
+    pub table_status_is: Option<InfoSchemaRef>,
+
+    /// Pre-captured `(has_config_priv, cluster_topology)` for `SHOW CONFIG` (`N2`).
+    pub(crate) cluster_config_ctx: Option<(bool, ClusterTopologyInput)>,
+
+    /// Pre-scanned `mysql.analyze_jobs` rows for `SHOW ANALYZE STATUS` (`N2`).
+    pub analyze_jobs: Option<Vec<AnalyzeJobEntry>>,
+
+    /// Pre-scanned `mysql.column_stats_usage` rows for `SHOW COLUMN_STATS_USAGE` (`N2`).
+    pub column_stats_usage: Option<Vec<ColumnStatsUsageEntry>>,
+
+    /// Pre-scanned `mysql.user` + `mysql.global_priv` entry for `SHOW CREATE USER` (`N2`).
+    pub show_create_user: Option<ShowCreateUserEntry>,
+
+    /// Pre-captured `(bindings_in_cache, bindings_in_table, mem_usage, mem_capacity)` for `SHOW BINDING_CACHE STATUS` (`N2`).
+    pub binding_cache_status: Option<(i64, i64, i64, i64)>,
 }
+
+/// Pre-captured `(name, value)` rows for `SHOW VARIABLES` / `SHOW STATUS`.
+pub type ShowKvRows = Result<Vec<(String, String)>, Error>;
+
+/// Pre-encoded `(session_states_json, session_token_json)` bytes for `SHOW SESSION_STATES`.
+pub type SessionStatesPayload = Result<(Vec<u8>, Vec<u8>), Error>;
 
 /// Checks whether every existing table referenced by a SQL binding's `BindSQL` grants
 /// `SelectPriv` to the active session (`pkg/executor/show.go:302-330`).
@@ -374,6 +420,16 @@ impl ShowExec {
             global_bindings: Vec::new(),
             dynamic_partition_prune: true,
             hypo_indexes: None,
+            session_manager: None,
+            kv_rows: None,
+            session_states_res: None,
+            store: None,
+            table_status_is: None,
+            cluster_config_ctx: None,
+            analyze_jobs: None,
+            column_stats_usage: None,
+            show_create_user: None,
+            binding_cache_status: None,
         }
     }
 
@@ -408,8 +464,74 @@ impl ShowExec {
         self
     }
 
+    /// Attaches the session manager for `SHOW [FULL] PROCESSLIST`.
+    // glue: attach SessionManager onto ShowExec
+    pub fn with_session_manager(mut self, sm: Option<Arc<dyn SessionManager>>) -> Self {
+        self.session_manager = sm;
+        self
+    }
+
+    /// Attaches pre-captured `(name, value)` rows for `SHOW VARIABLES` / `SHOW STATUS` (`N2`).
+    // glue: attach build-time VARIABLES / STATUS rows onto ShowExec
+    pub fn with_kv_rows(mut self, rows: Option<ShowKvRows>) -> Self {
+        self.kv_rows = rows;
+        self
+    }
+
+    /// Attaches pre-encoded `(states_json, token_json)` bytes for `SHOW SESSION_STATES` (`N2`).
+    // glue: attach build-time SESSION_STATES payload onto ShowExec
+    pub fn with_session_states_res(mut self, res: Option<SessionStatesPayload>) -> Self {
+        self.session_states_res = res;
+        self
+    }
+
+    // glue: attach Storage handle onto ShowExec for SHOW CONFIG / SHOW ANALYZE STATUS
+    pub fn with_store(mut self, store: Option<Arc<dyn tidb_kv::kv::Storage>>) -> Self {
+        self.store = store;
+        self
+    }
+
+    // glue: attach snapshot InfoSchema onto ShowExec for SHOW TABLE STATUS
+    pub fn with_table_status_is(mut self, is: Option<InfoSchemaRef>) -> Self {
+        self.table_status_is = is;
+        self
+    }
+
+    // glue: attach cluster config context onto ShowExec for SHOW CONFIG
+    pub(crate) fn with_cluster_config_ctx(
+        mut self,
+        ctx: Option<(bool, ClusterTopologyInput)>,
+    ) -> Self {
+        self.cluster_config_ctx = ctx;
+        self
+    }
+
+    // glue: attach pre-scanned analyze_jobs onto ShowExec for SHOW ANALYZE STATUS
+    pub fn with_analyze_jobs(mut self, jobs: Option<Vec<AnalyzeJobEntry>>) -> Self {
+        self.analyze_jobs = jobs;
+        self
+    }
+
+    // glue: attach pre-scanned column_stats_usage onto ShowExec for SHOW COLUMN_STATS_USAGE
+    pub fn with_column_stats_usage(mut self, usage: Option<Vec<ColumnStatsUsageEntry>>) -> Self {
+        self.column_stats_usage = usage;
+        self
+    }
+
+    // glue: attach pre-scanned mysql.user + mysql.global_priv row onto ShowExec for SHOW CREATE USER
+    pub fn with_show_create_user(mut self, entry: Option<ShowCreateUserEntry>) -> Self {
+        self.show_create_user = entry;
+        self
+    }
+
+    // glue: attach pre-captured binding cache status onto ShowExec for SHOW BINDING_CACHE STATUS
+    pub fn with_binding_cache_status(mut self, status: Option<(i64, i64, i64, i64)>) -> Self {
+        self.binding_cache_status = status;
+        self
+    }
+
     // go: ShowExec.fetchAll L2 (unported ShowStmtType variants stop at ExecutorBuilder::build before Open)
-    async fn fetch_all(&mut self) -> Result<(), Error> {
+    async fn fetch_all(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         match self.tp {
             ShowStmtType::Charset => self.fetch_show_charset(),
             ShowStmtType::Collation => self.fetch_show_collation(),
@@ -418,7 +540,12 @@ impl ShowExec {
             ShowStmtType::CreateSequence => self.fetch_show_create_sequence().await,
             ShowStmtType::CreateView => self.fetch_show_create_view().await,
             ShowStmtType::CreateDatabase => self.fetch_show_create_database(),
+            ShowStmtType::CreatePlacementPolicy => self.fetch_show_create_placement_policy(),
+            ShowStmtType::CreateResourceGroup => self.fetch_show_create_resource_group(),
+            ShowStmtType::CreateUser => self.fetch_show_create_user(),
             ShowStmtType::Databases => self.fetch_show_databases(),
+            ShowStmtType::Engines => self.fetch_show_engines(),
+            ShowStmtType::Config => self.fetch_show_cluster_configs(ctx).await,
             ShowStmtType::Index => self.fetch_show_index().await,
             ShowStmtType::MasterStatus | ShowStmtType::BinlogStatus => {
                 self.fetch_show_master_status()
@@ -427,12 +554,33 @@ impl ShowExec {
             ShowStmtType::Privileges => self.fetch_show_privileges(),
             ShowStmtType::Grants => self.fetch_show_grants(),
             ShowStmtType::Tables => self.fetch_show_tables().await,
+            ShowStmtType::TableStatus => self.fetch_show_table_status().await,
             ShowStmtType::Builtins => self.fetch_show_builtins(),
             ShowStmtType::Bindings => self.fetch_show_bind().await,
+            ShowStmtType::BindingCacheStatus => self.fetch_show_binding_cache_status(),
+            ShowStmtType::StatsMeta => self.fetch_show_stats_meta().await,
+            ShowStmtType::StatsHealthy => self.fetch_show_stats_healthy().await,
+            ShowStmtType::StatsExtended => self.fetch_show_stats_extended().await,
             ShowStmtType::StatsLocked => self.fetch_show_stats_locked().await,
             ShowStmtType::StatsHistograms => self.fetch_show_stats_histogram().await,
             ShowStmtType::StatsBuckets => self.fetch_show_stats_buckets().await,
             ShowStmtType::StatsTopN => self.fetch_show_stats_top_n().await,
+            ShowStmtType::Variables => self.fetch_show_variables(),
+            ShowStmtType::Status => self.fetch_show_status(),
+            ShowStmtType::Warnings => self.fetch_show_warnings(ctx, false),
+            ShowStmtType::Errors => self.fetch_show_warnings(ctx, true),
+            ShowStmtType::ProcessList => self.fetch_show_process_list(),
+            ShowStmtType::SessionStates => self.fetch_show_session_states(),
+            ShowStmtType::Triggers => self.fetch_show_triggers(),
+            ShowStmtType::ProcedureStatus => self.fetch_show_procedure_status(),
+            ShowStmtType::FunctionStatus | ShowStmtType::Events | ShowStmtType::Profiles => Ok(()),
+            ShowStmtType::Plugins => self.fetch_show_plugins(),
+            ShowStmtType::HistogramsInFlight => {
+                self.fetch_show_histograms_in_flight();
+                Ok(())
+            }
+            ShowStmtType::AnalyzeStatus => self.fetch_show_analyze_status().await,
+            ShowStmtType::ColumnStatsUsage => self.fetch_show_column_stats_usage().await,
             _ => Ok(()),
         }
     }
@@ -1285,6 +1433,300 @@ impl ShowExec {
             }
         }
     }
+    // glue: append a Datum slice directly onto ShowExec's Chunk (matches Go e.result.AppendRow/AppendDatum)
+    pub(crate) fn append_datum_row(&mut self, row: &[Datum]) {
+        let Some(ref mut result) = self.result else {
+            return;
+        };
+        for (i, d) in row.iter().enumerate() {
+            result.append_datum(i, d);
+        }
+    }
+
+    // go: ShowExec.fetchShowProcessList L1
+    fn fetch_show_process_list(&mut self) -> Result<(), Error> {
+        let Some(sm) = self.session_manager.as_ref().map(Arc::clone) else {
+            return Ok(());
+        };
+        let login_username = self
+            .session_user
+            .as_ref()
+            .map(|u| u.username.clone())
+            .unwrap_or_default();
+        let has_process_priv = self.privilege_manager.as_deref().is_some_and(|pm| {
+            pm.request_verification(&self.active_roles, "", "", "", mysql::ProcessPriv)
+        });
+        let pl = sm.show_process_list();
+        // Sort by connection ID for deterministic output (M-MAPORDER: Go iterates map[uint64]*ProcessInfo).
+        let mut ids: Vec<u64> = pl.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let pi = &pl[&id];
+            // If you have the PROCESS privilege, you can see all threads.
+            // Otherwise, you can see only your own threads.
+            if !has_process_priv && pi.user != login_username {
+                continue;
+            }
+            let row = pi.to_row_for_show(self.full);
+            self.append_datum_row(&row);
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowVariables L2 (sysvars read at build time from SessionVars in collect_show_variables, N2; sorted by name per M-MAPORDER)
+    fn fetch_show_variables(&mut self) -> Result<(), Error> {
+        let rows = match self.kv_rows.take() {
+            Some(res) => res?,
+            None => Vec::new(),
+        };
+        for (name, value) in rows {
+            self.append_row(&[ShowCell::Str(name), ShowCell::Str(value)]);
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowStatus L2 (status vars captured at build time from SessionVars in collect_show_status, N2; sorted by name per M-MAPORDER)
+    fn fetch_show_status(&mut self) -> Result<(), Error> {
+        let rows = match self.kv_rows.take() {
+            Some(res) => res?,
+            None => Vec::new(),
+        };
+        for (name, value) in rows {
+            self.append_row(&[ShowCell::Str(name), ShowCell::Str(value)]);
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowTriggers L1
+    fn fetch_show_triggers(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowProcedureStatus L1
+    fn fetch_show_procedure_status(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowPlugins L2 (no Go plugin loader in tidb-rs; returns empty as Go does when no plugins are loaded)
+    fn fetch_show_plugins(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowWarnings L1
+    fn fetch_show_warnings(&mut self, ctx: &ExecCtx, err_only: bool) -> Result<(), Error> {
+        let stmt_ctx = &ctx.stmt;
+        if self.count_warnings_or_errors {
+            let (err_count, warn_count) = stmt_ctx.num_error_warnings();
+            if err_only {
+                self.append_row(&[ShowCell::Int64(i64::from(err_count))]);
+            } else {
+                self.append_row(&[ShowCell::Int64(warn_count)]);
+            }
+            return Ok(());
+        }
+        for w in stmt_ctx.get_warnings() {
+            if err_only && w.level != tidb_base::contextutil::WarnLevelError {
+                continue;
+            }
+            let (code, message) = if tidb_base::blocked::blocked_by(&w.err).is_some() {
+                (
+                    i64::from(tidb_base::mysql::ErrNotSupportedYet),
+                    w.err.get_msg(),
+                )
+            } else if w.err.is_normalized() && w.err.rfc_code().starts_with("mysql:") {
+                let code = u16::try_from(w.err.code()).unwrap_or(tidb_base::mysql::ErrUnknown);
+                (i64::from(code), w.err.get_msg())
+            } else if w.err.is_normalized() {
+                let sql_err = tidb_base::terror::to_sql_error(&w.err);
+                (i64::from(sql_err.code), sql_err.message)
+            } else {
+                (i64::from(tidb_base::mysql::ErrUnknown), w.err.error())
+            };
+            self.append_row(&[
+                ShowCell::Str(w.level.into_owned()),
+                ShowCell::Int64(code),
+                ShowCell::Bytes(message),
+            ]);
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowSessionStates L2 (session states and token encoded at build time from SessionContext in collect_show_session_states, N2)
+    fn fetch_show_session_states(&mut self) -> Result<(), Error> {
+        let (state_bytes, token_bytes) = match self.session_states_res.take() {
+            Some(res) => res?,
+            None => (b"{}".to_vec(), b"null".to_vec()),
+        };
+        let mut state_json = BinaryJSON::default();
+        state_json.unmarshal_json(&state_bytes)?;
+        let mut token_json = BinaryJSON::default();
+        token_json.unmarshal_json(&token_bytes)?;
+        self.append_row(&[ShowCell::Json(state_json), ShowCell::Json(token_json)]);
+        Ok(())
+    }
+}
+
+/// Build-time collector for `SHOW [GLOBAL|SESSION] VARIABLES` (`N2`: `ShowExec` does not hold
+/// `&mut SessionVars`).
+// glue: Go ShowExec.fetchShowVariables data read against SessionVars at build_show time
+pub(crate) fn collect_show_variables(
+    sctx: &mut dyn SessionContext,
+    global_scope: bool,
+    extractor: Option<&ShowBaseExtractor>,
+) -> Result<Vec<(String, String)>, Error> {
+    use std::sync::atomic::Ordering::SeqCst;
+    use tidb_sessionctx::variable::tidb_vars::EnableNoopVariables;
+    use tidb_sessionctx::variable::variable::{ScopeSession, get_sys_vars};
+
+    let (field_filter, field_patterns_like) = match extractor {
+        Some(ext) => (ext.field().to_owned(), ext.field_pattern_like()),
+        None => (String::new(), None),
+    };
+    let enable_noop = EnableNoopVariables.load(SeqCst);
+    let vars = sctx.get_session_vars_mut();
+    let mut rows = Vec::new();
+    for sv in get_sys_vars() {
+        if global_scope && sv.scope == ScopeSession {
+            continue;
+        }
+        if sv.is_noop && !enable_noop {
+            continue;
+        }
+        // SEM (`D00.3`) is disabled on tidb-rs (`enable_sem = false`), so Go's
+        // `SysVarHiddenForSem` filter is always false (matching `infoschema_reader.rs`
+        // `VARIABLES_INFO` and `expression_rewriter.rs`).
+        if !field_filter.is_empty() && sv.name != field_filter {
+            continue;
+        }
+        if let Some(ref pat) = field_patterns_like
+            && !pat.do_match(sv.name.as_bytes())
+        {
+            continue;
+        }
+        let value = if global_scope {
+            vars.get_global_system_var(sv.name)?
+        } else {
+            vars.get_session_or_global_system_var(sv.name)?
+        };
+        rows.push((sv.name.to_owned(), value));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(rows)
+}
+
+/// Build-time collector for `SHOW [GLOBAL|SESSION] STATUS` (`N2`: `ShowExec` does not hold
+/// `&SessionVars`).
+// glue: Go ShowExec.fetchShowStatus data read against SessionVars at build_show time
+pub(crate) fn collect_show_status(
+    sctx: &dyn SessionContext,
+    global_scope: bool,
+) -> Result<Vec<(String, String)>, Error> {
+    use tidb_sessionctx::variable::statusvar::get_status_vars;
+    use tidb_sessionctx::variable::variable::ScopeSession;
+
+    let vars = sctx.get_session_vars();
+    let status_vars = get_status_vars(Some(vars))?;
+    let mut rows = Vec::with_capacity(status_vars.len());
+    for (name, val) in status_vars {
+        if global_scope && val.scope == ScopeSession {
+            continue;
+        }
+        // SEM (`D00.3`) is disabled on tidb-rs (`enable_sem = false`), so Go's
+        // `sem.IsEnabled() && sem.IsInvisibleStatusVar(name)` / `RESTRICTED_STATUS_ADMIN`
+        // privilege filter is never active.
+        rows.push((name, val.value.to_string()));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(rows)
+}
+
+/// Build-time collector for `SHOW SESSION_STATES` (`N2`: `ShowExec` does not hold
+/// `&mut SessionContext`). Mirrors Go `session.EncodeSessionStates` + `ShowExec.fetchShowSessionStates`.
+// glue: Go session.EncodeSessionStates + ShowExec.fetchShowSessionStates at build_show time
+pub(crate) fn collect_show_session_states(
+    sctx: &mut dyn SessionContext,
+) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    use tidb_privilege::ErrCannotMigrateSession;
+    use tidb_sessionctx::variable::variable::get_sys_vars;
+
+    // Active transactions cannot be migrated (Go session.go:4668-4673).
+    // Go's remaining migration-rejection checks (local temporary tables, advisory locks via
+    // `GET_LOCK`, `LOCK TABLES`, and open server-side cursors) are unreachable on a read-only
+    // tidb-rs node because none of those stateful write/lock/cursor sessions can exist here.
+    if sctx.txn_valid_and_internal().0 {
+        return Err(ErrCannotMigrateSession
+            .gen_with_stack_by_args(go_args!("session has an active transaction")));
+    }
+
+    let vars = sctx.get_session_vars_mut();
+    let mut states = SessionStates::default();
+    vars.encode_session_states(&mut states)?;
+
+    // Encode session system variables (Go session.go:4705-4743).
+    let mut sys_vars = HashMap::new();
+    for sv in get_sys_vars() {
+        if sv.has_none_scope() || !sv.has_session_scope() || sv.read_only {
+            continue;
+        }
+        let (val, keep) = vars.get_session_states_system_var(sv.name)?;
+        if !keep {
+            continue;
+        }
+        sys_vars.insert(sv.name.to_owned(), val);
+    }
+    states.system_vars = Some(sys_vars);
+
+    // Encode prepared statements (Go TiDBContext.EncodeSessionStates, driver_tidb.go:440-458).
+    // `param_types` stays empty because `tidb-session`'s `prepared_stmts` only stores SQL-text
+    // `PREPARE` statements; binary `COM_STMT_PREPARE` protocol parameter metadata lives in the
+    // server layer (`D03.1`) / PoC server rather than `SessionVars`.
+    if !vars.state.prepared_stmts.is_empty() {
+        let mut pstmts: HashMap<u32, PreparedStmtInfo> =
+            HashMap::with_capacity(vars.state.prepared_stmts.len());
+        for (&id, obj) in &vars.state.prepared_stmts {
+            if let Some(ps_mutex) =
+                obj.downcast_ref::<parking_lot::Mutex<tidb_planner::core::plan_cache_utils::PlanCacheStmt>>()
+            {
+                let ps = ps_mutex.lock();
+                pstmts.insert(
+                    id,
+                    PreparedStmtInfo {
+                        name: String::new(),
+                        stmt_text: ps.stmt_text.clone(),
+                        stmt_db: ps.stmt_db.clone(),
+                        param_types: Vec::new(),
+                    },
+                );
+            } else if let Some(tomb) = obj.downcast_ref::<TombstonePreparedStmt>() {
+                pstmts.insert(
+                    id,
+                    PreparedStmtInfo {
+                        name: String::new(),
+                        stmt_text: tomb.sql.clone(),
+                        stmt_db: String::new(),
+                        param_types: Vec::new(),
+                    },
+                );
+            }
+        }
+        for (name, &id) in &vars.state.prepared_stmt_name_to_id {
+            if let Some(info) = pstmts.get_mut(&id) {
+                info.name = name.clone();
+            }
+        }
+        if !pstmts.is_empty() {
+            states.prepared_stmts = Some(pstmts);
+        }
+    }
+
+    let state_bytes = states.marshal_json()?;
+    let token_bytes = if let Some(ref user) = vars.user {
+        let token = tidb_privilege::create_session_token(&user.username, &user.hostname)?;
+        token.marshal_json()?
+    } else {
+        b"null".to_vec()
+    };
+    Ok((state_bytes, token_bytes))
 }
 
 #[async_trait]
@@ -1305,7 +1747,7 @@ impl Executor for ShowExec {
         req.grow_and_reset(self.max_chunk_size().max(0) as usize);
         if self.result.is_none() {
             self.result = Some(exec::new_first_chunk(self));
-            self.fetch_all().await?;
+            self.fetch_all(ctx).await?;
             let mut schema = self.schema();
             let mut widened = false;
             if let Some(ref result) = self.result {
@@ -2115,6 +2557,316 @@ impl ShowExec {
         }
         Ok(())
     }
+
+    // go: ShowExec.fetchShowEngines L2 (emits INFORMATION_SCHEMA.ENGINES row directly instead of ExecRestrictedSQL)
+    fn fetch_show_engines(&mut self) -> Result<(), Error> {
+        self.append_row(&[
+            ShowCell::Str("InnoDB".to_owned()),
+            ShowCell::Str("DEFAULT".to_owned()),
+            ShowCell::Str("Supports transactions, row-level locking, and foreign keys".to_owned()),
+            ShowCell::Str("YES".to_owned()),
+            ShowCell::Str("YES".to_owned()),
+            ShowCell::Str("YES".to_owned()),
+        ]);
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowTableStatus L2 (projects INFORMATION_SCHEMA.TABLES rows at resolved SnapshotTS > txn.StartTS InfoSchema instead of ExecRestrictedSQL, N2)
+    async fn fetch_show_table_status(&mut self) -> Result<(), Error> {
+        if let Some(checker) = &self.privilege_manager
+            && self.session_user.is_some()
+            && !checker.db_is_visible(&self.active_roles, &self.db_name.o)
+        {
+            return Err(self.db_access_denied());
+        }
+        let is = self
+            .table_status_is
+            .as_ref()
+            .or(self.is.as_ref())
+            .map(Arc::clone)
+            .ok_or_else(|| errors::new("InfoSchema is not available"))?;
+        // Go checks SchemaExists on e.is before querying information_schema.tables.
+        let check_is = self.is.as_ref().unwrap_or(&is);
+        if !check_is.schema_exists(&self.db_name) {
+            return Err(ErrBadDB.gen_with_stack_by_args(go_args![self.db_name.o.clone()]));
+        }
+        let loc = self.expr_ctx.get_eval_ctx().location();
+        let rows = crate::infoschema_reader::compute_table_status_rows(
+            is,
+            &self.db_name,
+            self.privilege_manager.as_ref().map(Arc::clone),
+            self.active_roles.clone(),
+            self.stats_handle.as_ref().map(Arc::clone),
+            loc,
+        )
+        .await?;
+        let field_filter = self
+            .extractor
+            .as_deref()
+            .map(|e| e.field().to_owned())
+            .unwrap_or_default();
+        let field_pattern_like = self
+            .extractor
+            .as_deref()
+            .and_then(|e| e.field_pattern_like());
+        for row in rows {
+            let table_name = String::from_utf8_lossy(row[0].get_bytes());
+            let lower_name = table_name.to_lowercase();
+            if !field_filter.is_empty() && lower_name != field_filter {
+                continue;
+            }
+            if let Some(ref pat) = field_pattern_like
+                && !pat.do_match(lower_name.as_bytes())
+            {
+                continue;
+            }
+            self.append_datum_row(&row);
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowClusterConfigs L2 (calls memtable_reader::fetch_cluster_config with build-time topology/privs, N2)
+    async fn fetch_show_cluster_configs(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        let (has_config_priv, topo) = self.cluster_config_ctx.take().unwrap_or_default();
+        let empty: BTreeSet<String> = BTreeSet::new();
+        let conf_items = crate::memtable_reader::fetch_cluster_config(
+            has_config_priv,
+            &topo,
+            self.store.as_deref(),
+            &empty,
+            &empty,
+            Some(ctx.stmt.as_ref()),
+        )
+        .await?;
+        for items in conf_items {
+            let cells: Vec<ShowCell<'_>> = items
+                .into_iter()
+                .map(|item| ShowCell::Str(String::from_utf8_lossy(item.get_bytes()).into_owned()))
+                .collect();
+            self.append_row(&cells);
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowCreatePlacementPolicy L1
+    fn fetch_show_create_placement_policy(&mut self) -> Result<(), Error> {
+        let Some(is) = self.is.as_ref() else {
+            return Err(ErrPlacementPolicyNotExists
+                .gen_with_stack_by_args(go_args![self.db_name.o.clone()]));
+        };
+        let Some(policy) = is.base().policy_by_name(&self.db_name) else {
+            return Err(ErrPlacementPolicyNotExists
+                .gen_with_stack_by_args(go_args![self.db_name.o.clone()]));
+        };
+        let show_create = construct_result_of_show_create_placement_policy(&policy);
+        self.append_row(&[
+            ShowCell::Str(self.db_name.o.clone()),
+            ShowCell::Str(show_create),
+        ]);
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowCreateResourceGroup L1
+    fn fetch_show_create_resource_group(&mut self) -> Result<(), Error> {
+        let Some(is) = self.is.as_ref() else {
+            return Err(ErrResourceGroupNotExists
+                .gen_with_stack_by_args(go_args![self.resource_group_name.o.clone()]));
+        };
+        let Some(group) = is.base().resource_group_by_name(&self.resource_group_name) else {
+            return Err(ErrResourceGroupNotExists
+                .gen_with_stack_by_args(go_args![self.resource_group_name.o.clone()]));
+        };
+        let show_create = construct_result_of_show_create_resource_group(&group);
+        self.append_row(&[
+            ShowCell::Str(self.resource_group_name.o.clone()),
+            ShowCell::Str(show_create),
+        ]);
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowBindingCacheStatus L2 (reads build-time Domain::fetch_binding_cache_status snapshot, N2)
+    fn fetch_show_binding_cache_status(&mut self) -> Result<(), Error> {
+        let (in_cache, in_table, mem_usage, mem_capacity) =
+            self.binding_cache_status.unwrap_or((0, 0, 0, 0));
+        self.append_row(&[
+            ShowCell::Int64(in_cache),
+            ShowCell::Int64(in_table),
+            ShowCell::Str(tidb_memory::tracker::format_bytes(mem_usage)),
+            ShowCell::Str(tidb_memory::tracker::format_bytes(mem_capacity)),
+        ]);
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowCreateUser L2 (reads build-time KV snapshot of mysql.user + mysql.global_priv instead of ExecRestrictedSQL, N2)
+    fn fetch_show_create_user(&mut self) -> Result<(), Error> {
+        let Some(checker) = self.privilege_manager.as_ref() else {
+            return Err(errors::new("miss privilege checker"));
+        };
+        let target_user = self
+            .user
+            .as_ref()
+            .ok_or_else(|| errors::new("missing user in SHOW CREATE USER"))?;
+        if !target_user.current_user
+            && !checker.request_verification(
+                &self.active_roles,
+                mysql::SystemDB,
+                mysql::UserTable,
+                "",
+                mysql::SelectPriv,
+            )
+        {
+            return Err(self.table_access_denied("SELECT", mysql::UserTable));
+        }
+
+        let Some(row) = self.show_create_user.as_ref() else {
+            return Err(ErrCannotUser.gen_with_stack_by_args(go_args![
+                "SHOW CREATE USER",
+                format!("'{}'@'{}'", target_user.username, target_user.hostname)
+            ]));
+        };
+
+        let authplugin = if row.plugin.is_empty() {
+            mysql::AuthNativePassword
+        } else {
+            row.plugin.as_str()
+        };
+        let account_locked = if row.account_locked.ends_with('N') {
+            "UNLOCK"
+        } else {
+            "LOCK"
+        };
+        let user_attributes = if row.user_attributes_metadata.is_empty() {
+            String::new()
+        } else {
+            format!(" ATTRIBUTE '{}'", row.user_attributes_metadata)
+        };
+        let token_issuer = if row.token_issuer.is_empty() {
+            String::new()
+        } else {
+            format!(" token_issuer {}", row.token_issuer)
+        };
+        let password_history = match row.password_reuse_history {
+            None => "DEFAULT".to_owned(),
+            Some(v) => v.to_string(),
+        };
+        let password_reuse_interval = match row.password_reuse_time {
+            None => "DEFAULT".to_owned(),
+            Some(v) => format!("{v} DAY"),
+        };
+        let password_lifetime = row.password_lifetime.unwrap_or(-1);
+        let password_expired_str = if row.password_expired == "Y" {
+            "PASSWORD EXPIRE".to_owned()
+        } else if password_lifetime == 0 {
+            "PASSWORD EXPIRE NEVER".to_owned()
+        } else if password_lifetime > 0 {
+            format!("PASSWORD EXPIRE INTERVAL {password_lifetime} DAY")
+        } else {
+            "PASSWORD EXPIRE DEFAULT".to_owned()
+        };
+        let failed_login_attempts = if row.failed_login_attempts.is_empty() {
+            String::new()
+        } else {
+            format!(" FAILED_LOGIN_ATTEMPTS {}", row.failed_login_attempts)
+        };
+        let password_lock_time_days = if row.password_lock_time_days.is_empty() {
+            String::new()
+        } else if row.password_lock_time_days == "-1" {
+            " PASSWORD_LOCK_TIME UNBOUNDED".to_owned()
+        } else {
+            format!(" PASSWORD_LOCK_TIME {}", row.password_lock_time_days)
+        };
+        let max_user_connections_str = if row.max_user_connections > 0 {
+            format!(" WITH MAX_USER_CONNECTIONS {}", row.max_user_connections)
+        } else {
+            String::new()
+        };
+        let require = match row.global_priv_json.as_deref() {
+            Some(priv_data) => {
+                let priv_val =
+                    tidb_privilege::parse_global_priv_value_json(priv_data).map_err(errors::new)?;
+                priv_val.require_str()
+            }
+            None => "NONE".to_owned(),
+        };
+        let auth_str = if authplugin == mysql::AuthSocket && row.authentication_string.is_empty() {
+            String::new()
+        } else {
+            format!(" AS '{}'", row.authentication_string)
+        };
+        let show_str = format!(
+            "CREATE USER '{}'@'{}' IDENTIFIED WITH '{}'{auth_str} REQUIRE {require}{token_issuer}{max_user_connections_str} {password_expired_str} ACCOUNT {account_locked} PASSWORD HISTORY {password_history} PASSWORD REUSE INTERVAL {password_reuse_interval}{failed_login_attempts}{password_lock_time_days}{user_attributes}",
+            target_user.username, target_user.hostname, authplugin,
+        );
+        self.append_row(&[ShowCell::Str(show_str)]);
+        Ok(())
+    }
+}
+
+/// Constructs the DDL string for `SHOW CREATE PLACEMENT POLICY` (`pkg/executor/show.go:1666-1668`).
+// go: ConstructResultOfShowCreatePlacementPolicy L1
+pub fn construct_result_of_show_create_placement_policy(policy_info: &PolicyInfo) -> String {
+    let settings = policy_info
+        .placement_settings
+        .as_deref()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    format!(
+        "CREATE PLACEMENT POLICY `{}` {}",
+        policy_info.name.o, settings
+    )
+}
+
+/// Constructs the DDL string for `SHOW CREATE RESOURCE GROUP` (`pkg/executor/show.go:1671-1673`).
+// go: constructResultOfShowCreateResourceGroup L1
+pub fn construct_result_of_show_create_resource_group(
+    resource_group: &ResourceGroupInfo,
+) -> String {
+    let settings = resource_group
+        .resource_group_settings
+        .as_deref()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    format!(
+        "CREATE RESOURCE GROUP `{}` {}",
+        resource_group.name.o, settings
+    )
+}
+
+/// Computes cached binding memory usage in bytes matching Go's `calcBindCacheKVMem`
+/// (`pkg/bindinfo/binding_cache.go:306-310`) + `Binding.size()` (`pkg/bindinfo/binding.go:234-237`):
+/// - `len(key.Hash())` (the SQL digest cache key) counted once per distinct `sql_digest`.
+/// - For each enabled cached binding: `len(OriginalSQL) + len(Db) + len(BindSQL) + len(Status)
+///   + 2*unsafe.Sizeof(types.Time) + len(Charset) + len(Collation) + len(ID)`, where
+///   `unsafe.Sizeof(types.Time) == 8` (`type Time struct{ coreTime }` = `uint64`) and `ID` is
+///   the restored hints string (`hintsSet.Restore()`, `pkg/bindinfo/binding.go:181`).
+// glue: Go calcBindCacheKVMem + Binding.size() formula for SHOW BINDING_CACHE STATUS
+pub(crate) fn calc_bind_cache_mem_usage(
+    bindings: &[Arc<tidb_sessionctx::context::SqlBindingEntry>],
+) -> i64 {
+    const GO_TYPES_TIME_SIZE: usize = 8;
+    let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut total: i64 = 0;
+    for entry in bindings {
+        if entry.status != "enabled" && entry.status != "using" {
+            continue;
+        }
+        if seen_keys.insert(entry.sql_digest.as_str()) {
+            total += entry.sql_digest.len() as i64;
+        }
+        let id_len = tidb_planner::bindinfo::prepare_entry_hints(entry)
+            .ok()
+            .and_then(|hs| hs.restore().ok())
+            .map_or(0, |s| s.len());
+        total += (entry.original_sql.len()
+            + entry.default_db.len()
+            + entry.bind_sql.len()
+            + entry.status.len()
+            + 2 * GO_TYPES_TIME_SIZE
+            + entry.charset.len()
+            + entry.collation.len()
+            + id_len) as i64;
+    }
+    total
 }
 
 #[cfg(test)]
@@ -2126,5 +2878,183 @@ mod tests {
         assert_eq!(get_default_collate("utf8"), "utf8_bin");
         assert_eq!(get_default_collate("latin1"), "latin1_bin");
         assert_eq!(get_default_collate("no_such_charset"), "utf8mb4_bin");
+    }
+
+    #[tokio::test]
+    async fn show_create_user_formats_all_clauses_matching_go() {
+        use crate::exec::ExecCtx;
+        use crate::internal::exec::executor::{Executor, new_base_executor_v2, new_first_chunk};
+        use tidb_expression::column::Column;
+        use tidb_expression::schema::new_schema;
+        use tidb_memory::sqlkiller::SqlKiller;
+        use tidb_privilege::{Handle as PrivHandle, MySQLPrivilege, UserPrivileges, UserRecord};
+        use tidb_sessionctx::exprstatic::new_expr_context;
+        use tidb_sessionctx::stmtctx::new_stmt_ctx;
+        use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+        use tidb_types::field_type::new_field_type;
+
+        struct EmptyAcc;
+        impl GlobalVarAccessor for EmptyAcc {
+            fn get_global_sys_var(&self, _name: &str) -> Result<String, Error> {
+                Ok(String::new())
+            }
+            fn set_global_sys_var_only(
+                &mut self,
+                _name: &str,
+                _val: &str,
+                _is_var_set: bool,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+            fn get_tidb_table_value(&self, _name: &str) -> Result<String, Error> {
+                Ok(String::new())
+            }
+            fn set_tidb_table_value(
+                &mut self,
+                _name: &str,
+                _val: &str,
+                _comment: &str,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let mut vars = SessionVars::new(Box::new(EmptyAcc));
+        vars.user = Some(UserIdentity {
+            username: "alice".into(),
+            hostname: "%".into(),
+            auth_username: "alice".into(),
+            auth_hostname: "%".into(),
+            ..Default::default()
+        });
+        let mut mp = MySQLPrivilege::new();
+        mp.add_user(UserRecord::new("%", "alice", mysql::AllPrivMask));
+        let h = Arc::new(PrivHandle::new(mp));
+        let pm = Arc::new(UserPrivileges::new("alice", "%", h));
+        let schema = new_schema(vec![Arc::new(Column {
+            ret_type: Arc::new(new_field_type(mysql::TypeVarchar)),
+            ..Default::default()
+        })]);
+        let killer = Arc::new(SqlKiller::default());
+        let base = new_base_executor_v2(&vars, &killer, Some(schema), 1, Vec::new());
+        let expr_ctx: ExprContextRef = new_expr_context(vec![]);
+
+        let mut exec = ShowExec::new(
+            base,
+            ShowStmtType::CreateUser,
+            false,
+            CIStr::default(),
+            None,
+            CIStr::default(),
+            None,
+            CIStr::default(),
+            CIStr::default(),
+            0,
+            Vec::new(),
+            Some(UserIdentity {
+                username: "alice".into(),
+                hostname: "%".into(),
+                current_user: true,
+                ..Default::default()
+            }),
+            None,
+            expr_ctx,
+            SQLMode(0),
+            vars.user.clone(),
+            Vec::new(),
+            Some(pm),
+            None,
+            0,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .with_show_create_user(Some(ShowCreateUserEntry {
+            plugin: "caching_sha2_password".into(),
+            account_locked: "N".into(),
+            user_attributes_metadata: r#"{"team": "db"}"#.into(),
+            token_issuer: "issuerA".into(),
+            password_reuse_history: Some(5),
+            password_reuse_time: Some(30),
+            password_expired: "N".into(),
+            password_lifetime: Some(90),
+            failed_login_attempts: "3".into(),
+            password_lock_time_days: "-1".into(),
+            authentication_string: "$A$005$hash".into(),
+            max_user_connections: 12,
+            global_priv_json: Some(
+                r#"{"ssl_type":3,"x509_issuer":"i1","x509_subject":"s1"}"#.into(),
+            ),
+        }));
+
+        let ctx = ExecCtx::new(Arc::new(new_stmt_ctx()));
+        let mut chk = new_first_chunk(&exec);
+        exec.next(&ctx, &mut chk).await.unwrap();
+        assert_eq!(chk.num_rows(), 1);
+        let got = String::from_utf8_lossy(chk.get_row(0).get_bytes(0)).into_owned();
+        assert_eq!(
+            got,
+            "CREATE USER 'alice'@'%' IDENTIFIED WITH 'caching_sha2_password' AS '$A$005$hash' REQUIRE ISSUER 'i1' SUBJECT 's1' token_issuer issuerA WITH MAX_USER_CONNECTIONS 12 PASSWORD EXPIRE INTERVAL 90 DAY ACCOUNT UNLOCK PASSWORD HISTORY 5 PASSWORD REUSE INTERVAL 30 DAY FAILED_LOGIN_ATTEMPTS 3 PASSWORD_LOCK_TIME UNBOUNDED ATTRIBUTE '{\"team\": \"db\"}'"
+        );
+    }
+
+    #[test]
+    fn calc_bind_cache_mem_usage_matches_go_formula() {
+        use std::sync::OnceLock;
+        use std::sync::atomic::AtomicBool;
+        use tidb_sessionctx::context::SqlBindingEntry;
+
+        let digest = "a".repeat(64);
+        let mk = |orig: &str, bind: &str, db: &str, status: &str, sql_digest: &str| {
+            Arc::new(SqlBindingEntry {
+                original_sql: orig.to_owned(),
+                bind_sql: bind.to_owned(),
+                default_db: db.to_owned(),
+                status: status.to_owned(),
+                create_time: Default::default(),
+                update_time: Default::default(),
+                charset: "utf8mb4".to_owned(),
+                collation: "utf8mb4_bin".to_owned(),
+                source: "manual".to_owned(),
+                sql_digest: sql_digest.to_owned(),
+                raw_sql_digest: sql_digest.to_owned(),
+                plan_digest: String::new(),
+                fuzzy_digest: String::new(),
+                table_names: Vec::new(),
+                is_universal: false,
+                unported_ast: false,
+                invalid: AtomicBool::new(false),
+                compiled_hints: OnceLock::new(),
+            })
+        };
+
+        let enabled = mk(
+            "select * from `test` . `t` where `a` = ?",
+            "SELECT /*+ use_index(`t` `idx_a`) */ * FROM `test`.`t` WHERE `a` = 1",
+            "test",
+            "enabled",
+            &digest,
+        );
+        let disabled = mk(
+            "select * from `test` . `t2`",
+            "SELECT * FROM `test`.`t2`",
+            "test",
+            "disabled",
+            &"b".repeat(64),
+        );
+        // Expected: key(64) + orig(41) + db(4) + bind(67) + status(7) + 2*8(16) +
+        // charset(7) + collation(11) + restored hints("use_index(@`sel_1` `test`.`t` `idx_a`)").
+        let hints_len = tidb_planner::bindinfo::prepare_entry_hints(&enabled)
+            .unwrap()
+            .restore()
+            .unwrap()
+            .len();
+        assert!(hints_len > 0);
+        let expected = (64 + 41 + 4 + 67 + 7 + 16 + 7 + 11 + hints_len) as i64;
+        assert_eq!(calc_bind_cache_mem_usage(&[enabled, disabled]), expected);
     }
 }

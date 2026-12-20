@@ -142,6 +142,9 @@ pub struct BindInfoSnapshot {
     all_entries: Vec<Arc<SqlBindingEntry>>,
     /// Number of surviving enabled binding rows in this snapshot.
     enabled_count: usize,
+    /// Raw count of rows in `mysql.bind_info` whose `status` is `"enabled"` or `"using"`
+    /// (`SELECT count(*) FROM mysql.bind_info WHERE status = 'enabled' OR status = 'using'`).
+    raw_enabled_table_count: i64,
     /// Sorted canonical metadata fingerprint of surviving non-deleted rows.
     fingerprint: SnapshotFingerprint,
 }
@@ -155,6 +158,10 @@ impl BindInfoSnapshot {
     /// indexing rows whose final status is `"enabled"` or `"using"` for plan matching.
     // glue: reconcile mysql.bind_info rows into an immutable lookup snapshot
     pub fn from_rows(mut rows: Vec<BindInfoRow>) -> Self {
+        let raw_enabled_table_count = rows
+            .iter()
+            .filter(|r| is_binding_enabled(&r.status))
+            .count() as i64;
         rows.sort_by(|a, b| {
             let u = compare_time(&a.update_time, &b.update_time);
             if u != CmpOrdering::Equal {
@@ -360,6 +367,7 @@ impl BindInfoSnapshot {
             fuzzy_entries,
             all_entries,
             enabled_count,
+            raw_enabled_table_count,
             fingerprint,
         }
     }
@@ -368,6 +376,12 @@ impl BindInfoSnapshot {
     // glue: diagnostic count of enabled bindings
     pub fn enabled_count(&self) -> usize {
         self.enabled_count
+    }
+
+    /// Raw count of `mysql.bind_info` rows with `status IN ('enabled', 'using')`.
+    // glue: SHOW BINDING_CACHE STATUS bindings_in_table count
+    pub fn raw_enabled_table_count(&self) -> i64 {
+        self.raw_enabled_table_count
     }
 
     /// All surviving non-`"deleted"` global bindings sorted descending by
@@ -476,7 +490,10 @@ impl BindInfoCache {
     // glue: swap BindInfoCache snapshot (preserving compiled hints when unchanged)
     pub fn store(&self, snapshot: BindInfoSnapshot) {
         let mut guard = self.snapshot.write();
-        if !self.loaded.load(Ordering::Relaxed) || guard.fingerprint != snapshot.fingerprint {
+        if !self.loaded.load(Ordering::Relaxed)
+            || guard.fingerprint != snapshot.fingerprint
+            || guard.raw_enabled_table_count != snapshot.raw_enabled_table_count
+        {
             *guard = Arc::new(snapshot);
         }
         self.loaded.store(true, Ordering::Release);

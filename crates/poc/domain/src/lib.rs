@@ -117,7 +117,16 @@ pub(crate) fn read_unknown_metadata_gauge(kind: &str) -> i64 {
     0
 }
 
-/// Serializes unit tests in this crate asserting on process-global `tidbrs_unknown_metadata`.
+/// Coordinates unit tests in this crate that write or assert on process-global
+/// `tidbrs_unknown_metadata{kind=...}` gauges (via [`tidb_domain::UpgradeGuard`]).
+///
+/// - Tests asserting on gauge values acquire an exclusive write guard.
+/// - `TestSchemaSync` acquires a shared read guard from start until `shutdown().await` joins all
+///   background tasks, so normal `SchemaSync` tests still run concurrently with each other without
+///   clobbering `UNKNOWN_META_*` gauges under an exclusive assertion test.
+///
+/// Lock order across `poc-domain` tests:
+/// `SYSVAR_TEST_LOCK` -> `TEST_ENABLE_MDL_LOCK` -> `UPGRADE_METRIC_TEST_LOCK` -> `LOAD_SCHEMA_METRIC_LOCK`.
 #[cfg(test)]
-pub(crate) static UPGRADE_METRIC_TEST_LOCK: tokio::sync::Mutex<()> =
-    tokio::sync::Mutex::const_new(());
+pub(crate) static UPGRADE_METRIC_TEST_LOCK: tokio::sync::RwLock<()> =
+    tokio::sync::RwLock::const_new(());

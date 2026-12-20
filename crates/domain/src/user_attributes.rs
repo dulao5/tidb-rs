@@ -20,7 +20,9 @@ use tidb_model::{ColumnInfo, TableInfo};
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
 use tidb_tablecodec::tablecodec as tc;
-use tidb_types::datum::{Datum, KindBytes, KindMysqlJSON, KindString};
+use tidb_types::datum::{
+    Datum, KindBytes, KindInt64, KindMysqlEnum, KindMysqlJSON, KindString, KindUint64,
+};
 use tidb_types::json::{JSONPathExpression, parse_json_path_expr};
 
 use crate::meta_policy::{MetaReadPolicy, MetaReadTier};
@@ -29,6 +31,16 @@ const YIELD_STRIDE: usize = 256;
 
 static METADATA_JSON_PATH: LazyLock<JSONPathExpression> = LazyLock::new(|| {
     parse_json_path_expr(b"$.metadata").expect("valid constant JSON path $.metadata")
+});
+
+static FAILED_LOGIN_ATTEMPTS_JSON_PATH: LazyLock<JSONPathExpression> = LazyLock::new(|| {
+    parse_json_path_expr(b"$.Password_locking.failed_login_attempts")
+        .expect("valid constant JSON path")
+});
+
+static PASSWORD_LOCK_TIME_DAYS_JSON_PATH: LazyLock<JSONPathExpression> = LazyLock::new(|| {
+    parse_json_path_expr(b"$.Password_locking.password_lock_time_days")
+        .expect("valid constant JSON path")
 });
 
 /// One raw row extracted from `mysql.user` for `INFORMATION_SCHEMA.USER_ATTRIBUTES`.
@@ -276,6 +288,386 @@ pub async fn load_user_attributes(
     Ok(rows)
 }
 
+/// Decoded user & global-priv fields for `SHOW CREATE USER` (`pkg/executor/show.go:1799-1903`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShowCreateUserRow {
+    pub plugin: String,
+    pub account_locked: String,
+    pub user_attributes_metadata: String,
+    pub token_issuer: String,
+    pub password_reuse_history: Option<u64>,
+    pub password_reuse_time: Option<u64>,
+    pub password_expired: String,
+    pub password_lifetime: Option<i64>,
+    pub failed_login_attempts: String,
+    pub password_lock_time_days: String,
+    pub authentication_string: String,
+    pub max_user_connections: i64,
+    /// Raw JSON text from `mysql.global_priv.Priv` when a matching row exists.
+    pub global_priv_json: Option<String>,
+}
+
+struct ShowCreateUserCols<'a> {
+    user: &'a ColumnInfo,
+    host: &'a ColumnInfo,
+    plugin: Option<&'a ColumnInfo>,
+    account_locked: Option<&'a ColumnInfo>,
+    user_attributes: Option<&'a ColumnInfo>,
+    token_issuer: Option<&'a ColumnInfo>,
+    password_reuse_history: Option<&'a ColumnInfo>,
+    password_reuse_time: Option<&'a ColumnInfo>,
+    password_expired: Option<&'a ColumnInfo>,
+    password_lifetime: Option<&'a ColumnInfo>,
+    authentication_string: Option<&'a ColumnInfo>,
+    max_user_connections: Option<&'a ColumnInfo>,
+}
+
+impl<'a> ShowCreateUserCols<'a> {
+    // glue: resolve mysql.user columns for SHOW CREATE USER by lowercase name
+    fn resolve(tbl: &'a TableInfo) -> Result<Self, Error> {
+        Ok(Self {
+            user: req_col(tbl, "user")?,
+            host: req_col(tbl, "host")?,
+            plugin: opt_col(tbl, "plugin"),
+            account_locked: opt_col(tbl, "account_locked"),
+            user_attributes: opt_col(tbl, "user_attributes"),
+            token_issuer: opt_col(tbl, "token_issuer"),
+            password_reuse_history: opt_col(tbl, "password_reuse_history"),
+            password_reuse_time: opt_col(tbl, "password_reuse_time"),
+            password_expired: opt_col(tbl, "password_expired"),
+            password_lifetime: opt_col(tbl, "password_lifetime"),
+            authentication_string: opt_col(tbl, "authentication_string"),
+            max_user_connections: opt_col(tbl, "max_user_connections"),
+        })
+    }
+
+    // glue: build col_id -> FieldType map for tablecodec decoding
+    fn col_types(&self) -> HashMap<i64, &'a FieldType> {
+        let mut m = HashMap::with_capacity(12);
+        m.insert(self.user.id, &self.user.field_type);
+        m.insert(self.host.id, &self.host.field_type);
+        for c in [
+            self.plugin,
+            self.account_locked,
+            self.user_attributes,
+            self.token_issuer,
+            self.password_reuse_history,
+            self.password_reuse_time,
+            self.password_expired,
+            self.password_lifetime,
+            self.authentication_string,
+            self.max_user_connections,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            m.insert(c.id, &c.field_type);
+        }
+        m
+    }
+}
+
+// glue: extract optional string/enum datum (NULL or absent -> "")
+fn datum_opt_str_or_enum(
+    row: &HashMap<i64, Datum>,
+    col: Option<&ColumnInfo>,
+) -> Result<String, Error> {
+    let Some(c) = col else {
+        return Ok(String::new());
+    };
+    let Some(d) = row.get(&c.id) else {
+        return Ok(String::new());
+    };
+    if d.is_null() {
+        return Ok(String::new());
+    }
+    match d.kind() {
+        k if k == KindString => Ok(String::from_utf8_lossy(d.get_string()).into_owned()),
+        k if k == KindBytes => Ok(String::from_utf8_lossy(d.get_bytes()).into_owned()),
+        k if k == KindMysqlEnum => {
+            Ok(String::from_utf8_lossy(&d.get_mysql_enum().string()).into_owned())
+        }
+        other => Err(tidb_base::errors::new(format!(
+            "unexpected datum kind {other} for string/enum column {} in mysql.user",
+            c.id
+        ))),
+    }
+}
+
+// glue: extract optional u64 datum
+fn datum_opt_u64(
+    row: &HashMap<i64, Datum>,
+    col: Option<&ColumnInfo>,
+) -> Result<Option<u64>, Error> {
+    let Some(c) = col else {
+        return Ok(None);
+    };
+    let Some(d) = row.get(&c.id) else {
+        return Ok(None);
+    };
+    if d.is_null() {
+        return Ok(None);
+    }
+    match d.kind() {
+        k if k == KindUint64 => Ok(Some(d.get_uint64())),
+        k if k == KindInt64 => Ok(Some(d.get_int64() as u64)),
+        other => Err(tidb_base::errors::new(format!(
+            "unexpected datum kind {other} for uint column {} in mysql.user",
+            c.id
+        ))),
+    }
+}
+
+// glue: extract optional i64 datum
+fn datum_opt_i64(
+    row: &HashMap<i64, Datum>,
+    col: Option<&ColumnInfo>,
+) -> Result<Option<i64>, Error> {
+    let Some(c) = col else {
+        return Ok(None);
+    };
+    let Some(d) = row.get(&c.id) else {
+        return Ok(None);
+    };
+    if d.is_null() {
+        return Ok(None);
+    }
+    match d.kind() {
+        k if k == KindInt64 => Ok(Some(d.get_int64())),
+        k if k == KindUint64 => Ok(Some(d.get_uint64() as i64)),
+        other => Err(tidb_base::errors::new(format!(
+            "unexpected datum kind {other} for int column {} in mysql.user",
+            c.id
+        ))),
+    }
+}
+
+// glue: evaluate user_attributes->>path matching MySQL JSON_UNQUOTE(JSON_EXTRACT(...))
+fn extract_user_attr_path(
+    row: &HashMap<i64, Datum>,
+    attr_col: Option<&ColumnInfo>,
+    path: &JSONPathExpression,
+) -> Result<String, Error> {
+    let Some(col) = attr_col else {
+        return Ok(String::new());
+    };
+    let Some(d) = row.get(&col.id) else {
+        return Ok(String::new());
+    };
+    if d.is_null() {
+        return Ok(String::new());
+    }
+    if d.kind() != KindMysqlJSON {
+        return Err(tidb_base::errors::new(format!(
+            "unexpected datum kind {} for mysql.user.User_attributes (col {})",
+            d.kind(),
+            col.id
+        )));
+    }
+    let bj = d.get_mysql_json();
+    let (extracted, found) = bj.extract(std::slice::from_ref(path));
+    if !found {
+        return Ok(String::new());
+    }
+    let unquoted = extracted.unquote()?;
+    Ok(String::from_utf8_lossy(&unquoted).into_owned())
+}
+
+/// Decodes one `mysql.user` KV record into `(user, host, ShowCreateUserRow)`.
+// glue: TableInfo-driven mysql.user decoder for SHOW CREATE USER
+pub fn decode_show_create_user_row(
+    tbl: &TableInfo,
+    key: &[u8],
+    val: &[u8],
+) -> Result<(String, String, ShowCreateUserRow), Error> {
+    let schema = ShowCreateUserCols::resolve(tbl)?;
+    let col_types = schema.col_types();
+    let handle_cols = handle_col_ids(tbl);
+    let loc = utc();
+    let decoded = decode_record_datums(key, val, &col_types, &handle_cols, &loc)?;
+    let user = datum_string_or_empty(&decoded, schema.user.id)?;
+    let host = datum_string_or_empty(&decoded, schema.host.id)?;
+    let row = ShowCreateUserRow {
+        plugin: datum_opt_str_or_enum(&decoded, schema.plugin)?,
+        account_locked: datum_opt_str_or_enum(&decoded, schema.account_locked)?,
+        user_attributes_metadata: extract_user_attribute_metadata(
+            &decoded,
+            schema.user_attributes,
+        )?
+        .unwrap_or_default(),
+        token_issuer: datum_opt_str_or_enum(&decoded, schema.token_issuer)?,
+        password_reuse_history: datum_opt_u64(&decoded, schema.password_reuse_history)?,
+        password_reuse_time: datum_opt_u64(&decoded, schema.password_reuse_time)?,
+        password_expired: datum_opt_str_or_enum(&decoded, schema.password_expired)?,
+        password_lifetime: datum_opt_i64(&decoded, schema.password_lifetime)?,
+        failed_login_attempts: extract_user_attr_path(
+            &decoded,
+            schema.user_attributes,
+            &FAILED_LOGIN_ATTEMPTS_JSON_PATH,
+        )?,
+        password_lock_time_days: extract_user_attr_path(
+            &decoded,
+            schema.user_attributes,
+            &PASSWORD_LOCK_TIME_DAYS_JSON_PATH,
+        )?,
+        authentication_string: datum_opt_str_or_enum(&decoded, schema.authentication_string)?,
+        max_user_connections: datum_opt_i64(&decoded, schema.max_user_connections)?.unwrap_or(0),
+        global_priv_json: None,
+    };
+    Ok((user, host, row))
+}
+
+/// Scans `mysql.user` (for `(user, host.to_lowercase())`) and `mysql.global_priv` (for
+/// `(user, host)`) at a single fresh TSO snapshot for `SHOW CREATE USER`.
+// glue: fresh-TSO direct KV read of mysql.user + mysql.global_priv replacing ExecRestrictedSQL
+pub async fn load_show_create_user(
+    store: &Arc<dyn Storage>,
+    info_cache: &InfoCache,
+    policy: &MetaReadPolicy,
+    target_user: &str,
+    target_host: &str,
+) -> Result<Option<ShowCreateUserRow>, Error> {
+    let Some(is) = info_cache.get_latest() else {
+        return Ok(None);
+    };
+    let user_tbl = match is
+        .table_by_name(Ctx::background(), &CIStr::new("mysql"), &CIStr::new("user"))
+        .await
+    {
+        Ok(tbl_ref) => Arc::clone(tbl_ref.meta()),
+        Err(_) => return Ok(None),
+    };
+
+    let schema = ShowCreateUserCols::resolve(&user_tbl)?;
+    let col_types = schema.col_types();
+    let handle_cols = handle_col_ids(&user_tbl);
+    let loc = utc();
+
+    let ver = store.current_version(GlobalTxnScope).await?;
+    let snap = store.get_snapshot(ver);
+    policy.apply_snapshot_options(
+        snap.as_ref(),
+        MetaReadTier::FullLoad,
+        tidb_kv::option::InternalTxnPrivilege,
+    );
+
+    let target_host_lower = target_host.to_lowercase();
+    let start = tc::gen_table_record_prefix(user_tbl.id);
+    let end = start.prefix_next();
+    let mut it = snap.iter(&start, &end).await?;
+    let mut found: Option<ShowCreateUserRow> = None;
+    let mut steps = 0usize;
+    while it.valid() {
+        let key_bytes = &it.key().0;
+        if tc::is_record_key(key_bytes) {
+            let decoded =
+                decode_record_datums(key_bytes, it.value(), &col_types, &handle_cols, &loc)?;
+            let u = datum_string_or_empty(&decoded, schema.user.id)?;
+            let h = datum_string_or_empty(&decoded, schema.host.id)?;
+            if u == target_user && h == target_host_lower {
+                found = Some(ShowCreateUserRow {
+                    plugin: datum_opt_str_or_enum(&decoded, schema.plugin)?,
+                    account_locked: datum_opt_str_or_enum(&decoded, schema.account_locked)?,
+                    user_attributes_metadata: extract_user_attribute_metadata(
+                        &decoded,
+                        schema.user_attributes,
+                    )?
+                    .unwrap_or_default(),
+                    token_issuer: datum_opt_str_or_enum(&decoded, schema.token_issuer)?,
+                    password_reuse_history: datum_opt_u64(&decoded, schema.password_reuse_history)?,
+                    password_reuse_time: datum_opt_u64(&decoded, schema.password_reuse_time)?,
+                    password_expired: datum_opt_str_or_enum(&decoded, schema.password_expired)?,
+                    password_lifetime: datum_opt_i64(&decoded, schema.password_lifetime)?,
+                    failed_login_attempts: extract_user_attr_path(
+                        &decoded,
+                        schema.user_attributes,
+                        &FAILED_LOGIN_ATTEMPTS_JSON_PATH,
+                    )?,
+                    password_lock_time_days: extract_user_attr_path(
+                        &decoded,
+                        schema.user_attributes,
+                        &PASSWORD_LOCK_TIME_DAYS_JSON_PATH,
+                    )?,
+                    authentication_string: datum_opt_str_or_enum(
+                        &decoded,
+                        schema.authentication_string,
+                    )?,
+                    max_user_connections: datum_opt_i64(&decoded, schema.max_user_connections)?
+                        .unwrap_or(0),
+                    global_priv_json: None,
+                });
+                break;
+            }
+        }
+        it.next().await?;
+        steps += 1;
+        if steps.is_multiple_of(YIELD_STRIDE) {
+            tokio::task::yield_now().await;
+        }
+    }
+    it.close();
+
+    let Some(mut row) = found else {
+        return Ok(None);
+    };
+
+    // Match Go `SELECT Priv FROM mysql.global_priv WHERE User=%? AND Host=%?` (show.go:1888).
+    if let Ok(gp_ref) = is
+        .table_by_name(
+            Ctx::background(),
+            &CIStr::new("mysql"),
+            &CIStr::new("global_priv"),
+        )
+        .await
+    {
+        let gp_tbl = Arc::clone(gp_ref.meta());
+        if let (Ok(u_col), Ok(h_col), Ok(p_col)) = (
+            req_col(&gp_tbl, "user"),
+            req_col(&gp_tbl, "host"),
+            req_col(&gp_tbl, "priv"),
+        ) {
+            let mut gp_types = HashMap::with_capacity(3);
+            gp_types.insert(u_col.id, &u_col.field_type);
+            gp_types.insert(h_col.id, &h_col.field_type);
+            gp_types.insert(p_col.id, &p_col.field_type);
+            let gp_handles = handle_col_ids(&gp_tbl);
+            let gp_start = tc::gen_table_record_prefix(gp_tbl.id);
+            let gp_end = gp_start.prefix_next();
+            let mut gp_it = snap.iter(&gp_start, &gp_end).await?;
+            let mut gp_steps = 0usize;
+            let mut gp_matches: Vec<String> = Vec::new();
+            while gp_it.valid() {
+                let key_bytes = &gp_it.key().0;
+                if tc::is_record_key(key_bytes) {
+                    let decoded = decode_record_datums(
+                        key_bytes,
+                        gp_it.value(),
+                        &gp_types,
+                        &gp_handles,
+                        &loc,
+                    )?;
+                    let u = datum_string_or_empty(&decoded, u_col.id)?;
+                    let h = datum_string_or_empty(&decoded, h_col.id)?;
+                    if u == target_user && h == target_host {
+                        gp_matches.push(datum_string_or_empty(&decoded, p_col.id)?);
+                    }
+                }
+                gp_it.next().await?;
+                gp_steps += 1;
+                if gp_steps.is_multiple_of(YIELD_STRIDE) {
+                    tokio::task::yield_now().await;
+                }
+            }
+            gp_it.close();
+            if gp_matches.len() == 1 {
+                row.global_priv_json = gp_matches.into_iter().next();
+            }
+        }
+    }
+
+    Ok(Some(row))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,5 +907,86 @@ mod tests {
         let decoded = decode_user_attributes_row(&old_tbl, &int_key.0, &val_old).unwrap();
         assert_eq!(decoded.user, "old_schema_u");
         assert_eq!(decoded.attribute, None);
+    }
+
+    #[test]
+    fn decode_show_create_user_row_fields_and_json_paths() {
+        let mut acct_col = (*mk_col(31, 3, "Account_locked", mysql::TypeEnum)).clone();
+        acct_col
+            .field_type
+            .set_elems(Some(vec![b"N".to_vec(), b"Y".to_vec()]));
+        let mut exp_col = (*mk_col(36, 8, "Password_expired", mysql::TypeEnum)).clone();
+        exp_col
+            .field_type
+            .set_elems(Some(vec![b"N".to_vec(), b"Y".to_vec()]));
+        let tbl = TableInfo {
+            id: 77,
+            name: CIStr::new("user"),
+            columns: Some(vec![
+                mk_col(10, 0, "Host", mysql::TypeString),
+                mk_col(20, 1, "User", mysql::TypeString),
+                mk_col(30, 2, "plugin", mysql::TypeString),
+                Arc::new(acct_col),
+                mk_col(32, 4, "user_attributes", mysql::TypeJSON),
+                mk_col(33, 5, "Token_issuer", mysql::TypeVarchar),
+                mk_col(34, 6, "Password_reuse_history", mysql::TypeShort),
+                mk_col(35, 7, "Password_reuse_time", mysql::TypeShort),
+                Arc::new(exp_col),
+                mk_col(37, 9, "Password_lifetime", mysql::TypeShort),
+                mk_col(38, 10, "authentication_string", mysql::TypeVarchar),
+                mk_col(39, 11, "Max_user_connections", mysql::TypeLong),
+            ]),
+            ..TableInfo::default()
+        };
+        let loc = utc();
+        let key = tc::encode_row_key(tbl.id, &Handle::Int(IntHandle(1)).encoded());
+        let mut enc = RowEncoder::with_enable(true);
+        let locked_enum = tidb_types::datum::new_mysql_enum_datum(tidb_types::enum_type::Enum {
+            name: b"N".to_vec(),
+            value: 1,
+        });
+        let expired_enum = tidb_types::datum::new_mysql_enum_datum(tidb_types::enum_type::Enum {
+            name: b"N".to_vec(),
+            value: 1,
+        });
+        let val = tc::encode_row(
+            Some(&loc),
+            &[
+                new_string_datum("%"),
+                new_string_datum("alice"),
+                new_string_datum("caching_sha2_password"),
+                locked_enum,
+                json_datum(
+                    r#"{"metadata":{"team":"db"},"Password_locking":{"failed_login_attempts":3,"password_lock_time_days":-1}}"#,
+                ),
+                new_string_datum("issuerA"),
+                tidb_types::datum::new_uint_datum(5),
+                tidb_types::datum::new_uint_datum(30),
+                expired_enum,
+                tidb_types::datum::new_int_datum(90),
+                new_string_datum("$A$005$hash"),
+                tidb_types::datum::new_int_datum(12),
+            ],
+            &[10, 20, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39],
+            None,
+            Some(&mut enc),
+        )
+        .unwrap();
+
+        let (u, h, row) = decode_show_create_user_row(&tbl, &key.0, &val).unwrap();
+        assert_eq!(u, "alice");
+        assert_eq!(h, "%");
+        assert_eq!(row.plugin, "caching_sha2_password");
+        assert_eq!(row.account_locked, "N");
+        assert_eq!(row.user_attributes_metadata, r#"{"team": "db"}"#);
+        assert_eq!(row.token_issuer, "issuerA");
+        assert_eq!(row.password_reuse_history, Some(5));
+        assert_eq!(row.password_reuse_time, Some(30));
+        assert_eq!(row.password_expired, "N");
+        assert_eq!(row.password_lifetime, Some(90));
+        assert_eq!(row.failed_login_attempts, "3");
+        assert_eq!(row.password_lock_time_days, "-1");
+        assert_eq!(row.authentication_string, "$A$005$hash");
+        assert_eq!(row.max_user_connections, 12);
     }
 }

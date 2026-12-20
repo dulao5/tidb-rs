@@ -5989,11 +5989,17 @@ fn new_stack_use_syncs_db_and_collation_to_poc() {
 ///   returning widened wire `ColumnDef.column_length` (> 20) without invoking PoC.
 /// - `SHOW WARNINGS`, `SHOW ERRORS`, and `SHOW VARIABLES` stay on the PoC path (`Reason::Kind`)
 ///   even in `Strict` mode (zero regressions on the 72 existing PoC SHOW statements).
-/// - Unported `SHOW TRIGGERS` returns `1235` (`blocked-by:D12.12`) in `Strict` mode, restores
+/// - Unported `SHOW ENGINES` returns `1235` (`blocked-by:D12.12`) in `Strict` mode, restores
 ///   `StmtCheckpoint` (`state_snapshot()` unchanged) and falls back to PoC in `Fallback` mode,
 ///   and never touches the new stack in `Off` mode.
 #[test]
 fn show_spine_routing_strict_fallback_and_checkpoint() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
     use tidb_base::mysql::{
         AutoIncrementFlag, NotNullFlag, PriKeyFlag, TypeLong, TypeLonglong, TypeTimestamp,
         TypeVarchar,
@@ -6019,8 +6025,16 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             state: StatePublic,
             ..Default::default()
         };
+        let db_mysql = DBInfo {
+            id: 2,
+            name: CIStr::new("mysql"),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            ..Default::default()
+        };
         let mut b = tidb_infoschema::new_builder(None, None, Arc::clone(&data));
-        block_on(b.init_with_db_infos(vec![db_test], vec![], vec![], 1)).unwrap();
+        block_on(b.init_with_db_infos(vec![db_test, db_mysql], vec![], vec![], 1)).unwrap();
         let col = |id: i64, name: &str, offset: isize, tp: u8| {
             Arc::new(ColumnInfo {
                 id,
@@ -6141,6 +6155,28 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             let allocs = new_allocators_from_tbl_info(None, 1, &ti);
             data.add(item, table_from_meta(allocs, ti).unwrap());
         }
+        let tbl_stats_meta = Arc::new(TableInfo {
+            id: 201,
+            name: CIStr::new("stats_meta"),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            table_cache_status_type: TableCacheStatusDisable,
+            columns: Some(vec![col(1, "table_id", 0, TypeLonglong)]),
+            ..Default::default()
+        });
+        let allocs_sm = new_allocators_from_tbl_info(None, 2, &tbl_stats_meta);
+        data.add(
+            TableItem {
+                db_name: CIStr::new("mysql"),
+                db_id: 2,
+                table_name: tbl_stats_meta.name.clone(),
+                table_id: tbl_stats_meta.id,
+                schema_version: 1,
+                tomb: false,
+            },
+            table_from_meta(allocs_sm, tbl_stats_meta).unwrap(),
+        );
         Arc::new(block_on(b.build(1)))
     };
 
@@ -6166,8 +6202,9 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             "SHOW CREATE DATABASE IF NOT EXISTS test",
         ] {
             p.log.clear();
-            let Ok(Response::Encoded(rs)) = block_on(r.query(&mut p, sql)) else {
-                panic!("expected new-stack encoded response for `{sql}`");
+            let res = block_on(r.query(&mut p, sql));
+            let Ok(Response::Encoded(rs)) = res else {
+                panic!("expected new-stack encoded response for `{sql}`, got {res:?}");
             };
             assert_eq!(
                 p.log,
@@ -6213,10 +6250,34 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             ("SHOW BINDINGS", 0),
             ("SHOW SESSION BINDINGS", 0),
             ("SHOW GLOBAL BINDINGS", 0),
+            ("SHOW STATUS", 1),
+            ("SHOW GLOBAL STATUS", 1),
+            ("SHOW PROCESSLIST", 0),
+            ("SHOW FULL PROCESSLIST", 0),
+            ("SHOW COUNT(*) WARNINGS", 1),
+            ("SHOW COUNT(*) ERRORS", 1),
+            ("SHOW SESSION_STATES", 1),
+            ("SHOW TRIGGERS", 0),
+            ("SHOW PROCEDURE STATUS", 0),
+            ("SHOW FUNCTION STATUS", 0),
+            ("SHOW EVENTS", 0),
+            ("SHOW PROFILES", 0),
+            ("SHOW PLUGINS", 0),
+            ("SHOW ENGINES", 1),
+            ("SHOW TABLE STATUS", 5),
+            ("SHOW TABLE STATUS LIKE 't%'", 2),
+            ("SHOW BINDING_CACHE STATUS", 1),
+            ("SHOW STATS_META", 0),
+            ("SHOW STATS_HEALTHY", 0),
+            ("SHOW STATS_EXTENDED", 0),
+            ("SHOW HISTOGRAMS_IN_FLIGHT", 1),
+            ("SHOW ANALYZE STATUS", 0),
+            ("SHOW COLUMN_STATS_USAGE", 0),
         ] {
             p.log.clear();
-            let Ok(Response::Encoded(rs)) = block_on(r.query(&mut p, sql)) else {
-                panic!("expected new-stack encoded response for `{sql}`");
+            let res = block_on(r.query(&mut p, sql));
+            let Ok(Response::Encoded(rs)) = res else {
+                panic!("expected new-stack encoded response for `{sql}`, got {res:?}");
             };
             assert!(
                 rs.rows.len() >= min_rows,
@@ -6244,7 +6305,7 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         // (`executed_stmts` unchanged) in Strict mode.
         let exec_before = r.new.session().executed_stmts();
         for (sql, expected_block) in [
-            ("SHOW TRIGGERS", "blocked-by:D12.12"),
+            ("SHOW PLACEMENT", "blocked-by:D12.12"),
             ("SHOW CREATE TABLE t_cache1", "blocked-by:D06.2"),
             ("SHOW TABLE t_cache1 NEXT_ROW_ID", "blocked-by:D06.2"),
             ("SHOW CREATE TABLE t_ts_expr", "blocked-by:D09.2"),
@@ -6302,7 +6363,7 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         const POC_EXPLAIN: &str =
             "This version of TiDB doesn't yet support 'EXPLAIN statements (read-only prototype)'";
         for (sql, expected_poc_msg) in [
-            ("SHOW TRIGGERS", POC_SHOW),
+            ("SHOW PLACEMENT", POC_SHOW),
             ("SHOW CREATE TABLE t_cache1", POC_SHOW),
             ("SHOW TABLE t_cache1 NEXT_ROW_ID", POC_SHOW),
             ("SHOW CREATE TABLE t_ts_expr", POC_SHOW),
@@ -9383,6 +9444,47 @@ fn set1_session_states_reset_clears_the_guard() {
     assert!(r.poc_unfit.is_empty());
     let res = block_on(r.query(&mut p, POINT));
     assert_eq!(rows(&res).map(|r| r.0), Some(3));
+}
+
+#[test]
+fn admin_show_routes_to_new_stack_and_non_show_stays_on_poc() {
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let new = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+    let mut r = Router::new(NewStackMode::Strict, Box::new(new), &p.values());
+
+    for sql in [
+        "ADMIN SHOW DDL",
+        "ADMIN SHOW DDL JOBS",
+        "ADMIN SHOW DDL JOBS 5 WHERE JOB_ID > 1",
+        "ADMIN SHOW DDL JOB QUERIES 1, 2",
+        "ADMIN SHOW DDL JOB QUERIES LIMIT 5",
+        "ADMIN SHOW DDL JOB QUERIES LIMIT 2 OFFSET 1",
+        "ADMIN SHOW BDR ROLE",
+    ] {
+        // Real `NewSession` with `UnwiredStore`: reaching `unwired test store` proves the
+        // statement passed precheck, planner, and executor construction on `Engine::New`
+        // (rather than `Blocked` or falling back to PoC) and reached KV snapshot acquisition.
+        let err = block_on(r.query(&mut p, sql)).unwrap_err();
+        assert_eq!(
+            err.message, "unwired test store",
+            "expected `{sql}` to reach new-stack executor KV read, got {err:?}"
+        );
+        assert_eq!(r.last_stmt().engine, Engine::New, "{sql}");
+    }
+
+    // Write / unported ADMIN statements are not admitted to the new stack.
+    let parsed_cancel = tidb_parser::parse("ADMIN CANCEL DDL JOBS 1", &Default::default()).unwrap();
+    assert!(matches!(parsed_cancel.stmts[0], ast::Stmt::Unported { .. }));
+
+    // Prepared ADMIN SHOW is not admitted to the new stack.
+    let parsed_ddl = tidb_parser::parse("ADMIN SHOW DDL", &Default::default()).unwrap();
+    let ast::Stmt::Admin(ref admin) = parsed_ddl.stmts[0] else {
+        panic!("expected Stmt::Admin");
+    };
+    assert!(precheck::admin_precheck(admin, false).is_ok());
+    assert!(precheck::admin_precheck(admin, true).is_err());
+    assert!(precheck::check_prepared_inner_stmt(&parsed_ddl.stmts[0], "test").is_err());
 }
 
 /// SET2 (`specs/D12.12-set` §3.4): all remaining session-scoped system variables run on the new
