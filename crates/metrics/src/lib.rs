@@ -15,6 +15,7 @@
 pub mod encode;
 pub mod golden;
 pub mod process;
+pub mod topsql;
 
 use std::sync::LazyLock;
 use std::sync::OnceLock;

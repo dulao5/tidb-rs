@@ -76,14 +76,20 @@ pub(crate) struct ThreadSample {
     switches: Option<(i64, i64)>,
 }
 
+/// Read the calling thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`); `None` if unavailable.
+// glue: shared safe thread-CPU clock helper (stall classification + Top SQL N9 D3)
+pub(crate) fn thread_cpu_time() -> Option<Duration> {
+    let ts = nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID).ok()?;
+    Some(Duration::new(
+        u64::try_from(ts.tv_sec()).unwrap_or(0),
+        u32::try_from(ts.tv_nsec()).unwrap_or(0),
+    ))
+}
+
 /// Sample the calling thread; `None` if the clock is unavailable.
 // glue: stall classification
 pub(crate) fn sample() -> Option<ThreadSample> {
-    let ts = nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID).ok()?;
-    let cpu = Duration::new(
-        u64::try_from(ts.tv_sec()).unwrap_or(0),
-        u32::try_from(ts.tv_nsec()).unwrap_or(0),
-    );
+    let cpu = thread_cpu_time()?;
     Some(ThreadSample {
         cpu,
         switches: switches(),
