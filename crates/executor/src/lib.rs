@@ -38,6 +38,7 @@ pub mod builder;
 pub(crate) mod cluster_info;
 pub mod compiler;
 pub mod consistency;
+pub mod coprocessor;
 pub mod cte;
 pub mod cte_table_reader;
 pub mod cteutil;
@@ -86,6 +87,7 @@ pub mod shuffle;
 pub mod simple;
 pub(crate) mod sleep;
 pub mod sortexec;
+pub mod staticrecordset;
 pub mod stmtsummary;
 pub mod table_reader;
 #[cfg(any(test, feature = "test-util"))]

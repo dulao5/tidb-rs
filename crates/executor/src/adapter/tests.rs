@@ -80,6 +80,10 @@ pub(crate) struct MockSession {
     pub dist_sql_ctx: Option<Arc<tidb_sessionctx::distsql_ctx::DistSQLContext>>,
     /// Optional `InfoSchemaV2` for tests.
     pub info_schema: Option<InfoSchemaRef>,
+    /// Optional `PrivilegeManagerRef` for tests.
+    pub privilege_manager: Option<tidb_privilege::PrivilegeManagerRef>,
+    /// Optional `IP:StatusPort` instance address for cluster-table tests.
+    pub instance_addr: Option<String>,
 }
 
 impl MockSession {
@@ -98,6 +102,8 @@ impl MockSession {
             plan_replayer_handle: None,
             dist_sql_ctx: None,
             info_schema: None,
+            privilege_manager: None,
+            instance_addr: None,
         }
     }
 }
@@ -118,6 +124,17 @@ impl SessionContext for MockSession {
     }
     fn get_txn_info_schema(&mut self) -> Option<InfoSchemaRef> {
         self.info_schema.clone()
+    }
+    fn get_privilege_manager(&self) -> Option<tidb_privilege::PrivilegeManagerRef> {
+        self.privilege_manager.as_ref().map(Arc::clone)
+    }
+    fn set_privilege_manager(&mut self, pm: Option<tidb_privilege::PrivilegeManagerRef>) {
+        self.privilege_manager = pm;
+    }
+    fn get_instance_addr(&self) -> Result<String, Error> {
+        self.instance_addr
+            .clone()
+            .ok_or_else(|| tidb_base::errors::new("info syncer is not initialized"))
     }
     fn get_txn_scope(&self) -> String {
         "global".to_owned()
@@ -207,7 +224,7 @@ impl SessionContext for MockSession {
             advise_txn_warmup: None,
             domain_info_schema: None,
             instance_plan_cache: None,
-            privilege_manager: None,
+            privilege_manager: self.privilege_manager.as_ref().map(Arc::clone),
             session_manager: None,
             domain_accessor: None,
             stats_handle: None,

@@ -1437,6 +1437,50 @@ fn main() {
                         >
                 }) as status::LabelUpdater
             });
+            let fallback_cop_is = tidb_server::coprocessor::build_virtual_info_schema().await;
+            let cop_domain = sync.as_ref().and_then(|s| s.ported_domain().cloned());
+            let cop_info_schema_fn: tidb_server::coprocessor::InfoSchemaProvider =
+                std::sync::Arc::new(move || {
+                    cop_domain
+                        .as_ref()
+                        .and_then(|d| d.info_schema())
+                        .unwrap_or_else(|| std::sync::Arc::clone(&fallback_cop_is))
+                });
+            let cop_priv_fn = tidb_server::coprocessor::privilege_provider_from_handle(
+                std::sync::Arc::clone(priv_sync.handle()),
+            );
+            let cop_sys_cache = std::sync::Arc::clone(sys_vars.cache());
+            let cop_tidb_table = sys_vars.tidb_table();
+            let cop_globals_fn: tidb_server::coprocessor::GlobalVarsProvider =
+                std::sync::Arc::new(move || {
+                    Box::new(
+                        poc_session::router::newstack::ClusterGlobals::new(std::sync::Arc::clone(
+                            &cop_sys_cache,
+                        ))
+                        .with_tidb_table(std::sync::Arc::clone(&cop_tidb_table)),
+                    )
+                });
+            let cop_fallback_addr = if sync.is_some() {
+                None
+            } else {
+                Some(tidb_server::coprocessor::format_instance_addr(
+                    &effective_status_host,
+                    advertised_status_port,
+                ))
+            };
+            let cop_server = std::sync::Arc::new(tidb_server::coprocessor::CoprocessorServer::new(
+                cop_info_schema_fn,
+                cop_priv_fn,
+                cop_globals_fn,
+                Some(
+                    std::sync::Arc::clone(&session_mgr)
+                        as std::sync::Arc<dyn tidb_sessionctx::session_mgr::SessionManager>,
+                ),
+                std::sync::Arc::clone(&data_store) as std::sync::Arc<dyn tidb_kv::kv::Storage>,
+                std::sync::Arc::new(data_store.get_oracle())
+                    as std::sync::Arc<dyn tidb_kv::kv::Oracle>,
+                cop_fallback_addr,
+            ));
             let info = status::StatusInfo {
                 version: config.server_version.clone(),
                 git_hash: tidb_log::TIDB_GIT_HASH.to_owned(),
@@ -1449,6 +1493,7 @@ fn main() {
                 plaintext_health_check: tidb_cfg.status.plaintext_health_check,
                 shadow_mismatches,
                 log_file: tidb_cfg.log.file.file_log_config.filename.clone(),
+                coprocessor: Some(cop_server),
             };
             let status_ctrl = ctrl_handle.clone();
             ctrl_handle.spawn(async move {

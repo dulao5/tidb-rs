@@ -35,6 +35,10 @@ use tidb_base::incompatible_metadata::is_incompatible_metadata;
 use tidb_base::mysql;
 use tidb_chunk::chunk::Chunk;
 use tidb_expression::simple_rewriter::find_field_name_idx_by_col_name;
+use tidb_infoschema::cluster::{
+    ClusterTableMemoryUsage, ClusterTableMemoryUsageOpsHistory, ClusterTableProcesslist,
+    ClusterTableTrxSummary, append_host_info_to_rows,
+};
 use tidb_infoschema::error::ErrTableNotExists;
 use tidb_infoschema::infoschema::has_auto_increment_column;
 use tidb_infoschema::infoschema_v2::{Ctx, with_refill_option};
@@ -54,6 +58,7 @@ use tidb_infoschema::memtables::{
     TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
     UniqueKeyType, get_sharding_info,
 };
+use tidb_infoschema::metadef::ClusterTableInstanceColumnName;
 use tidb_infoschema::metric_table_def::METRIC_TABLE_MAP;
 use tidb_infoschema::table::TableRef;
 use tidb_infoschema::table::column::{get_col_default_value, new_col_desc, to_column};
@@ -165,6 +170,7 @@ pub(crate) struct MemTableRetriever {
     domain_is: Option<InfoSchemaRef>,
     cluster_topo: Option<crate::cluster_info::ClusterTopologyInput>,
     analyze_jobs: Option<Vec<AnalyzeJobEntry>>,
+    instance_addr: Option<String>,
 }
 
 impl MemTableRetriever {
@@ -212,6 +218,7 @@ impl MemTableRetriever {
             domain_is: None,
             cluster_topo: None,
             analyze_jobs: None,
+            instance_addr: None,
         }
     }
 
@@ -250,6 +257,13 @@ impl MemTableRetriever {
     // glue: builder setter for SessionVars.User
     pub(crate) fn with_user(mut self, user: Option<UserIdentity>) -> Self {
         self.user = user;
+        self
+    }
+
+    /// Attaches the local `IP:StatusPort` instance address for `CLUSTER_*` tables (`D12.13 CSD8c`).
+    // glue: builder setter for infoschema.GetInstanceAddr
+    pub(crate) fn with_instance_addr(mut self, instance_addr: Option<String>) -> Self {
+        self.instance_addr = instance_addr;
         self
     }
 
@@ -362,9 +376,15 @@ impl MemTableRetriever {
                 TableColumnPrivileges => self.set_data_from_column_privileges()?,
                 TableUserAttributes => self.set_data_for_user_attributes()?,
                 TableProcesslist => self.set_data_for_process_list()?,
+                ClusterTableProcesslist => self.set_data_for_cluster_process_list()?,
                 TableTrxSummary => self.set_data_for_trx_summary()?,
+                ClusterTableTrxSummary => self.set_data_for_cluster_trx_summary()?,
                 TableMemoryUsage => self.set_data_for_memory_usage()?,
+                ClusterTableMemoryUsage => self.set_data_for_cluster_memory_usage()?,
                 TableMemoryUsageOpsHistory => self.set_data_for_memory_usage_ops_history()?,
+                ClusterTableMemoryUsageOpsHistory => {
+                    self.set_data_for_cluster_memory_usage_ops_history()?
+                }
                 TableClientErrorsSummaryGlobal
                 | TableClientErrorsSummaryByUser
                 | TableClientErrorsSummaryByHost => {
@@ -2721,7 +2741,48 @@ impl MemTableRetriever {
         Ok(())
     }
 
+    /// Prepends the local `INSTANCE` (`IP:StatusPort`) column to `self.rows`.
+    // glue: calls infoschema.AppendHostInfoToRows with captured GetInstanceAddr
+    fn append_host_info(&mut self) -> Result<(), Error> {
+        let addr = self
+            .instance_addr
+            .as_deref()
+            .ok_or_else(|| tidb_base::errors::new("info syncer is not initialized"))?;
+        let rows = std::mem::take(&mut self.rows);
+        self.rows = append_host_info_to_rows(addr, rows);
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataForClusterProcessList` (`infoschema_reader.go:1888-1896`).
+    // go: memtableRetriever.setDataForClusterProcessList L1
+    fn set_data_for_cluster_process_list(&mut self) -> Result<(), Error> {
+        self.set_data_for_process_list()?;
+        self.append_host_info()
+    }
+
+    /// `memtableRetriever.setDataForClusterTrxSummary` (`infoschema_reader.go:2923-2934`).
+    // go: memtableRetriever.setDataForClusterTrxSummary L1
+    fn set_data_for_cluster_trx_summary(&mut self) -> Result<(), Error> {
+        self.set_data_for_trx_summary()?;
+        self.append_host_info()
+    }
+
+    /// `memtableRetriever.setDataForClusterMemoryUsage` (`infoschema_reader.go:2966-2977`).
+    // go: memtableRetriever.setDataForClusterMemoryUsage L1
+    fn set_data_for_cluster_memory_usage(&mut self) -> Result<(), Error> {
+        self.set_data_for_memory_usage()?;
+        self.append_host_info()
+    }
+
+    /// `memtableRetriever.setDataForClusterMemoryUsageOpsHistory` (`infoschema_reader.go:2987-2998`).
+    // go: memtableRetriever.setDataForClusterMemoryUsageOpsHistory L1
+    fn set_data_for_cluster_memory_usage_ops_history(&mut self) -> Result<(), Error> {
+        self.set_data_for_memory_usage_ops_history()?;
+        self.append_host_info()
+    }
+
     // go-exception: X memtableRetriever.setDataFromIndexUsage (pkg/statistics/handle/usage/indexusage is permanently X; TIDB_INDEX_USAGE remains blocked before open() pending owner decision in specs/D12.13-infoschema-reader/runtime-local-diag-spec.md §5.2)
+    // go-exception: X memtableRetriever.setDataFromClusterIndexUsage (pkg/statistics/handle/usage/indexusage is permanently X; CLUSTER_TIDB_INDEX_USAGE remains blocked before open() per specs/D12.13-infoschema-reader/cluster-storage-diag-spec.md §6.2)
     // go-exception: DEF.MPP memtableRetriever.dataForTableTiFlashReplica (TIFLASH_REPLICA routes via ClusterTableCopDestination::DDLOwner to the Go DDL owner; local dataForTableTiFlashReplica depends on DEF.MPP tiflash_manager.go, see specs/D12.13-infoschema-reader/cluster-storage-diag-spec.md §4.3)
 }
 
@@ -4496,6 +4557,7 @@ pub(crate) struct TiDBTrxTableRetriever {
     privilege_manager: Option<Arc<dyn PrivilegeManager>>,
     active_roles: Vec<RoleIdentity>,
     user: Option<UserIdentity>,
+    instance_addr: Option<String>,
     txn_info: Vec<tidb_sessionctx::session_mgr::TxnInfoSnapshot>,
     initialized: bool,
     retrieved: bool,
@@ -4519,12 +4581,20 @@ impl TiDBTrxTableRetriever {
             privilege_manager,
             active_roles,
             user,
+            instance_addr: None,
             txn_info: Vec::new(),
             initialized: false,
             retrieved: false,
             cursor: 0,
             batch_size: 1024,
         }
+    }
+
+    /// Attaches the local `IP:StatusPort` instance address for `CLUSTER_TIDB_TRX` (`D12.13 CSD8c`).
+    // glue: builder setter for infoschema.GetInstanceAddr on TiDBTrxTableRetriever
+    pub(crate) fn with_instance_addr(mut self, instance_addr: Option<String>) -> Self {
+        self.instance_addr = instance_addr;
+        self
     }
 
     /// Retrieves active user transactions in batches of 1024, projecting only `self.columns`.
@@ -4597,6 +4667,9 @@ impl TiDBTrxTableRetriever {
             let mut row = Vec::with_capacity(self.columns.len());
             for c in &self.columns {
                 match c.name.o.as_str() {
+                    col if col == ClusterTableInstanceColumnName => {
+                        row.push(str_datum(self.instance_addr.as_deref().unwrap_or("")));
+                    }
                     txninfo::CurrentSQLDigestTextStr => {
                         if let Some(text) = digest_texts.get(&info.current_sql_digest)
                             && !text.is_empty()
@@ -4744,6 +4817,7 @@ pub(crate) struct DeadlocksTableRetriever {
     columns: Vec<Arc<ColumnInfo>>,
     is: Arc<tidb_infoschema::infoschema_v2::InfoSchemaV2>,
     has_process_priv: bool,
+    instance_addr: Option<String>,
     deadlocks: Vec<Arc<crate::deadlock_history::DeadlockRecord>>,
     initialized: bool,
     retrieved: bool,
@@ -4770,6 +4844,7 @@ impl DeadlocksTableRetriever {
             columns,
             is,
             has_process_priv,
+            instance_addr: None,
             deadlocks: Vec::new(),
             initialized: false,
             retrieved: false,
@@ -4779,6 +4854,13 @@ impl DeadlocksTableRetriever {
             current_idx: 0,
             current_wait_chain_idx: 0,
         }
+    }
+
+    /// Attaches the local `IP:StatusPort` instance address for `CLUSTER_DEADLOCKS` (`D12.13 CSD8c`).
+    // glue: builder setter for infoschema.GetInstanceAddr on DeadlocksTableRetriever
+    pub(crate) fn with_instance_addr(mut self, instance_addr: Option<String>) -> Self {
+        self.instance_addr = instance_addr;
+        self
     }
 
     /// `deadlocksTableRetriever.nextIndexPair` (`infoschema_reader.go:3319-3329`).
@@ -4869,7 +4951,9 @@ impl DeadlocksTableRetriever {
             let wait_chain_item = &deadlock.wait_chain[self.current_wait_chain_idx];
             let mut row = Vec::with_capacity(self.columns.len());
             for c in &self.columns {
-                if c.name.o == crate::deadlock_history::ColCurrentSQLDigestTextStr {
+                if c.name.o == ClusterTableInstanceColumnName {
+                    row.push(str_datum(self.instance_addr.as_deref().unwrap_or("")));
+                } else if c.name.o == crate::deadlock_history::ColCurrentSQLDigestTextStr {
                     if let Some(text) = digest_texts.get(&wait_chain_item.sql_digest)
                         && !text.is_empty()
                     {
@@ -5131,6 +5215,8 @@ pub(crate) struct DataLockWaitsTableRetriever {
     domain_is: Option<InfoSchemaRef>,
     store: Option<Arc<dyn tidb_kv::kv::Storage>>,
     has_process_priv: bool,
+    user: Option<UserIdentity>,
+    kv_vars: tidb_kv::copr::Variables,
     lock_waits: Vec<tidb_kv::diag::DiagLockWaitEntry>,
     resolving_locks: Vec<DiagResolvingLock>,
     initialized: bool,
@@ -5147,6 +5233,7 @@ fn fetch_resolving_locks() -> Vec<DiagResolvingLock> {
 
 impl DataLockWaitsTableRetriever {
     // glue: constructor for dataLockWaitsTableRetriever
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         table: Arc<TableInfo>,
         columns: Vec<Arc<ColumnInfo>>,
@@ -5154,6 +5241,8 @@ impl DataLockWaitsTableRetriever {
         domain_is: Option<InfoSchemaRef>,
         store: Option<Arc<dyn tidb_kv::kv::Storage>>,
         has_process_priv: bool,
+        user: Option<UserIdentity>,
+        kv_vars: tidb_kv::copr::Variables,
     ) -> Self {
         Self {
             table,
@@ -5162,6 +5251,8 @@ impl DataLockWaitsTableRetriever {
             domain_is,
             store,
             has_process_priv,
+            user,
+            kv_vars,
             lock_waits: Vec::new(),
             resolving_locks: Vec::new(),
             initialized: false,
@@ -5178,6 +5269,242 @@ impl DataLockWaitsTableRetriever {
         self
     }
 
+    /// Resolves SQL digest texts not found in the local `StmtSummaryByDigestMap` by fanning out
+    /// a `kv.TiDB` (`AllTiDB`) DAG coprocessor request to `CLUSTER_STATEMENTS_SUMMARY` and (if
+    /// still missing) `CLUSTER_STATEMENTS_SUMMARY_HISTORY` across all TiDB instances, matching
+    /// Go `SQLDigestTextRetriever.RetrieveGlobal` (`pkg/expression/util.go:1805-1929`).
+    // glue: cross-node AllTiDB CmdCop digest lookup replacing Go GetRestrictedSQLExecutor
+    async fn lookup_cluster_digest_texts(
+        &self,
+        digest_texts: &mut HashMap<String, String>,
+    ) -> Result<(), Error> {
+        use protobuf::Message as _;
+        use tidb_infoschema::cluster::{
+            ClusterTableStatementsSummary, ClusterTableStatementsSummaryHistory,
+        };
+        use tidb_kv::kv::{ClientSendOption, ReqTypeDAG, Request};
+        use tipb::{
+            ColumnInfo as PbColInfo, DagRequest, EncodeType, ExecType, Executor as PbExecutor,
+            Expr as PbExpr, ExprType, FieldType as PbFieldType, ScalarFuncSig, Selection,
+            TableScan, UserIdentity as PbUserIdentity,
+        };
+
+        const FETCH_ALL_LIMIT: usize = 512;
+
+        let Some(store) = self.store.as_ref() else {
+            return Ok(());
+        };
+        let client = store.get_client();
+        if !client.is_request_type_supported(ReqTypeDAG, 0) {
+            return Ok(());
+        }
+
+        let info_db = CIStr::new("INFORMATION_SCHEMA");
+        let ctx = tidb_kv::Context::default();
+        for tbl_name in [
+            ClusterTableStatementsSummary,
+            ClusterTableStatementsSummaryHistory,
+        ] {
+            let mut missing: Vec<String> = digest_texts
+                .iter()
+                .filter_map(|(k, v)| if v.is_empty() { Some(k.clone()) } else { None })
+                .collect();
+            if missing.is_empty() {
+                break;
+            }
+            missing.sort();
+
+            let Ok(Some(tbl)) = self
+                .is
+                .table_by_name_resident(&info_db, &CIStr::new(tbl_name))
+            else {
+                continue;
+            };
+            let cols = tbl.meta().columns.as_deref().unwrap_or(&[]);
+            let Some(digest_col) = cols
+                .iter()
+                .find(|c| c.name.o.eq_ignore_ascii_case("DIGEST"))
+            else {
+                continue;
+            };
+            let Some(text_col) = cols
+                .iter()
+                .find(|c| c.name.o.eq_ignore_ascii_case("DIGEST_TEXT"))
+            else {
+                continue;
+            };
+
+            let make_pb_col = |c: &ColumnInfo| {
+                let mut pb = PbColInfo::default();
+                pb.set_column_id(c.id);
+                pb.set_tp(i32::from(c.field_type.get_type()));
+                pb.set_collation(tidb_types::collate::collation_to_proto(
+                    c.field_type.get_collate(),
+                ));
+                pb.set_column_len(c.field_type.get_flen() as i32);
+                pb.set_decimal(c.field_type.get_decimal() as i32);
+                pb.set_flag(c.field_type.get_flag() as i32);
+                pb
+            };
+
+            let mut ts = TableScan::default();
+            ts.set_table_id(tbl.meta().id);
+            ts.set_columns(vec![make_pb_col(digest_col), make_pb_col(text_col)].into());
+            let mut scan_exec = PbExecutor::default();
+            scan_exec.set_tp(ExecType::TypeTableScan);
+            scan_exec.set_tbl_scan(ts);
+
+            let mut executors = vec![scan_exec];
+            if missing.len() <= FETCH_ALL_LIMIT {
+                let mut col0_ref = PbExpr::default();
+                col0_ref.set_tp(ExprType::ColumnRef);
+                let mut col0_val = Vec::new();
+                tidb_codec::encode_int(&mut col0_val, 0);
+                col0_ref.set_val(col0_val);
+                let digest_collate =
+                    tidb_types::collate::collation_to_proto(digest_col.field_type.get_collate());
+                let mut col0_ft = PbFieldType::default();
+                col0_ft.set_tp(i32::from(digest_col.field_type.get_type()));
+                col0_ft.set_collate(digest_collate);
+                col0_ft.set_flen(digest_col.field_type.get_flen() as i32);
+                col0_ref.set_field_type(col0_ft);
+
+                let mut children = Vec::with_capacity(missing.len() + 1);
+                children.push(col0_ref);
+                for d in &missing {
+                    let mut lit = PbExpr::default();
+                    lit.set_tp(ExprType::String);
+                    lit.set_val(d.as_bytes().to_vec());
+                    let mut ft = PbFieldType::default();
+                    ft.set_tp(i32::from(mysql::TypeVarchar));
+                    ft.set_collate(digest_collate);
+                    ft.set_flen(d.len() as i32);
+                    lit.set_field_type(ft);
+                    children.push(lit);
+                }
+                let mut pred = PbExpr::default();
+                pred.set_tp(ExprType::ScalarFunc);
+                pred.set_sig(if missing.len() == 1 {
+                    ScalarFuncSig::EqString
+                } else {
+                    ScalarFuncSig::InString
+                });
+                let mut pred_ft = PbFieldType::default();
+                pred_ft.set_tp(i32::from(mysql::TypeLonglong));
+                pred.set_field_type(pred_ft);
+                pred.set_children(children.into());
+
+                let mut sel = Selection::default();
+                sel.set_conditions(vec![pred].into());
+                let mut sel_exec = PbExecutor::default();
+                sel_exec.set_tp(ExecType::TypeSelection);
+                sel_exec.set_selection(sel);
+                executors.push(sel_exec);
+            }
+
+            let mut dag = DagRequest::default();
+            dag.set_executors(executors.into());
+            dag.set_output_offsets(vec![0, 1]);
+            dag.set_encode_type(EncodeType::TypeDefault);
+            if let Some(u) = &self.user {
+                let mut pb_user = PbUserIdentity::default();
+                pb_user.set_user_name(u.username.clone());
+                pb_user.set_user_host(u.hostname.clone());
+                dag.set_user(pb_user);
+            }
+            let data = dag
+                .write_to_bytes()
+                .map_err(|e| tidb_base::errors::new(e.to_string()))?;
+
+            let mut req = Request {
+                tp: ReqTypeDAG,
+                start_ts: u64::MAX,
+                key_ranges: Some(tidb_kv::kv::new_non_partitioned_key_ranges(vec![
+                    tidb_kv::key::KeyRange::default(),
+                ])),
+                data,
+                concurrency: 4,
+                store_type: tidb_base::kv::TiDB,
+                ..Request::default()
+            };
+            req.request_source.request_source_internal = true;
+
+            let mut resp = client
+                .send_async(
+                    &ctx,
+                    &req,
+                    Some(Box::new(self.kv_vars.clone())),
+                    &ClientSendOption::default(),
+                )
+                .await?;
+            let mut next_err: Option<Error> = None;
+            loop {
+                match resp.next(&ctx).await {
+                    Ok(Some(subset)) => {
+                        let raw = subset.get_data();
+                        if raw.is_empty() {
+                            continue;
+                        }
+                        let sel_resp: tipb::SelectResponse = match protobuf::parse_from_bytes(raw) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                next_err = Some(tidb_base::errors::new(err.to_string()));
+                                break;
+                            }
+                        };
+                        if sel_resp.has_error() {
+                            next_err = Some(tidb_base::errors::new(
+                                sel_resp.get_error().get_msg().to_owned(),
+                            ));
+                            break;
+                        }
+                        for chunk in sel_resp.get_chunks() {
+                            let rows_data = chunk.get_rows_data();
+                            if rows_data.is_empty() {
+                                continue;
+                            }
+                            let datums = match tidb_codec::codec::decode(rows_data, 2) {
+                                Ok(d) => d,
+                                Err(err) => {
+                                    next_err = Some(err);
+                                    break;
+                                }
+                            };
+                            for [digest_datum, text_datum] in datums.as_chunks::<2>().0 {
+                                if digest_datum.is_null() || text_datum.is_null() {
+                                    continue;
+                                }
+                                let digest =
+                                    String::from_utf8_lossy(digest_datum.get_string()).into_owned();
+                                let text =
+                                    String::from_utf8_lossy(text_datum.get_string()).into_owned();
+                                if !text.is_empty()
+                                    && let Some(slot) = digest_texts.get_mut(&digest)
+                                    && slot.is_empty()
+                                {
+                                    *slot = text;
+                                }
+                            }
+                        }
+                        if next_err.is_some() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        next_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            let _ = resp.close();
+            if let Some(err) = next_err {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     /// `dataLockWaitsTableRetriever.retrieve` (`pkg/executor/infoschema_reader.go:3127-3300`).
     ///
     /// Known differences vs Go v8.5.8:
@@ -5185,14 +5512,12 @@ impl DataLockWaitsTableRetriever {
     ///   `lock_waits[lock_waits_start..lock_waits_end]` instead of Go's `for i, lw := range r.lockWaits`
     ///   writing into `make([]string, end-start)`, which panics with index-out-of-range whenever
     ///   total rows exceed 1024.
-    /// - `SQL_DIGEST_TEXT` resolves digests against the local `StmtSummaryByDigestMap` (no
-    ///   internal SQL `GetRestrictedSQLExecutor`). When `SQL_DIGEST_TEXT` is requested and a
-    ///   non-empty digest is not found locally, returns `ErrNotSupportedYet` (1235, naming
-    ///   `CSD8c`) rather than silently returning `NULL` where Go queries
-    ///   `CLUSTER_STATEMENTS_SUMMARY*`.
+    /// - `SQL_DIGEST_TEXT` resolves digests against the local `StmtSummaryByDigestMap` first and
+    ///   fans out any missing digests to `CLUSTER_STATEMENTS_SUMMARY` /
+    ///   `CLUSTER_STATEMENTS_SUMMARY_HISTORY` across `AllTiDB` via `kv.TiDB` `CmdCop`.
     /// - `resolving_locks` is empty until `client-rust` exposes `LockResolver.Resolving()`
     ///   (#1264, tracked via `blocked-by:D12.13` in `fetch_resolving_locks`).
-    // go: dataLockWaitsTableRetriever.retrieve L2 (R99/#1254 batch-sliced digest decode avoids >1024 OOB panic; SQL_DIGEST_TEXT checks local StmtSummaryByDigestMap and returns 1235 on unknown digest until CSD8c; resolving_locks tracked in #1264)
+    // go: dataLockWaitsTableRetriever.retrieve L2 (R99/#1254 batch-sliced digest decode avoids >1024 OOB panic; cross-node digest lookup via AllTiDB CmdCop; resolving_locks tracked in #1264)
     pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
         let _ = &self.table;
         if self.retrieved {
@@ -5279,10 +5604,7 @@ impl DataLockWaitsTableRetriever {
             tidb_observe::stmtsummary::StmtSummaryByDigestMap
                 .lookup_digest_texts(&mut digest_texts);
             if digest_texts.values().any(String::is_empty) {
-                return Err(tidb_base::blocked::blocked(
-                    "D12.13",
-                    "DATA_LOCK_WAITS cross-node SQL_DIGEST_TEXT lookup (CSD8c)",
-                ));
+                self.lookup_cluster_digest_texts(&mut digest_texts).await?;
             }
         }
 
@@ -9538,8 +9860,178 @@ mod tests {
         use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
         use tidb_kv::version::Version;
 
+        struct FakeBackoffer;
+        impl tidb_store::copr::tikv::Backoffer for FakeBackoffer {
+            async fn backoff_region_miss(&mut self, _err: Error) -> Result<(), Error> {
+                Ok(())
+            }
+            async fn backoff_with_max_sleep_txn_lock_fast(
+                &mut self,
+                _max_sleep_ms: i64,
+                _err: Error,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+            fn get_total_sleep(&self) -> i64 {
+                0
+            }
+            fn get_backoff_times(&self) -> HashMap<String, isize> {
+                HashMap::new()
+            }
+            fn get_backoff_sleep_ms(&self) -> HashMap<String, isize> {
+                HashMap::new()
+            }
+        }
+        struct FakeCopHelper {
+            remote_digests: HashMap<String, String>,
+            seen_requests: Arc<std::sync::Mutex<Vec<tipb::DagRequest>>>,
+        }
+        impl tidb_store::copr::tikv::ClientHelper for FakeCopHelper {
+            type Backoffer = FakeBackoffer;
+            async fn send_req_ctx(
+                &self,
+                _bo: &mut Self::Backoffer,
+                _req: tikv_client::proto::coprocessor::Request,
+                _region: tidb_store::copr::tikv::RegionVerID,
+                _timeout: std::time::Duration,
+                _replica_read: tikv_client::ReplicaRead,
+                _stale_read: tikv_client::CopStaleRead,
+            ) -> Result<
+                (
+                    tikv_client::proto::coprocessor::Response,
+                    Option<tidb_store::copr::tikv::RPCContext>,
+                    String,
+                ),
+                Error,
+            > {
+                unreachable!("DATA_LOCK_WAITS digest lookup must use EndpointType::TiDB")
+            }
+            async fn send_tidb_cop_req(
+                &self,
+                _bo: &mut Self::Backoffer,
+                req: tikv_client::proto::coprocessor::Request,
+                store_addr: &str,
+                _timeout: std::time::Duration,
+            ) -> Result<
+                (
+                    tikv_client::proto::coprocessor::Response,
+                    Option<tidb_store::copr::tikv::RPCContext>,
+                    String,
+                ),
+                Error,
+            > {
+                use protobuf::Message as _;
+                assert_eq!(req.tp, tidb_kv::kv::ReqTypeDAG);
+                let dag: tipb::DagRequest = protobuf::parse_from_bytes(&req.data).unwrap();
+                self.seen_requests.lock().unwrap().push(dag);
+                let mut rows_data = Vec::new();
+                for (digest, text) in &self.remote_digests {
+                    let tz = tidb_base::gostd::time::utc();
+                    tidb_codec::codec::encode_value(
+                        &tz,
+                        &mut rows_data,
+                        &[str_datum(digest), str_datum(text)],
+                    )
+                    .unwrap();
+                }
+                let mut sel_resp = tipb::SelectResponse::default();
+                sel_resp.set_encode_type(tipb::EncodeType::TypeDefault);
+                if !rows_data.is_empty() {
+                    let mut ch = tipb::Chunk::default();
+                    ch.set_rows_data(rows_data);
+                    sel_resp.set_chunks(vec![ch].into());
+                }
+                let resp = tikv_client::proto::coprocessor::Response {
+                    data: sel_resp.write_to_bytes().unwrap(),
+                    ..Default::default()
+                };
+                let ctx = tidb_store::copr::tikv::RPCContext {
+                    addr: store_addr.to_owned(),
+                    ..Default::default()
+                };
+                Ok((resp, Some(ctx), store_addr.to_owned()))
+            }
+            async fn resolve_lock_and_wait(
+                &self,
+                _bo: &mut Self::Backoffer,
+                _lock_info: tikv_client::proto::kvrpcpb::LockInfo,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+        struct FakeTiDBCopStore {
+            remote_digests: HashMap<String, String>,
+            seen_requests: Arc<std::sync::Mutex<Vec<tipb::DagRequest>>>,
+            safe_point: u64,
+        }
+        impl tidb_store::copr::tikv::TiKVRegionCache for FakeTiDBCopStore {
+            type Backoffer = FakeBackoffer;
+            async fn batch_locate_key_ranges(
+                &self,
+                _bo: &mut Self::Backoffer,
+                _key_ranges: &[tidb_kv::key::KeyRange],
+                _need_leader: bool,
+                _need_buckets: bool,
+            ) -> Result<Vec<tidb_store::copr::tikv::KeyLocation>, Error> {
+                unreachable!("kv.TiDB memtable tasks do not locate TiKV regions")
+            }
+            async fn get_tikv_rpc_context(
+                &self,
+                _bo: &mut Self::Backoffer,
+                _id: tidb_store::copr::tikv::RegionVerID,
+                _replica_read: tidb_kv::option::ReplicaReadType,
+                _follower_store_seed: u32,
+            ) -> Result<Option<tidb_store::copr::tikv::RPCContext>, Error> {
+                Ok(None)
+            }
+            async fn update_buckets_if_needed(
+                &self,
+                _region: tidb_store::copr::tikv::RegionVerID,
+                _latest_buckets_ver: u64,
+            ) {
+            }
+        }
+        impl tidb_store::copr::tikv::TiKVStore for FakeTiDBCopStore {
+            type Helper = FakeCopHelper;
+            fn new_client_helper(&self, _start_ts: u64, _resolved_start_ts: bool) -> Self::Helper {
+                FakeCopHelper {
+                    remote_digests: self.remote_digests.clone(),
+                    seen_requests: Arc::clone(&self.seen_requests),
+                }
+            }
+            fn new_backoffer(
+                &self,
+                _max_sleep_ms: i64,
+                _vars: &tidb_kv::copr::Variables,
+            ) -> Self::Backoffer {
+                FakeBackoffer
+            }
+            fn check_visibility(&self, start_ts: u64) -> Result<(), Error> {
+                if start_ts < self.safe_point {
+                    return Err(tidb_base::errors::new(format!(
+                        "GC life time is shorter than transaction duration: start_ts={start_ts} < safe_point={}",
+                        self.safe_point
+                    )));
+                }
+                Ok(())
+            }
+        }
+        struct FakeServerInfoProvider;
+        impl tidb_kv::ServerInfoProvider for FakeServerInfoProvider {
+            fn get_all_server_info(&self) -> KvFuture<'_, Vec<tidb_kv::TiDBServerEndpoint>> {
+                Box::pin(async {
+                    Ok(vec![tidb_kv::TiDBServerEndpoint {
+                        ddl_id: "peer-go-1".to_owned(),
+                        ip: "127.0.0.1".to_owned(),
+                        status_port: 10080,
+                        server_id: 1,
+                    }])
+                })
+            }
+        }
         struct MockLockWaitStore {
             waits: Vec<DiagLockWaitEntry>,
+            client: Option<Arc<dyn Client>>,
         }
         impl Storage for MockLockWaitStore {
             fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
@@ -9549,7 +10041,10 @@ mod tests {
                 unimplemented!("unused")
             }
             fn get_client(&self) -> Arc<dyn Client> {
-                unimplemented!("unused")
+                self.client
+                    .as_ref()
+                    .map(Arc::clone)
+                    .expect("mock client configured when SQL_DIGEST_TEXT remote lookup runs")
             }
             fn close(&self) -> Result<(), Error> {
                 Ok(())
@@ -9610,7 +10105,10 @@ mod tests {
                 wait_time: 0,
             });
         }
-        let store: Arc<dyn Storage> = Arc::new(MockLockWaitStore { waits });
+        let store: Arc<dyn Storage> = Arc::new(MockLockWaitStore {
+            waits,
+            client: None,
+        });
 
         // 1. Missing PROCESS privilege -> 1227.
         let mut denied = DataLockWaitsTableRetriever::new(
@@ -9620,6 +10118,8 @@ mod tests {
             None,
             Some(Arc::clone(&store)),
             false,
+            None,
+            tidb_kv::copr::Variables::default(),
         );
         let err = denied.retrieve().await.unwrap_err();
         assert!(err.to_string().contains("PROCESS"), "got: {err}");
@@ -9646,6 +10146,8 @@ mod tests {
             Some(Arc::clone(&is)),
             Some(Arc::clone(&store)),
             true,
+            None,
+            tidb_kv::copr::Variables::default(),
         )
         .with_resolving_locks(resolving);
 
@@ -9684,6 +10186,8 @@ mod tests {
             None,
             Some(Arc::clone(&store)),
             true,
+            None,
+            tidb_kv::copr::Variables::default(),
         );
         let p_batch1 = pruned.retrieve().await.unwrap();
         assert_eq!(p_batch1.len(), 1024);
@@ -9754,8 +10258,14 @@ mod tests {
             tidb_store::util::resourcegrouptag::get_resource_group_label_by_key(b"k"),
         )
         .unwrap();
-        let unknown_tag = tidb_store::util::resourcegrouptag::encode_resource_group_tag(
+        let remote_tag = tidb_store::util::resourcegrouptag::encode_resource_group_tag(
             Some(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]),
+            None,
+            tidb_store::util::resourcegrouptag::get_resource_group_label_by_key(b"k"),
+        )
+        .unwrap();
+        let missing_tag = tidb_store::util::resourcegrouptag::encode_resource_group_tag(
+            Some(&[0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00]),
             None,
             tidb_store::util::resourcegrouptag::get_resource_group_label_by_key(b"k"),
         )
@@ -9769,6 +10279,7 @@ mod tests {
                 resource_group_tag: local_tag.clone(),
                 wait_time: 0,
             }],
+            client: None,
         });
         let mut local_ret = DataLockWaitsTableRetriever::new(
             Arc::clone(&meta),
@@ -9777,6 +10288,8 @@ mod tests {
             None,
             Some(local_store),
             true,
+            None,
+            tidb_kv::copr::Variables::default(),
         );
         let local_rows = local_ret.retrieve().await.unwrap();
         assert_eq!(local_rows.len(), 1);
@@ -9786,6 +10299,26 @@ mod tests {
             b"select * from `csd5_local_hit`"
         );
 
+        let seen_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut remote_digests = HashMap::new();
+        remote_digests.insert(
+            "1122334455667788".to_owned(),
+            "update `t` set `v` = ? where `id` = ?".to_owned(),
+        );
+        let cop_store = Arc::new(
+            tidb_store::copr::store::new_store_with_cache(
+                Arc::new(FakeTiDBCopStore {
+                    remote_digests,
+                    seen_requests: Arc::clone(&seen_requests),
+                    safe_point: 1_000_000,
+                }),
+                None,
+                None,
+                0,
+            )
+            .with_server_info_provider(Arc::new(FakeServerInfoProvider)),
+        );
+        let mock_client: Arc<dyn Client> = Arc::new(cop_store.get_client());
         let mixed_store: Arc<dyn Storage> = Arc::new(MockLockWaitStore {
             waits: vec![
                 DiagLockWaitEntry {
@@ -9801,17 +10334,61 @@ mod tests {
                     wait_for_txn: 4,
                     key_hash: 2,
                     key: vec![0xcd],
-                    resource_group_tag: unknown_tag,
+                    resource_group_tag: remote_tag,
+                    wait_time: 0,
+                },
+                DiagLockWaitEntry {
+                    txn: 5,
+                    wait_for_txn: 6,
+                    key_hash: 3,
+                    key: vec![0xef],
+                    resource_group_tag: missing_tag,
                     wait_time: 0,
                 },
             ],
+            client: Some(mock_client),
         });
-        let mut mixed_ret =
-            DataLockWaitsTableRetriever::new(meta, cols, is, None, Some(mixed_store), true);
-        let err = mixed_ret.retrieve().await.unwrap_err();
-        assert_eq!(err.code(), 1235, "expected 1235, got: {err}");
-        assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D12.13"));
-        assert!(err.to_string().contains("CSD8c"), "got: {err}");
+        let user = UserIdentity {
+            username: "root".to_owned(),
+            hostname: "%".to_owned(),
+            ..UserIdentity::default()
+        };
+        let mut mixed_ret = DataLockWaitsTableRetriever::new(
+            meta,
+            cols,
+            is,
+            None,
+            Some(mixed_store),
+            true,
+            Some(user),
+            tidb_kv::copr::Variables::default(),
+        );
+        let mixed_rows = mixed_ret.retrieve().await.unwrap();
+        assert_eq!(mixed_rows.len(), 3);
+        assert_eq!(
+            mixed_rows[0][5].get_string(),
+            b"select * from `csd5_local_hit`"
+        );
+        assert_eq!(mixed_rows[1][4].get_string(), b"1122334455667788");
+        assert_eq!(
+            mixed_rows[1][5].get_string(),
+            b"update `t` set `v` = ? where `id` = ?"
+        );
+        assert_eq!(mixed_rows[2][4].get_string(), b"99aabbccddeeff00");
+        assert!(mixed_rows[2][5].is_null());
+        // Queried both CLUSTER_STATEMENTS_SUMMARY and CLUSTER_STATEMENTS_SUMMARY_HISTORY
+        // (since `99aabbccddeeff00` remained unresolved after the first table), forwarding
+        // `dagReq.User` and a Selection predicate on `DIGEST`.
+        {
+            let reqs = seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0].get_user().get_user_name(), "root");
+            assert_eq!(reqs[0].get_executors().len(), 2);
+            assert_eq!(
+                reqs[0].get_executors()[1].get_tp(),
+                tipb::ExecType::TypeSelection
+            );
+        }
 
         // 5. Async resolve_tcp_addr / resolve_loopback_addr: prefers first IPv4 for dual-stack
         //    hostnames (matching Go net.ResolveTCPAddr) and handles cross-family replacement.

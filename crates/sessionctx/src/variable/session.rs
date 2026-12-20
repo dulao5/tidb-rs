@@ -988,8 +988,11 @@ impl SessionVars {
 /// the slow log rules and rate limit, whose hooks only store `GlobalSlowLogRules` and
 /// `GlobalSlowLogRateLimiter` (read by the slow log), `max_prepared_stmt_count`, whose
 /// hook only stores `MaxPreparedStmtCountValue` (instance-wide prepared-statement cap, #964),
-/// and `tidb_table_cache_lease`, whose hook only stores `TableCacheLease` (D06.4 part 2).
-pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 10] = [
+/// `tidb_table_cache_lease`, whose hook only stores `TableCacheLease` (D06.4 part 2),
+/// the 6 dynamic statements-summary global variables (whose hooks only update the in-memory
+/// `stmt_summary::*` atomics and LRU map), and the 2 TopSQL cap variables (whose hooks only
+/// store `TopSQLMaxStatementCount` / `TopSQLMaxCollect`).
+pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 18] = [
     super::names::TiDBServerMemoryLimit,
     super::names::TiDBServerMemoryLimitSessMinSize,
     "tidb_mem_oom_action",
@@ -1000,6 +1003,14 @@ pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 10] = [
     "tidb_slow_log_max_per_sec",
     "max_prepared_stmt_count",
     "tidb_table_cache_lease",
+    "tidb_enable_stmt_summary",
+    "tidb_stmt_summary_internal_query",
+    "tidb_stmt_summary_refresh_interval",
+    "tidb_stmt_summary_history_size",
+    "tidb_stmt_summary_max_stmt_count",
+    "tidb_stmt_summary_max_sql_length",
+    "tidb_top_sql_max_time_series_count",
+    "tidb_top_sql_max_meta_count",
 ];
 
 struct DefaultOnlyGlobalAccessor;
@@ -1079,12 +1090,60 @@ const _: fn() = || {
 
 #[cfg(test)]
 mod readonly_global_sync_tests {
+    use super::super::hook_state::{TopSQLMaxCollect, TopSQLMaxStatementCount, stmt_summary};
     use super::*;
+    use std::sync::Mutex;
     use std::sync::atomic::Ordering;
+
+    static SYNC_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct GlobalsRestore {
+        table_cache_lease: i64,
+        enabled: bool,
+        enable_internal: bool,
+        refresh_interval: i64,
+        history_size: i32,
+        max_stmt_count: u32,
+        max_sql_length: i32,
+        top_sql_max_stmt: i64,
+        top_sql_max_collect: i64,
+    }
+
+    impl GlobalsRestore {
+        fn capture() -> Self {
+            Self {
+                table_cache_lease: super::super::tidb_vars::TableCacheLease.load(Ordering::SeqCst),
+                enabled: stmt_summary::Enabled.load(Ordering::SeqCst),
+                enable_internal: stmt_summary::EnableInternalQuery.load(Ordering::SeqCst),
+                refresh_interval: stmt_summary::RefreshInterval.load(Ordering::SeqCst),
+                history_size: stmt_summary::HistorySize.load(Ordering::SeqCst),
+                max_stmt_count: stmt_summary::MaxStmtCount.load(Ordering::SeqCst),
+                max_sql_length: stmt_summary::MaxSQLLength.load(Ordering::SeqCst),
+                top_sql_max_stmt: TopSQLMaxStatementCount.load(Ordering::SeqCst),
+                top_sql_max_collect: TopSQLMaxCollect.load(Ordering::SeqCst),
+            }
+        }
+    }
+
+    impl Drop for GlobalsRestore {
+        fn drop(&mut self) {
+            super::super::tidb_vars::TableCacheLease
+                .store(self.table_cache_lease, Ordering::SeqCst);
+            stmt_summary::Enabled.store(self.enabled, Ordering::SeqCst);
+            stmt_summary::EnableInternalQuery.store(self.enable_internal, Ordering::SeqCst);
+            stmt_summary::RefreshInterval.store(self.refresh_interval, Ordering::SeqCst);
+            stmt_summary::HistorySize.store(self.history_size, Ordering::SeqCst);
+            stmt_summary::MaxStmtCount.store(self.max_stmt_count, Ordering::SeqCst);
+            stmt_summary::MaxSQLLength.store(self.max_sql_length, Ordering::SeqCst);
+            TopSQLMaxStatementCount.store(self.top_sql_max_stmt, Ordering::SeqCst);
+            TopSQLMaxCollect.store(self.top_sql_max_collect, Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn sync_readonly_memory_globals_updates_table_cache_lease() {
-        let prev = super::super::tidb_vars::TableCacheLease.load(Ordering::SeqCst);
+        let _lock = SYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = GlobalsRestore::capture();
         sync_readonly_memory_globals(|name| {
             (name == "tidb_table_cache_lease").then(|| "7".to_owned())
         });
@@ -1092,7 +1151,67 @@ mod readonly_global_sync_tests {
             super::super::tidb_vars::TableCacheLease.load(Ordering::SeqCst),
             7
         );
-        // Restore previous value so other tests see the default.
-        super::super::tidb_vars::TableCacheLease.store(prev, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn sync_readonly_memory_globals_updates_stmt_summary_and_top_sql_vars() {
+        let _lock = SYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = GlobalsRestore::capture();
+
+        sync_readonly_memory_globals(|name| match name {
+            "tidb_enable_stmt_summary" => Some("OFF".to_owned()),
+            "tidb_stmt_summary_internal_query" => Some("ON".to_owned()),
+            "tidb_stmt_summary_refresh_interval" => Some("600".to_owned()),
+            "tidb_stmt_summary_history_size" => Some("12".to_owned()),
+            "tidb_stmt_summary_max_stmt_count" => Some("128".to_owned()),
+            "tidb_stmt_summary_max_sql_length" => Some("256".to_owned()),
+            "tidb_top_sql_max_time_series_count" => Some("250".to_owned()),
+            "tidb_top_sql_max_meta_count" => Some("6000".to_owned()),
+            _ => None,
+        });
+        assert!(!stmt_summary::Enabled.load(Ordering::SeqCst));
+        assert!(stmt_summary::EnableInternalQuery.load(Ordering::SeqCst));
+        assert_eq!(stmt_summary::RefreshInterval.load(Ordering::SeqCst), 600);
+        assert_eq!(stmt_summary::HistorySize.load(Ordering::SeqCst), 12);
+        assert_eq!(stmt_summary::MaxStmtCount.load(Ordering::SeqCst), 128);
+        assert_eq!(stmt_summary::MaxSQLLength.load(Ordering::SeqCst), 256);
+        assert_eq!(TopSQLMaxStatementCount.load(Ordering::SeqCst), 250);
+        assert_eq!(TopSQLMaxCollect.load(Ordering::SeqCst), 6000);
+
+        // Relaxed validation clamps out-of-range values to [min, max] before SetGlobal,
+        // and invalid strings fall back to default (stmt_summary) or keep previous (top_sql).
+        for (raw, expected) in [
+            ("0", 1u32),
+            ("-1", 1),
+            ("99999", 32767),
+            ("", 3000),
+            ("notanint", 3000),
+        ] {
+            sync_readonly_memory_globals(|name| {
+                (name == "tidb_stmt_summary_max_stmt_count").then(|| raw.to_owned())
+            });
+            assert_eq!(
+                stmt_summary::MaxStmtCount.load(Ordering::SeqCst),
+                expected,
+                "max_stmt_count for raw={raw:?}"
+            );
+        }
+
+        // TopSQL hooks: out-of-range clamped; unparseable string logs ERROR and keeps previous.
+        sync_readonly_memory_globals(|name| match name {
+            "tidb_top_sql_max_time_series_count" => Some("0".to_owned()),
+            "tidb_top_sql_max_meta_count" => Some("-5".to_owned()),
+            _ => None,
+        });
+        assert_eq!(TopSQLMaxStatementCount.load(Ordering::SeqCst), 1);
+        assert_eq!(TopSQLMaxCollect.load(Ordering::SeqCst), 1);
+
+        sync_readonly_memory_globals(|name| match name {
+            "tidb_top_sql_max_time_series_count" => Some("garbage".to_owned()),
+            "tidb_top_sql_max_meta_count" => Some("garbage".to_owned()),
+            _ => None,
+        });
+        assert_eq!(TopSQLMaxStatementCount.load(Ordering::SeqCst), 1);
+        assert_eq!(TopSQLMaxCollect.load(Ordering::SeqCst), 1);
     }
 }

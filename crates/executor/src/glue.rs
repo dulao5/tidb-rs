@@ -291,6 +291,22 @@ pub trait SessionContext: Send {
     fn db_is_visible(&self, _db: &str) -> bool {
         true
     }
+    /// Returns the session's bound [`tidb_privilege::PrivilegeManagerRef`], if any
+    /// (Go `privilege.GetPrivilegeManager(sctx)`).
+    // glue: privilege.GetPrivilegeManager accessor for CoprocessorDAGHandler
+    fn get_privilege_manager(&self) -> Option<tidb_privilege::PrivilegeManagerRef> {
+        None
+    }
+    /// Replaces the session's bound [`tidb_privilege::PrivilegeManagerRef`] (used by
+    /// `CoprocessorDAGHandler` when binding `dagReq.User`).
+    // glue: privilege manager setter for CoprocessorDAGHandler
+    fn set_privilege_manager(&mut self, _pm: Option<tidb_privilege::PrivilegeManagerRef>) {}
+    /// Returns this TiDB instance's `IP:StatusPort` address (`infoschema.GetInstanceAddr`,
+    /// `pkg/infoschema/cluster.go:151-164`).
+    // glue: host-side hook for infoschema.GetInstanceAddr (tidb-domain::infosync lives above tidb-executor)
+    fn get_instance_addr(&self) -> Result<String, Error> {
+        Err(tidb_base::errors::new("info syncer is not initialized"))
+    }
     /// `domain.GetDomain(ctx).BindHandle().GetAllGlobalBindings()` for
     /// `ShowExec.fetchShowBind` (`SHOW GLOBAL BINDINGS`). Reloads `mysql.bind_info` on live
     /// domains so recently created/updated global bindings are visible without lease lag.

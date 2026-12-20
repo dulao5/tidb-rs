@@ -163,6 +163,18 @@ pub trait Executor: Send {
     fn detach(&self) -> Option<Box<dyn Executor>> {
         self.base().detach()
     }
+    /// Reports whether this executor node (excluding children) supports detaching for lazy
+    /// cursor fetch without mutating live open state.
+    // glue: 2-phase detachability check before transferring owned open streams
+    fn can_detach(&self) -> bool {
+        false
+    }
+    /// Transfers this already-opened executor's live runtime state (DistSQL streams / worker
+    /// channels) into a detached copy once `can_detach_tree` has verified the entire tree.
+    // glue: 2-phase detach moving owned open streams without duplicate RPCs
+    fn detach_opened(&mut self) -> Option<Box<dyn Executor>> {
+        self.detach()
+    }
     /// Go's type assertion `e.(*PointGetExecutor)` (`M-IFACE`): the point get executor
     /// (D12.1) returns itself.
     // glue: M-IFACE (type assertion to *PointGetExecutor)

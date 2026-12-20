@@ -395,12 +395,152 @@ impl RowIterator for RowContainerReaderIter {
     }
 }
 
-// Lazy cursor wrappers are deferred until D12.12 ports `ExecStmtResult::try_detach`
-// (`tidb_enable_lazy_cursor_fetch` behaves as `OFF`; see `docs/compatibility.md`).
-// go-exception: D12.12 WrapWithLazyCursor (ExecStmtResult::try_detach is blocked-by:D12.12)
-// go-exception: D12.12 tidbLazyCursorResultSet.GetRowIterator (ExecStmtResult::try_detach is blocked-by:D12.12)
-// go-exception: D12.12 lazyRowIterator.Next (ExecStmtResult::try_detach is blocked-by:D12.12)
-// go-exception: D12.12 lazyRowIterator.Current (ExecStmtResult::try_detach is blocked-by:D12.12)
-// go-exception: D12.12 lazyRowIterator.End (ExecStmtResult::try_detach is blocked-by:D12.12)
-// go-exception: D12.12 lazyRowIterator.Error (ExecStmtResult::try_detach is blocked-by:D12.12)
-// go-exception: D12.12 lazyRowIterator.Close (ExecStmtResult::try_detach is blocked-by:D12.12)
+/// Lazy cursor [`CursorResultSet`] pulling chunks on demand from a detached [`driver::ResultSet`]
+/// (`pkg/server/internal/resultset/cursor.go:92`).
+pub struct TidbLazyCursorResultSet {
+    iter: LazyRowIterator,
+}
+
+/// WrapWithLazyCursor wraps a detached [`driver::ResultSet`] into a [`CursorResultSet`].
+// go: WrapWithLazyCursor L1
+pub fn wrap_with_lazy_cursor(
+    rs: Box<dyn driver::ResultSet>,
+    field_types: Vec<FieldType>,
+    capacity: usize,
+    max_chunk_size: usize,
+) -> Box<dyn CursorResultSet> {
+    let chk = chunk::new(&field_types, capacity, max_chunk_size);
+    Box::new(TidbLazyCursorResultSet {
+        iter: LazyRowIterator {
+            rs,
+            err: None,
+            chk,
+            idx_in_chk: 0,
+            started: false,
+        },
+    })
+}
+
+#[async_trait]
+impl driver::ResultSet for TidbLazyCursorResultSet {
+    // glue: delegate to detached ResultSet
+    fn new_chunk(&mut self) -> Result<Chunk, Error> {
+        self.iter.rs.new_chunk()
+    }
+
+    // glue: delegate to detached ResultSet
+    async fn next(&mut self, ctx: &mut dyn QueryCtx, req: &mut Chunk) -> Result<(), Error> {
+        self.iter.rs.next(ctx, req).await
+    }
+
+    // glue: delegate to detached ResultSet
+    async fn finish(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        self.iter.rs.finish(ctx).await
+    }
+
+    // glue: delegate to detached ResultSet
+    async fn close(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        self.iter.rs.close(ctx).await
+    }
+
+    // glue: delegate to detached ResultSet
+    fn is_closed(&self) -> bool {
+        self.iter.rs.is_closed()
+    }
+
+    // glue: delegate to detached ResultSet
+    fn columns<'a>(&'a mut self, ctx: &dyn QueryCtx) -> Result<&'a [Info], Error> {
+        self.iter.rs.columns(ctx)
+    }
+
+    // glue: delegate to detached ResultSet
+    fn field_types(&mut self, ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error> {
+        self.iter.rs.field_types(ctx)
+    }
+
+    // glue: downcast to CursorResultSet
+    fn as_cursor_mut(&mut self) -> Option<&mut dyn CursorResultSet> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl CursorResultSet for TidbLazyCursorResultSet {
+    /// Returns the lazy cursor's [`LazyRowIterator`].
+    // go: tidbLazyCursorResultSet.GetRowIterator L1
+    fn get_row_iterator(&mut self) -> &mut dyn RowIterator {
+        &mut self.iter
+    }
+}
+
+/// Chunk-by-chunk [`RowIterator`] over a detached [`driver::ResultSet`]
+/// (`pkg/server/internal/resultset/cursor.go:114`).
+pub struct LazyRowIterator {
+    rs: Box<dyn driver::ResultSet>,
+    err: Option<Error>,
+    chk: Chunk,
+    idx_in_chk: usize,
+    started: bool,
+}
+
+#[async_trait]
+impl RowIterator for LazyRowIterator {
+    /// Advances to the next row, pulling the next chunk lazily when the current chunk is exhausted.
+    // go: lazyRowIterator.Next L1
+    async fn next(&mut self, ctx: &mut dyn QueryCtx) -> bool {
+        if !self.started {
+            self.started = true;
+            self.idx_in_chk = 0;
+        } else {
+            self.idx_in_chk += 1;
+        }
+
+        if self.idx_in_chk >= self.chk.num_rows() {
+            if let Err(err) = self.rs.next(ctx, &mut self.chk).await {
+                self.err = Some(err);
+                self.chk.reset();
+                return false;
+            }
+            if self.chk.num_rows() == 0 {
+                return false;
+            }
+            self.idx_in_chk = 0;
+        }
+        true
+    }
+
+    /// Initializes the iterator on first access and returns whether a valid row is current.
+    // go: lazyRowIterator.Current L1
+    async fn current(&mut self, ctx: &mut dyn QueryCtx) -> bool {
+        if !self.started {
+            return self.next(ctx).await;
+        }
+        self.chk.num_rows() > 0 && self.idx_in_chk < self.chk.num_rows()
+    }
+
+    // glue: borrow current row from LazyRowIterator
+    fn current_row(&self) -> Row<'_> {
+        if !self.started || self.idx_in_chk >= self.chk.num_rows() {
+            return Row::default();
+        }
+        self.chk.get_row(self.idx_in_chk)
+    }
+
+    /// Returns the invalid end row sentinel.
+    // go: lazyRowIterator.End L1
+    fn end(&self) -> Row<'static> {
+        Row::default()
+    }
+
+    /// Returns any error encountered during lazy chunk fetching.
+    // go: lazyRowIterator.Error L1
+    fn error(&self) -> Option<&Error> {
+        self.err.as_ref()
+    }
+
+    /// Closes the underlying detached result set.
+    // go: lazyRowIterator.Close L1
+    async fn close(&mut self, ctx: &mut dyn QueryCtx) {
+        let _ = self.rs.close(ctx).await;
+    }
+}

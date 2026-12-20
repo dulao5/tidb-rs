@@ -175,6 +175,24 @@ pub struct ClientRustStore {
     cache_sender: CopSender,
     /// Shared GC safe point cache checked before returning coprocessor responses.
     safe_point: Arc<SafePointCache>,
+    /// Per-address gRPC channel cache shared across `kv.TiDB` coprocessor and `Diagnostics`
+    /// RPCs so repeated cluster queries reuse HTTP/2 connections instead of redialing per call.
+    grpc_channels: Arc<tokio::sync::RwLock<HashMap<String, tonic::transport::Channel>>>,
+}
+
+/// Looks up or dials a cached tonic gRPC channel for `addr`.
+// glue: per-addr tonic Channel cache over client-rust DiagClient::connect_grpc
+async fn connect_grpc_cached_inner(
+    diag: &DiagClient,
+    cache: &tokio::sync::RwLock<HashMap<String, tonic::transport::Channel>>,
+    addr: &str,
+) -> Result<tonic::transport::Channel, Box<tikv_client::Error>> {
+    if let Some(ch) = cache.read().await.get(addr).cloned() {
+        return Ok(ch);
+    }
+    let ch = diag.connect_grpc(addr).await.map_err(Box::new)?;
+    let mut guard = cache.write().await;
+    Ok(guard.entry(addr.to_owned()).or_insert(ch).clone())
 }
 
 impl ClientRustStore {
@@ -203,7 +221,24 @@ impl ClientRustStore {
             client,
             cache_sender,
             safe_point,
+            grpc_channels: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         })
+    }
+
+    /// Returns a cached tonic gRPC channel to `addr`, dialing via [`DiagClient::connect_grpc`]
+    /// on first use.
+    // glue: per-addr gRPC channel cache for Diagnostics / TiDB coprocessor RPCs
+    pub(crate) async fn connect_grpc_cached(
+        &self,
+        addr: &str,
+    ) -> Result<tonic::transport::Channel, Box<tikv_client::Error>> {
+        connect_grpc_cached_inner(&self.client.diag_client(), &self.grpc_channels, addr).await
+    }
+
+    /// Evicts a cached gRPC channel (e.g. after a transport error so the next call redials).
+    // glue: evicts broken channel from per-addr gRPC channel cache
+    pub(crate) async fn evict_grpc_channel(&self, addr: &str) {
+        self.grpc_channels.write().await.remove(addr);
     }
 
     /// client-go `RegionCache.LoadRegionsInKeyRange(bo, startKey, endKey)`: the locations of
@@ -300,6 +335,7 @@ impl TiKVRegionCache for ClientRustStore {
 pub struct ClientRustHelper {
     sender: CopSender,
     diag: DiagClient,
+    grpc_channels: Arc<tokio::sync::RwLock<HashMap<String, tonic::transport::Channel>>>,
 }
 
 impl ClientHelper for ClientRustHelper {
@@ -346,10 +382,10 @@ impl ClientHelper for ClientRustHelper {
         let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
         let addr = store_addr.to_owned();
         let diag = self.diag.clone();
+        let grpc_channels = Arc::clone(&self.grpc_channels);
         let rpc_fut = std::pin::pin!(async move {
             let fut = async {
-                let channel = diag
-                    .connect_grpc(&addr)
+                let channel = connect_grpc_cached_inner(&diag, &grpc_channels, &addr)
                     .await
                     .map_err(|e| format_tidb_conn_err(&addr, &e))?;
                 let mut client = TikvClient::new(channel)
@@ -366,7 +402,10 @@ impl ClientHelper for ClientRustHelper {
                             tidb_base::go_args![format!("TiDB server timeout, address is {addr}")],
                         ))
                     }
-                    Err(status) => Err(format_tidb_conn_err(&addr, &status)),
+                    Err(status) => {
+                        grpc_channels.write().await.remove(&addr);
+                        Err(format_tidb_conn_err(&addr, &status))
+                    }
                 }
             };
             if timeout.is_zero() {
@@ -433,6 +472,7 @@ impl TiKVStore for ClientRustStore {
         ClientRustHelper {
             sender,
             diag: self.client.diag_client(),
+            grpc_channels: Arc::clone(&self.grpc_channels),
         }
     }
 

@@ -799,6 +799,16 @@ impl Executor for TableReaderExecutor {
     fn detach(&self) -> Option<Box<dyn Executor>> {
         crate::detach::table_reader_executor_detach(self)
     }
+
+    // glue: 2-phase detachability check
+    fn can_detach(&self) -> bool {
+        true
+    }
+
+    // glue: 2-phase opened-state transfer for TableReaderExecutor
+    fn detach_opened(&mut self) -> Option<Box<dyn Executor>> {
+        crate::detach::table_reader_executor_detach_opened(self)
+    }
 }
 
 /// tableResultHandler manages the two ordered result streams when an unsigned integer handle
