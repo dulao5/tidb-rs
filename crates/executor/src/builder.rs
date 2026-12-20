@@ -647,7 +647,7 @@ impl ExecutorBuilder {
             }
             _ => {}
         }
-        // glue: stub, blocked-by:D12.0, D12.13, D06.6 (the buildXxx of each executor)
+        // glue: stub, blocked-by:D12.0, D12.15, D06.6 (the buildXxx of each executor)
         let (block, what) = match v.kind() {
             PhysicalKind::PointGet | PhysicalKind::BatchPointGet => unreachable!("built above"),
             PhysicalKind::Show
@@ -674,7 +674,7 @@ impl ExecutorBuilder {
                     .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShow>()
                     .is_some() =>
             {
-                ("D12.13", "unported SHOW statement (cluster/placement)")
+                ("D12.15", "unported SHOW statement (cluster/placement)")
             }
             // A plan of these kinds that is not their physical plan type (only a test mock):
             // Go's type switch takes the `default` branch.
