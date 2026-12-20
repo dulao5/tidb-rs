@@ -37,7 +37,7 @@ use tidb_types::field_name::FieldName;
 use tipb::ExecType;
 
 use crate::base::{PhysicalKind, PhysicalPlan};
-use crate::core::memtable_predicate_extractor::StatementsSummaryExtractor;
+use crate::core::memtable_predicate_extractor::{SlowQueryExtractor, StatementsSummaryExtractor};
 use crate::core::physical_plans::{
     BasePhysicalAgg, PhysicalLimit, PhysicalMemTable, PhysicalSelection, PhysicalTopN,
 };
@@ -50,9 +50,9 @@ pub struct PBPlanBuilder<'a> {
     sctx: &'a PlanCtx<'a>,
     tps: Vec<FieldType>,
     is: &'a InfoSchemaV2,
-    /// Optional KV key ranges from the `coprocessor.Request` (used by `CLUSTER_SLOW_QUERY` once
-    /// `SlowQueryExtractor` is ported).
-    _ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Optional KV key ranges from the `coprocessor.Request` (decoded by `SlowQueryExtractor`
+    /// for `CLUSTER_SLOW_QUERY`).
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// NewPBPlanBuilder creates a new pb plan builder.
@@ -66,7 +66,7 @@ pub fn new_pb_plan_builder<'a>(
         sctx,
         tps: Vec::new(),
         is,
-        _ranges: ranges,
+        ranges,
     }
 }
 
@@ -129,7 +129,7 @@ impl<'a> PBPlanBuilder<'a> {
         Ok(p)
     }
 
-    // go: PBPlanBuilder.pbToTableScan L2 (SlowQueryExtractor and TiDBIndexUsageExtractor not wired here; CLUSTER_SLOW_QUERY / CLUSTER_TIDB_INDEX_USAGE remain deferred / X)
+    // go: PBPlanBuilder.pbToTableScan L2 (TiDBIndexUsageExtractor not wired here; CLUSTER_TIDB_INDEX_USAGE remains permanently X)
     fn pb_to_table_scan(&mut self, e: &tipb::Executor) -> Result<PhysicalPlanRef, Error> {
         let tbl_scan = e.get_tbl_scan();
         let table_id = tbl_scan.get_table_id();
@@ -162,6 +162,17 @@ impl<'a> PBPlanBuilder<'a> {
         let extractor: Option<
             Arc<dyn crate::core::memtable_predicate_extractor::MemTablePredicateExtractor>,
         > = match tbl.meta().name.o.to_ascii_uppercase().as_str() {
+            tidb_infoschema::cluster::ClusterTableSlowLog => {
+                let mut ex = SlowQueryExtractor::with_explain_ctx(
+                    self.sctx.vars.stmt_ctx().time_zone(),
+                    self.sctx.vars.fields.slow_query_file.clone(),
+                );
+                ex.desc = tbl_scan.get_desc();
+                if !self.ranges.is_empty() {
+                    ex.build_time_range_from_key_range(&self.ranges)?;
+                }
+                Some(Arc::new(ex))
+            }
             ClusterTableStatementsSummary | ClusterTableStatementsSummaryHistory => {
                 Some(Arc::new(StatementsSummaryExtractor::default()))
             }
@@ -762,5 +773,72 @@ mod tests {
             assert_tree_has_stats(&stream_agg),
             "expected inject_extra_projection to insert a PhysicalProjection for StreamAgg(COUNT(ID + 1))"
         );
+    }
+
+    #[tokio::test]
+    async fn pb_to_table_scan_attaches_slow_query_extractor_with_desc_and_ranges() {
+        let is = test_infoschema().await;
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        let ctx = PlanCtx::new(
+            &mut vars,
+            tidb_sessionctx::exprstatic::new_expr_context(vec![]),
+        );
+        let tbl = is
+            .table_by_name_resident(
+                &tidb_parser::model::CIStr::new("information_schema"),
+                &tidb_parser::model::CIStr::new("CLUSTER_SLOW_QUERY"),
+            )
+            .expect("CLUSTER_SLOW_QUERY lookup")
+            .expect("CLUSTER_SLOW_QUERY exists");
+        let tid = tbl.meta().id;
+
+        let mut ts_pb = TableScan::default();
+        ts_pb.set_table_id(tid);
+        ts_pb.set_desc(true);
+        let mut c0 = PbColInfo::default();
+        c0.set_column_id(1); // INSTANCE
+        let mut c1 = PbColInfo::default();
+        c1.set_column_id(2); // Time
+        ts_pb.set_columns(vec![c0, c1].into());
+        let mut e_scan = tipb::Executor::default();
+        e_scan.set_tp(ExecType::TypeTableScan);
+        e_scan.set_tbl_scan(ts_pb);
+
+        let encode_dt_key = |y: isize, m: isize, d: isize, hh: isize| -> Vec<u8> {
+            let t = tidb_types::time::new_time(
+                tidb_types::time::from_date(y, m, d, hh, 0, 0, 0),
+                tidb_base::mysql::TypeDatetime,
+                tidb_types::fsp::MaxFsp,
+            );
+            let mut enc = Vec::new();
+            tidb_codec::codec::encode_key(
+                &tidb_base::gostd::time::utc(),
+                &mut enc,
+                &[tidb_types::datum::new_time_datum(t)],
+            )
+            .unwrap();
+            let h = tidb_kv::key::new_common_handle(enc).unwrap();
+            tidb_tablecodec::encode_record_key(
+                &tidb_tablecodec::gen_table_record_prefix(tid),
+                &tidb_kv::key::Handle::Common(Arc::new(h)),
+            )
+            .0
+        };
+        let ranges = vec![(encode_dt_key(2024, 6, 1, 1), encode_dt_key(2024, 6, 1, 2))];
+
+        let mut bp = new_pb_plan_builder(&ctx, &is, ranges);
+        let plan = bp.build(&[e_scan]).unwrap();
+        let mem = plan
+            .as_any()
+            .downcast_ref::<PhysicalMemTable>()
+            .expect("PhysicalMemTable");
+        let ex = mem
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<SlowQueryExtractor>())
+            .expect("SlowQueryExtractor attached");
+        assert!(ex.desc);
+        assert!(ex.enable);
+        assert_eq!(ex.time_ranges.len(), 1);
     }
 }

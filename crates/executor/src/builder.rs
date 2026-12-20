@@ -3842,13 +3842,15 @@ pub async fn build_no_range_table_reader(
 /// Allows `TIFLASH_REPLICA` (`DDLOwner` forwarding) and all ported `AllTiDB` `CLUSTER_*`
 /// memory tables (`CLUSTER_PROCESSLIST`, `CLUSTER_TRX_SUMMARY`, `CLUSTER_MEMORY_USAGE`,
 /// `CLUSTER_MEMORY_USAGE_OPS_HISTORY`, `CLUSTER_STATEMENTS_SUMMARY*`, `CLUSTER_TIDB_TRX`,
-/// `CLUSTER_DEADLOCKS`). Blocks `CLUSTER_TIDB_INDEX_USAGE` as permanently `X` (spec §6.2) and
-/// keeps `CLUSTER_SLOW_QUERY` blocked before `open()` until `slow_query.go` is ported.
-// glue: pre-open ClusterTable execution whitelist until CLUSTER_SLOW_QUERY lands (blocked-by:D12.13)
+/// Pre-open whitelist for `ClusterTable` execution (`TIFLASH_REPLICA`, `CLUSTER_SLOW_QUERY`,
+/// and the 10 ported `AllTiDB` tables). Only `CLUSTER_TIDB_INDEX_USAGE` remains permanently `X`
+/// (spec §6.2).
+// glue: pre-open ClusterTable execution guard (CLUSTER_TIDB_INDEX_USAGE permanently X)
 fn check_cluster_table_execution_supported(table_name: &str) -> Result<(), Error> {
     use tidb_infoschema::cluster as cl;
     const SUPPORTED: &[&str] = &[
         cl::TABLE_TI_FLASH_REPLICA,
+        cl::ClusterTableSlowLog,
         cl::ClusterTableProcesslist,
         cl::ClusterTableTrxSummary,
         cl::ClusterTableMemoryUsage,
@@ -3871,9 +3873,9 @@ fn check_cluster_table_execution_supported(table_name: &str) -> Result<(), Error
             "cluster table `CLUSTER_TIDB_INDEX_USAGE` (pkg/statistics/handle/usage/indexusage is permanently X)",
         ));
     }
-    Err(blocked(
-        "D12.13",
-        &format!("cluster table `{table_name}` execution awaits slow_query port"),
+    Err(tidb_base::errors::errorf(
+        "unsupported cluster table `%v`",
+        &[tidb_base::gofmt::Arg::from(table_name.to_owned())],
     ))
 }
 
@@ -9714,6 +9716,8 @@ mod tests {
         for allowed in [
             "TIFLASH_REPLICA",
             "tiflash_replica",
+            "CLUSTER_SLOW_QUERY",
+            "cluster_slow_query",
             "CLUSTER_PROCESSLIST",
             "cluster_memory_usage",
             "CLUSTER_MEMORY_USAGE_OPS_HISTORY",
@@ -9726,19 +9730,14 @@ mod tests {
         ] {
             assert!(
                 check_cluster_table_execution_supported(allowed).is_ok(),
-                "{allowed} must be allowed in CSD8c"
+                "{allowed} must be allowed"
             );
         }
-        for (name, expected_block) in [
-            ("CLUSTER_SLOW_QUERY", "D12.13"),
-            ("CLUSTER_TIDB_INDEX_USAGE", "X"),
-        ] {
-            let err = check_cluster_table_execution_supported(name).unwrap_err();
-            assert_eq!(
-                tidb_base::blocked::blocked_by(&err),
-                Some(expected_block),
-                "{name}: {err}"
-            );
-        }
+        let err = check_cluster_table_execution_supported("CLUSTER_TIDB_INDEX_USAGE").unwrap_err();
+        assert_eq!(
+            tidb_base::blocked::blocked_by(&err),
+            Some("X"),
+            "CLUSTER_TIDB_INDEX_USAGE: {err}"
+        );
     }
 }

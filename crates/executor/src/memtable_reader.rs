@@ -31,7 +31,7 @@ use tidb_chunk::mutrow::mut_row_from_types;
 use tidb_execdetails::execdetails::RuntimeStats;
 use tidb_infoschema::cluster::{
     ClusterTableDeadlocks, ClusterTableMemoryUsage, ClusterTableMemoryUsageOpsHistory,
-    ClusterTableProcesslist, ClusterTableTiDBTrx, ClusterTableTrxSummary,
+    ClusterTableProcesslist, ClusterTableSlowLog, ClusterTableTiDBTrx, ClusterTableTrxSummary,
 };
 use tidb_infoschema::memtables::{
     TableAnalyzeStatus, TableAttributes, TableCharacterSets, TableCheckConstraints,
@@ -42,12 +42,12 @@ use tidb_infoschema::memtables::{
     TableDeadlocks, TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
     TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions, TablePlacementPolicies,
     TableProcesslist, TableProfiling, TableReferConst, TableResourceGroups, TableRunawayWatches,
-    TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics, TableStorageStats,
-    TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions,
-    TableTiDBHotRegionsHistory, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
-    TableTiFlashIndexes, TableTiFlashSegments, TableTiFlashTables, TableTiKVRegionPeers,
-    TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes,
-    TableUserPrivileges, TableVariablesInfo, TableViews,
+    TableSchemaPrivileges, TableSchemata, TableSequences, TableSlowQuery, TableStatistics,
+    TableStorageStats, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
+    TableTiDBHotRegions, TableTiDBHotRegionsHistory, TableTiDBIndexes, TableTiDBServersInfo,
+    TableTiDBTrx, TableTiFlashIndexes, TableTiFlashSegments, TableTiFlashTables,
+    TableTiKVRegionPeers, TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary,
+    TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
 };
 use tidb_kv::diag::{DiagLogMessage, DiagLogStream, DiagSearchLogRequest};
 use tidb_memory::tracker::new_tracker;
@@ -55,7 +55,8 @@ use tidb_model::{ColumnInfo, TableInfo};
 use tidb_planner::PhysicalPlan;
 use tidb_planner::core::memtable_predicate_extractor::{
     ClusterLogTableExtractor, ClusterTableExtractor, HotRegionsHistoryTableExtractor,
-    TableStorageStatsExtractor, TiFlashSystemTableExtractor, TikvRegionPeersExtractor,
+    SlowQueryExtractor, TableStorageStatsExtractor, TiFlashSystemTableExtractor,
+    TikvRegionPeersExtractor,
 };
 use tidb_planner::core::physical_plans::PhysicalMemTable;
 use tidb_sessionctx::stmtctx::StatementContext;
@@ -86,6 +87,7 @@ use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor_v2,
 };
 use crate::show_ddl_jobs::DDLJobRetriever;
+use crate::slow_query::{SlowQueryExtractInput, SlowQueryRetriever, SlowQuerySessionInput};
 use crate::stmtsummary::{
     DummyRetriever, StmtSummaryRetriever, build_stmt_summary_retriever_from_plan,
     is_stmt_summary_table,
@@ -138,6 +140,8 @@ pub(crate) enum Retriever {
     ClusterServerInfo(Box<ClusterServerInfoRetriever>),
     /// `clusterLogRetriever` (`D12.13` `CSD7a`: `INFORMATION_SCHEMA.CLUSTER_LOG`).
     ClusterLog(Box<ClusterLogRetriever>),
+    /// `slowQueryRetriever` (`D14.2` `O-3a`/`O-3b`: `SLOW_QUERY` / `CLUSTER_SLOW_QUERY`).
+    SlowQuery(Box<SlowQueryRetriever>),
     /// Test-only retriever double for verifying `MemTableReaderExec.Close` stats registration.
     #[cfg(test)]
     CustomStats {
@@ -149,7 +153,7 @@ pub(crate) enum Retriever {
 
 impl Retriever {
     // glue: memTableRetriever.close dispatch
-    fn close(&mut self) -> Result<(), Error> {
+    async fn close(&mut self) -> Result<(), Error> {
         match self {
             Retriever::Dummy(_)
             | Retriever::StmtSummary(_)
@@ -165,6 +169,7 @@ impl Retriever {
             | Retriever::HotRegionsHistory(_)
             | Retriever::ClusterServerInfo(_) => DummyCloser.close(),
             Retriever::ClusterLog(r) => r.close(),
+            Retriever::SlowQuery(r) => r.close().await,
             #[cfg(test)]
             Retriever::CustomStats {
                 closed, close_err, ..
@@ -195,6 +200,7 @@ impl Retriever {
             | Retriever::HotRegionsHistory(_)
             | Retriever::ClusterServerInfo(_) => DummyCloser.get_runtime_stats(),
             Retriever::ClusterLog(r) => r.get_runtime_stats(),
+            Retriever::SlowQuery(r) => r.get_runtime_stats(),
             #[cfg(test)]
             Retriever::CustomStats { stats, .. } => stats.as_ref().map(|s| s.clone_stats()),
         }
@@ -928,6 +934,64 @@ pub async fn build_mem_table(
         }));
     }
 
+    if v.table.name.o.eq_ignore_ascii_case(TableSlowQuery)
+        || v.table.name.o.eq_ignore_ascii_case(ClusterTableSlowLog)
+    {
+        if sctx.txn_valid_and_internal().0 {
+            sctx.activate_txn().await?;
+        }
+        let need_instance = v.table.name.o.eq_ignore_ascii_case(ClusterTableSlowLog);
+        let plan_ctx = sctx.get_plan_ctx();
+        let has_process_priv = tidb_planner::core::logical_plan_builder::has_priv(
+            plan_ctx.privilege_manager.as_deref(),
+            &sctx.get_session_vars().active_roles,
+            mysql::ProcessPriv,
+        );
+        let mem_tracker = new_tracker(v.id() as isize, -1);
+        if let Some(stmt_tracker) = sctx.get_session_vars().stmt_ctx().mem_tracker.as_ref() {
+            let _ = mem_tracker.attach_to(stmt_tracker);
+        }
+        let session_input = SlowQuerySessionInput::from_session(
+            sctx,
+            has_process_priv,
+            need_instance,
+            Some(mem_tracker),
+        )?;
+        let extract_input = v
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<SlowQueryExtractor>())
+            .map(|ex| SlowQueryExtractInput {
+                skip_request: ex.skip_request,
+                time_ranges: ex
+                    .time_ranges
+                    .iter()
+                    .map(|tr| (tr.start_time.clone(), tr.end_time.clone()))
+                    .collect(),
+                enable: ex.enable,
+                desc: ex.desc,
+            })
+            .unwrap_or_default();
+        let retriever = Retriever::SlowQuery(Box::new(SlowQueryRetriever::new(
+            Arc::clone(&v.table),
+            v.columns.clone(),
+            extract_input,
+            session_input,
+        )));
+        let vars = sctx.get_session_vars();
+        return Ok(Box::new(MemTableReaderExec {
+            base: new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            table: Arc::clone(&v.table),
+            retriever,
+        }));
+    }
+
     // glue: blocked-by:D12.13 (the retrievers of the other memory tables)
     Err(blocked("D12.13", "a memory table (buildMemTable)"))
 }
@@ -970,6 +1034,7 @@ impl Executor for MemTableReaderExec {
             Retriever::ClusterServerInfo(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
             Retriever::ClusterLog(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
             Retriever::ClusterConfig(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
+            Retriever::SlowQuery(r) => r.retrieve(ctx).await?,
             #[cfg(test)]
             Retriever::CustomStats { .. } => Vec::new(),
         };
@@ -992,10 +1057,10 @@ impl Executor for MemTableReaderExec {
     }
 
     /// Close implements the Executor Close interface (`pkg/executor/memtable_reader.go:157-162`).
-    // go: MemTableReaderExec.Close L2 (registers retriever runtime stats via BaseExecutorV2 stmt_ctx before closing retriever, N2)
+    // go: MemTableReaderExec.Close L2 (registers retriever runtime stats via BaseExecutorV2 stmt_ctx after closing retriever so worker stats are final, N2)
     async fn close(&mut self) -> Result<(), Error> {
+        let res = self.retriever.close().await;
         let stats = self.retriever.get_runtime_stats();
-        let res = self.retriever.close();
         if let Some(stats) = stats
             && self.runtime_stats().is_some()
             && let Some(coll) = self
