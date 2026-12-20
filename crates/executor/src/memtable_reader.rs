@@ -935,9 +935,9 @@ pub async fn build_mem_table(
     }
 
     // Defense in depth: precheck (D06.6) and extractor (D10.11) stop unported Prometheus
-    // metrics/inspection tables earlier; keep this temporary D12.13 catch-all pending owner
-    // decision on the remaining 74 metrics_reader / inspection_* functions.
-    Err(blocked("D12.13", "a memory table (buildMemTable)"))
+    // metrics/inspection tables earlier; remaining 74 metrics_reader / inspection_* functions
+    // are tracked in follow-up block D12.15 (owner Option B, DM card 6050facb).
+    Err(blocked("D12.15", "a memory table (buildMemTable)"))
 }
 
 #[async_trait]
@@ -3843,7 +3843,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn d1213_closeout_build_mem_table_routes_slow_query_to_d142_and_metrics_to_d1213() {
+    async fn d1213_closeout_build_mem_table_routes_slow_query_to_d142_and_metrics_to_d1215() {
         use tidb_parser::model::CIStr;
         let mut sctx = crate::adapter::tests::MockSession::new(1);
         for (table_name, expected_block) in [
@@ -3851,10 +3851,10 @@ mod tests {
             ("slow_query", "D14.2"),
             (ClusterTableSlowLog, "D14.2"),
             ("cluster_slow_query", "D14.2"),
-            ("INSPECTION_RULES", "D12.13"),
-            ("INSPECTION_SUMMARY", "D12.13"),
-            ("INSPECTION_RESULT", "D12.13"),
-            ("METRICS_SUMMARY", "D12.13"),
+            ("INSPECTION_RULES", "D12.15"),
+            ("INSPECTION_SUMMARY", "D12.15"),
+            ("INSPECTION_RESULT", "D12.15"),
+            ("METRICS_SUMMARY", "D12.15"),
         ] {
             let table = TableInfo {
                 name: CIStr::new(table_name),

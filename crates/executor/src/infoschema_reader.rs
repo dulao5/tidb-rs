@@ -5203,7 +5203,7 @@ pub(crate) struct DataLockWaitsTableRetriever {
     batch_size: usize,
 }
 
-// glue: DATA_LOCK_WAITS resolving_locks is empty until client-rust exposes LockResolver.Resolving() (#1264, blocked-by:D12.13)
+// glue: DATA_LOCK_WAITS resolving_locks is empty until client-rust exposes LockResolver.Resolving() (#1264, blocked-by:D12.15)
 fn fetch_resolving_locks() -> Vec<DiagResolvingLock> {
     Vec::new()
 }
@@ -5493,7 +5493,7 @@ impl DataLockWaitsTableRetriever {
     ///   fans out any missing digests to `CLUSTER_STATEMENTS_SUMMARY` /
     ///   `CLUSTER_STATEMENTS_SUMMARY_HISTORY` across `AllTiDB` via `kv.TiDB` `CmdCop`.
     /// - `resolving_locks` is empty until `client-rust` exposes `LockResolver.Resolving()`
-    ///   (#1264, tracked via `blocked-by:D12.13` in `fetch_resolving_locks`).
+    ///   (#1264, tracked via `blocked-by:D12.15` in `fetch_resolving_locks`).
     // go: dataLockWaitsTableRetriever.retrieve L2 (R99/#1254 batch-sliced digest decode avoids >1024 OOB panic; cross-node digest lookup via AllTiDB CmdCop; resolving_locks tracked in #1264)
     pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
         let _ = &self.table;
