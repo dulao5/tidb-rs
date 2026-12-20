@@ -116,8 +116,8 @@ pub fn ast_is_read_only(node: &Stmt) -> Result<bool, Error> {
         // (controls strict-mode TiFlash filtering and read-only mode rejection).
         Stmt::Trace(_) => Ok(false),
         Stmt::Unported(_) => Err(blocked(
-            "D02.2",
-            "IsReadOnly of a statement the Rust AST does not have",
+            "D09.15",
+            "IsReadOnly of an unported statement (primarily DML/DDL write path)",
         )),
         _ => Ok(false),
     }
@@ -161,10 +161,7 @@ fn set_opr_node_is_read_only(sel: &SetOprNode) -> Result<bool, Error> {
             }
             Ok(true)
         }
-        SetOprNode::Unported(_) => Err(blocked(
-            "D02.2",
-            "IsReadOnly of a set operation operand the Rust AST does not have",
-        )),
+        SetOprNode::Unported(_) => Err(Error::plain("internal: unported SetOprNode")),
     }
 }
 
@@ -279,9 +276,9 @@ fn optimize_stmt_with_binding(
 ) -> Result<(OptimizedPlan, NameSlice), Error> {
     if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
         // debugtrace.EnterContextCommon(pctx); defer debugtrace.LeaveContextCommon(pctx)
-        // glue: blocked-by:D02.2 (the optimizer debug trace is only switched on by PLAN REPLAYER, not in the Rust AST)
+        // glue: blocked-by:D14.3 (the optimizer debug trace is only switched on by PLAN REPLAYER / TRACE PLAN TARGET='debug')
         return Err(blocked(
-            "D02.2",
+            "D14.3",
             "the optimizer debug trace (PLAN REPLAYER)",
         ));
     }
@@ -929,9 +926,9 @@ pub fn optimize(
     is: &dyn InfoSchemaLookup,
 ) -> Result<(PhysicalPlanRef, NameSlice, f64), Error> {
     if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
-        // glue: blocked-by:D02.2 (the optimizer debug trace is only switched on by PLAN REPLAYER, not in the Rust AST)
+        // glue: blocked-by:D14.3 (the optimizer debug trace is only switched on by PLAN REPLAYER / TRACE PLAN TARGET='debug')
         return Err(blocked(
-            "D02.2",
+            "D14.3",
             "the optimizer debug trace (PLAN REPLAYER)",
         ));
     }

@@ -527,9 +527,9 @@ pub fn do_optimize_plan(
 ) -> Result<(PhysicalPlanRef, f64), Error> {
     if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
         // debugtrace.EnterContextCommon(sctx); defer debugtrace.LeaveContextCommon(sctx)
-        // glue: blocked-by:D02.2 (the optimizer debug trace is only switched on by PLAN REPLAYER, not in the Rust AST)
+        // glue: blocked-by:D14.3 (the optimizer debug trace is only switched on by PLAN REPLAYER / TRACE PLAN TARGET='debug')
         return Err(blocked(
-            "D02.2",
+            "D14.3",
             "the optimizer debug trace (PLAN REPLAYER)",
         ));
     }
@@ -538,11 +538,11 @@ pub fn do_optimize_plan(
 }
 
 /// refineCETrace will adjust the content of CETrace. The cardinality estimation trace is
-/// only switched on by `TRACE PLAN TARGET = 'estimation'`, which the Rust AST does not have.
-// glue: stub of refineCETrace, blocked-by:D02.2 (the cardinality estimation trace is only switched on by TRACE PLAN, not in the Rust AST)
+/// only switched on by `TRACE PLAN TARGET = 'estimation'`, owned by D14.2 observability.
+// glue: stub of refineCETrace, blocked-by:D14.2 (the cardinality estimation trace is only switched on by TRACE PLAN TARGET='estimation')
 fn refine_ce_trace() -> Result<(), Error> {
     Err(blocked(
-        "D02.2",
+        "D14.2",
         "the cardinality estimation trace (TRACE PLAN)",
     ))
 }
@@ -1333,9 +1333,9 @@ pub fn logical_optimize_test(
 // go: logicalOptimize L1 [M-CTX]
 pub fn logical_optimize(ctx: &mut PlanCtx<'_>, flag: u64, logic: PlanId) -> Result<PlanId, Error> {
     if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
-        // glue: blocked-by:D02.2 (the optimizer debug trace is only switched on by PLAN REPLAYER, not in the Rust AST)
+        // glue: blocked-by:D14.3 (the optimizer debug trace is only switched on by PLAN REPLAYER / TRACE PLAN TARGET='debug')
         return Err(blocked(
-            "D02.2",
+            "D14.3",
             "the optimizer debug trace (PLAN REPLAYER)",
         ));
     }
@@ -1417,9 +1417,9 @@ pub fn physical_optimize(
     plan_counter: &mut i64,
 ) -> Result<(PhysicalPlanRef, f64), Error> {
     if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
-        // glue: blocked-by:D02.2 (the optimizer debug trace is only switched on by PLAN REPLAYER, not in the Rust AST)
+        // glue: blocked-by:D14.3 (the optimizer debug trace is only switched on by PLAN REPLAYER / TRACE PLAN TARGET='debug')
         return Err(blocked(
-            "D02.2",
+            "D14.3",
             "the optimizer debug trace (PLAN REPLAYER)",
         ));
     }

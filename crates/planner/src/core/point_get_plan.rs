@@ -2392,9 +2392,7 @@ const HintForceIndex: &str = "force_index";
 
 /// indexIsAvailableByHints checks whether this index is filtered by these specified index hints.
 /// idxInfo is PK if it's nil.
-///
-/// An index hint the AST does not model (`unported`) remains a boundary stub (`blocked-by:D02.2`).
-// go: indexIsAvailableByHints L2 (unported IndexHint forms remain blocked-by:D02.2)
+// go: indexIsAvailableByHints L1
 fn index_is_available_by_hints(
     current_db: &str,
     db_name: &str,
@@ -2403,10 +2401,6 @@ fn index_is_available_by_hints(
     tbl_hints: &[ast::TableOptimizerHint],
     idx_hints: &[IndexHint],
 ) -> Result<bool, Error> {
-    if idx_hints.iter().any(|h| h.unported.is_some()) {
-        return Err(blocked("D02.2", "an index hint the AST does not model"));
-    }
-
     // Handle *ast.TableOptimizerHint, which is from the comment style hint in the SQL.
     // In normal planner code path, it's processed by ParsePlanHints() + getPossibleAccessPaths().
     // ParsePlanHints() converts the use/force/ignore index hints in []*ast.TableOptimizerHint into *ast.IndexHint, and

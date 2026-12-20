@@ -4611,9 +4611,9 @@ impl Session {
     /// `ADMIN FLUSH <scope> PLAN_CACHE` (Go: a `SimpleExec` statement): the statement context
     /// is reset as for every statement (`ResetContextOfStmt`), then
     /// `executeAdminFlushPlanCache` runs on the session's variables and the instance plan
-    /// cache (the plan-cache exception A3, decision 8). The parser has no ADMIN AST yet
-    /// (D02.2): the caller passes the scope it read from the statement.
-    // glue: the SimpleExec of ADMIN FLUSH ... PLAN_CACHE (the ADMIN AST is D02.2)
+    /// cache (the plan-cache exception A3, decision 8). `ADMIN FLUSH ... PLAN_CACHE` is not
+    /// yet typed in `Stmt::Admin`, so the caller passes the scope it read from the statement.
+    // glue: the SimpleExec of ADMIN FLUSH ... PLAN_CACHE (untyped AdminStmt alternative)
     pub fn admin_flush_plan_cache(
         &mut self,
         stmt: &ast::Stmt,
@@ -4782,8 +4782,8 @@ impl Session {
         self.core.sctx.vars.start_time = tidb_base::gostd::time::now();
         self.core.sctx.start_time = Some(Instant::now());
 
-        // Write DML statements are still `Stmt::Unported` in the Rust AST (D02.2), so
-        // `reset_context_of_stmt` would otherwise fail with `blocked-by:D02.2` before reaching
+        // Write DML statements are still `Stmt::Unported` in the Rust AST (D09.15), so
+        // `reset_context_of_stmt` would otherwise fail with `blocked-by:D09.15` before reaching
         // `validate_statement_in_txn`. Enforce N11 D8 (1792) up front for unported write DML,
         // after the staleness check, as below (D05.4 stale read spec §7.2 item 1).
         if matches!(stmt_node, ast::Stmt::Unported(_)) {
@@ -6019,8 +6019,8 @@ pub fn is_read_only_txn_write_or_lock(stmt: &ast::Stmt, vars: &SessionVars) -> b
 
 /// `validateStatementInTxn`: rejects DML writes and locking reads inside an active or
 /// `autocommit=0` read-only transaction with 1792 (`ErrCantExecuteInReadOnlyTransaction`, N11 D8).
-/// (`IMPORT INTO` is not in the Rust AST.)
-// glue: stub of session.validateStatementInTxn, blocked-by:D02.2 (ast.ImportIntoStmt; enforces N11 D8 1792 for writes and locking reads)
+/// (`IMPORT INTO` is owned by Go / D09.17.)
+// glue: stub of session.validateStatementInTxn, blocked-by:D09.17 (ast.ImportIntoStmt; enforces N11 D8 1792 for writes and locking reads)
 fn validate_statement_in_txn(vars: &SessionVars, node: &ast::Stmt) -> Result<(), Error> {
     if (vars.in_txn() || !vars.is_autocommit()) && is_read_only_txn_write_or_lock(node, vars) {
         return Err(tidb_sessiontxn::isolation::err_read_only_txn());
