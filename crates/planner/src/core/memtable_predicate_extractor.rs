@@ -750,6 +750,15 @@ impl ExtractHelper {
         uint64s
     }
 
+    /// `extractHelper.convertToTime` (`memtable_predicate_extractor.go:676-681`).
+    // go: extractHelper.convertToTime L1
+    pub fn convert_to_time(&self, t: i64) -> gotime::Time {
+        if t == 0 || t == i64::MAX {
+            return gotime::now();
+        }
+        gotime::unix(0, t)
+    }
+
     /// `extractHelper.convertToBoolSlice` (`memtable_predicate_extractor.go:683-699`).
     // go: extractHelper.convertToBoolSlice L1
     pub fn convert_to_bool_slice(&self, uint64_slice: &[u64]) -> Vec<bool> {
@@ -1659,6 +1668,188 @@ impl MemTablePredicateExtractor for ClusterLogTableExtractor {
     }
 }
 
+/// Time range extracted for `INFORMATION_SCHEMA.SLOW_QUERY` / `CLUSTER_SLOW_QUERY`
+/// (`memtable_predicate_extractor.go:1295-1298`).
+#[derive(Clone, Debug)]
+pub struct SlowQueryTimeRange {
+    pub start_time: gotime::Time,
+    pub end_time: gotime::Time,
+}
+
+/// `SlowQueryExtractor` extracts time-range predicates and coprocessor key ranges for
+/// `INFORMATION_SCHEMA.SLOW_QUERY` and `CLUSTER_SLOW_QUERY`
+/// (`memtable_predicate_extractor.go:1281-1385, 1438-1452`).
+#[derive(Clone, Debug, Default)]
+pub struct SlowQueryExtractor {
+    pub helper: ExtractHelper,
+    pub skip_request: bool,
+    pub time_ranges: Vec<SlowQueryTimeRange>,
+    /// When true, the executor prunes slow-log files and rows by `time_ranges`.
+    pub enable: bool,
+    /// When true, scan slow-log files and blocks in reverse chronological order.
+    pub desc: bool,
+    explain_tz: Option<Arc<Location>>,
+    explain_slow_query_file: Option<String>,
+}
+
+impl SlowQueryExtractor {
+    /// Construct a `SlowQueryExtractor` with captured explain context (N2: `PhysicalMemTable`
+    /// does not retain `SessionContext`).
+    // glue: N2 explain-context capture for SlowQueryExtractor.ExplainInfo
+    pub fn with_explain_ctx(tz: Arc<Location>, slow_query_file: String) -> Self {
+        Self {
+            explain_tz: Some(tz),
+            explain_slow_query_file: Some(slow_query_file),
+            ..Self::default()
+        }
+    }
+
+    /// `SlowQueryExtractor.setTimeRange` (`memtable_predicate_extractor.go:1315-1336`).
+    // go: SlowQueryExtractor.setTimeRange L1
+    pub fn set_time_range(&mut self, start: i64, end: i64) {
+        if start == 0 && end == 0 {
+            return;
+        }
+        let start_time = if start != 0 {
+            self.helper.convert_to_time(start)
+        } else {
+            tidb_types::time::MinDatetime.go_time(&gotime::utc()).0
+        };
+        let end_time = if end != 0 {
+            self.helper.convert_to_time(end)
+        } else {
+            tidb_types::time::MaxDatetime.go_time(&gotime::utc()).0
+        };
+        self.time_ranges.push(SlowQueryTimeRange {
+            start_time,
+            end_time,
+        });
+        self.enable = true;
+    }
+
+    /// `SlowQueryExtractor.buildTimeRangeFromKeyRange` (`memtable_predicate_extractor.go:1338-1351`).
+    // go: SlowQueryExtractor.buildTimeRangeFromKeyRange L1
+    pub fn build_time_range_from_key_range(
+        &mut self,
+        key_ranges: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<(), Error> {
+        for (start, end) in key_ranges {
+            let start_time = self.decode_bytes_to_time(start)?;
+            let end_time = self.decode_bytes_to_time(end)?;
+            self.set_time_range(start_time, end_time);
+        }
+        Ok(())
+    }
+
+    /// `SlowQueryExtractor.decodeBytesToTime` (`memtable_predicate_extractor.go:1353-1362`).
+    // go: SlowQueryExtractor.decodeBytesToTime L1
+    fn decode_bytes_to_time(&self, bs: &[u8]) -> Result<i64, Error> {
+        if bs.len() >= tidb_tablecodec::RecordRowKeyLen {
+            let Ok(handle) = tidb_tablecodec::decode_row_key(bs) else {
+                return Ok(0);
+            };
+            return self.decode_to_time(&handle);
+        }
+        Ok(0)
+    }
+
+    /// `SlowQueryExtractor.decodeToTime` (`memtable_predicate_extractor.go:1364-1385`).
+    // go: SlowQueryExtractor.decodeToTime L1
+    fn decode_to_time(&self, handle: &tidb_kv::key::Handle) -> Result<i64, Error> {
+        let tp = new_field_type(mysql::TypeDatetime);
+        let mut chk = tidb_chunk::chunk::new_chunk_with_capacity(std::slice::from_ref(&tp), 1);
+        let mut coder = tidb_codec::codec::new_decoder(&mut chk, gotime::utc());
+        let encoded = handle.encoded_col(0);
+        coder.decode_one(encoded.as_ref(), 0, &tp)?;
+        let datum = chk.get_row(0).get_datum(0, &tp);
+        let mt = datum.get_mysql_time();
+        let go_t = gotime::date(
+            mt.year() as i64,
+            mt.month() as i64,
+            mt.day() as i64,
+            mt.hour() as i64,
+            mt.minute() as i64,
+            mt.second() as i64,
+            (mt.microsecond() as i64) * 1000,
+            &gotime::utc(),
+        );
+        Ok(go_t
+            .unix()
+            .wrapping_mul(gotime::SECOND)
+            .wrapping_add(go_t.nanosecond()))
+    }
+}
+
+impl MemTablePredicateExtractor for SlowQueryExtractor {
+    /// `SlowQueryExtractor.Extract` (`memtable_predicate_extractor.go:1301-1313`).
+    // go: SlowQueryExtractor.Extract L1
+    fn extract(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+    ) -> Result<Vec<ExprRef>, Error> {
+        let tz = ctx.vars.stmt_ctx().time_zone();
+        self.explain_tz = Some(Arc::clone(&tz));
+        self.explain_slow_query_file = Some(ctx.vars.fields.slow_query_file.clone());
+        let (remained, start_time, end_time) = self
+            .helper
+            .extract_time_range(ctx, schema, names, predicates, "time", &tz);
+        self.set_time_range(start_time, end_time);
+        self.skip_request = self.enable
+            && self.time_ranges[0]
+                .start_time
+                .after(&self.time_ranges[0].end_time);
+        if self.skip_request {
+            return Ok(Vec::new());
+        }
+        Ok(remained)
+    }
+
+    /// `SlowQueryExtractor.ExplainInfo` (`memtable_predicate_extractor.go:1439-1452`).
+    // go: SlowQueryExtractor.ExplainInfo L2 (uses StmtCtx time zone and SlowQueryFile captured at build/Extract, N2)
+    fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
+        if self.skip_request {
+            return "skip_request: true".to_owned();
+        }
+        if !self.enable {
+            let slow_file = self.explain_slow_query_file.as_deref().unwrap_or("");
+            return format!("only search in the current '{slow_file}' file");
+        }
+        let tz = self.explain_tz.clone().unwrap_or_else(gotime::local);
+        let start_time = self.time_ranges[0].start_time.in_loc(&tz);
+        let end_time = self.time_ranges[0].end_time.in_loc(&tz);
+        let start_s = tidb_types::time::new_time(
+            tidb_types::time::from_go_time(&start_time),
+            mysql::TypeDatetime,
+            tidb_types::fsp::MaxFsp,
+        )
+        .string();
+        let end_s = tidb_types::time::new_time(
+            tidb_types::time::from_go_time(&end_time),
+            mysql::TypeDatetime,
+            tidb_types::fsp::MaxFsp,
+        )
+        .string();
+        format!(
+            "start_time:{}, end_time:{}",
+            String::from_utf8_lossy(&start_s),
+            String::from_utf8_lossy(&end_s),
+        )
+    }
+
+    // glue: M-IFACE
+    fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor> {
+        Box::new(self.clone())
+    }
+
+    // glue: M-IFACE
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2360,5 +2551,141 @@ mod tests {
         assert!(rem_rp_skip.is_empty());
         assert!(ex_rp_skip.skip_request);
         assert_eq!(ex_rp_skip.explain_info(&dummy_plan), "skip_request:true");
+    }
+
+    #[test]
+    fn slow_query_extractor_extracts_time_ranges_key_ranges_and_explains() {
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        vars.fields.slow_query_file = "tidb-slow.log".to_owned();
+        let ctx = PlanCtx::new(
+            &mut vars,
+            tidb_sessionctx::exprstatic::new_expr_context(vec![]),
+        );
+        let bctx = tidb_sessionctx::exprstatic::new_expr_context(vec![]);
+        let dummy_plan = crate::core::physical_plans::PhysicalMemTable::default();
+
+        // Default disabled extractor explains the current slow_query_file.
+        let mut ex_empty = SlowQueryExtractor::with_explain_ctx(
+            ctx.vars.stmt_ctx().time_zone(),
+            ctx.vars.fields.slow_query_file.clone(),
+        );
+        assert_eq!(
+            ex_empty.explain_info(&dummy_plan),
+            "only search in the current 'tidb-slow.log' file"
+        );
+
+        let time_col = Arc::new(Column {
+            unique_id: 1,
+            ret_type: Arc::new(new_field_type(mysql::TypeTimestamp)),
+            ..Column::default()
+        });
+        let schema = new_schema(vec![Arc::clone(&time_col)]);
+        let names = vec![Arc::new(FieldName {
+            col_name: tidb_parser::model::CIStr::new("Time"),
+            ..FieldName::default()
+        })];
+        let t_expr: ExprRef = Arc::new(Expr::Column((*time_col).clone()));
+        let str_const = |s: &str| -> ExprRef {
+            Arc::new(Expr::Constant(Constant::new(
+                tidb_types::datum::new_string_datum(s),
+                new_field_type(mysql::TypeVarchar),
+            )))
+        };
+
+        let p_ge = new_function(
+            &*bctx,
+            ast::GE,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&t_expr), str_const("2024-06-01 01:00:00")],
+        )
+        .unwrap();
+        let p_le = new_function(
+            &*bctx,
+            ast::LE,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&t_expr), str_const("2024-06-01 02:00:00")],
+        )
+        .unwrap();
+        let rem = ex_empty
+            .extract(&ctx, &schema, &names, vec![p_ge, p_le])
+            .unwrap();
+        assert!(rem.is_empty());
+        assert!(ex_empty.enable);
+        assert!(!ex_empty.skip_request);
+        assert_eq!(ex_empty.time_ranges.len(), 1);
+        assert_eq!(
+            ex_empty.explain_info(&dummy_plan),
+            "start_time:2024-06-01 01:00:00.000000, end_time:2024-06-01 02:00:00.000000"
+        );
+
+        // Inverted bounds trigger `skip_request: true`.
+        let p_ge_hi = new_function(
+            &*bctx,
+            ast::GE,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&t_expr), str_const("2024-06-01 03:00:00")],
+        )
+        .unwrap();
+        let p_le_lo = new_function(
+            &*bctx,
+            ast::LE,
+            new_field_type(mysql::TypeTiny),
+            vec![t_expr, str_const("2024-06-01 01:00:00")],
+        )
+        .unwrap();
+        let mut ex_skip = SlowQueryExtractor::default();
+        let rem_skip = ex_skip
+            .extract(&ctx, &schema, &names, vec![p_ge_hi, p_le_lo])
+            .unwrap();
+        assert!(rem_skip.is_empty());
+        assert!(ex_skip.skip_request);
+        assert_eq!(ex_skip.explain_info(&dummy_plan), "skip_request: true");
+
+        // Key-range decoding (`CLUSTER_SLOW_QUERY` coprocessor pushdown).
+        let t_start = tidb_types::time::new_time(
+            tidb_types::time::from_date(2024, 6, 1, 1, 15, 0, 0),
+            mysql::TypeDatetime,
+            tidb_types::fsp::MaxFsp,
+        );
+        let t_end = tidb_types::time::new_time(
+            tidb_types::time::from_date(2024, 6, 1, 1, 45, 0, 500_000),
+            mysql::TypeDatetime,
+            tidb_types::fsp::MaxFsp,
+        );
+        let encode_dt_key = |t: tidb_types::time::Time| -> Vec<u8> {
+            let mut enc = Vec::new();
+            let d = tidb_types::datum::new_time_datum(t);
+            tidb_codec::codec::encode_key(&gotime::utc(), &mut enc, &[d]).unwrap();
+            let h = tidb_kv::key::new_common_handle(enc).unwrap();
+            tidb_tablecodec::encode_record_key(
+                &tidb_tablecodec::gen_table_record_prefix(1),
+                &tidb_kv::key::Handle::Common(Arc::new(h)),
+            )
+            .0
+        };
+        let mut ex_kr = SlowQueryExtractor::default();
+        ex_kr
+            .build_time_range_from_key_range(&[(encode_dt_key(t_start), encode_dt_key(t_end))])
+            .unwrap();
+        assert!(ex_kr.enable);
+        assert_eq!(ex_kr.time_ranges.len(), 1);
+        assert_eq!(
+            ex_kr.time_ranges[0]
+                .start_time
+                .in_loc(&gotime::utc())
+                .clock(),
+            (1, 15, 0)
+        );
+        assert_eq!(
+            ex_kr.time_ranges[0].end_time.in_loc(&gotime::utc()).clock(),
+            (1, 45, 0)
+        );
+        assert_eq!(
+            ex_kr.time_ranges[0]
+                .end_time
+                .in_loc(&gotime::utc())
+                .nanosecond(),
+            500_000_000
+        );
     }
 }

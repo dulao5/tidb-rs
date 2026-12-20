@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::mysql::{ParseToJSONFlag, TypeJSON};
 use tidb_expression::chunk_executor::{has_assign_set_var_func, has_get_set_var_func};
 use tidb_expression::constant::new_zero;
@@ -19,6 +18,7 @@ use tidb_expression::util::{
 use tidb_expression::{
     Column, CorrelatedColumn, Expr, ExprRef, Schema, column2_exprs, get_used_list, new_schema,
 };
+use tidb_observe::plancodec::id::type_string_to_physical_id;
 
 use crate::arena::PlanId;
 use crate::base::{self, LogicalKind, LogicalPlan, ReplaceMap};
@@ -224,11 +224,6 @@ impl LogicalProjection {
 
 // go-exception: EXC.B LogicalProjection.Hash64 (cascades base.HashEquals; D08.1 spec §4 item 2)
 // go-exception: EXC.B LogicalProjection.Equals (cascades base.HashEquals; D08.1 spec §4 item 2)
-// glue: stub of LogicalProjection.HashCode, blocked-by:D14.2 (plancodec.TypeStringToPhysicalID, util/plancodec)
-/// The boundary of the stubbed `LogicalProjection` functions above.
-pub fn projection_boundary(block: &str, what: &str) -> Error {
-    blocked(block, what)
-}
 
 impl LogicalPlan for LogicalProjection {
     crate::logical_plan_boilerplate!(Projection, producer);
@@ -506,12 +501,21 @@ impl LogicalPlan for LogicalProjection {
     }
 
     /// HashCode implements base.LogicalPlan.<0th> interface.
-    // glue: dispatch to the HashCode boundary stub above
+    // go: LogicalProjection.HashCode L1
     fn hash_code(&self) -> Result<Vec<u8>, Error> {
-        Err(projection_boundary(
-            "D14.2",
-            "plancodec.TypeStringToPhysicalID (LogicalProjection.HashCode)",
-        ))
+        // PlanType + SelectOffset + ExprNum + [Exprs]
+        // Expressions are commonly `Column`s, whose hashcode has the length 9, so
+        // we pre-alloc 10 bytes for each expr's hashcode.
+        let mut result = Vec::with_capacity(12 + self.exprs.len() * 10);
+        crate::util::misc::encode_int_as_uint32(&mut result, type_string_to_physical_id(self.tp()));
+        crate::util::misc::encode_int_as_uint32(&mut result, self.query_block_offset());
+        crate::util::misc::encode_int_as_uint32(&mut result, self.exprs.len() as isize);
+        for expr in &self.exprs {
+            let expr_hash_code = expr.hash_code();
+            crate::util::misc::encode_int_as_uint32(&mut result, expr_hash_code.len() as isize);
+            result.extend_from_slice(expr_hash_code);
+        }
+        Ok(result)
     }
 
     /// PredicatePushDown implements base.LogicalPlan.<1st> interface.

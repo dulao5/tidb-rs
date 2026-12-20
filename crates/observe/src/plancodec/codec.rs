@@ -8,9 +8,8 @@
 //!
 //! `BinaryPlanDiscardedEncoded` marks a binary plan the statements summary discards.
 //!
-//! Not ported: `DecodeNormalizedPlan` (no caller on the new stack).
 //! `DecodeBinaryPlan` lives in [`super::binary_plan_decode`].
-//! The pooled `planDecoder` is not kept (M-POOL): each `DecodePlan` call owns its decoder.
+//! The pooled `planDecoder` is not kept (M-POOL): each `DecodePlan` / `DecodeNormalizedPlan` call owns its decoder.
 
 // Constants keep their Go names (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
@@ -78,6 +77,20 @@ pub fn decode_plan(plan_string: &str) -> Result<Vec<u8>, Error> {
             Err(errors::new("DecodePlan panicked"))
         }
     }
+}
+
+/// `DecodeNormalizedPlan` decodes a normalized plan string (uncompressed, tab-separated lines)
+/// into a formatted plan tree without the header row.
+// go: DecodeNormalizedPlan L1 [M-POOL]
+pub fn decode_normalized_plan(plan_string: &str) -> Result<Vec<u8>, Error> {
+    if plan_string.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pd = PlanDecoder {
+        add_header: false,
+        ..PlanDecoder::default()
+    };
+    pd.build_plan_tree(plan_string.as_bytes())
 }
 
 /// `planDecoder`. The fields of a plan are Go strings (bytes).
@@ -593,6 +606,32 @@ pub(crate) mod tests {
         assert_eq!(
             decode_plan("!!!").unwrap_err().to_string(),
             "illegal base64 data at input byte 0"
+        );
+    }
+
+    #[test]
+    fn decode_normalized_plan_matches_go() {
+        assert_eq!(decode_normalized_plan("").unwrap(), b"");
+        let mut buf = String::new();
+        normalize_plan_node(
+            0,
+            super::super::id::TypeTableReader,
+            &encode_task_type_for_normalize(true, kv::TiKV),
+            "data:TableFullScan",
+            &mut buf,
+        );
+        normalize_plan_node(
+            1,
+            super::super::id::TypeTableFullScan,
+            &encode_task_type_for_normalize(false, kv::TiKV),
+            "table:t, keep order:false",
+            &mut buf,
+        );
+        let decoded = String::from_utf8(decode_normalized_plan(&buf).unwrap()).unwrap();
+        // No header row (addHeader = false); root + child tree indentation matches Go.
+        assert_eq!(
+            decoded,
+            "\tTableReader    \troot\tdata:TableFullScan\n\t└─TableFullScan\tcop \ttable:t, keep order:false"
         );
     }
 }

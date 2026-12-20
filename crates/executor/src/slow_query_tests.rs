@@ -511,3 +511,311 @@ fn open_log_reader_gz_header_errors_match_go() {
     .expect(">=10-byte non-gzip .gz must return gzip: invalid header");
     assert_eq!(err.to_string(), "gzip: invalid header");
 }
+
+fn slow_query_table_and_cols(
+    names: &[&str],
+    cluster: bool,
+) -> (Arc<TableInfo>, Vec<Arc<ColumnInfo>>) {
+    let tbl_name = if cluster {
+        tidb_infoschema::cluster::ClusterTableSlowLog
+    } else {
+        TableSlowQuery
+    };
+    let (_, col_defs) = TABLE_NAME_TO_COLUMNS
+        .iter()
+        .find(|(name, _)| *name == tbl_name)
+        .expect("SLOW_QUERY table columns");
+    let tbl = Arc::new(build_table_meta(tbl_name, col_defs));
+    let cols = names
+        .iter()
+        .map(|want| {
+            Arc::clone(
+                tbl.columns
+                    .iter()
+                    .flatten()
+                    .find(|c| c.name.o == *want)
+                    .unwrap_or_else(|| panic!("missing column {want}")),
+            )
+        })
+        .collect();
+    (tbl, cols)
+}
+
+#[tokio::test]
+async fn slow_query_retriever_streams_asc_gzip_and_plain_with_instance_warnings_and_mem_tracker() {
+    let dir = TempDir::new("slow-query-retriever-asc");
+    let gz_old = dir.path().join("tidb-slow-2024-06-01T00-00-00.log.gz");
+    let plain_cur = dir.path().join("tidb-slow.log");
+
+    {
+        let f = File::create(&gz_old).unwrap();
+        let mut enc = GzEncoder::new(f, Compression::default());
+        enc.write_all(
+            concat!(
+                "# Time: 2024-06-01T00:00:01.000000Z\n",
+                "# User@Host: root[root] @ localhost [127.0.0.1]\n",
+                "# Conn_ID: 7\n",
+                "# Query_time: 0.5\n",
+                "# DB: appdb\n",
+                "# Prev_stmt: select 0\n",
+                "# Cop_backoff_txnLock: 0.01\n",
+                "# Warnings: [{\"Level\":\"Warning\",\"Code\":1292}]\n",
+                "# Session_connect_attrs: {\"_client_name\":\"mysql\"}\n",
+                "use appdb;\n",
+                "select 1;\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+    }
+    std::fs::write(
+        &plain_cur,
+        concat!(
+            "# Time: 2024-06-01T00:00:05.000000Z\n",
+            "# User@Host: alice[alice] @ 10.0.0.1 [10.0.0.1]\n",
+            "# Conn_ID: not_a_uint\n",
+            "# Query_time: 1.25\n",
+            "select 2;\n",
+        ),
+    )
+    .unwrap();
+
+    let (tbl, cols) = slow_query_table_and_cols(
+        &[
+            tidb_infoschema::metadef::ClusterTableInstanceColumnName,
+            SlowLogTimeStr,
+            SlowLogUserStr,
+            SlowLogHostStr,
+            SlowLogConnIDStr,
+            SlowLogDBStr,
+            SlowLogPrevStmt,
+            SlowLogBackoffDetail,
+            SlowLogWarnings,
+            SlowLogSessionConnectAttrs,
+            SlowLogQuerySQLStr,
+        ],
+        true,
+    );
+    let stmt_ctx = Arc::new(new_stmt_ctx());
+    let tracker = tidb_memory::tracker::new_tracker(1, -1);
+    let session = SlowQuerySessionInput {
+        has_process_priv: true,
+        user: None,
+        tz: gotime::utc(),
+        slow_query_file: plain_cur.to_string_lossy().into_owned(),
+        concurrency: 2,
+        stmt_ctx: Arc::clone(&stmt_ctx),
+        instance_addr: Some("127.0.0.1:10080".to_owned()),
+        mem_tracker: Some(Arc::clone(&tracker)),
+    };
+    let mut retriever =
+        SlowQueryRetriever::new(tbl, cols, SlowQueryExtractInput::default(), session);
+    let ctx = ExecCtx::new(Arc::clone(&stmt_ctx));
+
+    let mut all_rows = Vec::new();
+    loop {
+        let batch = retriever.retrieve(&ctx).await.unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        all_rows.extend(batch);
+    }
+    retriever.close().await.unwrap();
+
+    assert_eq!(all_rows.len(), 2);
+    assert_eq!(all_rows[0][0].get_string(), b"127.0.0.1:10080");
+    assert_eq!(all_rows[0][2].get_string(), b"root");
+    assert_eq!(all_rows[0][3].get_string(), b"localhost");
+    assert_eq!(all_rows[0][4].get_uint64(), 7);
+    assert_eq!(all_rows[0][5].get_string(), b"appdb");
+    assert_eq!(all_rows[0][6].get_string(), b"select 0");
+    assert_eq!(all_rows[0][7].get_string(), b"Cop_backoff_txnLock: 0.01");
+    assert_eq!(all_rows[0][10].get_string(), b"select 1;");
+
+    assert_eq!(all_rows[1][0].get_string(), b"127.0.0.1:10080");
+    assert_eq!(all_rows[1][2].get_string(), b"alice");
+    assert_eq!(all_rows[1][4].get_uint64(), 0); // zero default after bad Conn_ID warning
+    assert_eq!(all_rows[1][10].get_string(), b"select 2;");
+
+    assert_eq!(stmt_ctx.warning_count(), 1);
+    assert_eq!(tracker.bytes_consumed(), 0);
+    let stats = retriever.get_runtime_stats().expect("runtime stats");
+    let stats_str = stats.string();
+    assert!(stats_str.contains("total_file: 2"), "{stats_str}");
+    assert!(stats_str.contains("read_file: 2"), "{stats_str}");
+}
+
+#[tokio::test]
+async fn slow_query_retriever_desc_reverses_blocks_and_recovers_split_record() {
+    let dir = TempDir::new("slow-query-retriever-desc");
+    let older = dir.path().join("tidb-slow-2024-06-01T00-00-00.log");
+    let newer = dir.path().join("tidb-slow.log");
+
+    // Older file has 2 full records + the header of a 3rd record split across rotation into `newer`.
+    std::fs::write(
+        &older,
+        concat!(
+            "# Time: 2024-06-01T00:00:01Z\n",
+            "select 1;\n",
+            "# Time: 2024-06-01T00:00:02Z\n",
+            "select 2;\n",
+            "# Time: 2024-06-01T00:00:03Z\n",
+            "# DB: splitdb\n",
+        ),
+    )
+    .unwrap();
+    // Newer file starts with the continuation SQL line of record 3, followed by record 4.
+    std::fs::write(
+        &newer,
+        concat!(
+            "select 3;\n",
+            "# Time: 2024-06-01T00:00:04Z\n",
+            "select 4;\n",
+        ),
+    )
+    .unwrap();
+
+    let (tbl, cols) = slow_query_table_and_cols(&[SlowLogDBStr, SlowLogQuerySQLStr], false);
+    let stmt_ctx = Arc::new(new_stmt_ctx());
+    let session = SlowQuerySessionInput {
+        has_process_priv: true,
+        user: None,
+        tz: gotime::utc(),
+        slow_query_file: newer.to_string_lossy().into_owned(),
+        concurrency: 2,
+        stmt_ctx: Arc::clone(&stmt_ctx),
+        instance_addr: None,
+        mem_tracker: None,
+    };
+    let extract = SlowQueryExtractInput {
+        desc: true,
+        ..Default::default()
+    };
+    let mut retriever = SlowQueryRetriever::new(tbl, cols, extract, session);
+    let ctx = ExecCtx::new(Arc::clone(&stmt_ctx));
+
+    let mut sqls = Vec::new();
+    let mut split_db = String::new();
+    loop {
+        let batch = retriever.retrieve(&ctx).await.unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        for row in batch {
+            let sql = String::from_utf8_lossy(row[1].get_string()).into_owned();
+            if sql == "select 3;" {
+                split_db = String::from_utf8_lossy(row[0].get_string()).into_owned();
+            }
+            sqls.push(sql);
+        }
+    }
+    retriever.close().await.unwrap();
+
+    assert_eq!(
+        sqls,
+        vec!["select 4;", "select 3;", "select 2;", "select 1;"]
+    );
+    assert_eq!(split_db, "splitdb");
+}
+
+#[tokio::test]
+async fn slow_query_retriever_enforces_time_filter_when_time_pruned_and_process_priv() {
+    let dir = TempDir::new("slow-query-retriever-priv");
+    let log_path = dir.path().join("tidb-slow.log");
+    std::fs::write(
+        &log_path,
+        concat!(
+            "# Time: 2024-06-01T00:00:01Z\n",
+            "# User@Host: alice[alice] @ localhost []\n",
+            "select 'early_alice';\n",
+            "# Time: 2024-06-01T01:00:00Z\n",
+            "# User@Host: alice[alice] @ localhost []\n",
+            "select 'in_range_alice';\n",
+            "# Time: 2024-06-01T01:05:00Z\n",
+            "# User@Host: bob[bob] @ localhost []\n",
+            "select 'in_range_bob';\n",
+            "# Time: 2024-06-01T02:00:00Z\n",
+            "# User@Host: alice[alice] @ localhost []\n",
+            "select 'late_alice';\n",
+        ),
+    )
+    .unwrap();
+
+    // Only request `Query` column (`Time` and `User` are pruned — Go issue #34320).
+    let (tbl, cols) = slow_query_table_and_cols(&[SlowLogQuerySQLStr], false);
+    let stmt_ctx = Arc::new(new_stmt_ctx());
+    let session = SlowQuerySessionInput {
+        has_process_priv: false,
+        user: Some(UserIdentity {
+            username: "alice".to_owned(),
+            hostname: "%".to_owned(),
+            ..UserIdentity::default()
+        }),
+        tz: gotime::utc(),
+        slow_query_file: log_path.to_string_lossy().into_owned(),
+        concurrency: 2,
+        stmt_ctx: Arc::clone(&stmt_ctx),
+        instance_addr: None,
+        mem_tracker: None,
+    };
+    let extract = SlowQueryExtractInput {
+        enable: true,
+        time_ranges: vec![(
+            parse_time("2024-06-01T00:30:00Z").unwrap(),
+            parse_time("2024-06-01T01:30:00Z").unwrap(),
+        )],
+        ..Default::default()
+    };
+    let mut retriever = SlowQueryRetriever::new(tbl, cols, extract, session);
+    let ctx = ExecCtx::new(Arc::clone(&stmt_ctx));
+
+    let mut sqls = Vec::new();
+    loop {
+        let batch = retriever.retrieve(&ctx).await.unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        for row in batch {
+            sqls.push(String::from_utf8_lossy(row[0].get_string()).into_owned());
+        }
+    }
+    retriever.close().await.unwrap();
+    assert_eq!(sqls, vec!["select 'in_range_alice';"]);
+}
+
+#[tokio::test]
+async fn slow_query_retriever_respects_sql_killer_cancellation() {
+    let dir = TempDir::new("slow-query-retriever-kill");
+    let log_path = dir.path().join("tidb-slow.log");
+    std::fs::write(&log_path, "# Time: 2024-06-01T00:00:01Z\nselect 1;\n").unwrap();
+
+    let (tbl, cols) = slow_query_table_and_cols(&[SlowLogQuerySQLStr], false);
+    let stmt_ctx = Arc::new(new_stmt_ctx());
+    let session = SlowQuerySessionInput {
+        has_process_priv: true,
+        user: None,
+        tz: gotime::utc(),
+        slow_query_file: log_path.to_string_lossy().into_owned(),
+        concurrency: 1,
+        stmt_ctx: Arc::clone(&stmt_ctx),
+        instance_addr: None,
+        mem_tracker: None,
+    };
+    let mut retriever =
+        SlowQueryRetriever::new(tbl, cols, SlowQueryExtractInput::default(), session);
+    let ctx = ExecCtx::new(Arc::clone(&stmt_ctx));
+    ctx.killer
+        .send_kill_signal(tidb_memory::sqlkiller::QueryInterrupted);
+    ctx.cancel.notify();
+
+    let err = retriever
+        .retrieve(&ctx)
+        .await
+        .expect_err("killed query must return ErrQueryInterrupted");
+    assert!(
+        tidb_base::dbterror::exeerrors::ErrQueryInterrupted.equal(&err),
+        "unexpected error: {err}"
+    );
+    retriever.close().await.unwrap();
+}
