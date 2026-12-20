@@ -823,19 +823,38 @@ fn normalized_sql_map_concurrent_promotion_and_take_no_duplicates() {
     let _g = TopSqlGlobalsGuard::lock();
     topsql_state::TopSQLMaxCollect.store(5000, Ordering::Relaxed);
 
-    let sql_map = Arc::new(new_normalized_sql_map());
-    let num_keys = 256usize;
-    let threads = 8usize;
+    let num_keys = 512usize;
+    let keys: Vec<[u8; 32]> = (0..num_keys)
+        .map(|i| {
+            let mut k = [0u8; 32];
+            k[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            k[8..16]
+                .copy_from_slice(&((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)).to_le_bytes());
+            k
+        })
+        .collect();
+    let hit_shards: std::collections::HashSet<usize> = keys
+        .iter()
+        .map(|k| super::datamodel::meta_shard_index(k))
+        .collect();
+    assert_eq!(
+        hit_shards.len(),
+        super::datamodel::META_MAP_SHARDS,
+        "test keys must cover all 64 shards"
+    );
 
+    // Phase 1: concurrent registers without take -> exact count across all 64 shards.
+    let sql_map = Arc::new(new_normalized_sql_map());
+    let threads = 8usize;
     std::thread::scope(|s| {
         for _ in 0..threads {
             let map = Arc::clone(&sql_map);
+            let keys_ref = &keys;
             s.spawn(move || {
                 for round in 0..10 {
-                    for i in 0..num_keys {
-                        let key = format!("digest-{i:04}");
+                    for (i, key) in keys_ref.iter().enumerate() {
                         let sql = format!("select {i} /* round {round} */");
-                        map.register(key.as_bytes(), &sql, i % 2 == 0);
+                        map.register(key, &sql, i % 2 == 0);
                     }
                 }
             });
@@ -851,6 +870,54 @@ fn normalized_sql_map_concurrent_promotion_and_take_no_duplicates() {
     let unique: std::collections::HashSet<Vec<u8>> =
         protos.iter().map(|p| p.get_sql_digest().to_vec()).collect();
     assert_eq!(unique.len(), num_keys);
+
+    // Phase 2: truly concurrent register() + take() across threads; every taken snapshot
+    // (after writers drain) must produce valid, duplicate-free protobuf entries.
+    let done = Arc::new(AtomicBool::new(false));
+    let taken_snapshots = Arc::new(Mutex::new(Vec::<NormalizedSqlMap>::new()));
+    std::thread::scope(|outer| {
+        let map_taker = Arc::clone(&sql_map);
+        let done_taker = Arc::clone(&done);
+        let snaps_taker = Arc::clone(&taken_snapshots);
+        outer.spawn(move || {
+            while !done_taker.load(Ordering::Acquire) {
+                snaps_taker.lock().push(map_taker.take());
+                std::thread::yield_now();
+            }
+            snaps_taker.lock().push(map_taker.take());
+        });
+
+        std::thread::scope(|writers| {
+            for tid in 0..threads {
+                let map = Arc::clone(&sql_map);
+                let keys_ref = &keys;
+                writers.spawn(move || {
+                    for round in 0..8 {
+                        for (i, key) in keys_ref.iter().enumerate() {
+                            let sql = format!("select {i} /* t={tid} r={round} */");
+                            map.register(key, &sql, i % 2 == 0);
+                        }
+                    }
+                });
+            }
+        });
+        done.store(true, Ordering::Release);
+    });
+
+    let mut total_proto_entries = 0usize;
+    for snap in taken_snapshots.lock().drain(..) {
+        let protos = snap.to_proto();
+        let unique: std::collections::HashSet<Vec<u8>> =
+            protos.iter().map(|p| p.get_sql_digest().to_vec()).collect();
+        assert_eq!(
+            unique.len(),
+            protos.len(),
+            "snapshot must have no duplicates"
+        );
+        assert_eq!(snap.len() as usize, protos.len());
+        total_proto_entries += protos.len();
+    }
+    assert!(total_proto_entries > 0);
 }
 
 #[test]

@@ -25,6 +25,7 @@ use super::datasink::{
 use super::metrics::reporter_metrics;
 use crate::topsql::collector::{
     Collector as CpuCollector, CpuCollectorController, ProcessCpuTimeUpdater, SqlCpuTimeRecord,
+    cpu::new_sql_cpu_collector_weak,
 };
 use crate::topsql::stmtstats::{Collector as StmtStatsCollector, StatementStatsMap};
 
@@ -124,7 +125,7 @@ pub fn new_remote_top_sql_reporter(
     let (collect_cpu_time_tx, collect_cpu_time_rx) = mpsc::channel(COLLECT_CHAN_BUFFER_SIZE);
     let (collect_stmt_stats_tx, collect_stmt_stats_rx) = mpsc::channel(COLLECT_CHAN_BUFFER_SIZE);
     let (report_collected_data_tx, report_collected_data_rx) = mpsc::channel(1);
-    Arc::new(RemoteTopSqlReporter {
+    let reporter = Arc::new(RemoteTopSqlReporter {
         inner: Arc::new(ReporterInner {
             registerer: new_default_data_sink_registerer(Arc::clone(&closed)),
             closed,
@@ -148,7 +149,12 @@ pub fn new_remote_top_sql_reporter(
             compress_plan,
             report_timeout_override: Mutex::new(None),
         }),
-    })
+    });
+    // Go `reporter.go:108`: `tsr.sqlCPUCollector = collector.NewSQLCPUCollector(tsr)`.
+    // Uses a Weak reference so dropping `RemoteTopSqlReporter` never leaks a cycle.
+    let weak_collector: std::sync::Weak<dyn CpuCollector> = Arc::downgrade(&reporter) as _;
+    reporter.set_cpu_collector(new_sql_cpu_collector_weak(weak_collector));
+    reporter
 }
 
 impl RemoteTopSqlReporter {
@@ -401,7 +407,7 @@ impl RemoteTopSqlReporter {
         }
         let mut total_evicted_cpu_time: u32 = 0;
         for e in evicted.0 {
-            total_evicted_cpu_time = total_evicted_cpu_time.saturating_add(e.cpu_time_ms);
+            total_evicted_cpu_time = total_evicted_cpu_time.wrapping_add(e.cpu_time_ms);
             collecting.mark_as_evicted(timestamp, &e.sql_digest, &e.plan_digest);
         }
         collecting.append_others_cpu_time(timestamp, total_evicted_cpu_time);
@@ -427,7 +433,7 @@ impl RemoteTopSqlReporter {
             for (digest, item) in data.0 {
                 let sql_digest = digest.sql_digest.as_bytes();
                 let plan_digest = digest.plan_digest.as_bytes();
-                let net_bytes = item.network_in_bytes.saturating_add(item.network_out_bytes);
+                let net_bytes = item.network_in_bytes.wrapping_add(item.network_out_bytes);
                 if net_bytes > kth_network_bytes
                     || !collecting.has_evicted(timestamp, sql_digest, plan_digest)
                 {
@@ -669,7 +675,7 @@ pub(crate) fn find_kth_network_bytes(
     }
     u64_slice.clear();
     for item in data.values() {
-        u64_slice.push(item.network_in_bytes.saturating_add(item.network_out_bytes));
+        u64_slice.push(item.network_in_bytes.wrapping_add(item.network_out_bytes));
     }
     let (_, kth, _) = u64_slice.select_nth_unstable_by(k - 1, |a, b| b.cmp(a));
     *kth

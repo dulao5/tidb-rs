@@ -1618,3 +1618,19 @@ rationale = "Avoids replicating an unintended nil-pointer dereference panic in t
 approver = "zhigang-du"
 approved = "2026-12-20"
 reopen = "Baseline is upgraded to a Go TiDB version that guards plan_replayer.go:192 with `if err != nil` (difference disappears, delete this ruling), or owner reverses the ruling."
+
+# ---- tidb-rs native GLOBAL dynamic system variable tidb_top_sql_sample_rate (N9 / #116, D14.3 T-4a) ----
+
+[[ruling]]
+id = "R110"
+name = "tidb-top-sql-sample-rate-sysvar"
+class = "divergence"
+plane = "session"
+layer = "none"
+test = "crates/sessionctx/src/variable/variable.rs::tidb_top_sql_sample_rate_overlay_and_sync"
+source = "specs/exceptions/N9-observability/spec.md; Issue #116 (owner approved 2026-11-13); specs/D14.3-observability-followup/spec.md §4.2 & Q2"
+evidence = "Go TiDB v8.5.8 has no `tidb_top_sql_sample_rate` system variable (Top SQL uses Go `runtime/pprof` 100 Hz CPU sampling globally). Under exception N9 (`#116`), `tidb-rs` registers an additional `ScopeGlobal` `TypeFloat` (`0.0..=100.0`, default `100.0`) dynamic system variable `tidb_top_sql_sample_rate` via a hand-written registry overlay (leaving `rsgen`-generated `sysvar_data.rs` and `govec sysvar` unchanged), synced across `tidb-rs` nodes through `SysVarCache` / `READONLY_MEMORY_GLOBAL_SYSVARS`. In mixed clusters, Go TiDB ignores unknown rows in `mysql.global_variables`, and `SET GLOBAL tidb_top_sql_sample_rate` is only recognized on `tidb-rs` nodes. When set below `100`, reported Top SQL metrics are extrapolated by `100 / rate` (exact at the default `100`)."
+rationale = "Approved by the owner in N9 (`#116`) to allow operators to cap Top SQL aggregation overhead dynamically cluster-wide without restarting nodes, while keeping `tidb_enable_top_sql = OFF` as the master zero-cost switch."
+approver = "zhigang-du"
+approved = "2026-11-13"
+reopen = "Upstream adds `tidb_top_sql_sample_rate` with matching semantics (difference disappears, delete this ruling), or the owner revokes N9 / #116."
