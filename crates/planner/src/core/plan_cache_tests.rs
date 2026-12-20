@@ -493,8 +493,6 @@ fn mdl_map(v: &SessionVars) -> Vec<(i64, i64)> {
 fn metadata_lock_skips_as_go() {
     use crate::core::preprocess::try_lock_mdl_and_update_schema_if_necessary as lock;
     let db = CIStr::new("test");
-    let t = Arc::new(mdl_table(1));
-    let is = OneTable(5, Arc::clone(&t));
     type Setup = fn(&mut SessionVars, &mut tidb_model::TableInfo) -> i64;
     let cases: Vec<(&str, Setup)> = vec![
         ("MDL off", |v, _| {
@@ -537,11 +535,25 @@ fn metadata_lock_skips_as_go() {
         assert_eq!(mdl_map(&v), vec![], "{name}");
         assert!(v.stmt_ctx().related_table_ids.contains(&10), "{name}");
     }
-    // A global temporary table (Go: skipLock, SessionExtendedInfoSchema.MdlTables).
+    // A global temporary table (Go: skipLock): skips MDL map writes and succeeds when the domain
+    // matches the transaction's table definition; stops at `UpdateTableInfo` (`blocked-by:D06.3`)
+    // only when the domain has a newer definition (still without writing MDL).
     let mut v = mdl_vars(false, false);
     let mut g = mdl_table(1);
     g.temp_table_type = tidb_model::TempTableGlobal;
-    let e = lock(&mut v, &db, Arc::new(g), &is, Some(&is), None).unwrap_err();
+    let g = Arc::new(g);
+    let g_is = OneTable(5, Arc::clone(&g));
+    let r = lock(&mut v, &db, Arc::clone(&g), &g_is, Some(&g_is), None).unwrap();
+    assert!(Arc::ptr_eq(&r, &g));
+    assert_eq!(mdl_map(&v), vec![]);
+    assert!(v.stmt_ctx().related_table_ids.contains(&10));
+
+    let mut g_newer = mdl_table(1);
+    g_newer.temp_table_type = tidb_model::TempTableGlobal;
+    g_newer.update_ts = 9;
+    let g_newer_is = OneTable(6, Arc::new(g_newer));
+    let mut v = mdl_vars(false, false);
+    let e = lock(&mut v, &db, Arc::clone(&g), &g_is, Some(&g_newer_is), None).unwrap_err();
     assert_eq!(blocked_by(&e), Some("D06.3"));
     assert_eq!(mdl_map(&v), vec![]);
 }

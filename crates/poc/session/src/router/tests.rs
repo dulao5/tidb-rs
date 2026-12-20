@@ -9616,3 +9616,111 @@ fn set2_tikv_bootstrap_defaults_and_use_db_collation_do_not_trip_guard() {
         e.message
     );
 }
+
+/// Regression test for #1337: under `NewStackMode::Strict` with MDL and prepared plan cache on,
+/// binary `COM_STMT_PREPARE` + `COM_STMT_EXECUTE` on a global temporary table (`TempTableGlobal`)
+/// must stay on the new stack (`Owner::New`) even when the PoC rejects the table/syntax with 1235,
+/// return 0 rows, and emit Go's warning
+/// `skip prepared plan-cache: query accesses temporary tables is un-cacheable`.
+#[test]
+fn strict_binary_prepare_global_temporary_table_runs_on_new_stack_with_plan_cache_warning() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+
+    let mut db = tidb_model::DBInfo {
+        id: 2,
+        name: tidb_parser::model::CIStr::new("test"),
+        state: tidb_model::StatePublic,
+        ..Default::default()
+    };
+    let tg = Arc::new(tidb_model::TableInfo {
+        id: 130,
+        dbid: 2,
+        name: tidb_parser::model::CIStr::new("tg"),
+        state: tidb_model::StatePublic,
+        temp_table_type: tidb_model::TempTableGlobal,
+        columns: Some(vec![Arc::new(tidb_model::ColumnInfo {
+            id: 1,
+            name: tidb_parser::model::CIStr::new("a"),
+            offset: 0,
+            field_type: tidb_types::field_type::new_field_type(tidb_base::mysql::TypeLong),
+            state: tidb_model::StatePublic,
+            ..Default::default()
+        })]),
+        ..Default::default()
+    });
+    db.deprecated.tables = Some(vec![tg]);
+    let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+    block_on(b.init_with_db_infos(vec![db], vec![], vec![], 1)).unwrap();
+    let is = Arc::new(block_on(b.build(1)));
+
+    tidb_sessionctx::variable::tidb_vars::EnableMDL.store(true, SeqCst);
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    p.prepare_fails = true;
+    let mut new = NewSession::new_with_empty_store(compiled_defaults_cache());
+    new.session_mut().set_domain_info_schema(is);
+    new.session_mut().vars_mut().enable_prepared_plan_cache = true;
+    let mut r = Router::new(NewStackMode::Strict, Box::new(new), &p.values());
+
+    let expected_warn = "skip prepared plan-cache: query accesses temporary tables is un-cacheable";
+    for (stmt_id, sql) in [
+        (1, "SELECT * FROM tg"),
+        (2, "SELECT * FROM tg WHERE a > 1"),
+        (3, "SELECT * FROM tg TABLESAMPLE REGIONS()"),
+    ] {
+        let info = block_on(r.prepare(&mut p, stmt_id, sql))
+            .unwrap_or_else(|e| panic!("strict prepare `{sql}` failed: {e:?}"));
+        assert_eq!(info.columns.len(), 1, "{sql}");
+        assert_eq!(info.columns[0].name, "a", "{sql}");
+        assert!(
+            matches!(r.owner(stmt_id), Some(Owner::New { .. })),
+            "expected Owner::New for `{sql}`, got {:?}",
+            r.owner(stmt_id)
+        );
+        assert_eq!(r.last_stmt().engine, Engine::New, "{sql}");
+        assert_eq!(r.last_stmt().warning_count, 1, "{sql}");
+        assert_eq!(
+            r.new
+                .session()
+                .vars()
+                .stmt_ctx()
+                .get_warnings()
+                .into_iter()
+                .map(|w| w.err.to_string())
+                .collect::<Vec<_>>(),
+            vec![expected_warn.to_owned()],
+            "PREPARE `{sql}` warning"
+        );
+
+        let res = block_on(r.execute(&mut p, stmt_id, vec![]))
+            .unwrap_or_else(|e| panic!("strict execute `{sql}` failed: {e:?}"));
+        match res {
+            Response::Encoded(rs) => {
+                assert!(rs.rows.is_empty(), "{sql}: expected 0 rows");
+                assert_eq!(rs.warnings, 1, "{sql}: expected 1 wire warning");
+            }
+            other => panic!("expected Encoded result set for `{sql}`, got {other:?}"),
+        }
+        assert_eq!(r.last_stmt().engine, Engine::New, "{sql}");
+        assert_eq!(r.last_stmt().warning_count, 1, "{sql}");
+        assert_eq!(
+            r.new
+                .session()
+                .vars()
+                .stmt_ctx()
+                .get_warnings()
+                .into_iter()
+                .map(|w| w.err.to_string())
+                .collect::<Vec<_>>(),
+            vec![expected_warn.to_owned()],
+            "EXECUTE `{sql}` warning"
+        );
+    }
+}
