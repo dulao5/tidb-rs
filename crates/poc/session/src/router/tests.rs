@@ -6025,8 +6025,16 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             state: StatePublic,
             ..Default::default()
         };
+        let db_mysql = DBInfo {
+            id: 2,
+            name: CIStr::new("mysql"),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            ..Default::default()
+        };
         let mut b = tidb_infoschema::new_builder(None, None, Arc::clone(&data));
-        block_on(b.init_with_db_infos(vec![db_test], vec![], vec![], 1)).unwrap();
+        block_on(b.init_with_db_infos(vec![db_test, db_mysql], vec![], vec![], 1)).unwrap();
         let col = |id: i64, name: &str, offset: isize, tp: u8| {
             Arc::new(ColumnInfo {
                 id,
@@ -6147,6 +6155,28 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             let allocs = new_allocators_from_tbl_info(None, 1, &ti);
             data.add(item, table_from_meta(allocs, ti).unwrap());
         }
+        let tbl_stats_meta = Arc::new(TableInfo {
+            id: 201,
+            name: CIStr::new("stats_meta"),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            table_cache_status_type: TableCacheStatusDisable,
+            columns: Some(vec![col(1, "table_id", 0, TypeLonglong)]),
+            ..Default::default()
+        });
+        let allocs_sm = new_allocators_from_tbl_info(None, 2, &tbl_stats_meta);
+        data.add(
+            TableItem {
+                db_name: CIStr::new("mysql"),
+                db_id: 2,
+                table_name: tbl_stats_meta.name.clone(),
+                table_id: tbl_stats_meta.id,
+                schema_version: 1,
+                tomb: false,
+            },
+            table_from_meta(allocs_sm, tbl_stats_meta).unwrap(),
+        );
         Arc::new(block_on(b.build(1)))
     };
 
@@ -6233,6 +6263,16 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             ("SHOW EVENTS", 0),
             ("SHOW PROFILES", 0),
             ("SHOW PLUGINS", 0),
+            ("SHOW ENGINES", 1),
+            ("SHOW TABLE STATUS", 5),
+            ("SHOW TABLE STATUS LIKE 't%'", 2),
+            ("SHOW BINDING_CACHE STATUS", 1),
+            ("SHOW STATS_META", 0),
+            ("SHOW STATS_HEALTHY", 0),
+            ("SHOW STATS_EXTENDED", 0),
+            ("SHOW HISTOGRAMS_IN_FLIGHT", 1),
+            ("SHOW ANALYZE STATUS", 0),
+            ("SHOW COLUMN_STATS_USAGE", 0),
         ] {
             p.log.clear();
             let res = block_on(r.query(&mut p, sql));
@@ -6265,7 +6305,7 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         // (`executed_stmts` unchanged) in Strict mode.
         let exec_before = r.new.session().executed_stmts();
         for (sql, expected_block) in [
-            ("SHOW ENGINES", "blocked-by:D12.12"),
+            ("SHOW PLACEMENT", "blocked-by:D12.12"),
             ("SHOW CREATE TABLE t_cache1", "blocked-by:D06.2"),
             ("SHOW TABLE t_cache1 NEXT_ROW_ID", "blocked-by:D06.2"),
             ("SHOW CREATE TABLE t_ts_expr", "blocked-by:D09.2"),
@@ -6323,7 +6363,7 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         const POC_EXPLAIN: &str =
             "This version of TiDB doesn't yet support 'EXPLAIN statements (read-only prototype)'";
         for (sql, expected_poc_msg) in [
-            ("SHOW ENGINES", POC_SHOW),
+            ("SHOW PLACEMENT", POC_SHOW),
             ("SHOW CREATE TABLE t_cache1", POC_SHOW),
             ("SHOW TABLE t_cache1 NEXT_ROW_ID", POC_SHOW),
             ("SHOW CREATE TABLE t_ts_expr", POC_SHOW),

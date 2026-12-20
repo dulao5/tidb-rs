@@ -47,7 +47,7 @@ use tidb_model::{ColumnInfo, IndexInfo, StatePublic, TableInfo};
 use tidb_parser::types::FieldType;
 use tidb_privilege::{
     ColumnsPrivRecord, DbRecord, DynamicPrivRecord, GlobalPrivRecord, GlobalPrivValue, Handle,
-    MySQLPrivilege, SslType, TablesPrivRecord, UserRecord,
+    MySQLPrivilege, TablesPrivRecord, UserRecord,
 };
 use tidb_systable::session_io::{MYSQL_DB_ID, SYS_VAR_CACHE_KEY, SYS_VAR_CACHE_PERIOD};
 use tidb_tablecodec::tablecodec as tc;
@@ -1315,121 +1315,6 @@ pub fn decode_mysql_global_priv(
     Ok(())
 }
 
-/// Unicode simple case-folding match against an ASCII lowercase target, matching Go
-/// `encoding/json`'s `strings.EqualFold` field-name matching (including Latin long s `ſ` -> `s`
-/// and Kelvin sign `K` -> `k`).
-// glue: Go strings.EqualFold against ASCII lowercase JSON struct tags
-fn go_equal_fold_ascii(key: &str, ascii_lower_target: &str) -> bool {
-    let mut key_chars = key.chars();
-    let mut target_bytes = ascii_lower_target.bytes();
-    loop {
-        match (key_chars.next(), target_bytes.next()) {
-            (None, None) => return true,
-            (Some(c), Some(t)) => {
-                let folded = match c {
-                    '\u{017F}' => 's',
-                    '\u{212A}' => 'k',
-                    other => other.to_ascii_lowercase(),
-                };
-                if folded != char::from(t) {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-}
-
-/// Streaming `serde::Deserialize` target for `mysql.global_priv.Priv` matching Go's
-/// `encoding/json.Unmarshal` semantics on `privileges.GlobalPrivValue`:
-/// - accepts JSON `null` (default values) or a JSON object;
-/// - visits every `(key, value)` entry in exact document order using Go Unicode case folding;
-/// - validates every matching occurrence's type strictly (so `{"ssl_type":"x","ssl_type":1}`
-///   fails on `"x"` rather than ignoring it);
-/// - overwrites on each subsequent matching occurrence (last key in document order wins, so
-///   `{"ssl_type":1,"SSL_TYPE":2}` yields `SslType::X509`);
-/// - treats per-field `null` as a no-op (matching Go `encoding/json`).
-struct RawGlobalPrivJson {
-    ssl_type: SslType,
-    ssl_cipher: String,
-    x509_issuer: String,
-    x509_subject: String,
-    san: String,
-}
-
-impl Default for RawGlobalPrivJson {
-    fn default() -> Self {
-        Self {
-            ssl_type: SslType::None,
-            ssl_cipher: String::new(),
-            x509_issuer: String::new(),
-            x509_subject: String::new(),
-            san: String::new(),
-        }
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for RawGlobalPrivJson {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct GlobalPrivVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for GlobalPrivVisitor {
-            type Value = RawGlobalPrivJson;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON object or null for mysql.global_priv.Priv")
-            }
-
-            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(RawGlobalPrivJson::default())
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                let mut out = RawGlobalPrivJson::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if go_equal_fold_ascii(&key, "ssl_type") {
-                        if let Some(n) = map.next_value::<Option<i64>>()? {
-                            out.ssl_type = SslType::from_i64(n).ok_or_else(|| {
-                                serde::de::Error::custom(format!("invalid ssl_type {n}"))
-                            })?;
-                        }
-                    } else if go_equal_fold_ascii(&key, "ssl_cipher") {
-                        if let Some(s) = map.next_value::<Option<String>>()? {
-                            out.ssl_cipher = s;
-                        }
-                    } else if go_equal_fold_ascii(&key, "x509_issuer") {
-                        if let Some(s) = map.next_value::<Option<String>>()? {
-                            out.x509_issuer = s;
-                        }
-                    } else if go_equal_fold_ascii(&key, "x509_subject") {
-                        if let Some(s) = map.next_value::<Option<String>>()? {
-                            out.x509_subject = s;
-                        }
-                    } else if go_equal_fold_ascii(&key, "san") {
-                        if let Some(s) = map.next_value::<Option<String>>()? {
-                            out.san = s;
-                        }
-                    } else {
-                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                    }
-                }
-                Ok(out)
-            }
-        }
-
-        deserializer.deserialize_any(GlobalPrivVisitor)
-    }
-}
-
 /// Decodes `mysql.global_priv.Priv` JSON matching Go's `encoding/json.Unmarshal` semantics:
 /// - empty string or JSON `null` -> default (`SslType::None`), not broken;
 /// - JSON object keys match case-insensitively (Unicode case folding) in document order, with
@@ -1449,35 +1334,23 @@ fn parse_global_priv_json(priv_data: &str, user: &str, host: &str) -> (GlobalPri
             "host" => host,
         );
     };
-    let raw = match serde_json::from_str::<RawGlobalPrivJson>(priv_data) {
+    let mut val = match tidb_privilege::parse_global_priv_value_json(priv_data) {
         Ok(v) => v,
         Err(_) => {
             log_broken();
             return (GlobalPrivValue::default(), true);
         }
     };
-    let sans = if !raw.san.is_empty() {
-        match tidb_base::tls::parse_and_check_san(&raw.san) {
-            Ok(parsed) => parsed,
+    if !val.san.is_empty() {
+        match tidb_base::tls::parse_and_check_san(&val.san) {
+            Ok(parsed) => val.sans = parsed,
             Err(_) => {
                 log_broken();
                 return (GlobalPrivValue::default(), true);
             }
         }
-    } else {
-        std::collections::BTreeMap::new()
-    };
-    (
-        GlobalPrivValue {
-            ssl_type: raw.ssl_type,
-            ssl_cipher: raw.ssl_cipher,
-            x509_issuer: raw.x509_issuer,
-            x509_subject: raw.x509_subject,
-            san: raw.san,
-            sans,
-        },
-        false,
-    )
+    }
+    (val, false)
 }
 
 /// Decodes scanned TiKV records of `mysql.db` into `out`.
@@ -1676,6 +1549,7 @@ mod tests {
     use tidb_kv::key::{Handle as KvHandle, IntHandle, new_common_handle};
     use tidb_model::{IndexColumn, IndexInfo};
     use tidb_parser::model::CIStr;
+    use tidb_privilege::SslType;
     use tidb_privilege::{PrivilegeManager, UserPrivileges};
     use tidb_tablecodec::rowcodec::encoder::Encoder as RowEncoder;
     use tidb_types::core_time::ZeroCoreTime;
