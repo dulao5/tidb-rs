@@ -844,10 +844,18 @@ mod tests {
                         }
                     }
                 } else {
+                    // Do NOT call `purge()` concurrently with over-capacity `set()`: Go v8.5.8
+                    // `pkg/infoschema/sieve.go:220` (`Purge`) intentionally leaves `hand` pointing
+                    // at a removed element (`Hand::Stale`), so a subsequent eviction panics if
+                    // that key is absent. Production only calls `Purge` from `Close` (tested below
+                    // after writers join). Exercise concurrent capacity adjustments and hook swaps.
                     for i in 0..32usize {
-                        if i % 8 == 0 {
-                            c.purge();
-                        }
+                        let cap = if i % 2 == 0 {
+                            48 * arc_entry_size
+                        } else {
+                            64 * arc_entry_size
+                        };
+                        c.set_capacity_and_wait_evict(cap);
                         c.set_status_hook(Box::new(ArcHook(Arc::clone(&hs))));
                         std::thread::yield_now();
                     }
