@@ -54,9 +54,9 @@ pub fn is_ast_cacheable(
     match node {
         Stmt::Select(_) | Stmt::SetOpr(_) => {}
         Stmt::Unported(n) if is_unported_dml(n.kind) => {
-            // UPDATE / INSERT / DELETE are cacheable statements in Go; the Rust AST does not
-            // have them (the read-only node never prepares them on the new stack).
-            return Err(blocked("D02.2", "DML statements in the Rust AST"));
+            // UPDATE / INSERT / DELETE are cacheable statements in Go; DML write path is D09.15
+            // (the read-only node never prepares them on the new stack).
+            return Err(blocked("D09.15", "DML statements in the Rust AST"));
         }
         _ => {
             return Ok((
@@ -285,10 +285,10 @@ impl<V: Visit> Walker<'_, V> {
         self.0.leave(n)
     }
 
-    /// A node of the Rust AST that stands for something it does not have.
+    /// A node of the Rust AST that stands for an unported DML/DDL/write-path production.
     // glue: AST walk (Unported nodes)
     fn unported(&mut self) -> bool {
-        self.0.fail(blocked("D02.2", "a node not in the Rust AST"));
+        self.0.fail(blocked("D09.15", "a node not in the Rust AST"));
         false
     }
 

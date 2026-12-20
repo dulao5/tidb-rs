@@ -1227,11 +1227,10 @@ fn check_index_info(
 
 /// EraseLastSemicolon removes last semicolon of sql.
 ///
-/// The Rust AST keeps a statement's text as a read-only span (no `SetText`, D02.2); the
-/// callers are the binding statements (D13.2).
-// glue: stub of EraseLastSemicolon, blocked-by:D02.2 (ast.Node.SetText)
+/// Only called by SQL binding statements (D13.2).
+// glue: stub of EraseLastSemicolon, blocked-by:D13.2 (SQL binding statement preprocessing)
 pub fn erase_last_semicolon() -> Result<(), Error> {
-    Err(blocked("D02.2", "EraseLastSemicolon (ast.Node.SetText)"))
+    Err(blocked("D13.2", "EraseLastSemicolon (SQL binding)"))
 }
 
 /// EraseLastSemicolonInSQL removes last semicolon of the SQL.
@@ -1283,11 +1282,10 @@ pub fn bindable_stmt_type(node: &Stmt) -> u8 {
     }
 }
 
-/// `aliasChecker.Enter`: only DELETE statements are rewritten (`DeleteStmt` is not in the
-/// Rust AST, D02.2).
-// glue: stub of aliasChecker.Enter, blocked-by:D02.2 (ast.DeleteStmt)
+/// `aliasChecker.Enter`: only DELETE statements are rewritten (DML write path, D09.15).
+// glue: stub of aliasChecker.Enter, blocked-by:D09.15 (ast.DeleteStmt)
 pub fn alias_checker_enter() -> Result<(), Error> {
-    Err(blocked("D02.2", "aliasChecker (ast.DeleteStmt)"))
+    Err(blocked("D09.15", "aliasChecker (ast.DeleteStmt)"))
 }
 
 // go: aliasChecker.Leave L1
@@ -1316,11 +1314,10 @@ pub fn check_not_in_repair() -> Result<(), Error> {
     Ok(())
 }
 
-/// `preprocessor.hasAutoConvertWarning` reads a column definition (`ast.ColumnDef`, DDL; not
-/// in the Rust AST, D02.2).
-// glue: stub of preprocessor.hasAutoConvertWarning, blocked-by:D02.2 (ast.ColumnDef)
+/// `preprocessor.hasAutoConvertWarning` reads a column definition (`ast.ColumnDef`, DDL, D09.17).
+// glue: stub of preprocessor.hasAutoConvertWarning, blocked-by:D09.17 (ast.ColumnDef)
 pub fn has_auto_convert_warning() -> Result<(), Error> {
-    Err(blocked("D02.2", "hasAutoConvertWarning (ast.ColumnDef)"))
+    Err(blocked("D09.17", "hasAutoConvertWarning (ast.ColumnDef)"))
 }
 
 /// `tryLockMDLAndUpdateSchemaIfNecessary`: registers the table a statement uses in the

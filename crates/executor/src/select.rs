@@ -978,13 +978,13 @@ pub fn reset_context_of_stmt(
             );
         }
         // UPDATE, DELETE, INSERT, CREATE / ALTER TABLE, LOAD DATA, IMPORT INTO, SPLIT
-        // REGION and the other statements Go distinguishes here are not
-        // in the Rust AST. ADMIN statements (also outside it) take Go's `default` arm.
-        // glue: stub, blocked-by:D02.2 (the statements outside the Rust AST)
+        // REGION (primarily DML/DDL write path, plus a small set of unported non-DML statements).
+        // ADMIN statements take Go's `default` arm.
+        // glue: stub, blocked-by:D09.15 (unported statements, primarily DML/DDL write path)
         ast::Stmt::Unported(n) if !n.kind.starts_with("AdminStmt#") => {
             return Err(blocked(
-                "D02.2",
-                "ResetContextOfStmt of a statement outside the Rust AST",
+                "D09.15",
+                "ResetContextOfStmt of an unported statement",
             ));
         }
         _ => {

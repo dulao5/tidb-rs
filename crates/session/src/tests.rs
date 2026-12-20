@@ -963,13 +963,13 @@ fn reset_context_of_stmt_counts_and_flags() {
     assert_eq!(s.vars().sys_warning_count, 1);
 
     // Parsed DML statements succeed in ResetContextOfStmt for read-only PREPARE (#978, #979),
-    // while other unported statements (e.g. DDL) remain a D02.2 boundary stub.
+    // while other unported statements (e.g. DDL) remain a D09.15 boundary stub.
     let node = unported();
     reset_context_of_stmt(&mut s.core, &node, "INSERT").unwrap();
     let ddl = parse("CREATE TABLE unported_ddl (id INT)");
     let e =
         reset_context_of_stmt(&mut s.core, &ddl, "CREATE TABLE unported_ddl (id INT)").unwrap_err();
-    assert_eq!(blocked(&e), Some("D02.2"));
+    assert_eq!(blocked(&e), Some("D09.15"));
 }
 
 /// The transaction manager: the provider of each mode, Go's errors without a provider and
@@ -1086,8 +1086,8 @@ fn every_fallback_point_restores_the_session() {
             let e = block_on(s.execute_stmt(unported(), "INSERT INTO t VALUES (1)"))
                 .err()
                 .unwrap();
-            assert_eq!(blocked(&e), Some("D02.2"));
-            "D02.2"
+            assert_eq!(blocked(&e), Some("D09.15"));
+            "D09.15"
         }),
         ("after Compile (hash join v2 executor boundary stub)", |s| {
             // A join is built on the new stack (the join builder, D09.3), passes the logical
