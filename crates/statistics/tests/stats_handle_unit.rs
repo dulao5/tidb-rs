@@ -1928,3 +1928,43 @@ fn d161_bench_stats_cache_get() {
     }
     cache.close();
 }
+
+/// D16.1 PR-1 churn microbenchmark (interleaved put+3*get at N=1k/10k/50k,
+/// `cargo test --profile release-checked -p tidb-statistics --test stats_handle_unit d161_bench_lfu_churn -- --ignored --nocapture`).
+#[test]
+#[ignore]
+fn d161_bench_lfu_churn() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    use tidb_statistics::handle::cache::new_stats_cache_impl_with_inner;
+
+    for &n in &[1_000i64, 10_000, 50_000] {
+        let cache = new_stats_cache_impl_with_inner(
+            new_lfu_stats_cache(1 << 50).expect("new_lfu_stats_cache"),
+            None,
+        );
+        for tid in 1..=n {
+            cache.put(tid, make_v2_table_with_retained_skeleton_cost(tid, 1, 8));
+        }
+        let tbls: Vec<_> = (0..2_000i64)
+            .map(|i| make_v2_table_with_retained_skeleton_cost(n + 1 + i, 1, 8))
+            .collect();
+        let t = Instant::now();
+        let mut sum = 0i64;
+        for (i, tb) in tbls.into_iter().enumerate() {
+            let i = i as i64;
+            cache.put(n + 1 + i, tb);
+            for j in 0..3 {
+                if let Some(v) = cache.get(((i * 7 + j) % n) + 1) {
+                    sum = sum.wrapping_add(v.physical_id);
+                }
+            }
+        }
+        black_box(sum);
+        println!(
+            "BENCH StatsCacheImpl churn n={n}: {:.2} us/iter",
+            t.elapsed().as_secs_f64() * 1e6 / 2_000.0
+        );
+        cache.close();
+    }
+}
