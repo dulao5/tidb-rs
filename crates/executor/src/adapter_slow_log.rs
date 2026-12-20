@@ -425,7 +425,7 @@ pub fn set_slow_log_items(
     let keyspace_id: u32 = 0;
     let keyspace_name = tidb_base::config::get_global_keyspace_name();
     if !keyspace_name.is_empty() {
-        // glue: blocked-by:D14.2 (D07.1 store driver gap: Store.GetCodec().GetKeyspaceID(): the store driver's keyspace codec is not on the executor's session)
+        // glue: blocked-by:N11 (API v1-only: TiKVDriver::open_with_options rejects non-empty keyspaceName; Store.GetCodec().GetKeyspaceID() is unreachable under N11 §1)
         items.blocked_fields.insert(SlowLogKeyspaceID);
     }
     let sess_vars = sctx.get_session_vars();
