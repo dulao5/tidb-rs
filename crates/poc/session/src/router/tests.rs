@@ -9293,7 +9293,7 @@ fn set1_a_value_the_poc_cannot_honour_guards_the_poc() {
     // The new stack blocks POINT on the stand-in store: the fallback is refused.
     let e = block_on(r.query(&mut p, POINT)).unwrap_err();
     assert_eq!(e.code, 1235);
-    assert!(e.message.contains("D12.12"), "{}", e.message);
+    assert!(e.message.contains("D06.5"), "{}", e.message);
     assert!(e.message.contains("character_set_"), "{}", e.message);
     assert!(!p.log.iter().any(|l| l == "run select"), "{:?}", p.log);
     assert!(block_on(r.query(&mut p, "SHOW WARNINGS")).is_ok());
@@ -9488,7 +9488,7 @@ fn admin_show_routes_to_new_stack_and_non_show_stays_on_poc() {
 /// SET2 (`specs/D12.12-set` §3.4): all remaining session-scoped system variables run on the new
 /// stack; any unsynced non-noop variable whose value differs from its compile-time default guards
 /// both COM_QUERY fallback and COM_STMT_EXECUTE on PoC-prepared statements with `1235
-/// blocked-by:D12.12`, while `SET` and `SHOW WARNINGS` continue to run, and setting the variable
+/// blocked-by:D06.5`, while `SET` and `SHOW WARNINGS` continue to run, and setting the variable
 /// back to its default (or `DEFAULT`) lifts the guard automatically.
 #[test]
 fn set2_unsynced_session_vars_run_on_new_stack_and_guard_poc_fallback() {
@@ -9512,7 +9512,7 @@ fn set2_unsynced_session_vars_run_on_new_stack_and_guard_poc_fallback() {
     // COM_QUERY fallback to PoC is refused with 1235 naming the non-default variable.
     let e = block_on(r.query(&mut p, POINT)).unwrap_err();
     assert_eq!(e.code, 1235);
-    assert!(e.message.contains("D12.12"), "{}", e.message);
+    assert!(e.message.contains("D06.5"), "{}", e.message);
     assert!(e.message.contains("tidb_max_chunk_size"), "{}", e.message);
     assert!(!p.log.iter().any(|l| l == "run select"), "{:?}", p.log);
 
