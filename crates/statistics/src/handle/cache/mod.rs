@@ -11,9 +11,11 @@ pub mod stats_table_row_cache;
 
 pub use stats_table_row_cache::{StatsTableRowCache, TableHistID};
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
 
 use tidb_base::Error;
 use tidb_base::config;
@@ -311,7 +313,7 @@ pub struct StatsCacheDeps {
 
 /// StatsCacheImpl holds an atomically-swappable `Arc<StatsCache>`.
 pub struct StatsCacheImpl {
-    inner: RwLock<Arc<StatsCache>>, // N13-allow: atomic pointer swap slot for StatsCache
+    inner: ArcSwap<StatsCache>, // N13-allow: lock-free atomic pointer swap slot for StatsCache
     deps: Option<Arc<StatsCacheDeps>>,
 }
 
@@ -322,7 +324,7 @@ pub fn new_stats_cache_impl(
 ) -> Result<Arc<StatsCacheImpl>, Error> {
     let new_cache = new_stats_cache()?;
     Ok(Arc::new(StatsCacheImpl {
-        inner: RwLock::new(new_cache), // N13-allow: StatsCacheImpl slot constructor
+        inner: ArcSwap::from(new_cache), // N13-allow: StatsCacheImpl slot constructor
         deps,
     }))
 }
@@ -334,7 +336,7 @@ pub fn new_stats_cache_impl_with_inner(
     deps: Option<Arc<StatsCacheDeps>>,
 ) -> Arc<StatsCacheImpl> {
     Arc::new(StatsCacheImpl {
-        inner: RwLock::new(initial), // N13-allow: StatsCacheImpl slot constructor
+        inner: ArcSwap::from(initial), // N13-allow: StatsCacheImpl slot constructor
         deps,
     })
 }
@@ -400,7 +402,7 @@ where
 impl StatsCacheImpl {
     // glue: load current StatsCache snapshot
     pub fn load(&self) -> Arc<StatsCache> {
-        Arc::clone(&self.inner.read().expect("StatsCacheImpl lock poisoned"))
+        self.inner.load_full()
     }
 
     /// Update reads stats meta from store using a SINGLE snapshot and updates the stats cache.
@@ -562,10 +564,7 @@ impl StatsCacheImpl {
     // go: pkg/statistics/handle/cache/statscache.go StatsCacheImpl.replace L1
     pub fn replace_inner(&self, new_cache: Arc<StatsCache>) {
         let cost = new_cache.cost();
-        let old = {
-            let mut guard = self.inner.write().expect("StatsCacheImpl lock poisoned");
-            std::mem::replace(&mut *guard, new_cache)
-        };
+        let old = self.inner.swap(new_cache);
         old.close();
         metrics::set_cost(cost as f64);
     }
@@ -577,13 +576,14 @@ impl StatsCacheImpl {
             .performance
             .enable_stats_cache_mem_quota;
         if enable_quota {
-            self.load().update(
+            self.inner.load().update(
                 &cache_update.updated,
                 &cache_update.deleted,
                 cache_update.options.skip_move_forward,
             );
         } else {
             let new_cache = self
+                .inner
                 .load()
                 .copy_and_update(&cache_update.updated, &cache_update.deleted);
             self.replace_inner(new_cache);
@@ -593,7 +593,7 @@ impl StatsCacheImpl {
     /// Close closes this cache.
     // go: pkg/statistics/handle/cache/statscache.go StatsCacheImpl.Close L1
     pub fn close(&self) {
-        self.load().close();
+        self.inner.load().close();
     }
 
     /// Clear clears this cache by creating an empty cache and replacing the old one.
@@ -614,49 +614,49 @@ impl StatsCacheImpl {
     /// MemConsumed returns its memory usage.
     // go: pkg/statistics/handle/cache/statscache.go StatsCacheImpl.MemConsumed L1
     pub fn mem_consumed(&self) -> i64 {
-        self.load().cost()
+        self.inner.load().cost()
     }
 
     /// Get returns the specified table's immutable stats snapshot.
     // go: pkg/statistics/handle/cache/statscache.go StatsCacheImpl.Get L1
     pub fn get(&self, table_id: i64) -> Option<Arc<Table>> {
-        self.load().get(table_id)
+        self.inner.load().get(table_id)
     }
 
     /// Put puts this table stats into the cache.
     // go: pkg/statistics/handle/cache/statscache.go StatsCacheImpl.Put L1
     pub fn put(&self, id: i64, t: Arc<Table>) {
-        self.load().put_inner(id, t);
+        self.inner.load().put_inner(id, t);
     }
 
     /// TriggerEvict triggers the cache to evict some items.
     // go: pkg/statistics/handle/cache/statscache.go StatsCacheImpl.TriggerEvict L1
     pub fn trigger_evict(&self) {
-        self.load().trigger_evict();
+        self.inner.load().trigger_evict();
     }
 
     /// WaitForAsyncUpdates blocks until buffered asynchronous cache writes are visible.
     // go: pkg/statistics/handle/cache/statscache.go StatsCacheImpl.WaitForAsyncUpdates L1
     pub fn wait_for_async_updates(&self) {
-        self.load().wait_for_async_updates();
+        self.inner.load().wait_for_async_updates();
     }
 
     /// MaxTableStatsVersion returns the version of the current cache.
     // go: pkg/statistics/handle/cache/statscache.go StatsCacheImpl.MaxTableStatsVersion L1
     pub fn max_table_stats_version(&self) -> u64 {
-        self.load().version()
+        self.inner.load().version()
     }
 
     /// Values returns all values in this cache.
     // go: pkg/statistics/handle/cache/statscache.go StatsCacheImpl.Values L1
     pub fn values(&self) -> Vec<Arc<Table>> {
-        self.load().values()
+        self.inner.load().values()
     }
 
     /// Len returns the length of this cache.
     // go: pkg/statistics/handle/cache/statscache.go StatsCacheImpl.Len L1
     pub fn len(&self) -> usize {
-        self.load().len()
+        self.inner.load().len()
     }
 
     // glue: clippy len_without_is_empty companion

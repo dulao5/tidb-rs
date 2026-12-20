@@ -38,6 +38,8 @@ tidb-infoschema = { workspace = true }
 tipb = { workspace = true }
 # protobuf::Message::parse_from_bytes (DecodeCMSketch, DecodeFMSketch).
 protobuf = { workspace = true }
+# Lock-free snapshot swap for StatsCacheImpl::inner (D16.1 PR-1, rs-native-opt).
+arc-swap = "1"
 # Inverted async StatsStorageReader trait (D11.2).
 async-trait = { workspace = true }
 # Concurrent bounded paging for InitStats.

@@ -1740,3 +1740,231 @@ fn init_stats_concurrent_failed_page_logs_and_continues() {
     );
     handle.close();
 }
+
+/// D16.1 PR-1: concurrent stress test for `StatsCacheImpl` + `Lfu` (`get` / `put` / `del` /
+/// `replace_inner` / `clear` / `metrics`) ensuring no deadlock, no panic, and consistent cost.
+#[test]
+fn d161_stats_lfu_and_cache_impl_concurrent_stress() {
+    use std::sync::Barrier;
+    use tidb_statistics::handle::cache::new_stats_cache_impl_with_inner;
+
+    let cache = new_stats_cache_impl_with_inner(
+        new_lfu_stats_cache(5_000_000).expect("new_lfu_stats_cache"),
+        None,
+    );
+    for tid in 1..=64i64 {
+        cache.put(tid, make_v2_table_with_retained_skeleton_cost(tid, 1, 8));
+    }
+
+    let threads = 8usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for t in 0..threads {
+        let c = Arc::clone(&cache);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            if t < 6 {
+                for i in 0..4_000usize {
+                    let tid = ((i + t * 7) % 64 + 1) as i64;
+                    let _ = c.get(tid);
+                    if i % 256 == 0 {
+                        let _ = c.len();
+                        let _ = c.mem_consumed();
+                    }
+                }
+            } else if t == 6 {
+                for i in 0..200usize {
+                    let tid = ((i % 64) + 1) as i64;
+                    c.put(
+                        tid,
+                        make_v2_table_with_retained_skeleton_cost(tid, (i + 2) as u64, 8),
+                    );
+                    if i % 25 == 0 {
+                        c.load().update(&[], &[tid], false);
+                    }
+                }
+            } else {
+                for i in 0..16usize {
+                    let fresh = new_lfu_stats_cache(5_000_000).expect("new_lfu_stats_cache");
+                    for tid in 1..=64i64 {
+                        fresh.put(
+                            tid,
+                            make_v2_table_with_retained_skeleton_cost(tid, (i + 10) as u64, 4),
+                        );
+                    }
+                    c.replace_inner(fresh);
+                    if i % 7 == 0 {
+                        c.clear();
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("stress worker panicked");
+    }
+
+    let final_cache = new_lfu_stats_cache(5_000_000).expect("final LFU");
+    for tid in 1..=16i64 {
+        final_cache.put(tid, make_v2_table_with_retained_skeleton_cost(tid, 99, 8));
+    }
+    cache.replace_inner(final_cache);
+    assert_eq!(cache.len(), 16);
+    assert!(cache.mem_consumed() > 0);
+    for tid in 1..=16i64 {
+        assert!(cache.get(tid).is_some(), "table {tid} missing after stress");
+    }
+    cache.close();
+}
+
+#[test]
+fn d161_stats_lfu_read_snap_invalidation_and_exact_metrics() {
+    use std::sync::Barrier;
+    use tidb_statistics::handle::cache::StatsCacheInner;
+    use tidb_statistics::handle::cache::lfu::new_lfu;
+
+    let lfu = new_lfu(5_000_000).expect("new_lfu");
+    lfu.put(1, make_v2_table_with_retained_skeleton_cost(1, 10, 4));
+    lfu.put(2, make_v2_table_with_retained_skeleton_cost(2, 20, 4));
+
+    // Warm up wait-free read_snap and verify concurrent striped hit/miss counts are exact.
+    let threads = 8usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let c = Arc::clone(&lfu);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for _ in 0..1000 {
+                let tbl = c.get(1).expect("table 1 hit");
+                assert_eq!(tbl.version, 10);
+            }
+            for _ in 0..100 {
+                assert!(c.get(999).is_none());
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker panicked");
+    }
+    let m = lfu.metrics();
+    assert_eq!(m.hits, 8_000);
+    assert_eq!(m.misses, 800);
+
+    // Overwrite must invalidate read_snap immediately.
+    lfu.put(1, make_v2_table_with_retained_skeleton_cost(1, 11, 4));
+    assert_eq!(lfu.get(1).expect("updated table 1").version, 11);
+
+    // Warm up read_snap again, then del must invalidate immediately.
+    for _ in 0..4 {
+        assert_eq!(lfu.get(1).expect("table 1").version, 11);
+    }
+    lfu.del(1);
+    assert!(lfu.get(1).is_none());
+
+    // Warm up read_snap again, then clear must invalidate immediately.
+    for _ in 0..4 {
+        assert_eq!(lfu.get(2).expect("table 2").version, 20);
+    }
+    lfu.clear();
+    assert!(lfu.get(2).is_none());
+    lfu.close();
+}
+
+/// D16.1 PR-1 microbenchmark (`cargo test --release -p tidb-statistics --test stats_handle_unit d161_bench_stats_cache_get -- --ignored --nocapture`).
+#[test]
+#[ignore]
+fn d161_bench_stats_cache_get() {
+    use std::hint::black_box;
+    use std::sync::Barrier;
+    use std::time::Instant;
+    use tidb_statistics::handle::cache::new_stats_cache_impl_with_inner;
+
+    let cache = new_stats_cache_impl_with_inner(
+        new_lfu_stats_cache(5_000_000).expect("new_lfu_stats_cache"),
+        None,
+    );
+    for tid in 1..=64i64 {
+        cache.put(tid, make_v2_table_with_retained_skeleton_cost(tid, 1, 8));
+    }
+
+    let ops_per_thread = 1_000_000usize;
+    for &(label, key_mask) in &[("1-hot-key", 1i64), ("64-keys", 64i64)] {
+        for &n_threads in &[1usize, 4, 8] {
+            let barrier = Arc::new(Barrier::new(n_threads + 1));
+            let mut handles = Vec::with_capacity(n_threads);
+            for t in 0..n_threads {
+                let c = Arc::clone(&cache);
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    let mut sum = 0i64;
+                    for i in 0..ops_per_thread {
+                        let tid = ((i + t * 13) as i64 % key_mask) + 1;
+                        if let Some(tbl) = c.get(tid) {
+                            sum = sum.wrapping_add(tbl.physical_id);
+                        }
+                    }
+                    black_box(sum)
+                }));
+            }
+            barrier.wait();
+            let start = Instant::now();
+            for h in handles {
+                black_box(h.join().unwrap());
+            }
+            let elapsed = start.elapsed();
+            let total_ops = (n_threads * ops_per_thread) as f64;
+            let mops = total_ops / elapsed.as_secs_f64() / 1e6;
+            let ns_per_op = elapsed.as_nanos() as f64 / total_ops;
+            println!(
+                "BENCH StatsCacheImpl::get [{label}] t={n_threads}: {mops:.2} Mops/s ({ns_per_op:.1} ns/op aggregate, {:.1} ns/op/thread)",
+                ns_per_op * n_threads as f64
+            );
+        }
+    }
+    cache.close();
+}
+
+/// D16.1 PR-1 churn microbenchmark (interleaved put+3*get at N=1k/10k/50k,
+/// `cargo test --profile release-checked -p tidb-statistics --test stats_handle_unit d161_bench_lfu_churn -- --ignored --nocapture`).
+#[test]
+#[ignore]
+fn d161_bench_lfu_churn() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    use tidb_statistics::handle::cache::new_stats_cache_impl_with_inner;
+
+    for &n in &[1_000i64, 10_000, 50_000] {
+        let cache = new_stats_cache_impl_with_inner(
+            new_lfu_stats_cache(1 << 50).expect("new_lfu_stats_cache"),
+            None,
+        );
+        for tid in 1..=n {
+            cache.put(tid, make_v2_table_with_retained_skeleton_cost(tid, 1, 8));
+        }
+        let tbls: Vec<_> = (0..2_000i64)
+            .map(|i| make_v2_table_with_retained_skeleton_cost(n + 1 + i, 1, 8))
+            .collect();
+        let t = Instant::now();
+        let mut sum = 0i64;
+        for (i, tb) in tbls.into_iter().enumerate() {
+            let i = i as i64;
+            cache.put(n + 1 + i, tb);
+            for j in 0..3 {
+                if let Some(v) = cache.get(((i * 7 + j) % n) + 1) {
+                    sum = sum.wrapping_add(v.physical_id);
+                }
+            }
+        }
+        black_box(sum);
+        println!(
+            "BENCH StatsCacheImpl churn n={n}: {:.2} us/iter",
+            t.elapsed().as_secs_f64() * 1e6 / 2_000.0
+        );
+        cache.close();
+    }
+}

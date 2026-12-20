@@ -4689,6 +4689,7 @@ dependencies = [
 name = "tidb-statistics"
 version = "0.0.0"
 dependencies = [
+ "arc-swap 1.9.3",
  "async-trait",
  "futures",
  "protobuf",
