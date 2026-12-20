@@ -10362,6 +10362,181 @@ fn taken_prepared_ast_is_put_back_on_drop_and_cancel() {
     ));
 }
 
+#[test]
+fn trace_plan_end_to_end_errors_d143_guards_and_super_read_only() {
+    use std::io::Read as _;
+    use tidb_sessionctx::variable::tidb_vars::VarTiDBSuperReadOnly;
+
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.load_common_global_variables_if_needed().unwrap();
+    s.vars_mut().current_db = "test".to_owned();
+
+    // 1. Default TRACE PLAN SELECT writes a valid deflate zip with trace.json (escape_html = false + '\n').
+    let sql = "TRACE PLAN SELECT id FROM sbtest1 WHERE id < 10";
+    let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+        .unwrap()
+        .expect("rows");
+    let mut chk = rs.new_chunk().unwrap();
+    block_on(rs.next(&mut s, &mut chk)).unwrap();
+    assert_eq!(chk.num_rows(), 1);
+    let file_name = std::str::from_utf8(chk.get_row(0).get_bytes(0))
+        .unwrap()
+        .to_owned();
+    assert!(file_name.starts_with("optimizer_trace_"), "{file_name}");
+    assert!(file_name.ends_with(".zip"), "{file_name}");
+    block_on(rs.close(&mut s)).unwrap();
+
+    let zip_path = tidb_domain::optimize_trace::get_optimizer_trace_dir_name().join(&file_name);
+    let zip = std::fs::read(&zip_path).expect("optimizer trace zip should exist");
+    let _ = std::fs::remove_file(&zip_path);
+    assert_eq!(&zip[0..4], b"PK\x03\x04");
+    let name_len = u16::from_le_bytes([zip[26], zip[27]]) as usize;
+    assert_eq!(&zip[30..30 + name_len], b"trace.json");
+    let comp_len = u32::from_le_bytes([zip[18], zip[19], zip[20], zip[21]]) as usize;
+    let mut decoder =
+        flate2::read::DeflateDecoder::new(&zip[30 + name_len..30 + name_len + comp_len]);
+    let mut trace_json = String::new();
+    decoder.read_to_string(&mut trace_json).unwrap();
+    assert!(trace_json.ends_with('\n'), "expected trailing newline");
+    assert!(
+        !trace_json.contains("\\u003c"),
+        "SetEscapeHTML(false) must not escape '<': {trace_json}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&trace_json).expect("valid JSON");
+    assert!(parsed.get("final").is_some(), "{trace_json}");
+    assert!(parsed.get("logical").is_some(), "{trace_json}");
+    assert!(parsed.get("physical").is_some(), "{trace_json}");
+    // Inner enable_optimize_trace must be restored after TRACE PLAN.
+    assert!(!s.vars().stmt_ctx().enable_optimize_trace);
+
+    // 2. Inner statement not running do_optimize (SET @a = 1) produces "null\n".
+    let set_sql = "TRACE PLAN SET @a = 1";
+    let mut rs = block_on(s.execute_stmt(parse(set_sql), set_sql))
+        .unwrap()
+        .expect("rows");
+    let mut chk = rs.new_chunk().unwrap();
+    block_on(rs.next(&mut s, &mut chk)).unwrap();
+    let set_file = std::str::from_utf8(chk.get_row(0).get_bytes(0))
+        .unwrap()
+        .to_owned();
+    block_on(rs.close(&mut s)).unwrap();
+    let set_zip_path = tidb_domain::optimize_trace::get_optimizer_trace_dir_name().join(&set_file);
+    let set_zip = std::fs::read(&set_zip_path).expect("set trace zip should exist");
+    let _ = std::fs::remove_file(&set_zip_path);
+    let name_len = u16::from_le_bytes([set_zip[26], set_zip[27]]) as usize;
+    let comp_len =
+        u32::from_le_bytes([set_zip[18], set_zip[19], set_zip[20], set_zip[21]]) as usize;
+    let mut decoder =
+        flate2::read::DeflateDecoder::new(&set_zip[30 + name_len..30 + name_len + comp_len]);
+    let mut set_json = String::new();
+    decoder.read_to_string(&mut set_json).unwrap();
+    assert_eq!(set_json, "null\n");
+
+    // 3. Invalid TARGET and invalid FORMAT return Go's exact errors before D14.3 guards.
+    let err_target = block_on(s.execute_stmt(
+        parse("TRACE PLAN TARGET = 'bogus' SELECT 1"),
+        "TRACE PLAN TARGET = 'bogus' SELECT 1",
+    ))
+    .err()
+    .expect("invalid target must error");
+    assert!(
+        err_target
+            .to_string()
+            .contains("trace plan target should only be 'estimation'"),
+        "{err_target}"
+    );
+    let err_fmt = block_on(s.execute_stmt(
+        parse("TRACE FORMAT = 'xml' SELECT 1"),
+        "TRACE FORMAT = 'xml' SELECT 1",
+    ))
+    .err()
+    .expect("invalid format must error");
+    assert!(
+        err_fmt
+            .to_string()
+            .contains("trace format should be one of 'row', 'log' or 'json'"),
+        "{err_fmt}"
+    );
+
+    // 4. Deferred variants (TRACE [FORMAT=...] and TRACE PLAN TARGET='debug') return blocked-by:D14.3 before Open,
+    //    and TRACE PLAN TARGET='estimation' returns blocked-by:D14.2 before Open until O-4b-2 lands.
+    for deferred_sql in [
+        "TRACE SELECT 1",
+        "TRACE FORMAT = 'json' SELECT 1",
+        "TRACE FORMAT = 'log' SELECT 1",
+        "TRACE PLAN TARGET = 'debug' SELECT 1",
+    ] {
+        let err = block_on(s.execute_stmt(parse(deferred_sql), deferred_sql))
+            .err()
+            .expect(deferred_sql);
+        assert_eq!(blocked(&err), Some("D14.3"), "{deferred_sql}: {err}");
+    }
+    let est_sql = "TRACE PLAN TARGET = 'estimation' SELECT id FROM sbtest1 WHERE id < 10";
+    let est_err = block_on(s.execute_stmt(parse(est_sql), est_sql))
+        .err()
+        .expect(est_sql);
+    assert_eq!(blocked(&est_err), Some("D14.2"), "{est_sql}: {est_err}");
+
+    // 5. tidb_super_read_only=ON with privilege manager rejects TRACE PLAN with ErrSQLInReadOnlyMode (1836).
+    struct DenyDynamicPrivMgr;
+    impl tidb_privilege::PrivilegeManager for DenyDynamicPrivMgr {
+        fn request_verification(
+            &self,
+            _: &[tidb_parser::auth::RoleIdentity],
+            _: &str,
+            _: &str,
+            _: &str,
+            _: tidb_base::mysql::PrivilegeType,
+        ) -> bool {
+            true
+        }
+        fn request_verification_with_user(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: tidb_base::mysql::PrivilegeType,
+            _: Option<&tidb_parser::auth::UserIdentity>,
+        ) -> bool {
+            true
+        }
+        fn request_dynamic_verification(
+            &self,
+            _: &[tidb_parser::auth::RoleIdentity],
+            _: &str,
+            _: bool,
+        ) -> bool {
+            false
+        }
+        fn request_dynamic_verification_with_user(
+            &self,
+            _: &str,
+            _: bool,
+            _: Option<&tidb_parser::auth::UserIdentity>,
+        ) -> bool {
+            false
+        }
+        fn db_is_visible(&self, _: &[tidb_parser::auth::RoleIdentity], _: &str) -> bool {
+            true
+        }
+    }
+    s.set_privilege_manager(Some(Arc::new(DenyDynamicPrivMgr)));
+    let prev_sro = VarTiDBSuperReadOnly.swap(true, SeqCst);
+    let sro_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        block_on(s.execute_stmt(parse("TRACE PLAN SELECT 1"), "TRACE PLAN SELECT 1"))
+            .err()
+            .expect("TRACE PLAN under tidb_super_read_only=ON must fail")
+    }));
+    VarTiDBSuperReadOnly.store(prev_sro, SeqCst);
+    let sro_err = sro_res.unwrap();
+    assert!(
+        sro_err.to_string().contains("read-only mode"),
+        "expected ErrSQLInReadOnlyMode, got: {sro_err}"
+    );
+}
+
 #[tokio::test]
 async fn admin_show_slow_end_to_end_records_and_queries_domain() {
     async fn exec_show_slow(s: &mut Session, sql: &str) -> Vec<Vec<String>> {

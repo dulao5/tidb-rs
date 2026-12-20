@@ -178,6 +178,8 @@ pub enum PhysicalKind {
     ShowSlow,
     /// `*ShowNextRowID`.
     ShowNextRowID,
+    /// `*Trace`.
+    Trace,
     /// `*PhysicalUnionAll`.
     UnionAll,
     /// `*PhysicalCTE`.

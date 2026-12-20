@@ -342,6 +342,8 @@ pub struct Domain {
     bind_info_time_zone: std::sync::OnceLock<Arc<tidb_base::gostd::time::Location>>,
     /// Background task handle for `load_bind_info_loop`.
     bind_info_loop_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Background task handle for periodic dump-file GC (`DumpFileGcChecker`, 10m lease / 1h retention).
+    dump_file_gc_handle: Mutex<Option<JoinHandle<()>>>,
     /// In-memory top-N and recent slow query lists (`do.slowQuery` in Go, `ADMIN SHOW SLOW`).
     slow_query: Arc<crate::topn_slow_query::TopNSlowQueries>,
     /// Background task handle for `top_n_slow_query_loop`.
@@ -501,6 +503,7 @@ pub fn new_domain_with_lease_and_guard(
         )),
         bind_info_time_zone: std::sync::OnceLock::new(),
         bind_info_loop_handle: Mutex::new(None),
+        dump_file_gc_handle: Mutex::new(None),
         slow_query: Arc::new(crate::topn_slow_query::TopNSlowQueries::new(
             config::get_global_config()
                 .in_mem_slow_query_top_n_num
@@ -2152,6 +2155,38 @@ impl Domain {
             }
         }
         {
+            let mut slot = self.dump_file_gc_handle.lock();
+            if slot.is_none() {
+                let mut exit_rx = self.exit_tx.subscribe();
+                let checker = crate::optimize_trace::DumpFileGcChecker::new(vec![
+                    crate::optimize_trace::get_optimizer_trace_dir_name(),
+                ]);
+                *slot = Some(handle.spawn(async move {
+                    // Start after one full lease interval (like Go's time.NewTicker) so the first
+                    // wait still listens for `exit_rx.changed()` on `Domain::close()`.
+                    let start =
+                        tokio::time::Instant::now() + crate::optimize_trace::DUMP_FILE_GC_LEASE;
+                    let mut ticker =
+                        tokio::time::interval_at(start, crate::optimize_trace::DUMP_FILE_GC_LEASE);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        tokio::select! {
+                            _ = exit_rx.changed() => break,
+                            _ = ticker.tick() => {
+                                let c = checker.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    c.gc_dump_files(
+                                        crate::optimize_trace::DUMP_FILE_GC_DURATION_DEFAULT,
+                                    );
+                                })
+                                .await;
+                            }
+                        }
+                    }
+                }));
+            }
+        }
+        {
             let mut slot = self.top_n_slow_query_handle.lock();
             if slot.is_none() {
                 let domain = Arc::clone(self);
@@ -2195,6 +2230,7 @@ impl Domain {
             self.topology_keeper_handle.lock().take(),
             self.gc_old_version_handle.lock().take(),
             self.bind_info_loop_handle.lock().take(),
+            self.dump_file_gc_handle.lock().take(),
             self.top_n_slow_query_handle.lock().take(),
         ]
         .into_iter()

@@ -46,6 +46,7 @@ SSL
 SUM over the non\-numeric column '.*'
 TABLE/VALUES statements
 TABLESAMPLE
+TRACE statements \(read\-only prototype\)
 UNION/EXCEPT/INTERSECT
 WHERE conditions other than comparisons of the integer primary key with constants
 WHERE/GROUP BY/ORDER BY in a SELECT without FROM
