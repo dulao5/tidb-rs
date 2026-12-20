@@ -181,12 +181,12 @@ fn parse_float64(v: &str) -> Result<Threshold, Error> {
     Ok(Threshold::F64(f))
 }
 
-// go: parseBool L1
+/// Parse a Go `strconv.ParseBool` boolean string (`1/t/T/TRUE/true/True` or `0/f/F/FALSE/false/False`).
 // go-std: strconv.ParseBool L1
-fn parse_bool(v: &str) -> Result<Threshold, Error> {
+pub fn parse_bool_str(v: &str) -> Result<bool, Error> {
     match v {
-        "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(Threshold::Bool(true)),
-        "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(Threshold::Bool(false)),
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(false),
         _ => {
             let quoted = tidb_base::gofmt::sprintf(
                 "%q",
@@ -198,6 +198,11 @@ fn parse_bool(v: &str) -> Result<Threshold, Error> {
             Err(errors::new(m))
         }
     }
+}
+
+// go: parseBool L1
+fn parse_bool(v: &str) -> Result<Threshold, Error> {
+    Ok(Threshold::Bool(parse_bool_str(v)?))
 }
 
 /// ParseSlowLogFieldValue is exporting for testing.
