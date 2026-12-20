@@ -924,11 +924,7 @@ impl<'ast> PlanBuilder<'ast> {
             ResultSetRef::Node(ast::ResultSetNode::Select(x)) => self.build_select(ctx, x),
             ResultSetRef::Node(ast::ResultSetNode::SetOpr(x)) => self.build_set_opr(ctx, x),
             ResultSetRef::Node(ast::ResultSetNode::Unported(_)) => {
-                // glue: blocked-by:D02.2 (a FROM clause the Rust parser builds as a placeholder)
-                Err(blocked(
-                    "D02.2",
-                    "a result set node the Rust parser does not build",
-                ))
+                Err(Error::plain("internal: unported ResultSetNode in SELECT"))
             }
             ResultSetRef::Node(ast::ResultSetNode::TableName(_)) => Err(ErrUnsupportedType
                 .gen_with_stack(
@@ -1113,8 +1109,7 @@ impl<'ast> PlanBuilder<'ast> {
         // (Go's `Left` is never nil; the Rust AST's is an `Option`, checked once here for both
         // cases.)
         let Some(left) = &join_node.left else {
-            // glue: blocked-by:D02.2 (a join without a left side from the Rust parser)
-            return Err(blocked("D02.2", "a join without a left side"));
+            return Err(Error::plain("internal: Join node missing left side"));
         };
         let Some(right) = &join_node.right else {
             return self.build_result_set_node(ctx, ResultSetRef::Node(left), false);
@@ -2859,10 +2854,7 @@ impl<'ast> PlanBuilder<'ast> {
                         }
                     }
                     ast::SetOprNode::Unported(_) => {
-                        return Err(blocked(
-                            "D02.2",
-                            "unported set operation operand in parser AST",
-                        ));
+                        return Err(Error::plain("internal: unported SetOprNode"));
                     }
                 }
                 if break_iteration {
@@ -2981,10 +2973,7 @@ impl<'ast> PlanBuilder<'ast> {
                 x.after_set_operator,
             ),
             ast::SetOprNode::Unported(_) => {
-                return Err(blocked(
-                    "D02.2",
-                    "unported set operation operand in parser AST",
-                ));
+                return Err(Error::plain("internal: unported SetOprNode"));
             }
         };
         if selects.len() == 1 {
@@ -3013,10 +3002,7 @@ impl<'ast> PlanBuilder<'ast> {
                     )?
                 }
                 ast::SetOprNode::Unported(_) => {
-                    return Err(blocked(
-                        "D02.2",
-                        "unported set operation operand in parser AST",
-                    ));
+                    return Err(Error::plain("internal: unported SetOprNode"));
                 }
             };
             if schema_of(&ctx.arena, right_plan).len() != column_nums {
@@ -9961,13 +9947,9 @@ impl<'ast> PlanBuilder<'ast> {
                     ),
                     y.after_set_operator,
                 ),
-                ast::SetOprNode::Unported(_) => (
-                    Err(blocked(
-                        "D02.2",
-                        "unported set operation operand in parser AST",
-                    )),
-                    None,
-                ),
+                ast::SetOprNode::Unported(_) => {
+                    (Err(Error::plain("internal: unported SetOprNode")), None)
+                }
             };
 
             if build_res.is_ok() {

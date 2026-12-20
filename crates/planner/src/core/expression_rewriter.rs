@@ -1028,7 +1028,9 @@ pub(crate) fn value_expr_go_value(v: &ast::ValueExpr) -> GoValue {
 // glue: ast.FuncCastExpr.Tp (the Rust AST's FieldType stand-in, D02.2)
 fn cast_target_type(tp: &ast::FieldType) -> Result<FieldType, Error> {
     if let Some(kind) = tp.unported {
-        return Err(blocked("D02.2", &format!("the CAST target type {kind}")));
+        return Err(Error::plain(format!(
+            "internal: unported CAST target type {kind}"
+        )));
     }
     let mut ft = FieldType::default();
     ft.set_type(tp.tp);
@@ -1765,9 +1767,9 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             }
             AstExpr::SetCollation(v) => self.set_collation(v)?,
             AstExpr::Unported(_) => {
-                // glue: blocked-by:D02.2 (an AST node the Rust parser does not model)
+                // glue: blocked-by:D09.15 (DML/DDL/CALL expression placeholder not reached on read path)
                 return Err(blocked(
-                    "D02.2",
+                    "D09.15",
                     "an expression node the parser does not model yet",
                 ));
             }

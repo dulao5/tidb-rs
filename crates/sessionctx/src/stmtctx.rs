@@ -2539,15 +2539,15 @@ fn new_err_ctx(
 }
 
 /// GetStmtLabel generates a label for a statement. Go first takes a label put in the context
-/// (`stmtLabelKey`), which no caller on the new stack sets. A statement the Rust parser does
-/// not model is a boundary.
-// go: GetStmtLabel L2 (no context label; an unported statement is blocked-by:D02.2)
+/// (`stmtLabelKey`), which no caller on the new stack sets. Unported statements (primarily
+/// DML/DDL write path, plus a small set of unported non-DML statements) hit this temporary stub.
+// go: GetStmtLabel L2 (no context label; an unported statement is blocked-by:D09.15)
 pub fn get_stmt_label(node: &tidb_parser::ast::Stmt) -> Result<String, Error> {
     match tidb_parser::ast::get_stmt_label(node) {
         Some(label) => Ok(label.to_owned()),
-        // glue: blocked-by:D02.2 (the label of a statement the Rust AST does not model)
+        // glue: blocked-by:D09.15 (the label of an unported statement, primarily DML/DDL write path)
         None => Err(tidb_base::blocked::blocked(
-            "D02.2",
+            "D09.15",
             "the statement label of an unported statement (GetStmtLabel)",
         )),
     }
