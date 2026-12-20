@@ -593,21 +593,15 @@ impl<'ast> PlanBuilder<'ast> {
                 self.build_select(ctx, x)
             }
             Stmt::SetOpr(x) => self.build_set_opr(ctx, x),
-            Stmt::Use(raw) => {
-                if raw.db_name.is_empty() {
-                    return Err(tidb_base::dbterror::plannererrors::ErrNoDB.clone());
-                }
-                Err(blocked("D12.12", "the Simple plan"))
-            }
             Stmt::Show(x) => self.build_show(ctx, x),
             Stmt::Admin(x) if x.tp == tidb_parser::ast::AdminStmtType::AdminShowDDLJobs => {
                 self.build_admin_show_ddl_jobs(ctx, x)
             }
             Stmt::Explain(x) => match &x.stmt {
                 Stmt::Show(s) => self.build_show(ctx, s),
-                _ => Err(blocked("D12.12", "the Explain plan")),
+                _ => Err(blocked("X", "unported write/DDL Explain statement")),
             },
-            _ => Err(blocked("D12.12", "the plan of this statement")),
+            _ => Err(blocked("X", "unported write/DDL/ACL statement")),
         }
     }
 
@@ -778,7 +772,7 @@ impl<'ast> PlanBuilder<'ast> {
                 }
                 Ok(Simple::from_use(ctx, raw, resolve_ctx))
             }
-            _ => Err(blocked("D12.12", "the Simple plan of this statement")),
+            _ => Err(blocked("X", "unported write/ACL/DDL Simple statement")),
         }
     }
 

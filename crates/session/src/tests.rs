@@ -9773,12 +9773,12 @@ fn hypo_index_ddl_explain_and_show_create_table() {
     assert!(
         exec_err(&mut s, "CREATE INDEX real_idx ON t (a)")
             .to_string()
-            .contains("blocked-by:D12.12")
+            .contains("blocked-by:X")
     );
     assert!(
         exec_err(&mut s, "DROP INDEX real_idx ON t")
             .to_string()
-            .contains("blocked-by:D12.12")
+            .contains("blocked-by:X")
     );
 }
 
