@@ -465,6 +465,7 @@ fn sync_readonly_memory_globals_propagates_to_live_stmt_summary_map() {
     use tidb_sessionctx::variable::hook_state::stmt_summary;
     use tidb_sessionctx::variable::session::sync_readonly_memory_globals;
 
+    let _topsql_lock = crate::TOPSQL_STATE_TEST_LOCK.lock();
     let _g = OPTS_LOCK.lock();
     let _o = Opts::set(1800, 24, 4096);
     let m = *StmtSummaryByDigestMap;
