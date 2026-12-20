@@ -1413,11 +1413,9 @@ impl ExecStmt {
     /// SummaryStmt collects statements for information_schema.statements_summary
     /// (D14.2 spec §3.2). The inputs the new stack does not collect are left out of
     /// `StmtExecInfo` (spec §3.4).
-    // go: ExecStmt.SummaryStmt L2 (no RU/CPU inputs, spec §3.4; v1 map only)
+    // go: ExecStmt.SummaryStmt L2 (no RU/CPU inputs, spec §3.4; dispatches through stmtsummary::v2)
     pub fn summary_stmt(&mut self, sctx: &mut dyn SessionContext, succ: bool) {
-        use tidb_observe::stmtsummary::{
-            StmtExecInfo, StmtSummaryByDigestMap, enabled, enabled_internal,
-        };
+        use tidb_observe::stmtsummary::{StmtExecInfo, v2 as stmtsummaryv2};
         let sess_vars = sctx.get_session_vars();
         let user_string = sess_vars
             .user
@@ -1425,9 +1423,9 @@ impl ExecStmt {
             .map(|u| u.username.clone())
             .unwrap_or_default();
         // Internal SQLs must also be recorded to keep the consistency of `PrevStmt` and `PrevStmtDigest`.
-        // stmtsummaryv2.Enabled() / EnabledInternal(): the v1 map's with persistence off.
-        if !enabled()
-            || ((sess_vars.in_restricted_sql || user_string.is_empty()) && !enabled_internal())
+        if !stmtsummaryv2::enabled()
+            || ((sess_vars.in_restricted_sql || user_string.is_empty())
+                && !stmtsummaryv2::enabled_internal())
         {
             sctx.get_session_vars_mut().set_prev_stmt_digest("");
             return;
@@ -1563,8 +1561,7 @@ impl ExecStmt {
             plan_cache_unqualified: stmt_ctx.plan_cache_tracker.plan_cache_unqualified(),
             lazy_info: &lazy,
         };
-        // stmtsummaryv2.Add: the v1 map with persistence off.
-        StmtSummaryByDigestMap.add_statement(&stmt_exec_info);
+        stmtsummaryv2::add(&stmt_exec_info);
         let SummaryLazyInfo { sctx, writes, .. } = lazy;
         drop(stmt_ctx_arc);
         // The encoded plan is written back to the statement context only here, after the

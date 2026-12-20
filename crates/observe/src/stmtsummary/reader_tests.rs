@@ -228,12 +228,40 @@ fn access_privilege() {
     assert_eq!(read(None, false), vec!["d1", "d2"]);
 }
 
-/// The columns of spec §3.4 are refused when the reader is created.
+/// The columns of spec §3.4 & §7.7 are refused when the reader is created (with
+/// `AVG_TIDB_CPU_TIME` gated on `tidb_enable_top_sql` per Owner ruling A1-strict).
 #[test]
 fn uncollected_columns() {
     let _g = OPTS_LOCK.lock();
     let _o = Opts::set(1800, 24, 4096);
-    for (col, block) in [(AvgTidbCPUTimeStr, "D14.2"), (MaxRequestUnitReadStr, "N10")] {
+    struct TopSqlRestore(bool);
+    impl Drop for TopSqlRestore {
+        fn drop(&mut self) {
+            if self.0 {
+                tidb_sessionctx::topsql_state::enable_top_sql();
+            } else {
+                tidb_sessionctx::topsql_state::disable_top_sql();
+            }
+        }
+    }
+    let _restore_top_sql = TopSqlRestore(tidb_sessionctx::topsql_state::top_sql_enabled());
+
+    tidb_sessionctx::topsql_state::disable_top_sql();
+    assert!(
+        new_stmt_summary_reader_of(
+            new_map(),
+            None,
+            false,
+            &[AvgTidbCPUTimeStr],
+            String::new(),
+            gotime::utc(),
+        )
+        .is_ok(),
+        "AVG_TIDB_CPU_TIME must succeed when tidb_enable_top_sql=OFF"
+    );
+
+    tidb_sessionctx::topsql_state::enable_top_sql();
+    for (col, block) in [(AvgTidbCPUTimeStr, "D14.3"), (MaxRequestUnitReadStr, "N10")] {
         let err = new_stmt_summary_reader_of(
             new_map(),
             None,
@@ -246,6 +274,7 @@ fn uncollected_columns() {
         .unwrap_or_else(|| panic!("{col} should be a boundary"));
         assert_eq!(blocked_by(&err), Some(block), "{col}");
     }
+    tidb_sessionctx::topsql_state::disable_top_sql();
 
     // Parse latency columns are collected and return computed averages and maxima.
     let m_parse = new_map();
@@ -445,7 +474,44 @@ fn avg_tikv_cpu_time_averages_over_exec_count() {
         vec![vec!["d3", "1", "700"], vec!["<nil>", "2", "3000"]]
     );
 
-    // 4. AVG_TIDB_CPU_TIME stays blocked (D14.2, Top SQL).
+    // 4. AVG_TIDB_CPU_TIME (Owner ruling A1-strict):
+    //    - when tidb_enable_top_sql = OFF (default): succeeds and returns 0 (or average of sum_tidb_cpu).
+    //    - when tidb_enable_top_sql = ON: fails before Open with blocked-by:D14.3.
+    struct TopSqlRestore(bool);
+    impl Drop for TopSqlRestore {
+        fn drop(&mut self) {
+            if self.0 {
+                tidb_sessionctx::topsql_state::enable_top_sql();
+            } else {
+                tidb_sessionctx::topsql_state::disable_top_sql();
+            }
+        }
+    }
+    let _restore_top_sql = TopSqlRestore(tidb_sessionctx::topsql_state::top_sql_enabled());
+
+    tidb_sessionctx::topsql_state::disable_top_sql();
+    let cpu_reader = new_stmt_summary_reader_of(
+        m,
+        None,
+        false,
+        &[DigestStr, AvgTidbCPUTimeStr],
+        String::new(),
+        gotime::utc(),
+    )
+    .expect("AVG_TIDB_CPU_TIME must succeed when tidb_enable_top_sql=OFF");
+    let mut cpu_rows: Vec<Vec<String>> = cpu_reader
+        .get_stmt_summary_current_rows()
+        .unwrap()
+        .iter()
+        .map(|r| texts(r))
+        .collect();
+    cpu_rows.sort();
+    assert_eq!(
+        cpu_rows,
+        vec![vec!["d_point_get", "999"], vec!["d_zero", "0"]]
+    );
+
+    tidb_sessionctx::topsql_state::enable_top_sql();
     let err = new_stmt_summary_reader_of(
         new_map(),
         None,
@@ -455,8 +521,8 @@ fn avg_tikv_cpu_time_averages_over_exec_count() {
         gotime::utc(),
     )
     .err()
-    .expect("AVG_TIDB_CPU_TIME must remain blocked");
-    assert_eq!(blocked_by(&err), Some("D14.2"));
+    .expect("AVG_TIDB_CPU_TIME must be blocked when tidb_enable_top_sql=ON");
+    assert_eq!(blocked_by(&err), Some("D14.3"));
 }
 
 #[test]

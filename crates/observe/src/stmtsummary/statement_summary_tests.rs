@@ -561,22 +561,30 @@ fn persistent_mode_skips_v1_map_writes() {
     opts::EnableInternalQuery.store(true, Ordering::SeqCst);
     assert!(enabled());
     assert!(enabled_internal());
+    assert!(super::super::v2::enabled());
+    assert!(super::super::v2::enabled_internal());
 
     let mut persistent_cfg = (*prev).clone();
     persistent_cfg.instance.stmt_summary_enable_persistent = true;
     tidb_base::config::store_global_config(Arc::new(persistent_cfg));
 
-    // Go stmtsummaryv2 never touches the v1 map when persistent mode is enabled.
-    assert!(!enabled());
-    assert!(!enabled_internal());
+    // v1 `enabled()` / `enabled_internal()` remain pure L1 checks on the v1 atomics, while
+    // the `stmtsummary::v2` dispatch wrappers return `false` and never touch the v1 map.
+    assert!(enabled());
+    assert!(enabled_internal());
+    assert!(!super::super::v2::enabled());
+    assert!(!super::super::v2::enabled_internal());
 
-    let m = new_map();
     let sc = stmt_ctx();
-    let li = lazy("SELECT 1");
-    let sei = exec_info(&sc, &li);
-    m.add_statement_at(&sei, 1_600_000_100);
+    let li = lazy("SELECT /* persistent_v2_no_v1_write */ 1");
+    let mut sei = exec_info(&sc, &li);
+    sei.digest = "persistent_v2_skip_digest".to_owned();
+    super::super::v2::add(&sei);
+    let (entries, _) = StmtSummaryByDigestMap.snapshot();
     assert!(
-        m.snapshot().0.is_empty(),
-        "v1 map must stay empty when tidb_stmt_summary_enable_persistent is true"
+        !entries
+            .iter()
+            .any(|e| e.inner.lock().digest == "persistent_v2_skip_digest"),
+        "v1 global map must not receive writes via v2::add when tidb_stmt_summary_enable_persistent is true"
     );
 }

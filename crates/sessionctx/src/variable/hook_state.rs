@@ -44,18 +44,10 @@ pub static CommitterConcurrency: AtomicI32 =
 /// Go `tls.RequireSecureTransport` (pkg/util/tls).
 // go-dep: github.com/pingcap/tidb/pkg/util/tls.RequireSecureTransport L1
 pub static RequireSecureTransport: AtomicBool = AtomicBool::new(false);
-/// Go `topsqlstate.DefTiDBTopSQLMaxTimeSeriesCount`.
-// go-dep: github.com/pingcap/tidb/pkg/util/topsql/state.DefTiDBTopSQLMaxTimeSeriesCount L1
-pub const DefTiDBTopSQLMaxTimeSeriesCount: i64 = 100;
-/// Go `topsqlstate.DefTiDBTopSQLMaxMetaCount`.
-// go-dep: github.com/pingcap/tidb/pkg/util/topsql/state.DefTiDBTopSQLMaxMetaCount L1
-pub const DefTiDBTopSQLMaxMetaCount: i64 = 5000;
-/// Go `topsqlstate.GlobalState.MaxStatementCount`.
-// go-dep: github.com/pingcap/tidb/pkg/util/topsql/state.GlobalState L1
-pub static TopSQLMaxStatementCount: AtomicI64 = AtomicI64::new(DefTiDBTopSQLMaxTimeSeriesCount);
-/// Go `topsqlstate.GlobalState.MaxCollect`.
-// go-dep: github.com/pingcap/tidb/pkg/util/topsql/state.GlobalState L1
-pub static TopSQLMaxCollect: AtomicI64 = AtomicI64::new(DefTiDBTopSQLMaxMetaCount);
+pub use crate::topsql_state::{
+    DefTiDBTopSQLEnable, DefTiDBTopSQLMaxMetaCount, DefTiDBTopSQLMaxTimeSeriesCount,
+    TopSQLMaxCollect, TopSQLMaxStatementCount, disable_top_sql, enable_top_sql, top_sql_enabled,
+};
 /// Go `gctuner.EnableGOGCTuner` (the Go GC tuner: runtime-only, N8 §3.4).
 // go-dep: github.com/pingcap/tidb/pkg/util/gctuner.EnableGOGCTuner L2 [runtime-only]
 pub static EnableGOGCTuner: AtomicBool = AtomicBool::new(false);

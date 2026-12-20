@@ -7428,14 +7428,44 @@ fn summary_stmt_wires_tikv_cpu_time_and_blocks_tidb_cpu_time() {
         ]
     );
 
-    // AVG_TIDB_CPU_TIME still stops at the D14.2 Top SQL boundary.
+    // AVG_TIDB_CPU_TIME (Owner ruling A1-strict):
+    // - with tidb_enable_top_sql = OFF (default): returns 0 (matching Go v8.5.8).
+    // - with tidb_enable_top_sql = ON: fails before Open with blocked-by:D14.3.
+    struct TopSqlRestore(bool);
+    impl Drop for TopSqlRestore {
+        fn drop(&mut self) {
+            if self.0 {
+                tidb_sessionctx::topsql_state::enable_top_sql();
+            } else {
+                tidb_sessionctx::topsql_state::disable_top_sql();
+            }
+        }
+    }
+    let _restore_top_sql = TopSqlRestore(tidb_sessionctx::topsql_state::top_sql_enabled());
+
+    tidb_sessionctx::topsql_state::disable_top_sql();
+    let mut rs_cpu = block_on(s.execute_stmt(
+        parse("SELECT AVG_TIDB_CPU_TIME FROM information_schema.statements_summary WHERE SCHEMA_NAME = 'stmtsummarytikvcputest'"),
+        "SELECT AVG_TIDB_CPU_TIME FROM information_schema.statements_summary WHERE SCHEMA_NAME = 'stmtsummarytikvcputest'",
+    ))
+    .unwrap_or_else(|e| panic!("AVG_TIDB_CPU_TIME must succeed when Top SQL is OFF: {e}"))
+    .expect("record set");
+    let cpu_rows = drain_text(&mut s, &mut rs_cpu);
+    block_on(rs_cpu.close(&mut s)).unwrap();
+    assert!(!cpu_rows.is_empty());
+    assert!(
+        cpu_rows.iter().all(|r| r == &vec!["0".to_owned()]),
+        "{cpu_rows:?}"
+    );
+
+    tidb_sessionctx::topsql_state::enable_top_sql();
     let err = block_on(s.execute_stmt(
         parse("SELECT AVG_TIDB_CPU_TIME FROM information_schema.statements_summary"),
         "SELECT AVG_TIDB_CPU_TIME FROM information_schema.statements_summary",
     ))
     .err()
-    .expect("AVG_TIDB_CPU_TIME must remain blocked");
-    assert_eq!(blocked_by(&err), Some("D14.2"));
+    .expect("AVG_TIDB_CPU_TIME must be blocked when Top SQL is ON");
+    assert_eq!(blocked_by(&err), Some("D14.3"));
 }
 
 /// The summary row of a `COMMIT` samples the previous statement of the session
@@ -7786,12 +7816,12 @@ fn uncollected_summary_column_stops_before_open_and_is_not_summarized() {
         hostname: "%".to_owned(),
         ..Default::default()
     });
-    let sql = "SELECT AVG_TIDB_CPU_TIME FROM information_schema.statements_summary";
+    let sql = "SELECT AVG_REQUEST_UNIT_READ FROM information_schema.statements_summary";
     let err = match block_on(s.execute_stmt(parse(sql), sql)) {
         Err(e) => e,
         Ok(_) => panic!("{sql}: expected a boundary error before a record set"),
     };
-    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D14.2"), "{err}");
+    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("N10"), "{err}");
 
     let sql = "SELECT SCHEMA_NAME, EXEC_COUNT FROM information_schema.statements_summary \
                WHERE SCHEMA_NAME = 'stmtsummaryboundary'";
