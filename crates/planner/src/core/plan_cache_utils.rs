@@ -829,6 +829,13 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
 
     let mut dest_builder = new_plan_builder(&[]);
     let _ = dest_builder.init(vars, Some(InfoSchemaHandle(Arc::clone(&ret_is))), None);
+    dest_builder.domain_is = domain_is
+        .map(|d| InfoSchemaHandle(d.snapshot()))
+        .or_else(|| {
+            ctx.domain_info_schema
+                .as_ref()
+                .map(|d| InfoSchemaHandle(Arc::clone(d)))
+        });
     // The Rust AST keeps byte spans into the raw bytes it was parsed from (Go: ast.Node.SetText).
     dest_builder.raw_sql = param_sql_bytes;
     dest_builder.client_enc = Some(client_enc);

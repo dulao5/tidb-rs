@@ -1345,8 +1345,11 @@ pub fn has_auto_convert_warning() -> Result<(), Error> {
 /// Differences (boundary stubs):
 /// - `domain.GetDomain(sctx)` uses the domain InfoSchema handed in when present, falling back to
 ///   `domain_accessor.latest_table_by_name_resident(...)` when `domain_is` is `None`.
-/// - Global temporary tables (`skipLock`, `SessionExtendedInfoSchema.MdlTables`) are
-///   `blocked-by:D06.3` (part 2: the session-extended InfoSchema).
+/// - Global temporary tables (`TempTableGlobal`) set `skip_lock = true` and skip MDL map
+///   writes (matching Go's `!skipLock` guards) while still checking the domain's latest table
+///   definition; because `SessionExtendedInfoSchema.MdlTables` is not ported, the same-table
+///   check below succeeds without locking when the domain matches and falls back to
+///   `blocked-by:D06.3` (`UpdateTableInfo`) if the domain has a newer definition.
 /// - `table.TableFromMeta(autoid.NewAllocatorsFromTblInfo(...))`: the planner uses the
 ///   table's meta only, the copy with the hidden new index is that meta.
 /// - `SessionExtendedInfoSchema.UpdateTableInfo` (so that later lookups of the transaction
@@ -1357,7 +1360,7 @@ pub fn has_auto_convert_warning() -> Result<(), Error> {
 ///   with the PoC's (the column check of a prepared statement owned by both stays valid).
 /// - `curTxn.SetOption(kv.TableToColumnMaps, nil)` resets a cache of the write path: a
 ///   read-only session never sets it.
-// go: tryLockMDLAndUpdateSchemaIfNecessary L2 (global temporary tables and UpdateTableInfo: blocked-by:D06.3; the domain is passed in)
+// go: tryLockMDLAndUpdateSchemaIfNecessary L2 (SessionExtendedInfoSchema.UpdateTableInfo: blocked-by:D06.3; the domain is passed in)
 pub fn try_lock_mdl_and_update_schema_if_necessary(
     vars: &mut SessionVars,
     db_name: &tidb_parser::model::CIStr,
@@ -1440,21 +1443,14 @@ fn try_lock_mdl_inner(
     if mdl.0.lock().contains_key(&table_info.id) {
         return Ok(table_info);
     }
-    if skip_lock {
-        // se.MdlTables.TableByID: "Already attach."
-        // glue: blocked-by:D06.3 (global temporary tables: SessionExtendedInfoSchema.MdlTables)
-        return Err(blocked(
-            "D06.3",
-            "global temporary tables (SessionExtendedInfoSchema.MdlTables)",
-        ));
-    }
-
     // We need to write 0 to the map to block the txn.
     // If we don't write 0, consider the following case:
     // the background mdl check loop gets the mdl lock from this txn. But the domain infoSchema may be changed before writing the ver to the map.
     // In this case, this TiDB wrongly gets the mdl lock.
-    mdl.0.lock().insert(table_info.id, 0);
-    *locked_id = table_info.id;
+    if !skip_lock {
+        mdl.0.lock().insert(table_info.id, 0);
+        *locked_id = table_info.id;
+    }
     let (domain_schema_ver, mut tbl) = if let Some(domain_schema) = domain_is {
         let ver = domain_schema.schema_meta_version();
         let t = domain_schema.table_by_name(db_name, &table_info.name)?;
@@ -1483,8 +1479,10 @@ fn try_lock_mdl_inner(
     } else {
         return Err(tidb_base::errors::new("domain not found for ctx"));
     };
-    mdl.0.lock().insert(tbl.id, domain_schema_ver);
-    *locked_id = tbl.id;
+    if !skip_lock {
+        mdl.0.lock().insert(tbl.id, domain_schema_ver);
+        *locked_id = tbl.id;
+    }
     // Check the table change, if adding new public index or modify a column, we need to handle them.
     if tbl.revision != table_info.revision && !vars.is_pessimistic_read_consistency() {
         tbl = check_table_change(&table_info, tbl)?;
