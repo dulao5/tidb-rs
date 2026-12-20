@@ -1569,12 +1569,6 @@ mod tests {
         fn as_tidb_session_mut(&mut self) -> Option<&mut Session> {
             self.0.as_tidb_session_mut()
         }
-        fn set_dispatch_time(&mut self, instant: std::time::Instant, sys: std::time::SystemTime) {
-            self.0.set_dispatch_time(instant, sys);
-        }
-        fn clear_dispatch_time(&mut self) {
-            self.0.clear_dispatch_time();
-        }
         fn set_process_info(
             &mut self,
             sql: &str,

@@ -654,16 +654,6 @@ pub trait QueryCtx: Send {
     // glue: QueryCtx set_command_value updater
     fn set_command_value(&mut self, _cmd: u8) {}
 
-    /// Supplies a single-use dispatch clock anchor `(Instant, SystemTime)` for the first
-    /// statement in `ClientConn::dispatch` to avoid redundant `clock_gettime` calls
-    /// (D16.1 Item 1, `rs-native-opt`).
-    // glue: QueryCtx set_dispatch_time updater
-    fn set_dispatch_time(&mut self, _instant: std::time::Instant, _sys: std::time::SystemTime) {}
-
-    /// Clears any unconsumed dispatch clock anchor at dispatch exit.
-    // glue: QueryCtx clear_dispatch_time updater
-    fn clear_dispatch_time(&mut self) {}
-
     /// Updates `ProcessInfo` for the current command (`Session.SetProcessInfo`).
     // glue: QueryCtx set_process_info updater
     fn set_process_info(

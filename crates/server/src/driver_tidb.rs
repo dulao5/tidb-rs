@@ -6,7 +6,6 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Instant, SystemTime};
 
 use async_trait::async_trait;
 use tidb_base::Error;
@@ -1932,16 +1931,6 @@ impl QueryCtx for TiDBContext {
     // glue: QueryCtx.set_command_value
     fn set_command_value(&mut self, cmd: u8) {
         self.session.set_command_value(cmd);
-    }
-
-    // glue: QueryCtx.set_dispatch_time
-    fn set_dispatch_time(&mut self, instant: Instant, sys: SystemTime) {
-        self.session.set_dispatch_time(instant, sys);
-    }
-
-    // glue: QueryCtx.clear_dispatch_time
-    fn clear_dispatch_time(&mut self) {
-        self.session.clear_dispatch_time();
     }
 
     // glue: QueryCtx.set_process_info

@@ -364,7 +364,6 @@ impl Factory {
             stmts: HashMap::new(),
             warnings: Vec::new(),
             default_vars: None,
-            dispatch_sys_time: None,
             // Go's `session.SetCollation` at the handshake (`SetSystemVarWithoutValidation`).
             session_values: router::sync::SET_NAMES_VARIABLES
                 .iter()
@@ -586,9 +585,6 @@ struct PocState {
     /// writes them into, and the ones `@@name` reads ([`constant`]). Made at the first
     /// statement that needs them.
     default_vars: Option<Box<tidb_sessionctx::variable::session::SessionVars>>,
-    /// Dispatch `SystemTime` anchor supplied by `ClientConn::dispatch` so `store_process_info_entry`
-    /// avoids a redundant `clock_gettime` syscall (D16.1 Item 1, `rs-native-opt`).
-    dispatch_sys_time: Option<SystemTime>,
     /// The session values the prototype gave its session variables (the handshake's charset,
     /// the `SET`s it accepted), in order, last write per variable: `default_session` writes
     /// them again (Go's `SetSystemVarWithoutValidation`) when it makes `default_vars` anew
@@ -1129,7 +1125,7 @@ impl PocState {
                 session_mem_quota_query: v.mem_quota_query,
             })
             .unwrap_or_default();
-        store_process_info_entry_with_time(
+        store_process_info_entry(
             &self.ctrl,
             &self.raw_user,
             &self.peer_host,
@@ -1144,7 +1140,6 @@ impl PocState {
             txn_create_time,
             max_execution_time,
             oom_alarm_variables_info,
-            self.dispatch_sys_time,
         );
     }
 
@@ -2187,49 +2182,12 @@ fn store_process_info_entry(
     max_execution_time: u64,
     oom_alarm_variables_info: OOMAlarmVariablesInfo,
 ) {
-    store_process_info_entry_with_time(
-        ctrl,
-        user,
-        host,
-        port,
-        db,
-        sql,
-        command,
-        state_flags,
-        redact_sql,
-        session_alias,
-        txn_start_ts,
-        txn_create_time,
-        max_execution_time,
-        oom_alarm_variables_info,
-        None,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn store_process_info_entry_with_time(
-    ctrl: &ConnControl,
-    user: &str,
-    host: &str,
-    port: &str,
-    db: &str,
-    sql: &str,
-    command: u8,
-    state_flags: u16,
-    redact_sql: &str,
-    session_alias: &str,
-    txn_start_ts: u64,
-    txn_create_time: Option<SystemTime>,
-    max_execution_time: u64,
-    oom_alarm_variables_info: OOMAlarmVariablesInfo,
-    now_sys: Option<SystemTime>,
-) {
     use tidb_sessionctx::session_mgr::assign_str;
 
     ctrl.process_info.update_in_place_or_cow(
         |pi| {
             if pi.info != sql || pi.command != command {
-                pi.time = now_sys.unwrap_or_else(SystemTime::now);
+                pi.time = SystemTime::now();
             }
             pi.expensive_log_time.store(None);
             if !(pi.cur_txn_start_ts != 0 && pi.cur_txn_start_ts == txn_start_ts) {
@@ -2268,7 +2226,7 @@ fn store_process_info_entry_with_time(
         |old| {
             let time = match old {
                 Some(prev) if prev.info == sql && prev.command == command => prev.time,
-                _ => now_sys.unwrap_or_else(SystemTime::now),
+                _ => SystemTime::now(),
             };
             let expensive_txn_log_time = tidb_sessionctx::session_mgr::AtomicUnixTime::from_option(
                 old.filter(|prev| {

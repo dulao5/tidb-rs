@@ -2078,9 +2078,6 @@ impl ClientConn {
         self.clear_shadow_state();
         let now_instant = Instant::now();
         let now_sys = SystemTime::now();
-        if let Some(ctx) = self.ctx.as_deref_mut() {
-            ctx.set_dispatch_time(now_instant, now_sys);
-        }
         let in_txn = self
             .ctx
             .as_ref()
@@ -2223,7 +2220,6 @@ impl ClientConn {
 
         let mut end_instant = None;
         if let Some(ctx) = self.ctx.as_deref_mut() {
-            ctx.clear_dispatch_time();
             if matches!(
                 cmd,
                 mysql::ComQuery | mysql::ComStmtExecute | COM_SHADOW_EXEC
@@ -3028,6 +3024,9 @@ impl ClientConn {
 
     /// Installs a synchronous connection-liveness probe on the session's `SqlKiller` and returns
     /// an idempotent cleanup closure that removes the probe only if it is still the active one.
+    ///
+    /// Retained for the Go `clientConn.setSQLKillerConnectionAlive` port and external callers;
+    /// internal query hot paths use [`Self::install_connection_alive_guard`] instead.
     // go: clientConn.setSQLKillerConnectionAlive L1
     pub fn set_sql_killer_connection_alive(&self) -> Box<dyn FnOnce() + Send> {
         let Some(ctx) = self.ctx.as_ref() else {
@@ -4715,6 +4714,75 @@ mod tests {
         let mut cc = ClientConn::new(95);
         let brc1 = BufferedReadConn::new(server1);
         cc.set_conn(Arc::clone(&brc1));
+        struct DummySnapshot;
+        impl tidb_kv::kv::Getter for DummySnapshot {
+            fn get<'a>(
+                &'a self,
+                _: &'a tidb_kv::Context,
+                _: &'a tidb_kv::key::Key,
+                _: &'a [tidb_kv::kv::GetOption],
+            ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::kv::ValueEntry> {
+                Box::pin(async { Err(tidb_kv::error::ErrNotExist.clone()) })
+            }
+        }
+        impl tidb_kv::kv::Retriever for DummySnapshot {
+            fn iter<'a: 'f, 'f>(
+                &'a self,
+                _: &'f tidb_kv::key::Key,
+                _: &'f tidb_kv::key::Key,
+            ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+                unreachable!()
+            }
+            fn iter_reverse<'a: 'f, 'f>(
+                &'a self,
+                _: &'f tidb_kv::key::Key,
+                _: &'f tidb_kv::key::Key,
+            ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+                unreachable!()
+            }
+        }
+        impl tidb_kv::kv::BatchGetter for DummySnapshot {
+            fn batch_get<'a>(
+                &'a self,
+                _: &'a tidb_kv::Context,
+                _: &'a [tidb_kv::key::Key],
+                _: &'a [tidb_kv::kv::BatchGetOption],
+            ) -> tidb_kv::kv::KvFuture<'a, HashMap<Vec<u8>, tidb_kv::kv::ValueEntry>> {
+                Box::pin(async { Ok(HashMap::new()) })
+            }
+        }
+        impl tidb_kv::kv::Snapshot for DummySnapshot {
+            fn set_option(&self, _: isize, _: tidb_kv::kv::OptionValue) {}
+        }
+
+        struct DummyResponse;
+        impl tidb_kv::kv::Response for DummyResponse {
+            fn next<'a>(
+                &'a mut self,
+                _: &'a tidb_kv::Context,
+            ) -> tidb_kv::kv::KvFuture<'a, Option<Box<dyn tidb_kv::kv::ResultSubset>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn close(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+        struct DummyClient;
+        impl tidb_kv::kv::Client for DummyClient {
+            fn send(
+                &self,
+                _: &tidb_kv::Context,
+                _: &tidb_kv::kv::Request,
+                _: Option<tidb_kv::kv::OptionValue>,
+                _: &tidb_kv::kv::ClientSendOption,
+            ) -> Box<dyn tidb_kv::kv::Response> {
+                Box::new(DummyResponse)
+            }
+            fn is_request_type_supported(&self, _: i64, _: i64) -> bool {
+                true
+            }
+        }
+
         struct DummyStore;
         impl tidb_sessiontxn::sctx::Oracle for DummyStore {
             fn get_timestamp_async(&self, _: &str) -> tidb_sessiontxn::sctx::TsFuture {
@@ -4735,10 +4803,10 @@ mod tests {
                 Box::pin(async { Err(errors::new("unused")) })
             }
             fn get_snapshot(&self, _: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
-                unreachable!()
+                Arc::new(DummySnapshot)
             }
             fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
-                unreachable!()
+                Arc::new(DummyClient)
             }
             fn close(&self) -> Result<(), Error> {
                 Ok(())
@@ -4793,7 +4861,7 @@ mod tests {
         // Outer guard installs probe once and activates it.
         let outer = cc.install_connection_alive_guard().expect("outer guard");
         assert!(killer.has_active_connection_alive_probe());
-        let first_probe_ptr = Arc::as_ptr(killer.is_connection_alive.load().as_ref().unwrap());
+        let first_probe = killer.is_connection_alive.load_full().unwrap();
         // Nested inner guard keeps outer active after inner drops.
         let inner = cc.install_connection_alive_guard().expect("inner guard");
         assert!(killer.has_active_connection_alive_probe());
@@ -4809,8 +4877,9 @@ mod tests {
         );
         // Probe stays installed (dormant) so the next query does zero ArcSwapOption::store.
         let guard2 = cc.install_connection_alive_guard().expect("second guard");
-        let second_probe_ptr = Arc::as_ptr(killer.is_connection_alive.load().as_ref().unwrap());
-        assert_eq!(first_probe_ptr, second_probe_ptr);
+        let second_probe = killer.is_connection_alive.load_full().unwrap();
+        assert!(Arc::ptr_eq(&first_probe, &second_probe));
+        drop(second_probe);
         drop(guard2);
 
         // Replacing connection via `set_conn` (as in `upgrade_to_tls`) clears old probe so next
@@ -4820,8 +4889,10 @@ mod tests {
         assert!(killer.is_connection_alive.load().is_none());
         let guard3 = cc.install_connection_alive_guard().expect("third guard");
         assert!(killer.has_active_connection_alive_probe());
-        let third_probe_ptr = Arc::as_ptr(killer.is_connection_alive.load().as_ref().unwrap());
-        assert_ne!(first_probe_ptr, third_probe_ptr);
+        let third_probe = killer.is_connection_alive.load_full().unwrap();
+        assert!(!Arc::ptr_eq(&first_probe, &third_probe));
+        drop(first_probe);
+        drop(third_probe);
         drop(guard3);
 
         // `close_conn` explicitly clears the probe from `SqlKiller`.
@@ -4831,5 +4902,267 @@ mod tests {
         // `brc1` was never retained strongly by `SqlKiller`.
         drop(cc);
         assert_eq!(Arc::strong_count(&brc1), 1);
+    }
+
+    /// D16.1 PR-2 (Item 1): `sessVars.StartTime` is sampled at statement start (after admission
+    /// token wait and COM_QUERY parsing, matching Go `session.go:2031`), so `Query_time`
+    /// (`get_total_cost_duration() = now - StartTime + DurationParse`) does not include token
+    /// wait and does not double-count parse time.
+    #[tokio::test]
+    async fn d161_query_time_excludes_token_wait_and_double_counted_parse() {
+        use tokio::io::AsyncReadExt;
+
+        struct DummySnapshot;
+        impl tidb_kv::kv::Getter for DummySnapshot {
+            fn get<'a>(
+                &'a self,
+                _: &'a tidb_kv::Context,
+                _: &'a tidb_kv::key::Key,
+                _: &'a [tidb_kv::kv::GetOption],
+            ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::kv::ValueEntry> {
+                Box::pin(async { Err(tidb_kv::error::ErrNotExist.clone()) })
+            }
+        }
+        impl tidb_kv::kv::Retriever for DummySnapshot {
+            fn iter<'a: 'f, 'f>(
+                &'a self,
+                _: &'f tidb_kv::key::Key,
+                _: &'f tidb_kv::key::Key,
+            ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+                unreachable!()
+            }
+            fn iter_reverse<'a: 'f, 'f>(
+                &'a self,
+                _: &'f tidb_kv::key::Key,
+                _: &'f tidb_kv::key::Key,
+            ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+                unreachable!()
+            }
+        }
+        impl tidb_kv::kv::BatchGetter for DummySnapshot {
+            fn batch_get<'a>(
+                &'a self,
+                _: &'a tidb_kv::Context,
+                _: &'a [tidb_kv::key::Key],
+                _: &'a [tidb_kv::kv::BatchGetOption],
+            ) -> tidb_kv::kv::KvFuture<'a, HashMap<Vec<u8>, tidb_kv::kv::ValueEntry>> {
+                Box::pin(async { Ok(HashMap::new()) })
+            }
+        }
+        impl tidb_kv::kv::Snapshot for DummySnapshot {
+            fn set_option(&self, _: isize, _: tidb_kv::kv::OptionValue) {}
+        }
+
+        struct DummyResponse;
+        impl tidb_kv::kv::Response for DummyResponse {
+            fn next<'a>(
+                &'a mut self,
+                _: &'a tidb_kv::Context,
+            ) -> tidb_kv::kv::KvFuture<'a, Option<Box<dyn tidb_kv::kv::ResultSubset>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn close(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+        struct DummyClient;
+        impl tidb_kv::kv::Client for DummyClient {
+            fn send(
+                &self,
+                _: &tidb_kv::Context,
+                _: &tidb_kv::kv::Request,
+                _: Option<tidb_kv::kv::OptionValue>,
+                _: &tidb_kv::kv::ClientSendOption,
+            ) -> Box<dyn tidb_kv::kv::Response> {
+                Box::new(DummyResponse)
+            }
+            fn is_request_type_supported(&self, _: i64, _: i64) -> bool {
+                true
+            }
+        }
+
+        struct DummyStore;
+        impl tidb_sessiontxn::sctx::Oracle for DummyStore {
+            fn get_timestamp_async(&self, _: &str) -> tidb_sessiontxn::sctx::TsFuture {
+                Box::pin(async { Ok(1) })
+            }
+            fn get_low_resolution_timestamp_async(
+                &self,
+                _: &str,
+            ) -> tidb_sessiontxn::sctx::TsFuture {
+                Box::pin(async { Ok(1) })
+            }
+        }
+        impl tidb_kv::kv::Storage for DummyStore {
+            fn begin<'a>(
+                &'a self,
+                _: &'a [tidb_kv::kv::TxnOption],
+            ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
+                Arc::new(DummySnapshot)
+            }
+            fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+                Arc::new(DummyClient)
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "dummy".to_owned()
+            }
+            fn current_version<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+                Box::pin(async { Ok(tidb_kv::version::new_version(1)) })
+            }
+            fn name(&self) -> String {
+                "dummy".to_owned()
+            }
+            fn describe(&self) -> String {
+                "dummy".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+        }
+        struct DummyGlobals;
+        impl tidb_sessionctx::variable::session::GlobalVarAccessor for DummyGlobals {
+            fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+                Ok(tidb_sessionctx::variable::get_sys_var(name)
+                    .map(|v| v.value.clone())
+                    .unwrap_or_default())
+            }
+            fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+                Ok(())
+            }
+            fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+                Ok(String::new())
+            }
+            fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+        struct DummyDriver;
+        #[async_trait::async_trait]
+        impl crate::driver::IDriver for DummyDriver {
+            async fn open_ctx(
+                &self,
+                _conn_id: u64,
+                _capability: u32,
+                _collation: u8,
+                _dbname: &str,
+                _tls_state: Option<Arc<tidb_base::tls::TlsConnectionState>>,
+            ) -> Result<Box<dyn crate::driver::QueryCtx>, Error> {
+                Err(errors::new("unused"))
+            }
+        }
+
+        // Part A: admission token wait (80 ms) must not be charged to StartTime / Query_time.
+        let cfg = tidb_base::config::Config {
+            token_limit: 1,
+            ..Default::default()
+        };
+        let srv = crate::server::Server::new_with_config_and_sysvar_ready(
+            cfg,
+            Arc::new(DummyDriver),
+            crate::session_mgr::ServerSessionManager::new_standalone(),
+            None,
+            Arc::new(AtomicBool::new(true)),
+        );
+        let (lim, tok) = srv.get_token_with_limiter().await;
+        let released_at = Arc::new(parking_lot::Mutex::new(None::<SystemTime>));
+        let released_at_clone = Arc::clone(&released_at);
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            *released_at_clone.lock() = Some(SystemTime::now());
+            lim.put(tok);
+        });
+
+        let (server_io, mut client_io) = tokio::io::duplex(8192);
+        let drainer = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = client_io.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        let store = Arc::new(DummyStore);
+        let ctx = crate::driver_tidb::TiDBContext::from_session(tidb_session::Session::with_store(
+            tidb_session::Dialect::MySQL,
+            Box::new(DummyGlobals),
+            Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
+            store,
+        ));
+        let mut cc = ClientConn::new(96);
+        cc.server = Some(Arc::clone(&srv));
+        cc.set_conn(BufferedReadConn::new(server_io));
+        cc.set_ctx(Some(Box::new(ctx)));
+
+        let dispatch_start = Instant::now();
+        let mut pkt = vec![mysql::ComQuery];
+        pkt.extend_from_slice(b"SELECT 1");
+        cc.dispatch(&pkt).await.expect("dispatch SELECT 1");
+        let dispatch_elapsed = dispatch_start.elapsed();
+        releaser.await.expect("releaser join");
+
+        let token_released = released_at.lock().expect("token must have been released");
+        let se = cc
+            .ctx
+            .as_ref()
+            .and_then(|c| c.as_tidb_session())
+            .expect("TiDB session");
+        let stmt_start_sys = se.vars().start_time.to_system_time();
+        let query_time_ns = se.vars().get_total_cost_duration();
+        assert!(
+            dispatch_elapsed >= Duration::from_millis(75),
+            "dispatch must wait for the held admission token (elapsed={dispatch_elapsed:?})"
+        );
+        assert!(
+            stmt_start_sys + Duration::from_millis(5) >= token_released,
+            "sessVars.StartTime ({stmt_start_sys:?}) must be taken after admission token release ({token_released:?})"
+        );
+        assert!(
+            query_time_ns < 60_000_000,
+            "Query_time ({query_time_ns} ns) must exclude the 80 ms admission token wait"
+        );
+
+        // Part B: parse duration must be counted once (via DurationParse), never doubled by an
+        // earlier StartTime taken before parse_bytes.
+        let ctx_mut = cc.ctx.as_deref_mut().expect("ctx");
+        let (stmts, _) = ctx_mut.parse_bytes(b"SELECT 1").expect("parse");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        ctx_mut
+            .as_tidb_session_mut()
+            .expect("session")
+            .vars_mut()
+            .duration_parse = 60_000_000;
+        let after_parse = SystemTime::now();
+        let stmt = stmts.into_iter().next().expect("stmt");
+        let _rs = ctx_mut.execute_stmt(stmt).await.expect("execute_stmt");
+        let se = cc
+            .ctx
+            .as_ref()
+            .and_then(|c| c.as_tidb_session())
+            .expect("session");
+        let stmt_start_after_parse = se.vars().start_time.to_system_time();
+        let total_cost_ns = se.vars().get_total_cost_duration();
+        assert!(
+            stmt_start_after_parse + Duration::from_millis(5) >= after_parse,
+            "sessVars.StartTime ({stmt_start_after_parse:?}) must be taken after parse ({after_parse:?})"
+        );
+        assert!(
+            (60_000_000..105_000_000).contains(&total_cost_ns),
+            "Query_time ({total_cost_ns} ns) must count the 60 ms parse duration once, not twice"
+        );
+
+        drop(cc);
+        drainer.await.expect("drainer join");
+        let stat_arc: Arc<dyn tidb_sessionctx::variable::statusvar::Statistics> = srv;
+        tidb_sessionctx::variable::statusvar::unregister_statistics(&stat_arc);
     }
 }

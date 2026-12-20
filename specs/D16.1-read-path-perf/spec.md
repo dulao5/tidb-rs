@@ -91,9 +91,9 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
    - `ConnectionAliveGuard` 的进入与 `Drop` 仅执行 `alive_probe_enabled.store(true, Release)` / `store(false, Release)`（0 次 `ArcSwapOption::store`、0 次 `Arc::clone`）。
    - `SqlKiller::handle_signal`（`sqlkiller.rs:316`）与 `check_connection_alive`（`:359`）先检查 `alive_probe_enabled.load(Acquire)`，未开启时直接跳过 `is_connection_alive.load()` 和 `Instant::now()`（`:322`）。同步迁移仅有的 2 处直接写测试：`sqlkiller.rs:437` 与 `crates/session/src/tests/sbtest_results.rs:6966`。
 3. **合并每查询冗余 `clock_gettime`**：
-   - `conn.rs:2218` 复用 `now_instant + elapsed`（来自 `:2208`），省 1 次单调时钟读取。
-   - 在 `dispatch` 入口（`conn.rs:2061-2062`）获取一次 `(now_instant, now_sys)` 锚点并通过 `QueryCtx` 复用给 `session.rs:4782-4783` 与 `:4863`；`adapter.rs:607/753` 仅在编译耗时超过 `1ms` 或 `max_execution_time > 0` 时重新取 `SystemTime::now()`，否则复用起点时间。
-   - `write_chunks_with_cancel`（`conn.rs:3258-3351`、`3401-3524`）合并相邻 `stmt_detail` 计时段并在 `flush`（`:2527`）透传已有 `start` 或跳过子段重复取钟，将单查询 `clock_gettime` 从 ~8–11 次降至 **2–4 次**。
+   - `conn.rs:2218` 复用 `end_instant`（`command_done` 与 `last_active` 共享一次 `Instant::now()`），省 1 次单调时钟读取。
+   - `ExecuteStmt`（`session.rs:4893`）仍在语句开始处（领完 admission token 且完成 SQL 解析之后，严格对齐 Go `session.go:2031`）独立读取 `(Instant::now(), SystemTime::now())` 作为 `sessVars.StartTime`，避免慢日志 `Query_time` / statement summary 重复计入解析耗时或计入排队等待；随后在同一语句内将 `stmt_sys` 复用于 `set_process_info`（`session.rs:4978`），且 `adapter.rs:607/753` 仅在编译耗时超过 `1ms` 或 `max_execution_time > 0` 时重新取 `SystemTime::now()`，否则复用 `sessVars.StartTime`。
+   - `write_chunks_with_cancel`（`conn.rs:3258-3351`、`3401-3524`）合并相邻 `stmt_detail` 计时段并在 `flush`（`:2527`）透传已有 `start` 或跳过子段重复取钟，将单查询 `clock_gettime` 显著减少。
 
 #### 4.1.3 预期收益
 - `idx_lookup t=8` 预计削减 `ProcessInfo/AliveGuard` 原子争用与分配约 **`6–8 µs/q`**（从 `9.5 µs/q` 降至 `~1.5–3 µs/q`）；`clock_gettime` 4.7 µs/q（约 ~470 ns/次）反映的是当前 VM 缺少快速 vDSO 的环境特征，裸金属上单次 `clock_gettime` 仅 ~20–40 ns，因此**不对时钟收益做固定 µs 承诺**，实现时在 VM（及条件允许时的裸金属/非 VM 宿主机）以实测为准。综合预期通用 OLTP 降 CPU 约 **`~4%–6%`**，收益覆盖全部 OLTP 负载（`point_select`、`range_scan`、`idx_lookup`、`index_join`）。
@@ -102,7 +102,7 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
 - **零用户可见差异**（需守住 4 条不变量）：
   1. `SHOW PROCESSLIST`、`INFORMATION_SCHEMA.PROCESSLIST`、`KILL QUERY/CONNECTION`、`server_memory_limit` OOM killer 字段与可见性完全不变。
   2. `expensive_log_time` 逐语句重置、`expensive_txn_log_time` 仅同 `cur_txn_start_ts != 0` 结转、`time` 仅同 `(info, command)` 结转，与 Go `session.go:1464-1481` 完全一致。
-  3. 仅当规划耗时 `> 1ms` 或 `max_execution_time > 0` 时在 `adapter.rs:607/753` 重取 `SystemTime::now()`，慢编译查询仍不会把编译耗时计入 `max_execution_time`；快速 OLTP 下 `ProcessInfo.time` / `stmt_summary` 偏差 `< 1ms`（远小于 Go 100ms watchdog 粒度）。
+  3. `sessVars.StartTime` 在 `ExecuteStmt` 入口（领完 admission token 且完成 `COM_QUERY` 解析之后，对齐 Go `session.go:2031`）独立采样，保证 `Query_time`（`now - StartTime + DurationParse`）与 statement summary 既不计入 token 排队也不重复计算解析耗时；`adapter.rs:607/753` 仅在规划耗时 `> 1ms` 或 `max_execution_time > 0` 时重取 `SystemTime::now()`，慢编译查询仍不会把编译耗时计入 `max_execution_time`，快速 OLTP 下 `ProcessInfo.time` 偏差 `< 1ms`（远小于 Go 100ms watchdog 粒度）。
   4. `write_sql_resp_duration` 合并计时段时保持 `rs.finish` 在计时段外（沿用 `conn.rs:3324-3336` 语义）。
 
 #### 4.1.5 验证方法

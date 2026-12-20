@@ -178,9 +178,6 @@ pub struct SessCtx {
     pub(crate) process: Option<ProcessArgs>,
     /// `sessionVars.StartTime`.
     pub(crate) start_time: Option<Instant>,
-    /// Single-use dispatch clock anchor `(Instant, SystemTime)` injected by `ClientConn::dispatch`
-    /// so the first statement avoids redundant `clock_gettime` calls (D16.1 Item 1, `rs-native-opt`).
-    pub(crate) dispatch_time: Option<(Instant, SystemTime)>,
     /// `sessionVars.CommonGlobalLoaded`.
     common_global_loaded: bool,
     /// `sessionPlanCache`: built by the first `GetSessionPlanCache`.
@@ -4182,7 +4179,6 @@ impl Session {
                     last_executed_plan: None,
                     process: None,
                     start_time: None,
-                    dispatch_time: None,
                     common_global_loaded: false,
                     plan_cache: None,
                     instance_plan_cache: None,
@@ -4532,19 +4528,6 @@ impl Session {
         Arc::clone(&self.core.sctx.process_info)
     }
 
-    /// Supplies a single-use dispatch clock anchor so statement start avoids extra
-    /// `clock_gettime` calls (D16.1 Item 1, `rs-native-opt`).
-    // glue: D16.1 Item 1 dispatch clock anchor setter
-    pub fn set_dispatch_time(&mut self, instant: Instant, sys: SystemTime) {
-        self.core.sctx.dispatch_time = Some((instant, sys));
-    }
-
-    /// Clears any unused dispatch clock anchor at dispatch exit.
-    // glue: D16.1 Item 1 dispatch clock anchor clearer
-    pub fn clear_dispatch_time(&mut self) {
-        self.core.sctx.dispatch_time = None;
-    }
-
     /// Returns a lazy copy-on-read provider for [`TxnInfoSnapshot`] (`INFORMATION_SCHEMA.TIDB_TRX`).
     ///
     /// Reading `LazyTxn`'s `TxnInfo` on demand avoids per-statement allocations on the hot path
@@ -4888,15 +4871,11 @@ impl Session {
         self.core.prepare_txn_ctx().await?;
         self.core.sctx.load_common_global_variables_if_needed()?;
 
-        // sessVars.StartTime = time.Now() (the statements summary's latency and first/last
-        // seen time read it). Reuse dispatch anchor on the first statement to avoid extra
-        // `clock_gettime` calls (D16.1 Item 1, `rs-native-opt`).
-        let (stmt_instant, stmt_sys) = self
-            .core
-            .sctx
-            .dispatch_time
-            .take()
-            .unwrap_or_else(|| (Instant::now(), SystemTime::now()));
+        // sessVars.StartTime = time.Now() (taken at statement start — after admission token
+        // acquisition and SQL parsing, matching Go session.go:2031 — so Query_time and
+        // statement-summary latency do not double-count parse time or include token wait).
+        let stmt_sys = SystemTime::now();
+        let stmt_instant = Instant::now();
         self.core.sctx.vars.start_time = tidb_base::gostd::time::from_system_time(stmt_sys);
         self.core.sctx.start_time = Some(stmt_instant);
 
