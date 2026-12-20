@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tidb_sessionctx::topsql_state;
@@ -9,8 +9,11 @@ use tidb_sessionctx::topsql_state;
 use super::datamodel::*;
 use super::datasink::*;
 use super::metrics::{init as init_reporter_metrics, reporter_metrics};
-use crate::topsql::collector::SqlCpuTimeRecord;
-use crate::topsql::stmtstats::{KvStatementStatsItem, StatementStatsItem};
+use super::reporter::*;
+use crate::topsql::collector::{CpuCollectorController, ProcessCpuTimeUpdater, SqlCpuTimeRecord};
+use crate::topsql::stmtstats::{
+    BinaryDigest, KvStatementStatsItem, SQLPlanDigest, StatementStatsItem, StatementStatsMap,
+};
 
 struct TopSqlGlobalsGuard {
     _lock: parking_lot::MutexGuard<'static, ()>,
@@ -60,6 +63,10 @@ impl MockDataSink {
             data: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
         })
+    }
+
+    fn take_all(&self) -> Vec<Arc<ReportData>> {
+        std::mem::take(&mut *self.data.lock())
     }
 }
 
@@ -346,12 +353,12 @@ fn normalized_sql_and_plan_maps_max_collect_metrics_and_to_proto() {
 
     let before_sql_ignored = reporter_metrics().ignore_exceed_sql_counter.get();
     let sql_map = new_normalized_sql_map();
-    sql_map.register(b"SQL-1", "select 1".to_owned(), true);
+    sql_map.register(b"SQL-1", "select 1", true);
     // Duplicate digest does not double-count length.
-    sql_map.register(b"SQL-1", "select 1".to_owned(), true);
+    sql_map.register(b"SQL-1", "select 1", true);
     assert_eq!(sql_map.len(), 1);
-    sql_map.register(b"SQL-2", "select 2".to_owned(), false);
-    sql_map.register(b"SQL-3", "select 3".to_owned(), true);
+    sql_map.register(b"SQL-2", "select 2", false);
+    sql_map.register(b"SQL-3", "select 3", true);
     assert_eq!(sql_map.len(), 2);
     assert!(sql_map.get(b"SQL-1").is_some_and(|m| m.is_internal));
     assert!(sql_map.get(b"SQL-3").is_none());
@@ -369,9 +376,9 @@ fn normalized_sql_and_plan_maps_max_collect_metrics_and_to_proto() {
 
     let before_plan_ignored = reporter_metrics().ignore_exceed_plan_counter.get();
     let plan_map = new_normalized_plan_map();
-    plan_map.register(b"PLAN-1", "small".to_owned(), false);
-    plan_map.register(b"PLAN-2", "large-plan".to_owned(), true);
-    plan_map.register(b"PLAN-3", "dropped".to_owned(), false);
+    plan_map.register(b"PLAN-1", "small", false);
+    plan_map.register(b"PLAN-2", "large-plan", true);
+    plan_map.register(b"PLAN-3", "dropped", false);
     assert_eq!(plan_map.len(), 2);
     assert!(plan_map.get(b"PLAN-2").is_some_and(|m| m.is_large));
     assert!(plan_map.get(b"PLAN-3").is_none());
@@ -475,4 +482,386 @@ fn default_data_sink_registerer_cap_and_top_sql_toggle() {
         }
         .has_data()
     );
+}
+
+#[test]
+fn remote_reporter_cpu_eviction_and_network_bytes_compensation() {
+    let _g = TopSqlGlobalsGuard::lock();
+    topsql_state::TopSQLMaxStatementCount.store(2, Ordering::Relaxed);
+    topsql_state::TopSQLMaxCollect.store(100, Ordering::Relaxed);
+
+    let reporter = new_remote_top_sql_reporter(mock_decode_plan(), mock_compress_plan());
+    let sink = MockDataSink::new();
+    reporter.register(sink.clone()).expect("register mock sink");
+
+    // Second 10: 4 SQLs by CPU -> Top-2 are sql3 (30ms), sql4 (40ms); sql1 (10ms) & sql2 (20ms)
+    // are evicted into `others` (30ms).
+    reporter.process_cpu_time_data(
+        10,
+        vec![
+            SqlCpuTimeRecord {
+                sql_digest: b"sql1".to_vec(),
+                plan_digest: b"p1".to_vec(),
+                cpu_time_ms: 10,
+            },
+            SqlCpuTimeRecord {
+                sql_digest: b"sql2".to_vec(),
+                plan_digest: b"p2".to_vec(),
+                cpu_time_ms: 20,
+            },
+            SqlCpuTimeRecord {
+                sql_digest: b"sql3".to_vec(),
+                plan_digest: b"p3".to_vec(),
+                cpu_time_ms: 30,
+            },
+            SqlCpuTimeRecord {
+                sql_digest: b"sql4".to_vec(),
+                plan_digest: b"p4".to_vec(),
+                cpu_time_ms: 40,
+            },
+        ],
+    );
+
+    // Same second 10 stmtstats split across two snapshots (tests same-second merge!).
+    // sql1 has massive network bytes (5000) -> rescued by network-byte compensation (> kth=1000).
+    // sql2 has tiny network bytes (10) -> stays evicted and merges into `others`.
+    let mut s_map_a = StatementStatsMap::new();
+    s_map_a.insert(
+        SQLPlanDigest {
+            sql_digest: BinaryDigest::from("sql1"),
+            plan_digest: BinaryDigest::from("p1"),
+        },
+        StatementStatsItem {
+            exec_count: 1,
+            network_in_bytes: 2000,
+            network_out_bytes: 1000,
+            ..Default::default()
+        },
+    );
+    s_map_a.insert(
+        SQLPlanDigest {
+            sql_digest: BinaryDigest::from("sql2"),
+            plan_digest: BinaryDigest::from("p2"),
+        },
+        StatementStatsItem {
+            exec_count: 2,
+            network_in_bytes: 5,
+            network_out_bytes: 5,
+            ..Default::default()
+        },
+    );
+    let mut s_map_b = StatementStatsMap::new();
+    s_map_b.insert(
+        SQLPlanDigest {
+            sql_digest: BinaryDigest::from("sql1"),
+            plan_digest: BinaryDigest::from("p1"),
+        },
+        StatementStatsItem {
+            exec_count: 1,
+            network_in_bytes: 1000,
+            network_out_bytes: 1000,
+            ..Default::default()
+        },
+    );
+    s_map_b.insert(
+        SQLPlanDigest {
+            sql_digest: BinaryDigest::from("sql3"),
+            plan_digest: BinaryDigest::from("p3"),
+        },
+        StatementStatsItem {
+            exec_count: 3,
+            network_in_bytes: 500,
+            network_out_bytes: 500,
+            ..Default::default()
+        },
+    );
+    s_map_b.insert(
+        SQLPlanDigest {
+            sql_digest: BinaryDigest::from("sql4"),
+            plan_digest: BinaryDigest::from("p4"),
+        },
+        StatementStatsItem {
+            exec_count: 4,
+            network_in_bytes: 100,
+            network_out_bytes: 100,
+            ..Default::default()
+        },
+    );
+
+    reporter.push_stmt_stats_for_test(10, s_map_a);
+    reporter.push_stmt_stats_for_test(10, s_map_b);
+    reporter.process_stmt_stats_data();
+    reporter.report_now_for_test();
+
+    let batches = sink.take_all();
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0];
+    assert!(batch.has_data());
+
+    // sql1 rescued with merged exec_count=2, net_in=3000, net_out=2000 (cpu_time_ms=0 because CPU was evicted).
+    let rec_sql1 = batch
+        .data_records
+        .iter()
+        .find(|r| r.get_sql_digest() == b"sql1")
+        .expect("sql1 rescued by network bytes");
+    assert_eq!(rec_sql1.get_items()[0].get_stmt_exec_count(), 2);
+    assert_eq!(rec_sql1.get_items()[0].get_stmt_network_in_bytes(), 3000);
+    assert_eq!(rec_sql1.get_items()[0].get_stmt_network_out_bytes(), 2000);
+
+    // sql2 stays evicted -> not present individually, counted in `others`.
+    assert!(
+        batch
+            .data_records
+            .iter()
+            .all(|r| r.get_sql_digest() != b"sql2")
+    );
+    let others = batch.data_records.last().expect("others record at end");
+    assert!(others.get_sql_digest().is_empty());
+    assert_eq!(others.get_items()[0].get_cpu_time_ms(), 30);
+    assert_eq!(others.get_items()[0].get_stmt_exec_count(), 2);
+    assert_eq!(others.get_items()[0].get_stmt_network_in_bytes(), 5);
+
+    // Verify Uint64Slice helpers & find_kth_network_bytes edge cases directly.
+    let mut vals = vec![10u64, 50, 30];
+    let mut u = Uint64Slice(&mut vals);
+    assert_eq!(u.len(), 3);
+    assert!(u.less(1, 0));
+    u.swap(0, 1);
+    assert_eq!(vals[0], 50);
+
+    let mut scratch = Vec::new();
+    let mut small_map = StatementStatsMap::new();
+    small_map.insert(
+        SQLPlanDigest {
+            sql_digest: BinaryDigest::from("a"),
+            plan_digest: BinaryDigest::from("pa"),
+        },
+        StatementStatsItem {
+            network_in_bytes: 10,
+            network_out_bytes: 5,
+            ..Default::default()
+        },
+    );
+    assert_eq!(find_kth_network_bytes(&small_map, 0, &mut scratch), 0);
+    assert_eq!(find_kth_network_bytes(&small_map, 1, &mut scratch), 0);
+}
+
+struct MockUpdater;
+impl ProcessCpuTimeUpdater for MockUpdater {
+    fn update_process_cpu_time(&self, _conn_id: u64, _sql_id: u64, _cpu_time: Duration) {}
+}
+
+struct MockCpuController {
+    started: AtomicBool,
+    stopped: AtomicBool,
+    updater_bound: AtomicBool,
+}
+
+impl MockCpuController {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            started: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            updater_bound: AtomicBool::new(false),
+        })
+    }
+}
+
+impl CpuCollectorController for MockCpuController {
+    fn start(&self) {
+        self.started.store(true, Ordering::SeqCst);
+    }
+
+    fn start_on(&self, _handle: &tokio::runtime::Handle) {
+        self.started.store(true, Ordering::SeqCst);
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    fn set_process_cpu_updater(&self, updater: Option<Arc<dyn ProcessCpuTimeUpdater>>) {
+        self.updater_bound
+            .store(updater.is_some(), Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn remote_reporter_channel_full_metrics_and_updater_forwarding() {
+    let _g = TopSqlGlobalsGuard::lock();
+    init_reporter_metrics();
+
+    let reporter = new_remote_top_sql_reporter(mock_decode_plan(), mock_compress_plan());
+
+    // Bind updater before attaching controller; set_cpu_collector must forward it.
+    reporter.bind_process_cpu_time_updater(Some(Arc::new(MockUpdater)));
+    let controller = MockCpuController::new();
+    reporter.set_cpu_collector(controller.clone());
+    assert!(controller.updater_bound.load(Ordering::SeqCst));
+    reporter.bind_process_cpu_time_updater(None);
+    assert!(!controller.updater_bound.load(Ordering::SeqCst));
+
+    // Calling start() outside a Tokio runtime logs a warning without panicking.
+    reporter.start();
+
+    // Fill collect_cpu_time_ch (cap = COLLECT_CHAN_BUFFER_SIZE) and trigger 1 drop.
+    let before_cpu_full = reporter_metrics().ignore_collect_channel_full_counter.get();
+    for _ in 0..=COLLECT_CHAN_BUFFER_SIZE {
+        reporter.collect(vec![SqlCpuTimeRecord {
+            sql_digest: b"s".to_vec(),
+            plan_digest: b"p".to_vec(),
+            cpu_time_ms: 1,
+        }]);
+    }
+    assert_eq!(
+        reporter_metrics().ignore_collect_channel_full_counter.get(),
+        before_cpu_full + 1
+    );
+
+    // Fill collect_stmt_stats_ch (cap = COLLECT_CHAN_BUFFER_SIZE) and trigger 1 drop.
+    let before_stmt_full = reporter_metrics()
+        .ignore_collect_stmt_channel_full_counter
+        .get();
+    for _ in 0..=COLLECT_CHAN_BUFFER_SIZE {
+        let mut m = StatementStatsMap::new();
+        m.insert(
+            SQLPlanDigest {
+                sql_digest: BinaryDigest::from("s"),
+                plan_digest: BinaryDigest::from("p"),
+            },
+            StatementStatsItem {
+                exec_count: 1,
+                ..Default::default()
+            },
+        );
+        reporter.collect_stmt_stats_map(m);
+    }
+    assert_eq!(
+        reporter_metrics()
+            .ignore_collect_stmt_channel_full_counter
+            .get(),
+        before_stmt_full + 1
+    );
+
+    // Fill report_collected_data_ch (cap = 1) and trigger 1 drop.
+    let before_report_full = reporter_metrics().ignore_report_channel_full_counter.get();
+    reporter.take_data_and_send_to_report_chan();
+    reporter.take_data_and_send_to_report_chan();
+    assert_eq!(
+        reporter_metrics().ignore_report_channel_full_counter.get(),
+        before_report_full + 1
+    );
+
+    reporter.close();
+    assert!(controller.stopped.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn remote_reporter_async_workers_and_closing() {
+    let _g = TopSqlGlobalsGuard::lock();
+    topsql_state::TopSQLMaxStatementCount.store(10, Ordering::Relaxed);
+    topsql_state::TopSQLMaxCollect.store(100, Ordering::Relaxed);
+    topsql_state::TopSQLReportIntervalSeconds.store(1, Ordering::Relaxed);
+
+    let reporter = new_remote_top_sql_reporter(mock_decode_plan(), mock_compress_plan());
+    reporter.set_report_timeout_for_test(Some(Duration::from_secs(2)));
+    let controller = MockCpuController::new();
+    reporter.set_cpu_collector(controller.clone());
+    let sink = MockDataSink::new();
+    reporter.register(sink.clone()).expect("register sink");
+
+    reporter.start_on(&tokio::runtime::Handle::current());
+    assert!(controller.started.load(Ordering::SeqCst));
+    reporter.register_sql(b"sql_async", "select ?", false);
+    reporter.register_plan(b"plan_async", "Point_Get", false);
+    reporter.collect(vec![SqlCpuTimeRecord {
+        sql_digest: b"sql_async".to_vec(),
+        plan_digest: b"plan_async".to_vec(),
+        cpu_time_ms: 42,
+    }]);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        if !sink.data.lock().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "reporter failed to deliver batch to sink"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    reporter.close_async().await;
+    assert!(controller.stopped.load(Ordering::SeqCst));
+    assert!(
+        sink.closed.load(Ordering::SeqCst),
+        "close_async must notify registered sinks via on_reporter_closing"
+    );
+
+    let batches = sink.take_all();
+    assert!(!batches.is_empty());
+    let has_sql = batches.iter().any(|b| {
+        b.data_records
+            .iter()
+            .any(|r| r.get_sql_digest() == b"sql_async")
+            && b.sql_metas
+                .iter()
+                .any(|m| m.get_normalized_sql() == "select ?")
+            && b.plan_metas
+                .iter()
+                .any(|m| m.get_normalized_plan() == "[decoded] Point_Get")
+    });
+    assert!(
+        has_sql,
+        "expected async batch with record, sql meta, plan meta"
+    );
+}
+
+#[test]
+fn normalized_sql_map_concurrent_promotion_and_take_no_duplicates() {
+    let _g = TopSqlGlobalsGuard::lock();
+    topsql_state::TopSQLMaxCollect.store(5000, Ordering::Relaxed);
+
+    let sql_map = Arc::new(new_normalized_sql_map());
+    let num_keys = 256usize;
+    let threads = 8usize;
+
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            let map = Arc::clone(&sql_map);
+            s.spawn(move || {
+                for round in 0..10 {
+                    for i in 0..num_keys {
+                        let key = format!("digest-{i:04}");
+                        let sql = format!("select {i} /* round {round} */");
+                        map.register(key.as_bytes(), &sql, i % 2 == 0);
+                    }
+                }
+            });
+        }
+    });
+
+    assert_eq!(sql_map.len(), num_keys as i64);
+    let taken = sql_map.take();
+    assert_eq!(sql_map.len(), 0);
+    assert_eq!(taken.len(), num_keys as i64);
+    let protos = taken.to_proto();
+    assert_eq!(protos.len(), num_keys);
+    let unique: std::collections::HashSet<Vec<u8>> =
+        protos.iter().map(|p| p.get_sql_digest().to_vec()).collect();
+    assert_eq!(unique.len(), num_keys);
+}
+
+#[test]
+fn record_cpu_time_wrapping_add_matches_go() {
+    let mut r = new_record(b"s", b"p");
+    r.append_cpu_time(1, u32::MAX);
+    r.append_cpu_time(1, 2);
+    assert_eq!(r.ts_items.0[0].cpu_time_ms, 1);
+
+    let mut r2 = new_record(b"s", b"p");
+    r2.append_cpu_time(1, u32::MAX);
+    r.merge(&mut r2);
+    assert_eq!(r.ts_items.0[0].cpu_time_ms, 0);
 }

@@ -108,7 +108,6 @@ impl DefaultDataSinkRegisterer {
 
     /// Snapshots all currently registered sinks without holding the lock across sends.
     // glue: snapshot sinks for RemoteTopSqlReporter::try_send
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn snapshot_sinks(&self) -> Vec<Arc<dyn DataSink>> {
         let sinks = self.data_sinks.lock();
         sinks.values().cloned().collect()
@@ -116,7 +115,6 @@ impl DefaultDataSinkRegisterer {
 
     /// Drains all registered sinks on reporter shutdown.
     // glue: take all sinks for RemoteTopSqlReporter::on_reporter_closing
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn take_all_sinks(&self) -> Vec<Arc<dyn DataSink>> {
         let mut sinks = self.data_sinks.lock();
         sinks.drain().map(|(_, sink)| sink).collect()
