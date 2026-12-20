@@ -27,6 +27,7 @@ pub mod conn;
 pub mod conn_id;
 pub mod conn_stmt;
 pub mod convert;
+pub mod coprocessor;
 pub mod cursor;
 pub mod diagnostics;
 pub mod driver;

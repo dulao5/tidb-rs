@@ -435,23 +435,27 @@ mod tests {
         let bound_users = Arc::new(Mutex::new(Vec::new()));
         let mut sctx = crate::adapter::tests::MockSession::new(1);
         sctx.info_schema = Some(Arc::clone(&is));
+        sctx.instance_addr = Some("127.0.0.1:10081".to_owned());
         sctx.privilege_manager = Some(Arc::new(MockPrivMgr {
             bound_users: Arc::clone(&bound_users),
             allow_process: true,
         }));
 
-        // 1. Full handle_request applies dagReq.User binding + named TZ + builds DAG through
-        //    PBPlanBuilder -> inject_extra_projection -> ExecutorBuilder (reaches GetInstanceAddr
-        //    stub until CSD8c lands).
+        // 1. Full handle_request applies dagReq.User binding + named TZ + builds and executes
+        //    CLUSTER_STATEMENTS_SUMMARY through PBPlanBuilder -> inject_extra_projection ->
+        //    ExecutorBuilder -> CoprocessorDAGHandler with zero error.
         let req_chunk = make_ss_dag_req(EncodeType::TypeChunk, "Asia/Tokyo", 0);
         let resp_chunk = new_coprocessor_dag_handler(&mut sctx)
             .handle_request(&req_chunk)
             .await;
         assert!(
-            resp_chunk.other_error.contains("GetInstanceAddr"),
-            "expected GetInstanceAddr stub before CSD8c, got: {}",
+            resp_chunk.other_error.is_empty(),
+            "expected successful CLUSTER_STATEMENTS_SUMMARY execution, got: {}",
             resp_chunk.other_error
         );
+        let sel_ss: SelectResponse = protobuf::parse_from_bytes(&resp_chunk.data).unwrap();
+        assert_eq!(sel_ss.get_encode_type(), EncodeType::TypeChunk);
+        assert_eq!(sel_ss.get_execution_summaries().len(), 2);
         assert_eq!(
             *bound_users.lock().unwrap(),
             vec![("alice".to_owned(), "127.0.0.1".to_owned())]

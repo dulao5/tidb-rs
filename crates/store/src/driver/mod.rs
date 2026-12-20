@@ -728,6 +728,12 @@ impl TikvStore {
         self.kv_store.client()
     }
 
+    /// The shared [`ClientRustStore`] backing coprocessor and diagnostics gRPC channel caching.
+    // glue: accessor of the shared ClientRustStore for gRPC channel caching
+    pub(crate) fn copr_client_store(&self) -> &Arc<ClientRustStore> {
+        &self.copr_store.kv_store
+    }
+
     /// Begin a global transaction.
     // go: tikvStore.Begin L1
     pub async fn begin(&self, opts: &[TxnOption]) -> Result<Box<dyn Transaction>, Error> {

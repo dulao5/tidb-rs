@@ -540,6 +540,16 @@ impl Executor for IndexReaderExecutor {
     fn detach(&self) -> Option<Box<dyn Executor>> {
         crate::detach::index_reader_executor_detach(self)
     }
+
+    // glue: 2-phase detachability check
+    fn can_detach(&self) -> bool {
+        true
+    }
+
+    // glue: 2-phase opened-state transfer for IndexReaderExecutor
+    fn detach_opened(&mut self) -> Option<Box<dyn Executor>> {
+        crate::detach::index_reader_executor_detach_opened(self)
+    }
 }
 
 /// buildKeyRanges encodes logical ranges into per-physical-table KV key ranges for either
@@ -2140,6 +2150,16 @@ impl Executor for IndexLookUpExecutor {
     // glue: Executor::detach delegates to detach::index_look_up_executor_detach
     fn detach(&self) -> Option<Box<dyn Executor>> {
         crate::detach::index_look_up_executor_detach(self)
+    }
+
+    // glue: 2-phase detachability check
+    fn can_detach(&self) -> bool {
+        true
+    }
+
+    // glue: 2-phase opened-state transfer for IndexLookUpExecutor
+    fn detach_opened(&mut self) -> Option<Box<dyn Executor>> {
+        crate::detach::index_look_up_executor_detach_opened(self)
     }
 }
 

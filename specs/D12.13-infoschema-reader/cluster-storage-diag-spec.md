@@ -251,7 +251,8 @@
 - **背景**：二者共享底层采集器 `pkg/statistics/handle/usage/indexusage`（18 函数，在 `func_blocks.tsv` 标为永久 **`X`**；`crates/executor/src/internal/exec/indexusage.rs:146-153` 已跳过采集）。`tests/integrationtest/t/infoschema/infoschema.test:172-203` 中有 **16 条** `TIDB_INDEX_USAGE` 只读语句（均仅投影 `TABLE_SCHEMA, TABLE_NAME, INDEX_NAME`，不读统计计数列）；`CLUSTER_TIDB_INDEX_USAGE` 在 `t/` 中有 0 条语句。
 - **两套方案对比**：
   - **方案 A（推荐默认：保持 `X` / 登记例外，零假 0 统计，不阻塞 `CSD0`–`CSD8c`）**：
-    - `TIDB_INDEX_USAGE` 与 `CLUSTER_TIDB_INDEX_USAGE` 均保持 `open()` 前拦截并标 `// go-exception: X`（Fallback 回退 Go TiDB，Strict 显式报 `1235`）。
+    - `TIDB_INDEX_USAGE` 与 `CLUSTER_TIDB_INDEX_USAGE` 均保持未注册于 `INFORMATION_SCHEMA`（`D06.6`）并标 `// go-exception: X`。在 `CSD8c` 中，Rust 节点直接查询会先触发 `D06.6` 路由拦截（`blocked-by:D06.6`），Go 节点扇出到 Rust 时会返回 `[schema:1146] Table which ID = 4611686018427387999 does not exist`；`check_cluster_table_execution_supported` 中保留 `CLUSTER_TIDB_INDEX_USAGE` 的 `blocked("X", ...)` 防御性守卫，若后续注册表结构即在 `open()` 前拦截。
+    - *混合集群兼容性说明（`CSD8c`）*：服务端 `CoprocessorServer` 接入后，混合集群中 Go 节点查询 `CLUSTER_SLOW_QUERY` 会显式透出 Rust 节点的 `blocked-by:D12.13` 报错（而非原先静默返回 0 行），避免静默丢行，直至 `slow_query.go` 迁入 `D14.2` 并移植完成。
     - **优点**：绝不对查询 `QUERY_TOTAL`/`KV_REQ_TOTAL`/`ROW_ACCESS_TOTAL`/`LAST_USED_AT` 等 11 个统计列的用户静默返回全 `0`/`NULL` 假数据；无需永久结果分歧 ruling，遵守 `indexusage = X` 边界。
     - **缺点**：不解锁 `infoschema.test` 的 16 条语句（本期最高 476 / 526 = 90.5%）。
   - **方案 B（仅在负责人显式批复时追加独立切片 `CSD8d`）**：

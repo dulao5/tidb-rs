@@ -42,6 +42,7 @@ tidb-privilege = { workspace = true }
 tidb-runtime = { workspace = true }
 tidb-memory = { workspace = true }
 tidb-metrics = { workspace = true }
+tikv-client = { workspace = true }
 arc-swap = "1"
 async-trait = { workspace = true }
 bytes = { workspace = true }
@@ -69,7 +70,9 @@ mysql_async = { version = "0.37", default-features = false, features = ["minimal
 ring = "0.17"
 sha1 = "0.10"
 futures = { workspace = true }
+protobuf = { workspace = true }
 tidb-observe = { workspace = true }
+tipb = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [lints]

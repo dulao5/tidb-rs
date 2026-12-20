@@ -131,6 +131,8 @@ pub struct SessCtx {
     mem_exceed_log_hook: tidb_memory::action::LogHook,
     /// Lock-free `ProcessInfo` slot shared with `ServerSessionManager`.
     pub(crate) process_info: Arc<ArcSwapOption<ProcessInfo>>,
+    /// Per-session cursor tracker (`session.cursorTracker`) for detached lazy cursors.
+    pub(crate) cursor_tracker: Arc<dyn tidb_sessionctx::cursor::Tracker>,
     store: Arc<dyn Storage>,
     /// Pre-built `KVStorePropProvider` for `self.store` (immutable for the session lifetime),
     /// reused across every `ExprContext` built by this session.
@@ -215,6 +217,9 @@ pub struct SessCtx {
     /// compile/prepare loops in `Session` so uncorrelated subqueries execute natively via
     /// `.await` on both `steal` and `no-steal` topologies without blocking worker threads.
     pub(crate) subquery_eval_state: Option<Arc<parking_lot::Mutex<SubqueryEvalState>>>,
+    /// Optional explicit `IP:StatusPort` override for `GetInstanceAddr` (used in tests and when
+    /// running with `--schema-sync=false` without a global `InfoSyncer`).
+    pub(crate) instance_addr: Option<String>,
 }
 
 /// Cached `(stmt_read_ts, snapshot)` used by `EvalSubqueryFirstRow` during a single compile.
@@ -2358,7 +2363,7 @@ impl SessionCore {
 
     /// SetProcessInfo sets the process info of the session (SHOW PROCESSLIST, KILL, the
     /// expensive query checker).
-    // go: session.SetProcessInfo L2 (omits PlanExplainRows/RunawayChecker/CursorTracker fields not yet on ProcessInfo)
+    // go: session.SetProcessInfo L2 (omits PlanExplainRows/RunawayChecker fields not yet on ProcessInfo)
     pub fn set_process_info(
         &mut self,
         sql: &str,
@@ -2441,7 +2446,7 @@ impl SessionCore {
             resource_group_name: sc.resource_group_name.clone(),
             cur_txn_start_ts,
             cur_txn_create_time,
-            cursor_start_ts: Vec::new(),
+            cursor_tracker: Some(Arc::clone(&self.sctx.cursor_tracker)),
             expensive_log_time: AtomicUnixTime::none(),
             expensive_txn_log_time: AtomicUnixTime::from_option(
                 old_pi
@@ -3210,6 +3215,20 @@ impl SessionContext for SessionCore {
     // glue: privilege manager setter for CoprocessorDAGHandler
     fn set_privilege_manager(&mut self, pm: Option<tidb_privilege::PrivilegeManagerRef>) {
         self.sctx.privilege_manager = pm;
+        *self.sctx.cached_expr_ctx.lock() = None;
+        *self.sctx.cached_refresh_expr_ctx.lock() = None;
+    }
+    /// `infoschema.GetInstanceAddr` (`pkg/infoschema/cluster.go:151-164`).
+    // glue: SessionContext::get_instance_addr implementing infoschema.GetInstanceAddr (explicit override or global InfoSyncer; SEM not ported)
+    fn get_instance_addr(&self) -> Result<String, Error> {
+        if let Some(addr) = &self.sctx.instance_addr {
+            return Ok(addr.clone());
+        }
+        let info = tidb_domain::infosync::get_server_info_global()?;
+        Ok(tidb_infoschema::cluster::join_host_port(
+            &info.ip,
+            info.status_port as u64,
+        ))
     }
     // glue: interface method BindHandle.GetAllGlobalBindings for ShowExec.fetchShowBind
     fn get_all_global_bindings(
@@ -4013,6 +4032,7 @@ impl Session {
                     session_manager: None,
                     mem_exceed_log_hook: build_mem_exceed_log_hook(None),
                     process_info: Arc::new(ArcSwapOption::empty()),
+                    cursor_tracker: Arc::new(tidb_sessionctx::cursor::new_tracker()),
                     kv_store_prop: crate::sessionexpr::new_kv_store_prop(Arc::clone(&store)),
                     cached_current_db: parking_lot::Mutex::new(initial_db),
                     cached_expr_ctx: parking_lot::Mutex::new(None),
@@ -4049,6 +4069,7 @@ impl Session {
                     stale_read_inputs: Default::default(),
                     plan_cache_stale_read: None,
                     subquery_eval_state: None,
+                    instance_addr: None,
                 },
                 txn_manager: new_txn_manager(),
             },
@@ -4100,6 +4121,12 @@ impl Session {
     // go-part: GetPrivilegeManager L1
     pub fn privilege_manager(&self) -> Option<&tidb_privilege::PrivilegeManagerRef> {
         self.core.sctx.privilege_manager.as_ref()
+    }
+
+    /// Sets an explicit `IP:StatusPort` override for `GetInstanceAddr` (tests / `--schema-sync=false`).
+    // glue: optional instance_addr override for GetInstanceAddr
+    pub fn set_instance_addr(&mut self, addr: Option<String>) {
+        self.core.sctx.instance_addr = addr;
     }
 
     /// Installs external read-TS execution configuration for subsequent statements on this
@@ -4476,6 +4503,12 @@ impl Session {
     // go: session.ShowProcess L1
     pub fn show_process(&self) -> Option<Arc<ProcessInfo>> {
         self.core.show_process_info()
+    }
+
+    /// GetCursorTracker returns the internal `cursor.Tracker`.
+    // go: session.GetCursorTracker L1
+    pub fn get_cursor_tracker(&self) -> Arc<dyn tidb_sessionctx::cursor::Tracker> {
+        Arc::clone(&self.core.sctx.cursor_tracker)
     }
 
     /// `session.TxnInfo` (`pkg/session/session.go:473`): returns a read-only copy of the active

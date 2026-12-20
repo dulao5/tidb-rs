@@ -39,7 +39,7 @@ pub mod txn;
 pub mod txnmanager;
 
 pub use checkpoint::StmtCheckpoint;
-pub use exec_result::ExecStmtResult;
+pub use exec_result::{ExecStmtResult, TryDetachOutcome};
 pub use external_read_ts::{
     ExternalReadClassification, ExternalReadConfig, ExternalReadReport,
     classify_external_read_error, is_gc_too_early_error, schema_missing_object_error_code,

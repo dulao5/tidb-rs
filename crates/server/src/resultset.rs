@@ -6,13 +6,16 @@
 //! §2.3), so every call takes the session; Go's `finishLock` (a cursor's `Finish` racing a
 //! `Next`) has nothing to guard: the connection owns both.
 
+use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_chunk::chunk::Chunk;
+use tidb_executor::staticrecordset::CursorRecordSet;
 use tidb_parser::types::FieldType;
 use tidb_session::Session;
-use tidb_session::exec_result::ExecStmtResult;
+use tidb_session::exec_result::{ExecStmtResult, TryDetachOutcome};
 
 use crate::column::{Info, convert_column_info};
+use crate::driver::{self, QueryCtx, TryDetachResult};
 
 /// `tidbResultSet`.
 pub struct ResultSet {
@@ -112,10 +115,100 @@ impl ResultSet {
             .collect())
     }
 
-    /// TryDetach: a cursor's record set. The VS1 router keeps cursors on the PoC; the
-    /// session's `TryDetach` is `blocked-by:D12.12` (cursor fetch) when it would detach.
-    // go: tidbResultSet.TryDetach L2 (the detached result set comes with cursor fetch, D12.12)
-    pub fn try_detach(&mut self, se: &Session) -> Result<bool, Error> {
-        Ok(self.rs()?.try_detach(se)?.is_some())
+    /// TryDetach creates a session-independent [`DetachedResultSet`] for lazy cursor fetch
+    /// (`COM_STMT_FETCH`) if the underlying executor supports detaching.
+    // go: tidbResultSet.TryDetach L1
+    pub async fn try_detach(&mut self, se: &mut Session) -> Result<TryDetachResult, Error> {
+        match self.rs()?.try_detach(se).await? {
+            TryDetachOutcome::NotDetached => Ok(TryDetachResult::NotDetached),
+            TryDetachOutcome::Detached(crs) => {
+                self.closed = true;
+                self.record_set = None;
+                Ok(TryDetachResult::Detached(Box::new(DetachedResultSet::new(
+                    crs,
+                ))))
+            }
+            TryDetachOutcome::DetachedFinishFailed(err) => {
+                self.closed = true;
+                self.record_set = None;
+                Ok(TryDetachResult::DetachedFinishFailed(err))
+            }
+        }
+    }
+}
+
+/// Session-independent [`driver::ResultSet`] wrapping a detached [`CursorRecordSet`].
+pub struct DetachedResultSet {
+    record_set: Option<CursorRecordSet>,
+    columns: Vec<Info>,
+    field_types: Vec<FieldType>,
+    closed: bool,
+}
+
+impl DetachedResultSet {
+    // glue: construct DetachedResultSet from CursorRecordSet
+    pub fn new(crs: CursorRecordSet) -> Self {
+        let fields = crs.fields();
+        let columns = fields.iter().map(convert_column_info).collect();
+        let field_types = fields.iter().map(|f| f.column_type.clone()).collect();
+        Self {
+            record_set: Some(crs),
+            columns,
+            field_types,
+            closed: false,
+        }
+    }
+}
+
+#[async_trait]
+impl driver::ResultSet for DetachedResultSet {
+    // glue: DetachedResultSet::new_chunk
+    fn new_chunk(&mut self) -> Result<Chunk, Error> {
+        let rs = self
+            .record_set
+            .as_ref()
+            .ok_or_else(|| Error::plain("the result set is closed"))?;
+        rs.new_chunk(None)
+    }
+
+    // glue: DetachedResultSet::next (session-independent)
+    async fn next(&mut self, _ctx: &mut dyn QueryCtx, req: &mut Chunk) -> Result<(), Error> {
+        let rs = self
+            .record_set
+            .as_mut()
+            .ok_or_else(|| Error::plain("the result set is closed"))?;
+        rs.next(req).await
+    }
+
+    // glue: DetachedResultSet::finish (autocommit txn already finished at detach time)
+    async fn finish(&mut self, _ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        Ok(())
+    }
+
+    // glue: DetachedResultSet::close (closes cursor handle and detached executor)
+    async fn close(&mut self, _ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        if let Some(mut rs) = self.record_set.take() {
+            return rs.close().await;
+        }
+        Ok(())
+    }
+
+    // glue: DetachedResultSet::is_closed
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    // glue: DetachedResultSet::columns
+    fn columns<'a>(&'a mut self, _ctx: &dyn QueryCtx) -> Result<&'a [Info], Error> {
+        Ok(&self.columns)
+    }
+
+    // glue: DetachedResultSet::field_types
+    fn field_types(&mut self, _ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error> {
+        Ok(self.field_types.clone())
     }
 }
