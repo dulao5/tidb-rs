@@ -604,8 +604,15 @@ impl Time {
     pub fn parse_strict_rfc3339(s: &str) -> Result<Time, String> {
         match parse_rfc3339(s.as_bytes()) {
             Some(t) => Ok(t),
-            None => parse_layout_rfc3339(s.as_bytes()),
+            None => parse_layout(RFC3339, &RFC3339_CHUNKS, s.as_bytes()),
         }
+    }
+
+    /// `time.Parse("2006-01-02-15:04:05.999999999 -0700", s)` for legacy slow-log timestamps
+    /// (`logutil.OldSlowLogTimeFormat`), matching Go's `Parse` rules and `ParseError` text.
+    // glue: time.Parse wrapper for logutil.OldSlowLogTimeFormat via parse_layout
+    pub fn parse_old_slow_log_time(s: &str) -> Result<Time, String> {
+        parse_layout(OLD_SLOW_LOG_TIME_FORMAT, &OLD_SLOW_LOG_CHUNKS, s.as_bytes())
     }
 }
 
@@ -707,49 +714,72 @@ fn parse_rfc3339(b: &[u8]) -> Option<Time> {
 /// The layout `time.RFC3339`.
 const RFC3339: &str = "2006-01-02T15:04:05Z07:00";
 
-/// The layout elements of `RFC3339` that `parse` handles (`nextStdChunk`).
+/// The legacy TiDB slow-log layout `logutil.OldSlowLogTimeFormat`.
+const OLD_SLOW_LOG_TIME_FORMAT: &str = "2006-01-02-15:04:05.999999999 -0700";
+
+/// The layout elements handled by [`parse_layout`] (`nextStdChunk`).
 #[derive(Clone, Copy)]
-enum RfcStd {
+enum LayoutStd {
     LongYear,
     ZeroMonth,
     ZeroDay,
     Hour,
     ZeroMinute,
     ZeroSecond,
+    FracSecond9,
     Iso8601ColonTz,
+    NumTz,
 }
 
-/// `parse(RFC3339, value, UTC, Local)`, i.e. `time.Parse(time.RFC3339, value)`: the general
-/// layout parser walked over the chunks of the RFC 3339 layout (prefix, element, element
-/// text), with Go's error values (`ParseError`).
-// go-std: time.parse L2 (the RFC3339 layout only; a numeric zone is a fixed zone, not Local)
-fn parse_layout_rfc3339(avalue: &[u8]) -> Result<Time, String> {
+const RFC3339_CHUNKS: [(&str, LayoutStd, &str); 7] = [
+    ("", LayoutStd::LongYear, "2006"),
+    ("-", LayoutStd::ZeroMonth, "01"),
+    ("-", LayoutStd::ZeroDay, "02"),
+    ("T", LayoutStd::Hour, "15"),
+    (":", LayoutStd::ZeroMinute, "04"),
+    (":", LayoutStd::ZeroSecond, "05"),
+    ("", LayoutStd::Iso8601ColonTz, "Z07:00"),
+];
+
+const OLD_SLOW_LOG_CHUNKS: [(&str, LayoutStd, &str); 8] = [
+    ("", LayoutStd::LongYear, "2006"),
+    ("-", LayoutStd::ZeroMonth, "01"),
+    ("-", LayoutStd::ZeroDay, "02"),
+    ("-", LayoutStd::Hour, "15"),
+    (":", LayoutStd::ZeroMinute, "04"),
+    (":", LayoutStd::ZeroSecond, "05"),
+    ("", LayoutStd::FracSecond9, ".999999999"),
+    (" ", LayoutStd::NumTz, "-0700"),
+];
+
+/// `parse(layout, value, UTC, Local)`, i.e. `time.Parse(layout, value)`: walks the parsed
+/// layout chunks `(prefix, element, element_text)` with Go's exact `ParseError` messages.
+// go-std: time.parse L2 (RFC3339 and OldSlowLogTimeFormat layouts; a numeric zone is a fixed zone, not Local)
+fn parse_layout(
+    alayout: &str,
+    chunks: &[(&str, LayoutStd, &str)],
+    avalue: &[u8],
+) -> Result<Time, String> {
     // ParseError.Error.
     let cannot = |layout_elem: &str, value_elem: &[u8]| {
         format!(
             "parsing time {} as {}: cannot parse {} as {}",
             time_quote(avalue),
-            time_quote(RFC3339.as_bytes()),
+            time_quote(alayout.as_bytes()),
             time_quote(value_elem),
             time_quote(layout_elem.as_bytes())
         )
     };
     let message = |msg: &str| format!("parsing time {}{msg}", time_quote(avalue));
-    const CHUNKS: [(&str, RfcStd, &str); 7] = [
-        ("", RfcStd::LongYear, "2006"),
-        ("-", RfcStd::ZeroMonth, "01"),
-        ("-", RfcStd::ZeroDay, "02"),
-        ("T", RfcStd::Hour, "15"),
-        (":", RfcStd::ZeroMinute, "04"),
-        (":", RfcStd::ZeroSecond, "05"),
-        ("", RfcStd::Iso8601ColonTz, "Z07:00"),
-    ];
     let mut value = avalue;
     let (mut year, mut month, mut day) = (0i64, -1i64, -1i64);
     let (mut hour, mut min, mut sec, mut nsec) = (0i64, 0i64, 0i64, 0i64);
     let mut utc_zone = false;
     let mut zone_offset: i64 = -1;
-    for (prefix, std, stdstr) in CHUNKS {
+    for (idx, &(prefix, std, stdstr)) in chunks.iter().enumerate() {
+        let next_is_frac = chunks
+            .get(idx + 1)
+            .is_some_and(|c| matches!(c.1, LayoutStd::FracSecond9));
         value = match skip(value, prefix.as_bytes()) {
             Ok(v) => v,
             Err(v) => return Err(cannot(prefix, v)),
@@ -758,7 +788,7 @@ fn parse_layout_rfc3339(avalue: &[u8]) -> Result<Time, String> {
         let mut range_err = "";
         let mut bad = false;
         match std {
-            RfcStd::LongYear => {
+            LayoutStd::LongYear => {
                 if value.len() < 4 || !is_digit(value, 0) {
                     bad = true;
                 } else {
@@ -770,7 +800,7 @@ fn parse_layout_rfc3339(avalue: &[u8]) -> Result<Time, String> {
                     }
                 }
             }
-            RfcStd::ZeroMonth => match getnum(value, true) {
+            LayoutStd::ZeroMonth => match getnum(value, true) {
                 Some((n, rest)) => {
                     month = n;
                     value = rest;
@@ -780,14 +810,14 @@ fn parse_layout_rfc3339(avalue: &[u8]) -> Result<Time, String> {
                 }
                 None => bad = true,
             },
-            RfcStd::ZeroDay => match getnum(value, true) {
+            LayoutStd::ZeroDay => match getnum(value, true) {
                 Some((n, rest)) => {
                     day = n;
                     value = rest;
                 }
                 None => bad = true,
             },
-            RfcStd::Hour => match getnum(value, false) {
+            LayoutStd::Hour => match getnum(value, false) {
                 Some((n, rest)) => {
                     hour = n;
                     value = rest;
@@ -797,7 +827,7 @@ fn parse_layout_rfc3339(avalue: &[u8]) -> Result<Time, String> {
                 }
                 None => bad = true,
             },
-            RfcStd::ZeroMinute => match getnum(value, true) {
+            LayoutStd::ZeroMinute => match getnum(value, true) {
                 Some((n, rest)) => {
                     min = n;
                     value = rest;
@@ -807,13 +837,14 @@ fn parse_layout_rfc3339(avalue: &[u8]) -> Result<Time, String> {
                 }
                 None => bad = true,
             },
-            RfcStd::ZeroSecond => match getnum(value, true) {
+            LayoutStd::ZeroSecond => match getnum(value, true) {
                 Some((n, rest)) => {
                     sec = n;
                     value = rest;
                     if 60 <= sec {
                         range_err = "second";
-                    } else if value.len() >= 2
+                    } else if !next_is_frac
+                        && value.len() >= 2
                         && (value[0] == b'.' || value[0] == b',')
                         && is_digit(value, 1)
                     {
@@ -834,15 +865,41 @@ fn parse_layout_rfc3339(avalue: &[u8]) -> Result<Time, String> {
                 }
                 None => bad = true,
             },
-            RfcStd::Iso8601ColonTz => {
-                if !value.is_empty() && value[0] == b'Z' {
+            LayoutStd::FracSecond9 => {
+                if value.len() >= 2 && (value[0] == b'.' || value[0] == b',') && is_digit(value, 1)
+                {
+                    let mut n = 2;
+                    while n < value.len() && is_digit(value, n) {
+                        n += 1;
+                    }
+                    let nbytes = n.min(10);
+                    let mut ns = atoi(&value[1..nbytes]).unwrap_or(0);
+                    for _ in nbytes..10 {
+                        ns *= 10;
+                    }
+                    nsec = ns;
+                    value = &value[n..];
+                }
+            }
+            LayoutStd::Iso8601ColonTz | LayoutStd::NumTz => {
+                let is_iso = matches!(std, LayoutStd::Iso8601ColonTz);
+                if is_iso && !value.is_empty() && value[0] == b'Z' {
                     value = &value[1..];
                     utc_zone = true;
-                } else if value.len() < 6 || value[3] != b':' {
+                } else if (is_iso && (value.len() < 6 || value[3] != b':'))
+                    || (!is_iso && value.len() < 5)
+                {
                     bad = true;
                 } else {
-                    let (sign, hourb, minb) = (value[0], &value[1..3], &value[4..6]);
-                    value = &value[6..];
+                    let (sign, hourb, minb) = if is_iso {
+                        let res = (value[0], &value[1..3], &value[4..6]);
+                        value = &value[6..];
+                        res
+                    } else {
+                        let res = (value[0], &value[1..3], &value[3..5]);
+                        value = &value[5..];
+                        res
+                    };
                     let hr = getnum(hourb, true);
                     let mm = if hr.is_some() {
                         getnum(minb, true)
@@ -912,11 +969,23 @@ fn getnum(s: &[u8], fixed: bool) -> Option<(i64, &[u8])> {
     ))
 }
 
-/// `skip`: removes the layout prefix from the value (the RFC 3339 layout has no spaces);
+/// `skip`: removes the layout prefix from the value, collapsing spaces per Go `time.skip`;
 /// `Err` carries the value at the mismatch.
-// go-std: time.skip L2 (no space handling: the RFC3339 layout has no spaces)
+// go-std: time.skip L1
 fn skip<'a>(mut value: &'a [u8], mut prefix: &[u8]) -> Result<&'a [u8], &'a [u8]> {
     while !prefix.is_empty() {
+        if prefix[0] == b' ' {
+            if !value.is_empty() && value[0] != b' ' {
+                return Err(value);
+            }
+            while let Some(rest) = prefix.strip_prefix(b" ") {
+                prefix = rest;
+            }
+            while let Some(rest) = value.strip_prefix(b" ") {
+                value = rest;
+            }
+            continue;
+        }
         if value.is_empty() || value[0] != prefix[0] {
             return Err(value);
         }

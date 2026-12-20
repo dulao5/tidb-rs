@@ -60,6 +60,8 @@ tidb-kv = { workspace = true }
 tidb-store = { workspace = true }
 tidb-tablecodec = { workspace = true }
 tidb-codec = { workspace = true }
+# Gzip decompression for rotated `.log.gz` slow-query logs (D14.2 O-3a) and govec `.jsonl.gz` tests.
+flate2 = "1.0"
 tikv-client = { workspace = true }
 
 [features]
@@ -68,8 +70,6 @@ test-util = []
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
-# The govec vectors (pointget, and tablecodec's record keys) are .jsonl.gz.
-flate2 = "1.0"
 serde_json = { workspace = true }
 
 [lints]

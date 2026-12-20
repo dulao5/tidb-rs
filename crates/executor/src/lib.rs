@@ -86,6 +86,7 @@ pub mod show_stats;
 pub mod shuffle;
 pub mod simple;
 pub(crate) mod sleep;
+pub mod slow_query;
 pub mod sortexec;
 pub mod staticrecordset;
 pub mod stmtsummary;

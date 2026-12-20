@@ -163,6 +163,15 @@ pub const SlowLogRowPrefixStr: &str = "# ";
 /// SlowLogSpaceMarkStr is slow log space mark.
 #[allow(non_upper_case_globals)]
 pub const SlowLogSpaceMarkStr: &str = ": ";
+/// SlowLogSQLSuffixStr is slow log suffix.
+#[allow(non_upper_case_globals)]
+pub const SlowLogSQLSuffixStr: &str = ";";
+/// SlowLogTimeStr is slow log field name.
+#[allow(non_upper_case_globals)]
+pub const SlowLogTimeStr: &str = "Time";
+/// SlowLogStartPrefixStr is slow log start row prefix (`"# Time: "`).
+#[allow(non_upper_case_globals)]
+pub const SlowLogStartPrefixStr: &str = "# Time: ";
 /// SlowLogTxnStartTSStr is slow log field name.
 #[allow(non_upper_case_globals)]
 pub const SlowLogTxnStartTSStr: &str = "Txn_start_ts";
@@ -175,6 +184,12 @@ pub const SlowLogKeyspaceID: &str = "Keyspace_ID";
 /// SlowLogUserAndHostStr is the user and host field name, which is compatible with MySQL.
 #[allow(non_upper_case_globals)]
 pub const SlowLogUserAndHostStr: &str = "User@Host";
+/// SlowLogUserStr is slow log field name.
+#[allow(non_upper_case_globals)]
+pub const SlowLogUserStr: &str = "User";
+/// SlowLogHostStr only for slow_query table usage.
+#[allow(non_upper_case_globals)]
+pub const SlowLogHostStr: &str = "Host";
 /// SlowLogPreprocSubQueriesStr is the number of pre-processed sub-queries.
 #[allow(non_upper_case_globals)]
 pub const SlowLogPreprocSubQueriesStr: &str = "Preproc_subqueries";
@@ -233,6 +248,12 @@ pub const SlowLogHasMoreResults: &str = "Has_more_results";
 /// SlowLogPrevStmt is used to show the previous executed statement.
 #[allow(non_upper_case_globals)]
 pub const SlowLogPrevStmt: &str = "Prev_stmt";
+/// SlowLogPrevStmtPrefix is the prefix of Prev_stmt in slow log file (`"Prev_stmt: "`).
+#[allow(non_upper_case_globals)]
+pub const SlowLogPrevStmtPrefix: &str = "Prev_stmt: ";
+/// SlowLogBackoffDetail is the detail of backoff.
+#[allow(non_upper_case_globals)]
+pub const SlowLogBackoffDetail: &str = "Backoff_Detail";
 /// SlowLogPlan is used to record the query plan.
 #[allow(non_upper_case_globals)]
 pub const SlowLogPlan: &str = "Plan";
