@@ -3694,6 +3694,14 @@ mod tests {
                 })
             }
 
+            pub(super) fn holds_load_schema_read_guard(&self) -> bool {
+                self.load_schema_metric_guard.lock().is_some()
+            }
+
+            pub(super) fn holds_upgrade_read_guard(&self) -> bool {
+                self.upgrade_metric_guard.lock().is_some()
+            }
+
             pub(super) async fn shutdown(&self) {
                 self.sync.shutdown().await;
                 self.load_schema_metric_guard.lock().take();
@@ -5075,20 +5083,38 @@ mod tests {
         .await
         .expect("sync starts");
         assert!(sync.wait_admissible(Duration::from_secs(5)).await);
+        // Simulate a parallel exclusive metric test queued for the write lock (under tokio's
+        // fair/write-preferring RwLock, a queued writer causes global `try_read()` to return Err
+        // even while shared read guards are held; asserting via `holds_load_schema_read_guard()`
+        // on the statically-typed `RwLockReadGuard` field is deterministic regardless of queue state).
+        let queued_writer = tokio::spawn(async {
+            let _w = LOAD_SCHEMA_METRIC_LOCK.write().await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            sync.holds_load_schema_read_guard(),
+            "ported_domain TestSchemaSync must hold a shared RwLockReadGuard on LOAD_SCHEMA_METRIC_LOCK"
+        );
+        assert!(
+            !queued_writer.is_finished(),
+            "queued writer must stay blocked while a ported_domain sync is active"
+        );
         assert!(
             LOAD_SCHEMA_METRIC_LOCK.try_write().is_err(),
             "exclusive load_schema metric assertions must be blocked while a ported_domain sync is active"
         );
-        let concurrent_reader = LOAD_SCHEMA_METRIC_LOCK.try_read();
-        assert!(
-            concurrent_reader.is_ok(),
-            "ported_domain tests must be able to share the read guard concurrently"
-        );
-        drop(concurrent_reader);
 
         // 2. Once shutdown completes, the read guard is released so an exclusive writer can
         //    proceed, and no lingering background task moves `SCHEMA_VALIDATOR_RESET`.
         sync.shutdown().await;
+        assert!(
+            !sync.holds_load_schema_read_guard(),
+            "shutdown must drop the LOAD_SCHEMA_METRIC_LOCK read guard"
+        );
+        tokio::time::timeout(Duration::from_secs(5), queued_writer)
+            .await
+            .expect("shutdown must unblock queued LOAD_SCHEMA_METRIC_LOCK writer")
+            .expect("queued writer task must not panic");
         // Acquire UPGRADE_METRIC_TEST_LOCK before LOAD_SCHEMA_METRIC_LOCK to respect strict
         // global lock ordering before starting the PoC-only sync below.
         let upgrade_read = crate::UPGRADE_METRIC_TEST_LOCK.read().await;
@@ -5133,6 +5159,10 @@ mod tests {
         .await
         .expect("PoC-only sync must not block on LOAD_SCHEMA_METRIC_LOCK")
         .expect("poc sync starts");
+        assert!(
+            !poc_sync.holds_load_schema_read_guard(),
+            "PoC-only TestSchemaSync must not hold LOAD_SCHEMA_METRIC_LOCK"
+        );
         poc_sync.shutdown().await;
         assert_eq!(
             tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESET),
@@ -5182,23 +5212,38 @@ mod tests {
         .expect("sync starts");
         assert!(sync.wait_admissible(Duration::from_secs(5)).await);
 
-        // 1. While the sync loop is active, exclusive writers (`sysvar_loader` / `privilege_loader`
-        //    L4 gauge assertions) must be blocked, while other normal `TestSchemaSync` tests can
-        //    still acquire concurrent read guards.
+        // 1. While the sync loop is active, `TestSchemaSync` holds a shared RwLockReadGuard on
+        //    `UPGRADE_METRIC_TEST_LOCK`, blocking exclusive writers (`sysvar_loader` /
+        //    `privilege_loader` L4 gauge assertions). Avoid calling global `try_read()`, which
+        //    returns Err whenever a parallel writer is queued under tokio's fair RwLock.
+        let queued_writer = tokio::spawn(async {
+            let _w = crate::UPGRADE_METRIC_TEST_LOCK.write().await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            sync.holds_upgrade_read_guard(),
+            "TestSchemaSync must hold a shared RwLockReadGuard on UPGRADE_METRIC_TEST_LOCK"
+        );
+        assert!(
+            !queued_writer.is_finished(),
+            "queued UPGRADE_METRIC_TEST_LOCK writer must stay blocked while a SchemaSync is active"
+        );
         assert!(
             crate::UPGRADE_METRIC_TEST_LOCK.try_write().is_err(),
             "exclusive unknown-metadata gauge assertions must be blocked while a SchemaSync is active"
         );
-        let concurrent_reader = crate::UPGRADE_METRIC_TEST_LOCK.try_read();
-        assert!(
-            concurrent_reader.is_ok(),
-            "normal SchemaSync tests must be able to share UPGRADE_METRIC_TEST_LOCK concurrently"
-        );
-        drop(concurrent_reader);
 
         // 2. Once `shutdown().await` finishes joining the background tasks, an exclusive writer
         //    acquires `UPGRADE_METRIC_TEST_LOCK` and no lingering task resets `UNKNOWN_META_SYSTABLE`.
         sync.shutdown().await;
+        assert!(
+            !sync.holds_upgrade_read_guard(),
+            "shutdown must drop the UPGRADE_METRIC_TEST_LOCK read guard"
+        );
+        tokio::time::timeout(Duration::from_secs(5), queued_writer)
+            .await
+            .expect("shutdown must unblock queued UPGRADE_METRIC_TEST_LOCK writer")
+            .expect("queued writer task must not panic");
         let write_guard = tokio::time::timeout(
             Duration::from_secs(5),
             crate::UPGRADE_METRIC_TEST_LOCK.write(),

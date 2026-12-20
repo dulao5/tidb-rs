@@ -566,7 +566,7 @@ impl Server {
             .unwrap_or_default()
             .as_secs() as i64;
         let (ready_tx, ready_rx) = watch::channel(false);
-        Arc::new(Self {
+        let s = Arc::new(Self {
             max_connections_override: AtomicU32::new(NO_MAX_CONNECTIONS_OVERRIDE),
             port: AtomicU16::new(u16::try_from(cfg.port).unwrap_or(4000)),
             cfg,
@@ -600,7 +600,11 @@ impl Server {
             ready_rx,
             shadow_exec_config: RwLock::new(ShadowExecConfig::default()),
             shadow_compare_handler: ArcSwapOption::empty(),
-        })
+        });
+        register_statistics(
+            Arc::clone(&s) as Arc<dyn tidb_sessionctx::variable::statusvar::Statistics>
+        );
+        s
     }
 
     /// Configures opt-in `COM_SHADOW_EXEC (0xf8)` handling on this [`Server`].
@@ -1849,5 +1853,57 @@ impl ClientConn {
             auth_method: self.auth_plugin.clone(),
             attributes: self.attrs.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use tidb_base::tls::TlsConnectionState;
+    use tidb_sessionctx::variable::statusvar::{
+        Statistics, get_status_vars, unregister_statistics,
+    };
+
+    struct DummyDriver;
+
+    #[async_trait]
+    impl IDriver for DummyDriver {
+        async fn open_ctx(
+            &self,
+            _conn_id: u64,
+            _capability: u32,
+            _collation: u8,
+            _dbname: &str,
+            _tls_state: Option<Arc<TlsConnectionState>>,
+        ) -> Result<Box<dyn crate::driver::QueryCtx>, Error> {
+            Err(tidb_base::errors::new("unused"))
+        }
+    }
+
+    #[test]
+    fn new_with_config_and_sysvar_ready_registers_server_status_vars() {
+        let srv = Server::new_with_config_and_sysvar_ready(
+            Config::default(),
+            Arc::new(DummyDriver),
+            ServerSessionManager::new_standalone(),
+            None,
+            Arc::new(AtomicBool::new(true)),
+        );
+        let vars = get_status_vars(None).expect("get_status_vars");
+        assert!(
+            vars.contains_key(crate::stat::UP_TIME),
+            "SHOW STATUS must include Uptime after Server::new_with_config_and_sysvar_ready"
+        );
+        assert!(
+            vars.contains_key(crate::stat::SERVER_NOT_AFTER),
+            "SHOW STATUS must include Ssl_server_not_after"
+        );
+        assert!(
+            vars.contains_key(crate::stat::SERVER_NOT_BEFORE),
+            "SHOW STATUS must include Ssl_server_not_before"
+        );
+        let stat_arc: Arc<dyn Statistics> = srv;
+        unregister_statistics(&stat_arc);
     }
 }
