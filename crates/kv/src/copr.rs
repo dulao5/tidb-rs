@@ -103,12 +103,50 @@ pub struct StoreLabel {
 /// ResourceGroupTagBuilder builds a `tipb.ResourceGroupTag` for KV / coprocessor requests
 /// (Go `pkg/kv/kv.go:836-900`, D07.0 T8).
 ///
+/// Inline-small digest buffer avoiding per-statement heap allocations for 32-byte SHA-256 digests.
+// glue: inline digest storage matching Go's zero-copy *parser.Digest reference in ResourceGroupTagBuilder
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DigestBytes {
+    Inline { buf: [u8; 32], len: u8 },
+    Heap(Vec<u8>),
+}
+
+impl DigestBytes {
+    fn from_slice(bytes: &[u8]) -> Self {
+        if bytes.len() <= 32 {
+            let mut buf = [0u8; 32];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                buf,
+                len: bytes.len() as u8,
+            }
+        } else {
+            Self::Heap(bytes.to_vec())
+        }
+    }
+
+    fn from_vec(bytes: Vec<u8>) -> Self {
+        if bytes.len() <= 32 {
+            Self::from_slice(&bytes)
+        } else {
+            Self::Heap(bytes)
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 /// Go keeps `*parser.Digest` values; the builder keeps their bytes (`Digest.Bytes`), the only
 /// part `EncodeTagWithKey` reads (`None` is Go's nil digest).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResourceGroupTagBuilder {
-    sql_digest: Option<Vec<u8>>,
-    plan_digest: Option<Vec<u8>>,
+    sql_digest: Option<DigestBytes>,
+    plan_digest: Option<DigestBytes>,
 }
 
 /// NewResourceGroupTagBuilder creates a new ResourceGroupTagBuilder.
@@ -121,27 +159,41 @@ impl ResourceGroupTagBuilder {
     /// SetSQLDigest sets the sql digest for the request.
     // go: ResourceGroupTagBuilder.SetSQLDigest L2 (the digest's bytes, see the type)
     pub fn set_sql_digest(&mut self, digest: Option<Vec<u8>>) -> &mut Self {
-        self.sql_digest = digest;
+        self.sql_digest = digest.map(DigestBytes::from_vec);
+        self
+    }
+
+    /// SetSQLDigest from a byte slice without heap allocation for standard 32-byte digests.
+    // glue: zero-alloc slice setter for StatementContext::get_resource_group_tagger
+    pub fn set_sql_digest_slice(&mut self, digest: Option<&[u8]>) -> &mut Self {
+        self.sql_digest = digest.map(DigestBytes::from_slice);
         self
     }
 
     /// SetPlanDigest sets the plan digest for the request.
     // go: ResourceGroupTagBuilder.SetPlanDigest L2 (the digest's bytes, see the type)
     pub fn set_plan_digest(&mut self, digest: Option<Vec<u8>>) -> &mut Self {
-        self.plan_digest = digest;
+        self.plan_digest = digest.map(DigestBytes::from_vec);
+        self
+    }
+
+    /// SetPlanDigest from a byte slice without heap allocation for standard 32-byte digests.
+    // glue: zero-alloc slice setter for StatementContext::get_resource_group_tagger
+    pub fn set_plan_digest_slice(&mut self, digest: Option<&[u8]>) -> &mut Self {
+        self.plan_digest = digest.map(DigestBytes::from_slice);
         self
     }
 
     /// Configured SQL digest bytes, if any.
     // glue: field accessor
     pub fn sql_digest(&self) -> Option<&[u8]> {
-        self.sql_digest.as_deref()
+        self.sql_digest.as_ref().map(DigestBytes::as_slice)
     }
 
     /// Configured plan digest bytes, if any.
     // glue: field accessor
     pub fn plan_digest(&self) -> Option<&[u8]> {
-        self.plan_digest.as_deref()
+        self.plan_digest.as_ref().map(DigestBytes::as_slice)
     }
 
     /// Encode `tipb::ResourceGroupTag` using key-derived `(table_id, label)` supplied by the
@@ -160,15 +212,15 @@ impl ResourceGroupTagBuilder {
         label: tipb::ResourceGroupTagLabel,
     ) -> Vec<u8> {
         let mut tag = tipb::ResourceGroupTag::default();
-        if let Some(d) = &self.sql_digest
+        if let Some(d) = self.sql_digest()
             && !d.is_empty()
         {
-            tag.set_sql_digest(d.clone());
+            tag.set_sql_digest(d.to_vec());
         }
-        if let Some(d) = &self.plan_digest
+        if let Some(d) = self.plan_digest()
             && !d.is_empty()
         {
-            tag.set_plan_digest(d.clone());
+            tag.set_plan_digest(d.to_vec());
         }
         if !key.is_empty() {
             tag.set_table_id(table_id);

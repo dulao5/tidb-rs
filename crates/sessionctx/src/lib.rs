@@ -30,5 +30,6 @@ pub mod ranger;
 pub mod session_mgr;
 pub mod sessionstates;
 pub mod stmtctx;
+pub mod topsql_state;
 pub mod txninfo;
 pub mod variable;

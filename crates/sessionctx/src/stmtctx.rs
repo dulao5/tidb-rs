@@ -1927,10 +1927,10 @@ impl StatementContext {
     // go: StatementContext.GetResourceGroupTagger L2 (the builder keeps the digests' bytes)
     pub fn get_resource_group_tagger(&self) -> Arc<ResourceGroupTagBuilder> {
         let mut tagger = new_resource_group_tag_builder();
-        tagger.set_plan_digest(self.plan_digest.as_ref().map(|d| d.bytes().to_vec()));
+        tagger.set_plan_digest_slice(self.plan_digest.as_ref().map(|d| d.bytes()));
         let (normalized, digest) = self.sql_digest();
         if !normalized.is_empty() {
-            tagger.set_sql_digest(Some(digest.bytes().to_vec()));
+            tagger.set_sql_digest_slice(Some(digest.bytes()));
         }
         Arc::new(tagger)
     }

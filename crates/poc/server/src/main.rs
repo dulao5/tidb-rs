@@ -1901,6 +1901,12 @@ fn apply_startup_global_vars(cfg: &tidb_base::config::Config, effective_port: u1
     });
     // Go `cmd/tidb-server/main.go:808`: `executor.GlobalDiskUsageTracker.SetBytesLimit(cfg.TempStorageQuota)`.
     tidb_executor::select::GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(cfg.temp_storage_quota);
+    if cfg.instance.stmt_summary_enable_persistent {
+        // log-skip: startup operator notice for deferred persistent statements summary v2 (D14.3, Owner ruling V2-A)
+        tidb_base::log_warn!(
+            "tidb_stmt_summary_enable_persistent is enabled, but persistent statements summary v2 (D14.3) is not ported yet; v1 summary recording is disabled and STATEMENTS_SUMMARY* queries will fail as unsupported (D14.3)"
+        );
+    }
 }
 
 /// Verifies that the configured `tmp-storage-quota` does not exceed the available capacity of
