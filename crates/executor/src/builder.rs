@@ -3589,6 +3589,7 @@ impl ExecutorBuilder {
         let loc = vars.location();
         let sql_mode = tidb_base::mysql::SQLMode(vars.sql_mode);
         let connection_id = vars.connection_id;
+        let enable_vectorized_expression = vars.enable_vectorized_expression;
         let in_dml = self.in_update_stmt || self.in_delete_stmt || self.in_insert_stmt;
         match build_union_scan_from_reader_inner(
             reader,
@@ -3601,6 +3602,7 @@ impl ExecutorBuilder {
             connection_id,
             start_ts,
             in_dml,
+            enable_vectorized_expression,
             None,
         ) {
             Ok(exec) => Some(exec),
@@ -3650,6 +3652,7 @@ fn build_union_scan_from_reader_inner(
     connection_id: u64,
     start_ts: u64,
     in_dml: bool,
+    enable_vectorized_expression: bool,
     pre_resolved_cache: Option<Option<Arc<tidb_infoschema::table::ImmutableKvCache>>>,
 ) -> Result<Box<dyn Executor>, Error> {
     // If reader is UnionExec (partition table), wrap each child recursively.
@@ -3673,6 +3676,7 @@ fn build_union_scan_from_reader_inner(
                 connection_id,
                 start_ts,
                 in_dml,
+                enable_vectorized_expression,
                 pre_resolved_cache
                     .as_ref()
                     .map(|o| o.as_ref().map(Arc::clone)),
@@ -3741,6 +3745,7 @@ fn build_union_scan_from_reader_inner(
             need_extra_sorting: false,
             handle_cols: v.handle_cols.clone(),
         },
+        enable_vectorized_expression,
     };
 
     // Unwrap optional SelectionExec to inspect/mutate the underlying data source reader.
@@ -6552,6 +6557,7 @@ pub enum IndexJoinInner {
         connection_id: u64,
         start_ts: u64,
         in_dml: bool,
+        enable_vectorized_expression: bool,
         child: Box<IndexJoinInner>,
     },
 }
@@ -6645,6 +6651,7 @@ impl IndexJoinInner {
                 connection_id,
                 start_ts,
                 in_dml,
+                enable_vectorized_expression,
                 child,
             } => IndexJoinInner::UnionScan {
                 plan: Arc::clone(plan),
@@ -6656,6 +6663,7 @@ impl IndexJoinInner {
                 connection_id: *connection_id,
                 start_ts: *start_ts,
                 in_dml: *in_dml,
+                enable_vectorized_expression: *enable_vectorized_expression,
                 child: Box::new(child.copy_for_task()),
             },
         }
@@ -6819,6 +6827,7 @@ pub async fn prepare_index_join_inner(
             connection_id: vars.connection_id,
             start_ts,
             in_dml: b.in_update_stmt || b.in_delete_stmt || b.in_insert_stmt,
+            enable_vectorized_expression: vars.enable_vectorized_expression,
             child: Box::new(child),
         });
     }
@@ -7477,6 +7486,7 @@ impl DataReaderBuilder {
                     connection_id,
                     start_ts,
                     in_dml,
+                    enable_vectorized_expression,
                     child,
                 } => {
                     let v = plan
@@ -7494,6 +7504,7 @@ impl DataReaderBuilder {
                         connection_id,
                         start_ts,
                         in_dml,
+                        enable_vectorized_expression,
                         *child,
                         lookup_contents,
                         index_ranges,
@@ -7525,6 +7536,7 @@ impl DataReaderBuilder {
         connection_id: u64,
         start_ts: u64,
         in_dml: bool,
+        enable_vectorized_expression: bool,
         mut child: IndexJoinInner,
         lookup_contents: &[IndexJoinLookUpContent<'_>],
         index_ranges: &mut [Range],
@@ -7562,6 +7574,7 @@ impl DataReaderBuilder {
             connection_id,
             start_ts,
             in_dml,
+            enable_vectorized_expression,
             Some(resolved_cache),
         )?;
         if let Some(us) = ret

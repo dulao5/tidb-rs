@@ -71,6 +71,9 @@ pub struct UnionScanExec {
 
     pub keep_order: bool,
     pub compare_exec: CompareExec,
+    /// Session `tidb_enable_vectorized_expression` forwarded to cached table batch filtering
+    /// (`D16.1 Item 3`, `rs-native-opt`).
+    pub enable_vectorized_expression: bool,
 }
 
 impl UnionScanExec {

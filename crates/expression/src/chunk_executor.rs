@@ -498,6 +498,57 @@ pub fn vectorized_filter(
     Ok(selected)
 }
 
+/// Variant of [`vectorized_filter`] aligned with Go `memTableReader` row-by-row `EvalBool`
+/// NULL short-circuiting (`D16.1 Item 3`, `rs-native-opt`): immediately drops NULL rows after
+/// any conjunct that is not `is_eq_cond_from_in`, preventing extra warnings or errors in
+/// subsequent conjuncts, while falling back to `row_based_filter` when `!vec_enabled` or any
+/// filter is non-vectorizable.
+// glue: NULL-short-circuiting VectorizedFilter for cached MemRowsIterForTable (D16.1 Item 3)
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::needless_range_loop)]
+pub fn vectorized_filter_short_circuit_null(
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    rpn: &mut RpnState,
+    vec_enabled: bool,
+    filters: &[ExprRef],
+    input: &mut Chunk,
+    selected: Vec<bool>,
+) -> Result<Vec<bool>, Error> {
+    let can_vectorized = filters.iter().all(|f| f.vectorized());
+    let sel = input.sel().map(<[usize]>::to_vec);
+    let mut selected = if can_vectorized && vec_enabled {
+        let (selected, _) = crate::expression::vec_eval_bool_short_circuit_null(
+            ctx,
+            st,
+            rpn,
+            vec_enabled,
+            filters,
+            input,
+            selected,
+            Vec::new(),
+        )?;
+        selected
+    } else {
+        let (selected, _) = row_based_filter(ctx, st, filters, input, selected, None)?;
+        selected
+    };
+    let Some(sel) = sel else {
+        return Ok(selected);
+    };
+    let selected_length = selected.len();
+    let mut unselected = vec![1i8; selected_length];
+    for ind in sel {
+        unselected[ind] = 0;
+    }
+    for i in 0..selected_length {
+        if selected[i] && unselected[i] == 1 {
+            selected[i] = false;
+        }
+    }
+    Ok(selected)
+}
+
 /// VectorizedFilterConsiderNull applies a list of filters to a Chunk and
 /// returns two bool slices, `selected` indicates whether a row passed the
 /// filters, `isNull` indicates whether the result of the filter is null.
