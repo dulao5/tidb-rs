@@ -100,6 +100,7 @@ pub fn ast_is_read_only(node: &Stmt) -> Result<bool, Error> {
                     | A::AdminShowDDLJobs
                     | A::AdminShowDDLJobQueries
                     | A::AdminShowDDLJobQueriesWithRange
+                    | A::AdminShowSlow
             ))
         }
         Stmt::SetOpr(st) => {

@@ -295,7 +295,8 @@ fn get_select_plan(p: &PhysicalPlanRef) -> Option<PhysicalPlanRef> {
         | PhysicalKind::ShowDDL
         | PhysicalKind::ShowDDLJobQueries
         | PhysicalKind::ShowDDLJobQueriesWithRange
-        | PhysicalKind::AdminShowBDRRole => None,
+        | PhysicalKind::AdminShowBDRRole
+        | PhysicalKind::ShowSlow => None,
         _ => Some(PhysicalPlanRef::clone(p)),
     }
 }

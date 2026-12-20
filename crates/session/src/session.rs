@@ -1226,6 +1226,19 @@ impl tidb_sessionctx::context::DomainAccessor for CheckedDomainAccessor {
             fuzzy_digest,
         )
     }
+
+    // glue: delegates to DomainAccessor::log_slow_query
+    fn log_slow_query(&self, query: tidb_sessionctx::context::SlowQueryInfo) {
+        tidb_sessionctx::context::DomainAccessor::log_slow_query(self.inner.as_ref(), query);
+    }
+
+    // glue: delegates to DomainAccessor::show_slow_query
+    fn show_slow_query(
+        &self,
+        show_slow: &tidb_parser::ast::ShowSlow,
+    ) -> Vec<tidb_sessionctx::context::SlowQueryInfo> {
+        tidb_sessionctx::context::DomainAccessor::show_slow_query(self.inner.as_ref(), show_slow)
+    }
 }
 
 /// [`DomainAccessor`] wrapper pinned to an immutable cached historical [`InfoSchemaV2`]
@@ -1308,6 +1321,19 @@ impl tidb_sessionctx::context::DomainAccessor for SnapshotDomainAccessor {
             exact_digest,
             fuzzy_digest,
         )
+    }
+
+    // glue: delegates to DomainAccessor::log_slow_query
+    fn log_slow_query(&self, query: tidb_sessionctx::context::SlowQueryInfo) {
+        tidb_sessionctx::context::DomainAccessor::log_slow_query(self.inner.as_ref(), query);
+    }
+
+    // glue: delegates to DomainAccessor::show_slow_query
+    fn show_slow_query(
+        &self,
+        show_slow: &tidb_parser::ast::ShowSlow,
+    ) -> Vec<tidb_sessionctx::context::SlowQueryInfo> {
+        tidb_sessionctx::context::DomainAccessor::show_slow_query(self.inner.as_ref(), show_slow)
     }
 }
 
@@ -2797,6 +2823,11 @@ impl SessionContext for SessionCore {
             return Some(Arc::clone(is));
         }
         Some(self.sctx.get_domain_info_schema())
+    }
+    // glue: domain.GetDomain(sctx) accessor on SessionContext
+    fn domain_accessor(&self) -> Option<Arc<dyn tidb_sessionctx::context::DomainAccessor>> {
+        self.get_domain()
+            .map(|d| d as Arc<dyn tidb_sessionctx::context::DomainAccessor>)
     }
     // glue: interface method sessiontxn.TxnManager.GetTxnScope
     fn get_txn_scope(&self) -> String {

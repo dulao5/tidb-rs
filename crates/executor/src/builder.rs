@@ -583,6 +583,14 @@ impl ExecutorBuilder {
                     return self.build_admin_show_bdr_role(sctx, v);
                 }
             }
+            PhysicalKind::ShowSlow => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::ShowSlow>()
+                {
+                    return self.build_show_slow(sctx, v);
+                }
+            }
             PhysicalKind::Apply => {
                 if let Some(v) = v
                     .as_any()
@@ -693,6 +701,7 @@ impl ExecutorBuilder {
             | PhysicalKind::ShowDDLJobQueries
             | PhysicalKind::ShowDDLJobQueriesWithRange
             | PhysicalKind::AdminShowBDRRole
+            | PhysicalKind::ShowSlow
             | PhysicalKind::Explain
             | PhysicalKind::MemTable
             | PhysicalKind::Show
@@ -1709,6 +1718,28 @@ impl ExecutorBuilder {
         );
         Some(Box::new(crate::show_bdr_role::AdminShowBDRRoleExec::new(
             base, store,
+        )))
+    }
+
+    // go: executorBuilder.buildShowSlow L1
+    fn build_show_slow(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::common_plans::ShowSlow,
+    ) -> Option<Box<dyn Executor>> {
+        let domain_accessor = sctx.domain_accessor();
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(crate::show_slow_queries::ShowSlowExec::new(
+            base,
+            v.show_slow,
+            domain_accessor,
         )))
     }
 
