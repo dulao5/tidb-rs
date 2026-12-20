@@ -159,6 +159,16 @@ pub struct LogicalOptimizeTracer {
 }
 
 impl LogicalOptimizeTracer {
+    /// Creates an initialized `LogicalOptimizeTracer` with an empty `steps` slice
+    /// (`&tracing.LogicalOptimizeTracer{Steps: make([]*tracing.LogicalRuleOptimizeTracer, 0)}`).
+    // glue: constructor for Go slice-initialized LogicalOptimizeTracer
+    pub fn new() -> Self {
+        Self {
+            steps: Some(Vec::new()),
+            ..Default::default()
+        }
+    }
+
     /// `AppendRuleTracerBeforeRuleOptimize` add plan tracer before optimize.
     // go: LogicalOptimizeTracer.AppendRuleTracerBeforeRuleOptimize L1
     pub fn append_rule_tracer_before_rule_optimize(
@@ -402,6 +412,17 @@ pub struct PhysicalOptimizeTracer {
 }
 
 impl PhysicalOptimizeTracer {
+    /// Creates an initialized `PhysicalOptimizeTracer` with empty `candidates` and
+    /// `physical_plan_cost_details` maps (matching Go's `make(map[...])` initialization).
+    // glue: constructor for Go map-initialized PhysicalOptimizeTracer
+    pub fn new() -> Self {
+        Self {
+            physical_plan_cost_details: Some(BTreeMap::new()),
+            candidates: Some(BTreeMap::new()),
+            final_: None,
+        }
+    }
+
     /// `AppendCandidate` appends physical CandidatePlanTrace in tracer. If the candidate
     /// already exists, the previous candidate would be covered depends on whether it has
     /// mapping logical plan. Like Go it panics (assignment to entry in nil map) when

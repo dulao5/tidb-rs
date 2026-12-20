@@ -493,6 +493,9 @@ pub struct StatementContext {
     pub in_verbose_explain: bool,
     /// EnableOptimizeTrace indicates whether enable optimizer trace by 'trace plan statement'
     pub enable_optimize_trace: bool,
+    /// OptimizeTracer holds the optimizer trace collected when `enable_optimize_trace` is set.
+    pub optimize_tracer:
+        Option<Arc<parking_lot::Mutex<tidb_execdetails::tracing::opt_trace::OptimizeTracer>>>,
     /// EnableOptimizerCETrace indicate if cardinality estimation internal process needs to be
     /// traced.
     pub enable_optimizer_ce_trace: bool,
@@ -704,6 +707,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         read_from_table_cache: AtomicBool::new(false),
         in_verbose_explain: false,
         enable_optimize_trace: false,
+        optimize_tracer: None,
         enable_optimizer_ce_trace: false,
         enable_optimizer_debug_trace: false,
         wait_lock_lease_time: Duration::ZERO,
@@ -910,6 +914,7 @@ impl StatementContext {
             read_from_table_cache,
             in_verbose_explain,
             enable_optimize_trace,
+            optimize_tracer,
             enable_optimizer_ce_trace,
             enable_optimizer_debug_trace,
             wait_lock_lease_time,
@@ -1066,6 +1071,7 @@ impl StatementContext {
         read_from_table_cache.store(false, Ordering::SeqCst);
         *in_verbose_explain = false;
         *enable_optimize_trace = false;
+        *optimize_tracer = None;
         *enable_optimizer_ce_trace = false;
         *enable_optimizer_debug_trace = false;
         *wait_lock_lease_time = Duration::ZERO;

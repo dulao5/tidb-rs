@@ -55,7 +55,8 @@ use tidb_model::{ColumnInfo, TableInfo};
 use tidb_planner::PhysicalPlan;
 use tidb_planner::core::memtable_predicate_extractor::{
     ClusterLogTableExtractor, ClusterTableExtractor, HotRegionsHistoryTableExtractor,
-    TableStorageStatsExtractor, TiFlashSystemTableExtractor, TikvRegionPeersExtractor,
+    SlowQueryExtractor, TableStorageStatsExtractor, TiFlashSystemTableExtractor,
+    TikvRegionPeersExtractor,
 };
 use tidb_planner::core::physical_plans::PhysicalMemTable;
 use tidb_sessionctx::stmtctx::StatementContext;
@@ -86,6 +87,7 @@ use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor_v2,
 };
 use crate::show_ddl_jobs::DDLJobRetriever;
+use crate::slow_query::{SlowQueryExtractInput, SlowQueryRetriever, SlowQuerySessionInput};
 use crate::stmtsummary::{
     DummyRetriever, StmtSummaryRetriever, build_stmt_summary_retriever_from_plan,
     is_stmt_summary_table,
@@ -138,6 +140,8 @@ pub(crate) enum Retriever {
     ClusterServerInfo(Box<ClusterServerInfoRetriever>),
     /// `clusterLogRetriever` (`D12.13` `CSD7a`: `INFORMATION_SCHEMA.CLUSTER_LOG`).
     ClusterLog(Box<ClusterLogRetriever>),
+    /// `slowQueryRetriever` (`D14.2` `O-3a`/`O-3b`: `SLOW_QUERY` / `CLUSTER_SLOW_QUERY`).
+    SlowQuery(Box<SlowQueryRetriever>),
     /// Test-only retriever double for verifying `MemTableReaderExec.Close` stats registration.
     #[cfg(test)]
     CustomStats {
@@ -149,7 +153,7 @@ pub(crate) enum Retriever {
 
 impl Retriever {
     // glue: memTableRetriever.close dispatch
-    fn close(&mut self) -> Result<(), Error> {
+    async fn close(&mut self) -> Result<(), Error> {
         match self {
             Retriever::Dummy(_)
             | Retriever::StmtSummary(_)
@@ -165,6 +169,7 @@ impl Retriever {
             | Retriever::HotRegionsHistory(_)
             | Retriever::ClusterServerInfo(_) => DummyCloser.close(),
             Retriever::ClusterLog(r) => r.close(),
+            Retriever::SlowQuery(r) => r.close().await,
             #[cfg(test)]
             Retriever::CustomStats {
                 closed, close_err, ..
@@ -195,6 +200,7 @@ impl Retriever {
             | Retriever::HotRegionsHistory(_)
             | Retriever::ClusterServerInfo(_) => DummyCloser.get_runtime_stats(),
             Retriever::ClusterLog(r) => r.get_runtime_stats(),
+            Retriever::SlowQuery(r) => r.get_runtime_stats(),
             #[cfg(test)]
             Retriever::CustomStats { stats, .. } => stats.as_ref().map(|s| s.clone_stats()),
         }
@@ -294,7 +300,7 @@ pub(crate) async fn fetch_cluster_topology(
 /// Lazy transaction activation (`sctx.activate_txn()`) and session context capture happen here,
 /// before `Executor::open`, because `open(&mut self, _ctx: &ExecCtx)` does not hold the session
 /// (N2).
-// go: executorBuilder.buildMemTable L2 (D12.13 IS/SM/RL/CSD and statements_summary v1 implemented; SLOW_QUERY / CLUSTER_SLOW_QUERY moved to D14.2; fallback catch-all for remaining D12.13 Prometheus metrics/inspection tables is defense in depth since precheck D06.6 and extractor D10.11 stop them first)
+// go: executorBuilder.buildMemTable L2 (D12.13 IS/SM/RL/CSD, statements_summary v1, and D14.2 SLOW_QUERY / CLUSTER_SLOW_QUERY implemented; fallback catch-all for remaining D12.15 Prometheus metrics/inspection tables is defense in depth since precheck D06.6 and extractor D10.11 stop them first)
 pub async fn build_mem_table(
     sctx: &mut dyn SessionContext,
     v: &PhysicalMemTable,
@@ -931,7 +937,59 @@ pub async fn build_mem_table(
     if v.table.name.o.eq_ignore_ascii_case(TableSlowQuery)
         || v.table.name.o.eq_ignore_ascii_case(ClusterTableSlowLog)
     {
-        return Err(blocked("D14.2", "SLOW_QUERY / CLUSTER_SLOW_QUERY"));
+        if sctx.txn_valid_and_internal().0 {
+            sctx.activate_txn().await?;
+        }
+        let need_instance = v.table.name.o.eq_ignore_ascii_case(ClusterTableSlowLog);
+        let plan_ctx = sctx.get_plan_ctx();
+        let has_process_priv = tidb_planner::core::logical_plan_builder::has_priv(
+            plan_ctx.privilege_manager.as_deref(),
+            &sctx.get_session_vars().active_roles,
+            mysql::ProcessPriv,
+        );
+        let mem_tracker = new_tracker(v.id() as isize, -1);
+        if let Some(stmt_tracker) = sctx.get_session_vars().stmt_ctx().mem_tracker.as_ref() {
+            let _ = mem_tracker.attach_to(stmt_tracker);
+        }
+        let session_input = SlowQuerySessionInput::from_session(
+            sctx,
+            has_process_priv,
+            need_instance,
+            Some(mem_tracker),
+        )?;
+        let extract_input = v
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<SlowQueryExtractor>())
+            .map(|ex| SlowQueryExtractInput {
+                skip_request: ex.skip_request,
+                time_ranges: ex
+                    .time_ranges
+                    .iter()
+                    .map(|tr| (tr.start_time.clone(), tr.end_time.clone()))
+                    .collect(),
+                enable: ex.enable,
+                desc: ex.desc,
+            })
+            .unwrap_or_default();
+        let retriever = Retriever::SlowQuery(Box::new(SlowQueryRetriever::new(
+            Arc::clone(&v.table),
+            v.columns.clone(),
+            extract_input,
+            session_input,
+        )));
+        let vars = sctx.get_session_vars();
+        return Ok(Box::new(MemTableReaderExec {
+            base: new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            table: Arc::clone(&v.table),
+            retriever,
+        }));
     }
 
     // Defense in depth: precheck (D06.6) and extractor (D10.11) stop unported Prometheus
@@ -978,6 +1036,7 @@ impl Executor for MemTableReaderExec {
             Retriever::ClusterServerInfo(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
             Retriever::ClusterLog(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
             Retriever::ClusterConfig(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
+            Retriever::SlowQuery(r) => r.retrieve(ctx).await?,
             #[cfg(test)]
             Retriever::CustomStats { .. } => Vec::new(),
         };
@@ -1000,10 +1059,10 @@ impl Executor for MemTableReaderExec {
     }
 
     /// Close implements the Executor Close interface (`pkg/executor/memtable_reader.go:157-162`).
-    // go: MemTableReaderExec.Close L2 (registers retriever runtime stats via BaseExecutorV2 stmt_ctx before closing retriever, N2)
+    // go: MemTableReaderExec.Close L2 (registers retriever runtime stats via BaseExecutorV2 stmt_ctx after closing retriever so worker stats are final, N2)
     async fn close(&mut self) -> Result<(), Error> {
+        let res = self.retriever.close().await;
         let stats = self.retriever.get_runtime_stats();
-        let res = self.retriever.close();
         if let Some(stats) = stats
             && self.runtime_stats().is_some()
             && let Some(coll) = self
@@ -3846,11 +3905,46 @@ mod tests {
     async fn d1213_closeout_build_mem_table_routes_slow_query_to_d142_and_metrics_to_d1215() {
         use tidb_parser::model::CIStr;
         let mut sctx = crate::adapter::tests::MockSession::new(1);
+        for table_name in [TableSlowQuery, "slow_query"] {
+            let table = TableInfo {
+                name: CIStr::new(table_name),
+                ..Default::default()
+            };
+            let plan = PhysicalMemTable {
+                sp: tidb_planner::core::util::PhysicalSchemaProducer::default(),
+                db_name: CIStr::new("INFORMATION_SCHEMA"),
+                table: Arc::new(table),
+                columns: Vec::new(),
+                extractor: None,
+            };
+            assert!(
+                build_mem_table(&mut sctx, &plan).await.is_ok(),
+                "{table_name} must build SlowQueryRetriever in D14.2 O-3b"
+            );
+        }
+        for table_name in [ClusterTableSlowLog, "cluster_slow_query"] {
+            let table = TableInfo {
+                name: CIStr::new(table_name),
+                ..Default::default()
+            };
+            let plan = PhysicalMemTable {
+                sp: tidb_planner::core::util::PhysicalSchemaProducer::default(),
+                db_name: CIStr::new("INFORMATION_SCHEMA"),
+                table: Arc::new(table),
+                columns: Vec::new(),
+                extractor: None,
+            };
+            // Reaches SlowQuerySessionInput::from_session (which asks MockSession for an
+            // instance_addr), no longer stopping at any `blocked-by:*` boundary.
+            if let Err(err) = build_mem_table(&mut sctx, &plan).await {
+                assert_eq!(
+                    tidb_base::blocked::blocked_by(&err),
+                    None,
+                    "{table_name} must not be blocked in D14.2 O-3b: {err}"
+                );
+            }
+        }
         for (table_name, expected_block) in [
-            (TableSlowQuery, "D14.2"),
-            ("slow_query", "D14.2"),
-            (ClusterTableSlowLog, "D14.2"),
-            ("cluster_slow_query", "D14.2"),
             ("INSPECTION_RULES", "D12.15"),
             ("INSPECTION_SUMMARY", "D12.15"),
             ("INSPECTION_RESULT", "D12.15"),

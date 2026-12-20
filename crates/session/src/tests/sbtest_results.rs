@@ -9008,6 +9008,148 @@ fn show_columns_and_desc_view_end_to_end() {
     );
 }
 
+/// D02.2 Slice 3 (`specs/D02.2-parser-ast/spec.md` §4): end-to-end verification of
+/// `EXPLAIN FORMAT = 'cost_trace'` and `EXPLAIN ANALYZE FORMAT = 'cost_trace'` across fast-plan
+/// (`Point_Get`, `Batch_Point_Get`), full logical+physical optimization (`HashAgg` / `IndexJoin`),
+/// `OptimizeTracer` population, and per-statement reset.
+#[test]
+fn d022_slice3_explain_format_cost_trace_end_to_end() {
+    let rt = super::join_results::runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_session();
+    let col_names = |cs: &[Col]| -> Vec<String> { cs.iter().map(|c| c.name.clone()).collect() };
+
+    let cost_trace_cols = vec![
+        "id",
+        "estRows",
+        "estCost",
+        "costFormula",
+        "task",
+        "access object",
+        "operator info",
+    ];
+    let analyze_cost_trace_cols = vec![
+        "id",
+        "estRows",
+        "estCost",
+        "costFormula",
+        "actRows",
+        "task",
+        "access object",
+        "execution info",
+        "operator info",
+        "memory",
+        "disk",
+    ];
+
+    // 1. Fast plan Point_Get + OptimizeTracer.is_fast_plan.
+    let (cols, rows) = run_text(
+        &mut s,
+        "EXPLAIN FORMAT = 'cost_trace' SELECT c FROM sbtest1 WHERE id = 1",
+    )
+    .unwrap();
+    assert_eq!(col_names(&cols), cost_trace_cols);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0][0].starts_with("Point_Get"), "got {:?}", rows[0]);
+    assert!(!rows[0][2].is_empty(), "estCost missing: {:?}", rows[0]);
+    assert!(!rows[0][3].is_empty(), "costFormula missing: {:?}", rows[0]);
+    {
+        let tracer = s
+            .vars()
+            .stmt_ctx()
+            .optimize_tracer
+            .as_ref()
+            .expect("optimize_tracer set for Point_Get cost_trace");
+        let guard = tracer.lock();
+        assert!(guard.is_fast_plan);
+        assert!(guard.final_plan.as_ref().is_some_and(|f| !f.is_empty()));
+    }
+
+    // 2. Fast plan Batch_Point_Get.
+    let (cols, rows) = run_text(
+        &mut s,
+        "EXPLAIN FORMAT = 'cost_trace' SELECT c FROM sbtest1 WHERE id IN (1, 2)",
+    )
+    .unwrap();
+    assert_eq!(col_names(&cols), cost_trace_cols);
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0][0].starts_with("Batch_Point_Get"),
+        "got {:?}",
+        rows[0]
+    );
+    assert!(!rows[0][3].is_empty(), "costFormula missing: {:?}", rows[0]);
+
+    // 3. Full logical + physical optimization with aggregation (costFormula + OptimizeTracer).
+    let (cols, rows) = run_text(
+        &mut s,
+        "EXPLAIN FORMAT = 'cost_trace' SELECT k, COUNT(*) FROM sbtest1 WHERE k > 10 GROUP BY k",
+    )
+    .unwrap();
+    assert_eq!(col_names(&cols), cost_trace_cols);
+    assert!(rows.len() >= 2, "got {rows:?}");
+    for r in &rows {
+        assert!(!r[2].is_empty(), "estCost missing on row {r:?}");
+        assert!(!r[3].is_empty(), "costFormula missing on row {r:?}");
+    }
+    {
+        let tracer = s
+            .vars()
+            .stmt_ctx()
+            .optimize_tracer
+            .as_ref()
+            .expect("optimize_tracer set for full optimizer cost_trace");
+        let guard = tracer.lock();
+        assert!(!guard.is_fast_plan);
+        assert!(guard.logical.is_some(), "logical tracer missing");
+        let phys = guard.physical.as_ref().expect("physical tracer missing");
+        let candidates = phys.candidates.as_ref().expect("candidates map missing");
+        assert!(!candidates.is_empty());
+        assert!(
+            candidates
+                .values()
+                .any(|c| c.plan_trace.as_ref().is_some_and(|p| p.selected)),
+            "at least one candidate must be marked selected"
+        );
+        assert!(guard.final_plan.as_ref().is_some_and(|f| !f.is_empty()));
+    }
+
+    // 4. IndexJoin exercises inner_plan candidate mapping in append_candidate4_physical_optimize_op.
+    let (cols, rows) = run_text(
+        &mut s,
+        "EXPLAIN FORMAT = 'cost_trace' SELECT /*+ INL_JOIN(b) */ a.id FROM sbtest1 a JOIN sbtest1 b ON a.id = b.id WHERE a.k = 1",
+    )
+    .unwrap();
+    assert_eq!(col_names(&cols), cost_trace_cols);
+    assert!(
+        rows.iter().any(|r| r[0].contains("IndexJoin")),
+        "expected IndexJoin in plan, got {rows:?}"
+    );
+    for r in &rows {
+        assert!(!r[3].is_empty(), "costFormula missing on row {r:?}");
+    }
+
+    // 5. EXPLAIN ANALYZE FORMAT = 'cost_trace'.
+    let (cols, rows) = run_text(
+        &mut s,
+        "EXPLAIN ANALYZE FORMAT = 'cost_trace' SELECT c FROM sbtest1 WHERE id = 1",
+    )
+    .unwrap();
+    assert_eq!(col_names(&cols), analyze_cost_trace_cols);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0][0].starts_with("Point_Get"), "got {:?}", rows[0]);
+    assert!(
+        !rows[0][3].is_empty(),
+        "costFormula missing in EXPLAIN ANALYZE: {:?}",
+        rows[0]
+    );
+
+    // 6. Ordinary statement resets optimize_tracer and enable_optimize_trace.
+    let _ = run_text(&mut s, "SELECT 1").unwrap();
+    assert!(!s.vars().stmt_ctx().enable_optimize_trace);
+    assert!(s.vars().stmt_ctx().optimize_tracer.is_none());
+}
+
 /// D02.2 Slice 4 (`specs/D02.2-parser-ast/spec.md` §5): end-to-end `PREPARE` + `EXECUTE` for
 /// newly admitted non-SELECT statements (`ADMIN SHOW DDL`, `ADMIN SHOW BDR ROLE`, `KILL ABS(?)`,
 /// hypothetical `CREATE INDEX` / `DROP HYPO INDEX`).

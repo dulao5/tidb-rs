@@ -772,7 +772,8 @@ pub fn reset_context_of_stmt(
     sc.related_table_ids.clear();
     sc.is_staleness = false;
     sc.enable_optimize_trace = false;
-    // sc.OptimizeTracer = nil; sc.OptimizerCETrace = nil: the optimizer traces (D09.13).
+    sc.optimize_tracer = None;
+    // sc.OptimizerCETrace = nil: cardinality estimation trace (D14.2).
     sc.is_sync_stats_failed = false;
     sc.is_explain_analyze_dml = false;
     sc.resource_group_name.clone_from(&vars.resource_group_name);
