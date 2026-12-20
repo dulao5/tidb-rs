@@ -475,9 +475,10 @@ pub fn do_optimize(
         refine_ce_trace()?;
     }
     if ctx.vars.stmt_ctx().enable_optimize_trace {
-        // sessVars.StmtCtx.OptimizeTracer.RecordFinalPlan(finalPlan.BuildPlanTrace())
-        // glue: blocked-by:D02.2 (the optimizer trace is only switched on by TRACE PLAN, not in the Rust AST)
-        return Err(blocked("D02.2", "the optimizer trace (TRACE PLAN)"));
+        let final_trace = final_plan.build_plan_trace(ctx);
+        if let Some(opt_tracer) = ctx.vars.stmt_ctx().optimize_tracer.as_ref() {
+            opt_tracer.lock().record_final_plan(&final_trace);
+        }
     }
     Ok((logic, final_plan, cost))
 }
@@ -1338,32 +1339,53 @@ pub fn logical_optimize(ctx: &mut PlanCtx<'_>, flag: u64, logic: PlanId) -> Resu
             "the optimizer debug trace (PLAN REPLAYER)",
         ));
     }
-    let opt = default_logical_optimize_option();
-    if ctx.vars.stmt_ctx().enable_optimize_trace {
-        // vars.StmtCtx.OptimizeTracer = &tracing.OptimizeTracer{} ...
-        // glue: blocked-by:D02.2 (the optimizer trace is only switched on by TRACE PLAN, not in the Rust AST)
-        return Err(blocked("D02.2", "the optimizer trace (TRACE PLAN)"));
-    }
-    let mut logic = logic;
-    for (i, rule) in opt_rule_list().into_iter().enumerate() {
-        // The order of flags is same as the order of optRule in the list.
-        // We use a bitmask to record which opt rules should be used. If the i-th bit is 1, it means we should
-        // apply i-th optimizing rule.
-        if flag & (1 << i) == 0 || is_logical_rule_disabled(rule) {
-            continue;
+    let mut opt = default_logical_optimize_option();
+    let logical_tracer = if ctx.vars.stmt_ctx().enable_optimize_trace {
+        let opt_tracer = Arc::new(parking_lot::Mutex::new(
+            tidb_execdetails::tracing::opt_trace::OptimizeTracer::default(),
+        ));
+        ctx.vars.stmt_ctx_mut().optimize_tracer = Some(opt_tracer);
+        let tracer = Arc::new(parking_lot::Mutex::new(
+            tidb_execdetails::tracing::opt_trace::LogicalOptimizeTracer::new(),
+        ));
+        opt.with_enable_optimize_tracer(Some(Arc::clone(&tracer)));
+        Some(tracer)
+    } else {
+        None
+    };
+    let res: Result<PlanId, Error> = (|| {
+        let mut logic = logic;
+        for (i, rule) in opt_rule_list().into_iter().enumerate() {
+            // The order of flags is same as the order of optRule in the list.
+            // We use a bitmask to record which opt rules should be used. If the i-th bit is 1, it means we should
+            // apply i-th optimizing rule.
+            if flag & (1 << i) == 0 || is_logical_rule_disabled(rule) {
+                continue;
+            }
+            if !opt.tracer_is_nil() {
+                let trace = crate::logicalop::base_logical_plan::build_plan_trace(ctx, logic)?;
+                opt.append_before_rule_optimize(i as isize, rule.name(), || trace);
+            }
+            let (new_logic, _plan_changed) = rule.optimize(ctx, logic, &opt)?;
+            logic = new_logic;
+            // Compute interaction rules that should be optimized again: optInteractionRuleList
+            // is empty.
         }
-        // logic.BuildPlanTrace: only called with a tracer, which needs TRACE PLAN (above).
-        opt.append_before_rule_optimize(i as isize, rule.name(), Default::default);
-        let (new_logic, _plan_changed) = rule.optimize(ctx, logic, &opt)?;
-        logic = new_logic;
-        // Compute interaction rules that should be optimized again: optInteractionRuleList
-        // is empty.
+
+        // Trigger the interaction rule: the again list is empty.
+
+        if !opt.tracer_is_nil() {
+            let trace = crate::logicalop::base_logical_plan::build_plan_trace(ctx, logic)?;
+            opt.record_final_logical_plan(|| trace);
+        }
+        Ok(logic)
+    })();
+    if let Some(tracer) = logical_tracer
+        && let Some(opt_tracer) = ctx.vars.stmt_ctx().optimize_tracer.as_ref()
+    {
+        opt_tracer.lock().logical = Some(tracer.lock().clone());
     }
-
-    // Trigger the interaction rule: the again list is empty.
-
-    opt.record_final_logical_plan(Default::default);
-    Ok(logic)
+    res
 }
 
 /// DefaultDisabledLogicalRulesList indicates the logical rules which should be banned.
@@ -1411,11 +1433,16 @@ pub fn physical_optimize(
         ..Default::default()
     };
 
-    let opt = default_physical_optimize_option();
-    if ctx.vars.stmt_ctx().enable_optimize_trace {
-        // glue: blocked-by:D02.2 (the optimizer trace is only switched on by TRACE PLAN, not in the Rust AST)
-        return Err(blocked("D02.2", "the optimizer trace (TRACE PLAN)"));
-    }
+    let mut opt = default_physical_optimize_option();
+    let physical_tracer = if ctx.vars.stmt_ctx().enable_optimize_trace {
+        let tracer = Arc::new(parking_lot::Mutex::new(
+            tidb_execdetails::tracing::opt_trace::PhysicalOptimizeTracer::new(),
+        ));
+        opt.with_enable_optimize_tracer(Some(Arc::clone(&tracer)));
+        Some(tracer)
+    } else {
+        None
+    };
 
     ctx.vars.stmt_ctx_mut().task_map_bak_ts = 0;
     let mut memo = TaskMap::new();
@@ -1448,6 +1475,21 @@ pub fn physical_optimize(
         crate::property::RootTaskType,
         &crate::util::optimizetrace::new_default_plan_cost_option(),
     )?;
+    if let Some(tracer) = physical_tracer {
+        let final_trace = plan.build_plan_trace(ctx);
+        let mut guard = tracer.lock();
+        guard.record_final_plan_trace(&final_trace);
+        let opt_tracer = ctx
+            .vars
+            .stmt_ctx_mut()
+            .optimize_tracer
+            .get_or_insert_with(|| {
+                Arc::new(parking_lot::Mutex::new(
+                    tidb_execdetails::tracing::opt_trace::OptimizeTracer::default(),
+                ))
+            });
+        opt_tracer.lock().physical = Some(guard.clone());
+    }
     Ok((plan, cost))
 }
 
