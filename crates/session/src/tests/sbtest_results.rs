@@ -8409,7 +8409,7 @@ fn show_columns_and_desc_view_end_to_end() {
         version: TableInfoVersion5,
         table_cache_status_type: TableCacheStatusDisable,
         columns: Some(
-            ["a", "b", "ct", "c", "o", "u", "g", "e"]
+            ["a", "b", "ct", "c", "o", "u", "g", "e", "cid"]
                 .iter()
                 .enumerate()
                 .map(|(idx, col_name)| {
@@ -8432,10 +8432,10 @@ fn show_columns_and_desc_view_end_to_end() {
                 ..UserIdentity::default()
             })),
             security: SecurityDefiner,
-            select_stmt: "SELECT NOW() AS `a`, NOW(3) AS `b`, CURRENT_TIMESTAMP() AS `ct`, CURDATE() AS `c`, CURTIME() AS `o`, UTC_TIMESTAMP() AS `u`, UNIX_TIMESTAMP() AS `g`, SYSDATE() AS `e` FROM `test`.`t_base`".into(),
+            select_stmt: "SELECT NOW() AS `a`, NOW(3) AS `b`, CURRENT_TIMESTAMP() AS `ct`, CURDATE() AS `c`, CURTIME() AS `o`, UTC_TIMESTAMP() AS `u`, UNIX_TIMESTAMP() AS `g`, SYSDATE() AS `e`, CONNECTION_ID() AS `cid` FROM `test`.`t_base`".into(),
             check_option: tidb_parser::model::CheckOptionLocal,
             cols: Some(
-                ["a", "b", "ct", "c", "o", "u", "g", "e"]
+                ["a", "b", "ct", "c", "o", "u", "g", "e", "cid"]
                     .into_iter()
                     .map(CIStr::new)
                     .collect(),
@@ -8514,13 +8514,14 @@ fn show_columns_and_desc_view_end_to_end() {
         TypeUnspecified
     );
 
-    // Deferred time functions in view columns must keep NOT NULL (matching Go v8.5.8).
+    // Deferred time functions and foldable session-info functions (e.g. CONNECTION_ID()) in view
+    // columns must keep NOT NULL (matching Go v8.5.8).
     let (_, time_rows) = run_text(&mut s, "DESC v_time").unwrap();
-    assert_eq!(time_rows.len(), 8);
+    assert_eq!(time_rows.len(), 9);
     for row in &time_rows {
         assert_eq!(
             row[2], "NO",
-            "expected Null=NO for view time column `{}` ({}), got `{}`",
+            "expected Null=NO for view time/info column `{}` ({}), got `{}`",
             row[0], row[1], row[2]
         );
     }
@@ -8533,7 +8534,7 @@ fn show_columns_and_desc_view_end_to_end() {
         "SELECT COLUMN_NAME, IS_NULLABLE FROM information_schema.columns WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'v_time' ORDER BY ORDINAL_POSITION",
     )
     .unwrap();
-    assert_eq!(is_rows.len(), 8);
+    assert_eq!(is_rows.len(), 9);
     for row in &is_rows {
         assert_eq!(row[1], "YES", "I_S.COLUMNS.IS_NULLABLE for `{}`", row[0]);
     }
