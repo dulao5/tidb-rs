@@ -10430,7 +10430,8 @@ fn trace_plan_end_to_end_errors_d143_guards_and_super_read_only() {
         "{err_fmt}"
     );
 
-    // 4. Deferred variants (TRACE [FORMAT=...] and TRACE PLAN TARGET='debug') return blocked-by:D14.3 before Open.
+    // 4. Deferred variants (TRACE [FORMAT=...] and TRACE PLAN TARGET='debug') return blocked-by:D14.3 before Open,
+    //    and TRACE PLAN TARGET='estimation' returns blocked-by:D14.2 before Open until O-4b-2 lands.
     for deferred_sql in [
         "TRACE SELECT 1",
         "TRACE FORMAT = 'json' SELECT 1",
@@ -10442,6 +10443,11 @@ fn trace_plan_end_to_end_errors_d143_guards_and_super_read_only() {
             .expect(deferred_sql);
         assert_eq!(blocked(&err), Some("D14.3"), "{deferred_sql}: {err}");
     }
+    let est_sql = "TRACE PLAN TARGET = 'estimation' SELECT id FROM sbtest1 WHERE id < 10";
+    let est_err = block_on(s.execute_stmt(parse(est_sql), est_sql))
+        .err()
+        .expect(est_sql);
+    assert_eq!(blocked(&est_err), Some("D14.2"), "{est_sql}: {est_err}");
 
     // 5. tidb_super_read_only=ON with privilege manager rejects TRACE PLAN with ErrSQLInReadOnlyMode (1836).
     struct DenyDynamicPrivMgr;

@@ -1123,15 +1123,16 @@ async fn handle_optimize_trace_dump(
         }
         Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
         Ok(Err(err)) => {
+            // Match Go `handler.WriteError` (`http.StatusBadRequest`).
             return response(
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::BAD_REQUEST,
                 "text/plain; charset=utf-8",
                 err.to_string(),
             );
         }
         Err(join_err) => {
             return response(
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::BAD_REQUEST,
                 "text/plain; charset=utf-8",
                 join_err.to_string(),
             );
@@ -1158,8 +1159,9 @@ async fn handle_optimize_trace_dump(
     let topos = match info_syncer.get_all_tidb_topology().await {
         Ok(t) => t,
         Err(err) => {
+            // Match Go `handler.WriteError` (`http.StatusBadRequest`).
             return response(
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::BAD_REQUEST,
                 "text/plain; charset=utf-8",
                 err.to_string(),
             );

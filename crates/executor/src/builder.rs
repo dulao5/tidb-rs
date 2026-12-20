@@ -2199,6 +2199,10 @@ impl ExecutorBuilder {
             ));
             return None;
         }
+        if v.optimizer_trace_target == TRACE_PLAN_TARGET_ESTIMATION {
+            self.err = Some(crate::trace::trace_estimation_deferred_to_o4b2());
+            return None;
+        }
         let Some(mut inner_stmt) = v.stmt_node.lock().take() else {
             self.err = Some(tidb_base::errors::new("Trace plan missing inner stmtNode"));
             return None;
@@ -2221,43 +2225,6 @@ impl ExecutorBuilder {
         let mut parts = sctx.get_plan_ctx();
         if crate::compiler::stmt_may_eval_subquery(&node_w) {
             parts.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&parts);
-        }
-
-        if v.optimizer_trace_target == TRACE_PLAN_TARGET_ESTIMATION {
-            let origin = sctx.get_session_vars().stmt_ctx().enable_optimizer_ce_trace;
-            sctx.get_session_vars_mut()
-                .stmt_ctx_mut()
-                .enable_optimizer_ce_trace = true;
-            let opt_res = tidb_planner::optimize::optimize_ast_node(
-                &parts,
-                sctx.get_session_vars_mut(),
-                &mut node_w,
-                is.as_ref(),
-            );
-            sctx.get_session_vars_mut()
-                .stmt_ctx_mut()
-                .enable_optimizer_ce_trace = origin;
-            drop(node_w);
-            *v.stmt_node.lock() = Some(inner_stmt);
-            match opt_res {
-                Ok(_) => {
-                    let base = new_base_executor_v2(
-                        sctx.get_session_vars(),
-                        &sctx.sql_killer(),
-                        Some(v.schema().clone()),
-                        v.id() as isize,
-                        Vec::new(),
-                    );
-                    return Some(Box::new(crate::trace::TraceExec::new(
-                        base,
-                        crate::trace::TracePayload::CeTraceJson(b"null\n".to_vec()),
-                    )));
-                }
-                Err(err) => {
-                    self.err = Some(err);
-                    return None;
-                }
-            }
         }
 
         let origin = sctx.get_session_vars().stmt_ctx().enable_optimize_trace;

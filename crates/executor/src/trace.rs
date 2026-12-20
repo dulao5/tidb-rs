@@ -30,14 +30,19 @@ pub(crate) fn trace_deferred_to_d143(feature: &str) -> Error {
     blocked("D14.3", feature)
 }
 
+/// Returns the `blocked-by:D14.2` boundary error for `TRACE PLAN TARGET='estimation'` until
+/// `O-4b-2` ports `optimizer_ce_trace`, `refine_ce_trace`, and `cardinality/trace.go` CE sites.
+// glue: boundary error helper for pkg/executor/trace.go nextOptimizerCEPlanTrace (deferred to D14.2 O-4b-2)
+pub(crate) fn trace_estimation_deferred_to_o4b2() -> Error {
+    blocked("D14.2", "TRACE PLAN TARGET='estimation' (O-4b-2)")
+}
+
 /// Payload prepared during `executorBuilder::build_trace` (under N2, where `SessionContext` is
 /// available before `Executor::open`) and emitted on the first `TraceExec::next` call.
 #[derive(Debug)]
 pub(crate) enum TracePayload {
     /// Default `TRACE PLAN <stmt>`: pre-serialized `trace.json` bytes to package into a zip file.
     PlanTraceJson(Vec<u8>),
-    /// `TRACE PLAN TARGET = 'estimation'`: inline `CE_trace` JSON bytes.
-    CeTraceJson(Vec<u8>),
 }
 
 /// `TraceExec` represents a root executor of a `TRACE PLAN` query (`pkg/executor/trace.go:54`).
@@ -121,11 +126,6 @@ impl Executor for TraceExec {
             TracePayload::PlanTraceJson(json_bytes) => {
                 let bytes = json_bytes.clone();
                 self.next_optimizer_plan_trace(bytes, chk).await
-            }
-            TracePayload::CeTraceJson(json_bytes) => {
-                chk.append_bytes(0, json_bytes);
-                self.exhausted = true;
-                Ok(())
             }
         }
     }

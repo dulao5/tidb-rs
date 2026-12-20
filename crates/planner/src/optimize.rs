@@ -646,8 +646,9 @@ pub fn allow_in_read_only_mode(ctx: &PlanCtx<'_>, node: &Stmt) -> Result<bool, E
         | Stmt::Show(_)
         | Stmt::Prepare(_)
         | Stmt::Begin(_)
-        | Stmt::Rollback(_)
-        | Stmt::Commit(_) => return Ok(true),
+        | Stmt::Rollback(_) => return Ok(true),
+        // glue: CommitStmt write-txn rollback branch in allowInReadOnlyMode (optimize.go:459-466), blocked-by:D05.4 (write txns not yet on new stack; must reject & rollback non-read-only txn on COMMIT once D05.4 lands)
+        Stmt::Commit(_) => return Ok(true),
         Stmt::Unported(n) => {
             let kind = n.kind.split('#').next().unwrap_or("");
             if matches!(
