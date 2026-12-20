@@ -22,7 +22,7 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
 **非目标（Explicit Non-goals）**：
 1. 不做缓存表加载时预解码、列式行存储或改动 `ImmutableKvCache` 现有字节布局。
 2. 本块不包含 `PlanCache/Compiler`（`idx_lookup t=8` 占 `9.3%`）、`Wire IO/TLS`（`17.3%`）、`PD TSO RPC`（`8.4%`）与 `HashAgg`/`ProjectionWorker`（`full_scan_tbl t=8` 占 `29.55% + 9.49%`）。
-3. 除明确列出的边界语义差异（如向量化过滤的求值顺序与 NULL 短路时机）外，不改变任何 SQL 结果、错误码、监控口径或 `SHOW` / `KILL` / `OOM` 行为。
+3. 除 §4.3.4 明确列出的多谓词批内告警顺序（需负责人裁决，或按多谓词/可能告警场景回退逐行路径以保持零差异）外，不改变任何 SQL 结果、行序、错误码、告警数、监控口径或 `SHOW` / `KILL` / `OOM` 行为。
 
 ## 2. 术语首现说明
 
@@ -41,11 +41,11 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
 
 | 编号 | 切片 PR | 优化项 | 现状热点 / 争用位置 | 预期收益（保守） | 对 Go 行为影响 | 风险 |
 | --- | :---: | --- | --- | --- | --- | :---: |
-| Item 1 | PR-2 | `ProcessInfo` / `ConnectionAliveGuard` 去跨核争用 + 减 `clock_gettime` | `idx_lookup t=8`：`4.8% (9.5 µs/q)` 原子争用 + `2.4% (4.7 µs/q)` 时钟读取 | 通用 OLTP 降 CPU `~5%–6%`（`10–12 µs/q`），`t=8` 吞吐 `+5%–7%` | 零用户可见差异（保留 `expensive_log_time` 与编译超时边界） | 中 |
-| Item 2 | PR-3 | 缓存表回表 handle 排序 + 分治有序批查找 | `idx_lookup t=8`：缓存查找 `15.8% (31.0 µs/q)`（50 handle → 100 次独立二分） | `idx_lookup` 降 CPU `~7%–11%`（`14–21 µs/q`），QPS `+8%–12%` | 零差异（`keep_order` 按原索引序回填） | 低-中 |
-| Item 3 | PR-4 | 缓存表全表扫描 1024 行批解码 + 向量化过滤 | `full_scan_tbl t=8`：逐行 `eval_bool` `33.15%` + 逐行 `mem_chk` `9.71%` = `42.86%` | `full_scan_tbl` 降 CPU `~35%–39%`，QPS `+1.5x–1.6x` | 结果一致；多谓词 NULL 短路/错误顺序与 `SelectionExec` 对齐 | 低-中 |
-| Item 4 | PR-1 | `#658` 统计信息缓存 LFU 去全局 `Mutex` + `StatsCacheImpl` 改 `ArcSwap` | `lfu.rs:176` 全局 `Mutex`；`cache/mod.rs:314` `RwLock::read` 计数弹跳 | 消除高并发规划期统计读取串行阻塞与缓存行弹跳（`tc_100k` 收益小，多表并发显著） | 零差异（单线程淘汰序与指标完全一致） | 低 |
-| Item 5 | PR-1 | `#658` Schema 缓存 SIEVE 去全局 `Mutex` + hook 移出锁外 | `sieve.rs:230` 全局 `parking_lot::Mutex` 且锁内调指标 hook | 消除高并发多表 `table_cache.get` 排他锁争用 | 零差异（写锁内驱逐逻辑不变） | 低 |
+| Item 1 | PR-2 | `ProcessInfo` / `ConnectionAliveGuard` 去跨核争用 + 减 `clock_gettime` | `idx_lookup t=8`：`4.8% (9.5 µs/q)` 原子争用 + `2.4% (4.7 µs/q)` 时钟读取（VM 无快 vDSO） | 通用 OLTP 降 CPU `~4%–6%`（以实测为准，时钟收益在裸金属低于 VM） | 零用户可见差异（保留逐语句 `expensive_log_time` 重置与同事务结转） | 中 |
+| Item 2 | PR-3 | 缓存表回表 handle 排序 + 分治有序批查找 | `idx_lookup t=8`：缓存查找 `15.8% (31.0 µs/q)`（50 handle → 100 次独立二分） | `idx_lookup` 降 CPU `~7%–11%`（`14–21 µs/q`），QPS `+8%–12%` | 零差异（一律按 `orig_idx` 回填，输出行序与 Go 完全一致） | 低-中 |
+| Item 3 | PR-4 | 缓存表全表扫描 1024 行批解码 + 向量化过滤 | `full_scan_tbl t=8`：逐行 `eval_bool` `33.15%` + 逐行 `mem_chk` `9.71%` = `42.86%` | `full_scan_tbl` 降 CPU `~35%–39%`，QPS `+1.5x–1.6x` | 单谓词零差异；多谓词 NULL 短路与 Go `memTableReader` 一致，仅批内告警顺序需负责人裁决或回退逐行 | 低-中 |
+| Item 4 | PR-1 | `#658` 统计信息缓存 LFU 去全局 `Mutex` + `StatsCacheImpl` 改 `ArcSwap` | `lfu.rs:176` 全局 `Mutex`；`cache/mod.rs:314` `RwLock::read` 计数弹跳 | 消除高并发规划期统计读取互斥阻塞（`tc_100k` 收益小，多表并发显著） | 零差异（单线程淘汰序与指标完全一致） | 低 |
+| Item 5 | PR-1 | `#658` Schema 缓存 SIEVE 去全局 `Mutex` + hook 移出锁外 | `sieve.rs:230` 全局 `parking_lot::Mutex` 且锁内调指标 hook | 消除高并发多表 `table_cache.get` 排他锁阻塞 | 零差异（写锁内驱逐逻辑不变） | 低 |
 
 ---
 
@@ -79,11 +79,16 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
 #### 4.1.2 优化方案
 1. **每连接独占锁替换 `ArcSwapOption<ProcessInfo>`**：
    - 将 `ConnControl::process_info`（`session_mgr.rs:63`）与 `SessCtx::process_info`（`session.rs:133`）从 `Arc<ArcSwapOption<ProcessInfo>>` 改为 `Arc<parking_lot::Mutex<Option<Arc<ProcessInfo>>>>`（每连接独立缓存行，稳态下仅本连接单线程写，无跨核 debt 扫描；`SHOW PROCESSLIST` / 100ms ticker 为极冷读）。同步更新 `session.rs:4402-4435`（`set_process_info_slot` / `bind_conn_control` / `process_info_slot`）与 `conn.rs:4222-4226`。
-   - **避免热路径重复分配与保护 `AtomicUnixTime`**：保留 `Option<Arc<ProcessInfo>>` 读接口不变。当连接持有旧 `Arc<ProcessInfo>` 且 `Arc::strong_count == 1`（无并发快照持有者）时通过 `Arc::get_mut` 原地更新可变字段并复用未变 `String`（如 `user`/`host`/`port`/`db`/`redact_sql`/`session_alias`）；若有并发读线程持有快照则回退 COW 新建。同时将 `expensive_log_time` / `expensive_txn_log_time` 改为 `Arc<AtomicUnixTime>`（或保留在 `ConnControl` 同生命周期结构中），确保即使发生 COW 复制，60s/600s 节流时间戳也不会被重置。
-   - **削减冗余写入**：在 `server_driver.rs:1647`，当连接已绑定新栈 `router.is_some()` 且将走新栈执行时跳过 PoC 的 `store_process_info_entry`（仅 PoC fallback 时保留）；`conn.rs:2210` 切回 `ComSleep` 时直接原地复用身份字段。保留 `session.rs:4863` 与 `adapter.rs:607/753` 的可见性时序（避免编译期子查询不可见或将规划耗时计入 `max_execution_time`）。
-2. **`ConnectionAliveGuard` 改为“一次安装 + `AtomicBool` 开关”**：
-   - 在 `SqlKiller`（`sqlkiller.rs:77`）新增 `alive_probe_enabled: AtomicBool`（默认 `false`）及 helper `set_connection_alive_probe(&self, probe: Option<Arc<AliveFn>>)`（原子设置 probe 并在 `Some` 时置 `enabled = true`）。
-   - `ClientConn` 在 `set_conn` / `upgrade_to_tls` / 首次 `install_connection_alive_guard` 时仅将 `probe` 写入 `is_connection_alive` **一次**；`ConnectionAliveGuard` 的进入与 `Drop` 仅执行 `alive_probe_enabled.store(true, Release)` / `store(false, Release)`（0 次 `ArcSwapOption::store`、0 次 `Arc::clone`）。
+   - **避免热路径重复分配且严格保留 Go 逐语句时间戳规则**：保留 `Option<Arc<ProcessInfo>>` 读接口与现有字段类型（`expensive_log_time: AtomicUnixTime`、`expensive_txn_log_time: AtomicUnixTime`，不新增 `Arc`）。当连接持有旧 `Arc<ProcessInfo>` 且 `Arc::strong_count == 1`（无并发快照持有者）时通过 `Arc::get_mut` 原地复用未变 `String`（如 `user`/`host`/`port`/`db`/`redact_sql`/`session_alias`）并更新可变字段；若有并发读线程持有快照则回退 COW 新建。原地更新与 COW 分支**必须严格执行与 Go `session.go:1464-1481` / rs `session.rs:2433-2484` 一致的逐语句规则**：
+     - `expensive_log_time`：每次 `set_process_info` **必须重置为 `AtomicUnixTime::none()`**（保证同一连接上第二条慢查询仍能被记录）；
+     - `expensive_txn_log_time`：**仅当** `old.cur_txn_start_ts != 0 && old.cur_txn_start_ts == new_cur_txn_start_ts` 时保留原值，否则重置为 `AtomicUnixTime::none()`（绝不跨事务泄漏）；
+     - `time`：**仅当** `old.info == sql && old.command == command` 时沿用 `old.time`，否则写新 `t`。
+   - **不跳过 PoC `set_process_info_command`**：`server_driver.rs:1646-1647` 在 `try_execute_prepared_streaming` 之前调用 `set_process_info_command`（此时尚未判定是否落入 PoC fallback），因此不跳过该调用；改由 `store_process_info_entry`（`poc/session/src/lib.rs:2169-2214`）复用同一把每连接 `Mutex` + `Arc::get_mut` 原地快路径，消除其 `ArcSwapOption::store` 与 `String` 分配而不留可见性空窗。同时保留 `session.rs:4863`、`adapter.rs:607/753` 与 `conn.rs:2210` 的可见性时序。
+2. **`ConnectionAliveGuard` 改为“一次安装 + `AtomicBool` 开关 + 弱引用生命周期”**：
+   - 在 `SqlKiller`（`sqlkiller.rs:77`）新增 `alive_probe_enabled: AtomicBool`（默认 `false`）及 helper `set_connection_alive_probe(&self, probe: Option<Arc<AliveFn>>)`（设置 probe 并在 `Some` 时置 `enabled = true`、`None` 时置 `enabled = false`）。
+   - **生命周期与无循环引用约束**：`BufferedReadConn::is_alive_probe`（`crates/server/src/buffered_read_conn.rs:391-394`）当前持有强 `Arc<BufferedReadConn>`；长期挂载到 `SqlKiller` 时必须改为持有 `Weak<BufferedReadConn>`（或仅持有底层存活标志，升级失败视作连接已关闭返回 `false`），确保不延长 TCP socket 生命周期、不阻碍 `upgrade_to_tls` 的 `into_parts`（`buffered_read_conn.rs:417`）且不形成 `Arc` 引用环。
+   - `ClientConn` 在 `set_conn` / 首次 `install_connection_alive_guard` 时安装一次 probe，在 `upgrade_to_tls` 替换底层连接后调用 `set_connection_alive_probe` 刷新 probe，并在连接关闭（`close_conn` / `Drop`）时调用 `set_connection_alive_probe(None)` 显式清理。
+   - `ConnectionAliveGuard` 的进入与 `Drop` 仅执行 `alive_probe_enabled.store(true, Release)` / `store(false, Release)`（0 次 `ArcSwapOption::store`、0 次 `Arc::clone`）。
    - `SqlKiller::handle_signal`（`sqlkiller.rs:316`）与 `check_connection_alive`（`:359`）先检查 `alive_probe_enabled.load(Acquire)`，未开启时直接跳过 `is_connection_alive.load()` 和 `Instant::now()`（`:322`）。同步迁移仅有的 2 处直接写测试：`sqlkiller.rs:437` 与 `crates/session/src/tests/sbtest_results.rs:6966`。
 3. **合并每查询冗余 `clock_gettime`**：
    - `conn.rs:2218` 复用 `now_instant + elapsed`（来自 `:2208`），省 1 次单调时钟读取。
@@ -91,18 +96,20 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
    - `write_chunks_with_cancel`（`conn.rs:3258-3351`、`3401-3524`）合并相邻 `stmt_detail` 计时段并在 `flush`（`:2527`）透传已有 `start` 或跳过子段重复取钟，将单查询 `clock_gettime` 从 ~8–11 次降至 **2–4 次**。
 
 #### 4.1.3 预期收益
-- `idx_lookup t=8` 预计削减 `ProcessInfo/AliveGuard` `~7–8 µs/q`（从 `9.5 µs/q` 降至 `~1.5–2.5 µs/q`）+ `clock_gettime` `~2.5–3.5 µs/q`，合计约 **`10–12 µs/q`（总 CPU `-5%` 到 `-6%`，吞吐 `+5%–7%`）**；收益覆盖全部 OLTP 负载（`point_select`、`range_scan`、`idx_lookup`、`index_join`）。
+- `idx_lookup t=8` 预计削减 `ProcessInfo/AliveGuard` 原子争用与分配约 **`6–8 µs/q`**（从 `9.5 µs/q` 降至 `~1.5–3 µs/q`）；`clock_gettime` 4.7 µs/q（约 ~470 ns/次）反映的是当前 VM 缺少快速 vDSO 的环境特征，裸金属上单次 `clock_gettime` 仅 ~20–40 ns，因此**不对时钟收益做固定 µs 承诺**，实现时在 VM（及条件允许时的裸金属/非 VM 宿主机）以实测为准。综合预期通用 OLTP 降 CPU 约 **`~4%–6%`**，收益覆盖全部 OLTP 负载（`point_select`、`range_scan`、`idx_lookup`、`index_join`）。
 
 #### 4.1.4 对 Go 行为的影响
-- **零用户可见差异**（需守住 3 条不变量）：
+- **零用户可见差异**（需守住 4 条不变量）：
   1. `SHOW PROCESSLIST`、`INFORMATION_SCHEMA.PROCESSLIST`、`KILL QUERY/CONNECTION`、`server_memory_limit` OOM killer 字段与可见性完全不变。
-  2. `expensive_query`（60s 节流）与 `expensive_txn`（600s 节流）通过共享 `Arc<AtomicUnixTime>` 保持节流语义不退化（特别注意：若误改用普通值克隆，`expensive_query.rs:335, 352` 写入会丢失导致每 100ms 刷日志）。
-  3. 仅当规划耗时 `> 1ms` 或 `max_execution_time > 0` 时在 `adapter.rs:607/753` 重取 `SystemTime::now()`，因此慢编译查询仍不会把编译耗时计入 `max_execution_time`；快速 OLTP 下 `ProcessInfo.time` / `stmt_summary` 偏差 `< 1ms`（与 Go 100ms watchdog 粒度相比无影响）。
-  4. **小 caveat**：`write_sql_resp_duration` 合并计时段后若把 `rs.finish`（纯内存释放，微秒级）计入，需保持 `rs.finish` 在计时段外（沿用 `conn.rs:3324-3336` 语义）以保监控精度。
+  2. `expensive_log_time` 逐语句重置、`expensive_txn_log_time` 仅同 `cur_txn_start_ts != 0` 结转、`time` 仅同 `(info, command)` 结转，与 Go `session.go:1464-1481` 完全一致。
+  3. 仅当规划耗时 `> 1ms` 或 `max_execution_time > 0` 时在 `adapter.rs:607/753` 重取 `SystemTime::now()`，慢编译查询仍不会把编译耗时计入 `max_execution_time`；快速 OLTP 下 `ProcessInfo.time` / `stmt_summary` 偏差 `< 1ms`（远小于 Go 100ms watchdog 粒度）。
+  4. `write_sql_resp_duration` 合并计时段时保持 `rs.finish` 在计时段外（沿用 `conn.rs:3324-3336` 语义）。
 
 #### 4.1.5 验证方法
-- 单测/并发测：`parking_lot::Mutex<Option<Arc<ProcessInfo>>>` + `Arc<AtomicUnixTime>` 多线程读写压测（验证 60s/600s 节流不丢失、COW 回退不 panic）；`ConnectionAliveGuard` 开启/退出/unwind 断连探测单测（覆盖 `sqlkiller.rs:435`、`sbtest_results.rs:6961`）。
-- 基准与火焰图：`cachebench`（`idx_lookup`、`range_scan`、`index_join` `t=1/t=8`）与 `sysbench oltp_point_select` 前后对比 + `perf record -e cpu-clock --call-graph fp`，确认 `__aarch64_cas8_acq_rel` 与 `clock_gettime` 样本占比显著下降。
+- 单测/并发测：
+  - 为 `set_process_info` 的 3 条结转/重置规则各补 1 个单测：（a）同一连接第二条慢查询重新触发 `expensive_log_time`；（b）`expensive_txn_log_time` 同事务保留、切事务重置；（c）`time` 仅在 `(info, command)` 同时相等时保留；外加多线程 COW + 原地更新并发压测。
+  - `ConnectionAliveGuard` 开启/退出/unwind、`upgrade_to_tls` 替换 probe、`close_conn` 清理且无 `Arc` 泄漏单测（覆盖 `sqlkiller.rs:435`、`sbtest_results.rs:6961`）。
+- 基准与火焰图：`cachebench`（`idx_lookup`、`range_scan`、`index_join` `t=1/t=8`）与 `sysbench oltp_point_select` 前后对比 + `perf record -e cpu-clock --call-graph fp`，确认 `__aarch64_cas8_acq_rel` 与 `clock_gettime` 样本占比下降；若有非 VM 宿主机，另测时钟收益。
 
 ---
 
@@ -126,25 +133,23 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
    - 对每个分区 `(physical_table_id, handles)`，复用单一 `Vec<u8>` 缓冲区写入 `append_table_record_prefix`（`crates/tablecodec/src/tablecodec.rs:147`）+ `handle.encoded()`（支持 `IntHandle`、`CommonHandle`、`Handle::Partition`），将所有键连续拼入单块 `key_buf: Vec<u8>` + `spans: Vec<(u32, u32, usize)>`（`(start, end, orig_idx)`）——**零 per-handle 堆分配**。
    - 按 `key_bytes` 字典序升序排序 `spans`（`IntHandle` 经 sign-flipped 大端 `encode_int` 后与 `ImmutableKvCache` 字节序一致；**不做 `dedup()`**，重复 handle 通过上述 `[dup_l, dup_r)` 复用命中结果）。
    - 先用该分区 `[record_prefix, record_prefix_next)`（或 `[first_key, last_key]`）把查找窗口从 `300k` 裁剪到实际记录段 `~100k`；再调 `lookup_sorted_exact` 批量查找，遇到墓碑值 `v.is_empty()`（`mem_reader.rs:241`）记为 `None`（跳过）。
-   - **顺序不变式**：
-     - 当 `self.keep_order == false`：直接按排序后的升序输出命中索引（核实 `crates/executor/src/union_scan.rs:250-279`：缓存命中时 `get_snapshot_row` 恒返回 `None`，不触发归并比较）。
-     - 当 `self.keep_order == true`：按 `orig_idx` 将命中索引回填到 `ordered: Vec<Option<usize>>`；若 `self.compare_exec.desc == true` 则逆序遍历（严格等价于 `mem_reader.rs:1190-1192` 的 `tbl_kv_ranges.reverse()` + `CacheRangeIter(reverse=true)`）。
+   - **顺序不变式（仅查找有序，输出恒保持原索引序）**：
+     - Go `memIndexLookUpReader.getMemRowsIter`（`mem_reader.go:744-803`）即使在 `keep_order == false` 时也按索引返回顺序发出行，仅在 `desc == true` 时逆序。因此本方案**无论 `keep_order` 真假，一律通过一次 O(k) 遍历按 `orig_idx` 将命中索引回填到 `ordered: Vec<Option<usize>>`**；当 `self.compare_exec.desc == true` 时逆序遍历 `ordered`（严格等价于 `mem_reader.rs:1190-1192` 的 `tbl_kv_ranges.reverse()` + `CacheRangeIter(reverse=true)`）。
      - 若 `self.keep_order && self.compare_exec.need_extra_sorting`：继续走 `MemTableReader::get_mem_rows` + `fallible_merge_sort` 路径（`mem_reader.rs:807-810`）。
-   - **多分区（`grouped_kv_ranges`）**：以 `(pr.physical_table_id, handle)` 按分区处理或统一按 `(physical_table_id, encoded_handle)` 升序排序，`Handle::Partition(ph)` 取 `ph.partition_id`（与 `request_builder.rs:714-715` 一致）。
+   - **多分区（`grouped_kv_ranges`）**：以 `(pr.physical_table_id, handle)` 按分区处理或统一按 `(physical_table_id, encoded_handle)` 升序排序查找后再按 `orig_idx` 回填，`Handle::Partition(ph)` 取 `ph.partition_id`（与 `request_builder.rs:714-715` 一致）。
    - `MemRowsIterForTable` 新增轻量 `CacheIndexIter` 模式（`cache_indices: Vec<usize>` + `pos: usize`），直接复用 `cd.decode_to_chunk` 与 Item 3 的批量过滤逻辑。
 3. **可选后续（不在 PR-3 首版）**：若 PR-3 实测后 `idx_lookup t=8` 缓存查找仍 `> 8%`，再评估在 `ImmutableKvCache` 加载期附带轻量 `IntHandle -> entry_idx` 开放寻址索引（约 400KB/10万行，不预解码行数据），把 `~550` 次比较再压到 50 次 O(1) 探测。
 
 #### 4.2.3 预期收益
-- `idx_lookup t=8`：消除 50% 的 `end_key` 二分 + 剩余查找比较次数再降 ~40%–65% + 消除 ~200 次/q 的 `KeyRange` 堆分配，预计回收 **`14–21 µs/q`（总 CPU `-7%` 到 `-11%`，QPS `+8%–12%`）**；`idx_lookup t=1` 同理。
+- `idx_lookup t=8`：消除 50% 的 `end_key` 二分 + 剩余查找比较次数再降 ~40%–65% + 消除 ~200 次/q 的 `KeyRange` 堆分配（O(k) `orig_idx` 回填仅约 50 次数组写入，开销可忽略），预计回收 **`14–21 µs/q`（总 CPU `-7%` 到 `-11%`，QPS `+8%–12%`）**；`idx_lookup t=1` 同理。
 
 #### 4.2.4 对 Go 行为的影响
 - **零用户可见差异**：
-  - `keep_order == true`（含 `desc` 与 `need_extra_sorting`）严格保持原索引顺序或 `compare_exec` 排序顺序。
+  - 无论 `keep_order` 真假（含 `desc` 与 `need_extra_sorting`），输出行序严格保持 Go `memIndexLookUpReader` 的原索引顺序（或 `compare_exec` 排序顺序），客户端与 `tidb-ab` 黄金输出逐行一致。
   - `CommonHandle`、`IntHandle`（含 `i64::MIN`/`i64::MAX` 与 unsigned）、`Handle::Partition`、重复 handle 与 `v.is_empty()` 墓碑均按原语义处理。
-  - 注：若存在依赖 `keep_order == false` 特定返回顺序的内部单测，需按 SQL 无序语义检查或保留 `keep_order == true` 验证。
 
 #### 4.2.5 验证方法
-- 单测：覆盖 `lookup_sorted_exact`（空、单键、首尾键、全命中、全未命中、重复键、聚集/均匀随机键、与逐个 `get()` 交叉 fuzz）；在 `crates/executor/src/union_scan/tests.rs` 新增 `keep_order=false/true`、`desc=true/false`、`CommonHandle`、`v.is_empty()` 墓碑、多分区回表测试。
+- 单测：覆盖 `lookup_sorted_exact`（空、单键、首尾键、全命中、全未命中、重复键、聚集/均匀随机键、与逐个 `get()` 交叉 fuzz）；在 `crates/executor/src/union_scan/tests.rs` 新增 `keep_order=false/true`（均校验输出行序与原索引序完全一致）、`desc=true/false`、`CommonHandle`、`v.is_empty()` 墓碑、多分区回表测试。
 - 基准与火焰图：`cachebench` `idx_lookup`（`t=1/t=8`）及 `index_join` 回归对比，确认 `partition_point` 占比明显下降且无退化。
 
 ---
@@ -167,22 +172,26 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
      - 计算本批最大解码行数 `let target = batch_size.saturating_sub(req.num_rows()).min(FILTER_BATCH_SIZE);`（保证即使 100% 命中也不会超出 `req` 目标行数，**无需跨批缓存溢出结果**）。
      - `self.chk.reset();` 后连续解码最多 `target` 条新格式（`is_new_format(value)`）行到 `self.chk`。
      - 若中途遇到旧格式行（`!is_new_format(value)`）或 EOF：先 flush 当前 `self.chk`（执行过滤并拷贝通过行到 `req`），旧格式行复用现有 `decode_row_data` + `old_fmt_mr` + `eval_bool_with_type_ctx` 逻辑（`:1034-1058`），保证混合格式表扫描顺序不变。
-     - 调用 `vectorized_filter(eval_ctx, &self.eval_state, &mut self.rpn, self.enable_vectorized_expression, &self.reader.conditions, &mut self.chk, std::mem::take(&mut self.selected))`（`crates/expression/src/chunk_executor.rs:487-499`）。
-     - 若 `self.selected` 全为 `true` 且 `req.num_rows() == 0 && self.chk.capacity() == req.capacity()`，可选 `std::mem::swap(&mut self.chk, req)` 零拷贝输出；否则仅对 `selected[i] == true` 的行调用 `req.append_row(self.chk.get_row(i))`。
+     - 调用新增的 `memTableReader` 语义对齐变体 `vectorized_filter_short_circuit_null(eval_ctx, &self.eval_state, &mut self.rpn, self.enable_vectorized_expression, &self.reader.conditions, &mut self.chk, std::mem::take(&mut self.selected))`（见下方 §4.3.4：在每个合取项后立即从 `sel` 剔除 NULL 行，除非该合取项满足 `is_eq_cond_from_in`）。
+     - 对 `selected[i] == true` 的行调用 `req.append_row(self.chk.get_row(i))`（不做 `mem::swap(&mut self.chk, req)`，避免 `req.sel` / 列类型 / `required_rows` 边界风险；拷贝通过行开销相对求值极小）。
 3. **`Constant` 绑定参数查表自然消除 1024x**：
-   - `vectorized_filter` → `vec_eval_bool_inner`（`crates/expression/src/expression.rs:919`）→ `RpnNode::Constant`（`crates/expression/src/eval/mod.rs:1471`）→ `rt::fill_constant`（`crates/expression/src/eval/rt.rs:778`）对每批 1024 行仅调用 **1 次** `expr.eval_*`（而非 10 万次），无需修改共享 `Constant` AST 节点（prepared statement 会跨执行共享 `ExprRef`，绝不可写入可变缓存到 `Constant` 本身）。
+   - `vectorized_filter_short_circuit_null` → `vec_eval_bool_inner`（`crates/expression/src/expression.rs:919`）→ `RpnNode::Constant`（`crates/expression/src/eval/mod.rs:1471`）→ `rt::fill_constant`（`crates/expression/src/eval/rt.rs:778`）对每批 1024 行仅调用 **1 次** `expr.eval_*`（而非 10 万次），无需修改共享 `Constant` AST 节点（prepared statement 会跨执行共享 `ExprRef`，绝不可写入可变缓存到 `Constant` 本身）。
 
 #### 4.3.3 预期收益
 - `full_scan_tbl t=8`：逐行 `eval_bool`（`33.15%`）+ 逐行 `mem_chk` reset/copy（`9.71%`）合计 `42.86%` 预计压缩至 `~4%–7%`（批量 `vec_eval_bool` + 仅命中行拷贝），预计净省 **`~35%–39%` 总 CPU（`~11–12.4 ms/q`，QPS 提升约 `1.5x–1.6x`）**；同时收益覆盖带过滤条件的缓存表 `range_scan`（如 `range_scan t=8` 表达式占 `14.9%` 若有下推过滤同样受益）。
 
 #### 4.3.4 对 Go 行为的影响
-- **结果一致，但需明确 2 个与 `SelectionExec` 对齐的微细语义差异**：
-  1. **多谓词 NULL 短路与报错时机**：`eval_bool_with_type_ctx`（`expression.rs:639-641`）遇到非 `is_eq_cond_from_in` 的 NULL 立即短路返回 `(false, false)`；而 `vec_eval_bool_inner`（`expression.rs:940-949`）在 `e_type == ETInt` 时会把 NULL 行留在 `sel` 中并标记 `nulls[i] = true` 继续求值后续谓词（最终 line 962 仍判为不选中）。这与 `SelectionExec`（`crates/executor/src/select.rs:528`）及 Go TiDB 向量化过滤行为完全一致；仅当多谓词中“前谓词为 NULL 且后谓词会触发运行期错误（如 `1/0` 或严格模式 cast 错）”时，错误触发与 `SelectionExec` 一致而非短路。
-  2. **`TruncateAsWarning` / `IgnoreTruncate` / `SQL_MODE`**：`vectorized_filter` 复用同一个 `eval_ctx` 的 `TypeContext` 与警告处理器，警告与错误码一致；列式求值按谓词分列批量执行（行内错误先后顺序与 Go `SelectionExec` 一致）。
+- **对照基准为 Go 缓存表逐行 `memTableReader`（`mem_reader.go:943/959` `expression.EvalBool`），而非 `SelectionExec`**：
+  1. **NULL 短路与额外错误/告警（通过专用过滤变体消除）**：Go `memTableReader` 逐行调用 `EvalBool`（对应 rs `eval_bool_with_type_ctx` `expression.rs:639-641`），任意合取项返回 NULL 且非 `is_eq_cond_from_in` 时立即短路跳过后续合取项；而现有 `vec_eval_bool_inner`（`expression.rs:940-949`）在 `e_type == ETInt` 时会把 NULL 行留在 `sel` 中继续求值后续合取项，从而在 `1/0` 或严格模式 cast 上产生 Go 不会出现的额外告警或报错。为此 PR-4 在 `crates/expression` 新增 `vectorized_filter_short_circuit_null`（向 `vec_eval_bool_inner` 透传 `drop_null_immediately: bool`），对每个非 `is_eq_cond_from_in` 合取项立即从 `sel` 中剔除 NULL 行，保证后续合取项看到的行集与 Go 逐行 `EvalBool` 严格一致。
+  2. **唯一剩余用户可见差异——多合取项批内告警顺序（需显式处置）**：
+     - 当 `conditions.len() == 1`（如 `full_scan_tbl` 的 `WHERE k >= ?`）时，批内仅 1 个合取项，告警集合与顺序与 Go **完全零差异**。
+     - 当 `conditions.len() >= 2` 且多个合取项都在同一 1024 行批次内产生告警时，列式向量化先输出合取项 1 整批告警再输出合取项 2 整批告警（与 Go 在 TiKV 之上运行 `SelectionExec` 的告警顺序一致，但与 Go 缓存表逐行 `memTableReader` 按行交替输出不同）。两种落地方案：
+       - **方案 A（推荐）**：按宪章 9(a) 向负责人申请 `rulings.toml` 裁决，允许缓存表 `MemRowsIterForTable` 的多合取项批内告警顺序与 Go `SelectionExec` 对齐。
+       - **方案 B（零裁决回退）**：在裁决批准前（或若负责人要求零差异），仅对 `conditions.len() == 1` 启用 1024 行向量化过滤，`conditions.len() > 1` 回退逐行 `eval_bool_with_type_ctx`（保持与 Go `memTableReader` 100% 零差异）。
   3. 当 `tidb_enable_vectorized_expression = 0` 或 `!f.vectorized()` 时，自动回退 `row_based_filter`（`chunk_executor.rs:525-529`）。
 
 #### 4.3.5 验证方法
-- 单测：覆盖 `batch_size` 边界（`req.num_rows() > 0`、低选择率跨多批、0% 全过滤、100% 全命中）、新旧格式行混合、NULL 过滤、`is_eq_cond_from_in`、prepared 参数 `?`、`enable_vectorized_expression = false` 回退、`TruncateAsWarning` 警告计数一致性。
+- 单测：覆盖 `batch_size` 边界（`req.num_rows() > 0`、低选择率跨多批、0% 全过滤、100% 全命中）、新旧格式行混合、NULL 过滤与**额外告警/报错防回归（`c IS NULL` 行叠加 `AND 1/0 = 1` 或严格模式 cast，断言告警数与报错行为与 Go 逐行 `EvalBool` 完全一致）**、`is_eq_cond_from_in`、prepared 参数 `?`、`enable_vectorized_expression = false` 回退、`TruncateAsWarning` 警告计数一致性。
 - 基准与火焰图：`cachebench` `full_scan_tbl`（`t=1/t=8`）+ `tidb-ab` 结果对比，确认 `eval_bool_with_type_ctx` 与 `mem_chk` reset 热点消失。
 
 ---
@@ -199,14 +208,14 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
    - 将 `Lfu::primary` 从 `Mutex<PrimaryCache>` 改为 `RwLock<PrimaryCache>`（保留 `std::sync::RwLock` 以与同文件 `KeySet` `:23` 一致，避免新增 `crates/statistics/Cargo.toml` 依赖；若后续实测写锁饿死再评估 `parking_lot::RwLock`）。
    - 将 `PrimaryEntry::freq`、`PrimaryEntry::last_touch`（`:149-150`）改为 `AtomicU64`；将 `hits`、`misses`（`:158-159`）从 `PrimaryCache` 上移至 `Lfu` 为 `AtomicU64`；启用 `Lfu` 已存在但未使用的 `touch_seq: AtomicU64`（`:181-182, 214`）替代 `guard.clock`，`get` 与 `put` 共用 `touch_seq.fetch_add(1, Ordering::Relaxed)` 保持全局访问序。
    - **合规标记**：`scripts/check_model_mutability.py:46` 扫描整个 `crates/statistics/src`，所有新增 `RwLock` / `AtomicU64` / `ArcSwap`（含构造点）必须在同行添加 `// N13-allow: <reason>` 注释。
-   - `Lfu::get(tid)`（`:385-405`）：获取 `self.primary.read()`，命中时 `Arc::clone(&entry.value)` + 原子递增 `freq`（使用 `Relaxed`；注：在极端高频单表多核下，`touch_seq`/`freq`/`hits` 仍可能发生原子缓存行弹跳，但已彻底消除阻塞与 mutex 串行；如后续有热点再按需改为采样更新或分片计数器）与更新 `last_touch`。
+   - `Lfu::get(tid)`（`:385-405`）：获取 `self.primary.read()`，命中时 `Arc::clone(&entry.value)` + 原子递增 `freq`（使用 `Relaxed`；注：无竞争的 `RwLock::read` 本身仍对共享状态字做原子 RMW，且全局 `touch_seq.fetch_add` / `hits` 在高频单表多核下仍有跨核原子流量；本次先消除互斥阻塞与写锁串行，若 8 线程 microbench 显示收益偏小，按需将 `touch_seq` 改为采样更新或分片计数器）与更新 `last_touch`。
    - `evict_over_capacity`（`:231-255`）与 `put` / `del` / `clear` / `set_capacity` 持有写锁，读取 `e.freq.load(Relaxed)` / `e.last_touch.load(Relaxed)` 时无并发修改者，淘汰选择完全确定且无撕裂读；`metrics()`（`:350-362`）读 `primary.read()` 与 `hits`/`misses` 原子值。
 2. **`StatsCacheImpl::inner` 改 `ArcSwap<StatsCache>`（`crates/statistics/src/handle/cache/mod.rs`）**：
    - 在 `crates/statistics/Cargo.toml` 增加 `arc-swap = "1"`（与 `crates/infoschema/Cargo.toml:37` 同版本），将 `StatsCacheImpl::inner`（`:314`）改为 `ArcSwap<StatsCache>`（带 `// N13-allow:`）。
    - `StatsCacheImpl::load()`（`:402`）保持 `-> Arc<StatsCache>` 签名（内部改 `self.inner.load_full()`）供冷调用方兼容；而 `StatsCacheImpl::get`（`:622`）等热读路径直接通过 `self.inner.load().get(table_id)` 借用 `Guard`，省去 `RwLock::read` 计数修改和 `Arc<StatsCache>` 引用计数弹跳；`replace_inner`（`:563`）调用 `let old = self.inner.swap(new_cache); old.close();`（仅后台低频刷新，不触发 Item 1 的高频 `store` 争用）。
 
 #### 4.4.3 预期收益
-- 彻底消除并发规划期对 `Lfu::get` 的互斥阻塞及 `StatsCacheImpl::get` 的 `RwLock`/`Arc` 缓存行弹跳；在多表高频编译（plan cache miss 或短生命周期连接）场景下降低锁等待尾延迟。
+- 消除并发规划期对 `Lfu::get` 的互斥阻塞，并减少 `StatsCacheImpl::get` 的 `RwLock`/`Arc` 缓存行弹跳；在多表高频编译（plan cache miss 或短生命周期连接）场景下降低锁等待尾延迟（以 8 线程 microbench 实测验收）。
 
 #### 4.4.4 对 Go 行为的影响
 - **零用户可见差异**：
@@ -240,11 +249,11 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
    - `set`（`:291`）、`remove`（`:335`）、`purge`（`:382`）、`evict`（`:423`）继续持有写锁；`evict` 中清零使用 `e.visited.store(false, Ordering::Relaxed)`（或 `*get_mut() = false`），`set` 更新已存在键用 `store(true, Ordering::Relaxed)`。`Entry::size(&mut self)`（`:54`）仅在写锁内调用，签名不变。
 2. **将 `hook` 移出 `Inner`**：
    - `crates/infoschema/Cargo.toml:37` 已依赖 `arc-swap = "1"`。定义 `struct HookSlot(Arc<dyn SieveStatusHook>);`，将 `hook: ArcSwap<HookSlot>` 移到 `Sieve` 顶层字段（`:229-231`）；`set_status_hook`（`:258`）经 `Arc::from(hook)` 包装写入，保持外部签名不变。
-   - `get()` 释放 `self.mu.read()` 后执行 `self.hook.load().0.on_hit()` / `on_miss()`，彻底避免在锁内更新 Prometheus 计数器（`crates/infoschema/src/metrics.rs:25-50`）。
+   - `get()` 释放 `self.mu.read()` 后执行 `self.hook.load().0.on_hit()` / `on_miss()`，避免在持锁期间更新 Prometheus 计数器（`crates/infoschema/src/metrics.rs:25-50`）。
    - 冷写路径 `set` / `remove_entry` / `evict` / `set_capacity` 仍可在写锁内调用 `on_update_size` / `on_update_limit`（以保持 gauge 更新顺序单调一致，避免并发 `set`/`remove` 乱序覆盖最新 size）；`on_evict` 移出锁外或保持原地均可。
 
 #### 4.5.3 预期收益
-- 消除高并发多核表元数据查询在 `table_cache.get` 上的排他锁串行等待及重复命中时的 `visited` 缓存行脏写；在冷规划/DDL 刷新后多表并发 lookup 场景显著改善尾延迟。
+- 消除高并发多核表元数据查询在 `table_cache.get` 上的排他锁串行等待及重复命中时的 `visited` 缓存行脏写（注：`RwLock::read` 仍有共享读计数原子 RMW，以 8 线程 microbench 实测验收）；在冷规划/DDL 刷新后多表并发 lookup 场景改善尾延迟。
 
 #### 4.5.4 对 Go 行为的影响
 - **零用户可见差异**：
@@ -264,9 +273,9 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
 | 顺序 | PR | 包含项 | 改动文件 | 预估规模 |
 | :---: | :---: | --- | --- | :---: |
 | 1 | PR-1 | Item 4 + Item 5（全局锁消除） | `crates/statistics/Cargo.toml`, `crates/statistics/src/handle/cache/{lfu,mod}.rs`, `crates/statistics/tests/stats_handle_unit.rs`, `crates/infoschema/src/sieve.rs` | ~250 行 |
-| 2 | PR-2 | Item 1（`ProcessInfo` / `AliveGuard` / `clock_gettime`） | `crates/memory/src/sqlkiller.rs`, `crates/server/src/{conn,conn_stmt,session_mgr}.rs`, `crates/session/src/session.rs`, `crates/poc/session/src/{lib,server_driver}.rs`, `crates/executor/src/adapter.rs` | ~350–450 行 |
+| 2 | PR-2 | Item 1（`ProcessInfo` / `AliveGuard` / `clock_gettime`） | `crates/memory/src/sqlkiller.rs`, `crates/server/src/{buffered_read_conn,conn,conn_stmt,session_mgr}.rs`, `crates/session/src/session.rs`, `crates/poc/session/src/lib.rs`, `crates/executor/src/adapter.rs` | ~350–450 行 |
 | 3 | PR-3 | Item 2（`ImmutableKvCache` 分治批查找） | `crates/infoschema/src/tables/cache.rs`, `crates/executor/src/mem_reader.rs`, `crates/executor/src/union_scan/tests.rs` | ~250 行 |
-| 4 | PR-4 | Item 3（`MemRowsIterForTable::next_batch` 向量化过滤） | `crates/executor/src/{mem_reader,union_scan}.rs`, `crates/executor/src/union_scan/tests.rs` | ~200 行 |
+| 4 | PR-4 | Item 3（`MemRowsIterForTable::next_batch` 向量化过滤） | `crates/expression/src/{chunk_executor,expression}.rs`, `crates/executor/src/{mem_reader,union_scan}.rs`, `crates/executor/src/union_scan/tests.rs` | ~250 行 |
 
 > **实施顺序理由**：PR-1 最小且无跨 crate 协议改动，可先行验证 `N13-allow` 与并发锁收益；PR-2 覆盖全部 OLTP 负载且独立于缓存表执行器；PR-3 与 PR-4 都触碰 `crates/executor/src/mem_reader.rs`，按 PR-3 → PR-4 串行提交可避免合并冲突并分别拿到 `idx_lookup` 与 `full_scan_tbl` 的干净 A/B 数据。
 
