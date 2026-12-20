@@ -115,8 +115,8 @@ fn disabled_mode_zero_clock_reads_and_empty_buckets() {
     let reads_before = THREAD_CPU_CLOCK_READS.load(Ordering::Relaxed);
     rt.block_on(async move {
         let _tag = attach_process_info(1, 10, Some(sink_dyn), true, 1.0, true);
-        attach_sql_digest(SmallDigest::from_slice(b"sql-disabled"));
-        attach_sql_and_plan_digest(
+        let _d1 = attach_sql_digest(SmallDigest::from_slice(b"sql-disabled"));
+        let _d2 = attach_sql_and_plan_digest(
             SmallDigest::from_slice(b"sql-disabled"),
             SmallDigest::from_slice(b"plan-disabled"),
         );
@@ -168,7 +168,7 @@ fn multi_thread_10ms_window_apportionment_both_topologies() {
             // Heavy task: 100% weight = 1.0, spins ~40ms across yields.
             let h1 = pool.spawn("heavy", async move {
                 let _g = attach_process_info(1, 1, Some(sh), true, 1.0, true);
-                attach_sql_and_plan_digest(sql_heavy, plan_heavy);
+                let _d = attach_sql_and_plan_digest(sql_heavy, plan_heavy);
                 for _ in 0..20 {
                     busy_spin(Duration::from_millis(2));
                     tokio::task::yield_now().await;
@@ -178,7 +178,7 @@ fn multi_thread_10ms_window_apportionment_both_topologies() {
             // Light task: sampled with weight = 2.0 (simulates 50% rate), spins ~12ms.
             let h2 = pool.spawn("light", async move {
                 let _g = attach_process_info(2, 2, Some(sl), true, 2.0, true);
-                attach_sql_and_plan_digest(sql_light, plan_light);
+                let _d = attach_sql_and_plan_digest(sql_light, plan_light);
                 for _ in 0..12 {
                     busy_spin(Duration::from_millis(1));
                     tokio::task::yield_now().await;
@@ -188,7 +188,7 @@ fn multi_thread_10ms_window_apportionment_both_topologies() {
             // Unsampled task (#122): account_stmt_cpu=true, sampled_for_topsql=false.
             let h3 = pool.spawn("unsampled", async move {
                 let _g = attach_process_info(3, 3, Some(su), false, 0.0, true);
-                attach_sql_and_plan_digest(sql_unsampled, plan_unsampled);
+                let _d = attach_sql_and_plan_digest(sql_unsampled, plan_unsampled);
                 for _ in 0..15 {
                     busy_spin(Duration::from_millis(1));
                     tokio::task::yield_now().await;
@@ -256,7 +256,8 @@ fn child_task_inherits_tag_and_plan_update() {
 
     rt.block_on(async move {
         let _guard = attach_process_info(7, 42, Some(sink_dyn), true, 1.0, true);
-        attach_sql_digest(sql);
+        let d_sql = attach_sql_digest(sql);
+        assert!(!d_sql.is_active(), "in-place update returns inactive guard");
 
         // Spawn child before plan is attached; parent then attaches plan digest in place.
         let gate = Arc::new(tokio::sync::Notify::new());
@@ -269,7 +270,11 @@ fn child_task_inherits_tag_and_plan_update() {
             }
         });
 
-        attach_sql_and_plan_digest(sql, plan);
+        let d_plan = attach_sql_and_plan_digest(sql, plan);
+        assert!(
+            !d_plan.is_active(),
+            "in-place plan update returns inactive guard"
+        );
         gate.notify_one();
         child.await.expect("child ok");
         credit_current_stmt_tail_and_seal();
@@ -304,7 +309,7 @@ fn blocking_pool_spawn_and_try_spawn_propagate_cpu() {
 
     rt.block_on(async move {
         let _guard = attach_process_info(9, 99, Some(sink_dyn), true, 1.0, true);
-        attach_sql_and_plan_digest(sql, plan);
+        let _d = attach_sql_and_plan_digest(sql, plan);
 
         // 1. spawn_blocking normal completion.
         pool.blocking()
@@ -377,7 +382,7 @@ fn tail_credit_is_zero_syscall_and_seal_prevents_double_credit() {
 
     rt.block_on(async move {
         let _guard = attach_process_info(11, 101, Some(sink_dyn), true, 1.0, true);
-        attach_sql_and_plan_digest(sql, plan);
+        let _d = attach_sql_and_plan_digest(sql, plan);
 
         // Short single-poll statement (< 10ms): no window flush has occurred yet.
         busy_spin(Duration::from_millis(3));
@@ -504,10 +509,10 @@ fn thread_exit_drop_flushes_into_static_buckets_safely() {
         ns >= 1_000_000,
         "ThreadCpuWindow::drop must flush residual CPU into static buckets, got {ns}ns"
     );
-    assert!(
-        sink.total() >= Duration::from_millis(1),
-        "ThreadCpuWindow::drop must flush residual CPU into StmtCpuSink, got {:?}",
-        sink.total()
+    assert_eq!(
+        sink.calls(),
+        0,
+        "ThreadCpuWindow::drop must NOT invoke external StmtCpuSink during TLS destruction"
     );
 }
 
@@ -523,14 +528,18 @@ fn multi_stmt_isolation_and_reenable_epoch_reset() {
     rt.block_on(async move {
         let _guard = attach_process_info(30, 1, None, true, 1.0, true);
         // Statement 1.
-        attach_sql_digest(sql1);
-        attach_sql_and_plan_digest(sql1, plan1);
+        let _d1 = attach_sql_digest(sql1);
+        let _p1 = attach_sql_and_plan_digest(sql1, plan1);
         busy_spin(Duration::from_millis(4));
         credit_current_stmt_tail_and_seal();
 
         // Statement 2 on the same connection task (must fork a new unsealed tag_id).
-        attach_sql_digest(sql2);
-        attach_sql_and_plan_digest(sql2, plan2);
+        let _d2 = attach_sql_digest(sql2);
+        assert!(
+            _d2.is_active(),
+            "forked sibling tag must return active guard"
+        );
+        let _p2 = attach_sql_and_plan_digest(sql2, plan2);
         busy_spin(Duration::from_millis(4));
         credit_current_stmt_tail_and_seal();
     });
@@ -560,7 +569,7 @@ fn multi_stmt_isolation_and_reenable_epoch_reset() {
     set_enabled(true);
     rt.block_on(async move {
         let _guard = attach_process_info(30, 2, None, true, 1.0, true);
-        attach_sql_and_plan_digest(sql3, plan3);
+        let _d3 = attach_sql_and_plan_digest(sql3, plan3);
         busy_spin(Duration::from_millis(3));
     });
     drop(rt);
@@ -577,12 +586,136 @@ fn multi_stmt_isolation_and_reenable_epoch_reset() {
 fn outside_instrumented_task_is_safe_noop() {
     let _g = TestGuard::acquire(true);
     let _guard = attach_process_info(1, 1, None, true, 1.0, true);
-    attach_sql_digest(SmallDigest::from_slice(b"no-task"));
-    attach_sql_and_plan_digest(
+    let _g1 = attach_sql_digest(SmallDigest::from_slice(b"no-task"));
+    let _g2 = attach_sql_and_plan_digest(
         SmallDigest::from_slice(b"no-task"),
         SmallDigest::from_slice(b"no-plan"),
     );
     assert!(current_task_tag().is_none());
     credit_current_stmt_tail_and_seal();
     clear_task_tag();
+}
+
+#[test]
+fn aborted_idle_task_does_not_steal_cpu_on_guard_drop() {
+    let _g = TestGuard::acquire(true);
+    let rt = test_runtime(Topology::NoSteal, 1);
+    let pool = rt.pool().clone();
+
+    let sql_a = SmallDigest::from_slice(b"sql-abort-a");
+    let plan_a = SmallDigest::from_slice(b"plan-abort-a");
+    let sql_b = SmallDigest::from_slice(b"sql-abort-b");
+    let plan_b = SmallDigest::from_slice(b"plan-abort-b");
+
+    let a_ready = Arc::new(tokio::sync::Notify::new());
+    let a_ready_tx = Arc::clone(&a_ready);
+
+    let handle_a = pool.spawn("task-a", async move {
+        let _guard = attach_process_info(1, 1, None, true, 1.0, true);
+        let _d = attach_sql_and_plan_digest(sql_a, plan_a);
+        busy_spin(Duration::from_millis(1));
+        a_ready_tx.notify_one();
+        // Park idle on a timer; will be aborted while idle.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+
+    rt.block_on(async move {
+        a_ready.notified().await;
+        // Let task A sit idle for 300ms (its 1ms pre-sleep work flushes on park).
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let _guard = attach_process_info(2, 2, None, true, 1.0, true);
+        let _d = attach_sql_and_plan_digest(sql_b, plan_b);
+        for i in 0..12 {
+            if i == 6 {
+                // Abort idle task A mid-window.
+                handle_a.abort();
+            }
+            busy_spin(Duration::from_millis(1));
+            tokio::task::yield_now().await;
+        }
+        let _ = handle_a.await;
+    });
+    drop(rt);
+
+    let buckets = drain_cpu_buckets();
+    let ns_a = *buckets.get(&(sql_a, plan_a)).unwrap_or(&0);
+    let ns_b = *buckets.get(&(sql_b, plan_b)).unwrap_or(&0);
+    assert!(
+        ns_a < 5_000_000,
+        "aborted idle task A must not steal CPU from idle wall time: A={ns_a}ns, B={ns_b}ns"
+    );
+    assert!(
+        ns_b >= 6_000_000 && ns_b > ns_a,
+        "active task B must receive its own CPU (~12ms): A={ns_a}ns, B={ns_b}ns"
+    );
+}
+
+#[test]
+fn nested_digest_attach_restores_outer_user_tag() {
+    let _g = TestGuard::acquire(true);
+    let rt = test_runtime(Topology::NoSteal, 1);
+
+    let sql_user = SmallDigest::from_slice(b"sql-user");
+    let plan_user = SmallDigest::from_slice(b"plan-user");
+    let sql_internal = SmallDigest::from_slice(b"sql-internal");
+    let plan_internal = SmallDigest::from_slice(b"plan-internal");
+
+    rt.block_on(async move {
+        // Without a process tag, attach_sql_digest / attach_sql_and_plan_digest are safe
+        // no-ops (never bypass sampling rate or leak a lazy tag on background tasks).
+        let no_tag_guard = attach_sql_digest(sql_internal);
+        assert!(!no_tag_guard.is_active());
+        assert!(current_task_tag().is_none());
+
+        let _outer = attach_process_info(40, 1, None, true, 1.0, true);
+        let user_d = attach_sql_and_plan_digest(sql_user, plan_user);
+        assert!(
+            !user_d.is_active(),
+            "in-place user digest update returns inactive guard"
+        );
+        busy_spin(Duration::from_millis(4));
+
+        // Simulate nested internal SQL (ExecuteInternal / ExecRestrictedSQL) inside user stmt.
+        {
+            let inner = attach_sql_and_plan_digest(sql_internal, plan_internal);
+            assert!(
+                inner.is_active(),
+                "nested different digest must fork and return active restoring guard"
+            );
+            assert_eq!(
+                current_task_tag().unwrap().digests(),
+                (sql_internal, plan_internal)
+            );
+            for _ in 0..4 {
+                busy_spin(Duration::from_millis(1));
+                tokio::task::yield_now().await;
+            }
+        }
+
+        // Guard dropped: outer user tag MUST be restored, and all subsequent CPU must go
+        // back to (sql_user, plan_user), NOT (sql_internal, plan_internal).
+        assert_eq!(current_task_tag().unwrap().digests(), (sql_user, plan_user));
+        for _ in 0..12 {
+            busy_spin(Duration::from_millis(1));
+            tokio::task::yield_now().await;
+        }
+    });
+    drop(rt);
+
+    let buckets = drain_cpu_buckets();
+    let user_ns = *buckets.get(&(sql_user, plan_user)).unwrap_or(&0);
+    let internal_ns = *buckets.get(&(sql_internal, plan_internal)).unwrap_or(&0);
+    assert!(
+        user_ns >= 10_000_000,
+        "post-nested CPU must return to outer user digest (~16ms total): user={user_ns}ns, internal={internal_ns}ns"
+    );
+    assert!(
+        (1_000_000..10_000_000).contains(&internal_ns),
+        "internal digest should only get its own ~4ms scope: user={user_ns}ns, internal={internal_ns}ns"
+    );
+    assert!(
+        user_ns > internal_ns,
+        "user digest (~16ms) must exceed internal digest (~4ms): user={user_ns}ns, internal={internal_ns}ns"
+    );
 }

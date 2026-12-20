@@ -99,10 +99,23 @@ struct TaskState {
     cfg: SliceConfig,
     poll_start: Cell<Instant>,
     topsql_slice_start: Cell<Instant>,
+    /// True strictly while `Instrumented::poll` is executing `self.inner.poll(cx)`.
+    /// Prevents task-drop / abort outside a poll from charging idle wait time as CPU wall.
+    in_poll: Cell<bool>,
     calls: Cell<u32>,
     cpu: Cell<Duration>,
     recorder: RefCell<Option<CpuRecorder>>,
     topsql_tag: RefCell<Option<Arc<TopSqlTagInner>>>,
+}
+
+/// Resets `TaskState::in_poll` on return or panic unwind.
+struct InPollGuard;
+
+impl Drop for InPollGuard {
+    // glue: ensure in_poll returns to false even if inner poll unwinds
+    fn drop(&mut self) {
+        let _ = TASK.try_with(|t| t.in_poll.set(false));
+    }
 }
 
 tokio::task_local! {
@@ -209,12 +222,16 @@ impl<F: Future> Future for Instrumented<F> {
         TASK.with(|t| {
             t.poll_start.set(start);
             t.topsql_slice_start.set(start);
+            t.in_poll.set(true);
             t.calls.set(0);
         });
         if crate::topsql_cpu::is_enabled() {
             crate::topsql_cpu::ensure_thread_baseline(start);
         }
-        let out = self.inner.as_mut().poll(cx);
+        let out = {
+            let _in_poll = InPollGuard;
+            self.inner.as_mut().poll(cx)
+        };
         let end = Instant::now();
         let d = end.saturating_duration_since(start);
         let after = if before.is_some() && d > cfg.stall_threshold {
@@ -281,6 +298,7 @@ where
         cfg,
         poll_start: Cell::new(now),
         topsql_slice_start: Cell::new(now),
+        in_poll: Cell::new(false),
         calls: Cell::new(0),
         cpu: Cell::new(Duration::ZERO),
         recorder: RefCell::new(recorder),
@@ -430,7 +448,10 @@ pub(crate) fn swap_task_topsql_tag(
 ) -> Option<TagSwapResult> {
     TASK.try_with(|t| {
         let prev = t.topsql_tag.replace(next);
-        let outgoing_slice = if record_slice {
+        // Only charge wall time when swapping inside an active poll; dropping a future
+        // on abort/cancellation/shutdown runs inside TASK.scope with `in_poll == false`
+        // and must not charge idle parked time as CPU wall.
+        let outgoing_slice = if record_slice && t.in_poll.get() {
             let now = Instant::now();
             let prev_start = t.topsql_slice_start.replace(now);
             Some((now.saturating_duration_since(prev_start), now))
@@ -449,9 +470,14 @@ pub(crate) fn swap_task_topsql_tag(
 pub(crate) fn take_current_task_tag_and_in_flight() -> Option<(Arc<TopSqlTagInner>, Duration)> {
     TASK.try_with(|t| {
         let tag = t.topsql_tag.borrow().clone()?;
-        let now = Instant::now();
-        let prev_start = t.topsql_slice_start.replace(now);
-        Some((tag, now.saturating_duration_since(prev_start)))
+        let in_flight = if t.in_poll.get() {
+            let now = Instant::now();
+            let prev_start = t.topsql_slice_start.replace(now);
+            now.saturating_duration_since(prev_start)
+        } else {
+            Duration::ZERO
+        };
+        Some((tag, in_flight))
     })
     .ok()
     .flatten()

@@ -50,6 +50,10 @@ static TOPSQL_CPU_ENABLED: AtomicBool = AtomicBool::new(false);
 /// discard stale pre-disable `CLOCK_THREAD_CPUTIME_ID` baselines before attributing new work.
 static ENABLE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
+/// Serializes `set_enabled` transitions so concurrent enable/disable calls cannot interleave.
+/// `is_enabled()` remains a lock-free single `Relaxed` load.
+static ENABLE_LOCK: Mutex<()> = Mutex::new(());
+
 static NEXT_TAG_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SHARD_IDX: AtomicUsize = AtomicUsize::new(0);
 
@@ -282,10 +286,28 @@ impl TopSqlTaskTag {
 
 /// RAII guard restoring the previous `TopSqlTaskTag` on the current instrumented task.
 ///
-/// Safe no-op outside an instrumented `ExecPool` task.
+/// Safe no-op outside an instrumented `ExecPool` task or when inactive (e.g. an in-place
+/// digest update on the same unsealed statement tag).
+#[must_use = "hold the TopSqlTagGuard for the scope of the attached tag/digest; dropping it immediately restores the previous tag"]
 pub struct TopSqlTagGuard {
     prev: Option<Arc<TopSqlTagInner>>,
     active: bool,
+}
+
+impl TopSqlTagGuard {
+    // glue: inactive no-op guard
+    fn inactive() -> Self {
+        Self {
+            prev: None,
+            active: false,
+        }
+    }
+
+    /// Reports whether dropping this guard will restore a previous tag.
+    // glue: guard state predicate (tests)
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
 }
 
 impl Drop for TopSqlTagGuard {
@@ -330,14 +352,14 @@ pub fn is_enabled() -> bool {
 
 /// Enable or disable Top SQL CPU window accounting.
 ///
-/// On `false -> true` transitions (and repeated `true` calls after `false`), bumps
-/// `ENABLE_EPOCH` so worker threads discard stale pre-disable `CLOCK_THREAD_CPUTIME_ID`
-/// baselines before attributing new work.
+/// Serialized by `ENABLE_LOCK` so concurrent enable/disable calls cannot interleave.
+/// On `false -> true` transitions, bumps `ENABLE_EPOCH` so worker threads discard stale
+/// pre-disable `CLOCK_THREAD_CPUTIME_ID` baselines before attributing new work.
 // glue: N9 D3 active toggle (called by SqlCpuCollector::do_register / do_unregister)
 pub fn set_enabled(enabled: bool) {
+    let _guard = ENABLE_LOCK.lock();
     if enabled {
-        let was = TOPSQL_CPU_ENABLED.load(Ordering::Acquire);
-        if !was {
+        if !TOPSQL_CPU_ENABLED.load(Ordering::Relaxed) {
             ENABLE_EPOCH.fetch_add(1, Ordering::AcqRel);
             TOPSQL_CPU_ENABLED.store(true, Ordering::Release);
         }
@@ -561,17 +583,19 @@ impl ThreadCpuWindow {
     }
 }
 
-/// Apportion `delta_cpu_ns` across `entries` (plus `other_wall_ns`) into `StmtCpuSink`s and
-/// the static `CPU_BUCKETS[shard_idx]`.
+/// Apportion `delta_cpu_ns` across `entries` (plus `other_wall_ns`) into `StmtCpuSink`s
+/// (when `credit_stmt_sink` is `true`) and the static `CPU_BUCKETS[shard_idx]`.
 ///
 /// MUST be called with no `CPU_WINDOW` `RefCell` borrow held and without accessing any
-/// `thread_local!` (safe to call from `Drop for ThreadCpuWindow`).
+/// `thread_local!`. On thread exit (`Drop for ThreadCpuWindow`), `credit_stmt_sink` is
+/// `false` so arbitrary higher-crate sinks are never invoked inside a TLS destructor.
 // glue: window apportionment
 fn apportion_and_commit(
     shard_idx: usize,
     entries: &mut Vec<WindowEntry>,
     other_wall_ns: u64,
     delta_cpu_ns: u64,
+    credit_stmt_sink: bool,
 ) {
     let tagged_wall: u64 = entries
         .iter()
@@ -594,7 +618,8 @@ fn apportion_and_commit(
             continue;
         }
         let tag = &entry.tag;
-        if !entry.stmt_credited
+        if credit_stmt_sink
+            && !entry.stmt_credited
             && !tag.sealed.load(Ordering::Acquire)
             && tag.account_stmt_cpu.load(Ordering::Relaxed)
             && let Some(sink) = tag.stmt_cpu_sink.as_ref()
@@ -623,7 +648,7 @@ fn apportion_and_commit(
 }
 
 impl Drop for ThreadCpuWindow {
-    // glue: thread-exit flush using only static LazyLock CPU_BUCKETS (no TLS access)
+    // glue: thread-exit flush using only static LazyLock CPU_BUCKETS (no TLS access, no external sink)
     fn drop(&mut self) {
         if self.entries.is_empty() || !is_enabled() || self.epoch != current_epoch() {
             self.entries.clear();
@@ -644,6 +669,7 @@ impl Drop for ThreadCpuWindow {
             &mut self.entries,
             self.other_wall_ns,
             delta_cpu_ns,
+            false,
         );
     }
 }
@@ -690,6 +716,7 @@ impl PendingFlush {
             &mut self.entries,
             self.other_wall,
             self.delta_cpu_ns,
+            true,
         );
         // Recycle the cleared Vec buffer back into TLS to avoid steady-state reallocations.
         let _ = CPU_WINDOW.try_with(|cell| {
@@ -838,10 +865,7 @@ pub fn attach_task_tag(tag: Option<TopSqlTaskTag>) -> TopSqlTagGuard {
     let next = tag.map(|t| t.inner);
     match replace_task_tag_raw(next) {
         Some(prev) => TopSqlTagGuard { prev, active: true },
-        None => TopSqlTagGuard {
-            prev: None,
-            active: false,
-        },
+        None => TopSqlTagGuard::inactive(),
     }
 }
 
@@ -858,23 +882,14 @@ pub fn current_task_tag() -> Option<TopSqlTaskTag> {
 }
 
 // glue: shared digest attach/fork helper for `attach_sql_digest` and `attach_sql_and_plan_digest`
-fn attach_digests_inner(sql_digest: SmallDigest, plan_digest: SmallDigest) {
+fn attach_digests_inner(sql_digest: SmallDigest, plan_digest: SmallDigest) -> TopSqlTagGuard {
     if sql_digest.is_empty() {
-        return;
+        return TopSqlTagGuard::inactive();
     }
+    // Require an existing process/sampling tag (`attach_process_info` / `attach_task_tag`)
+    // so sampling rate `< 100` is never bypassed and background tasks never leak a lazy tag.
     let Some(cur) = crate::slice::current_task_topsql_tag() else {
-        // Lazily attach if inside an instrumented task.
-        let inner = Arc::new(TopSqlTagInner::new(
-            0,
-            0,
-            None,
-            true,
-            1.0,
-            false,
-            (sql_digest, plan_digest),
-        ));
-        let _ = replace_task_tag_raw(Some(inner));
-        return;
+        return TopSqlTagGuard::inactive();
     };
 
     let sealed = cur.sealed.load(Ordering::Acquire);
@@ -891,33 +906,51 @@ fn attach_digests_inner(sql_digest: SmallDigest, plan_digest: SmallDigest) {
         }
     };
 
-    if !can_update_in_place {
+    if can_update_in_place {
+        TopSqlTagGuard::inactive()
+    } else {
         let sibling = Arc::new(cur.fork_with_digests((sql_digest, plan_digest)));
-        let _ = replace_task_tag_raw(Some(sibling));
+        match replace_task_tag_raw(Some(sibling)) {
+            Some(prev) => TopSqlTagGuard { prev, active: true },
+            None => TopSqlTagGuard::inactive(),
+        }
     }
 }
 
-/// Attach `sql_digest` to the current task's `TopSqlTaskTag`.
+/// Attach `sql_digest` to the current task's `TopSqlTaskTag`, returning a [`TopSqlTagGuard`].
 ///
+/// - **Precondition**: callers must establish process/sampling state on the task first via
+///   [`attach_process_info`] or [`attach_task_tag`]. If the task has no tag (or `sql_digest`
+///   is empty), this is a no-op returning an inactive guard (ensuring sampling rates `< 100`
+///   are never bypassed and background tasks cannot leak a tag).
 /// - If the task holds an unsealed tag whose `sql_digest` is empty or identical, updates it
-///   in place (preserving `tag_id` and child task sharing).
-/// - If the current tag is sealed or carries a different non-empty `sql_digest` (e.g. next
-///   statement in a multi-statement query), accounts the outgoing slice and installs an
-///   unsealed sibling tag with a fresh `tag_id` so the previous statement's buffered CPU is
-///   never misattributed.
-/// - If the task has no tag yet, lazily installs a sampled tag (weight `1.0`).
+///   in place (preserving `tag_id` and child task sharing) and returns an inactive guard so
+///   the user statement's labels live until the outer dispatch guard drops.
+/// - If the current tag is sealed or carries a different non-empty `sql_digest` (e.g. nested
+///   internal SQL inside a user statement, or the next statement in a multi-statement query),
+///   accounts the outgoing in-poll slice, installs an unsealed sibling tag with a fresh
+///   `tag_id`, and returns an **active** guard that restores the previous tag on drop
+///   (mirroring Go's `defer pprof.SetGoroutineLabels(ctx)` at `ExecuteInternal` /
+///   `ExecRestrictedSQL` boundaries).
 // go: pkg/util/topsql/collector/cpu.go CtxWithSQLDigest L2 (N9 D3 exception #116: task-local TopSqlTaskTag instead of Go pprof goroutine labels)
-pub fn attach_sql_digest(sql_digest: SmallDigest) {
-    attach_digests_inner(sql_digest, SmallDigest::EMPTY);
+pub fn attach_sql_digest(sql_digest: SmallDigest) -> TopSqlTagGuard {
+    attach_digests_inner(sql_digest, SmallDigest::EMPTY)
 }
 
-/// Attach `(sql_digest, plan_digest)` to the current task's `TopSqlTaskTag`.
+/// Attach `(sql_digest, plan_digest)` to the current task's `TopSqlTaskTag`, returning a
+/// [`TopSqlTagGuard`].
 ///
-/// Updates in place when the current tag is unsealed and matches `sql_digest` (or has an
-/// empty `sql_digest`), so already-spawned child tasks inherit the plan digest immediately.
+/// Follows the same precondition and guard lifecycle as [`attach_sql_digest`]: updates in
+/// place (returning an inactive guard) when the current tag is unsealed and matches
+/// `sql_digest` (or has an empty `sql_digest`), so already-spawned child tasks inherit the
+/// plan digest immediately; forks a sibling tag and returns an active restoring guard
+/// otherwise.
 // go: pkg/util/topsql/collector/cpu.go CtxWithSQLAndPlanDigest L2 (N9 D3 exception #116: task-local TopSqlTaskTag instead of Go pprof goroutine labels)
-pub fn attach_sql_and_plan_digest(sql_digest: SmallDigest, plan_digest: SmallDigest) {
-    attach_digests_inner(sql_digest, plan_digest);
+pub fn attach_sql_and_plan_digest(
+    sql_digest: SmallDigest,
+    plan_digest: SmallDigest,
+) -> TopSqlTagGuard {
+    attach_digests_inner(sql_digest, plan_digest)
 }
 
 /// Attach process/statement identity (`conn_id`, `sql_id`, weak `StmtCpuSink`, and
@@ -950,6 +983,12 @@ pub fn attach_process_info(
 /// Idempotent: calling more than once on the same statement tag is a no-op.
 /// Top SQL 1s buckets still receive the exact 10ms `CLOCK_THREAD_CPUTIME_ID` apportioned
 /// CPU on flush (zero double-counting).
+///
+/// Cross-thread boundary: only the calling worker's open window is tail-credited at seal
+/// time; under `Topology::Steal` (or on parallel plans whose HashJoin / IndexLookUp child
+/// tasks ran on other workers), each remote worker leaves at most one unflushed 10ms
+/// window uncredited to `Tidb_cpu_time` when sealed (those windows are still 100%
+/// captured into Top SQL 1s buckets when each worker flushes).
 // glue: N9 D3 zero-syscall statement tail credit & seal (spec §3.2)
 pub fn credit_current_stmt_tail_and_seal() {
     if !is_enabled() {
