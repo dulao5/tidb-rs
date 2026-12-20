@@ -217,7 +217,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 
 - `GetTextToLog(keepHint=true)`：已移植（`tidb_parser::normalize_keep_hint` 与词法器 `keepHint` 模式；不再是边界）。
 - `txnManager.OnStmtStart` 的事件名 `parser.Normalize(node.OriginalText(), ...)`：`Normalize` 已有，缺的是 Rust AST 节点上的 `OriginalText`（D02.2），事件名仍是语句种类（只进事务事件列表）。
-- `session.ExecuteStmt` 中按 SQL digest 打开优化器 debug trace 的 plan replayer 检查（`session.go:2052-2065`）与 Top SQL 注册：会话没有 plan replayer 句柄（未移植），Top SQL 是本块后续部分；debug trace 本身在规划器是 `blocked-by:D02.2`。
+- `session.ExecuteStmt` 中按 SQL digest 打开优化器 debug trace 的 plan replayer 检查（`session.go:2052-2065`）与 Top SQL 注册：会话没有 plan replayer 句柄（未移植），Top SQL 是本块后续部分；debug trace 本身在规划器是 `blocked-by:D14.3`。
 - `setOptionForTopSQL` 中的 `sc.KvExecCounter`（`select.go:1313-1315`，`kv.RPCInterceptor`）：Top SQL 的 KV 执行计数器尚未移植，继续留空。
 - runaway checker（N10）、悲观锁的 resource group tag（写路径）不变。`updatePrevStmt`（`SessionVars.PrevStmt`）已由 SL-3 移植（§5.5）。
 
