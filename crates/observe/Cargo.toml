@@ -16,11 +16,17 @@ tidb-memory = { workspace = true }
 # (SessionVars hooks), the datums of its reader.
 parking_lot = "0.12"
 tidb-execdetails = { workspace = true }
+tidb-kv = { workspace = true }
 tidb-sessionctx = { workspace = true }
 tidb-types = { workspace = true }
+# Background loops for Top SQL stmtstats aggregator / reporter (D14.3).
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 # The binary plan (tipb.ExplainData) and its serialization.
 tipb = { workspace = true }
 protobuf = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
 
 [lints]
 workspace = true

@@ -71,6 +71,18 @@ pub const CommitTSUpperBoundCheck: isize = 28;
 /// RPCInterceptor is interceptor.RPCInterceptor on Transaction or Snapshot, used to
 /// decorate additional logic before and after the underlying client-go RPC request.
 pub const RPCInterceptor: isize = 29;
+
+/// Opt-in hook invoked before each TiKV KV / Coprocessor RPC attempt with the target store
+/// address (`host:port`), mirroring Go `interceptor.RPCInterceptor` as used by Top SQL
+/// `KvExecCounter` (`pkg/util/topsql/stmtstats/kv_exec_count.go`).
+///
+/// Lives in `tidb-kv` (rank 5) so `tidb-sessionctx` (rank 7), `tidb-observe` (rank 10), and
+/// `tidb-store` (rank 11) can share the hook without circular dependencies.
+pub trait KvExecCounterHook: Send + Sync {
+    /// Record an RPC attempt targeting `target` (`host:port`).
+    // glue: Top SQL KvExecCounter RPC target hook
+    fn mark(&self, target: &str);
+}
 /// TableToColumnMaps is a map from tableID to a series of maps. The maps are needed when
 /// checking data consistency. Save them here to reduce redundant computations.
 pub const TableToColumnMaps: isize = 30;

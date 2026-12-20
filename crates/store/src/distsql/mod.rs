@@ -82,7 +82,7 @@ async fn select_impl(
         return Err(blocked("DEF.MPP", "distsql.Select with StoreType::TiFlash"));
     }
 
-    let ctx = with_sql_kv_exec_counter_interceptor(ctx);
+    let ctx = with_sql_kv_exec_counter_interceptor(ctx, dctx.kv_exec_counter.as_ref());
     let enable_collect_execution_info = tidb_base::config::get_global_config()
         .instance
         .enable_collect_execution_info
@@ -193,10 +193,13 @@ pub fn get_system_endian() -> tipb::Endian {
 
 /// WithSQLKvExecCounterInterceptor binds an interceptor for client-go to count the number of
 /// SQL executions of each TiKV (if any).
-///
-/// Top SQL (D14.2) is not recorded on tidb-rs (ROADMAP §3) and client-rust has no RPC
-/// interceptor, so this is a no-op returning the context unchanged.
-// go: WithSQLKvExecCounterInterceptor L2 (no-op: Top SQL not ported, ROADMAP §3)
-pub fn with_sql_kv_exec_counter_interceptor(ctx: &tidb_kv::Context) -> tidb_kv::Context {
-    ctx.clone()
+// go: WithSQLKvExecCounterInterceptor L1
+pub fn with_sql_kv_exec_counter_interceptor(
+    ctx: &tidb_kv::Context,
+    counter: Option<&Arc<dyn tidb_kv::option::KvExecCounterHook>>,
+) -> tidb_kv::Context {
+    match counter {
+        Some(hook) => ctx.with_rpc_interceptor(Some(Arc::clone(hook))),
+        None => ctx.clone(),
+    }
 }

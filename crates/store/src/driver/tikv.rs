@@ -569,6 +569,14 @@ impl KVTxn {
         self.snapshot.set_resource_group_tagger(tagger);
     }
 
+    // go-l3: ADR-0008 client-go txnkv/transaction KVTxn.SetRPCInterceptor
+    pub fn set_rpc_interceptor(
+        &mut self,
+        interceptor: Option<Arc<dyn tidb_kv::option::KvExecCounterHook>>,
+    ) {
+        self.snapshot.set_rpc_interceptor(interceptor);
+    }
+
     // go-l3: ADR-0008 client-go txnkv/transaction KVTxn.SetResourceGroupName
     pub fn set_resource_group_name(&mut self, name: String) {
         self.snapshot.set_resource_group_name(name);
@@ -727,6 +735,7 @@ struct SnapshotOptions {
     match_store_labels: Vec<metapb::StoreLabel>,
     resource_group_tag: Vec<u8>,
     resource_group_tagger: Option<Arc<ResourceGroupTagBuilder>>,
+    rpc_target_observer: Option<tikv_client::RpcTargetObserver>,
     read_replica_scope: String,
     request_source: RequestSource,
     scan_batch_size: isize,
@@ -754,6 +763,7 @@ impl Default for SnapshotOptions {
             match_store_labels: Vec::new(),
             resource_group_tag: Vec::new(),
             resource_group_tagger: None,
+            rpc_target_observer: None,
             read_replica_scope: String::new(),
             request_source: RequestSource::default(),
             // DefaultScanBatchSize
@@ -989,9 +999,14 @@ impl KVSnapshot {
         resource_group_tag: Vec<u8>,
     ) -> tikv_client::Snapshot {
         let options = Self::transaction_options_with_tag(o, resource_group_tag);
-        self.store
+        let mut snap = self
+            .store
             .client
-            .snapshot(Timestamp::from_version(o.version), options)
+            .snapshot(Timestamp::from_version(o.version), options);
+        if let Some(observer) = &o.rpc_target_observer {
+            snap.set_rpc_target_observer(Some(observer.clone()));
+        }
+        snap
     }
 
     /// Refuses snapshot options that `client-rust` cannot read faithfully (RC-check-TS and
@@ -1339,6 +1354,17 @@ impl KVSnapshot {
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetResourceGroupTagger
     pub fn set_resource_group_tagger(&self, tagger: Option<Arc<ResourceGroupTagBuilder>>) {
         self.opts.lock().resource_group_tagger = tagger;
+        self.invalidate();
+    }
+
+    // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetRPCInterceptor
+    pub fn set_rpc_interceptor(
+        &self,
+        interceptor: Option<Arc<dyn tidb_kv::option::KvExecCounterHook>>,
+    ) {
+        let observer = interceptor
+            .map(|hook| tikv_client::RpcTargetObserver::new(move |addr: &str| hook.mark(addr)));
+        self.opts.lock().rpc_target_observer = observer;
         self.invalidate();
     }
 

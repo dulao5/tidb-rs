@@ -46,6 +46,7 @@ fn texts(row: &[Datum]) -> Vec<String> {
 /// TestToDatum: the current and history rows.
 #[test]
 fn current_and_history_rows() {
+    let _topsql_lock = crate::TOPSQL_STATE_TEST_LOCK.lock();
     let _g = OPTS_LOCK.lock();
     let _o = Opts::set(1800, 24, 4096);
     let m = new_map();
@@ -143,6 +144,7 @@ fn current_and_history_rows() {
 /// The `digest` checker skips other digests and the evicted row.
 #[test]
 fn checker_and_evicted_row() {
+    let _topsql_lock = crate::TOPSQL_STATE_TEST_LOCK.lock();
     let _g = OPTS_LOCK.lock();
     let _o = Opts::set(1800, 24, 4096);
     let m = new_map();
@@ -193,6 +195,7 @@ fn checker_and_evicted_row() {
 /// TestAccessPrivilege: without PROCESS a user sees only the rows it ran.
 #[test]
 fn access_privilege() {
+    let _topsql_lock = crate::TOPSQL_STATE_TEST_LOCK.lock();
     let _g = OPTS_LOCK.lock();
     let _o = Opts::set(1800, 24, 4096);
     let m = new_map();
@@ -232,6 +235,7 @@ fn access_privilege() {
 /// `AVG_TIDB_CPU_TIME` gated on `tidb_enable_top_sql` per Owner ruling A1-strict).
 #[test]
 fn uncollected_columns() {
+    let _topsql_lock = crate::TOPSQL_STATE_TEST_LOCK.lock();
     let _g = OPTS_LOCK.lock();
     let _o = Opts::set(1800, 24, 4096);
     struct TopSqlRestore(bool);
@@ -309,6 +313,7 @@ fn commit_avg_timing_columns_average_over_commit_count() {
     use tidb_execdetails::clientgo::ExecDetails as TiKVExecDetails;
     use tidb_execdetails::execdetails::StmtExecDetails;
 
+    let _topsql_lock = crate::TOPSQL_STATE_TEST_LOCK.lock();
     let _g = OPTS_LOCK.lock();
     let _o = Opts::set(1800, 24, 4096);
     let cols = &[
@@ -413,6 +418,7 @@ fn avg_tikv_cpu_time_averages_over_exec_count() {
     use tidb_base::blocked::blocked_by;
     use tidb_execdetails::ppcpuusage::CPUUsages;
 
+    let _topsql_lock = crate::TOPSQL_STATE_TEST_LOCK.lock();
     let _g = OPTS_LOCK.lock();
     let _o = Opts::set(1800, 24, 4096);
     let cols = &[DigestStr, ExecCountStr, AvgTikvCPUTimeStr];
@@ -548,6 +554,7 @@ fn plan_column_decodes_the_sampled_plan() {
     use crate::stmtsummary::statement_summary::MaxEncodedPlanSizeInBytes;
     use std::sync::atomic::Ordering;
 
+    let _topsql_lock = crate::TOPSQL_STATE_TEST_LOCK.lock();
     let _g = OPTS_LOCK.lock();
     let _o = Opts::set(1800, 24, 4096);
     let read_plan = |li: &crate::stmtsummary::statement_summary::tests::TestLazyInfo| {
@@ -592,6 +599,7 @@ fn binary_plan_column_is_the_sampled_binary_plan() {
     use std::sync::atomic::Ordering;
     use tidb_base::blocked::{blocked, blocked_by};
 
+    let _topsql_lock = crate::TOPSQL_STATE_TEST_LOCK.lock();
     let _g = OPTS_LOCK.lock();
     let _o = Opts::set(1800, 24, 4096);
     let read = |li: &crate::stmtsummary::statement_summary::tests::TestLazyInfo| {
@@ -625,6 +633,7 @@ fn binary_plan_column_is_the_sampled_binary_plan() {
 
 #[test]
 fn memory_and_disk_columns_aggregate_and_merge_on_eviction() {
+    let _topsql_lock = crate::TOPSQL_STATE_TEST_LOCK.lock();
     let _g = OPTS_LOCK.lock();
     let _o = Opts::set(1800, 24, 4096);
     let m = new_map();
@@ -687,6 +696,7 @@ fn memory_and_disk_columns_aggregate_and_merge_on_eviction() {
 /// string `""` (not SQL `NULL`) for statements without plan hints (Go `reader.go:651`).
 #[test]
 fn plan_hint_column_returns_string_or_empty_not_null() {
+    let _topsql_lock = crate::TOPSQL_STATE_TEST_LOCK.lock();
     let _g = OPTS_LOCK.lock();
     let _o = Opts::set(1800, 24, 4096);
     let m = new_map();

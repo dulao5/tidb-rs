@@ -336,6 +336,17 @@ impl Transaction for TikvTxn {
                     self.kv_txn.set_resource_group_tagger(tagger.clone());
                 }
             }
+            o::RPCInterceptor => {
+                if let Some(hook) =
+                    val.downcast_ref::<Arc<dyn tidb_kv::option::KvExecCounterHook>>()
+                {
+                    self.kv_txn.set_rpc_interceptor(Some(Arc::clone(hook)));
+                } else if let Some(hook) =
+                    val.downcast_ref::<Option<Arc<dyn tidb_kv::option::KvExecCounterHook>>>()
+                {
+                    self.kv_txn.set_rpc_interceptor(hook.clone());
+                }
+            }
             o::SnapInterceptor => {
                 let interceptor =
                     assert_type::<Arc<dyn SnapshotInterceptor>>(&val, "SnapInterceptor");

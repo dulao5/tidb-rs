@@ -2596,6 +2596,7 @@ impl SessionCore {
                 session_alias: vars.session_alias.clone(),
                 exec_details: Arc::clone(&sc.sync_exec_details),
                 kv_exec_details: Some(Arc::clone(&self.sctx.kv_exec_details)),
+                kv_exec_counter: sc.kv_exec_counter(),
                 try_cop_lite_worker: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             })
         })
@@ -3779,6 +3780,7 @@ impl SessionContext for SubquerySessionCtx<'_> {
                 session_alias: vars.session_alias.clone(),
                 exec_details: Arc::clone(&sc.sync_exec_details),
                 kv_exec_details: Some(Arc::clone(&self.shared.kv_exec_details)),
+                kv_exec_counter: sc.kv_exec_counter(),
                 try_cop_lite_worker: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             })
         })
