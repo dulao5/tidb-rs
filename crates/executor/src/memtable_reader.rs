@@ -300,7 +300,7 @@ pub(crate) async fn fetch_cluster_topology(
 /// Lazy transaction activation (`sctx.activate_txn()`) and session context capture happen here,
 /// before `Executor::open`, because `open(&mut self, _ctx: &ExecCtx)` does not hold the session
 /// (N2).
-// go: executorBuilder.buildMemTable L2 (statements_summary, core 8 IS tables, and SM1-SM4 static/meta/privilege tables implemented; remaining memory tables blocked-by:D12.13)
+// go: executorBuilder.buildMemTable L2 (D12.13 IS/SM/RL/CSD, statements_summary v1, and D14.2 SLOW_QUERY / CLUSTER_SLOW_QUERY implemented; fallback catch-all for remaining D12.15 Prometheus metrics/inspection tables is defense in depth since precheck D06.6 and extractor D10.11 stop them first)
 pub async fn build_mem_table(
     sctx: &mut dyn SessionContext,
     v: &PhysicalMemTable,
@@ -992,8 +992,10 @@ pub async fn build_mem_table(
         }));
     }
 
-    // glue: blocked-by:D12.13 (the retrievers of the other memory tables)
-    Err(blocked("D12.13", "a memory table (buildMemTable)"))
+    // Defense in depth: precheck (D06.6) and extractor (D10.11) stop unported Prometheus
+    // metrics/inspection tables earlier; remaining 74 metrics_reader / inspection_* functions
+    // are tracked in follow-up block D12.15 (owner Option B, DM card 6050facb).
+    Err(blocked("D12.15", "a memory table (buildMemTable)"))
 }
 
 #[async_trait]
@@ -3897,5 +3899,77 @@ mod tests {
         assert!(log_r.get_runtime_stats().is_none());
         log_r.close().unwrap();
         assert!(log_r.retrieve(Some(&sc_log)).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn d1213_closeout_build_mem_table_routes_slow_query_to_d142_and_metrics_to_d1215() {
+        use tidb_parser::model::CIStr;
+        let mut sctx = crate::adapter::tests::MockSession::new(1);
+        for table_name in [TableSlowQuery, "slow_query"] {
+            let table = TableInfo {
+                name: CIStr::new(table_name),
+                ..Default::default()
+            };
+            let plan = PhysicalMemTable {
+                sp: tidb_planner::core::util::PhysicalSchemaProducer::default(),
+                db_name: CIStr::new("INFORMATION_SCHEMA"),
+                table: Arc::new(table),
+                columns: Vec::new(),
+                extractor: None,
+            };
+            assert!(
+                build_mem_table(&mut sctx, &plan).await.is_ok(),
+                "{table_name} must build SlowQueryRetriever in D14.2 O-3b"
+            );
+        }
+        for table_name in [ClusterTableSlowLog, "cluster_slow_query"] {
+            let table = TableInfo {
+                name: CIStr::new(table_name),
+                ..Default::default()
+            };
+            let plan = PhysicalMemTable {
+                sp: tidb_planner::core::util::PhysicalSchemaProducer::default(),
+                db_name: CIStr::new("INFORMATION_SCHEMA"),
+                table: Arc::new(table),
+                columns: Vec::new(),
+                extractor: None,
+            };
+            // Reaches SlowQuerySessionInput::from_session (which asks MockSession for an
+            // instance_addr), no longer stopping at any `blocked-by:*` boundary.
+            if let Err(err) = build_mem_table(&mut sctx, &plan).await {
+                assert_eq!(
+                    tidb_base::blocked::blocked_by(&err),
+                    None,
+                    "{table_name} must not be blocked in D14.2 O-3b: {err}"
+                );
+            }
+        }
+        for (table_name, expected_block) in [
+            ("INSPECTION_RULES", "D12.15"),
+            ("INSPECTION_SUMMARY", "D12.15"),
+            ("INSPECTION_RESULT", "D12.15"),
+            ("METRICS_SUMMARY", "D12.15"),
+        ] {
+            let table = TableInfo {
+                name: CIStr::new(table_name),
+                ..Default::default()
+            };
+            let plan = PhysicalMemTable {
+                sp: tidb_planner::core::util::PhysicalSchemaProducer::default(),
+                db_name: CIStr::new("INFORMATION_SCHEMA"),
+                table: Arc::new(table),
+                columns: Vec::new(),
+                extractor: None,
+            };
+            let err = match build_mem_table(&mut sctx, &plan).await {
+                Ok(_) => panic!("{table_name} should remain blocked"),
+                Err(err) => err,
+            };
+            assert_eq!(
+                tidb_base::blocked::blocked_by(&err),
+                Some(expected_block),
+                "{table_name}: {err}"
+            );
+        }
     }
 }
