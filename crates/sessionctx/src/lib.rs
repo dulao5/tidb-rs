@@ -13,6 +13,7 @@
 #![deny(unsafe_code)]
 
 pub mod context;
+pub mod cursor;
 pub mod debugtrace;
 pub mod distsql_ctx;
 pub mod errctx;

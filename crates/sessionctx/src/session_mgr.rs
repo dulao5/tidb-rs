@@ -97,8 +97,8 @@ pub struct ProcessInfo {
     pub resource_group_name: String,
     pub cur_txn_start_ts: u64,
     pub cur_txn_create_time: Option<SystemTime>,
-    /// Active server-side cursor start timestamps for `ReportMinStartTS` (Go `CursorTracker`).
-    pub cursor_start_ts: Vec<u64>,
+    /// Live per-session cursor tracker for `ReportMinStartTS` (Go `ProcessInfo.CursorTracker`).
+    pub cursor_tracker: Option<Arc<dyn crate::cursor::Tracker>>,
     pub expensive_log_time: AtomicUnixTime,
     pub expensive_txn_log_time: AtomicUnixTime,
     pub stmt_ctx: Option<Arc<StatementContext>>,
@@ -138,7 +138,7 @@ impl Default for ProcessInfo {
             resource_group_name: String::new(),
             cur_txn_start_ts: 0,
             cur_txn_create_time: None,
-            cursor_start_ts: Vec::new(),
+            cursor_tracker: None,
             expensive_log_time: AtomicUnixTime::none(),
             expensive_txn_log_time: AtomicUnixTime::none(),
             stmt_ctx: None,

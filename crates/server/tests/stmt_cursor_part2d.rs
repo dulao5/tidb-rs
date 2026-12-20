@@ -10,7 +10,7 @@
 //!   `SERVER_STATUS_CURSOR_EXISTS` (`0x40`) -> `SERVER_STATUS_LAST_ROW_SEND` (`0x80`) transitions,
 //!   exact-boundary and empty-result fetches, `1326` after exhaustion, `FOR_UPDATE`/`SCROLLABLE`
 //!   rejection, `maxFetchSize = 1024` clamping, and in-memory `MemTracker` accounting + OOM action
-//! - `tidb_enable_lazy_cursor_fetch` behaves as `OFF` (all cursors use eager fetch until D12.12)
+//! - `tidb_enable_lazy_cursor_fetch` streams detachable cursors lazily (`TryDetach`) and falls back to eager materialization when non-detachable
 //! - Binary parameter evaluation after `reset_context_of_stmt` (preserving `TypeContext` & warnings)
 //! - `COM_STMT_RESET` (clears active cursor + long data, returns OK, keeps statement reusable)
 //!   and `COM_STMT_CLOSE` (`< 4` bytes ignored, valid close silent, close error retains handle,
@@ -2404,5 +2404,428 @@ async fn cursor_execute_preserves_session_root_oom_action_8175() {
         fetch_err.code(),
         mysql::ErrSpCursorNotOpen as isize,
         "failed cursor open must leave statement registered without active cursor, got: {fetch_err}"
+    );
+}
+
+/// D12.12 Slice 5a: lazy cursor fetch (`tidb_enable_lazy_cursor_fetch = ON`) pulls chunks on
+/// demand during `COM_STMT_FETCH` without draining during `COM_STMT_EXECUTE`, and closes the
+/// detached result set on exhaustion or `COM_STMT_CLOSE`.
+#[tokio::test]
+async fn lazy_cursor_fetch_streams_chunks_on_demand_and_closes_on_stmt_close() {
+    use tidb_server::driver::TryDetachResult;
+
+    struct LazyDetachRs {
+        inner: CursorTestRs,
+        detach_calls: Arc<AtomicUsize>,
+        detached_closed: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ResultSet for LazyDetachRs {
+        fn new_chunk(&mut self) -> Result<Chunk, Error> {
+            self.inner.new_chunk()
+        }
+        async fn next(&mut self, ctx: &mut dyn QueryCtx, req: &mut Chunk) -> Result<(), Error> {
+            self.inner.next(ctx, req).await
+        }
+        async fn finish(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+            self.inner.finish(ctx).await
+        }
+        async fn close(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+            self.inner.close(ctx).await
+        }
+        fn is_closed(&self) -> bool {
+            self.inner.is_closed()
+        }
+        fn columns<'a>(&'a mut self, ctx: &dyn QueryCtx) -> Result<&'a [Info], Error> {
+            self.inner.columns(ctx)
+        }
+        fn field_types(&mut self, ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error> {
+            self.inner.field_types(ctx)
+        }
+        async fn try_detach(&mut self, _ctx: &mut dyn QueryCtx) -> Result<TryDetachResult, Error> {
+            self.detach_calls.fetch_add(1, Ordering::SeqCst);
+            let detached = CursorTestRs::new(
+                self.inner.batches.clone(),
+                Arc::clone(&self.inner.next_calls),
+                Arc::clone(&self.inner.fetch_notifies),
+                Arc::clone(&self.detached_closed),
+            );
+            Ok(TryDetachResult::Detached(Box::new(detached)))
+        }
+    }
+
+    struct LazyStmt {
+        inner: CursorTestStmt,
+        detach_calls: Arc<AtomicUsize>,
+        detached_closed: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl PreparedStatement for LazyStmt {
+        fn id(&self) -> u32 {
+            self.inner.id()
+        }
+        async fn execute(
+            &mut self,
+            _ctx: &mut dyn QueryCtx,
+            _args: Vec<BinaryParam>,
+        ) -> Result<Option<Box<dyn ResultSet>>, Error> {
+            let rs = LazyDetachRs {
+                inner: CursorTestRs::new(
+                    self.inner.batches.clone(),
+                    Arc::clone(&self.inner.next_calls),
+                    Arc::clone(&self.inner.fetch_notifies),
+                    Arc::clone(&self.inner.closed_flag),
+                ),
+                detach_calls: Arc::clone(&self.detach_calls),
+                detached_closed: Arc::clone(&self.detached_closed),
+            };
+            Ok(Some(Box::new(rs)))
+        }
+        fn append_param(
+            &mut self,
+            ctx: &dyn QueryCtx,
+            id: usize,
+            data: &[u8],
+        ) -> Result<(), Error> {
+            self.inner.append_param(ctx, id, data)
+        }
+        fn check_long_data_size(&self, ctx: &dyn QueryCtx) -> Result<(), Error> {
+            self.inner.check_long_data_size(ctx)
+        }
+        fn num_params(&self) -> usize {
+            self.inner.num_params()
+        }
+        fn bound_params(&self) -> &[Option<Vec<u8>>] {
+            self.inner.bound_params()
+        }
+        fn set_params_type(&mut self, t: Vec<u8>) {
+            self.inner.set_params_type(t)
+        }
+        fn get_params_type(&self) -> &[u8] {
+            self.inner.get_params_type()
+        }
+        fn store_result_set(&mut self, rs: Option<Box<dyn CursorResultSet>>) {
+            self.inner.store_result_set(rs)
+        }
+        fn get_result_set(&mut self) -> Option<&mut (dyn CursorResultSet + 'static)> {
+            self.inner.get_result_set()
+        }
+        fn take_result_set(&mut self) -> Option<Box<dyn CursorResultSet>> {
+            self.inner.take_result_set()
+        }
+        async fn reset(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+            self.inner.reset(ctx).await
+        }
+        async fn close(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+            self.inner.close(ctx).await
+        }
+        fn get_cursor_active(&self) -> bool {
+            self.inner.get_cursor_active()
+        }
+        fn set_cursor_active(&mut self, active: bool) {
+            self.inner.set_cursor_active(active)
+        }
+        fn store_row_container(&mut self, container: Option<Arc<CursorRowContainer>>) {
+            self.inner.store_row_container(container)
+        }
+        fn get_row_container(&self) -> Option<&Arc<CursorRowContainer>> {
+            self.inner.get_row_container()
+        }
+        fn sql(&self) -> &str {
+            self.inner.sql()
+        }
+    }
+
+    struct LazyCtx {
+        inner: CursorMockCtx,
+        detach_calls: Arc<AtomicUsize>,
+        detached_closed: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl QueryCtx for LazyCtx {
+        fn status(&self) -> u16 {
+            self.inner.status()
+        }
+        fn last_insert_id(&self) -> u64 {
+            self.inner.last_insert_id()
+        }
+        fn last_message(&self) -> String {
+            self.inner.last_message()
+        }
+        fn affected_rows(&self) -> u64 {
+            self.inner.affected_rows()
+        }
+        fn warnings(&self) -> Vec<SQLWarn> {
+            self.inner.warnings()
+        }
+        fn warning_count(&self) -> u16 {
+            self.inner.warning_count()
+        }
+        fn max_allowed_packet(&self) -> u64 {
+            self.inner.max_allowed_packet()
+        }
+        fn connection_id(&self) -> u64 {
+            2020
+        }
+        fn session_alias(&self) -> String {
+            self.inner.session_alias()
+        }
+        fn enable_redact_log(&self) -> String {
+            self.inner.enable_redact_log()
+        }
+        fn set_connection_status(&mut self, status: i32) {
+            self.inner.set_connection_status(status)
+        }
+        fn add_in_packet_bytes(&self, bytes: u64) {
+            self.inner.add_in_packet_bytes(bytes)
+        }
+        fn add_out_packet_bytes(&self, bytes: u64) {
+            self.inner.add_out_packet_bytes(bytes)
+        }
+        fn get_character_set_results(&mut self) -> Result<String, Error> {
+            self.inner.get_character_set_results()
+        }
+        fn get_character_set_client(&mut self) -> Result<String, Error> {
+            self.inner.get_character_set_client()
+        }
+        fn get_global_system_var(&self, name: &str) -> Result<String, Error> {
+            self.inner.get_global_system_var(name)
+        }
+        fn match_identity(&self, user: &str, host: &str) -> Result<(String, String), Error> {
+            self.inner.match_identity(user, host)
+        }
+        fn auth_plugin_for_user(&self, u: &str, h: &str) -> Result<String, Error> {
+            self.inner.auth_plugin_for_user(u, h)
+        }
+        async fn auth(
+            &mut self,
+            u: &UserIdentity,
+            a: &[u8],
+            s: &[u8],
+            unix: bool,
+        ) -> Result<(), Error> {
+            self.inner.auth(u, a, s, unix).await
+        }
+        fn auth_without_verification(&mut self, u: &UserIdentity) -> bool {
+            self.inner.auth_without_verification(u)
+        }
+        fn set_port(&mut self, port: &str) {
+            self.inner.set_port(port)
+        }
+        fn set_compression_level(&mut self, level: i32) {
+            self.inner.set_compression_level(level)
+        }
+        fn set_compression_algorithm(&mut self, alg: isize) {
+            self.inner.set_compression_algorithm(alg)
+        }
+        fn has_connection_admin_priv(&self) -> bool {
+            self.inner.has_connection_admin_priv()
+        }
+        fn set_client_capability(&mut self, cap: u32) {
+            self.inner.set_client_capability(cap)
+        }
+        fn set_collation(&mut self, co: i32) -> Result<(), Error> {
+            self.inner.set_collation(co)
+        }
+        fn set_session_manager(&mut self, sm: Option<Arc<dyn SessionManager>>) {
+            self.inner.set_session_manager(sm)
+        }
+        fn show_process(&self) -> Option<Arc<ProcessInfo>> {
+            self.inner.show_process()
+        }
+        fn sql_killer(&self) -> Arc<SqlKiller> {
+            self.inner.sql_killer()
+        }
+        fn parse(&mut self, sql: &str) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
+            self.inner.parse(sql)
+        }
+        async fn execute_stmt(
+            &mut self,
+            stmt: QueryStmt,
+        ) -> Result<Option<Box<dyn ResultSet>>, Error> {
+            self.inner.execute_stmt(stmt).await
+        }
+        fn close(&mut self) -> Result<(), Error> {
+            self.inner.close()
+        }
+        async fn prepare(&mut self, sql: &str) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+            self.inner.next_id += 1;
+            let id = self.inner.next_id;
+            let col = Info {
+                name: "v".to_owned(),
+                org_name: "v".to_owned(),
+                column_length: 20,
+                charset: 63,
+                tp: mysql::TypeLonglong,
+                ..Info::default()
+            };
+            self.inner.stmts.insert(
+                id,
+                Box::new(LazyStmt {
+                    inner: CursorTestStmt {
+                        id,
+                        sql: sql.to_owned(),
+                        batches: self.inner.batches.clone(),
+                        next_calls: Arc::clone(&self.inner.next_calls),
+                        fetch_notifies: Arc::clone(&self.inner.fetch_notifies),
+                        closed_flag: Arc::clone(&self.inner.closed_flag),
+                        fail_close_once: Arc::clone(&self.inner.fail_close_once),
+                        rs: None,
+                        rc: None,
+                        cursor_active: false,
+                    },
+                    detach_calls: Arc::clone(&self.detach_calls),
+                    detached_closed: Arc::clone(&self.detached_closed),
+                }),
+            );
+            Ok((id, vec![col], Vec::new()))
+        }
+        fn get_statement(&self, stmt_id: u32) -> Option<&dyn PreparedStatement> {
+            self.inner.get_statement(stmt_id)
+        }
+        fn take_statement(&mut self, stmt_id: u32) -> Option<Box<dyn PreparedStatement>> {
+            self.inner.take_statement(stmt_id)
+        }
+        fn put_statement(&mut self, stmt: Box<dyn PreparedStatement>) {
+            self.inner.put_statement(stmt);
+        }
+        fn set_status_flag(&mut self, flag: u16, on: bool) {
+            self.inner.set_status_flag(flag, on);
+        }
+        fn enable_lazy_cursor_fetch(&self) -> bool {
+            true
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
+    let next_calls = Arc::new(AtomicUsize::new(0));
+    let detach_calls = Arc::new(AtomicUsize::new(0));
+    let orig_closed = Arc::new(AtomicBool::new(false));
+    let detached_closed = Arc::new(AtomicBool::new(false));
+    let ctx = LazyCtx {
+        inner: CursorMockCtx {
+            status: mysql::ServerStatusAutocommit,
+            killer: SqlKiller::new(),
+            stmts: HashMap::new(),
+            next_id: 0,
+            batches: vec![vec![10, 20, 30], vec![40]],
+            next_calls: Arc::clone(&next_calls),
+            fetch_notifies: Arc::new(AtomicUsize::new(0)),
+            closed_flag: Arc::clone(&orig_closed),
+            fail_close_once: Arc::new(AtomicBool::new(false)),
+            mem_root: None,
+        },
+        detach_calls: Arc::clone(&detach_calls),
+        detached_closed: Arc::clone(&detached_closed),
+    };
+    let (mut client, server) = tokio::io::duplex(16 * 1024);
+    let mut cc = ClientConn::new(2020);
+    cc.set_capability(cap);
+    cc.set_conn(BufferedReadConn::new(server));
+    cc.set_ctx(Some(Box::new(ctx)));
+    let task = tokio::spawn(async move {
+        cc.run().await;
+    });
+
+    let (stmt_id, _, _) = prepare_on_wire(&mut client, b"SELECT v FROM t", true).await;
+    send_pkt(
+        &mut client,
+        0,
+        &build_stmt_execute(stmt_id, mysql::CursorTypeReadOnly as u8, &[], None),
+    )
+    .await;
+    let _ = recv_pkt(&mut client).await; // col count
+    let _ = recv_pkt(&mut client).await; // col def
+    let (_, eof0) = recv_pkt(&mut client).await;
+    assert_ne!(
+        parse_eof_status(&eof0, true) & mysql::ServerStatusCursorExists,
+        0
+    );
+    assert_eq!(detach_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        next_calls.load(Ordering::SeqCst),
+        0,
+        "lazy cursor EXECUTE must NOT drain rows eagerly"
+    );
+    assert!(
+        !orig_closed.load(Ordering::SeqCst),
+        "lazy cursor EXECUTE must not close original ResultSet after detach"
+    );
+    assert!(!detached_closed.load(Ordering::SeqCst));
+
+    // Fetch 1 row: pulls batch 1 ([10, 20, 30]) lazily and returns 10.
+    send_pkt(&mut client, 0, &build_stmt_fetch(stmt_id, 1)).await;
+    let (_, r1) = recv_pkt(&mut client).await;
+    assert_eq!(i64::from_le_bytes(r1[2..10].try_into().unwrap()), 10);
+    let (_, eof1) = recv_pkt(&mut client).await;
+    assert_ne!(
+        parse_eof_status(&eof1, true) & mysql::ServerStatusCursorExists,
+        0
+    );
+    assert_eq!(next_calls.load(Ordering::SeqCst), 1);
+
+    // Fetch 1 more row: served purely from cached batch 1 (20), still 1 next() call.
+    send_pkt(&mut client, 0, &build_stmt_fetch(stmt_id, 1)).await;
+    let (_, r2) = recv_pkt(&mut client).await;
+    assert_eq!(i64::from_le_bytes(r2[2..10].try_into().unwrap()), 20);
+    let (_, eof2) = recv_pkt(&mut client).await;
+    assert_ne!(
+        parse_eof_status(&eof2, true) & mysql::ServerStatusCursorExists,
+        0
+    );
+    assert_eq!(next_calls.load(Ordering::SeqCst), 1);
+
+    // Fetch 1 more row (30): exhausts batch 1 and advances iterator into batch 2 ([40]).
+    send_pkt(&mut client, 0, &build_stmt_fetch(stmt_id, 1)).await;
+    let (_, r3) = recv_pkt(&mut client).await;
+    assert_eq!(i64::from_le_bytes(r3[2..10].try_into().unwrap()), 30);
+    let (_, eof3) = recv_pkt(&mut client).await;
+    assert_ne!(
+        parse_eof_status(&eof3, true) & mysql::ServerStatusCursorExists,
+        0
+    );
+    assert_eq!(next_calls.load(Ordering::SeqCst), 2);
+
+    // Fetch 2 rows: emits 40 from batch 2, pulls EOF chunk, emits LAST_ROW_SEND, closes detached RS.
+    send_pkt(&mut client, 0, &build_stmt_fetch(stmt_id, 2)).await;
+    let (_, r4) = recv_pkt(&mut client).await;
+    assert_eq!(i64::from_le_bytes(r4[2..10].try_into().unwrap()), 40);
+    let (_, eof4) = recv_pkt(&mut client).await;
+    let s4 = parse_eof_status(&eof4, true);
+    assert_eq!(s4 & mysql::ServerStatusCursorExists, 0);
+    assert_ne!(s4 & mysql::ServerStatusLastRowSend, 0);
+    assert_eq!(next_calls.load(Ordering::SeqCst), 3);
+    assert!(detached_closed.load(Ordering::SeqCst));
+
+    // Re-execute and close mid-stream via COM_STMT_CLOSE -> detached RS must be closed.
+    detached_closed.store(false, Ordering::SeqCst);
+    send_pkt(
+        &mut client,
+        0,
+        &build_stmt_execute(stmt_id, mysql::CursorTypeReadOnly as u8, &[], None),
+    )
+    .await;
+    let _ = recv_pkt(&mut client).await;
+    let _ = recv_pkt(&mut client).await;
+    let _ = recv_pkt(&mut client).await;
+    assert!(!detached_closed.load(Ordering::SeqCst));
+
+    let mut close_pkt = vec![mysql::ComStmtClose];
+    close_pkt.extend_from_slice(&stmt_id.to_le_bytes());
+    send_pkt(&mut client, 0, &close_pkt).await;
+    send_pkt(&mut client, 0, &[mysql::ComQuit]).await;
+    task.await.unwrap();
+    assert!(
+        detached_closed.load(Ordering::SeqCst),
+        "COM_STMT_CLOSE mid-stream must close detached lazy cursor ResultSet"
     );
 }

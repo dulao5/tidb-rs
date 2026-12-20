@@ -40,6 +40,39 @@ pub fn detach(original_executor: &dyn Executor) -> Option<Box<dyn Executor>> {
     Some(new_executor)
 }
 
+/// Recursively checks whether every node in `e`'s executor tree supports detaching.
+// glue: phase-1 check ensuring detach_opened leaves the original tree untouched on failure
+pub fn can_detach_tree(e: &dyn Executor) -> bool {
+    if !e.can_detach() {
+        return false;
+    }
+    e.all_children().iter().all(|c| can_detach_tree(c.as_ref()))
+}
+
+/// 2-phase detach for an already-opened executor tree (`recordSet.TryDetach`): verifies the
+/// entire tree is detachable first, then transfers owned open streams (`result_handler`,
+/// `result`, `IndexLookUp` channels) into the detached tree with zero duplicate DistSQL RPCs.
+// glue: 2-phase opened-tree counterpart of Detach for owned Rust DistSQL streams
+pub fn detach_opened(original_executor: &mut dyn Executor) -> Option<Box<dyn Executor>> {
+    if !can_detach_tree(original_executor) {
+        return None;
+    }
+    detach_opened_unchecked(original_executor)
+}
+
+// glue: recursive phase-2 transfer after can_detach_tree returned true
+fn detach_opened_unchecked(original_executor: &mut dyn Executor) -> Option<Box<dyn Executor>> {
+    let mut new_executor = original_executor.detach_opened()?;
+    let children = original_executor.all_children_mut();
+    let mut new_children = Vec::with_capacity(children.len());
+    for child in children {
+        let detached = detach_opened_unchecked(child.as_mut())?;
+        new_children.push(detached);
+    }
+    new_executor.set_all_children(new_children);
+    Some(new_executor)
+}
+
 /// `tableReaderExecutorContext.Detach`: detaches the table reader's execution context from
 /// the session. Under N2 (`M-CTX`) the expression context is already a static snapshot, so
 /// this detaches `dctx`, `rctx`, and `build_pb_ctx` and clones the shared handles.
@@ -106,7 +139,22 @@ pub fn selection_executor_context_detach() -> Option<()> {
 /// `TableReaderExecutor.Detach`: detaches the table reader from the session context.
 // go: TableReaderExecutor.Detach L1
 pub fn table_reader_executor_detach(e: &TableReaderExecutor) -> Option<Box<dyn Executor>> {
-    let new_exec = TableReaderExecutor {
+    Some(Box::new(table_reader_executor_detach_struct(e)))
+}
+
+/// Phase-2 detach for an already-opened `TableReaderExecutor`, transferring `result_handler`.
+// glue: transfers owned TableResultHandler without re-opening DistSQL
+pub fn table_reader_executor_detach_opened(
+    e: &mut TableReaderExecutor,
+) -> Option<Box<dyn Executor>> {
+    let mut new_exec = table_reader_executor_detach_struct(e);
+    new_exec.result_handler = e.result_handler.take();
+    Some(Box::new(new_exec))
+}
+
+// glue: shared TableReaderExecutor detached clone helper
+fn table_reader_executor_detach_struct(e: &TableReaderExecutor) -> TableReaderExecutor {
+    TableReaderExecutor {
         ctx: table_reader_executor_context_detach(&e.ctx),
         base: e.base.clone_without_children(),
         index_usage_reporter: e.index_usage_reporter.clone(),
@@ -139,14 +187,28 @@ pub fn table_reader_executor_detach(e: &TableReaderExecutor) -> Option<Box<dyn E
         virtual_column_ret_field_types: e.virtual_column_ret_field_types.clone(),
         batch_cop: e.batch_cop,
         dummy: e.dummy,
-    };
-    Some(Box::new(new_exec))
+    }
 }
 
 /// `IndexReaderExecutor.Detach`: detaches the index reader from the session context.
 // go: IndexReaderExecutor.Detach L1
 pub fn index_reader_executor_detach(e: &IndexReaderExecutor) -> Option<Box<dyn Executor>> {
-    let new_exec = IndexReaderExecutor {
+    Some(Box::new(index_reader_executor_detach_struct(e)))
+}
+
+/// Phase-2 detach for an already-opened `IndexReaderExecutor`, transferring `result`.
+// glue: transfers owned SelectResult without re-opening DistSQL
+pub fn index_reader_executor_detach_opened(
+    e: &mut IndexReaderExecutor,
+) -> Option<Box<dyn Executor>> {
+    let mut new_exec = index_reader_executor_detach_struct(e);
+    new_exec.result = e.result.take();
+    Some(Box::new(new_exec))
+}
+
+// glue: shared IndexReaderExecutor detached clone helper
+fn index_reader_executor_detach_struct(e: &IndexReaderExecutor) -> IndexReaderExecutor {
+    IndexReaderExecutor {
         ctx: index_reader_executor_context_detach(&e.ctx),
         base: e.base.clone_without_children(),
         index_usage_reporter: e.index_usage_reporter.clone(),
@@ -180,14 +242,34 @@ pub fn index_reader_executor_detach(e: &IndexReaderExecutor) -> Option<Box<dyn E
         mem_tracker: e.mem_tracker.as_ref().map(Arc::clone),
         select_result_hook: e.select_result_hook.clone(),
         dummy: e.dummy,
-    };
-    Some(Box::new(new_exec))
+    }
 }
 
 /// `IndexLookUpExecutor.Detach`: detaches the index lookup executor from the session context.
 // go: IndexLookUpExecutor.Detach L1
 pub fn index_look_up_executor_detach(e: &IndexLookUpExecutor) -> Option<Box<dyn Executor>> {
-    let new_exec = IndexLookUpExecutor {
+    Some(Box::new(index_look_up_executor_detach_struct(e)))
+}
+
+/// Phase-2 detach for an already-opened `IndexLookUpExecutor`, transferring live worker channels.
+// glue: transfers owned IndexLookUp channels/worker handles without re-opening DistSQL
+pub fn index_look_up_executor_detach_opened(
+    e: &mut IndexLookUpExecutor,
+) -> Option<Box<dyn Executor>> {
+    let mut new_exec = index_look_up_executor_detach_struct(e);
+    new_exec.finished_tx = e.finished_tx.take();
+    new_exec.result_rx = e.result_rx.take();
+    new_exec.result_curr = e.result_curr.take();
+    new_exec.idx_worker_handle = e.idx_worker_handle.take();
+    new_exec.tbl_worker_handles = std::mem::take(&mut e.tbl_worker_handles);
+    new_exec.worker_started = std::mem::take(&mut e.worker_started);
+    new_exec.stats = e.stats.take();
+    Some(Box::new(new_exec))
+}
+
+// glue: shared IndexLookUpExecutor detached clone helper
+fn index_look_up_executor_detach_struct(e: &IndexLookUpExecutor) -> IndexLookUpExecutor {
+    IndexLookUpExecutor {
         ctx: index_look_up_executor_context_detach(&e.ctx),
         base: e.base.clone_without_children(),
         index_usage_reporter: e.index_usage_reporter.clone(),
@@ -238,8 +320,7 @@ pub fn index_look_up_executor_detach(e: &IndexLookUpExecutor) -> Option<Box<dyn 
         select_result_hook: e.select_result_hook.clone(),
         dummy: e.dummy,
         index_look_up_push_down: e.index_look_up_push_down,
-    };
-    Some(Box::new(new_exec))
+    }
 }
 
 /// `ProjectionExec.Detach` (D12.2, VS1-35).

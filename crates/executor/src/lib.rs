@@ -87,6 +87,7 @@ pub mod shuffle;
 pub mod simple;
 pub(crate) mod sleep;
 pub mod sortexec;
+pub mod staticrecordset;
 pub mod stmtsummary;
 pub mod table_reader;
 #[cfg(any(test, feature = "test-util"))]
