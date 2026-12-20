@@ -292,6 +292,7 @@ fn get_select_plan(p: &PhysicalPlanRef) -> Option<PhysicalPlanRef> {
         | PhysicalKind::Deallocate
         | PhysicalKind::DDL
         | PhysicalKind::ShowNextRowID
+        | PhysicalKind::Trace
         | PhysicalKind::ShowDDL
         | PhysicalKind::ShowDDLJobQueries
         | PhysicalKind::ShowDDLJobQueriesWithRange

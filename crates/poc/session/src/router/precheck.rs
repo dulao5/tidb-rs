@@ -28,6 +28,11 @@ pub(super) fn query_of(stmt: &Stmt, allow_params: bool) -> Option<QueryStmt<'_>>
             Stmt::SetOpr(set) => Some(QueryStmt::SetOpr(set)),
             _ => None,
         },
+        Stmt::Trace(trace) if !allow_params => match &trace.stmt {
+            Stmt::Select(sel) => Some(QueryStmt::Select(sel)),
+            Stmt::SetOpr(set) => Some(QueryStmt::SetOpr(set)),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -395,6 +400,7 @@ pub(super) fn check_prepared_inner_stmt(stmt: &Stmt, current_db: &str) -> Result
         Stmt::Show(show) => show_precheck(show, true, current_db),
         Stmt::Admin(admin) => admin_precheck(admin, true),
         Stmt::Explain(ex) => check_prepared_inner_stmt(&ex.stmt, current_db),
+        Stmt::Trace(tr) => check_prepared_inner_stmt(&tr.stmt, current_db),
         _ => Ok(()),
     }
 }

@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tidb_base::gostd::json::{append_string, format_float};
+use tidb_base::gostd::json::{append_string_opts, format_float};
 
 /// `json.UnsupportedValueError` for a NaN or infinite float (`json: unsupported value: NaN`).
 #[derive(Clone, Debug, PartialEq)]
@@ -107,13 +107,13 @@ impl PlanTrace {
     /// The JSON object (`json:"type"`, `"property"`, `"info"`, `"children"`, `"id"`,
     /// `"cost"`, `"selected"`; `Children` is `json:"-"`).
     // go-std: encoding/json.structEncoder L2 (PlanTrace's tags)
-    fn write_fields(&self, out: &mut String) -> JsonResult {
+    fn write_fields(&self, out: &mut String, escape_html: bool) -> JsonResult {
         out.push_str("\"type\":");
-        append_string(out, &self.tp);
+        append_string_opts(out, &self.tp, escape_html);
         out.push_str(",\"property\":");
-        append_string(out, &self.proper_type);
+        append_string_opts(out, &self.proper_type, escape_html);
         out.push_str(",\"info\":");
-        append_string(out, &self.explain_info);
+        append_string_opts(out, &self.explain_info, escape_html);
         out.push_str(",\"children\":");
         json_slice(out, self.children_id.as_deref(), |out, id| {
             json_int(out, *id);
@@ -132,14 +132,14 @@ impl PlanTrace {
     // go-std: encoding/json.Marshal L2 (PlanTrace)
     pub fn marshal_json(&self) -> Result<String, UnsupportedValueError> {
         let mut out = String::new();
-        self.write(&mut out)?;
+        self.write(&mut out, true)?;
         Ok(out)
     }
 
     // go-std: encoding/json.structEncoder L2 (PlanTrace)
-    fn write(&self, out: &mut String) -> JsonResult {
+    fn write(&self, out: &mut String, escape_html: bool) -> JsonResult {
         out.push('{');
-        self.write_fields(out)?;
+        self.write_fields(out, escape_html)?;
         out.push('}');
         Ok(())
     }
@@ -239,19 +239,19 @@ impl LogicalOptimizeTracer {
     // go-std: encoding/json.structEncoder L2 (LogicalOptimizeTracer's tags)
     pub fn marshal_json(&self) -> Result<String, UnsupportedValueError> {
         let mut out = String::new();
-        self.write(&mut out)?;
+        self.write(&mut out, true)?;
         Ok(out)
     }
 
     // go-std: encoding/json.structEncoder L2 (LogicalOptimizeTracer)
-    fn write(&self, out: &mut String) -> JsonResult {
+    fn write(&self, out: &mut String, escape_html: bool) -> JsonResult {
         out.push_str("{\"final\":");
         json_slice(out, self.final_logical_plan.as_deref(), |out, p| {
-            p.write(out)
+            p.write(out, escape_html)
         })?;
         out.push_str(",\"steps\":");
         let steps = self.steps();
-        json_slice(out, steps.as_deref(), |out, r| r.write(out))?;
+        json_slice(out, steps.as_deref(), |out, r| r.write(out, escape_html))?;
         out.push('}');
         Ok(())
     }
@@ -269,14 +269,14 @@ pub struct LogicalRuleOptimizeTracer {
 
 impl LogicalRuleOptimizeTracer {
     // go-std: encoding/json.structEncoder L2 (LogicalRuleOptimizeTracer's tags)
-    fn write(&self, out: &mut String) -> JsonResult {
+    fn write(&self, out: &mut String, escape_html: bool) -> JsonResult {
         out.push_str("{\"name\":");
-        append_string(out, &self.rule_name);
+        append_string_opts(out, &self.rule_name, escape_html);
         out.push_str(",\"before\":");
-        json_slice(out, Some(&self.before), |out, p| p.write(out))?;
+        json_slice(out, Some(&self.before), |out, p| p.write(out, escape_html))?;
         out.push_str(",\"steps\":");
         json_slice(out, Some(&self.steps), |out, s| {
-            s.write(out);
+            s.write(out, escape_html);
             Ok(())
         })?;
         out.push_str(",\"index\":");
@@ -314,13 +314,13 @@ pub struct LogicalRuleOptimizeTraceStep {
 
 impl LogicalRuleOptimizeTraceStep {
     // go-std: encoding/json.structEncoder L2 (LogicalRuleOptimizeTraceStep's tags)
-    fn write(&self, out: &mut String) {
+    fn write(&self, out: &mut String, escape_html: bool) {
         out.push_str("{\"action\":");
-        append_string(out, &self.action);
+        append_string_opts(out, &self.action, escape_html);
         out.push_str(",\"reason\":");
-        append_string(out, &self.reason);
+        append_string_opts(out, &self.reason, escape_html);
         out.push_str(",\"type\":");
-        append_string(out, &self.tp);
+        append_string_opts(out, &self.tp, escape_html);
         out.push_str(",\"id\":");
         json_int(out, self.id);
         out.push_str(",\"index\":");
@@ -374,17 +374,45 @@ impl CETraceRecord {
     /// `json.Marshal(rec)` (`TableID` is `json:"-"`).
     // go-std: encoding/json.structEncoder L2 (CETraceRecord's tags)
     pub fn marshal_json(&self) -> String {
-        let mut out = String::from("{\"table_name\":");
-        append_string(&mut out, &self.table_name);
+        let mut out = String::new();
+        self.write(&mut out, true);
+        out
+    }
+
+    // glue: shared JSON writer for CETraceRecord with configurable escape_html
+    fn write(&self, out: &mut String, escape_html: bool) {
+        out.push_str("{\"table_name\":");
+        append_string_opts(out, &self.table_name, escape_html);
         out.push_str(",\"type\":");
-        append_string(&mut out, &self.tp);
+        append_string_opts(out, &self.tp, escape_html);
         out.push_str(",\"expr\":");
-        append_string(&mut out, &self.expr);
+        append_string_opts(out, &self.expr, escape_html);
         out.push_str(",\"row_count\":");
         out.push_str(&self.row_count.to_string());
         out.push('}');
-        out
     }
+}
+
+/// Encodes `Option<&[CETraceRecord]>` like Go's `json.NewEncoder` with `SetEscapeHTML(false)`
+/// (including the trailing `\n`; `None` encodes as `"null\n"`).
+// glue: Go json.NewEncoder(SetEscapeHTML(false)).Encode for CETraceRecord slice
+pub fn encode_ce_trace_no_escape_html(records: Option<&[CETraceRecord]>) -> String {
+    let mut out = String::new();
+    match records {
+        None => out.push_str("null"),
+        Some(slice) => {
+            out.push('[');
+            for (i, rec) in slice.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                rec.write(&mut out, false);
+            }
+            out.push(']');
+        }
+    }
+    out.push('\n');
+    out
 }
 
 /// `DedupCETrace` deduplicate a slice of `*CETraceRecord` and return the deduplicated slice
@@ -474,12 +502,12 @@ impl PhysicalOptimizeTracer {
     // go-std: encoding/json.structEncoder L2 (PhysicalOptimizeTracer's tags)
     pub fn marshal_json(&self) -> Result<String, UnsupportedValueError> {
         let mut out = String::new();
-        self.write(&mut out)?;
+        self.write(&mut out, true)?;
         Ok(out)
     }
 
     // go-std: encoding/json.structEncoder L2 (PhysicalOptimizeTracer; map keys sorted, int keys as strings)
-    fn write(&self, out: &mut String) -> JsonResult {
+    fn write(&self, out: &mut String, escape_html: bool) -> JsonResult {
         out.push_str("{\"costs\":");
         match &self.physical_plan_cost_details {
             None => out.push_str("null"),
@@ -489,9 +517,9 @@ impl PhysicalOptimizeTracer {
                     if i > 0 {
                         out.push(',');
                     }
-                    append_string(out, k);
+                    append_string_opts(out, k, escape_html);
                     out.push(':');
-                    v.write(out)?;
+                    v.write(out, escape_html)?;
                 }
                 out.push('}');
             }
@@ -508,15 +536,17 @@ impl PhysicalOptimizeTracer {
                     if i > 0 {
                         out.push(',');
                     }
-                    append_string(out, k);
+                    append_string_opts(out, k, escape_html);
                     out.push(':');
-                    v.write(out)?;
+                    v.write(out, escape_html)?;
                 }
                 out.push('}');
             }
         }
         out.push_str(",\"final\":");
-        json_slice(out, self.final_.as_deref(), |out, p| p.write(out))?;
+        json_slice(out, self.final_.as_deref(), |out, p| {
+            p.write(out, escape_html)
+        })?;
         out.push('}');
         Ok(())
     }
@@ -532,14 +562,14 @@ pub struct CandidatePlanTrace {
 
 impl CandidatePlanTrace {
     // go-std: encoding/json.structEncoder L2 (CandidatePlanTrace: embedded *PlanTrace promoted)
-    fn write(&self, out: &mut String) -> JsonResult {
+    fn write(&self, out: &mut String, escape_html: bool) -> JsonResult {
         out.push('{');
         if let Some(p) = &self.plan_trace {
-            p.write_fields(out)?;
+            p.write_fields(out, escape_html)?;
             out.push(',');
         }
         out.push_str("\"mapping\":");
-        append_string(out, &self.mapping_logical_plan);
+        append_string_opts(out, &self.mapping_logical_plan, escape_html);
         out.push('}');
         Ok(())
     }
@@ -581,22 +611,41 @@ impl OptimizeTracer {
     /// `json.Marshal(tracer)`: `{"logical":…,"physical":…,"final":…,"isFastPlan":…}`.
     // go-std: encoding/json.structEncoder L2 (OptimizeTracer's tags)
     pub fn marshal_json(&self) -> Result<String, UnsupportedValueError> {
-        let mut out = String::from("{\"logical\":");
+        let mut out = String::new();
+        self.write(&mut out, true)?;
+        Ok(out)
+    }
+
+    /// Encodes `self` like Go's `json.NewEncoder` with `SetEscapeHTML(false)` (including the
+    /// trailing `\n`; preserves `<`, `>`, `&` unescaped while still escaping U+2028/U+2029).
+    // glue: Go json.NewEncoder(SetEscapeHTML(false)).Encode for OptimizeTracer
+    pub fn encode_json_no_escape_html(&self) -> Result<String, UnsupportedValueError> {
+        let mut out = String::new();
+        self.write(&mut out, false)?;
+        out.push('\n');
+        Ok(out)
+    }
+
+    // glue: shared JSON writer for OptimizeTracer with configurable escape_html
+    fn write(&self, out: &mut String, escape_html: bool) -> JsonResult {
+        out.push_str("{\"logical\":");
         match &self.logical {
             None => out.push_str("null"),
-            Some(l) => l.write(&mut out)?,
+            Some(l) => l.write(out, escape_html)?,
         }
         out.push_str(",\"physical\":");
         match &self.physical {
             None => out.push_str("null"),
-            Some(p) => p.write(&mut out)?,
+            Some(p) => p.write(out, escape_html)?,
         }
         out.push_str(",\"final\":");
-        json_slice(&mut out, self.final_plan.as_deref(), |out, p| p.write(out))?;
+        json_slice(out, self.final_plan.as_deref(), |out, p| {
+            p.write(out, escape_html)
+        })?;
         out.push_str(",\"isFastPlan\":");
         out.push_str(if self.is_fast_plan { "true" } else { "false" });
         out.push('}');
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -611,11 +660,11 @@ pub enum CostParam {
 
 impl CostParam {
     // go-std: encoding/json.encodeState.reflectValue L2 (the dynamic types the planner records)
-    fn write(&self, out: &mut String) -> JsonResult {
+    fn write(&self, out: &mut String, escape_html: bool) -> JsonResult {
         match self {
             CostParam::Float(f) => json_float(out, *f)?,
             CostParam::Int(i) => json_int(out, *i),
-            CostParam::String(s) => append_string(out, s),
+            CostParam::String(s) => append_string_opts(out, s, escape_html),
             CostParam::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         }
         Ok(())
@@ -685,30 +734,80 @@ impl PhysicalPlanCostDetail {
     // go-std: encoding/json.Marshal L2 (PhysicalPlanCostDetail)
     pub fn marshal_json(&self) -> Result<String, UnsupportedValueError> {
         let mut out = String::new();
-        self.write(&mut out)?;
+        self.write(&mut out, true)?;
         Ok(out)
     }
 
     // go-std: encoding/json.structEncoder L2 (PhysicalPlanCostDetail's tags)
-    fn write(&self, out: &mut String) -> JsonResult {
+    fn write(&self, out: &mut String, escape_html: bool) -> JsonResult {
         out.push_str("{\"params\":{");
         for (i, (k, v)) in self.params.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            append_string(out, k);
+            append_string_opts(out, k, escape_html);
             out.push(':');
-            v.write(out)?;
+            v.write(out, escape_html)?;
         }
         out.push_str("},\"type\":");
-        append_string(out, &self.tp);
+        append_string_opts(out, &self.tp, escape_html);
         out.push_str(",\"desc\":");
-        append_string(out, &self.desc);
+        append_string_opts(out, &self.desc, escape_html);
         out.push_str(",\"id\":");
         json_int(out, self.id);
         out.push_str(",\"cost\":");
         json_float(out, self.cost)?;
         out.push('}');
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod no_escape_html_tests {
+    use super::*;
+
+    #[test]
+    fn encode_json_no_escape_html_preserves_angle_and_amp() {
+        let mut tracer = OptimizeTracer::default();
+        tracer.record_final_plan(&PlanTrace {
+            id: 1,
+            tp: "Selection".to_owned(),
+            explain_info: "a < 10 & b > 5\u{2028}\u{2029}".to_owned(),
+            ..Default::default()
+        });
+        let escaped = tracer.marshal_json().unwrap();
+        assert!(
+            escaped.contains("\\u003c"),
+            "marshal_json should escape '<': {escaped}"
+        );
+        assert!(
+            escaped.contains("\\u003e"),
+            "marshal_json should escape '>': {escaped}"
+        );
+        assert!(
+            escaped.contains("\\u0026"),
+            "marshal_json should escape '&': {escaped}"
+        );
+        assert!(!escaped.ends_with('\n'));
+
+        let unescaped = tracer.encode_json_no_escape_html().unwrap();
+        assert!(
+            unescaped.contains("a < 10 & b > 5\\u2028\\u2029"),
+            "encode_json_no_escape_html should preserve <, >, & and escape U+2028/U+2029: {unescaped}"
+        );
+        assert!(unescaped.ends_with('\n'));
+
+        assert_eq!(encode_ce_trace_no_escape_html(None), "null\n");
+        let ce = encode_ce_trace_no_escape_html(Some(&[CETraceRecord {
+            table_name: "t".to_owned(),
+            tp: "Column Stats-Range".to_owned(),
+            expr: "a < 10 && b > 5".to_owned(),
+            table_id: 1,
+            row_count: 42,
+        }]));
+        assert_eq!(
+            ce,
+            "[{\"table_name\":\"t\",\"type\":\"Column Stats-Range\",\"expr\":\"a < 10 && b > 5\",\"row_count\":42}]\n"
+        );
     }
 }

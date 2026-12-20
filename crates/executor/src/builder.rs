@@ -543,6 +543,14 @@ impl ExecutorBuilder {
                     return self.build_show_next_row_id(sctx, v).await;
                 }
             }
+            PhysicalKind::Trace => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::Trace>()
+                {
+                    return self.build_trace(sctx, v);
+                }
+            }
             PhysicalKind::ShowDDL => {
                 if let Some(v) = v
                     .as_any()
@@ -688,6 +696,7 @@ impl ExecutorBuilder {
             | PhysicalKind::Deallocate
             | PhysicalKind::DDL
             | PhysicalKind::ShowNextRowID
+            | PhysicalKind::Trace
             | PhysicalKind::ShowDDL
             | PhysicalKind::ShowDDLJobs
             | PhysicalKind::ShowDDLJobQueries
@@ -2159,6 +2168,156 @@ impl ExecutorBuilder {
             .with_binding_cache_status(binding_cache_status)
             .with_expanded_view_table(expanded_view_table),
         ))
+    }
+
+    /// Builds a [`TraceExec`](crate::trace::TraceExec) for `TRACE PLAN` (`pkg/executor/builder.go:1315`).
+    ///
+    /// Runtime `TRACE [FORMAT='row'|'json'|'log']` and `TRACE PLAN TARGET='debug'` return
+    /// `blocked-by:D14.3` here (before `Executor::open`) per `trace-spec.md` (1A/2A). For default
+    /// `TRACE PLAN`, inner `OptimizeAstNode` runs here while `SessionContext` is available so any
+    /// inner `Blocked` or SQL error surfaces before `Open` without leaving an orphan zip file.
+    // go: executorBuilder.buildTrace L2 (runtime TRACE and TARGET='debug' return blocked-by:D14.3 before Open; inner OptimizeAstNode preflighted here under N2)
+    fn build_trace(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::common_plans::Trace,
+    ) -> Option<Box<dyn Executor>> {
+        use tidb_planner::core::planbuilder::{
+            TRACE_PLAN_TARGET_DEBUG, TRACE_PLAN_TARGET_ESTIMATION,
+        };
+        use tidb_planner::core::resolve::{new_node_w, new_node_w_with_ctx};
+
+        if !v.optimizer_trace {
+            self.err = Some(crate::trace::trace_deferred_to_d143(
+                "runtime TRACE [FORMAT='row'|'json'|'log']",
+            ));
+            return None;
+        }
+        if v.optimizer_trace_target == TRACE_PLAN_TARGET_DEBUG {
+            self.err = Some(crate::trace::trace_deferred_to_d143(
+                "TRACE PLAN TARGET='debug'",
+            ));
+            return None;
+        }
+        let Some(mut inner_stmt) = v.stmt_node.lock().take() else {
+            self.err = Some(tidb_base::errors::new("Trace plan missing inner stmtNode"));
+            return None;
+        };
+        let Some(is) = sctx
+            .get_info_schema()
+            .or_else(|| self.is.as_ref().map(Arc::clone))
+        else {
+            *v.stmt_node.lock() = Some(inner_stmt);
+            self.err = Some(tidb_base::errors::new(
+                "the session has no InfoSchema for TRACE PLAN",
+            ));
+            return None;
+        };
+
+        let mut node_w = match &v.resolve_ctx {
+            Some(rc) => new_node_w_with_ctx(&mut inner_stmt, Arc::clone(rc)),
+            None => new_node_w(&mut inner_stmt),
+        };
+        let mut parts = sctx.get_plan_ctx();
+        if crate::compiler::stmt_may_eval_subquery(&node_w) {
+            parts.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&parts);
+        }
+
+        if v.optimizer_trace_target == TRACE_PLAN_TARGET_ESTIMATION {
+            let origin = sctx.get_session_vars().stmt_ctx().enable_optimizer_ce_trace;
+            sctx.get_session_vars_mut()
+                .stmt_ctx_mut()
+                .enable_optimizer_ce_trace = true;
+            let opt_res = tidb_planner::optimize::optimize_ast_node(
+                &parts,
+                sctx.get_session_vars_mut(),
+                &mut node_w,
+                is.as_ref(),
+            );
+            sctx.get_session_vars_mut()
+                .stmt_ctx_mut()
+                .enable_optimizer_ce_trace = origin;
+            drop(node_w);
+            *v.stmt_node.lock() = Some(inner_stmt);
+            match opt_res {
+                Ok(_) => {
+                    let base = new_base_executor_v2(
+                        sctx.get_session_vars(),
+                        &sctx.sql_killer(),
+                        Some(v.schema().clone()),
+                        v.id() as isize,
+                        Vec::new(),
+                    );
+                    return Some(Box::new(crate::trace::TraceExec::new(
+                        base,
+                        crate::trace::TracePayload::CeTraceJson(b"null\n".to_vec()),
+                    )));
+                }
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            }
+        }
+
+        let origin = sctx.get_session_vars().stmt_ctx().enable_optimize_trace;
+        let prev_tracer = sctx
+            .get_session_vars_mut()
+            .stmt_ctx_mut()
+            .optimize_tracer
+            .take();
+        sctx.get_session_vars_mut()
+            .stmt_ctx_mut()
+            .enable_optimize_trace = true;
+        let opt_res = tidb_planner::optimize::optimize_ast_node(
+            &parts,
+            sctx.get_session_vars_mut(),
+            &mut node_w,
+            is.as_ref(),
+        );
+        let collected_tracer = sctx
+            .get_session_vars_mut()
+            .stmt_ctx_mut()
+            .optimize_tracer
+            .take();
+        {
+            let sc = sctx.get_session_vars_mut().stmt_ctx_mut();
+            sc.enable_optimize_trace = origin;
+            sc.optimize_tracer = prev_tracer;
+        }
+        drop(node_w);
+        *v.stmt_node.lock() = Some(inner_stmt);
+
+        if let Err(err) = opt_res {
+            self.err = Some(err);
+            return None;
+        }
+
+        let json_str = match collected_tracer {
+            Some(tracer) => match tracer.lock().encode_json_no_escape_html() {
+                Ok(s) => s,
+                Err(err) => {
+                    self.err = Some(tidb_base::errors::new(format!(
+                        "encode optimizer trace json failed: {err:?}"
+                    )));
+                    return None;
+                }
+            },
+            None => "null\n".to_owned(),
+        };
+
+        let killer = sctx.sql_killer();
+        let base = new_base_executor_v2(
+            sctx.get_session_vars(),
+            &killer,
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(crate::trace::TraceExec::new(
+            base,
+            crate::trace::TracePayload::PlanTraceJson(json_str.into_bytes()),
+        )))
     }
 
     /// buildExplain builds an explain executor.

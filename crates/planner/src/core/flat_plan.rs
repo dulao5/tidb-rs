@@ -293,6 +293,7 @@ impl FlatPhysicalPlan {
                 | PhysicalKind::Deallocate
                 | PhysicalKind::DDL
                 | PhysicalKind::ShowNextRowID
+                | PhysicalKind::Trace
                 | PhysicalKind::ShowDDL
                 | PhysicalKind::ShowDDLJobQueries
                 | PhysicalKind::ShowDDLJobQueriesWithRange
@@ -349,6 +350,7 @@ impl FlatPhysicalPlan {
                 | PhysicalKind::Deallocate
                 | PhysicalKind::DDL
                 | PhysicalKind::ShowNextRowID
+                | PhysicalKind::Trace
                 | PhysicalKind::ShowDDL
                 | PhysicalKind::ShowDDLJobQueries
                 | PhysicalKind::ShowDDLJobQueriesWithRange

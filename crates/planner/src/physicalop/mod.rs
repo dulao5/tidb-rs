@@ -104,6 +104,7 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::Deallocate
         | PhysicalKind::DDL
         | PhysicalKind::ShowNextRowID
+        | PhysicalKind::Trace
         | PhysicalKind::ShowDDL
         | PhysicalKind::ShowDDLJobs
         | PhysicalKind::ShowDDLJobQueries

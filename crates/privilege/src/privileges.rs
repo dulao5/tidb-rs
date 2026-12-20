@@ -1256,6 +1256,29 @@ impl PrivilegeManager for UserPrivileges {
         )
     }
 
+    // go: UserPrivileges.HasExplicitlyGrantedDynamicPrivilege L1
+    fn has_explicitly_granted_dynamic_privilege(
+        &self,
+        active_roles: &[RoleIdentity],
+        priv_name: &str,
+        grantable: bool,
+    ) -> bool {
+        if self.skip_with_grant {
+            return true;
+        }
+        if self.user.is_empty() && self.host.is_empty() {
+            return true;
+        }
+        let mysql_priv = self.handle.get();
+        mysql_priv.has_explicitly_granted_dynamic_privilege(
+            active_roles,
+            &self.user,
+            &self.host,
+            priv_name,
+            grantable,
+        )
+    }
+
     // go: UserPrivileges.RequestDynamicVerificationWithUser L1
     fn request_dynamic_verification_with_user(
         &self,

@@ -1115,10 +1115,10 @@ EmptyStmt -> Option<Stmt>:
      { None }
   ;
 TraceStmt -> Stmt:
-    trace TraceableStmt { ph("TraceStmt#0", $span, vec![Box::new($2) as Item]) }
-  | trace format eq stringLit TraceableStmt { ph("TraceStmt#1", $span, vec![Box::new($5) as Item]) }
-  | trace plan TraceableStmt { ph("TraceStmt#2", $span, vec![Box::new($3) as Item]) }
-  | trace plan target eq stringLit TraceableStmt { ph("TraceStmt#3", $span, vec![Box::new($6) as Item]) }
+    trace TraceableStmt { Stmt::Trace(Box::new(TraceStmt { stmt: $2, format: "row".to_owned(), trace_plan: false, trace_plan_target: String::new() })) }
+  | trace format eq stringLit TraceableStmt { Stmt::Trace(Box::new(TraceStmt { stmt: $5, format: tok_text($lexer, &$4), trace_plan: false, trace_plan_target: String::new() })) }
+  | trace plan TraceableStmt { Stmt::Trace(Box::new(TraceStmt { stmt: $3, format: String::new(), trace_plan: true, trace_plan_target: String::new() })) }
+  | trace plan target eq stringLit TraceableStmt { Stmt::Trace(Box::new(TraceStmt { stmt: $6, format: String::new(), trace_plan: true, trace_plan_target: tok_text($lexer, &$5) })) }
   ;
 ExplainSym -> String:
     explain { tok_text($lexer, &$1) }
@@ -4133,7 +4133,7 @@ TraceableStmt -> Stmt:
   | SetOprStmt { $1 }
   | SelectStmt { $1 }
   | SelectStmtWithClause { $1 }
-  | SubSelect { ph("TraceableStmt#7", $span, vec![Box::new($1) as Item]) }
+  | SubSelect { subselect_to_stmt($1, $span) }
   | LoadDataStmt { $1 }
   | BeginTransactionStmt { $1 }
   | CommitStmt { $1 }
@@ -5520,5 +5520,27 @@ fn normalize_decimal(s: &str) -> String {
     let int = int.trim_start_matches('0');
     let int = if int.is_empty() { "0" } else { int };
     if frac.is_empty() { int.to_string() } else { format!("{int}.{frac}") }
+}
+
+/// Convert a `SubSelect` (`Expr::Subquery`) to a `Stmt` with `is_in_braces = true`
+/// (Go `TraceableStmt#7`, `parser.y:12429-12441`).
+fn subselect_to_stmt(e: Expr, span: Span) -> Stmt {
+    if let Expr::Subquery(mut sq) = e {
+        match sq.query {
+            ResultSetNode::Select(mut sel) => {
+                sel.is_in_braces = true;
+                return Stmt::Select(sel);
+            }
+            ResultSetNode::SetOpr(mut set_opr) => {
+                set_opr.is_in_braces = true;
+                return Stmt::SetOpr(set_opr);
+            }
+            other => {
+                sq.query = other;
+                return ph("TraceableStmt#7", span, vec![Box::new(Expr::Subquery(sq)) as Item]);
+            }
+        }
+    }
+    ph("TraceableStmt#7", span, vec![Box::new(e) as Item])
 }
 

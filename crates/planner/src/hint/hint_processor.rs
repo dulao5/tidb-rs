@@ -220,6 +220,7 @@ pub fn collect_hint(in_stmt: &Stmt) -> HintsSet {
                 Stmt::Select(sel) => self.select(sel),
                 Stmt::SetOpr(so) => self.set_opr(so),
                 Stmt::Explain(ex) => self.stmt(&ex.stmt),
+                Stmt::Trace(tr) => self.stmt(&tr.stmt),
                 Stmt::Execute(exec) => {
                     for v in &exec.using_vars {
                         self.expr(v);
@@ -501,6 +502,7 @@ pub fn bind_hint(stmt: &mut Stmt, hints_set: &HintsSet) {
                 Stmt::Select(sel) => self.select(sel),
                 Stmt::SetOpr(so) => self.set_opr(so),
                 Stmt::Explain(ex) => self.stmt(&mut ex.stmt),
+                Stmt::Trace(tr) => self.stmt(&mut tr.stmt),
                 Stmt::Execute(exec) => {
                     for v in &mut exec.using_vars {
                         self.expr(v);

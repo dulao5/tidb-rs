@@ -385,6 +385,18 @@ async fn run_async(
             .is_some_and(|v| tidb_sessionctx::variable::varsutil::tidb_opt_on(&v));
         tidb_sessionctx::variable::hook_state::RequireSecureTransport
             .store(require_tls, Ordering::SeqCst);
+        let super_read_only = cache
+            .global_var(tidb_sessionctx::variable::names::TiDBSuperReadOnly)
+            .ok()
+            .is_some_and(|v| tidb_sessionctx::variable::varsutil::tidb_opt_on(&v));
+        tidb_sessionctx::variable::tidb_vars::VarTiDBSuperReadOnly
+            .store(super_read_only, Ordering::SeqCst);
+        let restricted_read_only = cache
+            .global_var(tidb_sessionctx::variable::names::TiDBRestrictedReadOnly)
+            .ok()
+            .is_some_and(|v| tidb_sessionctx::variable::varsutil::tidb_opt_on(&v));
+        tidb_sessionctx::variable::tidb_vars::RestrictedReadOnly
+            .store(restricted_read_only, Ordering::SeqCst);
         let tso_interval_ms = cache
             .global_var("tidb_low_resolution_tso_update_interval")
             .ok()

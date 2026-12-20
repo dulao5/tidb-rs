@@ -176,6 +176,8 @@ pub enum PhysicalKind {
     AdminShowBDRRole,
     /// `*ShowNextRowID`.
     ShowNextRowID,
+    /// `*Trace`.
+    Trace,
     /// `*PhysicalUnionAll`.
     UnionAll,
     /// `*PhysicalCTE`.

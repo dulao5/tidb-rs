@@ -802,6 +802,140 @@ impl<'ast> PlanBuilder<'ast> {
         simple
     }
 
+    /// Builds a [`Trace`](crate::core::common_plans::Trace) physical plan (`pkg/planner/core/planbuilder.go:5781`).
+    ///
+    /// Does not perform `SuperPriv` or extra privilege checks (matching Go; inner table
+    /// privileges are checked when `TraceExec` optimizes the inner statement). Validates
+    /// `trace_plan_target` and `format` with Go's exact error messages before moving `trace.stmt`.
+    // go: PlanBuilder.buildTrace L1
+    pub fn build_trace(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        trace: &mut tidb_parser::ast::TraceStmt,
+    ) -> Result<crate::core::common_plans::Trace, Error> {
+        use crate::physicalop::new_base_physical_plan;
+
+        let (schema, names) = if trace.trace_plan {
+            match trace.trace_plan_target.as_str() {
+                "" => {
+                    let mut schema = new_columns_with_names(1);
+                    schema.append(build_column_with_name(
+                        "",
+                        "Dump_link",
+                        mysql::TypeVarchar,
+                        128,
+                    ));
+                    (schema.col2_schema(), schema.names)
+                }
+                TRACE_PLAN_TARGET_ESTIMATION => {
+                    let mut schema = new_columns_with_names(1);
+                    schema.append(build_column_with_name(
+                        "",
+                        "CE_trace",
+                        mysql::TypeVarchar,
+                        mysql::MaxBlobWidth,
+                    ));
+                    (schema.col2_schema(), schema.names)
+                }
+                TRACE_PLAN_TARGET_DEBUG => {
+                    let mut schema = new_columns_with_names(1);
+                    schema.append(build_column_with_name(
+                        "",
+                        "Debug_trace",
+                        mysql::TypeVarchar,
+                        mysql::MaxBlobWidth,
+                    ));
+                    (schema.col2_schema(), schema.names)
+                }
+                _ => {
+                    return Err(tidb_base::errors::new(
+                        "trace plan target should only be 'estimation'",
+                    ));
+                }
+            }
+        } else {
+            match trace.format.as_str() {
+                TRACE_FORMAT_ROW => {
+                    let mut schema = new_columns_with_names(3);
+                    schema.append(build_column_with_name(
+                        "",
+                        "operation",
+                        mysql::TypeString,
+                        mysql::MaxBlobWidth,
+                    ));
+                    schema.append(build_column_with_name(
+                        "",
+                        "startTS",
+                        mysql::TypeString,
+                        mysql::MaxBlobWidth,
+                    ));
+                    schema.append(build_column_with_name(
+                        "",
+                        "duration",
+                        mysql::TypeString,
+                        mysql::MaxBlobWidth,
+                    ));
+                    (schema.col2_schema(), schema.names)
+                }
+                TRACE_FORMAT_JSON => {
+                    let mut schema = new_columns_with_names(1);
+                    schema.append(build_column_with_name(
+                        "",
+                        "operation",
+                        mysql::TypeString,
+                        mysql::MaxBlobWidth,
+                    ));
+                    (schema.col2_schema(), schema.names)
+                }
+                TRACE_FORMAT_LOG => {
+                    let mut schema = new_columns_with_names(4);
+                    schema.append(build_column_with_name(
+                        "",
+                        "time",
+                        mysql::TypeTimestamp,
+                        mysql::MaxBlobWidth,
+                    ));
+                    schema.append(build_column_with_name(
+                        "",
+                        "event",
+                        mysql::TypeString,
+                        mysql::MaxBlobWidth,
+                    ));
+                    schema.append(build_column_with_name(
+                        "",
+                        "tags",
+                        mysql::TypeString,
+                        mysql::MaxBlobWidth,
+                    ));
+                    schema.append(build_column_with_name(
+                        "",
+                        "spanName",
+                        mysql::TypeString,
+                        mysql::MaxBlobWidth,
+                    ));
+                    (schema.col2_schema(), schema.names)
+                }
+                _ => {
+                    return Err(tidb_base::errors::new(
+                        "trace format should be one of 'row', 'log' or 'json'",
+                    ));
+                }
+            }
+        };
+
+        let inner = trace.take_stmt();
+        Ok(crate::core::common_plans::Trace {
+            base: new_base_physical_plan(ctx, "", 0),
+            schema,
+            output_names: names,
+            stmt_node: Arc::new(parking_lot::Mutex::new(Some(inner))),
+            resolve_ctx: self.resolve_ctx.as_ref().map(Arc::clone),
+            format: trace.format.clone(),
+            optimizer_trace: trace.trace_plan,
+            optimizer_trace_target: trace.trace_plan_target.clone(),
+        })
+    }
+
     /// buildExplainPlan builds an `Explain` plan for `target_plan`.
     // go: PlanBuilder.buildExplainPlan L1 [M-CTX]
     pub fn build_explain_plan(
@@ -2250,6 +2384,13 @@ fn build_show_warnings_schema() -> (tidb_expression::Schema, NameSlice) {
     ));
     (schema.col2_schema(), schema.names)
 }
+
+/// Trace output format constants (`pkg/planner/core/planbuilder.go:5768-5776`).
+pub const TRACE_FORMAT_ROW: &str = "row";
+pub const TRACE_FORMAT_JSON: &str = "json";
+pub const TRACE_FORMAT_LOG: &str = "log";
+pub const TRACE_PLAN_TARGET_ESTIMATION: &str = "estimation";
+pub const TRACE_PLAN_TARGET_DEBUG: &str = "debug";
 
 // go: buildShowDDLFields L1
 pub fn build_show_ddl_fields() -> (tidb_expression::Schema, NameSlice) {

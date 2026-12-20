@@ -121,6 +121,7 @@ pub fn stmt_kind(node: &ast::Stmt) -> &'static str {
         }
         ast::Stmt::CreateIndex(_) => "CreateIndex",
         ast::Stmt::DropIndex(_) => "DropIndex",
+        ast::Stmt::Trace(_) => "Trace",
         ast::Stmt::Admin(_) => "other",
         ast::Stmt::Unported(_) => "other",
     }

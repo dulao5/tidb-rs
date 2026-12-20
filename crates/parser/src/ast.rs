@@ -526,6 +526,7 @@ pub fn get_stmt_label(stmt_node: &Stmt) -> Option<&'static str> {
         Stmt::Use(_) => "Use",
         Stmt::CreateIndex(_) => "CreateIndex",
         Stmt::DropIndex(_) => "DropIndex",
+        Stmt::Trace(_) => "Trace",
         Stmt::SetOpr(_) | Stmt::SetSessionStates(_) | Stmt::Kill(_) | Stmt::Admin(_) => "other",
         Stmt::Unported(_) => return None,
     })
@@ -932,6 +933,8 @@ pub enum Stmt {
     /// `AdminStmt` (read-only `ADMIN SHOW DDL / DDL JOBS / DDL JOB QUERIES / BDR ROLE`;
     /// write/other `ADMIN` forms remain `Stmt::Unported`).
     Admin(Box<AdminStmt>),
+    /// `TraceStmt` (`TRACE [FORMAT = <fmt>] <stmt>` / `TRACE PLAN [TARGET = <target>] <stmt>`).
+    Trace(Box<TraceStmt>),
     Unported(Box<Node>),
 }
 
@@ -1098,6 +1101,31 @@ pub struct ExplainStmt {
     pub stmt: Stmt,
     pub format: String,
     pub analyze: bool,
+}
+
+/// `ast.TraceStmt` (`TRACE [FORMAT = <fmt>] <stmt>` / `TRACE PLAN [TARGET = <target>] <stmt>`).
+// go: ast.TraceStmt L1
+#[derive(Debug)]
+pub struct TraceStmt {
+    pub stmt: Stmt,
+    pub format: String,
+    pub trace_plan: bool,
+    pub trace_plan_target: String,
+}
+
+impl TraceStmt {
+    /// Moves the inner `stmt` out of `self`, leaving an internal `TraceStmtMoved` placeholder.
+    // glue: move inner Stmt into Trace physical plan without requiring Stmt: Clone
+    pub fn take_stmt(&mut self) -> Stmt {
+        std::mem::replace(
+            &mut self.stmt,
+            Stmt::Unported(Box::new(Node {
+                kind: "TraceStmtMoved",
+                span: crate::span::Span::default(),
+                children: Vec::new(),
+            })),
+        )
+    }
 }
 
 /// `ast.KillStmt` (`KILL [TIDB] [CONNECTION | QUERY] <id | expr>`).

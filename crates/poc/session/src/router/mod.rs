@@ -1184,6 +1184,10 @@ impl Router {
                 ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params, current_db),
                 _ => Err(precheck::Reject::reason(Reason::Kind)),
             },
+            ast::Stmt::Trace(trace) if !allow_params => match &trace.stmt {
+                ast::Stmt::Set(set) => precheck::set_precheck(set, false),
+                _ => Err(precheck::Reject::reason(Reason::Kind)),
+            },
             stmt if allow_params
                 && tidb_planner::core::plan_cache_utils::is_prepare_only_dml(stmt) =>
             {

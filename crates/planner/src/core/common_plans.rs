@@ -627,6 +627,50 @@ impl PhysicalPlan for ShowNextRowID {
     }
 }
 
+/// Trace represents a `TRACE` / `TRACE PLAN` plan (`pkg/planner/core/common_plans.go` / `trace.go`).
+#[derive(Clone)]
+pub struct Trace {
+    pub base: BasePhysicalPlan,
+    pub schema: Schema,
+    pub output_names: NameSlice,
+    /// Inner statement AST moved from `TraceStmt.stmt` during `build_trace` (wrapped in
+    /// `Arc<parking_lot::Mutex<Option<Stmt>>>` so `Trace` implements `Clone` without cloning `Stmt`).
+    pub stmt_node: Arc<parking_lot::Mutex<Option<tidb_parser::ast::Stmt>>>,
+    pub resolve_ctx: Option<ContextRef>,
+    pub format: String,
+    pub optimizer_trace: bool,
+    pub optimizer_trace_target: String,
+}
+
+impl PhysicalPlan for Trace {
+    crate::physical_plan_boilerplate!(Trace);
+
+    // glue: baseimpl.Plan.Schema
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    // glue: accessor for schema mutation
+    fn set_schema(&mut self, schema: Schema) {
+        self.schema = schema;
+    }
+
+    // glue: baseimpl.Plan.OutputNames
+    fn output_names(&self) -> NameSlice {
+        self.output_names.clone()
+    }
+
+    // glue: baseimpl.Plan.SetOutputNames
+    fn set_output_names(&mut self, names: NameSlice) {
+        self.output_names = names;
+    }
+
+    // glue: BasePhysicalPlan.Clone
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
 /// ShowDDL is for showing DDL information (`pkg/planner/core/common_plans.go:88`).
 #[derive(Clone)]
 pub struct ShowDDL {
@@ -939,6 +983,7 @@ fn is_physical_plan(p: &dyn PhysicalPlan) -> bool {
             | PhysicalKind::Deallocate
             | PhysicalKind::DDL
             | PhysicalKind::ShowNextRowID
+            | PhysicalKind::Trace
             | PhysicalKind::ShowDDL
             | PhysicalKind::ShowDDLJobQueries
             | PhysicalKind::ShowDDLJobQueriesWithRange
