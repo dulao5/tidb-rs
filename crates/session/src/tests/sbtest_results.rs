@@ -8400,15 +8400,60 @@ fn show_columns_and_desc_view_end_to_end() {
         ..TableInfo::default()
     });
 
+    let v_time = Arc::new(TableInfo {
+        id: 104,
+        name: CIStr::new("v_time"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: StatePublic,
+        version: TableInfoVersion5,
+        table_cache_status_type: TableCacheStatusDisable,
+        columns: Some(
+            ["a", "b", "ct", "c", "o", "u", "g", "e"]
+                .iter()
+                .enumerate()
+                .map(|(idx, col_name)| {
+                    Arc::new(ColumnInfo {
+                        id: (idx + 1) as i64,
+                        name: CIStr::new(col_name),
+                        offset: idx as isize,
+                        field_type: new_field_type(TypeUnspecified),
+                        state: StatePublic,
+                        ..ColumnInfo::default()
+                    })
+                })
+                .collect(),
+        ),
+        view: Some(Box::new(ViewInfo {
+            algorithm: AlgorithmUndefined,
+            definer: Some(Box::new(UserIdentity {
+                username: "root".into(),
+                hostname: "%".into(),
+                ..UserIdentity::default()
+            })),
+            security: SecurityDefiner,
+            select_stmt: "SELECT NOW() AS `a`, NOW(3) AS `b`, CURRENT_TIMESTAMP() AS `ct`, CURDATE() AS `c`, CURTIME() AS `o`, UTC_TIMESTAMP() AS `u`, UNIX_TIMESTAMP() AS `g`, SYSDATE() AS `e` FROM `test`.`t_base`".into(),
+            check_option: tidb_parser::model::CheckOptionLocal,
+            cols: Some(
+                ["a", "b", "ct", "c", "o", "u", "g", "e"]
+                    .into_iter()
+                    .map(CIStr::new)
+                    .collect(),
+            ),
+        })),
+        ..TableInfo::default()
+    });
+
     db_test.deprecated.tables = Some(vec![
         Arc::clone(&t_base),
         Arc::clone(&v_ok),
         Arc::clone(&v_broken),
+        Arc::clone(&v_time),
     ]);
     let mut b = tidb_infoschema::new_builder(None, None, Arc::clone(&data));
     rt.block_on(b.init_with_db_infos(vec![db_test], vec![], vec![], 1))
         .unwrap();
-    for ti in [&t_base, &v_ok, &v_broken] {
+    for ti in [&t_base, &v_ok, &v_broken, &v_time] {
         let tbl = table_from_meta(
             tidb_infoschema::autoid::new_allocators_from_tbl_info(None, 1, ti),
             Arc::clone(ti),
@@ -8468,6 +8513,30 @@ fn show_columns_and_desc_view_end_to_end() {
         v_ok.columns.as_ref().unwrap()[0].field_type.get_type(),
         TypeUnspecified
     );
+
+    // Deferred time functions in view columns must keep NOT NULL (matching Go v8.5.8).
+    let (_, time_rows) = run_text(&mut s, "DESC v_time").unwrap();
+    assert_eq!(time_rows.len(), 8);
+    for row in &time_rows {
+        assert_eq!(
+            row[2], "NO",
+            "expected Null=NO for view time column `{}` ({}), got `{}`",
+            row[0], row[1], row[2]
+        );
+    }
+    let (_, show_time_rows) = run_text(&mut s, "SHOW COLUMNS FROM v_time").unwrap();
+    assert_eq!(show_time_rows, time_rows);
+    // INFORMATION_SCHEMA.COLUMNS.IS_NULLABLE reads the view metadata ColumnInfo (not expanded ft),
+    // so it stays YES on both Go v8.5.8 and tidb-rs.
+    let (_, is_rows) = run_text(
+        &mut s,
+        "SELECT COLUMN_NAME, IS_NULLABLE FROM information_schema.columns WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'v_time' ORDER BY ORDINAL_POSITION",
+    )
+    .unwrap();
+    assert_eq!(is_rows.len(), 8);
+    for row in &is_rows {
+        assert_eq!(row[1], "YES", "I_S.COLUMNS.IS_NULLABLE for `{}`", row[0]);
+    }
 
     // Broken view surfaces MySQL error 1356 (ErrViewInvalid) on first chunk fetch, matching Go
     // `ShowExec.Next` -> `fetchShowColumns` -> `tryFillViewColumnType`.

@@ -4052,8 +4052,13 @@ pub(crate) async fn expand_view_for_columns(
         es::with_current_db(String::new()),
         es::with_warn_handler(Some(wh)),
     ]);
+    let cache_tracker = Arc::new(tidb_base::contextutil::new_plan_cache_tracker(None));
     let sys_expr_ctx: ExprContextRef = es::new_expr_context(vec![
         es::with_eval_ctx(ev),
+        // Mirror Go's fresh system session (`UseCache() == false`): `es::new_expr_context` enables
+        // plan cache by default, which defers `NOW()`/`CURDATE()`/`CURTIME()`/`UTC_TIMESTAMP()`/
+        // `UNIX_TIMESTAMP()` without folding them and drops their `NotNullFlag` in `SHOW COLUMNS`.
+        es::with_plan_cache_tracker(cache_tracker),
         es::with_charset(
             mysql::DefaultCharset.to_owned(),
             mysql::DefaultCollationName.to_owned(),

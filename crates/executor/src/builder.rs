@@ -647,7 +647,7 @@ impl ExecutorBuilder {
             }
             _ => {}
         }
-        // glue: stub, blocked-by:D12.0, X, D06.6 (the buildXxx of each executor)
+        // glue: stub, blocked-by:D12.0, D12.13, D06.6 (the buildXxx of each executor)
         let (block, what) = match v.kind() {
             PhysicalKind::PointGet | PhysicalKind::BatchPointGet => unreachable!("built above"),
             PhysicalKind::Show
@@ -674,7 +674,7 @@ impl ExecutorBuilder {
                     .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShow>()
                     .is_some() =>
             {
-                ("X", "unported admin/write SHOW statement")
+                ("D12.13", "unported SHOW statement (cluster/placement)")
             }
             // A plan of these kinds that is not their physical plan type (only a test mock):
             // Go's type switch takes the `default` branch.
@@ -1800,6 +1800,8 @@ impl ExecutorBuilder {
                 .await
         {
             if tb.meta().is_view() {
+                // Uses the current session's time zone and SQL mode (matching the existing
+                // `INFORMATION_SCHEMA.COLUMNS` view-expansion path in `infoschema_reader.rs`).
                 let view_is = sctx.get_domain_info_schema();
                 let view_is_ref = view_is.as_ref().unwrap_or(is);
                 let tz = expr_ctx.get_eval_ctx().location();
