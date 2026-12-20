@@ -452,6 +452,16 @@ impl ClientHelper for ClientRustHelper {
         let fut = std::pin::pin!(self.sender.resolve_lock(&mut bo.bo, lock_info));
         run_with_cancel(kill_cancel.as_ref(), &scope, fut).await
     }
+
+    // glue: wire KvExecCounterHook into client-rust CopSender::set_rpc_target_observer
+    fn set_rpc_interceptor(
+        &mut self,
+        interceptor: Option<Arc<dyn tidb_kv::option::KvExecCounterHook>>,
+    ) {
+        let observer = interceptor
+            .map(|hook| tikv_client::RpcTargetObserver::new(move |addr: &str| hook.mark(addr)));
+        self.sender.set_rpc_target_observer(observer);
+    }
 }
 
 impl TiKVStore for ClientRustStore {

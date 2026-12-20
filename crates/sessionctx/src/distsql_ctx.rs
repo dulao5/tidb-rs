@@ -16,7 +16,7 @@ use tidb_execdetails::execdetails::{RuntimeStatsColl, SyncExecDetails};
 use tidb_execdetails::ppcpuusage::SQLCPUUsages;
 use tidb_kv::copr::{ResourceGroupTagBuilder, Variables};
 use tidb_kv::kv::Client;
-use tidb_kv::option::{ReplicaReadLeader, ReplicaReadType};
+use tidb_kv::option::{KvExecCounterHook, ReplicaReadLeader, ReplicaReadType};
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::Tracker;
 use tidb_runtime::KillCancel;
@@ -25,8 +25,7 @@ use crate::errctx;
 
 /// DistSQLContext provides all information needed by using functions in `distsql`.
 ///
-/// Go's `KvExecCounter` (D14.2 Top SQL, omitted per ROADMAP §3) and the 7 `TiFlash*` fields
-/// (`DEF.MPP`) are omitted on the read-only TiKV path (D07.3 spec §4.2).
+/// The 7 `TiFlash*` fields (`DEF.MPP`) are omitted on the read-only TiKV path (D07.3 spec §4.2).
 /// `has_runaway_rule` replaces Go's `RunawayChecker` until N10 is decided: when `true`,
 /// `RequestBuilder::set_from_session_vars` returns `blocked("N10", ...)`.
 pub struct DistSQLContext {
@@ -75,6 +74,8 @@ pub struct DistSQLContext {
     pub exec_details: Arc<SyncExecDetails>,
     /// Per-statement client-go `util.ExecDetails` accumulator (`KV_total` / `PD_total` / `Backoff_total`).
     pub kv_exec_details: Option<Arc<AtomicExecDetails>>,
+    /// Per-statement Top SQL `KvExecCounter` RPC target hook (`D14.3`).
+    pub kv_exec_counter: Option<Arc<dyn KvExecCounterHook>>,
 
     /// Only one cop-reader can use lite worker at the same time. Using lite-worker in
     /// multiple readers will affect the concurrent execution of readers.
@@ -122,6 +123,7 @@ impl Default for DistSQLContext {
             session_alias: String::new(),
             exec_details: Arc::new(SyncExecDetails::default()),
             kv_exec_details: None,
+            kv_exec_counter: None,
             try_cop_lite_worker: Arc::new(AtomicU32::new(0)),
         }
     }
@@ -202,6 +204,7 @@ impl DistSQLContext {
             session_alias: self.session_alias.clone(),
             exec_details: Arc::clone(&self.exec_details),
             kv_exec_details: self.kv_exec_details.clone(),
+            kv_exec_counter: self.kv_exec_counter.clone(),
             try_cop_lite_worker: Arc::new(AtomicU32::new(
                 self.try_cop_lite_worker.load(Ordering::Relaxed),
             )),
@@ -216,6 +219,11 @@ mod tests {
     use tidb_base::mysql::HighPriority;
     use tidb_execdetails::ppcpuusage::CPUUsages;
     use tidb_kv::option::ReplicaReadFollower;
+
+    struct NoopCounter;
+    impl KvExecCounterHook for NoopCounter {
+        fn mark(&self, _target: &str) {}
+    }
 
     // Port of Go `pkg/distsql/context/context_test.go:TestContextDetach`.
     #[test]
@@ -279,6 +287,7 @@ mod tests {
             session_alias: "c".to_owned(),
             exec_details: Arc::new(SyncExecDetails::default()),
             kv_exec_details: Some(Arc::new(AtomicExecDetails::default())),
+            kv_exec_counter: Some(Arc::new(NoopCounter)),
             try_cop_lite_worker: Arc::new(AtomicU32::new(1)),
         };
 
@@ -346,6 +355,7 @@ mod tests {
             detached.kv_vars.killed.as_ref().unwrap(),
             obj.kv_vars.killed.as_ref().unwrap()
         ));
+        assert!(detached.kv_exec_counter.is_some());
         assert!(detached.kill_cancel.as_ref().unwrap().is_killed());
 
         // Detached copies have independent storage with equal initial values.

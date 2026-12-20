@@ -26,9 +26,10 @@ use tidb_kv::kv::{
     Snapshot, SnapshotInterceptor, Storage, TxnOption, ValueEntry,
 };
 use tidb_kv::option::{
-    CollectRuntimeStats, ExplicitRequestSourceType, InternalTxnMeta, IsolationLevel, NotFillCache,
-    Priority, RequestSourceInternal, RequestSourceType, ResourceGroupName, ResourceGroupTag,
-    ResourceGroupTagger, SampleStep, ScanBatchSize, SnapInterceptor, TaskID, TiKVClientReadTimeout,
+    CollectRuntimeStats, ExplicitRequestSourceType, InternalTxnMeta, IsolationLevel,
+    KvExecCounterHook, NotFillCache, Priority, RPCInterceptor, RequestSourceInternal,
+    RequestSourceType, ResourceGroupName, ResourceGroupTag, ResourceGroupTagger, SampleStep,
+    ScanBatchSize, SnapInterceptor, TaskID, TiKVClientReadTimeout,
 };
 use tidb_kv::version::new_version;
 use tidb_kv::{Context, Key};
@@ -194,11 +195,13 @@ struct MockState {
     tso_physical: AtomicU64,
     tso_delay_ms: AtomicU64,
     store_safe_ts: AtomicU64,
+    cop_busy_remaining: AtomicU64,
     on_scan_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 struct MockCluster {
     store: TikvStore,
+    tikv_addr: String,
     safe_point: Arc<SafePointCache>,
     state: Arc<MockState>,
     _tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -259,10 +262,11 @@ impl MockCluster {
         let pd_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let pd_addr = pd_listener.local_addr().unwrap().to_string();
         let pd_addr_copy = pd_addr.clone();
+        let tikv_addr_for_pd = tikv_addr.clone();
         let pd_state = Arc::clone(&state);
         let pd_task = spawn_grpc_server(pd_listener, pd_state, move |path, payload| {
             let pd_addr = pd_addr_copy.clone();
-            let tikv_addr = tikv_addr.clone();
+            let tikv_addr = tikv_addr_for_pd.clone();
             let regions = regions.clone();
             let leader = leader.clone();
             async move { handle_pd_rpc(&pd_addr, &tikv_addr, &regions, &leader, &path, payload) }
@@ -282,6 +286,7 @@ impl MockCluster {
 
         Self {
             store,
+            tikv_addr,
             safe_point,
             state,
             _tasks: vec![tikv_task, pd_task],
@@ -639,6 +644,52 @@ async fn handle_tikv_rpc(state: &MockState, path: &str, payload: Bytes) -> Vec<u
                 ..Default::default()
             }
             .encode_to_vec()
+        }
+        "/tikvpb.Tikv/Coprocessor" => {
+            let req = tikv_client::proto::coprocessor::Request::decode(payload).unwrap();
+            state.recorded.lock().push(RecordedContext::from_proto(
+                "Coprocessor",
+                req.context.as_ref(),
+                false,
+                0,
+                0,
+            ));
+            let busy = {
+                let mut cur = state.cop_busy_remaining.load(Ordering::SeqCst);
+                loop {
+                    let Some(next) = cur.checked_sub(1) else {
+                        break false;
+                    };
+                    match state.cop_busy_remaining.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break true,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            };
+            let resp = if busy {
+                tikv_client::proto::coprocessor::Response {
+                    region_error: Some(tikv_client::proto::errorpb::Error {
+                        server_is_busy: Some(tikv_client::proto::errorpb::ServerIsBusy {
+                            reason: "mock busy".to_owned(),
+                            backoff_ms: 1,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+            } else {
+                tikv_client::proto::coprocessor::Response {
+                    data: b"cop-ok".to_vec(),
+                    ..Default::default()
+                }
+            };
+            resp.encode_to_vec()
         }
         "/tikvpb.Tikv/GetStoreSafeTS" => {
             let _req = kvrpcpb::StoreSafeTsRequest::decode(payload).unwrap();
@@ -1716,4 +1767,160 @@ async fn snapshot_collect_runtime_stats_captures_get_and_batch_get_time_detail()
         .push_back(make_details(8_000, 400));
     assert_eq!(snap_a.get(&ctx, &k4, &[]).await.unwrap().value, b"v4");
     assert_eq!(stats_a.get_time_detail().process_time, 4_000);
+}
+
+#[tokio::test]
+async fn rpc_interceptor_observes_get_batch_get_scan_tag_rebuild_txn_and_copr_retry() {
+    struct RecordingHook(Mutex<Vec<String>>);
+    impl KvExecCounterHook for RecordingHook {
+        fn mark(&self, target: &str) {
+            self.0.lock().push(target.to_owned());
+        }
+    }
+    impl RecordingHook {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(Mutex::new(Vec::new())))
+        }
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock())
+        }
+    }
+
+    let cluster = MockCluster::start(&[]).await;
+    cluster.set_kv(b"k1", b"v1");
+    cluster.set_kv(b"k2", b"v2");
+    cluster.set_kv(b"k3", b"v3");
+    cluster.set_kv(b"k4", b"v4");
+    let ctx = Context::background();
+    let expected_addr = cluster.tikv_addr.clone();
+
+    // 1. TikvSnapshot: Get, BatchGet, Scan, and tag-change rebuild preserve RpcTargetObserver.
+    let snap = cluster.store.get_snapshot(new_version(100));
+    let hook = RecordingHook::new();
+    let hook_dyn: Arc<dyn KvExecCounterHook> = hook.clone();
+    snap.set_option(RPCInterceptor, Box::new(Arc::clone(&hook_dyn)));
+
+    assert_eq!(
+        snap.get(&ctx, &Key(b"k1".to_vec()), &[])
+            .await
+            .unwrap()
+            .value,
+        b"v1"
+    );
+    assert_eq!(hook.take(), vec![expected_addr.clone()]);
+
+    let bg = snap
+        .batch_get(&ctx, &[Key(b"k1".to_vec()), Key(b"k2".to_vec())], &[])
+        .await
+        .unwrap();
+    assert_eq!(bg.len(), 2);
+    assert_eq!(hook.take(), vec![expected_addr.clone()]);
+
+    let it = snap
+        .iter(&Key(b"k1".to_vec()), &Key(b"k9".to_vec()))
+        .await
+        .unwrap();
+    let scanned = drain_iter(it).await.unwrap();
+    assert_eq!(scanned.len(), 4);
+    assert_eq!(hook.take(), vec![expected_addr.clone()]);
+
+    // Switching ResourceGroupTag forces KVSnapshot to rebuild the underlying client-rust
+    // Snapshot; the observer MUST be preserved across the rebuild.
+    snap.set_option(ResourceGroupTag, Box::new(b"tag-v2".to_vec()));
+    assert_eq!(
+        snap.get(&ctx, &Key(b"k2".to_vec()), &[])
+            .await
+            .unwrap()
+            .value,
+        b"v2"
+    );
+    assert_eq!(hook.take(), vec![expected_addr.clone()]);
+
+    // Clearing RPCInterceptor with None stops observing.
+    snap.set_option(RPCInterceptor, Box::new(None::<Arc<dyn KvExecCounterHook>>));
+    assert_eq!(
+        snap.get(&ctx, &Key(b"k3".to_vec()), &[])
+            .await
+            .unwrap()
+            .value,
+        b"v3"
+    );
+    assert!(hook.take().is_empty());
+
+    // 2. TikvTxn: SetOption(RPCInterceptor) propagates to txn.get, txn.batch_get, txn.iter,
+    //    and txn.snapshot().get().
+    let mut txn = cluster
+        .store
+        .begin(&[TxnOption::StartTS(100)])
+        .await
+        .unwrap();
+    let txn_hook = RecordingHook::new();
+    let txn_hook_dyn: Arc<dyn KvExecCounterHook> = txn_hook.clone();
+    txn.set_option(RPCInterceptor, Box::new(txn_hook_dyn));
+
+    assert_eq!(
+        txn.get(&ctx, &Key(b"k1".to_vec()), &[])
+            .await
+            .unwrap()
+            .value,
+        b"v1"
+    );
+    assert_eq!(txn_hook.take(), vec![expected_addr.clone()]);
+
+    let _ = txn
+        .batch_get(&ctx, &[Key(b"k2".to_vec()), Key(b"k3".to_vec())], &[])
+        .await
+        .unwrap();
+    assert_eq!(txn_hook.take(), vec![expected_addr.clone()]);
+
+    let it = txn
+        .iter(&Key(b"k1".to_vec()), &Key(b"k9".to_vec()))
+        .await
+        .unwrap();
+    assert_eq!(drain_iter(it).await.unwrap().len(), 4);
+    assert_eq!(txn_hook.take(), vec![expected_addr.clone()]);
+
+    // Use uncached key k4 so TikvTxn::get_snapshot() issues a real KvGet RPC.
+    assert_eq!(
+        txn.get_snapshot()
+            .get(&ctx, &Key(b"k4".to_vec()), &[])
+            .await
+            .unwrap()
+            .value,
+        b"v4"
+    );
+    assert_eq!(txn_hook.take(), vec![expected_addr.clone()]);
+
+    // 3. Coprocessor via distsql::with_sql_kv_exec_counter_interceptor + CopClient::send_async
+    //    (including a retryable ServerIsBusy attempt before succeeding -> observed twice).
+    cluster.state.cop_busy_remaining.store(1, Ordering::SeqCst);
+    let cop_hook = RecordingHook::new();
+    let cop_hook_dyn: Arc<dyn KvExecCounterHook> = cop_hook.clone();
+    let cop_ctx =
+        tidb_store::distsql::with_sql_kv_exec_counter_interceptor(&ctx, Some(&cop_hook_dyn));
+    let kv_req = tidb_kv::kv::Request {
+        tp: tidb_kv::kv::ReqTypeDAG,
+        start_ts: 100,
+        key_ranges: Some(tidb_kv::kv::new_non_partitioned_key_ranges(vec![
+            tidb_kv::key::KeyRange {
+                start_key: Key(b"k1".to_vec()),
+                end_key: Key(b"k9".to_vec()),
+            },
+        ])),
+        ..Default::default()
+    };
+    let client = cluster.store.get_client();
+    let mut resp = tidb_kv::kv::Client::send_async(
+        &client,
+        &cop_ctx,
+        &kv_req,
+        Some(Box::new(tidb_kv::copr::Variables::default())),
+        &tidb_kv::kv::ClientSendOption::default(),
+    )
+    .await
+    .unwrap();
+    let subset = resp.next(&cop_ctx).await.unwrap().expect("cop subset");
+    assert_eq!(subset.get_data(), b"cop-ok");
+    // Both the failed ServerIsBusy attempt AND the retry attempt must invoke the observer!
+    assert_eq!(cop_hook.take(), vec![expected_addr.clone(), expected_addr]);
 }

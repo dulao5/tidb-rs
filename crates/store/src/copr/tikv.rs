@@ -337,6 +337,14 @@ pub trait ClientHelper: Send + Sync + 'static {
         bo: &mut Self::Backoffer,
         lock_info: kvrpcpb::LockInfo,
     ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// Attaches an optional per-attempt TiKV store address observer (`KvExecCounter`, D14.3).
+    // glue: Top SQL KvExecCounter RPC interceptor propagation into CopSender
+    fn set_rpc_interceptor(
+        &mut self,
+        _interceptor: Option<std::sync::Arc<dyn tidb_kv::option::KvExecCounterHook>>,
+    ) {
+    }
 }
 
 /// The `tikv.KVStore` methods copr calls besides the region cache.

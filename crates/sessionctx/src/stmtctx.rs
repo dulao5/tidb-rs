@@ -51,6 +51,7 @@ use tidb_types::context::{
 use crate::distsql_ctx::DistSQLContext;
 use crate::errctx;
 use tidb_kv::copr::{ResourceGroupTagBuilder, new_resource_group_tag_builder};
+use tidb_kv::option::KvExecCounterHook;
 use tidb_memory::action::{ActionRef, LogOnExceed};
 use tidb_memory::tracker::{Tracker, init_tracker};
 use tidb_model::{StatsLoadItem, TableInfo, TableItemID};
@@ -531,6 +532,8 @@ pub struct StatementContext {
     /// IsSQLAndPlanRegistered uses to indicate whether the SQL and plan has been registered
     /// for TopSQL.
     pub is_sql_and_plan_registered: AtomicBool,
+    /// Top SQL per-statement KV execution counter hook (`stmtstats.KvExecCounter`, D14.3).
+    kv_exec_counter: parking_lot::Mutex<Option<Arc<dyn KvExecCounterHook>>>,
     /// IsReadOnly uses to indicate whether the SQL is read-only.
     pub is_read_only: bool,
     /// IsSyncStatsFailed indicates whether any failure happened during sync stats
@@ -728,6 +731,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         rc_check_ts: false,
         is_sql_registered: AtomicBool::new(false),
         is_sql_and_plan_registered: AtomicBool::new(false),
+        kv_exec_counter: parking_lot::Mutex::new(None),
         is_read_only: false,
         is_sync_stats_failed: false,
         use_dynamic_prune_mode: false,
@@ -936,6 +940,7 @@ impl StatementContext {
             rc_check_ts,
             is_sql_registered,
             is_sql_and_plan_registered,
+            kv_exec_counter,
             is_read_only,
             is_sync_stats_failed,
             use_dynamic_prune_mode,
@@ -1094,6 +1099,7 @@ impl StatementContext {
         *rc_check_ts = false;
         is_sql_registered.store(false, Ordering::SeqCst);
         is_sql_and_plan_registered.store(false, Ordering::SeqCst);
+        *kv_exec_counter.lock() = None;
         *is_read_only = false;
         *is_sync_stats_failed = false;
         *use_dynamic_prune_mode = false;
@@ -1963,6 +1969,18 @@ impl StatementContext {
             tagger.set_sql_digest_slice(Some(digest.bytes()));
         }
         Arc::new(tagger)
+    }
+
+    /// Sets the per-statement Top SQL `KvExecCounter` hook (`StatementContext.KvExecCounter`).
+    // glue: Top SQL KvExecCounter setter on StatementContext
+    pub fn set_kv_exec_counter(&self, counter: Option<Arc<dyn KvExecCounterHook>>) {
+        *self.kv_exec_counter.lock() = counter;
+    }
+
+    /// Returns the per-statement Top SQL `KvExecCounter` hook, if attached.
+    // glue: Top SQL KvExecCounter getter on StatementContext
+    pub fn kv_exec_counter(&self) -> Option<Arc<dyn KvExecCounterHook>> {
+        self.kv_exec_counter.lock().clone()
     }
 
     /// GetOrInitRangerCtxFromCache returns the `RangerContext` inside cache. If it didn't
