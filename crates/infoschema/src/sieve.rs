@@ -14,8 +14,17 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::Mutex;
+
+/// Minimum consecutive reads after a write before publishing a wait-free read snapshot.
+/// Avoids O(N) snapshot rebuilds during bulk `set` bursts or write-heavy sequences.
+const SNAP_BUILD_THRESHOLD: u64 = 2;
+/// Cap on entry count for publishing a cloned read snapshot.
+const SNAP_MAX_ENTRIES: usize = 65_536;
 
 /// The heap size of a cached key or value (exception A3: replaces Go's reflection-based
 /// `internal.Sizeof`; the entry's own struct is added by [`Sieve`]).
@@ -39,11 +48,17 @@ impl SieveSize for String {
     }
 }
 
+/// Shared read-side slot so wait-free `read_snap` hits update the exact same
+/// `visited` flag observed by SIEVE eviction under `mu`.
+struct SharedSlot<V> {
+    value: V,
+    visited: AtomicBool,
+}
+
 /// entry holds the key and value of a cache entry.
 struct Entry<K, V> {
     key: K,
-    value: V,
-    visited: bool,
+    slot: Arc<SharedSlot<V>>,
     /// The node of the entry in the list.
     element: usize,
     size: u64,
@@ -53,8 +68,10 @@ impl<K: SieveSize, V: SieveSize> Entry<K, V> {
     // go: entry.Size L2 (A3: the Rust entry's struct plus the heap of key and value, not Go's reflection walk)
     fn size(&mut self) -> u64 {
         if self.size == 0 {
-            let size =
-                std::mem::size_of::<Self>() as u64 + self.key.heap_size() + self.value.heap_size();
+            let size = std::mem::size_of::<Self>() as u64
+                + std::mem::size_of::<SharedSlot<V>>() as u64
+                + self.key.heap_size()
+                + self.slot.value.heap_size();
             if size > 0 {
                 self.size = size;
             }
@@ -213,6 +230,10 @@ impl SieveStatusHook for EmptySieveStatusHook {
     fn on_update_limit(&self, _limit: u64) {}
 }
 
+struct HookSlot(Arc<dyn SieveStatusHook>);
+
+type SieveReadSnap<K, V> = HashMap<K, Arc<SharedSlot<V>>>;
+
 struct Inner<K, V> {
     size: u64,
     /// capacity can be set to zero for disabling infoschema v2
@@ -220,7 +241,7 @@ struct Inner<K, V> {
     items: HashMap<K, Entry<K, V>>,
     ll: List<K>,
     hand: Hand<K>,
-    hook: Box<dyn SieveStatusHook>,
+    reads_since_write: u64,
 }
 
 /// Sieve is an efficient turn-Key eviction algorithm for web caches.
@@ -228,6 +249,8 @@ struct Inner<K, V> {
 /// and also the academic paper "SIEVE is simpler than LRU"
 pub struct Sieve<K, V> {
     mu: Mutex<Inner<K, V>>,
+    read_snap: ArcSwapOption<SieveReadSnap<K, V>>,
+    hook: ArcSwap<HookSlot>,
 }
 
 /// newSieve creates a cache of `capacity` bytes.
@@ -244,8 +267,10 @@ where
             items: HashMap::new(),
             ll: List::new(),
             hand: Hand::None,
-            hook: Box::new(EmptySieveStatusHook),
+            reads_since_write: 0,
         }),
+        read_snap: ArcSwapOption::empty(),
+        hook: ArcSwap::from_pointee(HookSlot(Arc::new(EmptySieveStatusHook))),
     }
 }
 
@@ -254,16 +279,39 @@ where
     K: Eq + Hash + Clone + SieveSize,
     V: Clone + SieveSize,
 {
+    #[inline]
+    fn invalidate_read_snap(&self, s: &mut Inner<K, V>) {
+        s.reads_since_write = 0;
+        if self.read_snap.load().is_some() {
+            self.read_snap.store(None);
+        }
+    }
+
+    #[inline]
+    fn maybe_publish_read_snap(&self, s: &mut Inner<K, V>) {
+        s.reads_since_write = s.reads_since_write.saturating_add(1);
+        if s.reads_since_write >= SNAP_BUILD_THRESHOLD
+            && s.items.len() <= SNAP_MAX_ENTRIES
+            && self.read_snap.load().is_none()
+        {
+            let mut snap = HashMap::with_capacity(s.items.len());
+            for (k, e) in &s.items {
+                snap.insert(k.clone(), Arc::clone(&e.slot));
+            }
+            self.read_snap.store(Some(Arc::new(snap)));
+        }
+    }
+
     // go: Sieve.SetStatusHook L1 [M-LOCK]
     pub fn set_status_hook(&self, hook: Box<dyn SieveStatusHook>) {
-        self.mu.lock().hook = hook;
+        self.hook.store(Arc::new(HookSlot(Arc::from(hook))));
     }
 
     // go: Sieve.SetCapacity L1 [M-LOCK]
     pub fn set_capacity(&self, capacity: u64) {
         let mut s = self.mu.lock();
         s.capacity = capacity;
-        s.hook.on_update_limit(capacity);
+        self.hook.load().0.on_update_limit(capacity);
     }
 
     // go: Sieve.SetCapacityAndWaitEvict L1 [M-LOCK]
@@ -274,10 +322,14 @@ where
             if s.size <= s.capacity {
                 break;
             }
+            let hook = self.hook.load();
             let mut i = 0;
             while s.size > s.capacity && i < 10 {
-                s.evict();
+                s.evict(&*hook.0);
                 i += 1;
+            }
+            if i > 0 {
+                self.invalidate_read_snap(&mut s);
             }
         }
     }
@@ -292,43 +344,73 @@ where
         let mut s = self.mu.lock();
 
         if let Some(e) = s.items.get_mut(&key) {
-            e.value = value;
-            e.visited = true;
+            e.slot = Arc::new(SharedSlot {
+                value,
+                visited: AtomicBool::new(true),
+            });
+            self.invalidate_read_snap(&mut s);
             return;
         }
 
+        let hook = self.hook.load();
         let mut i = 0;
         while s.size > s.capacity && i < 10 {
-            s.evict();
+            s.evict(&*hook.0);
             i += 1;
         }
 
         let mut e = Entry {
             key: key.clone(),
-            value,
-            visited: false,
+            slot: Arc::new(SharedSlot {
+                value,
+                visited: AtomicBool::new(false),
+            }),
             element: 0,
             size: 0,
         };
         s.size += e.size(); // calculate the size first without putting to the list.
         let size = s.size;
-        s.hook.on_update_size(size);
+        hook.0.on_update_size(size);
         e.element = s.ll.push_front(key.clone());
 
         s.items.insert(key, e);
+        self.invalidate_read_snap(&mut s);
     }
 
     // go: Sieve.Get L1 [M-LOCK]
     pub fn get(&self, key: &K) -> Option<V> {
-        let mut s = self.mu.lock();
-        let s = &mut *s;
-        if let Some(e) = s.items.get_mut(key) {
-            e.visited = true;
-            s.hook.on_hit();
-            return Some(e.value.clone());
+        // Wait-free fast path via published read snapshot (zero locks, zero shared writes
+        // on the snapshot guard). Falls back to `mu` only right after a write invalidates
+        // the snapshot.
+        let val = {
+            let snap_guard = self.read_snap.load();
+            if let Some(snap) = snap_guard.as_ref() {
+                snap.get(key).map(|slot| {
+                    if !slot.visited.load(Ordering::Relaxed) {
+                        slot.visited.store(true, Ordering::Relaxed);
+                    }
+                    slot.value.clone()
+                })
+            } else {
+                drop(snap_guard);
+                let mut s = self.mu.lock();
+                let hit = s.items.get(key).map(|e| {
+                    if !e.slot.visited.load(Ordering::Relaxed) {
+                        e.slot.visited.store(true, Ordering::Relaxed);
+                    }
+                    e.slot.value.clone()
+                });
+                self.maybe_publish_read_snap(&mut s);
+                hit
+            }
+        };
+        let hook = self.hook.load();
+        if val.is_some() {
+            hook.0.on_hit();
+        } else {
+            hook.0.on_miss();
         }
-        s.hook.on_miss();
-        None
+        val
     }
 
     // go: Sieve.Remove L1 [M-LOCK]
@@ -345,7 +427,9 @@ where
                 };
             }
 
-            s.remove_entry(key);
+            let hook = self.hook.load();
+            s.remove_entry(key, &*hook.0);
+            self.invalidate_read_snap(&mut s);
             return true;
         }
 
@@ -354,12 +438,22 @@ where
 
     // go: Sieve.Contains L1 [M-LOCK]
     pub fn contains(&self, key: &K) -> bool {
+        let snap_guard = self.read_snap.load();
+        if let Some(snap) = snap_guard.as_ref() {
+            return snap.contains_key(key);
+        }
+        drop(snap_guard);
         self.mu.lock().items.contains_key(key)
     }
 
     // go: Sieve.Peek L1 [M-LOCK]
     pub fn peek(&self, key: &K) -> Option<V> {
-        self.mu.lock().items.get(key).map(|e| e.value.clone())
+        let snap_guard = self.read_snap.load();
+        if let Some(snap) = snap_guard.as_ref() {
+            return snap.get(key).map(|slot| slot.value.clone());
+        }
+        drop(snap_guard);
+        self.mu.lock().items.get(key).map(|e| e.slot.value.clone())
     }
 
     // go: Sieve.Size L1 [M-LOCK]
@@ -369,6 +463,11 @@ where
 
     // go: Sieve.Len L1 [M-LOCK]
     pub fn len(&self) -> usize {
+        let snap_guard = self.read_snap.load();
+        if let Some(snap) = snap_guard.as_ref() {
+            return snap.len();
+        }
+        drop(snap_guard);
         self.mu.lock().ll.len
     }
 
@@ -387,12 +486,14 @@ where
             let key = s.ll.key(h).clone();
             s.hand = Hand::Stale(key);
         }
+        let hook = self.hook.load();
         let keys: Vec<K> = s.items.keys().cloned().collect();
         for k in &keys {
-            s.remove_entry(k);
+            s.remove_entry(k, &*hook.0);
         }
 
         s.ll.init();
+        self.invalidate_read_snap(&mut s);
     }
 
     /// Close purges the cache (Go also cancels the unused context).
@@ -408,7 +509,7 @@ where
     V: Clone + SieveSize,
 {
     // go: Sieve.removeEntry L1
-    fn remove_entry(&mut self, key: &K) {
+    fn remove_entry(&mut self, key: &K, hook: &dyn SieveStatusHook) {
         let Some(mut e) = self.items.remove(key) else {
             return;
         };
@@ -416,11 +517,11 @@ where
             self.ll.remove(e.element);
         }
         self.size -= e.size();
-        self.hook.on_update_size(self.size);
+        hook.on_update_size(self.size);
     }
 
     // go: Sieve.evict L1
-    fn evict(&mut self) {
+    fn evict(&mut self, hook: &dyn SieveStatusHook) {
         // if o is nil, then assign it to the tail element in the list
         let (mut o, mut key) = match &self.hand {
             Hand::Node(h) => (Some(*h), self.ll.key(*h).clone()),
@@ -435,8 +536,11 @@ where
             panic!("sieve: evicting non-existent element");
         }
 
-        while self.items[&key].visited {
-            self.items.get_mut(&key).expect("checked").visited = false;
+        while self.items[&key].slot.visited.load(Ordering::Relaxed) {
+            self.items[&key]
+                .slot
+                .visited
+                .store(false, Ordering::Relaxed);
             // A stale (purged) element's Prev() is nil.
             o = match o.and_then(|x| self.ll.prev(x)) {
                 Some(p) => Some(p),
@@ -454,8 +558,8 @@ where
             Some(p) => Hand::Node(p),
             None => Hand::None,
         };
-        self.remove_entry(&key);
-        self.hook.on_evict();
+        self.remove_entry(&key, hook);
+        hook.on_evict();
     }
 }
 
@@ -467,7 +571,49 @@ mod tests {
     const MB: u64 = 1024 * 1024;
 
     fn entry_size() -> u64 {
-        std::mem::size_of::<Entry<i64, i64>>() as u64
+        (std::mem::size_of::<Entry<i64, i64>>() + std::mem::size_of::<SharedSlot<i64>>()) as u64
+    }
+
+    #[test]
+    fn d161_sieve_read_snap_invalidation_linearizability() {
+        let cache = new_sieve::<i64, i64>(10 * MB);
+        cache.set(1, 100);
+        cache.set(2, 200);
+        // Trigger wait-free read_snap publication.
+        for _ in 0..4 {
+            assert_eq!(cache.get(&1), Some(100));
+        }
+        assert!(cache.read_snap.load().is_some());
+        assert!(cache.contains(&1));
+        assert_eq!(cache.peek(&2), Some(200));
+        assert_eq!(cache.len(), 2);
+
+        // Overwrite existing key must invalidate read_snap immediately.
+        cache.set(1, 101);
+        assert!(cache.read_snap.load().is_none());
+        assert_eq!(cache.get(&1), Some(101));
+        assert_eq!(cache.peek(&1), Some(101));
+
+        // Re-publish, then remove must invalidate immediately.
+        for _ in 0..4 {
+            assert_eq!(cache.get(&1), Some(101));
+        }
+        assert!(cache.read_snap.load().is_some());
+        assert!(cache.remove(&1));
+        assert!(cache.read_snap.load().is_none());
+        assert_eq!(cache.get(&1), None);
+        assert!(!cache.contains(&1));
+
+        // Re-publish, then purge must invalidate immediately.
+        for _ in 0..4 {
+            assert_eq!(cache.get(&2), Some(200));
+        }
+        assert!(cache.read_snap.load().is_some());
+        cache.purge();
+        assert!(cache.read_snap.load().is_none());
+        assert_eq!(cache.get(&2), None);
+        assert_eq!(cache.len(), 0);
+        cache.close();
     }
 
     #[test]
@@ -553,5 +699,187 @@ mod tests {
         cache.purge();
         assert_eq!(cache.len(), 0);
         cache.close();
+    }
+
+    #[test]
+    fn d161_sieve_concurrent_stress() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        struct CountingHook {
+            hits: AtomicU64,
+            misses: AtomicU64,
+            evicts: AtomicU64,
+            last_size: AtomicU64,
+        }
+        impl SieveStatusHook for CountingHook {
+            fn on_hit(&self) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+            }
+            fn on_miss(&self) {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+            }
+            fn on_evict(&self) {
+                self.evicts.fetch_add(1, Ordering::Relaxed);
+            }
+            fn on_update_size(&self, size: u64) {
+                self.last_size.store(size, Ordering::Relaxed);
+            }
+            fn on_update_limit(&self, _limit: u64) {}
+        }
+
+        let hook_stats = Arc::new(CountingHook {
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evicts: AtomicU64::new(0),
+            last_size: AtomicU64::new(0),
+        });
+        struct ArcHook(Arc<CountingHook>);
+        impl SieveStatusHook for ArcHook {
+            fn on_hit(&self) {
+                self.0.on_hit();
+            }
+            fn on_miss(&self) {
+                self.0.on_miss();
+            }
+            fn on_evict(&self) {
+                self.0.on_evict();
+            }
+            fn on_update_size(&self, size: u64) {
+                self.0.on_update_size(size);
+            }
+            fn on_update_limit(&self, limit: u64) {
+                self.0.on_update_limit(limit);
+            }
+        }
+
+        #[derive(Clone)]
+        struct ArcVal(#[allow(dead_code)] Arc<i64>);
+        impl SieveSize for ArcVal {
+            fn heap_size(&self) -> u64 {
+                8
+            }
+        }
+        let arc_entry_size = (std::mem::size_of::<Entry<i64, ArcVal>>()
+            + std::mem::size_of::<SharedSlot<ArcVal>>()) as u64
+            + 8;
+        let cache = Arc::new(new_sieve::<i64, ArcVal>(64 * arc_entry_size));
+        cache.set_status_hook(Box::new(ArcHook(Arc::clone(&hook_stats))));
+        for k in 1..=64i64 {
+            cache.set(k, ArcVal(Arc::new(k)));
+        }
+
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let c = Arc::clone(&cache);
+            let b = Arc::clone(&barrier);
+            let hs = Arc::clone(&hook_stats);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                if t < 6 {
+                    for i in 0..20_000usize {
+                        let k = ((i + t * 11) % 80 + 1) as i64;
+                        let _ = c.get(&k);
+                        if i % 512 == 0 {
+                            let _ = c.contains(&k);
+                            let _ = c.peek(&k);
+                            let _ = c.len();
+                        }
+                    }
+                } else if t == 6 {
+                    for i in 0..2_000usize {
+                        let k = ((i % 96) + 1) as i64;
+                        c.set(k, ArcVal(Arc::new(k)));
+                        if i % 17 == 0 {
+                            c.remove(&k);
+                        }
+                    }
+                } else {
+                    for i in 0..32usize {
+                        if i % 8 == 0 {
+                            c.purge();
+                        }
+                        c.set_status_hook(Box::new(ArcHook(Arc::clone(&hs))));
+                        std::thread::yield_now();
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("sieve stress worker panicked");
+        }
+        assert_eq!(cache.size(), cache.len() as u64 * arc_entry_size);
+        assert!(
+            hook_stats.hits.load(Ordering::Relaxed) + hook_stats.misses.load(Ordering::Relaxed) > 0
+        );
+        cache.close();
+        assert_eq!(cache.size(), 0);
+        assert_eq!(cache.len(), 0);
+    }
+
+    /// D16.1 PR-1 microbenchmark (`cargo test --release -p tidb-infoschema --lib sieve::tests::d161_bench_sieve_get -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn d161_bench_sieve_get() {
+        use std::hint::black_box;
+        use std::sync::{Arc, Barrier};
+        use std::time::Instant;
+
+        #[derive(Clone)]
+        struct ArcVal(#[allow(dead_code)] Arc<i64>);
+        impl SieveSize for ArcVal {
+            fn heap_size(&self) -> u64 {
+                8
+            }
+        }
+
+        for &(hook_label, with_metrics_hook) in &[("metrics-hook", true), ("noop-hook", false)] {
+            let cache = Arc::new(new_sieve::<i64, ArcVal>(10 * MB));
+            if with_metrics_hook {
+                cache.set_status_hook(Box::new(crate::metrics::new_sieve_status_hook_impl()));
+            }
+            for k in 1..=64i64 {
+                cache.set(k, ArcVal(Arc::new(k)));
+            }
+
+            let ops_per_thread = 1_000_000usize;
+            for &(label, key_mask) in &[("1-hot-key", 1i64), ("64-keys", 64i64)] {
+                for &n_threads in &[1usize, 4, 8] {
+                    let barrier = Arc::new(Barrier::new(n_threads + 1));
+                    let mut handles = Vec::with_capacity(n_threads);
+                    for t in 0..n_threads {
+                        let c = Arc::clone(&cache);
+                        let b = Arc::clone(&barrier);
+                        handles.push(std::thread::spawn(move || {
+                            b.wait();
+                            let mut sum = 0i64;
+                            for i in 0..ops_per_thread {
+                                let k = ((i + t * 13) as i64 % key_mask) + 1;
+                                if let Some(v) = c.get(&k) {
+                                    sum = sum.wrapping_add(*v.0);
+                                }
+                            }
+                            black_box(sum)
+                        }));
+                    }
+                    barrier.wait();
+                    let start = Instant::now();
+                    for h in handles {
+                        black_box(h.join().unwrap());
+                    }
+                    let elapsed = start.elapsed();
+                    let total_ops = (n_threads * ops_per_thread) as f64;
+                    let mops = total_ops / elapsed.as_secs_f64() / 1e6;
+                    let ns_per_op = elapsed.as_nanos() as f64 / total_ops;
+                    println!(
+                        "BENCH Sieve::get [{hook_label}][{label}] t={n_threads}: {mops:.2} Mops/s ({ns_per_op:.1} ns/op aggregate, {:.1} ns/op/thread)",
+                        ns_per_op * n_threads as f64
+                    );
+                }
+            }
+            cache.close();
+        }
     }
 }

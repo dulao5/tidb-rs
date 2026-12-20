@@ -5,11 +5,13 @@
 //! Capacity-bounded LFU statistics cache with 256-shard evicted-skeleton secondary map.
 //! Enforces N13 immutability: eviction copies the `Table` before calling `drop_evicted()`.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, RwLock};
 
+use arc_swap::ArcSwapOption;
 use tidb_base::Error;
 use tidb_base::panic_guard::{catch_unwind_capture, panic_payload_log_value};
 
@@ -18,6 +20,72 @@ use crate::table::Table;
 use super::{StatsCacheInner, metrics};
 
 const KEY_SET_CNT: usize = 256;
+const COUNTER_STRIPES: usize = 32;
+/// Minimum consecutive reads after a write before publishing a wait-free read snapshot.
+/// Avoids O(N) snapshot rebuilds during bulk `put` bursts or write-heavy sequences.
+const SNAP_BUILD_THRESHOLD: u64 = 2;
+/// Cap on entry count for publishing a cloned read snapshot.
+const SNAP_MAX_ENTRIES: usize = 65_536;
+/// Entries below this hit count always update `touch_seq`/`freq`/`last_touch` exactly
+/// (preserving deterministic single-thread eviction order); hotter entries sample 1 in 64.
+const HOT_FREQ_THRESHOLD: u64 = 16;
+const HOT_SAMPLE_MASK: u32 = 63;
+
+static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0); // N13-allow: round-robin thread stripe allocator for cache counters
+
+thread_local! { // N13-allow: per-thread stripe index and sampling tick for LFU read-path counters
+    static THREAD_STRIPE: usize = NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) & (COUNTER_STRIPES - 1);
+    static HOT_SAMPLE_TICK: Cell<u32> = const { Cell::new(0) }; // N13-allow: per-thread sampling counter, never touches shared metadata
+}
+
+#[inline]
+fn current_stripe() -> usize {
+    THREAD_STRIPE.try_with(|&idx| idx).unwrap_or(0)
+}
+
+#[inline]
+fn should_sample_hot_touch() -> bool {
+    HOT_SAMPLE_TICK
+        .try_with(|tick| {
+            let next = tick.get().wrapping_add(1);
+            tick.set(next);
+            (next & HOT_SAMPLE_MASK) == 0
+        })
+        .unwrap_or(true)
+}
+
+#[repr(align(128))]
+struct PaddedAtomicU64(AtomicU64); // N13-allow: cache-line padded LFU counter stripe
+
+struct StripedCounter {
+    stripes: Box<[PaddedAtomicU64; COUNTER_STRIPES]>,
+}
+
+impl StripedCounter {
+    fn new() -> Self {
+        Self {
+            stripes: Box::new(std::array::from_fn(|_| {
+                PaddedAtomicU64(AtomicU64::new(0)) // N13-allow: counter stripe atomic constructor
+            })),
+        }
+    }
+
+    #[inline]
+    fn inc(&self) {
+        self.stripes[current_stripe()]
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> u64 {
+        self.stripes
+            .iter()
+            .map(|s| s.0.load(Ordering::Relaxed))
+            .sum()
+    }
+}
+
+type PrimaryReadSnap = HashMap<i64, Arc<PrimaryEntry>>;
 
 struct KeySet {
     set: RwLock<HashMap<i64, Arc<Table>>>, // N13-allow: cache shard lock; values are immutable Arc<Table>
@@ -146,17 +214,15 @@ pub struct LfuMetrics {
 struct PrimaryEntry {
     value: Arc<Table>,
     cost: i64,
-    freq: u64,
-    last_touch: u64,
+    freq: AtomicU64, // N13-allow: per-entry LFU hit counter updated on lock-free read path
+    last_touch: AtomicU64, // N13-allow: per-entry access clock updated on lock-free read path
 }
 
 struct PrimaryCache {
     max_cost: i64,
     current_cost: i64,
-    clock: u64,
-    entries: HashMap<i64, PrimaryEntry>,
-    hits: u64,
-    misses: u64,
+    entries: HashMap<i64, Arc<PrimaryEntry>>,
+    reads_since_write: u64,
     keys_added: u64,
     keys_updated: u64,
     keys_evicted: u64,
@@ -173,13 +239,15 @@ struct LfuItem {
 /// LFU is a capacity-bounded LFU cache paired with a 256-shard secondary `KeySetShard`
 /// holding evicted table skeletons (N13 immutable `Arc<Table>` snapshots).
 pub struct Lfu {
-    primary: Mutex<PrimaryCache>, // N13-allow: primary LFU cache lock; stored values are immutable Arc<Table>
+    primary: Mutex<PrimaryCache>, // N13-allow: primary LFU write/eviction mutex; stored values are immutable Arc<Table>
+    read_snap: ArcSwapOption<PrimaryReadSnap>, // N13-allow: wait-free read-side snapshot of immutable Arc<PrimaryEntry>
     result_key_set: KeySetShard,
-    cost: AtomicI64,    // N13-allow: tracked total memory cost counter
-    closed: AtomicBool, // N13-allow: cache lifecycle closed flag
-    close_once: Once,   // N13-allow: idempotent Close guard
-    #[allow(dead_code)]
+    cost: AtomicI64,      // N13-allow: tracked total memory cost counter
+    closed: AtomicBool,   // N13-allow: cache lifecycle closed flag
+    close_once: Once,     // N13-allow: idempotent Close guard
     touch_seq: AtomicU64, // N13-allow: monotonic access sequence counter
+    hits: StripedCounter,
+    misses: StripedCounter,
 }
 
 /// NewLFU creates a new LFU cache.
@@ -194,10 +262,8 @@ pub fn new_lfu(total_mem_cost: i64) -> Result<Arc<Lfu>, Error> {
     let primary = PrimaryCache {
         max_cost: cost,
         current_cost: 0,
-        clock: 0,
         entries: HashMap::new(),
-        hits: 0,
-        misses: 0,
+        reads_since_write: 0,
         keys_added: 0,
         keys_updated: 0,
         keys_evicted: 0,
@@ -206,12 +272,15 @@ pub fn new_lfu(total_mem_cost: i64) -> Result<Arc<Lfu>, Error> {
         sets_rejected: 0,
     };
     Ok(Arc::new(Lfu {
-        primary: Mutex::new(primary), // N13-allow: primary LFU cache lock constructor
+        primary: Mutex::new(primary), // N13-allow: primary LFU mutex constructor
+        read_snap: ArcSwapOption::empty(), // N13-allow: wait-free read snapshot constructor
         result_key_set: new_key_set_shard(),
         cost: AtomicI64::new(0), // N13-allow: tracked cost atomic constructor
         closed: AtomicBool::new(false), // N13-allow: closed atomic constructor
         close_once: Once::new(), // N13-allow: Once constructor
         touch_seq: AtomicU64::new(0), // N13-allow: sequence atomic constructor
+        hits: StripedCounter::new(),
+        misses: StripedCounter::new(),
     }))
 }
 
@@ -227,6 +296,26 @@ pub fn adjust_mem_cost(total_mem_cost: i64) -> Result<i64, Error> {
 }
 
 impl Lfu {
+    #[inline]
+    fn invalidate_read_snap(&self, guard: &mut PrimaryCache) {
+        guard.reads_since_write = 0;
+        if self.read_snap.load().is_some() {
+            self.read_snap.store(None);
+        }
+    }
+
+    #[inline]
+    fn touch_entry(&self, entry: &PrimaryEntry) {
+        if entry.freq.load(Ordering::Relaxed) < HOT_FREQ_THRESHOLD || should_sample_hot_touch() {
+            let now = self
+                .touch_seq
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
+            entry.freq.fetch_add(1, Ordering::Relaxed);
+            entry.last_touch.store(now, Ordering::Relaxed);
+        }
+    }
+
     // glue: select and remove lowest-frequency (tie-broken by oldest touch) entries until primary_cost <= max_cost
     fn evict_over_capacity(&self, protect_key: Option<i64>) -> Vec<LfuItem> {
         let mut evicted = Vec::new();
@@ -236,7 +325,13 @@ impl Lfu {
                 .entries
                 .iter()
                 .filter(|&(&k, _)| Some(k) != protect_key)
-                .min_by_key(|&(&k, e)| (e.freq, e.last_touch, k))
+                .min_by_key(|&(&k, e)| {
+                    (
+                        e.freq.load(Ordering::Relaxed),
+                        e.last_touch.load(Ordering::Relaxed),
+                        k,
+                    )
+                })
                 .map(|(&k, _)| k);
             let Some(victim_key) = victim else {
                 break;
@@ -247,9 +342,12 @@ impl Lfu {
                 guard.cost_evicted += entry.cost.max(0) as u64;
                 evicted.push(LfuItem {
                     key: victim_key,
-                    value: Some(entry.value),
+                    value: Some(Arc::clone(&entry.value)),
                 });
             }
+        }
+        if !evicted.is_empty() {
+            self.invalidate_read_snap(&mut guard);
         }
         evicted
     }
@@ -350,8 +448,8 @@ impl Lfu {
     pub fn metrics(&self) -> LfuMetrics {
         let guard = self.primary.lock().expect("LFU primary lock poisoned");
         LfuMetrics {
-            hits: guard.hits,
-            misses: guard.misses,
+            hits: self.hits.get(),
+            misses: self.misses.get(),
             keys_added: guard.keys_added,
             keys_updated: guard.keys_updated,
             keys_evicted: guard.keys_evicted,
@@ -367,6 +465,7 @@ impl Lfu {
             let mut guard = self.primary.lock().expect("LFU primary lock poisoned");
             guard.entries.clear();
             guard.current_cost = 0;
+            self.invalidate_read_snap(&mut guard);
         }
         self.result_key_set.clear();
         self.cost.store(0, Ordering::SeqCst);
@@ -383,24 +482,44 @@ impl Lfu {
 impl StatsCacheInner for Lfu {
     // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.Get L1
     fn get(&self, tid: i64) -> Option<Arc<Table>> {
+        // Wait-free fast path via published read snapshot (zero locks, zero shared writes
+        // on the snapshot guard). Falls back to `primary` mutex only right after a write
+        // invalidates the snapshot.
+        let snap_guard = self.read_snap.load();
+        if let Some(snap) = snap_guard.as_ref() {
+            if let Some(entry) = snap.get(&tid) {
+                self.touch_entry(entry);
+                let val = Arc::clone(&entry.value);
+                drop(snap_guard);
+                self.hits.inc();
+                return Some(val);
+            }
+            drop(snap_guard);
+            self.misses.inc();
+            return self.result_key_set.get(tid);
+        }
+        drop(snap_guard);
+
         let primary_hit = {
             let mut guard = self.primary.lock().expect("LFU primary lock poisoned");
-            guard.clock = guard.clock.wrapping_add(1);
-            let now = guard.clock;
-            if let Some(entry) = guard.entries.get_mut(&tid) {
-                entry.freq = entry.freq.saturating_add(1);
-                entry.last_touch = now;
-                let v = Arc::clone(&entry.value);
-                guard.hits += 1;
-                Some(v)
-            } else {
-                guard.misses += 1;
-                None
+            let hit = guard.entries.get(&tid).map(|entry| {
+                self.touch_entry(entry);
+                Arc::clone(&entry.value)
+            });
+            guard.reads_since_write = guard.reads_since_write.saturating_add(1);
+            if guard.reads_since_write >= SNAP_BUILD_THRESHOLD
+                && guard.entries.len() <= SNAP_MAX_ENTRIES
+                && self.read_snap.load().is_none()
+            {
+                self.read_snap.store(Some(Arc::new(guard.entries.clone())));
             }
+            hit
         };
         if primary_hit.is_some() {
+            self.hits.inc();
             return primary_hit;
         }
+        self.misses.inc();
         self.result_key_set.get(tid)
     }
 
@@ -418,44 +537,51 @@ impl StatsCacheInner for Lfu {
 
         {
             let mut guard = self.primary.lock().expect("LFU primary lock poisoned");
-            guard.clock = guard.clock.wrapping_add(1);
-            let now = guard.clock;
+            let now = self
+                .touch_seq
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
 
             if cost > guard.max_cost {
                 // Too large to fit in primary cache: evict old entry if present and reject new item
                 // so `onReject` calls `dropMemory` (copy + DropEvicted) into `resultKeySet`.
                 if let Some(old) = guard.entries.remove(&tbl_id) {
                     guard.current_cost -= old.cost;
-                    replaced_old = Some(old.value);
+                    replaced_old = Some(Arc::clone(&old.value));
                 }
                 guard.sets_rejected += 1;
                 rejected_item = Some(LfuItem {
                     key: tbl_id,
                     value: Some(tbl),
                 });
-            } else if let Some(existing) = guard.entries.get_mut(&tbl_id) {
+            } else if let Some(existing) = guard.entries.get(&tbl_id).cloned() {
                 let old_cost = existing.cost;
-                let old_val = std::mem::replace(&mut existing.value, tbl);
-                existing.cost = cost;
-                existing.freq = existing.freq.saturating_add(1);
-                existing.last_touch = now;
+                let next_freq = existing.freq.load(Ordering::Relaxed).saturating_add(1);
+                let replacement = Arc::new(PrimaryEntry {
+                    value: tbl,
+                    cost,
+                    freq: AtomicU64::new(next_freq), // N13-allow: updated entry hit counter
+                    last_touch: AtomicU64::new(now), // N13-allow: updated entry access clock
+                });
+                guard.entries.insert(tbl_id, replacement);
                 guard.current_cost += cost - old_cost;
                 guard.keys_updated += 1;
-                replaced_old = Some(old_val);
+                replaced_old = Some(Arc::clone(&existing.value));
             } else {
                 guard.entries.insert(
                     tbl_id,
-                    PrimaryEntry {
+                    Arc::new(PrimaryEntry {
                         value: tbl,
                         cost,
-                        freq: 1,
-                        last_touch: now,
-                    },
+                        freq: AtomicU64::new(1), // N13-allow: initial entry hit counter
+                        last_touch: AtomicU64::new(now), // N13-allow: initial entry access clock
+                    }),
                 );
                 guard.current_cost += cost;
                 guard.keys_added += 1;
                 guard.cost_added += cost.max(0) as u64;
             }
+            self.invalidate_read_snap(&mut guard);
         }
 
         if let Some(old) = replaced_old {
@@ -486,10 +612,14 @@ impl StatsCacheInner for Lfu {
     fn del(&self, tbl_id: i64) {
         let removed_primary = {
             let mut guard = self.primary.lock().expect("LFU primary lock poisoned");
-            guard.entries.remove(&tbl_id).map(|e| {
+            let removed = guard.entries.remove(&tbl_id).map(|e| {
                 guard.current_cost -= e.cost;
-                e.value
-            })
+                Arc::clone(&e.value)
+            });
+            if removed.is_some() {
+                self.invalidate_read_snap(&mut guard);
+            }
+            removed
         };
         let removed_key_set_cost = self.result_key_set.remove(tbl_id);
         if let Some(old) = removed_primary {
