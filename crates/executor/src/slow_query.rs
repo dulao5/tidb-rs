@@ -229,10 +229,17 @@ pub fn open_log_reader(lf: LogFile) -> Result<SlowLogBufReader, Error> {
     if !lf.compressed {
         Ok(SlowLogBufReader::Plain(BufReader::new(lf.file)))
     } else {
-        // Match Go `gzip.NewReader`: an empty `.gz` file yields `io.EOF` (ignored by
-        // `handleErr` without warning) rather than `gzip: invalid header`.
-        if lf.file.metadata().is_ok_and(|m| m.len() == 0) {
-            return Err(errors::new("EOF"));
+        // Match Go `compress/gzip.readHeader`: it calls `io.ReadFull(r, z.buf[:10])` first,
+        // so a 0-byte `.gz` yields `io.EOF` (ignored by `handleErr` without warning), a
+        // 1..=9-byte `.gz` yields `io.ErrUnexpectedEOF` (`"unexpected EOF"`), and >=10 non-gzip
+        // bytes yield `gzip: invalid header`.
+        if let Ok(m) = lf.file.metadata() {
+            if m.len() == 0 {
+                return Err(errors::new("EOF"));
+            }
+            if m.len() < 10 {
+                return Err(errors::new("unexpected EOF"));
+            }
         }
         let dec = GzDecoder::new(lf.file);
         if dec.header().is_none() {

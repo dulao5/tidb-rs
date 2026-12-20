@@ -471,3 +471,43 @@ async fn get_all_files_discovers_sorts_prunes_plain_and_gzip_and_warns_on_malfor
         assert_eq!(matched.len(), expected_len, "path={path}");
     }
 }
+
+#[test]
+fn open_log_reader_gz_header_errors_match_go() {
+    let dir = TempDir::new("gz_hdr");
+    let empty_path = dir.path().join("empty.gz");
+    std::fs::write(&empty_path, b"").unwrap();
+    let err = open_log_reader(LogFile {
+        file: File::open(&empty_path).unwrap(),
+        path: empty_path,
+        start: MysqlTime::default(),
+        compressed: true,
+    })
+    .err()
+    .expect("0-byte .gz must return EOF");
+    assert_eq!(err.to_string(), "EOF");
+
+    let short_path = dir.path().join("short.gz");
+    std::fs::write(&short_path, b"notgz").unwrap();
+    let err = open_log_reader(LogFile {
+        file: File::open(&short_path).unwrap(),
+        path: short_path,
+        start: MysqlTime::default(),
+        compressed: true,
+    })
+    .err()
+    .expect("<10-byte non-gzip .gz must return unexpected EOF");
+    assert_eq!(err.to_string(), "unexpected EOF");
+
+    let bad_path = dir.path().join("bad.gz");
+    std::fs::write(&bad_path, b"not a valid gzip stream header").unwrap();
+    let err = open_log_reader(LogFile {
+        file: File::open(&bad_path).unwrap(),
+        path: bad_path,
+        start: MysqlTime::default(),
+        compressed: true,
+    })
+    .err()
+    .expect(">=10-byte non-gzip .gz must return gzip: invalid header");
+    assert_eq!(err.to_string(), "gzip: invalid header");
+}
