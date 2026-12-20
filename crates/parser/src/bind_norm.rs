@@ -99,6 +99,7 @@ fn walk_stmt(stmt: &Stmt, out: &mut Vec<(String, String)>, checked: bool) -> boo
         Stmt::Select(s) => walk_select(s, out, checked),
         Stmt::SetOpr(s) => walk_set_opr(s, out, checked),
         Stmt::Explain(e) => walk_stmt(&e.stmt, out, checked),
+        Stmt::Trace(t) => walk_stmt(&t.stmt, out, checked),
         _ => !checked,
     }
 }

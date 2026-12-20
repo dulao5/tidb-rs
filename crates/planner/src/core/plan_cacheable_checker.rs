@@ -323,6 +323,7 @@ impl<V: Visit> Walker<'_, V> {
             // ExplainStmt.Accept: visit the inner statement so TableNameCollector preloads its tables;
             // QBHintHandler skips CNode::Explain so EXPLAIN does not double-walk the inner query.
             Stmt::Explain(explain) => self.node(CNode::Explain, |w| w.stmt(&explain.stmt)),
+            Stmt::Trace(trace) => self.node(CNode::Other, |w| w.stmt(&trace.stmt)),
             // ShowStmt.Accept: Table, Column, Pattern, Where, Limit.
             Stmt::Show(show) => {
                 if show.unported.is_some() {
@@ -889,6 +890,7 @@ pub fn is_physical_plan_cacheable(
         | PhysicalKind::Deallocate
         | PhysicalKind::DDL
         | PhysicalKind::ShowNextRowID
+        | PhysicalKind::Trace
         | PhysicalKind::ShowDDL
         | PhysicalKind::ShowDDLJobs
         | PhysicalKind::ShowDDLJobQueries

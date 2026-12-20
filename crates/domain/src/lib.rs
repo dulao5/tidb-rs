@@ -18,6 +18,7 @@ pub mod domain_sysvars;
 pub mod infosync;
 pub mod mdl;
 pub mod meta_policy;
+pub mod optimize_trace;
 pub mod plan_cache;
 pub mod runaway_watches;
 pub mod schema_checker;

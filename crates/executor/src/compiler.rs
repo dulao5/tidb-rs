@@ -138,7 +138,7 @@ fn planner_optimize(
 /// Keeping this cheap pre-check in `planner_optimize` avoids allocating the subquery evaluation
 /// closure on point-get and plain base-table queries.
 // glue: N2 lazy EvalSubqueryFirstRow guard
-fn stmt_may_eval_subquery(node_w: &NodeW<'_>) -> bool {
+pub(crate) fn stmt_may_eval_subquery(node_w: &NodeW<'_>) -> bool {
     if node_w
         .get_resolve_context()
         .lock()
@@ -164,6 +164,7 @@ fn stmt_has_subquery(stmt: &ast::Stmt) -> bool {
     match stmt {
         ast::Stmt::Select(sel) => select_has_subquery(sel),
         ast::Stmt::Explain(ex) => stmt_has_subquery(&ex.stmt),
+        ast::Stmt::Trace(tr) => stmt_has_subquery(&tr.stmt),
         ast::Stmt::Execute(_) => true,
         ast::Stmt::SetOpr(set) => set_opr_list_has_subquery(&set.select_list),
         ast::Stmt::Show(show) => {

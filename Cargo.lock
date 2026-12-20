@@ -4143,6 +4143,8 @@ version = "0.0.0"
 dependencies = [
  "allocator-api2",
  "async-trait",
+ "base64 0.22.1",
+ "crc32fast",
  "flate2",
  "foldhash",
  "futures",
@@ -4154,6 +4156,7 @@ dependencies = [
  "tidb-base",
  "tidb-chunk",
  "tidb-codec",
+ "tidb-domain",
  "tidb-execdetails",
  "tidb-expression",
  "tidb-infoschema",

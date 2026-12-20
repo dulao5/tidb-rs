@@ -530,12 +530,6 @@ fn new_executor_stats(stmt_ctx: &Arc<StatementContext>, id: isize) -> ExecutorSt
     e
 }
 
-/// `topsqlstate.TopSQLEnabled()`: Top SQL is D14.2, not ported, so it is never enabled.
-// glue: stub, blocked-by:D14.2 (Top SQL)
-fn top_sql_enabled() -> bool {
-    false
-}
-
 impl ExecutorStats {
     /// Drops the statement context and the runtime stats (a kept point get executor between
     /// two executions, `glue::PointGetExecutor::release_stmt_state`).
@@ -556,17 +550,17 @@ impl ExecutorStats {
         self.stmt_ctx.as_ref()
     }
 
-    /// RegisterSQLAndPlanInExecForTopSQL registers the current SQL and Plan on top sql
-    // go: executorStats.RegisterSQLAndPlanInExecForTopSQL L1
+    /// RegisterSQLAndPlanInExecForTopSQL registers the current SQL and Plan on top sql.
+    // go: executorStats.RegisterSQLAndPlanInExecForTopSQL L2 (topsql.RegisterSQL / RegisterPlan metadata registration deferred to D14.3 per Owner ruling TS-A)
     pub fn register_sql_and_plan_in_exec_for_top_sql(&self) {
-        if top_sql_enabled()
+        if tidb_sessionctx::topsql_state::top_sql_enabled()
             && let Some(sc) = &self.stmt_ctx
             && sc
                 .is_sql_and_plan_registered
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
         {
-            // topsql.RegisterSQL / RegisterPlan (D14.2).
+            // topsql.RegisterSQL / RegisterPlan (D14.3).
             let _ = self.in_restricted_sql;
         }
     }

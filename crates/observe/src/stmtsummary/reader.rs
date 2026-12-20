@@ -410,14 +410,22 @@ fn timestamp(reader: &StmtSummaryReader, t: &gotime::Time) -> GoValue {
     GoValue::Time(new_time(from_go_time(&t), mysql::TypeTimestamp, 0))
 }
 
-/// The boundary error of a column whose input the new stack does not collect (spec §3.4).
-// glue: boundary of the columns of spec §3.4: blocked-by:N10 (request units), blocked-by:D14.2 (TiDB CPU time)
+/// The boundary error of a column whose input the new stack does not collect (spec §3.4 & §7.7).
+// glue: boundary of the columns of spec §3.4: blocked-by:N10 (request units), blocked-by:D14.3 (TiDB CPU time when tidb_enable_top_sql=ON)
 fn uncollected(column: &str) -> Option<Result<ColumnValueFactory, Error>> {
     let (block, what) = match column {
-        AvgTidbCPUTimeStr => (
-            "D14.2",
-            "the statements summary TiDB CPU time (the Top SQL CPU usage is not collected)",
-        ),
+        AvgTidbCPUTimeStr => {
+            // Owner ruling A1-strict (2026-12-20): when `tidb_enable_top_sql` is OFF (default),
+            // Go v8.5.8 reports 0 for `AVG_TIDB_CPU_TIME`; when ON, refuse before Open with
+            // `blocked-by:D14.3` rather than fabricating 0.
+            if !tidb_sessionctx::topsql_state::top_sql_enabled() {
+                return None;
+            }
+            (
+                "D14.3",
+                "the statements summary TiDB CPU time (Top SQL CPU sampling is not ported yet)",
+            )
+        }
         AvgRequestUnitReadStr
         | MaxRequestUnitReadStr
         | AvgRequestUnitWriteStr
@@ -624,6 +632,7 @@ fn column_value_factory(column: &str) -> Option<Result<ColumnValueFactory, Error
                 e.commit_count,
             )))
         },
+        AvgTidbCPUTimeStr => |_, _, e, _| Ok(GoValue::Int64(avg_int(e.sum_tidb_cpu, e.exec_count))),
         AvgTikvCPUTimeStr => |_, _, e, _| Ok(GoValue::Int64(avg_int(e.sum_tikv_cpu, e.exec_count))),
         MaxResultRowsStr => |_, _, e, _| Ok(GoValue::Int64(e.max_result_rows)),
         MinResultRowsStr => |_, _, e, _| Ok(GoValue::Int64(e.min_result_rows)),

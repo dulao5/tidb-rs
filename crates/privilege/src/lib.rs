@@ -79,6 +79,18 @@ pub trait PrivilegeManager: Send + Sync {
         grantable: bool,
     ) -> bool;
 
+    /// HasExplicitlyGrantedDynamicPrivilege verifies an explicitly granted DYNAMIC privilege
+    /// (without falling back to `SUPER`).
+    // glue: interface method Manager.HasExplicitlyGrantedDynamicPrivilege
+    fn has_explicitly_granted_dynamic_privilege(
+        &self,
+        _active_roles: &[RoleIdentity],
+        _priv_name: &str,
+        _grantable: bool,
+    ) -> bool {
+        false
+    }
+
     /// RequestDynamicVerificationWithUser verifies a DYNAMIC privilege for a specific user.
     // glue: interface method Manager.RequestDynamicVerificationWithUser
     fn request_dynamic_verification_with_user(

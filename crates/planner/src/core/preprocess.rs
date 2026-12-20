@@ -1600,6 +1600,15 @@ impl Walker<'_, '_> {
                 self.0.leave(PNode::Other)
             }
             Stmt::Explain(explain) => self.explain(explain),
+            Stmt::Trace(trace) => {
+                if self.0.enter(PNode::Other) {
+                    return self.0.leave(PNode::Other);
+                }
+                if !self.stmt(&mut trace.stmt) {
+                    return false;
+                }
+                self.0.leave(PNode::Other)
+            }
             Stmt::Show(show) => self.show(show),
             Stmt::Set(set) => self.set_stmt(set),
             Stmt::CreateIndex(create_idx) => self.create_index(create_idx),
@@ -2430,6 +2439,7 @@ impl<'a> CallSiteCollector<'a, '_> {
                 }
             }
             Stmt::Explain(explain) => self.stmt(&explain.stmt),
+            Stmt::Trace(trace) => self.stmt(&trace.stmt),
             Stmt::Show(show) => self.show(show),
             Stmt::Set(set) => {
                 for v in &set.variables {

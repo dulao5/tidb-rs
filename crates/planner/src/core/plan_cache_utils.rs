@@ -527,6 +527,10 @@ pub fn statement_table_names(stmt: &Stmt) -> Vec<(String, String)> {
             Stmt::Show(s) => Some(s.as_ref()),
             _ => None,
         },
+        Stmt::Trace(t) => match &t.stmt {
+            Stmt::Show(s) => Some(s.as_ref()),
+            _ => None,
+        },
         _ => None,
     };
     if let Some(show) = show
@@ -745,6 +749,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         | Stmt::Set(_)
         | Stmt::Show(_)
         | Stmt::Explain(_)
+        | Stmt::Trace(_)
         | Stmt::Admin(_)
         | Stmt::Kill(_)
         | Stmt::SetSessionStates(_) => {}
@@ -870,6 +875,18 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         Some(BuiltPlanInfo {
             schema: explain_plan.schema.clone(),
             output_names: explain_plan.output_names.clone(),
+        })
+    } else if matches!(&*prepared.stmt, Stmt::Trace(_)) {
+        let Stmt::Trace(ref mut trace) = *prepared.stmt else {
+            unreachable!()
+        };
+        let trace_plan = dest_builder.build_trace(ctx, trace)?;
+        if let Some(inner) = trace_plan.stmt_node.lock().take() {
+            trace.stmt = inner;
+        }
+        Some(BuiltPlanInfo {
+            schema: trace_plan.schema.clone(),
+            output_names: trace_plan.output_names.clone(),
         })
     } else {
         match &*prepared.stmt {

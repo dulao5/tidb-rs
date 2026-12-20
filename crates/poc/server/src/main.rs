@@ -752,16 +752,32 @@ fn main() {
     let result = runtime.block_on(async move {
         // Bind the status port on ControlRuntime so its TCP listener reactor and accepted
         // connections live on `tidb-rs-ctrl`, never on `ExecPool`.
-        let (status_listener, status_cluster_tls) = if effective_status_port == 0 {
-            (None, None)
-        } else {
-            let cluster_tls = match status::build_cluster_tls_config(&tidb_cfg.security) {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    tidb_base::log_error!("invalid TLS config", "error" => e.as_str());
-                    return Err(std::io::Error::other(format!("invalid cluster TLS config: {e}")));
-                }
-            };
+        let (status_listener, status_cluster_tls, status_cluster_tls_client) =
+            if effective_status_port == 0 {
+                (None, None, None)
+            } else {
+                let cluster_tls = match status::build_cluster_tls_config(&tidb_cfg.security) {
+                    Ok(cfg) => cfg,
+                    Err(e) => {
+                        tidb_base::log_error!("invalid TLS config", "error" => e.as_str());
+                        return Err(std::io::Error::other(format!(
+                            "invalid cluster TLS config: {e}"
+                        )));
+                    }
+                };
+                let cluster_tls_client =
+                    match status::build_cluster_tls_client_config(&tidb_cfg.security) {
+                        Ok(cfg) => cfg,
+                        Err(e) => {
+                            tidb_base::log_error!(
+                                "invalid cluster TLS client config",
+                                "error" => e.as_str()
+                            );
+                            return Err(std::io::Error::other(format!(
+                                "invalid cluster TLS client config: {e}"
+                            )));
+                        }
+                    };
             let host = effective_status_host.clone();
             let listener = ctrl_handle
                 .spawn(async move {
@@ -775,7 +791,7 @@ fn main() {
                 })
                 .await
                 .map_err(|e| std::io::Error::other(format!("bind status listener task: {e}")))??;
-            (Some(listener), cluster_tls)
+            (Some(listener), cluster_tls, cluster_tls_client)
         };
         let advertised_status_port = match (args.advertise_status_port, &status_listener) {
             (Some(p), _) => p,
@@ -1494,6 +1510,13 @@ fn main() {
                 shadow_mismatches,
                 log_file: tidb_cfg.log.file.file_log_config.filename.clone(),
                 coprocessor: Some(cop_server),
+                optimize_trace: status::OptimizeTraceStatusConfig {
+                    info_syncer: sync.as_ref().map(|s| s.info_syncer()),
+                    advertise_address: advertise_ip(&args, &effective_host).to_string(),
+                    status_port: u32::from(advertised_status_port),
+                    cluster_tls_client: status_cluster_tls_client,
+                    dir_override: None,
+                },
             };
             let status_ctrl = ctrl_handle.clone();
             ctrl_handle.spawn(async move {
@@ -1901,6 +1924,12 @@ fn apply_startup_global_vars(cfg: &tidb_base::config::Config, effective_port: u1
     });
     // Go `cmd/tidb-server/main.go:808`: `executor.GlobalDiskUsageTracker.SetBytesLimit(cfg.TempStorageQuota)`.
     tidb_executor::select::GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(cfg.temp_storage_quota);
+    if cfg.instance.stmt_summary_enable_persistent {
+        // log-skip: startup operator notice for deferred persistent statements summary v2 (D14.3, Owner ruling V2-A)
+        tidb_base::log_warn!(
+            "tidb_stmt_summary_enable_persistent is enabled, but persistent statements summary v2 (D14.3) is not ported yet; v1 summary recording is disabled and STATEMENTS_SUMMARY* queries will fail as unsupported (D14.3)"
+        );
+    }
 }
 
 /// Verifies that the configured `tmp-storage-quota` does not exceed the available capacity of

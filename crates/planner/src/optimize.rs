@@ -112,6 +112,9 @@ pub fn ast_is_read_only(node: &Stmt) -> Result<bool, Error> {
             Ok(true)
         }
         s if crate::core::plan_cache_utils::is_prepare_only_dml(s) => Ok(false),
+        // Go `ast.IsReadOnly` (`pkg/parser/ast/util.go:24-71`) returns `false` for `*ast.TraceStmt`
+        // (controls strict-mode TiFlash filtering and read-only mode rejection).
+        Stmt::Trace(_) => Ok(false),
         Stmt::Unported(_) => Err(blocked(
             "D09.15",
             "IsReadOnly of an unported statement (primarily DML/DDL write path)",
@@ -284,7 +287,7 @@ fn optimize_stmt_with_binding(
         && (RestrictedReadOnly.load(Ordering::SeqCst)
             || VarTiDBSuperReadOnly.load(Ordering::SeqCst))
     {
-        let allowed = allow_in_read_only_mode(node.node)?;
+        let allowed = allow_in_read_only_mode(ctx, node.node)?;
         if !allowed {
             return Err(ErrSQLInReadOnlyMode.clone());
         }
@@ -618,15 +621,44 @@ pub fn optimize_ast_node_with_visit_infos(
     }
 }
 
-/// `allowInReadOnlyMode`: Go returns true at once when no privilege manager is registered.
-/// tidb-rs has none until D04.1 (VS1 plan §3.2: the PoC's single-user model), so that is
-/// the branch taken; the rest of the function (the dynamic privilege, the statement kinds,
-/// COMMIT's transaction check) comes with D04.1.
-// go: allowInReadOnlyMode L1 [M-CTX]
-pub fn allow_in_read_only_mode(node: &Stmt) -> Result<bool, Error> {
-    let _ = node;
-    // pm := privilege.GetPrivilegeManager(sctx); pm == nil
-    Ok(true)
+/// `allowInReadOnlyMode` (`pkg/planner/optimize.go:433-471`): checks whether `node` is permitted
+/// while `tidb_restricted_read_only` or `tidb_super_read_only` is enabled. Returns `true` when no
+/// privilege manager is registered (matching Go's `pm == nil`), when the session holds an explicit
+/// `RESTRICTED_REPLICA_WRITER_ADMIN` dynamic privilege, when the statement is in Go's read-only
+/// control allowlist, or when `IsReadOnly(node, vars)` is `true`.
+// go: allowInReadOnlyMode L2 (read-only node: CommitStmt has no write txn rollback branch)
+pub fn allow_in_read_only_mode(ctx: &PlanCtx<'_>, node: &Stmt) -> Result<bool, Error> {
+    let Some(pm) = ctx.privilege_manager.as_ref() else {
+        return Ok(true);
+    };
+    if pm.has_explicitly_granted_dynamic_privilege(
+        &ctx.vars.active_roles,
+        "RESTRICTED_REPLICA_WRITER_ADMIN",
+        false,
+    ) {
+        return Ok(true);
+    }
+    match node {
+        Stmt::Set(_)
+        | Stmt::Use(_)
+        | Stmt::Show(_)
+        | Stmt::Prepare(_)
+        | Stmt::Begin(_)
+        | Stmt::Rollback(_) => return Ok(true),
+        // glue: CommitStmt write-txn rollback branch in allowInReadOnlyMode (optimize.go:459-466), blocked-by:D05.4 (write txns not yet on new stack; must reject & rollback non-read-only txn on COMMIT once D05.4 lands)
+        Stmt::Commit(_) => return Ok(true),
+        Stmt::Unported(n) => {
+            let kind = n.kind.split('#').next().unwrap_or("");
+            if matches!(
+                kind,
+                "AnalyzeTableStmt" | "CreateBindingStmt" | "DropBindingStmt"
+            ) {
+                return Ok(true);
+            }
+        }
+        _ => {}
+    }
+    is_read_only(node, ctx.vars)
 }
 
 /// `saveLogicalPlanBuildCtx` / `restoreLogicalPlanBuildCtx` save the statement context's
@@ -840,6 +872,29 @@ fn build_and_optimize_with_builder<'ast>(
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
         let names = plan.output_names();
         return Ok((Arc::new(plan) as PhysicalPlanRef, names, 0.0));
+    }
+    if matches!(*node.node, Stmt::Trace(_)) {
+        reset_for_build(ctx.vars);
+        builder.resolve_ctx = Some(node.get_resolve_context());
+        let begin_rewrite = std::time::Instant::now();
+        let trace_plan = {
+            let Stmt::Trace(ref mut trace) = *node.node else {
+                unreachable!()
+            };
+            builder.build_trace(ctx, trace)?
+        };
+        ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
+        ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
+        if let Err(err) = check_build_privileges_and_mode(ctx, node, is, builder, checked) {
+            if let Stmt::Trace(ref mut trace) = *node.node
+                && let Some(inner) = trace_plan.stmt_node.lock().take()
+            {
+                trace.stmt = inner;
+            }
+            return Err(err);
+        }
+        let names = trace_plan.output_names();
+        return Ok((Arc::new(trace_plan) as PhysicalPlanRef, names, 0.0));
     }
 
     // todo: you can customize each round's special builder (like semi join rewrite or not by signal)

@@ -948,6 +948,7 @@ impl Stmt {
             Stmt::CreateIndex(c) => c.restore(out),
             Stmt::DropIndex(d) => d.restore(out),
             Stmt::Admin(a) => a.restore(out),
+            Stmt::Trace(t) => t.restore(out),
             Stmt::Unported(n) => Err(format!("unported stmt {}", n.kind)),
         }
     }
@@ -1039,6 +1040,26 @@ impl ExplainStmt {
             out.push_str("ANALYZE ");
         }
         if !self.analyze || self.format.to_lowercase() != "row" {
+            out.push_str("FORMAT = ");
+            string(out, &self.format);
+            out.push(' ');
+        }
+        self.stmt.restore(out)
+    }
+}
+
+impl TraceStmt {
+    // go: TraceStmt.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("TRACE ");
+        if self.trace_plan {
+            out.push_str("PLAN ");
+            if !self.trace_plan_target.is_empty() {
+                out.push_str("TARGET = ");
+                string(out, &self.trace_plan_target);
+                out.push(' ');
+            }
+        } else if self.format != "row" {
             out.push_str("FORMAT = ");
             string(out, &self.format);
             out.push(' ');
@@ -2678,5 +2699,45 @@ mod raw_restore_tests {
         let mut restored = String::new();
         let err = out_empty.stmts[0].restore(&mut restored).unwrap_err();
         assert_eq!(err, "An error occurred while restore PrepareStmt");
+    }
+
+    #[test]
+    fn trace_stmt_parse_restore_and_label() {
+        let cases = [
+            ("TRACE SELECT 1", "TRACE SELECT 1"),
+            ("TRACE FORMAT = 'row' SELECT 1", "TRACE SELECT 1"),
+            (
+                "TRACE FORMAT = 'json' SELECT 1",
+                "TRACE FORMAT = 'json' SELECT 1",
+            ),
+            (
+                "TRACE FORMAT = 'log' SELECT 1",
+                "TRACE FORMAT = 'log' SELECT 1",
+            ),
+            ("TRACE PLAN SELECT 1", "TRACE PLAN SELECT 1"),
+            (
+                "TRACE PLAN TARGET = 'estimation' SELECT 1",
+                "TRACE PLAN TARGET = 'estimation' SELECT 1",
+            ),
+            (
+                "TRACE PLAN TARGET = 'debug' SELECT 1",
+                "TRACE PLAN TARGET = 'debug' SELECT 1",
+            ),
+            ("TRACE PLAN (SELECT 1)", "TRACE PLAN (SELECT 1)"),
+            ("TRACE PLAN SET @a = 1", "TRACE PLAN SET @`a`=1"),
+        ];
+        for (sql, want_restored) in cases {
+            let out = parse(sql, &ParseOptions::default()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(out.stmts.len(), 1, "{sql}");
+            assert!(
+                matches!(out.stmts[0], ast::Stmt::Trace(_)),
+                "expected Stmt::Trace for {sql}, got {:?}",
+                out.stmts[0]
+            );
+            assert_eq!(ast::get_stmt_label(&out.stmts[0]), Some("Trace"), "{sql}");
+            let mut restored = String::new();
+            out.stmts[0].restore(&mut restored).unwrap();
+            assert_eq!(restored, want_restored, "{sql}");
+        }
     }
 }
