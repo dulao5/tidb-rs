@@ -171,8 +171,12 @@ impl Runtime {
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(n)
                     .thread_name(cfg.thread_name.clone())
-                    // An idle worker's buffered metric observations show up in scrapes.
-                    .on_thread_park(crate::local::flush_thread)
+                    // An idle worker's buffered metric observations show up in scrapes, and
+                    // idle workers flush any open Top SQL CPU window without lingering tags.
+                    .on_thread_park(|| {
+                        crate::local::flush_thread();
+                        crate::topsql_cpu::flush_current_thread_if_nonempty();
+                    })
                     .enable_all()
                     .build()?;
                 let id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
@@ -189,7 +193,10 @@ impl Runtime {
                 let mut threads = Vec::with_capacity(n);
                 for i in 0..n {
                     let rt = tokio::runtime::Builder::new_current_thread()
-                        .on_thread_park(crate::local::flush_thread)
+                        .on_thread_park(|| {
+                            crate::local::flush_thread();
+                            crate::topsql_cpu::flush_current_thread_if_nonempty();
+                        })
                         .enable_all()
                         .build()?;
                     handles.push(rt.handle().clone());

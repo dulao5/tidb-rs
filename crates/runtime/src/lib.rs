@@ -32,6 +32,7 @@ pub mod pool;
 pub mod slice;
 pub mod stall;
 pub mod store_window;
+pub mod topsql_cpu;
 pub mod wait_group;
 
 pub use admission::Admission;
@@ -57,6 +58,10 @@ pub use store_window::InflightPermit;
 pub use store_window::StoreTokenLimitError;
 pub use store_window::StoreWindows;
 pub use store_window::StoreWindowsConfig;
+pub use topsql_cpu::SmallDigest;
+pub use topsql_cpu::StmtCpuSink;
+pub use topsql_cpu::TopSqlTagGuard;
+pub use topsql_cpu::TopSqlTaskTag;
 pub use wait_group::DoneGuard;
 pub use wait_group::WaitGroup;
 

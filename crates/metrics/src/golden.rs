@@ -359,6 +359,31 @@ pub const TIDB: &[GoMetric] = &[
     ),
 ];
 
+/// Top SQL families (`R:pkg/metrics/topsql.go`), emitted once Top SQL reporting or drop paths run.
+pub const TOPSQL: &[GoMetric] = &[
+    m(
+        "tidb_topsql_ignored_total",
+        Counter,
+        &["type"],
+        None,
+        "R:pkg/metrics/topsql.go:28",
+    ),
+    m(
+        "tidb_topsql_report_duration_seconds",
+        Histogram,
+        &["type", "result"],
+        Some((0.001, 2.0, 24)),
+        "R:pkg/metrics/topsql.go:36",
+    ),
+    m(
+        "tidb_topsql_report_data_total",
+        Histogram,
+        &["type"],
+        Some((1.0, 2.0, 20)),
+        "R:pkg/metrics/topsql.go:45",
+    ),
+];
+
 /// Families recorded by tikv-client (our fork, feature `client-go-metrics`).
 pub const CLIENT: &[GoMetric] = &[
     m(

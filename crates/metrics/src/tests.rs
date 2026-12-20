@@ -293,3 +293,31 @@ fn table_cache_metrics_match_go_names_and_increment() {
         assert!(text.contains(want), "missing {want}\n{text}");
     }
 }
+
+#[test]
+fn topsql_metrics_match_go() {
+    topsql::init_topsql_metrics();
+    topsql::ignored_counter()
+        .with_label_values(&["ignore_exceed_sql"])
+        .inc();
+    topsql::report_duration_histogram()
+        .with_label_values(&["all", topsql::LBL_OK])
+        .observe(0.005);
+    topsql::report_data_histogram()
+        .with_label_values(&["record"])
+        .observe(12.0);
+
+    let text = gather_text();
+    let problems = golden::check(&text, golden::TOPSQL);
+    assert!(problems.is_empty(), "{problems:#?}\n{text}");
+    for want in [
+        "# HELP tidb_topsql_ignored_total Counter of ignored top-sql metrics (register-sql, register-plan, collect-data and report-data), normally it should be 0.",
+        r#"tidb_topsql_ignored_total{type="ignore_exceed_sql"} 1"#,
+        "# HELP tidb_topsql_report_duration_seconds Bucket histogram of reporting time (s) to the top-sql agent",
+        r#"tidb_topsql_report_duration_seconds_count{result="ok",type="all"} 1"#,
+        "# HELP tidb_topsql_report_data_total Bucket histogram of reporting records/sql/plan count to the top-sql agent.",
+        r#"tidb_topsql_report_data_total_count{type="record"} 1"#,
+    ] {
+        assert!(text.contains(want), "missing {want}\n{text}");
+    }
+}

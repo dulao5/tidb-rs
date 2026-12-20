@@ -36,6 +36,7 @@ use std::time::Instant;
 
 use crate::metrics;
 use crate::metrics::TaskMetrics;
+use crate::topsql_cpu::TopSqlTagInner;
 
 /// Time-slice and stall parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,9 +98,11 @@ impl CpuRecorder {
 struct TaskState {
     cfg: SliceConfig,
     poll_start: Cell<Instant>,
+    topsql_slice_start: Cell<Instant>,
     calls: Cell<u32>,
     cpu: Cell<Duration>,
     recorder: RefCell<Option<CpuRecorder>>,
+    topsql_tag: RefCell<Option<Arc<TopSqlTagInner>>>,
 }
 
 tokio::task_local! {
@@ -205,8 +208,12 @@ impl<F: Future> Future for Instrumented<F> {
         let start = Instant::now();
         TASK.with(|t| {
             t.poll_start.set(start);
+            t.topsql_slice_start.set(start);
             t.calls.set(0);
         });
+        if crate::topsql_cpu::is_enabled() {
+            crate::topsql_cpu::ensure_thread_baseline(start);
+        }
         let out = self.inner.as_mut().poll(cx);
         let end = Instant::now();
         let d = end.saturating_duration_since(start);
@@ -215,12 +222,23 @@ impl<F: Future> Future for Instrumented<F> {
         } else {
             None
         };
-        TASK.with(|t| {
+        let topsql_flush = TASK.with(|t| {
             t.cpu.set(t.cpu.get() + d);
             if let Some(r) = t.recorder.borrow().as_ref() {
                 r.add(d);
             }
+            if crate::topsql_cpu::is_enabled() {
+                let slice_start = t.topsql_slice_start.get();
+                let slice_d = end.saturating_duration_since(slice_start);
+                let tag = t.topsql_tag.borrow();
+                crate::topsql_cpu::record_poll_slice_pending(tag.as_ref(), slice_d, end)
+            } else {
+                None
+            }
         });
+        if let Some(pending) = topsql_flush {
+            pending.commit();
+        }
         metrics::cpu_slice(d, end);
         if d > cfg.stall_threshold {
             let cause = match (before, after) {
@@ -254,16 +272,19 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let recorder = TASK
-        .try_with(|t| t.recorder.borrow().clone())
+    let (recorder, topsql_tag) = TASK
+        .try_with(|t| (t.recorder.borrow().clone(), t.topsql_tag.borrow().clone()))
         .ok()
-        .flatten();
+        .unwrap_or((None, None));
+    let now = Instant::now();
     let state = TaskState {
         cfg,
-        poll_start: Cell::new(Instant::now()),
+        poll_start: Cell::new(now),
+        topsql_slice_start: Cell::new(now),
         calls: Cell::new(0),
         cpu: Cell::new(Duration::ZERO),
         recorder: RefCell::new(recorder),
+        topsql_tag: RefCell::new(topsql_tag),
     };
     let m = metrics::task(name);
     m.live.inc();
@@ -387,4 +408,51 @@ pub fn set_cpu_recorder(r: Option<CpuRecorder>) -> Option<CpuRecorder> {
 // glue: CPU accounting
 pub fn task_cpu_time() -> Option<Duration> {
     TASK.try_with(|t| t.cpu.get()).ok()
+}
+
+// glue: Top SQL task tag reader for `topsql_cpu`
+pub(crate) fn current_task_topsql_tag() -> Option<Arc<TopSqlTagInner>> {
+    TASK.try_with(|t| t.topsql_tag.borrow().clone())
+        .ok()
+        .flatten()
+}
+
+// glue: Top SQL task tag swap outcome
+pub(crate) struct TagSwapResult {
+    pub prev: Option<Arc<TopSqlTagInner>>,
+    pub outgoing_slice: Option<(Duration, Instant)>,
+}
+
+// glue: Top SQL task tag swapper for `topsql_cpu`
+pub(crate) fn swap_task_topsql_tag(
+    next: Option<Arc<TopSqlTagInner>>,
+    record_slice: bool,
+) -> Option<TagSwapResult> {
+    TASK.try_with(|t| {
+        let prev = t.topsql_tag.replace(next);
+        let outgoing_slice = if record_slice {
+            let now = Instant::now();
+            let prev_start = t.topsql_slice_start.replace(now);
+            Some((now.saturating_duration_since(prev_start), now))
+        } else {
+            None
+        };
+        TagSwapResult {
+            prev,
+            outgoing_slice,
+        }
+    })
+    .ok()
+}
+
+// glue: Top SQL in-flight slice reader for zero-syscall tail credit
+pub(crate) fn take_current_task_tag_and_in_flight() -> Option<(Arc<TopSqlTagInner>, Duration)> {
+    TASK.try_with(|t| {
+        let tag = t.topsql_tag.borrow().clone()?;
+        let now = Instant::now();
+        let prev_start = t.topsql_slice_start.replace(now);
+        Some((tag, now.saturating_duration_since(prev_start)))
+    })
+    .ok()
+    .flatten()
 }

@@ -135,9 +135,15 @@ impl BlockingPool {
             running: c.metrics.running,
             _permit: permit,
         };
+        let topsql_tag = if crate::topsql_cpu::is_enabled() {
+            crate::topsql_cpu::current_task_tag()
+        } else {
+            None
+        };
         tokio::task::spawn_blocking(move || {
             // Released when `f` returns or unwinds.
             let _slot = slot;
+            let _topsql_guard = topsql_tag.map(crate::topsql_cpu::BlockingCpuGuard::new);
             f()
         })
         .await
@@ -170,9 +176,15 @@ impl BlockingPool {
             running: c.metrics.running,
             _permit: permit,
         };
+        let topsql_tag = if crate::topsql_cpu::is_enabled() {
+            crate::topsql_cpu::current_task_tag()
+        } else {
+            None
+        };
         Ok(handle.spawn_blocking(move || {
             // Released when `f` returns or unwinds.
             let _slot = slot;
+            let _topsql_guard = topsql_tag.map(crate::topsql_cpu::BlockingCpuGuard::new);
             f()
         }))
     }
