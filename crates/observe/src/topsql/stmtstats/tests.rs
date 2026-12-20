@@ -303,3 +303,34 @@ async fn aggregator_async_loop_collects_and_closes_cleanly() {
         .sum();
     assert_eq!(total_exec, 1);
 }
+
+#[test]
+fn aggregator_max_stmt_stats_size_cap() {
+    let agg = Aggregator::with_interval(Duration::from_secs(1));
+
+    // At exactly MAX_STMT_STATS_SIZE, Go `aggregator.go:100` (`statsLen > maxStmtStatsSize`)
+    // still accepts registration, incrementing to MAX_STMT_STATS_SIZE + 1.
+    agg.set_stats_len_for_test(MAX_STMT_STATS_SIZE);
+    let accepted = StatementStats::new_unregistered();
+    agg.register(Arc::clone(&accepted));
+    assert_eq!(agg.stats_len(), MAX_STMT_STATS_SIZE + 1);
+
+    // At MAX_STMT_STATS_SIZE + 1, subsequent registrations are rejected without changing stats_len.
+    let rejected = StatementStats::new_unregistered();
+    agg.register(Arc::clone(&rejected));
+    assert_eq!(agg.stats_len(), MAX_STMT_STATS_SIZE + 1);
+
+    // Only the accepted session is drained by aggregate(); rejected remains untouched.
+    accepted.on_execution_begin(b"sql_ok", b"", 1);
+    rejected.on_execution_begin(b"sql_drop", b"", 1);
+    agg.aggregate();
+    assert!(
+        accepted.take().is_empty(),
+        "accepted session must be drained"
+    );
+    assert_eq!(
+        rejected.take().len(),
+        1,
+        "rejected session must not be registered or drained"
+    );
+}

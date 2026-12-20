@@ -345,6 +345,10 @@ impl Transaction for TikvTxn {
                     val.downcast_ref::<Option<Arc<dyn tidb_kv::option::KvExecCounterHook>>>()
                 {
                     self.kv_txn.set_rpc_interceptor(hook.clone());
+                } else {
+                    panic!(
+                        "RPCInterceptor option expects Arc<dyn KvExecCounterHook> or Option<Arc<dyn KvExecCounterHook>>"
+                    );
                 }
             }
             o::SnapInterceptor => {

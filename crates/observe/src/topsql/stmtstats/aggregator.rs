@@ -70,10 +70,18 @@ impl Aggregator {
     }
 
     /// Starts the background aggregation loop on the current Tokio runtime (`Handle::try_current`).
+    /// Production callers should prefer [`Self::start_on`] with `ControlRuntime`.
     // go: aggregator.start L2 (spawns async ticker on Tokio runtime handle instead of a Go goroutine)
     pub fn start(self: &Arc<Self>) {
-        if let Ok(handle) = Handle::try_current() {
-            self.start_on(&handle);
+        match Handle::try_current() {
+            Ok(handle) => self.start_on(&handle),
+            Err(_) => {
+                // log-skip: Rust-only warning when start() is invoked outside a Tokio runtime
+                tidb_base::log_warn!(
+                    "topsql stmtstats aggregator start called without active tokio runtime; use setup_aggregator_on",
+                    "category" => "top-sql",
+                );
+            }
         }
     }
 
@@ -235,6 +243,14 @@ impl Aggregator {
     // glue: stats count accessor
     pub fn stats_len(&self) -> u32 {
         self.stats_len.load(Ordering::Relaxed)
+    }
+
+    /// Test-only helper to prime `stats_len` near [`MAX_STMT_STATS_SIZE`] without allocating a
+    /// million sessions.
+    // glue: test helper for maxStmtStatsSize cap boundary
+    #[cfg(test)]
+    pub(super) fn set_stats_len_for_test(&self, len: u32) {
+        self.stats_len.store(len, Ordering::Relaxed);
     }
 }
 

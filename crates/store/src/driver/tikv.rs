@@ -569,6 +569,8 @@ impl KVTxn {
         self.snapshot.set_resource_group_tagger(tagger);
     }
 
+    /// Binds an RPC target observer on this transaction's read snapshot.
+    /// (This read-only node sends no Commit/Rollback/LockKeys mutation RPCs.)
     // go-l3: ADR-0008 client-go txnkv/transaction KVTxn.SetRPCInterceptor
     pub fn set_rpc_interceptor(
         &mut self,

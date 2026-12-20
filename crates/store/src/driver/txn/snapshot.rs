@@ -304,6 +304,10 @@ fn apply_kv_snapshot_option(kv_snapshot: &KVSnapshot, opt: isize, val: &OptionVa
                 val.downcast_ref::<Option<Arc<dyn tidb_kv::option::KvExecCounterHook>>>()
             {
                 kv_snapshot.set_rpc_interceptor(hook.clone());
+            } else {
+                panic!(
+                    "RPCInterceptor option expects Arc<dyn KvExecCounterHook> or Option<Arc<dyn KvExecCounterHook>>"
+                );
             }
         }
         o::RequestSourceInternal => {
