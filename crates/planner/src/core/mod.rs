@@ -30,6 +30,7 @@ pub mod memtable_predicate_extractor;
 pub mod optimizer;
 pub mod partidx;
 pub mod partition_prune;
+pub mod pb_to_plan;
 #[cfg(test)]
 mod physical_join_tests;
 pub mod physical_plans;

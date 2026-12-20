@@ -3203,6 +3203,14 @@ impl SessionContext for SessionCore {
             None => true,
         }
     }
+    // glue: privilege.GetPrivilegeManager accessor for CoprocessorDAGHandler
+    fn get_privilege_manager(&self) -> Option<tidb_privilege::PrivilegeManagerRef> {
+        self.sctx.privilege_manager.clone()
+    }
+    // glue: privilege manager setter for CoprocessorDAGHandler
+    fn set_privilege_manager(&mut self, pm: Option<tidb_privilege::PrivilegeManagerRef>) {
+        self.sctx.privilege_manager = pm;
+    }
     // glue: interface method BindHandle.GetAllGlobalBindings for ShowExec.fetchShowBind
     fn get_all_global_bindings(
         &mut self,
