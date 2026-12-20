@@ -272,9 +272,9 @@ fn optimize_stmt_with_binding(
 ) -> Result<(OptimizedPlan, NameSlice), Error> {
     if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
         // debugtrace.EnterContextCommon(pctx); defer debugtrace.LeaveContextCommon(pctx)
-        // glue: blocked-by:D14.2 (the optimizer debug trace is only switched on by PLAN REPLAYER / TRACE PLAN TARGET='debug')
+        // glue: blocked-by:D14.3 (the optimizer debug trace is only switched on by PLAN REPLAYER / TRACE PLAN TARGET='debug')
         return Err(blocked(
-            "D14.2",
+            "D14.3",
             "the optimizer debug trace (PLAN REPLAYER)",
         ));
     }
@@ -870,9 +870,9 @@ pub fn optimize(
     is: &dyn InfoSchemaLookup,
 ) -> Result<(PhysicalPlanRef, NameSlice, f64), Error> {
     if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
-        // glue: blocked-by:D14.2 (the optimizer debug trace is only switched on by PLAN REPLAYER / TRACE PLAN TARGET='debug')
+        // glue: blocked-by:D14.3 (the optimizer debug trace is only switched on by PLAN REPLAYER / TRACE PLAN TARGET='debug')
         return Err(blocked(
-            "D14.2",
+            "D14.3",
             "the optimizer debug trace (PLAN REPLAYER)",
         ));
     }
