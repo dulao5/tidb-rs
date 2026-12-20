@@ -6,7 +6,6 @@
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::errors::RedactLogDisable;
 use tidb_base::kv::StoreType;
 use tidb_expr_pushdown::infer_pushdown::can_exprs_push_down;
@@ -16,6 +15,7 @@ use tidb_expression::util::{
     contain_virtual_column, extract_columns_from_expressions, extract_cor_columns,
 };
 use tidb_expression::{Column, CorrelatedColumn, Expr, ExprRef};
+use tidb_observe::plancodec::id::type_string_to_physical_id;
 
 use crate::arena::PlanId;
 use crate::base::{self, LogicalPlan, ReplaceMap};
@@ -57,12 +57,6 @@ impl LogicalSelection {
             && self.can_push_to_cop(ctx, store_tp)
             && can_exprs_push_down(&ctx.push_down_ctx()?, &self.conditions, store_tp))
     }
-}
-
-// glue: stub of LogicalSelection.HashCode, blocked-by:D14.2 (plancodec.TypeStringToPhysicalID, util/plancodec)
-/// The boundary of the stubbed `LogicalSelection` functions above.
-pub fn selection_boundary(block: &str, what: &str) -> Error {
-    blocked(block, what)
 }
 
 impl LogicalPlan for LogicalSelection {
@@ -220,12 +214,29 @@ impl LogicalPlan for LogicalSelection {
     }
 
     /// HashCode implements base.LogicalPlan.<0th> interface.
-    // glue: dispatch to the HashCode boundary stub above
+    // go: LogicalSelection.HashCode L1
     fn hash_code(&self) -> Result<Vec<u8>, Error> {
-        Err(selection_boundary(
-            "D14.2",
-            "plancodec.TypeStringToPhysicalID (LogicalSelection.HashCode)",
-        ))
+        // PlanType + SelectOffset + ConditionNum + [Conditions]
+        // Conditions are commonly `ScalarFunction`s, whose hashcode usually has a
+        // length larger than 20, so we pre-alloc 25 bytes for each expr's hashcode.
+        let mut result = Vec::with_capacity(12 + self.conditions.len() * 25);
+        crate::util::misc::encode_int_as_uint32(&mut result, type_string_to_physical_id(self.tp()));
+        crate::util::misc::encode_int_as_uint32(&mut result, self.query_block_offset());
+        crate::util::misc::encode_int_as_uint32(&mut result, self.conditions.len() as isize);
+
+        let mut cond_hash_codes: Vec<&[u8]> = self
+            .conditions
+            .iter()
+            .map(|expr| expr.hash_code())
+            .collect();
+        // Sort the conditions, so `a > 1 and a < 100` can equal to `a < 100 and a > 1`.
+        cond_hash_codes.sort_unstable();
+
+        for cond_hash_code in cond_hash_codes {
+            crate::util::misc::encode_int_as_uint32(&mut result, cond_hash_code.len() as isize);
+            result.extend_from_slice(cond_hash_code);
+        }
+        Ok(result)
     }
 
     /// PredicatePushDown implements base.LogicalPlan.<1st> interface.

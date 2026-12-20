@@ -515,16 +515,26 @@ impl opts::MapOps for StmtSummaryByDigestMap {
     }
 }
 
+/// Whether persistent statements summary v2 (`tidb_stmt_summary_enable_persistent`) is enabled.
+/// Go's `stmtsummaryv2.Enabled()` / `Add()` never touch the v1 `StmtSummaryByDigestMap` when
+/// persistent mode is enabled (`pkg/util/stmtsummary/v2/stmtsummary.go:505-526`).
+// glue: matches Go stmtsummaryv2 persistent-mode dispatch (D14.2 O-1)
+fn stmt_summary_persistent() -> bool {
+    tidb_base::config::get_global_config()
+        .instance
+        .stmt_summary_enable_persistent
+}
+
 /// Enabled returns whether statement summary is enabled.
-// go: stmtSummaryByDigestMap.Enabled L1
+// go: stmtSummaryByDigestMap.Enabled L2 (returns false when stmt_summary_enable_persistent is true so v1 map is never touched)
 pub fn enabled() -> bool {
-    opts::Enabled.load(Ordering::SeqCst)
+    !stmt_summary_persistent() && opts::Enabled.load(Ordering::SeqCst)
 }
 
 /// EnabledInternal returns whether internal statement summary is enabled.
-// go: stmtSummaryByDigestMap.EnabledInternal L1
+// go: stmtSummaryByDigestMap.EnabledInternal L2 (returns false when stmt_summary_enable_persistent is true so v1 map is never touched)
 pub fn enabled_internal() -> bool {
-    opts::EnableInternalQuery.load(Ordering::SeqCst)
+    !stmt_summary_persistent() && opts::EnableInternalQuery.load(Ordering::SeqCst)
 }
 
 impl StmtSummaryByDigest {
