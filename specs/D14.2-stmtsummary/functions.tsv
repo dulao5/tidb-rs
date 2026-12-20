@@ -4,12 +4,12 @@ D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	newStmtSummaryByDigestEvicted
 D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	newStmtSummaryByDigestEvictedElement		
 D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestEvicted.AddEvicted		
 D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestEvicted.Clear		
-D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestEvicted.ToEvictedCountDatum		STATEMENTS_SUMMARY_EVICTED is not read on the new stack (blocked-by:D14.2, spec D14.2 §3.2)
+D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestEvicted.ToEvictedCountDatum		
 D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestEvicted.collectHistorySummaries		
 D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestEvictedElement.addEvicted		
 D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestEvictedElement.matchAndAdd		
-D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestEvictedElement.toEvictedCountDatum		STATEMENTS_SUMMARY_EVICTED is not read on the new stack (blocked-by:D14.2, spec D14.2 §3.2)
-D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestMap.ToEvictedCountDatum		STATEMENTS_SUMMARY_EVICTED is not read on the new stack (blocked-by:D14.2, spec D14.2 §3.2)
+D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestEvictedElement.toEvictedCountDatum		
+D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestMap.ToEvictedCountDatum		
 D14.2-SS	D14.2	pkg/util/stmtsummary/reader.go	NewStmtSummaryChecker		
 D14.2-SS	D14.2	pkg/util/stmtsummary/reader.go	NewStmtSummaryReader		
 D14.2-SS	D14.2	pkg/util/stmtsummary/reader.go	stmtSummaryChecker.isDigestValid		
