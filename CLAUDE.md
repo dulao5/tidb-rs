@@ -222,7 +222,9 @@ report in the issue. Delete your worktree's `target/` after the PR is merged.
   correspond to the Go v8.5.8 implementation (an optimization or design that tidb-rs does on its
   own, not a Rust port of Go code) carries the GitHub label `rs-native-opt` and says
   "not a Go port" in its body. Reviewers request changes until the label is set. This keeps
-  such PRs separate from Go-port PRs (in tidb-rs and client-rust).
+  such PRs separate from Go-port PRs (in tidb-rs and client-rust). The label does not replace CONSTITUTION
+  article 9 (a): if the optimization changes user-visible behaviour, the divergence still goes
+  into `rulings.toml` with owner approval.
 - CI runs only on main commits, non-draft PRs and manual runs (owner decision 2026-12-18): open a
   PR as a **draft** while you are still changing it and run `gh pr ready <N>` when it is ready for
   review; that starts CI. Wait for CI and fix failures. **Never merge** — the maintainer (Maya) merges after the one
