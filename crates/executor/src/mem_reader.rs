@@ -1156,6 +1156,8 @@ fn flush_filtered_chunk(
         // Multi-conjunct (>1): evaluate row-by-row via `eval_bool_with_type_ctx` so first-error
         // identity, NULL short-circuiting, warning count before error, and warning ordering stay
         // 100% identical to Go `memTableReader` in both `vec=1` and `vec=0`.
+        // TODO(#1370): once Go TiDB is fully retired and row-major parity with Go `memTableReader`
+        // is no longer required, switch multi-conjunct predicates to vectorized batch filtering.
         for i in 0..n {
             let row = chk.get_row(i);
             let (matched, _) = eval_bool_with_type_ctx(eval_ctx, eval_state, tc, conditions, row)?;

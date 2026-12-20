@@ -186,7 +186,7 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
 - **对照基准为 Go 缓存表逐行 `memTableReader`（`mem_reader.go:943/959` `expression.EvalBool`），而非 `SelectionExec`**：
   - **PR-4 落地采用方案 B（零行为差异，无需 `rulings.toml` 裁决）**：
     1. **单条件（`conditions.len() == 1`）走 1024 行 `vectorized_filter`**：仅 1 个合取项时不存在后续合取项，合取项优先与逐行顺序完全等价，NULL 行为、报错对象、告警集合与告警顺序在 `vec=1` 与 `vec=0`（`row_based_filter` 单过滤器按行循环）下均与 Go `memTableReader` **100% 零差异**；且完整覆盖 `full_scan_tbl`（`WHERE k >= ?`）与 `range_scan`（`WHERE id BETWEEN ? AND ? AND k >= ?`）。
-    2. **多条件（`conditions.len() > 1`）保留 1024 行批量解码，求值走逐行 `eval_bool_with_type_ctx`**：若多合取项按合取项优先批求值（包括 `vec=0` 的 `row_based_filter`），当不同合取项在同一批的不同行报错（例如 `id + (i64::MAX - 1) > 0` 在第 2 行溢出、`k + i64::MAX > 0` 在第 1 行溢出）时，会改变首次返回的具体错误以及报错前积累的告警数/顺序。保持逐行 `eval_bool_with_type_ctx` 后，在 `vec=1` 与 `vec=0` 下 NULL 短路、首次报错对象、报错前告警数与告警顺序均与 Go `memTableReader` **100% 零差异**。
+    2. **多条件（`conditions.len() > 1`）保留 1024 行批量解码，求值走逐行 `eval_bool_with_type_ctx`**：若多合取项按合取项优先批求值（包括 `vec=0` 的 `row_based_filter`），当不同合取项在同一批的不同行报错（例如 `id + (i64::MAX - 1) > 0` 在第 2 行溢出、`k + i64::MAX > 0` 在第 1 行溢出）时，会改变首次返回的具体错误以及报错前积累的告警数/顺序。保持逐行 `eval_bool_with_type_ctx` 后，在 `vec=1` 与 `vec=0` 下 NULL 短路、首次报错对象、报错前告警数与告警顺序均与 Go `memTableReader` **100% 零差异**。后续项见 **`#1370`**：待 Go 完全下线、不再需要与 Go `memTableReader` 保持逐行报错/告警对齐后，将多条件也切换为向量化批处理过滤。
     3. 当 `tidb_enable_vectorized_expression = 0` 或 `!f.vectorized()` 时，单条件路径自动回退 `row_based_filter`（单过滤器按行顺序求值，零差异）。
 
 #### 4.3.5 验证方法
