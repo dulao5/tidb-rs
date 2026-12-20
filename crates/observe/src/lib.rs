@@ -11,3 +11,8 @@ pub mod plancodec;
 pub mod snappy;
 pub mod stmtsummary;
 pub mod tipb_explain;
+pub mod topsql;
+
+/// Serializes crate tests that toggle the process-global `tidb_sessionctx::topsql_state::TopSQLEnable`.
+#[cfg(test)]
+pub(crate) static TOPSQL_STATE_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());

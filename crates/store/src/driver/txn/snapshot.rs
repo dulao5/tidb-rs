@@ -298,7 +298,17 @@ fn apply_kv_snapshot_option(kv_snapshot: &KVSnapshot, opt: isize, val: &OptionVa
             kv_snapshot.set_read_replica_scope(assert_type::<String>(val, "ReadReplicaScope"));
         }
         o::RPCInterceptor => {
-            // interceptor.RPCInterceptor: client-rust has no RPC interceptors.
+            if let Some(hook) = val.downcast_ref::<Arc<dyn tidb_kv::option::KvExecCounterHook>>() {
+                kv_snapshot.set_rpc_interceptor(Some(Arc::clone(hook)));
+            } else if let Some(hook) =
+                val.downcast_ref::<Option<Arc<dyn tidb_kv::option::KvExecCounterHook>>>()
+            {
+                kv_snapshot.set_rpc_interceptor(hook.clone());
+            } else {
+                panic!(
+                    "RPCInterceptor option expects Arc<dyn KvExecCounterHook> or Option<Arc<dyn KvExecCounterHook>>"
+                );
+            }
         }
         o::RequestSourceInternal => {
             kv_snapshot
@@ -348,9 +358,10 @@ impl Snapshot for TikvSnapshot {
     /// `bool`, `u64`, `kv.ReplicaReadType`, `u32`, `Arc<SnapshotRuntimeStats>` /
     /// `Option<Arc<SnapshotRuntimeStats>>` (`None` is Go's nil), `Vec<metapb::StoreLabel>`,
     /// `Vec<u8>`, `Arc<ResourceGroupTagBuilder>` / `Option<Arc<ResourceGroupTagBuilder>>`,
-    /// `String`, `Arc<dyn SnapshotInterceptor>`, `Duration`. The RPC interceptor has no Rust
-    /// type yet, and the snapshot `ReplicaReadAdjuster` (passed by the PointGet / BatchGet
-    /// executors) is not wired into the client: those two are accepted and not applied.
+    /// `Arc<dyn KvExecCounterHook>` / `Option<Arc<dyn KvExecCounterHook>>`,
+    /// `String`, `Arc<dyn SnapshotInterceptor>`, `Duration`. The snapshot `ReplicaReadAdjuster`
+    /// (passed by the PointGet / BatchGet executors) is not wired into the client and is
+    /// accepted without being applied.
     // go: tikvSnapshot.SetOption L1
     fn set_option(&self, opt: isize, val: OptionValue) {
         if opt == tidb_kv::option::SnapInterceptor {

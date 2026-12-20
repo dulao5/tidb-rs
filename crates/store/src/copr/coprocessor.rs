@@ -1036,7 +1036,15 @@ impl<S: TiKVStore> CopClient<S> {
         if let Some(exec_details) = ctx.exec_details() {
             vars.exec_details = Some(Arc::clone(exec_details));
         }
-        match self.build_cop_iterator(req.clone(), vars, option).await {
+        match self
+            .build_cop_iterator_with_interceptor(
+                req.clone(),
+                vars,
+                option,
+                ctx.rpc_interceptor().cloned(),
+            )
+            .await
+        {
             Ok(mut it) => {
                 it.open(option.try_cop_lite_worker.as_ref());
                 Box::new(LazyCopResponse {
@@ -1056,12 +1064,24 @@ impl<S: TiKVStore> CopClient<S> {
 
     /// BuildCopIterator builds the iterator without calling `open`.
     // go: CopClient.BuildCopIterator L1 [M-ERR, M-MEM]
-    #[allow(clippy::collapsible_if)] // Go's nested ifs
     pub async fn build_cop_iterator(
+        &self,
+        req: Request,
+        vars: Variables,
+        option: &tidb_kv::kv::ClientSendOption,
+    ) -> Result<CopIterator<S>, Error> {
+        self.build_cop_iterator_with_interceptor(req, vars, option, None)
+            .await
+    }
+
+    // go-part: CopClient.BuildCopIterator (threads ctx RPCInterceptor into ClientHelper)
+    #[allow(clippy::collapsible_if)] // Go's nested ifs
+    async fn build_cop_iterator_with_interceptor(
         &self,
         mut req: Request,
         vars: Variables,
         option: &tidb_kv::kv::ClientSendOption,
+        rpc_interceptor: Option<Arc<dyn tidb_kv::option::KvExecCounterHook>>,
     ) -> Result<CopIterator<S>, Error> {
         // log-skip: pkg/store/copr/coprocessor.go:128 failpoint checkKeyRangeSortedForPaging not ported
         if req.store_type == TiDB {
@@ -1173,9 +1193,13 @@ impl<S: TiKVStore> CopClient<S> {
         let start_ts = req.start_ts;
         let resolved = !req.is_staleness;
         let mem_tracker = req.mem_tracker.clone();
+        let mut kvclient = self.store.kv_store.new_client_helper(start_ts, resolved);
+        if let Some(interceptor) = rpc_interceptor {
+            kvclient.set_rpc_interceptor(Some(interceptor));
+        }
         let shared = Arc::new(CopIteratorShared {
             store: self.store.clone(),
-            kvclient: self.store.kv_store.new_client_helper(start_ts, resolved),
+            kvclient,
             req: Arc::new(req),
             vars,
             mem_tracker,
@@ -3102,7 +3126,15 @@ impl<S: TiKVStore> tidb_kv::kv::Response for LazyCopResponse<S> {
                     store: self.store.clone(),
                     replica_read_seed: self.replica_read_seed,
                 };
-                match client.build_cop_iterator(req, vars, &option).await {
+                match client
+                    .build_cop_iterator_with_interceptor(
+                        req,
+                        vars,
+                        &option,
+                        ctx.rpc_interceptor().cloned(),
+                    )
+                    .await
+                {
                     Ok(mut it) => {
                         it.open(option.try_cop_lite_worker.as_ref());
                         self.it = Some(it);
