@@ -1045,10 +1045,10 @@ fn prepare_stops_when_the_walk_misses_a_marker() {
         )
         .err()
         .unwrap();
-        assert_eq!(blocked_by(&e), Some("D02.2"), "{e}");
+        assert_eq!(blocked_by(&e), None, "{e}");
         assert!(
             e.to_string()
-                .contains("a parameter marker the AST walk does not reach"),
+                .contains("internal: parameter marker walk count mismatch"),
             "{e}"
         );
         // Stopped before preprocess and the cacheability check: no warning.
@@ -1395,4 +1395,155 @@ fn prepare2_parse_param_types_binary_literal_and_nested_ps() {
         .expect("nested prepare/execute/deallocate must return ErrUnsupportedPs");
         assert_eq!(err.code(), 1295, "{nested_sql}: {err}");
     }
+}
+
+/// D02.2 Slice 4 (`specs/D02.2-parser-ast/spec.md` §5): Go-`Accept`-faithful parameter marker
+/// walk (`BeginStmt.as_of.ts_expr`, `CreateIndexStmt.index_part_specifications[i].expr`, while
+/// intentionally NOT visiting `KillStmt.expr` or `IndexOption.condition`), typed non-SELECT
+/// admission (`Admin`, `Kill`, `SetSessionStates`, `CreateIndex`, `DropIndex`), and downstream
+/// build dispatch.
+#[test]
+fn d022_slice4_prepare_accept_walk_and_dispatch() {
+    use tidb_base::mysql::TypeLong;
+    use tidb_model::{ColumnInfo, StatePublic, TableInfo};
+    use tidb_parser::types::FieldType;
+
+    struct OneTableIs(Arc<TableInfo>);
+    impl InfoSchemaLookup for OneTableIs {
+        fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
+            if schema.l == "test" && table.l == "t" {
+                Ok(Arc::clone(&self.0))
+            } else {
+                Err(tidb_base::errors::new(format!(
+                    "no table {}.{}",
+                    schema.o, table.o
+                )))
+            }
+        }
+        fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+            Ok((id == self.0.id).then(|| Arc::clone(&self.0)))
+        }
+        fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
+            (id == 1).then(|| CIStr::new("test"))
+        }
+        fn schema_meta_version(&self) -> i64 {
+            1
+        }
+        fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+            Arc::new(OneTableIs(Arc::clone(&self.0)))
+        }
+    }
+
+    let tbl = Arc::new(TableInfo {
+        id: 42,
+        dbid: 1,
+        name: CIStr::new("t"),
+        state: StatePublic,
+        columns: Some(vec![
+            Arc::new(ColumnInfo {
+                id: 1,
+                name: CIStr::new("a"),
+                offset: 0,
+                field_type: FieldType::new(TypeLong),
+                state: StatePublic,
+                ..ColumnInfo::default()
+            }),
+            Arc::new(ColumnInfo {
+                id: 2,
+                name: CIStr::new("b"),
+                offset: 1,
+                field_type: FieldType::new(TypeLong),
+                state: StatePublic,
+                ..ColumnInfo::default()
+            }),
+        ]),
+        ..TableInfo::default()
+    });
+    let is = OneTableIs(tbl);
+
+    let run = |sql: &str| {
+        let mut v = vars();
+        let parsed = parse(sql, &ParseOptions::default()).unwrap();
+        let stmt = parsed.stmts.into_iter().next().unwrap();
+        let res = generate_plan_cache_stmt_with_ast(
+            &mut test_parts().plan_ctx(&mut v),
+            true,
+            sql,
+            stmt,
+            parsed.param_markers,
+            &is,
+            None,
+        );
+        (res, warnings(&v))
+    };
+
+    // 1. BeginStmt.as_of.ts_expr is walked (1 param), advancing past D02.2 to D05.4.
+    let (res, _) = run("START TRANSACTION READ ONLY AS OF TIMESTAMP ?");
+    let err = res.err().expect("AS OF TIMESTAMP ? hits D05.4");
+    assert_eq!(blocked_by(&err), Some("D05.4"), "{err}");
+
+    // 2. KillStmt.Accept does NOT visit Expr -> succeeds with 0 params (matches Go v8.5.8).
+    let (res, _) = run("KILL ABS(?)");
+    let (_, _, param_count) = res.expect("PREPARE KILL ABS(?) should succeed");
+    assert_eq!(param_count, 0);
+
+    // 3. CreateIndex TYPE HYPO without params succeeds with 0 params.
+    let (res, _) = run("CREATE INDEX i ON t(a) TYPE HYPO");
+    let (_, _, param_count) = res.expect("PREPARE CREATE INDEX TYPE HYPO should succeed");
+    assert_eq!(param_count, 0);
+
+    // 4. CreateIndex expression part with `?` returns ErrPrepareDDL (8116).
+    let (res, _) = run("CREATE INDEX i ON t((a + ?)) TYPE HYPO");
+    let err = res.err().expect("CREATE INDEX with expr ? must fail");
+    assert_eq!(err.code(), 8116, "{err}");
+
+    // 5. CreateIndex TYPE HYPO with IndexOption.condition `?`: Go IndexOption.Accept does NOT
+    //    visit Condition -> succeeds with 0 params + skip-plan-cache warning (no 8116).
+    let (res, warns) = run("CREATE INDEX i ON t(a) TYPE HYPO WHERE b = ?");
+    let (_, _, param_count) = res.expect("CREATE INDEX TYPE HYPO WHERE b=? should succeed");
+    assert_eq!(param_count, 0);
+    assert!(
+        warns.iter().any(|w| w.contains("skip prepared plan-cache")),
+        "expected plan-cache skip warning, got {warns:?}"
+    );
+
+    // 6. Non-hypothetical CREATE INDEX WHERE b = ? does NOT hit 8116 or D02.2; non-hypo DDL
+    //    returns a labelled `blocked-by:D09.17` (and non-hypo DROP INDEX does likewise).
+    let (res, _) = run("CREATE INDEX i ON t(a) WHERE b = ?");
+    let err = res.err().expect("non-hypo CREATE INDEX should hit D09.17");
+    assert_eq!(blocked_by(&err), Some("D09.17"), "{err}");
+
+    let (res, _) = run("DROP INDEX i ON t");
+    let err = res.err().expect("non-hypo DROP INDEX should hit D09.17");
+    assert_eq!(blocked_by(&err), Some("D09.17"), "{err}");
+
+    // Non-hypothetical CREATE INDEX with an expression-part `?` still hits ErrPrepareDDL (8116)
+    // before the D09.17 admission gate, matching Go v8.5.8.
+    let (res, _) = run("CREATE INDEX i ON t((a + ?))");
+    let err = res
+        .err()
+        .expect("non-hypo CREATE INDEX with expr ? must hit 8116");
+    assert_eq!(err.code(), 8116, "{err}");
+
+    // 7. DROP HYPO INDEX succeeds with 0 params.
+    let (res, _) = run("DROP HYPO INDEX i ON t");
+    let (_, _, param_count) = res.expect("PREPARE DROP HYPO INDEX should succeed");
+    assert_eq!(param_count, 0);
+
+    // 8. ADMIN SHOW DDL / JOBS (with ?) / BDR ROLE and SET SESSION_STATES all prepare cleanly.
+    for (sql, want_params) in [
+        ("ADMIN SHOW DDL", 0),
+        ("ADMIN SHOW DDL JOBS WHERE job_id = ?", 1),
+        ("ADMIN SHOW BDR ROLE", 0),
+        ("SET SESSION_STATES '{}'", 0),
+    ] {
+        let (res, _) = run(sql);
+        let (_, _, param_count) = res.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(param_count, want_params, "{sql}");
+    }
+
+    // 9. Unported statement (e.g. DO 1) hits D09.15 (not D02.2).
+    let (res, _) = run("DO 1");
+    let err = res.err().expect("DO 1 is unported");
+    assert_eq!(blocked_by(&err), Some("D09.15"), "{err}");
 }

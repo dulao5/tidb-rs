@@ -9149,3 +9149,49 @@ fn d022_slice3_explain_format_cost_trace_end_to_end() {
     assert!(!s.vars().stmt_ctx().enable_optimize_trace);
     assert!(s.vars().stmt_ctx().optimize_tracer.is_none());
 }
+
+/// D02.2 Slice 4 (`specs/D02.2-parser-ast/spec.md` §5): end-to-end `PREPARE` + `EXECUTE` for
+/// newly admitted non-SELECT statements (`ADMIN SHOW DDL`, `ADMIN SHOW BDR ROLE`, `KILL ABS(?)`,
+/// hypothetical `CREATE INDEX` / `DROP HYPO INDEX`).
+#[test]
+fn d022_slice4_prepare_execute_non_select_end_to_end() {
+    let rt = super::join_results::runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_session();
+    let exec_ok = |s: &mut Session, sql: &str| {
+        let rs = block_on(s.execute_stmt(parse(sql), sql)).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(rs.is_none(), "expected no result set for `{sql}`");
+    };
+
+    // 1. PREPARE + EXECUTE ADMIN SHOW DDL & ADMIN SHOW BDR ROLE.
+    exec_ok(&mut s, "PREPARE s_ddl FROM 'ADMIN SHOW DDL'");
+    let (cols, rows) = run_text(&mut s, "EXECUTE s_ddl").unwrap();
+    assert!(!cols.is_empty());
+    assert_eq!(rows.len(), 1);
+    exec_ok(&mut s, "DEALLOCATE PREPARE s_ddl");
+
+    exec_ok(&mut s, "PREPARE s_bdr FROM 'ADMIN SHOW BDR ROLE'");
+    let (cols, rows) = run_text(&mut s, "EXECUTE s_bdr").unwrap();
+    assert_eq!(cols.len(), 1);
+    assert_eq!(rows.len(), 1);
+    exec_ok(&mut s, "DEALLOCATE PREPARE s_bdr");
+
+    // 2. PREPARE KILL ABS(?) succeeds with 0 parameters (Go KillStmt.Accept).
+    exec_ok(&mut s, "PREPARE s_kill FROM 'KILL ABS(?)'");
+    exec_ok(&mut s, "DEALLOCATE PREPARE s_kill");
+
+    // 3. PREPARE + EXECUTE hypothetical CREATE INDEX and DROP HYPO INDEX.
+    exec_ok(
+        &mut s,
+        "PREPARE s_ch FROM 'CREATE INDEX idx_hypo_k ON sbtest1(k) TYPE HYPO'",
+    );
+    exec_ok(&mut s, "EXECUTE s_ch");
+    exec_ok(&mut s, "DEALLOCATE PREPARE s_ch");
+
+    exec_ok(
+        &mut s,
+        "PREPARE s_dh FROM 'DROP HYPO INDEX idx_hypo_k ON sbtest1'",
+    );
+    exec_ok(&mut s, "EXECUTE s_dh");
+    exec_ok(&mut s, "DEALLOCATE PREPARE s_dh");
+}
