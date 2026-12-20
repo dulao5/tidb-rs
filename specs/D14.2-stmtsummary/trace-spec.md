@@ -1,6 +1,6 @@
 # D14.2 O-4b 短设计规格：`TRACE PLAN` 与 `TRACE [FORMAT='row'|'json'|'log']`
 
-> **状态**：草案（已完成 `pro` 自审，待 Lucky 评审；如采纳 `TRACE [FORMAT=...]` / `TARGET='debug'` 的延后建议，属于范围取舍，需由 Maya 提交负责人确认）
+> **状态**：**负责人 2026-12-20 07:10Z 批准 1A 2A**（`TRACE [FORMAT=...]` 选 T-A、`TARGET='debug'` 选 P2，两者均挂 `D14.3` 并在 `Open` 前返回 `blocked-by:D14.3`）；已完成 `pro` 自审与 Lucky 评审，待合并后按此定案推进 `TRACE PLAN` 实现（待 Diana `D02.2` Slice 3 合入后开工）。
 > **基线**：Go TiDB v8.5.8（`tidb@v1.1.0-beta.0.20260827064614-8b857efa2036`、`parser@v0.0.0-20260827064614-8b857efa2036`、`client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb`）、`dulao5/tidb-rs` `main`（`f7b5367d`）与 `dulao5/tidb-rs-tracker` `origin/main`（`464ddae`）
 > **上下文**：`#1339` / `tracker#355` 关块时将 `pkg/executor/trace.go`（11 函数）与 `executorBuilder.buildTrace`（1 函数）归入 `D14.2`；加上 `D02.2` Slice 6 拟将 `enable_optimizer_debug_trace` / `refine_ce_trace` 桩改挂 `D14.2`，本规格定义 `D14.2 O-4b` 两条 `TRACE` 语句族的范围、设计方案与分期建议。
 
@@ -130,9 +130,10 @@ Diana 的 `D02.2` Slice 3（`EXPLAIN FORMAT = 'cost_trace'`，见 `specs/D02.2-p
    - 采集层定型为 **方案 C2（轻量请求级 `SpanRecorder`）**，不引入全局 `tracing` span 采集。
    - 落地方案推荐 **方案 T-A（延后至 `D14.3`，`D14.2` 在 `Open` 前显式返回 `blocked-by:D14.3`，不破坏 `D14.0` 对 `util.go` 的已批豁免）**，使 `D14.2` 在完成 `O-4a`（`ADMIN SHOW SLOW`）与 `O-4b`（`TRACE PLAN`）后干净关块进入 `blocks_done.tsv`。
 
-> **需负责人拍板的两项范围取舍**（若 Lucky 评审认可上述分析，由 Maya 提交负责人确认）：
-> 1. `TRACE [FORMAT = 'row' | 'json' | 'log']`：选 **T-A（推荐，延后至 `D14.3` 并报 `blocked-by:D14.3`）** / T-B / T-C？
-> 2. `TRACE PLAN TARGET = 'debug'`：选 **P2（推荐，延后至 `D14.3` 并报 `blocked-by:D14.3`）** / P1（本块 `O-4b-2` 补齐）？
+> **负责人批准记录（2026-12-20 07:10Z）**：负责人已批准 **1A 2A**——
+> 1. `TRACE [FORMAT = 'row' | 'json' | 'log']`：**1A（T-A）**，延后至 `D14.3`，执行时在 `Open` 前显式返回 `blocked-by:D14.3`（`pkg/util/tracing/util.go` 11 函数 + `pkg/executor/trace.go` 6 运行期函数迁入 `D14.3`）。
+> 2. `TRACE PLAN TARGET = 'debug'`：**2A（P2）**，延后至 `D14.3`，执行时在 `Open` 前显式返回 `blocked-by:D14.3`。
+> 3. `TRACE PLAN`（默认 + `TARGET = 'estimation'` + `/optimize_trace/dump/{filename}` + GC）待 Diana `D02.2` Slice 3 合入后在 `D14.2 O-4b` 实现。
 
 ---
 
