@@ -107,6 +107,12 @@ pub trait SessionContext: Send {
     fn get_domain_info_schema(&self) -> Option<InfoSchemaRef> {
         None
     }
+    /// `domain.GetDomain(sctx)` narrow accessor (`N0` interface inversion for `LogSlowQuery`
+    /// and `ShowSlowQuery`).
+    // glue: domain.GetDomain(sctx) accessor on SessionContext
+    fn domain_accessor(&self) -> Option<Arc<dyn tidb_sessionctx::context::DomainAccessor>> {
+        None
+    }
     /// `domain.GetDomain(sctx).GetPlanReplayerHandle()`: the plan replayer handle, whose task
     /// collector loads the capture tasks from `mysql.plan_replayer_task`. None: the plan
     /// replayer handle is not ported (its task collector and dump worker), so no capture task

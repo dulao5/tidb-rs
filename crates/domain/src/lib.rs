@@ -24,6 +24,7 @@ pub mod schema_checker;
 pub mod schema_validator;
 pub mod stats_kv;
 pub mod syncer;
+pub mod topn_slow_query;
 pub mod upgrade_guard;
 pub mod user_attributes;
 
@@ -84,6 +85,7 @@ pub use syncer::{
     KEY_OP_DEFAULT_TIMEOUT, KEY_OP_RETRY_INTERVAL, OnGlobalVersionFn, SchemaSyncer,
     new_etcd_syncer,
 };
+pub use topn_slow_query::SlowQueryInfo;
 pub use upgrade_guard::{
     BootstrapSource, OnNodeRefusalFn, RefusalBackoff, SystableSource, UpgradeGuard,
     classify_systable_error, classify_systable_error_msg, decode_and_validate_core_systable,

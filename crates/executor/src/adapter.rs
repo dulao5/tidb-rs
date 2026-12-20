@@ -1307,7 +1307,7 @@ impl ExecStmt {
     }
 
     /// LogSlowQuery is used to print the slow query in the log files.
-    // go: ExecStmt.LogSlowQuery L2 (no runtime/trace; the process-time histogram is the prototype's; Domain.LogSlowQuery is a stub)
+    // go: ExecStmt.LogSlowQuery L2 (no runtime/trace; the process-time histogram is the prototype's)
     pub fn log_slow_query(
         &self,
         sctx: &mut dyn SessionContext,
@@ -1405,10 +1405,45 @@ impl ExecStmt {
             tidb_base::gostd::time::duration_seconds(time_detail.wait_time),
             sctx.get_session_vars().in_restricted_sql,
         );
-        // dom.LogSlowQuery(&domain.SlowQueryInfo{...}): the domain's top-N slow queries of
-        // ADMIN SHOW SLOW (Go Domain.LogSlowQuery is in D06.5 func_blocks.tsv; slow-log
-        // observability integration is tracked under D14.2).
-        // glue: stub of pkg/domain/domain.go Domain.LogSlowQuery, blocked-by:D14.2 (ADMIN SHOW SLOW's in-memory slow query list is not on the executor's session)
+        if let Some(dom) = sctx.domain_accessor() {
+            let sess_vars = sctx.get_session_vars();
+            let user_string = sess_vars
+                .user
+                .as_ref()
+                .map(|u| u.to_string())
+                .unwrap_or_default();
+            let table_ids_vec = sess_vars.stmt_ctx().table_ids();
+            let table_ids = if table_ids_vec.is_empty() {
+                String::new()
+            } else {
+                let mut buf = String::from("[");
+                for (i, id) in table_ids_vec.iter().enumerate() {
+                    if i > 0 {
+                        buf.push(',');
+                    }
+                    use std::fmt::Write as _;
+                    let _ = write!(buf, "{id}");
+                }
+                buf.push(']');
+                buf
+            };
+            dom.log_slow_query(tidb_sessionctx::context::SlowQueryInfo {
+                sql: slow_items.sql,
+                digest: slow_items.digest,
+                start: sess_vars.start_time.clone(),
+                duration: slow_items.time_total,
+                detail: slow_items.exec_detail.unwrap_or_default(),
+                succ,
+                conn_id: sess_vars.connection_id,
+                sess_alias: sess_vars.session_alias.clone(),
+                txn_ts,
+                user: user_string,
+                db: sess_vars.current_db.clone(),
+                table_ids,
+                index_names: slow_items.index_names,
+                internal: sess_vars.in_restricted_sql,
+            });
+        }
     }
 
     /// SummaryStmt collects statements for information_schema.statements_summary

@@ -176,9 +176,6 @@ impl FromNode for BDRRole { fn from_node(n: Node) -> Self { BDRRole(Some(Box::ne
 /// Go: ast.AlterJobOption
 #[derive(Debug, Default)] pub struct AlterJobOption(pub Option<Box<Node>>);
 impl FromNode for AlterJobOption { fn from_node(n: Node) -> Self { AlterJobOption(Some(Box::new(n))) } }
-/// Go: ast.ShowSlow
-#[derive(Debug, Default)] pub struct ShowSlow(pub Option<Box<Node>>);
-impl FromNode for ShowSlow { fn from_node(n: Node) -> Self { ShowSlow(Some(Box::new(n))) } }
 /// Go: ast.HandleRange
 #[derive(Debug, Default)] pub struct HandleRange(pub Option<Box<Node>>);
 impl FromNode for HandleRange { fn from_node(n: Node) -> Self { HandleRange(Some(Box::new(n))) } }
