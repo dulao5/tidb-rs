@@ -344,6 +344,10 @@ pub struct Domain {
     bind_info_loop_handle: Mutex<Option<JoinHandle<()>>>,
     /// Background task handle for periodic dump-file GC (`DumpFileGcChecker`, 10m lease / 1h retention).
     dump_file_gc_handle: Mutex<Option<JoinHandle<()>>>,
+    /// In-memory top-N and recent slow query lists (`do.slowQuery` in Go, `ADMIN SHOW SLOW`).
+    slow_query: Arc<crate::topn_slow_query::TopNSlowQueries>,
+    /// Background task handle for `top_n_slow_query_loop`.
+    top_n_slow_query_handle: Mutex<Option<JoinHandle<()>>>,
     /// Configurable control-plane metadata read timeouts, priority, and bounded retry policy.
     meta_read_policy: RwLock<MetaReadPolicy>,
     /// `instancePlanCache`: set once by `InitInstancePlanCache` (plan_cache.rs).
@@ -500,6 +504,16 @@ pub fn new_domain_with_lease_and_guard(
         bind_info_time_zone: std::sync::OnceLock::new(),
         bind_info_loop_handle: Mutex::new(None),
         dump_file_gc_handle: Mutex::new(None),
+        slow_query: Arc::new(crate::topn_slow_query::TopNSlowQueries::new(
+            config::get_global_config()
+                .in_mem_slow_query_top_n_num
+                .max(0) as usize,
+            crate::topn_slow_query::TopNSlowQueries::DEFAULT_PERIOD,
+            config::get_global_config()
+                .in_mem_slow_query_recent_num
+                .max(0) as usize,
+        )),
+        top_n_slow_query_handle: Mutex::new(None),
         meta_read_policy: RwLock::new(MetaReadPolicy::default()),
         instance_plan_cache: std::sync::OnceLock::new(),
         upgrade_guard,
@@ -2172,6 +2186,15 @@ impl Domain {
                 }));
             }
         }
+        {
+            let mut slot = self.top_n_slow_query_handle.lock();
+            if slot.is_none() {
+                let domain = Arc::clone(self);
+                *slot = Some(handle.spawn(async move {
+                    domain.top_n_slow_query_loop().await;
+                }));
+            }
+        }
         Ok(())
     }
 
@@ -2193,6 +2216,7 @@ impl Domain {
             release_fn().await;
         }
         self.exit_tx.send_replace(true);
+        self.slow_query.close();
         self.table_cache_shutdown.cancel();
         if let Some(rt) = self.table_cache_runtime.read().as_ref() {
             rt.shutdown();
@@ -2207,6 +2231,7 @@ impl Domain {
             self.gc_old_version_handle.lock().take(),
             self.bind_info_loop_handle.lock().take(),
             self.dump_file_gc_handle.lock().take(),
+            self.top_n_slow_query_handle.lock().take(),
         ]
         .into_iter()
         .flatten()
@@ -2243,6 +2268,46 @@ impl Domain {
             on_close();
         }
         tidb_base::log_info!("domain closed", "take time" => start_time.elapsed());
+    }
+
+    /// LogSlowQuery records a slow query in the domain's in-memory top-N / recent lists.
+    // go: Domain.LogSlowQuery L2 (appends synchronously under Mutex instead of Go buffered ch send; drops writes once closed)
+    pub fn log_slow_query(&self, query: crate::topn_slow_query::SlowQueryInfo) {
+        self.slow_query.append(query);
+    }
+
+    /// ShowSlowQuery returns the slow queries requested by `ADMIN SHOW SLOW`.
+    // go: Domain.ShowSlowQuery L2 (reads synchronously under Mutex instead of Go msgCh round-trip)
+    pub fn show_slow_query(
+        &self,
+        show_slow: &tidb_parser::ast::ShowSlow,
+    ) -> Vec<crate::topn_slow_query::SlowQueryInfo> {
+        self.slow_query.query(show_slow)
+    }
+
+    // go: Domain.topNSlowQueryLoop L2 (10-minute expiration ticker; appends and queries are served directly under Mutex)
+    async fn top_n_slow_query_loop(&self) {
+        let mut exit_rx = self.exit_tx.subscribe();
+        let mut ticker = tokio::time::interval(Duration::from_secs(60 * 10));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume tokio::time::interval's immediate first tick to match Go time.NewTicker.
+        ticker.tick().await;
+        loop {
+            if *exit_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = exit_rx.changed() => {
+                    if *exit_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    self.slow_query.remove_expired(&tidb_base::gostd::time::now());
+                }
+            }
+        }
+        tidb_base::log_info!("topNSlowQueryLoop exited.");
     }
 
     /// Returns the configured statistics refresh lease (`None` means stats loading is disabled).
@@ -3697,6 +3762,19 @@ impl DomainAccessor for Domain {
             };
         }
         self.bind_info_cache.candidates(exact_digest, fuzzy_digest)
+    }
+
+    // glue: N0 DomainAccessor.log_slow_query -> Domain.LogSlowQuery
+    fn log_slow_query(&self, query: crate::topn_slow_query::SlowQueryInfo) {
+        Domain::log_slow_query(self, query);
+    }
+
+    // glue: N0 DomainAccessor.show_slow_query -> Domain.ShowSlowQuery
+    fn show_slow_query(
+        &self,
+        show_slow: &tidb_parser::ast::ShowSlow,
+    ) -> Vec<crate::topn_slow_query::SlowQueryInfo> {
+        Domain::show_slow_query(self, show_slow)
     }
 }
 

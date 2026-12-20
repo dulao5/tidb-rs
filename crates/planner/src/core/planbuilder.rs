@@ -2525,6 +2525,81 @@ pub fn build_admin_show_bdr_role_fields() -> (tidb_expression::Schema, NameSlice
     (schema.col2_schema(), schema.names)
 }
 
+// go: buildShowSlowSchema L1
+pub fn build_show_slow_schema() -> (tidb_expression::Schema, NameSlice) {
+    let (longlong_size, _) = mysql::get_default_field_length_and_decimal(mysql::TypeLonglong);
+    let (tiny_size, _) = mysql::get_default_field_length_and_decimal(mysql::TypeTiny);
+    let (timestamp_size, _) = mysql::get_default_field_length_and_decimal(mysql::TypeTimestamp);
+    let (duration_size, _) = mysql::get_default_field_length_and_decimal(mysql::TypeDuration);
+
+    let mut schema = new_columns_with_names(14);
+    schema.append(build_column_with_name("", "SQL", mysql::TypeVarchar, 4096));
+    schema.append(build_column_with_name(
+        "",
+        "START",
+        mysql::TypeTimestamp,
+        timestamp_size,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "DURATION",
+        mysql::TypeDuration,
+        duration_size,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "DETAILS",
+        mysql::TypeVarchar,
+        256,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "SUCC",
+        mysql::TypeTiny,
+        tiny_size,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "CONN_ID",
+        mysql::TypeLonglong,
+        longlong_size,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "TRANSACTION_TS",
+        mysql::TypeLonglong,
+        longlong_size,
+    ));
+    schema.append(build_column_with_name("", "USER", mysql::TypeVarchar, 32));
+    schema.append(build_column_with_name("", "DB", mysql::TypeVarchar, 64));
+    schema.append(build_column_with_name(
+        "",
+        "TABLE_IDS",
+        mysql::TypeVarchar,
+        256,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "INDEX_IDS",
+        mysql::TypeVarchar,
+        256,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "INTERNAL",
+        mysql::TypeTiny,
+        tiny_size,
+    ));
+    schema.append(build_column_with_name("", "DIGEST", mysql::TypeVarchar, 64));
+    schema.append(build_column_with_name(
+        "",
+        "SESSION_ALIAS",
+        mysql::TypeVarchar,
+        64,
+    ));
+    (schema.col2_schema(), schema.names)
+}
+
 // go: buildShowNextRowID L1
 pub fn build_show_next_row_id() -> (tidb_expression::Schema, NameSlice) {
     let mut schema = new_columns_with_names(4);
@@ -3285,7 +3360,7 @@ impl<'ast> PlanBuilder<'ast> {
         admin: &tidb_parser::ast::AdminStmt,
     ) -> Result<PhysicalPlanRef, Error> {
         use crate::core::common_plans::{
-            AdminShowBDRRole, ShowDDL, ShowDDLJobQueries, ShowDDLJobQueriesWithRange,
+            AdminShowBDRRole, ShowDDL, ShowDDLJobQueries, ShowDDLJobQueriesWithRange, ShowSlow,
         };
         use crate::core::logical_plan_builder::append_visit_info;
         use crate::physicalop::new_base_physical_plan;
@@ -3334,6 +3409,16 @@ impl<'ast> PlanBuilder<'ast> {
                     base: new_base_physical_plan(ctx, "", 0),
                     schema: alloc_ids(ctx, schema),
                     output_names,
+                })
+            }
+            A::AdminShowSlow => {
+                let (schema, output_names) = build_show_slow_schema();
+                let show_slow = admin.show_slow.as_deref().copied().unwrap_or_default();
+                Arc::new(ShowSlow {
+                    base: new_base_physical_plan(ctx, "", 0),
+                    schema: alloc_ids(ctx, schema),
+                    output_names,
+                    show_slow,
                 })
             }
             A::AdminShowDDLJobs => {

@@ -5,7 +5,7 @@
 //! the statements summary retriever, D14.2 spec §3.3 + D12.13 RL2 / CSD8c). Only the v1 retriever
 //! is ported (`tidb_stmt_summary_enable_persistent` off); when persistent mode is enabled and the
 //! request is not skipped (`SkipRequest`), `build_stmt_summary_retriever` returns
-//! `blocked-by:D14.2` before `Open`.
+//! `blocked-by:D14.3` before `Open`.
 //!
 //! L2: Go's retriever reads the user, the PROCESS privilege and the time zone from the session
 //! when it first reads; here they are taken when the executor is built (the same statement,
@@ -72,8 +72,8 @@ fn has_priv(sctx: &dyn SessionContext, priv_: tidb_base::mysql::PrivilegeType) -
 
 /// buildStmtSummaryRetriever. Checks `SkipRequest` first (matching Go L51-53); when persistent v2
 /// (`StmtSummaryEnablePersistent`) is enabled on a non-skipped request, fails before `Open` with
-/// `blocked-by:D14.2` (Rule 15).
-// go: buildStmtSummaryRetriever L2 (the v2 retriever is blocked-by:D14.2; session values are taken here, module doc)
+/// `blocked-by:D14.3` (Rule 15, Owner ruling V2-A).
+// go: buildStmtSummaryRetriever L2 (the v2 retriever is blocked-by:D14.3; session values are taken here, module doc)
 fn build_stmt_summary_retriever(
     table: Arc<TableInfo>,
     columns: Vec<Arc<ColumnInfo>>,
@@ -258,11 +258,12 @@ impl RowsReader {
     }
 }
 
-/// Persistent statements summary v2 (`tidb_stmt_summary_enable_persistent=ON`) is not ported yet.
-// glue: blocked-by:D14.2 (persistent statements summary v2: stmtSummaryRetrieverV2)
+/// Persistent statements summary v2 (`tidb_stmt_summary_enable_persistent=ON`) is deferred to
+/// `D14.3` (Owner ruling V2-A).
+// glue: blocked-by:D14.3 (persistent statements summary v2: stmtSummaryRetrieverV2)
 fn stmt_summary_v2_blocked() -> Error {
     blocked(
-        "D14.2",
+        "D14.3",
         "persistent statements summary v2 (stmtSummaryRetrieverV2)",
     )
 }
@@ -568,7 +569,7 @@ mod tests {
             c.instance.stmt_summary_enable_persistent = true;
         });
 
-        // All 3 local tables must fail with blocked-by:D14.2 before Open when skip_request == false.
+        // All 3 local tables must fail with blocked-by:D14.3 before Open when skip_request == false.
         for tbl_name in [
             TableStatementsSummary,
             TableStatementsSummaryHistory,
@@ -578,11 +579,11 @@ mod tests {
             let cols = table.columns.as_ref().unwrap().clone();
             let err = match build_stmt_summary_retriever(table, cols, None, make_session(true)) {
                 Err(e) => e,
-                Ok(_) => panic!("expected blocked-by:D14.2 for {tbl_name}"),
+                Ok(_) => panic!("expected blocked-by:D14.3 for {tbl_name}"),
             };
             assert!(
-                err.to_string().contains("D14.2"),
-                "expected D14.2 blocked error for {tbl_name}, got {err}"
+                err.to_string().contains("D14.3"),
+                "expected D14.3 blocked error for {tbl_name}, got {err}"
             );
         }
 

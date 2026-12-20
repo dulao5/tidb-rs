@@ -946,7 +946,39 @@ pub enum AdminStmtType {
     AdminShowDDLJobs,
     AdminShowDDLJobQueries,
     AdminShowDDLJobQueriesWithRange,
+    AdminShowSlow,
     AdminShowBDRRole,
+}
+
+/// `ast.ShowSlowType` (`pkg/parser/ast/misc.go:2523`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShowSlowType {
+    #[default]
+    ShowSlowTop,
+    ShowSlowRecent,
+}
+
+/// `ast.ShowSlowKind` (`pkg/parser/ast/misc.go:2533`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShowSlowKind {
+    #[default]
+    ShowSlowKindDefault,
+    ShowSlowKindInternal,
+    ShowSlowKindAll,
+}
+
+/// `ast.ShowSlow` (`pkg/parser/ast/misc.go:2548`).
+// go: pkg/parser/ast/misc.go ShowSlow L1
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShowSlow {
+    pub tp: ShowSlowType,
+    pub count: u64,
+    pub kind: ShowSlowKind,
+}
+impl FromNode for ShowSlow {
+    fn from_node(_: Node) -> Self {
+        Self::default()
+    }
 }
 
 /// `ast.LimitSimple` (`pkg/parser/ast/misc.go:2589`).
@@ -970,6 +1002,7 @@ pub struct AdminStmt {
     pub job_number: i64,
     pub where_: Option<Expr>,
     pub limit_simple: LimitSimple,
+    pub show_slow: Option<Box<ShowSlow>>,
 }
 
 /// `ast.NullString` (`pkg/parser/ast/ddl.go:70`).

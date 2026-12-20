@@ -228,6 +228,7 @@ pub(crate) struct ElementInner {
     pub(crate) sum_pd_total: Duration,
     pub(crate) sum_backoff_total: Duration,
     pub(crate) sum_write_sql_resp_total: Duration,
+    pub(crate) sum_tidb_cpu: Duration,
     pub(crate) sum_tikv_cpu: Duration,
     pub(crate) sum_mem: i64,
     pub(crate) max_mem: i64,
@@ -515,26 +516,16 @@ impl opts::MapOps for StmtSummaryByDigestMap {
     }
 }
 
-/// Whether persistent statements summary v2 (`tidb_stmt_summary_enable_persistent`) is enabled.
-/// Go's `stmtsummaryv2.Enabled()` / `Add()` never touch the v1 `StmtSummaryByDigestMap` when
-/// persistent mode is enabled (`pkg/util/stmtsummary/v2/stmtsummary.go:505-526`).
-// glue: matches Go stmtsummaryv2 persistent-mode dispatch (D14.2 O-1)
-fn stmt_summary_persistent() -> bool {
-    tidb_base::config::get_global_config()
-        .instance
-        .stmt_summary_enable_persistent
-}
-
 /// Enabled returns whether statement summary is enabled.
-// go: stmtSummaryByDigestMap.Enabled L2 (returns false when stmt_summary_enable_persistent is true so v1 map is never touched)
+// go: stmtSummaryByDigestMap.Enabled L1
 pub fn enabled() -> bool {
-    !stmt_summary_persistent() && opts::Enabled.load(Ordering::SeqCst)
+    opts::Enabled.load(Ordering::SeqCst)
 }
 
 /// EnabledInternal returns whether internal statement summary is enabled.
-// go: stmtSummaryByDigestMap.EnabledInternal L2 (returns false when stmt_summary_enable_persistent is true so v1 map is never touched)
+// go: stmtSummaryByDigestMap.EnabledInternal L1
 pub fn enabled_internal() -> bool {
-    !stmt_summary_persistent() && opts::EnableInternalQuery.load(Ordering::SeqCst)
+    opts::EnableInternalQuery.load(Ordering::SeqCst)
 }
 
 impl StmtSummaryByDigest {
@@ -935,9 +926,11 @@ impl StmtSummaryByDigestElement {
         e.sum_pd_total += sei.tikv_exec_details.wait_pd_resp_duration;
         e.sum_backoff_total += sei.tikv_exec_details.backoff_duration;
         e.sum_write_sql_resp_total += sei.stmt_exec_details.write_sql_resp_duration;
+        e.sum_tidb_cpu +=
+            i64::try_from(sei.cpu_usages.tidb_cpu_time.as_nanos()).unwrap_or(i64::MAX);
         e.sum_tikv_cpu +=
             i64::try_from(sei.cpu_usages.tikv_cpu_time.as_nanos()).unwrap_or(i64::MAX);
-        // sumTidbCPU (Top SQL) and the request-unit summary (sei.RUDetail): not collected.
+        // The request-unit summary (sei.RUDetail): not collected (N10).
 
         e.storage_kv = sei.stmt_ctx.is_tikv.load(Ordering::SeqCst);
         e.storage_mpp = sei.stmt_ctx.is_tiflash.load(Ordering::SeqCst);

@@ -3758,7 +3758,7 @@ AdminStmt -> Stmt:
   | admin resume ddl jobs NumList { ph("AdminStmt#12", $span, vec![Box::new($5) as Item]) }
   | admin show ddl job queries NumList { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowDDLJobQueries, job_ids: $6, ..Default::default() })) }
   | admin show ddl job queries AdminStmtLimitOpt { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowDDLJobQueriesWithRange, limit_simple: *$6, ..Default::default() })) }
-  | admin show slow AdminShowSlow { ph("AdminStmt#15", $span, vec![Box::new($4) as Item]) }
+  | admin show slow AdminShowSlow { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowSlow, show_slow: Some($4), ..Default::default() })) }
   | admin reload exprPushdownBlacklist { ph("AdminStmt#16", $span, vec![]) }
   | admin reload optRuleBlacklist { ph("AdminStmt#17", $span, vec![]) }
   | admin plugins enable PluginNameList { ph("AdminStmt#18", $span, vec![Box::new($4) as Item]) }
@@ -3785,10 +3785,10 @@ AlterJobOption -> Box<AlterJobOption>:
     identifier eq SignedLiteral { ph("AlterJobOption#0", $span, vec![Box::new($3) as Item]) }
   ;
 AdminShowSlow -> Box<ShowSlow>:
-    recent NUM { ph("AdminShowSlow#0", $span, vec![Box::new($2) as Item]) }
-  | top NUM { ph("AdminShowSlow#1", $span, vec![Box::new($2) as Item]) }
-  | top internal NUM { ph("AdminShowSlow#2", $span, vec![Box::new($3) as Item]) }
-  | top all NUM { ph("AdminShowSlow#3", $span, vec![Box::new($3) as Item]) }
+    recent NUM { Box::new(ShowSlow { tp: ShowSlowType::ShowSlowRecent, count: trailing_ascii_digits($lexer.src_bytes($span)).parse::<u64>().unwrap_or(0), kind: ShowSlowKind::ShowSlowKindDefault }) }
+  | top NUM { Box::new(ShowSlow { tp: ShowSlowType::ShowSlowTop, count: trailing_ascii_digits($lexer.src_bytes($span)).parse::<u64>().unwrap_or(0), kind: ShowSlowKind::ShowSlowKindDefault }) }
+  | top internal NUM { Box::new(ShowSlow { tp: ShowSlowType::ShowSlowTop, count: trailing_ascii_digits($lexer.src_bytes($span)).parse::<u64>().unwrap_or(0), kind: ShowSlowKind::ShowSlowKindInternal }) }
+  | top all NUM { Box::new(ShowSlow { tp: ShowSlowType::ShowSlowTop, count: trailing_ascii_digits($lexer.src_bytes($span)).parse::<u64>().unwrap_or(0), kind: ShowSlowKind::ShowSlowKindAll }) }
   ;
 HandleRangeList -> Vec<HandleRange>:
     HandleRange { ph("HandleRangeList#0", $span, vec![Box::new($1) as Item]) }

@@ -527,6 +527,10 @@ pub fn statement_table_names(stmt: &Stmt) -> Vec<(String, String)> {
             Stmt::Show(s) => Some(s.as_ref()),
             _ => None,
         },
+        Stmt::Trace(t) => match &t.stmt {
+            Stmt::Show(s) => Some(s.as_ref()),
+            _ => None,
+        },
         _ => None,
     };
     if let Some(show) = show
@@ -721,8 +725,12 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         return Err(e);
     }
 
-    // DDL Statements can not accept parameters: no DDL in the Rust AST.
-    let _ = &ErrPrepareDDL;
+    // DDL Statements can not accept parameters (pkg/planner/core/plan_cache_utils.go:94-97).
+    if matches!(param_stmt, Stmt::CreateIndex(_) | Stmt::DropIndex(_))
+        && !extractor.markers.is_empty()
+    {
+        return Err(ErrPrepareDDL.clone());
+    }
 
     match &param_stmt {
         Stmt::Select(stmt) => {
@@ -740,21 +748,40 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         | Stmt::Use(_)
         | Stmt::Set(_)
         | Stmt::Show(_)
-        | Stmt::Explain(_) => {}
-        // ImportInto, LoadData, NonTransactionalDML (all ErrUnsupportedPs) and the DDL
-        // check above need statements the Rust AST does not have.
-        // glue: blocked-by:D02.2 (statements other than SELECT/BEGIN/COMMIT/ROLLBACK/USE/SET/SHOW/EXPLAIN in the Rust AST)
-        _ => return Err(blocked("D02.2", "preparing statements other than SELECT")),
+        | Stmt::Explain(_)
+        | Stmt::Trace(_)
+        | Stmt::Admin(_)
+        | Stmt::Kill(_)
+        | Stmt::SetSessionStates(_) => {}
+        Stmt::CreateIndex(c) if c.is_hypo() => {}
+        Stmt::DropIndex(d) if d.is_hypo => {}
+        Stmt::CreateIndex(_) | Stmt::DropIndex(_) => {
+            return Err(blocked("D09.17", "preparing non-hypothetical DDL"));
+        }
+        // Unported statements: primarily DML/DDL write-path statements, plus a small set of
+        // unported non-DML statements (e.g. DO, SHOW PROFILE). Temporary stub until those
+        // statements enter the Rust AST.
+        Stmt::Unported(_) => return Err(blocked("D09.15", "preparing unported statements")),
     }
 
     // Not in Go: the walk must have reached every marker the parser built, or a marker it
     // missed keeps order 0 and reads the first parameter (#352, #356). Checked before the
-    // count is first used.
-    if extractor.markers.len() != parsed_param_markers {
-        // glue: blocked-by:D02.2 (the AST walk stands in for the visitor; a marker it does not reach would be numbered wrongly)
-        return Err(blocked(
-            "D02.2",
-            "a parameter marker the AST walk does not reach",
+    // count is first used. Exempt the two AST forms whose Go `Accept` intentionally does not
+    // visit a sub-expression that may contain `?`: `KillStmt.Expr` (misc.go:1051-1058) and
+    // `CreateIndexStmt.IndexOption.Condition` (ddl.go:841-848).
+    let allow_unwalked_markers = matches!(&param_stmt, Stmt::Kill(_))
+        || matches!(
+            &param_stmt,
+            Stmt::CreateIndex(ci)
+                if ci
+                    .index_option
+                    .as_ref()
+                    .and_then(|o| o.condition.as_ref())
+                    .is_some()
+        );
+    if !allow_unwalked_markers && extractor.markers.len() != parsed_param_markers {
+        return Err(Error::plain(
+            "internal: parameter marker walk count mismatch",
         ));
     }
 
@@ -849,6 +876,18 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
             schema: explain_plan.schema.clone(),
             output_names: explain_plan.output_names.clone(),
         })
+    } else if matches!(&*prepared.stmt, Stmt::Trace(_)) {
+        let Stmt::Trace(ref mut trace) = *prepared.stmt else {
+            unreachable!()
+        };
+        let trace_plan = dest_builder.build_trace(ctx, trace)?;
+        if let Some(inner) = trace_plan.stmt_node.lock().take() {
+            trace.stmt = inner;
+        }
+        Some(BuiltPlanInfo {
+            schema: trace_plan.schema.clone(),
+            output_names: trace_plan.output_names.clone(),
+        })
     } else {
         match &*prepared.stmt {
             Stmt::Begin(_) | Stmt::Commit(_) | Stmt::Rollback(_) | Stmt::Kill(_) | Stmt::Use(_) => {
@@ -863,6 +902,34 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
                 Some(BuiltPlanInfo {
                     schema: plan.schema.clone(),
                     output_names: plan.output_names.clone(),
+                })
+            }
+            Stmt::SetSessionStates(raw) => {
+                let simple = dest_builder.build_set_session_states(ctx, raw);
+                Some(BuiltPlanInfo {
+                    schema: simple.schema.clone(),
+                    output_names: simple.output_names.clone(),
+                })
+            }
+            Stmt::CreateIndex(c) if c.is_hypo() => {
+                let ddl = dest_builder.build_ddl(ctx, &prepared.stmt)?;
+                Some(BuiltPlanInfo {
+                    schema: ddl.schema.clone(),
+                    output_names: ddl.output_names.clone(),
+                })
+            }
+            Stmt::DropIndex(d) if d.is_hypo => {
+                let ddl = dest_builder.build_ddl(ctx, &prepared.stmt)?;
+                Some(BuiltPlanInfo {
+                    schema: ddl.schema.clone(),
+                    output_names: ddl.output_names.clone(),
+                })
+            }
+            Stmt::Admin(admin) if admin.tp != tidb_parser::ast::AdminStmtType::AdminShowDDLJobs => {
+                let plan = dest_builder.build_admin(ctx, admin)?;
+                Some(BuiltPlanInfo {
+                    schema: plan.schema().clone(),
+                    output_names: plan.output_names(),
                 })
             }
             Stmt::Show(show) if show.tp == tidb_parser::ast::ShowStmtType::TableNextRowId => {

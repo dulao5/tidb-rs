@@ -174,6 +174,8 @@ pub enum PhysicalKind {
     ShowDDLJobQueriesWithRange,
     /// `*AdminShowBDRRole`.
     AdminShowBDRRole,
+    /// `*ShowSlow`.
+    ShowSlow,
     /// `*ShowNextRowID`.
     ShowNextRowID,
     /// `*Trace`.

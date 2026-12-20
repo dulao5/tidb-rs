@@ -954,6 +954,26 @@ impl Stmt {
     }
 }
 
+impl ShowSlow {
+    // go: ShowSlow.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        match self.tp {
+            ShowSlowType::ShowSlowRecent => out.push_str("RECENT "),
+            ShowSlowType::ShowSlowTop => {
+                out.push_str("TOP ");
+                match self.kind {
+                    ShowSlowKind::ShowSlowKindDefault => {}
+                    ShowSlowKind::ShowSlowKindInternal => out.push_str("INTERNAL "),
+                    ShowSlowKind::ShowSlowKindAll => out.push_str("ALL "),
+                }
+            }
+        }
+        use std::fmt::Write as _;
+        let _ = write!(out, "{}", self.count);
+        Ok(())
+    }
+}
+
 impl AdminStmt {
     // go: AdminStmt.Restore L2 (read-only ADMIN SHOW variants)
     fn restore(&self, out: &mut String) -> R {
@@ -988,6 +1008,12 @@ impl AdminStmt {
                     "SHOW DDL JOB QUERIES LIMIT {}, {}",
                     self.limit_simple.offset, self.limit_simple.count
                 );
+            }
+            AdminStmtType::AdminShowSlow => {
+                out.push_str("SHOW SLOW ");
+                if let Some(ss) = &self.show_slow {
+                    ss.restore(out)?;
+                }
             }
             AdminStmtType::AdminShowBDRRole => out.push_str("SHOW BDR ROLE"),
         }

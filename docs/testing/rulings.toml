@@ -1587,6 +1587,22 @@ approver = "zhigang-du"
 approved = "2026-12-18"
 reopen = "Baseline upgraded to a Go TiDB version containing 54f06aa594 (difference disappears, delete this ruling), or the owner decides not to port the fix."
 
+# ---- ADMIN SHOW SLOW count >= 2^63 returns all rows instead of panicking topNSlowQueryLoop (#1352, D14.2 O-4a) ----
+
+[[ruling]]
+id = "R108"
+name = "admin-show-slow-count-ge-i64-max"
+class = "divergence"
+plane = "behaviour"
+layer = "none"
+test = "crates/domain/src/topn_slow_query.rs::count_ge_i64_max_returns_all_rows_without_panic"
+source = "#1352 (upstream-pitfall, go-bug-fixed); Constitution Art. 9.3 (maintainer confirmation 2026-12-20 on #1351 / #1352)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2) and upstream master, `Domain.topNSlowQueryLoop` (`pkg/domain/domain.go:908,910`) casts `ast.ShowSlow.Count` (`uint64`) to signed `int(req.Count)` before calling `QueryTop`/`QueryRecent` -> `takeLastN` (`pkg/domain/topn_slow_query.go:96-100`). For any count >= 2^63 (e.g. `ADMIN SHOW SLOW RECENT 18446744073709551615` or `ADMIN SHOW SLOW TOP 9223372036854775808`), `int(req.Count)` overflows to a negative int, `make([]*SlowQueryInfo, 0, count)` panics with `makeslice: cap out of range`, and `defer util.Recover` terminates `topNSlowQueryLoop` without calling `msg.Done()`. Reproduced live on Go TiDB v8.5.8: the triggering statement hangs indefinitely, every subsequent `ADMIN SHOW SLOW` on that node hangs indefinitely, and new slow queries stop being recorded. `tidb-rs` converts `show_slow.count: u64` via saturating `usize::try_from(show_slow.count).unwrap_or(usize::MAX)` and clamps with `count.min(data.len())`, safely returning all available slow queries without panicking or breaking subsequent queries."
+rationale = "Reproducible runtime panic and permanent node-local availability hang (DoS of `ADMIN SHOW SLOW` and in-memory slow-query tracking) on a syntactically valid query in Go TiDB v8.5.8 with no cluster or storage wire impact (Constitution Art. 1.2 & Art. 9.3)."
+approver = "maintainer-9.3"
+approved = "2026-12-20"
+reopen = "Upstream guards negative/overflowing `req.Count` in `Domain.topNSlowQueryLoop` / `takeLastN` and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
 # ---- /optimize_trace/dump missing-file 404 instead of Go plan_replayer.go:192 nil-err panic (#1357) ----
 
 [[ruling]]

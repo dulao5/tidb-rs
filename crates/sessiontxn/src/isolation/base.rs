@@ -613,7 +613,7 @@ impl BaseTxnContextProvider {
     /// SetOptionsOnTxnActive: the options of the read path. Not set here (write path or
     /// later blocks): the temporary-table interceptor (D06.4 part 2), the assertion level,
     /// the pipelined DML source, the commit hook, async commit / 1PC, the disk-full option,
-    /// the RPC interceptor of `KvExecCounter` and the resource group tagger (Top SQL, D14.2),
+    /// the RPC interceptor of `KvExecCounter` (Top SQL execution stats, D14.3),
     /// `GuaranteeLinearizability` (commit), the background-goroutine hooks (commit).
     // go: baseTxnContextProvider.SetOptionsOnTxnActive L2 (the read-path options; see doc)
     pub fn set_options_on_txn_active(&self, sctx: &mut dyn SessionCtx) {
@@ -624,6 +624,7 @@ impl BaseTxnContextProvider {
         let source = vars.request_source_type.clone();
         let threshold = vars.load_based_replica_read_threshold;
         let info_schema = vars.state.txn_ctx.info_schema.clone();
+        let resource_group_tagger = vars.stmt_ctx().get_resource_group_tagger();
         let explicit_source = vars.explicit_request_source_type.clone();
         let conn_id = vars.connection_id;
         let txn = sctx.txn();
@@ -648,6 +649,10 @@ impl BaseTxnContextProvider {
             );
         }
         txn.set_option(tidb_kv::option::InfoSchema, Box::new(info_schema));
+        txn.set_option(
+            tidb_kv::option::ResourceGroupTagger,
+            Box::new(resource_group_tagger),
+        );
         txn.set_option(
             tidb_kv::option::ExplicitRequestSourceType,
             Box::new(explicit_source),
