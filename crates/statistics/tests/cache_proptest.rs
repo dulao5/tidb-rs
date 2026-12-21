@@ -299,6 +299,11 @@ fn lfu_concurrent_stress_accounting() {
         for h in hs {
             h.join().expect("worker panicked");
         }
+        assert_eq!(
+            lfu.primary_key_set_mismatches_for_test(),
+            Vec::<i64>::new(),
+            "round {round}: primary and key set diverged for some id"
+        );
         let before = lfu.cost();
         for id in 0..IDS {
             lfu.del(id);
