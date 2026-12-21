@@ -2105,10 +2105,48 @@ fn d132_s6_from_history_plan_builder_and_completeness_checks() {
     let err = plan_history(
         "CREATE SESSION BINDING FROM HISTORY USING PLAN DIGEST 'p_dml'",
         true,
-        pre,
+        pre.clone(),
         &|_| {},
     )
     .err()
     .expect("unported DML must fail closed");
     assert_eq!(blocked_by(&err), Some("D09.15"), "unexpected error: {err}");
+
+    // Empty plan_hint (e.g. `select @@version_comment limit 1`) and non-1-stmt original SQL
+    // must match Go's `ParseOneStmt` `parser.ErrSyntax` (1149) error text verbatim.
+    let expected_1149 = "[parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use";
+    for (digest, query, plan_hint) in [
+        ("p_empty_hint", "select @@version_comment limit 1", ""),
+        (
+            "p_empty_orig",
+            "",
+            "use_index(@`sel_1` `test`.`t1` `idx_a`)",
+        ),
+        (
+            "p_multi_orig",
+            "SELECT 1; SELECT 2",
+            "use_index(@`sel_1` `test`.`t1` `idx_a`)",
+        ),
+    ] {
+        let mut cases = HashMap::new();
+        cases.insert(
+            digest.to_owned(),
+            Some(HistoryBindableStmt {
+                schema: "test".to_owned(),
+                query: query.to_owned(),
+                plan_hint: plan_hint.to_owned(),
+                charset: "utf8mb4".to_owned(),
+                collation: "utf8mb4_bin".to_owned(),
+            }),
+        );
+        let sql = format!("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST '{digest}'");
+        let err = plan_history(&sql, true, cases, &|_| {})
+            .err()
+            .unwrap_or_else(|| panic!("{digest} must fail with ErrSyntax"));
+        assert_eq!(
+            err.to_string(),
+            format!("binding failed: {expected_1149}. Plan Digest: {digest}"),
+            "unexpected error text for {digest}"
+        );
+    }
 }

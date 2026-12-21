@@ -6088,6 +6088,8 @@ impl Session {
             if prefetched.contains_key(&plan_digest) {
                 continue;
             }
+            // Go interpolates `planDigest` directly; escaping `\` and `'` is a no-op for all
+            // real hex digests while keeping internal SQL safe against arbitrary string inputs.
             let escaped = plan_digest.replace('\\', "\\\\").replace('\'', "''");
             let fields = "stmt_type, schema_name, digest_text, sample_user, prepared, query_sample_text, charset, collation, plan_hint, plan_digest";
             let sql = format!(

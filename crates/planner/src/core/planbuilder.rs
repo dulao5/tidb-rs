@@ -3650,8 +3650,9 @@ impl<'ast> PlanBuilder<'ast> {
             Error::plain(format!("binding failed: {err}. Plan Digest: {plan_digest}"))
         })?;
         if parsed_orig.stmts.len() != 1 {
+            let err = tidb_base::terror::ClassParser.new_std(tidb_base::errno::ErrSyntax);
             return Err(Error::plain(format!(
-                "binding failed: query was empty. Plan Digest: {plan_digest}"
+                "binding failed: {err}. Plan Digest: {plan_digest}"
             )));
         }
         let mut origin_node = parsed_orig.stmts.into_iter().next().expect("1 stmt");
@@ -3676,8 +3677,9 @@ impl<'ast> PlanBuilder<'ast> {
             Error::plain(format!("binding failed: {err}. Plan Digest: {plan_digest}"))
         })?;
         if parsed_hint.stmts.len() != 1 {
+            let err = tidb_base::terror::ClassParser.new_std(tidb_base::errno::ErrSyntax);
             return Err(Error::plain(format!(
-                "binding failed: query was empty. Plan Digest: {plan_digest}"
+                "binding failed: {err}. Plan Digest: {plan_digest}"
             )));
         }
         let hint_node = parsed_hint.stmts.into_iter().next().expect("1 stmt");
