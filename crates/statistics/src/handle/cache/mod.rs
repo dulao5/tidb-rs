@@ -77,6 +77,10 @@ pub trait StatsCacheInner: Send + Sync {
     fn set_capacity(&self, capacity: i64);
     // glue: Go interface StatsCacheInner.Close
     fn close(&self);
+    // glue: whether this inner cache has been permanently closed (e.g. Lfu::close)
+    fn is_closed(&self) -> bool {
+        false
+    }
     // glue: Go interface StatsCacheInner.TriggerEvict
     fn trigger_evict(&self);
     // glue: Go interface StatsCacheInner.WaitForAsyncUpdates
@@ -155,7 +159,7 @@ impl StatsCache {
     /// Put puts the table statistics to the cache from query.
     // go: pkg/statistics/handle/cache/statscacheinner.go StatsCache.Put L1
     pub fn put(&self, id: i64, t: Arc<Table>) {
-        self.put_inner(id, t);
+        let _ = self.try_put_inner(id, t);
     }
 
     // go: pkg/statistics/handle/cache/statscacheinner.go StatsCache.putCache L1
@@ -169,37 +173,34 @@ impl StatsCache {
         false
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "KNOWN HAZARD: follow-up: the stats cache put retry sleeps on the caller's thread, forever once the LFU cache is closed"
-    )]
-    // go: pkg/statistics/handle/cache/statscacheinner.go StatsCache.put L1
-    fn put_inner(&self, id: i64, t: Arc<Table>) {
-        let ver = t.version;
-        let mut i = 1u64;
-        loop {
-            let ok = self.put_cache(id, Arc::clone(&t));
-            if ok {
-                let mut v = self.max_tbl_stats_ver.load(Ordering::SeqCst);
-                while v < ver {
-                    match self.max_tbl_stats_ver.compare_exchange(
-                        v,
-                        ver,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    ) {
-                        Ok(_) => break,
-                        Err(cur) => v = cur,
-                    }
-                }
-                return;
-            }
-            if i.is_multiple_of(10) {
-                tidb_base::log_warn!("fail to put the stats cache", "id" => id);
-            }
-            std::thread::sleep(Duration::from_millis(5));
-            i += 1;
+    /// Inserts `t` into this `StatsCache` and advances `max_tbl_stats_ver`.
+    ///
+    /// Returns `false` immediately without sleeping when the inner cache has been permanently
+    /// closed (preventing an infinite retry livelock when `StatsCacheImpl::put` races with
+    /// `replace_inner` / `clear` / `close`, `#1400`). Both Rust backends (`Lfu` and `MapCache`)
+    /// are synchronous and never reject writes due to a full async buffer like Go's Ristretto.
+    // go: pkg/statistics/handle/cache/statscacheinner.go StatsCache.put L2 (synchronous Lfu has no async buffer-full retry; exits immediately once closed instead of looping forever, #1400)
+    fn try_put_inner(&self, id: i64, t: Arc<Table>) -> bool {
+        if self.c.is_closed() {
+            return false;
         }
+        let ver = t.version;
+        if !self.put_cache(id, t) {
+            return false;
+        }
+        let mut v = self.max_tbl_stats_ver.load(Ordering::SeqCst);
+        while v < ver {
+            match self.max_tbl_stats_ver.compare_exchange(
+                v,
+                ver,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(cur) => v = cur,
+            }
+        }
+        true
     }
 
     /// Values returns all the cached statistics tables.
@@ -624,9 +625,30 @@ impl StatsCacheImpl {
     }
 
     /// Put puts this table stats into the cache.
-    // go: pkg/statistics/handle/cache/statscache.go StatsCacheImpl.Put L1
+    ///
+    /// If a concurrent `replace_inner` / `clear` swaps out and closes the snapshot loaded at
+    /// entry before the write completes, retries on the newly installed `StatsCache`. Stops
+    /// immediately if the active `StatsCache` itself has been closed (`StatsCacheImpl::close`),
+    /// preventing the `#1400` infinite-retry livelock.
+    // go: pkg/statistics/handle/cache/statscache.go StatsCacheImpl.Put L2 (retries on replacement cache when racing with replace_inner/clear; exits immediately on close, #1400)
     pub fn put(&self, id: i64, t: Arc<Table>) {
-        self.inner.load().put_inner(id, t);
+        self.put_with_first_load_hook(id, t, || {});
+    }
+
+    // glue: shared Put implementation with zero-cost monomorphized hook for deterministic #1400 race testing
+    fn put_with_first_load_hook(&self, id: i64, t: Arc<Table>, on_first_load: impl FnOnce()) {
+        let mut current = self.inner.load_full();
+        on_first_load();
+        loop {
+            if current.try_put_inner(id, Arc::clone(&t)) {
+                return;
+            }
+            let latest = self.inner.load_full();
+            if Arc::ptr_eq(&current, &latest) {
+                return;
+            }
+            current = latest;
+        }
     }
 
     /// TriggerEvict triggers the cache to evict some items.
@@ -712,4 +734,99 @@ pub fn stats_healthy_bucket_index(healthy: i64) -> usize {
         }
     }
     handle_metrics::StatsHealthyBucket100To100
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test code: bounded timeout wait on worker thread completion"
+)]
+mod put_replace_race_tests {
+    use super::*;
+    use std::sync::{Barrier, mpsc};
+
+    fn make_table(physical_id: i64, version: u64) -> Arc<Table> {
+        let mut t = Table {
+            version,
+            ..Default::default()
+        };
+        t.physical_id = physical_id;
+        Arc::new(t)
+    }
+
+    /// Deterministic regression test for `#1400`: pauses `StatsCacheImpl::put` right after
+    /// loading the old `StatsCache`, runs `replace_inner` (which swaps and closes the old LFU
+    /// cache), and resumes `put`. Verifies `put` completes promptly without livelocking and
+    /// writes the entry into the replacement cache.
+    #[test]
+    fn put_racing_with_replace_inner_retries_on_new_cache_without_hanging() {
+        let cache = new_stats_cache_impl_with_inner(
+            new_lfu_stats_cache(5_000_000).expect("initial LFU"),
+            None,
+        );
+        let loaded_old = Arc::new(Barrier::new(2));
+        let replaced_and_closed = Arc::new(Barrier::new(2));
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let c_put = Arc::clone(&cache);
+        let b1 = Arc::clone(&loaded_old);
+        let b2 = Arc::clone(&replaced_and_closed);
+        let handle = std::thread::spawn(move || {
+            c_put.put_with_first_load_hook(42, make_table(42, 777), move || {
+                b1.wait();
+                b2.wait();
+            });
+            let _ = done_tx.send(());
+        });
+
+        // Wait until writer holds the old StatsCache, then swap and close it.
+        loaded_old.wait();
+        let replacement = new_lfu_stats_cache(5_000_000).expect("replacement LFU");
+        cache.replace_inner(replacement);
+        replaced_and_closed.wait();
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("StatsCacheImpl::put hung after replace_inner closed the old LFU cache");
+        handle.join().expect("put worker panicked");
+
+        let got = cache
+            .get(42)
+            .expect("table 42 should be written into the replacement cache");
+        assert_eq!(got.version, 777);
+        assert_eq!(cache.max_table_stats_version(), 777);
+        cache.close();
+    }
+
+    /// Deterministic regression test for `#1400`: calling `put` on a permanently closed
+    /// `StatsCache` or `StatsCacheImpl` must return immediately instead of spinning forever.
+    #[test]
+    fn put_on_closed_stats_cache_returns_immediately() {
+        let sc = new_lfu_stats_cache(5_000_000).expect("LFU");
+        sc.close();
+        let (tx1, rx1) = mpsc::channel();
+        let sc_clone = Arc::clone(&sc);
+        let h1 = std::thread::spawn(move || {
+            sc_clone.put(1, make_table(1, 10));
+            let _ = tx1.send(());
+        });
+        rx1.recv_timeout(Duration::from_secs(2))
+            .expect("StatsCache::put hung on a closed LFU cache");
+        h1.join().expect("worker 1 panicked");
+        assert!(sc.get(1).is_none());
+
+        let impl_cache =
+            new_stats_cache_impl_with_inner(new_lfu_stats_cache(5_000_000).expect("LFU"), None);
+        impl_cache.close();
+        let (tx2, rx2) = mpsc::channel();
+        let impl_clone = Arc::clone(&impl_cache);
+        let h2 = std::thread::spawn(move || {
+            impl_clone.put(2, make_table(2, 20));
+            let _ = tx2.send(());
+        });
+        rx2.recv_timeout(Duration::from_secs(2))
+            .expect("StatsCacheImpl::put hung after close()");
+        h2.join().expect("worker 2 panicked");
+        assert!(impl_cache.get(2).is_none());
+    }
 }

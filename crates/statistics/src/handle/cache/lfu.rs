@@ -729,6 +729,11 @@ impl StatsCacheInner for Lfu {
         });
     }
 
+    // glue: reports whether Close has permanently closed this LFU cache
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
     // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.TriggerEvict L1
     fn trigger_evict(&self) {
         self.trigger_evict_inner();
