@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use tidb_model::{ColumnInfo, TableItemID};
+use tidb_sessionctx::debugtrace::{TraceValue, enter_context_common, record_named_values};
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_types::datum::Datum;
 
@@ -310,6 +311,14 @@ pub fn column_stats_is_invalid(
     hist_coll: &HistColl,
     cid: i64,
 ) -> bool {
+    let sc = vars.map(|v| v.stmt_ctx());
+    let debug_trace = sc.is_some_and(|s| s.enable_optimizer_debug_trace);
+    let _guard = sc.filter(|_| debug_trace).map(|s| {
+        enter_context_common(
+            s,
+            "github.com/pingcap/tidb/pkg/statistics.ColumnStatsIsInvalid",
+        )
+    });
     if let Some(vars) = vars {
         // Internal pseudo columns (eg: _tidb_rowid with ID -1) don't have persisted column stats.
         let is_non_internal_column_id = cid > 0;
@@ -325,19 +334,36 @@ pub fn column_stats_is_invalid(
             });
         }
     }
-    if hist_coll.pseudo {
-        return true;
-    }
-    let Some(col_stats) = col_stats else {
-        return true;
+    let (res, in_valid_for_coll_pseudo, total_count, ndv, essential_loaded) = if hist_coll.pseudo {
+        (true, true, 0.0, 0, false)
+    } else if let Some(col_stats) = col_stats {
+        // In some cases, some statistics in column would be evicted
+        // For example: the cmsketch of the column might be evicted while the histogram and the topn are still exists
+        // In this case, we will think this column as valid due to we can still use the rest of the statistics to do optimize.
+        let total_count = col_stats.total_row_count();
+        let essential_loaded = col_stats.is_essential_stats_loaded();
+        let ndv = col_stats.histogram.ndv;
+        let res = total_count == 0.0 || (!essential_loaded && ndv > 0);
+        (res, false, total_count, ndv, essential_loaded)
+    } else {
+        (true, false, -1.0, -1, false)
     };
-    // In some cases, some statistics in column would be evicted
-    // For example: the cmsketch of the column might be evicted while the histogram and the topn are still exists
-    // In this case, we will think this column as valid due to we can still use the rest of the statistics to do optimize.
-    let total_count = col_stats.total_row_count();
-    let essential_loaded = col_stats.is_essential_stats_loaded();
-    let ndv = col_stats.histogram.ndv;
-    total_count == 0.0 || (!essential_loaded && ndv > 0)
+    if debug_trace && let Some(s) = sc {
+        record_named_values(
+            s,
+            vec![
+                ("IsInvalid", TraceValue::bool(res)),
+                (
+                    "InValidForCollPseudo",
+                    TraceValue::bool(in_valid_for_coll_pseudo),
+                ),
+                ("TotalCount", TraceValue::float(total_count)),
+                ("NDV", TraceValue::int(ndv)),
+                ("EssentialLoaded", TraceValue::bool(essential_loaded)),
+            ],
+        );
+    }
+    res
 }
 
 /// EmptyColumn creates an empty column object. It may be used for pseudo estimation or to stop loading unexisting stats.
