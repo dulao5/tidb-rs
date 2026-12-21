@@ -467,6 +467,12 @@ static PLAN_CACHE_MISS_PREPARED: LazyLock<IntCounter> =
     LazyLock::new(|| PLAN_CACHE_MISS_TOTAL.with_label_values(&["prepared"]));
 static PLAN_CACHE_HIT_PREPARED: LazyLock<IntCounter> =
     LazyLock::new(|| PLAN_CACHE_TOTAL.with_label_values(&["prepared"]));
+static PLAN_CACHE_MISS_NON_PREPARED: LazyLock<IntCounter> =
+    LazyLock::new(|| PLAN_CACHE_MISS_TOTAL.with_label_values(&["non-prepared"]));
+static PLAN_CACHE_MISS_NON_PREPARED_UNSUPPORTED: LazyLock<IntCounter> =
+    LazyLock::new(|| PLAN_CACHE_MISS_TOTAL.with_label_values(&["non-prepared-unsupported"]));
+static PLAN_CACHE_HIT_NON_PREPARED: LazyLock<IntCounter> =
+    LazyLock::new(|| PLAN_CACHE_TOTAL.with_label_values(&["non-prepared"]));
 static PLAN_CACHE_INSTANCE_MEMORY_USAGE: LazyLock<prometheus::GaugeVec> = LazyLock::new(|| {
     register(
         prometheus::GaugeVec::new(
@@ -1736,6 +1742,38 @@ pub fn plan_cache_miss_prepared() {
 /// A prepared statement used a cached plan (Go `plan_cache.go`: `GetPlanCacheHitCounter`).
 pub fn plan_cache_hit_prepared() {
     PLAN_CACHE_HIT_PREPARED.inc();
+}
+
+/// A non-prepared statement was executed without a cached plan (Go `plan_cache.go`:
+/// `GetPlanCacheMissCounter(true)`).
+pub fn plan_cache_miss_non_prepared() {
+    PLAN_CACHE_MISS_NON_PREPARED.inc();
+}
+
+/// A non-prepared statement used a cached plan (Go `plan_cache.go`: `GetPlanCacheHitCounter(true)`).
+pub fn plan_cache_hit_non_prepared() {
+    PLAN_CACHE_HIT_NON_PREPARED.inc();
+}
+
+/// A non-prepared statement was rejected during `NonPreparedPlanCacheableWithCtx`'s AST walk
+/// (Go `plan_cacheable_checker.go:297`: `GetNonPrepPlanCacheUnsupportedCounter().Inc()`).
+pub fn plan_cache_miss_non_prepared_unsupported() {
+    PLAN_CACHE_MISS_NON_PREPARED_UNSUPPORTED.inc();
+}
+
+/// Current value of `tidb_server_plan_cache_total{type="non-prepared"}`.
+pub fn plan_cache_hit_non_prepared_total() -> u64 {
+    PLAN_CACHE_HIT_NON_PREPARED.get()
+}
+
+/// Current value of `tidb_server_plan_cache_miss_total{type="non-prepared"}`.
+pub fn plan_cache_miss_non_prepared_total() -> u64 {
+    PLAN_CACHE_MISS_NON_PREPARED.get()
+}
+
+/// Current value of `tidb_server_plan_cache_miss_total{type="non-prepared-unsupported"}`.
+pub fn plan_cache_miss_non_prepared_unsupported_total() -> u64 {
+    PLAN_CACHE_MISS_NON_PREPARED_UNSUPPORTED.get()
 }
 
 /// The number of plans in the instance plan cache (Go `planCacheMetricsAndVars`; the label

@@ -1547,3 +1547,624 @@ fn d022_slice4_prepare_accept_walk_and_dispatch() {
     let err = res.err().expect("DO 1 is unported");
     assert_eq!(blocked_by(&err), Some("D09.15"), "{err}");
 }
+
+#[test]
+fn non_prepared_parameterize_matches_go_test_parameterize() {
+    use crate::core::plan_cache::{
+        get_param_sql_from_ast, params_to_expressions, parse_parameterized_sql,
+    };
+
+    // Port of Go pkg/planner/core/plan_cache_param_test.go:29-121 (all SELECT cases;
+    // INSERT is unported Stmt::Unported on the read-only node).
+    let cases: &[(&str, &str, Vec<Datum>)] = &[
+        (
+            "select * from t where a<10",
+            "SELECT * FROM `t` WHERE `a`<?",
+            vec![new_int_datum(10)],
+        ),
+        ("select * from t", "SELECT * FROM `t`", vec![]),
+        (
+            "select * from t where a<10 and b<20 and c=30 and d>40",
+            "SELECT * FROM `t` WHERE `a`<? AND `b`<? AND `c`=? AND `d`>?",
+            vec![
+                new_int_datum(10),
+                new_int_datum(20),
+                new_int_datum(30),
+                new_int_datum(40),
+            ],
+        ),
+        (
+            "select * from t where a='a' and b='bbbbbbbbbbbbbbbbbbbbbbbb'",
+            "SELECT * FROM `t` WHERE `a`=? AND `b`=?",
+            vec![
+                new_string_datum("a".to_owned()),
+                new_string_datum("bbbbbbbbbbbbbbbbbbbbbbbb".to_owned()),
+            ],
+        ),
+        (
+            "select 1, 2, 3 from t where a<10",
+            "SELECT 1,2,3 FROM `t` WHERE `a`<?",
+            vec![new_int_datum(10)],
+        ),
+        (
+            "select a+1 from t where a<10",
+            "SELECT a+1 FROM `t` WHERE `a`<?",
+            vec![new_int_datum(10)],
+        ),
+        (
+            r#"select a+ "a b c" from t"#,
+            "SELECT a+ \"a b c\" FROM `t`",
+            vec![],
+        ),
+        (
+            r#"select a + 'a b c'+"x" from t"#,
+            "SELECT a + 'a b c'+\"x\" FROM `t`",
+            vec![],
+        ),
+        (
+            r#"select a + 'a b c'+"x" as 'xxx' from t"#,
+            "SELECT a + 'a b c'+\"x\" as 'xxx' FROM `t`",
+            vec![],
+        ),
+        (
+            "select * from t where a < date_format('2020-02-02', '%Y-%m-%d')",
+            "SELECT * FROM `t` WHERE `a`<date_format(?, '%Y-%m-%d')",
+            vec![new_string_datum("2020-02-02".to_owned())],
+        ),
+        (
+            "select * from `txu#p#p1`",
+            "SELECT * FROM `txu#p#p1`",
+            vec![],
+        ),
+        (
+            "select * from t limit 10",
+            "SELECT * FROM `t` LIMIT 10",
+            vec![],
+        ),
+        (
+            "select * from t limit 10, 20",
+            "SELECT * FROM `t` LIMIT 10,20",
+            vec![],
+        ),
+    ];
+
+    let v = vars();
+    for (sql, want_sql, want_vals) in cases {
+        let stmt = parse(sql, &ParseOptions::default())
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .stmts
+            .swap_remove(0);
+        let (param_sql, vals) = get_param_sql_from_ast(&stmt, sql.as_bytes(), "")
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(
+            String::from_utf8(param_sql.clone()).unwrap(),
+            *want_sql,
+            "{sql}"
+        );
+        assert_eq!(vals.len(), want_vals.len(), "{sql}");
+        for (got, want) in vals.iter().zip(want_vals.iter()) {
+            assert_eq!(got.kind(), want.kind(), "{sql}");
+            assert_eq!(got.string(), want.string(), "{sql}");
+        }
+        // Round-trip through params_to_expressions and parse_parameterized_sql.
+        let exprs = params_to_expressions(vals);
+        assert_eq!(exprs.len(), want_vals.len(), "{sql}");
+        let parsed = parse_parameterized_sql(&v, &param_sql)
+            .unwrap_or_else(|e| panic!("reparse {sql}: {e}"));
+        assert!(matches!(parsed, tidb_parser::ast::Stmt::Select(_)), "{sql}");
+    }
+}
+
+#[test]
+fn non_prepared_get_param_sql_from_ast_concurrently() {
+    use crate::core::plan_cache::get_param_sql_from_ast;
+
+    // Port of Go TestGetParamSQLFromASTConcurrently (plan_cache_param_test.go:123-153):
+    // verify read-only parameterization is completely data-race-free across concurrent threads.
+    let n = 50usize;
+    let items: Arc<Vec<(String, tidb_parser::ast::Stmt)>> = Arc::new(
+        (0..n)
+            .map(|i| {
+                let sql = format!(
+                    "select * from t where a = {} and b = {} and c = {}",
+                    i * 3,
+                    i * 3 + 1,
+                    i * 3 + 2
+                );
+                let stmt = parse(&sql, &ParseOptions::default())
+                    .unwrap()
+                    .stmts
+                    .swap_remove(0);
+                (sql, stmt)
+            })
+            .collect(),
+    );
+
+    std::thread::scope(|s| {
+        for id in 0..n {
+            let items = Arc::clone(&items);
+            s.spawn(move || {
+                let (sql, stmt) = &items[id];
+                for _ in 0..100 {
+                    let (param_sql, vals) =
+                        get_param_sql_from_ast(stmt, sql.as_bytes(), "test").unwrap();
+                    assert_eq!(
+                        param_sql,
+                        b"SELECT * FROM `test`.`t` WHERE `a`=? AND `b`=? AND `c`=?"
+                    );
+                    assert_eq!(vals.len(), 3);
+                    assert_eq!(vals[0].get_int64(), (id * 3) as i64);
+                    assert_eq!(vals[1].get_int64(), (id * 3 + 1) as i64);
+                    assert_eq!(vals[2].get_int64(), (id * 3 + 2) as i64);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn non_prepared_plan_cacheable_matches_go_test_suite() {
+    use std::collections::HashMap;
+    use tidb_base::mysql::{TypeBit, TypeEnum, TypeJSON, TypeLong, TypeSet};
+    use tidb_model::{
+        ColumnInfo, PartitionDefinition, PartitionInfo, StatePublic, TableInfo, ViewInfo,
+    };
+    use tidb_parser::types::FieldType;
+
+    use crate::core::plan_cacheable_checker::non_prepared_plan_cacheable_with_ctx;
+
+    struct VirtualTbl(tidb_infoschema::table::TableRef);
+    impl tidb_infoschema::table::Table for VirtualTbl {
+        fn cols(&self) -> &[Arc<tidb_infoschema::table::Column>] {
+            self.0.cols()
+        }
+        fn visible_cols(&self) -> &[Arc<tidb_infoschema::table::Column>] {
+            self.0.visible_cols()
+        }
+        fn hidden_cols(&self) -> &[Arc<tidb_infoschema::table::Column>] {
+            self.0.hidden_cols()
+        }
+        fn writable_cols(&self) -> &[Arc<tidb_infoschema::table::Column>] {
+            self.0.writable_cols()
+        }
+        fn deletable_cols(&self) -> &[Arc<tidb_infoschema::table::Column>] {
+            self.0.deletable_cols()
+        }
+        fn full_hidden_cols_and_visible_cols(&self) -> &[Arc<tidb_infoschema::table::Column>] {
+            self.0.full_hidden_cols_and_visible_cols()
+        }
+        fn indices(&self) -> &[Arc<dyn tidb_infoschema::table::Index>] {
+            self.0.indices()
+        }
+        fn deletable_indices(&self) -> &[Arc<dyn tidb_infoschema::table::Index>] {
+            self.0.deletable_indices()
+        }
+        fn record_prefix(&self) -> &tidb_kv::Key {
+            self.0.record_prefix()
+        }
+        fn index_prefix(&self) -> &tidb_kv::Key {
+            self.0.index_prefix()
+        }
+        fn meta(&self) -> &Arc<TableInfo> {
+            self.0.meta()
+        }
+        fn allocators(&self) -> tidb_infoschema::autoid::Allocators {
+            self.0.allocators()
+        }
+        fn type_(&self) -> tidb_infoschema::table::Type {
+            tidb_infoschema::table::VirtualTable
+        }
+        fn get_partitioned_table(&self) -> Option<&dyn tidb_infoschema::table::PartitionedTable> {
+            self.0.get_partitioned_table()
+        }
+        fn as_physical_table(&self) -> Option<&dyn tidb_infoschema::table::PhysicalTable> {
+            self.0.as_physical_table()
+        }
+        fn as_cached_table(&self) -> Option<&dyn tidb_infoschema::table::CachedTable> {
+            self.0.as_cached_table()
+        }
+        fn mem_size(&self) -> u64 {
+            self.0.mem_size()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    struct MultiTableIs {
+        tables: HashMap<(String, String), Arc<TableInfo>>,
+        mem_tables: Vec<(String, String)>,
+    }
+
+    impl InfoSchemaLookup for MultiTableIs {
+        fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
+            self.tables
+                .get(&(schema.l.clone(), table.l.clone()))
+                .cloned()
+                .ok_or_else(|| {
+                    tidb_base::errors::new(format!("table {}.{} not found", schema.o, table.o))
+                })
+        }
+
+        fn full_table_by_name(
+            &self,
+            schema: &CIStr,
+            table: &CIStr,
+        ) -> Result<Option<tidb_infoschema::table::TableRef>, Error> {
+            let meta = self.table_by_name(schema, table)?;
+            let inner = tidb_infoschema::table::mock_table_from_meta(meta);
+            if self
+                .mem_tables
+                .iter()
+                .any(|(db, tb)| db == &schema.l && tb == &table.l)
+            {
+                return Ok(
+                    inner.map(|t| Arc::new(VirtualTbl(t)) as tidb_infoschema::table::TableRef)
+                );
+            }
+            Ok(inner)
+        }
+
+        fn table_by_id(&self, _: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+            Ok(None)
+        }
+        fn schema_name_by_id(&self, _: i64) -> Option<CIStr> {
+            None
+        }
+        fn schema_meta_version(&self) -> i64 {
+            1
+        }
+        fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+            Arc::new(MultiTableIs {
+                tables: self.tables.clone(),
+                mem_tables: self.mem_tables.clone(),
+            })
+        }
+    }
+
+    let col = |id: i64, name: &str, tp: u8| {
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset: (id - 1) as isize,
+            field_type: FieldType::new(tp),
+            state: StatePublic,
+            ..ColumnInfo::default()
+        })
+    };
+    let mk_tbl = |id: i64, name: &str, cols: Vec<Arc<ColumnInfo>>, partitioned: bool| {
+        Arc::new(TableInfo {
+            id,
+            name: CIStr::new(name),
+            state: StatePublic,
+            columns: Some(cols),
+            partition: partitioned.then(|| {
+                Box::new(PartitionInfo {
+                    enable: true,
+                    definitions: Some(vec![PartitionDefinition {
+                        id: id * 100 + 1,
+                        name: CIStr::new("p0"),
+                        ..PartitionDefinition::default()
+                    }]),
+                    ..PartitionInfo::default()
+                })
+            }),
+            ..TableInfo::default()
+        })
+    };
+
+    let mut tables = HashMap::new();
+    tables.insert(
+        ("test".to_owned(), "t".to_owned()),
+        mk_tbl(
+            1,
+            "t",
+            vec![
+                col(1, "a", TypeLong),
+                col(2, "b", TypeLong),
+                col(3, "c", TypeLong),
+                col(4, "d", TypeLong),
+            ],
+            false,
+        ),
+    );
+    tables.insert(
+        ("test".to_owned(), "t1".to_owned()),
+        mk_tbl(
+            2,
+            "t1",
+            vec![col(1, "a", TypeLong), col(2, "b", TypeLong)],
+            true,
+        ),
+    );
+    tables.insert(
+        ("test".to_owned(), "t2".to_owned()),
+        mk_tbl(
+            3,
+            "t2",
+            vec![col(1, "a", TypeLong), col(2, "b", TypeLong)],
+            true,
+        ),
+    );
+    tables.insert(
+        ("test".to_owned(), "t3".to_owned()),
+        mk_tbl(
+            4,
+            "t3",
+            vec![col(1, "a", TypeLong), col(2, "b", TypeLong)],
+            false,
+        ),
+    );
+    tables.insert(
+        ("test".to_owned(), "t_json_guard".to_owned()),
+        mk_tbl(
+            5,
+            "t_json_guard",
+            vec![
+                col(1, "id", TypeLong),
+                col(2, "j", TypeJSON),
+                col(3, "e", TypeEnum),
+                col(4, "s", TypeSet),
+                col(5, "bt", TypeBit),
+            ],
+            false,
+        ),
+    );
+    tables.insert(
+        ("test".to_owned(), "v1".to_owned()),
+        Arc::new(TableInfo {
+            id: 6,
+            name: CIStr::new("v1"),
+            state: StatePublic,
+            columns: Some(vec![col(1, "a", TypeLong)]),
+            view: Some(Box::new(ViewInfo::default())),
+            ..TableInfo::default()
+        }),
+    );
+    tables.insert(
+        ("test".to_owned(), "mem_t".to_owned()),
+        mk_tbl(7, "mem_t", vec![col(1, "a", TypeLong)], false),
+    );
+
+    let is = MultiTableIs {
+        tables,
+        mem_tables: vec![("test".to_owned(), "mem_t".to_owned())],
+    };
+
+    let mut v = vars();
+    v.state.partition_prune_mode = "dynamic".to_owned();
+
+    // Port of Go TestNonPreparedPlanCacheable supported list (plan_cacheable_checker_test.go:377-415).
+    let supported = [
+        "select * from test.t where a<10",
+        "select * from test.t where a<13 and b<15",
+        "select * from test.t where b=13",
+        "select * from test.t where c<8",
+        "select * from test.t where d>8",
+        "select * from test.t where c=8 and d>10",
+        "select * from test.t where a<12 and b<13 and c<12 and d>2",
+        "select * from test.t where a in (1, 2, 3)",
+        "select * from test.t where a<13 or b<15",
+        "select * from test.t where a<13 or b<15 and c=13",
+        "select * from test.t where a in (1, 2)",
+        "select * from test.t where a in (1, 2) and b in (1, 2, 3)",
+        "select * from test.t where a in (1, 2) and b < 15",
+        "select * from test.t where a between 1 and 10",
+        "select * from test.t where a between 1 and 10 and b < 15",
+        "select * from test.t where a+b=13",
+        "select * from test.t where mod(a, 3)=1",
+        "select * from test.t where d>now()",
+        "select a+1 from test.t where a<13",
+        "select mod(a, 10) from test.t where a<13",
+        "select * from test.t limit 1",
+        "select distinct a from test.t where a > 1 and b < 2",
+        "select distinct a from test.t1 where a > 1 and b < 2",
+        "select count(*) from test.t where a > 1 and b < 2 group by a",
+        "select count(*) from test.t1 where a > 1 and b < 2 group by a",
+        "select * from test.t order by a",
+        "select * from test.t1 order by a",
+        "select /*+ set_var(max_execution_time=2000) */ * from test.t where a > 1",
+        "select /*+ resource_group(rg1) */ * from test.t where a > 1",
+        "select * from test.t inner join test.t3 on test.t.a=test.t3.a",
+        "select * from test.t inner join test.t3 on test.t.a=test.t3.a where test.t.a<10",
+        "select * from test.t, test.t3",
+        "select * from test.t, test.t3 where test.t.a=test.t3.a",
+        "select * from test.t, test.t3 where test.t.a=test.t3.a and test.t.b=t3.b",
+        "select * from test.t, test.t3 where test.t.a=test.t3.a and test.t.a<10",
+        // Unqualified table name uses vars.current_db ("test").
+        "select * from t where a = 1",
+    ];
+    for q in supported {
+        let stmt = parse(q, &ParseOptions::default())
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+            .stmts
+            .swap_remove(0);
+        let (ok, reason) = non_prepared_plan_cacheable_with_ctx(&v, &stmt, Some(&is))
+            .unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert!(ok, "expected supported for `{q}`, got reason: {reason}");
+    }
+
+    // Port of Go TestNonPreparedPlanCacheable unsupported list (plan_cacheable_checker_test.go:417-449).
+    let unsupported = [
+        "select a, sum(b) as c from test.t where a > 1 and b < 2 group by a having sum(b) > 1",
+        "select a, sum(b) as c from test.t1 where a > 1 and b < 2 group by a having sum(b) > 1",
+        "select /*+ use_index(t1, idx_b) */ * from t where a > 1 and b < 2",
+        "select /*+ use_index(t, idx_b) */ * from t1 where a > 1 and b < 2",
+        "select * from (select * from test.t) t",
+        "select * from (select * from test.t1) t",
+        "insert into test.t values(1, 1, 1, 1)",
+        "insert into test.t1 values(1, 1)",
+        "insert into t(a, b) select a, b from test.t",
+        "insert into t1(a, b) select a, b from test.t1",
+        "update test.t set a = 1 where b = 2",
+        "update test.t1 set a = 1 where b = 2",
+        "delete from test.t where b = 1",
+        "delete from test.t1 where b = 1",
+        "select * from test.t for update",
+        "select * from test.t1 for update",
+        "select * from test.t where a in (select a from t)",
+        "select * from test.t1 where a in (select a from t)",
+        "select * from test.t where a in (select a from test.t where a > t1.a)",
+        "select * from test.t1 where a in (select a from test.t where a > t1.a)",
+        "select * from test.t_json_guard where json_extract(j, '$.a') is not null",
+    ];
+    for q in unsupported {
+        let stmt = parse(q, &ParseOptions::default())
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+            .stmts
+            .swap_remove(0);
+        let (ok, _) = non_prepared_plan_cacheable_with_ctx(&v, &stmt, Some(&is))
+            .unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert!(!ok, "expected unsupported for `{q}`");
+    }
+
+    // Specific rejection reasons & edge cases.
+    let reason_cases = [
+        (
+            "select * from test.v1 where a = 1",
+            "queries that access views are not supported",
+        ),
+        (
+            "select * from test.mem_t where a = 1",
+            "queries that access in-memory tables",
+        ),
+        (
+            "select * from mysql.user where a = 1",
+            "access tables in system schema",
+        ),
+        (
+            "select * from test.t where a = null",
+            "query has null constants",
+        ),
+        (
+            "select * from test.t where a = b'101'",
+            "query has BIT / HEX literals are not supported",
+        ),
+        (
+            "select * from test.t where a = x'0a'",
+            "query has BIT / HEX literals are not supported",
+        ),
+        (
+            "select * from test.t where a = _latin1'abc'",
+            "query has values with under-score charset",
+        ),
+        (
+            "select * from test.t, test.t2, test.t3",
+            "queries that have more than 2 tables are not supported",
+        ),
+        (
+            "select * from test.t as of timestamp '2026-01-01 00:00:00' where a = 1",
+            "query has some unsupported Node",
+        ),
+        (
+            "select a from test.t group by 1",
+            "only support group by {columns}'",
+        ),
+        (
+            "select a from test.t order by 1",
+            "only support order by {columns}'",
+        ),
+        (
+            "select * from test.t_json_guard where j = 1",
+            "query has some filters with JSON, Enum, Set or Bit columns",
+        ),
+        (
+            "select * from test.t_json_guard where e = 1",
+            "query has some filters with JSON, Enum, Set or Bit columns",
+        ),
+        (
+            "select * from test.t_json_guard where s = 1",
+            "query has some filters with JSON, Enum, Set or Bit columns",
+        ),
+        (
+            "select * from test.t_json_guard where bt = 1",
+            "query has some filters with JSON, Enum, Set or Bit columns",
+        ),
+        (
+            "select * from test.t where a = last_insert_id()",
+            "query has un-cacheable functions",
+        ),
+    ];
+    for (q, want_reason) in reason_cases {
+        let stmt = parse(q, &ParseOptions::default())
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+            .stmts
+            .swap_remove(0);
+        let (ok, reason) = non_prepared_plan_cacheable_with_ctx(&v, &stmt, Some(&is))
+            .unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert!(!ok, "expected unsupported for `{q}`");
+        assert_eq!(reason, want_reason, "{q}");
+    }
+
+    // Metric increments on checker-walk rejection, NOT on fast-check rejection.
+    let before_fast = tidb_metrics::plan_cache_miss_non_prepared_unsupported_total();
+    let fast_reject = parse("select * from test.t for update", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .swap_remove(0);
+    let (ok, reason) = non_prepared_plan_cacheable_with_ctx(&v, &fast_reject, Some(&is)).unwrap();
+    assert!(!ok);
+    assert_eq!(reason, "not a SELECT statement");
+    assert_eq!(
+        tidb_metrics::plan_cache_miss_non_prepared_unsupported_total(),
+        before_fast
+    );
+
+    let walk_reject = parse(
+        "select * from test.t where a = null",
+        &ParseOptions::default(),
+    )
+    .unwrap()
+    .stmts
+    .swap_remove(0);
+    let (ok, _) = non_prepared_plan_cacheable_with_ctx(&v, &walk_reject, Some(&is)).unwrap();
+    assert!(!ok);
+    assert!(
+        tidb_metrics::plan_cache_miss_non_prepared_unsupported_total() > before_fast,
+        "checker-walk rejection must increment non-prepared-unsupported metric"
+    );
+
+    // FOR UPDATE & DML with tidb_enable_non_prepared_plan_cache_for_dml = ON.
+    v.enable_non_prepared_plan_cache_for_dml = true;
+    let (ok, reason) = non_prepared_plan_cacheable_with_ctx(&v, &fast_reject, Some(&is)).unwrap();
+    assert!(
+        ok,
+        "SELECT ... FOR UPDATE should be cacheable when for_dml = ON, got: {reason}"
+    );
+
+    let dml = parse(
+        "insert into test.t values (1, 2, 3, 4)",
+        &ParseOptions::default(),
+    )
+    .unwrap()
+    .stmts
+    .swap_remove(0);
+    let (ok, reason) = non_prepared_plan_cacheable_with_ctx(&v, &dml, Some(&is)).unwrap();
+    assert!(!ok);
+    assert_eq!(reason, "not a SELECT/UPDATE/INSERT/DELETE statement");
+
+    // tidb_enable_plan_cache_for_param_limit = OFF rejects LIMIT.
+    v.enable_plan_cache_for_param_limit = false;
+    let lim = parse("select * from test.t limit 5", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .swap_remove(0);
+    let (ok, _) = non_prepared_plan_cacheable_with_ctx(&v, &lim, Some(&is)).unwrap();
+    assert!(!ok);
+    v.enable_plan_cache_for_param_limit = true;
+
+    // Max param limit rejects excessive constants.
+    v.state
+        .optimizer_fix_control
+        .insert(crate::util::fixcontrol::Fix44823, "2".to_owned());
+    let too_many = parse(
+        "select * from test.t where a = 1 and b = 2 and c = 3",
+        &ParseOptions::default(),
+    )
+    .unwrap()
+    .stmts
+    .swap_remove(0);
+    let (ok, reason) = non_prepared_plan_cacheable_with_ctx(&v, &too_many, Some(&is)).unwrap();
+    assert!(!ok);
+    assert_eq!(reason, "query has too many constants");
+}

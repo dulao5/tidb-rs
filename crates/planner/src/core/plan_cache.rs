@@ -555,6 +555,8 @@ fn adjust_cached_plan(
     }
     if !is_non_prepared {
         tidb_metrics::plan_cache_hit_prepared();
+    } else {
+        tidb_metrics::plan_cache_hit_non_prepared();
     }
     if stmt.plan_digest.is_some() {
         vars.stmt_ctx_mut()
@@ -617,6 +619,8 @@ fn generate_new_plan_with_privs(
 ) -> Result<(PhysicalPlanRef, NameSlice), Error> {
     if !is_non_prepared {
         tidb_metrics::plan_cache_miss_prepared();
+    } else {
+        tidb_metrics::plan_cache_miss_non_prepared();
     }
     let flush_gen = instance_plan_cache(parts).map(|c| c.flush_generation());
     vars.stmt_ctx_mut().in_prepared_plan_building = true;
@@ -675,24 +679,67 @@ fn generate_new_plan_with_privs(
     Ok((p, names))
 }
 
-/// The parameterization of the non-prepared plan cache (`plan_cache_param.go`): the new stack
-/// never uses the non-prepared plan cache (plan-cache exception A3).
-// glue: stub of GetParamSQLFromAST, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of ParameterizeAST, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of Params2Expressions, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of ParseParameterizedSQL, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of RestoreASTWithParams, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of paramReplacer.Enter, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of paramReplacer.Leave, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of paramReplacer.Reset, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of paramRestorer.Enter, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of paramRestorer.Leave, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of paramRestorer.Reset, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
-pub fn parameterize_ast() -> Result<(), Error> {
-    Err(tidb_base::blocked::blocked(
-        "EXC.A3",
-        "the non-prepared plan cache",
-    ))
+/// GetParamSQLFromAST returns the parameterized SQL bytes and extracted parameter datums
+/// without mutating the input AST (`pkg/planner/core/plan_cache_param.go:96`).
+///
+/// L2: Rust's `tidb_parser::restore_for_non_prep_plan_cache` performs parameterization and
+/// restore in a single read-only pass over `&Stmt`, so Go's `RestoreASTWithParams` and
+/// `paramRestorer` (which undo Go's in-place mutation) are not needed. `default_db` qualifies
+/// unqualified `TableName`s because Rust's `Preprocessor` is read-only.
+// go: pkg/planner/core/plan_cache_param.go GetParamSQLFromAST L2 (single-pass read-only restore over &Stmt; RestoreASTWithParams and paramRestorer are unnecessary)
+pub fn get_param_sql_from_ast(
+    stmt: &Stmt,
+    raw_sql: &[u8],
+    default_db: &str,
+) -> Result<(Vec<u8>, Vec<tidb_types::datum::Datum>), Error> {
+    let (param_sql, params) = parameterize_ast(stmt, raw_sql, default_db)?;
+    let param_vals = params
+        .into_iter()
+        .map(crate::core::point_get_plan::value_expr_datum)
+        .collect();
+    Ok((param_sql, param_vals))
+}
+
+/// ParameterizeAST parameterizes this statement in a single read-only pass
+/// (`pkg/planner/core/plan_cache_param.go:114`).
+// go: pkg/planner/core/plan_cache_param.go ParameterizeAST L2 (read-only single-pass restore over &Stmt; never mutates stmt)
+pub fn parameterize_ast<'a>(
+    stmt: &'a Stmt,
+    raw_sql: &[u8],
+    default_db: &str,
+) -> Result<(Vec<u8>, Vec<&'a tidb_parser::ast::ValueExpr>), Error> {
+    tidb_parser::restore_for_non_prep_plan_cache(stmt, raw_sql, default_db).map_err(Error::plain)
+}
+
+/// Params2Expressions converts extracted parameter datums to constant expressions
+/// (`pkg/planner/core/plan_cache_param.go:175`).
+// go: pkg/planner/core/plan_cache_param.go Params2Expressions L1
+pub fn params_to_expressions(
+    params: Vec<tidb_types::datum::Datum>,
+) -> Vec<tidb_expression::ExprRef> {
+    params
+        .into_iter()
+        .map(|p| {
+            let mut tp = FieldType::default();
+            tidb_types::field_type::infer_param_type_from_datum(&p, &mut tp);
+            Arc::new(tidb_expression::Expr::Constant(
+                tidb_expression::Constant::new(p, tp),
+            ))
+        })
+        .collect()
+}
+
+/// ParseParameterizedSQL parses parameterized SQL bytes with the session's `sql_mode`,
+/// parser config, and charset/collation variables (`pkg/planner/core/plan_cache_param.go:192`).
+// go: pkg/planner/core/plan_cache_param.go ParseParameterizedSQL L1 [M-CTX]
+pub fn parse_parameterized_sql(vars: &SessionVars, param_sql: &[u8]) -> Result<Stmt, Error> {
+    let opts = vars.parse_options(true);
+    let mut out =
+        tidb_parser::parse_bytes(param_sql, &opts).map_err(|e| Error::plain(e.to_string()))?;
+    if out.stmts.len() != 1 {
+        return Err(Error::plain("unexpected multiple statements"));
+    }
+    Ok(out.stmts.swap_remove(0))
 }
 
 /// checkPreparedPriv checks the privilege of the prepared statement against the session's live
