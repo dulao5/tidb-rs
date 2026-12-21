@@ -39,10 +39,12 @@ impl SQLBindExec {
 
     // go: pkg/executor/bind.go SQLBindExec.reloadBindings L1
     async fn reload_bindings(&mut self) -> Result<(), Error> {
-        if let Some(domain) = &self.domain {
-            domain.reload_bind_info().await?;
-        }
-        Ok(())
+        let Some(domain) = &self.domain else {
+            return Err(tidb_base::errors::new(
+                "domain is not initialized for ADMIN RELOAD BINDINGS",
+            ));
+        };
+        domain.reload_bind_info_full().await
     }
 }
 

@@ -11189,4 +11189,80 @@ async fn d132_s3_admin_reload_bindings_reloads_cache_without_super_priv_and_in_p
         .expect("ADMIN RELOAD BINDINGS must succeed inside BEGIN PESSIMISTIC");
     assert!(rs_txn.is_none());
     s.execute_stmt(parse("ROLLBACK"), "ROLLBACK").await.unwrap();
+
+    // 3. B1 regression: when quota caused eviction, raising `tidb_mem_quota_binding_cache` and
+    //    running `ADMIN RELOAD BINDINGS` with NO change in `mysql.bind_info` MUST perform a full
+    //    rebuild (`store_full`) and refill all bindings into the LRU cache (Go `LoadFromStorageToCache(true)`).
+    let (orig2, dig2) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t_bind` WHERE `c` = 1");
+    let ts2 = tidb_types::time::new_time(
+        tidb_types::time::from_date(2026, 4, 1, 12, 0, 5, 0),
+        tidb_base::mysql::TypeTimestamp,
+        3,
+    );
+    let row_vals2 = vec![
+        tidb_types::datum::new_string_datum(orig2),
+        tidb_types::datum::new_string_datum(
+            "SELECT /*+ MAX_EXECUTION_TIME(2500) */ * FROM `test`.`t_bind` WHERE `c` = 1"
+                .to_owned(),
+        ),
+        tidb_types::datum::new_string_datum("test".to_owned()),
+        tidb_types::datum::new_string_datum("enabled".to_owned()),
+        tidb_types::datum::new_time_datum(ts2),
+        tidb_types::datum::new_time_datum(ts2),
+        tidb_types::datum::new_string_datum("utf8mb4".to_owned()),
+        tidb_types::datum::new_string_datum("utf8mb4_bin".to_owned()),
+        tidb_types::datum::new_string_datum("manual".to_owned()),
+        tidb_types::datum::new_string_datum(dig2.string().to_owned()),
+        tidb_types::datum::new_string_datum(String::new()),
+    ];
+    let key2 = tidb_tablecodec::encode_row_key_with_handle(
+        101,
+        &tidb_kv::Handle::Int(tidb_kv::key::IntHandle(2)),
+    );
+    let mut enc2 = tidb_tablecodec::rowcodec::Encoder::default();
+    let val2 = enc2
+        .encode(
+            Some(&tidb_base::gostd::time::utc()),
+            &col_ids,
+            &row_vals2,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+    store.rows.lock().insert(key2.0, val2);
+
+    // Load both rows with a tight quota that fits only 1 binding -> 1 evicted.
+    let all_now = domain.bind_info_cache().all_bindings();
+    let one_mem =
+        tidb_domain::calc_bind_cache_kv_mem(&all_now[0].sql_digest, &[Arc::clone(&all_now[0])]);
+    domain
+        .bind_info_cache()
+        .set_binding_cache_capacity(one_mem + 16);
+    domain.reload_bind_info().await.unwrap();
+    assert_eq!(domain.bind_info_cache().enabled_count(), 1);
+    assert!(domain.bind_info_cache().has_evicted());
+
+    // Raise quota WITHOUT changing `mysql.bind_info`, then run `ADMIN RELOAD BINDINGS`.
+    domain
+        .bind_info_cache()
+        .set_binding_cache_capacity(64 * 1024 * 1024);
+    assert_eq!(
+        domain.bind_info_cache().enabled_count(),
+        1,
+        "raising capacity alone does not backfill evicted bindings"
+    );
+    s.execute_stmt(parse("ADMIN RELOAD BINDINGS"), "ADMIN RELOAD BINDINGS")
+        .await
+        .expect("ADMIN RELOAD BINDINGS after quota raise succeeds");
+    assert_eq!(
+        domain.bind_info_cache().enabled_count(),
+        2,
+        "ADMIN RELOAD BINDINGS must perform a full rebuild and refill evicted bindings even when mysql.bind_info fingerprint is unchanged"
+    );
+    assert!(
+        !domain.bind_info_cache().has_evicted(),
+        "evicted flag must be cleared after full rebuild fits all bindings"
+    );
+    domain.close().await;
 }
