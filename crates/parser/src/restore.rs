@@ -149,6 +149,15 @@ fn string(out: &mut String, s: &str) {
     out.push('\'');
 }
 
+/// `ctx.WriteString` of a Go `string` held as raw bytes. The restore text is a Rust `String`, so
+/// bytes that are not UTF-8 return `Err` (Go writes them as they are).
+// glue: WriteString of raw bytes into the String restore text
+fn string_bytes(out: &mut String, b: &[u8]) -> R {
+    let s = std::str::from_utf8(b).map_err(|_| "restore of a non-UTF-8 string value".to_owned())?;
+    string(out, s);
+    Ok(())
+}
+
 /// `ctx.WriteString` with either `DefaultRestoreFlags` (`raw = false`) or `flags = 0` (`raw = true`).
 // glue: WriteString under DefaultRestoreFlags or flags 0
 fn string_ctx(out: &mut String, s: &str, raw: bool) {
@@ -858,7 +867,7 @@ impl ColumnName {
     }
 
     // go: ColumnNameExpr.Restore L2 (inlined: Expr::Column calls ColumnName directly)
-    // go: ColumnName.Restore L1
+    // go: ColumnName.Restore L2 (CTE names are tracked only during a binding restore; HasWithoutTableNameFlag, set only by DDL restores, is not ported)
     fn restore_ctx(&self, out: &mut String, raw: bool) -> R {
         if !self.schema.o.is_empty()
             && !binding_without_schema_name()
@@ -1206,7 +1215,7 @@ impl IndexOption {
 }
 
 impl CreateIndexStmt {
-    // go: CreateIndexStmt.Restore L2 (LockAlg omitted until ported)
+    // go: CreateIndexStmt.Restore L1
     fn restore(&self, out: &mut String) -> R {
         out.push_str("CREATE ");
         match self.key_type {
@@ -1237,15 +1246,16 @@ impl CreateIndexStmt {
             out.push(' ');
             opt.restore(out)?;
         }
-        if self.lock_alg.is_some() {
-            return Err("unported IndexLockAndAlgorithm".into());
+        if let Some(lock_alg) = &self.lock_alg {
+            out.push(' ');
+            lock_alg.restore(out);
         }
         Ok(())
     }
 }
 
 impl DropIndexStmt {
-    // go: DropIndexStmt.Restore L2 (LockAlg omitted until ported)
+    // go: DropIndexStmt.Restore L2 (IF EXISTS is written plainly: the TiDB special comment applies only under RestoreTiDBSpecialComment, which this restore does not take)
     fn restore(&self, out: &mut String) -> R {
         out.push_str("DROP INDEX ");
         if self.if_exists {
@@ -1254,10 +1264,60 @@ impl DropIndexStmt {
         name(out, &self.index_name);
         out.push_str(" ON ");
         self.table.restore(out)?;
-        if self.lock_alg.is_some() {
-            return Err("unported IndexLockAndAlgorithm".into());
+        if let Some(lock_alg) = &self.lock_alg {
+            out.push(' ');
+            lock_alg.restore(out);
         }
         Ok(())
+    }
+}
+
+impl IndexLockAndAlgorithm {
+    // go: IndexLockAndAlgorithm.Restore L1
+    fn restore(&self, out: &mut String) {
+        let mut has_prev_option = false;
+        if self.algorithm_tp != AlgorithmType::Default {
+            out.push_str("ALGORITHM");
+            out.push_str(" = ");
+            keyword(out, self.algorithm_tp.as_str());
+            has_prev_option = true;
+        }
+
+        if self.lock_tp != LockType::Default {
+            if has_prev_option {
+                out.push(' ');
+            }
+            out.push_str("LOCK");
+            out.push_str(" = ");
+            keyword(out, self.lock_tp.as_str());
+        }
+    }
+}
+
+impl LockType {
+    /// `LockType.String()`. Go's zero value (`""`) has no Rust value.
+    // go: LockType.String L1
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LockType::None => "NONE",
+            LockType::Default => "DEFAULT",
+            LockType::Shared => "SHARED",
+            LockType::Exclusive => "EXCLUSIVE",
+        }
+    }
+}
+
+impl AlgorithmType {
+    /// `AlgorithmType.String()`. Go's `default` branch (an out-of-range value) has no Rust
+    /// value.
+    // go: AlgorithmType.String L1
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AlgorithmType::Default => "DEFAULT",
+            AlgorithmType::Copy => "COPY",
+            AlgorithmType::Inplace => "INPLACE",
+            AlgorithmType::Instant => "INSTANT",
+        }
     }
 }
 
@@ -1384,7 +1444,7 @@ const EMBEDDING_API_KEY_SYS_VARS: &[&str] = &[
 ];
 
 impl VariableAssignment {
-    // go: VariableAssignment.Restore L2 (the TiDBCloudStorageURI branch returns Err: RedactURL not wired; masks embedding API key variables, which v8.5.8 does not)
+    // go: VariableAssignment.Restore L2 (masks embedding API key variables, which v8.5.8 does not; a TiDBCloudStorageURI value that is not a ValueExpr, or whose bytes are not UTF-8, returns Err where Go panics or writes the bytes)
     fn restore(&self, out: &mut String) -> R {
         if let Some(kind) = self.unported {
             return Err(format!("unported variable assignment {kind}"));
@@ -1408,8 +1468,15 @@ impl VariableAssignment {
         if self.is_system && EMBEDDING_API_KEY_SYS_VARS.contains(&lower.as_str()) {
             string(out, "******");
         } else if self.name == TIDB_CLOUD_STORAGE_URI {
-            // Go writes RedactURL(value) here; URL redaction is not ported.
-            return Err("unported RedactURL".into());
+            // need to redact the url for safety when `show processlist;`
+            let value = match &self.value {
+                Expr::Value(v) => value_expr_get_string(v)?,
+                // A ParamMarkerExpr is a ValueExpr whose datum the parser leaves null.
+                Expr::ParamMarker(_) => String::new(),
+                // Go: n.Value.(ValueExpr) panics.
+                _ => return Err("the value of tidb_cloud_storage_uri is not a ValueExpr".into()),
+            };
+            out.push_str(&crate::ast_misc::redact_url(&value));
         } else {
             self.value.restore(out)?;
         }
@@ -1418,6 +1485,24 @@ impl VariableAssignment {
             ev.restore_with(out, false)?;
         }
         Ok(())
+    }
+}
+
+/// `ValueExpr.GetString()` (the test driver's `Datum.GetString`, `string(d.b)`): the bytes of a
+/// string, hex or bit literal; the other kinds keep no bytes and give `""`. The restore text is
+/// a Rust `String`, so bytes that are not UTF-8 return `Err`.
+// glue: Datum.GetString over the parser's literal Datum (the canonical Datum.GetString is in crates/types/src/datum.rs)
+fn value_expr_get_string(v: &ValueExpr) -> Result<String, String> {
+    match &v.datum {
+        Datum::Str(s) => Ok(s.clone()),
+        Datum::RawBytes(b) | Datum::Hex(b) | Datum::Bit(b) => String::from_utf8(b.clone())
+            .map_err(|_| "restore of a non-UTF-8 string value".to_owned()),
+        Datum::Null
+        | Datum::Bool(_)
+        | Datum::Int(_)
+        | Datum::Uint(_)
+        | Datum::Float(_)
+        | Datum::Decimal(_) => Ok(String::new()),
     }
 }
 
@@ -1672,17 +1757,8 @@ impl ShowStmt {
     }
 }
 
-// glue: Err for a field whose Go restore is not ported
-fn unported_if<T>(o: &Option<T>, what: &str) -> R {
-    if o.is_some() {
-        Err(format!("unported {what}"))
-    } else {
-        Ok(())
-    }
-}
-
 impl SelectStmt {
-    // go: SelectStmt.Restore L2 (split into restore_body, restore_select_core and SelectLockInfo::restore; one CTE scope guard; SELECT ... INTO returns Err)
+    // go: SelectStmt.Restore L2 (split into restore_body, restore_select_core and SelectLockInfo::restore; one CTE scope guard)
     pub fn restore(&self, out: &mut String) -> R {
         let _cte_scope = CteScopeGuard::save();
         if self.with_before_braces {
@@ -1742,7 +1818,10 @@ impl SelectStmt {
         if let Some(l) = &self.lock_info {
             l.restore(out)?;
         }
-        unported_if(&self.select_into_opt, "into")?;
+        if let Some(into) = &self.select_into_opt {
+            out.push(' ');
+            into.restore(out)?;
+        }
         Ok(())
     }
 
@@ -1945,7 +2024,7 @@ impl SetOprStmt {
 }
 
 impl WithClause {
-    // go: WithClause.Restore L1
+    // go: WithClause.Restore L2 (a WITH clause built by an unported action returns Err)
     // go: CommonTableExpression.Restore L2 (inlined into WithClause.Restore; unported WITH clauses return Err)
     fn restore(&self, out: &mut String) -> R {
         if let Some(kind) = self.unported {
@@ -2368,7 +2447,7 @@ impl TableSample {
 
 impl IndexHint {
     /// Restores an `IndexHint` using `DefaultRestoreFlags` (Go `IndexHint.Restore`).
-    // go: IndexHint.Restore L1
+    // go: IndexHint.Restore L2 (an index hint built by an unported action returns Err)
     pub fn restore(&self, out: &mut String) -> R {
         if let Some(kind) = self.unported {
             return Err(format!("unported index hint {kind}"));
@@ -2446,15 +2525,105 @@ impl SelectLockInfo {
                 of_tables(out)?;
                 out.push_str(" SKIP LOCKED");
             }
+            // Go: the `default` branch.
             L::ForUpdate | L::ForShare => {
-                // ctx.WriteKeyWord(n.LockInfo.LockType.String())
-                out.push_str(if self.lock_type == L::ForUpdate {
-                    "FOR UPDATE"
-                } else {
-                    "FOR SHARE"
-                });
+                keyword(out, self.lock_type.as_str());
                 of_tables(out)?;
             }
+        }
+        Ok(())
+    }
+}
+
+impl SelectLockType {
+    /// `SelectLockType.String()`. Go's fallback for an out-of-range value has no Rust value.
+    // go: SelectLockType.String L1
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SelectLockType::None => "none",
+            SelectLockType::ForUpdate => "for update",
+            SelectLockType::ForShare => "for share",
+            SelectLockType::ForUpdateNoWait => "for update nowait",
+            SelectLockType::ForUpdateWaitN => "for update wait",
+            SelectLockType::ForShareNoWait => "for share nowait",
+            SelectLockType::ForUpdateSkipLocked => "for update skip locked",
+            SelectLockType::ForShareSkipLocked => "for share skip locked",
+        }
+    }
+}
+
+impl FieldsClause {
+    // go: FieldsClause.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        if self.terminated.is_none()
+            && self.enclosed.is_none()
+            && self.escaped.is_none()
+            && self.defined_null_by.is_none()
+        {
+            return Ok(());
+        }
+
+        out.push_str(" FIELDS");
+        if let Some(terminated) = &self.terminated {
+            out.push_str(" TERMINATED BY ");
+            string_bytes(out, terminated)?;
+        }
+        if let Some(enclosed) = &self.enclosed {
+            if self.opt_enclosed {
+                out.push_str(" OPTIONALLY");
+            }
+            out.push_str(" ENCLOSED BY ");
+            string_bytes(out, enclosed)?;
+        }
+        if let Some(escaped) = &self.escaped {
+            out.push_str(" ESCAPED BY ");
+            string_bytes(out, escaped)?;
+        }
+        if let Some(defined_null_by) = &self.defined_null_by {
+            out.push_str(" DEFINED NULL BY ");
+            string_bytes(out, defined_null_by)?;
+            if self.null_value_opt_enclosed {
+                out.push_str(" OPTIONALLY ENCLOSED");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LinesClause {
+    // go: LinesClause.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        if self.starting.is_none() && self.terminated.is_none() {
+            return Ok(());
+        }
+        out.push_str(" LINES");
+        if let Some(starting) = &self.starting {
+            out.push_str(" STARTING BY ");
+            string_bytes(out, starting)?;
+        }
+        if let Some(terminated) = &self.terminated {
+            out.push_str(" TERMINATED BY ");
+            string_bytes(out, terminated)?;
+        }
+        Ok(())
+    }
+}
+
+impl SelectIntoOption {
+    // go: SelectIntoOption.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        if self.tp != SelectIntoType::Outfile {
+            // only support SELECT/TABLE/VALUES ... INTO OUTFILE statement now
+            return Err("Unsupported SelectionInto type".into());
+        }
+
+        out.push_str("INTO OUTFILE ");
+        string(out, &self.file_name);
+        if let Some(fields_info) = &self.fields_info {
+            fields_info.restore(out)?;
+        }
+        if let Some(lines_info) = &self.lines_info {
+            lines_info.restore(out)?;
         }
         Ok(())
     }
@@ -2524,6 +2693,783 @@ impl Join {
             }
             out.push(')');
         }
+        Ok(())
+    }
+}
+
+/// Single-pass read-only parameterization and SQL restore for the non-prepared plan cache
+/// (`specs/D13.1-plancache/non-prepared-spec.md` §2.3.1), combining Go's `paramReplacer`
+/// (`pkg/planner/core/plan_cache_param.go:57-83`) and `Restore` under
+/// `RestoreForNonPrepPlanCache | RestoreStringWithoutCharset | RestoreStringSingleQuotes | RestoreNameBackQuotes`
+/// (`plan_cache_param.go:44`).
+///
+/// - Preserves verbatim `SelectField.text` byte slices from `raw_sql` (aligned with Go
+///   `dml.go:1355`), preserving raw non-UTF-8 (`latin1` / `gbk`) bytes cleanly.
+/// - Qualifies unqualified `TableName` with `default_db` when non-empty (Go's `Preprocess`
+///   mutates `TableName.Schema` in place; Rust's `Preprocessor` is read-only).
+/// - Skips parameterizing `SelectField`, `GroupByClause`, `OrderByClause`, `Limit`, and the
+///   2nd+ arguments of `date_format` / `str_to_date` / `time_format` / `from_unixtime`.
+/// - Preserves original case of function/hint names (`RestoreKeyWordUppercase` is NOT set).
+// go: pkg/planner/core/plan_cache_param.go paramReplacer.Enter L2 (single-pass read-only restore over &Stmt; paramReplacer.Leave/Reset and paramRestorer/RestoreASTWithParams are unnecessary without in-place AST mutation)
+pub fn restore_for_non_prep_plan_cache<'a>(
+    stmt: &'a Stmt,
+    raw_sql: &[u8],
+    default_db: &str,
+) -> Result<(Vec<u8>, Vec<&'a ValueExpr>), String> {
+    let mut r = NonPrepRestorer {
+        raw_sql,
+        default_db,
+        out: Vec::with_capacity(raw_sql.len().max(64)),
+        params: Vec::with_capacity(4),
+    };
+    match stmt {
+        Stmt::Select(sel) => r.restore_select(sel)?,
+        _ => return Err("non-prepared plan cache restore only supports SELECT".into()),
+    }
+    Ok((r.out, r.params))
+}
+
+struct NonPrepRestorer<'a, 'b> {
+    raw_sql: &'b [u8],
+    default_db: &'b str,
+    out: Vec<u8>,
+    params: Vec<&'a ValueExpr>,
+}
+
+impl<'a> NonPrepRestorer<'a, '_> {
+    fn push_str(&mut self, s: &str) {
+        self.out.extend_from_slice(s.as_bytes());
+    }
+
+    fn push_byte(&mut self, b: u8) {
+        self.out.push(b);
+    }
+
+    fn push_name(&mut self, s: &str) {
+        self.out.push(b'`');
+        for ch in s.as_bytes() {
+            if *ch == b'`' {
+                self.out.extend_from_slice(b"``");
+            } else {
+                self.out.push(*ch);
+            }
+        }
+        self.out.push(b'`');
+    }
+
+    /// Single-quoted string literal for `PatternLike` `ESCAPE` (matches Go `expressions.go:931`:
+    /// `ctx.WriteString` doubles `'` only, no backslash doubling).
+    fn push_string_no_backslash_escape(&mut self, s: &str) {
+        self.out.push(b'\'');
+        for &ch in s.as_bytes() {
+            if ch == b'\'' {
+                self.out.extend_from_slice(b"''");
+            } else {
+                self.out.push(ch);
+            }
+        }
+        self.out.push(b'\'');
+    }
+
+    /// Single-quoted value string literal (`Datum::Str` / `Datum::RawBytes`), matching Go
+    /// `pkg/types/parser_driver/value_expr.go:112-113` (`strings.ReplaceAll(s, "\\", "\\\\")`
+    /// followed by `ctx.WriteString`, which doubles `'`).
+    fn push_value_bytes(&mut self, bytes: &[u8]) {
+        self.out.push(b'\'');
+        for &ch in bytes {
+            match ch {
+                b'\\' => self.out.extend_from_slice(b"\\\\"),
+                b'\'' => self.out.extend_from_slice(b"''"),
+                _ => self.out.push(ch),
+            }
+        }
+        self.out.push(b'\'');
+    }
+
+    fn restore_select(&mut self, sel: &'a SelectStmt) -> R {
+        if sel.kind != SelectStmtKind::Select {
+            return Err("non-prepared plan cache restore requires SelectStmtKind::Select".into());
+        }
+        if sel.with.is_some() {
+            return Err("WITH clause is not supported in non-prepared plan cache restore".into());
+        }
+        if !sel.window_specs.is_empty() {
+            return Err("WINDOW clause is not supported in non-prepared plan cache restore".into());
+        }
+        if sel.is_in_braces {
+            self.push_byte(b'(');
+        }
+        self.push_str("SELECT ");
+        let o = &sel.select_stmt_opts;
+        match o.priority {
+            1 => self.push_str("LOW_PRIORITY "),
+            2 => self.push_str("HIGH_PRIORITY "),
+            3 => self.push_str("DELAYED "),
+            _ => {}
+        }
+        if o.sql_small_result {
+            self.push_str("SQL_SMALL_RESULT ");
+        }
+        if o.sql_big_result {
+            self.push_str("SQL_BIG_RESULT ");
+        }
+        if o.sql_buffer_result {
+            self.push_str("SQL_BUFFER_RESULT ");
+        }
+        if !o.sql_cache {
+            self.push_str("SQL_NO_CACHE ");
+        }
+        if o.calc_found_rows {
+            self.push_str("SQL_CALC_FOUND_ROWS ");
+        }
+        let hints = if !sel.table_hints.is_empty() {
+            &sel.table_hints
+        } else {
+            &o.table_hints
+        };
+        if !hints.is_empty() {
+            self.push_str("/*+ ");
+            let mut hbuf = String::new();
+            for (i, h) in hints.iter().enumerate() {
+                if i != 0 {
+                    hbuf.push(' ');
+                }
+                h.restore_for_non_prep(&mut hbuf);
+            }
+            self.push_str(&hbuf);
+            self.push_str("*/ ");
+        }
+        if sel.distinct {
+            self.push_str("DISTINCT ");
+        } else if o.explicit_all {
+            self.push_str("ALL ");
+        }
+        if o.straight_join {
+            self.push_str("STRAIGHT_JOIN ");
+        }
+        for (i, f) in sel.fields.fields.iter().enumerate() {
+            if i != 0 {
+                self.push_byte(b',');
+            }
+            if let Some(span) = f.text
+                && span.start() < span.end()
+                && span.end() <= self.raw_sql.len()
+            {
+                self.out
+                    .extend_from_slice(&self.raw_sql[span.start()..span.end()]);
+            } else {
+                self.restore_select_field(f)?;
+            }
+        }
+        if let Some(from) = &sel.from {
+            self.push_str(" FROM ");
+            self.restore_join(&from.table_refs)?;
+        }
+        if sel.from.is_none() && sel.where_.is_some() {
+            self.push_str(" FROM DUAL");
+        }
+        if let Some(w) = &sel.where_ {
+            self.push_str(" WHERE ");
+            self.restore_expr(w, true)?;
+        }
+        if let Some(g) = &sel.group_by {
+            self.push_str(" GROUP BY ");
+            for (i, it) in g.items.iter().enumerate() {
+                if i != 0 {
+                    self.push_byte(b',');
+                }
+                self.restore_by_item(it)?;
+            }
+            if g.rollup {
+                self.push_str(" WITH ROLLUP");
+            }
+        }
+        if let Some(h) = &sel.having {
+            self.push_str(" HAVING ");
+            self.restore_expr(&h.expr, true)?;
+        }
+        if let Some(ob) = &sel.order_by {
+            self.push_str(" ORDER BY ");
+            for (i, it) in ob.items.iter().enumerate() {
+                if i != 0 {
+                    self.push_byte(b',');
+                }
+                self.restore_by_item(it)?;
+            }
+        }
+        if let Some(l) = &sel.limit {
+            self.push_str(" LIMIT ");
+            if let Some(off) = &l.offset {
+                self.restore_expr(off, false)?;
+                self.push_byte(b',');
+            }
+            self.restore_expr(&l.count, false)?;
+        }
+        if let Some(l) = &sel.lock_info {
+            self.restore_lock_info(l)?;
+        }
+        if sel.select_into_opt.is_some() {
+            // The non-prepared cacheable checker rejects SELECT ... INTO before this restore
+            // (pkg/planner/core/plan_cacheable_checker.go:314).
+            return Err(
+                "SELECT ... INTO is not supported in non-prepared plan cache restore".into(),
+            );
+        }
+        if sel.is_in_braces {
+            self.push_byte(b')');
+        }
+        Ok(())
+    }
+
+    fn restore_select_field(&mut self, f: &'a SelectField) -> R {
+        if let Some(w) = &f.wild_card {
+            if !w.schema.o.is_empty() {
+                self.push_name(&w.schema.o);
+                self.push_byte(b'.');
+            }
+            if !w.table.o.is_empty() {
+                self.push_name(&w.table.o);
+                self.push_byte(b'.');
+            }
+            self.push_byte(b'*');
+        }
+        if let Some(e) = &f.expr {
+            self.restore_expr(e, false)?;
+        }
+        if !f.as_name.o.is_empty() {
+            self.push_str(" AS ");
+            self.push_name(&f.as_name.o);
+        }
+        Ok(())
+    }
+
+    fn restore_by_item(&mut self, it: &'a ByItem) -> R {
+        self.restore_expr(&it.expr, false)?;
+        if it.desc {
+            self.push_str(" DESC");
+        }
+        Ok(())
+    }
+
+    fn restore_result_set(&mut self, rs: &'a ResultSetNode) -> R {
+        match rs {
+            ResultSetNode::TableName(t) => self.restore_table_name(t, None),
+            ResultSetNode::TableSource(ts) => {
+                if ts.lateral {
+                    return Err(
+                        "LATERAL is not supported in non-prepared plan cache restore".into(),
+                    );
+                }
+                match &ts.source {
+                    ResultSetNode::TableName(tn) => {
+                        self.restore_table_name(tn, Some(&ts.as_name))
+                    }
+                    ResultSetNode::Join(j) => {
+                        self.restore_join(j)?;
+                        if !ts.as_name.o.is_empty() {
+                            self.push_str(" AS ");
+                            self.push_name(&ts.as_name.o);
+                        }
+                        Ok(())
+                    }
+                    _ => Err("subquery/derived table is not supported in non-prepared plan cache restore".into()),
+                }
+            }
+            ResultSetNode::Join(j) => self.restore_join(j),
+            _ => Err("unsupported result set in non-prepared plan cache restore".into()),
+        }
+    }
+
+    fn restore_join(&mut self, j: &'a Join) -> R {
+        let left = j.left.as_ref().ok_or("join without left")?;
+        let left_is_join = matches!(left, ResultSetNode::Join(_));
+        if left_is_join {
+            self.push_byte(b'(');
+        }
+        self.restore_result_set(left)?;
+        if left_is_join {
+            self.push_byte(b')');
+        }
+        let Some(right) = &j.right else {
+            return Ok(());
+        };
+        if j.natural_join {
+            self.push_str(" NATURAL");
+        }
+        match j.tp {
+            JoinType::LeftJoin => self.push_str(" LEFT"),
+            JoinType::RightJoin => self.push_str(" RIGHT"),
+            JoinType::CrossJoin => {}
+        }
+        if j.straight_join {
+            self.push_str(" STRAIGHT_JOIN ");
+        } else {
+            self.push_str(" JOIN ");
+        }
+        let right_is_join = matches!(right, ResultSetNode::Join(_));
+        if right_is_join {
+            self.push_byte(b'(');
+        }
+        self.restore_result_set(right)?;
+        if right_is_join {
+            self.push_byte(b')');
+        }
+        if let Some(on) = &j.on {
+            self.push_str(" ON ");
+            self.restore_expr(&on.expr, true)?;
+        }
+        if !j.using.is_empty() {
+            self.push_str(" USING (");
+            for (i, c) in j.using.iter().enumerate() {
+                if i != 0 {
+                    self.push_byte(b',');
+                }
+                self.restore_column_name(c);
+            }
+            self.push_byte(b')');
+        }
+        Ok(())
+    }
+
+    fn restore_table_name(&mut self, tn: &'a TableName, as_name: Option<&CIStr>) -> R {
+        if !tn.schema.o.is_empty() {
+            self.push_name(&tn.schema.o);
+            self.push_byte(b'.');
+        } else if !self.default_db.is_empty() {
+            let db = self.default_db;
+            self.push_name(db);
+            self.push_byte(b'.');
+        }
+        self.push_name(&tn.name.o);
+        if !tn.partition_names.is_empty() {
+            self.push_str(" PARTITION(");
+            for (i, p) in tn.partition_names.iter().enumerate() {
+                if i != 0 {
+                    self.push_str(", ");
+                }
+                self.push_name(&p.o);
+            }
+            self.push_byte(b')');
+        }
+        if let Some(alias) = as_name
+            && !alias.o.is_empty()
+        {
+            self.push_str(" AS ");
+            self.push_name(&alias.o);
+        }
+        if tn.as_of.is_some() {
+            return Err("AS OF is not supported in non-prepared plan cache restore".into());
+        }
+        if !tn.index_hints.is_empty() {
+            let mut hbuf = String::new();
+            for h in &tn.index_hints {
+                hbuf.push(' ');
+                h.restore(&mut hbuf)?;
+            }
+            self.push_str(&hbuf);
+        }
+        if tn.table_sample.is_some() {
+            return Err("TABLESAMPLE is not supported in non-prepared plan cache restore".into());
+        }
+        Ok(())
+    }
+
+    fn restore_lock_info(&mut self, l: &'a SelectLockInfo) -> R {
+        use SelectLockType as L;
+        if let Some(kind) = l.unported {
+            return Err(format!("unported lock {kind}"));
+        }
+        self.push_byte(b' ');
+        let restore_of_tables = |this: &mut Self| -> R {
+            if !l.tables.is_empty() {
+                this.push_str(" OF ");
+                for (i, t) in l.tables.iter().enumerate() {
+                    if i != 0 {
+                        this.push_str(", ");
+                    }
+                    this.restore_table_name(t, None)?;
+                }
+            }
+            Ok(())
+        };
+        match l.lock_type {
+            L::None => {}
+            L::ForUpdateNoWait | L::ForShareNoWait => {
+                self.push_str(if l.lock_type == L::ForUpdateNoWait {
+                    "for update"
+                } else {
+                    "for share"
+                });
+                restore_of_tables(self)?;
+                self.push_str(" nowait");
+            }
+            L::ForUpdateWaitN => {
+                self.push_str("for update");
+                restore_of_tables(self)?;
+                self.push_str(&format!(" wait {}", l.wait_sec));
+            }
+            L::ForUpdateSkipLocked | L::ForShareSkipLocked => {
+                self.push_str(if l.lock_type == L::ForUpdateSkipLocked {
+                    "for update"
+                } else {
+                    "for share"
+                });
+                restore_of_tables(self)?;
+                self.push_str(" skip locked");
+            }
+            // Go: the `default` branch, `ctx.WriteKeyWord(n.LockInfo.LockType.String())`.
+            L::ForUpdate | L::ForShare => {
+                self.push_str(l.lock_type.as_str());
+                restore_of_tables(self)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_column_name(&mut self, c: &ColumnName) {
+        if !c.schema.o.is_empty() {
+            self.push_name(&c.schema.o);
+            self.push_byte(b'.');
+        }
+        if !c.table.o.is_empty() {
+            self.push_name(&c.table.o);
+            self.push_byte(b'.');
+        }
+        self.push_name(&c.name.o);
+    }
+
+    fn restore_value_unparam(&mut self, v: &ValueExpr) -> R {
+        // RestoreStringWithoutCharset | RestoreStringSingleQuotes | RestoreNameBackQuotes
+        // (no RestoreKeyWordUppercase).
+        match &v.datum {
+            Datum::Null => self.push_str("NULL"),
+            Datum::Bool(b) => self.push_str(if *b { "TRUE" } else { "FALSE" }),
+            Datum::Int(i) => self.push_str(&i.to_string()),
+            Datum::Uint(u) => self.push_str(&u.to_string()),
+            Datum::Float(f) => self.push_str(&go_float_e(*f)),
+            Datum::Decimal(d) => self.push_str(d),
+            Datum::Str(s) => self.push_value_bytes(s.as_bytes()),
+            Datum::RawBytes(b) => self.push_value_bytes(b),
+            Datum::Hex(b) => {
+                self.push_str("x'");
+                for byte in b {
+                    self.push_str(&format!("{byte:02x}"));
+                }
+                self.push_byte(b'\'');
+            }
+            Datum::Bit(b) => {
+                if b.is_empty() {
+                    self.push_str("b''");
+                } else {
+                    let bits: String = b.iter().map(|x| format!("{x:08b}")).collect();
+                    let t = bits.trim_start_matches('0');
+                    self.push_str("b'");
+                    self.push_str(if t.is_empty() { "0" } else { t });
+                    self.push_byte(b'\'');
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_expr_list(&mut self, items: &'a [Expr], sep: &str, param: bool) -> R {
+        for (i, e) in items.iter().enumerate() {
+            if i != 0 {
+                self.push_str(sep);
+            }
+            self.restore_expr(e, param)?;
+        }
+        Ok(())
+    }
+
+    fn restore_expr(&mut self, e: &'a Expr, param: bool) -> R {
+        match e {
+            Expr::Column(c) => {
+                self.restore_column_name(c);
+                Ok(())
+            }
+            Expr::Value(v) => {
+                if param {
+                    self.push_byte(b'?');
+                    self.params.push(v);
+                    Ok(())
+                } else {
+                    self.restore_value_unparam(v)
+                }
+            }
+            Expr::ParamMarker(_) => {
+                self.push_byte(b'?');
+                Ok(())
+            }
+            Expr::Binary(b) => {
+                self.restore_expr(&b.l, param)?;
+                let (lit, kw) = b.op.literal();
+                if kw {
+                    self.push_byte(b' ');
+                }
+                self.push_str(lit);
+                if kw {
+                    self.push_byte(b' ');
+                }
+                self.restore_expr(&b.r, param)
+            }
+            Expr::Unary(u) => {
+                // Go `UnaryOperationExpr.Restore` writes `Op::Not` via `WriteKeyWord("not ")`
+                // (lowercase without `RestoreKeyWordUppercase`).
+                if u.op == Op::Not {
+                    self.push_str("not ");
+                } else {
+                    self.push_str(u.op.literal().0);
+                }
+                self.restore_expr(&u.v, param)
+            }
+            Expr::FuncCall(f) => self.restore_func_call(f, param),
+            Expr::Aggregate(a) => {
+                self.push_str(&a.f);
+                self.push_byte(b'(');
+                if a.distinct {
+                    self.push_str("DISTINCT ");
+                }
+                if a.f.eq_ignore_ascii_case(AGG_FUNC_GROUP_CONCAT) {
+                    let (sep, args) = a
+                        .args
+                        .split_last()
+                        .ok_or("group_concat without separator")?;
+                    self.restore_expr_list(args, ", ", param)?;
+                    if let Some(o) = &a.order {
+                        self.push_str(" ORDER BY ");
+                        for (i, it) in o.items.iter().enumerate() {
+                            if i != 0 {
+                                self.push_byte(b',');
+                            }
+                            self.restore_by_item(it)?;
+                        }
+                    }
+                    self.push_str(" SEPARATOR ");
+                    self.restore_expr(sep, param)?;
+                } else {
+                    self.restore_expr_list(&a.args, ", ", param)?;
+                }
+                self.push_byte(b')');
+                Ok(())
+            }
+            Expr::Paren(inner) => {
+                self.push_byte(b'(');
+                self.restore_expr(inner, param)?;
+                self.push_byte(b')');
+                Ok(())
+            }
+            Expr::PatternIn(p) => {
+                self.restore_expr(&p.expr, param)?;
+                self.push_str(if p.not { " NOT IN " } else { " IN " });
+                if p.sel.is_some() {
+                    return Err(
+                        "IN subquery is not supported in non-prepared plan cache restore".into(),
+                    );
+                }
+                self.push_byte(b'(');
+                self.restore_expr_list(&p.list, ",", param)?;
+                self.push_byte(b')');
+                Ok(())
+            }
+            Expr::Between(b) => {
+                self.restore_expr(&b.expr, param)?;
+                self.push_str(if b.not { " NOT BETWEEN " } else { " BETWEEN " });
+                self.restore_expr(&b.left, param)?;
+                self.push_str(" AND ");
+                self.restore_expr(&b.right, param)
+            }
+            Expr::Row(r) => {
+                self.push_str("ROW(");
+                self.restore_expr_list(&r.values, ",", param)?;
+                self.push_byte(b')');
+                Ok(())
+            }
+            Expr::PatternLike(p) => {
+                self.restore_expr(&p.expr, param)?;
+                self.push_str(match (p.is_like, p.not) {
+                    (true, false) => " LIKE ",
+                    (true, true) => " NOT LIKE ",
+                    (false, false) => " ILIKE ",
+                    (false, true) => " NOT ILIKE ",
+                });
+                self.restore_expr(&p.pattern, param)?;
+                if p.escape != b'\\' {
+                    self.push_str(" ESCAPE ");
+                    self.push_string_no_backslash_escape(&char::from(p.escape).to_string());
+                }
+                Ok(())
+            }
+            Expr::PatternRegexp(p) => {
+                self.restore_expr(&p.expr, param)?;
+                self.push_str(if p.not { " NOT REGEXP " } else { " REGEXP " });
+                self.restore_expr(&p.pattern, param)
+            }
+            Expr::IsNull(n) => {
+                self.restore_expr(&n.expr, param)?;
+                self.push_str(if n.not { " IS NOT NULL" } else { " IS NULL" });
+                Ok(())
+            }
+            Expr::IsTruth(t) => {
+                self.restore_expr(&t.expr, param)?;
+                self.push_str(if t.not { " IS NOT" } else { " IS" });
+                self.push_str(if t.true_ > 0 { " TRUE" } else { " FALSE" });
+                Ok(())
+            }
+            Expr::TimeUnit(u) => {
+                self.push_str(u.as_str());
+                Ok(())
+            }
+            Expr::GetFormatSelector(s) => {
+                self.push_str(s.as_str());
+                Ok(())
+            }
+            Expr::TrimDirection(d) => {
+                self.push_str(d.as_str());
+                Ok(())
+            }
+            Expr::Position(n) => {
+                self.push_str(&n.n.to_string());
+                Ok(())
+            }
+            Expr::TableName(t) => self.restore_table_name(t, None),
+            other => {
+                // Fallback for expressions only reachable inside unparameterized subtrees
+                // (e.g. SelectField fallback when raw_sql is empty).
+                if !param {
+                    let mut buf = String::new();
+                    other.restore(&mut buf)?;
+                    self.push_str(&buf);
+                    Ok(())
+                } else {
+                    Err("unsupported expression in non-prepared plan cache restore".into())
+                }
+            }
+        }
+    }
+
+    fn restore_func_call(&mut self, f: &'a FuncCallExpr, param: bool) -> R {
+        let l = f.fn_name.l();
+        let special = match l.as_str() {
+            DATE_LITERAL => Some("DATE "),
+            TIME_LITERAL => Some("TIME "),
+            TIMESTAMP_LITERAL => Some("TIMESTAMP "),
+            _ => None,
+        };
+        if let Some(lit) = special {
+            self.push_str(lit);
+            let first = f.args.first().ok_or("literal without argument")?;
+            return self.restore_expr(first, param);
+        }
+        if l == JSON_MEMBER_OF {
+            if f.args.len() != 2 {
+                return Err(
+                    "Incorrect parameter count in the call to native function 'json_memberof'"
+                        .into(),
+                );
+            }
+            self.restore_expr(&f.args[0], param)?;
+            self.push_str(" MEMBER OF (");
+            self.restore_expr(&f.args[1], param)?;
+            self.push_byte(b')');
+            return Ok(());
+        }
+        if !f.schema.o.is_empty() {
+            self.push_name(&f.schema.o);
+            self.push_byte(b'.');
+        }
+        // Under RestoreForNonPrepPlanCache (no RestoreKeyWordUppercase), Go WriteKeyWord
+        // preserves the original case of FnName.O (e.g., `date_format`).
+        if f.tp == FuncCallExprType::Generic {
+            self.push_name(&f.fn_name.o);
+        } else {
+            self.push_str(&f.fn_name.o);
+        }
+        self.push_byte(b'(');
+        let arg = |i: usize| -> Result<&'a Expr, String> {
+            f.args
+                .get(i)
+                .ok_or_else(|| format!("{l}: missing argument {i}"))
+        };
+        match l.as_str() {
+            // Go plan_cache_param.go:66-71: skip parameterizing the 2nd+ format arguments.
+            crate::ast::funcs::DateFormat
+            | crate::ast::funcs::StrToDate
+            | crate::ast::funcs::TimeFormat
+            | crate::ast::funcs::FromUnixTime => {
+                for (i, a) in f.args.iter().enumerate() {
+                    if i != 0 {
+                        self.push_str(", ");
+                    }
+                    self.restore_expr(a, param && i == 0)?;
+                }
+            }
+            "convert" => {
+                self.restore_expr(arg(0)?, param)?;
+                self.push_str(" USING ");
+                self.restore_expr(arg(1)?, param)?;
+            }
+            crate::ast::funcs::AddDate
+            | crate::ast::funcs::SubDate
+            | crate::ast::funcs::DateAdd
+            | crate::ast::funcs::DateSub => {
+                self.restore_expr(arg(0)?, param)?;
+                self.push_str(", INTERVAL ");
+                self.restore_expr(arg(1)?, param)?;
+                self.push_byte(b' ');
+                self.restore_expr(arg(2)?, param)?;
+            }
+            "extract" => {
+                self.restore_expr(arg(0)?, param)?;
+                self.push_str(" FROM ");
+                self.restore_expr(arg(1)?, param)?;
+            }
+            "position" => {
+                self.restore_expr(arg(0)?, param)?;
+                self.push_str(" IN ");
+                self.restore_expr(arg(1)?, param)?;
+            }
+            "trim" => {
+                let n = f.args.len();
+                if n == 3 {
+                    self.restore_expr(arg(2)?, param)?;
+                    self.push_byte(b' ');
+                }
+                if n >= 2 {
+                    let is_nil_value =
+                        matches!(&f.args[1], Expr::Value(v) if v.datum == Datum::Null);
+                    if !is_nil_value {
+                        self.restore_expr(&f.args[1], param)?;
+                        self.push_byte(b' ');
+                    }
+                    self.push_str("FROM ");
+                }
+                if (1..=3).contains(&n) {
+                    self.restore_expr(arg(0)?, param)?;
+                }
+            }
+            WEIGHT_STRING => {
+                self.restore_expr(arg(0)?, param)?;
+                if f.args.len() == 3 {
+                    self.push_str(" AS ");
+                    match &f.args[1] {
+                        Expr::Value(v) => match &v.datum {
+                            Datum::Str(s) => self.push_str(s),
+                            Datum::RawBytes(b) => {
+                                self.push_str(&crate::go_utf8_replace_per_byte(b))
+                            }
+                            _ => return Err("weight_string: non-string type".into()),
+                        },
+                        _ => return Err("weight_string: non-value type".into()),
+                    }
+                    self.push_byte(b'(');
+                    self.restore_expr(&f.args[2], param)?;
+                    self.push_byte(b')');
+                }
+            }
+            _ => self.restore_expr_list(&f.args, ", ", param)?,
+        }
+        self.push_byte(b')');
         Ok(())
     }
 }
@@ -2753,5 +3699,163 @@ mod raw_restore_tests {
             out.stmts[0].restore(&mut restored).unwrap();
             assert_eq!(restored, want_restored, "{sql}");
         }
+    }
+
+    #[test]
+    fn restore_for_non_prep_plan_cache_cases() {
+        use crate::{parse_bytes, restore_for_non_prep_plan_cache};
+
+        let cases: &[(&str, &str, &str, usize)] = &[
+            (
+                "select * from t where a<10",
+                "",
+                "SELECT * FROM `t` WHERE `a`<?",
+                1,
+            ),
+            (
+                "select * from t where a<10",
+                "db1",
+                "SELECT * FROM `db1`.`t` WHERE `a`<?",
+                1,
+            ),
+            (
+                "select * from other.t where a<10",
+                "db1",
+                "SELECT * FROM `other`.`t` WHERE `a`<?",
+                1,
+            ),
+            (
+                "select a + 'a b c'+\"x\" as 'xxx' from t",
+                "",
+                "SELECT a + 'a b c'+\"x\" as 'xxx' FROM `t`",
+                0,
+            ),
+            (
+                "select * from t where a < date_format('2020-02-02', '%Y-%m-%d')",
+                "",
+                "SELECT * FROM `t` WHERE `a`<date_format(?, '%Y-%m-%d')",
+                1,
+            ),
+            (
+                "select * from t where a < str_to_date('2020-02-02', '%Y-%m-%d') and b < time_format('12:00:00', '%H:%i') and c < from_unixtime(12345, '%Y')",
+                "",
+                "SELECT * FROM `t` WHERE `a`<str_to_date(?, '%Y-%m-%d') AND `b`<time_format(?, '%H:%i') AND `c`<from_unixtime(?, '%Y')",
+                3,
+            ),
+            (
+                "select * from t1 inner join t2 on t1.a = t2.a and t1.b > 5 where t2.c = 'hi'",
+                "db1",
+                "SELECT * FROM `db1`.`t1` JOIN `db1`.`t2` ON `t1`.`a`=`t2`.`a` AND `t1`.`b`>? WHERE `t2`.`c`=?",
+                2,
+            ),
+            (
+                "select * from `txu#p#p1` limit 10, 20",
+                "",
+                "SELECT * FROM `txu#p#p1` LIMIT 10,20",
+                0,
+            ),
+            (
+                "select /*+ set_var(max_execution_time=2000) resource_group(rg1) */ * from t where a = 1 for update",
+                "db1",
+                "SELECT /*+ set_var(max_execution_time = '2000') resource_group(`rg1`)*/ * FROM `db1`.`t` WHERE `a`=? for update",
+                1,
+            ),
+            (
+                "select * from t where a = 1 for update of t nowait",
+                "test",
+                "SELECT * FROM `test`.`t` WHERE `a`=? for update OF `test`.`t` nowait",
+                1,
+            ),
+            (
+                "select * from t where a = 1 for share skip locked",
+                "test",
+                "SELECT * FROM `test`.`t` WHERE `a`=? for share skip locked",
+                1,
+            ),
+            (
+                "select * from t where a = 1 for update wait 5",
+                "test",
+                "SELECT * FROM `test`.`t` WHERE `a`=? for update wait 5",
+                1,
+            ),
+            (
+                "select * from t where a = 1 lock in share mode",
+                "test",
+                "SELECT * FROM `test`.`t` WHERE `a`=? for share",
+                1,
+            ),
+            (
+                "select * from t where not a = 1",
+                "test",
+                "SELECT * FROM `test`.`t` WHERE not `a`=?",
+                1,
+            ),
+            (
+                "select distinct t1.a from t1 left join t2 using (id) where t1.b between 1 and 5 and t2.c in ('x', 'y') group by t1.a having count(*) > 2 order by t1.a desc limit 5, 10",
+                "test",
+                "SELECT DISTINCT t1.a FROM `test`.`t1` LEFT JOIN `test`.`t2` USING (`id`) WHERE `t1`.`b` BETWEEN ? AND ? AND `t2`.`c` IN (?,?) GROUP BY `t1`.`a` HAVING count(?)>? ORDER BY `t1`.`a` DESC LIMIT 5,10",
+                6,
+            ),
+            (
+                "select * from t1 partition(p0, p1) use index (idx_a) straight_join t2 on t1.id = t2.id where (t1.a, t1.b) = (1, 2)",
+                "test",
+                "SELECT * FROM `test`.`t1` PARTITION(`p0`, `p1`) USE INDEX (`idx_a`) STRAIGHT_JOIN `test`.`t2` ON `t1`.`id`=`t2`.`id` WHERE ROW(`t1`.`a`,`t1`.`b`)=ROW(?,?)",
+                2,
+            ),
+            (
+                "select group_concat(a order by b desc separator 'x''y') from t where c = 1 group by k",
+                "test",
+                "SELECT group_concat(a order by b desc separator 'x''y') FROM `test`.`t` WHERE `c`=? GROUP BY `k`",
+                1,
+            ),
+            (
+                "select * from t where a = 1 having group_concat(b order by c desc separator 'x''y') = 'z'",
+                "test",
+                "SELECT * FROM `test`.`t` WHERE `a`=? HAVING group_concat(`b` ORDER BY `c` DESC SEPARATOR ?)=?",
+                3,
+            ),
+        ];
+        for &(sql, default_db, want_sql, want_params) in cases {
+            let out = parse(sql, &ParseOptions::default()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let (param_sql, params) =
+                restore_for_non_prep_plan_cache(&out.stmts[0], sql.as_bytes(), default_db)
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(String::from_utf8(param_sql).unwrap(), want_sql, "{sql}");
+            assert_eq!(params.len(), want_params, "{sql}");
+        }
+
+        // Non-UTF-8 raw bytes in SelectField.text are preserved byte-for-byte.
+        let raw_latin1 = b"select 'a\xe9b' from t where id = 7";
+        let opts = ParseOptions::default().with_charsets("latin1", "latin1", "latin1_bin");
+        let parsed = parse_bytes(raw_latin1, &opts).unwrap();
+        let (param_sql, params) =
+            restore_for_non_prep_plan_cache(&parsed.stmts[0], raw_latin1, "db1").unwrap();
+        assert_eq!(param_sql, b"SELECT 'a\xe9b' FROM `db1`.`t` WHERE `id`=?");
+        assert_eq!(params.len(), 1);
+
+        // Unparameterized string literals (e.g., date_format 2nd arg) escape backslashes and
+        // single quotes like Go value_expr.go:112-113, and preserve non-UTF-8 Datum::RawBytes as
+        // single-quoted strings rather than x'...' binary literals.
+        let bs_sql = r#"select * from t where a = date_format(dt, 'foo\\bar''baz\\')"#;
+        let parsed_bs = parse(bs_sql, &ParseOptions::default()).unwrap();
+        let (param_bs, params_bs) =
+            restore_for_non_prep_plan_cache(&parsed_bs.stmts[0], bs_sql.as_bytes(), "").unwrap();
+        assert_eq!(
+            String::from_utf8(param_bs.clone()).unwrap(),
+            r#"SELECT * FROM `t` WHERE `a`=date_format(`dt`, 'foo\\bar''baz\\')"#
+        );
+        assert_eq!(params_bs.len(), 0);
+        assert!(parse_bytes(&param_bs, &ParseOptions::default()).is_ok());
+
+        let raw_fmt = b"select * from t where a = date_format('2020-02-02', '%Y\xe9%m')";
+        let parsed_fmt = parse_bytes(raw_fmt, &opts).unwrap();
+        let (param_fmt, params_fmt) =
+            restore_for_non_prep_plan_cache(&parsed_fmt.stmts[0], raw_fmt, "db1").unwrap();
+        assert_eq!(
+            param_fmt,
+            b"SELECT * FROM `db1`.`t` WHERE `a`=date_format(?, '%Y\xe9%m')"
+        );
+        assert_eq!(params_fmt.len(), 1);
+        assert!(parse_bytes(&param_fmt, &opts).is_ok());
     }
 }

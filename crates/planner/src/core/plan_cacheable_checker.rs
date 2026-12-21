@@ -15,7 +15,8 @@
 //!   checked: the result is `blocked-by:D02.2` (the parser's AST), never a guess.
 //! - `infoschema.InfoSchema` is the narrow [`InfoSchemaLookup`] (see plan_cache_utils).
 //! - The non-prepared plan cache checks (`NonPreparedPlanCacheableWithCtx` and its checker)
-//!   are not ported: the new stack never uses the non-prepared plan cache.
+//!   use a dedicated read-only AST walker matching Go's `SelectStmt.Accept` / `TableName.Accept`
+//!   traversal order and strict node allowlist (`specs/D13.1-plancache/non-prepared-spec.md`).
 
 use std::sync::Arc;
 
@@ -1036,10 +1037,27 @@ pub fn check_table_cacheable(
     }
 
     if is_non_prep {
-        // non-prep plan cache is stricter: the non-prepared plan cache is not ported (see
-        // the module doc; plan-cache exception A3).
-        // glue: blocked-by:EXC.A3 (the non-prepared plan cache, not used by the new stack)
-        return Err(blocked("EXC.A3", "the non-prepared plan cache"));
+        // non-prep plan cache is stricter: views and in-memory tables are not supported
+        // (Go plan_cacheable_checker.go:702-709).
+        if tb.is_view() {
+            return Ok((
+                false,
+                "queries that access views are not supported".to_owned(),
+            ));
+        }
+        match schema.full_table_by_name(&table_schema, &name) {
+            Ok(Some(t)) if !t.type_().is_normal_table() => {
+                return Ok((false, "queries that access in-memory tables".to_owned()));
+            }
+            Ok(_) => {}
+            Err(err)
+                if tidb_base::blocked::blocked_by(&err).is_some()
+                    || tidb_base::incompatible_metadata::is_incompatible_metadata(&err) =>
+            {
+                return Err(err);
+            }
+            Err(_) => {}
+        }
     }
 
     Ok((true, String::new()))
@@ -1062,11 +1080,598 @@ pub fn cacheable() -> Result<bool, Error> {
     Err(blocked("EXC.A3", "Cacheable (test helper)"))
 }
 
-/// The non-prepared plan cache checks (`tidb_enable_non_prepared_plan_cache`): the new
-/// stack never uses the non-prepared plan cache (spec §3, plan-cache exception A3).
-// glue: stub of NonPreparedPlanCacheableWithCtx, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of extractTableNames, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of getColType, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
-pub fn non_prepared_plan_cacheable_with_ctx() -> Result<(bool, String), Error> {
-    Err(blocked("EXC.A3", "the non-prepared plan cache"))
+/// NonPreparedPlanCacheableWithCtx checks whether this SQL is cacheable for non-prepared plan cache.
+///
+/// Write DML (`INSERT`/`UPDATE`/`DELETE`) is unported (`Stmt::Unported`) on the read-only node
+/// and therefore hits the `default` branch, returning `"not a SELECT/UPDATE/INSERT/DELETE statement"`
+/// (or `"not a SELECT statement"` when `tidb_enable_non_prepared_plan_cache_for_dml = OFF`) and
+/// falling back cleanly without `EXC.A3`.
+// go: NonPreparedPlanCacheableWithCtx L1 [M-CTX]
+pub fn non_prepared_plan_cacheable_with_ctx(
+    vars: &SessionVars,
+    node: &Stmt,
+    is: Option<&dyn InfoSchemaLookup>,
+) -> Result<(bool, String), Error> {
+    let sel_stmt = match node {
+        Stmt::Select(s) => Some(s.as_ref()),
+        _ => None,
+    };
+    if !vars.enable_non_prepared_plan_cache_for_dml
+        && sel_stmt.is_none_or(|s| s.lock_info.is_some())
+    {
+        return Ok((false, "not a SELECT statement".to_owned()));
+    }
+
+    let max_num_param = get_max_param_limit(Some(vars));
+    let Some(select_stmt) = sel_stmt else {
+        return Ok((
+            false,
+            "not a SELECT/UPDATE/INSERT/DELETE statement".to_owned(),
+        ));
+    };
+    let (table_nodes, ok, reason) = is_select_stmt_non_prep_cacheable_fast_check(vars, select_stmt);
+    if !ok {
+        return Ok((false, reason));
+    }
+
+    let mut checker = NonPreparedPlanCacheableChecker {
+        sctx: vars,
+        cacheable: true,
+        reason: String::new(),
+        schema: is,
+        table_nodes: Vec::new(),
+        const_cnt: 0,
+        filter_cnt: 0,
+        max_number_param: 0,
+        err: None,
+    };
+    checker.reset(vars, is, table_nodes, max_num_param);
+    checker.walk_select(select_stmt);
+
+    if let Some(err) = checker.err {
+        return Err(err);
+    }
+    if !checker.cacheable {
+        // this metrics can measure the extra overhead of non-prep plan cache.
+        tidb_metrics::plan_cache_miss_non_prepared_unsupported();
+    }
+    Ok((checker.cacheable, checker.reason))
+}
+
+/// isSelectStmtNonPrepCacheableFastCheck checks whether the input select statement is cacheable
+/// for non-prepared plan cache.
+// go: isSelectStmtNonPrepCacheableFastCheck L1 [M-CTX]
+fn is_select_stmt_non_prep_cacheable_fast_check<'n>(
+    vars: &SessionVars,
+    select_stmt: &'n SelectStmt,
+) -> (Vec<&'n TableName>, bool, String) {
+    if select_stmt.kind != ast::SelectStmtKind::Select {
+        return (Vec::new(), false, "not a select statement".to_owned());
+    }
+    let hints = if !select_stmt.table_hints.is_empty() {
+        &select_stmt.table_hints
+    } else {
+        &select_stmt.select_stmt_opts.table_hints
+    };
+    if !non_prepared_plan_cacheable_table_hints(hints)
+        || select_stmt.having.is_some()
+        || !select_stmt.window_specs.is_empty()
+        || (select_stmt.limit.is_some() && !vars.enable_plan_cache_for_param_limit)
+        || select_stmt.select_into_opt.is_some()
+    {
+        return (
+            Vec::new(),
+            false,
+            "queries that have hints, having-clause, window-function are not supported".to_owned(),
+        );
+    }
+    let Some(from) = &select_stmt.from else {
+        return (
+            Vec::new(),
+            false,
+            "queries that have sub-queries are not supported".to_owned(),
+        );
+    };
+    // match table names, currently only support 2 tables (2-way join) at most.
+    let (table_names, ok, reason) = extract_table_names_from_join(&from.table_refs, Vec::new());
+    if !ok {
+        return (Vec::new(), false, reason);
+    }
+    (table_names, true, String::new())
+}
+
+// go: nonPreparedPlanCacheableTableHints L1
+fn non_prepared_plan_cacheable_table_hints(hints: &[ast::TableOptimizerHint]) -> bool {
+    for hint in hints {
+        match hint.hint_name.l.as_str() {
+            "set_var" | "resource_group" => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+// go-part: extractTableNames
+fn extract_table_names_from_join<'n>(
+    j: &'n Join,
+    mut names: Vec<&'n TableName>,
+) -> (Vec<&'n TableName>, bool, String) {
+    if let Some(left) = &j.left {
+        let (n, ok, reason) = extract_table_names(left, names);
+        if !ok {
+            return (Vec::new(), false, reason);
+        }
+        names = n;
+    }
+    if let Some(right) = &j.right {
+        let (n, ok, reason) = extract_table_names(right, names);
+        if !ok {
+            return (Vec::new(), false, reason);
+        }
+        names = n;
+    }
+    if names.len() > 2 {
+        return (
+            names,
+            false,
+            "queries that have more than 2 tables are not supported".to_owned(),
+        );
+    }
+    (names, true, String::new())
+}
+
+/// extractTableNames extracts table names from the input node.
+/// Currently support 2 tables (2-way join) at most.
+// go: extractTableNames L1
+pub(crate) fn extract_table_names<'n>(
+    node: &'n ResultSetNode,
+    mut names: Vec<&'n TableName>,
+) -> (Vec<&'n TableName>, bool, String) {
+    match node {
+        ResultSetNode::TableSource(ts) => match &ts.source {
+            ResultSetNode::TableName(tn) => names.push(tn),
+            other => {
+                let (n, ok, reason) = extract_table_names(other, names);
+                if !ok {
+                    return (Vec::new(), false, reason);
+                }
+                names = n;
+            }
+        },
+        ResultSetNode::Join(j) => return extract_table_names_from_join(j, names),
+        _ => {
+            return (
+                names,
+                false,
+                "queries that have sub-queries are not supported".to_owned(),
+            );
+        }
+    }
+    if names.len() > 2 {
+        return (
+            names,
+            false,
+            "queries that have more than 2 tables are not supported".to_owned(),
+        );
+    }
+    (names, true, String::new())
+}
+
+/// nonPreparedPlanCacheableChecker checks whether a query's plan can be cached for
+/// non-prepared plan cache.
+struct NonPreparedPlanCacheableChecker<'a, 'n> {
+    sctx: &'a SessionVars,
+    cacheable: bool,
+    reason: String,
+    schema: Option<&'a dyn InfoSchemaLookup>,
+    table_nodes: Vec<&'n TableName>,
+    const_cnt: usize,
+    filter_cnt: usize,
+    max_number_param: usize,
+    err: Option<Error>,
+}
+
+impl<'a, 'n> NonPreparedPlanCacheableChecker<'a, 'n> {
+    // go: nonPreparedPlanCacheableChecker.reset L1 [M-CTX]
+    fn reset(
+        &mut self,
+        sctx: &'a SessionVars,
+        schema: Option<&'a dyn InfoSchemaLookup>,
+        table_nodes: Vec<&'n TableName>,
+        max_number_param: usize,
+    ) {
+        self.sctx = sctx;
+        self.cacheable = true;
+        self.schema = schema;
+        self.reason.clear();
+        self.table_nodes = table_nodes;
+        self.const_cnt = 0;
+        self.filter_cnt = 0;
+        self.max_number_param = max_number_param;
+        self.err = None;
+    }
+
+    fn stopped(&self) -> bool {
+        !self.cacheable || self.err.is_some()
+    }
+
+    fn reject(&mut self, reason: &str) {
+        self.cacheable = false;
+        self.reason = reason.to_owned();
+    }
+
+    // go: nonPreparedPlanCacheableChecker.isFilterNode L2 (dispatched over &Expr arms)
+    fn is_filter_expr(expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::Between(_) | Expr::PatternIn(_) | Expr::Binary(_)
+        )
+    }
+
+    // go: nonPreparedPlanCacheableChecker.Enter L2 (dedicated read-only AST walker matching Go SelectStmt.Accept / TableName.Accept traversal order and strict node allowlist)
+    // go: nonPreparedPlanCacheableChecker.Leave L2 (filter_cnt balanced around filter expressions)
+    fn walk_select(&mut self, sel: &'n SelectStmt) {
+        if self.stopped() {
+            return;
+        }
+        if sel.with.is_some() {
+            self.reject("query has some unsupported Node");
+            return;
+        }
+        // TableHints are allowed nodes (already checked by fast check); no child AST nodes.
+        for field in &sel.fields.fields {
+            if self.stopped() {
+                return;
+            }
+            if let Some(expr) = &field.expr {
+                self.walk_expr(expr);
+            }
+        }
+        if let Some(from) = &sel.from {
+            if self.stopped() {
+                return;
+            }
+            self.walk_join(&from.table_refs);
+        }
+        if let Some(w) = &sel.where_ {
+            if self.stopped() {
+                return;
+            }
+            self.walk_expr(w);
+        }
+        if let Some(g) = &sel.group_by {
+            if self.stopped() {
+                return;
+            }
+            self.walk_group_by(g);
+        }
+        if sel.having.is_some() {
+            if self.stopped() {
+                return;
+            }
+            self.reject("query has some unsupported Node");
+            return;
+        }
+        for row in &sel.lists {
+            if self.stopped() {
+                return;
+            }
+            for v in &row.values {
+                if self.stopped() {
+                    return;
+                }
+                self.walk_expr(v);
+            }
+        }
+        if !sel.window_specs.is_empty() {
+            if self.stopped() {
+                return;
+            }
+            self.reject("query has some unsupported Node");
+            return;
+        }
+        if let Some(ob) = &sel.order_by {
+            if self.stopped() {
+                return;
+            }
+            self.walk_order_by(ob);
+        }
+        if let Some(limit) = &sel.limit {
+            if self.stopped() {
+                return;
+            }
+            if !self.sctx.enable_plan_cache_for_param_limit {
+                self.reject("query has 'limit ?' is un-cacheable");
+                return;
+            }
+            self.walk_expr(&limit.count);
+            if let Some(off) = &limit.offset {
+                if self.stopped() {
+                    return;
+                }
+                self.walk_expr(off);
+            }
+        }
+        if let Some(lock_info) = &sel.lock_info {
+            for t in &lock_info.tables {
+                if self.stopped() {
+                    return;
+                }
+                self.walk_table_name(t);
+            }
+        }
+    }
+
+    fn walk_group_by(&mut self, g: &'n ast::GroupByClause) {
+        for item in &g.items {
+            if !matches!(item.expr, Expr::Column(_)) {
+                self.reject("only support group by {columns}'");
+                return;
+            }
+        }
+        for item in &g.items {
+            if self.stopped() {
+                return;
+            }
+            self.walk_expr(&item.expr);
+        }
+    }
+
+    fn walk_order_by(&mut self, ob: &'n ast::OrderByClause) {
+        for item in &ob.items {
+            if !matches!(item.expr, Expr::Column(_)) {
+                self.reject("only support order by {columns}'");
+                return;
+            }
+        }
+        for item in &ob.items {
+            if self.stopped() {
+                return;
+            }
+            self.walk_expr(&item.expr);
+        }
+    }
+
+    fn walk_join(&mut self, j: &'n Join) {
+        if self.stopped() {
+            return;
+        }
+        if let Some(left) = &j.left {
+            self.walk_result_set(left);
+        }
+        if self.stopped() {
+            return;
+        }
+        if let Some(right) = &j.right {
+            self.walk_result_set(right);
+        }
+        if self.stopped() {
+            return;
+        }
+        if let Some(on) = &j.on {
+            self.walk_expr(&on.expr);
+        }
+        if self.stopped() {
+            return;
+        }
+        for col in &j.using {
+            self.walk_column_name(col);
+            if self.stopped() {
+                return;
+            }
+        }
+    }
+
+    fn walk_result_set(&mut self, rs: &'n ResultSetNode) {
+        if self.stopped() {
+            return;
+        }
+        match rs {
+            ResultSetNode::TableName(tn) => self.walk_table_name(tn),
+            ResultSetNode::TableSource(ts) => self.walk_result_set(&ts.source),
+            ResultSetNode::Join(j) => self.walk_join(j),
+            _ => self.reject("query has some unsupported Node"),
+        }
+    }
+
+    fn walk_table_name(&mut self, tn: &'n TableName) {
+        if self.stopped() {
+            return;
+        }
+        let db = if tn.schema.o.is_empty() {
+            self.sctx.current_db.as_str()
+        } else {
+            tn.schema.o.as_str()
+        };
+        if crate::core::collect_column_stats_usage::is_system_schema(db) {
+            self.reject("access tables in system schema");
+            return;
+        }
+        if let Some(schema) = self.schema {
+            match check_table_cacheable(self.sctx, schema, tn, true) {
+                Ok((ok, reason)) => {
+                    self.cacheable = ok;
+                    self.reason = reason;
+                }
+                Err(e) => {
+                    self.err = Some(e);
+                    return;
+                }
+            }
+        }
+        if self.stopped() {
+            return;
+        }
+        if tn.table_sample.is_some() || tn.as_of.is_some() {
+            self.reject("query has some unsupported Node");
+        }
+    }
+
+    fn walk_column_name(&mut self, col: &ast::ColumnName) {
+        if self.stopped() || self.filter_cnt == 0 {
+            return;
+        }
+        let Some(schema) = self.schema else {
+            self.reject("some column is not found in table schema");
+            return;
+        };
+        let mut col_found = false;
+        let mut unsupported_col_type = false;
+        for table_node in &self.table_nodes {
+            match get_col_type(self.sctx, schema, table_node, col) {
+                Ok(Some(col_type)) => {
+                    col_found = true;
+                    if matches!(
+                        col_type,
+                        tidb_base::mysql::TypeJSON
+                            | tidb_base::mysql::TypeEnum
+                            | tidb_base::mysql::TypeSet
+                            | tidb_base::mysql::TypeBit
+                    ) {
+                        unsupported_col_type = true;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.err = Some(e);
+                    return;
+                }
+            }
+        }
+        if unsupported_col_type {
+            self.reject("query has some filters with JSON, Enum, Set or Bit columns");
+        }
+        if !col_found {
+            self.reject("some column is not found in table schema");
+        }
+    }
+
+    fn walk_expr(&mut self, expr: &'n Expr) {
+        if self.stopped() {
+            return;
+        }
+        let is_filter = Self::is_filter_expr(expr);
+        if is_filter {
+            self.filter_cnt += 1;
+        }
+        match expr {
+            Expr::Between(b) => {
+                self.walk_expr(&b.expr);
+                self.walk_expr(&b.left);
+                self.walk_expr(&b.right);
+            }
+            Expr::PatternIn(p) => {
+                self.walk_expr(&p.expr);
+                if p.sel.is_some() {
+                    if !self.stopped() {
+                        self.reject("query has some unsupported Node");
+                    }
+                } else {
+                    for e in &p.list {
+                        if self.stopped() {
+                            break;
+                        }
+                        self.walk_expr(e);
+                    }
+                }
+            }
+            Expr::Binary(b) => {
+                self.walk_expr(&b.l);
+                self.walk_expr(&b.r);
+            }
+            Expr::Paren(inner) => self.walk_expr(inner),
+            Expr::Row(r) => {
+                for v in &r.values {
+                    if self.stopped() {
+                        break;
+                    }
+                    self.walk_expr(v);
+                }
+            }
+            Expr::Column(c) => self.walk_column_name(c),
+            Expr::Aggregate(a) => {
+                for arg in &a.args {
+                    if self.stopped() {
+                        break;
+                    }
+                    self.walk_expr(arg);
+                }
+                if !self.stopped()
+                    && let Some(ob) = &a.order
+                {
+                    self.walk_order_by(ob);
+                }
+            }
+            Expr::FuncCall(f) => {
+                if UnCacheableFunctions.contains(&f.fn_name.l().as_str()) {
+                    self.reject("query has un-cacheable functions");
+                } else {
+                    for arg in &f.args {
+                        if self.stopped() {
+                            break;
+                        }
+                        self.walk_expr(arg);
+                    }
+                }
+            }
+            Expr::Value(v) => {
+                if v.underscore_charset {
+                    // for safety, not support values with under-score charsets, e.g. select _latin1'abc' from t.
+                    self.reject("query has values with under-score charset");
+                }
+                if matches!(v.datum, ast::Datum::Hex(_) | ast::Datum::Bit(_)) {
+                    // for safety, BIT / HEX literals are not supported.
+                    self.reject("query has BIT / HEX literals are not supported");
+                }
+                if matches!(v.datum, ast::Datum::Null) {
+                    self.reject("query has null constants");
+                }
+                self.const_cnt += 1;
+                if self.max_number_param > 0 && self.const_cnt > self.max_number_param {
+                    self.reject("query has too many constants");
+                }
+            }
+            _ => self.reject("query has some unsupported Node"),
+        }
+        if is_filter {
+            self.filter_cnt -= 1;
+        }
+    }
+}
+
+/// `getColType` (`pkg/planner/core/plan_cacheable_checker.go:530`).
+///
+/// Falls back to `sctx.current_db` when `tbl.schema` is empty (Rust `Preprocessor` is read-only)
+/// and propagates `blocked_by` / `incompatible_metadata` errors instead of swallowing them.
+// go: getColType L1 [M-CTX]
+fn get_col_type(
+    sctx: &SessionVars,
+    schema: &dyn InfoSchemaLookup,
+    tbl: &TableName,
+    col: &ast::ColumnName,
+) -> Result<Option<u8>, Error> {
+    let db = if tbl.schema.o.is_empty() {
+        ModelCIStr::new(&sctx.current_db)
+    } else {
+        ModelCIStr::new(&tbl.schema.o)
+    };
+    let name = ModelCIStr::new(&tbl.name.o);
+    let tb = match schema.table_by_name(&db, &name) {
+        Ok(tb) => tb,
+        Err(err) => {
+            if tidb_base::blocked::blocked_by(&err).is_some()
+                || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+            {
+                return Err(err);
+            }
+            return Ok(None);
+        }
+    };
+    let col_l = col.name.l();
+    for c in tb.cols().into_iter().flatten() {
+        if c.name.l == col_l {
+            return Ok(Some(c.field_type.get_type()));
+        }
+    }
+    Ok(None)
 }
