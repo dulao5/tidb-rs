@@ -117,7 +117,7 @@ fn put_sbtest1_row(store: &MockStore, table_id: i64, id: i64) {
 
 /// A session over a mock store with the sysbench table and its 100 rows; the prepared plan
 /// cache is off.
-fn sysbench_session() -> (Arc<MockStore>, Session) {
+pub(super) fn sysbench_session() -> (Arc<MockStore>, Session) {
     let store = MockStore::new(10);
     let table_id = sbtest1_table_info().id;
     for id in 1..=100 {
@@ -127,6 +127,7 @@ fn sysbench_session() -> (Arc<MockStore>, Session) {
     let mut s = session(&store);
     s.set_domain_info_schema(sysbench_info_schema());
     s.vars_mut().current_db = "test".to_owned();
+    s.vars_mut().session_plan_cache_size = 100;
     (store, s)
 }
 
@@ -156,7 +157,7 @@ pub(super) struct Col {
     pub(super) charset: String,
 }
 
-fn col_of(f: &tidb_executor::glue::ResultField) -> Col {
+pub(super) fn col_of(f: &tidb_executor::glue::ResultField) -> Col {
     let t = &f.column_type;
     Col {
         name: f.column_as_name.o.clone(),
@@ -177,7 +178,7 @@ fn col_of(f: &tidb_executor::glue::ResultField) -> Col {
 }
 
 /// The rows of a record set as text (NULL as "NULL"), every row of every chunk.
-fn rows_of(s: &mut Session, rs: &mut crate::ExecStmtResult) -> Vec<Vec<String>> {
+pub(super) fn rows_of(s: &mut Session, rs: &mut crate::ExecStmtResult) -> Vec<Vec<String>> {
     let fields = rs.fields(s).unwrap();
     let mut out = Vec::new();
     let mut chk = rs.new_chunk().unwrap();
@@ -3119,10 +3120,8 @@ fn explain_non_analyze_end_to_end() {
     .unwrap_err();
     assert_eq!(err.code(), 1791, "{err}");
 
-    // 8. When tidb_enable_non_prepared_plan_cache = ON (e.g., via SysVarSync in a mixed
-    // cluster), EXPLAIN in row/brief/verbose and EXPLAIN FORMAT = 'plan_cache' all succeed
-    // (get_plan_from_non_prepared_plan_cache treats the unported cache as a permanent miss
-    // under EXC.A3 and falls through to normal optimization instead of returning error 1235).
+    // 8. When tidb_enable_non_prepared_plan_cache = ON, EXPLAIN in row/brief/verbose bypasses
+    // the non-prepared plan cache while EXPLAIN FORMAT = 'plan_cache' exercises it.
     s.vars_mut().enable_non_prepared_plan_cache = true;
     let (_, rows) = run_text(&mut s, "EXPLAIN SELECT c FROM sbtest1 WHERE id = 1").unwrap();
     assert_eq!(
@@ -3144,13 +3143,12 @@ fn explain_non_analyze_end_to_end() {
     s.vars_mut().enable_non_prepared_plan_cache = false;
 }
 
-/// Regression test: when `tidb_enable_non_prepared_plan_cache = ON` (for example in a mixed
-/// cluster via global sysvar sync), literal SELECT statements must not fail with 1235
-/// (`blocked-by:EXC.A3`); they fall through to normal optimization as a cache miss and return
-/// the expected rows.
+/// Regression test: when `tidb_enable_non_prepared_plan_cache = ON`, literal SELECT statements
+/// succeed with identical rows and reuse the shared instance plan cache on repeated queries.
 #[test]
 fn non_prepared_plan_cache_on_literal_select_succeeds() {
     let (_store, mut s) = sysbench_session();
+    s.set_instance_plan_cache(Some(new_test_cache()));
     let (_, baseline_point) = run_text(&mut s, "SELECT id, c FROM sbtest1 WHERE id = 1").unwrap();
     let (_, baseline_range) = run_text(
         &mut s,
@@ -3166,12 +3164,13 @@ fn non_prepared_plan_cache_on_literal_select_succeeds() {
     );
     assert!(s.vars().enable_non_prepared_plan_cache);
 
-    // Literal expression, PointGet, and TableReader literal queries all succeed without 1235.
+    // Literal expression, PointGet (fast plan), and TableReader literal queries all succeed.
     let (_, rows) = run_text(&mut s, "SELECT 1 + 2").unwrap();
     assert_eq!(rows, texts(&[&["3"]]));
 
     let (_, rows) = run_text(&mut s, "SELECT id, c FROM sbtest1 WHERE id = 1").unwrap();
     assert_eq!(rows, baseline_point);
+    assert!(!s.vars().found_in_plan_cache);
 
     let (_, rows) = run_text(
         &mut s,
@@ -3179,6 +3178,16 @@ fn non_prepared_plan_cache_on_literal_select_succeeds() {
     )
     .unwrap();
     assert_eq!(rows, baseline_range);
+    assert!(!s.vars().found_in_plan_cache);
+
+    // Second literal range query with different constants hits the non-prepared plan cache.
+    let (_, rows) = run_text(
+        &mut s,
+        "SELECT id, k FROM sbtest1 WHERE id BETWEEN 3 AND 4 ORDER BY id",
+    )
+    .unwrap();
+    assert_eq!(rows, texts(&[&["3", "30"], &["4", "40"]]));
+    assert!(s.vars().found_in_plan_cache);
 }
 
 /// Whether `s` is a duration as Go's `execdetails.FormatDuration` prints one (`1.5ms`, `0s`).

@@ -1054,7 +1054,17 @@ pub fn reset_context_of_stmt(
         // turn off the index usage collector: D11.2.
     }
 
-    // sc.SetForcePlanCache(fixcontrol Fix49736) / sc.SetAlwaysWarnSkipCache: D13.1.
+    sc.plan_cache_tracker.set_force_plan_cache(
+        tidb_planner::util::fixcontrol::get_bool_with_default(
+            vars.get_optimizer_fix_control_map(),
+            tidb_planner::util::fixcontrol::Fix49736,
+            false,
+        ),
+    );
+    sc.plan_cache_tracker.set_always_warn_skip_cache(
+        sc.in_explain_stmt
+            && sc.explain_format == tidb_types::explain_format::ExplainFormatPlanCache,
+    );
     let (err_count, warn_count) = old.num_error_warnings();
     vars.sys_error_count = err_count;
     vars.sys_warning_count = warn_count;
