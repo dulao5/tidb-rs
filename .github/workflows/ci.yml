@@ -194,6 +194,17 @@ jobs:
         run: |
           cargo test --locked -p tidb-expression --test govec_timefuncs
           cargo test --locked -p tidb-expression builtin_time
+      # The release-checked build below needs several GB more. By now the debug test
+      # executables of the whole workspace (in target/debug/deps) are
+      # no longer needed: delete them, keeping the dependency .rlib/.rmeta/.so files that
+      # rust-cache saves, so the next run still starts from a warm debug cache. Without this the
+      # runner intermittently fails with "No space left on device" (#1421, #1419, #1420).
+      - name: Free debug test executables (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          df -h /
+          find target/debug/deps -maxdepth 1 -type f -perm -u+x ! -name '*.so' -delete
+          df -h /
       - name: test (release-checked, Go-ported crates)
         env:
           TIDB_TYPES_FUZZ_ITERS: "500000000"
