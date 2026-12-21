@@ -12906,6 +12906,502 @@ async fn d132_s7_plan_cache_binding_quirks_go_bug_kept() {
 }
 
 #[tokio::test]
+async fn show_global_bindings_visible_checker_fails_closed_on_metadata_errors() {
+    use tidb_base::mysql;
+    use tidb_domain::BindInfoRow;
+    use tidb_domain::bind_info_write::{
+        BindInfoWriteSchema, encode_bind_info_record, encode_sql_index_kv, encode_time_index_kv,
+        utc_timestamp3_from_system_time,
+    };
+    use tidb_infoschema::autoid::Requirement;
+    use tidb_infoschema::infoschema_v2::{IncompatibleTableEntry, TableItem, new_data};
+    use tidb_model::{ColumnInfo, DBInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_privilege::{Handle as PrivHandle, MySQLPrivilege, UserPrivileges, UserRecord};
+    use tidb_types::field_type::new_field_type;
+
+    /// Snapshot wrapper that delegates reads to `MockStore` or injects a transient TiKV read error.
+    struct MetaSnapshot {
+        inner: Arc<dyn Snapshot>,
+        fail_err: Option<String>,
+    }
+
+    impl Getter for MetaSnapshot {
+        fn get<'a>(
+            &'a self,
+            ctx: &'a Context,
+            k: &'a Key,
+            opts: &'a [GetOption],
+        ) -> KvFuture<'a, ValueEntry> {
+            if let Some(msg) = self.fail_err.clone() {
+                return Box::pin(async move { Err(tidb_base::errors::new(msg)) });
+            }
+            self.inner.get(ctx, k, opts)
+        }
+    }
+
+    impl BatchGetter for MetaSnapshot {
+        fn batch_get<'a>(
+            &'a self,
+            ctx: &'a Context,
+            keys: &'a [Key],
+            opts: &'a [BatchGetOption],
+        ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+            if let Some(msg) = self.fail_err.clone() {
+                return Box::pin(async move { Err(tidb_base::errors::new(msg)) });
+            }
+            self.inner.batch_get(ctx, keys, opts)
+        }
+    }
+
+    impl Retriever for MetaSnapshot {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            k: &'f Key,
+            upper: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            if let Some(msg) = self.fail_err.clone() {
+                return Box::pin(async move { Err(tidb_base::errors::new(msg)) });
+            }
+            self.inner.iter(k, upper)
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            k: &'f Key,
+            lower: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            if let Some(msg) = self.fail_err.clone() {
+                return Box::pin(async move { Err(tidb_base::errors::new(msg)) });
+            }
+            self.inner.iter_reverse(k, lower)
+        }
+    }
+
+    impl Snapshot for MetaSnapshot {
+        fn set_option(&self, opt: isize, val: OptionValue) {
+            self.inner.set_option(opt, val);
+        }
+    }
+
+    struct MetaReqStore {
+        base: Arc<MockStore>,
+        fail_err: Mutex<Option<String>>,
+    }
+
+    impl Oracle for MetaReqStore {
+        fn get_timestamp_async(&self, scope: &str) -> TsFuture {
+            self.base.get_timestamp_async(scope)
+        }
+        fn get_low_resolution_timestamp_async(&self, scope: &str) -> TsFuture {
+            self.base.get_low_resolution_timestamp_async(scope)
+        }
+    }
+
+    impl Storage for MetaReqStore {
+        fn begin<'a>(&'a self, opts: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+            self.base.begin(opts)
+        }
+        fn get_snapshot(&self, ver: Version) -> Arc<dyn Snapshot> {
+            Arc::new(MetaSnapshot {
+                inner: self.base.get_snapshot(ver),
+                fail_err: self.fail_err.lock().clone(),
+            })
+        }
+        fn get_client(&self) -> Arc<dyn Client> {
+            self.base.get_client()
+        }
+        fn close(&self) -> Result<(), Error> {
+            self.base.close()
+        }
+        fn uuid(&self) -> String {
+            self.base.uuid()
+        }
+        fn current_version<'a>(&'a self, scope: &'a str) -> KvFuture<'a, Version> {
+            self.base.current_version(scope)
+        }
+        fn name(&self) -> String {
+            self.base.name()
+        }
+        fn describe(&self) -> String {
+            self.base.describe()
+        }
+        fn get_min_safe_ts(&self, scope: &str) -> u64 {
+            self.base.get_min_safe_ts(scope)
+        }
+    }
+
+    struct MetaReq(Arc<MetaReqStore>);
+    impl Requirement for MetaReq {
+        fn store(&self) -> Arc<dyn Storage> {
+            Arc::clone(&self.0) as Arc<dyn Storage>
+        }
+    }
+
+    let make_col = |id: i64, offset: isize, name: &str, tp: u8| -> Arc<ColumnInfo> {
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset,
+            field_type: new_field_type(tp),
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+
+    // Build `mysql.bind_info` schema for seeding real global bindings.
+    let bind_cols = vec![
+        make_col(1, 0, "original_sql", mysql::TypeBlob),
+        make_col(2, 1, "bind_sql", mysql::TypeBlob),
+        make_col(3, 2, "default_db", mysql::TypeBlob),
+        make_col(4, 3, "status", mysql::TypeBlob),
+        make_col(5, 4, "create_time", mysql::TypeTimestamp),
+        make_col(6, 5, "update_time", mysql::TypeTimestamp),
+        make_col(7, 6, "charset", mysql::TypeBlob),
+        make_col(8, 7, "collation", mysql::TypeBlob),
+        make_col(9, 8, "source", mysql::TypeVarchar),
+        make_col(10, 9, "sql_digest", mysql::TypeVarchar),
+        make_col(11, 10, "plan_digest", mysql::TypeVarchar),
+    ];
+    let sql_index = Arc::new(IndexInfo {
+        id: 1,
+        name: CIStr::new("sql_index"),
+        table: CIStr::new("bind_info"),
+        columns: Some(vec![
+            IndexColumn {
+                name: CIStr::new("original_sql"),
+                offset: 0,
+                length: 700,
+                use_changing_type: false,
+            },
+            IndexColumn {
+                name: CIStr::new("default_db"),
+                offset: 2,
+                length: 68,
+                use_changing_type: false,
+            },
+        ]),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let time_index = Arc::new(IndexInfo {
+        id: 2,
+        name: CIStr::new("time_index"),
+        table: CIStr::new("bind_info"),
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("update_time"),
+            offset: 5,
+            length: -1,
+            use_changing_type: false,
+        }]),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let bind_tbl = Arc::new(TableInfo {
+        id: 201,
+        dbid: 1,
+        name: CIStr::new("bind_info"),
+        columns: Some(bind_cols),
+        indices: Some(vec![sql_index, time_index]),
+        state: StatePublic,
+        version: 5,
+        max_column_id: 11,
+        ..Default::default()
+    });
+    let mut mysql_db = DBInfo {
+        id: 1,
+        name: CIStr::new("mysql"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    mysql_db.deprecated.tables = Some(vec![Arc::clone(&bind_tbl)]);
+
+    // Compatible resident table `secret_db.secret_ok`.
+    let secret_ok = Arc::new(TableInfo {
+        id: 301,
+        dbid: 2,
+        name: CIStr::new("secret_ok"),
+        columns: Some(vec![make_col(1, 0, "id", mysql::TypeLong)]),
+        state: StatePublic,
+        version: 5,
+        ..Default::default()
+    });
+    let mut secret_db = DBInfo {
+        id: 2,
+        name: CIStr::new("secret_db"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    secret_db.deprecated.tables = Some(vec![Arc::clone(&secret_ok)]);
+
+    // Set up KV stores: `store` holds `mysql.bind_info` rows, `meta_store` backs InfoSchemaV2 cold loads.
+    let store = MockStore::new(10);
+    let meta_kv = MockStore::new(10);
+    let meta_store = Arc::new(MetaReqStore {
+        base: Arc::clone(&meta_kv),
+        fail_err: Mutex::new(None),
+    });
+
+    // Encode raw TiDB meta hash entries into `meta_kv` for the two cold tables:
+    // 1. `secret_db.secret_unknown_field` (id 303): version=5 with an unknown non-zero JSON field.
+    // 2. `secret_db.secret_transient` (id 304): valid version=5 table whose read will hit injected TiKV error.
+    {
+        let st = tidb_infoschema::structure::new_structure(
+            meta_kv.get_snapshot(Version { ver: u64::MAX }),
+            b"m",
+        );
+        let unknown_field_tbl = TableInfo {
+            id: 303,
+            dbid: 2,
+            name: CIStr::new("secret_unknown_field"),
+            columns: Some(vec![make_col(1, 0, "id", mysql::TypeLong)]),
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        let mut unknown_json = unknown_field_tbl.marshal_json().unwrap();
+        assert!(unknown_json.ends_with('}'));
+        unknown_json.pop();
+        unknown_json.push_str(r#","future_visibility_flag":1}"#);
+
+        let transient_tbl = TableInfo {
+            id: 304,
+            dbid: 2,
+            name: CIStr::new("secret_transient"),
+            columns: Some(vec![make_col(1, 0, "id", mysql::TypeLong)]),
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        let transient_json = transient_tbl.marshal_json().unwrap();
+
+        let mut map = meta_kv.rows.lock();
+        map.insert(
+            st.encode_hash_data_key(b"DBs", &tidb_infoschema::meta::db_key_of(2)),
+            secret_db.marshal_json().unwrap().into_bytes(),
+        );
+        map.insert(
+            st.encode_hash_data_key(
+                &tidb_infoschema::meta::db_key_of(2),
+                &tidb_infoschema::meta::table_key_of(303),
+            ),
+            unknown_json.into_bytes(),
+        );
+        map.insert(
+            st.encode_hash_data_key(
+                &tidb_infoschema::meta::db_key_of(2),
+                &tidb_infoschema::meta::table_key_of(304),
+            ),
+            transient_json.into_bytes(),
+        );
+    }
+
+    // Build InfoSchemaV2 with `MetaReq` backing cold-table loads.
+    let data = new_data();
+    let mut is_builder = tidb_infoschema::new_builder(
+        Some(Arc::new(MetaReq(Arc::clone(&meta_store)))),
+        None,
+        Arc::clone(&data),
+    );
+    is_builder
+        .init_with_db_infos(vec![mysql_db, secret_db], Vec::new(), Vec::new(), 1)
+        .await
+        .unwrap();
+
+    // Case 1a: full-load isolated incompatible table `secret_db.secret_v6` (version 6, not in `by_name`).
+    let _ = data.record_incompatible_table(IncompatibleTableEntry {
+        db_name: "secret_db".to_owned(),
+        table_name: "secret_v6".to_owned(),
+        table_id: 302,
+        version: 6,
+        error: "unsupported table version 6".to_owned(),
+    });
+    // Case 1b: cold table `secret_db.secret_unknown_field` in `by_name`, not cached in SIEVE.
+    data.add_name_only(TableItem {
+        db_name: CIStr::new("secret_db"),
+        db_id: 2,
+        table_name: CIStr::new("secret_unknown_field"),
+        table_id: 303,
+        schema_version: 1,
+        tomb: false,
+    });
+    // Case 2: cold compatible table `secret_db.secret_transient` in `by_name`, not cached in SIEVE.
+    data.add_name_only(TableItem {
+        db_name: CIStr::new("secret_db"),
+        db_id: 2,
+        table_name: CIStr::new("secret_transient"),
+        table_id: 304,
+        schema_version: 1,
+        tomb: false,
+    });
+
+    let is: tidb_executor::glue::InfoSchemaRef = Arc::new(is_builder.build(u64::MAX).await);
+
+    let domain = Arc::new(tidb_domain::new_domain(
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>
+    ));
+    domain.info_cache().insert(Arc::clone(&is), 0);
+
+    let bind_schema = BindInfoWriteSchema::resolve(1, Arc::clone(&bind_tbl)).unwrap();
+    let seed_single_binding = |row_id: i64, tbl: &str| {
+        let mut map = store.rows.lock();
+        map.clear();
+        let ts = utc_timestamp3_from_system_time(std::time::SystemTime::now());
+        let row = BindInfoRow {
+            original_sql: format!("select * from `secret_db` . `{tbl}` where `id` = ?"),
+            bind_sql: format!(
+                "SELECT /*+ USE_INDEX({tbl}, idx_secret) */ * FROM `secret_db`.`{tbl}` WHERE `id` = 1"
+            ),
+            default_db: "secret_db".to_owned(),
+            status: "enabled".to_owned(),
+            create_time: ts,
+            update_time: ts,
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+            source: "manual".to_owned(),
+            sql_digest: format!("digest_{tbl}"),
+            plan_digest: String::new(),
+        };
+        let (rk, rv) = encode_bind_info_record(&bind_schema, &row, row_id).unwrap();
+        let (sik, siv) = encode_sql_index_kv(&bind_schema, &row, row_id).unwrap();
+        let (tik, tiv) = encode_time_index_kv(&bind_schema, &row, row_id).unwrap();
+        map.insert(rk, rv);
+        map.insert(sik, siv);
+        map.insert(tik, tiv);
+    };
+
+    // Privileges: `low_priv` has NO privileges on `secret_db`; `root` has `SelectPriv`.
+    let mut priv_snap = MySQLPrivilege::new();
+    priv_snap.add_user(UserRecord::new("%", "low_priv", mysql::PrivilegeType(0)));
+    priv_snap.add_user(UserRecord::new("%", "root", mysql::SelectPriv));
+    let priv_handle = Arc::new(PrivHandle::new(priv_snap));
+
+    let make_user_session = |user: &str| {
+        let mut s = session(&store);
+        s.set_domain(Some(Arc::clone(&domain)));
+        s.set_domain_info_schema(Arc::clone(&is));
+        s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+            user,
+            "%",
+            Arc::clone(&priv_handle),
+        ))));
+        s.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+            username: user.to_owned(),
+            hostname: "%".to_owned(),
+            ..Default::default()
+        });
+        s
+    };
+
+    let run_show_global_bindings = |user: &str| {
+        let mut s = make_user_session(user);
+        async move {
+            let stmt = parse("SHOW GLOBAL BINDINGS");
+            let mut rs = s
+                .execute_stmt(stmt, "SHOW GLOBAL BINDINGS")
+                .await?
+                .expect("SHOW GLOBAL BINDINGS must return a result set");
+            let mut chk = rs.new_chunk()?;
+            let mut rows = Vec::new();
+            loop {
+                rs.next(&mut s, &mut chk).await?;
+                if chk.num_rows() == 0 {
+                    break;
+                }
+                for r in 0..chk.num_rows() {
+                    rows.push(String::from_utf8_lossy(chk.get_row(r).get_string(1)).into_owned());
+                }
+            }
+            let _ = rs.close(&mut s).await;
+            Ok::<Vec<String>, Error>(rows)
+        }
+    };
+
+    // Control 1: compatible table `secret_ok` — hidden from `low_priv`, visible to `root`.
+    seed_single_binding(1, "secret_ok");
+    domain.reload_bind_info().await.unwrap();
+    let rows_low = run_show_global_bindings("low_priv").await.unwrap();
+    assert!(
+        rows_low.is_empty(),
+        "control: low_priv must not see binding for compatible secret_ok, got {rows_low:?}"
+    );
+    let rows_root = run_show_global_bindings("root").await.unwrap();
+    assert_eq!(
+        rows_root.len(),
+        1,
+        "control: root must see secret_ok binding"
+    );
+
+    // Control 2: genuinely dropped/nonexistent table — VisibleChecker allows absent tables.
+    seed_single_binding(2, "dropped_tbl");
+    domain.reload_bind_info().await.unwrap();
+    let rows_dropped = run_show_global_bindings("low_priv").await.unwrap();
+    assert_eq!(
+        rows_dropped.len(),
+        1,
+        "control: binding referencing non-existent table stays visible"
+    );
+
+    // Trigger 1a: full-load isolated incompatible table (`version = 6`): falls through to
+    // SelectPriv check -> `low_priv` gets 0 rows (no error leaking table name), `root` gets 1 row.
+    seed_single_binding(3, "secret_v6");
+    domain.reload_bind_info().await.unwrap();
+    let rows_v6_low = run_show_global_bindings("low_priv").await.unwrap();
+    assert!(
+        rows_v6_low.is_empty(),
+        "low_priv must NOT see binding for incompatible version-6 table, got {rows_v6_low:?}"
+    );
+    let rows_v6_root = run_show_global_bindings("root").await.unwrap();
+    assert_eq!(
+        rows_v6_root.len(),
+        1,
+        "root must still see secret_v6 binding"
+    );
+
+    // Trigger 1b: cold table with `version = 5` + unknown non-zero JSON field: falls through to
+    // SelectPriv check -> `low_priv` gets 0 rows (no error leaking table name), `root` gets 1 row.
+    seed_single_binding(4, "secret_unknown_field");
+    domain.reload_bind_info().await.unwrap();
+    let rows_unknown_low = run_show_global_bindings("low_priv").await.unwrap();
+    assert!(
+        rows_unknown_low.is_empty(),
+        "low_priv must NOT see binding for cold table with unknown JSON field, got {rows_unknown_low:?}"
+    );
+    let rows_unknown_root = run_show_global_bindings("root").await.unwrap();
+    assert_eq!(
+        rows_unknown_root.len(),
+        1,
+        "root must still see secret_unknown_field binding"
+    );
+
+    // Trigger 2: transient storage read error on cold compatible table: falls through to
+    // SelectPriv check -> `low_priv` gets 0 rows, `root` still sees its binding.
+    seed_single_binding(5, "secret_transient");
+    domain.reload_bind_info().await.unwrap();
+    *meta_store.fail_err.lock() = Some("injected tikv transient rpc timeout".to_owned());
+    let rows_transient_low = run_show_global_bindings("low_priv").await.unwrap();
+    assert!(
+        rows_transient_low.is_empty(),
+        "low_priv must NOT see binding on transient storage error, got {rows_transient_low:?}"
+    );
+    let rows_transient_root = run_show_global_bindings("root").await.unwrap();
+    assert_eq!(
+        rows_transient_root.len(),
+        1,
+        "root must still see secret_transient binding on transient storage error"
+    );
+    *meta_store.fail_err.lock() = None;
+
+    // Once transient error clears, normal SelectPriv check continues to hold.
+    let rows_recovered_low = run_show_global_bindings("low_priv").await.unwrap();
+    assert!(
+        rows_recovered_low.is_empty(),
+        "after transient error clears, low_priv must not see secret_transient binding"
+    );
+    let rows_recovered_root = run_show_global_bindings("root").await.unwrap();
+    assert_eq!(rows_recovered_root.len(), 1);
+}
+
+#[tokio::test]
 async fn strict_decode_and_1105_propagation_across_show_is_ddl_and_domain() {
     use tidb_base::incompatible_metadata::is_incompatible_metadata;
     use tidb_base::mysql;

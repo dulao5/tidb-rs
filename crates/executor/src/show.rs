@@ -223,7 +223,7 @@ struct VisibleChecker<'a> {
 }
 
 impl VisibleChecker<'_> {
-    // go: visibleChecker.Enter L2 (walks pre-collected `*ast.TableName` nodes from `collect_table_names_checked`, which already honors Go's `skipChildren = true` on `TableName`)
+    // go: visibleChecker.Enter L2 (walks pre-collected `*ast.TableName` nodes from `collect_table_names_checked`, which already honors Go's `skipChildren = true` on `TableName`; only genuine ErrTableNotExists skips SelectPriv, while other metadata/storage lookup errors fall through to the SelectPriv check)
     async fn enter(&mut self, schema_l: &str, name_l: &str) -> bool {
         let schema = if schema_l.is_empty() {
             self.default_db
@@ -233,10 +233,11 @@ impl VisibleChecker<'_> {
         let Some(is) = self.is else {
             return true;
         };
-        if !is
-            .table_exists(&CIStr::new(schema), &CIStr::new(name_l))
-            .await
-        {
+        if matches!(
+            is.table_exists_checked(&CIStr::new(schema), &CIStr::new(name_l))
+                .await,
+            Ok(false)
+        ) {
             return true;
         }
         if let Some(manager) = self.manager

@@ -2307,6 +2307,17 @@ impl InfoSchemaV2 {
             .is_ok()
     }
 
+    /// Checked variant of [`Self::table_exists`]: returns `Ok(false)` ONLY on genuine
+    /// `ErrTableNotExists`, propagating incompatible metadata (`1105`) and transient storage
+    /// errors so security-sensitive callers fail closed instead of treating errors as absence.
+    pub async fn table_exists_checked(&self, schema: &CIStr, table: &CIStr) -> Result<bool, Error> {
+        match self.table_by_name(Ctx::background(), schema, table).await {
+            Ok(_) => Ok(true),
+            Err(err) if ErrTableNotExists.equal(&err) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     // go: infoschemaV2.SchemaByID L1 [M-MAPORDER]
     pub fn schema_by_id(&self, id: i64) -> Option<Arc<DBInfo>> {
         if autoid::is_mem_schema_id(id) {
@@ -3683,6 +3694,172 @@ mod tests {
         assert_eq!(recorded[1].internal, Some(true));
         assert_eq!(recorded[1].source_type.as_deref(), Some("others"));
         assert_eq!(recorded[1].timeout_ms, Some(1000));
+    }
+
+    #[test]
+    fn table_exists_checked_distinguishes_absence_from_metadata_and_storage_errors() {
+        use crate::table::mock_table_from_meta;
+
+        struct FailingSnap(String);
+        impl Getter for FailingSnap {
+            fn get<'a>(
+                &'a self,
+                _: &'a KvContext,
+                _: &'a Key,
+                _: &'a [GetOption],
+            ) -> KvFuture<'a, ValueEntry> {
+                let msg = self.0.clone();
+                Box::pin(async move { Err(tidb_base::errors::new(msg)) })
+            }
+        }
+        impl BatchGetter for FailingSnap {
+            fn batch_get<'a>(
+                &'a self,
+                _: &'a KvContext,
+                _: &'a [Key],
+                _: &'a [BatchGetOption],
+            ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+                let msg = self.0.clone();
+                Box::pin(async move { Err(tidb_base::errors::new(msg)) })
+            }
+        }
+        impl Retriever for FailingSnap {
+            fn iter<'a: 'f, 'f>(
+                &'a self,
+                _: &'f Key,
+                _: &'f Key,
+            ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+                let msg = self.0.clone();
+                Box::pin(async move { Err(tidb_base::errors::new(msg)) })
+            }
+            fn iter_reverse<'a: 'f, 'f>(
+                &'a self,
+                _: &'f Key,
+                _: &'f Key,
+            ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+                let msg = self.0.clone();
+                Box::pin(async move { Err(tidb_base::errors::new(msg)) })
+            }
+        }
+        impl Snapshot for FailingSnap {
+            fn set_option(&self, _: isize, _: OptionValue) {}
+        }
+
+        struct FailingStore(String);
+        impl Storage for FailingStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                unreachable!()
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                Arc::new(FailingSnap(self.0.clone()))
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unreachable!()
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "failing".into()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "failing".into()
+            }
+            fn describe(&self) -> String {
+                "failing".into()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+        }
+        struct FailingReq(Arc<FailingStore>);
+        impl Requirement for FailingReq {
+            fn store(&self) -> Arc<dyn Storage> {
+                Arc::clone(&self.0) as Arc<dyn Storage>
+            }
+        }
+
+        let data = new_data();
+        let db = DBInfo {
+            id: 10,
+            name: ci("test"),
+            ..Default::default()
+        };
+        data.add_db(1, db);
+        let ok_tbl = TableInfo {
+            id: 11,
+            dbid: 10,
+            name: ci("ok_tbl"),
+            state: tidb_model::StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        data.add(
+            TableItem {
+                db_name: ci("test"),
+                db_id: 10,
+                table_name: ci("ok_tbl"),
+                table_id: 11,
+                schema_version: 1,
+                tomb: false,
+            },
+            mock_table_from_meta(Arc::new(ok_tbl)).unwrap(),
+        );
+        let _ = data.record_incompatible_table(IncompatibleTableEntry {
+            table_id: 12,
+            db_name: "test".to_owned(),
+            table_name: "incompat_tbl".to_owned(),
+            version: 6,
+            error: "unsupported table version 6".to_owned(),
+        });
+        data.add_name_only(TableItem {
+            db_name: ci("test"),
+            db_id: 10,
+            table_name: ci("cold_tbl"),
+            table_id: 13,
+            schema_version: 1,
+            tomb: false,
+        });
+
+        let store = Arc::new(FailingStore("injected storage timeout".to_owned()));
+        let mut is = new_info_schema_v2(Some(Arc::new(FailingReq(store))), None, Arc::clone(&data));
+        Arc::make_mut(&mut is.misc).schema_meta_version = 1;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            assert!(
+                is.table_exists_checked(&ci("test"), &ci("ok_tbl"))
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !is.table_exists_checked(&ci("test"), &ci("missing_tbl"))
+                    .await
+                    .unwrap()
+            );
+            let err_incompat = is
+                .table_exists_checked(&ci("test"), &ci("incompat_tbl"))
+                .await
+                .unwrap_err();
+            assert!(
+                tidb_base::incompatible_metadata::is_incompatible_metadata(&err_incompat),
+                "expected 1105 incompatible metadata error, got {err_incompat:?}"
+            );
+            let err_storage = is
+                .table_exists_checked(&ci("test"), &ci("cold_tbl"))
+                .await
+                .unwrap_err();
+            assert!(
+                err_storage.to_string().contains("injected storage timeout"),
+                "expected propagated storage error, got {err_storage:?}"
+            );
+        });
     }
 
     #[test]
