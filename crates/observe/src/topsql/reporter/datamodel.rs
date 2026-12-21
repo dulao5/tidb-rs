@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 use protobuf::RepeatedField;
 use tidb_sessionctx::topsql_state;
 
+use super::datasink::SqlMetaItem;
 use super::metrics::reporter_metrics;
 use crate::topsql::collector::SqlCpuTimeRecord;
 use crate::topsql::stmtstats::{KvStatementStatsItem, StatementStatsItem};
@@ -569,7 +570,7 @@ impl CpuRecords {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SqlMetaEntry {
-    pub normalized_sql: String,
+    pub normalized_sql: Vec<u8>,
     pub is_internal: bool,
 }
 
@@ -742,9 +743,9 @@ pub(crate) fn new_normalized_sql_map() -> NormalizedSqlMap {
 
 impl NormalizedSqlMap {
     /// Registers `(sql_digest, normalized_sql, is_internal)` unless `MaxCollect` is reached
-    /// (Go `normalizedSQLMap.register`). Allocates `String` only when inserting a new key.
+    /// (Go `normalizedSQLMap.register`). Allocates `Vec<u8>` only when inserting a new key.
     // go: normalizedSQLMap.register L1
-    pub(crate) fn register(&self, sql_digest: &[u8], normalized_sql: &str, is_internal: bool) {
+    pub(crate) fn register(&self, sql_digest: &[u8], normalized_sql: &[u8], is_internal: bool) {
         let table = self.data.load();
         if table.len.load(Ordering::Relaxed)
             >= topsql_state::TopSQLMaxCollect.load(Ordering::Relaxed)
@@ -753,7 +754,7 @@ impl NormalizedSqlMap {
             return;
         }
         table.load_or_store(sql_digest, || SqlMetaEntry {
-            normalized_sql: normalized_sql.to_owned(),
+            normalized_sql: normalized_sql.to_vec(),
             is_internal,
         });
     }
@@ -768,19 +769,20 @@ impl NormalizedSqlMap {
         }
     }
 
-    /// Converts all entries to `Vec<tipb::SqlMeta>` (Go `normalizedSQLMap.toProto`).
+    /// Converts all entries to `Vec<SqlMetaItem>` (Go `normalizedSQLMap.toProto`).
     /// `keyspace_name` (field 4) stays empty (N11 API v1-only).
     // go: normalizedSQLMap.toProto L1
-    pub(crate) fn to_proto(&self) -> Vec<tipb::SqlMeta> {
+    pub(crate) fn to_proto(&self) -> Vec<SqlMetaItem> {
         let table = self.data.load();
         let cap = usize::try_from(table.len.load(Ordering::Relaxed)).unwrap_or(0);
         let mut metas = Vec::with_capacity(cap);
         table.for_each(|digest, meta| {
-            let mut pb = tipb::SqlMeta::new();
-            pb.set_sql_digest(digest.to_vec());
-            pb.set_normalized_sql(meta.normalized_sql.clone());
-            pb.set_is_internal_sql(meta.is_internal);
-            metas.push(pb);
+            metas.push(SqlMetaItem {
+                sql_digest: digest.to_vec(),
+                normalized_sql: meta.normalized_sql.clone(),
+                is_internal_sql: meta.is_internal,
+                keyspace_name: Vec::new(),
+            });
         });
         metas
     }

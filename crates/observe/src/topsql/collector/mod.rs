@@ -2,6 +2,8 @@
 
 pub mod cpu;
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,9 +54,17 @@ pub trait CpuCollectorController: Send + Sync {
     // glue: CpuCollectorController start_on
     fn start_on(&self, handle: &Handle);
 
-    /// Stops the collector.
+    /// Stops the collector and waits for its loop to exit.
     // glue: CpuCollectorController stop
     fn stop(&self);
+
+    /// Async counterpart to [`Self::stop`] that awaits full collector loop exit.
+    // glue: CpuCollectorController async shutdown
+    fn stop_async(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.stop();
+        })
+    }
 
     /// Binds a [`ProcessCpuTimeUpdater`].
     // glue: CpuCollectorController set_process_cpu_updater

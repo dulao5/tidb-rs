@@ -54,9 +54,17 @@ pub trait TopSqlReporter: CpuCollector + StmtStatsCollector + Send + Sync {
     // glue: TopSqlReporter trait method
     fn start(&self);
 
-    /// Registers a normalized SQL text for `sql_digest`.
+    /// Starts the reporter background workers on an explicit Tokio runtime handle
+    /// (typically `ControlRuntime`).
+    // glue: ControlRuntime handle injection on TopSqlReporter trait
+    fn start_on(&self, handle: &Handle) {
+        let _ = handle;
+        self.start();
+    }
+
+    /// Registers a normalized SQL byte slice for `sql_digest`.
     // glue: TopSqlReporter trait method
-    fn register_sql(&self, sql_digest: &[u8], normalized_sql: &str, is_internal: bool);
+    fn register_sql(&self, sql_digest: &[u8], normalized_sql: &[u8], is_internal: bool);
 
     /// Registers a normalized plan for `plan_digest`.
     // glue: TopSqlReporter trait method
@@ -259,9 +267,9 @@ impl RemoteTopSqlReporter {
         }
     }
 
-    /// Registers a normalized SQL string under `sql_digest`.
+    /// Registers a normalized SQL byte slice under `sql_digest`.
     // go: RemoteTopSQLReporter.RegisterSQL L1
-    pub fn register_sql(&self, sql_digest: &[u8], normalized_sql: &str, is_internal: bool) {
+    pub fn register_sql(&self, sql_digest: &[u8], normalized_sql: &[u8], is_internal: bool) {
         self.inner
             .normalized_sql_map
             .register(sql_digest, normalized_sql, is_internal);
@@ -296,8 +304,9 @@ impl RemoteTopSqlReporter {
     pub async fn close_async(&self) {
         self.inner.closed.store(true, Ordering::SeqCst);
         let _ = self.inner.stop_tx.send(true);
-        if let Some(collector) = self.inner.cpu_collector.lock().clone() {
-            collector.stop();
+        let collector = self.inner.cpu_collector.lock().clone();
+        if let Some(collector) = collector {
+            collector.stop_async().await;
         }
         let handles = self.inner.worker_handles.lock().take();
         if let Some(handles) = handles {
@@ -619,8 +628,13 @@ impl TopSqlReporter for RemoteTopSqlReporter {
         RemoteTopSqlReporter::start(self);
     }
 
+    // glue: TopSqlReporter trait impl for ControlRuntime handle injection
+    fn start_on(&self, handle: &Handle) {
+        RemoteTopSqlReporter::start_on(self, handle);
+    }
+
     // glue: TopSqlReporter trait impl
-    fn register_sql(&self, sql_digest: &[u8], normalized_sql: &str, is_internal: bool) {
+    fn register_sql(&self, sql_digest: &[u8], normalized_sql: &[u8], is_internal: bool) {
         RemoteTopSqlReporter::register_sql(self, sql_digest, normalized_sql, is_internal);
     }
 
