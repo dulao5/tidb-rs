@@ -472,7 +472,7 @@ fn build(ctx: &mut PlanCtx<'_>, v: &Value) -> PlanId {
     let mut node: Box<dyn LogicalPlan> = match v["tp"].as_str().unwrap() {
         "DataSource" => {
             let tbl = table_of(&v["tbl"]);
-            let cols = v["cols"]
+            let cols: Vec<_> = v["cols"]
                 .as_array()
                 .unwrap()
                 .iter()

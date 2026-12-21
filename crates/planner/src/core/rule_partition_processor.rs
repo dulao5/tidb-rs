@@ -49,7 +49,6 @@ use tidb_types::compare::compare_int;
 use tidb_types::convert::integer_signed_lower_bound;
 use tidb_types::datum::{Datum, KindInt64, KindMysqlTime, KindNull, KindString, KindUint64};
 use tidb_types::errors::ErrOverflow;
-use tidb_types::field_name::NameSlice;
 use tidb_types::field_type::new_field_type;
 use tipb::ScalarFuncSig;
 
@@ -88,7 +87,7 @@ fn generate_hash_partition_expr(
     ctx: &PlanCtx<'_>,
     pi: &PartitionInfo,
     columns: &[Arc<Column>],
-    names: &NameSlice,
+    names: &[Arc<tidb_types::field_name::FieldName>],
 ) -> Result<ExprRef, Error> {
     let schema = new_schema(columns.to_vec());
     // Match Go's PlanID increment (`rule_partition_processor.go:140`).
@@ -132,7 +131,7 @@ impl PartitionProcessor {
         partition_names: &[CIStr],
         columns: &[Arc<Column>],
         conds: &[ExprRef],
-        names: &NameSlice,
+        names: &[Arc<tidb_types::field_name::FieldName>],
     ) -> Result<Vec<isize>, Error> {
         let pi = tbl.meta().get_partition_info().expect("partitioned table");
         let defs = pi.definitions.as_deref().unwrap_or(&[]);
@@ -249,7 +248,7 @@ impl PartitionProcessor {
         partition_names: &[CIStr],
         columns: &[Arc<Column>],
         conds: &[ExprRef],
-        _names: &NameSlice,
+        _names: &[Arc<tidb_types::field_name::FieldName>],
     ) -> Result<Vec<isize>, Error> {
         let pi = tbl.meta().get_partition_info().expect("partitioned table");
         let defs = pi.definitions.as_deref().unwrap_or(&[]);
@@ -363,7 +362,7 @@ impl PartitionProcessor {
         partition_names: &[CIStr],
         columns: &[Arc<Column>],
         conds: &[ExprRef],
-        names: &NameSlice,
+        names: &[Arc<tidb_types::field_name::FieldName>],
         part_type: PartitionType,
     ) -> Result<Vec<isize>, Error> {
         if part_type == PartitionTypeHash {
@@ -381,7 +380,7 @@ impl PartitionProcessor {
         partition_names: &[CIStr],
         conds: &[ExprRef],
         columns: &[Arc<Column>],
-        names: &NameSlice,
+        names: &[Arc<tidb_types::field_name::FieldName>],
     ) -> Result<Vec<isize>, Error> {
         let pi = tbl.meta().get_partition_info().expect("partitioned table");
         let defs = pi.definitions.as_deref().unwrap_or(&[]);
@@ -437,7 +436,7 @@ impl PartitionProcessor {
         partition_names: &[CIStr],
         conds: &[ExprRef],
         columns: &[Arc<Column>],
-        names: &NameSlice,
+        names: &[Arc<tidb_types::field_name::FieldName>],
     ) -> Result<Vec<isize>, Error> {
         self.find_used_partitions(ctx, tbl, partition_names, conds, columns, names)
     }
@@ -991,7 +990,7 @@ impl PartitionProcessor {
         tbl: &dyn PartitionedTable,
         conds: &[ExprRef],
         columns: &[Arc<Column>],
-        names: &NameSlice,
+        names: &[Arc<tidb_types::field_name::FieldName>],
     ) -> Result<PartitionRangeOR, Error> {
         let Some(part_expr) = tbl.partition_expr()? else {
             return Ok(full_range(pi.definitions.as_deref().unwrap_or(&[]).len()));
@@ -1078,7 +1077,7 @@ type PartitionByFnCol = (Option<Arc<Column>>, Option<ScalarFunction>, MonotoneMo
 fn make_partition_by_fn_col(
     sctx: &PlanCtx<'_>,
     columns: &[Arc<Column>],
-    names: &NameSlice,
+    names: &[Arc<tidb_types::field_name::FieldName>],
     partition_expr: &str,
 ) -> Result<PartitionByFnCol, Error> {
     let mut monotonous = MonotoneMode::Invalid;

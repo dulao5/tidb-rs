@@ -171,6 +171,7 @@ fn clone_data_source(ctx: &mut PlanCtx<'_>, ds_id: PlanId) -> PlanId {
         handle_cols,
         un_mutable_handle_cols,
         tbl_cols,
+        cached_part_names: std::sync::OnceLock::new(),
         tbl_cols_by_id,
         common_handle_cols,
         common_handle_lens,

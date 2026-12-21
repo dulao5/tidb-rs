@@ -59,17 +59,17 @@ impl Schema {
     }
 
     /// Clone copies the total schema.
+    ///
+    /// Rust `Column` mutations inside a `Schema` go through `Arc::make_mut`, so sharing
+    /// `Arc<Column>` here (copy-on-write) preserves Go's deep-copy isolation without
+    /// duplicating every column and `FieldType` on wide schemas (`rs-native-opt`).
     // go: Schema.Clone L1
     pub fn clone_schema(&self) -> Schema {
-        let cols: Vec<Arc<Column>> = self
-            .columns
-            .iter()
-            .map(|col| Arc::new((**col).clone()))
-            .collect();
-        let keys: Vec<KeyInfo> = self.keys.iter().map(key_info_clone).collect();
-        let mut schema = new_schema(cols);
-        schema.set_keys(keys);
-        schema
+        Schema {
+            columns: self.columns.clone(),
+            keys: self.keys.clone(),
+            unique_keys: Vec::new(),
+        }
     }
 
     /// Equal checks if two schemas are equal.
@@ -342,11 +342,20 @@ pub fn get_used_list(
     used_cols: &[Arc<Column>],
     schema: &Schema,
 ) -> Vec<bool> {
-    let tmp_schema = new_schema(used_cols.to_vec());
+    let uid_set: Option<std::collections::HashSet<i64>> = (used_cols.len() >= 16).then(|| {
+        let mut s = std::collections::HashSet::with_capacity(used_cols.len());
+        for c in used_cols {
+            s.insert(c.unique_id);
+        }
+        s
+    });
     let mut used = vec![false; schema.len()];
     for (i, col) in schema.columns.iter().enumerate() {
         if !used[i] {
-            used[i] = tmp_schema.contains(col);
+            used[i] = match &uid_set {
+                Some(s) => s.contains(&col.unique_id),
+                None => used_cols.iter().any(|c| c.unique_id == col.unique_id),
+            };
 
             // When cols are a generated expression col, compare them in terms of virtual expr.
             if let Some(ve) = &col.virtual_expr

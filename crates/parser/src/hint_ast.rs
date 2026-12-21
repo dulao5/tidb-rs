@@ -124,6 +124,7 @@ pub fn flatten_leading_list(list: &LeadingList) -> Vec<HintTable> {
 struct HintRestoreFmt {
     default_flags: bool,
     without_schema: bool,
+    uppercase_keywords: bool,
 }
 
 impl HintRestoreFmt {
@@ -148,7 +149,7 @@ impl HintRestoreFmt {
     }
 
     fn write_keyword(self, out: &mut String, s: &str) {
-        if self.default_flags {
+        if self.uppercase_keywords {
             out.push_str(&s.to_uppercase());
         } else {
             out.push_str(s);
@@ -166,6 +167,7 @@ impl HintTable {
             HintRestoreFmt {
                 default_flags: true,
                 without_schema,
+                uppercase_keywords: true,
             },
         );
     }
@@ -214,6 +216,7 @@ impl LeadingList {
             HintRestoreFmt {
                 default_flags: true,
                 without_schema,
+                uppercase_keywords: true,
             },
         );
     }
@@ -307,6 +310,21 @@ impl TableOptimizerHint {
             HintRestoreFmt {
                 default_flags: false,
                 without_schema: false,
+                uppercase_keywords: false,
+            },
+        );
+    }
+
+    /// Restore `TableOptimizerHint` with Go's non-prepared plan cache flags
+    /// (`RestoreNameBackQuotes | RestoreStringSingleQuotes`, preserving original keyword case).
+    // glue: TableOptimizerHint.Restore under RestoreForNonPrepPlanCache flags
+    pub(crate) fn restore_for_non_prep(&self, out: &mut String) {
+        self.restore_fmt(
+            out,
+            HintRestoreFmt {
+                default_flags: true,
+                without_schema: false,
+                uppercase_keywords: false,
             },
         );
     }
@@ -320,6 +338,7 @@ impl TableOptimizerHint {
             HintRestoreFmt {
                 default_flags: true,
                 without_schema,
+                uppercase_keywords: true,
             },
         );
     }

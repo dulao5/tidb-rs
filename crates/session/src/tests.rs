@@ -10950,20 +10950,35 @@ fn d161_set_process_info_carryover_reset_rules_in_place_and_cow() {
 /// exercising both in-place `Arc::get_mut` and COW paths without torn reads or panics.
 #[test]
 fn d161_process_info_slot_concurrent_in_place_and_cow_stress() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, SystemTime};
 
     let store = MockStore::new(10);
     let mut s = session(&store);
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    // Publish an initial ProcessInfo before starting readers so `load_full()` is never `None`.
+    s.set_process_info(
+        "SELECT k FROM tc WHERE id = ?",
+        base,
+        tidb_base::mysql::ComStmtExecute,
+        0,
+    );
     let slot = s.process_info_slot();
+    const NUM_READERS: usize = 4;
+    let start_barrier = Arc::new(Barrier::new(NUM_READERS + 1));
+    let readers_started_reading = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicBool::new(false));
-    let mut readers = Vec::new();
-    for _ in 0..4 {
+    let mut readers = Vec::with_capacity(NUM_READERS);
+    for _ in 0..NUM_READERS {
         let sl = Arc::clone(&slot);
+        let barrier = Arc::clone(&start_barrier);
+        let started = Arc::clone(&readers_started_reading);
         let d = Arc::clone(&done);
         readers.push(std::thread::spawn(move || {
+            barrier.wait();
             let mut seen = 0usize;
-            while !d.load(Ordering::Acquire) {
+            loop {
                 if let Some(pi) = sl.load_full() {
                     assert!(
                         pi.info.is_empty() || pi.info.starts_with("SELECT "),
@@ -10971,30 +10986,49 @@ fn d161_process_info_slot_concurrent_in_place_and_cow_stress() {
                         pi.info
                     );
                     seen += 1;
+                    if seen == 1 {
+                        started.fetch_add(1, Ordering::Release);
+                    }
+                }
+                if seen >= 1 && d.load(Ordering::Acquire) {
+                    break;
                 }
             }
             seen
         }));
     }
 
-    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    for i in 0..4_000u64 {
+    start_barrier.wait();
+    let mut i = 0u64;
+    while i < 4_000 || readers_started_reading.load(Ordering::Acquire) < NUM_READERS {
         s.vars_mut().state.txn_ctx.start_ts = (i / 10) + 1;
-        let sql = if i % 2 == 0 {
+        let sql = if i.is_multiple_of(2) {
             "SELECT k FROM tc WHERE id = ?"
         } else {
             ""
         };
-        let cmd = if i % 2 == 0 {
+        let cmd = if i.is_multiple_of(2) {
             tidb_base::mysql::ComStmtExecute
         } else {
             tidb_base::mysql::ComSleep
         };
         s.set_process_info(sql, base + Duration::from_millis(i), cmd, i % 100);
+        if i >= 4_000 {
+            std::thread::yield_now();
+        }
+        i += 1;
     }
     done.store(true, Ordering::Release);
-    let total_reads: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
-    assert!(total_reads > 0);
+    let mut total_reads = 0usize;
+    for h in readers {
+        let seen = h.join().unwrap();
+        assert!(
+            seen > 0,
+            "every reader thread must observe at least one read"
+        );
+        total_reads += seen;
+    }
+    assert!(total_reads >= NUM_READERS);
 }
 
 /// D13.2 Slice 3 (Decision 3A): `ADMIN RELOAD BINDINGS` refreshes `Domain::bind_info_cache()`

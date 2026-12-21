@@ -206,7 +206,7 @@ pub fn go_utf8_replace_per_byte(bytes: &[u8]) -> String {
 pub const TABLE_STATS: &str = token_map::BUILD_REPORT;
 pub use ctx::{Diagnostic, ScanPos};
 pub use hint_parser::{Pos, parse_hint};
-pub use restore::restore_window_spec_raw;
+pub use restore::{restore_for_non_prep_plan_cache, restore_window_spec_raw};
 pub use span::Span;
 pub use tidb_base::mysql::SQLMode;
 

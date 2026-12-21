@@ -674,7 +674,7 @@ fn index_reader_seal_hash_heap_size_rebuild_and_cacheable() {
         idx_cols: vec![Arc::clone(&k_col)],
         idx_col_lens: vec![UnspecifiedLength],
         access_condition: vec![ge, le],
-        columns: tbl.columns.clone().unwrap(),
+        columns: tbl.columns.clone().unwrap().into(),
         ranges: vec![r1.clone()],
         range_info: "[1,10]".to_owned(),
         ..Default::default()
@@ -773,7 +773,7 @@ fn index_reader_seal_hash_heap_size_rebuild_and_cacheable() {
         idx_cols: vec![Arc::clone(&k_col)],
         idx_col_lens: vec![UnspecifiedLength],
         access_condition: vec![Arc::clone(&or_cond)],
-        columns: tbl.columns.clone().unwrap(),
+        columns: tbl.columns.clone().unwrap().into(),
         ranges: vec![r1.clone()],
         group_by_col_idxs: vec![0],
         ..Default::default()
@@ -825,7 +825,7 @@ fn index_reader_seal_hash_heap_size_rebuild_and_cacheable() {
     .unwrap();
     let mut ts_grp = PhysicalTableScan {
         table: Arc::clone(&tbl),
-        columns: tbl.columns.clone().unwrap(),
+        columns: tbl.columns.clone().unwrap().into(),
         access_condition: vec![pk_or],
         ranges: vec![r1],
         group_by_col_idxs: vec![0],
@@ -994,7 +994,7 @@ fn index_lookup_reader_seal_paging_hash_heap_size_and_rebuild() {
             idx_cols: vec![Arc::clone(&k_col)],
             idx_col_lens: vec![UnspecifiedLength],
             access_condition: vec![Arc::clone(&ge), Arc::clone(&le)],
-            columns: tbl.columns.clone().unwrap(),
+            columns: tbl.columns.clone().unwrap().into(),
             ranges: vec![r1.clone()],
             data_source_schema: Some(new_schema(vec![Arc::clone(&k_col), Arc::clone(&id_col)])),
             ..Default::default()
@@ -1007,8 +1007,8 @@ fn index_lookup_reader_seal_paging_hash_heap_size_and_rebuild() {
         })));
         let mut ts = PhysicalTableScan {
             table: Arc::clone(&tbl),
-            columns: tbl.columns.clone().unwrap(),
-            tbl_cols: vec![Arc::clone(&id_col), Arc::clone(&k_col), Arc::clone(&c_col)],
+            columns: tbl.columns.clone().unwrap().into(),
+            tbl_cols: vec![Arc::clone(&id_col), Arc::clone(&k_col), Arc::clone(&c_col)].into(),
             ..Default::default()
         }
         .init(&ctx, 0);

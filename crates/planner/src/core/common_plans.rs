@@ -3069,8 +3069,8 @@ mod runtime_info_tests {
         });
         let mut ts = PhysicalTableScan {
             table: Arc::clone(&tbl),
-            columns: vec![col_info],
-            tbl_cols: vec![col],
+            columns: vec![col_info].into(),
+            tbl_cols: vec![col].into(),
             db_name: CIStr::new("test"),
             store_type: TiKV,
             tbl_col_hists: Some(Arc::new(HistColl::default())),

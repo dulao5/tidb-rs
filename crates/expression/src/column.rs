@@ -381,12 +381,37 @@ impl Default for Column {
 }
 
 /// The `ret_type` of `Column::default()` (Go's nil `RetType` is a default `FieldType`, spec
-/// §4): one shared value, so a default column allocates no type.
-// glue: shared default FieldType of Column::default (N13 §8)
+/// §4): one per-thread shared value, avoiding both per-column heap allocation and cross-core
+/// atomic refcount contention on a single global `Arc<FieldType>`.
+// glue: thread-local default FieldType of Column::default (N13 §8, rs-native-opt)
 pub(crate) fn default_ret_type() -> Arc<FieldType> {
-    static DEFAULT: std::sync::LazyLock<Arc<FieldType>> =
-        std::sync::LazyLock::new(|| Arc::new(FieldType::default()));
-    Arc::clone(&DEFAULT)
+    thread_local! {
+        static DEFAULT: Arc<FieldType> = Arc::new(FieldType::default());
+    }
+    DEFAULT.with(Arc::clone)
+}
+
+impl Column {
+    /// Constructs a default `Column` with the given `ret_type`, avoiding cloning and immediately
+    /// dropping the placeholder `default_ret_type()` `Arc`.
+    // glue: fast constructor avoiding throwaway default_ret_type Arc clone/drop (rs-native-opt)
+    pub fn with_ret_type(ret_type: Arc<FieldType>) -> Column {
+        Column {
+            ret_type,
+            id: 0,
+            unique_id: 0,
+            index: 0,
+            hashcode: OnceLock::new(),
+            virtual_expr: None,
+            orig_name: String::new(),
+            is_hidden: false,
+            is_prefix: false,
+            in_operand: false,
+            collation_info: CollationInfo::default(),
+            correlated_col_unique_id: 0,
+            ptr_identity: 0,
+        }
+    }
 }
 
 #[allow(non_upper_case_globals)]
