@@ -4,11 +4,23 @@
 //! A statement whose plan is a sort over the mock plan of `tidb_executor::testutil` runs
 //! through the session (`runStmt`, the record set, `Close`) on an instrumented runtime. The
 //! sort takes its parallel path, so the mock's `Next` runs inside the sort's fetcher task,
-//! and each `Next` that returns a row does a long busy loop ([`MockWork`]): with time-sliced
-//! checkpoints, or with none.
+//! and each `Next` that returns a row does some work ([`MockWork`]): a long busy loop with
+//! time-sliced checkpoints or with none, or a blocking call.
 //!
-//! The stall count is process-wide: no other test of this crate runs tasks on an
-//! instrumented runtime, and the three runs below are one test, so they do not overlap.
+//! The stall count is process-wide: the other tests of this crate that run tasks on an
+//! instrumented runtime set a 60 s stall threshold, so they never count a stall, and the
+//! runs below are one test, so they do not overlap.
+//!
+//! A run whose stalls must be zero comes after an unmeasured run of the same statement
+//! ([`warm_up`]), with and without the pool, in each topology (#1333). The first run of a
+//! code path in a process pages the test binary's code in: a page that is not in the page
+//! cache is read from disk in a major page fault, and the thread sleeps in the fault, which
+//! the stall classifier counts as a voluntary context switch, i.e. `blocked`. The first
+//! statement of a cold binary takes ~100 major faults in one poll (the first one on the
+//! no-steal runtime ~20 more), so on a CI runner, whose page cache does not hold every debug
+//! test binary and whose disk is busy, that poll can pass the threshold although the code
+//! blocks nowhere. A missing checkpoint or a blocking call stalls on every run, so the
+//! measured runs still see it.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
@@ -20,6 +32,7 @@ use tidb_planner::core::physical_plans::PhysicalSort;
 use tidb_planner::physicalop::BasePhysicalPlan;
 use tidb_planner::util::byitem::ByItems;
 use tidb_runtime::slice::StallCheck;
+use tidb_runtime::stall::StallCause;
 use tidb_runtime::{Runtime, RuntimeConfig, SliceConfig, Topology};
 
 use super::{MockStore, compile, session};
@@ -84,11 +97,21 @@ fn run_sort(rt: &Runtime, s: Session, work: MockWork) -> (Session, Vec<i64>, Arc
     (s, rows, counters)
 }
 
+/// Runs the statement of [`run_sort`] once without measuring it, so that the measured run of
+/// the same statement that follows does not pay for paging its code paths in (see the module
+/// documentation).
+fn warm_up(rt: &Runtime, s: Session, work: MockWork) -> Session {
+    let (s, rows, _) = run_sort(rt, s, work);
+    assert_eq!(rows, vec![2, 1, 0]);
+    s
+}
+
 /// The session gives its `ExecPool` to the executors (`ExecCtx.pool`), and the sort starts
 /// its tasks there, so the instrumentation of the pool covers them: a long loop with
 /// time-sliced checkpoints yields (and does not stall), a long loop without them is reported
-/// as a stall. Without a pool (the session before #363) the same tasks run uninstrumented:
-/// the checkpoints never yield and the stall goes unnoticed. In both topologies.
+/// as a stall, and a blocking call is reported as a `blocked` stall. Without a pool (the
+/// session before #363) the same tasks run uninstrumented: the checkpoints never yield and
+/// the stall goes unnoticed. In both topologies.
 #[test]
 fn executor_tasks_run_on_the_session_exec_pool() {
     let with_checkpoints = MockWork::Loop {
@@ -99,6 +122,7 @@ fn executor_tasks_run_on_the_session_exec_pool() {
         per_next: WORK,
         checkpoints: false,
     };
+    let blocking = MockWork::Block { per_next: WORK };
     // The statements run longer than the slow log threshold, and their hand-built plans (a
     // sort over a mock reader) have no statistics, which the slow log's plan encoding needs:
     // the slow log is off while the test runs (no test of this binary reads it).
@@ -122,6 +146,8 @@ fn executor_tasks_run_on_the_session_exec_pool() {
         let store = MockStore::new(10);
         let mut s = session(&store);
         s.set_exec_pool(Some(rt.pool().clone()));
+
+        s = warm_up(&rt, s, with_checkpoints);
 
         // A long loop with checkpoints, in a task on the session's pool: it yields at its
         // checkpoints (many polls per loop), and no poll is the code's stall.
@@ -162,10 +188,29 @@ fn executor_tasks_run_on_the_session_exec_pool() {
             "{topology:?}: no stall reported for {ROWS} non-yielding loops"
         );
 
+        // A blocking call in each `Next`: the thread sleeps for twice the threshold in one
+        // poll, which is reported as the code's stall (`blocked`, which `assert_no_code_stalls`
+        // fails on), however busy the machine.
+        let check = StallCheck::start();
+        let (s2, rows, c) = run_sort(&rt, s, blocking);
+        s = s2;
+        assert_eq!(rows, vec![2, 1, 0], "{topology:?}");
+        assert_eq!(
+            c.instrumented_nexts.load(SeqCst),
+            c.nexts.load(SeqCst),
+            "{topology:?}"
+        );
+        assert_eq!(c.work_loops.load(SeqCst), ROWS as usize, "{topology:?}");
+        assert!(
+            check.stalls_by(StallCause::Blocked) >= 1,
+            "{topology:?}: no blocked stall reported for {ROWS} blocking calls"
+        );
+
         // Without a pool (the session before #363): the sort's tasks go to the current tokio
         // runtime, outside the instrumentation. The checkpoints never yield and the polls of
         // twice the threshold are not seen.
         s.set_exec_pool(None);
+        s = warm_up(&rt, s, with_checkpoints);
         let check = StallCheck::start();
         let (_, rows, c) = run_sort(&rt, s, with_checkpoints);
         assert_eq!(rows, vec![2, 1, 0], "{topology:?}");
