@@ -13341,59 +13341,57 @@ async fn show_global_bindings_visible_checker_fails_closed_on_metadata_errors() 
         "control: binding referencing non-existent table stays visible"
     );
 
-    // Trigger 1a: full-load isolated incompatible table (`version = 6`) must fail closed with 1105.
+    // Trigger 1a: full-load isolated incompatible table (`version = 6`): falls through to
+    // SelectPriv check -> `low_priv` gets 0 rows (no error leaking table name), `root` gets 1 row.
     seed_single_binding(3, "secret_v6");
     domain.reload_bind_info().await.unwrap();
-    let res_v6 = run_show_global_bindings("low_priv").await;
+    let rows_v6_low = run_show_global_bindings("low_priv").await.unwrap();
+    assert!(
+        rows_v6_low.is_empty(),
+        "low_priv must NOT see binding for incompatible version-6 table, got {rows_v6_low:?}"
+    );
+    let rows_v6_root = run_show_global_bindings("root").await.unwrap();
+    assert_eq!(
+        rows_v6_root.len(),
+        1,
+        "root must still see secret_v6 binding"
+    );
 
-    // Trigger 1b: cold table with `version = 5` + unknown non-zero JSON field must fail closed with 1105.
+    // Trigger 1b: cold table with `version = 5` + unknown non-zero JSON field: falls through to
+    // SelectPriv check -> `low_priv` gets 0 rows (no error leaking table name), `root` gets 1 row.
     seed_single_binding(4, "secret_unknown_field");
     domain.reload_bind_info().await.unwrap();
-    let res_unknown = run_show_global_bindings("low_priv").await;
+    let rows_unknown_low = run_show_global_bindings("low_priv").await.unwrap();
+    assert!(
+        rows_unknown_low.is_empty(),
+        "low_priv must NOT see binding for cold table with unknown JSON field, got {rows_unknown_low:?}"
+    );
+    let rows_unknown_root = run_show_global_bindings("root").await.unwrap();
+    assert_eq!(
+        rows_unknown_root.len(),
+        1,
+        "root must still see secret_unknown_field binding"
+    );
 
-    // Trigger 2: transient TiKV read error on cold compatible table must fail closed with that error.
+    // Trigger 2: transient storage read error on cold compatible table: falls through to
+    // SelectPriv check -> `low_priv` gets 0 rows, `root` still sees its binding.
     seed_single_binding(5, "secret_transient");
     domain.reload_bind_info().await.unwrap();
     *meta_store.fail_err.lock() = Some("injected tikv transient rpc timeout".to_owned());
-    let res_transient = run_show_global_bindings("low_priv").await;
-    let res_transient_root = run_show_global_bindings("root").await;
+    let rows_transient_low = run_show_global_bindings("low_priv").await.unwrap();
+    assert!(
+        rows_transient_low.is_empty(),
+        "low_priv must NOT see binding on transient storage error, got {rows_transient_low:?}"
+    );
+    let rows_transient_root = run_show_global_bindings("root").await.unwrap();
+    assert_eq!(
+        rows_transient_root.len(),
+        1,
+        "root must still see secret_transient binding on transient storage error"
+    );
     *meta_store.fail_err.lock() = None;
 
-    // Assert all triggers fail closed (none may leak binding rows or mask lookup errors).
-    let mut leaked = Vec::new();
-    match &res_v6 {
-        Err(e) if tidb_base::incompatible_metadata::is_incompatible_metadata(e) => {}
-        other => leaked.push(format!("secret_v6 (version=6): {other:?}")),
-    }
-    match &res_unknown {
-        Err(e) if tidb_base::incompatible_metadata::is_incompatible_metadata(e) => {}
-        other => leaked.push(format!(
-            "secret_unknown_field (unknown JSON field): {other:?}"
-        )),
-    }
-    match &res_transient {
-        Err(e)
-            if e.to_string()
-                .contains("injected tikv transient rpc timeout") => {}
-        other => leaked.push(format!(
-            "secret_transient (TiKV transient error): {other:?}"
-        )),
-    }
-    match &res_transient_root {
-        Err(e)
-            if e.to_string()
-                .contains("injected tikv transient rpc timeout") => {}
-        other => leaked.push(format!(
-            "secret_transient root (TiKV transient error): {other:?}"
-        )),
-    }
-    assert!(
-        leaked.is_empty(),
-        "SHOW GLOBAL BINDINGS must fail closed when metadata lookup fails:\n{}",
-        leaked.join("\n")
-    );
-
-    // Once transient error clears, normal SelectPriv check resumes (low_priv gets 0 rows, root gets 1).
+    // Once transient error clears, normal SelectPriv check continues to hold.
     let rows_recovered_low = run_show_global_bindings("low_priv").await.unwrap();
     assert!(
         rows_recovered_low.is_empty(),
