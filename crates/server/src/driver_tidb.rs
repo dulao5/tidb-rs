@@ -1007,13 +1007,16 @@ impl TiDBContext {
                 self.session
                     .reset_context_for_set_session_states(&stmt.raw_sql)?;
                 let states = tidb_executor::simple::parse_set_session_states(&s.session_states)?;
-                // Validate D13.2 bindings boundary before mutating prepared statements so a
-                // rejected payload leaves existing session prepared statements untouched.
-                tidb_sessionctx::sessionstates::check_session_bindings_for_decode(
-                    &states.bindings,
-                )?;
+                // D13.2 Decision 2A: decode and validate session SQL bindings (including async
+                // `EXPLAIN FORMAT='hint'` via `getHintsForSQL`) BEFORE mutating prepared
+                // statements or session variables, and commit atomically only once all succeed.
+                let decoded_bindings = self
+                    .session
+                    .prepare_session_bindings_for_decode(&states.bindings)
+                    .await?;
                 self.decode_session_states(&states).await?;
-                self.session.decode_session_states(&states)?;
+                self.session
+                    .decode_session_states_with_prevalidated_bindings(&states, decoded_bindings)?;
                 Ok(())
             }
             .await;

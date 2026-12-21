@@ -9,7 +9,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use tidb_base::blocked::blocked;
 use tidb_base::contextutil::SQLWarn;
 use tidb_base::gostd::json::{self, DecodeError, Decoder, Raw};
 use tidb_base::{Error, errors};
@@ -747,36 +746,9 @@ impl SessionStates {
     }
 }
 
-/// Validates `SessionStates.bindings` per Go `pkg/bindinfo/session_handle.go:138-151` and the
-/// D13.2 boundary: empty string, `null`, or empty JSON array `[]` are valid no-ops; any non-empty
-/// session binding array returns `1235 blocked-by:D13.2` rather than silently discarding bindings.
-// glue: D13.2 Rule 3 boundary for SessionStates.bindings (Go sessionBindingHandle.DecodeSessionStates)
-pub fn check_session_bindings_for_decode(bindings: &str) -> Result<(), Error> {
-    if bindings.is_empty() {
-        return Ok(());
-    }
-    let raw = json::unmarshal_raw(bindings.as_bytes()).map_err(errors::new)?;
-    match &raw {
-        Raw::Null => Ok(()),
-        Raw::Array(elems, _) if elems.is_empty() => Ok(()),
-        Raw::Array(_, _) => {
-            // glue: blocked-by:D13.2 (session SQL bindings in SET SESSION_STATES)
-            Err(blocked(
-                "D13.2",
-                "session SQL bindings in SET SESSION_STATES",
-            ))
-        }
-        other => Err(errors::new(format!(
-            "json: cannot unmarshal {} into Go value of type []map[string]interface {{}}",
-            other.kind()
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_base::blocked::blocked_by;
     use tidb_base::mysql;
     use tidb_types::datum::KindInt64;
 
@@ -898,20 +870,5 @@ mod tests {
         assert_eq!(st2.bindings, st.bindings);
         assert_eq!(st2.resource_group_name, st.resource_group_name);
         assert_eq!(st2.hypo_tiflash_replicas, st.hypo_tiflash_replicas);
-    }
-
-    #[test]
-    fn bindings_check_allows_empty_and_blocks_non_empty_with_d13_2() {
-        check_session_bindings_for_decode("").unwrap();
-        check_session_bindings_for_decode("null").unwrap();
-        check_session_bindings_for_decode("[]").unwrap();
-
-        let err = check_session_bindings_for_decode(
-            r#"[{"OriginalSQL":"select 1","BindSQL":"select 1"}]"#,
-        )
-        .unwrap_err();
-        assert_eq!(blocked_by(&err), Some("D13.2"));
-
-        assert!(check_session_bindings_for_decode("{not-an-array}").is_err());
     }
 }

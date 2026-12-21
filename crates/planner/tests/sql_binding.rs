@@ -964,3 +964,282 @@ fn use_index_merge_global_binding_applies_intersection_plan() {
         "original AST hints must be restored after optimization"
     );
 }
+
+#[test]
+fn d132_s2_param_marker_checker_detects_placeholders() {
+    use tidb_planner::session_binding::stmt_has_param_marker;
+
+    let with_param = parse("SELECT * FROM t1 WHERE a = ?", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    assert!(stmt_has_param_marker(&with_param));
+
+    let without_param = parse("SELECT * FROM t1 WHERE a = 1", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    assert!(!stmt_has_param_marker(&without_param));
+}
+
+#[test]
+fn d132_s2_session_binding_handle_crud_and_session_overrides_global() {
+    use tidb_base::gostd::time::utc;
+    use tidb_parser::digest_normalized;
+    use tidb_planner::session_binding::{SessionBindingSpec, new_session_binding_handle};
+    use tidb_sessionctx::session_binding::SessionBindingStore as _;
+
+    // Exact global binding on `test.t1` forcing `idx_a`.
+    let global_domain = MockBindingsDomain::from_specs(&[(
+        "SELECT * FROM `test`.`t1` WHERE `a` = 1 AND `b` = 2",
+        "SELECT /*+ USE_INDEX(t1, idx_a) */ * FROM `test`.`t1` WHERE `a` = 1 AND `b` = 2",
+        "test",
+    )]);
+
+    // Universal (`*.t1`) session binding forcing `idx_b`. Even though the session binding has
+    // MORE wildcards than the exact global binding, Go `matchSQLBinding` (`binding_match.go:82-92`)
+    // unconditionally prefers any matched session binding over global bindings.
+    let session_handle = Arc::new(new_session_binding_handle());
+    let (norm_orig, _) = normalize_stmt_for_binding(
+        &parse(
+            "SELECT * FROM *.t1 WHERE a = 1 AND b = 2",
+            &ParseOptions::default(),
+        )
+        .unwrap()
+        .stmts[0],
+        "",
+        true,
+    )
+    .unwrap();
+    session_handle
+        .create_session_binding(
+            vec![SessionBindingSpec {
+                original_sql: norm_orig.clone(),
+                bind_sql: "SELECT /*+ USE_INDEX(t1, idx_b) */ * FROM *.t1 WHERE a = 1 AND b = 2"
+                    .to_owned(),
+                default_db: "*".to_owned(),
+                status: "enabled".to_owned(),
+                source: "manual".to_owned(),
+                ..Default::default()
+            }],
+            &utc(),
+        )
+        .expect("create_session_binding succeeds");
+
+    assert!(session_handle.has_any_enabled());
+    assert_eq!(session_handle.get_all_session_bindings().len(), 1);
+
+    // With `enable_fuzzy_binding == false`, the wildcard session binding does not match, so the
+    // exact global binding (`idx_a`) applies.
+    let sh_for_plan_off: Arc<dyn tidb_sessionctx::session_binding::SessionBindingStore> =
+        Arc::clone(&session_handle) as _;
+    let (ops_off, vars_off, _) = plan_with_binding(
+        "SELECT * FROM t1 WHERE a = 10 AND b = 20",
+        "test",
+        Arc::clone(&global_domain) as Arc<dyn DomainAccessor>,
+        move |v| {
+            v.enable_fuzzy_binding = false;
+            v.state.session_binding_handle = Some(sh_for_plan_off);
+        },
+    );
+    assert!(vars_off.found_in_binding);
+    assert!(
+        ops_off.iter().any(|o| o.contains("Scan(idx_a)")),
+        "fuzzy session binding must be skipped when enable_fuzzy_binding=false, got {ops_off:?}"
+    );
+
+    // With `enable_fuzzy_binding == true`, the wildcard session binding (`idx_b`) unconditionally
+    // overrides the exact global binding (`idx_a`) even though it has more wildcards.
+    let sh_for_plan: Arc<dyn tidb_sessionctx::session_binding::SessionBindingStore> =
+        Arc::clone(&session_handle) as _;
+    let (ops_sess, vars_sess, _) = plan_with_binding(
+        "SELECT * FROM t1 WHERE a = 10 AND b = 20",
+        "test",
+        Arc::clone(&global_domain) as Arc<dyn DomainAccessor>,
+        move |v| {
+            v.enable_fuzzy_binding = true;
+            v.state.session_binding_handle = Some(sh_for_plan);
+        },
+    );
+    assert!(vars_sess.found_in_binding);
+    assert!(
+        ops_sess.iter().any(|o| o.contains("Scan(idx_b)")),
+        "session binding must override global binding unconditionally, got {ops_sess:?}"
+    );
+
+    // DropSessionBinding rejects empty digest (Go `session_handle.go:103-105`).
+    let empty_err = session_handle
+        .drop_session_binding(&[String::new()])
+        .expect_err("empty sql digest must fail");
+    assert!(
+        empty_err.to_string().contains("sql digest is empty"),
+        "unexpected error: {empty_err}"
+    );
+
+    // Dropping the session binding falls back to the global binding (`idx_a`).
+    let digest = digest_normalized(&norm_orig).string().to_owned();
+    session_handle
+        .drop_session_binding(&[digest])
+        .expect("drop_session_binding succeeds");
+    assert!(!session_handle.has_any_enabled());
+
+    let sh_after_drop: Arc<dyn tidb_sessionctx::session_binding::SessionBindingStore> =
+        Arc::clone(&session_handle) as _;
+    let (ops_global, vars_global, _) = plan_with_binding(
+        "SELECT * FROM t1 WHERE a = 10 AND b = 20",
+        "test",
+        global_domain as Arc<dyn DomainAccessor>,
+        move |v| {
+            v.state.session_binding_handle = Some(sh_after_drop);
+        },
+    );
+    assert!(vars_global.found_in_binding);
+    assert!(
+        ops_global.iter().any(|o| o.contains("Scan(idx_a)")),
+        "after dropping session binding, global binding idx_a must apply, got {ops_global:?}"
+    );
+
+    // Close clears all entries cleanly.
+    session_handle
+        .create_session_binding(
+            vec![SessionBindingSpec {
+                original_sql: norm_orig,
+                bind_sql: "SELECT /*+ USE_INDEX(t1, idx_b) */ * FROM *.t1 WHERE a = 1 AND b = 2"
+                    .to_owned(),
+                default_db: "*".to_owned(),
+                ..Default::default()
+            }],
+            &utc(),
+        )
+        .unwrap();
+    assert_eq!(session_handle.get_all_session_bindings().len(), 1);
+    session_handle.close();
+    assert!(session_handle.get_all_session_bindings().is_empty());
+}
+
+#[test]
+fn d132_s2_session_states_encode_decode_new_old_style_and_unported_classification() {
+    use tidb_base::blocked::blocked_by;
+    use tidb_base::gostd::time::utc;
+    use tidb_planner::session_binding::{
+        SessionBindingSpec, decode_session_bindings_for_validation, new_session_binding_handle,
+    };
+    use tidb_sessionctx::sessionstates::SessionStates;
+
+    // Empty / null / [] are no-ops.
+    assert!(
+        decode_session_bindings_for_validation("")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        decode_session_bindings_for_validation("null")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        decode_session_bindings_for_validation("[]")
+            .unwrap()
+            .is_none()
+    );
+
+    // EncodeSessionStates produces exact Go field names and round-trips through DecodeSessionStates.
+    let handle = new_session_binding_handle();
+    handle
+        .create_session_binding(
+            vec![
+                SessionBindingSpec {
+                    original_sql: "select * from `test` . `t1` where `a` = ?".to_owned(),
+                    bind_sql: "SELECT /*+ USE_INDEX(t1, idx_a) */ * FROM test.t1 WHERE a = 1"
+                        .to_owned(),
+                    default_db: "test".to_owned(),
+                    status: "enabled".to_owned(),
+                    source: "manual".to_owned(),
+                    charset: "utf8mb4".to_owned(),
+                    collation: "utf8mb4_bin".to_owned(),
+                    sql_digest: "abc123".to_owned(),
+                    plan_digest: "def456".to_owned(),
+                },
+                SessionBindingSpec {
+                    original_sql: "select * from * . `t1` where `b` = ?".to_owned(),
+                    bind_sql: "SELECT /*+ USE_INDEX(t1, idx_b) */ * FROM *.t1 WHERE b = 1"
+                        .to_owned(),
+                    default_db: "*".to_owned(),
+                    status: "enabled".to_owned(),
+                    source: "manual".to_owned(),
+                    ..Default::default()
+                },
+                SessionBindingSpec {
+                    original_sql: "select * from `test` . `t1` where `a` = ? and `b` = ?"
+                        .to_owned(),
+                    bind_sql:
+                        "SELECT /*+ USE_INDEX(t1, idx_a) */ * FROM test.t1 WHERE a = ? AND b = 2"
+                            .to_owned(),
+                    default_db: "test".to_owned(),
+                    status: "enabled".to_owned(),
+                    source: "manual".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            &utc(),
+        )
+        .unwrap();
+
+    let mut states = SessionStates::default();
+    handle.encode_session_states(&mut states).unwrap();
+    assert!(states.bindings.contains("\"OriginalSQL\":"));
+    assert!(states.bindings.contains("\"BindSQL\":"));
+    assert!(states.bindings.contains("\"CreateTime\":"));
+    assert!(states.bindings.contains("\"UpdateTime\":"));
+    assert!(states.bindings.contains("\"SQLDigest\":\"abc123\""));
+
+    let decoded = decode_session_bindings_for_validation(&states.bindings)
+        .unwrap()
+        .expect("3 bindings decoded");
+    assert_eq!(decoded.len(), 3);
+    // Exact parameter-free binding needs EXPLAIN validation; universal `*` and param-marker skip it.
+    let mut needs_explain = 0usize;
+    let mut skips_explain = 0usize;
+    for d in &decoded {
+        if d.needs_explain_validation {
+            needs_explain += 1;
+            assert!(d.entry.bind_sql.contains("WHERE a = 1"));
+        } else {
+            skips_explain += 1;
+        }
+    }
+    assert_eq!(needs_explain, 1);
+    assert_eq!(skips_explain, 2);
+
+    // Pre-v8.0.0 old-style `{OriginalSQL, Db, Bindings: [...]}` format decodes and preserves `using`.
+    let old_style = r#"[{"OriginalSQL":"select * from `test` . `t1` where `a` = ?","Db":"test","Bindings":[{"BindSQL":"SELECT /*+ USE_INDEX(t1, idx_a) */ * FROM test.t1 WHERE a = 1","Status":"using","CreateTime":0,"UpdateTime":0,"Charset":"utf8mb4","Collation":"utf8mb4_bin"}]}]"#;
+    let old_decoded = decode_session_bindings_for_validation(old_style)
+        .unwrap()
+        .expect("old-style decoded");
+    assert_eq!(old_decoded.len(), 1);
+    assert_eq!(old_decoded[0].entry.default_db, "test");
+    assert_eq!(old_decoded[0].entry.status, "using");
+    assert!(old_decoded[0].entry.is_binding_enabled());
+    assert!(old_decoded[0].needs_explain_validation);
+
+    // Comment-prefixed, CTE-wrapped, conditional-comment, and EXPLAIN-wrapped DML bindings all
+    // return explicit `blocked("D09.15")` via parsed AST kind inspection.
+    for dml_bind_sql in [
+        "/* lead */ INSERT INTO test.t1 VALUES (1)",
+        "/*!50000 INSERT INTO test.t1 VALUES (1) */",
+        "WITH cte AS (SELECT 1 AS a) UPDATE test.t1 SET a = 2",
+        "EXPLAIN INSERT INTO test.t1 VALUES (1)",
+    ] {
+        let dml_json = format!(
+            r#"[{{"OriginalSQL":"{dml_bind_sql}","Db":"test","BindSQL":"{dml_bind_sql}","Status":"enabled"}}]"#
+        );
+        let dml_err = decode_session_bindings_for_validation(&dml_json).unwrap_err();
+        assert_eq!(
+            blocked_by(&dml_err),
+            Some("D09.15"),
+            "DML session binding `{dml_bind_sql}` must return blocked-by:D09.15, got: {dml_err}"
+        );
+    }
+}

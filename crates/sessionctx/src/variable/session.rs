@@ -342,6 +342,8 @@ pub struct SessionState {
         Option<std::collections::HashSet<super::session_state::PlanReplayerTaskKey>>,
     /// RetryInfo saves retry information.
     pub retry_info: super::session_state::RetryInfo,
+    /// Session-scoped SQL binding handle (`D13.2` Slice 2, Decision 2A).
+    pub session_binding_handle: Option<Arc<dyn crate::session_binding::SessionBindingStore>>,
 }
 
 impl Default for SessionState {
@@ -405,6 +407,7 @@ impl Default for SessionState {
             map_hash_code_to_unique_id_4_extended_col: HashMap::new(),
             plan_replayer_finished_task_key: None,
             retry_info: Default::default(),
+            session_binding_handle: None,
         }
     }
 }

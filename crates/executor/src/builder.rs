@@ -1899,13 +1899,22 @@ impl ExecutorBuilder {
             return None;
         }
         let mut prechecked_bindings = Vec::new();
-        if v.contents.tp == T::Bindings && v.contents.global_scope {
-            let entries = match sctx.get_all_global_bindings().await {
-                Ok(entries) => entries,
-                Err(err) => {
-                    self.err = Some(err);
-                    return None;
+        if v.contents.tp == T::Bindings {
+            let entries = if v.contents.global_scope {
+                match sctx.get_all_global_bindings().await {
+                    Ok(entries) => entries,
+                    Err(err) => {
+                        self.err = Some(err);
+                        return None;
+                    }
                 }
+            } else {
+                sctx.get_session_vars()
+                    .state
+                    .session_binding_handle
+                    .as_ref()
+                    .map(|h| h.get_all_session_bindings())
+                    .unwrap_or_default()
             };
             prechecked_bindings.reserve(entries.len());
             for hint in entries {
