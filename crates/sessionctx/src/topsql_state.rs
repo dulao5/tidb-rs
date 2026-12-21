@@ -10,7 +10,7 @@
 // Constants and statics keep Go names (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 /// Go `topsqlstate.DefTiDBTopSQLEnable`.
 pub const DefTiDBTopSQLEnable: bool = false;
@@ -22,6 +22,8 @@ pub const DefTiDBTopSQLMaxTimeSeriesCount: i64 = 100;
 pub const DefTiDBTopSQLMaxMetaCount: i64 = 5000;
 /// Go `topsqlstate.DefTiDBTopSQLReportIntervalSeconds`.
 pub const DefTiDBTopSQLReportIntervalSeconds: i64 = 60;
+/// `tidb-rs` N9 (`#116`) default Top SQL sampling rate percentage (`0.0..=100.0`).
+pub const DefTiDBTopSQLSampleRate: f64 = 100.0;
 
 /// Go `topsqlstate.GlobalState.enable`.
 pub static TopSQLEnable: AtomicBool = AtomicBool::new(DefTiDBTopSQLEnable);
@@ -34,6 +36,8 @@ pub static TopSQLMaxCollect: AtomicI64 = AtomicI64::new(DefTiDBTopSQLMaxMetaCoun
 /// Go `topsqlstate.GlobalState.ReportIntervalSeconds`.
 pub static TopSQLReportIntervalSeconds: AtomicI64 =
     AtomicI64::new(DefTiDBTopSQLReportIntervalSeconds);
+/// `tidb-rs` N9 (`#116`) Top SQL sampling rate percentage stored as IEEE-754 `f64` bits.
+static TopSQLSampleRateBits: AtomicU64 = AtomicU64::new(DefTiDBTopSQLSampleRate.to_bits());
 
 /// EnableTopSQL enables the top SQL feature.
 // go: EnableTopSQL L1
@@ -51,4 +55,32 @@ pub fn disable_top_sql() {
 // go: TopSQLEnabled L1
 pub fn top_sql_enabled() -> bool {
     TopSQLEnable.load(Ordering::SeqCst)
+}
+
+/// Returns the configured `tidb_top_sql_sample_rate` percentage (`0.0..=100.0`, default `100.0`).
+// glue: N9 (#116) Top SQL dynamic sample rate getter
+pub fn top_sql_sample_rate() -> f64 {
+    f64::from_bits(TopSQLSampleRateBits.load(Ordering::Relaxed))
+}
+
+/// Updates `tidb_top_sql_sample_rate`, clamping finite values into `0.0..=100.0`
+/// (non-finite values are ignored).
+// glue: N9 (#116) Top SQL dynamic sample rate setter
+pub fn set_top_sql_sample_rate(rate: f64) {
+    if !rate.is_finite() {
+        return;
+    }
+    let clamped = rate.clamp(0.0, 100.0);
+    TopSQLSampleRateBits.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Effective Top SQL sampling rate: `0.0` whenever `tidb_enable_top_sql` is disabled
+/// (spec §4.2, Lucky `#118`).
+// glue: N9 (#116) effective Top SQL sample rate gated by TopSQLEnabled
+pub fn effective_top_sql_sample_rate() -> f64 {
+    if top_sql_enabled() {
+        top_sql_sample_rate()
+    } else {
+        0.0
+    }
 }

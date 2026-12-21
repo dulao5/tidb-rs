@@ -824,8 +824,10 @@ struct Registry {
 
 // go: pkg/sessionctx/variable/variable.go init L2 (the static table instead of RegisterSysVar into a map; IsNoop and setHintUpdatable are generated flags, checked below)
 static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
-    let mut vars = Vec::with_capacity(SYSVAR_DATA.len());
-    let mut index = HashMap::with_capacity(SYSVAR_DATA.len());
+    let extras = tidb_rs_extra_sysvars();
+    let total = SYSVAR_DATA.len() + extras.len();
+    let mut vars = Vec::with_capacity(total);
+    let mut index = HashMap::with_capacity(total);
     for d in SYSVAR_DATA {
         let sv = sysvar_of(d);
         // variable.go init -> RegisterSysVar (name lower-cased; the names are lower case).
@@ -833,8 +835,95 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
         index.insert(sv.name, vars.len());
         vars.push(sv);
     }
+    for sv in extras {
+        debug_assert_eq!(sv.name, sv.name.to_lowercase());
+        debug_assert!(!index.contains_key(sv.name));
+        index.insert(sv.name, vars.len());
+        vars.push(sv);
+    }
     Registry { vars, index }
 });
+
+/// Name of the `tidb-rs`-specific global dynamic variable controlling Top SQL sampling
+/// percentage (`0.0..=100.0`, default `100.0`; N9 `#116`, ruling `R110`).
+pub const TiDBTopSQLSampleRate: &str = "tidb_top_sql_sample_rate";
+
+// glue: N9 (#116) validation hook rejecting non-finite floats (NaN) for tidb_top_sql_sample_rate
+fn validate_tidb_top_sql_sample_rate(
+    _vars: &mut SessionVars,
+    normalized: &str,
+    original: &str,
+    _scope: ScopeFlag,
+) -> ValResult {
+    match parse_float64(normalized) {
+        Ok(v) if v.is_finite() => (normalized.to_owned(), Ok(())),
+        _ => (
+            normalized.to_owned(),
+            Err(ErrWrongValueForVar.gen_with_stack_by_args(vec![
+                TiDBTopSQLSampleRate.into(),
+                Arg::from(original.to_owned()),
+            ])),
+        ),
+    }
+}
+
+// glue: N9 (#116) SetGlobal hook for tidb_top_sql_sample_rate
+fn sg_tidb_top_sql_sample_rate(_vars: &mut SessionVars, s: &str) -> Result<(), Error> {
+    let val = parse_float64(s).map_err(|()| {
+        ErrWrongTypeForVar.gen_with_stack_by_args(vec![TiDBTopSQLSampleRate.into()])
+    })?;
+    if !val.is_finite() {
+        return Err(ErrWrongValueForVar
+            .gen_with_stack_by_args(vec![TiDBTopSQLSampleRate.into(), Arg::from(s.to_owned())]));
+    }
+    crate::topsql_state::set_top_sql_sample_rate(val);
+    Ok(())
+}
+
+// glue: N9 (#116) GetGlobal hook for tidb_top_sql_sample_rate
+fn gg_tidb_top_sql_sample_rate(_vars: &mut SessionVars) -> Result<String, Error> {
+    Ok(gostd::strconv::format_float(
+        crate::topsql_state::top_sql_sample_rate(),
+        b'g',
+        -1,
+        64,
+    ))
+}
+
+/// Hand-written overlay of `tidb-rs`-specific system variables appended to [`REGISTRY`] without
+/// modifying the `rsgen`-generated [`SYSVAR_DATA`] table (ruling `R110`, N9 `#116`).
+// glue: tidb-rs extra sysvar overlay (keeps sysvar_data.rs and govec sysvar untouched)
+fn tidb_rs_extra_sysvars() -> Vec<SysVar> {
+    vec![SysVar {
+        scope: ScopeGlobal,
+        name: TiDBTopSQLSampleRate,
+        value: "100".to_owned(),
+        typ: TypeFloat,
+        min_value: 0,
+        max_value: 100,
+        auto_convert_negative_bool: false,
+        read_only: false,
+        possible_values: &[],
+        allow_empty: false,
+        allow_empty_all: false,
+        allow_auto_value: false,
+        validation: Some(validate_tidb_top_sql_sample_rate),
+        is_hint_updatable_verified: false,
+        hidden: false,
+        aliases: &[],
+        depended: false,
+        skip_init: false,
+        is_noop: false,
+        global_config_name: "",
+        set_session: None,
+        set_global: Some(sg_tidb_top_sql_sample_rate),
+        get_session: None,
+        get_global: Some(gg_tidb_top_sql_sample_rate),
+        get_state_value: None,
+        go_hooks: 0,
+        go_pos: ("tidb-rs/N9", 0),
+    }]
+}
 
 /// The defaults tidb-rs deliberately changes (owner decisions; each is a ruling of
 /// `docs/testing/rulings.toml` and a row of `docs/compatibility.md`). The generated table
@@ -1170,5 +1259,71 @@ mod tests {
             .filter(|d| hooks::validation(d.name).is_some())
             .count();
         assert_eq!(with_go_hook, with_rust_hook);
+    }
+
+    // glue: N9 (#116) / R110 unit test for tidb_top_sql_sample_rate overlay & SysVarCache sync
+    #[test]
+    fn tidb_top_sql_sample_rate_overlay_and_sync() {
+        let _lock = super::super::session::readonly_global_sync_tests::SYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = super::super::session::readonly_global_sync_tests::GlobalsRestore::capture();
+
+        let sv = get_sys_var(TiDBTopSQLSampleRate).expect("tidb_top_sql_sample_rate registered");
+        assert_eq!(sv.scope, ScopeGlobal);
+        assert_eq!(sv.typ, TypeFloat);
+        assert_eq!(sv.value, "100");
+        assert_eq!(sv.min_value, 0);
+        assert_eq!(sv.max_value, 100);
+        assert!(get_sys_vars().any(|v| v.name == TiDBTopSQLSampleRate));
+
+        let mut vars = SessionVars::new(Box::new(super::super::session::DefaultOnlyGlobalAccessor));
+        let (v, err) = sv.validate(&mut vars, "25.5", ScopeGlobal);
+        assert!(err.is_ok());
+        assert_eq!(v, "25.5");
+
+        let (v, err) = sv.validate(&mut vars, "-5", ScopeGlobal);
+        assert!(err.is_ok());
+        assert_eq!(v, "0");
+
+        let (v, err) = sv.validate(&mut vars, "150", ScopeGlobal);
+        assert!(err.is_ok());
+        assert_eq!(v, "100");
+
+        let (_, err) = sv.validate(&mut vars, "NaN", ScopeGlobal);
+        assert!(err.is_err());
+
+        let (_, err) = sv.validate(&mut vars, "abc", ScopeGlobal);
+        assert!(err.is_err());
+
+        sv.set_global_from_hook(&mut vars, "12.5", false)
+            .expect("set_global 12.5");
+        assert_eq!(crate::topsql_state::top_sql_sample_rate(), 12.5);
+        assert_eq!(
+            (sv.get_global.expect("get_global"))(&mut vars).expect("get"),
+            "12.5"
+        );
+
+        // Effective rate is 0 when Top SQL is disabled, configured rate when enabled.
+        crate::topsql_state::disable_top_sql();
+        assert_eq!(crate::topsql_state::effective_top_sql_sample_rate(), 0.0);
+        crate::topsql_state::enable_top_sql();
+        assert_eq!(crate::topsql_state::effective_top_sql_sample_rate(), 12.5);
+
+        // SysVarCache sync propagates valid values, clamps out-of-range, and preserves previous on invalid.
+        super::super::session::sync_readonly_memory_globals(|name| {
+            (name == TiDBTopSQLSampleRate).then(|| "42.25".to_owned())
+        });
+        assert_eq!(crate::topsql_state::top_sql_sample_rate(), 42.25);
+
+        super::super::session::sync_readonly_memory_globals(|name| {
+            (name == TiDBTopSQLSampleRate).then(|| "999".to_owned())
+        });
+        assert_eq!(crate::topsql_state::top_sql_sample_rate(), 100.0);
+
+        super::super::session::sync_readonly_memory_globals(|name| {
+            (name == TiDBTopSQLSampleRate).then(|| "NaN".to_owned())
+        });
+        assert_eq!(crate::topsql_state::top_sql_sample_rate(), 100.0);
     }
 }

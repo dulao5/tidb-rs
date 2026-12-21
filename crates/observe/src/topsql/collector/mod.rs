@@ -1,11 +1,13 @@
-//! Public collector interfaces for Top SQL CPU time accounting (`D14.3`).
-//!
-//! Full `SQLCPUCollector` implementation (`pkg/util/topsql/collector/cpu.go`) lands in Slice T-4.
+//! Top SQL CPU time collector interfaces and N9 D3 1s bucket collector (`D14.3`).
+
+pub mod cpu;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::runtime::Handle;
+
+pub use cpu::{SqlCpuCollector, new_sql_cpu_collector};
 
 /// ProcessCPUTimeUpdater updates per-connection / per-statement CPU time.
 ///
