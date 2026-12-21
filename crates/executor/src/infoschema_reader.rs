@@ -5129,22 +5129,21 @@ impl TableStorageStatsRetriever {
                 }
             } else {
                 for tb_name in &self.extractor.table_name {
-                    match self
+                    // Match Go `infoschema_reader.go:2456` (`if tb, err := is.TableByName(...); err == nil`):
+                    // skip on any lookup error (including incompatible metadata 1105) so the table is
+                    // omitted safely without failing the whole query.
+                    if let Ok(tb) = self
                         .is
                         .table_by_name(Ctx::background(), &CIStr::new(&db), &CIStr::new(tb_name))
                         .await
                     {
-                        Ok(tb) => {
-                            let meta = tb.meta();
-                            if checker(&db, &meta.name.l) {
-                                self.initial_tables.push(InitialTable {
-                                    db: db.clone(),
-                                    table: Arc::clone(meta),
-                                });
-                            }
+                        let meta = tb.meta();
+                        if checker(&db, &meta.name.l) {
+                            self.initial_tables.push(InitialTable {
+                                db: db.clone(),
+                                table: Arc::clone(meta),
+                            });
                         }
-                        Err(err) if tidb_infoschema::error::ErrTableNotExists.equal(&err) => {}
-                        Err(err) => return Err(err),
                     }
                 }
             }
@@ -8661,19 +8660,46 @@ mod tests {
             })),
             ..TableInfo::default()
         });
+        let t_bad = Arc::new(TableInfo {
+            id: 300,
+            name: CIStr::new("bad_tbl"),
+            state: StatePublic,
+            ..TableInfo::default()
+        });
         let mut db = DBInfo {
             id: 10,
             name: CIStr::new("test"),
             state: StatePublic,
             ..DBInfo::default()
         };
-        db.deprecated.tables = Some(vec![t1, tp]);
-        let mut builder = new_builder(None, None, new_data());
+        db.deprecated.tables = Some(vec![t1, tp, t_bad]);
+        let data = new_data();
+        let mut builder = new_builder(None, None, Arc::clone(&data));
         builder
             .init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1)
             .await
             .unwrap();
         let is: InfoSchemaRef = Arc::new(builder.build(u64::MAX).await);
+        data.record_incompatible_table(tidb_infoschema::infoschema_v2::IncompatibleTableEntry {
+            table_id: 300,
+            db_name: "test".to_owned(),
+            table_name: "bad_tbl".to_owned(),
+            version: 6,
+            error: "TableInfo version 6 exceeds supported maximum 5".to_owned(),
+        });
+        let bad_err = is
+            .table_by_name(
+                Ctx::background(),
+                &CIStr::new("test"),
+                &CIStr::new("bad_tbl"),
+            )
+            .await
+            .err()
+            .expect("incompatible table lookup must fail with 1105");
+        assert!(
+            is_incompatible_metadata(&bad_err),
+            "unexpected err: {bad_err}"
+        );
         let meta = Arc::clone(
             is.table_by_name(
                 Ctx::background(),
@@ -8812,17 +8838,17 @@ mod tests {
             Arc::clone(&all_cols[6]),
         ];
         let mut part_r = TableStorageStatsRetriever::new(
-            meta,
+            Arc::clone(&meta),
             proj_cols,
             TableStorageStatsExtractor {
                 table_schema: ["test".to_owned()].into_iter().collect(),
                 table_name: ["tp".to_owned()].into_iter().collect(),
                 ..TableStorageStatsExtractor::default()
             },
-            is,
+            Arc::clone(&is),
             None,
             Vec::new(),
-            Some(store),
+            Some(Arc::clone(&store)),
         );
         let part_rows = part_r.retrieve().await.unwrap();
         assert_eq!(part_rows.len(), 3);
@@ -8834,6 +8860,58 @@ mod tests {
             vec![(200, 0, 0), (201, 3, 7), (202, 3, 8)]
         );
         assert!(part_r.retrieve().await.unwrap().is_empty());
+
+        // 6. Incompatible table is omitted without failing the query (both named-table
+        // and schema-wide scans, matching Go `infoschema_reader.go:2456`).
+        let mut bad_only = TableStorageStatsRetriever::new(
+            Arc::clone(&meta),
+            all_cols.clone(),
+            TableStorageStatsExtractor {
+                table_schema: ["test".to_owned()].into_iter().collect(),
+                table_name: ["bad_tbl".to_owned()].into_iter().collect(),
+                ..TableStorageStatsExtractor::default()
+            },
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            Some(Arc::clone(&store)),
+        );
+        assert!(bad_only.retrieve().await.unwrap().is_empty());
+
+        let mut bad_and_good = TableStorageStatsRetriever::new(
+            Arc::clone(&meta),
+            all_cols.clone(),
+            TableStorageStatsExtractor {
+                table_schema: ["test".to_owned()].into_iter().collect(),
+                table_name: ["T1".to_owned(), "bad_tbl".to_owned()]
+                    .into_iter()
+                    .collect(),
+                ..TableStorageStatsExtractor::default()
+            },
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            Some(Arc::clone(&store)),
+        );
+        let bad_and_good_rows = bad_and_good.retrieve().await.unwrap();
+        assert_eq!(bad_and_good_rows.len(), 1);
+        assert_eq!(bad_and_good_rows[0][1].get_string(), b"T1");
+
+        let mut all_in_schema = TableStorageStatsRetriever::new(
+            meta,
+            all_cols,
+            TableStorageStatsExtractor {
+                table_schema: ["test".to_owned()].into_iter().collect(),
+                ..TableStorageStatsExtractor::default()
+            },
+            is,
+            None,
+            Vec::new(),
+            Some(store),
+        );
+        let schema_rows = all_in_schema.retrieve().await.unwrap();
+        assert_eq!(schema_rows.len(), 4);
+        assert!(schema_rows.iter().all(|r| r[1].get_string() != b"bad_tbl"));
     }
 
     #[tokio::test]
