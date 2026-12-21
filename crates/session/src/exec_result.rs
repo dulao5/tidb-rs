@@ -50,6 +50,10 @@ pub(crate) struct RunningStmt {
     pub(crate) seq: u64,
     /// The record set, while the result holds it.
     pub(crate) rs: RecordSetSlot,
+    /// Optional Top SQL SQL-digest task-tag guard attached in `Session::execute_stmt`
+    /// (kept alive across `Next` and `finish_execute_stmt`, restored when dropped).
+    // glue: N9/D14.3 Top SQL SQL-digest guard spanning open RecordSet lifetime
+    pub(crate) sql_tag_guard: Option<tidb_runtime::topsql_cpu::TopSqlTagGuard>,
 }
 
 impl RunningStmt {
@@ -69,6 +73,7 @@ impl RunningStmt {
             wrapped,
             seq,
             rs,
+            sql_tag_guard: None,
         }
     }
 }

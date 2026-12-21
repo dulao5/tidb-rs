@@ -152,7 +152,19 @@ impl PrepareExec {
                 .map(|d| d as &dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup),
             stale_read_inputs,
         )?;
-        // topsqlstate.TopSQLEnabled(): Top SQL is not ported (D14.3).
+        let _topsql_guard = if tidb_sessionctx::topsql_state::top_sql_enabled() {
+            let vars = sctx.get_session_vars();
+            vars.stmt_ctx()
+                .is_sql_registered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Some(tidb_observe::topsql::attach_and_register_sql_info(
+                &stmt.normalized_sql,
+                Some(&stmt.sql_digest),
+                vars.in_restricted_sql,
+            ))
+        } else {
+            None
+        };
 
         let vars = sctx.get_session_vars_mut();
         vars.state

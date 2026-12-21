@@ -2841,6 +2841,7 @@ dependencies = [
  "tidb-meta",
  "tidb-metrics",
  "tidb-mysql-protocol",
+ "tidb-observe",
  "tidb-parser",
  "tidb-planner",
  "tidb-privilege",
@@ -4425,6 +4426,7 @@ version = "0.0.0"
 dependencies = [
  "arc-swap 1.9.3",
  "bytes",
+ "fastrand",
  "http-body-util",
  "hyper",
  "hyper-util",

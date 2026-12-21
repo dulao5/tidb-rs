@@ -1417,6 +1417,13 @@ fn main() {
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ),
         };
+        // Start Top SQL reporter, CPU collector, legacy single-target sink, and stmtstats
+        // aggregator on ControlRuntime (Go `cmd/tidb-server/main.go:335`, D14.3).
+        tidb_observe::topsql::setup_top_sql_on(
+            &ctrl_handle,
+            Some(std::sync::Arc::clone(&session_mgr)
+                as std::sync::Arc<dyn tidb_observe::topsql::collector::ProcessCpuTimeUpdater>),
+        );
         let graceful_wait_secs = u64::try_from(tidb_cfg.graceful_wait_before_shutdown).unwrap_or(0);
         let (stop_status, status_stopped) = tokio::sync::oneshot::channel::<()>();
         let (status_done_tx, status_done_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1674,6 +1681,10 @@ fn main() {
             sync.shutdown().await;
             tidb_domain::infosync::clear_global_info_syncer();
         }
+        // Stop Top SQL background tasks (SingleTargetDataSink, RemoteTopSqlReporter,
+        // SqlCpuCollector, stmtstats::Aggregator) before shutting down ControlRuntime
+        // (Go `cmd/tidb-server/main.go:930`, D14.3).
+        tidb_observe::topsql::close_async().await;
         // Step 5 (async portion): stop StoreLiveness probes, remove from `mc.cache`, and drop
         // data/control-plane clients before returning to the main thread to shut down
         // `ControlRuntime` and `ExecPool`.
