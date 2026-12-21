@@ -914,7 +914,7 @@ impl StatementsSummaryExtractor {
         self.build_time_range(start_time, end_time)
     }
 
-    // glue: StatementsSummaryExtractor.buildTimeRange (D10.11 HOLD; kept as glue until D10.11 opens)
+    // glue: StatementsSummaryExtractor.buildTimeRange (D10.11 HOLD; when D10.11 opens, retag this existing implementation to `// go: StatementsSummaryExtractor.buildTimeRange L1` instead of translating it again)
     fn build_time_range(&self, start: i64, end: i64) -> Option<StatementsSummaryTimeRange> {
         const DEFAULT_STATEMENTS_DURATION: i64 = gotime::HOUR;
         if start == 0 && end == 0 {

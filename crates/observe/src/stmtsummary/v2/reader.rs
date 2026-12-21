@@ -565,24 +565,37 @@ fn parse_begin_ts_and_reseek(file: &mut File) -> io::Result<i64> {
 
 /// Parses the local-time rotation timestamp (`YYYY-MM-DDTHH-MM-SS.mmm`, optionally followed by
 /// same-millisecond `-<seq>` collision suffix) from a rotated statement summary filename.
-// go: parseEndTs L2 (uses basename of configured prefix so absolute paths parse end timestamp cleanly and supports RotatingFileSink -<seq> suffix)
+///
+/// Uses basename parsing so rotated files under directory-qualified paths can still be pruned by
+/// end timestamp, while falling back to `Ok(0)` if parsing fails whenever Go's own full-path
+/// `HasPrefix(Base(file), full_prefix + "-")` check would not match (e.g. a sibling
+/// `tidb-statements-backup.log` under `/var/log/tidb-statements.log`), so SQL results stay
+/// identical to Go v8.5.8.
+// go: parseEndTs L2 (basename timestamp parsing for pruning + RotatingFileSink -<seq> suffix; falls back to 0 when Go's full-prefix check does not match)
 fn parse_end_ts(file_path: &str) -> Result<i64, Error> {
     let cfg_filename = tidb_base::config::get_global_config()
         .instance
         .stmt_summary_filename
         .clone();
+    let cfg_full_ext = go_filepath_ext(&cfg_filename);
+    let full_prefix = &cfg_filename[..cfg_filename.len() - cfg_full_ext.len()];
+
     let cfg_base = go_filepath_base(&cfg_filename);
     let cfg_ext = go_filepath_ext(cfg_base);
-    let prefix = &cfg_base[..cfg_base.len() - cfg_ext.len()];
+    let base_prefix = &cfg_base[..cfg_base.len() - cfg_ext.len()];
 
     let base = go_filepath_base(file_path);
     let ext = go_filepath_ext(base);
     let stem = &base[..base.len() - ext.len()];
 
-    let dash_prefix = format!("{prefix}-");
+    let go_matches = stem.starts_with(&format!("{full_prefix}-"));
+    let dash_prefix = format!("{base_prefix}-");
     if let Some(time_str) = stem.strip_prefix(&dash_prefix) {
-        let end = parse_lumberjack_local_ts(time_str)?;
-        return Ok(end.unix());
+        return match parse_lumberjack_local_ts(time_str) {
+            Ok(end) => Ok(end.unix()),
+            Err(err) if go_matches => Err(err),
+            Err(_) => Ok(0),
+        };
     }
     Ok(0)
 }
@@ -1200,6 +1213,62 @@ mod tests {
         assert_eq!(f3.begin, 0);
         assert_eq!(f3.end, 0);
         f3.close();
+    }
+
+    #[test]
+    fn test_parse_end_ts_dir_prefix_non_timestamp_fallback_matches_go() {
+        let _guard = OPTS_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let base_cfg = tmp.path().join("tidb-statements.log");
+        let _restore = RestoreStmtFilename::set(base_cfg.to_string_lossy().into_owned());
+
+        // Under a directory-qualified StmtSummaryFilename, Go's `HasPrefix(Base(file), full_prefix + "-")`
+        // never matches, so Go treats `tidb-statements-backup.log` as `end = 0` and reads it.
+        let backup = tmp.path().join("tidb-statements-backup.log");
+        fs::write(
+            &backup,
+            "{\"begin\":1700000000,\"end\":1700000010,\"digest\":\"edgecase1428\",\"exec_count\":1}\n",
+        )
+        .unwrap();
+        let mut bf = open_stmt_file(backup.to_str().unwrap()).expect(
+            "directory-qualified config must fall back to end=0 instead of dropping non-timestamped prefix-matching files",
+        );
+        assert_eq!(bf.begin, 1700000000);
+        assert_eq!(bf.end, 0);
+        bf.close();
+
+        // HistoryReader must read the row from `tidb-statements-backup.log` (matching Go v8.5.8).
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let loc = gotime::fixed_zone("Asia/Shanghai", 8 * 3600);
+        let rows = rt.block_on(async {
+            let mut reader = new_history_reader(
+                &[DigestStr, ExecCountStr],
+                String::new(),
+                loc,
+                None,
+                false,
+                Some(HashSet::from(["edgecase1428".to_owned()])),
+                Vec::new(),
+                2,
+            )
+            .await
+            .unwrap();
+            let rows = read_all_rows(&mut reader).await;
+            reader.close_async().await.unwrap();
+            rows
+        });
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].get_string(), b"edgecase1428");
+        assert_eq!(rows[0][1].get_int64(), 1);
+
+        // Under a bare filename (no directory), Go's own `HasPrefix(stem, full_prefix + "-")`
+        // DOES match, so an invalid timestamp suffix still returns an error.
+        let _bare = RestoreStmtFilename::set("tidb-statements.log".to_owned());
+        assert!(parse_end_ts("tidb-statements-backup.log").is_err());
     }
 
     #[test]
