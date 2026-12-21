@@ -121,6 +121,12 @@ pub trait SessionContext: Send {
     fn get_plan_replayer_handle(&self) -> Option<Arc<dyn PlanReplayerHandle>> {
         None
     }
+    /// `sessionctx.Context.GetStmtStats()`: per-session Top SQL statement execution stats
+    /// (`D14.3`). Default `None` for minimal test mock contexts.
+    // glue: interface method sessionctx.Context.GetStmtStats (D14.3 Top SQL)
+    fn get_stmt_stats(&self) -> Option<Arc<tidb_observe::topsql::stmtstats::StatementStats>> {
+        None
+    }
     /// `sessiontxn.GetTxnManager(sctx).GetTxnScope()`.
     // glue: interface method sessiontxn.TxnManager.GetTxnScope (VS1-14)
     fn get_txn_scope(&self) -> String;
