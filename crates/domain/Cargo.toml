@@ -40,6 +40,8 @@ async-trait = { workspace = true }
 tidb-sessionctx = { workspace = true }
 # Shared SysVarCache for Domain.GetSessionCache / Domain.GetGlobalVar.
 tidb-systable = { workspace = true }
+# Control-plane BindInfoStore / BindInfoWriteTxn traits for D13.2 S4 (rank 11 < 12).
+tidb-store = { workspace = true }
 # Domain.m (Reload runs once at a time, held across the loads' awaits); the instance plan
 # cache's background loops (time, rt); InfoSyncer etcd & Prometheus HTTP helpers (net, io-util).
 tokio = { workspace = true, features = ["sync", "time", "rt", "net", "io-util"] }

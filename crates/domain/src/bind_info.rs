@@ -1705,7 +1705,7 @@ pub async fn count_enabled_bindings_in_storage(
 }
 
 // glue: resolve mysql.bind_info TableInfo from InfoCache
-async fn resolve_bind_info_table(info_cache: &InfoCache) -> Option<Arc<TableInfo>> {
+pub(crate) async fn resolve_bind_info_table(info_cache: &InfoCache) -> Option<Arc<TableInfo>> {
     let is = info_cache.get_latest()?;
     match is
         .table_by_name(
@@ -1796,7 +1796,7 @@ fn fuzzy_match_binding_table_name_wildcards(
 }
 
 // glue: compare two tidb_types::time::Time values using Time::compare
-fn compare_time(a: &Time, b: &Time) -> CmpOrdering {
+pub(crate) fn compare_time(a: &Time, b: &Time) -> CmpOrdering {
     match a.compare(b) {
         c if c < 0 => CmpOrdering::Less,
         c if c > 0 => CmpOrdering::Greater,
@@ -1804,23 +1804,23 @@ fn compare_time(a: &Time, b: &Time) -> CmpOrdering {
     }
 }
 
-struct BindInfoCols<'a> {
-    original_sql: &'a ColumnInfo,
-    bind_sql: &'a ColumnInfo,
-    default_db: &'a ColumnInfo,
-    status: &'a ColumnInfo,
-    create_time: Option<&'a ColumnInfo>,
-    update_time: Option<&'a ColumnInfo>,
-    charset: Option<&'a ColumnInfo>,
-    collation: Option<&'a ColumnInfo>,
-    source: Option<&'a ColumnInfo>,
-    sql_digest: Option<&'a ColumnInfo>,
-    plan_digest: Option<&'a ColumnInfo>,
+pub(crate) struct BindInfoCols<'a> {
+    pub(crate) original_sql: &'a ColumnInfo,
+    pub(crate) bind_sql: &'a ColumnInfo,
+    pub(crate) default_db: &'a ColumnInfo,
+    pub(crate) status: &'a ColumnInfo,
+    pub(crate) create_time: Option<&'a ColumnInfo>,
+    pub(crate) update_time: Option<&'a ColumnInfo>,
+    pub(crate) charset: Option<&'a ColumnInfo>,
+    pub(crate) collation: Option<&'a ColumnInfo>,
+    pub(crate) source: Option<&'a ColumnInfo>,
+    pub(crate) sql_digest: Option<&'a ColumnInfo>,
+    pub(crate) plan_digest: Option<&'a ColumnInfo>,
 }
 
 impl<'a> BindInfoCols<'a> {
     // glue: resolve mysql.bind_info column metadata by lowercase name
-    fn resolve(tbl: &'a TableInfo) -> Result<Self, Error> {
+    pub(crate) fn resolve(tbl: &'a TableInfo) -> Result<Self, Error> {
         Ok(Self {
             original_sql: req_col(tbl, "original_sql")?,
             bind_sql: req_col(tbl, "bind_sql")?,
@@ -1837,7 +1837,7 @@ impl<'a> BindInfoCols<'a> {
     }
 
     // glue: build col_id -> FieldType map for tablecodec row decoding
-    fn col_types(&self) -> HashMap<i64, &'a FieldType> {
+    pub(crate) fn col_types(&self) -> HashMap<i64, &'a FieldType> {
         let mut m = HashMap::with_capacity(11);
         m.insert(self.original_sql.id, &self.original_sql.field_type);
         m.insert(self.bind_sql.id, &self.bind_sql.field_type);
@@ -1868,7 +1868,7 @@ impl<'a> BindInfoCols<'a> {
     }
 
     // glue: decode one mysql.bind_info row from a datum map
-    fn decode(&self, row: &HashMap<i64, Datum>) -> Result<BindInfoRow, Error> {
+    pub(crate) fn decode(&self, row: &HashMap<i64, Datum>) -> Result<BindInfoRow, Error> {
         Ok(BindInfoRow {
             original_sql: datum_string_or_empty(row, self.original_sql.id)?,
             bind_sql: datum_string_or_empty(row, self.bind_sql.id)?,
@@ -1931,7 +1931,7 @@ fn opt_col<'a>(tbl: &'a TableInfo, name: &str) -> Option<&'a ColumnInfo> {
 }
 
 // glue: compute handle column IDs for record decoding (mirrors stats_kv.rs)
-fn handle_col_ids(tbl: &TableInfo) -> Vec<i64> {
+pub(crate) fn handle_col_ids(tbl: &TableInfo) -> Vec<i64> {
     if tbl.is_common_handle {
         if let Some(pk) = tbl
             .indices
@@ -1963,7 +1963,7 @@ fn handle_col_ids(tbl: &TableInfo) -> Vec<i64> {
 }
 
 // glue: decode rowcodec value and merge handle columns from record key (mirrors stats_kv.rs)
-fn decode_record_datums(
+pub(crate) fn decode_record_datums(
     key: &[u8],
     val: &[u8],
     col_types: &HashMap<i64, &FieldType>,
