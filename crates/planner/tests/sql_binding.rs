@@ -1323,6 +1323,57 @@ fn d132_s2_session_lru_eviction_promotes_on_read() {
 }
 
 #[test]
+fn d132_s3_admin_reload_bindings_plan_needs_no_super_priv() {
+    use tidb_planner::base::PhysicalKind;
+    use tidb_planner::core::common_plans::{SQLBindOpType, SQLBindPlan};
+    use tidb_planner::optimize::{OptimizedPlan, ast_is_read_only, optimize_stmt};
+    use tidb_privilege::{Handle as PrivHandle, MySQLPrivilege, UserPrivileges, UserRecord};
+
+    let is = MockIS::new();
+    let domain = MockBindingsDomain::from_specs(&[]);
+    let mut snap = MySQLPrivilege::new();
+    snap.add_user(UserRecord::new(
+        "%",
+        "unpriv",
+        tidb_base::mysql::PrivilegeType(0),
+    ));
+    let priv_handle = Arc::new(PrivHandle::new(snap));
+    let pm = Arc::new(UserPrivileges::new("unpriv", "%", priv_handle));
+
+    let mut stmt = parse("ADMIN RELOAD BINDINGS", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    // Matches Go `ast.IsReadOnly` (`pkg/parser/ast/util.go:59-67`): `AdminReloadBindings` is false.
+    assert!(!ast_is_read_only(&stmt).unwrap());
+
+    let mut vars = make_vars("test");
+    vars.user = Some(tidb_parser::auth::UserIdentity {
+        username: "unpriv".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    let mut ctx = make_plan_ctx(&mut vars, domain as Arc<dyn DomainAccessor>);
+    ctx.privilege_manager = Some(pm);
+
+    // Must succeed for an unprivileged user (Go `planbuilder.go:1728-1729` returns before SuperPriv).
+    let mut node = new_node_w(&mut stmt);
+    let (plan, _) = optimize_stmt(&mut ctx, &mut node, &is, None)
+        .expect("ADMIN RELOAD BINDINGS must not require SuperPriv");
+    let OptimizedPlan::Physical(p) = plan else {
+        panic!("expected physical SQLBindPlan");
+    };
+    assert_eq!(p.kind(), PhysicalKind::SQLBindPlan);
+    assert!(p.schema().is_empty());
+    let bind_plan = p
+        .as_any()
+        .downcast_ref::<SQLBindPlan>()
+        .expect("SQLBindPlan");
+    assert_eq!(bind_plan.sql_bind_op, SQLBindOpType::OpReloadBindings);
+}
+
+#[test]
 fn deleted_binding_skips_prepare_hints_and_keeps_empty_compiled_id() {
     use std::sync::OnceLock;
     use std::sync::atomic::AtomicBool;

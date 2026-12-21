@@ -938,7 +938,7 @@ pub enum Stmt {
     Unported(Box<Node>),
 }
 
-/// `ast.AdminStmtType` (`pkg/parser/ast/misc.go:2463`, read-only `ADMIN SHOW` subset).
+/// `ast.AdminStmtType` (`pkg/parser/ast/misc.go:2463`, read-only `ADMIN SHOW` + binding reload subset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AdminStmtType {
     #[default]
@@ -948,6 +948,7 @@ pub enum AdminStmtType {
     AdminShowDDLJobQueriesWithRange,
     AdminShowSlow,
     AdminShowBDRRole,
+    AdminReloadBindings,
 }
 
 /// `ast.ShowSlowType` (`pkg/parser/ast/misc.go:2523`).

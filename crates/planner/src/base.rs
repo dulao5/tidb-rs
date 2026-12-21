@@ -176,6 +176,8 @@ pub enum PhysicalKind {
     AdminShowBDRRole,
     /// `*ShowSlow`.
     ShowSlow,
+    /// `*SQLBindPlan`.
+    SQLBindPlan,
     /// `*ShowNextRowID`.
     ShowNextRowID,
     /// `*Trace`.
