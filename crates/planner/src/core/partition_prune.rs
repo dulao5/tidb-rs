@@ -12,7 +12,7 @@ use tidb_model::PartitionInfo;
 use tidb_parser::model::{
     CIStr, PartitionTypeHash, PartitionTypeKey, PartitionTypeList, PartitionTypeRange,
 };
-use tidb_types::field_name::NameSlice;
+use tidb_types::field_name::FieldName;
 
 use crate::core::rule_partition_processor::{FullRange, PartitionProcessor};
 use crate::planctx::PlanCtx;
@@ -27,7 +27,7 @@ pub fn partition_pruning(
     conds: &[ExprRef],
     partition_names: &[CIStr],
     columns: &[std::sync::Arc<Column>],
-    names: &NameSlice,
+    names: &[std::sync::Arc<FieldName>],
 ) -> Result<Vec<isize>, Error> {
     let s = PartitionProcessor;
     let Some(pi) = tbl.meta().get_partition_info() else {

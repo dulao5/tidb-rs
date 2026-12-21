@@ -353,6 +353,25 @@ fn build_sbtest_table() -> Arc<TableInfo> {
     })
 }
 
+/// `sbtest1` plus `v BIGINT AS (k + 1) VIRTUAL` (column 4) and its index `v_1` (index 2).
+fn build_sbtest_table_with_virtual_column() -> Arc<TableInfo> {
+    let base = build_sbtest_table();
+    let mut v = (*make_col(4, 3, "v", TypeLonglong, 0)).clone();
+    v.generated_expr_string = "`k` + 1".to_owned();
+    v.generated_stored = false;
+    let mut deps = BTreeMap::new();
+    deps.insert("k".to_owned(), ());
+    v.dependences = Some(Box::new(deps));
+    let mut columns = base.columns.clone().unwrap_or_default();
+    columns.push(Arc::new(v));
+    let mut indices = base.indices.clone().unwrap_or_default();
+    indices.push(make_idx(2, "v_1", false, false, &[("v", 3)]));
+    let mut tbl = (*base).clone();
+    tbl.columns = Some(columns);
+    tbl.indices = Some(indices);
+    Arc::new(tbl)
+}
+
 fn build_stats_meta_table(layout: Layout) -> Arc<TableInfo> {
     let clustered = layout == Layout::Clustered;
     let mut indices = vec![make_idx(1, "idx_ver", false, false, &[("version", 0)])];
@@ -575,13 +594,16 @@ struct StatsEnv {
 
 impl StatsEnv {
     fn new(layout: Layout) -> Self {
+        Self::with_sbtest(layout, build_sbtest_table())
+    }
+
+    fn with_sbtest(layout: Layout, sbtest_tbl: Arc<TableInfo>) -> Self {
         let meta_tbl = build_stats_meta_table(layout);
         let hist_tbl = build_stats_histograms_table(layout);
         let buckets_tbl = build_stats_buckets_table(layout);
         let topn_tbl = build_stats_top_n_table();
         let fm_tbl = build_stats_fm_sketch_table(layout);
         let ext_tbl = build_stats_extended_table();
-        let sbtest_tbl = build_sbtest_table();
 
         let data = new_data();
         data.add_db(
@@ -758,8 +780,10 @@ impl StatsEnv {
             }
         }
 
-        // 2. stats_histograms: col 2 (`k`) & idx 1 (`k_1`)
-        for hist in [
+        // 2. stats_histograms: col 2 (`k`) & idx 1 (`k_1`); with the virtual column `v`, also the
+        //    zero placeholder row ANALYZE writes for `v` (stats_ver 0, NDV 0, no NULLs) and the
+        //    analyzed row of its index `v_1`.
+        let mut hists = vec![
             StatsHistogramRow {
                 table_id: SBTEST_TID,
                 is_index: 0,
@@ -788,7 +812,38 @@ impl StatsEnv {
                 flag: 1,
                 last_analyze_pos: None,
             },
-        ] {
+        ];
+        if self.sbtest_tbl.find_index_by_id(2).is_some() {
+            hists.push(StatsHistogramRow {
+                table_id: SBTEST_TID,
+                is_index: 0,
+                hist_id: 4,
+                distinct_count: 0,
+                version,
+                null_count: 0,
+                cm_sketch: Vec::new(),
+                tot_col_size: 0,
+                stats_ver: 0,
+                correlation: 0.0,
+                flag: 0,
+                last_analyze_pos: None,
+            });
+            hists.push(StatsHistogramRow {
+                table_id: SBTEST_TID,
+                is_index: 1,
+                hist_id: 2,
+                distinct_count: 1000,
+                version,
+                null_count: 0,
+                cm_sketch: Vec::new(),
+                tot_col_size: 0,
+                stats_ver: 2,
+                correlation: 0.0,
+                flag: 1,
+                last_analyze_pos: None,
+            });
+        }
+        for hist in hists {
             let handle = if self.layout == Layout::Clustered {
                 let mut enc = Vec::new();
                 encode_key(
@@ -1700,6 +1755,75 @@ fn explain_records_used_stats_pseudo_partial_and_full() {
     assert!(
         !joined.contains("stats:pseudo") && !joined.contains("stats:partial"),
         "expected full stats (no pseudo/partial tag) in EXPLAIN:\n{joined}"
+    );
+
+    ctrl.block_on(async {
+        domain.close().await;
+    });
+    ctrl.shutdown_timeout(Duration::from_secs(2));
+}
+
+/// After ANALYZE, `mysql.stats_histograms` holds a zero placeholder row for a virtual generated
+/// column (`stats_ver` 0, NDV 0, no NULLs). Go v8.5.8 loads it as a column that exists but is not
+/// analyzed; the predicate on it triggers a sync load that installs an empty column
+/// (`statistics.EmptyColumn`, status unInitialized), so `EXPLAIN` over the index on the column
+/// prints `stats:partial[v:unInitialized]`, not `stats:partial[v:missing]`.
+#[test]
+fn explain_over_an_indexed_virtual_column_reports_it_uninitialized() {
+    let _guard = PLANNER_SYNCLOAD_TEST_LOCK.lock();
+    let env = StatsEnv::with_sbtest(Layout::Clustered, build_sbtest_table_with_virtual_column());
+    let store = MockMvccStore::new(100);
+    store.put_snapshot(100, env.write_dataset(100, 10_000, 5_000));
+    let ctrl = tidb_runtime::ControlRuntime::new().unwrap();
+    let domain = Arc::new(tidb_domain::new_domain(Arc::new(SharedMockStore(
+        Arc::clone(&store),
+    ))));
+    domain.info_cache().insert(Arc::clone(&env.is), 100);
+    let is_lookup: Arc<dyn InfoSchemaLookup> = Arc::new(SimpleIS {
+        sbtest: Arc::clone(&env.sbtest_tbl),
+    });
+
+    // Start the stats workers (InitStats + SubLoadWorkers) as the server does.
+    domain.set_stats_lease(Some(Duration::from_secs(60)));
+    ctrl.block_on(async {
+        domain
+            .load_and_update_stats_loop(&ctrl.handle())
+            .expect("LoadAndUpdateStatsLoop");
+        let sh = domain.stats_handle().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), sh.wait_init_stats_done())
+            .await
+            .expect("InitStats done");
+    });
+    let sh = domain.stats_handle().unwrap();
+
+    let mut vars = new_vars();
+    vars.state.stats_load_sync_wait = 500;
+    let sql = "EXPLAIN SELECT k FROM sbtest1 WHERE v = 43";
+    let mut parsed = tidb_parser::parse(sql, &Default::default()).unwrap();
+    let mut node = new_node_w(&mut parsed.stmts[0]);
+    node.set_text(sql);
+    let mut parts = make_parts(&vars, &is_lookup, &domain, None, &[]);
+    parts.stats_handle = Some(Arc::clone(&sh));
+    let mut ctx = parts.plan_ctx(&mut vars);
+    let (plan, _) =
+        tidb_planner::optimize::optimize_stmt(&mut ctx, &mut node, is_lookup.as_ref(), None)
+            .unwrap();
+    let tidb_planner::optimize::OptimizedPlan::Physical(phys) = plan else {
+        panic!("expected physical Explain plan");
+    };
+    let explain = phys
+        .as_any()
+        .downcast_ref::<tidb_planner::core::common_plans::Explain>()
+        .expect("Explain plan");
+    let rows = explain.render_result(&ctx).unwrap();
+    let joined: String = rows
+        .iter()
+        .map(|r| r.join(" | "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("v_1") && joined.contains("stats:partial[v:unInitialized]"),
+        "expected an index range over v_1 with stats:partial[v:unInitialized]:\n{joined}"
     );
 
     ctrl.block_on(async {

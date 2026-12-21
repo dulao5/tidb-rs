@@ -599,6 +599,14 @@ impl ExecutorBuilder {
                     return self.build_show_slow(sctx, v);
                 }
             }
+            PhysicalKind::SQLBindPlan => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::SQLBindPlan>()
+                {
+                    return self.build_sql_bind_exec(sctx, v);
+                }
+            }
             PhysicalKind::Apply => {
                 if let Some(v) = v
                     .as_any()
@@ -711,6 +719,7 @@ impl ExecutorBuilder {
             | PhysicalKind::ShowDDLJobQueriesWithRange
             | PhysicalKind::AdminShowBDRRole
             | PhysicalKind::ShowSlow
+            | PhysicalKind::SQLBindPlan
             | PhysicalKind::Explain
             | PhysicalKind::MemTable
             | PhysicalKind::Show
@@ -1730,6 +1739,28 @@ impl ExecutorBuilder {
         )))
     }
 
+    // go: executorBuilder.buildSQLBindExec L2 (OpReloadBindings in S3; Create/Drop/Set/Flush/Capture/Evolve in S5/S6)
+    fn build_sql_bind_exec(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::common_plans::SQLBindPlan,
+    ) -> Option<Box<dyn Executor>> {
+        let domain = sctx.get_domain();
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(crate::bind::SQLBindExec::new(
+            base,
+            v.sql_bind_op,
+            domain,
+        )))
+    }
+
     // go: executorBuilder.buildShowSlow L1
     fn build_show_slow(
         &mut self,
@@ -1899,13 +1930,22 @@ impl ExecutorBuilder {
             return None;
         }
         let mut prechecked_bindings = Vec::new();
-        if v.contents.tp == T::Bindings && v.contents.global_scope {
-            let entries = match sctx.get_all_global_bindings().await {
-                Ok(entries) => entries,
-                Err(err) => {
-                    self.err = Some(err);
-                    return None;
+        if v.contents.tp == T::Bindings {
+            let entries = if v.contents.global_scope {
+                match sctx.get_all_global_bindings().await {
+                    Ok(entries) => entries,
+                    Err(err) => {
+                        self.err = Some(err);
+                        return None;
+                    }
                 }
+            } else {
+                sctx.get_session_vars()
+                    .state
+                    .session_binding_handle
+                    .as_ref()
+                    .map(|h| h.get_all_session_bindings())
+                    .unwrap_or_default()
             };
             prechecked_bindings.reserve(entries.len());
             for hint in entries {
@@ -1941,9 +1981,14 @@ impl ExecutorBuilder {
                 }
                 let Some(tables) = tidb_parser::collect_table_names_checked(&parsed.stmts[0])
                 else {
-                    // Unported AST node (e.g. DML binding): stop cleanly before `Executor::open`
-                    // so `--new-stack=fallback` restores `StmtCheckpoint` and `visibleChecker`
-                    // never silently skips `SelectPriv` checks on unported statement types.
+                    // Unported AST node (e.g. DML binding owned by D09.15, or unported SELECT AST
+                    // owned by D02.2): record the real owning block explicitly rather than
+                    // returning `None` with `self.err == None` (which previously fell through to
+                    // `blocked("D12.15", ...)` in `build_show`).
+                    self.err = Some(tidb_planner::bindinfo::unported_binding_ast_error(
+                        &hint.bind_sql,
+                        "SHOW GLOBAL BINDINGS: binding uses an unported AST",
+                    ));
                     return None;
                 };
                 prechecked_bindings.push((hint, tables));
@@ -2091,15 +2136,7 @@ impl ExecutorBuilder {
         };
         let binding_cache_status = if v.contents.tp == T::BindingCacheStatus {
             match sctx.fetch_binding_cache_status().await {
-                Ok((in_cache, in_table, mem_capacity)) => {
-                    let entries = match sctx.get_all_global_bindings().await {
-                        Ok(entries) => entries,
-                        Err(err) => {
-                            self.err = Some(err);
-                            return None;
-                        }
-                    };
-                    let mem_usage = crate::show::calc_bind_cache_mem_usage(&entries);
+                Ok((in_cache, in_table, mem_usage, mem_capacity)) => {
                     Some((in_cache, in_table, mem_usage, mem_capacity))
                 }
                 Err(err) => {
@@ -3729,7 +3766,7 @@ fn build_union_scan_from_reader_inner(
         connection_id,
         conditions,
         conditions_with_vir_col,
-        columns: Vec::new(),
+        columns: tidb_model::ColInfos::new(),
         table: None,
         added_rows_iter: None,
         cursor4_add_rows: None,
@@ -4169,14 +4206,9 @@ pub(crate) fn partition_pruning_exec(
             info.pruning_conds.as_slice(),
             info.partition_names.as_slice(),
             info.columns.as_slice(),
-            &info.column_names,
+            info.column_names.as_slice(),
         ),
-        None => (
-            &[][..],
-            &[][..],
-            &[][..],
-            &tidb_types::field_name::NameSlice::default(),
-        ),
+        None => (&[][..], &[][..], &[][..], &[][..]),
     };
     let idx_arr = {
         let parts = sctx.get_plan_ctx();
@@ -9081,7 +9113,7 @@ mod tests {
         }));
         let mut scan = PhysicalTableScan {
             table: Arc::clone(&tbl_info),
-            columns: vec![c_int_info, c_str_info],
+            columns: vec![c_int_info, c_str_info].into(),
             store_type: TiKV,
             ..Default::default()
         };
@@ -9686,8 +9718,8 @@ mod tests {
         // Prune explicitly to p0 (101) and p2 (103), excluding p1 (102).
         let plan_part_info = Some(Arc::new(PhysPlanPartInfo {
             partition_names: vec![CIStr::new("p0"), CIStr::new("p2")],
-            columns: all_cols,
-            column_names: all_names,
+            columns: all_cols.into(),
+            column_names: all_names.into(),
             ..Default::default()
         }));
         let stats = Some(Arc::new(tidb_planner::property::StatsInfo {
@@ -9709,7 +9741,8 @@ mod tests {
                     Arc::clone(&c_k),
                     Arc::clone(&c_a),
                     Arc::clone(&pid_col_info),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             };
             idx_scan.set_id(10);
@@ -9832,7 +9865,8 @@ mod tests {
                     Arc::clone(&c_k),
                     Arc::clone(&c_a),
                     Arc::clone(&pid_col_info),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             };
             idx_scan.set_id(20);
@@ -9846,7 +9880,7 @@ mod tests {
 
             let mut tbl_scan = PhysicalTableScan {
                 table: Arc::clone(&tbl_info),
-                columns: vec![Arc::clone(&c_a), Arc::clone(&c_v)],
+                columns: vec![Arc::clone(&c_a), Arc::clone(&c_v)].into(),
                 store_type: TiKV,
                 ..Default::default()
             };

@@ -2056,5 +2056,125 @@ pub fn shadow_unsupported_total(block: &str) -> u64 {
     SHADOW_UNSUPPORTED_TOTAL.with_label_values(&[block]).get()
 }
 
+// ---------------------------------------------------------------------------------------------
+// SQL Binding Cache metrics (Go pkg/metrics/bindinfo.go:21-65, D13.2 S1).
+
+static BINDING_CACHE_HIT_COUNTER: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::with_opts(
+            Opts::new("binding_cache_hit_total", "Counter of binding cache hit.")
+                .namespace("tidb")
+                .subsystem("server"),
+        )
+        .expect("valid metric"),
+    )
+});
+
+static BINDING_CACHE_MISS_COUNTER: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::with_opts(
+            Opts::new("binding_cache_miss_total", "Counter of binding cache miss.")
+                .namespace("tidb")
+                .subsystem("server"),
+        )
+        .expect("valid metric"),
+    )
+});
+
+static BINDING_CACHE_MEM_USAGE: LazyLock<Gauge> = LazyLock::new(|| {
+    register(
+        Gauge::with_opts(
+            Opts::new("binding_cache_mem_usage", "Memory usage of binding cache.")
+                .namespace("tidb")
+                .subsystem("server"),
+        )
+        .expect("valid metric"),
+    )
+});
+
+static BINDING_CACHE_MEM_LIMIT: LazyLock<Gauge> = LazyLock::new(|| {
+    register(
+        Gauge::with_opts(
+            Opts::new("binding_cache_mem_limit", "Memory limit of binding cache.")
+                .namespace("tidb")
+                .subsystem("server"),
+        )
+        .expect("valid metric"),
+    )
+});
+
+static BINDING_CACHE_NUM_BINDINGS: LazyLock<Gauge> = LazyLock::new(|| {
+    register(
+        Gauge::with_opts(
+            Opts::new(
+                "binding_cache_num_bindings",
+                "Number of bindings in binding cache.",
+            )
+            .namespace("tidb")
+            .subsystem("server"),
+        )
+        .expect("valid metric"),
+    )
+});
+
+/// Eagerly initialize the 5 SQL binding cache metrics (Go `metrics.InitBindInfoMetrics`).
+pub fn init_bindinfo_metrics() {
+    LazyLock::force(&BINDING_CACHE_HIT_COUNTER);
+    LazyLock::force(&BINDING_CACHE_MISS_COUNTER);
+    LazyLock::force(&BINDING_CACHE_MEM_USAGE);
+    LazyLock::force(&BINDING_CACHE_MEM_LIMIT);
+    LazyLock::force(&BINDING_CACHE_NUM_BINDINGS);
+}
+
+/// Increment `tidb_server_binding_cache_hit_total` (`BindingCacheHitCounter`).
+pub fn binding_cache_hit_inc() {
+    BINDING_CACHE_HIT_COUNTER.inc();
+}
+
+/// Current value of `tidb_server_binding_cache_hit_total` (tests).
+pub fn binding_cache_hit_total() -> u64 {
+    BINDING_CACHE_HIT_COUNTER.get()
+}
+
+/// Increment `tidb_server_binding_cache_miss_total` (`BindingCacheMissCounter`).
+pub fn binding_cache_miss_inc() {
+    BINDING_CACHE_MISS_COUNTER.inc();
+}
+
+/// Current value of `tidb_server_binding_cache_miss_total` (tests).
+pub fn binding_cache_miss_total() -> u64 {
+    BINDING_CACHE_MISS_COUNTER.get()
+}
+
+/// Set `tidb_server_binding_cache_mem_usage` (`BindingCacheMemUsage`).
+pub fn binding_cache_mem_usage_set(val: f64) {
+    BINDING_CACHE_MEM_USAGE.set(val);
+}
+
+/// Current value of `tidb_server_binding_cache_mem_usage` (tests).
+pub fn binding_cache_mem_usage() -> f64 {
+    BINDING_CACHE_MEM_USAGE.get()
+}
+
+/// Set `tidb_server_binding_cache_mem_limit` (`BindingCacheMemLimit`).
+pub fn binding_cache_mem_limit_set(val: f64) {
+    BINDING_CACHE_MEM_LIMIT.set(val);
+}
+
+/// Current value of `tidb_server_binding_cache_mem_limit` (tests).
+pub fn binding_cache_mem_limit() -> f64 {
+    BINDING_CACHE_MEM_LIMIT.get()
+}
+
+/// Set `tidb_server_binding_cache_num_bindings` (`BindingCacheNumBindings`).
+pub fn binding_cache_num_bindings_set(val: f64) {
+    BINDING_CACHE_NUM_BINDINGS.set(val);
+}
+
+/// Current value of `tidb_server_binding_cache_num_bindings` (tests).
+pub fn binding_cache_num_bindings() -> f64 {
+    BINDING_CACHE_NUM_BINDINGS.get()
+}
+
 #[cfg(test)]
 mod tests;

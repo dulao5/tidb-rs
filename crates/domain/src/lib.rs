@@ -12,6 +12,7 @@
 
 pub mod analyze_jobs;
 pub mod bind_info;
+pub mod bind_info_write;
 pub mod column_stats_usage;
 pub mod domain;
 pub mod domain_sysvars;
@@ -34,9 +35,18 @@ pub use analyze_jobs::{
     sort_and_limit_analyze_jobs,
 };
 pub use bind_info::{
-    BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK, BindInfoCache, BindInfoRow, BindInfoSnapshot,
-    DEFAULT_BIND_INFO_LEASE, load_bind_info_snapshot, load_bind_info_snapshot_with_loc,
-    parse_bind_info_lease,
+    BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK, BindInfoCache, BindInfoRow, BindInfoSnapshot, BindingCache,
+    DEFAULT_BIND_INFO_LEASE, ERR_BINDING_CACHE_MEM_EXCEEDED, FuzzyBindingCache,
+    LAST_PLAN_BINDING_UPDATE_TIME, PrepareBindingHintsFn, calc_bind_cache_kv_mem,
+    count_enabled_bindings_in_storage, load_bind_info_entries_for_digest, load_bind_info_snapshot,
+    load_bind_info_snapshot_with_loc, parse_bind_info_lease, set_prepare_binding_hints,
+};
+pub use bind_info_write::{
+    BINDING_STATUS_DELETED, BINDING_STATUS_DISABLED, BINDING_STATUS_ENABLED, BINDING_STATUS_USING,
+    BindInfoStore, BindInfoTxnError, BindInfoWriteSchema, BindInfoWriteTxn, GlobalBindingSpec,
+    encode_bind_info_record, encode_sql_index_kv, encode_time_index_kv, lock_bind_info_table,
+    resolve_bind_info_write_schema, run_pessimistic_bind_txn, sql_index_prefix_range,
+    time_index_lt_range, utc_now_timestamp3, utc_timestamp3_from_system_time,
 };
 pub use column_stats_usage::{
     ColumnStatsUsageRow, decode_column_stats_usage_row, load_column_stats_usage,

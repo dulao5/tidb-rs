@@ -546,6 +546,10 @@ pub struct SessionVarsFields {
     /// PrevFoundInBinding indicates whether the last execution plan is matched with the hints in the binding.
     /// Go: `PrevFoundInBinding bool`
     pub prev_found_in_binding: bool,
+    /// True for the current statement when Decision 4A async pre-resolution loaded an evicted
+    /// global binding from storage (suppresses double-counting `binding_cache_hit_total`, matching
+    /// Go `fuzzyBindingCache.FuzzyMatchingBinding`).
+    pub binding_preloaded_from_storage: bool,
     /// OptimizerUseInvisibleIndexes indicates whether optimizer can use invisible index
     /// Go: `OptimizerUseInvisibleIndexes bool`
     pub optimizer_use_invisible_indexes: bool,
@@ -1101,6 +1105,7 @@ impl Default for SessionVarsFields {
             prev_found_in_plan_cache: false,
             found_in_binding: false,
             prev_found_in_binding: false,
+            binding_preloaded_from_storage: false,
             optimizer_use_invisible_indexes: false,
             select_limit: u64::MAX,
             enable_clustered_index: 1,

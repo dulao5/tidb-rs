@@ -3020,7 +3020,6 @@ fn vs2_04b_select_distinct_edge_cases_run_on_new_stack() {
 /// `PlanBuilder::build_explain`, `executorBuilder::build_explain`, and `ExplainExec`.
 #[test]
 fn explain_non_analyze_end_to_end() {
-    use tidb_base::blocked::blocked_by;
     use tidb_base::mysql::{MaxBlobWidth, TypeString, UnsignedFlag};
 
     let (_store, mut s) = sysbench_session();
@@ -3121,9 +3120,9 @@ fn explain_non_analyze_end_to_end() {
     assert_eq!(err.code(), 1791, "{err}");
 
     // 8. When tidb_enable_non_prepared_plan_cache = ON (e.g., via SysVarSync in a mixed
-    // cluster), EXPLAIN in row/brief/verbose still bypasses the non-prepared plan cache
-    // (Go pkg/planner/optimize.go:72-84), while non-fast-plan EXPLAIN FORMAT = 'plan_cache'
-    // hits blocked-by:EXC.A3.
+    // cluster), EXPLAIN in row/brief/verbose and EXPLAIN FORMAT = 'plan_cache' all succeed
+    // (get_plan_from_non_prepared_plan_cache treats the unported cache as a permanent miss
+    // under EXC.A3 and falls through to normal optimization instead of returning error 1235).
     s.vars_mut().enable_non_prepared_plan_cache = true;
     let (_, rows) = run_text(&mut s, "EXPLAIN SELECT c FROM sbtest1 WHERE id = 1").unwrap();
     assert_eq!(
@@ -3136,13 +3135,50 @@ fn explain_non_analyze_end_to_end() {
     )
     .unwrap();
     assert_eq!(rows[0][0], "TableReader", "{rows:?}");
-    let err = run_text(
+    let (_, rows) = run_text(
         &mut s,
         "EXPLAIN FORMAT = 'plan_cache' SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 100",
     )
-    .unwrap_err();
-    assert_eq!(blocked_by(&err), Some("EXC.A3"), "{err}");
+    .unwrap();
+    assert!(rows[0][0].starts_with("TableReader"), "{rows:?}");
     s.vars_mut().enable_non_prepared_plan_cache = false;
+}
+
+/// Regression test: when `tidb_enable_non_prepared_plan_cache = ON` (for example in a mixed
+/// cluster via global sysvar sync), literal SELECT statements must not fail with 1235
+/// (`blocked-by:EXC.A3`); they fall through to normal optimization as a cache miss and return
+/// the expected rows.
+#[test]
+fn non_prepared_plan_cache_on_literal_select_succeeds() {
+    let (_store, mut s) = sysbench_session();
+    let (_, baseline_point) = run_text(&mut s, "SELECT id, c FROM sbtest1 WHERE id = 1").unwrap();
+    let (_, baseline_range) = run_text(
+        &mut s,
+        "SELECT id, k FROM sbtest1 WHERE id BETWEEN 1 AND 2 ORDER BY id",
+    )
+    .unwrap();
+
+    let set_sql = "SET SESSION tidb_enable_non_prepared_plan_cache = ON";
+    assert!(
+        block_on(s.execute_stmt(parse(set_sql), set_sql))
+            .unwrap()
+            .is_none()
+    );
+    assert!(s.vars().enable_non_prepared_plan_cache);
+
+    // Literal expression, PointGet, and TableReader literal queries all succeed without 1235.
+    let (_, rows) = run_text(&mut s, "SELECT 1 + 2").unwrap();
+    assert_eq!(rows, texts(&[&["3"]]));
+
+    let (_, rows) = run_text(&mut s, "SELECT id, c FROM sbtest1 WHERE id = 1").unwrap();
+    assert_eq!(rows, baseline_point);
+
+    let (_, rows) = run_text(
+        &mut s,
+        "SELECT id, k FROM sbtest1 WHERE id BETWEEN 1 AND 2 ORDER BY id",
+    )
+    .unwrap();
+    assert_eq!(rows, baseline_range);
 }
 
 /// Whether `s` is a duration as Go's `execdetails.FormatDuration` prints one (`1.5ms`, `0s`).
@@ -9194,4 +9230,318 @@ fn d022_slice4_prepare_execute_non_select_end_to_end() {
     );
     exec_ok(&mut s, "EXECUTE s_dh");
     exec_ok(&mut s, "DEALLOCATE PREPARE s_dh");
+}
+
+/// D13.2 Slice 1 (`specs/D13.2-sql-binding/spec.md` §5.3): end-to-end verification through
+/// `Session` of:
+/// 1. `SHOW STATUS LIKE 'last_plan_binding_update_time'` reporting `BindInfoCache`'s update time;
+/// 2. `SHOW BINDING_CACHE STATUS` reporting `bindings_in_cache < bindings_in_table` under LRU
+///    eviction and reflecting `SET GLOBAL tidb_mem_quota_binding_cache`;
+/// 3. `SHOW GLOBAL BINDINGS` reading cache without KV scan, and returning `blocked("D09.15", ...)`
+///    (not `D12.15`) when a DML binding is present;
+/// 4. First `SELECT` after LRU eviction preloading asynchronously, hitting the reloaded binding
+///    (`@@last_plan_from_binding = 1`), and emitting `"loading binding from storage takes ..."` in
+///    `SHOW WARNINGS`.
+#[test]
+fn d132_s1_session_lru_preload_statusvar_cache_status_and_dml_show() {
+    use std::sync::atomic::Ordering;
+    use tidb_base::mysql::{TypeBlob, TypeTimestamp, TypeVarchar};
+    use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_parser::types::FieldType;
+    use tidb_tablecodec::rowcodec::Encoder;
+    use tidb_tablecodec::tablecodec as tc;
+    use tidb_types::datum::{Datum, new_string_datum, new_time_datum};
+    use tidb_types::time::{from_date_checked, new_time};
+
+    let rt = super::join_results::runtime();
+    let _enter = rt.enter();
+    let _ext_ts_guard = ExternalTsHookGuard::lock_and_install(None);
+
+    // RAII restore for process-global MemQuotaBindingCache so sibling tests keep 64 MB.
+    struct RestoreQuota(i64);
+    impl Drop for RestoreQuota {
+        fn drop(&mut self) {
+            tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
+                .store(self.0, Ordering::SeqCst);
+            tidb_sessionctx::variable::tidb_vars::notify_binding_cache_capacity_changed(self.0);
+        }
+    }
+    let prev_quota =
+        tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache.load(Ordering::SeqCst);
+    let _restore_quota = RestoreQuota(prev_quota);
+
+    let (store, mut s) = sysbench_session();
+    let bind_tbl_id = 9042i64;
+    let col = |id: i64, name: &str, tp: u8| {
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset: (id - 1) as isize,
+            field_type: FieldType::new(tp),
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let bind_tbl = TableInfo {
+        id: bind_tbl_id,
+        name: CIStr::new("bind_info"),
+        columns: Some(vec![
+            col(1, "original_sql", TypeBlob),
+            col(2, "bind_sql", TypeBlob),
+            col(3, "default_db", TypeBlob),
+            col(4, "status", TypeBlob),
+            col(5, "create_time", TypeTimestamp),
+            col(6, "update_time", TypeTimestamp),
+            col(7, "charset", TypeBlob),
+            col(8, "collation", TypeBlob),
+            col(9, "source", TypeVarchar),
+            col(10, "sql_digest", TypeVarchar),
+            col(11, "plan_digest", TypeVarchar),
+        ]),
+        state: StatePublic,
+        version: 5,
+        max_column_id: 11,
+        ..Default::default()
+    };
+
+    // Build an InfoSchema containing both `test.sbtest1` and `mysql.bind_info`.
+    let base_is = s.core.sctx.get_info_schema();
+    let test_db = (*base_is
+        .schema_by_name(&CIStr::new("test"))
+        .expect("test db"))
+    .clone();
+    let sbtest1 = base_is
+        .table_by_name_resident(&CIStr::new("test"), &CIStr::new("sbtest1"))
+        .unwrap()
+        .expect("sbtest1");
+    let bind_tbl_arc = Arc::new(bind_tbl);
+    let mysql_db_id = test_db.id + 1;
+    let mut mysql_db = DBInfo {
+        id: mysql_db_id,
+        name: CIStr::new("mysql"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    mysql_db.deprecated.tables = Some(vec![Arc::clone(&bind_tbl_arc)]);
+    let is_data = tidb_infoschema::new_data();
+    let mut is_b = tidb_infoschema::new_builder(None, None, Arc::clone(&is_data));
+    rt.block_on(is_b.init_with_db_infos(vec![test_db.clone(), mysql_db], vec![], vec![], 10))
+        .unwrap();
+    is_data.add(
+        tidb_infoschema::infoschema_v2::TableItem {
+            db_name: CIStr::new("test"),
+            db_id: test_db.id,
+            table_name: sbtest1.meta().name.clone(),
+            table_id: sbtest1.meta().id,
+            schema_version: 10,
+            tomb: false,
+        },
+        Arc::clone(&sbtest1),
+    );
+    let bind_tbl_obj = tidb_infoschema::table::table_from_meta(
+        tidb_infoschema::autoid::new_allocators_from_tbl_info(None, mysql_db_id, &bind_tbl_arc),
+        Arc::clone(&bind_tbl_arc),
+    )
+    .expect("bind_info table");
+    is_data.add(
+        tidb_infoschema::infoschema_v2::TableItem {
+            db_name: CIStr::new("mysql"),
+            db_id: mysql_db_id,
+            table_name: bind_tbl_arc.name.clone(),
+            table_id: bind_tbl_arc.id,
+            schema_version: 10,
+            tomb: false,
+        },
+        bind_tbl_obj,
+    );
+    let combined_is = Arc::new(rt.block_on(is_b.build(10)));
+
+    // Populate 2 enabled global bindings in `mysql.bind_info` inside `store`.
+    let mk_time = |sec: isize| {
+        let (ct, _) = from_date_checked(2026, 3, 5, 10, 0, sec, 0);
+        new_time(ct, TypeTimestamp, 3)
+    };
+    let (orig_a, dig_a) = tidb_parser::normalize_digest_for_binding(
+        "SELECT `id` FROM `test`.`sbtest1` WHERE `k` = 1",
+    );
+    let (orig_b, dig_b) = tidb_parser::normalize_digest_for_binding(
+        "SELECT `c` FROM `test`.`sbtest1` WHERE `id` = 1",
+    );
+    let row_a = tidb_domain::BindInfoRow {
+        original_sql: orig_a,
+        bind_sql: "SELECT /*+ USE_INDEX(sbtest1, k_1) */ `id` FROM `test`.`sbtest1` WHERE `k` = 1"
+            .to_owned(),
+        default_db: "test".to_owned(),
+        status: "enabled".to_owned(),
+        create_time: mk_time(1),
+        update_time: mk_time(1),
+        charset: "utf8mb4".to_owned(),
+        collation: "utf8mb4_bin".to_owned(),
+        source: "manual".to_owned(),
+        sql_digest: dig_a.string().to_owned(),
+        plan_digest: String::new(),
+    };
+    let row_b = tidb_domain::BindInfoRow {
+        original_sql: orig_b,
+        bind_sql:
+            "SELECT /*+ USE_INDEX(sbtest1, PRIMARY) */ `c` FROM `test`.`sbtest1` WHERE `id` = 1"
+                .to_owned(),
+        default_db: "test".to_owned(),
+        status: "enabled".to_owned(),
+        create_time: mk_time(2),
+        update_time: mk_time(2),
+        charset: "utf8mb4".to_owned(),
+        collation: "utf8mb4_bin".to_owned(),
+        source: "manual".to_owned(),
+        sql_digest: dig_b.string().to_owned(),
+        plan_digest: String::new(),
+    };
+    let encode_row = |rowid: i64, r: &tidb_domain::BindInfoRow| {
+        let col_ids = [1i64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let vals: Vec<Datum> = vec![
+            new_string_datum(r.original_sql.clone()),
+            new_string_datum(r.bind_sql.clone()),
+            new_string_datum(r.default_db.clone()),
+            new_string_datum(r.status.clone()),
+            new_time_datum(r.create_time),
+            new_time_datum(r.update_time),
+            new_string_datum(r.charset.clone()),
+            new_string_datum(r.collation.clone()),
+            new_string_datum(r.source.clone()),
+            new_string_datum(r.sql_digest.clone()),
+            new_string_datum(r.plan_digest.clone()),
+        ];
+        let mut enc = Encoder::default();
+        let val = enc
+            .encode(
+                Some(&tidb_base::gostd::time::utc()),
+                &col_ids,
+                &vals,
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        let key =
+            tc::encode_row_key_with_handle(bind_tbl_id, &tidb_kv::key::IntHandle(rowid).into());
+        (key.0, val)
+    };
+    {
+        let (k1, v1) = encode_row(1, &row_a);
+        let (k2, v2) = encode_row(2, &row_b);
+        let mut rows = store.rows.lock();
+        rows.insert(k1, v1);
+        rows.insert(k2, v2);
+    }
+
+    let dom = Arc::new(tidb_domain::new_domain(
+        Arc::clone(&store) as Arc<dyn Storage>
+    ));
+    dom.info_cache().insert(Arc::clone(&combined_is), 10);
+
+    // Register planner hint preparer before loading so compiled_id populates on load.
+    tidb_planner::bindinfo::register_binding_hint_preparer();
+
+    // Size capacity to hold only 1 of the 2 bindings -> `row_a` (older) is evicted.
+    let snap_one = tidb_domain::BindInfoSnapshot::from_rows(vec![row_a.clone()]);
+    let one_mem = tidb_domain::calc_bind_cache_kv_mem(
+        dig_a.string(),
+        &[Arc::clone(&snap_one.all_bindings()[0])],
+    );
+    let tight_cap = one_mem + 16;
+    dom.bind_info_cache().set_binding_cache_capacity(tight_cap);
+    block_on(dom.reload_bind_info()).unwrap();
+
+    s.set_domain(Some(Arc::clone(&dom)));
+    s.core.sctx.vars.current_db = "test".to_owned();
+    s.core.sctx.vars.use_plan_baselines = true;
+
+    // 1. SHOW STATUS LIKE 'last_plan_binding_update_time'
+    let (_, status_rows) =
+        run_text(&mut s, "SHOW STATUS LIKE 'last_plan_binding_update_time'").expect("SHOW STATUS");
+    assert_eq!(status_rows.len(), 1);
+    assert_eq!(status_rows[0][0], "last_plan_binding_update_time");
+    let expected_ts =
+        String::from_utf8_lossy(&dom.bind_info_cache().get_last_update_time().string())
+            .into_owned();
+    assert_ne!(expected_ts, "0000-00-00 00:00:00");
+    assert_eq!(status_rows[0][1], expected_ts);
+
+    // 2. SHOW BINDING_CACHE STATUS: in_cache (1) < in_table (2)
+    let (_, cache_rows) = run_text(&mut s, "SHOW BINDING_CACHE STATUS").unwrap();
+    assert_eq!(cache_rows.len(), 1);
+    assert_eq!(cache_rows[0][0], "1");
+    assert_eq!(cache_rows[0][1], "2");
+    assert_ne!(cache_rows[0][2], "0 Bytes");
+
+    // 3. First SELECT matching evicted `row_a` triggers async preload -> hits binding on first run,
+    //    records `"loading binding from storage takes ..."` in SHOW WARNINGS, and increments ONLY
+    //    `binding_cache_miss_total` (NOT `binding_cache_hit_total`, matching Go).
+    let hits_before_miss = tidb_metrics::binding_cache_hit_total();
+    let misses_before = tidb_metrics::binding_cache_miss_total();
+    let _ = run_text(&mut s, "SELECT id FROM sbtest1 WHERE k = 1").unwrap();
+    assert!(
+        s.vars().found_in_binding,
+        "first statement after LRU eviction must hit preloaded binding"
+    );
+    assert_eq!(
+        tidb_metrics::binding_cache_miss_total(),
+        misses_before + 1,
+        "evicted preload must increment miss counter"
+    );
+    assert_eq!(
+        tidb_metrics::binding_cache_hit_total(),
+        hits_before_miss,
+        "evicted preload must NOT double-count hit counter"
+    );
+    let (_, warn_rows) = run_text(&mut s, "SHOW WARNINGS").unwrap();
+    assert!(
+        warn_rows
+            .iter()
+            .any(|r| r[2].starts_with("loading binding from storage takes ")),
+        "expected binding storage preload warning in SHOW WARNINGS, got: {warn_rows:?}"
+    );
+
+    // Subsequent SELECT hits cached `row_a` directly -> increments hit counter, NOT miss counter.
+    let hits_before_hit = tidb_metrics::binding_cache_hit_total();
+    let misses_before_hit = tidb_metrics::binding_cache_miss_total();
+    let _ = run_text(&mut s, "SELECT id FROM sbtest1 WHERE k = 1").unwrap();
+    assert!(s.vars().found_in_binding);
+    assert_eq!(tidb_metrics::binding_cache_hit_total(), hits_before_hit + 1);
+    assert_eq!(tidb_metrics::binding_cache_miss_total(), misses_before_hit);
+
+    // 4. `tidb_mem_quota_binding_cache` SetGlobal hook updates SHOW BINDING_CACHE STATUS memory_quota.
+    let sv = tidb_sessionctx::variable::get_sys_var("tidb_mem_quota_binding_cache")
+        .expect("tidb_mem_quota_binding_cache sysvar");
+    let set_global = sv.set_global.expect("set_global hook");
+    set_global(&mut s.core.sctx.vars, "131072").unwrap();
+    let (_, cache_rows_after) = run_text(&mut s, "SHOW BINDING_CACHE STATUS").unwrap();
+    assert_eq!(cache_rows_after[0][3], "128 KB");
+
+    // 5. SHOW GLOBAL BINDINGS with a comment-prefixed DML binding returns blocked("D09.15"), NOT D12.15/D02.2.
+    let dml_row = tidb_domain::BindInfoRow {
+        original_sql: "insert into `test` . `sbtest1` values ( ? , ? , ? , ? )".to_owned(),
+        bind_sql: "/* dml hint */ INSERT INTO `test`.`sbtest1` VALUES (1, 1, 'a', 'b')".to_owned(),
+        default_db: "test".to_owned(),
+        status: "enabled".to_owned(),
+        create_time: mk_time(5),
+        update_time: mk_time(5),
+        charset: "utf8mb4".to_owned(),
+        collation: "utf8mb4_bin".to_owned(),
+        source: "manual".to_owned(),
+        sql_digest: String::new(),
+        plan_digest: String::new(),
+    };
+    dom.bind_info_cache()
+        .store(tidb_domain::BindInfoSnapshot::from_rows(vec![dml_row]));
+    let err = run_text(&mut s, "SHOW GLOBAL BINDINGS").unwrap_err();
+    assert_eq!(
+        tidb_base::blocked::blocked_by(&err),
+        Some("D09.15"),
+        "DML binding in SHOW GLOBAL BINDINGS must report D09.15, not D12.15; got: {err}"
+    );
+
+    block_on(dom.close());
 }

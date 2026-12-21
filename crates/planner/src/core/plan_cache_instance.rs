@@ -142,6 +142,7 @@ pub fn register_instance_plan_cache_factory() {
     tidb_domain::set_new_instance_plan_cache(|soft, hard| {
         Arc::new(new_instance_plan_cache(soft, hard)) as Arc<dyn InstancePlanCache>
     });
+    crate::bindinfo::register_binding_hint_preparer();
 }
 
 /// Resets `in_evict` when the eviction ends (Go's `defer pc.inEvict.Store(false)`).

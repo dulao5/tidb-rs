@@ -709,7 +709,7 @@ async fn replay_index_merge_exec(spec: &ExecSpec) -> Vec<i64> {
                 }
                 let mut ts = PhysicalTableScan {
                     table: Arc::clone(&tbl_info),
-                    columns: vec![Arc::clone(&cols[0])],
+                    columns: vec![Arc::clone(&cols[0])].into(),
                     by_items: by_items.clone(),
                     desc: order_by_in_merge && spec.order_desc,
                     keep_order: order_by_in_merge,
@@ -778,7 +778,7 @@ async fn replay_index_merge_exec(spec: &ExecSpec) -> Vec<i64> {
 
     let mut ts = PhysicalTableScan {
         table: Arc::clone(&tbl_info),
-        columns: cols.clone(),
+        columns: cols.clone().into(),
         ..PhysicalTableScan::default()
     };
     ts.set_id(10);

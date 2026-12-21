@@ -282,6 +282,12 @@ pub struct PlanBuilder<'ast> {
     pub cur_clause: ClauseCode,
     /// checkColPriv.
     pub check_col_priv: CheckSelectColumnPrivOption,
+    /// Single-entry cache of `(db.l, tbl.l, is_view)` to avoid repeated `InfoSchema::table_by_name`
+    /// lookups across wide-table column privilege collection (`rs-native-opt`).
+    pub(crate) is_view_cache: Option<(String, String, bool)>,
+    /// Single-entry cache of `(table_name, ErrTableaccessDenied)` for `SELECT *` column visits
+    /// (`rs-native-opt`).
+    pub(crate) table_access_err_cache: Option<(String, Error)>,
     /// colMapper stores the column that must be pre-resolved, keyed by the `ColumnNameExpr`
     /// node's identity (Go: the node pointer; D09.2 spec §3 item 4): the key borrows the
     /// node from the statement's AST (`'ast`).
@@ -3360,7 +3366,8 @@ impl<'ast> PlanBuilder<'ast> {
         admin: &tidb_parser::ast::AdminStmt,
     ) -> Result<PhysicalPlanRef, Error> {
         use crate::core::common_plans::{
-            AdminShowBDRRole, ShowDDL, ShowDDLJobQueries, ShowDDLJobQueriesWithRange, ShowSlow,
+            AdminShowBDRRole, SQLBindOpType, SQLBindPlan, ShowDDL, ShowDDLJobQueries,
+            ShowDDLJobQueriesWithRange, ShowSlow,
         };
         use crate::core::logical_plan_builder::append_visit_info;
         use crate::physicalop::new_base_physical_plan;
@@ -3420,6 +3427,16 @@ impl<'ast> PlanBuilder<'ast> {
                     output_names,
                     show_slow,
                 })
+            }
+            A::AdminReloadBindings => {
+                // Match Go `PlanBuilder.buildAdmin` (`planbuilder.go:1728-1729`): returns early
+                // before `appendVisitInfo(..., mysql.SuperPriv, ...)`, requiring no SuperPriv.
+                return Ok(Arc::new(SQLBindPlan {
+                    base: new_base_physical_plan(ctx, "", 0),
+                    schema: tidb_expression::Schema::default(),
+                    output_names: Vec::new(),
+                    sql_bind_op: SQLBindOpType::OpReloadBindings,
+                }));
             }
             A::AdminShowDDLJobs => {
                 return Err(tidb_base::errors::new(

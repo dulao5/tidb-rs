@@ -13,7 +13,10 @@
 //!   - DML / blocked prepared statement tombstone isolation: binary & named write statements in
 //!     `SessionStates.PreparedStmts` do not poison restoration of read-only prepared statements,
 //!     and executing a tombstone fails loudly with its deferred `blocked-by:*` (`1235`) error;
-//!   - `SessionStates.bindings`: `""` and `"[]"` succeed; non-empty returns `1235 blocked-by:D13.2`;
+//!   - `SessionStates.bindings`: `""` and `"[]"` succeed; valid current `[]Binding` and pre-v8.0.0
+//!     `{OriginalSQL, Db, Bindings}` session bindings are validated asynchronously via
+//!     `getHintsForSQL` (`EXPLAIN FORMAT='hint'`) and committed atomically; DML bindings return
+//!     `1235 blocked-by:D09.15` without mutating existing session state;
 //!   - In-place re-sync sequence (`COM_RESET_CONNECTION` -> `SET SESSION_STATES`): clears stale
 //!     prepared statements and user variables before applying the fresh snapshot;
 //! - MySQL wire handshake with `tidb_session_token` (`AuthTiDBSessionToken`) in cert-only mode:
@@ -352,15 +355,15 @@ async fn set_session_states_restores_vars_prepared_stmts_tombstones_and_bindings
         .load_common_global_variables_if_needed()
         .unwrap();
 
-    // 1. Non-empty bindings must return 1235 blocked-by:D13.2.
-    let bad_bindings_sql = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select 1\\",\\"BindSQL\\":\\"select 1\\"}]"}'"#;
-    let (stmts, _) = ctx.parse(bad_bindings_sql).unwrap();
+    // 1. DML session bindings must return explicit 1235 blocked-by:D09.15 (never silently dropped).
+    let dml_bindings_sql = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"insert into test . t values ( ? )\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"INSERT INTO test.t VALUES (1)\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    let (stmts, _) = ctx.parse(dml_bindings_sql).unwrap();
     let err = ctx
         .execute_stmt(stmts.into_iter().next().unwrap())
         .await
         .err()
-        .expect("non-empty bindings must return D13.2 error");
-    assert_eq!(blocked_by(&err), Some("D13.2"), "unexpected error: {err}");
+        .expect("DML bindings must return D09.15 error");
+    assert_eq!(blocked_by(&err), Some("D09.15"), "unexpected error: {err}");
 
     // 2. Full SET SESSION_STATES with empty bindings "[]", unknown experimental sysvar
     //    (WARN + continue), exact 64-bit user var & query-info, binary RO stmt (id=7 with
@@ -474,23 +477,24 @@ async fn set_session_states_restores_vars_prepared_stmts_tombstones_and_bindings
         "named tombstone execute must return explicit blocked-by error, got: {named_err}"
     );
 
-    // B5.2: A `SET SESSION_STATES` rejected for non-empty `bindings` (`D13.2`) MUST NOT mutate
-    // existing prepared statements (stmt 7 must remain intact).
-    let reject_with_stmts_sql = r#"SET SESSION_STATES '{"prepared-stmt-id":99,"prepared-stmts":{"99":{"text":"SELECT 1","db":"test"}},"bindings":"[{\\"OriginalSQL\\":\\"select 1\\"}]"}'"#;
+    // B5.2: A `SET SESSION_STATES` rejected during binding validation (e.g. DML `D09.15` or
+    // nonexistent table in `getHintsForSQL`) MUST NOT mutate existing prepared statements (stmt 7
+    // must remain intact).
+    let reject_with_stmts_sql = r#"SET SESSION_STATES '{"prepared-stmt-id":99,"prepared-stmts":{"99":{"text":"SELECT 1","db":"test"}},"bindings":"[{\\"OriginalSQL\\":\\"insert into test . t values ( ? )\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"INSERT INTO test.t VALUES (1)\\",\\"Status\\":\\"enabled\\"}]"}'"#;
     let (rej_stmts, _) = ctx.parse(reject_with_stmts_sql).unwrap();
     let rej_err = ctx
         .execute_stmt(rej_stmts.into_iter().next().unwrap())
         .await
         .err()
         .unwrap();
-    assert_eq!(blocked_by(&rej_err), Some("D13.2"));
+    assert_eq!(blocked_by(&rej_err), Some("D09.15"));
     assert!(
         ctx.get_statement(7).is_some(),
-        "rejected D13.2 bindings must leave existing prepared stmt 7 untouched"
+        "rejected bindings must leave existing prepared stmt 7 untouched"
     );
     assert!(
         ctx.get_statement(99).is_none(),
-        "rejected D13.2 bindings must not register new prepared stmt 99"
+        "rejected bindings must not register new prepared stmt 99"
     );
 
     // B6.2: Tombstone prepared statement with empty `param_types` (prepared on Go but never
@@ -747,8 +751,11 @@ const WIRE_ECDSA_P521_PKCS8_KEY_DER_B64: &str = "MIHuAgEAMBAGByqGSM49AgEGBSuBBAA
 const WIRE_RSA_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIC+TCCAeGgAwIBAgIBATANBgkqhkiG9w0BAQsFADAeMRwwGgYDVQQDExNnby1y\nc2EtcGtjczEtc2hhMjU2MB4XDTI1MDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFow\nHjEcMBoGA1UEAxMTZ28tcnNhLXBrY3MxLXNoYTI1NjCCASIwDQYJKoZIhvcNAQEB\nBQADggEPADCCAQoCggEBAMhO0fNqGN458Sn7sQnkb4bgxO4EmVpPiYdUMd92yRoW\nLN0IQj+xiXw7844KqnWhHk1nvjH31UWqh1kES2O8bw7sv6QoDGB5zcDznOkdsD+q\nKUm7kwtU7RK2rVcarh0Jn+cf7xWLEbyRMvqijaGRez7TPYrwnuTN1DcY6LqKHxZO\nQpmLqEvZVpG5GeDHUTp4mewFEL4V2IKmmTDWUHTG9zALJ1Cm3CcQ1yzsQMmkzu4W\n7cG1Vkd67ZwGLsEcs117t30WOB+SPjPZjWd2kweFdtGpY6RXXpP3a1YDR5C1fmhx\nhQHE4KffSJZxTAAgAsjex7yxtBZlQg422WRm8seeHIkCAwEAAaNCMEAwDgYDVR0P\nAQH/BAQDAgKEMA8GA1UdEwEB/wQFMAMBAf8wHQYDVR0OBBYEFKdT7TR66s6or8u9\njzCDbhmbxh5xMA0GCSqGSIb3DQEBCwUAA4IBAQBvcZt82pRWlBgrXk28norXI7ed\nyaZEVXTWaWzyuV+gn5Aw8HljfeHmFtCHnkIcwbMnIGGLQcqZnWjz1K50bTONlAlB\nHQIZazpqV3qZKDsLbUuC1ODK62iqMwmgMXVZ2THOZBhsBTbHkYoV+w2S7NHGKu08\ngnACSbvbofn7tZkmfxi21ylKxfCdofbjYfdARzPvi4qkH6OSC6qSSLSIItuVr/cN\nAHiSHN9VsSLzmwMCaBCY0/hRFMoifBB2kSYReOeM3g7XHwSvL2DTTBr3BqlmB3yW\nkY8PY1WcG7rfn6Q9S0TBuJHspbRP6/53cqQnN+32yIALc24ub/cTYmwj89Gu\n-----END CERTIFICATE-----\n";
 const WIRE_RSA_PKCS1_KEY_DER_B64: &str = "MIIEoQIBAAKCAQEAyE7R82oY3jnxKfuxCeRvhuDE7gSZWk+Jh1Qx33bJGhYs3QhCP7GJfDvzjgqqdaEeTWe+MffVRaqHWQRLY7xvDuy/pCgMYHnNwPOc6R2wP6opSbuTC1TtEratVxquHQmf5x/vFYsRvJEy+qKNoZF7PtM9ivCe5M3UNxjouoofFk5CmYuoS9lWkbkZ4MdROniZ7AUQvhXYgqaZMNZQdMb3MAsnUKbcJxDXLOxAyaTO7hbtwbVWR3rtnAYuwRyzXXu3fRY4H5I+M9mNZ3aTB4V20aljpFdek/drVgNHkLV+aHGFAcTgp99IlnFMACACyN7HvLG0FmVCDjbZZGbyx54ciQIDAQABAoH/LG/u5giJEd5WFN/KTE0I/inEsp8mbw66hZqsfpdFilfcpOXX3kl7w/llimzk+hkTwzLN7VC+cmapEupTvaBxN95oTTeeFItJV+YUvTi1kY11Di0TK2eRU9wYdR/6iUp2Asdz824KDoSjYLBW8EwPbIhV+46AhW4baHYDuJw7LtG3prsB38whPVxgC0DC+KmYjxwIyhb2MWHXD4Ob8W7n58b3QiXa57UTgmqfJO3vAvExw7tp1ZghgX4sGxxyt38zETQLk6dVPN50dkrZ/3n9cw9ulxP1va9efyUDmWXb6uHcyIO/rqilBNDl6L9M/wGulw5N9/tLw35oyqUHGskBAoGBANxeXIjI2cUpEsRNVoN+YzbmjdHYOwi68Kkv2+B+Pq09Iz3uZv8PcFrxP+bQ3EP6U0Q9O0TzgNccZCg7GKueLb9tR7GQQMs25CpHk3el0RexgcpvUWzaD+Sn6GxerVK9ZjuiZRXw7Ivo31CYo+Y8+NdIl50fdS/nL+ASidJCoafhAoGBAOiyF8rfRh3o2OBrThXu3TR7DurMHYbZ5phdG8o640beQ0P/MQ1ZU8j5GkYw5eEsb5Ot/495ZuSejPA9ZNr7FXUha6EK2MXbkAfKmtC1P4oMV9njm8pI8ydbbgr7BD1dZ6x+KQMuqSRoMOZCsPIGtGhm0/9iJAlaVe6NTqGSa2mpAoGAFiYZ0Nm3IZzmOPq49lBusmbr3CqKjG8VnzujMuYdcJYTg7cBfSNVHJ7g2FcnvGFdmx84ZM7ApV5CJtUBvsYQPQxDx3IDQSmMNz+ob78ny+TYcbtMiM9GB6pkrve5HfbRXq8Mz+6+J7XJNDWTS6HXNPQj4PP3eFAZPMFAPvTZgKECgYBX0ve14wUUvtA0C2viTVABwbxElBtEzTMCKIoXjpg/JB4hKMy7rA46WQI4obXxgZLvGwnMfdZ+zPSGq7VIDOHxXla/5lcgfhjjR+2cffvoP3Zcz1H6TAQxw4lJ7amQ+5LogIk8IT1Hd2eVUHB2OF+Y086JoeHWAdlS+tRFmPyfWQKBgQCM/mcowk7DDNjZ04IVg0nDgE2GQ6nx/Coch2jXvTKjhOnpBIlmoHM5lwMcjZKKCupL2cllLNdJ3Hnp7O8OUMfv05bgg8tlDPEuXbgtHJMK8dQinZjdi0XLiBNxPfLsBDEU4zadeWMXvT2Xp1g2EpPJBgXbADS1hlKGfpF4T9UjEg==";
 
+static GLOBAL_CERT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn wire_handshake_tidb_session_token_cert_only_accepts_valid_and_rejects_tampered() {
+    let _cert_guard = GLOBAL_CERT_TEST_LOCK.lock().await;
     let mut suites: Vec<(&str, String, String)> = Vec::new();
     for (label, alg) in [
         ("ed25519", &rcgen::PKCS_ED25519),
@@ -906,4 +913,496 @@ async fn wire_handshake_tidb_session_token_cert_only_accepts_valid_and_rejects_t
             assert!(h.await.unwrap().is_err());
         }
     }
+}
+
+#[tokio::test]
+async fn d132_s2_session_bindings_roundtrip_old_style_atomicity_and_privileges() {
+    let _cert_guard = GLOBAL_CERT_TEST_LOCK.lock().await;
+    let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["d132-s2-bindings".to_owned()])
+        .unwrap()
+        .self_signed(&kp)
+        .unwrap();
+    let cert_file = TempCert::new("d132-s2.crt", &cert.pem());
+    let key_file = TempCert::new("d132-s2.key", &kp.serialize_pem());
+    GLOBAL_SESSION_TOKEN_CERT.configure_paths(cert_file.path_str(), key_file.path_str());
+    GLOBAL_SESSION_TOKEN_CERT.reload_from_disk().unwrap();
+
+    let factory: GlobalVarsFactory = Arc::new(|| Box::new(StaticGlobalVars));
+    let is = test_info_schema().await;
+    let mut snap = MySQLPrivilege::new();
+    snap.add_user(UserRecord::new("%", "root", mysql::AllPrivMask));
+    snap.add_user(UserRecord::new("%", "unpriv", mysql::PrivilegeType(0)));
+    let priv_handle = Arc::new(PrivHandle::new(snap));
+
+    let driver = TiDBDriver::new(Arc::new(MockStore), Arc::new(MockOracle), factory)
+        .with_info_schema(is)
+        .with_privilege_handle(Arc::clone(&priv_handle));
+    let mut ctx = driver
+        .open_tidb_ctx(
+            201,
+            mysql::ClientProtocol41 | mysql::ClientDeprecateEOF,
+            mysql::DefaultCollationID as u8,
+            "",
+            None,
+        )
+        .unwrap();
+    ctx.session_mut()
+        .load_common_global_variables_if_needed()
+        .unwrap();
+    ctx.session_mut()
+        .set_privilege_manager(Some(Arc::new(tidb_privilege::UserPrivileges::new(
+            "root",
+            "%",
+            Arc::clone(&priv_handle),
+        ))));
+    ctx.session_mut().vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+
+    // Helper to execute a SQL statement and collect stringified rows.
+    async fn exec_rows(
+        ctx: &mut tidb_server::driver_tidb::TiDBContext,
+        sql: &str,
+    ) -> Result<Vec<Vec<String>>, Error> {
+        let (stmts, _) = ctx.parse(sql)?;
+        let Some(mut rs) = ctx.execute_stmt(stmts.into_iter().next().unwrap()).await? else {
+            return Ok(Vec::new());
+        };
+        let fields = rs.field_types(ctx.session())?;
+        let mut out = Vec::new();
+        let mut chk = rs.new_chunk()?;
+        loop {
+            rs.next(ctx.session_mut(), &mut chk).await?;
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for r in 0..chk.num_rows() {
+                let row = chk.get_row(r);
+                let mut cols = Vec::with_capacity(chk.num_cols());
+                for (c, ft) in fields.iter().enumerate().take(chk.num_cols()) {
+                    let s = if row.is_null(c) {
+                        "NULL".to_owned()
+                    } else if ft.get_type() == mysql::TypeJSON {
+                        String::from_utf8_lossy(&row.get_json(c).string()).into_owned()
+                    } else if matches!(
+                        ft.get_type(),
+                        mysql::TypeTimestamp | mysql::TypeDatetime | mysql::TypeDate
+                    ) {
+                        String::from_utf8_lossy(&row.get_time(c).string()).into_owned()
+                    } else {
+                        String::from_utf8_lossy(row.get_string(c)).into_owned()
+                    };
+                    cols.push(s);
+                }
+                out.push(cols);
+            }
+        }
+        rs.close(ctx.session_mut()).await?;
+        Ok(out)
+    }
+
+    // 1. Valid binding round-trip via SET SESSION_STATES -> SHOW SESSION BINDINGS -> SHOW SESSION_STATES.
+    let valid_states = r#"SET SESSION_STATES '{"current-db":"test","found-rows":55,"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `t` where `a` = ?\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM test.t WHERE a = 1\\",\\"Status\\":\\"enabled\\",\\"CreateTime\\":0,\\"UpdateTime\\":0,\\"Source\\":\\"manual\\",\\"Charset\\":\\"utf8mb4\\",\\"Collation\\":\\"utf8mb4_bin\\",\\"SQLDigest\\":\\"s1\\",\\"PlanDigest\\":\\"p1\\"}]"}'"#;
+    exec_rows(&mut ctx, valid_states)
+        .await
+        .expect("valid session binding SET SESSION_STATES must succeed");
+
+    let show_rows = exec_rows(&mut ctx, "SHOW SESSION BINDINGS")
+        .await
+        .expect("SHOW SESSION BINDINGS succeeds");
+    assert_eq!(
+        show_rows.len(),
+        1,
+        "expected 1 session binding: {show_rows:?}"
+    );
+    assert_eq!(show_rows[0][0], "select * from `test` . `t` where `a` = ?");
+    assert_eq!(
+        show_rows[0][1],
+        "SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM test.t WHERE a = 1"
+    );
+    assert_eq!(show_rows[0][2], "test");
+    assert_eq!(show_rows[0][3], "enabled");
+    assert_eq!(show_rows[0][8], "manual");
+
+    // 2. EXPLAIN query matches the restored session binding (`found_in_binding == true`).
+    let explain_rows = exec_rows(&mut ctx, "EXPLAIN SELECT * FROM test.t WHERE a = 99")
+        .await
+        .expect("EXPLAIN succeeds");
+    assert!(!explain_rows.is_empty());
+    assert!(
+        ctx.session().vars().found_in_binding,
+        "query must match restored session binding"
+    );
+
+    // 3. SHOW SESSION_STATES serializes `bindings` and round-trips cleanly onto a fresh session.
+    let state_rows = exec_rows(&mut ctx, "SHOW SESSION_STATES")
+        .await
+        .expect("SHOW SESSION_STATES succeeds");
+    assert_eq!(state_rows.len(), 1);
+    let exported_json = &state_rows[0][0];
+    assert!(
+        exported_json.contains("\"bindings\":"),
+        "SHOW SESSION_STATES must include bindings: {exported_json}"
+    );
+    assert!(
+        exported_json.contains("MAX_EXECUTION_TIME(1000)"),
+        "exported bindings must contain bind_sql: {exported_json}"
+    );
+
+    let mut fresh_ctx = driver
+        .open_tidb_ctx(
+            202,
+            mysql::ClientProtocol41 | mysql::ClientDeprecateEOF,
+            mysql::DefaultCollationID as u8,
+            "",
+            None,
+        )
+        .unwrap();
+    fresh_ctx
+        .session_mut()
+        .load_common_global_variables_if_needed()
+        .unwrap();
+    fresh_ctx.session_mut().vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    let escaped = exported_json.replace('\\', "\\\\").replace('\'', "\\'");
+    exec_rows(&mut fresh_ctx, &format!("SET SESSION_STATES '{escaped}'"))
+        .await
+        .expect("re-importing SHOW SESSION_STATES output must succeed");
+    let fresh_rows = exec_rows(&mut fresh_ctx, "SHOW SESSION BINDINGS")
+        .await
+        .unwrap();
+    assert_eq!(fresh_rows.len(), 1);
+    assert_eq!(fresh_rows[0][1], show_rows[0][1]);
+
+    // 4. Atomic rollback: bad binding referencing nonexistent table fails in `getHintsForSQL`
+    //    and leaves existing session bindings, `current_db`, and `last_found_rows` untouched.
+    let bad_table_states = r#"SET SESSION_STATES '{"current-db":"other","found-rows":999,"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `no_such_tbl`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT * FROM test.no_such_tbl\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    let bad_err = exec_rows(&mut ctx, bad_table_states)
+        .await
+        .expect_err("nonexistent table binding must fail EXPLAIN validation");
+    assert!(
+        bad_err.to_string().contains("no_such_tbl")
+            || bad_err.code() == errno::ErrNoSuchTable as isize,
+        "unexpected error for nonexistent table: {bad_err}"
+    );
+    assert_eq!(ctx.session().vars().current_db, "test");
+    assert_eq!(
+        exec_rows(&mut ctx, "SHOW SESSION BINDINGS")
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "failed SET SESSION_STATES must preserve existing session bindings"
+    );
+
+    // 5. `current_db` stays unchanged during `getHintsForSQL` (Go `global_handle.go:579-606`):
+    //    with `current_db == "other_db"`, an unqualified `SELECT * FROM t` with `Db: "test"` fails
+    //    EXPLAIN validation and does NOT overwrite `current_db`.
+    ctx.session_mut().vars_mut().current_db = "other_db".to_owned();
+    let unqualified_states = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select * from `t`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT * FROM t\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    assert!(
+        exec_rows(&mut ctx, unqualified_states).await.is_err(),
+        "unqualified table must validate against session current_db, not binding.Db"
+    );
+    assert_eq!(
+        ctx.session().vars().current_db,
+        "other_db",
+        "current_db must remain unchanged after failed getHintsForSQL"
+    );
+    ctx.session_mut().vars_mut().current_db = "test".to_owned();
+
+    // 6. Pre-v8.0.0 old-style `{OriginalSQL, Db, Bindings}` format decodes cleanly.
+    let old_style_states = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `t` where `a` = ?\\",\\"Db\\":\\"test\\",\\"Bindings\\":[{\\"BindSQL\\":\\"SELECT /*+ MAX_EXECUTION_TIME(2000) */ * FROM test.t WHERE a = 1\\",\\"Status\\":\\"using\\",\\"CreateTime\\":0,\\"UpdateTime\\":0,\\"Charset\\":\\"utf8mb4\\",\\"Collation\\":\\"utf8mb4_bin\\"}]}]"}'"#;
+    exec_rows(&mut ctx, old_style_states)
+        .await
+        .expect("pre-v8.0.0 old-style session binding format must succeed");
+    let old_rows = exec_rows(&mut ctx, "SHOW SESSION BINDINGS").await.unwrap();
+    assert_eq!(old_rows.len(), 1);
+    assert_eq!(old_rows[0][3], "using");
+    assert!(old_rows[0][1].contains("MAX_EXECUTION_TIME(2000)"));
+
+    // 7. Param-marker binding and universal `*` binding skip `EXPLAIN FORMAT='hint'` validation
+    //    (matching Go `binding.go:160-169`), AND `SET SESSION_STATES` merges into existing session
+    //    bindings (preserving unrelated digests from step 6, matching Go `session_handle.go:164-170`).
+    let skip_explain_states = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `missing_param_tbl` where `a` = ?\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT * FROM test.missing_param_tbl WHERE a = ?\\",\\"Status\\":\\"enabled\\"},{\\"OriginalSQL\\":\\"select * from * . `missing_fuzzy_tbl`\\",\\"Db\\":\\"*\\",\\"BindSQL\\":\\"SELECT * FROM *.missing_fuzzy_tbl\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    exec_rows(&mut ctx, skip_explain_states)
+        .await
+        .expect("param-marker and universal bindings must skip EXPLAIN validation");
+    assert_eq!(
+        exec_rows(&mut ctx, "SHOW SESSION BINDINGS")
+            .await
+            .unwrap()
+            .len(),
+        3,
+        "SET SESSION_STATES must merge new bindings while preserving unrelated existing digests"
+    );
+
+    // 8. `SET_VAR(...)` hint inside a binding validated via `getHintsForSQL` must NOT leak onto
+    //    the live session (neither when SET SESSION_STATES succeeds nor when a later binding fails).
+    let orig_max_exec_time = ctx.session().vars().get_system_var("max_execution_time").0;
+    let set_var_then_fail = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `t`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT /*+ SET_VAR(max_execution_time=12345) */ * FROM test.t\\",\\"Status\\":\\"enabled\\"},{\\"OriginalSQL\\":\\"select * from `test` . `no_such_tbl`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT * FROM test.no_such_tbl\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    assert!(
+        exec_rows(&mut ctx, set_var_then_fail).await.is_err(),
+        "second binding referencing nonexistent table must fail"
+    );
+    assert_eq!(
+        ctx.session().vars().get_system_var("max_execution_time").0,
+        orig_max_exec_time,
+        "SET_VAR hint from getHintsForSQL must not leak onto live session"
+    );
+
+    // 9. Privilege filtering (`VisibleChecker`): user without SELECT privilege on `test.t`
+    //    sees 0 rows in `SHOW SESSION BINDINGS` (tested on `fresh_ctx` which holds the `test.t`
+    //    binding imported from `SHOW SESSION_STATES`).
+    fresh_ctx.session_mut().set_privilege_manager(Some(Arc::new(
+        tidb_privilege::UserPrivileges::new("unpriv", "%", Arc::clone(&priv_handle)),
+    )));
+    fresh_ctx.session_mut().vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "unpriv".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    let hidden_rows = exec_rows(&mut fresh_ctx, "SHOW SESSION BINDINGS")
+        .await
+        .unwrap();
+    assert!(
+        hidden_rows.is_empty(),
+        "unprivileged user must not see session bindings on unauthorized tables: {hidden_rows:?}"
+    );
+}
+
+async fn make_binding_review_ctx() -> tidb_server::driver_tidb::TiDBContext {
+    let factory: GlobalVarsFactory = Arc::new(|| Box::new(StaticGlobalVars));
+    let is = test_info_schema().await;
+    let mut snap = MySQLPrivilege::new();
+    snap.add_user(UserRecord::new("%", "root", mysql::AllPrivMask));
+    let priv_handle = Arc::new(PrivHandle::new(snap));
+
+    let driver = TiDBDriver::new(Arc::new(MockStore), Arc::new(MockOracle), factory)
+        .with_info_schema(is)
+        .with_privilege_handle(Arc::clone(&priv_handle));
+    let mut ctx = driver
+        .open_tidb_ctx(
+            205,
+            mysql::ClientProtocol41 | mysql::ClientDeprecateEOF,
+            mysql::DefaultCollationID as u8,
+            "",
+            None,
+        )
+        .unwrap();
+    ctx.session_mut()
+        .load_common_global_variables_if_needed()
+        .unwrap();
+    ctx.session_mut()
+        .set_privilege_manager(Some(Arc::new(tidb_privilege::UserPrivileges::new(
+            "root",
+            "%",
+            Arc::clone(&priv_handle),
+        ))));
+    ctx.session_mut().vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    ctx.session_mut().vars_mut().current_db = "test".to_owned();
+    ctx
+}
+
+async fn exec_review_stmt(
+    ctx: &mut tidb_server::driver_tidb::TiDBContext,
+    sql: &str,
+) -> Result<(), Error> {
+    let (stmts, _) = ctx.parse(sql)?;
+    if let Some(mut rs) = ctx.execute_stmt(stmts.into_iter().next().unwrap()).await? {
+        rs.close(ctx.session_mut()).await?;
+    }
+    Ok(())
+}
+
+// Must-fix 1: Invalid hint must preserve MySQL error code 1064 (Go `binding.go:177-179`).
+#[tokio::test]
+async fn d132_s2_invalid_hint_preserves_error_code_1064() {
+    let mut ctx = make_binding_review_ctx().await;
+    let bad_hint_sql = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `t`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT /*+ non_exist_hint() */ * FROM test.t\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    let err1 = exec_review_stmt(&mut ctx, bad_hint_sql)
+        .await
+        .expect_err("invalid hint must fail");
+    assert_eq!(
+        err1.code(),
+        errno::ErrParse as isize,
+        "invalid hint must return 1064, got code={} err={err1}",
+        err1.code()
+    );
+    assert!(
+        err1.to_string().contains("Optimizer hint syntax error"),
+        "unexpected invalid hint error: {err1}"
+    );
+}
+
+// Must-fix 2: BindSQL syntax error must return 1105 with bare `line N column M near ...`
+// (Go `binding.go:146-149` calls `p.ParseOneStmt` directly without `ErrParse` wrapper).
+#[tokio::test]
+async fn d132_s2_bind_sql_syntax_error_returns_1105_bare_message() {
+    let mut ctx = make_binding_review_ctx().await;
+    let syntax_err_sql = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `t`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELEC * FROM test.t\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    let err2 = exec_review_stmt(&mut ctx, syntax_err_sql)
+        .await
+        .expect_err("syntax error BindSQL must fail");
+    let sql_err2 = tidb_base::terror::to_sql_error(&err2);
+    assert_eq!(
+        sql_err2.code,
+        errno::ErrUnknown,
+        "BindSQL syntax error must map to wire code 1105 (plain ParseOneStmt error), got code={} err={err2}",
+        sql_err2.code
+    );
+    let msg2 = err2.to_string();
+    assert!(
+        msg2.starts_with("line 1 column 5 near"),
+        "expected bare `line 1 column 5 near ...`, got: {msg2}"
+    );
+    assert!(
+        !msg2.contains("You have an error in your SQL syntax"),
+        "must not wrap ParseOneStmt error in MySQL ErrParse prefix: {msg2}"
+    );
+}
+
+// Must-fix 3: Validate in Go's exact order — record by record, and within each record run
+// EXPLAIN before the hint-restore/warns check (Go `binding.go:147-178`, `session_handle.go:164-170`).
+#[tokio::test]
+async fn d132_s2_validation_order_runs_explain_before_hint_warning_record_by_record() {
+    let mut ctx = make_binding_review_ctx().await;
+
+    // 3a: Single binding with bad hint on a missing table reports 1146 before hint warning.
+    let missing_and_bad_hint = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `nosuch_order1`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT /*+ non_exist_hint() */ * FROM test.nosuch_order1\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    let err3a = exec_review_stmt(&mut ctx, missing_and_bad_hint)
+        .await
+        .expect_err("missing table + bad hint must fail");
+    assert_eq!(
+        err3a.code(),
+        errno::ErrNoSuchTable as isize,
+        "single record with missing table + bad hint must report 1146 before hint warning, got code={} err={err3a}",
+        err3a.code()
+    );
+
+    // 3b: Two bindings `[missing-table, bad-hint]` report 1146 from record 0 before record 1.
+    let two_records_order = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `nosuch_order2`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT * FROM test.nosuch_order2\\",\\"Status\\":\\"enabled\\"},{\\"OriginalSQL\\":\\"select * from `test` . `t`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT /*+ non_exist_hint() */ * FROM test.t\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    let err3b = exec_review_stmt(&mut ctx, two_records_order)
+        .await
+        .expect_err("[missing-table, bad-hint] must fail");
+    assert_eq!(
+        err3b.code(),
+        errno::ErrNoSuchTable as isize,
+        "record-by-record validation must report 1146 from record 0 before record 1 hint error, got code={} err={err3b}",
+        err3b.code()
+    );
+}
+
+// STATEMENTS_SUMMARY Go parity: even with `tidb_stmt_summary_internal_query=0`, Go records
+// the EXPLAIN FORMAT='hint' executed during SET SESSION_STATES under outer `FinishExecuteStmt`
+// (`StmtType = "ExplainSQL"` on success, `StmtType = "other"` on compile failure).
+#[tokio::test]
+async fn d132_s2_stmt_summary_records_explain_matching_go() {
+    use tidb_observe::stmtsummary::{StmtSummaryByDigestMap, new_stmt_summary_reader};
+
+    let mut ctx = make_binding_review_ctx().await;
+    let prev_enabled =
+        tidb_sessionctx::variable::hook_state::stmt_summary::Enabled.swap(true, Ordering::SeqCst);
+    let prev_internal = tidb_sessionctx::variable::hook_state::stmt_summary::EnableInternalQuery
+        .swap(false, Ordering::SeqCst);
+    StmtSummaryByDigestMap.clear();
+
+    let ok_summary_sql = r#"SET SESSION_STATES '{"current-db":"test","bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `t` where `a` = ? and `a` != ?\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT /*+ MAX_EXECUTION_TIME(1777) */ * FROM test.t WHERE a = 1 AND a != 2\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    exec_review_stmt(&mut ctx, ok_summary_sql)
+        .await
+        .expect("valid binding SET SESSION_STATES succeeds");
+
+    let fail_summary_sql = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `nosuch_summary_tbl`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT * FROM test.nosuch_summary_tbl\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    let fail_err = exec_review_stmt(&mut ctx, fail_summary_sql)
+        .await
+        .expect_err("missing table binding must fail");
+    assert_eq!(
+        fail_err.code(),
+        errno::ErrNoSuchTable as isize,
+        "unexpected fail_summary_sql error: {fail_err}"
+    );
+
+    let reader = new_stmt_summary_reader(
+        None,
+        true,
+        &["STMT_TYPE", "SCHEMA_NAME", "DIGEST_TEXT", "EXEC_COUNT"],
+        String::new(),
+        tidb_base::gostd::time::utc(),
+    )
+    .unwrap();
+    let rows = reader.get_stmt_summary_current_rows().unwrap();
+    let mut saw_ok_explain = false;
+    let mut saw_fail_other = false;
+    let mut seen_rows = Vec::new();
+    for row in &rows {
+        let stmt_type = String::from_utf8_lossy(row[0].get_string()).into_owned();
+        let schema_name = String::from_utf8_lossy(row[1].get_string()).into_owned();
+        let digest_text = String::from_utf8_lossy(row[2].get_string()).into_owned();
+        seen_rows.push((stmt_type.clone(), schema_name.clone(), digest_text.clone()));
+        if digest_text.contains("`a` = ? and `a` != ?") && digest_text.starts_with("explain format")
+        {
+            assert_eq!(stmt_type, "ExplainSQL", "successful EXPLAIN stmt_type");
+            assert_eq!(schema_name, "test", "successful EXPLAIN schema_name");
+            saw_ok_explain = true;
+        }
+        if digest_text.contains("nosuch_summary_tbl") && digest_text.starts_with("explain format") {
+            assert_eq!(
+                stmt_type, "other",
+                "failed EXPLAIN stmt_type must be 'other'"
+            );
+            assert_eq!(schema_name, "test", "failed EXPLAIN schema_name");
+            saw_fail_other = true;
+        }
+    }
+    assert!(
+        saw_ok_explain,
+        "expected successful EXPLAIN FORMAT='hint' in STATEMENTS_SUMMARY with internal_query=0; rows={seen_rows:?}"
+    );
+    assert!(
+        saw_fail_other,
+        "expected failed EXPLAIN FORMAT='hint' as 'other' in STATEMENTS_SUMMARY with internal_query=0; rows={seen_rows:?}"
+    );
+
+    // Also verify with `tidb_stmt_summary_internal_query=1`: internal EXPLAIN entries are recorded
+    // too (both successful and failed compile errors as `ExplainSQL` / `other`).
+    tidb_sessionctx::variable::hook_state::stmt_summary::EnableInternalQuery
+        .store(true, Ordering::SeqCst);
+    StmtSummaryByDigestMap.clear();
+    exec_review_stmt(&mut ctx, ok_summary_sql)
+        .await
+        .expect("valid binding succeeds with internal_query=1");
+    let rows_on = reader.get_stmt_summary_current_rows().unwrap();
+    let explain_count: i64 = rows_on
+        .iter()
+        .filter_map(|row| {
+            let digest_text = String::from_utf8_lossy(row[2].get_string()).into_owned();
+            if digest_text.contains("`a` = ? and `a` != ?")
+                && digest_text.starts_with("explain format")
+            {
+                Some(row[3].get_int64())
+            } else {
+                None
+            }
+        })
+        .sum();
+    // 1 from inner ExecuteInternal (`rs.close`) + 1 from outer `SET SESSION_STATES` `FinishExecuteStmt`.
+    assert_eq!(
+        explain_count, 2,
+        "with internal_query=1, both inner ExecuteInternal EXPLAIN and outer FinishExecuteStmt must record"
+    );
+
+    tidb_sessionctx::variable::hook_state::stmt_summary::Enabled
+        .store(prev_enabled, Ordering::SeqCst);
+    tidb_sessionctx::variable::hook_state::stmt_summary::EnableInternalQuery
+        .store(prev_internal, Ordering::SeqCst);
 }

@@ -120,7 +120,8 @@ fn table_scan(ctx: &PlanCtx<'_>, rows: f64) -> PhysicalPlanRef {
                 id: 2,
                 ..Default::default()
             }),
-        ],
+        ]
+        .into(),
         store_type: kv::TiKV,
         ..Default::default()
     }
@@ -1185,7 +1186,7 @@ fn physical_index_scan_to_pb_and_check_cover_index() {
             ..Default::default()
         }),
         index: Arc::clone(&idx_info),
-        columns: vec![col_a_info],
+        columns: vec![col_a_info].into(),
         ranges: vec![pt_range],
         desc: true,
         ..Default::default()
@@ -1799,7 +1800,8 @@ fn physical_index_lookup_and_local_lookup_unit_parity() {
     );
 
     // 5. AddExtraPhysTblIDColumn is idempotent, and PhysicalIndexScan::need_extra_output_col.
-    let (cols, sch, added) = add_extra_phys_tbl_id_column(&ctx, Vec::new(), Schema::default());
+    let (cols, sch, added) =
+        add_extra_phys_tbl_id_column(&ctx, Default::default(), Schema::default());
     assert!(added);
     assert_eq!(cols.len(), 1);
     assert_eq!(sch.len(), 1);

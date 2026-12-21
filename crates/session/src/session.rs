@@ -178,6 +178,9 @@ pub struct SessCtx {
     pub(crate) process: Option<ProcessArgs>,
     /// `sessionVars.StartTime`.
     pub(crate) start_time: Option<Instant>,
+    /// Internal request source label (`kv.InternalTxn*`) for internal SQL executed on this
+    /// session (e.g. `getHintsForSQL`'s `EXPLAIN FORMAT='hint'`), mirroring Go's `kv.WithInternalSourceType`.
+    pub(crate) internal_request_source: Option<&'static str>,
     /// `sessionVars.CommonGlobalLoaded`.
     common_global_loaded: bool,
     /// `sessionPlanCache`: built by the first `GetSessionPlanCache`.
@@ -1226,6 +1229,11 @@ impl tidb_sessionctx::context::DomainAccessor for CheckedDomainAccessor {
         )
     }
 
+    // glue: delegates to DomainAccessor::record_binding_cache_hit
+    fn record_binding_cache_hit(&self) {
+        tidb_sessionctx::context::DomainAccessor::record_binding_cache_hit(self.inner.as_ref());
+    }
+
     // glue: delegates to DomainAccessor::log_slow_query
     fn log_slow_query(&self, query: tidb_sessionctx::context::SlowQueryInfo) {
         tidb_sessionctx::context::DomainAccessor::log_slow_query(self.inner.as_ref(), query);
@@ -1320,6 +1328,11 @@ impl tidb_sessionctx::context::DomainAccessor for SnapshotDomainAccessor {
             exact_digest,
             fuzzy_digest,
         )
+    }
+
+    // glue: delegates to DomainAccessor::record_binding_cache_hit
+    fn record_binding_cache_hit(&self) {
+        tidb_sessionctx::context::DomainAccessor::record_binding_cache_hit(self.inner.as_ref());
     }
 
     // glue: delegates to DomainAccessor::log_slow_query
@@ -2360,9 +2373,9 @@ impl SessionCore {
         self.txn_manager.on_stmt_start(&mut self.sctx, Some(node))
     }
 
-    /// Internal statements read the request source from the context (`kv.RequestSourceKey`):
-    /// the new stack runs no internal statement.
-    // go: session.setRequestSource L2 (no internal statements on the new stack)
+    /// Internal statements read the request source from `internal_request_source` (mirroring Go
+    /// `kv.WithInternalSourceType` / `kv.RequestSourceKey`).
+    // go: session.setRequestSource L2 (internal source carried on SessCtx instead of context.Context)
     fn set_request_source(&mut self, stmt_label: &str, stmt_text: &str) {
         if !self.sctx.is_internal() {
             let mut label = stmt_label.to_owned();
@@ -2370,6 +2383,18 @@ impl SessionCore {
                 if SctxLazyTxn::is_pipelined(&self.sctx.txn) {
                     label = "pdml".to_owned();
                 }
+                SctxLazyTxn::set_option(
+                    &mut self.sctx.txn,
+                    tidb_kv::option::RequestSourceType,
+                    Box::new(label.clone()),
+                );
+            }
+            self.sctx.vars.request_source_type = label;
+            return;
+        }
+        if let Some(src) = self.sctx.internal_request_source {
+            let label = src.to_owned();
+            if self.sctx.txn.valid() {
                 SctxLazyTxn::set_option(
                     &mut self.sctx.txn,
                     tidb_kv::option::RequestSourceType,
@@ -3356,18 +3381,22 @@ impl SessionContext for SessionCore {
             info.status_port as u64,
         ))
     }
-    // glue: interface method BindHandle.GetAllGlobalBindings for ShowExec.fetchShowBind
+    // glue: interface method BindHandle.GetAllGlobalBindings for ShowExec.fetchShowBind (reads cache, zero KV scan)
     fn get_all_global_bindings(
         &mut self,
     ) -> BoxFuture<'_, Result<Vec<Arc<tidb_sessionctx::context::SqlBindingEntry>>, Error>> {
         let domain = self.get_domain();
         async move {
             match domain {
-                Some(d) => d.reload_and_list_global_bindings().await,
+                Some(d) => Ok(d.list_global_bindings()),
                 None => Ok(Vec::new()),
             }
         }
         .boxed()
+    }
+    // glue: domain.GetDomain(sctx) accessor for SQLBindExec
+    fn get_domain(&self) -> Option<Arc<tidb_domain::Domain>> {
+        SessionCore::get_domain(self)
     }
     // glue: D12.13 SM4 Domain::fetch_user_attributes hook for INFORMATION_SCHEMA.USER_ATTRIBUTES
     fn fetch_user_attributes(
@@ -3519,8 +3548,8 @@ impl SessionContext for SessionCore {
         }
         .boxed()
     }
-    // glue: D12.12 SHOW6b Domain::fetch_binding_cache_status hook for SHOW BINDING_CACHE STATUS
-    fn fetch_binding_cache_status(&mut self) -> BoxFuture<'_, Result<(i64, i64, i64), Error>> {
+    // glue: D12.12 SHOW6b / D13.2 S1 Domain::fetch_binding_cache_status hook for SHOW BINDING_CACHE STATUS
+    fn fetch_binding_cache_status(&mut self) -> BoxFuture<'_, Result<(i64, i64, i64, i64), Error>> {
         let domain = self.get_domain();
         async move {
             match domain {
@@ -3528,7 +3557,7 @@ impl SessionContext for SessionCore {
                 None => {
                     let cap = tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
                         .load(std::sync::atomic::Ordering::SeqCst);
-                    Ok((0, 0, cap))
+                    Ok((0, 0, 0, cap))
                 }
             }
         }
@@ -4132,6 +4161,7 @@ impl Session {
         store_wired: bool,
     ) -> Session {
         tidb_planner::register_expression_hooks();
+        tidb_planner::bindinfo::register_binding_hint_preparer();
         let mut vars = SessionVars::new(global);
         let killer = SqlKiller::new();
         killer.conn_id.store(vars.connection_id, Ordering::SeqCst);
@@ -4147,6 +4177,9 @@ impl Session {
         }
         let txn = LazyTxn::with_kill(killer.signal_handle(), kill_cancel.clone());
         vars.set_status_flag(tidb_base::mysql::ServerStatusAutocommit, true);
+        vars.state.session_binding_handle = Some(Arc::new(
+            tidb_planner::session_binding::new_session_binding_handle(),
+        ));
         let initial_db: Arc<str> = Arc::from(vars.current_db.as_str());
         Session {
             core: SessionCore {
@@ -4181,6 +4214,7 @@ impl Session {
                     last_executed_plan: None,
                     process: None,
                     start_time: None,
+                    internal_request_source: None,
                     common_global_loaded: false,
                     plan_cache: None,
                     instance_plan_cache: None,
@@ -4784,7 +4818,7 @@ impl Session {
 
     /// `Close()`: the read-only node holds no table or advisory locks, no stats collector
     /// and no session plan cache yet; the transaction is rolled back.
-    // go: session.Close L2 (table / advisory locks, stats and index usage collectors, bindings, plan cache: not on the read-only node or not ported)
+    // go: session.Close L2 (table / advisory locks, stats and index usage collectors, plan cache: not on the read-only node or not ported)
     pub fn close(&mut self) {
         self.running = None;
         // log-skip: session.Close:2724 table locks are not held on the read-only node
@@ -4792,6 +4826,9 @@ impl Session {
         self.core.sctx.rollback_txn_state_in(true);
         self.core.txn_manager.on_txn_end(&self.core.sctx);
         self.core.sctx.vars.withdraw_all_prepared_stmt();
+        if let Some(h) = self.core.sctx.vars.state.session_binding_handle.take() {
+            h.close();
+        }
         self.core.sctx.vars.stmt_ctx().detach_mem_disk_tracker();
         let _ = self.core.sctx.vars.mem_root.detach();
         let _ = self.core.sctx.vars.disk_root.detach();
@@ -4853,6 +4890,51 @@ impl Session {
             self.core.finalize_external_read_report(res.as_ref().err());
         }
         res
+    }
+
+    // glue: D13.2 Decision 4A async pre-resolution for LRU-evicted global SQL bindings
+    async fn preload_evicted_sql_bindings(&mut self, stmt_node: &ast::Stmt) {
+        self.core.sctx.vars.binding_preloaded_from_storage = false;
+        if !self.core.sctx.vars.use_plan_baselines {
+            return;
+        }
+        let Some(domain) = self.core.get_domain() else {
+            return;
+        };
+        if !domain.bind_info_cache().has_evicted() {
+            return;
+        }
+        let fuzzy_digest = match stmt_node {
+            ast::Stmt::Execute(exec_stmt) => {
+                if let Ok(prep_stmt) = get_prepared_stmt(exec_stmt, &self.core.sctx.vars) {
+                    let guard = prep_stmt.lock();
+                    if !guard.binding_info.fuzzy_digest.is_empty() {
+                        Some(guard.binding_info.fuzzy_digest.clone())
+                    } else {
+                        tidb_parser::normalize_stmt_for_binding(&guard.prepared_ast.stmt, "", true)
+                            .map(|(_, fd)| fd)
+                    }
+                } else {
+                    None
+                }
+            }
+            ast::Stmt::Select(_) | ast::Stmt::SetOpr(_) | ast::Stmt::Explain(_) => {
+                tidb_parser::normalize_stmt_for_binding(stmt_node, "", true).map(|(_, fd)| fd)
+            }
+            _ => None,
+        };
+        let Some(fd) = fuzzy_digest else {
+            return;
+        };
+        let timeout_ms = self.core.sctx.vars.load_binding_timeout;
+        if let Some(warn_msg) = domain.preload_evicted_bindings(&fd, timeout_ms).await {
+            self.core.sctx.vars.binding_preloaded_from_storage = true;
+            self.core
+                .sctx
+                .vars
+                .stmt_ctx()
+                .append_warning(tidb_base::errors::new(warn_msg));
+        }
     }
 
     // go-part: session.ExecuteStmt
@@ -5072,6 +5154,11 @@ impl Session {
         // the missing table asynchronously in the live domain InfoSchema and retry (bounded).
         self.core.sctx.nonexistent_domain_tables.clear();
         self.core.sctx.subquery_read_ts = None;
+        // D13.2 Decision 4A: when LRU eviction has occurred in the global binding cache,
+        // asynchronously preload any evicted `sql_digest` matching this statement before
+        // synchronous compilation so the first statement hits the binding without blocking
+        // inside `&dyn DomainAccessor`.
+        self.preload_evicted_sql_bindings(&stmt_node).await;
         let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&self.core.sctx);
         let preprocess_sub_queries_before = self.core.sctx.vars.preprocess_sub_queries;
         let duration_preprocess_sub_query_before =
@@ -5754,30 +5841,266 @@ impl Session {
     /// Resets the statement context for `SET SESSION_STATES` (matching Go `ResetContextOfStmt`).
     // glue: statement-context reset helper for TiDBContext::execute_stmt_inner
     pub fn reset_context_for_set_session_states(&mut self, sql: &str) -> Result<(), Error> {
+        let now = SystemTime::now();
+        self.core.sctx.start_time = Some(Instant::now());
+        self.core.sctx.vars.start_time = tidb_base::gostd::time::from_system_time(now);
         let stmt_node = ast::Stmt::SetSessionStates(Box::default());
         tidb_executor::select::reset_context_of_stmt(&mut self.core, &stmt_node, sql)
     }
 
+    /// Runs `EXPLAIN FORMAT='hint' <bind_sql>` on this session to validate table existence,
+    /// privileges, and hint legality (Go `pkg/bindinfo/global_handle.go:579-606`), keeping
+    /// `current_db` unchanged and isolating `use_plan_baselines`, `in_restricted_sql`, `stmt_ctx`,
+    /// `last_executed_plan`, and `found_in_*` flags.
+    // go: pkg/bindinfo/global_handle.go getHintsForSQL L2 (async execution with full stmt_ctx/plan isolation; keeps current_db unchanged)
+    pub async fn get_hints_for_sql(&mut self, bind_sql: &str) -> Result<String, Error> {
+        self.get_hints_for_sql_with_stmt_ctx(bind_sql).await.0
+    }
+
+    // glue: inner implementation of get_hints_for_sql returning the inner EXPLAIN StatementContext
+    // so SET SESSION_STATES can mirror Go's outer FinishExecuteStmt STATEMENTS_SUMMARY recording.
+    async fn get_hints_for_sql_with_stmt_ctx(
+        &mut self,
+        bind_sql: &str,
+    ) -> (
+        Result<String, Error>,
+        Option<Arc<tidb_sessionctx::stmtctx::StatementContext>>,
+    ) {
+        let explain_sql = format!("EXPLAIN FORMAT='hint' {bind_sql}");
+        let opts = tidb_parser::ParseOptions {
+            sql_mode: tidb_parser::SQLMode(self.core.sctx.vars.sql_mode),
+            ..Default::default()
+        };
+        let parsed = match tidb_parser::parse(&explain_sql, &opts) {
+            Ok(p) => p,
+            Err(pe) => {
+                return (
+                    Err(tidb_parser::format_parse_error(&explain_sql, &pe)),
+                    None,
+                );
+            }
+        };
+        if parsed.stmts.len() != 1 {
+            return (
+                Err(tidb_base::terror::ClassParser.new_std(tidb_base::errno::ErrSyntax)),
+                None,
+            );
+        }
+        let explain_stmt = parsed.stmts.into_iter().next().expect("1 stmt");
+
+        let saved_use_plan_baselines = self.core.sctx.vars.use_plan_baselines;
+        let saved_in_restricted_sql = self.core.sctx.vars.in_restricted_sql;
+        let saved_internal_request_source = self.core.sctx.internal_request_source;
+        let saved_found_in_binding = self.core.sctx.vars.found_in_binding;
+        let saved_prev_found_in_binding = self.core.sctx.vars.prev_found_in_binding;
+        let saved_found_in_plan_cache = self.core.sctx.vars.found_in_plan_cache;
+        let saved_prev_found_in_plan_cache = self.core.sctx.vars.prev_found_in_plan_cache;
+        let saved_stmt_ctx = self.core.sctx.vars.stmt_ctx_arc();
+        let saved_last_plan = self.core.sctx.last_executed_plan.take();
+        let saved_start_time = self.core.sctx.start_time;
+        let saved_vars_start_time = self.core.sctx.vars.start_time.clone();
+        let saved_last_found_rows = self.core.sctx.vars.last_found_rows;
+
+        // Match Go `ExecuteInternal` (`pkg/session/session.go:1518-1545`) and `spec.md` §3.1:
+        // mark the entire internal `EXPLAIN FORMAT='hint'` as restricted SQL with
+        // `InternalTxnBindInfo` request source so slow-log/audit/summary treat it identically.
+        self.core.sctx.vars.use_plan_baselines = false;
+        self.core.sctx.vars.in_restricted_sql = true;
+        self.core.sctx.internal_request_source = Some(tidb_kv::option::InternalTxnBindInfo);
+
+        let exec_res: Result<String, Error> = async {
+            let rs_opt = self.execute_stmt(explain_stmt, &explain_sql).await?;
+            let Some(mut rs) = rs_opt else {
+                return Ok(String::new());
+            };
+            let mut chk = rs.new_chunk()?;
+            let next_res = rs.next(self, &mut chk).await;
+            let _ = rs.close(self).await;
+            next_res?;
+            if chk.num_rows() == 0 || chk.num_cols() == 0 {
+                return Ok(String::new());
+            }
+            let bytes = chk.get_row(0).get_string(0);
+            Ok(String::from_utf8_lossy(bytes).into_owned())
+        }
+        .await;
+
+        let inner_stmt_ctx = self.core.sctx.vars.stmt_ctx_arc();
+
+        // Revert any `SET_VAR(...)` optimizer hint mutations pushed onto the inner `stmt_ctx`
+        // during `EXPLAIN FORMAT='hint'` before restoring `saved_stmt_ctx`, so validating a
+        // binding with `SET_VAR(...)` never leaks onto the live session (even on rollback).
+        let set_var_restore: Vec<(String, String)> = inner_stmt_ctx
+            .set_var_hint_restore
+            .iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (name, val) in set_var_restore {
+            if self.core.sctx.vars.set_system_var(&name, &val).is_err() {
+                tidb_base::log_warn!(
+                    "Failed to restore the variable after SET_VAR hint",
+                    "variable name" => name.as_str(),
+                    "expected value" => val.as_str(),
+                );
+            }
+        }
+
+        self.core.sctx.vars.use_plan_baselines = saved_use_plan_baselines;
+        self.core.sctx.vars.in_restricted_sql = saved_in_restricted_sql;
+        self.core.sctx.internal_request_source = saved_internal_request_source;
+        self.core.sctx.vars.found_in_binding = saved_found_in_binding;
+        self.core.sctx.vars.prev_found_in_binding = saved_prev_found_in_binding;
+        self.core.sctx.vars.found_in_plan_cache = saved_found_in_plan_cache;
+        self.core.sctx.vars.prev_found_in_plan_cache = saved_prev_found_in_plan_cache;
+        self.core.sctx.vars.set_stmt_ctx(saved_stmt_ctx);
+        self.core.sctx.last_executed_plan = saved_last_plan;
+        self.core.sctx.start_time = saved_start_time;
+        self.core.sctx.vars.start_time = saved_vars_start_time;
+        self.core.sctx.vars.last_found_rows = saved_last_found_rows;
+
+        (exec_res, Some(inner_stmt_ctx))
+    }
+
+    /// Asynchronously parses, compiles hints, and validates session SQL bindings from
+    /// `SessionStates.bindings` record by record in Go's exact order
+    /// (`ParseOneStmt` -> `ParseHintsSet` -> `getHintsForSQL` -> `hints.Restore()`/warns,
+    /// `pkg/bindinfo/session_handle.go:164-170` + `binding.go:141-183`) WITHOUT mutating the
+    /// live session binding handle, so `SET SESSION_STATES` can commit atomically.
+    ///
+    /// Also returns the last inner `EXPLAIN FORMAT='hint'` [`StatementContext`] (if any ran) so
+    /// [`Self::summary_set_session_states`] matches Go's outer `FinishExecuteStmt`
+    /// `STATEMENTS_SUMMARY` behavior.
+    // glue: D13.2 Decision 2A async pre-validation for SET SESSION_STATES bindings
+    pub async fn prepare_session_bindings_for_decode(
+        &mut self,
+        bindings_json: &str,
+    ) -> Result<
+        (
+            Option<Vec<Arc<tidb_sessionctx::context::SqlBindingEntry>>>,
+            Option<Arc<tidb_sessionctx::stmtctx::StatementContext>>,
+        ),
+        (
+            Error,
+            Option<Arc<tidb_sessionctx::stmtctx::StatementContext>>,
+        ),
+    > {
+        let records =
+            match tidb_planner::session_binding::decode_raw_session_bindings(bindings_json) {
+                Ok(Some(r)) => r,
+                Ok(None) => return Ok((None, None)),
+                Err(err) => return Err((err, None)),
+            };
+        let mut entries = Vec::with_capacity(records.len());
+        let mut last_explain_sc: Option<Arc<tidb_sessionctx::stmtctx::StatementContext>> = None;
+        for record in records {
+            let pending = match tidb_planner::session_binding::begin_prepare_session_binding(record)
+            {
+                Ok(p) => p,
+                Err(err) => return Err((err, last_explain_sc)),
+            };
+            if let Some(bind_sql) = pending.bind_sql_for_explain() {
+                let (res, sc) = self.get_hints_for_sql_with_stmt_ctx(bind_sql).await;
+                if sc.is_some() {
+                    last_explain_sc = sc;
+                }
+                if let Err(err) = res {
+                    return Err((err, last_explain_sc));
+                }
+            }
+            let entry = match pending.finish() {
+                Ok(e) => e,
+                Err(err) => return Err((err, last_explain_sc)),
+            };
+            entries.push(entry);
+        }
+        Ok((Some(entries), last_explain_sc))
+    }
+
+    /// Records `STATEMENTS_SUMMARY` for `SET SESSION_STATES` at outer `FinishExecuteStmt` time
+    /// (matching Go `pkg/session/session.go:2373` + `pkg/executor/adapter.go:624-625`): when an
+    /// inner `getHintsForSQL` (`EXPLAIN FORMAT='hint'`) ran during binding decode, Go's
+    /// `getHintsForSQL` leaves the inner `StmtCtx` on `sessionVars`, so outer `FinishExecuteStmt`
+    /// summarizes it under `InRestrictedSQL = false` (`ExplainSQL` on success, `other` on compile
+    /// error) while we keep our restored `StatementContext` intact on `SessionVars`.
+    // glue: outer FinishExecuteStmt STATEMENTS_SUMMARY hook for TiDBContext SET SESSION_STATES
+    pub fn summary_set_session_states(
+        &mut self,
+        raw_sql: &str,
+        explain_stmt_ctx: Option<Arc<tidb_sessionctx::stmtctx::StatementContext>>,
+        err: Option<&Error>,
+    ) {
+        if err.is_some_and(|e| tidb_base::blocked::blocked_by(e).is_some()) {
+            return;
+        }
+        // Build the outer `Simple` plan matching Go `Compiler.Compile` + `adapter.go:1592-1595`:
+        // `FinishExecuteStmt` attaches `a.Plan` (Simple) to the active `StmtCtx` before
+        // `SummaryStmt`, so both successful and failed inner `EXPLAIN FORMAT='hint'` statements
+        // (and plain `SET SESSION_STATES` without bindings) encode cleanly without panicking in
+        // `EncodeFlatPlan`.
+        let simple_plan: Plan = {
+            let parts = self.core.get_plan_ctx();
+            let pctx = parts.plan_ctx(&mut self.core.sctx.vars);
+            Arc::new(tidb_planner::core::common_plans::Simple::from_stmt(
+                &pctx,
+                tidb_planner::core::common_plans::SimpleStmt::SetSessionStates(String::new()),
+                0,
+                None,
+            ))
+        };
+        let plan_any: Arc<dyn Any + Send + Sync> = Arc::new(Arc::clone(&simple_plan));
+        let mut exec_stmt = ExecStmt::new(
+            raw_sql.to_owned(),
+            Some(simple_plan),
+            Some(self.core.sctx.get_info_schema()),
+        );
+        exec_stmt.stmt_node = Some(Arc::new(ast::Stmt::SetSessionStates(Box::default())));
+        let succ = err.is_none();
+        if let Some(explain_sc) = explain_stmt_ctx {
+            let saved_sc = self.core.sctx.vars.stmt_ctx_arc();
+            self.core.sctx.vars.set_stmt_ctx(explain_sc);
+            self.core.sctx.vars.stmt_ctx_mut().set_plan(Some(plan_any));
+            exec_stmt.summary_stmt(&mut self.core, succ);
+            self.core.sctx.vars.set_stmt_ctx(saved_sc);
+        } else {
+            self.core.sctx.vars.stmt_ctx_mut().set_plan(Some(plan_any));
+            exec_stmt.summary_stmt(&mut self.core, succ);
+        }
+    }
+
     /// Restores session states from `session_states` (Go `pkg/session/session.go:4755-4780`):
-    /// 1. Validates `bindings` (empty / `[]` is a no-op; non-empty returns `1235 blocked-by:D13.2`);
+    /// 1. Validates `bindings` (supports current `[]Binding` and pre-v8.0.0 `{OriginalSQL,Db,Bindings}`
+    ///    formats; commits atomically only once `SessionVars` decode succeeds);
     /// 2. Applies `system_vars` in `OrderByDependency` order, logging `WARN` and continuing on
     ///    unsupported / experimental variables;
     /// 3. Restores `SessionVars` and `StatementContext` last so warnings / `affected_rows` /
     ///    `last_insert_id` / `prepared_stmt_id` / `current_db` are not overwritten by earlier steps.
     ///
     /// Prepared statements are restored first by `TiDBContext::decode_session_states` (which owns
-    /// the protocol-layer `stmts` map in `tidb-server`).
-    // go: session.DecodeSessionStates L2 (prepared statements handler runs in higher-rank TiDBContext; non-empty bindings return blocked-by:D13.2; resource group restored after SessionVars.DecodeSessionStates, see below)
+    /// the protocol-layer `stmts` map in `tidb-server`), and async `EXPLAIN FORMAT='hint'`
+    /// validation runs in [`Self::prepare_session_bindings_for_decode`] beforehand.
+    // go: session.DecodeSessionStates L2 (prepared statements handler runs in higher-rank TiDBContext; async EXPLAIN validation runs in prepare_session_bindings_for_decode; resource group restored after SessionVars.DecodeSessionStates, see below)
     // go-fix: pingcap/tidb@b7e1c201db #59601
     pub fn decode_session_states(
         &mut self,
         session_states: &tidb_sessionctx::sessionstates::SessionStates,
     ) -> Result<(), Error> {
-        // Check session SQL bindings (D13.2 boundary: empty/[] -> Ok, non-empty -> blocked-by:D13.2).
-        tidb_sessionctx::sessionstates::check_session_bindings_for_decode(
+        let prevalidated = tidb_planner::session_binding::decode_session_bindings_for_validation(
             &session_states.bindings,
-        )?;
+        )?
+        .map(|items| items.into_iter().map(|d| d.entry).collect());
+        self.decode_session_states_with_prevalidated_bindings(session_states, prevalidated)
+    }
 
+    /// Like [`Self::decode_session_states`], consuming bindings already validated asynchronously by
+    /// [`Self::prepare_session_bindings_for_decode`] and committing them atomically only after
+    /// `SessionVars` decode succeeds.
+    // glue: D13.2 Decision 2A atomic commit of prevalidated session bindings
+    pub fn decode_session_states_with_prevalidated_bindings(
+        &mut self,
+        session_states: &tidb_sessionctx::sessionstates::SessionStates,
+        prevalidated_bindings: Option<Vec<Arc<tidb_sessionctx::context::SqlBindingEntry>>>,
+    ) -> Result<(), Error> {
         // Decode session variables in dependency order (Go session.go:4765-4775).
         if let Some(sys_vars) = &session_states.system_vars {
             let names = tidb_sessionctx::variable::variable::order_by_dependency(
@@ -5848,7 +6171,13 @@ impl Session {
                 .vars
                 .set_resource_group_name(&source_resource_group);
         }
-        res
+        res?;
+        if let Some(entries) = prevalidated_bindings
+            && let Some(handle) = &self.core.sctx.vars.state.session_binding_handle
+        {
+            handle.append_all(entries);
+        }
+        Ok(())
     }
 
     /// ExecutePreparedStmt executes a prepared statement with pre-evaluated `Datum` arguments.

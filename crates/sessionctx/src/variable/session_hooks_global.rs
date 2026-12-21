@@ -576,10 +576,9 @@ pub(super) fn sg_tidb_mem_quota_binding_cache(
     _s: &mut SessionVars,
     val: &str,
 ) -> Result<(), Error> {
-    MemQuotaBindingCache.store(
-        tidb_opt_int64(val, DefTiDBMemQuotaBindingCache) as _,
-        SeqCst,
-    );
+    let cap = tidb_opt_int64(val, DefTiDBMemQuotaBindingCache);
+    MemQuotaBindingCache.store(cap, SeqCst);
+    notify_binding_cache_capacity_changed(cap);
     Ok(())
 }
 
