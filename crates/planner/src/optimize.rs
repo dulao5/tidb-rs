@@ -207,8 +207,12 @@ impl Visit for ReadOnlyChecker {
 /// `in_prepared_plan_building`, trace flags, `in_restricted_sql`, `!disable_txn_auto_retry`,
 /// `in_multi_stmts`). When none of those skip the non-prepared plan cache
 /// (`tidb_enable_non_prepared_plan_cache`, off by default), the cache lookup itself stays a
-/// permanent boundary stub (`blocked-by:EXC.A3`, plan-cache exception A3).
-// glue: stub of getPlanFromNonPreparedPlanCache, blocked-by:EXC.A3 (the non-prepared plan cache is the plan-cache exception A3)
+/// permanent boundary stub (`blocked-by:EXC.A3`, plan-cache exception A3) that behaves as a
+/// cache miss (`Ok(())`) and falls through to normal optimization instead of returning error
+/// 1235, so enabling `tidb_enable_non_prepared_plan_cache = ON` in a mixed cluster does not
+/// break `tidb-rs` nodes (plans and results remain correct; only observability such as
+/// `last_plan_from_cache` differs from Go).
+// glue: stub of getPlanFromNonPreparedPlanCache, blocked-by:EXC.A3 (the non-prepared plan cache is the plan-cache exception A3: always cache miss, falls through to normal optimization)
 fn get_plan_from_non_prepared_plan_cache(ctx: &PlanCtx<'_>, stmt: &Stmt) -> Result<(), Error> {
     let stmt_ctx = ctx.vars.stmt_ctx();
     let is_explain = matches!(stmt, Stmt::Explain(_));
@@ -229,10 +233,9 @@ fn get_plan_from_non_prepared_plan_cache(ctx: &PlanCtx<'_>, stmt: &Stmt) -> Resu
     {
         return Ok(());
     }
-    Err(blocked(
-        "EXC.A3",
-        "the non-prepared plan cache (getPlanFromNonPreparedPlanCache)",
-    ))
+    // Permanent EXC.A3 cache-miss stub: fall through to normal optimization instead of failing
+    // with 1235 so clusters with global `tidb_enable_non_prepared_plan_cache = ON` stay available.
+    Ok(())
 }
 
 /// Optimize does optimization and creates a Plan.
@@ -1313,26 +1316,22 @@ mod kill_privilege_tests {
             ));
         }
 
-        // Non-fast-plan EXPLAIN FORMAT = 'plan_cache' enters the non-prepared plan cache for
-        // the inner statement and hits blocked-by:EXC.A3 (1235).
+        // Non-fast-plan EXPLAIN FORMAT = 'plan_cache' and plain literal SELECT also fall through
+        // to normal optimization (permanent cache miss under EXC.A3) instead of returning 1235.
         let mut vars = SessionVars::new(Box::new(DummyAcc));
         vars.enable_non_prepared_plan_cache = true;
-        let err = match run("EXPLAIN FORMAT = 'plan_cache' SELECT 1", &mut vars) {
-            Ok(_) => panic!("expected blocked-by:EXC.A3 for EXPLAIN FORMAT='plan_cache'"),
-            Err(e) => e,
-        };
-        assert_eq!(err.code(), 1235);
-        assert!(err.to_string().contains("blocked-by:EXC.A3"), "{err}");
+        let plan = run("EXPLAIN FORMAT = 'plan_cache' SELECT 1", &mut vars)
+            .expect("EXPLAIN FORMAT='plan_cache' should fall through without 1235");
+        assert!(matches!(
+            plan,
+            OptimizedPlan::Physical(p) if p.kind() == crate::base::PhysicalKind::Explain
+        ));
 
-        // Plain SELECT with non-prepared plan cache ON also hits blocked-by:EXC.A3 unless one
-        // of Go's other bypass guards applies (e.g., InMultiStmts or DisableTxnAutoRetry=OFF).
         let mut vars = SessionVars::new(Box::new(DummyAcc));
         vars.enable_non_prepared_plan_cache = true;
-        let err = match run("SELECT 1", &mut vars) {
-            Ok(_) => panic!("expected blocked-by:EXC.A3 for SELECT with non-prepared cache ON"),
-            Err(e) => e,
-        };
-        assert_eq!(err.code(), 1235);
+        let plan =
+            run("SELECT 1", &mut vars).expect("literal SELECT should fall through without 1235");
+        assert!(matches!(plan, OptimizedPlan::Physical(_)));
 
         let mut vars = SessionVars::new(Box::new(DummyAcc));
         vars.enable_non_prepared_plan_cache = true;

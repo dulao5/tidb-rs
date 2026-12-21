@@ -3768,7 +3768,7 @@ AdminStmt -> Stmt:
   | admin flush bindings { ph("AdminStmt#22", $span, vec![]) }
   | admin capture bindings { ph("AdminStmt#23", $span, vec![]) }
   | admin evolve bindings { ph("AdminStmt#24", $span, vec![]) }
-  | admin reload bindings { ph("AdminStmt#25", $span, vec![]) }
+  | admin reload bindings { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminReloadBindings, ..Default::default() })) }
   | admin reload statsExtended { ph("AdminStmt#26", $span, vec![]) }
   | admin reload statistics { ph("AdminStmt#27", $span, vec![]) }
   | admin flush StatementScope planCache { ph("AdminStmt#28", $span, vec![Box::new($3) as Item]) }

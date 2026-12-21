@@ -266,9 +266,14 @@ impl From<Error> for DiffLoadFailure {
     }
 }
 
-/// Per-`sql_digest` singleflight map deduplicating concurrent `LoadBindingsFromStorage` calls.
-type BindInfoSingleflight =
-    Arc<Mutex<HashMap<String, watch::Receiver<Option<Result<Vec<Arc<SqlBindingEntry>>, String>>>>>>;
+/// Per-`(cache_generation, sql_digest)` singleflight map deduplicating concurrent
+/// `LoadBindingsFromStorage` calls without allowing a post-reload caller to reuse a stale in-flight
+/// load started under an earlier cache generation.
+type BindInfoSingleflight = Arc<
+    Mutex<
+        HashMap<(u64, String), watch::Receiver<Option<Result<Vec<Arc<SqlBindingEntry>>, String>>>>,
+    >,
+>;
 
 /// Domain represents a storage space. Different domains can use the same database name.
 /// Multiple domains can be used in parallel without synchronization.
@@ -2411,8 +2416,10 @@ impl Domain {
         }))
     }
 
-    /// Refreshes [`Self::bind_info_cache`] from `mysql.bind_info` via a direct KV snapshot scan.
-    // glue: D13.2 one-shot mysql.bind_info reload
+    /// Refreshes [`Self::bind_info_cache`] from `mysql.bind_info` via a direct KV snapshot scan,
+    /// preserving the active LRU cache when the snapshot fingerprint is unchanged (steady-state
+    /// `bind_info_lease` reload).
+    // glue: D13.2 steady-state mysql.bind_info reload
     pub async fn reload_bind_info(&self) -> Result<(), Error> {
         let policy = self.meta_read_policy();
         let loc = self.bind_info_time_zone_location();
@@ -2420,6 +2427,21 @@ impl Domain {
             load_bind_info_snapshot_with_loc(&self.store, &self.info_cache, &policy, &loc).await?
         {
             self.bind_info_cache.store(snapshot);
+        }
+        Ok(())
+    }
+
+    /// Forces a full rebuild of [`Self::bind_info_cache`] from `mysql.bind_info` regardless of
+    /// whether the table fingerprint changed (for `ADMIN RELOAD BINDINGS`, matching Go
+    /// `LoadFromStorageToCache(true)`).
+    // glue: D13.2 S3 forced full mysql.bind_info reload for ADMIN RELOAD BINDINGS
+    pub async fn reload_bind_info_full(&self) -> Result<(), Error> {
+        let policy = self.meta_read_policy();
+        let loc = self.bind_info_time_zone_location();
+        if let Some(snapshot) =
+            load_bind_info_snapshot_with_loc(&self.store, &self.info_cache, &policy, &loc).await?
+        {
+            self.bind_info_cache.store_full(snapshot);
         }
         Ok(())
     }
@@ -2441,6 +2463,21 @@ impl Domain {
         sql_digest: &str,
         timeout_ms: u64,
     ) -> Result<Vec<Arc<SqlBindingEntry>>, Error> {
+        self.load_bindings_from_storage_for_gen(
+            self.bind_info_cache.generation(),
+            sql_digest,
+            timeout_ms,
+        )
+        .await
+    }
+
+    // glue: generation-scoped singleflight loader so post-reload callers never inherit a pre-reload scan
+    async fn load_bindings_from_storage_for_gen(
+        &self,
+        cache_gen: u64,
+        sql_digest: &str,
+        timeout_ms: u64,
+    ) -> Result<Vec<Arc<SqlBindingEntry>>, Error> {
         if sql_digest.is_empty() {
             return Ok(Vec::new());
         }
@@ -2449,13 +2486,14 @@ impl Domain {
         } else {
             timeout_ms
         };
+        let sf_key = (cache_gen, sql_digest.to_owned());
         let mut rx = {
             let mut map = self.bind_info_singleflight.lock();
-            if let Some(existing) = map.get(sql_digest) {
+            if let Some(existing) = map.get(&sf_key) {
                 existing.clone()
             } else {
                 let (tx, rx) = watch::channel(None);
-                map.insert(sql_digest.to_owned(), rx.clone());
+                map.insert(sf_key.clone(), rx.clone());
                 let store = Arc::clone(&self.store);
                 let info_cache = Arc::clone(&self.info_cache);
                 let policy = self.meta_read_policy();
@@ -2465,7 +2503,7 @@ impl Domain {
                 tokio::spawn(async move {
                     struct SfGuard {
                         sf: BindInfoSingleflight,
-                        key: String,
+                        key: (u64, String),
                     }
                     impl Drop for SfGuard {
                         // glue: remove singleflight key when task finishes or is cancelled
@@ -2473,10 +2511,7 @@ impl Domain {
                             self.sf.lock().remove(&self.key);
                         }
                     }
-                    let _guard = SfGuard {
-                        sf,
-                        key: digest_owned.clone(),
-                    };
+                    let _guard = SfGuard { sf, key: sf_key };
                     let res = load_bindings_from_storage_internal(
                         &store,
                         &info_cache,
@@ -2511,35 +2546,41 @@ impl Domain {
     }
 
     /// Asynchronously preloads any LRU-evicted `sql_digest` bindings matching `fuzzy_digest`
-    /// from storage into [`Self::bind_info_cache`] (Decision 4A).
+    /// from storage into the exact [`FuzzyBindingCache`] instance that observed the miss
+    /// (Decision 4A).
     ///
     /// Returns `Some("loading binding from storage takes ...")` when at least one evicted digest
     /// was fetched (so the caller appends the Go-compatible session warning), or `None` when
     /// nothing was missing from cache. Errors/timeouts are logged as warnings without failing the
-    /// query.
+    /// query. If a reload swaps in a new [`FuzzyBindingCache`] before the load completes, the
+    /// stale rows are discarded rather than merged into the new cache.
     // go: pkg/bindinfo/binding_cache.go fuzzyBindingCache.loadFromStore L2 (async pre-resolution before sync compile per Decision 4A)
     pub async fn preload_evicted_bindings(
         &self,
         fuzzy_digest: &str,
         timeout_ms: u64,
     ) -> Option<String> {
-        let missing = self.bind_info_cache.missing_sql_digests(fuzzy_digest);
+        let (cache_gen, target_cache) = self.bind_info_cache.fuzzy_cache_with_gen();
+        let missing = target_cache.missing_sql_digests(fuzzy_digest);
         if missing.is_empty() {
             return None;
         }
-        if self.bind_info_cache.fuzzy_cache().should_metric() {
+        if target_cache.should_metric() {
             tidb_metrics::binding_cache_miss_inc();
         }
         let total_start = Instant::now();
         for sql_digest in missing {
             let start = Instant::now();
             match self
-                .load_bindings_from_storage(&sql_digest, timeout_ms)
+                .load_bindings_from_storage_for_gen(cache_gen, &sql_digest, timeout_ms)
                 .await
             {
                 Ok(bindings) => {
-                    self.bind_info_cache
-                        .merge_loaded_bindings(&sql_digest, bindings);
+                    self.bind_info_cache.merge_loaded_bindings_into(
+                        &target_cache,
+                        &sql_digest,
+                        bindings,
+                    );
                 }
                 Err(err) => {
                     tidb_base::log_warn!(
