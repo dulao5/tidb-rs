@@ -223,21 +223,21 @@ struct VisibleChecker<'a> {
 }
 
 impl VisibleChecker<'_> {
-    // go: visibleChecker.Enter L2 (walks pre-collected `*ast.TableName` nodes from `collect_table_names_checked`, which already honors Go's `skipChildren = true` on `TableName`)
-    async fn enter(&mut self, schema_l: &str, name_l: &str) -> bool {
+    // go: visibleChecker.Enter L2 (walks pre-collected `*ast.TableName` nodes from `collect_table_names_checked`, which already honors Go's `skipChildren = true` on `TableName`; propagates non-ErrTableNotExists lookup errors instead of treating them as table-not-exists)
+    async fn enter(&mut self, schema_l: &str, name_l: &str) -> Result<bool, Error> {
         let schema = if schema_l.is_empty() {
             self.default_db
         } else {
             schema_l
         };
         let Some(is) = self.is else {
-            return true;
+            return Ok(true);
         };
         if !is
-            .table_exists(&CIStr::new(schema), &CIStr::new(name_l))
-            .await
+            .table_exists_checked(&CIStr::new(schema), &CIStr::new(name_l))
+            .await?
         {
-            return true;
+            return Ok(true);
         }
         if let Some(manager) = self.manager
             && !manager.request_verification(
@@ -250,7 +250,7 @@ impl VisibleChecker<'_> {
         {
             self.ok = false;
         }
-        true
+        Ok(true)
     }
 
     // go: visibleChecker.Leave L1
@@ -653,7 +653,7 @@ impl ShowExec {
                 ok: true,
             };
             for (schema_l, name_l) in &table_names {
-                let _ = checker.enter(schema_l, name_l).await;
+                let _ = checker.enter(schema_l, name_l).await?;
                 let _ = checker.leave();
             }
             if !checker.ok {
