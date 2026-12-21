@@ -149,6 +149,15 @@ fn string(out: &mut String, s: &str) {
     out.push('\'');
 }
 
+/// `ctx.WriteString` of a Go `string` held as raw bytes. The restore text is a Rust `String`, so
+/// bytes that are not UTF-8 return `Err` (Go writes them as they are).
+// glue: WriteString of raw bytes into the String restore text
+fn string_bytes(out: &mut String, b: &[u8]) -> R {
+    let s = std::str::from_utf8(b).map_err(|_| "restore of a non-UTF-8 string value".to_owned())?;
+    string(out, s);
+    Ok(())
+}
+
 /// `ctx.WriteString` with either `DefaultRestoreFlags` (`raw = false`) or `flags = 0` (`raw = true`).
 // glue: WriteString under DefaultRestoreFlags or flags 0
 fn string_ctx(out: &mut String, s: &str, raw: bool) {
@@ -858,7 +867,7 @@ impl ColumnName {
     }
 
     // go: ColumnNameExpr.Restore L2 (inlined: Expr::Column calls ColumnName directly)
-    // go: ColumnName.Restore L1
+    // go: ColumnName.Restore L2 (CTE names are tracked only during a binding restore; HasWithoutTableNameFlag, set only by DDL restores, is not ported)
     fn restore_ctx(&self, out: &mut String, raw: bool) -> R {
         if !self.schema.o.is_empty()
             && !binding_without_schema_name()
@@ -1206,7 +1215,7 @@ impl IndexOption {
 }
 
 impl CreateIndexStmt {
-    // go: CreateIndexStmt.Restore L2 (LockAlg omitted until ported)
+    // go: CreateIndexStmt.Restore L1
     fn restore(&self, out: &mut String) -> R {
         out.push_str("CREATE ");
         match self.key_type {
@@ -1237,15 +1246,16 @@ impl CreateIndexStmt {
             out.push(' ');
             opt.restore(out)?;
         }
-        if self.lock_alg.is_some() {
-            return Err("unported IndexLockAndAlgorithm".into());
+        if let Some(lock_alg) = &self.lock_alg {
+            out.push(' ');
+            lock_alg.restore(out);
         }
         Ok(())
     }
 }
 
 impl DropIndexStmt {
-    // go: DropIndexStmt.Restore L2 (LockAlg omitted until ported)
+    // go: DropIndexStmt.Restore L2 (IF EXISTS is written plainly: the TiDB special comment applies only under RestoreTiDBSpecialComment, which this restore does not take)
     fn restore(&self, out: &mut String) -> R {
         out.push_str("DROP INDEX ");
         if self.if_exists {
@@ -1254,10 +1264,60 @@ impl DropIndexStmt {
         name(out, &self.index_name);
         out.push_str(" ON ");
         self.table.restore(out)?;
-        if self.lock_alg.is_some() {
-            return Err("unported IndexLockAndAlgorithm".into());
+        if let Some(lock_alg) = &self.lock_alg {
+            out.push(' ');
+            lock_alg.restore(out);
         }
         Ok(())
+    }
+}
+
+impl IndexLockAndAlgorithm {
+    // go: IndexLockAndAlgorithm.Restore L1
+    fn restore(&self, out: &mut String) {
+        let mut has_prev_option = false;
+        if self.algorithm_tp != AlgorithmType::Default {
+            out.push_str("ALGORITHM");
+            out.push_str(" = ");
+            keyword(out, self.algorithm_tp.as_str());
+            has_prev_option = true;
+        }
+
+        if self.lock_tp != LockType::Default {
+            if has_prev_option {
+                out.push(' ');
+            }
+            out.push_str("LOCK");
+            out.push_str(" = ");
+            keyword(out, self.lock_tp.as_str());
+        }
+    }
+}
+
+impl LockType {
+    /// `LockType.String()`. Go's zero value (`""`) has no Rust value.
+    // go: LockType.String L1
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LockType::None => "NONE",
+            LockType::Default => "DEFAULT",
+            LockType::Shared => "SHARED",
+            LockType::Exclusive => "EXCLUSIVE",
+        }
+    }
+}
+
+impl AlgorithmType {
+    /// `AlgorithmType.String()`. Go's `default` branch (an out-of-range value) has no Rust
+    /// value.
+    // go: AlgorithmType.String L1
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AlgorithmType::Default => "DEFAULT",
+            AlgorithmType::Copy => "COPY",
+            AlgorithmType::Inplace => "INPLACE",
+            AlgorithmType::Instant => "INSTANT",
+        }
     }
 }
 
@@ -1384,7 +1444,7 @@ const EMBEDDING_API_KEY_SYS_VARS: &[&str] = &[
 ];
 
 impl VariableAssignment {
-    // go: VariableAssignment.Restore L2 (the TiDBCloudStorageURI branch returns Err: RedactURL not wired; masks embedding API key variables, which v8.5.8 does not)
+    // go: VariableAssignment.Restore L2 (masks embedding API key variables, which v8.5.8 does not; a TiDBCloudStorageURI value that is not a ValueExpr, or whose bytes are not UTF-8, returns Err where Go panics or writes the bytes)
     fn restore(&self, out: &mut String) -> R {
         if let Some(kind) = self.unported {
             return Err(format!("unported variable assignment {kind}"));
@@ -1408,8 +1468,15 @@ impl VariableAssignment {
         if self.is_system && EMBEDDING_API_KEY_SYS_VARS.contains(&lower.as_str()) {
             string(out, "******");
         } else if self.name == TIDB_CLOUD_STORAGE_URI {
-            // Go writes RedactURL(value) here; URL redaction is not ported.
-            return Err("unported RedactURL".into());
+            // need to redact the url for safety when `show processlist;`
+            let value = match &self.value {
+                Expr::Value(v) => value_expr_get_string(v)?,
+                // A ParamMarkerExpr is a ValueExpr whose datum the parser leaves null.
+                Expr::ParamMarker(_) => String::new(),
+                // Go: n.Value.(ValueExpr) panics.
+                _ => return Err("the value of tidb_cloud_storage_uri is not a ValueExpr".into()),
+            };
+            out.push_str(&crate::ast_misc::redact_url(&value));
         } else {
             self.value.restore(out)?;
         }
@@ -1418,6 +1485,24 @@ impl VariableAssignment {
             ev.restore_with(out, false)?;
         }
         Ok(())
+    }
+}
+
+/// `ValueExpr.GetString()` (the test driver's `Datum.GetString`, `string(d.b)`): the bytes of a
+/// string, hex or bit literal; the other kinds keep no bytes and give `""`. The restore text is
+/// a Rust `String`, so bytes that are not UTF-8 return `Err`.
+// glue: Datum.GetString over the parser's literal Datum (the canonical Datum.GetString is in crates/types/src/datum.rs)
+fn value_expr_get_string(v: &ValueExpr) -> Result<String, String> {
+    match &v.datum {
+        Datum::Str(s) => Ok(s.clone()),
+        Datum::RawBytes(b) | Datum::Hex(b) | Datum::Bit(b) => String::from_utf8(b.clone())
+            .map_err(|_| "restore of a non-UTF-8 string value".to_owned()),
+        Datum::Null
+        | Datum::Bool(_)
+        | Datum::Int(_)
+        | Datum::Uint(_)
+        | Datum::Float(_)
+        | Datum::Decimal(_) => Ok(String::new()),
     }
 }
 
@@ -1672,17 +1757,8 @@ impl ShowStmt {
     }
 }
 
-// glue: Err for a field whose Go restore is not ported
-fn unported_if<T>(o: &Option<T>, what: &str) -> R {
-    if o.is_some() {
-        Err(format!("unported {what}"))
-    } else {
-        Ok(())
-    }
-}
-
 impl SelectStmt {
-    // go: SelectStmt.Restore L2 (split into restore_body, restore_select_core and SelectLockInfo::restore; one CTE scope guard; SELECT ... INTO returns Err)
+    // go: SelectStmt.Restore L2 (split into restore_body, restore_select_core and SelectLockInfo::restore; one CTE scope guard)
     pub fn restore(&self, out: &mut String) -> R {
         let _cte_scope = CteScopeGuard::save();
         if self.with_before_braces {
@@ -1742,7 +1818,10 @@ impl SelectStmt {
         if let Some(l) = &self.lock_info {
             l.restore(out)?;
         }
-        unported_if(&self.select_into_opt, "into")?;
+        if let Some(into) = &self.select_into_opt {
+            out.push(' ');
+            into.restore(out)?;
+        }
         Ok(())
     }
 
@@ -1945,7 +2024,7 @@ impl SetOprStmt {
 }
 
 impl WithClause {
-    // go: WithClause.Restore L1
+    // go: WithClause.Restore L2 (a WITH clause built by an unported action returns Err)
     // go: CommonTableExpression.Restore L2 (inlined into WithClause.Restore; unported WITH clauses return Err)
     fn restore(&self, out: &mut String) -> R {
         if let Some(kind) = self.unported {
@@ -2368,7 +2447,7 @@ impl TableSample {
 
 impl IndexHint {
     /// Restores an `IndexHint` using `DefaultRestoreFlags` (Go `IndexHint.Restore`).
-    // go: IndexHint.Restore L1
+    // go: IndexHint.Restore L2 (an index hint built by an unported action returns Err)
     pub fn restore(&self, out: &mut String) -> R {
         if let Some(kind) = self.unported {
             return Err(format!("unported index hint {kind}"));
@@ -2446,15 +2525,105 @@ impl SelectLockInfo {
                 of_tables(out)?;
                 out.push_str(" SKIP LOCKED");
             }
+            // Go: the `default` branch.
             L::ForUpdate | L::ForShare => {
-                // ctx.WriteKeyWord(n.LockInfo.LockType.String())
-                out.push_str(if self.lock_type == L::ForUpdate {
-                    "FOR UPDATE"
-                } else {
-                    "FOR SHARE"
-                });
+                keyword(out, self.lock_type.as_str());
                 of_tables(out)?;
             }
+        }
+        Ok(())
+    }
+}
+
+impl SelectLockType {
+    /// `SelectLockType.String()`. Go's fallback for an out-of-range value has no Rust value.
+    // go: SelectLockType.String L1
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SelectLockType::None => "none",
+            SelectLockType::ForUpdate => "for update",
+            SelectLockType::ForShare => "for share",
+            SelectLockType::ForUpdateNoWait => "for update nowait",
+            SelectLockType::ForUpdateWaitN => "for update wait",
+            SelectLockType::ForShareNoWait => "for share nowait",
+            SelectLockType::ForUpdateSkipLocked => "for update skip locked",
+            SelectLockType::ForShareSkipLocked => "for share skip locked",
+        }
+    }
+}
+
+impl FieldsClause {
+    // go: FieldsClause.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        if self.terminated.is_none()
+            && self.enclosed.is_none()
+            && self.escaped.is_none()
+            && self.defined_null_by.is_none()
+        {
+            return Ok(());
+        }
+
+        out.push_str(" FIELDS");
+        if let Some(terminated) = &self.terminated {
+            out.push_str(" TERMINATED BY ");
+            string_bytes(out, terminated)?;
+        }
+        if let Some(enclosed) = &self.enclosed {
+            if self.opt_enclosed {
+                out.push_str(" OPTIONALLY");
+            }
+            out.push_str(" ENCLOSED BY ");
+            string_bytes(out, enclosed)?;
+        }
+        if let Some(escaped) = &self.escaped {
+            out.push_str(" ESCAPED BY ");
+            string_bytes(out, escaped)?;
+        }
+        if let Some(defined_null_by) = &self.defined_null_by {
+            out.push_str(" DEFINED NULL BY ");
+            string_bytes(out, defined_null_by)?;
+            if self.null_value_opt_enclosed {
+                out.push_str(" OPTIONALLY ENCLOSED");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LinesClause {
+    // go: LinesClause.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        if self.starting.is_none() && self.terminated.is_none() {
+            return Ok(());
+        }
+        out.push_str(" LINES");
+        if let Some(starting) = &self.starting {
+            out.push_str(" STARTING BY ");
+            string_bytes(out, starting)?;
+        }
+        if let Some(terminated) = &self.terminated {
+            out.push_str(" TERMINATED BY ");
+            string_bytes(out, terminated)?;
+        }
+        Ok(())
+    }
+}
+
+impl SelectIntoOption {
+    // go: SelectIntoOption.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        if self.tp != SelectIntoType::Outfile {
+            // only support SELECT/TABLE/VALUES ... INTO OUTFILE statement now
+            return Err("Unsupported SelectionInto type".into());
+        }
+
+        out.push_str("INTO OUTFILE ");
+        string(out, &self.file_name);
+        if let Some(fields_info) = &self.fields_info {
+            fields_info.restore(out)?;
+        }
+        if let Some(lines_info) = &self.lines_info {
+            lines_info.restore(out)?;
         }
         Ok(())
     }
@@ -2739,7 +2908,13 @@ impl<'a> NonPrepRestorer<'a, '_> {
         if let Some(l) = &sel.lock_info {
             self.restore_lock_info(l)?;
         }
-        unported_if(&sel.select_into_opt, "into")?;
+        if sel.select_into_opt.is_some() {
+            // The non-prepared cacheable checker rejects SELECT ... INTO before this restore
+            // (pkg/planner/core/plan_cacheable_checker.go:314).
+            return Err(
+                "SELECT ... INTO is not supported in non-prepared plan cache restore".into(),
+            );
+        }
         if sel.is_in_braces {
             self.push_byte(b')');
         }
@@ -2942,12 +3117,9 @@ impl<'a> NonPrepRestorer<'a, '_> {
                 restore_of_tables(self)?;
                 self.push_str(" skip locked");
             }
+            // Go: the `default` branch, `ctx.WriteKeyWord(n.LockInfo.LockType.String())`.
             L::ForUpdate | L::ForShare => {
-                self.push_str(if l.lock_type == L::ForUpdate {
-                    "for update"
-                } else {
-                    "for share"
-                });
+                self.push_str(l.lock_type.as_str());
                 restore_of_tables(self)?;
             }
         }

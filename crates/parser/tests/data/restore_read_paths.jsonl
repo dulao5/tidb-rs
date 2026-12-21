@@ -1,0 +1,52 @@
+{"_generated": "by tools/parser-port/go-baseline/restore.sh from restore_read_paths.sql with pkg/parser of TiDB v8.5.8 (8b857efa20)"}
+{"restore":"SET @@SESSION.`tidb_cloud_storage_uri`=s3://bucket/prefix?access-key=xxxxxx&secret-access-key=xxxxxx","src":"set @@tidb_cloud_storage_uri = 's3://bucket/prefix?access-key=aaaaa&secret-access-key=bbbbb'"}
+{"restore":"SET @@GLOBAL.`tidb_cloud_storage_uri`=s3://bucket/prefix?access-key=xxxxxx&region=us-west-2&secret-access-key=xxxxxx","src":"set global tidb_cloud_storage_uri = 's3://bucket/prefix?secret-access-key=bbbbb&region=us-west-2&access-key=aaaaa'"}
+{"restore":"SET @@SESSION.`tidb_cloud_storage_uri`=gcs://bucket/prefix?credentials-file=/a/b","src":"set session tidb_cloud_storage_uri = 'gcs://bucket/prefix?credentials-file=/a/b'"}
+{"restore":"SET @@SESSION.`tidb_cloud_storage_uri`=","src":"set tidb_cloud_storage_uri = ''"}
+{"restore":"SET @@SESSION.`tidb_cloud_storage_uri`=local/path/x","src":"set tidb_cloud_storage_uri = 'local/path/x'"}
+{"restore":"SET @@SESSION.`tidb_cloud_storage_uri`=azure://bucket/prefix?account-name=n&sas-token=xxxxxx","src":"set @@session.tidb_cloud_storage_uri = 'azure://bucket/prefix?sas-token=abc&account-name=n'"}
+{"restore":"SET @`tidb_cloud_storage_uri`=s3://bucket/p?access-key=xxxxxx","src":"set @tidb_cloud_storage_uri = 's3://bucket/p?access-key=a'"}
+{"restore":"SET @@SESSION.`TiDB_Cloud_Storage_URI`=_UTF8MB4's3://bucket/p?access-key=a'","src":"set TiDB_Cloud_Storage_URI = 's3://bucket/p?access-key=a'"}
+{"restore":"SET @@SESSION.`tidb_cloud_storage_uri`=","src":"set tidb_cloud_storage_uri = 1"}
+{"restore":"SET @@SESSION.`tidb_cloud_storage_uri`=s3","src":"set tidb_cloud_storage_uri = 0x7333"}
+{"restore":"SET @@SESSION.`tidb_cloud_storage_uri`=s3://bucket/p?access-key=xxxxxx, @@SESSION.`tidb_cloud_storage_uri`=x","src":"set tidb_cloud_storage_uri = 's3://bucket/p?access-key=a', tidb_cloud_storage_uri = 'x'"}
+{"restore":"SET @@SESSION.`tidb_cloud_storage_uri`=","src":"set tidb_cloud_storage_uri = ?"}
+{"restore":"SET @@SESSION.`tidb_cloud_storage_uri`=","src":"set tidb_cloud_storage_uri = null"}
+{"restore":"SET @@SESSION.`tidb_cloud_storage_uri`=","src":"set tidb_cloud_storage_uri = true"}
+{"restore":"SET @@SESSION.`tidb_cloud_storage_uri`=","src":"set tidb_cloud_storage_uri = 1.5"}
+{"restore":"SET @@SESSION.`tidb_cloud_storage_uri`=s3://b/p?access-key=xxxxxx","src":"set tidb_cloud_storage_uri = _binary's3://b/p?access-key=k'"}
+{"restore":"SET @@SESSION.`tidb_cloud_storage_uri`=x","src":"set tidb_cloud_storage_uri = N'x'"}
+{"restore":"SELECT 1 INTO OUTFILE '/tmp/1.csv' FIELDS TERMINATED BY ','","src":"select 1 into outfile '/tmp/1.csv' columns terminated by 0x2c"}
+{"restore":"SELECT 1 INTO OUTFILE '/tmp/1.csv' FIELDS TERMINATED BY ',' ENCLOSED BY '\"' ESCAPED BY '\\'","src":"select 1 into outfile '/tmp/1.csv' fields terminated by b'00101100' enclosed by 0x22 escaped by '\\\\'"}
+{"restore":"SELECT 1 INTO OUTFILE '/tmp/1.csv' FIELDS ESCAPED BY '' DEFINED NULL BY 'NULL'","src":"select 1 into outfile '/tmp/1.csv' fields escaped by '' defined null by 'NULL'"}
+{"restore":"SELECT 1 INTO OUTFILE '/tmp/1.csv' FIELDS DEFINED NULL BY 'N' OPTIONALLY ENCLOSED LINES STARTING BY 'a'","src":"select 1 into outfile '/tmp/1.csv' fields defined null by 'N' optionally enclosed lines starting by 'a'"}
+{"restore":"SELECT 1 INTO OUTFILE '/tmp/1.csv' FIELDS TERMINATED BY '|' DEFINED NULL BY 'N'","src":"select 1 into outfile '/tmp/1.csv' fields defined null by x'4e' terminated by ';' terminated by '|'"}
+{"restore":"SELECT 1 INTO OUTFILE '/tmp/1.csv' FIELDS ENCLOSED BY ''''","src":"select 1 into outfile '/tmp/1.csv' fields optionally enclosed by '\"' enclosed by ''''"}
+{"error":"[parser:1083]Field separator argument is not what is expected; check the manual","src":"select 1 into outfile '/tmp/1.csv' fields enclosed by 'ab'"}
+{"restore":"SELECT 1 INTO OUTFILE '/tmp/1.csv' FIELDS ESCAPED BY '\\'","src":"select 1 into outfile '/tmp/1.csv' fields escaped by '\\\\'"}
+{"error":"[parser:1083]Field separator argument is not what is expected; check the manual","src":"select 1 into outfile '/tmp/1.csv' fields optionally enclosed by 'xy'"}
+{"error":"[parser:1083]Field separator argument is not what is expected; check the manual","src":"select 1 into outfile '/tmp/1.csv' fields escaped by 0x4142"}
+{"restore":"SELECT 1 INTO OUTFILE '/tmp/1.csv' LINES TERMINATED BY ''","src":"select 1 into outfile '/tmp/1.csv' lines terminated by ''"}
+{"restore":"SELECT 1 INTO OUTFILE 'a''b.csv' LINES STARTING BY 'x' TERMINATED BY 'y'","src":"select 1 into outfile 'a''b.csv' lines starting by 'x' terminated by 'y'"}
+{"restore":"SELECT 1 INTO OUTFILE '/tmp/1.csv' FIELDS TERMINATED BY ''","src":"select 1 into outfile '/tmp/1.csv' fields terminated by ''"}
+{"restore":"TABLE `t` INTO OUTFILE '/tmp/t.csv' FIELDS TERMINATED BY ',' LINES TERMINATED BY ';'","src":"table t into outfile '/tmp/t.csv' fields terminated by ',' lines terminated by ';'"}
+{"restore":"VALUES ROW(1) INTO OUTFILE '/tmp/v.csv' FIELDS ENCLOSED BY '\"'","src":"values row(1) into outfile '/tmp/v.csv' columns enclosed by '\"'"}
+{"restore":"SELECT * FROM `t` TABLESAMPLE SYSTEM (10 PERCENT) REPEATABLE(5) FOR UPDATE INTO OUTFILE '/tmp/s.csv'","src":"select * from t tablesample system (10 percent) repeatable (5) for update into outfile '/tmp/s.csv'"}
+{"restore":"CREATE INDEX `i` ON `t` (`a`)","src":"create index i on t (a) lock = default"}
+{"restore":"CREATE INDEX `i` ON `t` (`a`)","src":"create index i on t (a) algorithm = default"}
+{"restore":"CREATE INDEX `i` ON `t` (`a`) LOCK = NONE","src":"create index i on t (a) lock none"}
+{"restore":"CREATE INDEX `i` ON `t` (`a`) ALGORITHM = INSTANT LOCK = SHARED","src":"create index i on t (a) lock = Shared algorithm = instant"}
+{"restore":"CREATE INDEX `i` ON `t` (`a`) ALGORITHM = COPY LOCK = EXCLUSIVE","src":"create index i on t (a) algorithm = copy lock = exclusive"}
+{"restore":"CREATE INDEX `i` ON `t` (`a`) ALGORITHM = INPLACE","src":"create index i on t (a) ALGORITHM inplace LOCK DEFAULT"}
+{"error":"[parser:1801]Unknown LOCK type 'foo'","src":"create index i on t (a) lock = foo"}
+{"error":"[parser:1800]Unknown ALGORITHM 'algorithm'","src":"create index i on t (a) algorithm = foo"}
+{"error":"[parser:1800]Unknown ALGORITHM 'ALGORITHM'","src":"create index i on t (a) ALGORITHM = foo"}
+{"restore":"DROP INDEX `i` ON `t`","src":"drop index i on t lock = default algorithm = default"}
+{"restore":"DROP INDEX `i` ON `t` ALGORITHM = INSTANT LOCK = NONE","src":"drop index i on t algorithm instant lock = none"}
+{"error":"line 1 column 33 near \"'shared'\" ","src":"drop index i on t lock = 'shared'"}
+{"error":"[parser:1801]Unknown LOCK type 'foo'","src":"alter table t lock = foo"}
+{"error":"[parser:1800]Unknown ALGORITHM 'algorithm'","src":"alter table t algorithm = bar"}
+{"restore":"SELECT * FROM `t` FOR UPDATE OF `t`, `s` SKIP LOCKED","src":"select * from t for update of t, s skip locked"}
+{"restore":"SELECT * FROM `t` FOR SHARE OF `t` NOWAIT","src":"select * from t for share of t nowait"}
+{"restore":"SELECT * FROM `t` TABLESAMPLE REGION () FOR UPDATE","src":"select * from t tablesample regions() for update"}
+{"restore":"SELECT * FROM `t` AS `a` TABLESAMPLE BERNOULLI (5 ROWS) FOR SHARE OF `a`","src":"select * from t as a tablesample bernoulli (5 rows) for share of a"}

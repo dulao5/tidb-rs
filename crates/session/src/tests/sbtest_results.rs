@@ -356,7 +356,6 @@ fn projection_over_point_get_reads_its_columns() {
 #[test]
 fn prepared_projection_over_point_get_reads_its_columns() {
     use tidb_base::mysql::{BinaryFlag, NotNullFlag, TypeLonglong, TypeVarString};
-    let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
     let sql = "SELECT ?, c FROM sbtest1 WHERE id=?";
     let info = block_on(s.prepare_stmt(sql)).unwrap();
@@ -506,7 +505,6 @@ fn ranges_run_on_new_stack_with_exact_rows_and_column_metadata() {
         .build()
         .unwrap();
     let _enter = rt.enter();
-    let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
     let expected_c_rows = |lo: i64, hi: i64| -> Vec<Vec<String>> {
         let start = lo.max(1);
@@ -606,7 +604,6 @@ fn index_reader_runs_on_new_stack_with_exact_rows_and_column_metadata() {
         .build()
         .unwrap();
     let _enter = rt.enter();
-    let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
 
     let col_k = Col {
@@ -858,7 +855,6 @@ fn index_reader_runs_on_new_stack_with_exact_rows_and_column_metadata() {
 /// Go TiDB v8.5.8.
 #[test]
 fn sum_range_runs_on_new_stack() {
-    let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
     let expected_sum_col = vec![Col {
         name: "SUM(k)".to_owned(),
@@ -990,7 +986,6 @@ fn prepared_repeated_execute_having_and_group_by_alias_through_session() {
         .build()
         .unwrap();
     let _enter = rt.enter();
-    let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_session(); // plan cache OFF
     let mut expected_vals: Vec<i64> = (1..=100).map(|id| id * 10 + 1).collect();
     expected_vals.sort_unstable();
@@ -1024,7 +1019,6 @@ fn prepared_repeated_execute_having_and_group_by_alias_through_session() {
 /// cache OFF) for named windows to verify repeated-EXECUTE idempotence.
 #[test]
 fn window_prepare_metadata_and_repeated_execute_through_session() {
-    let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_session(); // plan cache OFF
 
     // 1. Plain window query: ROW_NUMBER() + SUM(k) OVER (...).
@@ -1162,7 +1156,6 @@ fn aggregates_and_distinct_run_on_new_stack() {
         .build()
         .unwrap();
     let _enter = rt.enter();
-    let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
 
     // 1. COUNT(*) over single-row Point_Get.
@@ -1348,7 +1341,6 @@ fn aggregates_and_distinct_run_on_new_stack() {
 /// are Go's too.
 #[test]
 fn record_sets_name_expression_columns_by_their_text() {
-    let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
     let names_of = |cols: &[Col]| cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
     for (sql, names, rows) in [
@@ -1500,7 +1492,6 @@ fn sort_and_top_n_over_dual_and_point_get() {
 #[test]
 fn prepared_sort_and_top_n_over_dual_and_point_get() {
     use tidb_base::mysql::{BinaryFlag, NotNullFlag, TypeLonglong, TypeVarString};
-    let _serial = PREPARED_COUNT.lock();
     let rt = multi_thread_runtime();
     let _rt = rt.enter();
     let (_store, mut s) = sysbench_cached_session();
@@ -1651,7 +1642,6 @@ fn prepared_sort_and_top_n_over_dual_and_point_get() {
 #[test]
 fn prepared_limit_param_zero_warns_and_skips_plan_cache() {
     use tidb_base::contextutil::WarnLevelWarning;
-    let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
     let int = new_int_datum;
     let warnings_of = |s: &Session| -> Vec<(String, String)> {
@@ -1795,7 +1785,6 @@ fn prepared_limit_param_zero_warns_and_skips_plan_cache() {
 fn prepared_unsigned_parameter_selected_as_a_column() {
     use tidb_base::mysql::{BinaryFlag, NotNullFlag, TypeLonglong, UnsignedFlag};
     use tidb_types::datum::new_uint_datum;
-    let _serial = PREPARED_COUNT.lock();
     let rt = multi_thread_runtime();
     let _rt = rt.enter();
     let (_store, mut s) = sysbench_cached_session();
@@ -1945,7 +1934,6 @@ fn exec_error(s: &mut Session, started: Result<Option<crate::ExecStmtResult>, Er
 /// away from the limit, still give Go's result.
 #[test]
 fn signed_zero_minus_min_bigint_is_out_of_range() {
-    let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
     let out_of_range = |what: &str, e: &Error, expr: &str| {
         assert_eq!(e.code(), 1690, "{what}: {e}");
@@ -2844,7 +2832,6 @@ fn aggregate_with_distinct_runs_on_new_stack() {
         .build()
         .unwrap();
     let _enter = rt.enter();
-    let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
 
     let (cols, rows) = run_text(
@@ -2889,7 +2876,6 @@ fn vs2_04b_select_distinct_edge_cases_run_on_new_stack() {
         .build()
         .unwrap();
     let _enter = rt.enter();
-    let _serial = PREPARED_COUNT.lock();
 
     // Populate `test.sbtest1` with 12 rows containing intentional duplicates in both `k` and `c`:
     //   id=1..=12, k = ((id - 1) % 3 + 1) * 10  -> {10, 20, 30} repeated 4x
@@ -3549,7 +3535,6 @@ fn like_and_in_run_on_new_stack_with_exact_rows_and_column_metadata() {
     use tidb_base::mysql::{BinaryFlag, IsBooleanFlag, TypeLonglong};
     let rt = multi_thread_runtime();
     let _enter = rt.enter();
-    let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
     let bool_col = |name: &str| {
         expr_col(
@@ -3672,7 +3657,6 @@ fn prepared_batch_point_get_after_duplicate_handles_still_hits_the_cache() {
     use tidb_planner::base::PhysicalKind;
     let rt = multi_thread_runtime();
     let _enter = rt.enter();
-    let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
     let id_c = |ids: &[i64]| -> Vec<Vec<String>> {
         ids.iter()
@@ -3755,7 +3739,6 @@ fn prepared_batch_point_get_after_duplicate_handles_still_hits_the_cache() {
 /// on row 2). Both drivers. When Go fixes #765, this test changes.
 #[test]
 fn in_drops_a_constant_whose_bits_collide_across_signedness_as_go_does() {
-    let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
     let cases: [(&str, Vec<Vec<String>>); 8] = [
         ("SELECT -1 IN (18446744073709551615, -1)", texts(&[&["0"]])),
@@ -3887,7 +3870,6 @@ fn in_with_colliding_constants_plans_the_access_path_as_go_does() {
     use tidb_model::{ColumnInfo, DBInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
     use tidb_parser::model::CIStr;
     use tidb_parser::types::{FieldType, UnspecifiedLength};
-    let _serial = PREPARED_COUNT.lock();
     let col = |id: i64, name: &str, offset: isize, tp: u8, flen: isize, flags: usize| {
         let mut ft = FieldType::new(tp);
         ft.set_flen(flen);
@@ -4412,7 +4394,6 @@ fn engines(s: &Session) -> Vec<&'static str> {
 #[test]
 fn tiflash_boundary_is_planned_again_with_tikv_paths() {
     use tidb_sessionctx::variable::names::TiDBIsolationReadEngines;
-    let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_tiflash_session();
     let engines_before = engines(&s);
     assert!(engines_before.contains(&"tiflash") && engines_before.contains(&"tikv"));
@@ -4501,7 +4482,6 @@ fn tiflash_boundary_is_planned_again_with_tikv_paths() {
 #[test]
 fn tiflash_only_engines_are_not_planned_again() {
     use tidb_sessionctx::variable::names::TiDBIsolationReadEngines;
-    let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_tiflash_session();
     s.vars_mut()
         .set_system_var(TiDBIsolationReadEngines, "tiflash")
@@ -4587,7 +4567,6 @@ fn tpcc_row_in_statements_explain_matches_go() {
     use tidb_model::{ColumnInfo, DBInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
     use tidb_parser::model::CIStr;
     use tidb_parser::types::{FieldType, UnspecifiedLength};
-    let _serial = PREPARED_COUNT.lock();
 
     let int_col = |id: i64, name: &str, offset: isize, flags: usize| {
         let mut ft = FieldType::new(TypeLong);
@@ -5266,7 +5245,6 @@ fn eval_subquery_first_row_runs_end_to_end_on_new_stack() {
     // 4. Prepared statement: PREPARE and EXECUTE both resolve read TS on demand and skip plan
     // cache (matches Go's GeneratePlanCacheStmtWithAST calling NewPlanBuilder() without NoExecution).
     {
-        let _serial = PREPARED_COUNT.lock();
         let info = block_on(s.prepare_stmt(
             "SELECT id FROM sbtest1 WHERE EXISTS (SELECT 1 FROM sbtest1 WHERE id = 1) AND id = ?",
         ))
@@ -5658,10 +5636,8 @@ fn no_steal_subquery_bridge_runs_async_memtable_and_kv_without_blocking_worker()
     let mut s_kv = rt.block_on(async move { test_handle.await.unwrap() });
 
     // Part 3: PREPARE + EXECUTE with uncorrelated KV subquery on the 1-worker no-steal runtime.
-    // Serialize only this fast step with tests that mutate the process-wide
-    // `max_prepared_stmt_count` limit, and deallocate the prepared statement before releasing it.
+    // The prepared statement is deallocated at the end of the step.
     {
-        let _prepared_count_guard = super::PREPARED_COUNT.lock();
         let (prep_tx, prep_rx) = std::sync::mpsc::channel();
         let prep_handle = rt
             .pool()

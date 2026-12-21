@@ -82,7 +82,10 @@ Hand-ported (AST in `src/ast.rs`, `Restore()` in `src/restore.rs`):
   TABLE/VIEW/DATABASE/..., PROCESSLIST, REGIONS, ...).
 - Index DDL: `CreateIndexStmt` (including vector-index HNSW and single-expression checks),
   `DropIndexStmt`, `IndexOption` (including `WITH PARSER` warning via `lastErrorAsWarn`),
-  `IndexPartSpecification`, `IndexName`, and `IndexNameAndTypeOpt` are typed.
+  `IndexPartSpecification`, `IndexName`, `IndexNameAndTypeOpt` and the `LOCK` / `ALGORITHM`
+  options (`IndexLockAndAlgorithm`) are typed.
+- `SELECT / TABLE / VALUES ... INTO OUTFILE` with its `FIELDS` / `LINES` options (`SelectIntoOption`,
+  `FieldsClause`, `LinesClause`, `TextString`).
 - Check only (the constraint stays a placeholder): `ConstraintVectorIndex` runs the vector-index
   checks (HNSW only with a VECTOR index, one expression key part; error 1149) directly over the
   typed `IndexNameAndTypeOpt`, `IndexPartSpecificationList`, and `IndexOptionList` inputs.
@@ -91,24 +94,27 @@ Hand-ported (AST in `src/ast.rs`, `Restore()` in `src/restore.rs`):
 
 Placeholder (grammar accepted, AST is a `Node`/stub type from `src/gen_types.rs`): everything
 else, notably DDL, INSERT/UPDATE/DELETE, EXPLAIN, ADMIN, GRANT, SET PASSWORD/ROLE/CONFIG, SHOW
-GRANTS FOR / CREATE USER / PROFILE, TABLESAMPLE, SELECT ... INTO, LATERAL. Restore reports any
+GRANTS FOR / CREATE USER / PROFILE, LATERAL. Restore reports any
 placeholder it meets as `unported ...`, so a statement is either fully inside the ported subset or
 flagged. `ParseOptions` supports `window_functions` and `sql_mode` (`ANSI_QUOTES`,
 `PIPES_AS_CONCAT`, `HIGH_NOT_PRECEDENCE`, `NO_BACKSLASH_ESCAPES`, `IGNORE_SPACE`,
 `REAL_AS_FLOAT`; no MariaDB / client-charset decoding yet).
 
 Semantic actions that reject input in Go but are placeholders here make us accept some invalid
-statements: 568 of 643 invalid corpus statements are rejected today.
+statements: 579 of 643 invalid corpus statements are rejected today.
 
 ### Tests (`cargo test -p tidb-parser`, < 1 s after build)
 
 - `tests/acceptance.rs`: all 3,821 default-mode cases of TiDB's `parser_test.go`
-  (`tests/data/all_cases.jsonl`): 3,178/3,178 valid accepted; invalid rejected 568/643
-  (asserted ≥ 568).
-- `tests/restore_golden.rs`: of the 3,178 cases with an expected `Restore()` text, the 1,176
+  (`tests/data/all_cases.jsonl`): 3,178/3,178 valid accepted; invalid rejected 579/643
+  (asserted ≥ 579).
+- `tests/restore_golden.rs`: of the 3,178 cases with an expected `Restore()` text, the 1,303
   that are fully inside the ported subset restore byte-identically (and round-trip through a
   second parse), except one allowlisted case (raw latin1 bytes in the Go source that a `&str`
   cannot carry).
+- `tests/restore_read_paths.rs`: statements `parser_test.go` does not pin (SET
+  tidb_cloud_storage_uri, INTO OUTFILE options, index LOCK / ALGORITHM and their errors) restore,
+  or fail, like TiDB, as recorded by the Go parser in `tests/data/restore_read_paths.jsonl`.
 - `tests/govec_hintparser.rs`: replays 522 Go v8.5.8 vectors (`hintparser.jsonl.gz`) covering
   `ParseHint`, `TableOptimizerHint` / `HintTable` / `LeadingList` `Restore`, and end-to-end
   `SELECT /*+ ... */` parse+restore parity.
