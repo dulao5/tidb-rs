@@ -13,10 +13,10 @@
 //! Boundaries on the way (each explicit, see the spec `specs/D09.13-optimizer/spec.md`):
 //! global SQL bindings (`D13.2`) are read from `mysql.bind_info`, matched, and applied via
 //! `hint::bind_hint` (failing closed with `blocked-by:D13.2` only while the initial
-//! `mysql.bind_info` load is pending or when a binding uses an unported AST), the
-//! non-prepared plan cache (D13.1, off by default), the alternative logical plan rounds
-//! (`tidb_opt_enable_alternative_logical_plans`, off by default: they need the statement
-//! context's build-state save / restore), the cascades planner (D09.17), the debug trace.
+//! `mysql.bind_info` load is pending or when a binding uses an unported AST), the alternative
+//! logical plan rounds (`tidb_opt_enable_alternative_logical_plans`, off by default: they need
+//! the statement context's build-state save / restore), the cascades planner (D09.17), the
+//! debug trace.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -44,9 +44,17 @@ use crate::core::common_plans::Execute;
 use crate::core::optimizer::{
     check_privilege_with_tmp_filter, check_table_lock, check_table_mode, do_optimize_plan,
 };
-use crate::core::plan_cache::get_plan_from_plan_cache_with_privs;
-use crate::core::plan_cache_utils::{InfoSchemaLookup, get_prepared_stmt};
-use crate::core::plan_cacheable_checker::{CNode, Visit, Walker};
+use crate::core::plan_cache::{
+    get_param_sql_from_ast, get_plan_from_plan_cache_with_privs, params_to_expressions,
+    parse_parameterized_sql_with_markers, set_parameter_values_into_sctx,
+};
+use crate::core::plan_cache_utils::{
+    InfoSchemaLookup, PlanCacheStmt, PlanCacheStmtRef, generate_plan_cache_stmt_with_ast_bytes,
+    get_prepared_stmt,
+};
+use crate::core::plan_cacheable_checker::{
+    CNode, Visit, Walker, non_prepared_plan_cacheable_with_ctx,
+};
 use crate::core::planbuilder::{PlanBuilder, get_db_table_info, new_plan_builder};
 use crate::core::point_get_plan::try_fast_plan;
 use crate::core::preprocess::{InfoSchemaHandle, try_add_extra_limit};
@@ -202,51 +210,135 @@ impl Visit for ReadOnlyChecker {
     }
 }
 
-/// `getPlanFromNonPreparedPlanCache`: ports Go's `pkg/planner/optimize.go:72-84` early-return
-/// bypass guards (`isExplain`, `in_explain_stmt && explain_format != ExplainFormatPlanCache`,
-/// `in_prepared_plan_building`, trace flags, `in_restricted_sql`, `!disable_txn_auto_retry`,
-/// `in_multi_stmts`). When none of those skip the non-prepared plan cache
-/// (`tidb_enable_non_prepared_plan_cache`, off by default), the cache lookup itself stays a
-/// permanent boundary stub (`blocked-by:EXC.A3`, plan-cache exception A3) that behaves as a
-/// cache miss (`Ok(())`) and falls through to normal optimization instead of returning error
-/// 1235, so enabling `tidb_enable_non_prepared_plan_cache = ON` in a mixed cluster does not
-/// break `tidb-rs` nodes (plans and results remain correct; only observability such as
-/// `last_plan_from_cache` differs from Go).
-// glue: stub of getPlanFromNonPreparedPlanCache, blocked-by:EXC.A3 (the non-prepared plan cache is the plan-cache exception A3: always cache miss, falls through to normal optimization)
-fn get_plan_from_non_prepared_plan_cache(ctx: &PlanCtx<'_>, stmt: &Stmt) -> Result<(), Error> {
-    let stmt_ctx = ctx.vars.stmt_ctx();
+/// `getPlanFromNonPreparedPlanCache` tries to get an available cached plan from the
+/// NonPrepared Plan Cache for this statement (`pkg/planner/optimize.go:72-135`).
+///
+/// Shares the domain's `InstancePlanCacheImpl` with the prepared plan cache (A3 decision 10 /
+/// `R14`) and keys the per-session parameterized AST LRU by `(paramSQL, sql_mode,
+/// charset_client, charset_connection, collation_connection)` (`R111` / `#1393`).
+// go: getPlanFromNonPreparedPlanCache L2 (reuses InstancePlanCacheImpl per A3/R14; session AST LRU uses R111/#1393 composite key; no intest fault-injection context keys)
+fn get_plan_from_non_prepared_plan_cache(
+    ctx: &mut PlanCtx<'_>,
+    node: &NodeW<'_>,
+    is: &dyn InfoSchemaLookup,
+    domain_is: Option<&dyn InfoSchemaLookup>,
+) -> Result<Option<(PhysicalPlanRef, NameSlice)>, Error> {
+    let stmt = &*node.node;
     let is_explain = matches!(stmt, Stmt::Explain(_));
     let disable_txn_auto_retry = match ctx.vars.get_system_var(TiDBDisableTxnAutoRetry) {
         (val, true) => tidb_opt_on(&val),
         (_, false) => true,
     };
-    if !ctx.vars.enable_non_prepared_plan_cache // disabled
-        || stmt_ctx.in_prepared_plan_building // already in cached plan rebuilding phase
-        || stmt_ctx.enable_optimizer_ce_trace
-        || stmt_ctx.enable_optimize_trace // in trace
-        || stmt_ctx.in_restricted_sql // is internal SQL
-        || is_explain // explain external
-        || !disable_txn_auto_retry // txn-auto-retry
-        || ctx.vars.in_multi_stmts // in multi-stmt
-        || (stmt_ctx.in_explain_stmt && stmt_ctx.explain_format != ExplainFormatPlanCache)
-    // in explain internal
     {
-        return Ok(());
+        let stmt_ctx = ctx.vars.stmt_ctx();
+        if !ctx.vars.enable_non_prepared_plan_cache // disabled
+            || stmt_ctx.in_prepared_plan_building // already in cached plan rebuilding phase
+            || stmt_ctx.enable_optimizer_ce_trace
+            || stmt_ctx.enable_optimize_trace // in trace
+            || stmt_ctx.in_restricted_sql // is internal SQL
+            || is_explain // explain external
+            || !disable_txn_auto_retry // txn-auto-retry
+            || ctx.vars.in_multi_stmts // in multi-stmt
+            || (stmt_ctx.in_explain_stmt && stmt_ctx.explain_format != ExplainFormatPlanCache)
+        // in explain internal
+        {
+            return Ok(None);
+        }
     }
-    // Permanent EXC.A3 cache-miss stub: fall through to normal optimization instead of failing
-    // with 1235 so clusters with global `tidb_enable_non_prepared_plan_cache = ON` stay available.
-    Ok(())
+
+    let (ok, reason) = non_prepared_plan_cacheable_with_ctx(ctx.vars, stmt, Some(is))?;
+    if !ok {
+        let stmt_ctx = ctx.vars.stmt_ctx();
+        if !is_explain
+            && stmt_ctx.in_explain_stmt
+            && stmt_ctx.explain_format == ExplainFormatPlanCache
+        {
+            stmt_ctx.append_warning(Error::plain(format!(
+                "skip non-prepared plan-cache: {reason}"
+            )));
+        }
+        return Ok(None);
+    }
+
+    let default_db = ctx.vars.current_db.clone();
+    let (param_sql, param_vals) = get_param_sql_from_ast(stmt, node.raw_sql(), &default_db)?;
+    let cached_any = ctx.vars.get_non_prepared_plan_cache_stmt(&param_sql);
+    let param_exprs = params_to_expressions(param_vals);
+
+    let cached_stmt_ref: PlanCacheStmtRef = match cached_any {
+        Some(val) => val
+            .downcast::<parking_lot::Mutex<PlanCacheStmt>>()
+            .map_err(|_| tidb_base::errors::new("invalid PlanCacheStmt type".to_owned()))?,
+        None => {
+            // Create a new AST upon this parameterized SQL instead of using the original AST.
+            // Keep the original AST unchanged to avoid any side effect.
+            let parse_opts = ctx.vars.parse_options(true);
+            let (param_stmt, parsed_param_markers) =
+                match parse_parameterized_sql_with_markers(ctx.vars, &param_sql) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        // This can happen rarely, cannot parse the parameterized(restored) SQL
+                        // successfully, skip the plan cache in this case.
+                        ctx.vars.stmt_ctx().append_warning(err);
+                        return Ok(None);
+                    }
+                };
+            // GeneratePlanCacheStmtWithAST may evaluate these parameters so set their values
+            // into SCtx in advance.
+            let eval_ctx = ctx.expr_ctx.get_eval_ctx();
+            set_parameter_values_into_sctx(ctx.vars, eval_ctx.as_ref(), true, &param_exprs)?;
+            let param_sql_text = tidb_parser::go_utf8_replace_per_byte(&param_sql);
+            let (cached_stmt, _, _) = generate_plan_cache_stmt_with_ast_bytes(
+                ctx,
+                false,
+                &param_sql,
+                &param_sql_text,
+                &parse_opts,
+                param_stmt,
+                parsed_param_markers,
+                is,
+                domain_is,
+                tidb_sessiontxn::staleread::StaleReadInputs::default(),
+            )?;
+            let stmt_ref = Arc::new(parking_lot::Mutex::new(cached_stmt));
+            ctx.vars.add_non_prepared_plan_cache_stmt(
+                &param_sql,
+                Arc::clone(&stmt_ref) as tidb_sessionctx::variable::session::StmtCacheValue,
+            );
+            stmt_ref
+        }
+    };
+
+    let parts = SessionPlanCtx::of(ctx);
+    let mut cached_stmt = cached_stmt_ref.lock();
+    let before_visit_infos = Arc::clone(&cached_stmt.visit_infos);
+    ctx.vars.stmt_ctx_mut().tables = get_db_table_info(&cached_stmt.visit_infos);
+    let (plan, names) = get_plan_from_plan_cache_with_privs(
+        &parts,
+        ctx.vars,
+        true,
+        is,
+        domain_is,
+        &mut cached_stmt,
+        &param_exprs,
+        &mut |vars, node, is| optimize_ast_node_with_visit_infos(&parts, vars, node, is),
+    )?;
+    if !Arc::ptr_eq(&before_visit_infos, &cached_stmt.visit_infos) {
+        ctx.vars.stmt_ctx_mut().tables = get_db_table_info(&cached_stmt.visit_infos);
+    }
+
+    Ok(Some((plan, names)))
 }
 
 /// Optimize does optimization and creates a Plan.
 ///
 /// `domain_is` is the domain's newest InfoSchema, for the metadata lock of the plan cache's
-/// preprocessing (`OptimizeExecStmt`). Differences, all boundaries or recorded in the spec:
-/// Go's `recover` of a panic is the router's (it answers error 1105, port-block rules); the
-/// session keeps no `PointPlanKey` value (multi-statement point plans are not routed to the
-/// new stack); global SQL bindings from `mysql.bind_info` are matched and applied in
-/// `optimize_stmt_plan` (`#832`); the non-prepared plan cache is a boundary.
-// go: Optimize L2 (panics: the router's recovery; global SQL bindings applied, session bindings stay on Go; non-prepared plan cache is blocked-by:EXC.A3)
+/// preprocessing (`OptimizeExecStmt`, `getPlanFromNonPreparedPlanCache`). Differences, all
+/// boundaries or recorded in the spec: Go's `recover` of a panic is the router's (it answers
+/// error 1105, port-block rules); the session keeps no `PointPlanKey` value (multi-statement
+/// point plans are not routed to the new stack); global SQL bindings from `mysql.bind_info`
+/// are matched and applied in `optimize_stmt_plan` (`#832`).
+// go: Optimize L2 (panics: the router's recovery; global SQL bindings applied, session bindings stay on Go)
 pub fn optimize_stmt(
     ctx: &mut PlanCtx<'_>,
     node: &mut NodeW<'_>,
@@ -265,8 +357,9 @@ pub(crate) fn optimize_stmt_for_explain(
     ctx: &mut PlanCtx<'_>,
     node: &mut NodeW<'_>,
     is: &dyn InfoSchemaLookup,
+    domain_is: Option<&dyn InfoSchemaLookup>,
 ) -> Result<(OptimizedPlan, NameSlice), Error> {
-    optimize_stmt_with_binding(ctx, node, is, None, false)
+    optimize_stmt_with_binding(ctx, node, is, domain_is, false)
 }
 
 // go-part: Optimize (entry) L2
@@ -436,6 +529,7 @@ fn optimize_stmt_body(
         ctx,
         node,
         is,
+        domain_is,
         origin_stmt_hints,
         has_table_hints,
         allow_sql_binding,
@@ -458,6 +552,7 @@ fn optimize_stmt_plan(
     ctx: &mut PlanCtx<'_>,
     node: &mut NodeW<'_>,
     is: &dyn InfoSchemaLookup,
+    domain_is: Option<&dyn InfoSchemaLookup>,
     origin_stmt_hints: StmtHints,
     has_table_hints: bool,
     allow_sql_binding: bool,
@@ -499,7 +594,11 @@ fn optimize_stmt_plan(
     // try to get Plan from the NonPrepared Plan Cache
     if ctx.vars.enable_non_prepared_plan_cache && !use_binding {
         // TODO: support binding
-        get_plan_from_non_prepared_plan_cache(ctx, node.node)?;
+        if let Some((plan, names)) =
+            get_plan_from_non_prepared_plan_cache(ctx, node, is, domain_is)?
+        {
+            return Ok((OptimizedPlan::Physical(plan), names));
+        }
     }
 
     if let Some(matched) = matched_binding
@@ -1219,6 +1318,7 @@ mod kill_privilege_tests {
         let ev = es::new_eval_context(vec![]);
         let expr_ctx = es::new_expr_context(vec![es::with_eval_ctx(ev)]);
         let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
+        ctx.has_dirty_content = Some(Arc::new(|_| false));
         ctx.privilege_manager = Some(Arc::new(UserPrivileges::new(
             login_user,
             "%",
@@ -1338,22 +1438,39 @@ mod kill_privilege_tests {
             ));
         }
 
-        // Non-fast-plan EXPLAIN FORMAT = 'plan_cache' and plain literal SELECT also fall through
-        // to normal optimization (permanent cache miss under EXC.A3) instead of returning 1235.
+        // Non-fast-plan EXPLAIN FORMAT = 'plan_cache' enters the non-prepared plan cache checker
+        // and emits a `skip non-prepared plan-cache:` warning for tableless `SELECT 1`.
         let mut vars = SessionVars::new(Box::new(DummyAcc));
         vars.enable_non_prepared_plan_cache = true;
+        vars.session_plan_cache_size = 100;
         let plan = run("EXPLAIN FORMAT = 'plan_cache' SELECT 1", &mut vars)
-            .expect("EXPLAIN FORMAT='plan_cache' should fall through without 1235");
+            .expect("EXPLAIN FORMAT='plan_cache' should succeed with warning");
         assert!(matches!(
             plan,
             OptimizedPlan::Physical(p) if p.kind() == crate::base::PhysicalKind::Explain
         ));
+        let warns: Vec<String> = vars
+            .stmt_ctx()
+            .get_warnings()
+            .into_iter()
+            .map(|w| w.err.to_string())
+            .collect();
+        assert!(
+            warns.iter().any(|w| w.contains(
+                "skip non-prepared plan-cache: queries that have sub-queries are not supported"
+            )),
+            "expected skip non-prepared plan-cache warning, got {warns:?}"
+        );
 
         let mut vars = SessionVars::new(Box::new(DummyAcc));
         vars.enable_non_prepared_plan_cache = true;
-        let plan =
-            run("SELECT 1", &mut vars).expect("literal SELECT should fall through without 1235");
+        vars.session_plan_cache_size = 100;
+        let plan = run("SELECT 1", &mut vars).expect("literal SELECT should fall through cleanly");
         assert!(matches!(plan, OptimizedPlan::Physical(_)));
+        assert!(
+            vars.stmt_ctx().get_warnings().is_empty(),
+            "plain literal SELECT must not warn on non-prepared skip"
+        );
 
         let mut vars = SessionVars::new(Box::new(DummyAcc));
         vars.enable_non_prepared_plan_cache = true;
@@ -1364,5 +1481,117 @@ mod kill_privilege_tests {
         vars.enable_non_prepared_plan_cache = true;
         vars.stmt_ctx_mut().in_restricted_sql = true;
         run("SELECT 1", &mut vars).unwrap();
+    }
+
+    #[test]
+    fn parse_parameterized_sql_failure_warns_and_falls_back_cleanly() {
+        use tidb_base::mysql::{NotNullFlag, PriKeyFlag, TypeLong};
+        use tidb_model::{ColumnInfo, StatePublic, TableInfo};
+        use tidb_parser::types::FieldType;
+
+        struct OneTableIs(Arc<TableInfo>);
+        impl InfoSchemaLookup for OneTableIs {
+            fn schema_meta_version(&self) -> i64 {
+                1
+            }
+            fn table_by_name(
+                &self,
+                schema: &CIStr,
+                table: &CIStr,
+            ) -> Result<Arc<TableInfo>, Error> {
+                if schema.l == "test" && table.l == "t" {
+                    Ok(Arc::clone(&self.0))
+                } else {
+                    Err(
+                        tidb_infoschema::error::ErrTableNotExists.fast_gen_by_args(vec![
+                            tidb_base::gofmt::Arg::from(schema.o.clone()),
+                            tidb_base::gofmt::Arg::from(table.o.clone()),
+                        ]),
+                    )
+                }
+            }
+            fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+                Ok((id == self.0.id).then(|| Arc::clone(&self.0)))
+            }
+            fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
+                (id == 2).then(|| CIStr::new("test"))
+            }
+            fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+                Arc::new(OneTableIs(Arc::clone(&self.0)))
+            }
+        }
+
+        let mut ft = FieldType::new(TypeLong);
+        ft.set_flen(11);
+        ft.set_charset("binary");
+        ft.set_collate("binary");
+        ft.add_flag(NotNullFlag | PriKeyFlag);
+        let tbl = Arc::new(TableInfo {
+            id: 100,
+            dbid: 2,
+            name: CIStr::new("t"),
+            columns: Some(vec![Arc::new(ColumnInfo {
+                id: 1,
+                name: CIStr::new("id"),
+                offset: 0,
+                field_type: ft,
+                state: StatePublic,
+                ..Default::default()
+            })]),
+            pk_is_handle: true,
+            state: StatePublic,
+            version: 5,
+            max_column_id: 1,
+            ..Default::default()
+        });
+        let is = OneTableIs(tbl);
+
+        let sql = "SELECT id FROM t WHERE id > 1";
+        let mut stmt = parse(sql, &ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0);
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        vars.current_db = "test".to_owned();
+        vars.enable_non_prepared_plan_cache = true;
+        vars.session_plan_cache_size = 100;
+        let ev = es::new_eval_context(vec![]);
+        let expr_ctx = es::new_expr_context(vec![es::with_eval_ctx(ev)]);
+        let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
+        ctx.has_dirty_content = Some(Arc::new(|_| false));
+        let mut node = crate::core::resolve::new_node_w(&mut stmt);
+        // Point SelectField.text span (7..9) at unparseable tokens so
+        // `restore_for_non_prep_plan_cache` emits invalid parameterized SQL and triggers
+        // `ParseParameterizedSQL` failure fallback (Go optimize.go:106-111).
+        node.set_raw_sql(
+            b"SELECT (( FROM t WHERE id > 1",
+            tidb_parser::gocharset::encoding::Encoding::UTF8,
+        );
+
+        let res = get_plan_from_non_prepared_plan_cache(&mut ctx, &node, &is, None)
+            .expect("ParseParameterizedSQL failure must return Ok(None) fallback");
+        assert!(res.is_none(), "expected Ok(None) fallback on parse error");
+        assert!(
+            !vars.found_in_plan_cache,
+            "fallback must not report a cache hit"
+        );
+        assert!(
+            vars.state
+                .plan_cache_params
+                .lock()
+                .all_param_values()
+                .is_empty(),
+            "ParseParameterizedSQL failure must not pollute plan_cache_params"
+        );
+        let warns: Vec<String> = vars
+            .stmt_ctx()
+            .get_warnings()
+            .into_iter()
+            .map(|w| w.err.to_string())
+            .collect();
+        assert!(
+            !warns.is_empty(),
+            "expected ParseParameterizedSQL warning on fallback"
+        );
     }
 }

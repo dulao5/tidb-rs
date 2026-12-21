@@ -37,12 +37,80 @@ pub trait DataSinkRegisterer: Send + Sync {
     fn deregister(&self, data_sink: &Arc<dyn DataSink>);
 }
 
+/// Wire-exact representation of `tipb.SQLMeta` (`topsql_agent.proto`).
+///
+/// Go TiDB v8.5.8 slices `normalizedSQL[:4096]` by raw byte index (`pkg/util/topsql/topsql.go:187`)
+/// and marshals it via gogoproto without UTF-8 validation. Because protobuf `string` and `bytes`
+/// share wire type 2 (length-delimited), storing raw bytes here and encoding the 4 fields directly
+/// matches Go's wire bytes bit-for-bit without modifying generated `tipb` code.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SqlMetaItem {
+    pub sql_digest: Vec<u8>,
+    pub normalized_sql: Vec<u8>,
+    pub is_internal_sql: bool,
+    pub keyspace_name: Vec<u8>,
+}
+
+// glue: base-128 varint encoder for protobuf wire encoding
+fn push_varint(buf: &mut Vec<u8>, mut val: u64) {
+    while val >= 0x80 {
+        buf.push((val as u8 & 0x7f) | 0x80);
+        val >>= 7;
+    }
+    buf.push(val as u8);
+}
+
+// glue: length-delimited field encoder matching Go gogoproto MarshalToSizedBuffer
+fn push_bytes_field(buf: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    buf.push(tag);
+    push_varint(buf, bytes.len() as u64);
+    buf.extend_from_slice(bytes);
+}
+
+impl SqlMetaItem {
+    /// Marshals this item into exact `tipb.SQLMeta` protobuf wire bytes matching Go gogoproto
+    /// (`go-tipb/topsql_agent.pb.go:1596-1633`).
+    // glue: wire-exact SQLMeta protobuf encoder preserving Go raw-byte [:4096] truncation
+    pub fn write_to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(
+            self.sql_digest.len() + self.normalized_sql.len() + self.keyspace_name.len() + 16,
+        );
+        // Field 1: bytes sql_digest = 1 (tag = (1 << 3) | 2 = 0x0a)
+        push_bytes_field(&mut buf, 0x0a, &self.sql_digest);
+        // Field 2: string normalized_sql = 2 (tag = (2 << 3) | 2 = 0x12)
+        push_bytes_field(&mut buf, 0x12, &self.normalized_sql);
+        // Field 3: bool is_internal_sql = 3 (tag = (3 << 3) | 0 = 0x18)
+        if self.is_internal_sql {
+            buf.push(0x18);
+            buf.push(1);
+        }
+        // Field 4: bytes keyspace_name = 4 (tag = (4 << 3) | 2 = 0x22)
+        push_bytes_field(&mut buf, 0x22, &self.keyspace_name);
+        buf
+    }
+
+    /// Marshals this item wrapped as `tipb.TopSQLSubResponse { sql_meta = ... }`
+    /// matching Go gogoproto (`go-tipb/topsql_agent.pb.go:1848-1863`).
+    // glue: wire-exact TopSQLSubResponse.sql_meta (field 2, tag 0x12) encoder
+    pub fn write_sub_response_bytes(&self) -> Vec<u8> {
+        let inner = self.write_to_bytes();
+        let mut out = Vec::with_capacity(inner.len() + 6);
+        out.push(0x12);
+        push_varint(&mut out, inner.len() as u64);
+        out.extend_from_slice(&inner);
+        out
+    }
+}
+
 /// ReportData contains data that the reporter sends to a target agent or PubSub subscriber.
 #[derive(Clone, Debug, Default)]
 pub struct ReportData {
     /// Top-N records of each second plus the aggregated `others` record.
     pub data_records: Vec<tipb::TopSqlRecord>,
-    pub sql_metas: Vec<tipb::SqlMeta>,
+    pub sql_metas: Vec<SqlMetaItem>,
     pub plan_metas: Vec<tipb::PlanMeta>,
 }
 

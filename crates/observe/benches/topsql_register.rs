@@ -27,7 +27,7 @@ fn run_case(label: &str, num_digests: usize, threads: usize) {
             })
             .collect(),
     );
-    let sql = "select * from sbtest1 where id = ?";
+    let sql = b"select * from sbtest1 where id = ?";
 
     // Warm up so all digests are registered and promoted into the lock-free read maps.
     for _ in 0..8 {

@@ -733,13 +733,23 @@ pub fn params_to_expressions(
 /// parser config, and charset/collation variables (`pkg/planner/core/plan_cache_param.go:192`).
 // go: pkg/planner/core/plan_cache_param.go ParseParameterizedSQL L1 [M-CTX]
 pub fn parse_parameterized_sql(vars: &SessionVars, param_sql: &[u8]) -> Result<Stmt, Error> {
+    parse_parameterized_sql_with_markers(vars, param_sql).map(|(stmt, _)| stmt)
+}
+
+/// Like [`parse_parameterized_sql`], also returning the parser's `param_markers` count for
+/// [`crate::core::plan_cache_utils::generate_plan_cache_stmt_with_ast_bytes`].
+// go-part: pkg/planner/core/plan_cache_param.go ParseParameterizedSQL L1 [M-CTX]
+pub(crate) fn parse_parameterized_sql_with_markers(
+    vars: &SessionVars,
+    param_sql: &[u8],
+) -> Result<(Stmt, usize), Error> {
     let opts = vars.parse_options(true);
     let mut out =
         tidb_parser::parse_bytes(param_sql, &opts).map_err(|e| Error::plain(e.to_string()))?;
     if out.stmts.len() != 1 {
         return Err(Error::plain("unexpected multiple statements"));
     }
-    Ok(out.stmts.swap_remove(0))
+    Ok((out.stmts.swap_remove(0), out.param_markers))
 }
 
 /// checkPreparedPriv checks the privilege of the prepared statement against the session's live
