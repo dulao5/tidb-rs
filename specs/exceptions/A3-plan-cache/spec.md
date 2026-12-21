@@ -9,6 +9,7 @@
 - 2026-11-23：负责人在 #305 决定 §6 的 11 项并确认本 spec：1–5、7、9、11 按建议；6 先改为淘汰检查周期可配置（新变量），当日撤销（见下一条）；8 改为 `ADMIN FLUSH INSTANCE PLAN_CACHE` 真正清空实例级缓存（按 Go 缺陷修正，#307）；10 改为缓存设计覆盖非预处理语句（Go 中两者共用实例级缓存），先做预处理语句。相应修改 §0、§1、§3.4、§3.8、§4、§6、§7、§8、§9，偏差台账加 R14–R16，`docs/compatibility.md` 加 Plan cache 一节。
 - 2026-11-23：负责人在 DM 中确认（"选 a"）：淘汰触发周期照 Go v8.5.8 固定 30 秒，不可配置，撤销新增变量 `tidb_instance_plan_cache_evict_interval`。修改 §1.2、§3.8、§4、§6 决定 6、§7、§9；台账 R17 撤销（编号不复用），`docs/compatibility.md` 去掉该行。
 - 2026-12-13：§4 加第 9 条：共享缓存（决定 1）下 plan cache 命中 / 未命中 metrics 与 Go 默认（会话级缓存）的差异（#1015，metrics 对照 strict 一轮），附 v8.5.8 复现数值。
+- 2026-12-21：起草并确认第 4 阶段（非预处理计划缓存）实现规格 [non-prepared-spec.md](../../D13.1-plancache/non-prepared-spec.md)（按负责人授权及维护者 Maya §6 决策确认），撤销 D13.1 收尾时误标为永久 `EXC.A3` 的非预处理子集（4 条桩），其余 `EXC.A3`（会话级 LRU、`CloneForPlanCache`、预处理去重缓存、`Cacheable` 测试辅助）不变；同步更新 §1.3 与 §7 第 4 阶段交叉引用。
 
 负责人的要求（2026-11-23）："concept follows Go's instance-level plan cache design, but make full use of Rust's capabilities"。负责人之前已决定：tidb-rs 只做实例级 plan cache（各会话共享），不做 Go 的会话级 prepared plan cache（#128 §一.5；N1 §3.5 记为 2026-11-14 的决定）。
 
@@ -71,7 +72,7 @@
 
 非预处理 plan cache（`tidb_enable_non_prepared_plan_cache`，Go 默认 OFF）**在本 spec 范围内**。Go v8.5.8 中 `lookupPlanCache` 由预处理和非预处理语句共用，打开实例级缓存时两者的计划都放在实例级缓存中（§1.1）。缓存本体、key、放入、淘汰、命中时的重建对两者相同，本 spec 的设计（§3）直接覆盖，不另做设计。
 
-实现顺序：先预处理语句（第 1 阶段）；非预处理语句特有的部分（常量参数化 `plan_cache_param.go`、`NonPreparedPlanCacheableWithCtx`、会话的参数化语句缓存 `GetNonPreparedPlanCacheStmt` / `AddNonPreparedPlanCacheStmt`、快速解析路径）放在之后的阶段（§7 第 4 阶段）。在那之前保持 D13.1 现状：设为 ON 时照常接受、不起作用（`last_plan_from_cache` 为 0）。D13.1 spec §1.2 中"非预处理 plan cache 不移植"一行与 §6 对应的边界桩，在第 4 阶段开工时改写。
+实现顺序：先预处理语句（第 1 阶段）；非预处理语句特有的部分（常量参数化 `plan_cache_param.go`、`NonPreparedPlanCacheableWithCtx`、会话的参数化语句缓存 `GetNonPreparedPlanCacheStmt` / `AddNonPreparedPlanCacheStmt`、快速解析路径）放在之后的阶段（§7 第 4 阶段），详细实现规格见 [non-prepared-spec.md](../../D13.1-plancache/non-prepared-spec.md)（2026-12-21 起草并确认，撤销 D13.1 收尾时误标为永久 `EXC.A3` 的非预处理子集；在 PR-2 合入前维持 `#1380` 现状：设为 ON 时照常接受、作为静默未命中回退常规优化，`last_plan_from_cache` 为 0）。D13.1 spec §1.2 与 §6 对应的边界桩已同步标注。
 
 ### 1.4 不在本 spec
 
@@ -451,7 +452,7 @@ Insert / Update / Delete 的 `SelectPlan`（及点更新）、绑定（`FoundInB
 
 ### 第 4 阶段：非预处理语句（决定 10；第 1 阶段之后，可与第 2、3 阶段并行）
 
-缓存本体与命中、放入、重建复用第 1–3 阶段的实现，本阶段只做非预处理语句特有的入口：`getPlanFromNonPreparedPlanCache`（`planner/optimize.go`）的条件检查、`NonPreparedPlanCacheableWithCtx` 及其原因文本、常量参数化 `ParameterizeAST` / `GetParamSQLFromAST` / `ParseParameterizedSQL`（`plan_cache_param.go`）、会话的参数化语句缓存、`isNonPrepared` 分支（`SetCacheType(SessionNonPrepared)`、warning `skip non-prepared plan-cache: …`、non-prepared metrics）。快速解析路径（避免每条语句完整解析再参数化）随性能数据决定，是本阶段之后的优化。验收：govec 与 ab 在 `tidb_enable_non_prepared_plan_cache = ON` 时对照 `last_plan_from_cache` 与 warning；能被第 1 阶段算子覆盖的语句与预处理语句同样命中。
+详细规格见 [specs/D13.1-plancache/non-prepared-spec.md](../../D13.1-plancache/non-prepared-spec.md)（撤销 D13.1 收尾时的 4 条非预处理 `EXC.A3` 桩，保留会话级 LRU、`CloneForPlanCache`、预处理去重缓存及 `Cacheable` 测试辅助在 `EXC.A3`）。缓存本体与命中、放入、重建复用第 1–3 阶段的实现，本阶段只做非预处理语句特有的入口：`getPlanFromNonPreparedPlanCache`（`planner/optimize.go:72`）的条件检查、`NonPreparedPlanCacheableWithCtx` 及其原因文本、只读常量参数化 `restore_for_non_prep_plan_cache` / `GetParamSQLFromAST` / `ParseParameterizedSQL`（`plan_cache_param.go`）、会话的参数化语句缓存、`isNonPrepared` 分支（`SetCacheType(SessionNonPrepared)`、warning `skip non-prepared plan-cache: …`、non-prepared metrics）。词法级快速参数化路径（避免每条语句完整解析再参数化）随性能数据决定，是本阶段之后的优化。验收：govec、单测与 `tidb-session` E2E 在 `tidb_enable_non_prepared_plan_cache = ON` 时对照 `last_plan_from_cache` 与 warning；能被已移植 `instance_cacheable` 算子覆盖的语句与预处理语句同样命中。
 
 ## 8. 风险
 
