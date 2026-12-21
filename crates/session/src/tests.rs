@@ -4683,8 +4683,177 @@ fn cached_hashes(cache: &Arc<dyn tidb_sessionctx::context::InstancePlanCache>) -
     v
 }
 
+/// Test-only reader-writer lock for process-wide globals included in `NewPlanCacheKey`
+/// (`VarTiDBSuperReadOnly`, `RestrictedReadOnly`, `ExprPushDownBlackListReloadTimeStamp`,
+/// `PessimisticAutoCommit`).
+///
+/// - Tests mutating any of those globals acquire a write guard and restore the original value
+///   inside a `Drop` guard while still holding the write lock (so even a panic cannot leak state).
+/// - Plan-cache tests hold a read guard automatically via [`new_test_cache`] (so every test in
+///   `tests.rs`, `sbtest_results.rs`, `table_sample_results.rs`, and `non_prepared_plan_cache.rs`
+///   is protected without modifying every call site).
+///
+/// Uses a `Mutex + Condvar` reader counter rather than `parking_lot::RwLockReadGuard` so the read
+/// guard is `Send + Sync` (embeddable inside `Arc<dyn InstancePlanCache>`) and a thread that
+/// already holds one test cache can create a second without deadlocking against a waiting writer.
+struct PlanCacheKeyGlobalsLock {
+    state: parking_lot::Mutex<PlanCacheKeyGlobalsState>,
+    cvar: parking_lot::Condvar,
+}
+
+struct PlanCacheKeyGlobalsState {
+    readers: usize,
+    writer_active: bool,
+}
+
+static PLAN_CACHE_KEY_GLOBALS_LOCK: PlanCacheKeyGlobalsLock = PlanCacheKeyGlobalsLock {
+    state: parking_lot::Mutex::new(PlanCacheKeyGlobalsState {
+        readers: 0,
+        writer_active: false,
+    }),
+    cvar: parking_lot::Condvar::new(),
+};
+
+struct PlanCacheKeyGlobalsReadGuard;
+
+impl Drop for PlanCacheKeyGlobalsReadGuard {
+    fn drop(&mut self) {
+        let mut state = PLAN_CACHE_KEY_GLOBALS_LOCK.state.lock();
+        state.readers -= 1;
+        if state.readers == 0 {
+            PLAN_CACHE_KEY_GLOBALS_LOCK.cvar.notify_all();
+        }
+    }
+}
+
+struct PlanCacheKeyGlobalsWriteGuard;
+
+impl Drop for PlanCacheKeyGlobalsWriteGuard {
+    fn drop(&mut self) {
+        let mut state = PLAN_CACHE_KEY_GLOBALS_LOCK.state.lock();
+        state.writer_active = false;
+        PLAN_CACHE_KEY_GLOBALS_LOCK.cvar.notify_all();
+    }
+}
+
+fn lock_plan_cache_key_globals_read() -> PlanCacheKeyGlobalsReadGuard {
+    let mut state = PLAN_CACHE_KEY_GLOBALS_LOCK.state.lock();
+    while state.writer_active {
+        PLAN_CACHE_KEY_GLOBALS_LOCK.cvar.wait(&mut state);
+    }
+    state.readers += 1;
+    PlanCacheKeyGlobalsReadGuard
+}
+
+fn lock_plan_cache_key_globals_write() -> PlanCacheKeyGlobalsWriteGuard {
+    let mut state = PLAN_CACHE_KEY_GLOBALS_LOCK.state.lock();
+    while state.writer_active || state.readers > 0 {
+        PLAN_CACHE_KEY_GLOBALS_LOCK.cvar.wait(&mut state);
+    }
+    state.writer_active = true;
+    PlanCacheKeyGlobalsWriteGuard
+}
+
+/// Write-locked RAII guard for temporarily toggling `VarTiDBSuperReadOnly` in tests.
+///
+/// `Drop::drop` restores `VarTiDBSuperReadOnly` before `_write_lock` is dropped, so no concurrent
+/// plan-cache reader can observe the mutated value even when unwinding from a panic.
+struct SuperReadOnlyWriteGuard {
+    prev: bool,
+    _write_lock: PlanCacheKeyGlobalsWriteGuard,
+}
+
+impl SuperReadOnlyWriteGuard {
+    fn enable() -> Self {
+        let write_lock = lock_plan_cache_key_globals_write();
+        let prev = tidb_sessionctx::variable::tidb_vars::VarTiDBSuperReadOnly.swap(true, SeqCst);
+        Self {
+            prev,
+            _write_lock: write_lock,
+        }
+    }
+}
+
+impl Drop for SuperReadOnlyWriteGuard {
+    fn drop(&mut self) {
+        tidb_sessionctx::variable::tidb_vars::VarTiDBSuperReadOnly.store(self.prev, SeqCst);
+    }
+}
+
+struct GuardedTestCache {
+    inner: tidb_planner::core::plan_cache_instance::InstancePlanCacheImpl,
+    _globals_read_guard: PlanCacheKeyGlobalsReadGuard,
+}
+
+impl tidb_sessionctx::context::InstancePlanCache for GuardedTestCache {
+    fn evict(&self) -> (String, usize) {
+        self.inner.evict()
+    }
+    fn size(&self) -> i64 {
+        self.inner.size()
+    }
+    fn mem_usage(&self) -> i64 {
+        self.inner.mem_usage()
+    }
+    fn get_limits(&self) -> (i64, i64) {
+        self.inner.get_limits()
+    }
+    fn set_limits(&self, soft_limit: i64, hard_limit: i64) {
+        self.inner.set_limits(soft_limit, hard_limit)
+    }
+    fn delete_all(&self) -> usize {
+        self.inner.delete_all()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.inner.as_any()
+    }
+}
+
 fn new_test_cache() -> Arc<dyn tidb_sessionctx::context::InstancePlanCache> {
-    Arc::new(tidb_planner::core::plan_cache_instance::new_instance_plan_cache(90 << 20, 100 << 20))
+    let globals_read_guard = lock_plan_cache_key_globals_read();
+    Arc::new(GuardedTestCache {
+        inner: tidb_planner::core::plan_cache_instance::new_instance_plan_cache(
+            90 << 20,
+            100 << 20,
+        ),
+        _globals_read_guard: globals_read_guard,
+    })
+}
+
+#[test]
+fn plan_cache_key_globals_lock_blocks_writer_during_read_and_restores_on_panic() {
+    use std::sync::atomic::AtomicBool;
+    use tidb_sessionctx::variable::tidb_vars::VarTiDBSuperReadOnly;
+
+    let cache = new_test_cache();
+    let writer_entered = Arc::new(AtomicBool::new(false));
+    let writer_entered_bg = Arc::clone(&writer_entered);
+    let writer = std::thread::spawn(move || {
+        let _guard = SuperReadOnlyWriteGuard::enable();
+        writer_entered_bg.store(true, SeqCst);
+        assert!(VarTiDBSuperReadOnly.load(SeqCst));
+        panic!("intentional panic to verify Drop restoration");
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    assert!(
+        !writer_entered.load(SeqCst),
+        "writer must block while a plan-cache test holds new_test_cache()"
+    );
+    drop(cache);
+
+    assert!(
+        writer.join().is_err(),
+        "writer thread should propagate its intentional panic"
+    );
+    assert!(writer_entered.load(SeqCst));
+    // Re-acquiring read lock verifies the write lock was released and VarTiDBSuperReadOnly was
+    // restored to false before the write lock dropped.
+    let _read = lock_plan_cache_key_globals_read();
+    assert!(
+        !VarTiDBSuperReadOnly.load(SeqCst),
+        "SuperReadOnlyWriteGuard must restore VarTiDBSuperReadOnly on panic unwind"
+    );
 }
 
 /// The instance plan cache (the plan-cache exception A3, first stage) on the sysbench point
@@ -6711,6 +6880,7 @@ fn vs2_09_explicit_ro_txn_text_prepared_rr_rc_autocommit_and_invariants() {
     };
 
     // 1. Default Pessimistic mode + Optimistic mode: text & prepared BEGIN/SELECT/COMMIT/ROLLBACK.
+    let _plan_cache_globals = lock_plan_cache_key_globals_read();
     for txn_mode in ["PESSIMISTIC", "OPTIMISTIC"] {
         let mut s = session(&store);
         s.set_domain_info_schema(sbtest_info_schema());
@@ -10397,7 +10567,6 @@ fn taken_prepared_ast_is_put_back_on_drop_and_cancel() {
 #[test]
 fn trace_plan_end_to_end_errors_d143_guards_and_super_read_only() {
     use std::io::Read as _;
-    use tidb_sessionctx::variable::tidb_vars::VarTiDBSuperReadOnly;
 
     let store = MockStore::new(10);
     let mut s = session(&store);
@@ -10592,14 +10761,12 @@ fn trace_plan_end_to_end_errors_d143_guards_and_super_read_only() {
         }
     }
     s.set_privilege_manager(Some(Arc::new(DenyDynamicPrivMgr)));
-    let prev_sro = VarTiDBSuperReadOnly.swap(true, SeqCst);
-    let sro_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let sro_err = {
+        let _sro_guard = SuperReadOnlyWriteGuard::enable();
         block_on(s.execute_stmt(parse("TRACE PLAN SELECT 1"), "TRACE PLAN SELECT 1"))
             .err()
             .expect("TRACE PLAN under tidb_super_read_only=ON must fail")
-    }));
-    VarTiDBSuperReadOnly.store(prev_sro, SeqCst);
-    let sro_err = sro_res.unwrap();
+    };
     assert!(
         sro_err.to_string().contains("read-only mode"),
         "expected ErrSQLInReadOnlyMode, got: {sro_err}"
