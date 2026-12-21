@@ -962,8 +962,9 @@ async fn remote_reporter_recovers_from_sink_panic_and_continues_reporting() {
     let panics_before = tidb_metrics::panic_total("top-sql");
     reporter.start();
 
-    // First batch triggers the sink panic; report_worker catches it, logs ERROR, bumps metric,
-    // and restarts its loop.
+    // First batch triggers the sink panic inside `do_report`; its inner `util.Recover`
+    // (`funcInfo="doReport"`) catches it, logs ERROR, bumps `tidb_server_panic_total`, and
+    // drops the failing batch while `report_worker` continues running.
     reporter.collect(vec![SqlCpuTimeRecord {
         sql_digest: b"panic-sql".to_vec(),
         plan_digest: b"panic-plan".to_vec(),
@@ -975,10 +976,14 @@ async fn remote_reporter_recovers_from_sink_panic_and_continues_reporting() {
     }
     assert!(
         tidb_metrics::panic_total("top-sql") > panics_before,
-        "report_worker panic must increment tidb_server_panic_total{{type=\"top-sql\"}}"
+        "do_report panic must increment tidb_server_panic_total{{type=\"top-sql\"}}"
+    );
+    assert!(
+        !reporter.is_report_worker_finished_for_test(),
+        "report_worker must remain alive after an inner do_report panic"
     );
 
-    // Second batch must still be delivered by the restarted report_worker!
+    // Second batch must still be delivered by the same report_worker!
     reporter.collect(vec![SqlCpuTimeRecord {
         sql_digest: b"recovered-sql".to_vec(),
         plan_digest: b"recovered-plan".to_vec(),
@@ -993,6 +998,50 @@ async fn remote_reporter_recovers_from_sink_panic_and_continues_reporting() {
     assert_eq!(
         delivered[0].data_records[0].get_sql_digest(),
         b"recovered-sql"
+    );
+
+    reporter.close_async().await;
+}
+
+#[tokio::test]
+async fn remote_reporter_worker_level_panic_counts_and_exits_like_go() {
+    let _g = TopSqlGlobalsGuard::lock();
+    topsql_state::TopSQLReportIntervalSeconds.store(1, Ordering::Relaxed);
+
+    // Inject a panic in `decode_plan`, which executes inside `report_worker` BEFORE `do_report`
+    // (matching Go `reporter.go:325`). Worker-level `util.Recover("top-sql", "reportWorker", ...)`
+    // must log ERROR, increment `tidb_server_panic_total{type="top-sql"}`, and exit without restart.
+    let panicking_decode: PlanBinaryDecodeFunc =
+        Arc::new(|_| panic!("injected report_worker decode_plan panic"));
+    let reporter = new_remote_top_sql_reporter(panicking_decode, mock_compress_plan());
+    let sink = MockDataSink::new();
+    reporter.register(Arc::clone(&sink) as _).unwrap();
+    let panics_before = tidb_metrics::panic_total("top-sql");
+    reporter.start();
+
+    reporter.register_plan(b"panic-plan", "encoded-plan", false);
+    reporter.collect(vec![SqlCpuTimeRecord {
+        sql_digest: b"worker-panic-sql".to_vec(),
+        plan_digest: b"panic-plan".to_vec(),
+        cpu_time_ms: 15,
+    }]);
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !reporter.is_report_worker_finished_for_test() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        reporter.is_report_worker_finished_for_test(),
+        "report_worker must exit after a worker-level panic (matching Go util.Recover)"
+    );
+    assert_eq!(
+        tidb_metrics::panic_total("top-sql"),
+        panics_before + 1,
+        "worker-level panic must increment tidb_server_panic_total{{type=\"top-sql\"}} once"
+    );
+    assert!(
+        sink.take_all().is_empty(),
+        "failing batch must not be delivered after worker-level panic"
     );
 
     reporter.close_async().await;

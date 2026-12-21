@@ -129,31 +129,22 @@ impl SqlCpuCollector {
             inner: Arc::clone(&self.inner),
         };
         let join = handle.spawn(async move {
-            loop {
-                match tidb_base::panic_guard::catch_unwind_future(
-                    this.collect_sql_cpu_loop(&mut stop_rx),
-                )
-                .await
-                {
-                    Ok(()) => break,
-                    Err((payload, bt)) => {
-                        let r = tidb_base::panic_guard::panic_payload_message(payload.as_ref());
-                        let stack = bt.unwrap_or_else(|| {
-                            std::backtrace::Backtrace::force_capture().to_string()
-                        });
-                        tidb_base::log_error!(
-                            "panic in the recoverable goroutine",
-                            "label" => "top-sql",
-                            "funcInfo" => "startAnalyzeProfileWorker",
-                            "r" => r.as_str(),
-                            "stack" => stack.as_str(),
-                        );
-                        tidb_metrics::panicked("top-sql");
-                        if *stop_rx.borrow() {
-                            break;
-                        }
-                    }
-                }
+            if let Err((payload, bt)) =
+                tidb_base::panic_guard::catch_unwind_future(this.collect_sql_cpu_loop(&mut stop_rx))
+                    .await
+            {
+                let r = tidb_base::panic_guard::panic_payload_message(payload.as_ref());
+                let stack =
+                    bt.unwrap_or_else(|| std::backtrace::Backtrace::force_capture().to_string());
+                tidb_base::log_error!(
+                    "panic in the recoverable goroutine",
+                    "label" => "top-sql",
+                    "funcInfo" => "startAnalyzeProfileWorker",
+                    "r" => r.as_str(),
+                    "stack" => stack.as_str(),
+                );
+                tidb_metrics::panicked("top-sql");
+                this.do_unregister();
             }
         });
         *self.inner.join_handle.lock() = Some(join);

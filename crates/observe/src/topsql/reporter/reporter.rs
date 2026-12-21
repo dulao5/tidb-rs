@@ -46,6 +46,33 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
+// glue: Go util.Recover("top-sql", funcInfo, nil, false) error log + panic counter helper
+fn record_topsql_panic(
+    func_info: &str,
+    payload: Box<dyn std::any::Any + Send>,
+    bt: Option<String>,
+) {
+    let r = tidb_base::panic_guard::panic_payload_message(payload.as_ref());
+    let stack = bt.unwrap_or_else(|| std::backtrace::Backtrace::force_capture().to_string());
+    tidb_base::log_error!(
+        "panic in the recoverable goroutine",
+        "label" => "top-sql",
+        "funcInfo" => func_info,
+        "r" => r.as_str(),
+        "stack" => stack.as_str(),
+    );
+    tidb_metrics::panicked("top-sql");
+}
+
+// glue: synchronous Go `defer util.Recover("top-sql", funcInfo, nil, false)` boundary
+fn recover_topsql_sync(func_info: &str, f: impl FnOnce()) {
+    if let Err((payload, bt)) =
+        tidb_base::panic_guard::catch_unwind_capture(std::panic::AssertUnwindSafe(f))
+    {
+        record_topsql_panic(func_info, payload, bt);
+    }
+}
+
 /// TopSqlReporter collects Top SQL CPU records, statement stats, and SQL/plan metadata.
 ///
 /// Mirrors Go `reporter.TopSQLReporter`.
@@ -218,61 +245,24 @@ impl RemoteTopSqlReporter {
         let mut report_rx = channels.report_collected_data_rx;
 
         let collect_join = handle.spawn(async move {
-            loop {
-                match tidb_base::panic_guard::catch_unwind_future(this_collect.collect_worker(
+            if let Err((payload, bt)) =
+                tidb_base::panic_guard::catch_unwind_future(this_collect.collect_worker(
                     &mut collect_cpu_rx,
                     &mut collect_stmt_rx,
                     &mut stop_rx_collect,
                 ))
                 .await
-                {
-                    Ok(()) => break,
-                    Err((payload, bt)) => {
-                        let r = tidb_base::panic_guard::panic_payload_message(payload.as_ref());
-                        let stack = bt.unwrap_or_else(|| {
-                            std::backtrace::Backtrace::force_capture().to_string()
-                        });
-                        tidb_base::log_error!(
-                            "panic in the recoverable goroutine",
-                            "label" => "top-sql",
-                            "funcInfo" => "collectWorker",
-                            "r" => r.as_str(),
-                            "stack" => stack.as_str(),
-                        );
-                        tidb_metrics::panicked("top-sql");
-                        if *stop_rx_collect.borrow() {
-                            break;
-                        }
-                    }
-                }
+            {
+                record_topsql_panic("collectWorker", payload, bt);
             }
         });
         let report_join = handle.spawn(async move {
-            loop {
-                match tidb_base::panic_guard::catch_unwind_future(
-                    this_report.report_worker(&mut report_rx, &mut stop_rx_report),
-                )
-                .await
-                {
-                    Ok(()) => break,
-                    Err((payload, bt)) => {
-                        let r = tidb_base::panic_guard::panic_payload_message(payload.as_ref());
-                        let stack = bt.unwrap_or_else(|| {
-                            std::backtrace::Backtrace::force_capture().to_string()
-                        });
-                        tidb_base::log_error!(
-                            "panic in the recoverable goroutine",
-                            "label" => "top-sql",
-                            "funcInfo" => "reportWorker",
-                            "r" => r.as_str(),
-                            "stack" => stack.as_str(),
-                        );
-                        tidb_metrics::panicked("top-sql");
-                        if *stop_rx_report.borrow() {
-                            break;
-                        }
-                    }
-                }
+            if let Err((payload, bt)) = tidb_base::panic_guard::catch_unwind_future(
+                this_report.report_worker(&mut report_rx, &mut stop_rx_report),
+            )
+            .await
+            {
+                record_topsql_panic("reportWorker", payload, bt);
             }
         });
         *self.inner.worker_handles.lock() = Some(WorkerHandles {
@@ -448,59 +438,63 @@ impl RemoteTopSqlReporter {
     /// Collects Top-N CPU records for `timestamp` and aggregates evicted records into `others`.
     // go: RemoteTopSQLReporter.processCPUTimeData L1
     pub(crate) fn process_cpu_time_data(&self, timestamp: u64, data: Vec<SqlCpuTimeRecord>) {
-        let max_stmt_count = topsql_state::TopSQLMaxStatementCount
-            .load(Ordering::Relaxed)
-            .max(0) as usize;
-        let (top, evicted) = CpuRecords(data).top_n(max_stmt_count);
-        let mut collecting = self.inner.collecting.lock();
-        for r in top.0 {
-            collecting
-                .get_or_create_record(&r.sql_digest, &r.plan_digest)
-                .append_cpu_time(timestamp, r.cpu_time_ms);
-        }
-        if evicted.0.is_empty() {
-            return;
-        }
-        let mut total_evicted_cpu_time: u32 = 0;
-        for e in evicted.0 {
-            total_evicted_cpu_time = total_evicted_cpu_time.wrapping_add(e.cpu_time_ms);
-            collecting.mark_as_evicted(timestamp, &e.sql_digest, &e.plan_digest);
-        }
-        collecting.append_others_cpu_time(timestamp, total_evicted_cpu_time);
+        recover_topsql_sync("processCPUTimeData", || {
+            let max_stmt_count = topsql_state::TopSQLMaxStatementCount
+                .load(Ordering::Relaxed)
+                .max(0) as usize;
+            let (top, evicted) = CpuRecords(data).top_n(max_stmt_count);
+            let mut collecting = self.inner.collecting.lock();
+            for r in top.0 {
+                collecting
+                    .get_or_create_record(&r.sql_digest, &r.plan_digest)
+                    .append_cpu_time(timestamp, r.cpu_time_ms);
+            }
+            if evicted.0.is_empty() {
+                return;
+            }
+            let mut total_evicted_cpu_time: u32 = 0;
+            for e in evicted.0 {
+                total_evicted_cpu_time = total_evicted_cpu_time.wrapping_add(e.cpu_time_ms);
+                collecting.mark_as_evicted(timestamp, &e.sql_digest, &e.plan_digest);
+            }
+            collecting.append_others_cpu_time(timestamp, total_evicted_cpu_time);
+        });
     }
 
     /// Merges buffered per-second `StatementStatsMap` snapshots into `collecting`, applying
     /// network-byte Top-N compensation for evicted digests.
     // go: RemoteTopSQLReporter.processStmtStatsData L1
     pub(crate) fn process_stmt_stats_data(&self) {
-        let buffer = {
-            let mut buf = self.inner.stmt_stats_buffer.lock();
-            std::mem::take(&mut *buf)
-        };
-        let max_len = buffer.values().map(|data| data.len()).max().unwrap_or(0);
-        let mut u64_slice = Vec::with_capacity(max_len);
-        let k = topsql_state::TopSQLMaxStatementCount
-            .load(Ordering::Relaxed)
-            .max(0) as usize;
+        recover_topsql_sync("processStmtStatsData", || {
+            let buffer = {
+                let mut buf = self.inner.stmt_stats_buffer.lock();
+                std::mem::take(&mut *buf)
+            };
+            let max_len = buffer.values().map(|data| data.len()).max().unwrap_or(0);
+            let mut u64_slice = Vec::with_capacity(max_len);
+            let k = topsql_state::TopSQLMaxStatementCount
+                .load(Ordering::Relaxed)
+                .max(0) as usize;
 
-        let mut collecting = self.inner.collecting.lock();
-        for (timestamp, data) in buffer {
-            let kth_network_bytes = find_kth_network_bytes(&data, k, &mut u64_slice);
-            for (digest, item) in data.0 {
-                let sql_digest = digest.sql_digest.as_bytes();
-                let plan_digest = digest.plan_digest.as_bytes();
-                let net_bytes = item.network_in_bytes.wrapping_add(item.network_out_bytes);
-                if net_bytes > kth_network_bytes
-                    || !collecting.has_evicted(timestamp, sql_digest, plan_digest)
-                {
-                    collecting
-                        .get_or_create_record(sql_digest, plan_digest)
-                        .append_stmt_stats_item(timestamp, item);
-                } else {
-                    collecting.append_others_stmt_stats_item(timestamp, item);
+            let mut collecting = self.inner.collecting.lock();
+            for (timestamp, data) in buffer {
+                let kth_network_bytes = find_kth_network_bytes(&data, k, &mut u64_slice);
+                for (digest, item) in data.0 {
+                    let sql_digest = digest.sql_digest.as_bytes();
+                    let plan_digest = digest.plan_digest.as_bytes();
+                    let net_bytes = item.network_in_bytes.wrapping_add(item.network_out_bytes);
+                    if net_bytes > kth_network_bytes
+                        || !collecting.has_evicted(timestamp, sql_digest, plan_digest)
+                    {
+                        collecting
+                            .get_or_create_record(sql_digest, plan_digest)
+                            .append_stmt_stats_item(timestamp, item);
+                    } else {
+                        collecting.append_others_stmt_stats_item(timestamp, item);
+                    }
                 }
             }
-        }
+        });
     }
 
     /// Takes the current collecting window and metadata tables and queues them for `report_worker`.
@@ -572,15 +566,17 @@ impl RemoteTopSqlReporter {
     /// Sends non-empty [`ReportData`] to registered sinks with `REPORT_TIMEOUT`.
     // go: RemoteTopSQLReporter.doReport L1
     pub(crate) fn do_report(&self, data: Arc<ReportData>) {
-        if !data.has_data() {
-            return;
-        }
-        let timeout = self
-            .inner
-            .report_timeout_override
-            .lock()
-            .unwrap_or(REPORT_TIMEOUT);
-        let _ = self.try_send(data, Instant::now() + timeout);
+        recover_topsql_sync("doReport", || {
+            if !data.has_data() {
+                return;
+            }
+            let timeout = self
+                .inner
+                .report_timeout_override
+                .lock()
+                .unwrap_or(REPORT_TIMEOUT);
+            let _ = self.try_send(data, Instant::now() + timeout);
+        });
     }
 
     /// Pushes `data` to every currently registered [`DataSink`].
@@ -640,6 +636,17 @@ impl RemoteTopSqlReporter {
     #[cfg(test)]
     pub(crate) fn set_report_timeout_for_test(&self, timeout: Option<Duration>) {
         *self.inner.report_timeout_override.lock() = timeout;
+    }
+
+    /// Test helper: returns whether `report_worker` has finished executing.
+    // glue: worker exit check for unit tests
+    #[cfg(test)]
+    pub(crate) fn is_report_worker_finished_for_test(&self) -> bool {
+        self.inner
+            .worker_handles
+            .lock()
+            .as_ref()
+            .is_some_and(|h| h.report_join.is_finished())
     }
 }
 
