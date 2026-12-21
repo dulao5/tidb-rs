@@ -200,11 +200,10 @@ fn classify_tikv_err(err: tikv_client::Error) -> BindInfoTxnError {
     }
 
     let class = classify_ref(&err);
-    let base = tidb_base::errors::new(err.to_string());
     match class {
-        2 => BindInfoTxnError::LockWaitTimeout(base),
-        1 => BindInfoTxnError::Retryable(base),
-        _ => BindInfoTxnError::Fatal(base),
+        2 => BindInfoTxnError::LockWaitTimeout(crate::driver::error::ErrLockWaitTimeout.clone()),
+        1 => BindInfoTxnError::Retryable(tidb_base::errors::new(err.to_string())),
+        _ => BindInfoTxnError::Fatal(tidb_base::errors::new(err.to_string())),
     }
 }
 
@@ -467,7 +466,9 @@ impl BindInfoStore for TikvBindInfoStore {
         }
 
         // Refill path: run an async optimistic meta transaction on `m/DB:<db_id>/TID:<table_id>`
-        // (matching Go `meta.AutoIDAccessor.Inc`, zero `block_on` calls).
+        // (matching Go v8.5.8 `meta.AutoIDAccessor.Inc` -> `TxStructure.HInc` -> `updateHash` at
+        // `pkg/structure/hash.go:63-117`, which writes only the hash data key and does not maintain
+        // a separate hash meta count key; zero `block_on` calls).
         let meta_key =
             encode_meta_hash_data_key(&db_key_of(db_id), format!("TID:{table_id}").as_bytes());
         let mut last_err: Option<tikv_client::Error> = None;
@@ -613,5 +614,20 @@ mod tests {
             encode_meta_hash_data_key(&db_key_of(1), b"TID:42"),
             s.encode_hash_data_key(&db_key_of(1), b"TID:42"),
         );
+    }
+
+    #[test]
+    fn lock_wait_timeout_maps_to_err_lock_wait_timeout_1205() {
+        let err = classify_tikv_err(tikv_client::Error::BackoffExhausted {
+            kind: BackoffType::TikvLockFast,
+            last: Box::new(tikv_client::Error::StringError("lock wait".to_owned())),
+        });
+        match err {
+            BindInfoTxnError::LockWaitTimeout(base) => {
+                assert_eq!(base.code(), tidb_base::errno::ErrLockWaitTimeout as isize);
+                assert!(base.to_string().contains("Lock wait timeout exceeded"));
+            }
+            other => panic!("expected LockWaitTimeout(1205), got {other:?}"),
+        }
     }
 }
