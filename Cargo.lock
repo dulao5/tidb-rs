@@ -2740,6 +2740,7 @@ dependencies = [
 name = "poc-domain"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "etcd-client",
  "futures",

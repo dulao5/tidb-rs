@@ -19,6 +19,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bind_info_io;
 pub mod keys;
 pub mod min_start_ts;
 pub mod privilege_loader;

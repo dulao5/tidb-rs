@@ -12,6 +12,7 @@
 
 pub mod analyze_jobs;
 pub mod bind_info;
+pub mod bind_info_write;
 pub mod column_stats_usage;
 pub mod domain;
 pub mod domain_sysvars;
@@ -39,6 +40,15 @@ pub use bind_info::{
     LAST_PLAN_BINDING_UPDATE_TIME, PrepareBindingHintsFn, calc_bind_cache_kv_mem,
     count_enabled_bindings_in_storage, load_bind_info_entries_for_digest, load_bind_info_snapshot,
     load_bind_info_snapshot_with_loc, parse_bind_info_lease, set_prepare_binding_hints,
+};
+pub use bind_info_write::{
+    BINDING_STATUS_DELETED, BINDING_STATUS_DISABLED, BINDING_STATUS_ENABLED, BINDING_STATUS_USING,
+    BindInfoStore, BindInfoTxnError, BindInfoWriteSchema, BindInfoWriteTxn, GlobalBindingSpec,
+    InvalidBindingCache, create_global_binding_in_storage, drop_global_binding_in_storage,
+    encode_bind_info_record, encode_sql_index_kv, encode_time_index_kv,
+    gc_global_binding_in_storage, lock_bind_info_table, new_invalid_binding_cache,
+    resolve_bind_info_write_schema, set_global_binding_status_in_storage, sql_index_prefix_range,
+    time_index_lt_range, utc_now_timestamp3, utc_timestamp3_from_system_time,
 };
 pub use column_stats_usage::{
     ColumnStatsUsageRow, decode_column_stats_usage_row, load_column_stats_usage,
