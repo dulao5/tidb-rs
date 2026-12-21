@@ -47,7 +47,7 @@ use tidb_expression::grouping_sets::GroupingSets;
 use tidb_expression::util::{extract_cor_columns, extract_dependent_columns};
 use tidb_expression::{Column, CorrelatedColumn, ExprRef, Schema};
 use tidb_model::{
-    ColumnInfo, EmptyColumnInfoSize, ExtraHandleID, ExtraPhysTblID, IndexInfo, TableInfo,
+    ColInfos, ColumnInfo, EmptyColumnInfoSize, ExtraHandleID, ExtraPhysTblID, IndexInfo, TableInfo,
     TableItemID, new_extra_phys_tbl_id_col_info,
 };
 use tidb_parser::model::CIStr;
@@ -55,9 +55,10 @@ use tidb_sessionctx::planctx::BuildPBContext;
 use tidb_sessionctx::ranger::Range;
 use tidb_sessionctx::stmtctx::{StatementContext, UsedStatsInfoForTable};
 use tidb_statistics::HistColl;
+use tidb_types::CowVec;
 use tidb_types::context::Context as TypeContext;
 use tidb_types::datum::{Datum, EmptyDatumSize};
-use tidb_types::field_name::NameSlice;
+use tidb_types::field_name::{FieldName, NameSlice};
 use tidb_types::field_type::new_field_type;
 
 use crate::base::{LogicalPlan, PhysicalKind, PhysicalPlan};
@@ -78,7 +79,7 @@ use crate::util::ByItems;
 use crate::util::HandleCols;
 use crate::util::coreusage::extract_correlated_cols4_physical_plan;
 use crate::util::costusage::CostVer2;
-use crate::util::misc::{clone_col_infos, clone_cols, clone_exprs, clone_ranges};
+use crate::util::misc::{clone_cols, clone_exprs, clone_ranges};
 use crate::util::optimizetrace::{PhysicalOptimizeOp, PlanCostOption};
 use crate::util::path::{
     INDEX_LOOK_UP_PUSH_DOWN_BY_HINT, INDEX_LOOK_UP_PUSH_DOWN_NONE, IndexLookUpPushDownByType,
@@ -175,9 +176,9 @@ pub struct PhysPlanPartInfo {
     /// PartitionNames.
     pub partition_names: Vec<CIStr>,
     /// Columns.
-    pub columns: Vec<Arc<Column>>,
+    pub columns: CowVec<Arc<Column>>,
     /// ColumnNames.
-    pub column_names: NameSlice,
+    pub column_names: CowVec<Arc<FieldName>>,
 }
 
 /// `unsafe.Sizeof(PhysPlanPartInfo{})` on 64-bit Go (`emptyPartitionInfoSize`).
@@ -1207,9 +1208,9 @@ impl PhysicalPlan for PhysicalLocalIndexLookUp {
 // go: AddExtraPhysTblIDColumn L1 [M-CTX]
 pub fn add_extra_phys_tbl_id_column(
     ctx: &PlanCtx<'_>,
-    mut columns: Vec<Arc<ColumnInfo>>,
+    mut columns: ColInfos,
     mut schema: Schema,
-) -> (Vec<Arc<ColumnInfo>>, Schema, bool) {
+) -> (ColInfos, Schema, bool) {
     if find_column_info_by_id(&columns, ExtraPhysTblID as i64).is_some() {
         return (columns, schema, false);
     }
@@ -1243,7 +1244,7 @@ pub struct PhysicalIndexScan {
     /// Ranges.
     pub ranges: Vec<Range>,
     /// Columns.
-    pub columns: Vec<Arc<ColumnInfo>>,
+    pub columns: ColInfos,
     /// DBName.
     pub db_name: CIStr,
 
@@ -1376,7 +1377,7 @@ impl PhysicalPlan for PhysicalIndexScan {
         cloned.idx_cols = clone_cols(&self.idx_cols);
         cloned.idx_col_lens = self.idx_col_lens.clone();
         cloned.ranges = clone_ranges(&self.ranges);
-        cloned.columns = clone_col_infos(&self.columns);
+        cloned.columns = self.columns.clone();
         cloned.data_source_schema = self.data_source_schema.as_ref().map(Schema::clone_schema);
         Ok(Arc::new(cloned))
     }
@@ -1508,7 +1509,7 @@ pub struct PhysicalTableScan {
     /// Table.
     pub table: Arc<TableInfo>,
     /// Columns.
-    pub columns: Vec<Arc<ColumnInfo>>,
+    pub columns: ColInfos,
     /// DBName.
     pub db_name: CIStr,
     /// Ranges.
@@ -1554,7 +1555,7 @@ pub struct PhysicalTableScan {
     // SampleInfo is not carried, see the module doc.
     /// required by cost model
     /// tblCols and tblColHists contains all columns before pruning, which are used to calculate row-size
-    pub tbl_cols: Vec<Arc<Column>>,
+    pub tbl_cols: CowVec<Arc<Column>>,
     /// tblColHists.
     pub tbl_col_hists: Option<Arc<HistColl>>,
     /// prop.
@@ -1706,7 +1707,7 @@ impl PhysicalPlan for PhysicalTableScan {
         cloned_scan.late_materialization_filter_condition =
             clone_exprs(&self.late_materialization_filter_condition);
         cloned_scan.table = Arc::new((*self.table).clone());
-        cloned_scan.columns = clone_col_infos(&self.columns);
+        cloned_scan.columns = self.columns.clone();
         cloned_scan.ranges = clone_ranges(&self.ranges);
         cloned_scan.table_as_name = self.table_as_name.clone();
         cloned_scan.range_info = self.range_info.clone();

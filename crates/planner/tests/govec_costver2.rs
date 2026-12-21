@@ -609,7 +609,7 @@ fn plan(c: &Value) -> Result<Value, Error> {
                 store_type: tidb_base::kv::TiKV,
                 desc: false,
                 ranges,
-                tbl_cols: tbl_cols.clone(),
+                tbl_cols: tbl_cols.clone().into(),
                 tbl_col_hists: Some(Arc::clone(&hist)),
                 ..Default::default()
             }
@@ -678,7 +678,7 @@ fn plan(c: &Value) -> Result<Value, Error> {
                         store_type: tidb_base::kv::TiKV,
                         desc: c["desc"].as_bool().unwrap(),
                         ranges: ranges.clone(),
-                        tbl_cols: tbl_cols.clone(),
+                        tbl_cols: tbl_cols.clone().into(),
                         tbl_col_hists: Some(Arc::clone(&hist)),
                         ..Default::default()
                     }
@@ -728,7 +728,7 @@ fn plan(c: &Value) -> Result<Value, Error> {
                     store_type: tidb_base::kv::TiKV,
                     desc: false,
                     ranges,
-                    tbl_cols: tbl_cols.clone(),
+                    tbl_cols: tbl_cols.clone().into(),
                     tbl_col_hists: Some(Arc::clone(&hist)),
                     ..Default::default()
                 }
@@ -809,7 +809,7 @@ fn plan(c: &Value) -> Result<Value, Error> {
                     store_type: store,
                     desc: c["desc"].as_bool().unwrap(),
                     ranges,
-                    tbl_cols: tbl_cols.clone(),
+                    tbl_cols: tbl_cols.clone().into(),
                     tbl_col_hists: Some(Arc::clone(&hist)),
                     ..Default::default()
                 }
@@ -1151,7 +1151,7 @@ fn join_child(ctx: &PlanCtx<'_>, s: &Value, uid_base: i64) -> (PhysicalPlanRef, 
         table: Arc::new(tbl),
         store_type: tidb_base::kv::TiKV,
         ranges: vec![range("int")],
-        tbl_cols: cols.clone(),
+        tbl_cols: cols.clone().into(),
         tbl_col_hists: Some(hist),
         ..Default::default()
     }
@@ -1402,7 +1402,7 @@ fn costing_shared_children_copies_no_node() {
     let col = Arc::new(column(1, TypeLonglong));
     let mut ts = PhysicalTableScan {
         table: Arc::new(table(false, true, false, &[TypeLonglong])),
-        tbl_cols: vec![Arc::clone(&col)],
+        tbl_cols: vec![Arc::clone(&col)].into(),
         tbl_col_hists: Some(Arc::new(HistColl::default())),
         ranges: full_int_range(false),
         ..Default::default()
@@ -1514,7 +1514,7 @@ fn costing_shared_children_copies_no_node() {
 
     let mut ts2 = PhysicalTableScan {
         table: Arc::clone(&tbl_info),
-        tbl_cols: vec![Arc::clone(&col)],
+        tbl_cols: vec![Arc::clone(&col)].into(),
         tbl_col_hists: Some(Arc::new(HistColl::default())),
         ranges: full_int_range(false),
         ..Default::default()

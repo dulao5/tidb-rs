@@ -42,10 +42,17 @@ impl FieldName {
     /// String implements Stringer interface.
     // go: FieldName.String L1
     pub fn string(&self) -> String {
-        let mut builder = String::new();
         if self.hidden {
             return emptyName.to_owned();
         }
+        let mut cap = self.col_name.l.len();
+        if !self.db_name.l.is_empty() {
+            cap += self.db_name.l.len() + 1;
+        }
+        if !self.tbl_name.l.is_empty() {
+            cap += self.tbl_name.l.len() + 1;
+        }
+        let mut builder = String::with_capacity(cap);
         if !self.db_name.l.is_empty() {
             builder.push_str(&self.db_name.l);
             builder.push('.');
@@ -94,3 +101,16 @@ pub static EmptyName: LazyLock<Arc<FieldName>> = LazyLock::new(|| {
         ..FieldName::default()
     })
 });
+
+/// Returns a hidden placeholder [`FieldName`] backed by a thread-local `Arc` to avoid cross-core
+/// atomic refcount contention on the global [`EmptyName`] static (`rs-native-opt`).
+// glue: thread-local EmptyName clone helper avoiding cross-core Arc contention (rs-native-opt)
+pub fn empty_name() -> Arc<FieldName> {
+    thread_local! {
+        static EMPTY: Arc<FieldName> = Arc::new(FieldName {
+            hidden: true,
+            ..FieldName::default()
+        });
+    }
+    EMPTY.with(Arc::clone)
+}

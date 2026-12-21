@@ -10779,14 +10779,11 @@ async fn admin_show_slow_end_to_end_records_and_queries_domain() {
         ..Default::default()
     });
 
-    // Lower slow threshold to 0ms temporarily so our test query triggers LogSlowQuery.
-    let prev_threshold = tidb_base::config::get_global_config()
-        .instance
-        .slow_threshold;
-    tidb_base::config::update_global(|cfg| {
-        cfg.instance.slow_threshold = 0;
-    });
-    let sql_probe = "SELECT 1 AS o4a_user_probe";
+    // Use the per-statement `WRITE_SLOW_LOG` hint rather than mutating process-wide
+    // `instance.slow_threshold`: parallel tests (`exec_pool` toggles `enable_slow_log = false`,
+    // spill tests replace the global `Config` via `store_global_config`) otherwise race with
+    // the threshold/enable check in `ExecStmt::log_slow_query`.
+    let sql_probe = "SELECT /*+ WRITE_SLOW_LOG */ 1 AS o4a_user_probe";
     let mut rs = s
         .execute_stmt(parse(sql_probe), sql_probe)
         .await
@@ -10795,9 +10792,6 @@ async fn admin_show_slow_end_to_end_records_and_queries_domain() {
     let mut chk = rs.new_chunk().unwrap();
     rs.next(&mut s, &mut chk).await.unwrap();
     rs.close(&mut s).await.unwrap();
-    tidb_base::config::update_global(|cfg| {
-        cfg.instance.slow_threshold = prev_threshold;
-    });
 
     // Also seed an internal slow query directly on Domain to exercise TOP INTERNAL / TOP ALL.
     domain.log_slow_query(tidb_domain::SlowQueryInfo {
@@ -10823,7 +10817,7 @@ async fn admin_show_slow_end_to_end_records_and_queries_domain() {
     assert_eq!(recent[0].len(), 14);
     assert_eq!(recent[0][0], "SELECT 99 AS o4a_internal_probe");
     assert_eq!(recent[0][11], "1");
-    assert_eq!(recent[1][0], "SELECT 1 AS o4a_user_probe");
+    assert_eq!(recent[1][0], sql_probe);
     assert_eq!(recent[1][4], "1");
     assert_eq!(recent[1][5], "77");
     assert_eq!(recent[1][7], "root@%");
@@ -10834,7 +10828,7 @@ async fn admin_show_slow_end_to_end_records_and_queries_domain() {
     // ADMIN SHOW SLOW TOP 5 returns only user queries (not internal).
     let top_user = exec_show_slow(&mut s, "ADMIN SHOW SLOW TOP 5").await;
     assert_eq!(top_user.len(), 1);
-    assert_eq!(top_user[0][0], "SELECT 1 AS o4a_user_probe");
+    assert_eq!(top_user[0][0], sql_probe);
 
     // ADMIN SHOW SLOW TOP INTERNAL 5 returns only internal queries.
     let top_int = exec_show_slow(&mut s, "ADMIN SHOW SLOW TOP INTERNAL 5").await;
@@ -10845,7 +10839,7 @@ async fn admin_show_slow_end_to_end_records_and_queries_domain() {
     let top_all = exec_show_slow(&mut s, "ADMIN SHOW SLOW TOP ALL 5").await;
     assert_eq!(top_all.len(), 2);
     assert_eq!(top_all[0][0], "SELECT 99 AS o4a_internal_probe");
-    assert_eq!(top_all[1][0], "SELECT 1 AS o4a_user_probe");
+    assert_eq!(top_all[1][0], sql_probe);
 }
 
 /// D16.1 PR-2 (Item 1): verifies all 3 Go `session.go:1464-1481` `SetProcessInfo` carry-over
@@ -10958,20 +10952,35 @@ fn d161_set_process_info_carryover_reset_rules_in_place_and_cow() {
 /// exercising both in-place `Arc::get_mut` and COW paths without torn reads or panics.
 #[test]
 fn d161_process_info_slot_concurrent_in_place_and_cow_stress() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, SystemTime};
 
     let store = MockStore::new(10);
     let mut s = session(&store);
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    // Publish an initial ProcessInfo before starting readers so `load_full()` is never `None`.
+    s.set_process_info(
+        "SELECT k FROM tc WHERE id = ?",
+        base,
+        tidb_base::mysql::ComStmtExecute,
+        0,
+    );
     let slot = s.process_info_slot();
+    const NUM_READERS: usize = 4;
+    let start_barrier = Arc::new(Barrier::new(NUM_READERS + 1));
+    let readers_started_reading = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicBool::new(false));
-    let mut readers = Vec::new();
-    for _ in 0..4 {
+    let mut readers = Vec::with_capacity(NUM_READERS);
+    for _ in 0..NUM_READERS {
         let sl = Arc::clone(&slot);
+        let barrier = Arc::clone(&start_barrier);
+        let started = Arc::clone(&readers_started_reading);
         let d = Arc::clone(&done);
         readers.push(std::thread::spawn(move || {
+            barrier.wait();
             let mut seen = 0usize;
-            while !d.load(Ordering::Acquire) {
+            loop {
                 if let Some(pi) = sl.load_full() {
                     assert!(
                         pi.info.is_empty() || pi.info.starts_with("SELECT "),
@@ -10979,30 +10988,49 @@ fn d161_process_info_slot_concurrent_in_place_and_cow_stress() {
                         pi.info
                     );
                     seen += 1;
+                    if seen == 1 {
+                        started.fetch_add(1, Ordering::Release);
+                    }
+                }
+                if seen >= 1 && d.load(Ordering::Acquire) {
+                    break;
                 }
             }
             seen
         }));
     }
 
-    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    for i in 0..4_000u64 {
+    start_barrier.wait();
+    let mut i = 0u64;
+    while i < 4_000 || readers_started_reading.load(Ordering::Acquire) < NUM_READERS {
         s.vars_mut().state.txn_ctx.start_ts = (i / 10) + 1;
-        let sql = if i % 2 == 0 {
+        let sql = if i.is_multiple_of(2) {
             "SELECT k FROM tc WHERE id = ?"
         } else {
             ""
         };
-        let cmd = if i % 2 == 0 {
+        let cmd = if i.is_multiple_of(2) {
             tidb_base::mysql::ComStmtExecute
         } else {
             tidb_base::mysql::ComSleep
         };
         s.set_process_info(sql, base + Duration::from_millis(i), cmd, i % 100);
+        if i >= 4_000 {
+            std::thread::yield_now();
+        }
+        i += 1;
     }
     done.store(true, Ordering::Release);
-    let total_reads: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
-    assert!(total_reads > 0);
+    let mut total_reads = 0usize;
+    for h in readers {
+        let seen = h.join().unwrap();
+        assert!(
+            seen > 0,
+            "every reader thread must observe at least one read"
+        );
+        total_reads += seen;
+    }
+    assert!(total_reads >= NUM_READERS);
 }
 
 /// D13.2 Slice 3 (Decision 3A): `ADMIN RELOAD BINDINGS` refreshes `Domain::bind_info_cache()`

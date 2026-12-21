@@ -1048,7 +1048,7 @@ pub fn rewrite_table_scan_and_agg_args(
         }
     }
     // table scan (row_id) -> (not null column)
-    physical_table_scan.columns[0] = result_column_info;
+    physical_table_scan.columns.make_mut()[0] = result_column_info;
     physical_table_scan.sp.schema_mut().columns[0] = Arc::clone(&result_column);
     // agg arg count(1) -> count(not null column)
     let arg = Arc::new(Expr::Column((*result_column).clone()));
@@ -1378,11 +1378,19 @@ pub fn logical_optimize(ctx: &mut PlanCtx<'_>, flag: u64, logic: PlanId) -> Resu
     };
     let res: Result<PlanId, Error> = (|| {
         let mut logic = logic;
+        let disabled_rules: Option<HashSet<String>> = {
+            let guard = DEFAULT_DISABLED_LOGICAL_RULES_LIST.read();
+            (!guard.is_empty()).then(|| guard.clone())
+        };
         for (i, rule) in opt_rule_list().into_iter().enumerate() {
             // The order of flags is same as the order of optRule in the list.
             // We use a bitmask to record which opt rules should be used. If the i-th bit is 1, it means we should
             // apply i-th optimizing rule.
-            if flag & (1 << i) == 0 || is_logical_rule_disabled(rule) {
+            if flag & (1 << i) == 0
+                || disabled_rules
+                    .as_ref()
+                    .is_some_and(|set| set.contains(rule.name()))
+            {
                 continue;
             }
             if !opt.tracer_is_nil() {
@@ -1419,6 +1427,7 @@ pub static DEFAULT_DISABLED_LOGICAL_RULES_LIST: LazyLock<RwLock<HashSet<String>>
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
 // go: isLogicalRuleDisabled L1
+#[allow(dead_code)]
 fn is_logical_rule_disabled(r: &dyn LogicalOptRule) -> bool {
     DEFAULT_DISABLED_LOGICAL_RULES_LIST
         .read()

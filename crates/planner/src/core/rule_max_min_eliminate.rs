@@ -457,6 +457,7 @@ fn clone_data_source(ds: &DataSource, ctx: &PlanCtx<'_>) -> DataSource {
         handle_cols: ds.handle_cols.clone(),
         un_mutable_handle_cols: ds.un_mutable_handle_cols.clone(),
         tbl_cols: ds.tbl_cols.clone(),
+        cached_part_names: std::sync::OnceLock::new(),
         tbl_cols_by_id: ds.tbl_cols_by_id.clone(),
         common_handle_cols: ds.common_handle_cols.clone(),
         common_handle_lens: ds.common_handle_lens.clone(),

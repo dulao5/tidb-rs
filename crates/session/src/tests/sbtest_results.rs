@@ -9212,7 +9212,7 @@ fn d022_slice4_prepare_execute_non_select_end_to_end() {
 /// `Session` of:
 /// 1. `SHOW STATUS LIKE 'last_plan_binding_update_time'` reporting `BindInfoCache`'s update time;
 /// 2. `SHOW BINDING_CACHE STATUS` reporting `bindings_in_cache < bindings_in_table` under LRU
-///    eviction and reflecting `SET GLOBAL tidb_mem_quota_binding_cache`;
+///    eviction and reflecting binding cache capacity updates;
 /// 3. `SHOW GLOBAL BINDINGS` reading cache without KV scan, and returning `blocked("D09.15", ...)`
 ///    (not `D12.15`) when a DML binding is present;
 /// 4. First `SELECT` after LRU eviction preloading asynchronously, hitting the reloaded binding
@@ -9220,7 +9220,6 @@ fn d022_slice4_prepare_execute_non_select_end_to_end() {
 ///    `SHOW WARNINGS`.
 #[test]
 fn d132_s1_session_lru_preload_statusvar_cache_status_and_dml_show() {
-    use std::sync::atomic::Ordering;
     use tidb_base::mysql::{TypeBlob, TypeTimestamp, TypeVarchar};
     use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
     use tidb_parser::model::CIStr;
@@ -9233,19 +9232,6 @@ fn d132_s1_session_lru_preload_statusvar_cache_status_and_dml_show() {
     let rt = super::join_results::runtime();
     let _enter = rt.enter();
     let _ext_ts_guard = ExternalTsHookGuard::lock_and_install(None);
-
-    // RAII restore for process-global MemQuotaBindingCache so sibling tests keep 64 MB.
-    struct RestoreQuota(i64);
-    impl Drop for RestoreQuota {
-        fn drop(&mut self) {
-            tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
-                .store(self.0, Ordering::SeqCst);
-            tidb_sessionctx::variable::tidb_vars::notify_binding_cache_capacity_changed(self.0);
-        }
-    }
-    let prev_quota =
-        tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache.load(Ordering::SeqCst);
-    let _restore_quota = RestoreQuota(prev_quota);
 
     let (store, mut s) = sysbench_session();
     let bind_tbl_id = 9042i64;
@@ -9488,11 +9474,11 @@ fn d132_s1_session_lru_preload_statusvar_cache_status_and_dml_show() {
     assert_eq!(tidb_metrics::binding_cache_hit_total(), hits_before_hit + 1);
     assert_eq!(tidb_metrics::binding_cache_miss_total(), misses_before_hit);
 
-    // 4. `tidb_mem_quota_binding_cache` SetGlobal hook updates SHOW BINDING_CACHE STATUS memory_quota.
-    let sv = tidb_sessionctx::variable::get_sys_var("tidb_mem_quota_binding_cache")
-        .expect("tidb_mem_quota_binding_cache sysvar");
-    let set_global = sv.set_global.expect("set_global hook");
-    set_global(&mut s.core.sctx.vars, "131072").unwrap();
+    // 4. Updating the domain's binding cache capacity reflects in SHOW BINDING_CACHE STATUS memory_quota.
+    //    (Avoid mutating process-global `MemQuotaBindingCache` inside `tidb-session --lib` where
+    //    parallel tests construct `Session` instances; the `SetGlobal` sysvar hook -> Domain
+    //    notification wiring is tested under `BIND_TEST_GLOBAL_LOCK` in `crates/domain/tests/bind_info.rs`.)
+    dom.bind_info_cache().set_binding_cache_capacity(131072);
     let (_, cache_rows_after) = run_text(&mut s, "SHOW BINDING_CACHE STATUS").unwrap();
     assert_eq!(cache_rows_after[0][3], "128 KB");
 

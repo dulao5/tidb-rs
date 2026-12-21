@@ -300,7 +300,7 @@ fn make_union_scan_over_table_reader(
     let schema = new_schema(scols.clone());
     let mut ts = PhysicalTableScan {
         table: Arc::clone(tbl),
-        columns: cols,
+        columns: cols.into(),
         ranges,
         desc,
         keep_order,
@@ -353,7 +353,7 @@ fn make_union_scan_over_index_reader(
     let mut is = PhysicalIndexScan {
         table: Arc::clone(tbl),
         index: idx,
-        columns: out_cols,
+        columns: out_cols.into(),
         ranges,
         desc,
         keep_order,
@@ -405,7 +405,7 @@ fn make_union_scan_over_index_lookup(
     let mut is = PhysicalIndexScan {
         table: Arc::clone(tbl),
         index: idx,
-        columns: vec![Arc::clone(&cols[1]), Arc::clone(&cols[0])],
+        columns: vec![Arc::clone(&cols[1]), Arc::clone(&cols[0])].into(),
         ranges,
         desc,
         keep_order,
@@ -422,7 +422,7 @@ fn make_union_scan_over_index_lookup(
 
     let mut ts = PhysicalTableScan {
         table: Arc::clone(tbl),
-        columns: cols,
+        columns: cols.into(),
         ..PhysicalTableScan::default()
     };
     ts.sp.set_schema(Some(schema.clone()));
@@ -1180,7 +1180,7 @@ async fn cached_table_union_scan_virtual_column_and_filter() {
 
     let mut ts = PhysicalTableScan {
         table: Arc::clone(&tbl),
-        columns: tbl.columns.as_deref().unwrap().to_vec(),
+        columns: tbl.columns.as_deref().unwrap().to_vec().into(),
         ranges: vec![full_int_range],
         keep_order: true,
         ..PhysicalTableScan::default()
@@ -1298,7 +1298,7 @@ async fn cached_table_union_scan_timestamp_cross_timezone() {
         let schema = new_schema(scols.clone());
         let mut ts_plan = PhysicalTableScan {
             table: Arc::clone(&tbl),
-            columns: tbl.columns.as_deref().unwrap().to_vec(),
+            columns: tbl.columns.as_deref().unwrap().to_vec().into(),
             ranges: vec![Range {
                 low_val: vec![new_int_datum(i64::MIN)],
                 high_val: vec![new_int_datum(i64::MAX)],
@@ -1516,7 +1516,7 @@ async fn cached_table_union_scan_common_handle_table_and_index_lookup() {
         let schema = new_schema(scols.clone());
         let mut ts = PhysicalTableScan {
             table: Arc::clone(&tbl),
-            columns: tbl.columns.as_deref().unwrap().to_vec(),
+            columns: tbl.columns.as_deref().unwrap().to_vec().into(),
             ranges: vec![Range {
                 low_val: vec![tidb_types::datum::min_not_null_datum()],
                 high_val: vec![tidb_types::datum::max_value_datum()],
@@ -1605,7 +1605,8 @@ async fn cached_table_union_scan_common_handle_table_and_index_lookup() {
                 Arc::clone(&tbl_cols[2]),
                 Arc::clone(&tbl_cols[0]),
                 Arc::clone(&tbl_cols[1]),
-            ],
+            ]
+            .into(),
             ranges: vec![Range {
                 low_val: vec![new_int_datum(i64::MIN)],
                 high_val: vec![new_int_datum(i64::MAX)],
@@ -1627,7 +1628,7 @@ async fn cached_table_union_scan_common_handle_table_and_index_lookup() {
 
         let mut ts_plan = PhysicalTableScan {
             table: Arc::clone(&tbl),
-            columns: tbl_cols.to_vec(),
+            columns: tbl_cols.to_vec().into(),
             ..PhysicalTableScan::default()
         };
         ts_plan.sp.set_schema(Some(schema.clone()));
@@ -1941,7 +1942,7 @@ async fn cached_table_union_scan_unique_index_and_selection_child() {
         .unwrap();
         let mut ts = PhysicalTableScan {
             table: Arc::clone(&tbl),
-            columns: tbl.columns.as_deref().unwrap().to_vec(),
+            columns: tbl.columns.as_deref().unwrap().to_vec().into(),
             ranges: vec![full_int_range.clone()],
             keep_order: true,
             ..PhysicalTableScan::default()
@@ -2415,7 +2416,8 @@ async fn d161_mem_index_lookup_batch_order_tombstone_common_handle_and_multipart
                     Arc::clone(&cols[2]),
                     Arc::clone(&cols[0]),
                     Arc::clone(&cols[1]),
-                ],
+                ]
+                .into(),
                 ranges: vec![full_range.clone()],
                 desc,
                 keep_order,
@@ -2432,7 +2434,7 @@ async fn d161_mem_index_lookup_batch_order_tombstone_common_handle_and_multipart
 
             let mut ts = PhysicalTableScan {
                 table: Arc::clone(&ch_tbl),
-                columns: cols.clone(),
+                columns: cols.clone().into(),
                 ..PhysicalTableScan::default()
             };
             ts.sp.set_schema(Some(schema.clone()));

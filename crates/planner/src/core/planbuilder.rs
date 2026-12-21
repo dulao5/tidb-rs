@@ -282,6 +282,12 @@ pub struct PlanBuilder<'ast> {
     pub cur_clause: ClauseCode,
     /// checkColPriv.
     pub check_col_priv: CheckSelectColumnPrivOption,
+    /// Single-entry cache of `(db.l, tbl.l, is_view)` to avoid repeated `InfoSchema::table_by_name`
+    /// lookups across wide-table column privilege collection (`rs-native-opt`).
+    pub(crate) is_view_cache: Option<(String, String, bool)>,
+    /// Single-entry cache of `(table_name, ErrTableaccessDenied)` for `SELECT *` column visits
+    /// (`rs-native-opt`).
+    pub(crate) table_access_err_cache: Option<(String, Error)>,
     /// colMapper stores the column that must be pre-resolved, keyed by the `ColumnNameExpr`
     /// node's identity (Go: the node pointer; D09.2 spec §3 item 4): the key borrows the
     /// node from the statement's AST (`'ast`).

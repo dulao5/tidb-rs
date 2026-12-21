@@ -5073,13 +5073,6 @@ mod tests {
             Arc::new(AtomicBool::new(true)),
         );
         let (lim, tok) = srv.get_token_with_limiter().await;
-        let released_at = Arc::new(parking_lot::Mutex::new(None::<SystemTime>));
-        let released_at_clone = Arc::clone(&released_at);
-        let releaser = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            *released_at_clone.lock() = Some(SystemTime::now());
-            lim.put(tok);
-        });
 
         let (server_io, mut client_io) = tokio::io::duplex(8192);
         let drainer = tokio::spawn(async move {
@@ -5103,32 +5096,59 @@ mod tests {
         cc.set_conn(BufferedReadConn::new(server_io));
         cc.set_ctx(Some(Box::new(ctx)));
 
-        let dispatch_start = Instant::now();
+        let released_at = Arc::new(parking_lot::Mutex::new(
+            None::<(tidb_base::gostd::time::Time, Instant)>,
+        ));
+        let released_at_clone = Arc::clone(&released_at);
+        let dispatch_start_inst = Instant::now();
+        let dispatch_start_time = tidb_base::gostd::time::now();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            *released_at_clone.lock() = Some((tidb_base::gostd::time::now(), Instant::now()));
+            lim.put(tok);
+        });
+
         let mut pkt = vec![mysql::ComQuery];
         pkt.extend_from_slice(b"SELECT 1");
         cc.dispatch(&pkt).await.expect("dispatch SELECT 1");
-        let dispatch_elapsed = dispatch_start.elapsed();
+        let dispatch_elapsed = dispatch_start_inst.elapsed();
         releaser.await.expect("releaser join");
 
-        let token_released = released_at.lock().expect("token must have been released");
+        let (token_released_time, token_released_inst) = released_at
+            .lock()
+            .take()
+            .expect("token must have been released");
+        let token_released_sys = token_released_time.to_system_time();
         let se = cc
             .ctx
             .as_ref()
             .and_then(|c| c.as_tidb_session())
             .expect("TiDB session");
+        let now_time = tidb_base::gostd::time::now();
         let stmt_start_sys = se.vars().start_time.to_system_time();
-        let query_time_ns = se.vars().get_total_cost_duration();
+        let query_time_ns = se.vars().get_total_cost_duration_at(&now_time);
+        let token_wait = token_released_inst.saturating_duration_since(dispatch_start_inst);
+        let post_token_wall_ns = now_time.sub(&token_released_time);
+        let total_wall_ns = now_time.sub(&dispatch_start_time);
+        const CLOCK_SLACK_NS: i64 = 10_000_000;
         assert!(
-            dispatch_elapsed >= Duration::from_millis(75),
-            "dispatch must wait for the held admission token (elapsed={dispatch_elapsed:?})"
+            dispatch_elapsed >= Duration::from_millis(75)
+                && token_wait >= Duration::from_millis(75),
+            "dispatch must wait for the held admission token (elapsed={dispatch_elapsed:?}, token_wait={token_wait:?})"
         );
         assert!(
-            stmt_start_sys + Duration::from_millis(5) >= token_released,
-            "sessVars.StartTime ({stmt_start_sys:?}) must be taken after admission token release ({token_released:?})"
+            stmt_start_sys + Duration::from_millis(5) >= token_released_sys,
+            "sessVars.StartTime ({stmt_start_sys:?}) must be taken after admission token release ({token_released_sys:?})"
         );
+        // Machine-speed-independent bound (#1386): `parse_bytes` and `execute_stmt` both run
+        // strictly after token release, so `Query_time = (now - StartTime) + DurationParse`
+        // cannot exceed the wall time elapsed since token release (`now - token_released`) —
+        // regardless of how slow `SELECT 1` or CI runner scheduling is. If `StartTime` were
+        // sampled before token wait, `query_time_ns` would include `token_wait` (~80 ms) and
+        // exceed `post_token_wall_ns + CLOCK_SLACK_NS` by ~70 ms.
         assert!(
-            query_time_ns < 60_000_000,
-            "Query_time ({query_time_ns} ns) must exclude the 80 ms admission token wait"
+            query_time_ns <= post_token_wall_ns + CLOCK_SLACK_NS,
+            "Query_time ({query_time_ns} ns) must exclude the admission token wait (post_token_wall={post_token_wall_ns} ns, total_wall={total_wall_ns} ns, token_wait={token_wait:?})"
         );
 
         // Part B: parse duration must be counted once (via DurationParse), never doubled by an
@@ -5136,12 +5156,14 @@ mod tests {
         let ctx_mut = cc.ctx.as_deref_mut().expect("ctx");
         let (stmts, _) = ctx_mut.parse_bytes(b"SELECT 1").expect("parse");
         tokio::time::sleep(Duration::from_millis(60)).await;
+        const FAKE_PARSE_NS: i64 = 60_000_000;
         ctx_mut
             .as_tidb_session_mut()
             .expect("session")
             .vars_mut()
-            .duration_parse = 60_000_000;
-        let after_parse = SystemTime::now();
+            .duration_parse = FAKE_PARSE_NS;
+        let after_parse_time = tidb_base::gostd::time::now();
+        let after_parse_sys = after_parse_time.to_system_time();
         let stmt = stmts.into_iter().next().expect("stmt");
         let _rs = ctx_mut.execute_stmt(stmt).await.expect("execute_stmt");
         let se = cc
@@ -5149,15 +5171,23 @@ mod tests {
             .as_ref()
             .and_then(|c| c.as_tidb_session())
             .expect("session");
+        let now_after_exec = tidb_base::gostd::time::now();
         let stmt_start_after_parse = se.vars().start_time.to_system_time();
-        let total_cost_ns = se.vars().get_total_cost_duration();
+        let total_cost_ns = se.vars().get_total_cost_duration_at(&now_after_exec);
+        let exec_wall_ns = now_after_exec.sub(&after_parse_time);
         assert!(
-            stmt_start_after_parse + Duration::from_millis(5) >= after_parse,
-            "sessVars.StartTime ({stmt_start_after_parse:?}) must be taken after parse ({after_parse:?})"
+            stmt_start_after_parse + Duration::from_millis(5) >= after_parse_sys,
+            "sessVars.StartTime ({stmt_start_after_parse:?}) must be taken after parse ({after_parse_sys:?})"
         );
+        // Machine-speed-independent bound (#1386): `total_cost_ns = (now - StartTime) + DurationParse`.
+        // Since `StartTime >= after_parse_time`, `(now - StartTime) <= exec_wall_ns`, so
+        // `FAKE_PARSE_NS <= total_cost_ns <= FAKE_PARSE_NS + exec_wall_ns + CLOCK_SLACK_NS`
+        // holds regardless of runner speed, while double-counting the 60 ms parse sleep into
+        // `StartTime` would exceed the upper bound by ~50 ms.
         assert!(
-            (60_000_000..105_000_000).contains(&total_cost_ns),
-            "Query_time ({total_cost_ns} ns) must count the 60 ms parse duration once, not twice"
+            total_cost_ns >= FAKE_PARSE_NS
+                && total_cost_ns <= FAKE_PARSE_NS + exec_wall_ns + CLOCK_SLACK_NS,
+            "Query_time ({total_cost_ns} ns) must count the 60 ms parse duration once, not twice (exec_wall={exec_wall_ns} ns)"
         );
 
         drop(cc);

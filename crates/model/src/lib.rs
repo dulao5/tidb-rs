@@ -12,6 +12,7 @@
 
 mod any;
 mod bdr;
+mod col_infos;
 mod column;
 mod consts_gen;
 mod db;
@@ -29,6 +30,7 @@ mod types_gen;
 
 pub use any::AnyValue;
 pub use bdr::*;
+pub use col_infos::ColInfos;
 pub use column::{
     DefaultValueRef, find_column_info, find_column_info_by_id, gen_removing_obj_name,
     gen_unique_changing_column_name, new_extra_handle_col_info, new_extra_phys_tbl_id_col_info,

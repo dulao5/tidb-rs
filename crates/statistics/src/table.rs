@@ -597,9 +597,11 @@ impl HistColl {
     // go: HistColl.ID2UniqueID L1
     pub fn id2_unique_id(&self, columns: &[Arc<tidb_expression::Column>]) -> HistColl {
         let mut cols = BTreeMap::new();
-        for col in columns {
-            if let Some(col_hist) = self.columns.get(&col.id) {
-                cols.insert(col.unique_id, Arc::clone(col_hist));
+        if !self.columns.is_empty() {
+            for col in columns {
+                if let Some(col_hist) = self.columns.get(&col.id) {
+                    cols.insert(col.unique_id, Arc::clone(col_hist));
+                }
             }
         }
         HistColl {
@@ -623,14 +625,20 @@ impl HistColl {
         tbl_info: &TableInfo,
         columns: &[Arc<tidb_expression::Column>],
     ) -> Result<HistColl, Error> {
+        let has_mv_index = tbl_info.indices.iter().flatten().any(|idx| idx.mv_index);
         let mut new_col_hist_map = BTreeMap::new();
-        let mut col_info_id2_col: HashMap<i64, Arc<tidb_expression::Column>> =
-            HashMap::with_capacity(columns.len());
+        let mut col_info_id2_col: HashMap<i64, Arc<tidb_expression::Column>> = if has_mv_index {
+            HashMap::with_capacity(columns.len())
+        } else {
+            HashMap::new()
+        };
         let mut col_info_id2_unique_id: HashMap<i64, i64> = HashMap::with_capacity(columns.len());
         let mut unique_id2col_info_id: BTreeMap<i64, i64> = BTreeMap::new();
         let mut idx_id2idx_info: HashMap<i64, &Arc<IndexInfo>> = HashMap::new();
         for col in columns {
-            col_info_id2_col.insert(col.id, Arc::clone(col));
+            if has_mv_index {
+                col_info_id2_col.insert(col.id, Arc::clone(col));
+            }
             col_info_id2_unique_id.insert(col.id, col.unique_id);
             unique_id2col_info_id.insert(col.unique_id, col.id);
         }

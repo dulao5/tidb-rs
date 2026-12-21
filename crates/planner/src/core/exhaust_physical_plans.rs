@@ -1754,7 +1754,7 @@ fn construct_inner_table_scan_task(
             pruning_conds: ds.all_conds.clone(),
             partition_names: ds.partition_names.clone(),
             columns: ds.tbl_cols.clone(),
-            column_names: ds.output_names(&ctx.arena).clone(),
+            column_names: ds.part_column_names(&ctx.arena),
         });
         cop_task.phys_plan_part_info = Some(Arc::clone(&part_info));
         ts.plan_part_info = Some(part_info);
@@ -2085,7 +2085,7 @@ fn construct_inner_index_scan_task(
             pruning_conds: ds.all_conds.clone(),
             partition_names: ds.partition_names.clone(),
             columns: ds.tbl_cols.clone(),
-            column_names: ds.output_names(&ctx.arena).clone(),
+            column_names: ds.part_column_names(&ctx.arena),
         }));
         if !path.is_single_scan {
             // On this way, it's double read case.

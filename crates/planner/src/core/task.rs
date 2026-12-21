@@ -2381,13 +2381,16 @@ fn attach2_task_hash_agg(
 pub fn try_expand_virtual_column(p: &mut PhysicalPlanRef) {
     if p.kind() == PhysicalKind::TableScan {
         let ts = downcast_mut::<PhysicalTableScan>(p);
+        if !ts.schema().columns.iter().any(|c| c.virtual_expr.is_some()) {
+            return;
+        }
         let table = Arc::clone(&ts.table);
         let mut schema = ts.schema().clone_schema();
-        ts.columns = expand_virtual_column(
+        ts.columns = tidb_model::ColInfos::from(expand_virtual_column(
             &ts.columns,
             &mut schema,
             table.columns.as_deref().unwrap_or(&[]),
-        );
+        ));
         ts.set_schema(schema);
         return;
     }
@@ -2625,7 +2628,7 @@ mod tests {
             };
             let mut tbl_scan = PhysicalTableScan {
                 table: Arc::clone(&tbl),
-                columns: tbl.columns.clone().unwrap(),
+                columns: tbl.columns.clone().unwrap().into(),
                 ..PhysicalTableScan::default()
             }
             .init(&ctx, 0);

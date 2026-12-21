@@ -69,7 +69,6 @@ use crate::property::{
 };
 use crate::util::fixcontrol;
 use crate::util::handle_cols::new_int_handle_cols;
-use crate::util::misc::clone_col_infos;
 use crate::util::optimizetrace::{PhysicalOptimizeOp, new_default_plan_cost_option};
 use crate::util::path::{Col2Len, compare_col2_len, extract_col2_len};
 use crate::util::{AccessPath, ByItems};
@@ -2679,7 +2678,7 @@ fn convert_to_index_merge_scan(
         pruning_conds,
         partition_names: ds.partition_names.clone(),
         columns: ds.tbl_cols.clone(),
-        column_names: ds.output_names(&ctx.arena).clone(),
+        column_names: ds.part_column_names(&ctx.arena),
     }));
 
     let advisory_prop = if candidate.match_with_advisory_sort_items {
@@ -2970,7 +2969,7 @@ fn overwrite_partial_table_scan_schema(
         expr_cols.push(col);
     }
     ts.sp.set_schema(Some(new_schema(expr_cols)));
-    ts.columns = info_cols;
+    ts.columns = tidb_model::ColInfos::from(info_cols);
 }
 
 /// setIndexMergeTableScanHandleCols set the handle columns of the table scan.
@@ -3005,7 +3004,7 @@ fn build_index_merge_table_scan(
 ) -> Result<(PhysicalPlanRef, Vec<ExprRef>, bool), Error> {
     let mut ts = PhysicalTableScan {
         table: Arc::clone(&ds.table_info),
-        columns: clone_col_infos(&ds.columns),
+        columns: ds.columns.clone(),
         table_as_name: ds.table_as_name.clone(),
         db_name: ds.db_name.clone(),
         is_partition: ds.partition_def_idx.is_some(),
@@ -3240,12 +3239,12 @@ fn convert_to_index_scan(
         pruning_conds,
         partition_names: ds.partition_names.clone(),
         columns: ds.tbl_cols.clone(),
-        column_names: ds.output_names(&ctx.arena).clone(),
+        column_names: ds.part_column_names(&ctx.arena),
     }));
     let mut ts: Option<PhysicalTableScan> = if !path.is_single_scan {
         // On this way, it's double read case.
         let mut ts = PhysicalTableScan {
-            columns: clone_col_infos(&ds.columns),
+            columns: ds.columns.clone(),
             table: Arc::clone(&is.table),
             table_as_name: ds.table_as_name.clone(),
             db_name: ds.db_name.clone(),
@@ -3726,7 +3725,7 @@ fn get_original_physical_index_scan(
         table: Arc::clone(&ds.table_info),
         table_as_name: ds.table_as_name.clone(),
         db_name: ds.db_name.clone(),
-        columns: clone_col_infos(&ds.columns),
+        columns: ds.columns.clone(),
         index: Arc::clone(&idx),
         idx_cols: path.idx_cols.clone(),
         idx_col_lens: path.idx_col_lens.clone(),
@@ -4121,7 +4120,7 @@ fn convert_to_table_scan(
         pruning_conds,
         partition_names: ds.partition_names.clone(),
         columns: ds.tbl_cols.clone(),
-        column_names: ds.output_names(&ctx.arena).clone(),
+        column_names: ds.part_column_names(&ctx.arena),
     });
     cop_task.phys_plan_part_info = Some(Arc::clone(&part_info));
     ts.plan_part_info = Some(part_info);
@@ -4200,7 +4199,7 @@ fn convert_to_point_get(
         tbl_info: Arc::clone(&ds.table_info),
         output_names: ds.output_names(&ctx.arena).clone(),
         lock_wait_time: ctx.vars.lock_wait_timeout,
-        columns: ds.columns.clone(),
+        columns: ds.columns.to_vec(),
         ..Default::default()
     }
     .init(
@@ -4224,7 +4223,7 @@ fn convert_to_point_get(
                 .expect("the int handle column"),
         );
         point_get_plan.unsigned_handle = has_unsigned_flag(handle_col.ret_type.get_flag());
-        point_get_plan.access_cols = ds.tbl_cols.clone();
+        point_get_plan.access_cols = ds.tbl_cols.to_vec();
         let mut found = false;
         for c in &ds.columns {
             if c.id == handle_col.id {
@@ -4248,7 +4247,7 @@ fn convert_to_point_get(
         if candidate.path.is_single_scan {
             point_get_plan.access_cols = candidate.path.idx_cols.clone();
         } else {
-            point_get_plan.access_cols = ds.tbl_cols.clone();
+            point_get_plan.access_cols = ds.tbl_cols.to_vec();
         }
         // Add index condition to table plan now.
         if candidate.path.index_filters.len() + candidate.path.table_filters.len() > 0 {
@@ -4308,7 +4307,7 @@ fn convert_to_batch_point_get(
         access_conditions: candidate.path.access_conds.clone(),
         tbl_info: Arc::clone(&ds.table_info),
         keep_order: !prop.is_sort_item_empty(),
-        columns: ds.columns.clone(),
+        columns: ds.columns.to_vec(),
         partition_names: ds.partition_names.clone(),
         ..Default::default()
     };
@@ -4328,7 +4327,7 @@ fn convert_to_batch_point_get(
                 .handles
                 .push(Handle::Int(IntHandle(ran.low_val[0].get_int64())));
         }
-        batch_point_get_plan.access_cols = ds.tbl_cols.clone();
+        batch_point_get_plan.access_cols = ds.tbl_cols.to_vec();
         let handle_col_id = ds
             .handle_cols
             .as_ref()
@@ -4365,7 +4364,7 @@ fn convert_to_batch_point_get(
         if candidate.path.is_single_scan {
             batch_point_get_plan.access_cols = candidate.path.idx_cols.clone();
         } else {
-            batch_point_get_plan.access_cols = ds.tbl_cols.clone();
+            batch_point_get_plan.access_cols = ds.tbl_cols.to_vec();
         }
         // Add index condition to table plan now.
         if candidate.path.index_filters.len() + candidate.path.table_filters.len() > 0 {
