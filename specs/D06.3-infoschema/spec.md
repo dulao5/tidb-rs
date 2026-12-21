@@ -2,7 +2,7 @@
 
 块 D06.3（ROADMAP P2 L3）：`pkg/infoschema` 的 `builder.go`、`builder_misc.go`、`bundle_builder.go`、`infoschema.go`、`infoschema_v2.go`、`cache.go`、`sieve.go`、`internal/sizer.go`，以及 `pkg/infoschema/context`。crate `tidb-infoschema`（N0 rank 9，与 D06.2、D06.4、D06.6 同一个 crate），模块在 crate 根下：`builder`、`builder_misc`、`bundle_builder`、`infoschema`、`infoschema_v2`、`sieve`、`context`、`error`。
 
-状态：第 2 部分进行中（VS1-17）：`InfoCache`（T8，§10）完成；规划器用的表查找（§11）以窄接口 `InfoSchemaLookup` 先接通，完整的 `InfoSchema` trait（T9）未做。第 1 部分，分两个 PR：**1a**（本 spec、例外 A3 的设计、`Data` 与 `InfoSchemaV2` 的读取、SIEVE、边界桩，converge 120/270）和 **1b**（builder、`ApplyDiff`、govec 回放，converge 184/270）。§5.6 的四项 2026-11-14 已确认（协调人 Maya：1–3 是例外 A3 内的工程选择，4 来自负责人"v1 是技术债"的决定）；§6 的 N11 钩子保持默认关闭，等 N11 D7。
+状态：第 2 部分收口与 `#560` 性能专项见 [`part2-560-spec.md`](./part2-560-spec.md)。当前 `converge.py` 已匹配 `202/270`（Part 1 184 个 + `cache.rs` 16/16 含 `gc_old_version` + `init` + `TableIsView`），剩余 24 个 Part 2 函数（23 移植 + 1 划 `X`）与 2 个 `blocked-by:D06.3` 桩（`try_lock_mdl_inner`、`not_resident`）在 S2 消除并收口 `D06.3`。第 1 部分，分两个 PR：**1a**（本 spec、例外 A3 的设计、`Data` 与 `InfoSchemaV2` 的读取、SIEVE、边界桩，converge 120/270）和 **1b**（builder、`ApplyDiff`、govec 回放，converge 184/270）。§5.6 的四项 2026-11-14 已确认（协调人 Maya：1–3 是例外 A3 内的工程选择，4 来自负责人"v1 是技术债"的决定）；§6 的 N11 钩子保持默认关闭，等 N11 D7。
 
 ## 1. 范围
 

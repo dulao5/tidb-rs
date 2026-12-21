@@ -1,6 +1,6 @@
 # D06.3：tasks
 
-状态截至 2026-11-15。
+状态截至 2026-12-21。Part 2 收口与 `#560` 详情见 [`part2-560-spec.md`](./part2-560-spec.md)。
 
 | # | 任务 | 完成条件 | 状态 |
 |---|---|---|---|
@@ -11,6 +11,7 @@
 | T5 | `builder`、`builder_misc`、`bundle_builder`（PR 1b）、`infoschema`（misc，PR 1a） | govec 回放一致 | 完成 |
 | T6 | govec `infoschema` 领域与 Rust 回放（PR 1b），种子 1–8，反证 | 全部一致；豁免表理由合规 | 完成 |
 | T7 | amd64 向量：取 tracker#73 的 CI artifact | x86_64 CI 通过 | 完成 |
-| T8 | 第 2 部分：`InfoCache`（spec §10） | converge +16 | 完成（VS1-17，评审中）：15/16 + `gcOldVersion` 桩 |
-| T9 | 第 2 部分：`InfoSchema` trait、`SessionTables`、`SessionExtendedInfoSchema`、接口辅助函数、`init` | converge +26 | 部分：规划器用窄接口 `InfoSchemaLookup` 和同步查找（spec §11），完整 trait 未做 |
+| T8 | 第 2 部分：`InfoCache`（spec §10） | converge 16/16（含 `gc_old_version`） | 完成（`cache.rs` 16/16，含 `gc_old_version`） |
+| T9 | 第 2 部分：Part 2 收口（S2）：`SessionTables`（10）、`SessionExtendedInfoSchema`（8 + 1 `X`）、5 个接口辅助函数、消除 2 个 `D06.3` 桩（`try_lock_mdl_inner`、`not_resident`）、更新 `govec` | `DetachTemporaryTableInfoSchema` 移入 `X` 后 converge 225/269 + 44 豁免，0 桩，写入 `blocks_done.tsv` | 进行中（`init` + `TableIsView` 已完成，合计 202/270；其余见 `part2-560-spec.md` S2） |
 | T10 | 第 2 部分：混合集群测试、N11 表级检查（随 D06.5） | — | 未开始 |
+| T11 | `#560`（`rs-native-opt`）：S1 700k 基准、S3 SIEVE/GC 停顿消除、S4 紧凑 A3 索引、S5 两阶段扫描与分批重载 | S1 前后数据达标且 `govec_infoschema` 全绿 | 规划完成（见 `part2-560-spec.md` S1、S3–S5） |

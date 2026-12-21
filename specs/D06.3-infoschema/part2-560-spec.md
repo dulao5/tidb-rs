@@ -1,0 +1,444 @@
+# D06.3 InfoSchema v2 Part 2 与 `#560`（700k 表内存、加载与 p99 性能）：spec
+
+状态：待审定（`2026-12-21`）。本文档承接 [`spec.md`](./spec.md)（Part 1 与 `InfoCache` / 规划器同步查找基础），统一定义：
+
+1. **D06.3 Part 2 收口范围**（S2）：剩余 24 个函数（23 个移植 + 1 个豁免为 `X`）、消除全部 2 个 `blocked-by:D06.3` 临时桩（含高优先级预加载表防驱逐 `PreloadedInfoSchema`）、更新 `govec` `infoschema` 领域，并立即将 `D06.3` 写入 `data/blocks_done.tsv` 收口（不等待 `#560` 性能切片）。
+2. **`#560` 700k 表 InfoSchema v2 性能专项**（S1、S3–S5）：遵循“先实测、再优化”原则，建立 Go TiDB `v8.5.8` 与 `tidb-rs` 同口径可复现 100k / 300k / 700k 表基准（S1），再以 3 个独立 `rs-native-opt` 切片分别消除 p99 停顿悬崖（S3）、压缩索引布局与热路径零分配（S4）、加速全量扫描与非饿死分批重载（S5）。
+
+所属 crate：`tidb-infoschema`（N0 rank 9）、`tidb-domain`、`tidb-sessiontxn`、`tidb-planner`、`tidb-executor`、`tidb-session`、`poc-session`（严格遵守 `layers.toml` 分层秩次，不引入反向依赖）。基准源码：TiDB `v8.5.8`（Go 路径默认相对于 `pkg/`）。
+
+> **估算声明**：本文中所有在 S1 基准实测之前根据源码结构体字段与容器开销推算的内存字节数、分配次数、锁持有时间与容量占比，均显式标注为**估计（基于源码结构推算，待 S1 基准实测验证）**，不作为实测结论。
+
+> **`#560` PR 标记约定**：所有 `#560` 性能切片（S3–S5）PR 必须携带标签 `rs-native-opt`，并在 PR 正文注明 `not a Go port / 不对应 Go 实现`；每个切片 PR 必须附 S1 同口径前后对照基准数据，并通过全量 `govec_infoschema`（220 场景 + 种子 1–8）与 Go/Rust 语义等价测试。
+
+---
+
+## 1. D06.3 精确账本与收口边界
+
+### 1.1 函数统计（总计 270 个）
+
+基于 `scripts/converge.py --block D06.3` 与 `tidb-rs-tracker/data/func_blocks.tsv` 核对（295 个中 25 个已归 `X`）：
+
+| 类别 | 数量 | 说明与位置 |
+|---|--:|---|
+| 已匹配（`converge.py`） | **202** | Part 1（184 个：PR 1a 120 + PR 1b 64）+ `cache.rs`（16 个，含 `InfoCache.gcOldVersion` 已完成，`crates/infoschema/src/cache.rs:449`）+ `init`（1 个，`crates/infoschema/src/infoschema.rs:195`）+ `TableIsView`（1 个，`crates/planner/src/core/plan_cache_utils.rs:117`） |
+| 永久豁免 | **44** | v1（42 个，负责人 `2026-11-14` 决定，见 [`spec.md`](./spec.md) §1.2）+ `internal/sizer.go` 的 `Sizeof`、`sizeOf`（2 个，A3，见 [`spec.md`](./spec.md) §5.3） |
+| Part 2 待移植 | **23** | 全部位于 `pkg/infoschema/infoschema.go`（§1.2），对 D06.2 / D06.4 / D06.5 / D06.6 **零未满足依赖** |
+| Part 2 划为 `X` | **1** | `SessionExtendedInfoSchema.DetachTemporaryTableInfoSchema`（`pkg/infoschema/infoschema.go:915`） |
+| **合计** | **270** | `202 + 44 + 23 + 1 = 270`（`missing 66` 另不含缺少文件的 `sizer.go` 2 个） |
+
+### 1.2 剩余 24 个 Part 2 函数全量清单
+
+| Go 符号（`pkg/infoschema/infoschema.go`） | 行号 | 处理方式 | 目标与说明 |
+|---|--:|---|---|
+| `NewSessionTables` | 705 | 移植 | `crates/infoschema/src/infoschema.rs`：构造空 `SessionTables` |
+| `SessionTables.TableByName` | 713 | 移植 | 按 `schema.l` / `table.l` 查找 |
+| `SessionTables.TableExists` | 723 | 移植 | 委托 `TableByName` |
+| `SessionTables.TableByID` | 729 | 移植 | 按 `idx2table[id]` 查找 |
+| `SessionTables.AddTable` | 735 | 移植 | `ensure_schema` + 重名/重 ID 返回 `ErrTableExists` + `debug_assert_eq!(db.id, tbl.meta().dbid)` |
+| `SessionTables.RemoveTable` | 754 | 移植 | 删除表与 `idx2table`，空库时删除 `schema_map` 条目 |
+| `SessionTables.Count` | 774 | 移植 | 返回 `idx2table.len()` |
+| `SessionTables.SchemaByID` | 779 | 移植 | 遍历 `schema_map` 匹配 `db_info.id == id`（按 M-MAPORDER 确定性序或 `BTreeMap`） |
+| `SessionTables.ensureSchema` | 789 | 移植 | 不存在时创建 `SchemaTables` |
+| `SessionTables.schemaTables` | 799 | 移植 | 返回对应库的可变/不可变引用 |
+| `SessionExtendedInfoSchema.TableByName` | 822 | 移植 | 优先级：`local_temporary_tables` → `mdl_tables` → `base` |
+| `SessionExtendedInfoSchema.TableInfoByName` | 839 | 移植 | 委托 `TableByName` + `get_table_info` |
+| `SessionExtendedInfoSchema.TableInfoByID` | 845 | 移植 | 委托 `TableByID` + `get_table_info` |
+| `SessionExtendedInfoSchema.FindTableInfoByPartitionID` | 851 | 移植 | 委托 `FindTableByPartitionID` + `get_table_info` |
+| `SessionExtendedInfoSchema.TableByID` | 859 | 移植 | 先查 `table_id_is_valid(id)`，优先级同 `TableByName` |
+| `SessionExtendedInfoSchema.SchemaByID` | 880 | 移植 | 优先级同上（即使原库已删除仍返回保留的过期 `DBInfo`） |
+| `SessionExtendedInfoSchema.UpdateTableInfo` | 898 | 移植 | 懒初始化 `mdl_tables` 并调用 `add_table(db, tbl)`（经内部可变性，§2.1） |
+| `SessionExtendedInfoSchema.HasTemporaryTable` | 910 | 移植 | `local_temporary_tables.count() > 0 \|\| base.has_temporary_table()` |
+| `SessionExtendedInfoSchema.DetachTemporaryTableInfoSchema` | 915 | **`X`（永久）** | Go `v8.5.8` 唯一调用方为 `pkg/table/temptable/infoschema.go:44`（`DetachLocalTemporaryTableInfoSchema`）；`pkg/table/temptable` 在 D06.4 收口时已整体划为 `X`（只读节点无本地临时表写路径/分离语义） |
+| `TableIsSequence` | 255 | 移植 | 调用 `TableByName` 并返回 `tbl.meta().is_sequence()`（出错返 `false`） |
+| `SchemaByTable` | 291 | 移植 | 含 `dbid <= 0` 时回退 `TableByID(table_info.id)` 再取 `SchemaByID(tbl.meta().dbid)`（§2.2） |
+| `AllSchemaNames` | 392 | 移植 | 调用 `is.all_schema_names()` 提取每个 `CIStr.o` |
+| `GetSequenceByName` | 473 | 移植 | 读侧 `SequenceTable` trait（仅 `LASTVAL` / `get_sequence_id`；`NEXTVAL` / `SETVAL` 维持 `X`，§2.2） |
+| `FindTableByTblOrPartID` | 927 | 移植 | 先查 `TableByID`，未命中再查 `FindTableByPartitionID` |
+
+### 1.3 待消除的 2 个 `blocked-by:D06.3` 桩与收口边界
+
+`tidb-rs-tracker/data/stubs.tsv` 中当前仅存 **2** 个 `D06.3` 临时桩：
+
+1. **`crates/planner/src/core/preprocess.rs:try_lock_mdl_inner`**（定义 `:1553`，桩在 `:1640-1645`）：因缺少 `SessionExtendedInfoSchema.UpdateTableInfo` 而在事务快照与 domain 表定义不一致时返回 `blocked("D06.3", ...)`。S2 完成后彻底消除（§2.1）。
+2. **`crates/planner/src/core/plan_cache_utils.rs:not_resident`**（定义 `:137`，调用点 `:151, :162, :172, :182`）：因同步规划阶段表未命中 SIEVE 缓存时返回 `blocked("D06.3", ...)`。S2 通过语句级表引用钉住（`PreloadedInfoSchema`）+ 异步边界回填重试彻底消除（§2.3）。
+
+> **非 D06.3 归属说明**：`crates/infoschema/src/infoschema_v2.rs:2391` 中 `apply_recover_schema` 的 `Mutator.ListSimpleTables` 桩归属 `D06.2`（Part 2），不计入 `D06.3`。
+
+**块收口边界**：**S2 合入后**（0 个 `D06.3` 桩、`DetachTemporaryTableInfoSchema` 划入 `X` 后 `converge.py` 达成 `225/269` 移植 + `44` 永久豁免（合计覆盖原 `270` 个函数中非 `X` 的 `269` 个）、`govec_infoschema` 更新并通过），立即在 `tidb-rs-tracker/data/blocks_done.tsv` 关闭 `D06.3`，**不等待 `#560` 性能切片 S3–S5**。
+
+---
+
+## 2. S2 设计：Part 2 正确性、钉住预加载表与 D06.3 收口
+
+### 2.1 `SessionTables`、`SessionExtendedInfoSchema` 与 `try_lock_mdl_inner` 接线
+
+#### 内部可变性与接口适配
+
+Go 的 `SessionExtendedInfoSchema.UpdateTableInfo` 通过指针接收者原地懒初始化并写入 `MdlTables`。Rust 规划器侧持有的是共享不可变引用 `&dyn InfoSchemaLookup`（`crates/planner/src/core/preprocess.rs:1557`），且当前 `tidb_sessiontxn::sctx::InfoSchemaRef` 与 `tidb_executor::glue::InfoSchemaRef` 均为具体类型 `Arc<InfoSchemaV2>`。为保持最小侵入且符合 Rust 借用安全与 N3/M-LOCK 约束：
+
+```rust
+pub struct SessionTables {
+    schema_map: BTreeMap<String, SchemaTables>, // BTreeMap 保障确定性遍历序（M-MAPORDER）
+    idx2table: HashMap<i64, TableRef>,
+}
+
+pub struct SessionExtendedInfoSchema {
+    base: Arc<dyn InfoSchema>, // 生产路径包裹 InfoSchemaV2（或经 PreloadedInfoSchema 叠层）
+    local_temporary_tables: RwLock<Option<SessionTables>>, // 只读栈生产为 None；单测/govec 可注入
+    mdl_tables: RwLock<Option<SessionTables>>,
+}
+```
+
+- **锁约定（M-LOCK）**：`local_temporary_tables` 与 `mdl_tables` 使用 `parking_lot::RwLock`，绝不跨 `await` 持锁；读方法（`table_by_name` / `table_by_id` / `schema_by_id`）仅短持读锁查内存 map，不阻塞 `base`；`update_table_info(&self, db: Arc<DBInfo>, tbl: TableRef) -> Result<(), Error>` 在写锁内 `get_or_insert_with(SessionTables::new)` 并调用 `add_table(db, tbl)`。
+- **注意 `base` 的同步/异步分离**：`crates/infoschema/src/infoschema.rs` 新增面向内存与异步双端清晰的 `InfoSchema` / `SessionInfoSchema` trait（满足 `Send + Sync`），同步规划路径继续经 `InfoSchemaLookup`（`crates/planner/src/core/plan_cache_utils.rs:52`）零阻塞调用：
+  - 在 `InfoSchemaLookup` 上增加可选方法（默认返回 `Err` / `None`）：`fn update_table_info(&self, _db: Arc<DBInfo>, _tbl: TableRef) -> Result<(), Error>`，仅 `SessionExtendedInfoSchema` 覆写并写入 `mdl_tables`；或者在 `SessionExtendedInfoSchema` 的 `InfoSchemaLookup` 实现中直接共享 `Arc<RwLock<Option<SessionTables>>>`，使得 `snapshot()` 返回的新 `Arc<dyn InfoSchemaLookup>` 与原事务会话共享同一份 `mdl_tables`——这样同一事务后续语句自动看到已通过 MDL 锁更新的最新表定义，与 Go 语义一致！
+  - `crates/infoschema/src/infoschema.rs` 中 `SessionTables` 的 `SchemaByID` 遍历使用 `BTreeMap`（确定性顺序，M-MAPORDER）。
+- **与 `GetTxnInfoSchema` / `GetDomainInfoSchema` 的接线**：
+  - `crates/sessiontxn/src/isolation/base.rs:210,785`（`get_txn_info_schema_base` / `get_txn_info_schema`）
+  - `crates/session/src/txnmanager.rs:115`（`TxnManager::get_txn_info_schema`）
+  - `crates/session/src/session.rs:1406`（`SessCtx::get_domain_info_schema`）
+  - 在不一次性改写所有仍要求 `Arc<InfoSchemaV2>` 的下游执行器调用点的前提下，为事务上下文提供惰性绑定的 `mdl_tables: Arc<RwLock<Option<SessionTables>>>`（随事务开启/重置清空，随 `SessionExtendedInfoSchema` 共享），同时保持 `base_v2(&self) -> Arc<InfoSchemaV2>` 访问器供需要底层 `InfoSchemaV2` 快照的 `executor` 与 `downcast` 路径使用（例如 `crates/session/src/session.rs:1419-1423`）。
+  - 在 `crates/planner/src/core/preprocess.rs:1634-1646`：当 `!same_table` 时，从 `domain_is.schema_by_id(tbl.dbid)`（或 `domain_accessor` 补充 `latest_schema_by_id`；若 `db` 缺失按 Go 报错）取出 `Arc<DBInfo>`，复用 `domain_is.full_table_by_name` 或 `table_from_meta` 构造 `TableRef`，调用 `is.update_table_info(db, tbl_ref)?`（若 `mdl_tables` 中同表已存在则返回 `ErrTableExists`，与 Go `AddTable` 一致），彻底移除 `blocked-by:D06.3` 桩！
+  - 在 `crates/poc/session/src/router/mod.rs:2688-2699`：移除注释及逻辑中针对 `D06.3` `UpdateTableInfo` 的特判说明（保留对其他非 `D06.3` 块 `AS OF` 边界错误的通用转发，避免误伤其他块），并补测 `PREPARE ... AS OF` 跨 schema 变更场景在新栈正常通过。
+
+> **实现核查点**：`try_lock_mdl_inner`（`preprocess.rs:1630-1632`）在 `tbl.revision != table_info.revision && !vars.is_pessimistic_read_consistency()` 时会调用 `check_table_change` 并可能返回一个隐藏了新索引的副本 `tbl`。传给 `update_table_info` 的 `TableRef` 必须使用 `check_table_change` 返回后的 `tbl`（而非原始 `domain` 表），与 Go 语义一致。若原 `domain_is` 返回的 `TableRef` 底层 `meta` 与副本指针不同，则用副本 `Arc<TableInfo>` 经 `table_from_meta`（或 `mock_table_from_meta`）构建新 `TableRef` 存入 `mdl_tables`，严禁修改共享 `Arc<TableInfo>`（N13）。
+
+### 2.2 5 个接口辅助函数与只读 `SequenceTable`
+
+1. **`SchemaByTable(is, table_info)`**（`pkg/infoschema/infoschema.go:291`）：
+   - `table_info == None` → `None`；
+   - `table_info.dbid > 0` → `is.schema_by_id(table_info.dbid)`；
+   - `table_info.dbid <= 0` → **回退路径**：先调用 `is.table_by_id(table_info.id)` 取表对象，若命中再调用 `is.schema_by_id(tbl.meta().dbid)`（`async` 版本用于 `InfoSchemaV2` 异步查找，同步规划接口继续复用 `InfoSchemaLookup`）。
+2. **`AllSchemaNames(is)`**（`:392`）：调用 `is.all_schema_names()` 并收集 `CIStr.o` 为 `Vec<String>`。
+3. **`FindTableByTblOrPartID(is, id)`**（`:927`）：先 `is.table_by_id(id)`；命中返回 `(Some(tbl), None)`；未命中则调用 `is.find_table_by_partition_id(id)` 返回 `(tbl, part_def)`。
+4. **`TableIsSequence(is, schema, table)`**（`:255`）：调用 `is.table_by_name(schema, table)`；成功返回 `tbl.meta().is_sequence()`，错误返回 `false`。
+5. **`GetSequenceByName(is, schema, sequence)`**（`:473`）：
+   - 在 `crates/infoschema/src/table/mod.rs`（或 `infoschema.rs`）定义只读 **`SequenceTable` trait**（仅含 `fn get_sequence_id(&self) -> i64;`），并为 `TableCommon`（或 `Table` 的 `as_sequence_table(&self) -> Option<&dyn SequenceTable>`）实现；`NEXTVAL` / `SETVAL` / `GetSequenceBaseEndRound` 维持 `X`（见 `crates/infoschema/src/tables/mod.rs:66-72`）。
+   - `GetSequenceByName` 调 `is.table_by_name(schema, sequence)`；若 `!tbl.meta().is_sequence()` 返回 `ErrWrongObject.gen_with_stack_by_args(schema, sequence, "SEQUENCE")`；否则返回 `Arc<dyn SequenceTable>`（如 `Arc<dyn Table>` 视图或包装）。
+   - 若未来 `crates/infoschema/src/infoschema.rs:init` 需接线 `util.GetSequenceByName` 钩子，仅在存在真实调用方时接入（避免空钩子）。
+
+### 2.3 最高正确性优先级：语句级预加载表钉住（消除 `not_resident`）
+
+#### 根因
+
+在 700k 表 + 较紧 `tidb_schema_cache_size`（或高并发 DDL/扫描驱逐）下，`load_stmt_tables`（`crates/session/src/session.rs:396`）当前通过 `is.table_by_name(...)` 把表加载进 SIEVE 后**立即丢弃返回的 `TableRef`**。在 `load_stmt_tables().await` 返回到同步规划器调用 `table_by_name_resident` / `table_by_id_resident` 的窗口期内，其他并发语句可能将刚加载的表从 SIEVE 驱逐，导致规划器命中 `not_resident()`（`crates/planner/src/core/plan_cache_utils.rs:137`）并误报 **`1235 blocked-by:D06.3`**！
+
+#### 设计：通用 `PreloadedInfoSchema` + 异步边界补洞重试
+
+将现有的视图专用 `PreloadedViewIS`（`crates/executor/src/infoschema_reader.rs:3932`）上提并泛化为共享的 **`PreloadedInfoSchema`**（置于 `crates/planner/src/core/plan_cache_utils.rs` 或 `crates/infoschema`，供 `session` / `planner` / `executor` 复用，消除重复实现）：
+
+```rust
+#[derive(Clone, Default)]
+pub struct PinnedTables {
+    /// `(schema.l, table.l) -> TableRef`
+    pub by_name: HashMap<(String, String), TableRef>,
+    /// `table_id -> TableRef`
+    pub by_id: HashMap<i64, TableRef>,
+    /// `partition_id -> TableRef`（从被预加载分区表的 PartitionInfo 展开，保障 find_table_by_tbl_or_part_id 永不 miss）
+    pub by_part_id: HashMap<i64, TableRef>,
+}
+
+pub struct PreloadedInfoSchema {
+    inner: Arc<dyn InfoSchemaLookup>,
+    pinned: Arc<PinnedTables>,
+}
+```
+
+1. **叠层顺序（严格不可颠倒）**：
+   `SessionExtendedInfoSchema`（`local_temporary_tables` → `mdl_tables`）→ `PreloadedInfoSchema`（`pinned`）→ `InfoSchemaV2`（SIEVE）。
+   - `SessionExtendedInfoSchema` 永远优先于 `PreloadedInfoSchema`，确保 `UpdateTableInfo` 写入的新版表定义不会被语句预加载的旧 `TableRef` 遮蔽。
+   - `PreloadedInfoSchema::snapshot()` 仅 `Arc::clone(&self.pinned)` 与 `self.inner.snapshot()`，零 map 复制。
+   - `PreloadedInfoSchema` **严格限定在语句作用域内**：在 `ExecuteStmt` / `PrepareStmt` / `router::prepare_cacheability` 编译结束（含错误/取消）后经 RAII guard 释放，绝不滞留在 `Session` 或跨语句持有已 DROP 的表对象（防止内存泄漏）。
+2. **`load_stmt_tables` / `load_stmt_tables_into` 返回并钉住 `TableRef`**：
+   - 收集范围不变（主表、CTE 尝试、`EXECUTE` 解包、`PREPARE` 预解析、递归视图内表，以及 `live_domain_is` 的版本偏差表），但将 `is.table_by_name` 成功返回的每一个 `TableRef` 写入对应版本 `schema_meta_version` 的 `PinnedTables`（同时登记 `by_name`、`by_id` 及 `partition.definitions` 中的所有 `by_part_id`）。
+   - 对 `live_domain_is`（`crates/session/src/session.rs:485-495`）单独保存 `domain_pinned: Arc<PinnedTables>`，供 `try_lock_mdl_inner` 查最新 domain 表时使用，杜绝紧 SIEVE 下 MDL 回退路径的驱逐 miss。
+   - 对于 `load_tables` 中 `is_incompatible_metadata(&err)`（Layer 3 `1105`），仍立刻透传错误；对于 `ErrTableNotExists`，不写入 `pinned`（留给规划器报 `1146`）。
+3. **残余未命中（Residual Miss）的异步边界处理（彻底删除 `blocked("D06.3")`）**：
+   - 将 `crates/planner/src/core/plan_cache_utils.rs:137` 的 `not_resident()` 替换为**非 `blocked` 的内部重试哨兵错误** `ErrTableNotResident`（携带缺失目标是 `ByName(schema, table)` 还是 `ById(table_id)` 及 `schema_version`），**严禁再调用 `blocked("D06.3", ...)`**。
+   - 保持 `incompatible_error_by_name` / `incompatible_error_by_id`（D06.5 Layer 3 `1105`）和 `ErrTableNotExists`（`1146`）优先级高于 `ErrTableNotResident`。
+   - 异步会话边界（`ExecuteStmt`、`PrepareStmt`、`router::prepare_cacheability`，复用 `handle_sieve_miss_retry` `crates/session/src/session.rs:953`）捕获 `ErrTableNotResident` 后：异步调 `is.table_by_name` / `is.table_by_id_checked` 加载该表（带 `refill=true` 选项），**将返回的 `TableRef` 直接插入当前语句的 `PinnedTables`**，再重试同步规划（上限 `MAX_SIEVE_MISS_RETRIES`）。
+   - 如此保证：**无论 SIEVE 容量缩到多小（甚至 1 个条目）或并发驱逐多剧烈，只要 TiKV 中表存在且兼容，规划器绝不会因为 SIEVE 驱逐而返回 `1235` 错误！**
+
+### 2.4 `govec` 更新与 D06.3 收口验证清单
+
+1. **tracker `govec/domains/infoschema.go`**：
+   - 将已移植的 Part 2 函数（`SessionTables` 10 个、`SessionExtendedInfoSchema` 8 个、5 个接口辅助函数）从 `Exempt` 中移出并加入生成场景（覆盖：`SessionTables` 增删查计数/空库清理/过期 `DBInfo` 保留；`SessionExtendedInfoSchema` 三层优先级、无效 tableID、`UpdateTableInfo` 懒初始化与重复添加报错、`HasTemporaryTable`；`SchemaByTable` 的 `dbid <= 0` 回退；`FindTableByTblOrPartID`；`TableIsSequence`；`AllSchemaNames`）。
+   - 清理过期条目：`TableIsView`、`init`、`InfoCache` 中已完成项与 `cache.rs` 覆盖范围保持准确；`DetachTemporaryTableInfoSchema` 明确标为 `X`（理由：唯一调用方 `pkg/table/temptable/infoschema.go:44` 已在 D06.4 收口时划为 `X`）。
+   - `GetSequenceByName` 若因 `util.SequenceTable` 写侧方法无法构造完整 Go mock，在测试中仅验证读侧 `get_sequence_id` 与非 sequence 返回 `ErrWrongObject` 并在 `Exempt` 注明。
+2. **收口检查**：
+   - `scripts/converge.py --block D06.3`：`DetachTemporaryTableInfoSchema` 移入 `X` 后为 `225/269` 移植 + `44` 永久豁免（42 v1 + 2 `sizer.go`），`0` 缺失、`0` 多余、`0` 重复。
+   - `data/stubs.tsv`：`0` 个 `blocked-by:D06.3` 桩。
+   - 紧 SIEVE 压力回归单测：构造 `tidb_schema_cache_size` 仅够容纳 1 张表的 `InfoSchemaV2`，在 `load_stmt_tables` 与 `Compile` 之间并发触发驱逐，验证 `SELECT`、`JOIN`、分区表查询、视图查询、`PREPARE`、MDL 更新全部成功且零 `1235` 错误。
+   - `data/blocks_done.tsv` 登记 `D06.3` 收口。
+
+---
+
+## 3. `#560` 现状瓶颈推算（全部为估计，待 S1 实测验证）
+
+根据当前源码结构（`crates/infoschema/src/infoschema_v2.rs`、`sieve.rs`、`tables/mod.rs`、`table/mod.rs`、`meta/mod.rs`、`crates/domain/src/domain.rs`、`crates/parser/src/model.rs`）识别出 5 个高杠杆瓶颈：
+
+| 瓶颈 | 源码位置 | 影响机制（**估计，基于源码结构推算，待 S1 基准实测验证**） | 对应切片 |
+|---|---|---|---|
+| **SIEVE 262k 条目悬崖** | `crates/infoschema/src/sieve.rs:27-33, 312-326, 422` | `SNAP_SHARDS = 64` × `SNAP_MAX_SHARD_ENTRIES = 4_096` = `262,144`。当缓存表数达 700k（均值 `~10,938/shard`）时，全部 64 个分片超过上限，**无锁读快照被彻底禁用**，每次 `get()` 全部退回单一全局 `self.mu.lock()`，与 `set()`/`remove()`/`evict()` 串行竞争 | S3 |
+| **`table_info_mem_size` 低估** | `crates/infoschema/src/table/mod.rs:375-397`、`tables/mod.rs:432` | 仅统计 `TableInfo` 及其部分字段长度，未计入 `TableCommon`（6 个 `Vec<ColumnRef>` 缓存）、`Column`/`Index` 封装结构、`FieldType` 字符串、jemalloc 分配粒度与 `Vec` 冗余容量。导致 `512 MiB` 上限下实际缓存远超 `512 MiB` RSS，并提前触发 262k 悬崖 | S3 |
+| **`GCOldVersion` 双写锁全表扫** | `crates/infoschema/src/infoschema_v2.rs:921-954` | 同时持有 `by_name.write()` 与 `by_id.write()`，逆序扫描整棵 700k–1.4M 条目的 `BTreeMap` 查找最多 1,024 个待删项；即使可删项为 0，也全量扫树并阻塞全部读查询（可能达数十毫秒级停顿，**估计**） | S3 |
+| **索引布局冗余与热路径分配** | `crates/infoschema/src/infoschema_v2.rs:63-70, 120-141, 466-486, 1518-1632`；`crates/parser/src/model.rs:237` | 每张单版本表存两份 `TableItem`（`by_name` + `by_id`，每份 128 B + 4 次堆分配）外加 `NameKey`（56 B + 2 次堆分配），合计约 **~595–685 B/表、~10 次堆分配/表**（700k 表约 **~417–480 MiB**、**~7M 个小对象**；若名长 >16 B 或多版本未回收则更高——**估计**）。每次 `table_by_name_resident` 还克隆 `CIStr` 构造 `TableByNameHelper.end`，并在 `incompatible_by_name` 为空时仍执行两次 `to_lower()` 分配与读锁 | S4 |
+| **全量加载严格解码与 2.8M 次独立写锁** | `crates/domain/src/domain.rs:1670-1672`、`crates/infoschema/src/meta/mod.rs:1052-1159`、`crates/infoschema/src/infoschema_v2.rs:959-1099`、`builder.rs:1104-1106` | 全量加载对 700k 张表**无条件调用 `unmarshal_json_strict`** 完整构造 `TableInfo`；`reset_before_full_load` 克隆全量 700k `TableItem` 到临时 `Vec` 后执行 1.4M 次独立 `btree_set` 写锁；`create_schema_tables_for_db` 再执行 1.4M 次独立写锁（合计 **~2.8M 次独立写锁**，**估计**） | S5 |
+
+---
+
+## 4. S1 设计：可复现 700k 表基准与胜出判据（先实测）
+
+**前置约束**：S1 未合入并产出一份基线报告前，**不合入任何 S3–S5 性能优化代码**。S1 可与 S2 并行推进。
+
+### 4.1 基准工具布局
+
+在仓库内新增可复现的 Go `v8.5.8` 与 `tidb-rs` 同口径对比工具（建议置于 `tools/bench/infoschema-700k/`，含 Go 基准程序、Rust 基准二进制/ignored bench、`run.sh` 驱动脚本与 JSON 输出解析器）：
+
+- **数据规模**：**100,000 / 300,000 / 700,000** 张表（多库分布，例如 100 库 × 1k / 3k / 7k 表；包含少量典型特殊属性表如分区/TTL/TiFlash 模拟真实 must-load 占比，同时覆盖混合大小写表名与 10–30 字节真实命名分布）。
+- **缓存配置**：
+  - **有界模式**：`tidb_schema_cache_size = 512 MiB`（默认），分别测试 `10k` 与 `50k` 热表工作集；
+  - **无界模式**：`tidb_schema_cache_size = 0`（Go 为 v1 全量常驻，Rust 为不限容量 v2 全量加载热表或全量驻留对照），同时测 700k 全缓存压力（`tidb_schema_cache_size = 16 GiB` 触发 Rust 当前 262k 悬崖）。
+- **内存后端**：支持基于相同预生成 KV 快照的内存存储（隔离 TiKV 网络抖动，测纯 `InfoSchema` + `meta` 解码/索引/SIEVE/GC 开销）以及可选的真实/mock 延迟读取模式（反映 `loadTableInfo` 并发 miss）。
+
+### 4.2 同口径采集指标（Go `v8.5.8` vs `tidb-rs`）
+
+1. **常驻内存（RSS 与分配器字节）**：
+   - 进程 RSS（`/proc/self/status` `VmRSS` 与 `VmHWM` 峰值，折算 `bytes/table`）；
+   - Rust：`tikv-jemalloc-ctl` 的 `allocated`、`active`、`resident`；
+   - Go：`runtime.MemStats`（`HeapAlloc`、`HeapInuse`、`HeapSys`、`NumGC`、`PauseNs`、`PauseTotalNs`），并支持 `GODEBUG=gctrace=1` 交叉核验 Go GC STW 暂停分布。
+2. **全量加载耗时（wall time & CPU time）**：
+   - 首次冷启动全量加载（meta scan + `InitWithDBInfos`）；
+   - 第二次全量重载（含 `reset_before_full_load` 旧条目打 tomb 与新条目写入）。
+3. **增量 `ApplyDiff` 延迟（p50 / p99）**：
+   - DDL 扰动（`CREATE TABLE` / `ALTER TABLE` / `DROP TABLE` / `RENAME TABLE` 混合流）。
+4. **并发查询延迟（p50 / p99 / p99.9 / max stall ms）**：
+   - 点查（`TableByName` / `TableByID`）与列举（`SchemaSimpleTableInfos` / `IterateAllTableItems`），在 4 种工况下分别采集：
+     - (a) 稳态纯读（1 / 4 / 8 读线程）；
+     - (b) 后台全量重载并发执行期间；
+     - (c) 持续 `ApplyDiff` DDL 扰动期间；
+     - (d) 后台 `GCOldVersion` 并发执行期间。
+
+### 4.3 量化胜出目标（`tidb-rs` vs Go `v8.5.8`）
+
+以下为 `#560` 的验收门槛（以安静专用裸机/云主机同机实测为准）：
+
+| 指标（700k 表） | 目标（`tidb-rs` 相对于 Go `v8.5.8`） |
+|---|---|
+| 索引与稳态 RSS（有界 `512 MiB` 与无界模式） | **RSS `<= Go`**，且在纯索引常驻（700k 表、热表 10k）下显著低于 Go（目标降幅待 S1 锁定基线后量化确认，预期 `>= 2x` 空间优势需以实测校准） |
+| 首次冷加载 / 第二次全量重载 wall time | **`<= Go`**（无 700k 全量严格 JSON 解码退化） |
+| 稳态点查 / 列举 p50 & p99 | **`<= Go`**，无 262k 悬崖导致的吞吐塌陷 |
+| 重载 / DDL 扰动 / GC 并发下的查询 p99 与 max stall | **p99 保持平稳**（无双写锁全表扫尖峰、无全量重载写锁饥饿），**max stall 显著低于 Go GC STW 暂停** |
+
+### 4.4 测量环境约束
+
+- **开发机 `diana-on-leon-vm`**（10 vCPU、15 GiB RAM + 8 GiB swap，已核验）：可用于功能验证、RSS / `allocated` 绝对内存对照（须先在 S1 确认 700k 表 Go 与 Rust 基线均安全落入 15 GiB 物理内存而不触及 swap）以及微基准趋势对比。
+- **正式 p99 与 max-stall 对决**：**必须在由 Maya 协调的安静专用裸机或云主机上执行**（例如研究侧 AWS 专用实例，经负责人批准）；**严禁在 `.251` 上采信 p99 / max-stall 数据**（该机运行多台 VM，噪声过大）。VM 上测得的 p99 与 max-stall 数值仅用于趋势参考，不作验收结论。
+
+---
+
+## 5. S3 设计（`rs-native-opt`）：消除 p99 停顿与竞争悬崖
+
+> 本切片是 p99 收益最高的第一性能优化 PR，不改外部语义。
+
+### 5.1 消除 SIEVE 262k 悬崖与修正 `table_info_mem_size`
+
+#### 问题
+
+`crates/infoschema/src/sieve.rs:27-33` 中 `SNAP_SHARDS = 64`、`SNAP_MAX_SHARD_ENTRIES = 4_096`，当任意分片条目数 `> 4_096`（总表数约 `> 262,144`）时，`maybe_publish_shard`（`:312-326`）停止发布只读快照，`get()` / `contains()` / `peek()` 全部退回单一全局 `self.mu.lock()`（`:422`）。同时若强行放大快照副本数，全量克隆 700k 条目 `HashMap<TableCacheKey, Arc<SharedSlot<V>>>` 又会增加约 **~33.6 MiB** 额外内存（**估计（基于源码结构推算，待 S1 基准实测验证）**）。
+
+#### 方案：分片索引锁与淘汰链表解耦
+
+将 `Sieve<K, V>` 改为**高分片数（如 `1024`）索引 map + 独立淘汰状态锁**：
+
+```rust
+const MAP_SHARDS: usize = 1_024; // 2^10；700k 表均值 ~684 条/分片
+
+struct Sieve<K, V> {
+    shards: Box<[RwLock<HashMap<K, Arc<EntryMeta<V>>>>; MAP_SHARDS]>,
+    evict_mu: Mutex<EvictState<K>>, // 仅含 size, capacity, ll, hand
+    shard_hasher: RandomState,
+    len: AtomicUsize,
+    hook: ArcSwap<HookSlot>,
+}
+```
+
+- **读热路径（`get` / `contains` / `peek`）**：仅获取单个分片的 `shards[shard].read()`，**完全不碰全局 `evict_mu`**，**零 262k 悬崖**（700k、5M 条目均保持分片并发读），**零快照 `HashMap` 重复拷贝内存**！命中后仅当 `!slot.visited.load(Ordering::Relaxed)` 时执行 `slot.visited.store(true, Ordering::Relaxed)`，避免热键 cache line 伪共享写入。
+  - 若 S1 实测显示纯读 8+ 线程在单个极热表上 `RwLock` reader 计数仍有明显 cache-line 争用，再对热点分片叠加小容量 `ArcSwapOption` 快照（例如仅当单分片读多写少且全局快照条目总数 `< 64k` 时发布），由 S1/S3 基准数据决定是否启用。
+- **写/淘汰路径（`set` / `remove` / `purge` / `set_capacity_and_wait_evict`）**：
+  - **严格单向锁序**：永远 `evict_mu` → 单个 `shards[i].write()`；绝不同时持有两个分片锁，绝不在持分片锁时申请 `evict_mu`。
+  - **严格保留 L1 SIEVE 淘汰语义**：同样的 `ll`（slab 下标双向链表）、`hand` 移动、`Set` 每次最多淘汰 10 个、`Remove` 调整 `hand`、`Purge` 后保留 `Hand::Stale(key)`（见 [`spec.md`](./spec.md) §5.2 与 §9 第 5 条）。
+  - 注意：`EntryMeta<V>` 存放 `value: V`、`visited: AtomicBool`、`element: usize`（或 `AtomicUsize` 在 `evict_mu` 下写）、`size: u64`；`evict` 选定受害键后仅短持受害分片写锁移除并扣减 `size`。
+  - **验证注意**：`d161_sieve_read_snap_invalidation_linearizability`（`sieve.rs:615`）直接断言 `read_snaps`，随新结构改为验证分片并发读写与淘汰线性化，并跑 `d161_sieve_concurrent_stress`、`d161_bench_sieve_get` 与 S1 700k 基准。
+
+#### 修正 `table_info_mem_size`
+
+扩展 `crates/infoschema/src/table/mod.rs:375` 与 `TableCommon::mem_size`（`tables/mod.rs:279,432`）：
+- 计入 `TableCommon` 结构体、`columns` / `public_columns` / `visible_columns` / `hidden_columns` / `writable_columns` / `full_hidden_cols_and_visible_columns` 的 `Vec` 容量开销、`indices`、`record_prefix` / `index_prefix`；
+- 计入每列 `Column` 封装、`FieldType` 字符串（`elems`、`charset`、`collate`）、默认值及生成表达式；每索引 `Index` 封装及 `IndexColumn.name`；每 `Arc` 控制块与字符串分配头开销；
+- 与 `Sieve::EntryMeta` 自身 `size_of` 不重复计费；
+- 保持 `spec.md` §5.3 约定：`govec` 只校验容量=1 与容量充足，不依赖与 Go 反射值相等。
+
+### 5.2 锁最小化 `GCOldVersion`（消除双写锁全表扫）
+
+`crates/infoschema/src/infoschema_v2.rs:921-954` 当前同时持有 `by_name.write()` 和 `by_id.write()` 扫描全表。改为三阶段锁最小化流程：
+
+1. **串行化 GC**：`Data` 增加 `gc_mu: Mutex<()>`（`try_lock()` 失败说明已有 GC 在运行，本次可直接跳过），避免多个后台 GC 重复扫树。
+2. **分块读锁采集候选（不阻塞读者，不饿死写者）**：
+   - 在 `by_name.read()` 下从逆序游标开始每块扫描最多 `CHUNK_SCAN = 4_096` 条目，记录跨块状态 `(last_key, prev_db_l, prev_tbl_l, anchored)`，每块结束释放读锁（后台任务可合作式 `yield_now()`）。
+   - 严格沿用 **`#195` 保留语义**（[`spec.md`](./spec.md) §4 第 7 条）：每张表保留 `<= cut_ver` 的最新条目（anchor），仅收集其后的更旧条目，单轮上限 `1,024`（或见下述 tombstone 排水策略）。
+3. **小批量独立写锁 + 删前二次校验（绝不同时持两把写锁）**：
+   - 将候选拆分为每批 `DELETE_BATCH = 64` 项：
+     - 持 `by_name.write()`：对每项**二次确认**其之上仍存在同一张表且 `schema_version <= cut_ver` 的更晚条目（防范极端并发插入/边界变化），确认后删除；立即释放 `by_name.write()`。
+     - 持 `by_id.write()`：删除对应 `(table_id, schema_version)`；立即释放 `by_id.write()`。
+     - 锁外调用 `self.table_cache.remove(...)` 释放旧版本 `TableRef`（保留 D06.4 Part 2 的主动 SIEVE 清理）。
+   - **线性化论证**：被删除的条目必已被某 `ver' <= cut_ver` 的更新条目取代，且无活跃读者持有 `< cut_ver` 的版本，故在 `by_name` 与 `by_id` 分步删除窗口内，任何合法读者均不可观察到被删条目。
+4. **全量重载后 tombstone 排水评估**：
+   - 每次 700k 全量重载会产生约 700k tomb + 700k 新项；若仅靠每次 DDL 触发删 1,024 项，需约 684 次 DDL 才能排干（**估计**）。S1 实测后评估：在 `ControlRuntime` 执行的 `InfoCache::gc_old_version` 中，当单轮 `deleted == 1024` 且存在超额历史条目时，允许带合作式让出（每轮间 `yield_now()` + 检查关闭信号）连续执行有限多轮（如上限 64 轮/触发或直至 `deleted < 1024`），确保内存及时回落同时绝不阻塞前景查询。
+5. `gc_old_fk_version`（`infoschema_v2.rs:908`）按需同步采用分块读锁策略。
+
+---
+
+## 6. S4 设计（`rs-native-opt`）：紧凑 A3 索引布局与零分配热查找
+
+### 6.1 紧凑 `Data` 索引结构
+
+目标：将单版本表索引内存从 **~595–685 B/表、~10 次堆分配/表** 降至 **~200 B/表级、~2 次堆分配/表**（全部为**估计（基于源码结构推算，待 S1 基准实测验证）**），同时 100% 保留 Go 可观测行为与安全 Rust（零 `unsafe`）：
+
+```rust
+/// 共享不可变表索引条目：by_name 与 by_id 共享同一个 Arc<CompactTableItem>。
+struct CompactTableItem {
+    db_name: Arc<CIStr>,              // 每个数据库共享 1 份，不在 700k 表上重复拷贝
+    db_id: i64,
+    table_id: i64,
+    schema_version: i64,
+    table_name_l: Arc<str>,           // 与 by_name 内层 map 键共享同 1 次堆分配
+    table_name_o: Option<Box<str>>,   // 仅当 o != l 时分配；o == l 时为 None（0 额外分配）
+    tomb: bool,
+}
+
+/// 同一 (db_l, table_l) 或 table_id 下的多版本链（按 schema_version 升序排列）。
+/// GC 稳态下绝大多数表仅含 1 个版本，内联单元素避免额外 Vec 堆分配。
+enum VersionChain {
+    One(Arc<CompactTableItem>),
+    Many(Vec<Arc<CompactTableItem>>),
+}
+```
+
+- **`by_name`**：`RwLock<BTreeMap<Arc<str> /*db_l*/, BTreeMap<Arc<str> /*table_l*/, VersionChain>>>`
+  - 利用标准库 `Arc<str>: Borrow<str>`，按 `(&str, &str)` 查找**完全零分配、零 `CIStr` 克隆、零 `unsafe`**！
+  - `db_name` 由 `Data` 内置轻量 interner（仅存库级条目，库数通常远小于表数）复用 `Arc<CIStr>`。
+- **`by_id`**：`RwLock<BTreeMap<i64 /*table_id*/, VersionChain>>`
+  - 共享同一个 `Arc<CompactTableItem>`，查找仅 `get(&id)`，零分配、零重复键！
+- **粗估字节账本（估计（基于源码结构推算，待 S1 基准实测验证））**（假设单版本、`o == l`、12 B 表名）：
+  - `Arc<str>`（共享 `table_l`）：`16 B header + 16 B` ≈ `32 B`（1 alloc）；
+  - `CompactTableItem`（含 `Arc` 头）：`16 + 8 + 8 + 8 + 8 + 16 + 16 + 8` ≈ `88 B → 96 B jemalloc bin`（1 alloc）；
+  - `by_name` 槽位：`16 + 16 = 32 B × ~1.4` ≈ `45 B`；
+  - `by_id` 槽位：`8 + 16 = 24 B × ~1.4` ≈ `34 B`；
+  - 合计 ≈ **`~207 B/table`、2 allocs/table**（700k 表约 **`~145 MiB`**，较当前推算 **`~417–480 MiB`、~10 allocs/table** 下降约 **~2.9–3.3x**；若 S1 实测仍需进一步压低 RSS，再评估扁平字符串 slab 紧凑方案）。
+- **`incompatible_by_id` / `incompatible_by_name` 空集快路径**：
+  - 增加 `has_incompatible: AtomicBool`（随 `record` / `clear` / `replace` 写锁更新）。
+  - 在 `incompatible_error_by_name`（`infoschema_v2.rs:466`）与 `incompatible_error_by_id`（`:478`）入口先检查 `if !self.has_incompatible.load(Ordering::Acquire) { return None; }`——常规零不兼容表路径**零分配、零锁**；非空时 `table_by_name` / `table_by_name_resident` 直接传已小写的 `&schema.l`、`&tbl.l` 省去多余 `to_lower()`。
+- **借用零分配 `table_by_name_resident` / `table_by_id_resident`**：
+  - 删除 `TableByNameHelper` 中 `end.db_name = schema.clone()` / `end.table_name = tbl.clone()` 的堆分配，直接以 `(&str, &str)` 查询两级 `BTreeMap` 并逆序扫描 `VersionChain`。
+
+### 6.2 精确 Go 语义与怪癖保全
+
+| Go 怪癖 / 语义 | 在紧凑布局下的保全方式 |
+|---|---|
+| **`CIStr` 全量（`o + l`）去重**（[`spec.md`](./spec.md) §9 第 4 条：`SchemaSimpleTableInfos`、`IterateAllTableItems`、`allSchemas`） | 仅改大小写 rename（`t` → `T`）时，两版本 `table_name_l` 相同而 `table_name_o` 不同，均保留在同一 `VersionChain::Many` 中；遍历 `VersionChain` 逆序输出时**仍按完整 `(o, l)` 判重**，结果与 Go 逐字节一致！ |
+| **`applyModifySchema*V2` 共享 `DBInfo` 替换**（[`spec.md`](./spec.md) §4 第 1 条） | `schema_map` 仍保存 `Arc<DBInfo>`，`replace_shared_db_info`（`infoschema_v2.rs:621`）行为不变。 |
+| **`M-MAPORDER` 字节序遍历** | 两级 `BTreeMap` 外层按 `db_l`、内层按 `table_l`、`VersionChain` 按 `schema_version` 逆序，遍历序列与原 `BTreeMap<(String, String, i64), TableItem>.values().rev()` 完全一致。 |
+| **`schema_simple_table_infos` 零克隆** | 直接定位 `by_name[&schema.l]` 单库子树迭代并按 `(o, l)` 去重，消除 `infoschema_v2.rs:1880-1895` 拷贝整库 `Vec<TableItem>`。 |
+
+---
+
+## 7. S5 设计（`rs-native-opt`）：两阶段轻量全量扫描与非饿死分批重载
+
+### 7.1 现网代码核查与 N11 Layer 3 约束
+
+经核查当前真实代码：
+- `Domain::fetch_schemas_with_tables`（`crates/domain/src/domain.rs:1670-1672`）目前对所有库无条件调用 `Mutator::scan_db_tables_strict`（`crates/infoschema/src/meta/mod.rs:1052-1159`），对 700k 张表的每一张都执行了完整的 `tb_info.unmarshal_json_strict(value)`（构造完整的 `TableInfo` AST / 列 / 索引 / 分区），而**不是** Go 的轻量级 `GetAllNameToIDAndTheMustLoadedTableInfo`（`meta/mod.rs:1007`，`pkg/meta/meta.go:1196`）。
+- 完整严格解码最初源自 N11 Layer 3（`specs/D06.5-domain/spec.md:332` `D7 = (a1)`）：在 `load_info_schema_strict`（`crates/domain/src/domain.rs:1441`）中隔离 `TableInfo.Version > 5` 或含未知非零 JSON 字段的表（记录进 `incompatible_by_id`/`by_name` 返回 `1105`），并在 `unknown_diff_trigger.is_some()` 时判定是否可自愈清除节点级 diff 拒服。
+- 延迟加载路径 `load_table_info_once`（`crates/infoschema/src/infoschema_v2.rs:2242`）**已启用 `.with_strict_meta_decode(true)`**，且在 `:2307` 检查 `tbl_info.version > TableInfoVersion5`。
+
+### 7.2 两阶段元数据扫描设计
+
+新增 `Mutator::scan_db_tables_fast_with_version`（按 Go `GetAllNameToIDAndTheMustLoadedTableInfo` 思路扩展原始字节 `version` 检查）：
+
+1. **阶段 1（原始字节快速扫描，覆盖全部非 `special`/非 `mysql` 表）**：
+   - 提取 `id`（`idRegex` / 字节扫描）与 `name`（`NameExtractRegexp` 提取 `"O"`，保留 `meta/mod.rs:1136` 说明的 Go 行为）；
+   - **原始字节快速提取 `"version":<digits>`**（`pkg/meta/model/table.go:178` JSON 字段名已核验为 `"version"`；缺失视为 `0`）；若遇到非标准空白/转义/无法解析，则标记需回退完整严格解码；
+   - 执行 `is_table_info_must_load_impl(value, true, &checkAttributesInOrder)`（`meta/mod.rs:441`）；
+   - 若满足以下任一条件，进入阶段 2：
+     1. `is_special || is_mysql`（内存库与 L4 核心系统表校验）；
+     2. `must_load == true`（TTL / TiFlash / 分区 / 特殊属性 / 外键等）；
+     3. 提取到的 `version > 5`（立即精确隔离 L3 不兼容表）；
+     4. 原始字节提取 `id` / `name` / `version` 失败或歧义。
+   - **否则**（占 700k 表的绝大多数普通冷表）：直接将 `(key_name, id)` 写入 `name2_id`，**跳过 `TableInfo` 完整 JSON 反序列化与 AST 分配**！
+2. **阶段 2（完整 `unmarshal_json_strict` 严格解码）**：
+   - 仅对上述命中集合执行严格解码，完全保留 L3 `incompatible` 隔离与 L4 `mysql` 核心系统表校验；
+   - 所有冷表在首次访问触发 `load_table_info_once`（`infoschema_v2.rs:2242`）时，继续执行完整 `unmarshal_json_strict` 与 `version > 5` 检查并写入 `data.record_incompatible_table(...)`（仍返回 `1105`，绝不退化为 `1146`）。
+3. **关键安全护栏（L2 未知 diff 自愈场景）**：
+   - 当 `unknown_diff_trigger.is_some()` 或 `self.upgrade_guard.has_diff_refusal()` / `needs_schema_recovery_probe()` 为真时，**必须继续执行全量 `scan_db_tables_strict`**，确保没有任何携带未知非零 JSON 字段的冷表能绕过 L2 拒服自愈检查。
+
+> **开放权衡点（待 N11 / D06.5 维护者确认，见 §9）**：在普通冷启动 / `gap >= 10000` 重载下（无 `unknown_diff_trigger`），两阶段扫描使 `tidbrs_unknown_metadata{kind="table"}` 对“**`version <= 5` 但含未知非零 JSON 字段且从未被访问过的冷表**”延后至首次延迟加载时才告警（`version > 5` 仍立即在全量加载时计数并隔离）。若 N11 严格要求冷启动时即告警所有未知字段冷表，则采用备选 **Mode B**（流式零 `TableInfo` 分配 JSON 键名校验器），具体 CPU 代价由 S1 实测对比决定。
+
+### 7.3 非饿死分批重载（`reset_before_full_load` + `InitWithDBInfos`）
+
+消除全量重载期间 **~2.8M 次独立写锁** 与 **700k `TableItem` 临时克隆 Vec**（**估计（基于源码结构推算，待 S1 基准实测验证）**）：
+
+1. **`reset_before_full_load` 分批收集与写入**：
+   - 在分块读锁下收集需打 tomb 的最新 pivot 键（基于 S4 的 `CompactTableItem`，仅克隆轻量 `Arc` 或键标识，不再深拷贝 `CIStr` 字符串）；
+   - 按 `RELOAD_WRITE_BATCH = 256`–`512` 项为一批获取写锁批量插入 `tomb: true`（`schema_version = new_ver`），批间释放写锁并调用 `tokio::task::yield_now().await`（避免长时间阻塞读锁与 `ExecPool` 尾延迟）。
+2. **`create_schema_tables_for_db` 批量入库**：
+   - 将 `add_name_only`（`infoschema_v2.rs:542`）升级为批量 `add_name_only_batch(&[(Arc<DBInfo>, TableNameInfo)], schema_version)`，同样按 `256`–`512` 项分批写入 `by_name` 与 `by_id`，将 700k 表的写锁获取从 ~2.8M 次压降至 **~5.5k 次**（**估计**），且单次写锁持有时间控制在亚毫秒级。
+   - **一致性论证**：重载写入的全部新项与 tomb 项均带尚未发布到 `InfoCache` 的 `schema_version = new_ver`；所有在途读者持有 `< new_ver` 的版本，天然跳过这些条目，因此分批释放写锁不会暴露半成品 schema。
+3. **注**：`Builder::init_with_db_infos` 已经是 `async fn`（`crates/infoschema/src/builder.rs:1076`），支持在批间安全 `yield_now()`；若 `InfoSchemaV2` 测试同步构造路径复用核心批量函数，只需保持同步批量写锁不 yield 即可。
+
+---
+
+## 8. 切片计划与测试验收矩阵
+
+### 8.1 S1–S5 依赖与并行计划
+
+```mermaid
+flowchart LR
+  S1["S1: 700k 基准套件 (Go vs Rust)"] --> S3["S3: rs-native-opt SIEVE 与分块 GC"]
+  S2["S2: D06.3 Part 2 + PreloadedInfoSchema + govec"]
+  S2 --> Close["D06.3 写入 blocks_done.tsv 收口"]
+  S3 --> S4["S4: rs-native-opt 紧凑 A3 索引与零分配查找"]
+  S4 --> S5["S5: rs-native-opt 两阶段扫描与分批重载"]
+```
+
+| 切片 | 可并行性 | 标记 | 交付与完成条件 |
+|---|---|---|---|
+| **S1** | 可与 S2 并行 | 基准基础设施 | `tools/bench/infoschema-700k/`（Go `v8.5.8` + `tidb-rs`），产出 100k / 300k / 700k 基线报告（含 RSS、`allocated`、加载耗时、`ApplyDiff` p50/p99、4 工况查询 p50/p99/p99.9/max stall、Go GC trace）并确认 700k 在开发机 15 GiB RAM 可行性 |
+| **S2** | 可与 S1 并行 | `D06.3` 收口 | 23 个 Part 2 函数 + 1 个 `X`（`DetachTemporaryTableInfoSchema`）+ `try_lock_mdl_inner` 接线 + `PreloadedInfoSchema` 消除 `not_resident` + 移除 `router/mod.rs` D06.3 特判 + 更新 `govec_infoschema` + **关闭 `D06.3` 到 `data/blocks_done.tsv`** |
+| **S3** | 依赖 S1 基线 | `rs-native-opt` | SIEVE 分片索引锁/淘汰解耦（消除 262k 悬崖）+ `table_info_mem_size` 补全 + 锁最小化分块 `GCOldVersion`（保留 `#195`）+ S1 前后对比数据 + 全量 `govec_infoschema`（220 + 种子 1–8） |
+| **S4** | 依赖 S3（建议独立 PR） | `rs-native-opt` | `CompactTableItem` + 两级 `by_name` + `Arc<CIStr>` 库名 intern + 借用零分配查找 + `has_incompatible: AtomicBool` 快路径 + S1 前后对比数据 + 全量 `govec_infoschema` |
+| **S5** | 依赖 S4 | `rs-native-opt` | 两阶段轻量扫描（保留 `version > 5` 即时隔离 + 延迟加载严格解码 + `unknown_diff_trigger` 全量严格解码）+ 分批非饿死重载 + S1 前后对比数据 + 全量 `govec_infoschema` + Go/Rust 语义等价测试 |
+
+### 8.2 测试与验收矩阵
+
+| 维度 | 验证内容 | 所属切片 |
+|---|---|---|
+| D06.3 收口 | `converge.py`（`DetachTemporaryTableInfoSchema` 移入 `X` 后 `225/269` 移植 + `44` 永久豁免，0 缺失/多余/重复）；`data/stubs.tsv` 中 0 个 `D06.3` 桩 | S2 |
+| 紧 SIEVE 零 `1235` | 容量仅容 1 张表 + 并发驱逐下：`SELECT`、`JOIN`、分区表、嵌套视图、`PREPARE`、`try_lock_mdl_inner` 新版表更新、残余未命中重试全部通过且零 `1235` | S2 |
+| MDL 更新与会话隔离 | 同事务 `UpdateTableInfo` 后续查询见新版表、跨事务不污染、`check_table_change` 隐藏索引副本不改共享 `Arc`、重复添加报错、`PREPARE ... AS OF` 行为验证 | S2 |
+| `govec_infoschema` 全回归 | 220 场景 + 种子 1–8（1,760 场景），含大小写 rename `CIStr` `(o, l)` 重复怪癖、`applyModifySchema*V2` 共享 `DBInfo` 替换、`#195` GC 截止版本保留 | S2–S5 |
+| SIEVE 并发与淘汰语义 | `sieve::tests` 全量通过 + 700k 缓存条目下 8+ 线程无悬崖吞吐验证 + 精确 `at most 10 evictions per Set` 与 `Hand::Stale` | S3 |
+| 分块 GC 正确性 | 并发插入更新版本 + 截止版本 GC 交叉压测（验证二次校验永不误删 anchor），无双写锁停顿尖峰 | S3 |
+| 两阶段扫描等价性 | 对齐 Go `GetAllNameToIDAndTheMustLoadedTableInfo`：对比 must-load 集合完全一致、lazy-load 严格解码行为一致、`version > 5` 即时隔离一致、`unknown_diff_trigger` 触发全量严格解码、`TableInfo` 字段逐字节一致 | S5 |
+| 正式性能验收 | 在安静专用裸机/云主机（**非 `.251`**）跑 S1 全套 100k / 300k / 700k 对照 Go `v8.5.8`，达成 §4.3 胜出目标 | S5 收尾 |
+
+---
+
+## 9. 核查过程中发现的开放边界与待确认事项
+
+1. **S5 与 N11 Layer 3（`D7 = (a1)`）的冷表未知字段告警时机**：如 §7.2 所述，当前 `scan_db_tables_strict` 会在每次全量加载时对全部 700k 表执行完整 `unmarshal_json_strict`。需由 D06.5 / N11 维护者确认：普通冷启动/重载是否接受 Mode A（`version > 5` 立即隔离，`version <= 5` 且含未知非零字段的冷表在首次延迟加载时检测隔离；`unknown_diff_trigger` 场景维持全量严格解码），还是要求 Mode B（流式零 AST 分配全量键名校验）。
+2. **`PreloadedInfoSchema` 与 `router/mod.rs:2692` 边界核查**：`crates/poc/session/src/router/mod.rs:2692-2699` 是面向所有 `Reason::Blocked(block)` 的通用 `AS OF` 转发逻辑（仅注释举例引用了 `D06.3`）。S2 实现时应仅删除 `D06.3` 注释/特判，确认不破坏其他未完成块在 `AS OF` 下的错误转发语义。
+3. **开发机 700k Go 基线内存余量**：`diana-on-leon-vm` 可用内存约 `14 GiB`（`15 GiB` 总量 + `8 GiB` swap）。S1 须先以 100k → 300k → 700k 阶梯测试 Go `v8.5.8` 无界模式（v1 全量 `TableInfo` 常驻）在 700k 表下的峰值 RSS；若 Go v1 在 700k 表下超过物理内存，需将 Go v1 700k 无界全量内存测试一并移至专用高内存裸机/云主机执行。
+4. **`Sieve::get` 在 `1024` 分片 `RwLock` 下的极热单键争用**：若 S1/S3 实测在 8+ 线程抢读**同一张热表**时 `RwLock` 共享读计数出现 cache-line 抖动，则按 §5.1 仅对热点分片叠加小预算 `ArcSwapOption` 快照，否则保持更省内存且更简单的纯分片 `RwLock` 实现。
+5. **非零 `o != l` 表名分布与 `CompactTableItem` 二次压测**：§6.1 估算是基于 `o == l` 的常见分布；S1 基准应包含混合大小写表名场景（如 10% `o != l`）以真实反映 `table_name_o: Option<Box<str>>` 分支的 RSS 与分配器表现。
