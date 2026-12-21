@@ -14,7 +14,7 @@ tidb-base = { workspace = true }
 tidb-metrics = { workspace = true }
 # Unified logging types (ContextLogger / OwnedLogField) for expensive_query (rank 1 < rank 15).
 tidb-log = { workspace = true }
-# Statement summary & plan decoding for CREATE BINDING FROM HISTORY (rank 8 < rank 15).
+# Statement summary, plan decoding (D13.2 S6), and Top SQL stats/metadata (D14.3, rank 10 < rank 15).
 tidb-observe = { workspace = true }
 # Execution statistics (ExecDetails / CopTasksDetails) for expensive_query (rank 4 < rank 15).
 tidb-execdetails = { workspace = true }

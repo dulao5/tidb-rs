@@ -8,10 +8,11 @@ pub mod collector;
 pub mod reporter;
 pub mod stmtstats;
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
+use tidb_execdetails::ppcpuusage::SQLCPUUsages;
 use tidb_parser::Digest;
 use tidb_runtime::topsql_cpu::{self, SmallDigest, StmtCpuSink, TopSqlTagGuard};
 use tokio::runtime::Handle;
@@ -182,6 +183,55 @@ pub fn attach_sql_and_plan_info(
     }
     let plan_small = plan_digest.map_or(SmallDigest::EMPTY, |p| SmallDigest::from_slice(p.bytes()));
     topsql_cpu::attach_sql_and_plan_digest(SmallDigest::from_slice(sql.bytes()), plan_small)
+}
+
+/// Weak-reference adapter connecting `tidb-runtime`'s [`StmtCpuSink`] callback to a session's
+/// [`SQLCPUUsages`] without ever extending the session's lifetime (spec §3.1).
+// glue: shared Weak<SQLCPUUsages> StmtCpuSink adapter for server & executor wiring
+pub struct WeakSqlCpuSink {
+    usages: Weak<SQLCPUUsages>,
+}
+
+impl WeakSqlCpuSink {
+    // glue: constructor downgrading Arc<SQLCPUUsages>
+    pub fn new(usages: &Arc<SQLCPUUsages>) -> Self {
+        Self {
+            usages: Arc::downgrade(usages),
+        }
+    }
+}
+
+impl StmtCpuSink for WeakSqlCpuSink {
+    // glue: forward TiDB CPU slice into SQLCPUUsages if session is still alive
+    fn merge_tidb_cpu_time(&self, sql_id: u64, d: Duration) {
+        if let Some(usages) = self.usages.upgrade() {
+            usages.merge_tidb_cpu_time(sql_id, d);
+        }
+    }
+}
+
+/// Snapshots the per-statement Top SQL sampling decision from `tidb_top_sql_sample_rate`
+/// (`N9` / `#116` & `#122`, spec §4.2).
+///
+/// Returns `(sampled_for_topsql, sample_weight, account_stmt_cpu)`:
+/// - `rate <= 0.0`: `(false, 0.0, false)`
+/// - `rate >= 100.0`: `(true, 1.0, true)`
+/// - `0.0 < rate < 100.0`: independent random draw `fastrand::f64() * 100.0 < rate`,
+///   `weight = 100.0 / rate` when sampled (`0.0` otherwise), and `account_stmt_cpu = true`
+///   (owner decision `#122`: statement-level `Tidb_cpu_time` is always accounted when
+///   `top_sql_enabled() && sample_rate > 0`).
+// glue: shared N9/D14.3 sampling snapshot helper
+pub fn sample_top_sql_decision() -> (bool, f64, bool) {
+    let rate = tidb_sessionctx::topsql_state::top_sql_sample_rate();
+    if rate <= 0.0 {
+        (false, 0.0, false)
+    } else if rate >= 100.0 {
+        (true, 1.0, true)
+    } else {
+        let sampled = fastrand::f64() * 100.0 < rate;
+        let weight = if sampled { 100.0 / rate } else { 0.0 };
+        (sampled, weight, true)
+    }
 }
 
 /// AttachAndRegisterProcessInfo attaches process/statement identity (`conn_id`, `sql_id`,

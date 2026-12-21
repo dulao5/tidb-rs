@@ -458,6 +458,13 @@ pub struct ExecStmt {
     /// (e.g. interleaved statements with lazy cursor fetch, D12.12).
     // glue: per-statement KV/PD/backoff exec details handle (M-GOCTX)
     pub kv_exec_details: Option<Arc<tidb_execdetails::clientgo::AtomicExecDetails>>,
+    /// Per-statement Top SQL sampling snapshot (`N9` / `#116`) captured at statement begin
+    /// so `observe_stmt_finished_for_top_sql` uses the exact same weight.
+    // glue: N9/D14.3 per-statement Top SQL sampling snapshot and task-tag RAII guards
+    topsql_sampled: bool,
+    topsql_sample_weight: f64,
+    topsql_proc_guard: Option<tidb_runtime::topsql_cpu::TopSqlTagGuard>,
+    topsql_digest_guard: Option<tidb_runtime::topsql_cpu::TopSqlTagGuard>,
 }
 
 impl ExecStmt {
@@ -475,6 +482,10 @@ impl ExecStmt {
             is_select_for_update: false,
             executor_opened: false,
             kv_exec_details: None,
+            topsql_sampled: false,
+            topsql_sample_weight: 0.0,
+            topsql_proc_guard: None,
+            topsql_digest_guard: None,
             retry_count: 0,
             retry_start_time: None,
             phase_build_durations: [Duration::ZERO; 2],
@@ -521,13 +532,10 @@ impl ExecStmt {
     }
 
     /// PointGet short path for point exec directly from plan, keep only necessary steps
-    // go: ExecStmt.PointGet L2 (no tracing region / Top SQL, D14.2; executor type checks through Executor::as_point_get)
+    // go: ExecStmt.PointGet L2 (no tracing region; executor type checks through Executor::as_point_get)
     pub async fn point_get(&mut self, sctx: &mut dyn SessionContext) -> Result<RecordSet, Error> {
         self.kv_exec_details = sctx.kv_exec_details_handle();
-        // ctx = a.observeStmtBeginForTopSQL(ctx) (Top SQL, D14.2): only its GetPlanDigest,
-        // which computes the plan digest of the statement context's plan (the Execute plan
-        // on this path) and keeps it there.
-        let _ = get_plan_digest(sctx);
+        self.observe_stmt_begin_for_top_sql(sctx);
         // a.checkPlanReplayerCapture of FinishExecuteStmt, before anything runs (see the
         // function).
         self.check_plan_replayer_capture(sctx)?;
@@ -735,11 +743,9 @@ impl ExecStmt {
 
         // must set plan according to the `Execute` plan before getting planDigest
         self.inherit_context_from_execute_stmt(sctx);
-        // The runaway checker (resource control, N10) and a.observeStmtBeginForTopSQL (Top
-        // SQL, D14.2) both start with GetPlanDigest, which computes the plan digest once and
-        // keeps it in the statement context; Go always runs the Top SQL one. Only the digest
-        // is made here.
-        let _ = get_plan_digest(sctx);
+        // Computes plan digest once, attaches Top SQL task tags / KvExecCounter, and registers
+        // SQL/Plan metadata when Top SQL is enabled (before checkPlanReplayerCapture & build_executor).
+        self.observe_stmt_begin_for_top_sql(sctx);
         // a.checkPlanReplayerCapture of FinishExecuteStmt, before anything runs (see the
         // function); it reads the plan digest computed above, as in Go.
         self.check_plan_replayer_capture(sctx)?;
@@ -1125,6 +1131,155 @@ impl ExecStmt {
         }
     }
 
+    /// Observes statement start for Top SQL: computes plan digest, attaches `TopSqlTaskTag`
+    /// and `KvExecCounter`, and registers SQL/Plan metadata (Go `observeStmtBeginForTopSQL`).
+    // go: ExecStmt.observeStmtBeginForTopSQL L2 (N9 D3 sampling & lazy non-fast-plan task tag; skips stmtstats when Top SQL is OFF per D14.3 §5.3)
+    fn observe_stmt_begin_for_top_sql(&mut self, sctx: &mut dyn SessionContext) {
+        // Clear any guards from an earlier inner-compile retry before attaching fresh ones.
+        self.topsql_digest_guard = None;
+        self.topsql_proc_guard = None;
+        self.topsql_sampled = false;
+        self.topsql_sample_weight = 0.0;
+
+        let (normalized_plan, plan_digest) = get_plan_digest(sctx);
+        let (normalized_sql, sql_digest) = sctx.get_session_vars().stmt_ctx().sql_digest();
+        let sql_digest_bytes = if sql_digest.string().is_empty() {
+            &[][..]
+        } else {
+            sql_digest.bytes()
+        };
+        let plan_digest_bytes = if plan_digest.string().is_empty() {
+            &[][..]
+        } else {
+            plan_digest.bytes()
+        };
+
+        if !tidb_sessionctx::topsql_state::top_sql_enabled() {
+            // To reduce the performance impact on fast plan (zero extra heap allocations on
+            // prepared point select when Top SQL is OFF).
+            if self.ps_stmt.is_some() || self.plan.as_ref().is_some_and(is_fast_plan) {
+                return;
+            }
+            // Non-fast plan while Top SQL is OFF: lazily attach a task tag so that if Top SQL
+            // is enabled mid-query, the running statement is attributed immediately.
+            if tidb_runtime::topsql_cpu::current_task_tag().is_none() {
+                let vars = sctx.get_session_vars();
+                let sql_id = vars.sql_cpu_usages.alloc_new_sql_id();
+                let sink = Arc::new(tidb_observe::topsql::WeakSqlCpuSink::new(
+                    &vars.sql_cpu_usages,
+                ));
+                let (sampled, weight, account_stmt_cpu) =
+                    tidb_observe::topsql::sample_top_sql_decision();
+                self.topsql_proc_guard =
+                    Some(tidb_observe::topsql::attach_and_register_process_info(
+                        vars.connection_id,
+                        sql_id,
+                        Some(sink),
+                        sampled,
+                        weight,
+                        account_stmt_cpu,
+                    ));
+            }
+            self.topsql_digest_guard = Some(tidb_observe::topsql::attach_sql_and_plan_info(
+                Some(sql_digest),
+                Some(&plan_digest),
+            ));
+            return;
+        }
+
+        // Top SQL is ON: reuse the `ClientConn::dispatch` tag if present, or lazily attach one
+        // (e.g. direct `Session::execute_stmt` callers outside `ClientConn::dispatch`).
+        let (sampled, weight) = if let Some(tag) = tidb_runtime::topsql_cpu::current_task_tag() {
+            (tag.sampled_for_topsql(), tag.sample_weight())
+        } else {
+            let (sampled, weight, account_stmt_cpu) =
+                tidb_observe::topsql::sample_top_sql_decision();
+            let vars = sctx.get_session_vars();
+            let sql_id = vars.sql_cpu_usages.alloc_new_sql_id();
+            let sink = Arc::new(tidb_observe::topsql::WeakSqlCpuSink::new(
+                &vars.sql_cpu_usages,
+            ));
+            self.topsql_proc_guard = Some(tidb_observe::topsql::attach_and_register_process_info(
+                vars.connection_id,
+                sql_id,
+                Some(sink),
+                sampled,
+                weight,
+                account_stmt_cpu,
+            ));
+            (sampled, weight)
+        };
+        self.topsql_sampled = sampled;
+        self.topsql_sample_weight = weight;
+
+        let stats = sctx.get_stmt_stats();
+        let vars = sctx.get_session_vars();
+        let sc = vars.stmt_ctx();
+        if sampled && let Some(stats) = stats {
+            let in_bytes = vars.in_packet_bytes.load(Ordering::Relaxed);
+            stats.on_execution_begin_weighted(
+                sql_digest_bytes,
+                plan_digest_bytes,
+                in_bytes,
+                weight,
+            );
+            let counter =
+                stats.create_kv_exec_counter_weighted(sql_digest_bytes, plan_digest_bytes, weight);
+            sc.set_kv_exec_counter(Some(counter.rpc_interceptor()));
+        }
+
+        // SQL & Plan metadata are ALWAYS registered when Top SQL is ON (never sampled, spec §4.2 #4),
+        // because TiKV ResourceGroupTag is unsampled and Dashboard needs metadata to decode TiKV records.
+        if !sc.is_sql_registered.load(Ordering::SeqCst) {
+            tidb_observe::topsql::register_sql(
+                normalized_sql,
+                Some(sql_digest),
+                vars.in_restricted_sql,
+            );
+        }
+        sc.is_sql_and_plan_registered.store(true, Ordering::SeqCst);
+        if normalized_plan.is_empty() {
+            return;
+        }
+        tidb_observe::topsql::register_plan(&normalized_plan, Some(&plan_digest));
+        self.topsql_digest_guard = Some(tidb_observe::topsql::attach_sql_and_plan_info(
+            Some(sql_digest),
+            Some(&plan_digest),
+        ));
+    }
+
+    /// Observes statement completion for Top SQL (Go `observeStmtFinishedForTopSQL`).
+    // go: ExecStmt.observeStmtFinishedForTopSQL L2 (honors N9 D3 per-statement sampling snapshot)
+    fn observe_stmt_finished_for_top_sql(&self, sctx: &dyn SessionContext) {
+        if !self.topsql_sampled || !tidb_sessionctx::topsql_state::top_sql_enabled() {
+            return;
+        }
+        let Some(stats) = sctx.get_stmt_stats() else {
+            return;
+        };
+        let vars = sctx.get_session_vars();
+        let sc = vars.stmt_ctx();
+        let (_, sql_digest) = sc.sql_digest();
+        let sql_bytes = if sql_digest.string().is_empty() {
+            &[][..]
+        } else {
+            sql_digest.bytes()
+        };
+        let (_, plan_digest) = sc.get_plan_digest();
+        let plan_bytes = plan_digest
+            .filter(|d| !d.string().is_empty())
+            .map_or(&[][..], |d| d.bytes());
+        let exec_duration_ns = vars.get_total_cost_duration();
+        let out_bytes = vars.out_packet_bytes.load(Ordering::Relaxed);
+        stats.on_execution_finished_ns_weighted(
+            sql_bytes,
+            plan_bytes,
+            exec_duration_ns,
+            out_bytes,
+            self.topsql_sample_weight,
+        );
+    }
+
     /// FinishExecuteStmt is used to record some information after `ExecStmt` execution
     /// finished:
     /// 1. record slow log if needed.
@@ -1149,18 +1304,24 @@ impl ExecStmt {
             let plan: Arc<dyn std::any::Any + Send + Sync> = Arc::new(Arc::clone(plan));
             Self::stmt_ctx_mut(sctx).set_plan(Some(plan));
         }
-        // `LowSlowQuery` and `SummaryStmt` must be called before recording `PrevStmt`.
-        // a.observeStmtFinishedForTopSQL: Top SQL (D14.2).
+        // `LogSlowQuery` and `SummaryStmt` must be called before recording `PrevStmt`.
         // glue: a statement that stops at a boundary stub (`blocked`) is not finished on the
         // new stack: in fallback mode the prototype runs it again, so recording it here would
         // count a failure that never happened (or write its slow log twice), and keying the
         // next COMMIT to it (the PrevStmtDigest written by `summary_stmt`) would be wrong.
         let stopped_at_boundary = err.is_some_and(|e| tidb_base::blocked::blocked_by(e).is_some());
         if !stopped_at_boundary {
+            // Zero-syscall tail-credit & seal before slow log / statement summary read
+            // `sql_cpu_usages.get_cpu_usages()` (N9 D3 / D14.3 §3.2).
+            tidb_runtime::topsql_cpu::credit_current_stmt_tail_and_seal();
+            self.observe_stmt_finished_for_top_sql(sctx);
             let succ = err.is_none();
             self.log_slow_query(sctx, txn_ts, succ, has_more_results);
             self.summary_stmt(sctx, succ);
         }
+        // Release statement-scoped Top SQL guards now that tail crediting & reporting are done.
+        self.topsql_digest_guard = None;
+        self.topsql_proc_guard = None;
         // TiFlash query counters: TiFlash is DEF.MPP.
         // glue: a statement stopped at a boundary does not become the previous statement
         // either, so `PrevStmt` stays paired with the `PrevStmtDigest` `summary_stmt` keeps.

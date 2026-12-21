@@ -27,6 +27,7 @@ tidb-types = { workspace = true }
 prometheus = { version = "0.13", default-features = false }
 # Background loops and legacy SingleTargetDataSink HTTP/2 gRPC client for Top SQL (D14.3).
 bytes = { workspace = true }
+fastrand = "2"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http2"] }
 hyper-util = { version = "0.1", features = ["http2", "tokio"] }

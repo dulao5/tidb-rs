@@ -122,14 +122,30 @@ impl SqlCpuCollector {
         if self.inner.started.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (stop_tx, stop_rx) = watch::channel(false);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
         *self.inner.stop_tx.lock() = Some(stop_tx);
         *self.inner.runtime_handle.lock() = Some(handle.clone());
         let this = SqlCpuCollector {
             inner: Arc::clone(&self.inner),
         };
         let join = handle.spawn(async move {
-            this.collect_sql_cpu_loop(stop_rx).await;
+            if let Err((payload, bt)) =
+                tidb_base::panic_guard::catch_unwind_future(this.collect_sql_cpu_loop(&mut stop_rx))
+                    .await
+            {
+                let r = tidb_base::panic_guard::panic_payload_message(payload.as_ref());
+                let stack =
+                    bt.unwrap_or_else(|| std::backtrace::Backtrace::force_capture().to_string());
+                tidb_base::log_error!(
+                    "panic in the recoverable goroutine",
+                    "label" => "top-sql",
+                    "funcInfo" => "startAnalyzeProfileWorker",
+                    "r" => r.as_str(),
+                    "stack" => stack.as_str(),
+                );
+                tidb_metrics::panicked("top-sql");
+                this.do_unregister();
+            }
         });
         *self.inner.join_handle.lock() = Some(join);
         tidb_base::log_info!("sql cpu collector started");
@@ -196,7 +212,7 @@ impl SqlCpuCollector {
 
     /// 1-second loop toggling N9 D3 runtime CPU accounting and draining CPU buckets.
     // go: SQLCPUCollector.collectSQLCPULoop L2 (drains N9 D3 tidb-runtime 1s CPU buckets instead of Go pprof consumer channel)
-    async fn collect_sql_cpu_loop(&self, mut stop_rx: watch::Receiver<bool>) {
+    async fn collect_sql_cpu_loop(&self, stop_rx: &mut watch::Receiver<bool>) {
         let period = self
             .inner
             .collect_interval_override

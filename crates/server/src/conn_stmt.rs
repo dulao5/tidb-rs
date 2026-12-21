@@ -764,6 +764,24 @@ impl ClientConn {
                 ));
             }
 
+            let _topsql_fetch_guard = if tidb_sessionctx::topsql_state::top_sql_enabled()
+                && let (Some(ps), _) = self.prepared_stmt_id_to_cache_prepared_stmt(stmt_id)
+            {
+                let (normalized_sql, sql_digest) = {
+                    let g = ps.lock();
+                    (g.normalized_sql.clone(), g.sql_digest.clone())
+                };
+                (!sql_digest.string().is_empty()).then(|| {
+                    tidb_observe::topsql::attach_and_register_sql_info(
+                        &normalized_sql,
+                        Some(&sql_digest),
+                        false,
+                    )
+                })
+            } else {
+                None
+            };
+
             if let Some(ctx) = self.ctx.as_deref_mut() {
                 ctx.set_process_info(stmt.sql(), SystemTime::now(), mysql::ComStmtExecute, 0);
             }

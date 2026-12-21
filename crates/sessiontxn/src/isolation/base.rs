@@ -625,6 +625,7 @@ impl BaseTxnContextProvider {
         let threshold = vars.load_based_replica_read_threshold;
         let info_schema = vars.state.txn_ctx.info_schema.clone();
         let resource_group_tagger = vars.stmt_ctx().get_resource_group_tagger();
+        let kv_exec_counter = vars.stmt_ctx().kv_exec_counter();
         let explicit_source = vars.explicit_request_source_type.clone();
         let conn_id = vars.connection_id;
         let txn = sctx.txn();
@@ -653,6 +654,9 @@ impl BaseTxnContextProvider {
             tidb_kv::option::ResourceGroupTagger,
             Box::new(resource_group_tagger),
         );
+        if let Some(counter) = kv_exec_counter {
+            txn.set_option(tidb_kv::option::RPCInterceptor, Box::new(counter));
+        }
         txn.set_option(
             tidb_kv::option::ExplicitRequestSourceType,
             Box::new(explicit_source),
