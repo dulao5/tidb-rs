@@ -1530,19 +1530,29 @@ impl ExecutorBuilder {
         let is = sctx
             .get_domain_info_schema()
             .or_else(|| self.is.as_ref().map(Arc::clone));
-        if let Some(ref is) = is
-            && let Ok(tbl) = is
+        if let Some(ref is) = is {
+            match is
                 .table_by_name(
                     tidb_infoschema::infoschema_v2::Ctx::background(),
                     &v.table_schema,
                     &v.table_name,
                 )
                 .await
-            && let Err(err) =
-                crate::show_next_row_id::check_show_next_row_id_supported(tbl.as_ref())
-        {
-            self.err = Some(err);
-            return None;
+            {
+                Ok(tbl) => {
+                    if let Err(err) =
+                        crate::show_next_row_id::check_show_next_row_id_supported(tbl.as_ref())
+                    {
+                        self.err = Some(err);
+                        return None;
+                    }
+                }
+                Err(err) if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+                Err(_) => {}
+            }
         }
         let vars = sctx.get_session_vars();
         let base = new_base_executor_v2(
@@ -1862,67 +1872,87 @@ impl ExecutorBuilder {
         let expr_ctx = sctx.get_expr_ctx();
         if v.contents.tp == T::CreateTable
             && let (Some(is), Some(tbl_w)) = (&self.is, &v.contents.table)
-            && let Some(tb) = is
-                .table_by_id(
+        {
+            match is
+                .table_by_id_checked(
                     tidb_infoschema::infoschema_v2::Ctx::background(),
                     tbl_w.table_info.id,
                 )
                 .await
-            && let Err(err) =
-                crate::show::check_show_create_table_supported(&*expr_ctx, tb.as_ref())
-        {
-            self.err = Some(err);
-            return None;
+            {
+                Ok(Some(tb)) => {
+                    if let Err(err) =
+                        crate::show::check_show_create_table_supported(&*expr_ctx, tb.as_ref())
+                    {
+                        self.err = Some(err);
+                        return None;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            }
         }
         let mut expanded_view_table: Option<Result<Arc<tidb_model::TableInfo>, Error>> = None;
         if v.contents.tp == T::Columns
             && let (Some(is), Some(tbl_w)) = (&self.is, &v.contents.table)
-            && let Some(tb) = is
-                .table_by_id(
+        {
+            let tb = match is
+                .table_by_id_checked(
                     tidb_infoschema::infoschema_v2::Ctx::background(),
                     tbl_w.table_info.id,
                 )
                 .await
-        {
-            if tb.meta().is_view() {
-                // Uses the current session's time zone and SQL mode (matching the existing
-                // `INFORMATION_SCHEMA.COLUMNS` view-expansion path in `infoschema_reader.rs`).
-                let view_is = sctx.get_domain_info_schema();
-                let view_is_ref = view_is.as_ref().unwrap_or(is);
-                let tz = expr_ctx.get_eval_ctx().location();
-                let parse_opts = tidb_parser::ParseOptions {
-                    sql_mode: tidb_base::mysql::SQLMode(sctx.get_session_vars().sql_mode),
-                    ..tidb_parser::ParseOptions::default()
-                };
-                match crate::show::try_fill_view_column_type(
-                    view_is_ref,
-                    &tidb_parser::model::CIStr::new(&v.contents.db_name),
-                    tb.meta(),
-                    &tz,
-                    &parse_opts,
-                )
-                .await
-                {
-                    Ok(Some(meta)) => expanded_view_table = Some(Ok(meta)),
-                    Ok(None) => {}
-                    Err(err) => {
-                        if tidb_base::blocked::blocked_by(&err).is_some()
-                            || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
-                        {
-                            self.err = Some(err);
-                            return None;
-                        }
-                        expanded_view_table = Some(Err(err));
-                    }
+            {
+                Ok(tb) => tb,
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
                 }
-            } else if let Err(err) = crate::show::check_show_columns_supported(
-                &*expr_ctx,
-                tb.as_ref(),
-                v.contents.extended,
-                v.extractor.as_deref(),
-            ) {
-                self.err = Some(err);
-                return None;
+            };
+            if let Some(tb) = tb {
+                if tb.meta().is_view() {
+                    // Uses the current session's time zone and SQL mode (matching the existing
+                    // `INFORMATION_SCHEMA.COLUMNS` view-expansion path in `infoschema_reader.rs`).
+                    let view_is = sctx.get_domain_info_schema();
+                    let view_is_ref = view_is.as_ref().unwrap_or(is);
+                    let tz = expr_ctx.get_eval_ctx().location();
+                    let parse_opts = tidb_parser::ParseOptions {
+                        sql_mode: tidb_base::mysql::SQLMode(sctx.get_session_vars().sql_mode),
+                        ..tidb_parser::ParseOptions::default()
+                    };
+                    match crate::show::try_fill_view_column_type(
+                        view_is_ref,
+                        &tidb_parser::model::CIStr::new(&v.contents.db_name),
+                        tb.meta(),
+                        &tz,
+                        &parse_opts,
+                    )
+                    .await
+                    {
+                        Ok(Some(meta)) => expanded_view_table = Some(Ok(meta)),
+                        Ok(None) => {}
+                        Err(err) => {
+                            if tidb_base::blocked::blocked_by(&err).is_some()
+                                || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+                            {
+                                self.err = Some(err);
+                                return None;
+                            }
+                            expanded_view_table = Some(Err(err));
+                        }
+                    }
+                } else if let Err(err) = crate::show::check_show_columns_supported(
+                    &*expr_ctx,
+                    tb.as_ref(),
+                    v.contents.extended,
+                    v.extractor.as_deref(),
+                ) {
+                    self.err = Some(err);
+                    return None;
+                }
             }
         }
         if matches!(v.contents.tp, T::MasterStatus | T::BinlogStatus)
@@ -3539,10 +3569,16 @@ impl ExecutorBuilder {
         start_ts: u64,
     ) -> Option<Arc<tidb_infoschema::table::ImmutableKvCache>> {
         let tbl = match self.is.as_ref() {
-            Some(is) => {
-                is.table_by_id(tidb_infoschema::infoschema_v2::Ctx::default(), tbl_info.id)
-                    .await
-            }
+            Some(is) => match is
+                .table_by_id_checked(tidb_infoschema::infoschema_v2::Ctx::default(), tbl_info.id)
+                .await
+            {
+                Ok(t) => t,
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            },
             None => None,
         };
         let Some(tbl) = tbl else {
@@ -4024,7 +4060,10 @@ pub async fn build_no_range_table_reader(
     b.valid_can_read_temporary_or_cache_table(sctx, &ts.table)?;
 
     let tbl = match &b.is {
-        Some(is) => is.table_by_id(IsCtx::background(), ts.table.id).await,
+        Some(is) => {
+            is.table_by_id_checked(IsCtx::background(), ts.table.id)
+                .await?
+        }
         None => None,
     };
     let Some(tbl) = tbl else {
@@ -4467,8 +4506,8 @@ pub async fn build_no_range_index_reader(
     let tbl = match &b.is {
         Some(is_schema) => {
             is_schema
-                .table_by_id(IsCtx::background(), is.table.id)
-                .await
+                .table_by_id_checked(IsCtx::background(), is.table.id)
+                .await?
         }
         None => None,
     };
@@ -5332,8 +5371,8 @@ pub async fn build_table_req(
     let tbl = match &b.is {
         Some(is_schema) => {
             is_schema
-                .table_by_id(IsCtx::background(), ts.table.id)
-                .await
+                .table_by_id_checked(IsCtx::background(), ts.table.id)
+                .await?
         }
         None => None,
     };
@@ -6716,7 +6755,7 @@ async fn prepare_index_join_part_state(
 ) -> Result<IndexJoinPartState, Error> {
     let tb_id = tbl.meta().id;
     let resolved = match &b.is {
-        Some(is) => is.table_by_id(IsCtx::background(), tb_id).await,
+        Some(is) => is.table_by_id_checked(IsCtx::background(), tb_id).await?,
         None => None,
     };
     let part_tbl = match resolved {

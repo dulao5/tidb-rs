@@ -697,21 +697,32 @@ impl<'ast> PlanBuilder<'ast> {
         &mut self,
         db_name: &tidb_parser::model::CIStr,
         tbl_name: &tidb_parser::model::CIStr,
-    ) -> bool {
+    ) -> Result<bool, Error> {
         if db_name.l.is_empty() || tbl_name.l.is_empty() {
-            return false;
+            return Ok(false);
         }
         if let Some((cached_db, cached_tbl, cached_val)) = &self.is_view_cache
             && cached_db == &db_name.l
             && cached_tbl == &tbl_name.l
         {
-            return *cached_val;
+            return Ok(*cached_val);
         }
-        let is_view = self.is.as_ref().is_some_and(|is| {
-            crate::core::plan_cache_utils::table_is_view(&*is.0, db_name, tbl_name).unwrap_or(false)
-        });
+        let is_view = match self.is.as_ref() {
+            Some(is) => {
+                match crate::core::plan_cache_utils::table_is_view(&*is.0, db_name, tbl_name) {
+                    Ok(v) => v,
+                    Err(err)
+                        if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) =>
+                    {
+                        return Err(err);
+                    }
+                    Err(_) => false,
+                }
+            }
+            None => false,
+        };
         self.is_view_cache = Some((db_name.l.clone(), tbl_name.l.clone(), is_view));
-        is_view
+        Ok(is_view)
     }
 
     /// Returns a cached `ErrTableaccessDenied` for `(user, host, table)` (`rs-native-opt`).
@@ -740,16 +751,17 @@ impl<'ast> PlanBuilder<'ast> {
     /// Shared by `expressionRewriter::precollect_col_names` (slow path) and
     /// `PlanBuilder::record_col_visit_info` (fast path) so both paths share one implementation.
     // glue: shared visited-column resolution for precollect_col_names and record_col_visit_info (rs-native-opt)
+    #[allow(clippy::type_complexity)]
     pub(crate) fn resolve_visited_col<'a>(
         &mut self,
         field_name: &'a FieldName,
         col_unique_id: Option<i64>,
-    ) -> Option<(&'a str, Cow<'a, str>, &'a str)> {
+    ) -> Result<Option<(&'a str, Cow<'a, str>, &'a str)>, Error> {
         let schema = field_name.db_name.l.as_str();
         if schema.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let is_view = self.check_table_is_view(&field_name.db_name, &field_name.tbl_name);
+        let is_view = self.check_table_is_view(&field_name.db_name, &field_name.tbl_name)?;
         let (name_ref, table_cow): (&'a str, Cow<'a, str>) = if is_view {
             (
                 field_name.col_name.l.as_str(),
@@ -771,13 +783,13 @@ impl<'ast> PlanBuilder<'ast> {
             (field_name.orig_col_name.l.as_str(), table)
         };
         if name_ref.is_empty() || table_cow.is_empty() {
-            return None;
+            return Ok(None);
         }
         // The column privilege is checked in the definition of CTE.
         if self.name_map_cte.contains(table_cow.as_ref()) {
-            return None;
+            return Ok(None);
         }
-        Some((schema, table_cow, name_ref))
+        Ok(Some((schema, table_cow, name_ref)))
     }
 
     /// Appends one column's privilege `VisitInfo` entry according to `saved_views` and
@@ -853,10 +865,11 @@ impl<'ast> PlanBuilder<'ast> {
         &mut self,
         field_name: &FieldName,
         col_unique_id: Option<i64>,
-    ) {
-        if let Some((schema, table, name)) = self.resolve_visited_col(field_name, col_unique_id) {
+    ) -> Result<(), Error> {
+        if let Some((schema, table, name)) = self.resolve_visited_col(field_name, col_unique_id)? {
             self.append_one_col_visit_info(schema, table.as_ref(), name);
         }
+        Ok(())
     }
 
     /// appendColNamesToVisitInfo.
@@ -1890,7 +1903,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                 // `(db, table, "*")`, so clear `table_read_check_only` on any table not already
                 // present in Go's column visit order (#892).
                 if v.f == tidb_parser::ast::funcs::AggFuncCount {
-                    self.unmark_table_read_check_for_count();
+                    self.unmark_table_read_check_for_count()?;
                 }
             }
             AstExpr::Column(_)
@@ -3040,9 +3053,9 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
     /// `statements_summary.TABLE_NAMES` without duplicating `VisitInfo` entries (#892). Tables
     /// that already have an unmarked (Go-path) entry keep their expression-visit order.
     // glue: clear table_read_check_only for Go's lowercase collectPrivsForCount (#892)
-    fn unmark_table_read_check_for_count(&mut self) {
+    fn unmark_table_read_check_for_count(&mut self) -> Result<(), Error> {
         let Some(pc) = self.plan_ctx.as_mut() else {
-            return;
+            return Ok(());
         };
         let names: &[Arc<FieldName>] = match self.names.as_deref() {
             Some(n) => n,
@@ -3057,14 +3070,22 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         let b = &mut pc.builder;
         for field_name in names.iter() {
             let db = field_name.db_name.l.as_str();
-            let is_view = b.is.as_ref().is_some_and(|is| {
-                crate::core::plan_cache_utils::table_is_view(
+            let is_view = match b.is.as_ref() {
+                Some(is) => match crate::core::plan_cache_utils::table_is_view(
                     &*is.0,
                     &field_name.db_name,
                     &field_name.tbl_name,
-                )
-                .unwrap_or(false)
-            });
+                ) {
+                    Ok(v) => v,
+                    Err(err)
+                        if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) =>
+                    {
+                        return Err(err);
+                    }
+                    Err(_) => false,
+                },
+                None => false,
+            };
             let tbl = if is_view {
                 field_name.tbl_name.l.as_str()
             } else {
@@ -3086,6 +3107,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Now TableName in expression only used by sequence function like nextval(seq).
@@ -3161,7 +3183,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             };
             let name = Arc::clone(&self.names_ref()[i]);
             self.ctx_stack_append(col, Arc::clone(&name));
-            self.precollect_col_names(&name, Some(col_uid));
+            self.precollect_col_names(&name, Some(col_uid))?;
             return Ok(());
         } else if self.plan_ctx.is_none()
             && let Some(src) = self.source_table
@@ -3206,7 +3228,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                 _ => None,
             };
             self.ctx_stack_append(col, Arc::clone(&name));
-            self.precollect_col_names(&name, col_uid);
+            self.precollect_col_names(&name, col_uid)?;
             return Ok(());
         }
         // Check outer query schemas for correlated column references.
@@ -3238,7 +3260,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         }
         if let Some((cor, name, col_uid)) = found_cor {
             self.ctx_stack_append(cor, Arc::clone(&name));
-            self.precollect_col_names(&name, Some(col_uid));
+            self.precollect_col_names(&name, Some(col_uid))?;
             return Ok(());
         }
         let is_union_all = self.plan_ctx.as_ref().is_some_and(|pc| {
@@ -3269,12 +3291,16 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
 
     /// precollectColNames.
     // go: expressionRewriter.precollectColNames L1
-    fn precollect_col_names(&mut self, field_name: &FieldName, col_unique_id: Option<i64>) {
+    fn precollect_col_names(
+        &mut self,
+        field_name: &FieldName,
+        col_unique_id: Option<i64>,
+    ) -> Result<(), Error> {
         let Some(pc) = self.plan_ctx.as_mut() else {
-            return;
+            return Ok(());
         };
         if let Some((schema, table, name)) =
-            pc.builder.resolve_visited_col(field_name, col_unique_id)
+            pc.builder.resolve_visited_col(field_name, col_unique_id)?
         {
             pc.col_names_for_lazily_privilege_check.push(VisitedColumn {
                 name: name.to_owned(),
@@ -3282,6 +3308,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                 schema: schema.to_owned(),
             });
         }
+        Ok(())
     }
 
     /// buildSubquery translates the subquery ast to plan.

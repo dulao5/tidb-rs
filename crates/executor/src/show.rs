@@ -1445,7 +1445,10 @@ impl ShowExec {
                 &[tidb_base::gofmt::Arg::from(tbl.table_info.name.o.clone())],
             ));
         };
-        let Some(tb) = is.table_by_id(IsCtx::background(), tbl.table_info.id).await else {
+        let Some(tb) = is
+            .table_by_id_checked(IsCtx::background(), tbl.table_info.id)
+            .await?
+        else {
             return Err(errors::errorf(
                 "table %s not found",
                 &[tidb_base::gofmt::Arg::from(tbl.table_info.name.o.clone())],

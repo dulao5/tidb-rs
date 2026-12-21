@@ -95,11 +95,29 @@ impl TableInfoGetterImpl {
     /// If the physicalID corresponds to a partition, returns its parent table.
     // go: pkg/statistics/handle/util/table_info.go tableInfoGetterImpl.TableInfoByID L1
     pub async fn table_info_by_id(&self, is: &InfoSchemaV2, physical_id: i64) -> Option<TableRef> {
-        if let Some(tbl) = is.table_by_id(Ctx::background(), physical_id).await {
-            return Some(tbl);
+        match is.table_by_id_checked(Ctx::background(), physical_id).await {
+            Ok(Some(tbl)) => return Some(tbl),
+            Ok(None) => {}
+            Err(err) => {
+                tidb_base::log_warn!(
+                    "skipping incompatible table in stats TableInfoByID",
+                    "physicalID" => physical_id,
+                    "error" => &err,
+                );
+                return None;
+            }
         }
-        let (tbl, _, _) = is.find_table_by_partition_id(physical_id).await;
-        tbl
+        match is.find_table_by_partition_id_checked(physical_id).await {
+            Ok((tbl, _, _)) => tbl,
+            Err(err) => {
+                tidb_base::log_warn!(
+                    "skipping incompatible partitioned table in stats TableInfoByID",
+                    "physicalID" => physical_id,
+                    "error" => &err,
+                );
+                None
+            }
+        }
     }
 
     /// TableInfoByIDForInitStats returns the table info specified by the physicalID for
@@ -125,10 +143,18 @@ impl TableInfoGetterImpl {
             }
             cache.pid2tid.get(&physical_id).copied()
         };
-        if let Some(id) = mapped_id {
-            return is.table_by_id(Ctx::background(), id).await;
+        let target_id = mapped_id.unwrap_or(physical_id);
+        match is.table_by_id_checked(Ctx::background(), target_id).await {
+            Ok(tbl) => tbl,
+            Err(err) => {
+                tidb_base::log_warn!(
+                    "skipping incompatible table in stats TableInfoByIDForInitStats",
+                    "tableID" => target_id,
+                    "error" => &err,
+                );
+                None
+            }
         }
-        is.table_by_id(Ctx::background(), physical_id).await
     }
 
     /// TableItemByID returns the lightweight table meta specified by the physicalID.

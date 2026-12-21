@@ -1203,11 +1203,17 @@ fn hypo_index_checker(
     tbl: &CIStr,
     col: &CIStr,
 ) -> Result<isize, Error> {
-    let Ok(t) = is.table_by_name(db, tbl) else {
-        return Err(tidb_base::errors::new(format!(
-            "table '{}.{}' doesn't exist",
-            db.o, tbl.o
-        )));
+    let t = match is.table_by_name(db, tbl) {
+        Ok(t) => t,
+        Err(err) if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) => {
+            return Err(err);
+        }
+        Err(_) => {
+            return Err(tidb_base::errors::new(format!(
+                "table '{}.{}' doesn't exist",
+                db.o, tbl.o
+            )));
+        }
     };
     if let Some(cols) = &t.columns {
         for (i, tbl_col) in cols.iter().enumerate() {
@@ -1592,6 +1598,66 @@ mod kill_privilege_tests {
         assert!(
             !warns.is_empty(),
             "expected ParseParameterizedSQL warning on fallback"
+        );
+    }
+
+    #[test]
+    fn incompatible_1105_propagates_through_hypo_index_checker_and_view_check() {
+        use tidb_infoschema::infoschema_v2::{
+            IncompatibleTableEntry, TableItem, new_data, new_info_schema_v2,
+        };
+        use tidb_model::DBInfo;
+
+        let data = new_data();
+        data.add_db(
+            1,
+            DBInfo {
+                id: 10,
+                name: CIStr::new("test"),
+                ..Default::default()
+            },
+        );
+        data.add_name_only(TableItem {
+            db_name: CIStr::new("test"),
+            db_id: 10,
+            table_name: CIStr::new("incompat_v6"),
+            table_id: 101,
+            schema_version: 1,
+            tomb: false,
+        });
+        let _ = data.record_incompatible_table(IncompatibleTableEntry {
+            table_id: 101,
+            db_name: "test".to_owned(),
+            table_name: "incompat_v6".to_owned(),
+            version: 6,
+            error: "unsupported table version 6".to_owned(),
+        });
+        let is = new_info_schema_v2(None, None, data);
+
+        // 1. `hypo_index_checker` must propagate 1105 instead of turning it into "doesn't exist".
+        let err = hypo_index_checker(
+            &is,
+            &CIStr::new("test"),
+            &CIStr::new("incompat_v6"),
+            &CIStr::new("id"),
+        )
+        .unwrap_err();
+        assert!(
+            tidb_base::incompatible_metadata::is_incompatible_metadata(&err),
+            "hypo_index_checker must propagate 1105, got {err:?}"
+        );
+
+        // 2. `PlanBuilder::check_table_is_view` must propagate 1105 instead of returning `false`.
+        let mut pb = PlanBuilder {
+            is: Some(crate::core::preprocess::InfoSchemaHandle(Arc::new(is))),
+            ..Default::default()
+        };
+        let view_err = pb
+            .check_table_is_view(&CIStr::new("test"), &CIStr::new("incompat_v6"))
+            .unwrap_err();
+        assert!(
+            tidb_base::incompatible_metadata::is_incompatible_metadata(&view_err),
+            "check_table_is_view must propagate 1105, got {view_err:?}"
         );
     }
 }

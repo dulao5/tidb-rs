@@ -1278,15 +1278,20 @@ impl tidb_sessionctx::context::DomainAccessor for SnapshotDomainAccessor {
         table_id: i64,
     ) -> tidb_sessionctx::context::LatestTableLookup {
         let schema_version = self.snapshot_is.schema_meta_version();
-        match self.snapshot_is.table_by_id_resident(table_id) {
+        match self.snapshot_is.table_by_id_resident_checked(table_id) {
             Ok(Some(tbl)) => {
                 tidb_sessionctx::context::LatestTableLookup::Found(Arc::clone(tbl.meta()))
             }
             Ok(None) => tidb_sessionctx::context::LatestTableLookup::NotFound,
-            Err(()) => tidb_sessionctx::context::LatestTableLookup::NotResident {
-                table_id,
-                schema_version,
-            },
+            Err(tidb_infoschema::infoschema_v2::ResidentTableByIdError::NotResident) => {
+                tidb_sessionctx::context::LatestTableLookup::NotResident {
+                    table_id,
+                    schema_version,
+                }
+            }
+            Err(tidb_infoschema::infoschema_v2::ResidentTableByIdError::Incompatible(err)) => {
+                tidb_sessionctx::context::LatestTableLookup::Incompatible(err)
+            }
         }
     }
 
@@ -1303,6 +1308,9 @@ impl tidb_sessionctx::context::DomainAccessor for SnapshotDomainAccessor {
             }
             Ok(None) => {
                 tidb_sessionctx::context::LatestTableByNameLookup::NotResident { schema_version }
+            }
+            Err(err) if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) => {
+                tidb_sessionctx::context::LatestTableByNameLookup::Incompatible(err)
             }
             Err(_) => tidb_sessionctx::context::LatestTableByNameLookup::NotFound,
         }

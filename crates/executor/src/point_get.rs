@@ -99,13 +99,19 @@ impl ExecutorBuilder {
         } else {
             let mut q = p.clone();
             let tbl_ref = match &self.is {
-                Some(is) => {
-                    is.table_by_id(
+                Some(is) => match is
+                    .table_by_id_checked(
                         tidb_infoschema::infoschema_v2::Ctx::background(),
                         p.tbl_info.id,
                     )
                     .await
-                }
+                {
+                    Ok(t) => t,
+                    Err(err) => {
+                        self.err = Some(err);
+                        return None;
+                    }
+                },
                 None => None,
             };
             let pt_override = tbl_ref.as_deref().and_then(|t| t.get_partitioned_table());

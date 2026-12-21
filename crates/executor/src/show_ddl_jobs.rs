@@ -601,9 +601,17 @@ pub fn get_schema_name(is: &InfoSchemaV2, id: i64) -> String {
 /// Looks up table name by ID from `InfoSchemaV2` (`pkg/executor/show_ddl_jobs.go:382`).
 // go: getTableName L1
 pub async fn get_table_name(is: &InfoSchemaV2, id: i64) -> String {
-    match is.table_by_id(Ctx::background(), id).await {
-        Some(table) => table.meta().name.o.clone(),
-        None => String::new(),
+    match is.table_by_id_checked(Ctx::background(), id).await {
+        Ok(Some(table)) => table.meta().name.o.clone(),
+        Ok(None) => String::new(),
+        Err(err) => {
+            tidb_base::log_warn!(
+                "incompatible table in show_ddl_jobs::get_table_name",
+                "tableID" => id,
+                "error" => &err,
+            );
+            String::new()
+        }
     }
 }
 

@@ -217,6 +217,8 @@ pub struct StrictIncompatibleTable {
 pub struct StrictDbTablesScan {
     pub name2_id: BTreeMap<Vec<u8>, i64>,
     pub must_load_tables: Vec<TableInfo>,
+    /// Holds every compatible table decoded during the scan when
+    /// `collect_all_tables == true` (empty when `collect_all_tables == false`).
     pub extra_checked_tables: Vec<TableInfo>,
     pub incompatible: Vec<StrictIncompatibleTable>,
 }

@@ -369,7 +369,13 @@ impl TiDBCodecFuncHelper {
             )));
             return s.to_vec();
         };
-        let tbl = is.find_table_by_tbl_or_part_id_blocking(table_id);
+        let tbl = match is.find_table_by_tbl_or_part_id_blocking_checked(table_id) {
+            Ok(tbl) => tbl,
+            Err(err) => {
+                tc.append_warning(err);
+                return s.to_vec();
+            }
+        };
         let loc = tc.location();
         if tablecodec::is_record_key(&key) {
             match self.decode_record_key(&key, table_id, tbl.as_ref(), &loc) {
