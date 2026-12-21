@@ -14,4 +14,4 @@
 | T8 | 第 2 部分：`InfoCache`（spec §10） | converge 16/16（含 `gc_old_version`） | 完成（`cache.rs` 16/16，含 `gc_old_version`） |
 | T9 | 第 2 部分：Part 2 收口（S2）：`SessionTables`（10）、`SessionExtendedInfoSchema`（8 + 1 `X`）、5 个接口辅助函数、消除 2 个 `D06.3` 桩（`try_lock_mdl_inner`、`not_resident`）、更新 `govec` | `DetachTemporaryTableInfoSchema` 移入 `X` 后 converge 225/269 + 44 豁免，0 桩，写入 `blocks_done.tsv` | 进行中（`init` + `TableIsView` 已完成，合计 202/270；其余见 `part2-560-spec.md` S2） |
 | T10 | 第 2 部分：混合集群测试、N11 表级检查（随 D06.5） | — | 未开始 |
-| T11 | `#560`（`rs-native-opt`）：S1 700k 基准、S3 SIEVE/GC 停顿消除、S4 紧凑 A3 索引、S5 两阶段扫描与分批重载 | S1 前后数据达标且 `govec_infoschema` 全绿 | 规划完成（见 `part2-560-spec.md` S1、S3–S5） |
+| T11 | `#560`（`rs-native-opt`）：S1 700k 基准（含局部 Mode B 零 AST 键名校验开销）、S3 SIEVE/GC 停顿消除、S4 紧凑 A3 索引、S5 两阶段扫描（局部 Mode B + 全冷表入口严格解码/零吞 `1105`）与分批重载 | S1 前后数据达标且 `govec_infoschema` + §8.2 冷表回归全绿 | 规划完成（§9 #1 已定，见 `part2-560-spec.md` S1、S3–S5、§7.2.1） |

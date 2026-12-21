@@ -210,7 +210,8 @@ pub struct PreloadedInfoSchema {
    - Go：`runtime.MemStats`（`HeapAlloc`、`HeapInuse`、`HeapSys`、`NumGC`、`PauseNs`、`PauseTotalNs`），并支持 `GODEBUG=gctrace=1` 交叉核验 Go GC STW 暂停分布。
 2. **全量加载耗时（wall time & CPU time）**：
    - 首次冷启动全量加载（meta scan + `InitWithDBInfos`）；
-   - 第二次全量重载（含 `reset_before_full_load` 旧条目打 tomb 与新条目写入）。
+   - 第二次全量重载（含 `reset_before_full_load` 旧条目打 tomb 与新条目写入）；
+   - **S5 扫描策略专项对比（100k / 300k / 700k 表）**：拆分测量 meta 扫描阶段的三种模式 CPU 与 wall time：(i) 现网全量 `unmarshal_json_strict`（构造完整 AST）、(ii) **已锁定的局部 Mode B 零 AST 流式键名校验**（§7.2）、(iii) 纯 `id`/`name`/`version`/`must_load` 快速扫描（仅作成本下界参照，不作生产方案）。若 (ii) 在 700k 表下较 (iii) 出现明显退化，持实测数据回找 Maya 重议。
 3. **增量 `ApplyDiff` 延迟（p50 / p99）**：
    - DDL 扰动（`CREATE TABLE` / `ALTER TABLE` / `DROP TABLE` / `RENAME TABLE` 混合流）。
 4. **并发查询延迟（p50 / p99 / p99.9 / max stall ms）**：
@@ -363,27 +364,133 @@ enum VersionChain {
 - 完整严格解码最初源自 N11 Layer 3（`specs/D06.5-domain/spec.md:332` `D7 = (a1)`）：在 `load_info_schema_strict`（`crates/domain/src/domain.rs:1441`）中隔离 `TableInfo.Version > 5` 或含未知非零 JSON 字段的表（记录进 `incompatible_by_id`/`by_name` 返回 `1105`），并在 `unknown_diff_trigger.is_some()` 时判定是否可自愈清除节点级 diff 拒服。
 - 延迟加载路径 `load_table_info_once`（`crates/infoschema/src/infoschema_v2.rs:2242`）**已启用 `.with_strict_meta_decode(true)`**，且在 `:2307` 检查 `tbl_info.version > TableInfoVersion5`。
 
-### 7.2 两阶段元数据扫描设计
+### 7.2 两阶段元数据扫描设计（Mode A + 局部 Mode B 零 AST 键名校验，已定）
 
-新增 `Mutator::scan_db_tables_fast_with_version`（按 Go `GetAllNameToIDAndTheMustLoadedTableInfo` 思路扩展原始字节 `version` 检查）：
+> **Maya 最终决定（`2026-12-21`，`#1429` §9 #1）**：
+> - 采用 **Mode A + 全冷表入口严格解码条件**：冷表上任何会把表内容交给用户或规划器的路径，都必须先经过严格解码，严禁静默绕过。
+> - 对列表路径（`SHOW TABLES`、`INFORMATION_SCHEMA.TABLES` 仅查表名快路径、`SHOW STATS_META` / `SHOW STATS_HEALTHY` 等）锁定 **Option (b)——局部 Mode B 零 AST 流式 JSON 键名校验**：在启动/全量加载 Stage 1 对 `version <= 5` 的普通冷表直接校验原始 JSON 键名，不兼容表与现网一样从 `scan.name2_id` 排除，零行为变更、零访问历史依赖。
+> - 同步修复 `record_incompatible_table`（`infoschema_v2.rs:361`）与用户可见列表过滤，以及 §7.2.1 审计发现的全部绕过与吞 `1105` 漏洞。
+> - S1 必须在 100k / 300k / 700k 表规模下实测该零 AST 流式键名校验的 CPU 与 wall-time 开销（§4.2）；若明显拖慢 700k 全量加载，再持实测数据与 Maya 重议。
 
-1. **阶段 1（原始字节快速扫描，覆盖全部非 `special`/非 `mysql` 表）**：
-   - 提取 `id`（`idRegex` / 字节扫描）与 `name`（`NameExtractRegexp` 提取 `"O"`，保留 `meta/mod.rs:1136` 说明的 Go 行为）；
-   - **原始字节快速提取 `"version":<digits>`**（`pkg/meta/model/table.go:178` JSON 字段名已核验为 `"version"`；缺失视为 `0`）；若遇到非标准空白/转义/无法解析，则标记需回退完整严格解码；
-   - 执行 `is_table_info_must_load_impl(value, true, &checkAttributesInOrder)`（`meta/mod.rs:441`）；
-   - 若满足以下任一条件，进入阶段 2：
+#### 基于 `unmarshal_json_strict` 真实契约的局部 Mode B 零 AST 校验
+
+经核查 `crates/model/src/table.rs:973-1160`、`crates/model/src/types_gen.rs:469` 与 `crates/base/src/gostd/json.rs:721-904`，现网 `TableInfo::unmarshal_json_strict` 实际检查：
+- 顶层 `TableInfo::JSON_FIELDS`（精确或 ASCII 折叠匹配 `find_field`）；
+- 所有共享同一 `Decoder` 的嵌套结构体各自的 `JSON_FIELDS`（如 `cols`、`index_info`、`constraint_info`、`fk_info`、`partition`、`view`、`stats_options`、`ttl_info`、`policy_ref_info` 等）；
+- `check_table_info_leaf_objects_strict`（`table.rs:1080-1160`）额外覆盖自建局部 `Decoder` 的叶对象：`CIStr::JSON_FIELDS`（`crates/parser/src/model.rs:246`：`["O", "L"]`）与 `FieldType::JSON_NAMES`（`crates/parser/src/types/field_type.rs:842`：9 个字段）；
+- 对未知键调用 `raw_is_zero_value`（`gostd/json.rs:815`）：零值（`null` / `false` / 数值零 / `""` / `[]` / `{}`）放行并记 `log_unknown_zero_field_once`；非零值或解码错误拒绝并返结构化 `1105`。
+
+据此，新增 `Mutator::scan_db_tables_fast_with_strict_keys` 替代全量路径的 `scan_db_tables_strict`：
+
+1. **阶段 1（单遍流式零 AST 扫描，无 `Raw` DOM 树、无 `TableInfo` 分配）**：
+   - 使用字节级流式 JSON 扫描器 `validate_table_info_json_zero_ast(value)`（直接复用既有 `TableInfo::JSON_FIELDS`、各嵌套结构体 `JSON_FIELDS`、`CIStr::JSON_FIELDS` 与 `FieldType::JSON_NAMES` 作为唯一键名真源，禁止手抄双份白名单）：
+     - 单遍同时提取 `id`、`name.O`（兼容 `meta/mod.rs:1136` 的 `"O"` 提取语义，缺失时退回 `name.L` / `key_id`）、`version`（缺失视为 `0`），以及 `must_load` 判定（检查 `fk_info`、`partition`、`Lock`、`tiflash_replica`、`temp_table_type`、`policy_ref_info`、`ttl_info`、`affinity` 是否非零，消除子串顺序脆弱性）；
+     - 同步校验顶层及 `unmarshal_json_strict` 覆盖的全部嵌套对象键名，并校验 JSON 语法合法性（含值边界与标量 token 类别匹配）；
+     - 对绝大多数合法 `version <= 5` 且不含未知键的普通冷表：**零堆上 DOM 树、零 `TableInfo` / `ColumnInfo` / `IndexInfo` 分配**，直接写入 `scan.name2_id`！
+   - 若满足以下任一条件，立即回退至 **阶段 2**：
      1. `is_special || is_mysql`（内存库与 L4 核心系统表校验）；
-     2. `must_load == true`（TTL / TiFlash / 分区 / 特殊属性 / 外键等）；
+     2. `must_load == true`（TTL / TiFlash / 分区 / 特殊属性 / 外键 / `Lock` / `affinity` 等）；
      3. 提取到的 `version > 5`（立即精确隔离 L3 不兼容表）；
-     4. 原始字节提取 `id` / `name` / `version` 失败或歧义。
-   - **否则**（占 700k 表的绝大多数普通冷表）：直接将 `(key_name, id)` 写入 `name2_id`，**跳过 `TableInfo` 完整 JSON 反序列化与 AST 分配**！
+     4. 遇到**任何未知键**（无论是零值还是非零值——零值交由 Stage 2 精确记告警放行，非零值交由 Stage 2 精确报结构化 `1105` 并从 `scan.name2_id` 排除，零重复报错逻辑）；
+     5. 遇到 JSON 语法异常、键名含转义序列（如 `\uXXXX`）、重复/歧义字段、`id`/`name`/`version` 解析失败或已知字段类型不符。
+   - **为什么在全量 Stage 1 而非 `SHOW TABLES` 时校验**：`SHOW TABLES` / `I_S.TABLES` 快路径内存中不持有原始 JSON 字节；若在查询期校验须重新扫 TiKV（退化为全库 KV 扫描），而在 Stage 1 扫描时 `value: &[u8]` 已在手中，零额外 I/O 且在发布 `InfoSchemaV2` 之前即确保 `by_name` 干净。
 2. **阶段 2（完整 `unmarshal_json_strict` 严格解码）**：
-   - 仅对上述命中集合执行严格解码，完全保留 L3 `incompatible` 隔离与 L4 `mysql` 核心系统表校验；
-   - 所有冷表在首次访问触发 `load_table_info_once`（`infoschema_v2.rs:2242`）时，继续执行完整 `unmarshal_json_strict` 与 `version > 5` 检查并写入 `data.record_incompatible_table(...)`（仍返回 `1105`，绝不退化为 `1146`）。
+   - 仅对上述命中集合执行完整 `unmarshal_json_strict` 与 `version > TableInfoVersion5` 检查，报错文案、`log_unknown_zero_field_once` 指标与 `scan.incompatible` 隔离行为与现网 **100% 一致**；
+   - `scan.incompatible` 中的表与现网（`meta/mod.rs:1093-1134, 1147` 与 `builder.rs:1176-1179`）一致，**不写入 `scan.name2_id`**；
+   - 所有冷表在首次访问触发 `load_table_info_once`（`infoschema_v2.rs:2242`）时，继续执行完整 `unmarshal_json_strict`（含完整值解析与类型校验）与 `version > 5` 检查；若发现运行期新写入的不兼容元数据，调用 `data.record_incompatible_table(...)` 返 `1105` 并从用户可见列表隐藏（§7.2.1）。
 3. **关键安全护栏（L2 未知 diff 自愈场景）**：
-   - 当 `unknown_diff_trigger.is_some()` 或 `self.upgrade_guard.has_diff_refusal()` / `needs_schema_recovery_probe()` 为真时，**必须继续执行全量 `scan_db_tables_strict`**，确保没有任何携带未知非零 JSON 字段的冷表能绕过 L2 拒服自愈检查。
+   - 当 `unknown_diff_trigger.is_some()` 或 `self.upgrade_guard.has_diff_refusal()` / `needs_schema_recovery_probe()` 为真时，**必须继续执行全量 `scan_db_tables_strict`**（完整 AST 严格解码），确保没有任何异常冷表绕过 L2 拒服自愈检查。
 
-> **开放权衡点（待 N11 / D06.5 维护者确认，见 §9）**：在普通冷启动 / `gap >= 10000` 重载下（无 `unknown_diff_trigger`），两阶段扫描使 `tidbrs_unknown_metadata{kind="table"}` 对“**`version <= 5` 但含未知非零 JSON 字段且从未被访问过的冷表**”延后至首次延迟加载时才告警（`version > 5` 仍立即在全量加载时计数并隔离）。若 N11 严格要求冷启动时即告警所有未知字段冷表，则采用备选 **Mode B**（流式零 `TableInfo` 分配 JSON 键名校验器），具体 CPU 代价由 S1 实测对比决定。
+> **为什么不选 (a) 仅过滤已访问表 或 (c) 接受可见性差异**：
+> - **(a)** 在首次访问前，含未知非零字段（可能影响表可见性/状态）的 `version <= 5` 冷表仍会出现在 `SHOW TABLES` / `I_S.TABLES` 快路径 / `SHOW STATS_*` 中，且结果随访问历史漂移；
+> - **(c)** 改变既有 N11 安全基线（现网全量严格解码会在启动时排除不兼容表）。
+> - **(b)** 100% 保全现网 N11 语义，唯一代价是 Stage 1 单遍零 AST 键名校验的 CPU 开销（**估计（基于源码结构推算，待 S1 基准实测验证）**显著低于完整 `Raw` DOM + `TableInfo` AST 构造，需由 S1 在 100k / 300k / 700k 表下实测确认）。
+
+#### `record_incompatible_table` 与列表隐藏 + `1105` 优先语义
+
+现网 `Data::record_incompatible_table`（`infoschema_v2.rs:361-393`）仅写入 `incompatible_by_id` 与 `incompatible_by_name`，不移除/屏蔽 `by_name` 中的条目，导致运行期懒加载或增量路径标记某表不兼容后，它仍会出现在 `SHOW TABLES`、`I_S.TABLES`（快路径）与 `SHOW STATS_*` 中直到下次全量重载。
+
+**修复方案（保留多版本 `by_name` / `by_id` 完整，在列表层过滤）**：
+- **不原地删除 `by_name` / `by_id` 条目**：避免破坏多版本 B-tree 的 GC anchor / `tomb` 语义、历史 `AS OF` 快照视图，以及 `handle_incompatible_apply_table`（`builder.rs:866`）和 `try_load_schema_diffs`（`domain.rs:1837`）对 `table_item_by_id` 的原始映射需求。
+- 在所有**用户可见列表接口**（`schema_simple_table_infos`、`iterate_all_table_items`、严格隔离版 `schema_table_infos`）中，以 S4 的 `has_incompatible: AtomicBool`（`Ordering::Acquire`）快路径门控过滤：仅当 `has_incompatible == true` 时读取 `incompatible_by_id` / `incompatible_by_name` 跳过对应 `table_id` 或 `(db_l, tbl_l)`（正常空集零锁、零开销；同时检查 `table_id` 防止表被重命名后漏网）。
+- **直接查找仍必返 `1105`、绝不退化为 `1146`**：已逐行核验 `table_by_name`（`infoschema_v2.rs:1539-1548`）与 `table_by_name_resident`（`:1619-1628`）在 `!h.found` 时查 `incompatible_error_by_name`、在 `h.found` 时查 `incompatible_error_by_id(itm.table_id)`；`table_by_id_checked`（`:1298-1300`）先查 `incompatible_error_by_id(id)`。但 `table_by_id_resident`（`:1725-1748`）漏检 `incompatible_error_by_id(id)`，随 §7.2.1 一并补齐。
+
+### 7.2.1 全仓冷表读取入口审计与补齐方案
+
+以下表格逐项列出全仓读冷表或向用户/执行器/规划器暴露表元数据的入口（基于当前工作树源码逐行核验）：
+
+#### A. `InfoSchemaV2` 核心方法（`crates/infoschema/src/infoschema_v2.rs`）
+
+| 入口与源码位置 | 经严格解码？ | 透传 `1105`？ | 主要调用方 / 风险 | S5 补齐方案 |
+|---|---|---|---|---|
+| `load_table_info_once` (`:2219-2344`, Reader `:2242`) | **是**（`.with_strict_meta_decode(true)` + `:2307` `version > 5`） | **是**（`mysql` 返 systable 错，普通表 `record_incompatible_table` 返 `1105`） | 所有异步冷表回填共用入口 | 保持不变；配合列表中 `has_incompatible` 过滤实现运行期隔离表即时隐藏 |
+| `table_by_name` (`:1501-1577`) / `table_by_name_blocking` (`:1639-1647`) | **是**（委托 `load_table_info_once`） | **是**（部分调用方吞错，见 D 组） | 规划/执行/DDL/SHOW/统计 | 入口不变；逐个修复吞错调用方（见 D 组） |
+| `table_by_name_resident` (`:1584-1633`) | 仅查缓存 + `incompatible_by_*`（不读 TiKV） | **是**（部分调用方吞错，见 C 组） | `InfoSchemaLookup`、`Domain`、`preprocess`、`session` | 入口不变；修复 `latest_table_by_name_resident` 吞错（见 C 组） |
+| `table_by_id_checked` (`:1292-1348`) | **是**（先查 `incompatible_error_by_id`，冷表走 `load_table_info_once`） | **是**（`:1338-1340` 透传；非不兼容错误返 `Ok(None)`） | `domain.rs:1841`、`session.rs:620` | 保持；作为其他 ID 路径改造目标 |
+| **`table_by_id` (`:1287-1289`)** | **是**（底层走 `table_by_id_checked`） | **否 — 吞 `1105`！**（`.ok().flatten()`） | `show.rs:1447`、`executor/builder.rs` 多处、`point_get.rs:103`、`batch_point_get.rs:144`、`sample.rs:117`、`keydecoder.rs:136`、`infoschema_reader.rs:2342,3757`、`show_ddl_jobs.rs:604`、`bundle_builder.rs:82`、`apply_drop_table_v2` `:2571`、`statistics/src/handle/util.rs:98,129,131` | 用户/执行器/诊断路径全部改用 `table_by_id_checked` 透传 `1105`；内部 `bundle_builder.rs:82`、`apply_drop_table_v2` `:2571` 与 `statistics` 后台至少记告警且不因 `1105` 丢失 `tomb` |
+| **`table_info_by_id` (`:1765-1768`)** | **是**（经 `table_by_id`） | **否 — 吞 `1105`！** | 兼容包装（生产调用走 `util.rs`） | 新增 `table_info_by_id_checked` 供用户路径使用 |
+| **`table_by_id_blocking` (`:1652-1659`)** | **是**（经 `table_by_id`） | **否 — 吞 `1105`！** | `find_table_by_tbl_or_part_id_blocking`（`:1665,1669`） | 新增 `table_by_id_blocking_checked` 透传 `1105` |
+| **`find_table_by_partition_id` (`:2056-2094`) / `find_table_info_by_partition_id` (`:1917-1927`)** | **是**（经 `table_by_id`） | **否 — 吞 `1105`！** | `infoschema_reader.rs:3381,3782`、`keydecoder.rs:154`、`statistics/src/handle/util.rs:101` | 新增 `find_table_by_partition_id_checked` / `find_table_info_by_partition_id_checked` 透传 `1105` |
+| **`find_table_by_tbl_or_part_id_blocking` (`:1664-1675`)** | **是**（经 `table_by_id_blocking`） | **否 — 吞 `1105`！** | `expression_codec_fn.rs:372` | 改用 `_checked` 透传 `1105`（或由函数签名显式返回/记录错误） |
+| **`table_by_id_resident` (`:1725-1748`)** | 仅查缓存（**漏检 `incompatible_error_by_id`！**） | **否 — 返回 `Result<_, ()>`** | `InfoSchemaLookup`（`plan_cache_utils.rs:167,177` 上层补查了，安全）；`Domain::latest_table_by_id_resident`（`domain.rs:4239`）与 `SnapshotDomainAccessor`（`session.rs:1281`）**未补查**！ | 入口先查 `self.data.incompatible_error_by_id(id)`，返回 `Result<Option<TableRef>, Error>`（或新增 `_checked` 变体） |
+| **`table_exists` (`:2097-2101`)** | **是**（经 `table_by_name`） | **否 — 吞 `1105` 为 `false`！** | `VisibleChecker::enter`（`show.rs:237`）：不兼容表返 `false` 导致**跳过 `SelectPriv` 校验、绑定误判可见**！ | 新增 `table_exists_checked(&self, schema, table) -> Result<bool, Error>`（`ErrTableNotExists => Ok(false)`，其余含 `1105` 透传）；`show.rs:237` 改调 `table_exists_checked` |
+| **`snapshot_reader` (`:1793-1804`) & `schema_table_infos` (`:1808-1859`)** | **否 — 严重绕过！**（`:1803` 未设 `.with_strict_meta_decode(true)`，`list_tables` 走非严格 `unmarshal_json` 且不查 `version > 5`） | **否**（mock 模式 `:1829` 也调 `table_by_id` 吞 `1105`） | 几乎所有 `I_S.*` 慢路径、`SHOW FULL TABLES`、`SHOW TABLE STATUS`、`SHOW STATS_*`、`TABLE_STORAGE_STATS`、`apply_drop_schema_v2`、`helper.rs:488,540` | **必改**：(1) `snapshot_reader()` 设 `.with_strict_meta_decode(true)`；(2) `schema_table_infos` 改调按表隔离的严格扫描（逐表 `unmarshal_json_strict` + `version > 5`：`mysql` 核心表返 `Err(incompatible_systable_err)`，普通不兼容表 `record_incompatible_table` 并从返回列表排除，不毒化同库其他表）；(3) mock 模式 `:1829` 改调 `table_by_id_checked` 并按表隔离 |
+| **`schema_simple_table_infos` (`:1863-1913`)** | **否 — 直接读 `by_name`** | **否 — 不过滤 `incompatible_by_*`** | `SHOW TABLES`（`show.rs:763`）、`SHOW STATS_META`/`HEALTHY`（`show_stats.rs:690,789`）、`schema_table_infos` mock 分支（`:1824`） | **局部 Mode B（全量 Stage 1 零 AST 键名校验）** + **`has_incompatible` 快路径过滤 `incompatible_by_id`** |
+| **`iterate_all_table_items` (`:1372-1397`)** | **否 — 直接读 `by_name`** | **否 — 不过滤 `incompatible_by_*`** | `I_S.TABLES` 仅查库/表名快路径（`infoschema_reader.rs:974`） | **局部 Mode B（全量 Stage 1 零 AST 键名校验）** + **`has_incompatible` 快路径过滤 `incompatible_by_id`** |
+| `table_item_by_id` (`:1353-1366`) / `table_item_by_partition_id` (`:2037-2043`) / `table_id_by_partition_id` (`:2047-2053`) / `table_is_cached` (`:1401-1424`) | 纯内存索引（不暴露 `TableInfo` 字段） | 不适用（仅返名/ID/bool） | `builder.rs:866`（报错取表名）、`domain.rs:1837`（判 `mysql` 归属）、`infoschema_reader.rs:3564`（缓存状态）、`plan_cache_utils.rs:190`、`util.rs:138` | **保留原始映射**（供报错与 `mysql` 校验）；随后取 `TableRef` 的路径均走 `checked` |
+| `list_tables_with_special_attribute` (`:2719-2773`) | **是**（仅读 `table_info_resident`，全部来自 Stage 2 / `ApplyDiff` 严格解码） | 不适用 | `bundle_builder.rs:2689,2703`、`show_stats.rs:674,773`、`util.rs:149` | 保持（依赖 Stage 2 与 `ApplyDiff` 持续严格解码） |
+| `table_info_by_name` (`:1752-1761`) | **是**（委托 `table_by_name`） | **是** | `crates/store/src/cached_table.rs:210` | 保持 |
+| `get_table_referred_foreign_keys` (`:2141-2149`) | **是**（仅由已严格解码的 FK 表写入） | 不适用 | `Data::add/delete_referred_foreign_keys` | 保持 |
+| `table_is_sequence` / `get_sequence_by_name` / `schema_by_table` / `find_table_by_tbl_or_part_id`（S2 新增） | 按 S2 设计委托 `table_by_name` / `table_by_id_checked` | **须是** | 规划器/执行器辅助函数 | `TableIsSequence` 与 `table_is_view` 一致：透传 `1105`，不折为 `false`；`FindTableByTblOrPartID` 走 `checked` |
+| `schema_by_name` / `schema_by_id` / `schema_exists` / `all_schemas` / `all_schema_names` | 仅库级 `DBInfo`（非冷表 `TableInfo` 路径） | 不适用（`DBInfo` 属 D06.5 范围） | 全局 | 本次冷表审计外，维持现状 |
+
+#### B. `Mutator` 与 `meta` 层（`crates/infoschema/src/meta/mod.rs`、`crates/meta/src/`）
+
+| 入口与源码位置 | 尊重 `strict_meta_decode`？ | 检查 `version > 5`？ | 风险与补齐方案 |
+|---|---|---|---|
+| `Mutator::get_table` (`:1301-1319`) | **是**（经 `decode_table_info_bytes` `:762`） | **否**（由调用方检查） | 保持；所有表定义读取方须传 `with_strict_meta_decode(true)` 并查 `version > 5` |
+| `Mutator::iter_tables` (`:967-985`) | **是**（经 `decode_table_info_bytes`） | **否** | 无生产冷表调用（仅测试）；未来调用须启用 strict + 版本检查 |
+| `Mutator::list_tables` (`:1163-1176`) | **是**（经 `decode_table_info_bytes`） | **否**；且遇首个坏表即 `err?` 终止整库扫描 | 保持 Go 兼容语义；`schema_table_infos` 改调新的按表隔离严格扫描（含 `version > 5` 检查） |
+| `Mutator::get_all_name_to_id_and_the_must_loaded_table_info` (`:1007-1046`) | 仅对 `must_load` 子集尊重；非 `must_load` **不校验键名也不查 `version > 5`** | **否** | 保持 Go 对照/测试用途；生产全量加载走 S5 `scan_db_tables_fast_with_strict_keys` |
+| `Mutator::scan_db_tables_strict` (`:1052-1159`) | **无条件严格**（`:1084` `unmarshal_json_strict`） | **是**（`:1115`） | `unknown_diff_trigger` / `has_diff_refusal` / `needs_schema_recovery_probe` 及 `mysql` 探测（`domain.rs:3675`）继续使用；常规全量加载切换为 `scan_db_tables_fast_with_strict_keys` |
+| `Mutator::check_table_exists` (`:1323-1329`) | 仅 `h_get` 存在性（不解码 JSON） | **否** | 当前仅 `govec_meta.rs` 测试调用；未来若接入用户可见路径须经严格解码或零 AST 校验 |
+| `Domain::get_snapshot_meta` (`domain.rs:1104-1106`) | 默认 **`strict=false`** | **否** | 标注契约：返给调用方的快照 `Mutator` 若用于读 `TableInfo`，须显式 `.with_strict_meta_decode(true)`（其他 `meta::new_reader` 均仅读非表元信息：`domain.rs:999` MDL、`autoid/mod.rs:328` auto-id、`show_ddl_jobs.rs:234`/`show_ddl_job_queries.rs:48` DDL job、`show_bdr_role.rs:62` BDR、`executor/builder.rs:1608` schema version） |
+| `crates/meta/src/reader.rs:77,93` / `infoschema.rs:91`（独立 PoC `tidb-meta`） | 使用 `serde_json`，不走 `InfoSchemaV2` | 不在 S5 范围 | 仅 `crates/poc/domain/src/sync.rs:3215-3258` 使用（`poc/session/src/lib.rs:1704` 另有 `check_l3_table_by_name`）；不在 `InfoSchemaV2` S5 范围，另行按需跟踪 |
+
+#### C. `Domain`、`Builder` 与 `SnapshotDomainAccessor`
+
+| 入口与源码位置 | 经严格解码？ | 透传 `1105`？ | S5 补齐方案 |
+|---|---|---|---|
+| `Domain::load_info_schema_strict` (`domain.rs:1441-1578`) / `fetch_schemas_with_tables` (`:1659-1742`) | **是**（调用点 `:1371,1406` 均 `strict=true`） | **是** | 常规切至 `scan_db_tables_fast_with_strict_keys`；`unknown_diff_trigger` / `has_diff_refusal` / `needs_schema_recovery_probe` 保留 `scan_db_tables_strict` |
+| `Domain::try_load_schema_diffs` (`domain.rs:1749-1856`) -> `Builder::apply_diff` (`builder.rs:104-162`) / `apply_create_table` (`:901-979`) / `get_table_ids` (`:555-618`) / `apply_refresh_meta` (`:242-362`) | **是**（调用点 `domain.rs:1146,1213,1215,1356` 均 `strict=true`） | **是**（`handle_incompatible_apply_table` 隔离或返 `mysql` systable 错；`:1841` 用 `table_by_id_checked`） | 保持；顺手确保 `domain.rs:1840` 不吞 `table_by_id_checked` 返回的 `Err(1105)`（虽然 `apply_create_table` 已前置拦截） |
+| `Builder::apply_drop_table_v2` (`infoschema_v2.rs:2556-2605`) | 经 `table_by_id`（`:2571`） | **否 — 吞 `1105` 未写 `tomb`** | `:2564` 已清 `incompatible` 标记，改用 `table_by_id_checked` 或按 `table_item_by_id` 兜底写 `tomb`，避免残留幽灵索引 |
+| `Builder::apply_drop_schema_v2` (`infoschema_v2.rs:2523-2552`) | 经 `schema_table_infos`（`:2532`，现网绕过） | **否**（`:2536-2539` 吞错） | 随 `schema_table_infos` 严格隔离修复；补收被隔离表的 `table_id` 以正确写 `tomb` 并对 `mysql` 报错不静默吞掉 |
+| `Builder::apply_recover_schema` (`infoschema_v2.rs:2384-2398`) | 普通路径经严格 `m`（`read_table_from_meta` 为 D06.2 桩） | **是** | 保持 |
+| `Domain::probe_mdl_schema_only` (`domain.rs:3633-3699`) | **是**（`strict=true` + `scan_db_tables_strict` `:3675`） | **是** | 保持 |
+| **`Domain::latest_table_by_id_resident` (`domain.rs:4234-4247`) & `SnapshotDomainAccessor::latest_table_by_id_resident` (`session.rs:1276-1291`)** | 经 `table_by_id_resident`（漏检 `incompatible_error_by_id`） | **否** | 随 `table_by_id_resident` 修复；在 `LatestTableLookup` 增加 `Incompatible(Error)` 分支透传 `1105` |
+| **`Domain::latest_table_by_name_resident` (`domain.rs:4250-4264`) & `SnapshotDomainAccessor::latest_table_by_name_resident` (`session.rs:1294-1309`)** | 经 `table_by_name_resident` | **否 — `Err(_)` 吞成 `NotFound`！** | `preprocess.rs:1605` 会把 `1105` 误报成 `1146`！在 `LatestTableByNameLookup` 增加 `Incompatible(Error)` 透传 `1105` |
+
+#### D. 执行器 / 规划器 / 存储 / 统计调用方
+
+| 调用方与源码位置 | 底层入口 | 当前状态与风险 | S5 补齐方案 |
+|---|---|---|---|
+| `I_S.TABLES` 快路径（`infoschema_reader.rs:970-1017`） | `iterate_all_table_items` | **绕过严格解码 + 不隐藏运行期隔离表** | 局部 Mode B（Stage 1 零 AST 键名校验）+ `has_incompatible` 过滤 `incompatible_by_id` |
+| `SHOW TABLES`（`show.rs:758-773`） | `schema_simple_table_infos` | **绕过严格解码 + 不隐藏运行期隔离表** | 同上 |
+| `SHOW STATS_META` / `SHOW STATS_HEALTHY`（`show_stats.rs:690,789`） | `schema_simple_table_infos` + `list_tables_with_special_attribute` | **绕过严格解码 + 不隐藏运行期隔离表** | 同上 |
+| `I_S.TABLES` 慢路径（`:1019`）、`COLUMNS`（`:4283` 无表名时）、`PARTITIONS`（`:1167`）、`STATISTICS`（`:527`）、`KEY_COLUMN_USAGE`（`:806`）、`TABLE_CONSTRAINTS`（`:1591`）、`REFERENTIAL_CONSTRAINTS`（`:647`）、`VIEWS`（`:1457`）、`SEQUENCES`（`:1704`）、`CHECK_CONSTRAINTS`（`:1353`）、`TIDB_CHECK_CONSTRAINTS`（`:1407`）、`SHOW FULL TABLES`（`show.rs:781`）、`SHOW TABLE STATUS`（`infoschema_reader.rs:2938`）、`SHOW STATS_LOCKED/HISTOGRAM/BUCKETS/TOP_N/EXTENDED` 与 `SHOW COLUMN_STATS_USAGE`（`show_stats.rs:67,140,298,398,579,905`）、`TABLE_STORAGE_STATS` 无表名（`infoschema_reader.rs:5115`） | `schema_table_infos` | **严重绕过**（现网 `snapshot_reader()` 未开 strict） | 随 `schema_table_infos` 严格隔离修复（普通表隔离隐藏、`mysql` 核心表返 `1105`）；`COLUMNS` 指定表名走 `:3805` `table_by_name` ✅ |
+| `list_schemas_and_tables` 按 ID/分区 ID（`infoschema_reader.rs:3757,3782`） | `table_by_id` / `find_table_by_partition_id` | **吞 `1105` 并静默跳过** | 改调 `_checked`：隔离并记录，或与点查语义一致透传 `1105`（`mysql` 核心表必返 `1105`） |
+| `TABLE_STORAGE_STATS` 指定表名（`infoschema_reader.rs:5128`） | `table_by_name` | **`if let Ok` 吞 `1105`** | 仅跳过 `ErrTableNotExists`，透传 `1105` |
+| `Helper::find_table_index_of_region` / `get_tables_info_with_key_range`（`crates/store/src/driver/helper.rs:488,540`） | `schema_table_infos` | **绕过 + `.ok().flatten().unwrap_or_default()` 吞错** | 随 `schema_table_infos` 严格隔离修复，且不吞 `Err(1105)`（至少 `log_warn!` 或返 `Result`） |
+| `VisibleChecker::enter`（`show.rs:237`） | `table_exists` | **吞 `1105` 变 `false`，跳过权限检查！** | 改调 `table_exists_checked`，透传 `1105` |
+| `ShowExec::get_table`（`show.rs:1447`） | `table_by_id` | **吞 `1105` 变 `"table %s not found"`** | 改调 `table_by_id_checked` |
+| `get_regions_info_for_table`（`infoschema_reader.rs:2342`） | `table_by_id` | **吞 `1105` 变 `ErrTableNotExists`** | 改调 `table_by_id_checked` |
+| `table_or_partition_not_exist`（`infoschema_reader.rs:3370,3381`） | `table_by_name` / `find_table_by_partition_id` | **`Err(_) => true` 吞 `1105` 误判不存在** | 改返 `Result<bool, Error>`，仅 `ErrTableNotExists` 返 `true`，透传 `1105` |
+| `executor/src/builder.rs`（`:1534` `table_by_name` `if let Ok`；`:1866,1881,3543,4027,4470,5335,6719` `table_by_id`）、`point_get.rs:103`、`batch_point_get.rs:144`、`sample.rs:117`、`keydecoder.rs:136,154`、`show_ddl_jobs.rs:604`、`ddl.rs:124,222` | `table_by_name` / `table_by_id` / `find_table_by_partition_id` | **吞 `1105`**（部分误报 `1146` 或静默回退） | 改用 `_checked` 变体；`if let Ok` / `map_err(\|_\| ErrTableNotExists)` 仅匹配 `ErrTableNotExists` 并透传 `1105` |
+| `planner/src/core/expression_rewriter.rs:711` | `table_is_view` | **`.unwrap_or(false)` 吞 `1105`**（对比 `logical_plan_builder.rs:1796` 已用 `?`） | 仅对 `ErrTableNotExists` 返 `false`，透传 `1105` |
+| `planner/src/optimize.rs:1206`（`hypo_index_checker`） | `table_by_name` | **`let Ok(t) = ... else` 把 `1105` 误报为 `"doesn't exist"`** | 透传 `is_incompatible_metadata` 错误 |
+| `planner/src/core/expression_codec_fn.rs:372` | `find_table_by_tbl_or_part_id_blocking` | **吞 `1105`**（对比 `:171` `table_by_name_blocking?` ✅） | 改用 `_checked` 透传或至少告警 |
+| `statistics/src/handle/util.rs:98,101,129,131` | `table_by_id` / `find_table_by_partition_id` | 内部 stats 吞 `1105` 为 `None` | 遇 `1105` 记告警（不向用户暴露 `TableInfo`） |
+| 已确认透传 `1105` 的路径（无需改动） | — | `infoschema_reader.rs:3034,3805,4066`、`show.rs:737`、`show_ddl_jobs.rs:389,439`、`show_next_row_id.rs:91`、`session/src/session.rs:539,620`、`session/src/sessionexpr.rs:1237`、`planner/src/core/preprocess.rs:1101`、`planner/src/core/plan_cache_utils.rs:126,167,177`、`planner/src/core/expression_codec_fn.rs:171` | 保持（测试守卫防回退） |
 
 ### 7.3 非饿死分批重载（`reset_before_full_load` + `InitWithDBInfos`）
 
@@ -414,11 +521,11 @@ flowchart LR
 
 | 切片 | 可并行性 | 标记 | 交付与完成条件 |
 |---|---|---|---|
-| **S1** | 可与 S2 并行 | 基准基础设施 | `tools/bench/infoschema-700k/`（Go `v8.5.8` + `tidb-rs`），产出 100k / 300k / 700k 基线报告（含 RSS、`allocated`、加载耗时、`ApplyDiff` p50/p99、4 工况查询 p50/p99/p99.9/max stall、Go GC trace）并确认 700k 在开发机 15 GiB RAM 可行性 |
+| **S1** | 可与 S2 并行 | 基准基础设施 | `tools/bench/infoschema-700k/`（Go `v8.5.8` + `tidb-rs`），产出 100k / 300k / 700k 基线报告（含 RSS、`allocated`、加载耗时、**局部 Mode B 零 AST 流式键名校验 vs 全量严格解码 vs 纯正则扫描三方对比**、`ApplyDiff` p50/p99、4 工况查询 p50/p99/p99.9/max stall、Go GC trace）并确认 700k 在开发机 15 GiB RAM 可行性 |
 | **S2** | 可与 S1 并行 | `D06.3` 收口 | 23 个 Part 2 函数 + 1 个 `X`（`DetachTemporaryTableInfoSchema`）+ `try_lock_mdl_inner` 接线 + `PreloadedInfoSchema` 消除 `not_resident` + 移除 `router/mod.rs` D06.3 特判 + 更新 `govec_infoschema` + **关闭 `D06.3` 到 `data/blocks_done.tsv`** |
 | **S3** | 依赖 S1 基线 | `rs-native-opt` | SIEVE 分片索引锁/淘汰解耦（消除 262k 悬崖）+ `table_info_mem_size` 补全 + 锁最小化分块 `GCOldVersion`（保留 `#195`）+ S1 前后对比数据 + 全量 `govec_infoschema`（220 + 种子 1–8） |
 | **S4** | 依赖 S3（建议独立 PR） | `rs-native-opt` | `CompactTableItem` + 两级 `by_name` + `Arc<CIStr>` 库名 intern + 借用零分配查找 + `has_incompatible: AtomicBool` 快路径 + S1 前后对比数据 + 全量 `govec_infoschema` |
-| **S5** | 依赖 S4 | `rs-native-opt` | 两阶段轻量扫描（保留 `version > 5` 即时隔离 + 延迟加载严格解码 + `unknown_diff_trigger` 全量严格解码）+ 分批非饿死重载 + S1 前后对比数据 + 全量 `govec_infoschema` + Go/Rust 语义等价测试 |
+| **S5** | 依赖 S4 | `rs-native-opt` | 两阶段扫描（**Mode A + 局部 Mode B 零 AST 键名校验**，`scan_db_tables_fast_with_strict_keys` + `unknown_diff_trigger` 全量严格解码）+ **§7.2.1 全部冷表入口严格解码/零吞 `1105` 修复与 `record_incompatible_table` 列表隐藏** + 分批非饿死重载 + S1 前后对比数据 + 全量 `govec_infoschema` + Go/Rust 语义等价测试 |
 
 ### 8.2 测试与验收矩阵
 
@@ -430,14 +537,16 @@ flowchart LR
 | `govec_infoschema` 全回归 | 220 场景 + 种子 1–8（1,760 场景），含大小写 rename `CIStr` `(o, l)` 重复怪癖、`applyModifySchema*V2` 共享 `DBInfo` 替换、`#195` GC 截止版本保留 | S2–S5 |
 | SIEVE 并发与淘汰语义 | `sieve::tests` 全量通过 + 700k 缓存条目下 8+ 线程无悬崖吞吐验证 + 精确 `at most 10 evictions per Set` 与 `Hand::Stale` | S3 |
 | 分块 GC 正确性 | 并发插入更新版本 + 截止版本 GC 交叉压测（验证二次校验永不误删 anchor），无双写锁停顿尖峰 | S3 |
-| 两阶段扫描等价性 | 对齐 Go `GetAllNameToIDAndTheMustLoadedTableInfo`：对比 must-load 集合完全一致、lazy-load 严格解码行为一致、`version > 5` 即时隔离一致、`unknown_diff_trigger` 触发全量严格解码、`TableInfo` 字段逐字节一致 | S5 |
-| 正式性能验收 | 在安静专用裸机/云主机（**非 `.251`**）跑 S1 全套 100k / 300k / 700k 对照 Go `v8.5.8`，达成 §4.3 胜出目标 | S5 收尾 |
+| 两阶段扫描等价性与局部 Mode B | 对齐 Go `GetAllNameToIDAndTheMustLoadedTableInfo` 与现网严格扫描：对比 must-load 集合一致、lazy-load 严格解码一致、`version > 5` 即时隔离一致、`unknown_diff_trigger` 触发全量严格解码、`TableInfo` 字段逐字节一致；注入 **`version <= 5` 含未知非零 JSON 字段（顶层及嵌套如 `cols[]` / `index_info[]` / `FieldType` / `CIStr`）与未知零值字段** 的冷表，验证零值放行告警、非零值回退 Stage 2 报结构化 `1105` 并从 `scan.name2_id` 排除 | S5 |
+| **冷表列表与首次访问前后对比（Lydia 指定）** | 构造 `version <= 5` 且含未知非零 JSON 字段的冷表，分别测试 **全量启动时即存在** 与 **全量启动后、首次访问前被新版本 Go 节点写入** 两种情形，对比 **首次访问前 / 后** 的 `SHOW TABLES`、`I_S.TABLES`（仅查 `TABLE_SCHEMA` / `TABLE_NAME` 快路径）、`SHOW STATS_META` / `SHOW STATS_HEALTHY` 与现网严格模式一致（启动时已坏的表前后均不可见；运行期变坏的表在首次访问触发 `record_incompatible_table` 后立即从上述列表隐藏），且直接 `SELECT` / `table_by_name` / `table_by_id_checked` **前后均返 `1105` 而非 `1146`** | S5 |
+| **全冷表入口零绕过/零吞 `1105` 回归（§7.2.1）** | 对 `schema_table_infos`（含 `I_S.COLUMNS` / `TABLES` 慢路径 / `SHOW FULL TABLES` / `SHOW TABLE STATUS` / `SHOW STATS_*` / `TABLE_STORAGE_STATS` / `helper.rs` 及 mock 分支：`mysql` 核心表返 `1105`、普通不兼容表按表隔离不毒化同库其他表）、`table_exists_checked`（`VisibleChecker::enter` 不再跳过权限检查）、`table_by_id_checked` / `find_table_by_partition_id_checked` / `table_by_id_blocking_checked` / `table_by_id_resident`、`latest_table_by_name_resident` / `latest_table_by_id_resident`、`apply_drop_table_v2` / `apply_drop_schema_v2`、`show.rs:1447`、`infoschema_reader.rs:2342,3381,3757,3782,5128`、`executor/builder.rs`、`point_get`、`batch_point_get`、`sample`、`keydecoder`、`ddl`、`expression_rewriter.rs:711`、`optimize.rs:1206`、`expression_codec_fn.rs:372` 逐项验证不兼容冷表（`version > 5` 及 `version <= 5` 未知非零字段）无绕过、不吞 `1105` | S5 |
+| 正式性能验收 | 在安静专用裸机/云主机（**非 `.251`**）跑 S1 全套 100k / 300k / 700k 对照 Go `v8.5.8`（含局部 Mode B 键名扫描耗时核查），达成 §4.3 胜出目标 | S5 收尾 |
 
 ---
 
-## 9. 核查过程中发现的开放边界与待确认事项
+## 9. 核查过程中发现的开放边界与已定/待确认事项
 
-1. **S5 与 N11 Layer 3（`D7 = (a1)`）的冷表未知字段告警时机**：如 §7.2 所述，当前 `scan_db_tables_strict` 会在每次全量加载时对全部 700k 表执行完整 `unmarshal_json_strict`。需由 D06.5 / N11 维护者确认：普通冷启动/重载是否接受 Mode A（`version > 5` 立即隔离，`version <= 5` 且含未知非零字段的冷表在首次延迟加载时检测隔离；`unknown_diff_trigger` 场景维持全量严格解码），还是要求 Mode B（流式零 AST 分配全量键名校验）。
+1. **【已定 — Maya `2026-12-21`】S5 与 N11 Layer 3（`D7 = (a1)`）的冷表严格解码与列表一致性**：采用 **Mode A + 全冷表入口严格解码条件**，且对列表路径锁定 **Option (b)（局部 Mode B：在全量 Stage 1 对 `version <= 5` 冷表做零 AST 流式 JSON 键名校验）**，并同步修复 `record_incompatible_table` 列表隐藏与 §7.2.1 审计发现的全部绕过/吞 `1105` 漏洞（含 `snapshot_reader()` 漏设 `.with_strict_meta_decode(true)`、`table_by_id` / `table_exists` / `table_by_id_resident` / `latest_table_by_name_resident` 等）。唯一复审触发点：**S1 须实测 700k 表下零 AST 流式键名校验开销**；若出现明显加载退化，持实测数据回找 Maya 重议。
 2. **`PreloadedInfoSchema` 与 `router/mod.rs:2692` 边界核查**：`crates/poc/session/src/router/mod.rs:2692-2699` 是面向所有 `Reason::Blocked(block)` 的通用 `AS OF` 转发逻辑（仅注释举例引用了 `D06.3`）。S2 实现时应仅删除 `D06.3` 注释/特判，确认不破坏其他未完成块在 `AS OF` 下的错误转发语义。
 3. **开发机 700k Go 基线内存余量**：`diana-on-leon-vm` 可用内存约 `14 GiB`（`15 GiB` 总量 + `8 GiB` swap）。S1 须先以 100k → 300k → 700k 阶梯测试 Go `v8.5.8` 无界模式（v1 全量 `TableInfo` 常驻）在 700k 表下的峰值 RSS；若 Go v1 在 700k 表下超过物理内存，需将 Go v1 700k 无界全量内存测试一并移至专用高内存裸机/云主机执行。
 4. **`Sieve::get` 在 `1024` 分片 `RwLock` 下的极热单键争用**：若 S1/S3 实测在 8+ 线程抢读**同一张热表**时 `RwLock` 共享读计数出现 cache-line 抖动，则按 §5.1 仅对热点分片叠加小预算 `ArcSwapOption` 快照，否则保持更省内存且更简单的纯分片 `RwLock` 实现。
