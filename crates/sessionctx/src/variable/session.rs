@@ -344,6 +344,10 @@ pub struct SessionState {
     pub retry_info: super::session_state::RetryInfo,
     /// Session-scoped SQL binding handle (`D13.2` Slice 2, Decision 2A).
     pub session_binding_handle: Option<Arc<dyn crate::session_binding::SessionBindingStore>>,
+    /// Transient prefetched `cluster_statements_summary` rows keyed by `plan_digest` for
+    /// `CREATE [GLOBAL|SESSION] BINDING FROM HISTORY` (`D13.2` Slice 6).
+    pub prefetched_history_bindings:
+        Option<HashMap<String, Option<crate::session_binding::HistoryBindableStmt>>>,
 }
 
 impl Default for SessionState {
@@ -408,6 +412,7 @@ impl Default for SessionState {
             plan_replayer_finished_task_key: None,
             retry_info: Default::default(),
             session_binding_handle: None,
+            prefetched_history_bindings: None,
         }
     }
 }
