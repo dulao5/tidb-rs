@@ -134,16 +134,28 @@ start() {
     fi
     kv_bin=$("$repo/tools/tikv-patched.sh")
     local cfg=$state_dir/$tag-tidb.toml
-    # The extra config goes first so that its top-level keys stay top-level (it must not have
-    # a [security] table of its own).
+    # The extra config goes first so that its top-level keys stay top-level. If it already
+    # defines [security], inject auto-tls = true inside that table unless explicitly set.
     : >"$cfg"
     if [ -n "$extra_config" ]; then
         { cat "$extra_config"; echo; } >>"$cfg"
     fi
-    cat >>"$cfg" <<'EOF'
+    if grep -q '^[[:space:]]*\[security\][[:space:]]*$' "$cfg"; then
+        if ! grep -q '^[[:space:]]*auto-tls[[:space:]]*=' "$cfg"; then
+            python3 - "$cfg" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p).read()
+s = re.sub(r'(?m)^([ \t]*\[security\][ \t]*\n)', r'\1auto-tls = true\n', s, count=1)
+open(p, "w").write(s)
+PY
+        fi
+    else
+        cat >>"$cfg" <<'EOF'
 [security]
 auto-tls = true
 EOF
+    fi
     local kv_args=()
     if [ -n "$kv_config" ]; then
         kv_args=(--kv.config "$(cd "$(dirname "$kv_config")" && pwd)/$(basename "$kv_config")")
