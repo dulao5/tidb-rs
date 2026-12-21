@@ -10,7 +10,6 @@ use std::sync::atomic::Ordering::Relaxed;
 use crate::span::Span;
 
 use crate::actions_rt::{FromNode, Node};
-use crate::gen_types::*;
 pub use crate::hint_ast::{
     HintData, HintSetVar, HintTable, HintTimeRange, LeadingItem, LeadingList, TableOptimizerHint,
     flatten_leading_list,
@@ -1094,6 +1093,35 @@ impl IndexOption {
     }
 }
 
+/// `ast.LockType` (`pkg/parser/ast/ddl.go:3146`): the `LOCK = ...` option of index DDL.
+/// Go's zero value (no constant) has no Rust value; the grammar never builds it.
+// go: ast.LockType L1
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockType {
+    None,
+    Default,
+    Shared,
+    Exclusive,
+}
+
+/// `ast.AlgorithmType` (`pkg/parser/ast/ddl.go:3172`): the `ALGORITHM = ...` option of DDL.
+// go: ast.AlgorithmType L1
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlgorithmType {
+    Default,
+    Copy,
+    Inplace,
+    Instant,
+}
+
+/// `ast.IndexLockAndAlgorithm` (`pkg/parser/ast/ddl.go:1783`).
+// go: ast.IndexLockAndAlgorithm L1
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexLockAndAlgorithm {
+    pub lock_tp: LockType,
+    pub algorithm_tp: AlgorithmType,
+}
+
 /// `ast.CreateIndexStmt` (`pkg/parser/ast/ddl.go:1835`).
 // go: ast.CreateIndexStmt L1
 #[derive(Debug)]
@@ -1887,6 +1915,90 @@ pub struct SelectLockInfo {
 impl FromNode for SelectLockInfo {
     fn from_node(n: Node) -> Self {
         SelectLockInfo {
+            unported: Some(n.kind),
+            ..Default::default()
+        }
+    }
+}
+
+/// `ast.SelectIntoType` (`pkg/parser/ast/dml.go:3694`). Go numbers the kinds from 1; the
+/// grammar builds only `SelectIntoOutfile`.
+// go: ast.SelectIntoType L1
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectIntoType {
+    Outfile,
+    Dumpfile,
+    Vars,
+}
+
+/// `ast.SelectIntoOption` (`pkg/parser/ast/dml.go:3702`): `INTO OUTFILE 'file' [FIELDS ...]
+/// [LINES ...]`.
+// go: ast.SelectIntoOption L1
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectIntoOption {
+    pub tp: SelectIntoType,
+    pub file_name: String,
+    pub fields_info: Option<Box<FieldsClause>>,
+    pub lines_info: Option<Box<LinesClause>>,
+}
+
+/// `FieldItem.Type`: Go's untyped constants `ast.Terminated`, `ast.Enclosed`, `ast.Escaped`
+/// and `ast.DefinedNullBy` (`pkg/parser/ast/dml.go:2098`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldItemType {
+    Terminated,
+    Enclosed,
+    Escaped,
+    DefinedNullBy,
+}
+
+/// `ast.FieldItem` (`pkg/parser/ast/dml.go:2104`): one `FIELDS` / `COLUMNS` option.
+// go: ast.FieldItem L1
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldItem {
+    pub tp: FieldItemType,
+    /// Go `string`: raw bytes (a hex or bit literal need not be UTF-8).
+    pub value: Vec<u8>,
+    pub opt_enclosed: bool,
+}
+
+/// `ast.FieldsClause` (`pkg/parser/ast/dml.go:2111`).
+// go: ast.FieldsClause L1
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FieldsClause {
+    /// Go `*string`; the values are raw bytes (a hex or bit literal need not be UTF-8).
+    pub terminated: Option<Vec<u8>>,
+    /// Length always <= 1 if not `None`, see parser.y.
+    pub enclosed: Option<Vec<u8>>,
+    /// Length always <= 1 if not `None`, see parser.y.
+    pub escaped: Option<Vec<u8>>,
+    pub opt_enclosed: bool,
+    pub defined_null_by: Option<Vec<u8>>,
+    pub null_value_opt_enclosed: bool,
+}
+
+/// `ast.LinesClause` (`pkg/parser/ast/dml.go:2153`).
+// go: ast.LinesClause L1
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LinesClause {
+    /// Go `*string`; the values are raw bytes (a hex or bit literal need not be UTF-8).
+    pub starting: Option<Vec<u8>>,
+    pub terminated: Option<Vec<u8>>,
+}
+
+/// `ast.TextString` (`pkg/parser/ast/misc.go:4134`): a string, hex or bit literal used as text.
+// go: pkg/parser/ast/misc.go TextString L2 (holds the placeholder kind when built by an unported action)
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TextString {
+    /// Go `string`: raw bytes (a hex or bit literal need not be UTF-8).
+    pub value: Vec<u8>,
+    pub is_binary_literal: bool,
+    /// Built by a placeholder action (kind of the production).
+    pub unported: Option<&'static str>,
+}
+impl FromNode for TextString {
+    fn from_node(n: Node) -> Self {
+        TextString {
             unported: Some(n.kind),
             ..Default::default()
         }
