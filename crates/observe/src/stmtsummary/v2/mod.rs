@@ -10,6 +10,7 @@
 
 pub mod column;
 pub mod logger;
+pub mod reader;
 pub mod record;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -347,7 +348,7 @@ impl StmtSummary {
     }
 
     // glue: reads current timestamp via injectable clock
-    fn now(&self) -> gotime::Time {
+    pub(crate) fn now(&self) -> gotime::Time {
         let f = Arc::clone(&self.now_fn.lock());
         f()
     }

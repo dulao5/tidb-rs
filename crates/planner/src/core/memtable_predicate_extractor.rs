@@ -1,21 +1,16 @@
 //! go-file: pkg/planner/core/memtable_predicate_extractor.go
 //!
-//! The predicate extractor of the memory tables that take part of the `WHERE` clause. Only the
-//! statements summary tables' extractor is ported (D14.2 spec §3.3): it takes `digest = ...`,
-//! `digest IN (...)` and their `OR`s into a digest set, which the reader filters by.
-//!
-//! Its coarse time range (`summary_begin_time` / `summary_end_time` comparisons, used by the
-//! persistent summary v2 and by `EXPLAIN`, and which can make the request skipped) needs
-//! `extractTimeRange` (datetime conversion of the constant in the session time zone), not
-//! ported: such a predicate is a boundary (`blocked-by:D10.11`). The other extractors stay
-//! with the other memory tables (D10.11).
+//! Predicate extractors for information_schema / metrics / cluster memory tables.
+//! `StatementsSummaryExtractor` extracts `digest` filters and coarse `summary_begin_time` /
+//! `summary_end_time` time ranges (used by persistent statements summary v2 file pruning and
+//! `EXPLAIN`, while keeping original time predicates intact in `remained` so exact filtering
+//! stays in `Selection`).
 
 use std::any::Any;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::gostd::time::{self as gotime, Location};
 use tidb_base::mysql;
 use tidb_expr_pushdown::tipb_sig;
@@ -590,35 +585,6 @@ impl ExtractHelper {
         }
     }
 
-    /// The comparisons `extractTimeRange` would take for `col_name` (`col op constant`, `op`
-    /// one of `>`, `>=`, `<`, `<=`, `=`), without converting the constant.
-    // glue: boundary of extractHelper.extractTimeRange (its datetime conversion is not ported)
-    fn has_time_range_predicate(
-        &self,
-        ctx: &PlanCtx<'_>,
-        schema: &Schema,
-        names: &[Arc<FieldName>],
-        predicates: &[ExprRef],
-        col_name: &str,
-    ) -> bool {
-        let extract_cols = self.find_column(schema, names, col_name);
-        if extract_cols.is_empty() {
-            return false;
-        }
-        predicates.iter().any(|expr| {
-            let Some(f) = as_scalar_function(expr) else {
-                return false;
-            };
-            // getTimeFunctionName is getStringFunctionName for the time signatures.
-            matches!(
-                f.func_name.l.as_str(),
-                ast::GT | ast::GE | ast::LT | ast::LE | ast::EQ
-            ) && self
-                .extract_col_binary_op_cons_expr(ctx, &extract_cols, f)
-                .0
-                == col_name
-        })
-    }
     /// `extractHelper.getTimeFunctionName` (`memtable_predicate_extractor.go:490-505`).
     // go: extractHelper.getTimeFunctionName L1
     pub fn get_time_function_name(&self, f: &ScalarFunction) -> String {
@@ -779,6 +745,13 @@ impl ExtractHelper {
     }
 }
 
+/// Coarse time range extracted by [`StatementsSummaryExtractor`] (`TimeRange`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatementsSummaryTimeRange {
+    pub start_time: gotime::Time,
+    pub end_time: gotime::Time,
+}
+
 /// StatementsSummaryExtractor is used to extract some predicates of statements summary table.
 #[derive(Clone, Debug, Default)]
 pub struct StatementsSummaryExtractor {
@@ -791,12 +764,16 @@ pub struct StatementsSummaryExtractor {
     /// digest specified (`None` is Go's nil set).
     /// e.g: SELECT * FROM STATEMENTS_SUMMARY WHERE digest='8019af26debae8aa7642c501dbc43212417b3fb14e6aec779f709976b7e521be'
     pub digests: Option<BTreeSet<Vec<u8>>>,
-    // CoarseTimeRange: only a boundary (module doc), so never set.
+    /// Coarse time range predicate extracted from `summary_begin_time` / `summary_end_time`
+    /// comparisons for v2 window/file pruning (original predicates stay in `remained`).
+    pub coarse_time_range: Option<StatementsSummaryTimeRange>,
+    /// Session timezone captured during `extract()` for `ExplainInfo` formatting (N2).
+    pub explain_tz: Option<Arc<Location>>,
 }
 
 impl MemTablePredicateExtractor for StatementsSummaryExtractor {
     /// Extract implements the MemTablePredicateExtractor Extract interface
-    // go: StatementsSummaryExtractor.Extract L2 (findCoarseTimeRange is a boundary when the predicates have a time range)
+    // go: StatementsSummaryExtractor.Extract L1
     fn extract(
         &mut self,
         ctx: &PlanCtx<'_>,
@@ -804,6 +781,7 @@ impl MemTablePredicateExtractor for StatementsSummaryExtractor {
         names: &[Arc<FieldName>],
         predicates: Vec<ExprRef>,
     ) -> Result<Vec<ExprRef>, Error> {
+        self.explain_tz = Some(ctx.vars.stmt_ctx().time_zone());
         // Extract the `digest` column
         let (remained, skip, digests) = self
             .helper
@@ -816,13 +794,19 @@ impl MemTablePredicateExtractor for StatementsSummaryExtractor {
             self.digests = Some(digests);
         }
 
-        // tr := e.findCoarseTimeRange(sctx, schema, names, remained)
-        self.find_coarse_time_range(ctx, schema, names, &remained)?;
+        let Some(tr) = self.find_coarse_time_range(ctx, schema, names, &remained) else {
+            return Ok(remained);
+        };
+        if tr.start_time.after(&tr.end_time) {
+            self.skip_request = true;
+            return Ok(Vec::new());
+        }
+        self.coarse_time_range = Some(tr);
         Ok(remained)
     }
 
     /// ExplainInfo implements base.MemTablePredicateExtractor interface.
-    // go: StatementsSummaryExtractor.ExplainInfo L2 (returns UTF-8 String at the Explain boundary; raw byte formatting lives in explain_info_bytes)
+    // go: StatementsSummaryExtractor.ExplainInfo L2 (uses StmtCtx time zone captured at Extract, N2; raw byte formatting lives in explain_info_bytes)
     fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
         let bytes = self.explain_info_bytes();
         String::from_utf8_lossy(&bytes).into_owned()
@@ -871,7 +855,28 @@ impl StatementsSummaryExtractor {
             }
             buf.extend_from_slice(b"], ");
         }
-        // e.CoarseTimeRange != nil: never (module doc).
+        if let Some(tr) = &self.coarse_time_range {
+            let tz = self.explain_tz.clone().unwrap_or_else(gotime::utc);
+            let start_time = tr.start_time.in_loc(&tz);
+            let end_time = tr.end_time.in_loc(&tz);
+            let start_s = tidb_types::time::new_time(
+                tidb_types::time::from_go_time(&start_time),
+                mysql::TypeDatetime,
+                tidb_types::fsp::MaxFsp,
+            )
+            .string();
+            let end_s = tidb_types::time::new_time(
+                tidb_types::time::from_go_time(&end_time),
+                mysql::TypeDatetime,
+                tidb_types::fsp::MaxFsp,
+            )
+            .string();
+            buf.extend_from_slice(b"start_time: ");
+            buf.extend_from_slice(&start_s);
+            buf.extend_from_slice(b", end_time: ");
+            buf.extend_from_slice(&end_s);
+            buf.extend_from_slice(b", ");
+        }
         // remove the last ", " in the message info
         if buf.len() > 2 {
             buf.truncate(buf.len() - 2);
@@ -879,29 +884,62 @@ impl StatementsSummaryExtractor {
         buf
     }
 
-    /// The coarse time range: Go returns nil without `summary_begin_time` /
-    /// `summary_end_time` comparisons (`buildTimeRange(0, 0)`); with them it is a boundary.
-    // go: StatementsSummaryExtractor.findCoarseTimeRange L2 (a time range is a boundary: extractTimeRange is not ported)
+    /// Extracts a coarse `[start_time, end_time]` window from `summary_begin_time` and
+    /// `summary_end_time` comparisons without consuming those predicates.
+    // go: StatementsSummaryExtractor.findCoarseTimeRange L1
     fn find_coarse_time_range(
         &self,
         ctx: &PlanCtx<'_>,
         schema: &Schema,
         names: &[Arc<FieldName>],
         predicates: &[ExprRef],
-    ) -> Result<(), Error> {
-        for col_name in ["summary_begin_time", "summary_end_time"] {
-            if self
-                .helper
-                .has_time_range_predicate(ctx, schema, names, predicates, col_name)
-            {
-                // glue: blocked-by:D10.11 (extractHelper.extractTimeRange of the statements summary extractor)
-                return Err(blocked(
-                    "D10.11",
-                    "a time range on summary_begin_time / summary_end_time of the statements summary (extractTimeRange)",
-                ));
-            }
+    ) -> Option<StatementsSummaryTimeRange> {
+        let tz = ctx.vars.stmt_ctx().time_zone();
+        let (_, _, end_time) = self.helper.extract_time_range(
+            ctx,
+            schema,
+            names,
+            predicates.to_vec(),
+            "summary_begin_time",
+            &tz,
+        );
+        let (_, start_time, _) = self.helper.extract_time_range(
+            ctx,
+            schema,
+            names,
+            predicates.to_vec(),
+            "summary_end_time",
+            &tz,
+        );
+        self.build_time_range(start_time, end_time)
+    }
+
+    // glue: StatementsSummaryExtractor.buildTimeRange (D10.11 HOLD; kept as glue until D10.11 opens)
+    fn build_time_range(&self, start: i64, end: i64) -> Option<StatementsSummaryTimeRange> {
+        const DEFAULT_STATEMENTS_DURATION: i64 = gotime::HOUR;
+        if start == 0 && end == 0 {
+            return None;
         }
-        Ok(())
+        let mut start_time = if start != 0 {
+            self.helper.convert_to_time(start)
+        } else {
+            gotime::Time::default()
+        };
+        let mut end_time = if end != 0 {
+            self.helper.convert_to_time(end)
+        } else {
+            gotime::Time::default()
+        };
+        if start == 0 {
+            start_time = end_time.add(-DEFAULT_STATEMENTS_DURATION);
+        }
+        if end == 0 {
+            end_time = start_time.add(DEFAULT_STATEMENTS_DURATION);
+        }
+        Some(StatementsSummaryTimeRange {
+            start_time,
+            end_time,
+        })
     }
 }
 
@@ -2687,5 +2725,143 @@ mod tests {
                 .nanosecond(),
             500_000_000
         );
+    }
+
+    #[test]
+    fn statements_summary_extractor_coarse_time_range_and_explain() {
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        let jst = gotime::fixed_zone("Asia/Tokyo", 9 * 3600);
+        vars.stmt_ctx_mut().set_time_zone(Arc::clone(&jst));
+        let ctx = PlanCtx::new(
+            &mut vars,
+            tidb_sessionctx::exprstatic::new_expr_context(vec![]),
+        );
+        let bctx = tidb_sessionctx::exprstatic::new_expr_context(vec![]);
+
+        let ts_ft = new_field_type(mysql::TypeTimestamp);
+        let vc_ft = new_field_type(mysql::TypeVarchar);
+        let col_begin = Arc::new(Column {
+            unique_id: 1,
+            ret_type: Arc::new(ts_ft.clone()),
+            ..Column::default()
+        });
+        let col_end = Arc::new(Column {
+            unique_id: 2,
+            ret_type: Arc::new(ts_ft),
+            ..Column::default()
+        });
+        let col_digest = Arc::new(Column {
+            unique_id: 3,
+            ret_type: Arc::new(vc_ft),
+            ..Column::default()
+        });
+        let schema = new_schema(vec![
+            Arc::clone(&col_begin),
+            Arc::clone(&col_end),
+            Arc::clone(&col_digest),
+        ]);
+        let names = vec![
+            Arc::new(FieldName {
+                col_name: tidb_parser::model::CIStr::new("SUMMARY_BEGIN_TIME"),
+                ..FieldName::default()
+            }),
+            Arc::new(FieldName {
+                col_name: tidb_parser::model::CIStr::new("SUMMARY_END_TIME"),
+                ..FieldName::default()
+            }),
+            Arc::new(FieldName {
+                col_name: tidb_parser::model::CIStr::new("DIGEST"),
+                ..FieldName::default()
+            }),
+        ];
+
+        let mk_str = |s: &str| -> ExprRef {
+            Arc::new(Expr::Constant(Constant::new(
+                tidb_types::datum::new_string_datum(s.as_bytes().to_vec()),
+                new_field_type(mysql::TypeVarchar),
+            )))
+        };
+        let begin_expr: ExprRef = Arc::new(Expr::Column((*col_begin).clone()));
+        let end_expr: ExprRef = Arc::new(Expr::Column((*col_end).clone()));
+        let digest_expr: ExprRef = Arc::new(Expr::Column((*col_digest).clone()));
+
+        // Both bounds + digest: digest consumed, time predicates preserved in `remained`.
+        let p_digest = new_function(
+            bctx.as_ref(),
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&digest_expr), mk_str("abc")],
+        )
+        .unwrap();
+        let p_end_ge = new_function(
+            bctx.as_ref(),
+            ast::GE,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&end_expr), mk_str("2026-12-21 10:00:00")],
+        )
+        .unwrap();
+        let p_begin_le = new_function(
+            bctx.as_ref(),
+            ast::LE,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&begin_expr), mk_str("2026-12-21 12:30:00")],
+        )
+        .unwrap();
+
+        let mut ex = StatementsSummaryExtractor::default();
+        let remained = ex
+            .extract(
+                &ctx,
+                &schema,
+                &names,
+                vec![p_digest, Arc::clone(&p_end_ge), Arc::clone(&p_begin_le)],
+            )
+            .unwrap();
+        assert!(!ex.skip_request);
+        // Time predicates stay in `remained` for exact Selection filtering (Go L1531-1532).
+        assert_eq!(remained.len(), 2);
+        let tr = ex.coarse_time_range.as_ref().expect("coarse time range");
+        assert!(
+            tr.start_time
+                .equal(&gotime::date(2026, 12, 21, 10, 0, 0, 0, &jst))
+        );
+        assert!(
+            tr.end_time
+                .equal(&gotime::date(2026, 12, 21, 12, 30, 0, 0, &jst))
+        );
+        let dummy_plan = crate::core::physical_plans::PhysicalMemTable::default();
+        assert_eq!(
+            ex.explain_info(&dummy_plan),
+            "digests: [\"abc\"], start_time: 2026-12-21 10:00:00.000000, end_time: 2026-12-21 12:30:00.000000"
+        );
+
+        // Single bound (`summary_end_time >= T`) pads `end_time = T + 1h`.
+        let mut ex_one = StatementsSummaryExtractor::default();
+        let rem_one = ex_one
+            .extract(&ctx, &schema, &names, vec![p_end_ge])
+            .unwrap();
+        assert_eq!(rem_one.len(), 1);
+        let tr_one = ex_one.coarse_time_range.as_ref().unwrap();
+        assert!(
+            tr_one
+                .end_time
+                .equal(&gotime::date(2026, 12, 21, 11, 0, 0, 0, &jst))
+        );
+
+        // Inverted range (`start_time > end_time`) sets `skip_request = true` and empties `remained`.
+        let p_end_late = new_function(
+            bctx.as_ref(),
+            ast::GE,
+            new_field_type(mysql::TypeTiny),
+            vec![end_expr, mk_str("2026-12-21 15:00:00")],
+        )
+        .unwrap();
+        let mut ex_skip = StatementsSummaryExtractor::default();
+        let rem_skip = ex_skip
+            .extract(&ctx, &schema, &names, vec![p_end_late, p_begin_le])
+            .unwrap();
+        assert!(ex_skip.skip_request);
+        assert!(rem_skip.is_empty());
+        assert_eq!(ex_skip.explain_info(&dummy_plan), "skip_request: true");
     }
 }
