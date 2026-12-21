@@ -73,7 +73,7 @@ pub struct MockCounters {
     pub work_loops: AtomicUsize,
 }
 
-/// CPU work the mock's executor does in each `Next` that returns a row.
+/// Work the mock's executor does in each `Next` that returns a row.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MockWork {
     /// None.
@@ -86,6 +86,9 @@ pub enum MockWork {
         per_next: Duration,
         checkpoints: bool,
     },
+    /// A blocking call of `per_next` (`std::thread::sleep`): what the stall detector must
+    /// report as `blocked` (mapping rule M-BLOCK).
+    Block { per_next: Duration },
 }
 
 /// Go's `testutil.MockPhysicalPlan`: the executor builder returns [`MockPhysicalPlan::get_executor`].
@@ -267,6 +270,17 @@ async fn busy_loop(per_next: Duration, checkpoints: bool) {
     }
 }
 
+/// A blocking call inside an async `Next`, on purpose: the session's tests check that the
+/// stall detector reports it (a blocking call on a runtime thread, mapping rule M-BLOCK).
+// glue: test double
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test double: a deliberate blocking call that the stall detector must report"
+)]
+fn blocking_call(d: Duration) {
+    std::thread::sleep(d);
+}
+
 /// Counts the polls of the future it wraps.
 struct PollCount<F> {
     inner: Pin<Box<F>>,
@@ -317,6 +331,10 @@ impl Executor for Rows {
                 }
                 .await;
                 self.counters.work_polls.fetch_add(polls, Ordering::SeqCst);
+                self.counters.work_loops.fetch_add(1, Ordering::SeqCst);
+            }
+            if let MockWork::Block { per_next } = self.work {
+                blocking_call(per_next);
                 self.counters.work_loops.fetch_add(1, Ordering::SeqCst);
             }
             req.append_int64(0, self.next);
