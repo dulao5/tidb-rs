@@ -170,9 +170,13 @@ fn string_ctx(out: &mut String, s: &str, raw: bool) {
 
 /// `ctx.WriteKeyWord`.
 // go-dup: second translation of RestoreCtx.WriteKeyWord (the canonical go: is in crates/parser/src/types/field_type.rs); to dedupe
-// go: pkg/parser/format/format.go RestoreCtx.WriteKeyWord L2 (DefaultRestoreFlags only)
+// go: pkg/parser/format/format.go RestoreCtx.WriteKeyWord L2 (DefaultRestoreFlags upper-cases; util/parser defaultRestoreFlag preserves original case)
 fn keyword(out: &mut String, s: &str) {
-    out.push_str(&s.to_uppercase());
+    if in_binding_restore_mode() {
+        out.push_str(s);
+    } else {
+        out.push_str(&s.to_uppercase());
+    }
 }
 
 /// `ctx.WriteKeyWord` with either `DefaultRestoreFlags` (`raw = false`) or `flags = 0` (`raw = true`).
@@ -487,7 +491,11 @@ impl Expr {
                 b.r.restore_ctx(out, raw)
             }
             Expr::Unary(u) => {
-                out.push_str(u.op.literal().0);
+                if u.op == Op::Not {
+                    keyword_ctx(out, "not ", raw);
+                } else {
+                    out.push_str(u.op.literal().0);
+                }
                 u.v.restore_ctx(out, raw)
             }
             Expr::FuncCall(f) => f.restore_ctx(out, raw),
@@ -1961,11 +1969,17 @@ impl SelectStmt {
         };
         if !hints.is_empty() {
             out.push_str("/*+ ");
+            let binding_mode = in_binding_restore_mode();
+            let without_schema = binding_without_schema_name();
             for (i, h) in hints.iter().enumerate() {
                 if i != 0 {
                     out.push(' ');
                 }
-                h.restore(out);
+                if binding_mode {
+                    h.restore_for_binding(out, without_schema);
+                } else {
+                    h.restore(out);
+                }
             }
             out.push_str("*/ ");
         }
@@ -2602,28 +2616,34 @@ impl SelectLockInfo {
         match self.lock_type {
             L::None => {}
             L::ForUpdateNoWait | L::ForShareNoWait => {
-                out.push_str(if self.lock_type == L::ForUpdateNoWait {
-                    "FOR UPDATE"
-                } else {
-                    "FOR SHARE"
-                });
+                keyword(
+                    out,
+                    if self.lock_type == L::ForUpdateNoWait {
+                        "for update"
+                    } else {
+                        "for share"
+                    },
+                );
                 of_tables(out)?;
-                out.push_str(" NOWAIT");
+                keyword(out, " nowait");
             }
             L::ForUpdateWaitN => {
-                out.push_str("FOR UPDATE");
+                keyword(out, "for update");
                 of_tables(out)?;
-                out.push_str(" WAIT");
+                keyword(out, " wait");
                 out.push_str(&format!(" {}", self.wait_sec));
             }
             L::ForUpdateSkipLocked | L::ForShareSkipLocked => {
-                out.push_str(if self.lock_type == L::ForUpdateSkipLocked {
-                    "FOR UPDATE"
-                } else {
-                    "FOR SHARE"
-                });
+                keyword(
+                    out,
+                    if self.lock_type == L::ForUpdateSkipLocked {
+                        "for update"
+                    } else {
+                        "for share"
+                    },
+                );
                 of_tables(out)?;
-                out.push_str(" SKIP LOCKED");
+                keyword(out, " skip locked");
             }
             // Go: the `default` branch.
             L::ForUpdate | L::ForShare => {

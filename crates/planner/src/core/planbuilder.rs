@@ -3579,10 +3579,10 @@ impl<'ast> PlanBuilder<'ast> {
 
         let restored_sql = origin
             .restore_with_default_db(&current_db)
-            .unwrap_or_else(|_| v.effective_origin_text().to_owned());
+            .unwrap_or_default();
         let bind_sql = hinted
             .restore_with_default_db(&current_db)
-            .unwrap_or_else(|_| v.hinted_text.clone());
+            .unwrap_or_default();
         let db = binding_default_db(origin, &current_db);
         let (normd_orig_sql, sql_digest) = tidb_parser::normalize_digest_for_binding(&restored_sql);
 
@@ -3665,7 +3665,7 @@ impl<'ast> PlanBuilder<'ast> {
                 }
                 detail.bind_sql = hinted
                     .restore_with_default_db(&current_db)
-                    .unwrap_or_else(|_| v.hinted_text.clone());
+                    .unwrap_or_default();
             }
             SQLBindPlan {
                 base: new_base_physical_plan(ctx, "", 0),
@@ -3720,7 +3720,7 @@ impl<'ast> PlanBuilder<'ast> {
             }
             let restored = origin
                 .restore_with_default_db(&current_db)
-                .unwrap_or_else(|_| v.origin_text.clone());
+                .unwrap_or_default();
             (
                 SQLBindOpType::OpSetBindingStatus,
                 SQLBindOpDetail {
@@ -3753,7 +3753,7 @@ impl<'ast> PlanBuilder<'ast> {
             }
             detail.bind_sql = hinted
                 .restore_with_default_db(&current_db)
-                .unwrap_or_else(|_| v.hinted_text.clone());
+                .unwrap_or_default();
         }
         let plan = SQLBindPlan {
             base: new_base_physical_plan(ctx, "", 0),

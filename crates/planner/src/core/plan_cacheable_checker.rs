@@ -380,6 +380,38 @@ impl<V: Visit> Walker<'_, V> {
             Stmt::Admin(a) => self.node(CNode::Other, |w| {
                 a.where_.as_ref().is_none_or(|e| w.expr(e))
             }),
+            // CreateBindingStmt.Accept (pkg/parser/ast/misc.go:2139-2165): visit OriginNode and
+            // HintedNode so TableNameCollector preloads their tables before Preprocess/PlanBuilder.
+            // In the `CREATE BINDING USING <stmt>` shorthand, `origin_node` is `None` and the
+            // statement lives in `hinted_node`.
+            Stmt::CreateBinding(cb) => self.node(CNode::Other, |w| {
+                if let Some(orig) = cb.origin_node.as_deref()
+                    && !w.stmt(orig)
+                {
+                    return false;
+                }
+                cb.hinted_node.as_deref().is_none_or(|h| w.stmt(h))
+            }),
+            // DropBindingStmt.Accept (pkg/parser/ast/misc.go:2210-2239): visit OriginNode and
+            // HintedNode.
+            Stmt::DropBinding(db) => self.node(CNode::Other, |w| {
+                if let Some(orig) = db.origin_node.as_deref()
+                    && !w.stmt(orig)
+                {
+                    return false;
+                }
+                db.hinted_node.as_deref().is_none_or(|h| w.stmt(h))
+            }),
+            // SetBindingStmt.Accept (pkg/parser/ast/misc.go:2288-2310): visit OriginNode and
+            // HintedNode.
+            Stmt::SetBinding(sb) => self.node(CNode::Other, |w| {
+                if let Some(orig) = sb.origin_node.as_deref()
+                    && !w.stmt(orig)
+                {
+                    return false;
+                }
+                sb.hinted_node.as_deref().is_none_or(|h| w.stmt(h))
+            }),
             _ => self.node(CNode::Other, |_| true),
         }
     }

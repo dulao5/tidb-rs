@@ -867,20 +867,6 @@ impl Preprocessor<'_> {
         hinted_text: &str,
         default_db: &str,
     ) {
-        if matches!(origin_node, Stmt::Unported(_)) {
-            self.err = Some(crate::bindinfo::unported_binding_ast_error(
-                origin_text,
-                "CREATE/DROP BINDING on unported/DML statement",
-            ));
-            return;
-        }
-        if matches!(hinted_node, Stmt::Unported(_)) {
-            self.err = Some(crate::bindinfo::unported_binding_ast_error(
-                hinted_text,
-                "CREATE/DROP BINDING on unported/DML statement",
-            ));
-            return;
-        }
         let orig_tp = bindable_stmt_type(origin_node);
         let hinted_tp = bindable_stmt_type(hinted_node);
         if orig_tp == TYPE_INVALID || hinted_tp == TYPE_INVALID {
@@ -892,6 +878,20 @@ impl Preprocessor<'_> {
         if orig_tp != hinted_tp {
             self.err = Some(Error::plain(
                 "hinted sql and original sql have different query types",
+            ));
+            return;
+        }
+        if matches!(origin_node, Stmt::Unported(_)) {
+            self.err = Some(crate::bindinfo::unported_binding_ast_error(
+                origin_text,
+                "CREATE/DROP BINDING on unported/DML statement",
+            ));
+            return;
+        }
+        if matches!(hinted_node, Stmt::Unported(_)) {
+            self.err = Some(crate::bindinfo::unported_binding_ast_error(
+                hinted_text,
+                "CREATE/DROP BINDING on unported/DML statement",
             ));
             return;
         }
@@ -924,14 +924,12 @@ impl Preprocessor<'_> {
             }
         }
 
-        let origin_restored = match origin_node.restore_with_default_db(default_db) {
-            Ok(s) => s,
-            Err(_) => origin_text.to_owned(),
-        };
-        let hinted_restored = match hinted_node.restore_with_default_db(default_db) {
-            Ok(s) => s,
-            Err(_) => hinted_text.to_owned(),
-        };
+        let origin_restored = origin_node
+            .restore_with_default_db(default_db)
+            .unwrap_or_default();
+        let hinted_restored = hinted_node
+            .restore_with_default_db(default_db)
+            .unwrap_or_default();
         let origin_sql = tidb_parser::normalize_for_binding(&origin_restored, false);
         let hinted_sql = tidb_parser::normalize_for_binding(&hinted_restored, false);
         if origin_sql != hinted_sql {
@@ -1411,13 +1409,21 @@ pub const TYPE_EXECUTE: u8 = 12;
 /// TypeImportInto for ImportIntoStmt
 pub const TYPE_IMPORT_INTO: u8 = 13;
 
-/// The DELETE / UPDATE / INSERT statements are not in the Rust AST yet (D02.2): they are
-/// `Stmt::Unported` and answer `TypeInvalid` until they are.
+/// Maps a parsed statement to its bindable type tag (`pkg/planner/core/preprocess.go:509-523`).
+/// Unported DML statements (`DELETE` / `UPDATE` / `INSERT` / `REPLACE`) are classified from their
+/// parser node kind so `check_bind_grammar` reports Go's `"different query types"` error before
+/// failing closed on `blocked-by:D09.15`.
 // go: bindableStmtType L1
 pub fn bindable_stmt_type(node: &Stmt) -> u8 {
     match node {
         Stmt::Select(_) => TYPE_SELECT,
         Stmt::SetOpr(_) => TYPE_SET_OPR,
+        Stmt::Unported(_) => match crate::core::plan_cache_utils::unported_dml_label(node) {
+            Some("Delete") => TYPE_DELETE,
+            Some("Update") => TYPE_UPDATE,
+            Some("Insert") | Some("Replace") => TYPE_INSERT,
+            _ => TYPE_INVALID,
+        },
         _ => TYPE_INVALID,
     }
 }

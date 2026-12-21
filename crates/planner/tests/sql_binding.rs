@@ -1694,13 +1694,27 @@ fn d132_s5_binding_ddl_plan_privs_hints_digests_and_admin_evolve() {
             .stmts
             .pop()
             .unwrap();
+        let mut node = new_node_w(&mut stmt);
+        let ret = tidb_planner::core::preprocess::PreprocessorReturn {
+            info_schema: Some(tidb_planner::core::preprocess::InfoSchemaHandle(
+                is.snapshot(),
+            )),
+            ..Default::default()
+        };
+        let (_, pp_res) = tidb_planner::core::preprocess::preprocess(
+            &mut vars,
+            &mut node,
+            vec![tidb_planner::core::preprocess::with_preprocessor_return(
+                ret,
+            )],
+        );
+        pp_res?;
         let mut ctx = make_plan_ctx(&mut vars, Arc::clone(&dom) as Arc<dyn DomainAccessor>);
         ctx.privilege_manager = Some(if as_root {
             Arc::clone(&pm_root)
         } else {
             Arc::clone(&pm_unpriv)
         });
-        let mut node = new_node_w(&mut stmt);
         let (opt_plan, _) = optimize_stmt(&mut ctx, &mut node, &is, None)?;
         match opt_plan {
             OptimizedPlan::Physical(p) => Ok(p),
@@ -1834,5 +1848,63 @@ fn d132_s5_binding_ddl_plan_privs_hints_digests_and_admin_evolve() {
     assert_eq!(
         err.to_string(),
         "can't find specified user variable: missing"
+    );
+
+    // 6. #1407 Nit 1: different query types (SELECT vs DELETE) reports Go's 1105 error before
+    //    falling into the unported DML boundary error.
+    let err = plan_sql(
+        "CREATE GLOBAL BINDING FOR SELECT * FROM t1 WHERE a = 1 USING DELETE FROM t1 WHERE a = 1",
+        true,
+        &|_| {},
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "hinted sql and original sql have different query types"
+    );
+
+    // 7. #1407 B1: statement_table_names walks CREATE/DROP/SET BINDING origin + hinted + shorthand.
+    for (sql, want_tables) in [
+        (
+            "CREATE GLOBAL BINDING FOR SELECT * FROM t1 USING SELECT /*+ use_index(t1, idx_a) */ * FROM t1",
+            vec![("", "t1"), ("", "t1")],
+        ),
+        (
+            "CREATE SESSION BINDING USING SELECT /*+ use_index(t1, idx_a) */ * FROM test.t1",
+            vec![("test", "t1")],
+        ),
+        (
+            "SET BINDING DISABLED FOR SELECT * FROM t1",
+            vec![("", "t1")],
+        ),
+        (
+            "DROP GLOBAL BINDING FOR SELECT * FROM t1 USING SELECT * FROM t1",
+            vec![("", "t1"), ("", "t1")],
+        ),
+    ] {
+        let stmt = tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0);
+        let got: Vec<(String, String)> =
+            tidb_planner::core::plan_cache_utils::statement_table_names(&stmt);
+        let want: Vec<(String, String)> = want_tables
+            .into_iter()
+            .map(|(s, t)| (s.to_owned(), t.to_owned()))
+            .collect();
+        assert_eq!(got, want, "statement_table_names mismatch for `{sql}`");
+    }
+
+    // 8. #1407 B2: CREATE BINDING preserves as-typed hint and function names in bind_sql.
+    let plan = plan_sql(
+        "CREATE SESSION BINDING FOR SELECT a, Count(*) FROM t1 GROUP BY a USING SELECT /*+ Use_Index(t1, idx_a) HASH_AGG() */ a, Count(*) FROM t1 GROUP BY a",
+        true,
+        &|_| {},
+    )
+    .expect("mixed-case CREATE SESSION BINDING must plan");
+    let bp = plan.as_any().downcast_ref::<SQLBindPlan>().unwrap();
+    assert_eq!(
+        bp.details[0].bind_sql,
+        "SELECT /*+ Use_Index(`t1` `idx_a`) HASH_AGG()*/ `a`,Count(1) FROM `test`.`t1` GROUP BY `a`"
     );
 }

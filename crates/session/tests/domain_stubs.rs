@@ -1418,3 +1418,159 @@ async fn show_create_table_and_next_row_id_preload_non_resident_tables_and_read_
         LatestTableLookup::Found(_)
     ));
 }
+
+/// Regression test for `#1407` B1: on a freshly started server whose `InfoSchemaV2` table cache is
+/// completely cold (`NotResident`), running `CREATE SESSION BINDING`, the `CREATE BINDING USING`
+/// shorthand, `SET BINDING ... FOR`, `DROP BINDING FOR ... USING ...`, or `CREATE GLOBAL BINDING`
+/// as the very first statement must preload all referenced tables via `load_stmt_tables` instead
+/// of failing with `1235 blocked-by:D06.3`.
+#[tokio::test]
+async fn d132_s5_binding_ddl_preloads_tables_on_cold_infoschema() {
+    let store = Arc::new(MvccStore::default());
+    let t1 = table_with_unique_index(110, "t1", 1);
+    let d1 = create_diff(1, 110);
+    store
+        .states
+        .write()
+        .push((10, Arc::new(build_meta_state(1, &[&t1], &[d1]))));
+
+    let make_cold_session = |store: &Arc<MvccStore>| {
+        let store = Arc::clone(store);
+        async move {
+            let domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
+            let reloaded = domain.reload_at(10).await.unwrap();
+            assert!(
+                matches!(
+                    domain.latest_table_by_id_resident(110),
+                    LatestTableLookup::NotResident { table_id: 110, .. }
+                ),
+                "table 110 must start cold (non-resident in SIEVE cache)"
+            );
+            let mut session = Session::with_store(
+                Dialect::MySQL,
+                Box::new(DefaultGlobals),
+                store as Arc<dyn Storage>,
+                Arc::new(ConstOracle(10)),
+            );
+            session.set_domain(Some(Arc::clone(&domain)));
+            session.set_domain_info_schema(Arc::clone(&reloaded.is));
+            session.vars_mut().current_db = "test".to_owned();
+            (domain, session)
+        }
+    };
+
+    // 1. First statement on a fresh server: `CREATE SESSION BINDING FOR ... USING ...`.
+    {
+        let (domain, mut session) = make_cold_session(&store).await;
+        let sql = "CREATE SESSION BINDING FOR SELECT * FROM t1 WHERE u = 1 USING SELECT /*+ Use_Index(t1, idx_u) */ * FROM t1 WHERE u = 1";
+        let stmt = parse(sql, &ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0);
+        session
+            .execute_stmt(stmt, sql)
+            .await
+            .expect("CREATE SESSION BINDING on cold InfoSchema must succeed without prior SELECT");
+        assert!(matches!(
+            domain.latest_table_by_id_resident(110),
+            LatestTableLookup::Found(_)
+        ));
+        // Confirm stored bind_sql preserved as-typed hint case (`Use_Index`).
+        let bindings = session
+            .vars()
+            .state
+            .session_binding_handle
+            .as_ref()
+            .expect("session_binding_handle")
+            .get_all_session_bindings();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(
+            bindings[0].bind_sql,
+            "SELECT /*+ Use_Index(`t1` `idx_u`)*/ * FROM `test`.`t1` WHERE `u` = 1"
+        );
+    }
+
+    // 2. First statement on a fresh server: `CREATE SESSION BINDING USING ...` shorthand.
+    {
+        let (domain, mut session) = make_cold_session(&store).await;
+        let sql =
+            "CREATE SESSION BINDING USING SELECT /*+ use_index(t1, idx_u) */ * FROM t1 WHERE u = 1";
+        let stmt = parse(sql, &ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0);
+        session
+            .execute_stmt(stmt, sql)
+            .await
+            .expect("CREATE SESSION BINDING shorthand on cold InfoSchema must succeed");
+        assert!(matches!(
+            domain.latest_table_by_id_resident(110),
+            LatestTableLookup::Found(_)
+        ));
+    }
+
+    // 3. First statement on a fresh server: `DROP SESSION BINDING FOR ... USING ...`.
+    {
+        let (domain, mut session) = make_cold_session(&store).await;
+        let sql = "DROP SESSION BINDING FOR SELECT * FROM t1 WHERE u = 1 USING SELECT * FROM t1 WHERE u = 1";
+        let stmt = parse(sql, &ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0);
+        session
+            .execute_stmt(stmt, sql)
+            .await
+            .expect("DROP SESSION BINDING ... USING on cold InfoSchema must succeed");
+        assert!(matches!(
+            domain.latest_table_by_id_resident(110),
+            LatestTableLookup::Found(_)
+        ));
+    }
+
+    // 4. First statement on a fresh server: `SET BINDING DISABLED FOR ...`.
+    //    Reaches SQLBindExec (fails only on missing BindInfoStore, never on blocked-by:D06.3).
+    {
+        let (domain, mut session) = make_cold_session(&store).await;
+        let sql = "SET BINDING DISABLED FOR SELECT * FROM t1 WHERE u = 1";
+        let stmt = parse(sql, &ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0);
+        let res = session.execute_stmt(stmt, sql).await;
+        if let Err(err) = res {
+            assert_ne!(
+                blocked_by(&err),
+                Some("D06.3"),
+                "SET BINDING on cold InfoSchema must not fail with blocked-by:D06.3: {err}"
+            );
+        }
+        assert!(matches!(
+            domain.latest_table_by_id_resident(110),
+            LatestTableLookup::Found(_)
+        ));
+    }
+
+    // 5. First statement on a fresh server: `CREATE GLOBAL BINDING FOR ... USING ...`.
+    //    Passes cold-InfoSchema preprocess + hint validation (reaches BindInfoStore write step,
+    //    never fails with blocked-by:D06.3).
+    {
+        let (domain, mut session) = make_cold_session(&store).await;
+        let sql = "CREATE GLOBAL BINDING FOR SELECT * FROM t1 WHERE u = 1 USING SELECT /*+ use_index(t1, idx_u) */ * FROM t1 WHERE u = 1";
+        let stmt = parse(sql, &ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0);
+        let res = session.execute_stmt(stmt, sql).await;
+        if let Err(err) = res {
+            assert_ne!(
+                blocked_by(&err),
+                Some("D06.3"),
+                "CREATE GLOBAL BINDING on cold InfoSchema must not fail with blocked-by:D06.3: {err}"
+            );
+        }
+        assert!(matches!(
+            domain.latest_table_by_id_resident(110),
+            LatestTableLookup::Found(_)
+        ));
+    }
+}
