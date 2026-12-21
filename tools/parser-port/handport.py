@@ -41,6 +41,11 @@ TYPES = {
     "IndexTypeName": "IndexType",
     # Go: []interface{}{name (*ast.NullString), indexType (model.IndexType | nil)}.
     "IndexNameAndTypeOpt": "Box<IndexNameAndType>",
+    # Go: string (raw bytes: a hex or bit literal need not be UTF-8).
+    "FieldTerminator": "Vec<u8>",
+    # Go: *string, nil when absent.
+    "Starting": "Option<Vec<u8>>",
+    "LinesTerminated": "Option<Vec<u8>>",
 }
 
 A = {}
@@ -1490,6 +1495,8 @@ act("CreateIndexStmt",
                 p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
             }
         }
+        // goyacc: a LOCK = DEFAULT / ALGORITHM = DEFAULT pair is dropped
+        let lock_alg = $13.filter(|la| !(la.lock_tp == LockType::Default && la.algorithm_tp == AlgorithmType::Default));
         Stmt::CreateIndex(Box::new(CreateIndexStmt {
             if_not_exists: $4,
             index_name: $5,
@@ -1497,15 +1504,53 @@ act("CreateIndexStmt",
             index_part_specifications: $10,
             index_option: Some(index_option),
             key_type,
-            lock_alg: $13,
+            lock_alg,
         }))
     }""")
 act("DropIndexStmt",
     "drop index IfExists Identifier on TableName IndexLockAndAlgorithmOpt",
-    "Stmt::DropIndex(Box::new(DropIndexStmt { if_exists: $3, index_name: $4, table: *$6, lock_alg: $7, is_hypo: false }))")
+    """{
+        // goyacc: a LOCK = DEFAULT / ALGORITHM = DEFAULT pair is dropped
+        let lock_alg = $7.filter(|la| !(la.lock_tp == LockType::Default && la.algorithm_tp == AlgorithmType::Default));
+        Stmt::DropIndex(Box::new(DropIndexStmt { if_exists: $3, index_name: $4, table: *$6, lock_alg, is_hypo: false }))
+    }""")
 act("DropIndexStmt",
     "drop hypo index IfExists Identifier on TableName",
     "Stmt::DropIndex(Box::new(DropIndexStmt { if_exists: $4, index_name: $5, table: *$7, lock_alg: None, is_hypo: true }))")
+# --- LOCK / ALGORITHM options of index DDL ----------------------------------------------------------
+act("IndexLockAndAlgorithmOpt", "LockClause",
+    "Some(Box::new(IndexLockAndAlgorithm { lock_tp: $1, algorithm_tp: AlgorithmType::Default }))")
+act("IndexLockAndAlgorithmOpt", "AlgorithmClause",
+    "Some(Box::new(IndexLockAndAlgorithm { lock_tp: LockType::Default, algorithm_tp: $1 }))")
+act("IndexLockAndAlgorithmOpt", "LockClause AlgorithmClause",
+    "Some(Box::new(IndexLockAndAlgorithm { lock_tp: $1, algorithm_tp: $2 }))")
+act("IndexLockAndAlgorithmOpt", "AlgorithmClause LockClause",
+    "Some(Box::new(IndexLockAndAlgorithm { lock_tp: $2, algorithm_tp: $1 }))")
+act("LockClause", "lock EqOpt defaultKwd", "LockType::Default")
+act("LockClause", "lock EqOpt Identifier", """{
+        let id = tidb_base::gostd::to_upper(&$3);
+        if id == "NONE" {
+            LockType::None
+        } else if id == "SHARED" {
+            LockType::Shared
+        } else if id == "EXCLUSIVE" {
+            LockType::Exclusive
+        } else {
+            // goyacc: yylex.AppendError(ErrUnknownAlterLock.GenWithStackByArgs($3)); return 1
+            p.fail_code(1801, crate::ctx::tidb_message(1801, tidb_base::go_args![$3.clone()]), $span.start());
+            LockType::Default
+        }
+    }""")
+act("AlgorithmClause", "algorithm EqOpt defaultKwd", "AlgorithmType::Default")
+act("AlgorithmClause", "algorithm EqOpt copyKwd", "AlgorithmType::Copy")
+act("AlgorithmClause", "algorithm EqOpt inplace", "AlgorithmType::Inplace")
+act("AlgorithmClause", "algorithm EqOpt instant", "AlgorithmType::Instant")
+act("AlgorithmClause", "algorithm EqOpt identifier", """{
+        // goyacc: yylex.AppendError(ErrUnknownAlterAlgorithm.GenWithStackByArgs($1)); return 1
+        // ($1 is the ALGORITHM keyword, not the unknown name.)
+        p.fail_code(1800, crate::ctx::tidb_message(1800, tidb_base::go_args![tok_text($lexer, &$1)]), $span.start());
+        AlgorithmType::Default
+    }""")
 act("ConstraintVectorIndex",
     "vectorType index IfNotExists IndexNameAndTypeOpt '(' IndexPartSpecificationList ')' IndexOptionList", """{
         // goyacc: c.Option = $8; the type of $4 ([]interface{}{name, type}) replaces its Tp
@@ -1615,6 +1660,69 @@ act("ExplainStmt", "ExplainSym analyze format eq ExplainFormatType ExplainableSt
     "Stmt::Explain(Box::new(ExplainStmt { stmt: $6, format: $5, analyze: true }))")
 act("ExplainStmt", "ExplainSym analyze format eq stringLit ExplainableStmt",
     "Stmt::Explain(Box::new(ExplainStmt { stmt: $6, format: tok_text($lexer, &$5), analyze: true }))")
+
+# --- SELECT ... INTO OUTFILE (FIELDS / LINES are shared with LOAD DATA) ----------------------------
+act("SelectStmtIntoOption", "into outfile stringLit Fields Lines",
+    "Some(Box::new(SelectIntoOption { tp: SelectIntoType::Outfile, file_name: tok_text($lexer, &$3), fields_info: $4, lines_info: $5 }))")
+act("Fields", "", "None")
+act("Fields", "FieldsOrColumns FieldItemList", """{
+        let mut fields_clause = FieldsClause::default();
+        for item in $2 {
+            match item.tp {
+                FieldItemType::Terminated => fields_clause.terminated = Some(item.value),
+                FieldItemType::Enclosed => {
+                    fields_clause.enclosed = Some(item.value);
+                    fields_clause.opt_enclosed = item.opt_enclosed;
+                }
+                FieldItemType::Escaped => fields_clause.escaped = Some(item.value),
+                FieldItemType::DefinedNullBy => {
+                    fields_clause.defined_null_by = Some(item.value);
+                    fields_clause.null_value_opt_enclosed = item.opt_enclosed;
+                }
+            }
+        }
+        Some(Box::new(fields_clause))
+    }""")
+act("FieldItemList", "FieldItemList FieldItem", "{ let mut v = $1; v.push(*$2); v }")
+act("FieldItemList", "FieldItem", "vec![*$1]")
+act("FieldItem", "terminated by FieldTerminator",
+    "Box::new(FieldItem { tp: FieldItemType::Terminated, value: $3, opt_enclosed: false })")
+
+
+def enclosed_or_escaped(term, tp, opt_enclosed):
+    return """{
+        let str = %s;
+        if str.as_slice() != b"\\\\" && str.len() > 1 {
+            // goyacc: yylex.AppendError(ErrWrongFieldTerminators.GenWithStackByArgs()); return 1
+            p.fail_code(1083, crate::ctx::tidb_message(1083, tidb_base::go_args![]), $span.start());
+        }
+        Box::new(FieldItem { tp: FieldItemType::%s, value: str, opt_enclosed: %s })
+    }""" % (term, tp, opt_enclosed)
+
+
+act("FieldItem", "optionallyEnclosedBy FieldTerminator", enclosed_or_escaped("$2", "Enclosed", "true"))
+act("FieldItem", "enclosed by FieldTerminator", enclosed_or_escaped("$3", "Enclosed", "false"))
+act("FieldItem", "escaped by FieldTerminator", enclosed_or_escaped("$3", "Escaped", "false"))
+act("FieldItem", "defined null by TextString",
+    "Box::new(FieldItem { tp: FieldItemType::DefinedNullBy, value: $4.value, opt_enclosed: false })")
+act("FieldItem", "defined null by TextString optionally enclosed",
+    "Box::new(FieldItem { tp: FieldItemType::DefinedNullBy, value: $4.value, opt_enclosed: true })")
+act("FieldTerminator", "stringLit", "string_lit_bytes(tok_string_datum($lexer, &$1))")
+act("FieldTerminator", "hexLit", "binary_literal_bytes(hex_lit(tok_ascii($lexer, &$1)))")
+act("FieldTerminator", "bitLit", "binary_literal_bytes(bit_lit(tok_ascii($lexer, &$1)))")
+act("Lines", "", "None")
+act("Lines", "lines Starting LinesTerminated",
+    "Some(Box::new(LinesClause { starting: $2, terminated: $3 }))")
+act("Starting", "", "None")
+act("Starting", "starting by FieldTerminator", "Some($3)")
+act("LinesTerminated", "", "None")
+act("LinesTerminated", "terminated by FieldTerminator", "Some($3)")
+act("TextString", "stringLit",
+    "Box::new(TextString { value: string_lit_bytes(tok_string_datum($lexer, &$1)), is_binary_literal: false, unported: None })")
+act("TextString", "hexLit",
+    "Box::new(TextString { value: binary_literal_bytes(hex_lit(tok_ascii($lexer, &$1))), is_binary_literal: true, unported: None })")
+act("TextString", "bitLit",
+    "Box::new(TextString { value: binary_literal_bytes(bit_lit(tok_ascii($lexer, &$1))), is_binary_literal: true, unported: None })")
 
 ACTIONS = A
 
@@ -1768,6 +1876,23 @@ fn hex_lit(s: &str) -> Datum {
         .map(|i| u8::from_str_radix(&padded[i..i + 2], 16).unwrap_or(0))
         .collect();
     Datum::Hex(bytes)
+}
+
+/// The bytes of a `stringLit` token value (Go: the token's `string`).
+fn string_lit_bytes(d: Datum) -> Vec<u8> {
+    match d {
+        Datum::Str(s) => s.into_bytes(),
+        Datum::RawBytes(b) => b,
+        other => unreachable!("a string literal token is Str or RawBytes, got {other:?}"),
+    }
+}
+
+/// `BinaryLiteral.ToString()` of a `hexLit` / `bitLit` value: its bytes.
+fn binary_literal_bytes(d: Datum) -> Vec<u8> {
+    match d {
+        Datum::Hex(b) | Datum::Bit(b) => b,
+        other => unreachable!("a hex or bit literal is Hex or Bit, got {other:?}"),
+    }
 }
 
 /// ParseBitStr: b'..' / B'..' / 0b.. (the lexer guarantees the digits).

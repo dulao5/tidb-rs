@@ -354,15 +354,33 @@ GlobalOrLocalOpt -> String:
   | global { ph("GlobalOrLocalOpt#2", $span, vec![]) }
   ;
 AlgorithmClause -> AlgorithmType:
-    algorithm EqOpt defaultKwd { ph("AlgorithmClause#0", $span, vec![Box::new($2) as Item]) }
-  | algorithm EqOpt copyKwd { ph("AlgorithmClause#1", $span, vec![Box::new($2) as Item]) }
-  | algorithm EqOpt inplace { ph("AlgorithmClause#2", $span, vec![Box::new($2) as Item]) }
-  | algorithm EqOpt instant { ph("AlgorithmClause#3", $span, vec![Box::new($2) as Item]) }
-  | algorithm EqOpt identifier { ph("AlgorithmClause#4", $span, vec![Box::new($2) as Item]) }
+    algorithm EqOpt defaultKwd { AlgorithmType::Default }
+  | algorithm EqOpt copyKwd { AlgorithmType::Copy }
+  | algorithm EqOpt inplace { AlgorithmType::Inplace }
+  | algorithm EqOpt instant { AlgorithmType::Instant }
+  | algorithm EqOpt identifier { {
+        // goyacc: yylex.AppendError(ErrUnknownAlterAlgorithm.GenWithStackByArgs($1)); return 1
+        // ($1 is the ALGORITHM keyword, not the unknown name.)
+        p.fail_code(1800, crate::ctx::tidb_message(1800, tidb_base::go_args![tok_text($lexer, &$1)]), $span.start());
+        AlgorithmType::Default
+    } }
   ;
 LockClause -> LockType:
-    lock EqOpt defaultKwd { ph("LockClause#0", $span, vec![Box::new($2) as Item]) }
-  | lock EqOpt Identifier { ph("LockClause#1", $span, vec![Box::new($2) as Item, Box::new($3) as Item]) }
+    lock EqOpt defaultKwd { LockType::Default }
+  | lock EqOpt Identifier { {
+        let id = tidb_base::gostd::to_upper(&$3);
+        if id == "NONE" {
+            LockType::None
+        } else if id == "SHARED" {
+            LockType::Shared
+        } else if id == "EXCLUSIVE" {
+            LockType::Exclusive
+        } else {
+            // goyacc: yylex.AppendError(ErrUnknownAlterLock.GenWithStackByArgs($3)); return 1
+            p.fail_code(1801, crate::ctx::tidb_message(1801, tidb_base::go_args![$3.clone()]), $span.start());
+            LockType::Default
+        }
+    } }
   ;
 Writeable -> bool:
     read write { true }
@@ -779,6 +797,8 @@ CreateIndexStmt -> Stmt:
                 p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
             }
         }
+        // goyacc: a LOCK = DEFAULT / ALGORITHM = DEFAULT pair is dropped
+        let lock_alg = $13.filter(|la| !(la.lock_tp == LockType::Default && la.algorithm_tp == AlgorithmType::Default));
         Stmt::CreateIndex(Box::new(CreateIndexStmt {
             if_not_exists: $4,
             index_name: $5,
@@ -786,7 +806,7 @@ CreateIndexStmt -> Stmt:
             index_part_specifications: $10,
             index_option: Some(index_option),
             key_type,
-            lock_alg: $13,
+            lock_alg,
         }))
     } }
   ;
@@ -804,10 +824,10 @@ IndexPartSpecification -> Box<IndexPartSpecification>:
   ;
 IndexLockAndAlgorithmOpt -> Option<Box<IndexLockAndAlgorithm>>:
      { None }
-  | LockClause { ph("IndexLockAndAlgorithmOpt#1", $span, vec![Box::new($1) as Item]) }
-  | AlgorithmClause { ph("IndexLockAndAlgorithmOpt#2", $span, vec![Box::new($1) as Item]) }
-  | LockClause AlgorithmClause { ph("IndexLockAndAlgorithmOpt#3", $span, vec![Box::new($1) as Item, Box::new($2) as Item]) }
-  | AlgorithmClause LockClause { ph("IndexLockAndAlgorithmOpt#4", $span, vec![Box::new($1) as Item, Box::new($2) as Item]) }
+  | LockClause { Some(Box::new(IndexLockAndAlgorithm { lock_tp: $1, algorithm_tp: AlgorithmType::Default })) }
+  | AlgorithmClause { Some(Box::new(IndexLockAndAlgorithm { lock_tp: LockType::Default, algorithm_tp: $1 })) }
+  | LockClause AlgorithmClause { Some(Box::new(IndexLockAndAlgorithm { lock_tp: $1, algorithm_tp: $2 })) }
+  | AlgorithmClause LockClause { Some(Box::new(IndexLockAndAlgorithm { lock_tp: $2, algorithm_tp: $1 })) }
   ;
 IndexKeyTypeOpt -> IndexKeyType:
      { IndexKeyType::None }
@@ -1070,7 +1090,11 @@ DropDatabaseStmt -> Stmt:
     drop DatabaseSym IfExists DBName { ph("DropDatabaseStmt#0", $span, vec![Box::new($2) as Item, Box::new($3) as Item, Box::new($4) as Item]) }
   ;
 DropIndexStmt -> Stmt:
-    drop index IfExists Identifier on TableName IndexLockAndAlgorithmOpt { Stmt::DropIndex(Box::new(DropIndexStmt { if_exists: $3, index_name: $4, table: *$6, lock_alg: $7, is_hypo: false })) }
+    drop index IfExists Identifier on TableName IndexLockAndAlgorithmOpt { {
+        // goyacc: a LOCK = DEFAULT / ALGORITHM = DEFAULT pair is dropped
+        let lock_alg = $7.filter(|la| !(la.lock_tp == LockType::Default && la.algorithm_tp == AlgorithmType::Default));
+        Stmt::DropIndex(Box::new(DropIndexStmt { if_exists: $3, index_name: $4, table: *$6, lock_alg, is_hypo: false }))
+    } }
   | drop hypo index IfExists Identifier on TableName { Stmt::DropIndex(Box::new(DropIndexStmt { if_exists: $4, index_name: $5, table: *$7, lock_alg: None, is_hypo: true })) }
   ;
 DropTableStmt -> Stmt:
@@ -3354,7 +3378,7 @@ SelectStmtGroup -> Option<Box<GroupByClause>>:
   ;
 SelectStmtIntoOption -> Option<Box<SelectIntoOption>>:
      { None }
-  | into outfile stringLit Fields Lines { ph("SelectStmtIntoOption#1", $span, vec![Box::new($4) as Item, Box::new($5) as Item]) }
+  | into outfile stringLit Fields Lines { Some(Box::new(SelectIntoOption { tp: SelectIntoType::Outfile, file_name: tok_text($lexer, &$3), fields_info: $4, lines_info: $5 })) }
   ;
 SubSelect -> Expr:
     '(' SelectStmt ')' { subquery(stmt_to_result_set($2)) }
@@ -4474,9 +4498,9 @@ StringList -> Vec<String>:
   | StringList ',' stringLit { ph("StringList#1", $span, vec![Box::new($1) as Item]) }
   ;
 TextString -> Box<TextString>:
-    stringLit { ph("TextString#0", $span, vec![]) }
-  | hexLit { ph("TextString#1", $span, vec![]) }
-  | bitLit { ph("TextString#2", $span, vec![]) }
+    stringLit { Box::new(TextString { value: string_lit_bytes(tok_string_datum($lexer, &$1)), is_binary_literal: false, unported: None }) }
+  | hexLit { Box::new(TextString { value: binary_literal_bytes(hex_lit(tok_ascii($lexer, &$1))), is_binary_literal: true, unported: None }) }
+  | bitLit { Box::new(TextString { value: binary_literal_bytes(bit_lit(tok_ascii($lexer, &$1))), is_binary_literal: true, unported: None }) }
   ;
 TextStringList -> Vec<TextString>:
     TextString { ph("TextStringList#0", $span, vec![Box::new($1) as Item]) }
@@ -4795,41 +4819,79 @@ LocalOpt -> Item:
   | local { ph("LocalOpt#1", $span, vec![]) }
   ;
 Fields -> Option<Box<FieldsClause>>:
-     { ph("Fields#0", $span, vec![]) }
-  | FieldsOrColumns FieldItemList { ph("Fields#1", $span, vec![Box::new($1) as Item, Box::new($2) as Item]) }
+     { None }
+  | FieldsOrColumns FieldItemList { {
+        let mut fields_clause = FieldsClause::default();
+        for item in $2 {
+            match item.tp {
+                FieldItemType::Terminated => fields_clause.terminated = Some(item.value),
+                FieldItemType::Enclosed => {
+                    fields_clause.enclosed = Some(item.value);
+                    fields_clause.opt_enclosed = item.opt_enclosed;
+                }
+                FieldItemType::Escaped => fields_clause.escaped = Some(item.value),
+                FieldItemType::DefinedNullBy => {
+                    fields_clause.defined_null_by = Some(item.value);
+                    fields_clause.null_value_opt_enclosed = item.opt_enclosed;
+                }
+            }
+        }
+        Some(Box::new(fields_clause))
+    } }
   ;
 FieldsOrColumns -> String:
     fields { tok_text($lexer, &$1) }
   | columns { tok_text($lexer, &$1) }
   ;
 FieldItemList -> Vec<FieldItem>:
-    FieldItemList FieldItem { ph("FieldItemList#0", $span, vec![Box::new($1) as Item, Box::new($2) as Item]) }
-  | FieldItem { ph("FieldItemList#1", $span, vec![Box::new($1) as Item]) }
+    FieldItemList FieldItem { { let mut v = $1; v.push(*$2); v } }
+  | FieldItem { vec![*$1] }
   ;
 FieldItem -> Box<FieldItem>:
-    terminated by FieldTerminator { ph("FieldItem#0", $span, vec![Box::new($3) as Item]) }
-  | optionallyEnclosedBy FieldTerminator { ph("FieldItem#1", $span, vec![Box::new($2) as Item]) }
-  | enclosed by FieldTerminator { ph("FieldItem#2", $span, vec![Box::new($3) as Item]) }
-  | escaped by FieldTerminator { ph("FieldItem#3", $span, vec![Box::new($3) as Item]) }
-  | defined null by TextString { ph("FieldItem#4", $span, vec![Box::new($4) as Item]) }
-  | defined null by TextString optionally enclosed { ph("FieldItem#5", $span, vec![Box::new($4) as Item]) }
+    terminated by FieldTerminator { Box::new(FieldItem { tp: FieldItemType::Terminated, value: $3, opt_enclosed: false }) }
+  | optionallyEnclosedBy FieldTerminator { {
+        let str = $2;
+        if str.as_slice() != b"\\" && str.len() > 1 {
+            // goyacc: yylex.AppendError(ErrWrongFieldTerminators.GenWithStackByArgs()); return 1
+            p.fail_code(1083, crate::ctx::tidb_message(1083, tidb_base::go_args![]), $span.start());
+        }
+        Box::new(FieldItem { tp: FieldItemType::Enclosed, value: str, opt_enclosed: true })
+    } }
+  | enclosed by FieldTerminator { {
+        let str = $3;
+        if str.as_slice() != b"\\" && str.len() > 1 {
+            // goyacc: yylex.AppendError(ErrWrongFieldTerminators.GenWithStackByArgs()); return 1
+            p.fail_code(1083, crate::ctx::tidb_message(1083, tidb_base::go_args![]), $span.start());
+        }
+        Box::new(FieldItem { tp: FieldItemType::Enclosed, value: str, opt_enclosed: false })
+    } }
+  | escaped by FieldTerminator { {
+        let str = $3;
+        if str.as_slice() != b"\\" && str.len() > 1 {
+            // goyacc: yylex.AppendError(ErrWrongFieldTerminators.GenWithStackByArgs()); return 1
+            p.fail_code(1083, crate::ctx::tidb_message(1083, tidb_base::go_args![]), $span.start());
+        }
+        Box::new(FieldItem { tp: FieldItemType::Escaped, value: str, opt_enclosed: false })
+    } }
+  | defined null by TextString { Box::new(FieldItem { tp: FieldItemType::DefinedNullBy, value: $4.value, opt_enclosed: false }) }
+  | defined null by TextString optionally enclosed { Box::new(FieldItem { tp: FieldItemType::DefinedNullBy, value: $4.value, opt_enclosed: true }) }
   ;
-FieldTerminator -> String:
-    stringLit { tok_text($lexer, &$1) }
-  | hexLit { ph("FieldTerminator#1", $span, vec![]) }
-  | bitLit { ph("FieldTerminator#2", $span, vec![]) }
+FieldTerminator -> Vec<u8>:
+    stringLit { string_lit_bytes(tok_string_datum($lexer, &$1)) }
+  | hexLit { binary_literal_bytes(hex_lit(tok_ascii($lexer, &$1))) }
+  | bitLit { binary_literal_bytes(bit_lit(tok_ascii($lexer, &$1))) }
   ;
 Lines -> Option<Box<LinesClause>>:
-     { ph("Lines#0", $span, vec![]) }
-  | lines Starting LinesTerminated { ph("Lines#1", $span, vec![Box::new($2) as Item, Box::new($3) as Item]) }
+     { None }
+  | lines Starting LinesTerminated { Some(Box::new(LinesClause { starting: $2, terminated: $3 })) }
   ;
-Starting -> Item:
-     { ph("Starting#0", $span, vec![]) }
-  | starting by FieldTerminator { ph("Starting#1", $span, vec![Box::new($3) as Item]) }
+Starting -> Option<Vec<u8>>:
+     { None }
+  | starting by FieldTerminator { Some($3) }
   ;
-LinesTerminated -> Item:
-     { ph("LinesTerminated#0", $span, vec![]) }
-  | terminated by FieldTerminator { ph("LinesTerminated#1", $span, vec![Box::new($3) as Item]) }
+LinesTerminated -> Option<Vec<u8>>:
+     { None }
+  | terminated by FieldTerminator { Some($3) }
   ;
 LoadDataSetSpecOpt -> Vec<Assignment>:
      { ph("LoadDataSetSpecOpt#0", $span, vec![]) }
@@ -5446,6 +5508,23 @@ fn hex_lit(s: &str) -> Datum {
         .map(|i| u8::from_str_radix(&padded[i..i + 2], 16).unwrap_or(0))
         .collect();
     Datum::Hex(bytes)
+}
+
+/// The bytes of a `stringLit` token value (Go: the token's `string`).
+fn string_lit_bytes(d: Datum) -> Vec<u8> {
+    match d {
+        Datum::Str(s) => s.into_bytes(),
+        Datum::RawBytes(b) => b,
+        other => unreachable!("a string literal token is Str or RawBytes, got {other:?}"),
+    }
+}
+
+/// `BinaryLiteral.ToString()` of a `hexLit` / `bitLit` value: its bytes.
+fn binary_literal_bytes(d: Datum) -> Vec<u8> {
+    match d {
+        Datum::Hex(b) | Datum::Bit(b) => b,
+        other => unreachable!("a hex or bit literal is Hex or Bit, got {other:?}"),
+    }
 }
 
 /// ParseBitStr: b'..' / B'..' / 0b.. (the lexer guarantees the digits).

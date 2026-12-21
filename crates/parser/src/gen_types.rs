@@ -32,12 +32,6 @@ impl FromNode for StatsOptionsSpec { fn from_node(n: Node) -> Self { StatsOption
 /// Go: ast.AlterTableSpec
 #[derive(Debug, Default)] pub struct AlterTableSpec(pub Option<Box<Node>>);
 impl FromNode for AlterTableSpec { fn from_node(n: Node) -> Self { AlterTableSpec(Some(Box::new(n))) } }
-/// Go: ast.AlgorithmType
-#[derive(Debug, Default)] pub struct AlgorithmType(pub Option<Box<Node>>);
-impl FromNode for AlgorithmType { fn from_node(n: Node) -> Self { AlgorithmType(Some(Box::new(n))) } }
-/// Go: ast.LockType
-#[derive(Debug, Default)] pub struct LockType(pub Option<Box<Node>>);
-impl FromNode for LockType { fn from_node(n: Node) -> Self { LockType(Some(Box::new(n))) } }
 /// Go: ast.ColumnPosition
 #[derive(Debug, Default)] pub struct ColumnPosition(pub Option<Box<Node>>);
 impl FromNode for ColumnPosition { fn from_node(n: Node) -> Self { ColumnPosition(Some(Box::new(n))) } }
@@ -95,9 +89,6 @@ impl FromNode for ReferOptionType { fn from_node(n: Node) -> Self { ReferOptionT
 /// Go: ast.BindingStatusType
 #[derive(Debug, Default)] pub struct BindingStatusType(pub Option<Box<Node>>);
 impl FromNode for BindingStatusType { fn from_node(n: Node) -> Self { BindingStatusType(Some(Box::new(n))) } }
-/// Go: ast.IndexLockAndAlgorithm
-#[derive(Debug, Default)] pub struct IndexLockAndAlgorithm(pub Option<Box<Node>>);
-impl FromNode for IndexLockAndAlgorithm { fn from_node(n: Node) -> Self { IndexLockAndAlgorithm(Some(Box::new(n))) } }
 /// Go: ast.DatabaseOption
 #[derive(Debug, Default)] pub struct DatabaseOption(pub Option<Box<Node>>);
 impl FromNode for DatabaseOption { fn from_node(n: Node) -> Self { DatabaseOption(Some(Box::new(n))) } }
@@ -164,9 +155,6 @@ impl FromNode for InsertStmt { fn from_node(n: Node) -> Self { InsertStmt(Some(B
 /// Go: ast.AlterOrderItem
 #[derive(Debug, Default)] pub struct AlterOrderItem(pub Option<Box<Node>>);
 impl FromNode for AlterOrderItem { fn from_node(n: Node) -> Self { AlterOrderItem(Some(Box::new(n))) } }
-/// Go: ast.SelectIntoOption
-#[derive(Debug, Default)] pub struct SelectIntoOption(pub Option<Box<Node>>);
-impl FromNode for SelectIntoOption { fn from_node(n: Node) -> Self { SelectIntoOption(Some(Box::new(n))) } }
 /// Go: ast.SetRoleStmt
 #[derive(Debug, Default)] pub struct SetRoleStmt(pub Option<Box<Node>>);
 impl FromNode for SetRoleStmt { fn from_node(n: Node) -> Self { SetRoleStmt(Some(Box::new(n))) } }
@@ -191,9 +179,6 @@ impl FromNode for LogType { fn from_node(n: Node) -> Self { LogType(Some(Box::ne
 /// Go: ast.TypeOpt
 #[derive(Debug, Default)] pub struct TypeOpt(pub Option<Box<Node>>);
 impl FromNode for TypeOpt { fn from_node(n: Node) -> Self { TypeOpt(Some(Box::new(n))) } }
-/// Go: ast.TextString
-#[derive(Debug, Default)] pub struct TextString(pub Option<Box<Node>>);
-impl FromNode for TextString { fn from_node(n: Node) -> Self { TextString(Some(Box::new(n))) } }
 /// Go: ast.AlterInstanceStmt
 #[derive(Debug, Default)] pub struct AlterInstanceStmt(pub Option<Box<Node>>);
 impl FromNode for AlterInstanceStmt { fn from_node(n: Node) -> Self { AlterInstanceStmt(Some(Box::new(n))) } }
@@ -239,15 +224,6 @@ impl FromNode for ObjectTypeType { fn from_node(n: Node) -> Self { ObjectTypeTyp
 /// Go: ast.GrantLevel
 #[derive(Debug, Default)] pub struct GrantLevel(pub Option<Box<Node>>);
 impl FromNode for GrantLevel { fn from_node(n: Node) -> Self { GrantLevel(Some(Box::new(n))) } }
-/// Go: ast.FieldsClause
-#[derive(Debug, Default)] pub struct FieldsClause(pub Option<Box<Node>>);
-impl FromNode for FieldsClause { fn from_node(n: Node) -> Self { FieldsClause(Some(Box::new(n))) } }
-/// Go: ast.FieldItem
-#[derive(Debug, Default)] pub struct FieldItem(pub Option<Box<Node>>);
-impl FromNode for FieldItem { fn from_node(n: Node) -> Self { FieldItem(Some(Box::new(n))) } }
-/// Go: ast.LinesClause
-#[derive(Debug, Default)] pub struct LinesClause(pub Option<Box<Node>>);
-impl FromNode for LinesClause { fn from_node(n: Node) -> Self { LinesClause(Some(Box::new(n))) } }
 /// Go: ast.LoadDataOpt
 #[derive(Debug, Default)] pub struct LoadDataOpt(pub Option<Box<Node>>);
 impl FromNode for LoadDataOpt { fn from_node(n: Node) -> Self { LoadDataOpt(Some(Box::new(n))) } }
