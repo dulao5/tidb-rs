@@ -346,6 +346,12 @@ pub trait SessionContext: Send {
     fn get_store(&self) -> Option<Arc<dyn tidb_kv::kv::Storage>> {
         None
     }
+    /// `domain.GetDomain(ctx)`: returns the live [`tidb_domain::Domain`] bound to this session
+    /// (used by `SQLBindExec` for `ADMIN RELOAD BINDINGS`, D13.2 Slice 3).
+    // glue: domain.GetDomain(sctx) accessor for SQLBindExec
+    fn get_domain(&self) -> Option<Arc<tidb_domain::Domain>> {
+        None
+    }
     /// Fresh-TSO scan of `mysql.tidb_runaway_watch` returning active, deduplicated rows for
     /// `INFORMATION_SCHEMA.RUNAWAY_WATCHES` (`D12.13 RL6`, Option A).
     // glue: D12.13 RL6 Domain::fetch_runaway_watches hook for MemTableRetriever

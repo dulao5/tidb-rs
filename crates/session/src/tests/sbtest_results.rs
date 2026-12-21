@@ -3006,7 +3006,6 @@ fn vs2_04b_select_distinct_edge_cases_run_on_new_stack() {
 /// `PlanBuilder::build_explain`, `executorBuilder::build_explain`, and `ExplainExec`.
 #[test]
 fn explain_non_analyze_end_to_end() {
-    use tidb_base::blocked::blocked_by;
     use tidb_base::mysql::{MaxBlobWidth, TypeString, UnsignedFlag};
 
     let (_store, mut s) = sysbench_session();
@@ -3107,9 +3106,9 @@ fn explain_non_analyze_end_to_end() {
     assert_eq!(err.code(), 1791, "{err}");
 
     // 8. When tidb_enable_non_prepared_plan_cache = ON (e.g., via SysVarSync in a mixed
-    // cluster), EXPLAIN in row/brief/verbose still bypasses the non-prepared plan cache
-    // (Go pkg/planner/optimize.go:72-84), while non-fast-plan EXPLAIN FORMAT = 'plan_cache'
-    // hits blocked-by:EXC.A3.
+    // cluster), EXPLAIN in row/brief/verbose and EXPLAIN FORMAT = 'plan_cache' all succeed
+    // (get_plan_from_non_prepared_plan_cache treats the unported cache as a permanent miss
+    // under EXC.A3 and falls through to normal optimization instead of returning error 1235).
     s.vars_mut().enable_non_prepared_plan_cache = true;
     let (_, rows) = run_text(&mut s, "EXPLAIN SELECT c FROM sbtest1 WHERE id = 1").unwrap();
     assert_eq!(
@@ -3122,13 +3121,50 @@ fn explain_non_analyze_end_to_end() {
     )
     .unwrap();
     assert_eq!(rows[0][0], "TableReader", "{rows:?}");
-    let err = run_text(
+    let (_, rows) = run_text(
         &mut s,
         "EXPLAIN FORMAT = 'plan_cache' SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 100",
     )
-    .unwrap_err();
-    assert_eq!(blocked_by(&err), Some("EXC.A3"), "{err}");
+    .unwrap();
+    assert!(rows[0][0].starts_with("TableReader"), "{rows:?}");
     s.vars_mut().enable_non_prepared_plan_cache = false;
+}
+
+/// Regression test: when `tidb_enable_non_prepared_plan_cache = ON` (for example in a mixed
+/// cluster via global sysvar sync), literal SELECT statements must not fail with 1235
+/// (`blocked-by:EXC.A3`); they fall through to normal optimization as a cache miss and return
+/// the expected rows.
+#[test]
+fn non_prepared_plan_cache_on_literal_select_succeeds() {
+    let (_store, mut s) = sysbench_session();
+    let (_, baseline_point) = run_text(&mut s, "SELECT id, c FROM sbtest1 WHERE id = 1").unwrap();
+    let (_, baseline_range) = run_text(
+        &mut s,
+        "SELECT id, k FROM sbtest1 WHERE id BETWEEN 1 AND 2 ORDER BY id",
+    )
+    .unwrap();
+
+    let set_sql = "SET SESSION tidb_enable_non_prepared_plan_cache = ON";
+    assert!(
+        block_on(s.execute_stmt(parse(set_sql), set_sql))
+            .unwrap()
+            .is_none()
+    );
+    assert!(s.vars().enable_non_prepared_plan_cache);
+
+    // Literal expression, PointGet, and TableReader literal queries all succeed without 1235.
+    let (_, rows) = run_text(&mut s, "SELECT 1 + 2").unwrap();
+    assert_eq!(rows, texts(&[&["3"]]));
+
+    let (_, rows) = run_text(&mut s, "SELECT id, c FROM sbtest1 WHERE id = 1").unwrap();
+    assert_eq!(rows, baseline_point);
+
+    let (_, rows) = run_text(
+        &mut s,
+        "SELECT id, k FROM sbtest1 WHERE id BETWEEN 1 AND 2 ORDER BY id",
+    )
+    .unwrap();
+    assert_eq!(rows, baseline_range);
 }
 
 /// Whether `s` is a duration as Go's `execdetails.FormatDuration` prints one (`1.5ms`, `0s`).

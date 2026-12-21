@@ -9475,14 +9475,16 @@ fn admin_show_routes_to_new_stack_and_non_show_stays_on_poc() {
     let parsed_cancel = tidb_parser::parse("ADMIN CANCEL DDL JOBS 1", &Default::default()).unwrap();
     assert!(matches!(parsed_cancel.stmts[0], ast::Stmt::Unported { .. }));
 
-    // Prepared ADMIN SHOW is not admitted to the new stack.
-    let parsed_ddl = tidb_parser::parse("ADMIN SHOW DDL", &Default::default()).unwrap();
-    let ast::Stmt::Admin(ref admin) = parsed_ddl.stmts[0] else {
-        panic!("expected Stmt::Admin");
-    };
-    assert!(precheck::admin_precheck(admin, false).is_ok());
-    assert!(precheck::admin_precheck(admin, true).is_err());
-    assert!(precheck::check_prepared_inner_stmt(&parsed_ddl.stmts[0], "test").is_err());
+    // Prepared ADMIN SHOW / ADMIN RELOAD BINDINGS are not admitted to the new stack.
+    for admin_sql in ["ADMIN SHOW DDL", "ADMIN RELOAD BINDINGS"] {
+        let parsed_admin = tidb_parser::parse(admin_sql, &Default::default()).unwrap();
+        let ast::Stmt::Admin(ref admin) = parsed_admin.stmts[0] else {
+            panic!("expected Stmt::Admin for `{admin_sql}`");
+        };
+        assert!(precheck::admin_precheck(admin, false).is_ok());
+        assert!(precheck::admin_precheck(admin, true).is_err());
+        assert!(precheck::check_prepared_inner_stmt(&parsed_admin.stmts[0], "test").is_err());
+    }
 }
 
 /// SET2 (`specs/D12.12-set` §3.4): all remaining session-scoped system variables run on the new

@@ -10,7 +10,7 @@
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
@@ -1262,6 +1262,7 @@ impl BindInfoSnapshot {
 pub struct BindInfoCache {
     snapshot: RwLock<Arc<BindInfoSnapshot>>,
     fuzzy_cache: RwLock<Arc<FuzzyBindingCache>>,
+    generation: AtomicU64,
     last_update_time: RwLock<Time>,
     mem_capacity: AtomicI64,
     loaded: AtomicBool,
@@ -1282,6 +1283,7 @@ impl BindInfoCache {
         Self {
             snapshot: RwLock::new(Arc::new(BindInfoSnapshot::default())),
             fuzzy_cache: RwLock::new(Arc::new(FuzzyBindingCache::with_capacity(true, cap))),
+            generation: AtomicU64::new(0),
             last_update_time: RwLock::new(*ZeroTimestamp),
             mem_capacity: AtomicI64::new(cap),
             loaded: AtomicBool::new(false),
@@ -1295,7 +1297,11 @@ impl BindInfoCache {
         self.set_last_update_time(*ZeroTimestamp);
         let cap = MemQuotaBindingCache.load(Ordering::SeqCst);
         self.mem_capacity.store(cap, Ordering::SeqCst);
-        *self.fuzzy_cache.write() = Arc::new(FuzzyBindingCache::with_capacity(true, cap));
+        {
+            let mut fc_guard = self.fuzzy_cache.write();
+            *fc_guard = Arc::new(FuzzyBindingCache::with_capacity(true, cap));
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
         *snap_guard = Arc::new(BindInfoSnapshot::default());
         self.loaded.store(false, Ordering::Release);
         drop(snap_guard);
@@ -1358,6 +1364,19 @@ impl BindInfoCache {
         Arc::clone(&self.fuzzy_cache.read())
     }
 
+    /// Returns the current cache generation paired atomically with its [`FuzzyBindingCache`] handle.
+    // glue: atomic (generation, FuzzyBindingCache) pair for stale-preload & singleflight isolation
+    pub fn fuzzy_cache_with_gen(&self) -> (u64, Arc<FuzzyBindingCache>) {
+        let guard = self.fuzzy_cache.read();
+        (self.generation.load(Ordering::Acquire), Arc::clone(&guard))
+    }
+
+    /// Returns the current monotonic cache generation.
+    // glue: cache generation counter bumped on every FuzzyBindingCache swap
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     /// Replaces the active snapshot atomically, rebuilding the LRU [`FuzzyBindingCache`] only when
     /// the surviving rows changed (so steady-state `bind_info_lease` reloads preserve both lazily
     /// compiled `HintsSet` entries and hot preloaded LRU entries), and updates Prometheus gauges.
@@ -1392,7 +1411,31 @@ impl BindInfoCache {
             let build_cap = self.mem_capacity.load(Ordering::SeqCst);
             let new_fuzzy = FuzzyBindingCache::with_capacity(true, build_cap);
             let mut warned_quota = false;
-            for (sql_digest, entries) in &snapshot.grouped_entries {
+            // Insert groups ordered by `(update_time, create_time)` ascending (matching Go's
+            // `ORDER BY update_time, create_time`) so under quota overflow the oldest bindings
+            // are evicted first and the newest remain resident in LRU.
+            let mut ordered: Vec<(&String, &Vec<Arc<SqlBindingEntry>>)> = snapshot
+                .grouped_entries
+                .iter()
+                .map(|(k, v)| (k, v))
+                .collect();
+            ordered.sort_by(|(da, ea), (db, eb)| {
+                let max_key = |entries: &[Arc<SqlBindingEntry>]| -> (Time, Time) {
+                    entries
+                        .iter()
+                        .map(|e| (e.update_time, e.create_time))
+                        .max_by(|(ua, ca), (ub, cb)| {
+                            compare_time(ua, ub).then_with(|| compare_time(ca, cb))
+                        })
+                        .unwrap_or((*ZeroTimestamp, *ZeroTimestamp))
+                };
+                let (ua, ca) = max_key(ea);
+                let (ub, cb) = max_key(eb);
+                compare_time(&ua, &ub)
+                    .then_with(|| compare_time(&ca, &cb))
+                    .then_with(|| da.cmp(db))
+            });
+            for (sql_digest, entries) in ordered {
                 let cloned: Vec<Arc<SqlBindingEntry>> = entries.iter().map(Arc::clone).collect();
                 if let Err(err) = new_fuzzy.set_binding(sql_digest, cloned)
                     && !warned_quota
@@ -1410,6 +1453,7 @@ impl BindInfoCache {
                     new_fuzzy.set_mem_capacity(latest_cap);
                 }
                 *fc_guard = Arc::new(new_fuzzy);
+                self.generation.fetch_add(1, Ordering::AcqRel);
             }
             *snap_guard = Arc::new(snapshot);
         }
@@ -1418,23 +1462,43 @@ impl BindInfoCache {
         self.update_metrics();
     }
 
-    /// Merges bindings fetched on-demand from storage for an evicted `sql_digest` into the live
-    /// LRU cache (`pkg/bindinfo/binding_cache.go:175-186`).
+    /// Merges bindings fetched on-demand from storage for an evicted `sql_digest` into `target_cache`
+    /// ONLY if `target_cache` is still the active [`FuzzyBindingCache`] (`pkg/bindinfo/binding_cache.go:175-186`).
     ///
-    /// Note: if a concurrent `bind_info_lease` reload replaces `self.fuzzy_cache` while this
-    /// preload is in flight, the reloaded entry is inserted into the old cache and that single
-    /// statement falls back cleanly to the new snapshot (which already reflects latest storage).
-    // glue: Decision 4A merge on-demand reloaded bindings into live FuzzyBindingCache
-    pub fn merge_loaded_bindings(&self, sql_digest: &str, loaded: Vec<Arc<SqlBindingEntry>>) {
-        let fuzzy = self.fuzzy_cache();
-        let old = fuzzy.get_binding(sql_digest).unwrap_or_default();
+    /// If a concurrent reload (`ADMIN RELOAD BINDINGS` or `bind_info_lease`) swapped in a newer
+    /// cache while the preload was in flight, the merge is skipped (and even in a concurrent swap
+    /// window, mutations only touch `target_cache`, never the new live cache), so a stale preload
+    /// can never resurrect a dropped binding.
+    // glue: Decision 4A generation-safe merge of on-demand reloaded bindings
+    pub fn merge_loaded_bindings_into(
+        &self,
+        target_cache: &Arc<FuzzyBindingCache>,
+        sql_digest: &str,
+        loaded: Vec<Arc<SqlBindingEntry>>,
+    ) {
+        let is_current = {
+            let cur = self.fuzzy_cache.read();
+            Arc::ptr_eq(&cur, target_cache)
+        };
+        if !is_current {
+            return;
+        }
+        let old = target_cache.get_binding(sql_digest).unwrap_or_default();
         let merged = remove_deleted_bindings(merge_bindings(&old, &loaded));
         if !merged.is_empty()
-            && let Err(err) = fuzzy.set_binding(sql_digest, merged)
+            && let Err(err) = target_cache.set_binding(sql_digest, merged)
         {
             tidb_base::log_warn!("update binding cache error", "error" => &err);
         }
         self.update_metrics();
+    }
+
+    /// Merges bindings fetched on-demand from storage for an evicted `sql_digest` into the current
+    /// live LRU cache (convenience wrapper over [`Self::merge_loaded_bindings_into`]).
+    // glue: Decision 4A merge on-demand reloaded bindings into live FuzzyBindingCache
+    pub fn merge_loaded_bindings(&self, sql_digest: &str, loaded: Vec<Arc<SqlBindingEntry>>) {
+        let fuzzy = self.fuzzy_cache();
+        self.merge_loaded_bindings_into(&fuzzy, sql_digest, loaded);
     }
 
     // glue: sync Prometheus gauges with current LRU cache state (Go global_handle.go:231-233)

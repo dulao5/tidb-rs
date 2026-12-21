@@ -599,6 +599,14 @@ impl ExecutorBuilder {
                     return self.build_show_slow(sctx, v);
                 }
             }
+            PhysicalKind::SQLBindPlan => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::SQLBindPlan>()
+                {
+                    return self.build_sql_bind_exec(sctx, v);
+                }
+            }
             PhysicalKind::Apply => {
                 if let Some(v) = v
                     .as_any()
@@ -711,6 +719,7 @@ impl ExecutorBuilder {
             | PhysicalKind::ShowDDLJobQueriesWithRange
             | PhysicalKind::AdminShowBDRRole
             | PhysicalKind::ShowSlow
+            | PhysicalKind::SQLBindPlan
             | PhysicalKind::Explain
             | PhysicalKind::MemTable
             | PhysicalKind::Show
@@ -1730,6 +1739,28 @@ impl ExecutorBuilder {
         )))
     }
 
+    // go: executorBuilder.buildSQLBindExec L2 (OpReloadBindings in S3; Create/Drop/Set/Flush/Capture/Evolve in S5/S6)
+    fn build_sql_bind_exec(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::common_plans::SQLBindPlan,
+    ) -> Option<Box<dyn Executor>> {
+        let domain = sctx.get_domain();
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(crate::bind::SQLBindExec::new(
+            base,
+            v.sql_bind_op,
+            domain,
+        )))
+    }
+
     // go: executorBuilder.buildShowSlow L1
     fn build_show_slow(
         &mut self,
@@ -1899,13 +1930,22 @@ impl ExecutorBuilder {
             return None;
         }
         let mut prechecked_bindings = Vec::new();
-        if v.contents.tp == T::Bindings && v.contents.global_scope {
-            let entries = match sctx.get_all_global_bindings().await {
-                Ok(entries) => entries,
-                Err(err) => {
-                    self.err = Some(err);
-                    return None;
+        if v.contents.tp == T::Bindings {
+            let entries = if v.contents.global_scope {
+                match sctx.get_all_global_bindings().await {
+                    Ok(entries) => entries,
+                    Err(err) => {
+                        self.err = Some(err);
+                        return None;
+                    }
                 }
+            } else {
+                sctx.get_session_vars()
+                    .state
+                    .session_binding_handle
+                    .as_ref()
+                    .map(|h| h.get_all_session_bindings())
+                    .unwrap_or_default()
             };
             prechecked_bindings.reserve(entries.len());
             for hint in entries {

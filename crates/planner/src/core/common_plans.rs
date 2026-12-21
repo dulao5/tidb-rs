@@ -786,6 +786,58 @@ impl PhysicalPlan for ShowDDLJobQueriesWithRange {
     }
 }
 
+/// `SQLBindOpType` represents the SQL bind operation type (`pkg/planner/core/common_plans.go`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SQLBindOpType {
+    OpSQLBindCreate,
+    OpSQLBindDrop,
+    OpSQLBindDropByDigest,
+    OpFlushBindings,
+    OpCaptureBindings,
+    OpEvolveBindings,
+    OpReloadBindings,
+    OpSetBindingStatus,
+    OpSetBindingStatusByDigest,
+}
+
+/// `SQLBindPlan` represents a plan for SQL binding admin/DDL statements (`pkg/planner/core/common_plans.go`).
+#[derive(Clone)]
+pub struct SQLBindPlan {
+    pub base: BasePhysicalPlan,
+    pub schema: Schema,
+    pub output_names: NameSlice,
+    pub sql_bind_op: SQLBindOpType,
+}
+
+impl PhysicalPlan for SQLBindPlan {
+    crate::physical_plan_boilerplate!(SQLBindPlan);
+
+    // glue: baseimpl.Plan.Schema
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    // glue: accessor for schema mutation
+    fn set_schema(&mut self, schema: Schema) {
+        self.schema = schema;
+    }
+
+    // glue: baseimpl.Plan.OutputNames
+    fn output_names(&self) -> NameSlice {
+        self.output_names.clone()
+    }
+
+    // glue: baseimpl.Plan.SetOutputNames
+    fn set_output_names(&mut self, names: NameSlice) {
+        self.output_names = names;
+    }
+
+    // glue: BasePhysicalPlan.Clone
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
 /// AdminShowBDRRole is for showing the cluster BDR role (`pkg/planner/core/common_plans.go`).
 #[derive(Clone)]
 pub struct AdminShowBDRRole {
@@ -1027,6 +1079,7 @@ fn is_physical_plan(p: &dyn PhysicalPlan) -> bool {
             | PhysicalKind::ShowDDLJobQueriesWithRange
             | PhysicalKind::AdminShowBDRRole
             | PhysicalKind::ShowSlow
+            | PhysicalKind::SQLBindPlan
             | PhysicalKind::CTEDefinition
     )
 }
