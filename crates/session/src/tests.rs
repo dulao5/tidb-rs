@@ -10772,14 +10772,11 @@ async fn admin_show_slow_end_to_end_records_and_queries_domain() {
         ..Default::default()
     });
 
-    // Lower slow threshold to 0ms temporarily so our test query triggers LogSlowQuery.
-    let prev_threshold = tidb_base::config::get_global_config()
-        .instance
-        .slow_threshold;
-    tidb_base::config::update_global(|cfg| {
-        cfg.instance.slow_threshold = 0;
-    });
-    let sql_probe = "SELECT 1 AS o4a_user_probe";
+    // Use the per-statement `WRITE_SLOW_LOG` hint rather than mutating process-wide
+    // `instance.slow_threshold`: parallel tests (`exec_pool` toggles `enable_slow_log = false`,
+    // spill tests replace the global `Config` via `store_global_config`) otherwise race with
+    // the threshold/enable check in `ExecStmt::log_slow_query`.
+    let sql_probe = "SELECT /*+ WRITE_SLOW_LOG */ 1 AS o4a_user_probe";
     let mut rs = s
         .execute_stmt(parse(sql_probe), sql_probe)
         .await
@@ -10788,9 +10785,6 @@ async fn admin_show_slow_end_to_end_records_and_queries_domain() {
     let mut chk = rs.new_chunk().unwrap();
     rs.next(&mut s, &mut chk).await.unwrap();
     rs.close(&mut s).await.unwrap();
-    tidb_base::config::update_global(|cfg| {
-        cfg.instance.slow_threshold = prev_threshold;
-    });
 
     // Also seed an internal slow query directly on Domain to exercise TOP INTERNAL / TOP ALL.
     domain.log_slow_query(tidb_domain::SlowQueryInfo {
@@ -10816,7 +10810,7 @@ async fn admin_show_slow_end_to_end_records_and_queries_domain() {
     assert_eq!(recent[0].len(), 14);
     assert_eq!(recent[0][0], "SELECT 99 AS o4a_internal_probe");
     assert_eq!(recent[0][11], "1");
-    assert_eq!(recent[1][0], "SELECT 1 AS o4a_user_probe");
+    assert_eq!(recent[1][0], sql_probe);
     assert_eq!(recent[1][4], "1");
     assert_eq!(recent[1][5], "77");
     assert_eq!(recent[1][7], "root@%");
@@ -10827,7 +10821,7 @@ async fn admin_show_slow_end_to_end_records_and_queries_domain() {
     // ADMIN SHOW SLOW TOP 5 returns only user queries (not internal).
     let top_user = exec_show_slow(&mut s, "ADMIN SHOW SLOW TOP 5").await;
     assert_eq!(top_user.len(), 1);
-    assert_eq!(top_user[0][0], "SELECT 1 AS o4a_user_probe");
+    assert_eq!(top_user[0][0], sql_probe);
 
     // ADMIN SHOW SLOW TOP INTERNAL 5 returns only internal queries.
     let top_int = exec_show_slow(&mut s, "ADMIN SHOW SLOW TOP INTERNAL 5").await;
@@ -10838,7 +10832,7 @@ async fn admin_show_slow_end_to_end_records_and_queries_domain() {
     let top_all = exec_show_slow(&mut s, "ADMIN SHOW SLOW TOP ALL 5").await;
     assert_eq!(top_all.len(), 2);
     assert_eq!(top_all[0][0], "SELECT 99 AS o4a_internal_probe");
-    assert_eq!(top_all[1][0], "SELECT 1 AS o4a_user_probe");
+    assert_eq!(top_all[1][0], sql_probe);
 }
 
 /// D16.1 PR-2 (Item 1): verifies all 3 Go `session.go:1464-1481` `SetProcessInfo` carry-over
