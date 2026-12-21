@@ -76,6 +76,7 @@ impl LogicalProjection {
     /// Exprs. Sometimes we need a schema made by expr of Exprs to convert a column in child's
     /// schema to a column in this projection's Schema.
     // go: LogicalProjection.buildSchemaByExprs L1 [M-CTX]
+    #[allow(dead_code)]
     fn build_schema_by_exprs(&self, ctx: &PlanCtx<'_>, self_schema: &Schema) -> Schema {
         let mut schema = new_schema(Vec::with_capacity(self_schema.len()));
         let ectx = ctx.eval_ctx();
@@ -102,23 +103,50 @@ impl LogicalProjection {
         // So call `baseLogicalPlan.BuildKeyInfo` here to avoid duplicated building key info.
         crate::logicalop::base_logical_plan::build_key_info(self, &ctx.arena);
         self.schema_mut(&mut ctx.arena).keys = Vec::new();
-        let self_schema = self.schema(&ctx.arena).clone();
-        let schema = self.build_schema_by_exprs(ctx, &self_schema);
+        // Preserve Go's `buildSchemaByExprs` `alloc_plan_column_id` side effect for non-column
+        // expressions (which affects subsequent `Column#N` numbering) without allocating a
+        // temporary `Schema` or cloning every `Column` (`rs-native-opt`).
+        for expr in &self.exprs {
+            if !matches!(&**expr, Expr::Column(_)) {
+                let _ = ctx.vars.alloc_plan_column_id();
+            }
+        }
         let child_keys = ctx
             .arena
             .get(self.children()[0])
             .schema(&ctx.arena)
             .keys
             .clone();
+        if child_keys.is_empty() {
+            return;
+        }
+        let self_schema = self.schema(&ctx.arena).clone();
+        // Fast lookup directly over `self.exprs` (matching `build_schema_by_exprs` +
+        // `Schema::columns_indices` semantics without cloning every column into a temporary
+        // `Schema`, `rs-native-opt`).
+        let find_expr_col_idx = |target: &Column| -> Option<usize> {
+            let mut backup: Option<usize> = None;
+            for (i, expr) in self.exprs.iter().enumerate() {
+                if let Expr::Column(col) = &**expr
+                    && col.unique_id == target.unique_id
+                {
+                    if !col.is_prefix {
+                        return Some(i);
+                    }
+                    backup = Some(i);
+                }
+            }
+            backup
+        };
         let mut keys = Vec::new();
-        for key in &child_keys {
-            let Some(indices) = schema.columns_indices(key) else {
-                continue;
-            };
-            let new_key: Vec<Arc<Column>> = indices
-                .iter()
-                .map(|&i| Arc::clone(&self_schema.columns[i as usize]))
-                .collect();
+        'next_key: for key in &child_keys {
+            let mut new_key = Vec::with_capacity(key.len());
+            for key_col in key {
+                let Some(idx) = find_expr_col_idx(key_col) else {
+                    continue 'next_key;
+                };
+                new_key.push(Arc::clone(&self_schema.columns[idx]));
+            }
             keys.push(new_key);
         }
         self.schema_mut(&mut ctx.arena).keys = keys;
@@ -438,25 +466,32 @@ impl LogicalPlan for LogicalProjection {
         mut children_properties: Vec<Vec<Vec<Arc<Column>>>>,
     ) -> Vec<Vec<Arc<Column>>> {
         let child_properties = children_properties.swap_remove(0);
-        let schema = self.schema(arena);
-        let mut old_cols = Vec::with_capacity(schema.len());
-        let mut new_cols = Vec::with_capacity(schema.len());
-        for (i, expr) in self.exprs.iter().enumerate() {
-            if let Expr::Column(col) = &**expr {
-                new_cols.push(Arc::clone(&schema.columns[i]));
-                old_cols.push(Arc::new(col.clone()));
-            }
+        if child_properties.is_empty() {
+            return Vec::new();
         }
-        let tmp_schema = tidb_expression::new_schema(old_cols);
+        let schema = self.schema(arena);
+        let find_expr_col_idx = |target: &Column| -> Option<usize> {
+            let mut backup: Option<usize> = None;
+            for (i, expr) in self.exprs.iter().enumerate() {
+                if let Expr::Column(col) = &**expr
+                    && col.unique_id == target.unique_id
+                {
+                    if !col.is_prefix {
+                        return Some(i);
+                    }
+                    backup = Some(i);
+                }
+            }
+            backup
+        };
         let mut new_properties = Vec::with_capacity(child_properties.len());
         for child_property in &child_properties {
             let mut new_child_property = Vec::with_capacity(child_property.len());
             for col in child_property {
-                let pos = tmp_schema.column_index(col);
-                if pos < 0 {
+                let Some(pos) = find_expr_col_idx(col) else {
                     break;
-                }
-                new_child_property.push(Arc::clone(&new_cols[pos as usize]));
+                };
+                new_child_property.push(Arc::clone(&schema.columns[pos]));
             }
             if !new_child_property.is_empty() {
                 new_properties.push(new_child_property);

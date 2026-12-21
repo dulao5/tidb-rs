@@ -428,7 +428,7 @@ impl PhysicalTableScan {
             return Ok(c);
         }
 
-        let columns = if self.store_type == kv::TiKV {
+        let columns: &[Arc<tidb_expression::Column>] = if self.store_type == kv::TiKV {
             // Assume all columns for TiKV
             &self.tbl_cols
         } else {

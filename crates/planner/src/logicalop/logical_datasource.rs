@@ -8,7 +8,7 @@
 //! `is_cluster_table` (the plan builder sets it from the table).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tidb_base::Error;
 use tidb_base::intset::new_fast_int_set;
@@ -26,9 +26,11 @@ use tidb_expression::{
     get_used_list, new_schema,
 };
 use tidb_model::{
-    ColumnInfo, ExtraHandleID, ExtraHandleName, TableInfo, new_extra_handle_col_info,
+    ColInfos, ColumnInfo, ExtraHandleID, ExtraHandleName, TableInfo, new_extra_handle_col_info,
 };
 use tidb_parser::model::CIStr;
+use tidb_types::CowVec;
+use tidb_types::field_name::FieldName;
 use tidb_types::field_type::new_field_type;
 
 use crate::arena::PlanId;
@@ -57,7 +59,7 @@ pub struct DataSource {
     /// TableInfo.
     pub table_info: Arc<TableInfo>,
     /// Columns.
-    pub columns: Vec<Arc<ColumnInfo>>,
+    pub columns: ColInfos,
     /// DBName.
     pub db_name: CIStr,
     /// TableAsName.
@@ -85,7 +87,10 @@ pub struct DataSource {
     pub un_mutable_handle_cols: Option<HandleCols>,
     /// TblCols contains the original columns of table before being pruned, and it
     /// is used for estimating table scan cost.
-    pub tbl_cols: Vec<Arc<Column>>,
+    pub tbl_cols: CowVec<Arc<Column>>,
+    /// Cached COW copy of `output_names` for `PhysPlanPartInfo` so candidate physical plans
+    /// share one `Arc` instead of cloning `Vec<Arc<FieldName>>` per access path (`rs-native-opt`).
+    pub cached_part_names: OnceLock<CowVec<Arc<FieldName>>>,
     /// TblColsByID.
     pub tbl_cols_by_id: HashMap<i64, Arc<Column>>,
     /// CommonHandleCols and CommonHandleLens save the info of primary key which is the
@@ -147,7 +152,7 @@ impl DataSource {
         ctx: &PlanCtx<'_>,
         table_info: Arc<TableInfo>,
         db_name: CIStr,
-        columns: Vec<Arc<ColumnInfo>>,
+        columns: impl Into<ColInfos>,
         schema: Schema,
         offset: isize,
     ) -> DataSource {
@@ -158,7 +163,7 @@ impl DataSource {
             table: None,
             physical_table_id: table_info.id,
             table_info,
-            columns,
+            columns: columns.into(),
             db_name,
             table_as_name: None,
             pushed_down_conds: Vec::new(),
@@ -169,7 +174,8 @@ impl DataSource {
             partition_names: Vec::new(),
             handle_cols: None,
             un_mutable_handle_cols: None,
-            tbl_cols: Vec::new(),
+            tbl_cols: CowVec::new(),
+            cached_part_names: OnceLock::new(),
             tbl_cols_by_id: HashMap::new(),
             common_handle_cols: Vec::new(),
             common_handle_lens: Vec::new(),
@@ -224,6 +230,15 @@ impl DataSource {
     pub fn append_table_col(&mut self, col: Arc<Column>) {
         self.tbl_cols_by_id.insert(col.id, Arc::clone(&col));
         self.tbl_cols.push(col);
+    }
+
+    /// Returns a COW handle to `output_names` for `PhysPlanPartInfo`, cloning `NameSlice` at most
+    /// once per `DataSource` across all candidate physical plans (`rs-native-opt`).
+    // glue: cached CowVec<Arc<FieldName>> for PhysPlanPartInfo (rs-native-opt)
+    pub fn part_column_names(&self, arena: &crate::PlanArena) -> CowVec<Arc<FieldName>> {
+        self.cached_part_names
+            .get_or_init(|| CowVec::from(self.output_names(arena).clone()))
+            .clone()
     }
 }
 
@@ -295,9 +310,32 @@ impl LogicalPlan for DataSource {
         // Go keeps the two slice headers; the in-place `append(s[:i], s[i+1:]...)` below
         // shifts elements of the shared backing arrays, but `preferKeyColumnFromTable` reads
         // them only when every column was removed, and removing from the back of a slice
-        // whose tail is already gone moves nothing. A copy is equivalent.
-        let origin_schema_columns = self.schema(&ctx.arena).columns.clone();
-        let origin_columns = self.columns.clone();
+        // whose tail is already gone moves nothing. Only capture the originals when every
+        // column would be pruned (avoids cloning 147+ Arcs twice per query on wide tables).
+        let mut will_prune_all = !used.is_empty();
+        if will_prune_all {
+            let schema_cols = &self.sp.schema(&self.base.children, &ctx.arena).columns;
+            for i in 0..used.len() {
+                if used[i]
+                    || expr_used[i]
+                    || (self.contain_expr_prefix_uk
+                        && gc_column_expr_is_tidb_shard(schema_cols[i].virtual_expr.as_deref()))
+                {
+                    will_prune_all = false;
+                    break;
+                }
+            }
+        }
+        let origin_schema_columns = if will_prune_all {
+            self.schema(&ctx.arena).columns.clone()
+        } else {
+            Vec::new()
+        };
+        let origin_columns = if will_prune_all {
+            self.columns.clone()
+        } else {
+            ColInfos::Empty
+        };
 
         self.cols_requiring_full_len = Vec::with_capacity(used.len());
         self.cols_requiring_full_len_set = true;

@@ -21,6 +21,7 @@ use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_expression::{Column, ExprRef, Schema, column2_exprs};
 use tidb_statistics::HistColl;
+use tidb_types::CowVec;
 
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::physical_plans::{
@@ -358,7 +359,7 @@ pub struct CopTask {
     pub tbl_col_hists: Option<Arc<HistColl>>,
     /// tblCols stores the original columns of DataSource before being pruned, it
     /// is used to compute average row width when computing scan cost.
-    pub tbl_cols: Vec<Arc<Column>>,
+    pub tbl_cols: CowVec<Arc<Column>>,
 
     /// idxMergePartPlans. `None` is Go's nil slice.
     pub idx_merge_part_plans: Option<Vec<PhysicalPlanRef>>,
@@ -516,18 +517,20 @@ impl CopTask {
         // Network cost of transferring rows of table scan to TiDB.
         if let Some(table_plan) = &self.table_plan {
             let ts = leaf_table_scan(table_plan)?;
-            let prev_column_len = ts.columns.len();
-            let mut schema = ts.schema().clone_schema();
-            let table_columns = ts.table.columns.as_deref().unwrap_or(&[]);
-            let columns = expand_virtual_column(&ts.columns, &mut schema, table_columns);
-            // Go: `if !t.needExtraProj && len(ts.Columns) > prevColumnLen` adds a projection to
-            // make sure not to output extract columns (`t.originSchema = prevSchema`).
-            if columns.len() > prev_column_len {
-                // glue: blocked-by:D10.1 (Go expands the shared scan in place, seen by every task holding it; spec §5)
-                return Err(blocked(
-                    "D10.1",
-                    "convertToRootTask of a table scan with virtual generated columns (in-place expansion of a shared scan)",
-                ));
+            if ts.schema().columns.iter().any(|c| c.virtual_expr.is_some()) {
+                let prev_column_len = ts.columns.len();
+                let mut schema = ts.schema().clone_schema();
+                let table_columns = ts.table.columns.as_deref().unwrap_or(&[]);
+                let columns = expand_virtual_column(&ts.columns, &mut schema, table_columns);
+                // Go: `if !t.needExtraProj && len(ts.Columns) > prevColumnLen` adds a projection to
+                // make sure not to output extract columns (`t.originSchema = prevSchema`).
+                if columns.len() > prev_column_len {
+                    // glue: blocked-by:D10.1 (Go expands the shared scan in place, seen by every task holding it; spec §5)
+                    return Err(blocked(
+                        "D10.1",
+                        "convertToRootTask of a table scan with virtual generated columns (in-place expansion of a shared scan)",
+                    ));
+                }
             }
         }
         let mut new_task = RootTask::default();

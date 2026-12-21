@@ -37,7 +37,7 @@ use tidb_kv::key::{
 use tidb_kv::kv::Request;
 use tidb_memory::TrackedAlloc;
 use tidb_memory::tracker::{LabelForIndexWorker, Tracker, new_tracker};
-use tidb_model::{ColumnInfo, ExtraHandleID, ExtraPhysTblID, IndexInfo};
+use tidb_model::{ExtraHandleID, ExtraPhysTblID, IndexInfo};
 use tidb_parser::gocharset::CollationBin;
 use tidb_parser::types::{ETString, FieldType};
 use tidb_planner::core::find_best_task::group_ranges_by_cols;
@@ -209,7 +209,7 @@ pub struct IndexReaderExecutor {
     /// result returns one or more partial results from TiKV regions.
     pub result: Option<Box<dyn SelectResult>>,
     /// columns are only required by union scan.
-    pub columns: Vec<Arc<ColumnInfo>>,
+    pub columns: tidb_model::ColInfos,
     /// output_columns are only required by union scan.
     pub output_columns: Vec<Arc<Column>>,
     /// partition_id_map is only required by union scan with global index.
@@ -989,7 +989,7 @@ pub(crate) struct IndexLookUpShared {
     handle_cols: Vec<Arc<Column>>,
     primary_key_index: Option<Arc<IndexInfo>>,
     table_request: tipb::DagRequest,
-    columns: Vec<Arc<ColumnInfo>>,
+    columns: tidb_model::ColInfos,
     data_reader_builder: DataReaderBuilder,
     idx_net_data_size: f64,
     avg_row_size: f64,
@@ -1340,7 +1340,7 @@ pub struct IndexLookUpExecutor {
     pub primary_key_index: Option<Arc<IndexInfo>>,
     pub table_request: tipb::DagRequest,
 
-    pub columns: Vec<Arc<ColumnInfo>>,
+    pub columns: tidb_model::ColInfos,
     pub partition_id_map: HashSet<i64>,
 
     pub data_reader_builder: DataReaderBuilder,
@@ -3325,6 +3325,7 @@ mod tests {
     use tidb_expression::schema::new_schema;
     use tidb_expression::{CorrelatedColumn, Expr};
     use tidb_memory::sqlkiller::QueryInterrupted;
+    use tidb_model::ColumnInfo;
     use tidb_model::{
         DBInfo, IndexColumn, PartitionInfo, StatePublic, TableCacheStatusEnable, TableInfo,
     };
@@ -3483,7 +3484,7 @@ mod tests {
         let mut scan = PhysicalIndexScan {
             table: Arc::clone(&tbl),
             index: Arc::clone(&idx),
-            columns: vec![c_k, c_id],
+            columns: vec![c_k, c_id].into(),
             ranges,
             grouped_ranges,
             by_items,
@@ -4300,7 +4301,7 @@ mod tests {
         let mut idx_scan = PhysicalIndexScan {
             table: Arc::clone(&tbl),
             index: Arc::clone(&idx),
-            columns: vec![Arc::clone(&c1), Arc::clone(&c0)],
+            columns: vec![Arc::clone(&c1), Arc::clone(&c0)].into(),
             ranges: vec![int_range(1, 100)],
             keep_order,
             ..Default::default()
@@ -4312,7 +4313,7 @@ mod tests {
 
         let mut tbl_scan = PhysicalTableScan {
             table: Arc::clone(&tbl),
-            columns: vec![Arc::clone(&c0), Arc::clone(&c2)],
+            columns: vec![Arc::clone(&c0), Arc::clone(&c2)].into(),
             store_type: tidb_base::kv::TiKV,
             ..Default::default()
         };

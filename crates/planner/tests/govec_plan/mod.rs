@@ -456,7 +456,7 @@ fn build_with(
     let mut node: Box<dyn LogicalPlan> = match v["tp"].as_str().unwrap() {
         "DataSource" => {
             let tbl = table_of(&v["tbl"]);
-            let cols = v["cols"]
+            let cols: Vec<Arc<ColumnInfo>> = v["cols"]
                 .as_array()
                 .unwrap()
                 .iter()

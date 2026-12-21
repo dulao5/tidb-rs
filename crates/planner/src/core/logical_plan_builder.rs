@@ -2110,8 +2110,12 @@ impl<'ast> PlanBuilder<'ast> {
             name.orig_col_name.clone(),
             name.db_name.clone(),
         );
-        let col_name = if orig_field.as_name.l().is_empty() {
-            ci(&col_name_field.name)
+        let col_name = if orig_field.as_name.o.is_empty() {
+            if col_name_field.name.o == name.col_name.o {
+                name.col_name.clone()
+            } else {
+                ci(&col_name_field.name)
+            }
         } else {
             ci(&orig_field.as_name)
         };
@@ -2267,6 +2271,7 @@ impl<'ast> PlanBuilder<'ast> {
         p: PlanId,
         field: &SelectFieldW<'_>,
         expr: Option<&ExprRef>,
+        col_uid_to_idx: Option<&HashMap<i64, usize>>,
     ) -> Result<(Option<Arc<Column>>, FieldName), Error> {
         let inner_node = get_inner_from_parentheses_and_unary_plus(field.expr().expect("expr"));
         let col = expr.and_then(|e| e.as_column());
@@ -2280,10 +2285,14 @@ impl<'ast> PlanBuilder<'ast> {
                 raw_col_name,
             )
         };
+        let mut reused_schema_col: Option<Arc<Column>> = None;
         let (col_name, orig_col_name, tbl_name, orig_tbl_name, db_name, raw_col_name) =
             if let (Expr::Column(col_name_field), Some(col)) = (inner_node, col) {
                 // Field is a column reference.
-                let idx = schema_of(&ctx.arena, p).column_index(col);
+                let idx = match col_uid_to_idx {
+                    Some(map) => map.get(&col.unique_id).map_or(-1, |&i| i as isize),
+                    None => schema_of(&ctx.arena, p).column_index(col),
+                };
                 // The column maybe the one from join's redundant part.
                 let name = if idx == -1 {
                     // Go dereferences a nil name here (#1203): an internal error, not a panic.
@@ -2291,11 +2300,20 @@ impl<'ast> PlanBuilder<'ast> {
                         ErrInternal.gen_with_stack("select field not in the full schema", vec![])
                     })?
                 } else {
+                    let schema_col = &schema_of(&ctx.arena, p).columns[idx as usize];
+                    if schema_col.unique_id == col.unique_id
+                        && schema_col.index == col.index
+                        && schema_col.in_operand == col.in_operand
+                        && schema_col.is_hidden == col.is_hidden
+                        && Arc::ptr_eq(&schema_col.ret_type, &col.ret_type)
+                    {
+                        reused_schema_col = Some(Arc::clone(schema_col));
+                    }
                     Arc::clone(&names_of(&ctx.arena, p)[idx as usize])
                 };
                 let (c, oc, t, ot, d) =
                     self.build_projection_field_name_from_columns(field, col_name_field, &name);
-                let raw = if field.as_name.l().is_empty() {
+                let raw = if field.as_name.o.is_empty() {
                     name.raw_col_name.clone()
                 } else {
                     field.as_name_raw.clone()
@@ -2305,17 +2323,17 @@ impl<'ast> PlanBuilder<'ast> {
                 if matches!(expr.map(AsRef::as_ref), Some(PExpr::CorrelatedColumn(_))) {
                     // Correlated column reference (e.g., `t.a` in correlated/LATERAL subquery).
                     // Use the AST column name ("a") not the expression text ("t.a").
-                    if !field.as_name.l().is_empty() {
+                    if !field.as_name.o.is_empty() {
                         only_col_name((ci(&field.as_name), field.as_name_raw.clone()))
                     } else {
                         only_col_name((ci(&col_name_field.name), None))
                     }
-                } else if !field.as_name.l().is_empty() {
+                } else if !field.as_name.o.is_empty() {
                     only_col_name((ci(&field.as_name), field.as_name_raw.clone()))
                 } else {
                     only_col_name(self.build_projection_field_name_from_expressions(field)?)
                 }
-            } else if !field.as_name.l().is_empty() {
+            } else if !field.as_name.o.is_empty() {
                 // Field has alias.
                 only_col_name((ci(&field.as_name), field.as_name_raw.clone()))
             } else {
@@ -2332,7 +2350,10 @@ impl<'ast> PlanBuilder<'ast> {
             ..FieldName::default()
         };
         if let Some(col) = col {
-            return Ok((Some(Arc::new(col.clone())), name));
+            return Ok((
+                Some(reused_schema_col.unwrap_or_else(|| Arc::new(col.clone()))),
+                name,
+            ));
         }
         let Some(expr) = expr else {
             return Ok((None, name));
@@ -2401,6 +2422,28 @@ impl<'ast> PlanBuilder<'ast> {
         let mut schema = new_schema(Vec::with_capacity(fields.len()));
         let mut old_len = 0;
         let mut new_names: NameSlice = Vec::with_capacity(fields.len());
+        let build_uid_map = |s: &Schema| -> HashMap<i64, usize> {
+            let mut m = HashMap::with_capacity(s.columns.len());
+            for (i, c) in s.columns.iter().enumerate() {
+                // Match `Schema::column_index`: first non-prefix column wins; prefix is backup.
+                match m.entry(c.unique_id) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(i);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        if s.columns[*e.get()].is_prefix && !c.is_prefix {
+                            e.insert(i);
+                        }
+                    }
+                }
+            }
+            m
+        };
+        let use_wide_index = fields.len() >= 16 && names_of(&ctx.arena, p).len() >= 16;
+        let mut name_index = use_wide_index.then(|| {
+            crate::core::expression_rewriter::FieldNameIndex::build(names_of(&ctx.arena, p))
+        });
+        let mut col_uid_to_idx = use_wide_index.then(|| build_uid_map(schema_of(&ctx.arena, p)));
         for (i, field) in fields.iter().enumerate() {
             if !field.auxiliary {
                 old_len += 1;
@@ -2423,7 +2466,13 @@ impl<'ast> PlanBuilder<'ast> {
             } else if !consider_window && is_window_func_field {
                 let expr = PExpr::Constant(new_zero()).into_ref();
                 proj.exprs.push(Arc::clone(&expr));
-                let (col, name) = self.build_projection_field(ctx, p, field, Some(&expr))?;
+                let (col, name) = self.build_projection_field(
+                    ctx,
+                    p,
+                    field,
+                    Some(&expr),
+                    col_uid_to_idx.as_ref(),
+                )?;
                 schema.append(col);
                 new_names.push(Arc::new(name));
                 continue;
@@ -2434,13 +2483,59 @@ impl<'ast> PlanBuilder<'ast> {
             } else {
                 self.check_col_priv = CheckSelectColumnPrivOption::ReportColumnErrOption;
             }
-            let res = self.rewrite_with_preprocess_in_plan(
+            // Fast path for direct column references on wide schemas (e.g. `SELECT t.*`):
+            // avoids per-column `ExpressionRewriter` construction, AST visitor dispatch,
+            // temporary `Vec` allocations, and `schema.column_index` re-lookup (`rs-native-opt`).
+            if self.current_block_expand.is_none()
+                && let Expr::Column(col_name_field) = fexpr
+                && (self.col_mapper.is_empty()
+                    || !self
+                        .col_mapper
+                        .contains_key(&ByAddr::new(&**col_name_field)))
+                && let Some(idx_map) = name_index.as_ref()
+                && let Ok(found_idx) = idx_map.find(names_of(&ctx.arena, p), col_name_field)
+                && found_idx >= 0
+            {
+                let idx = found_idx as usize;
+                let col_ref = &schema_of(&ctx.arena, p).columns[idx];
+                if !col_ref.is_hidden {
+                    let col_arc = Arc::clone(col_ref);
+                    let src_name = Arc::clone(&names_of(&ctx.arena, p)[idx]);
+                    self.record_col_visit_info(&src_name, Some(col_arc.unique_id));
+                    self.check_col_priv = origin_col_priv;
+                    proj.exprs
+                        .push(PExpr::Column((**col_ref).clone()).into_ref());
+                    let (c, oc, t, ot, d) = self.build_projection_field_name_from_columns(
+                        field,
+                        col_name_field,
+                        &src_name,
+                    );
+                    let raw = if field.as_name.o.is_empty() {
+                        src_name.raw_col_name.clone()
+                    } else {
+                        field.as_name_raw.clone()
+                    };
+                    schema.append([col_arc]);
+                    new_names.push(Arc::new(FieldName {
+                        tbl_name: t,
+                        orig_tbl_name: ot,
+                        col_name: c,
+                        orig_col_name: oc,
+                        db_name: d,
+                        raw_col_name: raw,
+                        ..FieldName::default()
+                    }));
+                    continue;
+                }
+            }
+            let res = self.rewrite_with_preprocess_in_plan_indexed(
                 ctx,
                 field.visit_expr().expect("expr"),
                 p,
                 mapper,
                 window_mapper.as_deref(),
                 None,
+                name_index.as_ref(),
                 true,
             );
             self.check_col_priv = origin_col_priv;
@@ -2463,10 +2558,24 @@ impl<'ast> PlanBuilder<'ast> {
                 wm.insert(ByAddr::new(&**window_expr), i as isize);
             }
 
-            p = np;
+            if np != p {
+                p = np;
+                if use_wide_index {
+                    name_index = Some(crate::core::expression_rewriter::FieldNameIndex::build(
+                        names_of(&ctx.arena, p),
+                    ));
+                    col_uid_to_idx = Some(build_uid_map(schema_of(&ctx.arena, p)));
+                }
+            }
             proj.exprs.push(Arc::clone(&new_expr));
 
-            let (col, name) = self.build_projection_field(ctx, p, field, Some(&new_expr))?;
+            let (col, name) = self.build_projection_field(
+                ctx,
+                p,
+                field,
+                Some(&new_expr),
+                col_uid_to_idx.as_ref(),
+            )?;
             schema.append(col);
             new_names.push(Arc::new(name));
         }
@@ -2485,21 +2594,23 @@ impl<'ast> PlanBuilder<'ast> {
                 p,
                 &mut expr_to_column,
             );
-            let p_schema = ctx.arena.get(p).schema(&ctx.arena).clone_schema();
-            let p_names = ctx.arena.get(p).output_names(&ctx.arena).to_vec();
-            for (expr, col) in expr_to_column {
-                let idx = p_schema.column_index(&col);
-                if idx == -1 {
-                    continue;
+            if !expr_to_column.is_empty() {
+                let p_schema = ctx.arena.get(p).schema(&ctx.arena).clone_schema();
+                let p_names = ctx.arena.get(p).output_names(&ctx.arena).to_vec();
+                for (expr, col) in expr_to_column {
+                    let idx = p_schema.column_index(&col);
+                    if idx == -1 {
+                        continue;
+                    }
+                    if proj.sp.schema_opt().is_some_and(|s| s.contains(&col)) {
+                        continue;
+                    }
+                    proj.sp.schema_cell_mut().append([Arc::clone(&col)]);
+                    proj.exprs.push(expr);
+                    let mut out_names = proj.sp.output_names_opt().cloned().unwrap_or_default();
+                    out_names.push(Arc::clone(&p_names[idx as usize]));
+                    proj.sp.set_output_names(out_names);
                 }
-                if proj.sp.schema_opt().is_some_and(|s| s.contains(&col)) {
-                    continue;
-                }
-                proj.sp.schema_cell_mut().append([Arc::clone(&col)]);
-                proj.exprs.push(expr);
-                let mut out_names = proj.sp.output_names_opt().cloned().unwrap_or_default();
-                out_names.push(Arc::clone(&p_names[idx as usize]));
-                proj.sp.set_output_names(out_names);
             }
         }
         proj.set_children(vec![p]);
@@ -6188,7 +6299,7 @@ fn unfold_wild_star<'a>(
     output_name: &[Arc<FieldName>],
     column: &[Arc<Column>],
 ) -> Vec<SelectFieldW<'a>> {
-    let mut result_list = Vec::new();
+    let mut result_list = Vec::with_capacity(output_name.len());
     let (db_name, tbl_name) = (wild_card.schema.l(), wild_card.table.l());
     for (i, name) in output_name.iter().enumerate() {
         let col = &column[i];
@@ -9410,12 +9521,11 @@ impl<'ast> PlanBuilder<'ast> {
         }
 
         // b.inUpdateStmt / b.inDeleteStmt: the write path (D09.15); tbl.Cols().
-        let columns: Vec<Arc<ColumnInfo>> = table_info
+        let columns: Vec<&Arc<ColumnInfo>> = table_info
             .columns
             .iter()
             .flatten()
             .filter(|c| c.state == StatePublic)
-            .map(Arc::clone)
             .collect();
         // extract the IndexMergeHint
         let mut index_merge_hints: Vec<HintedIndex> = Vec::new();
@@ -9469,12 +9579,20 @@ impl<'ast> PlanBuilder<'ast> {
             .map(|h| h.index_hint_list.clone())
             .unwrap_or_default();
 
-        let count_cnt = columns.len() + 1; // +1 for an extra handle column
+        let all_table_cols = table_info
+            .columns
+            .as_deref()
+            .is_some_and(|tc| tc.len() == columns.len());
+        let initial_cols = if all_table_cols {
+            tidb_model::ColInfos::from_table(Arc::clone(&table_info))
+        } else {
+            tidb_model::ColInfos::from(columns.iter().map(|c| Arc::clone(c)).collect::<Vec<_>>())
+        };
         let mut ds = DataSource::init(
             ctx,
             Arc::clone(&table_info),
             db_name.clone(),
-            Vec::with_capacity(count_cnt),
+            initial_cols,
             new_schema(Vec::new()),
             self.get_select_offset(),
         );
@@ -9490,8 +9608,9 @@ impl<'ast> PlanBuilder<'ast> {
         let mut handle_cols: Option<HandleCols> = None;
         let mut schema = new_schema(Vec::with_capacity(columns.len()));
         let mut names: NameSlice = Vec::with_capacity(columns.len());
+        let mut tbl_cols_vec: Vec<Arc<Column>> = Vec::with_capacity(columns.len() + 1);
+        ds.tbl_cols_by_id.reserve(columns.len() + 1);
         for (i, col) in columns.iter().enumerate() {
-            ds.columns.push(Arc::clone(col));
             names.push(Arc::new(FieldName {
                 db_name: db_name.clone(),
                 tbl_name: table_info.name.clone(),
@@ -9502,21 +9621,21 @@ impl<'ast> PlanBuilder<'ast> {
                 not_explicit_usable: col.state != StatePublic,
                 ..FieldName::default()
             }));
-            let new_col = Arc::new(Column {
-                unique_id: ctx.vars.alloc_plan_column_id(),
-                id: col.id,
-                ret_type: Arc::new(col.field_type.clone()),
-                orig_name: names[i].string(),
-                is_hidden: col.hidden,
-                ..Column::default()
-            });
+            let mut new_col = Column::with_ret_type(Arc::new(col.field_type.clone()));
+            new_col.unique_id = ctx.vars.alloc_plan_column_id();
+            new_col.id = col.id;
+            new_col.orig_name = names[i].string();
+            new_col.is_hidden = col.hidden;
+            let new_col = Arc::new(new_col);
             // col.IsPKHandleColumn(tableInfo)
             if table_info.pk_is_handle && has_pri_key_flag(col.field_type.get_flag()) {
                 handle_cols = Some(new_int_handle_cols(Arc::clone(&new_col)));
             }
             schema.append([Arc::clone(&new_col)]);
-            ds.append_table_col(new_col);
+            ds.tbl_cols_by_id.insert(new_col.id, Arc::clone(&new_col));
+            tbl_cols_vec.push(new_col);
         }
+        ds.tbl_cols = tidb_types::CowVec::from(tbl_cols_vec);
         // We append an extra handle column to the schema when the handle
         // column is not the primary key of "ds".
         if handle_cols.is_none() {
@@ -9554,7 +9673,6 @@ impl<'ast> PlanBuilder<'ast> {
         let mut handle_map: HashMap<i64, Vec<HandleCols>> = HashMap::new();
         handle_map.insert(table_info.id, vec![handle_cols]);
         self.handle_helper.push_map(Some(handle_map));
-        let mut schema_cols = schema.columns.clone();
         // NewTableSampleInfo clones the schema set here (computed first: the schema moves).
         let sample_info = crate::util::tablesampler::new_table_sample_info(
             tn.table_sample.as_deref(),
@@ -9571,10 +9689,10 @@ impl<'ast> PlanBuilder<'ast> {
         self.is_sampling = ds.sample_info.is_some();
 
         let origin_col_priv = self.check_col_priv;
-        for i in 0..schema_cols.len() {
-            if i < columns.len() && columns[i].is_generated() && !columns[i].generated_stored {
+        for (i, col) in columns.iter().enumerate() {
+            if col.is_generated() && !col.generated_stored {
                 let gen_ast = tidb_infoschema::util::generatedexpr::parse_expression(
-                    &columns[i].generated_expr_string,
+                    &col.generated_expr_string,
                 )?;
                 let gen_ast = tidb_infoschema::util::generatedexpr::simple_resolve_name(
                     gen_ast,
@@ -9592,10 +9710,10 @@ impl<'ast> PlanBuilder<'ast> {
                     self.rewrite(&*ctx.expr_ctx, Some(ctx.vars), &gen_ast, rp, None, true);
                 self.allow_build_cast_array = origin_val;
                 let expr = expr_res?.expect("generated column expression must rewrite to Expr");
-                let mut updated = (*schema_cols[i]).clone();
+                let mut updated =
+                    (*ds.sp.schema_opt().expect("ds schema set above").columns[i]).clone();
                 updated.virtual_expr = Some(expr);
                 let updated = Arc::new(updated);
-                schema_cols[i] = Arc::clone(&updated);
                 ds.sp.schema_cell_mut().columns[i] = Arc::clone(&updated);
                 ds.tbl_cols[i] = Arc::clone(&updated);
                 ds.tbl_cols_by_id.insert(updated.id, updated);
@@ -9603,12 +9721,12 @@ impl<'ast> PlanBuilder<'ast> {
         }
         self.check_col_priv = origin_col_priv;
 
-        let col_infos: Vec<ColumnInfo> = ds.columns.iter().map(|c| ColumnInfo::clone(c)).collect();
         // Init CommonHandleCols and CommonHandleLens for data source.
         if table_info.is_common_handle {
             let primary_idx =
                 find_primary_index(&table_info).expect("a clustered table has a primary index");
-            let (cols, lens) = index_info2_full_cols(&col_infos, &schema_cols, primary_idx);
+            let schema_cols = &ds.sp.schema_opt().expect("ds schema set above").columns;
+            let (cols, lens) = index_info2_full_cols(&ds.columns, schema_cols, primary_idx);
             if cols.iter().any(Option::is_none) {
                 // glue: blocked-by:D09.1 (a clustered primary key over a column that is not public)
                 return Err(blocked(
@@ -9621,11 +9739,12 @@ impl<'ast> PlanBuilder<'ast> {
         }
         // Init FullIdxCols, FullIdxColLens for accessPaths.
         let mut contain_expr_prefix_uk = false;
+        let schema_cols = &ds.sp.schema_opt().expect("ds schema set above").columns;
         for path in ds.all_possible_access_paths.iter_mut() {
             if !path.is_int_handle_path {
                 let index = Arc::clone(path.index.as_ref().expect("an index path"));
                 (path.full_idx_cols, path.full_idx_col_lens) =
-                    index_info2_full_cols(&col_infos, &schema_cols, &index);
+                    index_info2_full_cols(&ds.columns, schema_cols, &index);
 
                 // check whether the path's index has a tidb_shard() prefix and the index column count
                 // more than 1. e.g. index(tidb_shard(a), a)
@@ -10651,6 +10770,8 @@ impl<'ast> PlanBuilder<'ast> {
             allow_build_cast_array: self.allow_build_cast_array,
             cur_clause: ClauseCode::FieldList,
             check_col_priv: self.check_col_priv,
+            is_view_cache: None,
+            table_access_err_cache: None,
             col_mapper: HashMap::new(),
             in_straight_join: self.in_straight_join,
             has_partitioned_table: false,

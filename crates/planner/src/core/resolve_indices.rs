@@ -80,8 +80,41 @@ impl PhysicalProjection {
     // go: PhysicalProjection.ResolveIndicesItself L1 [M-EXPR]
     pub fn resolve_indices_itself(&mut self) -> Result<(), Error> {
         let child = Arc::clone(&self.sp.base.children[0]);
+        let child_schema = child.schema();
+        let uid_index: Option<std::collections::HashMap<i64, isize>> =
+            (self.exprs.len() >= 16 && child_schema.columns.len() >= 16).then(|| {
+                let mut m = std::collections::HashMap::with_capacity(child_schema.columns.len());
+                for (j, c) in child_schema.columns.iter().enumerate() {
+                    match m.entry(c.unique_id) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(j as isize);
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            if child_schema.columns[*e.get() as usize].is_prefix && !c.is_prefix {
+                                e.insert(j as isize);
+                            }
+                        }
+                    }
+                }
+                m
+            });
         for i in 0..self.exprs.len() {
-            self.exprs[i] = self.exprs[i].resolve_indices(child.schema())?;
+            if let Expr::Column(col) = &*self.exprs[i] {
+                let idx = if let Some(map) = uid_index.as_ref() {
+                    map.get(&col.unique_id).copied().unwrap_or(-1)
+                } else {
+                    child_schema.column_index(col)
+                };
+                if idx != -1 {
+                    if col.index != idx
+                        && let Expr::Column(mc) = Arc::make_mut(&mut self.exprs[i])
+                    {
+                        mc.index = idx;
+                    }
+                    continue;
+                }
+            }
+            self.exprs[i] = self.exprs[i].resolve_indices(child_schema)?;
         }
         let Some(child_proj) = child.as_any().downcast_ref::<PhysicalProjection>() else {
             return Ok(());
@@ -638,7 +671,18 @@ impl crate::core::physical_plans::PhysicalLocalIndexLookUp {
 fn copy_resolved_indices(reader: &mut [Arc<Column>], resolved: &Schema) {
     for (col, resolved_col) in reader.iter_mut().zip(&resolved.columns) {
         if col.unique_id == resolved_col.unique_id && col.index != resolved_col.index {
-            Arc::make_mut(col).index = resolved_col.index;
+            if col.id == resolved_col.id
+                && col.in_operand == resolved_col.in_operand
+                && col.is_hidden == resolved_col.is_hidden
+                && col.is_prefix == resolved_col.is_prefix
+                && col.virtual_expr.is_none()
+                && resolved_col.virtual_expr.is_none()
+                && Arc::ptr_eq(&col.ret_type, &resolved_col.ret_type)
+            {
+                *col = Arc::clone(resolved_col);
+            } else {
+                Arc::make_mut(col).index = resolved_col.index;
+            }
         }
     }
 }
@@ -825,7 +869,9 @@ impl PhysicalTableScan {
     // go: PhysicalTableScan.ResolveIndicesItself L1 [M-EXPR]
     pub fn resolve_indices_itself(&mut self) -> Result<(), Error> {
         for (i, column) in self.sp.schema_mut().columns.iter_mut().enumerate() {
-            Arc::make_mut(column).index = i as isize;
+            if column.index != i as isize {
+                Arc::make_mut(column).index = i as isize;
+            }
         }
         Ok(())
     }

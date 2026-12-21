@@ -12,7 +12,7 @@ use tidb_base::kv;
 use tidb_base::mysql::NotNullFlag;
 use tidb_expression::constant_fold::fold_constant;
 use tidb_expression::util::exprs_has_side_effects;
-use tidb_expression::{Column, Expr, ExprRef, Schema};
+use tidb_expression::{Expr, ExprRef, Schema};
 
 use crate::arena::{PlanId, with_detached};
 use crate::base::{
@@ -95,7 +95,7 @@ pub fn can_projection_be_eliminated_strict(p: &PhysicalProjection) -> bool {
         let Expr::Column(col) = &**expr else {
             return false;
         };
-        if !col.equal_column(&Expr::Column(Column::clone(&child.schema().columns[i]))) {
+        if !col.equal_col(&child.schema().columns[i]) {
             return false;
         }
     }
@@ -241,13 +241,15 @@ impl ProjectionEliminator {
                 .join
                 .sp
                 .set_schema(Some(schema));
-        } else {
+        } else if !replace.is_empty() {
             let schema = ctx.arena.schema_mut(p);
             for dst in schema.columns.iter_mut() {
                 *dst = resolve_column_and_replace(dst, replace);
             }
         }
-        ctx.arena.get_mut(p).replace_expr_columns(replace);
+        if !replace.is_empty() {
+            ctx.arena.get_mut(p).replace_expr_columns(replace);
+        }
 
         // eliminate duplicate projection: projection with child projection
         if is_proj {

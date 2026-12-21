@@ -12,6 +12,7 @@ pub mod compare;
 pub mod context;
 pub mod convert;
 pub mod core_time;
+pub mod cow_vec;
 pub mod datum;
 pub mod datum_eval;
 pub mod enum_type;
@@ -38,6 +39,7 @@ mod util_parser;
 pub mod vector;
 mod vector_functions;
 
+pub use cow_vec::CowVec;
 pub use errors::Error;
 pub use mydecimal::{
     MODE_CEILING, MODE_HALF_UP, MODE_TRUNCATE, MY_DECIMAL_STRUCT_SIZE, MyDecimal, RoundMode,

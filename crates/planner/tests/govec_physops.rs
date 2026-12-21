@@ -851,7 +851,7 @@ fn agg_push(c: &Value) -> Result<Value, Error> {
                 table_plan: Some(ts_ref),
                 index_plan_finished: true,
                 keep_order: c["keep_order"].as_bool().unwrap(),
-                tbl_cols: vec![col(1, 1), col(2, 2), col(3, 3)],
+                tbl_cols: vec![col(1, 1), col(2, 2), col(3, 3)].into(),
                 ..Default::default()
             })
         } else {

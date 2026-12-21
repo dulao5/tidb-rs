@@ -104,9 +104,8 @@ fn add_expr_prefix_cond(
     path: &AccessPath,
     conds: Vec<ExprRef>,
 ) -> Result<Vec<ExprRef>, Error> {
-    let col_infos: Vec<_> = ds.columns.iter().map(|c| (**c).clone()).collect();
     let (idx_cols, idx_col_lens) = index_info2_prefix_cols(
-        &col_infos,
+        &ds.columns,
         &ds.schema(&sc.arena).columns,
         path.index.as_deref().expect("shard index path"),
     );

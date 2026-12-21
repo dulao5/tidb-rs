@@ -848,7 +848,7 @@ fn build_plan(ctx: &PlanCtx<'_>, s: &Value) -> PhysicalPlanRef {
             let mut ts = PhysicalTableScan {
                 table: Arc::new(tbl),
                 db_name: CIStr::new("test"),
-                columns: vec![Arc::clone(&col0_info)],
+                columns: vec![Arc::clone(&col0_info)].into(),
                 ranges: full_int_range(false),
                 store_type: StoreType(s["store"].as_u64().unwrap_or(0) as u8),
                 ..Default::default()
