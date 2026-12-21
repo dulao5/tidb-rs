@@ -321,3 +321,37 @@ fn topsql_metrics_match_go() {
         assert!(text.contains(want), "missing {want}\n{text}");
     }
 }
+
+#[test]
+fn bindinfo_cache_metrics_match_go_names_and_values() {
+    init_bindinfo_metrics();
+    let hit_before = binding_cache_hit_total();
+    let miss_before = binding_cache_miss_total();
+    binding_cache_hit_inc();
+    binding_cache_miss_inc();
+    binding_cache_mem_usage_set(2048.0);
+    binding_cache_mem_limit_set(67_108_864.0);
+    binding_cache_num_bindings_set(7.0);
+
+    assert_eq!(binding_cache_hit_total(), hit_before + 1);
+    assert_eq!(binding_cache_miss_total(), miss_before + 1);
+    assert_eq!(binding_cache_mem_usage(), 2048.0);
+    assert_eq!(binding_cache_mem_limit(), 67_108_864.0);
+    assert_eq!(binding_cache_num_bindings(), 7.0);
+
+    let text = gather_text();
+    for want in [
+        "# TYPE tidb_server_binding_cache_hit_total counter",
+        "tidb_server_binding_cache_hit_total",
+        "# TYPE tidb_server_binding_cache_miss_total counter",
+        "tidb_server_binding_cache_miss_total",
+        "# TYPE tidb_server_binding_cache_mem_usage gauge",
+        "tidb_server_binding_cache_mem_usage 2048",
+        "# TYPE tidb_server_binding_cache_mem_limit gauge",
+        "tidb_server_binding_cache_mem_limit 6.7108864e+07",
+        "# TYPE tidb_server_binding_cache_num_bindings gauge",
+        "tidb_server_binding_cache_num_bindings 7",
+    ] {
+        assert!(text.contains(want), "missing {want}\n{text}");
+    }
+}

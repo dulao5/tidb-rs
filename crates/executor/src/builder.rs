@@ -1941,9 +1941,14 @@ impl ExecutorBuilder {
                 }
                 let Some(tables) = tidb_parser::collect_table_names_checked(&parsed.stmts[0])
                 else {
-                    // Unported AST node (e.g. DML binding): stop cleanly before `Executor::open`
-                    // so `--new-stack=fallback` restores `StmtCheckpoint` and `visibleChecker`
-                    // never silently skips `SelectPriv` checks on unported statement types.
+                    // Unported AST node (e.g. DML binding owned by D09.15, or unported SELECT AST
+                    // owned by D02.2): record the real owning block explicitly rather than
+                    // returning `None` with `self.err == None` (which previously fell through to
+                    // `blocked("D12.15", ...)` in `build_show`).
+                    self.err = Some(tidb_planner::bindinfo::unported_binding_ast_error(
+                        &hint.bind_sql,
+                        "SHOW GLOBAL BINDINGS: binding uses an unported AST",
+                    ));
                     return None;
                 };
                 prechecked_bindings.push((hint, tables));
@@ -2091,15 +2096,7 @@ impl ExecutorBuilder {
         };
         let binding_cache_status = if v.contents.tp == T::BindingCacheStatus {
             match sctx.fetch_binding_cache_status().await {
-                Ok((in_cache, in_table, mem_capacity)) => {
-                    let entries = match sctx.get_all_global_bindings().await {
-                        Ok(entries) => entries,
-                        Err(err) => {
-                            self.err = Some(err);
-                            return None;
-                        }
-                    };
-                    let mem_usage = crate::show::calc_bind_cache_mem_usage(&entries);
+                Ok((in_cache, in_table, mem_usage, mem_capacity)) => {
                     Some((in_cache, in_table, mem_usage, mem_capacity))
                 }
                 Err(err) => {

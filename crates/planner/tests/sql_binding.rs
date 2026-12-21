@@ -245,6 +245,7 @@ impl MockBindingsDomain {
                 unported_ast: false,
                 invalid: std::sync::atomic::AtomicBool::new(false),
                 compiled_hints: OnceLock::new(),
+                compiled_id: OnceLock::new(),
             });
             fuzzy_entries
                 .entry(fuzzy_digest)
@@ -963,4 +964,58 @@ fn use_index_merge_global_binding_applies_intersection_plan() {
         collect_hint(&stmt_after).restore().unwrap().is_empty(),
         "original AST hints must be restored after optimization"
     );
+}
+
+#[test]
+fn deleted_binding_skips_prepare_hints_and_keeps_empty_compiled_id() {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicBool;
+    use tidb_sessionctx::context::{SqlBindingEntry, merge_bindings, remove_deleted_bindings};
+
+    let mk = |bind_sql: &str, status: &str| {
+        Arc::new(SqlBindingEntry {
+            original_sql: "select * from `test` . `t1` where `a` = ?".to_owned(),
+            bind_sql: bind_sql.to_owned(),
+            default_db: "test".to_owned(),
+            status: status.to_owned(),
+            create_time: Default::default(),
+            update_time: Default::default(),
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+            source: "manual".to_owned(),
+            sql_digest: "d1".to_owned(),
+            raw_sql_digest: "d1".to_owned(),
+            plan_digest: String::new(),
+            fuzzy_digest: String::new(),
+            table_names: vec![],
+            is_universal: false,
+            unported_ast: false,
+            invalid: AtomicBool::new(false),
+            compiled_id: OnceLock::new(),
+            compiled_hints: OnceLock::new(),
+        })
+    };
+
+    let enabled = mk(
+        "SELECT /*+ USE_INDEX(t1, idx_a) */ * FROM `test`.`t1` WHERE `a` = 1",
+        "enabled",
+    );
+    let deleted_diff_text = mk(
+        "SELECT /*+ USE_INDEX(t1, idx_a) */ * FROM `t1` WHERE `a` = 1",
+        "deleted",
+    );
+    assert!(tidb_planner::bindinfo::prepare_entry_hints(&enabled).is_ok());
+    assert!(!enabled.id().is_empty());
+    // Go pkg/bindinfo/binding.go:142 skips prepareHints for deleted bindings so compiled_id stays
+    // empty and `is_same` falls back to exact `bind_sql` text equality.
+    assert!(tidb_planner::bindinfo::prepare_entry_hints(&deleted_diff_text).is_err());
+    assert!(deleted_diff_text.id().is_empty());
+    assert!(!enabled.is_same(&deleted_diff_text));
+
+    let surviving = remove_deleted_bindings(merge_bindings(
+        &[Arc::clone(&enabled)],
+        &[deleted_diff_text],
+    ));
+    assert_eq!(surviving.len(), 1);
+    assert_eq!(surviving[0].status, "enabled");
 }

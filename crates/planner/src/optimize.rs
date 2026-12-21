@@ -471,8 +471,9 @@ fn optimize_stmt_plan(
         }
     }
 
-    // Match enabled global SQL bindings before advise_txn_warmup / try_add_extra_limit so a
-    // fail-closed D13.2 boundary (e.g. CacheNotLoaded) returns before any side effects.
+    // Match enabled global SQL bindings before advise_txn_warmup / try_add_extra_limit so
+    // unported binding AST errors return before any side effects (CacheNotLoaded skips silently
+    // per D13.2 Decision 6B).
     let matched_binding = if allow_sql_binding {
         crate::bindinfo::match_sql_binding(
             ctx.vars,

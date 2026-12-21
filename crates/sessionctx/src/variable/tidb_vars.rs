@@ -422,3 +422,31 @@ pub static CircuitBreakerPDMetadataErrorRateThresholdRatio: AtomicF64 = AtomicF6
 /// ConnectAttrsSize is the max aggregate byte size of connection attributes allowed per connection.
 /// Corresponds to performance_schema_session_connect_attrs_size. Default 4096.
 pub static ConnectAttrsSize: AtomicI64 = AtomicI64::new(DefConnectAttrsSize as _);
+
+type BindingCacheCapacityHook = std::sync::Weak<dyn Fn(i64) + Send + Sync>;
+
+static BINDING_CACHE_CAPACITY_HOOKS: std::sync::LazyLock<
+    parking_lot::Mutex<Vec<BindingCacheCapacityHook>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(Vec::new()));
+
+/// Registers a weak callback invoked whenever `SET GLOBAL tidb_mem_quota_binding_cache` updates
+/// `MemQuotaBindingCache` (`D13.2 S1`, N0 inversion so `tidb-sessionctx` stays below `tidb-domain`).
+// glue: D13.2 S1 SetGlobal tidb_mem_quota_binding_cache capacity listener registry
+pub fn register_binding_cache_capacity_hook(hook: BindingCacheCapacityHook) {
+    let mut hooks = BINDING_CACHE_CAPACITY_HOOKS.lock();
+    hooks.retain(|w| w.strong_count() > 0);
+    hooks.push(hook);
+}
+
+/// Notifies all live `BindInfoCache` instances of a new `tidb_mem_quota_binding_cache` capacity.
+// glue: D13.2 S1 SetGlobal tidb_mem_quota_binding_cache capacity notification
+pub fn notify_binding_cache_capacity_changed(capacity: i64) {
+    let strong: Vec<std::sync::Arc<dyn Fn(i64) + Send + Sync>> = {
+        let mut hooks = BINDING_CACHE_CAPACITY_HOOKS.lock();
+        hooks.retain(|w| w.strong_count() > 0);
+        hooks.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    for cb in strong {
+        cb(capacity);
+    }
+}
