@@ -331,6 +331,7 @@ fn parse_bind_info_lease_handles_valid_zero_and_invalid() {
 
 #[tokio::test]
 async fn domain_direct_kv_reload_tracks_create_disable_and_drop() {
+    let _g = BIND_TEST_GLOBAL_LOCK.lock().await;
     let store = Arc::new(common::MvccStore::default());
     let (orig, digest) =
         tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `a` IN (1, 2)");
@@ -484,6 +485,7 @@ fn unparsable_bind_sql_falls_back_to_original_sql_for_wildcard() {
 
 #[tokio::test]
 async fn domain_fails_closed_until_first_bind_info_load_succeeds() {
+    let _g = BIND_TEST_GLOBAL_LOCK.lock().await;
     // 1. Store WITH `mysql.bind_info` in InfoSchema, before `reload_bind_info` has ever run:
     //    must fail closed (`has_any_enabled_sql_binding == true` & `CacheNotLoaded`).
     let store = Arc::new(common::MvccStore::default());
@@ -546,6 +548,7 @@ async fn domain_fails_closed_until_first_bind_info_load_succeeds() {
 
 #[tokio::test]
 async fn all_bindings_retains_disabled_sorts_descending_and_decodes_timezone() {
+    let _g = BIND_TEST_GLOBAL_LOCK.lock().await;
     let t1 = make_time(2026, 2, 1, 1, 0, 0);
     let t2 = make_time(2026, 2, 1, 1, 5, 0);
     let t3 = make_time(2026, 2, 1, 1, 10, 0);
@@ -649,6 +652,7 @@ async fn all_bindings_retains_disabled_sorts_descending_and_decodes_timezone() {
 
 #[tokio::test]
 async fn domain_latches_bind_info_time_zone_across_global_time_zone_changes() {
+    let _g = BIND_TEST_GLOBAL_LOCK.lock().await;
     use std::collections::HashMap;
     use tidb_systable::sysvar_cache::SysVarCache;
 
