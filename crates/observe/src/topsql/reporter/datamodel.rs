@@ -3,15 +3,13 @@
 //! Top SQL time-series data model (`TsItem`, `TsItems`, `Record`, `Records`, `Collecting`,
 //! `CpuRecords`, `NormalizedSqlMap`, `NormalizedPlanMap`) and protobuf conversions.
 
-// Consumed by `reporter.rs` in Slice T-3b.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use parking_lot::{Mutex, RwLock};
+use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use protobuf::RepeatedField;
 use tidb_sessionctx::topsql_state;
 
@@ -219,9 +217,8 @@ impl Record {
     // go: record.appendCPUTime L1
     pub(crate) fn append_cpu_time(&mut self, timestamp: u64, cpu_time_ms: u32) {
         if let Some(&index) = self.ts_index.get(&timestamp) {
-            self.ts_items.0[index].cpu_time_ms = self.ts_items.0[index]
-                .cpu_time_ms
-                .saturating_add(cpu_time_ms);
+            self.ts_items.0[index].cpu_time_ms =
+                self.ts_items.0[index].cpu_time_ms.wrapping_add(cpu_time_ms);
         } else {
             let mut new_item = zero_ts_item();
             new_item.timestamp = timestamp;
@@ -229,7 +226,7 @@ impl Record {
             self.ts_index.insert(timestamp, self.ts_items.len());
             self.ts_items.0.push(new_item);
         }
-        self.total_cpu_time_ms = self.total_cpu_time_ms.saturating_add(cpu_time_ms as u64);
+        self.total_cpu_time_ms = self.total_cpu_time_ms.wrapping_add(cpu_time_ms as u64);
     }
 
     /// Appends or merges a `StatementStatsItem` at `timestamp` (Go `record.appendStmtStatsItem`).
@@ -252,9 +249,6 @@ impl Record {
         if other.ts_items.is_empty() {
             return;
         }
-        if !self.ts_items.sorted() {
-            self.sort_by_ts();
-        }
         if !other.ts_items.sorted() {
             other.sort_by_ts();
         }
@@ -274,7 +268,7 @@ impl Record {
                 merged_stats.merge(right.stmt_stats.clone());
                 new_ts_items.push(TsItem {
                     timestamp: left.timestamp,
-                    cpu_time_ms: left.cpu_time_ms.saturating_add(right.cpu_time_ms),
+                    cpu_time_ms: left.cpu_time_ms.wrapping_add(right.cpu_time_ms),
                     stmt_stats: merged_stats,
                 });
                 i += 1;
@@ -294,9 +288,7 @@ impl Record {
             new_ts_items.extend_from_slice(&other.ts_items.0[j..]);
         }
         self.ts_items = TsItems(new_ts_items);
-        self.total_cpu_time_ms = self
-            .total_cpu_time_ms
-            .saturating_add(other.total_cpu_time_ms);
+        self.total_cpu_time_ms = self.total_cpu_time_ms.wrapping_add(other.total_cpu_time_ms);
         self.rebuild_ts_index();
     }
 
@@ -587,71 +579,188 @@ pub(crate) struct PlanMetaEntry {
     pub is_large: bool,
 }
 
+/// Number of shards per metadata table (power of two) for concurrent cold-key inserts.
+const META_MAP_SHARDS: usize = 64;
+
+// glue: fast shard selector for SQL/plan digest keys
+#[inline]
+fn meta_shard_index(key: &[u8]) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.iter().take(8) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if key.len() > 8 {
+        h ^= u64::from(key[key.len() - 1]);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h as usize) & (META_MAP_SHARDS - 1)
+}
+
+struct DirtyShard<V> {
+    /// When `Some`, always a strict superset of `MetaShard::read` (Go `sync.Map` invariant).
+    map: Option<HashMap<Vec<u8>, V>>,
+    /// Misses served from `dirty` since last promotion to `read` (amortized O(1)).
+    misses: usize,
+}
+
+/// One shard of a read-mostly concurrent map modeled after Go's `sync.Map`:
+/// - Existing keys hit `read.load().contains_key(key)` with zero locks, zero shared atomic
+///   writes (thread-local `ArcSwap` debt guard), and zero heap allocations.
+/// - Cold keys insert into `dirty` under a per-shard mutex and promote into `read` once
+///   `misses >= dirty.len()` (or immediately on the first entry in the shard).
+struct MetaShard<V> {
+    read: ArcSwap<HashMap<Vec<u8>, V>>,
+    dirty: Mutex<DirtyShard<V>>,
+}
+
 struct MetaTable<V> {
-    map: Mutex<HashMap<Vec<u8>, V>>,
+    shards: [MetaShard<V>; META_MAP_SHARDS],
     len: AtomicI64,
 }
 
-impl<V> MetaTable<V> {
-    // glue: fresh double-buffered table with per-generation length
+impl<V: Clone> MetaTable<V> {
+    // glue: fresh double-buffered table sharing one empty read map across all 64 shards
     fn new() -> Self {
+        let empty = Arc::new(HashMap::new());
+        let shards = std::array::from_fn(|_| MetaShard {
+            read: ArcSwap::from(Arc::clone(&empty)),
+            dirty: Mutex::new(DirtyShard {
+                map: None,
+                misses: 0,
+            }),
+        });
         Self {
-            map: Mutex::new(HashMap::new()),
+            shards,
             len: AtomicI64::new(0),
+        }
+    }
+
+    // glue: lock-free read fast path + sharded Go sync.Map-style dirty promotion on miss
+    #[inline]
+    fn load_or_store(&self, key: &[u8], make_val: impl FnOnce() -> V) -> bool {
+        let shard = &self.shards[meta_shard_index(key)];
+        if shard.read.load().contains_key(key) {
+            return true;
+        }
+        self.load_or_store_slow(shard, key, make_val)
+    }
+
+    #[cold]
+    // glue: slow path for keys not yet promoted into shard.read
+    fn load_or_store_slow(
+        &self,
+        shard: &MetaShard<V>,
+        key: &[u8],
+        make_val: impl FnOnce() -> V,
+    ) -> bool {
+        let mut guard = shard.dirty.lock();
+        let dirty = &mut *guard;
+        if shard.read.load().contains_key(key) {
+            return true;
+        }
+        if let Some(map) = dirty.map.as_mut() {
+            if map.contains_key(key) {
+                let map_len = map.len();
+                dirty.misses += 1;
+                if dirty.misses >= map_len {
+                    let promoted = dirty.map.take().expect("checked Some above");
+                    shard.read.store(Arc::new(promoted));
+                    dirty.misses = 0;
+                }
+                return true;
+            }
+            map.insert(key.to_vec(), make_val());
+            self.len.fetch_add(1, Ordering::Relaxed);
+            false
+        } else {
+            let read_guard = shard.read.load();
+            let mut map = HashMap::with_capacity(read_guard.len() + 1);
+            for (k, v) in read_guard.iter() {
+                map.insert(k.clone(), v.clone());
+            }
+            map.insert(key.to_vec(), make_val());
+            self.len.fetch_add(1, Ordering::Relaxed);
+            if read_guard.is_empty() {
+                shard.read.store(Arc::new(map));
+                dirty.misses = 0;
+            } else {
+                dirty.map = Some(map);
+                dirty.misses = 0;
+            }
+            false
+        }
+    }
+
+    // glue: visits every entry across all shards without duplicates (used by toProto)
+    fn for_each(&self, mut f: impl FnMut(&[u8], &V)) {
+        for shard in &self.shards {
+            let dirty = shard.dirty.lock();
+            if let Some(map) = dirty.map.as_ref() {
+                for (k, v) in map {
+                    f(k, v);
+                }
+            } else {
+                let read = shard.read.load();
+                for (k, v) in read.iter() {
+                    f(k, v);
+                }
+            }
+        }
+    }
+
+    // glue: test lookup helper consistent across both read and dirty maps
+    #[cfg(test)]
+    fn get(&self, key: &[u8]) -> Option<V> {
+        let shard = &self.shards[meta_shard_index(key)];
+        let dirty = shard.dirty.lock();
+        if let Some(map) = dirty.map.as_ref() {
+            map.get(key).cloned()
+        } else {
+            shard.read.load().get(key).cloned()
         }
     }
 }
 
-type SqlMetaTable = Arc<MetaTable<SqlMetaEntry>>;
-type PlanMetaTable = Arc<MetaTable<PlanMetaEntry>>;
-
 /// Double-buffered concurrent map storing `sql_digest -> (normalized_sql, is_internal)`
 /// capped by `TopSQLMaxCollect` (Go `normalizedSQLMap`).
 pub(crate) struct NormalizedSqlMap {
-    data: RwLock<SqlMetaTable>,
+    data: ArcSwap<MetaTable<SqlMetaEntry>>,
 }
 
 /// Creates an empty [`NormalizedSqlMap`] (Go `newNormalizedSQLMap`).
 // go: newNormalizedSQLMap L1
 pub(crate) fn new_normalized_sql_map() -> NormalizedSqlMap {
     NormalizedSqlMap {
-        data: RwLock::new(Arc::new(MetaTable::new())),
+        data: ArcSwap::from_pointee(MetaTable::new()),
     }
 }
 
 impl NormalizedSqlMap {
     /// Registers `(sql_digest, normalized_sql, is_internal)` unless `MaxCollect` is reached
-    /// (Go `normalizedSQLMap.register`).
+    /// (Go `normalizedSQLMap.register`). Allocates `String` only when inserting a new key.
     // go: normalizedSQLMap.register L1
-    pub(crate) fn register(&self, sql_digest: &[u8], normalized_sql: String, is_internal: bool) {
-        let table = Arc::clone(&*self.data.read());
+    pub(crate) fn register(&self, sql_digest: &[u8], normalized_sql: &str, is_internal: bool) {
+        let table = self.data.load();
         if table.len.load(Ordering::Relaxed)
             >= topsql_state::TopSQLMaxCollect.load(Ordering::Relaxed)
         {
             reporter_metrics().ignore_exceed_sql_counter.inc();
             return;
         }
-        let mut map = table.map.lock();
-        if !map.contains_key(sql_digest) {
-            map.insert(
-                sql_digest.to_vec(),
-                SqlMetaEntry {
-                    normalized_sql,
-                    is_internal,
-                },
-            );
-            table.len.fetch_add(1, Ordering::Relaxed);
-        }
+        table.load_or_store(sql_digest, || SqlMetaEntry {
+            normalized_sql: normalized_sql.to_owned(),
+            is_internal,
+        });
     }
 
     /// Swaps out the underlying table and length into a new [`NormalizedSqlMap`]
     /// (Go `normalizedSQLMap.take`).
     // go: normalizedSQLMap.take L1
     pub(crate) fn take(&self) -> NormalizedSqlMap {
-        let mut guard = self.data.write();
-        let old_table = std::mem::replace(&mut *guard, Arc::new(MetaTable::new()));
+        let old_table = self.data.swap(Arc::new(MetaTable::new()));
         NormalizedSqlMap {
-            data: RwLock::new(old_table),
+            data: ArcSwap::from(old_table),
         }
     }
 
@@ -659,85 +768,76 @@ impl NormalizedSqlMap {
     /// `keyspace_name` (field 4) stays empty (N11 API v1-only).
     // go: normalizedSQLMap.toProto L1
     pub(crate) fn to_proto(&self) -> Vec<tipb::SqlMeta> {
-        let table = Arc::clone(&*self.data.read());
-        let map = table.map.lock();
-        let mut metas = Vec::with_capacity(map.len());
-        for (digest, meta) in map.iter() {
+        let table = self.data.load();
+        let cap = usize::try_from(table.len.load(Ordering::Relaxed)).unwrap_or(0);
+        let mut metas = Vec::with_capacity(cap);
+        table.for_each(|digest, meta| {
             let mut pb = tipb::SqlMeta::new();
-            pb.set_sql_digest(digest.clone());
+            pb.set_sql_digest(digest.to_vec());
             pb.set_normalized_sql(meta.normalized_sql.clone());
             pb.set_is_internal_sql(meta.is_internal);
             metas.push(pb);
-        }
+        });
         metas
     }
 
     // glue: length accessor for unit tests
     #[cfg(test)]
     pub(crate) fn len(&self) -> i64 {
-        self.data.read().len.load(Ordering::Relaxed)
+        self.data.load().len.load(Ordering::Relaxed)
     }
 
     // glue: lookup helper for unit tests
     #[cfg(test)]
     pub(crate) fn get(&self, sql_digest: &[u8]) -> Option<SqlMetaEntry> {
-        let table = Arc::clone(&*self.data.read());
-        table.map.lock().get(sql_digest).cloned()
+        self.data.load().get(sql_digest)
     }
 }
 
 /// Double-buffered concurrent map storing `plan_digest -> (binary_normalized_plan, is_large)`
 /// capped by `TopSQLMaxCollect` (Go `normalizedPlanMap`).
 pub(crate) struct NormalizedPlanMap {
-    data: RwLock<PlanMetaTable>,
+    data: ArcSwap<MetaTable<PlanMetaEntry>>,
 }
 
 /// Creates an empty [`NormalizedPlanMap`] (Go `newNormalizedPlanMap`).
 // go: newNormalizedPlanMap L1
 pub(crate) fn new_normalized_plan_map() -> NormalizedPlanMap {
     NormalizedPlanMap {
-        data: RwLock::new(Arc::new(MetaTable::new())),
+        data: ArcSwap::from_pointee(MetaTable::new()),
     }
 }
 
 impl NormalizedPlanMap {
     /// Registers `(plan_digest, binary_normalized_plan, is_large)` unless `MaxCollect` is
-    /// reached (Go `normalizedPlanMap.register`).
+    /// reached (Go `normalizedPlanMap.register`). Allocates `String` only when inserting a new key.
     // go: normalizedPlanMap.register L1
     pub(crate) fn register(
         &self,
         plan_digest: &[u8],
-        binary_normalized_plan: String,
+        binary_normalized_plan: &str,
         is_large: bool,
     ) {
-        let table = Arc::clone(&*self.data.read());
+        let table = self.data.load();
         if table.len.load(Ordering::Relaxed)
             >= topsql_state::TopSQLMaxCollect.load(Ordering::Relaxed)
         {
             reporter_metrics().ignore_exceed_plan_counter.inc();
             return;
         }
-        let mut map = table.map.lock();
-        if !map.contains_key(plan_digest) {
-            map.insert(
-                plan_digest.to_vec(),
-                PlanMetaEntry {
-                    binary_normalized_plan,
-                    is_large,
-                },
-            );
-            table.len.fetch_add(1, Ordering::Relaxed);
-        }
+        table.load_or_store(plan_digest, || PlanMetaEntry {
+            binary_normalized_plan: binary_normalized_plan.to_owned(),
+            is_large,
+        });
     }
 
     /// Swaps out the underlying table and length into a new [`NormalizedPlanMap`]
     /// (Go `normalizedPlanMap.take`).
     // go: normalizedPlanMap.take L1
     pub(crate) fn take(&self) -> NormalizedPlanMap {
-        let mut guard = self.data.write();
-        let old_table = std::mem::replace(&mut *guard, Arc::new(MetaTable::new()));
+        let old_table = self.data.swap(Arc::new(MetaTable::new()));
         NormalizedPlanMap {
-            data: RwLock::new(old_table),
+            data: ArcSwap::from(old_table),
         }
     }
 
@@ -750,12 +850,12 @@ impl NormalizedPlanMap {
         decode_plan: &PlanBinaryDecodeFunc,
         compress_plan: &PlanBinaryCompressFunc,
     ) -> Vec<tipb::PlanMeta> {
-        let table = Arc::clone(&*self.data.read());
-        let map = table.map.lock();
-        let mut metas = Vec::with_capacity(map.len());
-        for (digest, original_meta) in map.iter() {
+        let table = self.data.load();
+        let cap = usize::try_from(table.len.load(Ordering::Relaxed)).unwrap_or(0);
+        let mut metas = Vec::with_capacity(cap);
+        table.for_each(|digest, original_meta| {
             let mut pb = tipb::PlanMeta::new();
-            pb.set_plan_digest(digest.clone());
+            pb.set_plan_digest(digest.to_vec());
             if original_meta.is_large {
                 pb.set_encoded_normalized_plan(compress_plan(
                     original_meta.binary_normalized_plan.as_bytes(),
@@ -769,26 +869,25 @@ impl NormalizedPlanMap {
                             "category" => "top-sql",
                             "error" => err.as_str(),
                         );
-                        continue;
+                        return;
                     }
                 }
             }
             metas.push(pb);
-        }
+        });
         metas
     }
 
     // glue: length accessor for unit tests
     #[cfg(test)]
     pub(crate) fn len(&self) -> i64 {
-        self.data.read().len.load(Ordering::Relaxed)
+        self.data.load().len.load(Ordering::Relaxed)
     }
 
     // glue: lookup helper for unit tests
     #[cfg(test)]
     pub(crate) fn get(&self, plan_digest: &[u8]) -> Option<PlanMetaEntry> {
-        let table = Arc::clone(&*self.data.read());
-        table.map.lock().get(plan_digest).cloned()
+        self.data.load().get(plan_digest)
     }
 }
 

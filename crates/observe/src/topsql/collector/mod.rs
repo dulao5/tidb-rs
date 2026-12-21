@@ -37,9 +37,9 @@ pub struct SqlCpuTimeRecord {
     pub cpu_time_ms: u32,
 }
 
-/// Lifecycle control interface for the 1s SQL CPU collector owned by `RemoteTopSqlReporter`.
+/// Lifecycle control interface for the 1s SQL CPU collector owned by [`super::reporter::RemoteTopSqlReporter`].
 ///
-/// Allows Slice T-3b's `RemoteTopSqlReporter` to drive `Start` / `Stop` / `SetProcessCPUUpdater`
+/// Allows Slice T-3's `RemoteTopSqlReporter` to drive `Start` / `Stop` / `SetProcessCPUUpdater`
 /// cleanly while `SQLCPUCollector` itself lands in Slice T-4.
 pub trait CpuCollectorController: Send + Sync {
     /// Starts the collector on the current Tokio runtime (`Handle::try_current`).

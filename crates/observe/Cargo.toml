@@ -14,6 +14,7 @@ tidb-base = { workspace = true }
 tidb-memory = { workspace = true }
 # The statements summary: the exec details it sums, the statement context and the options
 # (SessionVars hooks), the datums of its reader.
+arc-swap = "1"
 parking_lot = "0.12"
 tidb-execdetails = { workspace = true }
 tidb-kv = { workspace = true }
@@ -30,6 +31,11 @@ protobuf = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+
+# Multi-threaded microbenchmark for lock-free NormalizedSqlMap::register fast path (D14.3 T-3b).
+[[bench]]
+name = "topsql_register"
+harness = false
 
 [lints]
 workspace = true
