@@ -1191,7 +1191,7 @@ mod tests {
             .expect_err("second send into full 1-slot channel must fail");
         assert_eq!(err, "the channel of single target dataSink is full");
         assert!(
-            reporter_metrics().ignore_report_channel_full_counter.get() >= before + 1,
+            reporter_metrics().ignore_report_channel_full_counter.get() > before,
             "ignore_report_channel_full_counter must increment on channel-full drop"
         );
     }
