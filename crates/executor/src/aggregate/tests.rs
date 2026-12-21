@@ -2165,11 +2165,12 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill_once() {
                 Arc::clone(&killer),
                 tidb_runtime::cancel::KillCancel::new(killer.signal_handle()),
             ),
+            final_detach: None,
         };
         let pwg = Arc::new(WaitGroup::new());
         let fwg = Arc::new(WaitGroup::new());
         fwg.add(1);
-        worker.run(fwg, pwg).await;
+        worker.run(fwg, pwg, None).await;
 
         // The first message is the error: no row was output.
         let msg = output_rx
@@ -3695,6 +3696,7 @@ async fn d0110_sp7_parallel_hash_agg_spill_edge_cases() {
         let ectx = exec_ctx(&sctx);
         let aggs = [desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false)];
         let (mut e, _, _) = build_hash_agg(&sctx, make_input(), None, vec![col(&tps[0], 0)], &aggs);
+        let gone = e.on_final_detach_for_test();
         e.open(&ectx).await.unwrap();
         let action = Arc::clone(
             e.parallel_agg_spill_action
@@ -3708,13 +3710,7 @@ async fn d0110_sp7_parallel_hash_agg_spill_edge_cases() {
             "parallel spill must have written to disk"
         );
         drop(e);
-        // Let aborted worker tasks drop their OwnedTask FinalDetach handles.
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-            if stmt_tracker.bytes_consumed() == 0 && stmt_disk.bytes_consumed() == 0 {
-                break;
-            }
-        }
+        crate::final_detach::testutil::wait_last_owner_gone(gone).await;
         assert!(
             action.is_finished(),
             "Drop must mark parallel_agg_spill_action finished"
@@ -4150,4 +4146,156 @@ fn d0110_sp7_drop_mid_spill_does_not_block_nosteal_worker() {
             "offloaded Drop cleanup must close spilled DataInDiskByChunks"
         );
     });
+}
+
+/// Rule 17 regression test for `#1422`: dropping a parallel `HashAggExec` while a
+/// `BlockingPool` thread is inside `restore_one_partition` must keep `FinalDetach` alive
+/// (and both `mem_tracker` and `disk_tracker` attached) until the blocking restore finishes
+/// and drops its `FaithfulGroupTable` + `TrackedAlloc` handles, so late deallocations cannot
+/// race `Tracker::zero_and_detach_keeping_max` and leave `stmt_tracker` / `sess_tracker`
+/// negative.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_1422_drop_mid_restore_waits_for_blocking_restore_before_final_detach() {
+    use crate::final_detach::testutil::{Gate, OpenOnDrop, is_attached, wait_last_owner_gone};
+    use std::time::Duration;
+
+    let _spill = crate::testutil::SpillGlobalsFixture::acquire().await;
+    let tps = child_types();
+    let mut sctx = parallel_ctx(3, 3);
+    let sess_tracker = new_tracker(1, 32 << 10);
+    let stmt_tracker = new_tracker(2, -1);
+    stmt_tracker.attach_to(&sess_tracker).unwrap();
+    let stmt_disk = new_tracker(3, -1);
+    sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+    sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+    let ectx = exec_ctx(&sctx);
+
+    let mut rows = Vec::with_capacity(3000);
+    for g in 0..3000i64 {
+        rows.push((g, g as f64));
+    }
+    let input = batches(&[&rows[0..1000], &rows[1000..2000], &rows[2000..3000]]);
+    let aggs = [desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false)];
+    let (mut e, _, _) = build_hash_agg(&sctx, input, None, vec![col(&tps[0], 0)], &aggs);
+    let mut gone_rx = e.on_final_detach_for_test();
+    e.open(&ectx).await.unwrap();
+
+    let mem_tracker = Arc::clone(&e.mem_tracker);
+    let disk_tracker = Arc::clone(e.disk_tracker.as_ref().expect("disk_tracker"));
+    let gate = Arc::new(Gate::default());
+    let _open_guard = OpenOnDrop(Arc::clone(&gate));
+    *e.spill_helper
+        .as_ref()
+        .expect("spill_helper")
+        .restore_gate
+        .lock() = Some(Arc::clone(&gate));
+
+    let mut req = exec::new_first_chunk(&e);
+    tokio::select! {
+        res = e.next(&ectx, &mut req) => {
+            panic!("expected restore_gate to pause before next() returned: {res:?}");
+        }
+        _ = gate.wait_entered() => {}
+    }
+
+    // Cancel and drop the executor while BlockingPool still holds restored_data + TrackedAlloc.
+    drop(e);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        gone_rx.try_recv().is_err(),
+        "FinalDetach ran while blocking restore_one_partition was still active"
+    );
+    assert!(
+        is_attached(&stmt_tracker, &mem_tracker),
+        "mem_tracker detached while blocking restore_one_partition was still active"
+    );
+    assert!(
+        is_attached(&stmt_disk, &disk_tracker),
+        "disk_tracker detached while blocking restore_one_partition was still active"
+    );
+
+    gate.open();
+    wait_last_owner_gone(gone_rx).await;
+
+    assert!(!is_attached(&stmt_tracker, &mem_tracker));
+    assert!(!is_attached(&stmt_disk, &disk_tracker));
+    assert_eq!(mem_tracker.bytes_consumed(), 0);
+    assert_eq!(disk_tracker.bytes_consumed(), 0);
+    assert_eq!(stmt_tracker.bytes_consumed(), 0);
+    assert_eq!(sess_tracker.bytes_consumed(), 0);
+    assert_eq!(stmt_disk.bytes_consumed(), 0);
+}
+
+/// Rule 17 regression test for `#1422`: dropping a parallel `HashAggExec` while a
+/// `BlockingPool` thread is inside `PartialSpillHandle::spill_data_to_disk` must keep
+/// `FinalDetach` alive until the blocking spill thread finishes and releases its state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_1422_drop_mid_spill_waits_for_blocking_spill_before_final_detach() {
+    use crate::final_detach::testutil::{Gate, OpenOnDrop, is_attached, wait_last_owner_gone};
+    use std::time::Duration;
+
+    let _spill = crate::testutil::SpillGlobalsFixture::acquire().await;
+    let tps = child_types();
+    let mut sctx = parallel_ctx(3, 3);
+    let sess_tracker = new_tracker(1, 32 << 10);
+    let stmt_tracker = new_tracker(2, -1);
+    stmt_tracker.attach_to(&sess_tracker).unwrap();
+    let stmt_disk = new_tracker(3, -1);
+    sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+    sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+    let ectx = exec_ctx(&sctx);
+
+    let mut rows = Vec::with_capacity(3000);
+    for g in 0..3000i64 {
+        rows.push((g, g as f64));
+    }
+    let input = batches(&[&rows[0..1000], &rows[1000..2000], &rows[2000..3000]]);
+    let aggs = [desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false)];
+    let (mut e, _, _) = build_hash_agg(&sctx, input, None, vec![col(&tps[0], 0)], &aggs);
+    let mut gone_rx = e.on_final_detach_for_test();
+    e.open(&ectx).await.unwrap();
+
+    let mem_tracker = Arc::clone(&e.mem_tracker);
+    let disk_tracker = Arc::clone(e.disk_tracker.as_ref().expect("disk_tracker"));
+    let gate = Arc::new(Gate::default());
+    let _open_guard = OpenOnDrop(Arc::clone(&gate));
+    *e.spill_helper
+        .as_ref()
+        .expect("spill_helper")
+        .spill_gate
+        .lock() = Some(Arc::clone(&gate));
+
+    let mut req = exec::new_first_chunk(&e);
+    tokio::select! {
+        res = e.next(&ectx, &mut req) => {
+            panic!("expected spill_gate to pause before next() returned: {res:?}");
+        }
+        _ = gate.wait_entered() => {}
+    }
+
+    drop(e);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        gone_rx.try_recv().is_err(),
+        "FinalDetach ran while blocking spill_data_to_disk was still active"
+    );
+    assert!(
+        is_attached(&stmt_tracker, &mem_tracker),
+        "mem_tracker detached while blocking spill_data_to_disk was still active"
+    );
+    assert!(
+        is_attached(&stmt_disk, &disk_tracker),
+        "disk_tracker detached while blocking spill_data_to_disk was still active"
+    );
+
+    gate.open();
+    wait_last_owner_gone(gone_rx).await;
+
+    assert!(!is_attached(&stmt_tracker, &mem_tracker));
+    assert!(!is_attached(&stmt_disk, &disk_tracker));
+    assert_eq!(mem_tracker.bytes_consumed(), 0);
+    assert_eq!(disk_tracker.bytes_consumed(), 0);
+    assert_eq!(stmt_tracker.bytes_consumed(), 0);
+    assert_eq!(sess_tracker.bytes_consumed(), 0);
+    assert_eq!(stmt_disk.bytes_consumed(), 0);
 }

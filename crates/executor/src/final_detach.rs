@@ -163,6 +163,16 @@ pub(crate) struct Owned<T> {
 }
 
 impl<T> Owned<T> {
+    /// Wraps `value` with a share of [`FinalDetach`] so `value` is always dropped before
+    /// `share`, even when a blocking task's `JoinHandle` is dropped/aborted before completion.
+    // glue: constructor of Owned for blocking offload tasks
+    pub(crate) fn new(value: T, share: Option<Arc<FinalDetach>>) -> Owned<T> {
+        Owned {
+            value,
+            _share: share,
+        }
+    }
+
     /// The value, without its share. Only for an owner that keeps a share of its own while
     /// it holds the value (the executor in `Close`, or a task that spawned this one): the
     /// share handed back here goes first.
