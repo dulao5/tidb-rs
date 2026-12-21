@@ -174,6 +174,23 @@ impl RecordSet {
         )
     }
 
+    /// Reuses `cached` in place if its column layout and capacity match the top-level executor,
+    /// otherwise allocates a fresh chunk via [`exec::new_first_chunk`] (#1415).
+    // glue: per-connection result chunk reuse matching Go clientConn.chunkAlloc
+    pub fn reuse_or_new_chunk(&self, cached: &mut Option<Chunk>) -> Chunk {
+        let e = self.executor.as_deref().expect("record set is open");
+        if let Some(mut chk) = cached.take()
+            && chk.try_reuse_for(
+                e.ret_field_types(),
+                e.init_cap().max(0) as usize,
+                e.max_chunk_size().max(0) as usize,
+            )
+        {
+            return chk;
+        }
+        exec::new_first_chunk(e)
+    }
+
     // go: recordSet.Finish L1
     pub async fn finish(&mut self, sctx: &mut dyn SessionContext) -> Result<(), Error> {
         let mut result = Ok(());

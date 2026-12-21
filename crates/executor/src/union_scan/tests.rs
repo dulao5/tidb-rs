@@ -3234,3 +3234,531 @@ async fn d161_cached_table_multi_conjunct_row_major_error_and_warnings() {
         }
     }
 }
+
+fn make_wide_cached_table_info(tid: i64, num_cols: usize) -> Arc<TableInfo> {
+    assert!(num_cols >= 3);
+    let mut cols = Vec::with_capacity(num_cols);
+    let mut id_ft = new_field_type(TypeLonglong);
+    id_ft.add_flag(PriKeyFlag);
+    cols.push(Arc::new(ColumnInfo {
+        id: 1,
+        name: CIStr::new("id"),
+        offset: 0,
+        field_type: id_ft,
+        state: StatePublic,
+        ..Default::default()
+    }));
+    cols.push(Arc::new(ColumnInfo {
+        id: 2,
+        name: CIStr::new("k"),
+        offset: 1,
+        field_type: new_field_type(TypeLonglong),
+        state: StatePublic,
+        ..Default::default()
+    }));
+    for i in 2..num_cols {
+        let ft = if i % 3 == 0 {
+            let mut vft = FieldType::default();
+            vft.set_type(TypeVarchar);
+            vft.set_flen(64);
+            vft.set_charset("utf8mb4");
+            vft.set_collate("utf8mb4_bin");
+            vft
+        } else {
+            new_field_type(TypeLonglong)
+        };
+        cols.push(Arc::new(ColumnInfo {
+            id: (i + 1) as i64,
+            name: CIStr::new(&format!("c{i}")),
+            offset: i as isize,
+            field_type: ft,
+            state: StatePublic,
+            ..Default::default()
+        }));
+    }
+    let idx_k = Arc::new(IndexInfo {
+        id: 1,
+        name: CIStr::new("idx_k"),
+        table: CIStr::new("tc_wide"),
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("k"),
+            offset: 1,
+            length: UnspecifiedLength,
+            ..Default::default()
+        }]),
+        unique: false,
+        state: StatePublic,
+        ..Default::default()
+    });
+    Arc::new(TableInfo {
+        id: tid,
+        name: CIStr::new("tc_wide"),
+        pk_is_handle: true,
+        state: StatePublic,
+        columns: Some(cols),
+        indices: Some(vec![idx_k]),
+        table_cache_status_type: TableCacheStatusEnable,
+        ..Default::default()
+    })
+}
+
+fn encode_wide_row_kv(tid: i64, num_cols: usize, id: i64, k: i64) -> (Vec<u8>, Vec<u8>) {
+    let mut enc = Encoder::default();
+    enc.enable = true;
+    let mut datums = Vec::with_capacity(num_cols - 1);
+    let mut col_ids = Vec::with_capacity(num_cols - 1);
+    datums.push(new_int_datum(k));
+    col_ids.push(2i64);
+    for i in 2..num_cols {
+        if i % 3 == 0 {
+            let mut d = Datum::default();
+            d.set_string(
+                format!("val_{id}_{i}").into_bytes(),
+                "utf8mb4_bin".to_owned(),
+            );
+            datums.push(d);
+        } else {
+            datums.push(new_int_datum(id * 1000 + i as i64));
+        }
+        col_ids.push((i + 1) as i64);
+    }
+    let val = tablecodec::encode_row(None, &datums, &col_ids, None, Some(&mut enc)).unwrap();
+    let key = tablecodec::encode_row_key_with_handle(tid, &Handle::Int(IntHandle(id))).0;
+    (key, val)
+}
+
+fn make_wide_union_scan_over_index_lookup(
+    tbl: &Arc<TableInfo>,
+    ranges: Vec<Range>,
+    conds: Vec<ExprRef>,
+) -> Plan {
+    let cols = tbl.columns.as_deref().unwrap().to_vec();
+    let all_idxs: Vec<usize> = (0..cols.len()).collect();
+    let scols = schema_cols(tbl, &all_idxs);
+    let schema = new_schema(scols.clone());
+    let idx = Arc::clone(&tbl.indices.as_deref().unwrap()[0]);
+
+    let mut is = PhysicalIndexScan {
+        table: Arc::clone(tbl),
+        index: idx,
+        columns: vec![Arc::clone(&cols[1]), Arc::clone(&cols[0])].into(),
+        ranges,
+        ..PhysicalIndexScan::default()
+    };
+    is.sp
+        .set_schema(Some(new_schema(schema_cols(tbl, &[1, 0]))));
+    is.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 1.0,
+        ..StatsInfo::default()
+    })));
+    let is_ref: PhysicalPlanRef = Arc::new(is);
+
+    let mut ts = PhysicalTableScan {
+        table: Arc::clone(tbl),
+        columns: cols.into(),
+        ..PhysicalTableScan::default()
+    };
+    ts.sp.set_schema(Some(schema.clone()));
+    ts.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 1.0,
+        ..StatsInfo::default()
+    })));
+    let ts_ref: PhysicalPlanRef = Arc::new(ts);
+
+    let mut il = PhysicalIndexLookUpReader {
+        sp: PhysicalSchemaProducer::default(),
+        index_plan: Some(Arc::clone(&is_ref)),
+        table_plan: Some(Arc::clone(&ts_ref)),
+        index_plans: vec![is_ref],
+        table_plans: vec![ts_ref],
+        ..PhysicalIndexLookUpReader::default()
+    };
+    il.sp.set_schema(Some(schema));
+    il.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 1.0,
+        ..StatsInfo::default()
+    })));
+    let il_ref: PhysicalPlanRef = Arc::new(il);
+
+    let mut us = PhysicalUnionScan {
+        conditions: conds,
+        handle_cols: Some(new_int_handle_cols(Arc::clone(&scols[0]))),
+        ..PhysicalUnionScan::default()
+    };
+    us.base.set_children(vec![il_ref]);
+    Arc::new(us)
+}
+
+#[tokio::test]
+#[ignore]
+async fn bench_1415_wide_147_cached_table_index_lookup() {
+    use std::time::Instant;
+    const NUM_COLS: usize = 147;
+    const NUM_ROWS: usize = 500;
+    let tid = 91415;
+    let tbl = make_wide_cached_table_info(tid, NUM_COLS);
+    let mut kvs = Vec::with_capacity(NUM_ROWS * 2);
+    for id in 1..=(NUM_ROWS as i64) {
+        let k = id; // 1 row per k
+        kvs.push(encode_wide_row_kv(tid, NUM_COLS, id, k));
+        kvs.push(encode_non_unique_index_kv(tid, 1, k, id));
+    }
+    // Also add 5 rows sharing k = 9999 for the 5-row lookup case.
+    for j in 1..=5i64 {
+        let id = 10_000 + j;
+        kvs.push(encode_wide_row_kv(tid, NUM_COLS, id, 9999));
+        kvs.push(encode_non_unique_index_kv(tid, 1, 9999, id));
+    }
+    kvs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let is: crate::glue::InfoSchemaRef = build_ready_cached_is(Arc::clone(&tbl), kvs).await;
+    let mut s = MockSession::new(ts_ms(10_200));
+    let ectx = s.get_expr_ctx();
+    let all_idxs: Vec<usize> = (0..NUM_COLS).collect();
+    let scols = schema_cols(&tbl, &all_idxs);
+
+    // Condition: k = 250 (typical pushed-down predicate on UnionScan).
+    let cond_eq_250 = new_function(
+        &*ectx,
+        ast_funcs::EQ,
+        new_field_type(TypeLonglong),
+        vec![
+            Arc::new(Expr::Column((*scols[1]).clone())),
+            Arc::new(Expr::Constant(Constant::new(
+                new_int_datum(250),
+                new_field_type(TypeLonglong),
+            ))),
+        ],
+    )
+    .unwrap();
+    let cond_eq_9999 = new_function(
+        &*ectx,
+        ast_funcs::EQ,
+        new_field_type(TypeLonglong),
+        vec![
+            Arc::new(Expr::Column((*scols[1]).clone())),
+            Arc::new(Expr::Constant(Constant::new(
+                new_int_datum(9999),
+                new_field_type(TypeLonglong),
+            ))),
+        ],
+    )
+    .unwrap();
+
+    let range_250 = Range {
+        low_val: vec![new_int_datum(250)],
+        high_val: vec![new_int_datum(250)],
+        collators: vec![tidb_types::collate::get_binary_collator()],
+        ..Default::default()
+    };
+    let range_9999 = Range {
+        low_val: vec![new_int_datum(9999)],
+        high_val: vec![new_int_datum(9999)],
+        collators: vec![tidb_types::collate::get_binary_collator()],
+        ..Default::default()
+    };
+
+    let plan_1row_cond =
+        make_wide_union_scan_over_index_lookup(&tbl, vec![range_250.clone()], vec![cond_eq_250]);
+    let plan_1row_nocond = make_wide_union_scan_over_index_lookup(&tbl, vec![range_250], vec![]);
+    let plan_5row_cond =
+        make_wide_union_scan_over_index_lookup(&tbl, vec![range_9999], vec![cond_eq_9999]);
+
+    let exec_ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+
+    // 1. Chunk::reset() microbenchmark (147 cols)
+    let ret_fts: Vec<Arc<FieldType>> = tbl
+        .columns
+        .as_deref()
+        .unwrap()
+        .iter()
+        .map(|c| Arc::new(c.field_type.clone()))
+        .collect();
+    let mut reset_chk = tidb_chunk::chunk::new(&ret_fts, 32, 1024);
+    let reset_iters = 50_000usize;
+    let t0 = Instant::now();
+    for _ in 0..reset_iters {
+        reset_chk.reset();
+        std::hint::black_box(reset_chk.num_rows());
+    }
+    let reset_ns = t0.elapsed().as_nanos() as f64 / reset_iters as f64;
+    eprintln!("[BENCH #1415] chunk_reset_147cols: {reset_ns:.1} ns/op");
+
+    // Helper to run build+open+next+next(EOF)+close loop.
+    async fn run_case(
+        label: &str,
+        plan: &Plan,
+        s: &mut MockSession,
+        is: &crate::glue::InfoSchemaRef,
+        exec_ctx: &ExecCtx,
+        iters: usize,
+        expected_rows: usize,
+    ) {
+        // Warmup
+        for _ in 0..20 {
+            let mut b =
+                new_executor_builder(s, Some(Arc::clone(is)), Arc::new(TelemetryInfo::default()));
+            let mut exec = b.build(s, Some(plan)).await.unwrap();
+            exec.open(exec_ctx).await.unwrap();
+            let mut chk = exec::new_first_chunk(exec.as_ref());
+            let mut rows = 0usize;
+            loop {
+                exec.next(exec_ctx, &mut chk).await.unwrap();
+                if chk.num_rows() == 0 {
+                    break;
+                }
+                rows += chk.num_rows();
+            }
+            assert_eq!(rows, expected_rows);
+            exec.close().await.unwrap();
+        }
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let mut b =
+                new_executor_builder(s, Some(Arc::clone(is)), Arc::new(TelemetryInfo::default()));
+            let mut exec = b.build(s, Some(plan)).await.unwrap();
+            exec.open(exec_ctx).await.unwrap();
+            let mut chk = exec::new_first_chunk(exec.as_ref());
+            let mut rows = 0usize;
+            loop {
+                exec.next(exec_ctx, &mut chk).await.unwrap();
+                if chk.num_rows() == 0 {
+                    break;
+                }
+                rows += chk.num_rows();
+            }
+            assert_eq!(rows, expected_rows);
+            exec.close().await.unwrap();
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!("[BENCH #1415] {label} (fresh req): {us:.2} us/query");
+    }
+
+    run_case(
+        "147col_idx_lookup_1row_with_cond",
+        &plan_1row_cond,
+        &mut s,
+        &is,
+        &exec_ctx,
+        2000,
+        1,
+    )
+    .await;
+    run_case(
+        "147col_idx_lookup_1row_no_cond",
+        &plan_1row_nocond,
+        &mut s,
+        &is,
+        &exec_ctx,
+        2000,
+        1,
+    )
+    .await;
+    run_case(
+        "147col_idx_lookup_5row_with_cond",
+        &plan_5row_cond,
+        &mut s,
+        &is,
+        &exec_ctx,
+        1000,
+        5,
+    )
+    .await;
+
+    // Also measure with reused req chunk (simulating ClientConn::write_chunks chunk reuse).
+    let mut reused_chk: Option<Chunk> = None;
+    let iters = 2000usize;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let mut b = new_executor_builder(
+            &s,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut exec = b.build(&mut s, Some(&plan_1row_cond)).await.unwrap();
+        exec.open(&exec_ctx).await.unwrap();
+        let mut chk = reused_chk
+            .take()
+            .unwrap_or_else(|| exec::new_first_chunk(exec.as_ref()));
+        let mut rows = 0usize;
+        loop {
+            exec.next(&exec_ctx, &mut chk).await.unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            rows += chk.num_rows();
+        }
+        assert_eq!(rows, 1);
+        exec.close().await.unwrap();
+        reused_chk = Some(chk);
+    }
+    let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    eprintln!("[BENCH #1415] 147col_idx_lookup_1row_with_cond (reused req): {us:.2} us/query");
+}
+
+#[tokio::test]
+async fn issue_1415_wide_147_cached_table_index_lookup_and_range_parity() {
+    const NUM_COLS: usize = 147;
+    let tid = 91416;
+    let tbl = make_wide_cached_table_info(tid, NUM_COLS);
+    let mut kvs = Vec::new();
+    // Single-row key k = 42, multi-row key k = 77 (5 rows), and non-matching filter row k = 88.
+    for (id, k) in [
+        (1, 42),
+        (10, 77),
+        (11, 77),
+        (12, 77),
+        (13, 77),
+        (14, 77),
+        (20, 88),
+    ] {
+        kvs.push(encode_wide_row_kv(tid, NUM_COLS, id, k));
+        kvs.push(encode_non_unique_index_kv(tid, 1, k, id));
+    }
+    kvs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let is: crate::glue::InfoSchemaRef = build_ready_cached_is(Arc::clone(&tbl), kvs).await;
+    let mut s = MockSession::new(ts_ms(10_200));
+    let ectx = s.get_expr_ctx();
+    let all_idxs: Vec<usize> = (0..NUM_COLS).collect();
+    let scols = schema_cols(&tbl, &all_idxs);
+    let exec_ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+
+    let eq_col = |col_idx: usize, val: i64| {
+        new_function(
+            &*ectx,
+            ast_funcs::EQ,
+            new_field_type(TypeLonglong),
+            vec![
+                Arc::new(Expr::Column((*scols[col_idx]).clone())),
+                Arc::new(Expr::Constant(Constant::new(
+                    new_int_datum(val),
+                    new_field_type(TypeLonglong),
+                ))),
+            ],
+        )
+        .unwrap()
+    };
+    let gt_col = |col_idx: usize, val: i64| {
+        new_function(
+            &*ectx,
+            ast_funcs::GT,
+            new_field_type(TypeLonglong),
+            vec![
+                Arc::new(Expr::Column((*scols[col_idx]).clone())),
+                Arc::new(Expr::Constant(Constant::new(
+                    new_int_datum(val),
+                    new_field_type(TypeLonglong),
+                ))),
+            ],
+        )
+        .unwrap()
+    };
+    let pt_range = |v: i64| Range {
+        low_val: vec![new_int_datum(v)],
+        high_val: vec![new_int_datum(v)],
+        collators: vec![tidb_types::collate::get_binary_collator()],
+        ..Default::default()
+    };
+
+    // Helper: execute plan (reusing `cached_req` via `try_reuse_for`), assert every single column
+    // value on every returned row, and return the matched `id`s.
+    async fn run_and_verify(
+        plan: &Plan,
+        s: &mut MockSession,
+        is: &crate::glue::InfoSchemaRef,
+        exec_ctx: &ExecCtx,
+        cached_req: &mut Option<Chunk>,
+    ) -> Vec<i64> {
+        let mut b =
+            new_executor_builder(s, Some(Arc::clone(is)), Arc::new(TelemetryInfo::default()));
+        let mut exec = b.build(s, Some(plan)).await.unwrap();
+        attach_mock_hook(exec.as_mut(), make_panic_hook());
+        exec.open(exec_ctx).await.unwrap();
+        let mut req = if let Some(mut chk) = cached_req.take()
+            && chk.try_reuse_for(
+                exec.ret_field_types(),
+                exec.init_cap().max(0) as usize,
+                exec.max_chunk_size().max(0) as usize,
+            ) {
+            chk
+        } else {
+            exec::new_first_chunk(exec.as_ref())
+        };
+        let mut ids = Vec::new();
+        loop {
+            exec.next(exec_ctx, &mut req).await.unwrap();
+            if req.num_rows() == 0 {
+                break;
+            }
+            for r in 0..req.num_rows() {
+                let row = req.get_row(r);
+                let id = row.get_int64(0);
+                ids.push(id);
+                for i in 2..NUM_COLS {
+                    if i % 3 == 0 {
+                        assert_eq!(row.get_string(i), format!("val_{id}_{i}").as_bytes());
+                    } else {
+                        assert_eq!(row.get_int64(i), id * 1000 + i as i64);
+                    }
+                }
+            }
+        }
+        exec.close().await.unwrap();
+        *cached_req = Some(req);
+        ids
+    }
+
+    let mut cached_req: Option<Chunk> = None;
+
+    // 1. 1-row IndexLookUp with matching 1-conjunct predicate (direct-into-req fast path).
+    let plan =
+        make_wide_union_scan_over_index_lookup(&tbl, vec![pt_range(42)], vec![eq_col(1, 42)]);
+    assert_eq!(
+        run_and_verify(&plan, &mut s, &is, &exec_ctx, &mut cached_req).await,
+        vec![1]
+    );
+    let p0 = tidb_chunk::ColArc::as_ptr(cached_req.as_ref().unwrap().column_arc(0));
+
+    // 2. 1-row IndexLookUp with non-matching predicate (direct-into-req + reset, reuses req).
+    let plan =
+        make_wide_union_scan_over_index_lookup(&tbl, vec![pt_range(88)], vec![eq_col(0, 999)]);
+    assert!(
+        run_and_verify(&plan, &mut s, &is, &exec_ctx, &mut cached_req)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        tidb_chunk::ColArc::as_ptr(cached_req.as_ref().unwrap().column_arc(0)),
+        p0,
+        "req chunk columns must be reused across identical-schema queries"
+    );
+
+    // 3. 1-row IndexLookUp predicate-free (`conditions.is_empty()`).
+    let plan = make_wide_union_scan_over_index_lookup(&tbl, vec![pt_range(42)], vec![]);
+    assert_eq!(
+        run_and_verify(&plan, &mut s, &is, &exec_ctx, &mut cached_req).await,
+        vec![1]
+    );
+
+    // 4. 5-row IndexLookUp with 1-conjunct filter keeping rows 12, 13, 14 (row 1 rejected in
+    //    direct probe, rows 2..5 filtered via right-sized 4-row scratch chunk).
+    let plan =
+        make_wide_union_scan_over_index_lookup(&tbl, vec![pt_range(77)], vec![gt_col(0, 11)]);
+    assert_eq!(
+        run_and_verify(&plan, &mut s, &is, &exec_ctx, &mut cached_req).await,
+        vec![12, 13, 14]
+    );
+
+    // 5. 5-row IndexLookUp with multi-conjunct (>1) filter (row-major path: row 10 matched,
+    //    rows 11..14 filtered via multi-conjunct scratch chunk).
+    let plan = make_wide_union_scan_over_index_lookup(
+        &tbl,
+        vec![pt_range(77)],
+        vec![eq_col(1, 77), gt_col(0, 9)],
+    );
+    assert_eq!(
+        run_and_verify(&plan, &mut s, &is, &exec_ctx, &mut cached_req).await,
+        vec![10, 11, 12, 13, 14]
+    );
+}

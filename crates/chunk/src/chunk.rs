@@ -33,9 +33,9 @@ use tidb_types::time::Duration;
 use tidb_types::time::Time;
 use tidb_types::vector::VectorFloat32;
 
+use crate::codec::get_fixed_len;
 use crate::column::Column;
 use crate::column::new_column;
-use crate::column::new_column_for;
 use crate::column::new_empty_column;
 use crate::goslice::ColAlloc;
 use crate::row::Row;
@@ -150,11 +150,11 @@ pub fn new_in<F: Borrow<FieldType>>(
     let capacity = capacity.min(max_chunk_size);
     let mut columns = Vec::with_capacity(fields.len());
     for f in fields {
-        let mut col = new_column_for(f.borrow(), capacity);
-        if !matches!(alloc, ColAlloc::Global) {
-            col = new_column(col.type_size(), capacity, alloc.clone());
-        }
-        columns.push(Arc::new(col));
+        columns.push(Arc::new(new_column(
+            get_fixed_len(f.borrow()),
+            capacity,
+            alloc.clone(),
+        )));
     }
     Chunk {
         columns: Some(columns),
@@ -474,6 +474,12 @@ impl Chunk {
         };
         let n = cols.len();
         for i in 0..n {
+            // Fast path: a uniquely owned column cannot alias any other slot in `cols` or
+            // another chunk, so reset it in O(1) without O(N^2) `Arc::ptr_eq` scans.
+            if let Some(col) = Arc::get_mut(&mut cols[i]) {
+                col.reset();
+                continue;
+            }
             if (0..i).any(|j| Arc::ptr_eq(&cols[j], &cols[i])) {
                 continue;
             }
@@ -490,6 +496,53 @@ impl Chunk {
             }
         }
         self.num_virtual_rows = 0;
+    }
+
+    /// Resets this chunk in place for reuse across statements when its layout matches
+    /// `(fields, capacity.min(max_chunk_size))`, every column is uniquely owned with
+    /// [`ColAlloc::Global`], and per-column buffers stay within Go's `MaxCachedLen` (16 KiB).
+    /// Returns `true` if reused without reallocation; returns `false` if the caller should
+    /// allocate a fresh chunk instead.
+    // glue: per-connection result chunk reuse matching Go clientConn.chunkAlloc
+    pub fn try_reuse_for<F: Borrow<FieldType>>(
+        &mut self,
+        fields: &[F],
+        capacity: usize,
+        max_chunk_size: usize,
+    ) -> bool {
+        const MAX_REUSE_COL_DATA_CAP: usize = 16 * 1024;
+        const MAX_REUSE_COL_OFFSETS_CAP: usize = 2 * 1024;
+
+        let target_cap = capacity.min(max_chunk_size);
+        if self.capacity != target_cap {
+            return false;
+        }
+        let Some(cols) = &mut self.columns else {
+            return false;
+        };
+        if cols.len() != fields.len() {
+            return false;
+        }
+        for (col, f) in cols.iter().zip(fields) {
+            if !Arc::is_unique(col)
+                || !matches!(col.alloc, ColAlloc::Global)
+                || col.type_size() != get_fixed_len(f.borrow())
+                || col.data_cap() > MAX_REUSE_COL_DATA_CAP
+                || col.offsets_cap() > MAX_REUSE_COL_OFFSETS_CAP
+            {
+                return false;
+            }
+        }
+        for col in cols.iter_mut() {
+            Arc::get_mut(col)
+                .expect("column uniqueness verified above")
+                .reset_for_reuse();
+        }
+        self.sel = None;
+        self.num_virtual_rows = 0;
+        self.required_rows = max_chunk_size;
+        self.in_complete_chunk = false;
+        true
     }
 
     /// CopyConstruct creates a new chunk and copies this chunk's data into it.

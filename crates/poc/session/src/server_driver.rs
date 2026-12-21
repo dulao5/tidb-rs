@@ -986,6 +986,10 @@ impl ServerResultSet for StreamingNewStackResultSet {
         self.inner.new_chunk()
     }
 
+    fn reuse_or_new_chunk(&mut self, cached: &mut Option<Chunk>) -> Result<Chunk, Error> {
+        self.inner.reuse_or_new_chunk(cached)
+    }
+
     async fn next(&mut self, ctx: &mut dyn QueryCtx, req: &mut Chunk) -> Result<(), Error> {
         ServerResultSet::next(&mut self.inner, ctx, req).await
     }

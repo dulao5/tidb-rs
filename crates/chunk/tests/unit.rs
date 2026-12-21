@@ -207,3 +207,86 @@ fn chunks_are_send_and_sync() {
     check::<Chunk>();
     check::<tidb_chunk::List>();
 }
+
+#[test]
+fn issue_1415_try_reuse_for_recycles_cleanly_and_guards_invariants() {
+    let fields = fts();
+    let mut c = chunk::new(&fields, 32, 1024);
+    c.append_int64(0, 0x1122_3344_5566_7788);
+    c.append_string(1, b"hello");
+
+    let col0_before = tidb_chunk::ColArc::clone(c.column_arc(0));
+    let col1_before = tidb_chunk::ColArc::clone(c.column_arc(1));
+
+    // Shared column must refuse reuse (Arc::count > 1).
+    assert!(!c.try_reuse_for(&fields, 32, 1024));
+    drop(col0_before);
+    drop(col1_before);
+
+    // Unique Global column with matching layout reuses in place and clears elem_buf.
+    let p0 = tidb_chunk::ColArc::as_ptr(c.column_arc(0));
+    let p1 = tidb_chunk::ColArc::as_ptr(c.column_arc(1));
+    assert!(c.try_reuse_for(&fields, 32, 1024));
+    assert_eq!(tidb_chunk::ColArc::as_ptr(c.column_arc(0)), p0);
+    assert_eq!(tidb_chunk::ColArc::as_ptr(c.column_arc(1)), p1);
+    assert_eq!(c.num_rows(), 0);
+    assert_eq!(c.capacity(), 32);
+    assert_eq!(c.required_rows(), 1024);
+
+    // Appending NULL after reuse must write zeroed elem_buf bytes, not prior query bytes.
+    c.append_null(0);
+    c.append_null(1);
+    let enc_reused = codec::new_codec(fields.clone()).encode(&c);
+    let mut fresh = chunk::new(&fields, 32, 1024);
+    fresh.append_null(0);
+    fresh.append_null(1);
+    let enc_fresh = codec::new_codec(fields.clone()).encode(&fresh);
+    assert_eq!(enc_reused, enc_fresh);
+
+    // Layout, capacity, allocator, and oversized-buffer guards all fail closed.
+    assert!(!c.try_reuse_for(&fields, 16, 1024));
+    assert!(!c.try_reuse_for(&[fields[0].clone()], 32, 1024));
+    let swapped = vec![fields[1].clone(), fields[0].clone()];
+    assert!(!c.try_reuse_for(&swapped, 32, 1024));
+
+    // Oversized data buffer (> 16 KiB) refuses reuse so idle connections don't retain huge buffers.
+    c.reset();
+    c.append_int64(0, 1);
+    c.append_bytes(1, &vec![b'x'; 20 * 1024]);
+    assert!(!c.try_reuse_for(&fields, 32, 1024));
+
+    // TrackedAlloc chunk must never be reused across statements.
+    let tracker = new_tracker(1, -1);
+    let tracked = tidb_chunk::ColAlloc::Tracked(TrackedAlloc::new(tracker));
+    let mut c_tracked = chunk::new_in(&fields, 32, 1024, tracked);
+    assert!(!c_tracked.try_reuse_for(&fields, 32, 1024));
+}
+
+#[test]
+fn issue_1415_reset_fast_path_and_external_share() {
+    // Mixed unique + aliased + externally shared columns in one chunk.
+    let f = vec![FieldType::new(mysql::TypeLonglong); 4];
+    let mut c1 = chunk::new(&f, 4, 4);
+    let mut c2 = chunk::new(&f, 4, 4);
+    for col in 0..4 {
+        c1.append_int64(col, (col as i64) + 10);
+        c2.append_int64(col, (col as i64) + 100);
+    }
+    // Slot 1 aliases slot 2 inside c1; slot 3 is shared with c2.
+    c1.make_ref(1, 2);
+    c1.make_ref_to(3, &c2, 3).unwrap();
+    let p0 = tidb_chunk::ColArc::as_ptr(c1.column_arc(0));
+
+    c1.reset();
+    assert_eq!(c1.num_rows(), 0);
+    // Unique col 0 stayed in place.
+    assert_eq!(tidb_chunk::ColArc::as_ptr(c1.column_arc(0)), p0);
+    // Intra-chunk alias 1<->2 preserved.
+    assert!(tidb_chunk::ColArc::ptr_eq(
+        c1.column_arc(1),
+        c1.column_arc(2)
+    ));
+    // External chunk c2 col 3 untouched.
+    assert_eq!(c2.num_rows(), 1);
+    assert_eq!(c2.get_row(0).get_int64(3), 103);
+}

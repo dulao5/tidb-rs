@@ -324,6 +324,17 @@ impl TableCacheIter {
         }
     }
 
+    /// Exact number of remaining candidate entries when backed by pre-resolved batch indices,
+    /// or `None` for range cursors whose cardinality is not known upfront.
+    // glue: upper-bound row count for right-sizing scratch filter chunk (#1415)
+    #[inline]
+    pub(crate) fn remaining_exact(&self) -> Option<usize> {
+        match self {
+            Self::Range(_) => None,
+            Self::Indices(it) => Some(it.indices.len().saturating_sub(it.pos)),
+        }
+    }
+
     // glue: release underlying cursor
     pub(crate) fn close(&mut self) {
         match self {
@@ -768,8 +779,18 @@ impl MemRowsIter for MemRowsIterForIndex {
     }
 }
 
+/// Lazily-initialized pre-v2 (old row format) decoder state for [`MemTableReader`].
+/// Modern TiDB v2 rows decode via `ChunkDecoder` directly and never need this state (#1415).
+struct OldFormatDecoder {
+    col_ids: HashMap<i64, usize>,
+    rd: BytesDecoder,
+    pk_col_ids: Vec<i64>,
+    offsets: Vec<usize>,
+}
+
 /// In-memory table reader over a cached table's [`ImmutableKvCache`] (`mem_reader.go:238`).
 pub struct MemTableReader {
+    expr_ctx: ExprContextRef,
     stmt_ctx: Arc<StatementContext>,
     loc: Arc<Location>,
     table: Arc<TableInfo>,
@@ -779,12 +800,9 @@ pub struct MemTableReader {
     added_rows: Vec<Vec<Datum>>,
     ret_field_types: Vec<Arc<FieldType>>,
     ret_field_types_val: Vec<FieldType>,
-    col_ids: HashMap<i64, usize>,
-    rd: BytesDecoder,
+    old_fmt: Option<OldFormatDecoder>,
     cd: ChunkDecoder,
-    pk_col_ids: Vec<i64>,
     cache_table: Option<Arc<ImmutableKvCache>>,
-    offsets: Vec<usize>,
     keep_order: bool,
     compare_exec: CompareExec,
     enable_vectorized_expression: bool,
@@ -840,17 +858,14 @@ pub(crate) fn build_mem_table_reader(
     mut kv_ranges: Vec<KeyRange>,
 ) -> MemTableReader {
     let tbl_meta = Arc::clone(us.table.as_ref().expect("UnionScan table").meta());
-    let (col_ids, pk_col_ids, rd) =
-        build_col_id_and_byte_decoder(&us.expr_ctx, &us.stmt_ctx, &us.loc, &tbl_meta, &us.columns);
     let us_schema = us.schema();
     let cd = new_row_decoder(&us.expr_ctx, Arc::clone(&us.loc), &us_schema, &tbl_meta);
     if us.compare_exec.desc {
         kv_ranges.reverse();
     }
-    let offsets: Vec<usize> = us.columns.iter().map(|c| col_ids[&c.id]).collect();
     let ret_field_types = exec::ret_types(us).to_vec();
-    let ret_field_types_val = ret_field_types.iter().map(|ft| (**ft).clone()).collect();
     MemTableReader {
+        expr_ctx: Arc::clone(&us.expr_ctx),
         stmt_ctx: Arc::clone(&us.stmt_ctx),
         loc: Arc::clone(&us.loc),
         table: tbl_meta,
@@ -859,13 +874,10 @@ pub(crate) fn build_mem_table_reader(
         conditions: us.conditions.clone(),
         added_rows: Vec::new(),
         ret_field_types,
-        ret_field_types_val,
-        col_ids,
-        rd,
+        ret_field_types_val: Vec::new(),
+        old_fmt: None,
         cd,
-        pk_col_ids,
         cache_table: us.cache_table.as_ref().map(Arc::clone),
-        offsets,
         keep_order: us.keep_order,
         compare_exec: us.compare_exec.clone(),
         enable_vectorized_expression: us.enable_vectorized_expression,
@@ -876,13 +888,40 @@ pub(crate) fn build_mem_table_reader(
 /// (`D16.1 Item 3`, `rs-native-opt`).
 const FILTER_BATCH_SIZE: usize = 1024;
 
-// glue: allocate scratch chunk sized 1024 only when predicates are present (D16.1 Item 3)
-fn new_table_iter_scratch_chunk(ret_field_types: &[Arc<FieldType>], has_conditions: bool) -> Chunk {
-    let cap = if has_conditions { FILTER_BATCH_SIZE } else { 1 };
-    chunk::new(ret_field_types, cap, cap)
-}
-
 impl MemTableReader {
+    // glue: lazily materialize owned FieldTypes only for legacy next()/old-format/sort paths (#1415)
+    fn ensure_ret_field_types_val(&mut self) -> &[FieldType] {
+        if self.ret_field_types_val.is_empty() && !self.ret_field_types.is_empty() {
+            self.ret_field_types_val = self
+                .ret_field_types
+                .iter()
+                .map(|ft| (**ft).clone())
+                .collect();
+        }
+        &self.ret_field_types_val
+    }
+
+    // glue: lazily initialize pre-v2 BytesDecoder state only when old-format rows or get_mem_rows run (#1415)
+    fn ensure_old_fmt(&mut self) -> &OldFormatDecoder {
+        if self.old_fmt.is_none() {
+            let (col_ids, pk_col_ids, rd) = build_col_id_and_byte_decoder(
+                &self.expr_ctx,
+                &self.stmt_ctx,
+                &self.loc,
+                &self.table,
+                &self.columns,
+            );
+            let offsets: Vec<usize> = self.columns.iter().map(|c| col_ids[&c.id]).collect();
+            self.old_fmt = Some(OldFormatDecoder {
+                col_ids,
+                rd,
+                pk_col_ids,
+                offsets,
+            });
+        }
+        self.old_fmt.as_ref().expect("initialized above")
+    }
+
     // go: memTableReader.getMemRowsIter L1 [M-GOCTX]
     pub fn get_mem_rows_iter(
         mut self,
@@ -897,15 +936,14 @@ impl MemTableReader {
             std::mem::take(&mut self.kv_ranges),
             self.compare_exec.desc,
         ));
-        let chk = new_table_iter_scratch_chunk(&self.ret_field_types, !self.conditions.is_empty());
-        let datum_row = vec![Datum::default(); self.ret_field_types.len()];
         Ok(Box::new(MemRowsIterForTable {
             kv_iter,
-            chk,
-            datum_row,
+            chk: None,
+            datum_row: Vec::new(),
             eval_state: EvalState::new(),
             selected: Vec::new(),
             rpn: RpnState::default(),
+            tried_single_row_direct: false,
             reader: self,
         }))
     }
@@ -926,15 +964,14 @@ impl MemTableReader {
             self.cache_table.as_ref().map(Arc::clone),
             indices,
         ));
-        let chk = new_table_iter_scratch_chunk(&self.ret_field_types, !self.conditions.is_empty());
-        let datum_row = vec![Datum::default(); self.ret_field_types.len()];
         Ok(Box::new(MemRowsIterForTable {
             kv_iter,
-            chk,
-            datum_row,
+            chk: None,
+            datum_row: Vec::new(),
             eval_state: EvalState::new(),
             selected: Vec::new(),
             rpn: RpnState::default(),
+            tried_single_row_direct: false,
             reader: self,
         }))
     }
@@ -948,7 +985,7 @@ impl MemTableReader {
     where
         F: FnOnce(&mut dyn FnMut(&[u8], &[u8]) -> Result<(), Error>) -> Result<(), Error>,
     {
-        let mut mutable_row = mut_row_from_types(&self.ret_field_types_val);
+        let mut mutable_row = mut_row_from_types(self.ensure_ret_field_types_val());
         let eval_state = EvalState::new();
         let tc = (!self.conditions.is_empty()).then(|| eval_ctx.type_ctx_ref());
         let mut push_entry = |key: &[u8], value: &[u8]| -> Result<(), Error> {
@@ -1013,7 +1050,7 @@ impl MemTableReader {
 
     // go: memTableReader.decodeRecordKeyValue L1
     pub fn decode_record_key_value(
-        &self,
+        &mut self,
         key: &[u8],
         value: &[u8],
         result_rows: &mut [Datum],
@@ -1024,16 +1061,18 @@ impl MemTableReader {
 
     // go: memTableReader.decodeRowData L1
     pub fn decode_row_data(
-        &self,
+        &mut self,
         handle: &Handle,
         value: &[u8],
         result_rows: &mut [Datum],
     ) -> Result<(), Error> {
         let values = self.get_row_data(handle, value)?;
+        self.ensure_old_fmt();
+        let offsets = &self.old_fmt.as_ref().expect("initialized above").offsets;
         for (i, col) in self.columns.iter().enumerate() {
             let mut datum = Datum::default();
             decode_column_value_with_datum(
-                &values[self.offsets[i]],
+                &values[offsets[i]],
                 &col.field_type,
                 Some(&self.loc),
                 &mut datum,
@@ -1044,23 +1083,25 @@ impl MemTableReader {
     }
 
     // go: memTableReader.getRowData L1
-    pub fn get_row_data(&self, handle: &Handle, value: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+    pub fn get_row_data(&mut self, handle: &Handle, value: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+        self.ensure_old_fmt();
+        let old = self.old_fmt.as_ref().expect("initialized above");
         if is_new_format(value) {
-            return self
+            return old
                 .rd
-                .decode_to_bytes(&self.col_ids, Some(handle), value, &[]);
+                .decode_to_bytes(&old.col_ids, Some(handle), value, &[]);
         }
-        let cut = cut_row_new(value, &self.col_ids)?;
+        let cut = cut_row_new(value, &old.col_ids)?;
         let mut values: Vec<Vec<u8>> = if cut.is_empty() {
-            vec![Vec::new(); self.col_ids.len()]
+            vec![Vec::new(); old.col_ids.len()]
         } else {
             cut.into_iter().map(|s| s.to_vec()).collect()
         };
         for col in &self.columns {
             let id = col.id;
-            let offset = self.col_ids[&id];
+            let offset = old.col_ids[&id];
             if self.table.is_common_handle {
-                for (i, &col_id) in self.pk_col_ids.iter().enumerate() {
+                for (i, &col_id) in old.pk_col_ids.iter().enumerate() {
                     if col_id == col.id
                         && !need_restored_data(&col.field_type)
                         && values[offset].is_empty()
@@ -1116,11 +1157,15 @@ impl MemTableReader {
 
 struct MemRowsIterForTable {
     kv_iter: TableCacheIter,
-    chk: Chunk,
+    /// Lazily allocated scratch chunk for multi-row batch predicate filtering or legacy `next()`.
+    /// Remains `None` for predicate-free `next_batch` and 1-row direct-into-`req` lookups (#1415).
+    chk: Option<Chunk>,
     datum_row: Vec<Datum>,
     eval_state: EvalState,
     selected: Vec<bool>,
     rpn: RpnState,
+    /// Tracks whether the direct-into-`req` single-row probe has already run on this iterator.
+    tried_single_row_direct: bool,
     reader: MemTableReader,
 }
 
@@ -1176,12 +1221,11 @@ impl MemRowsIter for MemRowsIterForTable {
         let has_conditions = !self.reader.conditions.is_empty();
         while let Some((key, value)) = self.kv_iter.next_entry() {
             let handle = decode_row_key(key)?;
-            self.chk.reset();
             if !is_new_format(value) {
                 let mut row = vec![Datum::default(); self.reader.columns.len()];
                 self.reader.decode_row_data(&handle, value, &mut row)?;
                 if has_conditions {
-                    let mut mr = mut_row_from_types(&self.reader.ret_field_types_val);
+                    let mut mr = mut_row_from_types(self.reader.ensure_ret_field_types_val());
                     mr.set_datums(&row);
                     let (matched, _) = eval_bool(
                         eval_ctx,
@@ -1195,10 +1239,14 @@ impl MemRowsIter for MemRowsIterForTable {
                 }
                 return Ok(Some(row));
             }
+            let chk = self
+                .chk
+                .get_or_insert_with(|| chunk::new(&self.reader.ret_field_types, 1, 1));
+            chk.reset();
             self.reader
                 .cd
-                .decode_to_chunk(value, 0, Some(&handle), &mut self.chk)?;
-            let row = self.chk.get_row(0);
+                .decode_to_chunk(value, 0, Some(&handle), chk)?;
+            let row = chk.get_row(0);
             if has_conditions {
                 let (matched, _) =
                     eval_bool(eval_ctx, &self.eval_state, &self.reader.conditions, row)?;
@@ -1206,8 +1254,11 @@ impl MemRowsIter for MemRowsIterForTable {
                     continue;
                 }
             }
-            let out = row
-                .get_datum_row_with_buffer(&self.reader.ret_field_types_val, &mut self.datum_row);
+            let ret_fts = self.reader.ensure_ret_field_types_val();
+            if self.datum_row.len() != ret_fts.len() {
+                self.datum_row.resize(ret_fts.len(), Datum::default());
+            }
+            let out = row.get_datum_row_with_buffer(ret_fts, &mut self.datum_row);
             return Ok(Some(out.to_vec()));
         }
         Ok(None)
@@ -1225,7 +1276,8 @@ impl MemRowsIter for MemRowsIterForTable {
         }
         let mut old_fmt_mr: Option<MutRow> = None;
         if self.reader.conditions.is_empty() {
-            // Predicate-free fast path: decode new-format rows directly into `req`.
+            // Predicate-free fast path: decode new-format rows directly into `req` with zero
+            // scratch chunk allocation.
             while req.num_rows() < batch_size {
                 let Some((key, value)) = self.kv_iter.next_entry() else {
                     break;
@@ -1238,9 +1290,8 @@ impl MemRowsIter for MemRowsIterForTable {
                     }
                     self.reader
                         .decode_row_data(&handle, value, &mut self.datum_row)?;
-                    let mr = old_fmt_mr.get_or_insert_with(|| {
-                        mut_row_from_types(&self.reader.ret_field_types_val)
-                    });
+                    let ret_fts = self.reader.ensure_ret_field_types_val();
+                    let mr = old_fmt_mr.get_or_insert_with(|| mut_row_from_types(ret_fts));
                     mr.set_datums(&self.datum_row);
                     req.append_row(mr.to_row());
                     continue;
@@ -1252,45 +1303,120 @@ impl MemRowsIter for MemRowsIterForTable {
             return Ok(true);
         }
 
-        // Batch-decode up to `min(batch_size - req.num_rows(), 1024)` new-format rows into
-        // `self.chk` and filter via `flush_filtered_chunk` (`vectorized_filter` for single
-        // conjunct, row-major `eval_bool_with_type_ctx` for >1 conjuncts), so even 100% pass
-        // rate never overflows `req` and old-format rows interleave in exact scan order
-        // (D16.1 Item 3, rs-native-opt).
         let tc = eval_ctx.type_ctx_ref();
+
+        // Single-row direct-into-`req` fast path (#1415): when `req` is empty and we are either
+        // probing the first candidate row or know exactly 1 candidate remains, decode directly
+        // into `req` and filter in place. For 1-row point lookups on wide tables (e.g. 147 cols),
+        // this eliminates both scratch chunk allocation and the 147-column `append_row` copy.
+        if req.num_rows() == 0
+            && batch_size > 0
+            && (!self.tried_single_row_direct || self.kv_iter.remaining_exact() == Some(1))
+        {
+            self.tried_single_row_direct = true;
+            let Some((key, value)) = self.kv_iter.next_entry() else {
+                return Ok(true);
+            };
+            let handle = decode_row_key(key)?;
+            if !is_new_format(value) {
+                if self.datum_row.len() != self.reader.columns.len() {
+                    self.datum_row
+                        .resize(self.reader.columns.len(), Datum::default());
+                }
+                self.reader
+                    .decode_row_data(&handle, value, &mut self.datum_row)?;
+                let ret_fts = self.reader.ensure_ret_field_types_val();
+                let mr = old_fmt_mr.get_or_insert_with(|| mut_row_from_types(ret_fts));
+                mr.set_datums(&self.datum_row);
+                let row = mr.to_row();
+                let (matched, _) = eval_bool_with_type_ctx(
+                    eval_ctx,
+                    &self.eval_state,
+                    &tc,
+                    &self.reader.conditions,
+                    row,
+                )?;
+                if matched {
+                    req.append_row(row);
+                }
+            } else {
+                self.reader
+                    .cd
+                    .decode_to_chunk(value, 0, Some(&handle), req)?;
+                let matched = if self.reader.conditions.len() == 1 {
+                    let sel_buf = std::mem::take(&mut self.selected);
+                    let sel = vectorized_filter(
+                        eval_ctx,
+                        &self.eval_state,
+                        &mut self.rpn,
+                        self.reader.enable_vectorized_expression,
+                        &self.reader.conditions,
+                        req,
+                        sel_buf,
+                    )?;
+                    let keep = sel.first().copied().unwrap_or(false);
+                    self.selected = sel;
+                    keep
+                } else {
+                    let (keep, _) = eval_bool_with_type_ctx(
+                        eval_ctx,
+                        &self.eval_state,
+                        &tc,
+                        &self.reader.conditions,
+                        req.get_row(0),
+                    )?;
+                    keep
+                };
+                if !matched {
+                    req.reset();
+                }
+            }
+            if self.kv_iter.remaining_exact() == Some(0) || req.num_rows() >= batch_size {
+                return Ok(true);
+            }
+        }
+
+        // Multi-row batch-decode into lazily allocated, right-sized `self.chk` and filter via
+        // `flush_filtered_chunk` (`vectorized_filter` for single conjunct, row-major
+        // `eval_bool_with_type_ctx` for >1 conjuncts), so even 100% pass rate never overflows
+        // `req` and old-format rows interleave in exact scan order (D16.1 Item 3 / #1415).
         let mut eof = false;
         while req.num_rows() < batch_size && !eof {
             let target = batch_size
                 .saturating_sub(req.num_rows())
                 .min(FILTER_BATCH_SIZE);
-            self.chk.reset();
-            while self.chk.num_rows() < target {
+            if let Some(ref mut chk) = self.chk {
+                chk.reset();
+            }
+            while self.chk.as_ref().map_or(0, Chunk::num_rows) < target {
+                let remaining_before = self.kv_iter.remaining_exact();
                 let Some((key, value)) = self.kv_iter.next_entry() else {
                     eof = true;
                     break;
                 };
                 let handle = decode_row_key(key)?;
                 if !is_new_format(value) {
-                    flush_filtered_chunk(
-                        eval_ctx,
-                        &self.eval_state,
-                        &tc,
-                        &mut self.rpn,
-                        self.reader.enable_vectorized_expression,
-                        &self.reader.conditions,
-                        &mut self.chk,
-                        &mut self.selected,
-                        req,
-                    )?;
+                    if let Some(ref mut chk) = self.chk {
+                        flush_filtered_chunk(
+                            eval_ctx,
+                            &self.eval_state,
+                            &tc,
+                            &mut self.rpn,
+                            self.reader.enable_vectorized_expression,
+                            &self.reader.conditions,
+                            chk,
+                            &mut self.selected,
+                            req,
+                        )?;
+                    }
                     if self.datum_row.len() != self.reader.columns.len() {
                         self.datum_row
                             .resize(self.reader.columns.len(), Datum::default());
                     }
                     self.reader
                         .decode_row_data(&handle, value, &mut self.datum_row)?;
-                    let mr = old_fmt_mr.get_or_insert_with(|| {
-                        mut_row_from_types(&self.reader.ret_field_types_val)
-                    });
+                    let ret_fts = self.reader.ensure_ret_field_types_val();
+                    let mr = old_fmt_mr.get_or_insert_with(|| mut_row_from_types(ret_fts));
                     mr.set_datums(&self.datum_row);
                     let row = mr.to_row();
                     let (matched, _) = eval_bool_with_type_ctx(
@@ -1305,21 +1431,32 @@ impl MemRowsIter for MemRowsIterForTable {
                     }
                     break;
                 }
+                let chk = self.chk.get_or_insert_with(|| {
+                    // Size scratch chunk to known remaining candidate count (including current row)
+                    // capped by `FILTER_BATCH_SIZE`, avoiding a 1024-row allocation for small lookups.
+                    let cap = match remaining_before {
+                        Some(rem) => rem.clamp(1, FILTER_BATCH_SIZE),
+                        None => FILTER_BATCH_SIZE,
+                    };
+                    chunk::new(&self.reader.ret_field_types, cap, cap)
+                });
                 self.reader
                     .cd
-                    .decode_to_chunk(value, 0, Some(&handle), &mut self.chk)?;
+                    .decode_to_chunk(value, 0, Some(&handle), chk)?;
             }
-            flush_filtered_chunk(
-                eval_ctx,
-                &self.eval_state,
-                &tc,
-                &mut self.rpn,
-                self.reader.enable_vectorized_expression,
-                &self.reader.conditions,
-                &mut self.chk,
-                &mut self.selected,
-                req,
-            )?;
+            if let Some(ref mut chk) = self.chk {
+                flush_filtered_chunk(
+                    eval_ctx,
+                    &self.eval_state,
+                    &tc,
+                    &mut self.rpn,
+                    self.reader.enable_vectorized_expression,
+                    &self.reader.conditions,
+                    chk,
+                    &mut self.selected,
+                    req,
+                )?;
+            }
         }
         Ok(true)
     }
@@ -1339,7 +1476,6 @@ pub struct MemIndexLookUpReader {
     table: TableRef,
     conditions: Vec<ExprRef>,
     ret_field_types: Vec<Arc<FieldType>>,
-    ret_field_types_val: Vec<FieldType>,
     schema: Schema,
     idx_reader: MemIndexReader,
     grouped_kv_ranges: Vec<KvRangesWithPhysicalTblID>,
@@ -1357,10 +1493,9 @@ pub(crate) fn build_mem_index_look_up_reader(
     let table = Arc::clone(idx_lookup.table.as_ref().expect("IndexLookUp table"));
     let idx_cols_len = idx_lookup.index.columns.as_deref().map_or(0, |c| c.len());
     let ret_field_types = exec::ret_types(us).to_vec();
-    let ret_field_types_val: Vec<FieldType> =
-        ret_field_types.iter().map(|ft| (**ft).clone()).collect();
     // Note: Go leaves memIdxReader.desc = false (zero value of compareExec) so handles are read
     // in ascending index order and then tblKVRanges is reversed when m.desc is true.
+    // `mem_idx_reader` only runs `get_mem_rows_handle()`, so `ret_field_types_val` stays empty (#1415).
     let mem_idx_reader = MemIndexReader {
         stmt_ctx: Arc::clone(&us.stmt_ctx),
         loc: Arc::clone(&us.loc),
@@ -1369,7 +1504,7 @@ pub(crate) fn build_mem_index_look_up_reader(
         kv_ranges: Vec::new(),
         conditions: Vec::new(),
         added_rows: Vec::new(),
-        ret_field_types_val: ret_field_types_val.clone(),
+        ret_field_types_val: Vec::new(),
         output_offset: vec![idx_cols_len],
         cache_table: us.cache_table.as_ref().map(Arc::clone),
         keep_order: false,
@@ -1386,7 +1521,6 @@ pub(crate) fn build_mem_index_look_up_reader(
         table,
         conditions: us.conditions.clone(),
         ret_field_types,
-        ret_field_types_val,
         schema: us.schema(),
         idx_reader: mem_idx_reader,
         grouped_kv_ranges: idx_lookup.grouped_kv_ranges.clone(),
@@ -1523,36 +1657,26 @@ impl MemIndexLookUpReader {
         }
 
         let tbl_meta = Arc::clone(self.table.meta());
-        let (col_ids, pk_col_ids, rd) = build_col_id_and_byte_decoder(
-            &self.expr_ctx,
-            &self.stmt_ctx,
-            &self.loc,
-            &tbl_meta,
-            &self.columns,
-        );
         let cd = new_row_decoder(
             &self.expr_ctx,
             Arc::clone(&self.loc),
             &self.schema,
             &tbl_meta,
         );
-        let offsets: Vec<usize> = self.columns.iter().map(|c| col_ids[&c.id]).collect();
         let mem_tbl_reader = MemTableReader {
+            expr_ctx: self.expr_ctx,
             stmt_ctx: Arc::clone(&self.stmt_ctx),
             loc: Arc::clone(&self.loc),
             table: tbl_meta,
             columns: self.columns,
             kv_ranges: Vec::new(),
             conditions: self.conditions,
-            added_rows: Vec::with_capacity(cache_indices.len()),
+            added_rows: Vec::new(),
             ret_field_types: self.ret_field_types,
-            ret_field_types_val: self.ret_field_types_val,
-            col_ids,
-            rd,
+            ret_field_types_val: Vec::new(),
+            old_fmt: None,
             cd,
-            pk_col_ids,
             cache_table: self.cache_table,
-            offsets,
             keep_order: self.keep_order,
             compare_exec: self.compare_exec,
             enable_vectorized_expression: self.enable_vectorized_expression,

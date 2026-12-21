@@ -97,6 +97,13 @@ impl ElemBuf {
         let n = src.len().min(self.len);
         self.b[..n].copy_from_slice(&src[..n]);
     }
+
+    /// Zeros the active element bytes when recycling a column across statements.
+    // glue: clear scratch elemBuf bytes on cross-query chunk reuse
+    #[inline]
+    pub(crate) fn clear_bytes(&mut self) {
+        self.b[..self.len].fill(0);
+    }
 }
 
 /// `dst = append(dst[:0], src...)` for an `elemBuf` (`CopyConstruct`).
@@ -394,6 +401,31 @@ impl Column {
             self.offsets.push_i64(0);
         }
         self.data.reslice(0);
+    }
+
+    /// Resets the column for cross-statement reuse, also clearing `elem_buf` bytes so no
+    /// prior statement's data can leak under NULL cells.
+    // glue: cross-query column reset for per-connection chunk reuse
+    #[inline]
+    pub(crate) fn reset_for_reuse(&mut self) {
+        self.reset();
+        if let Some(eb) = &mut self.elem_buf {
+            eb.clear_bytes();
+        }
+    }
+
+    /// Underlying `data` buffer capacity in bytes (used to cap cross-query chunk reuse).
+    // glue: cap(col.data) check matching Go chunk.MaxCachedLen
+    #[inline]
+    pub(crate) fn data_cap(&self) -> usize {
+        self.data.cap()
+    }
+
+    /// Underlying `offsets` buffer capacity in elements (used to cap cross-query chunk reuse).
+    // glue: cap(col.offsets) bound for cross-query chunk reuse
+    #[inline]
+    pub(crate) fn offsets_cap(&self) -> usize {
+        self.offsets.cap()
     }
 
     /// IsNull returns if this row is null.

@@ -195,6 +195,15 @@ impl ExecStmtResult {
         Ok(rs.new_chunk(None))
     }
 
+    /// Reuses `cached` if compatible with this record set's top-level executor, otherwise
+    /// allocates a fresh chunk (#1415).
+    // glue: delegation to RecordSet::reuse_or_new_chunk
+    pub fn reuse_or_new_chunk(&self, cached: &mut Option<Chunk>) -> Result<Chunk, Error> {
+        let slot = self.slot.lock();
+        let rs = slot.as_ref().ok_or_else(closed_error)?;
+        Ok(rs.reuse_or_new_chunk(cached))
+    }
+
     // go: execStmtResult.Finish L1
     pub async fn finish(&mut self, se: &mut Session) -> Result<(), Error> {
         if !self.is_current(se) {

@@ -49,6 +49,11 @@ impl ResultSet {
         self.rs()?.new_chunk()
     }
 
+    // glue: per-connection result chunk reuse (#1415)
+    pub fn reuse_or_new_chunk(&mut self, cached: &mut Option<Chunk>) -> Result<Chunk, Error> {
+        self.rs()?.reuse_or_new_chunk(cached)
+    }
+
     // go: tidbResultSet.Next L1
     pub async fn next(&mut self, se: &mut Session, req: &mut Chunk) -> Result<(), Error> {
         self.rs()?.next(se, req).await

@@ -2127,6 +2127,11 @@ impl driver::ResultSet for crate::resultset::ResultSet {
         crate::resultset::ResultSet::new_chunk(self)
     }
 
+    // glue: driver::ResultSet bridge for crate::resultset::ResultSet::reuse_or_new_chunk
+    fn reuse_or_new_chunk(&mut self, cached: &mut Option<Chunk>) -> Result<Chunk, Error> {
+        crate::resultset::ResultSet::reuse_or_new_chunk(self, cached)
+    }
+
     // glue: driver::ResultSet bridge for crate::resultset::ResultSet::next
     async fn next(&mut self, ctx: &mut dyn QueryCtx, req: &mut Chunk) -> Result<(), Error> {
         let se = ctx.as_tidb_session_mut().ok_or_else(|| {
