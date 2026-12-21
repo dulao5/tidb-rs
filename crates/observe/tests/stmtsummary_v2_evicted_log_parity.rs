@@ -181,4 +181,42 @@ fn evicted_row_persist_emits_exact_go_warn_and_drops_from_disk() {
             "[WARN] [logger.rs:<LINE>] [\"failed to marshal statement summary\"] [error=\"json: error calling MarshalJSON for type time.Time: Time.MarshalJSON: year outside of range [0,9999]\"]"
         ]
     );
+
+    // 3. When `clear_internal()` empties the LRU while `evicted.count() > 0`, Go skips `persist`
+    //    entirely (`stmtsummary.go:325,382`), writing nothing and logging no marshal WARN.
+    let log_path_2 = dir.path().join("tidb-statements-empty-lru.log");
+    let stmt_cfg_2 = StmtLogConfig {
+        filename: log_path_2.to_string_lossy().into_owned(),
+        file_max_size: 64,
+        file_max_days: 3,
+        file_max_backups: 0,
+    };
+    let ss2 = StmtSummary::new_on(rt.handle(), &stmt_cfg_2).unwrap();
+    ss2.set_max_stmt_count(2).unwrap();
+    for digest in ["int1", "int2", "int3"] {
+        let lazy = StaticLazyInfo {
+            sql: format!("select '{digest}'"),
+            plan_digest: format!("plan_{digest}"),
+        };
+        let mut info = make_exec_info(digest, &sc, &lazy);
+        info.is_internal = true;
+        ss2.add(&info);
+    }
+    ss2.clear_internal();
+    rt.block_on(ss2.close_async());
+
+    let persisted_2 = fs::read_to_string(&log_path_2).unwrap_or_default();
+    assert!(
+        persisted_2.is_empty(),
+        "empty LRU after clear_internal must write nothing, got: {persisted_2}"
+    );
+    let log_output_2 = String::from_utf8(log_sink.take()).unwrap();
+    let warn_lines_2: Vec<&str> = log_output_2
+        .lines()
+        .filter(|l| l.contains("failed to marshal statement summary"))
+        .collect();
+    assert!(
+        warn_lines_2.is_empty(),
+        "empty LRU after clear_internal must not emit marshal WARN, got: {warn_lines_2:?}"
+    );
 }

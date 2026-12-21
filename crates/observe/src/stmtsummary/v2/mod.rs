@@ -445,7 +445,7 @@ impl StmtSummary {
             &info.digest,
             &info.prev_sql_digest,
             &info.plan_digest,
-            "",
+            &info.resource_group_name,
         );
 
         let record = {
@@ -817,9 +817,9 @@ impl StmtWindow {
         Self::bind_on_evict(&mut self.lru, &self.evicted);
     }
 
-    // glue: checks whether the window has live or evicted entries to persist
+    // glue: checks whether the window has live LRU entries to persist (Go `stmtsummary.go:325,382`: `lru.Size() > 0`)
     fn has_data(&self) -> bool {
-        self.lru.size() > 0 || self.evicted.count() > 0
+        self.lru.size() > 0
     }
 
     // glue: converts owned window to PersistWindow and forwards to storage.persist

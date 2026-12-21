@@ -491,3 +491,78 @@ fn evicted_row_first_seen_wraparound_matches_go_v858_go_bug_kept() {
         assert!(!dec.digest.is_empty());
     }
 }
+
+#[test]
+fn add_separates_same_digest_by_resource_group_name() {
+    let (ss, _storage) = StmtSummary::new_for_test(10);
+    let sc = new_test_stmt_ctx();
+
+    let mut rg_info = generate_stmt_exec_info_for_test("same-digest", &sc);
+    rg_info.resource_group_name = "rg1423".to_owned();
+    ss.add(&rg_info);
+
+    let mut default_info = generate_stmt_exec_info_for_test("same-digest", &sc);
+    default_info.resource_group_name = "default".to_owned();
+    ss.add(&default_info);
+    ss.add(&default_info);
+
+    let (_begin, records, _evicted) = ss.snapshot_window();
+    assert_eq!(
+        records.len(),
+        2,
+        "same digest under two resource groups must produce 2 distinct records"
+    );
+    let mut got: Vec<(String, i64)> = records
+        .iter()
+        .map(|r| {
+            let g = r.lock();
+            (g.resource_group_name.clone(), g.exec_count)
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![("default".to_owned(), 2), ("rg1423".to_owned(), 1)]
+    );
+}
+
+#[test]
+fn clear_internal_leaving_only_evicted_skips_persist_on_flush_and_rotate() {
+    let (ss, storage) = StmtSummary::new_for_test(2);
+    let sc = new_test_stmt_ctx();
+
+    // Insert 3 internal queries so one is evicted while 2 remain in LRU.
+    for d in ["int1", "int2", "int3"] {
+        let mut info = generate_stmt_exec_info_for_test(d, &sc);
+        info.is_internal = true;
+        ss.add(&info);
+    }
+    ss.clear_internal();
+
+    // LRU is now empty while evicted.count() == 1.
+    let (_begin, records, evicted) = ss.snapshot_window();
+    assert_eq!(records.len(), 0);
+    assert_eq!(evicted.count(), 1);
+
+    // Go only persists when `lru.Size() > 0` (`stmtsummary.go:325,382`).
+    ss.rotate_for_test(gotime::unix(1_700_000_000, 0));
+    assert!(
+        storage.windows.lock().is_empty(),
+        "rotate must not persist when LRU is empty even if evicted.count() > 0"
+    );
+
+    // Repeat the same state and check flush().
+    ss.set_max_stmt_count(2).unwrap();
+    for d in ["int4", "int5", "int6"] {
+        let mut info = generate_stmt_exec_info_for_test(d, &sc);
+        info.is_internal = true;
+        ss.add(&info);
+    }
+    ss.clear_internal();
+    ss.flush();
+    assert!(
+        storage.windows.lock().is_empty(),
+        "flush must not persist when LRU is empty even if evicted.count() > 0"
+    );
+    assert_eq!(storage.sync_calls.load(Ordering::SeqCst), 1);
+}
