@@ -929,16 +929,49 @@ async fn d132_s1_lru_eviction_copy_cache_and_mem_quota_hook() {
         "mem_usage must return to exact 0 even when compiled_id was populated after insert"
     );
 
-    // Global `SET GLOBAL tidb_mem_quota_binding_cache` hook updates Domain's BindInfoCache + metric.
+    // Global `SET GLOBAL tidb_mem_quota_binding_cache` sysvar hook updates MemQuotaBindingCache,
+    // Domain's BindInfoCache capacity, and the binding_cache_mem_limit metric.
     let mvcc = Arc::new(common::MvccStore::default());
     let domain = Arc::new(new_domain_with_lease(
         Arc::clone(&mvcc) as Arc<dyn tidb_kv::kv::Storage>,
         Duration::from_secs(45),
     ));
     let new_cap = 128 * 1024;
-    tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
-        .store(new_cap, std::sync::atomic::Ordering::SeqCst);
-    tidb_sessionctx::variable::tidb_vars::notify_binding_cache_capacity_changed(new_cap);
+    let sv = tidb_sessionctx::variable::get_sys_var("tidb_mem_quota_binding_cache")
+        .expect("tidb_mem_quota_binding_cache sysvar");
+    let set_global = sv.set_global.expect("set_global hook");
+    struct NoopGlobals;
+    impl tidb_sessionctx::variable::session::GlobalVarAccessor for NoopGlobals {
+        fn get_global_sys_var(&self, _: &str) -> Result<String, tidb_base::Error> {
+            Ok(String::new())
+        }
+        fn set_global_sys_var_only(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn get_tidb_table_value(&self, _: &str) -> Result<String, tidb_base::Error> {
+            Ok(String::new())
+        }
+        fn set_tidb_table_value(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+    }
+    let mut vars = tidb_sessionctx::variable::session::SessionVars::new(Box::new(NoopGlobals));
+    set_global(&mut vars, &new_cap.to_string()).unwrap();
+    assert_eq!(
+        tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
+            .load(std::sync::atomic::Ordering::SeqCst),
+        new_cap
+    );
     assert_eq!(domain.bind_info_cache().get_mem_capacity(), new_cap);
     assert_eq!(tidb_metrics::binding_cache_mem_limit(), new_cap as f64);
     domain.close().await;
