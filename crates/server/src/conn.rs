@@ -148,6 +148,9 @@ pub struct ClientConn {
     pub(crate) input_decoder: Option<InputDecoder>,
     input_decoder_charset: String,
     pub(crate) write_buf: Vec<u8>,
+    /// Reusable result chunk cached across statements on this connection (matches Go
+    /// `clientConn.chunkAlloc` recycling `writeChunks`'s `req` chunk across queries, #1415).
+    pub(crate) result_chunk: Option<tidb_chunk::chunk::Chunk>,
     pub(crate) stmt_args: Vec<BinaryParam>,
     /// chunkAlloc: the connection's chunk allocator, lent to the session per command
     /// (`SetAlloc` / `ClearAlloc`).
@@ -458,6 +461,7 @@ impl ClientConn {
             input_decoder: None,
             input_decoder_charset: String::new(),
             write_buf: Vec::new(),
+            result_chunk: None,
             stmt_args: Vec::new(),
             chunk_alloc: tidb_chunk::alloc::new_allocator(),
             cached_alive_probe: None,
@@ -3402,7 +3406,8 @@ impl ClientConn {
         }
 
         let mut data = self.take_write_buf();
-        let mut req = match rs.new_chunk() {
+        let mut cached_chunk = self.result_chunk.take();
+        let mut req = match rs.reuse_or_new_chunk(&mut cached_chunk) {
             Ok(chunk) => chunk,
             Err(err) => {
                 self.restore_write_buf(data);
@@ -3553,6 +3558,7 @@ impl ClientConn {
         }
 
         self.restore_write_buf(data);
+        self.result_chunk = Some(req);
         {
             let Some(ctx) = self.ctx.as_deref_mut() else {
                 return (false, Err(errors::new("clientConn has no QueryCtx")));

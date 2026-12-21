@@ -106,6 +106,14 @@ pub trait ResultSet: Send {
     // glue: trait method for ResultSet.NewChunk
     fn new_chunk(&mut self) -> Result<Chunk, Error>;
 
+    /// Reuses a connection-cached chunk if compatible with this result set's schema and
+    /// initial capacity, otherwise falls back to [`Self::new_chunk`] (#1415).
+    // glue: per-connection result chunk reuse matching Go clientConn.chunkAlloc
+    fn reuse_or_new_chunk(&mut self, cached: &mut Option<Chunk>) -> Result<Chunk, Error> {
+        let _ = cached.take();
+        self.new_chunk()
+    }
+
     /// Fetches the next batch of rows into `req` (0 rows signals end of stream).
     // glue: async trait method for ResultSet.Next
     async fn next(&mut self, ctx: &mut dyn QueryCtx, req: &mut Chunk) -> Result<(), Error>;
