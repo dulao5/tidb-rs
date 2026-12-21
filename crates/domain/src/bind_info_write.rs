@@ -1,17 +1,21 @@
 //! go-file: pkg/bindinfo/global_handle.go
 //!
-//! Control-plane direct-KV pessimistic write engine for `mysql.bind_info` (`D13.2` Slice 4a,
+//! Control-plane direct-KV pessimistic write engine for `mysql.bind_info` (`D13.2` Slice 4,
 //! Decision 1B, `specs/D13.2-sql-binding/spec.md` §1.4).
 //!
-//! Provides dynamic `mysql.bind_info` schema validation (`BindInfoWriteSchema`), byte-exact
-//! RowCodec v1 + `sql_index(original_sql(N1), default_db(N2))` + `time_index(update_time)` KV
-//! encoding with UTC `TIMESTAMP(3)` sub-ms truncation, fail-closed `LockBindInfoSQL` pessimistic
-//! locking, and `run_pessimistic_bind_txn` with authoritative meta `TableInfo` verification.
+//! Serializes all cluster-wide global binding mutations (both Go TiDB and `tidb-rs` nodes) using
+//! TiKV pessimistic row locks on the builtin `LockBindInfoSQL` sentinel row(s)
+//! (`original_sql = 'builtin_pseudo_sql_for_bind_lock'`), followed by a post-lock fresh PD TSO
+//! current-read scan, pessimistic locking of all target record keys, atomic maintenance of
+//! `record` + `sql_index(original_sql(N1), default_db(N2))` + `time_index(update_time)`,
+//! pre-commit `TableInfo` JSON schema-change verification, and `RowIdAllocator` meta ID allocation.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use parking_lot::Mutex;
 use tidb_base::Error;
 use tidb_base::gostd::time::{from_system_time, utc};
 use tidb_base::mysql::TypeTimestamp;
@@ -19,15 +23,17 @@ use tidb_infoschema::InfoCache;
 use tidb_infoschema::infoschema_v2::Ctx;
 use tidb_kv::key::{Handle, IntHandle, Key};
 use tidb_model::{ColumnInfo, IndexInfo, StatePublic, TableInfo};
+use tidb_parser::digest_normalized;
 use tidb_parser::model::CIStr;
+use tidb_sessionctx::context::SqlBindingEntry;
 pub use tidb_store::bind_info::{BindInfoStore, BindInfoTxnError, BindInfoWriteTxn};
 use tidb_tablecodec::tablecodec as tc;
 use tidb_types::datum::{Datum, new_collation_string_datum, new_time_datum};
 use tidb_types::time::{Time, from_date, from_go_time, new_time};
 
 use crate::bind_info::{
-    BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK, BindInfoCols, BindInfoRow, decode_record_datums,
-    handle_col_ids,
+    BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK, BindInfoCols, BindInfoRow, compare_time,
+    decode_record_datums, handle_col_ids,
 };
 
 /// Maximum retries for retryable TiKV conflicts / schema changes during a `mysql.bind_info` write txn.
@@ -128,6 +134,15 @@ impl BindInfoWriteSchema {
         let source = find_pub_col("source")?;
         let sql_digest = find_pub_col("sql_digest")?;
         let plan_digest = find_pub_col("plan_digest")?;
+
+        // Fail closed if any additional column exists (e.g. added by a future schema upgrade) that
+        // our RowCodec v1 encoder would silently omit.
+        if cols.len() != 11 {
+            return Err(tidb_base::errors::new(format!(
+                "mysql.bind_info has {} columns (expected exactly 11)",
+                cols.len()
+            )));
+        }
 
         let indices = tbl.indices.as_deref().unwrap_or(&[]);
         let find_sec_idx = |name: &str, expected_cols: &[&str]| -> Result<IndexInfo, Error> {
@@ -572,6 +587,60 @@ pub async fn lock_bind_info_table(
     Ok(())
 }
 
+/// Node-local queue of global SQL bindings whose plan optimization failed, drained periodically
+/// by `Domain::drop_invalid_global_binding` (`pkg/bindinfo/global_handle.go:465-498`).
+#[derive(Default)]
+pub struct InvalidBindingCache {
+    m: Mutex<HashMap<String, Arc<SqlBindingEntry>>>,
+}
+
+/// Creates a new [`InvalidBindingCache`] (Go `pkg/bindinfo/global_handle.go:471`).
+// go: pkg/bindinfo/global_handle.go newInvalidBindingCache L1
+pub fn new_invalid_binding_cache() -> InvalidBindingCache {
+    InvalidBindingCache::default()
+}
+
+impl InvalidBindingCache {
+    /// Adds an invalid global binding keyed by `sql_digest` (`pkg/bindinfo/global_handle.go:477`).
+    // go: pkg/bindinfo/global_handle.go invalidBindingCache.add L1
+    pub fn add(&self, binding: Arc<SqlBindingEntry>) {
+        self.m.lock().insert(binding.sql_digest.clone(), binding);
+    }
+
+    /// Returns all currently queued invalid global bindings (`pkg/bindinfo/global_handle.go:483`).
+    // go: pkg/bindinfo/global_handle.go invalidBindingCache.getAll L1
+    pub fn get_all(&self) -> Vec<Arc<SqlBindingEntry>> {
+        self.m.lock().values().map(Arc::clone).collect()
+    }
+
+    /// Clears the invalid binding queue (`pkg/bindinfo/global_handle.go:493`).
+    // go: pkg/bindinfo/global_handle.go invalidBindingCache.reset L1
+    pub fn reset(&self) {
+        self.m.lock().clear();
+    }
+
+    /// Atomically drains and returns all queued invalid global bindings without losing concurrent
+    /// additions between `get_all` and `reset`.
+    // glue: atomic drain of InvalidBindingCache for DropInvalidGlobalBinding
+    pub fn take_all(&self) -> Vec<Arc<SqlBindingEntry>> {
+        self.m.lock().drain().map(|(_, v)| v).collect()
+    }
+
+    /// Returns `true` if no invalid bindings are queued.
+    // glue: fast emptiness check for background loop
+    pub fn is_empty(&self) -> bool {
+        self.m.lock().is_empty()
+    }
+}
+
+/// Executes a pessimistic `mysql.bind_info` write closure under `LockBindInfoSQL`, authoritative
+/// meta `TableInfo` verification, automatic rollback on error, and bounded whole-closure retry on
+/// [`BindInfoTxnError::Retryable`].
+///
+/// Note on retry scope vs Go `callWithSCtx`: Go retries individual pessimistic DML statements on
+/// write conflict rather than the whole closure, whereas here we retry the whole closure on
+/// `Retryable`. Because every writer acquires `LockBindInfoSQL` before scanning or mutating any
+/// rows and rolls back cleanly on retry, whole-closure retry is intentional and idempotent.
 // glue: execute a pessimistic mysql.bind_info write closure with lock + schema check + retry + rollback
 pub async fn run_pessimistic_bind_txn<T, F, Fut>(
     store: &Arc<dyn BindInfoStore>,
@@ -671,4 +740,548 @@ where
     Err(last_err.unwrap_or_else(|| {
         tidb_base::errors::new("mysql.bind_info write transaction exceeded max retries")
     }))
+}
+
+/// Inserts global SQL bindings into `mysql.bind_info` under `LockBindInfoSQL`, soft-deleting any
+/// existing rows with the same `original_sql` and `update_time < now` (matching Go
+/// `globalBindingHandle.CreateGlobalBinding`, `pkg/bindinfo/global_handle.go:277-350`).
+///
+/// Caller is responsible for running `prepareHints` before calling and reloading the local cache
+/// afterward (see `Domain::create_global_binding`).
+// go: pkg/bindinfo/global_handle.go globalBindingHandle.CreateGlobalBinding L2 (direct KV pessimistic write replacing Go internal SQL; prepareHints runs in S5 caller)
+pub async fn create_global_binding_in_storage(
+    store: &Arc<dyn BindInfoStore>,
+    info_cache: &InfoCache,
+    bindings: &[GlobalBindingSpec],
+    clock: &(dyn Fn() -> SystemTime + Send + Sync),
+) -> Result<(), Error> {
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    let store_ref = Arc::clone(store);
+    run_pessimistic_bind_txn(store, info_cache, |schema, mut txn| {
+        let store_ref = Arc::clone(&store_ref);
+        async move {
+            let cols = match BindInfoCols::resolve(&schema.tbl) {
+                Ok(c) => c,
+                Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+            };
+            let col_types = cols.col_types();
+            let handle_cols = handle_col_ids(&schema.tbl);
+            // Overlay of rows modified or inserted earlier within this same transaction so
+            // multi-binding batches observe intra-txn writes in exact SQL order.
+            let mut in_txn_rows: BTreeMap<i64, BindInfoRow> = BTreeMap::new();
+            let mut locked_handles: HashSet<i64> = HashSet::new();
+
+            for spec in bindings {
+                let now = utc_timestamp3_from_system_time(clock());
+                let (idx_start, idx_end) = match sql_index_prefix_range(&schema, &spec.original_sql)
+                {
+                    Ok(r) => r,
+                    Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+                };
+                let idx_pairs = match txn.current_read_scan(idx_start, idx_end).await {
+                    Ok(p) => p,
+                    Err(e) => return Err((e, Some(txn))),
+                };
+
+                // Collect candidate rows matching `original_sql` from both storage (`ts_r`) and
+                // intra-txn overlay.
+                let mut candidates: BTreeMap<i64, BindInfoRow> = BTreeMap::new();
+                for (ik, iv) in idx_pairs {
+                    let handle = match tc::decode_index_handle(&ik, &iv, 2) {
+                        Ok(Some(Handle::Int(IntHandle(id)))) => id,
+                        Ok(_) => continue,
+                        Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+                    };
+                    if let Some(overlay_row) = in_txn_rows.get(&handle) {
+                        if overlay_row.original_sql == spec.original_sql {
+                            candidates.insert(handle, overlay_row.clone());
+                        }
+                        continue;
+                    }
+                    let rec_key = tc::encode_row_key_with_handle(
+                        schema.tbl.id,
+                        &Handle::Int(IntHandle(handle)),
+                    )
+                    .0;
+                    let rec_val = match txn.current_read_get(rec_key.clone()).await {
+                        Ok(Some(v)) => v,
+                        Ok(None) => continue,
+                        Err(e) => return Err((e, Some(txn))),
+                    };
+                    let (_, row) = match decode_record_row_utc(
+                        &schema,
+                        &cols,
+                        &col_types,
+                        &handle_cols,
+                        &rec_key,
+                        &rec_val,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+                    };
+                    if row.original_sql == spec.original_sql {
+                        candidates.insert(handle, row);
+                    }
+                }
+                for (&handle, overlay_row) in &in_txn_rows {
+                    if overlay_row.original_sql == spec.original_sql {
+                        candidates.insert(handle, overlay_row.clone());
+                    }
+                }
+
+                // Match Go `UPDATE mysql.bind_info SET status = 'deleted', update_time = now
+                // WHERE original_sql = %? AND update_time < now`.
+                let to_update: Vec<(i64, BindInfoRow)> = candidates
+                    .into_iter()
+                    .filter(|(_, row)| compare_time(&row.update_time, &now) == CmpOrdering::Less)
+                    .collect();
+
+                let keys_to_lock: Vec<Vec<u8>> = to_update
+                    .iter()
+                    .filter(|(id, _)| !locked_handles.contains(id))
+                    .map(|(id, _)| {
+                        tc::encode_row_key_with_handle(schema.tbl.id, &Handle::Int(IntHandle(*id)))
+                            .0
+                    })
+                    .collect();
+                if !keys_to_lock.is_empty() {
+                    if let Err(e) = txn.lock_keys(keys_to_lock).await {
+                        return Err((e, Some(txn)));
+                    }
+                    for (id, _) in &to_update {
+                        locked_handles.insert(*id);
+                    }
+                }
+
+                for (row_id, mut row) in to_update {
+                    let (old_time_key, _) = match encode_time_index_kv(&schema, &row, row_id) {
+                        Ok(kv) => kv,
+                        Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+                    };
+                    row.status = BINDING_STATUS_DELETED.to_owned();
+                    row.update_time = now;
+                    let (rec_key, rec_val) = match encode_bind_info_record(&schema, &row, row_id) {
+                        Ok(kv) => kv,
+                        Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+                    };
+                    let (new_time_key, new_time_val) =
+                        match encode_time_index_kv(&schema, &row, row_id) {
+                            Ok(kv) => kv,
+                            Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+                        };
+                    if let Err(e) = txn.put(rec_key, rec_val).await {
+                        return Err((e, Some(txn)));
+                    }
+                    if old_time_key != new_time_key
+                        && let Err(e) = txn.delete(old_time_key).await
+                    {
+                        return Err((e, Some(txn)));
+                    }
+                    if let Err(e) = txn.put(new_time_key, new_time_val).await {
+                        return Err((e, Some(txn)));
+                    }
+                    in_txn_rows.insert(row_id, row);
+                }
+
+                // Allocate new `_tidb_rowid` via shared `RowIdAllocator` counter and insert row +
+                // `sql_index` + `time_index`.
+                let (_, new_row_id) = match store_ref
+                    .alloc_row_ids(
+                        schema.db_id,
+                        schema.tbl.id,
+                        1,
+                        schema.tbl.auto_id_cache,
+                        schema.tbl.version,
+                    )
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+                };
+
+                let new_row = BindInfoRow {
+                    original_sql: spec.original_sql.clone(),
+                    bind_sql: spec.bind_sql.clone(),
+                    default_db: spec.default_db.to_lowercase(),
+                    status: if spec.status.is_empty() {
+                        BINDING_STATUS_ENABLED.to_owned()
+                    } else {
+                        spec.status.clone()
+                    },
+                    create_time: now,
+                    update_time: now,
+                    charset: spec.charset.clone(),
+                    collation: spec.collation.clone(),
+                    source: if spec.source.is_empty() {
+                        "manual".to_owned()
+                    } else {
+                        spec.source.clone()
+                    },
+                    sql_digest: if spec.sql_digest.is_empty() {
+                        digest_normalized(&spec.original_sql).string().to_owned()
+                    } else {
+                        spec.sql_digest.clone()
+                    },
+                    plan_digest: spec.plan_digest.clone(),
+                };
+                let (rec_key, rec_val) =
+                    match encode_bind_info_record(&schema, &new_row, new_row_id) {
+                        Ok(kv) => kv,
+                        Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+                    };
+                let (sql_idx_key, sql_idx_val) =
+                    match encode_sql_index_kv(&schema, &new_row, new_row_id) {
+                        Ok(kv) => kv,
+                        Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+                    };
+                let (time_idx_key, time_idx_val) =
+                    match encode_time_index_kv(&schema, &new_row, new_row_id) {
+                        Ok(kv) => kv,
+                        Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+                    };
+
+                if let Err(e) = txn.insert(rec_key, rec_val).await {
+                    return Err((e, Some(txn)));
+                }
+                if let Err(e) = txn.insert(sql_idx_key, sql_idx_val).await {
+                    return Err((e, Some(txn)));
+                }
+                if let Err(e) = txn.insert(time_idx_key, time_idx_val).await {
+                    return Err((e, Some(txn)));
+                }
+                locked_handles.insert(new_row_id);
+                in_txn_rows.insert(new_row_id, new_row);
+            }
+
+            Ok(((), txn))
+        }
+    })
+    .await
+}
+
+/// Soft-deletes all non-deleted rows matching `sql_digests` (`status = 'deleted', update_time = now`)
+/// under `LockBindInfoSQL`, returning the total number of affected rows (Go
+/// `globalBindingHandle.dropGlobalBinding`, `pkg/bindinfo/global_handle.go:353-382`).
+// go: pkg/bindinfo/global_handle.go globalBindingHandle.dropGlobalBinding L1
+pub async fn drop_global_binding_in_storage(
+    store: &Arc<dyn BindInfoStore>,
+    info_cache: &InfoCache,
+    sql_digests: &[String],
+    clock: &(dyn Fn() -> SystemTime + Send + Sync),
+) -> Result<u64, Error> {
+    if sql_digests.is_empty() {
+        return Ok(0);
+    }
+    run_pessimistic_bind_txn(store, info_cache, |schema, mut txn| async move {
+        let cols = match BindInfoCols::resolve(&schema.tbl) {
+            Ok(c) => c,
+            Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+        };
+        let col_types = cols.col_types();
+        let handle_cols = handle_col_ids(&schema.tbl);
+
+        // `sql_digest` has no secondary index: scan all record rows once at post-lock `ts_r`.
+        let rec_start = tc::gen_table_record_prefix(schema.tbl.id);
+        let rec_end = rec_start.prefix_next();
+        let rec_pairs = match txn.current_read_scan(rec_start.0, rec_end.0).await {
+            Ok(p) => p,
+            Err(e) => return Err((e, Some(txn))),
+        };
+        let mut all_rows: BTreeMap<i64, BindInfoRow> = BTreeMap::new();
+        for (rk, rv) in rec_pairs {
+            if !tc::is_record_key(&rk) {
+                continue;
+            }
+            let (id, row) =
+                match decode_record_row_utc(&schema, &cols, &col_types, &handle_cols, &rk, &rv) {
+                    Ok(r) => r,
+                    Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+                };
+            all_rows.insert(id, row);
+        }
+
+        let mut deleted_rows: u64 = 0;
+        let mut locked_handles: HashSet<i64> = HashSet::new();
+        for sql_digest in sql_digests {
+            let now = utc_timestamp3_from_system_time(clock());
+            let matched_ids: Vec<i64> = all_rows
+                .iter()
+                .filter(|(_, row)| {
+                    row.original_sql != BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK
+                        && row.sql_digest == *sql_digest
+                        && row.status != BINDING_STATUS_DELETED
+                        && compare_time(&row.update_time, &now) == CmpOrdering::Less
+                })
+                .map(|(id, _)| *id)
+                .collect();
+
+            let keys_to_lock: Vec<Vec<u8>> = matched_ids
+                .iter()
+                .filter(|id| !locked_handles.contains(id))
+                .map(|id| {
+                    tc::encode_row_key_with_handle(schema.tbl.id, &Handle::Int(IntHandle(*id))).0
+                })
+                .collect();
+            if !keys_to_lock.is_empty() {
+                if let Err(e) = txn.lock_keys(keys_to_lock).await {
+                    return Err((e, Some(txn)));
+                }
+                for id in &matched_ids {
+                    locked_handles.insert(*id);
+                }
+            }
+
+            for row_id in matched_ids {
+                let row = all_rows.get_mut(&row_id).expect("checked id");
+                let (old_time_key, _) = match encode_time_index_kv(&schema, row, row_id) {
+                    Ok(kv) => kv,
+                    Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+                };
+                row.status = BINDING_STATUS_DELETED.to_owned();
+                row.update_time = now;
+                let (rec_key, rec_val) = match encode_bind_info_record(&schema, row, row_id) {
+                    Ok(kv) => kv,
+                    Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+                };
+                let (new_time_key, new_time_val) = match encode_time_index_kv(&schema, row, row_id)
+                {
+                    Ok(kv) => kv,
+                    Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+                };
+                if let Err(e) = txn.put(rec_key, rec_val).await {
+                    return Err((e, Some(txn)));
+                }
+                if old_time_key != new_time_key
+                    && let Err(e) = txn.delete(old_time_key).await
+                {
+                    return Err((e, Some(txn)));
+                }
+                if let Err(e) = txn.put(new_time_key, new_time_val).await {
+                    return Err((e, Some(txn)));
+                }
+                deleted_rows += 1;
+            }
+        }
+
+        Ok((deleted_rows, txn))
+    })
+    .await
+}
+
+/// Updates `status` and `update_time` (plus `time_index`) for matching `sql_digest` rows under
+/// `LockBindInfoSQL` (Go `globalBindingHandle.SetGlobalBindingStatus`,
+/// `pkg/bindinfo/global_handle.go:398-434`).
+///
+/// Preserves Go v8.5.8 `go-bug-kept` (`spec.md` §1.4.4, §6.1 #4): named return `ok` is never set
+/// to `true` in Go v8.5.8, so this always returns `Ok(false)` on success.
+// go: pkg/bindinfo/global_handle.go globalBindingHandle.SetGlobalBindingStatus L1
+pub async fn set_global_binding_status_in_storage(
+    store: &Arc<dyn BindInfoStore>,
+    info_cache: &InfoCache,
+    new_status: &str,
+    sql_digest: &str,
+    clock: &(dyn Fn() -> SystemTime + Send + Sync),
+) -> Result<bool, Error> {
+    let (old_status0, old_status1) = if new_status == BINDING_STATUS_DISABLED {
+        (BINDING_STATUS_USING, BINDING_STATUS_ENABLED)
+    } else if new_status == BINDING_STATUS_ENABLED {
+        (BINDING_STATUS_DISABLED, BINDING_STATUS_DISABLED)
+    } else {
+        ("", "")
+    };
+
+    run_pessimistic_bind_txn(store, info_cache, |schema, mut txn| async move {
+        let cols = match BindInfoCols::resolve(&schema.tbl) {
+            Ok(c) => c,
+            Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+        };
+        let col_types = cols.col_types();
+        let handle_cols = handle_col_ids(&schema.tbl);
+        let now = utc_timestamp3_from_system_time(clock());
+
+        let rec_start = tc::gen_table_record_prefix(schema.tbl.id);
+        let rec_end = rec_start.prefix_next();
+        let rec_pairs = match txn.current_read_scan(rec_start.0, rec_end.0).await {
+            Ok(p) => p,
+            Err(e) => return Err((e, Some(txn))),
+        };
+
+        let mut matched: Vec<(i64, BindInfoRow)> = Vec::new();
+        for (rk, rv) in rec_pairs {
+            if !tc::is_record_key(&rk) {
+                continue;
+            }
+            let (id, row) =
+                match decode_record_row_utc(&schema, &cols, &col_types, &handle_cols, &rk, &rv) {
+                    Ok(r) => r,
+                    Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+                };
+            if row.original_sql != BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK
+                && row.sql_digest == sql_digest
+                && compare_time(&row.update_time, &now) == CmpOrdering::Less
+                && (row.status == old_status0 || row.status == old_status1)
+            {
+                matched.push((id, row));
+            }
+        }
+
+        if !matched.is_empty() {
+            let lock_keys: Vec<Vec<u8>> = matched
+                .iter()
+                .map(|(id, _)| {
+                    tc::encode_row_key_with_handle(schema.tbl.id, &Handle::Int(IntHandle(*id))).0
+                })
+                .collect();
+            if let Err(e) = txn.lock_keys(lock_keys).await {
+                return Err((e, Some(txn)));
+            }
+        }
+
+        for (row_id, mut row) in matched {
+            let (old_time_key, _) = match encode_time_index_kv(&schema, &row, row_id) {
+                Ok(kv) => kv,
+                Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+            };
+            row.status = new_status.to_owned();
+            row.update_time = now;
+            let (rec_key, rec_val) = match encode_bind_info_record(&schema, &row, row_id) {
+                Ok(kv) => kv,
+                Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+            };
+            let (new_time_key, new_time_val) = match encode_time_index_kv(&schema, &row, row_id) {
+                Ok(kv) => kv,
+                Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+            };
+            if let Err(e) = txn.put(rec_key, rec_val).await {
+                return Err((e, Some(txn)));
+            }
+            if old_time_key != new_time_key
+                && let Err(e) = txn.delete(old_time_key).await
+            {
+                return Err((e, Some(txn)));
+            }
+            if let Err(e) = txn.put(new_time_key, new_time_val).await {
+                return Err((e, Some(txn)));
+            }
+        }
+
+        // Go v8.5.8 `global_handle.go:398-434` never assigns `ok = true` (go-bug-kept, spec §1.4.4).
+        Ok((false, txn))
+    })
+    .await
+}
+
+/// Physically deletes soft-deleted tombstone rows (`status = 'deleted' AND update_time < now - 10 * lease`)
+/// along with their `sql_index` and `time_index` entries under `LockBindInfoSQL` (Go
+/// `globalBindingHandle.GCGlobalBinding`, `pkg/bindinfo/global_handle.go:437-451`).
+///
+/// Must ONLY be invoked when `Domain::is_bindinfo_owner()` is `true` (see `N11` §4.1 & `#1373`).
+// go: pkg/bindinfo/global_handle.go globalBindingHandle.GCGlobalBinding L1
+pub async fn gc_global_binding_in_storage(
+    store: &Arc<dyn BindInfoStore>,
+    info_cache: &InfoCache,
+    lease: Duration,
+    clock: &(dyn Fn() -> SystemTime + Send + Sync),
+) -> Result<u64, Error> {
+    run_pessimistic_bind_txn(store, info_cache, |schema, mut txn| async move {
+        let cutoff_sys = clock()
+            .checked_sub(lease.saturating_mul(10))
+            .unwrap_or(UNIX_EPOCH);
+        let cutoff_utc = utc_timestamp3_from_system_time(cutoff_sys);
+
+        let cols = match BindInfoCols::resolve(&schema.tbl) {
+            Ok(c) => c,
+            Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+        };
+        let col_types = cols.col_types();
+        let handle_cols = handle_col_ids(&schema.tbl);
+
+        let (t_start, t_end) = match time_index_lt_range(&schema, cutoff_utc) {
+            Ok(r) => r,
+            Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+        };
+        let idx_pairs = match txn.current_read_scan(t_start, t_end).await {
+            Ok(p) => p,
+            Err(e) => return Err((e, Some(txn))),
+        };
+
+        let mut seen: HashSet<i64> = HashSet::new();
+        let mut to_delete: Vec<(i64, BindInfoRow)> = Vec::new();
+        for (ik, iv) in idx_pairs {
+            let row_id = match tc::decode_index_handle(&ik, &iv, 1) {
+                Ok(Some(Handle::Int(IntHandle(id)))) => id,
+                Ok(_) => continue,
+                Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+            };
+            if !seen.insert(row_id) {
+                continue;
+            }
+            let rec_key =
+                tc::encode_row_key_with_handle(schema.tbl.id, &Handle::Int(IntHandle(row_id))).0;
+            let rec_val = match txn.current_read_get(rec_key.clone()).await {
+                Ok(Some(v)) => v,
+                Ok(None) => continue,
+                Err(e) => return Err((e, Some(txn))),
+            };
+            let (_, row) = match decode_record_row_utc(
+                &schema,
+                &cols,
+                &col_types,
+                &handle_cols,
+                &rec_key,
+                &rec_val,
+            ) {
+                Ok(r) => r,
+                Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+            };
+            if row.original_sql != BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK
+                && row.status == BINDING_STATUS_DELETED
+                && compare_time(&row.update_time, &cutoff_utc) == CmpOrdering::Less
+            {
+                to_delete.push((row_id, row));
+            }
+        }
+
+        if !to_delete.is_empty() {
+            to_delete.sort_by_key(|(id, _)| *id);
+            let lock_keys: Vec<Vec<u8>> = to_delete
+                .iter()
+                .map(|(id, _)| {
+                    tc::encode_row_key_with_handle(schema.tbl.id, &Handle::Int(IntHandle(*id))).0
+                })
+                .collect();
+            if let Err(e) = txn.lock_keys(lock_keys).await {
+                return Err((e, Some(txn)));
+            }
+        }
+
+        let mut deleted_count: u64 = 0;
+        for (row_id, row) in to_delete {
+            let rec_key =
+                tc::encode_row_key_with_handle(schema.tbl.id, &Handle::Int(IntHandle(row_id))).0;
+            let (sql_idx_key, _) = match encode_sql_index_kv(&schema, &row, row_id) {
+                Ok(kv) => kv,
+                Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+            };
+            let (time_idx_key, _) = match encode_time_index_kv(&schema, &row, row_id) {
+                Ok(kv) => kv,
+                Err(e) => return Err((BindInfoTxnError::Fatal(e), Some(txn))),
+            };
+            if let Err(e) = txn.delete(rec_key).await {
+                return Err((e, Some(txn)));
+            }
+            if let Err(e) = txn.delete(sql_idx_key).await {
+                return Err((e, Some(txn)));
+            }
+            if let Err(e) = txn.delete(time_idx_key).await {
+                return Err((e, Some(txn)));
+            }
+            deleted_count += 1;
+        }
+
+        Ok((deleted_count, txn))
+    })
+    .await
 }
