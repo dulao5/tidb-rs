@@ -1243,3 +1243,80 @@ fn d132_s2_session_states_encode_decode_new_old_style_and_unported_classificatio
         );
     }
 }
+
+#[test]
+fn d132_s2_session_lru_eviction_promotes_on_read() {
+    use tidb_base::gostd::time::utc;
+    use tidb_planner::session_binding::{SessionBindingHandle, SessionBindingSpec};
+    use tidb_sessionctx::session_binding::SessionBindingStore as _;
+
+    // Each binding is ~200 bytes; capacity 480 fits 2 bindings but evicts 1 on the 3rd.
+    let handle = SessionBindingHandle::with_mem_capacity(480);
+    let make_spec = |col: &str| {
+        let sql = format!("SELECT * FROM `test`.`t1` WHERE `{col}` = 1");
+        let (norm, _) = normalize_stmt_for_binding(
+            &parse(&sql, &ParseOptions::default()).unwrap().stmts[0],
+            "",
+            true,
+        )
+        .unwrap();
+        SessionBindingSpec {
+            original_sql: norm,
+            bind_sql: format!(
+                "SELECT /*+ USE_INDEX(t1, idx_a) */ * FROM `test`.`t1` WHERE `{col}` = 1"
+            ),
+            default_db: "test".to_owned(),
+            status: "enabled".to_owned(),
+            source: "manual".to_owned(),
+            ..Default::default()
+        }
+    };
+
+    handle
+        .create_session_binding(vec![make_spec("a"), make_spec("b")], &utc())
+        .unwrap();
+    assert_eq!(handle.get_all_session_bindings().len(), 2);
+
+    // Read/match binding `a` so `a` becomes MRU and `b` becomes LRU.
+    let stmt_a = parse(
+        "SELECT * FROM `test`.`t1` WHERE `a` = 99",
+        &ParseOptions::default(),
+    )
+    .unwrap()
+    .stmts
+    .pop()
+    .unwrap();
+    let (_, fuzzy_a) = normalize_stmt_for_binding(&stmt_a, "", true).unwrap();
+    let lookup_a = handle.lookup_candidates(None, Some(&fuzzy_a));
+    assert!(matches!(
+        lookup_a,
+        tidb_sessionctx::context::SqlBindingLookup::Candidates { .. }
+    ));
+
+    // Inserting binding `c` must evict LRU (`b`), keeping `a` and `c`.
+    handle
+        .create_session_binding(vec![make_spec("c")], &utc())
+        .unwrap();
+    let remaining: Vec<String> = handle
+        .get_all_session_bindings()
+        .into_iter()
+        .map(|e| e.bind_sql.clone())
+        .collect();
+    assert_eq!(
+        remaining.len(),
+        2,
+        "expected 2 entries after LRU eviction: {remaining:?}"
+    );
+    assert!(
+        remaining.iter().any(|s| s.contains("`a` = 1")),
+        "recently read binding `a` must survive LRU eviction: {remaining:?}"
+    );
+    assert!(
+        remaining.iter().any(|s| s.contains("`c` = 1")),
+        "newly inserted binding `c` must be present: {remaining:?}"
+    );
+    assert!(
+        !remaining.iter().any(|s| s.contains("`b` = 1")),
+        "least-recently-used binding `b` must be evicted: {remaining:?}"
+    );
+}

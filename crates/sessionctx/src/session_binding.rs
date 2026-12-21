@@ -36,10 +36,11 @@ pub trait SessionBindingStore: Debug + Send + Sync {
     // glue: SessionStatesHandler.EncodeSessionStates inversion hook
     fn encode_session_states(&self, states: &mut SessionStates) -> Result<(), Error>;
 
-    /// Atomically replaces all session bindings with validated decoded entries (used by
-    /// `SET SESSION_STATES` after all bindings, prepared statements, and session variables pass).
-    // glue: atomic commit for SET SESSION_STATES
-    fn replace_all(&self, entries: Vec<Arc<SqlBindingEntry>>);
+    /// Atomically merges validated decoded session bindings into the handle under a single lock
+    /// (preserving bindings under unrelated digests, matching Go `session_handle.go:164-170`,
+    /// while committing only after all bindings, prepared statements, and session variables pass).
+    // glue: atomic merge-commit for SET SESSION_STATES
+    fn append_all(&self, entries: Vec<Arc<SqlBindingEntry>>);
 
     /// Releases resources held by the session binding handle (`Session::close`).
     // glue: SessionBindingHandle.Close inversion hook

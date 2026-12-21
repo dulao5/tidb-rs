@@ -5986,7 +5986,7 @@ impl Session {
         if let Some(entries) = prevalidated_bindings
             && let Some(handle) = &self.core.sctx.vars.state.session_binding_handle
         {
-            handle.replace_all(entries);
+            handle.append_all(entries);
         }
         Ok(())
     }

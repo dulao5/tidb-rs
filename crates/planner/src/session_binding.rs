@@ -13,7 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_base::gostd::json::{self, Raw};
@@ -139,7 +139,7 @@ impl Default for SessionBindingInner {
 /// Pure in-memory session SQL binding handle (`pkg/bindinfo/session_handle.go:sessionBindingHandle`).
 #[derive(Debug, Default)]
 pub struct SessionBindingHandle {
-    inner: RwLock<SessionBindingInner>,
+    inner: Mutex<SessionBindingInner>,
 }
 
 /// Creates a new [`SessionBindingHandle`] (Go `pkg/bindinfo/session_handle.go:62`).
@@ -149,12 +149,23 @@ pub fn new_session_binding_handle() -> SessionBindingHandle {
 }
 
 impl SessionBindingHandle {
+    /// Creates a new [`SessionBindingHandle`] with an explicit memory capacity (used in tests).
+    // glue: test constructor with explicit LRU quota
+    pub fn with_mem_capacity(mem_capacity: i64) -> Self {
+        Self {
+            inner: Mutex::new(SessionBindingInner {
+                mem_capacity,
+                ..Default::default()
+            }),
+        }
+    }
+
     /// Appends or replaces `meta` under `sql_digest` in the session binding cache, enforcing
-    /// the latched `MemQuotaBindingCache` quota (logging a warning on overflow, matching Go
+    /// the latched `MemQuotaBindingCache` LRU quota (logging a warning on overflow, matching Go
     /// `session_handle.go:70-75`).
-    // go: pkg/bindinfo/session_handle.go sessionBindingHandle.appendSessionBinding L2 (FIFO eviction for read-lock-friendly pure-memory session cache; cleans evicted fuzzy maps since session handle has no storage loader)
+    // go: pkg/bindinfo/session_handle.go sessionBindingHandle.appendSessionBinding L1
     pub fn append_session_binding(&self, sql_digest: &str, meta: Vec<Arc<SqlBindingEntry>>) {
-        let mut guard = self.inner.write();
+        let mut guard = self.inner.lock();
         if let Err(err) = set_binding_inner(&mut guard, sql_digest, meta) {
             tidb_base::log_warn!("SessionHandle.appendSessionBinding", "error" => &err);
         }
@@ -212,7 +223,7 @@ impl SessionBindingHandle {
         if sql_digests.iter().any(|d| d.is_empty()) {
             return Err(tidb_base::errors::new("sql digest is empty"));
         }
-        let mut guard = self.inner.write();
+        let mut guard = self.inner.lock();
         for sql_digest in sql_digests {
             remove_digest_from_inner(&mut guard, sql_digest);
         }
@@ -220,7 +231,7 @@ impl SessionBindingHandle {
     }
 
     /// Matches a statement against enabled session bindings using `leastWildcards` precedence
-    /// (Go `pkg/bindinfo/session_handle.go:113-116`).
+    /// (Go `pkg/bindinfo/session_handle.go:113-116`), promoting accessed digests in LRU order.
     // go: pkg/bindinfo/session_handle.go sessionBindingHandle.MatchSessionBinding L1
     pub fn match_session_binding(
         &self,
@@ -229,16 +240,18 @@ impl SessionBindingHandle {
         table_names: &[(String, String)],
         enable_fuzzy_binding: bool,
     ) -> Option<Arc<SqlBindingEntry>> {
-        let guard = self.inner.read();
-        let sql_digests = guard.fuzzy2sql_digests.get(fuzzy_digest)?;
+        let mut guard = self.inner.lock();
+        let sql_digests = guard.fuzzy2sql_digests.get(fuzzy_digest)?.clone();
         let current_db_lower = current_db.to_lowercase();
         let mut best: Option<Arc<SqlBindingEntry>> = None;
         let mut least_wildcards = table_names.len() + 1;
-        for sql_digest in sql_digests {
+        for sql_digest in &sql_digests {
             let Some((entries, _)) = guard.by_digest.get(sql_digest) else {
                 continue;
             };
-            for entry in entries {
+            let entries_cloned = entries.clone();
+            touch_digest_in_inner(&mut guard, sql_digest);
+            for entry in &entries_cloned {
                 if !entry.is_binding_enabled() {
                     continue;
                 }
@@ -264,7 +277,7 @@ impl SessionBindingHandle {
     /// (Go `pkg/bindinfo/session_handle.go:119-121` + `pkg/executor/show.go:343-350`).
     // go: pkg/bindinfo/session_handle.go sessionBindingHandle.GetAllSessionBindings L1
     pub fn get_all_session_bindings(&self) -> Vec<Arc<SqlBindingEntry>> {
-        let guard = self.inner.read();
+        let guard = self.inner.lock();
         let mut out: Vec<Arc<SqlBindingEntry>> = guard
             .by_digest
             .values()
@@ -302,7 +315,7 @@ impl SessionBindingHandle {
     /// (Go `pkg/bindinfo/session_handle.go:198`).
     // go: pkg/bindinfo/session_handle.go sessionBindingHandle.Close L1
     pub fn close(&self) {
-        let mut guard = self.inner.write();
+        let mut guard = self.inner.lock();
         guard.by_digest.clear();
         guard.order.clear();
         guard.fuzzy2sql_digests.clear();
@@ -314,7 +327,7 @@ impl SessionBindingHandle {
 impl SessionBindingStore for SessionBindingHandle {
     // glue: SessionBindingStore::has_any_enabled
     fn has_any_enabled(&self) -> bool {
-        let guard = self.inner.read();
+        let guard = self.inner.lock();
         guard
             .by_digest
             .values()
@@ -327,32 +340,43 @@ impl SessionBindingStore for SessionBindingHandle {
         exact_digest: Option<&str>,
         fuzzy_digest: Option<&str>,
     ) -> SqlBindingLookup {
-        let guard = self.inner.read();
+        let mut guard = self.inner.lock();
         if guard.by_digest.is_empty() {
             return SqlBindingLookup::None;
         }
         let mut by_fuzzy = Vec::new();
-        if let Some(fd) = fuzzy_digest
-            && let Some(sql_digests) = guard.fuzzy2sql_digests.get(fd)
-        {
-            for d in sql_digests {
+        let fuzzy_digests = fuzzy_digest
+            .and_then(|fd| guard.fuzzy2sql_digests.get(fd))
+            .cloned();
+        if let Some(sql_digests) = fuzzy_digests {
+            for d in &sql_digests {
+                let mut touched = false;
                 if let Some((entries, _)) = guard.by_digest.get(d) {
+                    touched = true;
                     for e in entries {
                         if e.is_binding_enabled() {
                             by_fuzzy.push(Arc::clone(e));
                         }
                     }
                 }
+                if touched {
+                    touch_digest_in_inner(&mut guard, d);
+                }
             }
         }
+        let mut exact_touched = false;
         let exact_fallback = exact_digest.and_then(|ed| {
             guard.by_digest.get(ed).and_then(|(entries, _)| {
+                exact_touched = true;
                 entries
                     .iter()
                     .find(|e| e.is_binding_enabled() && !e.is_universal)
                     .map(Arc::clone)
             })
         });
+        if exact_touched && let Some(ed) = exact_digest {
+            touch_digest_in_inner(&mut guard, ed);
+        }
         if by_fuzzy.is_empty() && exact_fallback.is_none() {
             SqlBindingLookup::None
         } else {
@@ -373,16 +397,11 @@ impl SessionBindingStore for SessionBindingHandle {
         SessionBindingHandle::encode_session_states(self, states)
     }
 
-    // glue: SessionBindingStore::replace_all
-    fn replace_all(&self, entries: Vec<Arc<SqlBindingEntry>>) {
-        // Swap atomically under a single write lock so concurrent readers never observe an
-        // intermediate empty or half-populated handle.
-        let mut guard = self.inner.write();
-        guard.by_digest.clear();
-        guard.order.clear();
-        guard.fuzzy2sql_digests.clear();
-        guard.sql2fuzzy_digest.clear();
-        guard.mem_usage = 0;
+    // glue: SessionBindingStore::append_all
+    fn append_all(&self, entries: Vec<Arc<SqlBindingEntry>>) {
+        // Merge atomically under a single lock, preserving bindings under unrelated digests
+        // (matching Go `session_handle.go:164-170`).
+        let mut guard = self.inner.lock();
         for entry in entries {
             let key = digest_normalized(&entry.original_sql).string().to_owned();
             if let Err(err) = set_binding_inner(&mut guard, &key, vec![entry]) {
@@ -776,7 +795,16 @@ fn set_binding_inner(
     }
 }
 
-// glue: remove sql_digest from SessionBindingInner maps and insertion queue
+// glue: promote sql_digest to MRU position (matching Go SimpleLRUCache.Get)
+fn touch_digest_in_inner(guard: &mut SessionBindingInner, sql_digest: &str) {
+    if guard.order.back().map(String::as_str) == Some(sql_digest) {
+        return;
+    }
+    guard.order.retain(|d| d != sql_digest);
+    guard.order.push_back(sql_digest.to_owned());
+}
+
+// glue: remove sql_digest from SessionBindingInner maps and LRU queue
 fn remove_digest_from_inner(guard: &mut SessionBindingInner, sql_digest: &str) {
     if let Some((_, old_mem)) = guard.by_digest.remove(sql_digest) {
         guard.mem_usage -= old_mem;

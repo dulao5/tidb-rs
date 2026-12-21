@@ -1128,7 +1128,8 @@ async fn d132_s2_session_bindings_roundtrip_old_style_atomicity_and_privileges()
     assert!(old_rows[0][1].contains("MAX_EXECUTION_TIME(2000)"));
 
     // 7. Param-marker binding and universal `*` binding skip `EXPLAIN FORMAT='hint'` validation
-    //    (matching Go `binding.go:160-169`).
+    //    (matching Go `binding.go:160-169`), AND `SET SESSION_STATES` merges into existing session
+    //    bindings (preserving unrelated digests from step 6, matching Go `session_handle.go:164-170`).
     let skip_explain_states = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `missing_param_tbl` where `a` = ?\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT * FROM test.missing_param_tbl WHERE a = ?\\",\\"Status\\":\\"enabled\\"},{\\"OriginalSQL\\":\\"select * from * . `missing_fuzzy_tbl`\\",\\"Db\\":\\"*\\",\\"BindSQL\\":\\"SELECT * FROM *.missing_fuzzy_tbl\\",\\"Status\\":\\"enabled\\"}]"}'"#;
     exec_rows(&mut ctx, skip_explain_states)
         .await
@@ -1138,7 +1139,8 @@ async fn d132_s2_session_bindings_roundtrip_old_style_atomicity_and_privileges()
             .await
             .unwrap()
             .len(),
-        2
+        3,
+        "SET SESSION_STATES must merge new bindings while preserving unrelated existing digests"
     );
 
     // 8. `SET_VAR(...)` hint inside a binding validated via `getHintsForSQL` must NOT leak onto
@@ -1156,20 +1158,19 @@ async fn d132_s2_session_bindings_roundtrip_old_style_atomicity_and_privileges()
     );
 
     // 9. Privilege filtering (`VisibleChecker`): user without SELECT privilege on `test.t`
-    //    sees 0 rows in `SHOW SESSION BINDINGS`.
-    exec_rows(&mut ctx, valid_states).await.unwrap();
-    ctx.session_mut()
-        .set_privilege_manager(Some(Arc::new(tidb_privilege::UserPrivileges::new(
-            "unpriv",
-            "%",
-            Arc::clone(&priv_handle),
-        ))));
-    ctx.session_mut().vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+    //    sees 0 rows in `SHOW SESSION BINDINGS` (tested on `fresh_ctx` which holds the `test.t`
+    //    binding imported from `SHOW SESSION_STATES`).
+    fresh_ctx.session_mut().set_privilege_manager(Some(Arc::new(
+        tidb_privilege::UserPrivileges::new("unpriv", "%", Arc::clone(&priv_handle)),
+    )));
+    fresh_ctx.session_mut().vars_mut().user = Some(tidb_parser::auth::UserIdentity {
         username: "unpriv".to_owned(),
         hostname: "%".to_owned(),
         ..Default::default()
     });
-    let hidden_rows = exec_rows(&mut ctx, "SHOW SESSION BINDINGS").await.unwrap();
+    let hidden_rows = exec_rows(&mut fresh_ctx, "SHOW SESSION BINDINGS")
+        .await
+        .unwrap();
     assert!(
         hidden_rows.is_empty(),
         "unprivileged user must not see session bindings on unauthorized tables: {hidden_rows:?}"
