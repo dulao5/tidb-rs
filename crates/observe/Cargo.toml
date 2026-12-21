@@ -18,11 +18,15 @@ arc-swap = "1"
 parking_lot = "0.12"
 tidb-execdetails = { workspace = true }
 tidb-kv = { workspace = true }
+tidb-log = { workspace = true }
 tidb-metrics = { workspace = true }
 tidb-parser = { workspace = true }
 tidb-runtime = { workspace = true }
 tidb-sessionctx = { workspace = true }
 tidb-types = { workspace = true }
+# Statements summary v2 JSON Lines persistence (D14.3 Part 2).
+serde = { workspace = true }
+serde_json = { workspace = true }
 # Top SQL reporter metrics wrappers (same prometheus 0.13 as tidb-metrics / tidb-runtime).
 prometheus = { version = "0.13", default-features = false }
 # Background loops and legacy SingleTargetDataSink HTTP/2 gRPC client for Top SQL (D14.3).
@@ -38,6 +42,7 @@ protobuf = { workspace = true }
 
 [dev-dependencies]
 hyper = { version = "1", features = ["client", "http2", "server"] }
+tempfile = "3"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
 
 # Multi-threaded microbenchmark for lock-free NormalizedSqlMap::register fast path (D14.3 T-3b).
