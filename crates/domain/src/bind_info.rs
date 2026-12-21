@@ -521,7 +521,10 @@ impl FuzzyBindingCache {
         enable_fuzzy_binding: bool,
     ) -> (Option<Arc<SqlBindingEntry>>, Vec<String>) {
         let index = self.index.read();
-        if self.binding_cache.size() == 0 && !self.has_evicted() {
+        // Match Go `binding_cache.go:115` (`if bindingCache.Size() == 0 { return }`): when quota
+        // is smaller than every single binding so nothing fits in cache, stay silent instead of
+        // re-scanning storage on every query.
+        if self.binding_cache.size() == 0 {
             return (None, Vec::new());
         }
         let mut matched: Option<Arc<SqlBindingEntry>> = None;
@@ -567,9 +570,13 @@ impl FuzzyBindingCache {
 
     /// Returns any `sql_digest` values indexed under `fuzzy_digest` that were evicted from the
     /// underlying [`BindingCache`] LRU.
+    ///
+    /// Matches Go `pkg/bindinfo/binding_cache.go:115`: returns empty when the cache itself is
+    /// completely empty (`size() == 0`), avoiding repeated full-table storage scans and warnings
+    /// when `tidb_mem_quota_binding_cache` is smaller than every binding.
     // glue: Decision 4A non-mutating check for evicted digests matching fuzzy_digest
     pub fn missing_sql_digests(&self, fuzzy_digest: &str) -> Vec<String> {
-        if !self.has_evicted() || fuzzy_digest.is_empty() {
+        if !self.has_evicted() || fuzzy_digest.is_empty() || self.binding_cache.size() == 0 {
             return Vec::new();
         }
         let index = self.index.read();
@@ -1413,6 +1420,10 @@ impl BindInfoCache {
 
     /// Merges bindings fetched on-demand from storage for an evicted `sql_digest` into the live
     /// LRU cache (`pkg/bindinfo/binding_cache.go:175-186`).
+    ///
+    /// Note: if a concurrent `bind_info_lease` reload replaces `self.fuzzy_cache` while this
+    /// preload is in flight, the reloaded entry is inserted into the old cache and that single
+    /// statement falls back cleanly to the new snapshot (which already reflects latest storage).
     // glue: Decision 4A merge on-demand reloaded bindings into live FuzzyBindingCache
     pub fn merge_loaded_bindings(&self, sql_digest: &str, loaded: Vec<Arc<SqlBindingEntry>>) {
         let fuzzy = self.fuzzy_cache();

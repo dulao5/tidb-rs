@@ -1270,5 +1270,24 @@ async fn d132_s1_async_preload_evicted_singleflight_and_timeout_warning() {
         .await
         .expect("preload must emit warning even on timeout");
     assert!(warn_timeout.starts_with("loading binding from storage takes "));
+
+    // Match Go `binding_cache.go:115`: when quota is smaller than every single binding
+    // (`binding_cache.size() == 0`), `missing_sql_digests` / `preload_evicted_bindings` stay
+    // silent instead of re-scanning storage on every query.
+    counting.set_delay(Duration::ZERO);
+    domain.bind_info_cache().set_binding_cache_capacity(8);
+    domain
+        .bind_info_cache()
+        .store_full(BindInfoSnapshot::from_rows(vec![row_a, row_b]));
+    assert_eq!(domain.bind_info_cache().size(), 0);
+    let calls_empty = counting.calls();
+    assert!(
+        domain
+            .preload_evicted_bindings(&fuzzy_a, 2_000)
+            .await
+            .is_none(),
+        "empty cache (size == 0) must skip storage preload matching Go binding_cache.go:115"
+    );
+    assert_eq!(counting.calls(), calls_empty);
     domain.close().await;
 }
