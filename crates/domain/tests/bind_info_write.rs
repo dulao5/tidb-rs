@@ -779,6 +779,10 @@ async fn fail_closed_when_builtin_lock_row_missing() {
         bind_sql: "SELECT * FROM t WHERE a = 1".to_owned(),
         default_db: "test".to_owned(),
         status: BINDING_STATUS_ENABLED.to_owned(),
+        source: "manual".to_owned(),
+        sql_digest: digest_normalized("select * from `t` where `a` = ?")
+            .string()
+            .to_owned(),
         ..Default::default()
     };
     let err = create_global_binding_in_storage(
@@ -820,6 +824,10 @@ async fn schema_change_pre_commit_rolls_back_and_retries() {
         bind_sql: "SELECT /*+ USE_INDEX(t, PRIMARY) */ * FROM t WHERE id = 1".to_owned(),
         default_db: "test".to_owned(),
         status: BINDING_STATUS_ENABLED.to_owned(),
+        source: "manual".to_owned(),
+        sql_digest: digest_normalized("select * from `t` where `id` = ?")
+            .string()
+            .to_owned(),
         ..Default::default()
     };
     create_global_binding_in_storage(&bind_store, &domain.info_cache_arc(), &[spec], &move || {

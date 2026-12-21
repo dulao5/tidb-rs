@@ -564,17 +564,15 @@ fn optimize_stmt_plan(
                 return Err(err);
             }
             Err(_err) => {
-                // Invalid binding: mirror Go `optimize.go:339-349` — mark the cached entry
-                // invalid in memory, enqueue global bindings into `InvalidBindingCache` for
-                // background soft-deletion (D13.2 S4), emit `"no plan generated from bindings"`,
-                // and fall back to planning with `origin_stmt_hints` (keeping Go's SET_VAR
-                // restore at end of statement).
+                // Invalid binding: mark the cached entry invalid in memory, emit `"no plan
+                // generated from bindings"`, and fall back to planning with `origin_stmt_hints`
+                // (keeping Go's SET_VAR restore at end of statement).
+                //
+                // Deliberately do NOT enqueue into `InvalidBindingCache` / write `status='deleted'`
+                // to `mysql.bind_info` yet (`go-gap` #1406): while planner error parity is
+                // incomplete, a Rust-only error must not delete a valid global binding cluster-wide
+                // (Go nodes in mixed clusters still auto-drop genuinely invalid bindings).
                 matched.entry.mark_invalid();
-                if matched.scope == crate::bindinfo::SCOPE_GLOBAL
-                    && let Some(accessor) = ctx.domain_accessor.as_deref()
-                {
-                    accessor.add_invalid_global_binding(Arc::clone(&matched.entry));
-                }
                 ctx.vars
                     .stmt_ctx()
                     .append_warning(Error::plain("no plan generated from bindings"));

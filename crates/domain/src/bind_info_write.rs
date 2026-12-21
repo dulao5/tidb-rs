@@ -23,7 +23,6 @@ use tidb_infoschema::InfoCache;
 use tidb_infoschema::infoschema_v2::Ctx;
 use tidb_kv::key::{Handle, IntHandle, Key};
 use tidb_model::{ColumnInfo, IndexInfo, StatePublic, TableInfo};
-use tidb_parser::digest_normalized;
 use tidb_parser::model::CIStr;
 use tidb_sessionctx::context::SqlBindingEntry;
 pub use tidb_store::bind_info::{BindInfoStore, BindInfoTxnError, BindInfoWriteTxn};
@@ -905,25 +904,13 @@ pub async fn create_global_binding_in_storage(
                     original_sql: spec.original_sql.clone(),
                     bind_sql: spec.bind_sql.clone(),
                     default_db: spec.default_db.to_lowercase(),
-                    status: if spec.status.is_empty() {
-                        BINDING_STATUS_ENABLED.to_owned()
-                    } else {
-                        spec.status.clone()
-                    },
+                    status: spec.status.clone(),
                     create_time: now,
                     update_time: now,
                     charset: spec.charset.clone(),
                     collation: spec.collation.clone(),
-                    source: if spec.source.is_empty() {
-                        "manual".to_owned()
-                    } else {
-                        spec.source.clone()
-                    },
-                    sql_digest: if spec.sql_digest.is_empty() {
-                        digest_normalized(&spec.original_sql).string().to_owned()
-                    } else {
-                        spec.sql_digest.clone()
-                    },
+                    source: spec.source.clone(),
+                    sql_digest: spec.sql_digest.clone(),
                     plan_digest: spec.plan_digest.clone(),
                 };
                 let (rec_key, rec_val) =
