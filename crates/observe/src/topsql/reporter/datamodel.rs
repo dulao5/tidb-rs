@@ -580,26 +580,25 @@ pub(crate) struct PlanMetaEntry {
 }
 
 /// Number of shards per metadata table (power of two) for concurrent cold-key inserts.
-const META_MAP_SHARDS: usize = 64;
+pub(crate) const META_MAP_SHARDS: usize = 64;
 
-// glue: fast shard selector for SQL/plan digest keys
+// glue: fast FNV-1a shard selector hashing the full digest slice so keys differing anywhere
+// (e.g. hex digests or formatted test keys) distribute uniformly across all 64 shards.
 #[inline]
-fn meta_shard_index(key: &[u8]) -> usize {
+pub(crate) fn meta_shard_index(key: &[u8]) -> usize {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in key.iter().take(8) {
+    for &b in key {
         h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    if key.len() > 8 {
-        h ^= u64::from(key[key.len() - 1]);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     (h as usize) & (META_MAP_SHARDS - 1)
 }
 
+type ShardMap<V> = HashMap<Arc<[u8]>, Arc<V>>;
+
 struct DirtyShard<V> {
     /// When `Some`, always a strict superset of `MetaShard::read` (Go `sync.Map` invariant).
-    map: Option<HashMap<Vec<u8>, V>>,
+    map: Option<ShardMap<V>>,
     /// Misses served from `dirty` since last promotion to `read` (amortized O(1)).
     misses: usize,
 }
@@ -609,8 +608,10 @@ struct DirtyShard<V> {
 ///   writes (thread-local `ArcSwap` debt guard), and zero heap allocations.
 /// - Cold keys insert into `dirty` under a per-shard mutex and promote into `read` once
 ///   `misses >= dirty.len()` (or immediately on the first entry in the shard).
+/// - Both keys (`Arc<[u8]>`) and values (`Arc<V>`) are ref-counted so seeding `dirty` from
+///   `read` never copies digest bytes or SQL/plan `String`s.
 struct MetaShard<V> {
-    read: ArcSwap<HashMap<Vec<u8>, V>>,
+    read: ArcSwap<ShardMap<V>>,
     dirty: Mutex<DirtyShard<V>>,
 }
 
@@ -619,7 +620,7 @@ struct MetaTable<V> {
     len: AtomicI64,
 }
 
-impl<V: Clone> MetaTable<V> {
+impl<V> MetaTable<V> {
     // glue: fresh double-buffered table sharing one empty read map across all 64 shards
     fn new() -> Self {
         let empty = Arc::new(HashMap::new());
@@ -670,16 +671,16 @@ impl<V: Clone> MetaTable<V> {
                 }
                 return true;
             }
-            map.insert(key.to_vec(), make_val());
+            map.insert(Arc::from(key), Arc::new(make_val()));
             self.len.fetch_add(1, Ordering::Relaxed);
             false
         } else {
             let read_guard = shard.read.load();
             let mut map = HashMap::with_capacity(read_guard.len() + 1);
             for (k, v) in read_guard.iter() {
-                map.insert(k.clone(), v.clone());
+                map.insert(Arc::clone(k), Arc::clone(v));
             }
-            map.insert(key.to_vec(), make_val());
+            map.insert(Arc::from(key), Arc::new(make_val()));
             self.len.fetch_add(1, Ordering::Relaxed);
             if read_guard.is_empty() {
                 shard.read.store(Arc::new(map));
@@ -711,13 +712,16 @@ impl<V: Clone> MetaTable<V> {
 
     // glue: test lookup helper consistent across both read and dirty maps
     #[cfg(test)]
-    fn get(&self, key: &[u8]) -> Option<V> {
+    fn get(&self, key: &[u8]) -> Option<V>
+    where
+        V: Clone,
+    {
         let shard = &self.shards[meta_shard_index(key)];
         let dirty = shard.dirty.lock();
         if let Some(map) = dirty.map.as_ref() {
-            map.get(key).cloned()
+            map.get(key).map(|v| (**v).clone())
         } else {
-            shard.read.load().get(key).cloned()
+            shard.read.load().get(key).map(|v| (**v).clone())
         }
     }
 }

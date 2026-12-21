@@ -206,14 +206,15 @@ fn make_plan_ctx<'a>(
 }
 
 #[test]
-fn cache_not_loaded_blocks_before_side_effects_and_respects_flag() {
+fn cache_not_loaded_silently_skips_matching_go_6b() {
     let is = MockIs(vec![make_table_t()]);
     let domain = Arc::new(MockBoundaryDomain {
         mode: MockBoundaryMode::CacheNotLoaded,
     });
 
-    // 1. With `sql_select_limit = 5` and a txn warmup callback: CacheNotLoaded must fail closed
-    //    at D13.2 BEFORE warming up txn or mutating AST with extra LIMIT.
+    // 1. Decision 6B: when `mysql.bind_info` has not finished its initial load yet, match Go
+    //    `pkg/bindinfo/binding_match.go:62-64,86-88` by silently skipping bindings and planning
+    //    normally (no D13.2 error).
     let mut vars = make_vars("test");
     vars.select_limit = 5;
     let warmup_called = Arc::new(AtomicBool::new(false));
@@ -222,7 +223,7 @@ fn cache_not_loaded_blocks_before_side_effects_and_respects_flag() {
         .stmts
         .pop()
         .unwrap();
-    let err = {
+    let res = {
         let mut ctx = make_plan_ctx(
             &mut vars,
             Arc::clone(&domain) as Arc<dyn DomainAccessor>,
@@ -230,23 +231,14 @@ fn cache_not_loaded_blocks_before_side_effects_and_respects_flag() {
         );
         let mut node = new_node_w(&mut stmt);
         optimize_stmt(&mut ctx, &mut node, &is, None)
-            .err()
-            .expect("CacheNotLoaded must fail closed")
     };
-    assert_eq!(blocked_by(&err), Some("D13.2"), "unexpected error: {err}");
     assert!(
-        !warmup_called.load(Ordering::SeqCst),
-        "advise_txn_warmup must not run before D13.2 boundary"
+        res.is_ok(),
+        "Decision 6B: CacheNotLoaded must silently skip bindings and plan normally, got: {:?}",
+        res.err()
     );
-    match &stmt {
-        Stmt::Select(sel) => assert!(
-            sel.limit.is_none(),
-            "try_add_extra_limit must not mutate AST before D13.2 boundary"
-        ),
-        other => panic!("expected SelectStmt, got {other:?}"),
-    }
 
-    // 2. With `tidb_use_plan_baselines = OFF`: must NOT block on D13.2.
+    // 2. With `tidb_use_plan_baselines = OFF`: also plans normally.
     let mut vars_off = make_vars("test");
     vars_off.use_plan_baselines = false;
     let mut stmt_off = parse("SELECT * FROM t WHERE a = 99", &ParseOptions::default())
@@ -271,7 +263,7 @@ fn cache_not_loaded_blocks_before_side_effects_and_respects_flag() {
 }
 
 #[test]
-fn unported_ast_binding_fails_closed_at_d13_2() {
+fn unported_ast_binding_fails_closed_with_owning_block() {
     let is = MockIs(vec![make_table_t()]);
     let parsed_orig = parse(
         "SELECT * FROM `test`.`t` WHERE `a` = 1",
@@ -303,6 +295,7 @@ fn unported_ast_binding_fails_closed_at_d13_2() {
         unported_ast: true,
         invalid: AtomicBool::new(false),
         compiled_hints: OnceLock::new(),
+        compiled_id: OnceLock::new(),
     });
     let domain = Arc::new(MockBoundaryDomain {
         mode: MockBoundaryMode::UnportedEntry(entry),
@@ -321,14 +314,14 @@ fn unported_ast_binding_fails_closed_at_d13_2() {
             .err()
             .expect("unported AST binding must fail closed")
     };
-    assert_eq!(blocked_by(&err), Some("D13.2"), "unexpected error: {err}");
+    assert_eq!(blocked_by(&err), Some("D02.2"), "unexpected error: {err}");
 }
 
 #[test]
 fn unnormalizable_stmt_fails_closed_when_bindings_exist() {
     // When at least one enabled global binding exists and the incoming SELECT contains an
     // unported AST node that causes `normalize_stmt_for_binding` to fail, `match_sql_binding`
-    // must fail closed with D13.2 rather than silently running without bindings.
+    // must fail closed with D02.2 rather than silently running without bindings.
     let parsed_orig = parse(
         "SELECT * FROM `test`.`t` WHERE `a` = 1",
         &ParseOptions::default(),
@@ -359,6 +352,7 @@ fn unnormalizable_stmt_fails_closed_when_bindings_exist() {
         unported_ast: false,
         invalid: AtomicBool::new(false),
         compiled_hints: OnceLock::new(),
+        compiled_id: OnceLock::new(),
     });
     let domain = Arc::new(MockBoundaryDomain {
         mode: MockBoundaryMode::UnportedEntry(entry),
@@ -382,11 +376,11 @@ fn unnormalizable_stmt_fails_closed_when_bindings_exist() {
     let vars = make_vars("test");
     let err = tidb_planner::bindinfo::match_sql_binding(&vars, Some(domain.as_ref()), &stmt, None)
         .expect_err("unnormalizable SELECT must fail closed when enabled bindings exist");
-    assert_eq!(blocked_by(&err), Some("D13.2"), "unexpected error: {err}");
+    assert_eq!(blocked_by(&err), Some("D02.2"), "unexpected error: {err}");
 }
 
 #[test]
-fn new_plan_cache_key_blocks_when_cache_not_loaded() {
+fn new_plan_cache_key_skips_when_cache_not_loaded_6b() {
     let is = MockIs(vec![make_table_t()]);
     let sql = "SELECT * FROM t WHERE a = ?";
     let stmt = parse(sql, &ParseOptions::default())
@@ -418,7 +412,7 @@ fn new_plan_cache_key_blocks_when_cache_not_loaded() {
     let domain = Arc::new(MockBoundaryDomain {
         mode: MockBoundaryMode::CacheNotLoaded,
     });
-    let err = new_plan_cache_key(
+    let (binding, cacheable, _) = new_plan_cache_key(
         &mut vars,
         &mut pc_stmt,
         &PlanCacheKeyEnv {
@@ -427,8 +421,11 @@ fn new_plan_cache_key_blocks_when_cache_not_loaded() {
             domain_accessor: Some(domain.as_ref()),
         },
     )
-    .expect_err("new_plan_cache_key must fail closed when bind_info cache is not loaded");
-    assert_eq!(blocked_by(&err), Some("D13.2"));
+    .expect(
+        "Decision 6B: new_plan_cache_key must silently skip when bind_info cache is not loaded",
+    );
+    assert!(binding.is_empty());
+    assert!(cacheable);
 
     vars.use_plan_baselines = false;
     let res = new_plan_cache_key(
