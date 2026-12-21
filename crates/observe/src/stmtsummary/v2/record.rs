@@ -5,21 +5,24 @@
 //! JSON Lines serialization (`D14.3` Part 2, Slice V2-1).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
+use tidb_base::Error;
+use tidb_base::gostd::json as gojson;
 use tidb_base::gostd::time as gotime;
 
 use crate::plancodec::codec::{BinaryPlanDiscardedEncoded, PlanDiscardedEncoded};
 use crate::stmtsummary::statement_summary::{MaxEncodedPlanSizeInBytes, StmtExecInfo};
 
 /// Empty JSON object `{}` representing Go `struct{}` map values (`map[string]struct{}`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct EmptyStruct {}
 
 /// Flattened RU summary matching Go embedded `stmtsummary.StmtRUSummary`
 /// (`pkg/util/stmtsummary/statement_summary.go:1014-1021`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct StmtRuSummary {
     #[serde(default)]
     pub sum_rru: f64,
@@ -54,11 +57,6 @@ impl StmtRuSummary {
     }
 }
 
-// glue: serde skip_serializing_if helper for Go `omitempty` uint32
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
-
 // glue: serde null-tolerant deserializer for Go `[]string` / `map[...]`
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -68,20 +66,9 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-// glue: Go `string` raw-byte JSON serde (preserves raw bytes in memory; replaces invalid UTF-8 per byte with U+FFFD on JSON marshal, matching Go encoding/json)
+// glue: Go `string` raw-byte JSON deserializer (`null` -> empty bytes)
 mod go_bytes_json {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    // glue: serialize raw Go string bytes as JSON string matching Go encoding/json
-    pub(super) fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        match std::str::from_utf8(bytes) {
-            Ok(valid) => s.serialize_str(valid),
-            Err(_) => {
-                let replaced = tidb_parser::go_utf8_replace_per_byte(bytes);
-                s.serialize_str(&replaced)
-            }
-        }
-    }
+    use serde::{Deserialize, Deserializer};
 
     // glue: deserialize JSON string or null into raw bytes
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
@@ -91,20 +78,11 @@ mod go_bytes_json {
     }
 }
 
-// glue: Go `time.Time` JSON serde matching `Time.MarshalJSON` / `Time.UnmarshalJSON` (RFC3339Nano, `null` -> zero)
+// glue: Go `time.Time` JSON deserializer matching `Time.UnmarshalJSON` (RFC3339Nano, `null` -> zero)
 mod gotime_json {
     use serde::de::Error as DeError;
-    use serde::ser::Error as SerError;
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserialize, Deserializer};
     use tidb_base::gostd::time as gotime;
-
-    // glue: serde serialize helper for gotime::Time
-    pub(super) fn serialize<S: Serializer>(t: &gotime::Time, s: S) -> Result<S::Ok, S::Error> {
-        let formatted = t
-            .append_strict_rfc3339()
-            .map_err(|e| S::Error::custom(format!("Time.MarshalJSON: {e}")))?;
-        s.serialize_str(&formatted)
-    }
 
     // glue: serde deserialize helper for gotime::Time (`null` -> default zero time)
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<gotime::Time, D::Error> {
@@ -116,11 +94,158 @@ mod gotime_json {
     }
 }
 
+/// Compact JSON encoder matching Go `encoding/json.Marshal` byte-for-byte (HTML escaping,
+/// U+2028/U+2029 escaping, per-invalid-byte `\ufffd` escapes for raw Go strings, Go `float64`
+/// formatting, `null` for empty `index_names`, and sorted map keys).
+struct GoJsonWriter {
+    out: String,
+    first: bool,
+}
+
+impl GoJsonWriter {
+    // glue: allocate Go-compatible JSON object buffer
+    fn new(cap: usize) -> Self {
+        let mut out = String::with_capacity(cap);
+        out.push('{');
+        Self { out, first: true }
+    }
+
+    // glue: write field comma + quoted key + colon
+    fn key(&mut self, name: &str) {
+        if !self.first {
+            self.out.push(',');
+        }
+        self.first = false;
+        self.out.push('"');
+        self.out.push_str(name);
+        self.out.push_str("\":");
+    }
+
+    // glue: write Go JSON string field (`escapeHTML = true`)
+    fn field_str(&mut self, name: &str, v: &str) {
+        self.key(name);
+        gojson::append_string(&mut self.out, v);
+    }
+
+    // glue: write Go JSON raw-byte string field (`\ufffd` per invalid byte, raw valid U+FFFD)
+    fn field_go_bytes(&mut self, name: &str, v: &[u8]) {
+        self.key(name);
+        gojson::append_go_string(&mut self.out, v);
+    }
+
+    // glue: write JSON boolean field
+    fn field_bool(&mut self, name: &str, v: bool) {
+        self.key(name);
+        self.out.push_str(if v { "true" } else { "false" });
+    }
+
+    // glue: write JSON signed 64-bit integer field
+    fn field_i64(&mut self, name: &str, v: i64) {
+        self.key(name);
+        let _ = write!(&mut self.out, "{v}");
+    }
+
+    // glue: write JSON signed 32-bit integer field
+    fn field_i32(&mut self, name: &str, v: i32) {
+        self.key(name);
+        let _ = write!(&mut self.out, "{v}");
+    }
+
+    // glue: write JSON unsigned 64-bit integer field
+    fn field_u64(&mut self, name: &str, v: u64) {
+        self.key(name);
+        let _ = write!(&mut self.out, "{v}");
+    }
+
+    // glue: write JSON unsigned 32-bit integer field
+    fn field_u32(&mut self, name: &str, v: u32) {
+        self.key(name);
+        let _ = write!(&mut self.out, "{v}");
+    }
+
+    // glue: write Go JSON float64 field (`encoding/json.floatEncoder.encode`)
+    fn field_f64(&mut self, name: &str, v: f64) -> Result<(), Error> {
+        if v.is_nan() || v.is_infinite() {
+            return Err(Error::plain(format!(
+                "json: unsupported value: {v} in field {name}"
+            )));
+        }
+        self.key(name);
+        self.out.push_str(&gojson::format_float(v));
+        Ok(())
+    }
+
+    // glue: write Go `time.Time.MarshalJSON` RFC3339Nano string field
+    fn field_time(&mut self, name: &str, v: &gotime::Time) -> Result<(), Error> {
+        let formatted = v
+            .append_strict_rfc3339()
+            .map_err(|e| Error::plain(format!("Time.MarshalJSON: {e}")))?;
+        self.key(name);
+        self.out.push('"');
+        self.out.push_str(&formatted);
+        self.out.push('"');
+        Ok(())
+    }
+
+    // glue: write Go `[]string` field (`null` when empty, matching nil `StmtCtx.IndexNames`)
+    fn field_str_slice_or_null(&mut self, name: &str, v: &[String]) {
+        self.key(name);
+        if v.is_empty() {
+            self.out.push_str("null");
+            return;
+        }
+        self.out.push('[');
+        for (i, item) in v.iter().enumerate() {
+            if i > 0 {
+                self.out.push(',');
+            }
+            gojson::append_string(&mut self.out, item);
+        }
+        self.out.push(']');
+    }
+
+    // glue: write Go `map[string]int` field with sorted keys
+    fn field_i64_map(&mut self, name: &str, map: &BTreeMap<String, i64>) {
+        self.key(name);
+        self.out.push('{');
+        for (i, (k, v)) in map.iter().enumerate() {
+            if i > 0 {
+                self.out.push(',');
+            }
+            gojson::append_string(&mut self.out, k);
+            self.out.push(':');
+            let _ = write!(&mut self.out, "{v}");
+        }
+        self.out.push('}');
+    }
+
+    // glue: write Go `map[string]struct{}` field with sorted keys
+    fn field_empty_map(&mut self, name: &str, map: &BTreeMap<String, EmptyStruct>) {
+        self.key(name);
+        self.out.push('{');
+        for (i, k) in map.keys().enumerate() {
+            if i > 0 {
+                self.out.push(',');
+            }
+            gojson::append_string(&mut self.out, k);
+            self.out.push_str(":{}");
+        }
+        self.out.push('}');
+    }
+
+    // glue: close JSON object and return encoded UTF-8 bytes
+    fn finish(mut self) -> Vec<u8> {
+        self.out.push('}');
+        self.out.into_bytes()
+    }
+}
+
 /// StmtRecord represents a statement statistics record (`pkg/util/stmtsummary/v2/record.go:39`).
 ///
 /// All 111 JSON keys (105 direct + 6 flattened `StmtRuSummary`) match Go v8.5.8 `encoding/json`
-/// wire format bidirectionally. All `time.Duration` fields are stored as `i64` nanoseconds.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// wire format byte-for-byte via [`StmtRecord::marshal_go_json`]. All `time.Duration` fields are
+/// stored as `i64` nanoseconds.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct StmtRecord {
     // Each record is summarized between [Begin, End).
     #[serde(default)]
@@ -339,9 +464,9 @@ pub struct StmtRecord {
     #[serde(default)]
     pub exec_retry_time: i64,
 
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub keyspace_name: String,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub keyspace_id: u32,
 
     // Request units (RU)
@@ -362,6 +487,180 @@ pub struct StmtRecord {
 }
 
 impl StmtRecord {
+    /// Serializes this `StmtRecord` to compact JSON bytes matching Go v8.5.8
+    /// `encoding/json.Marshal` byte-for-byte.
+    // glue: Go encoding/json.Marshal wire encoder for StmtRecord
+    pub fn marshal_go_json(&self) -> Result<Vec<u8>, Error> {
+        let mut w = GoJsonWriter::new(2048);
+        w.field_i64("begin", self.begin);
+        w.field_i64("end", self.end);
+
+        w.field_str("schema_name", &self.schema_name);
+        w.field_str("digest", &self.digest);
+        w.field_str("plan_digest", &self.plan_digest);
+        w.field_str("stmt_type", &self.stmt_type);
+        w.field_str("normalized_sql", &self.normalized_sql);
+        w.field_str("table_names", &self.table_names);
+        w.field_bool("is_internal", self.is_internal);
+
+        w.field_go_bytes("sample_sql", &self.sample_sql);
+        w.field_str("charset", &self.charset);
+        w.field_str("collation", &self.collation);
+        w.field_str("prev_sql", &self.prev_sql);
+        w.field_str("sample_plan", &self.sample_plan);
+        w.field_str("sample_binary_plan", &self.sample_binary_plan);
+        w.field_str("plan_hint", &self.plan_hint);
+        w.field_str_slice_or_null("index_names", &self.index_names);
+        w.field_i64("exec_count", self.exec_count);
+        w.field_i64("sum_errors", self.sum_errors);
+        w.field_i64("sum_warnings", self.sum_warnings);
+
+        w.field_i64("sum_latency", self.sum_latency);
+        w.field_i64("max_latency", self.max_latency);
+        w.field_i64("min_latency", self.min_latency);
+        w.field_i64("sum_parse_latency", self.sum_parse_latency);
+        w.field_i64("max_parse_latency", self.max_parse_latency);
+        w.field_i64("sum_compile_latency", self.sum_compile_latency);
+        w.field_i64("max_compile_latency", self.max_compile_latency);
+
+        w.field_i64("sum_num_cop_tasks", self.sum_num_cop_tasks);
+        w.field_i64("max_cop_process_time", self.max_cop_process_time);
+        w.field_str("max_cop_process_address", &self.max_cop_process_address);
+        w.field_i64("max_cop_wait_time", self.max_cop_wait_time);
+        w.field_str("max_cop_wait_address", &self.max_cop_wait_address);
+
+        w.field_i64("sum_process_time", self.sum_process_time);
+        w.field_i64("max_process_time", self.max_process_time);
+        w.field_i64("sum_wait_time", self.sum_wait_time);
+        w.field_i64("max_wait_time", self.max_wait_time);
+        w.field_i64("sum_backoff_time", self.sum_backoff_time);
+        w.field_i64("max_backoff_time", self.max_backoff_time);
+        w.field_i64("sum_total_keys", self.sum_total_keys);
+        w.field_i64("max_total_keys", self.max_total_keys);
+        w.field_i64("sum_processed_keys", self.sum_processed_keys);
+        w.field_i64("max_processed_keys", self.max_processed_keys);
+        w.field_u64(
+            "sum_rocksdb_delete_skipped_count",
+            self.sum_rocksdb_delete_skipped_count,
+        );
+        w.field_u64(
+            "max_rocksdb_delete_skipped_count",
+            self.max_rocksdb_delete_skipped_count,
+        );
+        w.field_u64(
+            "sum_rocksdb_key_skipped_count",
+            self.sum_rocksdb_key_skipped_count,
+        );
+        w.field_u64(
+            "max_rocksdb_key_skipped_count",
+            self.max_rocksdb_key_skipped_count,
+        );
+        w.field_u64(
+            "sum_rocksdb_block_cache_hit_count",
+            self.sum_rocksdb_block_cache_hit_count,
+        );
+        w.field_u64(
+            "max_rocksdb_block_cache_hit_count",
+            self.max_rocksdb_block_cache_hit_count,
+        );
+        w.field_u64(
+            "sum_rocksdb_block_read_count",
+            self.sum_rocksdb_block_read_count,
+        );
+        w.field_u64(
+            "max_rocksdb_block_read_count",
+            self.max_rocksdb_block_read_count,
+        );
+        w.field_u64(
+            "sum_rocksdb_block_read_byte",
+            self.sum_rocksdb_block_read_byte,
+        );
+        w.field_u64(
+            "max_rocksdb_block_read_byte",
+            self.max_rocksdb_block_read_byte,
+        );
+
+        w.field_i64("commit_count", self.commit_count);
+        w.field_i64("sum_get_commit_ts_time", self.sum_get_commit_ts_time);
+        w.field_i64("max_get_commit_ts_time", self.max_get_commit_ts_time);
+        w.field_i64("sum_prewrite_time", self.sum_prewrite_time);
+        w.field_i64("max_prewrite_time", self.max_prewrite_time);
+        w.field_i64("sum_commit_time", self.sum_commit_time);
+        w.field_i64("max_commit_time", self.max_commit_time);
+        w.field_i64("sum_local_latch_time", self.sum_local_latch_time);
+        w.field_i64("max_local_latch_time", self.max_local_latch_time);
+        w.field_i64("sum_commit_backoff_time", self.sum_commit_backoff_time);
+        w.field_i64("max_commit_backoff_time", self.max_commit_backoff_time);
+        w.field_i64("sum_resolve_lock_time", self.sum_resolve_lock_time);
+        w.field_i64("max_resolve_lock_time", self.max_resolve_lock_time);
+        w.field_i64("sum_write_keys", self.sum_write_keys);
+        w.field_i64("max_write_keys", self.max_write_keys);
+        w.field_i64("sum_write_size", self.sum_write_size);
+        w.field_i64("max_write_size", self.max_write_size);
+        w.field_i64("sum_prewrite_region_num", self.sum_prewrite_region_num);
+        w.field_i32("max_prewrite_region_num", self.max_prewrite_region_num);
+        w.field_i64("sum_txn_retry", self.sum_txn_retry);
+        w.field_i64("max_txn_retry", self.max_txn_retry);
+        w.field_i64("sum_backoff_times", self.sum_backoff_times);
+        w.field_i64_map("backoff_types", &self.backoff_types);
+        w.field_empty_map("auth_users", &self.auth_users);
+
+        w.field_i64("sum_mem", self.sum_mem);
+        w.field_i64("max_mem", self.max_mem);
+        w.field_i64("sum_disk", self.sum_disk);
+        w.field_i64("max_disk", self.max_disk);
+        w.field_u64("sum_affected_rows", self.sum_affected_rows);
+        w.field_i64("sum_kv_total", self.sum_kv_total);
+        w.field_i64("sum_pd_total", self.sum_pd_total);
+        w.field_i64("sum_backoff_total", self.sum_backoff_total);
+        w.field_i64("sum_write_sql_resp_total", self.sum_write_sql_resp_total);
+        w.field_i64("sum_tidb_cpu", self.sum_tidb_cpu);
+        w.field_i64("sum_tikv_cpu", self.sum_tikv_cpu);
+        w.field_i64("sum_result_rows", self.sum_result_rows);
+        w.field_i64("max_result_rows", self.max_result_rows);
+        w.field_i64("min_result_rows", self.min_result_rows);
+        w.field_bool("prepared", self.prepared);
+
+        w.field_time("first_seen", &self.first_seen)?;
+        w.field_time("last_seen", &self.last_seen)?;
+
+        w.field_bool("plan_in_cache", self.plan_in_cache);
+        w.field_i64("plan_cache_hits", self.plan_cache_hits);
+        w.field_bool("plan_in_binding", self.plan_in_binding);
+
+        w.field_u64("exec_retry_count", self.exec_retry_count);
+        w.field_i64("exec_retry_time", self.exec_retry_time);
+
+        if !self.keyspace_name.is_empty() {
+            w.field_str("keyspace_name", &self.keyspace_name);
+        }
+        if self.keyspace_id != 0 {
+            w.field_u32("keyspace_id", self.keyspace_id);
+        }
+
+        w.field_str("resource_group_name", &self.resource_group_name);
+        w.field_f64("sum_rru", self.ru_summary.sum_rru)?;
+        w.field_f64("sum_wru", self.ru_summary.sum_wru)?;
+        w.field_i64("sum_ru_wait_duration", self.ru_summary.sum_ru_wait_duration);
+        w.field_f64("max_rru", self.ru_summary.max_rru)?;
+        w.field_f64("max_wru", self.ru_summary.max_wru)?;
+        w.field_i64("max_ru_wait_duration", self.ru_summary.max_ru_wait_duration);
+
+        w.field_i64(
+            "plan_cache_unqualified_count",
+            self.plan_cache_unqualified_count,
+        );
+        w.field_str(
+            "plan_cache_unqualified_last_reason",
+            &self.plan_cache_unqualified_last_reason,
+        );
+
+        w.field_bool("storage_kv", self.storage_kv);
+        w.field_bool("storage_mpp", self.storage_mpp);
+
+        Ok(w.finish())
+    }
+
     /// NewStmtRecord creates a new `StmtRecord` from `StmtExecInfo`.
     ///
     /// `StmtExecInfo` only initializes the immutable/sample metadata; callers then invoke
@@ -1043,8 +1342,9 @@ mod tests {
         rec.end = 1_700_001_800;
         rec.add(&info);
 
-        let json_str = serde_json::to_string(&rec).unwrap();
-        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let json_bytes = rec.marshal_go_json().unwrap();
+        let json_str = std::str::from_utf8(&json_bytes).unwrap();
+        let val: serde_json::Value = serde_json::from_str(json_str).unwrap();
         let obj = val.as_object().unwrap();
 
         // KeyspaceName/KeyspaceID omitted via omitempty -> 109 keys present (111 total when set).
@@ -1059,24 +1359,175 @@ mod tests {
         assert_eq!(obj["auth_users"], serde_json::json!({"user": {}}));
         assert_eq!(obj["backoff_types"], serde_json::json!({"txnlock": 1}));
         assert_eq!(obj["first_seen"], "2026-12-21T21:05:06.123456789+09:00");
-        assert_eq!(obj["sum_rru"], 0.0);
+        assert_eq!(obj["sum_rru"], 0);
         assert_eq!(obj["sum_ru_wait_duration"], 0);
 
         // When keyspace fields are populated, all 111 JSON keys are present.
         rec.keyspace_name = "ks1".to_owned();
         rec.keyspace_id = 7;
-        let full_val: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+        let full_bytes = rec.marshal_go_json().unwrap();
+        let full_val: serde_json::Value = serde_json::from_slice(&full_bytes).unwrap();
         assert_eq!(full_val.as_object().unwrap().len(), 111);
 
-        let decoded: StmtRecord =
-            serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+        let decoded: StmtRecord = serde_json::from_slice(&full_bytes).unwrap();
         assert_eq!(decoded.digest, rec.digest);
         assert!(decoded.first_seen.equal(&rec.first_seen));
         assert_eq!(decoded.auth_users, rec.auth_users);
         assert_eq!(decoded.backoff_types, rec.backoff_types);
         assert_eq!(decoded.keyspace_name, "ks1");
         assert_eq!(decoded.keyspace_id, 7);
+    }
+
+    #[test]
+    fn stmt_record_marshal_go_json_matches_go_v858_byte_for_byte() {
+        // Golden lines generated directly by Go 1.25.12 + TiDB v8.5.8 `v2.StmtRecord`
+        // (`json.Marshal(&rec)`), exercising HTML escaping (`< > &`), control chars, U+2028/U+2029,
+        // per-invalid-byte `\ufffd` vs raw valid U+FFFD, Go float formatting (`0`, `1e-7`, `1e+21`,
+        // `0.000001`, `12.345`), `null` empty `index_names`, sorted maps, `omitempty`, and TZ.
+        let jst = gotime::fixed_zone("Asia/Tokyo", 9 * 3600);
+        let t1 = gotime::date(2026, 12, 21, 15, 30, 45, 123_456_789, &jst);
+        let t2 = gotime::date(2026, 12, 21, 15, 31, 0, 0, &gotime::utc());
+
+        let go_empty = r#"{"begin":1700000000,"end":1700001800,"schema_name":"","digest":"","plan_digest":"","stmt_type":"","normalized_sql":"","table_names":"","is_internal":false,"sample_sql":"","charset":"","collation":"","prev_sql":"","sample_plan":"","sample_binary_plan":"","plan_hint":"","index_names":null,"exec_count":0,"sum_errors":0,"sum_warnings":0,"sum_latency":0,"max_latency":0,"min_latency":9223372036854775807,"sum_parse_latency":0,"max_parse_latency":0,"sum_compile_latency":0,"max_compile_latency":0,"sum_num_cop_tasks":0,"max_cop_process_time":0,"max_cop_process_address":"","max_cop_wait_time":0,"max_cop_wait_address":"","sum_process_time":0,"max_process_time":0,"sum_wait_time":0,"max_wait_time":0,"sum_backoff_time":0,"max_backoff_time":0,"sum_total_keys":0,"max_total_keys":0,"sum_processed_keys":0,"max_processed_keys":0,"sum_rocksdb_delete_skipped_count":0,"max_rocksdb_delete_skipped_count":0,"sum_rocksdb_key_skipped_count":0,"max_rocksdb_key_skipped_count":0,"sum_rocksdb_block_cache_hit_count":0,"max_rocksdb_block_cache_hit_count":0,"sum_rocksdb_block_read_count":0,"max_rocksdb_block_read_count":0,"sum_rocksdb_block_read_byte":0,"max_rocksdb_block_read_byte":0,"commit_count":0,"sum_get_commit_ts_time":0,"max_get_commit_ts_time":0,"sum_prewrite_time":0,"max_prewrite_time":0,"sum_commit_time":0,"max_commit_time":0,"sum_local_latch_time":0,"max_local_latch_time":0,"sum_commit_backoff_time":0,"max_commit_backoff_time":0,"sum_resolve_lock_time":0,"max_resolve_lock_time":0,"sum_write_keys":0,"max_write_keys":0,"sum_write_size":0,"max_write_size":0,"sum_prewrite_region_num":0,"max_prewrite_region_num":0,"sum_txn_retry":0,"max_txn_retry":0,"sum_backoff_times":0,"backoff_types":{},"auth_users":{},"sum_mem":0,"max_mem":0,"sum_disk":0,"max_disk":0,"sum_affected_rows":0,"sum_kv_total":0,"sum_pd_total":0,"sum_backoff_total":0,"sum_write_sql_resp_total":0,"sum_tidb_cpu":0,"sum_tikv_cpu":0,"sum_result_rows":0,"max_result_rows":0,"min_result_rows":0,"prepared":false,"first_seen":"0001-01-01T00:00:00Z","last_seen":"0001-01-01T00:00:00Z","plan_in_cache":false,"plan_cache_hits":0,"plan_in_binding":false,"exec_retry_count":0,"exec_retry_time":0,"resource_group_name":"","sum_rru":0,"sum_wru":0,"sum_ru_wait_duration":0,"max_rru":0,"max_wru":0,"max_ru_wait_duration":0,"plan_cache_unqualified_count":0,"plan_cache_unqualified_last_reason":"","storage_kv":false,"storage_mpp":false}"#;
+        let rec_empty = StmtRecord {
+            begin: 1_700_000_000,
+            end: 1_700_001_800,
+            min_latency: i64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(rec_empty.marshal_go_json().unwrap(), go_empty.as_bytes());
+
+        let go_html = r#"{"begin":1700000000,"end":1700001800,"schema_name":"test","digest":"abcd1234","plan_digest":"plan5678","stmt_type":"Select","normalized_sql":"select * from `t` where `k` \u003e ? and `b` \u003c ? \u0026 ?","table_names":"test.t","is_internal":false,"sample_sql":"select * from `t` where `k` \u003e 1 and `b` \u003c 2 \u0026 3 /* \u0000\b\f\n\r\t\u2028\u2029 */","charset":"utf8mb4","collation":"utf8mb4_bin","prev_sql":"","sample_plan":"","sample_binary_plan":"","plan_hint":"","index_names":null,"exec_count":5,"sum_errors":1,"sum_warnings":2,"sum_latency":500000,"max_latency":200000,"min_latency":50000,"sum_parse_latency":0,"max_parse_latency":0,"sum_compile_latency":0,"max_compile_latency":0,"sum_num_cop_tasks":0,"max_cop_process_time":0,"max_cop_process_address":"","max_cop_wait_time":0,"max_cop_wait_address":"","sum_process_time":0,"max_process_time":0,"sum_wait_time":0,"max_wait_time":0,"sum_backoff_time":0,"max_backoff_time":0,"sum_total_keys":0,"max_total_keys":0,"sum_processed_keys":0,"max_processed_keys":0,"sum_rocksdb_delete_skipped_count":0,"max_rocksdb_delete_skipped_count":0,"sum_rocksdb_key_skipped_count":0,"max_rocksdb_key_skipped_count":0,"sum_rocksdb_block_cache_hit_count":0,"max_rocksdb_block_cache_hit_count":0,"sum_rocksdb_block_read_count":0,"max_rocksdb_block_read_count":0,"sum_rocksdb_block_read_byte":0,"max_rocksdb_block_read_byte":0,"commit_count":0,"sum_get_commit_ts_time":0,"max_get_commit_ts_time":0,"sum_prewrite_time":0,"max_prewrite_time":0,"sum_commit_time":0,"max_commit_time":0,"sum_local_latch_time":0,"max_local_latch_time":0,"sum_commit_backoff_time":0,"max_commit_backoff_time":0,"sum_resolve_lock_time":0,"max_resolve_lock_time":0,"sum_write_keys":0,"max_write_keys":0,"sum_write_size":0,"max_write_size":0,"sum_prewrite_region_num":0,"max_prewrite_region_num":0,"sum_txn_retry":0,"max_txn_retry":0,"sum_backoff_times":0,"backoff_types":{"regionMiss":1,"tikvRPC":2},"auth_users":{"alice":{},"bob":{}},"sum_mem":0,"max_mem":0,"sum_disk":0,"max_disk":0,"sum_affected_rows":0,"sum_kv_total":0,"sum_pd_total":0,"sum_backoff_total":0,"sum_write_sql_resp_total":0,"sum_tidb_cpu":0,"sum_tikv_cpu":0,"sum_result_rows":0,"max_result_rows":0,"min_result_rows":0,"prepared":false,"first_seen":"2026-12-21T15:30:45.123456789+09:00","last_seen":"2026-12-21T15:31:00Z","plan_in_cache":false,"plan_cache_hits":0,"plan_in_binding":false,"exec_retry_count":0,"exec_retry_time":0,"resource_group_name":"","sum_rru":0,"sum_wru":0,"sum_ru_wait_duration":0,"max_rru":0,"max_wru":0,"max_ru_wait_duration":0,"plan_cache_unqualified_count":0,"plan_cache_unqualified_last_reason":"","storage_kv":true,"storage_mpp":false}"#;
+        let rec_html = StmtRecord {
+            begin: 1_700_000_000,
+            end: 1_700_001_800,
+            schema_name: "test".to_owned(),
+            digest: "abcd1234".to_owned(),
+            plan_digest: "plan5678".to_owned(),
+            stmt_type: "Select".to_owned(),
+            normalized_sql: "select * from `t` where `k` > ? and `b` < ? & ?".to_owned(),
+            table_names: "test.t".to_owned(),
+            sample_sql: "select * from `t` where `k` > 1 and `b` < 2 & 3 /* \x00\x08\x0c\n\r\t\u{2028}\u{2029} */"
+                .as_bytes()
+                .to_vec(),
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+            exec_count: 5,
+            sum_errors: 1,
+            sum_warnings: 2,
+            sum_latency: 500_000,
+            max_latency: 200_000,
+            min_latency: 50_000,
+            backoff_types: BTreeMap::from([
+                ("tikvRPC".to_owned(), 2),
+                ("regionMiss".to_owned(), 1),
+            ]),
+            auth_users: BTreeMap::from([
+                ("bob".to_owned(), EmptyStruct {}),
+                ("alice".to_owned(), EmptyStruct {}),
+            ]),
+            first_seen: t1.clone(),
+            last_seen: t2.clone(),
+            storage_kv: true,
+            ..Default::default()
+        };
+        assert_eq!(rec_html.marshal_go_json().unwrap(), go_html.as_bytes());
+
+        // Valid literal U+FFFD is emitted as raw UTF-8 EF BF BD, while invalid truncated bytes
+        // 0xE4 0xB8 are emitted as 6-character `\ufffd` escapes.
+        let go_invalid_utf8 = format!(
+            r#"{{"begin":1700000000,"end":1700001800,"schema_name":"","digest":"","plan_digest":"","stmt_type":"Select","normalized_sql":"","table_names":"","is_internal":false,"sample_sql":"select '{}\ufffd\ufffd(len:18)","charset":"","collation":"","prev_sql":"","sample_plan":"","sample_binary_plan":"","plan_hint":"","index_names":null,"exec_count":0,"sum_errors":0,"sum_warnings":0,"sum_latency":0,"max_latency":0,"min_latency":0,"sum_parse_latency":0,"max_parse_latency":0,"sum_compile_latency":0,"max_compile_latency":0,"sum_num_cop_tasks":0,"max_cop_process_time":0,"max_cop_process_address":"","max_cop_wait_time":0,"max_cop_wait_address":"","sum_process_time":0,"max_process_time":0,"sum_wait_time":0,"max_wait_time":0,"sum_backoff_time":0,"max_backoff_time":0,"sum_total_keys":0,"max_total_keys":0,"sum_processed_keys":0,"max_processed_keys":0,"sum_rocksdb_delete_skipped_count":0,"max_rocksdb_delete_skipped_count":0,"sum_rocksdb_key_skipped_count":0,"max_rocksdb_key_skipped_count":0,"sum_rocksdb_block_cache_hit_count":0,"max_rocksdb_block_cache_hit_count":0,"sum_rocksdb_block_read_count":0,"max_rocksdb_block_read_count":0,"sum_rocksdb_block_read_byte":0,"max_rocksdb_block_read_byte":0,"commit_count":0,"sum_get_commit_ts_time":0,"max_get_commit_ts_time":0,"sum_prewrite_time":0,"max_prewrite_time":0,"sum_commit_time":0,"max_commit_time":0,"sum_local_latch_time":0,"max_local_latch_time":0,"sum_commit_backoff_time":0,"max_commit_backoff_time":0,"sum_resolve_lock_time":0,"max_resolve_lock_time":0,"sum_write_keys":0,"max_write_keys":0,"sum_write_size":0,"max_write_size":0,"sum_prewrite_region_num":0,"max_prewrite_region_num":0,"sum_txn_retry":0,"max_txn_retry":0,"sum_backoff_times":0,"backoff_types":{{}},"auth_users":{{"root":{{}}}},"sum_mem":0,"max_mem":0,"sum_disk":0,"max_disk":0,"sum_affected_rows":0,"sum_kv_total":0,"sum_pd_total":0,"sum_backoff_total":0,"sum_write_sql_resp_total":0,"sum_tidb_cpu":0,"sum_tikv_cpu":0,"sum_result_rows":0,"max_result_rows":0,"min_result_rows":0,"prepared":false,"first_seen":"0001-01-01T00:00:00Z","last_seen":"0001-01-01T00:00:00Z","plan_in_cache":false,"plan_cache_hits":0,"plan_in_binding":false,"exec_retry_count":0,"exec_retry_time":0,"resource_group_name":"","sum_rru":0,"sum_wru":0,"sum_ru_wait_duration":0,"max_rru":0,"max_wru":0,"max_ru_wait_duration":0,"plan_cache_unqualified_count":0,"plan_cache_unqualified_last_reason":"","storage_kv":false,"storage_mpp":false}}"#,
+            '\u{FFFD}'
+        );
+        let mut raw_sample = b"select '\xEF\xBF\xBD".to_vec();
+        raw_sample.extend_from_slice(&[0xE4, 0xB8]);
+        raw_sample.extend_from_slice(b"(len:18)");
+        let rec_invalid_utf8 = StmtRecord {
+            begin: 1_700_000_000,
+            end: 1_700_001_800,
+            stmt_type: "Select".to_owned(),
+            sample_sql: raw_sample,
+            auth_users: BTreeMap::from([("root".to_owned(), EmptyStruct {})]),
+            ..Default::default()
+        };
+        assert_eq!(
+            rec_invalid_utf8.marshal_go_json().unwrap(),
+            go_invalid_utf8.as_bytes()
+        );
+
+        let go_ru = r#"{"begin":1700001800,"end":1700003600,"schema_name":"sbtest","digest":"ru_digest","plan_digest":"","stmt_type":"Select","normalized_sql":"","table_names":"","is_internal":false,"sample_sql":"","charset":"","collation":"","prev_sql":"","sample_plan":"","sample_binary_plan":"","plan_hint":"","index_names":["idx_a","idx_b"],"exec_count":3,"sum_errors":0,"sum_warnings":0,"sum_latency":0,"max_latency":0,"min_latency":0,"sum_parse_latency":0,"max_parse_latency":0,"sum_compile_latency":0,"max_compile_latency":0,"sum_num_cop_tasks":0,"max_cop_process_time":0,"max_cop_process_address":"","max_cop_wait_time":0,"max_cop_wait_address":"","sum_process_time":0,"max_process_time":0,"sum_wait_time":0,"max_wait_time":0,"sum_backoff_time":0,"max_backoff_time":0,"sum_total_keys":0,"max_total_keys":0,"sum_processed_keys":0,"max_processed_keys":0,"sum_rocksdb_delete_skipped_count":0,"max_rocksdb_delete_skipped_count":0,"sum_rocksdb_key_skipped_count":0,"max_rocksdb_key_skipped_count":0,"sum_rocksdb_block_cache_hit_count":0,"max_rocksdb_block_cache_hit_count":0,"sum_rocksdb_block_read_count":0,"max_rocksdb_block_read_count":0,"sum_rocksdb_block_read_byte":0,"max_rocksdb_block_read_byte":0,"commit_count":0,"sum_get_commit_ts_time":0,"max_get_commit_ts_time":0,"sum_prewrite_time":0,"max_prewrite_time":0,"sum_commit_time":0,"max_commit_time":0,"sum_local_latch_time":0,"max_local_latch_time":0,"sum_commit_backoff_time":0,"max_commit_backoff_time":0,"sum_resolve_lock_time":0,"max_resolve_lock_time":0,"sum_write_keys":0,"max_write_keys":0,"sum_write_size":0,"max_write_size":0,"sum_prewrite_region_num":0,"max_prewrite_region_num":0,"sum_txn_retry":0,"max_txn_retry":0,"sum_backoff_times":0,"backoff_types":{},"auth_users":{"root":{}},"sum_mem":0,"max_mem":0,"sum_disk":0,"max_disk":0,"sum_affected_rows":0,"sum_kv_total":0,"sum_pd_total":0,"sum_backoff_total":0,"sum_write_sql_resp_total":0,"sum_tidb_cpu":0,"sum_tikv_cpu":0,"sum_result_rows":0,"max_result_rows":0,"min_result_rows":0,"prepared":false,"first_seen":"0001-01-01T00:00:00Z","last_seen":"0001-01-01T00:00:00Z","plan_in_cache":false,"plan_cache_hits":0,"plan_in_binding":false,"exec_retry_count":0,"exec_retry_time":0,"keyspace_name":"ks1","keyspace_id":42,"resource_group_name":"default","sum_rru":1e-7,"sum_wru":1e+21,"sum_ru_wait_duration":1500,"max_rru":0.000001,"max_wru":12.345,"max_ru_wait_duration":900,"plan_cache_unqualified_count":2,"plan_cache_unqualified_last_reason":"a \u003c b \u0026 c \u003e d","storage_kv":true,"storage_mpp":true}"#;
+        let rec_ru = StmtRecord {
+            begin: 1_700_001_800,
+            end: 1_700_003_600,
+            schema_name: "sbtest".to_owned(),
+            digest: "ru_digest".to_owned(),
+            stmt_type: "Select".to_owned(),
+            index_names: vec!["idx_a".to_owned(), "idx_b".to_owned()],
+            exec_count: 3,
+            auth_users: BTreeMap::from([("root".to_owned(), EmptyStruct {})]),
+            keyspace_name: "ks1".to_owned(),
+            keyspace_id: 42,
+            resource_group_name: "default".to_owned(),
+            ru_summary: StmtRuSummary {
+                sum_rru: 1e-7,
+                sum_wru: 1e21,
+                sum_ru_wait_duration: 1500,
+                max_rru: 1e-6,
+                max_wru: 12.345,
+                max_ru_wait_duration: 900,
+            },
+            plan_cache_unqualified_count: 2,
+            plan_cache_unqualified_last_reason: "a < b & c > d".to_owned(),
+            storage_kv: true,
+            storage_mpp: true,
+            ..Default::default()
+        };
+        assert_eq!(rec_ru.marshal_go_json().unwrap(), go_ru.as_bytes());
+
+        let go_prepared = r#"{"begin":1700003600,"end":1700005400,"schema_name":"db1","digest":"prep_digest","plan_digest":"prep_plan_digest","stmt_type":"Select","normalized_sql":"select ? + ?","table_names":"","is_internal":false,"sample_sql":"select 1 + 2 [arguments: (1, 2)]","charset":"","collation":"","prev_sql":"begin /* a \u003c b \u003e c \u0026 d */","sample_plan":"Point_Get_1\t1.00\troot\ttable:t, handle:1","sample_binary_plan":"Cg1Qb2ludF9HZXRfMQ==","plan_hint":"use_index(@`sel_1` `db1`.`t` `idx_k`)","index_names":["idx_k"],"exec_count":10,"sum_errors":0,"sum_warnings":0,"sum_latency":0,"max_latency":0,"min_latency":0,"sum_parse_latency":0,"max_parse_latency":0,"sum_compile_latency":0,"max_compile_latency":0,"sum_num_cop_tasks":0,"max_cop_process_time":0,"max_cop_process_address":"","max_cop_wait_time":0,"max_cop_wait_address":"","sum_process_time":0,"max_process_time":0,"sum_wait_time":0,"max_wait_time":0,"sum_backoff_time":0,"max_backoff_time":0,"sum_total_keys":0,"max_total_keys":0,"sum_processed_keys":0,"max_processed_keys":0,"sum_rocksdb_delete_skipped_count":0,"max_rocksdb_delete_skipped_count":0,"sum_rocksdb_key_skipped_count":0,"max_rocksdb_key_skipped_count":0,"sum_rocksdb_block_cache_hit_count":0,"max_rocksdb_block_cache_hit_count":0,"sum_rocksdb_block_read_count":0,"max_rocksdb_block_read_count":0,"sum_rocksdb_block_read_byte":0,"max_rocksdb_block_read_byte":0,"commit_count":0,"sum_get_commit_ts_time":0,"max_get_commit_ts_time":0,"sum_prewrite_time":0,"max_prewrite_time":0,"sum_commit_time":0,"max_commit_time":0,"sum_local_latch_time":0,"max_local_latch_time":0,"sum_commit_backoff_time":0,"max_commit_backoff_time":0,"sum_resolve_lock_time":0,"max_resolve_lock_time":0,"sum_write_keys":0,"max_write_keys":0,"sum_write_size":0,"max_write_size":0,"sum_prewrite_region_num":0,"max_prewrite_region_num":0,"sum_txn_retry":0,"max_txn_retry":0,"sum_backoff_times":0,"backoff_types":{},"auth_users":{"root":{}},"sum_mem":0,"max_mem":0,"sum_disk":0,"max_disk":0,"sum_affected_rows":0,"sum_kv_total":0,"sum_pd_total":0,"sum_backoff_total":0,"sum_write_sql_resp_total":0,"sum_tidb_cpu":0,"sum_tikv_cpu":0,"sum_result_rows":0,"max_result_rows":0,"min_result_rows":0,"prepared":true,"first_seen":"2026-12-21T15:31:00Z","last_seen":"2026-12-21T15:30:45.123456789+09:00","plan_in_cache":true,"plan_cache_hits":9,"plan_in_binding":true,"exec_retry_count":3,"exec_retry_time":7777,"resource_group_name":"","sum_rru":0,"sum_wru":0,"sum_ru_wait_duration":0,"max_rru":0,"max_wru":0,"max_ru_wait_duration":0,"plan_cache_unqualified_count":0,"plan_cache_unqualified_last_reason":"","storage_kv":false,"storage_mpp":false}"#;
+        let rec_prepared = StmtRecord {
+            begin: 1_700_003_600,
+            end: 1_700_005_400,
+            schema_name: "db1".to_owned(),
+            digest: "prep_digest".to_owned(),
+            plan_digest: "prep_plan_digest".to_owned(),
+            stmt_type: "Select".to_owned(),
+            normalized_sql: "select ? + ?".to_owned(),
+            sample_sql: b"select 1 + 2 [arguments: (1, 2)]".to_vec(),
+            prev_sql: "begin /* a < b > c & d */".to_owned(),
+            sample_plan: "Point_Get_1\t1.00\troot\ttable:t, handle:1".to_owned(),
+            sample_binary_plan: "Cg1Qb2ludF9HZXRfMQ==".to_owned(),
+            plan_hint: "use_index(@`sel_1` `db1`.`t` `idx_k`)".to_owned(),
+            index_names: vec!["idx_k".to_owned()],
+            exec_count: 10,
+            prepared: true,
+            plan_in_cache: true,
+            plan_cache_hits: 9,
+            plan_in_binding: true,
+            exec_retry_count: 3,
+            exec_retry_time: 7777,
+            auth_users: BTreeMap::from([("root".to_owned(), EmptyStruct {})]),
+            first_seen: t2,
+            last_seen: t1,
+            ..Default::default()
+        };
+        assert_eq!(
+            rec_prepared.marshal_go_json().unwrap(),
+            go_prepared.as_bytes()
+        );
+
+        // Parse -> re-marshal round-trip is also byte-identical for all valid-UTF-8 Go lines.
+        for go_line in [go_empty, go_html, go_ru, go_prepared] {
+            let parsed: StmtRecord = serde_json::from_str(go_line).unwrap();
+            assert_eq!(parsed.marshal_go_json().unwrap(), go_line.as_bytes());
+        }
+
+        // NaN and Inf floats must fail just like Go `encoding/json.UnsupportedValueError`.
+        let mut bad_float = StmtRecord::default();
+        bad_float.ru_summary.sum_rru = f64::NAN;
+        assert!(bad_float.marshal_go_json().is_err());
+        bad_float.ru_summary.sum_rru = f64::INFINITY;
+        assert!(bad_float.marshal_go_json().is_err());
     }
 
     #[test]
@@ -1112,9 +1563,9 @@ mod tests {
         super::super::TEST_MAX_SQL_LENGTH_OVERRIDE.set(Some(0));
         assert_eq!(format_sql(b"select 1"), b"(len:8)");
 
-        // Match Lydia's live Go v8.5.8 verification: raw partial UTF-8 byte kept in memory
-        // (`STATEMENTS_SUMMARY.QUERY_SAMPLE_TEXT`), replaced per byte with U+FFFD (`EF BF BD`)
-        // on JSON marshal (`STATEMENTS_SUMMARY_HISTORY`).
+        // Match Go v8.5.8: raw partial UTF-8 byte kept in memory
+        // (`STATEMENTS_SUMMARY.QUERY_SAMPLE_TEXT`), emitted as 6-char `\ufffd` escape on JSON
+        // marshal (matching Go `encoding/json.appendString`), and decoded back as U+FFFD (`EF BF BD`).
         let sql = "select a, '日本語テキスト' from t where id = 1";
         let sql_bytes = sql.as_bytes();
         super::super::TEST_MAX_SQL_LENGTH_OVERRIDE.set(Some(21));
@@ -1130,8 +1581,16 @@ mod tests {
             sample_sql: truncated,
             ..Default::default()
         };
-        let json = serde_json::to_string(&rec).unwrap();
-        let decoded: StmtRecord = serde_json::from_str(&json).unwrap();
+        let json_bytes = rec.marshal_go_json().unwrap();
+        let json_str = std::str::from_utf8(&json_bytes).unwrap();
+        assert!(
+            json_str.contains(&format!(
+                r#""sample_sql":"select a, '日本語\ufffd(len:{})""#,
+                sql_bytes.len()
+            )),
+            "expected Go 6-char \\ufffd escape in JSON wire bytes, got: {json_str}"
+        );
+        let decoded: StmtRecord = serde_json::from_slice(&json_bytes).unwrap();
         let expected_hist = format!("select a, '日本語\u{FFFD}(len:{})", sql_bytes.len());
         assert_eq!(decoded.sample_sql, expected_hist.as_bytes());
     }

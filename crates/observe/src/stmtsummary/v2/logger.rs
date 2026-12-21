@@ -133,10 +133,11 @@ impl StmtLogStorage {
         Self { sink }
     }
 
-    /// Serializes a single `StmtRecord` as compact JSON and writes one `\n`-terminated line.
+    /// Serializes a single `StmtRecord` as compact JSON matching Go `encoding/json.Marshal`
+    /// byte-for-byte and writes one `\n`-terminated line.
     // go: stmtLogStorage.log L1
     pub fn log(&self, record: &StmtRecord) {
-        match serde_json::to_vec(record) {
+        match record.marshal_go_json() {
             Ok(json) => self.write_json_line(&json),
             Err(err) => {
                 let err_str = err.to_string();
@@ -168,7 +169,7 @@ impl StmtLogStorage {
                 let mut r = rec_arc.lock();
                 r.begin = begin_sec;
                 r.end = end_sec;
-                serde_json::to_vec(&*r)
+                r.marshal_go_json()
             };
             match encoded {
                 Ok(json) => self.write_json_line(&json),
@@ -187,7 +188,7 @@ impl StmtLogStorage {
             if other.exec_count > 0 {
                 other.begin = begin_sec;
                 other.end = end_sec;
-                Some(serde_json::to_vec(&*other))
+                Some(other.marshal_go_json())
             } else {
                 None
             }
