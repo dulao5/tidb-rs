@@ -1002,9 +1002,9 @@ impl SessionVars {
 /// hook only stores `MaxPreparedStmtCountValue` (instance-wide prepared-statement cap, #964),
 /// `tidb_table_cache_lease`, whose hook only stores `TableCacheLease` (D06.4 part 2),
 /// the 6 dynamic statements-summary global variables (whose hooks only update the in-memory
-/// `stmt_summary::*` atomics and LRU map), and the 3 TopSQL global variables (`tidb_enable_top_sql`
-/// and the 2 cap variables updating `topsql_state` atomics).
-pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 19] = [
+/// `stmt_summary::*` atomics and LRU map), and the 4 TopSQL global variables (`tidb_enable_top_sql`,
+/// the 2 cap variables, and `tidb_top_sql_sample_rate` updating `topsql_state` atomics).
+pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 20] = [
     super::names::TiDBServerMemoryLimit,
     super::names::TiDBServerMemoryLimitSessMinSize,
     "tidb_mem_oom_action",
@@ -1024,9 +1024,10 @@ pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 19] = [
     "tidb_enable_top_sql",
     "tidb_top_sql_max_time_series_count",
     "tidb_top_sql_max_meta_count",
+    super::variable::TiDBTopSQLSampleRate,
 ];
 
-struct DefaultOnlyGlobalAccessor;
+pub(super) struct DefaultOnlyGlobalAccessor;
 
 impl GlobalVarAccessor for DefaultOnlyGlobalAccessor {
     fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
@@ -1114,15 +1115,15 @@ const _: fn() = || {
 };
 
 #[cfg(test)]
-mod readonly_global_sync_tests {
+pub(super) mod readonly_global_sync_tests {
     use super::super::hook_state::{TopSQLMaxCollect, TopSQLMaxStatementCount, stmt_summary};
     use super::*;
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
 
-    static SYNC_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(in crate::variable) static SYNC_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    struct GlobalsRestore {
+    pub(in crate::variable) struct GlobalsRestore {
         table_cache_lease: i64,
         enabled: bool,
         enable_internal: bool,
@@ -1133,10 +1134,11 @@ mod readonly_global_sync_tests {
         top_sql_enabled: bool,
         top_sql_max_stmt: i64,
         top_sql_max_collect: i64,
+        top_sql_sample_rate: f64,
     }
 
     impl GlobalsRestore {
-        fn capture() -> Self {
+        pub(in crate::variable) fn capture() -> Self {
             Self {
                 table_cache_lease: super::super::tidb_vars::TableCacheLease.load(Ordering::SeqCst),
                 enabled: stmt_summary::Enabled.load(Ordering::SeqCst),
@@ -1148,6 +1150,7 @@ mod readonly_global_sync_tests {
                 top_sql_enabled: crate::topsql_state::top_sql_enabled(),
                 top_sql_max_stmt: TopSQLMaxStatementCount.load(Ordering::SeqCst),
                 top_sql_max_collect: TopSQLMaxCollect.load(Ordering::SeqCst),
+                top_sql_sample_rate: crate::topsql_state::top_sql_sample_rate(),
             }
         }
     }
@@ -1169,6 +1172,7 @@ mod readonly_global_sync_tests {
             }
             TopSQLMaxStatementCount.store(self.top_sql_max_stmt, Ordering::SeqCst);
             TopSQLMaxCollect.store(self.top_sql_max_collect, Ordering::SeqCst);
+            crate::topsql_state::set_top_sql_sample_rate(self.top_sql_sample_rate);
         }
     }
 

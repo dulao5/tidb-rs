@@ -1464,7 +1464,6 @@ pub struct PlanCacheKeyEnv<'a> {
 /// The key is written into `stmt.cache_key` (the statement's reusable buffer); returns
 /// `(binding, cacheable, reason)`. Fields the new stack does not carry take the value Go has
 /// in the same situation: when `mysql.bind_info` has an enabled binding matching the prepared
-/// statement (`tidb_use_plan_baselines = ON`), this returns `blocked-by:D13.2` before hitting
 /// statement (`tidb_use_plan_baselines = ON`), its `bind_sql` is hashed into the plan cache
 /// key (and `IGNORE_PLAN_CACHE` marks the execution uncacheable). User identity
 /// (the session has none: Go's nil `User` in tests, empty names), statistics version 0 of

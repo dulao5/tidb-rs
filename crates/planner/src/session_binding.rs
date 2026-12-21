@@ -156,6 +156,7 @@ impl PendingSessionBinding {
                 if hints_str.is_empty() && !warns.is_empty() {
                     return Err(warns.into_iter().next().expect("checked non-empty"));
                 }
+                let _ = entry.compiled_id.set(hints_str);
                 let _ = entry
                     .compiled_hints
                     .set(Ok(Arc::new(hints_set) as Arc<dyn Any + Send + Sync>));
@@ -698,6 +699,7 @@ pub fn begin_prepare_session_binding(
             is_universal: false,
             unported_ast: false,
             invalid: AtomicBool::new(false),
+            compiled_id: OnceLock::new(),
             compiled_hints: OnceLock::new(),
         });
         return Ok(PendingSessionBinding::Ready(entry));
@@ -745,6 +747,7 @@ pub fn begin_prepare_session_binding(
         is_universal,
         unported_ast: false,
         invalid: AtomicBool::new(false),
+        compiled_id: OnceLock::new(),
         compiled_hints: OnceLock::new(),
     });
 

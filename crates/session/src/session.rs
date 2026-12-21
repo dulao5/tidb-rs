@@ -1229,6 +1229,11 @@ impl tidb_sessionctx::context::DomainAccessor for CheckedDomainAccessor {
         )
     }
 
+    // glue: delegates to DomainAccessor::record_binding_cache_hit
+    fn record_binding_cache_hit(&self) {
+        tidb_sessionctx::context::DomainAccessor::record_binding_cache_hit(self.inner.as_ref());
+    }
+
     // glue: delegates to DomainAccessor::log_slow_query
     fn log_slow_query(&self, query: tidb_sessionctx::context::SlowQueryInfo) {
         tidb_sessionctx::context::DomainAccessor::log_slow_query(self.inner.as_ref(), query);
@@ -1323,6 +1328,11 @@ impl tidb_sessionctx::context::DomainAccessor for SnapshotDomainAccessor {
             exact_digest,
             fuzzy_digest,
         )
+    }
+
+    // glue: delegates to DomainAccessor::record_binding_cache_hit
+    fn record_binding_cache_hit(&self) {
+        tidb_sessionctx::context::DomainAccessor::record_binding_cache_hit(self.inner.as_ref());
     }
 
     // glue: delegates to DomainAccessor::log_slow_query
@@ -3371,14 +3381,14 @@ impl SessionContext for SessionCore {
             info.status_port as u64,
         ))
     }
-    // glue: interface method BindHandle.GetAllGlobalBindings for ShowExec.fetchShowBind
+    // glue: interface method BindHandle.GetAllGlobalBindings for ShowExec.fetchShowBind (reads cache, zero KV scan)
     fn get_all_global_bindings(
         &mut self,
     ) -> BoxFuture<'_, Result<Vec<Arc<tidb_sessionctx::context::SqlBindingEntry>>, Error>> {
         let domain = self.get_domain();
         async move {
             match domain {
-                Some(d) => d.reload_and_list_global_bindings().await,
+                Some(d) => Ok(d.list_global_bindings()),
                 None => Ok(Vec::new()),
             }
         }
@@ -3534,8 +3544,8 @@ impl SessionContext for SessionCore {
         }
         .boxed()
     }
-    // glue: D12.12 SHOW6b Domain::fetch_binding_cache_status hook for SHOW BINDING_CACHE STATUS
-    fn fetch_binding_cache_status(&mut self) -> BoxFuture<'_, Result<(i64, i64, i64), Error>> {
+    // glue: D12.12 SHOW6b / D13.2 S1 Domain::fetch_binding_cache_status hook for SHOW BINDING_CACHE STATUS
+    fn fetch_binding_cache_status(&mut self) -> BoxFuture<'_, Result<(i64, i64, i64, i64), Error>> {
         let domain = self.get_domain();
         async move {
             match domain {
@@ -3543,7 +3553,7 @@ impl SessionContext for SessionCore {
                 None => {
                     let cap = tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
                         .load(std::sync::atomic::Ordering::SeqCst);
-                    Ok((0, 0, cap))
+                    Ok((0, 0, 0, cap))
                 }
             }
         }
@@ -4147,6 +4157,7 @@ impl Session {
         store_wired: bool,
     ) -> Session {
         tidb_planner::register_expression_hooks();
+        tidb_planner::bindinfo::register_binding_hint_preparer();
         let mut vars = SessionVars::new(global);
         let killer = SqlKiller::new();
         killer.conn_id.store(vars.connection_id, Ordering::SeqCst);
@@ -4877,6 +4888,51 @@ impl Session {
         res
     }
 
+    // glue: D13.2 Decision 4A async pre-resolution for LRU-evicted global SQL bindings
+    async fn preload_evicted_sql_bindings(&mut self, stmt_node: &ast::Stmt) {
+        self.core.sctx.vars.binding_preloaded_from_storage = false;
+        if !self.core.sctx.vars.use_plan_baselines {
+            return;
+        }
+        let Some(domain) = self.core.get_domain() else {
+            return;
+        };
+        if !domain.bind_info_cache().has_evicted() {
+            return;
+        }
+        let fuzzy_digest = match stmt_node {
+            ast::Stmt::Execute(exec_stmt) => {
+                if let Ok(prep_stmt) = get_prepared_stmt(exec_stmt, &self.core.sctx.vars) {
+                    let guard = prep_stmt.lock();
+                    if !guard.binding_info.fuzzy_digest.is_empty() {
+                        Some(guard.binding_info.fuzzy_digest.clone())
+                    } else {
+                        tidb_parser::normalize_stmt_for_binding(&guard.prepared_ast.stmt, "", true)
+                            .map(|(_, fd)| fd)
+                    }
+                } else {
+                    None
+                }
+            }
+            ast::Stmt::Select(_) | ast::Stmt::SetOpr(_) | ast::Stmt::Explain(_) => {
+                tidb_parser::normalize_stmt_for_binding(stmt_node, "", true).map(|(_, fd)| fd)
+            }
+            _ => None,
+        };
+        let Some(fd) = fuzzy_digest else {
+            return;
+        };
+        let timeout_ms = self.core.sctx.vars.load_binding_timeout;
+        if let Some(warn_msg) = domain.preload_evicted_bindings(&fd, timeout_ms).await {
+            self.core.sctx.vars.binding_preloaded_from_storage = true;
+            self.core
+                .sctx
+                .vars
+                .stmt_ctx()
+                .append_warning(tidb_base::errors::new(warn_msg));
+        }
+    }
+
     // go-part: session.ExecuteStmt
     async fn execute_stmt_with_raw_span_inner(
         &mut self,
@@ -5094,6 +5150,11 @@ impl Session {
         // the missing table asynchronously in the live domain InfoSchema and retry (bounded).
         self.core.sctx.nonexistent_domain_tables.clear();
         self.core.sctx.subquery_read_ts = None;
+        // D13.2 Decision 4A: when LRU eviction has occurred in the global binding cache,
+        // asynchronously preload any evicted `sql_digest` matching this statement before
+        // synchronous compilation so the first statement hits the binding without blocking
+        // inside `&dyn DomainAccessor`.
+        self.preload_evicted_sql_bindings(&stmt_node).await;
         let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&self.core.sctx);
         let preprocess_sub_queries_before = self.core.sctx.vars.preprocess_sub_queries;
         let duration_preprocess_sub_query_before =

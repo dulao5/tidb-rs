@@ -2908,43 +2908,6 @@ pub fn construct_result_of_show_create_resource_group(
     )
 }
 
-/// Computes cached binding memory usage in bytes matching Go's `calcBindCacheKVMem`
-/// (`pkg/bindinfo/binding_cache.go:306-310`) + `Binding.size()` (`pkg/bindinfo/binding.go:234-237`):
-/// - `len(key.Hash())` (the SQL digest cache key) counted once per distinct `sql_digest`.
-/// - For each enabled cached binding: `len(OriginalSQL) + len(Db) + len(BindSQL) + len(Status)
-///   + 2*unsafe.Sizeof(types.Time) + len(Charset) + len(Collation) + len(ID)`, where
-///   `unsafe.Sizeof(types.Time) == 8` (`type Time struct{ coreTime }` = `uint64`) and `ID` is
-///   the restored hints string (`hintsSet.Restore()`, `pkg/bindinfo/binding.go:181`).
-// glue: Go calcBindCacheKVMem + Binding.size() formula for SHOW BINDING_CACHE STATUS
-pub(crate) fn calc_bind_cache_mem_usage(
-    bindings: &[Arc<tidb_sessionctx::context::SqlBindingEntry>],
-) -> i64 {
-    const GO_TYPES_TIME_SIZE: usize = 8;
-    let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut total: i64 = 0;
-    for entry in bindings {
-        if entry.status != "enabled" && entry.status != "using" {
-            continue;
-        }
-        if seen_keys.insert(entry.sql_digest.as_str()) {
-            total += entry.sql_digest.len() as i64;
-        }
-        let id_len = tidb_planner::bindinfo::prepare_entry_hints(entry)
-            .ok()
-            .and_then(|hs| hs.restore().ok())
-            .map_or(0, |s| s.len());
-        total += (entry.original_sql.len()
-            + entry.default_db.len()
-            + entry.bind_sql.len()
-            + entry.status.len()
-            + 2 * GO_TYPES_TIME_SIZE
-            + entry.charset.len()
-            + entry.collation.len()
-            + id_len) as i64;
-    }
-    total
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3105,6 +3068,7 @@ mod tests {
                 unported_ast: false,
                 invalid: AtomicBool::new(false),
                 compiled_hints: OnceLock::new(),
+                compiled_id: OnceLock::new(),
             })
         };
 
@@ -3115,13 +3079,6 @@ mod tests {
             "enabled",
             &digest,
         );
-        let disabled = mk(
-            "select * from `test` . `t2`",
-            "SELECT * FROM `test`.`t2`",
-            "test",
-            "disabled",
-            &"b".repeat(64),
-        );
         // Expected: key(64) + orig(41) + db(4) + bind(67) + status(7) + 2*8(16) +
         // charset(7) + collation(11) + restored hints("use_index(@`sel_1` `test`.`t` `idx_a`)").
         let hints_len = tidb_planner::bindinfo::prepare_entry_hints(&enabled)
@@ -3131,6 +3088,9 @@ mod tests {
             .len();
         assert!(hints_len > 0);
         let expected = (64 + 41 + 4 + 67 + 7 + 16 + 7 + 11 + hints_len) as i64;
-        assert_eq!(calc_bind_cache_mem_usage(&[enabled, disabled]), expected);
+        assert_eq!(
+            tidb_domain::bind_info::calc_bind_cache_kv_mem(&digest, &[enabled]),
+            expected
+        );
     }
 }
