@@ -805,43 +805,6 @@ impl Transaction for BenchTxn {
     }
 }
 
-impl Storage for BenchStore {
-    fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
-        let snap = self.get_snapshot(tidb_kv::version::MaxVersion);
-        Box::pin(async move {
-            Ok(Box::new(BenchTxn {
-                snap,
-                opts: HashMap::new(),
-            }) as Box<dyn Transaction>)
-        })
-    }
-    fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
-        // BenchStore is held inside Arc<BenchStore> by callers; expose via BenchStorageWrapper.
-        unimplemented!("use BenchStorageWrapper")
-    }
-    fn get_client(&self) -> Arc<dyn Client> {
-        unimplemented!()
-    }
-    fn close(&self) -> Result<(), Error> {
-        Ok(())
-    }
-    fn uuid(&self) -> String {
-        String::new()
-    }
-    fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
-        Box::pin(async { Ok(Version { ver: 1 }) })
-    }
-    fn name(&self) -> String {
-        "bench".to_owned()
-    }
-    fn describe(&self) -> String {
-        "bench".to_owned()
-    }
-    fn get_min_safe_ts(&self, _: &str) -> u64 {
-        0
-    }
-}
-
 struct BenchStorageWrapper(Arc<BenchStore>);
 
 impl Storage for BenchStorageWrapper {
@@ -892,7 +855,9 @@ impl Requirement for BenchReq {
 
 // -----------------------------------------------------------------------------
 // Prototype Stage-1 zero-AST streaming JSON key validator (§7.2 Option (b))
-// Measured in S1 before S5 implementation to quantify real CPU & wall overhead.
+// S1 timing prototype to bound key-validation CPU/wall cost at 100k/300k/700k before S5.
+// Production S5 will implement complete per-field scalar type/width checks, full nested
+// rule coverage, and the differential fuzz oracle against `TableInfo::unmarshal_json_strict`.
 // -----------------------------------------------------------------------------
 
 const USER_IDENTITY_FIELDS: &[&str] = &[
@@ -1653,16 +1618,11 @@ fn validate_table_info_json_zero_ast(value: &[u8]) -> Option<ZeroAstResult> {
 // Benchmark runners
 // -----------------------------------------------------------------------------
 
-async fn full_load_strict(
+/// Scans DB metadata from storage once, returning `(db_infos, scan_wall_ms, scan_cpu_ms)`.
+async fn scan_db_infos_strict(
     storage: &Arc<BenchStorageWrapper>,
-    data: &Arc<Data>,
-    schema_version: i64,
-    cache_bytes: u64,
     unbounded_all_tables: bool,
-) -> (InfoSchemaV2, f64, f64, f64, f64) {
-    tidb_sessionctx::variable::tidb_vars::SchemaCacheSize.store(cache_bytes, Ordering::SeqCst);
-    data.set_cache_capacity(cache_bytes);
-
+) -> (Vec<DBInfo>, f64, f64) {
     let snap = storage.get_snapshot(tidb_kv::version::MaxVersion);
     let m = meta::new_reader(snap).with_strict_meta_decode(true);
 
@@ -1698,6 +1658,18 @@ async fn full_load_strict(
     }
     let scan_wall_ms = scan_wall_t0.elapsed().as_secs_f64() * 1000.0;
     let scan_cpu_ms = process_cpu_ms() - scan_cpu_t0;
+    (db_infos, scan_wall_ms, scan_cpu_ms)
+}
+
+async fn build_from_db_infos(
+    storage: &Arc<BenchStorageWrapper>,
+    data: &Arc<Data>,
+    db_infos: Vec<DBInfo>,
+    schema_version: i64,
+    cache_bytes: u64,
+) -> (InfoSchemaV2, f64, f64) {
+    tidb_sessionctx::variable::tidb_vars::SchemaCacheSize.store(cache_bytes, Ordering::SeqCst);
+    data.set_cache_capacity(cache_bytes);
 
     let build_wall_t0 = Instant::now();
     let build_cpu_t0 = process_cpu_ms();
@@ -1711,7 +1683,20 @@ async fn full_load_strict(
     let is = builder.build(schema_version as u64 * 100).await;
     let build_wall_ms = build_wall_t0.elapsed().as_secs_f64() * 1000.0;
     let build_cpu_ms = process_cpu_ms() - build_cpu_t0;
+    (is, build_wall_ms, build_cpu_ms)
+}
 
+async fn full_load_strict(
+    storage: &Arc<BenchStorageWrapper>,
+    data: &Arc<Data>,
+    schema_version: i64,
+    cache_bytes: u64,
+    unbounded_all_tables: bool,
+) -> (InfoSchemaV2, f64, f64, f64, f64) {
+    let (db_infos, scan_wall_ms, scan_cpu_ms) =
+        scan_db_infos_strict(storage, unbounded_all_tables).await;
+    let (is, build_wall_ms, build_cpu_ms) =
+        build_from_db_infos(storage, data, db_infos, schema_version, cache_bytes).await;
     (is, scan_wall_ms, scan_cpu_ms, build_wall_ms, build_cpu_ms)
 }
 
@@ -1983,6 +1968,7 @@ fn run_reader_workload(
     let stop = Arc::new(AtomicBool::new(false));
     let total_point_ops = Arc::new(AtomicU64::new(0));
     let total_list_ops = Arc::new(AtomicU64::new(0));
+    let barrier = Arc::new(std::sync::Barrier::new(readers + 1));
 
     let mut handles = Vec::with_capacity(readers);
     for r_id in 0..readers {
@@ -1990,6 +1976,7 @@ fn run_reader_workload(
         let stop_c = Arc::clone(&stop);
         let pts_c = Arc::clone(&total_point_ops);
         let lst_c = Arc::clone(&total_list_ops);
+        let bar_c = Arc::clone(&barrier);
         let dbs = cfg.dbs;
         let mixed = cfg.mixed_case_pct;
         handles.push(std::thread::spawn(move || {
@@ -1997,11 +1984,17 @@ fn run_reader_workload(
                 .enable_all()
                 .build()
                 .unwrap();
+            bar_c.wait();
             rt.block_on(async move {
+                const SAMPLE_CAP: usize = 100_000;
+                const LIST_CAP: usize = 10_000;
                 let mut point_lat_us = Vec::with_capacity(8192);
                 let mut list_lat_us = Vec::with_capacity(512);
+                let mut max_point_us = 0.0f64;
+                let mut max_list_us = 0.0f64;
                 let mut x: u64 = (r_id as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let mut iter = 0u64;
+                let mut list_iter = 0u64;
                 while !stop_c.load(Ordering::Relaxed) {
                     x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
                     let idx = (x as usize) % hot;
@@ -2018,8 +2011,16 @@ fn run_reader_workload(
                         let _ = is_c.table_by_id(Ctx::background(), tid).await;
                     }
                     let us = t0.elapsed().as_secs_f64() * 1e6;
-                    if point_lat_us.len() < 100_000 {
+                    if us > max_point_us {
+                        max_point_us = us;
+                    }
+                    if point_lat_us.len() < SAMPLE_CAP {
                         point_lat_us.push(us);
+                    } else {
+                        let slot = (x as usize) % ((iter as usize) + 1);
+                        if slot < SAMPLE_CAP {
+                            point_lat_us[slot] = us;
+                        }
                     }
                     pts_c.fetch_add(1, Ordering::Relaxed);
 
@@ -2027,33 +2028,51 @@ fn run_reader_workload(
                         let lt0 = Instant::now();
                         let _ = is_c.schema_simple_table_infos(&db_ci);
                         let lus = lt0.elapsed().as_secs_f64() * 1e6;
-                        if list_lat_us.len() < 10_000 {
-                            list_lat_us.push(lus);
+                        if lus > max_list_us {
+                            max_list_us = lus;
                         }
+                        if list_lat_us.len() < LIST_CAP {
+                            list_lat_us.push(lus);
+                        } else {
+                            let slot = (x as usize) % ((list_iter as usize) + 1);
+                            if slot < LIST_CAP {
+                                list_lat_us[slot] = lus;
+                            }
+                        }
+                        list_iter += 1;
                         lst_c.fetch_add(1, Ordering::Relaxed);
                     }
                     iter += 1;
                 }
-                (point_lat_us, list_lat_us)
+                (point_lat_us, list_lat_us, max_point_us, max_list_us)
             })
         }));
     }
 
+    barrier.wait();
     let t0 = Instant::now();
     std::thread::sleep(duration);
     stop.store(true, Ordering::Relaxed);
     if let Some(bg) = bg_stop {
         bg.store(true, Ordering::Relaxed);
     }
-    let elapsed_s = t0.elapsed().as_secs_f64();
 
     let mut all_point = Vec::new();
     let mut all_list = Vec::new();
+    let mut max_point_us = 0.0f64;
+    let mut max_list_us = 0.0f64;
     for h in handles {
-        let (mut p, mut l) = h.join().unwrap();
+        let (mut p, mut l, mp, ml) = h.join().unwrap();
         all_point.append(&mut p);
         all_list.append(&mut l);
+        if mp > max_point_us {
+            max_point_us = mp;
+        }
+        if ml > max_list_us {
+            max_list_us = ml;
+        }
     }
+    let elapsed_s = t0.elapsed().as_secs_f64();
     all_point.sort_by(|a, b| a.total_cmp(b));
     all_list.sort_by(|a, b| a.total_cmp(b));
     let pts = total_point_ops.load(Ordering::Relaxed);
@@ -2071,11 +2090,11 @@ fn run_reader_workload(
         "point_p50_us": pct_us(&all_point, 0.50),
         "point_p99_us": pct_us(&all_point, 0.99),
         "point_p999_us": pct_us(&all_point, 0.999),
-        "point_max_stall_ms": all_point.last().copied().unwrap_or(0.0) / 1000.0,
+        "point_max_stall_ms": max_point_us / 1000.0,
         "list_ops": lst,
         "list_p50_us": pct_us(&all_list, 0.50),
         "list_p99_us": pct_us(&all_list, 0.99),
-        "list_max_stall_ms": all_list.last().copied().unwrap_or(0.0) / 1000.0,
+        "list_max_stall_ms": max_list_us / 1000.0,
     }));
 }
 
@@ -2186,9 +2205,11 @@ async fn main() {
         return;
     }
 
+    let mut latest_is = is;
     if cfg.mode == "all" || cfg.mode == "load" {
-        let (_, r_scan_w, r_scan_c, r_build_w, r_build_c) =
+        let (reloaded_is, r_scan_w, r_scan_c, r_build_w, r_build_c) =
             full_load_strict(&storage, &data, 2, cache_bytes, unbounded_all).await;
+        latest_is = reloaded_is;
         let mem_reload = read_mem();
         emit_json(&serde_json::json!({
             "engine": "rust",
@@ -2214,15 +2235,16 @@ async fn main() {
 
     let (mut cur_is, mut cur_ver) =
         if cfg.mode == "all" || cfg.mode == "ddl" || cfg.mode == "concurrent" {
-            run_ddl_bench(&cfg, &store, &storage, &data, &is).await
+            run_ddl_bench(&cfg, &store, &storage, &data, &latest_is).await
         } else {
-            (is, 2)
+            let v = latest_is.schema_meta_version();
+            (latest_is, v)
         };
     if cfg.mode == "ddl" {
         return;
     }
 
-    // Concurrent query regimes: (a) steady read, (b) reload, (c) DDL churn, (d) GC.
+    // Concurrent query regimes: (a) steady read, (b) reload write-lock overlap, (c) DDL churn, (d) GC.
     let dur = Duration::from_millis(cfg.duration_ms);
     let hot_set = 10_000.min(cfg.tables);
     let _ = warmup_hot_set(&cfg, &cur_is, hot_set).await;
@@ -2241,8 +2263,10 @@ async fn main() {
         );
     }
 
-    // (b) Concurrent background full reload (4 readers)
+    // (b) Concurrent background full reload (4 readers) — pre-scan db_infos so the concurrent
+    // window genuinely overlaps `reset_before_full_load` + `init_with_db_infos` write locks!
     {
+        let (prescanned_dbs, _, _) = scan_db_infos_strict(&storage, unbounded_all).await;
         let bg_stop = Arc::new(AtomicBool::new(false));
         let bg_stop_c = Arc::clone(&bg_stop);
         let storage_c = Arc::clone(&storage);
@@ -2255,9 +2279,15 @@ async fn main() {
                 .unwrap();
             rt.block_on(async move {
                 let mut v = next_ver;
-                if !bg_stop_c.load(Ordering::Relaxed) {
-                    let _ =
-                        full_load_strict(&storage_c, &data_c, v, cache_bytes, unbounded_all).await;
+                while !bg_stop_c.load(Ordering::Relaxed) {
+                    let _ = build_from_db_infos(
+                        &storage_c,
+                        &data_c,
+                        prescanned_dbs.clone(),
+                        v,
+                        cache_bytes,
+                    )
+                    .await;
                     v += 1;
                 }
                 v

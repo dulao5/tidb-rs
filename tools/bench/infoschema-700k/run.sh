@@ -87,6 +87,9 @@ for l in sys.stdin:
 fi
 
 : >"$out/results.log"
+if [ "$gctrace" = 1 ]; then
+  : >"$out/go_gctrace.log"
+fi
 IFS=',' read -ra scale_arr <<< "$scales"
 for n in "${scale_arr[@]}"; do
   if [ "$run_rust" = 1 ]; then

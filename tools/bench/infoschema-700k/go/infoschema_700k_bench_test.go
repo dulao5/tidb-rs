@@ -12,7 +12,7 @@
 //   IS_BENCH_MIXED_CASE_PCT=10
 //   IS_BENCH_MUST_LOAD_PCT=1
 //   IS_BENCH_CACHE_MB=512         (0 = v1 unbounded; >0 = v2 with N MiB SIEVE)
-//   IS_BENCH_MODE=all             (all|memory|load|scan|ddl|concurrent|cliff)
+//   IS_BENCH_MODE=all             (all|memory|load|ddl|concurrent|cliff)
 //   IS_BENCH_READERS=1,4,8
 //   IS_BENCH_DURATION_MS=1500
 //   IS_BENCH_DDL_OPS=200
@@ -662,13 +662,7 @@ func (it *benchIter) Close() {}
 // Benchmark execution phases
 // -----------------------------------------------------------------------------
 
-func goFullLoad(store *benchStore, data *Data, schemaVersion int64, cacheBytes uint64) (InfoSchema, float64, float64, float64, float64) {
-	useV2 := cacheBytes > 0
-	variable.SchemaCacheSize.Store(cacheBytes)
-	if useV2 {
-		data.SetCacheCapacity(cacheBytes)
-	}
-
+func goScanDBInfos(store *benchStore, useV2 bool) ([]*model.DBInfo, float64, float64) {
 	snap := store.GetSnapshot(kv.MaxVersion)
 	m := meta.NewReader(snap)
 
@@ -696,6 +690,31 @@ func goFullLoad(store *benchStore, data *Data, schemaVersion int64, cacheBytes u
 	}
 	scanWallMS := float64(time.Since(scanWallT0).Nanoseconds()) / 1e6
 	scanCPUMS := benchCPUMS() - scanCPUT0
+	return dbs, scanWallMS, scanCPUMS
+}
+
+func cloneBenchDBInfos(src []*model.DBInfo) []*model.DBInfo {
+	out := make([]*model.DBInfo, len(src))
+	for i, db := range src {
+		cp := db.Clone()
+		if db.TableName2ID != nil {
+			m := make(map[string]int64, len(db.TableName2ID))
+			for k, v := range db.TableName2ID {
+				m[k] = v
+			}
+			cp.TableName2ID = m
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func goBuildFromDBInfos(store *benchStore, data *Data, dbs []*model.DBInfo, schemaVersion int64, cacheBytes uint64) (InfoSchema, float64, float64) {
+	useV2 := cacheBytes > 0
+	variable.SchemaCacheSize.Store(cacheBytes)
+	if useV2 {
+		data.SetCacheCapacity(cacheBytes)
+	}
 
 	buildWallT0 := time.Now()
 	buildCPUT0 := benchCPUMS()
@@ -707,6 +726,12 @@ func goFullLoad(store *benchStore, data *Data, schemaVersion int64, cacheBytes u
 	is := b.Build(uint64(schemaVersion) * 100)
 	buildWallMS := float64(time.Since(buildWallT0).Nanoseconds()) / 1e6
 	buildCPUMS := benchCPUMS() - buildCPUT0
+	return is, buildWallMS, buildCPUMS
+}
+
+func goFullLoad(store *benchStore, data *Data, schemaVersion int64, cacheBytes uint64) (InfoSchema, float64, float64, float64, float64) {
+	dbs, scanWallMS, scanCPUMS := goScanDBInfos(store, cacheBytes > 0)
+	is, buildWallMS, buildCPUMS := goBuildFromDBInfos(store, data, dbs, schemaVersion, cacheBytes)
 	return is, scanWallMS, scanCPUMS, buildWallMS, buildCPUMS
 }
 
@@ -820,17 +845,22 @@ func goRunReaderWorkload(phase string, cfg benchConfig, is InfoSchema, readers, 
 	var totalLst atomic.Uint64
 	ptSlices := make([][]float64, readers)
 	lstSlices := make([][]float64, readers)
+	maxPts := make([]float64, readers)
+	maxLsts := make([]float64, readers)
 
 	var wg sync.WaitGroup
 	wg.Add(readers)
 	for rID := 0; rID < readers; rID++ {
 		go func(id int) {
 			defer wg.Done()
+			const sampleCap = 100000
+			const listCap = 10000
 			ctx := context.Background()
 			pts := make([]float64, 0, 8192)
 			lst := make([]float64, 0, 512)
+			var maxPtUS, maxLstUS float64
 			x := uint64(id+1) * 0x9e3779b97f4a7c15
-			var iter uint64
+			var iter, listIter uint64
 			for !stop.Load() {
 				x = x*6364136223846793005 + 1
 				idx := int(x % uint64(hot))
@@ -847,8 +877,13 @@ func goRunReaderWorkload(phase string, cfg benchConfig, is InfoSchema, readers, 
 					_, _ = is.TableByID(ctx, tid)
 				}
 				us := float64(time.Since(t0).Nanoseconds()) / 1e3
-				if len(pts) < 100000 {
+				if us > maxPtUS {
+					maxPtUS = us
+				}
+				if len(pts) < sampleCap {
 					pts = append(pts, us)
+				} else if slot := int(x % (iter + 1)); slot < sampleCap {
+					pts[slot] = us
 				}
 				totalPts.Add(1)
 
@@ -856,15 +891,23 @@ func goRunReaderWorkload(phase string, cfg benchConfig, is InfoSchema, readers, 
 					lt0 := time.Now()
 					_, _ = is.SchemaSimpleTableInfos(ctx, dbCI)
 					lus := float64(time.Since(lt0).Nanoseconds()) / 1e3
-					if len(lst) < 10000 {
-						lst = append(lst, lus)
+					if lus > maxLstUS {
+						maxLstUS = lus
 					}
+					if len(lst) < listCap {
+						lst = append(lst, lus)
+					} else if slot := int(x % (listIter + 1)); slot < listCap {
+						lst[slot] = lus
+					}
+					listIter++
 					totalLst.Add(1)
 				}
 				iter++
 			}
 			ptSlices[id] = pts
 			lstSlices[id] = lst
+			maxPts[id] = maxPtUS
+			maxLsts[id] = maxLstUS
 		}(rID)
 	}
 
@@ -878,19 +921,21 @@ func goRunReaderWorkload(phase string, cfg benchConfig, is InfoSchema, readers, 
 	elapsedS := time.Since(t0).Seconds()
 
 	var allPts, allLst []float64
+	var maxPtUS, maxLstUS float64
 	for i := 0; i < readers; i++ {
 		allPts = append(allPts, ptSlices[i]...)
 		allLst = append(allLst, lstSlices[i]...)
+		if maxPts[i] > maxPtUS {
+			maxPtUS = maxPts[i]
+		}
+		if maxLsts[i] > maxLstUS {
+			maxLstUS = maxLsts[i]
+		}
 	}
 	sort.Float64s(allPts)
 	sort.Float64s(allLst)
-	var maxPtMS, maxLstMS float64
-	if len(allPts) > 0 {
-		maxPtMS = allPts[len(allPts)-1] / 1000.0
-	}
-	if len(allLst) > 0 {
-		maxLstMS = allLst[len(allLst)-1] / 1000.0
-	}
+	maxPtMS := maxPtUS / 1000.0
+	maxLstMS := maxLstUS / 1000.0
 
 	emitBenchJSON(map[string]any{
 		"engine":             "go",
@@ -998,8 +1043,10 @@ func TestInfoSchema700kBench(t *testing.T) {
 		return
 	}
 
+	latestIS := is
 	if cfg.mode == "all" || cfg.mode == "load" {
-		_, rScanW, rScanC, rBuildW, rBuildC := goFullLoad(store, data, 2, cacheBytes)
+		reloadedIS, rScanW, rScanC, rBuildW, rBuildC := goFullLoad(store, data, 2, cacheBytes)
+		latestIS = reloadedIS
 		runtime.GC()
 		emitBenchJSON(map[string]any{
 			"engine":        "go",
@@ -1019,10 +1066,10 @@ func TestInfoSchema700kBench(t *testing.T) {
 		}
 	}
 
-	curIS := is
-	curVer := int64(2)
+	curIS := latestIS
+	curVer := latestIS.SchemaMetaVersion()
 	if cfg.mode == "all" || cfg.mode == "ddl" || cfg.mode == "concurrent" {
-		curIS, curVer = goRunDDLBench(cfg, store, data, is, useV2)
+		curIS, curVer = goRunDDLBench(cfg, store, data, latestIS, useV2)
 	}
 	if cfg.mode == "ddl" {
 		return
@@ -1039,21 +1086,24 @@ func TestInfoSchema700kBench(t *testing.T) {
 		goRunReaderWorkload("concurrent_steady_read", cfg, curIS, r, hot, dur, nil)
 	}
 
-	// (b) Concurrent full reload
+	// (b) Concurrent full reload — pre-scan dbInfos so the concurrent window genuinely
+	// overlaps resetBeforeFullLoad + InitWithDBInfos write-lock contention!
 	{
+		prescannedDBs, _, _ := goScanDBInfos(store, useV2)
 		var bgStop atomic.Bool
 		var bgWG sync.WaitGroup
 		bgWG.Add(1)
-		nextVer := curVer + 1
+		v := curVer + 1
 		go func() {
 			defer bgWG.Done()
-			if !bgStop.Load() {
-				_, _, _, _, _ = goFullLoad(store, data, nextVer, cacheBytes)
+			for !bgStop.Load() {
+				_, _, _ = goBuildFromDBInfos(store, data, cloneBenchDBInfos(prescannedDBs), v, cacheBytes)
+				v++
 			}
 		}()
 		goRunReaderWorkload("concurrent_reload", cfg, curIS, 4, hot, dur, &bgStop)
 		bgWG.Wait()
-		curVer = nextVer
+		curVer = v
 	}
 
 	// (c) Concurrent ApplyDiff DDL churn
