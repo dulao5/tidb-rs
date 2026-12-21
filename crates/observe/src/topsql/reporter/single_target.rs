@@ -151,7 +151,6 @@ fn new_single_target_data_sink_with_provider(
     })
 }
 
-/// Encodes one uncompressed gRPC length-prefixed protobuf frame (`[0, be_u32(len), payload]`).
 /// Encodes raw protobuf bytes into one uncompressed gRPC length-prefixed frame (`[0, be_u32(len), payload]`).
 // glue: gRPC wire framing helper
 fn encode_grpc_frame_bytes(payload: &[u8]) -> Result<Bytes, String> {
@@ -245,6 +244,10 @@ async fn finish_grpc_response(
 }
 
 /// Streams a batch of encoded items to a client-streaming gRPC method on `conn`.
+///
+/// Note: grpc-go derives a `grpc-timeout` HTTP/2 header from the context deadline, whereas this
+/// client enforces `deadline` locally via `tokio::time::timeout_at` (`ng-monitoring` does not
+/// require the `grpc-timeout` header).
 // glue: shared client-streaming RPC helper for ReportTopSQLRecords / ReportSQLMeta / ReportPlanMeta
 async fn send_client_stream<T>(
     conn: &H2GrpcConn,
@@ -347,14 +350,36 @@ impl SingleTargetDataSink {
         *self.worker_handle.lock() = Some(join);
     }
 
-    // go: SingleTargetDataSink.recoverRun L2 (runs async loop and closes cached connection on exit)
+    // go: SingleTargetDataSink.recoverRun L1
     async fn recover_run(
         self: Arc<Self>,
         mut send_task_rx: mpsc::Receiver<SendTask>,
         mut stop_rx: watch::Receiver<bool>,
     ) {
-        while self.run(&mut send_task_rx, &mut stop_rx).await {
-            continue;
+        loop {
+            match tidb_base::panic_guard::catch_unwind_future(
+                self.run(&mut send_task_rx, &mut stop_rx),
+            )
+            .await
+            {
+                Ok(true) => continue,
+                Ok(false) => break,
+                Err((payload, bt)) => {
+                    let r = tidb_base::panic_guard::panic_payload_message(payload.as_ref());
+                    let stack = bt
+                        .unwrap_or_else(|| std::backtrace::Backtrace::force_capture().to_string());
+                    tidb_base::log_error!(
+                        "panic in SingleTargetDataSink, rerun",
+                        "r" => r.as_str(),
+                        "stack trace" => stack.as_str(),
+                    );
+                    tidb_metrics::panicked("top-sql");
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            }
         }
         let conn = self.conn_state.lock().conn.take();
         if let Some(c) = conn {
@@ -630,26 +655,32 @@ impl SingleTargetDataSink {
         target_rpc_addr: &str,
         deadline: Instant,
     ) -> Result<H2GrpcConn, String> {
-        let old_conn = {
+        let (old_conn, addr_changed) = {
             let mut state = self.conn_state.lock();
-            if state.cur_rpc_addr == target_rpc_addr
+            let addr_changed = state.cur_rpc_addr != target_rpc_addr;
+            if !addr_changed
                 && let Some(conn) = state.conn.as_ref()
                 && !conn.is_closed()
             {
                 return Ok(conn.clone());
             }
-            state.conn.take()
+            (state.conn.take(), addr_changed)
         };
 
         if let Some(old) = old_conn {
+            let was_closed = old.is_closed();
             old.close();
-            // go-bug-kept (single_target.go:342-345, spec §6.4): Go logs WARN even when
-            // `conn.Close()` returns nil.
-            tidb_base::log_warn!(
-                "grpc dataSink close connection failed",
-                "category" => "top-sql",
-                "error" => "<nil>",
-            );
+            if addr_changed || !was_closed {
+                // go-bug-kept (single_target.go:342-345, spec §6.4): Go logs WARN even when
+                // `conn.Close()` returns nil when switching receiver addresses / closing a live
+                // connection. Skip this WARN when silently replacing an already-closed connection
+                // on the same address (where grpc-go reconnects internally without `conn.Close()`).
+                tidb_base::log_warn!(
+                    "grpc dataSink close connection failed",
+                    "category" => "top-sql",
+                    "error" => "<nil>",
+                );
+            }
         }
 
         let conn = self.dial(target_rpc_addr, deadline).await?;
@@ -1059,5 +1090,138 @@ mod tests {
         sink.close_async().await;
         assert_eq!(reg.len(), 0);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn single_target_recovers_from_panic_and_continues_reporting() {
+        let (addr, state, srv) = spawn_mock_agent().await;
+        let reg = Arc::new(TestRegisterer::default());
+        let addr_str = addr.to_string();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_provider = Arc::clone(&calls);
+
+        // First call during `start_on` returns the address cleanly; the next call (inside
+        // `run()` when processing the first send task) injects a panic; all subsequent calls
+        // return `addr_str` so the restarted loop delivers the next report batch.
+        let sink = new_single_target_data_sink_with_provider(
+            Arc::clone(&reg) as _,
+            Arc::new(move || {
+                let n = calls_for_provider.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    panic!("injected single-target panic");
+                }
+                addr_str.clone()
+            }),
+        );
+        *sink.tick_interval_override.lock() = Some(Duration::from_secs(60));
+
+        let panics_before = tidb_metrics::panic_total("top-sql");
+        sink.start();
+        assert_eq!(reg.len(), 1);
+
+        // Batch 1 triggers the injected panic inside `run()`; `recover_run()` catches it,
+        // logs ERROR, increments `tidb_server_panic_total{type="top-sql"}`, and restarts `run()`.
+        let mut r1 = tipb::TopSqlRecord::new();
+        r1.set_sql_digest(b"panic-trigger".to_vec());
+        sink.try_send(
+            Arc::new(ReportData {
+                data_records: vec![r1],
+                sql_metas: Vec::new(),
+                plan_metas: Vec::new(),
+            }),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while tidb_metrics::panic_total("top-sql") <= panics_before && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            tidb_metrics::panic_total("top-sql") > panics_before,
+            "panic counter for top-sql must increment after injected panic"
+        );
+
+        // Batch 2 must still be delivered by the restarted loop!
+        let mut r2 = tipb::TopSqlRecord::new();
+        r2.set_sql_digest(b"after-panic-recovered".to_vec());
+        sink.try_send(
+            Arc::new(ReportData {
+                data_records: vec![r2],
+                sql_metas: Vec::new(),
+                plan_metas: Vec::new(),
+            }),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.records.lock().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let recs = state.records.lock().clone();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].get_sql_digest(), b"after-panic-recovered");
+
+        sink.close_async().await;
+        assert_eq!(reg.len(), 0);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn single_target_channel_full_drops_and_increments_metric() {
+        let reg = Arc::new(TestRegisterer::default());
+        // Do not call `start()` so the 1-slot `send_task_tx` channel stays undrained.
+        let sink = new_single_target_data_sink_with_provider(
+            Arc::clone(&reg) as _,
+            Arc::new(|| "127.0.0.1:0".to_owned()),
+        );
+        let data = Arc::new(ReportData {
+            data_records: Vec::new(),
+            sql_metas: Vec::new(),
+            plan_metas: Vec::new(),
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let before = reporter_metrics().ignore_report_channel_full_counter.get();
+        assert!(sink.try_send(Arc::clone(&data), deadline).is_ok());
+
+        let err = sink
+            .try_send(data, deadline)
+            .expect_err("second send into full 1-slot channel must fail");
+        assert_eq!(err, "the channel of single target dataSink is full");
+        assert!(
+            reporter_metrics().ignore_report_channel_full_counter.get() >= before + 1,
+            "ignore_report_channel_full_counter must increment on channel-full drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_target_dial_timeout_returns_error_on_unreachable_address() {
+        // Reserve an ephemeral localhost port and drop the listener immediately so connects fail.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        let reg = Arc::new(TestRegisterer::default());
+        let sink = new_single_target_data_sink_with_provider(
+            Arc::clone(&reg) as _,
+            Arc::new(move || closed_addr.clone()),
+        );
+
+        let start = Instant::now();
+        let err = sink
+            .dial(&(sink.addr_provider)(), start + Duration::from_millis(120))
+            .await
+            .err()
+            .expect("dialing a closed port past deadline must fail");
+        assert!(
+            !err.is_empty(),
+            "dial error message should describe connection refusal or deadline"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "dial should respect the short deadline instead of waiting DIAL_TIMEOUT"
+        );
     }
 }

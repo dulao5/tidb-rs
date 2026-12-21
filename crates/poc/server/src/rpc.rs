@@ -21,12 +21,12 @@
 //! - Diagnostics: delegates `server_info` and `search_log` to
 //!   `tidb_server::diagnostics::DiagnosticsServer` (`crates/server/src/diagnostics.rs`),
 //!   serving live host load/hardware/sysctl metrics and log search streams matching Go `sysutil`.
+//! - TopSQL PubSub: serves `/tipb.TopSQLPubSub/Subscribe` via
+//!   `tidb_observe::topsql::register_pub_sub_server()`, streaming `DataRecords`, `SQLMetas`,
+//!   and `PlanMetas` to `ng-monitoring` over HTTP/2 server-streaming gRPC (D14.3).
 //! - Other methods: `Unimplemented`, as grpc-go answers an unknown method. Go also serves
-//!   `CoprocessorStream`, `BatchCommands` (client-go batches only to TiKV),
-//!   `ReportMPPTaskStatus` (TiFlash reports to the coordinating TiDB, never this node) and
-//!   TopSQL's `TopSQLPubSub` (tidb-rs registers `/topology/tidb/<ip>:<listening_port>/{info,ttl}`
-//!   with `"role": "read-only"` by default per D1 unless `skip-register-to-dashboard = true`,
-//!   and does not serve `TopSQLPubSub`).
+//!   `CoprocessorStream`, `BatchCommands` (client-go batches only to TiKV), and
+//!   `ReportMPPTaskStatus` (TiFlash reports to the coordinating TiDB, never this node).
 //!
 //! There is no gRPC server stack here: the requests arrive in the status server's hyper
 //! service (Go uses cmux on one port the same way), and the few kvproto messages are declared
@@ -73,6 +73,7 @@ use crate::status::Body;
 pub(crate) const COPROCESSOR: &str = "/tikvpb.Tikv/Coprocessor";
 pub(crate) const SERVER_INFO: &str = "/diagnosticspb.Diagnostics/server_info";
 pub(crate) const SEARCH_LOG: &str = "/diagnosticspb.Diagnostics/search_log";
+pub(crate) const TOPSQL_PUBSUB_SUBSCRIBE: &str = "/tipb.TopSQLPubSub/Subscribe";
 
 /// `kv.ReqTypeDAG` (`pkg/kv/kv.go`).
 const REQ_TYPE_DAG: i64 = 103;
@@ -212,7 +213,9 @@ pub(crate) struct SearchLogResponse {
 /// gRPC status codes used here (`google.golang.org/grpc/codes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Code {
+    Canceled = 1,
     Unknown = 2,
+    DeadlineExceeded = 4,
     ResourceExhausted = 8,
     Unimplemented = 12,
     Internal = 13,
@@ -229,7 +232,7 @@ pub(crate) fn is_grpc<B>(req: &Request<B>) -> bool {
             .is_some_and(|v| v.starts_with("application/grpc"))
 }
 
-// glue: grpc-go's unary/server-streaming dispatch for the three methods served here.
+// glue: grpc-go's unary/server-streaming dispatch for the four methods served here.
 pub(crate) async fn serve(
     req: Request<Incoming>,
     session_mgr: Option<&ServerSessionManager>,
@@ -237,8 +240,23 @@ pub(crate) async fn serve(
     cop_server: Option<&tidb_server::coprocessor::CoprocessorServer>,
     source_addr: &str,
 ) -> Response<Body> {
+    serve_with_topsql(req, session_mgr, log_file, cop_server, source_addr, None).await
+}
+
+// glue: injectable TopSqlPubSubService entrypoint for tests and status-port dispatch
+pub(crate) async fn serve_with_topsql(
+    req: Request<Incoming>,
+    session_mgr: Option<&ServerSessionManager>,
+    log_file: &str,
+    cop_server: Option<&tidb_server::coprocessor::CoprocessorServer>,
+    source_addr: &str,
+    topsql_pubsub: Option<&tidb_observe::topsql::reporter::TopSqlPubSubService>,
+) -> Response<Body> {
     let path = req.uri().path().to_owned();
-    if !matches!(path.as_str(), COPROCESSOR | SERVER_INFO | SEARCH_LOG) {
+    if !matches!(
+        path.as_str(),
+        COPROCESSOR | SERVER_INFO | SEARCH_LOG | TOPSQL_PUBSUB_SUBSCRIBE
+    ) {
         if path.starts_with("/tikvpb.Tikv/") {
             warn_unimplemented_tikv(&path);
         } else {
@@ -307,6 +325,39 @@ pub(crate) async fn serve(
             }
             Err(e) => unmarshal_error(e),
         },
+        TOPSQL_PUBSUB_SUBSCRIBE => match protobuf::parse_from_bytes::<tipb::TopSqlSubRequest>(&msg)
+        {
+            Ok(r) => {
+                tidb_base::log_debug!("status port: topsql pubsub subscribe");
+                let (msg_tx, msg_rx) = tokio::sync::mpsc::channel::<
+                    tidb_observe::topsql::reporter::PubSubMessage,
+                >(TOPSQL_STREAM_CAPACITY);
+                let owned_svc;
+                let svc = match topsql_pubsub {
+                    Some(s) => s,
+                    None => {
+                        owned_svc = tidb_observe::topsql::register_pub_sub_server();
+                        &owned_svc
+                    }
+                };
+                match svc.start_subscription(&r, msg_tx) {
+                    Ok(sub) => start_topsql_pubsub_stream(sub, msg_rx),
+                    Err(tidb_observe::topsql::reporter::PubSubSubscribeError::RegisterFailed(
+                        e,
+                    )) => status_only(Code::Unknown, &e),
+                    Err(tidb_observe::topsql::reporter::PubSubSubscribeError::DeadlineExceeded) => {
+                        status_only(Code::DeadlineExceeded, "deadline exceeded")
+                    }
+                    Err(tidb_observe::topsql::reporter::PubSubSubscribeError::Canceled(e)) => {
+                        status_only(Code::Canceled, &e)
+                    }
+                }
+            }
+            Err(e) => status_only(
+                Code::Internal,
+                &format!("grpc: error unmarshalling request: {e}"),
+            ),
+        },
         _ => match SearchLogRequest::decode(msg) {
             Ok(r) => {
                 tidb_base::log_debug!(
@@ -341,7 +392,10 @@ pub(crate) async fn serve(
 fn unknown_method(path: &str) -> String {
     let path = path.strip_prefix('/').unwrap_or(path);
     match path.rsplit_once('/') {
-        Some((service @ ("tikvpb.Tikv" | "diagnosticspb.Diagnostics"), method)) => {
+        Some((
+            service @ ("tikvpb.Tikv" | "diagnosticspb.Diagnostics" | "tipb.TopSQLPubSub"),
+            method,
+        )) => {
             format!("unknown method {method} for service {service}")
         }
         Some((service, _)) => format!("unknown service {service}"),
@@ -785,6 +839,83 @@ fn start_search_log_stream(
         }
     });
     (grpc_response(Body::stream(rx)), producer)
+}
+
+/// Bounded channel capacity between `PubSubSubscription` and the HTTP/2 server-stream body.
+const TOPSQL_STREAM_CAPACITY: usize = 64;
+
+/// Drives a registered [`tidb_observe::topsql::reporter::PubSubSubscription`] on a spawned
+/// ControlRuntime task and forwards gRPC-framed `TopSQLSubResponse` messages until client
+/// disconnect, 40s send deadline exceeded, or reporter shutdown.
+// glue: HTTP/2 server-streaming adapter for `/tipb.TopSQLPubSub/Subscribe` (D14.3)
+fn start_topsql_pubsub_stream(
+    sub: tidb_observe::topsql::reporter::PubSubSubscription,
+    mut msg_rx: tokio::sync::mpsc::Receiver<tidb_observe::topsql::reporter::PubSubMessage>,
+) -> Response<Body> {
+    use tidb_observe::topsql::reporter::PubSubSubscribeError;
+    let (frame_tx, frame_rx) =
+        tokio::sync::mpsc::channel::<Result<Bytes, HeaderMap>>(TOPSQL_STREAM_CAPACITY);
+    tokio::spawn(async move {
+        let mut run_fut = std::pin::pin!(sub.run());
+        loop {
+            tokio::select! {
+                biased;
+                () = frame_tx.closed() => {
+                    // Client disconnected: dropping `run_fut` triggers RAII `DeregisterGuard`.
+                    break;
+                }
+                res = &mut run_fut => {
+                    // Flush any buffered messages pushed before `run()` returned.
+                    while let Ok(msg) = msg_rx.try_recv() {
+                        match msg.write_to_bytes() {
+                            Ok(encoded) => {
+                                if frame_tx.send(Ok(encode_grpc_frame(&encoded))).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = frame_tx.send(Err(error_trailers(Code::Internal, &e))).await;
+                                return;
+                            }
+                        }
+                    }
+                    match res {
+                        Ok(()) => {}
+                        Err(PubSubSubscribeError::DeadlineExceeded) => {
+                            let _ = frame_tx
+                                .send(Err(error_trailers(Code::DeadlineExceeded, "deadline exceeded")))
+                                .await;
+                        }
+                        Err(PubSubSubscribeError::Canceled(e)) => {
+                            let _ = frame_tx
+                                .send(Err(error_trailers(Code::Canceled, &e)))
+                                .await;
+                        }
+                        Err(PubSubSubscribeError::RegisterFailed(e)) => {
+                            let _ = frame_tx
+                                .send(Err(error_trailers(Code::Unknown, &e)))
+                                .await;
+                        }
+                    }
+                    break;
+                }
+                Some(msg) = msg_rx.recv() => {
+                    match msg.write_to_bytes() {
+                        Ok(encoded) => {
+                            if frame_tx.send(Ok(encode_grpc_frame(&encoded))).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = frame_tx.send(Err(error_trailers(Code::Internal, &e))).await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    grpc_response(Body::stream(frame_rx))
 }
 
 /// An OK response carrying `messages` (none for an empty server stream).
@@ -1302,5 +1433,238 @@ mod tests {
         sync.shutdown().await;
         let _ = stop_status.send(());
         let _ = status_task.await;
+    }
+
+    #[tokio::test]
+    async fn topsql_pubsub_over_http2_streams_records_metas_rejects_cap_and_deregisters() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        use http_body_util::{BodyExt as _, Full};
+        use hyper::server::conn::http2;
+        use hyper::service::service_fn;
+        use tidb_observe::topsql::reporter::datasink::new_default_data_sink_registerer;
+        use tidb_observe::topsql::reporter::{
+            DataSink, DataSinkRegisterer, DefaultDataSinkRegisterer, ReportData, SqlMetaItem,
+            new_top_sql_pub_sub_service,
+        };
+
+        assert_eq!(
+            unknown_method("/tipb.TopSQLPubSub/Unknown"),
+            "unknown method Unknown for service tipb.TopSQLPubSub"
+        );
+
+        struct SpyRegisterer {
+            inner: DefaultDataSinkRegisterer,
+            sinks: std::sync::Mutex<Vec<Arc<dyn DataSink>>>,
+        }
+        impl DataSinkRegisterer for SpyRegisterer {
+            fn register(&self, data_sink: Arc<dyn DataSink>) -> Result<(), String> {
+                self.inner.register(Arc::clone(&data_sink))?;
+                self.sinks.lock().unwrap().push(data_sink);
+                Ok(())
+            }
+            fn deregister(&self, data_sink: &Arc<dyn DataSink>) {
+                self.inner.deregister(data_sink);
+                let ptr = Arc::as_ptr(data_sink) as *const () as usize;
+                self.sinks
+                    .lock()
+                    .unwrap()
+                    .retain(|s| (Arc::as_ptr(s) as *const () as usize) != ptr);
+            }
+        }
+
+        let prev_enabled = tidb_sessionctx::topsql_state::top_sql_enabled();
+        struct RestoreTopSql(bool);
+        impl Drop for RestoreTopSql {
+            fn drop(&mut self) {
+                if self.0 {
+                    tidb_sessionctx::topsql_state::enable_top_sql();
+                } else {
+                    tidb_sessionctx::topsql_state::disable_top_sql();
+                }
+            }
+        }
+        let _restore = RestoreTopSql(prev_enabled);
+        tidb_sessionctx::topsql_state::disable_top_sql();
+
+        let reg = Arc::new(SpyRegisterer {
+            inner: new_default_data_sink_registerer(Arc::new(AtomicBool::new(false))),
+            sinks: std::sync::Mutex::new(Vec::new()),
+        });
+        let pubsub_svc = Arc::new(new_top_sql_pub_sub_service(
+            Arc::clone(&reg) as Arc<dyn DataSinkRegisterer>
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let svc_for_srv = Arc::clone(&pubsub_svc);
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let svc = Arc::clone(&svc_for_srv);
+                tokio::spawn(async move {
+                    let _ = http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req| {
+                                let svc = Arc::clone(&svc);
+                                async move {
+                                    let resp = serve_with_topsql(
+                                        req,
+                                        None,
+                                        "",
+                                        None,
+                                        "127.0.0.1",
+                                        Some(svc.as_ref()),
+                                    )
+                                    .await;
+                                    Ok::<_, std::convert::Infallible>(resp)
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let open_sub = || async {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (mut sender, conn) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
+                    .await
+                    .unwrap();
+            let conn_task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            // Send TopSQLSubRequest with TopRU collector populated: v8.5.8 ignores `collectors`
+            // and streams Top SQL normally.
+            let mut req_pb = tipb::TopSqlSubRequest::new();
+            req_pb.set_collectors(vec![tipb::CollectorType::CollectorTypeTopru]);
+            let req_bytes = req_pb.write_to_bytes().unwrap();
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("http://{addr}{TOPSQL_PUBSUB_SUBSCRIBE}"))
+                .version(Version::HTTP_2)
+                .header(CONTENT_TYPE, "application/grpc")
+                .header("te", "trailers")
+                .body(Full::new(encode_grpc_frame(&req_bytes)))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            (resp, sender, conn_task)
+        };
+
+        // 1. First subscriber enables Top SQL and receives Record -> SQLMeta (split UTF-8) -> PlanMeta.
+        let (mut resp1, _s1, _c1) = open_sub().await;
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert!(resp1.headers().get("grpc-status").is_none());
+        assert_eq!(reg.inner.len(), 1);
+        assert!(tidb_sessionctx::topsql_state::top_sql_enabled());
+
+        let mut rec = tipb::TopSqlRecord::new();
+        rec.set_sql_digest(b"sql-dig-1".to_vec());
+        rec.set_plan_digest(b"plan-dig-1".to_vec());
+        let mut item = tipb::TopSqlRecordItem::new();
+        item.set_timestamp_sec(1700000000);
+        item.set_cpu_time_ms(42);
+        rec.mut_items().push(item);
+
+        // 4096-byte raw SQL ending in split 3-byte UTF-8 sequence (0xE4, 0xB8).
+        let mut split_sql = vec![b'x'; 4094];
+        split_sql.extend_from_slice(&[0xE4, 0xB8]);
+        let sql_meta = SqlMetaItem {
+            sql_digest: b"sql-dig-1".to_vec(),
+            normalized_sql: split_sql.clone(),
+            is_internal_sql: false,
+            keyspace_name: Vec::new(),
+        };
+        let mut plan_meta = tipb::PlanMeta::new();
+        plan_meta.set_plan_digest(b"plan-dig-1".to_vec());
+        plan_meta.set_normalized_plan("TableFullScan_1".to_owned());
+
+        let batch = Arc::new(ReportData {
+            data_records: vec![rec],
+            sql_metas: vec![sql_meta],
+            plan_metas: vec![plan_meta],
+        });
+        {
+            let sinks = reg.sinks.lock().unwrap();
+            assert_eq!(sinks.len(), 1);
+            let _ = sinks[0].try_send(Arc::clone(&batch), Instant::now() + Duration::from_secs(5));
+        }
+
+        let mut frames = Vec::new();
+        while frames.len() < 3 {
+            let f = tokio::time::timeout(Duration::from_secs(3), resp1.body_mut().frame())
+                .await
+                .expect("timed out waiting for TopSQLSubResponse frame")
+                .expect("stream ended early")
+                .expect("frame error");
+            if let Ok(data) = f.into_data() {
+                frames.push(unframe(&data, Encoding::Identity).unwrap());
+            }
+        }
+        // Frame 1: Record
+        let f1 = protobuf::parse_from_bytes::<tipb::TopSqlSubResponse>(&frames[0]).unwrap();
+        assert!(f1.has_record());
+        assert_eq!(f1.get_record().get_sql_digest(), b"sql-dig-1");
+        assert_eq!(f1.get_record().get_items()[0].get_cpu_time_ms(), 42);
+        // Frame 2: SQLMeta raw wire bytes preserve split UTF-8 tail intact!
+        assert!(
+            frames[1].windows(3).any(|w| w == [b'x', 0xE4, 0xB8]),
+            "SQLMeta wire bytes must preserve split UTF-8 tail"
+        );
+        // Frame 3: PlanMeta
+        let f3 = protobuf::parse_from_bytes::<tipb::TopSqlSubResponse>(&frames[2]).unwrap();
+        assert!(f3.has_plan_meta());
+        assert_eq!(f3.get_plan_meta().get_normalized_plan(), "TableFullScan_1");
+
+        // 2. Open 9 more subscribers (reaching MAX_DATA_SINKS = 10); 11th must fail before headers.
+        let mut extra_subs = Vec::new();
+        for _ in 0..9 {
+            let (resp, s, c) = open_sub().await;
+            assert!(resp.headers().get("grpc-status").is_none());
+            extra_subs.push((resp, s, c));
+        }
+        assert_eq!(reg.inner.len(), 10);
+
+        let (resp11, _s11, _c11) = open_sub().await;
+        assert_eq!(
+            resp11
+                .headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("2"),
+            "11th subscriber must be rejected with Code::Unknown before streaming"
+        );
+        assert!(
+            resp11
+                .headers()
+                .get("grpc-message")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(
+                    |m| m.contains("too%20many%20datasinks") || m.contains("too many datasinks")
+                ),
+            "unexpected grpc-message: {:?}",
+            resp11.headers().get("grpc-message")
+        );
+
+        // 3. Drop all 10 client streams -> RAII DeregisterGuard deregisters all and disables Top SQL.
+        drop(resp1);
+        drop(_s1);
+        drop(extra_subs);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while reg.inner.len() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            reg.inner.len(),
+            0,
+            "all subscribers must deregister on disconnect"
+        );
+        assert!(!tidb_sessionctx::topsql_state::top_sql_enabled());
+        srv_task.abort();
     }
 }

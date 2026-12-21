@@ -205,28 +205,75 @@ impl RemoteTopSqlReporter {
             collector.start_on(handle);
         }
 
-        let stop_rx_collect = self.inner.stop_tx.subscribe();
-        let stop_rx_report = self.inner.stop_tx.subscribe();
+        let mut stop_rx_collect = self.inner.stop_tx.subscribe();
+        let mut stop_rx_report = self.inner.stop_tx.subscribe();
         let this_collect = RemoteTopSqlReporter {
             inner: Arc::clone(&self.inner),
         };
         let this_report = RemoteTopSqlReporter {
             inner: Arc::clone(&self.inner),
         };
+        let mut collect_cpu_rx = channels.collect_cpu_time_rx;
+        let mut collect_stmt_rx = channels.collect_stmt_stats_rx;
+        let mut report_rx = channels.report_collected_data_rx;
 
         let collect_join = handle.spawn(async move {
-            this_collect
-                .collect_worker(
-                    channels.collect_cpu_time_rx,
-                    channels.collect_stmt_stats_rx,
-                    stop_rx_collect,
-                )
-                .await;
+            loop {
+                match tidb_base::panic_guard::catch_unwind_future(this_collect.collect_worker(
+                    &mut collect_cpu_rx,
+                    &mut collect_stmt_rx,
+                    &mut stop_rx_collect,
+                ))
+                .await
+                {
+                    Ok(()) => break,
+                    Err((payload, bt)) => {
+                        let r = tidb_base::panic_guard::panic_payload_message(payload.as_ref());
+                        let stack = bt.unwrap_or_else(|| {
+                            std::backtrace::Backtrace::force_capture().to_string()
+                        });
+                        tidb_base::log_error!(
+                            "panic in the recoverable goroutine",
+                            "label" => "top-sql",
+                            "funcInfo" => "collectWorker",
+                            "r" => r.as_str(),
+                            "stack" => stack.as_str(),
+                        );
+                        tidb_metrics::panicked("top-sql");
+                        if *stop_rx_collect.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
         });
         let report_join = handle.spawn(async move {
-            this_report
-                .report_worker(channels.report_collected_data_rx, stop_rx_report)
-                .await;
+            loop {
+                match tidb_base::panic_guard::catch_unwind_future(
+                    this_report.report_worker(&mut report_rx, &mut stop_rx_report),
+                )
+                .await
+                {
+                    Ok(()) => break,
+                    Err((payload, bt)) => {
+                        let r = tidb_base::panic_guard::panic_payload_message(payload.as_ref());
+                        let stack = bt.unwrap_or_else(|| {
+                            std::backtrace::Backtrace::force_capture().to_string()
+                        });
+                        tidb_base::log_error!(
+                            "panic in the recoverable goroutine",
+                            "label" => "top-sql",
+                            "funcInfo" => "reportWorker",
+                            "r" => r.as_str(),
+                            "stack" => stack.as_str(),
+                        );
+                        tidb_metrics::panicked("top-sql");
+                        if *stop_rx_report.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
         });
         *self.inner.worker_handles.lock() = Some(WorkerHandles {
             collect_join,
@@ -332,9 +379,9 @@ impl RemoteTopSqlReporter {
     // go: RemoteTopSQLReporter.collectWorker L2 (merges same-second stmtstats snapshots per spec §6.1 instead of overwriting)
     async fn collect_worker(
         &self,
-        mut collect_cpu_rx: mpsc::Receiver<Vec<SqlCpuTimeRecord>>,
-        mut collect_stmt_rx: mpsc::Receiver<StatementStatsMap>,
-        mut stop_rx: watch::Receiver<bool>,
+        collect_cpu_rx: &mut mpsc::Receiver<Vec<SqlCpuTimeRecord>>,
+        collect_stmt_rx: &mut mpsc::Receiver<StatementStatsMap>,
+        stop_rx: &mut watch::Receiver<bool>,
     ) {
         let mut current_report_interval = Self::load_report_interval_secs();
         let mut report_ticker = Self::new_report_ticker(current_report_interval);
@@ -480,8 +527,8 @@ impl RemoteTopSqlReporter {
     // go: RemoteTopSQLReporter.reportWorker L1
     async fn report_worker(
         &self,
-        mut report_rx: mpsc::Receiver<CollectedData>,
-        mut stop_rx: watch::Receiver<bool>,
+        report_rx: &mut mpsc::Receiver<CollectedData>,
+        stop_rx: &mut watch::Receiver<bool>,
     ) {
         loop {
             let mut data = tokio::select! {

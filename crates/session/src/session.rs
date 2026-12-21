@@ -222,6 +222,8 @@ pub struct SessCtx {
     /// Optional explicit `IP:StatusPort` override for `GetInstanceAddr` (used in tests and when
     /// running with `--schema-sync=false` without a global `InfoSyncer`).
     pub(crate) instance_addr: Option<String>,
+    /// Per-session Top SQL execution statistics container (`session.stmtStats`, `D14.3`).
+    pub(crate) stmt_stats: Arc<tidb_observe::topsql::stmtstats::StatementStats>,
 }
 
 /// Cached `(stmt_read_ts, snapshot)` used by `EvalSubqueryFirstRow` during a single compile.
@@ -364,6 +366,13 @@ pub struct Session {
     /// called): the router checks that no fallback happens after that (VS1 plan §4.3).
     executed_stmts: u64,
     dialect: Dialect,
+}
+
+impl Drop for Session {
+    // glue: ensure Top SQL StatementStats is always marked finished even if Session drops without close()
+    fn drop(&mut self) {
+        self.core.sctx.stmt_stats.set_finished();
+    }
 }
 
 // N2 §5: the session moves with its connection task between worker threads (VS1-04).
@@ -3018,6 +3027,10 @@ impl SessionContext for SessionCore {
     fn get_dist_sql_ctx(&self) -> Arc<tidb_sessionctx::distsql_ctx::DistSQLContext> {
         SessionCore::get_dist_sql_ctx(self)
     }
+    // go: session.GetStmtStats L1
+    fn get_stmt_stats(&self) -> Option<Arc<tidb_observe::topsql::stmtstats::StatementStats>> {
+        Some(Arc::clone(&self.sctx.stmt_stats))
+    }
     // glue: interface method sessionctx.Context.GetBuildPBCtx
     fn get_build_pb_ctx(&self) -> Result<Arc<tidb_sessionctx::planctx::BuildPBContext>, Error> {
         Ok(SessionCore::get_build_pb_ctx(self))
@@ -4231,6 +4244,7 @@ impl Session {
                     plan_cache_stale_read: None,
                     subquery_eval_state: None,
                     instance_addr: None,
+                    stmt_stats: tidb_observe::topsql::stmtstats::create_statement_stats(),
                 },
                 txn_manager: new_txn_manager(),
             },
@@ -4833,7 +4847,8 @@ impl Session {
         let _ = self.core.sctx.vars.mem_root.detach();
         let _ = self.core.sctx.vars.disk_root.detach();
         self.core.sctx.process_info.store(None);
-        // stmtStats.SetFinished: D14.2. ClearDiskFullOpt: write option.
+        self.core.sctx.stmt_stats.set_finished();
+        // ClearDiskFullOpt: write option.
     }
 
     /// ExecuteStmt executes a statement (Go `session.ExecuteStmt`, `session.go:2019`).
@@ -4995,18 +5010,25 @@ impl Session {
         pre_guard.disarm();
         drop(pre_guard);
 
-        // normalizedSQL, digest := StmtCtx.SQLDigest() (normalizedSQL is Top SQL's, D14.2).
-        let digest = self
-            .core
-            .sctx
-            .vars
-            .stmt_ctx()
-            .sql_digest()
-            .1
-            .string()
-            .to_owned();
+        let (normalized_sql, sql_digest) = self.core.sctx.vars.stmt_ctx().sql_digest();
+        let digest = sql_digest.string().to_owned();
         let cmd_byte = self.core.sctx.vars.command_value as u8;
-        // Top SQL, plan replayer capture, optimizer debug trace: D14.2 / D13.x / D09.13.
+        // Plan replayer capture, optimizer debug trace: D13.x / D09.13.
+        let sql_tag_guard = if tidb_sessionctx::topsql_state::top_sql_enabled() {
+            self.core
+                .sctx
+                .vars
+                .stmt_ctx()
+                .is_sql_registered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Some(tidb_observe::topsql::attach_and_register_sql_info(
+                &normalized_sql,
+                Some(&sql_digest),
+                self.core.sctx.vars.in_restricted_sql,
+            ))
+        } else {
+            None
+        };
 
         // defer OnStmtEnd / tracker detach on early return or future drop before RecordSet handoff.
         let mut guard = OnStmtEnd {
@@ -5052,8 +5074,12 @@ impl Session {
         }
         match &res {
             Ok(Some(_)) => {
-                // Ownership of closing/detaching the tracker transfers to the open RecordSet.
+                // Ownership of closing/detaching the tracker (and any forked Top SQL SQL-digest
+                // task-tag guard) transfers to the open RecordSet / RunningStmt.
                 guard.detach_mode = TrackerDetachMode::Skip;
+                if let Some(run) = guard.se.running.as_mut() {
+                    run.sql_tag_guard = sql_tag_guard;
+                }
             }
             Err(err) if tidb_base::blocked::blocked_by(err).is_some() => {
                 // Preserve any in-flight SqlKiller signal for legal Blocked router fallback.

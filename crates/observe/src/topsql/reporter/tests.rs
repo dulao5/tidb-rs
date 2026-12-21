@@ -930,3 +930,70 @@ fn record_cpu_time_wrapping_add_matches_go() {
     r.merge(&mut r2);
     assert_eq!(r.ts_items.0[0].cpu_time_ms, 0);
 }
+
+#[tokio::test]
+async fn remote_reporter_recovers_from_sink_panic_and_continues_reporting() {
+    use std::sync::atomic::AtomicUsize;
+
+    let _g = TopSqlGlobalsGuard::lock();
+    topsql_state::TopSQLReportIntervalSeconds.store(1, Ordering::Relaxed);
+
+    struct PanicOnceSink {
+        calls: AtomicUsize,
+        delivered: Mutex<Vec<Arc<ReportData>>>,
+    }
+    impl DataSink for PanicOnceSink {
+        fn try_send(&self, data: Arc<ReportData>, _deadline: Instant) -> Result<(), String> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("injected report_worker sink panic");
+            }
+            self.delivered.lock().push(data);
+            Ok(())
+        }
+        fn on_reporter_closing(&self) {}
+    }
+
+    let reporter = new_remote_top_sql_reporter(mock_decode_plan(), mock_compress_plan());
+    let sink = Arc::new(PanicOnceSink {
+        calls: AtomicUsize::new(0),
+        delivered: Mutex::new(Vec::new()),
+    });
+    reporter.register(Arc::clone(&sink) as _).unwrap();
+    let panics_before = tidb_metrics::panic_total("top-sql");
+    reporter.start();
+
+    // First batch triggers the sink panic; report_worker catches it, logs ERROR, bumps metric,
+    // and restarts its loop.
+    reporter.collect(vec![SqlCpuTimeRecord {
+        sql_digest: b"panic-sql".to_vec(),
+        plan_digest: b"panic-plan".to_vec(),
+        cpu_time_ms: 10,
+    }]);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while tidb_metrics::panic_total("top-sql") <= panics_before && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        tidb_metrics::panic_total("top-sql") > panics_before,
+        "report_worker panic must increment tidb_server_panic_total{{type=\"top-sql\"}}"
+    );
+
+    // Second batch must still be delivered by the restarted report_worker!
+    reporter.collect(vec![SqlCpuTimeRecord {
+        sql_digest: b"recovered-sql".to_vec(),
+        plan_digest: b"recovered-plan".to_vec(),
+        cpu_time_ms: 25,
+    }]);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while sink.delivered.lock().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let delivered = sink.delivered.lock().clone();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(
+        delivered[0].data_records[0].get_sql_digest(),
+        b"recovered-sql"
+    );
+
+    reporter.close_async().await;
+}

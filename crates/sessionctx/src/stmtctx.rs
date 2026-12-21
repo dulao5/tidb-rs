@@ -362,7 +362,7 @@ pub struct StatementContext {
     err_ctx: errctx::Context,
     ranger_ctx_cache: OnceLock<Arc<dyn Any + Send + Sync>>,
     build_pb_ctx_cache: OnceLock<Arc<dyn Any + Send + Sync>>,
-    dist_sql_ctx_cache: OnceLock<Arc<DistSQLContext>>,
+    dist_sql_ctx_cache: parking_lot::Mutex<Option<Arc<DistSQLContext>>>,
 
     /// IsDDLJobInQueue is used to mark whether the DDL job is put into the queue. If
     /// IsDDLJobInQueue is true, it means the DDL job is in the queue of storage, and it can
@@ -651,7 +651,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         err_ctx,
         ranger_ctx_cache: OnceLock::new(),
         build_pb_ctx_cache: OnceLock::new(),
-        dist_sql_ctx_cache: OnceLock::new(),
+        dist_sql_ctx_cache: parking_lot::Mutex::new(None),
         is_ddl_job_in_queue: false,
         ddl_job_id: 0,
         in_insert_stmt: false,
@@ -983,7 +983,7 @@ impl StatementContext {
 
         *ranger_ctx_cache = OnceLock::new();
         *build_pb_ctx_cache = OnceLock::new();
-        *dist_sql_ctx_cache = OnceLock::new();
+        *dist_sql_ctx_cache.get_mut() = None;
 
         *is_ddl_job_in_queue = false;
         *ddl_job_id = 0;
@@ -1401,6 +1401,9 @@ impl StatementContext {
         if let Some(plan_digest) = plan_digest {
             self.plan_normalized = normalized;
             self.plan_digest = Some(plan_digest);
+            // Invalidate any `DistSQLContext` cached during compile (e.g. uncorrelated subquery)
+            // so execution picks up the updated plan digest in `resource_group_tagger`.
+            *self.dist_sql_ctx_cache.get_mut() = None;
         }
     }
 
@@ -1835,7 +1838,7 @@ impl StatementContext {
         self.warn_handler().truncate_warnings(0);
         self.extra_warn_handler.truncate_warnings(0);
         // `TaskID` is reset, we'll need to reset distSQLCtx
-        self.dist_sql_ctx_cache = OnceLock::new();
+        *self.dist_sql_ctx_cache.get_mut() = None;
     }
 
     /// GetExecDetails gets the execution details for the statement.
@@ -1955,7 +1958,12 @@ impl StatementContext {
         &self,
         create: impl FnOnce() -> Arc<DistSQLContext>,
     ) -> Arc<DistSQLContext> {
-        Arc::clone(self.dist_sql_ctx_cache.get_or_init(create))
+        if let Some(cached) = self.dist_sql_ctx_cache.lock().as_ref() {
+            return Arc::clone(cached);
+        }
+        let created = create();
+        let mut guard = self.dist_sql_ctx_cache.lock();
+        Arc::clone(guard.get_or_insert(created))
     }
 
     /// GetResourceGroupTagger returns the ResourceGroupTagBuilder with auto-calculated
@@ -1971,10 +1979,12 @@ impl StatementContext {
         Arc::new(tagger)
     }
 
-    /// Sets the per-statement Top SQL `KvExecCounter` hook (`StatementContext.KvExecCounter`).
+    /// Sets the per-statement Top SQL `KvExecCounter` hook (`StatementContext.KvExecCounter`)
+    /// and invalidates any cached `DistSQLContext` so subsequent execution picks up the hook.
     // glue: Top SQL KvExecCounter setter on StatementContext
     pub fn set_kv_exec_counter(&self, counter: Option<Arc<dyn KvExecCounterHook>>) {
         *self.kv_exec_counter.lock() = counter;
+        *self.dist_sql_ctx_cache.lock() = None;
     }
 
     /// Returns the per-statement Top SQL `KvExecCounter` hook, if attached.

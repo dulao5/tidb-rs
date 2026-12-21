@@ -557,7 +557,7 @@ impl ExecutorStats {
     }
 
     /// RegisterSQLAndPlanInExecForTopSQL registers the current SQL and Plan on top sql.
-    // go: executorStats.RegisterSQLAndPlanInExecForTopSQL L2 (topsql.RegisterSQL / RegisterPlan metadata registration deferred to D14.3 per Owner ruling TS-A)
+    // go: executorStats.RegisterSQLAndPlanInExecForTopSQL L1
     pub fn register_sql_and_plan_in_exec_for_top_sql(&self) {
         if tidb_sessionctx::topsql_state::top_sql_enabled()
             && let Some(sc) = &self.stmt_ctx
@@ -566,8 +566,18 @@ impl ExecutorStats {
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
         {
-            // topsql.RegisterSQL / RegisterPlan (D14.3).
-            let _ = self.in_restricted_sql;
+            let (normalized_sql, sql_digest) = sc.sql_digest();
+            if !sql_digest.string().is_empty() {
+                tidb_observe::topsql::register_sql(
+                    &normalized_sql,
+                    Some(&sql_digest),
+                    self.in_restricted_sql,
+                );
+            }
+            let (normalized_plan, plan_digest) = sc.get_plan_digest();
+            if !normalized_plan.is_empty() {
+                tidb_observe::topsql::register_plan(normalized_plan, plan_digest);
+            }
         }
     }
 }

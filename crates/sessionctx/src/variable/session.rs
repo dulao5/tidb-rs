@@ -1002,9 +1002,12 @@ impl SessionVars {
 /// hook only stores `MaxPreparedStmtCountValue` (instance-wide prepared-statement cap, #964),
 /// `tidb_table_cache_lease`, whose hook only stores `TableCacheLease` (D06.4 part 2),
 /// the 6 dynamic statements-summary global variables (whose hooks only update the in-memory
-/// `stmt_summary::*` atomics and LRU map), and the 4 TopSQL global variables (`tidb_enable_top_sql`,
-/// the 2 cap variables, and `tidb_top_sql_sample_rate` updating `topsql_state` atomics).
-pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 20] = [
+/// `stmt_summary::*` atomics and LRU map), and the 3 TopSQL tuning/sampling global variables
+/// (`tidb_top_sql_max_time_series_count`, `tidb_top_sql_max_meta_count`, and
+/// `tidb_top_sql_sample_rate`). `tidb_enable_top_sql` is intentionally excluded because Go
+/// `sysvar.go:1056` has no `SetGlobal` hook for it: `TopSQLEnable` is controlled solely by
+/// `DefaultDataSinkRegisterer` (`datasink.go:88/104`) as subscribers register/deregister.
+pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 19] = [
     super::names::TiDBServerMemoryLimit,
     super::names::TiDBServerMemoryLimitSessMinSize,
     "tidb_mem_oom_action",
@@ -1021,7 +1024,6 @@ pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 20] = [
     "tidb_stmt_summary_history_size",
     "tidb_stmt_summary_max_stmt_count",
     "tidb_stmt_summary_max_sql_length",
-    "tidb_enable_top_sql",
     "tidb_top_sql_max_time_series_count",
     "tidb_top_sql_max_meta_count",
     super::variable::TiDBTopSQLSampleRate,
@@ -1064,18 +1066,6 @@ pub fn sync_readonly_memory_globals(lookup: impl Fn(&str) -> Option<String>) {
         };
         let raw = lookup(name).unwrap_or_else(|| sv.value.clone());
         let val = sv.validate_with_relaxed_validation(&mut scratch, &raw, ScopeGlobal);
-        if name == "tidb_enable_top_sql" {
-            // Go `sysvar.go:1056` has no `SetGlobal` hook for `tidb_enable_top_sql` (it syncs
-            // via PD `enable_resource_metering` -> ng-monitoring DataSink -> `EnableTopSQL`).
-            // Under TS-A + A1-strict (D14.2 O-2), mirror the cluster global variable directly
-            // into `topsql_state` so `AVG_TIDB_CPU_TIME` enforces `OFF -> 0` / `ON -> D14.3`.
-            if super::varsutil::tidb_opt_on(&val) {
-                crate::topsql_state::enable_top_sql();
-            } else {
-                crate::topsql_state::disable_top_sql();
-            }
-            continue;
-        }
         if let Err(err) = sv.set_global_from_hook(&mut scratch, &val, false) {
             let msg = format!("load global variable {} error", sv.name);
             tidb_base::log_error!(msg.as_str(), "error" => &err);
@@ -1194,6 +1184,9 @@ pub(super) mod readonly_global_sync_tests {
         let _lock = SYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = GlobalsRestore::capture();
 
+        // `sync_readonly_memory_globals` must NOT touch `topsql_state::top_sql_enabled()`
+        // (controlled solely by `DefaultDataSinkRegisterer`, matching Go `datasink.go:88/104`).
+        crate::topsql_state::disable_top_sql();
         sync_readonly_memory_globals(|name| match name {
             "tidb_enable_stmt_summary" => Some("OFF".to_owned()),
             "tidb_stmt_summary_internal_query" => Some("ON".to_owned()),
@@ -1212,27 +1205,17 @@ pub(super) mod readonly_global_sync_tests {
         assert_eq!(stmt_summary::HistorySize.load(Ordering::SeqCst), 12);
         assert_eq!(stmt_summary::MaxStmtCount.load(Ordering::SeqCst), 128);
         assert_eq!(stmt_summary::MaxSQLLength.load(Ordering::SeqCst), 256);
-        assert!(crate::topsql_state::top_sql_enabled());
+        assert!(!crate::topsql_state::top_sql_enabled());
         assert_eq!(TopSQLMaxStatementCount.load(Ordering::SeqCst), 250);
         assert_eq!(TopSQLMaxCollect.load(Ordering::SeqCst), 6000);
 
-        for (raw, expected) in [
-            ("1", true),
-            ("ON", true),
-            ("OFF", false),
-            ("0", false),
-            ("", false),
-            ("invalid", false),
-        ] {
-            sync_readonly_memory_globals(|name| {
-                (name == "tidb_enable_top_sql").then(|| raw.to_owned())
-            });
-            assert_eq!(
-                crate::topsql_state::top_sql_enabled(),
-                expected,
-                "tidb_enable_top_sql for raw={raw:?}"
-            );
-        }
+        // Likewise, syncing `tidb_enable_top_sql = OFF` must not clobber an active sink's ON state.
+        crate::topsql_state::enable_top_sql();
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_enable_top_sql").then(|| "OFF".to_owned())
+        });
+        assert!(crate::topsql_state::top_sql_enabled());
+        crate::topsql_state::disable_top_sql();
 
         // Relaxed validation clamps out-of-range values to [min, max] before SetGlobal,
         // and invalid strings fall back to default (stmt_summary) or keep previous (top_sql).
