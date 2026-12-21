@@ -29,8 +29,9 @@ use tidb_sessionctx::sessionstates::SessionStates;
 use tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache;
 use tidb_types::time::{Time, from_go_time, new_time};
 
-use crate::bindinfo::{fuzzy_match_binding_table_name, prepare_entry_hints};
+use crate::bindinfo::fuzzy_match_binding_table_name;
 use crate::core::plan_cacheable_checker::{CNode, Visit, Walker};
+use crate::hint::{HintsSet, parse_hints_set};
 
 /// Checks whether a parsed statement AST contains any `?` parameter markers
 /// (`pkg/bindinfo/global_handle.go:675-689`).
@@ -93,7 +94,7 @@ pub struct DecodedSessionBinding {
 /// Raw record parsed from `SessionStates.bindings` JSON (either current `[]Binding` format or
 /// pre-v8.0.0 `[{OriginalSQL, Db, Bindings: [...]}]` format).
 #[derive(Clone, Debug, Default)]
-struct RawSessionBindingRecord {
+pub struct RawSessionBindingRecord {
     original_sql: String,
     db: String,
     bind_sql: String,
@@ -105,6 +106,63 @@ struct RawSessionBindingRecord {
     collation: String,
     sql_digest: String,
     plan_digest: String,
+}
+
+/// Intermediate state for one session binding between `hint.ParseHintsSet` (step 1),
+/// optional async `getHintsForSQL` (`EXPLAIN FORMAT='hint'`) in `tidb-session` (step 2),
+/// and `hints.Restore()` + warning promotion (step 3), preserving exact Go
+/// `pkg/bindinfo/binding.go:141-183` validation order and error codes.
+pub enum PendingSessionBinding {
+    /// Deleted bindings skip `prepareHints` and `EXPLAIN`.
+    Ready(Arc<SqlBindingEntry>),
+    /// Active bindings awaiting optional `EXPLAIN FORMAT='hint'` and final `hints.Restore()` check.
+    NeedsFinish {
+        entry: Arc<SqlBindingEntry>,
+        hints_set: HintsSet,
+        warns: Vec<Error>,
+        needs_explain_validation: bool,
+    },
+}
+
+impl PendingSessionBinding {
+    /// Returns the `BindSQL` to pass to `getHintsForSQL` (`EXPLAIN FORMAT='hint'`) when
+    /// Go `prepareHints` would run it (`!isFuzzy && !hasParamMarker && status != "deleted"`).
+    // glue: Go binding.go:160-169 predicate for per-record EXPLAIN validation
+    pub fn bind_sql_for_explain(&self) -> Option<&str> {
+        match self {
+            Self::Ready(_) => None,
+            Self::NeedsFinish {
+                entry,
+                needs_explain_validation,
+                ..
+            } => needs_explain_validation.then_some(entry.bind_sql.as_str()),
+        }
+    }
+
+    /// Runs the final `hints.Restore()` + warning check (`pkg/bindinfo/binding.go:171-180`),
+    /// preserving the exact MySQL error code on invalid hints (e.g., `1064` `ErrParse`),
+    /// and caches the compiled [`HintsSet`] on `entry.compiled_hints`.
+    // go-part: pkg/bindinfo/binding.go prepareHints L1
+    pub fn finish(self) -> Result<Arc<SqlBindingEntry>, Error> {
+        match self {
+            Self::Ready(entry) => Ok(entry),
+            Self::NeedsFinish {
+                entry,
+                hints_set,
+                warns,
+                ..
+            } => {
+                let hints_str = hints_set.restore()?;
+                if hints_str.is_empty() && !warns.is_empty() {
+                    return Err(warns.into_iter().next().expect("checked non-empty"));
+                }
+                let _ = entry
+                    .compiled_hints
+                    .set(Ok(Arc::new(hints_set) as Arc<dyn Any + Send + Sync>));
+                Ok(entry)
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -421,21 +479,15 @@ impl SessionBindingStore for SessionBindingHandle {
     }
 }
 
-/// Parses and hint-prepares `session_states.bindings` JSON (supporting both current `[]Binding`
-/// format and pre-v8.0.0 `{OriginalSQL, Db, Bindings}` format) without mutating any session handle.
+/// Parses `session_states.bindings` JSON (supporting both current `[]Binding` format and
+/// pre-v8.0.0 `{OriginalSQL, Db, Bindings}` format) into raw records for record-by-record
+/// preparation and async `EXPLAIN FORMAT='hint'` validation (`pkg/bindinfo/session_handle.go:138-174`).
 ///
-/// Returns:
-/// - `Ok(None)` when `bindings_json` is empty, `"null"`, or `"[]"` (no-op).
-/// - `Ok(Some(decoded))` with all prepared entries and per-entry `needs_explain_validation` flags
-///   so `tidb-session` can asynchronously run `getHintsForSQL` (`EXPLAIN FORMAT='hint'`) on each
-///   non-fuzzy, parameter-free binding and then commit atomically via
-///   [`SessionBindingStore::replace_all`].
-/// - `Err(blocked("D09.15", ...))` for DML bindings or `Err(blocked("D02.2", ...))` for unported
-///   SELECT AST bindings (never silently discarded).
-// go: pkg/bindinfo/session_handle.go sessionBindingHandle.DecodeSessionStates L2 (pure decode + prepareHints phase; async getHintsForSQL & atomic commit run in tidb-session / driver_tidb per Decision 2A)
-pub fn decode_session_bindings_for_validation(
+/// Returns `Ok(None)` when `bindings_json` is empty, `"null"`, or `"[]"` (no-op).
+// go: pkg/bindinfo/session_handle.go sessionBindingHandle.DecodeSessionStates L2 (JSON decode stage; per-record prepareHints + async getHintsForSQL & atomic commit run in tidb-session / driver_tidb per Decision 2A)
+pub fn decode_raw_session_bindings(
     bindings_json: &str,
-) -> Result<Option<Vec<DecodedSessionBinding>>, Error> {
+) -> Result<Option<Vec<RawSessionBindingRecord>>, Error> {
     if bindings_json.is_empty() {
         return Ok(None);
     }
@@ -469,7 +521,18 @@ pub fn decode_session_bindings_for_validation(
     } else {
         decode_new_style_session_states(elems)?
     };
+    Ok(Some(records))
+}
 
+/// Parses and hint-prepares `session_states.bindings` JSON synchronously (without running async
+/// `getHintsForSQL`), used by unit tests and synchronous `Session::decode_session_states`.
+// glue: synchronous wrapper around decode_raw_session_bindings + begin_prepare_session_binding + finish
+pub fn decode_session_bindings_for_validation(
+    bindings_json: &str,
+) -> Result<Option<Vec<DecodedSessionBinding>>, Error> {
+    let Some(records) = decode_raw_session_bindings(bindings_json)? else {
+        return Ok(None);
+    };
     let mut prepared = Vec::with_capacity(records.len());
     for record in records {
         prepared.push(build_and_prepare_session_binding(record)?);
@@ -572,10 +635,42 @@ fn decode_new_style_session_states(elems: &[Raw]) -> Result<Vec<RawSessionBindin
     Ok(out)
 }
 
-// glue: parse one RawSessionBindingRecord into SqlBindingEntry, run prepareHints & DML/unported check
-fn build_and_prepare_session_binding(
+/// Parses `bind_sql` matching Go `parser.New().ParseOneStmt` (`pkg/bindinfo/binding.go:146-149`),
+/// returning the raw `line N column M near ...` error (wire code `1105`) without wrapping in
+/// `ErrParse` (`1064 You have an error in your SQL syntax...`).
+// glue: Go parser.ParseOneStmt raw error formatting
+fn parse_one_stmt_raw_err(sql: &str, charset: &str, collation: &str) -> Result<Stmt, Error> {
+    const ERR_PARSE_PREFIX: &str = "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use ";
+    let parse_opts = ParseOptions::default().with_charsets("utf8mb4", charset, collation);
+    let parsed = match parse(sql, &parse_opts) {
+        Ok(p) => p,
+        Err(tidb_parser::ParseError::Semantic(ref d)) if d.code != 0 => {
+            return Err(d.class.synthesize(d.code, d.msg.clone()));
+        }
+        Err(pe) => {
+            let full = tidb_parser::format_parse_error(sql, &pe);
+            let err_bytes = full.error();
+            let msg = String::from_utf8_lossy(&err_bytes);
+            let raw = msg.strip_prefix("[parser:1064]").unwrap_or(&msg);
+            let raw = raw.strip_prefix(ERR_PARSE_PREFIX).unwrap_or(raw);
+            return Err(tidb_base::errors::new(raw.to_owned()));
+        }
+    };
+    if parsed.stmts.len() != 1 {
+        return Err(tidb_base::terror::ClassParser.new_std(tidb_base::errno::ErrSyntax));
+    }
+    Ok(parsed.stmts.into_iter().next().expect("checked len == 1"))
+}
+
+/// Phase 1 of Go `prepareHints` (`pkg/bindinfo/binding.go:141-159`) for a single session binding
+/// record: parses `BindSQL`, rejects unported/DML ASTs, extracts `fuzzy_digest`/`table_names`/
+/// `is_universal`/`has_param_marker`, and runs `hint.ParseHintsSet` — pausing right before
+/// `getHintsForSQL` (`EXPLAIN FORMAT='hint'`) and `hints.Restore()` so callers validate in exact
+/// Go order (`ParseOneStmt` -> `ParseHintsSet` -> `getHintsForSQL` -> `hints.Restore()`/warns).
+// go-part: pkg/bindinfo/binding.go prepareHints L1
+pub fn begin_prepare_session_binding(
     rec: RawSessionBindingRecord,
-) -> Result<DecodedSessionBinding, Error> {
+) -> Result<PendingSessionBinding, Error> {
     // Go `pkg/bindinfo/binding.go:142`: deleted rows skip prepareHints.
     // Keep `status` verbatim (matching Go `session_handle.go:158-169`); `is_binding_enabled()`
     // treats both `"enabled"` and `"using"` as enabled.
@@ -605,29 +700,32 @@ fn build_and_prepare_session_binding(
             invalid: AtomicBool::new(false),
             compiled_hints: OnceLock::new(),
         });
-        return Ok(DecodedSessionBinding {
-            entry,
-            needs_explain_validation: false,
-        });
+        return Ok(PendingSessionBinding::Ready(entry));
     }
 
-    let parse_opts = ParseOptions::default().with_charsets("utf8mb4", &rec.charset, &rec.collation);
-    let parsed = parse(&rec.bind_sql, &parse_opts)
-        .map_err(|pe| tidb_parser::format_parse_error(&rec.bind_sql, &pe))?;
-    if parsed.stmts.len() != 1 {
-        return Err(tidb_base::terror::ClassParser.new_std(tidb_base::errno::ErrSyntax));
-    }
-    let stmt = &parsed.stmts[0];
+    let stmt = parse_one_stmt_raw_err(&rec.bind_sql, &rec.charset, &rec.collation)?;
     if matches!(stmt, Stmt::Unported(_)) {
-        return Err(classify_unported_session_binding_ast(stmt));
+        return Err(classify_unported_session_binding_ast(&stmt));
     }
-    let Some((_, fuzzy_digest)) = normalize_stmt_for_binding(stmt, "", true) else {
-        return Err(classify_unported_session_binding_ast(stmt));
+    let Some((_, fuzzy_digest)) = normalize_stmt_for_binding(&stmt, "", true) else {
+        return Err(classify_unported_session_binding_ast(&stmt));
     };
-    let table_names = collect_table_names(stmt);
+    let table_names = collect_table_names(&stmt);
     // Match Go `isFuzzyBinding(bindingStmt)` (`pkg/bindinfo/binding_match.go:119-126`).
     let is_universal = table_names.iter().any(|(s, _)| s == "*");
-    let has_param_marker = stmt_has_param_marker(stmt);
+    let has_param_marker = stmt_has_param_marker(&stmt);
+
+    let db_name = if is_universal { "*" } else { rec.db.as_str() };
+    let (hints_set, _parsed_stmt, warns) =
+        match parse_hints_set(&rec.bind_sql, &rec.charset, &rec.collation, db_name) {
+            Ok(res) => res,
+            Err(err) => {
+                if tidb_base::blocked::blocked_by(&err).is_some() {
+                    return Err(classify_unported_session_binding_ast(&stmt));
+                }
+                return Err(err);
+            }
+        };
 
     let entry = Arc::new(SqlBindingEntry {
         original_sql: rec.original_sql,
@@ -650,18 +748,24 @@ fn build_and_prepare_session_binding(
         compiled_hints: OnceLock::new(),
     });
 
-    prepare_entry_hints(&entry).map_err(|e| match e {
-        tidb_sessionctx::context::CompiledBindingError::UnsupportedAst(_) => {
-            classify_unported_session_binding_ast(stmt)
-        }
-        tidb_sessionctx::context::CompiledBindingError::InvalidHintOrSql(msg) => {
-            tidb_base::errors::new(msg)
-        }
-    })?;
+    Ok(PendingSessionBinding::NeedsFinish {
+        entry,
+        hints_set,
+        warns,
+        needs_explain_validation: !is_universal && !has_param_marker,
+    })
+}
 
+// glue: parse one RawSessionBindingRecord into SqlBindingEntry synchronously (without async EXPLAIN)
+fn build_and_prepare_session_binding(
+    rec: RawSessionBindingRecord,
+) -> Result<DecodedSessionBinding, Error> {
+    let pending = begin_prepare_session_binding(rec)?;
+    let needs_explain_validation = pending.bind_sql_for_explain().is_some();
+    let entry = pending.finish()?;
     Ok(DecodedSessionBinding {
         entry,
-        needs_explain_validation: !is_universal && !has_param_marker,
+        needs_explain_validation,
     })
 }
 

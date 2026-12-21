@@ -1176,3 +1176,233 @@ async fn d132_s2_session_bindings_roundtrip_old_style_atomicity_and_privileges()
         "unprivileged user must not see session bindings on unauthorized tables: {hidden_rows:?}"
     );
 }
+
+async fn make_binding_review_ctx() -> tidb_server::driver_tidb::TiDBContext {
+    let factory: GlobalVarsFactory = Arc::new(|| Box::new(StaticGlobalVars));
+    let is = test_info_schema().await;
+    let mut snap = MySQLPrivilege::new();
+    snap.add_user(UserRecord::new("%", "root", mysql::AllPrivMask));
+    let priv_handle = Arc::new(PrivHandle::new(snap));
+
+    let driver = TiDBDriver::new(Arc::new(MockStore), Arc::new(MockOracle), factory)
+        .with_info_schema(is)
+        .with_privilege_handle(Arc::clone(&priv_handle));
+    let mut ctx = driver
+        .open_tidb_ctx(
+            205,
+            mysql::ClientProtocol41 | mysql::ClientDeprecateEOF,
+            mysql::DefaultCollationID as u8,
+            "",
+            None,
+        )
+        .unwrap();
+    ctx.session_mut()
+        .load_common_global_variables_if_needed()
+        .unwrap();
+    ctx.session_mut()
+        .set_privilege_manager(Some(Arc::new(tidb_privilege::UserPrivileges::new(
+            "root",
+            "%",
+            Arc::clone(&priv_handle),
+        ))));
+    ctx.session_mut().vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    ctx.session_mut().vars_mut().current_db = "test".to_owned();
+    ctx
+}
+
+async fn exec_review_stmt(
+    ctx: &mut tidb_server::driver_tidb::TiDBContext,
+    sql: &str,
+) -> Result<(), Error> {
+    let (stmts, _) = ctx.parse(sql)?;
+    if let Some(mut rs) = ctx.execute_stmt(stmts.into_iter().next().unwrap()).await? {
+        rs.close(ctx.session_mut()).await?;
+    }
+    Ok(())
+}
+
+// Must-fix 1: Invalid hint must preserve MySQL error code 1064 (Go `binding.go:177-179`).
+#[tokio::test]
+async fn d132_s2_invalid_hint_preserves_error_code_1064() {
+    let mut ctx = make_binding_review_ctx().await;
+    let bad_hint_sql = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `t`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT /*+ non_exist_hint() */ * FROM test.t\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    let err1 = exec_review_stmt(&mut ctx, bad_hint_sql)
+        .await
+        .expect_err("invalid hint must fail");
+    assert_eq!(
+        err1.code(),
+        errno::ErrParse as isize,
+        "invalid hint must return 1064, got code={} err={err1}",
+        err1.code()
+    );
+    assert!(
+        err1.to_string().contains("Optimizer hint syntax error"),
+        "unexpected invalid hint error: {err1}"
+    );
+}
+
+// Must-fix 2: BindSQL syntax error must return 1105 with bare `line N column M near ...`
+// (Go `binding.go:146-149` calls `p.ParseOneStmt` directly without `ErrParse` wrapper).
+#[tokio::test]
+async fn d132_s2_bind_sql_syntax_error_returns_1105_bare_message() {
+    let mut ctx = make_binding_review_ctx().await;
+    let syntax_err_sql = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `t`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELEC * FROM test.t\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    let err2 = exec_review_stmt(&mut ctx, syntax_err_sql)
+        .await
+        .expect_err("syntax error BindSQL must fail");
+    let sql_err2 = tidb_base::terror::to_sql_error(&err2);
+    assert_eq!(
+        sql_err2.code,
+        errno::ErrUnknown,
+        "BindSQL syntax error must map to wire code 1105 (plain ParseOneStmt error), got code={} err={err2}",
+        sql_err2.code
+    );
+    let msg2 = err2.to_string();
+    assert!(
+        msg2.starts_with("line 1 column 5 near"),
+        "expected bare `line 1 column 5 near ...`, got: {msg2}"
+    );
+    assert!(
+        !msg2.contains("You have an error in your SQL syntax"),
+        "must not wrap ParseOneStmt error in MySQL ErrParse prefix: {msg2}"
+    );
+}
+
+// Must-fix 3: Validate in Go's exact order — record by record, and within each record run
+// EXPLAIN before the hint-restore/warns check (Go `binding.go:147-178`, `session_handle.go:164-170`).
+#[tokio::test]
+async fn d132_s2_validation_order_runs_explain_before_hint_warning_record_by_record() {
+    let mut ctx = make_binding_review_ctx().await;
+
+    // 3a: Single binding with bad hint on a missing table reports 1146 before hint warning.
+    let missing_and_bad_hint = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `nosuch_order1`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT /*+ non_exist_hint() */ * FROM test.nosuch_order1\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    let err3a = exec_review_stmt(&mut ctx, missing_and_bad_hint)
+        .await
+        .expect_err("missing table + bad hint must fail");
+    assert_eq!(
+        err3a.code(),
+        errno::ErrNoSuchTable as isize,
+        "single record with missing table + bad hint must report 1146 before hint warning, got code={} err={err3a}",
+        err3a.code()
+    );
+
+    // 3b: Two bindings `[missing-table, bad-hint]` report 1146 from record 0 before record 1.
+    let two_records_order = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `nosuch_order2`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT * FROM test.nosuch_order2\\",\\"Status\\":\\"enabled\\"},{\\"OriginalSQL\\":\\"select * from `test` . `t`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT /*+ non_exist_hint() */ * FROM test.t\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    let err3b = exec_review_stmt(&mut ctx, two_records_order)
+        .await
+        .expect_err("[missing-table, bad-hint] must fail");
+    assert_eq!(
+        err3b.code(),
+        errno::ErrNoSuchTable as isize,
+        "record-by-record validation must report 1146 from record 0 before record 1 hint error, got code={} err={err3b}",
+        err3b.code()
+    );
+}
+
+// STATEMENTS_SUMMARY Go parity: even with `tidb_stmt_summary_internal_query=0`, Go records
+// the EXPLAIN FORMAT='hint' executed during SET SESSION_STATES under outer `FinishExecuteStmt`
+// (`StmtType = "ExplainSQL"` on success, `StmtType = "other"` on compile failure).
+#[tokio::test]
+async fn d132_s2_stmt_summary_records_explain_matching_go() {
+    use tidb_observe::stmtsummary::{StmtSummaryByDigestMap, new_stmt_summary_reader};
+
+    let mut ctx = make_binding_review_ctx().await;
+    let prev_enabled =
+        tidb_sessionctx::variable::hook_state::stmt_summary::Enabled.swap(true, Ordering::SeqCst);
+    let prev_internal = tidb_sessionctx::variable::hook_state::stmt_summary::EnableInternalQuery
+        .swap(false, Ordering::SeqCst);
+    StmtSummaryByDigestMap.clear();
+
+    let ok_summary_sql = r#"SET SESSION_STATES '{"current-db":"test","bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `t` where `a` = ? and `a` != ?\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT /*+ MAX_EXECUTION_TIME(1777) */ * FROM test.t WHERE a = 1 AND a != 2\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    exec_review_stmt(&mut ctx, ok_summary_sql)
+        .await
+        .expect("valid binding SET SESSION_STATES succeeds");
+
+    let fail_summary_sql = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `nosuch_summary_tbl`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT * FROM test.nosuch_summary_tbl\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    let fail_err = exec_review_stmt(&mut ctx, fail_summary_sql)
+        .await
+        .expect_err("missing table binding must fail");
+    assert_eq!(
+        fail_err.code(),
+        errno::ErrNoSuchTable as isize,
+        "unexpected fail_summary_sql error: {fail_err}"
+    );
+
+    let reader = new_stmt_summary_reader(
+        None,
+        true,
+        &["STMT_TYPE", "SCHEMA_NAME", "DIGEST_TEXT", "EXEC_COUNT"],
+        String::new(),
+        tidb_base::gostd::time::utc(),
+    )
+    .unwrap();
+    let rows = reader.get_stmt_summary_current_rows().unwrap();
+    let mut saw_ok_explain = false;
+    let mut saw_fail_other = false;
+    let mut seen_rows = Vec::new();
+    for row in &rows {
+        let stmt_type = String::from_utf8_lossy(row[0].get_string()).into_owned();
+        let schema_name = String::from_utf8_lossy(row[1].get_string()).into_owned();
+        let digest_text = String::from_utf8_lossy(row[2].get_string()).into_owned();
+        seen_rows.push((stmt_type.clone(), schema_name.clone(), digest_text.clone()));
+        if digest_text.contains("`a` = ? and `a` != ?") && digest_text.starts_with("explain format")
+        {
+            assert_eq!(stmt_type, "ExplainSQL", "successful EXPLAIN stmt_type");
+            assert_eq!(schema_name, "test", "successful EXPLAIN schema_name");
+            saw_ok_explain = true;
+        }
+        if digest_text.contains("nosuch_summary_tbl") && digest_text.starts_with("explain format") {
+            assert_eq!(
+                stmt_type, "other",
+                "failed EXPLAIN stmt_type must be 'other'"
+            );
+            assert_eq!(schema_name, "test", "failed EXPLAIN schema_name");
+            saw_fail_other = true;
+        }
+    }
+    assert!(
+        saw_ok_explain,
+        "expected successful EXPLAIN FORMAT='hint' in STATEMENTS_SUMMARY with internal_query=0; rows={seen_rows:?}"
+    );
+    assert!(
+        saw_fail_other,
+        "expected failed EXPLAIN FORMAT='hint' as 'other' in STATEMENTS_SUMMARY with internal_query=0; rows={seen_rows:?}"
+    );
+
+    // Also verify with `tidb_stmt_summary_internal_query=1`: internal EXPLAIN entries are recorded
+    // too (both successful and failed compile errors as `ExplainSQL` / `other`).
+    tidb_sessionctx::variable::hook_state::stmt_summary::EnableInternalQuery
+        .store(true, Ordering::SeqCst);
+    StmtSummaryByDigestMap.clear();
+    exec_review_stmt(&mut ctx, ok_summary_sql)
+        .await
+        .expect("valid binding succeeds with internal_query=1");
+    let rows_on = reader.get_stmt_summary_current_rows().unwrap();
+    let explain_count: i64 = rows_on
+        .iter()
+        .filter_map(|row| {
+            let digest_text = String::from_utf8_lossy(row[2].get_string()).into_owned();
+            if digest_text.contains("`a` = ? and `a` != ?")
+                && digest_text.starts_with("explain format")
+            {
+                Some(row[3].get_int64())
+            } else {
+                None
+            }
+        })
+        .sum();
+    // 1 from inner ExecuteInternal (`rs.close`) + 1 from outer `SET SESSION_STATES` `FinishExecuteStmt`.
+    assert_eq!(
+        explain_count, 2,
+        "with internal_query=1, both inner ExecuteInternal EXPLAIN and outer FinishExecuteStmt must record"
+    );
+
+    tidb_sessionctx::variable::hook_state::stmt_summary::Enabled
+        .store(prev_enabled, Ordering::SeqCst);
+    tidb_sessionctx::variable::hook_state::stmt_summary::EnableInternalQuery
+        .store(prev_internal, Ordering::SeqCst);
+}
