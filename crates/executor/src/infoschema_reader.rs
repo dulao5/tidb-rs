@@ -4658,8 +4658,7 @@ impl TiDBTrxTableRetriever {
                         .or_default();
                 }
             }
-            tidb_observe::stmtsummary::StmtSummaryByDigestMap
-                .lookup_digest_texts(&mut digest_texts);
+            tidb_observe::stmtsummary::v2::lookup_digest_texts(&mut digest_texts);
         }
 
         let mut res = Vec::with_capacity(end - start);
@@ -4936,8 +4935,7 @@ impl DeadlocksTableRetriever {
                     .or_default();
                 (idx, wc_idx) = self.next_index_pair(idx, wc_idx);
             }
-            tidb_observe::stmtsummary::StmtSummaryByDigestMap
-                .lookup_digest_texts(&mut digest_texts);
+            tidb_observe::stmtsummary::v2::lookup_digest_texts(&mut digest_texts);
         }
 
         let mut res = Vec::with_capacity(end - start);
@@ -5601,8 +5599,7 @@ impl DataLockWaitsTableRetriever {
                     digest_texts.entry(digest.clone()).or_default();
                 }
             }
-            tidb_observe::stmtsummary::StmtSummaryByDigestMap
-                .lookup_digest_texts(&mut digest_texts);
+            tidb_observe::stmtsummary::v2::lookup_digest_texts(&mut digest_texts);
             if digest_texts.values().any(String::is_empty) {
                 self.lookup_cluster_digest_texts(&mut digest_texts).await?;
             }

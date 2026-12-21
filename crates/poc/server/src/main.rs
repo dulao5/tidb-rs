@@ -668,7 +668,6 @@ fn main() {
         tls: poc_tls,
         ..ServerConfig::default()
     };
-    apply_startup_global_vars(&tidb_cfg, effective_port);
     tidb_sessionctx::variable::set_sys_var(
         "default_authentication_plugin",
         &args.default_auth_plugin,
@@ -746,6 +745,26 @@ fn main() {
         }
     };
     let ctrl_handle = ctrl_rt.handle();
+    let stmt_summary_enable_persistent = tidb_cfg.instance.stmt_summary_enable_persistent;
+    if stmt_summary_enable_persistent {
+        let ss_cfg = tidb_observe::stmtsummary::v2::logger::StmtLogConfig {
+            filename: tidb_cfg.instance.stmt_summary_filename.clone(),
+            file_max_size: tidb_cfg.instance.stmt_summary_file_max_size,
+            file_max_days: tidb_cfg.instance.stmt_summary_file_max_days,
+            file_max_backups: tidb_cfg.instance.stmt_summary_file_max_backups,
+        };
+        if let Err(err) = tidb_observe::stmtsummary::v2::setup_on(&ctrl_handle, &ss_cfg) {
+            let err_str = err.to_string();
+            tidb_base::log_error!(
+                "failed to setup statements summary",
+                "error" => err_str.as_str(),
+            );
+        }
+    }
+    // Run `apply_startup_global_vars` AFTER `v2::setup_on` (matching Go `cmd/tidb-server/main.go`:
+    // `setupStmtSummary()` at L292 precedes `setGlobalVars()` at L313) so `sync_readonly_memory_globals`
+    // forwards startup sysvars through the registered v2 hooks instead of hitting a no-op.
+    apply_startup_global_vars(&tidb_cfg, effective_port);
     let pool = runtime.pool().clone();
     poc_kv::register_client_metrics();
     let socket_for_err = tidb_cfg.socket.clone();
@@ -935,6 +954,13 @@ fn main() {
             ctrl_handle.clone(),
             Some(std::sync::Arc::clone(&upgrade_guard)),
         );
+        // When persistent statements summary v2 is enabled without TLS, also wait for the initial
+        // `mysql.global_variables` load before serving queries so persisted `tidb_stmt_summary_*`
+        // globals are applied to `GlobalStmtSummary` before the first statement runs (matching Go
+        // `BootstrapSession` -> `loadGlobalVariables` in `cmd/tidb-server/main.go:323`).
+        if server_tls_paths.is_none() && stmt_summary_enable_persistent {
+            sys_vars.wait_initial_load(Duration::from_secs(5)).await;
+        }
         // Wait for the initial `mysql.global_variables` load attempt so persisted
         // `require_secure_transport` is synced into `RequireSecureTransport` BEFORE
         // `load_tls_certificates` chooses `ClientAuth` (matching Go `BootstrapSession` -> `NewServer`).
@@ -1685,6 +1711,11 @@ fn main() {
         // SqlCpuCollector, stmtstats::Aggregator) before shutting down ControlRuntime
         // (Go `cmd/tidb-server/main.go:930`, D14.3).
         tidb_observe::topsql::close_async().await;
+        if stmt_summary_enable_persistent {
+            // Flush and sync persistent statements summary v2 before shutting down ControlRuntime
+            // (Go `cmd/tidb-server/main.go:961`, D14.3).
+            tidb_observe::stmtsummary::v2::close_async().await;
+        }
         // Step 5 (async portion): stop StoreLiveness probes, remove from `mc.cache`, and drop
         // data/control-plane clients before returning to the main thread to shut down
         // `ControlRuntime` and `ExecPool`.
@@ -1935,12 +1966,6 @@ fn apply_startup_global_vars(cfg: &tidb_base::config::Config, effective_port: u1
     });
     // Go `cmd/tidb-server/main.go:808`: `executor.GlobalDiskUsageTracker.SetBytesLimit(cfg.TempStorageQuota)`.
     tidb_executor::select::GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(cfg.temp_storage_quota);
-    if cfg.instance.stmt_summary_enable_persistent {
-        // log-skip: startup operator notice for deferred persistent statements summary v2 (D14.3, Owner ruling V2-A)
-        tidb_base::log_warn!(
-            "tidb_stmt_summary_enable_persistent is enabled, but persistent statements summary v2 (D14.3) is not ported yet; v1 summary recording is disabled and STATEMENTS_SUMMARY* queries will fail as unsupported (D14.3)"
-        );
-    }
 }
 
 /// Verifies that the configured `tmp-storage-quota` does not exceed the available capacity of
