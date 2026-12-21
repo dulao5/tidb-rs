@@ -12295,3 +12295,186 @@ async fn d132_s6_admin_capture_bindings_and_create_from_history_e2e() {
 
     domain.close().await;
 }
+
+/// Pins the two Go v8.5.8 prepared-plan-cache + SQL-binding quirks documented in
+/// `specs/D13.2-sql-binding/spec.md` §3.3 #1 and §3.3 #3:
+/// 1. (`go-bug-kept`) `stmt.plan_digest` across bindings: when a prepared statement misses under
+///    binding B (updating `stmt.plan_digest = D_B`) and then hits an earlier cached plan under
+///    no binding (digest `D_A != D_B`), Go (`pkg/planner/core/plan_cache.go:285,317`) and Rust
+///    (`crates/planner/src/core/plan_cache.rs:559-561`) reuse `stmt.plan_digest` (`D_B`) rather
+///    than `cached_val.plan_digest` (`D_A`).
+/// 2. `PointGet` fast-plan order (`pkg/planner/optimize.go:250-262` / `optimize.rs:462-485`):
+///    on cache miss, `try_fast_plan` runs before `match_sql_binding` and caches `PointGetPlan`
+///    under key `(..., bind_sql)` without setting `found_in_binding`, whereas a subsequent cache
+///    hit sets `found_in_binding = !bind_sql.is_empty()` (`true`).
+#[tokio::test]
+async fn d132_s7_plan_cache_binding_quirks_go_bug_kept() {
+    use tidb_planner::session_binding::{SessionBindingSpec, new_session_binding_handle};
+    use tidb_privilege::{Handle as PrivHandle, MySQLPrivilege, UserPrivileges, UserRecord};
+
+    let parse_one = |sql: &str| {
+        tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
+            .unwrap()
+            .stmts
+            .into_iter()
+            .next()
+            .unwrap()
+    };
+
+    // Schema `test.sbtest1(id BIGINT PK, c CHAR)` + `test.t2(a INT, b INT)` via `join_info_schema()`.
+    let store = MockStore::new(10);
+    put_row(&store, 110, 1, 2, "one");
+    put_row(&store, 110, 2, 2, "two");
+    let cache = new_test_cache();
+    let is = join_info_schema();
+
+    let mut priv_snap = MySQLPrivilege::new();
+    priv_snap.add_user(UserRecord::new(
+        "%",
+        "root",
+        tidb_base::mysql::SuperPriv | tidb_base::mysql::SelectPriv,
+    ));
+    let priv_handle = Arc::new(PrivHandle::new(priv_snap));
+
+    let mut s = cached_session(&store, Arc::clone(&is), &cache);
+    s.set_domain_info_schema(Arc::clone(&is));
+    s.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+        "root",
+        "%",
+        Arc::clone(&priv_handle),
+    ))));
+    let sess_handle = Arc::new(new_session_binding_handle());
+    s.vars_mut().state.session_binding_handle = Some(Arc::clone(&sess_handle) as _);
+
+    // --- Quirk 1 (§3.3 #1 go-bug-kept): `stmt.plan_digest` stale across bindings on cache hit ---
+    // Use a join (`HashJoin` by default vs `MERGE_JOIN` under binding) so both plans are distinct
+    // and cached in the instance plan cache.
+    let prep = s
+        .prepare_stmt("SELECT sbtest1.id FROM sbtest1 JOIN t2 ON sbtest1.id = t2.a WHERE t2.b = ?")
+        .await
+        .expect("prepare join query");
+
+    async fn run_exec(s: &mut Session, stmt_id: u32, arg: i64) -> (bool, bool, String) {
+        let mut rs = s
+            .execute_prepared_stmt(stmt_id, vec![tidb_types::datum::new_int_datum(arg)])
+            .await
+            .expect("execute succeeds")
+            .expect("result set");
+        let mut chk = rs.new_chunk().unwrap();
+        let _ = rs.next(s, &mut chk).await;
+        let _ = rs.close(s).await;
+        let (_, digest) = s.vars().stmt_ctx().get_plan_digest();
+        (
+            s.vars().found_in_plan_cache,
+            s.vars().found_in_binding,
+            digest.map(|d| d.string().to_owned()).unwrap_or_default(),
+        )
+    }
+
+    // Execute #1 (no binding -> miss, caches HashJoin with digest `d_none`, sets `stmt.plan_digest = d_none`).
+    let (hit1, bound1, d_none) = run_exec(&mut s, prep.stmt_id, 10).await;
+    assert!(!hit1 && !bound1);
+    assert!(!d_none.is_empty(), "miss #1 must record plan_digest");
+
+    // Add a session binding forcing `MERGE_JOIN(sbtest1, t2)` -> produces a different plan digest `d_bound`.
+    let bind_mj = "SELECT /*+ MERGE_JOIN(sbtest1, t2) */ sbtest1.id FROM `test`.`sbtest1` JOIN `test`.`t2` ON `sbtest1`.`id` = `t2`.`a` WHERE `t2`.`b` = ?";
+    let (orig_norm, orig_digest) = tidb_parser::normalize_stmt_for_binding(
+        &parse_one("SELECT sbtest1.id FROM sbtest1 JOIN t2 ON sbtest1.id = t2.a WHERE t2.b = 1"),
+        "test",
+        false,
+    )
+    .unwrap();
+    sess_handle
+        .create_session_binding(
+            vec![SessionBindingSpec {
+                original_sql: orig_norm,
+                bind_sql: bind_mj.to_owned(),
+                default_db: "test".to_owned(),
+                status: "enabled".to_owned(),
+                charset: "utf8mb4".to_owned(),
+                collation: "utf8mb4_bin".to_owned(),
+                source: "manual".to_owned(),
+                sql_digest: orig_digest.clone(),
+                plan_digest: String::new(),
+            }],
+            &tidb_base::gostd::time::utc(),
+        )
+        .unwrap();
+
+    // Execute #2 (with binding -> miss under new cache key, sets `stmt.plan_digest = d_bound`).
+    let (hit2, bound2, d_bound) = run_exec(&mut s, prep.stmt_id, 20).await;
+    assert!(!hit2, "new bind_sql must miss plan cache");
+    assert!(bound2, "binding must be applied on miss #2");
+    assert!(!d_bound.is_empty());
+    assert_ne!(
+        d_none, d_bound,
+        "MERGE_JOIN binding must change plan digest from {d_none}"
+    );
+
+    // Drop session binding -> Execute #3 HITS the original no-binding cached plan in instance plan cache,
+    // and reproduces Go v8.5.8 `go-bug-kept`: `stmt_ctx` receives stale `stmt.plan_digest` (`d_bound`),
+    // NOT `cached_val.plan_digest` (`d_none`).
+    sess_handle.drop_session_binding(&[orig_digest]).unwrap();
+    let (hit3, bound3, d_hit3) = run_exec(&mut s, prep.stmt_id, 10).await;
+    assert!(
+        hit3,
+        "dropping binding must hit earlier no-binding cached plan"
+    );
+    assert!(!bound3);
+    assert_eq!(
+        d_hit3, d_bound,
+        "Go v8.5.8 go-bug-kept: cache hit reuses stale stmt.plan_digest ({d_bound}) instead of cached_val.plan_digest ({d_none})"
+    );
+
+    // --- Quirk 2 (§3.3 #3): `PointGet` fast-plan runs before `match_sql_binding` on miss ---
+    let prep_pg = s
+        .prepare_stmt("SELECT c FROM sbtest1 WHERE id = ?")
+        .await
+        .expect("prepare point-get query");
+    let (pg_orig, pg_digest) = tidb_parser::normalize_stmt_for_binding(
+        &parse_one("SELECT c FROM sbtest1 WHERE id = 1"),
+        "test",
+        false,
+    )
+    .unwrap();
+    sess_handle
+        .create_session_binding(
+            vec![SessionBindingSpec {
+                original_sql: pg_orig,
+                bind_sql:
+                    "SELECT /*+ MAX_EXECUTION_TIME(1000) */ c FROM `test`.`sbtest1` WHERE `id` = ?"
+                        .to_owned(),
+                default_db: "test".to_owned(),
+                status: "enabled".to_owned(),
+                charset: "utf8mb4".to_owned(),
+                collation: "utf8mb4_bin".to_owned(),
+                source: "manual".to_owned(),
+                sql_digest: pg_digest,
+                plan_digest: String::new(),
+            }],
+            &tidb_base::gostd::time::utc(),
+        )
+        .unwrap();
+
+    // Miss: `try_fast_plan` returns `PointGetPlan` before `match_sql_binding` -> `found_in_binding == false`,
+    // while `generate_new_plan` still caches it under the key containing `bind_sql`.
+    let (pg_hit1, pg_bound1, _) = run_exec(&mut s, prep_pg.stmt_id, 1).await;
+    assert!(!pg_hit1, "first PointGet execute must miss plan cache");
+    assert!(
+        !pg_bound1,
+        "Go v8.5.8 quirk: PointGet fast-plan miss does not set found_in_binding"
+    );
+
+    // Hit: `get_plan_from_plan_cache_with_privs` hits `(..., bind_sql)` and sets `found_in_binding = true`.
+    let (pg_hit2, pg_bound2, _) = run_exec(&mut s, prep_pg.stmt_id, 2).await;
+    assert!(pg_hit2, "second PointGet execute must hit plan cache");
+    assert!(
+        pg_bound2,
+        "Go v8.5.8 quirk: PointGet plan-cache hit sets found_in_binding = !bind_sql.is_empty()"
+    );
+}
