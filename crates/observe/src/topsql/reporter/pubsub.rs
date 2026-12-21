@@ -49,8 +49,6 @@ impl PubSubMessage {
 /// Error returned by [`TopSqlPubSubService::subscribe`] before or during streaming.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PubSubSubscribeError {
-    /// Client requested only `COLLECTOR_TYPE_TOPRU`, which is not yet supported (see N10).
-    Unimplemented(String),
     /// `DataSinkRegisterer::register` failed (e.g., `"too many datasinks"`).
     RegisterFailed(String),
     /// Deadline exceeded while flushing a batch to a slow subscriber.
@@ -63,9 +61,7 @@ impl fmt::Display for PubSubSubscribeError {
     // glue: Display for PubSubSubscribeError
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unimplemented(msg) | Self::RegisterFailed(msg) | Self::Canceled(msg) => {
-                f.write_str(msg)
-            }
+            Self::RegisterFailed(msg) | Self::Canceled(msg) => f.write_str(msg),
             Self::DeadlineExceeded => f.write_str("context deadline exceeded"),
         }
     }
@@ -138,40 +134,19 @@ pub fn new_top_sql_pub_sub_service(
 }
 
 impl TopSqlPubSubService {
-    /// Validates the `collectors` field of `TopSQLSubRequest` (spec §6.3):
-    /// - Empty `collectors` or containing `CollectorTypeTopsql` / `CollectorTypeUnspecified`
-    ///   subscribes to Top SQL.
-    /// - Non-empty `collectors` without Top SQL (e.g., `CollectorTypeTopru` only) returns
-    ///   [`PubSubSubscribeError::Unimplemented`] (TopRU is out of scope until N10).
-    // glue: TopSQLSubRequest collector filter validation
-    pub fn validate_collectors(req: &tipb::TopSqlSubRequest) -> Result<(), PubSubSubscribeError> {
-        let collectors = req.get_collectors();
-        if collectors.is_empty()
-            || collectors.iter().any(|c| {
-                matches!(
-                    c,
-                    tipb::CollectorType::CollectorTypeTopsql
-                        | tipb::CollectorType::CollectorTypeUnspecified
-                )
-            })
-        {
-            return Ok(());
-        }
-        Err(PubSubSubscribeError::Unimplemented(
-            "TopRU collector is not supported".to_owned(),
-        ))
-    }
-
     /// Registers a [`PubSubDataSink`] synchronously and returns a [`PubSubSubscription`] handle
     /// that can be driven on a background task (used by `poc-server::rpc` to reject errors like
-    /// `"too many datasinks"` or `UNIMPLEMENTED` before sending HTTP/2 response headers).
+    /// `"too many datasinks"` before sending HTTP/2 response headers).
+    ///
+    /// Matches Go v8.5.8 `TopSQLPubSubService.Subscribe` (`pubsub.go:48`): `_req` (including any
+    /// newer `collectors` field such as `CollectorTypeTopru`) is ignored and Top SQL is streamed
+    /// unconditionally.
     // glue: split registration step so status-port gRPC returns status-only errors before streaming
     pub fn start_subscription(
         &self,
-        req: &tipb::TopSqlSubRequest,
+        _req: &tipb::TopSqlSubRequest,
         stream: mpsc::Sender<PubSubMessage>,
     ) -> Result<PubSubSubscription, PubSubSubscribeError> {
-        Self::validate_collectors(req)?;
         let (sink, send_task_rx, stop_rx) =
             new_pub_sub_data_sink(stream, Arc::clone(&self.data_sink_registerer));
         let ds: Arc<dyn DataSink> = Arc::clone(&sink) as _;
@@ -192,7 +167,7 @@ impl TopSqlPubSubService {
 
     /// Subscribe registers a [`PubSubDataSink`] to the reporter and forwards data batches to
     /// `stream` until disconnect, deadline timeout, or reporter shutdown.
-    // go: TopSQLPubSubService.Subscribe L2 (async Tokio channel stream + TopRU UNIMPLEMENTED check per spec §6.3)
+    // go: TopSQLPubSubService.Subscribe L2 (async Tokio channel stream matching Go v8.5.8)
     pub async fn subscribe(
         &self,
         req: &tipb::TopSqlSubRequest,
@@ -517,37 +492,21 @@ mod tests {
     }
 
     #[test]
-    fn validate_collectors_accepts_empty_and_topsql_rejects_topru_only() {
-        let empty = tipb::TopSqlSubRequest::new();
-        assert!(TopSqlPubSubService::validate_collectors(&empty).is_ok());
-
-        let mut topsql = tipb::TopSqlSubRequest::new();
-        topsql
-            .mut_collectors()
-            .push(tipb::CollectorType::CollectorTypeTopsql);
-        assert!(TopSqlPubSubService::validate_collectors(&topsql).is_ok());
-
-        let mut unspecified = tipb::TopSqlSubRequest::new();
-        unspecified
-            .mut_collectors()
-            .push(tipb::CollectorType::CollectorTypeUnspecified);
-        assert!(TopSqlPubSubService::validate_collectors(&unspecified).is_ok());
-
-        let mut both = tipb::TopSqlSubRequest::new();
-        both.mut_collectors()
-            .push(tipb::CollectorType::CollectorTypeTopru);
-        both.mut_collectors()
-            .push(tipb::CollectorType::CollectorTypeTopsql);
-        assert!(TopSqlPubSubService::validate_collectors(&both).is_ok());
+    fn subscribe_ignores_collectors_field_like_go_v858() {
+        let reg = Arc::new(TestRegisterer::default());
+        let service = new_top_sql_pub_sub_service(Arc::clone(&reg) as _);
 
         let mut topru_only = tipb::TopSqlSubRequest::new();
         topru_only
             .mut_collectors()
             .push(tipb::CollectorType::CollectorTypeTopru);
-        assert!(matches!(
-            TopSqlPubSubService::validate_collectors(&topru_only),
-            Err(PubSubSubscribeError::Unimplemented(_))
-        ));
+        let (tx, _rx) = mpsc::channel(4);
+        let sub = service
+            .start_subscription(&topru_only, tx)
+            .expect("v8.5.8 ignores TopSQLSubRequest.collectors and subscribes Top SQL");
+        assert_eq!(reg.len(), 1);
+        drop(sub);
+        assert_eq!(reg.len(), 0);
     }
 
     #[tokio::test]

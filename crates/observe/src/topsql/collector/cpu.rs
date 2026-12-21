@@ -164,6 +164,11 @@ impl SqlCpuCollector {
                 Ok(_) => {
                     // On a current-thread runtime, blocking this thread would starve the collector
                     // task running on the same thread; async callers should use `stop_async()`.
+                    // log-skip: Rust-only warning when sync stop() is called on a current-thread Tokio runtime
+                    tidb_base::log_warn!(
+                        "sql cpu collector stop called on current-thread tokio runtime; use stop_async to await loop exit",
+                        "category" => "top-sql",
+                    );
                 }
             }
         }
