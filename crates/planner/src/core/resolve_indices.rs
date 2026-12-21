@@ -81,27 +81,12 @@ impl PhysicalProjection {
     pub fn resolve_indices_itself(&mut self) -> Result<(), Error> {
         let child = Arc::clone(&self.sp.base.children[0]);
         let child_schema = child.schema();
-        let uid_index: Option<std::collections::HashMap<i64, isize>> =
-            (self.exprs.len() >= 16 && child_schema.columns.len() >= 16).then(|| {
-                let mut m = std::collections::HashMap::with_capacity(child_schema.columns.len());
-                for (j, c) in child_schema.columns.iter().enumerate() {
-                    match m.entry(c.unique_id) {
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            e.insert(j as isize);
-                        }
-                        std::collections::hash_map::Entry::Occupied(mut e) => {
-                            if child_schema.columns[*e.get() as usize].is_prefix && !c.is_prefix {
-                                e.insert(j as isize);
-                            }
-                        }
-                    }
-                }
-                m
-            });
+        let uid_index = (self.exprs.len() >= 16 && child_schema.columns.len() >= 16)
+            .then(|| crate::core::expression_rewriter::build_col_uid_index(&child_schema.columns));
         for i in 0..self.exprs.len() {
             if let Expr::Column(col) = &*self.exprs[i] {
                 let idx = if let Some(map) = uid_index.as_ref() {
-                    map.get(&col.unique_id).copied().unwrap_or(-1)
+                    map.get(&col.unique_id).map_or(-1, |&pos| pos as isize)
                 } else {
                     child_schema.column_index(col)
                 };

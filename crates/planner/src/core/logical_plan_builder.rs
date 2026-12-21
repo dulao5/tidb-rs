@@ -2422,28 +2422,13 @@ impl<'ast> PlanBuilder<'ast> {
         let mut schema = new_schema(Vec::with_capacity(fields.len()));
         let mut old_len = 0;
         let mut new_names: NameSlice = Vec::with_capacity(fields.len());
-        let build_uid_map = |s: &Schema| -> HashMap<i64, usize> {
-            let mut m = HashMap::with_capacity(s.columns.len());
-            for (i, c) in s.columns.iter().enumerate() {
-                // Match `Schema::column_index`: first non-prefix column wins; prefix is backup.
-                match m.entry(c.unique_id) {
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(i);
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut e) => {
-                        if s.columns[*e.get()].is_prefix && !c.is_prefix {
-                            e.insert(i);
-                        }
-                    }
-                }
-            }
-            m
-        };
         let use_wide_index = fields.len() >= 16 && names_of(&ctx.arena, p).len() >= 16;
         let mut name_index = use_wide_index.then(|| {
             crate::core::expression_rewriter::FieldNameIndex::build(names_of(&ctx.arena, p))
         });
-        let mut col_uid_to_idx = use_wide_index.then(|| build_uid_map(schema_of(&ctx.arena, p)));
+        let mut col_uid_to_idx = use_wide_index.then(|| {
+            crate::core::expression_rewriter::build_col_uid_index(&schema_of(&ctx.arena, p).columns)
+        });
         for (i, field) in fields.iter().enumerate() {
             if !field.auxiliary {
                 old_len += 1;
@@ -2564,7 +2549,9 @@ impl<'ast> PlanBuilder<'ast> {
                     name_index = Some(crate::core::expression_rewriter::FieldNameIndex::build(
                         names_of(&ctx.arena, p),
                     ));
-                    col_uid_to_idx = Some(build_uid_map(schema_of(&ctx.arena, p)));
+                    col_uid_to_idx = Some(crate::core::expression_rewriter::build_col_uid_index(
+                        &schema_of(&ctx.arena, p).columns,
+                    ));
                 }
             }
             proj.exprs.push(Arc::clone(&new_expr));

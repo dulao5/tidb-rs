@@ -326,6 +326,29 @@ impl<'b, 's, 'ast> ExprRewriterPlanCtx<'b, 's, 'ast> {
 /// `gbyResolver` for `GROUP BY` aliases/positions, D09.4 spec §4.3).
 pub type ColReplacements<'a, 'ast> = HashMap<ByAddr<'a, ast::ColumnName>, VisitExpr<'a, 'ast>>;
 
+/// Compact O(1) lookup index for `Schema::column_index` on wide schemas (`rs-native-opt`).
+///
+/// Matches Go `Schema.ColumnIndex` (`crates/expression/src/schema.rs:column_index`):
+/// the first non-prefix column wins; when every occurrence of a `unique_id` is a prefix
+/// column, the last prefix column wins.
+// glue: O(1) unique_id -> index map matching Schema::column_index (rs-native-opt)
+pub(crate) fn build_col_uid_index(cols: &[Arc<Column>]) -> HashMap<i64, usize> {
+    let mut m = HashMap::with_capacity(cols.len());
+    for (i, c) in cols.iter().enumerate() {
+        match m.entry(c.unique_id) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(i);
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if cols[*e.get()].is_prefix {
+                    e.insert(i);
+                }
+            }
+        }
+    }
+    m
+}
+
 /// Compact O(1) lookup index for `find_field_name` on wide schemas (`rs-native-opt`).
 ///
 /// Mirrors `tidb_expression::simple_rewriter::find_field_name` semantics identically,
@@ -712,24 +735,29 @@ impl<'ast> PlanBuilder<'ast> {
 
     /// Direct single-column privilege visit info recording for the `build_projection` fast path
     /// (identical to `precollect_col_names` + `append_col_names_to_visit_info` without temporary
-    /// `VisitedColumn` / `Vec` allocations, `rs-native-opt`).
-    // glue: fused precollect + append_col_names_to_visit_info for wide-table projections (rs-native-opt)
-    pub(crate) fn record_col_visit_info(
+    /// Resolves `(schema, table, column_name)` for privilege visit-info collection, returning
+    /// `None` when the column belongs to a derived table or CTE (checked in their definition).
+    /// Shared by `expressionRewriter::precollect_col_names` (slow path) and
+    /// `PlanBuilder::record_col_visit_info` (fast path) so both paths share one implementation.
+    // glue: shared visited-column resolution for precollect_col_names and record_col_visit_info (rs-native-opt)
+    pub(crate) fn resolve_visited_col<'a>(
         &mut self,
-        field_name: &FieldName,
+        field_name: &'a FieldName,
         col_unique_id: Option<i64>,
-    ) {
+    ) -> Option<(&'a str, Cow<'a, str>, &'a str)> {
         let schema = field_name.db_name.l.as_str();
         if schema.is_empty() {
-            return;
+            return None;
         }
         let is_view = self.check_table_is_view(&field_name.db_name, &field_name.tbl_name);
-        let (name_ref, table_cow): (&str, Cow<'_, str>) = if is_view {
+        let (name_ref, table_cow): (&'a str, Cow<'a, str>) = if is_view {
             (
                 field_name.col_name.l.as_str(),
                 Cow::Borrowed(field_name.tbl_name.l.as_str()),
             )
         } else {
+            // R32 (D5 option A): `_tidb_rowid` keeps `orig_tbl_name == ""` on the wire (matching Go),
+            // so resolve its physical table name via `PlanBuilder.rowid_orig_tbl`.
             let table = if !field_name.orig_tbl_name.l.is_empty() {
                 Cow::Borrowed(field_name.orig_tbl_name.l.as_str())
             } else if field_name.orig_col_name.l == tidb_model::ExtraHandleName.l
@@ -743,26 +771,37 @@ impl<'ast> PlanBuilder<'ast> {
             (field_name.orig_col_name.l.as_str(), table)
         };
         if name_ref.is_empty() || table_cow.is_empty() {
-            return;
+            return None;
         }
+        // The column privilege is checked in the definition of CTE.
         if self.name_map_cte.contains(table_cow.as_ref()) {
-            return;
+            return None;
         }
-        let check_col = if name_ref == tidb_model::ExtraHandleName.l {
+        Some((schema, table_cow, name_ref))
+    }
+
+    /// Appends one column's privilege `VisitInfo` entry according to `saved_views` and
+    /// `check_col_priv`. Shared by `append_col_names_to_visit_info` (slow path) and
+    /// `record_col_visit_info` (fast path).
+    // glue: shared single-column visit_info appender (rs-native-opt)
+    fn append_one_col_visit_info(&mut self, schema: &str, table: &str, name: &str) {
+        // R32 (D5 option A): hidden `_tidb_rowid` requires full-table SELECT (`column = ""`)
+        // while reporting `1143 for column '_tidb_rowid' in table '...'` for partial-column users.
+        let check_col = if name == tidb_model::ExtraHandleName.l {
             ""
         } else {
-            name_ref
+            name
         };
         let check_only =
             self.check_col_priv == CheckSelectColumnPrivOption::ReportColumnErrCheckOnlyOption;
+        let gs = |s: &str| tidb_base::gofmt::Arg::from(s.to_owned());
         if let Some((view_db, view_name)) = self.saved_views.last() {
-            let gs = |s: &str| tidb_base::gofmt::Arg::from(s.to_owned());
             let err = ErrViewInvalid.gen_with_stack_by_args(vec![gs(&view_db.o), gs(&view_name.o)]);
             append_visit_info(
                 &mut self.visit_info,
                 SelectPriv.0,
                 schema,
-                table_cow.as_ref(),
+                table,
                 check_col,
                 Some(err),
             );
@@ -773,30 +812,29 @@ impl<'ast> PlanBuilder<'ast> {
         }
         match self.check_col_priv {
             CheckSelectColumnPrivOption::ReportTableErrOption => {
-                let err = self.cached_table_access_err(table_cow.as_ref());
+                let err = self.cached_table_access_err(table);
                 append_visit_info(
                     &mut self.visit_info,
                     SelectPriv.0,
                     schema,
-                    table_cow.as_ref(),
+                    table,
                     check_col,
                     Some(err),
                 );
             }
             _ => {
-                let gs = |s: &str| tidb_base::gofmt::Arg::from(s.to_owned());
                 let err = ErrColumnaccessDenied.fast_gen_by_args(vec![
                     gs("SELECT"),
                     gs(self.user_name.as_str()),
                     gs(self.host_name.as_str()),
-                    gs(name_ref),
-                    gs(table_cow.as_ref()),
+                    gs(name),
+                    gs(table),
                 ]);
                 append_visit_info(
                     &mut self.visit_info,
                     SelectPriv.0,
                     schema,
-                    table_cow.as_ref(),
+                    table,
                     check_col,
                     Some(err),
                 );
@@ -807,6 +845,20 @@ impl<'ast> PlanBuilder<'ast> {
         }
     }
 
+    /// Fuses `precollect_col_names` + `append_col_names_to_visit_info` for a single column
+    /// reference in the wide-table `build_projection` fast path (avoiding intermediate
+    /// `VisitedColumn` / `Vec` allocations, `rs-native-opt`).
+    // glue: fused precollect + append_col_names_to_visit_info for wide-table projections (rs-native-opt)
+    pub(crate) fn record_col_visit_info(
+        &mut self,
+        field_name: &FieldName,
+        col_unique_id: Option<i64>,
+    ) {
+        if let Some((schema, table, name)) = self.resolve_visited_col(field_name, col_unique_id) {
+            self.append_one_col_visit_info(schema, table.as_ref(), name);
+        }
+    }
+
     /// appendColNamesToVisitInfo.
     // go: PlanBuilder.appendColNamesToVisitInfo L1
     pub fn append_col_names_to_visit_info(&mut self, column_visited: &[VisitedColumn]) {
@@ -814,86 +866,8 @@ impl<'ast> PlanBuilder<'ast> {
             return;
         }
         self.visit_info.reserve(column_visited.len());
-        let gs = |s: &str| tidb_base::gofmt::Arg::from(s.to_owned());
-        let check_only =
-            self.check_col_priv == CheckSelectColumnPrivOption::ReportColumnErrCheckOnlyOption;
-        if let Some((view_db, view_name)) = self.saved_views.last() {
-            let view_db_o = view_db.o.clone();
-            let view_name_o = view_name.o.clone();
-            for col_name in column_visited {
-                // R32 (D5 option A): hidden `_tidb_rowid` requires full-table SELECT (`column = ""`).
-                let check_col = if col_name.name == tidb_model::ExtraHandleName.l {
-                    ""
-                } else {
-                    &col_name.name
-                };
-                let err =
-                    ErrViewInvalid.gen_with_stack_by_args(vec![gs(&view_db_o), gs(&view_name_o)]);
-                append_visit_info(
-                    &mut self.visit_info,
-                    SelectPriv.0,
-                    &col_name.schema,
-                    &col_name.table,
-                    check_col,
-                    Some(err),
-                );
-                if check_only && let Some(last) = self.visit_info.last_mut() {
-                    last.table_read_check_only = true;
-                }
-            }
-            return;
-        }
-        match self.check_col_priv {
-            CheckSelectColumnPrivOption::ReportTableErrOption => {
-                for col_name in column_visited {
-                    // R32 (D5 option A): hidden `_tidb_rowid` requires full-table SELECT (`column = ""`).
-                    let check_col = if col_name.name == tidb_model::ExtraHandleName.l {
-                        ""
-                    } else {
-                        &col_name.name
-                    };
-                    let err = self.cached_table_access_err(&col_name.table);
-                    append_visit_info(
-                        &mut self.visit_info,
-                        SelectPriv.0,
-                        &col_name.schema,
-                        &col_name.table,
-                        check_col,
-                        Some(err),
-                    );
-                }
-            }
-            _ => {
-                let user = self.user_name.clone();
-                let host = self.host_name.clone();
-                for col_name in column_visited {
-                    // R32 (D5 option A): hidden `_tidb_rowid` requires full-table SELECT (`column = ""`)
-                    // while reporting `1143 for column '_tidb_rowid' in table '...'` for partial-column users.
-                    let check_col = if col_name.name == tidb_model::ExtraHandleName.l {
-                        ""
-                    } else {
-                        &col_name.name
-                    };
-                    let err = ErrColumnaccessDenied.fast_gen_by_args(vec![
-                        gs("SELECT"),
-                        gs(&user),
-                        gs(&host),
-                        gs(&col_name.name),
-                        gs(&col_name.table),
-                    ]);
-                    append_visit_info(
-                        &mut self.visit_info,
-                        SelectPriv.0,
-                        &col_name.schema,
-                        &col_name.table,
-                        check_col,
-                        Some(err),
-                    );
-                    if check_only && let Some(last) = self.visit_info.last_mut() {
-                        last.table_read_check_only = true;
-                    }
-                }
-            }
+        for col_name in column_visited {
+            self.append_one_col_visit_info(&col_name.schema, &col_name.table, &col_name.name);
         }
     }
 }
@@ -3299,40 +3273,14 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         let Some(pc) = self.plan_ctx.as_mut() else {
             return;
         };
-        let is_view = pc
-            .builder
-            .check_table_is_view(&field_name.db_name, &field_name.tbl_name);
-        let (name, table) = if is_view {
-            (field_name.col_name.l.clone(), field_name.tbl_name.l.clone())
-        } else {
-            // R32 (D5 option A): `_tidb_rowid` keeps `orig_tbl_name == ""` on the wire (matching Go),
-            // so resolve its physical table name via `PlanBuilder.rowid_orig_tbl`.
-            let table = if !field_name.orig_tbl_name.l.is_empty() {
-                field_name.orig_tbl_name.l.clone()
-            } else if field_name.orig_col_name.l == tidb_model::ExtraHandleName.l
-                && let Some(uid) = col_unique_id
-                && let Some(tbl) = pc.builder.rowid_orig_tbl.get(&uid)
-            {
-                tbl.clone()
-            } else {
-                String::new()
-            };
-            (field_name.orig_col_name.l.clone(), table)
-        };
-        let col_name = VisitedColumn {
-            name,
-            table,
-            schema: field_name.db_name.l.clone(),
-        };
-
-        // When checking a derived table, its colName.Schema.L would be empty, we can just skip it.
-        // Because the column privilege is checked in the definition of derived table.
-        if !col_name.name.is_empty() && !col_name.table.is_empty() && !col_name.schema.is_empty() {
-            // The column privilege is checked in the definition of CTE.
-            if pc.builder.name_map_cte.contains(&col_name.table) {
-                return;
-            }
-            pc.col_names_for_lazily_privilege_check.push(col_name);
+        if let Some((schema, table, name)) =
+            pc.builder.resolve_visited_col(field_name, col_unique_id)
+        {
+            pc.col_names_for_lazily_privilege_check.push(VisitedColumn {
+                name: name.to_owned(),
+                table: table.into_owned(),
+                schema: schema.to_owned(),
+            });
         }
     }
 
@@ -4722,5 +4670,412 @@ mod tests {
                 (e, a) => panic!("mismatch for {q:?}: expected={e:?}, actual={a:?}"),
             }
         }
+    }
+
+    #[test]
+    fn build_col_uid_index_matches_schema_column_index() {
+        use std::sync::Arc;
+
+        use tidb_expression::{Column, new_schema};
+
+        use super::build_col_uid_index;
+
+        let mk = |uid: i64, is_prefix: bool| {
+            Arc::new(Column {
+                unique_id: uid,
+                is_prefix,
+                ..Column::default()
+            })
+        };
+
+        type Case<'a> = (&'a str, Vec<Arc<Column>>, &'a [i64]);
+        let cases: &[Case<'_>] = &[
+            ("prefix_prefix", vec![mk(1, true), mk(1, true)], &[1, 99]),
+            (
+                "prefix_full_prefix",
+                vec![mk(2, true), mk(2, false), mk(2, true)],
+                &[2, 99],
+            ),
+            (
+                "full_prefix_full",
+                vec![mk(3, false), mk(3, true), mk(3, false)],
+                &[3, 99],
+            ),
+            (
+                "mixed_multi",
+                vec![
+                    mk(10, true),
+                    mk(20, false),
+                    mk(10, true),
+                    mk(30, true),
+                    mk(30, false),
+                    mk(30, true),
+                    mk(10, true),
+                ],
+                &[10, 20, 30, 40],
+            ),
+        ];
+
+        for (label, cols, queries) in cases {
+            let schema = new_schema(cols.clone());
+            let map = build_col_uid_index(&schema.columns);
+            for &uid in *queries {
+                let target = Column {
+                    unique_id: uid,
+                    ..Column::default()
+                };
+                let expected = schema.column_index(&target);
+                let actual = map.get(&uid).map_or(-1, |&i| i as isize);
+                assert_eq!(actual, expected, "case={label} uid={uid}");
+            }
+        }
+    }
+
+    #[test]
+    fn wide_projection_fast_and_slow_paths_match_visit_info_names_and_uids() {
+        use std::sync::Arc;
+
+        use tidb_base::Error;
+        use tidb_base::mysql::TypeLong;
+        use tidb_model::{ColumnInfo, StatePublic, TableInfo, ViewInfo};
+        use tidb_parser::auth::UserIdentity;
+        use tidb_parser::model::{AlgorithmUndefined, CIStr as MCIStr, SecurityDefiner};
+        use tidb_parser::types::FieldType;
+        use tidb_parser::{ParseOptions, parse};
+        use tidb_sessionctx::exprstatic as es;
+        use tidb_sessionctx::variable::session::SessionVars;
+
+        use crate::core::logical_plan_builder::{ResultSetRef, SelectFieldW};
+        use crate::core::plan_cache_utils::InfoSchemaLookup;
+        use crate::core::planbuilder::new_plan_builder;
+        use crate::core::preprocess::{
+            InfoSchemaHandle, PreprocessorReturn, preprocess, with_domain_info_schema,
+            with_preprocessor_return,
+        };
+        use crate::core::resolve::new_node_w;
+        use crate::planctx::PlanCtx;
+
+        const N: usize = 16;
+
+        #[derive(Clone)]
+        struct TestIS {
+            tbl: Arc<TableInfo>,
+            view: Arc<TableInfo>,
+        }
+        impl InfoSchemaLookup for TestIS {
+            fn table_by_name(
+                &self,
+                schema: &MCIStr,
+                table: &MCIStr,
+            ) -> Result<Arc<TableInfo>, Error> {
+                if schema.l == "test" {
+                    if table.l == "t" {
+                        return Ok(Arc::clone(&self.tbl));
+                    }
+                    if table.l == "v" {
+                        return Ok(Arc::clone(&self.view));
+                    }
+                }
+                Err(tidb_base::errors::new(format!(
+                    "table {}.{} not found",
+                    schema.o, table.o
+                )))
+            }
+            fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+                if id == self.tbl.id {
+                    Ok(Some(Arc::clone(&self.tbl)))
+                } else if id == self.view.id {
+                    Ok(Some(Arc::clone(&self.view)))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn schema_name_by_id(&self, _id: i64) -> Option<MCIStr> {
+                Some(MCIStr::new("test"))
+            }
+            fn schema_meta_version(&self) -> i64 {
+                1
+            }
+            fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+                Arc::new(self.clone())
+            }
+        }
+
+        let cols: Vec<Arc<ColumnInfo>> = (0..N)
+            .map(|i| {
+                let mut ft = FieldType::new(TypeLong);
+                ft.set_charset("binary");
+                ft.set_collate("binary");
+                Arc::new(ColumnInfo {
+                    id: (i + 1) as i64,
+                    name: MCIStr::new(&format!("c{i}")),
+                    offset: i as isize,
+                    field_type: ft,
+                    state: StatePublic,
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let col_list: String = (0..N)
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let paren_col_list: String = (0..N)
+            .map(|i| format!("(c{i})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let tbl = Arc::new(TableInfo {
+            id: 100,
+            dbid: 1,
+            name: MCIStr::new("t"),
+            columns: Some(cols.clone()),
+            pk_is_handle: false,
+            state: StatePublic,
+            version: 5,
+            max_column_id: N as i64,
+            ..Default::default()
+        });
+        let view = Arc::new(TableInfo {
+            id: 101,
+            dbid: 1,
+            name: MCIStr::new("v"),
+            columns: Some(cols),
+            state: StatePublic,
+            version: 5,
+            max_column_id: N as i64,
+            view: Some(Box::new(ViewInfo {
+                algorithm: AlgorithmUndefined,
+                definer: Some(Box::new(UserIdentity {
+                    username: "root".to_owned(),
+                    hostname: "%".to_owned(),
+                    ..Default::default()
+                })),
+                security: SecurityDefiner,
+                select_stmt: format!("SELECT {col_list} FROM `test`.`t`"),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let is = Arc::new(TestIS { tbl, view });
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct Snapshot {
+            visit_info: Vec<(u64, String, String, String, Option<String>, bool)>,
+            names: Vec<(String, String, String, String, String)>,
+            uids: Vec<i64>,
+        }
+
+        let run_sql = |sql: &str| -> Snapshot {
+            let mut vars = SessionVars::new(Box::new(StaticAcc(HashMap::new())));
+            vars.current_db = "test".to_owned();
+            vars.allow_write_row_id = true;
+            vars.user = Some(UserIdentity {
+                username: "u1".to_owned(),
+                hostname: "%".to_owned(),
+                ..Default::default()
+            });
+            let mut stmt = parse(sql, &ParseOptions::default())
+                .unwrap()
+                .stmts
+                .remove(0);
+            let mut nw = new_node_w(&mut stmt);
+            let (_, err) = preprocess(
+                &mut vars,
+                &mut nw,
+                vec![
+                    with_preprocessor_return(PreprocessorReturn {
+                        info_schema: Some(InfoSchemaHandle(is.snapshot())),
+                        ..Default::default()
+                    }),
+                    with_domain_info_schema(is.snapshot()),
+                ],
+            );
+            err.unwrap();
+            let expr_ctx = es::new_expr_context(Vec::new());
+            let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
+            ctx.has_dirty_content = Some(Arc::new(|_| false));
+            let mut builder = new_plan_builder(&[]);
+            builder.init(ctx.vars, Some(InfoSchemaHandle(is.snapshot())), None);
+            builder.resolve_ctx = Some(nw.get_resolve_context());
+            let plan_id = builder.build(&mut ctx, nw.node).unwrap();
+            let names = ctx
+                .arena
+                .get(plan_id)
+                .output_names(&ctx.arena)
+                .iter()
+                .map(|n| {
+                    (
+                        n.db_name.l.clone(),
+                        n.tbl_name.l.clone(),
+                        n.col_name.l.clone(),
+                        n.orig_tbl_name.l.clone(),
+                        n.orig_col_name.l.clone(),
+                    )
+                })
+                .collect();
+            let uids = ctx
+                .arena
+                .get(plan_id)
+                .schema(&ctx.arena)
+                .columns
+                .iter()
+                .map(|c| c.unique_id)
+                .collect();
+            let visit_info = builder
+                .get_visit_info()
+                .iter()
+                .map(|v| {
+                    (
+                        v.privilege,
+                        v.db.clone(),
+                        v.table.clone(),
+                        v.column.clone(),
+                        v.err.as_ref().map(ToString::to_string),
+                        v.table_read_check_only,
+                    )
+                })
+                .collect();
+            Snapshot {
+                visit_info,
+                names,
+                uids,
+            }
+        };
+
+        // 1. Explicit 16-column projection on a base table.
+        assert_eq!(
+            run_sql(&format!("SELECT {col_list} FROM t")),
+            run_sql(&format!("SELECT {paren_col_list} FROM t")),
+            "explicit column list fast vs slow mismatch"
+        );
+        // 2. View (16 columns).
+        assert_eq!(
+            run_sql(&format!("SELECT {col_list} FROM v")),
+            run_sql(&format!("SELECT {paren_col_list} FROM v")),
+            "view projection fast vs slow mismatch"
+        );
+        // 3. CTE (16 columns, verifies CTE visit-info skip).
+        assert_eq!(
+            run_sql(&format!(
+                "WITH cte AS (SELECT {col_list} FROM t) SELECT {col_list} FROM cte"
+            )),
+            run_sql(&format!(
+                "WITH cte AS (SELECT {col_list} FROM t) SELECT {paren_col_list} FROM cte"
+            )),
+            "CTE projection fast vs slow mismatch"
+        );
+        // 4. `_tidb_rowid` + 16 columns (verifies `rowid_orig_tbl` + `check_col = ""`).
+        assert_eq!(
+            run_sql(&format!("SELECT _tidb_rowid, {col_list} FROM t")),
+            run_sql(&format!("SELECT (_tidb_rowid), {paren_col_list} FROM t")),
+            "_tidb_rowid projection fast vs slow mismatch"
+        );
+        // 5. `SELECT *` (`ReportTableErrOption`): compare direct `SELECT *` (fast path) against
+        // `build_projection` on the same 16 parenthesized wildcard-unfolded fields (slow path).
+        let star_fast = run_sql("SELECT * FROM t");
+        let star_slow = {
+            let fast_sql = format!("SELECT {paren_col_list} FROM t");
+            let mut vars = SessionVars::new(Box::new(StaticAcc(HashMap::new())));
+            vars.current_db = "test".to_owned();
+            vars.user = Some(UserIdentity {
+                username: "u1".to_owned(),
+                hostname: "%".to_owned(),
+                ..Default::default()
+            });
+            let mut stmt = parse(&fast_sql, &ParseOptions::default())
+                .unwrap()
+                .stmts
+                .remove(0);
+            let mut nw = new_node_w(&mut stmt);
+            let (_, err) = preprocess(
+                &mut vars,
+                &mut nw,
+                vec![
+                    with_preprocessor_return(PreprocessorReturn {
+                        info_schema: Some(InfoSchemaHandle(is.snapshot())),
+                        ..Default::default()
+                    }),
+                    with_domain_info_schema(is.snapshot()),
+                ],
+            );
+            err.unwrap();
+            let expr_ctx = es::new_expr_context(Vec::new());
+            let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
+            ctx.has_dirty_content = Some(Arc::new(|_| false));
+            let mut builder = new_plan_builder(&[]);
+            builder.init(ctx.vars, Some(InfoSchemaHandle(is.snapshot())), None);
+            builder.resolve_ctx = Some(nw.get_resolve_context());
+            let tidb_parser::ast::Stmt::Select(sel) = &*nw.node else {
+                panic!("expected SELECT");
+            };
+            let p = builder
+                .build_result_set_node(
+                    &mut ctx,
+                    ResultSetRef::Join(sel.from.as_ref().unwrap().table_refs.as_ref()),
+                    false,
+                )
+                .unwrap();
+            let fields: Vec<SelectFieldW<'_>> = sel
+                .fields
+                .fields
+                .iter()
+                .map(|f| {
+                    let mut sf = SelectFieldW::of_ast(
+                        f,
+                        fast_sql.as_bytes(),
+                        tidb_parser::gocharset::encoding::Encoding::UTF8,
+                    );
+                    sf.is_unfold_from_wild_card = true;
+                    sf
+                })
+                .collect();
+            let (plan_id, _, _) = builder
+                .build_projection(&mut ctx, p, &fields, None, None, false, false)
+                .unwrap();
+            let names = ctx
+                .arena
+                .get(plan_id)
+                .output_names(&ctx.arena)
+                .iter()
+                .map(|n| {
+                    (
+                        n.db_name.l.clone(),
+                        n.tbl_name.l.clone(),
+                        n.col_name.l.clone(),
+                        n.orig_tbl_name.l.clone(),
+                        n.orig_col_name.l.clone(),
+                    )
+                })
+                .collect();
+            let uids = ctx
+                .arena
+                .get(plan_id)
+                .schema(&ctx.arena)
+                .columns
+                .iter()
+                .map(|c| c.unique_id)
+                .collect();
+            let visit_info = builder
+                .get_visit_info()
+                .iter()
+                .map(|v| {
+                    (
+                        v.privilege,
+                        v.db.clone(),
+                        v.table.clone(),
+                        v.column.clone(),
+                        v.err.as_ref().map(ToString::to_string),
+                        v.table_read_check_only,
+                    )
+                })
+                .collect();
+            Snapshot {
+                visit_info,
+                names,
+                uids,
+            }
+        };
+        assert_eq!(star_fast, star_slow, "SELECT * fast vs slow mismatch");
     }
 }

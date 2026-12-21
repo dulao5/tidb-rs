@@ -76,6 +76,7 @@ impl LogicalProjection {
     /// Exprs. Sometimes we need a schema made by expr of Exprs to convert a column in child's
     /// schema to a column in this projection's Schema.
     // go: LogicalProjection.buildSchemaByExprs L1 [M-CTX]
+    // Retained for Go symbol parity; `build_key_info` scans `self.exprs` directly (`rs-native-opt`).
     #[allow(dead_code)]
     fn build_schema_by_exprs(&self, ctx: &PlanCtx<'_>, self_schema: &Schema) -> Schema {
         let mut schema = new_schema(Vec::with_capacity(self_schema.len()));
