@@ -2908,7 +2908,13 @@ impl<'a> NonPrepRestorer<'a, '_> {
         if let Some(l) = &sel.lock_info {
             self.restore_lock_info(l)?;
         }
-        unported_if(&sel.select_into_opt, "into")?;
+        if sel.select_into_opt.is_some() {
+            // The non-prepared cacheable checker rejects SELECT ... INTO before this restore
+            // (pkg/planner/core/plan_cacheable_checker.go:314).
+            return Err(
+                "SELECT ... INTO is not supported in non-prepared plan cache restore".into(),
+            );
+        }
         if sel.is_in_braces {
             self.push_byte(b')');
         }
@@ -3111,12 +3117,9 @@ impl<'a> NonPrepRestorer<'a, '_> {
                 restore_of_tables(self)?;
                 self.push_str(" skip locked");
             }
+            // Go: the `default` branch, `ctx.WriteKeyWord(n.LockInfo.LockType.String())`.
             L::ForUpdate | L::ForShare => {
-                self.push_str(if l.lock_type == L::ForUpdate {
-                    "for update"
-                } else {
-                    "for share"
-                });
+                self.push_str(l.lock_type.as_str());
                 restore_of_tables(self)?;
             }
         }
