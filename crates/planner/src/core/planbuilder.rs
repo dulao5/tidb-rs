@@ -3609,7 +3609,7 @@ impl<'ast> PlanBuilder<'ast> {
     }
 
     /// `PlanBuilder.buildCreateBindPlanFromPlanDigest` (`pkg/planner/core/planbuilder.go:1013-1041`).
-    // glue: stub of buildCreateBindPlanFromPlanDigest, blocked-by:D12.13 (cluster_statements_summary remote scan)
+    // glue: stub of buildCreateBindPlanFromPlanDigest, blocked-by:D13.2 (Slice 6: CREATE BINDING FROM HISTORY async cluster_statements_summary fetch + decode)
     fn build_create_bind_plan_from_plan_digest(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -3623,8 +3623,8 @@ impl<'ast> PlanBuilder<'ast> {
         }
         append_visit_info(&mut self.visit_info, mysql::SuperPriv.0, "", "", "", None);
         Err(blocked(
-            "D12.13",
-            "CREATE BINDING FROM HISTORY (cluster_statements_summary remote scan)",
+            "D13.2",
+            "CREATE BINDING FROM HISTORY (wired in D13.2 Slice 6)",
         ))
     }
 

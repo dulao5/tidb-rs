@@ -1811,7 +1811,7 @@ fn d132_s5_binding_ddl_plan_privs_hints_digests_and_admin_evolve() {
         &|_| {},
     )
     .unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D12.13"), "unexpected error: {err}");
+    assert_eq!(blocked_by(&err), Some("D13.2"), "unexpected error: {err}");
 
     let plan = plan_sql(
         "DROP SESSION BINDING FOR SQL DIGEST @digs, 'd3'",
