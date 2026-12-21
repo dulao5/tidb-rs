@@ -320,6 +320,11 @@ pub trait DomainAccessor: Send + Sync {
     // glue: D13.2 S1 global binding cache hit metric hook
     fn record_binding_cache_hit(&self) {}
 
+    /// Queues a global SQL binding whose plan optimization failed so the background bind-info
+    /// loop drops it from `mysql.bind_info` (`D13.2 S4`, `globalBindingHandle.AddInvalidGlobalBinding`).
+    // glue: D13.2 S4 invalid global binding queue hook
+    fn add_invalid_global_binding(&self, _entry: std::sync::Arc<SqlBindingEntry>) {}
+
     /// Records a slow query in the domain's in-memory top-N / recent lists (`ADMIN SHOW SLOW`).
     // glue: N0 interface inversion for domain.Domain.LogSlowQuery
     fn log_slow_query(&self, _query: SlowQueryInfo) {}

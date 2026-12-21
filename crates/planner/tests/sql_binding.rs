@@ -203,6 +203,7 @@ fn make_table(id: i64, name: &str) -> Arc<TableInfo> {
 struct MockBindingsDomain {
     fuzzy_entries: HashMap<String, Vec<Arc<SqlBindingEntry>>>,
     exact_entries: HashMap<String, Arc<SqlBindingEntry>>,
+    invalid_queued: std::sync::atomic::AtomicUsize,
 }
 
 impl MockBindingsDomain {
@@ -258,6 +259,7 @@ impl MockBindingsDomain {
         Arc::new(Self {
             fuzzy_entries,
             exact_entries,
+            invalid_queued: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 }
@@ -295,6 +297,10 @@ impl DomainAccessor for MockBindingsDomain {
                 exact_fallback,
             }
         }
+    }
+    fn add_invalid_global_binding(&self, _entry: Arc<SqlBindingEntry>) {
+        self.invalid_queued
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1425,4 +1431,95 @@ fn deleted_binding_skips_prepare_hints_and_keeps_empty_compiled_id() {
     ));
     assert_eq!(surviving.len(), 1);
     assert_eq!(surviving[0].status, "enabled");
+}
+
+#[test]
+fn invalid_global_binding_plan_failure_stays_in_memory_without_queueing_delete() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // InfoSchema wrapper that injects a Rust-only plain error on the first `table_by_name` call
+    // (simulating an unported path / Rust-only planning error during the bound optimize pass),
+    // then delegates normally so the unbound fallback succeeds.
+    struct FailOnceIS {
+        inner: MockIS,
+        failed_once: Arc<AtomicBool>,
+    }
+    impl InfoSchemaLookup for FailOnceIS {
+        fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
+            if !self.failed_once.swap(true, Ordering::SeqCst) {
+                return Err(Error::plain("simulated rust-only planning failure"));
+            }
+            self.inner.table_by_name(schema, table)
+        }
+        fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+            self.inner.table_by_id(id)
+        }
+        fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
+            self.inner.schema_name_by_id(id)
+        }
+        fn schema_meta_version(&self) -> i64 {
+            self.inner.schema_meta_version()
+        }
+        fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+            Arc::new(Self {
+                inner: MockIS {
+                    tables: self.inner.tables.clone(),
+                },
+                failed_once: Arc::clone(&self.failed_once),
+            })
+        }
+    }
+
+    let dom = MockBindingsDomain::from_specs(&[(
+        "SELECT * FROM `test`.`t1` WHERE `a` = 1",
+        "SELECT /*+ USE_INDEX(t1, idx_a) */ * FROM `test`.`t1` WHERE `a` = 1",
+        "test",
+    )]);
+    let entry = Arc::clone(dom.exact_entries.values().next().expect("1 binding"));
+    assert!(!entry.invalid.load(Ordering::Acquire));
+
+    let failed_once = Arc::new(AtomicBool::new(false));
+    let is = FailOnceIS {
+        inner: MockIS::new(),
+        failed_once: Arc::clone(&failed_once),
+    };
+    let mut vars = make_vars("test");
+    let mut stmt = parse("SELECT * FROM t1 WHERE a = 9", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    {
+        let mut ctx = make_plan_ctx(&mut vars, Arc::clone(&dom) as Arc<dyn DomainAccessor>);
+        let mut node = new_node_w(&mut stmt);
+        optimize_stmt(&mut ctx, &mut node, &is, None)
+            .expect("fallback after binding planning failure must succeed");
+    }
+
+    assert!(
+        failed_once.load(Ordering::SeqCst),
+        "binding optimize pass must have hit the injected failure"
+    );
+    assert!(!vars.found_in_binding);
+    assert!(
+        entry.invalid.load(Ordering::Acquire),
+        "failed global binding must remain marked invalid in node-local memory"
+    );
+    let warns: Vec<String> = vars
+        .stmt_ctx()
+        .get_warnings()
+        .into_iter()
+        .map(|w| w.err.to_string())
+        .collect();
+    assert!(
+        warns
+            .iter()
+            .any(|w| w.contains("no plan generated from bindings")),
+        "expected 'no plan generated from bindings' warning, got {warns:?}"
+    );
+    assert_eq!(
+        dom.invalid_queued.load(Ordering::SeqCst),
+        0,
+        "Rust-side planning failure must NOT queue persistent deletion to mysql.bind_info (#1406)"
+    );
 }

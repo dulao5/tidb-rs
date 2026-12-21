@@ -44,9 +44,12 @@ pub use bind_info::{
 pub use bind_info_write::{
     BINDING_STATUS_DELETED, BINDING_STATUS_DISABLED, BINDING_STATUS_ENABLED, BINDING_STATUS_USING,
     BindInfoStore, BindInfoTxnError, BindInfoWriteSchema, BindInfoWriteTxn, GlobalBindingSpec,
-    encode_bind_info_record, encode_sql_index_kv, encode_time_index_kv, lock_bind_info_table,
-    resolve_bind_info_write_schema, run_pessimistic_bind_txn, sql_index_prefix_range,
-    time_index_lt_range, utc_now_timestamp3, utc_timestamp3_from_system_time,
+    InvalidBindingCache, create_global_binding_in_storage, drop_global_binding_in_storage,
+    encode_bind_info_record, encode_sql_index_kv, encode_time_index_kv,
+    gc_global_binding_in_storage, lock_bind_info_table, new_invalid_binding_cache,
+    resolve_bind_info_write_schema, run_pessimistic_bind_txn, set_global_binding_status_in_storage,
+    sql_index_prefix_range, time_index_lt_range, utc_now_timestamp3,
+    utc_timestamp3_from_system_time,
 };
 pub use column_stats_usage::{
     ColumnStatsUsageRow, decode_column_stats_usage_row, load_column_stats_usage,
