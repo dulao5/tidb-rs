@@ -36,6 +36,7 @@ pub mod physicalop;
 pub mod planctx;
 pub mod property;
 pub mod ranger;
+pub mod session_binding;
 pub mod util;
 
 #[cfg(test)]

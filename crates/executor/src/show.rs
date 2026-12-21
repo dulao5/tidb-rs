@@ -638,14 +638,11 @@ impl ShowExec {
         }
     }
 
-    // go: ShowExec.fetchShowBind L2 (session bindings are always empty on a read-only node; global bindings are pre-loaded and pre-parsed in ExecutorBuilder::build_show)
+    // go: ShowExec.fetchShowBind L2 (global and session bindings are pre-loaded and pre-parsed in ExecutorBuilder::build_show)
     async fn fetch_show_bind(&mut self) -> Result<(), Error> {
-        if !self.global_scope {
-            return Ok(());
-        }
-        // `SessionContext::get_all_global_bindings` / `BindInfoSnapshot::all_bindings` already
-        // delivers global bindings sorted descending by `(UpdateTime, CreateTime)` (matching Go
-        // `bindCache.GetAllBindings`).
+        // `SessionContext::get_all_global_bindings` / `SessionBindingStore::get_all_session_bindings`
+        // already delivers bindings sorted descending by `(UpdateTime, CreateTime)` (matching Go
+        // `bindCache.GetAllBindings` + `ShowExec.fetchShowBind`).
         let bindings = std::mem::take(&mut self.global_bindings);
         for (hint, table_names) in bindings {
             let mut checker = VisibleChecker {
@@ -1737,6 +1734,9 @@ pub(crate) fn collect_show_session_states(
     let vars = sctx.get_session_vars_mut();
     let mut states = SessionStates::default();
     vars.encode_session_states(&mut states)?;
+    if let Some(handle) = &vars.state.session_binding_handle {
+        handle.encode_session_states(&mut states)?;
+    }
 
     // Encode session system variables (Go session.go:4705-4743).
     let mut sys_vars = HashMap::new();

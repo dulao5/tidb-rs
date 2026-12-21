@@ -30,6 +30,9 @@ static WARNED_INVALID_BINDINGS: LazyLock<Mutex<HashSet<String>>> =
 /// Scope label matching Go `bindinfo.ScopeGlobal`.
 pub const SCOPE_GLOBAL: &str = "global";
 
+/// Scope label matching Go `bindinfo.ScopeSession`.
+pub const SCOPE_SESSION: &str = "session";
+
 /// Registers the planner's hint compiler with `tidb-domain` so `mysql.bind_info` rows populate
 /// `compiled_hints` and `compiled_id` at load time (mirroring Go `newBinding` calling
 /// `prepareHints` for byte-exact `Binding.size()` / `calcBindCacheKVMem` accounting).
@@ -202,9 +205,12 @@ pub fn unported_binding_ast_error(bind_sql: &str, reason: &str) -> Error {
 ///   `pkg/bindinfo/binding_match.go:62-64,86-88`).
 /// - Fails closed with `blocked("D09.15" | "D02.2", ...)` when a matching binding uses an
 ///   unported AST.
+/// - Checks session bindings unconditionally before global bindings (Go
+///   `pkg/bindinfo/binding_match.go:82-92`: a matching session binding always wins even if a
+///   global binding has fewer wildcards).
 /// - Selects the enabled binding with the fewest wildcard schemas (`leastWildcards`),
 ///   respecting `tidb_opt_enable_fuzzy_binding`.
-// go: matchSQLBinding L2 (global bindings only; session bindings added in D13.2 S2)
+// go: matchSQLBinding L1
 pub fn match_sql_binding(
     vars: &SessionVars,
     domain_accessor: Option<&dyn DomainAccessor>,
@@ -214,10 +220,10 @@ pub fn match_sql_binding(
     if !vars.use_plan_baselines {
         return Ok(None);
     }
-    let Some(accessor) = domain_accessor else {
-        return Ok(None);
-    };
-    if !accessor.has_any_enabled_sql_binding() {
+    let session_handle = vars.state.session_binding_handle.as_deref();
+    let has_session = session_handle.is_some_and(|h| h.has_any_enabled());
+    let has_global = domain_accessor.is_some_and(|a| a.has_any_enabled_sql_binding());
+    if !has_session && !has_global {
         return Ok(None);
     }
     let bindable_stmt = match stmt {
@@ -254,7 +260,35 @@ pub fn match_sql_binding(
     };
 
     let exact_digest = normalize_stmt_for_binding(stmt, &current_db_lower, false).map(|(_, d)| d);
+    let enable_fuzzy = vars.enable_fuzzy_binding;
 
+    // 1. Session bindings take unconditional precedence over global bindings
+    //    (Go `pkg/bindinfo/binding_match.go:82-84`).
+    if has_session
+        && let Some(sh) = session_handle
+        && let SqlBindingLookup::Candidates {
+            by_fuzzy,
+            exact_fallback,
+        } = sh.lookup_candidates(exact_digest.as_deref(), Some(&fuzzy_digest))
+        && let Some(matched) = pick_best_binding_candidate(
+            by_fuzzy,
+            exact_fallback,
+            &current_db_lower,
+            &table_names,
+            enable_fuzzy,
+            SCOPE_SESSION,
+        )?
+    {
+        return Ok(Some(matched));
+    }
+
+    // 2. Global bindings fallback (Go `pkg/bindinfo/binding_match.go:86-92`).
+    let Some(accessor) = domain_accessor else {
+        return Ok(None);
+    };
+    if !has_global {
+        return Ok(None);
+    }
     let lookup = accessor.sql_binding_candidates(exact_digest.as_deref(), Some(&fuzzy_digest));
     let (by_fuzzy, exact_fallback) = match lookup {
         SqlBindingLookup::None | SqlBindingLookup::CacheNotLoaded => return Ok(None),
@@ -264,16 +298,38 @@ pub fn match_sql_binding(
         } => (by_fuzzy, exact_fallback),
     };
 
+    let best = pick_best_binding_candidate(
+        by_fuzzy,
+        exact_fallback,
+        &current_db_lower,
+        &table_names,
+        enable_fuzzy,
+        SCOPE_GLOBAL,
+    )?;
+    if best.is_some() && !vars.binding_preloaded_from_storage {
+        accessor.record_binding_cache_hit();
+    }
+    Ok(best)
+}
+
+// glue: shared leastWildcards candidate selector for session and global binding scopes
+fn pick_best_binding_candidate(
+    by_fuzzy: Vec<Arc<SqlBindingEntry>>,
+    exact_fallback: Option<Arc<SqlBindingEntry>>,
+    current_db_lower: &str,
+    table_names: &[(String, String)],
+    enable_fuzzy: bool,
+    scope: &'static str,
+) -> Result<Option<MatchedBinding>, Error> {
     let mut best: Option<MatchedBinding> = None;
     let mut least_wildcards = table_names.len() + 1;
-    let enable_fuzzy = vars.enable_fuzzy_binding;
 
     for entry in by_fuzzy {
         if !entry.is_binding_enabled() {
             continue;
         }
         let (num_wildcards, matched) =
-            fuzzy_match_binding_table_name(&current_db_lower, &table_names, &entry.table_names);
+            fuzzy_match_binding_table_name(current_db_lower, table_names, &entry.table_names);
         if !matched || (num_wildcards > 0 && !enable_fuzzy) {
             continue;
         }
@@ -286,7 +342,7 @@ pub fn match_sql_binding(
                 best = Some(MatchedBinding {
                     entry,
                     hints_set,
-                    scope: SCOPE_GLOBAL,
+                    scope,
                 });
             }
             Err(CompiledBindingError::UnsupportedAst(msg)) => {
@@ -298,10 +354,15 @@ pub fn match_sql_binding(
             Err(CompiledBindingError::InvalidHintOrSql(msg)) => {
                 if WARNED_INVALID_BINDINGS
                     .lock()
-                    .insert(entry.sql_digest.clone())
+                    .insert(format!("{scope}:{}", entry.sql_digest))
                 {
+                    let log_msg = if scope == SCOPE_SESSION {
+                        "skipping invalid session SQL binding during hint compilation"
+                    } else {
+                        "skipping invalid mysql.bind_info row during hint compilation"
+                    };
                     tidb_base::log_warn!(
-                        "skipping invalid mysql.bind_info row during hint compilation",
+                        log_msg,
                         "sqlDigest" => entry.sql_digest.as_str(),
                         "error" => msg.as_str(),
                     );
@@ -318,10 +379,6 @@ pub fn match_sql_binding(
             &entry.bind_sql,
             "SQL binding uses an unported AST (mysql.bind_info)",
         ));
-    }
-
-    if best.is_some() && !vars.binding_preloaded_from_storage {
-        accessor.record_binding_cache_hit();
     }
 
     Ok(best)

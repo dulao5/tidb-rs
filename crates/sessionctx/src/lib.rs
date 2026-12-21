@@ -27,6 +27,7 @@ pub mod password_validation;
 pub mod planbase;
 pub mod planctx;
 pub mod ranger;
+pub mod session_binding;
 pub mod session_mgr;
 pub mod sessionstates;
 pub mod stmtctx;
