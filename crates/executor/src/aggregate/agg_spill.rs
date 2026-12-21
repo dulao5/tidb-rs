@@ -38,6 +38,7 @@ use tidb_parser::types::FieldType;
 use tokio::sync::{Notify, watch};
 
 use crate::aggfuncs::{AggFunc, PartialResult};
+use crate::final_detach::FinalDetach;
 
 use super::agg_hash_base_worker::wait_finish;
 use super::agg_hash_executor::nil_agg_func;
@@ -95,6 +96,12 @@ pub struct ParallelHashAggSpillHelper {
     pub(crate) final_worker_agg_funcs: Vec<Option<Arc<dyn AggFunc>>>,
     pub(crate) get_new_spill_chunk_func: Box<dyn Fn() -> Chunk + Send + Sync>,
     pub(crate) spill_chunk_field_types: Vec<FieldType>,
+    /// Tests: optional gate invoked inside `restore_one_partition` after restoring a partition.
+    #[cfg(test)]
+    pub(crate) restore_gate: Mutex<Option<Arc<crate::final_detach::testutil::Gate>>>,
+    /// Tests: optional gate invoked inside `PartialSpillHandle::spill_data_to_disk` mid-spill.
+    #[cfg(test)]
+    pub(crate) spill_gate: Mutex<Option<Arc<crate::final_detach::testutil::Gate>>>,
 }
 
 // go: newSpillHelper L2 (tokio::sync::Notify replaces sync.Cond [D01.10 §3.4(1)]; A1 TrackedAlloc replaces manual memTracker)
@@ -127,6 +134,10 @@ pub(crate) fn new_spill_helper(
         final_worker_agg_funcs,
         get_new_spill_chunk_func,
         spill_chunk_field_types,
+        #[cfg(test)]
+        restore_gate: Mutex::new(None),
+        #[cfg(test)]
+        spill_gate: Mutex::new(None),
     })
 }
 
@@ -156,12 +167,13 @@ impl ParallelHashAggSpillHelper {
         self.lock.lock().closed
     }
 
-    /// Non-blocking teardown for `HashAggExec::drop` (`N3 §3.5`): marks the helper closed,
-    /// immediately zeroes and detaches disk trackers, marks spill files closed without
-    /// acquiring `DataInDiskByChunks.inner.lock()`, and offloads physical `close`/`unlink`
-    /// onto `spawn_blocking` when a Tokio runtime is active so `NoSteal` threads never block.
+    /// Non-blocking teardown for `HashAggExec::drop` (`N3 §3.5`): marks the helper closed and
+    /// marks spill files closed without acquiring `DataInDiskByChunks.inner.lock()`, then
+    /// offloads physical `close`/`unlink` and child disk-tracker detaches onto `spawn_blocking`
+    /// while holding `final_detach` so `NoSteal` threads never block and `FinalDetach` waits
+    /// until every disk container is closed.
     // glue: N3 §3.5 non-blocking Drop teardown
-    pub(crate) fn mark_closed(&self) {
+    pub(crate) fn mark_closed(&self, final_detach: Option<Arc<FinalDetach>>) {
         let ios = {
             let mut lock = self.lock.lock();
             lock.closed = true;
@@ -173,18 +185,29 @@ impl ParallelHashAggSpillHelper {
         for part in &ios {
             for io in part {
                 io.mark_closed();
-                let _ = Tracker::zero_and_detach_keeping_max(io.get_disk_tracker());
             }
         }
         self.spill_done.notify_waiters();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || {
-                for part in ios {
-                    for io in part {
-                        io.close();
+                let _detach = final_detach;
+                {
+                    let ios = ios;
+                    for part in ios {
+                        for io in part {
+                            io.close();
+                            let _ = Tracker::zero_and_detach_keeping_max(io.get_disk_tracker());
+                        }
                     }
                 }
             });
+        } else {
+            for part in ios {
+                for io in part {
+                    io.close();
+                    let _ = Tracker::zero_and_detach_keeping_max(io.get_disk_tracker());
+                }
+            }
         }
     }
 
@@ -397,6 +420,10 @@ impl ParallelHashAggSpillHelper {
                 &mut restored_data,
                 &spilled_file,
             )?;
+        }
+        #[cfg(test)]
+        if let Some(gate) = self.restore_gate.lock().clone() {
+            gate.pass();
         }
         Ok(Some(restored_data))
     }

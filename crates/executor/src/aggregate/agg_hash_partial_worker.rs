@@ -16,7 +16,7 @@
 //! - Failpoint hooks (`intestDuringPartialWorkerRun`, `intestBeforePartialWorkerRun`, spec
 //!   §2.4) are not ported.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -30,7 +30,8 @@ use tidb_runtime::{DoneGuard, WaitGroup};
 use tokio::sync::mpsc;
 
 use crate::aggfuncs::{AggFunc, SerializeHelper, new_serialize_helper};
-use crate::exec::ExecCtx;
+use crate::exec::{ExecCtx, spawn_spill_blocking};
+use crate::final_detach::{FinalDetach, Owned};
 
 use super::agg_hash_base_worker::{BaseHashAggWorker, wait_finish};
 use super::agg_hash_executor::{HashAggInput, nil_agg_func};
@@ -180,6 +181,11 @@ impl PartialSpillHandle {
                 Ok(())
             })?;
 
+        #[cfg(test)]
+        if let Some(gate) = self.spill_helper.spill_gate.lock().clone() {
+            gate.pass();
+        }
+
         Self::spill_remaining_data_to_disk(guard.st)
     }
 
@@ -216,10 +222,14 @@ impl PartialSpillHandle {
     /// Non-blocking teardown for `HashAggExec::drop` (`N3 §3.5`): tries `state.try_lock()`
     /// first so a `NoSteal` worker never blocks on an active spill thread holding `self.state`;
     /// when contended, offloads the full teardown onto `spawn_blocking`. When uncontended,
-    /// detaches disk trackers immediately and offloads physical `close`/`unlink` onto
-    /// `spawn_blocking`.
+    /// marks spill files closed immediately and offloads physical `close`/`unlink` and child
+    /// disk-tracker detaches onto `spawn_blocking`. Both offloads hold `final_detach` and drop
+    /// all tracked state before releasing it.
     // glue: N3 §3.5 non-blocking Drop teardown (try_lock + spawn_blocking offload)
-    pub(crate) fn mark_closed_remaining_spilled_chunks_io(self) {
+    pub(crate) fn mark_closed_remaining_spilled_chunks_io(
+        self,
+        final_detach: Option<Arc<FinalDetach>>,
+    ) {
         let maybe_disks = self
             .state
             .try_lock()
@@ -229,7 +239,11 @@ impl PartialSpillHandle {
             None => {
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn_blocking(move || {
-                        self.close_remaining_spilled_chunks_io();
+                        let _detach = final_detach;
+                        {
+                            let this = self;
+                            this.close_remaining_spilled_chunks_io();
+                        }
                     });
                 } else {
                     self.close_remaining_spilled_chunks_io();
@@ -242,18 +256,26 @@ impl PartialSpillHandle {
         }
         for disk in &disks {
             disk.mark_closed();
-            let _ =
-                tidb_memory::tracker::Tracker::zero_and_detach_keeping_max(disk.get_disk_tracker());
         }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || {
-                for disk in disks {
-                    disk.close();
+                let _detach = final_detach;
+                {
+                    let disks = disks;
+                    for disk in disks {
+                        disk.close();
+                        let _ = tidb_memory::tracker::Tracker::zero_and_detach_keeping_max(
+                            disk.get_disk_tracker(),
+                        );
+                    }
                 }
             });
         } else {
             for disk in disks {
                 disk.close();
+                let _ = tidb_memory::tracker::Tracker::zero_and_detach_keeping_max(
+                    disk.get_disk_tracker(),
+                );
             }
         }
     }
@@ -405,6 +427,7 @@ impl HashAggPartialWorker {
         ctx: ExecCtx,
         wait_group: Arc<WaitGroup>,
         final_concurrency: usize,
+        final_detach: Option<Weak<FinalDetach>>,
     ) {
         let start = Instant::now();
         // Ensures wait_group.done() runs even if the task is aborted on Drop.
@@ -428,18 +451,65 @@ impl HashAggPartialWorker {
             .await;
 
         // Close any leftover spilled disk handles and drop any unshuffled maps so TrackedAlloc
-        // returns their bytes before signalling Done.
-        {
-            let mut st = self.state.lock();
-            for disk in st.spilled_chunks_io.drain(..) {
-                disk.close();
-                let _ = disk.get_disk_tracker().detach();
-            }
+        // returns their bytes before signalling Done. Use `try_lock` first so an early finish
+        // while a `BlockingPool` spill thread still holds `self.state.lock()` never blocks the
+        // async Tokio/NoSteal worker thread, and hold a `FinalDetach` share across any blocking
+        // offload (`#1422`).
+        let maybe_disks = self.state.try_lock().map(|mut st| {
+            let disks = std::mem::take(&mut st.spilled_chunks_io);
             st.tmp_chks_for_spill.clear();
             st.core.partial_results_map.clear();
             st.alloc.flush();
             let core = &mut st.core;
             try_recycle_buffer(&mut core.partial_results_buffer, &mut core.group_key_buf);
+            disks
+        });
+        match maybe_disks {
+            Some(disks) if !disks.is_empty() => {
+                let detach = final_detach.as_ref().and_then(Weak::upgrade);
+                let _ = spawn_spill_blocking(&ctx, move || {
+                    let final_detach = detach;
+                    {
+                        let disks = disks;
+                        for disk in disks {
+                            disk.close();
+                            let _ = tidb_memory::tracker::Tracker::zero_and_detach_keeping_max(
+                                disk.get_disk_tracker(),
+                            );
+                        }
+                    }
+                    Owned::new((), final_detach)
+                })
+                .await;
+            }
+            Some(_) => {}
+            None => {
+                let state = Arc::clone(&self.state);
+                let detach = final_detach.as_ref().and_then(Weak::upgrade);
+                let _ = spawn_spill_blocking(&ctx, move || {
+                    let final_detach = detach;
+                    {
+                        let state = state;
+                        let mut st = state.lock();
+                        for disk in st.spilled_chunks_io.drain(..) {
+                            disk.close();
+                            let _ = tidb_memory::tracker::Tracker::zero_and_detach_keeping_max(
+                                disk.get_disk_tracker(),
+                            );
+                        }
+                        st.tmp_chks_for_spill.clear();
+                        st.core.partial_results_map.clear();
+                        st.alloc.flush();
+                        let core = &mut st.core;
+                        try_recycle_buffer(
+                            &mut core.partial_results_buffer,
+                            &mut core.group_key_buf,
+                        );
+                    }
+                    Owned::new((), final_detach)
+                })
+                .await;
+            }
         }
         self.base.alloc.flush();
 

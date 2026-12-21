@@ -99,7 +99,9 @@ impl StripedCounter {
 type PrimaryReadSnap = HashMap<i64, Arc<PrimaryEntry>>;
 
 struct KeySet {
-    set: RwLock<HashMap<i64, Arc<Table>>>, // N13-allow: cache shard lock; values are immutable Arc<Table>
+    /// Value is `(table, tracked_cost)`: the cost recorded when the entry was stored, so every cost
+    /// delta is derived from an atomic state transition of this map instead of re-measuring.
+    set: RwLock<HashMap<i64, (Arc<Table>, i64)>>, // N13-allow: cache shard lock; values are immutable Arc<Table>
 }
 
 impl KeySet {
@@ -114,8 +116,8 @@ impl KeySet {
     fn remove(&self, key: i64) -> i64 {
         let mut cost = 0i64;
         let mut guard = self.set.write().expect("keySet lock poisoned");
-        if let Some(table) = guard.remove(&key) {
-            cost = table.memory_usage().total_tracking_mem_usage();
+        if let Some((_, tracked)) = guard.remove(&key) {
+            cost = tracked;
         }
         cost
     }
@@ -133,15 +135,36 @@ impl KeySet {
     }
 
     // go: pkg/statistics/handle/cache/internal/lfu/key_set.go keySet.AddKeyValue L1
-    fn add_key_value(&self, key: i64, value: Arc<Table>) -> Option<Arc<Table>> {
+    // Returns the tracked cost of the entry that was replaced (0 if none).
+    fn add_key_value(&self, key: i64, value: Arc<Table>, cost: i64) -> i64 {
         let mut guard = self.set.write().expect("keySet lock poisoned");
-        guard.insert(key, value)
+        guard.insert(key, (value, cost)).map_or(0, |(_, c)| c)
+    }
+
+    // glue: replace the entry only if it still holds exactly `expected`; returns the replaced
+    // tracked cost. Used by eviction so a concurrent put/del of the same key is never overwritten.
+    fn replace_if_same(
+        &self,
+        key: i64,
+        expected: &Arc<Table>,
+        value: Arc<Table>,
+        cost: i64,
+    ) -> Option<i64> {
+        let mut guard = self.set.write().expect("keySet lock poisoned");
+        match guard.get_mut(&key) {
+            Some(entry) if Arc::ptr_eq(&entry.0, expected) => {
+                let old = entry.1;
+                *entry = (value, cost);
+                Some(old)
+            }
+            _ => None,
+        }
     }
 
     // go: pkg/statistics/handle/cache/internal/lfu/key_set.go keySet.Get L1
     fn get(&self, key: i64) -> Option<Arc<Table>> {
         let guard = self.set.read().expect("keySet lock poisoned");
-        guard.get(&key).map(Arc::clone)
+        guard.get(&key).map(|(t, _)| Arc::clone(t))
     }
 
     // go: pkg/statistics/handle/cache/internal/lfu/key_set.go keySet.Clear L1
@@ -174,8 +197,18 @@ impl KeySetShard {
     }
 
     // go: pkg/statistics/handle/cache/internal/lfu/key_set_shard.go keySetShard.AddKeyValue L1
-    fn add_key_value(&self, key: i64, table: Arc<Table>) -> Option<Arc<Table>> {
-        self.result_key_set[Self::shard_idx(key)].add_key_value(key, table)
+    fn add_key_value(&self, key: i64, table: Arc<Table>, cost: i64) -> i64 {
+        self.result_key_set[Self::shard_idx(key)].add_key_value(key, table, cost)
+    }
+
+    fn replace_if_same(
+        &self,
+        key: i64,
+        expected: &Arc<Table>,
+        value: Arc<Table>,
+        cost: i64,
+    ) -> Option<i64> {
+        self.result_key_set[Self::shard_idx(key)].replace_if_same(key, expected, value, cost)
     }
 
     // go: pkg/statistics/handle/cache/internal/lfu/key_set_shard.go keySetShard.Remove L1
@@ -246,6 +279,11 @@ struct LfuItem {
     key: i64,
     value: Option<Arc<Table>>,
 }
+
+/// Opaque in-flight eviction used only by tests.
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub struct EvictionTicket(LfuItem);
 
 /// LFU is a capacity-bounded LFU cache paired with a 256-shard secondary `KeySetShard`
 /// holding evicted table skeletons (N13 immutable `Arc<Table>` snapshots).
@@ -417,9 +455,15 @@ impl Lfu {
         let mut table = val.copy();
         table.drop_evicted();
         let after = table.memory_usage().total_tracking_mem_usage();
-        self.result_key_set.add_key_value(item.key, Arc::new(table));
-        // Add `after` here because `before` is subtracted in `on_exit`; net delta is `after - before`.
-        self.add_cost(after);
+        // Swap in the skeleton only if the key still maps to the evicted table. If another thread
+        // has put a newer table or deleted the key in the meantime, that operation already
+        // accounted for the old entry, so we must neither overwrite it nor touch the cost.
+        if let Some(old_cost) =
+            self.result_key_set
+                .replace_if_same(item.key, val, Arc::new(table), after)
+        {
+            self.add_cost(after - old_cost);
+        }
         self.trigger_evict_inner();
     }
 
@@ -449,8 +493,9 @@ impl Lfu {
             if self.closed.load(Ordering::SeqCst) {
                 return;
             }
-            // Subtract the memory usage of the table from the total memory usage.
-            self.add_cost(-tbl.memory_usage().total_tracking_mem_usage());
+            // Cost is derived from `result_key_set` transitions (put/del/drop_memory), so there
+            // is nothing to subtract here; only re-check the capacity.
+            let _ = tbl;
             self.trigger_evict_inner();
         })) {
             let err_val = panic_payload_log_value(payload.as_ref());
@@ -461,6 +506,50 @@ impl Lfu {
                 "stack" => stack_str.as_str()
             );
         }
+    }
+
+    /// Test hook: take `key` out of primary as an eviction victim without finishing its
+    /// eviction, so a test can interleave another operation before `finish_evict_for_test`.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn begin_evict_for_test(&self, key: i64) -> Option<EvictionTicket> {
+        let shard = snap_shard(key);
+        let mut guard = self.primary.lock().expect("LFU primary lock poisoned");
+        let entry = guard.shards[shard].remove(&key)?;
+        guard.current_cost -= entry.cost;
+        guard.keys_evicted += 1;
+        self.invalidate_shard(&mut guard, shard);
+        Some(EvictionTicket(LfuItem {
+            key,
+            value: Some(Arc::clone(&entry.value)),
+        }))
+    }
+
+    /// Test hook: ids present in primary whose key-set entry is not the same `Arc<Table>`.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn primary_key_set_mismatches_for_test(&self) -> Vec<i64> {
+        let guard = self.primary.lock().expect("LFU primary lock poisoned");
+        let mut bad = Vec::new();
+        for shard in guard.shards.iter() {
+            for (&k, e) in shard.iter() {
+                match self.result_key_set.get(k) {
+                    Some(t) if Arc::ptr_eq(&t, &e.value) => {}
+                    _ => bad.push(k),
+                }
+            }
+        }
+        bad
+    }
+
+    /// Test hook: complete the eviction started by `begin_evict_for_test`.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn finish_evict_for_test(&self, ticket: EvictionTicket) {
+        let item = ticket.0;
+        let val = item.value.as_ref().map(Arc::clone);
+        self.on_evict(item);
+        self.on_exit(val);
     }
 
     // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.metrics L2 (returns pure-Rust LfuMetrics snapshot instead of ristretto.Metrics)
@@ -487,10 +576,11 @@ impl Lfu {
             }
             guard.current_cost = 0;
             self.invalidate_all_shards(&mut guard);
+            // Under the primary lock so it is ordered with put/del's key-set + cost updates.
+            self.result_key_set.clear();
+            self.cost.store(0, Ordering::SeqCst);
+            metrics::set_cost(0.0);
         }
-        self.result_key_set.clear();
-        self.cost.store(0, Ordering::SeqCst);
-        metrics::set_cost(0.0);
     }
 
     // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.addCost L1
@@ -553,15 +643,21 @@ impl StatsCacheInner for Lfu {
             return false;
         }
         let cost = tbl.memory_usage().total_tracking_mem_usage();
-        let prev_in_key_set = self.result_key_set.add_key_value(tbl_id, Arc::clone(&tbl));
-        self.add_cost(cost);
 
-        let mut replaced_old: Option<Arc<Table>> = None;
+        let mut replaced_old = false;
         let mut rejected_item: Option<LfuItem> = None;
 
         {
             let shard = snap_shard(tbl_id);
             let mut guard = self.primary.lock().expect("LFU primary lock poisoned");
+            // Lock order is always primary -> key-set shard. The key-set transition happens in
+            // the same critical section as the primary write, so for one id every writer applies
+            // both maps in the same order and they cannot diverge. The cost delta is the
+            // transition of this key's tracked cost, decided under the key-set shard lock.
+            let prev_cost = self
+                .result_key_set
+                .add_key_value(tbl_id, Arc::clone(&tbl), cost);
+            self.add_cost(cost - prev_cost);
             let now = self
                 .touch_seq
                 .fetch_add(1, Ordering::Relaxed)
@@ -572,7 +668,7 @@ impl StatsCacheInner for Lfu {
                 // so `onReject` calls `dropMemory` (copy + DropEvicted) into `resultKeySet`.
                 if let Some(old) = guard.shards[shard].remove(&tbl_id) {
                     guard.current_cost -= old.cost;
-                    replaced_old = Some(Arc::clone(&old.value));
+                    replaced_old = true;
                 }
                 guard.sets_rejected += 1;
                 rejected_item = Some(LfuItem {
@@ -593,7 +689,7 @@ impl StatsCacheInner for Lfu {
                 guard.shards[shard].insert(tbl_id, replacement);
                 guard.current_cost += cost - old_cost;
                 guard.keys_updated += 1;
-                replaced_old = Some(Arc::clone(&existing.value));
+                replaced_old = true;
             } else {
                 guard.shards[shard].insert(
                     tbl_id,
@@ -611,12 +707,8 @@ impl StatsCacheInner for Lfu {
             self.invalidate_shard(&mut guard, shard);
         }
 
-        if let Some(old) = replaced_old {
-            self.on_exit(Some(old));
-        } else if let Some(prev_skeleton) = prev_in_key_set {
-            // Subtract skeleton cost previously tracked in `resultKeySet` when re-inserting
-            // a table that had been evicted or rejected from `primary`.
-            self.add_cost(-prev_skeleton.memory_usage().total_tracking_mem_usage());
+        if replaced_old {
+            self.trigger_evict_inner();
         }
 
         if let Some(item) = rejected_item {
@@ -637,9 +729,11 @@ impl StatsCacheInner for Lfu {
 
     // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.Del L1
     fn del(&self, tbl_id: i64) {
-        let removed_primary = {
+        let (removed_primary, removed_key_set_cost) = {
             let shard = snap_shard(tbl_id);
             let mut guard = self.primary.lock().expect("LFU primary lock poisoned");
+            // Same critical section as put (lock order primary -> key-set shard).
+            let removed_key_set_cost = self.result_key_set.remove(tbl_id);
             let removed = guard.shards[shard].remove(&tbl_id).map(|e| {
                 guard.current_cost -= e.cost;
                 Arc::clone(&e.value)
@@ -647,14 +741,12 @@ impl StatsCacheInner for Lfu {
             if removed.is_some() {
                 self.invalidate_shard(&mut guard, shard);
             }
-            removed
+            (removed, removed_key_set_cost)
         };
-        let removed_key_set_cost = self.result_key_set.remove(tbl_id);
+        // The tracked cost leaves together with the key-set entry (full table or skeleton).
+        self.add_cost(-removed_key_set_cost);
         if let Some(old) = removed_primary {
             self.on_exit(Some(old));
-        } else if removed_key_set_cost != 0 {
-            // Also subtract skeleton cost tracked in resultKeySet when already evicted from primary.
-            self.add_cost(-removed_key_set_cost);
         }
     }
 

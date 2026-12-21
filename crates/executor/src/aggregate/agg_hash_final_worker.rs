@@ -17,7 +17,7 @@
 //!   §2.4) are not ported.
 
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use tidb_base::Error;
@@ -28,6 +28,7 @@ use tidb_sessionctx::exprctx::EvalContextRef;
 use tokio::sync::mpsc;
 
 use crate::exec::{ExecCtx, spawn_spill_blocking};
+use crate::final_detach::{FinalDetach, Owned};
 
 use super::agg_hash_base_worker::{BaseHashAggWorker, wait_finish};
 use super::agg_spill::ParallelHashAggSpillHelper;
@@ -100,10 +101,14 @@ pub struct HashAggFinalWorker {
     pub(crate) exec_alloc: tidb_memory::TrackedAlloc,
     pub(crate) eval_ctx: EvalContextRef,
     pub(crate) exec_ctx: ExecCtx,
+    /// Weak handle to the executor's [`FinalDetach`] guard (upgraded before offloading
+    /// blocking partition restores so `FinalDetach` cannot run while `restore_one_partition`
+    /// or its returned `FaithfulGroupTable` is still alive, `#1422`).
+    pub(crate) final_detach: Option<Weak<FinalDetach>>,
 }
 
 impl HashAggFinalWorker {
-    // go: HashAggFinalWorker.getInputFromDisk L2 (offloads restoreOnePartition onto BlockingPool; A1 TrackedAlloc replaces manual restoredMem [N3 §3.6])
+    // go: HashAggFinalWorker.getInputFromDisk L2 (offloads restoreOnePartition onto BlockingPool with FinalDetach share; A1 TrackedAlloc replaces manual restoredMem [N3 §3.6])
     async fn get_input_from_disk(&mut self) -> Result<Option<FaithfulGroupTable>, Error> {
         let spill_helper = Arc::clone(&self.spill_helper);
         let eval_ctx = Arc::clone(&self.eval_ctx);
@@ -111,16 +116,28 @@ impl HashAggFinalWorker {
         let exec_alloc = self.exec_alloc.clone();
         let mem_tracker = Arc::clone(&self.base.mem_tracker);
         let killer = Arc::clone(&self.exec_ctx.killer);
-        let restored = spawn_spill_blocking(&self.exec_ctx, move || {
-            spill_helper.restore_one_partition(
-                &*eval_ctx,
-                &alloc,
-                &exec_alloc,
-                &mem_tracker,
-                &killer,
-            )
+        let final_detach = self.final_detach.as_ref().and_then(Weak::upgrade);
+        let owned = spawn_spill_blocking(&self.exec_ctx, move || {
+            let final_detach = final_detach;
+            let res = {
+                let spill_helper = spill_helper;
+                let eval_ctx = eval_ctx;
+                let alloc = alloc;
+                let exec_alloc = exec_alloc;
+                let mem_tracker = mem_tracker;
+                let killer = killer;
+                spill_helper.restore_one_partition(
+                    &*eval_ctx,
+                    &alloc,
+                    &exec_alloc,
+                    &mem_tracker,
+                    &killer,
+                )
+            };
+            Owned::new(res, final_detach)
         })
-        .await??;
+        .await?;
+        let restored = owned.into_value()?;
         self.base.alloc.flush();
         self.exec_alloc.flush();
         self.base.mem_tracker.checkpoint()?;
@@ -330,7 +347,9 @@ impl HashAggFinalWorker {
         mut self,
         wait_group: Arc<WaitGroup>,
         partial_worker_waiter: Arc<WaitGroup>,
+        final_detach: Option<Weak<FinalDetach>>,
     ) {
+        self.final_detach = final_detach;
         let start = Instant::now();
         let wg_guard = DoneGuard(wait_group);
 
