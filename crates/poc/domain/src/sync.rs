@@ -464,10 +464,6 @@ impl SchemaSync {
                 .into_any_arc()
                 .and_then(|a| a.downcast::<tidb_store::driver::TikvStore>().ok())
             {
-                let bind_store: Arc<dyn tidb_domain::BindInfoStore> = Arc::new(
-                    crate::bind_info_io::TikvBindInfoStore::new(Arc::clone(tikv_store.client())),
-                );
-                domain.set_bind_info_store(Some(bind_store));
                 let rt = tidb_store::cached_table::new_tikv_table_cache_runtime(
                     tikv_store,
                     domain.info_cache_arc(),

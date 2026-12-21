@@ -85,13 +85,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::bind_info::{
-    BindInfoCache, DEFAULT_BIND_INFO_LEASE, count_enabled_bindings_in_storage,
-    load_bind_info_entries_for_digest, load_bind_info_snapshot_with_loc, parse_bind_info_lease,
-};
-use crate::bind_info_write::{
-    BindInfoStore, GlobalBindingSpec, InvalidBindingCache, create_global_binding_in_storage,
-    drop_global_binding_in_storage, gc_global_binding_in_storage, new_invalid_binding_cache,
-    set_global_binding_status_in_storage,
+    BindInfoCache, count_enabled_bindings_in_storage, load_bind_info_entries_for_digest,
+    load_bind_info_snapshot_with_loc, parse_bind_info_lease,
 };
 use crate::infosync::{InfoSyncer, ReportInterval, TopologyTimeToRefresh};
 use crate::mdl::{
@@ -366,14 +361,6 @@ pub struct Domain {
     bind_info_time_zone: std::sync::OnceLock<Arc<tidb_base::gostd::time::Location>>,
     /// Background task handle for `load_bind_info_loop`.
     bind_info_loop_handle: Mutex<Option<JoinHandle<()>>>,
-    /// Optional control-plane pessimistic write store for `mysql.bind_info` (`D13.2 S4`).
-    bind_info_store: RwLock<Option<Arc<dyn BindInfoStore>>>,
-    /// Pending invalid global bindings queued by the optimizer for background soft-deletion (`D13.2 S4`).
-    invalid_bindings: Arc<InvalidBindingCache>,
-    /// Optional bindinfo owner predicate (`D13.2 S4`). Defaults to `None` (`false`), enforcing
-    /// `N11` §4.1 so read-only `tidb-rs` nodes never run owner-only `GCGlobalBinding` in mixed
-    /// Go+rs clusters (pure `tidb-rs` `/tidb/bindinfo/owner` election is tracked in `#1373`).
-    bindinfo_owner_fn: RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
     /// Background task handle for periodic dump-file GC (`DumpFileGcChecker`, 10m lease / 1h retention).
     dump_file_gc_handle: Mutex<Option<JoinHandle<()>>>,
     /// In-memory top-N and recent slow query lists (`do.slowQuery` in Go, `ADMIN SHOW SLOW`).
@@ -550,9 +537,6 @@ pub fn new_domain_with_lease_and_guard(
         )),
         bind_info_time_zone: std::sync::OnceLock::new(),
         bind_info_loop_handle: Mutex::new(None),
-        bind_info_store: RwLock::new(None),
-        invalid_bindings: Arc::new(new_invalid_binding_cache()),
-        bindinfo_owner_fn: RwLock::new(None),
         dump_file_gc_handle: Mutex::new(None),
         slow_query: Arc::new(crate::topn_slow_query::TopNSlowQueries::new(
             config::get_global_config()
@@ -2379,176 +2363,6 @@ impl Domain {
         Arc::clone(&self.bind_info_cache)
     }
 
-    /// Attaches the control-plane [`BindInfoStore`] used for `mysql.bind_info` pessimistic writes
-    /// (`D13.2 S4`).
-    // glue: D13.2 S4 bind_info_store setter
-    pub fn set_bind_info_store(&self, store: Option<Arc<dyn BindInfoStore>>) {
-        *self.bind_info_store.write() = store;
-    }
-
-    /// Returns the configured control-plane [`BindInfoStore`], if any.
-    // glue: D13.2 S4 bind_info_store getter
-    pub fn bind_info_store(&self) -> Option<Arc<dyn BindInfoStore>> {
-        self.bind_info_store.read().clone()
-    }
-
-    /// Configures the bindinfo owner predicate used to gate `GCGlobalBinding` (`D13.2 S4`).
-    ///
-    /// By default no predicate is set and [`Self::is_bindinfo_owner`] returns `false` so read-only
-    /// `tidb-rs` nodes never run owner-only GC in mixed Go+rs clusters (`N11` §4.1; pure `tidb-rs`
-    /// `/tidb/bindinfo/owner` election is tracked in `#1373`).
-    // glue: D13.2 S4 bindinfo owner predicate setter (for tests and future #1373 owner wiring)
-    pub fn set_bindinfo_owner_fn(&self, f: Option<Arc<dyn Fn() -> bool + Send + Sync>>) {
-        *self.bindinfo_owner_fn.write() = f;
-    }
-
-    /// Returns `true` only when this node holds the `/tidb/bindinfo/owner` role.
-    ///
-    /// Always returns `false` unless explicitly enabled via [`Self::set_bindinfo_owner_fn`]
-    /// (`N11` §4.1 / `#1373`).
-    // glue: D13.2 S4 bindinfo owner gate (defaults to false per N11 §4.1)
-    pub fn is_bindinfo_owner(&self) -> bool {
-        self.bindinfo_owner_fn.read().as_ref().is_some_and(|f| f())
-    }
-
-    /// Queues a failed global binding into `invalid_bindings` for background soft-deletion
-    /// (`D13.2 S4`, Go `globalBindingHandle.AddInvalidGlobalBinding`).
-    // go: pkg/bindinfo/global_handle.go globalBindingHandle.AddInvalidGlobalBinding L1
-    pub fn add_invalid_global_binding(&self, entry: Arc<SqlBindingEntry>) {
-        self.invalid_bindings.add(entry);
-    }
-
-    /// Returns a snapshot of currently queued invalid global bindings (for tests and diagnostics).
-    // glue: D13.2 S4 invalid_bindings queue inspector
-    pub fn invalid_global_bindings(&self) -> Vec<Arc<SqlBindingEntry>> {
-        self.invalid_bindings.get_all()
-    }
-
-    // glue: resolve attached BindInfoStore or return explicit unavailable error
-    fn require_bind_info_store(&self) -> Result<Arc<dyn BindInfoStore>, Error> {
-        self.bind_info_store().ok_or_else(|| {
-            tidb_base::errors::new("mysql.bind_info write store is not configured on Domain")
-        })
-    }
-
-    /// Persists one or more global SQL bindings to `mysql.bind_info` under `LockBindInfoSQL` and
-    /// refreshes [`Self::bind_info_cache`] on success (`D13.2 S4`, Decision 1B).
-    // glue: D13.2 S4 Domain wrapper for globalBindingHandle.CreateGlobalBinding
-    pub async fn create_global_binding(&self, bindings: &[GlobalBindingSpec]) -> Result<(), Error> {
-        let store = self.require_bind_info_store()?;
-        create_global_binding_in_storage(
-            &store,
-            &self.info_cache,
-            bindings,
-            &std::time::SystemTime::now,
-        )
-        .await?;
-        self.reload_bind_info().await
-    }
-
-    /// Soft-deletes global SQL bindings matching `sql_digests` in `mysql.bind_info` under
-    /// `LockBindInfoSQL` and refreshes [`Self::bind_info_cache`] on success (`D13.2 S4`,
-    /// Go `globalBindingHandle.DropGlobalBinding`).
-    // go: pkg/bindinfo/global_handle.go globalBindingHandle.DropGlobalBinding L1
-    pub async fn drop_global_binding(&self, sql_digests: &[String]) -> Result<u64, Error> {
-        if sql_digests.is_empty() {
-            return Err(tidb_base::errors::new("sql digest is empty"));
-        }
-        let store = self.require_bind_info_store()?;
-        let deleted_rows = drop_global_binding_in_storage(
-            &store,
-            &self.info_cache,
-            sql_digests,
-            &std::time::SystemTime::now,
-        )
-        .await?;
-        self.reload_bind_info().await?;
-        Ok(deleted_rows)
-    }
-
-    /// Updates global binding `status` (`enabled`/`disabled`) for `sql_digest` in `mysql.bind_info`
-    /// under `LockBindInfoSQL` and refreshes [`Self::bind_info_cache`] (`D13.2 S4`, Go
-    /// `globalBindingHandle.SetGlobalBindingStatus`, preserving Go v8.5.8 `Ok(false)` `go-bug-kept`).
-    // glue: D13.2 S4 Domain wrapper for globalBindingHandle.SetGlobalBindingStatus
-    pub async fn set_global_binding_status(
-        &self,
-        new_status: &str,
-        sql_digest: &str,
-    ) -> Result<bool, Error> {
-        let store = self.require_bind_info_store()?;
-        let ok = set_global_binding_status_in_storage(
-            &store,
-            &self.info_cache,
-            new_status,
-            sql_digest,
-            &std::time::SystemTime::now,
-        )
-        .await?;
-        self.reload_bind_info().await?;
-        Ok(ok)
-    }
-
-    /// Physically deletes `status = 'deleted'` tombstones older than `10 * bind_info_lease`
-    /// (`D13.2 S4`, Go `globalBindingHandle.GCGlobalBinding`).
-    ///
-    /// Strictly gated by [`Self::is_bindinfo_owner`] (`N11` §4.1 / `#1373`): returns `Ok(0)`
-    /// without touching TiKV when this node is not the bindinfo owner.
-    // glue: D13.2 S4 owner-gated Domain wrapper for globalBindingHandle.GCGlobalBinding
-    pub async fn gc_global_binding(&self) -> Result<u64, Error> {
-        if !self.is_bindinfo_owner() {
-            return Ok(0);
-        }
-        let Some(store) = self.bind_info_store() else {
-            return Ok(0);
-        };
-        let lease = self.bind_info_lease().unwrap_or(DEFAULT_BIND_INFO_LEASE);
-        gc_global_binding_in_storage(&store, &self.info_cache, lease, &std::time::SystemTime::now)
-            .await
-    }
-
-    /// Drains the node-local `invalid_bindings` queue, soft-deletes each binding in
-    /// `mysql.bind_info` under `LockBindInfoSQL`, and reloads [`Self::bind_info_cache`]
-    /// (`D13.2 S4`, Go `globalBindingHandle.DropInvalidGlobalBinding`).
-    // go: pkg/bindinfo/global_handle.go globalBindingHandle.DropInvalidGlobalBinding L1
-    pub async fn drop_invalid_global_binding(&self) {
-        let invalid = self.invalid_bindings.take_all();
-        if let Some(store) = self.bind_info_store() {
-            for binding in invalid {
-                if binding.sql_digest.is_empty() {
-                    continue;
-                }
-                if let Err(err) = drop_global_binding_in_storage(
-                    &store,
-                    &self.info_cache,
-                    std::slice::from_ref(&binding.sql_digest),
-                    &std::time::SystemTime::now,
-                )
-                .await
-                {
-                    tidb_base::log_debug!(
-                        "flush bind record failed",
-                        "sqlDigest" => binding.sql_digest.as_str(),
-                        "error" => &err,
-                    );
-                }
-            }
-        }
-        if let Err(err) = self.reload_bind_info().await {
-            tidb_base::log_warn!(
-                "drop invalid global binding error",
-                "error" => &err,
-            );
-        }
-    }
-
-    /// Flushes queued invalid global bindings to `mysql.bind_info` and refreshes
-    /// [`Self::bind_info_cache`] (`D13.2 S4`, Go `globalBindingHandle.FlushGlobalBindings`).
-    // go: pkg/bindinfo/global_handle.go globalBindingHandle.FlushGlobalBindings L1
-    pub async fn flush_global_bindings(&self) -> Result<(), Error> {
-        self.drop_invalid_global_binding().await;
-        self.reload_bind_info().await
-    }
-
     /// Returns the configured `mysql.bind_info` refresh lease (`None` disables the background loop).
     // glue: D13.2 bind_info_lease getter
     pub fn bind_info_lease(&self) -> Option<Duration> {
@@ -2823,10 +2637,8 @@ impl Domain {
         ))
     }
 
-    /// Background loop that periodically reloads `mysql.bind_info`, drains node-local invalid
-    /// global bindings (`DropInvalidGlobalBinding`), and runs owner-gated `GCGlobalBinding` every
-    /// `100 * bind_info_lease` (`D13.2 S4`, matching Go `Domain.globalBindHandleWorkerLoop`).
-    // glue: D13.2 periodic mysql.bind_info loader, invalid-binding dropper, and owner-gated GC loop
+    /// Background loop that periodically reloads `mysql.bind_info` every `bind_info_lease`.
+    // glue: D13.2 periodic mysql.bind_info loader (Option 2 fallback; full LoadBindInfoLoop is D13.2)
     async fn load_bind_info_loop(self: Arc<Self>) {
         let mut exit_rx = self.exit_tx.subscribe();
         if *exit_rx.borrow() {
@@ -2838,7 +2650,6 @@ impl Domain {
                 "error" => &err,
             );
         }
-        let mut gc_tick: u64 = 0;
         loop {
             let Some(lease) = self.bind_info_lease() else {
                 return;
@@ -2853,21 +2664,9 @@ impl Domain {
             if *exit_rx.borrow() {
                 return;
             }
-            if self.bind_info_store().is_some() && !self.invalid_bindings.is_empty() {
-                self.drop_invalid_global_binding().await;
-            } else if let Err(err) = self.reload_bind_info().await {
+            if let Err(err) = self.reload_bind_info().await {
                 tidb_base::log_warn!(
                     "mysql.bind_info reload failed",
-                    "error" => &err,
-                );
-            }
-            gc_tick = gc_tick.wrapping_add(1);
-            if gc_tick.is_multiple_of(100)
-                && self.is_bindinfo_owner()
-                && let Err(err) = self.gc_global_binding().await
-            {
-                tidb_base::log_warn!(
-                    "gc global binding failed",
                     "error" => &err,
                 );
             }
@@ -4130,11 +3929,6 @@ impl DomainAccessor for Domain {
         if self.bind_info_cache.fuzzy_cache().should_metric() {
             tidb_metrics::binding_cache_hit_inc();
         }
-    }
-
-    // glue: D13.2 S4 queue invalid global binding for background soft-deletion
-    fn add_invalid_global_binding(&self, entry: Arc<SqlBindingEntry>) {
-        Domain::add_invalid_global_binding(self, entry);
     }
 
     // glue: N0 DomainAccessor.log_slow_query -> Domain.LogSlowQuery

@@ -58,6 +58,7 @@ tidb-codec = { workspace = true }
 tidb-sessionctx = { workspace = true }
 tidb-expression = { workspace = true }
 tidb-infoschema = { workspace = true }
+tidb-systable = { workspace = true }
 
 # PD GetMembers gRPC discovery for TikvStore::EtcdAddrs without extra external crates.
 tonic = { version = "0.12", default-features = false, features = ["tls", "transport"] }

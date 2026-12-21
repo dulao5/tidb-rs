@@ -1,4 +1,4 @@
-//! Control-plane pessimistic write-engine tests for `mysql.bind_info` (`D13.2` Slice 4,
+//! Storage, KV-encoding, and pessimistic-transaction tests for `mysql.bind_info` (`D13.2` Slice 4a,
 //! `specs/D13.2-sql-binding/spec.md` §1.4 & §5.3 #4).
 
 #[allow(dead_code)]
@@ -14,11 +14,9 @@ use parking_lot::Mutex;
 use tidb_base::Error;
 use tidb_base::mysql::{TypeBlob, TypeTimestamp, TypeVarchar};
 use tidb_domain::bind_info_write::{
-    BINDING_STATUS_DISABLED, BINDING_STATUS_ENABLED, BindInfoStore, BindInfoTxnError,
-    BindInfoWriteSchema, BindInfoWriteTxn, GlobalBindingSpec, create_global_binding_in_storage,
-    drop_global_binding_in_storage, encode_bind_info_record, encode_sql_index_kv,
-    encode_time_index_kv, gc_global_binding_in_storage, set_global_binding_status_in_storage,
-    utc_timestamp3_from_system_time,
+    BINDING_STATUS_ENABLED, BindInfoStore, BindInfoTxnError, BindInfoWriteSchema, BindInfoWriteTxn,
+    encode_bind_info_record, encode_sql_index_kv, encode_time_index_kv, run_pessimistic_bind_txn,
+    sql_index_prefix_range, time_index_lt_range, utc_timestamp3_from_system_time,
 };
 use tidb_domain::{BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK, BindInfoRow, new_domain_with_lease};
 use tidb_infoschema::meta;
@@ -32,7 +30,6 @@ use tidb_model::{
 use tidb_parser::digest_normalized;
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
-use tidb_sessionctx::context::DomainAccessor;
 use tidb_tablecodec::tablecodec as tc;
 use tokio::sync::Notify;
 
@@ -129,28 +126,18 @@ type VersionMap = BTreeMap<Vec<u8>, Vec<(u64, Option<Vec<u8>>)>>;
 type LockMap = HashMap<Vec<u8>, (u64, Arc<Notify>)>;
 type LockAcquiredHook = Arc<dyn Fn(u64) + Send + Sync>;
 
-/// In-process MVCC + pessimistic-lock mock implementing both [`BindInfoStore`] and [`Storage`].
 struct MockMvccBindStore {
     next_ts: AtomicU64,
     next_txn_id: AtomicU64,
     next_row_id: AtomicI64,
-    /// MVCC history: key -> sorted vec of (commit_ts, Option<val>).
     versions: Mutex<VersionMap>,
-    /// Active pessimistic locks: key -> (owner_txn_id, notify on release).
     locks: Mutex<LockMap>,
-    /// Meta TableInfo JSON for pre-commit schema verification.
     meta_table_json: Mutex<Option<Vec<u8>>>,
-    /// Optional hook to mutate `meta_table_json` on the first `verify_table_info_unchanged` call.
     mutate_schema_once: AtomicBool,
-    /// Optional hook triggered when a transaction acquires a pessimistic lock on the builtin lock row.
     on_lock_acquired: Mutex<Option<LockAcquiredHook>>,
-    /// Optional gate blocking txn_id == 1 right after acquiring `LockBindInfoSQL`.
     hold_txn1_after_lock: Mutex<Option<Arc<Notify>>>,
-    /// Counter of transactions currently waiting on a pessimistic lock.
     lock_waiters: AtomicUsize,
-    /// Notifies when `lock_waiters` increments.
     waiter_notify: Arc<Notify>,
-    /// Counts explicit rollbacks observed.
     rollbacks: AtomicUsize,
 }
 
@@ -303,7 +290,6 @@ struct MockMvccWriteTxn {
     txn_id: u64,
     read_ts: u64,
     locked_keys: Vec<Vec<u8>>,
-    /// Buffered mutations: key -> Option<val> (None = delete).
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
 }
 
@@ -433,7 +419,6 @@ impl BindInfoWriteTxn for MockMvccWriteTxn {
     }
 }
 
-/// Wrapper implementing [`BindInfoStore`] that hands `Arc<MockMvccBindStore>` into transactions.
 struct SharedMockBindStore(Arc<MockMvccBindStore>);
 
 #[async_trait]
@@ -488,7 +473,6 @@ async fn setup_domain(
         Arc::clone(&raw_store) as Arc<dyn Storage>,
         Duration::from_secs(45),
     ));
-    domain.set_bind_info_store(Some(Arc::clone(&bind_store)));
     domain.reload().await.expect("initial schema reload");
     domain
         .reload_bind_info()
@@ -498,7 +482,7 @@ async fn setup_domain(
 }
 
 #[tokio::test]
-async fn concurrent_create_global_binding_serializes_on_lock_row_and_sees_post_lock_commit() {
+async fn pessimistic_txn_serializes_on_lock_row_and_sees_post_lock_commit() {
     let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let (raw_store, bind_store, domain) = setup_domain(700, 68, true, t0).await;
 
@@ -515,85 +499,54 @@ async fn concurrent_create_global_binding_serializes_on_lock_row_and_sees_post_l
         }));
     }
 
-    let orig_sql = "select * from `t` where `a` = ?".to_owned();
-    let digest = digest_normalized(&orig_sql).string().to_owned();
-
-    let spec_a = GlobalBindingSpec {
-        original_sql: orig_sql.clone(),
-        bind_sql: "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM t WHERE a = 1".to_owned(),
-        default_db: "TestDB".to_owned(),
-        status: BINDING_STATUS_ENABLED.to_owned(),
-        charset: "utf8mb4".to_owned(),
-        collation: "utf8mb4_bin".to_owned(),
-        source: "manual".to_owned(),
-        sql_digest: digest.clone(),
-        plan_digest: String::new(),
-    };
-    let spec_b = GlobalBindingSpec {
-        original_sql: orig_sql.clone(),
-        bind_sql: "SELECT /*+ USE_INDEX(t, idx_b) */ * FROM t WHERE a = 1".to_owned(),
-        default_db: "testdb".to_owned(),
-        status: BINDING_STATUS_ENABLED.to_owned(),
-        charset: "utf8mb4".to_owned(),
-        collation: "utf8mb4_bin".to_owned(),
-        source: "manual".to_owned(),
-        sql_digest: digest.clone(),
-        plan_digest: String::new(),
-    };
-
+    let marker_key = tc::encode_row_key_with_handle(BIND_INFO_TID, &Handle::Int(IntHandle(200))).0;
     let ic_a = domain.info_cache_arc();
     let bs_a = Arc::clone(&bind_store);
-    let t_a = t0 + Duration::from_secs(10);
+    let mk_a = marker_key.clone();
     let task_a = tokio::spawn(async move {
-        create_global_binding_in_storage(&bs_a, &ic_a, &[spec_a], &move || t_a).await
+        run_pessimistic_bind_txn(&bs_a, &ic_a, |_schema, mut txn| {
+            let mk = mk_a.clone();
+            async move {
+                if let Err(e) = txn.insert(mk, b"from-txn-a".to_vec()).await {
+                    return Err((e, Some(txn)));
+                }
+                Ok(((), txn))
+            }
+        })
+        .await
     });
 
-    // Wait until Task A holds the pessimistic lock on LockBindInfoSQL.
     txn1_locked.notified().await;
 
-    // Start Task B while Task A holds the lock; Task B must block on LockBindInfoSQL.
     let ic_b = domain.info_cache_arc();
     let bs_b = Arc::clone(&bind_store);
-    let t_b = t0 + Duration::from_secs(20);
+    let mk_b = marker_key.clone();
     let task_b = tokio::spawn(async move {
-        create_global_binding_in_storage(&bs_b, &ic_b, &[spec_b], &move || t_b).await
+        run_pessimistic_bind_txn(&bs_b, &ic_b, |_schema, mut txn| {
+            let mk = mk_b.clone();
+            async move {
+                let seen = match txn.current_read_get(mk).await {
+                    Ok(v) => v,
+                    Err(e) => return Err((e, Some(txn))),
+                };
+                Ok((seen, txn))
+            }
+        })
+        .await
     });
 
-    // Wait until Task B is genuinely waiting on Task A's lock.
     while raw_store.lock_waiters.load(Ordering::SeqCst) == 0 {
         raw_store.waiter_notify.notified().await;
     }
-
-    // Release Task A; Task A commits, then Task B acquires the lock, refreshes `ts_r`,
-    // sees Task A's committed row, soft-deletes it, and inserts its own row.
     gate.notify_one();
 
-    task_a.await.unwrap().expect("task A create");
-    task_b.await.unwrap().expect("task B create");
-
-    // Verify storage contents: 1 builtin lock row + 1 soft-deleted A + 1 enabled B, distinct row IDs.
-    domain.reload_bind_info().await.unwrap();
-    let active = domain.list_global_bindings();
+    task_a.await.unwrap().expect("task A commit");
+    let seen_by_b = task_b.await.unwrap().expect("task B post-lock read");
     assert_eq!(
-        active.len(),
-        1,
-        "expected exactly 1 active binding: {active:?}"
+        seen_by_b.as_deref(),
+        Some(b"from-txn-a".as_slice()),
+        "post-lock refresh_current_read_ts must observe Task A's commit"
     );
-    assert_eq!(
-        active[0].bind_sql,
-        "SELECT /*+ USE_INDEX(t, idx_b) */ * FROM t WHERE a = 1"
-    );
-    assert_eq!(active[0].default_db, "testdb");
-
-    // Count all record rows in KV (1 builtin + 2 user rows: 1 deleted, 1 enabled).
-    let rec_prefix = tc::gen_table_record_prefix(BIND_INFO_TID).0;
-    let rec_end = tc::gen_table_record_prefix(BIND_INFO_TID).prefix_next().0;
-    let pairs = raw_store.latest_pairs();
-    let rec_keys: Vec<&Vec<u8>> = pairs
-        .keys()
-        .filter(|k| k.as_slice() >= rec_prefix.as_slice() && k.as_slice() < rec_end.as_slice())
-        .collect();
-    assert_eq!(rec_keys.len(), 3, "1 builtin + 1 deleted + 1 enabled row");
     assert_eq!(raw_store.rollbacks.load(Ordering::SeqCst), 0);
 }
 
@@ -603,18 +556,10 @@ async fn byte_exact_record_sql_index_time_index_fresh_and_upgraded_prefix_length
     // Verify sub-millisecond TIMESTAMP(3) truncation matches Go Time.String(fsp=3) (us % 1000 == 0).
     let sub_ms = t0 + Duration::from_nanos(123_456_789);
     let ts3 = utc_timestamp3_from_system_time(sub_ms);
-    assert_eq!(
-        ts3.microsecond(),
-        123_000,
-        "sub-ms microseconds must be zeroed"
-    );
+    assert_eq!(ts3.microsecond(), 123_000);
     let carry_ms = t0 + Duration::from_nanos(999_999_600);
     let ts3_carry = utc_timestamp3_from_system_time(carry_ms);
-    assert_eq!(
-        ts3_carry.microsecond(),
-        0,
-        "+500ns carry must roll over cleanly"
-    );
+    assert_eq!(ts3_carry.microsecond(), 0);
 
     let long_orig = format!(
         "select * from `t` where `a` = '{}' and `b` = ?",
@@ -625,69 +570,11 @@ async fn byte_exact_record_sql_index_time_index_fresh_and_upgraded_prefix_length
 
     for (orig_prefix, db_prefix) in [(700isize, 68isize), (1024isize, 1024isize)] {
         let (raw_store, bind_store, domain) = setup_domain(orig_prefix, db_prefix, true, t0).await;
-        let t1 = t0 + Duration::from_secs(5);
-        let spec = GlobalBindingSpec {
+        let t1 = t0 + Duration::from_secs(5) + Duration::from_nanos(456_789_000);
+        let row = BindInfoRow {
             original_sql: long_orig.clone(),
             bind_sql: "SELECT /*+ USE_INDEX(t, idx) */ * FROM t WHERE a = 'x' AND b = 1".to_owned(),
             default_db: long_db.clone(),
-            status: BINDING_STATUS_ENABLED.to_owned(),
-            charset: "utf8mb4".to_owned(),
-            collation: "utf8mb4_bin".to_owned(),
-            source: "manual".to_owned(),
-            sql_digest: digest.clone(),
-            plan_digest: String::new(),
-        };
-        create_global_binding_in_storage(
-            &bind_store,
-            &domain.info_cache_arc(),
-            &[spec],
-            &move || t1,
-        )
-        .await
-        .expect("create binding");
-
-        // Verify sql_index and time_index KVs exist with exact v0 value `b"0"` and valid handles.
-        let pairs = raw_store.latest_pairs();
-        let sql_idx_prefix = tc::encode_table_index_prefix(BIND_INFO_TID, 1).0;
-        let sql_idx_end = tc::encode_table_index_prefix(BIND_INFO_TID, 1)
-            .prefix_next()
-            .0;
-        let sql_idx_kvs: Vec<(&Vec<u8>, &Vec<u8>)> = pairs
-            .iter()
-            .filter(|(k, _)| {
-                k.as_slice() >= sql_idx_prefix.as_slice() && k.as_slice() < sql_idx_end.as_slice()
-            })
-            .collect();
-        // 1 builtin lock row + 1 inserted row
-        assert_eq!(sql_idx_kvs.len(), 2, "prefix=({orig_prefix},{db_prefix})");
-        for (ik, iv) in &sql_idx_kvs {
-            assert_eq!(iv.as_slice(), b"0", "non-unique v0 index value must be '0'");
-            let h = tc::decode_index_handle(ik, iv, 2).unwrap();
-            assert!(matches!(h, Some(Handle::Int(IntHandle(_)))));
-        }
-
-        // Verify the inserted row's sql_index key reflects dynamic prefix truncation:
-        // compare byte-for-byte against a row whose (original_sql, default_db) are pre-truncated
-        // to (orig_prefix, db_prefix), and check memcomparable key length (~9/8 * (orig+db) + 39).
-        let inserted_sql_key = sql_idx_kvs
-            .iter()
-            .find(|(ik, iv)| {
-                matches!(
-                    tc::decode_index_handle(ik, iv, 2).unwrap(),
-                    Some(Handle::Int(IntHandle(101)))
-                )
-            })
-            .map(|(ik, _)| (*ik).clone())
-            .expect("inserted row handle 101 in sql_index");
-        let schema = BindInfoWriteSchema::resolve(
-            MYSQL_DB_ID,
-            Arc::new(bind_info_table_with_prefix(orig_prefix, db_prefix)),
-        )
-        .unwrap();
-        let truncated_row = BindInfoRow {
-            original_sql: long_orig[..long_orig.len().min(orig_prefix as usize)].to_owned(),
-            bind_sql: String::new(),
-            default_db: long_db[..long_db.len().min(db_prefix as usize)].to_owned(),
             status: BINDING_STATUS_ENABLED.to_owned(),
             create_time: utc_timestamp3_from_system_time(t1),
             update_time: utc_timestamp3_from_system_time(t1),
@@ -697,75 +584,69 @@ async fn byte_exact_record_sql_index_time_index_fresh_and_upgraded_prefix_length
             sql_digest: digest.clone(),
             plan_digest: String::new(),
         };
+
+        let row_for_txn = row.clone();
+        run_pessimistic_bind_txn(&bind_store, &domain.info_cache_arc(), |schema, mut txn| {
+            let r = row_for_txn.clone();
+            async move {
+                let (rk, rv) = encode_bind_info_record(&schema, &r, 101).unwrap();
+                let (sk, sv) = encode_sql_index_kv(&schema, &r, 101).unwrap();
+                let (tk, tv) = encode_time_index_kv(&schema, &r, 101).unwrap();
+                txn.insert(rk, rv).await.map_err(|e| (e, None))?;
+                txn.insert(sk, sv).await.map_err(|e| (e, None))?;
+                txn.insert(tk, tv).await.map_err(|e| (e, None))?;
+                Ok(((), txn))
+            }
+        })
+        .await
+        .expect("insert encoded record + indices");
+
+        let schema = BindInfoWriteSchema::resolve(
+            MYSQL_DB_ID,
+            Arc::new(bind_info_table_with_prefix(orig_prefix, db_prefix)),
+        )
+        .unwrap();
+        let (sql_start, sql_end) = sql_index_prefix_range(&schema, &long_orig).unwrap();
+        let pairs = raw_store.latest_pairs();
+        let sql_matches: Vec<(&Vec<u8>, &Vec<u8>)> = pairs.range(sql_start..sql_end).collect();
+        assert_eq!(sql_matches.len(), 1);
+        let (inserted_sql_key, inserted_sql_val) = sql_matches[0];
+        assert_eq!(inserted_sql_val.as_slice(), b"0");
+        assert!(matches!(
+            tc::decode_index_handle(inserted_sql_key, inserted_sql_val, 2).unwrap(),
+            Some(Handle::Int(IntHandle(101)))
+        ));
+
+        let truncated_row = BindInfoRow {
+            original_sql: long_orig[..long_orig.len().min(orig_prefix as usize)].to_owned(),
+            default_db: long_db[..long_db.len().min(db_prefix as usize)].to_owned(),
+            ..row.clone()
+        };
         let (expected_sql_key, expected_sql_val) =
             encode_sql_index_kv(&schema, &truncated_row, 101).unwrap();
-        assert_eq!(
-            inserted_sql_key, expected_sql_key,
-            "sql_index key must match byte-exact ({orig_prefix}, {db_prefix}) prefix truncation"
-        );
+        assert_eq!(inserted_sql_key, &expected_sql_key);
         assert_eq!(expected_sql_val.as_slice(), b"0");
         if orig_prefix == 700 {
-            assert!(
-                inserted_sql_key.len() < 950,
-                "fresh-cluster (700, 68) memcomparable key len should be ~903: len={}",
-                inserted_sql_key.len()
-            );
+            assert!(inserted_sql_key.len() < 950);
         } else {
-            assert!(
-                inserted_sql_key.len() > 1100,
-                "upgraded-cluster (1024, 1024) memcomparable key len should exceed 1100: len={}",
-                inserted_sql_key.len()
-            );
+            assert!(inserted_sql_key.len() > 1100);
         }
 
-        // Now UPDATE status at t2 > t1: old time_index key must be deleted and new one inserted!
-        let time_idx_prefix = tc::encode_table_index_prefix(BIND_INFO_TID, 2).0;
-        let time_idx_end = tc::encode_table_index_prefix(BIND_INFO_TID, 2)
-            .prefix_next()
-            .0;
-        let before_time_keys: Vec<Vec<u8>> = pairs
-            .keys()
-            .filter(|k| {
-                k.as_slice() >= time_idx_prefix.as_slice() && k.as_slice() < time_idx_end.as_slice()
-            })
-            .cloned()
-            .collect();
-        assert_eq!(before_time_keys.len(), 2);
-
-        let t2 = t0 + Duration::from_secs(15);
-        let ok = set_global_binding_status_in_storage(
-            &bind_store,
-            &domain.info_cache_arc(),
-            BINDING_STATUS_DISABLED,
-            &digest,
-            &move || t2,
+        // Verify time_index_lt_range matches the inserted row when cutoff > t1 and excludes when cutoff <= t1.
+        let (lt_s, lt_e) = time_index_lt_range(
+            &schema,
+            utc_timestamp3_from_system_time(t1 + Duration::from_secs(1)),
         )
-        .await
-        .expect("set disabled");
-        assert!(!ok, "Go v8.5.8 go-bug-kept always returns ok = false");
-
-        let after_pairs = raw_store.latest_pairs();
-        let after_time_keys: Vec<Vec<u8>> = after_pairs
-            .keys()
-            .filter(|k| {
-                k.as_slice() >= time_idx_prefix.as_slice() && k.as_slice() < time_idx_end.as_slice()
-            })
-            .cloned()
-            .collect();
-        assert_eq!(
-            after_time_keys.len(),
-            2,
-            "old time_index entry must be deleted on update (no orphan index keys)"
-        );
-        assert_ne!(before_time_keys, after_time_keys);
+        .unwrap();
+        assert_eq!(pairs.range(lt_s..lt_e).count(), 2);
 
         // Verify Domain::reload_bind_info decodes the RowCodec v1 record cleanly.
         domain.reload_bind_info().await.unwrap();
         let listed = domain.list_global_bindings();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].status, BINDING_STATUS_DISABLED);
         assert_eq!(listed[0].original_sql, long_orig);
         assert_eq!(listed[0].default_db, long_db);
+        assert_eq!(listed[0].update_time.microsecond() % 1000, 0);
     }
 }
 
@@ -774,18 +655,10 @@ async fn fail_closed_when_builtin_lock_row_missing() {
     let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let (raw_store, bind_store, domain) = setup_domain(700, 68, false, t0).await;
 
-    let spec = GlobalBindingSpec {
-        original_sql: "select * from `t` where `a` = ?".to_owned(),
-        bind_sql: "SELECT * FROM t WHERE a = 1".to_owned(),
-        default_db: "test".to_owned(),
-        status: BINDING_STATUS_ENABLED.to_owned(),
-        ..Default::default()
-    };
-    let err = create_global_binding_in_storage(
+    let err = run_pessimistic_bind_txn(
         &bind_store,
         &domain.info_cache_arc(),
-        &[spec],
-        &move || t0 + Duration::from_secs(5),
+        |_schema, txn| async { Ok(((), txn)) },
     )
     .await
     .unwrap_err();
@@ -793,20 +666,7 @@ async fn fail_closed_when_builtin_lock_row_missing() {
         err.to_string().contains("builtin_pseudo_sql_for_bind_lock"),
         "unexpected error: {err}"
     );
-    assert!(
-        raw_store.rollbacks.load(Ordering::SeqCst) >= 1,
-        "failed txn must roll back"
-    );
-
-    // Zero data rows written to mysql.bind_info.
-    let tbl_prefix = tc::gen_table_prefix(BIND_INFO_TID).0;
-    let tbl_end = tc::gen_table_prefix(BIND_INFO_TID).prefix_next().0;
-    let pairs = raw_store.latest_pairs();
-    let table_kvs = pairs
-        .keys()
-        .filter(|k| k.as_slice() >= tbl_prefix.as_slice() && k.as_slice() < tbl_end.as_slice())
-        .count();
-    assert_eq!(table_kvs, 0);
+    assert!(raw_store.rollbacks.load(Ordering::SeqCst) >= 1);
 }
 
 #[tokio::test]
@@ -815,178 +675,26 @@ async fn schema_change_pre_commit_rolls_back_and_retries() {
     let (raw_store, bind_store, domain) = setup_domain(700, 68, true, t0).await;
     raw_store.mutate_schema_once.store(true, Ordering::SeqCst);
 
-    let spec = GlobalBindingSpec {
-        original_sql: "select * from `t` where `id` = ?".to_owned(),
-        bind_sql: "SELECT /*+ USE_INDEX(t, PRIMARY) */ * FROM t WHERE id = 1".to_owned(),
-        default_db: "test".to_owned(),
-        status: BINDING_STATUS_ENABLED.to_owned(),
-        ..Default::default()
-    };
-    create_global_binding_in_storage(&bind_store, &domain.info_cache_arc(), &[spec], &move || {
-        t0 + Duration::from_secs(5)
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_cb = Arc::clone(&attempts);
+    run_pessimistic_bind_txn(&bind_store, &domain.info_cache_arc(), |schema, txn| {
+        let attempts_cb = Arc::clone(&attempts_cb);
+        async move {
+            let n = attempts_cb.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 2 {
+                assert_eq!(
+                    schema.tbl.comment, "ddl-updated",
+                    "retry must unmarshal TableInfo directly from latest meta JSON"
+                );
+            }
+            Ok(((), txn))
+        }
     })
     .await
     .expect("retry after pre-commit schema mismatch should succeed");
 
-    assert_eq!(
-        raw_store.rollbacks.load(Ordering::SeqCst),
-        1,
-        "attempt 1 must roll back on schema mismatch before attempt 2 succeeds"
-    );
-    domain.reload_bind_info().await.unwrap();
-    assert_eq!(domain.list_global_bindings().len(), 1);
-}
-
-#[tokio::test]
-async fn drop_set_status_go_bug_kept_and_owner_gated_gc_10_lease_cutoff() {
-    let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    let (raw_store, bind_store, domain) = setup_domain(700, 68, true, t0).await;
-    let lease = Duration::from_secs(3);
-    domain.set_bind_info_lease(Some(lease));
-
-    // Default is_bindinfo_owner() must be false per N11 §4.1.
-    assert!(!domain.is_bindinfo_owner());
-
-    // Empty sql_digests rejected matching Go DropGlobalBinding.
-    let err = domain.drop_global_binding(&[]).await.unwrap_err();
-    assert!(err.to_string().contains("sql digest is empty"), "{err}");
-
-    let orig_sql = "select * from `t` where `k` = ?".to_owned();
-    let digest = digest_normalized(&orig_sql).string().to_owned();
-    let spec = GlobalBindingSpec {
-        original_sql: orig_sql,
-        bind_sql: "SELECT /*+ USE_INDEX(t, idx_k) */ * FROM t WHERE k = 1".to_owned(),
-        default_db: "test".to_owned(),
-        status: BINDING_STATUS_ENABLED.to_owned(),
-        sql_digest: digest.clone(),
-        ..Default::default()
-    };
-    let t_create = t0 + Duration::from_secs(5);
-    create_global_binding_in_storage(&bind_store, &domain.info_cache_arc(), &[spec], &move || {
-        t_create
-    })
-    .await
-    .unwrap();
-
-    // Disable -> re-enable, both return Ok(false) (Go v8.5.8 go-bug-kept).
-    let t_dis = t0 + Duration::from_secs(10);
-    assert!(
-        !set_global_binding_status_in_storage(
-            &bind_store,
-            &domain.info_cache_arc(),
-            BINDING_STATUS_DISABLED,
-            &digest,
-            &move || t_dis,
-        )
-        .await
-        .unwrap()
-    );
-    let t_en = t0 + Duration::from_secs(15);
-    assert!(
-        !set_global_binding_status_in_storage(
-            &bind_store,
-            &domain.info_cache_arc(),
-            BINDING_STATUS_ENABLED,
-            &digest,
-            &move || t_en,
-        )
-        .await
-        .unwrap()
-    );
-
-    // Soft-delete at t_drop.
-    let t_drop = t0 + Duration::from_secs(20);
-    let deleted = drop_global_binding_in_storage(
-        &bind_store,
-        &domain.info_cache_arc(),
-        std::slice::from_ref(&digest),
-        &move || t_drop,
-    )
-    .await
-    .unwrap();
-    assert_eq!(deleted, 1);
-
-    domain.reload_bind_info().await.unwrap();
-    assert!(domain.list_global_bindings().is_empty());
-
-    // Non-owner Domain::gc_global_binding() must be a no-op (returns 0).
-    assert_eq!(domain.gc_global_binding().await.unwrap(), 0);
-
-    // Before 10 * lease (9 * 3s = 27s after t_drop): tombstone must NOT be physically deleted.
-    let t_before_cutoff = t_drop + lease * 9;
-    let gc_early =
-        gc_global_binding_in_storage(&bind_store, &domain.info_cache_arc(), lease, &move || {
-            t_before_cutoff
-        })
-        .await
-        .unwrap();
-    assert_eq!(gc_early, 0);
-
-    // After 10 * lease (11 * 3s = 33s after t_drop): tombstone + sql_index + time_index physically removed!
-    let t_after_cutoff = t_drop + lease * 11;
-    let gc_done =
-        gc_global_binding_in_storage(&bind_store, &domain.info_cache_arc(), lease, &move || {
-            t_after_cutoff
-        })
-        .await
-        .unwrap();
-    assert_eq!(gc_done, 1);
-
-    // Only the builtin lock row's 3 KVs (record + sql_index + time_index) remain in mysql.bind_info.
-    let tbl_prefix = tc::gen_table_prefix(BIND_INFO_TID).0;
-    let tbl_end = tc::gen_table_prefix(BIND_INFO_TID).prefix_next().0;
-    let pairs = raw_store.latest_pairs();
-    let remaining: Vec<&Vec<u8>> = pairs
-        .keys()
-        .filter(|k| k.as_slice() >= tbl_prefix.as_slice() && k.as_slice() < tbl_end.as_slice())
-        .collect();
-    assert_eq!(
-        remaining.len(),
-        3,
-        "only builtin lock row's record + sql_index + time_index should remain after GC"
-    );
-
-    // Enable owner predicate on Domain and verify Domain::gc_global_binding invokes GC path.
-    domain.set_bindinfo_owner_fn(Some(Arc::new(|| true)));
-    assert!(domain.is_bindinfo_owner());
-    assert_eq!(domain.gc_global_binding().await.unwrap(), 0);
-}
-
-#[tokio::test]
-async fn invalid_binding_cache_drop_and_flush_closed_loop() {
-    let t0 = SystemTime::now() - Duration::from_secs(60);
-    let (_raw_store, _bind_store, domain) = setup_domain(700, 68, true, t0).await;
-
-    let orig_sql = "select * from `t` where `z` = ?".to_owned();
-    let digest = digest_normalized(&orig_sql).string().to_owned();
-    let spec = GlobalBindingSpec {
-        original_sql: orig_sql,
-        bind_sql: "SELECT /*+ USE_INDEX(t, idx_dropped) */ * FROM t WHERE z = 1".to_owned(),
-        default_db: "test".to_owned(),
-        status: BINDING_STATUS_ENABLED.to_owned(),
-        sql_digest: digest.clone(),
-        ..Default::default()
-    };
-    // Create via Domain API directly (uses SystemTime::now() and reloads cache).
-    domain.create_global_binding(&[spec]).await.unwrap();
-    let active = domain.list_global_bindings();
-    assert_eq!(active.len(), 1);
-    let entry = Arc::clone(&active[0]);
-
-    // Enqueue via DomainAccessor (exact path planner/src/optimize.rs calls on binding failure).
-    DomainAccessor::add_invalid_global_binding(domain.as_ref(), entry);
-    assert_eq!(domain.invalid_global_bindings().len(), 1);
-
-    // Ensure SystemTime::now() advances past create_time's millisecond boundary for `update_time < now`.
-    tokio::time::sleep(Duration::from_millis(5)).await;
-
-    // FlushGlobalBindings drains invalid queue, soft-deletes in storage, and reloads cache.
-    domain.flush_global_bindings().await.unwrap();
-    assert!(domain.invalid_global_bindings().is_empty());
-    assert!(
-        domain.list_global_bindings().is_empty(),
-        "soft-deleted invalid binding must vanish from cache after flush"
-    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(raw_store.rollbacks.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -1007,6 +715,17 @@ fn schema_validation_rejects_unsupported_shapes() {
     // Sharded row ID rejected.
     let mut tbl = bind_info_table_with_prefix(700, 68);
     tbl.shard_row_id_bits = 4;
+    assert!(BindInfoWriteSchema::resolve(MYSQL_DB_ID, Arc::new(tbl)).is_err());
+
+    // Global secondary index rejected.
+    let mut tbl = bind_info_table_with_prefix(700, 68);
+    let mut idx0 = (**tbl.indices.as_ref().unwrap().first().unwrap()).clone();
+    idx0.global = true;
+    tbl.indices.as_mut().unwrap()[0] = Arc::new(idx0);
+    assert!(BindInfoWriteSchema::resolve(MYSQL_DB_ID, Arc::new(tbl)).is_err());
+
+    // Unsupported prefix length rejected.
+    let tbl = bind_info_table_with_prefix(0, 68);
     assert!(BindInfoWriteSchema::resolve(MYSQL_DB_ID, Arc::new(tbl)).is_err());
 
     // Unexpected 3rd public index rejected.

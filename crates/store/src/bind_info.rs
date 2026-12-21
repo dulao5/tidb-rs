@@ -1,9 +1,10 @@
-//! Control-plane TiKV backend for `mysql.bind_info` pessimistic writes (`D13.2` Slice 4,
+//! Control-plane TiKV backend for `mysql.bind_info` pessimistic writes (`D13.2` Slice 4a,
 //! Decision 1B, `specs/D13.2-sql-binding/spec.md` §1.4).
 //!
-//! Implements [`BindInfoStore`] and [`BindInfoWriteTxn`] directly over
-//! `Arc<tikv_client::TransactionClient>` (leaving `TikvTxn` read-only) with 100% async I/O
-//! (no `block_on`):
+//! Defines [`BindInfoTxnError`], [`BindInfoWriteTxn`], [`BindInfoStore`] and implements
+//! [`TikvBindInfoStore`] directly over `Arc<tikv_client::TransactionClient>` (following the
+//! [`crate::cached_table::TikvTableCacheMetaStore`] pattern and leaving `TikvTxn` read-only)
+//! with 100% async I/O (zero `block_on`):
 //! - TiKV pessimistic transactions (`begin_with_options(TransactionOptions::new_pessimistic())`)
 //!   with `InternalTxnBindInfo` wire request source.
 //! - Post-lock fresh PD TSO (`current_timestamp()`) current-read snapshots (`ts_r > commit_ts`).
@@ -16,18 +17,18 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
-use poc_kv::is_write_conflict;
 use tidb_base::Error;
-use tidb_domain::bind_info_write::{BindInfoStore, BindInfoTxnError, BindInfoWriteTxn};
+use tidb_codec::{encode_bytes, encode_uint};
+use tidb_infoschema::meta::{db_key_of, table_key_of};
 use tidb_kv::context::RequestSource;
 use tidb_kv::option::InternalTxnBindInfo;
-use tidb_meta::keys;
-use tidb_store::copr::tikv::get_request_source;
 use tidb_systable::autoid::{IdAccessor, RowIdAllocator};
 use tikv_client::metrics::BackoffType;
 use tikv_client::{
     Backoff, CheckLevel, RetryOptions, Timestamp, TransactionClient, TransactionOptions,
 };
+
+use crate::copr::tikv::get_request_source;
 
 /// Default backoff budget for control-plane `mysql.bind_info` region/lock resolution (ms).
 const BIND_INFO_BACKOFF_BUDGET_MS: u64 = 20_000;
@@ -35,6 +36,116 @@ const BIND_INFO_BACKOFF_BUDGET_MS: u64 = 20_000;
 const BIND_INFO_SCAN_BATCH_SIZE: u32 = 1024;
 /// Retry limit for optimistic meta row-ID counter transactions (`kv.RunInNewTxn` default 100).
 const META_TXN_RETRIES: usize = 100;
+/// Meta hash-data key type tag (`structure.HashData = 'h'`, matching `TxStructure.encodeHashDataKey`).
+const META_HASH_DATA_FLAG: u64 = b'h' as u64;
+
+/// Error classification returned by [`BindInfoStore`] / [`BindInfoWriteTxn`].
+#[derive(Debug)]
+pub enum BindInfoTxnError {
+    /// Retryable conflict or schema change: caller rolls back and retries the whole txn.
+    Retryable(Error),
+    /// TiKV pessimistic lock wait timeout: caller rolls back and surfaces error immediately.
+    LockWaitTimeout(Error),
+    /// Non-retryable storage or invariant error: caller rolls back and surfaces error immediately.
+    Fatal(Error),
+}
+
+impl BindInfoTxnError {
+    // glue: unwrap inner tidb_base::Error
+    pub fn into_error(self) -> Error {
+        match self {
+            Self::Retryable(e) | Self::LockWaitTimeout(e) | Self::Fatal(e) => e,
+        }
+    }
+}
+
+/// One control-plane pessimistic transaction against `mysql.bind_info`.
+///
+/// Implemented in production by [`TikvBindInfoStore`] over `Arc<tikv_client::TransactionClient>`
+/// (leaving `TikvTxn` read-only) and by in-process mock stores in unit/integration tests.
+#[async_trait]
+pub trait BindInfoWriteTxn: Send {
+    /// Acquires TiKV pessimistic row locks on `keys`, advancing the transaction's `for_update_ts`.
+    async fn lock_keys(&mut self, keys: Vec<Vec<u8>>) -> Result<(), BindInfoTxnError>;
+
+    /// Acquires a fresh PD TSO `ts_r` AFTER [`Self::lock_keys`] succeeds so all subsequent
+    /// [`Self::current_read_scan`] and [`Self::current_read_get`] calls observe a consistent
+    /// post-lock snapshot `ts_r > commit_ts(prior_lock_holder)` (even under Async Commit / 1PC).
+    async fn refresh_current_read_ts(&mut self) -> Result<(), BindInfoTxnError>;
+
+    /// Scans `[start, end)` at the latest current-read snapshot (`ts_r`).
+    async fn current_read_scan(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, BindInfoTxnError>;
+
+    /// Point-reads `key` at the latest current-read snapshot (`ts_r`).
+    async fn current_read_get(&mut self, key: Vec<u8>)
+    -> Result<Option<Vec<u8>>, BindInfoTxnError>;
+
+    /// Buffers a `PUT` mutation in the pessimistic transaction.
+    async fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), BindInfoTxnError>;
+
+    /// Buffers an `INSERT` (`presume_not_exists`) mutation in the pessimistic transaction.
+    async fn insert(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), BindInfoTxnError>;
+
+    /// Buffers a `DELETE` mutation in the pessimistic transaction.
+    async fn delete(&mut self, key: Vec<u8>) -> Result<(), BindInfoTxnError>;
+
+    /// Verifies right before commit that `mysql.bind_info`'s meta `TableInfo` JSON at a fresh TSO
+    /// still matches `expected_json`, returning `Err(BindInfoTxnError::Retryable(_))` on mismatch.
+    async fn verify_table_info_unchanged(
+        &mut self,
+        db_id: i64,
+        table_id: i64,
+        expected_json: &[u8],
+    ) -> Result<(), BindInfoTxnError>;
+
+    /// Commits the pessimistic transaction (rolling back determinate failures and releasing locks).
+    async fn commit(self: Box<Self>) -> Result<(), BindInfoTxnError>;
+
+    /// Explicitly rolls back the pessimistic transaction and releases all locks.
+    async fn rollback(self: Box<Self>);
+}
+
+/// Control-plane storage backend for `mysql.bind_info` pessimistic writes and `_tidb_rowid`
+/// meta allocation (`specs/D13.2-sql-binding/spec.md` §1.4.2).
+#[async_trait]
+pub trait BindInfoStore: Send + Sync {
+    /// Loads the raw meta `TableInfo` JSON for `mysql.bind_info` (returns `Ok(None)` in unit-test
+    /// mocks that do not store meta JSON in KV).
+    async fn load_table_info_raw(
+        &self,
+        db_id: i64,
+        table_id: i64,
+    ) -> Result<Option<Vec<u8>>, Error>;
+
+    /// Starts a new TiKV pessimistic transaction (`TransactionOptions::new_pessimistic()`).
+    async fn begin_pessimistic(&self) -> Result<Box<dyn BindInfoWriteTxn>, BindInfoTxnError>;
+
+    /// Allocates `count` consecutive signed `_tidb_rowid` values `(min, max]` via
+    /// `tidb-systable::autoid::RowIdAllocator` over the shared `m/DB:<db_id>/TID:<table_id>`
+    /// meta counter (never overlapping Go TiDB allocations).
+    async fn alloc_row_ids(
+        &self,
+        db_id: i64,
+        table_id: i64,
+        count: u64,
+        auto_id_cache: i64,
+        table_version: u16,
+    ) -> Result<(i64, i64), Error>;
+}
+
+// glue: encode TiDB meta hash-data key matching `TxStructure.encodeHashDataKey` with prefix `m`
+pub fn encode_meta_hash_data_key(key: &[u8], field: &[u8]) -> Vec<u8> {
+    let mut ek = Vec::with_capacity(1 + key.len() + field.len() + 24);
+    ek.push(b'm');
+    encode_bytes(&mut ek, key);
+    encode_uint(&mut ek, META_HASH_DATA_FLAG);
+    encode_bytes(&mut ek, field);
+    ek
+}
 
 // glue: wire request_source matching Go kv.WithInternalSourceType(ctx, kv.InternalTxnBindInfo)
 fn bind_info_wire_request_source() -> String {
@@ -44,6 +155,16 @@ fn bind_info_wire_request_source() -> String {
         ..Default::default()
     };
     get_request_source(&src)
+}
+
+// glue: detect TiKV write-conflict error for optimistic meta counter retries
+fn is_write_conflict(err: &tikv_client::Error) -> bool {
+    match err {
+        tikv_client::Error::KeyError(k) => k.conflict.is_some(),
+        tikv_client::Error::MultipleKeyErrors(list) => list.iter().any(is_write_conflict),
+        tikv_client::Error::PessimisticLockError { inner, .. } => is_write_conflict(inner),
+        _ => false,
+    }
 }
 
 // glue: classify tikv_client::Error into BindInfoTxnError
@@ -234,7 +355,7 @@ impl BindInfoWriteTxn for TikvBindInfoWriteTxn {
             .await
             .map_err(classify_tikv_err)?;
         let mut snap = self.client.snapshot(ts, self.snapshot_options());
-        let key = keys::hash_data_key(&keys::db_key(db_id), &keys::table_key(table_id));
+        let key = encode_meta_hash_data_key(&db_key_of(db_id), &table_key_of(table_id));
         let now = snap.get(key).await.map_err(classify_tikv_err)?;
         if now.as_deref() != Some(expected_json) {
             return Err(BindInfoTxnError::Retryable(tidb_base::errors::new(
@@ -282,7 +403,7 @@ impl BindInfoStore for TikvBindInfoStore {
             .await
             .map_err(|e| tidb_base::errors::new(e.to_string()))?;
         let mut snap = self.client.snapshot(ts, self.snapshot_options());
-        let key = keys::hash_data_key(&keys::db_key(db_id), &keys::table_key(table_id));
+        let key = encode_meta_hash_data_key(&db_key_of(db_id), &table_key_of(table_id));
         snap.get(key)
             .await
             .map_err(|e| tidb_base::errors::new(e.to_string()))
@@ -348,7 +469,7 @@ impl BindInfoStore for TikvBindInfoStore {
         // Refill path: run an async optimistic meta transaction on `m/DB:<db_id>/TID:<table_id>`
         // (matching Go `meta.AutoIDAccessor.Inc`, zero `block_on` calls).
         let meta_key =
-            keys::hash_data_key(&keys::db_key(db_id), format!("TID:{table_id}").as_bytes());
+            encode_meta_hash_data_key(&db_key_of(db_id), format!("TID:{table_id}").as_bytes());
         let mut last_err: Option<tikv_client::Error> = None;
         for _ in 0..META_TXN_RETRIES {
             let mut txn = self
@@ -361,10 +482,13 @@ impl BindInfoStore for TikvBindInfoStore {
                 .await
                 .map_err(|e| tidb_base::errors::new(e.to_string()))?;
             let mut val: i64 = match &old {
-                Some(v) => std::str::from_utf8(v)
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .ok_or_else(|| tidb_base::errors::new("bad row-ID counter"))?,
+                Some(v) => match std::str::from_utf8(v).ok().and_then(|s| s.parse().ok()) {
+                    Some(n) => n,
+                    None => {
+                        let _ = txn.rollback().await;
+                        return Err(tidb_base::errors::new("bad row-ID counter"));
+                    }
+                },
                 None => 0,
             };
 
@@ -422,5 +546,72 @@ impl BindInfoStore for TikvBindInfoStore {
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| "row-ID meta allocation retries exhausted".to_owned()),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use tidb_infoschema::structure::new_structure;
+    use tidb_kv::key::Key;
+    use tidb_kv::kv::{
+        BatchGetOption, BatchGetter, GetOption, Getter, Iterator as KvIterator, KvFuture,
+        OptionValue, Retriever, Snapshot, ValueEntry,
+    };
+
+    struct EmptySnap;
+    impl Getter for EmptySnap {
+        fn get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a Key,
+            _: &'a [GetOption],
+        ) -> KvFuture<'a, ValueEntry> {
+            Box::pin(async { Err(tidb_kv::error::ErrNotExist.clone()) })
+        }
+    }
+    impl BatchGetter for EmptySnap {
+        fn batch_get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a [Key],
+            _: &'a [BatchGetOption],
+        ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+            Box::pin(async { Ok(HashMap::new()) })
+        }
+    }
+    impl Retriever for EmptySnap {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            _: &'f Key,
+            _: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            unimplemented!()
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            _: &'f Key,
+            _: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            unimplemented!()
+        }
+    }
+    impl Snapshot for EmptySnap {
+        fn set_option(&self, _: isize, _: OptionValue) {}
+    }
+
+    #[test]
+    fn meta_hash_data_key_matches_tx_structure() {
+        let _ = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+        let s = new_structure(Arc::new(EmptySnap), b"m");
+        assert_eq!(
+            encode_meta_hash_data_key(&db_key_of(1), &table_key_of(42)),
+            s.encode_hash_data_key(&db_key_of(1), &table_key_of(42)),
+        );
+        assert_eq!(
+            encode_meta_hash_data_key(&db_key_of(1), b"TID:42"),
+            s.encode_hash_data_key(&db_key_of(1), b"TID:42"),
+        );
     }
 }
