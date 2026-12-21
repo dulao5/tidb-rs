@@ -19,8 +19,9 @@ use tokio::runtime::Handle;
 use crate::plancodec::codec;
 use collector::ProcessCpuTimeUpdater;
 use reporter::{
-    DataSinkRegisterer, RemoteTopSqlReporter, TopSqlPubSubService, TopSqlReporter,
-    new_remote_top_sql_reporter, new_top_sql_pub_sub_service,
+    DataSinkRegisterer, RemoteTopSqlReporter, SingleTargetDataSink, TopSqlPubSubService,
+    TopSqlReporter, new_remote_top_sql_reporter, new_single_target_data_sink,
+    new_top_sql_pub_sub_service,
 };
 
 /// Maximum byte length for registered normalized SQL text (Go `MaxSQLTextSize = 4 * 1024`).
@@ -33,12 +34,13 @@ pub const MAX_BINARY_PLAN_SIZE: usize = 2 * 1024;
 struct GlobalTopSql {
     default_reporter: Arc<RemoteTopSqlReporter>,
     active_reporter: RwLock<Arc<dyn TopSqlReporter>>,
+    single_target_data_sink: Arc<SingleTargetDataSink>,
 }
 
 static GLOBAL_TOP_SQL: LazyLock<GlobalTopSql> = LazyLock::new(init_global_top_sql);
 
-/// Package init equivalent: initializes the global [`RemoteTopSqlReporter`] wired to
-/// `plancodec::decode_normalized_plan` and `plancodec::compress`.
+/// Package init equivalent: initializes the global [`RemoteTopSqlReporter`] (wired to
+/// `plancodec::decode_normalized_plan` and `plancodec::compress`) and [`SingleTargetDataSink`].
 // go: init L2 (Rust uses LazyLock instead of Go package init)
 fn init_global_top_sql() -> GlobalTopSql {
     let decode_plan = Arc::new(|encoded: &str| {
@@ -48,10 +50,13 @@ fn init_global_top_sql() -> GlobalTopSql {
     });
     let compress_plan = Arc::new(codec::compress);
     let remote_reporter = new_remote_top_sql_reporter(decode_plan, compress_plan);
+    let single_target_data_sink =
+        new_single_target_data_sink(Arc::clone(&remote_reporter) as Arc<dyn DataSinkRegisterer>);
     let active: Arc<dyn TopSqlReporter> = Arc::clone(&remote_reporter) as _;
     GlobalTopSql {
         default_reporter: remote_reporter,
         active_reporter: RwLock::new(active),
+        single_target_data_sink,
     }
 }
 
@@ -60,27 +65,30 @@ fn active_reporter() -> Arc<dyn TopSqlReporter> {
     Arc::clone(&GLOBAL_TOP_SQL.active_reporter.read())
 }
 
-/// SetupTopSQL sets up the Top SQL reporter and stmtstats aggregator on the current Tokio
-/// runtime (`Handle::try_current`). Production callers should prefer [`setup_top_sql_on`]
-/// with `ControlRuntime`.
+/// SetupTopSQL sets up the Top SQL reporter, legacy single-target sink, and stmtstats aggregator
+/// on the current Tokio runtime (`Handle::try_current`). Production callers should prefer
+/// [`setup_top_sql_on`] with `ControlRuntime`.
 // go: SetupTopSQL L2 (delegates to ControlRuntime-capable setup_top_sql_on when a Tokio runtime is active)
 pub fn setup_top_sql(updater: Option<Arc<dyn ProcessCpuTimeUpdater>>) {
     let reporter = active_reporter();
     reporter.bind_process_cpu_time_updater(updater);
     reporter.start();
+    GLOBAL_TOP_SQL.single_target_data_sink.start();
 
     let stmt_collector: Arc<dyn stmtstats::Collector> = reporter;
     stmtstats::register_collector(stmt_collector);
     stmtstats::setup_aggregator();
 }
 
-/// Sets up Top SQL background tasks (`RemoteTopSqlReporter`, `SqlCpuCollector`,
-/// and `stmtstats::Aggregator`) on an explicit Tokio runtime handle (`ControlRuntime`).
+/// Sets up all Top SQL background tasks (`RemoteTopSqlReporter`, `SqlCpuCollector`,
+/// `SingleTargetDataSink`, and `stmtstats::Aggregator`) on an explicit Tokio runtime handle
+/// (`ControlRuntime`).
 // glue: ControlRuntime entrypoint for SetupTopSQL
 pub fn setup_top_sql_on(handle: &Handle, updater: Option<Arc<dyn ProcessCpuTimeUpdater>>) {
     let reporter = active_reporter();
     reporter.bind_process_cpu_time_updater(updater);
     reporter.start_on(handle);
+    GLOBAL_TOP_SQL.single_target_data_sink.start_on(handle);
 
     let stmt_collector: Arc<dyn stmtstats::Collector> = reporter;
     stmtstats::register_collector(stmt_collector);
@@ -108,9 +116,10 @@ pub fn register_pub_sub_server() -> TopSqlPubSubService {
     new_top_sql_pub_sub_service(global_data_sink_registerer())
 }
 
-/// Close stops the global Top SQL reporter and stmtstats aggregator.
+/// Close stops the single-target data sink, global Top SQL reporter, and stmtstats aggregator.
 // go: Close L1
 pub fn close() {
+    GLOBAL_TOP_SQL.single_target_data_sink.close();
     active_reporter().close();
     stmtstats::close_aggregator();
 }
@@ -118,6 +127,7 @@ pub fn close() {
 /// Async counterpart to [`close`] awaiting full background worker shutdown.
 // glue: async shutdown helper for server teardown
 pub async fn close_async() {
+    GLOBAL_TOP_SQL.single_target_data_sink.close_async().await;
     GLOBAL_TOP_SQL.default_reporter.close_async().await;
     stmtstats::close_aggregator_async().await;
 }
