@@ -1016,6 +1016,7 @@ impl AdminStmt {
                 }
             }
             AdminStmtType::AdminShowBDRRole => out.push_str("SHOW BDR ROLE"),
+            AdminStmtType::AdminReloadBindings => out.push_str("RELOAD BINDINGS"),
         }
         Ok(())
     }
@@ -2598,6 +2599,19 @@ mod raw_restore_tests {
                 "expected parse error for `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn parse_and_restore_admin_reload_bindings_matches_go() {
+        let out = parse("ADMIN RELOAD BINDINGS", &ParseOptions::default()).unwrap();
+        assert_eq!(out.stmts.len(), 1);
+        match &out.stmts[0] {
+            ast::Stmt::Admin(a) => assert_eq!(a.tp, ast::AdminStmtType::AdminReloadBindings),
+            other => panic!("expected Admin(AdminReloadBindings), got {other:?}"),
+        }
+        let mut restored = String::new();
+        out.stmts[0].restore(&mut restored).unwrap();
+        assert_eq!(restored, "ADMIN RELOAD BINDINGS");
     }
 
     #[test]

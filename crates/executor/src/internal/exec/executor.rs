@@ -220,6 +220,12 @@ pub trait Executor: Send {
     fn as_ddl_mut(&mut self) -> Option<&mut crate::ddl::DDLExec> {
         None
     }
+    /// Returns `true` for [`crate::bind::SQLBindExec`] so `ExecStmt::handle_no_delay`
+    /// classifies it as a non-DML statement (allowed inside pessimistic transactions).
+    // glue: M-IFACE (type assertion to *SQLBindExec)
+    fn is_sql_bind(&self) -> bool {
+        false
+    }
     /// Go's type assertions `e.(*aggregate.HashAggExec)` / `e.(*aggregate.StreamAggExec)` in
     /// `aggExecutorTreeInputEmpty` (`M-IFACE`, D12.6): an aggregation executor returns its
     /// `IsChildReturnEmpty`.

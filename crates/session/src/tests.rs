@@ -10996,3 +10996,197 @@ fn d161_process_info_slot_concurrent_in_place_and_cow_stress() {
     let total_reads: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
     assert!(total_reads > 0);
 }
+
+/// D13.2 Slice 3 (Decision 3A): `ADMIN RELOAD BINDINGS` refreshes `Domain::bind_info_cache()`
+/// on demand without requiring `SuperPriv` (Go `planbuilder.go:1728-1729`) and executes cleanly
+/// both in autocommit mode and inside a `BEGIN PESSIMISTIC` transaction.
+#[tokio::test]
+async fn d132_s3_admin_reload_bindings_reloads_cache_without_super_priv_and_in_pessimistic_txn() {
+    use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_privilege::{Handle as PrivHandle, MySQLPrivilege, UserPrivileges, UserRecord};
+    use tidb_types::field_type::new_field_type;
+
+    let store = MockStore::new(10);
+    let domain = Arc::new(tidb_domain::new_domain(
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>
+    ));
+
+    // Build an InfoSchema containing both `test.sbtest1` and `mysql.bind_info` (tid=101).
+    let bind_cols: Vec<Arc<ColumnInfo>> = [
+        ("original_sql", tidb_base::mysql::TypeBlob),
+        ("bind_sql", tidb_base::mysql::TypeBlob),
+        ("default_db", tidb_base::mysql::TypeBlob),
+        ("status", tidb_base::mysql::TypeBlob),
+        ("create_time", tidb_base::mysql::TypeTimestamp),
+        ("update_time", tidb_base::mysql::TypeTimestamp),
+        ("charset", tidb_base::mysql::TypeBlob),
+        ("collation", tidb_base::mysql::TypeBlob),
+        ("source", tidb_base::mysql::TypeVarchar),
+        ("sql_digest", tidb_base::mysql::TypeVarchar),
+        ("plan_digest", tidb_base::mysql::TypeVarchar),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (name, tp))| {
+        Arc::new(ColumnInfo {
+            id: (i + 1) as i64,
+            name: CIStr::new(name),
+            offset: i as isize,
+            field_type: new_field_type(tp),
+            state: StatePublic,
+            ..Default::default()
+        })
+    })
+    .collect();
+    let bind_tbl = Arc::new(TableInfo {
+        id: 101,
+        name: CIStr::new("bind_info"),
+        columns: Some(bind_cols),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let mut mysql_db = DBInfo {
+        id: 2,
+        name: CIStr::new("mysql"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    mysql_db.deprecated.tables = Some(vec![bind_tbl]);
+
+    let sb_col = Arc::new(ColumnInfo {
+        id: 1,
+        name: CIStr::new("id"),
+        offset: 0,
+        field_type: new_field_type(tidb_base::mysql::TypeLonglong),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let sb_tbl = Arc::new(TableInfo {
+        id: 200,
+        name: CIStr::new("t_bind"),
+        columns: Some(vec![sb_col]),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let mut test_db = DBInfo {
+        id: 3,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    test_db.deprecated.tables = Some(vec![sb_tbl]);
+
+    let mut is_builder =
+        tidb_infoschema::new_builder(None, None, tidb_infoschema::infoschema_v2::new_data());
+    is_builder
+        .init_with_db_infos(vec![mysql_db, test_db], Vec::new(), Vec::new(), 1)
+        .await
+        .unwrap();
+    let is: tidb_executor::glue::InfoSchemaRef = Arc::new(is_builder.build(u64::MAX).await);
+    domain.info_cache().insert(Arc::clone(&is), 0);
+
+    // Seed initial empty bind_info snapshot on Domain.
+    domain.reload_bind_info().await.unwrap();
+    assert_eq!(domain.bind_info_cache().load().enabled_count(), 0);
+
+    // Unprivileged user (SELECT on `test`, NO SuperPriv).
+    let mut priv_snap = MySQLPrivilege::new();
+    priv_snap.add_user(UserRecord::new(
+        "%",
+        "non_super",
+        tidb_base::mysql::SelectPriv,
+    ));
+    let priv_handle = Arc::new(PrivHandle::new(priv_snap));
+
+    let mut s = session(&store);
+    s.set_domain(Some(Arc::clone(&domain)));
+    s.set_domain_info_schema(Arc::clone(&is));
+    s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+        "non_super",
+        "%",
+        priv_handle,
+    ))));
+    s.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "non_super".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    s.vars_mut().current_db = "test".to_owned();
+
+    // Insert a new global binding directly into MockStore's `mysql.bind_info` KV space.
+    let (orig, dig) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t_bind` WHERE `id` = 1");
+    let ts = tidb_types::time::new_time(
+        tidb_types::time::from_date(2026, 4, 1, 12, 0, 0, 0),
+        tidb_base::mysql::TypeTimestamp,
+        3,
+    );
+    let col_ids: Vec<i64> = (1..=11).collect();
+    let row_vals = vec![
+        tidb_types::datum::new_string_datum(orig),
+        tidb_types::datum::new_string_datum(
+            "SELECT /*+ MAX_EXECUTION_TIME(1500) */ * FROM `test`.`t_bind` WHERE `id` = 1"
+                .to_owned(),
+        ),
+        tidb_types::datum::new_string_datum("test".to_owned()),
+        tidb_types::datum::new_string_datum("enabled".to_owned()),
+        tidb_types::datum::new_time_datum(ts),
+        tidb_types::datum::new_time_datum(ts),
+        tidb_types::datum::new_string_datum("utf8mb4".to_owned()),
+        tidb_types::datum::new_string_datum("utf8mb4_bin".to_owned()),
+        tidb_types::datum::new_string_datum("manual".to_owned()),
+        tidb_types::datum::new_string_datum(dig.string().to_owned()),
+        tidb_types::datum::new_string_datum(String::new()),
+    ];
+    let key = tidb_tablecodec::encode_row_key_with_handle(
+        101,
+        &tidb_kv::Handle::Int(tidb_kv::key::IntHandle(1)),
+    );
+    let mut enc = tidb_tablecodec::rowcodec::Encoder::default();
+    let val = enc
+        .encode(
+            Some(&tidb_base::gostd::time::utc()),
+            &col_ids,
+            &row_vals,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+    store.rows.lock().insert(key.0, val);
+
+    // Before ADMIN RELOAD BINDINGS: cache still has 0 bindings.
+    assert_eq!(domain.bind_info_cache().load().enabled_count(), 0);
+
+    // 1. Autocommit `ADMIN RELOAD BINDINGS` as non-SUPER user succeeds and refreshes cache.
+    let rs = s
+        .execute_stmt(parse("ADMIN RELOAD BINDINGS"), "ADMIN RELOAD BINDINGS")
+        .await
+        .expect("ADMIN RELOAD BINDINGS must succeed without SuperPriv");
+    assert!(rs.is_none());
+    assert_eq!(domain.bind_info_cache().load().enabled_count(), 1);
+
+    // Next query immediately matches the newly reloaded global binding.
+    let explain_sql = "EXPLAIN SELECT * FROM t_bind WHERE id = 42";
+    let rs = s
+        .execute_stmt(parse(explain_sql), explain_sql)
+        .await
+        .unwrap()
+        .expect("EXPLAIN rows");
+    rs.close(&mut s).await.unwrap();
+    assert!(
+        s.vars().found_in_binding,
+        "EXPLAIN after ADMIN RELOAD BINDINGS must match the newly reloaded binding"
+    );
+
+    // 2. Also succeeds inside a `BEGIN PESSIMISTIC` transaction (not misclassified as DML).
+    s.execute_stmt(parse("BEGIN PESSIMISTIC"), "BEGIN PESSIMISTIC")
+        .await
+        .unwrap();
+    let rs_txn = s
+        .execute_stmt(parse("ADMIN RELOAD BINDINGS"), "ADMIN RELOAD BINDINGS")
+        .await
+        .expect("ADMIN RELOAD BINDINGS must succeed inside BEGIN PESSIMISTIC");
+    assert!(rs_txn.is_none());
+    s.execute_stmt(parse("ROLLBACK"), "ROLLBACK").await.unwrap();
+}

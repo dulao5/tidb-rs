@@ -891,7 +891,8 @@ impl ExecStmt {
                 || to_check.as_set_mut().is_some()
                 || to_check.as_prepare_mut().is_some()
                 || to_check.as_deallocate_mut().is_some()
-                || to_check.as_ddl_mut().is_some();
+                || to_check.as_ddl_mut().is_some()
+                || to_check.is_sql_bind();
             if is_pessimistic && !is_non_dml {
                 // a.handlePessimisticDML(ctx, toCheck): the write path.
                 return (

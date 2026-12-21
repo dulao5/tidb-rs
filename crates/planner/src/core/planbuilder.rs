@@ -3360,7 +3360,8 @@ impl<'ast> PlanBuilder<'ast> {
         admin: &tidb_parser::ast::AdminStmt,
     ) -> Result<PhysicalPlanRef, Error> {
         use crate::core::common_plans::{
-            AdminShowBDRRole, ShowDDL, ShowDDLJobQueries, ShowDDLJobQueriesWithRange, ShowSlow,
+            AdminShowBDRRole, SQLBindOpType, SQLBindPlan, ShowDDL, ShowDDLJobQueries,
+            ShowDDLJobQueriesWithRange, ShowSlow,
         };
         use crate::core::logical_plan_builder::append_visit_info;
         use crate::physicalop::new_base_physical_plan;
@@ -3420,6 +3421,16 @@ impl<'ast> PlanBuilder<'ast> {
                     output_names,
                     show_slow,
                 })
+            }
+            A::AdminReloadBindings => {
+                // Match Go `PlanBuilder.buildAdmin` (`planbuilder.go:1728-1729`): returns early
+                // before `appendVisitInfo(..., mysql.SuperPriv, ...)`, requiring no SuperPriv.
+                return Ok(Arc::new(SQLBindPlan {
+                    base: new_base_physical_plan(ctx, "", 0),
+                    schema: tidb_expression::Schema::default(),
+                    output_names: Vec::new(),
+                    sql_bind_op: SQLBindOpType::OpReloadBindings,
+                }));
             }
             A::AdminShowDDLJobs => {
                 return Err(tidb_base::errors::new(
