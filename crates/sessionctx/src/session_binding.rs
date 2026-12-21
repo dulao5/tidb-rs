@@ -50,3 +50,14 @@ pub trait SessionBindingStore: Debug + Send + Sync {
     // glue: Any downcast for concrete SessionBindingHandle
     fn as_any(&self) -> &dyn Any;
 }
+
+/// Prefetched statement-summary payload for `CREATE [GLOBAL|SESSION] BINDING FROM HISTORY USING
+/// PLAN DIGEST ...` (`D13.2` Slice 6), populated asynchronously in `tidb-session` before planning.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HistoryBindableStmt {
+    pub schema: String,
+    pub query: String,
+    pub plan_hint: String,
+    pub charset: String,
+    pub collation: String,
+}

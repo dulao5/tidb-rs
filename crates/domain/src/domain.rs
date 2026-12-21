@@ -2554,6 +2554,130 @@ impl Domain {
         self.reload_bind_info().await
     }
 
+    /// Loads `mysql.capture_plan_baselines_blacklist` from TiKV and builds a [`crate::CaptureFilter`]
+    /// (`D13.2 S6`, Go `globalBindingHandle.extractCaptureFilterFromStorage`).
+    // go: pkg/bindinfo/capture.go globalBindingHandle.extractCaptureFilterFromStorage L1
+    pub async fn extract_capture_filter_from_storage(&self) -> crate::CaptureFilter {
+        let policy = self.meta_read_policy();
+        match crate::load_capture_blacklist_rows(&self.store, &self.info_cache, &policy).await {
+            Ok(rows) => crate::extract_capture_filter_from_rows(&rows),
+            Err(err) => {
+                tidb_base::log_warn!(
+                    "failed to load mysql.capture_plan_baselines_blacklist",
+                    "error" => &err,
+                );
+                crate::CaptureFilter::default()
+            }
+        }
+    }
+
+    /// Captures plan baselines from the local v1 statements summary (`StmtSummaryByDigestMap`)
+    /// respecting `mysql.capture_plan_baselines_blacklist` (`D13.2 S6`, Go
+    /// `globalBindingHandle.CaptureBaselines`).
+    ///
+    /// When `tidb_stmt_summary_enable_persistent` is enabled (`D14.3` v2), safely returns without
+    /// writing any bindings.
+    // go: pkg/bindinfo/capture.go globalBindingHandle.CaptureBaselines L1
+    pub async fn capture_baselines(&self) {
+        let filter = self.extract_capture_filter_from_storage().await;
+        let bindable_stmts =
+            tidb_observe::stmtsummary::v2::get_more_than_cnt_bindable_stmt(filter.frequency);
+        self.capture_baselines_from(&bindable_stmts, filter).await;
+    }
+
+    /// Inner helper for [`Self::capture_baselines`] accepting explicit candidate statements and
+    /// filter (used by both [`Self::capture_baselines`] and deterministic unit tests).
+    // glue: testable inner body of globalBindingHandle.CaptureBaselines
+    pub async fn capture_baselines_from(
+        &self,
+        bindable_stmts: &[tidb_observe::stmtsummary::BindableStmt],
+        mut capture_filter: crate::CaptureFilter,
+    ) {
+        let empty_capture_filter = capture_filter.is_empty();
+        let charset = self
+            .get_global_var("character_set_connection")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "utf8mb4".to_owned());
+        let collation = self
+            .get_global_var("collation_connection")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "utf8mb4_bin".to_owned());
+
+        for bindable_stmt in bindable_stmts {
+            let parse_opts = tidb_parser::ParseOptions::default().with_charsets(
+                "utf8mb4",
+                &bindable_stmt.charset,
+                &bindable_stmt.collation,
+            );
+            let parsed = match tidb_parser::parse(&bindable_stmt.query, &parse_opts) {
+                Ok(p) => p,
+                Err(err) => {
+                    let err_str = err.to_string();
+                    tidb_base::log_debug!(
+                        "parse SQL failed in baseline capture",
+                        "SQL" => bindable_stmt.query.as_str(),
+                        "error" => err_str.as_str(),
+                    );
+                    continue;
+                }
+            };
+            if parsed.stmts.len() != 1 {
+                continue;
+            }
+            let mut stmt = parsed.stmts.into_iter().next().expect("1 stmt");
+            // Skip unported DML statements (`INSERT`/`UPDATE`/`DELETE`) safely without panicking.
+            if matches!(stmt, tidb_parser::ast::Stmt::Unported(_)) {
+                continue;
+            }
+            if !empty_capture_filter {
+                if capture_filter.matches_stmt_tables(&stmt, &bindable_stmt.schema) {
+                    continue;
+                }
+                if capture_filter.filters_all_users(bindable_stmt.users.iter().map(String::as_str))
+                {
+                    continue;
+                }
+            }
+            let db_name =
+                crate::bind_info_capture::capture_default_db(&stmt, &bindable_stmt.schema);
+            let restored = stmt.restore_with_default_db(&db_name).unwrap_or_default();
+            let (normalized_sql, digest) = tidb_parser::normalize_digest(&restored);
+            let digest_str = digest.string();
+            if self
+                .bind_info_cache
+                .load()
+                .has_available_binding(digest_str)
+            {
+                continue;
+            }
+            let bind_sql =
+                crate::generate_binding_sql(&mut stmt, &bindable_stmt.plan_hint, true, &db_name);
+            if bind_sql.is_empty() {
+                continue;
+            }
+            let spec = GlobalBindingSpec {
+                original_sql: normalized_sql,
+                bind_sql,
+                default_db: db_name,
+                status: crate::BINDING_STATUS_ENABLED.to_owned(),
+                charset: charset.clone(),
+                collation: collation.clone(),
+                source: "capture".to_owned(),
+                sql_digest: digest_str.to_owned(),
+                plan_digest: String::new(),
+            };
+            if let Err(err) = self.create_global_binding(&[spec]).await {
+                tidb_base::log_debug!(
+                    "create bind record failed in baseline capture",
+                    "SQL" => bindable_stmt.query.as_str(),
+                    "error" => &err,
+                );
+            }
+        }
+    }
+
     /// Returns the configured `mysql.bind_info` refresh lease (`None` disables the background loop).
     // glue: D13.2 bind_info_lease getter
     pub fn bind_info_lease(&self) -> Option<Duration> {
@@ -2911,6 +3035,14 @@ impl Domain {
                     "gc global binding failed",
                     "error" => &err,
                 );
+            }
+            if self.bind_info_store().is_some()
+                && self
+                    .get_global_var("tidb_capture_plan_baselines")
+                    .ok()
+                    .is_some_and(|v| tidb_sessionctx::variable::varsutil::tidb_opt_on(&v))
+            {
+                self.capture_baselines().await;
             }
         }
     }

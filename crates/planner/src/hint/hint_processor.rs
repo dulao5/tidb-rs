@@ -947,6 +947,299 @@ pub fn parse_hints_set(
     Ok((hs, stmt, extract_hint_warns(&warns)))
 }
 
+/// Checks whether a binding created from statement summary history might be incomplete
+/// (`pkg/util/hint/hint_processor.go:381-426`).
+// go: CheckBindingFromHistoryComplete L1
+pub fn check_binding_from_history_complete(stmt: &Stmt, hint_str: &str) -> (bool, &'static str) {
+    if hint_str.contains("tiflash") {
+        return (
+            false,
+            "auto-generated hint for queries accessing TiFlash might not be complete, the plan might change even after creating this binding",
+        );
+    }
+    let mut checker = BindableChecker {
+        complete: true,
+        reason: "",
+        tables: std::collections::HashSet::with_capacity(2),
+    };
+    checker.stmt(stmt);
+    (checker.complete, checker.reason)
+}
+
+struct BindableChecker {
+    complete: bool,
+    reason: &'static str,
+    tables: std::collections::HashSet<(String, String)>,
+}
+
+impl BindableChecker {
+    fn stmt(&mut self, s: &Stmt) {
+        if !self.complete {
+            return;
+        }
+        match s {
+            Stmt::Select(sel) => self.select(sel),
+            Stmt::SetOpr(so) => self.set_opr(so),
+            Stmt::Explain(ex) => self.stmt(&ex.stmt),
+            Stmt::Trace(tr) => self.stmt(&tr.stmt),
+            _ => {}
+        }
+    }
+
+    fn with(&mut self, w: &WithClause) {
+        for cte in &w.ctes {
+            self.expr(&cte.query);
+            if !self.complete {
+                return;
+            }
+        }
+    }
+
+    fn window_spec(&mut self, ws: &tidb_parser::ast::WindowSpec) {
+        if let Some(pb) = &ws.partition_by {
+            for item in &pb.items {
+                self.expr(&item.expr);
+            }
+        }
+        if let Some(ob) = &ws.order_by {
+            for item in &ob.items {
+                self.expr(&item.expr);
+            }
+        }
+        if let Some(frame) = &ws.frame {
+            if let Some(e) = &frame.extent.start.expr {
+                self.expr(e);
+            }
+            if let Some(e) = &frame.extent.end.expr {
+                self.expr(e);
+            }
+        }
+    }
+
+    fn select(&mut self, s: &SelectStmt) {
+        if let Some(w) = &s.with {
+            self.with(w);
+        }
+        for f in &s.fields.fields {
+            if let Some(e) = &f.expr {
+                self.expr(e);
+            }
+        }
+        if let Some(from) = &s.from {
+            self.join(&from.table_refs);
+        }
+        if let Some(w) = &s.where_ {
+            self.expr(w);
+        }
+        if let Some(gb) = &s.group_by {
+            for item in &gb.items {
+                self.expr(&item.expr);
+            }
+        }
+        if let Some(hv) = &s.having {
+            self.expr(&hv.expr);
+        }
+        for ws in &s.window_specs {
+            self.window_spec(ws);
+        }
+        if let Some(ob) = &s.order_by {
+            for item in &ob.items {
+                self.expr(&item.expr);
+            }
+        }
+        if let Some(lim) = &s.limit {
+            self.expr(&lim.count);
+            if let Some(off) = &lim.offset {
+                self.expr(off);
+            }
+        }
+    }
+
+    fn set_opr(&mut self, s: &SetOprStmt) {
+        if let Some(w) = &s.with {
+            self.with(w);
+        }
+        for node in &s.select_list.selects {
+            self.set_opr_node(node);
+        }
+        if let Some(ob) = &s.order_by {
+            for item in &ob.items {
+                self.expr(&item.expr);
+            }
+        }
+        if let Some(lim) = &s.limit {
+            self.expr(&lim.count);
+            if let Some(off) = &lim.offset {
+                self.expr(off);
+            }
+        }
+    }
+
+    fn set_opr_node(&mut self, n: &SetOprNode) {
+        if !self.complete {
+            return;
+        }
+        match n {
+            SetOprNode::Select(s) => self.select(s),
+            SetOprNode::List(l) => {
+                if let Some(w) = &l.with {
+                    self.with(w);
+                }
+                for child in &l.selects {
+                    self.set_opr_node(child);
+                }
+                if let Some(ob) = &l.order_by {
+                    for item in &ob.items {
+                        self.expr(&item.expr);
+                    }
+                }
+                if let Some(lim) = &l.limit {
+                    self.expr(&lim.count);
+                    if let Some(off) = &lim.offset {
+                        self.expr(off);
+                    }
+                }
+            }
+            SetOprNode::Unported(_) => {}
+        }
+    }
+
+    fn join(&mut self, j: &Join) {
+        if !self.complete {
+            return;
+        }
+        if let Some(l) = &j.left {
+            self.result_set(l);
+        }
+        if let Some(r) = &j.right {
+            self.result_set(r);
+        }
+        if let Some(on) = &j.on {
+            self.expr(&on.expr);
+        }
+    }
+
+    fn result_set(&mut self, rs: &ResultSetNode) {
+        if !self.complete {
+            return;
+        }
+        match rs {
+            ResultSetNode::TableName(tn) => {
+                // Match Go `bindableChecker.Enter` (`hint_processor.go:410-418`).
+                if !self
+                    .tables
+                    .contains(&(tn.schema.o.clone(), tn.schema.l().to_owned()))
+                {
+                    self.tables
+                        .insert((tn.name.o.clone(), tn.name.l().to_owned()));
+                }
+                if self.tables.len() >= 3 {
+                    self.complete = false;
+                    self.reason = "auto-generated hint for queries with more than 3 table join might not be complete, the plan might change even after creating this binding";
+                }
+            }
+            ResultSetNode::TableSource(ts) => self.result_set(&ts.source),
+            ResultSetNode::Join(j) => self.join(j),
+            ResultSetNode::Select(s) => self.select(s),
+            ResultSetNode::SetOpr(s) => self.set_opr(s),
+            ResultSetNode::Unported(_) => {}
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        if !self.complete {
+            return;
+        }
+        match e {
+            Expr::Subquery(_) | Expr::Exists(_) => {
+                self.complete = false;
+                self.reason = "auto-generated hint for queries with sub queries might not be complete, the plan might change even after creating this binding";
+            }
+            Expr::CompareSubquery(cs) => {
+                self.expr(&cs.l);
+                self.expr(&cs.r);
+            }
+            Expr::Binary(b) => {
+                self.expr(&b.l);
+                self.expr(&b.r);
+            }
+            Expr::Unary(u) => self.expr(&u.v),
+            Expr::Paren(p) => self.expr(p),
+            Expr::FuncCall(f) => {
+                for a in &f.args {
+                    self.expr(a);
+                }
+            }
+            Expr::Aggregate(a) => {
+                for arg in &a.args {
+                    self.expr(arg);
+                }
+                if let Some(ob) = &a.order {
+                    for item in &ob.items {
+                        self.expr(&item.expr);
+                    }
+                }
+            }
+            Expr::Window(w) => {
+                for arg in &w.args {
+                    self.expr(arg);
+                }
+                self.window_spec(&w.spec);
+            }
+            Expr::Case(c) => {
+                if let Some(v) = &c.value {
+                    self.expr(v);
+                }
+                for w in &c.when_clauses {
+                    self.expr(&w.expr);
+                    self.expr(&w.result);
+                }
+                if let Some(el) = &c.else_clause {
+                    self.expr(el);
+                }
+            }
+            Expr::Between(b) => {
+                self.expr(&b.expr);
+                self.expr(&b.left);
+                self.expr(&b.right);
+            }
+            Expr::PatternIn(p) => {
+                self.expr(&p.expr);
+                for item in &p.list {
+                    self.expr(item);
+                }
+                if let Some(sel) = &p.sel {
+                    self.expr(sel);
+                }
+            }
+            Expr::PatternLike(p) => {
+                self.expr(&p.expr);
+                self.expr(&p.pattern);
+            }
+            Expr::PatternRegexp(p) => {
+                self.expr(&p.expr);
+                self.expr(&p.pattern);
+            }
+            Expr::IsNull(n) => self.expr(&n.expr),
+            Expr::IsTruth(t) => self.expr(&t.expr),
+            Expr::FuncCast(c) => self.expr(&c.expr),
+            Expr::Row(r) => {
+                for v in &r.values {
+                    self.expr(v);
+                }
+            }
+            Expr::SetCollation(sc) => self.expr(&sc.expr),
+            Expr::Variable(v) => {
+                if let Some(val) = &v.value {
+                    self.expr(val);
+                }
+            }
+            Expr::MatchAgainst(m) => self.expr(&m.against),
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -299,6 +299,8 @@ impl Transaction for MockTxn {
     }
 }
 
+type TidbCopHandler = Arc<dyn Fn(&tidb_kv::kv::Request) -> Vec<u8> + Send + Sync>;
+
 /// A store whose TSO counts requests and waits; each request gets `step` more than the last
 /// (`step == 0`: always 100).
 #[derive(Default)]
@@ -315,6 +317,8 @@ struct MockStore {
     /// The region split keys of a TiKV-like store (`store.(tikv.Storage)`): `None` is a
     /// store without a region cache.
     region_splits: Mutex<Option<Vec<Vec<u8>>>>,
+    /// Optional handler for `kv.TiDB` cluster-table DAG coprocessor requests in tests.
+    tidb_cop_handler: Mutex<Option<TidbCopHandler>>,
 }
 
 impl tidb_kv::kv::RegionCacheStorage for MockStore {
@@ -408,6 +412,7 @@ impl Storage for MockStore {
         Arc::new(MockClient {
             rows: Arc::clone(&self.rows),
             captured_tags: Arc::clone(&self.captured_tags),
+            tidb_cop_handler: self.tidb_cop_handler.lock().clone(),
         })
     }
     fn close(&self) -> Result<(), Error> {
@@ -2948,6 +2953,7 @@ fn pushed_down_overflow_is_tikv_error_with_sqlstate_22003() {
 struct MockClient {
     rows: MockRows,
     captured_tags: CapturedTags,
+    tidb_cop_handler: Option<TidbCopHandler>,
 }
 
 struct MockCopSubset(Vec<u8>);
@@ -3268,6 +3274,13 @@ impl Client for MockClient {
         _: Option<tidb_kv::kv::OptionValue>,
         _: &tidb_kv::kv::ClientSendOption,
     ) -> Box<dyn tidb_kv::kv::Response> {
+        if req.store_type == tidb_base::kv::TiDB
+            && let Some(handler) = &self.tidb_cop_handler
+        {
+            return Box::new(MockCopResponse {
+                data: Some(handler(req)),
+            });
+        }
         use protobuf::Message;
         COP_EVAL_ERROR.with_borrow_mut(|e| *e = None);
         let mut dag = tipb::DagRequest::default();
@@ -12010,6 +12023,442 @@ async fn d132_s5_session_and_global_binding_ddl_e2e() {
         err.to_string(),
         "Cannot enable baseline evolution feature, it is not generally available now"
     );
+
+    domain.close().await;
+}
+
+/// D13.2 Slice 6 E2E:
+/// - `ADMIN CAPTURE BINDINGS` (no `SuperPriv` required) captures a frequent SELECT recorded in
+///   `StmtSummaryByDigestMap` into `mysql.bind_info` with `source = "capture"`, while honoring
+///   `mysql.capture_plan_baselines_blacklist`.
+/// - `CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST '<digest>'` runs the internal
+///   `information_schema.cluster_statements_summary UNION DISTINCT cluster_statements_summary_history`
+///   query end-to-end, validates hints, and persists the binding with `source = "history"` and
+///   `plan_digest` populated; unknown digests return Go's `"can't find any plans for '...'"`.
+#[tokio::test]
+async fn d132_s6_admin_capture_bindings_and_create_from_history_e2e() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use tidb_domain::bind_info_write::{
+        BindInfoStore, BindInfoTxnError, BindInfoWriteSchema, BindInfoWriteTxn,
+        encode_bind_info_record, encode_sql_index_kv, encode_time_index_kv,
+        utc_timestamp3_from_system_time,
+    };
+    use tidb_domain::{BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK, BindInfoRow};
+    use tidb_model::{ColumnInfo, DBInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_privilege::{Handle as PrivHandle, MySQLPrivilege, UserPrivileges, UserRecord};
+    use tidb_types::field_type::new_field_type;
+
+    struct MockS6BindStore {
+        kv: Arc<MockStore>,
+        next_row_id: AtomicI64,
+    }
+    struct MockS6BindTxn {
+        kv: Arc<MockStore>,
+        staged_puts: Vec<(Vec<u8>, Vec<u8>)>,
+        staged_deletes: Vec<Vec<u8>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BindInfoWriteTxn for MockS6BindTxn {
+        async fn lock_keys(&mut self, _keys: Vec<Vec<u8>>) -> Result<(), BindInfoTxnError> {
+            Ok(())
+        }
+        async fn refresh_current_read_ts(&mut self) -> Result<(), BindInfoTxnError> {
+            Ok(())
+        }
+        async fn current_read_scan(
+            &mut self,
+            start: Vec<u8>,
+            end: Vec<u8>,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, BindInfoTxnError> {
+            let mut rows: Vec<(Vec<u8>, Vec<u8>)> = self
+                .kv
+                .rows
+                .lock()
+                .iter()
+                .filter(|(k, _)| k.as_slice() >= start.as_slice() && k.as_slice() < end.as_slice())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(rows)
+        }
+        async fn current_read_get(
+            &mut self,
+            key: Vec<u8>,
+        ) -> Result<Option<Vec<u8>>, BindInfoTxnError> {
+            Ok(self.kv.rows.lock().get(&key).cloned())
+        }
+        async fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> Result<(), BindInfoTxnError> {
+            self.staged_puts.push((key, val));
+            Ok(())
+        }
+        async fn insert(&mut self, key: Vec<u8>, val: Vec<u8>) -> Result<(), BindInfoTxnError> {
+            self.staged_puts.push((key, val));
+            Ok(())
+        }
+        async fn delete(&mut self, key: Vec<u8>) -> Result<(), BindInfoTxnError> {
+            self.staged_deletes.push(key);
+            Ok(())
+        }
+        async fn verify_table_info_unchanged(
+            &mut self,
+            _db_id: i64,
+            _table_id: i64,
+            _expected_json: &[u8],
+        ) -> Result<(), BindInfoTxnError> {
+            Ok(())
+        }
+        async fn commit(self: Box<Self>) -> Result<(), BindInfoTxnError> {
+            let mut map = self.kv.rows.lock();
+            for k in self.staged_deletes {
+                map.remove(&k);
+            }
+            for (k, v) in self.staged_puts {
+                map.insert(k, v);
+            }
+            Ok(())
+        }
+        async fn rollback(self: Box<Self>) {}
+    }
+
+    #[async_trait::async_trait]
+    impl BindInfoStore for MockS6BindStore {
+        async fn load_table_info_raw(
+            &self,
+            _db_id: i64,
+            _table_id: i64,
+        ) -> Result<Option<Vec<u8>>, tidb_base::Error> {
+            Ok(None)
+        }
+        async fn begin_pessimistic(&self) -> Result<Box<dyn BindInfoWriteTxn>, BindInfoTxnError> {
+            Ok(Box::new(MockS6BindTxn {
+                kv: Arc::clone(&self.kv),
+                staged_puts: Vec::new(),
+                staged_deletes: Vec::new(),
+            }))
+        }
+        async fn alloc_row_ids(
+            &self,
+            _db_id: i64,
+            _table_id: i64,
+            count: u64,
+            _auto_id_cache: i64,
+            _table_version: u16,
+        ) -> Result<(i64, i64), tidb_base::Error> {
+            let base = self.next_row_id.fetch_add(count as i64, Ordering::SeqCst);
+            Ok((base, base + count as i64))
+        }
+    }
+
+    let store = MockStore::new(10);
+    let domain = Arc::new(tidb_domain::new_domain_with_lease(
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
+        std::time::Duration::from_secs(45),
+    ));
+
+    let col = |id: i64, name: &str, offset: isize, tp: u8| {
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset,
+            field_type: new_field_type(tp),
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let bind_tbl = Arc::new(TableInfo {
+        id: 108,
+        name: CIStr::new("bind_info"),
+        columns: Some(vec![
+            col(1, "original_sql", 0, tidb_base::mysql::TypeLongBlob),
+            col(2, "bind_sql", 1, tidb_base::mysql::TypeLongBlob),
+            col(3, "default_db", 2, tidb_base::mysql::TypeLongBlob),
+            col(4, "status", 3, tidb_base::mysql::TypeVarchar),
+            col(5, "create_time", 4, tidb_base::mysql::TypeTimestamp),
+            col(6, "update_time", 5, tidb_base::mysql::TypeTimestamp),
+            col(7, "charset", 6, tidb_base::mysql::TypeVarchar),
+            col(8, "collation", 7, tidb_base::mysql::TypeVarchar),
+            col(9, "source", 8, tidb_base::mysql::TypeVarchar),
+            col(10, "sql_digest", 9, tidb_base::mysql::TypeVarchar),
+            col(11, "plan_digest", 10, tidb_base::mysql::TypeVarchar),
+        ]),
+        indices: Some(vec![
+            Arc::new(IndexInfo {
+                id: 1,
+                name: CIStr::new("sql_index"),
+                table: CIStr::new("bind_info"),
+                columns: Some(vec![
+                    IndexColumn {
+                        name: CIStr::new("original_sql"),
+                        offset: 0,
+                        length: 700,
+                        use_changing_type: false,
+                    },
+                    IndexColumn {
+                        name: CIStr::new("default_db"),
+                        offset: 2,
+                        length: 68,
+                        use_changing_type: false,
+                    },
+                ]),
+                state: StatePublic,
+                ..Default::default()
+            }),
+            Arc::new(IndexInfo {
+                id: 2,
+                name: CIStr::new("time_index"),
+                table: CIStr::new("bind_info"),
+                columns: Some(vec![IndexColumn {
+                    name: CIStr::new("update_time"),
+                    offset: 5,
+                    length: -1,
+                    use_changing_type: false,
+                }]),
+                state: StatePublic,
+                ..Default::default()
+            }),
+        ]),
+        state: StatePublic,
+        version: 5,
+        max_column_id: 11,
+        ..Default::default()
+    });
+    let bl_tbl = Arc::new(TableInfo {
+        id: 109,
+        name: CIStr::new("capture_plan_baselines_blacklist"),
+        columns: Some(vec![
+            col(1, "filter_type", 0, tidb_base::mysql::TypeVarchar),
+            col(2, "filter_value", 1, tidb_base::mysql::TypeVarchar),
+        ]),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let mut mysql_db = DBInfo {
+        id: 2,
+        name: CIStr::new("mysql"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    mysql_db.deprecated.tables = Some(vec![Arc::clone(&bind_tbl), Arc::clone(&bl_tbl)]);
+
+    let make_tbl = |id: i64, name: &str| {
+        Arc::new(TableInfo {
+            id,
+            name: CIStr::new(name),
+            columns: Some(vec![col(1, "id", 0, tidb_base::mysql::TypeLonglong)]),
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let mut test_db = DBInfo {
+        id: 3,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    test_db.deprecated.tables = Some(vec![make_tbl(210, "t_cap"), make_tbl(211, "t_hist")]);
+
+    let mut is_builder =
+        tidb_infoschema::new_builder(None, None, tidb_infoschema::infoschema_v2::new_data());
+    is_builder
+        .init_with_db_infos(vec![mysql_db, test_db], Vec::new(), Vec::new(), 1)
+        .await
+        .unwrap();
+    let is: tidb_executor::glue::InfoSchemaRef = Arc::new(is_builder.build(u64::MAX).await);
+    domain.info_cache().insert(Arc::clone(&is), 0);
+
+    // Seed builtin lock row for `mysql.bind_info`.
+    let schema = BindInfoWriteSchema::resolve(2, Arc::clone(&bind_tbl)).unwrap();
+    let lock_ts = utc_timestamp3_from_system_time(std::time::SystemTime::now());
+    let lock_row = BindInfoRow {
+        original_sql: BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK.to_owned(),
+        bind_sql: "builtin_pseudo_sql_for_bind_lock".to_owned(),
+        default_db: "mysql".to_owned(),
+        status: "builtin".to_owned(),
+        create_time: lock_ts,
+        update_time: lock_ts,
+        charset: String::new(),
+        collation: String::new(),
+        source: "builtin".to_owned(),
+        sql_digest: String::new(),
+        plan_digest: String::new(),
+    };
+    let (rk, rv) = encode_bind_info_record(&schema, &lock_row, 1).unwrap();
+    let (sk, sv) = encode_sql_index_kv(&schema, &lock_row, 1).unwrap();
+    let (tk, tv) = encode_time_index_kv(&schema, &lock_row, 1).unwrap();
+    {
+        let mut map = store.rows.lock();
+        map.insert(rk, rv);
+        map.insert(sk, sv);
+        map.insert(tk, tv);
+    }
+
+    let bind_store = Arc::new(MockS6BindStore {
+        kv: Arc::clone(&store),
+        next_row_id: AtomicI64::new(10),
+    });
+    domain.set_bind_info_store(Some(bind_store));
+    domain.reload_bind_info().await.unwrap();
+
+    // Wire `kv.TiDB` coprocessor requests on `MockStore` through the real `CoprocessorDAGHandler`
+    // so `information_schema.cluster_statements_summary[_history]` executes end-to-end.
+    {
+        let cop_store = Arc::clone(&store);
+        let cop_domain = Arc::clone(&domain);
+        let cop_is = Arc::clone(&is);
+        *store.tidb_cop_handler.lock() = Some(Arc::new(move |req: &tidb_kv::kv::Request| {
+            let mut cop_sess = session(&cop_store);
+            cop_sess.set_domain(Some(Arc::clone(&cop_domain)));
+            cop_sess.set_domain_info_schema(Arc::clone(&cop_is));
+            cop_sess.core.sctx.instance_addr = Some("127.0.0.1:10080".to_owned());
+            futures::executor::block_on(
+                tidb_executor::coprocessor::new_coprocessor_dag_handler(&mut cop_sess.core)
+                    .handle_request_bytes(req.tp, req.data.clone()),
+            )
+            .expect("cluster_statements_summary DAG execution")
+        }));
+    }
+
+    // Statement summary is enabled by default; record 2 executions of `t_cap` + 1 of `t_hist`.
+    let parse_one = |sql: &str| {
+        tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
+            .unwrap_or_else(|e| panic!("parse `{sql}` failed: {e}"))
+            .stmts
+            .pop()
+            .unwrap()
+    };
+
+    let mut priv_snap = MySQLPrivilege::new();
+    priv_snap.add_user(UserRecord::new(
+        "%",
+        "root",
+        tidb_base::mysql::SuperPriv | tidb_base::mysql::SelectPriv,
+    ));
+    priv_snap.add_user(UserRecord::new("%", "unpriv", tidb_base::mysql::SelectPriv));
+    let priv_handle = Arc::new(PrivHandle::new(priv_snap));
+
+    let mut s = session(&store);
+    s.set_domain(Some(Arc::clone(&domain)));
+    s.set_domain_info_schema(Arc::clone(&is));
+    s.vars_mut().current_db = "test".to_owned();
+    s.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+        "root",
+        "%",
+        Arc::clone(&priv_handle),
+    ))));
+
+    // Execute `t_cap` twice so it exceeds capture frequency threshold 1, and `t_hist` once for FROM HISTORY.
+    for sql in [
+        "SELECT id FROM t_cap WHERE id = 101",
+        "SELECT id FROM t_cap WHERE id = 102",
+        "SELECT id FROM t_hist WHERE id = 201",
+    ] {
+        let rs = s.execute_stmt(parse_one(sql), sql).await.unwrap();
+        if let Some(mut rs) = rs {
+            let mut chk = rs.new_chunk().unwrap();
+            let _ = rs.next(&mut s, &mut chk).await;
+            let _ = rs.close(&mut s).await;
+        }
+    }
+
+    // Grab the real recorded plan_digest of `t_hist` via `information_schema.statements_summary`.
+    let hist_plan_digest = {
+        let q = "SELECT plan_digest FROM information_schema.statements_summary WHERE digest_text LIKE '%t_hist%'";
+        let mut rs = s
+            .execute_stmt(parse_one(q), q)
+            .await
+            .unwrap()
+            .expect("statements_summary recordset");
+        let mut chk = rs.new_chunk().unwrap();
+        let mut found = None;
+        loop {
+            rs.next(&mut s, &mut chk).await.unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for r in 0..chk.num_rows() {
+                let pd = String::from_utf8_lossy(chk.get_row(r).get_string(0)).into_owned();
+                if !pd.is_empty() {
+                    found = Some(pd);
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let _ = rs.close(&mut s).await;
+        found.expect("t_hist must be recorded in statements_summary with plan_digest")
+    };
+
+    // 1. Non-SUPER user executes `ADMIN CAPTURE BINDINGS` (no SuperPriv required!) -> captures `t_cap`.
+    s.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "unpriv".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+        "unpriv",
+        "%",
+        Arc::clone(&priv_handle),
+    ))));
+    s.execute_stmt(
+        parse_one("ADMIN CAPTURE BINDINGS"),
+        "ADMIN CAPTURE BINDINGS",
+    )
+    .await
+    .expect("ADMIN CAPTURE BINDINGS must succeed without SuperPriv");
+    domain.reload_bind_info().await.unwrap();
+    let captured = domain.list_global_bindings();
+    assert!(
+        captured
+            .iter()
+            .any(|b| b.source == "capture" && b.original_sql.contains("t_cap")),
+        "ADMIN CAPTURE BINDINGS must capture t_cap into mysql.bind_info, got {captured:?}"
+    );
+
+    // 2. Switch back to root and run `CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST`.
+    s.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+        "root",
+        "%",
+        Arc::clone(&priv_handle),
+    ))));
+
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let create_hist =
+        format!("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST '{hist_plan_digest}'");
+    s.execute_stmt(parse_one(&create_hist), &create_hist)
+        .await
+        .expect("CREATE GLOBAL BINDING FROM HISTORY must succeed end-to-end");
+    domain.reload_bind_info().await.unwrap();
+    let all = domain.list_global_bindings();
+    let hist_entry = all
+        .iter()
+        .find(|b| b.source == "history" && b.original_sql.contains("t_hist"))
+        .unwrap_or_else(|| panic!("expected history binding for t_hist, got {all:?}"));
+    assert_eq!(hist_entry.plan_digest, hist_plan_digest);
+
+    // 3. Unknown plan digest returns Go's exact error message.
+    let err = s
+        .execute_stmt(
+            parse_one("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST '0000deadbeef'"),
+            "CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST '0000deadbeef'",
+        )
+        .await
+        .err()
+        .expect("unknown plan digest must fail");
+    assert_eq!(err.to_string(), "can't find any plans for '0000deadbeef'");
 
     domain.close().await;
 }

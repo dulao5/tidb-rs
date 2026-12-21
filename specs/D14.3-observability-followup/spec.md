@@ -19,7 +19,7 @@
 | 部分 | 范围（`tidb-rs-tracker/data/func_blocks.tsv`） | 优先级 | 本文档状态 |
 |---|---|---|---|
 | **Part 1：Top SQL** | `pkg/util/topsql/**` 5 个包共 **151** 函数（`topsql` 13 + `collector` 15 + `stmtstats` 30 + `reporter` 91 + `reporter/metrics` 2）+ 接入 `runtime`/`store`/`executor`/`session`/`server`/`poc-server` | **第一（最高）** | **完整规格与切片计划（§1–§9）** |
-| **Part 2：Statements Summary v2 持久化** | `pkg/util/stmtsummary/v2`（122 函数）+ `pkg/executor/stmtsummary.go` `stmtsummary-v2`（10 函数） | 第二 | 后续章节补写 |
+| **Part 2：Statements Summary v2 持久化** | `pkg/util/stmtsummary/v2`（122 函数）+ `pkg/executor/stmtsummary.go` `stmtsummary-v2`（10 函数） | 第二 | 独立规格见 [`stmtsummary-v2-spec.md`](./stmtsummary-v2-spec.md) |
 | **Part 3：`TRACE` 与 `TRACE PLAN TARGET='debug'`** | `TRACE [FORMAT='row'\|'json'\|'log']`（49 + 24 span 与三种输出）+ `TRACE PLAN TARGET='debug'` | 第三 | 后续章节补写 |
 
 ### 0.2 已在 D14.2 / N9 落地的前置基础

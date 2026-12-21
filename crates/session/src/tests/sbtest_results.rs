@@ -3206,10 +3206,22 @@ fn assert_basic_exec_info(info: &str, loops: u32, rest: &str) {
 /// in docs/testing/rulings.toml). The mock store returns no execution details, so the cop
 /// operators have no runtime stats here (`actRows` 0, empty `execution info`, as Go prints an
 /// operator without stats); the cop stats are compared with Go on a cluster.
+///
+/// The hash aggregation gets its disk tracker (the `0 Bytes` of step 3) only while the global
+/// `tidb_enable_tmp_storage_on_oom` is ON (`HashAggExec.initForParallelExec`), and the spill
+/// tests of this binary switch it OFF for a while: the test holds `GLOBAL_OOM_TEST_LOCK`, which
+/// those tests hold while they change it and restore it before they release it.
 #[test]
 fn explain_analyze_end_to_end() {
     use tidb_base::blocked::blocked_by;
     use tidb_base::mysql::{MaxBlobWidth, TypeString, UnsignedFlag};
+    use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
+
+    let _oom_guard = GLOBAL_OOM_TEST_LOCK.lock();
+    assert!(
+        EnableTmpStorageOnOOM.load(std::sync::atomic::Ordering::SeqCst),
+        "tidb_enable_tmp_storage_on_oom is ON by default"
+    );
 
     let rt = super::join_results::runtime();
     let _enter = rt.enter();

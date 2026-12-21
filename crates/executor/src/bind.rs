@@ -85,7 +85,7 @@ impl SQLBindExec {
             SQLBindOpType::OpSQLBindDrop => self.drop_sql_bind(sctx).await,
             SQLBindOpType::OpSQLBindDropByDigest => self.drop_sql_bind_by_digest(sctx).await,
             SQLBindOpType::OpFlushBindings => self.flush_bindings().await,
-            SQLBindOpType::OpCaptureBindings => self.capture_bindings(),
+            SQLBindOpType::OpCaptureBindings => self.capture_bindings().await,
             SQLBindOpType::OpEvolveBindings => Ok(()), // not support yet (Go bind.go:52-53)
             SQLBindOpType::OpReloadBindings => self.reload_bindings().await,
             SQLBindOpType::OpSetBindingStatus => self.set_binding_status(sctx).await,
@@ -237,9 +237,10 @@ impl SQLBindExec {
         domain.flush_global_bindings().await
     }
 
-    // go: pkg/executor/bind.go SQLBindExec.captureBindings L2 (CaptureBaselines wired in D13.2 Slice 6)
-    fn capture_bindings(&mut self) -> Result<(), Error> {
-        // S6 replaces this with `domain.capture_baselines().await`.
+    // go: pkg/executor/bind.go SQLBindExec.captureBindings L1
+    async fn capture_bindings(&mut self) -> Result<(), Error> {
+        let domain = self.require_domain("ADMIN CAPTURE BINDINGS")?;
+        domain.capture_baselines().await;
         Ok(())
     }
 
@@ -284,7 +285,7 @@ impl Executor for SQLBindExec {
         match self.sql_bind_op {
             SQLBindOpType::OpReloadBindings => self.reload_bindings().await,
             SQLBindOpType::OpFlushBindings => self.flush_bindings().await,
-            SQLBindOpType::OpCaptureBindings => self.capture_bindings(),
+            SQLBindOpType::OpCaptureBindings => self.capture_bindings().await,
             SQLBindOpType::OpEvolveBindings => Ok(()),
             _ => Err(tidb_base::errors::new(
                 "SQLBindExec requires SessionContext via handle_no_delay_executor",

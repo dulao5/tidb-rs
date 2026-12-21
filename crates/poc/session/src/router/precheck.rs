@@ -313,7 +313,7 @@ pub(super) fn admin_precheck(
     admin: &tidb_parser::ast::AdminStmt,
     allow_params: bool,
 ) -> Result<(), Reject> {
-    if allow_params || admin.tp == tidb_parser::ast::AdminStmtType::AdminCaptureBindings {
+    if allow_params {
         return Err(Reject::reason(super::Reason::Kind));
     }
     if let Some(w) = &admin.where_ {

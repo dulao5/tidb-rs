@@ -2138,6 +2138,16 @@ impl SetOprStmt {
 }
 
 impl WithClause {
+    /// Restores this `WITH` clause under `RestoreWithDefaultDB` semantics (used by `D13.2` S6
+    /// `GenerateBindingSQL` to locate the end of a CTE prefix before injecting `/*+ planHint*/`).
+    // glue: WithClause.Restore with DefaultDB for GenerateBindingSQL
+    pub fn restore_with_default_db(&self, default_db: &str) -> Result<String, String> {
+        let _guard = BindRestoreGuard::enter(default_db, false);
+        let mut out = String::new();
+        self.restore(&mut out)?;
+        Ok(out)
+    }
+
     // go: WithClause.Restore L2 (a WITH clause built by an unported action returns Err)
     // go: CommonTableExpression.Restore L2 (inlined into WithClause.Restore; unported WITH clauses return Err)
     fn restore(&self, out: &mut String) -> R {
