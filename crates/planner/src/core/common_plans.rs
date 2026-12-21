@@ -800,6 +800,20 @@ pub enum SQLBindOpType {
     OpSetBindingStatusByDigest,
 }
 
+/// One binding operation detail inside [`SQLBindPlan`] (`pkg/planner/core/common_plans.go`).
+#[derive(Clone, Debug, Default)]
+pub struct SQLBindOpDetail {
+    pub normd_orig_sql: String,
+    pub bind_sql: String,
+    pub db: String,
+    pub charset: String,
+    pub collation: String,
+    pub source: String,
+    pub sql_digest: String,
+    pub plan_digest: String,
+    pub new_status: String,
+}
+
 /// `SQLBindPlan` represents a plan for SQL binding admin/DDL statements (`pkg/planner/core/common_plans.go`).
 #[derive(Clone)]
 pub struct SQLBindPlan {
@@ -807,6 +821,8 @@ pub struct SQLBindPlan {
     pub schema: Schema,
     pub output_names: NameSlice,
     pub sql_bind_op: SQLBindOpType,
+    pub is_global: bool,
+    pub details: Vec<SQLBindOpDetail>,
 }
 
 impl PhysicalPlan for SQLBindPlan {

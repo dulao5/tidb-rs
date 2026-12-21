@@ -86,9 +86,6 @@ impl FromNode for OnUpdateOpt { fn from_node(n: Node) -> Self { OnUpdateOpt(Some
 /// Go: model.ReferOptionType
 #[derive(Debug, Default)] pub struct ReferOptionType(pub Option<Box<Node>>);
 impl FromNode for ReferOptionType { fn from_node(n: Node) -> Self { ReferOptionType(Some(Box::new(n))) } }
-/// Go: ast.BindingStatusType
-#[derive(Debug, Default)] pub struct BindingStatusType(pub Option<Box<Node>>);
-impl FromNode for BindingStatusType { fn from_node(n: Node) -> Self { BindingStatusType(Some(Box::new(n))) } }
 /// Go: ast.DatabaseOption
 #[derive(Debug, Default)] pub struct DatabaseOption(pub Option<Box<Node>>);
 impl FromNode for DatabaseOption { fn from_node(n: Node) -> Self { DatabaseOption(Some(Box::new(n))) } }
@@ -203,9 +200,6 @@ impl FromNode for PasswordOrLockOption { fn from_node(n: Node) -> Self { Passwor
 /// Go: ast.AuthOption
 #[derive(Debug, Default)] pub struct AuthOption(pub Option<Box<Node>>);
 impl FromNode for AuthOption { fn from_node(n: Node) -> Self { AuthOption(Some(Box::new(n))) } }
-/// Go: ast.StringOrUserVar
-#[derive(Debug, Default)] pub struct StringOrUserVar(pub Option<Box<Node>>);
-impl FromNode for StringOrUserVar { fn from_node(n: Node) -> Self { StringOrUserVar(Some(Box::new(n))) } }
 /// Go: ast.RecommendIndexOption
 #[derive(Debug, Default)] pub struct RecommendIndexOption(pub Option<Box<Node>>);
 impl FromNode for RecommendIndexOption { fn from_node(n: Node) -> Self { RecommendIndexOption(Some(Box::new(n))) } }

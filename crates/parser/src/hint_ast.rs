@@ -319,11 +319,20 @@ impl TableOptimizerHint {
     /// (`RestoreNameBackQuotes | RestoreStringSingleQuotes`, preserving original keyword case).
     // glue: TableOptimizerHint.Restore under RestoreForNonPrepPlanCache flags
     pub(crate) fn restore_for_non_prep(&self, out: &mut String) {
+        self.restore_for_binding(out, false);
+    }
+
+    /// Restore `TableOptimizerHint` with Go's binding `defaultRestoreFlag`
+    /// (`RestoreStringSingleQuotes | RestoreSpacesAroundBinaryOperation |
+    /// RestoreStringWithoutCharset | RestoreNameBackQuotes`, preserving original keyword case
+    /// and optionally setting `RestoreWithoutSchemaName`).
+    // glue: TableOptimizerHint.Restore under util/parser defaultRestoreFlag
+    pub(crate) fn restore_for_binding(&self, out: &mut String, without_schema: bool) {
         self.restore_fmt(
             out,
             HintRestoreFmt {
                 default_flags: true,
-                without_schema: false,
+                without_schema,
                 uppercase_keywords: false,
             },
         );

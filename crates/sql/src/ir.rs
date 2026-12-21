@@ -520,6 +520,9 @@ pub fn lower_statement_bytes(
         ast::Stmt::Admin(_) => {
             return Err(unsupported("ADMIN statements (read-only prototype)"));
         }
+        ast::Stmt::CreateBinding(_) | ast::Stmt::DropBinding(_) | ast::Stmt::SetBinding(_) => {
+            return Err(unsupported("SQL binding statements (read-only prototype)"));
+        }
         ast::Stmt::Trace(_) => {
             return Err(unsupported("TRACE statements (read-only prototype)"));
         }

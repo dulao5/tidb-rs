@@ -1656,7 +1656,7 @@ mod tests {
         drop(_s1);
         drop(extra_subs);
         let deadline = Instant::now() + Duration::from_secs(3);
-        while reg.inner.len() > 0 && Instant::now() < deadline {
+        while !reg.inner.is_empty() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(

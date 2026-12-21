@@ -5022,8 +5022,8 @@ impl Session {
                 .is_sql_registered
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             Some(tidb_observe::topsql::attach_and_register_sql_info(
-                &normalized_sql,
-                Some(&sql_digest),
+                normalized_sql,
+                Some(sql_digest),
                 self.core.sctx.vars.in_restricted_sql,
             ))
         } else {
@@ -5528,6 +5528,28 @@ impl Session {
         // Execute the physical plan.
         log_stmt(&stmt, &mut self.core);
 
+        // D13.2 S5 (`prepareHints` -> `getHintsForSQL`): validate non-fuzzy, parameter-free
+        // `CREATE [GLOBAL|SESSION] BINDING` SQL via isolated `EXPLAIN FORMAT='hint'` before
+        // `SQLBindExec` writes to the session cache or `mysql.bind_info`.
+        let create_bind_check = stmt
+            .plan
+            .as_deref()
+            .and_then(|p| {
+                p.as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::SQLBindPlan>()
+            })
+            .filter(|p| {
+                p.sql_bind_op == tidb_planner::core::common_plans::SQLBindOpType::OpSQLBindCreate
+            })
+            .map(|p| p.details.clone());
+        if let Some(details) = create_bind_check
+            && let Err(err) = Box::pin(self.validate_create_sql_binding_details(&details)).await
+        {
+            self.core.finalize_external_read_report(Some(&err));
+            self.core.rollback_on_error();
+            return Err(err);
+        }
+
         let r = if stmt.ps_stmt.is_some() {
             // point plan short path
             let mut stmt = stmt;
@@ -5922,6 +5944,7 @@ impl Session {
         let saved_found_in_plan_cache = self.core.sctx.vars.found_in_plan_cache;
         let saved_prev_found_in_plan_cache = self.core.sctx.vars.prev_found_in_plan_cache;
         let saved_stmt_ctx = self.core.sctx.vars.stmt_ctx_arc();
+        let saved_current_plan = self.core.sctx.current_plan.take();
         let saved_last_plan = self.core.sctx.last_executed_plan.take();
         let saved_start_time = self.core.sctx.start_time;
         let saved_vars_start_time = self.core.sctx.vars.start_time.clone();
@@ -5980,6 +6003,7 @@ impl Session {
         self.core.sctx.vars.found_in_plan_cache = saved_found_in_plan_cache;
         self.core.sctx.vars.prev_found_in_plan_cache = saved_prev_found_in_plan_cache;
         self.core.sctx.vars.set_stmt_ctx(saved_stmt_ctx);
+        self.core.sctx.current_plan = saved_current_plan;
         self.core.sctx.last_executed_plan = saved_last_plan;
         self.core.sctx.start_time = saved_start_time;
         self.core.sctx.vars.start_time = saved_vars_start_time;
@@ -6041,6 +6065,40 @@ impl Session {
             entries.push(entry);
         }
         Ok((Some(entries), last_explain_sc))
+    }
+
+    /// Runs Go `prepareHints(sctx, binding)` (`pkg/bindinfo/binding.go:134-184`) asynchronously
+    /// for each detail of a `CREATE [GLOBAL|SESSION] BINDING` plan before `SQLBindExec` commits:
+    /// validates non-fuzzy, parameter-free `bind_sql` via isolated `EXPLAIN FORMAT='hint'`
+    /// (`getHintsForSQL`) and escalates completely-invalid hints to errors.
+    // glue: D13.2 S5 async prepareHints pre-validation for CREATE [GLOBAL|SESSION] BINDING
+    async fn validate_create_sql_binding_details(
+        &mut self,
+        details: &[tidb_planner::core::common_plans::SQLBindOpDetail],
+    ) -> Result<(), Error> {
+        for detail in details {
+            let parsed =
+                tidb_parser::parse(&detail.bind_sql, &tidb_parser::ParseOptions::default())
+                    .map_err(|pe| tidb_parser::format_parse_error(&detail.bind_sql, &pe))?;
+            let stmt = parsed
+                .stmts
+                .into_iter()
+                .next()
+                .ok_or_else(|| Error::plain("empty bind_sql in CREATE BINDING"))?;
+            let table_names = tidb_parser::collect_table_names(&stmt);
+            let is_fuzzy = table_names.iter().any(|(s, _)| s == "*");
+            let db_for_hints = if is_fuzzy { "*" } else { detail.db.as_str() };
+            if !is_fuzzy && !tidb_planner::session_binding::stmt_has_param_marker(&stmt) {
+                self.get_hints_for_sql(&detail.bind_sql).await?;
+            }
+            tidb_planner::core::planbuilder::check_hinted_sql(
+                &detail.bind_sql,
+                &detail.charset,
+                &detail.collation,
+                db_for_hints,
+            )?;
+        }
+        Ok(())
     }
 
     /// Records `STATEMENTS_SUMMARY` for `SET SESSION_STATES` at outer `FinishExecuteStmt` time

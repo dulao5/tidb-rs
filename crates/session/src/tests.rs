@@ -11331,9 +11331,12 @@ fn topsql_end_to_end_session_lifecycle_sampling_and_dist_sql_invalidation() {
     use tidb_observe::topsql::stmtstats::StatementStatsMap;
     use tidb_observe::topsql::{collector::SqlCpuTimeRecord, setup_top_sql_for_test};
 
+    type RecordedSql = (Vec<u8>, Vec<u8>, bool);
+    type RecordedPlan = (Vec<u8>, String, bool);
+
     struct SpyReporter {
-        sqls: parking_lot::Mutex<Vec<(Vec<u8>, Vec<u8>, bool)>>,
-        plans: parking_lot::Mutex<Vec<(Vec<u8>, String, bool)>>,
+        sqls: parking_lot::Mutex<Vec<RecordedSql>>,
+        plans: parking_lot::Mutex<Vec<RecordedPlan>>,
     }
     impl SpyReporter {
         fn new() -> Self {
@@ -11558,4 +11561,547 @@ fn topsql_end_to_end_session_lifecycle_sampling_and_dist_sql_invalidation() {
         drop(s);
         assert!(stmt_stats.finished());
     });
+}
+
+/// D13.2 Slice 5 end-to-end session execution test:
+/// - `CREATE/DROP [SESSION|GLOBAL] BINDING` (SQL + shorthand `USING` + `SQL DIGEST` + `@user_var`)
+/// - `SET BINDING [DISABLED|ENABLED]` (SQL + `SQL DIGEST`) with Go v8.5.8 `go-bug-kept` always-warn
+/// - `ADMIN FLUSH BINDINGS` draining `InvalidBindingCache` + reloading cache
+/// - `SuperPriv` enforcement on `CREATE/DROP/SET` vs no `SuperPriv` on `ADMIN FLUSH/EVOLVE/RELOAD`
+/// - `validate_create_sql_binding_details` failing on nonexistent table / invalid hint without mutating cache
+/// - Query matching created binding (`@@last_plan_from_binding`) and dropping nonexistent returns 0 rows without error
+#[tokio::test]
+async fn d132_s5_session_and_global_binding_ddl_e2e() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use tidb_domain::bind_info_write::{
+        BindInfoStore, BindInfoTxnError, BindInfoWriteSchema, BindInfoWriteTxn,
+        encode_bind_info_record, encode_sql_index_kv, encode_time_index_kv,
+        utc_timestamp3_from_system_time,
+    };
+    use tidb_domain::{BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK, BindInfoRow};
+    use tidb_model::{ColumnInfo, DBInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_privilege::{Handle as PrivHandle, MySQLPrivilege, UserPrivileges, UserRecord};
+    use tidb_types::field_type::new_field_type;
+
+    /// Minimal `BindInfoStore` backed directly by `MockStore.rows` so `Domain`'s KV reads and
+    /// `BindInfoWriteTxn` writes share the exact same in-memory KV state.
+    struct MockSessionBindStore {
+        kv: Arc<MockStore>,
+        next_row_id: AtomicI64,
+    }
+    struct MockSessionBindTxn {
+        kv: Arc<MockStore>,
+        staged_puts: Vec<(Vec<u8>, Vec<u8>)>,
+        staged_deletes: Vec<Vec<u8>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BindInfoWriteTxn for MockSessionBindTxn {
+        async fn lock_keys(&mut self, _keys: Vec<Vec<u8>>) -> Result<(), BindInfoTxnError> {
+            Ok(())
+        }
+        async fn refresh_current_read_ts(&mut self) -> Result<(), BindInfoTxnError> {
+            Ok(())
+        }
+        async fn current_read_scan(
+            &mut self,
+            start: Vec<u8>,
+            end: Vec<u8>,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, BindInfoTxnError> {
+            let mut rows: Vec<(Vec<u8>, Vec<u8>)> = self
+                .kv
+                .rows
+                .lock()
+                .iter()
+                .filter(|(k, _)| k.as_slice() >= start.as_slice() && k.as_slice() < end.as_slice())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(rows)
+        }
+        async fn current_read_get(
+            &mut self,
+            key: Vec<u8>,
+        ) -> Result<Option<Vec<u8>>, BindInfoTxnError> {
+            Ok(self.kv.rows.lock().get(&key).cloned())
+        }
+        async fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> Result<(), BindInfoTxnError> {
+            self.staged_puts.push((key, val));
+            Ok(())
+        }
+        async fn insert(&mut self, key: Vec<u8>, val: Vec<u8>) -> Result<(), BindInfoTxnError> {
+            self.staged_puts.push((key, val));
+            Ok(())
+        }
+        async fn delete(&mut self, key: Vec<u8>) -> Result<(), BindInfoTxnError> {
+            self.staged_deletes.push(key);
+            Ok(())
+        }
+        async fn verify_table_info_unchanged(
+            &mut self,
+            _db_id: i64,
+            _table_id: i64,
+            _expected_json: &[u8],
+        ) -> Result<(), BindInfoTxnError> {
+            Ok(())
+        }
+        async fn commit(self: Box<Self>) -> Result<(), BindInfoTxnError> {
+            let mut map = self.kv.rows.lock();
+            for k in self.staged_deletes {
+                map.remove(&k);
+            }
+            for (k, v) in self.staged_puts {
+                map.insert(k, v);
+            }
+            Ok(())
+        }
+        async fn rollback(self: Box<Self>) {}
+    }
+
+    #[async_trait::async_trait]
+    impl BindInfoStore for MockSessionBindStore {
+        async fn load_table_info_raw(
+            &self,
+            _db_id: i64,
+            _table_id: i64,
+        ) -> Result<Option<Vec<u8>>, tidb_base::Error> {
+            Ok(None)
+        }
+        async fn begin_pessimistic(&self) -> Result<Box<dyn BindInfoWriteTxn>, BindInfoTxnError> {
+            Ok(Box::new(MockSessionBindTxn {
+                kv: Arc::clone(&self.kv),
+                staged_puts: Vec::new(),
+                staged_deletes: Vec::new(),
+            }))
+        }
+        async fn alloc_row_ids(
+            &self,
+            _db_id: i64,
+            _table_id: i64,
+            count: u64,
+            _auto_id_cache: i64,
+            _table_version: u16,
+        ) -> Result<(i64, i64), tidb_base::Error> {
+            let base = self.next_row_id.fetch_add(count as i64, Ordering::SeqCst);
+            Ok((base, base + count as i64))
+        }
+    }
+
+    let store = MockStore::new(10);
+    let domain = Arc::new(tidb_domain::new_domain(
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>
+    ));
+
+    // Build `mysql.bind_info` (tid=101, 11 cols + sql_index + time_index) and `test.t_bind` (tid=200).
+    let bind_cols: Vec<Arc<ColumnInfo>> = [
+        ("original_sql", tidb_base::mysql::TypeBlob),
+        ("bind_sql", tidb_base::mysql::TypeBlob),
+        ("default_db", tidb_base::mysql::TypeBlob),
+        ("status", tidb_base::mysql::TypeBlob),
+        ("create_time", tidb_base::mysql::TypeTimestamp),
+        ("update_time", tidb_base::mysql::TypeTimestamp),
+        ("charset", tidb_base::mysql::TypeBlob),
+        ("collation", tidb_base::mysql::TypeBlob),
+        ("source", tidb_base::mysql::TypeVarchar),
+        ("sql_digest", tidb_base::mysql::TypeVarchar),
+        ("plan_digest", tidb_base::mysql::TypeVarchar),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (name, tp))| {
+        Arc::new(ColumnInfo {
+            id: (i + 1) as i64,
+            name: CIStr::new(name),
+            offset: i as isize,
+            field_type: new_field_type(tp),
+            state: StatePublic,
+            ..Default::default()
+        })
+    })
+    .collect();
+    let sql_index = Arc::new(IndexInfo {
+        id: 1,
+        name: CIStr::new("sql_index"),
+        table: CIStr::new("bind_info"),
+        columns: Some(vec![
+            IndexColumn {
+                name: CIStr::new("original_sql"),
+                offset: 0,
+                length: 700,
+                use_changing_type: false,
+            },
+            IndexColumn {
+                name: CIStr::new("default_db"),
+                offset: 2,
+                length: 68,
+                use_changing_type: false,
+            },
+        ]),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let time_index = Arc::new(IndexInfo {
+        id: 2,
+        name: CIStr::new("time_index"),
+        table: CIStr::new("bind_info"),
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("update_time"),
+            offset: 5,
+            length: -1,
+            use_changing_type: false,
+        }]),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let bind_tbl = Arc::new(TableInfo {
+        id: 101,
+        name: CIStr::new("bind_info"),
+        columns: Some(bind_cols),
+        indices: Some(vec![sql_index, time_index]),
+        state: StatePublic,
+        version: 5,
+        max_column_id: 11,
+        ..Default::default()
+    });
+    let mut mysql_db = DBInfo {
+        id: 2,
+        name: CIStr::new("mysql"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    mysql_db.deprecated.tables = Some(vec![Arc::clone(&bind_tbl)]);
+
+    let t_bind_col = Arc::new(ColumnInfo {
+        id: 1,
+        name: CIStr::new("id"),
+        offset: 0,
+        field_type: new_field_type(tidb_base::mysql::TypeLonglong),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let t_bind = Arc::new(TableInfo {
+        id: 200,
+        name: CIStr::new("t_bind"),
+        columns: Some(vec![t_bind_col]),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let mut test_db = DBInfo {
+        id: 3,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    test_db.deprecated.tables = Some(vec![t_bind]);
+
+    let mut is_builder =
+        tidb_infoschema::new_builder(None, None, tidb_infoschema::infoschema_v2::new_data());
+    is_builder
+        .init_with_db_infos(vec![mysql_db, test_db], Vec::new(), Vec::new(), 1)
+        .await
+        .unwrap();
+    let is: tidb_executor::glue::InfoSchemaRef = Arc::new(is_builder.build(u64::MAX).await);
+    domain.info_cache().insert(Arc::clone(&is), 0);
+
+    // Seed the builtin lock row required by `LockBindInfoSQL` (`D13.2` S4).
+    let schema = BindInfoWriteSchema::resolve(2, Arc::clone(&bind_tbl)).unwrap();
+    let lock_ts = utc_timestamp3_from_system_time(std::time::SystemTime::now());
+    let lock_row = BindInfoRow {
+        original_sql: BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK.to_owned(),
+        bind_sql: "builtin_pseudo_sql_for_bind_lock".to_owned(),
+        default_db: "mysql".to_owned(),
+        status: "builtin".to_owned(),
+        create_time: lock_ts,
+        update_time: lock_ts,
+        charset: String::new(),
+        collation: String::new(),
+        source: "builtin".to_owned(),
+        sql_digest: String::new(),
+        plan_digest: String::new(),
+    };
+    let (lock_rec_key, lock_rec_val) = encode_bind_info_record(&schema, &lock_row, 1).unwrap();
+    let (sql_ik, sql_iv) = encode_sql_index_kv(&schema, &lock_row, 1).unwrap();
+    let (time_ik, time_iv) = encode_time_index_kv(&schema, &lock_row, 1).unwrap();
+    {
+        let mut map = store.rows.lock();
+        map.insert(lock_rec_key, lock_rec_val);
+        map.insert(sql_ik, sql_iv);
+        map.insert(time_ik, time_iv);
+    }
+
+    let bind_store = Arc::new(MockSessionBindStore {
+        kv: Arc::clone(&store),
+        next_row_id: AtomicI64::new(10),
+    });
+    domain.set_bind_info_store(Some(bind_store));
+    domain.reload_bind_info().await.unwrap();
+
+    // Helper: execute SQL and drain result rows as strings.
+    let parse_one = |sql: &str| {
+        tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
+            .unwrap_or_else(|e| panic!("parse `{sql}` failed: {e}"))
+            .stmts
+            .pop()
+            .unwrap()
+    };
+
+    // --- Part 1: Privilege check (non-SUPER user rejected on CREATE/DROP/SET, allowed on ADMIN FLUSH) ---
+    let mut priv_snap = MySQLPrivilege::new();
+    priv_snap.add_user(UserRecord::new(
+        "%",
+        "non_super",
+        tidb_base::mysql::SelectPriv,
+    ));
+    priv_snap.add_user(UserRecord::new(
+        "%",
+        "root",
+        tidb_base::mysql::SuperPriv | tidb_base::mysql::SelectPriv,
+    ));
+    let priv_handle = Arc::new(PrivHandle::new(priv_snap));
+
+    let mut unpriv = session(&store);
+    unpriv.set_domain(Some(Arc::clone(&domain)));
+    unpriv.set_domain_info_schema(Arc::clone(&is));
+    unpriv.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+        "non_super",
+        "%",
+        Arc::clone(&priv_handle),
+    ))));
+    unpriv.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "non_super".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    unpriv.vars_mut().current_db = "test".to_owned();
+
+    for denied_sql in [
+        "CREATE SESSION BINDING FOR SELECT * FROM t_bind WHERE id = 1 USING SELECT * FROM t_bind WHERE id = 1",
+        "DROP SESSION BINDING FOR SELECT * FROM t_bind WHERE id = 1",
+        "SET BINDING DISABLED FOR SELECT * FROM t_bind WHERE id = 1",
+    ] {
+        let err = unpriv
+            .execute_stmt(parse_one(denied_sql), denied_sql)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected privilege error for `{denied_sql}`"));
+        assert!(
+            err.to_string().contains("privilege check for 'Super'")
+                || err.to_string().contains("Access denied"),
+            "unexpected error for `{denied_sql}`: {err}"
+        );
+    }
+    unpriv
+        .execute_stmt(parse_one("ADMIN FLUSH BINDINGS"), "ADMIN FLUSH BINDINGS")
+        .await
+        .expect("ADMIN FLUSH BINDINGS must succeed without SuperPriv");
+
+    // --- Part 2: Privileged session (root) — Session Binding DDL E2E ---
+    let mut s = session(&store);
+    s.set_domain(Some(Arc::clone(&domain)));
+    s.set_domain_info_schema(Arc::clone(&is));
+    s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+        "root",
+        "%",
+        Arc::clone(&priv_handle),
+    ))));
+    s.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    s.vars_mut().current_db = "test".to_owned();
+
+    // Invalid hint fails without mutating session binding handle.
+    let bad_hint_sql = "CREATE SESSION BINDING FOR SELECT * FROM t_bind WHERE id = 1 USING SELECT /*+ non_exist_hint() */ * FROM t_bind WHERE id = 1";
+    assert!(
+        s.execute_stmt(parse_one(bad_hint_sql), bad_hint_sql)
+            .await
+            .is_err()
+    );
+    assert!(
+        s.vars()
+            .state
+            .session_binding_handle
+            .as_ref()
+            .unwrap()
+            .get_all_session_bindings()
+            .is_empty()
+    );
+
+    // Nonexistent table fails during `validate_create_sql_binding_details` (`get_hints_for_sql`) without mutating cache.
+    let bad_tbl_sql =
+        "CREATE SESSION BINDING FOR SELECT * FROM no_such_tbl USING SELECT * FROM no_such_tbl";
+    assert!(
+        s.execute_stmt(parse_one(bad_tbl_sql), bad_tbl_sql)
+            .await
+            .is_err()
+    );
+    assert!(
+        s.vars()
+            .state
+            .session_binding_handle
+            .as_ref()
+            .unwrap()
+            .get_all_session_bindings()
+            .is_empty()
+    );
+
+    // Create session binding (shorthand `USING`), verify `SHOW SESSION BINDINGS` + query hit.
+    let create_sess = "CREATE SESSION BINDING USING SELECT /*+ MAX_EXECUTION_TIME(2000) */ * FROM t_bind WHERE id = 1";
+    s.execute_stmt(parse_one(create_sess), create_sess)
+        .await
+        .expect("CREATE SESSION BINDING succeeds");
+    let sess_bindings = s
+        .vars()
+        .state
+        .session_binding_handle
+        .as_ref()
+        .unwrap()
+        .get_all_session_bindings();
+    assert_eq!(sess_bindings.len(), 1);
+    let sess_digest = sess_bindings[0].sql_digest.clone();
+
+    let rs = s
+        .execute_stmt(
+            parse_one("SELECT * FROM t_bind WHERE id = 42"),
+            "SELECT * FROM t_bind WHERE id = 42",
+        )
+        .await
+        .expect("bound SELECT succeeds")
+        .unwrap();
+    let _ = rs.close(&mut s).await;
+    assert!(
+        s.vars().found_in_binding,
+        "SELECT matching session binding must set found_in_binding"
+    );
+
+    // Drop session binding by `@user_var` digest, then dropping again succeeds with no error.
+    s.vars_mut()
+        .set_string_user_var("sd", sess_digest.as_bytes(), "");
+    s.execute_stmt(
+        parse_one("DROP SESSION BINDING FOR SQL DIGEST @sd"),
+        "DROP SESSION BINDING FOR SQL DIGEST @sd",
+    )
+    .await
+    .expect("DROP SESSION BINDING FOR SQL DIGEST @sd succeeds");
+    assert!(
+        s.vars()
+            .state
+            .session_binding_handle
+            .as_ref()
+            .unwrap()
+            .get_all_session_bindings()
+            .is_empty()
+    );
+    s.execute_stmt(
+        parse_one("DROP SESSION BINDING FOR SELECT * FROM t_bind WHERE id = 1"),
+        "DROP SESSION BINDING FOR SELECT * FROM t_bind WHERE id = 1",
+    )
+    .await
+    .expect("dropping nonexistent session binding succeeds without error");
+
+    // --- Part 3: Global Binding DDL + SET BINDING + ADMIN FLUSH E2E ---
+    // Note: `mysql.bind_info.update_time` has `TIMESTAMP(3)` (1ms) resolution and Go's
+    // `WHERE update_time < now` requires strictly increasing timestamps across consecutive writes.
+    let tick_ms = || tokio::time::sleep(std::time::Duration::from_millis(2));
+
+    let create_glob = "CREATE GLOBAL BINDING FOR SELECT * FROM t_bind WHERE id = 1 USING SELECT /*+ MAX_EXECUTION_TIME(3000) */ * FROM t_bind WHERE id = 1";
+    s.execute_stmt(parse_one(create_glob), create_glob)
+        .await
+        .expect("CREATE GLOBAL BINDING succeeds");
+    assert_eq!(domain.bind_info_cache().enabled_count(), 1);
+    let glob_digest = domain.bind_info_cache().all_bindings()[0]
+        .sql_digest
+        .clone();
+
+    // `SET BINDING DISABLED` updates status in storage+cache AND emits Go v8.5.8 always-warn.
+    tick_ms().await;
+    let set_dis = "SET BINDING DISABLED FOR SELECT * FROM t_bind WHERE id = 1";
+    s.execute_stmt(parse_one(set_dis), set_dis)
+        .await
+        .expect("SET BINDING DISABLED succeeds");
+    let warns: Vec<String> = s
+        .vars()
+        .stmt_ctx()
+        .get_warnings()
+        .into_iter()
+        .map(|w| w.err.to_string())
+        .collect();
+    assert!(
+        warns.iter().any(|w| w
+            .contains("There are no bindings can be set the status. Please check the SQL text")),
+        "SET BINDING DISABLED must emit Go v8.5.8 go-bug-kept always-warn, got {warns:?}"
+    );
+    assert_eq!(domain.bind_info_cache().enabled_count(), 0);
+    assert_eq!(
+        domain.bind_info_cache().all_bindings()[0].status,
+        "disabled"
+    );
+
+    // `SET BINDING ENABLED FOR SQL DIGEST` re-enables it AND emits the same always-warn.
+    tick_ms().await;
+    let set_en = format!("SET BINDING ENABLED FOR SQL DIGEST '{glob_digest}'");
+    s.execute_stmt(parse_one(&set_en), &set_en)
+        .await
+        .expect("SET BINDING ENABLED FOR SQL DIGEST succeeds");
+    assert_eq!(domain.bind_info_cache().enabled_count(), 1);
+    let warns2: Vec<String> = s
+        .vars()
+        .stmt_ctx()
+        .get_warnings()
+        .into_iter()
+        .map(|w| w.err.to_string())
+        .collect();
+    assert!(
+        warns2.iter().any(|w| w
+            .contains("There are no bindings can be set the status. Please check the SQL text")),
+        "SET BINDING ENABLED FOR SQL DIGEST must emit always-warn, got {warns2:?}"
+    );
+
+    // `ADMIN FLUSH BINDINGS` drains `InvalidBindingCache` and soft-deletes the queued binding.
+    tick_ms().await;
+    let active_entry = Arc::clone(&domain.bind_info_cache().all_bindings()[0]);
+    domain.add_invalid_global_binding(active_entry);
+    s.execute_stmt(parse_one("ADMIN FLUSH BINDINGS"), "ADMIN FLUSH BINDINGS")
+        .await
+        .expect("ADMIN FLUSH BINDINGS succeeds");
+    assert_eq!(
+        domain.bind_info_cache().enabled_count(),
+        0,
+        "ADMIN FLUSH BINDINGS must drop queued invalid global binding and refresh cache"
+    );
+
+    // Re-create global binding, verify `DROP GLOBAL BINDING` reports affected_rows = 1 then 0.
+    tick_ms().await;
+    s.execute_stmt(parse_one(create_glob), create_glob)
+        .await
+        .expect("re-create global binding succeeds");
+    assert_eq!(domain.bind_info_cache().enabled_count(), 1);
+
+    tick_ms().await;
+    let drop_glob = "DROP GLOBAL BINDING FOR SELECT * FROM t_bind WHERE id = 1";
+    s.execute_stmt(parse_one(drop_glob), drop_glob)
+        .await
+        .expect("DROP GLOBAL BINDING succeeds");
+    assert_eq!(s.vars().stmt_ctx().affected_rows(), 1);
+    assert_eq!(domain.bind_info_cache().enabled_count(), 0);
+
+    s.execute_stmt(parse_one(drop_glob), drop_glob)
+        .await
+        .expect("dropping nonexistent global binding succeeds with 0 affected rows");
+    assert_eq!(s.vars().stmt_ctx().affected_rows(), 0);
+
+    // `ADMIN EVOLVE BINDINGS` returns Go's exact not-GA error.
+    let err = s
+        .execute_stmt(parse_one("ADMIN EVOLVE BINDINGS"), "ADMIN EVOLVE BINDINGS")
+        .await
+        .err()
+        .expect("ADMIN EVOLVE BINDINGS must error when CheckTableBeforeDrop is false");
+    assert_eq!(
+        err.to_string(),
+        "Cannot enable baseline evolution feature, it is not generally available now"
+    );
+
+    domain.close().await;
 }

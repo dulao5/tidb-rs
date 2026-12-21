@@ -986,6 +986,11 @@ impl ExecStmt {
                 .await;
             self.phase_next_durations[0] += start.elapsed();
             r
+        } else if let Some(bind_exec) = e.as_sql_bind_mut() {
+            let start = Instant::now();
+            let r = bind_exec.next_with_sctx(sctx, &mut chk).await;
+            self.phase_next_durations[0] += start.elapsed();
+            r
         } else {
             self.next(ctx.as_ref().expect("exec_ctx present"), e, &mut chk)
                 .await
@@ -1152,7 +1157,7 @@ impl ExecStmt {
         if !tidb_sessionctx::topsql_state::top_sql_enabled() {
             // To reduce the performance impact on fast plan (zero extra heap allocations on
             // prepared point select when Top SQL is OFF).
-            if self.ps_stmt.is_some() || self.plan.as_ref().is_some_and(|p| is_fast_plan(p)) {
+            if self.ps_stmt.is_some() || self.plan.as_ref().is_some_and(is_fast_plan) {
                 return;
             }
             // Non-fast plan while Top SQL is OFF: lazily attach a task tag so that if Top SQL
@@ -1176,7 +1181,7 @@ impl ExecStmt {
                     ));
             }
             self.topsql_digest_guard = Some(tidb_observe::topsql::attach_sql_and_plan_info(
-                Some(&sql_digest),
+                Some(sql_digest),
                 Some(&plan_digest),
             ));
             return;
@@ -1227,8 +1232,8 @@ impl ExecStmt {
         // because TiKV ResourceGroupTag is unsampled and Dashboard needs metadata to decode TiKV records.
         if !sc.is_sql_registered.load(Ordering::SeqCst) {
             tidb_observe::topsql::register_sql(
-                &normalized_sql,
-                Some(&sql_digest),
+                normalized_sql,
+                Some(sql_digest),
                 vars.in_restricted_sql,
             );
         }
@@ -1238,7 +1243,7 @@ impl ExecStmt {
         }
         tidb_observe::topsql::register_plan(&normalized_plan, Some(&plan_digest));
         self.topsql_digest_guard = Some(tidb_observe::topsql::attach_sql_and_plan_info(
-            Some(&sql_digest),
+            Some(sql_digest),
             Some(&plan_digest),
         ));
     }

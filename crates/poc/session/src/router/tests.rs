@@ -9745,3 +9745,77 @@ fn strict_binary_prepare_global_temporary_table_runs_on_new_stack_with_plan_cach
         );
     }
 }
+
+/// D13.2 Slice 5: `CREATE/DROP/SET BINDING` and `ADMIN FLUSH/EVOLVE/RELOAD BINDINGS` route to the
+/// new stack (non-prepared only), while `ADMIN CAPTURE BINDINGS` stays off the new stack until S6.
+#[test]
+fn d132_s5_binding_ddl_and_admin_bindings_routing() {
+    use tidb_parser::ast;
+
+    for sql in [
+        "CREATE SESSION BINDING FOR SELECT * FROM t USING SELECT * FROM t",
+        "CREATE GLOBAL BINDING USING SELECT * FROM t",
+        "DROP SESSION BINDING FOR SELECT * FROM t",
+        "DROP GLOBAL BINDING FOR SQL DIGEST 'deadbeef'",
+        "SET BINDING DISABLED FOR SELECT * FROM t",
+        "SET BINDING ENABLED FOR SQL DIGEST 'deadbeef'",
+    ] {
+        let parsed = tidb_parser::parse(sql, &Default::default()).unwrap();
+        let stmt = &parsed.stmts[0];
+        assert!(
+            matches!(
+                stmt,
+                ast::Stmt::CreateBinding(_) | ast::Stmt::DropBinding(_) | ast::Stmt::SetBinding(_)
+            ),
+            "expected typed binding AST for `{sql}`"
+        );
+        assert!(
+            precheck::check_prepared_inner_stmt(stmt, "test").is_err(),
+            "`{sql}` must not be admitted as prepared statement"
+        );
+    }
+
+    for (sql, want_ok) in [
+        ("ADMIN FLUSH BINDINGS", true),
+        ("ADMIN EVOLVE BINDINGS", true),
+        ("ADMIN RELOAD BINDINGS", true),
+        ("ADMIN CAPTURE BINDINGS", false),
+    ] {
+        let parsed = tidb_parser::parse(sql, &Default::default()).unwrap();
+        let ast::Stmt::Admin(ref admin) = parsed.stmts[0] else {
+            panic!("expected Stmt::Admin for `{sql}`");
+        };
+        assert_eq!(
+            precheck::admin_precheck(admin, false).is_ok(),
+            want_ok,
+            "admin_precheck(false) mismatch for `{sql}`"
+        );
+        assert!(
+            precheck::admin_precheck(admin, true).is_err(),
+            "admin_precheck(true) must reject `{sql}`"
+        );
+    }
+
+    // End-to-end router check in Strict mode: `ADMIN EVOLVE BINDINGS` runs on `Engine::New`
+    // and surfaces Go's exact not-GA planner error rather than falling back to PoC.
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let new = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+    let mut r = Router::new(NewStackMode::Strict, Box::new(new), &p.values());
+    let err = block_on(r.query(&mut p, "ADMIN EVOLVE BINDINGS")).unwrap_err();
+    assert_eq!(
+        err.message,
+        "Cannot enable baseline evolution feature, it is not generally available now"
+    );
+    assert_eq!(r.last_stmt().engine, Engine::New);
+
+    // `ADMIN CAPTURE BINDINGS` stays rejected in Strict mode (falls back to PoC in Fallback) until S6.
+    let err = block_on(r.query(&mut p, "ADMIN CAPTURE BINDINGS")).unwrap_err();
+    assert!(
+        err.message.contains("unported")
+            || err.message.contains("strict")
+            || err.message.contains("ADMIN")
+            || err.code == 1235,
+        "expected strict-mode rejection for ADMIN CAPTURE BINDINGS, got {err:?}"
+    );
+}
