@@ -1031,7 +1031,7 @@ impl Executor for MemTableReaderExec {
             Retriever::StmtSummaryV2(r) => r.retrieve().await?,
             Retriever::MemTable(r) => r.retrieve_with_stmt(Some(ctx.stmt.as_ref())).await?,
             Retriever::HugeMemTable(r) => r.retrieve(ctx)?,
-            Retriever::TiDBTrx(r) => r.retrieve()?,
+            Retriever::TiDBTrx(r) => r.retrieve().await?,
             Retriever::Deadlocks(r) => r.retrieve().await?,
             Retriever::DataLockWaits(r) => r.retrieve().await?,
             Retriever::TiFlashSystemTable(r) => r.retrieve().await?,

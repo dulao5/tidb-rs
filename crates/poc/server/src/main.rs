@@ -1707,15 +1707,15 @@ fn main() {
             sync.shutdown().await;
             tidb_domain::infosync::clear_global_info_syncer();
         }
+        if stmt_summary_enable_persistent {
+            // Flush and sync persistent statements summary v2 before stopping Top SQL and
+            // shutting down ControlRuntime (Go `cmd/tidb-server/main.go:929`, D14.3).
+            tidb_observe::stmtsummary::v2::close_async().await;
+        }
         // Stop Top SQL background tasks (SingleTargetDataSink, RemoteTopSqlReporter,
         // SqlCpuCollector, stmtstats::Aggregator) before shutting down ControlRuntime
         // (Go `cmd/tidb-server/main.go:930`, D14.3).
         tidb_observe::topsql::close_async().await;
-        if stmt_summary_enable_persistent {
-            // Flush and sync persistent statements summary v2 before shutting down ControlRuntime
-            // (Go `cmd/tidb-server/main.go:961`, D14.3).
-            tidb_observe::stmtsummary::v2::close_async().await;
-        }
         // Step 5 (async portion): stop StoreLiveness probes, remove from `mc.cache`, and drop
         // data/control-plane clients before returning to the main thread to shut down
         // `ControlRuntime` and `ExecPool`.
