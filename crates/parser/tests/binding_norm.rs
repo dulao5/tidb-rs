@@ -121,3 +121,109 @@ fn normalize_stmt_for_binding_matches_qualified_unqualified_explain_and_wildcard
     assert!(normalize_stmt_for_binding(&parse_one("SHOW TABLES"), "test", false).is_none());
     assert!(normalize_stmt_for_binding(&parse_one("USE test"), "test", false).is_none());
 }
+
+#[test]
+fn d132_s5_binding_ddl_and_admin_parse_restore_roundtrip() {
+    use tidb_parser::ast::{AdminStmtType, BindingStatusType, Stmt};
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "create global binding for select * from t using select /*+ use_index(t, idx) */ * from t",
+            "CREATE GLOBAL BINDING FOR SELECT * FROM `t` USING SELECT /*+ USE_INDEX(`t` `idx`)*/ * FROM `t`",
+        ),
+        (
+            "create session binding for select * from t using select * from t",
+            "CREATE SESSION BINDING FOR SELECT * FROM `t` USING SELECT * FROM `t`",
+        ),
+        (
+            "create binding using select * from t",
+            "CREATE SESSION BINDING FOR SELECT * FROM `t` USING SELECT * FROM `t`",
+        ),
+        (
+            "create global binding from history using plan digest 'abc', @p",
+            "CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST 'abc', @`p`",
+        ),
+        (
+            "drop global binding for select * from t",
+            "DROP GLOBAL BINDING FOR SELECT * FROM `t`",
+        ),
+        (
+            "drop session binding for select * from t using select * from t",
+            "DROP SESSION BINDING FOR SELECT * FROM `t` USING SELECT * FROM `t`",
+        ),
+        (
+            "drop global binding for sql digest 'd1', @d2",
+            "DROP GLOBAL BINDING FOR SQL DIGEST 'd1', @`d2`",
+        ),
+        (
+            "set binding enabled for select * from t",
+            "SET BINDING ENABLED FOR SELECT * FROM `t`",
+        ),
+        (
+            "set binding disabled for select * from t using select * from t",
+            "SET BINDING DISABLED FOR SELECT * FROM `t` USING SELECT * FROM `t`",
+        ),
+        (
+            "set binding disabled for sql digest 'deadbeef'",
+            "SET BINDING DISABLED FOR SQL DIGEST 'deadbeef'",
+        ),
+        ("admin flush bindings", "ADMIN FLUSH BINDINGS"),
+        ("admin capture bindings", "ADMIN CAPTURE BINDINGS"),
+        ("admin evolve bindings", "ADMIN EVOLVE BINDINGS"),
+        ("admin reload bindings", "ADMIN RELOAD BINDINGS"),
+    ];
+
+    for (sql, want_restore) in cases {
+        let stmt = parse_one(sql);
+        assert!(
+            !matches!(stmt, Stmt::Unported(_)),
+            "expected typed AST for `{sql}`, got {stmt:?}"
+        );
+        let mut out = String::new();
+        stmt.restore(&mut out)
+            .unwrap_or_else(|e| panic!("restore `{sql}` failed: {e}"));
+        assert_eq!(out, *want_restore, "restore mismatch for `{sql}`");
+        let reparsed = parse_one(&out);
+        let mut out2 = String::new();
+        reparsed.restore(&mut out2).unwrap();
+        assert_eq!(out2, out, "round-trip mismatch for `{sql}`");
+    }
+
+    // Spot-check typed fields on each binding statement family and ADMIN binding ops.
+    let Stmt::CreateBinding(cb) = parse_one("create binding using select 1") else {
+        panic!("expected CreateBinding");
+    };
+    assert!(!cb.global_scope);
+    assert!(cb.origin_node.is_none());
+    assert!(cb.effective_origin().is_some());
+    assert_eq!(cb.effective_origin_text(), "select 1");
+
+    let Stmt::DropBinding(db) = parse_one("drop global binding for sql digest 'd1', @v1") else {
+        panic!("expected DropBinding");
+    };
+    assert!(db.global_scope);
+    assert_eq!(db.sql_digests.len(), 2);
+    assert_eq!(db.sql_digests[0].string_lit, "d1");
+    assert_eq!(db.sql_digests[1].user_var.as_ref().unwrap().name, "v1");
+
+    let Stmt::SetBinding(sb) = parse_one("set binding disabled for sql digest 'deadbeef'") else {
+        panic!("expected SetBinding");
+    };
+    assert_eq!(sb.binding_status_type, BindingStatusType::Disabled);
+    assert_eq!(sb.sql_digest, "deadbeef");
+
+    for (sql, want_tp) in [
+        ("admin flush bindings", AdminStmtType::AdminFlushBindings),
+        (
+            "admin capture bindings",
+            AdminStmtType::AdminCaptureBindings,
+        ),
+        ("admin evolve bindings", AdminStmtType::AdminEvolveBindings),
+        ("admin reload bindings", AdminStmtType::AdminReloadBindings),
+    ] {
+        let Stmt::Admin(a) = parse_one(sql) else {
+            panic!("expected AdminStmt for `{sql}`");
+        };
+        assert_eq!(a.tp, want_tp, "wrong AdminStmtType for `{sql}`");
+    }
+}

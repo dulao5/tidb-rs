@@ -42,6 +42,7 @@ use crate::core::preprocess::InfoSchemaHandle;
 use crate::core::resolve::new_node_w_with_ctx;
 use crate::core::rule::logical_rules::FlagPruneColumns;
 use crate::hint::{HintedTable, PlanHints, QBHintBuildState, QBHintHandler};
+use crate::physicalop::new_base_physical_plan;
 use crate::planctx::PlanCtx;
 use crate::util::path::{INDEX_LOOK_UP_PUSH_DOWN_BY_HINT, INDEX_LOOK_UP_PUSH_DOWN_BY_SYS_VAR};
 use crate::util::{AccessPath, HandleCols};
@@ -2000,6 +2001,56 @@ pub fn check_hinted_sql(sql: &str, charset: &str, collation: &str, db: &str) -> 
     Ok(())
 }
 
+/// `utilparser.GetDefaultDB` (`pkg/util/parser/ast.go:27-34`): returns `current_db` if any
+/// `TableName` in `stmt` has an empty schema qualifier, else `""`.
+// go: pkg/util/parser/ast.go GetDefaultDB L1
+fn binding_default_db(stmt: &Stmt, current_db: &str) -> String {
+    if tidb_parser::collect_table_names(stmt)
+        .iter()
+        .any(|(db, _)| db.is_empty())
+    {
+        current_db.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// `collectStrOrUserVarList` (`pkg/planner/core/planbuilder.go:917-943`): resolves string literals
+/// and `@user_var` elements, splits each by `,`, trims whitespace, and drops empty entries.
+// go: collectStrOrUserVarList L1
+fn collect_str_or_user_var_list(
+    ctx: &PlanCtx<'_>,
+    list: &[tidb_parser::ast::StringOrUserVar],
+) -> Result<Vec<String>, Error> {
+    let mut result = Vec::with_capacity(list.len());
+    for single in list {
+        let s = if let Some(uv) = &single.user_var {
+            use tidb_sessionctx::variable::uservars::UserVarsReader as _;
+            let Some(val) = ctx
+                .vars
+                .state
+                .user_vars
+                .get_user_var_val(&uv.name.to_lowercase())
+            else {
+                return Err(Error::plain(format!(
+                    "can't find specified user variable: {}",
+                    uv.name
+                )));
+            };
+            String::from_utf8_lossy(&val.to_string()?).into_owned()
+        } else {
+            single.string_lit.clone()
+        };
+        for part in s.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                result.push(trimmed.to_owned());
+            }
+        }
+    }
+    Ok(result)
+}
+
 // go: isTiKVIndexByName L1
 pub fn is_tikv_index_by_name(
     idx_name: &CIStr,
@@ -3428,6 +3479,50 @@ impl<'ast> PlanBuilder<'ast> {
                     show_slow,
                 })
             }
+            A::AdminFlushBindings => {
+                // Match Go `PlanBuilder.buildAdmin` (`planbuilder.go:1717-1718`): returns early
+                // before `appendVisitInfo(..., mysql.SuperPriv, ...)`, requiring no SuperPriv.
+                return Ok(Arc::new(SQLBindPlan {
+                    base: new_base_physical_plan(ctx, "", 0),
+                    schema: tidb_expression::Schema::default(),
+                    output_names: Vec::new(),
+                    sql_bind_op: SQLBindOpType::OpFlushBindings,
+                    is_global: true,
+                    details: Vec::new(),
+                }));
+            }
+            A::AdminCaptureBindings => {
+                // Match Go `PlanBuilder.buildAdmin` (`planbuilder.go:1719-1720`): no SuperPriv.
+                return Ok(Arc::new(SQLBindPlan {
+                    base: new_base_physical_plan(ctx, "", 0),
+                    schema: tidb_expression::Schema::default(),
+                    output_names: Vec::new(),
+                    sql_bind_op: SQLBindOpType::OpCaptureBindings,
+                    is_global: true,
+                    details: Vec::new(),
+                }));
+            }
+            A::AdminEvolveBindings => {
+                // Match Go `PlanBuilder.buildAdmin` (`planbuilder.go:1721-1727`): returns early
+                // before `appendVisitInfo(..., mysql.SuperPriv, ...)`. When `CheckTableBeforeDrop`
+                // is false (the default), returns the not-GA error; otherwise returns
+                // `OpEvolveBindings` (which executes as a no-op in `SQLBindExec`).
+                if !tidb_base::config::CheckTableBeforeDrop
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(Error::plain(
+                        "Cannot enable baseline evolution feature, it is not generally available now",
+                    ));
+                }
+                return Ok(Arc::new(SQLBindPlan {
+                    base: new_base_physical_plan(ctx, "", 0),
+                    schema: tidb_expression::Schema::default(),
+                    output_names: Vec::new(),
+                    sql_bind_op: SQLBindOpType::OpEvolveBindings,
+                    is_global: true,
+                    details: Vec::new(),
+                }));
+            }
             A::AdminReloadBindings => {
                 // Match Go `PlanBuilder.buildAdmin` (`planbuilder.go:1728-1729`): returns early
                 // before `appendVisitInfo(..., mysql.SuperPriv, ...)`, requiring no SuperPriv.
@@ -3436,6 +3531,8 @@ impl<'ast> PlanBuilder<'ast> {
                     schema: tidb_expression::Schema::default(),
                     output_names: Vec::new(),
                     sql_bind_op: SQLBindOpType::OpReloadBindings,
+                    is_global: true,
+                    details: Vec::new(),
                 }));
             }
             A::AdminShowDDLJobs => {
@@ -3447,6 +3544,227 @@ impl<'ast> PlanBuilder<'ast> {
         // Admin command can only be executed by administrator.
         append_visit_info(&mut self.visit_info, mysql::SuperPriv.0, "", "", "", None);
         Ok(plan)
+    }
+
+    /// `PlanBuilder.buildCreateBindPlan` (`pkg/planner/core/planbuilder.go:1043-1078`).
+    // go: PlanBuilder.buildCreateBindPlan L1
+    pub fn build_create_bind_plan(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        v: &tidb_parser::ast::CreateBindingStmt,
+    ) -> Result<PhysicalPlanRef, Error> {
+        use crate::core::common_plans::{SQLBindOpDetail, SQLBindOpType, SQLBindPlan};
+        use crate::core::logical_plan_builder::append_visit_info;
+
+        if v.hinted_node.is_none() {
+            return self.build_create_bind_plan_from_plan_digest(ctx, v);
+        }
+        let origin = v.effective_origin().expect("hinted_node is Some");
+        let hinted = v.hinted_node.as_deref().expect("hinted_node is Some");
+        if matches!(origin, Stmt::Unported(_)) {
+            return Err(crate::bindinfo::unported_binding_ast_error(
+                v.effective_origin_text(),
+                "CREATE BINDING on unported/DML statement",
+            ));
+        }
+        if matches!(hinted, Stmt::Unported(_)) {
+            return Err(crate::bindinfo::unported_binding_ast_error(
+                &v.hinted_text,
+                "CREATE BINDING on unported/DML statement",
+            ));
+        }
+        let (charset, collation) = ctx.vars.get_charset_info();
+        let current_db = ctx.vars.current_db.clone();
+        check_hinted_sql(&v.hinted_text, &charset, &collation, &current_db)?;
+
+        let restored_sql = origin
+            .restore_with_default_db(&current_db)
+            .unwrap_or_else(|_| v.effective_origin_text().to_owned());
+        let bind_sql = hinted
+            .restore_with_default_db(&current_db)
+            .unwrap_or_else(|_| v.hinted_text.clone());
+        let db = binding_default_db(origin, &current_db);
+        let (normd_orig_sql, sql_digest) = tidb_parser::normalize_digest_for_binding(&restored_sql);
+
+        let plan = SQLBindPlan {
+            base: new_base_physical_plan(ctx, "", 0),
+            schema: tidb_expression::Schema::default(),
+            output_names: Vec::new(),
+            sql_bind_op: SQLBindOpType::OpSQLBindCreate,
+            is_global: v.global_scope,
+            details: vec![SQLBindOpDetail {
+                normd_orig_sql,
+                bind_sql,
+                db,
+                charset,
+                collation,
+                source: "manual".to_owned(),
+                sql_digest: sql_digest.string().to_owned(),
+                plan_digest: String::new(),
+                new_status: String::new(),
+            }],
+        };
+        append_visit_info(&mut self.visit_info, mysql::SuperPriv.0, "", "", "", None);
+        Ok(Arc::new(plan))
+    }
+
+    /// `PlanBuilder.buildCreateBindPlanFromPlanDigest` (`pkg/planner/core/planbuilder.go:1013-1041`).
+    // glue: stub of buildCreateBindPlanFromPlanDigest, blocked-by:D12.13 (cluster_statements_summary remote scan)
+    fn build_create_bind_plan_from_plan_digest(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        v: &tidb_parser::ast::CreateBindingStmt,
+    ) -> Result<PhysicalPlanRef, Error> {
+        use crate::core::logical_plan_builder::append_visit_info;
+
+        let plan_digests = collect_str_or_user_var_list(ctx, &v.plan_digests)?;
+        if plan_digests.is_empty() {
+            return Err(Error::plain("plan digest is empty"));
+        }
+        append_visit_info(&mut self.visit_info, mysql::SuperPriv.0, "", "", "", None);
+        Err(blocked(
+            "D12.13",
+            "CREATE BINDING FROM HISTORY (cluster_statements_summary remote scan)",
+        ))
+    }
+
+    /// `PlanBuilder.buildDropBindPlan` (`pkg/planner/core/planbuilder.go:797-837`).
+    // go: PlanBuilder.buildDropBindPlan L1
+    pub fn build_drop_bind_plan(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        v: &tidb_parser::ast::DropBindingStmt,
+    ) -> Result<PhysicalPlanRef, Error> {
+        use crate::core::common_plans::{SQLBindOpDetail, SQLBindOpType, SQLBindPlan};
+        use crate::core::logical_plan_builder::append_visit_info;
+
+        let current_db = ctx.vars.current_db.clone();
+        let plan = if let Some(origin) = v.origin_node.as_deref() {
+            if matches!(origin, Stmt::Unported(_)) {
+                return Err(crate::bindinfo::unported_binding_ast_error(
+                    &v.origin_text,
+                    "DROP BINDING on unported/DML statement",
+                ));
+            }
+            let (normd_orig_sql, sql_digest_with_db) =
+                tidb_parser::normalize_stmt_for_binding(origin, &current_db, false).ok_or_else(
+                    || Error::plain("failed to normalize statement for DROP BINDING"),
+                )?;
+            let mut detail = SQLBindOpDetail {
+                normd_orig_sql,
+                db: binding_default_db(origin, &current_db),
+                sql_digest: sql_digest_with_db,
+                ..Default::default()
+            };
+            if let Some(hinted) = v.hinted_node.as_deref() {
+                if matches!(hinted, Stmt::Unported(_)) {
+                    return Err(crate::bindinfo::unported_binding_ast_error(
+                        &v.hinted_text,
+                        "DROP BINDING USING on unported/DML statement",
+                    ));
+                }
+                detail.bind_sql = hinted
+                    .restore_with_default_db(&current_db)
+                    .unwrap_or_else(|_| v.hinted_text.clone());
+            }
+            SQLBindPlan {
+                base: new_base_physical_plan(ctx, "", 0),
+                schema: tidb_expression::Schema::default(),
+                output_names: Vec::new(),
+                sql_bind_op: SQLBindOpType::OpSQLBindDrop,
+                is_global: v.global_scope,
+                details: vec![detail],
+            }
+        } else {
+            let sql_digests = collect_str_or_user_var_list(ctx, &v.sql_digests)?;
+            if sql_digests.is_empty() {
+                return Err(Error::plain("sql digest is empty"));
+            }
+            let details = sql_digests
+                .into_iter()
+                .map(|sql_digest| SQLBindOpDetail {
+                    sql_digest,
+                    ..Default::default()
+                })
+                .collect();
+            SQLBindPlan {
+                base: new_base_physical_plan(ctx, "", 0),
+                schema: tidb_expression::Schema::default(),
+                output_names: Vec::new(),
+                sql_bind_op: SQLBindOpType::OpSQLBindDropByDigest,
+                is_global: v.global_scope,
+                details,
+            }
+        };
+        append_visit_info(&mut self.visit_info, mysql::SuperPriv.0, "", "", "", None);
+        Ok(Arc::new(plan))
+    }
+
+    /// `PlanBuilder.buildSetBindingStatusPlan` (`pkg/planner/core/planbuilder.go:839-873`).
+    // go: PlanBuilder.buildSetBindingStatusPlan L1
+    pub fn build_set_binding_status_plan(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        v: &tidb_parser::ast::SetBindingStmt,
+    ) -> Result<PhysicalPlanRef, Error> {
+        use crate::core::common_plans::{SQLBindOpDetail, SQLBindOpType, SQLBindPlan};
+        use crate::core::logical_plan_builder::append_visit_info;
+
+        let current_db = ctx.vars.current_db.clone();
+        let (sql_bind_op, mut detail) = if let Some(origin) = v.origin_node.as_deref() {
+            if matches!(origin, Stmt::Unported(_)) {
+                return Err(crate::bindinfo::unported_binding_ast_error(
+                    &v.origin_text,
+                    "SET BINDING on unported/DML statement",
+                ));
+            }
+            let restored = origin
+                .restore_with_default_db(&current_db)
+                .unwrap_or_else(|_| v.origin_text.clone());
+            (
+                SQLBindOpType::OpSetBindingStatus,
+                SQLBindOpDetail {
+                    normd_orig_sql: tidb_parser::normalize_for_binding(&restored, false),
+                    db: binding_default_db(origin, &current_db),
+                    ..Default::default()
+                },
+            )
+        } else if !v.sql_digest.is_empty() {
+            (
+                SQLBindOpType::OpSetBindingStatusByDigest,
+                SQLBindOpDetail {
+                    sql_digest: v.sql_digest.clone(),
+                    ..Default::default()
+                },
+            )
+        } else {
+            return Err(Error::plain("sql digest is empty"));
+        };
+        detail.new_status = match v.binding_status_type {
+            tidb_parser::ast::BindingStatusType::Enabled => "enabled".to_owned(),
+            tidb_parser::ast::BindingStatusType::Disabled => "disabled".to_owned(),
+        };
+        if let Some(hinted) = v.hinted_node.as_deref() {
+            if matches!(hinted, Stmt::Unported(_)) {
+                return Err(crate::bindinfo::unported_binding_ast_error(
+                    &v.hinted_text,
+                    "SET BINDING USING on unported/DML statement",
+                ));
+            }
+            detail.bind_sql = hinted
+                .restore_with_default_db(&current_db)
+                .unwrap_or_else(|_| v.hinted_text.clone());
+        }
+        let plan = SQLBindPlan {
+            base: new_base_physical_plan(ctx, "", 0),
+            schema: tidb_expression::Schema::default(),
+            output_names: Vec::new(),
+            sql_bind_op,
+            is_global: true,
+            details: vec![detail],
+        };
+        append_visit_info(&mut self.visit_info, mysql::SuperPriv.0, "", "", "", None);
+        Ok(Arc::new(plan))
     }
 
     /// Logical plan arm of `PlanBuilder.buildAdmin` for `ADMIN SHOW DDL JOBS [num] [WHERE ...]`.

@@ -410,6 +410,8 @@ enum PNode<'n> {
     Explain(&'n ast::ExplainStmt),
     Show(&'n mut ast::ShowStmt),
     CreateIndex(&'n ast::CreateIndexStmt),
+    CreateBinding(&'n mut ast::CreateBindingStmt),
+    DropBinding(&'n mut ast::DropBindingStmt),
     Other,
 }
 
@@ -420,6 +422,59 @@ impl Preprocessor<'_> {
             PNode::CreateIndex(node) => {
                 self.stmt_tp = TYPE_CREATE;
                 self.check_create_index_grammar(node);
+            }
+            PNode::CreateBinding(node) => {
+                self.stmt_tp = TYPE_CREATE;
+                if node.hinted_node.is_some() {
+                    erase_last_semicolon(&mut node.origin_text);
+                    erase_last_semicolon(&mut node.hinted_text);
+                    let default_db = self.vars.current_db.clone();
+                    let origin_text = node.effective_origin_text().to_owned();
+                    let hinted_text = node.hinted_text.clone();
+                    if let (Some(orig), Some(hinted)) =
+                        (node.effective_origin(), node.hinted_node.as_deref())
+                    {
+                        self.check_bind_grammar(
+                            orig,
+                            &origin_text,
+                            hinted,
+                            &hinted_text,
+                            &default_db,
+                        );
+                    }
+                }
+                return true;
+            }
+            PNode::DropBinding(node) => {
+                self.stmt_tp = TYPE_DROP;
+                if node.origin_node.is_some() {
+                    erase_last_semicolon(&mut node.origin_text);
+                    if let Some(orig) = node.origin_node.as_deref()
+                        && matches!(orig, Stmt::Unported(_))
+                    {
+                        self.err = Some(crate::bindinfo::unported_binding_ast_error(
+                            &node.origin_text,
+                            "DROP BINDING on unported/DML statement",
+                        ));
+                    } else if node.hinted_node.is_some() {
+                        erase_last_semicolon(&mut node.hinted_text);
+                        let default_db = self.vars.current_db.clone();
+                        let origin_text = node.origin_text.clone();
+                        let hinted_text = node.hinted_text.clone();
+                        if let (Some(orig), Some(hinted)) =
+                            (node.origin_node.as_deref(), node.hinted_node.as_deref())
+                        {
+                            self.check_bind_grammar(
+                                orig,
+                                &origin_text,
+                                hinted,
+                                &hinted_text,
+                                &default_db,
+                            );
+                        }
+                    }
+                }
+                return true;
             }
             PNode::Select(node) => {
                 self.stmt_tp = TYPE_SELECT;
@@ -798,6 +853,91 @@ impl Preprocessor<'_> {
         }
         if let Err(err) = check_index_info(&stmt.index_name, &stmt.index_part_specifications) {
             self.err = Some(err);
+        }
+    }
+
+    /// Validates grammar, table temporary-ness, and hint-stripped normalized SQL equality for
+    /// `CREATE BINDING` / `DROP BINDING ... USING ...` (`pkg/planner/core/preprocess.go:558-611`).
+    // go: preprocessor.checkBindGrammar L2 (DML ASTs fail closed via unported_binding_ast_error -> blocked-by:D09.15)
+    fn check_bind_grammar(
+        &mut self,
+        origin_node: &Stmt,
+        origin_text: &str,
+        hinted_node: &Stmt,
+        hinted_text: &str,
+        default_db: &str,
+    ) {
+        if matches!(origin_node, Stmt::Unported(_)) {
+            self.err = Some(crate::bindinfo::unported_binding_ast_error(
+                origin_text,
+                "CREATE/DROP BINDING on unported/DML statement",
+            ));
+            return;
+        }
+        if matches!(hinted_node, Stmt::Unported(_)) {
+            self.err = Some(crate::bindinfo::unported_binding_ast_error(
+                hinted_text,
+                "CREATE/DROP BINDING on unported/DML statement",
+            ));
+            return;
+        }
+        let orig_tp = bindable_stmt_type(origin_node);
+        let hinted_tp = bindable_stmt_type(hinted_node);
+        if orig_tp == TYPE_INVALID || hinted_tp == TYPE_INVALID {
+            self.err = Some(Error::plain(
+                "create binding doesn't support this type of query",
+            ));
+            return;
+        }
+        if orig_tp != hinted_tp {
+            self.err = Some(Error::plain(
+                "hinted sql and original sql have different query types",
+            ));
+            return;
+        }
+
+        // Check the bind operation is not on any temporary table (ignore ErrTableNotExists so
+        // `DROP TABLE t; DROP BINDING FOR ... t` succeeds, matching Go preprocess.go:580-595).
+        for (schema, name) in tidb_parser::collect_table_names(origin_node) {
+            let tn = TableName {
+                schema: tidb_parser::ast::CIStr::new(&schema),
+                name: tidb_parser::ast::CIStr::new(&name),
+                ..Default::default()
+            };
+            match self.table_by_name(&tn) {
+                Ok(tbl) => {
+                    if tbl.temp_table_type != tidb_model::TempTableNone {
+                        self.err = Some(
+                            tidb_base::dbterror::plannererrors::ErrOptOnTemporaryTable
+                                .gen_with_stack_by_args(tidb_base::go_args!["create binding"]),
+                        );
+                        return;
+                    }
+                }
+                Err(err) => {
+                    if tidb_infoschema::error::ErrTableNotExists.equal(&err) {
+                        continue;
+                    }
+                    self.err = Some(err);
+                    return;
+                }
+            }
+        }
+
+        let origin_restored = match origin_node.restore_with_default_db(default_db) {
+            Ok(s) => s,
+            Err(_) => origin_text.to_owned(),
+        };
+        let hinted_restored = match hinted_node.restore_with_default_db(default_db) {
+            Ok(s) => s,
+            Err(_) => hinted_text.to_owned(),
+        };
+        let origin_sql = tidb_parser::normalize_for_binding(&origin_restored, false);
+        let hinted_sql = tidb_parser::normalize_for_binding(&hinted_restored, false);
+        if origin_sql != hinted_sql {
+            self.err = Some(Error::plain(format!(
+                "hinted sql and origin sql don't match when hinted sql erase the hint info, after erase hint info, originSQL:{origin_sql}, hintedSQL:{hinted_sql}"
+            )));
         }
     }
 
@@ -1225,12 +1365,12 @@ fn check_index_info(
     check_duplicate_column_name(index_part_specifications)
 }
 
-/// EraseLastSemicolon removes last semicolon of sql.
-///
-/// Only called by SQL binding statements (D13.2).
-// glue: stub of EraseLastSemicolon, blocked-by:D13.2 (SQL binding statement preprocessing)
-pub fn erase_last_semicolon() -> Result<(), Error> {
-    Err(blocked("D13.2", "EraseLastSemicolon (SQL binding)"))
+/// EraseLastSemicolon removes last semicolon of sql (`pkg/planner/core/preprocess.go:463`).
+// go: EraseLastSemicolon L1
+pub fn erase_last_semicolon(sql: &mut String) {
+    if sql.ends_with(';') {
+        sql.pop();
+    }
 }
 
 /// EraseLastSemicolonInSQL removes last semicolon of the SQL.
@@ -1613,6 +1753,48 @@ impl Walker<'_, '_> {
             Stmt::Set(set) => self.set_stmt(set),
             Stmt::CreateIndex(create_idx) => self.create_index(create_idx),
             Stmt::DropIndex(drop_idx) => self.drop_index(drop_idx),
+            Stmt::CreateBinding(cb) => {
+                if self.0.enter(PNode::CreateBinding(cb)) {
+                    return self.0.leave(PNode::Other);
+                }
+                self.0.leave(PNode::Other)
+            }
+            Stmt::DropBinding(db) => {
+                if self.0.enter(PNode::DropBinding(db)) {
+                    return self.0.leave(PNode::Other);
+                }
+                self.0.leave(PNode::Other)
+            }
+            Stmt::SetBinding(sb) => {
+                if self.0.enter(PNode::Other) {
+                    return self.0.leave(PNode::Other);
+                }
+                if let Some(orig) = sb.origin_node.as_mut() {
+                    if matches!(**orig, Stmt::Unported(_)) {
+                        self.0.err = Some(crate::bindinfo::unported_binding_ast_error(
+                            &sb.origin_text,
+                            "SET BINDING on unported/DML statement",
+                        ));
+                        return false;
+                    }
+                    if !self.stmt(orig) {
+                        return false;
+                    }
+                }
+                if let Some(hinted) = sb.hinted_node.as_mut() {
+                    if matches!(**hinted, Stmt::Unported(_)) {
+                        self.0.err = Some(crate::bindinfo::unported_binding_ast_error(
+                            &sb.hinted_text,
+                            "SET BINDING on unported/DML statement",
+                        ));
+                        return false;
+                    }
+                    if !self.stmt(hinted) {
+                        return false;
+                    }
+                }
+                self.0.leave(PNode::Other)
+            }
             Stmt::Admin(admin) => {
                 if self.0.enter(PNode::Other) {
                     return self.0.leave(PNode::Other);

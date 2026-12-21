@@ -980,6 +980,11 @@ impl ExecStmt {
                 .await;
             self.phase_next_durations[0] += start.elapsed();
             r
+        } else if let Some(bind_exec) = e.as_sql_bind_mut() {
+            let start = Instant::now();
+            let r = bind_exec.next_with_sctx(sctx, &mut chk).await;
+            self.phase_next_durations[0] += start.elapsed();
+            r
         } else {
             self.next(ctx.as_ref().expect("exec_ctx present"), e, &mut chk)
                 .await

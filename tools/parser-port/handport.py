@@ -1642,6 +1642,43 @@ act("AdminStmt", "admin show ddl job queries AdminStmtLimitOpt",
     "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowDDLJobQueriesWithRange, limit_simple: *$6, ..Default::default() }))")
 act("AdminStmt", "admin show bdr role",
     "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowBDRRole, ..Default::default() }))")
+act("AdminStmt", "admin flush bindings",
+    "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminFlushBindings, ..Default::default() }))")
+act("AdminStmt", "admin capture bindings",
+    "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminCaptureBindings, ..Default::default() }))")
+act("AdminStmt", "admin evolve bindings",
+    "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminEvolveBindings, ..Default::default() }))")
+act("AdminStmt", "admin reload bindings",
+    "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminReloadBindings, ..Default::default() }))")
+
+# --- SQL Binding DDL / SET BINDING (D13.2 S5) ----------------------------------------------------
+act("BindingStatusType", "enabled", "BindingStatusType::Enabled")
+act("BindingStatusType", "disabled", "BindingStatusType::Disabled")
+act("StringLitOrUserVariableList", "StringLitOrUserVariable", "vec![*$1]")
+act("StringLitOrUserVariableList", "StringLitOrUserVariableList ',' StringLitOrUserVariable",
+    "{ let mut v = $1; v.push(*$3); v }")
+act("StringLitOrUserVariable", "stringLit",
+    "Box::new(StringOrUserVar { string_lit: tok_text($lexer, &$1), user_var: None })")
+act("StringLitOrUserVariable", "UserVariable",
+    "{ match $1 { Expr::Variable(v) => Box::new(StringOrUserVar { string_lit: String::new(), user_var: Some(v) }), _ => Box::new(StringOrUserVar::default()) } }")
+act("CreateBindingStmt", "create GlobalScope binding forKwd BindableStmt using BindableStmt",
+    "Stmt::CreateBinding(Box::new(CreateBindingStmt { global_scope: $2, origin_node: Some(Box::new($5)), origin_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$4).end(), tok_span(&$6).start()))).trim().to_owned(), hinted_node: Some(Box::new($7)), hinted_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$6).end(), $span.end()))).trim().to_owned(), plan_digests: Vec::new() }))")
+act("CreateBindingStmt", "create GlobalScope binding using BindableStmt",
+    "Stmt::CreateBinding(Box::new(CreateBindingStmt { global_scope: $2, origin_node: None, origin_text: String::new(), hinted_node: Some(Box::new($5)), hinted_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$4).end(), $span.end()))).trim().to_owned(), plan_digests: Vec::new() }))")
+act("CreateBindingStmt", "create GlobalScope binding from history using plan digest StringLitOrUserVariableList",
+    "Stmt::CreateBinding(Box::new(CreateBindingStmt { global_scope: $2, origin_node: None, origin_text: String::new(), hinted_node: None, hinted_text: String::new(), plan_digests: $9 }))")
+act("DropBindingStmt", "drop GlobalScope binding forKwd BindableStmt",
+    "Stmt::DropBinding(Box::new(DropBindingStmt { global_scope: $2, origin_node: Some(Box::new($5)), origin_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$4).end(), $span.end()))).trim().to_owned(), hinted_node: None, hinted_text: String::new(), sql_digests: Vec::new() }))")
+act("DropBindingStmt", "drop GlobalScope binding forKwd BindableStmt using BindableStmt",
+    "Stmt::DropBinding(Box::new(DropBindingStmt { global_scope: $2, origin_node: Some(Box::new($5)), origin_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$4).end(), tok_span(&$6).start()))).trim().to_owned(), hinted_node: Some(Box::new($7)), hinted_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$6).end(), $span.end()))).trim().to_owned(), sql_digests: Vec::new() }))")
+act("DropBindingStmt", "drop GlobalScope binding forKwd sql digest StringLitOrUserVariableList",
+    "Stmt::DropBinding(Box::new(DropBindingStmt { global_scope: $2, origin_node: None, origin_text: String::new(), hinted_node: None, hinted_text: String::new(), sql_digests: $7 }))")
+act("SetBindingStmt", "set binding BindingStatusType forKwd BindableStmt",
+    "Stmt::SetBinding(Box::new(SetBindingStmt { binding_status_type: $3, origin_node: Some(Box::new($5)), origin_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$4).end(), $span.end()))).trim().to_owned(), hinted_node: None, hinted_text: String::new(), sql_digest: String::new() }))")
+act("SetBindingStmt", "set binding BindingStatusType forKwd BindableStmt using BindableStmt",
+    "Stmt::SetBinding(Box::new(SetBindingStmt { binding_status_type: $3, origin_node: Some(Box::new($5)), origin_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$4).end(), tok_span(&$6).start()))).trim().to_owned(), hinted_node: Some(Box::new($7)), hinted_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$6).end(), $span.end()))).trim().to_owned(), sql_digest: String::new() }))")
+act("SetBindingStmt", "set binding BindingStatusType forKwd sql digest stringLit",
+    "Stmt::SetBinding(Box::new(SetBindingStmt { binding_status_type: $3, origin_node: None, origin_text: String::new(), hinted_node: None, hinted_text: String::new(), sql_digest: tok_text($lexer, &$7) }))")
 
 # --- ExplainStmt ---------------------------------------------------------------------------------
 act("ExplainStmt", "ExplainSym TableName",

@@ -751,6 +751,9 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         | Stmt::Explain(_)
         | Stmt::Trace(_)
         | Stmt::Admin(_)
+        | Stmt::CreateBinding(_)
+        | Stmt::DropBinding(_)
+        | Stmt::SetBinding(_)
         | Stmt::Kill(_)
         | Stmt::SetSessionStates(_) => {}
         Stmt::CreateIndex(c) if c.is_hypo() => {}

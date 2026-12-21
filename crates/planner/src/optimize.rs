@@ -652,15 +652,14 @@ pub fn allow_in_read_only_mode(ctx: &PlanCtx<'_>, node: &Stmt) -> Result<bool, E
         | Stmt::Show(_)
         | Stmt::Prepare(_)
         | Stmt::Begin(_)
-        | Stmt::Rollback(_) => return Ok(true),
+        | Stmt::Rollback(_)
+        | Stmt::CreateBinding(_)
+        | Stmt::DropBinding(_) => return Ok(true),
         // glue: CommitStmt write-txn rollback branch in allowInReadOnlyMode (optimize.go:459-466), blocked-by:D05.4 (write txns not yet on new stack; must reject & rollback non-read-only txn on COMMIT once D05.4 lands)
         Stmt::Commit(_) => return Ok(true),
         Stmt::Unported(n) => {
             let kind = n.kind.split('#').next().unwrap_or("");
-            if matches!(
-                kind,
-                "AnalyzeTableStmt" | "CreateBindingStmt" | "DropBindingStmt"
-            ) {
+            if matches!(kind, "AnalyzeTableStmt") {
                 return Ok(true);
             }
         }
@@ -862,6 +861,25 @@ fn build_and_optimize_with_builder<'ast>(
         builder.resolve_ctx = Some(node.get_resolve_context());
         let begin_rewrite = std::time::Instant::now();
         let plan = builder.build_admin(ctx, admin)?;
+        ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
+        ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
+        check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
+        let names = plan.output_names();
+        return Ok((plan, names, 0.0));
+    }
+    if matches!(
+        *node.node,
+        Stmt::CreateBinding(_) | Stmt::DropBinding(_) | Stmt::SetBinding(_)
+    ) {
+        reset_for_build(ctx.vars);
+        builder.resolve_ctx = Some(node.get_resolve_context());
+        let begin_rewrite = std::time::Instant::now();
+        let plan = match &*node.node {
+            Stmt::CreateBinding(cb) => builder.build_create_bind_plan(ctx, cb)?,
+            Stmt::DropBinding(db) => builder.build_drop_bind_plan(ctx, db)?,
+            Stmt::SetBinding(sb) => builder.build_set_binding_status_plan(ctx, sb)?,
+            _ => unreachable!(),
+        };
         ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;

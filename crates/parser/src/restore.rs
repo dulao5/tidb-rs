@@ -957,6 +957,9 @@ impl Stmt {
             Stmt::CreateIndex(c) => c.restore(out),
             Stmt::DropIndex(d) => d.restore(out),
             Stmt::Admin(a) => a.restore(out),
+            Stmt::CreateBinding(c) => c.restore(out),
+            Stmt::DropBinding(d) => d.restore(out),
+            Stmt::SetBinding(s) => s.restore(out),
             Stmt::Trace(t) => t.restore(out),
             Stmt::Unported(n) => Err(format!("unported stmt {}", n.kind)),
         }
@@ -1025,7 +1028,104 @@ impl AdminStmt {
                 }
             }
             AdminStmtType::AdminShowBDRRole => out.push_str("SHOW BDR ROLE"),
+            AdminStmtType::AdminFlushBindings => out.push_str("FLUSH BINDINGS"),
+            AdminStmtType::AdminCaptureBindings => out.push_str("CAPTURE BINDINGS"),
+            AdminStmtType::AdminEvolveBindings => out.push_str("EVOLVE BINDINGS"),
             AdminStmtType::AdminReloadBindings => out.push_str("RELOAD BINDINGS"),
+        }
+        Ok(())
+    }
+}
+
+impl StringOrUserVar {
+    // go: pkg/parser/ast/misc.go StringOrUserVar.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        if !self.string_lit.is_empty() {
+            string(out, &self.string_lit);
+        }
+        if let Some(uv) = &self.user_var {
+            uv.restore_ctx(out, false)?;
+        }
+        Ok(())
+    }
+}
+
+impl CreateBindingStmt {
+    // go: pkg/parser/ast/misc.go CreateBindingStmt.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("CREATE ");
+        if self.global_scope {
+            out.push_str("GLOBAL ");
+        } else {
+            out.push_str("SESSION ");
+        }
+        if let Some(origin) = self.effective_origin() {
+            out.push_str("BINDING FOR ");
+            origin.restore(out)?;
+            out.push_str(" USING ");
+            if let Some(hinted) = &self.hinted_node {
+                hinted.restore(out)?;
+            }
+        } else {
+            out.push_str("BINDING FROM HISTORY USING PLAN DIGEST ");
+            for (i, v) in self.plan_digests.iter().enumerate() {
+                if i != 0 {
+                    out.push_str(", ");
+                }
+                v.restore(out)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DropBindingStmt {
+    // go: pkg/parser/ast/misc.go DropBindingStmt.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("DROP ");
+        if self.global_scope {
+            out.push_str("GLOBAL ");
+        } else {
+            out.push_str("SESSION ");
+        }
+        out.push_str("BINDING FOR ");
+        if let Some(origin) = &self.origin_node {
+            origin.restore(out)?;
+            if let Some(hinted) = &self.hinted_node {
+                out.push_str(" USING ");
+                hinted.restore(out)?;
+            }
+        } else {
+            out.push_str("SQL DIGEST ");
+            for (i, v) in self.sql_digests.iter().enumerate() {
+                if i != 0 {
+                    out.push_str(", ");
+                }
+                v.restore(out)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SetBindingStmt {
+    // go: pkg/parser/ast/misc.go SetBindingStmt.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("SET BINDING ");
+        match self.binding_status_type {
+            BindingStatusType::Enabled => out.push_str("ENABLED "),
+            BindingStatusType::Disabled => out.push_str("DISABLED "),
+        }
+        out.push_str("FOR ");
+        if let Some(origin) = &self.origin_node {
+            origin.restore(out)?;
+            if let Some(hinted) = &self.hinted_node {
+                out.push_str(" USING ");
+                hinted.restore(out)?;
+            }
+        } else {
+            out.push_str("SQL DIGEST ");
+            string(out, &self.sql_digest);
         }
         Ok(())
     }
