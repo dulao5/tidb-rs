@@ -2155,6 +2155,7 @@ fn show_global_bindings_fixture(
             unported_ast: false,
             invalid: AtomicBool::new(false),
             compiled_hints: OnceLock::new(),
+            compiled_id: OnceLock::new(),
         })
     };
     if priv_mode == "bad_sql" {

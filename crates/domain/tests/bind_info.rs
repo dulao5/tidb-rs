@@ -710,8 +710,8 @@ async fn domain_latches_bind_info_time_zone_across_global_time_zone_changes() {
     assert_eq!(first[0].update_time.string(), b"2026-02-01 03:05:00");
 
     // 2. Client runs `SET GLOBAL time_zone = '+08:00'` and creates a new global binding (`row_b`).
-    //    `reload_and_list_global_bindings` must continue decoding BOTH existing and newly created
-    //    bindings in the latched initial `+02:00` timezone (NOT `+08:00`).
+    //    `reload_bind_info` + `list_global_bindings` must continue decoding BOTH existing and newly
+    //    created bindings in the latched initial `+02:00` timezone (NOT `+08:00`).
     let updated_cache = Arc::new(SysVarCache::new());
     rows.insert("time_zone".to_owned(), "+08:00".to_owned());
     updated_cache
@@ -724,11 +724,551 @@ async fn domain_latches_bind_info_time_zone_across_global_time_zone_changes() {
         Arc::new(snapshot_with_bind_info_rows(&[(1, row_a), (2, row_b)])),
     ));
 
-    let after = domain.reload_and_list_global_bindings().await.unwrap();
+    domain.reload_bind_info().await.unwrap();
+    let after = domain.list_global_bindings();
     assert_eq!(after.len(), 2);
     // Descending order: row_b (update_time = t3 = 01:10 UTC -> 03:10 in +02:00), then row_a.
     assert_eq!(after[0].create_time.string(), b"2026-02-01 03:05:00");
     assert_eq!(after[0].update_time.string(), b"2026-02-01 03:10:00");
     assert_eq!(after[1].create_time.string(), b"2026-02-01 03:00:00");
     assert_eq!(after[1].update_time.string(), b"2026-02-01 03:05:00");
+}
+
+/// Counting + optionally delaying `Storage` wrapper for testing zero-KV-scan `SHOW GLOBAL BINDINGS`,
+/// singleflight dedup, and `tidb_load_binding_timeout` timeout handling.
+struct CountingDelayStore {
+    inner: Arc<common::MvccStore>,
+    snapshot_calls: std::sync::atomic::AtomicUsize,
+    delay: parking_lot::Mutex<Duration>,
+}
+
+impl CountingDelayStore {
+    fn new(inner: Arc<common::MvccStore>) -> Self {
+        Self {
+            inner,
+            snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
+            delay: parking_lot::Mutex::new(Duration::ZERO),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.snapshot_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn set_delay(&self, d: Duration) {
+        *self.delay.lock() = d;
+    }
+}
+
+impl tidb_kv::kv::Storage for CountingDelayStore {
+    fn begin<'a>(
+        &'a self,
+        opts: &'a [tidb_kv::kv::TxnOption],
+    ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
+        self.inner.begin(opts)
+    }
+    fn get_snapshot(&self, ver: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
+        self.snapshot_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get_snapshot(ver)
+    }
+    fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+        self.inner.get_client()
+    }
+    fn close(&self) -> Result<(), tidb_base::Error> {
+        self.inner.close()
+    }
+    fn uuid(&self) -> String {
+        self.inner.uuid()
+    }
+    fn current_version<'a>(
+        &'a self,
+        txn_scope: &'a str,
+    ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+        let d = *self.delay.lock();
+        let inner = Arc::clone(&self.inner);
+        let scope = txn_scope.to_owned();
+        Box::pin(async move {
+            if !d.is_zero() {
+                tokio::time::sleep(d).await;
+            }
+            inner.current_version(&scope).await
+        })
+    }
+    fn name(&self) -> String {
+        self.inner.name()
+    }
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+    fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
+        self.inner.get_min_safe_ts(txn_scope)
+    }
+}
+
+/// Serializes tests that mutate process-global `MemQuotaBindingCache` or `statusvar` providers.
+static BIND_TEST_GLOBAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct RestoreMemQuota(i64);
+impl Drop for RestoreMemQuota {
+    fn drop(&mut self) {
+        tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
+            .store(self.0, std::sync::atomic::Ordering::SeqCst);
+        tidb_sessionctx::variable::tidb_vars::notify_binding_cache_capacity_changed(self.0);
+    }
+}
+
+#[tokio::test]
+async fn d132_s1_lru_eviction_copy_cache_and_mem_quota_hook() {
+    let _g = BIND_TEST_GLOBAL_LOCK.lock().await;
+    let prev_quota = tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let _restore = RestoreMemQuota(prev_quota);
+
+    let t1 = make_time(2026, 3, 1, 10, 0, 1);
+    let t2 = make_time(2026, 3, 1, 10, 0, 2);
+    let t3 = make_time(2026, 3, 1, 10, 0, 3);
+    let (orig_a, dig_a) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `a` = 1");
+    let (orig_b, dig_b) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `b` = 1");
+    let (orig_c, dig_c) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `c` = 1");
+
+    let row_a = make_row(
+        orig_a,
+        "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM `test`.`t` WHERE `a` = 1",
+        "test",
+        "enabled",
+        t1,
+        t1,
+        "manual",
+        dig_a.string(),
+    );
+    let row_b = make_row(
+        orig_b,
+        "SELECT /*+ USE_INDEX(t, idx_b) */ * FROM `test`.`t` WHERE `b` = 1",
+        "test",
+        "enabled",
+        t2,
+        t2,
+        "manual",
+        dig_b.string(),
+    );
+    let row_c = make_row(
+        orig_c,
+        "SELECT /*+ USE_INDEX(t, idx_c) */ * FROM `test`.`t` WHERE `c` = 1",
+        "test",
+        "enabled",
+        t3,
+        t3,
+        "manual",
+        dig_c.string(),
+    );
+
+    let snap_all = BindInfoSnapshot::from_rows(vec![row_a.clone(), row_b.clone(), row_c.clone()]);
+    let one_entry_mem = tidb_domain::calc_bind_cache_kv_mem(
+        dig_a.string(),
+        &[Arc::clone(&snap_all.all_bindings()[0])],
+    );
+    assert!(one_entry_mem > 0);
+
+    // Capacity fits 2 bindings, not 3 -> oldest (`dig_a`) must be evicted.
+    let tight_cap = one_entry_mem * 2 + 32;
+    let fbc = tidb_domain::FuzzyBindingCache::with_capacity(false, tight_cap);
+    assert!(!fbc.should_metric());
+    for entry in snap_all.all_bindings().into_iter().rev() {
+        let _ = fbc.set_binding(&entry.sql_digest, vec![Arc::clone(&entry)]);
+    }
+    assert!(fbc.has_evicted(), "3rd binding must trigger LRU eviction");
+    assert_eq!(fbc.key_count(), 2);
+    assert!(fbc.get_mem_usage() <= tight_cap);
+    assert!(
+        fbc.get_binding(dig_a.string()).is_none(),
+        "oldest entry evicted"
+    );
+    assert!(fbc.get_binding(dig_b.string()).is_some());
+    assert!(fbc.get_binding(dig_c.string()).is_some());
+
+    // CopyBindingCache / FuzzyBindingCache::copy_cache succeeds under large quota and preserves entries.
+    let copied = fbc.copy_cache().expect("copy under default 64MB quota");
+    assert_eq!(copied.key_count(), 2);
+    copied.remove_binding(dig_b.string());
+    assert_eq!(copied.key_count(), 1);
+    assert_eq!(fbc.key_count(), 2, "copy must not alias original");
+
+    // CopyBindingCache fails when current mem_usage exceeds MemQuotaBindingCache.
+    tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
+        .store(8, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        fbc.copy_cache().is_err(),
+        "copy_cache must error when mem_usage exceeds MemQuotaBindingCache"
+    );
+    tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
+        .store(prev_quota, std::sync::atomic::Ordering::SeqCst);
+
+    // Lazy `compiled_id` population AFTER insert must NOT drift `mem_usage` negative on remove.
+    let bc = tidb_domain::BindingCache::with_capacity(4096);
+    let lazy_entry = Arc::clone(&snap_all.all_bindings()[0]);
+    bc.set_binding(dig_a.string(), vec![Arc::clone(&lazy_entry)])
+        .unwrap();
+    let mem_before = bc.get_mem_usage();
+    assert!(mem_before > 0);
+    let _ = lazy_entry
+        .compiled_id
+        .set("use_index(`t` `idx_a`)".to_owned());
+    bc.remove_binding(dig_a.string());
+    assert_eq!(
+        bc.get_mem_usage(),
+        0,
+        "mem_usage must return to exact 0 even when compiled_id was populated after insert"
+    );
+
+    // Global `SET GLOBAL tidb_mem_quota_binding_cache` hook updates Domain's BindInfoCache + metric.
+    let mvcc = Arc::new(common::MvccStore::default());
+    let domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&mvcc) as Arc<dyn tidb_kv::kv::Storage>,
+        Duration::from_secs(45),
+    ));
+    let new_cap = 128 * 1024;
+    tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
+        .store(new_cap, std::sync::atomic::Ordering::SeqCst);
+    tidb_sessionctx::variable::tidb_vars::notify_binding_cache_capacity_changed(new_cap);
+    assert_eq!(domain.bind_info_cache().get_mem_capacity(), new_cap);
+    assert_eq!(tidb_metrics::binding_cache_mem_limit(), new_cap as f64);
+    domain.close().await;
+}
+
+#[tokio::test]
+async fn d132_s1_statusvar_last_plan_binding_update_time_and_unregister() {
+    let _g = BIND_TEST_GLOBAL_LOCK.lock().await;
+    let t1 = make_time(2026, 3, 2, 12, 34, 56);
+    let (orig, dig) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `a` = 1");
+    let row = make_row(
+        orig,
+        "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM `test`.`t` WHERE `a` = 1",
+        "test",
+        "enabled",
+        t1,
+        t1,
+        "manual",
+        dig.string(),
+    );
+
+    let store = Arc::new(common::MvccStore::default());
+    store
+        .states
+        .write()
+        .push((10, Arc::new(snapshot_with_bind_info_rows(&[(1, row)]))));
+    let domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
+        Duration::from_secs(45),
+    ));
+    domain.reload_at(10).await.unwrap();
+
+    // Before first load: registered with ScopeSession and zero timestamp.
+    let before = tidb_sessionctx::variable::statusvar::get_status_vars(None).unwrap();
+    let v0 = before
+        .get(tidb_domain::LAST_PLAN_BINDING_UPDATE_TIME)
+        .expect("last_plan_binding_update_time must be registered");
+    assert_eq!(v0.scope, tidb_sessionctx::variable::variable::ScopeSession);
+    assert_eq!(v0.value.to_string(), "0000-00-00 00:00:00");
+
+    // Force UTC timezone latch so assertion is host-TZ independent.
+    let mut rows = std::collections::HashMap::new();
+    rows.insert("time_zone".to_owned(), "UTC".to_owned());
+    let sv = Arc::new(tidb_systable::sysvar_cache::SysVarCache::new());
+    sv.rebuild(None, &mut || Ok(rows.clone())).unwrap();
+    domain.set_sys_var_cache(sv);
+
+    domain.reload_bind_info().await.unwrap();
+    let after = tidb_sessionctx::variable::statusvar::get_status_vars(None).unwrap();
+    let v1 = after
+        .get(tidb_domain::LAST_PLAN_BINDING_UPDATE_TIME)
+        .expect("last_plan_binding_update_time present after reload");
+    assert_eq!(v1.value.to_string(), "2026-03-02 12:34:56");
+
+    // Closing/dropping Domain unregisters the statusvar provider cleanly.
+    domain.close().await;
+    drop(domain);
+    let gone = tidb_sessionctx::variable::statusvar::get_status_vars(None).unwrap();
+    assert!(
+        !gone.contains_key(tidb_domain::LAST_PLAN_BINDING_UPDATE_TIME),
+        "Domain::close must unregister BindInfoCache from statusvar"
+    );
+
+    // Dropping a Domain WITHOUT calling close() must also unregister from statusvar.
+    {
+        let dom2 = Arc::new(new_domain_with_lease(
+            Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
+            Duration::from_secs(45),
+        ));
+        let present = tidb_sessionctx::variable::statusvar::get_status_vars(None).unwrap();
+        assert!(present.contains_key(tidb_domain::LAST_PLAN_BINDING_UPDATE_TIME));
+        drop(dom2);
+    }
+    let gone2 = tidb_sessionctx::variable::statusvar::get_status_vars(None).unwrap();
+    assert!(
+        !gone2.contains_key(tidb_domain::LAST_PLAN_BINDING_UPDATE_TIME),
+        "Drop for Domain must unregister BindInfoCache from statusvar"
+    );
+}
+
+#[tokio::test]
+async fn d132_s1_zero_kv_scan_show_and_cache_status_under_eviction() {
+    let _g = BIND_TEST_GLOBAL_LOCK.lock().await;
+    let t1 = make_time(2026, 3, 3, 1, 0, 1);
+    let t2 = make_time(2026, 3, 3, 1, 0, 2);
+    let t3 = make_time(2026, 3, 3, 1, 0, 3);
+    let (orig_a, dig_a) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `a` = 1");
+    let (orig_b, dig_b) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `b` = 1");
+    let (orig_c, dig_c) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `c` = 1");
+
+    let rows = vec![
+        (
+            1,
+            make_row(
+                orig_a,
+                "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM `test`.`t` WHERE `a` = 1",
+                "test",
+                "enabled",
+                t1,
+                t1,
+                "manual",
+                dig_a.string(),
+            ),
+        ),
+        (
+            2,
+            make_row(
+                orig_b,
+                "SELECT /*+ USE_INDEX(t, idx_b) */ * FROM `test`.`t` WHERE `b` = 1",
+                "test",
+                "enabled",
+                t2,
+                t2,
+                "manual",
+                dig_b.string(),
+            ),
+        ),
+        (
+            3,
+            make_row(
+                orig_c,
+                "SELECT /*+ USE_INDEX(t, idx_c) */ * FROM `test`.`t` WHERE `c` = 1",
+                "test",
+                "enabled",
+                t3,
+                t3,
+                "manual",
+                dig_c.string(),
+            ),
+        ),
+    ];
+    let mvcc = Arc::new(common::MvccStore::default());
+    mvcc.states
+        .write()
+        .push((10, Arc::new(snapshot_with_bind_info_rows(&rows))));
+    let counting = Arc::new(CountingDelayStore::new(Arc::clone(&mvcc)));
+
+    let domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&counting) as Arc<dyn tidb_kv::kv::Storage>,
+        Duration::from_secs(45),
+    ));
+    domain.reload_at(10).await.unwrap();
+
+    // Size capacity to hold only 1 binding out of 3.
+    let sample_snap = BindInfoSnapshot::from_rows(vec![rows[0].1.clone()]);
+    let one_mem = tidb_domain::calc_bind_cache_kv_mem(
+        dig_a.string(),
+        &[Arc::clone(&sample_snap.all_bindings()[0])],
+    );
+    let tight_cap = one_mem + 16;
+    domain
+        .bind_info_cache()
+        .set_binding_cache_capacity(tight_cap);
+    domain.reload_bind_info().await.unwrap();
+
+    assert!(domain.bind_info_cache().has_evicted());
+    assert_eq!(domain.bind_info_cache().enabled_count(), 1);
+    assert_eq!(tidb_metrics::binding_cache_num_bindings(), 1.0);
+    assert_eq!(tidb_metrics::binding_cache_mem_limit(), tight_cap as f64);
+    assert!(tidb_metrics::binding_cache_mem_usage() > 0.0);
+    assert!(tidb_metrics::binding_cache_mem_usage() <= tight_cap as f64);
+
+    // `list_global_bindings()` (SHOW GLOBAL BINDINGS) must perform ZERO KV scans.
+    let calls_before = counting.calls();
+    let listed = domain.list_global_bindings();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        counting.calls(),
+        calls_before,
+        "SHOW GLOBAL BINDINGS must read cache without scanning KV"
+    );
+
+    // `fetch_binding_cache_status()` reports in_cache (1) < in_table (3) without mutating cache.
+    let (in_cache, in_table, mem_usage, mem_cap) =
+        domain.fetch_binding_cache_status().await.unwrap();
+    assert_eq!(in_cache, 1);
+    assert_eq!(in_table, 3);
+    assert!(mem_usage > 0 && mem_usage <= mem_cap);
+    assert_eq!(mem_cap, tight_cap);
+    assert_eq!(domain.bind_info_cache().enabled_count(), 1);
+    domain.close().await;
+}
+
+#[tokio::test]
+async fn d132_s1_async_preload_evicted_singleflight_and_timeout_warning() {
+    let _g = BIND_TEST_GLOBAL_LOCK.lock().await;
+    let t1 = make_time(2026, 3, 4, 1, 0, 1);
+    let t2 = make_time(2026, 3, 4, 1, 0, 2);
+    let (orig_a, dig_a) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `a` = 1");
+    let (orig_b, dig_b) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `b` = 1");
+    let row_a = make_row(
+        orig_a,
+        "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM `test`.`t` WHERE `a` = 1",
+        "test",
+        "enabled",
+        t1,
+        t1,
+        "manual",
+        dig_a.string(),
+    );
+    let row_b = make_row(
+        orig_b,
+        "SELECT /*+ USE_INDEX(t, idx_b) */ * FROM `test`.`t` WHERE `b` = 1",
+        "test",
+        "enabled",
+        t2,
+        t2,
+        "manual",
+        dig_b.string(),
+    );
+
+    let mvcc = Arc::new(common::MvccStore::default());
+    mvcc.states.write().push((
+        10,
+        Arc::new(snapshot_with_bind_info_rows(&[
+            (1, row_a.clone()),
+            (2, row_b.clone()),
+        ])),
+    ));
+    let counting = Arc::new(CountingDelayStore::new(Arc::clone(&mvcc)));
+
+    let domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&counting) as Arc<dyn tidb_kv::kv::Storage>,
+        Duration::from_secs(45),
+    ));
+    domain.reload_at(10).await.unwrap();
+
+    // Fit only 1 binding -> `row_a` (older) is evicted while `row_b` stays cached.
+    let sample_snap = BindInfoSnapshot::from_rows(vec![row_a.clone()]);
+    let one_mem = tidb_domain::calc_bind_cache_kv_mem(
+        dig_a.string(),
+        &[Arc::clone(&sample_snap.all_bindings()[0])],
+    );
+    domain
+        .bind_info_cache()
+        .set_binding_cache_capacity(one_mem + 16);
+    domain.reload_bind_info().await.unwrap();
+    assert!(domain.bind_info_cache().has_evicted());
+
+    let stmt_a = parse("SELECT * FROM t WHERE a = 99", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    let (_, fuzzy_a) = normalize_stmt_for_binding(&stmt_a, "", true).unwrap();
+
+    // Before preload: `row_a` is missing from cache.
+    assert!(matches!(
+        domain.sql_binding_candidates(Some(dig_a.string()), Some(&fuzzy_a)),
+        SqlBindingLookup::None
+    ));
+
+    // Preload `fuzzy_a`: reloads `row_a`, increments miss counter, returns Go-style warning.
+    let miss_before = tidb_metrics::binding_cache_miss_total();
+    let warn = domain
+        .preload_evicted_bindings(&fuzzy_a, 2_000)
+        .await
+        .expect("preload must return timing warning on evicted digest");
+    assert!(
+        warn.starts_with("loading binding from storage takes "),
+        "unexpected warning: {warn}"
+    );
+    assert_eq!(tidb_metrics::binding_cache_miss_total(), miss_before + 1);
+    match domain.sql_binding_candidates(Some(dig_a.string()), Some(&fuzzy_a)) {
+        SqlBindingLookup::Candidates { by_fuzzy, .. } => {
+            assert_eq!(by_fuzzy.len(), 1);
+            assert_eq!(by_fuzzy[0].sql_digest, dig_a.string());
+        }
+        other => panic!("expected reloaded candidate for row_a, got {other:?}"),
+    }
+
+    // Unchanged periodic reload after eviction must NOT thrash/evict the hot preloaded `row_a`.
+    domain.reload_bind_info().await.unwrap();
+    assert!(
+        matches!(
+            domain.sql_binding_candidates(Some(dig_a.string()), Some(&fuzzy_a)),
+            SqlBindingLookup::Candidates { .. }
+        ),
+        "steady-state unchanged reload must preserve hot preloaded LRU entry"
+    );
+
+    // timeout_ms == 0 falls back to DefTiDBLoadBindingTimeout (200ms) instead of immediate timeout.
+    let zero_timeout_loaded = domain
+        .load_bindings_from_storage(dig_b.string(), 0)
+        .await
+        .expect("timeout_ms=0 must fall back to DefTiDBLoadBindingTimeout");
+    assert_eq!(zero_timeout_loaded.len(), 1);
+
+    // Singleflight deduplication: 2 concurrent loads for the same digest share 1 KV snapshot scan.
+    counting.set_delay(Duration::from_millis(60));
+    let calls_before_sf = counting.calls();
+    let (r1, r2) = tokio::join!(
+        domain.load_bindings_from_storage(dig_b.string(), 2_000),
+        domain.load_bindings_from_storage(dig_b.string(), 2_000),
+    );
+    assert_eq!(r1.unwrap().len(), 1);
+    assert_eq!(r2.unwrap().len(), 1);
+    assert_eq!(
+        counting.calls() - calls_before_sf,
+        1,
+        "concurrent LoadBindingsFromStorage for same digest must coalesce via singleflight"
+    );
+
+    // Timeout behavior: slow storage returns Go-identical timeout error; preload_evicted_bindings
+    // still returns timing warning without failing the query.
+    counting.set_delay(Duration::from_millis(250));
+    let err = domain
+        .load_bindings_from_storage(dig_b.string(), 25)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("load bindings from storage timeout"),
+        "unexpected timeout error: {err}"
+    );
+
+    // Wait briefly for spawned singleflight task to finish so next preload starts cleanly.
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let stmt_b = parse("SELECT * FROM t WHERE b = 99", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    let (_, fuzzy_b) = normalize_stmt_for_binding(&stmt_b, "", true).unwrap();
+    let warn_timeout = domain
+        .preload_evicted_bindings(&fuzzy_b, 25)
+        .await
+        .expect("preload must emit warning even on timeout");
+    assert!(warn_timeout.starts_with("loading binding from storage takes "));
+    domain.close().await;
 }

@@ -314,8 +314,8 @@ pub trait SessionContext: Send {
         Err(tidb_base::errors::new("info syncer is not initialized"))
     }
     /// `domain.GetDomain(ctx).BindHandle().GetAllGlobalBindings()` for
-    /// `ShowExec.fetchShowBind` (`SHOW GLOBAL BINDINGS`). Reloads `mysql.bind_info` on live
-    /// domains so recently created/updated global bindings are visible without lease lag.
+    /// `ShowExec.fetchShowBind` (`SHOW GLOBAL BINDINGS`). Reads the in-memory `BindInfoCache`
+    /// directly without triggering a KV scan (matching Go `pkg/executor/show.go:338`).
     // glue: interface method BindHandle.GetAllGlobalBindings for ShowExec.fetchShowBind
     fn get_all_global_bindings(
         &mut self,
@@ -397,13 +397,13 @@ pub trait SessionContext: Send {
     ) -> BoxFuture<'a, Result<Option<ShowCreateUserEntry>, Error>> {
         Box::pin(async { Ok(None) })
     }
-    /// Refreshes global SQL bindings and returns `(bindings_in_cache, bindings_in_table, mem_capacity_bytes)`
-    /// for `SHOW BINDING_CACHE STATUS` (`D12.12 SHOW6b`).
-    // glue: D12.12 SHOW6b Domain::fetch_binding_cache_status hook for ShowExec
-    fn fetch_binding_cache_status(&mut self) -> BoxFuture<'_, Result<(i64, i64, i64), Error>> {
+    /// Returns `(bindings_in_cache, bindings_in_table, mem_usage_bytes, mem_capacity_bytes)`
+    /// for `SHOW BINDING_CACHE STATUS` (`D12.12 SHOW6b`, `D13.2 S1`).
+    // glue: D12.12 SHOW6b / D13.2 S1 Domain::fetch_binding_cache_status hook for ShowExec
+    fn fetch_binding_cache_status(&mut self) -> BoxFuture<'_, Result<(i64, i64, i64, i64), Error>> {
         let cap = tidb_sessionctx::variable::tidb_vars::MemQuotaBindingCache
             .load(std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async move { Ok((0, 0, cap)) })
+        Box::pin(async move { Ok((0, 0, 0, cap)) })
     }
     /// Loads the historical [`InfoSchemaRef`] at `snapshot_ts` from the domain when present
     /// (`SHOW TABLE STATUS` snapshot precedence: `SnapshotTS > txn.StartTS`).

@@ -88,15 +88,69 @@ pub struct SqlBindingEntry {
     pub compiled_hints: std::sync::OnceLock<
         Result<std::sync::Arc<dyn std::any::Any + Send + Sync>, CompiledBindingError>,
     >,
+    /// Restored hints string (`Binding.ID`, Go `pkg/bindinfo/binding.go:181`), populated when
+    /// hints are prepared (used by `Binding.isSame` and `Binding.size`).
+    pub compiled_id: std::sync::OnceLock<String>,
 }
 
 impl SqlBindingEntry {
+    /// Returns the restored hint `ID` if compiled, otherwise `""`.
+    // glue: accessor for Binding.ID
+    pub fn id(&self) -> &str {
+        self.compiled_id.get().map_or("", String::as_str)
+    }
+
+    /// Compares two bindings for identity (Go `pkg/bindinfo/binding.go:79`).
+    /// When both have a non-empty compiled `ID`, compares `ID`; otherwise compares `bind_sql`.
+    // go: pkg/bindinfo/binding.go Binding.isSame L1
+    pub fn is_same(&self, other: &Self) -> bool {
+        let a = self.id();
+        let b = other.id();
+        if !a.is_empty() && !b.is_empty() {
+            return a == b;
+        }
+        self.bind_sql == other.bind_sql
+    }
+
     /// Returns `true` if the binding status is `"enabled"` or `"using"` and has not been marked
     /// invalid in memory after a failed optimization attempt.
     // go: pkg/bindinfo/binding.go Binding.IsBindingEnabled L1
     pub fn is_binding_enabled(&self) -> bool {
         (self.status == "enabled" || self.status == "using")
             && !self.invalid.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Returns `true` if the binding is usable or can be enabled (`"enabled"`, `"using"`, or `"disabled"`).
+    // go: pkg/bindinfo/binding.go Binding.IsBindingAvailable L1
+    pub fn is_binding_available(&self) -> bool {
+        self.is_binding_enabled() || self.status == "disabled"
+    }
+
+    /// Returns the duration elapsed since `update_time` (Go `pkg/bindinfo/binding.go:100`).
+    // go: pkg/bindinfo/binding.go Binding.SinceUpdateTime L1
+    pub fn since_update_time(&self) -> Result<std::time::Duration, tidb_base::Error> {
+        let loc = tidb_base::gostd::time::local();
+        let (update_time, err) = self.update_time.go_time(&loc);
+        err?;
+        let now = tidb_base::gostd::time::now();
+        let delta_ns = now.sub(&update_time);
+        Ok(std::time::Duration::from_nanos(delta_ns.max(0) as u64))
+    }
+
+    /// Returns the estimated memory footprint in bytes matching Go `Binding.size()`
+    /// (`pkg/bindinfo/binding.go:234-237`), where `unsafe.Sizeof(types.Time) == 8`.
+    // go: pkg/bindinfo/binding.go Binding.size L1
+    pub fn size_bytes(&self) -> f64 {
+        const GO_TYPES_TIME_SIZE: usize = 8;
+        let res = self.original_sql.len()
+            + self.default_db.len()
+            + self.bind_sql.len()
+            + self.status.len()
+            + 2 * GO_TYPES_TIME_SIZE
+            + self.charset.len()
+            + self.collation.len()
+            + self.id().len();
+        res as f64
     }
 
     /// Marks this cached binding invalid in memory (matching Go `handleInvalidBinding` skipping
@@ -106,6 +160,66 @@ impl SqlBindingEntry {
         self.invalid
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Copies a slice of bindings (Go `pkg/bindinfo/binding.go:112`).
+// go: pkg/bindinfo/binding.go Bindings.Copy L1
+pub fn copy_bindings(
+    br: &[std::sync::Arc<SqlBindingEntry>],
+) -> Vec<std::sync::Arc<SqlBindingEntry>> {
+    br.to_vec()
+}
+
+/// Returns `true` if any binding in `br` is available (`enabled`, `using`, or `disabled`).
+// go: pkg/bindinfo/binding.go HasAvailableBinding L1
+pub fn has_available_binding(br: &[std::sync::Arc<SqlBindingEntry>]) -> bool {
+    br.iter().any(|b| b.is_binding_available())
+}
+
+/// Merges two binding slices, replacing matching entries (`is_same`) when `r.update_time >= l.update_time`
+/// (Go `pkg/bindinfo/binding.go:187-212`).
+// go: pkg/bindinfo/binding.go merge L1
+pub fn merge_bindings(
+    l_bindings: &[std::sync::Arc<SqlBindingEntry>],
+    r_bindings: &[std::sync::Arc<SqlBindingEntry>],
+) -> Vec<std::sync::Arc<SqlBindingEntry>> {
+    if l_bindings.is_empty() {
+        return r_bindings.to_vec();
+    }
+    if r_bindings.is_empty() {
+        return l_bindings.to_vec();
+    }
+    let mut result = copy_bindings(l_bindings);
+    for rbind in r_bindings {
+        let mut found = false;
+        for (j, lbind) in l_bindings.iter().enumerate() {
+            if lbind.is_same(rbind) {
+                found = true;
+                if rbind.update_time.compare(&lbind.update_time) >= 0 {
+                    result[j] = std::sync::Arc::clone(rbind);
+                }
+                break;
+            }
+        }
+        if !found {
+            result.push(std::sync::Arc::clone(rbind));
+        }
+    }
+    result
+}
+
+/// Filters out bindings with `status == "deleted"` (Go `pkg/bindinfo/binding.go:214-222`).
+// go: pkg/bindinfo/binding.go removeDeletedBindings L1
+pub fn remove_deleted_bindings(
+    br: Vec<std::sync::Arc<SqlBindingEntry>>,
+) -> Vec<std::sync::Arc<SqlBindingEntry>> {
+    br.into_iter().filter(|b| b.status != "deleted").collect()
+}
+
+/// Total memory footprint in bytes of a binding slice (Go `pkg/bindinfo/binding.go:225-231`).
+// go: pkg/bindinfo/binding.go Bindings.size L1
+pub fn bindings_size(br: &[std::sync::Arc<SqlBindingEntry>]) -> f64 {
+    br.iter().map(|b| b.size_bytes()).sum()
 }
 
 /// Result of querying [`DomainAccessor::sql_binding_candidates`].
@@ -201,6 +315,10 @@ pub trait DomainAccessor: Send + Sync {
         let _ = (exact_digest, fuzzy_digest);
         SqlBindingLookup::None
     }
+
+    /// Records one global SQL binding cache hit (`BindingCacheHitCounter`, D13.2 S1).
+    // glue: D13.2 S1 global binding cache hit metric hook
+    fn record_binding_cache_hit(&self) {}
 
     /// Records a slow query in the domain's in-memory top-N / recent lists (`ADMIN SHOW SLOW`).
     // glue: N0 interface inversion for domain.Domain.LogSlowQuery
@@ -472,5 +590,118 @@ mod tests {
         let no_oracle = OracleStore(None);
         let err = poll_ready(validate_snapshot_read_ts(&ctx, &no_oracle, 123, false)).unwrap_err();
         assert!(err.to_string().contains("no oracle"), "{err}");
+    }
+
+    #[test]
+    fn sql_binding_entry_helpers_match_go_semantics() {
+        use std::sync::OnceLock;
+        use std::sync::atomic::AtomicBool;
+        use tidb_base::mysql::TypeTimestamp;
+        use tidb_types::time::{from_date_checked, new_time};
+
+        let mk_time = |sec: isize| {
+            let (ct, _) = from_date_checked(2026, 1, 1, 10, 0, sec, 0);
+            new_time(ct, TypeTimestamp, 3)
+        };
+        let mk_entry = |bind_sql: &str, status: &str, upd_sec: isize, id: Option<&str>| {
+            let compiled_id = OnceLock::new();
+            if let Some(id_val) = id {
+                let _ = compiled_id.set(id_val.to_owned());
+            }
+            Arc::new(SqlBindingEntry {
+                original_sql: "select * from `test` . `t` where `a` = ?".to_owned(),
+                bind_sql: bind_sql.to_owned(),
+                default_db: "test".to_owned(),
+                status: status.to_owned(),
+                create_time: mk_time(0),
+                update_time: mk_time(upd_sec),
+                charset: "utf8mb4".to_owned(),
+                collation: "utf8mb4_bin".to_owned(),
+                source: "manual".to_owned(),
+                sql_digest: "d1".to_owned(),
+                raw_sql_digest: "d1".to_owned(),
+                plan_digest: "p1".to_owned(),
+                fuzzy_digest: "f1".to_owned(),
+                table_names: vec![],
+                is_universal: false,
+                unported_ast: false,
+                invalid: AtomicBool::new(false),
+                compiled_id,
+                compiled_hints: OnceLock::new(),
+            })
+        };
+
+        // is_same: prefers compiled_id when both are populated, else falls back to bind_sql.
+        let a = mk_entry(
+            "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM t",
+            "enabled",
+            1,
+            Some("use_index(`t` `idx_a`)"),
+        );
+        let b = mk_entry(
+            "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM test.t",
+            "disabled",
+            2,
+            Some("use_index(`t` `idx_a`)"),
+        );
+        let c = mk_entry(
+            "SELECT /*+ USE_INDEX(t, idx_b) */ * FROM t",
+            "enabled",
+            3,
+            Some("use_index(`t` `idx_b`)"),
+        );
+        assert!(a.is_same(&b));
+        assert!(!a.is_same(&c));
+
+        let no_id_1 = mk_entry("SELECT * FROM t", "enabled", 1, None);
+        let no_id_2 = mk_entry("SELECT * FROM t", "deleted", 2, None);
+        assert!(no_id_1.is_same(&no_id_2));
+
+        // is_binding_available & has_available_binding.
+        assert!(a.is_binding_available());
+        assert!(b.is_binding_available());
+        assert!(!no_id_2.is_binding_available());
+        assert!(has_available_binding(&[Arc::clone(&b)]));
+        assert!(!has_available_binding(&[Arc::clone(&no_id_2)]));
+
+        // since_update_time returns a valid non-negative duration.
+        assert!(a.since_update_time().is_ok());
+
+        // size_bytes matches Go Binding.size() formula (`pkg/bindinfo/binding.go:235`).
+        let expected_size = (a.original_sql.len()
+            + a.default_db.len()
+            + a.bind_sql.len()
+            + a.status.len()
+            + 16
+            + a.charset.len()
+            + a.collation.len()
+            + a.id().len()) as f64;
+        assert_eq!(a.size_bytes(), expected_size);
+        assert_eq!(
+            bindings_size(&[Arc::clone(&a), Arc::clone(&c)]),
+            a.size_bytes() + c.size_bytes()
+        );
+
+        // copy_bindings clones list without mutating original.
+        let copied = copy_bindings(&[Arc::clone(&a)]);
+        assert_eq!(copied.len(), 1);
+        assert!(Arc::ptr_eq(&copied[0], &a));
+
+        // merge_bindings + remove_deleted_bindings: newer replaces older with same ID/bind_sql;
+        // older does NOT overwrite newer; deleted entries are filtered out.
+        let merged = merge_bindings(&[Arc::clone(&a)], &[Arc::clone(&b), Arc::clone(&c)]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].status, "disabled"); // b replaced a (t=2 >= t=1)
+        assert_eq!(merged[1].status, "enabled"); // c appended
+
+        let del_c = mk_entry(
+            "SELECT /*+ USE_INDEX(t, idx_b) */ * FROM t",
+            "deleted",
+            4,
+            Some("use_index(`t` `idx_b`)"),
+        );
+        let after_del = remove_deleted_bindings(merge_bindings(&merged, &[del_c]));
+        assert_eq!(after_del.len(), 1);
+        assert_eq!(after_del[0].status, "disabled");
     }
 }
