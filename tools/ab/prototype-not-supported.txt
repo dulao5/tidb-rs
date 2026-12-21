@@ -41,6 +41,7 @@ SET GLOBAL
 SET NAMES .*
 SET SESSION_STATES \(handled by new stack\)
 SHOW statements other than SHOW VARIABLES/WARNINGS/ERRORS
+SQL binding statements \(read\-only prototype\)
 SQL_CALC_FOUND_ROWS
 SSL
 SUM over the non\-numeric column '.*'
