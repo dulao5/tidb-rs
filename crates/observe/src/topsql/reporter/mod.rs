@@ -1,5 +1,5 @@
 //! Top SQL reporter core: data model, data sink registry, background reporter, PubSub service,
-//! and metrics (`D14.3` Slices T-3 & T-4b, Go `pkg/util/topsql/reporter`).
+//! SingleTarget HTTP/2 push sink, and metrics (`D14.3` Slices T-3 & T-4b/c, Go `pkg/util/topsql/reporter`).
 
 pub mod datamodel;
 pub mod datasink;
@@ -7,6 +7,7 @@ pub mod metrics;
 pub mod pubsub;
 #[allow(clippy::module_inception)]
 pub mod reporter;
+pub mod single_target;
 
 #[cfg(test)]
 mod tests;
@@ -21,3 +22,4 @@ pub use pubsub::{
     new_top_sql_pub_sub_service,
 };
 pub use reporter::{RemoteTopSqlReporter, TopSqlReporter, new_remote_top_sql_reporter};
+pub use single_target::{SingleTargetDataSink, new_single_target_data_sink};

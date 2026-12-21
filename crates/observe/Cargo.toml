@@ -25,14 +25,19 @@ tidb-sessionctx = { workspace = true }
 tidb-types = { workspace = true }
 # Top SQL reporter metrics wrappers (same prometheus 0.13 as tidb-metrics / tidb-runtime).
 prometheus = { version = "0.13", default-features = false }
-# Background loops for Top SQL stmtstats aggregator / reporter (D14.3).
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+# Background loops and legacy SingleTargetDataSink HTTP/2 gRPC client for Top SQL (D14.3).
+bytes = { workspace = true }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http2"] }
+hyper-util = { version = "0.1", features = ["http2", "tokio"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "net", "io-util"] }
 # The binary plan (tipb.ExplainData) and its serialization.
 tipb = { workspace = true }
 protobuf = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+hyper = { version = "1", features = ["client", "http2", "server"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
 
 # Multi-threaded microbenchmark for lock-free NormalizedSqlMap::register fast path (D14.3 T-3b).
 [[bench]]
