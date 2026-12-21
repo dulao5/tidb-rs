@@ -172,26 +172,25 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
      - 计算本批最大解码行数 `let target = batch_size.saturating_sub(req.num_rows()).min(FILTER_BATCH_SIZE);`（保证即使 100% 命中也不会超出 `req` 目标行数，**无需跨批缓存溢出结果**）。
      - `self.chk.reset();` 后连续解码最多 `target` 条新格式（`is_new_format(value)`）行到 `self.chk`。
      - 若中途遇到旧格式行（`!is_new_format(value)`）或 EOF：先 flush 当前 `self.chk`（执行过滤并拷贝通过行到 `req`），旧格式行复用现有 `decode_row_data` + `old_fmt_mr` + `eval_bool_with_type_ctx` 逻辑（`:1034-1058`），保证混合格式表扫描顺序不变。
-     - 调用新增的 `memTableReader` 语义对齐变体 `vectorized_filter_short_circuit_null(eval_ctx, &self.eval_state, &mut self.rpn, self.enable_vectorized_expression, &self.reader.conditions, &mut self.chk, std::mem::take(&mut self.selected))`（见下方 §4.3.4：在每个合取项后立即从 `sel` 剔除 NULL 行，除非该合取项满足 `is_eq_cond_from_in`）。
-     - 对 `selected[i] == true` 的行调用 `req.append_row(self.chk.get_row(i))`（不做 `mem::swap(&mut self.chk, req)`，避免 `req.sel` / 列类型 / `required_rows` 边界风险；拷贝通过行开销相对求值极小）。
+     - `flush_filtered_chunk` 按条件个数分流（采用方案 B，见下方 §4.3.4）：
+       - **单条件（`conditions.len() == 1`）**：直接调用既有 `tidb_expression::chunk_executor::vectorized_filter(eval_ctx, &self.eval_state, &mut self.rpn, self.reader.enable_vectorized_expression, &self.reader.conditions, &mut self.chk, std::mem::take(&mut self.selected))`（无需修改 `crates/expression`），对 `selected[i] == true` 的行调用 `req.append_row(self.chk.get_row(i))`。
+       - **多条件（`conditions.len() > 1`）**：保留 1024 行批量解码进 `self.chk`（消除逐行 `chk.reset()`），但在 `self.chk` 上按行顺序调用既有 `eval_bool_with_type_ctx(eval_ctx, &self.eval_state, &tc, &self.reader.conditions, self.chk.get_row(i))?`，通过行 `req.append_row(row)`。
+     - 不做 `mem::swap(&mut self.chk, req)`，避免 `req.sel` / 列类型 / `required_rows` 边界风险；拷贝通过行开销相对求值极小。
 3. **`Constant` 绑定参数查表自然消除 1024x**：
-   - `vectorized_filter_short_circuit_null` → `vec_eval_bool_inner`（`crates/expression/src/expression.rs:919`）→ `RpnNode::Constant`（`crates/expression/src/eval/mod.rs:1471`）→ `rt::fill_constant`（`crates/expression/src/eval/rt.rs:778`）对每批 1024 行仅调用 **1 次** `expr.eval_*`（而非 10 万次），无需修改共享 `Constant` AST 节点（prepared statement 会跨执行共享 `ExprRef`，绝不可写入可变缓存到 `Constant` 本身）。
+   - 单条件路径经 `vectorized_filter` → `vec_eval_bool`（`crates/expression/src/expression.rs:919`）→ `RpnNode::Constant`（`crates/expression/src/eval/mod.rs:1471`）→ `rt::fill_constant`（`crates/expression/src/eval/rt.rs:778`）对每批 1024 行仅调用 **1 次** `expr.eval_*`（而非 10 万次），无需修改共享 `Constant` AST 节点（prepared statement 会跨执行共享 `ExprRef`，绝不可写入可变缓存到 `Constant` 本身）。
 
 #### 4.3.3 预期收益
-- `full_scan_tbl t=8`：逐行 `eval_bool`（`33.15%`）+ 逐行 `mem_chk` reset/copy（`9.71%`）合计 `42.86%` 预计压缩至 `~4%–7%`（批量 `vec_eval_bool` + 仅命中行拷贝），预计净省 **`~35%–39%` 总 CPU（`~11–12.4 ms/q`，QPS 提升约 `1.5x–1.6x`）**；同时收益覆盖带过滤条件的缓存表 `range_scan`（如 `range_scan t=8` 表达式占 `14.9%` 若有下推过滤同样受益）。
+- `full_scan_tbl t=8`：逐行 `eval_bool`（`33.15%`）+ 逐行 `mem_chk` reset/copy（`9.71%`）合计 `42.86%` 预计压缩至 `~4%–7%`（批量 `vec_eval_bool` + 仅命中行拷贝），预计净省 **`~35%–39%` 总 CPU（`~11–12.4 ms/q`，QPS 提升约 `1.5x–1.6x`）**；同时收益覆盖带单个残余过滤条件的缓存表 `range_scan`（如 `WHERE id BETWEEN ? AND ? AND k >= ?` 索引区间下推后仅剩 `k >= ?`）。
 
 #### 4.3.4 对 Go 行为的影响
 - **对照基准为 Go 缓存表逐行 `memTableReader`（`mem_reader.go:943/959` `expression.EvalBool`），而非 `SelectionExec`**：
-  1. **NULL 短路与额外错误/告警（通过专用过滤变体消除）**：Go `memTableReader` 逐行调用 `EvalBool`（对应 rs `eval_bool_with_type_ctx` `expression.rs:639-641`），任意合取项返回 NULL 且非 `is_eq_cond_from_in` 时立即短路跳过后续合取项；而现有 `vec_eval_bool_inner`（`expression.rs:940-949`）在 `e_type == ETInt` 时会把 NULL 行留在 `sel` 中继续求值后续合取项，从而在 `1/0` 或严格模式 cast 上产生 Go 不会出现的额外告警或报错。为此 PR-4 在 `crates/expression` 新增 `vectorized_filter_short_circuit_null`（向 `vec_eval_bool_inner` 透传 `drop_null_immediately: bool`），对每个非 `is_eq_cond_from_in` 合取项立即从 `sel` 中剔除 NULL 行，保证后续合取项看到的行集与 Go 逐行 `EvalBool` 严格一致。
-  2. **唯一剩余用户可见差异——多合取项批内告警顺序（需显式处置）**：
-     - 当 `conditions.len() == 1`（如 `full_scan_tbl` 的 `WHERE k >= ?`）时，批内仅 1 个合取项，告警集合与顺序与 Go **完全零差异**。
-     - 当 `conditions.len() >= 2` 且多个合取项都在同一 1024 行批次内产生告警时，列式向量化先输出合取项 1 整批告警再输出合取项 2 整批告警（与 Go 在 TiKV 之上运行 `SelectionExec` 的告警顺序一致，但与 Go 缓存表逐行 `memTableReader` 按行交替输出不同）。两种落地方案：
-       - **方案 A（推荐）**：按宪章 9(a) 向负责人申请 `rulings.toml` 裁决，允许缓存表 `MemRowsIterForTable` 的多合取项批内告警顺序与 Go `SelectionExec` 对齐。
-       - **方案 B（零裁决回退）**：在裁决批准前（或若负责人要求零差异），仅对 `conditions.len() == 1` 启用 1024 行向量化过滤，`conditions.len() > 1` 回退逐行 `eval_bool_with_type_ctx`（保持与 Go `memTableReader` 100% 零差异）。
-  3. 当 `tidb_enable_vectorized_expression = 0` 或 `!f.vectorized()` 时，自动回退 `row_based_filter`（`chunk_executor.rs:525-529`）。
+  - **PR-4 落地采用方案 B（零行为差异，无需 `rulings.toml` 裁决）**：
+    1. **单条件（`conditions.len() == 1`）走 1024 行 `vectorized_filter`**：仅 1 个合取项时不存在后续合取项，合取项优先与逐行顺序完全等价，NULL 行为、报错对象、告警集合与告警顺序在 `vec=1` 与 `vec=0`（`row_based_filter` 单过滤器按行循环）下均与 Go `memTableReader` **100% 零差异**；且完整覆盖 `full_scan_tbl`（`WHERE k >= ?`）与 `range_scan`（`WHERE id BETWEEN ? AND ? AND k >= ?`）。
+    2. **多条件（`conditions.len() > 1`）保留 1024 行批量解码，求值走逐行 `eval_bool_with_type_ctx`**：若多合取项按合取项优先批求值（包括 `vec=0` 的 `row_based_filter`），当不同合取项在同一批的不同行报错（例如 `id + (i64::MAX - 1) > 0` 在第 2 行溢出、`k + i64::MAX > 0` 在第 1 行溢出）时，会改变首次返回的具体错误以及报错前积累的告警数/顺序。保持逐行 `eval_bool_with_type_ctx` 后，在 `vec=1` 与 `vec=0` 下 NULL 短路、首次报错对象、报错前告警数与告警顺序均与 Go `memTableReader` **100% 零差异**。后续项见 **`#1370`**：待 Go 完全下线、不再需要与 Go `memTableReader` 保持逐行报错/告警对齐后，将多条件也切换为向量化批处理过滤。
+    3. 当 `tidb_enable_vectorized_expression = 0` 或 `!f.vectorized()` 时，单条件路径自动回退 `row_based_filter`（单过滤器按行顺序求值，零差异）。
 
 #### 4.3.5 验证方法
-- 单测：覆盖 `batch_size` 边界（`req.num_rows() > 0`、低选择率跨多批、0% 全过滤、100% 全命中）、新旧格式行混合、NULL 过滤与**额外告警/报错防回归（`c IS NULL` 行叠加 `AND 1/0 = 1` 或严格模式 cast，断言告警数与报错行为与 Go 逐行 `EvalBool` 完全一致）**、`is_eq_cond_from_in`、prepared 参数 `?`、`enable_vectorized_expression = false` 回退、`TruncateAsWarning` 警告计数一致性。
+- 单测：覆盖 `batch_size` 边界（`req.num_rows() > 0`、低选择率跨多批、0% 全过滤、100% 全命中）、新旧格式行混合、NULL 短路防回归（`k IS NULL` 行叠加 `CAST(c AS SIGNED) > 0` 断言 0 告警）、多条件逐行语义防回归（`[id + (i64::MAX-1) > 0, k + i64::MAX > 0]` 首次报错归属、报错前告警数、多告警合取项逐行交替顺序，同时验证 `vec=true/false`）、prepared 参数 `?`、`enable_vectorized_expression = false` 回退。
 - 基准与火焰图：`cachebench` `full_scan_tbl`（`t=1/t=8`）+ `tidb-ab` 结果对比，确认 `eval_bool_with_type_ctx` 与 `mem_chk` reset 热点消失。
 
 ---
@@ -284,7 +283,7 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
 | 1 | PR-1 | Item 4 + Item 5（全局锁消除） | `crates/metrics/src/lib.rs`, `crates/statistics/Cargo.toml`, `crates/statistics/src/handle/cache/{lfu,mod}.rs`, `crates/statistics/tests/stats_handle_unit.rs`, `crates/infoschema/src/sieve.rs`, `specs/D16.1-read-path-perf/spec.md` | ~450 行 |
 | 2 | PR-2 | Item 1（`ProcessInfo` / `AliveGuard` / `clock_gettime`） | `crates/memory/src/sqlkiller.rs`, `crates/server/src/{buffered_read_conn,conn,conn_stmt,session_mgr}.rs`, `crates/session/src/session.rs`, `crates/poc/session/src/lib.rs`, `crates/executor/src/adapter.rs` | ~350–450 行 |
 | 3 | PR-3 | Item 2（`ImmutableKvCache` 分治批查找） | `crates/infoschema/src/tables/cache.rs`, `crates/executor/src/mem_reader.rs`, `crates/executor/src/union_scan/tests.rs` | ~250 行 |
-| 4 | PR-4 | Item 3（`MemRowsIterForTable::next_batch` 向量化过滤） | `crates/expression/src/{chunk_executor,expression}.rs`, `crates/executor/src/{mem_reader,union_scan}.rs`, `crates/executor/src/union_scan/tests.rs` | ~250 行 |
+| 4 | PR-4 | Item 3（`MemRowsIterForTable::next_batch` 向量化过滤） | `crates/executor/src/{builder,mem_reader,union_scan}.rs`, `crates/executor/src/union_scan/tests.rs`, `specs/D16.1-read-path-perf/spec.md` | ~250 行 |
 
 > **实施顺序理由**：PR-1 最小且无跨 crate 协议改动，可先行验证 `N13-allow` 与并发锁收益；PR-2 覆盖全部 OLTP 负载且独立于缓存表执行器；PR-3 与 PR-4 都触碰 `crates/executor/src/mem_reader.rs`，按 PR-3 → PR-4 串行提交可避免合并冲突并分别拿到 `idx_lookup` 与 `full_scan_tbl` 的干净 A/B 数据。
 

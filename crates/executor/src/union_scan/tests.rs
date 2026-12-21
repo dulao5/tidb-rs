@@ -2595,3 +2595,640 @@ async fn d161_mem_index_lookup_batch_order_tombstone_common_handle_and_multipart
         }
     }
 }
+
+/// D16.1 PR-4 (Item 3, Option B): verifies 1024-row batch decode + single-conjunct
+/// `vectorized_filter` / multi-conjunct row-major `eval_bool_with_type_ctx` across batch_size
+/// boundaries (pre-filled `req`, low/0%/100% selectivity across >1024 rows), mixed new/old row
+/// formats, NULL short-circuiting (no spurious warnings on NULL rows), prepared `?` `ParamMarker`,
+/// `enable_vectorized_expression = false` fallback, and `TruncateAsWarning` parity.
+#[tokio::test]
+async fn d161_cached_table_vectorized_filter_null_short_circuit_and_warnings() {
+    let tid = 295;
+    let tbl = make_cached_table_info(tid);
+    let full_range = Range {
+        low_val: vec![new_int_datum(i64::MIN)],
+        high_val: vec![new_int_datum(i64::MAX)],
+        high_exclude: false,
+        ..Range::default()
+    };
+
+    // 1. Multi-batch (>1024 rows) + mixed new-format & old-format rows + prepared `?` ParamMarker.
+    {
+        let mut pairs = Vec::with_capacity(2500);
+        for id in 1i64..=2500 {
+            let k = id;
+            let c_str = format!("r{id}");
+            let key = tablecodec::encode_row_key_with_handle(tid, &Handle::Int(IntHandle(id))).0;
+            let dk = new_int_datum(k);
+            let mut dc = Datum::default();
+            dc.set_string(c_str.into_bytes(), "utf8mb4_bin".to_owned());
+            // Interleave old-format rows every 317th row (across batch boundaries).
+            let val = if id % 317 == 0 {
+                tablecodec::encode_row(None, &[dk, dc], &[2, 3], None, None).unwrap()
+            } else {
+                let mut enc = Encoder::default();
+                enc.enable = true;
+                tablecodec::encode_row(None, &[dk, dc], &[2, 3], None, Some(&mut enc)).unwrap()
+            };
+            pairs.push((key, val));
+        }
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let is = build_ready_cached_is(Arc::clone(&tbl), pairs).await;
+
+        let scols = schema_cols(&tbl, &[0, 1, 2]);
+        for enable_vec in [true, false] {
+            // (a) Low selectivity across 3 batches using prepared ParamMarker `?` (k >= 2450).
+            {
+                let mut s = MockSession::new(ts_ms(10_200));
+                s.vars.enable_vectorized_expression = enable_vec;
+                let eval_ctx = tidb_sessionctx::exprstatic::new_eval_context(vec![
+                    tidb_sessionctx::exprstatic::with_param_list(&[new_int_datum(2450)]),
+                ]);
+                s.expr_ctx = tidb_sessionctx::exprstatic::new_expr_context(vec![
+                    tidb_sessionctx::exprstatic::with_eval_ctx(eval_ctx),
+                ]);
+                let mut param_c = Constant::new(Datum::default(), new_field_type(TypeLonglong));
+                param_c.param_marker = Some(tidb_expression::constant::ParamMarker { order: 0 });
+                let cond = new_function(
+                    &*s.get_expr_ctx(),
+                    ast_funcs::GE,
+                    new_field_type(TypeLonglong),
+                    vec![
+                        Arc::new(Expr::Column((*scols[1]).clone())),
+                        Arc::new(Expr::Constant(param_c)),
+                    ],
+                )
+                .unwrap();
+                let plan = make_union_scan_over_table_reader(
+                    &tbl,
+                    vec![full_range.clone()],
+                    false,
+                    true,
+                    vec![cond],
+                );
+                let mut b = new_executor_builder(
+                    &s,
+                    Some(Arc::clone(&is)),
+                    Arc::new(TelemetryInfo::default()),
+                );
+                let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+                attach_mock_hook(exec.as_mut(), make_panic_hook());
+                let rows = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+                let got_ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+                let exp_ids: Vec<i64> = (2450..=2500).collect();
+                assert_eq!(
+                    got_ids, exp_ids,
+                    "param marker mismatch enable_vec={enable_vec}"
+                );
+            }
+
+            // (b) 0% selectivity (k >= 999999) and 100% selectivity (k >= 1) + pre-filled req boundary.
+            for (threshold, expected_len) in [(999_999i64, 0usize), (1i64, 2500usize)] {
+                let mut s = MockSession::new(ts_ms(10_200));
+                s.vars.enable_vectorized_expression = enable_vec;
+                let cond = new_function(
+                    &*s.get_expr_ctx(),
+                    ast_funcs::GE,
+                    new_field_type(TypeLonglong),
+                    vec![
+                        Arc::new(Expr::Column((*scols[1]).clone())),
+                        Arc::new(Expr::Constant(Constant::new(
+                            new_int_datum(threshold),
+                            new_field_type(TypeLonglong),
+                        ))),
+                    ],
+                )
+                .unwrap();
+                let plan = make_union_scan_over_table_reader(
+                    &tbl,
+                    vec![full_range.clone()],
+                    false,
+                    true,
+                    vec![cond],
+                );
+                let mut b = new_executor_builder(
+                    &s,
+                    Some(Arc::clone(&is)),
+                    Arc::new(TelemetryInfo::default()),
+                );
+                let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+                attach_mock_hook(exec.as_mut(), make_panic_hook());
+                let rows = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+                assert_eq!(
+                    rows.len(),
+                    expected_len,
+                    "selectivity threshold={threshold} enable_vec={enable_vec}"
+                );
+            }
+
+            // (c) Direct `next_batch` call with pre-filled `req` (req.num_rows() > 0) must never
+            // overflow `batch_size`.
+            {
+                let mut s = MockSession::new(ts_ms(10_200));
+                s.vars.enable_vectorized_expression = enable_vec;
+                let cond = new_function(
+                    &*s.get_expr_ctx(),
+                    ast_funcs::GE,
+                    new_field_type(TypeLonglong),
+                    vec![
+                        Arc::new(Expr::Column((*scols[1]).clone())),
+                        Arc::new(Expr::Constant(Constant::new(
+                            new_int_datum(1),
+                            new_field_type(TypeLonglong),
+                        ))),
+                    ],
+                )
+                .unwrap();
+                let plan = make_union_scan_over_table_reader(
+                    &tbl,
+                    vec![full_range.clone()],
+                    false,
+                    true,
+                    vec![cond],
+                );
+                let mut b = new_executor_builder(
+                    &s,
+                    Some(Arc::clone(&is)),
+                    Arc::new(TelemetryInfo::default()),
+                );
+                let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+                let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+                exec::open(&ctx, exec.as_mut()).await.unwrap();
+                let us = exec
+                    .as_any_mut()
+                    .expect("any")
+                    .downcast_mut::<crate::union_scan::UnionScanExec>()
+                    .expect("UnionScanExec");
+                let eval_ctx = us.expr_ctx.get_eval_ctx();
+                let mut req = tidb_chunk::chunk::new(exec::ret_types(us), 64, 64);
+                // Pre-fill 10 dummy rows in `req`.
+                for i in 0..10i64 {
+                    req.append_int64(0, -i);
+                    req.append_int64(1, -i);
+                    req.append_string(2, b"pre");
+                }
+                let iter = us.added_rows_iter.as_mut().expect("iter");
+                assert!(iter.next_batch(eval_ctx.as_ref(), &mut req, 32).unwrap());
+                assert_eq!(req.num_rows(), 32, "next_batch must stop at batch_size=32");
+                assert_eq!(req.get_row(10).get_int64(0), 1);
+                assert_eq!(req.get_row(31).get_int64(0), 22);
+                iter.close();
+            }
+        }
+    }
+
+    // 2. NULL short-circuiting anti-regression + R110 multi-conjunct warning count/content parity.
+    {
+        let mut pairs = Vec::new();
+        // Rows 1 & 2 have `k = NULL` and `c = "bad_num"`: conjunct 1 (`k > 0`) evaluates to NULL
+        // (ETInt), so conjunct 2 (`CAST(c AS SIGNED) > 0`) MUST NOT run and MUST emit 0 warnings!
+        // Rows 3 & 4 have `k = 10` and `c = "12x"` / `"34y"`: conjunct 1 passes, so conjunct 2
+        // runs and emits 1 TruncateAsWarning per row (2 total).
+        for (id, k_opt, c_str) in [
+            (1i64, None, "bad_num_1"),
+            (2i64, None, "bad_num_2"),
+            (3i64, Some(10i64), "12x"),
+            (4i64, Some(20i64), "34y"),
+            (5i64, Some(0i64), "bad_zero_row"),
+        ] {
+            let key = tablecodec::encode_row_key_with_handle(tid, &Handle::Int(IntHandle(id))).0;
+            let mut dc = Datum::default();
+            dc.set_string(c_str.as_bytes().to_vec(), "utf8mb4_bin".to_owned());
+            let mut enc = Encoder::default();
+            enc.enable = true;
+            let val = if let Some(k) = k_opt {
+                tablecodec::encode_row(None, &[new_int_datum(k), dc], &[2, 3], None, Some(&mut enc))
+                    .unwrap()
+            } else {
+                tablecodec::encode_row(None, &[dc], &[3], None, Some(&mut enc)).unwrap()
+            };
+            pairs.push((key, val));
+        }
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let is = build_ready_cached_is(Arc::clone(&tbl), pairs).await;
+        let scols = schema_cols(&tbl, &[0, 1, 2]);
+
+        let mut results_by_mode = Vec::new();
+        for enable_vec in [true, false] {
+            let mut s = MockSession::new(ts_ms(10_200));
+            s.vars.enable_vectorized_expression = enable_vec;
+            let warn_handler = Arc::new(tidb_base::contextutil::StaticWarnHandler::default());
+            let flags = tidb_types::context::Flags::default().with_truncate_as_warning(true);
+            let eval_ctx = tidb_sessionctx::exprstatic::new_eval_context(vec![
+                tidb_sessionctx::exprstatic::with_type_flags(flags),
+                tidb_sessionctx::exprstatic::with_warn_handler(Some(Arc::clone(&warn_handler)
+                    as Arc<dyn tidb_base::contextutil::WarnHandler + Send + Sync>)),
+            ]);
+            s.expr_ctx = tidb_sessionctx::exprstatic::new_expr_context(vec![
+                tidb_sessionctx::exprstatic::with_eval_ctx(eval_ctx),
+            ]);
+            let ectx = s.get_expr_ctx();
+            let c1 = new_function(
+                &*ectx,
+                ast_funcs::GT,
+                new_field_type(TypeLonglong),
+                vec![
+                    Arc::new(Expr::Column((*scols[1]).clone())),
+                    Arc::new(Expr::Constant(Constant::new(
+                        new_int_datum(0),
+                        new_field_type(TypeLonglong),
+                    ))),
+                ],
+            )
+            .unwrap();
+            let cast_c = tidb_expression::builtin_cast::build_cast_function(
+                &*ectx,
+                Arc::new(Expr::Column((*scols[2]).clone())),
+                new_field_type(TypeLonglong),
+            )
+            .unwrap();
+            let c2 = new_function(
+                &*ectx,
+                ast_funcs::GT,
+                new_field_type(TypeLonglong),
+                vec![
+                    cast_c,
+                    Arc::new(Expr::Constant(Constant::new(
+                        new_int_datum(0),
+                        new_field_type(TypeLonglong),
+                    ))),
+                ],
+            )
+            .unwrap();
+            let plan = make_union_scan_over_table_reader(
+                &tbl,
+                vec![full_range.clone()],
+                false,
+                true,
+                vec![c1, c2],
+            );
+            let mut b = new_executor_builder(
+                &s,
+                Some(Arc::clone(&is)),
+                Arc::new(TelemetryInfo::default()),
+            );
+            let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+            attach_mock_hook(exec.as_mut(), make_panic_hook());
+            let rows = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+            let mut warns: Vec<String> =
+                tidb_base::contextutil::WarnHandler::copy_warnings(&*warn_handler, Vec::new())
+                    .into_iter()
+                    .map(|w| w.err.to_string())
+                    .collect();
+            warns.sort();
+            results_by_mode.push((rows, warns));
+        }
+
+        // Exact rows and exact 2 warnings (ONLY for rows 3 & 4 — ZERO warnings for NULL rows 1 & 2!).
+        assert_eq!(
+            results_by_mode[0].0,
+            vec![(3, 10, "12x".to_owned()), (4, 20, "34y".to_owned())]
+        );
+        assert_eq!(results_by_mode[0].1.len(), 2);
+        assert_eq!(
+            results_by_mode[0], results_by_mode[1],
+            "multi-conjunct filter must match across vec=true/false on rows and warnings"
+        );
+    }
+}
+
+/// D16.1 PR-4 (Item 3, Option B): multi-conjunct predicates (`conditions.len() > 1`) must evaluate
+/// strictly row-major via `eval_bool_with_type_ctx` in both `enable_vectorized_expression = true`
+/// and `false`, matching Go cached-table `memTableReader` on:
+/// 1. First-error identity when two conjuncts error on different rows of the same batch
+///    (Lucky's BIGINT overflow repro: row 1 conjunct 2 must error before row 2 conjunct 1).
+/// 2. Warning count accumulated before an error (only rows preceding the failing row/conjunct).
+/// 3. Row-major warning ordering across multiple warning-producing conjuncts on success paths.
+#[tokio::test]
+async fn d161_cached_table_multi_conjunct_row_major_error_and_warnings() {
+    let tid = 296;
+    let tbl = make_cached_table_info(tid);
+    let full_range = Range {
+        low_val: vec![new_int_datum(i64::MIN)],
+        high_val: vec![new_int_datum(i64::MAX)],
+        high_exclude: false,
+        ..Range::default()
+    };
+
+    let encode_rows = |rows: &[(i64, i64, &str)]| {
+        let mut pairs = Vec::with_capacity(rows.len());
+        for &(id, k, c_str) in rows {
+            let key = tablecodec::encode_row_key_with_handle(tid, &Handle::Int(IntHandle(id))).0;
+            let mut dc = Datum::default();
+            dc.set_string(c_str.as_bytes().to_vec(), "utf8mb4_bin".to_owned());
+            let mut enc = Encoder::default();
+            enc.enable = true;
+            let val = tablecodec::encode_row(
+                None,
+                &[new_int_datum(k), dc],
+                &[2, 3],
+                None,
+                Some(&mut enc),
+            )
+            .unwrap();
+            pairs.push((key, val));
+        }
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        pairs
+    };
+
+    let scols = schema_cols(&tbl, &[0, 1, 2]);
+
+    // 1. Lucky's exact BIGINT overflow repro:
+    //    rows (1, 5), (2, 0); conditions [id + 9223372036854775806 > 0, k + 9223372036854775807 > 0].
+    //    Row 1: c1 = i64::MAX (ok), c2 = 5 + i64::MAX (overflows -> 1690 naming 9223372036854775807).
+    //    Conjunct-major would evaluate c1 on row 2 first and return 1690 naming 9223372036854775806.
+    {
+        let is =
+            build_ready_cached_is(Arc::clone(&tbl), encode_rows(&[(1, 5, "a"), (2, 0, "b")])).await;
+        for enable_vec in [true, false] {
+            let mut s = MockSession::new(ts_ms(10_200));
+            s.vars.enable_vectorized_expression = enable_vec;
+            let ectx = s.get_expr_ctx();
+            let id_plus = new_function(
+                &*ectx,
+                ast_funcs::Plus,
+                new_field_type(TypeLonglong),
+                vec![
+                    Arc::new(Expr::Column((*scols[0]).clone())),
+                    Arc::new(Expr::Constant(Constant::new(
+                        new_int_datum(i64::MAX - 1),
+                        new_field_type(TypeLonglong),
+                    ))),
+                ],
+            )
+            .unwrap();
+            let c1 = new_function(
+                &*ectx,
+                ast_funcs::GT,
+                new_field_type(TypeLonglong),
+                vec![
+                    id_plus,
+                    Arc::new(Expr::Constant(Constant::new(
+                        new_int_datum(0),
+                        new_field_type(TypeLonglong),
+                    ))),
+                ],
+            )
+            .unwrap();
+            let k_plus = new_function(
+                &*ectx,
+                ast_funcs::Plus,
+                new_field_type(TypeLonglong),
+                vec![
+                    Arc::new(Expr::Column((*scols[1]).clone())),
+                    Arc::new(Expr::Constant(Constant::new(
+                        new_int_datum(i64::MAX),
+                        new_field_type(TypeLonglong),
+                    ))),
+                ],
+            )
+            .unwrap();
+            let c2 = new_function(
+                &*ectx,
+                ast_funcs::GT,
+                new_field_type(TypeLonglong),
+                vec![
+                    k_plus,
+                    Arc::new(Expr::Constant(Constant::new(
+                        new_int_datum(0),
+                        new_field_type(TypeLonglong),
+                    ))),
+                ],
+            )
+            .unwrap();
+            let plan = make_union_scan_over_table_reader(
+                &tbl,
+                vec![full_range.clone()],
+                false,
+                true,
+                vec![c1, c2],
+            );
+            let mut b = new_executor_builder(
+                &s,
+                Some(Arc::clone(&is)),
+                Arc::new(TelemetryInfo::default()),
+            );
+            let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+            attach_mock_hook(exec.as_mut(), make_panic_hook());
+            let err = collect_rows_3(exec.as_mut(), &s)
+                .await
+                .expect_err("expected BIGINT overflow error");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("1690") && msg.contains("9223372036854775807"),
+                "expected row-1 conjunct-2 overflow (9223372036854775807) for enable_vec={enable_vec}, got: {msg}"
+            );
+        }
+    }
+
+    // 2. Warning count before error: row 1 emits 1 warning on c1 then errors on c2; row 2's c1
+    //    MUST NOT run before row 1's c2 errors (exact 1 warning, not 2).
+    {
+        let is = build_ready_cached_is(
+            Arc::clone(&tbl),
+            encode_rows(&[(1, 5, "12x"), (2, 0, "34y")]),
+        )
+        .await;
+        for enable_vec in [true, false] {
+            let mut s = MockSession::new(ts_ms(10_200));
+            s.vars.enable_vectorized_expression = enable_vec;
+            let warn_handler = Arc::new(tidb_base::contextutil::StaticWarnHandler::default());
+            let flags = tidb_types::context::Flags::default().with_truncate_as_warning(true);
+            let eval_ctx = tidb_sessionctx::exprstatic::new_eval_context(vec![
+                tidb_sessionctx::exprstatic::with_type_flags(flags),
+                tidb_sessionctx::exprstatic::with_warn_handler(Some(Arc::clone(&warn_handler)
+                    as Arc<dyn tidb_base::contextutil::WarnHandler + Send + Sync>)),
+            ]);
+            s.expr_ctx = tidb_sessionctx::exprstatic::new_expr_context(vec![
+                tidb_sessionctx::exprstatic::with_eval_ctx(eval_ctx),
+            ]);
+            let ectx = s.get_expr_ctx();
+            let cast_c = tidb_expression::builtin_cast::build_cast_function(
+                &*ectx,
+                Arc::new(Expr::Column((*scols[2]).clone())),
+                new_field_type(TypeLonglong),
+            )
+            .unwrap();
+            let c1 = new_function(
+                &*ectx,
+                ast_funcs::GT,
+                new_field_type(TypeLonglong),
+                vec![
+                    cast_c,
+                    Arc::new(Expr::Constant(Constant::new(
+                        new_int_datum(0),
+                        new_field_type(TypeLonglong),
+                    ))),
+                ],
+            )
+            .unwrap();
+            let k_plus = new_function(
+                &*ectx,
+                ast_funcs::Plus,
+                new_field_type(TypeLonglong),
+                vec![
+                    Arc::new(Expr::Column((*scols[1]).clone())),
+                    Arc::new(Expr::Constant(Constant::new(
+                        new_int_datum(i64::MAX),
+                        new_field_type(TypeLonglong),
+                    ))),
+                ],
+            )
+            .unwrap();
+            let c2 = new_function(
+                &*ectx,
+                ast_funcs::GT,
+                new_field_type(TypeLonglong),
+                vec![
+                    k_plus,
+                    Arc::new(Expr::Constant(Constant::new(
+                        new_int_datum(0),
+                        new_field_type(TypeLonglong),
+                    ))),
+                ],
+            )
+            .unwrap();
+            let plan = make_union_scan_over_table_reader(
+                &tbl,
+                vec![full_range.clone()],
+                false,
+                true,
+                vec![c1, c2],
+            );
+            let mut b = new_executor_builder(
+                &s,
+                Some(Arc::clone(&is)),
+                Arc::new(TelemetryInfo::default()),
+            );
+            let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+            attach_mock_hook(exec.as_mut(), make_panic_hook());
+            let err = collect_rows_3(exec.as_mut(), &s)
+                .await
+                .expect_err("expected BIGINT overflow error");
+            assert!(err.to_string().contains("1690"));
+            let warns: Vec<String> =
+                tidb_base::contextutil::WarnHandler::copy_warnings(&*warn_handler, Vec::new())
+                    .into_iter()
+                    .map(|w| w.err.to_string())
+                    .collect();
+            assert_eq!(
+                warns.len(),
+                1,
+                "expected exactly 1 warning before row-1 c2 error (enable_vec={enable_vec}), got: {warns:?}"
+            );
+            assert!(
+                warns[0].contains("12x"),
+                "expected row-1 warning '12x', got: {}",
+                warns[0]
+            );
+        }
+    }
+
+    // 3. Row-major warning order on success path: two warning-producing conjuncts over 2 rows must
+    //    interleave by row (row1-c1, row1-c2, row2-c1, row2-c2), not conjunct-major.
+    {
+        let is = build_ready_cached_is(
+            Arc::clone(&tbl),
+            encode_rows(&[(1, 10, "12a"), (2, 20, "34b")]),
+        )
+        .await;
+        for enable_vec in [true, false] {
+            let mut s = MockSession::new(ts_ms(10_200));
+            s.vars.enable_vectorized_expression = enable_vec;
+            let warn_handler = Arc::new(tidb_base::contextutil::StaticWarnHandler::default());
+            let flags = tidb_types::context::Flags::default().with_truncate_as_warning(true);
+            let eval_ctx = tidb_sessionctx::exprstatic::new_eval_context(vec![
+                tidb_sessionctx::exprstatic::with_type_flags(flags),
+                tidb_sessionctx::exprstatic::with_warn_handler(Some(Arc::clone(&warn_handler)
+                    as Arc<dyn tidb_base::contextutil::WarnHandler + Send + Sync>)),
+            ]);
+            s.expr_ctx = tidb_sessionctx::exprstatic::new_expr_context(vec![
+                tidb_sessionctx::exprstatic::with_eval_ctx(eval_ctx),
+            ]);
+            let ectx = s.get_expr_ctx();
+            let cast_c1 = tidb_expression::builtin_cast::build_cast_function(
+                &*ectx,
+                Arc::new(Expr::Column((*scols[2]).clone())),
+                new_field_type(TypeLonglong),
+            )
+            .unwrap();
+            let c1 = new_function(
+                &*ectx,
+                ast_funcs::GT,
+                new_field_type(TypeLonglong),
+                vec![
+                    cast_c1,
+                    Arc::new(Expr::Constant(Constant::new(
+                        new_int_datum(0),
+                        new_field_type(TypeLonglong),
+                    ))),
+                ],
+            )
+            .unwrap();
+            let mut z_datum = Datum::default();
+            z_datum.set_string("z".as_bytes().to_vec(), "utf8mb4_bin".to_owned());
+            let concat_c = new_function(
+                &*ectx,
+                ast_funcs::Concat,
+                new_field_type(TypeVarchar),
+                vec![
+                    Arc::new(Expr::Column((*scols[2]).clone())),
+                    Arc::new(Expr::Constant(Constant::new(
+                        z_datum,
+                        new_field_type(TypeVarchar),
+                    ))),
+                ],
+            )
+            .unwrap();
+            let cast_c2 = tidb_expression::builtin_cast::build_cast_function(
+                &*ectx,
+                concat_c,
+                new_field_type(TypeLonglong),
+            )
+            .unwrap();
+            let c2 = new_function(
+                &*ectx,
+                ast_funcs::GT,
+                new_field_type(TypeLonglong),
+                vec![
+                    cast_c2,
+                    Arc::new(Expr::Constant(Constant::new(
+                        new_int_datum(0),
+                        new_field_type(TypeLonglong),
+                    ))),
+                ],
+            )
+            .unwrap();
+            let plan = make_union_scan_over_table_reader(
+                &tbl,
+                vec![full_range.clone()],
+                false,
+                true,
+                vec![c1, c2],
+            );
+            let mut b = new_executor_builder(
+                &s,
+                Some(Arc::clone(&is)),
+                Arc::new(TelemetryInfo::default()),
+            );
+            let mut exec = b.build(&mut s, Some(&plan)).await.unwrap();
+            attach_mock_hook(exec.as_mut(), make_panic_hook());
+            let rows = collect_rows_3(exec.as_mut(), &s).await.unwrap();
+            assert_eq!(rows.len(), 2);
+            let warns: Vec<String> =
+                tidb_base::contextutil::WarnHandler::copy_warnings(&*warn_handler, Vec::new())
+                    .into_iter()
+                    .map(|w| w.err.to_string())
+                    .collect();
+            assert_eq!(warns.len(), 4, "enable_vec={enable_vec}: {warns:?}");
+            assert!(
+                warns[0].contains("'12a'")
+                    && warns[1].contains("'12az'")
+                    && warns[2].contains("'34b'")
+                    && warns[3].contains("'34bz'"),
+                "expected row-major warning order [12a, 12az, 34b, 34bz] for enable_vec={enable_vec}, got: {warns:?}"
+            );
+        }
+    }
+}
