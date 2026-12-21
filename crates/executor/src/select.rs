@@ -880,7 +880,20 @@ pub fn reset_context_of_stmt(
                 prepare_stmt.sql_digest.clone(),
             );
             // For `execute stmt` SQL, should reset the SQL digest with the prepare SQL digest.
-            // pprof labels and Top SQL: D14.2.
+            if tidb_sessionctx::topsql_state::top_sql_enabled()
+                && !prepare_stmt.sql_digest.string().is_empty()
+            {
+                sc.is_sql_registered
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                // Register metadata and update the current unsealed task tag in place; if the
+                // outer tag was sealed (multi-stmt), `Session::execute_stmt` immediately re-attaches
+                // the same `sc.sql_digest()` and keeps the active guard alive across execution.
+                let _ = tidb_observe::topsql::attach_and_register_sql_info(
+                    &prepare_stmt.normalized_sql,
+                    Some(&prepare_stmt.sql_digest),
+                    vars.in_restricted_sql,
+                );
+            }
             // `s.Text()` of the prepared statement is its SQL (`StmtText`).
             (
                 &*prepare_stmt.prepared_ast.stmt,
@@ -1085,11 +1098,12 @@ pub fn reset_context_of_stmt(
 /// setOptionForTopSQL sets the Top SQL options of a snapshot (or transaction).
 ///
 /// Mirrors Go v8.5.8 `pkg/executor/select.go:1304-1316`: unconditionally sets
-/// `kv.ResourceGroupTagger` from `sc.GetResourceGroupTagger()` so point get and batch point get
-/// `Get` / `BatchGet` requests to TiKV carry the SQL and plan digests. A pipelined transaction
-/// (Go returns early) does not exist because tidb-rs transactions never write; `sc.KvExecCounter`
-/// (`kv.RPCInterceptor`) is part of Top SQL (D14.2) and is not yet ported.
-// go: setOptionForTopSQL L2 (no pipelined transaction: read-only; no KvExecCounter RPC interceptor yet)
+/// `kv.ResourceGroupTagger` from `sc.GetResourceGroupTagger()` and, when attached,
+/// `kv.RPCInterceptor` from `sc.KvExecCounter` so point get and batch point get
+/// `Get` / `BatchGet` requests to TiKV carry SQL/plan digests and per-store KV exec counts.
+/// A pipelined transaction (Go returns early) does not exist because tidb-rs transactions
+/// never write.
+// go: setOptionForTopSQL L2 (no pipelined transaction: read-only)
 pub fn set_option_for_top_sql(sc: &StatementContext, snapshot: Option<&dyn Snapshot>) {
     let Some(snapshot) = snapshot else {
         return;
@@ -1098,7 +1112,9 @@ pub fn set_option_for_top_sql(sc: &StatementContext, snapshot: Option<&dyn Snaps
         tidb_kv::option::ResourceGroupTagger,
         Box::new(sc.get_resource_group_tagger()),
     );
-    // sc.KvExecCounter (kv.RPCInterceptor): Top SQL (D14.2), not yet ported.
+    if let Some(counter) = sc.kv_exec_counter() {
+        snapshot.set_option(tidb_kv::option::RPCInterceptor, Box::new(counter));
+    }
 }
 
 /// `plannercore.IsReadOnly(node, vars)` is a boundary stub (`blocked-by:D02.2`), reached only

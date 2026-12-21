@@ -25,6 +25,7 @@ tidb-log = { workspace = true }
 tidb-parser = { workspace = true }
 # Startup override of `version` sysvar via OVERLAY without modifying generated sysvar_data.rs.
 tidb-executor = { workspace = true }
+tidb-observe = { workspace = true }
 tidb-planner = { workspace = true }
 tidb-server = { workspace = true }
 tidb-session = { workspace = true }

@@ -2101,6 +2101,32 @@ impl ClientConn {
         let cmd = data[0];
         let mut payload = &data[1..];
 
+        // Top SQL process/statement tag attachment (`pkg/server/conn.go:1341-1346`, N9 D3 `#116` / `#122`).
+        // Gated on `top_sql_enabled()` so OFF mode incurs zero extra heap allocations per command.
+        let _topsql_proc_guard = if tidb_sessionctx::topsql_state::top_sql_enabled() {
+            let usages = self.ctx.as_ref().and_then(|c| c.sql_cpu_usages());
+            let (sql_id, sink) = match usages {
+                Some(u) => (
+                    u.alloc_new_sql_id(),
+                    Some(Arc::new(tidb_observe::topsql::WeakSqlCpuSink::new(&u))
+                        as Arc<dyn tidb_runtime::topsql_cpu::StmtCpuSink>),
+                ),
+                None => (0, None),
+            };
+            let (sampled, weight, account_stmt_cpu) =
+                tidb_observe::topsql::sample_top_sql_decision();
+            Some(tidb_observe::topsql::attach_and_register_process_info(
+                self.connection_id,
+                sql_id,
+                sink,
+                sampled,
+                weight,
+                account_stmt_cpu,
+            ))
+        } else {
+            None
+        };
+
         let (limiter, token) = match self.server.as_ref().map(Arc::clone) {
             Some(server) => {
                 let (lim, tok) = server.get_token_with_limiter().await;

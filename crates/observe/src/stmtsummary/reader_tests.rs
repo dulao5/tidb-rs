@@ -265,19 +265,29 @@ fn uncollected_columns() {
     );
 
     tidb_sessionctx::topsql_state::enable_top_sql();
-    for (col, block) in [(AvgTidbCPUTimeStr, "D14.3"), (MaxRequestUnitReadStr, "N10")] {
-        let err = new_stmt_summary_reader_of(
+    assert!(
+        new_stmt_summary_reader_of(
             new_map(),
             None,
             false,
-            &[col],
+            &[AvgTidbCPUTimeStr],
             String::new(),
             gotime::utc(),
         )
-        .err()
-        .unwrap_or_else(|| panic!("{col} should be a boundary"));
-        assert_eq!(blocked_by(&err), Some(block), "{col}");
-    }
+        .is_ok(),
+        "AVG_TIDB_CPU_TIME must succeed when tidb_enable_top_sql=ON (D14.3 Top SQL landed)"
+    );
+    let err = new_stmt_summary_reader_of(
+        new_map(),
+        None,
+        false,
+        &[MaxRequestUnitReadStr],
+        String::new(),
+        gotime::utc(),
+    )
+    .err()
+    .unwrap_or_else(|| panic!("{MaxRequestUnitReadStr} should be a boundary"));
+    assert_eq!(blocked_by(&err), Some("N10"), "{MaxRequestUnitReadStr}");
     tidb_sessionctx::topsql_state::disable_top_sql();
 
     // Parse latency columns are collected and return computed averages and maxima.
@@ -415,7 +425,6 @@ fn commit_avg_timing_columns_average_over_commit_count() {
 #[test]
 fn avg_tikv_cpu_time_averages_over_exec_count() {
     use std::time::Duration as StdDuration;
-    use tidb_base::blocked::blocked_by;
     use tidb_execdetails::ppcpuusage::CPUUsages;
 
     let _topsql_lock = crate::TOPSQL_STATE_TEST_LOCK.lock();
@@ -480,9 +489,8 @@ fn avg_tikv_cpu_time_averages_over_exec_count() {
         vec![vec!["d3", "1", "700"], vec!["<nil>", "2", "3000"]]
     );
 
-    // 4. AVG_TIDB_CPU_TIME (Owner ruling A1-strict):
-    //    - when tidb_enable_top_sql = OFF (default): succeeds and returns 0 (or average of sum_tidb_cpu).
-    //    - when tidb_enable_top_sql = ON: fails before Open with blocked-by:D14.3.
+    // 4. AVG_TIDB_CPU_TIME succeeds under both Top SQL OFF and ON, returning the average of
+    //    `sum_tidb_cpu` (D14.3 Top SQL landed).
     struct TopSqlRestore(bool);
     impl Drop for TopSqlRestore {
         fn drop(&mut self) {
@@ -495,40 +503,33 @@ fn avg_tikv_cpu_time_averages_over_exec_count() {
     }
     let _restore_top_sql = TopSqlRestore(tidb_sessionctx::topsql_state::top_sql_enabled());
 
-    tidb_sessionctx::topsql_state::disable_top_sql();
-    let cpu_reader = new_stmt_summary_reader_of(
-        m,
-        None,
-        false,
-        &[DigestStr, AvgTidbCPUTimeStr],
-        String::new(),
-        gotime::utc(),
-    )
-    .expect("AVG_TIDB_CPU_TIME must succeed when tidb_enable_top_sql=OFF");
-    let mut cpu_rows: Vec<Vec<String>> = cpu_reader
-        .get_stmt_summary_current_rows()
-        .unwrap()
-        .iter()
-        .map(|r| texts(r))
-        .collect();
-    cpu_rows.sort();
-    assert_eq!(
-        cpu_rows,
-        vec![vec!["d_point_get", "999"], vec!["d_zero", "0"]]
-    );
-
-    tidb_sessionctx::topsql_state::enable_top_sql();
-    let err = new_stmt_summary_reader_of(
-        new_map(),
-        None,
-        false,
-        &[AvgTidbCPUTimeStr],
-        String::new(),
-        gotime::utc(),
-    )
-    .err()
-    .expect("AVG_TIDB_CPU_TIME must be blocked when tidb_enable_top_sql=ON");
-    assert_eq!(blocked_by(&err), Some("D14.3"));
+    for enabled in [false, true] {
+        if enabled {
+            tidb_sessionctx::topsql_state::enable_top_sql();
+        } else {
+            tidb_sessionctx::topsql_state::disable_top_sql();
+        }
+        let cpu_reader = new_stmt_summary_reader_of(
+            m,
+            None,
+            false,
+            &[DigestStr, AvgTidbCPUTimeStr],
+            String::new(),
+            gotime::utc(),
+        )
+        .expect("AVG_TIDB_CPU_TIME must succeed regardless of Top SQL state");
+        let mut cpu_rows: Vec<Vec<String>> = cpu_reader
+            .get_stmt_summary_current_rows()
+            .unwrap()
+            .iter()
+            .map(|r| texts(r))
+            .collect();
+        cpu_rows.sort();
+        assert_eq!(
+            cpu_rows,
+            vec![vec!["d_point_get", "999"], vec!["d_zero", "0"]]
+        );
+    }
 }
 
 #[test]

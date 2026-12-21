@@ -804,10 +804,12 @@ pub trait QueryCtx: Send {
         Ok(0)
     }
 
-    /// Returns the shared `SQLCPUUsages` handle for `Server::UpdateProcessCPUTime`.
+    /// Returns the shared `SQLCPUUsages` handle for `Server::UpdateProcessCPUTime` and Top SQL
+    /// per-statement `Tidb_cpu_time` accounting.
     // glue: QueryCtx sql_cpu_usages accessor
     fn sql_cpu_usages(&self) -> Option<Arc<SQLCPUUsages>> {
-        None
+        self.as_tidb_session()
+            .map(|se| Arc::clone(&se.vars().sql_cpu_usages))
     }
 
     /// Returns a snapshot of the active transaction for `Server::ShowTxnList` (`TIDB_TRX`).

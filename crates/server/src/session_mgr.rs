@@ -891,6 +891,13 @@ impl SessionManager for ServerSessionManager {
     }
 }
 
+impl tidb_observe::topsql::collector::ProcessCpuTimeUpdater for ServerSessionManager {
+    // glue: wire ServerSessionManager into Top SQL ProcessCpuTimeUpdater (D14.3)
+    fn update_process_cpu_time(&self, conn_id: u64, sql_id: u64, cpu_time: Duration) {
+        self.update_process_cpu_time_inner(conn_id, sql_id, cpu_time);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
