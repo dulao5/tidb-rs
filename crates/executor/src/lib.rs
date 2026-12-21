@@ -34,6 +34,7 @@ pub mod analyze_utils;
 #[cfg(test)]
 mod basic_executors_test;
 pub mod batch_point_get;
+pub mod bind;
 pub mod builder;
 pub(crate) mod cluster_info;
 pub mod compiler;

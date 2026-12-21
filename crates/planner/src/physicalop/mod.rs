@@ -111,6 +111,7 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::ShowDDLJobQueriesWithRange
         | PhysicalKind::AdminShowBDRRole
         | PhysicalKind::ShowSlow
+        | PhysicalKind::SQLBindPlan
         | PhysicalKind::MemTable => false,
         PhysicalKind::Show => plan
             .as_any()

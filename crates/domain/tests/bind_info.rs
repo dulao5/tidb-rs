@@ -1295,3 +1295,204 @@ async fn d132_s1_async_preload_evicted_singleflight_and_timeout_warning() {
     assert_eq!(counting.calls(), calls_empty);
     domain.close().await;
 }
+
+/// B2 regression: a slow `preload_evicted_bindings` that read an evicted binding at `t1` MUST NOT
+/// merge it into a newer `FuzzyBindingCache` swapped in by a reload at `t3` after the binding was
+/// dropped at `t2` (matching Go `loadFromStore` writing only to the cache instance it was called on).
+#[tokio::test]
+async fn d132_s3_stale_preload_does_not_resurrect_dropped_binding_after_reload() {
+    let _g = BIND_TEST_GLOBAL_LOCK.lock().await;
+
+    struct GatedVersionStore {
+        inner: Arc<common::MvccStore>,
+        gate: parking_lot::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    }
+
+    impl tidb_kv::kv::Storage for GatedVersionStore {
+        fn begin<'a>(
+            &'a self,
+            opts: &'a [tidb_kv::kv::TxnOption],
+        ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
+            self.inner.begin(opts)
+        }
+        fn get_snapshot(&self, ver: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
+            self.inner.get_snapshot(ver)
+        }
+        fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+            self.inner.get_client()
+        }
+        fn close(&self) -> Result<(), tidb_base::Error> {
+            self.inner.close()
+        }
+        fn uuid(&self) -> String {
+            self.inner.uuid()
+        }
+        fn current_version<'a>(
+            &'a self,
+            txn_scope: &'a str,
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+            let gate = self.gate.lock().take();
+            let inner = Arc::clone(&self.inner);
+            let scope = txn_scope.to_owned();
+            Box::pin(async move {
+                let ver = inner.current_version(&scope).await?;
+                if let Some((entered, release)) = gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(ver)
+            })
+        }
+        fn name(&self) -> String {
+            self.inner.name()
+        }
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
+            self.inner.get_min_safe_ts(txn_scope)
+        }
+    }
+
+    let t1 = make_time(2026, 3, 5, 1, 0, 1);
+    let t2 = make_time(2026, 3, 5, 1, 0, 2);
+    let t3 = make_time(2026, 3, 5, 1, 0, 3);
+    let (orig_a, dig_a) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `a` = 1");
+    let (orig_b, dig_b) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `b` = 1");
+    let row_a = make_row(
+        orig_a.clone(),
+        "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM `test`.`t` WHERE `a` = 1",
+        "test",
+        "enabled",
+        t1,
+        t1,
+        "manual",
+        dig_a.string(),
+    );
+    let row_b = make_row(
+        orig_b,
+        "SELECT /*+ USE_INDEX(t, idx_b) */ * FROM `test`.`t` WHERE `b` = 1",
+        "test",
+        "enabled",
+        t2,
+        t2,
+        "manual",
+        dig_b.string(),
+    );
+
+    let mvcc = Arc::new(common::MvccStore::default());
+    mvcc.states.write().push((
+        10,
+        Arc::new(snapshot_with_bind_info_rows(&[
+            (1, row_a.clone()),
+            (2, row_b.clone()),
+        ])),
+    ));
+    let gated = Arc::new(GatedVersionStore {
+        inner: Arc::clone(&mvcc),
+        gate: parking_lot::Mutex::new(None),
+    });
+
+    let domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&gated) as Arc<dyn tidb_kv::kv::Storage>,
+        Duration::from_secs(45),
+    ));
+    domain.reload_at(10).await.unwrap();
+
+    // Fit only 1 binding -> one of `row_a` / `row_b` is evicted.
+    let sample_snap = BindInfoSnapshot::from_rows(vec![row_a.clone()]);
+    let one_mem = tidb_domain::calc_bind_cache_kv_mem(
+        dig_a.string(),
+        &[Arc::clone(&sample_snap.all_bindings()[0])],
+    );
+    domain
+        .bind_info_cache()
+        .set_binding_cache_capacity(one_mem + 16);
+    domain.reload_bind_info().await.unwrap();
+    assert!(domain.bind_info_cache().has_evicted());
+
+    let stmt_a = parse("SELECT * FROM t WHERE a = 99", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    let (_, fuzzy_a) = normalize_stmt_for_binding(&stmt_a, "", true).unwrap();
+    let stmt_b = parse("SELECT * FROM t WHERE b = 99", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    let (_, fuzzy_b) = normalize_stmt_for_binding(&stmt_b, "", true).unwrap();
+
+    let (evicted_digest, evicted_fuzzy, evicted_is_a) = if !domain
+        .bind_info_cache()
+        .missing_sql_digests(&fuzzy_a)
+        .is_empty()
+    {
+        (dig_a.string().to_owned(), fuzzy_a, true)
+    } else {
+        (dig_b.string().to_owned(), fuzzy_b, false)
+    };
+
+    // Step 1: arm the gate so `preload_evicted_bindings` grabs `ts = 10` (evicted binding still
+    // enabled), then pauses before returning.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *gated.gate.lock() = Some((Arc::clone(&entered), Arc::clone(&release)));
+
+    let dom_for_preload = Arc::clone(&domain);
+    let fuzzy_for_preload = evicted_fuzzy.clone();
+    let preload_task = tokio::spawn(async move {
+        dom_for_preload
+            .preload_evicted_bindings(&fuzzy_for_preload, 5_000)
+            .await
+    });
+    entered.notified().await;
+
+    // Step 2 & 3: drop the evicted binding at `ts = 20` and complete a reload that swaps in a new
+    // `FuzzyBindingCache` without it.
+    let dropped_rows = if evicted_is_a {
+        let mut row_a_del = row_a.clone();
+        row_a_del.status = "deleted".to_owned();
+        row_a_del.update_time = t3;
+        vec![(1, row_a_del), (2, row_b.clone())]
+    } else {
+        let mut row_b_del = row_b.clone();
+        row_b_del.status = "deleted".to_owned();
+        row_b_del.update_time = t3;
+        vec![(1, row_a.clone()), (2, row_b_del)]
+    };
+    mvcc.states
+        .write()
+        .push((20, Arc::new(snapshot_with_bind_info_rows(&dropped_rows))));
+    domain.reload_bind_info().await.unwrap();
+    assert!(
+        domain
+            .list_global_bindings()
+            .iter()
+            .all(|b| b.sql_digest != evicted_digest),
+        "dropped binding must be absent right after reload"
+    );
+
+    // Step 4: release the stale `ts = 10` preload; it MUST NOT resurrect the dropped binding!
+    release.notify_one();
+    let _ = preload_task.await.unwrap();
+
+    assert!(
+        domain
+            .list_global_bindings()
+            .iter()
+            .all(|b| b.sql_digest != evicted_digest),
+        "stale preload completing after reload must NOT resurrect dropped binding {evicted_digest}"
+    );
+    assert!(
+        matches!(
+            domain.sql_binding_candidates(Some(&evicted_digest), Some(&evicted_fuzzy)),
+            SqlBindingLookup::None
+        ),
+        "dropped binding must remain absent from candidates after stale preload finishes"
+    );
+    domain.close().await;
+}

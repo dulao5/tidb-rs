@@ -3379,6 +3379,10 @@ impl SessionContext for SessionCore {
         }
         .boxed()
     }
+    // glue: domain.GetDomain(sctx) accessor for SQLBindExec
+    fn get_domain(&self) -> Option<Arc<tidb_domain::Domain>> {
+        SessionCore::get_domain(self)
+    }
     // glue: D12.13 SM4 Domain::fetch_user_attributes hook for INFORMATION_SCHEMA.USER_ATTRIBUTES
     fn fetch_user_attributes(
         &mut self,
