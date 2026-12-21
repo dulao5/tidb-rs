@@ -177,9 +177,11 @@ impl GoJsonWriter {
 
     // glue: write Go `time.Time.MarshalJSON` RFC3339Nano string field
     fn field_time(&mut self, name: &str, v: &gotime::Time) -> Result<(), Error> {
-        let formatted = v
-            .append_strict_rfc3339()
-            .map_err(|e| Error::plain(format!("Time.MarshalJSON: {e}")))?;
+        let formatted = v.append_strict_rfc3339().map_err(|e| {
+            Error::plain(format!(
+                "json: error calling MarshalJSON for type time.Time: Time.MarshalJSON: {e}"
+            ))
+        })?;
         self.key(name);
         self.out.push('"');
         self.out.push_str(&formatted);

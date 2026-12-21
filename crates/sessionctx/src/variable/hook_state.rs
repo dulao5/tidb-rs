@@ -145,8 +145,11 @@ pub static ChangePDMetadataCircuitBreakerErrorRateThresholdRatio: Callback<
 /// sets.
 // go-dep: github.com/pingcap/tidb/pkg/util/stmtsummary.stmtSummaryByDigestMap L2 (the options live below the map's crate; the map registers MAP for the side effects of the setters)
 pub mod stmt_summary {
+    use std::sync::Arc;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32};
+
+    use parking_lot::RwLock;
 
     /// `optEnabled` (`atomic2.NewBool(true)`).
     pub static Enabled: AtomicBool = AtomicBool::new(true);
@@ -177,6 +180,26 @@ pub mod stmt_summary {
     /// The map, registered when it is created (Go's `StmtSummaryByDigestMap` exists from
     /// package init). Before that the map is empty and the side effects have nothing to do.
     pub static MAP: OnceLock<&'static dyn MapOps> = OnceLock::new();
+
+    /// Dynamic option setter callbacks for persistent statements summary v2
+    /// (`GlobalStmtSummary`, D14.3). Registered by `tidb-observe::stmtsummary::v2::setup` /
+    /// `setup_on` and cleared on `close` / `close_async`.
+    // glue: SetGlobal dispatch into GlobalStmtSummary, which lives in tidb-observe (higher crate)
+    pub trait V2Ops: Send + Sync {
+        /// `GlobalStmtSummary.SetEnabled`.
+        fn set_enabled(&self, v: bool) -> Result<(), tidb_base::Error>;
+        /// `GlobalStmtSummary.SetEnableInternalQuery`.
+        fn set_enable_internal_query(&self, v: bool) -> Result<(), tidb_base::Error>;
+        /// `GlobalStmtSummary.SetRefreshInterval`.
+        fn set_refresh_interval(&self, v: u32) -> Result<(), tidb_base::Error>;
+        /// `GlobalStmtSummary.SetMaxStmtCount`.
+        fn set_max_stmt_count(&self, v: u32) -> Result<(), tidb_base::Error>;
+        /// `GlobalStmtSummary.SetMaxSQLLength`.
+        fn set_max_sql_length(&self, v: u32) -> Result<(), tidb_base::Error>;
+    }
+
+    /// Active v2 `GlobalStmtSummary` option hooks (replaced on setup, cleared on close).
+    pub static V2: RwLock<Option<Arc<dyn V2Ops>>> = RwLock::new(None);
 }
 
 /// The callbacks above that no component has registered yet. Calling one panics like Go's

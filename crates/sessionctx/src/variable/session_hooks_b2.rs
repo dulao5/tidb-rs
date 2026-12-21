@@ -892,48 +892,63 @@ fn stmt_summary_persistent() -> bool {
 }
 
 // go-part: defaultSysVars (sysvar.go:L858 tidb_enable_stmt_summary SetGlobal closure) L1
-// go-dep: github.com/pingcap/tidb/pkg/util/stmtsummary/v2.SetEnabled L2 (v2 branch [runtime-only], D14.2)
+// go-dep: github.com/pingcap/tidb/pkg/util/stmtsummary/v2.SetEnabled L1
 pub(super) fn sg_tidb_enable_stmt_summary(_s: &mut SessionVars, val: &str) -> Result<(), Error> {
-    if !stmt_summary_persistent() {
-        // SetEnabled: `optEnabled` and `ssMap` don't need to be strictly atomically updated.
-        let value = tidb_opt_on(val);
-        stmt_summary::Enabled.store(value, SeqCst);
-        if !value && let Some(m) = stmt_summary::MAP.get() {
-            m.clear();
+    let value = tidb_opt_on(val);
+    if stmt_summary_persistent() {
+        let ops = stmt_summary::V2.read().clone();
+        if let Some(v2) = ops {
+            return v2.set_enabled(value);
         }
+        return Ok(());
+    }
+    // SetEnabled: `optEnabled` and `ssMap` don't need to be strictly atomically updated.
+    stmt_summary::Enabled.store(value, SeqCst);
+    if !value && let Some(m) = stmt_summary::MAP.get() {
+        m.clear();
     }
     Ok(())
 }
 
 // go-part: defaultSysVars (sysvar.go:L862 tidb_stmt_summary_internal_query SetGlobal closure) L1
-// go-dep: github.com/pingcap/tidb/pkg/util/stmtsummary/v2.SetEnableInternalQuery L2 (v2 branch [runtime-only], D14.2)
+// go-dep: github.com/pingcap/tidb/pkg/util/stmtsummary/v2.SetEnableInternalQuery L1
 pub(super) fn sg_tidb_stmt_summary_internal_query(
     _s: &mut SessionVars,
     val: &str,
 ) -> Result<(), Error> {
-    if !stmt_summary_persistent() {
-        // SetEnabledInternalQuery: `optEnableInternalQuery` and `ssMap` don't need to be
-        // strictly atomically updated.
-        let value = tidb_opt_on(val);
-        stmt_summary::EnableInternalQuery.store(value, SeqCst);
-        if !value && let Some(m) = stmt_summary::MAP.get() {
-            m.clear_internal();
+    let value = tidb_opt_on(val);
+    if stmt_summary_persistent() {
+        let ops = stmt_summary::V2.read().clone();
+        if let Some(v2) = ops {
+            return v2.set_enable_internal_query(value);
         }
+        return Ok(());
+    }
+    // SetEnabledInternalQuery: `optEnableInternalQuery` and `ssMap` don't need to be
+    // strictly atomically updated.
+    stmt_summary::EnableInternalQuery.store(value, SeqCst);
+    if !value && let Some(m) = stmt_summary::MAP.get() {
+        m.clear_internal();
     }
     Ok(())
 }
 
 // go-part: defaultSysVars (sysvar.go:L866 tidb_stmt_summary_refresh_interval SetGlobal closure) L1
-// go-dep: github.com/pingcap/tidb/pkg/util/stmtsummary/v2.SetRefreshInterval L2 (v2 branch [runtime-only], D14.2)
+// go-dep: github.com/pingcap/tidb/pkg/util/stmtsummary/v2.SetRefreshInterval L1
 pub(super) fn sg_tidb_stmt_summary_refresh_interval(
     _s: &mut SessionVars,
     val: &str,
 ) -> Result<(), Error> {
     // convert val to int64
     let v = tidb_opt_int64(val, DefTiDBStmtSummaryRefreshInterval);
-    if !stmt_summary_persistent() {
-        stmt_summary::RefreshInterval.store(v, SeqCst);
+    if stmt_summary_persistent() {
+        let ops = stmt_summary::V2.read().clone();
+        if let Some(v2) = ops {
+            return v2.set_refresh_interval(v.clamp(1, u32::MAX as i64) as u32);
+        }
+        return Ok(());
     }
+    stmt_summary::RefreshInterval.store(v, SeqCst);
     Ok(())
 }
 
@@ -951,33 +966,43 @@ pub(super) fn sg_tidb_stmt_summary_history_size(
 }
 
 // go-part: defaultSysVars (sysvar.go:L875 tidb_stmt_summary_max_stmt_count SetGlobal closure) L1
-// go-dep: github.com/pingcap/tidb/pkg/util/stmtsummary/v2.SetMaxStmtCount L2 (v2 branch [runtime-only], D14.2)
+// go-dep: github.com/pingcap/tidb/pkg/util/stmtsummary/v2.SetMaxStmtCount L1
 pub(super) fn sg_tidb_stmt_summary_max_stmt_count(
     _s: &mut SessionVars,
     val: &str,
 ) -> Result<(), Error> {
     let v = tidb_opt_int(val, DefTiDBStmtSummaryMaxStmtCount as isize);
-    if !stmt_summary_persistent() {
-        // SetMaxStmtCount: `optMaxStmtCount` and `ssMap` don't need to be strictly
-        // atomically updated.
-        stmt_summary::MaxStmtCount.store(v as u32, SeqCst);
-        if let Some(m) = stmt_summary::MAP.get() {
-            return m.set_capacity(v as u32);
+    if stmt_summary_persistent() {
+        let ops = stmt_summary::V2.read().clone();
+        if let Some(v2) = ops {
+            return v2.set_max_stmt_count(v.clamp(1, u32::MAX as isize) as u32);
         }
+        return Ok(());
+    }
+    // SetMaxStmtCount: `optMaxStmtCount` and `ssMap` don't need to be strictly
+    // atomically updated.
+    stmt_summary::MaxStmtCount.store(v as u32, SeqCst);
+    if let Some(m) = stmt_summary::MAP.get() {
+        return m.set_capacity(v as u32);
     }
     Ok(())
 }
 
 // go-part: defaultSysVars (sysvar.go:L879 tidb_stmt_summary_max_sql_length SetGlobal closure) L1
-// go-dep: github.com/pingcap/tidb/pkg/util/stmtsummary/v2.SetMaxSQLLength L2 (v2 branch [runtime-only], D14.2)
+// go-dep: github.com/pingcap/tidb/pkg/util/stmtsummary/v2.SetMaxSQLLength L1
 pub(super) fn sg_tidb_stmt_summary_max_sql_length(
     _s: &mut SessionVars,
     val: &str,
 ) -> Result<(), Error> {
     let v = tidb_opt_int(val, DefTiDBStmtSummaryMaxSQLLength as isize);
-    if !stmt_summary_persistent() {
-        stmt_summary::MaxSQLLength.store(v as i32, SeqCst);
+    if stmt_summary_persistent() {
+        let ops = stmt_summary::V2.read().clone();
+        if let Some(v2) = ops {
+            return v2.set_max_sql_length(v.clamp(0, u32::MAX as isize) as u32);
+        }
+        return Ok(());
     }
+    stmt_summary::MaxSQLLength.store(v as i32, SeqCst);
     Ok(())
 }
 
