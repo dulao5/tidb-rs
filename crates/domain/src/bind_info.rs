@@ -1188,6 +1188,15 @@ impl BindInfoSnapshot {
         self.all_entries.iter().map(Arc::clone).collect()
     }
 
+    /// Returns `true` if any non-deleted (available) global binding exists for `sql_digest`
+    /// (`HasAvailableBinding` check in `CaptureBaselines`).
+    // glue: snapshot HasAvailableBinding lookup by sql_digest
+    pub fn has_available_binding(&self, sql_digest: &str) -> bool {
+        self.all_entries
+            .iter()
+            .any(|e| e.sql_digest == sql_digest && e.is_binding_available())
+    }
+
     /// Returns candidate enabled global bindings matching `fuzzy_digest` (and an optional
     /// exact-digest entry for fail-closed handling when `bind_sql` used an unported AST).
     // glue: candidate lookup for planner bindinfo matching

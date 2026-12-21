@@ -589,3 +589,138 @@ fn persistent_mode_skips_v1_map_writes() {
         "v1 global map must not receive writes via v2::add when tidb_stmt_summary_enable_persistent is true"
     );
 }
+
+#[test]
+fn d132_s6_get_more_than_cnt_bindable_stmt_and_from_cluster() {
+    use super::super::{ClusterStmtSummaryRow, get_bindable_stmt_from_cluster};
+
+    let _g = OPTS_LOCK.lock();
+    let _o = Opts::set(1800, 24, 4096);
+
+    let m = new_stmt_summary_by_digest_map();
+    let sc = stmt_ctx();
+
+    // 1. User SELECT executed 2 times -> eligible for cnt = 1, ineligible for cnt = 2.
+    let li_sel = lazy("SELECT * FROM t WHERE a = 1");
+    let mut sei_sel = exec_info(&sc, &li_sel);
+    sei_sel.digest = "d_sel".to_owned();
+    sei_sel.plan_digest = "p_sel".to_owned();
+    sei_sel.schema_name = "app".to_owned();
+    sei_sel.normalized_sql = "select * from `t` where `a` = ?".to_owned();
+    sei_sel.user = "alice".to_owned();
+    sei_sel.is_internal = false;
+    m.add_statement_at(&sei_sel, 1_700_000_000);
+    sei_sel.user = "bob".to_owned();
+    m.add_statement_at(&sei_sel, 1_700_000_001);
+
+    // 2. Prepared SELECT executed 2 times -> uses normalized_sql rather than sample_sql.
+    let li_prep = lazy("SELECT * FROM t2 WHERE b = 9 [arguments: 9]");
+    let mut sei_prep = exec_info(&sc, &li_prep);
+    sei_prep.digest = "d_prep".to_owned();
+    sei_prep.plan_digest = "p_prep".to_owned();
+    sei_prep.schema_name = "app".to_owned();
+    sei_prep.normalized_sql = "select * from `t2` where `b` = ?".to_owned();
+    sei_prep.user = "alice".to_owned();
+    sei_prep.prepared = true;
+    sei_prep.is_internal = false;
+    m.add_statement_at(&sei_prep, 1_700_000_000);
+    m.add_statement_at(&sei_prep, 1_700_000_001);
+
+    // 3. Internal query (empty auth_users) executed 3 times -> must be skipped.
+    let mut sei_internal = exec_info(&sc, &li_sel);
+    sei_internal.digest = "d_int".to_owned();
+    sei_internal.plan_digest = "p_int".to_owned();
+    sei_internal.user = String::new();
+    sei_internal.is_internal = true;
+    for ts in 0..3 {
+        m.add_statement_at(&sei_internal, 1_700_000_000 + ts);
+    }
+
+    // 4. Non-bindable SHOW statement executed 3 times -> must be skipped.
+    let sc_show = stmt_ctx();
+    sc_show.set_stmt_type("Show".to_owned());
+    let li_show = lazy("SHOW TABLES");
+    let mut sei_show = exec_info(&sc_show, &li_show);
+    sei_show.digest = "d_show".to_owned();
+    sei_show.plan_digest = "p_show".to_owned();
+    sei_show.user = "alice".to_owned();
+    sei_show.is_internal = false;
+    for ts in 0..3 {
+        m.add_statement_at(&sei_show, 1_700_000_000 + ts);
+    }
+
+    let got = m.get_more_than_cnt_bindable_stmt(1);
+    assert_eq!(got.len(), 2, "expected only 2 bindable stmts, got {got:?}");
+    let sel = got
+        .iter()
+        .find(|s| s.query == "SELECT * FROM t WHERE a = 1")
+        .expect("non-prepared SELECT present");
+    assert_eq!(sel.schema, "app");
+    assert!(sel.users.contains("alice") && sel.users.contains("bob"));
+
+    let prep = got
+        .iter()
+        .find(|s| s.query == "select * from `t2` where `b` = ?")
+        .expect("prepared SELECT uses normalized_sql");
+    assert_eq!(prep.schema, "app");
+
+    // Threshold cnt = 2 excludes statements with exec_count == 2 and 1 history window.
+    assert!(m.get_more_than_cnt_bindable_stmt(2).is_empty());
+
+    // 5. `get_bindable_stmt_from_cluster`: skips empty user / non-bindable, strips `[arguments:`.
+    let rows = vec![
+        ClusterStmtSummaryRow {
+            stmt_type: "Select".to_owned(),
+            schema_name: "app".to_owned(),
+            sample_user: String::new(),
+            prepared: 0,
+            query_sample_text: "SELECT 1".to_owned(),
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+            plan_hint: "use_index(t, idx)".to_owned(),
+        },
+        ClusterStmtSummaryRow {
+            stmt_type: "Show".to_owned(),
+            schema_name: "app".to_owned(),
+            sample_user: "root".to_owned(),
+            prepared: 0,
+            query_sample_text: "SHOW TABLES".to_owned(),
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+            plan_hint: "use_index(t, idx)".to_owned(),
+        },
+        ClusterStmtSummaryRow {
+            stmt_type: "Select".to_owned(),
+            schema_name: "app".to_owned(),
+            sample_user: "root".to_owned(),
+            prepared: 1,
+            query_sample_text: "SELECT * FROM t WHERE a = ? [arguments: 42]".to_owned(),
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+            plan_hint: "use_index(@`sel_1` `app`.`t` `idx_a`)".to_owned(),
+        },
+    ];
+    let matched = get_bindable_stmt_from_cluster(&rows).expect("should match 3rd row");
+    assert_eq!(matched.schema, "app");
+    assert_eq!(matched.query, "SELECT * FROM t WHERE a = ? ");
+    assert_eq!(matched.plan_hint, "use_index(@`sel_1` `app`.`t` `idx_a`)");
+    assert_eq!(matched.charset, "utf8mb4");
+    assert_eq!(matched.collation, "utf8mb4_bin");
+
+    // No valid row returns None.
+    assert!(get_bindable_stmt_from_cluster(&rows[..2]).is_none());
+
+    // 6. `v2::get_more_than_cnt_bindable_stmt` returns empty when persistent mode is enabled.
+    struct ConfigRestore(std::sync::Arc<tidb_base::config::Config>);
+    impl Drop for ConfigRestore {
+        fn drop(&mut self) {
+            tidb_base::config::store_global_config(Arc::clone(&self.0));
+        }
+    }
+    let prev = Arc::clone(&tidb_base::config::get_global_config());
+    let _restore = ConfigRestore(Arc::clone(&prev));
+    let mut persistent_cfg = (*prev).clone();
+    persistent_cfg.instance.stmt_summary_enable_persistent = true;
+    tidb_base::config::store_global_config(Arc::new(persistent_cfg));
+    assert!(super::super::v2::get_more_than_cnt_bindable_stmt(0).is_empty());
+}

@@ -1825,7 +1825,7 @@ fn d132_s5_binding_ddl_plan_privs_hints_digests_and_admin_evolve() {
         &|_| {},
     )
     .unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D13.2"), "unexpected error: {err}");
+    assert_eq!(err.to_string(), "can't find any plans for 'abc123'");
 
     let plan = plan_sql(
         "DROP SESSION BINDING FOR SQL DIGEST @digs, 'd3'",
@@ -1907,4 +1907,208 @@ fn d132_s5_binding_ddl_plan_privs_hints_digests_and_admin_evolve() {
         bp.details[0].bind_sql,
         "SELECT /*+ Use_Index(`t1` `idx_a`) HASH_AGG()*/ `a`,Count(1) FROM `test`.`t1` GROUP BY `a`"
     );
+}
+
+#[test]
+fn d132_s6_from_history_plan_builder_and_completeness_checks() {
+    use std::collections::HashMap;
+    use tidb_planner::core::common_plans::{SQLBindOpType, SQLBindPlan};
+    use tidb_planner::hint::check_binding_from_history_complete;
+    use tidb_sessionctx::session_binding::HistoryBindableStmt;
+
+    // 1. `check_binding_from_history_complete`: TiFlash, subquery, >= 3 tables vs complete 2-table join.
+    let parse_one = |sql: &str| {
+        parse(sql, &ParseOptions::default())
+            .unwrap()
+            .stmts
+            .pop()
+            .unwrap()
+    };
+    let (ok, reason) = check_binding_from_history_complete(
+        &parse_one("SELECT * FROM t1 WHERE a = 1"),
+        "read_from_storage(tiflash[t1])",
+    );
+    assert!(!ok);
+    assert!(reason.contains("TiFlash"), "got: {reason}");
+
+    let (ok, reason) = check_binding_from_history_complete(
+        &parse_one("SELECT * FROM t1 WHERE a IN (SELECT a FROM t2)"),
+        "use_index(@`sel_1` `test`.`t1` `idx_a`)",
+    );
+    assert!(!ok);
+    assert!(reason.contains("sub queries"), "got: {reason}");
+
+    let (ok, reason) = check_binding_from_history_complete(
+        &parse_one("SELECT * FROM t1 JOIN t2 ON t1.a = t2.a JOIN t3 ON t2.a = t3.a"),
+        "hash_join(@`sel_1` `test`.`t1`, `test`.`t2`)",
+    );
+    assert!(!ok);
+    assert!(reason.contains("3 table join"), "got: {reason}");
+
+    let (ok, reason) = check_binding_from_history_complete(
+        &parse_one("SELECT * FROM t1 JOIN t2 ON t1.a = t2.a"),
+        "hash_join(@`sel_1` `test`.`t1`, `test`.`t2`)",
+    );
+    assert!(ok && reason.is_empty(), "expected complete, got: {reason}");
+
+    // 2. PlanBuilder FROM HISTORY with prefetched records: deduplication, warnings, SuperPriv, unported DML.
+    use tidb_planner::optimize::OptimizedPlan;
+    use tidb_privilege::{Handle as PrivHandle, MySQLPrivilege, UserPrivileges, UserRecord};
+    let is = MockIS::new();
+    let dom = MockBindingsDomain::from_specs(&[]);
+    let mut snap = MySQLPrivilege::new();
+    snap.add_user(UserRecord::new(
+        "%",
+        "unpriv",
+        tidb_base::mysql::PrivilegeType(0),
+    ));
+    snap.add_user(UserRecord::new(
+        "%",
+        "root",
+        tidb_base::mysql::SuperPriv | tidb_base::mysql::SelectPriv,
+    ));
+    let priv_handle = Arc::new(PrivHandle::new(snap));
+    let pm_unpriv: Arc<dyn tidb_privilege::PrivilegeManager> =
+        Arc::new(UserPrivileges::new("unpriv", "%", Arc::clone(&priv_handle)));
+    let pm_root: Arc<dyn tidb_privilege::PrivilegeManager> =
+        Arc::new(UserPrivileges::new("root", "%", priv_handle));
+
+    let plan_history =
+        |sql: &str,
+         as_root: bool,
+         prefetched: HashMap<String, Option<HistoryBindableStmt>>,
+         setup_vars: &dyn Fn(&mut tidb_sessionctx::variable::session::SessionVars)|
+         -> Result<(SQLBindPlan, Vec<String>), tidb_base::Error> {
+            let mut vars = make_vars("test");
+            vars.user = Some(tidb_parser::auth::UserIdentity {
+                username: if as_root { "root" } else { "unpriv" }.to_owned(),
+                hostname: "%".to_owned(),
+                ..Default::default()
+            });
+            vars.state.prefetched_history_bindings = Some(prefetched);
+            setup_vars(&mut vars);
+            let mut stmt = parse_one(sql);
+            let mut node = new_node_w(&mut stmt);
+            let mut ctx = make_plan_ctx(&mut vars, Arc::clone(&dom) as Arc<dyn DomainAccessor>);
+            ctx.privilege_manager = Some(if as_root {
+                Arc::clone(&pm_root)
+            } else {
+                Arc::clone(&pm_unpriv)
+            });
+            let (opt_plan, _) = optimize_stmt(&mut ctx, &mut node, &is, None)?;
+            let warnings: Vec<String> = vars
+                .stmt_ctx()
+                .get_warnings()
+                .into_iter()
+                .map(|w| w.err.to_string())
+                .collect();
+            match opt_plan {
+                OptimizedPlan::Physical(p) => {
+                    let bp = p.as_any().downcast_ref::<SQLBindPlan>().unwrap().clone();
+                    Ok((bp, warnings))
+                }
+                _ => panic!("expected SQLBindPlan"),
+            }
+        };
+
+    let mut pre = HashMap::new();
+    pre.insert(
+        "p1".to_owned(),
+        Some(HistoryBindableStmt {
+            schema: "test".to_owned(),
+            query: "SELECT * FROM t1 WHERE a = 1".to_owned(),
+            plan_hint: "use_index(@`sel_1` `test`.`t1` `idx_a`)".to_owned(),
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+        }),
+    );
+    pre.insert(
+        "p2".to_owned(),
+        Some(HistoryBindableStmt {
+            schema: "test".to_owned(),
+            query: "SELECT * FROM t1 WHERE a = 99".to_owned(),
+            plan_hint: "table_full_scan(@`sel_1` `test`.`t1`)".to_owned(),
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+        }),
+    );
+    pre.insert(
+        "p_tiflash".to_owned(),
+        Some(HistoryBindableStmt {
+            schema: "test".to_owned(),
+            query: "SELECT b FROM t1 WHERE b = 5".to_owned(),
+            plan_hint: "read_from_storage(tiflash[`t1`])".to_owned(),
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+        }),
+    );
+    pre.insert(
+        "p_dml".to_owned(),
+        Some(HistoryBindableStmt {
+            schema: "test".to_owned(),
+            query: "DELETE FROM t1 WHERE a = 1".to_owned(),
+            plan_hint: "use_index(@`del_1` `test`.`t1` `idx_a`)".to_owned(),
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+        }),
+    );
+
+    // Valid + duplicate SQL digest + TiFlash warning via @user_var list.
+    let (bp, warns) = plan_history(
+        "CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST 'p1', @rest",
+        true,
+        pre.clone(),
+        &|vars| {
+            vars.set_string_user_var("rest", b"p2, p_tiflash", "");
+        },
+    )
+    .expect("FROM HISTORY must build SQLBindPlan");
+    assert_eq!(bp.sql_bind_op, SQLBindOpType::OpSQLBindCreate);
+    assert!(bp.is_global);
+    assert_eq!(bp.details.len(), 2, "p2 must be deduplicated against p1");
+    assert_eq!(bp.details[0].source, "history");
+    assert_eq!(bp.details[0].plan_digest, "p1");
+    assert!(
+        bp.details[0]
+            .bind_sql
+            .starts_with("SELECT /*+ use_index(@`sel_1` `test`.`t1` `idx_a`)*/"),
+        "got bind_sql: {}",
+        bp.details[0].bind_sql
+    );
+    assert_eq!(bp.details[1].plan_digest, "p_tiflash");
+    assert!(
+        warns
+            .iter()
+            .any(|w| w.contains("p2 is ignored because it corresponds to the same SQL digest")),
+        "expected duplicate digest warning, got {warns:?}"
+    );
+    assert!(
+        warns.iter().any(|w| w.contains("TiFlash")),
+        "expected TiFlash incompleteness warning, got {warns:?}"
+    );
+
+    // Non-SUPER user rejected.
+    let err = plan_history(
+        "CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST 'p1'",
+        false,
+        pre.clone(),
+        &|_| {},
+    )
+    .err()
+    .expect("non-SUPER user must be rejected");
+    assert!(
+        err.to_string().contains("Super") || err.to_string().contains("Access denied"),
+        "expected SuperPriv error, got {err}"
+    );
+
+    // Unported DML in history fails closed with blocked-by:D09.15.
+    let err = plan_history(
+        "CREATE SESSION BINDING FROM HISTORY USING PLAN DIGEST 'p_dml'",
+        true,
+        pre,
+        &|_| {},
+    )
+    .err()
+    .expect("unported DML must fail closed");
+    assert_eq!(blocked_by(&err), Some("D09.15"), "unexpected error: {err}");
 }

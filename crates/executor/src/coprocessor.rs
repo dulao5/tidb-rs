@@ -52,6 +52,22 @@ pub fn new_coprocessor_dag_handler<'a>(
 }
 
 impl<'a> CoprocessorDAGHandler<'a> {
+    /// Convenience wrapper around [`Self::handle_request`] taking raw request `(tp, data)` bytes
+    /// and returning the encoded `SelectResponse` bytes (or `other_error` as an `Error`).
+    // glue: raw-bytes wrapper over CoprocessorDAGHandler.HandleRequest
+    pub async fn handle_request_bytes(&mut self, tp: i64, data: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let req = coprocessor::Request {
+            tp,
+            data,
+            ..Default::default()
+        };
+        let resp = self.handle_request(&req).await;
+        if !resp.other_error.is_empty() {
+            return Err(Error::plain(resp.other_error));
+        }
+        Ok(resp.data)
+    }
+
     /// HandleRequest handles the coprocessor request.
     // go: CoprocessorDAGHandler.HandleRequest L1
     pub async fn handle_request(&mut self, req: &coprocessor::Request) -> coprocessor::Response {
