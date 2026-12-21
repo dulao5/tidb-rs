@@ -23,7 +23,7 @@ use tidb_expression::expression::eval_bool_with_type_ctx;
 use tidb_expression::{EvalState, ExprRef};
 use tidb_infoschema::table::column::{cast_value_with_stmt_ctx, get_zero_value};
 use tidb_infoschema::table::{ImmutableKvCache, TableRef};
-use tidb_model::{ColumnInfo, ExtraPhysTblID};
+use tidb_model::ExtraPhysTblID;
 use tidb_parser::types::FieldType;
 use tidb_planner::util::HandleCols;
 use tidb_sessionctx::stmtctx::StatementContext;
@@ -53,7 +53,7 @@ pub struct UnionScanExec {
 
     pub conditions: Vec<ExprRef>,
     pub conditions_with_vir_col: Vec<ExprRef>,
-    pub columns: Vec<Arc<ColumnInfo>>,
+    pub columns: tidb_model::ColInfos,
     pub table: Option<TableRef>,
 
     pub added_rows_iter: Option<Box<dyn MemRowsIter + Send>>,

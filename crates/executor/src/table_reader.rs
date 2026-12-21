@@ -223,7 +223,7 @@ pub struct TableReaderExecutor {
     pub is_staleness: bool,
     pub net_data_size: f64,
     /// columns are only required by union scan and virtual column.
-    pub columns: Vec<Arc<ColumnInfo>>,
+    pub columns: tidb_model::ColInfos,
 
     /// result_handler handles the order of the result. Since (MaxInt64, MaxUint64] stores
     /// before [0, MaxInt64] physically for unsigned int.
@@ -1157,7 +1157,7 @@ mod tests {
         let schema = new_schema(vec![int_col(1, 0, unsigned), int_col(2, 1, false)]);
         let mut scan = PhysicalTableScan {
             table: Arc::clone(&tbl),
-            columns: tbl.columns.clone().unwrap_or_default(),
+            columns: tbl.columns.clone().unwrap_or_default().into(),
             ranges,
             keep_order,
             desc,
@@ -1219,7 +1219,7 @@ mod tests {
             read_replica_scope: "global".to_owned(),
             is_staleness: false,
             net_data_size: 0.0,
-            columns: Vec::new(),
+            columns: tidb_model::ColInfos::new(),
             result_handler: None,
             plans: Vec::new(),
             table_plan: None,
@@ -1523,7 +1523,7 @@ mod tests {
                 tidb_planner::core::physical_plans::PhysPlanPartInfo {
                     pruning_conds: Vec::new(),
                     partition_names: Vec::new(),
-                    columns: vec![int_col(1, 0, false), int_col(2, 1, false)],
+                    columns: vec![int_col(1, 0, false), int_col(2, 1, false)].into(),
                     column_names: vec![
                         Arc::new(tidb_types::field_name::FieldName {
                             col_name: CIStr::new("id"),
@@ -1533,7 +1533,8 @@ mod tests {
                             col_name: CIStr::new("v"),
                             ..Default::default()
                         }),
-                    ],
+                    ]
+                    .into(),
                 },
             ));
             let mut b = new_executor_builder(&s, Some(pis), Arc::new(TelemetryInfo::default()));

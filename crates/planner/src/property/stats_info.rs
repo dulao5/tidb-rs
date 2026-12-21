@@ -107,16 +107,17 @@ impl StatsInfo {
     /// Scale receives a selectivity and multiplies it with RowCount and NDV.
     // go: StatsInfo.Scale L1
     pub fn scale(&self, factor: f64) -> StatsInfo {
+        let mut col_ndvs = self.col_ndvs.clone();
+        for c in col_ndvs.values_mut() {
+            *c *= factor;
+        }
         let mut profile = StatsInfo {
             row_count: self.row_count * factor,
-            col_ndvs: HashMap::with_capacity(self.col_ndvs.len()),
+            col_ndvs,
             hist_coll: self.hist_coll.as_ref().map(Arc::clone),
             stats_version: self.stats_version,
             group_ndvs: Vec::with_capacity(self.group_ndvs.len()),
         };
-        for (id, c) in &self.col_ndvs {
-            profile.col_ndvs.insert(*id, c * factor);
-        }
         for g in &self.group_ndvs {
             let mut g2 = g.clone();
             g2.ndv = g.ndv * factor;

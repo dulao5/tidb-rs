@@ -3766,7 +3766,7 @@ fn build_union_scan_from_reader_inner(
         connection_id,
         conditions,
         conditions_with_vir_col,
-        columns: Vec::new(),
+        columns: tidb_model::ColInfos::new(),
         table: None,
         added_rows_iter: None,
         cursor4_add_rows: None,
@@ -4206,14 +4206,9 @@ pub(crate) fn partition_pruning_exec(
             info.pruning_conds.as_slice(),
             info.partition_names.as_slice(),
             info.columns.as_slice(),
-            &info.column_names,
+            info.column_names.as_slice(),
         ),
-        None => (
-            &[][..],
-            &[][..],
-            &[][..],
-            &tidb_types::field_name::NameSlice::default(),
-        ),
+        None => (&[][..], &[][..], &[][..], &[][..]),
     };
     let idx_arr = {
         let parts = sctx.get_plan_ctx();
@@ -9118,7 +9113,7 @@ mod tests {
         }));
         let mut scan = PhysicalTableScan {
             table: Arc::clone(&tbl_info),
-            columns: vec![c_int_info, c_str_info],
+            columns: vec![c_int_info, c_str_info].into(),
             store_type: TiKV,
             ..Default::default()
         };
@@ -9723,8 +9718,8 @@ mod tests {
         // Prune explicitly to p0 (101) and p2 (103), excluding p1 (102).
         let plan_part_info = Some(Arc::new(PhysPlanPartInfo {
             partition_names: vec![CIStr::new("p0"), CIStr::new("p2")],
-            columns: all_cols,
-            column_names: all_names,
+            columns: all_cols.into(),
+            column_names: all_names.into(),
             ..Default::default()
         }));
         let stats = Some(Arc::new(tidb_planner::property::StatsInfo {
@@ -9746,7 +9741,8 @@ mod tests {
                     Arc::clone(&c_k),
                     Arc::clone(&c_a),
                     Arc::clone(&pid_col_info),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             };
             idx_scan.set_id(10);
@@ -9869,7 +9865,8 @@ mod tests {
                     Arc::clone(&c_k),
                     Arc::clone(&c_a),
                     Arc::clone(&pid_col_info),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             };
             idx_scan.set_id(20);
@@ -9883,7 +9880,7 @@ mod tests {
 
             let mut tbl_scan = PhysicalTableScan {
                 table: Arc::clone(&tbl_info),
-                columns: vec![Arc::clone(&c_a), Arc::clone(&c_v)],
+                columns: vec![Arc::clone(&c_a), Arc::clone(&c_v)].into(),
                 store_type: TiKV,
                 ..Default::default()
             };

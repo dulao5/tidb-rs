@@ -765,7 +765,7 @@ fn build_table_and_plan(
     });
     let mut scan = PhysicalTableScan {
         table: Arc::clone(&tbl),
-        columns: cols,
+        columns: cols.into(),
         ranges: build_ranges(&spec.handle_kind, &spec.ranges),
         keep_order: spec.keep_order,
         desc: spec.desc,
@@ -1212,7 +1212,7 @@ fn build_index_table_and_plan(spec: &IndexReaderSpec) -> (Arc<TableInfo>, Physic
     let mut scan = PhysicalIndexScan {
         table: Arc::clone(&tbl),
         index: idx_info,
-        columns: vec![c1, c2, c0],
+        columns: vec![c1, c2, c0].into(),
         ranges: build_ranges("int", &spec.ranges),
         grouped_ranges,
         keep_order: spec.keep_order,
@@ -2348,7 +2348,7 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
     let mut idx_scan = PhysicalIndexScan {
         table: Arc::clone(&tbl_info),
         index: sec_idx,
-        columns: is_col_infos,
+        columns: is_col_infos.into(),
         ranges,
         grouped_ranges: grouped_ranges.clone(),
         keep_order,
@@ -2377,7 +2377,7 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
     }
     let mut tbl_scan = PhysicalTableScan {
         table: Arc::clone(&tbl_info),
-        columns: ts_col_infos,
+        columns: ts_col_infos.into(),
         store_type: TiKV,
         tbl_col_hists: Some(pseudo),
         ..Default::default()
@@ -2455,8 +2455,8 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
         Some(Arc::new(
             tidb_planner::core::physical_plans::PhysPlanPartInfo {
                 partition_names,
-                columns: all_cols,
-                column_names: all_names,
+                columns: all_cols.into(),
+                column_names: all_names.into(),
                 ..Default::default()
             },
         ))

@@ -22,7 +22,7 @@ use tidb_execdetails::execdetails::{RuntimeStats, RuntimeStatsColl};
 use tidb_infoschema::table::{PhysicalTable, TableRef};
 use tidb_kv::key::{Handle, HandleMap, KeyRange};
 use tidb_memory::tracker::{Tracker, new_tracker};
-use tidb_model::{ColumnInfo, ExtraPhysTblID, IndexInfo};
+use tidb_model::{ExtraPhysTblID, IndexInfo};
 use tidb_parser::types::FieldType;
 use tidb_planner::base::PhysicalPlan;
 use tidb_planner::core::find_best_task::group_ranges_by_cols;
@@ -145,7 +145,7 @@ struct IndexMergeShared {
     descs: Vec<bool>,
     dag_pbs: Vec<tipb::DagRequest>,
     table_request: tipb::DagRequest,
-    columns: Vec<Arc<ColumnInfo>>,
+    columns: tidb_model::ColInfos,
     partial_plans: Vec<Vec<Plan>>,
     tbl_plans: Vec<Plan>,
     ranges: Vec<Vec<Range>>,
@@ -272,7 +272,7 @@ pub struct IndexMergeReaderExecutor {
     pub read_replica_scope: String,
     pub is_staleness: bool,
     pub table_request: tipb::DagRequest,
-    pub columns: Vec<Arc<ColumnInfo>>,
+    pub columns: tidb_model::ColInfos,
     pub partial_plans: Vec<Vec<Plan>>,
     pub tbl_plans: Vec<Plan>,
     pub partial_net_data_sizes: Vec<f64>,
@@ -325,7 +325,7 @@ impl IndexMergeReaderExecutor {
         read_replica_scope: String,
         is_staleness: bool,
         table_request: tipb::DagRequest,
-        columns: Vec<Arc<ColumnInfo>>,
+        columns: impl Into<tidb_model::ColInfos>,
         partial_plans: Vec<Vec<Plan>>,
         tbl_plans: Vec<Plan>,
         partial_net_data_sizes: Vec<f64>,
@@ -355,7 +355,7 @@ impl IndexMergeReaderExecutor {
             read_replica_scope,
             is_staleness,
             table_request,
-            columns,
+            columns: columns.into(),
             partial_plans,
             tbl_plans,
             partial_net_data_sizes,
@@ -2268,7 +2268,8 @@ mod tests {
     use tidb_infoschema::tables::mock_table_from_meta;
     use tidb_kv::kv::Request;
     use tidb_model::{
-        IndexColumn, StatePublic, TableCacheStatusDisable, TableCacheStatusEnable, TableInfo,
+        ColumnInfo, IndexColumn, StatePublic, TableCacheStatusDisable, TableCacheStatusEnable,
+        TableInfo,
     };
     use tidb_parser::model::CIStr;
     use tidb_planner::core::physical_plans::{
@@ -2454,7 +2455,7 @@ mod tests {
         let mut ts = PhysicalTableScan::default();
         ts.set_id(10);
         ts.table = Arc::clone(&tbl_info);
-        ts.columns = cols.clone();
+        ts.columns = cols.clone().into();
         ts.set_schema(schema.clone());
         let ts_plan: Plan = Arc::new(ts);
 

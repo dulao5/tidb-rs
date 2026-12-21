@@ -179,7 +179,7 @@ fn make_ds_with_unique(ctx: &PlanCtx<'_>, include_nonpublic_col0: bool) -> DataS
         new_schema(vec![Arc::clone(&col_id), Arc::clone(&col_u)]),
         0,
     );
-    ds.tbl_cols = vec![Arc::clone(&col_id), Arc::clone(&col_u)];
+    ds.tbl_cols = vec![Arc::clone(&col_id), Arc::clone(&col_u)].into();
     ds.tbl_cols_by_id.insert(1, col_id);
     ds.tbl_cols_by_id.insert(2, col_u);
     ds

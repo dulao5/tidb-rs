@@ -89,7 +89,7 @@ use tidb_sessionctx::variable::session::SessionVars;
 use tidb_types::collate::{compatible_collate, get_collation_by_name, new_collation_enabled};
 use tidb_types::datum::{GoValue, new_datum, new_int_datum, new_string_datum};
 use tidb_types::etc::{FieldType, op_name};
-use tidb_types::field_name::{EmptyName, FieldName, NameSlice};
+use tidb_types::field_name::{FieldName, NameSlice, empty_name};
 use tidb_types::field_type::{default_type_for_value, new_field_type, set_bin_chs_cln_flag};
 use tidb_types::fsp::MaxFsp;
 use tidb_types::stringutil::{compile_pattern, is_exact_match};
@@ -326,6 +326,129 @@ impl<'b, 's, 'ast> ExprRewriterPlanCtx<'b, 's, 'ast> {
 /// `gbyResolver` for `GROUP BY` aliases/positions, D09.4 spec §4.3).
 pub type ColReplacements<'a, 'ast> = HashMap<ByAddr<'a, ast::ColumnName>, VisitExpr<'a, 'ast>>;
 
+/// Compact O(1) lookup index for `Schema::column_index` on wide schemas (`rs-native-opt`).
+///
+/// Matches Go `Schema.ColumnIndex` (`crates/expression/src/schema.rs:column_index`):
+/// the first non-prefix column wins; when every occurrence of a `unique_id` is a prefix
+/// column, the last prefix column wins.
+// glue: O(1) unique_id -> index map matching Schema::column_index (rs-native-opt)
+pub(crate) fn build_col_uid_index(cols: &[Arc<Column>]) -> HashMap<i64, usize> {
+    let mut m = HashMap::with_capacity(cols.len());
+    for (i, c) in cols.iter().enumerate() {
+        match m.entry(c.unique_id) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(i);
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if cols[*e.get()].is_prefix {
+                    e.insert(i);
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Compact O(1) lookup index for `find_field_name` on wide schemas (`rs-native-opt`).
+///
+/// Mirrors `tidb_expression::simple_rewriter::find_field_name` semantics identically,
+/// including duplicate/redundant column resolution and ambiguity errors.
+// glue: O(1) field-name lookup index for wide-table projection rewrites (rs-native-opt)
+pub(crate) struct FieldNameIndex {
+    by_col: HashMap<String, FieldNameSlot>,
+}
+
+enum FieldNameSlot {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+/// Returns `s` borrowed when empty or already lowercase ASCII, avoiding heap allocations on
+/// `ast::CIStr` comparisons (`rs-native-opt`).
+// glue: zero-alloc ASCII lowercase helper for FieldNameIndex lookups (rs-native-opt)
+#[inline]
+fn to_lower_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.to_lowercase())
+    }
+}
+
+impl FieldNameIndex {
+    pub(crate) fn build(names: &[Arc<FieldName>]) -> Self {
+        let mut by_col: HashMap<String, FieldNameSlot> = HashMap::with_capacity(names.len());
+        for (i, name) in names.iter().enumerate() {
+            if name.not_explicit_usable {
+                continue;
+            }
+            match by_col.get_mut(&name.col_name.l) {
+                None => {
+                    by_col.insert(name.col_name.l.clone(), FieldNameSlot::One(i));
+                }
+                Some(FieldNameSlot::One(prev)) => {
+                    let prev_idx = *prev;
+                    *by_col.get_mut(&name.col_name.l).expect("just matched") =
+                        FieldNameSlot::Many(vec![prev_idx, i]);
+                }
+                Some(FieldNameSlot::Many(v)) => {
+                    v.push(i);
+                }
+            }
+        }
+        Self { by_col }
+    }
+
+    pub(crate) fn find(
+        &self,
+        names: &[Arc<FieldName>],
+        ast_col: &ast::ColumnName,
+    ) -> Result<isize, Error> {
+        let col_name = to_lower_cow(&ast_col.name.o);
+        let Some(slot) = self.by_col.get(col_name.as_ref()) else {
+            return Ok(-1);
+        };
+        let db_name = to_lower_cow(&ast_col.schema.o);
+        let tbl_name = to_lower_cow(&ast_col.table.o);
+        match slot {
+            FieldNameSlot::One(i) => {
+                let name = &names[*i];
+                if (db_name.is_empty() || db_name.as_ref() == name.db_name.l)
+                    && (tbl_name.is_empty() || tbl_name.as_ref() == name.tbl_name.l)
+                {
+                    Ok(*i as isize)
+                } else {
+                    Ok(-1)
+                }
+            }
+            FieldNameSlot::Many(indices) => {
+                let mut idx: isize = -1;
+                for &i in indices {
+                    let name = &names[i];
+                    if (db_name.is_empty() || db_name.as_ref() == name.db_name.l)
+                        && (tbl_name.is_empty() || tbl_name.as_ref() == name.tbl_name.l)
+                    {
+                        if idx != -1 {
+                            if names[idx as usize].redundant || name.redundant {
+                                if !name.redundant {
+                                    idx = i as isize;
+                                }
+                                continue;
+                            }
+                            return Err(ErrAmbiguous.gen_with_stack_by_args(go_args![
+                                ast_col.name.o.clone(),
+                                clause_msg(ClauseCode::FieldList)
+                            ]));
+                        }
+                        idx = i as isize;
+                    }
+                }
+                Ok(idx)
+            }
+        }
+    }
+}
+
 /// expressionRewriter.
 ///
 /// `ctx` (`context.Context`) is not needed; `preprocess` is the hook of
@@ -333,8 +456,13 @@ pub type ColReplacements<'a, 'ast> = HashMap<ByAddr<'a, ast::ColumnName>, VisitE
 pub struct ExpressionRewriter<'a, 'b, 's, 'ast> {
     ctx_stack: Vec<ExprRef>,
     ctx_name_stk: Vec<Arc<FieldName>>,
-    schema: Cow<'a, Schema>,
-    names: Cow<'a, [Arc<FieldName>]>,
+    schema: Option<Cow<'a, Schema>>,
+    names: Option<Cow<'a, [Arc<FieldName>]>>,
+    /// Initial plan in `plan_ctx.pctx.arena` when `schema`/`names` are borrowed lazily (zero
+    /// per-field `Vec<Arc<Column>>` / `Vec<Arc<FieldName>>` cloning in `build_projection`).
+    source_plan: Option<PlanId>,
+    /// Optional O(1) lookup index over `names_ref()` for wide-table `build_projection`.
+    name_index: Option<&'a FieldNameIndex>,
     /// Optional read-only arena reference for legacy callers without `pctx`.
     readonly_arena: Option<&'a PlanArena>,
 
@@ -391,18 +519,45 @@ impl<'ast> PlanBuilder<'ast> {
         col_replacements: Option<&ColReplacements<'_, 'ast>>,
         as_scalar: bool,
     ) -> Result<(Option<ExprRef>, PlanId), Error> {
+        self.rewrite_with_preprocess_in_plan_indexed(
+            ctx,
+            expr_node,
+            p,
+            agg_mapper,
+            window_mapper,
+            col_replacements,
+            None,
+            as_scalar,
+        )
+    }
+
+    /// Variant of [`PlanBuilder::rewrite_with_preprocess_in_plan`] accepting a pre-built
+    /// [`FieldNameIndex`] for O(1) column resolution on wide schemas (`rs-native-opt`).
+    // glue: indexed variant of rewriteWithPreprocess for wide-table build_projection (rs-native-opt)
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rewrite_with_preprocess_in_plan_indexed(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        expr_node: VisitExpr<'_, 'ast>,
+        p: PlanId,
+        agg_mapper: Option<&AggMapper<'_>>,
+        window_mapper: Option<&WindowMapper<'_>>,
+        col_replacements: Option<&ColReplacements<'_, 'ast>>,
+        name_index: Option<&FieldNameIndex>,
+        as_scalar: bool,
+    ) -> Result<(Option<ExprRef>, PlanId), Error> {
         let allow_build_cast_array = self.allow_build_cast_array;
         let cur_clause = self.cur_clause;
         let roll_expand = self.current_block_expand;
-        let schema = ctx.arena.get(p).schema(&ctx.arena).clone();
-        let names = ctx.arena.get(p).output_names(&ctx.arena).to_vec();
         let expr_ctx = Arc::clone(&ctx.expr_ctx);
         let sctx: &dyn BuildContext = expr_ctx.as_ref();
         let mut rewriter = ExpressionRewriter {
             ctx_stack: Vec::new(),
             ctx_name_stk: Vec::new(),
-            schema: Cow::Owned(schema),
-            names: Cow::Owned(names),
+            schema: None,
+            names: None,
+            source_plan: Some(p),
+            name_index,
             readonly_arena: None,
             sctx,
             as_scalar,
@@ -419,7 +574,7 @@ impl<'ast> PlanBuilder<'ast> {
                 cur_clause,
                 aggr_map: agg_mapper,
                 window_map: window_mapper,
-                col_names_for_lazily_privilege_check: Vec::with_capacity(8),
+                col_names_for_lazily_privilege_check: Vec::new(),
                 roll_expand,
             }),
         };
@@ -509,8 +664,10 @@ impl<'ast> PlanBuilder<'ast> {
         ExpressionRewriter {
             ctx_stack: Vec::new(),
             ctx_name_stk: Vec::new(),
-            schema: Cow::Borrowed(p.schema),
-            names: Cow::Borrowed(p.names),
+            schema: Some(Cow::Borrowed(p.schema)),
+            names: Some(Cow::Borrowed(p.names)),
+            source_plan: None,
+            name_index: None,
             readonly_arena: p.arena,
             sctx,
             as_scalar: false,
@@ -533,31 +690,151 @@ impl<'ast> PlanBuilder<'ast> {
         }
     }
 
-    /// appendColNamesToVisitInfo.
-    // go: PlanBuilder.appendColNamesToVisitInfo L1
-    pub fn append_col_names_to_visit_info(&mut self, column_visited: &[VisitedColumn]) {
-        let user = self.user_name.as_str();
-        let host = self.host_name.as_str();
+    /// Cached `table_is_view` lookup avoiding N redundant `InfoSchema::table_by_name` calls
+    /// when collecting privilege visit info across wide-table columns (`rs-native-opt`).
+    // glue: 1-entry table_is_view cache for wide-table privilege collection (rs-native-opt)
+    pub(crate) fn check_table_is_view(
+        &mut self,
+        db_name: &tidb_parser::model::CIStr,
+        tbl_name: &tidb_parser::model::CIStr,
+    ) -> bool {
+        if db_name.l.is_empty() || tbl_name.l.is_empty() {
+            return false;
+        }
+        if let Some((cached_db, cached_tbl, cached_val)) = &self.is_view_cache
+            && cached_db == &db_name.l
+            && cached_tbl == &tbl_name.l
+        {
+            return *cached_val;
+        }
+        let is_view = self.is.as_ref().is_some_and(|is| {
+            crate::core::plan_cache_utils::table_is_view(&*is.0, db_name, tbl_name).unwrap_or(false)
+        });
+        self.is_view_cache = Some((db_name.l.clone(), tbl_name.l.clone(), is_view));
+        is_view
+    }
+
+    /// Returns a cached `ErrTableaccessDenied` for `(user, host, table)` (`rs-native-opt`).
+    // glue: 1-entry table-access denial error cache for wide SELECT * visit_info (rs-native-opt)
+    fn cached_table_access_err(&mut self, table: &str) -> Error {
+        if let Some((cached_tbl, cached_err)) = &self.table_access_err_cache
+            && cached_tbl == table
+        {
+            return cached_err.clone();
+        }
         let gs = |s: &str| tidb_base::gofmt::Arg::from(s.to_owned());
+        let err = ErrTableaccessDenied.fast_gen_by_args(vec![
+            gs("SELECT"),
+            gs(self.user_name.as_str()),
+            gs(self.host_name.as_str()),
+            gs(table),
+        ]);
+        self.table_access_err_cache = Some((table.to_owned(), err.clone()));
+        err
+    }
+
+    /// Direct single-column privilege visit info recording for the `build_projection` fast path
+    /// (identical to `precollect_col_names` + `append_col_names_to_visit_info` without temporary
+    /// Resolves `(schema, table, column_name)` for privilege visit-info collection, returning
+    /// `None` when the column belongs to a derived table or CTE (checked in their definition).
+    /// Shared by `expressionRewriter::precollect_col_names` (slow path) and
+    /// `PlanBuilder::record_col_visit_info` (fast path) so both paths share one implementation.
+    // glue: shared visited-column resolution for precollect_col_names and record_col_visit_info (rs-native-opt)
+    pub(crate) fn resolve_visited_col<'a>(
+        &mut self,
+        field_name: &'a FieldName,
+        col_unique_id: Option<i64>,
+    ) -> Option<(&'a str, Cow<'a, str>, &'a str)> {
+        let schema = field_name.db_name.l.as_str();
+        if schema.is_empty() {
+            return None;
+        }
+        let is_view = self.check_table_is_view(&field_name.db_name, &field_name.tbl_name);
+        let (name_ref, table_cow): (&'a str, Cow<'a, str>) = if is_view {
+            (
+                field_name.col_name.l.as_str(),
+                Cow::Borrowed(field_name.tbl_name.l.as_str()),
+            )
+        } else {
+            // R32 (D5 option A): `_tidb_rowid` keeps `orig_tbl_name == ""` on the wire (matching Go),
+            // so resolve its physical table name via `PlanBuilder.rowid_orig_tbl`.
+            let table = if !field_name.orig_tbl_name.l.is_empty() {
+                Cow::Borrowed(field_name.orig_tbl_name.l.as_str())
+            } else if field_name.orig_col_name.l == tidb_model::ExtraHandleName.l
+                && let Some(uid) = col_unique_id
+                && let Some(tbl) = self.rowid_orig_tbl.get(&uid)
+            {
+                Cow::Owned(tbl.clone())
+            } else {
+                Cow::Borrowed("")
+            };
+            (field_name.orig_col_name.l.as_str(), table)
+        };
+        if name_ref.is_empty() || table_cow.is_empty() {
+            return None;
+        }
+        // The column privilege is checked in the definition of CTE.
+        if self.name_map_cte.contains(table_cow.as_ref()) {
+            return None;
+        }
+        Some((schema, table_cow, name_ref))
+    }
+
+    /// Appends one column's privilege `VisitInfo` entry according to `saved_views` and
+    /// `check_col_priv`. Shared by `append_col_names_to_visit_info` (slow path) and
+    /// `record_col_visit_info` (fast path).
+    // glue: shared single-column visit_info appender (rs-native-opt)
+    fn append_one_col_visit_info(&mut self, schema: &str, table: &str, name: &str) {
+        // R32 (D5 option A): hidden `_tidb_rowid` requires full-table SELECT (`column = ""`)
+        // while reporting `1143 for column '_tidb_rowid' in table '...'` for partial-column users.
+        let check_col = if name == tidb_model::ExtraHandleName.l {
+            ""
+        } else {
+            name
+        };
         let check_only =
             self.check_col_priv == CheckSelectColumnPrivOption::ReportColumnErrCheckOnlyOption;
+        let gs = |s: &str| tidb_base::gofmt::Arg::from(s.to_owned());
         if let Some((view_db, view_name)) = self.saved_views.last() {
-            let view_db_o = view_db.o.clone();
-            let view_name_o = view_name.o.clone();
-            for col_name in column_visited {
-                // R32 (D5 option A): hidden `_tidb_rowid` requires full-table SELECT (`column = ""`).
-                let check_col = if col_name.name == tidb_model::ExtraHandleName.l {
-                    ""
-                } else {
-                    &col_name.name
-                };
-                let err =
-                    ErrViewInvalid.gen_with_stack_by_args(vec![gs(&view_db_o), gs(&view_name_o)]);
+            let err = ErrViewInvalid.gen_with_stack_by_args(vec![gs(&view_db.o), gs(&view_name.o)]);
+            append_visit_info(
+                &mut self.visit_info,
+                SelectPriv.0,
+                schema,
+                table,
+                check_col,
+                Some(err),
+            );
+            if check_only && let Some(last) = self.visit_info.last_mut() {
+                last.table_read_check_only = true;
+            }
+            return;
+        }
+        match self.check_col_priv {
+            CheckSelectColumnPrivOption::ReportTableErrOption => {
+                let err = self.cached_table_access_err(table);
                 append_visit_info(
                     &mut self.visit_info,
                     SelectPriv.0,
-                    &col_name.schema,
-                    &col_name.table,
+                    schema,
+                    table,
+                    check_col,
+                    Some(err),
+                );
+            }
+            _ => {
+                let err = ErrColumnaccessDenied.fast_gen_by_args(vec![
+                    gs("SELECT"),
+                    gs(self.user_name.as_str()),
+                    gs(self.host_name.as_str()),
+                    gs(name),
+                    gs(table),
+                ]);
+                append_visit_info(
+                    &mut self.visit_info,
+                    SelectPriv.0,
+                    schema,
+                    table,
                     check_col,
                     Some(err),
                 );
@@ -565,62 +842,32 @@ impl<'ast> PlanBuilder<'ast> {
                     last.table_read_check_only = true;
                 }
             }
+        }
+    }
+
+    /// Fuses `precollect_col_names` + `append_col_names_to_visit_info` for a single column
+    /// reference in the wide-table `build_projection` fast path (avoiding intermediate
+    /// `VisitedColumn` / `Vec` allocations, `rs-native-opt`).
+    // glue: fused precollect + append_col_names_to_visit_info for wide-table projections (rs-native-opt)
+    pub(crate) fn record_col_visit_info(
+        &mut self,
+        field_name: &FieldName,
+        col_unique_id: Option<i64>,
+    ) {
+        if let Some((schema, table, name)) = self.resolve_visited_col(field_name, col_unique_id) {
+            self.append_one_col_visit_info(schema, table.as_ref(), name);
+        }
+    }
+
+    /// appendColNamesToVisitInfo.
+    // go: PlanBuilder.appendColNamesToVisitInfo L1
+    pub fn append_col_names_to_visit_info(&mut self, column_visited: &[VisitedColumn]) {
+        if column_visited.is_empty() {
             return;
         }
-        match self.check_col_priv {
-            CheckSelectColumnPrivOption::ReportTableErrOption => {
-                for col_name in column_visited {
-                    // R32 (D5 option A): hidden `_tidb_rowid` requires full-table SELECT (`column = ""`).
-                    let check_col = if col_name.name == tidb_model::ExtraHandleName.l {
-                        ""
-                    } else {
-                        &col_name.name
-                    };
-                    let err = ErrTableaccessDenied.fast_gen_by_args(vec![
-                        gs("SELECT"),
-                        gs(user),
-                        gs(host),
-                        gs(&col_name.table),
-                    ]);
-                    append_visit_info(
-                        &mut self.visit_info,
-                        SelectPriv.0,
-                        &col_name.schema,
-                        &col_name.table,
-                        check_col,
-                        Some(err),
-                    );
-                }
-            }
-            _ => {
-                for col_name in column_visited {
-                    // R32 (D5 option A): hidden `_tidb_rowid` requires full-table SELECT (`column = ""`)
-                    // while reporting `1143 for column '_tidb_rowid' in table '...'` for partial-column users.
-                    let check_col = if col_name.name == tidb_model::ExtraHandleName.l {
-                        ""
-                    } else {
-                        &col_name.name
-                    };
-                    let err = ErrColumnaccessDenied.fast_gen_by_args(vec![
-                        gs("SELECT"),
-                        gs(user),
-                        gs(host),
-                        gs(&col_name.name),
-                        gs(&col_name.table),
-                    ]);
-                    append_visit_info(
-                        &mut self.visit_info,
-                        SelectPriv.0,
-                        &col_name.schema,
-                        &col_name.table,
-                        check_col,
-                        Some(err),
-                    );
-                    if check_only && let Some(last) = self.visit_info.last_mut() {
-                        last.table_read_check_only = true;
-                    }
-                }
-            }
+        self.visit_info.reserve(column_visited.len());
+        for col_name in column_visited {
+            self.append_one_col_visit_info(&col_name.schema, &col_name.table, &col_name.name);
         }
     }
 }
@@ -697,8 +944,10 @@ pub fn build_simple_expr(
     let mut rewriter = ExpressionRewriter {
         ctx_stack: Vec::new(),
         ctx_name_stk: Vec::new(),
-        schema,
-        names,
+        schema: Some(schema),
+        names: Some(names),
+        source_plan: None,
+        name_index: None,
         readonly_arena: None,
         sctx: ctx.as_ref(),
         as_scalar: true,
@@ -857,7 +1106,7 @@ pub fn rewrite_expr_node_in_plan<'a, 'b, 's, 'ast>(
             let mut names = Vec::with_capacity(schema_len.max(keep));
             names.extend_from_slice(&old_names[..keep]);
             for _ in keep..schema_len {
-                names.push(EmptyName.clone());
+                names.push(empty_name());
             }
             pctx.arena.set_output_names(pid, names);
         }
@@ -1056,8 +1305,10 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         ExpressionRewriter {
             ctx_stack: Vec::new(),
             ctx_name_stk: Vec::new(),
-            schema: Cow::Borrowed(schema),
-            names: Cow::Borrowed(names),
+            schema: Some(Cow::Borrowed(schema)),
+            names: Some(Cow::Borrowed(names)),
+            source_plan: None,
+            name_index: None,
             readonly_arena: None,
             sctx,
             as_scalar: true,
@@ -1068,6 +1319,40 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             col_replacements: None,
             plan_ctx: None,
         }
+    }
+
+    // glue: borrow input schema without cloning Vec<Arc<Column>> on every rewrite (rs-native-opt)
+    #[inline]
+    fn schema_ref(&self) -> &Schema {
+        if let Some(s) = self.schema.as_deref() {
+            return s;
+        }
+        let p = self
+            .source_plan
+            .expect("source_plan set when schema is None");
+        let arena = self
+            .plan_ctx
+            .as_ref()
+            .and_then(|pc| pc.arena())
+            .expect("arena set when schema is None");
+        arena.get(p).schema(arena)
+    }
+
+    // glue: borrow input output_names without cloning Vec<Arc<FieldName>> on every rewrite (rs-native-opt)
+    #[inline]
+    fn names_ref(&self) -> &[Arc<FieldName>] {
+        if let Some(n) = self.names.as_deref() {
+            return n;
+        }
+        let p = self
+            .source_plan
+            .expect("source_plan set when names is None");
+        let arena = self
+            .plan_ctx
+            .as_ref()
+            .and_then(|pc| pc.arena())
+            .expect("arena set when names is None");
+        arena.get(p).output_names(arena)
     }
 
     // go: expressionRewriter.ctxStackLen L1
@@ -1434,22 +1719,20 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                     // for which a correlated column will be created later, so we append a null constant
                     // as a temporary result expression.
                     if index < 0 {
-                        self.ctx_stack_append(
-                            Expr::Constant(new_null()).into_ref(),
-                            EmptyName.clone(),
-                        );
+                        self.ctx_stack_append(Expr::Constant(new_null()).into_ref(), empty_name());
                     } else {
                         // index >= 0 indicates this is a regular aggregate column
                         let i = index as usize;
-                        let col = Expr::Column((*self.schema.columns[i]).clone()).into_ref();
-                        self.ctx_stack_append(col, Arc::clone(&self.names[i]));
+                        let col = Expr::Column((*self.schema_ref().columns[i]).clone()).into_ref();
+                        let name = Arc::clone(&self.names_ref()[i]);
+                        self.ctx_stack_append(col, name);
                     }
                     return Ok(true);
                 }
                 // replace correlated aggregate in sub-query with its corresponding correlated column
                 if let Some(cor_col) = pc.builder.correlated_agg_mapper.get(&node_addr(&**v)) {
                     let expr = Expr::CorrelatedColumn((**cor_col).clone()).into_ref();
-                    self.ctx_stack_append(expr, EmptyName.clone());
+                    self.ctx_stack_append(expr, empty_name());
                     return Ok(true);
                 }
                 Err(ErrInvalidGroupFuncUse.clone())
@@ -1459,8 +1742,9 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                     && let Some(index) = pc.builder.col_mapper.get(&node_addr(&**v))
                 {
                     let i = *index;
-                    let col = Expr::Column((*self.schema.columns[i]).clone()).into_ref();
-                    self.ctx_stack_append(col, Arc::clone(&self.names[i]));
+                    let col = Expr::Column((*self.schema_ref().columns[i]).clone()).into_ref();
+                    let name = Arc::clone(&self.names_ref()[i]);
+                    self.ctx_stack_append(col, name);
                     return Ok(true);
                 }
                 Ok(false)
@@ -1541,8 +1825,9 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                         .gen_with_stack_by_args(go_args![v.name.to_lowercase()]));
                 };
                 let i = index as usize;
-                let col = Expr::Column((*self.schema.columns[i]).clone()).into_ref();
-                self.ctx_stack_append(col, Arc::clone(&self.names[i]));
+                let col = Expr::Column((*self.schema_ref().columns[i]).clone()).into_ref();
+                let name = Arc::clone(&self.names_ref()[i]);
+                self.ctx_stack_append(col, name);
                 Ok(true)
             }
             AstExpr::FuncCall(v) => {
@@ -1645,7 +1930,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                 let mut tp = std::mem::take(&mut value.ret_type);
                 self.adjust_utf8mb4_collation(&mut tp);
                 value.ret_type = tp;
-                self.ctx_stack_append(Expr::Constant(value).into_ref(), EmptyName.clone());
+                self.ctx_stack_append(Expr::Constant(value).into_ref(), empty_name());
             }
             AstExpr::ParamMarker(v) => self.to_param_marker(v)?,
             AstExpr::Variable(v) => {
@@ -1723,7 +2008,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
 
                 let n = self.ctx_stack.len();
                 self.ctx_stack[n - 1] = cast_function;
-                self.ctx_name_stk[n - 1] = EmptyName.clone();
+                self.ctx_name_stk[n - 1] = empty_name();
             }
             AstExpr::PatternLike(v) => self.pattern_like_or_ilike_to_expression(v)?,
             AstExpr::PatternRegexp(v) => self.regexp_to_scalar_func(v)?,
@@ -1755,15 +2040,15 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             // TODO: Perhaps we don't need to transcode these back to generic integers/strings
             AstExpr::TrimDirection(d) => {
                 let c = Constant::new(new_int_datum(*d as i64), new_field_type(TypeTiny));
-                self.ctx_stack_append(Expr::Constant(c).into_ref(), EmptyName.clone());
+                self.ctx_stack_append(Expr::Constant(c).into_ref(), empty_name());
             }
             AstExpr::TimeUnit(u) => {
                 let c = Constant::new(new_string_datum(u.as_str()), new_field_type(TypeVarchar));
-                self.ctx_stack_append(Expr::Constant(c).into_ref(), EmptyName.clone());
+                self.ctx_stack_append(Expr::Constant(c).into_ref(), empty_name());
             }
             AstExpr::GetFormatSelector(s) => {
                 let c = Constant::new(new_string_datum(s.as_str()), new_field_type(TypeVarchar));
-                self.ctx_stack_append(Expr::Constant(c).into_ref(), EmptyName.clone());
+                self.ctx_stack_append(Expr::Constant(c).into_ref(), empty_name());
             }
             AstExpr::SetCollation(v) => self.set_collation(v)?,
             AstExpr::Unported(_) => {
@@ -1820,7 +2105,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             let casted = build_cast_function(self.sctx, arg, expr_type)?;
             arg = Arc::clone(&casted);
             self.ctx_stack_pop(1);
-            self.ctx_stack_append(casted, EmptyName.clone());
+            self.ctx_stack_append(casted, empty_name());
         } else {
             // For constant and scalar function, we can set its collate directly.
             // Go writes through the shared pointer; the node is the rewriter's own
@@ -1868,7 +2153,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             .into_ref();
             let f = self.new_function(fnames::SetVar, tp.clone(), vec![name_const, rhs])?;
             self.ctx_stack[stk_len - 1] = f;
-            self.ctx_name_stk[stk_len - 1] = EmptyName.clone();
+            self.ctx_name_stk[stk_len - 1] = empty_name();
             // Store the field type of the variable into SessionVars.UserVarTypes.
             // Normally we can infer the type from SessionVars.User, but we need SessionVars.UserVarTypes when
             // GetVar has not been executed to fill the SessionVars.Users.
@@ -1892,7 +2177,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         .into_ref();
         let f = self.new_function(fnames::GetVar, tp, vec![name_const])?;
         set_coercibility(&f, tidb_expression::CoercibilityImplicit);
-        self.ctx_stack_append(f, EmptyName.clone());
+        self.ctx_stack_append(f, empty_name());
         Ok(())
     }
 
@@ -1967,7 +2252,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                 ));
             }
         }
-        self.ctx_stack_append(Expr::Constant(e).into_ref(), EmptyName.clone());
+        self.ctx_stack_append(Expr::Constant(e).into_ref(), empty_name());
         Ok(())
     }
 
@@ -2038,7 +2323,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         }
         let arg = Arc::clone(&self.ctx_stack[stk_len - 1]);
         self.ctx_stack[stk_len - 1] = self.new_function(op, FieldType::default(), vec![arg])?;
-        self.ctx_name_stk[stk_len - 1] = EmptyName.clone();
+        self.ctx_name_stk[stk_len - 1] = empty_name();
         Ok(())
     }
 
@@ -2061,7 +2346,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             }
         };
         self.ctx_stack_pop(2);
-        self.ctx_stack_append(function, EmptyName.clone());
+        self.ctx_stack_append(function, empty_name());
         Ok(())
     }
 
@@ -2090,7 +2375,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         let function =
             self.not_to_expression(v.not, fnames::IsNull, FieldType::default(), vec![arg])?;
         self.ctx_stack_pop(1);
-        self.ctx_stack_append(function, EmptyName.clone());
+        self.ctx_stack_append(function, empty_name());
         Ok(())
     }
 
@@ -2115,14 +2400,16 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             }
         }
         let pc = self.plan_ctx.as_ref().expect("plan ctx");
+        let schema_cols = &self.schema_ref().columns;
         if err.is_none()
             && pos > 0
-            && (pos as usize) <= self.schema.columns.len()
-            && !self.schema.columns[pos as usize - 1].is_hidden
+            && (pos as usize) <= schema_cols.len()
+            && !schema_cols[pos as usize - 1].is_hidden
         {
             let i = pos as usize - 1;
-            let col = Expr::Column((*self.schema.columns[i]).clone()).into_ref();
-            self.ctx_stack_append(col, Arc::clone(&self.names[i]));
+            let col = Expr::Column((*schema_cols[i]).clone()).into_ref();
+            let name = Arc::clone(&self.names_ref()[i]);
+            self.ctx_stack_append(col, name);
             Ok(())
         } else {
             Err(ErrUnknownColumn
@@ -2143,7 +2430,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         let arg = Arc::clone(&self.ctx_stack[stk_len - 1]);
         let function = self.not_to_expression(v.not, op, FieldType::default(), vec![arg])?;
         self.ctx_stack_pop(1);
-        self.ctx_stack_append(function, EmptyName.clone());
+        self.ctx_stack_append(function, empty_name());
         Ok(())
     }
 
@@ -2169,7 +2456,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         let (left_et, left_is_null) = (left_ft.eval_type(), left_ft.get_type() == TypeNull);
         if left_is_null {
             self.ctx_stack_pop(l_len + 1);
-            self.ctx_stack_append(Expr::Constant(new_null()).into_ref(), EmptyName.clone());
+            self.ctx_stack_append(Expr::Constant(new_null()).into_ref(), empty_name());
             return Ok(());
         }
         if left_et == ETInt {
@@ -2232,7 +2519,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             f
         };
         self.ctx_stack_pop(l_len + 1);
-        self.ctx_stack_append(function, EmptyName.clone());
+        self.ctx_stack_append(function, empty_name());
         Ok(())
     }
 
@@ -2368,7 +2655,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         }
         let function = self.new_function(fnames::Case, FieldType::default(), args)?;
         self.ctx_stack_pop(args_len);
-        self.ctx_stack_append(function, EmptyName.clone());
+        self.ctx_stack_append(function, empty_name());
         Ok(())
     }
 
@@ -2441,7 +2728,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         }
 
         self.ctx_stack_pop(2);
-        self.ctx_stack_append(function.expect("built"), EmptyName.clone());
+        self.ctx_stack_append(function.expect("built"), empty_name());
         Ok(())
     }
 
@@ -2452,7 +2739,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         let args = self.ctx_stack[l - 2..].to_vec();
         let function = self.not_to_expression(v.not, fnames::Regexp, FieldType::default(), args)?;
         self.ctx_stack_pop(2);
-        self.ctx_stack_append(function, EmptyName.clone());
+        self.ctx_stack_append(function, empty_name());
         Ok(())
     }
 
@@ -2464,7 +2751,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         self.ctx_stack_pop(length);
         let tp = rows[0].get_type(&*self.eval_ctx()).into_owned();
         let function = self.new_function(fnames::RowFunc, tp, rows)?;
-        self.ctx_stack_append(function, EmptyName.clone());
+        self.ctx_stack_append(function, empty_name());
         Ok(())
     }
 
@@ -2560,7 +2847,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             function = self.new_function(fnames::UnaryNot, FieldType::default(), vec![function])?;
         }
         self.ctx_stack_pop(3);
-        self.ctx_stack_append(function, EmptyName.clone());
+        self.ctx_stack_append(function, empty_name());
         Ok(())
     }
 
@@ -2604,7 +2891,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                     }
                     self.ctx_stack_pop(v.args.len());
                     let casted = build_cast_function(self.sctx, lhs, ret_tp)?;
-                    self.ctx_stack_append(casted, EmptyName.clone());
+                    self.ctx_stack_append(casted, empty_name());
                     return Ok(true);
                 }
 
@@ -2635,7 +2922,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                     vec![func_compare, param_null, param1],
                 )?;
                 self.ctx_stack_pop(v.args.len());
-                self.ctx_stack_append(func_if, EmptyName.clone());
+                self.ctx_stack_append(func_if, empty_name());
                 Ok(true)
             }
             _ => Ok(false),
@@ -2704,7 +2991,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                 Some(&init),
                 vec![new_arg],
             )?;
-            self.ctx_stack_append(function, EmptyName.clone());
+            self.ctx_stack_append(function, empty_name());
             return Ok(());
         }
         Err(go_errorf(
@@ -2731,17 +3018,17 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             // we deal with it as normal expression.
             if fn_l == fnames::UnixTimestamp && !v.args.is_empty() {
                 let function = self.new_function(&fn_l, FieldType::default(), args)?;
-                self.ctx_stack_append(function, EmptyName.clone());
+                self.ctx_stack_append(function, empty_name());
             } else {
                 let function = new_function_base(self.sctx, &fn_l, FieldType::default(), args)?;
                 let tp = function.get_type(&*self.eval_ctx()).into_owned();
                 let mut c = Constant::new(new_datum(GoValue::Nil), tp);
                 c.deferred_expr = Some(function);
-                self.ctx_stack_append(Expr::Constant(c).into_ref(), EmptyName.clone());
+                self.ctx_stack_append(Expr::Constant(c).into_ref(), empty_name());
             }
         } else {
             let function = self.new_function(&fn_l, FieldType::default(), args)?;
-            self.ctx_stack_append(function, EmptyName.clone());
+            self.ctx_stack_append(function, empty_name());
         }
         Ok(())
     }
@@ -2757,8 +3044,18 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         let Some(pc) = self.plan_ctx.as_mut() else {
             return;
         };
+        let names: &[Arc<FieldName>] = match self.names.as_deref() {
+            Some(n) => n,
+            None => {
+                let p = self
+                    .source_plan
+                    .expect("source_plan set when names is None");
+                let arena = &pc.pctx.as_deref().expect("pctx set").arena;
+                arena.get(p).output_names(arena)
+            }
+        };
         let b = &mut pc.builder;
-        for field_name in self.names.iter() {
+        for field_name in names.iter() {
             let db = field_name.db_name.l.as_str();
             let is_view = b.is.as_ref().is_some_and(|is| {
                 crate::core::plan_cache_utils::table_is_view(
@@ -2804,7 +3101,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             new_datum(GoValue::String(full_name.into_bytes())),
             new_field_type(TypeString),
         );
-        self.ctx_stack_append(Expr::Constant(val).into_ref(), EmptyName.clone());
+        self.ctx_stack_append(Expr::Constant(val).into_ref(), empty_name());
     }
 
     // go: expressionRewriter.toParamMarker L1
@@ -2815,7 +3112,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         let mut tp = std::mem::take(&mut value.ret_type);
         self.adjust_utf8mb4_collation(&mut tp);
         value.ret_type = tp;
-        self.ctx_stack_append(Expr::Constant(value).into_ref(), EmptyName.clone());
+        self.ctx_stack_append(Expr::Constant(value).into_ref(), empty_name());
         Ok(())
     }
 
@@ -2834,7 +3131,11 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
     // go: expressionRewriter.toColumn L2 (no outer schemas outside subqueries; UNION's plan is not built yet)
     #[allow(clippy::wrong_self_convention)] // the Go method name
     fn to_column(&mut self, v: &ast::ColumnName) -> Result<(), Error> {
-        let idx = match find_field_name(&self.names, v) {
+        let lookup = match self.name_index {
+            Some(index) => index.find(self.names_ref(), v),
+            None => find_field_name(self.names_ref(), v),
+        };
+        let idx = match lookup {
             Ok(i) => i,
             Err(_) => {
                 return Err(ErrAmbiguous.gen_with_stack_by_args(go_args![
@@ -2845,16 +3146,20 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         };
         if idx >= 0 {
             let i = idx as usize;
-            let column = &self.schema.columns[i];
-            if column.is_hidden {
-                return Err(ErrUnknownColumn.gen_with_stack_by_args(go_args![
-                    v.name.o.clone(),
-                    clause_msg(self.clause())
-                ]));
-            }
-            let col = Expr::Column((**column).clone()).into_ref();
-            let col_uid = column.unique_id;
-            let name = Arc::clone(&self.names[i]);
+            let (col, col_uid) = {
+                let column = &self.schema_ref().columns[i];
+                if column.is_hidden {
+                    return Err(ErrUnknownColumn.gen_with_stack_by_args(go_args![
+                        v.name.o.clone(),
+                        clause_msg(self.clause())
+                    ]));
+                }
+                (
+                    Expr::Column((**column).clone()).into_ref(),
+                    column.unique_id,
+                )
+            };
+            let name = Arc::clone(&self.names_ref()[i]);
             self.ctx_stack_append(col, Arc::clone(&name));
             self.precollect_col_names(&name, Some(col_uid));
             return Ok(());
@@ -2968,45 +3273,14 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         let Some(pc) = self.plan_ctx.as_mut() else {
             return;
         };
-        let is_view = pc.builder.is.as_ref().is_some_and(|is| {
-            crate::core::plan_cache_utils::table_is_view(
-                &*is.0,
-                &field_name.db_name,
-                &field_name.tbl_name,
-            )
-            .unwrap_or(false)
-        });
-        let (name, table) = if is_view {
-            (field_name.col_name.l.clone(), field_name.tbl_name.l.clone())
-        } else {
-            // R32 (D5 option A): `_tidb_rowid` keeps `orig_tbl_name == ""` on the wire (matching Go),
-            // so resolve its physical table name via `PlanBuilder.rowid_orig_tbl`.
-            let table = if !field_name.orig_tbl_name.l.is_empty() {
-                field_name.orig_tbl_name.l.clone()
-            } else if field_name.orig_col_name.l == tidb_model::ExtraHandleName.l
-                && let Some(uid) = col_unique_id
-                && let Some(tbl) = pc.builder.rowid_orig_tbl.get(&uid)
-            {
-                tbl.clone()
-            } else {
-                String::new()
-            };
-            (field_name.orig_col_name.l.clone(), table)
-        };
-        let col_name = VisitedColumn {
-            name,
-            table,
-            schema: field_name.db_name.l.clone(),
-        };
-
-        // When checking a derived table, its colName.Schema.L would be empty, we can just skip it.
-        // Because the column privilege is checked in the definition of derived table.
-        if !col_name.name.is_empty() && !col_name.table.is_empty() && !col_name.schema.is_empty() {
-            // The column privilege is checked in the definition of CTE.
-            if pc.builder.name_map_cte.contains(&col_name.table) {
-                return;
-            }
-            pc.col_names_for_lazily_privilege_check.push(col_name);
+        if let Some((schema, table, name)) =
+            pc.builder.resolve_visited_col(field_name, col_unique_id)
+        {
+            pc.col_names_for_lazily_privilege_check.push(VisitedColumn {
+                name: name.to_owned(),
+                table: table.into_owned(),
+                schema: schema.to_owned(),
+            });
         }
     }
 
@@ -3018,8 +3292,8 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         subq: &'ast ast::SubqueryExpr,
         subquery_ctx: SubQueryCtx,
     ) -> Result<(PlanId, u64), Error> {
-        let outer_schema = self.schema.as_ref().clone();
-        let outer_names = self.names.as_ref().to_vec();
+        let outer_schema = self.schema_ref().clone();
+        let outer_names = self.names_ref().to_vec();
         let pc = self.plan_ctx.as_mut().expect("plan ctx");
         let pctx = pc.pctx.as_deref_mut().ok_or_else(|| {
             Error::plain("PlanCtx is required when rewriting a subquery expression")
@@ -3290,7 +3564,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                 plan4_agg.prefer_agg_to_cop = hint_info.prefer_agg_to_cop;
             }
             plan4_agg.set_children(vec![np]);
-            plan4_agg.sp.set_output_names(vec![EmptyName.clone()]);
+            plan4_agg.sp.set_output_names(vec![empty_name()]);
             plan4_agg
                 .sp
                 .set_schema(Some(new_schema(vec![Arc::clone(&col_arc)])));
@@ -3492,7 +3766,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         names.extend_from_slice(
             &pctx.arena.get(apply_id).output_names(&pctx.arena)[..outer_schema_len],
         );
-        names.push(EmptyName.clone());
+        names.push(empty_name());
         let mut proj_exprs = column2_exprs(&join_cols);
         proj_exprs.push(cond);
         let mut proj_schema = new_schema(join_cols);
@@ -3559,7 +3833,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             plan4_agg.set_children(vec![np]);
             plan4_agg
                 .sp
-                .set_output_names(vec![EmptyName.clone(), EmptyName.clone()]);
+                .set_output_names(vec![empty_name(), empty_name()]);
             plan4_agg.sp.set_schema(Some(new_schema(vec![
                 Arc::clone(&max_arc),
                 Arc::clone(&count_arc),
@@ -3637,7 +3911,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             plan4_agg.set_children(vec![np]);
             plan4_agg
                 .sp
-                .set_output_names(vec![EmptyName.clone(), EmptyName.clone()]);
+                .set_output_names(vec![empty_name(), empty_name()]);
             plan4_agg.sp.set_schema(Some(new_schema(vec![
                 Arc::clone(&max_arc),
                 Arc::clone(&count_arc),
@@ -3778,15 +4052,9 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         })?;
         let row = eval_fn(pctx.vars, &physical_plan, pc.builder.is.as_ref())?;
         if (row.is_some() && !v.not) || (row.is_none() && v.not) {
-            self.ctx_stack_append(
-                Expr::Constant(new_signed_one()).into_ref(),
-                EmptyName.clone(),
-            );
+            self.ctx_stack_append(Expr::Constant(new_signed_one()).into_ref(), empty_name());
         } else {
-            self.ctx_stack_append(
-                Expr::Constant(new_signed_zero()).into_ref(),
-                EmptyName.clone(),
-            );
+            self.ctx_stack_append(Expr::Constant(new_signed_zero()).into_ref(), empty_name());
         }
         Ok(true)
     }
@@ -4084,10 +4352,10 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             ScalarOutcome::ApplyMulti(new_cols) | ScalarOutcome::EvalMulti(new_cols) => {
                 let ret_tp = new_cols[0].get_type(&*eval_ctx).into_owned();
                 let row_expr = self.new_function(fnames::RowFunc, ret_tp, new_cols)?;
-                self.ctx_stack_append(row_expr, EmptyName.clone());
+                self.ctx_stack_append(row_expr, empty_name());
             }
             ScalarOutcome::EvalSingle(c) => {
-                self.ctx_stack_append(Expr::Constant(*c).into_ref(), EmptyName.clone());
+                self.ctx_stack_append(Expr::Constant(*c).into_ref(), empty_name());
             }
         }
         Ok(true)
@@ -4341,5 +4609,473 @@ mod tests {
         vars.set_system_var("max_execution_time", "500").unwrap();
         let datum = eval_ast_expr_with_plan_ctx(&*expr_ctx, Some(&mut vars), &var_expr).unwrap();
         assert_eq!(datum.get_uint64(), 500);
+    }
+
+    #[test]
+    fn field_name_index_matches_find_field_name_semantics() {
+        use std::sync::Arc;
+
+        use tidb_expression::simple_rewriter::find_field_name;
+        use tidb_parser::ast;
+        use tidb_parser::model::CIStr as MCIStr;
+        use tidb_types::field_name::FieldName;
+
+        use super::FieldNameIndex;
+
+        let mk = |db: &str, tbl: &str, col: &str, redundant: bool, not_explicit: bool| {
+            Arc::new(FieldName {
+                db_name: MCIStr::new(db),
+                tbl_name: MCIStr::new(tbl),
+                col_name: MCIStr::new(col),
+                redundant,
+                not_explicit_usable: not_explicit,
+                ..Default::default()
+            })
+        };
+        let names = vec![
+            mk("db1", "t1", "id", false, false),
+            mk("db1", "t1", "dup", false, false),
+            mk("db1", "t2", "dup", false, false),
+            mk("db1", "t1", "red", true, false),
+            mk("db1", "t2", "red", false, false),
+            mk("db1", "t1", "hidden_col", false, true),
+            mk("db1", "t1", "MixedCase", false, false),
+        ];
+        let index = FieldNameIndex::build(&names);
+
+        let mk_ast = |db: &str, tbl: &str, col: &str| ast::ColumnName {
+            schema: ast::CIStr { o: db.to_owned() },
+            table: ast::CIStr { o: tbl.to_owned() },
+            name: ast::CIStr { o: col.to_owned() },
+        };
+        for q in [
+            mk_ast("", "", "id"),
+            mk_ast("", "t1", "id"),
+            mk_ast("db1", "t1", "id"),
+            mk_ast("db2", "t1", "id"),
+            mk_ast("", "", "dup"),
+            mk_ast("", "t1", "dup"),
+            mk_ast("", "t2", "dup"),
+            mk_ast("", "", "red"),
+            mk_ast("", "", "hidden_col"),
+            mk_ast("", "", "MIXEDCASE"),
+            mk_ast("", "T1", "mixedcase"),
+            mk_ast("", "", "missing"),
+        ] {
+            let expected = find_field_name(&names, &q);
+            let actual = index.find(&names, &q);
+            match (expected, actual) {
+                (Ok(e), Ok(a)) => assert_eq!(e, a, "query={q:?}"),
+                (Err(_), Err(_)) => {}
+                (e, a) => panic!("mismatch for {q:?}: expected={e:?}, actual={a:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn build_col_uid_index_matches_schema_column_index() {
+        use std::sync::Arc;
+
+        use tidb_expression::{Column, new_schema};
+
+        use super::build_col_uid_index;
+
+        let mk = |uid: i64, is_prefix: bool| {
+            Arc::new(Column {
+                unique_id: uid,
+                is_prefix,
+                ..Column::default()
+            })
+        };
+
+        type Case<'a> = (&'a str, Vec<Arc<Column>>, &'a [i64]);
+        let cases: &[Case<'_>] = &[
+            ("prefix_prefix", vec![mk(1, true), mk(1, true)], &[1, 99]),
+            (
+                "prefix_full_prefix",
+                vec![mk(2, true), mk(2, false), mk(2, true)],
+                &[2, 99],
+            ),
+            (
+                "full_prefix_full",
+                vec![mk(3, false), mk(3, true), mk(3, false)],
+                &[3, 99],
+            ),
+            (
+                "mixed_multi",
+                vec![
+                    mk(10, true),
+                    mk(20, false),
+                    mk(10, true),
+                    mk(30, true),
+                    mk(30, false),
+                    mk(30, true),
+                    mk(10, true),
+                ],
+                &[10, 20, 30, 40],
+            ),
+        ];
+
+        for (label, cols, queries) in cases {
+            let schema = new_schema(cols.clone());
+            let map = build_col_uid_index(&schema.columns);
+            for &uid in *queries {
+                let target = Column {
+                    unique_id: uid,
+                    ..Column::default()
+                };
+                let expected = schema.column_index(&target);
+                let actual = map.get(&uid).map_or(-1, |&i| i as isize);
+                assert_eq!(actual, expected, "case={label} uid={uid}");
+            }
+        }
+    }
+
+    #[test]
+    fn wide_projection_fast_and_slow_paths_match_visit_info_names_and_uids() {
+        use std::sync::Arc;
+
+        use tidb_base::Error;
+        use tidb_base::mysql::TypeLong;
+        use tidb_model::{ColumnInfo, StatePublic, TableInfo, ViewInfo};
+        use tidb_parser::auth::UserIdentity;
+        use tidb_parser::model::{AlgorithmUndefined, CIStr as MCIStr, SecurityDefiner};
+        use tidb_parser::types::FieldType;
+        use tidb_parser::{ParseOptions, parse};
+        use tidb_sessionctx::exprstatic as es;
+        use tidb_sessionctx::variable::session::SessionVars;
+
+        use crate::core::logical_plan_builder::{ResultSetRef, SelectFieldW};
+        use crate::core::plan_cache_utils::InfoSchemaLookup;
+        use crate::core::planbuilder::new_plan_builder;
+        use crate::core::preprocess::{
+            InfoSchemaHandle, PreprocessorReturn, preprocess, with_domain_info_schema,
+            with_preprocessor_return,
+        };
+        use crate::core::resolve::new_node_w;
+        use crate::planctx::PlanCtx;
+
+        const N: usize = 16;
+
+        #[derive(Clone)]
+        struct TestIS {
+            tbl: Arc<TableInfo>,
+            view: Arc<TableInfo>,
+        }
+        impl InfoSchemaLookup for TestIS {
+            fn table_by_name(
+                &self,
+                schema: &MCIStr,
+                table: &MCIStr,
+            ) -> Result<Arc<TableInfo>, Error> {
+                if schema.l == "test" {
+                    if table.l == "t" {
+                        return Ok(Arc::clone(&self.tbl));
+                    }
+                    if table.l == "v" {
+                        return Ok(Arc::clone(&self.view));
+                    }
+                }
+                Err(tidb_base::errors::new(format!(
+                    "table {}.{} not found",
+                    schema.o, table.o
+                )))
+            }
+            fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+                if id == self.tbl.id {
+                    Ok(Some(Arc::clone(&self.tbl)))
+                } else if id == self.view.id {
+                    Ok(Some(Arc::clone(&self.view)))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn schema_name_by_id(&self, _id: i64) -> Option<MCIStr> {
+                Some(MCIStr::new("test"))
+            }
+            fn schema_meta_version(&self) -> i64 {
+                1
+            }
+            fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+                Arc::new(self.clone())
+            }
+        }
+
+        let cols: Vec<Arc<ColumnInfo>> = (0..N)
+            .map(|i| {
+                let mut ft = FieldType::new(TypeLong);
+                ft.set_charset("binary");
+                ft.set_collate("binary");
+                Arc::new(ColumnInfo {
+                    id: (i + 1) as i64,
+                    name: MCIStr::new(&format!("c{i}")),
+                    offset: i as isize,
+                    field_type: ft,
+                    state: StatePublic,
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let col_list: String = (0..N)
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let paren_col_list: String = (0..N)
+            .map(|i| format!("(c{i})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let tbl = Arc::new(TableInfo {
+            id: 100,
+            dbid: 1,
+            name: MCIStr::new("t"),
+            columns: Some(cols.clone()),
+            pk_is_handle: false,
+            state: StatePublic,
+            version: 5,
+            max_column_id: N as i64,
+            ..Default::default()
+        });
+        let view = Arc::new(TableInfo {
+            id: 101,
+            dbid: 1,
+            name: MCIStr::new("v"),
+            columns: Some(cols),
+            state: StatePublic,
+            version: 5,
+            max_column_id: N as i64,
+            view: Some(Box::new(ViewInfo {
+                algorithm: AlgorithmUndefined,
+                definer: Some(Box::new(UserIdentity {
+                    username: "root".to_owned(),
+                    hostname: "%".to_owned(),
+                    ..Default::default()
+                })),
+                security: SecurityDefiner,
+                select_stmt: format!("SELECT {col_list} FROM `test`.`t`"),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let is = Arc::new(TestIS { tbl, view });
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct Snapshot {
+            visit_info: Vec<(u64, String, String, String, Option<String>, bool)>,
+            names: Vec<(String, String, String, String, String)>,
+            uids: Vec<i64>,
+        }
+
+        let run_sql = |sql: &str| -> Snapshot {
+            let mut vars = SessionVars::new(Box::new(StaticAcc(HashMap::new())));
+            vars.current_db = "test".to_owned();
+            vars.allow_write_row_id = true;
+            vars.user = Some(UserIdentity {
+                username: "u1".to_owned(),
+                hostname: "%".to_owned(),
+                ..Default::default()
+            });
+            let mut stmt = parse(sql, &ParseOptions::default())
+                .unwrap()
+                .stmts
+                .remove(0);
+            let mut nw = new_node_w(&mut stmt);
+            let (_, err) = preprocess(
+                &mut vars,
+                &mut nw,
+                vec![
+                    with_preprocessor_return(PreprocessorReturn {
+                        info_schema: Some(InfoSchemaHandle(is.snapshot())),
+                        ..Default::default()
+                    }),
+                    with_domain_info_schema(is.snapshot()),
+                ],
+            );
+            err.unwrap();
+            let expr_ctx = es::new_expr_context(Vec::new());
+            let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
+            ctx.has_dirty_content = Some(Arc::new(|_| false));
+            let mut builder = new_plan_builder(&[]);
+            builder.init(ctx.vars, Some(InfoSchemaHandle(is.snapshot())), None);
+            builder.resolve_ctx = Some(nw.get_resolve_context());
+            let plan_id = builder.build(&mut ctx, nw.node).unwrap();
+            let names = ctx
+                .arena
+                .get(plan_id)
+                .output_names(&ctx.arena)
+                .iter()
+                .map(|n| {
+                    (
+                        n.db_name.l.clone(),
+                        n.tbl_name.l.clone(),
+                        n.col_name.l.clone(),
+                        n.orig_tbl_name.l.clone(),
+                        n.orig_col_name.l.clone(),
+                    )
+                })
+                .collect();
+            let uids = ctx
+                .arena
+                .get(plan_id)
+                .schema(&ctx.arena)
+                .columns
+                .iter()
+                .map(|c| c.unique_id)
+                .collect();
+            let visit_info = builder
+                .get_visit_info()
+                .iter()
+                .map(|v| {
+                    (
+                        v.privilege,
+                        v.db.clone(),
+                        v.table.clone(),
+                        v.column.clone(),
+                        v.err.as_ref().map(ToString::to_string),
+                        v.table_read_check_only,
+                    )
+                })
+                .collect();
+            Snapshot {
+                visit_info,
+                names,
+                uids,
+            }
+        };
+
+        // 1. Explicit 16-column projection on a base table.
+        assert_eq!(
+            run_sql(&format!("SELECT {col_list} FROM t")),
+            run_sql(&format!("SELECT {paren_col_list} FROM t")),
+            "explicit column list fast vs slow mismatch"
+        );
+        // 2. View (16 columns).
+        assert_eq!(
+            run_sql(&format!("SELECT {col_list} FROM v")),
+            run_sql(&format!("SELECT {paren_col_list} FROM v")),
+            "view projection fast vs slow mismatch"
+        );
+        // 3. CTE (16 columns, verifies CTE visit-info skip).
+        assert_eq!(
+            run_sql(&format!(
+                "WITH cte AS (SELECT {col_list} FROM t) SELECT {col_list} FROM cte"
+            )),
+            run_sql(&format!(
+                "WITH cte AS (SELECT {col_list} FROM t) SELECT {paren_col_list} FROM cte"
+            )),
+            "CTE projection fast vs slow mismatch"
+        );
+        // 4. `_tidb_rowid` + 16 columns (verifies `rowid_orig_tbl` + `check_col = ""`).
+        assert_eq!(
+            run_sql(&format!("SELECT _tidb_rowid, {col_list} FROM t")),
+            run_sql(&format!("SELECT (_tidb_rowid), {paren_col_list} FROM t")),
+            "_tidb_rowid projection fast vs slow mismatch"
+        );
+        // 5. `SELECT *` (`ReportTableErrOption`): compare direct `SELECT *` (fast path) against
+        // `build_projection` on the same 16 parenthesized wildcard-unfolded fields (slow path).
+        let star_fast = run_sql("SELECT * FROM t");
+        let star_slow = {
+            let fast_sql = format!("SELECT {paren_col_list} FROM t");
+            let mut vars = SessionVars::new(Box::new(StaticAcc(HashMap::new())));
+            vars.current_db = "test".to_owned();
+            vars.user = Some(UserIdentity {
+                username: "u1".to_owned(),
+                hostname: "%".to_owned(),
+                ..Default::default()
+            });
+            let mut stmt = parse(&fast_sql, &ParseOptions::default())
+                .unwrap()
+                .stmts
+                .remove(0);
+            let mut nw = new_node_w(&mut stmt);
+            let (_, err) = preprocess(
+                &mut vars,
+                &mut nw,
+                vec![
+                    with_preprocessor_return(PreprocessorReturn {
+                        info_schema: Some(InfoSchemaHandle(is.snapshot())),
+                        ..Default::default()
+                    }),
+                    with_domain_info_schema(is.snapshot()),
+                ],
+            );
+            err.unwrap();
+            let expr_ctx = es::new_expr_context(Vec::new());
+            let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
+            ctx.has_dirty_content = Some(Arc::new(|_| false));
+            let mut builder = new_plan_builder(&[]);
+            builder.init(ctx.vars, Some(InfoSchemaHandle(is.snapshot())), None);
+            builder.resolve_ctx = Some(nw.get_resolve_context());
+            let tidb_parser::ast::Stmt::Select(sel) = &*nw.node else {
+                panic!("expected SELECT");
+            };
+            let p = builder
+                .build_result_set_node(
+                    &mut ctx,
+                    ResultSetRef::Join(sel.from.as_ref().unwrap().table_refs.as_ref()),
+                    false,
+                )
+                .unwrap();
+            let fields: Vec<SelectFieldW<'_>> = sel
+                .fields
+                .fields
+                .iter()
+                .map(|f| {
+                    let mut sf = SelectFieldW::of_ast(
+                        f,
+                        fast_sql.as_bytes(),
+                        tidb_parser::gocharset::encoding::Encoding::UTF8,
+                    );
+                    sf.is_unfold_from_wild_card = true;
+                    sf
+                })
+                .collect();
+            let (plan_id, _, _) = builder
+                .build_projection(&mut ctx, p, &fields, None, None, false, false)
+                .unwrap();
+            let names = ctx
+                .arena
+                .get(plan_id)
+                .output_names(&ctx.arena)
+                .iter()
+                .map(|n| {
+                    (
+                        n.db_name.l.clone(),
+                        n.tbl_name.l.clone(),
+                        n.col_name.l.clone(),
+                        n.orig_tbl_name.l.clone(),
+                        n.orig_col_name.l.clone(),
+                    )
+                })
+                .collect();
+            let uids = ctx
+                .arena
+                .get(plan_id)
+                .schema(&ctx.arena)
+                .columns
+                .iter()
+                .map(|c| c.unique_id)
+                .collect();
+            let visit_info = builder
+                .get_visit_info()
+                .iter()
+                .map(|v| {
+                    (
+                        v.privilege,
+                        v.db.clone(),
+                        v.table.clone(),
+                        v.column.clone(),
+                        v.err.as_ref().map(ToString::to_string),
+                        v.table_read_check_only,
+                    )
+                })
+                .collect();
+            Snapshot {
+                visit_info,
+                names,
+                uids,
+            }
+        };
+        assert_eq!(star_fast, star_slow, "SELECT * fast vs slow mismatch");
     }
 }
