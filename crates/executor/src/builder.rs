@@ -1739,7 +1739,7 @@ impl ExecutorBuilder {
         )))
     }
 
-    // go: executorBuilder.buildSQLBindExec L2 (OpReloadBindings in S3; Create/Drop/Set/Flush/Capture/Evolve in S5/S6)
+    // go: executorBuilder.buildSQLBindExec L1
     fn build_sql_bind_exec(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -1756,7 +1756,9 @@ impl ExecutorBuilder {
         );
         Some(Box::new(crate::bind::SQLBindExec::new(
             base,
+            v.is_global,
             v.sql_bind_op,
+            v.details.clone(),
             domain,
         )))
     }

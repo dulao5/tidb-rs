@@ -170,9 +170,13 @@ fn string_ctx(out: &mut String, s: &str, raw: bool) {
 
 /// `ctx.WriteKeyWord`.
 // go-dup: second translation of RestoreCtx.WriteKeyWord (the canonical go: is in crates/parser/src/types/field_type.rs); to dedupe
-// go: pkg/parser/format/format.go RestoreCtx.WriteKeyWord L2 (DefaultRestoreFlags only)
+// go: pkg/parser/format/format.go RestoreCtx.WriteKeyWord L2 (DefaultRestoreFlags upper-cases; util/parser defaultRestoreFlag preserves original case)
 fn keyword(out: &mut String, s: &str) {
-    out.push_str(&s.to_uppercase());
+    if in_binding_restore_mode() {
+        out.push_str(s);
+    } else {
+        out.push_str(&s.to_uppercase());
+    }
 }
 
 /// `ctx.WriteKeyWord` with either `DefaultRestoreFlags` (`raw = false`) or `flags = 0` (`raw = true`).
@@ -487,7 +491,11 @@ impl Expr {
                 b.r.restore_ctx(out, raw)
             }
             Expr::Unary(u) => {
-                out.push_str(u.op.literal().0);
+                if u.op == Op::Not {
+                    keyword_ctx(out, "not ", raw);
+                } else {
+                    out.push_str(u.op.literal().0);
+                }
                 u.v.restore_ctx(out, raw)
             }
             Expr::FuncCall(f) => f.restore_ctx(out, raw),
@@ -957,6 +965,9 @@ impl Stmt {
             Stmt::CreateIndex(c) => c.restore(out),
             Stmt::DropIndex(d) => d.restore(out),
             Stmt::Admin(a) => a.restore(out),
+            Stmt::CreateBinding(c) => c.restore(out),
+            Stmt::DropBinding(d) => d.restore(out),
+            Stmt::SetBinding(s) => s.restore(out),
             Stmt::Trace(t) => t.restore(out),
             Stmt::Unported(n) => Err(format!("unported stmt {}", n.kind)),
         }
@@ -1025,7 +1036,104 @@ impl AdminStmt {
                 }
             }
             AdminStmtType::AdminShowBDRRole => out.push_str("SHOW BDR ROLE"),
+            AdminStmtType::AdminFlushBindings => out.push_str("FLUSH BINDINGS"),
+            AdminStmtType::AdminCaptureBindings => out.push_str("CAPTURE BINDINGS"),
+            AdminStmtType::AdminEvolveBindings => out.push_str("EVOLVE BINDINGS"),
             AdminStmtType::AdminReloadBindings => out.push_str("RELOAD BINDINGS"),
+        }
+        Ok(())
+    }
+}
+
+impl StringOrUserVar {
+    // go: pkg/parser/ast/misc.go StringOrUserVar.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        if !self.string_lit.is_empty() {
+            string(out, &self.string_lit);
+        }
+        if let Some(uv) = &self.user_var {
+            uv.restore_ctx(out, false)?;
+        }
+        Ok(())
+    }
+}
+
+impl CreateBindingStmt {
+    // go: pkg/parser/ast/misc.go CreateBindingStmt.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("CREATE ");
+        if self.global_scope {
+            out.push_str("GLOBAL ");
+        } else {
+            out.push_str("SESSION ");
+        }
+        if let Some(origin) = self.effective_origin() {
+            out.push_str("BINDING FOR ");
+            origin.restore(out)?;
+            out.push_str(" USING ");
+            if let Some(hinted) = &self.hinted_node {
+                hinted.restore(out)?;
+            }
+        } else {
+            out.push_str("BINDING FROM HISTORY USING PLAN DIGEST ");
+            for (i, v) in self.plan_digests.iter().enumerate() {
+                if i != 0 {
+                    out.push_str(", ");
+                }
+                v.restore(out)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DropBindingStmt {
+    // go: pkg/parser/ast/misc.go DropBindingStmt.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("DROP ");
+        if self.global_scope {
+            out.push_str("GLOBAL ");
+        } else {
+            out.push_str("SESSION ");
+        }
+        out.push_str("BINDING FOR ");
+        if let Some(origin) = &self.origin_node {
+            origin.restore(out)?;
+            if let Some(hinted) = &self.hinted_node {
+                out.push_str(" USING ");
+                hinted.restore(out)?;
+            }
+        } else {
+            out.push_str("SQL DIGEST ");
+            for (i, v) in self.sql_digests.iter().enumerate() {
+                if i != 0 {
+                    out.push_str(", ");
+                }
+                v.restore(out)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SetBindingStmt {
+    // go: pkg/parser/ast/misc.go SetBindingStmt.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("SET BINDING ");
+        match self.binding_status_type {
+            BindingStatusType::Enabled => out.push_str("ENABLED "),
+            BindingStatusType::Disabled => out.push_str("DISABLED "),
+        }
+        out.push_str("FOR ");
+        if let Some(origin) = &self.origin_node {
+            origin.restore(out)?;
+            if let Some(hinted) = &self.hinted_node {
+                out.push_str(" USING ");
+                hinted.restore(out)?;
+            }
+        } else {
+            out.push_str("SQL DIGEST ");
+            string(out, &self.sql_digest);
         }
         Ok(())
     }
@@ -1861,11 +1969,17 @@ impl SelectStmt {
         };
         if !hints.is_empty() {
             out.push_str("/*+ ");
+            let binding_mode = in_binding_restore_mode();
+            let without_schema = binding_without_schema_name();
             for (i, h) in hints.iter().enumerate() {
                 if i != 0 {
                     out.push(' ');
                 }
-                h.restore(out);
+                if binding_mode {
+                    h.restore_for_binding(out, without_schema);
+                } else {
+                    h.restore(out);
+                }
             }
             out.push_str("*/ ");
         }
@@ -2502,28 +2616,34 @@ impl SelectLockInfo {
         match self.lock_type {
             L::None => {}
             L::ForUpdateNoWait | L::ForShareNoWait => {
-                out.push_str(if self.lock_type == L::ForUpdateNoWait {
-                    "FOR UPDATE"
-                } else {
-                    "FOR SHARE"
-                });
+                keyword(
+                    out,
+                    if self.lock_type == L::ForUpdateNoWait {
+                        "for update"
+                    } else {
+                        "for share"
+                    },
+                );
                 of_tables(out)?;
-                out.push_str(" NOWAIT");
+                keyword(out, " nowait");
             }
             L::ForUpdateWaitN => {
-                out.push_str("FOR UPDATE");
+                keyword(out, "for update");
                 of_tables(out)?;
-                out.push_str(" WAIT");
+                keyword(out, " wait");
                 out.push_str(&format!(" {}", self.wait_sec));
             }
             L::ForUpdateSkipLocked | L::ForShareSkipLocked => {
-                out.push_str(if self.lock_type == L::ForUpdateSkipLocked {
-                    "FOR UPDATE"
-                } else {
-                    "FOR SHARE"
-                });
+                keyword(
+                    out,
+                    if self.lock_type == L::ForUpdateSkipLocked {
+                        "for update"
+                    } else {
+                        "for share"
+                    },
+                );
                 of_tables(out)?;
-                out.push_str(" SKIP LOCKED");
+                keyword(out, " skip locked");
             }
             // Go: the `default` branch.
             L::ForUpdate | L::ForShare => {

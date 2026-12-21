@@ -226,6 +226,12 @@ pub trait Executor: Send {
     fn is_sql_bind(&self) -> bool {
         false
     }
+    /// Go's type assertion `e.(*SQLBindExec)` (`M-IFACE`): `SQLBindExec` returns itself so
+    /// `ExecStmt::handle_no_delay_executor` passes `&mut dyn SessionContext`.
+    // glue: M-IFACE (type assertion to *SQLBindExec)
+    fn as_sql_bind_mut(&mut self) -> Option<&mut crate::bind::SQLBindExec> {
+        None
+    }
     /// Go's type assertions `e.(*aggregate.HashAggExec)` / `e.(*aggregate.StreamAggExec)` in
     /// `aggExecutorTreeInputEmpty` (`M-IFACE`, D12.6): an aggregation executor returns its
     /// `IsChildReturnEmpty`.

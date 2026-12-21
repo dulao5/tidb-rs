@@ -762,8 +762,8 @@ StatsType -> u8:
   | correlation { ph("StatsType#2", $span, vec![]) }
   ;
 BindingStatusType -> BindingStatusType:
-    enabled { ph("BindingStatusType#0", $span, vec![]) }
-  | disabled { ph("BindingStatusType#1", $span, vec![]) }
+    enabled { BindingStatusType::Enabled }
+  | disabled { BindingStatusType::Disabled }
   ;
 CreateStatisticsStmt -> Stmt:
     create statistics IfNotExists Identifier '(' StatsType ')' on TableName '(' ColumnNameList ')' { ph("CreateStatisticsStmt#0", $span, vec![Box::new($3) as Item, Box::new($4) as Item, Box::new($6) as Item, Box::new($9) as Item, Box::new($11) as Item]) }
@@ -3789,9 +3789,9 @@ AdminStmt -> Stmt:
   | admin plugins disable PluginNameList { ph("AdminStmt#19", $span, vec![Box::new($4) as Item]) }
   | admin cleanup tableKwd lock TableNameList { ph("AdminStmt#20", $span, vec![Box::new($5) as Item]) }
   | admin repair tableKwd TableName CreateTableStmt { ph("AdminStmt#21", $span, vec![Box::new($4) as Item, Box::new($5) as Item]) }
-  | admin flush bindings { ph("AdminStmt#22", $span, vec![]) }
-  | admin capture bindings { ph("AdminStmt#23", $span, vec![]) }
-  | admin evolve bindings { ph("AdminStmt#24", $span, vec![]) }
+  | admin flush bindings { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminFlushBindings, ..Default::default() })) }
+  | admin capture bindings { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminCaptureBindings, ..Default::default() })) }
+  | admin evolve bindings { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminEvolveBindings, ..Default::default() })) }
   | admin reload bindings { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminReloadBindings, ..Default::default() })) }
   | admin reload statsExtended { ph("AdminStmt#26", $span, vec![]) }
   | admin reload statistics { ph("AdminStmt#27", $span, vec![]) }
@@ -4662,27 +4662,27 @@ BindableStmt -> Stmt:
   | ReplaceIntoStmt { $1 }
   ;
 CreateBindingStmt -> Stmt:
-    create GlobalScope binding forKwd BindableStmt using BindableStmt { ph("CreateBindingStmt#0", $span, vec![Box::new($2) as Item, Box::new($5) as Item, Box::new($7) as Item]) }
-  | create GlobalScope binding using BindableStmt { ph("CreateBindingStmt#1", $span, vec![Box::new($2) as Item, Box::new($5) as Item]) }
-  | create GlobalScope binding from history using plan digest StringLitOrUserVariableList { ph("CreateBindingStmt#2", $span, vec![Box::new($2) as Item, Box::new($9) as Item]) }
+    create GlobalScope binding forKwd BindableStmt using BindableStmt { Stmt::CreateBinding(Box::new(CreateBindingStmt { global_scope: $2, origin_node: Some(Box::new($5)), origin_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$4).end(), tok_span(&$6).start()))).trim().to_owned(), hinted_node: Some(Box::new($7)), hinted_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$6).end(), $span.end()))).trim().to_owned(), plan_digests: Vec::new() })) }
+  | create GlobalScope binding using BindableStmt { Stmt::CreateBinding(Box::new(CreateBindingStmt { global_scope: $2, origin_node: None, origin_text: String::new(), hinted_node: Some(Box::new($5)), hinted_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$4).end(), $span.end()))).trim().to_owned(), plan_digests: Vec::new() })) }
+  | create GlobalScope binding from history using plan digest StringLitOrUserVariableList { Stmt::CreateBinding(Box::new(CreateBindingStmt { global_scope: $2, origin_node: None, origin_text: String::new(), hinted_node: None, hinted_text: String::new(), plan_digests: $9 })) }
   ;
 StringLitOrUserVariableList -> Vec<StringOrUserVar>:
-    StringLitOrUserVariable { ph("StringLitOrUserVariableList#0", $span, vec![Box::new($1) as Item]) }
-  | StringLitOrUserVariableList ',' StringLitOrUserVariable { ph("StringLitOrUserVariableList#1", $span, vec![Box::new($1) as Item, Box::new($3) as Item]) }
+    StringLitOrUserVariable { vec![*$1] }
+  | StringLitOrUserVariableList ',' StringLitOrUserVariable { let mut v = $1; v.push(*$3); v }
   ;
 StringLitOrUserVariable -> Box<StringOrUserVar>:
-    stringLit { ph("StringLitOrUserVariable#0", $span, vec![]) }
-  | UserVariable { ph("StringLitOrUserVariable#1", $span, vec![Box::new($1) as Item]) }
+    stringLit { Box::new(StringOrUserVar { string_lit: tok_text($lexer, &$1), user_var: None }) }
+  | UserVariable { match $1 { Expr::Variable(v) => Box::new(StringOrUserVar { string_lit: String::new(), user_var: Some(v) }), _ => Box::new(StringOrUserVar::default()) } }
   ;
 DropBindingStmt -> Stmt:
-    drop GlobalScope binding forKwd BindableStmt { ph("DropBindingStmt#0", $span, vec![Box::new($2) as Item, Box::new($5) as Item]) }
-  | drop GlobalScope binding forKwd BindableStmt using BindableStmt { ph("DropBindingStmt#1", $span, vec![Box::new($2) as Item, Box::new($5) as Item, Box::new($7) as Item]) }
-  | drop GlobalScope binding forKwd sql digest StringLitOrUserVariableList { ph("DropBindingStmt#2", $span, vec![Box::new($2) as Item, Box::new($7) as Item]) }
+    drop GlobalScope binding forKwd BindableStmt { Stmt::DropBinding(Box::new(DropBindingStmt { global_scope: $2, origin_node: Some(Box::new($5)), origin_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$4).end(), $span.end()))).trim().to_owned(), hinted_node: None, hinted_text: String::new(), sql_digests: Vec::new() })) }
+  | drop GlobalScope binding forKwd BindableStmt using BindableStmt { Stmt::DropBinding(Box::new(DropBindingStmt { global_scope: $2, origin_node: Some(Box::new($5)), origin_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$4).end(), tok_span(&$6).start()))).trim().to_owned(), hinted_node: Some(Box::new($7)), hinted_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$6).end(), $span.end()))).trim().to_owned(), sql_digests: Vec::new() })) }
+  | drop GlobalScope binding forKwd sql digest StringLitOrUserVariableList { Stmt::DropBinding(Box::new(DropBindingStmt { global_scope: $2, origin_node: None, origin_text: String::new(), hinted_node: None, hinted_text: String::new(), sql_digests: $7 })) }
   ;
 SetBindingStmt -> Stmt:
-    set binding BindingStatusType forKwd BindableStmt { ph("SetBindingStmt#0", $span, vec![Box::new($3) as Item, Box::new($5) as Item]) }
-  | set binding BindingStatusType forKwd BindableStmt using BindableStmt { ph("SetBindingStmt#1", $span, vec![Box::new($3) as Item, Box::new($5) as Item, Box::new($7) as Item]) }
-  | set binding BindingStatusType forKwd sql digest stringLit { ph("SetBindingStmt#2", $span, vec![Box::new($3) as Item]) }
+    set binding BindingStatusType forKwd BindableStmt { Stmt::SetBinding(Box::new(SetBindingStmt { binding_status_type: $3, origin_node: Some(Box::new($5)), origin_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$4).end(), $span.end()))).trim().to_owned(), hinted_node: None, hinted_text: String::new(), sql_digest: String::new() })) }
+  | set binding BindingStatusType forKwd BindableStmt using BindableStmt { Stmt::SetBinding(Box::new(SetBindingStmt { binding_status_type: $3, origin_node: Some(Box::new($5)), origin_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$4).end(), tok_span(&$6).start()))).trim().to_owned(), hinted_node: Some(Box::new($7)), hinted_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$6).end(), $span.end()))).trim().to_owned(), sql_digest: String::new() })) }
+  | set binding BindingStatusType forKwd sql digest stringLit { Stmt::SetBinding(Box::new(SetBindingStmt { binding_status_type: $3, origin_node: None, origin_text: String::new(), hinted_node: None, hinted_text: String::new(), sql_digest: tok_text($lexer, &$7) })) }
   ;
 RecommendIndexStmt -> Stmt:
     recommend index run forKwd stringLit RecommendIndexOptionListOpt { ph("RecommendIndexStmt#0", $span, vec![Box::new($6) as Item]) }

@@ -313,7 +313,7 @@ pub(super) fn admin_precheck(
     admin: &tidb_parser::ast::AdminStmt,
     allow_params: bool,
 ) -> Result<(), Reject> {
-    if allow_params {
+    if allow_params || admin.tp == tidb_parser::ast::AdminStmtType::AdminCaptureBindings {
         return Err(Reject::reason(super::Reason::Kind));
     }
     if let Some(w) = &admin.where_ {
@@ -399,6 +399,9 @@ pub(super) fn check_prepared_inner_stmt(stmt: &Stmt, current_db: &str) -> Result
         Stmt::Set(set) => set_precheck(set, true),
         Stmt::Show(show) => show_precheck(show, true, current_db),
         Stmt::Admin(admin) => admin_precheck(admin, true),
+        Stmt::CreateBinding(_) | Stmt::DropBinding(_) | Stmt::SetBinding(_) => {
+            Err(Reject::reason(super::Reason::Kind))
+        }
         Stmt::Explain(ex) => check_prepared_inner_stmt(&ex.stmt, current_db),
         Stmt::Trace(tr) => check_prepared_inner_stmt(&tr.stmt, current_db),
         _ => Ok(()),

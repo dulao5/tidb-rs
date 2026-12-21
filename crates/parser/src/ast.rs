@@ -525,8 +525,14 @@ pub fn get_stmt_label(stmt_node: &Stmt) -> Option<&'static str> {
         Stmt::Use(_) => "Use",
         Stmt::CreateIndex(_) => "CreateIndex",
         Stmt::DropIndex(_) => "DropIndex",
+        Stmt::CreateBinding(_) => "CreateBinding",
+        Stmt::DropBinding(_) => "DropBinding",
         Stmt::Trace(_) => "Trace",
-        Stmt::SetOpr(_) | Stmt::SetSessionStates(_) | Stmt::Kill(_) | Stmt::Admin(_) => "other",
+        Stmt::SetOpr(_)
+        | Stmt::SetSessionStates(_)
+        | Stmt::Kill(_)
+        | Stmt::Admin(_)
+        | Stmt::SetBinding(_) => "other",
         Stmt::Unported(_) => return None,
     })
 }
@@ -929,15 +935,21 @@ pub enum Stmt {
     CreateIndex(Box<CreateIndexStmt>),
     /// `DropIndexStmt` (`DROP [HYPO] INDEX [IF EXISTS] ... ON ...`).
     DropIndex(Box<DropIndexStmt>),
-    /// `AdminStmt` (read-only `ADMIN SHOW DDL / DDL JOBS / DDL JOB QUERIES / BDR ROLE`;
-    /// write/other `ADMIN` forms remain `Stmt::Unported`).
+    /// `AdminStmt` (read-only `ADMIN SHOW` + binding `ADMIN FLUSH/CAPTURE/EVOLVE/RELOAD BINDINGS`;
+    /// other `ADMIN` forms remain `Stmt::Unported`).
     Admin(Box<AdminStmt>),
+    /// `CreateBindingStmt` (`CREATE [GLOBAL|SESSION] BINDING ...`).
+    CreateBinding(Box<CreateBindingStmt>),
+    /// `DropBindingStmt` (`DROP [GLOBAL|SESSION] BINDING ...`).
+    DropBinding(Box<DropBindingStmt>),
+    /// `SetBindingStmt` (`SET BINDING [ENABLED|DISABLED] FOR ...`).
+    SetBinding(Box<SetBindingStmt>),
     /// `TraceStmt` (`TRACE [FORMAT = <fmt>] <stmt>` / `TRACE PLAN [TARGET = <target>] <stmt>`).
     Trace(Box<TraceStmt>),
     Unported(Box<Node>),
 }
 
-/// `ast.AdminStmtType` (`pkg/parser/ast/misc.go:2463`, read-only `ADMIN SHOW` + binding reload subset).
+/// `ast.AdminStmtType` (`pkg/parser/ast/misc.go:2463`, `ADMIN SHOW` + binding admin subset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AdminStmtType {
     #[default]
@@ -947,7 +959,82 @@ pub enum AdminStmtType {
     AdminShowDDLJobQueriesWithRange,
     AdminShowSlow,
     AdminShowBDRRole,
+    AdminFlushBindings,
+    AdminCaptureBindings,
+    AdminEvolveBindings,
     AdminReloadBindings,
+}
+
+/// `ast.BindingStatusType` (`pkg/parser/ast/misc.go:2243`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BindingStatusType {
+    #[default]
+    Enabled,
+    Disabled,
+}
+
+/// `ast.StringOrUserVar` (`pkg/parser/ast/misc.go:1994`).
+#[derive(Debug, Default)]
+pub struct StringOrUserVar {
+    pub string_lit: String,
+    pub user_var: Option<Box<VariableExpr>>,
+}
+
+/// `ast.CreateBindingStmt` (`pkg/parser/ast/misc.go:2100`).
+///
+/// For the shorthand `CREATE [GLOBAL|SESSION] BINDING USING <stmt>`, `origin_node` is `None` and
+/// `hinted_node` serves as both origin and hinted statement (matching Go `OriginNode = HintedNode`
+/// without cloning `Stmt`). For `FROM HISTORY USING PLAN DIGEST ...`, both `origin_node` and
+/// `hinted_node` are `None` and `plan_digests` is populated.
+#[derive(Debug, Default)]
+pub struct CreateBindingStmt {
+    pub global_scope: bool,
+    pub origin_node: Option<Box<Stmt>>,
+    pub origin_text: String,
+    pub hinted_node: Option<Box<Stmt>>,
+    pub hinted_text: String,
+    pub plan_digests: Vec<StringOrUserVar>,
+}
+
+impl CreateBindingStmt {
+    /// Returns the effective origin statement (`origin_node` if present, else `hinted_node` for
+    /// `CREATE BINDING USING <stmt>`).
+    // glue: Go OriginNode pointer aliasing HintedNode in CREATE BINDING USING <stmt>
+    pub fn effective_origin(&self) -> Option<&Stmt> {
+        self.origin_node.as_deref().or(self.hinted_node.as_deref())
+    }
+
+    /// Returns the effective origin SQL text.
+    // glue: Go OriginNode.Text() accessor
+    pub fn effective_origin_text(&self) -> &str {
+        if self.origin_node.is_some() {
+            &self.origin_text
+        } else {
+            &self.hinted_text
+        }
+    }
+}
+
+/// `ast.DropBindingStmt` (`pkg/parser/ast/misc.go:2169`).
+#[derive(Debug, Default)]
+pub struct DropBindingStmt {
+    pub global_scope: bool,
+    pub origin_node: Option<Box<Stmt>>,
+    pub origin_text: String,
+    pub hinted_node: Option<Box<Stmt>>,
+    pub hinted_text: String,
+    pub sql_digests: Vec<StringOrUserVar>,
+}
+
+/// `ast.SetBindingStmt` (`pkg/parser/ast/misc.go:2252`).
+#[derive(Debug, Default)]
+pub struct SetBindingStmt {
+    pub binding_status_type: BindingStatusType,
+    pub origin_node: Option<Box<Stmt>>,
+    pub origin_text: String,
+    pub hinted_node: Option<Box<Stmt>>,
+    pub hinted_text: String,
+    pub sql_digest: String,
 }
 
 /// `ast.ShowSlowType` (`pkg/parser/ast/misc.go:2523`).

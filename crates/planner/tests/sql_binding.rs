@@ -98,7 +98,8 @@ impl InfoSchemaLookup for MockIS {
             .get(&(schema.l.clone(), table.l.clone()))
             .map(Arc::clone)
             .ok_or_else(|| {
-                tidb_base::errors::new(format!("table {}.{} not found", schema.o, table.o))
+                tidb_infoschema::error::ErrTableNotExists
+                    .gen_with_stack_by_args(tidb_base::go_args![schema.o.clone(), table.o.clone()])
             })
     }
     fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
@@ -1521,5 +1522,389 @@ fn invalid_global_binding_plan_failure_stays_in_memory_without_queueing_delete()
         dom.invalid_queued.load(Ordering::SeqCst),
         0,
         "Rust-side planning failure must NOT queue persistent deletion to mysql.bind_info (#1406)"
+    );
+}
+
+#[test]
+fn d132_s5_erase_last_semicolon_and_check_bind_grammar() {
+    use tidb_model::TempTableLocal;
+    use tidb_planner::core::preprocess::erase_last_semicolon;
+
+    // 1. `erase_last_semicolon` strips only a trailing semicolon (matching Go `EraseLastSemicolon`).
+    let mut s = "SELECT * FROM t1;".to_owned();
+    erase_last_semicolon(&mut s);
+    assert_eq!(s, "SELECT * FROM t1");
+    let mut s2 = "SELECT * FROM t1".to_owned();
+    erase_last_semicolon(&mut s2);
+    assert_eq!(s2, "SELECT * FROM t1");
+    let mut s3 = "SELECT ';' FROM t1;;".to_owned();
+    erase_last_semicolon(&mut s3);
+    assert_eq!(s3, "SELECT ';' FROM t1;");
+
+    let is = MockIS::new();
+    let run_preprocess = |sql: &str, is_ref: &MockIS| -> Result<(), tidb_base::Error> {
+        use tidb_planner::core::preprocess::{
+            InfoSchemaHandle, PreprocessorReturn, preprocess, with_preprocessor_return,
+        };
+        let mut vars = make_vars("test");
+        let mut stmt = parse(sql, &ParseOptions::default())
+            .unwrap()
+            .stmts
+            .pop()
+            .unwrap();
+        let mut node = new_node_w(&mut stmt);
+        let ret = PreprocessorReturn {
+            info_schema: Some(InfoSchemaHandle(is_ref.snapshot())),
+            ..Default::default()
+        };
+        preprocess(&mut vars, &mut node, vec![with_preprocessor_return(ret)]).1
+    };
+
+    // 2. Valid SELECT binding passes `check_bind_grammar`.
+    run_preprocess(
+        "CREATE SESSION BINDING FOR SELECT * FROM t1 WHERE a = 1 USING SELECT /*+ USE_INDEX(t1, idx_a) */ * FROM t1 WHERE a = 1",
+        &is,
+    )
+    .expect("valid SELECT binding must pass preprocess");
+
+    // 3. Different query types (SELECT vs SetOpr) fail with Go's exact message.
+    let err = run_preprocess(
+        "CREATE SESSION BINDING FOR SELECT * FROM t1 USING SELECT * FROM t1 UNION SELECT * FROM t1",
+        &is,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("hinted sql and original sql have different query types"),
+        "unexpected error: {err}"
+    );
+
+    // 4. Hint-stripped SQL mismatch fails with Go's exact message.
+    let err = run_preprocess(
+        "CREATE SESSION BINDING FOR SELECT * FROM t1 WHERE a = 1 USING SELECT * FROM t1 WHERE b = 1",
+        &is,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("hinted sql and origin sql don't match when hinted sql erase the hint info"),
+        "unexpected error: {err}"
+    );
+
+    // 5. Temporary table rejected with `ErrOptOnTemporaryTable`.
+    let mut temp_tbl = (*is
+        .tables
+        .get(&("test".into(), "t1".into()))
+        .unwrap()
+        .clone())
+    .clone();
+    temp_tbl.temp_table_type = TempTableLocal;
+    let mut temp_is = MockIS::new();
+    temp_is
+        .tables
+        .insert(("test".into(), "t1".into()), Arc::new(temp_tbl));
+    let err = run_preprocess(
+        "CREATE SESSION BINDING FOR SELECT * FROM t1 USING SELECT * FROM t1",
+        &temp_is,
+    )
+    .unwrap_err();
+    assert!(
+        tidb_base::dbterror::plannererrors::ErrOptOnTemporaryTable.equal(&err),
+        "expected ErrOptOnTemporaryTable, got {err}"
+    );
+
+    // 6. Dropped/nonexistent table is allowed in `DROP BINDING FOR ...` (`preprocess.go:585`).
+    run_preprocess(
+        "DROP GLOBAL BINDING FOR SELECT * FROM dropped_tbl USING SELECT * FROM dropped_tbl",
+        &is,
+    )
+    .expect("DROP BINDING for dropped table must pass preprocess");
+
+    // 7. DML binding fails closed with `blocked-by:D09.15`.
+    let err = run_preprocess(
+        "CREATE GLOBAL BINDING FOR UPDATE t1 SET b = 1 WHERE a = 1 USING UPDATE t1 SET b = 1 WHERE a = 1",
+        &is,
+    )
+    .unwrap_err();
+    assert_eq!(blocked_by(&err), Some("D09.15"), "unexpected error: {err}");
+}
+
+#[test]
+fn d132_s5_binding_ddl_plan_privs_hints_digests_and_admin_evolve() {
+    use tidb_planner::core::common_plans::{SQLBindOpType, SQLBindPlan};
+    use tidb_planner::core::planbuilder::check_hinted_sql;
+    use tidb_planner::optimize::OptimizedPlan;
+    use tidb_privilege::{Handle as PrivHandle, MySQLPrivilege, UserPrivileges, UserRecord};
+
+    let is = MockIS::new();
+    let dom = MockBindingsDomain::from_specs(&[]);
+
+    let mut snap = MySQLPrivilege::new();
+    snap.add_user(UserRecord::new(
+        "%",
+        "unpriv",
+        tidb_base::mysql::PrivilegeType(0),
+    ));
+    snap.add_user(UserRecord::new(
+        "%",
+        "root",
+        tidb_base::mysql::SuperPriv | tidb_base::mysql::SelectPriv,
+    ));
+    let priv_handle = Arc::new(PrivHandle::new(snap));
+    let pm_unpriv: Arc<dyn tidb_privilege::PrivilegeManager> =
+        Arc::new(UserPrivileges::new("unpriv", "%", Arc::clone(&priv_handle)));
+    let pm_root: Arc<dyn tidb_privilege::PrivilegeManager> =
+        Arc::new(UserPrivileges::new("root", "%", priv_handle));
+
+    // 1. `check_hinted_sql`: no hint OK, valid hint OK, totally-invalid hint escalates to error.
+    check_hinted_sql("SELECT * FROM t1", "utf8mb4", "utf8mb4_bin", "test")
+        .expect("hintless SQL must pass check_hinted_sql");
+    check_hinted_sql(
+        "SELECT /*+ use_index(t1, idx_a) */ * FROM t1",
+        "utf8mb4",
+        "utf8mb4_bin",
+        "test",
+    )
+    .expect("valid hint must pass check_hinted_sql");
+    let err = check_hinted_sql(
+        "SELECT /*+ non_exist_hint() */ * FROM t1",
+        "utf8mb4",
+        "utf8mb4_bin",
+        "test",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("non_exist_hint") || err.to_string().contains("syntax"),
+        "expected invalid hint warning escalated to error, got {err}"
+    );
+
+    let plan_sql = |sql: &str,
+                    as_root: bool,
+                    setup: &dyn Fn(&mut tidb_sessionctx::variable::session::SessionVars)|
+     -> Result<tidb_planner::PhysicalPlanRef, tidb_base::Error> {
+        let mut vars = make_vars("test");
+        vars.user = Some(tidb_parser::auth::UserIdentity {
+            username: if as_root { "root" } else { "unpriv" }.to_owned(),
+            hostname: "%".to_owned(),
+            ..Default::default()
+        });
+        setup(&mut vars);
+        let mut stmt = parse(sql, &ParseOptions::default())
+            .unwrap()
+            .stmts
+            .pop()
+            .unwrap();
+        let mut node = new_node_w(&mut stmt);
+        let ret = tidb_planner::core::preprocess::PreprocessorReturn {
+            info_schema: Some(tidb_planner::core::preprocess::InfoSchemaHandle(
+                is.snapshot(),
+            )),
+            ..Default::default()
+        };
+        let (_, pp_res) = tidb_planner::core::preprocess::preprocess(
+            &mut vars,
+            &mut node,
+            vec![tidb_planner::core::preprocess::with_preprocessor_return(
+                ret,
+            )],
+        );
+        pp_res?;
+        let mut ctx = make_plan_ctx(&mut vars, Arc::clone(&dom) as Arc<dyn DomainAccessor>);
+        ctx.privilege_manager = Some(if as_root {
+            Arc::clone(&pm_root)
+        } else {
+            Arc::clone(&pm_unpriv)
+        });
+        let (opt_plan, _) = optimize_stmt(&mut ctx, &mut node, &is, None)?;
+        match opt_plan {
+            OptimizedPlan::Physical(p) => Ok(p),
+            _ => panic!("expected Physical SQLBindPlan for `{sql}`"),
+        }
+    };
+
+    // 2. CREATE / DROP / SET require `SuperPriv` (rejected for unpriv, allowed for root).
+    for (sql, want_op, want_global) in [
+        (
+            "CREATE GLOBAL BINDING FOR SELECT * FROM t1 WHERE a = 1 USING SELECT /*+ use_index(t1, idx_a) */ * FROM t1 WHERE a = 1",
+            SQLBindOpType::OpSQLBindCreate,
+            true,
+        ),
+        (
+            "CREATE SESSION BINDING USING SELECT * FROM t1 WHERE a = 1",
+            SQLBindOpType::OpSQLBindCreate,
+            false,
+        ),
+        (
+            "DROP GLOBAL BINDING FOR SELECT * FROM t1 WHERE a = 1",
+            SQLBindOpType::OpSQLBindDrop,
+            true,
+        ),
+        (
+            "DROP SESSION BINDING FOR SQL DIGEST 'd1, d2'",
+            SQLBindOpType::OpSQLBindDropByDigest,
+            false,
+        ),
+        (
+            "SET BINDING DISABLED FOR SELECT * FROM t1 WHERE a = 1",
+            SQLBindOpType::OpSetBindingStatus,
+            true,
+        ),
+        (
+            "SET BINDING ENABLED FOR SQL DIGEST 'deadbeef'",
+            SQLBindOpType::OpSetBindingStatusByDigest,
+            true,
+        ),
+    ] {
+        let err = plan_sql(sql, false, &|_| {})
+            .err()
+            .unwrap_or_else(|| panic!("`{sql}` must be rejected without SuperPriv"));
+        assert!(
+            err.to_string().contains("privilege check for 'Super'")
+                || err.to_string().contains("Access denied"),
+            "unexpected unpriv error for `{sql}`: {err}"
+        );
+
+        let plan =
+            plan_sql(sql, true, &|_| {}).unwrap_or_else(|e| panic!("root `{sql}` failed: {e}"));
+        let bp = plan
+            .as_any()
+            .downcast_ref::<SQLBindPlan>()
+            .expect("SQLBindPlan");
+        assert_eq!(bp.sql_bind_op, want_op, "{sql}");
+        assert_eq!(bp.is_global, want_global, "{sql}");
+    }
+
+    // 3. ADMIN FLUSH / CAPTURE / RELOAD require NO `SuperPriv` (succeed for unpriv).
+    for (sql, want_op) in [
+        ("ADMIN FLUSH BINDINGS", SQLBindOpType::OpFlushBindings),
+        ("ADMIN CAPTURE BINDINGS", SQLBindOpType::OpCaptureBindings),
+        ("ADMIN RELOAD BINDINGS", SQLBindOpType::OpReloadBindings),
+    ] {
+        let plan =
+            plan_sql(sql, false, &|_| {}).unwrap_or_else(|e| panic!("unpriv `{sql}` failed: {e}"));
+        let bp = plan
+            .as_any()
+            .downcast_ref::<SQLBindPlan>()
+            .expect("SQLBindPlan");
+        assert_eq!(bp.sql_bind_op, want_op, "{sql}");
+    }
+
+    // 4. ADMIN EVOLVE BINDINGS returns Go's exact not-GA error (even for unpriv, before SuperPriv).
+    let err = plan_sql("ADMIN EVOLVE BINDINGS", false, &|_| {}).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Cannot enable baseline evolution feature, it is not generally available now"
+    );
+
+    // 5. Empty digests, @user_var resolution, and missing @user_var.
+    assert_eq!(
+        plan_sql("DROP GLOBAL BINDING FOR SQL DIGEST ' , '", true, &|_| {})
+            .unwrap_err()
+            .to_string(),
+        "sql digest is empty"
+    );
+    assert_eq!(
+        plan_sql("SET BINDING ENABLED FOR SQL DIGEST ''", true, &|_| {})
+            .unwrap_err()
+            .to_string(),
+        "sql digest is empty"
+    );
+    assert_eq!(
+        plan_sql(
+            "CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST ''",
+            true,
+            &|_| {}
+        )
+        .unwrap_err()
+        .to_string(),
+        "plan digest is empty"
+    );
+    let err = plan_sql(
+        "CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST 'abc123'",
+        true,
+        &|_| {},
+    )
+    .unwrap_err();
+    assert_eq!(blocked_by(&err), Some("D13.2"), "unexpected error: {err}");
+
+    let plan = plan_sql(
+        "DROP SESSION BINDING FOR SQL DIGEST @digs, 'd3'",
+        true,
+        &|vars| {
+            vars.set_string_user_var("digs", b" d1 , d2 , ", "");
+        },
+    )
+    .expect("@user_var digest list must resolve");
+    let bp = plan.as_any().downcast_ref::<SQLBindPlan>().unwrap();
+    let digs: Vec<&str> = bp.details.iter().map(|d| d.sql_digest.as_str()).collect();
+    assert_eq!(digs, vec!["d1", "d2", "d3"]);
+
+    let err = plan_sql(
+        "DROP SESSION BINDING FOR SQL DIGEST @missing",
+        true,
+        &|_| {},
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "can't find specified user variable: missing"
+    );
+
+    // 6. #1407 Nit 1: different query types (SELECT vs DELETE) reports Go's 1105 error before
+    //    falling into the unported DML boundary error.
+    let err = plan_sql(
+        "CREATE GLOBAL BINDING FOR SELECT * FROM t1 WHERE a = 1 USING DELETE FROM t1 WHERE a = 1",
+        true,
+        &|_| {},
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "hinted sql and original sql have different query types"
+    );
+
+    // 7. #1407 B1: statement_table_names walks CREATE/DROP/SET BINDING origin + hinted + shorthand.
+    for (sql, want_tables) in [
+        (
+            "CREATE GLOBAL BINDING FOR SELECT * FROM t1 USING SELECT /*+ use_index(t1, idx_a) */ * FROM t1",
+            vec![("", "t1"), ("", "t1")],
+        ),
+        (
+            "CREATE SESSION BINDING USING SELECT /*+ use_index(t1, idx_a) */ * FROM test.t1",
+            vec![("test", "t1")],
+        ),
+        (
+            "SET BINDING DISABLED FOR SELECT * FROM t1",
+            vec![("", "t1")],
+        ),
+        (
+            "DROP GLOBAL BINDING FOR SELECT * FROM t1 USING SELECT * FROM t1",
+            vec![("", "t1"), ("", "t1")],
+        ),
+    ] {
+        let stmt = tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0);
+        let got: Vec<(String, String)> =
+            tidb_planner::core::plan_cache_utils::statement_table_names(&stmt);
+        let want: Vec<(String, String)> = want_tables
+            .into_iter()
+            .map(|(s, t)| (s.to_owned(), t.to_owned()))
+            .collect();
+        assert_eq!(got, want, "statement_table_names mismatch for `{sql}`");
+    }
+
+    // 8. #1407 B2: CREATE BINDING preserves as-typed hint and function names in bind_sql.
+    let plan = plan_sql(
+        "CREATE SESSION BINDING FOR SELECT a, Count(*) FROM t1 GROUP BY a USING SELECT /*+ Use_Index(t1, idx_a) HASH_AGG() */ a, Count(*) FROM t1 GROUP BY a",
+        true,
+        &|_| {},
+    )
+    .expect("mixed-case CREATE SESSION BINDING must plan");
+    let bp = plan.as_any().downcast_ref::<SQLBindPlan>().unwrap();
+    assert_eq!(
+        bp.details[0].bind_sql,
+        "SELECT /*+ Use_Index(`t1` `idx_a`) HASH_AGG()*/ `a`,Count(1) FROM `test`.`t1` GROUP BY `a`"
     );
 }
