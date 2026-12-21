@@ -849,11 +849,8 @@ fn a_statement_written_to_the_slow_log_encodes_its_plan() {
     use std::sync::atomic::Ordering;
     use tidb_sessionctx::variable::hook_state::GenerateBinaryPlan;
     // The process-wide flag as the server sets it (the global default, ON), whatever the
-    // tests that ran before left; serialized as `binary_plan_column_is_read_back_from_statements_summary`.
-    {
-        let _serial = PREPARED_COUNT.lock();
-        tidb_sessionctx::variable::session::sync_readonly_memory_globals(|_| None);
-    }
+    // tests that ran before left.
+    tidb_sessionctx::variable::session::sync_readonly_memory_globals(|_| None);
     assert!(GenerateBinaryPlan.load(Ordering::SeqCst));
     let store = MockStore::new(10);
     let mut s = session(&store);
@@ -1415,18 +1412,50 @@ fn random_interleaving_of_new_fallback_and_poc() {
 
 // ---------------------------------------------------------------- prepared statements
 
-/// Go's deferred `DropPreparedStmt` (spec §6.1): `BEGIN; PREPARE → 1; CLOSE 1; EXECUTE 1`
-/// still finds statement 1, and it still counts toward `max_prepared_stmt_count`, until the
-/// transaction ends. Each end removes it — commit, rollback, the end of an autocommit
-/// statement — but closing the session does not clean (Go: `inCloseSession`; `Close`
-/// withdraws every statement instead).
-/// The global prepared-statement count and limit are process-wide: the tests that read them
-/// run one at a time.
-pub(crate) static PREPARED_COUNT: Mutex<()> = Mutex::new(());
+/// Set in the child process that [`runs_in_own_process`] starts.
+const OWN_PROCESS_ENV: &str = "TIDB_SESSION_TEST_IN_OWN_PROCESS";
+
+/// The prepared-statement count (`PreparedStmtCount`) and limit (`MaxPreparedStmtCountValue`)
+/// are process-wide, and every `PREPARE` of every test in this binary reads and moves them. A
+/// test that lowers the limit, or checks the count exactly, therefore runs alone in a child
+/// process of this test binary: the tests running in parallel here never see the lowered limit
+/// (error 1461), and cannot move the count under the test's checks.
+///
+/// Call it first in such a test, as `if runs_in_own_process("<test fn name>") { return; }`.
+/// In this process it runs the named test alone in a child and fails if the child fails; it
+/// returns `true` and the caller returns. In the child it returns `false`, and the caller runs
+/// its body.
+fn runs_in_own_process(test: &str) -> bool {
+    if std::env::var_os(OWN_PROCESS_ENV).is_some() {
+        return false;
+    }
+    let exe = std::env::current_exe().expect("locate the current test binary");
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            &format!("tests::{test}"),
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(OWN_PROCESS_ENV, "1")
+        .output()
+        .expect("start the child test process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{test} failed in its own process ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    // A name that matches no test passes with 0 tests run.
+    assert!(
+        stdout.contains("test result: ok. 1 passed;"),
+        "{test}: the child process did not run exactly this test:\nstdout:\n{stdout}"
+    );
+    true
+}
 
 /// Restores `MaxPreparedStmtCountValue` when dropped (including on panic).
-/// Declare immediately after `let _serial = PREPARED_COUNT.lock();` so LIFO drop order
-/// restores the global limit before releasing the mutex.
 struct MaxPreparedStmtCountGuard(i64);
 
 impl MaxPreparedStmtCountGuard {
@@ -1441,10 +1470,18 @@ impl Drop for MaxPreparedStmtCountGuard {
     }
 }
 
+/// Go's deferred `DropPreparedStmt` (spec §6.1): `BEGIN; PREPARE → 1; CLOSE 1; EXECUTE 1`
+/// still finds statement 1, and it still counts toward `max_prepared_stmt_count`, until the
+/// transaction ends. Each end removes it — commit, rollback, the end of an autocommit
+/// statement — but closing the session does not clean (Go: `inCloseSession`; `Close`
+/// withdraws every statement instead).
 #[test]
 fn closed_prepared_stmt_lives_until_txn_end() {
     use tidb_sessionctx::variable::session_methods::PreparedStmtCount;
-    let _serial = PREPARED_COUNT.lock();
+    // Checks the process-wide count exactly.
+    if runs_in_own_process("closed_prepared_stmt_lives_until_txn_end") {
+        return;
+    }
     let store = MockStore::new(10);
     let found = |s: &mut Session| match block_on(s.execute_prepared_stmt(1, vec![])) {
         Ok(_) => true,
@@ -1518,7 +1555,6 @@ fn plan_cache_stmt(sql: &str) -> Arc<dyn std::any::Any + Send + Sync> {
 /// never deleted. Both statements are removed.
 #[test]
 fn clean_retry_info_deletes_the_first_closed_stmt_plan_each_time() {
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let mut s = session(&store);
     s.vars_mut().enable_prepared_plan_cache = true;
@@ -1569,7 +1605,10 @@ fn clean_retry_info_deletes_the_first_closed_stmt_plan_each_time() {
 fn max_prepared_stmt_count_counts_closed_stmts() {
     use tidb_sessionctx::variable::session_methods::PreparedStmtCount;
     use tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue;
-    let _serial = PREPARED_COUNT.lock();
+    // Lowers the process-wide limit.
+    if runs_in_own_process("max_prepared_stmt_count_counts_closed_stmts") {
+        return;
+    }
     let _max_guard = MaxPreparedStmtCountGuard::save();
     let store = MockStore::new(10);
     let mut s = session(&store);
@@ -1596,7 +1635,10 @@ fn sync_readonly_memory_globals_enforces_max_prepared_stmt_count() {
     use tidb_sessionctx::variable::session_methods::PreparedStmtCount;
     use tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue;
 
-    let _serial = PREPARED_COUNT.lock();
+    // Lowers the process-wide limit.
+    if runs_in_own_process("sync_readonly_memory_globals_enforces_max_prepared_stmt_count") {
+        return;
+    }
     let _max_guard = MaxPreparedStmtCountGuard::save();
     let cap = PreparedStmtCount.load(SeqCst) + 2;
     let cap_str = cap.to_string();
@@ -1627,7 +1669,10 @@ fn sync_readonly_memory_globals_enforces_max_prepared_stmt_count() {
 #[test]
 fn max_prepared_stmt_count_guard_restores_on_panic() {
     use tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue;
-    let _serial = PREPARED_COUNT.lock();
+    // Lowers the process-wide limit.
+    if runs_in_own_process("max_prepared_stmt_count_guard_restores_on_panic") {
+        return;
+    }
     let before = MaxPreparedStmtCountValue.load(SeqCst);
     let res = std::panic::catch_unwind(|| {
         let _guard = MaxPreparedStmtCountGuard::save();
@@ -1645,7 +1690,6 @@ fn max_prepared_stmt_count_guard_restores_on_panic() {
 /// statements are Go's `ErrPrepareMulti`.
 #[test]
 fn prepare_stmt_runs_the_prepare_executor() {
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let mut s = session(&store);
     s.vars_mut().current_db = "test".to_owned();
@@ -1827,7 +1871,6 @@ fn mdl_entries(s: &Session) -> Option<Vec<(i64, i64)>> {
 /// stub (see `prepare_of_the_sbtest_point_select_stops_after_the_lock`).
 #[test]
 fn prepare_registers_the_table_and_clears_it_at_the_end() {
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let mut s = sbtest_session(&store);
     // PrepareStmt's steps up to the prepare executor.
@@ -1939,7 +1982,6 @@ fn execute_point_select(s: &mut Session, stmt_id: u32) -> ExecutePath {
 /// session is idle after the close. The second EXECUTE takes the same path and reuses it.
 #[test]
 fn prepare_of_the_sbtest_point_select_builds_the_plan() {
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let mut s = sbtest_session(&store);
     let info = block_on(s.prepare_stmt(SBTEST_POINT)).unwrap();
@@ -2022,7 +2064,6 @@ fn execute_rows(
 /// cached plan's structural hash never changes (the executor only reads the plan).
 #[test]
 fn point_get_executor_is_reused_with_the_current_plan() {
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     put_row(&store, 110, 1, 2, "one");
     put_row(&store, 110, 2, 2, "two");
@@ -2066,7 +2107,6 @@ fn point_get_executor_is_reused_with_the_current_plan() {
 /// row through the index, and the cached plan's index values are not written (A3 §2.3 9a).
 #[test]
 fn unique_index_point_get_is_not_reused_and_reads_its_own_row() {
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     for (k, h, c) in [(7, 1, "seven"), (8, 2, "eight")] {
         let mut d = tidb_types::datum::Datum::default();
@@ -2110,7 +2150,6 @@ fn unique_index_point_get_is_not_reused_and_reads_its_own_row() {
 /// the Execute plan and `Exec` replaces it with the point get.
 #[test]
 fn prepared_point_get_outside_autocommit_takes_the_normal_path() {
-    let _serial = PREPARED_COUNT.lock();
     for case in ["autocommit = 0", "begin"] {
         let store = MockStore::new(10);
         let mut s = sbtest_session(&store);
@@ -2137,7 +2176,6 @@ fn prepared_point_get_outside_autocommit_takes_the_normal_path() {
 /// still takes the short path, as Go.
 #[test]
 fn prepared_point_get_after_a_schema_change_takes_the_short_path() {
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let mut s = sbtest_session(&store);
     let info = block_on(s.prepare_stmt(SBTEST_POINT)).unwrap();
@@ -2252,7 +2290,6 @@ fn range_and_order_by_limit_queries_run_on_new_stack() {
         .unwrap();
     let _enter = rt.enter();
     use tidb_types::datum::new_int_datum;
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     for id in 1..=10 {
         put_row(&store, 110, id, 2, &format!("c{id:02}"));
@@ -2405,7 +2442,6 @@ fn execute_id_c_rows(
 #[test]
 fn prepared_statement_markers_read_their_own_parameters() {
     use tidb_types::datum::{Datum, new_int_datum, new_string_datum};
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     for id in 1..=10 {
         put_row(&store, 110, id, 2, &format!("c{id}"));
@@ -2502,7 +2538,6 @@ fn datum_text(d: &tidb_types::datum::Datum) -> String {
 fn execute_reads_the_parameters_through_the_session_expression_context() {
     use tidb_sessionctx::exprctx::BuildContext;
     use tidb_types::datum::{Datum, new_int_datum, new_string_datum};
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let mut s = sbtest_session(&store);
     let info = block_on(s.prepare_stmt("SELECT c FROM sbtest1 WHERE id > ?")).unwrap();
@@ -2740,7 +2775,6 @@ const PHYSICAL_BOUNDARIES: [&str; 5] = ["D10.6", "D10.2", "D10.9", "D10.5", "D12
 /// (D12.1), before any executor opened.
 #[test]
 fn plan_replayer_capture_records_the_table_stats_and_goes_on() {
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let mut s = sbtest_session(&store);
     s.vars_mut().enable_plan_replayer_capture = true;
@@ -2776,7 +2810,6 @@ fn plan_replayer_capture_records_the_table_stats_and_goes_on() {
 /// prepared statement too.
 #[test]
 fn execute_of_a_prepared_stmt_reaches_the_planner() {
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let mut s = sbtest_session(&store);
     // Prepare under default settings, then switch to cost_model_version=1 (EXC.B) before
@@ -2866,7 +2899,6 @@ fn pushed_down_overflow_is_tikv_error_with_sqlstate_22003() {
         .build()
         .unwrap();
     let _enter = rt.enter();
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     for id in 1..=3 {
         put_row(&store, 110, id, 2, &format!("c{id:02}"));
@@ -4649,7 +4681,6 @@ fn new_test_cache() -> Arc<dyn tidb_sessionctx::context::InstancePlanCache> {
 /// plan leaves it unchanged (structural hash).
 #[test]
 fn instance_plan_cache_point_get_is_shared_by_sessions() {
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let cache = new_test_cache();
     let mut a = cached_session(&store, sbtest_info_schema(), &cache);
@@ -4718,7 +4749,6 @@ fn instance_plan_cache_point_get_is_shared_by_sessions() {
 /// (a string for an INT column), the cached plan's structural hash is unchanged.
 #[test]
 fn unique_index_point_get_does_not_write_the_cached_index_values() {
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let cache = new_test_cache();
     let mut s = cached_session(&store, uk_info_schema(), &cache);
@@ -4772,7 +4802,6 @@ fn prepared_unique_index_batch_point_get_after_a_null_value_still_hits_the_cache
         .build()
         .unwrap();
     let _enter = rt.enter();
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     // `(k, id, c)`: the handle differs from `k`, so the rows are read through the index.
     for (k, h, c) in [(1, 10, "one"), (2, 20, "two")] {
@@ -4884,7 +4913,6 @@ static ALLOC: CountingAlloc = CountingAlloc;
 /// and is not charged for, stays alive), within 10% (spec §5.3).
 #[test]
 fn plan_cache_entry_memory_is_what_its_drop_frees() {
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     for (is, sql) in [
         (sbtest_info_schema(), SBTEST_POINT),
@@ -4972,7 +5000,6 @@ fn execute_node(stmt_id: u32, s: &Session) -> ast::Stmt {
 /// it on the second (`@@last_plan_from_cache` 0, then 1), as the session does here.
 #[test]
 fn expression_columns_are_named_by_their_text() {
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let cache = new_test_cache();
     let mut s = cached_session(&store, sbtest_info_schema(), &cache);
@@ -5152,7 +5179,6 @@ fn sbtest_with_secondary_index_info_schema() -> Arc<tidb_infoschema::InfoSchemaV
 /// for single-read `IndexReader` queries on `sbtest1`.
 #[test]
 fn prepare_index_reader_column_metadata_matches_tidb_v858() {
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let cache = new_test_cache();
     let mut s = cached_session(&store, sbtest_with_secondary_index_info_schema(), &cache);
@@ -5511,7 +5537,6 @@ fn index_reader_executes_and_double_read_stops_without_mutating_stmt_ctx() {
     //           type=254 (TypeString), flen=120, decimal=0, flags=1 (NotNullFlag),
     //           charset=utf8mb4, collate=utf8mb4_bin.
     {
-        let _serial = PREPARED_COUNT.lock();
         let info =
             block_on(s.prepare_stmt("SELECT c FROM sbtest1 WHERE k BETWEEN ? AND ?")).unwrap();
         assert_eq!(info.param_count, 2);
@@ -5805,7 +5830,6 @@ fn point_get_executor_reuse_blocked_immediately_after_revoke() {
     use tidb_parser::auth::UserIdentity;
     use tidb_privilege::{Handle, MySQLPrivilege, TablesPrivRecord, UserPrivileges, UserRecord};
 
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     put_row(&store, 110, 1, 2, "one");
     put_row(&store, 110, 2, 2, "two");
@@ -6098,7 +6122,6 @@ fn new_stack_txn_create_time_stats_info_and_binary_exec_process_info() {
     use std::time::{Duration, SystemTime};
     use tidb_types::datum::new_int_datum;
 
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     put_row(&store, 110, 1, 2, "one");
 
@@ -6172,7 +6195,6 @@ fn prepare_stmt_and_execute_respect_session_sql_mode() {
     };
     use tidb_types::datum::new_int_datum;
 
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     put_row(&store, 110, 1, 2, "one");
 
@@ -6394,7 +6416,6 @@ fn on_stmt_error_for_next_action_and_retry_path_wire_to_txn_manager() {
 fn execute_prepared_stmt_binary_uses_current_type_ctx_and_keeps_truncation_warning() {
     use tidb_expression::param::BinaryParam;
 
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let mut s = session(&store);
     s.set_domain_info_schema(sbtest_info_schema());
@@ -6451,7 +6472,6 @@ fn execute_prepared_stmt_binary_uses_current_type_ctx_and_keeps_truncation_warni
 /// applies `character_set_client = "gbk"` strictly.
 #[test]
 fn prepare_named_stmt_uses_utf8_client_under_gbk_session() {
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let mut s = session(&store);
     s.set_domain_info_schema(sbtest_info_schema());
@@ -6661,7 +6681,6 @@ fn vs2_09_explicit_ro_txn_text_prepared_rr_rc_autocommit_and_invariants() {
     use tidb_planner::core::plan_cache_instance::new_instance_plan_cache;
     use tidb_types::datum::new_int_datum;
 
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     put_row(&store, 110, 1, 2, "one");
     put_row(&store, 110, 2, 2, "two");
@@ -7685,12 +7704,7 @@ fn binary_plan_column_is_read_back_from_statements_summary() {
     use tidb_sessionctx::variable::hook_state::GenerateBinaryPlan;
     // As the server starts (`crates/poc/server/src/main.rs`) and the sysvar loader rebuilds:
     // the global default (ON) reaches the flag through its SetGlobal hook, no explicit store.
-    // Serialize with prepared-stmt-count tests since `sync_readonly_memory_globals` also resets
-    // `MaxPreparedStmtCountValue` (#964).
-    {
-        let _serial = PREPARED_COUNT.lock();
-        tidb_sessionctx::variable::session::sync_readonly_memory_globals(|_| None);
-    }
+    tidb_sessionctx::variable::session::sync_readonly_memory_globals(|_| None);
     assert!(GenerateBinaryPlan.load(Ordering::SeqCst));
     // The projection over the summary reader runs its workers on the runtime.
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -8007,7 +8021,6 @@ fn plan_hint_preserves_original_table_hints_in_statements_summary() {
 #[test]
 fn summary_stmt_skips_prepare_and_records_execute() {
     use tidb_parser::auth::UserIdentity;
-    let _serial = PREPARED_COUNT.lock();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -8097,7 +8110,6 @@ fn plan_cache_hit_from_another_session_reports_the_planning_digest() {
         .build()
         .unwrap();
     let _enter = rt.enter();
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let cache = new_test_cache();
     let mut a = cached_session(&store, sbtest_info_schema(), &cache);
@@ -8148,7 +8160,6 @@ fn plan_cache_hit_from_another_session_reports_the_planning_digest() {
 /// `ResetContextOfStmt` -> `InitSQLDigest`) instead of normalizing its text again.
 #[test]
 fn statement_sql_digest_reaches_the_process_info_and_execute() {
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let mut s = sbtest_session(&store);
     let sql = "SELECT 1";
@@ -8205,7 +8216,6 @@ fn resource_group_tag_reaches_mock_store_on_cop_point_get_and_batch_point_get() 
     use tidb_parser::model::CIStr;
     use tidb_parser::types::FieldType;
 
-    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
 
     let table_id = 120i64;
@@ -8741,7 +8751,6 @@ fn statements_summary_table_names_matches_go_membership_and_order() {
     // Prepared path: PlanCacheStmt.visit_infos must preserve `table_read_check_only` across
     // PREPARE -> EXECUTE.
     {
-        let _serial = PREPARED_COUNT.lock();
         let store = MockStore::new(10);
         let mut s = session(&store);
         s.set_domain_info_schema(Arc::clone(&is));
@@ -9325,7 +9334,6 @@ fn set_subquery_and_multi_row_user_vars() {
 
 #[test]
 fn text_protocol_prepare_execute_deallocate_parity() {
-    let _serial = PREPARED_COUNT.lock();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
