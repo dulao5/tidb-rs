@@ -53,7 +53,7 @@
 | `NewStmtRecord` | 168 | `tidb-observe::stmtsummary::v2::record::StmtRecord::new` | L2 | V2-1 | 初始化不可变字段、表名 CSV（保留 Go 末尾表名为空时的尾逗号行为，与 v1 `statement_summary.rs:538-549` 一致）、复用 v1 `MaxEncodedPlanSizeInBytes` 做 1 MiB 计划截断、`format_sql`、`FirstSeen`/`LastSeen`、`MinResultRows=i64::MAX`；`KeyspaceName`/`KeyspaceID` 未采集置空/0（JSON `omitempty`）；`LazyInfo` 错误处理见 §2.2 |
 | `StmtRecord.Add` | 231 | `StmtRecord::add` | L2 | V2-1 | 逐字段累加单次执行统计（含 `r.is_internal = r.is_internal && info.is_internal` 与 `info.result_rows <= 0 => r.min_result_rows = 0`；未采集的 `RUDetail` 保留零值） |
 | `StmtRecord.Merge` | 434 | `StmtRecord::merge` | L1 | V2-1 | 合并被淘汰记录至 `evicted.other`（与 Go `record.go:434-592` 逐字段一致：仅合并 Go 显式合并的指标，保持 `ResultRows`/`IsInternal`/`PlanInCache`/`PlanInBinding`/`StorageKV`/`StorageMPP`/`SampleSQL`/`IndexNames` 等未合并字段不变） |
-| `formatSQL` | 595 | `tidb-observe::stmtsummary::v2::record::format_sql` | L1/L2 | V2-1 | 按 `max_sql_length()` 截断并追加 `(len:%d)`；`max_sql_length == 0` 时返回 `"(len:N)"`；UTF-8 边界见 §5.5 |
+| `formatSQL` | 595 | `tidb-observe::stmtsummary::v2::record::format_sql` | L1 | V2-1 | 按字节切片 `sql[..max_sql_length]` 并追加 `(len:%d)`（与 Go `record.go:595-605` 及 v1 `statement_summary.rs:942` 完全一致）；`max_sql_length == 0` 时返回 `"(len:N)"`；内存保存原始 `Vec<u8>`，JSON 序列化时按 Go `encoding/json` 逐无效字节替换为 `\uFFFD`（`tidb_parser::go_utf8_replace_per_byte`），见 §5.5 |
 | `maxSQLLength` | 607 | `tidb-observe::stmtsummary::v2::record::max_sql_length` | L1 | V2-1 | 若 `GLOBAL_STMT_SUMMARY` 已初始化取其 `max_sql_length()`，否则返回 `4096` |
 | `GenerateStmtExecInfo4Test` | 615 | `#[cfg(test)] generate_stmt_exec_info_for_test` | L1（测试） | V2-1 | 构造标准测试 `StmtExecInfo` |
 | `mockLazyInfo.{GetOriginalSQL, GetEncodedPlan, GetBinaryPlan, GetPlanDigest}` | 704–716 | `#[cfg(test)] MockLazyInfo`（4 方法） | L1（测试） | V2-1 | 实现 `StmtExecLazyInfo` 供单测使用 |
@@ -73,12 +73,12 @@
 
 | Go 函数 | 起始行 | Rust 目标位置 | 对齐级别 | 切片 | 说明 |
 |---|---:|---|---|---|---|
-| `newStmtLogStorage` | 35 | `tidb-observe::stmtsummary::v2::logger::StmtLogStorage::new` | L2 | V2-1 | 构造 `RotatingFileSink`（`compress_gzip = false`，`max_size <= 0` 取 Go lumberjack 默认 100 MiB）；初始化失败记 Go 同文 `ERROR "failed to init logger"` 并退化为 `NopSink` |
+| `newStmtLogStorage` | 35 | `tidb-observe::stmtsummary::v2::logger::StmtLogStorage::new` | L2 | V2-1 | 构造 `RotatingFileSink`（`compress_gzip = false`，`file_max_size == 0` 按 Go `pingcap/log` 默认 **300 MiB**，`file_max_size < 0` 对齐 Go `lumberjack.Write` 全部写入拒绝退化为 `NopSink`）；初始化失败记 Go 同文 `ERROR "failed to init logger"` 并退化为 `NopSink` |
 | `stmtLogStorage.persist` | 50 | `StmtLogStorage::persist` | L1 | V2-1 | 遍历 `window.lru.values()` 在 `record.lock()` 内填 `begin`/`end` 并序列化 JSON 字节、释放 `record.lock()` 后写入 sink（避免慢盘/轮转阻塞并发 `Add`/`MemReader`）；若 `window.evicted.other.exec_count > 0` 同样处理并写入 |
 | `stmtLogStorage.sync` | 69 | `StmtLogStorage::sync` | L1 | V2-1 | 调用 `sink.sync()`（`flush + sync_data`） |
 | `stmtLogStorage.log` | 73 | `StmtLogStorage::log` | L1 | V2-1 | `serde_json::to_vec(record)`（失败记 Go 同文 `WARN "failed to marshal statement summary"`），经 `StmtLogEncoder::encode_entry` 追加 `\n` 写入 sink |
 | `stmtLogEncoder.EncodeEntry` | 84 | `StmtLogEncoder::encode_entry` | L1 | V2-1 | 仅输出 `<json>\n`，不附加时间/级别前缀（与 `crates/log/src/slow_query_logger.rs` 同一写法） |
-| `stmtLogEncoder.{Clone, AddArray..AddReflected, OpenNamespace}`（26 方法） | 90–115 | 不移植（建议 tracker 归 `X`） | N/A (`X`) | V2-4 | 仅为满足 Go `zapcore.Encoder` 接口的空函数体，Rust 无 zap 接口（见 §1.6） |
+| `stmtLogEncoder.{Clone, AddArray..AddReflected, OpenNamespace}`（26 方法） | 90–115 | 不移植（随 V2-1 配对 tracker PR 归 `X`） | N/A (`X`) | V2-1 | 仅为满足 Go `zapcore.Encoder` 接口的空函数体，Rust 无 zap 接口（与 `slowLogEncoder` 同批 26 方法一并在 V2-1 tracker PR 归 `X`，见 §1.6） |
 
 ### 1.4 `pkg/util/stmtsummary/v2/stmtsummary.go`（37 个 `D14.3` 函数 + 升级 3 个 `D14.2` 顶层代理）
 
@@ -90,7 +90,7 @@
 | `StmtSummary.{Enabled, SetEnabled, EnableInternalQuery, SetEnableInternalQuery, MaxStmtCount, SetMaxStmtCount, MaxSQLLength, SetMaxSQLLength, RefreshInterval, SetRefreshInterval}`（10 方法） | 157–236 | 同名 snake_case 方法 | L1 | V2-2 | 原子读写选项；`SetEnabled(false)` 调 `clear()`，`SetEnableInternalQuery(false)` 调 `clear_internal()`，`SetMaxStmtCount` 下界钳位 `>= 1` 并 `lru.set_capacity`，`SetRefreshInterval` 下界钳位 `>= 1` |
 | `StmtSummary.Add` | 242 | `StmtSummary::add` | L1 | V2-2 | `closed` 为真直接返回；先算 `StmtDigestKey::init` 再加 `window_lock` 取/插 `Arc<Mutex<StmtRecord>>`，解锁后再锁 record 累加 |
 | `StmtSummary.Evicted` | 274 | `StmtSummary::evicted` | L1 | V2-2 | 在 `window_lock` 内同时快照 `(count, begin)`（消除 Go L281 数据竞争），`count == 0` 返回 `None`，否则返回 `[BEGIN_TIME, END_TIME, EVICTED_COUNT]` |
-| `StmtSummary.{Clear, ClearInternal}` | 288 / 296 | `StmtSummary::{clear, clear_internal}` | L1 | V2-2 | `clear_internal` 在 `window_lock` 内对每条记录加 `record.lock()` 检查 `is_internal` 再删除（消除 Go L301 数据竞争，遵循 `window_lock -> record.lock()` 锁序） |
+| `StmtSummary.{Clear, ClearInternal}` | 288 / 296 | `StmtSummary::{clear, clear_internal}` | L1 | V2-2 | `clear_internal` 在 `window_lock` 内按 `lru.keys()` 顺序对每个 key 调用会提升 LRU 顺序的 `lru.get(k)`（照 Go `stmtsummary.go:299-303` 保持完全相同的 LRU 淘汰顺序），并对记录加 `record.lock()` 检查 `is_internal` 后删除（按 Rust 移植安全性消除 Go L301 竞态，无需裁决） |
 | `StmtSummary.{Close, flush, rotate, rotateLoop}` | 308–410 | `StmtSummary::{close, close_async, flush, rotate, rotate_loop}` | L2 | V2-2 | `rotate_loop` 1s tick + panic 恢复；`rotate` 换窗后若 `lru.len() > 0 || evicted.count() > 0` 派发 blocking 落盘任务并由在途计数器跟踪；`Close` 先取消 `rotate_loop`、等待在途异步落盘完成、置 `closed=true`，再 `flush()` 并 `sync()` |
 | `StmtSummary.GetMoreThanCntBindableStmt` / `GetMoreThanCntBindableStmt` | 338 / 579 | `StmtSummary::get_more_than_cnt_bindable_stmt` / `v2::get_more_than_cnt_bindable_stmt` | L1 | V2-2 | 遍历当前窗口满足 `Select/Delete/Update/Insert/Replace` 且 `auth_users` 非空且 `exec_count > cnt` 的记录（`Prepared` 时取 `normalized_sql`） |
 | `newStmtWindow` / `stmtWindow.clear` | 422 / 437 | `StmtWindow::{new, clear}` | L1 | V2-2 | 绑定 `on_evict` 回调将淘汰项合并进 `evicted` |
@@ -105,7 +105,7 @@
 | `NewMemReader`, `MemReader.{Rows, getInstanceAddr, getTimeLocation}` | 67–158 | `reader::{MemReader, new_mem_reader}` | L1/L2 | V2-3 | 构造时校验列工厂（N10 列返回 `Err`）；`rows()` 检查时间窗口、以只读 `(begin, end)` 快照构建行（不回写修改 `record.begin`/`record.end`），过滤 digest 与权限，并按需追加 `evicted.other` 行 |
 | `NewHistoryReader`, `HistoryReader.{Rows, Close, scheduleTasks}` | 181–394 | `reader::{HistoryReader, new_history_reader}` | L2 | V2-3 | 异步/blocking 四角色流水线（内部使用无第三方依赖有界 MPMC 队列，`File` 所有权直交 scan worker，详见 §4.2）；支持 `rows_async().await` 与测试同步辅助 `rows_blocking()` |
 | `stmtChecker.{hasPrivilege, isDigestValid, isTimeValid, needStop}` | 403–444 | `StmtChecker`（4 方法） | L1 | V2-3 | 权限（无 `PROCESS` 仅看自身用户名）、digest 集合、时间区间重叠、`need_stop` 早停 |
-| `openStmtFile`, `parseBeginTsAndReseek`, `parseEndTs`, `stmtFile.close`, `newStmtFiles`, `stmtFiles.close` | 457–600 | `reader` 文件发现与元数据解析（6 函数） | L1/L2 | V2-3 | 空文件允许 EOF（`begin = 0`）；跳过首段损坏行解析 `begin` 并 seek 回 0；`parse_end_ts` 对 `prefix` 取 basename、按本地时区解析并兼容 `-<seq>` 碰撞后缀；`new_stmt_files` 按 basename 匹配并即时关闭不重叠文件（修复 Go FD 泄漏，见 §5.1 / §5.6） |
+| `openStmtFile`, `parseBeginTsAndReseek`, `parseEndTs`, `stmtFile.close`, `newStmtFiles`, `stmtFiles.close` | 457–600 | `reader` 文件发现与元数据解析（6 函数） | L1/L2 | V2-3 | 空文件允许 EOF（`begin = 0`）；跳过首段损坏行解析 `begin` 并 seek 回 0；`new_stmt_files` 严格照 Go `strings.HasPrefix(filepath.Join(dir, name), prefix)`（`go-bug-kept`，见 §5.1）并即时关闭不重叠文件（修复 FD 泄漏）；`parse_end_ts` 对 `prefix` 取 basename、按本地时区解析并兼容 `-<seq>` 碰撞后缀 |
 | `stmtScanWorker.{run, handleFile, putErr, putLines, readlines, parse, needStop}` | 608–721 | `StmtScanWorker`（7 方法） | L1 | V2-3 | 批量 64 行读取（`MAX_LINE_SIZE = 1 GiB`，原始 `Vec<u8>`），首行损坏跳过，命中 `need_stop` 返回 EOF 早停 |
 | `stmtParseWorker.{run, handleLines, putRows, parse, needStop, matchConds, buildRow, getInstanceAddr, getTimeLocation}` | 731–834 | `StmtParseWorker`（9 方法） | L1 | V2-3 | JSON 反序列化 `StmtRecord`（损坏行跳过）、`need_stop` 中断批次、匹配时间/digest/权限、按列工厂构建行 |
 | `isCtxDone`, `readLine`, `readLines`, `timeRangeOverlap` | 836–862 | `reader` 4 个辅助函数 | L1 | V2-3 | 原始字节读取（非 UTF-8 损坏行不中止文件）、去 `\r\n` / `\n`、超 `1 GiB` 报 Go 同文错误、EOF 无换行尾行及部分批次语义对齐 `pkg/util/util.go:226-271` |
@@ -120,7 +120,7 @@
 
 > **模块目录迁移与 tracker 收敛说明**：
 > - `crates/observe/src/stmtsummary/v2.rs` 已存在（`D14.2 O-2` 落盘的 3 个 `D14.2` 代理）；V2-1 将其迁入 `crates/observe/src/stmtsummary/v2/mod.rs` 并删除旧 `v2.rs`（避免 E0761）。
-> - `func_blocks.tsv` 中 `D14.3` 语句摘要函数总计 **132** 个（`v2/` 122 + `pkg/executor/stmtsummary.go` 10；3 个 `D14.2` 代理独立在 `D14.2`）。其中 `logger.go:90-115` 的 26 个 `stmtLogEncoder.{Clone, AddArray..AddReflected, OpenNamespace}` 均为 `{}`/`return nil` 的 Go `zapcore.Encoder` 空接口桩，从未被 `s.logger.Info(string(b))` 传入字段调用。沿用 `crates/log/src/slow_query_logger.rs` 做法及 `D14.2 O-2` 将 Go 专属框架/mock 移入 `X` 的先例，**在 V2-4 配对 `tidb-rs-tracker` PR 中将该 26 个空桩重分类为 `X`**，其余 **106 个 `D14.3` 函数（98 生产 + 8 测试辅助）实现 106/106（100%）`// go:` 精确收敛**，并在 `data/block_parts.tsv` 登记 `D14.3` `stmtsummary-v2` part 为 `done`。
+> - `func_blocks.tsv` 中 `D14.3` 语句摘要函数总计 **132** 个（`v2/` 122 + `pkg/executor/stmtsummary.go` 10；3 个 `D14.2` 代理独立在 `D14.2`）。其中 `logger.go:90-115` 的 26 个 `stmtLogEncoder.{Clone, AddArray..AddReflected, OpenNamespace}` 均为 `{}`/`return nil` 的 Go `zapcore.Encoder` 空接口实现体，因 `s.logger.Info(string(b))` 从不传入任何 `zap.Field` 而永不被调用（`pkg/util/logutil/slow_query_logger.go:70-95` 中 `slowLogEncoder` 的同类 26 个空方法完全相同，目前仍挂在 `D00.3`）。按 Maya 确认方案：**在 V2-1 的配对 `tidb-rs-tracker` PR 中，将 `stmtLogEncoder`（26 个，`D14.3`）与 `slowLogEncoder`（26 个，`D00.3`）一并重分类为 `X`**，保持两处 encoder 分类一致；其余 **106 个 `D14.3` 函数（98 生产 + 8 测试辅助）实现 106/106（100%）`// go:` 精确收敛**，并在 V2-4 配对 tracker PR 中将 `D14.3` `stmtsummary-v2` part 登记为 `done`。
 
 ---
 
@@ -146,7 +146,8 @@
 | `[]string`（`IndexNames`） | `["a"]` 或 `null` | `Vec<String>`，自定义 `deserialize_with` 通过 `Option<Vec<String>>` 将 JSON `null` 转为空 `Vec` |
 | `stmtsummary.StmtRUSummary`（嵌入结构体） | 顶层扁平化 6 字段：`sum_rru`, `sum_wru`, `sum_ru_wait_duration`, `max_rru`, `max_wru`, `max_ru_wait_duration` | `#[serde(flatten)]` 嵌套 `StmtRuSummary`（字段均带 `#[serde(default)]`） |
 | `KeyspaceName`, `KeyspaceID` | `omitempty`（为空/为 0 时省略） | `#[serde(default, skip_serializing_if = "String::is_empty")]` 与 `#[serde(default, skip_serializing_if = "is_zero_u32")]` |
-| 其余 68 个基本类型字段 | 逐字匹配 Go `record.go:41-161` 的 `json:"..."` tag | 全部加 `#[serde(default)]`，未知字段默认忽略（对齐 Go `encoding/json` 宽松反序列化） |
+| 原始 SQL 文本字段（`SampleSQL`，以及需要时与之一致的字节文本） | 内存中保存原始字节 `Vec<u8>`（经 `format_sql(&[u8])` 按字节截断，与 Go `record.go:595-605` 及 v1 `statement_summary.rs:942` 完全一致）；JSON 序列化时按 Go `encoding/json` 规则将每个无效 UTF-8 字节替换为 `\uFFFD`（`tidb_parser::go_utf8_replace_per_byte`），反序列化读回 UTF-8 字节（即 `\xEF\xBF\xBD`），保证 `STATEMENTS_SUMMARY` 与 `STATEMENTS_SUMMARY_HISTORY` 的字节内容逐字节对齐 Go |
+| 其余 67 个基本类型字段 | 逐字匹配 Go `record.go:41-161` 的 `json:"..."` tag | 全部加 `#[serde(default)]`，未知字段默认忽略（对齐 Go `encoding/json` 宽松反序列化） |
 
 ### 2.2 与现有 `StmtExecInfo` / `StmtExecLazyInfo` 的衔接
 
@@ -160,7 +161,10 @@
 
 - `filename = cfg.filename`（由 `StmtSummary::new` 前置校验非空）。
 - `compression = ""`（`compress_gzip = false`，**严禁启用 gzip**，因 Go `v2/reader.go` 直接以纯文本读取所有历史文件）。
-- `max_bytes`：当 `cfg.file_max_size > 0` 时为 `(cfg.file_max_size as u64) * 1024 * 1024`；当 `cfg.file_max_size <= 0` 时采用 Go `lumberjack` 默认值 **`100 * 1024 * 1024`（100 MiB）**（调用 `RotatingFileSink::new_with_max_bytes`，避免落入 `tidb-log` 默认 300 MiB）。
+- `max_bytes`（完全对齐 Go `pingcap/log` `InitLogger` `log.go:224-226` / `config.go:25` 与 `lumberjack.Write` `lumberjack.go:140-144`）：
+  - `cfg.file_max_size > 0`：`(cfg.file_max_size as u64) * 1024 * 1024`；
+  - `cfg.file_max_size == 0`：采用 Go `pingcap/log` 默认 **`300 * 1024 * 1024`（300 MiB）**（即 `RotatingFileSink::new` 的既有默认值）；
+  - `cfg.file_max_size < 0`：Go `pingcap/log` 将负值直传 `lumberjack`，`lumberjack.Write` 每次写入命中 `writeLen > l.max()` 返回错误（不创建/写入文件，`zap.Logger` 丢弃错误、`Sync` 无操作）；Rust 对应退化为 `NopSink`（不写盘、不轮转、`sync()` 返回 `Ok(())`，行为与 Go 一致）。
 - `max_days = cfg.file_max_days.max(0)`，`max_backups = cfg.file_max_backups.max(0)`。
 - 备份文件命名：`<stem>-YYYY-MM-DDTHH-MM-SS.mmm<ext>`（本地时区，与 Go `lumberjack.go#backupTimeFormat = "2006-01-02T15-04-05.000"` 一致；若同毫秒重名 `RotatingFileSink` 会追加 `-<seq>`，`parse_end_ts` 同步兼容解析，见 §5.6）。
 - **容错降级**：若 `RotatingFileSink::new_with_max_bytes` 失败（如目录无权限或目标路径是目录），记 Go 同文 `ERROR "failed to init logger"` 并退化为 `NopSink`（与 Go `logger.go:39-40` 返回 `zap.NewNop()` 一致，不阻断服务启动）。
@@ -191,7 +195,7 @@ StmtSummary
 **严格锁序不变式（禁止反转，杜绝死锁）**：
 1. `window_lock` → `record.lock()` → `evicted.lock()`
    - `Add`：锁 `window_lock` → `lru.get`/`lru.put`（已核实 `crates/sessionctx/src/kvcache.rs::SimpleLRUCache` 非重入：`on_evict` 回调在 `window_lock` 内依次锁被淘汰项的 `record.lock()` 再锁 `evicted.lock()`，随后立即释放）→ 释放 `window_lock` → 锁目标 `record.lock()` 调 `record.add(info)`。
-   - `ClearInternal`：锁 `window_lock` → 收集所有 key 并对每个元素加 `record.lock()` 检查 `is_internal` 后决定是否 `lru.delete`（消除 Go `stmtsummary.go:301` 无锁读 `IsInternal` 的数据竞争）。
+   - `ClearInternal`：锁 `window_lock` → 按 `lru.keys()` 顺序对每个 key 调用会提升 LRU 顺序的 `lru.get(k)`（照 Go `stmtsummary.go:299-303` 保持完全一致的 LRU 淘汰顺序，不用 peek），并在 `record.lock()` 下检查 `is_internal` 后决定是否 `lru.delete`（按 Rust 移植安全性消除 Go L301 无锁读 `IsInternal` 的竞态，无需裁决）。
    - `Evicted`：锁 `window_lock` → 读 `window.evicted.count()` 与 `window.begin` → 释放 `window_lock`（消除 Go L281 解锁后再读 `s.window.begin` 的竞态）。
    - `MemReader::rows`：锁 `window_lock` → 校验 `is_time_valid(begin, end)`，克隆 `Arc<Mutex<StmtRecord>>` 列表、`Arc<StmtEvicted>` 与 `begin` → 释放 `window_lock` → 通过带 `(begin, end)` 显式覆盖参数的只读视图（`ColumnRecordView { record, begin_override, end_override }`）调用列工厂构行，**不在读路径回写修改 `record.begin`/`record.end`**。
    - `StmtLogStorage::persist`：在 `record.lock()` 内仅设置 `begin`/`end` 并序列化为 `Vec<u8>`，释放 `record.lock()` 后再写入 `RotatingFileSink`，避免磁盘写/轮转阻塞并发 `Add` 或 `MemReader`。
@@ -243,7 +247,7 @@ StmtSummary
 Go `v2/reader.go` 的 `HistoryReader` 包含 `filesCh -> scan workers (concurrent/2) -> linesCh -> parse workers (concurrent) -> rowsCh` 及 Manager/Monitor 协程，且 `concurrent = max(2, DistSQLScanConcurrency)`。
 
 Rust 精确设计（遵循 `check_async_blocking.py`、零新 crate 依赖、零 FD/线程泄漏）：
-1. **文件发现（`new_stmt_files`）**：在 `tokio::task::spawn_blocking` 中扫描 `filepath::Dir(filename)`（若目录不存在返回 `Err`，与 Go `os.ReadDir` 一致）。按 basename 筛选目标及轮转文件（精确匹配 `base_name` 或 `<stem>-*<ext>`，避免 `./` 前缀与 `tidb-statements2.log` 误匹配），调用 `open_stmt_file`：
+1. **文件发现（`new_stmt_files`）**：在 `tokio::task::spawn_blocking` 中扫描 `filepath::Dir(filename)`（若目录不存在返回 `Err`，与 Go `os.ReadDir` 一致）。按 Go `reader.go:553` 的**原样前缀匹配** `strings.HasPrefix(filepath.Join(dir, name), prefix)` 筛选文件（`go-bug-kept`，见 §5.1：保持与 Go 相同的 `./x.log` 零匹配及 `tidb-statements2.log` 同前缀行为，避免改变 `STATEMENTS_SUMMARY_HISTORY` 结果集），随后调用 `open_stmt_file`：
    - 空文件遇到 `EOF` 不报错（`begin = 0, end = end`，对齐 Go `reader.go:462-468`）；
    - 打开或解析失败记 Go 同文 `WARN "failed to open or parse statements file"`（字段 `error`, `path`）并跳过；
    - 不满足 `time_range_overlap` 的文件**立刻 `drop` 关闭 FD**（修复 Go `reader.go:568-574` 的 FD 泄漏）；
@@ -296,11 +300,11 @@ Rust 精确设计（遵循 `check_async_blocking.py`、零新 crate 依赖、零
 
 | # | 主题 | Go v8.5.8 行为 | Rust 设计与依据 |
 |---|---|---|---|
-| 1 | **`parseEndTs` 含目录路径前缀 bug & `newStmtFiles` 前缀/FD 泄漏**（`reader.go:508-521, 553, 568-574`） | Go `parseEndTs` 未对 `StmtSummaryFilename` 取 `filepath.Base`，导致含目录路径（如 `/data/tidb-statements.log`）时 `HasPrefix` 恒为 false、`end = 0`，轮转文件结束时间剪枝失效；`newStmtFiles` 对 `./` 路径不匹配且对未命中 `timeRangeOverlap` 的文件泄漏已打开 FD。 | Rust 对 `prefix` 取 `file_name()`（basename）、按本地时区（`gotime::local()` / `chrono::Local`）解析 `end`，按 basename 筛选并即时关闭不重叠文件；**不改变任何 SQL 查询结果**，同时修复生产绝对路径剪枝失效与 FD 泄漏。 |
-| 2 | **`Evicted()` 与 `ClearInternal()` 数据竞争**（`stmtsummary.go:281, 301`） | Go `Evicted()` 解锁后再读 `s.window.begin`；`ClearInternal()` 无锁读 `record.IsInternal`。 | Rust 在 `window_lock` 内快照 `(count, begin)`，并在 `clear_internal()` 内按 `window_lock -> record.lock()` 顺序读取 `is_internal`，消除两处竞态。 |
-| 3 | **6 个 `N10` RU 列** | Go 直接输出 `StmtRUSummary` 字段。 | 新栈未采集 RU（N10），与 v1 一致通过共享 `reader::uncollected` 在 `Open` 前报 `blocked-by:N10`，不输出假 0，不增加桩计数（前置 `#1410` 合入后 `observe` 保持 `1`）。 |
+| 1 | **`newStmtFiles` 前缀匹配（`go-bug-kept`）与 `parseEndTs` / FD 泄漏修复**（`reader.go:508-521, 553, 568-574`） | Go `newStmtFiles` 用 `strings.HasPrefix(filepath.Join(dir, name), prefix)` 匹配（`Join` 清理 `./`，导致 `./tidb-statements.log` 匹配 0 个文件，而同目录 `tidb-statements2.log`/`tidb-statements.log.bak` 会被打开）；`parseEndTs` 未对 `prefix` 取 `filepath.Base` 导致含目录路径时 `end = 0`；未命中 `timeRangeOverlap` 的文件泄漏 FD。 | **按 Maya 确认**：(a) `new_stmt_files` **有意保留 Go 行为（`go-bug-kept`，同步上游 master 时复查）**，严格按 `filepath.Join` + `prefix` 前缀匹配，确保 `./x.log` 与同前缀文件下的 `STATEMENTS_SUMMARY_HISTORY` 行集与 Go 完全一致；(b) `parse_end_ts` 取 basename 并按本地时区解析 `end`，以及即时关闭不重叠文件修复 FD 泄漏——两者不改变任何 SQL 查询结果（`timeRangeOverlap` 对 `end = 0` 视为无上界）。 |
+| 2 | **`Evicted()` 与 `ClearInternal()` 数据竞争**（`stmtsummary.go:281, 301`） | Go `Evicted()` 解锁后再读 `s.window.begin`；`ClearInternal()` 无锁读 `record.IsInternal`（并对每个 key 调 `lru.Get` 改变 LRU 顺序）。 | 属于 Rust 移植并发安全处理，无需裁决：在 `window_lock` 内快照 `(count, begin)`，在 `clear_internal()` 内按 `lru.keys()` 顺序调用提升顺序的 `lru.get(k)`（保持与 Go 相同的 LRU 顺序）并在 `record.lock()` 下读取 `is_internal`。 |
+| 3 | **6 个 `N10` RU 列** | Go 直接输出 `StmtRUSummary` 字段。 | 新栈未采集 RU（N10），与 v1 一致通过共享 `reader::uncollected_err` 在 `Open` 前报 `blocked-by:N10`，不输出假 0，不增加桩计数（前置 `#1410` 合入后 `observe` 保持 `1`）。 |
 | 4 | **`StmtRecord.Merge` 省略字段**（`record.go:434-592`） | Go `Merge` 不合并 `ResultRows`、`IsInternal`、`PlanInCache`、`PlanInBinding`、`StorageKV`、`StorageMPP` 等字段。 | 按 L1 与 Go 保持一致。 |
-| 5 | **`formatSQL` 截断与 UTF-8**（`record.go:595-605`） | Go 字节切片 `sql[:maxSQLLength]`（`maxSQLLength == 0` 时返回 `"(len:N)"`）；若切在多字节 UTF-8 中间，`json.Marshal` 将半个码点替换为 `\ufffd`。 | Rust `SampleSQL` 为 `String`，采用 `floor_char_boundary(max_sql_length)`（MSRV 1.93 已稳定）保证合法 UTF-8，且 `max_sql_length == 0` 返回 `"(len:N)"`（ASCII 场景与 Go 逐字节一致；多字节边缘避免 `\ufffd` 乱码）。 |
+| 5 | **`formatSQL` 字节截断与 JSON 序列化**（`record.go:595-605`） | Go 字节切片 `sql[:maxSQLLength]`（`maxSQLLength == 0` 返回 `"(len:N)"`）；内存中 `STATEMENTS_SUMMARY.QUERY_SAMPLE_TEXT` 保留截断后的原始残缺字节，写盘 `json.Marshal` 将每个无效 UTF-8 字节替换为 `\uFFFD`（`EF BF BD`），`STATEMENTS_SUMMARY_HISTORY` 读回 `\uFFFD`。 | **完全照 Go（不做裁决）**：`sample_sql` 内存以 `Vec<u8>` 存储，`format_sql(&[u8]) -> Vec<u8>` 按原始字节切片（与 v1 `statement_summary.rs:942` 相同），`STATEMENTS_SUMMARY.QUERY_SAMPLE_TEXT` 返回原始字节；JSON 序列化通过 `tidb_parser::go_utf8_replace_per_byte` 逐无效字节替换为 `\uFFFD`，与 Go 实测输出逐字节一致。 |
 | 6 | **同毫秒轮转 `-<seq>` 后缀**（`crates/log/src/sink.rs:229-237`） | `RotatingFileSink::backup_path` 在同毫秒多次轮转时追加 `-<seq>`。 | `parse_end_ts` 兼容解析可选 `-<seq>`（与 `sink.rs:406-421` `parse_backup_timestamp` 一致），避免同毫秒轮转导致历史文件被误跳过丢数据。 |
 | 7 | **`GlobalStmtSummary == nil` 防护** | 若 `Setup` 失败或未调用，Go `GlobalStmtSummary.Add` 会 nil-pointer panic。 | Rust `GLOBAL_STMT_SUMMARY` 为 `RwLock<Option<Arc<StmtSummary>>>`，未初始化时 `Add`/`Set*` 为安全 no-op、`Enabled`/`EnabledInternal` 返回 `false`、`MemReader` 返回空（对齐 Go `MemReader.Rows` L94 且保持现有 `statement_summary_tests.rs:569-590` 绿灯）。 |
 
@@ -312,10 +316,10 @@ Rust 精确设计（遵循 `check_async_blocking.py`、零新 crate 依赖、零
 
 | 切片 | 范围与主要文件 | 预估非测试行数 | 验收标准 |
 |---|---|---:|---|
-| **V2-1** | `crates/observe/Cargo.toml`（加 `tidb-log`, `serde`, `serde_json`）+ 删除旧 `v2.rs` 并建立 `crates/observe/src/stmtsummary/v2/{mod.rs, record.rs, column.rs, logger.rs}` + 单测 | ~750 | `StmtRecord` Add/Merge/JSON 双向金标准测试（含 Go v8.5.8 真实 JSON 样本 + `null` 字段 + 非 UTC 时区 `TZ=Asia/Tokyo`）、108 列工厂 + 6 个 N10 边界测试、`StmtLogStorage` 轮转/保留/sync/init-fail 退化测试；`check_layers.py` & `check_stub_ratchet.py`（`observe` 保持 1）全绿 |
-| **V2-2** | `crates/observe/src/stmtsummary/v2/stmtsummary.rs` + `crates/sessionctx/src/variable/{hook_state.rs, session_hooks_b2.rs}` + 单测 | ~550 | `StmtSummary` 窗口/LRU/淘汰/`Clear`/`ClearInternal`/`Evicted`/`GetMoreThanCntBindableStmt`/`lookup_digest_texts`、`rotate_loop` 周期轮转 + 注入 panic 自动恢复重启测试（`catch_unwind_future` + `catch_unwind_capture` + `tidb_metrics::panicked("stmt-summary")`）、`close_async` 刷盘测试、6 个动态 sysvar 在持久化模式下的 `SET GLOBAL` 与 `sync_readonly_memory_globals` 联调测试 |
-| **V2-3** | `crates/observe/src/stmtsummary/v2/reader.rs` + `crates/planner/src/core/memtable_predicate_extractor.rs`（`StatementsSummaryExtractor` 时间范围提取、`explain_tz` 与 `ExplainInfo`，移除 `D10.11` 桩）+ `scripts/stub_ratchet.tsv`（`planner -1`）+ 单测 | ~780 | 覆盖 Go `reader_test.go` 全部 8 组测试（`TestTimeRangeOverlap` / `TestStmtFile` / `InvalidLine` / `TestStmtFiles` 含绝对路径与 `-<seq>` 后缀 / `TestStmtChecker` / `TestMemReader` / `TestHistoryReader` 多文件并发、非阻塞 `Drop` 与 `close_async` 取消 / `HistoryReaderInvalidLine` 含非 UTF-8 字节）+ `StatementsSummaryExtractor` 时间范围与 `ExplainInfo` 单测；`check_async_blocking.py` 基线不变 |
-| **V2-4** | `crates/executor/src/{stmtsummary.rs, memtable_reader.rs, infoschema_reader.rs}`（移除 `stmt_summary_v2_blocked` 桩、更新旧桩单测、接入 `StmtSummaryRetrieverV2` + `v2::lookup_digest_texts`）+ `crates/poc/server/src/main.rs`（`setup_on` / `close_async` 精确启停接线）+ `scripts/stub_ratchet.tsv`（`executor -1`）+ **配对 `tidb-rs-tracker` PR**（登记 `D14.3` `stmtsummary-v2` `done`、重分类 26 个 zap 空桩为 `X`、移除已清零的 2 个桩） | ~450 | 全部 106/106 `D14.3` 函数 `converge.py` 收敛、全套 `check_*.py` + `parts.py check/scan` + `tracker.py check` 全绿、会话级集成测试 + **Live Mixed-Cluster Strict E2E（含 Go <-> Rust 持久化文件双向互读实测）** |
+| **V2-1** | `crates/observe/Cargo.toml`（加 `tidb-log`, `serde`, `serde_json`）+ 删除旧 `v2.rs` 并建立 `crates/observe/src/stmtsummary/v2/{mod.rs, record.rs, column.rs, logger.rs}` + 单测 + **配对 `tidb-rs-tracker` PR**（将 `stmtLogEncoder` 26 个空方法从 `D14.3` 与 `slowLogEncoder` 26 个空方法从 `D00.3` 一并重分类为 `X`） | ~750 | `StmtRecord` Add/Merge/JSON 双向金标准测试（含 Go v8.5.8 真实 JSON 样本、`null` 字段、多字节截断原始字节 vs JSON `\uFFFD` 对照、非 UTC 时区 `TZ=Asia/Tokyo`）、108 列工厂 + 6 个 N10 边界测试、`StmtLogStorage` 轮转/保留/`file_max_size=0`（300 MiB）与 `<0`（nop）/sync/init-fail 退化测试；`check_layers.py` & `check_stub_ratchet.py`（`observe` 保持 1）全绿 |
+| **V2-2** | `crates/observe/src/stmtsummary/v2/stmtsummary.rs` + `crates/sessionctx/src/variable/{hook_state.rs, session_hooks_b2.rs}` + 单测 | ~550 | `StmtSummary` 窗口/LRU/淘汰/`Clear`/`ClearInternal`（含 LRU 顺序保持验证）/`Evicted`/`GetMoreThanCntBindableStmt`/`lookup_digest_texts`、`rotate_loop` 周期轮转 + 注入 panic 自动恢复重启测试（`catch_unwind_future` + `catch_unwind_capture` + `tidb_metrics::panicked("stmt-summary")`）、`close_async` 刷盘测试、6 个动态 sysvar 在持久化模式下的 `SET GLOBAL` 与 `sync_readonly_memory_globals` 联调测试 |
+| **V2-3** | `crates/observe/src/stmtsummary/v2/reader.rs` + `crates/planner/src/core/memtable_predicate_extractor.rs`（`StatementsSummaryExtractor` 时间范围提取、`explain_tz` 与 `ExplainInfo`，移除 `D10.11` 桩）+ `scripts/stub_ratchet.tsv`（`planner -1`）+ 单测（若总非测试行超 ~800 行，则将 `StatementsSummaryExtractor` 拆为独立 `V2-3b` 小 PR） | ~780 | 覆盖 Go `reader_test.go` 全部 8 组测试（`TestTimeRangeOverlap` / `TestStmtFile` / `InvalidLine` / `TestStmtFiles` 含 `go-bug-kept` 前缀行为与绝对路径 `parse_end_ts` + `-<seq>` 后缀 / `TestStmtChecker` / `TestMemReader` / `TestHistoryReader` 多文件并发、非阻塞 `Drop` 与 `close_async` 取消 / `HistoryReaderInvalidLine` 含非 UTF-8 字节）+ `StatementsSummaryExtractor` 时间范围与 `ExplainInfo` 单测；`check_async_blocking.py` 基线不变 |
+| **V2-4** | `crates/executor/src/{stmtsummary.rs, memtable_reader.rs, infoschema_reader.rs}`（移除 `stmt_summary_v2_blocked` 桩、更新旧桩单测、接入 `StmtSummaryRetrieverV2` + `v2::lookup_digest_texts`）+ `crates/poc/server/src/main.rs`（`setup_on` / `close_async` 精确启停接线）+ `scripts/stub_ratchet.tsv`（`executor -1`）+ **配对 `tidb-rs-tracker` PR**（登记 `D14.3` `stmtsummary-v2` `done`、移除已清零的 2 个桩） | ~450 | 全部 106/106 `D14.3` 函数 `converge.py` 收敛、全套 `check_*.py` + `parts.py check/scan` + `tracker.py check` 全绿、会话级集成测试 + **Live Mixed-Cluster Strict E2E（含 Go <-> Rust 持久化文件双向互读实测）** |
 
 ---
 
