@@ -4823,7 +4823,6 @@ dependencies = [
  "tidb-model",
  "tidb-parser",
  "tidb-sessionctx",
- "tidb-statistics",
  "tidb-tablecodec",
  "tidb-types",
  "tipb",

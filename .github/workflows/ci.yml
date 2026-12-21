@@ -158,6 +158,9 @@ jobs:
       - name: test
         run: cargo test --workspace --locked
 
+      - name: test (statistics cache stress/proptest, needs test-util hooks)
+        run: cargo test --locked -p tidb-statistics --features test-util --test cache_proptest
+
       # Stack frames in errorVerbose / [stack=...] (spec D00.3 §2.1, the unified log format) as a
       # production (release) build prints them: qualified names need [profile.release]
       # debug = "limited", and inlining / tail calls only show up when optimised (#490).
