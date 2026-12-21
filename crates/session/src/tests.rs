@@ -1449,7 +1449,7 @@ fn runs_in_own_process(test: &str) -> bool {
     );
     // A name that matches no test passes with 0 tests run.
     assert!(
-        stdout.contains("1 passed; 0 failed"),
+        stdout.contains("test result: ok. 1 passed;"),
         "{test}: the child process did not run exactly this test:\nstdout:\n{stdout}"
     );
     true
