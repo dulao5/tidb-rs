@@ -196,24 +196,66 @@ impl SessionVars {
             .wrapping_sub(self.duration_compile)
     }
 
+    /// Builds the `R111` (`#1393`) composite key for `non_prepared_plan_cache_stmts`:
+    /// `(param_sql, sql_mode, charset_client, charset_connection, collation_connection)`.
+    /// Length-prefixed so arbitrary raw bytes (including `0x00` or non-UTF-8 `latin1`/`gbk`)
+    /// cannot collide across fields.
+    // glue: R111 (#1393) composite key for SessionVars.non_prepared_plan_cache_stmts
+    fn non_prepared_plan_cache_stmt_key(&self, sql: &[u8]) -> PlanCacheStmtKey {
+        let (conn_cs, conn_coll) = self.get_charset_info_ref();
+        // Match `parse_options(true)` fallback (`systems` -> `global_vars_accessor` -> `"utf8mb4"`)
+        // so cache keys never diverge from the client charset used by `parse_parameterized_sql`.
+        let owned_cli;
+        let cli_cs: &str = match self.systems.get(CharacterSetClient) {
+            Some(s) if !s.is_empty() => s.as_str(),
+            _ => {
+                owned_cli = self
+                    .global_vars_accessor
+                    .get_global_sys_var(CharacterSetClient)
+                    .unwrap_or_default();
+                if owned_cli.is_empty() {
+                    tidb_parser::gocharset::CharsetUTF8MB4
+                } else {
+                    owned_cli.as_str()
+                }
+            }
+        };
+        let mut key =
+            Vec::with_capacity(sql.len() + cli_cs.len() + conn_cs.len() + conn_coll.len() + 24);
+        key.extend_from_slice(&(sql.len() as u32).to_le_bytes());
+        key.extend_from_slice(sql);
+        key.extend_from_slice(&(self.sql_mode as u64).to_le_bytes());
+        key.extend_from_slice(&(cli_cs.len() as u32).to_le_bytes());
+        key.extend_from_slice(cli_cs.as_bytes());
+        key.extend_from_slice(&(conn_cs.len() as u32).to_le_bytes());
+        key.extend_from_slice(conn_cs.as_bytes());
+        key.extend_from_slice(&(conn_coll.len() as u32).to_le_bytes());
+        key.extend_from_slice(conn_coll.as_bytes());
+        PlanCacheStmtKey(key)
+    }
+
     /// AddNonPreparedPlanCacheStmt adds this PlanCacheStmt into non-preapred plan-cache stmt
     /// cache
     // Note: panics like Go when SessionPlanCacheSize is 0 (NewSimpleLRUCache requires a
-    // positive capacity).
-    // go: SessionVars.AddNonPreparedPlanCacheStmt L1
+    // positive capacity). Keys by `(sql, sql_mode, charset_client, charset_connection,
+    // collation_connection)` per R111 (#1393) to prevent Go v8.5.8 wrong rows across
+    // `ANSI_QUOTES` / `PIPES_AS_CONCAT` changes on verbatim `SelectField.text`.
+    // go: SessionVars.AddNonPreparedPlanCacheStmt L2 (R111 / #1393: composite key includes sql_mode and client/connection charset & collation)
     pub fn add_non_prepared_plan_cache_stmt(&mut self, sql: &[u8], stmt: StmtCacheValue) {
         let size = self.session_plan_cache_size as usize;
+        let key = self.non_prepared_plan_cache_stmt_key(sql);
         self.non_prepared_plan_cache_stmts
             .get_or_insert_with(|| new_simple_lru_cache(size, 0.0, 0))
-            .put(PlanCacheStmtKey(sql.to_vec()), stmt);
+            .put(key, stmt);
     }
 
     /// GetNonPreparedPlanCacheStmt gets the PlanCacheStmt.
-    // go: SessionVars.GetNonPreparedPlanCacheStmt L1
+    // go: SessionVars.GetNonPreparedPlanCacheStmt L2 (R111 / #1393: composite key includes sql_mode and client/connection charset & collation)
     pub fn get_non_prepared_plan_cache_stmt(&mut self, sql: &[u8]) -> Option<StmtCacheValue> {
+        let key = self.non_prepared_plan_cache_stmt_key(sql);
         self.non_prepared_plan_cache_stmts
             .as_mut()?
-            .get(&PlanCacheStmtKey(sql.to_vec()))
+            .get(&key)
             .cloned()
     }
 
@@ -318,5 +360,93 @@ impl SessionVars {
         self.stmt_ctx()
             .set_warnings(session_states.warnings.clone());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod non_prep_stmt_key_tests {
+    use std::sync::Arc;
+
+    use tidb_base::mysql::ModeANSIQuotes;
+
+    use crate::variable::names::{CharacterSetClient, CharacterSetConnection, CollationConnection};
+    use crate::variable::session::{DefaultOnlyGlobalAccessor, SessionVars};
+
+    #[test]
+    fn r111_non_prepared_plan_cache_stmt_key_isolates_sql_mode_and_charsets() {
+        let mut vars = SessionVars::new(Box::new(DefaultOnlyGlobalAccessor));
+        vars.session_plan_cache_size = 100;
+        let sql = br#"SELECT "a" FROM `test`.`t` WHERE `id`>?"#;
+
+        // 1. Store under default sql_mode = 0.
+        vars.sql_mode = 0;
+        vars.systems
+            .insert(CharacterSetClient.to_owned(), "utf8mb4".to_owned());
+        vars.systems
+            .insert(CharacterSetConnection.to_owned(), "utf8mb4".to_owned());
+        vars.systems
+            .insert(CollationConnection.to_owned(), "utf8mb4_bin".to_owned());
+        vars.add_non_prepared_plan_cache_stmt(sql, Arc::new(1i64));
+        assert_eq!(
+            vars.get_non_prepared_plan_cache_stmt(sql)
+                .and_then(|v| v.downcast_ref::<i64>().copied()),
+            Some(1)
+        );
+
+        // 2. Toggle ANSI_QUOTES: must NOT hit the entry parsed under sql_mode = 0 (R111 / #1393).
+        vars.sql_mode = ModeANSIQuotes.0;
+        assert!(vars.get_non_prepared_plan_cache_stmt(sql).is_none());
+        vars.add_non_prepared_plan_cache_stmt(sql, Arc::new(2i64));
+        assert_eq!(
+            vars.get_non_prepared_plan_cache_stmt(sql)
+                .and_then(|v| v.downcast_ref::<i64>().copied()),
+            Some(2)
+        );
+
+        // Switching back to sql_mode = 0 retrieves entry 1.
+        vars.sql_mode = 0;
+        assert_eq!(
+            vars.get_non_prepared_plan_cache_stmt(sql)
+                .and_then(|v| v.downcast_ref::<i64>().copied()),
+            Some(1)
+        );
+
+        // 3. Changing character_set_client / character_set_connection / collation_connection isolates.
+        vars.systems
+            .insert(CharacterSetClient.to_owned(), "latin1".to_owned());
+        assert!(vars.get_non_prepared_plan_cache_stmt(sql).is_none());
+        vars.systems
+            .insert(CharacterSetClient.to_owned(), "utf8mb4".to_owned());
+        vars.systems
+            .insert(CharacterSetConnection.to_owned(), "gbk".to_owned());
+        assert!(vars.get_non_prepared_plan_cache_stmt(sql).is_none());
+        vars.systems
+            .insert(CharacterSetConnection.to_owned(), "utf8mb4".to_owned());
+        vars.systems.insert(
+            CollationConnection.to_owned(),
+            "utf8mb4_general_ci".to_owned(),
+        );
+        assert!(vars.get_non_prepared_plan_cache_stmt(sql).is_none());
+
+        // 4. Raw bytes containing NUL and non-UTF-8 bytes do not collide across length-prefixed fields.
+        vars.systems
+            .insert(CollationConnection.to_owned(), "utf8mb4_bin".to_owned());
+        let raw_a = b"SELECT '\xff\x00' FROM `t` WHERE `id`=?";
+        let raw_b = b"SELECT '\xff' FROM `t` WHERE `id`=?";
+        vars.add_non_prepared_plan_cache_stmt(raw_a, Arc::new(10i64));
+        assert!(vars.get_non_prepared_plan_cache_stmt(raw_b).is_none());
+        assert_eq!(
+            vars.get_non_prepared_plan_cache_stmt(raw_a)
+                .and_then(|v| v.downcast_ref::<i64>().copied()),
+            Some(10)
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn non_prepared_plan_cache_stmt_zero_size_panics_like_go() {
+        let mut vars = SessionVars::new(Box::new(DefaultOnlyGlobalAccessor));
+        assert_eq!(vars.session_plan_cache_size, 0);
+        vars.add_non_prepared_plan_cache_stmt(b"SELECT * FROM `t`", Arc::new(1i64));
     }
 }
