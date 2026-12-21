@@ -14,6 +14,8 @@ tidb-base = { workspace = true }
 tidb-metrics = { workspace = true }
 # Unified logging types (ContextLogger / OwnedLogField) for expensive_query (rank 1 < rank 15).
 tidb-log = { workspace = true }
+# Statement summary, plan decoding (D13.2 S6), and Top SQL stats/metadata (D14.3, rank 10 < rank 15).
+tidb-observe = { workspace = true }
 # Execution statistics (ExecDetails / CopTasksDetails) for expensive_query (rank 4 < rank 15).
 tidb-execdetails = { workspace = true }
 # The AST the session executes (ADR 0010 §4.2: the only boundary to the semantic core).
@@ -41,8 +43,6 @@ tidb-chunk = { workspace = true }
 tidb-memory = { workspace = true }
 # The ExecPool the executors' tasks run on (N3).
 tidb-runtime = { workspace = true }
-# Top SQL statement stats & metadata registration (D14.3, rank 10 < rank 15).
-tidb-observe = { workspace = true }
 arc-swap = "1"
 futures = { workspace = true }
 parking_lot = "0.12"

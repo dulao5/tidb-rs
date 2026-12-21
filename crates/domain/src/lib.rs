@@ -12,6 +12,7 @@
 
 pub mod analyze_jobs;
 pub mod bind_info;
+pub mod bind_info_capture;
 pub mod bind_info_write;
 pub mod column_stats_usage;
 pub mod domain;
@@ -40,6 +41,10 @@ pub use bind_info::{
     LAST_PLAN_BINDING_UPDATE_TIME, PrepareBindingHintsFn, calc_bind_cache_kv_mem,
     count_enabled_bindings_in_storage, load_bind_info_entries_for_digest, load_bind_info_snapshot,
     load_bind_info_snapshot_with_loc, parse_bind_info_lease, set_prepare_binding_hints,
+};
+pub use bind_info_capture::{
+    CaptureFilter, CaptureTableFilter, extract_capture_filter_from_rows, generate_binding_sql,
+    load_capture_blacklist_rows, parse_capture_table_filter,
 };
 pub use bind_info_write::{
     BINDING_STATUS_DELETED, BINDING_STATUS_DISABLED, BINDING_STATUS_ENABLED, BINDING_STATUS_USING,

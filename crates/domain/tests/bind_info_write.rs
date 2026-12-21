@@ -1051,3 +1051,241 @@ fn schema_validation_rejects_unsupported_shapes() {
     }));
     assert!(BindInfoWriteSchema::resolve(MYSQL_DB_ID, Arc::new(tbl)).is_err());
 }
+
+#[tokio::test]
+async fn d132_s6_capture_table_filter_blacklist_and_generate_binding_sql() {
+    use std::collections::BTreeSet;
+    use tidb_base::gostd::time::utc;
+    use tidb_domain::{
+        extract_capture_filter_from_rows, generate_binding_sql, parse_capture_table_filter,
+    };
+    use tidb_kv::key::{Handle, IntHandle};
+    use tidb_observe::stmtsummary::BindableStmt;
+    use tidb_parser::{ParseOptions, parse};
+    use tidb_tablecodec::tablecodec as tc;
+    use tidb_types::datum::new_collation_string_datum;
+
+    // 1. `parse_capture_table_filter`: valid wildcards/regexps/quotes vs invalid patterns.
+    let f_all = parse_capture_table_filter("*.*").expect("*.*");
+    assert!(f_all.match_table("any_db", "any_tbl"));
+    let f_glob = parse_capture_table_filter("db?.t*").expect("db?.t*");
+    assert!(f_glob.match_table("db1", "t_orders"));
+    assert!(!f_glob.match_table("db10", "t_orders"));
+    let f_class = parse_capture_table_filter("db[a-z].t[!0-9]").expect("char class");
+    assert!(f_class.match_table("dba", "tx"));
+    assert!(!f_class.match_table("dba", "t5"));
+    let f_re = parse_capture_table_filter("/^app_/.t").expect("regexp");
+    assert!(f_re.match_table("app_prod", "t"));
+    assert!(!f_re.match_table("other", "t"));
+    let f_bq = parse_capture_table_filter("`db.1`.`t`").expect("backquoted");
+    assert!(f_bq.match_table("db.1", "t"));
+    let f_dq = parse_capture_table_filter(r#""db.2"."t""#).expect("double-quoted");
+    assert!(f_dq.match_table("db.2", "t"));
+
+    for bad in ["!db.t", "@file", "", "db", "db.t.extra", r"\a.t"] {
+        assert!(
+            parse_capture_table_filter(bad).is_none(),
+            "invalid capture table filter `{bad}` must return None"
+        );
+    }
+
+    // 2. `extract_capture_filter_from_rows`: table, user, max valid frequency, ignore invalid.
+    let filter = extract_capture_filter_from_rows(&[
+        ("table".to_owned(), "app.blocked*".to_owned()),
+        ("user".to_owned(), "BlockedUser".to_owned()),
+        ("frequency".to_owned(), "0".to_owned()),
+        ("frequency".to_owned(), "not_a_number".to_owned()),
+        ("frequency".to_owned(), "3".to_owned()),
+        ("frequency".to_owned(), "2".to_owned()),
+        ("unknown_type".to_owned(), "foo".to_owned()),
+    ]);
+    assert_eq!(filter.frequency, 3);
+    assert!(filter.users.contains("blockeduser"));
+    assert_eq!(filter.tables.len(), 1);
+    assert!(!filter.is_empty());
+
+    // 3. `generate_binding_sql`: simple SELECT, hint replacement, CTE, param check, unported DML.
+    let parse_one = |sql: &str| {
+        parse(sql, &ParseOptions::default())
+            .unwrap()
+            .stmts
+            .pop()
+            .unwrap()
+    };
+
+    let mut s1 = parse_one("SELECT /*+ ignore_index(t, idx) */ * FROM t WHERE a = 1");
+    let got1 = generate_binding_sql(
+        &mut s1,
+        "use_index(@`sel_1` `app`.`t` `idx_a`)",
+        true,
+        "app",
+    );
+    assert_eq!(
+        got1,
+        "SELECT /*+ use_index(@`sel_1` `app`.`t` `idx_a`)*/ * FROM `app`.`t` WHERE `a` = 1"
+    );
+
+    let mut s_cte = parse_one("WITH c AS (SELECT a FROM t) SELECT * FROM c");
+    let got_cte = generate_binding_sql(&mut s_cte, "hash_agg()", true, "app");
+    assert_eq!(
+        got_cte,
+        "WITH `c` AS (SELECT `a` FROM `app`.`t`) SELECT /*+ hash_agg()*/ * FROM `c`"
+    );
+
+    let mut s_param = parse_one("SELECT * FROM t WHERE a = ?");
+    assert_eq!(
+        generate_binding_sql(&mut s_param, "use_index(t, idx)", false, "app"),
+        ""
+    );
+    assert_eq!(
+        generate_binding_sql(&mut s_param, "use_index(t, idx)", true, "app"),
+        "SELECT /*+ use_index(t, idx)*/ * FROM `app`.`t` WHERE `a` = ?"
+    );
+
+    let mut s_dml = parse_one("DELETE FROM t WHERE a = 1");
+    assert_eq!(
+        generate_binding_sql(&mut s_dml, "use_index(t, idx)", true, "app"),
+        ""
+    );
+
+    let mut s_empty_hint = parse_one("SELECT * FROM t");
+    assert_eq!(generate_binding_sql(&mut s_empty_hint, "", true, "app"), "");
+
+    // 4. `Domain::capture_baselines_from` + real KV `mysql.capture_plan_baselines_blacklist`:
+    let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let (raw_store, _bind_store, domain) = setup_domain(700, 68, true, t0).await;
+
+    // Seed `mysql.capture_plan_baselines_blacklist` table meta + 2 blacklist rows in `raw_store`.
+    let bl_tbl_id = 109i64;
+    let bl_tbl = TableInfo {
+        id: bl_tbl_id,
+        name: CIStr::new("capture_plan_baselines_blacklist"),
+        columns: Some(vec![
+            Arc::new(ColumnInfo {
+                id: 1,
+                name: CIStr::new("filter_type"),
+                offset: 0,
+                field_type: FieldType::new(TypeVarchar),
+                state: StatePublic,
+                ..Default::default()
+            }),
+            Arc::new(ColumnInfo {
+                id: 2,
+                name: CIStr::new("filter_value"),
+                offset: 1,
+                field_type: FieldType::new(TypeVarchar),
+                state: StatePublic,
+                ..Default::default()
+            }),
+        ]),
+        state: StatePublic,
+        ..Default::default()
+    };
+    {
+        let empty = BTreeMap::new();
+        let s = new_structure(Arc::new(common::MemSnap(empty)), b"m");
+        let tbl_key = s.encode_hash_data_key(
+            &meta::db_key_of(MYSQL_DB_ID),
+            &meta::table_key_of(bl_tbl_id),
+        );
+        let tbl_json = bl_tbl.marshal_json().unwrap().into_bytes();
+        let ver_key = s.encode_string_data_key(b"SchemaVersionKey");
+
+        let encode_bl_row = |handle: i64, ft: &str, fv: &str| {
+            let k = tc::encode_row_key_with_handle(bl_tbl_id, &Handle::Int(IntHandle(handle))).0;
+            let datums = [
+                new_collation_string_datum(ft, "utf8mb4_bin"),
+                new_collation_string_datum(fv, "utf8mb4_bin"),
+            ];
+            let v = tc::encode_row(Some(&utc()), &datums, &[1, 2], None, None).unwrap();
+            (k, v)
+        };
+        let (rk1, rv1) = encode_bl_row(1, "table", "app.t_blacklisted");
+        let (rk2, rv2) = encode_bl_row(2, "user", "blocked_u");
+        let (rk3, rv3) = encode_bl_row(3, "frequency", "2");
+
+        let mut map = raw_store.versions.lock();
+        map.insert(tbl_key, vec![(2, Some(tbl_json))]);
+        map.insert(ver_key, vec![(2, Some(b"2".to_vec()))]);
+        map.insert(rk1, vec![(2, Some(rv1))]);
+        map.insert(rk2, vec![(2, Some(rv2))]);
+        map.insert(rk3, vec![(2, Some(rv3))]);
+    }
+    domain.reload().await.expect("reload with blacklist table");
+
+    let extracted = domain.extract_capture_filter_from_storage().await;
+    assert_eq!(extracted.frequency, 2);
+    assert!(extracted.users.contains("blocked_u"));
+    assert_eq!(extracted.tables.len(), 1);
+
+    let mut u_good = BTreeSet::new();
+    u_good.insert("good_u".to_owned());
+    let mut u_blocked_only = BTreeSet::new();
+    u_blocked_only.insert("blocked_u".to_owned());
+    let mut u_mixed = BTreeSet::new();
+    u_mixed.insert("blocked_u".to_owned());
+    u_mixed.insert("other_u".to_owned());
+
+    let stmts = vec![
+        // Eligible SELECT -> captured.
+        BindableStmt {
+            schema: "app".to_owned(),
+            query: "SELECT * FROM t_ok WHERE a = 1".to_owned(),
+            plan_hint: "use_index(@`sel_1` `app`.`t_ok` `idx_a`)".to_owned(),
+            users: u_good.clone(),
+            ..Default::default()
+        },
+        // Table-blacklisted -> skipped.
+        BindableStmt {
+            schema: "app".to_owned(),
+            query: "SELECT * FROM t_blacklisted WHERE a = 1".to_owned(),
+            plan_hint: "use_index(@`sel_1` `app`.`t_blacklisted` `idx_a`)".to_owned(),
+            users: u_good.clone(),
+            ..Default::default()
+        },
+        // Only executed by blacklisted user -> skipped.
+        BindableStmt {
+            schema: "app".to_owned(),
+            query: "SELECT * FROM t_user_blocked WHERE a = 1".to_owned(),
+            plan_hint: "use_index(@`sel_1` `app`.`t_user_blocked` `idx_a`)".to_owned(),
+            users: u_blocked_only,
+            ..Default::default()
+        },
+        // Executed by both blacklisted and non-blacklisted user -> captured!
+        BindableStmt {
+            schema: "app".to_owned(),
+            query: "SELECT * FROM t_mixed_user WHERE a = 1".to_owned(),
+            plan_hint: "use_index(@`sel_1` `app`.`t_mixed_user` `idx_a`)".to_owned(),
+            users: u_mixed,
+            ..Default::default()
+        },
+        // Unported DML -> safely skipped without error/panic.
+        BindableStmt {
+            schema: "app".to_owned(),
+            query: "DELETE FROM t_ok WHERE a = 1".to_owned(),
+            plan_hint: "use_index(@`del_1` `app`.`t_ok` `idx_a`)".to_owned(),
+            users: u_good,
+            ..Default::default()
+        },
+    ];
+
+    domain.capture_baselines_from(&stmts, extracted).await;
+    domain.reload_bind_info().await.unwrap();
+    let captured = domain.list_global_bindings();
+    assert_eq!(
+        captured.len(),
+        2,
+        "expected 2 captured bindings, got {captured:?}"
+    );
+    assert!(
+        captured
+            .iter()
+            .all(|b| b.source == "capture" && b.status == "enabled")
+    );
+    assert!(captured.iter().any(|b| b.original_sql.contains("t_ok")));
+    assert!(
+        captured
+            .iter()
+            .any(|b| b.original_sql.contains("t_mixed_user"))
+    );
+}

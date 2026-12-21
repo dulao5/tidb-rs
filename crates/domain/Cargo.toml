@@ -49,6 +49,10 @@ tokio = { workspace = true, features = ["sync", "time", "rt", "net", "io-util"] 
 tokio-util = "0.7"
 # The instance plan cache gauges.
 tidb-metrics = { workspace = true }
+# v1 statement summary query for D13.2 Slice 6 CaptureBaselines (rank 8 < 12).
+tidb-observe = { workspace = true }
+# Capture blacklist table-filter wildcard/regex matching (D13.2 Slice 6).
+regex = "1"
 # The concurrent fetch of schema groups (errgroup).
 futures = { workspace = true }
 # InfoSyncer etcd registration, topology, minstartts, and DDL owner watch (D06.5 Part 2b).

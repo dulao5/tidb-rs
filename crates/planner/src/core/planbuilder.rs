@@ -2023,16 +2023,15 @@ fn binding_default_db(stmt: &Stmt, current_db: &str) -> String {
 /// `collectStrOrUserVarList` (`pkg/planner/core/planbuilder.go:917-943`): resolves string literals
 /// and `@user_var` elements, splits each by `,`, trims whitespace, and drops empty entries.
 // go: collectStrOrUserVarList L1
-fn collect_str_or_user_var_list(
-    ctx: &PlanCtx<'_>,
+pub fn collect_str_or_user_var_list_from_vars(
+    vars: &SessionVars,
     list: &[tidb_parser::ast::StringOrUserVar],
 ) -> Result<Vec<String>, Error> {
     let mut result = Vec::with_capacity(list.len());
     for single in list {
         let s = if let Some(uv) = &single.user_var {
             use tidb_sessionctx::variable::uservars::UserVarsReader as _;
-            let Some(val) = ctx
-                .vars
+            let Some(val) = vars
                 .state
                 .user_vars
                 .get_user_var_val(&uv.name.to_lowercase())
@@ -2054,6 +2053,13 @@ fn collect_str_or_user_var_list(
         }
     }
     Ok(result)
+}
+
+fn collect_str_or_user_var_list(
+    ctx: &PlanCtx<'_>,
+    list: &[tidb_parser::ast::StringOrUserVar],
+) -> Result<Vec<String>, Error> {
+    collect_str_or_user_var_list_from_vars(ctx.vars, list)
 }
 
 // go: isTiKVIndexByName L1
@@ -3613,24 +3619,140 @@ impl<'ast> PlanBuilder<'ast> {
         Ok(Arc::new(plan))
     }
 
+    /// `constructSQLBindOPFromPlanDigest` (`pkg/planner/core/planbuilder.go:950-1011`).
+    // go: constructSQLBindOPFromPlanDigest L2 (cluster_statements_summary rows prefetched asynchronously in Session before planning)
+    fn construct_sql_bind_op_from_plan_digest(
+        ctx: &mut PlanCtx<'_>,
+        plan_digest: &str,
+        handled_sql_digests: &mut HashSet<String>,
+    ) -> Result<Option<crate::core::common_plans::SQLBindOpDetail>, Error> {
+        let Some(bindable_stmt) = ctx
+            .vars
+            .state
+            .prefetched_history_bindings
+            .as_ref()
+            .and_then(|m| m.get(plan_digest))
+            .and_then(|opt| opt.as_ref())
+            .cloned()
+        else {
+            return Err(Error::plain(format!(
+                "can't find any plans for '{plan_digest}'"
+            )));
+        };
+
+        let parse_opts = tidb_parser::ParseOptions::default().with_charsets(
+            "utf8mb4",
+            &bindable_stmt.charset,
+            &bindable_stmt.collation,
+        );
+        let parsed_orig = tidb_parser::parse(&bindable_stmt.query, &parse_opts).map_err(|pe| {
+            let err = tidb_parser::format_parse_error(&bindable_stmt.query, &pe);
+            Error::plain(format!("binding failed: {err}. Plan Digest: {plan_digest}"))
+        })?;
+        if parsed_orig.stmts.len() != 1 {
+            let err = tidb_base::terror::ClassParser.new_std(tidb_base::errno::ErrSyntax);
+            return Err(Error::plain(format!(
+                "binding failed: {err}. Plan Digest: {plan_digest}"
+            )));
+        }
+        let mut origin_node = parsed_orig.stmts.into_iter().next().expect("1 stmt");
+        if matches!(origin_node, Stmt::Unported(_)) {
+            return Err(crate::bindinfo::unported_binding_ast_error(
+                &bindable_stmt.query,
+                "CREATE BINDING FROM HISTORY on unported/DML statement",
+            ));
+        }
+        let (complete, reason) = crate::hint::check_binding_from_history_complete(
+            &origin_node,
+            &bindable_stmt.plan_hint,
+        );
+        let raw_bind_sql = tidb_domain::generate_binding_sql(
+            &mut origin_node,
+            &bindable_stmt.plan_hint,
+            true,
+            &bindable_stmt.schema,
+        );
+        let parsed_hint = tidb_parser::parse(&raw_bind_sql, &parse_opts).map_err(|pe| {
+            let err = tidb_parser::format_parse_error(&raw_bind_sql, &pe);
+            Error::plain(format!("binding failed: {err}. Plan Digest: {plan_digest}"))
+        })?;
+        if parsed_hint.stmts.len() != 1 {
+            let err = tidb_base::terror::ClassParser.new_std(tidb_base::errno::ErrSyntax);
+            return Err(Error::plain(format!(
+                "binding failed: {err}. Plan Digest: {plan_digest}"
+            )));
+        }
+        let hint_node = parsed_hint.stmts.into_iter().next().expect("1 stmt");
+        let restored_sql = origin_node
+            .restore_with_default_db(&bindable_stmt.schema)
+            .unwrap_or_default();
+        let bind_sql = hint_node
+            .restore_with_default_db(&bindable_stmt.schema)
+            .unwrap_or_default();
+        let db = binding_default_db(&origin_node, &bindable_stmt.schema);
+        let (normd_orig_sql, sql_digest_with_db) =
+            tidb_parser::normalize_digest_for_binding(&restored_sql);
+        let sql_digest_str = sql_digest_with_db.string().to_owned();
+        if handled_sql_digests.contains(&sql_digest_str) {
+            ctx.vars.stmt_ctx().append_warning(Error::plain(format!(
+                "{plan_digest} is ignored because it corresponds to the same SQL digest as another Plan Digest"
+            )));
+            return Ok(None);
+        }
+        handled_sql_digests.insert(sql_digest_str.clone());
+        if !complete {
+            ctx.vars.stmt_ctx().append_warning(Error::plain(format!(
+                "{reason}. Plan Digest: {plan_digest}"
+            )));
+        }
+        Ok(Some(crate::core::common_plans::SQLBindOpDetail {
+            normd_orig_sql,
+            bind_sql,
+            db,
+            charset: bindable_stmt.charset,
+            collation: bindable_stmt.collation,
+            source: "history".to_owned(),
+            sql_digest: sql_digest_str,
+            plan_digest: plan_digest.to_owned(),
+            new_status: String::new(),
+        }))
+    }
+
     /// `PlanBuilder.buildCreateBindPlanFromPlanDigest` (`pkg/planner/core/planbuilder.go:1013-1041`).
-    // glue: stub of buildCreateBindPlanFromPlanDigest, blocked-by:D13.2 (Slice 6: CREATE BINDING FROM HISTORY async cluster_statements_summary fetch + decode)
+    // go: PlanBuilder.buildCreateBindPlanFromPlanDigest L1
     fn build_create_bind_plan_from_plan_digest(
         &mut self,
         ctx: &mut PlanCtx<'_>,
         v: &tidb_parser::ast::CreateBindingStmt,
     ) -> Result<PhysicalPlanRef, Error> {
+        use crate::core::common_plans::{SQLBindOpType, SQLBindPlan};
         use crate::core::logical_plan_builder::append_visit_info;
 
         let plan_digests = collect_str_or_user_var_list(ctx, &v.plan_digests)?;
         if plan_digests.is_empty() {
             return Err(Error::plain("plan digest is empty"));
         }
+        let mut handled_sql_digests = HashSet::with_capacity(plan_digests.len());
+        let mut op_details = Vec::with_capacity(plan_digests.len());
+        for plan_digest in &plan_digests {
+            if let Some(op) = Self::construct_sql_bind_op_from_plan_digest(
+                ctx,
+                plan_digest,
+                &mut handled_sql_digests,
+            )? {
+                op_details.push(op);
+            }
+        }
+        let plan = SQLBindPlan {
+            base: new_base_physical_plan(ctx, "", 0),
+            schema: tidb_expression::Schema::default(),
+            output_names: Vec::new(),
+            sql_bind_op: SQLBindOpType::OpSQLBindCreate,
+            is_global: v.global_scope,
+            details: op_details,
+        };
         append_visit_info(&mut self.visit_info, mysql::SuperPriv.0, "", "", "", None);
-        Err(blocked(
-            "D13.2",
-            "CREATE BINDING FROM HISTORY (wired in D13.2 Slice 6)",
-        ))
+        Ok(Arc::new(plan))
     }
 
     /// `PlanBuilder.buildDropBindPlan` (`pkg/planner/core/planbuilder.go:797-837`).

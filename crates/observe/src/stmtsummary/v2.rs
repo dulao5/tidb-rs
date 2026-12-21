@@ -8,7 +8,7 @@
 //! `enabled_internal()` return `false` and `add()` is a no-op, ensuring v1
 //! `StmtSummaryByDigestMap` is never touched.
 
-use super::statement_summary::{StmtExecInfo, StmtSummaryByDigestMap};
+use super::statement_summary::{BindableStmt, StmtExecInfo, StmtSummaryByDigestMap};
 
 /// Returns whether persistent statements summary v2 (`tidb_stmt_summary_enable_persistent`)
 /// is enabled in the instance configuration.
@@ -45,4 +45,14 @@ pub fn enabled_internal() -> bool {
         return false;
     }
     super::enabled_internal()
+}
+
+/// GetMoreThanCntBindableStmt wraps `GlobalStmtSummary` and v1
+/// `StmtSummaryByDigestMap.GetMoreThanCntBindableStmt` (`D13.2` Slice 6).
+// go: GetMoreThanCntBindableStmt L2 (GlobalStmtSummary persistent v2 is deferred to D14.3; returns empty when persistent mode is enabled)
+pub fn get_more_than_cnt_bindable_stmt(cnt: i64) -> Vec<BindableStmt> {
+    if is_persistent_enabled() {
+        return Vec::new();
+    }
+    StmtSummaryByDigestMap.get_more_than_cnt_bindable_stmt(cnt)
 }
