@@ -133,8 +133,8 @@ pub async fn decode_key(key: &[u8], is: &InfoSchemaV2) -> Result<DecodedKey, Err
     result.table_id = table_or_partition_id;
 
     let mut table = is
-        .table_by_id(Ctx::background(), table_or_partition_id)
-        .await;
+        .table_by_id_checked(Ctx::background(), table_or_partition_id)
+        .await?;
     let mut table_found = table.is_some();
 
     if let Some(ref tbl) = table {
@@ -150,8 +150,9 @@ pub async fn decode_key(key: &[u8], is: &InfoSchemaV2) -> Result<DecodedKey, Err
         result.db_id = schema.id;
         result.db_name = schema.name.o.clone();
     } else {
-        let (part_tbl, schema, partition) =
-            is.find_table_by_partition_id(table_or_partition_id).await;
+        let (part_tbl, schema, partition) = is
+            .find_table_by_partition_id_checked(table_or_partition_id)
+            .await?;
         if let Some(tbl) = part_tbl {
             table_found = true;
             result.table_id = tbl.meta().id;

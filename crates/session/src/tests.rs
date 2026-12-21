@@ -12904,3 +12904,274 @@ async fn d132_s7_plan_cache_binding_quirks_go_bug_kept() {
         "Go v8.5.8 quirk: PointGet plan-cache hit sets found_in_binding = !bind_sql.is_empty()"
     );
 }
+
+#[tokio::test]
+async fn strict_decode_and_1105_propagation_across_show_is_ddl_and_domain() {
+    use tidb_base::incompatible_metadata::is_incompatible_metadata;
+    use tidb_base::mysql;
+    use tidb_infoschema::autoid::Requirement;
+    use tidb_infoschema::infoschema_v2::{TableItem, new_data};
+    use tidb_model::{
+        ColumnInfo, DBInfo, PartitionDefinition, PartitionInfo, StatePublic, TableInfo,
+    };
+    use tidb_parser::model::CIStr;
+    use tidb_sessionctx::context::{DomainAccessor, LatestTableByNameLookup, LatestTableLookup};
+    use tidb_types::field_type::new_field_type;
+
+    struct KvReq(Arc<MockStore>);
+    impl Requirement for KvReq {
+        fn store(&self) -> Arc<dyn Storage> {
+            Arc::clone(&self.0) as Arc<dyn Storage>
+        }
+    }
+
+    let make_col = |id: i64, offset: isize, name: &str| -> Arc<ColumnInfo> {
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset,
+            field_type: new_field_type(mysql::TypeLong),
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+
+    let test_db = DBInfo {
+        id: 10,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    let ok_tbl = TableInfo {
+        id: 4001,
+        dbid: 10,
+        name: CIStr::new("ok_tbl"),
+        columns: Some(vec![make_col(1, 0, "id")]),
+        state: StatePublic,
+        version: 5,
+        ..Default::default()
+    };
+    let v6_tbl = TableInfo {
+        id: 4002,
+        dbid: 10,
+        name: CIStr::new("v6_tbl"),
+        columns: Some(vec![make_col(1, 0, "id")]),
+        state: StatePublic,
+        version: 6,
+        ..Default::default()
+    };
+    let unknown_tbl = TableInfo {
+        id: 4003,
+        dbid: 10,
+        name: CIStr::new("unknown_tbl"),
+        columns: Some(vec![make_col(1, 0, "id")]),
+        state: StatePublic,
+        version: 5,
+        ..Default::default()
+    };
+    let mut unknown_json = unknown_tbl.marshal_json().unwrap();
+    assert!(unknown_json.ends_with('}'));
+    unknown_json.pop();
+    unknown_json.push_str(r#","future_visibility":1}"#);
+
+    let part_v6_tbl = TableInfo {
+        id: 4004,
+        dbid: 10,
+        name: CIStr::new("part_v6"),
+        columns: Some(vec![make_col(1, 0, "id")]),
+        state: StatePublic,
+        version: 6,
+        partition: Some(Box::new(PartitionInfo {
+            enable: true,
+            definitions: Some(vec![PartitionDefinition {
+                id: 40040,
+                name: CIStr::new("p0"),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+
+    let store = MockStore::new(10);
+    {
+        let st = tidb_infoschema::structure::new_structure(
+            store.get_snapshot(Version { ver: u64::MAX }),
+            b"m",
+        );
+        let mut map = store.rows.lock();
+        map.insert(
+            st.encode_hash_data_key(b"DBs", &tidb_infoschema::meta::db_key_of(10)),
+            test_db.marshal_json().unwrap().into_bytes(),
+        );
+        map.insert(
+            st.encode_hash_data_key(
+                &tidb_infoschema::meta::db_key_of(10),
+                &tidb_infoschema::meta::table_key_of(4001),
+            ),
+            ok_tbl.marshal_json().unwrap().into_bytes(),
+        );
+        map.insert(
+            st.encode_hash_data_key(
+                &tidb_infoschema::meta::db_key_of(10),
+                &tidb_infoschema::meta::table_key_of(4002),
+            ),
+            v6_tbl.marshal_json().unwrap().into_bytes(),
+        );
+        map.insert(
+            st.encode_hash_data_key(
+                &tidb_infoschema::meta::db_key_of(10),
+                &tidb_infoschema::meta::table_key_of(4003),
+            ),
+            unknown_json.into_bytes(),
+        );
+        map.insert(
+            st.encode_hash_data_key(
+                &tidb_infoschema::meta::db_key_of(10),
+                &tidb_infoschema::meta::table_key_of(4004),
+            ),
+            part_v6_tbl.marshal_json().unwrap().into_bytes(),
+        );
+    }
+
+    let data = new_data();
+    let mut is_builder = tidb_infoschema::new_builder(
+        Some(Arc::new(KvReq(Arc::clone(&store)))),
+        None,
+        Arc::clone(&data),
+    );
+    let mut init_db = test_db.clone();
+    init_db.deprecated.tables = Some(vec![Arc::new(ok_tbl.clone())]);
+    is_builder
+        .init_with_db_infos(vec![init_db], Vec::new(), Vec::new(), 1)
+        .await
+        .unwrap();
+    // Register `v6_tbl`, `unknown_tbl`, `part_v6` as cold name-only entries (simulating
+    // a cold table written by a newer Go version after full load).
+    for (tid, name) in [(4002, "v6_tbl"), (4003, "unknown_tbl"), (4004, "part_v6")] {
+        data.add_name_only(TableItem {
+            db_name: CIStr::new("test"),
+            db_id: 10,
+            table_name: CIStr::new(name),
+            table_id: tid,
+            schema_version: 1,
+            tomb: false,
+        });
+    }
+    let is: tidb_executor::glue::InfoSchemaRef = Arc::new(is_builder.build(u64::MAX).await);
+
+    let domain = Arc::new(tidb_domain::new_domain(
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>
+    ));
+    domain.info_cache().insert(Arc::clone(&is), 0);
+
+    let mut s = session(&store);
+    s.set_domain(Some(Arc::clone(&domain)));
+    s.set_domain_info_schema(Arc::clone(&is));
+    s.vars_mut().current_db = "test".to_owned();
+
+    async fn query_col0(s: &mut Session, sql: &str) -> Result<Vec<String>, Error> {
+        let mut rs = s.execute_stmt(parse(sql), sql).await?.expect("result set");
+        let mut chk = rs.new_chunk()?;
+        let mut out = Vec::new();
+        loop {
+            rs.next(s, &mut chk).await?;
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for r in 0..chk.num_rows() {
+                out.push(String::from_utf8_lossy(chk.get_row(r).get_string(0)).into_owned());
+            }
+        }
+        let _ = rs.close(s).await;
+        Ok(out)
+    }
+
+    // 1. Slow paths through `schema_table_infos`: I_S.TABLES (with ENGINE), I_S.COLUMNS,
+    //    SHOW FULL TABLES, SHOW TABLE STATUS must strictly decode, isolate v6_tbl/unknown_tbl/part_v6,
+    //    and return ONLY `ok_tbl` (never silently expose newer-version tables).
+    let is_tables_slow = query_col0(
+        &mut s,
+        "SELECT TABLE_NAME, ENGINE FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'test'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(is_tables_slow, vec!["ok_tbl"]);
+
+    let is_cols_slow = query_col0(
+        &mut s,
+        "SELECT TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'test'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(is_cols_slow, vec!["ok_tbl"]);
+
+    let show_full = query_col0(&mut s, "SHOW FULL TABLES FROM test")
+        .await
+        .unwrap();
+    assert_eq!(show_full, vec!["ok_tbl"]);
+
+    let show_status = query_col0(&mut s, "SHOW TABLE STATUS FROM test")
+        .await
+        .unwrap();
+    assert_eq!(show_status, vec!["ok_tbl"]);
+
+    // 2. Name-only listings AFTER lazy isolation (`record_incompatible_table`):
+    //    `SHOW TABLES` (`schema_simple_table_infos`) and `I_S.TABLES` fast path (`iterate_all_table_items`)
+    //    must immediately hide `v6_tbl`, `unknown_tbl`, and `part_v6`.
+    let show_tables = query_col0(&mut s, "SHOW TABLES FROM test").await.unwrap();
+    assert_eq!(show_tables, vec!["ok_tbl"]);
+
+    let is_tables_fast = query_col0(
+        &mut s,
+        "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'test'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(is_tables_fast, vec!["ok_tbl"]);
+
+    // 3. Direct queries & I_S ID lookups must STILL return `1105` (never `1146` or empty).
+    for sql in [
+        "SELECT * FROM test.v6_tbl",
+        "SELECT * FROM test.unknown_tbl",
+        "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TIDB_TABLE_ID = 4002",
+        "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TIDB_TABLE_ID = 4003",
+        "SHOW TABLE test.v6_tbl NEXT_ROW_ID",
+        "CREATE INDEX idx_h ON test.v6_tbl(id) TYPE HYPO",
+        "DROP HYPO INDEX IF EXISTS idx_h ON test.v6_tbl",
+    ] {
+        let err = query_col0(&mut s, sql)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected 1105 error for `{sql}`"));
+        assert!(
+            is_incompatible_metadata(&err),
+            "expected 1105 for `{sql}`, got {err:?}"
+        );
+    }
+
+    // 4. `DomainAccessor::latest_table_by_name_resident` and `latest_table_by_id_resident`
+    //    must return `Incompatible(1105)` instead of `NotFound`.
+    for (tid, name) in [(4002, "v6_tbl"), (4003, "unknown_tbl")] {
+        assert!(matches!(
+            domain.latest_table_by_id_resident(tid),
+            LatestTableLookup::Incompatible(ref e) if is_incompatible_metadata(e)
+        ));
+        assert!(matches!(
+            domain.latest_table_by_name_resident(&CIStr::new("test"), &CIStr::new(name)),
+            LatestTableByNameLookup::Incompatible(ref e) if is_incompatible_metadata(e)
+        ));
+    }
+
+    // 5. `keydecoder::decode_key` must propagate `1105` on an incompatible table record key.
+    let mut enc_handle = Vec::new();
+    tidb_codec::encode_int(&mut enc_handle, 1);
+    let rec_key = tidb_tablecodec::encode_row_key(4002, &enc_handle);
+    let kd_err = tidb_executor::keydecoder::decode_key(&rec_key, is.as_ref())
+        .await
+        .unwrap_err();
+    assert!(
+        is_incompatible_metadata(&kd_err),
+        "keydecoder must propagate 1105, got {kd_err:?}"
+    );
+}

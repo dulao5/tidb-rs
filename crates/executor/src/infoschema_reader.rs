@@ -2339,7 +2339,7 @@ impl MemTableRetriever {
         is: &tidb_infoschema::InfoSchemaV2,
         table_id: i64,
     ) -> Result<tidb_store::driver::helper::PdRegionsInfo, Error> {
-        let Some(tbl) = is.table_by_id(Ctx::background(), table_id).await else {
+        let Some(tbl) = is.table_by_id_checked(Ctx::background(), table_id).await? else {
             return Err(ErrTableNotExists.fast_gen_by_args(go_args![table_id]));
         };
         let Some(pt) = tbl.meta().get_partition_info() else {
@@ -2560,7 +2560,7 @@ impl MemTableRetriever {
                 &self.is,
                 table_id,
             )
-            .await
+            .await?
             {
                 continue;
             }
@@ -3364,7 +3364,7 @@ async fn table_or_partition_not_exist(
     partition_name: &str,
     is: &InfoSchemaRef,
     table_id: i64,
-) -> bool {
+) -> Result<bool, Error> {
     if partition_name.is_empty() {
         match is
             .table_by_name(
@@ -3374,12 +3374,16 @@ async fn table_or_partition_not_exist(
             )
             .await
         {
-            Ok(cur_table) => cur_table.meta().id != table_id,
-            Err(_) => true,
+            Ok(cur_table) => Ok(cur_table.meta().id != table_id),
+            Err(err) if tidb_infoschema::error::ErrTableNotExists.equal(&err) => Ok(true),
+            Err(err) if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) => {
+                Err(err)
+            }
+            Err(_) => Ok(true),
         }
     } else {
-        let (_, _, part_info) = is.find_table_by_partition_id(table_id).await;
-        part_info.is_none()
+        let (_, _, part_info) = is.find_table_by_partition_id_checked(table_id).await?;
+        Ok(part_info.is_none())
     }
 }
 
@@ -3720,7 +3724,7 @@ pub(crate) async fn list_schemas_and_tables(
     if !ec.table_id.is_empty() {
         let table_ids = base.get_schema_object_names(ec.table_id);
         if !table_ids.is_empty() {
-            let table_map = find_tables_by_id(is, &table_ids, &table_names).await;
+            let table_map = find_tables_by_id(is, &table_ids, &table_names).await?;
             let table_slice: Vec<Arc<TableInfo>> = table_map.into_values().collect();
             let table_slice = base.filter_by_regexp(ec.table, table_slice, |t| t.name.o.as_str());
             return Ok(find_schemas_for_tables(base, is, table_slice));
@@ -3729,7 +3733,7 @@ pub(crate) async fn list_schemas_and_tables(
     if !ec.partition_id.is_empty() {
         let part_ids = base.get_schema_object_names(ec.partition_id);
         if !part_ids.is_empty() {
-            let table_map = find_tables_by_part_id(is, &part_ids, &table_names).await;
+            let table_map = find_tables_by_part_id(is, &part_ids, &table_names).await?;
             let table_slice: Vec<Arc<TableInfo>> = table_map.into_values().collect();
             let table_slice = base.filter_by_regexp(ec.table, table_slice, |t| t.name.o.as_str());
             return Ok(find_schemas_for_tables(base, is, table_slice));
@@ -3750,11 +3754,11 @@ async fn find_tables_by_id(
     is: &InfoSchemaRef,
     table_ids: &[CIStr],
     table_names: &[CIStr],
-) -> BTreeMap<i64, Arc<TableInfo>> {
+) -> Result<BTreeMap<i64, Arc<TableInfo>>, Error> {
     let tbl_name_set: HashSet<&str> = table_names.iter().map(|n| n.l.as_str()).collect();
     let mut tables = BTreeMap::new();
     for tid in parse_ids(table_ids) {
-        let Some(tbl) = is.table_by_id(Ctx::background(), tid).await else {
+        let Some(tbl) = is.table_by_id_checked(Ctx::background(), tid).await? else {
             continue;
         };
         let tbl_info = tbl.meta();
@@ -3766,7 +3770,7 @@ async fn find_tables_by_id(
         }
         tables.insert(tbl_info.id, Arc::clone(tbl_info));
     }
-    tables
+    Ok(tables)
 }
 
 /// `findTablesByPartID` (`memtable_infoschema_extractor.go:647-671`).
@@ -3775,11 +3779,11 @@ async fn find_tables_by_part_id(
     is: &InfoSchemaRef,
     part_ids: &[CIStr],
     table_names: &[CIStr],
-) -> BTreeMap<i64, Arc<TableInfo>> {
+) -> Result<BTreeMap<i64, Arc<TableInfo>>, Error> {
     let tbl_name_set: HashSet<&str> = table_names.iter().map(|n| n.l.as_str()).collect();
     let mut tables = BTreeMap::new();
     for pid in parse_ids(part_ids) {
-        let (Some(tbl), _, _) = is.find_table_by_partition_id(pid).await else {
+        let (Some(tbl), _, _) = is.find_table_by_partition_id_checked(pid).await? else {
             continue;
         };
         let tbl_info = tbl.meta();
@@ -3788,7 +3792,7 @@ async fn find_tables_by_part_id(
         }
         tables.insert(tbl_info.id, Arc::clone(tbl_info));
     }
-    tables
+    Ok(tables)
 }
 
 /// `findTableAndSchemaByName` (`memtable_infoschema_extractor.go:673-715`).
@@ -5125,18 +5129,22 @@ impl TableStorageStatsRetriever {
                 }
             } else {
                 for tb_name in &self.extractor.table_name {
-                    if let Ok(tb) = self
+                    match self
                         .is
                         .table_by_name(Ctx::background(), &CIStr::new(&db), &CIStr::new(tb_name))
                         .await
                     {
-                        let meta = tb.meta();
-                        if checker(&db, &meta.name.l) {
-                            self.initial_tables.push(InitialTable {
-                                db: db.clone(),
-                                table: Arc::clone(meta),
-                            });
+                        Ok(tb) => {
+                            let meta = tb.meta();
+                            if checker(&db, &meta.name.l) {
+                                self.initial_tables.push(InitialTable {
+                                    db: db.clone(),
+                                    table: Arc::clone(meta),
+                                });
+                            }
                         }
+                        Err(err) if tidb_infoschema::error::ErrTableNotExists.equal(&err) => {}
+                        Err(err) => return Err(err),
                     }
                 }
             }

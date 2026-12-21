@@ -4236,13 +4236,18 @@ impl DomainAccessor for Domain {
             return LatestTableLookup::NotFound;
         };
         let schema_version = is.schema_meta_version();
-        match is.table_by_id_resident(table_id) {
+        match is.table_by_id_resident_checked(table_id) {
             Ok(Some(tbl)) => LatestTableLookup::Found(Arc::clone(tbl.meta())),
             Ok(None) => LatestTableLookup::NotFound,
-            Err(()) => LatestTableLookup::NotResident {
-                table_id,
-                schema_version,
-            },
+            Err(tidb_infoschema::infoschema_v2::ResidentTableByIdError::NotResident) => {
+                LatestTableLookup::NotResident {
+                    table_id,
+                    schema_version,
+                }
+            }
+            Err(tidb_infoschema::infoschema_v2::ResidentTableByIdError::Incompatible(err)) => {
+                LatestTableLookup::Incompatible(err)
+            }
         }
     }
 
@@ -4259,6 +4264,9 @@ impl DomainAccessor for Domain {
         match is.table_by_name_resident(schema, table) {
             Ok(Some(tbl)) => LatestTableByNameLookup::Found(Arc::clone(tbl.meta())),
             Ok(None) => LatestTableByNameLookup::NotResident { schema_version },
+            Err(err) if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) => {
+                LatestTableByNameLookup::Incompatible(err)
+            }
             Err(_) => LatestTableByNameLookup::NotFound,
         }
     }

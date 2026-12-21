@@ -180,9 +180,21 @@ pub struct Data {
     /// without poisoning other tables or degrading to `1146 Table doesn't exist`.
     incompatible_by_id: RwLock<HashMap<i64, IncompatibleTableEntry>>,
     incompatible_by_name: RwLock<HashMap<(String, String), i64>>,
+    /// Lock-free fast-path gate: `false` when `incompatible_by_id` is empty so hot lookups and
+    /// user-facing listings take zero locks in the common compatible cluster case.
+    has_incompatible: AtomicBool,
     /// Only live `Domain.info_cache.data` should publish `tidbrs_unknown_metadata{kind="table"}`;
     /// throwaway snapshot `Data` instances keep this `false`.
     publish_incompatible_table_gauge: AtomicBool,
+}
+
+/// Error returned by [`InfoSchemaV2::table_by_id_resident_checked`].
+#[derive(Debug)]
+pub enum ResidentTableByIdError {
+    /// Table exists in the index, but its `TableInfo` is not currently resident in SIEVE.
+    NotResident,
+    /// Table is isolated by Layer 3 incompatible metadata (`1105`).
+    Incompatible(Error),
 }
 
 /// Isolated incompatible table metadata record (D06.5 Part 2d Layer 3).
@@ -335,6 +347,7 @@ pub fn new_data() -> Arc<Data> {
         recent_min_ts: AtomicU64::new(0),
         incompatible_by_id: RwLock::new(HashMap::new()),
         incompatible_by_name: RwLock::new(HashMap::new()),
+        has_incompatible: AtomicBool::new(false),
         publish_incompatible_table_gauge: AtomicBool::new(false),
     })
 }
@@ -388,6 +401,7 @@ impl Data {
             }
         }
         by_name.insert((db_l, tbl_l), tid);
+        self.has_incompatible.store(true, Ordering::Release);
         self.publish_table_gauge_count(by_id.len());
         err
     }
@@ -406,6 +420,8 @@ impl Data {
         if by_name.get(&key).copied() == Some(table_id) {
             by_name.remove(&key);
         }
+        self.has_incompatible
+            .store(!by_id.is_empty(), Ordering::Release);
         self.publish_table_gauge_count(by_id.len());
     }
 
@@ -429,6 +445,8 @@ impl Data {
                 by_name.remove(&key);
             }
         }
+        self.has_incompatible
+            .store(!by_id.is_empty(), Ordering::Release);
         self.publish_table_gauge_count(by_id.len());
     }
 
@@ -459,11 +477,16 @@ impl Data {
             );
             by_id.insert(entry.table_id, entry);
         }
+        self.has_incompatible
+            .store(!by_id.is_empty(), Ordering::Release);
         self.publish_table_gauge_count(by_id.len());
     }
 
     /// Returns the explicit `1105 (HY000)` error if `db_name.table_name` is isolated by Layer 3.
     pub fn incompatible_error_by_name(&self, db_name: &str, table_name: &str) -> Option<Error> {
+        if !self.has_incompatible.load(Ordering::Acquire) {
+            return None;
+        }
         let db_l = tidb_base::gostd::to_lower(db_name);
         let tbl_l = tidb_base::gostd::to_lower(table_name);
         let tid = self
@@ -476,6 +499,9 @@ impl Data {
 
     /// Returns the explicit `1105 (HY000)` error if `table_id` is isolated by Layer 3.
     pub fn incompatible_error_by_id(&self, table_id: i64) -> Option<Error> {
+        if !self.has_incompatible.load(Ordering::Acquire) {
+            return None;
+        }
         let entry = self.incompatible_by_id.read().get(&table_id).cloned()?;
         Some(tidb_base::incompatible_metadata::incompatible_table_err(
             &entry.db_name,
@@ -483,6 +509,34 @@ impl Data {
             (entry.version > MAX_SUPPORTED_TABLE_INFO_VERSION).then_some(entry.version),
             &entry.error,
         ))
+    }
+
+    /// Snapshots isolated incompatible table IDs and lowercase `(db, table)` names when non-empty.
+    /// Returns `None` in the common compatible cluster case without taking any lock.
+    fn incompatible_filter_snapshot(&self) -> Option<IncompatibleFilterSnapshot> {
+        if !self.has_incompatible.load(Ordering::Acquire) {
+            return None;
+        }
+        let ids: std::collections::HashSet<i64> =
+            self.incompatible_by_id.read().keys().copied().collect();
+        let names: std::collections::HashSet<(String, String)> =
+            self.incompatible_by_name.read().keys().cloned().collect();
+        if ids.is_empty() && names.is_empty() {
+            None
+        } else {
+            Some(IncompatibleFilterSnapshot { ids, names })
+        }
+    }
+}
+
+struct IncompatibleFilterSnapshot {
+    ids: std::collections::HashSet<i64>,
+    names: std::collections::HashSet<(String, String)>,
+}
+
+impl IncompatibleFilterSnapshot {
+    fn contains(&self, table_id: i64, db_l: &str, tbl_l: &str) -> bool {
+        self.ids.contains(&table_id) || self.names.contains(&(db_l.to_owned(), tbl_l.to_owned()))
     }
 }
 
@@ -1370,6 +1424,7 @@ impl InfoSchemaV2 {
     /// INFORMATION_SCHEMA.TABLES. If visit return false, stop the iterate process.
     // go: infoschemaV2.IterateAllTableItems L1
     pub fn iterate_all_table_items(&self, mut visit: impl FnMut(TableItemOut) -> bool) {
+        let incompat = self.data.incompatible_filter_snapshot();
         let bt = self.data.by_name.read();
         let mut pivot: Option<&TableItem> = None;
         for item in bt.values().rev() {
@@ -1385,13 +1440,18 @@ impl InfoSchemaV2 {
                 continue;
             }
             pivot = Some(item);
-            if !item.tomb
-                && !visit(TableItemOut {
+            if !item.tomb {
+                if let Some(ref filter) = incompat
+                    && filter.contains(item.table_id, &item.db_name.l, &item.table_name.l)
+                {
+                    continue;
+                }
+                if !visit(TableItemOut {
                     db_name: item.db_name.clone(),
                     table_name: item.table_name.clone(),
-                })
-            {
-                return;
+                }) {
+                    return;
+                }
             }
         }
     }
@@ -1650,11 +1710,24 @@ impl InfoSchemaV2 {
     /// and falls back to blocking on the async TiKV load when the SIEVE cache misses.
     // glue: sync bridge over infoschemaV2.TableByID for expression/codec builtins
     pub fn table_by_id_blocking(&self, id: i64) -> Option<TableRef> {
-        match self.table_by_id_resident(id) {
-            Ok(t) => t,
-            Err(()) => run_sync_load(self.r.is_some(), self.table_by_id(Ctx::background(), id))
-                .ok()
-                .flatten(),
+        self.table_by_id_blocking_checked(id).ok().flatten()
+    }
+
+    /// Checked variant of [`Self::table_by_id_blocking`] preserving Layer 3/4 `1105` errors.
+    pub fn table_by_id_blocking_checked(&self, id: i64) -> Result<Option<TableRef>, Error> {
+        match self.table_by_id_resident_checked(id) {
+            Ok(t) => Ok(t),
+            Err(ResidentTableByIdError::Incompatible(err)) => Err(err),
+            Err(ResidentTableByIdError::NotResident) => {
+                match run_sync_load(
+                    self.r.is_some(),
+                    self.table_by_id_checked(Ctx::background(), id),
+                ) {
+                    Ok(res) => res,
+                    Err(err) if is_incompatible_metadata(&err) => Err(err),
+                    Err(_) => Ok(None),
+                }
+            }
         }
     }
 
@@ -1662,16 +1735,32 @@ impl InfoSchemaV2 {
     /// logical table for either a table ID or a partition ID.
     // glue: sync bridge over infoschema.FindTableByTblOrPartID for expression_codec_fn
     pub fn find_table_by_tbl_or_part_id_blocking(&self, id: i64) -> Option<TableRef> {
-        if let Some(tbl) = self.table_by_id_blocking(id) {
-            return Some(tbl);
+        self.find_table_by_tbl_or_part_id_blocking_checked(id)
+            .ok()
+            .flatten()
+    }
+
+    /// Checked variant of [`Self::find_table_by_tbl_or_part_id_blocking`] preserving `1105` errors.
+    pub fn find_table_by_tbl_or_part_id_blocking_checked(
+        &self,
+        id: i64,
+    ) -> Result<Option<TableRef>, Error> {
+        if let Some(tbl) = self.table_by_id_blocking_checked(id)? {
+            return Ok(Some(tbl));
         }
-        let tbl_id = self.table_id_by_partition_id(id)?;
-        let tbl = self.table_by_id_blocking(tbl_id)?;
+        let Some(tbl_id) = self.table_id_by_partition_id(id) else {
+            return Ok(None);
+        };
+        let Some(tbl) = self.table_by_id_blocking_checked(tbl_id)? else {
+            return Ok(None);
+        };
         // Match Go FindTableByPartitionID: requires schema_by_id(tbl.Meta().DBID) and
         // partition metadata to exist.
-        self.schema_by_id(tbl.meta().dbid)?;
-        tbl.meta().get_partition_info()?;
-        Some(tbl)
+        if self.schema_by_id(tbl.meta().dbid).is_none() || tbl.meta().get_partition_info().is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(tbl))
     }
 }
 
@@ -1723,10 +1812,26 @@ impl InfoSchemaV2 {
     // glue: the in-memory part of infoschemaV2.TableByID (spec §11.2)
     #[allow(clippy::result_unit_err)]
     pub fn table_by_id_resident(&self, id: i64) -> Result<Option<TableRef>, ()> {
+        match self.table_by_id_resident_checked(id) {
+            Ok(t) => Ok(t),
+            Err(ResidentTableByIdError::Incompatible(_)) => Ok(None),
+            Err(ResidentTableByIdError::NotResident) => Err(()),
+        }
+    }
+
+    /// Checked variant of [`Self::table_by_id_resident`] that surfaces Layer 3 `1105`
+    /// incompatible metadata errors before checking index/cache residency.
+    pub fn table_by_id_resident_checked(
+        &self,
+        id: i64,
+    ) -> Result<Option<TableRef>, ResidentTableByIdError> {
         if !table_id_is_valid(id) {
             return Ok(None);
         }
         self.keep_alive();
+        if let Some(err) = self.data.incompatible_error_by_id(id) {
+            return Err(ResidentTableByIdError::Incompatible(err));
+        }
         let (itm, ok) = self.search_table_item_by_id(id);
         if !ok {
             return Ok(None);
@@ -1743,7 +1848,7 @@ impl InfoSchemaV2 {
             schema_version: itm.schema_version,
         }) {
             Some(t) => Ok(Some(t)),
-            None => Err(()),
+            None => Err(ResidentTableByIdError::NotResident),
         }
     }
 
@@ -1765,6 +1870,12 @@ impl InfoSchemaV2 {
     pub async fn table_info_by_id(&self, id: i64) -> Option<Arc<TableInfo>> {
         let tbl = self.table_by_id(Ctx::background(), id).await;
         get_table_info(tbl.as_ref())
+    }
+
+    /// Checked variant of [`Self::table_info_by_id`] preserving Layer 3/4 `1105` errors.
+    pub async fn table_info_by_id_checked(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        let tbl = self.table_by_id_checked(Ctx::background(), id).await?;
+        Ok(get_table_info(tbl.as_ref()))
     }
 
     /// keepAlive prevents the "GC life time is shorter than transaction duration" error on
@@ -1800,7 +1911,7 @@ impl InfoSchemaV2 {
         // Using the KV timeout read feature to address the issue of potential DDL lease expiration when
         // the meta region leader is slow. Keep 3000ms for full DB table scans.
         snapshot.set_option(TiKVClientReadTimeout, Box::new(3000u64)); // 3000ms.
-        meta::new_reader(snapshot)
+        meta::new_reader(snapshot).with_strict_meta_decode(true)
     }
 
     /// SchemaTableInfos implements MetaOnlyInfoSchema. `None` for Go's nil slice.
@@ -1826,8 +1937,18 @@ impl InfoSchemaV2 {
             };
             let mut out = Vec::with_capacity(simple.len());
             for item in simple {
-                if let Some(tbl) = self.table_by_id(_ctx, item.id).await {
-                    out.push(Arc::clone(tbl.meta()));
+                match self.table_by_id_checked(_ctx, item.id).await {
+                    Ok(Some(tbl)) => out.push(Arc::clone(tbl.meta())),
+                    Ok(None) => {}
+                    Err(err) if is_incompatible_metadata(&err) => {
+                        if tidb_base::incompatible_metadata::is_core_systable(
+                            &schema.o,
+                            &item.name.o,
+                        ) {
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
                 }
             }
             return Ok(Some(out));
@@ -1839,8 +1960,50 @@ impl InfoSchemaV2 {
                 return Ok(None);
             };
             let m = self.snapshot_reader();
-            match m.list_tables(db_info.id).await {
-                Ok(tbl_infos) => return Ok(Some(tbl_infos.into_iter().map(Arc::new).collect())),
+            match m
+                .scan_db_tables_strict(db_info.id, &db_info.name.o, true)
+                .await
+            {
+                Ok(scan) => {
+                    for inc in scan.incompatible {
+                        let version = inc.table_info.version;
+                        let detail = bare_detail(&inc.error);
+                        if tidb_base::incompatible_metadata::is_core_systable(
+                            &db_info.name.o,
+                            &inc.table_name.o,
+                        ) {
+                            log_incompatible_table_once(
+                                "systable",
+                                &db_info.name.o,
+                                &inc.table_name.o,
+                                inc.table_id,
+                                version,
+                                &detail,
+                            );
+                            return Err(
+                                tidb_base::incompatible_metadata::incompatible_systable_err(
+                                    &db_info.name.o,
+                                    &inc.table_name.o,
+                                    (version > MAX_SUPPORTED_TABLE_INFO_VERSION).then_some(version),
+                                    &detail,
+                                ),
+                            );
+                        }
+                        let _ = self.data.record_incompatible_table(IncompatibleTableEntry {
+                            table_id: inc.table_id,
+                            db_name: db_info.name.o.clone(),
+                            table_name: inc.table_name.o.clone(),
+                            version,
+                            error: detail,
+                        });
+                    }
+                    return Ok(Some(
+                        scan.extra_checked_tables
+                            .into_iter()
+                            .map(Arc::new)
+                            .collect(),
+                    ));
+                }
                 Err(err) => {
                     if ErrDBNotExists.equal(&err) {
                         return Ok(None);
@@ -1896,12 +2059,18 @@ impl InfoSchemaV2 {
         if table_items.is_empty() {
             return None;
         }
+        let incompat = self.data.incompatible_filter_snapshot();
         let mut tbl_infos = Vec::with_capacity(table_items.len());
         let mut curr: Option<&TableItem> = None;
         for item in table_items.iter().rev() {
             if curr.is_none_or(|c| c.table_name != item.table_name) {
                 curr = Some(item);
                 if !item.tomb {
+                    if let Some(ref filter) = incompat
+                        && filter.contains(item.table_id, &item.db_name.l, &item.table_name.l)
+                    {
+                        continue;
+                    }
                     tbl_infos.push(TableNameInfo {
                         id: item.table_id,
                         name: item.table_name.clone(),
@@ -1924,6 +2093,24 @@ impl InfoSchemaV2 {
     ) {
         let (tbl, db, part_def) = self.find_table_by_partition_id(partition_id).await;
         (get_table_info(tbl.as_ref()), db, part_def)
+    }
+
+    /// Checked variant of [`Self::find_table_info_by_partition_id`] preserving Layer 3/4 `1105` errors.
+    pub async fn find_table_info_by_partition_id_checked(
+        &self,
+        partition_id: i64,
+    ) -> Result<
+        (
+            Option<Arc<TableInfo>>,
+            Option<Arc<DBInfo>>,
+            Option<PartitionDefinition>,
+        ),
+        Error,
+    > {
+        let (tbl, db, part_def) = self
+            .find_table_by_partition_id_checked(partition_id)
+            .await?;
+        Ok((get_table_info(tbl.as_ref()), db, part_def))
     }
 
     // go: infoschemaV2.SchemaByName L1
@@ -2061,20 +2248,40 @@ impl InfoSchemaV2 {
         Option<Arc<DBInfo>>,
         Option<PartitionDefinition>,
     ) {
+        self.find_table_by_partition_id_checked(partition_id)
+            .await
+            .unwrap_or((None, None, None))
+    }
+
+    /// Checked variant of [`Self::find_table_by_partition_id`] preserving Layer 3/4 `1105` errors.
+    pub async fn find_table_by_partition_id_checked(
+        &self,
+        partition_id: i64,
+    ) -> Result<
+        (
+            Option<TableRef>,
+            Option<Arc<DBInfo>>,
+            Option<PartitionDefinition>,
+        ),
+        Error,
+    > {
         let (pi, ok) = self.search_partition_item_by_partition_id(partition_id);
         if !ok {
-            return (None, None, None);
+            return Ok((None, None, None));
         }
 
-        let Some(tbl) = self.table_by_id(Ctx::background(), pi.table_id).await else {
+        let Some(tbl) = self
+            .table_by_id_checked(Ctx::background(), pi.table_id)
+            .await?
+        else {
             // something wrong?
-            return (None, None, None);
+            return Ok((None, None, None));
         };
 
         let db_id = tbl.meta().dbid;
         let Some(db_info) = self.schema_by_id(db_id) else {
             // something wrong?
-            return (None, None, None);
+            return Ok((None, None, None));
         };
 
         // Go dereferences GetPartitionInfo() without a nil check: a table that is not
@@ -2090,7 +2297,7 @@ impl InfoSchemaV2 {
             }
         }
 
-        (Some(tbl), Some(db_info), def)
+        Ok((Some(tbl), Some(db_info), def))
     }
 
     // go: infoschemaV2.TableExists L1
@@ -2524,6 +2731,35 @@ impl Builder {
         let Some(di) = self.is.schema_by_id(diff.schema_id) else {
             return Vec::new();
         };
+        // Collect raw table IDs from `by_name` BEFORE clearing incompatible markers so tables that
+        // were isolated as incompatible still receive drop tombstones.
+        let raw_table_ids: Vec<i64> = {
+            let bt = self.is.data.by_name.read();
+            let start = (di.name.l.clone(), String::new(), 0i64);
+            let mut items = Vec::new();
+            for item in bt
+                .range((Bound::Included(start), Bound::Unbounded))
+                .map(|(_, v)| v)
+            {
+                if item.db_name.l != di.name.l {
+                    break;
+                }
+                if self.is.schema_meta_version() >= item.schema_version {
+                    items.push(item.clone());
+                }
+            }
+            let mut ids = Vec::new();
+            let mut curr: Option<&TableItem> = None;
+            for item in items.iter().rev() {
+                if curr.is_none_or(|c| c.table_name != item.table_name) {
+                    curr = Some(item);
+                    if !item.tomb {
+                        ids.push(item.table_id);
+                    }
+                }
+            }
+            ids
+        };
         self.info_data.clear_incompatible_schema(&di.name.l);
 
         let mut table_ids = Vec::with_capacity(di.deprecated.tables.as_ref().map_or(0, Vec::len));
@@ -2540,6 +2776,11 @@ impl Builder {
         };
         for tbl in tables.iter().flatten() {
             table_ids = append_affected_ids(table_ids, tbl);
+        }
+        for id in raw_table_ids {
+            if !table_ids.contains(&id) {
+                table_ids.push(id);
+            }
         }
 
         for &id in &table_ids {
@@ -2568,8 +2809,37 @@ impl Builder {
             ids.remove(&table_id);
         }
 
-        let Some(table) = self.is.table_by_id(Ctx::background(), table_id).await else {
-            return Vec::new();
+        let raw_item = self.is.table_item_by_id(table_id);
+        let table = match self
+            .is
+            .table_by_id_checked(Ctx::background(), table_id)
+            .await
+        {
+            Ok(Some(table)) => table,
+            Ok(None) => return Vec::new(),
+            Err(err) => {
+                tidb_base::log_warn!(
+                    "dropping incompatible table via raw index fallback",
+                    "db" => &db_info.name.o,
+                    "tableID" => table_id,
+                    "error" => &err,
+                );
+                // Re-clear marker in case `load_table_info_once` re-recorded it during drop.
+                self.info_data.clear_incompatible_table(table_id);
+                if let Some(item) = raw_item {
+                    self.info_data.remove(TableItem {
+                        db_name: db_info.name.clone(),
+                        db_id: db_info.id,
+                        table_name: item.table_name,
+                        table_id,
+                        schema_version: diff.version,
+                        tomb: false,
+                    });
+                    affected.push(table_id);
+                    return affected;
+                }
+                return Vec::new();
+            }
         };
         let tbl_info = table.meta();
 
@@ -3209,13 +3479,50 @@ mod tests {
         }
     }
 
+    struct RecordingIter {
+        rows: Vec<(Key, Vec<u8>)>,
+        pos: usize,
+    }
+
+    static RECORDING_EMPTY_KEY: Key = Key(Vec::new());
+
+    impl KvIterator for RecordingIter {
+        fn valid(&self) -> bool {
+            self.pos < self.rows.len()
+        }
+        fn key(&self) -> &Key {
+            self.rows
+                .get(self.pos)
+                .map_or(&RECORDING_EMPTY_KEY, |r| &r.0)
+        }
+        fn value(&self) -> &[u8] {
+            self.rows.get(self.pos).map_or(&[], |r| &r.1)
+        }
+        fn next(&mut self) -> KvFuture<'_, ()> {
+            self.pos += 1;
+            Box::pin(async { Ok(()) })
+        }
+        fn close(&mut self) {}
+    }
+
     impl Retriever for RecordingSnap {
         fn iter<'a: 'f, 'f>(
             &'a self,
-            _: &'f Key,
-            _: &'f Key,
+            k: &'f Key,
+            upper: &'f Key,
         ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
-            unimplemented!()
+            let rows: Vec<(Key, Vec<u8>)> = self
+                .pairs
+                .iter()
+                .filter(|(key, _)| {
+                    key.as_slice() >= k.0.as_slice()
+                        && (upper.0.is_empty() || key.as_slice() < upper.0.as_slice())
+                })
+                .map(|(key, v)| (Key(key.clone()), v.clone()))
+                .collect();
+            Box::pin(
+                async move { Ok(Box::new(RecordingIter { rows, pos: 0 }) as Box<dyn KvIterator>) },
+            )
         }
         fn iter_reverse<'a: 'f, 'f>(
             &'a self,
@@ -3376,5 +3683,363 @@ mod tests {
         assert_eq!(recorded[1].internal, Some(true));
         assert_eq!(recorded[1].source_type.as_deref(), Some("others"));
         assert_eq!(recorded[1].timeout_ms, Some(1000));
+    }
+
+    #[test]
+    fn strict_decode_schema_table_infos_listing_hiding_checked_lookups_and_drop() {
+        let data = new_data();
+        let test_db = DBInfo {
+            id: 3001,
+            name: ci("test"),
+            state: tidb_model::StatePublic,
+            ..Default::default()
+        };
+        let mysql_db = DBInfo {
+            id: 3002,
+            name: ci("mysql"),
+            state: tidb_model::StatePublic,
+            ..Default::default()
+        };
+        data.add_db(1, test_db.clone());
+        data.add_db(1, mysql_db.clone());
+
+        for (tid, name) in [
+            (3101, "ok_tbl"),
+            (3102, "v6_tbl"),
+            (3103, "unknown_tbl"),
+            (3104, "part_v6"),
+        ] {
+            data.add_name_only(TableItem {
+                db_name: ci("test"),
+                db_id: 3001,
+                table_name: ci(name),
+                table_id: tid,
+                schema_version: 1,
+                tomb: false,
+            });
+        }
+        data.add_name_only(TableItem {
+            db_name: ci("mysql"),
+            db_id: 3002,
+            table_name: ci("user"),
+            table_id: 3201,
+            schema_version: 1,
+            tomb: false,
+        });
+        btree_set(
+            &data.pid2tid,
+            partition_item_key(&PartitionItem {
+                partition_id: 31040,
+                schema_version: 1,
+                table_id: 3104,
+                tomb: false,
+            }),
+            PartitionItem {
+                partition_id: 31040,
+                schema_version: 1,
+                table_id: 3104,
+                tomb: false,
+            },
+        );
+
+        let s = crate::structure::new_structure(
+            Arc::new(RecordingSnap {
+                recorded: Arc::new(Mutex::new(vec![RecordedSnapshotOptions::default()])),
+                pairs: BTreeMap::new(),
+                idx: 0,
+            }),
+            b"m",
+        );
+        let mut pairs = BTreeMap::new();
+        pairs.insert(
+            s.encode_hash_data_key(b"DBs", &meta::db_key_of(3001)),
+            test_db.marshal_json().unwrap().into_bytes(),
+        );
+        pairs.insert(
+            s.encode_hash_data_key(b"DBs", &meta::db_key_of(3002)),
+            mysql_db.marshal_json().unwrap().into_bytes(),
+        );
+
+        let ok_tbl = TableInfo {
+            id: 3101,
+            dbid: 3001,
+            name: ci("ok_tbl"),
+            state: tidb_model::StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        let v6_tbl = TableInfo {
+            id: 3102,
+            dbid: 3001,
+            name: ci("v6_tbl"),
+            state: tidb_model::StatePublic,
+            version: 6,
+            ..Default::default()
+        };
+        let unknown_tbl = TableInfo {
+            id: 3103,
+            dbid: 3001,
+            name: ci("unknown_tbl"),
+            state: tidb_model::StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        let mut unknown_json = unknown_tbl.marshal_json().unwrap();
+        assert!(unknown_json.ends_with('}'));
+        unknown_json.pop();
+        unknown_json.push_str(r#","future_visibility":1}"#);
+
+        let part_v6 = TableInfo {
+            id: 3104,
+            dbid: 3001,
+            name: ci("part_v6"),
+            state: tidb_model::StatePublic,
+            version: 6,
+            ..Default::default()
+        };
+        let mysql_user_v6 = TableInfo {
+            id: 3201,
+            dbid: 3002,
+            name: ci("user"),
+            state: tidb_model::StatePublic,
+            version: 6,
+            ..Default::default()
+        };
+
+        pairs.insert(
+            s.encode_hash_data_key(&meta::db_key_of(3001), &meta::table_key_of(3101)),
+            ok_tbl.marshal_json().unwrap().into_bytes(),
+        );
+        pairs.insert(
+            s.encode_hash_data_key(&meta::db_key_of(3001), &meta::table_key_of(3102)),
+            v6_tbl.marshal_json().unwrap().into_bytes(),
+        );
+        pairs.insert(
+            s.encode_hash_data_key(&meta::db_key_of(3001), &meta::table_key_of(3103)),
+            unknown_json.into_bytes(),
+        );
+        pairs.insert(
+            s.encode_hash_data_key(&meta::db_key_of(3001), &meta::table_key_of(3104)),
+            part_v6.marshal_json().unwrap().into_bytes(),
+        );
+        pairs.insert(
+            s.encode_hash_data_key(&meta::db_key_of(3002), &meta::table_key_of(3201)),
+            mysql_user_v6.marshal_json().unwrap().into_bytes(),
+        );
+
+        let store = Arc::new(RecordingStore {
+            recorded: Arc::new(Mutex::new(Vec::new())),
+            pairs,
+        });
+        let mut is = new_info_schema_v2(
+            Some(Arc::new(RecordingReq(Arc::clone(&store)))),
+            None,
+            Arc::clone(&data),
+        );
+        Arc::make_mut(&mut is.misc).schema_meta_version = 1;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 1. Real-KV `schema_table_infos("test")` must strictly decode every table, isolate
+            //    `v6_tbl`, `unknown_tbl`, and `part_v6`, and return ONLY `ok_tbl`.
+            let listed = is
+                .schema_table_infos(Ctx::background(), &ci("test"))
+                .await
+                .unwrap()
+                .unwrap();
+            let listed_names: Vec<&str> = listed.iter().map(|t| t.name.o.as_str()).collect();
+            assert_eq!(listed_names, vec!["ok_tbl"]);
+
+            // 2. Real-KV `schema_table_infos("mysql")` must return `1105` on an incompatible core
+            //    system table (`mysql.user` v6).
+            let mysql_err = is
+                .schema_table_infos(Ctx::background(), &ci("mysql"))
+                .await
+                .unwrap_err();
+            assert!(
+                is_incompatible_metadata(&mysql_err),
+                "expected 1105 on mysql.user v6, got {mysql_err:?}"
+            );
+
+            // 3. Name-only listings (`schema_simple_table_infos` & `iterate_all_table_items`)
+            //    must hide tables isolated by `record_incompatible_table` (`v6_tbl`, `unknown_tbl`, `part_v6`).
+            let simple: Vec<String> = is
+                .schema_simple_table_infos(&ci("test"))
+                .unwrap()
+                .into_iter()
+                .map(|t| t.name.o)
+                .collect();
+            assert_eq!(simple, vec!["ok_tbl"]);
+
+            let mut iter_names = Vec::new();
+            is.iterate_all_table_items(|item| {
+                if item.db_name.l == "test" {
+                    iter_names.push(item.table_name.o);
+                }
+                true
+            });
+            assert_eq!(iter_names, vec!["ok_tbl"]);
+
+            // 4. Direct lookups (checked variants) must STILL return `1105` (never `1146` / `Ok(None)`).
+            for (tid, name) in [(3102, "v6_tbl"), (3103, "unknown_tbl")] {
+                assert!(is_incompatible_metadata(
+                    &is.table_by_name(Ctx::background(), &ci("test"), &ci(name))
+                        .await
+                        .err()
+                        .expect("expected 1105 from table_by_name")
+                ));
+                assert!(is_incompatible_metadata(
+                    &is.table_by_name_resident(&ci("test"), &ci(name))
+                        .err()
+                        .expect("expected 1105 from table_by_name_resident")
+                ));
+                assert!(is_incompatible_metadata(
+                    &is.table_by_id_checked(Ctx::background(), tid)
+                        .await
+                        .err()
+                        .expect("expected 1105 from table_by_id_checked")
+                ));
+                assert!(is_incompatible_metadata(
+                    &is.table_info_by_id_checked(tid).await.unwrap_err()
+                ));
+                assert!(matches!(
+                    is.table_by_id_resident_checked(tid),
+                    Err(ResidentTableByIdError::Incompatible(ref e)) if is_incompatible_metadata(e)
+                ));
+                assert!(is_incompatible_metadata(
+                    &is.table_by_id_blocking_checked(tid)
+                        .err()
+                        .expect("expected 1105 from table_by_id_blocking_checked")
+                ));
+                assert!(is_incompatible_metadata(
+                    &is.find_table_by_tbl_or_part_id_blocking_checked(tid)
+                        .err()
+                        .expect("expected 1105 from find_table_by_tbl_or_part_id_blocking_checked")
+                ));
+            }
+            assert!(is_incompatible_metadata(
+                &is.find_table_by_partition_id_checked(31040)
+                    .await
+                    .err()
+                    .expect("expected 1105 from find_table_by_partition_id_checked")
+            ));
+            assert!(is_incompatible_metadata(
+                &is.find_table_info_by_partition_id_checked(31040)
+                    .await
+                    .unwrap_err()
+            ));
+            assert!(is_incompatible_metadata(
+                &is.find_table_by_tbl_or_part_id_blocking_checked(31040)
+                    .err()
+                    .expect(
+                        "expected 1105 from find_table_by_tbl_or_part_id_blocking_checked(part)"
+                    )
+            ));
+
+            // 5. Mock-mode `schema_table_infos` (r = None) hides isolated normal tables and
+            //    returns `1105` on an isolated core system table.
+            let mock_data = new_data();
+            mock_data.add_db(1, test_db.clone());
+            mock_data.add_db(1, mysql_db.clone());
+            mock_data.add(
+                TableItem {
+                    db_name: ci("test"),
+                    db_id: 3001,
+                    table_name: ci("ok_tbl"),
+                    table_id: 3101,
+                    schema_version: 1,
+                    tomb: false,
+                },
+                crate::table::mock_table_from_meta(Arc::new(ok_tbl.clone())).unwrap(),
+            );
+            mock_data.add_name_only(TableItem {
+                db_name: ci("test"),
+                db_id: 3001,
+                table_name: ci("v6_tbl"),
+                table_id: 3102,
+                schema_version: 1,
+                tomb: false,
+            });
+            let _ = mock_data.record_incompatible_table(IncompatibleTableEntry {
+                table_id: 3102,
+                db_name: "test".to_owned(),
+                table_name: "v6_tbl".to_owned(),
+                version: 6,
+                error: String::new(),
+            });
+            let mut mock_is = new_info_schema_v2(None, None, Arc::clone(&mock_data));
+            Arc::make_mut(&mut mock_is.misc).schema_meta_version = 1;
+            let mock_listed = mock_is
+                .schema_table_infos(Ctx::background(), &ci("test"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                mock_listed
+                    .iter()
+                    .map(|t| t.name.o.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["ok_tbl"]
+            );
+
+            // 6. `apply_drop_table_v2` & `apply_drop_schema_v2` still tombstone incompatible tables
+            //    so no ghost index entries survive DROP TABLE / DROP DATABASE.
+            let mut b = crate::builder::new_builder(
+                Some(Arc::new(RecordingReq(Arc::clone(&store)))),
+                None,
+                Arc::clone(&data),
+            );
+            b.is = is.clone();
+            let drop_tbl_diff = tidb_model::SchemaDiff {
+                version: 2,
+                type_: tidb_model::ActionDropTable,
+                schema_id: 3001,
+                table_id: 3102,
+                ..Default::default()
+            };
+            let affected = b
+                .apply_drop_table_v2(&drop_tbl_diff, &test_db, 3102, Vec::new())
+                .await;
+            assert!(
+                affected.contains(&3102),
+                "apply_drop_table_v2 must still tombstone incompatible table 3102"
+            );
+            let mut is_v2 = new_info_schema_v2(
+                Some(Arc::new(RecordingReq(Arc::clone(&store)))),
+                None,
+                Arc::clone(&data),
+            );
+            Arc::make_mut(&mut is_v2.misc).schema_meta_version = 2;
+            assert!(
+                is_v2.table_item_by_id(3102).is_none(),
+                "dropped incompatible table must be tombstoned at version 2"
+            );
+
+            b.is = is_v2;
+            let drop_db_diff = tidb_model::SchemaDiff {
+                version: 3,
+                type_: tidb_model::ActionDropSchema,
+                schema_id: 3001,
+                ..Default::default()
+            };
+            let affected_db = b.apply_drop_schema_v2(&drop_db_diff).await;
+            assert!(
+                affected_db.contains(&3103),
+                "apply_drop_schema_v2 must tombstone incompatible table 3103, got {affected_db:?}"
+            );
+            let mut is_v3 = new_info_schema_v2(
+                Some(Arc::new(RecordingReq(Arc::clone(&store)))),
+                None,
+                Arc::clone(&data),
+            );
+            Arc::make_mut(&mut is_v3.misc).schema_meta_version = 3;
+            assert!(
+                is_v3.table_item_by_id(3103).is_none(),
+                "dropped DB's incompatible table must be tombstoned at version 3"
+            );
+        });
     }
 }

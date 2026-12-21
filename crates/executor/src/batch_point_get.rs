@@ -140,13 +140,19 @@ impl ExecutorBuilder {
         }
         let tbl_ref = if plan.tbl_info.get_partition_info().is_some() {
             match &b.is {
-                Some(is) => {
-                    is.table_by_id(
+                Some(is) => match is
+                    .table_by_id_checked(
                         tidb_infoschema::infoschema_v2::Ctx::background(),
                         plan.tbl_info.id,
                     )
                     .await
-                }
+                {
+                    Ok(t) => t,
+                    Err(err) => {
+                        b.err = Some(err);
+                        return None;
+                    }
+                },
                 None => None,
             }
         } else {

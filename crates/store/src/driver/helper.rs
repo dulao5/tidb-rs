@@ -484,12 +484,20 @@ impl Helper {
         hot_range: &mut R,
     ) -> Option<FrameItem> {
         for db_info in is.all_schemas() {
-            let tbl_infos = is
+            let tbl_infos = match is
                 .schema_table_infos(Ctx::background(), &db_info.name)
                 .await
-                .ok()
-                .flatten()
-                .unwrap_or_default();
+            {
+                Ok(t) => t.unwrap_or_default(),
+                Err(err) => {
+                    tidb_base::log_warn!(
+                        "schema_table_infos failed in find_table_index_of_region",
+                        "db" => &db_info.name.o,
+                        "error" => &err,
+                    );
+                    Vec::new()
+                }
+            };
             for tbl in &tbl_infos {
                 if let Some(f) = find_range_in_table(hot_range, &db_info, tbl) {
                     return Some(f);
@@ -536,12 +544,17 @@ impl Helper {
             db_infos = f(db_infos);
         }
         for db in db_infos {
-            let table_infos = is
-                .schema_table_infos(Ctx::background(), &db.name)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default();
+            let table_infos = match is.schema_table_infos(Ctx::background(), &db.name).await {
+                Ok(t) => t.unwrap_or_default(),
+                Err(err) => {
+                    tidb_base::log_warn!(
+                        "schema_table_infos failed in get_tables_info_with_key_range",
+                        "db" => &db.name.o,
+                        "error" => &err,
+                    );
+                    Vec::new()
+                }
+            };
             for table in table_infos {
                 if let Some(pi) = table.partition.as_deref() {
                     for def in pi.definitions.iter().flatten() {

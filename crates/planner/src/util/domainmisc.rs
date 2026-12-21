@@ -92,6 +92,7 @@ pub fn get_latest_index_info(
             table_id,
             schema_version,
         } => Err(latest_table_not_resident_error(table_id, schema_version)),
+        LatestTableLookup::Incompatible(err) => Err(err),
     }
 }
 

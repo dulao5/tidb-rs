@@ -248,6 +248,8 @@ pub enum LatestTableLookup {
     /// Table exists in the latest schema metadata, but its `TableInfo` is not currently resident
     /// in the SIEVE table cache; the async session layer must warm it and retry.
     NotResident { table_id: i64, schema_version: i64 },
+    /// Table is isolated by Layer 3 incompatible metadata (`1105`).
+    Incompatible(tidb_base::Error),
 }
 
 /// Outcome of a synchronous in-memory lookup of a table by `(db, table)` name from the domain's
@@ -261,6 +263,8 @@ pub enum LatestTableByNameLookup {
     /// Table exists in the latest schema metadata, but its `TableInfo` is not currently resident
     /// in the SIEVE table cache.
     NotResident { schema_version: i64 },
+    /// Table is isolated by Layer 3 incompatible metadata (`1105`).
+    Incompatible(tidb_base::Error),
 }
 
 /// Narrow synchronous domain accessor (`N0` interface inversion at rank 7, avoiding any

@@ -114,7 +114,16 @@ impl ExecutorBuilder {
             e.sampler = Some(Box::new(EmptySampler));
         } else if sample_info.ast_node.sample_method == SampleMethodType::TiDBRegion {
             let table = match &self.is {
-                Some(is) => is.table_by_id(IsCtx::background(), tbl_info.id).await,
+                Some(is) => match is
+                    .table_by_id_checked(IsCtx::background(), tbl_info.id)
+                    .await
+                {
+                    Ok(t) => t,
+                    Err(err) => {
+                        self.err = Some(err);
+                        return None;
+                    }
+                },
                 None => None,
             };
             let Some(table) = table else {

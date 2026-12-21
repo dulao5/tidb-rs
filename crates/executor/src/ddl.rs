@@ -121,9 +121,13 @@ async fn execute_create_hypo_index(
     let tbl = is
         .table_by_name(Ctx::background(), &spec.schema, &spec.table)
         .await
-        .map_err(|_| {
-            ErrTableNotExists
-                .gen_with_stack_by_args(go_args![spec.schema.o.clone(), spec.table.o.clone()])
+        .map_err(|err| {
+            if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) {
+                err
+            } else {
+                ErrTableNotExists
+                    .gen_with_stack_by_args(go_args![spec.schema.o.clone(), spec.table.o.clone()])
+            }
         })?;
     let tbl_info = tbl.meta();
 
@@ -219,6 +223,9 @@ async fn execute_drop_hypo_index(
         .await
     {
         Ok(t) => t,
+        Err(err) if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) => {
+            return Err(err);
+        }
         Err(_) => {
             if spec.if_exists {
                 return Ok(());
