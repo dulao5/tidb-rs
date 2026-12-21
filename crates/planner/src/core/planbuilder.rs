@@ -996,7 +996,12 @@ impl<'ast> PlanBuilder<'ast> {
             self.client_enc
                 .unwrap_or(tidb_parser::gocharset::encoding::Encoding::UTF8),
         );
-        let opt_res = crate::optimize::optimize_stmt_for_explain(ctx, &mut node_w, is);
+        let opt_res = crate::optimize::optimize_stmt_for_explain(
+            ctx,
+            &mut node_w,
+            is,
+            self.domain_is.as_ref().map(|h| h.0.as_ref()),
+        );
         if is_cost_trace {
             ctx.vars.stmt_ctx_mut().enable_optimize_trace = origin_trace;
         }
