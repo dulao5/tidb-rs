@@ -27,7 +27,7 @@ converge：D13.1 `--item VS1-15` 44 个函数，24 个移植（L1 13、L2 11）+
 | 命中路径：`NewPlanCacheKey`、`parseParamTypes`、`lookupPlanCache`、`adjustCachedPlan`、`instancePlanCacheEnabled` | 边界桩。`lookupPlanCache` 总是未命中；`NewPlanCacheKey` 是替身：返回"库名 + 语句文本"作 key、总是可缓存，只给 `cleanRetryInfo` 的删除用（§4.3） |
 | 放入缓存：`generateNewPlan` 中 `NewPlanCacheValue`、`NormalizePlan`、`Put` | 边界桩，什么都不放 |
 | 会话的 LRU cache（`GetSessionPlanCache` 懒建的 `NewLRUPlanCache`）、实例级 cache、range 重建（`plan_cache_lru.go`、`plan_cache_instance.go`、`plan_cache_rebuild.go`） | 不移植。`GetSessionPlanCache` 返回一个**不存计划**的替身（`SessionPlanCache`），它只记下 `Delete` 收到的 key |
-| 非预处理 plan cache（`tidb_enable_non_prepared_plan_cache`：`NonPreparedPlanCacheableWithCtx`、`plan_cache_param.go`） | **已由 A3 第 4 阶段撤销 `EXC.A3` 永久豁免（待确认实施）**：详见 [non-prepared-spec.md](non-prepared-spec.md)。在 PR-2 合入前维持 `#1380` 现状（`get_plan_from_non_prepared_plan_cache` 作为静默未命中回退常规优化，`last_plan_from_cache` 为 0） |
+| 非预处理 plan cache（`tidb_enable_non_prepared_plan_cache`：`NonPreparedPlanCacheableWithCtx`、`plan_cache_param.go`） | **已由 A3 第 4 阶段撤销 `EXC.A3` 永久豁免（2026-12-21 已确认，待 PR-1/PR-2 实施）**：详见 [non-prepared-spec.md](non-prepared-spec.md)。在 PR-2 合入前维持 `#1380` 现状（`get_plan_from_non_prepared_plan_cache` 作为静默未命中回退常规优化，`last_plan_from_cache` 为 0） |
 | 预处理去重缓存（`tidb_enable_cache_prepare_stmt`，`SetPrepareStmtDedupCache` / `rebuildFromPrepareCache`） | **归入 A3**：它缓存的是 `PlanCacheStmt` 本身，命中后靠 `ExtractAndSortParamMarkers` / `CollectPlanCacheStmtInfo` 重建，是 plan cache 对象的缓存。新会话**不写**它（`PrepareStmt` 成功后跳过 `SetPrepareStmtDedupCache`），命中分支仍是 `blocked-by:D13.1` 的桩（不写就不会命中） |
 
 与 Go 的可见差异只有一条：Go 第二次 EXECUTE 同一语句会命中缓存（`@@last_plan_from_cache` = 1），新栈每次都未命中、重新优化。warning 与 Go 相同：未命中路径照样计算 `UseCache`、调用 `isPlanCacheable`，`skip prepared plan-cache: <原因>` 照 Go 发出。
@@ -141,7 +141,7 @@ Go v8.5.8 只用第一条被关闭语句的 `PlanCacheStmt` 计算 key，之后�
 | 位置 | 块 | 原因 |
 |---|---|---|
 | `lookupPlanCache`、`adjustCachedPlan`、`instancePlanCacheEnabled`、`NewPlanCacheKey`、`parseParamTypes`、`generateNewPlan` 的 Put、`LRUPlanCache.Delete` 替身、去重缓存命中、`Cacheable`（测试辅助） | D13.1 / EXC.A3 | 缓存实现例外 A3（仅保留会话级 LRU、`CloneForPlanCache`、预处理去重缓存及 `Cacheable` 测试辅助） |
-| `NonPreparedPlanCacheableWithCtx`、`extractTableNames`、`getColType`、`checkTableCacheable` `isNonPrep` 分支、`plan_cache_param.go` 11 个函数、`getPlanFromNonPreparedPlanCache` | D13.1 / D09.13 | **A3 第 4 阶段撤销 `EXC.A3`（待确认实施）**：见 [non-prepared-spec.md](non-prepared-spec.md)；落地后移除 `stubs.tsv:83,88,90,123` 并将 `D13.1` 由 `58/100` 更新为 `78/100` |
+| `NonPreparedPlanCacheableWithCtx`、`extractTableNames`、`getColType`、`checkTableCacheable` `isNonPrep` 分支、`plan_cache_param.go` 11 个函数、`getPlanFromNonPreparedPlanCache` | D13.1 / D09.13 | **A3 第 4 阶段撤销 `EXC.A3`（2026-12-21 已确认，待 PR-1/PR-2 实施）**：见 [non-prepared-spec.md](non-prepared-spec.md)；落地后移除 `stubs.tsv:83,88,90,123` 并将 `D13.1` 由 `58/100` 更新为 `78/100` |
 | `buildExecute` 的 `USING` 变量 | D09.2 | 表达式改写 `b.rewrite` |
 | `planner.IsReadOnly` 里的 `ast.IsReadOnly` | D02.2 | 要遍历整条语句（找用户变量赋值），Rust AST 没有 visitor |
 | `OptimizeAstNode` | D13.3 | `planner.Optimize`（VS1-24） |
