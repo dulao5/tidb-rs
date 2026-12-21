@@ -412,7 +412,7 @@ fn timestamp(reader: &StmtSummaryReader, t: &gotime::Time) -> GoValue {
 
 /// The boundary error of a column whose input the new stack does not collect (spec §3.4 & §7.7).
 // glue: boundary of the columns of spec §3.4: blocked-by:N10 (request units)
-fn uncollected(column: &str) -> Option<Result<ColumnValueFactory, Error>> {
+pub(crate) fn uncollected_err(column: &str) -> Option<Error> {
     let (block, what) = match column {
         AvgRequestUnitReadStr
         | MaxRequestUnitReadStr
@@ -425,7 +425,12 @@ fn uncollected(column: &str) -> Option<Result<ColumnValueFactory, Error>> {
         ),
         _ => return None,
     };
-    Some(Err(blocked(block, what)))
+    Some(blocked(block, what))
+}
+
+// glue: column-factory wrapper over uncollected_err for v1 StmtSummaryReader
+fn uncollected(column: &str) -> Option<Result<ColumnValueFactory, Error>> {
+    uncollected_err(column).map(Err)
 }
 
 /// columnValueFactoryMap: `None` for an unknown column, `Some(Err)` for a column of spec §3.4.
