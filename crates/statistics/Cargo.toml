@@ -50,8 +50,19 @@ serde_json = { workspace = true }
 # `block_in_place` (rt-multi-thread) for the sync-load wait on session worker threads.
 tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread"] }
 
+[features]
+# Test-only hooks on Lfu (eviction interleaving, primary/key-set invariant).
+test-util = []
+
 [dev-dependencies]
+proptest = "1"
 tokio = { workspace = true, features = ["sync", "macros", "rt", "rt-multi-thread", "time"] }
+
+[[test]]
+name = "cache_proptest"
+# Needs the Lfu test hooks; CI runs it with `--features test-util` (a self dev-dependency
+# would violate the layer check's same-rank rule).
+required-features = ["test-util"]
 
 [lints]
 workspace = true
