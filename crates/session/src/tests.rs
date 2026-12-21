@@ -299,6 +299,8 @@ impl Transaction for MockTxn {
     }
 }
 
+type TidbCopHandler = Arc<dyn Fn(&tidb_kv::kv::Request) -> Vec<u8> + Send + Sync>;
+
 /// A store whose TSO counts requests and waits; each request gets `step` more than the last
 /// (`step == 0`: always 100).
 #[derive(Default)]
@@ -315,6 +317,8 @@ struct MockStore {
     /// The region split keys of a TiKV-like store (`store.(tikv.Storage)`): `None` is a
     /// store without a region cache.
     region_splits: Mutex<Option<Vec<Vec<u8>>>>,
+    /// Optional handler for `kv.TiDB` cluster-table DAG coprocessor requests in tests.
+    tidb_cop_handler: Mutex<Option<TidbCopHandler>>,
 }
 
 impl tidb_kv::kv::RegionCacheStorage for MockStore {
@@ -408,6 +412,7 @@ impl Storage for MockStore {
         Arc::new(MockClient {
             rows: Arc::clone(&self.rows),
             captured_tags: Arc::clone(&self.captured_tags),
+            tidb_cop_handler: self.tidb_cop_handler.lock().clone(),
         })
     }
     fn close(&self) -> Result<(), Error> {
@@ -2948,6 +2953,7 @@ fn pushed_down_overflow_is_tikv_error_with_sqlstate_22003() {
 struct MockClient {
     rows: MockRows,
     captured_tags: CapturedTags,
+    tidb_cop_handler: Option<TidbCopHandler>,
 }
 
 struct MockCopSubset(Vec<u8>);
@@ -3268,6 +3274,13 @@ impl Client for MockClient {
         _: Option<tidb_kv::kv::OptionValue>,
         _: &tidb_kv::kv::ClientSendOption,
     ) -> Box<dyn tidb_kv::kv::Response> {
+        if req.store_type == tidb_base::kv::TiDB
+            && let Some(handler) = &self.tidb_cop_handler
+        {
+            return Box::new(MockCopResponse {
+                data: Some(handler(req)),
+            });
+        }
         use protobuf::Message;
         COP_EVAL_ERROR.with_borrow_mut(|e| *e = None);
         let mut dag = tipb::DagRequest::default();
@@ -4670,8 +4683,177 @@ fn cached_hashes(cache: &Arc<dyn tidb_sessionctx::context::InstancePlanCache>) -
     v
 }
 
+/// Test-only reader-writer lock for process-wide globals included in `NewPlanCacheKey`
+/// (`VarTiDBSuperReadOnly`, `RestrictedReadOnly`, `ExprPushDownBlackListReloadTimeStamp`,
+/// `PessimisticAutoCommit`).
+///
+/// - Tests mutating any of those globals acquire a write guard and restore the original value
+///   inside a `Drop` guard while still holding the write lock (so even a panic cannot leak state).
+/// - Plan-cache tests hold a read guard automatically via [`new_test_cache`] (so every test in
+///   `tests.rs`, `sbtest_results.rs`, `table_sample_results.rs`, and `non_prepared_plan_cache.rs`
+///   is protected without modifying every call site).
+///
+/// Uses a `Mutex + Condvar` reader counter rather than `parking_lot::RwLockReadGuard` so the read
+/// guard is `Send + Sync` (embeddable inside `Arc<dyn InstancePlanCache>`) and a thread that
+/// already holds one test cache can create a second without deadlocking against a waiting writer.
+struct PlanCacheKeyGlobalsLock {
+    state: parking_lot::Mutex<PlanCacheKeyGlobalsState>,
+    cvar: parking_lot::Condvar,
+}
+
+struct PlanCacheKeyGlobalsState {
+    readers: usize,
+    writer_active: bool,
+}
+
+static PLAN_CACHE_KEY_GLOBALS_LOCK: PlanCacheKeyGlobalsLock = PlanCacheKeyGlobalsLock {
+    state: parking_lot::Mutex::new(PlanCacheKeyGlobalsState {
+        readers: 0,
+        writer_active: false,
+    }),
+    cvar: parking_lot::Condvar::new(),
+};
+
+struct PlanCacheKeyGlobalsReadGuard;
+
+impl Drop for PlanCacheKeyGlobalsReadGuard {
+    fn drop(&mut self) {
+        let mut state = PLAN_CACHE_KEY_GLOBALS_LOCK.state.lock();
+        state.readers -= 1;
+        if state.readers == 0 {
+            PLAN_CACHE_KEY_GLOBALS_LOCK.cvar.notify_all();
+        }
+    }
+}
+
+struct PlanCacheKeyGlobalsWriteGuard;
+
+impl Drop for PlanCacheKeyGlobalsWriteGuard {
+    fn drop(&mut self) {
+        let mut state = PLAN_CACHE_KEY_GLOBALS_LOCK.state.lock();
+        state.writer_active = false;
+        PLAN_CACHE_KEY_GLOBALS_LOCK.cvar.notify_all();
+    }
+}
+
+fn lock_plan_cache_key_globals_read() -> PlanCacheKeyGlobalsReadGuard {
+    let mut state = PLAN_CACHE_KEY_GLOBALS_LOCK.state.lock();
+    while state.writer_active {
+        PLAN_CACHE_KEY_GLOBALS_LOCK.cvar.wait(&mut state);
+    }
+    state.readers += 1;
+    PlanCacheKeyGlobalsReadGuard
+}
+
+fn lock_plan_cache_key_globals_write() -> PlanCacheKeyGlobalsWriteGuard {
+    let mut state = PLAN_CACHE_KEY_GLOBALS_LOCK.state.lock();
+    while state.writer_active || state.readers > 0 {
+        PLAN_CACHE_KEY_GLOBALS_LOCK.cvar.wait(&mut state);
+    }
+    state.writer_active = true;
+    PlanCacheKeyGlobalsWriteGuard
+}
+
+/// Write-locked RAII guard for temporarily toggling `VarTiDBSuperReadOnly` in tests.
+///
+/// `Drop::drop` restores `VarTiDBSuperReadOnly` before `_write_lock` is dropped, so no concurrent
+/// plan-cache reader can observe the mutated value even when unwinding from a panic.
+struct SuperReadOnlyWriteGuard {
+    prev: bool,
+    _write_lock: PlanCacheKeyGlobalsWriteGuard,
+}
+
+impl SuperReadOnlyWriteGuard {
+    fn enable() -> Self {
+        let write_lock = lock_plan_cache_key_globals_write();
+        let prev = tidb_sessionctx::variable::tidb_vars::VarTiDBSuperReadOnly.swap(true, SeqCst);
+        Self {
+            prev,
+            _write_lock: write_lock,
+        }
+    }
+}
+
+impl Drop for SuperReadOnlyWriteGuard {
+    fn drop(&mut self) {
+        tidb_sessionctx::variable::tidb_vars::VarTiDBSuperReadOnly.store(self.prev, SeqCst);
+    }
+}
+
+struct GuardedTestCache {
+    inner: tidb_planner::core::plan_cache_instance::InstancePlanCacheImpl,
+    _globals_read_guard: PlanCacheKeyGlobalsReadGuard,
+}
+
+impl tidb_sessionctx::context::InstancePlanCache for GuardedTestCache {
+    fn evict(&self) -> (String, usize) {
+        self.inner.evict()
+    }
+    fn size(&self) -> i64 {
+        self.inner.size()
+    }
+    fn mem_usage(&self) -> i64 {
+        self.inner.mem_usage()
+    }
+    fn get_limits(&self) -> (i64, i64) {
+        self.inner.get_limits()
+    }
+    fn set_limits(&self, soft_limit: i64, hard_limit: i64) {
+        self.inner.set_limits(soft_limit, hard_limit)
+    }
+    fn delete_all(&self) -> usize {
+        self.inner.delete_all()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.inner.as_any()
+    }
+}
+
 fn new_test_cache() -> Arc<dyn tidb_sessionctx::context::InstancePlanCache> {
-    Arc::new(tidb_planner::core::plan_cache_instance::new_instance_plan_cache(90 << 20, 100 << 20))
+    let globals_read_guard = lock_plan_cache_key_globals_read();
+    Arc::new(GuardedTestCache {
+        inner: tidb_planner::core::plan_cache_instance::new_instance_plan_cache(
+            90 << 20,
+            100 << 20,
+        ),
+        _globals_read_guard: globals_read_guard,
+    })
+}
+
+#[test]
+fn plan_cache_key_globals_lock_blocks_writer_during_read_and_restores_on_panic() {
+    use std::sync::atomic::AtomicBool;
+    use tidb_sessionctx::variable::tidb_vars::VarTiDBSuperReadOnly;
+
+    let cache = new_test_cache();
+    let writer_entered = Arc::new(AtomicBool::new(false));
+    let writer_entered_bg = Arc::clone(&writer_entered);
+    let writer = std::thread::spawn(move || {
+        let _guard = SuperReadOnlyWriteGuard::enable();
+        writer_entered_bg.store(true, SeqCst);
+        assert!(VarTiDBSuperReadOnly.load(SeqCst));
+        panic!("intentional panic to verify Drop restoration");
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    assert!(
+        !writer_entered.load(SeqCst),
+        "writer must block while a plan-cache test holds new_test_cache()"
+    );
+    drop(cache);
+
+    assert!(
+        writer.join().is_err(),
+        "writer thread should propagate its intentional panic"
+    );
+    assert!(writer_entered.load(SeqCst));
+    // Re-acquiring read lock verifies the write lock was released and VarTiDBSuperReadOnly was
+    // restored to false before the write lock dropped.
+    let _read = lock_plan_cache_key_globals_read();
+    assert!(
+        !VarTiDBSuperReadOnly.load(SeqCst),
+        "SuperReadOnlyWriteGuard must restore VarTiDBSuperReadOnly on panic unwind"
+    );
 }
 
 /// The instance plan cache (the plan-cache exception A3, first stage) on the sysbench point
@@ -6698,6 +6880,7 @@ fn vs2_09_explicit_ro_txn_text_prepared_rr_rc_autocommit_and_invariants() {
     };
 
     // 1. Default Pessimistic mode + Optimistic mode: text & prepared BEGIN/SELECT/COMMIT/ROLLBACK.
+    let _plan_cache_globals = lock_plan_cache_key_globals_read();
     for txn_mode in ["PESSIMISTIC", "OPTIMISTIC"] {
         let mut s = session(&store);
         s.set_domain_info_schema(sbtest_info_schema());
@@ -7332,12 +7515,14 @@ fn summary_stmt_wires_kv_pd_backoff_and_write_sql_resp_timings() {
 
 /// `ExecStmt::summary_stmt` wires `SessionVars.sql_cpu_usages.get_cpu_usages()` into
 /// `information_schema.statements_summary` so `AVG_TIKV_CPU_TIME` returns Go's
+static TOPSQL_SESSION_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 /// `avgInt(sumTikvCPU, execCount)` (including for read-only statements with `commit_count == 0`)
-/// while `AVG_TIDB_CPU_TIME` remains blocked (`D14.2`, Top SQL).
+/// and `AVG_TIDB_CPU_TIME` (D14.3 Top SQL).
 #[test]
 fn summary_stmt_wires_tikv_cpu_time_and_blocks_tidb_cpu_time() {
+    let _topsql_lock = TOPSQL_SESSION_TEST_LOCK.lock();
     use std::time::Duration as StdDuration;
-    use tidb_base::blocked::blocked_by;
     use tidb_base::mysql;
     use tidb_parser::auth::UserIdentity;
 
@@ -7448,9 +7633,9 @@ fn summary_stmt_wires_tikv_cpu_time_and_blocks_tidb_cpu_time() {
         ]
     );
 
-    // AVG_TIDB_CPU_TIME (Owner ruling A1-strict):
+    // AVG_TIDB_CPU_TIME:
     // - with tidb_enable_top_sql = OFF (default): returns 0 (matching Go v8.5.8).
-    // - with tidb_enable_top_sql = ON: fails before Open with blocked-by:D14.3.
+    // - with tidb_enable_top_sql = ON: succeeds and reports real accounted TiDB CPU time (D14.3).
     struct TopSqlRestore(bool);
     impl Drop for TopSqlRestore {
         fn drop(&mut self) {
@@ -7479,13 +7664,21 @@ fn summary_stmt_wires_tikv_cpu_time_and_blocks_tidb_cpu_time() {
     );
 
     tidb_sessionctx::topsql_state::enable_top_sql();
-    let err = block_on(s.execute_stmt(
-        parse("SELECT AVG_TIDB_CPU_TIME FROM information_schema.statements_summary"),
-        "SELECT AVG_TIDB_CPU_TIME FROM information_schema.statements_summary",
+    let mut rs_cpu_on = block_on(s.execute_stmt(
+        parse("SELECT AVG_TIDB_CPU_TIME FROM information_schema.statements_summary WHERE SCHEMA_NAME = 'stmtsummarytikvcputest'"),
+        "SELECT AVG_TIDB_CPU_TIME FROM information_schema.statements_summary WHERE SCHEMA_NAME = 'stmtsummarytikvcputest'",
     ))
-    .err()
-    .expect("AVG_TIDB_CPU_TIME must be blocked when Top SQL is ON");
-    assert_eq!(blocked_by(&err), Some("D14.3"));
+    .unwrap_or_else(|e| panic!("AVG_TIDB_CPU_TIME must succeed when Top SQL is ON: {e}"))
+    .expect("record set");
+    let cpu_rows_on = drain_text(&mut s, &mut rs_cpu_on);
+    block_on(rs_cpu_on.close(&mut s)).unwrap();
+    assert!(!cpu_rows_on.is_empty());
+    assert!(
+        cpu_rows_on
+            .iter()
+            .all(|r| r.len() == 1 && r[0].parse::<i64>().is_ok_and(|v| v >= 0)),
+        "{cpu_rows_on:?}"
+    );
 }
 
 /// The summary row of a `COMMIT` samples the previous statement of the session
@@ -10374,7 +10567,6 @@ fn taken_prepared_ast_is_put_back_on_drop_and_cancel() {
 #[test]
 fn trace_plan_end_to_end_errors_d143_guards_and_super_read_only() {
     use std::io::Read as _;
-    use tidb_sessionctx::variable::tidb_vars::VarTiDBSuperReadOnly;
 
     let store = MockStore::new(10);
     let mut s = session(&store);
@@ -10569,14 +10761,12 @@ fn trace_plan_end_to_end_errors_d143_guards_and_super_read_only() {
         }
     }
     s.set_privilege_manager(Some(Arc::new(DenyDynamicPrivMgr)));
-    let prev_sro = VarTiDBSuperReadOnly.swap(true, SeqCst);
-    let sro_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let sro_err = {
+        let _sro_guard = SuperReadOnlyWriteGuard::enable();
         block_on(s.execute_stmt(parse("TRACE PLAN SELECT 1"), "TRACE PLAN SELECT 1"))
             .err()
             .expect("TRACE PLAN under tidb_super_read_only=ON must fail")
-    }));
-    VarTiDBSuperReadOnly.store(prev_sro, SeqCst);
-    let sro_err = sro_res.unwrap();
+    };
     assert!(
         sro_err.to_string().contains("read-only mode"),
         "expected ErrSQLInReadOnlyMode, got: {sro_err}"
@@ -11304,6 +11494,255 @@ async fn d132_s3_admin_reload_bindings_reloads_cache_without_super_priv_and_in_p
     domain.close().await;
 }
 
+/// D14.3 T-5 end-to-end Top SQL session/executor/runtime wiring test:
+/// - OFF mode: zero SQL/Plan metadata registration, zero stmtstats, `AVG_TIDB_CPU_TIME == 0`.
+/// - ON mode (100%): `SQLMeta` & `PlanMeta` registered, `StatementStats` records execution,
+///   `DistSQLContext` cache invalidated so `kv_exec_counter` propagates even after early cache init,
+///   `ExecPool` + `credit_current_stmt_tail_and_seal` populates `Tidb_cpu_time > 0` and
+///   `INFORMATION_SCHEMA.STATEMENTS_SUMMARY.AVG_TIDB_CPU_TIME > 0`.
+/// - Sampling rate 0% vs 50% (`#116` & `#122`): metadata always registered; 0% skips stmtstats
+///   and `Tidb_cpu_time`; 50% accounts `Tidb_cpu_time` on all executions and weights sampled
+///   `stmtstats` by `2`.
+/// - Dropping a `Session` without `close()` marks `StatementStats::finished() == true`.
+#[test]
+fn topsql_end_to_end_session_lifecycle_sampling_and_dist_sql_invalidation() {
+    use tidb_observe::topsql::collector::ProcessCpuTimeUpdater;
+    use tidb_observe::topsql::reporter::TopSqlReporter;
+    use tidb_observe::topsql::stmtstats::StatementStatsMap;
+    use tidb_observe::topsql::{collector::SqlCpuTimeRecord, setup_top_sql_for_test};
+
+    type RecordedSql = (Vec<u8>, Vec<u8>, bool);
+    type RecordedPlan = (Vec<u8>, String, bool);
+
+    struct SpyReporter {
+        sqls: parking_lot::Mutex<Vec<RecordedSql>>,
+        plans: parking_lot::Mutex<Vec<RecordedPlan>>,
+    }
+    impl SpyReporter {
+        fn new() -> Self {
+            Self {
+                sqls: parking_lot::Mutex::new(Vec::new()),
+                plans: parking_lot::Mutex::new(Vec::new()),
+            }
+        }
+    }
+    impl tidb_observe::topsql::collector::Collector for SpyReporter {
+        fn collect(&self, _data: Vec<SqlCpuTimeRecord>) {}
+    }
+    impl tidb_observe::topsql::stmtstats::Collector for SpyReporter {
+        fn collect_stmt_stats_map(&self, _data: StatementStatsMap) {}
+    }
+    impl TopSqlReporter for SpyReporter {
+        fn start(&self) {}
+        fn bind_process_cpu_time_updater(&self, _updater: Option<Arc<dyn ProcessCpuTimeUpdater>>) {}
+        fn register_sql(&self, sql_digest: &[u8], normalized_sql: &[u8], is_internal: bool) {
+            self.sqls
+                .lock()
+                .push((sql_digest.to_vec(), normalized_sql.to_vec(), is_internal));
+        }
+        fn register_plan(&self, plan_digest: &[u8], normalized_plan: &str, is_large: bool) {
+            self.plans
+                .lock()
+                .push((plan_digest.to_vec(), normalized_plan.to_owned(), is_large));
+        }
+        fn close(&self) {}
+    }
+
+    let _topsql_lock = TOPSQL_SESSION_TEST_LOCK.lock();
+    let prev_enabled = tidb_sessionctx::topsql_state::top_sql_enabled();
+    let prev_rate = tidb_sessionctx::topsql_state::top_sql_sample_rate();
+    let prev_runtime = tidb_runtime::topsql_cpu::is_enabled();
+    let spy = Arc::new(SpyReporter::new());
+    let prev_reporter = setup_top_sql_for_test(Arc::clone(&spy) as Arc<dyn TopSqlReporter>);
+    struct Restore {
+        enabled: bool,
+        rate: f64,
+        runtime: bool,
+        reporter: Option<Arc<dyn TopSqlReporter>>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(r) = self.reporter.take() {
+                let _ = setup_top_sql_for_test(r);
+            }
+            tidb_runtime::topsql_cpu::set_enabled(self.runtime);
+            tidb_sessionctx::topsql_state::set_top_sql_sample_rate(self.rate);
+            if self.enabled {
+                tidb_sessionctx::topsql_state::enable_top_sql();
+            } else {
+                tidb_sessionctx::topsql_state::disable_top_sql();
+            }
+        }
+    }
+    let _restore = Restore {
+        enabled: prev_enabled,
+        rate: prev_rate,
+        runtime: prev_runtime,
+        reporter: Some(prev_reporter),
+    };
+
+    let rt = tidb_runtime::Runtime::new(tidb_runtime::RuntimeConfig {
+        worker_threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let spy_clone = Arc::clone(&spy);
+    rt.block_on(async move {
+        async fn drain_async(s: &mut Session, rs: &mut crate::ExecStmtResult) {
+            let mut chk = rs.new_chunk().unwrap();
+            loop {
+                rs.next(s, &mut chk).await.unwrap();
+                if chk.num_rows() == 0 {
+                    break;
+                }
+            }
+        }
+
+        let store = MockStore::new(100);
+        let mut s = session(&store);
+        s.core.sctx.vars.current_db = "topsql_t5_test".to_owned();
+        let stmt_stats = Arc::clone(&s.core.sctx.stmt_stats);
+
+        // 1. OFF mode: fast plan skips metadata registration, stmtstats, and KvExecCounter.
+        tidb_sessionctx::topsql_state::disable_top_sql();
+        tidb_runtime::topsql_cpu::set_enabled(false);
+        tidb_sessionctx::topsql_state::set_top_sql_sample_rate(100.0);
+        let mut rs = s
+            .execute_stmt(parse("SELECT 1"), "SELECT 1")
+            .await
+            .unwrap()
+            .expect("record set");
+        drain_async(&mut s, &mut rs).await;
+        rs.close(&mut s).await.unwrap();
+        assert!(
+            spy_clone.sqls.lock().is_empty(),
+            "OFF must not register SQL"
+        );
+        assert!(
+            spy_clone.plans.lock().is_empty(),
+            "OFF must not register plan"
+        );
+        assert!(
+            stmt_stats.take().is_empty(),
+            "OFF must not record stmtstats"
+        );
+        assert!(s.core.sctx.vars.stmt_ctx().kv_exec_counter().is_none());
+
+        // 2. ON mode (100%): DistSQLContext invalidation + CPU accounting + metadata + stmtstats.
+        tidb_sessionctx::topsql_state::enable_top_sql();
+        tidb_runtime::topsql_cpu::set_enabled(true);
+        // Pre-populate dist_sql_ctx_cache before statement execution to verify invalidation.
+        let cached_before = s.core.get_dist_sql_ctx();
+        assert!(cached_before.kv_exec_counter.is_none());
+
+        // Execute a real query that burns a bit of CPU in expression evaluation so the
+        // zero-syscall tail credit records positive `Tidb_cpu_time`.
+        let sql = "SELECT SHA2(REPEAT('a', 10000), 256)";
+        s.core.sctx.vars.sql_cpu_usages.reset_cpu_times();
+        let mut rs = s
+            .execute_stmt(parse(sql), sql)
+            .await
+            .unwrap()
+            .expect("record set");
+        drain_async(&mut s, &mut rs).await;
+        // Verify DistSQLContext now carries the statement's KvExecCounter.
+        assert!(
+            s.core.get_dist_sql_ctx().kv_exec_counter.is_some(),
+            "set_kv_exec_counter must invalidate cached DistSQLContext"
+        );
+        rs.close(&mut s).await.unwrap();
+
+        assert!(
+            !spy_clone.sqls.lock().is_empty(),
+            "ON mode must register SQLMeta"
+        );
+        assert!(
+            !spy_clone.plans.lock().is_empty(),
+            "ON mode must register PlanMeta"
+        );
+        let taken = stmt_stats.take();
+        let total_exec: u64 = taken.values().map(|v| v.exec_count).sum();
+        assert_eq!(total_exec, 1, "ON 100% must record exec_count == 1");
+        let cpu = s.core.sctx.vars.sql_cpu_usages.get_cpu_usages();
+        assert!(
+            cpu.tidb_cpu_time > std::time::Duration::ZERO,
+            "ExecPool tail crediting must populate positive tidb_cpu_time"
+        );
+
+        // 3. Sampling rate = 0%: metadata still registered, stmtstats & Tidb_cpu_time skipped (#122).
+        spy_clone.sqls.lock().clear();
+        spy_clone.plans.lock().clear();
+        tidb_sessionctx::topsql_state::set_top_sql_sample_rate(0.0);
+        s.core.sctx.vars.sql_cpu_usages.reset_cpu_times();
+        let mut rs0 = s
+            .execute_stmt(parse("SELECT 2"), "SELECT 2")
+            .await
+            .unwrap()
+            .expect("record set");
+        drain_async(&mut s, &mut rs0).await;
+        rs0.close(&mut s).await.unwrap();
+        assert!(
+            !spy_clone.sqls.lock().is_empty(),
+            "SQLMeta must still register even at 0% sample rate"
+        );
+        assert!(
+            stmt_stats.take().is_empty(),
+            "0% sample rate must skip stmtstats"
+        );
+        assert_eq!(
+            s.core
+                .sctx
+                .vars
+                .sql_cpu_usages
+                .get_cpu_usages()
+                .tidb_cpu_time,
+            std::time::Duration::ZERO,
+            "0% sample rate must not account tidb_cpu_time (#122)"
+        );
+
+        // 4. Sampling rate = 50% (#116 & #122): sampled stmtstats entries carry weight 2.
+        tidb_sessionctx::topsql_state::set_top_sql_sample_rate(50.0);
+        let mut saw_positive_cpu = false;
+        for _ in 0..30 {
+            s.core.sctx.vars.sql_cpu_usages.reset_cpu_times();
+            let mut rs50 = s
+                .execute_stmt(parse(sql), sql)
+                .await
+                .unwrap()
+                .expect("record set");
+            drain_async(&mut s, &mut rs50).await;
+            rs50.close(&mut s).await.unwrap();
+            if s.core
+                .sctx
+                .vars
+                .sql_cpu_usages
+                .get_cpu_usages()
+                .tidb_cpu_time
+                > std::time::Duration::ZERO
+            {
+                saw_positive_cpu = true;
+            }
+        }
+        assert!(
+            saw_positive_cpu,
+            "50% sample rate must account Tidb_cpu_time (#122)"
+        );
+        let taken50 = stmt_stats.take();
+        let exec50: u64 = taken50.values().map(|v| v.exec_count).sum();
+        assert_eq!(
+            exec50 % 2,
+            0,
+            "50% sample rate must extrapolate each sampled execution by weight 2 (got {exec50})"
+        );
+
+        // 5. Dropping Session without close() must mark StatementStats finished.
+        assert!(!stmt_stats.finished());
+        drop(s);
+        assert!(stmt_stats.finished());
+    });
+}
+
 /// D13.2 Slice 5 end-to-end session execution test:
 /// - `CREATE/DROP [SESSION|GLOBAL] BINDING` (SQL + shorthand `USING` + `SQL DIGEST` + `@user_var`)
 /// - `SET BINDING [DISABLED|ENABLED]` (SQL + `SQL DIGEST`) with Go v8.5.8 `go-bug-kept` always-warn
@@ -11843,6 +12282,442 @@ async fn d132_s5_session_and_global_binding_ddl_e2e() {
         err.to_string(),
         "Cannot enable baseline evolution feature, it is not generally available now"
     );
+
+    domain.close().await;
+}
+
+/// D13.2 Slice 6 E2E:
+/// - `ADMIN CAPTURE BINDINGS` (no `SuperPriv` required) captures a frequent SELECT recorded in
+///   `StmtSummaryByDigestMap` into `mysql.bind_info` with `source = "capture"`, while honoring
+///   `mysql.capture_plan_baselines_blacklist`.
+/// - `CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST '<digest>'` runs the internal
+///   `information_schema.cluster_statements_summary UNION DISTINCT cluster_statements_summary_history`
+///   query end-to-end, validates hints, and persists the binding with `source = "history"` and
+///   `plan_digest` populated; unknown digests return Go's `"can't find any plans for '...'"`.
+#[tokio::test]
+async fn d132_s6_admin_capture_bindings_and_create_from_history_e2e() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use tidb_domain::bind_info_write::{
+        BindInfoStore, BindInfoTxnError, BindInfoWriteSchema, BindInfoWriteTxn,
+        encode_bind_info_record, encode_sql_index_kv, encode_time_index_kv,
+        utc_timestamp3_from_system_time,
+    };
+    use tidb_domain::{BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK, BindInfoRow};
+    use tidb_model::{ColumnInfo, DBInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_privilege::{Handle as PrivHandle, MySQLPrivilege, UserPrivileges, UserRecord};
+    use tidb_types::field_type::new_field_type;
+
+    struct MockS6BindStore {
+        kv: Arc<MockStore>,
+        next_row_id: AtomicI64,
+    }
+    struct MockS6BindTxn {
+        kv: Arc<MockStore>,
+        staged_puts: Vec<(Vec<u8>, Vec<u8>)>,
+        staged_deletes: Vec<Vec<u8>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BindInfoWriteTxn for MockS6BindTxn {
+        async fn lock_keys(&mut self, _keys: Vec<Vec<u8>>) -> Result<(), BindInfoTxnError> {
+            Ok(())
+        }
+        async fn refresh_current_read_ts(&mut self) -> Result<(), BindInfoTxnError> {
+            Ok(())
+        }
+        async fn current_read_scan(
+            &mut self,
+            start: Vec<u8>,
+            end: Vec<u8>,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, BindInfoTxnError> {
+            let mut rows: Vec<(Vec<u8>, Vec<u8>)> = self
+                .kv
+                .rows
+                .lock()
+                .iter()
+                .filter(|(k, _)| k.as_slice() >= start.as_slice() && k.as_slice() < end.as_slice())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(rows)
+        }
+        async fn current_read_get(
+            &mut self,
+            key: Vec<u8>,
+        ) -> Result<Option<Vec<u8>>, BindInfoTxnError> {
+            Ok(self.kv.rows.lock().get(&key).cloned())
+        }
+        async fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> Result<(), BindInfoTxnError> {
+            self.staged_puts.push((key, val));
+            Ok(())
+        }
+        async fn insert(&mut self, key: Vec<u8>, val: Vec<u8>) -> Result<(), BindInfoTxnError> {
+            self.staged_puts.push((key, val));
+            Ok(())
+        }
+        async fn delete(&mut self, key: Vec<u8>) -> Result<(), BindInfoTxnError> {
+            self.staged_deletes.push(key);
+            Ok(())
+        }
+        async fn verify_table_info_unchanged(
+            &mut self,
+            _db_id: i64,
+            _table_id: i64,
+            _expected_json: &[u8],
+        ) -> Result<(), BindInfoTxnError> {
+            Ok(())
+        }
+        async fn commit(self: Box<Self>) -> Result<(), BindInfoTxnError> {
+            let mut map = self.kv.rows.lock();
+            for k in self.staged_deletes {
+                map.remove(&k);
+            }
+            for (k, v) in self.staged_puts {
+                map.insert(k, v);
+            }
+            Ok(())
+        }
+        async fn rollback(self: Box<Self>) {}
+    }
+
+    #[async_trait::async_trait]
+    impl BindInfoStore for MockS6BindStore {
+        async fn load_table_info_raw(
+            &self,
+            _db_id: i64,
+            _table_id: i64,
+        ) -> Result<Option<Vec<u8>>, tidb_base::Error> {
+            Ok(None)
+        }
+        async fn begin_pessimistic(&self) -> Result<Box<dyn BindInfoWriteTxn>, BindInfoTxnError> {
+            Ok(Box::new(MockS6BindTxn {
+                kv: Arc::clone(&self.kv),
+                staged_puts: Vec::new(),
+                staged_deletes: Vec::new(),
+            }))
+        }
+        async fn alloc_row_ids(
+            &self,
+            _db_id: i64,
+            _table_id: i64,
+            count: u64,
+            _auto_id_cache: i64,
+            _table_version: u16,
+        ) -> Result<(i64, i64), tidb_base::Error> {
+            let base = self.next_row_id.fetch_add(count as i64, Ordering::SeqCst);
+            Ok((base, base + count as i64))
+        }
+    }
+
+    let store = MockStore::new(10);
+    let domain = Arc::new(tidb_domain::new_domain_with_lease(
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
+        std::time::Duration::from_secs(45),
+    ));
+
+    let col = |id: i64, name: &str, offset: isize, tp: u8| {
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset,
+            field_type: new_field_type(tp),
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let bind_tbl = Arc::new(TableInfo {
+        id: 108,
+        name: CIStr::new("bind_info"),
+        columns: Some(vec![
+            col(1, "original_sql", 0, tidb_base::mysql::TypeLongBlob),
+            col(2, "bind_sql", 1, tidb_base::mysql::TypeLongBlob),
+            col(3, "default_db", 2, tidb_base::mysql::TypeLongBlob),
+            col(4, "status", 3, tidb_base::mysql::TypeVarchar),
+            col(5, "create_time", 4, tidb_base::mysql::TypeTimestamp),
+            col(6, "update_time", 5, tidb_base::mysql::TypeTimestamp),
+            col(7, "charset", 6, tidb_base::mysql::TypeVarchar),
+            col(8, "collation", 7, tidb_base::mysql::TypeVarchar),
+            col(9, "source", 8, tidb_base::mysql::TypeVarchar),
+            col(10, "sql_digest", 9, tidb_base::mysql::TypeVarchar),
+            col(11, "plan_digest", 10, tidb_base::mysql::TypeVarchar),
+        ]),
+        indices: Some(vec![
+            Arc::new(IndexInfo {
+                id: 1,
+                name: CIStr::new("sql_index"),
+                table: CIStr::new("bind_info"),
+                columns: Some(vec![
+                    IndexColumn {
+                        name: CIStr::new("original_sql"),
+                        offset: 0,
+                        length: 700,
+                        use_changing_type: false,
+                    },
+                    IndexColumn {
+                        name: CIStr::new("default_db"),
+                        offset: 2,
+                        length: 68,
+                        use_changing_type: false,
+                    },
+                ]),
+                state: StatePublic,
+                ..Default::default()
+            }),
+            Arc::new(IndexInfo {
+                id: 2,
+                name: CIStr::new("time_index"),
+                table: CIStr::new("bind_info"),
+                columns: Some(vec![IndexColumn {
+                    name: CIStr::new("update_time"),
+                    offset: 5,
+                    length: -1,
+                    use_changing_type: false,
+                }]),
+                state: StatePublic,
+                ..Default::default()
+            }),
+        ]),
+        state: StatePublic,
+        version: 5,
+        max_column_id: 11,
+        ..Default::default()
+    });
+    let bl_tbl = Arc::new(TableInfo {
+        id: 109,
+        name: CIStr::new("capture_plan_baselines_blacklist"),
+        columns: Some(vec![
+            col(1, "filter_type", 0, tidb_base::mysql::TypeVarchar),
+            col(2, "filter_value", 1, tidb_base::mysql::TypeVarchar),
+        ]),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let mut mysql_db = DBInfo {
+        id: 2,
+        name: CIStr::new("mysql"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    mysql_db.deprecated.tables = Some(vec![Arc::clone(&bind_tbl), Arc::clone(&bl_tbl)]);
+
+    let make_tbl = |id: i64, name: &str| {
+        Arc::new(TableInfo {
+            id,
+            name: CIStr::new(name),
+            columns: Some(vec![col(1, "id", 0, tidb_base::mysql::TypeLonglong)]),
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let mut test_db = DBInfo {
+        id: 3,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    test_db.deprecated.tables = Some(vec![make_tbl(210, "t_cap"), make_tbl(211, "t_hist")]);
+
+    let mut is_builder =
+        tidb_infoschema::new_builder(None, None, tidb_infoschema::infoschema_v2::new_data());
+    is_builder
+        .init_with_db_infos(vec![mysql_db, test_db], Vec::new(), Vec::new(), 1)
+        .await
+        .unwrap();
+    let is: tidb_executor::glue::InfoSchemaRef = Arc::new(is_builder.build(u64::MAX).await);
+    domain.info_cache().insert(Arc::clone(&is), 0);
+
+    // Seed builtin lock row for `mysql.bind_info`.
+    let schema = BindInfoWriteSchema::resolve(2, Arc::clone(&bind_tbl)).unwrap();
+    let lock_ts = utc_timestamp3_from_system_time(std::time::SystemTime::now());
+    let lock_row = BindInfoRow {
+        original_sql: BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK.to_owned(),
+        bind_sql: "builtin_pseudo_sql_for_bind_lock".to_owned(),
+        default_db: "mysql".to_owned(),
+        status: "builtin".to_owned(),
+        create_time: lock_ts,
+        update_time: lock_ts,
+        charset: String::new(),
+        collation: String::new(),
+        source: "builtin".to_owned(),
+        sql_digest: String::new(),
+        plan_digest: String::new(),
+    };
+    let (rk, rv) = encode_bind_info_record(&schema, &lock_row, 1).unwrap();
+    let (sk, sv) = encode_sql_index_kv(&schema, &lock_row, 1).unwrap();
+    let (tk, tv) = encode_time_index_kv(&schema, &lock_row, 1).unwrap();
+    {
+        let mut map = store.rows.lock();
+        map.insert(rk, rv);
+        map.insert(sk, sv);
+        map.insert(tk, tv);
+    }
+
+    let bind_store = Arc::new(MockS6BindStore {
+        kv: Arc::clone(&store),
+        next_row_id: AtomicI64::new(10),
+    });
+    domain.set_bind_info_store(Some(bind_store));
+    domain.reload_bind_info().await.unwrap();
+
+    // Wire `kv.TiDB` coprocessor requests on `MockStore` through the real `CoprocessorDAGHandler`
+    // so `information_schema.cluster_statements_summary[_history]` executes end-to-end.
+    {
+        let cop_store = Arc::clone(&store);
+        let cop_domain = Arc::clone(&domain);
+        let cop_is = Arc::clone(&is);
+        *store.tidb_cop_handler.lock() = Some(Arc::new(move |req: &tidb_kv::kv::Request| {
+            let mut cop_sess = session(&cop_store);
+            cop_sess.set_domain(Some(Arc::clone(&cop_domain)));
+            cop_sess.set_domain_info_schema(Arc::clone(&cop_is));
+            cop_sess.core.sctx.instance_addr = Some("127.0.0.1:10080".to_owned());
+            futures::executor::block_on(
+                tidb_executor::coprocessor::new_coprocessor_dag_handler(&mut cop_sess.core)
+                    .handle_request_bytes(req.tp, req.data.clone()),
+            )
+            .expect("cluster_statements_summary DAG execution")
+        }));
+    }
+
+    // Statement summary is enabled by default; record 2 executions of `t_cap` + 1 of `t_hist`.
+    let parse_one = |sql: &str| {
+        tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
+            .unwrap_or_else(|e| panic!("parse `{sql}` failed: {e}"))
+            .stmts
+            .pop()
+            .unwrap()
+    };
+
+    let mut priv_snap = MySQLPrivilege::new();
+    priv_snap.add_user(UserRecord::new(
+        "%",
+        "root",
+        tidb_base::mysql::SuperPriv | tidb_base::mysql::SelectPriv,
+    ));
+    priv_snap.add_user(UserRecord::new("%", "unpriv", tidb_base::mysql::SelectPriv));
+    let priv_handle = Arc::new(PrivHandle::new(priv_snap));
+
+    let mut s = session(&store);
+    s.set_domain(Some(Arc::clone(&domain)));
+    s.set_domain_info_schema(Arc::clone(&is));
+    s.vars_mut().current_db = "test".to_owned();
+    s.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+        "root",
+        "%",
+        Arc::clone(&priv_handle),
+    ))));
+
+    // Execute `t_cap` twice so it exceeds capture frequency threshold 1, and `t_hist` once for FROM HISTORY.
+    for sql in [
+        "SELECT id FROM t_cap WHERE id = 101",
+        "SELECT id FROM t_cap WHERE id = 102",
+        "SELECT id FROM t_hist WHERE id = 201",
+    ] {
+        let rs = s.execute_stmt(parse_one(sql), sql).await.unwrap();
+        if let Some(mut rs) = rs {
+            let mut chk = rs.new_chunk().unwrap();
+            let _ = rs.next(&mut s, &mut chk).await;
+            let _ = rs.close(&mut s).await;
+        }
+    }
+
+    // Grab the real recorded plan_digest of `t_hist` via `information_schema.statements_summary`.
+    let hist_plan_digest = {
+        let q = "SELECT plan_digest FROM information_schema.statements_summary WHERE digest_text LIKE '%t_hist%'";
+        let mut rs = s
+            .execute_stmt(parse_one(q), q)
+            .await
+            .unwrap()
+            .expect("statements_summary recordset");
+        let mut chk = rs.new_chunk().unwrap();
+        let mut found = None;
+        loop {
+            rs.next(&mut s, &mut chk).await.unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for r in 0..chk.num_rows() {
+                let pd = String::from_utf8_lossy(chk.get_row(r).get_string(0)).into_owned();
+                if !pd.is_empty() {
+                    found = Some(pd);
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let _ = rs.close(&mut s).await;
+        found.expect("t_hist must be recorded in statements_summary with plan_digest")
+    };
+
+    // 1. Non-SUPER user executes `ADMIN CAPTURE BINDINGS` (no SuperPriv required!) -> captures `t_cap`.
+    s.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "unpriv".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+        "unpriv",
+        "%",
+        Arc::clone(&priv_handle),
+    ))));
+    s.execute_stmt(
+        parse_one("ADMIN CAPTURE BINDINGS"),
+        "ADMIN CAPTURE BINDINGS",
+    )
+    .await
+    .expect("ADMIN CAPTURE BINDINGS must succeed without SuperPriv");
+    domain.reload_bind_info().await.unwrap();
+    let captured = domain.list_global_bindings();
+    assert!(
+        captured
+            .iter()
+            .any(|b| b.source == "capture" && b.original_sql.contains("t_cap")),
+        "ADMIN CAPTURE BINDINGS must capture t_cap into mysql.bind_info, got {captured:?}"
+    );
+
+    // 2. Switch back to root and run `CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST`.
+    s.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+        "root",
+        "%",
+        Arc::clone(&priv_handle),
+    ))));
+
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let create_hist =
+        format!("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST '{hist_plan_digest}'");
+    s.execute_stmt(parse_one(&create_hist), &create_hist)
+        .await
+        .expect("CREATE GLOBAL BINDING FROM HISTORY must succeed end-to-end");
+    domain.reload_bind_info().await.unwrap();
+    let all = domain.list_global_bindings();
+    let hist_entry = all
+        .iter()
+        .find(|b| b.source == "history" && b.original_sql.contains("t_hist"))
+        .unwrap_or_else(|| panic!("expected history binding for t_hist, got {all:?}"));
+    assert_eq!(hist_entry.plan_digest, hist_plan_digest);
+
+    // 3. Unknown plan digest returns Go's exact error message.
+    let err = s
+        .execute_stmt(
+            parse_one("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST '0000deadbeef'"),
+            "CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST '0000deadbeef'",
+        )
+        .await
+        .err()
+        .expect("unknown plan digest must fail");
+    assert_eq!(err.to_string(), "can't find any plans for '0000deadbeef'");
 
     domain.close().await;
 }

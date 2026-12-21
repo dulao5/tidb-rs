@@ -403,6 +403,412 @@ fn walk_expr(expr: &Expr, out: &mut Vec<(String, String)>, checked: bool) -> boo
     }
 }
 
+/// Strips all optimizer table hints and index hints from `stmt` in place (equivalent to Go
+/// `hint.BindHint(stmt, &hint.HintsSet{})`, used by `D13.2` S6 `GenerateBindingSQL`).
+// glue: AST hint-stripper for GenerateBindingSQL
+pub fn strip_hints_in_stmt(stmt: &mut Stmt) {
+    match stmt {
+        Stmt::Select(s) => strip_hints_select(s),
+        Stmt::SetOpr(s) => strip_hints_set_opr(s),
+        Stmt::Explain(e) => strip_hints_in_stmt(&mut e.stmt),
+        Stmt::Trace(t) => strip_hints_in_stmt(&mut t.stmt),
+        _ => {}
+    }
+}
+
+fn strip_hints_with(w: &mut std::sync::Arc<WithClause>) {
+    if let Some(w_mut) = std::sync::Arc::get_mut(w) {
+        for cte in &mut w_mut.ctes {
+            strip_hints_expr(&mut cte.query);
+        }
+    }
+}
+
+fn strip_hints_window_spec(ws: &mut crate::ast::WindowSpec) {
+    if let Some(pb) = &mut ws.partition_by {
+        for item in &mut pb.items {
+            strip_hints_expr(&mut item.expr);
+        }
+    }
+    if let Some(ob) = &mut ws.order_by {
+        for item in &mut ob.items {
+            strip_hints_expr(&mut item.expr);
+        }
+    }
+    if let Some(frame) = &mut ws.frame {
+        if let Some(e) = &mut frame.extent.start.expr {
+            strip_hints_expr(e);
+        }
+        if let Some(e) = &mut frame.extent.end.expr {
+            strip_hints_expr(e);
+        }
+    }
+}
+
+fn strip_hints_select(s: &mut SelectStmt) {
+    s.table_hints.clear();
+    if let Some(w) = &mut s.with {
+        strip_hints_with(w);
+    }
+    for f in &mut s.fields.fields {
+        if let Some(e) = &mut f.expr {
+            strip_hints_expr(e);
+        }
+    }
+    if let Some(from) = &mut s.from {
+        strip_hints_join(&mut from.table_refs);
+    }
+    if let Some(where_) = &mut s.where_ {
+        strip_hints_expr(where_);
+    }
+    if let Some(gb) = &mut s.group_by {
+        for item in &mut gb.items {
+            strip_hints_expr(&mut item.expr);
+        }
+    }
+    if let Some(hv) = &mut s.having {
+        strip_hints_expr(&mut hv.expr);
+    }
+    for row in &mut s.lists {
+        for e in &mut row.values {
+            strip_hints_expr(e);
+        }
+    }
+    for ws in &mut s.window_specs {
+        strip_hints_window_spec(ws);
+    }
+    if let Some(ob) = &mut s.order_by {
+        for item in &mut ob.items {
+            strip_hints_expr(&mut item.expr);
+        }
+    }
+    if let Some(lim) = &mut s.limit {
+        strip_hints_expr(&mut lim.count);
+        if let Some(off) = &mut lim.offset {
+            strip_hints_expr(off);
+        }
+    }
+}
+
+fn strip_hints_set_opr(s: &mut SetOprStmt) {
+    if let Some(w) = &mut s.with {
+        strip_hints_with(w);
+    }
+    for node in &mut s.select_list.selects {
+        strip_hints_set_opr_node(node);
+    }
+    if let Some(ob) = &mut s.order_by {
+        for item in &mut ob.items {
+            strip_hints_expr(&mut item.expr);
+        }
+    }
+    if let Some(lim) = &mut s.limit {
+        strip_hints_expr(&mut lim.count);
+        if let Some(off) = &mut lim.offset {
+            strip_hints_expr(off);
+        }
+    }
+}
+
+fn strip_hints_set_opr_node(node: &mut SetOprNode) {
+    match node {
+        SetOprNode::Select(s) => strip_hints_select(s),
+        SetOprNode::List(list) => {
+            if let Some(w) = &mut list.with {
+                strip_hints_with(w);
+            }
+            for child in &mut list.selects {
+                strip_hints_set_opr_node(child);
+            }
+            if let Some(ob) = &mut list.order_by {
+                for item in &mut ob.items {
+                    strip_hints_expr(&mut item.expr);
+                }
+            }
+            if let Some(lim) = &mut list.limit {
+                strip_hints_expr(&mut lim.count);
+                if let Some(off) = &mut lim.offset {
+                    strip_hints_expr(off);
+                }
+            }
+        }
+        SetOprNode::Unported(_) => {}
+    }
+}
+
+fn strip_hints_join(j: &mut Join) {
+    if let Some(left) = &mut j.left {
+        strip_hints_result_set(left);
+    }
+    if let Some(right) = &mut j.right {
+        strip_hints_result_set(right);
+    }
+    if let Some(on) = &mut j.on {
+        strip_hints_expr(&mut on.expr);
+    }
+}
+
+fn strip_hints_result_set(rs: &mut ResultSetNode) {
+    match rs {
+        ResultSetNode::TableName(tn) => tn.index_hints.clear(),
+        ResultSetNode::TableSource(ts) => strip_hints_result_set(&mut ts.source),
+        ResultSetNode::Join(j) => strip_hints_join(j),
+        ResultSetNode::Select(s) => strip_hints_select(s),
+        ResultSetNode::SetOpr(s) => strip_hints_set_opr(s),
+        ResultSetNode::Unported(_) => {}
+    }
+}
+
+fn strip_hints_expr(e: &mut Expr) {
+    match e {
+        Expr::Subquery(sq) => strip_hints_result_set(&mut sq.query),
+        Expr::Exists(ex) => strip_hints_expr(&mut ex.sel),
+        Expr::CompareSubquery(cs) => {
+            strip_hints_expr(&mut cs.l);
+            strip_hints_expr(&mut cs.r);
+        }
+        Expr::Binary(b) => {
+            strip_hints_expr(&mut b.l);
+            strip_hints_expr(&mut b.r);
+        }
+        Expr::Unary(u) => strip_hints_expr(&mut u.v),
+        Expr::Paren(p) => strip_hints_expr(p),
+        Expr::FuncCall(f) => {
+            for a in &mut f.args {
+                strip_hints_expr(a);
+            }
+        }
+        Expr::Aggregate(a) => {
+            for arg in &mut a.args {
+                strip_hints_expr(arg);
+            }
+            if let Some(ob) = &mut a.order {
+                for item in &mut ob.items {
+                    strip_hints_expr(&mut item.expr);
+                }
+            }
+        }
+        Expr::Window(w) => {
+            for arg in &mut w.args {
+                strip_hints_expr(arg);
+            }
+            strip_hints_window_spec(&mut w.spec);
+        }
+        Expr::Case(c) => {
+            if let Some(v) = &mut c.value {
+                strip_hints_expr(v);
+            }
+            for w in &mut c.when_clauses {
+                strip_hints_expr(&mut w.expr);
+                strip_hints_expr(&mut w.result);
+            }
+            if let Some(el) = &mut c.else_clause {
+                strip_hints_expr(el);
+            }
+        }
+        Expr::Between(b) => {
+            strip_hints_expr(&mut b.expr);
+            strip_hints_expr(&mut b.left);
+            strip_hints_expr(&mut b.right);
+        }
+        Expr::PatternIn(p) => {
+            strip_hints_expr(&mut p.expr);
+            for item in &mut p.list {
+                strip_hints_expr(item);
+            }
+            if let Some(sel) = &mut p.sel {
+                strip_hints_expr(sel);
+            }
+        }
+        Expr::PatternLike(p) => {
+            strip_hints_expr(&mut p.expr);
+            strip_hints_expr(&mut p.pattern);
+        }
+        Expr::PatternRegexp(p) => {
+            strip_hints_expr(&mut p.expr);
+            strip_hints_expr(&mut p.pattern);
+        }
+        Expr::IsNull(n) => strip_hints_expr(&mut n.expr),
+        Expr::IsTruth(t) => strip_hints_expr(&mut t.expr),
+        Expr::FuncCast(c) => strip_hints_expr(&mut c.expr),
+        Expr::Row(r) => {
+            for v in &mut r.values {
+                strip_hints_expr(v);
+            }
+        }
+        Expr::SetCollation(sc) => strip_hints_expr(&mut sc.expr),
+        Expr::Variable(v) => {
+            if let Some(val) = &mut v.value {
+                strip_hints_expr(val);
+            }
+        }
+        Expr::MatchAgainst(m) => strip_hints_expr(&mut m.against),
+        Expr::Values(_)
+        | Expr::Value(_)
+        | Expr::Column(_)
+        | Expr::ParamMarker(_)
+        | Expr::Position(_)
+        | Expr::Default(_)
+        | Expr::TimeUnit(_)
+        | Expr::GetFormatSelector(_)
+        | Expr::TrimDirection(_)
+        | Expr::TableName(_)
+        | Expr::Unported(_) => {}
+    }
+}
+
+/// Returns `true` if `stmt` contains any `?` parameter marker (`Expr::ParamMarker`).
+// glue: AST ParamMarker detector for GenerateBindingSQL
+pub fn stmt_has_param_marker(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Select(s) => select_has_param(s),
+        Stmt::SetOpr(s) => set_opr_has_param(s),
+        Stmt::Explain(e) => stmt_has_param_marker(&e.stmt),
+        Stmt::Trace(t) => stmt_has_param_marker(&t.stmt),
+        _ => false,
+    }
+}
+
+fn with_has_param(w: &WithClause) -> bool {
+    w.ctes.iter().any(|c| expr_has_param(&c.query))
+}
+
+fn window_spec_has_param(ws: &crate::ast::WindowSpec) -> bool {
+    ws.partition_by
+        .as_ref()
+        .is_some_and(|pb| pb.items.iter().any(|i| expr_has_param(&i.expr)))
+        || ws
+            .order_by
+            .as_ref()
+            .is_some_and(|ob| ob.items.iter().any(|i| expr_has_param(&i.expr)))
+        || ws.frame.as_ref().is_some_and(|f| {
+            f.extent.start.expr.as_ref().is_some_and(expr_has_param)
+                || f.extent.end.expr.as_ref().is_some_and(expr_has_param)
+        })
+}
+
+fn select_has_param(s: &SelectStmt) -> bool {
+    s.with.as_deref().is_some_and(with_has_param)
+        || s.fields
+            .fields
+            .iter()
+            .any(|f| f.expr.as_ref().is_some_and(expr_has_param))
+        || s.from
+            .as_ref()
+            .is_some_and(|f| join_has_param(&f.table_refs))
+        || s.where_.as_ref().is_some_and(expr_has_param)
+        || s.group_by
+            .as_ref()
+            .is_some_and(|g| g.items.iter().any(|i| expr_has_param(&i.expr)))
+        || s.having.as_ref().is_some_and(|h| expr_has_param(&h.expr))
+        || s.lists.iter().any(|r| r.values.iter().any(expr_has_param))
+        || s.window_specs.iter().any(window_spec_has_param)
+        || s.order_by
+            .as_ref()
+            .is_some_and(|o| o.items.iter().any(|i| expr_has_param(&i.expr)))
+        || s.limit.as_ref().is_some_and(|l| {
+            expr_has_param(&l.count) || l.offset.as_ref().is_some_and(expr_has_param)
+        })
+}
+
+fn set_opr_has_param(s: &SetOprStmt) -> bool {
+    s.with.as_deref().is_some_and(with_has_param)
+        || s.select_list.selects.iter().any(set_opr_node_has_param)
+        || s.order_by
+            .as_ref()
+            .is_some_and(|o| o.items.iter().any(|i| expr_has_param(&i.expr)))
+        || s.limit.as_ref().is_some_and(|l| {
+            expr_has_param(&l.count) || l.offset.as_ref().is_some_and(expr_has_param)
+        })
+}
+
+fn set_opr_node_has_param(n: &SetOprNode) -> bool {
+    match n {
+        SetOprNode::Select(s) => select_has_param(s),
+        SetOprNode::List(l) => {
+            l.with.as_deref().is_some_and(with_has_param)
+                || l.selects.iter().any(set_opr_node_has_param)
+                || l.order_by
+                    .as_ref()
+                    .is_some_and(|o| o.items.iter().any(|i| expr_has_param(&i.expr)))
+                || l.limit.as_ref().is_some_and(|lim| {
+                    expr_has_param(&lim.count) || lim.offset.as_ref().is_some_and(expr_has_param)
+                })
+        }
+        SetOprNode::Unported(_) => false,
+    }
+}
+
+fn join_has_param(j: &Join) -> bool {
+    j.left.as_ref().is_some_and(rs_has_param)
+        || j.right.as_ref().is_some_and(rs_has_param)
+        || j.on.as_ref().is_some_and(|o| expr_has_param(&o.expr))
+}
+
+fn rs_has_param(rs: &ResultSetNode) -> bool {
+    match rs {
+        ResultSetNode::TableSource(ts) => rs_has_param(&ts.source),
+        ResultSetNode::Join(j) => join_has_param(j),
+        ResultSetNode::Select(s) => select_has_param(s),
+        ResultSetNode::SetOpr(s) => set_opr_has_param(s),
+        ResultSetNode::TableName(_) | ResultSetNode::Unported(_) => false,
+    }
+}
+
+fn expr_has_param(e: &Expr) -> bool {
+    match e {
+        Expr::ParamMarker(_) => true,
+        Expr::Subquery(sq) => rs_has_param(&sq.query),
+        Expr::Exists(ex) => expr_has_param(&ex.sel),
+        Expr::CompareSubquery(cs) => expr_has_param(&cs.l) || expr_has_param(&cs.r),
+        Expr::Binary(b) => expr_has_param(&b.l) || expr_has_param(&b.r),
+        Expr::Unary(u) => expr_has_param(&u.v),
+        Expr::Paren(p) => expr_has_param(p),
+        Expr::FuncCall(f) => f.args.iter().any(expr_has_param),
+        Expr::Aggregate(a) => {
+            a.args.iter().any(expr_has_param)
+                || a.order
+                    .as_ref()
+                    .is_some_and(|o| o.items.iter().any(|i| expr_has_param(&i.expr)))
+        }
+        Expr::Window(w) => w.args.iter().any(expr_has_param) || window_spec_has_param(&w.spec),
+        Expr::Case(c) => {
+            c.value.as_ref().is_some_and(expr_has_param)
+                || c.when_clauses
+                    .iter()
+                    .any(|w| expr_has_param(&w.expr) || expr_has_param(&w.result))
+                || c.else_clause.as_ref().is_some_and(expr_has_param)
+        }
+        Expr::Between(b) => {
+            expr_has_param(&b.expr) || expr_has_param(&b.left) || expr_has_param(&b.right)
+        }
+        Expr::PatternIn(p) => {
+            expr_has_param(&p.expr)
+                || p.list.iter().any(expr_has_param)
+                || p.sel.as_ref().is_some_and(expr_has_param)
+        }
+        Expr::PatternLike(p) => expr_has_param(&p.expr) || expr_has_param(&p.pattern),
+        Expr::PatternRegexp(p) => expr_has_param(&p.expr) || expr_has_param(&p.pattern),
+        Expr::IsNull(n) => expr_has_param(&n.expr),
+        Expr::IsTruth(t) => expr_has_param(&t.expr),
+        Expr::FuncCast(c) => expr_has_param(&c.expr),
+        Expr::Row(r) => r.values.iter().any(expr_has_param),
+        Expr::SetCollation(sc) => expr_has_param(&sc.expr),
+        Expr::Variable(v) => v.value.as_ref().is_some_and(expr_has_param),
+        Expr::MatchAgainst(m) => expr_has_param(&m.against),
+        Expr::Values(_)
+        | Expr::Value(_)
+        | Expr::Column(_)
+        | Expr::Position(_)
+        | Expr::Default(_)
+        | Expr::TimeUnit(_)
+        | Expr::GetFormatSelector(_)
+        | Expr::TrimDirection(_)
+        | Expr::TableName(_)
+        | Expr::Unported(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

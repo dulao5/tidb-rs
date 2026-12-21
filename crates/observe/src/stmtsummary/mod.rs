@@ -16,8 +16,9 @@ pub use reader::{
     new_stmt_summary_reader,
 };
 pub use statement_summary::{
-    StmtDigestKey, StmtExecInfo, StmtExecLazyInfo, StmtSummaryByDigestMap, avg_float, avg_int,
-    enabled, enabled_internal, format_backoff_types, format_sql,
+    BindableStmt, ClusterStmtSummaryRow, StmtDigestKey, StmtExecInfo, StmtExecLazyInfo,
+    StmtSummaryByDigestMap, avg_float, avg_int, enabled, enabled_internal, format_backoff_types,
+    format_sql, get_bindable_stmt_from_cluster,
 };
 
 /// Serializes the tests that change the process-wide options.

@@ -9779,7 +9779,7 @@ fn d132_s5_binding_ddl_and_admin_bindings_routing() {
         ("ADMIN FLUSH BINDINGS", true),
         ("ADMIN EVOLVE BINDINGS", true),
         ("ADMIN RELOAD BINDINGS", true),
-        ("ADMIN CAPTURE BINDINGS", false),
+        ("ADMIN CAPTURE BINDINGS", true),
     ] {
         let parsed = tidb_parser::parse(sql, &Default::default()).unwrap();
         let ast::Stmt::Admin(ref admin) = parsed.stmts[0] else {

@@ -222,6 +222,8 @@ pub struct SessCtx {
     /// Optional explicit `IP:StatusPort` override for `GetInstanceAddr` (used in tests and when
     /// running with `--schema-sync=false` without a global `InfoSyncer`).
     pub(crate) instance_addr: Option<String>,
+    /// Per-session Top SQL execution statistics container (`session.stmtStats`, `D14.3`).
+    pub(crate) stmt_stats: Arc<tidb_observe::topsql::stmtstats::StatementStats>,
 }
 
 /// Cached `(stmt_read_ts, snapshot)` used by `EvalSubqueryFirstRow` during a single compile.
@@ -364,6 +366,13 @@ pub struct Session {
     /// called): the router checks that no fallback happens after that (VS1 plan §4.3).
     executed_stmts: u64,
     dialect: Dialect,
+}
+
+impl Drop for Session {
+    // glue: ensure Top SQL StatementStats is always marked finished even if Session drops without close()
+    fn drop(&mut self) {
+        self.core.sctx.stmt_stats.set_finished();
+    }
 }
 
 // N2 §5: the session moves with its connection task between worker threads (VS1-04).
@@ -3018,6 +3027,10 @@ impl SessionContext for SessionCore {
     fn get_dist_sql_ctx(&self) -> Arc<tidb_sessionctx::distsql_ctx::DistSQLContext> {
         SessionCore::get_dist_sql_ctx(self)
     }
+    // go: session.GetStmtStats L1
+    fn get_stmt_stats(&self) -> Option<Arc<tidb_observe::topsql::stmtstats::StatementStats>> {
+        Some(Arc::clone(&self.sctx.stmt_stats))
+    }
     // glue: interface method sessionctx.Context.GetBuildPBCtx
     fn get_build_pb_ctx(&self) -> Result<Arc<tidb_sessionctx::planctx::BuildPBContext>, Error> {
         Ok(SessionCore::get_build_pb_ctx(self))
@@ -4231,6 +4244,7 @@ impl Session {
                     plan_cache_stale_read: None,
                     subquery_eval_state: None,
                     instance_addr: None,
+                    stmt_stats: tidb_observe::topsql::stmtstats::create_statement_stats(),
                 },
                 txn_manager: new_txn_manager(),
             },
@@ -4833,7 +4847,8 @@ impl Session {
         let _ = self.core.sctx.vars.mem_root.detach();
         let _ = self.core.sctx.vars.disk_root.detach();
         self.core.sctx.process_info.store(None);
-        // stmtStats.SetFinished: D14.2. ClearDiskFullOpt: write option.
+        self.core.sctx.stmt_stats.set_finished();
+        // ClearDiskFullOpt: write option.
     }
 
     /// ExecuteStmt executes a statement (Go `session.ExecuteStmt`, `session.go:2019`).
@@ -4995,18 +5010,25 @@ impl Session {
         pre_guard.disarm();
         drop(pre_guard);
 
-        // normalizedSQL, digest := StmtCtx.SQLDigest() (normalizedSQL is Top SQL's, D14.2).
-        let digest = self
-            .core
-            .sctx
-            .vars
-            .stmt_ctx()
-            .sql_digest()
-            .1
-            .string()
-            .to_owned();
+        let (normalized_sql, sql_digest) = self.core.sctx.vars.stmt_ctx().sql_digest();
+        let digest = sql_digest.string().to_owned();
         let cmd_byte = self.core.sctx.vars.command_value as u8;
-        // Top SQL, plan replayer capture, optimizer debug trace: D14.2 / D13.x / D09.13.
+        // Plan replayer capture, optimizer debug trace: D13.x / D09.13.
+        let sql_tag_guard = if tidb_sessionctx::topsql_state::top_sql_enabled() {
+            self.core
+                .sctx
+                .vars
+                .stmt_ctx()
+                .is_sql_registered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Some(tidb_observe::topsql::attach_and_register_sql_info(
+                normalized_sql,
+                Some(sql_digest),
+                self.core.sctx.vars.in_restricted_sql,
+            ))
+        } else {
+            None
+        };
 
         // defer OnStmtEnd / tracker detach on early return or future drop before RecordSet handoff.
         let mut guard = OnStmtEnd {
@@ -5052,8 +5074,12 @@ impl Session {
         }
         match &res {
             Ok(Some(_)) => {
-                // Ownership of closing/detaching the tracker transfers to the open RecordSet.
+                // Ownership of closing/detaching the tracker (and any forked Top SQL SQL-digest
+                // task-tag guard) transfers to the open RecordSet / RunningStmt.
                 guard.detach_mode = TrackerDetachMode::Skip;
+                if let Some(run) = guard.se.running.as_mut() {
+                    run.sql_tag_guard = sql_tag_guard;
+                }
             }
             Err(err) if tidb_base::blocked::blocked_by(err).is_some() => {
                 // Preserve any in-flight SqlKiller signal for legal Blocked router fallback.
@@ -5159,6 +5185,15 @@ impl Session {
         // synchronous compilation so the first statement hits the binding without blocking
         // inside `&dyn DomainAccessor`.
         self.preload_evicted_sql_bindings(&stmt_node).await;
+        // D13.2 S6: for `CREATE [GLOBAL|SESSION] BINDING FROM HISTORY USING PLAN DIGEST ...`,
+        // prefetch matching rows from `information_schema.cluster_statements_summary[_history]`
+        // asynchronously before synchronous `PlanBuilder::build_create_bind_plan_from_plan_digest`.
+        if let Err(err) = Box::pin(self.prefetch_create_binding_from_history(&stmt_node)).await {
+            self.core.sctx.vars.state.prefetched_history_bindings = None;
+            self.core.finalize_external_read_report(Some(&err));
+            self.core.rollback_on_error();
+            return Err(err);
+        }
         let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&self.core.sctx);
         let preprocess_sub_queries_before = self.core.sctx.vars.preprocess_sub_queries;
         let duration_preprocess_sub_query_before =
@@ -5445,6 +5480,7 @@ impl Session {
         self.core.sctx.stale_read_inputs = Default::default();
         self.core.sctx.plan_cache_stale_read = None;
         self.core.sctx.subquery_eval_state = None;
+        self.core.sctx.vars.state.prefetched_history_bindings = None;
         restore_tiflash_replan_engines(&mut self.core.sctx);
         // The resource group hint check (StmtCtx.ResourceGroupName): resource control, N10.
         // log-skip: session.ExecuteStmt:2118 resource group hint check is blocked-by:N10
@@ -6041,6 +6077,155 @@ impl Session {
         Ok((Some(entries), last_explain_sc))
     }
 
+    /// Asynchronously queries `information_schema.cluster_statements_summary[_history]` for
+    /// `CREATE [GLOBAL|SESSION] BINDING FROM HISTORY USING PLAN DIGEST ...` (`D13.2` Slice 6,
+    /// mirroring Go `fetchRecordFromClusterStmtSummary` + `GetBindableStmtFromCluster`), caching
+    /// the resolved [`tidb_sessionctx::session_binding::HistoryBindableStmt`]s on `SessionState`
+    /// for synchronous consumption by `PlanBuilder::build_create_bind_plan_from_plan_digest`.
+    // glue: D13.2 S6 async cluster_statements_summary prefetcher for CREATE BINDING FROM HISTORY
+    async fn prefetch_create_binding_from_history(
+        &mut self,
+        stmt: &ast::Stmt,
+    ) -> Result<(), Error> {
+        let ast::Stmt::CreateBinding(cb) = stmt else {
+            return Ok(());
+        };
+        if cb.hinted_node.is_some() {
+            return Ok(());
+        }
+        let Ok(plan_digests) =
+            tidb_planner::core::planbuilder::collect_str_or_user_var_list_from_vars(
+                &self.core.sctx.vars,
+                &cb.plan_digests,
+            )
+        else {
+            return Ok(());
+        };
+        if plan_digests.is_empty() {
+            return Ok(());
+        }
+
+        let mut prefetched: std::collections::HashMap<
+            String,
+            Option<tidb_sessionctx::session_binding::HistoryBindableStmt>,
+        > = std::collections::HashMap::with_capacity(plan_digests.len());
+
+        for plan_digest in plan_digests {
+            if prefetched.contains_key(&plan_digest) {
+                continue;
+            }
+            // Go interpolates `planDigest` directly; escaping `\` and `'` is a no-op for all
+            // real hex digests while keeping internal SQL safe against arbitrary string inputs.
+            let escaped = plan_digest.replace('\\', "\\\\").replace('\'', "''");
+            let fields = "stmt_type, schema_name, digest_text, sample_user, prepared, query_sample_text, charset, collation, plan_hint, plan_digest";
+            let sql = format!(
+                "select {fields} from information_schema.cluster_statements_summary where plan_digest = '{escaped}' union distinct \
+                 select {fields} from information_schema.cluster_statements_summary_history where plan_digest = '{escaped}' \
+                 order by length(plan_digest) desc"
+            );
+            let parsed = tidb_parser::parse(&sql, &tidb_parser::ParseOptions::default())
+                .map_err(|pe| tidb_parser::format_parse_error(&sql, &pe))?;
+            let query_stmt = parsed
+                .stmts
+                .into_iter()
+                .next()
+                .ok_or_else(|| Error::plain("empty FROM HISTORY query"))?;
+
+            let saved_use_plan_baselines = self.core.sctx.vars.use_plan_baselines;
+            let saved_in_restricted_sql = self.core.sctx.vars.in_restricted_sql;
+            let saved_internal_request_source = self.core.sctx.internal_request_source;
+            let saved_found_in_binding = self.core.sctx.vars.found_in_binding;
+            let saved_prev_found_in_binding = self.core.sctx.vars.prev_found_in_binding;
+            let saved_found_in_plan_cache = self.core.sctx.vars.found_in_plan_cache;
+            let saved_prev_found_in_plan_cache = self.core.sctx.vars.prev_found_in_plan_cache;
+            let saved_stmt_ctx = self.core.sctx.vars.stmt_ctx_arc();
+            let saved_current_plan = self.core.sctx.current_plan.take();
+            let saved_last_plan = self.core.sctx.last_executed_plan.take();
+            let saved_start_time = self.core.sctx.start_time;
+            let saved_vars_start_time = self.core.sctx.vars.start_time.clone();
+            let saved_last_found_rows = self.core.sctx.vars.last_found_rows;
+
+            self.core.sctx.vars.use_plan_baselines = false;
+            self.core.sctx.vars.in_restricted_sql = true;
+            self.core.sctx.internal_request_source = Some(tidb_kv::option::InternalTxnBindInfo);
+
+            let exec_res: Result<Vec<tidb_observe::stmtsummary::ClusterStmtSummaryRow>, Error> =
+                async {
+                    let rs_opt = self.execute_stmt(query_stmt, &sql).await?;
+                    let Some(mut rs) = rs_opt else {
+                        return Err(Error::plain(format!(
+                            "can't find any records for '{plan_digest}' in statement summary"
+                        )));
+                    };
+                    let mut out = Vec::new();
+                    let mut chk = rs.new_chunk()?;
+                    loop {
+                        let next_res = rs.next(self, &mut chk).await;
+                        if let Err(err) = next_res {
+                            let _ = rs.close(self).await;
+                            return Err(err);
+                        }
+                        if chk.num_rows() == 0 {
+                            break;
+                        }
+                        for r in 0..chk.num_rows() {
+                            let row = chk.get_row(r);
+                            let str_col = |c: usize| -> String {
+                                if row.is_null(c) {
+                                    String::new()
+                                } else {
+                                    String::from_utf8_lossy(row.get_string(c)).into_owned()
+                                }
+                            };
+                            let prepared = if row.is_null(4) { 0 } else { row.get_int64(4) };
+                            out.push(tidb_observe::stmtsummary::ClusterStmtSummaryRow {
+                                stmt_type: str_col(0),
+                                schema_name: str_col(1),
+                                sample_user: str_col(3),
+                                prepared,
+                                query_sample_text: str_col(5),
+                                charset: str_col(6),
+                                collation: str_col(7),
+                                plan_hint: str_col(8),
+                            });
+                        }
+                    }
+                    let _ = rs.close(self).await;
+                    Ok(out)
+                }
+                .await;
+
+            self.core.sctx.vars.use_plan_baselines = saved_use_plan_baselines;
+            self.core.sctx.vars.in_restricted_sql = saved_in_restricted_sql;
+            self.core.sctx.internal_request_source = saved_internal_request_source;
+            self.core.sctx.vars.found_in_binding = saved_found_in_binding;
+            self.core.sctx.vars.prev_found_in_binding = saved_prev_found_in_binding;
+            self.core.sctx.vars.found_in_plan_cache = saved_found_in_plan_cache;
+            self.core.sctx.vars.prev_found_in_plan_cache = saved_prev_found_in_plan_cache;
+            self.core.sctx.vars.set_stmt_ctx(saved_stmt_ctx);
+            self.core.sctx.current_plan = saved_current_plan;
+            self.core.sctx.last_executed_plan = saved_last_plan;
+            self.core.sctx.start_time = saved_start_time;
+            self.core.sctx.vars.start_time = saved_vars_start_time;
+            self.core.sctx.vars.last_found_rows = saved_last_found_rows;
+
+            let rows = exec_res?;
+            let found = tidb_observe::stmtsummary::get_bindable_stmt_from_cluster(&rows).map(|b| {
+                tidb_sessionctx::session_binding::HistoryBindableStmt {
+                    schema: b.schema,
+                    query: b.query,
+                    plan_hint: b.plan_hint,
+                    charset: b.charset,
+                    collation: b.collation,
+                }
+            });
+            prefetched.insert(plan_digest, found);
+        }
+
+        self.core.sctx.vars.state.prefetched_history_bindings = Some(prefetched);
+        Ok(())
+    }
+
     /// Runs Go `prepareHints(sctx, binding)` (`pkg/bindinfo/binding.go:134-184`) asynchronously
     /// for each detail of a `CREATE [GLOBAL|SESSION] BINDING` plan before `SQLBindExec` commits:
     /// validates non-fuzzy, parameter-free `bind_sql` via isolated `EXPLAIN FORMAT='hint'`
@@ -6051,9 +6236,13 @@ impl Session {
         details: &[tidb_planner::core::common_plans::SQLBindOpDetail],
     ) -> Result<(), Error> {
         for detail in details {
-            let parsed =
-                tidb_parser::parse(&detail.bind_sql, &tidb_parser::ParseOptions::default())
-                    .map_err(|pe| tidb_parser::format_parse_error(&detail.bind_sql, &pe))?;
+            let parse_opts = tidb_parser::ParseOptions::default().with_charsets(
+                "utf8mb4",
+                &detail.charset,
+                &detail.collation,
+            );
+            let parsed = tidb_parser::parse(&detail.bind_sql, &parse_opts)
+                .map_err(|pe| tidb_parser::format_parse_error(&detail.bind_sql, &pe))?;
             let stmt = parsed
                 .stmts
                 .into_iter()

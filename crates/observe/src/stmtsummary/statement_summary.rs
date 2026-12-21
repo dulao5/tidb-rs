@@ -499,6 +499,101 @@ impl StmtSummaryByDigestMap {
             }
         }
     }
+
+    /// Returns bindable statements whose history length or latest-interval `exec_count` exceeds
+    /// `cnt` (`D13.2` Slice 6, Go `stmtSummaryByDigestMap.GetMoreThanCntBindableStmt`).
+    // go: pkg/util/stmtsummary/statement_summary.go stmtSummaryByDigestMap.GetMoreThanCntBindableStmt L1
+    pub fn get_more_than_cnt_bindable_stmt(&self, cnt: i64) -> Vec<BindableStmt> {
+        let (values, _) = self.snapshot();
+        let mut stmts = Vec::with_capacity(values.len());
+        for ssbd in &values {
+            let inner = ssbd.inner.lock();
+            if inner.initialized
+                && matches!(
+                    inner.stmt_type.as_str(),
+                    "Select" | "Delete" | "Update" | "Insert" | "Replace"
+                )
+                && let Some(back) = inner.history.back()
+            {
+                let el = back.inner.lock();
+                // Empty auth_users means an internal query.
+                if !el.auth_users.is_empty()
+                    && (inner.history.len() as i64 > cnt || el.exec_count > cnt)
+                {
+                    let query = if el.prepared {
+                        String::from_utf8_lossy(&inner.normalized_sql).into_owned()
+                    } else {
+                        String::from_utf8_lossy(&el.sample_sql).into_owned()
+                    };
+                    stmts.push(BindableStmt {
+                        schema: inner.schema_name.clone(),
+                        query,
+                        plan_hint: el.plan_hint.clone(),
+                        charset: el.charset.clone(),
+                        collation: el.collation.clone(),
+                        users: el.auth_users.clone(),
+                    });
+                }
+            }
+        }
+        stmts
+    }
+}
+
+/// BindableStmt holds statement-summary fields needed for baseline capture and `CREATE BINDING
+/// FROM HISTORY` (`pkg/util/stmtsummary/statement_summary.go:BindableStmt`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BindableStmt {
+    pub schema: String,
+    pub query: String,
+    pub plan_hint: String,
+    pub charset: String,
+    pub collation: String,
+    pub users: BTreeSet<String>,
+}
+
+/// Projected row from `information_schema.cluster_statements_summary[_history]` passed to
+/// [`get_bindable_stmt_from_cluster`] (columns match Go `fetchRecordFromClusterStmtSummary`).
+#[derive(Clone, Debug, Default)]
+pub struct ClusterStmtSummaryRow {
+    pub stmt_type: String,
+    pub schema_name: String,
+    pub sample_user: String,
+    pub prepared: i64,
+    pub query_sample_text: String,
+    pub charset: String,
+    pub collation: String,
+    pub plan_hint: String,
+}
+
+/// Extracts the first non-internal bindable statement from `cluster_statements_summary[_history]`
+/// rows (`D13.2` Slice 6, Go `pkg/util/stmtsummary/statement_summary.go:537-561`).
+// go: pkg/util/stmtsummary/statement_summary.go GetBindableStmtFromCluster L1
+pub fn get_bindable_stmt_from_cluster(rows: &[ClusterStmtSummaryRow]) -> Option<BindableStmt> {
+    for row in rows {
+        if !row.sample_user.is_empty()
+            && matches!(
+                row.stmt_type.as_str(),
+                "Select" | "Delete" | "Update" | "Insert" | "Replace"
+            )
+        {
+            let mut query = row.query_sample_text.clone();
+            if row.prepared == 1
+                && let Some(idx) = query.rfind("[arguments:")
+            {
+                query.truncate(idx);
+            }
+            return Some(BindableStmt {
+                schema: row.schema_name.clone(),
+                query,
+                plan_hint: row.plan_hint.clone(),
+                charset: row.charset.clone(),
+                collation: row.collation.clone(),
+                users: BTreeSet::new(),
+            });
+        }
+    }
+    None
 }
 
 impl opts::MapOps for StmtSummaryByDigestMap {
