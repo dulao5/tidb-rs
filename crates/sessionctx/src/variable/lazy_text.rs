@@ -134,6 +134,26 @@ impl SessionVars {
         ]
     }
 
+    /// Resolves `character_set_client` (`systems` -> `global_vars_accessor` -> `"utf8mb4"`)
+    /// so [`Self::parse_options`] and [`Self::non_prepared_plan_cache_stmt_key`] stay in sync.
+    // glue: shared character_set_client fallback helper
+    fn resolved_charset_client(&self) -> std::borrow::Cow<'_, str> {
+        match self.systems.get(CharacterSetClient) {
+            Some(s) if !s.is_empty() => std::borrow::Cow::Borrowed(s.as_str()),
+            _ => {
+                let s = self
+                    .global_vars_accessor
+                    .get_global_sys_var(CharacterSetClient)
+                    .unwrap_or_default();
+                if s.is_empty() {
+                    std::borrow::Cow::Borrowed(tidb_parser::gocharset::CharsetUTF8MB4)
+                } else {
+                    std::borrow::Cow::Owned(s)
+                }
+            }
+        }
+    }
+
     /// Builds [`tidb_parser::ParseOptions`] from the session's `sql_mode`, window-function flag,
     /// and charset/collation variables (`GetParseParams()`).
     ///
@@ -143,21 +163,9 @@ impl SessionVars {
     pub fn parse_options(&self, include_client_charset: bool) -> tidb_parser::ParseOptions {
         let (conn_cs_str, conn_coll_str) = self.get_charset_info();
         let cli_str = if include_client_charset {
-            let (val, ok) = self.get_system_var(CharacterSetClient);
-            let s = if ok && !val.is_empty() {
-                val
-            } else {
-                self.global_vars_accessor
-                    .get_global_sys_var(CharacterSetClient)
-                    .unwrap_or_default()
-            };
-            if s.is_empty() {
-                tidb_parser::gocharset::CharsetUTF8MB4.to_owned()
-            } else {
-                s
-            }
+            self.resolved_charset_client()
         } else {
-            tidb_parser::gocharset::CharsetUTF8MB4.to_owned()
+            std::borrow::Cow::Borrowed(tidb_parser::gocharset::CharsetUTF8MB4)
         };
         tidb_parser::ParseOptions {
             window_functions: self.enable_window_function,
@@ -203,23 +211,7 @@ impl SessionVars {
     // glue: R111 (#1393) composite key for SessionVars.non_prepared_plan_cache_stmts
     fn non_prepared_plan_cache_stmt_key(&self, sql: &[u8]) -> PlanCacheStmtKey {
         let (conn_cs, conn_coll) = self.get_charset_info_ref();
-        // Match `parse_options(true)` fallback (`systems` -> `global_vars_accessor` -> `"utf8mb4"`)
-        // so cache keys never diverge from the client charset used by `parse_parameterized_sql`.
-        let owned_cli;
-        let cli_cs: &str = match self.systems.get(CharacterSetClient) {
-            Some(s) if !s.is_empty() => s.as_str(),
-            _ => {
-                owned_cli = self
-                    .global_vars_accessor
-                    .get_global_sys_var(CharacterSetClient)
-                    .unwrap_or_default();
-                if owned_cli.is_empty() {
-                    tidb_parser::gocharset::CharsetUTF8MB4
-                } else {
-                    owned_cli.as_str()
-                }
-            }
-        };
+        let cli_cs = self.resolved_charset_client();
         let mut key =
             Vec::with_capacity(sql.len() + cli_cs.len() + conn_cs.len() + conn_coll.len() + 24);
         key.extend_from_slice(&(sql.len() as u32).to_le_bytes());

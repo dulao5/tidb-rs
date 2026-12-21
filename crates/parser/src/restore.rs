@@ -2921,32 +2921,32 @@ impl<'a> NonPrepRestorer<'a, '_> {
             L::None => {}
             L::ForUpdateNoWait | L::ForShareNoWait => {
                 self.push_str(if l.lock_type == L::ForUpdateNoWait {
-                    "FOR UPDATE"
+                    "for update"
                 } else {
-                    "FOR SHARE"
+                    "for share"
                 });
                 restore_of_tables(self)?;
-                self.push_str(" NOWAIT");
+                self.push_str(" nowait");
             }
             L::ForUpdateWaitN => {
-                self.push_str("FOR UPDATE");
+                self.push_str("for update");
                 restore_of_tables(self)?;
-                self.push_str(&format!(" WAIT {}", l.wait_sec));
+                self.push_str(&format!(" wait {}", l.wait_sec));
             }
             L::ForUpdateSkipLocked | L::ForShareSkipLocked => {
                 self.push_str(if l.lock_type == L::ForUpdateSkipLocked {
-                    "FOR UPDATE"
+                    "for update"
                 } else {
-                    "FOR SHARE"
+                    "for share"
                 });
                 restore_of_tables(self)?;
-                self.push_str(" SKIP LOCKED");
+                self.push_str(" skip locked");
             }
             L::ForUpdate | L::ForShare => {
                 self.push_str(if l.lock_type == L::ForUpdate {
-                    "FOR UPDATE"
+                    "for update"
                 } else {
-                    "FOR SHARE"
+                    "for share"
                 });
                 restore_of_tables(self)?;
             }
@@ -3042,7 +3042,13 @@ impl<'a> NonPrepRestorer<'a, '_> {
                 self.restore_expr(&b.r, param)
             }
             Expr::Unary(u) => {
-                self.push_str(u.op.literal().0);
+                // Go `UnaryOperationExpr.Restore` writes `Op::Not` via `WriteKeyWord("not ")`
+                // (lowercase without `RestoreKeyWordUppercase`).
+                if u.op == Op::Not {
+                    self.push_str("not ");
+                } else {
+                    self.push_str(u.op.literal().0);
+                }
                 self.restore_expr(&u.v, param)
             }
             Expr::FuncCall(f) => self.restore_func_call(f, param),
@@ -3579,8 +3585,62 @@ mod raw_restore_tests {
             (
                 "select /*+ set_var(max_execution_time=2000) resource_group(rg1) */ * from t where a = 1 for update",
                 "db1",
-                "SELECT /*+ set_var(max_execution_time = '2000') resource_group(`rg1`)*/ * FROM `db1`.`t` WHERE `a`=? FOR UPDATE",
+                "SELECT /*+ set_var(max_execution_time = '2000') resource_group(`rg1`)*/ * FROM `db1`.`t` WHERE `a`=? for update",
                 1,
+            ),
+            (
+                "select * from t where a = 1 for update of t nowait",
+                "test",
+                "SELECT * FROM `test`.`t` WHERE `a`=? for update OF `test`.`t` nowait",
+                1,
+            ),
+            (
+                "select * from t where a = 1 for share skip locked",
+                "test",
+                "SELECT * FROM `test`.`t` WHERE `a`=? for share skip locked",
+                1,
+            ),
+            (
+                "select * from t where a = 1 for update wait 5",
+                "test",
+                "SELECT * FROM `test`.`t` WHERE `a`=? for update wait 5",
+                1,
+            ),
+            (
+                "select * from t where a = 1 lock in share mode",
+                "test",
+                "SELECT * FROM `test`.`t` WHERE `a`=? for share",
+                1,
+            ),
+            (
+                "select * from t where not a = 1",
+                "test",
+                "SELECT * FROM `test`.`t` WHERE not `a`=?",
+                1,
+            ),
+            (
+                "select distinct t1.a from t1 left join t2 using (id) where t1.b between 1 and 5 and t2.c in ('x', 'y') group by t1.a having count(*) > 2 order by t1.a desc limit 5, 10",
+                "test",
+                "SELECT DISTINCT t1.a FROM `test`.`t1` LEFT JOIN `test`.`t2` USING (`id`) WHERE `t1`.`b` BETWEEN ? AND ? AND `t2`.`c` IN (?,?) GROUP BY `t1`.`a` HAVING count(?)>? ORDER BY `t1`.`a` DESC LIMIT 5,10",
+                6,
+            ),
+            (
+                "select * from t1 partition(p0, p1) use index (idx_a) straight_join t2 on t1.id = t2.id where (t1.a, t1.b) = (1, 2)",
+                "test",
+                "SELECT * FROM `test`.`t1` PARTITION(`p0`, `p1`) USE INDEX (`idx_a`) STRAIGHT_JOIN `test`.`t2` ON `t1`.`id`=`t2`.`id` WHERE ROW(`t1`.`a`,`t1`.`b`)=ROW(?,?)",
+                2,
+            ),
+            (
+                "select group_concat(a order by b desc separator 'x''y') from t where c = 1 group by k",
+                "test",
+                "SELECT group_concat(a order by b desc separator 'x''y') FROM `test`.`t` WHERE `c`=? GROUP BY `k`",
+                1,
+            ),
+            (
+                "select * from t where a = 1 having group_concat(b order by c desc separator 'x''y') = 'z'",
+                "test",
+                "SELECT * FROM `test`.`t` WHERE `a`=? HAVING group_concat(`b` ORDER BY `c` DESC SEPARATOR ?)=?",
+                3,
             ),
         ];
         for &(sql, default_db, want_sql, want_params) in cases {
