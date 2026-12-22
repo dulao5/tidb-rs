@@ -1746,10 +1746,10 @@ fn run_scan_3way(cfg: &Config) {
     for i in 0..cfg.tables {
         let bytes = &pool[i % pool_size];
         let mut ti = TableInfo::default();
-        let _ = ti.unmarshal_json_strict(bytes).unwrap();
-        let _ = ti.version > tidb_model::TableInfoVersion5;
-        let _ = is_table_info_must_load(bytes);
-        strict_sum = strict_sum.wrapping_add(ti.id);
+        let _ = std::hint::black_box(ti.unmarshal_json_strict(bytes).unwrap());
+        let _ = std::hint::black_box(ti.version > tidb_model::TableInfoVersion5);
+        let _ = std::hint::black_box(is_table_info_must_load(bytes));
+        strict_sum = strict_sum.wrapping_add(std::hint::black_box(ti.id));
     }
     let strict_wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let strict_cpu_ms = process_cpu_ms() - c0;

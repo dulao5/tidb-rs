@@ -183,6 +183,8 @@ pub struct Data {
     /// Lock-free fast-path gate: `false` when `incompatible_by_id` is empty so hot lookups and
     /// user-facing listings take zero locks in the common compatible cluster case.
     has_incompatible: AtomicBool,
+    /// Serializes concurrent `GCOldVersion` calls (`try_lock` skips duplicate runs).
+    gc_mu: parking_lot::Mutex<()>,
     /// Only live `Domain.info_cache.data` should publish `tidbrs_unknown_metadata{kind="table"}`;
     /// throwaway snapshot `Data` instances keep this `false`.
     publish_incompatible_table_gauge: AtomicBool,
@@ -348,6 +350,7 @@ pub fn new_data() -> Arc<Data> {
         incompatible_by_id: RwLock::new(HashMap::new()),
         incompatible_by_name: RwLock::new(HashMap::new()),
         has_incompatible: AtomicBool::new(false),
+        gc_mu: parking_lot::Mutex::new(()),
         publish_incompatible_table_gauge: AtomicBool::new(false),
     })
 }
@@ -877,7 +880,14 @@ impl Data {
     }
 }
 
-/// gcCollectTableItem returns up to maxItems old tableItem versions for GC.
+/// Maximum entries scanned per `by_name` / `referred_foreign_keys` read-lock chunk in
+/// [`Data::gc_old_version`] (D06.3 part2-560-spec.md §5.2).
+const GC_CHUNK_SCAN: usize = 4_096;
+/// Maximum obsolete entries removed per independent write-lock batch in [`Data::gc_old_version`].
+const GC_DELETE_BATCH: usize = 64;
+
+/// gcCollectTableItem returns up to maxItems old tableItems for GC using chunked read locks
+/// (`GC_CHUNK_SCAN` entries per lock hold) so foreground readers and writers are never starved.
 ///
 /// Deliberate deviation (tidb-rs #195, docs/compatibility.md): Go deletes every item older
 /// than the cut whose previous (newer) item is the same table, without requiring that newer
@@ -886,15 +896,15 @@ impl Data {
 /// InfoSchema at v5 (a stale read, `tidb_snapshot`) then reports "table doesn't exist".
 /// tidb-rs keeps, per table, the newest item at or below the cut (what a reader at the cut
 /// uses) and deletes only the items older than it.
-// go: gcCollectTableItem L2 (deviation #195: keep the newest item <= cut of each table)
+// go: gcCollectTableItem L2 (deviation #195: keep newest item <= cut; S3 chunked read lock)
 fn gc_collect_table_item(
-    bt: &BTreeMap<NameKey, TableItem>,
+    by_name: &Index<NameKey, TableItem>,
     cut_ver: i64,
     max_items: usize,
 ) -> Vec<TableItem> {
     let mut dels = Vec::new();
-    let mut prev: Option<&TableItem> = None;
-    // Whether the current table's newest item at or below the cut has been seen.
+    let mut cursor: Option<NameKey> = None;
+    let mut prev_key: Option<(String, String)> = None;
     let mut anchored = false;
     // Example:
     // gcOldVersion to v4
@@ -905,106 +915,210 @@ fn gc_collect_table_item(
     //	db2 tbl2 v0    <- delete
     //	db1 tbl3 v8
     //	db1 tbl3 v3    <- keep (Go deletes it: v3 < v4 and the previous item is the same table)
-    for item in bt.values().rev() {
-        let same = prev
-            .is_some_and(|p| p.db_name.l == item.db_name.l && p.table_name.l == item.table_name.l);
-        if !same {
-            anchored = false;
-        }
-        if anchored {
-            dels.push(item.clone());
-            if dels.len() >= max_items {
-                break;
+    loop {
+        let mut scanned = 0usize;
+        let mut reached_end = true;
+        {
+            let bt = by_name.read();
+            let upper = match &cursor {
+                None => std::ops::Bound::Unbounded,
+                Some(last) => std::ops::Bound::Excluded(last.clone()),
+            };
+            for (k, item) in bt.range((std::ops::Bound::Unbounded, upper)).rev() {
+                scanned += 1;
+                let same = prev_key
+                    .as_ref()
+                    .is_some_and(|(d, t)| *d == item.db_name.l && *t == item.table_name.l);
+                if !same {
+                    anchored = false;
+                    prev_key = Some((item.db_name.l.clone(), item.table_name.l.clone()));
+                }
+                if anchored {
+                    dels.push(item.clone());
+                    if dels.len() >= max_items {
+                        reached_end = true;
+                        break;
+                    }
+                }
+                if item.schema_version <= cut_ver {
+                    anchored = true;
+                }
+                if scanned >= GC_CHUNK_SCAN {
+                    cursor = Some(k.clone());
+                    reached_end = false;
+                    break;
+                }
             }
         }
-        if item.schema_version <= cut_ver {
-            anchored = true;
+        if reached_end || dels.len() >= max_items {
+            break;
         }
-        prev = Some(item);
     }
     dels
 }
 
 /// gcCollectReferredForeignKeyItem returns up to maxItems old referredForeignKeyItem
-/// versions for GC. Same deliberate deviation as [`gc_collect_table_item`] (#195).
-// go: gcCollectReferredForeignKeyItem L2 (deviation #195: keep the newest item <= cut of each table)
+/// versions for GC using chunked read locks. Same deliberate deviation as [`gc_collect_table_item`] (#195).
+// go: gcCollectReferredForeignKeyItem L2 (deviation #195: keep newest item <= cut; S3 chunked read lock)
 fn gc_collect_referred_foreign_key_item(
-    bt: &BTreeMap<FkKey, ReferredForeignKeyItem>,
+    rf: &Index<FkKey, ReferredForeignKeyItem>,
     cut_ver: i64,
     max_items: usize,
 ) -> Vec<FkKey> {
     let mut dels = Vec::new();
-    let mut prev: Option<&ReferredForeignKeyItem> = None;
+    let mut cursor: Option<FkKey> = None;
+    let mut prev_key: Option<(String, String)> = None;
     let mut anchored = false;
-    for (k, item) in bt.iter().rev() {
-        let same =
-            prev.is_some_and(|p| p.db_name == item.db_name && p.table_name == item.table_name);
-        if !same {
-            anchored = false;
-        }
-        if anchored {
-            dels.push(k.clone());
-            if dels.len() >= max_items {
-                break;
+    loop {
+        let mut scanned = 0usize;
+        let mut reached_end = true;
+        {
+            let bt = rf.read();
+            let upper = match &cursor {
+                None => std::ops::Bound::Unbounded,
+                Some(last) => std::ops::Bound::Excluded(last.clone()),
+            };
+            for (k, item) in bt.range((std::ops::Bound::Unbounded, upper)).rev() {
+                scanned += 1;
+                let same = prev_key
+                    .as_ref()
+                    .is_some_and(|(d, t)| *d == item.db_name && *t == item.table_name);
+                if !same {
+                    anchored = false;
+                    prev_key = Some((item.db_name.clone(), item.table_name.clone()));
+                }
+                if anchored {
+                    dels.push(k.clone());
+                    if dels.len() >= max_items {
+                        reached_end = true;
+                        break;
+                    }
+                }
+                if item.schema_version <= cut_ver {
+                    anchored = true;
+                }
+                if scanned >= GC_CHUNK_SCAN {
+                    cursor = Some(k.clone());
+                    reached_end = false;
+                    break;
+                }
             }
         }
-        if item.schema_version <= cut_ver {
-            anchored = true;
+        if reached_end || dels.len() >= max_items {
+            break;
         }
-        prev = Some(item);
     }
     dels
 }
 
 impl Data {
-    /// gcOldFKVersion performs GC of old referredForeignKeyItem entries up to maxItems.
-    // go: Data.gcOldFKVersion L2 (A3: deleted under the lock; Go's compare-and-swap cannot conflict)
+    /// gcOldFKVersion performs GC of old referredForeignKeyItem entries up to maxItems using
+    /// chunked read-lock collection and small-batch write-lock removal with re-verification.
+    // go: Data.gcOldFKVersion L2 (A3: chunked read + small-batch write under lock; Go's CAS cannot conflict)
     fn gc_old_fk_version(&self, schema_version: i64) -> usize {
         // log-skip: pkg/infoschema/infoschema_v2.go:482 A3 RwLock<BTreeMap> cannot have CAS gc conflicts
-        let mut rf = self.referred_foreign_keys.write();
-        let rf_dels = gc_collect_referred_foreign_key_item(&rf, schema_version, 1024);
-        for fk in &rf_dels {
-            rf.remove(fk);
+        if self.referred_foreign_keys.read().is_empty() {
+            return 0;
         }
-        rf_dels.len()
+        let rf_dels =
+            gc_collect_referred_foreign_key_item(&self.referred_foreign_keys, schema_version, 1024);
+        let mut removed = 0usize;
+        for batch in rf_dels.chunks(GC_DELETE_BATCH) {
+            let mut rf = self.referred_foreign_keys.write();
+            for fk in batch {
+                if fk.2 < schema_version {
+                    let upper = (fk.0.clone(), fk.1.clone(), schema_version);
+                    let has_anchor = rf
+                        .range((
+                            std::ops::Bound::Excluded(fk),
+                            std::ops::Bound::Included(&upper),
+                        ))
+                        .next()
+                        .is_some();
+                    if has_anchor && rf.remove(fk).is_some() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        removed
     }
 
-    /// GCOldVersion compacts btree nodes by removing items older than schema version.
-    /// exported for testing
-    // go: Data.GCOldVersion L2 (A3: deleted under the locks; Go's compare-and-swap cannot conflict)
+    /// GCOldVersion compacts btree nodes by removing items older than schema version using
+    /// three-phase lock minimization (D06.3 part2-560-spec.md §5.2):
+    /// 1. Serialize concurrent GC callers via `gc_mu.try_lock()`.
+    /// 2. Collect up to 1,024 obsolete candidates in 4,096-entry `by_name.read()` chunks.
+    /// 3. Delete in 64-entry batches under independent `by_name.write()` (re-verifying each
+    ///    entry still has a newer `<= schema_version` anchor) and `by_id.write()` locks, then
+    ///    evict from `table_cache` outside all index locks.
+    // go: Data.GCOldVersion L2 (A3: lock-minimized chunked read + independent batch writes; Go's CAS cannot conflict)
     pub fn gc_old_version(&self, schema_version: i64) -> (usize, i64) {
         // log-skip: pkg/infoschema/infoschema_v2.go:510 A3 RwLock<BTreeMap> cannot have CAS write conflicts
+        let Some(_gc_guard) = self.gc_mu.try_lock() else {
+            return (0, self.by_name.read().len() as i64);
+        };
         if self.by_name.read().is_empty() {
             return (0, 0);
         }
 
-        // collect and remove old tableItems
-        let dels = {
-            let mut by_name = self.by_name.write();
-            let mut by_id = self.by_id.write();
-            let dels = gc_collect_table_item(&by_name, schema_version, 1024);
-            for ti in &dels {
-                by_name.remove(&by_name_key(ti));
-                by_id.remove(&by_id_key(ti));
+        // Phase 1: chunked read-lock collection (never blocks readers, never holds write lock).
+        let candidates = gc_collect_table_item(&self.by_name, schema_version, 1024);
+
+        // Phase 2: small-batch independent write locks (never hold by_name.write and by_id.write
+        // simultaneously) + per-entry re-verification + lock-free SIEVE cleanup.
+        let mut total_deleted = 0usize;
+        for batch in candidates.chunks(GC_DELETE_BATCH) {
+            let mut confirmed = Vec::with_capacity(batch.len());
+            {
+                let mut by_name = self.by_name.write();
+                for ti in batch {
+                    if ti.schema_version >= schema_version {
+                        continue;
+                    }
+                    let k = by_name_key(ti);
+                    let upper = (
+                        ti.db_name.l.clone(),
+                        ti.table_name.l.clone(),
+                        schema_version,
+                    );
+                    let has_anchor = by_name
+                        .range((
+                            std::ops::Bound::Excluded(&k),
+                            std::ops::Bound::Included(&upper),
+                        ))
+                        .next()
+                        .is_some();
+                    if has_anchor && by_name.remove(&k).is_some() {
+                        confirmed.push(ti);
+                    }
+                }
             }
-            dels
-        };
-        // Intentional Rust improvement over Go `Data.GCOldVersion` (D06.4 part 2): evict
-        // unreachable `(table_id, schema_version)` entries from SIEVE once `by_name`/`by_id`
-        // drop them so superseded `CachedTableImpl` instances release their `ImmutableKvCache`
-        // and trigger RAII `CancellationToken` cleanup promptly instead of lingering until SIEVE
-        // capacity pressure. Safe because `dels` only holds versions superseded at `<= schema_version`.
-        for ti in &dels {
-            self.table_cache.remove(&TableCacheKey {
-                table_id: ti.table_id,
-                schema_version: ti.schema_version,
-            });
+            if !confirmed.is_empty() {
+                {
+                    let mut by_id = self.by_id.write();
+                    for ti in &confirmed {
+                        by_id.remove(&by_id_key(ti));
+                    }
+                }
+                // Intentional Rust improvement over Go `Data.GCOldVersion` (D06.4 part 2): evict
+                // unreachable `(table_id, schema_version)` entries from SIEVE once `by_name`/`by_id`
+                // drop them so superseded `CachedTableImpl` instances release their `ImmutableKvCache`
+                // and trigger RAII `CancellationToken` cleanup promptly instead of lingering until SIEVE
+                // capacity pressure. Safe because `confirmed` only holds versions superseded at `<= schema_version`.
+                for ti in &confirmed {
+                    self.table_cache.remove(&TableCacheKey {
+                        table_id: ti.table_id,
+                        schema_version: ti.schema_version,
+                    });
+                }
+                total_deleted += confirmed.len();
+            }
         }
 
         // collect and remove old referredForeignKeyItems
         let _ = self.gc_old_fk_version(schema_version);
 
-        (dels.len(), self.by_name.read().len() as i64)
+        (total_deleted, self.by_name.read().len() as i64)
     }
 
     /// resetBeforeFullLoad is called before a full recreate operation within
@@ -4233,5 +4347,123 @@ mod tests {
                 "dropped DB's incompatible table must be tombstoned at version 3"
             );
         });
+    }
+
+    #[test]
+    fn s3_gc_old_version_chunked_concurrent_and_195_retention() {
+        let data = new_data();
+        let db = Arc::new(DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            state: tidb_model::StatePublic,
+            ..Default::default()
+        });
+        data.add_db_arc(1, Arc::clone(&db));
+
+        // Insert 2,600 tables x 3 versions (v1, v3, v8) = 7,800 entries (> GC_CHUNK_SCAN = 4,096)
+        // plus 200 tables with only (v3, v8) to verify #195 retention at cut = 5.
+        for i in 0..2_600i64 {
+            let name = CIStr::new(&format!("t_{i:04}"));
+            let tid = 10_000 + i;
+            for ver in [1i64, 3, 8] {
+                let ti = Arc::new(TableInfo {
+                    id: tid,
+                    dbid: 1,
+                    name: name.clone(),
+                    state: tidb_model::StatePublic,
+                    ..Default::default()
+                });
+                let tbl = crate::table::mock_table_from_meta(ti).unwrap();
+                data.add(
+                    TableItem {
+                        db_name: db.name.clone(),
+                        db_id: 1,
+                        table_name: name.clone(),
+                        table_id: tid,
+                        schema_version: ver,
+                        tomb: false,
+                    },
+                    tbl,
+                );
+            }
+        }
+        for i in 0..200i64 {
+            let name = CIStr::new(&format!("keep_{i:04}"));
+            let tid = 20_000 + i;
+            for ver in [3i64, 8] {
+                let ti = Arc::new(TableInfo {
+                    id: tid,
+                    dbid: 1,
+                    name: name.clone(),
+                    state: tidb_model::StatePublic,
+                    ..Default::default()
+                });
+                let tbl = crate::table::mock_table_from_meta(ti).unwrap();
+                data.add(
+                    TableItem {
+                        db_name: db.name.clone(),
+                        db_id: 1,
+                        table_name: name.clone(),
+                        table_id: tid,
+                        schema_version: ver,
+                        tomb: false,
+                    },
+                    tbl,
+                );
+            }
+        }
+
+        // Pin a reader at cut = 5 while GC runs concurrently.
+        let mut is_v5 = new_info_schema_v2(None, None, Arc::clone(&data));
+        Arc::make_mut(&mut is_v5.misc).schema_meta_version = 5;
+        let is_v5 = Arc::new(is_v5);
+        let done = Arc::new(AtomicBool::new(false));
+
+        let reader = {
+            let is_v5 = Arc::clone(&is_v5);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    for probe in [10_000i64, 11_234, 12_599, 20_000, 20_199] {
+                        let itm = is_v5
+                            .table_item_by_id(probe)
+                            .expect("table visible at v5 must never vanish during GC");
+                        assert_eq!(itm.db_name.l, "test");
+                    }
+                }
+            })
+        };
+
+        // Drain all 2,600 obsolete v1 entries across 3 rounds (1024 + 1024 + 552).
+        let mut total_deleted = 0usize;
+        for _ in 0..10 {
+            let (d, _) = data.gc_old_version(5);
+            total_deleted += d;
+            if d == 0 {
+                break;
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        reader.join().expect("reader thread");
+
+        assert_eq!(
+            total_deleted, 2_600,
+            "all 2,600 obsolete v1 entries must be collected while retaining every v3 anchor (#195)"
+        );
+        // Every keep_* table (only v3 + v8) must retain its v3 anchor at cut = 5.
+        for i in 0..200i64 {
+            let tid = 20_000 + i;
+            let itm = is_v5
+                .table_item_by_id(tid)
+                .expect("#195 anchor v3 must survive GC at cut = 5");
+            assert_eq!(itm.db_name.l, "test");
+            assert!(data.by_id.read().contains_key(&(tid, 3)));
+        }
+        // Remaining entries: 2,600 * 2 (v3, v8) + 200 * 2 (v3, v8) = 5,600.
+        assert_eq!(data.by_name.read().len(), 5_600);
+        assert_eq!(data.by_id.read().len(), 5_600);
+        // Verify gc_mu serialization: holding gc_mu makes a concurrent caller skip immediately.
+        let _hold = data.gc_mu.lock();
+        assert_eq!(data.gc_old_version(8).0, 0);
     }
 }
