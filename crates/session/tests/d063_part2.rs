@@ -1074,22 +1074,19 @@ async fn mdl_update_table_info_visibility_isolation_and_no_shared_arc_mutation()
 /// Compile-retry MDL rollback test (`MdlRollbackSnapshot::rollback`):
 /// - Inside a `BEGIN` transaction on v1 (`enable_mdl = true`) with live domain at v2, statement 1
 ///   locks `t0` at v2 (`100 -> 2` in `related_table_for_mdl`, `t0_v2` with `c0_v2` in `mdl_tables`).
-/// - Statement 2 (`EXECUTE` of `t1 JOIN v2`, where view `v2` selects from `t2`) has `t1` and `v2`
-///   resident in `r2.is` and `t2` evicted:
+/// - Statement 2 (`EXECUTE` of `t1 JOIN v2`, where view `v2` selects from `t1` at v1 and `t2` at
+///   v2) has `t1` and `v2` resident in `r2.is` and `t2` evicted:
 ///   - Attempt 1 deterministically locks `t1` (`101 -> 2`) and `v2` (`102 -> 2`) in `plan_cache`
 ///     step 3 (inserting `t1_v2` into `txn_manager.mdl_tables`), then expands `v2` in step 4 and
 ///     hits a SIEVE miss on `t2` (`103`).
 ///   - During Retry 1 (`handle_sieve_miss_retry` pinning `t2`), `pinned_observer` verifies `101`
 ///     was speculatively inserted and evicts `t1` from `r2.is`.
-///   - `MdlRollbackSnapshot::rollback` must then roll back `t1` (and `v2`) from BOTH
+///   - `MdlRollbackSnapshot::rollback` must roll back `t1` (and `v2`) consistently across BOTH
 ///     `related_table_for_mdl` and `mdl_tables` while preserving Statement 1's `t0` (`100 -> 2`):
-///     - Attempt 2 re-enters `try_lock_mdl_inner(t1)`, hits the evicted `t1` SIEVE miss, and
-///       Retry 2 refills `t1` in `r2.is` (a no-op `rollback` skips `try_lock_mdl_inner(t1)` so
-///       `r2.is.table_is_cached(101)` remains `false`).
-///     - Attempt 3 re-locks `t1`, `v2`, and `t2` and re-attaches `t1_v2` into `mdl_tables` without
-///       `1050 ErrTableExists` (failing if `mdl_tables.retain_ids` is skipped), and a subsequent
-///       `SELECT id, c1_v2 FROM test.t1` succeeds (failing if `mdl_tables` was cleared without
-///       rolling back `related_table_for_mdl`).
+///     - Skipping `mdl_tables.retain_ids` alone fails Attempt 3 with `1050 ErrTableExists`.
+///     - Skipping `related_table_for_mdl.retain` alone leaves `t1` unattached in `mdl_tables` so
+///       the subsequent `SELECT id, c1_v2 FROM test.t1` fails with `1054 Unknown column`.
+///     - Prior statement's `t0` (`100 -> 2`) remains untouched and `c0_v2` remains resolvable.
 #[tokio::test]
 async fn mdl_compile_retry_rolls_back_speculative_mdl_entries() {
     let t0_v1 = plain_table(100, "t0", 1);
@@ -1232,7 +1229,7 @@ async fn mdl_compile_retry_rolls_back_speculative_mdl_entries() {
     );
     assert!(
         r2.is.table_is_cached(101),
-        "MdlRollbackSnapshot::rollback must clear speculative t1 so Attempt 2 re-enters try_lock_mdl_inner and refills evicted t1 in r2.is (no-op rollback leaves t1 uncached)"
+        "MdlRollbackSnapshot::rollback must clear speculative t1 so Attempt 2 re-enters try_lock_mdl_inner and refills evicted t1 in r2.is"
     );
     assert!(
         !r2.is.table_is_cached(100),

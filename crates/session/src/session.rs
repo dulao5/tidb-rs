@@ -157,6 +157,12 @@ pub struct SessCtx {
     /// compile/prepare frame; cleared via [`ClearPinnedOnDrop`] on return, error, panic, or cancel
     /// (D06.3 Part 2 §2.3 non-retention invariant).
     pub(crate) stmt_pinned: Arc<parking_lot::Mutex<StmtPinnedTables>>,
+    /// Reusable empty `local_temporary_tables` handle for `SessionExtendedLookup` (avoids per-stmt
+    /// `Arc<RwLock<Option<SessionTables>>>` allocation on the read-only hot path).
+    empty_local_temp_tables: tidb_infoschema::SharedSessionTables,
+    /// Reusable stale-read pinned-table resolver closing over `stmt_pinned` (cleared by
+    /// `ClearPinnedOnDrop` on scope exit; never retains any `Arc<PinnedTables>`).
+    stale_pinned_lookup: tidb_planner::core::plan_cache_utils::StalePinnedLookupFn,
     /// Optional test observer invoked whenever a new `Arc<PinnedTables>` is created for a compile
     /// frame (always `None` in production).
     pub(crate) pinned_observer: Option<PinnedTablesObserver>,
@@ -406,7 +412,11 @@ pub type PinnedTablesObserver = Arc<dyn Fn(&Arc<tidb_infoschema::PinnedTables>) 
 
 #[derive(Default)]
 pub(crate) struct StmtPinnedTables {
-    /// `schema_version -> Arc<PinnedTables>` for txn / stale-read InfoSchemas.
+    /// Inline fast-path slot for the primary txn/stale-read schema version (avoids `HashMap`
+    /// allocation on the common single-version statement hot path).
+    primary: Option<(i64, Arc<tidb_infoschema::PinnedTables>)>,
+    /// Additional `schema_version -> Arc<PinnedTables>` entries when a statement spans multiple
+    /// stale-read schema versions.
     pinned: HashMap<i64, Arc<tidb_infoschema::PinnedTables>>,
     /// `(schema_version, Arc<PinnedTables>)` for the live domain InfoSchema (at most one active
     /// version at a time so concurrent domain DDL reloads never appear as unbounded new-table
@@ -417,6 +427,11 @@ pub(crate) struct StmtPinnedTables {
 impl StmtPinnedTables {
     // glue: lookup pinned tables for a txn or stale-read InfoSchema version
     fn for_version(&self, ver: i64) -> Option<Arc<tidb_infoschema::PinnedTables>> {
+        if let Some((pv, p)) = &self.primary
+            && *pv == ver
+        {
+            return Some(Arc::clone(p));
+        }
         if let Some(p) = self.pinned.get(&ver) {
             return Some(Arc::clone(p));
         }
@@ -435,6 +450,11 @@ impl StmtPinnedTables {
         {
             return Some(Arc::clone(p));
         }
+        if let Some((pv, p)) = &self.primary
+            && *pv == ver
+        {
+            return Some(Arc::clone(p));
+        }
         self.pinned.get(&ver).map(Arc::clone)
     }
 
@@ -449,20 +469,40 @@ impl StmtPinnedTables {
         if batch.is_empty() {
             return None;
         }
-        let mut remaining = MAX_PINNED_TABLES_PER_STMT.saturating_sub(self.total_pinned());
+        let remaining = MAX_PINNED_TABLES_PER_STMT.saturating_sub(self.total_pinned());
         if remaining == 0 {
             return None;
         }
+        if let Some((pv, existing)) = &mut self.primary {
+            if *pv == ver {
+                let limit = existing.len() + remaining;
+                Arc::make_mut(existing).extend_bounded(batch, limit);
+                return None;
+            }
+        } else {
+            let capped = if batch.len() <= remaining {
+                batch
+            } else {
+                let mut c = tidb_infoschema::PinnedTables::default();
+                c.extend_bounded(batch, remaining);
+                c
+            };
+            if capped.is_empty() {
+                return None;
+            }
+            let arc = Arc::new(capped);
+            self.primary = Some((ver, Arc::clone(&arc)));
+            return Some(arc);
+        }
         match self.pinned.entry(ver) {
             std::collections::hash_map::Entry::Vacant(e) => {
-                let mut capped = tidb_infoschema::PinnedTables::default();
-                for ((sc, _), tbl) in batch.by_name {
-                    if remaining == 0 {
-                        break;
-                    }
-                    capped.insert(&sc, tbl);
-                    remaining -= 1;
-                }
+                let capped = if batch.len() <= remaining {
+                    batch
+                } else {
+                    let mut c = tidb_infoschema::PinnedTables::default();
+                    c.extend_bounded(batch, remaining);
+                    c
+                };
                 if capped.is_empty() {
                     return None;
                 }
@@ -471,18 +511,8 @@ impl StmtPinnedTables {
                 Some(arc)
             }
             std::collections::hash_map::Entry::Occupied(mut e) => {
-                let dst = Arc::make_mut(e.get_mut());
-                for ((sc, _), tbl) in batch.by_name {
-                    if remaining == 0 {
-                        break;
-                    }
-                    let tid = tbl.meta().id;
-                    let is_new = !dst.by_id.contains_key(&tid);
-                    dst.insert(&sc, tbl);
-                    if is_new {
-                        remaining -= 1;
-                    }
-                }
+                let limit = e.get().len() + remaining;
+                Arc::make_mut(e.get_mut()).extend_bounded(batch, limit);
                 None
             }
         }
@@ -497,16 +527,28 @@ impl StmtPinnedTables {
         if batch.is_empty() {
             return None;
         }
+        let remaining = MAX_PINNED_TABLES_PER_STMT.saturating_sub(self.total_pinned());
+        if remaining == 0 {
+            return None;
+        }
         if let Some((dv, existing)) = &mut self.domain_pinned
             && *dv == ver
         {
-            let dst = Arc::make_mut(existing);
-            dst.by_name.extend(batch.by_name);
-            dst.by_id.extend(batch.by_id);
-            dst.by_part_id.extend(batch.by_part_id);
+            let limit = existing.len() + remaining;
+            Arc::make_mut(existing).extend_bounded(batch, limit);
             return None;
         }
-        let arc = Arc::new(batch);
+        let capped = if batch.len() <= remaining {
+            batch
+        } else {
+            let mut c = tidb_infoschema::PinnedTables::default();
+            c.extend_bounded(batch, remaining);
+            c
+        };
+        if capped.is_empty() {
+            return None;
+        }
+        let arc = Arc::new(capped);
         self.domain_pinned = Some((ver, Arc::clone(&arc)));
         Some(arc)
     }
@@ -518,6 +560,18 @@ impl StmtPinnedTables {
         schema_lower: Option<&str>,
         tbl: tidb_infoschema::table::TableRef,
     ) -> Option<Arc<tidb_infoschema::PinnedTables>> {
+        if let Some((pv, existing)) = &mut self.primary {
+            if *pv == ver {
+                Arc::make_mut(existing).insert_by_id(schema_lower, tbl);
+                return None;
+            }
+        } else {
+            let mut p = tidb_infoschema::PinnedTables::default();
+            p.insert_by_id(schema_lower, tbl);
+            let arc = Arc::new(p);
+            self.primary = Some((ver, Arc::clone(&arc)));
+            return Some(arc);
+        }
         match self.pinned.entry(ver) {
             std::collections::hash_map::Entry::Vacant(e) => {
                 let mut p = tidb_infoschema::PinnedTables::default();
@@ -555,7 +609,8 @@ impl StmtPinnedTables {
 
     // glue: progress counts `(txn_pinned_count, domain_pinned_count)` for retry termination
     fn progress_counts(&self) -> (usize, usize) {
-        let txn_cnt: usize = self.pinned.values().map(|p| p.len()).sum();
+        let primary_cnt = self.primary.as_ref().map_or(0, |(_, p)| p.len());
+        let txn_cnt: usize = primary_cnt + self.pinned.values().map(|p| p.len()).sum::<usize>();
         let dom_cnt = self.domain_pinned.as_ref().map_or(0, |(_, p)| p.len());
         (txn_cnt, dom_cnt)
     }
@@ -568,7 +623,10 @@ impl StmtPinnedTables {
 
     // glue: drop all statement-local pinned table references
     pub(crate) fn clear(&mut self) {
-        self.pinned.clear();
+        self.primary = None;
+        if !self.pinned.is_empty() {
+            self.pinned.clear();
+        }
         self.domain_pinned = None;
     }
 }
@@ -775,43 +833,61 @@ pub fn load_stmt_tables_into(
             .and_then(|d| d.info_schema())
             .filter(|live| live.schema_meta_version() != is.schema_meta_version())
     };
-    let load_targets: Vec<(InfoSchemaRef, bool)> = if stale_targets {
-        targets.into_iter().map(|t| (t, false)).collect()
+    let inline_targets: [Option<(InfoSchemaRef, bool)>; 2] = if stale_targets {
+        [None, None]
     } else {
-        let mut v = vec![(is, false)];
-        if let Some(live) = live_domain_is {
-            v.push((live, true));
-        }
-        v
+        [Some((is, false)), live_domain_is.map(|live| (live, true))]
     };
     let pm = sctx.privilege_manager.clone();
     let active_roles = sctx.vars.active_roles.clone();
     let stmt_pinned = Arc::clone(&sctx.stmt_pinned);
     let observer = sctx.pinned_observer.clone();
     async move {
-        for (is, is_domain) in load_targets {
-            let ver = is.schema_meta_version();
-            let batch = load_tables(
-                is,
-                &names,
-                &default_db,
-                &parse_opts,
-                pm.as_deref(),
-                &active_roles,
-                is_show,
-            )
-            .await?;
-            if !batch.is_empty() {
-                let created = {
-                    let mut guard = stmt_pinned.lock();
-                    if is_domain {
-                        guard.insert_domain_batch(ver, batch)
-                    } else {
-                        guard.insert_txn_batch(ver, batch)
+        if stale_targets {
+            for is in targets {
+                let ver = is.schema_meta_version();
+                let batch = load_tables(
+                    is,
+                    &names,
+                    &default_db,
+                    &parse_opts,
+                    pm.as_deref(),
+                    &active_roles,
+                    is_show,
+                )
+                .await?;
+                if !batch.is_empty() {
+                    let created = stmt_pinned.lock().insert_txn_batch(ver, batch);
+                    if let (Some(obs), Some(arc)) = (observer.as_ref(), created) {
+                        obs(&arc);
                     }
-                };
-                if let (Some(obs), Some(arc)) = (observer.as_ref(), created) {
-                    obs(&arc);
+                }
+            }
+        } else {
+            for (is, is_domain) in inline_targets.into_iter().flatten() {
+                let ver = is.schema_meta_version();
+                let batch = load_tables(
+                    is,
+                    &names,
+                    &default_db,
+                    &parse_opts,
+                    pm.as_deref(),
+                    &active_roles,
+                    is_show,
+                )
+                .await?;
+                if !batch.is_empty() {
+                    let created = {
+                        let mut guard = stmt_pinned.lock();
+                        if is_domain {
+                            guard.insert_domain_batch(ver, batch)
+                        } else {
+                            guard.insert_txn_batch(ver, batch)
+                        }
+                    };
+                    if let (Some(obs), Some(arc)) = (observer.as_ref(), created) {
+                        obs(&arc);
+                    }
                 }
             }
         }
@@ -830,6 +906,39 @@ async fn load_tables(
     is_show: bool,
 ) -> Result<tidb_infoschema::PinnedTables, Error> {
     let mut pinned = tidb_infoschema::PinnedTables::default();
+    if names.is_empty() {
+        return Ok(pinned);
+    }
+    // Single-table non-view fast path: avoids `VecDeque`, `HashSet`, and schema/table `String`
+    // allocations on the common OLTP point-select hot path.
+    if let [(schema, table)] = names {
+        match is
+            .table_by_name(
+                tidb_infoschema::infoschema_v2::Ctx::background(),
+                &tidb_parser::model::CIStr::new(schema),
+                &tidb_parser::model::CIStr::new(table),
+            )
+            .await
+        {
+            Ok(tbl) if tbl.meta().view.is_none() => {
+                if let Some(db) = is.schema_by_id(tbl.meta().dbid) {
+                    pinned.insert_with_db(db, tbl);
+                } else {
+                    pinned.insert_owned(schema.to_lowercase(), tbl);
+                }
+                return Ok(pinned);
+            }
+            Ok(_) => {
+                // View: fall through to the recursive BFS below.
+            }
+            Err(err) if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) => {
+                return Err(err);
+            }
+            Err(_) => {
+                return Ok(pinned);
+            }
+        }
+    }
     let mut queue: std::collections::VecDeque<(String, String, bool)> = names
         .iter()
         .map(|(s, t)| (s.clone(), t.clone(), true))
@@ -1671,7 +1780,7 @@ impl tidb_sessionctx::context::DomainAccessor for CheckedDomainAccessor {
     ) -> tidb_sessionctx::context::LatestTableLookup {
         if let Some((ver, pinned)) = &self.pinned
             && self.inner.latest_schema_version() == Some(*ver)
-            && let Some(tbl) = pinned.by_id.get(&table_id)
+            && let Some(tbl) = pinned.get_by_id(table_id)
         {
             return tidb_sessionctx::context::LatestTableLookup::Found(Arc::clone(tbl.meta()));
         }
@@ -1689,8 +1798,7 @@ impl tidb_sessionctx::context::DomainAccessor for CheckedDomainAccessor {
     ) -> tidb_sessionctx::context::LatestTableByNameLookup {
         if let Some((ver, pinned)) = &self.pinned
             && self.inner.latest_schema_version() == Some(*ver)
-            && !pinned.by_name.is_empty()
-            && let Some(tbl) = pinned.by_name.get(&(schema.l.clone(), table.l.clone()))
+            && let Some(tbl) = pinned.get_by_name(&schema.l, &table.l)
         {
             return tidb_sessionctx::context::LatestTableByNameLookup::Found(Arc::clone(
                 tbl.meta(),
@@ -1776,7 +1884,7 @@ impl tidb_sessionctx::context::DomainAccessor for SnapshotDomainAccessor {
         table_id: i64,
     ) -> tidb_sessionctx::context::LatestTableLookup {
         if let Some(pinned) = &self.pinned
-            && let Some(tbl) = pinned.by_id.get(&table_id)
+            && let Some(tbl) = pinned.get_by_id(table_id)
         {
             return tidb_sessionctx::context::LatestTableLookup::Found(Arc::clone(tbl.meta()));
         }
@@ -1805,8 +1913,7 @@ impl tidb_sessionctx::context::DomainAccessor for SnapshotDomainAccessor {
         table: &tidb_parser::model::CIStr,
     ) -> tidb_sessionctx::context::LatestTableByNameLookup {
         if let Some(pinned) = &self.pinned
-            && !pinned.by_name.is_empty()
-            && let Some(tbl) = pinned.by_name.get(&(schema.l.clone(), table.l.clone()))
+            && let Some(tbl) = pinned.get_by_name(&schema.l, &table.l)
         {
             return tidb_sessionctx::context::LatestTableByNameLookup::Found(Arc::clone(
                 tbl.meta(),
@@ -3475,26 +3582,14 @@ impl SessionContext for SessionCore {
         let base = self.txn_manager.get_txn_info_schema(&mut self.sctx)?;
         let ver = base.schema_meta_version();
         let pinned = self.sctx.stmt_pinned.lock().for_version(ver);
-        let inner: Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup> = match pinned {
-            Some(p) => Arc::new(
-                tidb_planner::core::plan_cache_utils::PreloadedInfoSchema::new(
-                    base as Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>,
-                    p,
-                ),
-            ),
-            None => base as Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>,
-        };
-        let stale_pinned_lookup = {
-            let sp = Arc::clone(&self.sctx.stmt_pinned);
-            Arc::new(move |v: i64| sp.lock().for_version(v))
-        };
         Some(Arc::new(
             tidb_planner::core::plan_cache_utils::SessionExtendedLookup::new(
-                inner,
-                tidb_infoschema::new_shared_session_tables(),
+                base as Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>,
+                Arc::clone(&self.sctx.empty_local_temp_tables),
                 Arc::clone(self.txn_manager.mdl_tables()),
             )
-            .with_stale_pinned_lookup(stale_pinned_lookup),
+            .with_pinned(pinned)
+            .with_stale_pinned_lookup(Arc::clone(&self.sctx.stale_pinned_lookup)),
         ))
     }
     // glue: domain.GetDomain(sctx).InfoSchema() (scoped to pinned historical snapshot when active)
@@ -4780,6 +4875,11 @@ impl Session {
             tidb_planner::session_binding::new_session_binding_handle(),
         ));
         let initial_db: Arc<str> = Arc::from(vars.current_db.as_str());
+        let stmt_pinned = Arc::new(parking_lot::Mutex::new(StmtPinnedTables::default()));
+        let stale_pinned_lookup: tidb_planner::core::plan_cache_utils::StalePinnedLookupFn = {
+            let sp = Arc::clone(&stmt_pinned);
+            Arc::new(move |v: i64| sp.lock().for_version(v))
+        };
         Session {
             core: SessionCore {
                 sctx: SessCtx {
@@ -4800,7 +4900,9 @@ impl Session {
                     oracle,
                     domain: None,
                     nonexistent_domain_tables: std::collections::HashSet::new(),
-                    stmt_pinned: Arc::new(parking_lot::Mutex::new(StmtPinnedTables::default())),
+                    stmt_pinned,
+                    empty_local_temp_tables: tidb_infoschema::new_shared_session_tables(),
+                    stale_pinned_lookup,
                     pinned_observer: None,
                     tiflash_replan_saved_engines: None,
                     domain_is: Arc::new(tidb_infoschema::infoschema_v2::new_info_schema_v2(

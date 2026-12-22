@@ -283,12 +283,7 @@ impl PreloadedInfoSchema {
 impl InfoSchemaLookup for PreloadedInfoSchema {
     // glue: InfoSchemaLookup::table_by_name with pinned-table fast path
     fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
-        if !self.pinned.by_name.is_empty()
-            && let Some(t) = self
-                .pinned
-                .by_name
-                .get(&(schema.l.clone(), table.l.clone()))
-        {
+        if let Some(t) = self.pinned.get_by_name(&schema.l, &table.l) {
             return Ok(Arc::clone(t.meta()));
         }
         self.inner.table_by_name(schema, table)
@@ -300,12 +295,7 @@ impl InfoSchemaLookup for PreloadedInfoSchema {
         schema: &CIStr,
         table: &CIStr,
     ) -> Result<Option<tidb_infoschema::table::TableRef>, Error> {
-        if !self.pinned.by_name.is_empty()
-            && let Some(t) = self
-                .pinned
-                .by_name
-                .get(&(schema.l.clone(), table.l.clone()))
-        {
+        if let Some(t) = self.pinned.get_by_name(&schema.l, &table.l) {
             return Ok(Some(Arc::clone(t)));
         }
         self.inner.full_table_by_name(schema, table)
@@ -313,7 +303,7 @@ impl InfoSchemaLookup for PreloadedInfoSchema {
 
     // glue: InfoSchemaLookup::table_by_id with pinned-table fast path
     fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
-        if let Some(t) = self.pinned.by_id.get(&id) {
+        if let Some(t) = self.pinned.get_by_id(id) {
             return Ok(Some(Arc::clone(t.meta())));
         }
         self.inner.table_by_id(id)
@@ -321,7 +311,7 @@ impl InfoSchemaLookup for PreloadedInfoSchema {
 
     // glue: InfoSchemaLookup::full_table_by_id with pinned-table fast path
     fn full_table_by_id(&self, id: i64) -> Result<Option<tidb_infoschema::table::TableRef>, Error> {
-        if let Some(t) = self.pinned.by_id.get(&id) {
+        if let Some(t) = self.pinned.get_by_id(id) {
             return Ok(Some(Arc::clone(t)));
         }
         self.inner.full_table_by_id(id)
@@ -329,10 +319,10 @@ impl InfoSchemaLookup for PreloadedInfoSchema {
 
     // glue: InfoSchemaLookup::find_table_by_tbl_or_part_id with pinned table & partition fast path
     fn find_table_by_tbl_or_part_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
-        if let Some(t) = self.pinned.by_id.get(&id) {
+        if let Some(t) = self.pinned.get_by_id(id) {
             return Ok(Some(Arc::clone(t.meta())));
         }
-        if let Some(t) = self.pinned.by_part_id.get(&id) {
+        if let Some(t) = self.pinned.get_by_part_id(id) {
             return Ok(Some(Arc::clone(t.meta())));
         }
         self.inner.find_table_by_tbl_or_part_id(id)
@@ -398,6 +388,7 @@ pub struct SessionExtendedLookup {
     inner: Arc<dyn InfoSchemaLookup>,
     local_temporary_tables: SharedSessionTables,
     mdl_tables: SharedSessionTables,
+    pinned: Option<Arc<PinnedTables>>,
     stale_pinned_lookup: Option<StalePinnedLookupFn>,
 }
 
@@ -413,8 +404,17 @@ impl SessionExtendedLookup {
             inner,
             local_temporary_tables,
             mdl_tables,
+            pinned: None,
             stale_pinned_lookup: None,
         }
+    }
+
+    /// Attaches statement-local pinned tables checked strictly after `local_temporary_tables` and
+    /// `mdl_tables` and before `inner`, avoiding a nested `Arc<PreloadedInfoSchema>` allocation.
+    // glue: inline PreloadedInfoSchema overlay on SessionExtendedLookup (D06.3 §2.3)
+    pub fn with_pinned(mut self, pinned: Option<Arc<PinnedTables>>) -> Self {
+        self.pinned = pinned;
+        self
     }
 
     /// Attaches a compile-frame pinned-table resolver for stale-read `AS OF` InfoSchemas.
@@ -431,6 +431,7 @@ impl SessionExtendedLookup {
             inner,
             local_temporary_tables: tidb_infoschema::new_shared_session_tables(),
             mdl_tables: tidb_infoschema::new_shared_session_tables(),
+            pinned: None,
             stale_pinned_lookup: None,
         }
     }
@@ -452,6 +453,13 @@ impl InfoSchemaLookup for SessionExtendedLookup {
             .read()
             .as_ref()
             .and_then(|st| st.table_by_name(schema, table))
+        {
+            return Ok(Arc::clone(t.meta()));
+        }
+        if let Some(t) = self
+            .pinned
+            .as_deref()
+            .and_then(|p| p.get_by_name(&schema.l, &table.l))
         {
             return Ok(Arc::clone(t.meta()));
         }
@@ -480,6 +488,13 @@ impl InfoSchemaLookup for SessionExtendedLookup {
         {
             return Ok(Some(t));
         }
+        if let Some(t) = self
+            .pinned
+            .as_deref()
+            .and_then(|p| p.get_by_name(&schema.l, &table.l))
+        {
+            return Ok(Some(Arc::clone(t)));
+        }
         self.inner.full_table_by_name(schema, table)
     }
 
@@ -502,6 +517,9 @@ impl InfoSchemaLookup for SessionExtendedLookup {
             .as_ref()
             .and_then(|st| st.table_by_id(id))
         {
+            return Ok(Some(Arc::clone(t.meta())));
+        }
+        if let Some(t) = self.pinned.as_deref().and_then(|p| p.get_by_id(id)) {
             return Ok(Some(Arc::clone(t.meta())));
         }
         self.inner.table_by_id(id)
@@ -528,6 +546,9 @@ impl InfoSchemaLookup for SessionExtendedLookup {
         {
             return Ok(Some(t));
         }
+        if let Some(t) = self.pinned.as_deref().and_then(|p| p.get_by_id(id)) {
+            return Ok(Some(Arc::clone(t)));
+        }
         self.inner.full_table_by_id(id)
     }
 
@@ -549,6 +570,14 @@ impl InfoSchemaLookup for SessionExtendedLookup {
                 .and_then(|st| st.table_by_id(id))
             {
                 return Ok(Some(Arc::clone(t.meta())));
+            }
+            if let Some(p) = self.pinned.as_deref() {
+                if let Some(t) = p.get_by_id(id) {
+                    return Ok(Some(Arc::clone(t.meta())));
+                }
+                if let Some(t) = p.get_by_part_id(id) {
+                    return Ok(Some(Arc::clone(t.meta())));
+                }
             }
         }
         self.inner.find_table_by_tbl_or_part_id(id)
@@ -627,15 +656,9 @@ impl InfoSchemaLookup for SessionExtendedLookup {
         is: Arc<tidb_infoschema::InfoSchemaV2>,
     ) -> Arc<dyn InfoSchemaLookup> {
         let ver = is.schema_meta_version();
-        let base: Arc<dyn InfoSchemaLookup> =
-            match self.stale_pinned_lookup.as_ref().and_then(|f| f(ver)) {
-                Some(pinned) => Arc::new(PreloadedInfoSchema::new(
-                    is as Arc<dyn InfoSchemaLookup>,
-                    pinned,
-                )),
-                None => is as Arc<dyn InfoSchemaLookup>,
-            };
-        let mut ext = SessionExtendedLookup::empty(base);
+        let pinned = self.stale_pinned_lookup.as_ref().and_then(|f| f(ver));
+        let mut ext =
+            SessionExtendedLookup::empty(is as Arc<dyn InfoSchemaLookup>).with_pinned(pinned);
         ext.stale_pinned_lookup = self.stale_pinned_lookup.clone();
         Arc::new(ext)
     }
@@ -646,6 +669,7 @@ impl InfoSchemaLookup for SessionExtendedLookup {
             inner: self.inner.snapshot(),
             local_temporary_tables: Arc::clone(&self.local_temporary_tables),
             mdl_tables: Arc::clone(&self.mdl_tables),
+            pinned: self.pinned.clone(),
             stale_pinned_lookup: self.stale_pinned_lookup.clone(),
         })
     }

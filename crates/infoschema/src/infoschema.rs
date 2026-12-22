@@ -412,45 +412,58 @@ impl InfoSchema for InfoSchemaV2 {
 /// Statement-local pinned table references loaded asynchronously before synchronous planning
 /// (D06.3 Part 2 spec §2.3). Held exclusively behind `Arc<PinnedTables>` inside a single
 /// compile frame and mutated only via `Arc::make_mut` between retry rounds.
-#[derive(Clone, Default)]
-pub struct PinnedTables {
-    /// `(schema.l, table.l) -> TableRef`
-    pub by_name: HashMap<(String, String), TableRef>,
-    /// `table_id -> TableRef`
-    pub by_id: HashMap<i64, TableRef>,
-    /// `partition_id -> TableRef` (expanded from `PartitionInfo::definitions`)
-    pub by_part_id: HashMap<i64, TableRef>,
+#[derive(Clone)]
+enum PinnedSchema {
+    Db(Arc<DBInfo>),
+    Owned(String),
 }
 
-impl PinnedTables {
-    /// Pins `tbl` under `(schema_lower, tbl.meta().name.l)`, `tbl.meta().id`, and every
-    /// partition ID in its `PartitionInfo::definitions`.
-    // glue: statement-local pinned table insertion (D06.3 spec §2.3)
-    pub fn insert(&mut self, schema_lower: &str, tbl: TableRef) {
-        let meta = tbl.meta();
-        self.by_name.insert(
-            (schema_lower.to_owned(), meta.name.l.clone()),
-            Arc::clone(&tbl),
-        );
-        self.insert_by_id_and_parts(tbl);
-    }
-
-    /// Pins `tbl` under `tbl.meta().id` and every partition ID in its `PartitionInfo::definitions`,
-    /// and optionally under `(schema_lower, tbl.meta().name.l)` when the schema name is known.
-    // glue: statement-local pinned table insertion by ID (D06.3 spec §2.3)
-    pub fn insert_by_id(&mut self, schema_lower: Option<&str>, tbl: TableRef) {
-        if let Some(schema) = schema_lower {
-            let meta = tbl.meta();
-            self.by_name
-                .insert((schema.to_owned(), meta.name.l.clone()), Arc::clone(&tbl));
+impl PinnedSchema {
+    // glue: borrowed lowercase schema name
+    #[inline]
+    fn as_lower(&self) -> &str {
+        match self {
+            Self::Db(db) => db.name.l.as_str(),
+            Self::Owned(s) => s.as_str(),
         }
-        self.insert_by_id_and_parts(tbl);
     }
 
-    // glue: internal helper expanding table ID and partition definitions into PinnedTables
-    fn insert_by_id_and_parts(&mut self, tbl: TableRef) {
+    // glue: owned lowercase schema name when spilling from One to Many
+    #[inline]
+    fn into_lower(self) -> String {
+        match self {
+            Self::Db(db) => db.name.l.clone(),
+            Self::Owned(s) => s,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct PinnedMany {
+    /// `schema.l -> table.l -> TableRef` (nested maps enable zero-alloc `(&str, &str)` lookup).
+    by_name: HashMap<String, HashMap<String, TableRef>>,
+    /// `table_id -> TableRef`
+    by_id: HashMap<i64, TableRef>,
+    /// `partition_id -> TableRef` (expanded from `PartitionInfo::definitions`)
+    by_part_id: HashMap<i64, TableRef>,
+}
+
+impl PinnedMany {
+    // glue: insert one table into the multi-table HashMap layout
+    fn insert(&mut self, schema: Option<PinnedSchema>, tbl: TableRef) {
         let meta = tbl.meta();
         let table_id = meta.id;
+        if let Some(schema) = schema {
+            let schema_l = schema.as_lower();
+            let tbl_l = meta.name.l.clone();
+            if let Some(inner) = self.by_name.get_mut(schema_l) {
+                inner.insert(tbl_l, Arc::clone(&tbl));
+            } else {
+                let mut inner = HashMap::new();
+                inner.insert(tbl_l, Arc::clone(&tbl));
+                self.by_name.insert(schema.into_lower(), inner);
+            }
+        }
         if let Some(part) = &meta.partition {
             for def in part.definitions.iter().flatten() {
                 self.by_part_id.insert(def.id, Arc::clone(&tbl));
@@ -458,17 +471,208 @@ impl PinnedTables {
         }
         self.by_id.insert(table_id, tbl);
     }
+}
+
+#[derive(Clone, Default)]
+enum PinnedStorage {
+    #[default]
+    Empty,
+    /// Inline fast path for single-table statements (0 HashMap / String allocations).
+    One {
+        schema: Option<PinnedSchema>,
+        table: TableRef,
+    },
+    Many(Box<PinnedMany>),
+}
+
+/// Statement-local pinned table map (D06.3 Part 2 spec §2.3) holding preloaded [`TableRef`]s
+/// for the duration of a single compile/prepare frame without internal locks.
+///
+/// Uses an inline single-table representation for the common 1-table OLTP hot path (zero
+/// `HashMap` or `String` allocations when constructed with [`Self::insert_with_db`]), spilling to
+/// nested `HashMap`s automatically once a second distinct table is pinned.
+#[derive(Clone, Default)]
+pub struct PinnedTables {
+    storage: PinnedStorage,
+}
+
+impl PinnedTables {
+    /// Pins `tbl` under `(schema_lower, tbl.meta().name.l)`, `tbl.meta().id`, and every
+    /// partition ID in its `PartitionInfo::definitions`.
+    // glue: statement-local pinned table insertion (D06.3 spec §2.3)
+    pub fn insert(&mut self, schema_lower: &str, tbl: TableRef) {
+        self.insert_entry(Some(PinnedSchema::Owned(schema_lower.to_owned())), tbl);
+    }
+
+    /// Pins `tbl` using an existing `Arc<DBInfo>` without allocating any `String` or `HashMap`
+    /// on the single-table hot path.
+    // glue: zero-allocation single-table pinned insertion (D06.3 spec §2.3)
+    pub fn insert_with_db(&mut self, db: Arc<DBInfo>, tbl: TableRef) {
+        self.insert_entry(Some(PinnedSchema::Db(db)), tbl);
+    }
+
+    /// Pins `tbl` taking ownership of an already-lowercased schema name.
+    // glue: owned-schema pinned table insertion (D06.3 spec §2.3)
+    pub fn insert_owned(&mut self, schema_lower: String, tbl: TableRef) {
+        self.insert_entry(Some(PinnedSchema::Owned(schema_lower)), tbl);
+    }
+
+    /// Pins `tbl` under `tbl.meta().id` and every partition ID in its `PartitionInfo::definitions`,
+    /// and optionally under `(schema_lower, tbl.meta().name.l)` when the schema name is known.
+    // glue: statement-local pinned table insertion by ID (D06.3 spec §2.3)
+    pub fn insert_by_id(&mut self, schema_lower: Option<&str>, tbl: TableRef) {
+        self.insert_entry(schema_lower.map(|s| PinnedSchema::Owned(s.to_owned())), tbl);
+    }
+
+    // glue: internal insert handling Empty -> One -> Many transitions
+    fn insert_entry(&mut self, schema: Option<PinnedSchema>, tbl: TableRef) {
+        match &mut self.storage {
+            PinnedStorage::Empty => {
+                self.storage = PinnedStorage::One { schema, table: tbl };
+            }
+            PinnedStorage::One {
+                schema: cur_schema,
+                table: cur_tbl,
+            } => {
+                if cur_tbl.meta().id == tbl.meta().id
+                    && (schema.is_none()
+                        || cur_schema.is_none()
+                        || cur_schema.as_ref().map(PinnedSchema::as_lower)
+                            == schema.as_ref().map(PinnedSchema::as_lower))
+                {
+                    if cur_schema.is_none() {
+                        *cur_schema = schema;
+                    }
+                    *cur_tbl = tbl;
+                    return;
+                }
+                let prev = std::mem::take(&mut self.storage);
+                let mut many = Box::new(PinnedMany::default());
+                if let PinnedStorage::One {
+                    schema: prev_schema,
+                    table: prev_tbl,
+                } = prev
+                {
+                    many.insert(prev_schema, prev_tbl);
+                }
+                many.insert(schema, tbl);
+                self.storage = PinnedStorage::Many(many);
+            }
+            PinnedStorage::Many(many) => {
+                many.insert(schema, tbl);
+            }
+        }
+    }
+
+    /// Merges all entries from `other` into `self` up to `limit` distinct pinned tables.
+    // glue: bounded batch merge for StmtPinnedTables
+    pub fn extend_bounded(&mut self, other: PinnedTables, limit: usize) {
+        match other.storage {
+            PinnedStorage::Empty => {}
+            PinnedStorage::One { schema, table } => {
+                let id = table.meta().id;
+                if self.len() < limit || self.get_by_id(id).is_some() {
+                    self.insert_entry(schema, table);
+                }
+            }
+            PinnedStorage::Many(other_many) => {
+                let PinnedMany {
+                    by_name,
+                    by_id,
+                    by_part_id: _,
+                } = *other_many;
+                let mut inserted_ids = std::collections::HashSet::new();
+                for (schema_l, tbls) in by_name {
+                    for (_, tbl) in tbls {
+                        let id = tbl.meta().id;
+                        if self.len() >= limit && self.get_by_id(id).is_none() {
+                            return;
+                        }
+                        inserted_ids.insert(id);
+                        self.insert_entry(Some(PinnedSchema::Owned(schema_l.clone())), tbl);
+                    }
+                }
+                for (id, tbl) in by_id {
+                    if inserted_ids.contains(&id) {
+                        continue;
+                    }
+                    if self.len() >= limit && self.get_by_id(id).is_none() {
+                        return;
+                    }
+                    self.insert_entry(None, tbl);
+                }
+            }
+        }
+    }
+
+    /// Zero-allocation lookup by lowercased `(schema_lower, table_lower)`.
+    // glue: zero-alloc pinned lookup by name
+    #[inline]
+    pub fn get_by_name(&self, schema_lower: &str, table_lower: &str) -> Option<&TableRef> {
+        match &self.storage {
+            PinnedStorage::Empty => None,
+            PinnedStorage::One { schema, table } => {
+                if schema
+                    .as_ref()
+                    .is_some_and(|s| s.as_lower() == schema_lower)
+                    && table.meta().name.l == table_lower
+                {
+                    Some(table)
+                } else {
+                    None
+                }
+            }
+            PinnedStorage::Many(many) => many
+                .by_name
+                .get(schema_lower)
+                .and_then(|inner| inner.get(table_lower)),
+        }
+    }
+
+    /// Zero-allocation lookup by table ID.
+    // glue: zero-alloc pinned lookup by ID
+    #[inline]
+    pub fn get_by_id(&self, id: i64) -> Option<&TableRef> {
+        match &self.storage {
+            PinnedStorage::Empty => None,
+            PinnedStorage::One { table, .. } => (table.meta().id == id).then_some(table),
+            PinnedStorage::Many(many) => many.by_id.get(&id),
+        }
+    }
+
+    /// Zero-allocation lookup by partition ID.
+    // glue: zero-alloc pinned lookup by partition ID
+    #[inline]
+    pub fn get_by_part_id(&self, id: i64) -> Option<&TableRef> {
+        match &self.storage {
+            PinnedStorage::Empty => None,
+            PinnedStorage::One { table, .. } => table
+                .meta()
+                .partition
+                .as_deref()
+                .and_then(|p| p.definitions.as_ref())
+                .is_some_and(|defs| defs.iter().any(|d| d.id == id))
+                .then_some(table),
+            PinnedStorage::Many(many) => many.by_part_id.get(&id),
+        }
+    }
 
     /// Number of distinct pinned table IDs.
     // glue: progress counter for retry termination (D06.3 spec §2.3)
+    #[inline]
     pub fn len(&self) -> usize {
-        self.by_id.len()
+        match &self.storage {
+            PinnedStorage::Empty => 0,
+            PinnedStorage::One { .. } => 1,
+            PinnedStorage::Many(many) => many.by_id.len(),
+        }
     }
 
     /// Whether no tables are pinned.
     // glue: empty check for PinnedTables
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.by_id.is_empty()
+        matches!(self.storage, PinnedStorage::Empty)
     }
 }
 
