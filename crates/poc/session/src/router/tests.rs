@@ -6313,13 +6313,30 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             );
         }
 
-        // Unported SHOW variant + build-time blocked SHOW CREATE TABLE / SHOW TABLE NEXT_ROW_ID /
-        // SHOW COLUMNS / DESC dependencies (AUTO_ID_CACHE=1 SinglePointAlloc D06.2, TIMESTAMP
-        // default expr D09.2, view column expansion D09.4) must all stop BEFORE Executor::open
-        // (`executed_stmts` unchanged) in Strict mode.
+        // SHOW PLACEMENT is now ported (D12.15 P2) and executes on the new stack in Strict mode.
+        let placement_res = block_on(r.query(&mut p, "SHOW PLACEMENT"));
+        let Ok(Response::Encoded(placement_rs)) = placement_res else {
+            panic!(
+                "expected new-stack encoded response for `SHOW PLACEMENT`, got {placement_res:?}"
+            );
+        };
+        assert_eq!(r.last_stmt().engine, Engine::New);
+        let placement_cols: Vec<&str> = placement_rs
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(placement_cols, ["Target", "Placement", "Scheduling_State"]);
+        assert!(placement_rs.rows.is_empty());
+
+        // Unported SHOW variant (`SHOW IMPORT JOBS`, D12.0 #1466) + build-time blocked
+        // SHOW CREATE TABLE / SHOW TABLE NEXT_ROW_ID / SHOW COLUMNS / DESC dependencies
+        // (AUTO_ID_CACHE=1 SinglePointAlloc D06.2, TIMESTAMP default expr D09.2, view column
+        // expansion D09.4) must all stop BEFORE Executor::open (`executed_stmts` unchanged) in
+        // Strict mode.
         let exec_before = r.new.session().executed_stmts();
         for (sql, expected_block) in [
-            ("SHOW PLACEMENT", "blocked-by:D12.15"),
+            ("SHOW IMPORT JOBS", "blocked-by:D12.0"),
             ("SHOW CREATE TABLE t_cache1", "blocked-by:D06.2"),
             ("SHOW TABLE t_cache1 NEXT_ROW_ID", "blocked-by:D06.2"),
             ("SHOW CREATE TABLE t_ts_expr", "blocked-by:D09.2"),
@@ -6375,7 +6392,7 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         const POC_EXPLAIN: &str =
             "This version of TiDB doesn't yet support 'EXPLAIN statements (read-only prototype)'";
         for (sql, expected_poc_msg) in [
-            ("SHOW PLACEMENT", POC_SHOW),
+            ("SHOW IMPORT JOBS", POC_SHOW),
             ("SHOW CREATE TABLE t_cache1", POC_SHOW),
             ("SHOW TABLE t_cache1 NEXT_ROW_ID", POC_SHOW),
             ("SHOW CREATE TABLE t_ts_expr", POC_SHOW),
