@@ -25,11 +25,13 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use parking_lot::Mutex;
-use poc_domain::{StartTsGuard, TxnMdlGuard};
+use tidb_domain::StartTsGuard;
 use tidb_meta::InfoSchema;
 pub(crate) use tidb_metrics::TxnEnd;
 use tidb_sessionctx::session_mgr::SessionMdlState;
 use tidb_sessionctx::variable::session_state::RelatedTableForMDL;
+
+use crate::poc_registry::TxnMdlGuard;
 
 /// Go's `ast.Pessimistic` (the value `tidb_txn_mode` and `BEGIN PESSIMISTIC` give).
 const PESSIMISTIC: &str = "PESSIMISTIC";

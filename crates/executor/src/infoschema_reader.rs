@@ -2509,24 +2509,7 @@ impl MemTableRetriever {
     /// `memtableRetriever.setDataForAttributes` (`infoschema_reader.go:3685-3777`).
     // go: memtableRetriever.setDataForAttributes L2 (fetches PD region-label rules via Helper::try_get_pd_http_client, N2)
     async fn set_data_for_attributes(&mut self) -> Result<(), Error> {
-        let Some(store) = self
-            .store
-            .as_ref()
-            .filter(|s| s.diag_storage().is_some())
-            .cloned()
-        else {
-            return Err(tidb_base::errors::new(
-                "get the label rules failed: pd http client is not initialized",
-            ));
-        };
-        let tikv_helper = tidb_store::driver::helper::Helper::from_storage(store);
-        let pd_cli = tikv_helper
-            .try_get_pd_http_client()
-            .map_err(|err| tidb_base::errors::annotate(err, "get the label rules failed"))?;
-        let rules = pd_cli
-            .get_all_region_label_rules()
-            .await
-            .map_err(|err| tidb_base::errors::annotate(err, "get the label rules failed"))?;
+        let rules = get_all_label_rules(self.store.as_ref()).await?;
 
         let mut rows = Vec::with_capacity(rules.len());
         for rule in rules {
@@ -3167,8 +3150,29 @@ static APPROX_TABLE_COUNT_CACHE: std::sync::LazyLock<ApproximateTableCountCache>
         ApproximateTableCountCache::new(APPROX_TABLE_COUNT_TTL, APPROX_TABLE_COUNT_CAP)
     });
 
+/// Fetches all PD region-label rules for `INFORMATION_SCHEMA.ATTRIBUTES`
+/// (`pkg/domain/infosync/label_manager.go` `PDLabelManager.GetAllLabelRules`).
+// go: pkg/domain/infosync/label_manager.go PDLabelManager.GetAllLabelRules L2 (fetches PD region-label rules via Helper::try_get_pd_http_client, N2)
+async fn get_all_label_rules(
+    store: Option<&Arc<dyn tidb_kv::kv::Storage>>,
+) -> Result<Vec<tidb_store::driver::helper::PdLabelRule>, Error> {
+    let Some(store) = store.filter(|s| s.diag_storage().is_some()).cloned() else {
+        return Err(tidb_base::errors::new(
+            "get the label rules failed: pd http client is not initialized",
+        ));
+    };
+    let tikv_helper = tidb_store::driver::helper::Helper::from_storage(store);
+    let pd_cli = tikv_helper
+        .try_get_pd_http_client()
+        .map_err(|err| tidb_base::errors::annotate(err, "get the label rules failed"))?;
+    pd_cli
+        .get_all_region_label_rules()
+        .await
+        .map_err(|err| tidb_base::errors::annotate(err, "get the label rules failed"))
+}
+
 /// Exact cache key format of Go `pdhelper.approximateTableCountKey` (`pd.go:69-71`).
-// go: approximateTableCountKey L1
+// go: pkg/executor/internal/pdhelper/pd.go approximateTableCountKey L1
 fn approximate_table_count_key(
     tid: i64,
     db_name: &str,
@@ -3181,7 +3185,7 @@ fn approximate_table_count_key(
 /// Cached approximate table count matching Go `PDHelper.GetApproximateTableCountFromStorage`
 /// (`pkg/executor/internal/pdhelper/pd.go:74-85`): 30 s process-global TTL keyed by
 /// `tid_db_table_partition`, caching both successes and failure `0.0` results.
-// go: PDHelper.GetApproximateTableCountFromStorage L2 (30s process-global TTL cache over direct PD region-stats + KV record count fallback replacing internal COUNT(*), N2)
+// go: pkg/executor/internal/pdhelper/pd.go PDHelper.GetApproximateTableCountFromStorage L2 (30s process-global TTL cache over direct PD region-stats + KV record count fallback replacing internal COUNT(*), N2)
 async fn get_approximate_table_count_from_storage(
     store: Option<&Arc<dyn tidb_kv::kv::Storage>>,
     tid: i64,

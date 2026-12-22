@@ -20,9 +20,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::{Mutex, RwLock};
-use poc_domain::{MinStartTsTracker, StartTsGuard};
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
+use tidb_domain::{MinStartTsTracker, StartTsGuard};
 use tidb_mysql_protocol::{
     ColumnDef, ColumnType, EncodedResultSet, OkInfo, Param, PreparedInfo, RawParams, Response,
 };

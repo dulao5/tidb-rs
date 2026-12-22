@@ -25,6 +25,7 @@
 
 pub mod constant;
 pub mod plan_cache;
+pub mod poc_registry;
 pub mod privilege;
 pub mod router;
 pub mod server_driver;
@@ -39,16 +40,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
-use poc_domain::Admission;
-use poc_domain::ResultCheck;
-use poc_domain::SchemaSync;
-use poc_domain::StartTsGuard;
-use poc_domain::StmtGuard;
-use poc_domain::TxnMdlGuard;
 use poc_executor::ExecContext;
 use poc_kv::KvClient;
 use tidb_base::contextutil::SQLWarn;
 use tidb_distsql::DagContext;
+use tidb_domain::{Domain, StartTsGuard};
 use tidb_meta::InfoSchema;
 use tidb_meta::SchemaCache;
 use tidb_meta::SchemaCheck;
@@ -84,6 +80,7 @@ use tidb_sql::ranges::param_literal;
 use tidb_sql::types::apply_result_charset;
 
 use crate::constant::ConstEnv;
+use crate::poc_registry::{Admission, PocRegistry, ResultCheck, StmtGuard, TxnMdlGuard};
 use crate::router::NewStackMode;
 use crate::router::PocValues;
 use crate::router::Router;
@@ -105,8 +102,8 @@ pub struct Shared {
     pub credential: Credential,
     pub server_version: String,
     pub tls_enabled: bool,
-    /// Schema sync (ADR 0005); `None` with `--schema-sync=off`.
-    pub sync: Option<SchemaSync>,
+    /// Cluster-registered [`Domain`] (`None` with `--schema-sync=off`).
+    pub domain: Option<Arc<Domain>>,
     /// Cluster-loaded `mysql.*` privilege cache (D04.1 Part 5/5). When `Some`, drives multi-account
     /// login authentication and session-level privilege enforcement on both stacks.
     pub privileges: Option<privilege::PrivilegeSource>,
@@ -116,6 +113,8 @@ pub struct Shared {
 #[derive(Clone)]
 pub struct Factory {
     shared: Arc<Shared>,
+    /// Thin in-memory PoC schema/MDL adapter attached to `shared.domain` (`None` without sync).
+    poc_registry: Option<Arc<PocRegistry>>,
     /// `--new-stack` (VS1 plan §4.3).
     new_stack: NewStackMode,
     /// The ported store driver the new stack's sessions read through (`None` with
@@ -137,8 +136,13 @@ pub struct Factory {
 
 impl Factory {
     pub fn new(shared: Shared) -> Factory {
+        let poc_registry = shared
+            .domain
+            .as_ref()
+            .map(|d| PocRegistry::attach(Arc::clone(d)));
         Factory {
             shared: Arc::new(shared),
+            poc_registry,
             new_stack: NewStackMode::Off,
             new_store: None,
             new_globals: None,
@@ -146,6 +150,11 @@ impl Factory {
             tidb_table: None,
             upgrade_guard: None,
         }
+    }
+
+    /// Returns the attached in-memory [`PocRegistry`], if schema sync is enabled.
+    pub fn poc_registry(&self) -> Option<&Arc<PocRegistry>> {
+        self.poc_registry.as_ref()
     }
 
     /// Sessions route statements the ported stack supports to it (`fallback` / `strict`, [`router`]); with
@@ -213,9 +222,9 @@ impl Factory {
     fn effective_upgrade_guard(&self) -> Option<Arc<tidb_domain::UpgradeGuard>> {
         self.upgrade_guard.clone().or_else(|| {
             self.shared
-                .sync
+                .domain
                 .as_ref()
-                .map(|s| Arc::clone(s.upgrade_guard()))
+                .map(|d| Arc::clone(d.upgrade_guard()))
         })
     }
 
@@ -342,6 +351,7 @@ impl Factory {
         let poc_live_mdl = Arc::new(parking_lot::Mutex::new(SessionMdlState::default()));
         let state = PocState {
             shared: self.shared.clone(),
+            poc_registry: self.poc_registry.clone(),
             session_mgr: self.session_mgr.clone(),
             ctrl: Arc::clone(&ctrl),
             poc_live_mdl: Arc::clone(&poc_live_mdl),
@@ -391,11 +401,7 @@ impl Factory {
             },
         };
         let router = if self.new_stack != NewStackMode::Off {
-            let domain = self
-                .shared
-                .sync
-                .as_ref()
-                .and_then(|s| s.ported_domain().cloned());
+            let domain = self.shared.domain.clone();
             let mut new = Box::new(router::newstack::NewSession::with_globals(
                 domain,
                 self.new_store.clone(),
@@ -409,9 +415,9 @@ impl Factory {
             ));
             new.set_min_start_ts_tracker(
                 self.shared
-                    .sync
+                    .domain
                     .as_ref()
-                    .map(|s| Arc::clone(s.min_start_ts_tracker())),
+                    .map(|d| Arc::clone(d.min_start_ts_tracker())),
             );
             {
                 let ns = router::NewStack::session_mut(&mut *new);
@@ -425,7 +431,13 @@ impl Factory {
                         .map(|m| m as Arc<dyn SessionManager>),
                     Arc::clone(&ctrl.process_info),
                 );
-                ns.set_ddl_owner_fn(self.shared.sync.as_ref().map(|s| s.ddl_owner_fn()));
+                ns.set_ddl_owner_fn(
+                    self.shared
+                        .domain
+                        .as_ref()
+                        .and_then(|d| d.info_syncer())
+                        .map(|i| i.ddl_owner_fn()),
+                );
                 bind_new_session_identity(
                     ns,
                     &info.user,
@@ -538,6 +550,7 @@ pub struct Session {
 /// across `.await` points without losing the router if a future is dropped mid-execution.
 struct PocState {
     shared: Arc<Shared>,
+    poc_registry: Option<Arc<PocRegistry>>,
     session_mgr: Option<Arc<ServerSessionManager>>,
     ctrl: Arc<ConnControl>,
     /// Live MDL state slot for PoC explicit read-only transactions (`#549` #1),
@@ -1231,21 +1244,18 @@ impl PocState {
     /// outage so autocommit MaxTS point gets match Go's read path without spawning TSO
     /// requests; returns `false` after self-deregistration while PD/etcd is healthy).
     fn synced_mode(&self) -> bool {
-        self.shared.sync.as_ref().is_some_and(|s| {
-            let r = s.registry();
-            r.admissible(Instant::now()) || r.can_serve_cached_read()
-        })
+        self.poc_registry
+            .as_ref()
+            .is_some_and(|r| r.admissible() || r.can_serve_cached_read())
     }
 
     /// The schema to resolve names with: the synced/cached one (matching Go `do.InfoSchema()`),
     /// else the one visible at a fresh TSO when schema sync is off, not yet initialized, or
     /// self-deregistered while PD/etcd is healthy.
     async fn name_schema(&mut self) -> Result<Arc<InfoSchema>, SqlError> {
-        if let Some(is) = self.shared.sync.as_ref().and_then(|s| {
-            let r = s.registry();
-            r.schema_if_admissible(Instant::now())
-                .or_else(|| r.cached_schema_for_read())
-        }) {
+        if let Some(reg) = self.poc_registry.as_ref()
+            && let Some(is) = reg.schema_for_name_resolution(&self.shared.schema).await
+        {
             return Ok(is);
         }
         Ok(self.begin_read().await?.1)
@@ -1253,16 +1263,13 @@ impl PocState {
 
     fn track_start_ts(&self, start_ts: u64) -> Option<StartTsGuard> {
         self.shared
-            .sync
+            .domain
             .as_ref()
-            .and_then(|s| s.min_start_ts_tracker().register(start_ts))
+            .and_then(|d| d.min_start_ts_tracker().register(start_ts))
     }
 
     fn register_txn_mdl(&self) -> Option<TxnMdlGuard> {
-        self.shared
-            .sync
-            .as_ref()
-            .map(|s| s.registry().register_txn_mdl())
+        self.poc_registry.as_ref().map(|r| r.register_txn_mdl())
     }
 
     fn enable_mdl(&self) -> bool {
@@ -1470,8 +1477,8 @@ impl PocState {
         read_opts: &poc_kv::ReadOptions,
     ) -> Result<(tidb_sql::Plan, Vec<Vec<tidb_distsql::Datum>>), SqlError> {
         let mut ts = ts;
-        if let Some(sync) = self.shared.sync.as_ref() {
-            if let Some(admission) = sync.registry().admit(Instant::now()) {
+        if let Some(reg) = self.poc_registry.as_ref().map(Arc::clone) {
+            if let Some(admission) = reg.admit(&self.shared.schema).await {
                 // A TSO requested before admission (the node entered synced mode in between)
                 // may predate the admitted schema's load; take a fresh one instead.
                 ts = None;
@@ -1480,7 +1487,7 @@ impl PocState {
                 {
                     return Ok(done);
                 }
-            } else if let Some(admission) = sync.registry().admit_cached()
+            } else if let Some(admission) = reg.admit_cached(&self.shared.schema).await
                 && let Some(done) =
                     Box::pin(self.cached_point_get_read(sel, params, admission, read_opts)).await?
             {
@@ -1568,9 +1575,8 @@ impl PocState {
         };
         self.check_killed()?;
         let known = self.txn.as_ref().and_then(|t| t.schema_at(read_ts));
-        let (plan, rows, is) = self
-            .read_at(sel, params, ReadTs::At(read_ts), known, read_opts)
-            .await?;
+        let (plan, rows, is) =
+            Box::pin(self.read_at(sel, params, ReadTs::At(read_ts), known, read_opts)).await?;
         if stmt_ts == StmtTs::Activate {
             let vars = self.default_vars_mut()?;
             let mode = txn::lazy_txn_mode(&vars.txn_mode);
@@ -1815,10 +1821,8 @@ impl PocState {
         match guard.check_results(start_ts).await {
             ResultCheck::Valid => {}
             ResultCheck::Fallback => return Ok(None),
-            ResultCheck::Err(e) => {
-                let msg = e.to_string();
-                let src = tidb_base::Error::plain(format!("[domain:{}]{msg}", e.code())).trace();
-                return Err(SqlError::new(e.code(), msg).with_source_err(src));
+            ResultCheck::SchemaChanged => {
+                return Err(PocRegistry::schema_changed_error());
             }
         }
         self.mdl = Some(guard);
@@ -1860,14 +1864,10 @@ impl PocState {
             return Ok((plan, rows, is));
         }
         let mut stmt_guard = None;
-        match self
-            .optimistic_read(sel, params, ts, &mut stmt_guard, read_opts)
-            .await?
-        {
+        match Box::pin(self.optimistic_read(sel, params, ts, &mut stmt_guard, read_opts)).await? {
             Ok(done) => Ok(done),
             Err((start_ts, raw)) => {
-                self.checked_read(sel, params, start_ts, raw, read_opts)
-                    .await
+                Box::pin(self.checked_read(sel, params, start_ts, raw, read_opts)).await
             }
         }
     }
@@ -2878,12 +2878,29 @@ impl Session {
     }
 }
 
+#[inline(never)]
+fn box_poc_query<'a>(
+    state: &'a mut PocState,
+    sql: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Response, SqlError>> + Send + 'a>> {
+    Box::pin(state.query_inner(sql))
+}
+
+#[inline(never)]
+fn box_router_query<'a>(
+    router: &'a mut Router,
+    state: &'a mut PocState,
+    sql: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Response, SqlError>> + Send + 'a>> {
+    Box::pin(router.query(state, sql))
+}
+
 impl SessionHandler for Session {
     async fn query(&mut self, sql: &str) -> Result<Response, SqlError> {
         let r = match RouterGuard::take(&mut self.router) {
             None => {
                 router::trace::record(self.state.connection_id, "poc", "new_stack_off");
-                let r = self.state.query_inner(sql).await;
+                let r = box_poc_query(&mut self.state, sql).await;
                 self.state.prev_stmt = match &r {
                     Err(e)
                         if self.state.stmt.stmt_type.is_none()
@@ -2901,7 +2918,7 @@ impl SessionHandler for Session {
                 };
                 r
             }
-            Some(mut router) => router.query(&mut self.state, sql).await,
+            Some(mut router) => box_router_query(&mut router, &mut self.state, sql).await,
         };
         self.state.stmt.failed = r.is_err();
         r
@@ -3174,7 +3191,7 @@ impl PocState {
         if db.is_empty() || table.is_empty() {
             return Ok(());
         }
-        if let Some(domain) = self.shared.sync.as_ref().and_then(|s| s.ported_domain())
+        if let Some(domain) = self.shared.domain.as_ref()
             && let Some(err) = domain.incompatible_table_error_by_name(db, table)
         {
             return Err(err);
@@ -3830,19 +3847,13 @@ impl PocState {
 /// `None` without schema sync. Never the ADR 0003 cache's newest entry: that one is not
 /// covered by the schema lease or the node's registration.
 // glue: VS1 plan §4.1 (the PoC's side of the router's InfoSchema version check)
-pub(crate) fn router_schema_version(
-    registry: Option<&poc_domain::Registry>,
-    now: Instant,
-) -> Option<i64> {
-    registry?.new_stack_schema_version(now).ok()
+pub(crate) fn router_schema_version(registry: Option<&PocRegistry>) -> Option<i64> {
+    registry?.new_stack_schema_version().ok()
 }
 
 impl router::PocEngine for PocState {
     fn admissible_schema_version(&self) -> Option<i64> {
-        router_schema_version(
-            self.shared.sync.as_ref().map(|s| &**s.registry()),
-            Instant::now(),
-        )
+        router_schema_version(self.poc_registry.as_deref())
     }
 
     fn in_txn(&self) -> bool {
@@ -7836,19 +7847,19 @@ mod kill_and_guard_tests {
         let poc_live_mdl = Arc::new(parking_lot::Mutex::new(SessionMdlState::default()));
         ctrl.live_mdl_slots.write().push(Arc::clone(&poc_live_mdl));
 
-        let reg = poc_domain::Registry::new(poc_domain::Limits::default());
+        let reg = PocRegistry::new_detached();
         let job_defs = [
-            poc_domain::MdlJob {
+            crate::poc_registry::MdlJob {
                 job_id: 1,
                 version: 6,
                 table_ids: vec![110],
             },
-            poc_domain::MdlJob {
+            crate::poc_registry::MdlJob {
                 job_id: 2,
                 version: 5,
                 table_ids: vec![110],
             },
-            poc_domain::MdlJob {
+            crate::poc_registry::MdlJob {
                 job_id: 3,
                 version: 6,
                 table_ids: vec![200],

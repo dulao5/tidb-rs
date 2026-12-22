@@ -88,7 +88,7 @@ async fn first_statement_after_ddl_takes_the_checked_path() {
         credential: Credential::native_from_password(""),
         server_version: "8.0.11-TiDB-tidb-rs".to_owned(),
         tls_enabled: false,
-        sync: None,
+        domain: None,
         privileges: None,
     });
     let mut session = factory
@@ -210,7 +210,7 @@ async fn cluster_privilege_sync_auth_and_etcd_watch() {
         credential: Credential::native_from_password(""),
         server_version: "8.0.11-TiDB-tidb-rs".to_owned(),
         tls_enabled: false,
-        sync: None,
+        domain: None,
         privileges: Some(poc_session::privilege::PrivilegeSource::from_sync(
             priv_sync,
         )),
@@ -376,7 +376,7 @@ async fn prepared_uncacheable_statements_warn_as_go() {
         credential: Credential::native_from_password(""),
         server_version: "8.0.11-TiDB-tidb-rs".to_owned(),
         tls_enabled: false,
-        sync: None,
+        domain: None,
         privileges: None,
     });
     let mut session = factory
@@ -483,7 +483,7 @@ async fn read_only_transactions_read_one_snapshot() {
         credential: Credential::native_from_password(""),
         server_version: "8.0.11-TiDB-tidb-rs".to_owned(),
         tls_enabled: false,
-        sync: None,
+        domain: None,
         privileges: None,
     });
     let mut session = factory
@@ -688,7 +688,7 @@ fn open_cluster_session(kv: &KvClient, globals: &[(&str, &str)]) -> poc_session:
         credential: Credential::native_from_password(""),
         server_version: "8.0.11-TiDB-tidb-rs".to_owned(),
         tls_enabled: false,
-        sync: None,
+        domain: None,
         privileges: None,
     })
     .with_sys_var_cache(cache);
