@@ -1,10 +1,21 @@
 //! go-file: pkg/infoschema/sieve.go
 //!
 //! The SIEVE cache of infoschema v2's table cache (`Data.tableCache`). Exception A3
-//! (specs/D06.3-infoschema/spec.md §5): the eviction policy is Go's (SIEVE, the same hand
-//! movement, the same "at most 10 evictions per `Set`"), the memory layout is Rust's:
-//! - the list is a slab of nodes linked by index instead of `container/list` elements;
-//! - an entry's size is [`SieveSize`] of its key and value plus the entry itself, instead
+//! (specs/D06.3-infoschema/spec.md §5 & part2-560-spec.md §5.1): the eviction policy is Go's
+//! (SIEVE, the same hand movement, the same "at most 10 evictions per `Set`"), the memory and
+//! concurrency layout is Rust's:
+//! - the index map is 1024-way sharded (`RwLock<HashMap<K, Arc<EntryMeta<V>>>>`), decoupled from
+//!   the eviction list lock (`evict_mu: Mutex<EvictState<K, V>>`) so `get`/`contains`/`peek`
+//!   never contend on `evict_mu` and never hit a per-shard snapshot entry cliff (zero 262k cliff);
+//!   hot small shards (`<= 64` entries/shard, i.e. <= 64k entries total) lazily publish a wait-free
+//!   `ArcSwapOption` read snapshot after quiet read streaks (invalidated under the shard write lock)
+//!   while larger caches bypass snapshots with zero extra memory overhead;
+//! - lock order is strictly unidirectional: `evict_mu` -> at most one `shards[i]` lock (never
+//!   two shards simultaneously, never `evict_mu` while holding a shard lock);
+//! - the list is a slab of nodes linked by index instead of `container/list` elements, storing
+//!   `Arc<EntryMeta<V>>` directly so `evict()` scans `visited` bits under `evict_mu` without
+//!   acquiring any shard read lock until the single victim removal;
+//! - an entry's size is [`SieveSize`] of its key and value plus the entry/node overhead, instead
 //!   of Go's reflection walk (`internal.Sizeof`, Go memory layout);
 //! - Go's `ctx` / `cancel` (never read) are not kept.
 //!
@@ -16,21 +27,22 @@ use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
-/// Number of independent wait-free read snapshot shards (power of 2).
-/// A write invalidates and later rebuilds only its single shard, keeping 63/64 of the cache
-/// wait-free and bounding per-rebuild work by `1/SNAP_SHARDS` of the table count.
-const SNAP_SHARDS: usize = 64;
-/// Minimum consecutive reads on a shard after a write before publishing its wait-free snapshot.
-/// Actual rebuild threshold is `max(SNAP_BUILD_THRESHOLD, shard.len())` so churning workloads
-/// amortize rebuild work to O(1) per read and never pay O(N) per write.
-const SNAP_BUILD_THRESHOLD: u64 = 2;
-/// Cap on per-shard entry count for publishing a cloned read snapshot (`64 * 4_096 = 262_144` total).
-const SNAP_MAX_SHARD_ENTRIES: usize = 4_096;
+/// Number of independent index-map shards (power of 2; ~684 entries/shard at 700k tables).
+const MAP_SHARDS: usize = 1_024;
+/// Maximum entries in a single shard eligible for a lazy wait-free read snapshot (1024 * 64 =
+/// 65,536 max entries across the cache, bounding snapshot memory while keeping hot small/medium
+/// working sets wait-free under heavy multi-thread contention on a single key; large caches above
+/// ~65k entries automatically bypass snapshots and use the 1024-way sharded `RwLock` with zero
+/// snapshot memory overhead and zero 262k cliff).
+const SNAP_MAX_SHARD_ENTRIES: usize = 64;
+/// Consecutive reads against a quiet eligible shard before publishing a wait-free snapshot
+/// (keeps write/churn paths completely free of map cloning).
+const SNAP_PUBLISH_READS: u32 = 8;
 
 /// The heap size of a cached key or value (exception A3: replaces Go's reflection-based
 /// `internal.Sizeof`; the entry's own struct is added by [`Sieve`]).
@@ -54,41 +66,30 @@ impl SieveSize for String {
     }
 }
 
-/// Shared read-side slot so wait-free `read_snap` hits update the exact same
-/// `visited` flag observed by SIEVE eviction under `mu`.
-struct SharedSlot<V> {
+/// Shared entry metadata stored behind `Arc` in both the shard map and the eviction slab so
+/// lock-free shard readers and `evict_mu` hand scans observe the exact same `visited` flag.
+struct EntryMeta<V> {
     value: V,
     visited: AtomicBool,
-}
-
-/// entry holds the key and value of a cache entry.
-struct Entry<K, V> {
-    key: K,
-    slot: Arc<SharedSlot<V>>,
-    /// The node of the entry in the list.
+    /// Slab index of this entry's node in `EvictState::ll` (immutable for the entry's lifetime).
     element: usize,
+    /// Cached byte size charged against `capacity` (immutable for the entry's lifetime).
     size: u64,
 }
 
-impl<K: SieveSize, V: SieveSize> Entry<K, V> {
-    // go: entry.Size L2 (A3: the Rust entry's struct plus the heap of key and value, not Go's reflection walk)
-    fn size(&mut self) -> u64 {
-        if self.size == 0 {
-            let size = std::mem::size_of::<Self>() as u64
-                + std::mem::size_of::<SharedSlot<V>>() as u64
-                + self.key.heap_size()
-                + self.slot.value.heap_size();
-            if size > 0 {
-                self.size = size;
-            }
-        }
-        self.size
+impl<V: SieveSize> EntryMeta<V> {
+    // go: entry.Size L2 (A3: the Rust entry/node structs plus the heap of key and value, not Go's reflection walk)
+    fn compute_size<K: SieveSize>(key: &K, value: &V) -> u64 {
+        (std::mem::size_of::<Self>() + std::mem::size_of::<Node<K, V>>()) as u64
+            + key.heap_size()
+            + value.heap_size()
     }
 }
 
-/// A list node (Go `list.Element`): the key, linked by slab index.
-struct Node<K> {
+/// A list node (Go `list.Element`): the key and shared metadata, linked by slab index.
+struct Node<K, V> {
     key: K,
+    meta: Arc<EntryMeta<V>>,
     /// Towards the front (Go `Element.Prev`).
     prev: Option<usize>,
     /// Towards the back (Go `Element.Next`).
@@ -107,15 +108,15 @@ enum Hand<K> {
 }
 
 /// The doubly linked list of keys (Go `container/list`), front = most recently inserted.
-struct List<K> {
-    nodes: Vec<Option<Node<K>>>,
+struct List<K, V> {
+    nodes: Vec<Option<Node<K, V>>>,
     free: Vec<usize>,
     front: Option<usize>,
     back: Option<usize>,
     len: usize,
 }
 
-impl<K: Clone> List<K> {
+impl<K: Clone, V> List<K, V> {
     // glue: container/list.New
     fn new() -> Self {
         List {
@@ -127,23 +128,26 @@ impl<K: Clone> List<K> {
         }
     }
 
-    // glue: container/list.PushFront
-    fn push_front(&mut self, key: K) -> usize {
+    // glue: reserve next slab index before constructing immutable EntryMeta
+    fn alloc_idx(&mut self) -> usize {
+        match self.free.pop() {
+            Some(i) => i,
+            None => {
+                self.nodes.push(None);
+                self.nodes.len() - 1
+            }
+        }
+    }
+
+    // glue: container/list.PushFront at a pre-reserved slab index
+    fn push_front_at(&mut self, idx: usize, key: K, meta: Arc<EntryMeta<V>>) {
         let node = Node {
             key,
+            meta,
             prev: None,
             next: self.front,
         };
-        let idx = match self.free.pop() {
-            Some(i) => {
-                self.nodes[i] = Some(node);
-                i
-            }
-            None => {
-                self.nodes.push(Some(node));
-                self.nodes.len() - 1
-            }
-        };
+        self.nodes[idx] = Some(node);
         if let Some(f) = self.front {
             self.node_mut(f).prev = Some(idx);
         } else {
@@ -151,7 +155,6 @@ impl<K: Clone> List<K> {
         }
         self.front = Some(idx);
         self.len += 1;
-        idx
     }
 
     // glue: container/list.Remove
@@ -191,12 +194,12 @@ impl<K: Clone> List<K> {
     }
 
     // glue: slab access
-    fn node(&self, idx: usize) -> &Node<K> {
+    fn node(&self, idx: usize) -> &Node<K, V> {
         self.nodes[idx].as_ref().expect("sieve: dangling list node")
     }
 
     // glue: slab access
-    fn node_mut(&mut self, idx: usize) -> &mut Node<K> {
+    fn node_mut(&mut self, idx: usize) -> &mut Node<K, V> {
         self.nodes[idx].as_mut().expect("sieve: dangling list node")
     }
 }
@@ -238,25 +241,68 @@ impl SieveStatusHook for EmptySieveStatusHook {
 
 struct HookSlot(Arc<dyn SieveStatusHook>);
 
-type SieveReadSnap<K, V> = HashMap<K, Arc<SharedSlot<V>>>;
-
-struct Inner<K, V> {
+struct EvictState<K, V> {
     size: u64,
     /// capacity can be set to zero for disabling infoschema v2
     capacity: u64,
-    shards: Box<[HashMap<K, Entry<K, V>>; SNAP_SHARDS]>,
-    ll: List<K>,
+    ll: List<K, V>,
     hand: Hand<K>,
-    reads_since_write: [u64; SNAP_SHARDS],
+}
+
+type ShardInnerMap<K, V> = HashMap<K, Arc<EntryMeta<V>>>;
+
+struct Shard<K, V> {
+    map: RwLock<ShardInnerMap<K, V>>,
+    snap: ArcSwapOption<ShardInnerMap<K, V>>,
+    has_snap: AtomicBool,
+    read_streak: AtomicU32,
+}
+
+impl<K, V> Shard<K, V> {
+    // glue: initialize one SIEVE index shard
+    fn new() -> Self {
+        Self {
+            map: RwLock::new(HashMap::new()),
+            snap: ArcSwapOption::empty(),
+            has_snap: AtomicBool::new(false),
+            read_streak: AtomicU32::new(0),
+        }
+    }
+
+    // glue: invalidate wait-free snapshot while holding `self.map.write()`
+    #[inline]
+    fn invalidate_snap_locked(&self) {
+        self.read_streak.store(0, Ordering::Relaxed);
+        if self.has_snap.swap(false, Ordering::AcqRel) {
+            self.snap.store(None);
+        }
+    }
+
+    // glue: lazily publish a wait-free read snapshot while holding `self.map.read()`
+    #[inline]
+    fn maybe_publish_snap_locked(&self, map: &ShardInnerMap<K, V>)
+    where
+        K: Eq + Hash + Clone,
+    {
+        if map.is_empty() || map.len() > SNAP_MAX_SHARD_ENTRIES {
+            return;
+        }
+        if self.read_streak.fetch_add(1, Ordering::Relaxed) + 1 == SNAP_PUBLISH_READS {
+            self.snap.store(Some(Arc::new(map.clone())));
+            self.has_snap.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// Sieve is an efficient turn-Key eviction algorithm for web caches.
 /// See blog post https://cachemon.github.io/SIEVE-website/blog/2023/12/17/sieve-is-simpler-than-lru/
 /// and also the academic paper "SIEVE is simpler than LRU"
 pub struct Sieve<K, V> {
-    mu: Mutex<Inner<K, V>>,
+    shards: Box<[Shard<K, V>; MAP_SHARDS]>,
+    evict_mu: Mutex<EvictState<K, V>>,
     shard_hasher: RandomState,
-    read_snaps: Box<[ArcSwapOption<SieveReadSnap<K, V>>; SNAP_SHARDS]>,
+    size: AtomicU64,
+    capacity: AtomicU64,
     len: AtomicUsize,
     hook: ArcSwap<HookSlot>,
 }
@@ -269,16 +315,16 @@ where
     V: Clone + SieveSize,
 {
     Sieve {
-        mu: Mutex::new(Inner {
+        shards: Box::new(std::array::from_fn(|_| Shard::new())),
+        evict_mu: Mutex::new(EvictState {
             size: 0,
             capacity,
-            shards: Box::new(std::array::from_fn(|_| HashMap::new())),
             ll: List::new(),
             hand: Hand::None,
-            reads_since_write: [0; SNAP_SHARDS],
         }),
         shard_hasher: RandomState::new(),
-        read_snaps: Box::new(std::array::from_fn(|_| ArcSwapOption::empty())),
+        size: AtomicU64::new(0),
+        capacity: AtomicU64::new(capacity),
         len: AtomicUsize::new(0),
         hook: ArcSwap::from_pointee(HookSlot(Arc::new(EmptySieveStatusHook))),
     }
@@ -289,40 +335,10 @@ where
     K: Eq + Hash + Clone + SieveSize,
     V: Clone + SieveSize,
 {
+    // glue: shard hash mapping key to one of MAP_SHARDS buckets
     #[inline]
     fn shard_of(&self, key: &K) -> usize {
-        (self.shard_hasher.hash_one(key) as usize) & (SNAP_SHARDS - 1)
-    }
-
-    #[inline]
-    fn invalidate_shard(&self, s: &mut Inner<K, V>, shard: usize) {
-        s.reads_since_write[shard] = 0;
-        if self.read_snaps[shard].load().is_some() {
-            self.read_snaps[shard].store(None);
-        }
-    }
-
-    fn invalidate_all_shards(&self, s: &mut Inner<K, V>) {
-        for shard in 0..SNAP_SHARDS {
-            self.invalidate_shard(s, shard);
-        }
-    }
-
-    #[inline]
-    fn maybe_publish_shard(&self, s: &mut Inner<K, V>, shard: usize) {
-        let shard_len = s.shards[shard].len();
-        s.reads_since_write[shard] = s.reads_since_write[shard].saturating_add(1);
-        let threshold = SNAP_BUILD_THRESHOLD.max(shard_len as u64);
-        if s.reads_since_write[shard] >= threshold
-            && shard_len <= SNAP_MAX_SHARD_ENTRIES
-            && self.read_snaps[shard].load().is_none()
-        {
-            let mut snap = HashMap::with_capacity(shard_len);
-            for (k, e) in &s.shards[shard] {
-                snap.insert(k.clone(), Arc::clone(&e.slot));
-            }
-            self.read_snaps[shard].store(Some(Arc::new(snap)));
-        }
+        (self.shard_hasher.hash_one(key) as usize) & (MAP_SHARDS - 1)
     }
 
     // go: Sieve.SetStatusHook L1 [M-LOCK]
@@ -332,8 +348,9 @@ where
 
     // go: Sieve.SetCapacity L1 [M-LOCK]
     pub fn set_capacity(&self, capacity: u64) {
-        let mut s = self.mu.lock();
-        s.capacity = capacity;
+        let mut ev = self.evict_mu.lock();
+        ev.capacity = capacity;
+        self.capacity.store(capacity, Ordering::Release);
         self.hook.load().0.on_update_limit(capacity);
     }
 
@@ -341,93 +358,99 @@ where
     pub fn set_capacity_and_wait_evict(&self, capacity: u64) {
         self.set_capacity(capacity);
         loop {
-            let mut s = self.mu.lock();
-            if s.size <= s.capacity {
+            let mut ev = self.evict_mu.lock();
+            if ev.size <= ev.capacity {
                 break;
             }
             let hook = self.hook.load();
             let mut i = 0;
-            while s.size > s.capacity && i < 10 {
-                let evicted_shard = s.evict(&self.shard_hasher, &*hook.0);
-                self.invalidate_shard(&mut s, evicted_shard);
+            while ev.size > ev.capacity && i < 10 {
+                self.evict_one(&mut ev, &*hook.0);
                 i += 1;
             }
-            self.len.store(s.ll.len, Ordering::Release);
+            self.len.store(ev.ll.len, Ordering::Release);
         }
     }
 
     // go: Sieve.Capacity L1 [M-LOCK]
     pub fn capacity(&self) -> u64 {
-        self.mu.lock().capacity
+        self.capacity.load(Ordering::Acquire)
     }
 
     // go: Sieve.Set L1 [M-LOCK]
     pub fn set(&self, key: K, value: V) {
         let shard = self.shard_of(&key);
-        let mut s = self.mu.lock();
+        let mut ev = self.evict_mu.lock();
 
-        if let Some(e) = s.shards[shard].get_mut(&key) {
-            e.slot = Arc::new(SharedSlot {
+        let existing = self.shards[shard]
+            .map
+            .read()
+            .get(&key)
+            .map(|m| (m.element, m.size));
+        if let Some((element, size)) = existing {
+            let new_meta = Arc::new(EntryMeta {
                 value,
                 visited: AtomicBool::new(true),
+                element,
+                size,
             });
-            self.invalidate_shard(&mut s, shard);
+            ev.ll.node_mut(element).meta = Arc::clone(&new_meta);
+            let mut map = self.shards[shard].map.write();
+            map.insert(key, new_meta);
+            self.shards[shard].invalidate_snap_locked();
             return;
         }
 
         let hook = self.hook.load();
         let mut i = 0;
-        while s.size > s.capacity && i < 10 {
-            let evicted_shard = s.evict(&self.shard_hasher, &*hook.0);
-            self.invalidate_shard(&mut s, evicted_shard);
+        while ev.size > ev.capacity && i < 10 {
+            self.evict_one(&mut ev, &*hook.0);
             i += 1;
         }
 
-        let mut e = Entry {
-            key: key.clone(),
-            slot: Arc::new(SharedSlot {
-                value,
-                visited: AtomicBool::new(false),
-            }),
-            element: 0,
-            size: 0,
-        };
-        s.size += e.size(); // calculate the size first without putting to the list.
-        let size = s.size;
-        hook.0.on_update_size(size);
-        e.element = s.ll.push_front(key.clone());
+        let entry_size = EntryMeta::compute_size(&key, &value);
+        ev.size += entry_size; // calculate the size first without putting to the list.
+        self.size.store(ev.size, Ordering::Release);
+        hook.0.on_update_size(ev.size);
 
-        s.shards[shard].insert(key, e);
-        self.len.store(s.ll.len, Ordering::Release);
-        self.invalidate_shard(&mut s, shard);
+        let idx = ev.ll.alloc_idx();
+        let meta = Arc::new(EntryMeta {
+            value,
+            visited: AtomicBool::new(false),
+            element: idx,
+            size: entry_size,
+        });
+        ev.ll.push_front_at(idx, key.clone(), Arc::clone(&meta));
+        {
+            let mut map = self.shards[shard].map.write();
+            map.insert(key, meta);
+            self.shards[shard].invalidate_snap_locked();
+        }
+        self.len.store(ev.ll.len, Ordering::Release);
     }
 
     // go: Sieve.Get L1 [M-LOCK]
     pub fn get(&self, key: &K) -> Option<V> {
-        // Wait-free fast path via per-shard published read snapshot (zero locks, zero shared
-        // writes on the snapshot guard). Falls back to `mu` only on a shard whose snapshot
-        // was invalidated by a recent write.
-        let shard = self.shard_of(key);
+        let shard = &self.shards[self.shard_of(key)];
         let val = {
-            let snap_guard = self.read_snaps[shard].load();
-            if let Some(snap) = snap_guard.as_ref() {
-                snap.get(key).map(|slot| {
-                    if !slot.visited.load(Ordering::Relaxed) {
-                        slot.visited.store(true, Ordering::Relaxed);
+            let snap_guard = shard.snap.load();
+            if let Some(map) = snap_guard.as_deref() {
+                map.get(key).map(|meta| {
+                    if !meta.visited.load(Ordering::Relaxed) {
+                        meta.visited.store(true, Ordering::Relaxed);
                     }
-                    slot.value.clone()
+                    meta.value.clone()
                 })
             } else {
-                drop(snap_guard);
-                let mut s = self.mu.lock();
-                let hit = s.shards[shard].get(key).map(|e| {
-                    if !e.slot.visited.load(Ordering::Relaxed) {
-                        e.slot.visited.store(true, Ordering::Relaxed);
+                let map = shard.map.read();
+                let res = map.get(key).map(|meta| {
+                    if !meta.visited.load(Ordering::Relaxed) {
+                        meta.visited.store(true, Ordering::Relaxed);
                     }
-                    e.slot.value.clone()
+                    meta.value.clone()
                 });
-                self.maybe_publish_shard(&mut s, shard);
-                hit
+                shard.maybe_publish_snap_locked(&map);
+                res
             }
         };
         let hook = self.hook.load();
@@ -442,22 +465,22 @@ where
     // go: Sieve.Remove L1 [M-LOCK]
     pub fn remove(&self, key: &K) -> bool {
         let shard = self.shard_of(key);
-        let mut s = self.mu.lock();
+        let mut ev = self.evict_mu.lock();
 
-        if let Some(element) = s.shards[shard].get(key).map(|e| e.element) {
+        let element = self.shards[shard].map.read().get(key).map(|m| m.element);
+        if let Some(element) = element {
             // if the element to be removed is the hand,
             // then move the hand to the previous one.
-            if matches!(s.hand, Hand::Node(h) if h == element) {
-                s.hand = match s.ll.prev(element) {
+            if matches!(ev.hand, Hand::Node(h) if h == element) {
+                ev.hand = match ev.ll.prev(element) {
                     Some(p) => Hand::Node(p),
                     None => Hand::None,
                 };
             }
 
             let hook = self.hook.load();
-            s.remove_entry(shard, key, &*hook.0);
-            self.len.store(s.ll.len, Ordering::Release);
-            self.invalidate_shard(&mut s, shard);
+            self.remove_entry(&mut ev, shard, key, &*hook.0);
+            self.len.store(ev.ll.len, Ordering::Release);
             return true;
         }
 
@@ -466,31 +489,33 @@ where
 
     // go: Sieve.Contains L1 [M-LOCK]
     pub fn contains(&self, key: &K) -> bool {
-        let shard = self.shard_of(key);
-        let snap_guard = self.read_snaps[shard].load();
-        if let Some(snap) = snap_guard.as_ref() {
-            return snap.contains_key(key);
+        let shard = &self.shards[self.shard_of(key)];
+        let snap_guard = shard.snap.load();
+        if let Some(map) = snap_guard.as_deref() {
+            return map.contains_key(key);
         }
-        drop(snap_guard);
-        self.mu.lock().shards[shard].contains_key(key)
+        let map = shard.map.read();
+        let res = map.contains_key(key);
+        shard.maybe_publish_snap_locked(&map);
+        res
     }
 
     // go: Sieve.Peek L1 [M-LOCK]
     pub fn peek(&self, key: &K) -> Option<V> {
-        let shard = self.shard_of(key);
-        let snap_guard = self.read_snaps[shard].load();
-        if let Some(snap) = snap_guard.as_ref() {
-            return snap.get(key).map(|slot| slot.value.clone());
+        let shard = &self.shards[self.shard_of(key)];
+        let snap_guard = shard.snap.load();
+        if let Some(map) = snap_guard.as_deref() {
+            return map.get(key).map(|meta| meta.value.clone());
         }
-        drop(snap_guard);
-        self.mu.lock().shards[shard]
-            .get(key)
-            .map(|e| e.slot.value.clone())
+        let map = shard.map.read();
+        let res = map.get(key).map(|meta| meta.value.clone());
+        shard.maybe_publish_snap_locked(&map);
+        res
     }
 
     // go: Sieve.Size L1 [M-LOCK]
     pub fn size(&self) -> u64 {
-        self.mu.lock().size
+        self.size.load(Ordering::Acquire)
     }
 
     // go: Sieve.Len L1 [M-LOCK]
@@ -506,24 +531,35 @@ where
 
     // go: Sieve.Purge L1 [M-LOCK]
     pub fn purge(&self) {
-        let mut s = self.mu.lock();
+        let mut ev = self.evict_mu.lock();
 
         // Go's hand keeps pointing at its (now removed) element.
-        if let Hand::Node(h) = s.hand {
-            let key = s.ll.key(h).clone();
-            s.hand = Hand::Stale(key);
+        if let Hand::Node(h) = ev.hand {
+            let key = ev.ll.key(h).clone();
+            ev.hand = Hand::Stale(key);
         }
         let hook = self.hook.load();
-        for shard in 0..SNAP_SHARDS {
-            let keys: Vec<K> = s.shards[shard].keys().cloned().collect();
-            for k in &keys {
-                s.remove_entry(shard, k, &*hook.0);
+        for shard in 0..MAP_SHARDS {
+            let drained: Vec<Arc<EntryMeta<V>>> = {
+                let mut map = self.shards[shard].map.write();
+                self.shards[shard].invalidate_snap_locked();
+                if map.is_empty() {
+                    continue;
+                }
+                map.drain().map(|(_, m)| m).collect()
+            };
+            for meta in drained {
+                if ev.ll.nodes.get(meta.element).is_some_and(Option::is_some) {
+                    ev.ll.remove(meta.element);
+                }
+                ev.size -= meta.size;
+                self.size.store(ev.size, Ordering::Release);
+                hook.0.on_update_size(ev.size);
             }
         }
 
-        s.ll.init();
+        ev.ll.init();
         self.len.store(0, Ordering::Release);
-        self.invalidate_all_shards(&mut s);
     }
 
     /// Close purges the cache (Go also cancels the unused context).
@@ -531,72 +567,77 @@ where
     pub fn close(&self) {
         self.purge();
     }
-}
 
-impl<K, V> Inner<K, V>
-where
-    K: Eq + Hash + Clone + SieveSize,
-    V: Clone + SieveSize,
-{
     // go: Sieve.removeEntry L1
-    fn remove_entry(&mut self, shard: usize, key: &K, hook: &dyn SieveStatusHook) {
-        let Some(mut e) = self.shards[shard].remove(key) else {
+    fn remove_entry(
+        &self,
+        ev: &mut EvictState<K, V>,
+        shard: usize,
+        key: &K,
+        hook: &dyn SieveStatusHook,
+    ) {
+        let removed = {
+            let mut map = self.shards[shard].map.write();
+            let r = map.remove(key);
+            if r.is_some() {
+                self.shards[shard].invalidate_snap_locked();
+            }
+            r
+        };
+        let Some(meta) = removed else {
             return;
         };
-        if self.ll.nodes.get(e.element).is_some_and(Option::is_some) {
-            self.ll.remove(e.element);
+        if ev.ll.nodes.get(meta.element).is_some_and(Option::is_some) {
+            ev.ll.remove(meta.element);
         }
-        self.size -= e.size();
-        hook.on_update_size(self.size);
+        ev.size -= meta.size;
+        self.size.store(ev.size, Ordering::Release);
+        hook.on_update_size(ev.size);
     }
 
     // go: Sieve.evict L1
-    fn evict(&mut self, shard_hasher: &RandomState, hook: &dyn SieveStatusHook) -> usize {
+    fn evict_one(&self, ev: &mut EvictState<K, V>, hook: &dyn SieveStatusHook) {
         // if o is nil, then assign it to the tail element in the list
-        let (mut o, mut key) = match &self.hand {
-            Hand::Node(h) => (Some(*h), self.ll.key(*h).clone()),
-            Hand::Stale(k) => (None, k.clone()),
+        let (mut o, mut key, mut meta) = match &ev.hand {
+            Hand::Node(h) => {
+                let n = ev.ll.node(*h);
+                (Some(*h), n.key.clone(), Arc::clone(&n.meta))
+            }
+            Hand::Stale(k) => {
+                let shard = self.shard_of(k);
+                let found = self.shards[shard].map.read().get(k).map(Arc::clone);
+                let Some(m) = found else {
+                    panic!("sieve: evicting non-existent element");
+                };
+                (None, k.clone(), m)
+            }
             Hand::None => {
-                let b = self.ll.back.expect("sieve: evicting from an empty list");
-                (Some(b), self.ll.key(b).clone())
+                let b = ev.ll.back.expect("sieve: evicting from an empty list");
+                let n = ev.ll.node(b);
+                (Some(b), n.key.clone(), Arc::clone(&n.meta))
             }
         };
 
-        let mut shard = (shard_hasher.hash_one(&key) as usize) & (SNAP_SHARDS - 1);
-        if !self.shards[shard].contains_key(&key) {
-            panic!("sieve: evicting non-existent element");
-        }
-
-        while self.shards[shard][&key]
-            .slot
-            .visited
-            .load(Ordering::Relaxed)
-        {
-            self.shards[shard][&key]
-                .slot
-                .visited
-                .store(false, Ordering::Relaxed);
+        while meta.visited.load(Ordering::Relaxed) {
+            meta.visited.store(false, Ordering::Relaxed);
             // A stale (purged) element's Prev() is nil.
-            o = match o.and_then(|x| self.ll.prev(x)) {
+            o = match o.and_then(|x| ev.ll.prev(x)) {
                 Some(p) => Some(p),
-                None => self.ll.back,
+                None => ev.ll.back,
             };
             let x = o.expect("sieve: evicting from an empty list");
-            key = self.ll.key(x).clone();
-            shard = (shard_hasher.hash_one(&key) as usize) & (SNAP_SHARDS - 1);
-
-            if !self.shards[shard].contains_key(&key) {
-                panic!("sieve: evicting non-existent element");
-            }
+            let n = ev.ll.node(x);
+            key = n.key.clone();
+            meta = Arc::clone(&n.meta);
         }
 
-        self.hand = match o.and_then(|x| self.ll.prev(x)) {
+        ev.hand = match o.and_then(|x| ev.ll.prev(x)) {
             Some(p) => Hand::Node(p),
             None => Hand::None,
         };
-        self.remove_entry(shard, &key, hook);
+        let shard = self.shard_of(&key);
+        self.remove_entry(ev, shard, &key, hook);
         hook.on_evict();
-        shard
     }
 }
 
@@ -608,59 +649,95 @@ mod tests {
     const MB: u64 = 1024 * 1024;
 
     fn entry_size() -> u64 {
-        (std::mem::size_of::<Entry<i64, i64>>() + std::mem::size_of::<SharedSlot<i64>>()) as u64
+        (std::mem::size_of::<EntryMeta<i64>>() + std::mem::size_of::<Node<i64, i64>>()) as u64
     }
 
     #[test]
-    fn d161_sieve_read_snap_invalidation_linearizability() {
+    fn s3_sieve_sharded_linearizability_and_beyond_262k() {
         let cache = new_sieve::<i64, i64>(10 * MB);
         cache.set(1, 100);
         // Find a second key that hashes to a different shard to verify shard isolation.
         let s1 = cache.shard_of(&1);
-        let other_key = (2..10_000i64).find(|k| cache.shard_of(k) != s1).unwrap();
+        let other_key = (2..100_000i64).find(|k| cache.shard_of(k) != s1).unwrap();
         let s2 = cache.shard_of(&other_key);
+        assert_ne!(s1, s2);
         cache.set(other_key, 200);
 
-        // Trigger wait-free shard snapshot publication for key 1.
-        for _ in 0..4 {
-            assert_eq!(cache.get(&1), Some(100));
-        }
-        assert!(cache.read_snaps[s1].load().is_some());
+        assert_eq!(cache.get(&1), Some(100));
         assert!(cache.contains(&1));
         assert_eq!(cache.peek(&other_key), Some(200));
         assert_eq!(cache.len(), 2);
 
-        // Writing to a different shard must NOT invalidate key 1's shard snapshot.
+        // Warm shard s1 past SNAP_PUBLISH_READS to verify lazy wait-free snapshot publication,
+        // then verify Set/Remove/Purge invalidate it immediately with linearizable visibility.
+        for _ in 0..=SNAP_PUBLISH_READS {
+            assert_eq!(cache.get(&1), Some(100));
+        }
+        assert!(cache.shards[s1].has_snap.load(Ordering::Acquire));
+
+        // Overwriting another shard leaves shard s1's snapshot intact.
         cache.set(other_key, 201);
-        assert!(cache.read_snaps[s1].load().is_some());
+        assert!(cache.shards[s1].has_snap.load(Ordering::Acquire));
+        assert_eq!(cache.get(&1), Some(100));
         assert_eq!(cache.peek(&other_key), Some(201));
 
-        // Overwrite existing key must invalidate its shard snapshot immediately.
+        // Overwrite existing key invalidates shard s1's snapshot and is immediately visible.
+        let sz_before = cache.size();
         cache.set(1, 101);
-        assert!(cache.read_snaps[s1].load().is_none());
+        assert!(!cache.shards[s1].has_snap.load(Ordering::Acquire));
+        assert_eq!(cache.size(), sz_before);
+        assert_eq!(cache.len(), 2);
         assert_eq!(cache.get(&1), Some(101));
         assert_eq!(cache.peek(&1), Some(101));
 
-        // Re-publish, then remove must invalidate immediately.
-        for _ in 0..4 {
+        // Re-publish snapshot on s1, then verify Remove invalidates it immediately.
+        for _ in 0..=SNAP_PUBLISH_READS {
             assert_eq!(cache.get(&1), Some(101));
         }
-        assert!(cache.read_snaps[s1].load().is_some());
+        assert!(cache.shards[s1].has_snap.load(Ordering::Acquire));
         assert!(cache.remove(&1));
-        assert!(cache.read_snaps[s1].load().is_none());
+        assert!(!cache.shards[s1].has_snap.load(Ordering::Acquire));
         assert_eq!(cache.get(&1), None);
         assert!(!cache.contains(&1));
+        assert_eq!(cache.len(), 1);
 
-        // Re-publish other shard, then purge must invalidate all shards immediately.
-        for _ in 0..4 {
+        // Re-publish snapshot on s2, then verify Purge invalidates it immediately.
+        for _ in 0..=SNAP_PUBLISH_READS {
             assert_eq!(cache.get(&other_key), Some(201));
         }
-        assert!(cache.read_snaps[s2].load().is_some());
+        assert!(cache.shards[s2].has_snap.load(Ordering::Acquire));
         cache.purge();
-        assert!(cache.read_snaps[s2].load().is_none());
+        assert!(!cache.shards[s2].has_snap.load(Ordering::Acquire));
         assert_eq!(cache.get(&other_key), None);
         assert_eq!(cache.len(), 0);
+        assert_eq!(cache.size(), 0);
         cache.close();
+
+        // Populate beyond the old 64 * 4096 = 262,144 snapshot cliff: every shard stays bounded
+        // and bypasses snapshots (> SNAP_MAX_SHARD_ENTRIES per shard -> 0 snapshot memory).
+        let big = new_sieve::<i64, i64>(1 << 40);
+        let total = 275_000i64;
+        for k in 0..total {
+            big.set(k, k * 3);
+        }
+        assert_eq!(big.len(), total as usize);
+        let max_shard = big.shards.iter().map(|s| s.map.read().len()).max().unwrap();
+        assert!(
+            max_shard < 1_024,
+            "1024-shard distribution should stay well below 1024 entries/shard at 275k (got {max_shard})"
+        );
+        for probe in [0, 1, 123_456, 262_144, 274_999] {
+            for _ in 0..=SNAP_PUBLISH_READS {
+                assert_eq!(big.get(&probe), Some(probe * 3));
+            }
+            assert!(
+                !big.shards[big.shard_of(&probe)]
+                    .has_snap
+                    .load(Ordering::Acquire),
+                "shards above SNAP_MAX_SHARD_ENTRIES must not allocate snapshot copies"
+            );
+        }
+        big.close();
     }
 
     #[test]
@@ -807,8 +884,8 @@ mod tests {
                 8
             }
         }
-        let arc_entry_size = (std::mem::size_of::<Entry<i64, ArcVal>>()
-            + std::mem::size_of::<SharedSlot<ArcVal>>()) as u64
+        let arc_entry_size = (std::mem::size_of::<EntryMeta<ArcVal>>()
+            + std::mem::size_of::<Node<i64, ArcVal>>()) as u64
             + 8;
         let cache = Arc::new(new_sieve::<i64, ArcVal>(64 * arc_entry_size));
         cache.set_status_hook(Box::new(ArcHook(Arc::clone(&hook_stats))));

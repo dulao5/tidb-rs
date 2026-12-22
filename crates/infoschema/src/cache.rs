@@ -465,7 +465,24 @@ impl InfoCache {
             }
         };
         let start = Instant::now();
-        let (deleted, total) = self.data.gc_old_version(version);
+        // S3 (part2-560-spec.md §5.2): drain excess post-full-reload tombstones across bounded
+        // cooperative rounds, yielding between full 1,024-item rounds so foreground queries stay
+        // responsive without waiting for hundreds of future DDLs to reclaim memory.
+        const GC_ROUND_LIMIT: usize = 1024;
+        const MAX_GC_ROUNDS_PER_TRIGGER: usize = 64;
+        let mut deleted = 0usize;
+        let mut total = 0i64;
+        for round in 0..MAX_GC_ROUNDS_PER_TRIGGER {
+            let (round_deleted, round_total) = self.data.gc_old_version(version);
+            deleted += round_deleted;
+            total = round_total;
+            if round_deleted < GC_ROUND_LIMIT {
+                break;
+            }
+            if round + 1 < MAX_GC_ROUNDS_PER_TRIGGER {
+                tokio::task::yield_now().await;
+            }
+        }
         tidb_base::log_info!(
             "GC compact old schema version",
             "current version" => current_version,

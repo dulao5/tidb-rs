@@ -108,6 +108,40 @@ pub struct TableCommon {
 }
 
 impl TableCommon {
+    /// Recomputes [`Self::mem_size`] including `TableInfo`, `TableCommon`, all column/index
+    /// caches, `Column` / `IndexImpl` wrappers, `Arc` control blocks, and key prefix buffers
+    /// (D06.3 part2-560-spec.md §5.1).
+    // glue: A3 (accurate TableCommon heap size accounting for SIEVE capacity enforcement)
+    pub(crate) fn refresh_mem_size(&mut self) {
+        use std::mem::size_of;
+        const ARC_OVERHEAD: usize = 16;
+
+        let mut n = table::table_info_mem_size(&self.meta) as usize
+            + size_of::<TableCommon>()
+            + ARC_OVERHEAD
+            + self.columns.capacity() * size_of::<ColumnRef>()
+            + self.public_columns.capacity() * size_of::<ColumnRef>()
+            + self.visible_columns.capacity() * size_of::<ColumnRef>()
+            + self.hidden_columns.capacity() * size_of::<ColumnRef>()
+            + self.writable_columns.capacity() * size_of::<ColumnRef>()
+            + self.full_hidden_cols_and_visible_columns.capacity() * size_of::<ColumnRef>()
+            + self.indices.capacity() * size_of::<IndexRef>()
+            + self.columns.len() * (size_of::<table::Column>() + ARC_OVERHEAD)
+            + self.indices.len() * (size_of::<index::IndexImpl>() + ARC_OVERHEAD)
+            + self.record_prefix.0.capacity()
+            + self.index_prefix.0.capacity();
+        // Account for per-column expression closures if present.
+        for col in &self.columns {
+            if col.generated_expr.is_some() {
+                n += 48;
+            }
+            if col.default_expr.is_some() {
+                n += 48;
+            }
+        }
+        self.mem_size = n as u64;
+    }
+
     /// ResetColumnsCache implements testingKnob interface.
     ///
     /// The writable constraints are not built (check constraints are the write path).
@@ -433,6 +467,7 @@ fn init_table_common(
     };
     let _ = t.table_id;
     t.reset_columns_cache();
+    t.refresh_mem_size();
     t
 }
 
@@ -462,6 +497,7 @@ pub(crate) fn init_table_indices_with_slice(
         let idx = index::new_index(t.physical_table_id, &tbl_info, Arc::clone(idx_info))?;
         t.indices.push(idx);
     }
+    t.refresh_mem_size();
     Ok(())
 }
 
