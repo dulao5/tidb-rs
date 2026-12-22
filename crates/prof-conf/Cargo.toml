@@ -1,0 +1,11 @@
+[package]
+name = "tidb-prof-conf"
+version = "0.0.0"
+description = "Isolated _rjem_malloc_conf symbol export for tikv-jemallocator heap profiling (D03.2 S4a)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
