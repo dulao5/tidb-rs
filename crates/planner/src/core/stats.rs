@@ -156,8 +156,14 @@ pub fn derive_stats4_data_source(
         ds.base.plan.set_stats(Some(Arc::clone(&stats)));
         return Ok(stats);
     }
-    // EnableOptimizerDebugTrace: physicalOptimize returns the boundary of the debug trace
-    // (D02.2, only PLAN REPLAYER switches it on) before the statistics derivation.
+    let _trace_guard = if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
+        Some(tidb_sessionctx::debugtrace::enter_context_common(
+            ctx.vars.stmt_ctx(),
+            "github.com/pingcap/tidb/pkg/planner/core.deriveStats4DataSource",
+        ))
+    } else {
+        None
+    };
     for i in 0..ds.pushed_down_conds.len() {
         let e = push_down_not_expr(ctx, &ds.pushed_down_conds[i]);
         ds.pushed_down_conds[i] = eliminate_no_precision_loss_cast(&*ctx.expr_ctx, &e)
@@ -190,7 +196,9 @@ pub fn derive_stats4_data_source(
     // we should renew ds.PossibleAccessPath to AllPossibleAccessPath once a new DS is generated.
     crate::core::indexmerge_path::generate_index_merge_path(ds, ctx)?;
 
-    // ds.SCtx().GetSessionVars().StmtCtx.EnableOptimizerDebugTrace: returned above.
+    if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
+        crate::core::debugtrace::debug_trace_access_paths(ctx, &ds.possible_access_paths);
+    }
     let total = ds.tbl_col_hists.as_ref().map_or(0, |h| h.realtime_count) as f64;
     let (min_selectivity, index_force) =
         get_general_attributes_from_paths(&ds.possible_access_paths, total);
@@ -210,7 +218,14 @@ pub fn fill_index_path(
     path: &mut AccessPath,
     conds: &[ExprRef],
 ) -> Result<(), Error> {
-    // EnableOptimizerDebugTrace is checked by deriveStats4DataSource.
+    let _trace_guard = if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
+        Some(tidb_sessionctx::debugtrace::enter_context_common(
+            ctx.vars.stmt_ctx(),
+            "github.com/pingcap/tidb/pkg/planner/core.fillIndexPath",
+        ))
+    } else {
+        None
+    };
     path.ranges = full_range();
     path.count_after_access = statistic_table(ds).realtime_count as f64;
     let index = Arc::clone(path.index.as_ref().expect("an index path"));
@@ -268,6 +283,14 @@ pub fn derive_index_path_stats(
     path: &mut AccessPath,
     is_im: bool,
 ) -> Result<(), Error> {
+    let _trace_guard = if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
+        Some(tidb_sessionctx::debugtrace::enter_context_common(
+            ctx.vars.stmt_ctx(),
+            "github.com/pingcap/tidb/pkg/planner/core.deriveIndexPathStats",
+        ))
+    } else {
+        None
+    };
     let stats_tbl = statistic_table(ds);
     if path.eq_or_in_cond_count == path.access_conds.len() as isize {
         let (accesses, remained) =
@@ -341,6 +364,14 @@ pub fn derive_table_path_stats(
     conds: &[ExprRef],
     is_im: bool,
 ) -> Result<(), Error> {
+    let _trace_guard = if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
+        Some(tidb_sessionctx::debugtrace::enter_context_common(
+            ctx.vars.stmt_ctx(),
+            "github.com/pingcap/tidb/pkg/planner/core.deriveTablePathStats",
+        ))
+    } else {
+        None
+    };
     if path.is_common_handle_path {
         return derive_common_handle_table_path_stats(ds, ctx, path, conds, is_im);
     }
@@ -728,6 +759,14 @@ pub fn derive_stats_by_filter(
     conds: &[ExprRef],
     filled_paths: &[AccessPath],
 ) -> Result<StatsInfo, Error> {
+    let _trace_guard = if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
+        Some(tidb_sessionctx::debugtrace::enter_context_common(
+            ctx.vars.stmt_ctx(),
+            "github.com/pingcap/tidb/pkg/planner/core.deriveStatsByFilter",
+        ))
+    } else {
+        None
+    };
     let coll = table_hist_coll(ds);
     let selectivity = match cardinality::selectivity::selectivity(ctx, &coll, conds, filled_paths) {
         Ok((s, _)) => s,
@@ -757,6 +796,14 @@ fn derive_path_stats_and_try_heuristics(
     ctx: &PlanCtx<'_>,
     aliases: &PathAliases,
 ) -> Result<(), Error> {
+    let _trace_guard = if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
+        Some(tidb_sessionctx::debugtrace::enter_context_common(
+            ctx.vars.stmt_ctx(),
+            "github.com/pingcap/tidb/pkg/planner/core.derivePathStatsAndTryHeuristics",
+        ))
+    } else {
+        None
+    };
     let mut unique_idxs_with_double_scan: Vec<usize> =
         Vec::with_capacity(ds.all_possible_access_paths.len());
     let mut single_scan_idxs: Vec<usize> = Vec::with_capacity(ds.all_possible_access_paths.len());

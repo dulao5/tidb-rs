@@ -17,9 +17,13 @@ use tidb_base::gostd::time::utc;
 use tidb_chunk::Row;
 use tidb_expression::Column;
 use tidb_kv::key::Key;
+use tidb_sessionctx::debugtrace::{TraceValue, enter_context_common, record_named_values};
 use tidb_sessionctx::ranger::types::Range;
 use tidb_sessionctx::stmtctx::StatementContext;
-use tidb_statistics::cmsketch::{TopN, top_n_between_count, top_n_num};
+use tidb_statistics::cmsketch::{
+    TopN, top_n_between_count_with_trace, top_n_num, top_n_total_count,
+};
+use tidb_statistics::debugtrace::debug_trace_buckets;
 use tidb_statistics::scalar::enum_range_values;
 use tidb_statistics::{
     Column as StatsColumn, HistColl, Histogram, Index, Version1, Version2, column_stats_is_invalid,
@@ -37,7 +41,11 @@ use super::selectivity::{
     get_equal_cond_selectivity, is_last_bucket_end_value_underrepresented,
     out_of_range_eq_selectivity, outOfRangeBetweenRate,
 };
-use super::trace::{StatsItem, ce_trace_range, check_no_trace, record_used_item_stats_status};
+use super::trace::{
+    DebugTraceAddRowCountType, StatsItem, ce_trace_range, debug_trace_end_estimate_range,
+    debug_trace_get_row_count_input, debug_trace_start_estimate_range,
+    record_used_item_stats_status,
+};
 use crate::PlanCtx;
 use crate::core::cost::ToleranceFactor;
 use crate::util::fixcontrol::{self, Fix47400};
@@ -57,84 +65,132 @@ pub fn get_row_count_by_index_ranges(
     index_ranges: &[Range],
     idx_cols: &[Arc<Column>],
 ) -> Result<f64, Error> {
-    check_no_trace(sctx)?;
     let vars = &*sctx.vars;
     let sc = vars.stmt_ctx();
-    let idx = coll.get_idx(idx_id).map(Arc::as_ref);
-    let col_names: Vec<String> = if sc.enable_optimizer_ce_trace {
-        idx.and_then(|i| i.info.as_ref())
-            .and_then(|info| info.columns.as_ref())
-            .map(|cols| cols.iter().map(|c| c.name.o.clone()).collect())
-            .unwrap_or_default()
+    let debug_trace = sc.enable_optimizer_debug_trace;
+    let _trace_guard = if debug_trace {
+        let g = enter_context_common(
+            sc,
+            "github.com/pingcap/tidb/pkg/planner/cardinality.GetRowCountByIndexRanges",
+        );
+        debug_trace_get_row_count_input(sctx, idx_id, index_ranges);
+        Some(g)
     } else {
-        Vec::new()
+        None
     };
-    record_used_item_stats_status(sctx, StatsItem::Index(idx), coll.physical_id, idx_id);
-    // Fast-path: a full-range scan over a non-MV index returns exactly RealtimeCount
-    // regardless of histogram availability, so we can short-circuit before
-    // IndexStatsIsInvalid — which would otherwise queue an unnecessary async
-    // histogram load whenever the index stats are not fully loaded.
-    if let Some(idx) = idx
-        && can_skip_index_estimation(idx, index_ranges)
-    {
-        let (realtime_cnt, _) = coll.get_scaled_realtime_and_modify_cnt(Some(idx));
-        return Ok(realtime_cnt as f64);
-    }
-    if index_stats_is_invalid(vars, idx, coll, idx_id) {
-        let mut cols_len: isize = -1;
-        if let Some(idx) = idx
-            && idx.info.as_ref().expect("Index.Info").unique
+    let mut name = String::new();
+    let res = (|| -> Result<f64, Error> {
+        let idx = coll.get_idx(idx_id).map(Arc::as_ref);
+        if let Some(i) = idx
+            && let Some(info) = i.info.as_ref()
         {
-            cols_len = idx
-                .info
-                .as_ref()
-                .expect("Index.Info")
-                .columns
-                .as_ref()
-                .map_or(0, Vec::len) as isize;
+            name = info.name.o.clone();
         }
-        let result = get_pseudo_row_count_by_index_ranges(
-            &sc.type_ctx(),
-            index_ranges,
-            coll.realtime_count as f64,
-            cols_len,
-        )?;
-        if sc.enable_optimizer_ce_trace && idx.is_some() {
+        let col_names: Vec<String> = if sc.enable_optimizer_ce_trace {
+            idx.and_then(|i| i.info.as_ref())
+                .and_then(|info| info.columns.as_ref())
+                .map(|cols| cols.iter().map(|c| c.name.o.clone()).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        record_used_item_stats_status(sctx, StatsItem::Index(idx), coll.physical_id, idx_id);
+        // Fast-path: a full-range scan over a non-MV index returns exactly RealtimeCount
+        // regardless of histogram availability, so we can short-circuit before
+        // IndexStatsIsInvalid — which would otherwise queue an unnecessary async
+        // histogram load whenever the index stats are not fully loaded.
+        if let Some(idx) = idx
+            && can_skip_index_estimation(idx, index_ranges)
+        {
+            let (realtime_cnt, _) = coll.get_scaled_realtime_and_modify_cnt(Some(idx));
+            return Ok(realtime_cnt as f64);
+        }
+        if index_stats_is_invalid(vars, idx, coll, idx_id) {
+            let mut cols_len: isize = -1;
+            if let Some(idx) = idx
+                && idx.info.as_ref().expect("Index.Info").unique
+            {
+                cols_len = idx
+                    .info
+                    .as_ref()
+                    .expect("Index.Info")
+                    .columns
+                    .as_ref()
+                    .map_or(0, Vec::len) as isize;
+            }
+            let result = get_pseudo_row_count_by_index_ranges(
+                &sc.type_ctx(),
+                index_ranges,
+                coll.realtime_count as f64,
+                cols_len,
+            )?;
+            if sc.enable_optimizer_ce_trace && idx.is_some() {
+                ce_trace_range(
+                    sctx,
+                    coll.physical_id,
+                    &col_names,
+                    index_ranges,
+                    "Index Stats-Pseudo",
+                    result as u64,
+                );
+            }
+            return Ok(result);
+        }
+        let idx = idx.expect("valid index stats");
+        let (realtime_cnt, modify_count) = coll.get_scaled_realtime_and_modify_cnt(Some(idx));
+        if debug_trace {
+            record_named_values(
+                sc,
+                vec![
+                    (
+                        "Histogram NotNull Count",
+                        TraceValue::float(idx.histogram.not_null_count()),
+                    ),
+                    (
+                        "TopN total count",
+                        TraceValue::uint(top_n_total_count(idx.top_n.as_deref())),
+                    ),
+                    (
+                        "Increase Factor",
+                        TraceValue::float(idx.get_increase_factor(realtime_cnt)),
+                    ),
+                ],
+            );
+        }
+        let res = if idx.cm_sketch.is_some() && idx.stats_ver == Version1 {
+            get_index_row_count_for_stats_v1(sctx, coll, idx_id, index_ranges)
+        } else {
+            get_index_row_count_for_stats_v2(
+                sctx,
+                idx,
+                Some(coll),
+                index_ranges,
+                idx_cols,
+                realtime_cnt,
+                modify_count,
+            )
+        };
+        if sc.enable_optimizer_ce_trace {
+            let cnt = res.as_ref().copied().unwrap_or(0.0);
             ce_trace_range(
                 sctx,
                 coll.physical_id,
                 &col_names,
                 index_ranges,
-                "Index Stats-Pseudo",
-                result as u64,
+                "Index Stats",
+                cnt as u64,
             );
         }
-        return Ok(result);
-    }
-    let idx = idx.expect("valid index stats");
-    let (realtime_cnt, modify_count) = coll.get_scaled_realtime_and_modify_cnt(Some(idx));
-    let res = if idx.cm_sketch.is_some() && idx.stats_ver == Version1 {
-        get_index_row_count_for_stats_v1(sctx, coll, idx_id, index_ranges)
-    } else {
-        get_index_row_count_for_stats_v2(
-            sctx,
-            idx,
-            Some(coll),
-            index_ranges,
-            idx_cols,
-            realtime_cnt,
-            modify_count,
-        )
-    };
-    if sc.enable_optimizer_ce_trace {
-        let cnt = res.as_ref().copied().unwrap_or(0.0);
-        ce_trace_range(
-            sctx,
-            coll.physical_id,
-            &col_names,
-            index_ranges,
-            "Index Stats",
-            cnt as u64,
+        res
+    })();
+    if debug_trace {
+        let result_val = res.as_ref().copied().unwrap_or(0.0);
+        record_named_values(
+            sc,
+            vec![
+                ("Name", TraceValue::string(name)),
+                ("Result", TraceValue::float(result_val)),
+            ],
         );
     }
     res
@@ -149,9 +205,21 @@ fn get_index_row_count_for_stats_v1(
     index_ranges: &[Range],
 ) -> Result<f64, Error> {
     let sc = sctx.vars.stmt_ctx();
+    let debug_trace = sc.enable_optimizer_debug_trace;
+    let _trace_guard = if debug_trace {
+        Some(enter_context_common(
+            sc,
+            "github.com/pingcap/tidb/pkg/planner/cardinality.getIndexRowCountForStatsV1",
+        ))
+    } else {
+        None
+    };
     let idx = coll.get_idx(idx_id).expect("valid index stats");
     let mut total_count: f64 = 0.0;
     for ran in index_ranges {
+        if debug_trace {
+            debug_trace_start_estimate_range(sctx, ran, None, None, total_count);
+        }
         let mut range_position = get_ordinal_of_range_cond(sc, ran);
         let mut range_vals: Option<Vec<Datum>> = None;
         // Try to enum the last range values.
@@ -181,6 +249,9 @@ fn get_index_row_count_for_stats_v1(
                 modify_count,
             )
             .map_err(trace)?;
+            if debug_trace {
+                debug_trace_end_estimate_range(sctx, count, DebugTraceAddRowCountType::Range);
+            }
             total_count += count;
             continue;
         }
@@ -255,8 +326,16 @@ fn get_index_row_count_for_stats_v1(
             .map_err(trace)?;
             selectivity = selectivity * count / idx.total_row_count();
         }
+        let idx_total = idx.total_row_count();
+        if debug_trace {
+            debug_trace_end_estimate_range(
+                sctx,
+                selectivity * idx_total,
+                DebugTraceAddRowCountType::Range,
+            );
+        }
         // [M-FMA] row_count_index.go:211: count := selectivity * idx.TotalRowCount(); totalCount += count
-        total_count = super::madd(total_count, selectivity, idx.total_row_count());
+        total_count = super::madd(total_count, selectivity, idx_total);
     }
     if total_count > idx.total_row_count() {
         total_count = idx.total_row_count();
@@ -294,6 +373,15 @@ fn get_index_row_count_for_stats_v2(
     modify_count: i64,
 ) -> Result<f64, Error> {
     let sc = sctx.vars.stmt_ctx();
+    let debug_trace = sc.enable_optimizer_debug_trace;
+    let _trace_guard = if debug_trace {
+        Some(enter_context_common(
+            sc,
+            "github.com/pingcap/tidb/pkg/planner/cardinality.getIndexRowCountForStatsV2",
+        ))
+    } else {
+        None
+    };
     let mut total_count: f64 = 0.0;
     let idx_info = idx.info.as_ref().expect("Index.Info");
     let idx_info_cols_len = idx_info.columns.as_ref().map_or(0, Vec::len);
@@ -310,11 +398,21 @@ fn get_index_row_count_for_stats_v2(
         if let Err(e) = err {
             sc.handle_error(e)?;
         }
+        if debug_trace {
+            debug_trace_start_estimate_range(sctx, index_range, Some(&lb), Some(&rb), total_count);
+        }
         let full_len = index_range.low_val.len() == index_range.high_val.len()
             && index_range.low_val.len() == idx_info_cols_len;
         if lb == rb {
             // case 1: it's a point
             if index_range.low_exclude || index_range.high_exclude {
+                if debug_trace {
+                    debug_trace_end_estimate_range(
+                        sctx,
+                        0.0,
+                        DebugTraceAddRowCountType::Impossible,
+                    );
+                }
                 continue;
             }
             if full_len {
@@ -322,20 +420,38 @@ fn get_index_row_count_for_stats_v2(
                 if idx_info.unique {
                     if !index_range.is_only_null() {
                         total_count += 1.0;
+                        if debug_trace {
+                            debug_trace_end_estimate_range(
+                                sctx,
+                                1.0,
+                                DebugTraceAddRowCountType::UniquePoint,
+                            );
+                        }
                         continue;
                     }
                     // Upstream Go v8.5.8 bug kept (#644): row_count_index.go:275 assigns `=` instead
                     // of `+=`, overwriting any totalCount accumulated from earlier indexRanges.
                     total_count = idx.histogram.null_count as f64;
+                    if debug_trace {
+                        debug_trace_end_estimate_range(
+                            sctx,
+                            idx.histogram.null_count as f64,
+                            DebugTraceAddRowCountType::UniquePoint,
+                        );
+                    }
                     continue;
                 }
                 count = equal_row_count_on_index(sctx, idx, &lb, realtime_row_count, modify_count);
+                let factor = idx.get_increase_factor(realtime_row_count);
+                if debug_trace {
+                    debug_trace_end_estimate_range(
+                        sctx,
+                        count * factor,
+                        DebugTraceAddRowCountType::Point,
+                    );
+                }
                 // [M-FMA] row_count_index.go:287: count *= factor; totalCount += count
-                total_count = super::madd(
-                    total_count,
-                    count,
-                    idx.get_increase_factor(realtime_row_count),
-                );
+                total_count = super::madd(total_count, count, factor);
                 continue;
             }
         }
@@ -370,8 +486,15 @@ fn get_index_row_count_for_stats_v2(
                 let mut upper_limit = exp_backoff_cnt;
                 // Use the multi-column stats to calculate the max possible row count of [l, r)
                 if !idx.histogram.is_empty() {
-                    let (_, lower_bkt, _, _) = idx.histogram.locate_bucket(&l);
-                    let (_, upper_bkt, _, _) = idx.histogram.locate_bucket(&r);
+                    let (_, lower_bkt, _, _) = idx.histogram.locate_bucket_with_trace(Some(sc), &l);
+                    let (_, upper_bkt, _, _) = idx.histogram.locate_bucket_with_trace(Some(sc), &r);
+                    if debug_trace {
+                        debug_trace_buckets(
+                            sc,
+                            &idx.histogram,
+                            &[lower_bkt as isize - 1, upper_bkt as isize],
+                        );
+                    }
                     // Use Count of the Bucket before l as the lower bound.
                     let pre_count = if lower_bkt > 0 {
                         idx.histogram.buckets[lower_bkt - 1].count as f64
@@ -381,7 +504,9 @@ fn get_index_row_count_for_stats_v2(
                     // Use Count of the Bucket where r exists as the upper bound.
                     let upper_cnt = idx.histogram.buckets[upper_bkt].count as f64;
                     upper_limit = upper_cnt - pre_count;
-                    upper_limit += top_n_between_count(idx.top_n.as_deref(), &lb, &rb) as f64;
+                    upper_limit +=
+                        top_n_between_count_with_trace(idx.top_n.as_deref(), Some(sc), &lb, &rb)
+                            as f64;
                 }
 
                 if exp_backoff_cnt > upper_limit {
@@ -391,7 +516,7 @@ fn get_index_row_count_for_stats_v2(
             }
         }
         if !exp_backoff_success {
-            count += between_row_count_on_index(idx, &l, &r);
+            count += between_row_count_on_index(Some(sctx), idx, &l, &r);
         }
 
         // If the current table row count has changed, we should scale the row count accordingly.
@@ -463,6 +588,9 @@ fn get_index_row_count_for_stats_v2(
             }
         }
 
+        if debug_trace {
+            debug_trace_end_estimate_range(sctx, count, DebugTraceAddRowCountType::Range);
+        }
         total_count += count;
     }
     let allow_zero_est = fixcontrol::get_bool_with_default(
@@ -579,62 +707,86 @@ pub(crate) fn estimate_row_count_with_uniform_distribution(
 /// equalRowCountOnIndex estimates the row count by a slice of Range and a Datum.
 // go: equalRowCountOnIndex L1 [M-F2I]
 fn equal_row_count_on_index(
-    _sctx: &PlanCtx<'_>,
+    sctx: &PlanCtx<'_>,
     idx: &Index,
     b: &[u8],
     realtime_row_count: i64,
     modify_count: i64,
 ) -> f64 {
-    let idx_cols_len = idx
-        .info
-        .as_ref()
-        .expect("Index.Info")
-        .columns
-        .as_ref()
-        .map_or(0, Vec::len);
-    if idx_cols_len == 1 && b == *NULL_KEY_BYTES {
-        return idx.histogram.null_count as f64;
-    }
-    let val = new_bytes_datum(b.to_vec());
-    if idx.stats_ver < Version2 {
-        if idx.histogram.ndv > 0 && out_of_range_on_index(idx, &val) {
-            return out_of_range_eq_selectivity(
-                idx.histogram.ndv,
+    let sc = sctx.vars.stmt_ctx();
+    let debug_trace = sc.enable_optimizer_debug_trace;
+    let _trace_guard = if debug_trace {
+        let g = enter_context_common(
+            sc,
+            "github.com/pingcap/tidb/pkg/planner/cardinality.equalRowCountOnIndex",
+        );
+        record_named_values(sc, vec![("Encoded Value", TraceValue::bytes(Some(b)))]);
+        Some(g)
+    } else {
+        None
+    };
+    let result = (|| -> f64 {
+        let idx_cols_len = idx
+            .info
+            .as_ref()
+            .expect("Index.Info")
+            .columns
+            .as_ref()
+            .map_or(0, Vec::len);
+        if idx_cols_len == 1 && b == *NULL_KEY_BYTES {
+            return idx.histogram.null_count as f64;
+        }
+        let val = new_bytes_datum(b.to_vec());
+        if idx.stats_ver < Version2 {
+            if idx.histogram.ndv > 0 && out_of_range_on_index(idx, &val) {
+                return out_of_range_eq_selectivity(
+                    Some(sctx),
+                    idx.histogram.ndv,
+                    realtime_row_count,
+                    f64_to_i64(idx.total_row_count()),
+                ) * idx.total_row_count();
+            }
+            if idx.cm_sketch.is_some() {
+                return idx.query_bytes_with_trace(Some(sc), b) as f64;
+            }
+            let (hist_row_count, _) =
+                idx.histogram
+                    .equal_row_count_with_trace(Some(sc), &val, false);
+            return hist_row_count;
+        }
+        // stats version == 2
+        // 1. try to find this value in TopN (Go guards `if idx.TopN != nil` at row_count_index.go:509)
+        if let Some(top_n) = idx.top_n.as_deref() {
+            let (count, found) = top_n.query_top_n_with_trace(Some(sc), b);
+            if found {
+                return count as f64;
+            }
+        }
+        // 2. try to find this value in bucket.Repeat(the last value in every bucket)
+        let (hist_cnt, matched) = idx
+            .histogram
+            .equal_row_count_with_trace(Some(sc), &val, true);
+        let hist_ndv = (idx.histogram.ndv - top_n_num(idx.top_n.as_deref()) as i64) as f64;
+        if matched
+            && !is_last_bucket_end_value_underrepresented(
+                Some(sc),
+                &idx.histogram,
+                &val,
+                hist_cnt,
+                hist_ndv,
                 realtime_row_count,
-                f64_to_i64(idx.total_row_count()),
-            ) * idx.total_row_count();
+                modify_count,
+            )
+        {
+            return hist_cnt;
         }
-        if idx.cm_sketch.is_some() {
-            return idx.query_bytes(b) as f64;
-        }
-        let (hist_row_count, _) = idx.histogram.equal_row_count(&val, false);
-        return hist_row_count;
+        // 3. use uniform distribution assumption for the rest
+        estimate_row_count_with_uniform_distribution(Some(idx), realtime_row_count, modify_count)
+    })();
+    if debug_trace {
+        record_named_values(sc, vec![("Result", TraceValue::float(result))]);
     }
-    // stats version == 2
-    // 1. try to find this value in TopN
-    if let Some(top_n) = idx.top_n.as_deref() {
-        let (count, found) = top_n.query_top_n(b);
-        if found {
-            return count as f64;
-        }
-    }
-    // 2. try to find this value in bucket.Repeat(the last value in every bucket)
-    let (hist_cnt, matched) = idx.histogram.equal_row_count(&val, true);
-    let hist_ndv = (idx.histogram.ndv - top_n_num(idx.top_n.as_deref()) as i64) as f64;
-    if matched
-        && !is_last_bucket_end_value_underrepresented(
-            &idx.histogram,
-            &val,
-            hist_cnt,
-            hist_ndv,
-            realtime_row_count,
-            modify_count,
-        )
-    {
-        return hist_cnt;
-    }
-    // 3. use uniform distribution assumption for the rest
-    estimate_row_count_with_uniform_distribution(Some(idx), realtime_row_count, modify_count)
+    result
 }
 
 /// expBackoffEstimation estimates the multi-col cases following the Exponential Backoff.
@@ -646,142 +798,173 @@ fn exp_backoff_estimation(
     index_range: &Range,
     idx_cols: &[Arc<Column>],
 ) -> Result<(f64, bool), Error> {
-    let mut tmp_ran = [Range {
-        low_val: vec![Datum::default()],
-        high_val: vec![Datum::default()],
-        low_exclude: false,
-        high_exclude: false,
-        collators: vec![index_range.collators[0]],
-    }];
-    let cols_ids = coll
-        .idx2_col_unique_ids
-        .get(&idx.histogram.id)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let mut single_column_est_results: Vec<f64> = Vec::with_capacity(index_range.low_val.len());
-    for i in 0..index_range.low_val.len() {
-        tmp_ran[0].low_val[0] = index_range.low_val[i].clone();
-        tmp_ran[0].high_val[0] = index_range.high_val[i].clone();
-        tmp_ran[0].collators[0] = index_range.collators[0];
-        if i == index_range.low_val.len() - 1 {
-            tmp_ran[0].low_exclude = index_range.low_exclude;
-            tmp_ran[0].high_exclude = index_range.high_exclude;
-        }
-        let col_id = cols_ids[i];
-        let mut selectivity: f64 = 0.0;
-        let mut last_err: Option<Error> = None;
-        let mut found_stats = false;
-        if !column_stats_is_invalid(
-            coll.get_col(col_id).map(Arc::as_ref),
-            Some(&*sctx.vars),
-            coll,
-            col_id,
-        ) {
-            found_stats = true;
-            match get_row_count_by_column_ranges(sctx, coll, col_id, &tmp_ran) {
-                Ok(count) => {
-                    selectivity = count / coll.realtime_count as f64;
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                }
+    let sc = sctx.vars.stmt_ctx();
+    let debug_trace = sc.enable_optimizer_debug_trace;
+    let _trace_guard = if debug_trace {
+        Some(enter_context_common(
+            sc,
+            "github.com/pingcap/tidb/pkg/planner/cardinality.expBackoffEstimation",
+        ))
+    } else {
+        None
+    };
+    let res = (|| -> Result<(f64, bool), Error> {
+        let mut tmp_ran = [Range {
+            low_val: vec![Datum::default()],
+            high_val: vec![Datum::default()],
+            low_exclude: false,
+            high_exclude: false,
+            collators: vec![index_range.collators[0]],
+        }];
+        let cols_ids = coll
+            .idx2_col_unique_ids
+            .get(&idx.histogram.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut single_column_est_results: Vec<f64> = Vec::with_capacity(index_range.low_val.len());
+        for i in 0..index_range.low_val.len() {
+            tmp_ran[0].low_val[0] = index_range.low_val[i].clone();
+            tmp_ran[0].high_val[0] = index_range.high_val[i].clone();
+            tmp_ran[0].collators[0] = index_range.collators[0];
+            if i == index_range.low_val.len() - 1 {
+                tmp_ran[0].low_exclude = index_range.low_exclude;
+                tmp_ran[0].high_exclude = index_range.high_exclude;
             }
-        }
-        if let Some(idx_ids) = coll.col_unique_id2_idx_ids.get(&col_id)
-            && !found_stats
-            && index_range.low_val.len() > 1
-        {
-            for &sub_idx_id in idx_ids {
-                let Some(idx_stats) = coll.get_idx(sub_idx_id).map(Arc::as_ref) else {
-                    continue;
-                };
-                if index_stats_is_invalid(&*sctx.vars, Some(idx_stats), coll, sub_idx_id) {
-                    continue;
-                }
+            let col_id = cols_ids[i];
+            let mut selectivity: f64 = 0.0;
+            let mut last_err: Option<Error> = None;
+            let mut found_stats = false;
+            if !column_stats_is_invalid(
+                coll.get_col(col_id).map(Arc::as_ref),
+                Some(&*sctx.vars),
+                coll,
+                col_id,
+            ) {
                 found_stats = true;
-                match get_row_count_by_index_ranges(sctx, coll, sub_idx_id, &tmp_ran, &[]) {
-                    Ok(_) => {
-                        // Upstream Go v8.5.8 bug kept (#644): row_count_index.go:589-595 executes
-                        // `if err == nil { break }` before `selectivity = count / float64(realtimeCnt)`,
-                        // leaving selectivity = 0.0 on a successful fallback lookup.
-                        last_err = None;
-                        break;
+                match get_row_count_by_column_ranges(sctx, coll, col_id, &tmp_ran) {
+                    Ok(count) => {
+                        selectivity = count / coll.realtime_count as f64;
                     }
                     Err(e) => {
                         last_err = Some(e);
-                        let (realtime_cnt, _) =
-                            coll.get_scaled_realtime_and_modify_cnt(Some(idx_stats));
-                        selectivity = 0.0 / realtime_cnt as f64;
                     }
                 }
             }
-        }
-        if !found_stats {
-            if i < idx_cols.len()
-                && idx_cols[i].virtual_expr.is_some()
-                && (!idx.histogram.is_empty() || top_n_num(idx.top_n.as_deref()) > 0)
+            if let Some(idx_ids) = coll.col_unique_id2_idx_ids.get(&col_id)
+                && !found_stats
+                && index_range.low_val.len() > 1
             {
-                return Ok((0.0, false));
+                for &sub_idx_id in idx_ids {
+                    let Some(idx_stats) = coll.get_idx(sub_idx_id).map(Arc::as_ref) else {
+                        continue;
+                    };
+                    if index_stats_is_invalid(&*sctx.vars, Some(idx_stats), coll, sub_idx_id) {
+                        continue;
+                    }
+                    found_stats = true;
+                    match get_row_count_by_index_ranges(sctx, coll, sub_idx_id, &tmp_ran, &[]) {
+                        Ok(_) => {
+                            // Upstream Go v8.5.8 bug kept (#644): row_count_index.go:589-595 executes
+                            // `if err == nil { break }` before `selectivity = count / float64(realtimeCnt)`,
+                            // leaving selectivity = 0.0 on a successful fallback lookup.
+                            last_err = None;
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            let (realtime_cnt, _) =
+                                coll.get_scaled_realtime_and_modify_cnt(Some(idx_stats));
+                            selectivity = 0.0 / realtime_cnt as f64;
+                        }
+                    }
+                }
             }
-            continue;
-        }
-        if let Some(e) = last_err {
-            return Err(e);
-        }
-        single_column_est_results.push(selectivity);
-    }
-    // Sort them matching Go slices.Sort / cmp.Compare: NaN sorts first, -0.0 == +0.0.
-    single_column_est_results.sort_by(|a, b| match (a.is_nan(), b.is_nan()) {
-        (true, true) => std::cmp::Ordering::Equal,
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        (false, false) => {
-            if a < b {
-                std::cmp::Ordering::Less
-            } else if a > b {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Equal
+            if !found_stats {
+                if i < idx_cols.len()
+                    && idx_cols[i].virtual_expr.is_some()
+                    && (!idx.histogram.is_empty() || top_n_num(idx.top_n.as_deref()) > 0)
+                {
+                    return Ok((0.0, false));
+                }
+                continue;
             }
+            if let Some(e) = last_err {
+                return Err(e);
+            }
+            single_column_est_results.push(selectivity);
         }
-    });
-    let l = single_column_est_results.len();
-    if l == 1 {
-        return Ok((single_column_est_results[0], true));
-    } else if l == 0 {
-        return Ok((0.0, false));
+        // Sort them matching Go slices.Sort / cmp.Compare: NaN sorts first, -0.0 == +0.0.
+        single_column_est_results.sort_by(|a, b| match (a.is_nan(), b.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => {
+                if a < b {
+                    std::cmp::Ordering::Less
+                } else if a > b {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            }
+        });
+        let l = single_column_est_results.len();
+        if l == 1 {
+            return Ok((single_column_est_results[0], true));
+        } else if l == 0 {
+            return Ok((0.0, false));
+        }
+        let mut hist_ndv = coll.realtime_count;
+        if idx.histogram.ndv > 0 {
+            hist_ndv = idx.histogram.ndv;
+        }
+        let mut idx_low_bound = 1.0 / hist_ndv.min(coll.realtime_count) as f64;
+        let idx_info_cols_len = idx
+            .info
+            .as_ref()
+            .expect("Index.Info")
+            .columns
+            .as_ref()
+            .map_or(0, Vec::len);
+        if l < idx_info_cols_len {
+            idx_low_bound /= 0.9;
+        }
+        let min_two_col = fmin(
+            fmin(single_column_est_results[0], single_column_est_results[1]),
+            idx_low_bound,
+        );
+        let mult_two_col = single_column_est_results[0] * single_column_est_results[1].sqrt();
+        if l == 2 {
+            return Ok((fmax(min_two_col, mult_two_col), true));
+        }
+        let min_three_col = fmin(min_two_col, single_column_est_results[2]);
+        let mult_three_col = mult_two_col * single_column_est_results[2].sqrt().sqrt();
+        if l == 3 {
+            return Ok((fmax(min_three_col, mult_three_col), true));
+        }
+        let min_four_col = fmin(min_three_col, single_column_est_results[3]);
+        let mult_four_col = mult_three_col * single_column_est_results[3].sqrt().sqrt().sqrt();
+        Ok((fmax(min_four_col, mult_four_col), true))
+    })();
+    if debug_trace {
+        let (sel_val, ok_val, err_val) = match &res {
+            Ok((sel, ok)) => (*sel, *ok, TraceValue::null()),
+            Err(_) => (
+                0.0,
+                false,
+                TraceValue::Map(std::collections::BTreeMap::new()),
+            ),
+        };
+        record_named_values(
+            sc,
+            vec![
+                ("Result", TraceValue::float(sel_val)),
+                ("Success", TraceValue::bool(ok_val)),
+                ("error", err_val),
+            ],
+        );
     }
-    let mut hist_ndv = coll.realtime_count;
-    if idx.histogram.ndv > 0 {
-        hist_ndv = idx.histogram.ndv;
-    }
-    let mut idx_low_bound = 1.0 / hist_ndv.min(coll.realtime_count) as f64;
-    let idx_info_cols_len = idx
-        .info
-        .as_ref()
-        .expect("Index.Info")
-        .columns
-        .as_ref()
-        .map_or(0, Vec::len);
-    if l < idx_info_cols_len {
-        idx_low_bound /= 0.9;
-    }
-    let min_two_col = fmin(
-        fmin(single_column_est_results[0], single_column_est_results[1]),
-        idx_low_bound,
-    );
-    let mult_two_col = single_column_est_results[0] * single_column_est_results[1].sqrt();
-    if l == 2 {
-        return Ok((fmax(min_two_col, mult_two_col), true));
-    }
-    let min_three_col = fmin(min_two_col, single_column_est_results[2]);
-    let mult_three_col = mult_two_col * single_column_est_results[2].sqrt().sqrt();
-    if l == 3 {
-        return Ok((fmax(min_three_col, mult_three_col), true));
-    }
-    let min_four_col = fmin(min_three_col, single_column_est_results[3]);
-    let mult_four_col = mult_three_col * single_column_est_results[3].sqrt().sqrt().sqrt();
-    Ok((fmax(min_four_col, mult_four_col), true))
+    res
 }
 
 /// outOfRangeOnIndex checks if the datum is out of the range.
@@ -809,12 +992,18 @@ fn match_prefix(row: Row<'_>, col_idx: usize, ad: &Datum) -> bool {
 
 /// betweenRowCountOnIndex estimates the row count for interval [l, r).
 // go: betweenRowCountOnIndex L1
-fn between_row_count_on_index(idx: &Index, l: &Datum, r: &Datum) -> f64 {
-    let hist_between_cnt = idx.histogram.between_row_count(l, r);
+fn between_row_count_on_index(
+    sctx: Option<&PlanCtx<'_>>,
+    idx: &Index,
+    l: &Datum,
+    r: &Datum,
+) -> f64 {
+    let sc = sctx.map(|s| s.vars.stmt_ctx());
+    let hist_between_cnt = idx.histogram.between_row_count_with_trace(sc, l, r);
     if idx.stats_ver == Version1 {
         return hist_between_cnt;
     }
-    top_n_between_count(idx.top_n.as_deref(), l.get_bytes(), r.get_bytes()) as f64
+    top_n_between_count_with_trace(idx.top_n.as_deref(), sc, l.get_bytes(), r.get_bytes()) as f64
         + hist_between_cnt
 }
 

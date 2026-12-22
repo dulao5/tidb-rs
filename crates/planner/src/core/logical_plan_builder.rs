@@ -11310,62 +11310,103 @@ pub fn get_stats_table(
     tbl_info: &tidb_model::TableInfo,
     pid: i64,
 ) -> Result<tidb_statistics::Table, Error> {
-    // 1. tidb-server started and statistics handle has not been initialized.
-    let Some(stats_handle) = ctx.stats_handle.as_deref() else {
-        return Ok(tidb_statistics::table::pseudo_table(tbl_info, false, true));
-    };
-
-    let target_pid = if pid == tbl_info.id || ctx.vars.stmt_ctx().use_dynamic_prune_mode {
-        tbl_info.id
+    let debug_trace = ctx.vars.stmt_ctx().enable_optimizer_debug_trace;
+    let _trace_guard = if debug_trace {
+        Some(tidb_sessionctx::debugtrace::enter_context_common(
+            ctx.vars.stmt_ctx(),
+            "github.com/pingcap/tidb/pkg/planner/core.getStatsTable",
+        ))
     } else {
-        pid
+        None
     };
-    let stats_arc = stats_handle.get_physical_table_stats(target_pid, tbl_info);
-    let mut stats_tbl = stats_arc.shallow_copy();
+    let handle_is_nil = ctx.stats_handle.is_none();
+    let mut use_partition_stats = false;
+    let mut count_is_0 = false;
+    let mut pseudo_stats_for_uninitialized = false;
+    let mut pseudo_stats_for_outdated = false;
+    let mut traced_stats_tbl: Option<tidb_statistics::Table> = None;
 
-    let mut allow_pseudo_tbl_trigger_loading = false;
-    // In OptObjectiveDeterminate mode, ignore real-time stats by resetting ModifyCount to 0 and
-    // RealtimeCount to the row count from ANALYZE (fetched from loaded stats in GetAnalyzeRowCount()).
-    if ctx.vars.get_opt_objective() == "determinate" {
-        let analyze_count = (stats_tbl.get_analyze_row_count() as i64).max(0);
-        if stats_tbl.hist_coll.realtime_count != analyze_count
-            || stats_tbl.hist_coll.modify_count != 0
-        {
-            if !stats_tbl.hist_coll.pseudo
-                && stats_tbl.hist_coll.realtime_count > 0
-                && analyze_count == 0
-            {
-                allow_pseudo_tbl_trigger_loading = true;
-            }
-            stats_tbl.hist_coll.realtime_count = analyze_count;
-            stats_tbl.hist_coll.modify_count = 0;
-        }
-    }
+    let res = (|| -> Result<tidb_statistics::Table, Error> {
+        // 1. tidb-server started and statistics handle has not been initialized.
+        let Some(stats_handle) = ctx.stats_handle.as_deref() else {
+            return Ok(tidb_statistics::table::pseudo_table(tbl_info, false, true));
+        };
 
-    // 2. table row count from statistics is zero.
-    if stats_tbl.hist_coll.realtime_count == 0 {
-        tidb_metrics::pseudo_estimation_inc("nodata");
-        return Ok(tidb_statistics::table::pseudo_table(
-            tbl_info,
-            allow_pseudo_tbl_trigger_loading,
-            true,
-        ));
-    }
-
-    // 3. statistics is uninitialized or outdated.
-    let pseudo_stats_for_uninitialized = !stats_tbl.is_initialized();
-    let pseudo_stats_for_outdated =
-        ctx.vars.get_enable_pseudo_for_outdated_stats() && stats_tbl.is_outdated();
-    if pseudo_stats_for_uninitialized || pseudo_stats_for_outdated {
-        stats_tbl.hist_coll.pseudo = true;
-        if pseudo_stats_for_uninitialized {
-            tidb_metrics::pseudo_estimation_inc("nodata");
+        let target_pid = if pid == tbl_info.id || ctx.vars.stmt_ctx().use_dynamic_prune_mode {
+            tbl_info.id
         } else {
-            tidb_metrics::pseudo_estimation_inc("outdate");
-        }
-    }
+            use_partition_stats = true;
+            pid
+        };
+        let stats_arc = stats_handle.get_physical_table_stats(target_pid, tbl_info);
+        let mut stats_tbl = stats_arc.shallow_copy();
 
-    Ok(stats_tbl)
+        let mut allow_pseudo_tbl_trigger_loading = false;
+        // In OptObjectiveDeterminate mode, ignore real-time stats by resetting ModifyCount to 0 and
+        // RealtimeCount to the row count from ANALYZE (fetched from loaded stats in GetAnalyzeRowCount()).
+        if ctx.vars.get_opt_objective() == "determinate" {
+            let analyze_count = (stats_tbl.get_analyze_row_count() as i64).max(0);
+            if stats_tbl.hist_coll.realtime_count != analyze_count
+                || stats_tbl.hist_coll.modify_count != 0
+            {
+                if !stats_tbl.hist_coll.pseudo
+                    && stats_tbl.hist_coll.realtime_count > 0
+                    && analyze_count == 0
+                {
+                    allow_pseudo_tbl_trigger_loading = true;
+                }
+                stats_tbl.hist_coll.realtime_count = analyze_count;
+                stats_tbl.hist_coll.modify_count = 0;
+            }
+        }
+
+        // 2. table row count from statistics is zero.
+        if stats_tbl.hist_coll.realtime_count == 0 {
+            count_is_0 = true;
+            if debug_trace {
+                traced_stats_tbl = Some(stats_tbl);
+            }
+            tidb_metrics::pseudo_estimation_inc("nodata");
+            return Ok(tidb_statistics::table::pseudo_table(
+                tbl_info,
+                allow_pseudo_tbl_trigger_loading,
+                true,
+            ));
+        }
+
+        // 3. statistics is uninitialized or outdated.
+        pseudo_stats_for_uninitialized = !stats_tbl.is_initialized();
+        pseudo_stats_for_outdated =
+            ctx.vars.get_enable_pseudo_for_outdated_stats() && stats_tbl.is_outdated();
+        if pseudo_stats_for_uninitialized || pseudo_stats_for_outdated {
+            stats_tbl.hist_coll.pseudo = true;
+            if pseudo_stats_for_uninitialized {
+                tidb_metrics::pseudo_estimation_inc("nodata");
+            } else {
+                tidb_metrics::pseudo_estimation_inc("outdate");
+            }
+        }
+
+        if debug_trace {
+            traced_stats_tbl = Some(stats_tbl.shallow_copy());
+        }
+        Ok(stats_tbl)
+    })();
+
+    if debug_trace {
+        crate::core::debugtrace::debug_trace_get_stats_tbl(
+            ctx,
+            tbl_info,
+            pid,
+            handle_is_nil,
+            use_partition_stats,
+            count_is_0,
+            pseudo_stats_for_uninitialized,
+            pseudo_stats_for_outdated,
+            traced_stats_tbl.as_ref(),
+        );
+    }
+    res
 }
 
 /// getLatestVersionFromStatsTable gets statistics information for a table specified by "tableID",

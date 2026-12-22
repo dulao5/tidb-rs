@@ -107,9 +107,8 @@ pub fn datums_to_const_exprs(params: &[Datum]) -> Vec<tidb_expression::ExprRef> 
 /// SetParameterValuesIntoSCtx sets these parameters into session context
 /// (`pkg/planner/core/plan_cache.go:61`).
 ///
-/// The markers are not written (plan_cache_utils module doc), and the optimizer debug trace
-/// of the parameters is not ported (D09.13).
-// go: SetParameterValuesIntoSCtx L2 (no optimizer debug trace, D09.13)
+/// The markers are not written (plan_cache_utils module doc).
+// go: SetParameterValuesIntoSCtx L2 (markers are not written per plan_cache_utils module doc)
 pub fn set_parameter_values_into_sctx(
     vars: &mut SessionVars,
     eval_ctx: &dyn tidb_sessionctx::exprctx::EvalContext,
@@ -131,6 +130,29 @@ pub fn set_parameter_values_into_sctx(
             .plan_cache_params
             .lock()
             .append(std::slice::from_ref(&val));
+    }
+    if vars.stmt_ctx().enable_optimizer_debug_trace {
+        let val_strs: Vec<tidb_sessionctx::debugtrace::TraceValue> = vars
+            .state
+            .plan_cache_params
+            .lock()
+            .all_param_values()
+            .iter()
+            .map(|v| {
+                tidb_sessionctx::debugtrace::TraceValue::string(
+                    String::from_utf8_lossy(&v.string()).into_owned(),
+                )
+            })
+            .collect();
+        if !val_strs.is_empty() {
+            tidb_sessionctx::debugtrace::record_named_values(
+                vars.stmt_ctx(),
+                vec![(
+                    "Parameter datums for EXECUTE",
+                    tidb_sessionctx::debugtrace::TraceValue::array(val_strs),
+                )],
+            );
+        }
     }
     vars.state
         .plan_cache_params
