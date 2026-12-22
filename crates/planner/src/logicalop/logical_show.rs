@@ -37,6 +37,8 @@ pub struct ShowContents {
     pub table: Option<TableNameW>,
     /// Partition: Use for showing partition.
     pub partition: CIStr,
+    /// PartitionNames: `TableName.PartitionNames` for `SHOW TABLE ... PARTITION (...) REGIONS/DISTRIBUTIONS`.
+    pub partition_names: Vec<CIStr>,
     /// Column: Used for `desc table column` (`Column.Name`).
     pub column: Option<CIStr>,
     /// IndexName.

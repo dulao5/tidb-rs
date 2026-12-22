@@ -749,7 +749,7 @@ pub struct PdHttpHelperClient<'a> {
 
 impl<'a> PdHttpHelperClient<'a> {
     /// Constructs a [`PdHttpHelperClient`] directly from a [`DiagStorage`] reference.
-    // glue: direct PdHttpHelperClient constructor for Domain::get_pd_http_client
+    // glue: direct PdHttpHelperClient constructor for Domain::get_pd_http_client and D12.15 SHOW executors
     pub fn from_diag(diag: &'a dyn DiagStorage) -> Self {
         Self {
             diag,
@@ -775,6 +775,40 @@ impl<'a> PdHttpHelperClient<'a> {
         }
         serde_json::from_slice(&resp.body)
             .map_err(|e| errors::new(format!("failed to decode pd http response '{path}': {e}")))
+    }
+
+    // glue: shared GET + JSON decode helper mirroring Go infosync.pdResponseHandler
+    // (`pkg/domain/infosync/info.go:555-577`), where HTTP 404 Not Found and 412 Precondition
+    // Failed return the zero value (`T::default()`) with no error.
+    async fn get_json_infosync<T: serde::de::DeserializeOwned + Default>(
+        &self,
+        path: &str,
+    ) -> Result<T, Error> {
+        let headers = [("X-Caller-ID", self.caller_id)];
+        let resp = self
+            .diag
+            .pd_http_get(path, &headers, None, self.timeout)
+            .await?;
+        if resp.status == 200 {
+            return serde_json::from_slice(&resp.body).map_err(|e| {
+                errors::new(format!("failed to decode pd http response '{path}': {e}"))
+            });
+        }
+        tidb_base::log_warn!(
+            "response not 200",
+            "method" => "GET",
+            "url" => path,
+            "http status" => resp.status as i64
+        );
+        if resp.status == 404 || resp.status == 412 {
+            return Ok(T::default());
+        }
+        let body = String::from_utf8_lossy(&resp.body);
+        Err(errors::new(format!(
+            "pd http request '{path}' failed with status {}: {}",
+            resp.status,
+            body.trim()
+        )))
     }
 
     /// `pd.Client.GetStores` (`GET /pd/api/v1/stores`).
@@ -869,6 +903,196 @@ impl<'a> PdHttpHelperClient<'a> {
             .map(PdLabelRule::from_raw)
             .collect())
     }
+
+    /// `pd.Client.GetRegionsReplicatedStateByKeyRange`
+    /// (`GET /pd/api/v1/regions/replicated?startKey=<hex>&endKey=<hex>`).
+    // glue: pd/client/http.GetRegionsReplicatedStateByKeyRange (D12.15 P1)
+    pub async fn get_regions_replicated_state_by_key_range(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+    ) -> Result<String, Error> {
+        let start_hex = hex_encode_lower(start_key);
+        let end_hex = hex_encode_lower(end_key);
+        let path = format!("/pd/api/v1/regions/replicated?startKey={start_hex}&endKey={end_hex}");
+        self.get_json_infosync(&path).await
+    }
+
+    /// `pd.Client.GetRegionDistributionByKeyRange`
+    /// (`GET /pd/api/v1/stats/region?use_hot&start_key=...&end_key=...&engine=...`).
+    ///
+    /// Decodes PD's `RegionStats` response and aggregates per-store distributions in deterministic
+    /// ascending `store_id` order (`[M-MAPORDER]`, `pd/client/http/interface.go:351-386`).
+    // glue: pd/client/http.GetRegionDistributionByKeyRange (D12.15 P1)
+    pub async fn get_region_distribution_by_key_range(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        engine: &str,
+    ) -> Result<Vec<PdRegionDistribution>, Error> {
+        let start_escaped = String::from_utf8_lossy(&query_escape(start_key)).into_owned();
+        let end_escaped = String::from_utf8_lossy(&query_escape(end_key)).into_owned();
+        let path = format!(
+            "/pd/api/v1/stats/region?use_hot&start_key={start_escaped}&end_key={end_escaped}&engine={engine}"
+        );
+        let stats: PdRegionStats = self.get_json_infosync(&path).await?;
+        let mut distributions = Vec::with_capacity(stats.store_peer_count.len());
+        for (&store_id, &region_peer_count) in &stats.store_peer_count {
+            distributions.push(PdRegionDistribution {
+                store_id,
+                engine_type: stats
+                    .store_engine
+                    .get(&store_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                region_leader_count: stats
+                    .store_leader_count
+                    .get(&store_id)
+                    .copied()
+                    .unwrap_or(0),
+                region_peer_count,
+                approximate_size: stats.store_peer_size.get(&store_id).copied().unwrap_or(0),
+                approximate_keys: stats.store_peer_keys.get(&store_id).copied().unwrap_or(0),
+                region_write_bytes: stats.store_write_bytes.get(&store_id).copied().unwrap_or(0),
+                region_write_keys: stats.store_write_keys.get(&store_id).copied().unwrap_or(0),
+                region_write_query: stats.store_write_query.get(&store_id).copied().unwrap_or(0),
+                region_leader_read_bytes: stats
+                    .store_leader_read_bytes
+                    .get(&store_id)
+                    .copied()
+                    .unwrap_or(0),
+                region_leader_read_keys: stats
+                    .store_leader_read_keys
+                    .get(&store_id)
+                    .copied()
+                    .unwrap_or(0),
+                region_leader_read_query: stats
+                    .store_leader_read_query
+                    .get(&store_id)
+                    .copied()
+                    .unwrap_or(0),
+                region_peer_read_bytes: stats
+                    .store_peer_read_bytes
+                    .get(&store_id)
+                    .copied()
+                    .unwrap_or(0),
+                region_peer_read_keys: stats
+                    .store_peer_read_keys
+                    .get(&store_id)
+                    .copied()
+                    .unwrap_or(0),
+                region_peer_read_query: stats
+                    .store_peer_read_query
+                    .get(&store_id)
+                    .copied()
+                    .unwrap_or(0),
+            });
+        }
+        Ok(distributions)
+    }
+
+    /// `pd.Client.GetSchedulerConfig` (`GET /pd/api/v1/scheduler-config/<name>/list`).
+    // glue: pd/client/http.GetSchedulerConfig (D12.15 P1)
+    pub async fn get_scheduler_config(&self, name: &str) -> Result<serde_json::Value, Error> {
+        let path = format!("/pd/api/v1/scheduler-config/{name}/list");
+        self.get_json_infosync(&path).await
+    }
+
+    /// Pure-Rust projection of `GetSchedulerConfig(ctx, "balance-range-scheduler")` for
+    /// `SHOW DISTRIBUTION JOB[S]` (keeps `serde_json` out of `tidb-executor`).
+    ///
+    /// Returns `Ok(Vec::new())` when PD responds with a non-array JSON value (matching Go
+    /// `pkg/executor/show.go:2480-2484`), and errors when an array element is not a JSON object.
+    // glue: pd/client/http.GetSchedulerConfig -> Vec<PdDistributionJob> (D12.15 P1)
+    pub async fn get_distribution_jobs(
+        &self,
+        scheduler_name: &str,
+    ) -> Result<Vec<PdDistributionJob>, Error> {
+        let config = self.get_scheduler_config(scheduler_name).await?;
+        parse_distribution_jobs_value(&config)
+    }
+}
+
+/// Parses the raw JSON value returned by `GetSchedulerConfig` into [`PdDistributionJob`]s.
+// glue: JSON -> Vec<PdDistributionJob> decoder matching Go show.go:2480-2565
+pub fn parse_distribution_jobs_value(
+    config: &serde_json::Value,
+) -> Result<Vec<PdDistributionJob>, Error> {
+    let Some(configs) = config.as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut jobs = Vec::with_capacity(configs.len());
+    for cfg in configs {
+        let Some(obj) = cfg.as_object() else {
+            return Err(errors::new(format!("failed to unmarshal proto: {cfg}")));
+        };
+        let job_id = obj
+            .get("job-id")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+            })
+            .ok_or_else(|| errors::new("failed to unmarshal proto: missing job-id"))?;
+        let alias = obj
+            .get("alias")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| errors::new("failed to unmarshal proto: missing alias"))?
+            .to_owned();
+        let engine = obj
+            .get("engine")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| errors::new("failed to unmarshal proto: missing engine"))?
+            .to_owned();
+        let rule = obj
+            .get("rule")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| errors::new("failed to unmarshal proto: missing rule"))?
+            .to_owned();
+        let status = obj
+            .get("status")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| errors::new("failed to unmarshal proto: missing status"))?
+            .to_owned();
+        let timeout = obj
+            .get("timeout")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+            })
+            .ok_or_else(|| errors::new("failed to unmarshal proto: missing timeout"))?;
+        let opt_str = |key: &str| -> Result<Option<String>, Error> {
+            match obj.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+                Some(_) => Err(errors::new(format!(
+                    "failed to unmarshal proto: {key} is not a string"
+                ))),
+            }
+        };
+        jobs.push(PdDistributionJob {
+            job_id,
+            alias,
+            engine,
+            rule,
+            status,
+            timeout,
+            create: opt_str("create")?,
+            start: opt_str("start")?,
+            finish: opt_str("finish")?,
+        });
+    }
+    Ok(jobs)
+}
+
+// glue: lowercase hex encoder matching pd/client/http KeyRange.EscapeAsHexStr
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// RegionFrameRange contains the start and end frames covered by a region (`helper.go:365-369`).
@@ -1394,6 +1618,98 @@ pub struct PdRegionStats {
     pub store_leader_count: BTreeMap<u64, i64>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub store_peer_count: BTreeMap<u64, i64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub store_peer_size: BTreeMap<u64, i64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub store_peer_keys: BTreeMap<u64, i64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub store_write_bytes: BTreeMap<u64, u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub store_write_keys: BTreeMap<u64, u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub store_write_query: BTreeMap<u64, u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub store_leader_read_bytes: BTreeMap<u64, u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub store_leader_read_keys: BTreeMap<u64, u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub store_leader_read_query: BTreeMap<u64, u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub store_peer_read_bytes: BTreeMap<u64, u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub store_peer_read_keys: BTreeMap<u64, u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub store_peer_read_query: BTreeMap<u64, u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub store_engine: BTreeMap<u64, String>,
+}
+
+/// PD HTTP `RegionDistribution` (`pd/client/http/types.go:230-250`, returned by
+/// `GetRegionDistributionByKeyRange`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PdRegionDistribution {
+    pub store_id: u64,
+    pub engine_type: String,
+    pub region_leader_count: i64,
+    pub region_peer_count: i64,
+    pub approximate_size: i64,
+    pub approximate_keys: i64,
+    pub region_write_bytes: u64,
+    pub region_write_keys: u64,
+    pub region_write_query: u64,
+    pub region_leader_read_bytes: u64,
+    pub region_leader_read_keys: u64,
+    pub region_leader_read_query: u64,
+    pub region_peer_read_bytes: u64,
+    pub region_peer_read_keys: u64,
+    pub region_peer_read_query: u64,
+}
+
+/// Pure-Rust representation of one `balance-range-scheduler` job entry returned by PD
+/// `GET /pd/api/v1/scheduler-config/balance-range-scheduler/list` (`pkg/executor/show.go:2514`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PdDistributionJob {
+    pub job_id: u64,
+    pub alias: String,
+    pub engine: String,
+    pub rule: String,
+    pub status: String,
+    pub timeout: u64,
+    pub create: Option<String>,
+    pub start: Option<String>,
+    pub finish: Option<String>,
+}
+
+/// Third-valued placement scheduling state (`pkg/domain/infosync/region.go:25-47`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlacementScheduleState {
+    #[default]
+    Pending,
+    InProgress,
+    Scheduled,
+}
+
+impl PlacementScheduleState {
+    /// Parses the raw PD `/pd/api/v1/regions/replicated` string (`region.go:62-71`).
+    // glue: PlacementScheduleState decoder for GetReplicationState (D12.15 P1)
+    pub fn from_pd_state(state: &str) -> Self {
+        match state {
+            "REPLICATED" => Self::Scheduled,
+            "INPROGRESS" => Self::InProgress,
+            "PENDING" | "" => Self::Pending,
+            _ => Self::Pending,
+        }
+    }
+
+    /// Formats the state matching `infosync.PlacementScheduleState.String()`.
+    // glue: PlacementScheduleState.String formatter (D12.15 P1)
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scheduled => "SCHEDULED",
+            Self::InProgress => "INPROGRESS",
+            Self::Pending => "PENDING",
+        }
+    }
 }
 
 /// PD HTTP `RegionLabel` (`pd/client/http/types.go`, used by `INFORMATION_SCHEMA.ATTRIBUTES`).
@@ -3008,6 +3324,253 @@ mod tests {
                 table_path,
                 record_path,
                 "/pd/api/v1/config/region-label/rules".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pd_http_replicated_distribution_and_scheduler_config() {
+        use parking_lot::Mutex;
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem, DiagStoreMeta,
+        };
+        use tidb_kv::kv::KvFuture;
+
+        struct MockPdHttpDiag {
+            responses: HashMap<String, DiagHttpResponse>,
+            seen_paths: Mutex<Vec<String>>,
+        }
+
+        impl DiagStorage for MockPdHttpDiag {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(vec!["http://127.0.0.1:2379".to_owned()]) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                path: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                self.seen_paths.lock().push(path.to_owned());
+                let resp = self
+                    .responses
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| DiagHttpResponse {
+                        status: 404,
+                        body: format!("missing {path}").into_bytes(),
+                    });
+                Box::pin(async move { Ok(resp) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+        }
+
+        let start = b"\x74\x80\x00\x01";
+        let end = b"\x74\x80\x00\x02";
+        let repl_path =
+            "/pd/api/v1/regions/replicated?startKey=74800001&endKey=74800002".to_owned();
+        let start_esc = String::from_utf8_lossy(&query_escape(start)).into_owned();
+        let end_esc = String::from_utf8_lossy(&query_escape(end)).into_owned();
+        let dist_path = format!(
+            "/pd/api/v1/stats/region?use_hot&start_key={start_esc}&end_key={end_esc}&engine="
+        );
+        let sched_path = "/pd/api/v1/scheduler-config/balance-range-scheduler/list".to_owned();
+        let sched_empty_path = "/pd/api/v1/scheduler-config/empty-scheduler/list".to_owned();
+
+        let mut responses = HashMap::new();
+        responses.insert(
+            repl_path.clone(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#""REPLICATED""#.to_vec(),
+            },
+        );
+        responses.insert(
+            dist_path.clone(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{
+                    "count": 3,
+                    "store_peer_count": {"2": 3, "1": 2},
+                    "store_leader_count": {"2": 1, "1": 2},
+                    "store_engine": {"2": "tikv", "1": "tikv"},
+                    "store_write_bytes": {"1": 100, "2": 200},
+                    "store_write_keys": {"1": 10, "2": 20},
+                    "store_write_query": {"1": 1, "2": 2},
+                    "store_leader_read_bytes": {"1": 300},
+                    "store_leader_read_keys": {"1": 30},
+                    "store_leader_read_query": {"1": 3},
+                    "store_peer_read_bytes": {"2": 400},
+                    "store_peer_read_keys": {"2": 40},
+                    "store_peer_read_query": {"2": 4}
+                }"#
+                .to_vec(),
+            },
+        );
+        responses.insert(
+            sched_path.clone(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"[
+                    {
+                        "job-id": 42,
+                        "alias": "test.t1.",
+                        "engine": "tikv",
+                        "rule": "leader-scatter",
+                        "status": "running",
+                        "timeout": 3600000000000,
+                        "create": "2026-12-22T01:02:03Z",
+                        "start": "2026-12-22T01:02:05+08:00"
+                    }
+                ]"#
+                .to_vec(),
+            },
+        );
+        responses.insert(
+            sched_empty_path.clone(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"null"#.to_vec(),
+            },
+        );
+
+        let diag = MockPdHttpDiag {
+            responses,
+            seen_paths: Mutex::new(Vec::new()),
+        };
+        let cli = PdHttpHelperClient::from_diag(&diag);
+
+        let raw_state = cli
+            .get_regions_replicated_state_by_key_range(start, end)
+            .await
+            .unwrap();
+        assert_eq!(raw_state, "REPLICATED");
+        assert_eq!(
+            PlacementScheduleState::from_pd_state(&raw_state).as_str(),
+            "SCHEDULED"
+        );
+        assert_eq!(
+            PlacementScheduleState::from_pd_state("INPROGRESS").as_str(),
+            "INPROGRESS"
+        );
+        assert_eq!(
+            PlacementScheduleState::from_pd_state("PENDING").as_str(),
+            "PENDING"
+        );
+        assert_eq!(
+            PlacementScheduleState::from_pd_state("").as_str(),
+            "PENDING"
+        );
+
+        let dists = cli
+            .get_region_distribution_by_key_range(start, end, "")
+            .await
+            .unwrap();
+        assert_eq!(dists.len(), 2);
+        // Deterministic ascending store_id order.
+        assert_eq!(dists[0].store_id, 1);
+        assert_eq!(dists[0].engine_type, "tikv");
+        assert_eq!(dists[0].region_leader_count, 2);
+        assert_eq!(dists[0].region_peer_count, 2);
+        assert_eq!(dists[0].region_write_bytes, 100);
+        assert_eq!(dists[0].region_leader_read_bytes, 300);
+        assert_eq!(dists[1].store_id, 2);
+        assert_eq!(dists[1].region_peer_count, 3);
+        assert_eq!(dists[1].region_peer_read_bytes, 400);
+
+        let jobs = cli
+            .get_distribution_jobs("balance-range-scheduler")
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id, 42);
+        assert_eq!(jobs[0].alias, "test.t1.");
+        assert_eq!(jobs[0].timeout, 3_600_000_000_000);
+        assert_eq!(jobs[0].create.as_deref(), Some("2026-12-22T01:02:03Z"));
+        assert_eq!(jobs[0].start.as_deref(), Some("2026-12-22T01:02:05+08:00"));
+        assert_eq!(jobs[0].finish, None);
+
+        let empty_jobs = cli.get_distribution_jobs("empty-scheduler").await.unwrap();
+        assert!(empty_jobs.is_empty());
+
+        // HTTP 404 (e.g. balance-range-scheduler not yet registered on PD) returns Ok(empty),
+        // matching Go `infosync.pdResponseHandler` (`pkg/domain/infosync/info.go:573-576`).
+        let not_found_jobs = cli
+            .get_distribution_jobs("unregistered-scheduler")
+            .await
+            .unwrap();
+        assert!(not_found_jobs.is_empty());
+
+        assert!(parse_distribution_jobs_value(&serde_json::json!([123])).is_err());
+
+        let seen = diag.seen_paths.lock().clone();
+        assert_eq!(
+            seen,
+            vec![
+                repl_path,
+                dist_path,
+                sched_path,
+                sched_empty_path,
+                "/pd/api/v1/scheduler-config/unregistered-scheduler/list".to_owned(),
             ]
         );
     }

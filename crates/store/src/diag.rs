@@ -22,6 +22,17 @@ fn map_client_err(err: tikv_client::Error) -> Error {
     to_tidb_err(err.into())
 }
 
+// glue: raw client-go RegionCache.LoadRegionsInKeyRange error parity (no ToTiDBErr, D12.15 P1)
+fn map_load_regions_err(err: tikv_client::Error) -> Error {
+    match err {
+        tikv_client::Error::BackoffExhausted {
+            kind: tikv_client::metrics::BackoffType::PdRpc,
+            ..
+        } => errors::new(""),
+        other => errors::new(other.to_string()),
+    }
+}
+
 fn convert_store(s: metapb::Store) -> DiagStoreMeta {
     DiagStoreMeta {
         id: s.id,
@@ -379,7 +390,7 @@ impl DiagStorage for TikvStore {
             let regions = diag
                 .load_regions_in_key_range(start_key, end_key, max_sleep_ms)
                 .await
-                .map_err(map_client_err)?;
+                .map_err(map_load_regions_err)?;
             Ok(regions
                 .into_iter()
                 .map(|r| {
@@ -415,5 +426,36 @@ impl DiagStorage for TikvStore {
                 })
                 .collect())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tidb_base::{mysql, terror};
+    use tikv_client::metrics::BackoffType;
+
+    #[test]
+    fn load_regions_pd_timeout_maps_to_mysql_1105_empty_msg() {
+        let pd_timeout = tikv_client::Error::BackoffExhausted {
+            kind: BackoffType::PdRpc,
+            last: Box::new(tikv_client::Error::PdClientError(
+                "deadline exceeded".to_owned(),
+            )),
+        };
+        let err = map_load_regions_err(pd_timeout);
+        let sql_err = terror::to_sql_error(&err);
+        assert_eq!(sql_err.code, mysql::ErrUnknown);
+        assert_eq!(sql_err.state, "HY000");
+        assert_eq!(sql_err.message, b"");
+
+        let other = map_load_regions_err(tikv_client::Error::PdClientError("pd down".to_owned()));
+        let other_sql = terror::to_sql_error(&other);
+        assert_eq!(other_sql.code, mysql::ErrUnknown);
+        assert!(
+            String::from_utf8_lossy(&other_sql.message).contains("pd down"),
+            "unexpected message: {:?}",
+            String::from_utf8_lossy(&other_sql.message)
+        );
     }
 }
