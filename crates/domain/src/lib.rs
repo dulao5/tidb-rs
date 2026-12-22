@@ -18,15 +18,20 @@ pub mod column_stats_usage;
 pub mod domain;
 pub mod domain_sysvars;
 pub mod infosync;
+pub mod keys;
 pub mod mdl;
 pub mod meta_policy;
+pub mod min_start_ts;
 pub mod optimize_trace;
 pub mod plan_cache;
+pub mod privilege;
 pub mod runaway_watches;
 pub mod schema_checker;
 pub mod schema_validator;
+pub mod server_id;
 pub mod stats_kv;
 pub mod syncer;
+pub mod sysvar_sync;
 pub mod topn_slow_query;
 pub mod upgrade_guard;
 pub mod user_attributes;
@@ -80,8 +85,20 @@ pub use meta_policy::{
     DEFAULT_META_FULL_LOAD_TIMEOUT, DEFAULT_META_JITTER_PERCENT, DEFAULT_META_PROBE_TIMEOUT,
     MetaReadPolicy, MetaReadTier,
 };
+pub use min_start_ts::{
+    DEFAULT_GC_MAX_WAIT_SECS, DEFAULT_MIN_START_TS_INTERVAL, MinStartTsTracker, StartTsGuard,
+    compute_min_start_ts, gc_max_wait_time_secs,
+};
 pub use plan_cache::{
     apply_instance_plan_cache_limits, instance_plan_cache_limits, set_new_instance_plan_cache,
+};
+pub use privilege::{
+    PrivilegeEvent, PrivilegeSync, apply_privilege_reload_outcome, batch_read_more_data,
+    decode_mysql_columns_priv, decode_mysql_db, decode_mysql_default_roles,
+    decode_mysql_global_grants, decode_mysql_global_priv, decode_mysql_global_variables,
+    decode_mysql_role_edges, decode_mysql_tables_priv, decode_mysql_user, decode_privilege_event,
+    decode_set_to_privilege, load_default_password_lifetime_from_storage,
+    load_privileges_from_storage, priv_reload_event,
 };
 pub use runaway_watches::{
     MAX_WATCH_LIST_CAP, RawRunawayWatch, RunawayWatchRow, decode_runaway_watch_row,
@@ -97,6 +114,14 @@ pub use schema_checker::{
 pub use schema_validator::{
     CheckResult, FlashbackKiller, SchemaValidator, SchemaVerGetter, new_schema_validator,
 };
+pub use server_id::{
+    KeeperAction, KillAllConnectionsFn, LOST_CONNECTION_TO_PD_TIMEOUT,
+    SERVER_ID_CHECK_RESTORED_INTERVAL, SERVER_ID_KEEPALIVE_INTERVAL, SERVER_ID_TTL,
+    ServerIdChangeFn, ServerIdTiming, init_by_ldflags_for_global_kill,
+    propose_server_id_from_state, propose_server_id_from_used,
+};
+#[cfg(feature = "etcd")]
+pub use server_id::{ServerIdLease, find_server_rpc_url};
 pub use stats_kv::{DomainStatsReadSnapshot, DomainStatsStorageReader};
 pub use syncer::{
     DDL_SESSION_TTL, DDLAllSchemaVersions, DDLAllSchemaVersionsByJob, DDLGlobalSchemaVersion,
@@ -104,6 +129,7 @@ pub use syncer::{
     KEY_OP_DEFAULT_TIMEOUT, KEY_OP_RETRY_INTERVAL, OnGlobalVersionFn, SchemaSyncer,
     new_etcd_syncer,
 };
+pub use sysvar_sync::{OnRebuildCallback, SysVarSync};
 pub use topn_slow_query::SlowQueryInfo;
 pub use upgrade_guard::{
     BootstrapSource, OnNodeRefusalFn, RefusalBackoff, SystableSource, UpgradeGuard,

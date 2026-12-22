@@ -11,7 +11,7 @@ publish.workspace = true
 default = []
 # Real etcd v3 client backend (`EtcdClientBackend`), enabled by cluster-connected crates so
 # pure-Rust Go-ported crate CI jobs stay free of `protoc` build dependencies.
-etcd = ["dep:etcd-client"]
+etcd = ["dep:etcd-client", "tidb-store/etcd"]
 
 [dependencies]
 # Errors (M-ERR), config (TreatOldVersionUTF8AsUTF8MB4).
@@ -38,8 +38,10 @@ tidb-statistics = { workspace = true }
 async-trait = { workspace = true }
 # tidb_schema_cache_size, tidb_schema_version_cache_limit, SessionManager, GCMaxWaitTime, DomainAccessor.
 tidb-sessionctx = { workspace = true }
-# Shared SysVarCache for Domain.GetSessionCache / Domain.GetGlobalVar.
+# Shared SysVarCache for Domain.GetSessionCache / Domain.GetGlobalVar and SysVarSync.
 tidb-systable = { workspace = true }
+# Cluster mysql.* privilege cache and Handle for Domain.LoadPrivilegeLoop / PrivilegeHandle (rank 8 < 12).
+tidb-privilege = { workspace = true }
 # Control-plane BindInfoStore / BindInfoWriteTxn traits for D13.2 S4 (rank 11 < 12).
 tidb-store = { workspace = true }
 # Domain.m (Reload runs once at a time, held across the loads' awaits); the instance plan
@@ -64,6 +66,7 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 protobuf = { workspace = true }
+tidb-memory = { workspace = true }
 tidb-runtime = { workspace = true }
 tipb = { workspace = true }
 tokio = { workspace = true, features = ["sync", "macros", "rt", "rt-multi-thread", "time"] }

@@ -4223,4 +4223,50 @@ mod tests {
         assert_eq!(err.to_string(), "context deadline exceeded");
         assert_eq!(persistent.calls.load(Ordering::SeqCst), 5);
     }
+
+    #[test]
+    fn server_info_go_json_wire_format_and_version_string() {
+        const GO_JSON: &str = r#"{"version":"8.0.11-TiDB-v8.5.8","git_hash":"8b857efa20363d50a8fa2ea7dd9809a85a61b115","ddl_id":"f989950c-7c23-42e3-84c0-42c797d4063c","ip":"127.0.0.1","listening_port":29000,"status_port":35080,"lease":"45s","start_timestamp":1793090405,"server_id":841,"labels":{}}"#;
+        let info: ServerInfo = serde_json::from_str(GO_JSON).unwrap();
+        assert_eq!(info.ddl_id, "f989950c-7c23-42e3-84c0-42c797d4063c");
+        assert_eq!(info.listening_port, 29000);
+        assert_eq!(info.server_id, 841);
+        assert!(!info.disable_rpc);
+        let mut ours: serde_json::Value = serde_json::from_str(&info.to_json()).unwrap();
+        assert_eq!(
+            ours.as_object_mut().unwrap().remove("disable_rpc"),
+            Some(false.into())
+        );
+        let go: serde_json::Value = serde_json::from_str(GO_JSON).unwrap();
+        assert_eq!(ours, go);
+        let encoded = info.to_json().replace(r#","disable_rpc":false"#, "");
+        assert_eq!(encoded, GO_JSON, "field order and formatting match Go");
+
+        let fresh = ServerInfo::new("10.0.0.5".to_owned(), 4001, 0);
+        let fresh_json: serde_json::Value = serde_json::from_str(&fresh.to_json()).unwrap();
+        assert_eq!(fresh_json["server_id"], 0);
+        assert_eq!(fresh_json["disable_rpc"], true);
+        assert_eq!(
+            fresh_json["labels"],
+            serde_json::json!({"role": "read-only"})
+        );
+        assert!(fresh.key().starts_with("/tidb/server/info/"));
+        assert_eq!(
+            uuid::Uuid::parse_str(&fresh.ddl_id)
+                .unwrap()
+                .get_version_num(),
+            4
+        );
+
+        let v = version_string();
+        let rest = &v[v.find("-TiDB-").unwrap() + "-TiDB-".len()..];
+        let rest = rest.strip_prefix('v').unwrap();
+        let (core, meta) = rest.split_once('+').unwrap();
+        let nums: Vec<u32> = core.split('.').map(|p| p.parse().unwrap()).collect();
+        assert!(nums >= vec![8, 4, 0], "{v}");
+        assert!(meta.starts_with("tidb-rs."), "{v}");
+        assert!(meta.matches('-').count() <= 1, "{v}");
+        let formatted = &v[v.find("TiDB-").unwrap() + 5..][1..];
+        assert!(formatted.starts_with("8.5.8+tidb-rs."), "{formatted}");
+    }
 }

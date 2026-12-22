@@ -25,7 +25,6 @@ pub mod privilege_loader;
 mod registry;
 mod schema_validator;
 pub mod server_id;
-pub mod serverinfo;
 mod sync;
 pub mod systable_io;
 pub mod sysvar_loader;
@@ -47,10 +46,10 @@ pub use crate::registry::TxnMdlGuard;
 pub use crate::schema_validator::SchemaCheckError;
 pub use crate::schema_validator::SchemaCheckRetry;
 pub use crate::server_id::{ServerIdLease, ServerIdTiming, find_server_rpc_url};
-pub use crate::serverinfo::ServerInfo;
 pub use crate::sync::SchemaSync;
 pub use crate::sync::SyncConfig;
 pub use crate::sysvar_loader::SysVarSync;
+pub use tidb_domain::infosync::ServerInfo;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
