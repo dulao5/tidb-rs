@@ -182,11 +182,6 @@ struct Args {
     /// `tidb-mysql-protocol`, retired in Part 2g-2).
     #[arg(long, default_value = "server", value_parser = ["poc", "server"])]
     protocol_engine: String,
-    /// Schema sync engine (D06.5 spec §3 Phase 2): `domain` (ported `tidb-domain`
-    /// `EtcdSchemaSyncer` + `Domain::load_schema_in_loop` + dual-stack MDL + stats loop,
-    /// default) or `poc` (rollback flag to legacy `poc-domain` sync loop).
-    #[arg(long, default_value = "domain", value_parser = ["poc", "domain"])]
-    schema_sync_engine: String,
     /// Record which engine ran each connection's last statement and serve it on the status
     /// port as `GET /debug/route?conn=<id>` (the test harness's coverage census, #260; off by
     /// default). TIDB_RS_ROUTE_TRACE=1 turns it on too.
@@ -843,9 +838,8 @@ fn main() {
         })?;
         // `@@global.tidb_external_ts` reads PD through `GetExternalTimestamp` (Go registers it
         // in `Domain.initDomainSysVars`). Register it over the control-plane store now, so
-        // runs without a ported domain (schema sync off, `--schema-sync-engine=poc` with the
-        // new stack off) have it too; the domain, when built, re-registers it over its own
-        // control-plane store. The store lives until `main` returns.
+        // runs without schema sync have it too; the domain, when built, re-registers it over
+        // its own control-plane store. The store lives until `main` returns.
         let ctrl_store: std::sync::Arc<dyn tidb_kv::kv::Storage> =
             std::sync::Arc::new(ctrl_kv.store_driver().map_err(|e| {
                 std::io::Error::other(format!("control-plane store driver: {e}"))
@@ -1050,9 +1044,6 @@ fn main() {
             cfg.limits.max_staleness = effective_max_staleness;
             cfg.stats_lease = stats_lease;
             cfg.stall_file = args.schema_sync_stall_file.clone();
-            // The new stack's InfoSchema (the ported domain) only when the new stack is on.
-            cfg.ported_domain = new_stack.uses_ported_domain();
-            cfg.use_domain_sync_loop = args.schema_sync_engine == "domain";
             cfg.acquire_server_id = tidb_cfg.enable_global_kill;
             cfg.enable_32bits_conn_id = tidb_cfg.enable_32bits_connection_id;
             if tidb_cfg.enable_global_kill {
@@ -2146,39 +2137,19 @@ mod tests {
     }
 
     #[test]
-    fn schema_sync_engine_cli_parsing() {
+    fn schema_sync_engine_poc_flag_is_removed() {
         let default_args = Args::try_parse_from(["tidb-server", "--pd", "127.0.0.1:2379"]).unwrap();
-        assert_eq!(default_args.schema_sync_engine, "domain");
+        assert!(default_args.schema_sync);
 
-        let domain_args = Args::try_parse_from([
-            "tidb-server",
-            "--pd",
-            "127.0.0.1:2379",
-            "--schema-sync-engine",
-            "domain",
-        ])
-        .unwrap();
-        assert_eq!(domain_args.schema_sync_engine, "domain");
-
-        let poc_args = Args::try_parse_from([
+        let poc_rejected = Args::try_parse_from([
             "tidb-server",
             "--pd",
             "127.0.0.1:2379",
             "--schema-sync-engine=poc",
-        ])
-        .unwrap();
-        assert_eq!(poc_args.schema_sync_engine, "poc");
-
-        let invalid = Args::try_parse_from([
-            "tidb-server",
-            "--pd",
-            "127.0.0.1:2379",
-            "--schema-sync-engine",
-            "invalid",
         ]);
         assert!(
-            invalid.is_err(),
-            "unknown schema-sync-engine must be rejected"
+            poc_rejected.is_err(),
+            "retired --schema-sync-engine=poc flag must be rejected"
         );
     }
 
