@@ -60,7 +60,6 @@ use tidb_infoschema::memtables::{
 };
 use tidb_infoschema::metadef::ClusterTableInstanceColumnName;
 use tidb_infoschema::metric_table_def::METRIC_TABLE_MAP;
-use tidb_infoschema::table::TableRef;
 use tidb_infoschema::table::column::{get_col_default_value, new_col_desc, to_column};
 use tidb_infoschema::util::misc::is_system_view;
 use tidb_memory::meminfo::get_mem_total_ignore_err;
@@ -3929,100 +3928,21 @@ impl GlobalVarAccessor for NoopGlobalVarAccessor {
     }
 }
 
-/// Local [`InfoSchemaLookup`] wrapper holding asynchronously preloaded view dependencies so
-/// synchronous [`PlanBuilder::build_data_source_from_view`] never suffers SIEVE cache eviction
-/// `blocked("D06.3")` misses (spec §2.2(3)).
-#[derive(Clone)]
-struct PreloadedViewIS {
-    inner: InfoSchemaRef,
-    by_name: HashMap<(String, String), TableRef>,
-    by_id: HashMap<i64, TableRef>,
-}
-
-impl InfoSchemaLookup for PreloadedViewIS {
-    // glue: InfoSchemaLookup delegation with preloaded view-dependency override
-    fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
-        if let Some(t) = self.by_name.get(&(schema.l.clone(), table.l.clone())) {
-            return Ok(Arc::clone(t.meta()));
-        }
-        InfoSchemaLookup::table_by_name(self.inner.as_ref(), schema, table)
-    }
-
-    // glue: InfoSchemaLookup delegation with preloaded view-dependency override
-    fn full_table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Option<TableRef>, Error> {
-        if let Some(t) = self.by_name.get(&(schema.l.clone(), table.l.clone())) {
-            return Ok(Some(Arc::clone(t)));
-        }
-        InfoSchemaLookup::full_table_by_name(self.inner.as_ref(), schema, table)
-    }
-
-    // glue: InfoSchemaLookup delegation with preloaded view-dependency override
-    fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
-        if let Some(t) = self.by_id.get(&id) {
-            return Ok(Some(Arc::clone(t.meta())));
-        }
-        InfoSchemaLookup::table_by_id(self.inner.as_ref(), id)
-    }
-
-    // glue: InfoSchemaLookup delegation with preloaded view-dependency override
-    fn full_table_by_id(&self, id: i64) -> Result<Option<TableRef>, Error> {
-        if let Some(t) = self.by_id.get(&id) {
-            return Ok(Some(Arc::clone(t)));
-        }
-        InfoSchemaLookup::full_table_by_id(self.inner.as_ref(), id)
-    }
-
-    // glue: InfoSchemaLookup delegation with preloaded view-dependency override
-    fn find_table_by_tbl_or_part_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
-        if let Some(t) = self.by_id.get(&id) {
-            return Ok(Some(Arc::clone(t.meta())));
-        }
-        InfoSchemaLookup::find_table_by_tbl_or_part_id(self.inner.as_ref(), id)
-    }
-
-    // glue: InfoSchemaLookup delegation to inner InfoSchema
-    fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
-        InfoSchemaLookup::schema_name_by_id(self.inner.as_ref(), id)
-    }
-
-    // glue: InfoSchemaLookup delegation to inner InfoSchema
-    fn schema_by_id(&self, id: i64) -> Option<Arc<tidb_model::DBInfo>> {
-        InfoSchemaLookup::schema_by_id(self.inner.as_ref(), id)
-    }
-
-    // glue: InfoSchemaLookup delegation to inner InfoSchema
-    fn schema_meta_version(&self) -> i64 {
-        InfoSchemaLookup::schema_meta_version(self.inner.as_ref())
-    }
-
-    // glue: InfoSchemaLookup delegation to inner InfoSchema
-    fn has_temporary_table(&self) -> bool {
-        InfoSchemaLookup::has_temporary_table(self.inner.as_ref())
-    }
-
-    // glue: InfoSchemaLookup snapshot clone
-    fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
-        Arc::new(self.clone())
-    }
-}
-
 /// Recursively preloads all tables and nested views referenced by `view_tbl`'s `SELECT` AST into
-/// a local [`PreloadedViewIS`] map (spec §2.2(3)).
-// glue: async preloader avoiding SIEVE eviction D06.3 misses during synchronous view expansion
+/// a shared [`tidb_planner::core::plan_cache_utils::PreloadedInfoSchema`] (D06.3 Part 2 §2.3).
+// glue: async preloader avoiding SIEVE eviction misses during synchronous view expansion
 async fn preload_view_tables(
     is: &InfoSchemaRef,
     schema: &CIStr,
     view_tbl: &Arc<TableInfo>,
     parse_opts: &ParseOptions,
-) -> Result<PreloadedViewIS, Error> {
-    let mut by_name: HashMap<(String, String), TableRef> = HashMap::new();
-    let mut by_id: HashMap<i64, TableRef> = HashMap::new();
+) -> Result<tidb_planner::core::plan_cache_utils::PreloadedInfoSchema, Error> {
+    let mut pinned = tidb_infoschema::PinnedTables::default();
     let mut queue: VecDeque<(String, String)> = VecDeque::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
 
     if let Some(t) = tidb_infoschema::table::mock_table_from_meta(Arc::clone(view_tbl)) {
-        by_name.insert((schema.l.clone(), view_tbl.name.l.clone()), Arc::clone(&t));
-        by_id.insert(view_tbl.id, t);
+        pinned.insert(&schema.l, t);
     }
     seen.insert((schema.l.clone(), view_tbl.name.l.clone()));
 
@@ -4050,9 +3970,8 @@ async fn preload_view_tables(
             .await
         {
             Ok(tbl_ref) => {
-                let meta = tbl_ref.meta();
-                by_name.insert(key, Arc::clone(&tbl_ref));
-                by_id.insert(meta.id, Arc::clone(&tbl_ref));
+                let meta = Arc::clone(tbl_ref.meta());
+                pinned.insert(&key.0, tbl_ref);
                 if let Some(inner_view) = meta.view.as_deref()
                     && let Ok(parsed) = tidb_parser::parse(&inner_view.select_stmt, parse_opts)
                     && let [inner_stmt] = parsed.stmts.as_slice()
@@ -4067,18 +3986,24 @@ async fn preload_view_tables(
                     }
                 }
             }
-            Err(err) if blocked_by(&err).is_some() || is_incompatible_metadata(&err) => {
+            Err(err)
+                if blocked_by(&err).is_some()
+                    || is_incompatible_metadata(&err)
+                    || tidb_planner::core::plan_cache_utils::is_table_not_resident(&err)
+                        .is_some() =>
+            {
                 return Err(err);
             }
             Err(_) => {}
         }
     }
 
-    Ok(PreloadedViewIS {
-        inner: Arc::clone(is),
-        by_name,
-        by_id,
-    })
+    Ok(
+        tidb_planner::core::plan_cache_utils::PreloadedInfoSchema::new(
+            Arc::clone(is) as Arc<dyn InfoSchemaLookup>,
+            Arc::new(pinned),
+        ),
+    )
 }
 
 /// Pre-expanded view outcome recorded in `build_mem_table` (before `Executor::open`).
@@ -4184,7 +4109,10 @@ pub(crate) async fn expand_view_for_columns(
             })
         }
         Err(err) => {
-            if blocked_by(&err).is_some() || is_incompatible_metadata(&err) {
+            if blocked_by(&err).is_some()
+                || is_incompatible_metadata(&err)
+                || tidb_planner::core::plan_cache_utils::is_table_not_resident(&err).is_some()
+            {
                 return Err(err);
             }
             Ok(ViewExpandResult::Warning(Some(err)))

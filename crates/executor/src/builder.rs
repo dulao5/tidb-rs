@@ -1937,6 +1937,8 @@ impl ExecutorBuilder {
                         Err(err) => {
                             if tidb_base::blocked::blocked_by(&err).is_some()
                                 || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+                                || tidb_planner::core::plan_cache_utils::is_table_not_resident(&err)
+                                    .is_some()
                             {
                                 self.err = Some(err);
                                 return None;

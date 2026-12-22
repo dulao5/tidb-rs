@@ -153,6 +153,13 @@ pub struct SessCtx {
     pub(crate) domain: Option<Arc<tidb_domain::Domain>>,
     /// Table IDs confirmed absent during an active SIEVE-miss compile retry (dropped between lookup and warm-up).
     pub(crate) nonexistent_domain_tables: std::collections::HashSet<i64>,
+    /// Statement-local pinned table maps (`PreloadedInfoSchema`) active strictly during a single
+    /// compile/prepare frame; cleared via [`ClearPinnedOnDrop`] on return, error, panic, or cancel
+    /// (D06.3 Part 2 §2.3 non-retention invariant).
+    pub(crate) stmt_pinned: Arc<parking_lot::Mutex<StmtPinnedTables>>,
+    /// Optional test observer invoked whenever a new `Arc<PinnedTables>` is created for a compile
+    /// frame (always `None` in production).
+    pub(crate) pinned_observer: Option<PinnedTablesObserver>,
     /// The isolation read engines in effect before a TiKV-only re-plan of the running
     /// statement (ruling R62, D05.3 spec §12); restored when `Compile` is done, or at the next
     /// statement if planning panicked.
@@ -385,14 +392,246 @@ const _: () = {
     send::<ast::Stmt>();
 };
 
-/// Upper bound on synchronous SIEVE-miss compile retries after warming `Domain::info_schema`.
-const MAX_SIEVE_MISS_RETRIES: usize = 8;
+/// Maximum consecutive SIEVE-miss compile retries that fail to pin at least one new table
+/// (D06.3 Part 2 §2.3 progress-based termination).
+const MAX_NO_PROGRESS_RETRIES: usize = 2;
+
+/// Hard per-statement anti-OOM ceiling on pinned tables during compile (D06.3 Part 2 §2.3).
+const MAX_PINNED_TABLES_PER_STMT: usize = 4096;
+
+/// Statement-local pinned table references keyed by schema version, active strictly within a
+/// single compile/prepare stack frame (D06.3 Part 2 §2.3).
+/// Test hook callback invoked when a compile frame allocates a new `Arc<PinnedTables>`.
+pub type PinnedTablesObserver = Arc<dyn Fn(&Arc<tidb_infoschema::PinnedTables>) + Send + Sync>;
+
+#[derive(Default)]
+pub(crate) struct StmtPinnedTables {
+    /// `schema_version -> Arc<PinnedTables>` for txn / stale-read InfoSchemas.
+    pinned: HashMap<i64, Arc<tidb_infoschema::PinnedTables>>,
+    /// `(schema_version, Arc<PinnedTables>)` for the live domain InfoSchema (at most one active
+    /// version at a time so concurrent domain DDL reloads never appear as unbounded new-table
+    /// progress).
+    domain_pinned: Option<(i64, Arc<tidb_infoschema::PinnedTables>)>,
+}
+
+impl StmtPinnedTables {
+    // glue: lookup pinned tables for a txn or stale-read InfoSchema version
+    fn for_version(&self, ver: i64) -> Option<Arc<tidb_infoschema::PinnedTables>> {
+        if let Some(p) = self.pinned.get(&ver) {
+            return Some(Arc::clone(p));
+        }
+        if let Some((dv, p)) = &self.domain_pinned
+            && *dv == ver
+        {
+            return Some(Arc::clone(p));
+        }
+        None
+    }
+
+    // glue: lookup pinned tables for the domain InfoSchema version
+    fn for_domain_version(&self, ver: i64) -> Option<Arc<tidb_infoschema::PinnedTables>> {
+        if let Some((dv, p)) = &self.domain_pinned
+            && *dv == ver
+        {
+            return Some(Arc::clone(p));
+        }
+        self.pinned.get(&ver).map(Arc::clone)
+    }
+
+    // glue: merge a preloaded PinnedTables batch for a txn/stale-read schema version; returns
+    // the newly created Arc if a fresh entry was allocated so callers can notify observers
+    // outside the lock.
+    fn insert_txn_batch(
+        &mut self,
+        ver: i64,
+        batch: tidb_infoschema::PinnedTables,
+    ) -> Option<Arc<tidb_infoschema::PinnedTables>> {
+        if batch.is_empty() {
+            return None;
+        }
+        let mut remaining = MAX_PINNED_TABLES_PER_STMT.saturating_sub(self.total_pinned());
+        if remaining == 0 {
+            return None;
+        }
+        match self.pinned.entry(ver) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let mut capped = tidb_infoschema::PinnedTables::default();
+                for ((sc, _), tbl) in batch.by_name {
+                    if remaining == 0 {
+                        break;
+                    }
+                    capped.insert(&sc, tbl);
+                    remaining -= 1;
+                }
+                if capped.is_empty() {
+                    return None;
+                }
+                let arc = Arc::new(capped);
+                e.insert(Arc::clone(&arc));
+                Some(arc)
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let dst = Arc::make_mut(e.get_mut());
+                for ((sc, _), tbl) in batch.by_name {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let tid = tbl.meta().id;
+                    let is_new = !dst.by_id.contains_key(&tid);
+                    dst.insert(&sc, tbl);
+                    if is_new {
+                        remaining -= 1;
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    // glue: merge a preloaded PinnedTables batch for the live domain schema version
+    fn insert_domain_batch(
+        &mut self,
+        ver: i64,
+        batch: tidb_infoschema::PinnedTables,
+    ) -> Option<Arc<tidb_infoschema::PinnedTables>> {
+        if batch.is_empty() {
+            return None;
+        }
+        if let Some((dv, existing)) = &mut self.domain_pinned
+            && *dv == ver
+        {
+            let dst = Arc::make_mut(existing);
+            dst.by_name.extend(batch.by_name);
+            dst.by_id.extend(batch.by_id);
+            dst.by_part_id.extend(batch.by_part_id);
+            return None;
+        }
+        let arc = Arc::new(batch);
+        self.domain_pinned = Some((ver, Arc::clone(&arc)));
+        Some(arc)
+    }
+
+    // glue: pin a single table via Arc::make_mut on retry (txn / stale-read InfoSchema)
+    fn pin_txn_table(
+        &mut self,
+        ver: i64,
+        schema_lower: Option<&str>,
+        tbl: tidb_infoschema::table::TableRef,
+    ) -> Option<Arc<tidb_infoschema::PinnedTables>> {
+        match self.pinned.entry(ver) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let mut p = tidb_infoschema::PinnedTables::default();
+                p.insert_by_id(schema_lower, tbl);
+                let arc = Arc::new(p);
+                e.insert(Arc::clone(&arc));
+                Some(arc)
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                Arc::make_mut(e.get_mut()).insert_by_id(schema_lower, tbl);
+                None
+            }
+        }
+    }
+
+    // glue: pin a single table via Arc::make_mut on retry (live domain InfoSchema)
+    fn pin_domain_table(
+        &mut self,
+        ver: i64,
+        schema_lower: Option<&str>,
+        tbl: tidb_infoschema::table::TableRef,
+    ) -> Option<Arc<tidb_infoschema::PinnedTables>> {
+        if let Some((dv, existing)) = &mut self.domain_pinned
+            && *dv == ver
+        {
+            Arc::make_mut(existing).insert_by_id(schema_lower, tbl);
+            return None;
+        }
+        let mut p = tidb_infoschema::PinnedTables::default();
+        p.insert_by_id(schema_lower, tbl);
+        let arc = Arc::new(p);
+        self.domain_pinned = Some((ver, Arc::clone(&arc)));
+        Some(arc)
+    }
+
+    // glue: progress counts `(txn_pinned_count, domain_pinned_count)` for retry termination
+    fn progress_counts(&self) -> (usize, usize) {
+        let txn_cnt: usize = self.pinned.values().map(|p| p.len()).sum();
+        let dom_cnt = self.domain_pinned.as_ref().map_or(0, |(_, p)| p.len());
+        (txn_cnt, dom_cnt)
+    }
+
+    // glue: total pinned tables across txn and domain overlays
+    fn total_pinned(&self) -> usize {
+        let (a, b) = self.progress_counts();
+        a + b
+    }
+
+    // glue: drop all statement-local pinned table references
+    pub(crate) fn clear(&mut self) {
+        self.pinned.clear();
+        self.domain_pinned = None;
+    }
+}
+
+/// Snapshot of both `related_table_for_mdl` and `txn_manager.mdl_tables` table IDs taken before
+/// compiling a statement so compile retries roll back speculative MDL attachments without
+/// discarding earlier statements' `TempTableGlobal` attachments in the same transaction.
+struct MdlRollbackSnapshot {
+    related_ids: std::collections::HashSet<i64>,
+    mdl_table_ids: std::collections::HashSet<i64>,
+}
+
+impl MdlRollbackSnapshot {
+    // glue: capture pre-compile MDL lock & mdl_tables snapshot
+    fn capture(core: &SessionCore) -> Self {
+        let related_ids = core
+            .sctx
+            .vars
+            .state
+            .txn_ctx
+            .related_table_for_mdl()
+            .map_or_else(Default::default, |mdl| {
+                mdl.0.lock().keys().copied().collect()
+            });
+        let mdl_table_ids = core
+            .txn_manager
+            .mdl_tables()
+            .read()
+            .as_ref()
+            .map_or_else(Default::default, tidb_infoschema::SessionTables::table_ids);
+        Self {
+            related_ids,
+            mdl_table_ids,
+        }
+    }
+
+    // glue: roll back speculative MDL locks & mdl_tables attachments from a retried compile
+    fn rollback(&self, core: &SessionCore) {
+        if let Some(mdl) = core.sctx.vars.state.txn_ctx.related_table_for_mdl() {
+            mdl.0.lock().retain(|tid, _| self.related_ids.contains(tid));
+        }
+        if let Some(st) = core.txn_manager.mdl_tables().write().as_mut() {
+            st.retain_ids(&self.mdl_table_ids);
+        }
+    }
+}
+
+/// RAII guard clearing [`SessCtx::stmt_pinned`] on scope exit (normal return, error, panic, or
+/// future cancellation), enforcing the D06.3 §2.3 non-retention invariant.
+struct ClearPinnedOnDrop(Arc<parking_lot::Mutex<StmtPinnedTables>>);
+
+impl Drop for ClearPinnedOnDrop {
+    // glue: drop-time cleanup for statement-local PinnedTables
+    fn drop(&mut self) {
+        self.0.lock().clear();
+    }
+}
 
 /// Loads the tables `stmt` names into the table cache of the session's InfoSchema
-/// (`InfoSchema.TableByName`, which refills the cache), and also into the live domain
-/// InfoSchema when its version differs, so that the synchronous planner finds them there
-/// (D06.3 spec §11.2, D06.5 Part 2c). Errors are left to the planner's own lookup.
-// glue: the table loads before planning (D06.3 spec §11.2)
+/// (`InfoSchema.TableByName`, which refills the cache) and pins the returned `TableRef`s in
+/// `sctx.stmt_pinned` for the active compile frame, and also loads/pins into the live domain
+/// InfoSchema when its version differs (D06.3 Part 2 §2.3, D06.5 Part 2c).
+// glue: the table loads and pinning before planning (D06.3 Part 2 §2.3)
 pub fn load_stmt_tables(
     sctx: &SessCtx,
     stmt: &ast::Stmt,
@@ -400,15 +639,45 @@ pub fn load_stmt_tables(
     load_stmt_tables_into(sctx, stmt, Vec::new())
 }
 
-/// [`load_stmt_tables`] into `targets` instead of the session's (and the live domain's)
-/// InfoSchema when `targets` is not empty: the InfoSchemas at a stale read ts (D05.4 stale
-/// read spec §2.7).
-// glue: the table loads before planning (D06.3 spec §11.2)
-pub fn load_stmt_tables_into(
+/// Loads and returns a standalone [`tidb_infoschema::PinnedTables`] for `stmt` against the
+/// session's current `InfoSchemaV2` without mutating `sctx.stmt_pinned` (used by
+/// `poc-session::router::prepare_cacheability`).
+// glue: standalone pinned table preloader for router::prepare_cacheability (D06.3 §2.3)
+pub fn load_stmt_tables_pinned(
     sctx: &SessCtx,
     stmt: &ast::Stmt,
-    targets: Vec<InfoSchemaRef>,
-) -> impl std::future::Future<Output = Result<(), Error>> + Send + use<> {
+) -> impl std::future::Future<Output = Result<(InfoSchemaRef, tidb_infoschema::PinnedTables), Error>>
++ Send
++ use<> {
+    let (names, default_db, parse_opts, is_show) = collect_stmt_table_targets(sctx, stmt);
+    let is = sctx.get_info_schema();
+    let pm = sctx.privilege_manager.clone();
+    let active_roles = sctx.vars.active_roles.clone();
+    async move {
+        let pinned = load_tables(
+            Arc::clone(&is),
+            &names,
+            &default_db,
+            &parse_opts,
+            pm.as_deref(),
+            &active_roles,
+            is_show,
+        )
+        .await?;
+        Ok((is, pinned))
+    }
+}
+
+// glue: shared table-name extraction for load_stmt_tables_into and load_stmt_tables_pinned
+fn collect_stmt_table_targets(
+    sctx: &SessCtx,
+    stmt: &ast::Stmt,
+) -> (
+    Vec<(String, String)>,
+    String,
+    tidb_parser::ParseOptions,
+    bool,
+) {
     let parse_opts = sctx.vars.parse_options(false);
     let is_show_stmt = |s: &ast::Stmt| match s {
         ast::Stmt::Show(_) => true,
@@ -478,6 +747,19 @@ pub fn load_stmt_tables_into(
             (!schema.is_empty()).then_some((schema, table))
         })
         .collect();
+    (names, default_db, parse_opts, is_show)
+}
+
+/// [`load_stmt_tables`] into `targets` instead of the session's (and the live domain's)
+/// InfoSchema when `targets` is not empty: the InfoSchemas at a stale read ts (D05.4 stale
+/// read spec §2.7).
+// glue: the table loads and pinning before planning (D06.3 Part 2 §2.3)
+pub fn load_stmt_tables_into(
+    sctx: &SessCtx,
+    stmt: &ast::Stmt,
+    targets: Vec<InfoSchemaRef>,
+) -> impl std::future::Future<Output = Result<(), Error>> + Send + use<> {
+    let (names, default_db, parse_opts, is_show) = collect_stmt_table_targets(sctx, stmt);
     let stale_targets = !targets.is_empty();
     let is = sctx.get_info_schema();
     // For `ast::Stmt::Execute`, only warm `is` (including `CachedSnapshot` / post-reload schemas);
@@ -493,13 +775,23 @@ pub fn load_stmt_tables_into(
             .and_then(|d| d.info_schema())
             .filter(|live| live.schema_meta_version() != is.schema_meta_version())
     };
-    let mut load_targets = if stale_targets { targets } else { vec![is] };
-    load_targets.extend(live_domain_is);
+    let load_targets: Vec<(InfoSchemaRef, bool)> = if stale_targets {
+        targets.into_iter().map(|t| (t, false)).collect()
+    } else {
+        let mut v = vec![(is, false)];
+        if let Some(live) = live_domain_is {
+            v.push((live, true));
+        }
+        v
+    };
     let pm = sctx.privilege_manager.clone();
     let active_roles = sctx.vars.active_roles.clone();
+    let stmt_pinned = Arc::clone(&sctx.stmt_pinned);
+    let observer = sctx.pinned_observer.clone();
     async move {
-        for is in load_targets {
-            load_tables(
+        for (is, is_domain) in load_targets {
+            let ver = is.schema_meta_version();
+            let batch = load_tables(
                 is,
                 &names,
                 &default_db,
@@ -509,12 +801,25 @@ pub fn load_stmt_tables_into(
                 is_show,
             )
             .await?;
+            if !batch.is_empty() {
+                let created = {
+                    let mut guard = stmt_pinned.lock();
+                    if is_domain {
+                        guard.insert_domain_batch(ver, batch)
+                    } else {
+                        guard.insert_txn_batch(ver, batch)
+                    }
+                };
+                if let (Some(obs), Some(arc)) = (observer.as_ref(), created) {
+                    obs(&arc);
+                }
+            }
         }
         Ok(())
     }
 }
 
-// glue: the table loads before planning (D06.3 spec §11.2), recursively preloading view targets
+// glue: the table loads and pinning before planning (D06.3 Part 2 §2.3), recursively preloading view targets
 async fn load_tables(
     is: InfoSchemaRef,
     names: &[(String, String)],
@@ -523,7 +828,8 @@ async fn load_tables(
     pm: Option<&dyn tidb_privilege::PrivilegeManager>,
     active_roles: &[tidb_parser::auth::RoleIdentity],
     is_show: bool,
-) -> Result<(), Error> {
+) -> Result<tidb_infoschema::PinnedTables, Error> {
+    let mut pinned = tidb_infoschema::PinnedTables::default();
     let mut queue: std::collections::VecDeque<(String, String, bool)> = names
         .iter()
         .map(|(s, t)| (s.clone(), t.clone(), true))
@@ -531,7 +837,7 @@ async fn load_tables(
     let mut seen: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::with_capacity(names.len());
     while let Some((schema, table, is_top_level)) = queue.pop_front() {
-        let key = (schema.to_ascii_lowercase(), table.to_ascii_lowercase());
+        let key = (schema.to_lowercase(), table.to_lowercase());
         if !seen.insert(key.clone()) {
             continue;
         }
@@ -544,7 +850,11 @@ async fn load_tables(
             .await
         {
             Ok(tbl) => {
-                if let Some(view) = tbl.meta().view.as_deref() {
+                let view_select = tbl.meta().view.as_deref().map(|v| v.select_stmt.clone());
+                if pinned.len() < MAX_PINNED_TABLES_PER_STMT {
+                    pinned.insert(&key.0, tbl);
+                }
+                if let Some(select_stmt) = view_select {
                     // R29/R30: do not preload inner tables of a top-level view if the caller lacks
                     // privilege on the view itself, preventing inner-table metadata errors from
                     // preempting 1142.
@@ -567,7 +877,7 @@ async fn load_tables(
                             continue;
                         }
                     }
-                    if let Ok(out) = tidb_parser::parse(&view.select_stmt, parse_opts)
+                    if let Ok(out) = tidb_parser::parse(&select_stmt, parse_opts)
                         && let [view_stmt] = out.stmts.as_slice()
                     {
                         for (inner_schema, inner_table) in
@@ -591,16 +901,20 @@ async fn load_tables(
             Err(_) => {}
         }
     }
-    Ok(())
+    Ok(pinned)
 }
 
-/// Loads `table_id` into the live domain InfoSchema's SIEVE table cache after a synchronous
-/// `GetLatestIndexInfo` or MDL fallback cache miss.
-// glue: async SIEVE warm-up for bounded compile retry
-fn warm_domain_table(
+/// Loads `table_id` from the live domain InfoSchema's SIEVE table cache after a synchronous
+/// `GetLatestIndexInfo` or MDL fallback cache miss, returning `(schema_version, schema_lower,
+/// TableRef)` when found so the caller can pin it for the active compile frame.
+// glue: async SIEVE warm-up returning TableRef for compile-frame pinning
+fn warm_domain_table_ref(
     sctx: &SessCtx,
     table_id: i64,
-) -> impl std::future::Future<Output = Result<bool, Error>> + Send + use<> {
+) -> impl std::future::Future<
+    Output = Result<Option<(i64, Option<String>, tidb_infoschema::table::TableRef)>, Error>,
+> + Send
++ use<> {
     let live_is = if sctx.external_read.used_cached_snapshot_schema {
         sctx.external_read
             .cached_info_schema
@@ -611,13 +925,20 @@ fn warm_domain_table(
     };
     async move {
         let Some(live_is) = live_is else {
-            return Ok(false);
+            return Ok(None);
         };
+        let ver = live_is.schema_meta_version();
         let ctx = tidb_infoschema::infoschema_v2::with_refill_option(
             tidb_infoschema::infoschema_v2::Ctx::background(),
             true,
         );
-        Ok(live_is.table_by_id_checked(ctx, table_id).await?.is_some())
+        let Some(tbl) = live_is.table_by_id_checked(ctx, table_id).await? else {
+            return Ok(None);
+        };
+        let schema_lower = live_is
+            .schema_by_id(tbl.meta().dbid)
+            .map(|db| db.name.l.clone());
+        Ok(Some((ver, schema_lower, tbl)))
     }
 }
 
@@ -640,7 +961,7 @@ fn stmt_warn_counts(sctx: &SessCtx) -> (i64, i64) {
 async fn handle_stats_load_async_wait_retry(
     core: &mut SessionCore,
     err: &Error,
-    mdl_before: Option<&std::collections::HashSet<i64>>,
+    mdl_before: Option<&MdlRollbackSnapshot>,
     warn_count_before: i64,
     extra_warn_count_before: i64,
     preprocess_sub_queries_before: i64,
@@ -722,10 +1043,8 @@ async fn handle_stats_load_async_wait_retry(
         }
     }
 
-    if let Some(mdl_before) = mdl_before
-        && let Some(mdl) = core.sctx.vars.state.txn_ctx.related_table_for_mdl()
-    {
-        mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
+    if let Some(mdl_before) = mdl_before {
+        mdl_before.rollback(core);
     }
     {
         let sc = core.sctx.vars.stmt_ctx();
@@ -773,7 +1092,7 @@ async fn handle_subquery_async_eval_retry(
     state: &Arc<parking_lot::Mutex<SubqueryEvalState>>,
     err: &Error,
     subquery_read_ts_resolved: &mut bool,
-    mdl_before: Option<&std::collections::HashSet<i64>>,
+    mdl_before: Option<&MdlRollbackSnapshot>,
     warn_count_before: i64,
     extra_warn_count_before: i64,
     preprocess_sub_queries_before: i64,
@@ -902,10 +1221,8 @@ async fn handle_subquery_async_eval_retry(
         });
     }
 
-    if let Some(mdl_before) = mdl_before
-        && let Some(mdl) = core.sctx.vars.state.txn_ctx.related_table_for_mdl()
-    {
-        mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
+    if let Some(mdl_before) = mdl_before {
+        mdl_before.rollback(core);
     }
     {
         let sc = core.sctx.vars.stmt_ctx();
@@ -942,53 +1259,213 @@ async fn handle_subquery_async_eval_retry(
     Some(Ok(()))
 }
 
-/// Handles a typed SIEVE-miss sentinel error returned while compiling or preparing a statement.
+/// Handles a typed SIEVE-miss sentinel error returned while compiling or preparing a statement
+/// (`ErrTableNotResident` from `InfoSchemaLookup` or `ErrLatestTableNotResident` from
+/// `DomainAccessor`, D06.3 Part 2 §2.3).
 ///
-/// Returns `Some(Ok(()))` after warming `Domain::info_schema` (or recording a dropped table in
-/// `nonexistent_domain_tables`), truncating appended warnings back to `(warn_count_before,
-/// extra_warn_count_before)` and resetting `plan_ctx` for retry. Returns `Some(Err(mapped))`
-/// when retries are exhausted or warming fails without a live domain InfoSchema, and `None` when
-/// `err` is not a SIEVE-miss sentinel.
-// glue: shared bounded SIEVE-miss retry & warning-truncation handler for ExecuteStmt and PrepareStmt
+/// Uses progress-based termination: as long as a round pins at least one new table (or records
+/// a newly confirmed absent domain table), `no_progress_retries` resets to 0 so statements
+/// touching >8 tables under tight SIEVE never fail. Only consecutive no-progress rounds are
+/// bounded by [`MAX_NO_PROGRESS_RETRIES`] (and total pinned tables by
+/// [`MAX_PINNED_TABLES_PER_STMT`]), returning [`tidb_domain::ErrInfoSchemaChanged`] (`8028`)
+/// instead of `1235`.
+// glue: shared progress-based SIEVE-miss retry & pinning handler for ExecuteStmt and PrepareStmt
 async fn handle_sieve_miss_retry(
     core: &mut SessionCore,
     err: &Error,
-    retries: &mut usize,
+    no_progress_retries: &mut usize,
     warn_count_before: i64,
     extra_warn_count_before: i64,
 ) -> Option<Result<(), Error>> {
-    let tid = tidb_planner::util::domainmisc::is_latest_table_not_resident(err)?;
-    if *retries >= MAX_SIEVE_MISS_RETRIES {
+    let is_lookup_miss = tidb_planner::core::plan_cache_utils::is_table_not_resident(err);
+    let latest_tid = if is_lookup_miss.is_none() {
+        tidb_planner::util::domainmisc::is_latest_table_not_resident(err)
+    } else {
+        None
+    };
+    if is_lookup_miss.is_none() && latest_tid.is_none() {
+        return None;
+    }
+
+    let counts_before = core.sctx.stmt_pinned.lock().progress_counts();
+    let nonexistent_before = core.sctx.nonexistent_domain_tables.len();
+
+    if let Some(target) = is_lookup_miss {
+        let txn_is = core.txn_manager.get_txn_info_schema(&mut core.sctx);
+        let live_domain_is = if core.sctx.external_read.used_cached_snapshot_schema {
+            core.sctx
+                .external_read
+                .cached_info_schema
+                .as_ref()
+                .map(Arc::clone)
+        } else {
+            core.sctx.domain.as_ref().and_then(|d| d.info_schema())
+        };
+        let target_ver = match &target {
+            tidb_planner::core::plan_cache_utils::NotResidentTarget::ByName {
+                schema_version,
+                ..
+            }
+            | tidb_planner::core::plan_cache_utils::NotResidentTarget::ById {
+                schema_version,
+                ..
+            } => *schema_version,
+        };
+        let mut chosen: Option<(InfoSchemaRef, bool)> = None;
+        if let Some(ref is) = txn_is
+            && is.schema_meta_version() == target_ver
+        {
+            chosen = Some((Arc::clone(is), false));
+        }
+        if chosen.is_none()
+            && let Some(ref dom_is) = live_domain_is
+            && dom_is.schema_meta_version() == target_ver
+        {
+            let is_domain_only = txn_is
+                .as_ref()
+                .is_none_or(|t| t.schema_meta_version() != dom_is.schema_meta_version());
+            chosen = Some((Arc::clone(dom_is), is_domain_only));
+        }
+        if chosen.is_none() {
+            if let Some(stale_is) = core
+                .sctx
+                .stale_read_inputs
+                .info_schemas()
+                .find(|is| is.schema_meta_version() == target_ver)
+            {
+                chosen = Some((Arc::clone(stale_is), false));
+            } else if let Some(ref slot) = core.sctx.plan_cache_stale_read
+                && let Some(stale_is) = slot
+                    .lock()
+                    .inputs
+                    .as_ref()
+                    .and_then(|inp| {
+                        inp.info_schemas()
+                            .find(|is| is.schema_meta_version() == target_ver)
+                    })
+                    .map(Arc::clone)
+            {
+                chosen = Some((stale_is, false));
+            }
+        }
+        if let Some((target_is, is_domain)) = chosen {
+            let load_ver = target_is.schema_meta_version();
+            let ctx = tidb_infoschema::infoschema_v2::with_refill_option(
+                tidb_infoschema::infoschema_v2::Ctx::background(),
+                true,
+            );
+            let loaded: Option<(Option<String>, tidb_infoschema::table::TableRef)> = match target {
+                tidb_planner::core::plan_cache_utils::NotResidentTarget::ByName {
+                    schema,
+                    table,
+                    ..
+                } => match target_is
+                    .table_by_name(
+                        ctx,
+                        &tidb_parser::model::CIStr::new(&schema),
+                        &tidb_parser::model::CIStr::new(&table),
+                    )
+                    .await
+                {
+                    Ok(tbl) => Some((Some(schema.to_lowercase()), tbl)),
+                    Err(e)
+                        if tidb_base::incompatible_metadata::is_incompatible_metadata(&e)
+                            || tidb_infoschema::error::ErrTableNotExists.equal(&e) =>
+                    {
+                        return Some(Err(e));
+                    }
+                    Err(_) => None,
+                },
+                tidb_planner::core::plan_cache_utils::NotResidentTarget::ById {
+                    table_id, ..
+                } => match target_is.table_by_id_checked(ctx, table_id).await {
+                    Ok(Some(tbl)) => {
+                        let schema_lower = target_is
+                            .schema_by_id(tbl.meta().dbid)
+                            .map(|db| db.name.l.clone());
+                        Some((schema_lower, tbl))
+                    }
+                    Ok(None) => None,
+                    Err(e) => return Some(Err(e)),
+                },
+            };
+            if let Some((schema_lower, tbl)) = loaded {
+                let created = {
+                    let mut guard = core.sctx.stmt_pinned.lock();
+                    if is_domain {
+                        guard.pin_domain_table(load_ver, schema_lower.as_deref(), tbl)
+                    } else {
+                        guard.pin_txn_table(load_ver, schema_lower.as_deref(), tbl)
+                    }
+                };
+                if let (Some(obs), Some(arc)) = (core.sctx.pinned_observer.as_ref(), created) {
+                    obs(&arc);
+                }
+            }
+        }
+    } else if let Some(tid) = latest_tid {
+        match warm_domain_table_ref(&core.sctx, tid).await {
+            Ok(Some((ver, schema_lower, tbl))) => {
+                let created = core.sctx.stmt_pinned.lock().pin_domain_table(
+                    ver,
+                    schema_lower.as_deref(),
+                    tbl,
+                );
+                if let (Some(obs), Some(arc)) = (core.sctx.pinned_observer.as_ref(), created) {
+                    obs(&arc);
+                }
+            }
+            Ok(None) => {
+                let has_live_is = core
+                    .sctx
+                    .domain
+                    .as_ref()
+                    .and_then(|d| d.info_schema())
+                    .is_some();
+                if !has_live_is || !core.sctx.nonexistent_domain_tables.insert(tid) {
+                    tidb_base::log_warn!(
+                        "SIEVE table cache warm-up failed without live domain InfoSchema",
+                        "table_id" => tid,
+                        "no_progress_retries" => *no_progress_retries,
+                        "error" => err,
+                    );
+                    return Some(Err(tidb_domain::ErrInfoSchemaChanged.clone()));
+                }
+            }
+            Err(e) => return Some(Err(e)),
+        }
+    }
+
+    let (counts_after, total_pinned) = {
+        let guard = core.sctx.stmt_pinned.lock();
+        (guard.progress_counts(), guard.total_pinned())
+    };
+    if total_pinned > MAX_PINNED_TABLES_PER_STMT {
         tidb_base::log_warn!(
-            "SIEVE table cache miss retries exhausted during compile",
-            "table_id" => tid,
-            "retries" => *retries,
+            "per-statement pinned table limit exceeded during compile",
+            "total_pinned" => total_pinned,
+            "limit" => MAX_PINNED_TABLES_PER_STMT,
             "error" => err,
         );
         return Some(Err(tidb_domain::ErrInfoSchemaChanged.clone()));
     }
-    *retries += 1;
-    let warmed = match warm_domain_table(&core.sctx, tid).await {
-        Ok(w) => w,
-        Err(e) => return Some(Err(e)),
-    };
-    if !warmed {
-        let has_live_is = core
-            .sctx
-            .domain
-            .as_ref()
-            .and_then(|d| d.info_schema())
-            .is_some();
-        if !has_live_is || !core.sctx.nonexistent_domain_tables.insert(tid) {
+    let nonexistent_after = core.sctx.nonexistent_domain_tables.len();
+    let made_progress = (counts_after.0 + counts_after.1 > counts_before.0 + counts_before.1)
+        || (nonexistent_after > nonexistent_before);
+    if made_progress {
+        *no_progress_retries = 0;
+    } else {
+        *no_progress_retries += 1;
+        if *no_progress_retries >= MAX_NO_PROGRESS_RETRIES {
             tidb_base::log_warn!(
-                "SIEVE table cache warm-up failed without live domain InfoSchema",
-                "table_id" => tid,
-                "retries" => *retries,
+                "SIEVE table cache miss no-progress retries exhausted during compile",
+                "no_progress_retries" => *no_progress_retries,
                 "error" => err,
             );
             return Some(Err(tidb_domain::ErrInfoSchemaChanged.clone()));
         }
     }
+
     {
         let sc = core.sctx.vars.stmt_ctx();
         let _ = sc.truncate_warnings(warn_count_before);
@@ -1009,7 +1486,7 @@ async fn handle_external_schema_lag_retry(
     err: &Error,
     warn_count_before: i64,
     extra_warn_count_before: i64,
-    mdl_before: &std::collections::HashSet<i64>,
+    mdl_before: &MdlRollbackSnapshot,
 ) -> Option<Result<(), Error>> {
     let cfg = core.sctx.external_read.config?;
     let ExternalReadTs::Pinned(external_ts) = cfg.mode else {
@@ -1077,9 +1554,7 @@ async fn handle_external_schema_lag_retry(
 
     // Remove any stale MDL table-version entries inserted during failed Attempt 1 so Attempt 2
     // re-locks against the reloaded schema.
-    if let Some(mdl) = core.sctx.vars.state.txn_ctx.related_table_for_mdl() {
-        mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
-    }
+    mdl_before.rollback(core);
 
     if let Err(e) = load_stmt_tables(&core.sctx, stmt).await {
         return Some(Err(e));
@@ -1173,12 +1648,14 @@ fn restore_tiflash_replan_engines(sctx: &mut SessCtx) {
     }
 }
 
-/// [`DomainAccessor`] wrapper that maps table IDs confirmed absent during an active SIEVE-miss
-/// retry to [`LatestTableLookup::NotFound`] (Go's `latestTblExist == false` path).
-// glue: adapter for dropped-table handling after warm_domain_table returns false
+/// [`DomainAccessor`] wrapper that consults statement-local pinned domain tables first and maps
+/// table IDs confirmed absent during an active SIEVE-miss retry to [`LatestTableLookup::NotFound`]
+/// (Go's `latestTblExist == false` path).
+// glue: adapter for pinned domain tables and dropped-table handling during compile
 struct CheckedDomainAccessor {
     inner: Arc<tidb_domain::Domain>,
     nonexistent_tables: std::collections::HashSet<i64>,
+    pinned: Option<(i64, Arc<tidb_infoschema::PinnedTables>)>,
 }
 
 impl tidb_sessionctx::context::DomainAccessor for CheckedDomainAccessor {
@@ -1187,24 +1664,44 @@ impl tidb_sessionctx::context::DomainAccessor for CheckedDomainAccessor {
         self.inner.latest_schema_version()
     }
 
-    // glue: returns NotFound for table IDs confirmed absent during retry, else delegates to Domain
+    // glue: checks pinned tables (matching current version), then nonexistent_tables, then Domain
     fn latest_table_by_id_resident(
         &self,
         table_id: i64,
     ) -> tidb_sessionctx::context::LatestTableLookup {
+        if let Some((ver, pinned)) = &self.pinned
+            && self.inner.latest_schema_version() == Some(*ver)
+            && let Some(tbl) = pinned.by_id.get(&table_id)
+        {
+            return tidb_sessionctx::context::LatestTableLookup::Found(Arc::clone(tbl.meta()));
+        }
         if self.nonexistent_tables.contains(&table_id) {
             return tidb_sessionctx::context::LatestTableLookup::NotFound;
         }
         self.inner.latest_table_by_id_resident(table_id)
     }
 
-    // glue: delegates to Domain.latest_table_by_name_resident
+    // glue: checks pinned tables (matching current version), then delegates to Domain
     fn latest_table_by_name_resident(
         &self,
         schema: &tidb_parser::model::CIStr,
         table: &tidb_parser::model::CIStr,
     ) -> tidb_sessionctx::context::LatestTableByNameLookup {
+        if let Some((ver, pinned)) = &self.pinned
+            && self.inner.latest_schema_version() == Some(*ver)
+            && !pinned.by_name.is_empty()
+            && let Some(tbl) = pinned.by_name.get(&(schema.l.clone(), table.l.clone()))
+        {
+            return tidb_sessionctx::context::LatestTableByNameLookup::Found(Arc::clone(
+                tbl.meta(),
+            ));
+        }
         self.inner.latest_table_by_name_resident(schema, table)
+    }
+
+    // glue: delegates to Domain.latest_schema_by_id
+    fn latest_schema_by_id(&self, id: i64) -> Option<Arc<tidb_model::DBInfo>> {
+        self.inner.latest_schema_by_id(id)
     }
 
     // glue: delegates to DomainAccessor::check_admission
@@ -1263,6 +1760,7 @@ impl tidb_sessionctx::context::DomainAccessor for CheckedDomainAccessor {
 // glue: historical snapshot DomainAccessor for external read-TS CachedSnapshot compilation
 struct SnapshotDomainAccessor {
     snapshot_is: InfoSchemaRef,
+    pinned: Option<Arc<tidb_infoschema::PinnedTables>>,
     inner: Arc<tidb_domain::Domain>,
 }
 
@@ -1277,6 +1775,11 @@ impl tidb_sessionctx::context::DomainAccessor for SnapshotDomainAccessor {
         &self,
         table_id: i64,
     ) -> tidb_sessionctx::context::LatestTableLookup {
+        if let Some(pinned) = &self.pinned
+            && let Some(tbl) = pinned.by_id.get(&table_id)
+        {
+            return tidb_sessionctx::context::LatestTableLookup::Found(Arc::clone(tbl.meta()));
+        }
         let schema_version = self.snapshot_is.schema_meta_version();
         match self.snapshot_is.table_by_id_resident_checked(table_id) {
             Ok(Some(tbl)) => {
@@ -1301,6 +1804,14 @@ impl tidb_sessionctx::context::DomainAccessor for SnapshotDomainAccessor {
         schema: &tidb_parser::model::CIStr,
         table: &tidb_parser::model::CIStr,
     ) -> tidb_sessionctx::context::LatestTableByNameLookup {
+        if let Some(pinned) = &self.pinned
+            && !pinned.by_name.is_empty()
+            && let Some(tbl) = pinned.by_name.get(&(schema.l.clone(), table.l.clone()))
+        {
+            return tidb_sessionctx::context::LatestTableByNameLookup::Found(Arc::clone(
+                tbl.meta(),
+            ));
+        }
         let schema_version = self.snapshot_is.schema_meta_version();
         match self.snapshot_is.table_by_name_resident(schema, table) {
             Ok(Some(tbl)) => {
@@ -1314,6 +1825,11 @@ impl tidb_sessionctx::context::DomainAccessor for SnapshotDomainAccessor {
             }
             Err(_) => tidb_sessionctx::context::LatestTableByNameLookup::NotFound,
         }
+    }
+
+    // glue: returns database by ID from the pinned historical InfoSchema
+    fn latest_schema_by_id(&self, id: i64) -> Option<Arc<tidb_model::DBInfo>> {
+        self.snapshot_is.schema_by_id(id)
     }
 
     // glue: delegates to DomainAccessor::check_admission
@@ -2952,6 +3468,35 @@ impl SessionContext for SessionCore {
     fn get_txn_info_schema(&mut self) -> Option<InfoSchemaRef> {
         self.txn_manager.get_txn_info_schema(&mut self.sctx)
     }
+    // glue: synchronous planner InfoSchemaLookup overlay (SessionExtendedLookup -> PreloadedInfoSchema -> InfoSchemaV2)
+    fn get_txn_info_schema_lookup(
+        &mut self,
+    ) -> Option<Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>> {
+        let base = self.txn_manager.get_txn_info_schema(&mut self.sctx)?;
+        let ver = base.schema_meta_version();
+        let pinned = self.sctx.stmt_pinned.lock().for_version(ver);
+        let inner: Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup> = match pinned {
+            Some(p) => Arc::new(
+                tidb_planner::core::plan_cache_utils::PreloadedInfoSchema::new(
+                    base as Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>,
+                    p,
+                ),
+            ),
+            None => base as Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>,
+        };
+        let stale_pinned_lookup = {
+            let sp = Arc::clone(&self.sctx.stmt_pinned);
+            Arc::new(move |v: i64| sp.lock().for_version(v))
+        };
+        Some(Arc::new(
+            tidb_planner::core::plan_cache_utils::SessionExtendedLookup::new(
+                inner,
+                tidb_infoschema::new_shared_session_tables(),
+                Arc::clone(self.txn_manager.mdl_tables()),
+            )
+            .with_stale_pinned_lookup(stale_pinned_lookup),
+        ))
+    }
     // glue: domain.GetDomain(sctx).InfoSchema() (scoped to pinned historical snapshot when active)
     fn get_domain_info_schema(&self) -> Option<InfoSchemaRef> {
         if self.sctx.external_read.used_cached_snapshot_schema
@@ -2960,6 +3505,24 @@ impl SessionContext for SessionCore {
             return Some(Arc::clone(is));
         }
         Some(self.sctx.get_domain_info_schema())
+    }
+    // glue: synchronous planner domain InfoSchemaLookup overlay (PreloadedInfoSchema -> InfoSchemaV2)
+    fn get_domain_info_schema_lookup(
+        &self,
+    ) -> Option<Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>> {
+        let base = self.get_domain_info_schema()?;
+        let ver = base.schema_meta_version();
+        let pinned = self.sctx.stmt_pinned.lock().for_domain_version(ver);
+        let lookup: Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup> = match pinned {
+            Some(p) => Arc::new(
+                tidb_planner::core::plan_cache_utils::PreloadedInfoSchema::new(
+                    base as Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>,
+                    p,
+                ),
+            ),
+            None => base as Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>,
+        };
+        Some(lookup)
     }
     // glue: domain.GetDomain(sctx) accessor on SessionContext
     fn domain_accessor(&self) -> Option<Arc<dyn tidb_sessionctx::context::DomainAccessor>> {
@@ -3080,11 +3643,17 @@ impl SessionContext for SessionCore {
             if self.sctx.external_read.used_cached_snapshot_schema
                 && let Some(snap_is) = &self.sctx.external_read.cached_info_schema
             {
+                let snap_pinned = self
+                    .sctx
+                    .stmt_pinned
+                    .lock()
+                    .for_domain_version(snap_is.schema_meta_version());
                 (
-                    Some(Arc::clone(snap_is) as _),
+                    self.get_domain_info_schema_lookup(),
                     self.get_domain().map(|d| {
                         Arc::new(SnapshotDomainAccessor {
                             snapshot_is: Arc::clone(snap_is),
+                            pinned: snap_pinned,
                             inner: d,
                         })
                             as Arc<dyn tidb_sessionctx::context::DomainAccessor>
@@ -3092,14 +3661,23 @@ impl SessionContext for SessionCore {
                 )
             } else {
                 (
-                    Some(self.sctx.get_domain_info_schema() as _),
+                    self.get_domain_info_schema_lookup(),
                     self.get_domain().map(|d| {
-                        if self.sctx.nonexistent_domain_tables.is_empty() {
+                        let dom_pinned = d.info_schema().and_then(|is| {
+                            let ver = is.schema_meta_version();
+                            self.sctx
+                                .stmt_pinned
+                                .lock()
+                                .for_domain_version(ver)
+                                .map(|p| (ver, p))
+                        });
+                        if self.sctx.nonexistent_domain_tables.is_empty() && dom_pinned.is_none() {
                             Arc::clone(&d) as Arc<dyn tidb_sessionctx::context::DomainAccessor>
                         } else {
                             Arc::new(CheckedDomainAccessor {
                                 inner: d,
                                 nonexistent_tables: self.sctx.nonexistent_domain_tables.clone(),
+                                pinned: dom_pinned,
                             })
                                 as Arc<dyn tidb_sessionctx::context::DomainAccessor>
                         }
@@ -4222,6 +4800,8 @@ impl Session {
                     oracle,
                     domain: None,
                     nonexistent_domain_tables: std::collections::HashSet::new(),
+                    stmt_pinned: Arc::new(parking_lot::Mutex::new(StmtPinnedTables::default())),
+                    pinned_observer: None,
                     tiflash_replan_saved_engines: None,
                     domain_is: Arc::new(tidb_infoschema::infoschema_v2::new_info_schema_v2(
                         None,
@@ -4744,6 +5324,13 @@ impl Session {
         self.core.sctx.domain_is = is;
     }
 
+    /// Installs or clears an optional observer notified whenever a new `Arc<PinnedTables>` is
+    /// created for a compile frame (for non-retention tests enforcing `Weak::upgrade().is_none()`).
+    // glue: test hook observing compile-frame Arc<PinnedTables> lifetimes (D06.3 §2.3)
+    pub fn set_pinned_observer(&mut self, observer: Option<PinnedTablesObserver>) {
+        self.core.sctx.pinned_observer = observer;
+    }
+
     /// Binds the [`tidb_domain::Domain`] to this session (`domain.GetDomain(s)`).
     // glue: session Domain binding (D06.5 Part 2c)
     pub fn set_domain(&mut self, domain: Option<Arc<tidb_domain::Domain>>) {
@@ -5168,7 +5755,10 @@ impl Session {
             );
         }
 
-        // The planner's table lookups do not read TiKV (D06.3 spec §11.2).
+        // Pin statement tables for the duration of this compile frame only; ClearPinnedOnDrop
+        // guarantees release on return, error, panic, or future cancellation (D06.3 §2.3).
+        let _clear_pinned = ClearPinnedOnDrop(Arc::clone(&self.core.sctx.stmt_pinned));
+        self.core.sctx.stmt_pinned.lock().clear();
         load_stmt_tables(&self.core.sctx, &stmt_node).await?;
         // The stale read processor's inputs of Compile's Preprocess, over the statement it
         // walks; each compile below takes a copy (D05.4 stale read spec §2.7). An EXECUTE
@@ -5206,16 +5796,7 @@ impl Session {
         let preprocess_sub_queries_before = self.core.sctx.vars.preprocess_sub_queries;
         let duration_preprocess_sub_query_before =
             self.core.sctx.vars.duration_preprocess_sub_query;
-        let mdl_before: std::collections::HashSet<i64> = self
-            .core
-            .sctx
-            .vars
-            .state
-            .txn_ctx
-            .related_table_for_mdl()
-            .map_or_else(Default::default, |mdl| {
-                mdl.0.lock().keys().copied().collect()
-            });
+        let mdl_before = MdlRollbackSnapshot::capture(&self.core);
         // Snapshot `UserVars` before the compile loop: `rewrite_user_variable` records written
         // `@var` field types during expression rewriting, so any compile retry (lazy subquery
         // read-TS, SIEVE cache miss, external schema lag, TiFlash replan) must restore the
@@ -5298,10 +5879,7 @@ impl Session {
                         // (PlanCacheStaleRead, D05.4 stale read spec §2.7), from the state
                         // before the compile, like the retries below.
                         plan_cache_stale_read_prefetched = true;
-                        if let Some(mdl) = self.core.sctx.vars.state.txn_ctx.related_table_for_mdl()
-                        {
-                            mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
-                        }
+                        mdl_before.rollback(&self.core);
                         {
                             let sc = self.core.sctx.vars.stmt_ctx();
                             let _ = sc.truncate_warnings(warn_count_before);
@@ -5371,10 +5949,7 @@ impl Session {
                         };
                         let snap = self.core.get_snapshot_with_stmt_read_ts().await;
                         self.core.sctx.subquery_read_ts = Some((ts, snap));
-                        if let Some(mdl) = self.core.sctx.vars.state.txn_ctx.related_table_for_mdl()
-                        {
-                            mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
-                        }
+                        mdl_before.rollback(&self.core);
                         {
                             let sc = self.core.sctx.vars.stmt_ctx();
                             let _ = sc.truncate_warnings(warn_count_before);
@@ -5406,6 +5981,7 @@ impl Session {
                     {
                         Some(Ok(())) => {
                             subquery_eval_state.lock().cache.clear();
+                            mdl_before.rollback(&self.core);
                             self.core
                                 .sctx
                                 .vars
@@ -5467,12 +6043,12 @@ impl Session {
                     }
                 }
                 Err((None, err)) => {
-                    if let Some(tid) =
-                        tidb_planner::util::domainmisc::is_latest_table_not_resident(&err)
+                    if tidb_planner::util::domainmisc::is_latest_table_not_resident(&err).is_some()
+                        || tidb_planner::core::plan_cache_utils::is_table_not_resident(&err)
+                            .is_some()
                     {
                         tidb_base::log_warn!(
                             "SIEVE table cache miss without recoverable statement AST",
-                            "table_id" => tid,
                             "error" => &err,
                         );
                         break Err(tidb_domain::ErrInfoSchemaChanged.clone());
@@ -5481,6 +6057,9 @@ impl Session {
                 }
             }
         };
+        // Release statement-local pinned tables immediately once compile ends (before execution).
+        self.core.sctx.stmt_pinned.lock().clear();
+        drop(_clear_pinned);
         self.core.sctx.nonexistent_domain_tables.clear();
         self.core.sctx.subquery_read_ts = None;
         self.core.sctx.vars.state.stats_load_async_wait = false;
@@ -5757,6 +6336,8 @@ impl Session {
         // `ResetContextOfStmt` (`need_reset = true`); named text `PREPARE` (e.g. `SET
         // SESSION_STATES`) carries already-decoded UTF-8 SQL (`need_reset = false`,
         // matching Go `pkg/executor/prepared.go:97-105`).
+        let _clear_pinned = ClearPinnedOnDrop(Arc::clone(&core.sctx.stmt_pinned));
+        core.sctx.stmt_pinned.lock().clear();
         let need_reset = name.is_empty();
         let parse_opts = core.sctx.vars.parse_options(need_reset);
         let load = tidb_parser::parse_bytes(sql, &parse_opts)
@@ -5775,6 +6356,7 @@ impl Session {
         let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&core.sctx);
         let preprocess_sub_queries_before = core.sctx.vars.preprocess_sub_queries;
         let duration_preprocess_sub_query_before = core.sctx.vars.duration_preprocess_sub_query;
+        let mdl_before = MdlRollbackSnapshot::capture(core);
         let mut retries = 0usize;
         let mut subquery_read_ts_resolved = false;
         let user_vars_before = core.sctx.vars.state.user_vars.deep_copy();
@@ -5802,7 +6384,7 @@ impl Session {
             if let Some(wait_res) = handle_stats_load_async_wait_retry(
                 core,
                 &err,
-                None,
+                Some(&mdl_before),
                 warn_count_before,
                 extra_warn_count_before,
                 preprocess_sub_queries_before,
@@ -5823,7 +6405,7 @@ impl Session {
                 &subquery_eval_state,
                 &err,
                 &mut subquery_read_ts_resolved,
-                None,
+                Some(&mdl_before),
                 warn_count_before,
                 extra_warn_count_before,
                 preprocess_sub_queries_before,
@@ -5848,6 +6430,7 @@ impl Session {
                 };
                 let snap = core.get_snapshot_with_stmt_read_ts().await;
                 core.sctx.subquery_read_ts = Some((ts, snap));
+                mdl_before.rollback(core);
                 {
                     let sc = core.sctx.vars.stmt_ctx();
                     let _ = sc.truncate_warnings(warn_count_before);
@@ -5871,6 +6454,7 @@ impl Session {
             .await
             {
                 Some(Ok(())) => {
+                    mdl_before.rollback(core);
                     core.sctx.vars.state.user_vars.copy_from(&user_vars_before);
                     continue;
                 }
@@ -5878,6 +6462,8 @@ impl Session {
                 None => break (prepare_exec, Err(err)),
             }
         };
+        core.sctx.stmt_pinned.lock().clear();
+        drop(_clear_pinned);
         core.sctx.nonexistent_domain_tables.clear();
         core.sctx.subquery_read_ts = None;
         core.sctx.vars.state.stats_load_async_wait = false;
@@ -6810,191 +7396,185 @@ pub(crate) async fn run_stmt(
             .and_then(|e| e.plan.as_ref())
             .is_some_and(|p| p.as_any().is::<tidb_planner::core::common_plans::Trace>());
 
-    let r = if needs_inner_compile_retry {
-        // Text-protocol `PREPARE <name> FROM ...` and `TRACE PLAN [TARGET='estimation'] ...` run
-        // inner planning inside `s.exec` (`PrepareExec::next` / `executorBuilder::build_trace`),
-        // so attach the same bounded lazy subquery-read-TS, async-subquery, stats-load, and
-        // SIEVE-miss retry loop used by `Session::execute_stmt_started` / `prepare_stmt_bytes`.
-        let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&se.core.sctx);
-        let preprocess_sub_queries_before = se.core.sctx.vars.preprocess_sub_queries;
-        let duration_preprocess_sub_query_before = se.core.sctx.vars.duration_preprocess_sub_query;
-        let mdl_before: std::collections::HashSet<i64> = se
-            .core
-            .sctx
-            .vars
-            .state
-            .txn_ctx
-            .related_table_for_mdl()
-            .map_or_else(Default::default, |mdl| {
-                mdl.0.lock().keys().copied().collect()
-            });
-        let user_vars_before = se.core.sctx.vars.state.user_vars.deep_copy();
-        let subquery_eval_state = Arc::new(parking_lot::Mutex::new(
-            SubqueryEvalState::new_from_vars(&se.core.sctx.vars),
-        ));
-        let (plan_id_before, plan_column_id_before) = {
-            let st = subquery_eval_state.lock();
-            (st.plan_id_before, st.plan_column_id_before)
-        };
-        se.core.sctx.subquery_eval_state = Some(Arc::clone(&subquery_eval_state));
-        se.core.sctx.vars.state.stats_load_async_wait = true;
-        se.core.sctx.vars.state.stats_load_waited_items = None;
-        let mut retries = 0usize;
-        let mut subquery_read_ts_resolved = false;
-        let res = loop {
-            subquery_eval_state.lock().next_idx = 0;
-            match s.exec(&mut se.core).await {
-                Ok(ok) => break Ok(ok),
-                Err(err) => {
-                    if let Some(wait_res) = handle_stats_load_async_wait_retry(
-                        &mut se.core,
-                        &err,
-                        Some(&mdl_before),
-                        warn_count_before,
-                        extra_warn_count_before,
-                        preprocess_sub_queries_before,
-                        duration_preprocess_sub_query_before,
-                        &user_vars_before,
-                        plan_id_before,
-                        plan_column_id_before,
-                    )
-                    .await
-                    {
-                        match wait_res {
-                            Ok(()) => continue,
-                            Err(e) => break Err(e),
-                        }
-                    }
-                    if let Some(sub_res) = handle_subquery_async_eval_retry(
-                        &mut se.core,
-                        &subquery_eval_state,
-                        &err,
-                        &mut subquery_read_ts_resolved,
-                        Some(&mdl_before),
-                        warn_count_before,
-                        extra_warn_count_before,
-                        preprocess_sub_queries_before,
-                        duration_preprocess_sub_query_before,
-                        &user_vars_before,
-                    )
-                    .await
-                    {
-                        match sub_res {
-                            Ok(()) => continue,
-                            Err(e) => break Err(e),
-                        }
-                    }
-                    if !subquery_read_ts_resolved
-                        && tidb_executor::select::is_subquery_needs_read_ts(&err)
-                    {
-                        subquery_read_ts_resolved = true;
-                        let ts = match se.core.get_stmt_read_ts().await {
-                            Ok(ts) => ts,
-                            Err(e) => break Err(e),
-                        };
-                        let snap = se.core.get_snapshot_with_stmt_read_ts().await;
-                        se.core.sctx.subquery_read_ts = Some((ts, snap));
-                        if let Some(mdl) = se.core.sctx.vars.state.txn_ctx.related_table_for_mdl() {
-                            mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
-                        }
-                        {
-                            let sc = se.core.sctx.vars.stmt_ctx();
-                            let _ = sc.truncate_warnings(warn_count_before);
-                            let _ = sc
-                                .extra_warn_handler
-                                .truncate_warnings(extra_warn_count_before);
-                        }
-                        se.core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
-                        se.core.sctx.vars.duration_preprocess_sub_query =
-                            duration_preprocess_sub_query_before;
-                        se.core
-                            .sctx
-                            .vars
-                            .state
-                            .user_vars
-                            .copy_from(&user_vars_before);
-                        se.core
-                            .sctx
-                            .vars
-                            .state
-                            .plan_id
-                            .0
-                            .store(plan_id_before, std::sync::atomic::Ordering::SeqCst);
-                        se.core
-                            .sctx
-                            .vars
-                            .state
-                            .plan_column_id
-                            .0
-                            .store(plan_column_id_before, std::sync::atomic::Ordering::SeqCst);
-                        se.core
-                            .sctx
-                            .vars
-                            .state
-                            .map_hash_code_to_unique_id_4_extended_col
-                            .clear();
-                        se.core.reset_plan_ctx();
-                        continue;
-                    }
-                    match handle_sieve_miss_retry(
-                        &mut se.core,
-                        &err,
-                        &mut retries,
-                        warn_count_before,
-                        extra_warn_count_before,
-                    )
-                    .await
-                    {
-                        Some(Ok(())) => {
-                            subquery_eval_state.lock().cache.clear();
-                            if let Some(mdl) =
-                                se.core.sctx.vars.state.txn_ctx.related_table_for_mdl()
-                            {
-                                mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
-                            }
-                            se.core
-                                .sctx
-                                .vars
-                                .state
-                                .user_vars
-                                .copy_from(&user_vars_before);
-                            se.core
-                                .sctx
-                                .vars
-                                .state
-                                .plan_id
-                                .0
-                                .store(plan_id_before, std::sync::atomic::Ordering::SeqCst);
-                            se.core
-                                .sctx
-                                .vars
-                                .state
-                                .plan_column_id
-                                .0
-                                .store(plan_column_id_before, std::sync::atomic::Ordering::SeqCst);
-                            se.core
-                                .sctx
-                                .vars
-                                .state
-                                .map_hash_code_to_unique_id_4_extended_col
-                                .clear();
-                            continue;
-                        }
-                        Some(Err(mapped)) => break Err(mapped),
-                        None => break Err(err),
-                    }
-                }
+    let r =
+        if needs_inner_compile_retry {
+            // Text-protocol `PREPARE <name> FROM ...` and `TRACE PLAN [TARGET='estimation'] ...` run
+            // inner planning inside `s.exec` (`PrepareExec::next` / `executorBuilder::build_trace`),
+            // so attach the same progress-based SIEVE-miss pinning/retry loop used by
+            // `Session::execute_stmt_started` / `prepare_stmt_bytes`.
+            let _clear_pinned = ClearPinnedOnDrop(Arc::clone(&se.core.sctx.stmt_pinned));
+            se.core.sctx.stmt_pinned.lock().clear();
+            if let Some(stmt_node) = s.stmt_node.as_deref()
+                && let Err(e) = load_stmt_tables(&se.core.sctx, stmt_node).await
+            {
+                se.core.sctx.stmt_pinned.lock().clear();
+                drop(_clear_pinned);
+                return Err(e);
             }
+            let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&se.core.sctx);
+            let preprocess_sub_queries_before = se.core.sctx.vars.preprocess_sub_queries;
+            let duration_preprocess_sub_query_before =
+                se.core.sctx.vars.duration_preprocess_sub_query;
+            let mdl_before = MdlRollbackSnapshot::capture(&se.core);
+            let user_vars_before = se.core.sctx.vars.state.user_vars.deep_copy();
+            let subquery_eval_state = Arc::new(parking_lot::Mutex::new(
+                SubqueryEvalState::new_from_vars(&se.core.sctx.vars),
+            ));
+            let (plan_id_before, plan_column_id_before) = {
+                let st = subquery_eval_state.lock();
+                (st.plan_id_before, st.plan_column_id_before)
+            };
+            se.core.sctx.subquery_eval_state = Some(Arc::clone(&subquery_eval_state));
+            se.core.sctx.vars.state.stats_load_async_wait = true;
+            se.core.sctx.vars.state.stats_load_waited_items = None;
+            let mut retries = 0usize;
+            let mut subquery_read_ts_resolved = false;
+            let res =
+                loop {
+                    subquery_eval_state.lock().next_idx = 0;
+                    match s.exec(&mut se.core).await {
+                        Ok(ok) => break Ok(ok),
+                        Err(err) => {
+                            if let Some(wait_res) = handle_stats_load_async_wait_retry(
+                                &mut se.core,
+                                &err,
+                                Some(&mdl_before),
+                                warn_count_before,
+                                extra_warn_count_before,
+                                preprocess_sub_queries_before,
+                                duration_preprocess_sub_query_before,
+                                &user_vars_before,
+                                plan_id_before,
+                                plan_column_id_before,
+                            )
+                            .await
+                            {
+                                match wait_res {
+                                    Ok(()) => continue,
+                                    Err(e) => break Err(e),
+                                }
+                            }
+                            if let Some(sub_res) = handle_subquery_async_eval_retry(
+                                &mut se.core,
+                                &subquery_eval_state,
+                                &err,
+                                &mut subquery_read_ts_resolved,
+                                Some(&mdl_before),
+                                warn_count_before,
+                                extra_warn_count_before,
+                                preprocess_sub_queries_before,
+                                duration_preprocess_sub_query_before,
+                                &user_vars_before,
+                            )
+                            .await
+                            {
+                                match sub_res {
+                                    Ok(()) => continue,
+                                    Err(e) => break Err(e),
+                                }
+                            }
+                            if !subquery_read_ts_resolved
+                                && tidb_executor::select::is_subquery_needs_read_ts(&err)
+                            {
+                                subquery_read_ts_resolved = true;
+                                let ts = match se.core.get_stmt_read_ts().await {
+                                    Ok(ts) => ts,
+                                    Err(e) => break Err(e),
+                                };
+                                let snap = se.core.get_snapshot_with_stmt_read_ts().await;
+                                se.core.sctx.subquery_read_ts = Some((ts, snap));
+                                mdl_before.rollback(&se.core);
+                                {
+                                    let sc = se.core.sctx.vars.stmt_ctx();
+                                    let _ = sc.truncate_warnings(warn_count_before);
+                                    let _ = sc
+                                        .extra_warn_handler
+                                        .truncate_warnings(extra_warn_count_before);
+                                }
+                                se.core.sctx.vars.preprocess_sub_queries =
+                                    preprocess_sub_queries_before;
+                                se.core.sctx.vars.duration_preprocess_sub_query =
+                                    duration_preprocess_sub_query_before;
+                                se.core
+                                    .sctx
+                                    .vars
+                                    .state
+                                    .user_vars
+                                    .copy_from(&user_vars_before);
+                                se.core
+                                    .sctx
+                                    .vars
+                                    .state
+                                    .plan_id
+                                    .0
+                                    .store(plan_id_before, std::sync::atomic::Ordering::SeqCst);
+                                se.core.sctx.vars.state.plan_column_id.0.store(
+                                    plan_column_id_before,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                );
+                                se.core
+                                    .sctx
+                                    .vars
+                                    .state
+                                    .map_hash_code_to_unique_id_4_extended_col
+                                    .clear();
+                                se.core.reset_plan_ctx();
+                                continue;
+                            }
+                            match handle_sieve_miss_retry(
+                                &mut se.core,
+                                &err,
+                                &mut retries,
+                                warn_count_before,
+                                extra_warn_count_before,
+                            )
+                            .await
+                            {
+                                Some(Ok(())) => {
+                                    subquery_eval_state.lock().cache.clear();
+                                    mdl_before.rollback(&se.core);
+                                    se.core
+                                        .sctx
+                                        .vars
+                                        .state
+                                        .user_vars
+                                        .copy_from(&user_vars_before);
+                                    se.core
+                                        .sctx
+                                        .vars
+                                        .state
+                                        .plan_id
+                                        .0
+                                        .store(plan_id_before, std::sync::atomic::Ordering::SeqCst);
+                                    se.core.sctx.vars.state.plan_column_id.0.store(
+                                        plan_column_id_before,
+                                        std::sync::atomic::Ordering::SeqCst,
+                                    );
+                                    se.core
+                                        .sctx
+                                        .vars
+                                        .state
+                                        .map_hash_code_to_unique_id_4_extended_col
+                                        .clear();
+                                    continue;
+                                }
+                                Some(Err(mapped)) => break Err(mapped),
+                                None => break Err(err),
+                            }
+                        }
+                    }
+                };
+            se.core.sctx.stmt_pinned.lock().clear();
+            drop(_clear_pinned);
+            se.core.sctx.nonexistent_domain_tables.clear();
+            se.core.sctx.subquery_read_ts = None;
+            se.core.sctx.vars.state.stats_load_async_wait = false;
+            se.core.sctx.vars.state.stats_load_waited_items = None;
+            se.core.sctx.subquery_eval_state = None;
+            res
+        } else {
+            s.exec(&mut se.core).await
         };
-        se.core.sctx.nonexistent_domain_tables.clear();
-        se.core.sctx.subquery_read_ts = None;
-        se.core.sctx.vars.state.stats_load_async_wait = false;
-        se.core.sctx.vars.state.stats_load_waited_items = None;
-        se.core.sctx.subquery_eval_state = None;
-        res
-    } else {
-        s.exec(&mut se.core).await
-    };
     if s.executor_opened {
         se.executed_stmts += 1;
     }

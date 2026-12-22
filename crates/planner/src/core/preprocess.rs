@@ -1103,6 +1103,7 @@ impl Preprocessor<'_> {
             Err(err) => {
                 if tidb_base::blocked::blocked_by(&err).is_some()
                     || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+                    || crate::core::plan_cache_utils::is_table_not_resident(&err).is_some()
                 {
                     return Err(err);
                 }
@@ -1204,9 +1205,9 @@ impl Preprocessor<'_> {
     /// (`enterNewStaleTxnWithReplaceProvider`: the scope, `IsStaleness`, the InfoSchema) here,
     /// where Go makes them, so what the walk does next sees them (the metadata lock skips a
     /// stale read), and returns the provider to install ([`StaleReadProviderRequest`]).
-    /// `InfoSchema` is not wrapped in `SessionExtendedInfoSchema` (the session's extended
-    /// InfoSchema is D06.3 part 2, D05.4 stale read spec §6 item 11).
-    // go: preprocessor.updateStateFromStaleReadProcessor L2 (the provider is installed by the caller: no transaction manager in the preprocessor; no SessionExtendedInfoSchema, D06.3)
+    /// `InfoSchema` is wrapped in `SessionExtendedLookup` so MDL updates during `PREPARE ... AS OF`
+    /// attach into the stale read's extended InfoSchema, matching Go (D06.3 Part 2 §2.1).
+    // go: preprocessor.updateStateFromStaleReadProcessor L2 (the provider is installed by the caller: no transaction manager in the preprocessor)
     fn update_state_from_stale_read_processor(&mut self) -> Result<(), Error> {
         let ret = self.ret.as_mut().expect("set by preprocess");
         if ret.inited_last_snapshot_ts {
@@ -1220,9 +1221,16 @@ impl Preprocessor<'_> {
                 .stale_read_processor
                 .get_staleness_ts_evaluator_for_prepare();
             let is = self.stale_read_processor.get_staleness_info_schema();
-            ret.info_schema = is
-                .as_ref()
-                .map(|is| InfoSchemaHandle(Arc::clone(is) as Arc<dyn InfoSchemaLookup>));
+            let prev_is = ret.info_schema.as_ref().map(|h| Arc::clone(&h.0));
+            ret.info_schema = is.as_ref().map(|is| {
+                let wrapped = match prev_is.as_deref() {
+                    Some(prev) => prev.wrap_stale_info_schema(Arc::clone(is)),
+                    None => Arc::new(crate::core::plan_cache_utils::SessionExtendedLookup::empty(
+                        Arc::clone(is) as Arc<dyn InfoSchemaLookup>,
+                    )),
+                };
+                InfoSchemaHandle(wrapped)
+            });
             // If the select statement was like 'select * from t as of timestamp ...' or in a stale read transaction
             // or is affected by the tidb_read_staleness session variable, then the statement will be makred as isStaleness
             // in stmtCtx
@@ -1485,25 +1493,20 @@ pub fn has_auto_convert_warning() -> Result<(), Error> {
 /// MDL check loop runs over all sessions via `SessionManager::check_old_running_txn`) uses
 /// `tidb_session::session::remove_lock_ddl_jobs_from_state`.
 ///
-/// Differences (boundary stubs):
+/// Differences:
 /// - `domain.GetDomain(sctx)` uses the domain InfoSchema handed in when present, falling back to
 ///   `domain_accessor.latest_table_by_name_resident(...)` when `domain_is` is `None`.
-/// - Global temporary tables (`TempTableGlobal`) set `skip_lock = true` and skip MDL map
-///   writes (matching Go's `!skipLock` guards) while still checking the domain's latest table
-///   definition; because `SessionExtendedInfoSchema.MdlTables` is not ported, the same-table
-///   check below succeeds without locking when the domain matches and falls back to
-///   `blocked-by:D06.3` (`UpdateTableInfo`) if the domain has a newer definition.
-/// - `table.TableFromMeta(autoid.NewAllocatorsFromTblInfo(...))`: the planner uses the
-///   table's meta only, the copy with the hidden new index is that meta.
-/// - `SessionExtendedInfoSchema.UpdateTableInfo` (so that later lookups of the transaction
-///   see the newer table) is not ported (D06.3 part 2): when the domain's table is not the
-///   one of the transaction's InfoSchema, the statement stops at a boundary stub
-///   (`blocked-by:D06.3`) and the PoC answers. So the new stack never plans with a table
-///   definition newer than the transaction's InfoSchema, whose version the router compares
-///   with the PoC's (the column check of a prepared statement owned by both stays valid).
+/// - Global temporary tables (`TempTableGlobal`) set `skip_lock = true`, skip MDL map writes
+///   (matching Go's `!skipLock` guards), check `is.mdl_table_by_id(table_info.id)` to skip
+///   re-attaching, and attach newer definitions via `SessionExtendedInfoSchema.UpdateTableInfo`.
+/// - `check_table_change` builds a fresh `TableRef` when a new public index must be hidden so
+///   the shared `Arc<TableInfo>` in the domain cache is never mutated (N13).
+/// - `SessionExtendedInfoSchema.UpdateTableInfo` attaches the domain's table definition into
+///   the transaction's shared `mdl_tables` via [`InfoSchemaLookup::update_table_info`] so later
+///   statements in the same transaction see the updated definition.
 /// - `curTxn.SetOption(kv.TableToColumnMaps, nil)` resets a cache of the write path: a
 ///   read-only session never sets it.
-// go: tryLockMDLAndUpdateSchemaIfNecessary L2 (SessionExtendedInfoSchema.UpdateTableInfo: blocked-by:D06.3; the domain is passed in)
+// go: tryLockMDLAndUpdateSchemaIfNecessary L2 (the domain is passed in; read-only session skips write-path TableToColumnMaps reset)
 pub fn try_lock_mdl_and_update_schema_if_necessary(
     vars: &mut SessionVars,
     db_name: &tidb_parser::model::CIStr,
@@ -1548,6 +1551,20 @@ pub fn try_lock_mdl_and_update_schema_if_necessary(
     res
 }
 
+/// Synchronous `SchemaByTable` helper over [`InfoSchemaLookup`] (matching Go's
+/// `infoschema.SchemaByTable`: `dbid > 0` -> `schema_by_id`, else `table_by_id` -> `schema_by_id`).
+// glue: synchronous SchemaByTable helper for try_lock_mdl_inner
+fn schema_by_table_lookup(
+    is: &dyn InfoSchemaLookup,
+    tbl: &tidb_model::TableInfo,
+) -> Option<Arc<tidb_model::DBInfo>> {
+    if tbl.dbid > 0 {
+        return is.schema_by_id(tbl.dbid);
+    }
+    let found = is.table_by_id(tbl.id).ok().flatten()?;
+    is.schema_by_id(found.dbid)
+}
+
 /// The body of [`try_lock_mdl_and_update_schema_if_necessary`] before Go's `defer`.
 // go-part: tryLockMDLAndUpdateSchemaIfNecessary
 fn try_lock_mdl_inner(
@@ -1586,6 +1603,10 @@ fn try_lock_mdl_inner(
     if mdl.0.lock().contains_key(&table_info.id) {
         return Ok(table_info);
     }
+    if skip_lock && is.mdl_table_by_id(table_info.id).is_some() {
+        // Already attach.
+        return Ok(table_info);
+    }
     // We need to write 0 to the map to block the txn.
     // If we don't write 0, consider the following case:
     // the background mdl check loop gets the mdl lock from this txn. But the domain infoSchema may be changed before writing the ver to the map.
@@ -1594,16 +1615,22 @@ fn try_lock_mdl_inner(
         mdl.0.lock().insert(table_info.id, 0);
         *locked_id = table_info.id;
     }
-    let (domain_schema_ver, mut tbl) = if let Some(domain_schema) = domain_is {
+    let (domain_schema_ver, mut tbl, orig_tbl_ref) = if let Some(domain_schema) = domain_is {
         let ver = domain_schema.schema_meta_version();
-        let t = domain_schema.table_by_name(db_name, &table_info.name)?;
-        (ver, t)
+        let (t, r) = match domain_schema.full_table_by_name(db_name, &table_info.name)? {
+            Some(r) => (Arc::clone(r.meta()), Some(r)),
+            None => (
+                domain_schema.table_by_name(db_name, &table_info.name)?,
+                None,
+            ),
+        };
+        (ver, t, r)
     } else if let Some(accessor) = domain_accessor {
         let ver = accessor
             .latest_schema_version()
             .ok_or_else(|| tidb_base::errors::new("domain not found for ctx"))?;
         match accessor.latest_table_by_name_resident(db_name, &table_info.name) {
-            tidb_sessionctx::context::LatestTableByNameLookup::Found(t) => (ver, t),
+            tidb_sessionctx::context::LatestTableByNameLookup::Found(t) => (ver, t, None),
             tidb_sessionctx::context::LatestTableByNameLookup::NotFound => {
                 return Err(
                     tidb_infoschema::error::ErrTableNotExists.fast_gen_by_args(vec![
@@ -1639,12 +1666,40 @@ fn try_lock_mdl_inner(
         || (tbl.id == table_info.id
             && tbl.revision == table_info.revision
             && tbl.update_ts == table_info.update_ts);
-    if !same_table {
-        // glue: blocked-by:D06.3 (SessionExtendedInfoSchema.UpdateTableInfo: a table newer than the transaction's InfoSchema)
-        // log-skip: tryLockMDLAndUpdateSchemaIfNecessary:2180 SessionExtendedInfoSchema.UpdateTableInfo is blocked-by:D06.3
-        return Err(blocked(
-            "D06.3",
-            "a table definition newer than the transaction's InfoSchema (SessionExtendedInfoSchema.UpdateTableInfo)",
+    if is.supports_update_table_info() {
+        let tbl_ref = match orig_tbl_ref {
+            Some(r) if Arc::ptr_eq(r.meta(), &tbl) => Some(r),
+            _ => tidb_infoschema::table::table_from_meta(Default::default(), Arc::clone(&tbl))
+                .ok()
+                .or_else(|| tidb_infoschema::table::mock_table_from_meta(Arc::clone(&tbl))),
+        };
+        let db = domain_is
+            .and_then(|d| schema_by_table_lookup(d, &tbl))
+            .or_else(|| domain_accessor.and_then(|a| a.latest_schema_by_id(tbl.dbid)))
+            .or_else(|| schema_by_table_lookup(is, &tbl))
+            .or_else(|| {
+                (!db_name.o.is_empty()).then(|| {
+                    Arc::new(tidb_model::DBInfo {
+                        id: tbl.dbid,
+                        name: db_name.clone(),
+                        ..Default::default()
+                    })
+                })
+            });
+        if let (Some(db), Some(tbl_ref)) = (db, tbl_ref) {
+            if let Some(res) = is.update_table_info(db, tbl_ref) {
+                res?;
+            }
+        } else if !same_table {
+            tidb_base::log_error!("InfoSchema is not SessionExtendedInfoSchema");
+            return Err(tidb_base::errors::new(
+                "InfoSchema is not SessionExtendedInfoSchema",
+            ));
+        }
+    } else if !same_table {
+        tidb_base::log_error!("InfoSchema is not SessionExtendedInfoSchema");
+        return Err(tidb_base::errors::new(
+            "InfoSchema is not SessionExtendedInfoSchema",
         ));
     }
     // curTxn.SetOption(kv.TableToColumnMaps, nil): the write path (see the doc comment).

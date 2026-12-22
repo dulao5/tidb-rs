@@ -28,7 +28,7 @@ use tidb_planner::optimize::{OptimizedPlan, optimize_stmt};
 use tidb_types::field_name::NameSlice;
 
 use crate::adapter::{ExecStmt, TelemetryInfo};
-use crate::glue::{InfoSchemaRef, Plan, PlanCacheStmtRef, SessionContext};
+use crate::glue::{Plan, PlanCacheStmtRef, SessionContext};
 
 /// Compiler compiles an ast.StmtNode to a physical plan.
 ///
@@ -54,8 +54,8 @@ pub struct Compiler;
 fn preprocess(
     sctx: &mut dyn SessionContext,
     node_w: &mut NodeW<'_>,
-    txn_is: Option<&InfoSchemaRef>,
-    domain_is: Option<&InfoSchemaRef>,
+    txn_is: Option<&Arc<dyn InfoSchemaLookup>>,
+    domain_is: Option<&Arc<dyn InfoSchemaLookup>>,
 ) -> Result<(), Error> {
     let ret = PreprocessorReturn {
         info_schema: txn_is.map(|is| InfoSchemaHandle(is.snapshot())),
@@ -111,8 +111,8 @@ fn get_prepared_stmt(
 fn planner_optimize(
     sctx: &mut dyn SessionContext,
     node_w: &mut NodeW<'_>,
-    is: Option<&InfoSchemaRef>,
-    domain_is: Option<&InfoSchemaRef>,
+    is: Option<&Arc<dyn InfoSchemaLookup>>,
+    domain_is: Option<&Arc<dyn InfoSchemaLookup>>,
 ) -> Result<(OptimizedPlan, NameSlice), Error> {
     let Some(is) = is else {
         return Err(ErrInternal.gen_with_stack("the session has no transaction InfoSchema", vec![]));
@@ -122,12 +122,7 @@ fn planner_optimize(
         parts.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&parts);
     }
     let mut ctx = parts.plan_ctx(sctx.get_session_vars_mut());
-    let (p, names) = optimize_stmt(
-        &mut ctx,
-        node_w,
-        is.as_ref(),
-        domain_is.map(|d| d.as_ref() as &dyn InfoSchemaLookup),
-    )?;
+    let (p, names) = optimize_stmt(&mut ctx, node_w, is.as_ref(), domain_is.map(|d| d.as_ref()))?;
     Ok((p, names))
 }
 
@@ -413,17 +408,23 @@ impl Compiler {
         sctx.get_session_vars_mut().stmt_ctx_mut().is_read_only = is_read_only;
 
         // Do preprocess and validate.
-        let domain_is = sctx.get_domain_info_schema();
-        let (is, prepared_obj, final_plan, names) = {
+        let (is, is_lookup, prepared_obj, final_plan, names) = {
+            let domain_lookup = sctx.get_domain_info_schema_lookup();
             let mut node_w = new_node_w(&mut stmt_node);
             node_w.set_raw_sql(raw_span_bytes, client_enc);
-            let txn_is = sctx.get_txn_info_schema();
-            let prep_res = preprocess(sctx, &mut node_w, txn_is.as_ref(), domain_is.as_ref());
+            let txn_lookup = sctx.get_txn_info_schema_lookup();
+            let prep_res = preprocess(
+                sctx,
+                &mut node_w,
+                txn_lookup.as_ref(),
+                domain_lookup.as_ref(),
+            );
             if let Err(e) = prep_res {
                 drop(node_w);
                 return Err((Some(stmt_node), e));
             }
             let is = sctx.get_txn_info_schema();
+            let is_lookup = sctx.get_txn_info_schema_lookup();
             warn_missing_closest_zone_label(sctx);
             // handle the execute statement
             let prepared_obj = match get_prepared_stmt(sctx, node_w.node) {
@@ -434,15 +435,19 @@ impl Compiler {
                 }
             };
             // Build the final physical plan.
-            let (final_plan, names) =
-                match planner_optimize(sctx, &mut node_w, is.as_ref(), domain_is.as_ref()) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        drop(node_w);
-                        return Err((Some(stmt_node), e));
-                    }
-                };
-            (is, prepared_obj, final_plan, names)
+            let (final_plan, names) = match planner_optimize(
+                sctx,
+                &mut node_w,
+                is_lookup.as_ref(),
+                domain_lookup.as_ref(),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(node_w);
+                    return Err((Some(stmt_node), e));
+                }
+            };
+            (is, is_lookup, prepared_obj, final_plan, names)
         };
         // The planner is done writing: from here on the statement is shared (ExecStmt, the
         // transaction manager), D05.3 spec §9.2.
@@ -494,10 +499,10 @@ impl Compiler {
         // The point plan short path (D05.3 spec §10.1): the session sees `PsStmt` and calls
         // `ExecStmt.PointGet`, which reuses the point get executor kept in the prepared
         // statement (MaxTS).
-        if let (Some(prepared_obj), Some(is)) = (&prepared_obj, &is) {
+        if let (Some(prepared_obj), Some(is_lookup)) = (&prepared_obj, &is_lookup) {
             let safe = is_safe_to_reuse_point_get_executor(
                 sctx.get_session_vars(),
-                is.as_ref(),
+                is_lookup.as_ref(),
                 &prepared_obj.lock(),
             );
             if safe

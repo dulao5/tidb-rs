@@ -1008,6 +1008,7 @@ pub fn check_table_cacheable(
         Err(err) => {
             if tidb_base::blocked::blocked_by(&err).is_some()
                 || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+                || crate::core::plan_cache_utils::is_table_not_resident(&err).is_some()
             {
                 return Err(err);
             }
@@ -1084,7 +1085,8 @@ pub fn check_table_cacheable(
             Ok(_) => {}
             Err(err)
                 if tidb_base::blocked::blocked_by(&err).is_some()
-                    || tidb_base::incompatible_metadata::is_incompatible_metadata(&err) =>
+                    || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+                    || crate::core::plan_cache_utils::is_table_not_resident(&err).is_some() =>
             {
                 return Err(err);
             }
@@ -1693,6 +1695,7 @@ fn get_col_type(
         Err(err) => {
             if tidb_base::blocked::blocked_by(&err).is_some()
                 || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+                || crate::core::plan_cache_utils::is_table_not_resident(&err).is_some()
             {
                 return Err(err);
             }
