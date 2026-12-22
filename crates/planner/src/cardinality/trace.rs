@@ -1,8 +1,9 @@
 //! go-file: pkg/planner/cardinality/trace.go
 //!
 //! Cardinality estimation tracing (`ceTraceExpr`, `exprToString`, `ceTraceRange`,
-//! `TRACE PLAN TARGET = 'estimation'`) and `recordUsedItemStatsStatus` (VS2-05).
-//! Optimizer debug tracing (`enable_optimizer_debug_trace`) remains a boundary (`blocked-by:D14.3`).
+//! `TRACE PLAN TARGET = 'estimation'`), `recordUsedItemStatsStatus` (VS2-05), and optimizer
+//! debug tracing (`debugTraceGetRowCountInput`, `debugTraceStartEstimateRange`,
+//! `debugTraceEndEstimateRange`, `D14.3` TR-2).
 
 // Go package-level names (pseudoEqualRate, TypeLonglong, ...), mapping rule M-GONAME.
 #![allow(non_upper_case_globals)]
@@ -10,13 +11,15 @@
 use std::sync::{Arc, Mutex};
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::errors::RedactLogDisable;
 use tidb_chunk::Row;
 use tidb_execdetails::tracing::opt_trace::CETraceRecord;
 use tidb_expression::expression::EvalState;
 use tidb_expression::{Expr, ExprRef};
 use tidb_parser::ast;
+use tidb_sessionctx::debugtrace::{
+    TraceValue, append_step_to_current_context, append_step_with_name_to_current_context,
+};
 use tidb_sessionctx::exprctx::EvalContext;
 use tidb_sessionctx::ranger::types::Range;
 use tidb_sessionctx::stmtctx::UsedStatsInfoForTable;
@@ -31,17 +34,6 @@ use crate::PlanCtx;
 pub(crate) enum StatsItem<'a> {
     Column(Option<&'a Column>),
     Index(Option<&'a Index>),
-}
-
-/// The optimizer debug trace is not ported (`D14.3`): a statement with
-/// `enable_optimizer_debug_trace` on gets a boundary error instead of an estimate without its trace.
-// glue: boundary of the debug trace functions of trace.go / debugtrace
-pub(crate) fn check_no_trace(sctx: &PlanCtx<'_>) -> Result<(), Error> {
-    let sc = sctx.vars.stmt_ctx();
-    if sc.enable_optimizer_debug_trace {
-        return Err(blocked("D14.3", "optimizer debug trace of the estimation"));
-    }
-    Ok(())
 }
 
 /// `ceTraceExpr` appends an expression and related information into CE trace.
@@ -250,6 +242,86 @@ pub(crate) fn record_used_item_stats_status(
     } else {
         record.column_stats_load_status.insert(id, status_str);
     }
+}
+
+/// Records the input ID and stringified ranges for `GetRowCountBy*` (`getRowCountInput`).
+// go: debugTraceGetRowCountInput L1
+pub(crate) fn debug_trace_get_row_count_input(s: &PlanCtx<'_>, id: i64, ranges: &[Range]) {
+    let sc = s.vars.stmt_ctx();
+    let range_strs: Vec<TraceValue> = ranges
+        .iter()
+        .map(|r| TraceValue::string(String::from_utf8_lossy(&r.string()).into_owned()))
+        .collect();
+    let step = TraceValue::struct_fields(vec![
+        ("Ranges", TraceValue::array(range_strs)),
+        ("ID", TraceValue::int(id)),
+    ]);
+    append_step_to_current_context(sc, step);
+}
+
+/// Records the start of estimating a single range (`startEstimateRangeInfo`).
+// go: debugTraceStartEstimateRange L1
+pub(crate) fn debug_trace_start_estimate_range(
+    s: &PlanCtx<'_>,
+    r: &Range,
+    low_bytes: Option<&[u8]>,
+    high_bytes: Option<&[u8]>,
+    current_count: f64,
+) {
+    let sc = s.vars.stmt_ctx();
+    let step = TraceValue::struct_fields(vec![
+        (
+            "Range",
+            TraceValue::string(String::from_utf8_lossy(&r.string()).into_owned()),
+        ),
+        ("LowValueEncoded", TraceValue::bytes(low_bytes)),
+        ("HighValueEncoded", TraceValue::bytes(high_bytes)),
+        ("CurrentRowCount", TraceValue::float(current_count)),
+    ]);
+    append_step_with_name_to_current_context(sc, step, "Start estimate range");
+}
+
+/// Categorization of a single range estimation step (`debugTraceAddRowCountType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DebugTraceAddRowCountType {
+    /// Matches Go iota 0 (`debugTraceUnknownTypeAddRowCount`).
+    #[allow(dead_code)]
+    Unknown,
+    Impossible,
+    UniquePoint,
+    Point,
+    Range,
+    Ver1SmallRange,
+}
+
+impl DebugTraceAddRowCountType {
+    /// Returns the JSON string label matching Go `debugTraceAddRowCountType.MarshalJSON`.
+    // go: debugTraceAddRowCountType.MarshalJSON L2 (returns string label for TraceValue)
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::Impossible => "Impossible",
+            Self::UniquePoint => "Unique point",
+            Self::Point => "Point",
+            Self::Range => "Range",
+            Self::Ver1SmallRange => "Small range in ver1 stats",
+        }
+    }
+}
+
+/// Records the result of estimating a single range (`endEstimateRangeInfo`).
+// go: debugTraceEndEstimateRange L1
+pub(crate) fn debug_trace_end_estimate_range(
+    s: &PlanCtx<'_>,
+    count: f64,
+    add_type: DebugTraceAddRowCountType,
+) {
+    let sc = s.vars.stmt_ctx();
+    let step = TraceValue::struct_fields(vec![
+        ("RowCount", TraceValue::float(count)),
+        ("Type", TraceValue::string(add_type.as_str())),
+    ]);
+    append_step_with_name_to_current_context(sc, step, "End estimate range");
 }
 
 #[cfg(test)]

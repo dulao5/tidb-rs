@@ -416,6 +416,14 @@ impl Time {
         CoreTime(self.core.0 & coreTimeBitFieldMask)
     }
 
+    /// Returns the raw packed 64-bit `coreTime` word including the low 4 `fspTt` bits
+    /// (fractional-second precision and date/datetime/timestamp type tag), matching Go
+    /// `types.Time.MarshalJSON` (`json.Marshal(t.coreTime)`).
+    // glue: Go Time.MarshalJSON counterpart encoding the full unmasked coreTime word
+    pub const fn raw_core_time(&self) -> u64 {
+        self.core.0
+    }
+
     /// SetCoreTime updates core time.
     // go: Time.SetCoreTime L1
     pub fn set_core_time(&mut self, ct: CoreTime) {
