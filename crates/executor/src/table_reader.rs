@@ -187,14 +187,8 @@ fn format_ranges_for_trace(ranges: &[Range]) -> String {
     out
 }
 
-/// Construct a lightweight `tidb_kv::Context` from `DistSQLContext` (spec §8.3, `M-GOCTX`).
-// glue: M-GOCTX request source propagation from DistSQLContext
-pub(crate) fn kv_ctx_from_dctx(dctx: &DistSQLContext) -> tidb_kv::Context {
-    kv_ctx_from_dctx_with_span(dctx, None)
-}
-
 /// Construct a `tidb_kv::Context` from `DistSQLContext` with an optional active `TRACE` span
-/// handle (D14.3).
+/// handle (spec §8.3, `M-GOCTX`, D14.3).
 // glue: D14.3 M-GOCTX request source + TRACE span propagation into DistSQL
 pub(crate) fn kv_ctx_from_dctx_with_span(
     dctx: &DistSQLContext,

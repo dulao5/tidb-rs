@@ -30,6 +30,53 @@ use tidb_types::time::{from_go_time, new_time};
 use crate::exec::ExecCtx;
 use crate::internal::exec::executor::{BaseExecutorV2, Executor};
 
+/// RAII guard pushing a child runtime-trace span onto `SessionContext::set_trace_span` and
+/// restoring the previous span before finishing the region on normal exit, cancellation, or panic.
+pub(crate) struct SctxTraceSpanGuard<'a> {
+    sctx: &'a mut dyn crate::glue::SessionContext,
+    prev: Option<Option<tidb_execdetails::tracing::util::SpanHandle>>,
+    region: tidb_execdetails::tracing::util::RegionGuard,
+}
+
+impl<'a> SctxTraceSpanGuard<'a> {
+    // glue: D14.3 RAII trace-span scope guard for SessionContext
+    pub(crate) fn enter(
+        sctx: &'a mut dyn crate::glue::SessionContext,
+        op_name: &'static str,
+    ) -> Self {
+        let region =
+            tidb_execdetails::tracing::util::start_region(sctx.trace_span().as_ref(), op_name);
+        let prev = region
+            .span_cloned()
+            .map(|span| sctx.set_trace_span(Some(span)));
+        Self { sctx, prev, region }
+    }
+
+    // glue: access active child span for kv/event logging
+    pub(crate) fn span(&self) -> Option<&tidb_execdetails::tracing::util::SpanHandle> {
+        self.region.span()
+    }
+
+    // glue: access cloned child span
+    pub(crate) fn span_cloned(&self) -> Option<tidb_execdetails::tracing::util::SpanHandle> {
+        self.region.span_cloned()
+    }
+
+    // glue: mutable SessionContext access while guard is held
+    pub(crate) fn sctx(&mut self) -> &mut dyn crate::glue::SessionContext {
+        self.sctx
+    }
+}
+
+impl Drop for SctxTraceSpanGuard<'_> {
+    // glue: D14.3 restore previous trace span before TraceRegion finishes on Drop
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            self.sctx.set_trace_span(prev);
+        }
+    }
+}
+
 /// Payload prepared during `executorBuilder::build_trace` (or collected by `Session::run_stmt`
 /// for runtime `TRACE`) and emitted on the first `TraceExec::next` call.
 #[derive(Debug)]

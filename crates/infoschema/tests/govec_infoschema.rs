@@ -1148,10 +1148,11 @@ async fn exec_part2(spec: &Value) -> Value {
                     for tn in op["tables"].as_array().into_iter().flatten() {
                         let tn = tn.as_str().unwrap();
                         let (cs, ct) = (CIStr::new(sc), CIStr::new(tn));
-                        let (tid, comment, err) = match ext.table_by_name(ctx, &cs, &ct).await {
-                            Ok(t) => (t.meta().id, t.meta().comment.clone(), None),
-                            Err(e) => (0, String::new(), Some(e)),
-                        };
+                        let (tid, comment, err) =
+                            match ext.table_by_name(ctx.clone(), &cs, &ct).await {
+                                Ok(t) => (t.meta().id, t.meta().comment.clone(), None),
+                                Err(e) => (0, String::new(), Some(e)),
+                            };
                         let (ti_id, err2) = match ext.table_info_by_name(&cs, &ct).await {
                             Ok(ti) => (ti.id, None),
                             Err(e) => (0, Some(e)),
@@ -1178,7 +1179,7 @@ async fn exec_part2(spec: &Value) -> Value {
                 let mut by_id = Vec::new();
                 for id in op["ids"].as_array().into_iter().flatten() {
                     let id = id.as_i64().unwrap();
-                    let (ok, tid, comment) = match ext.table_by_id(ctx, id).await {
+                    let (ok, tid, comment) = match ext.table_by_id(ctx.clone(), id).await {
                         Some(t) => (true, t.meta().id, t.meta().comment.clone()),
                         None => (false, 0, String::new()),
                     };

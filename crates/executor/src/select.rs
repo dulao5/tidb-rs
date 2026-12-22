@@ -1188,14 +1188,10 @@ pub async fn eval_subquery_first_row(
     }
 
     let begin = Instant::now();
-    let trace_region = tidb_execdetails::tracing::util::start_region(
-        sctx.trace_span().as_ref(),
-        "executor.EvalSubQuery",
-    );
-    let prev_trace_span = trace_region
-        .span_cloned()
-        .map(|span| sctx.set_trace_span(Some(span)));
     let res = {
+        let mut trace_guard =
+            crate::trace::SctxTraceSpanGuard::enter(sctx, "executor.EvalSubQuery");
+        let sctx = trace_guard.sctx();
         let mut b = crate::builder::new_executor_builder(
             sctx,
             Some(is),
@@ -1243,10 +1239,6 @@ pub async fn eval_subquery_first_row(
             Err(tidb_base::errors::new("executor builder returned nil"))
         }
     };
-    if let Some(prev) = prev_trace_span {
-        sctx.set_trace_span(prev);
-    }
-    drop(trace_region);
 
     if !matches!(&res, Err(e) if is_subquery_needs_read_ts(e)) {
         let vars = sctx.get_session_vars_mut();

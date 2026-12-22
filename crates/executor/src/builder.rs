@@ -7427,6 +7427,7 @@ impl DataReaderBuilder {
                         .downcast_ref::<PhysicalTableReader>()
                         .expect("a TableReader inner side");
                     self.build_table_reader_for_index_join(
+                        ctx,
                         v,
                         reader,
                         use_dynamic_partition_prune,
@@ -7733,6 +7734,7 @@ impl DataReaderBuilder {
     // go: dataReaderBuilder.buildTableReaderForIndexJoin L2 (the no-range reader and condition-pruned partitions are prepared pre-open in prepare_index_join_inner, so cor_col_in_filter rewrites dag_pb per task from st; a time-sliced yield between building the ranges or handles and building the reader, N2, N3 §3.1 item 5, N4 §3.4 [M-GOCTX])
     async fn build_table_reader_for_index_join(
         &self,
+        ctx: &ExecCtx,
         v: &PhysicalTableReader,
         mut e: TableReaderExecutor,
         use_dynamic_partition_prune: bool,
@@ -7762,7 +7764,8 @@ impl DataReaderBuilder {
             .clone()
             .ok_or_else(|| Error::plain("buildTableReaderForIndexJoin: table is None"))?;
         let tb_info = tbl.meta();
-        let kv_ctx = crate::table_reader::kv_ctx_from_dctx(&e.ctx.dctx);
+        let kv_ctx =
+            crate::table_reader::kv_ctx_from_dctx_with_span(&e.ctx.dctx, ctx.trace_span.as_ref());
         if tb_info.get_partition_info().is_none() || !use_dynamic_partition_prune {
             if v.is_common_handle {
                 let kv_ranges = build_kv_ranges_for_index_join(
@@ -7965,7 +7968,10 @@ impl DataReaderBuilder {
                 memory_tracker,
                 Some(interrupt_signal),
             )?;
-            let kv_ctx = crate::table_reader::kv_ctx_from_dctx(&e.ctx.dctx);
+            let kv_ctx = crate::table_reader::kv_ctx_from_dctx_with_span(
+                &e.ctx.dctx,
+                ctx.trace_span.as_ref(),
+            );
             yield_between_phases().await;
             e.open_with_kv_ranges(&kv_ctx, st, kv_ranges).await?;
             return Ok(Box::new(e));

@@ -376,18 +376,16 @@ impl Compiler {
         raw_span_bytes: &[u8],
         client_enc: tidb_parser::gocharset::encoding::Encoding,
     ) -> Result<ExecStmt, (Option<ast::Stmt>, Error)> {
-        let trace_region = tidb_execdetails::tracing::util::start_region(
-            sctx.trace_span().as_ref(),
-            "executor.Compile",
-        );
-        let prev_trace_span = trace_region
-            .span_cloned()
-            .map(|span| sctx.set_trace_span(Some(span)));
-        let res = self.compile_inner(sctx, stmt_node, text, raw_span_bytes, client_enc);
-        if let Some(prev) = prev_trace_span {
-            sctx.set_trace_span(prev);
-        }
-        drop(trace_region);
+        let res = {
+            let mut trace_guard = crate::trace::SctxTraceSpanGuard::enter(sctx, "executor.Compile");
+            self.compile_inner(
+                trace_guard.sctx(),
+                stmt_node,
+                text,
+                raw_span_bytes,
+                client_enc,
+            )
+        };
         if let Err((_, err)) = &res
             && tidb_memory::sqlkiller::is_runtime_kill_or_oom_error(err)
         {

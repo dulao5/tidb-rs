@@ -2239,57 +2239,52 @@ impl SessCtx {
     /// D05.4 spec §4).
     // go: session.doCommitWithRetry L2 (no retry: read-only; OnTxnEnd is the caller's)
     async fn do_commit_with_retry(&mut self) -> Result<(), Error> {
-        let trace_region = tidb_execdetails::tracing::util::start_region(
-            self.active_trace_span.as_ref(),
-            "session.doCommitWithRetry",
-        );
-        let prev_trace_span = trace_region
-            .span_cloned()
-            .map(|span| self.active_trace_span.replace(span));
-        let r = if !self.txn.valid() {
+        let mut trace_guard = ActiveTraceSpanGuard::enter(self, "session.doCommitWithRetry");
+        let se = trace_guard.inner_mut();
+        let r = if !se.txn.valid() {
             // If the transaction is invalid, maybe it has already been rolled back by the
             // client.
             Ok(())
         } else {
-            let is_pessimistic = self.vars.state.txn_ctx.is_pessimistic;
-            let create_time = self.vars.state.txn_ctx.create_time;
-            let is_internal = self
+            let is_pessimistic = se.vars.state.txn_ctx.is_pessimistic;
+            let create_time = se.vars.state.txn_ctx.create_time;
+            let is_internal = se
                 .txn
                 .get_option(tidb_kv::option::RequestSourceInternal)
                 .and_then(|v| v.downcast_ref::<bool>().copied())
                 .unwrap_or(false);
-            let err = self.do_commit().await;
+            let err = se.do_commit().await;
             // tryReplaceWriteConflictError / retry: write conflicts (write path).
             // log-skip: session.doCommitWithRetry:819 write-conflict retry is write path
             if let Err(e) = &err
                 && !err_is_noisy(e)
             {
                 let is_batch_insert = tidb_sessionctx::variable::varsutil::tidb_opt_on(
-                    &self.vars.get_system_var("tidb_batch_insert").0,
+                    &se.vars.get_system_var("tidb_batch_insert").0,
                 );
-                let retry_limit = self
+                let retry_limit = se
                     .vars
                     .get_system_var("tidb_retry_limit")
                     .0
                     .parse::<i64>()
                     .unwrap_or(10);
                 let disable_txn_auto_retry = tidb_sessionctx::variable::varsutil::tidb_opt_on(
-                    &self.vars.get_system_var("tidb_disable_txn_auto_retry").0,
+                    &se.vars.get_system_var("tidb_disable_txn_auto_retry").0,
                 );
                 tidb_base::log_warn!(
                     "can not retry txn",
-                    "label" => self.get_sql_label(),
+                    "label" => se.get_sql_label(),
                     "error" => e,
                     "IsBatchInsert" => is_batch_insert,
-                    "IsPessimistic" => self.vars.state.txn_ctx.is_pessimistic,
-                    "InRestrictedSQL" => self.vars.in_restricted_sql,
+                    "IsPessimistic" => se.vars.state.txn_ctx.is_pessimistic,
+                    "InRestrictedSQL" => se.vars.in_restricted_sql,
                     "tidb_retry_limit" => retry_limit,
                     "tidb_disable_txn_auto_retry" => disable_txn_auto_retry,
                 );
             }
             // recordOnTransactionExecution (`session.go:839-841`, `:4369-4403`): the
             // transaction's duration and its statement count.
-            let counter = self.vars.state.txn_ctx.statement_count;
+            let counter = se.vars.state.txn_ctx.statement_count;
             let dur = create_time
                 .and_then(|ct| SystemTime::now().duration_since(ct).ok())
                 .unwrap_or_default();
@@ -2312,7 +2307,7 @@ impl SessCtx {
             if let Err(e) = &err
                 && !err_is_noisy(e)
             {
-                let finished_txn = self.txn.go_string();
+                let finished_txn = se.txn.go_string();
                 tidb_base::log_warn!(
                     "commit failed",
                     "finished txn" => finished_txn.as_str(),
@@ -2322,14 +2317,11 @@ impl SessCtx {
             // updateStatsDeltaToCollector: table deltas (write path).
             err
         };
-        self.vars
+        se.vars
             .set_txn_isolation_level_one_shot_state_for_next_txn();
-        self.txn.change_to_invalid();
-        self.clean_retry_info();
-        if let Some(prev) = prev_trace_span {
-            self.active_trace_span = prev;
-        }
-        drop(trace_region);
+        se.txn.change_to_invalid();
+        se.clean_retry_info();
+        drop(trace_guard);
         r
     }
 
@@ -2877,20 +2869,12 @@ impl SessionCore {
 
     // go: session.CommitTxn L2 (the manager's OnTxnEnd after the cleanup; no commit details: read-only)
     pub async fn commit_txn(&mut self) -> Result<(), Error> {
-        let trace_region = tidb_execdetails::tracing::util::start_region(
-            self.sctx.active_trace_span.as_ref(),
-            "session.CommitTxn",
-        );
-        let prev_trace_span = trace_region
-            .span_cloned()
-            .map(|span| self.sctx.active_trace_span.replace(span));
-        self.snapshot_external_read_provider_metrics();
-        let r = self.sctx.commit_txn_state().await;
-        self.txn_manager.on_txn_end(&self.sctx);
-        if let Some(prev) = prev_trace_span {
-            self.sctx.active_trace_span = prev;
-        }
-        drop(trace_region);
+        let mut trace_guard = ActiveTraceSpanGuard::enter(self, "session.CommitTxn");
+        let core = trace_guard.inner_mut();
+        core.snapshot_external_read_provider_metrics();
+        let r = core.sctx.commit_txn_state().await;
+        core.txn_manager.on_txn_end(&core.sctx);
+        drop(trace_guard);
         r
     }
 
@@ -5652,25 +5636,17 @@ impl Session {
         raw_span_bytes: &[u8],
         client_enc: tidb_parser::gocharset::encoding::Encoding,
     ) -> Result<Option<ExecStmtResult>, Error> {
-        let trace_region = tidb_execdetails::tracing::util::start_region(
-            self.core.sctx.active_trace_span.as_ref(),
-            "session.ExecuteStmt",
-        );
-        let prev_trace_span = trace_region
-            .span_cloned()
-            .map(|span| self.core.sctx.active_trace_span.replace(span));
-        self.core.sctx.external_read.begin_stmt();
-        self.core.sctx.last_executed_plan = None;
-        let res = self
+        let mut trace_guard = ActiveTraceSpanGuard::enter(self, "session.ExecuteStmt");
+        let se = trace_guard.inner_mut();
+        se.core.sctx.external_read.begin_stmt();
+        se.core.sctx.last_executed_plan = None;
+        let res = se
             .execute_stmt_with_raw_span_inner(stmt_node, text, raw_span_bytes, client_enc)
             .await;
-        if self.core.sctx.external_read.last_report.is_none() {
-            self.core.finalize_external_read_report(res.as_ref().err());
+        if se.core.sctx.external_read.last_report.is_none() {
+            se.core.finalize_external_read_report(res.as_ref().err());
         }
-        if let Some(prev) = prev_trace_span {
-            self.core.sctx.active_trace_span = prev;
-        }
-        drop(trace_region);
+        drop(trace_guard);
         res
     }
 
@@ -7559,19 +7535,10 @@ pub(crate) async fn run_stmt_with_raw_span(
     raw_span_bytes: &[u8],
     client_enc: tidb_parser::gocharset::encoding::Encoding,
 ) -> Result<Option<ExecStmtResult>, Error> {
-    let trace_region = tidb_execdetails::tracing::util::start_region(
-        se.core.sctx.active_trace_span.as_ref(),
-        "session.runStmt",
-    );
-    tidb_execdetails::tracing::util::log_kv(trace_region.span(), "sql", s.origin_text());
-    let prev_trace_span = trace_region
-        .span_cloned()
-        .map(|span| se.core.sctx.active_trace_span.replace(span));
-    let res = run_stmt_inner(se, s, raw_span_bytes, client_enc).await;
-    if let Some(prev) = prev_trace_span {
-        se.core.sctx.active_trace_span = prev;
-    }
-    drop(trace_region);
+    let mut trace_guard = ActiveTraceSpanGuard::enter(se, "session.runStmt");
+    tidb_execdetails::tracing::util::log_kv(trace_guard.span(), "sql", s.origin_text());
+    let res = run_stmt_inner(trace_guard.inner_mut(), s, raw_span_bytes, client_enc).await;
+    drop(trace_guard);
     res
 }
 
@@ -7834,39 +7801,258 @@ async fn run_stmt_inner(
     err.map(|()| None)
 }
 
+/// Trait for session wrappers owning an `active_trace_span` slot.
+trait HasActiveTraceSpan {
+    fn active_trace_span_mut(&mut self)
+    -> &mut Option<tidb_execdetails::tracing::util::SpanHandle>;
+}
+
+impl HasActiveTraceSpan for SessCtx {
+    // glue: D14.3 RAII trace-span slot access for SessCtx
+    fn active_trace_span_mut(
+        &mut self,
+    ) -> &mut Option<tidb_execdetails::tracing::util::SpanHandle> {
+        &mut self.active_trace_span
+    }
+}
+
+impl HasActiveTraceSpan for SessionCore {
+    // glue: D14.3 RAII trace-span slot access for SessionCore
+    fn active_trace_span_mut(
+        &mut self,
+    ) -> &mut Option<tidb_execdetails::tracing::util::SpanHandle> {
+        &mut self.sctx.active_trace_span
+    }
+}
+
+impl HasActiveTraceSpan for Session {
+    // glue: D14.3 RAII trace-span slot access for Session
+    fn active_trace_span_mut(
+        &mut self,
+    ) -> &mut Option<tidb_execdetails::tracing::util::SpanHandle> {
+        &mut self.core.sctx.active_trace_span
+    }
+}
+
+/// RAII guard pushing a child tracing span onto `active_trace_span` and restoring the previous
+/// span before finishing the region on normal exit, future cancellation, or panic.
+struct ActiveTraceSpanGuard<'a, T: HasActiveTraceSpan> {
+    target: &'a mut T,
+    prev: Option<Option<tidb_execdetails::tracing::util::SpanHandle>>,
+    region: tidb_execdetails::tracing::util::RegionGuard,
+}
+
+impl<'a, T: HasActiveTraceSpan> ActiveTraceSpanGuard<'a, T> {
+    // glue: D14.3 RAII trace-span scope guard
+    fn enter(target: &'a mut T, op_name: &'static str) -> Self {
+        let region = tidb_execdetails::tracing::util::start_region(
+            target.active_trace_span_mut().as_ref(),
+            op_name,
+        );
+        let prev = region
+            .span_cloned()
+            .map(|span| target.active_trace_span_mut().replace(span));
+        Self {
+            target,
+            prev,
+            region,
+        }
+    }
+
+    // glue: access active child span for kv/event logging
+    fn span(&self) -> Option<&tidb_execdetails::tracing::util::SpanHandle> {
+        self.region.span()
+    }
+
+    // glue: mutable target access while guard is held
+    fn inner_mut(&mut self) -> &mut T {
+        self.target
+    }
+}
+
+impl<T: HasActiveTraceSpan> Drop for ActiveTraceSpanGuard<'_, T> {
+    // glue: D14.3 restore previous trace span before TraceRegion finishes on Drop
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            *self.target.active_trace_span_mut() = prev;
+        }
+    }
+}
+
+/// RAII guard saving and restoring outer session state around `execute_runtime_trace_child` so
+/// future cancellation at `.await` or a caught panic never leaks `in_restricted_sql`,
+/// `internal_request_source`, `active_trace_span`, `stmt_ctx`, or internal orchestration slots.
+struct RuntimeTraceChildGuard<'a> {
+    se: &'a mut Session,
+    root_span: tidb_execdetails::tracing::util::SpanHandle,
+    saved_stmt_ctx: Option<Arc<tidb_sessionctx::stmtctx::StatementContext>>,
+    saved_in_restricted_sql: bool,
+    saved_internal_request_source: Option<&'static str>,
+    saved_active_trace_span: Option<tidb_execdetails::tracing::util::SpanHandle>,
+    saved_current_plan: Option<Plan>,
+    saved_last_executed_plan: Option<Plan>,
+    saved_external_read: Option<ExternalReadState>,
+    saved_subquery_eval_state: Option<Arc<parking_lot::Mutex<SubqueryEvalState>>>,
+    saved_stats_load_async_wait: bool,
+    saved_stats_load_waited_items: Option<std::collections::HashSet<tidb_model::TableItemID>>,
+    saved_nonexistent_domain_tables: std::collections::HashSet<i64>,
+    saved_subquery_read_ts: Option<SubqueryReadTsSnapshot>,
+    restored: bool,
+}
+
+impl<'a> RuntimeTraceChildGuard<'a> {
+    // glue: D14.3 RAII session-state isolation guard for runtime TRACE inner execution
+    fn enter(se: &'a mut Session, root_span: tidb_execdetails::tracing::util::SpanHandle) -> Self {
+        let saved_stmt_ctx = se.core.sctx.vars.stmt_ctx_arc();
+        let saved_in_restricted_sql = se.core.sctx.vars.in_restricted_sql;
+        let saved_internal_request_source = se.core.sctx.internal_request_source;
+        let saved_active_trace_span = se.core.sctx.active_trace_span.take();
+        let saved_current_plan = se.core.sctx.current_plan.take();
+        let saved_last_executed_plan = se.core.sctx.last_executed_plan.take();
+        let saved_external_read = std::mem::take(&mut se.core.sctx.external_read);
+        if let Some(cfg) = saved_external_read.config {
+            se.core.sctx.external_read.set_config(cfg);
+        }
+        let saved_subquery_eval_state = se.core.sctx.subquery_eval_state.take();
+        let saved_stats_load_async_wait = se.core.sctx.vars.state.stats_load_async_wait;
+        let saved_stats_load_waited_items = se.core.sctx.vars.state.stats_load_waited_items.take();
+        let saved_nonexistent_domain_tables =
+            std::mem::take(&mut se.core.sctx.nonexistent_domain_tables);
+        let saved_subquery_read_ts = se.core.sctx.subquery_read_ts.take();
+
+        se.core.sctx.active_trace_span = Some(root_span.clone());
+        se.core.sctx.vars.in_restricted_sql = true;
+        se.core.sctx.internal_request_source = Some(tidb_kv::option::InternalTxnTrace);
+
+        Self {
+            se,
+            root_span,
+            saved_stmt_ctx: Some(saved_stmt_ctx),
+            saved_in_restricted_sql,
+            saved_internal_request_source,
+            saved_active_trace_span,
+            saved_current_plan,
+            saved_last_executed_plan,
+            saved_external_read: Some(saved_external_read),
+            saved_subquery_eval_state,
+            saved_stats_load_async_wait,
+            saved_stats_load_waited_items,
+            saved_nonexistent_domain_tables,
+            saved_subquery_read_ts,
+            restored: false,
+        }
+    }
+
+    // glue: restore outer session state and finish root trace span
+    fn restore_inner(&mut self) {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
+
+        // Revert any `SET_VAR(...)` optimizer hint mutations pushed onto the inner `stmt_ctx`.
+        let inner_stmt_ctx = self.se.core.sctx.vars.stmt_ctx_arc();
+        let set_var_restore: Vec<(String, String)> = inner_stmt_ctx
+            .set_var_hint_restore
+            .iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (name, val) in set_var_restore {
+            if self.se.core.sctx.vars.set_system_var(&name, &val).is_err() {
+                tidb_base::log_warn!(
+                    "Failed to restore the variable after SET_VAR hint",
+                    "variable name" => name.as_str(),
+                    "expected value" => val.as_str(),
+                );
+            }
+        }
+
+        // Restore outer state.
+        self.se.core.sctx.vars.in_restricted_sql = self.saved_in_restricted_sql;
+        self.se.core.sctx.internal_request_source = self.saved_internal_request_source;
+        self.se.core.sctx.active_trace_span = self.saved_active_trace_span.take();
+        self.se.core.sctx.current_plan = self.saved_current_plan.take();
+        self.se.core.sctx.last_executed_plan = self.saved_last_executed_plan.take();
+        if let Some(ext) = self.saved_external_read.take() {
+            self.se.core.sctx.external_read = ext;
+        }
+        self.se.core.sctx.subquery_eval_state = self.saved_subquery_eval_state.take();
+        self.se.core.sctx.vars.state.stats_load_async_wait = self.saved_stats_load_async_wait;
+        self.se.core.sctx.vars.state.stats_load_waited_items =
+            self.saved_stats_load_waited_items.take();
+        self.se.core.sctx.nonexistent_domain_tables =
+            std::mem::take(&mut self.saved_nonexistent_domain_tables);
+        self.se.core.sctx.subquery_read_ts = self.saved_subquery_read_ts.take();
+        if let Some(saved_stmt_ctx) = self.saved_stmt_ctx.take() {
+            if let Some(stmt_mem) = &saved_stmt_ctx.mem_tracker {
+                let _ = stmt_mem.attach_to(&self.se.core.sctx.vars.mem_root);
+            }
+            if tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && let Some(stmt_disk) = &saved_stmt_ctx.disk_tracker
+            {
+                let _ = stmt_disk.attach_to(&self.se.core.sctx.vars.disk_root);
+            }
+            self.se.core.sctx.vars.set_stmt_ctx(saved_stmt_ctx);
+        }
+
+        self.root_span.finish();
+    }
+}
+
+impl Drop for RuntimeTraceChildGuard<'_> {
+    // glue: D14.3 guarantee state restoration and root span finish on cancel/panic
+    fn drop(&mut self) {
+        self.restore_inner();
+    }
+}
+
 /// Extracts the inner statement's SQL text for runtime `TRACE` using `inner_start_offset`
-/// (Go `parser.startOffset(&yyS[yypt])`), preserving exact bounds in multi-statement batches.
+/// (Go `parser.startOffset(&yyS[yypt])`), preserving exact bounds in multi-statement batches,
+/// non-UTF-8 client encodings, and `PREPARE` / `EXECUTE` prepared `TRACE` statements.
 // glue: D14.3 runtime TRACE inner SQL slicer
-fn extract_runtime_trace_inner_sql(
+pub(crate) fn extract_runtime_trace_inner_sql(
     origin_text: &str,
     raw_span_bytes: &[u8],
     client_enc: tidb_parser::gocharset::encoding::Encoding,
     inner_start_offset: usize,
 ) -> String {
-    if inner_start_offset < raw_span_bytes.len() {
-        let origin_bytes = origin_text.as_bytes();
-        let end = if !origin_bytes.is_empty() && origin_bytes.len() <= raw_span_bytes.len() {
-            raw_span_bytes
-                .windows(origin_bytes.len())
-                .enumerate()
-                .find_map(|(pos, w)| {
-                    (pos <= inner_start_offset
-                        && inner_start_offset <= pos + origin_bytes.len()
-                        && w == origin_bytes)
-                        .then_some(pos + origin_bytes.len())
-                })
-                .unwrap_or(raw_span_bytes.len())
+    let is_utf8 = client_enc.tp() == tidb_parser::gocharset::encoding::EncodingTpUTF8;
+    if !origin_text.is_empty() && inner_start_offset < raw_span_bytes.len() {
+        let encoded_origin: std::borrow::Cow<'_, [u8]> = if is_utf8 {
+            std::borrow::Cow::Borrowed(origin_text.as_bytes())
         } else {
-            raw_span_bytes.len()
+            let (enc, _) = client_enc.transform(
+                origin_text.as_bytes(),
+                tidb_parser::gocharset::encoding::OpEncode,
+            );
+            enc
         };
-        let slice = &raw_span_bytes[inner_start_offset..end];
-        let decoded = if client_enc.tp() == tidb_parser::gocharset::encoding::EncodingTpUTF8 {
-            String::from_utf8_lossy(slice).into_owned()
-        } else {
-            let (utf8, _) = client_enc.transform(slice, tidb_parser::gocharset::encoding::OpDecode);
-            String::from_utf8_lossy(&utf8).into_owned()
-        };
-        return decoded.trim().to_owned();
+        let needle = encoded_origin.as_ref();
+        if !needle.is_empty()
+            && needle.len() <= raw_span_bytes.len()
+            && let Some(end) =
+                raw_span_bytes
+                    .windows(needle.len())
+                    .enumerate()
+                    .find_map(|(pos, w)| {
+                        (pos <= inner_start_offset
+                            && inner_start_offset <= pos + needle.len()
+                            && w == needle)
+                            .then_some(pos + needle.len())
+                    })
+        {
+            let slice = &raw_span_bytes[inner_start_offset..end];
+            let decoded = if is_utf8 {
+                String::from_utf8_lossy(slice).into_owned()
+            } else {
+                let (utf8, _) =
+                    client_enc.transform(slice, tidb_parser::gocharset::encoding::OpDecode);
+                String::from_utf8_lossy(&utf8).into_owned()
+            };
+            return decoded.trim().to_owned();
+        }
     }
     origin_text
         .get(inner_start_offset..)
@@ -7906,43 +8092,43 @@ async fn execute_runtime_trace_child(
     let Some(inner_stmt) = trace_plan.stmt_node.lock().take() else {
         return Err(tidb_base::errors::new("Trace plan missing inner stmtNode"));
     };
-    let inner_sql = extract_runtime_trace_inner_sql(
-        s.origin_text(),
-        raw_span_bytes,
-        client_enc,
-        trace_plan.inner_start_offset,
-    );
-
-    // Save tidb-rs internal orchestration state (§4.3.3(a)) and Go's stmt_ctx + in_restricted_sql (§4.3.3(b)).
-    let saved_stmt_ctx = se.core.sctx.vars.stmt_ctx_arc();
-    let saved_in_restricted_sql = se.core.sctx.vars.in_restricted_sql;
-    let saved_internal_request_source = se.core.sctx.internal_request_source;
-    let saved_active_trace_span = se.core.sctx.active_trace_span.take();
-    let saved_current_plan = se.core.sctx.current_plan.take();
-    let saved_external_read = std::mem::take(&mut se.core.sctx.external_read);
-    if let Some(cfg) = saved_external_read.config {
-        se.core.sctx.external_read.set_config(cfg);
-    }
-    let saved_subquery_eval_state = se.core.sctx.subquery_eval_state.take();
-    let saved_stats_load_async_wait = se.core.sctx.vars.state.stats_load_async_wait;
-    let saved_stats_load_waited_items = se.core.sctx.vars.state.stats_load_waited_items.take();
-    let saved_nonexistent_domain_tables =
-        std::mem::take(&mut se.core.sctx.nonexistent_domain_tables);
-    let saved_subquery_read_ts = se.core.sctx.subquery_read_ts.take();
+    let (inner_sql, inner_raw_bytes, inner_enc) = match s.execute_plan.as_ref() {
+        Some(exec_plan) if !exec_plan.stmt_text.is_empty() => {
+            let utf8 = tidb_parser::gocharset::encoding::Encoding::UTF8;
+            let sql = extract_runtime_trace_inner_sql(
+                &exec_plan.stmt_text,
+                exec_plan.stmt_text.as_bytes(),
+                utf8,
+                trace_plan.inner_start_offset,
+            );
+            (sql, None, utf8)
+        }
+        _ => {
+            let sql = extract_runtime_trace_inner_sql(
+                s.origin_text(),
+                raw_span_bytes,
+                client_enc,
+                trace_plan.inner_start_offset,
+            );
+            (sql, Some(raw_span_bytes), client_enc)
+        }
+    };
 
     let recorder = tidb_execdetails::tracing::util::SpanRecorder::new();
     let root_span = recorder.start_root("trace");
-    se.core.sctx.active_trace_span = Some(root_span.clone());
-    se.core.sctx.vars.in_restricted_sql = true;
-    se.core.sctx.internal_request_source = Some(tidb_kv::option::InternalTxnTrace);
+    let guard = RuntimeTraceChildGuard::enter(se, root_span.clone());
 
     let mut blocked_err: Option<Error> = None;
-    let exec_res =
-        Box::pin(se.execute_stmt_with_raw_span(inner_stmt, &inner_sql, raw_span_bytes, client_enc))
-            .await;
+    let exec_res = Box::pin(guard.se.execute_stmt_with_raw_span(
+        inner_stmt,
+        &inner_sql,
+        inner_raw_bytes.unwrap_or(inner_sql.as_bytes()),
+        inner_enc,
+    ))
+    .await;
     match exec_res {
         Ok(Some(rs)) => {
-            if let Err(err) = drain_record_set(se, rs, &root_span).await {
+            if let Err(err) = drain_record_set(guard.se, rs, &root_span).await {
                 blocked_err = Some(err);
             }
         }
@@ -7957,52 +8143,12 @@ async fn execute_runtime_trace_child(
         }
     }
 
-    let inner_stmt_ctx = se.core.sctx.vars.stmt_ctx_arc();
     if blocked_err.is_none() {
-        let affected = inner_stmt_ctx.affected_rows();
+        let affected = guard.se.core.sctx.vars.stmt_ctx_arc().affected_rows();
         root_span.event(format!("execute done, modify row: {affected}"));
     }
 
-    // Revert any `SET_VAR(...)` optimizer hint mutations pushed onto the inner `stmt_ctx`.
-    let set_var_restore: Vec<(String, String)> = inner_stmt_ctx
-        .set_var_hint_restore
-        .iter()
-        .flatten()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    for (name, val) in set_var_restore {
-        if se.core.sctx.vars.set_system_var(&name, &val).is_err() {
-            tidb_base::log_warn!(
-                "Failed to restore the variable after SET_VAR hint",
-                "variable name" => name.as_str(),
-                "expected value" => val.as_str(),
-            );
-        }
-    }
-
-    // Restore outer state.
-    se.core.sctx.vars.in_restricted_sql = saved_in_restricted_sql;
-    se.core.sctx.internal_request_source = saved_internal_request_source;
-    se.core.sctx.active_trace_span = saved_active_trace_span;
-    se.core.sctx.current_plan = saved_current_plan;
-    se.core.sctx.external_read = saved_external_read;
-    se.core.sctx.subquery_eval_state = saved_subquery_eval_state;
-    se.core.sctx.vars.state.stats_load_async_wait = saved_stats_load_async_wait;
-    se.core.sctx.vars.state.stats_load_waited_items = saved_stats_load_waited_items;
-    se.core.sctx.nonexistent_domain_tables = saved_nonexistent_domain_tables;
-    se.core.sctx.subquery_read_ts = saved_subquery_read_ts;
-    if let Some(stmt_mem) = &saved_stmt_ctx.mem_tracker {
-        let _ = stmt_mem.attach_to(&se.core.sctx.vars.mem_root);
-    }
-    if tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM
-        .load(std::sync::atomic::Ordering::SeqCst)
-        && let Some(stmt_disk) = &saved_stmt_ctx.disk_tracker
-    {
-        let _ = stmt_disk.attach_to(&se.core.sctx.vars.disk_root);
-    }
-    se.core.sctx.vars.set_stmt_ctx(saved_stmt_ctx);
-
-    root_span.finish();
+    drop(guard);
 
     if let Some(err) = blocked_err {
         return Err(err);

@@ -1125,7 +1125,9 @@ impl KVSnapshot {
             let snap = self.client_snapshot(&mut inner, k);
             let _stats_guard = attach_snapshot_runtime_stats(snap, runtime_stats.as_ref());
             let _trace_guard = attach_snapshot_rpc_trace_observer(snap, trace_span.as_ref());
-            snap.get(k.to_vec()).await
+            let res = snap.get(k.to_vec()).await;
+            snap.set_rpc_trace_observer(None);
+            res
         });
         let value = run_with_cancel_and_timeout(
             kill_cancel.as_ref(),
@@ -1189,7 +1191,9 @@ impl KVSnapshot {
             let snap = self.client_snapshot(&mut inner, first_key);
             let _stats_guard = attach_snapshot_runtime_stats(snap, runtime_stats.as_ref());
             let _trace_guard = attach_snapshot_rpc_trace_observer(snap, trace_span.as_ref());
-            snap.batch_get(keys.to_vec()).await
+            let res = snap.batch_get(keys.to_vec()).await;
+            snap.set_rpc_trace_observer(None);
+            res
         });
         let pairs: Vec<tikv_client::KvPair> = run_with_cancel_and_timeout(
             kill_cancel.as_ref(),
@@ -1630,7 +1634,7 @@ impl KVStreamScanner {
                 match res {
                     Ok(Some(pair)) => {
                         if needs_rpc && let Err(err) = self.store.check_visibility(self.version) {
-                            scanner.close();
+                            self.finish_scanner(scanner);
                             return Err(err);
                         }
                         self.current = Some((Key(Vec::<u8>::from(pair.0)), pair.1));
@@ -1639,21 +1643,21 @@ impl KVStreamScanner {
                     }
                     Ok(None) => {
                         if needs_rpc && let Err(err) = self.store.check_visibility(self.version) {
-                            scanner.close();
+                            self.finish_scanner(scanner);
                             return Err(err);
                         }
                         if !scanner.has_more_pages() {
-                            scanner.close();
+                            self.finish_scanner(scanner);
                             return Ok(());
                         }
                     }
                     Err(err) => {
-                        scanner.close();
+                        self.finish_scanner(scanner);
                         return Err(err);
                     }
                 }
             } else if !scanner.has_more_pages() {
-                scanner.close();
+                self.finish_scanner(scanner);
                 return Ok(());
             }
 
@@ -1672,7 +1676,7 @@ impl KVStreamScanner {
             let status = match page_res {
                 Ok(status) => status,
                 Err(err) => {
-                    scanner.close();
+                    self.finish_scanner(scanner);
                     return Err(err);
                 }
             };
@@ -1681,15 +1685,23 @@ impl KVStreamScanner {
                     // client-go scan.go:293-296: check GC visibility on every page RPC
                     // (including 0-row pages).
                     if let Err(err) = self.store.check_visibility(self.version) {
-                        scanner.close();
+                        self.finish_scanner(scanner);
                         return Err(err);
                     }
                 }
                 PageStatus::Exhausted => {
-                    scanner.close();
+                    self.finish_scanner(scanner);
                     return Ok(());
                 }
             }
+        }
+    }
+
+    // glue: D14.3 close scanner and immediately flush any buffered scan RPC trace spans
+    fn finish_scanner(&mut self, mut scanner: KVScanner) {
+        scanner.close();
+        if let Some(collector) = self.trace_collector.take() {
+            collector.flush();
         }
     }
 

@@ -561,20 +561,9 @@ impl ExecStmt {
     /// PointGet short path for point exec directly from plan, keep only necessary steps
     // go: ExecStmt.PointGet L2 (executor type checks through Executor::as_point_get)
     pub async fn point_get(&mut self, sctx: &mut dyn SessionContext) -> Result<RecordSet, Error> {
-        let trace_region = tidb_execdetails::tracing::util::start_region(
-            sctx.trace_span().as_ref(),
-            "ExecStmt.PointGet",
-        );
-        tidb_execdetails::tracing::util::log_kv(trace_region.span(), "sql", self.origin_text());
-        let prev_trace_span = trace_region
-            .span_cloned()
-            .map(|span| sctx.set_trace_span(Some(span)));
-        let res = self.point_get_inner(sctx).await;
-        if let Some(prev) = prev_trace_span {
-            sctx.set_trace_span(prev);
-        }
-        drop(trace_region);
-        res
+        let mut trace_guard = crate::trace::SctxTraceSpanGuard::enter(sctx, "ExecStmt.PointGet");
+        tidb_execdetails::tracing::util::log_kv(trace_guard.span(), "sql", self.origin_text());
+        self.point_get_inner(trace_guard.sctx()).await
     }
 
     // go-part: ExecStmt.PointGet
@@ -993,16 +982,12 @@ impl ExecStmt {
         ctx: &mut Option<ExecCtx>,
         e: &mut dyn Executor,
     ) -> Result<(), Error> {
-        let trace_region = tidb_execdetails::tracing::util::start_region(
-            sctx.trace_span().as_ref(),
-            "executor.handleNoDelayExecutor",
-        );
-        let prev_trace_span = trace_region
-            .span_cloned()
-            .map(|span| sctx.set_trace_span(Some(span)));
-        if let (Some(c), Some(span)) = (ctx.as_mut(), trace_region.span_cloned()) {
+        let mut trace_guard =
+            crate::trace::SctxTraceSpanGuard::enter(sctx, "executor.handleNoDelayExecutor");
+        if let (Some(c), Some(span)) = (ctx.as_mut(), trace_guard.span_cloned()) {
             c.trace_span = Some(span);
         }
+        let sctx = trace_guard.sctx();
         // The "tidb_snapshot" / low-resolution TSO check is for the write executors (Delete,
         // Insert, Update, Replace, LoadData, DDL, ImportInto): none exists on the read path.
         let mut chk = exec::try_new_cache_chunk(e);
@@ -1052,10 +1037,7 @@ impl ExecStmt {
         };
         // defer: exec.Close(e), a.logAudit() (audit plugins are not ported).
         tidb_base::terror::log(exec::close(e).await.err().as_ref());
-        if let Some(prev) = prev_trace_span {
-            sctx.set_trace_span(prev);
-        }
-        drop(trace_region);
+        drop(trace_guard);
         err?;
         // a.handleStmtForeignKeyTrigger(ctx, e): foreign keys are the write path.
         Ok(())

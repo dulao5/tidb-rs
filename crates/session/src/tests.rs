@@ -10940,6 +10940,79 @@ fn trace_plan_end_to_end_errors_d143_guards_and_super_read_only() {
 }
 
 #[test]
+fn runtime_trace_inner_sql_and_prepared_trace_parity() {
+    use tidb_parser::gocharset::encoding::{Encoding, OpEncode};
+
+    // Multi-statement UTF-8 batch: preserves exact bounds without trailing statements.
+    let batch = "SELECT 0; TRACE SELECT 1; SELECT 2";
+    let inner = crate::session::extract_runtime_trace_inner_sql(
+        "TRACE SELECT 1",
+        batch.as_bytes(),
+        Encoding::UTF8,
+        "SELECT 0; TRACE ".len(),
+    );
+    assert_eq!(inner, "SELECT 1");
+
+    // Non-UTF-8 (GBK) multi-statement batch: encodes origin_text in client_enc to locate bounds.
+    let gbk_stmt = "TRACE SELECT '中文'";
+    let gbk_batch = "SELECT 0; TRACE SELECT '中文'; SELECT 2";
+    let (gbk_raw, _) = Encoding::GBK.transform(gbk_batch.as_bytes(), OpEncode);
+    let inner_gbk = crate::session::extract_runtime_trace_inner_sql(
+        gbk_stmt,
+        &gbk_raw,
+        Encoding::GBK,
+        "SELECT 0; TRACE ".len(),
+    );
+    assert_eq!(inner_gbk, "SELECT '中文'");
+
+    // Mismatched raw_span_bytes (e.g., PREPARE/EXECUTE where raw_span is "EXECUTE p"):
+    // slices origin_text instead of corrupting EXECUTE bytes.
+    let inner_exec = crate::session::extract_runtime_trace_inner_sql(
+        "TRACE SELECT 1",
+        b"EXECUTE p",
+        Encoding::UTF8,
+        "TRACE ".len(),
+    );
+    assert_eq!(inner_exec, "SELECT 1");
+
+    // End-to-end PREPARE p FROM 'TRACE SELECT 1'; EXECUTE p; must trace "SELECT 1" cleanly.
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.load_common_global_variables_if_needed().unwrap();
+    s.vars_mut().current_db = "test".to_owned();
+    let prep_sql = "PREPARE p FROM 'TRACE SELECT 1'";
+    assert!(
+        block_on(s.execute_stmt(parse(prep_sql), prep_sql))
+            .unwrap()
+            .is_none()
+    );
+    let exec_sql = "EXECUTE p";
+    let mut rs = block_on(s.execute_stmt(parse(exec_sql), exec_sql))
+        .unwrap()
+        .expect("EXECUTE prepared TRACE rows");
+    let mut chk = rs.new_chunk().unwrap();
+    let mut ops = Vec::new();
+    loop {
+        block_on(rs.next(&mut s, &mut chk)).unwrap();
+        if chk.num_rows() == 0 {
+            break;
+        }
+        for r in 0..chk.num_rows() {
+            ops.push(String::from_utf8_lossy(chk.get_row(r).get_string(0)).into_owned());
+        }
+    }
+    block_on(rs.close(&mut s)).unwrap();
+    assert!(ops.first().is_some_and(|op| op == "trace"), "ops={ops:?}");
+    assert!(
+        ops.iter()
+            .any(|op| op.ends_with("*executor.ProjectionExec.Next")),
+        "missing ProjectionExec span in {ops:?}"
+    );
+    assert!(!s.vars().in_restricted_sql);
+}
+
+#[test]
 fn trace_plan_uncorrelated_scalar_subquery_resolves_read_ts() {
     use std::io::Read as _;
 
