@@ -167,10 +167,13 @@ mod tests {
         let current = tso(now_ms, 42);
         let expected_now = tso(now_ms, 0);
 
+        // Empty active -> current physical ms (logical cleared).
         assert_eq!(
             compute_min_start_ts(current, DEFAULT_GC_MAX_WAIT_SECS, std::iter::empty()),
             expected_now
         );
+
+        // 0 and MAX_TS are ignored.
         assert_eq!(
             compute_min_start_ts(current, DEFAULT_GC_MAX_WAIT_SECS, [0, MAX_TS].into_iter()),
             expected_now
@@ -183,7 +186,7 @@ mod tests {
         let current = tso(now_ms, 7);
         let active_younger = tso(now_ms - 5_000, 3);
         let active_older = tso(now_ms - 60_000, 9);
-        let too_old = tso(now_ms - 86_400_000, 0);
+        let too_old = tso(now_ms - 86_400_000, 0); // equal to lower_limit -> excluded (<=)
         let way_too_old = tso(now_ms - 100_000_000, 1);
 
         assert_eq!(
@@ -195,6 +198,7 @@ mod tests {
             active_older
         );
 
+        // With a shorter gc_max_wait_secs (30s), active_older (60s old) is ignored.
         assert_eq!(
             compute_min_start_ts(
                 current,
@@ -223,10 +227,12 @@ mod tests {
         assert_eq!(tracker.active_count(), 3);
         assert_eq!(tracker.compute(current, DEFAULT_GC_MAX_WAIT_SECS), ts2);
 
+        // Dropping one duplicate guard keeps ts2 active via the other guard.
         drop(g2_dup);
         assert_eq!(tracker.active_count(), 2);
         assert_eq!(tracker.compute(current, DEFAULT_GC_MAX_WAIT_SECS), ts2);
 
+        // Dropping the second ts2 guard advances min_start_ts to ts1.
         drop(g2);
         assert_eq!(tracker.active_count(), 1);
         assert_eq!(tracker.compute(current, DEFAULT_GC_MAX_WAIT_SECS), ts1);

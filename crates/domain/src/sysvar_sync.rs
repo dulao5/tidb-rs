@@ -1140,6 +1140,7 @@ mod tests {
         });
         assert!(tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst));
 
+        // Remote switches MDL ON -> OFF while a DDL job is running: must refuse the switch.
         {
             let mut f = fixture.lock();
             f.sql_mode = "GEN2".to_owned();
@@ -1153,15 +1154,20 @@ mod tests {
         eventually_on(&rt, || {
             sync.cache().global_var("sql_mode").ok().as_deref() == Some("GEN2")
         });
-        assert!(tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst));
+        assert!(
+            tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst),
+            "ON -> OFF must be refused while a DDL job is running"
+        );
         assert_eq!(
             sync.cache()
                 .global_var("tidb_enable_metadata_lock")
                 .ok()
                 .as_deref(),
-            Some("ON")
+            Some("ON"),
+            "SysVarCache must keep reporting ON while ON -> OFF is refused"
         );
 
+        // Once the DDL job finishes, the next rebuild switches EnableMDL to OFF.
         {
             let mut f = fixture.lock();
             f.sql_mode = "GEN3".to_owned();
@@ -1171,15 +1177,20 @@ mod tests {
         eventually_on(&rt, || {
             sync.cache().global_var("sql_mode").ok().as_deref() == Some("GEN3")
         });
-        assert!(!tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst));
+        assert!(
+            !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst),
+            "ON -> OFF must apply once DDL jobs finish"
+        );
         assert_eq!(
             sync.cache()
                 .global_var("tidb_enable_metadata_lock")
                 .ok()
                 .as_deref(),
-            Some("OFF")
+            Some("OFF"),
+            "SysVarCache must report OFF once ON -> OFF applies"
         );
 
+        // Remote switches MDL OFF -> ON while a DDL job is running: must refuse the switch.
         {
             let mut f = fixture.lock();
             f.sql_mode = "GEN4".to_owned();
@@ -1193,15 +1204,20 @@ mod tests {
         eventually_on(&rt, || {
             sync.cache().global_var("sql_mode").ok().as_deref() == Some("GEN4")
         });
-        assert!(!tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst));
+        assert!(
+            !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst),
+            "OFF -> ON must be refused while a DDL job is running"
+        );
         assert_eq!(
             sync.cache()
                 .global_var("tidb_enable_metadata_lock")
                 .ok()
                 .as_deref(),
-            Some("OFF")
+            Some("OFF"),
+            "SysVarCache must keep reporting OFF while OFF -> ON is refused"
         );
 
+        // Once the DDL job finishes, the next rebuild switches EnableMDL back to ON.
         {
             let mut f = fixture.lock();
             f.sql_mode = "GEN5".to_owned();
@@ -1211,13 +1227,17 @@ mod tests {
         eventually_on(&rt, || {
             sync.cache().global_var("sql_mode").ok().as_deref() == Some("GEN5")
         });
-        assert!(tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst));
+        assert!(
+            tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst),
+            "OFF -> ON must apply once DDL jobs finish"
+        );
         assert_eq!(
             sync.cache()
                 .global_var("tidb_enable_metadata_lock")
                 .ok()
                 .as_deref(),
-            Some("ON")
+            Some("ON"),
+            "SysVarCache must report ON once OFF -> ON applies"
         );
 
         stop_and_join(&rt, sync);

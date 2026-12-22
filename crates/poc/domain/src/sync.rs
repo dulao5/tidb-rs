@@ -826,6 +826,7 @@ impl Inner {
         let mut force_full = true;
         let mut last_full: Option<Instant> = None;
         let mut handled_refusal_gen = 0u64;
+        let mut backoff = tidb_domain::RefusalBackoff::new(self.cfg.limits.schema_lease);
         loop {
             if self.stopped() {
                 return;
@@ -834,6 +835,9 @@ impl Inner {
             if was_refused {
                 self.revoke_and_deregister_for_refusal(&mut handled_refusal_gen)
                     .await;
+                backoff.on_refused(tokio::time::Instant::now(), false);
+            } else {
+                backoff.on_non_refused(tokio::time::Instant::now());
             }
 
             let recovered = self.upgrade_guard.notified_recovered();
@@ -846,6 +850,7 @@ impl Inner {
             let refused = self.upgrade_guard.is_refused();
             if refused != was_refused {
                 if !refused {
+                    backoff.on_non_refused(tokio::time::Instant::now());
                     force_full = true;
                 }
                 continue;
@@ -854,6 +859,7 @@ impl Inner {
                 if self.registry.is_registered()
                     || (self.upgrade_guard.refusal_generation() != handled_refusal_gen
                         && self.upgrade_guard.refusal_generation() != 0)
+                    || backoff.needs_rearm(false)
                 {
                     continue;
                 }
@@ -861,10 +867,21 @@ impl Inner {
                     biased;
                     _ = stop.changed() => {}
                     _ = &mut recovered => {
+                        backoff.on_non_refused(tokio::time::Instant::now());
                         force_full = true;
                         continue;
                     }
                     _ = &mut refused_notified => {
+                        continue;
+                    }
+                    _ = async {
+                        if let Some(deadline) = backoff.next_deadline() {
+                            tokio::time::sleep_until(deadline).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        backoff.on_fallback_fired(tokio::time::Instant::now());
                         continue;
                     }
                 }
@@ -875,7 +892,7 @@ impl Inner {
             }
 
             if !force_full {
-                let delay = if pending {
+                let delay = if pending || !self.registry.is_registered() {
                     self.cfg.mdl_recheck
                 } else {
                     self.cfg.effective_tick()
@@ -900,8 +917,9 @@ impl Inner {
                 pending = false;
                 continue;
             }
-            let full =
-                force_full || last_full.is_none_or(|t| t.elapsed() >= self.cfg.effective_tick());
+            let full = force_full
+                || !self.registry.is_registered()
+                || last_full.is_none_or(|t| t.elapsed() >= self.cfg.effective_tick());
             force_full = false;
             let started = Instant::now();
             if full {
@@ -1836,6 +1854,9 @@ mod tests {
         pub struct RecordedEtcd {
             pub state: parking_lot::Mutex<RecordedEtcdState>,
             pub fail_all_ops: AtomicBool,
+            pub pause_next_revoke: AtomicBool,
+            pub revoke_entered: tokio::sync::Notify,
+            pub release_revoke: tokio::sync::Notify,
         }
 
         impl RecordedEtcd {
@@ -1843,6 +1864,9 @@ mod tests {
                 Arc::new(Self {
                     state: parking_lot::Mutex::new(RecordedEtcdState::default()),
                     fail_all_ops: AtomicBool::new(false),
+                    pause_next_revoke: AtomicBool::new(false),
+                    revoke_entered: tokio::sync::Notify::new(),
+                    release_revoke: tokio::sync::Notify::new(),
                 })
             }
         }
@@ -1941,6 +1965,13 @@ mod tests {
                 Box::pin(async move {
                     if self.fail_all_ops.load(Ordering::Acquire) {
                         return Err(tidb_base::errors::new("etcd unreachable"));
+                    }
+                    if self.pause_next_revoke.swap(false, Ordering::AcqRel) {
+                        let notified = self.release_revoke.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        self.revoke_entered.notify_waiters();
+                        notified.await;
                     }
                     let mut st = self.state.lock();
                     st.revoked_leases.push(lease_id);
@@ -2953,5 +2984,94 @@ mod tests {
             0
         );
         drop(write_guard);
+    }
+
+    #[tokio::test]
+    async fn domain_sync_loop_recovers_immediately_when_sysvar_clears_during_blocked_revoke() {
+        use std::sync::atomic::Ordering;
+
+        use test_support::{RecordedEtcd, StorageSyncKv, SwappableStorage, build_snap};
+        use tidb_domain::infosync::EtcdBackend;
+        use tidb_kv::kv::Storage;
+
+        let storage = Arc::new(SwappableStorage::new(build_snap(1)));
+        let kv: Arc<dyn SyncKvBackend> = Arc::new(StorageSyncKv::new(Arc::clone(&storage)));
+        let etcd = RecordedEtcd::new();
+
+        // Realistic 30s schema_lease (`probe_max` = 60s, `tick` = 15s): without `enable()`
+        // + pre-check `continue`, clearing SysVar while blocked in `revoke_lease` would park
+        // the loop for 60s instead of recovering immediately.
+        let mut cfg = SyncConfig::new(
+            vec!["127.0.0.1:2379".to_owned()],
+            ServerInfo::new("127.0.0.1".to_owned(), 4011, 10091),
+            DagContext::select_utc(),
+        );
+        cfg.tick = Duration::from_secs(15);
+        cfg.mdl_recheck = Duration::from_millis(20);
+        cfg.limits.schema_lease = Duration::from_secs(30);
+        cfg.limits.max_staleness = Duration::from_secs(30);
+
+        let sync = test_support::TestSchemaSync::start(
+            kv,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            None,
+            Arc::clone(&etcd) as Arc<dyn EtcdBackend>,
+            cfg,
+            tokio::runtime::Handle::current(),
+            None,
+        )
+        .await
+        .expect("start SchemaSync");
+        assert!(sync.wait_admissible(Duration::from_secs(5)).await);
+        let ported = sync.ported_domain().expect("ported domain present");
+        assert!(ported.schema_validator().is_started());
+        let sessions_before = etcd.state.lock().sessions_created;
+
+        // Block inside `etcd_backend.revoke_lease`, then trigger SysVar refusal.
+        let entered = etcd.revoke_entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        etcd.pause_next_revoke.store(true, Ordering::Release);
+
+        sync.upgrade_guard().trigger_systable_refusal(
+            tidb_domain::SystableSource::SysVar,
+            "mysql",
+            "global_variables",
+            2,
+            6,
+            "",
+        );
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .expect("sync_loop must enter revoke_lease");
+
+        // Advance KV schema to v2 and clear SysVar while revoke is still blocked.
+        *storage.snap.write() = build_snap(2);
+        sync.upgrade_guard()
+            .clear_systable_refusal(tidb_domain::SystableSource::SysVar);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Release revoke -> loop must wake immediately (well under 15s tick / 60s probe_max),
+        // re-register in etcd, restart schema_validator, and reload schema v2.
+        etcd.release_revoke.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !sync.inner.registry.is_registered()
+                || !ported.schema_validator().is_started()
+                || sync.inner.registry.loaded_version() != Some(2)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect(
+            "domain sync_loop must recover, restart validator, and reload well under probe_max",
+        );
+
+        assert!(etcd.state.lock().sessions_created > sessions_before);
+        assert_eq!(
+            ported.info_schema().map(|is| is.schema_meta_version()),
+            Some(2)
+        );
+        sync.shutdown().await;
     }
 }

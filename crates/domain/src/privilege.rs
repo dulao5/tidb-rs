@@ -30,11 +30,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[cfg(feature = "etcd")]
 use etcd_client::WatchOptions;
+use parking_lot::RwLock;
 use serde::{Deserialize, Deserializer, Serialize};
 use tidb_base::Error;
 use tidb_base::gostd::time::{Location, utc};
@@ -222,8 +223,9 @@ pub struct PrivilegeSync {
 struct Inner {
     store: Arc<dyn Storage>,
     handle: Arc<Handle>,
-    /// Optional local server ID for filtering self-originated `/tidb/privilege` events.
-    server_id: AtomicU64,
+    /// Live local server ID getter consulted on every `/tidb/privilege` event so self-skip
+    /// tracks `/tidb/server_id` lease loss and re-acquisition (matching Go `do.ServerID()`).
+    server_id_getter: RwLock<Option<crate::infosync::ServerIdGetter>>,
     /// Shared D06.5 Part 2d L4 core systable upgrade guard (if wired from server/sync).
     upgrade_guard: Option<Arc<UpgradeGuard>>,
     full_priv_incompat: AtomicBool,
@@ -258,7 +260,7 @@ impl PrivilegeSync {
                 let inner = Arc::new(Inner {
                     store,
                     handle,
-                    server_id: AtomicU64::new(0),
+                    server_id_getter: RwLock::new(None),
                     upgrade_guard,
                     full_priv_incompat: AtomicBool::new(false),
                     pwd_var_incompat: AtomicBool::new(false),
@@ -290,10 +292,11 @@ impl PrivilegeSync {
             })?
     }
 
-    /// Updates the local node's `server_id` so self-originated `/tidb/privilege` events can be skipped.
-    // glue: wire acquired server_id into PrivilegeSync self-event filter
-    pub fn set_server_id(&self, server_id: u64) {
-        self.inner.server_id.store(server_id, Ordering::SeqCst);
+    /// Installs a live getter for this node's current `server_id` (matching Go `do.ServerID()`)
+    /// so `/tidb/privilege` self-event filtering tracks PD lease loss and re-acquisition.
+    // glue: wire live server_id getter into PrivilegeSync self-event filter
+    pub fn set_server_id_getter(&self, getter: crate::infosync::ServerIdGetter) {
+        *self.inner.server_id_getter.write() = Some(getter);
     }
 
     /// Returns the live lock-free [`Handle`] shared by all sessions.
@@ -325,6 +328,21 @@ impl Inner {
     // glue: shutdown state helper
     fn stopped(&self) -> bool {
         *self.stop.borrow()
+    }
+
+    // glue: live server_id reader matching Go do.ServerID() on every privilege watch event
+    #[cfg(any(feature = "etcd", test))]
+    fn current_server_id(&self) -> u64 {
+        self.server_id_getter
+            .read()
+            .as_ref()
+            .map_or(0, |getter| getter())
+    }
+
+    // glue: decode raw /tidb/privilege watch values against the live local server_id
+    #[cfg(any(feature = "etcd", test))]
+    fn decode_values(&self, values: &[&[u8]]) -> PrivilegeEvent {
+        decode_privilege_event(self.current_server_id(), values)
     }
 
     // glue: serialized reload wrapper updating UpgradeGuard
@@ -575,11 +593,10 @@ impl Inner {
                     if msg.events().is_empty() {
                         continue;
                     }
-                    let self_sid = self.server_id.load(Ordering::SeqCst);
-                    let initial = decode_watch_response(self_sid, &msg);
+                    let initial = decode_watch_response(self, &msg);
                     let mut adapter = EtcdPrivilegeEventStream {
                         stream: &mut priv_stream,
-                        self_server_id: self_sid,
+                        inner: self,
                     };
                     let batched = batch_read_more_data(initial, &mut adapter).await?;
                     if !batched.all && batched.user_list.is_empty() {
@@ -636,7 +653,7 @@ impl Inner {
 #[cfg(feature = "etcd")]
 struct EtcdPrivilegeEventStream<'a> {
     stream: &'a mut etcd_client::WatchStream,
-    self_server_id: u64,
+    inner: &'a Inner,
 }
 
 #[cfg(feature = "etcd")]
@@ -649,7 +666,7 @@ impl PrivilegeEventStream for EtcdPrivilegeEventStream<'_> {
                 if more.canceled() {
                     return Err(tidb_base::errors::new("privilege watch canceled"));
                 }
-                Ok(Some(decode_watch_response(self.self_server_id, &more)))
+                Ok(Some(decode_watch_response(self.inner, &more)))
             }
             Ok(None) => Err(tidb_base::errors::new("privilege watch stream ended")),
             Err(e) => Err(tidb_base::errors::new(format!("etcd: {e}"))),
@@ -660,13 +677,13 @@ impl PrivilegeEventStream for EtcdPrivilegeEventStream<'_> {
 /// Extracts event values from an etcd `WatchResponse` and delegates to [`decode_privilege_event`].
 // glue: etcd WatchResponse adapter for Domain.decodePrivilegeEvent
 #[cfg(feature = "etcd")]
-fn decode_watch_response(self_server_id: u64, resp: &etcd_client::WatchResponse) -> PrivilegeEvent {
+fn decode_watch_response(inner: &Inner, resp: &etcd_client::WatchResponse) -> PrivilegeEvent {
     let values: Vec<&[u8]> = resp
         .events()
         .iter()
         .filter_map(|ev| ev.kv().map(|kv| kv.value()))
         .collect();
-    decode_privilege_event(self_server_id, &values)
+    inner.decode_values(&values)
 }
 
 /// Coalesces burst `/tidb/sysvars` watch notifications for up to 5 ms / 128 events.
@@ -3137,5 +3154,142 @@ mod tests {
             "expected L4 error, got {err}"
         );
         assert_eq!(store.ts_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn privilege_sync_re_reads_live_server_id_after_lease_reacquire() {
+        use std::sync::atomic::AtomicU64;
+
+        let user_tbl = TableInfo {
+            id: 3,
+            name: CIStr::new("user"),
+            columns: Some(vec![
+                char_col(1, 0, "Host"),
+                char_col(2, 1, "User"),
+                char_col(3, 2, "authentication_string"),
+            ]),
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        let root_row = encode_v2_record(
+            3,
+            1,
+            &[1, 2, 3],
+            &[
+                new_string_datum("%".to_owned()),
+                new_string_datum("root".to_owned()),
+                new_string_datum(String::new()),
+            ],
+        );
+        let alice_row = encode_v2_record(
+            3,
+            2,
+            &[1, 2, 3],
+            &[
+                new_string_datum("%".to_owned()),
+                new_string_datum("alice".to_owned()),
+                new_string_datum(String::new()),
+            ],
+        );
+        let data = Arc::new(Mutex::new(BTreeMap::new()));
+        let store = Arc::new(RecordingStorage {
+            data: Arc::clone(&data),
+            recorded: Arc::new(Mutex::new(Vec::new())),
+            transient_failures_left: Arc::new(AtomicUsize::new(0)),
+            ts_calls: AtomicUsize::new(0),
+        });
+        let encoder = new_structure(
+            store.get_snapshot(new_version(1)) as Arc<dyn Retriever>,
+            b"m",
+        );
+        let db_key = meta::db_key_of(MYSQL_DB_ID);
+        {
+            let mut map = data.lock();
+            map.insert(
+                encoder.encode_hash_data_key(&db_key, &meta::table_key_of(3)),
+                user_tbl.marshal_json().unwrap().into_bytes(),
+            );
+            map.insert(root_row.0, root_row.1);
+            map.insert(alice_row.0.clone(), alice_row.1);
+        }
+
+        let sync = PrivilegeSync::start_on_with_guard(
+            Arc::clone(&store) as Arc<dyn Storage>,
+            Vec::new(),
+            tokio::runtime::Handle::current(),
+            None,
+        )
+        .await
+        .expect("start PrivilegeSync");
+        assert!(
+            sync.handle()
+                .get()
+                .match_user("alice", "127.0.0.1")
+                .is_some()
+        );
+
+        let live_sid = Arc::new(AtomicU64::new(42));
+        let sid_reader = Arc::clone(&live_sid);
+        sync.set_server_id_getter(Arc::new(move || sid_reader.load(Ordering::SeqCst)));
+
+        let old_id_event = serde_json::to_vec(&PrivilegeEvent {
+            server_id: 42,
+            all: false,
+            user_list: vec!["alice@%".to_owned()],
+        })
+        .unwrap();
+        let new_id_event = serde_json::to_vec(&PrivilegeEvent {
+            server_id: 99,
+            all: false,
+            user_list: vec!["alice@%".to_owned()],
+        })
+        .unwrap();
+
+        // 1. While our live server_id is 42, an event carrying server_id=42 is skipped.
+        let ev1 = sync.inner.decode_values(&[&old_id_event]);
+        assert!(
+            !ev1.all && ev1.user_list.is_empty(),
+            "event from current server_id=42 must be skipped"
+        );
+
+        // 2. Simulate PD lease loss (0) and re-acquisition with a new ID (99); a Go TiDB node
+        //    reusing our old ID 42 revokes/drops alice and publishes server_id=42.
+        live_sid.store(0, Ordering::SeqCst);
+        let ev_lost = sync.inner.decode_values(&[&old_id_event]);
+        assert_eq!(
+            ev_lost.user_list,
+            vec!["alice@%".to_owned()],
+            "when server_id=0 (PD lease lost), events carrying old ID 42 must not be skipped"
+        );
+
+        live_sid.store(99, Ordering::SeqCst);
+        data.lock().remove(&alice_row.0);
+        let ev2 = sync.inner.decode_values(&[&old_id_event]);
+        assert_eq!(
+            ev2.user_list,
+            vec!["alice@%".to_owned()],
+            "after server_id changes 42 -> 99, events carrying old ID 42 must still trigger reload"
+        );
+        sync.inner
+            .reload(&ev2)
+            .await
+            .expect("reload after old-ID event");
+        assert!(
+            sync.handle()
+                .get()
+                .match_user("alice", "127.0.0.1")
+                .is_none(),
+            "REVOKE/DROP from peer reusing old server_id=42 must be reflected immediately"
+        );
+
+        // 3. Events carrying our new live server_id=99 are skipped.
+        let ev3 = sync.inner.decode_values(&[&new_id_event]);
+        assert!(
+            !ev3.all && ev3.user_list.is_empty(),
+            "event from new live server_id=99 must be skipped"
+        );
+
+        sync.shutdown();
     }
 }

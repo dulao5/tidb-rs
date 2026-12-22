@@ -1115,7 +1115,8 @@ fn main() {
         .await
         .map_err(|e| std::io::Error::other(format!("load mysql.* privilege tables: {e}")))?;
         if let Some(sync_ref) = sync.as_ref() {
-            priv_sync.set_server_id(sync_ref.server_id());
+            let sync_for_sid = sync_ref.clone();
+            priv_sync.set_server_id_getter(std::sync::Arc::new(move || sync_for_sid.server_id()));
             if let Some(domain) = sync_ref.ported_domain() {
                 domain.set_privilege_handle(std::sync::Arc::clone(priv_sync.handle()));
                 let mgr_next = std::sync::Arc::clone(&session_mgr);
