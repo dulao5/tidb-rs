@@ -277,6 +277,138 @@ pub fn extract_table_and_partition_name(s: &str) -> (&str, &str) {
     (&s[..start], &s[start + 1..end])
 }
 
+/// Go `net/http.cleanPath` (`net/http/server.go:2629-2648`): cleans `.`, `..`, and duplicate `/`
+/// segments while preserving a trailing `/` when the cleaned path is not `"/"`.
+// glue: Go net/http.ServeMux canonical path cleaner
+pub fn clean_go_url_path(p: &str) -> String {
+    if p.is_empty() {
+        return "/".to_owned();
+    }
+    let has_trailing_slash = p.ends_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        return "/".to_owned();
+    }
+    let mut out = String::with_capacity(p.len());
+    for seg in stack {
+        out.push('/');
+        out.push_str(seg);
+    }
+    if has_trailing_slash {
+        out.push('/');
+    }
+    out
+}
+
+/// Percent-escapes bytes that Go `url.URL.String()` / `http.Redirect` (`hexEscapeNonASCII`)
+/// escapes in a `Location` path.
+fn escape_redirect_path(p: &str) -> String {
+    let mut out = String::with_capacity(p.len());
+    for b in p.bytes() {
+        if (0x21..0x7f).contains(&b) && !matches!(b, b'%' | b'?' | b'#' | b'"' | b'<' | b'>') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            let hi = b >> 4;
+            let lo = b & 0x0f;
+            out.push(if hi < 10 { b'0' + hi } else { b'A' + (hi - 10) } as char);
+            out.push(if lo < 10 { b'0' + lo } else { b'A' + (lo - 10) } as char);
+        }
+    }
+    out
+}
+
+/// Go `net/http.htmlEscape` (`net/http/server.go:2458-2470`) used in `http.Redirect` HTML bodies.
+fn html_escape_redirect(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&#34;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Mirrors Go `http.ServeMux` + `gorilla/mux` canonical path `301 Moved Permanently` redirect
+/// (`net/http/server.go:2403-2456, 2695-2734`).
+///
+/// - Stage 1 (`net/http.ServeMux`): checks `clean_go_url_path(raw_path)` against `raw_path`
+///   (`r.URL.EscapedPath()`). When different (`//status`, `/./status`, `//info/all`, `/a/../b`),
+///   responds like `http.Redirect` (`301`, `Location`, plus `Content-Type: text/html; charset=utf-8`
+///   and `<a href="...">Moved Permanently</a>.\n\n` on `GET`, empty `text/html` on `HEAD`, empty
+///   without `Content-Type` on `POST`/other).
+/// - Stage 2 (`gorilla/mux`): when `raw_path` itself is clean but the percent-decoded path
+///   (`r.URL.Path`, e.g. `/optimize_trace/dump/..%2Fx`) is not, `gorilla/mux` writes only
+///   `Location` + `301 Moved Permanently` with an empty body and no `Content-Type`.
+///
+/// `CONNECT` requests are not canonicalized, matching Go.
+// glue: Go ServeMux + gorilla/mux non-clean path 301 redirect
+pub fn canonical_path_redirect(
+    method: &str,
+    raw_path: &str,
+    query: Option<&str>,
+) -> Option<HttpResponse> {
+    if method == "CONNECT" {
+        return None;
+    }
+
+    let cleaned_raw = clean_go_url_path(raw_path);
+    if cleaned_raw != raw_path {
+        let mut location = cleaned_raw;
+        if let Some(q) = query
+            && !q.is_empty()
+        {
+            location.push('?');
+            location.push_str(q);
+        }
+        let mut resp = match method {
+            "GET" => HttpResponse::with_text(
+                301,
+                CONTENT_TYPE_HTML,
+                format!(
+                    "<a href=\"{}\">Moved Permanently</a>.\n\n",
+                    html_escape_redirect(&location)
+                ),
+            ),
+            "HEAD" => HttpResponse::with_text(301, CONTENT_TYPE_HTML, ""),
+            _ => HttpResponse::empty(301),
+        };
+        resp.set_header("Location", location);
+        return Some(resp);
+    }
+
+    let decoded = percent_decode_path_segment(raw_path)?;
+    let cleaned_decoded = clean_go_url_path(&decoded);
+    if cleaned_decoded != decoded {
+        let mut location = escape_redirect_path(&cleaned_decoded);
+        if let Some(q) = query
+            && !q.is_empty()
+        {
+            location.push('?');
+            location.push_str(q);
+        }
+        let mut resp = HttpResponse::empty(301);
+        resp.set_header("Location", location);
+        return Some(resp);
+    }
+
+    None
+}
+
 /// Percent-decodes a URL path segment (does NOT turn `+` into space).
 // glue: path-segment percent decoder
 pub fn percent_decode_path_segment(raw: &str) -> Option<String> {
@@ -531,5 +663,61 @@ mod tests {
         assert!(percent_decode_form("%aé").is_err());
         assert!(percent_decode_form("%").is_err());
         assert!(percent_decode_form("%a").is_err());
+    }
+
+    #[test]
+    fn canonical_path_redirect_matches_go_serve_mux() {
+        // Canonical paths return None (no redirect).
+        for clean in [
+            "/",
+            "/status",
+            "/info/all",
+            "/debug/pprof/",
+            "/optimize_trace/dump/foo%20bar.zip",
+        ] {
+            assert!(
+                canonical_path_redirect("GET", clean, None).is_none(),
+                "{clean}"
+            );
+        }
+        assert!(canonical_path_redirect("CONNECT", "//status", None).is_none());
+
+        // GET non-canonical paths -> 301 + Location + text/html + Go HTML link body with \n\n.
+        let r = canonical_path_redirect("GET", "//status", None).unwrap();
+        assert_eq!(r.status, 301);
+        assert_eq!(r.header("Location"), Some("/status"));
+        assert_eq!(r.header(HEADER_CONTENT_TYPE), Some(CONTENT_TYPE_HTML));
+        assert_eq!(
+            r.body_str(),
+            "<a href=\"/status\">Moved Permanently</a>.\n\n"
+        );
+
+        let r2 = canonical_path_redirect("GET", "/./status", Some("a=1&b=2")).unwrap();
+        assert_eq!(r2.status, 301);
+        assert_eq!(r2.header("Location"), Some("/status?a=1&b=2"));
+        assert_eq!(
+            r2.body_str(),
+            "<a href=\"/status?a=1&amp;b=2\">Moved Permanently</a>.\n\n"
+        );
+
+        let r3 = canonical_path_redirect("GET", "/optimize_trace/dump/..%2Fx", None).unwrap();
+        assert_eq!(r3.status, 301);
+        assert_eq!(r3.header("Location"), Some("/optimize_trace/x"));
+        assert_eq!(r3.header(HEADER_CONTENT_TYPE), None);
+        assert!(r3.body.is_empty());
+
+        // POST -> 301 + Location + no Content-Type + empty body.
+        let r_post = canonical_path_redirect("POST", "//upgrade/show", None).unwrap();
+        assert_eq!(r_post.status, 301);
+        assert_eq!(r_post.header("Location"), Some("/upgrade/show"));
+        assert_eq!(r_post.header(HEADER_CONTENT_TYPE), None);
+        assert!(r_post.body.is_empty());
+
+        // HEAD -> 301 + Location + text/html + empty body.
+        let r_head = canonical_path_redirect("HEAD", "//info/all", None).unwrap();
+        assert_eq!(r_head.status, 301);
+        assert_eq!(r_head.header("Location"), Some("/info/all"));
+        assert_eq!(r_head.header(HEADER_CONTENT_TYPE), Some(CONTENT_TYPE_HTML));
+        assert!(r_head.body.is_empty());
     }
 }

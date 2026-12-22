@@ -95,6 +95,13 @@ pub async fn dispatch(req: &HttpRequest<'_>, ctx: &HttpStatusContext) -> HttpRes
 }
 
 async fn dispatch_inner(req: &HttpRequest<'_>, ctx: &HttpStatusContext) -> HttpResponse {
+    // 0. Canonicalize non-clean paths with 301 Moved Permanently (matching Go http.ServeMux /
+    // gorilla/mux) before fence/route dispatch so probes using `//status`, `/./status`, etc.
+    // receive the exact Go redirect.
+    if let Some(redirect) = util::canonical_path_redirect(req.method, req.path, req.query) {
+        return redirect;
+    }
+
     let path = req.path;
 
     // 1. Uniform read-only fence for all 16 write/DDL/scheduling/ingest/TiFlash/test/Go-debug groups.

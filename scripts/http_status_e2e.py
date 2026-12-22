@@ -31,6 +31,7 @@ FENCE_MSG = (
 
 TRACKED_HEADERS = (
     "content-type",
+    "location",
     "access-control-allow-origin",
     "access-control-allow-methods",
     "x-go-pprof",
@@ -575,9 +576,17 @@ def run_s1a(
             f"[GET /optimize_trace/dump/nosuch.zip] expected 404 {expected_ot_body!r}, got "
             f"status={ot_missing.status} body={ot_missing.body!r}"
         )
-    ot_trav_rs = send_http(rs_url, "GET", "/optimize_trace/dump/..%2Fx")
-    if ot_trav_rs.status != 400:
-        errs.append(f"[GET /optimize_trace/dump/..%2Fx] expected rs 400, got {ot_trav_rs.status}")
+
+    # 6b. Non-canonical path 301 redirects (matching Go http.ServeMux / gorilla/mux byte-for-byte).
+    for label, method, path in (
+        ("301 GET //status", "GET", "//status"),
+        ("301 GET /./status", "GET", "/./status"),
+        ("301 GET //info/all", "GET", "//info/all"),
+        ("301 GET /status/../status?a=1&b=2", "GET", "/status/../status?a=1&b=2"),
+        ("301 GET /optimize_trace/dump/..%2Fx", "GET", "/optimize_trace/dump/..%2Fx"),
+        ("301 POST //upgrade/show", "POST", "//upgrade/show"),
+    ):
+        errs.extend(run_diff_case(go_url, rs_url, label, method, path))
 
     # 7. All 16 fenced route groups + 3 fenced POST /settings params on tidb-rs (Decision A/B/C, D1).
     fenced_paths = [
