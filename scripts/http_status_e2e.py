@@ -907,11 +907,221 @@ def run_s4a(go_url: str | None, rs_url: str, heap_mode: str) -> list[str]:
     return errs
 
 
+def run_s1b(
+    go_url: str,
+    rs_url: str,
+    *,
+    db: str = "test",
+    empty_db: str | None = None,
+    table: str | None = None,
+    part_table: str | None = None,
+    view: str | None = None,
+) -> list[str]:
+    errs: list[str] = []
+
+    # 1. GET /schema (sort DB array by id because Go AllSchemas iterates a map; keep raw DBInfo verbatim)
+    errs.extend(
+        run_diff_case(
+            go_url,
+            rs_url,
+            "S1b GET /schema",
+            "GET",
+            "/schema",
+            normalizer=lambda b: normalize_raw_json(
+                b, sort_array_paths={(): lambda x: (x.get("id", 0), x.get("db_name", {}).get("L", ""))}
+            ),
+        )
+    )
+
+    # 2. GET /schema/{db} & ?id_name_only=true (manualWriteJSONArray exact format; sort array by id)
+    errs.extend(
+        run_diff_case(
+            go_url,
+            rs_url,
+            f"S1b GET /schema/{db}",
+            "GET",
+            f"/schema/{db}",
+            normalizer=lambda b: normalize_raw_json(
+                b, sort_array_paths={(): lambda x: (x.get("id", 0), x.get("name", {}).get("L", ""))}
+            ),
+        )
+    )
+    errs.extend(
+        run_diff_case(
+            go_url,
+            rs_url,
+            f"S1b GET /schema/{db}?id_name_only=true",
+            "GET",
+            f"/schema/{db}?id_name_only=true",
+            normalizer=lambda b: normalize_raw_json(
+                b, sort_array_paths={(): lambda x: (x.get("id", 0), x.get("name", {}).get("L", ""))}
+            ),
+        )
+    )
+
+    # 3. Single table / partitioned table / table_id / table_ids / db-table
+    tids: list[int] = []
+    part_ids: list[int] = []
+    for tbl in [t for t in (table, part_table, view) if t]:
+        errs.extend(run_diff_case(go_url, rs_url, f"S1b GET /schema/{db}/{tbl}", "GET", f"/schema/{db}/{tbl}"))
+        r = send_http(go_url, "GET", f"/schema/{db}/{tbl}")
+        if r.status == 200:
+            info = json.loads(r.body)
+            tids.append(info["id"])
+            part = info.get("partition")
+            if isinstance(part, dict):
+                for d in part.get("definitions") or []:
+                    part_ids.append(d["id"])
+
+    for tid in tids:
+        errs.extend(run_diff_case(go_url, rs_url, f"S1b GET /schema?table_id={tid}", "GET", f"/schema?table_id={tid}"))
+        errs.extend(run_diff_case(go_url, rs_url, f"S1b GET /db-table/{tid}", "GET", f"/db-table/{tid}"))
+    for pid in part_ids[:1]:
+        errs.extend(run_diff_case(go_url, rs_url, f"S1b GET /schema?table_id={pid} (part)", "GET", f"/schema?table_id={pid}"))
+        errs.extend(run_diff_case(go_url, rs_url, f"S1b GET /db-table/{pid} (part)", "GET", f"/db-table/{pid}"))
+    if len(tids) >= 2:
+        ids_csv = ",".join(str(x) for x in tids[:2])
+        errs.extend(run_diff_case(go_url, rs_url, f"S1b GET /schema?table_ids={ids_csv}", "GET", f"/schema?table_ids={ids_csv}"))
+
+    # 4. Schema & db-table error paths byte-for-byte
+    for label, path in (
+        ("S1b /schema/nosuch_db", "/schema/nosuch_db_s1b"),
+        ("S1b /schema/{db}/nosuch_tbl", f"/schema/{db}/nosuch_tbl_s1b"),
+        ("S1b /schema?table_id=abc", "/schema?table_id=abc"),
+        ("S1b /schema?table_id=-1", "/schema?table_id=-1"),
+        ("S1b /schema?table_id=99999999", "/schema?table_id=99999999"),
+        ("S1b /schema?table_ids=99999998,99999999", "/schema?table_ids=99999998,99999999"),
+        ("S1b /db-table/abc", "/db-table/abc"),
+        ("S1b /db-table/99999999", "/db-table/99999999"),
+    ):
+        errs.extend(run_diff_case(go_url, rs_url, label, "GET", path))
+
+    # 5. /schema_storage* (all, db, single table, view, empty db, and errors)
+    # Note two explicit, documented differences:
+    # - `tidb-infoschema` intentionally omits 20 unported/X INFORMATION_SCHEMA virtual tables;
+    #   on `GET /schema_storage`, assert RS has no extra tables and matches Go byte-for-byte on
+    #   every common non-view table.
+    # - Go v8.5.8 `getSchemaTablesStorageInfo` reads `GetInt64` without `IsNull` on views, leaking
+    #   the preceding table's stale `chunk.Column.elemBuf` in multi-row responses (`docs/compatibility.md`);
+    #   assert RS reports all-zero storage metrics for `view` while matching Go byte-for-byte on
+    #   single-view `GET /schema_storage/{db}/{view}` and all non-view tables.
+    def _filter_storage_rows(raw: bytes, *, skip_views: set[tuple[str, str]], keep_keys: set[tuple[str, str]] | None = None) -> bytes:
+        rows = json.loads(raw)
+        out = []
+        for r in rows:
+            key = (r.get("table_schema", ""), r.get("table_name", ""))
+            if key in skip_views:
+                continue
+            if keep_keys is not None and key not in keep_keys:
+                continue
+            out.append(r)
+        out.sort(key=lambda x: (x.get("table_schema", ""), x.get("table_name", "")))
+        return json.dumps(out, indent=1, ensure_ascii=False).encode("utf-8")
+
+    skip_views: set[tuple[str, str]] = {(db, view)} if view else set()
+    go_all_st = send_http(go_url, "GET", "/schema_storage")
+    rs_all_st = send_http(rs_url, "GET", "/schema_storage")
+    if go_all_st.status == 200 and rs_all_st.status == 200:
+        go_keys = {(r["table_schema"], r["table_name"]) for r in json.loads(go_all_st.body)}
+        rs_keys = {(r["table_schema"], r["table_name"]) for r in json.loads(rs_all_st.body)}
+        extra_rs = sorted(rs_keys - go_keys)
+        non_is_missing = sorted(k for k in (go_keys - rs_keys) if k[0] != "INFORMATION_SCHEMA")
+        if extra_rs:
+            errs.append(f"[S1b GET /schema_storage] unexpected extra tables in rs: {extra_rs}")
+        if non_is_missing:
+            errs.append(f"[S1b GET /schema_storage] missing non-INFORMATION_SCHEMA tables in rs: {non_is_missing}")
+        common_keys = go_keys & rs_keys
+        errs.extend(
+            run_diff_case(
+                go_url,
+                rs_url,
+                "S1b GET /schema_storage (common non-view tables)",
+                "GET",
+                "/schema_storage",
+                normalizer=lambda b: _filter_storage_rows(b, skip_views=skip_views, keep_keys=common_keys),
+            )
+        )
+    else:
+        errs.append(f"[S1b GET /schema_storage] status go={go_all_st.status} rs={rs_all_st.status}")
+
+    errs.extend(
+        run_diff_case(
+            go_url,
+            rs_url,
+            f"S1b GET /schema_storage/{db} (non-view tables)",
+            "GET",
+            f"/schema_storage/{db}",
+            normalizer=lambda b: _filter_storage_rows(b, skip_views=skip_views),
+        )
+    )
+    if view:
+        rs_db_st = send_http(rs_url, "GET", f"/schema_storage/{db}")
+        if rs_db_st.status != 200:
+            errs.append(f"[S1b GET /schema_storage/{db} view check] rs status={rs_db_st.status}")
+        else:
+            vrows = [r for r in json.loads(rs_db_st.body) if r.get("table_name") == view]
+            want_view = {
+                "table_schema": db,
+                "table_name": view,
+                "table_rows": 0,
+                "avg_row_length": 0,
+                "data_length": 0,
+                "max_data_length": 0,
+                "index_length": 0,
+                "data_free": 0,
+            }
+            if vrows != [want_view]:
+                errs.append(f"[S1b GET /schema_storage/{db} view check] expected {[want_view]}, got {vrows}")
+
+    for tbl in [t for t in (table, part_table, view) if t]:
+        errs.extend(run_diff_case(go_url, rs_url, f"S1b GET /schema_storage/{db}/{tbl}", "GET", f"/schema_storage/{db}/{tbl}"))
+    if empty_db:
+        errs.extend(run_diff_case(go_url, rs_url, f"S1b GET /schema/{empty_db} (empty)", "GET", f"/schema/{empty_db}"))
+        errs.extend(run_diff_case(go_url, rs_url, f"S1b GET /schema/{empty_db}?id_name_only=true (empty)", "GET", f"/schema/{empty_db}?id_name_only=true"))
+        errs.extend(run_diff_case(go_url, rs_url, f"S1b GET /schema_storage/{empty_db} (empty)", "GET", f"/schema_storage/{empty_db}"))
+    errs.extend(run_diff_case(go_url, rs_url, "S1b /schema_storage/nosuch_db", "GET", "/schema_storage/nosuch_db_s1b"))
+    errs.extend(run_diff_case(go_url, rs_url, f"S1b /schema_storage/{db}/nosuch_tbl", "GET", f"/schema_storage/{db}/nosuch_tbl_s1b"))
+
+    # 6. /ddl/history pagination & boundary errors byte-for-byte
+    errs.extend(run_diff_case(go_url, rs_url, "S1b GET /ddl/history", "GET", "/ddl/history"))
+    errs.extend(run_diff_case(go_url, rs_url, "S1b GET /ddl/history?limit=5", "GET", "/ddl/history?limit=5"))
+    hist_r = send_http(go_url, "GET", "/ddl/history?limit=5")
+    if hist_r.status == 200:
+        jobs = json.loads(hist_r.body)
+        if len(jobs) >= 2:
+            anchor = jobs[1]["id"]
+            errs.extend(
+                run_diff_case(
+                    go_url,
+                    rs_url,
+                    f"S1b GET /ddl/history?start_job_id={anchor}&limit=2",
+                    "GET",
+                    f"/ddl/history?start_job_id={anchor}&limit=2",
+                )
+            )
+    for label, path in (
+        ("S1b /ddl/history?start_job_id=0", "/ddl/history?start_job_id=0"),
+        ("S1b /ddl/history?start_job_id=abc", "/ddl/history?start_job_id=abc"),
+        ("S1b /ddl/history?limit=0", "/ddl/history?limit=0"),
+        ("S1b /ddl/history?limit=2049", "/ddl/history?limit=2049"),
+        ("S1b /ddl/history?limit=abc", "/ddl/history?limit=abc"),
+        ("S1b /ddl/history?start_job_id=10 (no limit)", "/ddl/history?start_job_id=10"),
+    ):
+        errs.extend(run_diff_case(go_url, rs_url, label, "GET", path))
+
+    return errs
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="D03.2 HTTP status-port differential comparator")
     ap.add_argument("--go-status", required=False, help="Go TiDB v8.5.8 status base URL, e.g. http://127.0.0.1:10080")
     ap.add_argument("--rs-status", required=True, help="tidb-rs status base URL, e.g. http://127.0.0.1:10081")
-    ap.add_argument("--slice", default="s1a", choices=["s1a", "s2a", "s4a", "all"], help="D03.2 slice to verify")
+    ap.add_argument("--slice", default="s1a", choices=["s1a", "s1b", "s2a", "s4a", "all"], help="D03.2 slice to verify")
+    ap.add_argument("--s1b-db", default="test", help="Database name for S1b checks")
+    ap.add_argument("--s1b-empty-db", default=None, help="Empty database name for S1b checks")
+    ap.add_argument("--s1b-table", default=None, help="Regular table name for S1b checks")
+    ap.add_argument("--s1b-part-table", default=None, help="Partitioned table name for S1b checks")
+    ap.add_argument("--s1b-view", default=None, help="View name for S1b checks")
     ap.add_argument(
         "--cors-origin",
         default=None,
@@ -946,6 +1156,20 @@ def main() -> int:
                 cors_origin=args.cors_origin,
                 rs_cors_url=args.rs_cors_status,
                 go_cors_url=args.go_cors_status,
+            )
+        )
+    if args.slice in ("s1b", "all"):
+        if not args.go_status:
+            ap.error("--go-status is required for slice s1b/all")
+        errs.extend(
+            run_s1b(
+                args.go_status,
+                args.rs_status,
+                db=args.s1b_db,
+                empty_db=args.s1b_empty_db,
+                table=args.s1b_table,
+                part_table=args.s1b_part_table,
+                view=args.s1b_view,
             )
         )
     if args.slice in ("s2a", "all"):

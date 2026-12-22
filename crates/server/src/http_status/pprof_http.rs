@@ -906,6 +906,7 @@ mod tests {
             max_procs_override: Some(4),
             storage: None,
             info_schema_fn: None,
+            stats_handle: None,
         }
     }
 
