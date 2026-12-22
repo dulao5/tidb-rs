@@ -350,6 +350,12 @@ pub trait ClientHelper: Send + Sync + 'static {
     /// `regionRequest.SendReqCtx` / `rpcClient.SendRequest` / `tikv.*` child spans (D14.3).
     // glue: D14.3 TRACE span propagation into CopSender
     fn set_trace_span(&mut self, _span: Option<tidb_execdetails::tracing::util::SpanHandle>) {}
+
+    /// Attaches `tracing.TraceInfo` (`connection_id`, `session_alias`) so outbound coprocessor
+    /// and synchronous lock-resolution RPCs populate `kvrpcpb::Context.source_stmt` (`#1454`,
+    /// mirroring Go `injectTraceClient`).
+    // go-l3: ADR-0008 pkg/store/driver/tikv_driver.go injectTraceClient
+    fn set_source_stmt(&mut self, _info: Option<tidb_kv::TraceInfo>) {}
 }
 
 /// The `tikv.KVStore` methods copr calls besides the region cache.

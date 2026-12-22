@@ -845,6 +845,14 @@ fn attach_snapshot_rpc_trace_observer(
     }
 }
 
+// go-l3: ADR-0008 pkg/store/driver/tikv_driver.go injectTraceClient (SourceStmt on KV RPCs, #1454)
+fn source_stmt_from_ctx(ctx: &Context) -> Option<tikv_client::SourceStmtInfo> {
+    ctx.trace_info().map(|info| tikv_client::SourceStmtInfo {
+        connection_id: info.connection_id,
+        session_alias: info.session_alias.clone(),
+    })
+}
+
 /// Shared cancellation and local per-attempt `TiKVClientReadTimeout` wrapper around client-rust
 /// RPCs, preventing stalled regions from falling back to client-rust's 30s/60s defaults.
 ///
@@ -1117,6 +1125,7 @@ impl KVSnapshot {
             )
         };
         let trace_span = ctx.trace_span().cloned();
+        let source_stmt = source_stmt_from_ctx(ctx);
         let _get_region =
             tidb_execdetails::tracing::util::start_region(trace_span.as_ref(), "tikvSnapshot.get");
         let scope = super::ExecDetailsScope::new(exec_details.as_ref());
@@ -1125,8 +1134,10 @@ impl KVSnapshot {
             let snap = self.client_snapshot(&mut inner, k);
             let _stats_guard = attach_snapshot_runtime_stats(snap, runtime_stats.as_ref());
             let _trace_guard = attach_snapshot_rpc_trace_observer(snap, trace_span.as_ref());
+            snap.set_source_stmt(source_stmt);
             let res = snap.get(k.to_vec()).await;
             snap.set_rpc_trace_observer(None);
+            snap.set_source_stmt(None);
             res
         });
         let value = run_with_cancel_and_timeout(
@@ -1184,6 +1195,7 @@ impl KVSnapshot {
             )
         };
         let trace_span = ctx.trace_span().cloned();
+        let source_stmt = source_stmt_from_ctx(ctx);
         let scope = super::ExecDetailsScope::new(exec_details.as_ref());
         let fut = std::pin::pin!(async {
             let first_key = keys.first().map_or(&[][..], Vec::as_slice);
@@ -1191,8 +1203,10 @@ impl KVSnapshot {
             let snap = self.client_snapshot(&mut inner, first_key);
             let _stats_guard = attach_snapshot_runtime_stats(snap, runtime_stats.as_ref());
             let _trace_guard = attach_snapshot_rpc_trace_observer(snap, trace_span.as_ref());
+            snap.set_source_stmt(source_stmt);
             let res = snap.batch_get(keys.to_vec()).await;
             snap.set_rpc_trace_observer(None);
+            snap.set_source_stmt(None);
             res
         });
         let pairs: Vec<tikv_client::KvPair> = run_with_cancel_and_timeout(
@@ -1294,12 +1308,15 @@ impl KVSnapshot {
                 span.clone(),
             ))
         });
+        let source_stmt = source_stmt_from_ctx(ctx);
         let scanner = {
             let mut inner = self.inner.lock().await;
             let snap = self.client_snapshot_with_tag(&mut inner, rg_tag);
             snap.set_rpc_trace_observer(trace_collector.as_ref().map(|c| c.observer()));
+            snap.set_source_stmt(source_stmt);
             let scanner = snap.scanner_with_options(range, scan_opts);
             snap.set_rpc_trace_observer(None);
+            snap.set_source_stmt(None);
             scanner
         };
 
@@ -2153,6 +2170,22 @@ mod tests {
             batch_get_bytes <= MAX_FUTURE_BYTES,
             "KVSnapshot::batch_get future is {batch_get_bytes} bytes, exceeding {MAX_FUTURE_BYTES} B \
              guardrail (jemalloc tcache_max is 32 KiB)"
+        );
+    }
+
+    #[test]
+    fn source_stmt_from_ctx_maps_trace_info() {
+        assert_eq!(source_stmt_from_ctx(&Context::background()), None);
+        let ctx = Context::background().with_trace_info(Some(tidb_kv::TraceInfo {
+            connection_id: 42,
+            session_alias: "sess_a".to_owned(),
+        }));
+        assert_eq!(
+            source_stmt_from_ctx(&ctx),
+            Some(tikv_client::SourceStmtInfo {
+                connection_id: 42,
+                session_alias: "sess_a".to_owned(),
+            })
         );
     }
 }
