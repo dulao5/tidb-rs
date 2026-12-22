@@ -65,11 +65,28 @@ parking_lot = "0.12"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+bytes = { workspace = true }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http2", "server"] }
+hyper-util = { version = "0.1", features = ["http2", "server-auto", "tokio"] }
+prost = "0.13"
 protobuf = { workspace = true }
 tidb-memory = { workspace = true }
 tidb-runtime = { workspace = true }
+tikv-client = { workspace = true }
 tipb = { workspace = true }
-tokio = { workspace = true, features = ["sync", "macros", "rt", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["sync", "macros", "net", "rt", "rt-multi-thread", "time"] }
+
+[[example]]
+name = "meta_cli"
+
+[[example]]
+name = "systable_cli"
+required-features = ["etcd"]
+
+[[test]]
+name = "server_id_cluster"
+required-features = ["etcd"]
 
 [lints]
 workspace = true

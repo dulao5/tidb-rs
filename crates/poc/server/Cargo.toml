@@ -34,7 +34,6 @@ tidb-domain = { workspace = true, features = ["etcd"] }
 tidb-store = { workspace = true, features = ["etcd"] }
 tidb-kv = { workspace = true }
 tidb-distsql = { workspace = true }
-poc-domain = { workspace = true }
 poc-kv = { workspace = true }
 # rpc.rs: the kvproto messages of the status-port gRPC services (prost, as tikv-client's).
 prost = "0.13"

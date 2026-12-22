@@ -31,7 +31,7 @@
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
@@ -166,12 +166,34 @@ pub const DEFAULT_SCHEMA_RELOAD_INTERVAL: Duration = Duration::from_secs(15);
 /// Computes the background schema reload period for `schema_lease`: `15s` for the default `45s`
 /// lease (owner decision 2026-12-02), capped at `schema_lease / 2` (floor `1ms`) so shorter
 /// leases still reload at least twice per lease.
-// glue: shared schema reload cadence helper used by Domain::load_schema_in_loop and poc-domain
+// glue: shared schema reload cadence helper used by Domain::load_schema_in_loop
 pub fn schema_reload_interval(schema_lease: Duration) -> Duration {
     (schema_lease / 2)
         .min(DEFAULT_SCHEMA_RELOAD_INTERVAL)
         .max(Duration::from_millis(1))
 }
+
+/// Validates startup `--lease` and `--schema-sync-max-staleness` bounds (`schema_lease > 0` and
+/// `max_staleness >= schema_lease`, `D06.5` spec §7.1 D5).
+// glue: fail-fast startup validation for schema lease and max staleness bounds
+pub fn validate_schema_lease_limits(
+    schema_lease: Duration,
+    max_staleness: Duration,
+) -> Result<(), String> {
+    if schema_lease.is_zero() {
+        return Err("the schema lease must be greater than 0".to_owned());
+    }
+    if max_staleness < schema_lease {
+        return Err(format!(
+            "schema-sync max staleness ({max_staleness:?}) must not be shorter than the schema lease ({schema_lease:?})"
+        ));
+    }
+    Ok(())
+}
+
+/// Callback invoked after [`Domain::reload_at`] successfully installs or renews a live
+/// `InfoSchema`, receiving `(reload_ts, schema_version)`.
+pub type OnSchemaReloadFn = Arc<dyn Fn(u64, i64) + Send + Sync>;
 
 /// LoadSchemaDiffVersionGapThreshold is the threshold for version gap to reload domain by
 /// loading schema diffs
@@ -291,7 +313,7 @@ type BindInfoSingleflight = Arc<
 pub struct Domain {
     store: Arc<dyn Storage>,
     requirement: Arc<dyn Requirement>,
-    info_cache: Arc<InfoCache>,
+    pub(crate) info_cache: Arc<InfoCache>,
     schema_lease: Duration,
     schema_validator: Arc<SchemaValidator>,
     /// Optional node-side schema syncer (default `None` to preserve single-owner etcd
@@ -365,7 +387,7 @@ pub struct Domain {
     /// Statistics refresh lease (`None` disables background stats loading, matching Go `statsLease < 0`).
     stats_lease: RwLock<Option<Duration>>,
     /// Read-only statistics handle (`do.statsHandle` in Go, D11.2 / D06.5).
-    stats_handle: RwLock<Option<Arc<StatsHandle>>>,
+    pub(crate) stats_handle: Arc<RwLock<Option<Arc<StatsHandle>>>>,
     /// Whether the stats background updater has been started (`do.statsUpdating` in Go).
     stats_updating: AtomicBool,
     /// Background task handles for `loadStatsWorker`, `asyncLoadHistogram`, and `SubLoadWorker`s.
@@ -430,6 +452,140 @@ pub struct Domain {
     table_cache_runtime: RwLock<Option<Arc<TableCacheRuntime>>>,
     /// Parent cancellation token cancelled on `Domain::close()` to stop all cached-table tasks.
     table_cache_shutdown: CancellationToken,
+    /// Optional explicit etcd client backend (`do.etcdClient` in Go); falls back to `InfoSyncer::etcd_backend`.
+    etcd_backend: RwLock<Option<Arc<dyn crate::infosync::EtcdBackend>>>,
+    /// Node-local tracker for internal background system processes (`do.sysProcesses` in Go).
+    sys_processes: Arc<SysProcesses>,
+    /// Type-erased watchdog handles (`ExpensiveQueryHandle`, `MemoryUsageAlarmHandle`,
+    /// `ServerMemoryLimitHandle`) wired by the server binary (N0 rank 12 cannot depend on
+    /// `tidb-session` rank 14).
+    expensive_query_handle: RwLock<Option<Arc<dyn std::any::Any + Send + Sync>>>,
+    memory_usage_alarm_handle: RwLock<Option<Arc<dyn std::any::Any + Send + Sync>>>,
+    server_memory_limit_handle: RwLock<Option<Arc<dyn std::any::Any + Send + Sync>>>,
+    /// Shared active `start_ts` tracker reported to `/tidb/server/minstartts/<ddl_id>`.
+    min_start_ts: Arc<crate::min_start_ts::MinStartTsTracker>,
+    /// Optional callback invoked after live `reload_at` installs/renews an `InfoSchema`.
+    on_schema_reload: RwLock<Option<OnSchemaReloadFn>>,
+    /// Deferred MDL-OFF schema version awaiting `self_version_gate` clearance.
+    pending_self_version: AtomicI64,
+    /// Max staleness bound before a stalled sync loop self-deregisters (`>= schema_lease`).
+    max_staleness: RwLock<Duration>,
+    /// Optional stall-file test hook (`--schema-sync-stall-file`).
+    stall_file: RwLock<Option<std::path::PathBuf>>,
+    /// In-memory stall test hook (`Domain::set_stalled`).
+    stalled: AtomicBool,
+    /// Wakeup signal notifying `load_schema_in_loop` when `set_stalled` changes.
+    stall_notify: tokio::sync::Notify,
+    /// Whether the node self-deregistered due to the sync loop being stalled.
+    stalled_deregistered: AtomicBool,
+    /// Whether this domain has completed at least one live schema reload.
+    ever_synced: AtomicBool,
+    /// Monotonic registration epoch incremented on every registration/deregistration.
+    reg_epoch: AtomicU64,
+    /// Whether the most recent deregistration was caused by PD/etcd connectivity loss.
+    deregistered_on_pd_loss: AtomicBool,
+    /// Reporting interval for `/tidb/server/minstartts/<ddl_id>` (default 30s).
+    min_start_ts_interval: RwLock<Duration>,
+    /// Background task handle for `InfoSyncer::watch_ddl_owner_loop`.
+    ddl_owner_watcher_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Background task handle for `ServerIdLease::spawn_keeper_on`.
+    server_id_keeper_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Optional cluster `/tidb/server_id/<id>` lease handle when global kill is enabled.
+    #[cfg(feature = "etcd")]
+    server_id_lease: RwLock<Option<Arc<crate::server_id::ServerIdLease>>>,
+}
+
+/// Interface implemented by internal system sessions tracked in [`SysProcesses`]
+/// (Go `pkg/util/sysproctrack.TrackProc`).
+pub trait TrackProc: Send + Sync {
+    /// Returns the process's current `ProcessInfo` snapshot, if any.
+    // glue: TrackProc.ShowProcess interface method
+    fn show_process(&self) -> Option<Arc<tidb_sessionctx::session_mgr::ProcessInfo>>;
+    /// Updates the session's `ConnectionID` (`0` when untracked).
+    // glue: TrackProc.SetConnectionID interface method
+    fn set_connection_id(&self, id: u64);
+    /// Resets the session's kill signal (`SQLKiller.Reset()`).
+    // glue: TrackProc.ResetKillSignal interface method
+    fn reset_kill_signal(&self);
+    /// Sends the query-interrupted kill signal (`SQLKiller.SendKillSignal(QueryInterrupted)`).
+    // glue: TrackProc.KillQuery interface method
+    fn kill_query(&self);
+}
+
+/// SysProcesses holds the tracked internal system processes (`pkg/domain/domain.go:3524-3574`).
+#[derive(Default)]
+pub struct SysProcesses {
+    proc_map: RwLock<HashMap<u64, Arc<dyn TrackProc>>>,
+}
+
+impl SysProcesses {
+    /// Creates an empty [`SysProcesses`] tracker.
+    // glue: constructor for Domain.sys_processes
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Track tracks the sys process into `proc_map` (`pkg/domain/domain.go:3530-3540`).
+    // go: SysProcesses.Track L1
+    pub fn track(&self, id: u64, proc: Arc<dyn TrackProc>) -> Result<(), Error> {
+        let mut map = self.proc_map.write();
+        if let Some(old_proc) = map.get(&id)
+            && !Arc::ptr_eq(old_proc, &proc)
+        {
+            return Err(tidb_base::errors::new(format!("The ID is in use: {id}")));
+        }
+        proc.set_connection_id(id);
+        proc.reset_kill_signal();
+        map.insert(id, proc);
+        Ok(())
+    }
+
+    /// UnTrack removes the sys process from `proc_map` (`pkg/domain/domain.go:3543-3551`).
+    // go: SysProcesses.UnTrack L1
+    pub fn untrack(&self, id: u64) {
+        let mut map = self.proc_map.write();
+        if let Some(proc) = map.remove(&id) {
+            proc.set_connection_id(0);
+            proc.reset_kill_signal();
+        }
+    }
+
+    /// GetSysProcessList gets the map of active system `ProcessInfo` snapshots
+    /// (`pkg/domain/domain.go:3554-3565`).
+    // go: SysProcesses.GetSysProcessList L1
+    pub fn get_sys_process_list(
+        &self,
+    ) -> HashMap<u64, Arc<tidb_sessionctx::session_mgr::ProcessInfo>> {
+        let map = self.proc_map.read();
+        let mut rs = HashMap::with_capacity(map.len());
+        for (&conn_id, proc) in map.iter() {
+            if let Some(pi) = proc.show_process()
+                && pi.id == conn_id
+            {
+                rs.insert(conn_id, pi);
+            }
+        }
+        rs
+    }
+
+    /// KillSysProcess kills the sys process with the specified ID
+    /// (`pkg/domain/domain.go:3568-3574`).
+    // go: SysProcesses.KillSysProcess L1
+    pub fn kill_sys_process(&self, id: u64) {
+        let map = self.proc_map.read();
+        if let Some(proc) = map.get(&id) {
+            proc.kill_query();
+        }
+    }
+
+    /// Kills all currently tracked internal system processes during shutdown.
+    // glue: shutdown drain helper for Domain::close
+    pub(crate) fn kill_all(&self) {
+        let map = self.proc_map.read();
+        for proc in map.values() {
+            proc.kill_query();
+        }
+    }
 }
 
 /// `NewDomain`: constructs a [`Domain`] with the default 45 s schema lease
@@ -562,7 +718,7 @@ pub fn new_domain_with_lease_and_guard(
         plan_cache_loops_started: AtomicBool::new(false),
         plan_cache_handles: Mutex::new(Vec::new()),
         stats_lease: RwLock::new(Some(DEFAULT_STATS_LEASE)),
-        stats_handle: RwLock::new(None),
+        stats_handle: Arc::new(RwLock::new(None)),
         stats_updating: AtomicBool::new(false),
         stats_loop_handles: Mutex::new(Vec::new()),
         bind_info_cache,
@@ -600,6 +756,27 @@ pub fn new_domain_with_lease_and_guard(
         external_reload_flight: Mutex::new(None),
         table_cache_runtime: RwLock::new(None),
         table_cache_shutdown: CancellationToken::new(),
+        etcd_backend: RwLock::new(None),
+        sys_processes: Arc::new(SysProcesses::new()),
+        expensive_query_handle: RwLock::new(None),
+        memory_usage_alarm_handle: RwLock::new(None),
+        server_memory_limit_handle: RwLock::new(None),
+        min_start_ts: crate::min_start_ts::MinStartTsTracker::new(),
+        on_schema_reload: RwLock::new(None),
+        pending_self_version: AtomicI64::new(0),
+        max_staleness: RwLock::new(schema_lease),
+        stall_file: RwLock::new(None),
+        stalled: AtomicBool::new(false),
+        stall_notify: tokio::sync::Notify::new(),
+        stalled_deregistered: AtomicBool::new(false),
+        ever_synced: AtomicBool::new(false),
+        reg_epoch: AtomicU64::new(0),
+        deregistered_on_pd_loss: AtomicBool::new(false),
+        min_start_ts_interval: RwLock::new(ReportInterval),
+        ddl_owner_watcher_handle: Mutex::new(None),
+        server_id_keeper_handle: Mutex::new(None),
+        #[cfg(feature = "etcd")]
+        server_id_lease: RwLock::new(None),
     };
     domain.init_domain_sys_vars();
     domain
@@ -851,6 +1028,251 @@ impl Domain {
         self.sessions_revoked_by_refusal.load(Ordering::Acquire)
     }
 
+    /// Returns `true` when active cluster sessions are intentionally revoked (either due to
+    /// L2/L4 node refusal or stall self-deregistration).
+    // glue: unified check for intentional session revocation across Domain loops
+    fn sessions_intentionally_revoked(&self) -> bool {
+        self.sessions_revoked_by_refusal.load(Ordering::Acquire)
+            || self.stalled_deregistered.load(Ordering::Acquire)
+    }
+
+    /// Returns this domain's shared active `start_ts` tracker for `/tidb/server/minstartts`.
+    // glue: MinStartTsTracker accessor on Domain
+    pub fn min_start_ts_tracker(&self) -> &Arc<crate::min_start_ts::MinStartTsTracker> {
+        &self.min_start_ts
+    }
+
+    /// Registers (or clears) a callback invoked after each successful live schema reload.
+    // glue: schema reload notification callback for coexisting PoC adapter
+    pub fn set_on_schema_reload(&self, cb: Option<OnSchemaReloadFn>) {
+        *self.on_schema_reload.write() = cb;
+    }
+
+    /// Configures the max staleness bound before a stalled sync loop self-deregisters.
+    // glue: max_staleness setter for Domain stall watchdog
+    pub fn set_max_staleness(&self, max_staleness: Duration) {
+        *self.max_staleness.write() = max_staleness.max(self.schema_lease);
+    }
+
+    /// Returns the configured max staleness bound.
+    // glue: max_staleness getter
+    pub fn max_staleness(&self) -> Duration {
+        *self.max_staleness.read()
+    }
+
+    /// Configures the `/tidb/server/minstartts/<ddl_id>` reporting interval (default 30s).
+    // glue: configurable minstartts reporting cadence for integration tests
+    pub fn set_min_start_ts_interval(&self, interval: Duration) {
+        *self.min_start_ts_interval.write() = interval.max(Duration::from_millis(10));
+    }
+
+    /// Configures the optional stall-file test hook (`--schema-sync-stall-file`).
+    // glue: stall-file test hook setter
+    pub fn set_stall_file(&self, path: Option<std::path::PathBuf>) {
+        *self.stall_file.write() = path;
+    }
+
+    /// Enables or disables the in-memory stall test hook.
+    // glue: in-memory stall test hook setter
+    pub fn set_stalled(&self, stalled: bool) {
+        self.stalled.store(stalled, Ordering::SeqCst);
+        self.stall_notify.notify_one();
+        self.notify_mdl_check();
+    }
+
+    /// Returns `true` when either the in-memory stall hook or the configured stall file is active.
+    // glue: stall test hook predicate
+    pub fn is_stalled(&self) -> bool {
+        self.stalled.load(Ordering::SeqCst)
+            || self.stall_file.read().as_ref().is_some_and(|p| p.exists())
+    }
+
+    /// Returns the current monotonic registration epoch (incremented on every registration or
+    /// deregistration).
+    // glue: registration epoch accessor for PoC statement fencing
+    pub fn reg_epoch(&self) -> u64 {
+        self.reg_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` once at least one live schema reload has succeeded.
+    // glue: ever_synced accessor for Go-compatible cached read serving
+    pub fn ever_synced(&self) -> bool {
+        self.ever_synced.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when this node is currently registered in etcd (neither refused,
+    /// stall-deregistered, nor holding an expired info/schema session).
+    // glue: live etcd registration status accessor
+    pub fn is_registered(&self) -> bool {
+        !self.is_node_refused()
+            && !self.sessions_intentionally_revoked()
+            && self.info_syncer().is_some_and(|i| !*i.done().borrow())
+            && self.schema_syncer().is_some_and(|s| !*s.done().borrow())
+    }
+
+    /// Returns `true` when the most recent deregistration was caused by PD/etcd connectivity loss.
+    // glue: PD-loss deregistration flag accessor
+    pub fn is_deregistered_on_pd_loss(&self) -> bool {
+        self.deregistered_on_pd_loss.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when reads that skip the schema-lease check in Go v8.5.8 (autocommit MaxTS
+    /// point gets, new-stack reads) may safely use the cached `InfoSchema`.
+    // glue: cached read serving predicate matching Go v8.5.8 read path
+    pub fn can_serve_cached_read(&self) -> bool {
+        !self.is_node_refused()
+            && !self.sessions_intentionally_revoked()
+            && self.ever_synced()
+            && (self.is_registered() || self.is_deregistered_on_pd_loss())
+    }
+
+    /// Returns `true` when synced-mode admission is healthy now: registered, initial sync done,
+    /// validator started, and schema lease not expired.
+    // glue: synced-mode admission predicate on Domain
+    pub fn is_admissible(&self) -> bool {
+        self.is_registered()
+            && self.ever_synced()
+            && self.schema_validator.is_started()
+            && !self.schema_validator.is_lease_expired()
+    }
+
+    /// Returns this node's registered `ddl_id` if an [`InfoSyncer`] is attached.
+    // glue: ddl_id accessor via InfoSyncer
+    pub fn ddl_id(&self) -> Option<String> {
+        self.info_syncer()
+            .map(|i| i.get_local_server_info().ddl_id.clone())
+    }
+
+    /// Computes and writes `/tidb/server/minstartts/<ddl_id>` once using the active registration
+    /// lease (`Ok(None)` when not registered).
+    // glue: immediate minstartts report helper for tests and diagnostics
+    pub async fn report_min_start_ts_now(&self) -> Result<Option<u64>, Error> {
+        if !self.is_registered() {
+            return Ok(None);
+        }
+        let Some(info) = self.info_syncer() else {
+            return Ok(None);
+        };
+        let gc_max_wait_secs =
+            crate::min_start_ts::gc_max_wait_time_secs(Some(&self.sys_var_cache()));
+        tidb_sessionctx::variable::tidb_vars::GCMaxWaitTime
+            .store(gc_max_wait_secs, Ordering::SeqCst);
+        info.report_min_start_ts(self.store.as_ref()).await;
+        Ok(Some(info.get_min_start_ts()))
+    }
+
+    /// Waits up to `timeout` until [`Self::is_admissible`] holds and an `InfoSchema` is loaded.
+    // glue: test helper waiting for synced admission on Domain
+    pub async fn wait_admissible(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.is_admissible() && self.info_schema().is_some() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// Returns the attached [`crate::server_id::ServerIdLease`] if cluster `server_id` tracking is
+    /// enabled.
+    #[cfg(feature = "etcd")]
+    // glue: ServerIdLease accessor on Domain
+    pub fn server_id_lease(&self) -> Option<Arc<crate::server_id::ServerIdLease>> {
+        self.server_id_lease.read().clone()
+    }
+
+    #[cfg(feature = "etcd")]
+    // glue: attaches ServerIdLease during Domain::start_cluster_on
+    pub(crate) fn set_server_id_lease(&self, lease: Option<Arc<crate::server_id::ServerIdLease>>) {
+        *self.server_id_lease.write() = lease;
+    }
+
+    #[cfg(feature = "etcd")]
+    // glue: stores ServerIdLease keeper task handle for Domain::close join
+    pub(crate) fn set_server_id_keeper_handle(&self, handle: JoinHandle<()>) {
+        *self.server_id_keeper_handle.lock() = Some(handle);
+    }
+
+    // glue: revokes cluster etcd sessions when sync loop is stalled past max_staleness
+    async fn revoke_sessions_for_stall(&self) {
+        let _lifecycle = self.session_lifecycle_lock.lock().await;
+        if self.stalled_deregistered.load(Ordering::Acquire) {
+            return;
+        }
+        self.deregistered_on_pd_loss.store(false, Ordering::Release);
+        self.stalled_deregistered.store(true, Ordering::Release);
+        self.reg_epoch.fetch_add(1, Ordering::SeqCst);
+        self.schema_validator.stop();
+        *self.mdl_check_table_info.lock() = MdlCheckTableInfo::default();
+        if let Some(info) = self.info_syncer() {
+            info.revoke_lease_for_refusal().await;
+        }
+        if let Some(syncer) = self.schema_syncer() {
+            syncer.revoke_session().await;
+        }
+        tidb_base::log_warn!(
+            "deregistered from etcd",
+            "why" => "not keeping up with the cluster",
+            "pd_loss" => false,
+        );
+    }
+
+    // glue: re-establishes cluster etcd sessions after stall clears
+    async fn recover_sessions_after_stall(&self) {
+        let _lifecycle = self.session_lifecycle_lock.lock().await;
+        if self.is_stalled() || !self.stalled_deregistered.load(Ordering::Acquire) {
+            return;
+        }
+        if self.is_node_refused() {
+            self.stalled_deregistered.store(false, Ordering::Release);
+            return;
+        }
+        if let Some(syncer) = self.schema_syncer()
+            && *syncer.done().borrow()
+        {
+            if let Err(err) = syncer.restart().await {
+                tidb_base::log_error!(
+                    "reload schema in loop, schema syncer restart failed",
+                    "error" => &err,
+                );
+                if self.is_node_refused() {
+                    self.stalled_deregistered.store(false, Ordering::Release);
+                    self.revoke_sessions_for_refusal_locked(true).await;
+                }
+                return;
+            }
+            if self.is_node_refused() {
+                self.stalled_deregistered.store(false, Ordering::Release);
+                self.revoke_sessions_for_refusal_locked(true).await;
+                return;
+            }
+        }
+        if let Some(info) = self.info_syncer() {
+            if let Err(err) = info.restart_if_done().await {
+                tidb_base::log_error!("server info syncer restart failed", "error" => &err);
+                if self.is_node_refused() {
+                    self.stalled_deregistered.store(false, Ordering::Release);
+                    self.revoke_sessions_for_refusal_locked(true).await;
+                }
+                return;
+            }
+            info.report_min_start_ts(self.store.as_ref()).await;
+        }
+        if self.is_node_refused() {
+            self.stalled_deregistered.store(false, Ordering::Release);
+            self.revoke_sessions_for_refusal_locked(true).await;
+            return;
+        }
+        self.mark_syncer_restarted();
+        self.deregistered_on_pd_loss.store(false, Ordering::Release);
+        self.stalled_deregistered.store(false, Ordering::Release);
+        self.reg_epoch.fetch_add(1, Ordering::SeqCst);
+        self.schema_validator.restart();
+        self.sessions_recovered_notify.notify_waiters();
+        tidb_base::log_info!("schema syncer restarted");
+    }
+
     /// Stops schema validation and revokes BOTH `/tidb/server/info/<ddl_id>` and syncer etcd
     /// sessions once per refusal generation upon L2/L4 node-level refusal so cluster DDL owners
     /// never stall on this node while avoiding repeated etcd delete/revoke loops.
@@ -875,6 +1297,8 @@ impl Domain {
             return;
         }
         self.last_revoked_gen.store(cur_gen, Ordering::Release);
+        self.deregistered_on_pd_loss.store(false, Ordering::Release);
+        self.reg_epoch.fetch_add(1, Ordering::SeqCst);
         self.schema_validator.stop();
         // Clear cached MDL check jobs on revoke so post-recovery wakeup can never replay
         // stale pre-refusal jobs to etcd (no lease) before `refresh_mdl_check_table_info` runs.
@@ -924,20 +1348,27 @@ impl Domain {
             self.revoke_sessions_for_refusal_locked(true).await;
             return;
         }
-        self.sessions_revoked_by_refusal
-            .store(false, Ordering::Release);
-        if let Some(info) = self.info_syncer()
-            && let Err(err) = info.restart_if_done().await
-        {
-            tidb_base::log_error!("server info syncer restart failed", "error" => &err);
+        if let Some(info) = self.info_syncer() {
+            if let Err(err) = info.restart_if_done().await {
+                tidb_base::log_error!("server info syncer restart failed", "error" => &err);
+                if self.is_node_refused() {
+                    self.revoke_sessions_for_refusal_locked(true).await;
+                }
+                return;
+            }
+            info.report_min_start_ts(self.store.as_ref()).await;
         }
-        self.schema_validator.restart();
         if self.is_node_refused() {
             // A new refusal fired while awaiting restart: revoke before dropping the lock so
             // the node is never left registered while refused.
             self.revoke_sessions_for_refusal_locked(true).await;
             return;
         }
+        self.deregistered_on_pd_loss.store(false, Ordering::Release);
+        self.reg_epoch.fetch_add(1, Ordering::SeqCst);
+        self.sessions_revoked_by_refusal
+            .store(false, Ordering::Release);
+        self.schema_validator.restart();
         self.sessions_recovered_notify.notify_waiters();
         tidb_base::log_info!("schema syncer restarted");
     }
@@ -1027,6 +1458,18 @@ impl Domain {
         }
         tidb_sessionctx::variable::tidb_vars::EnableMDL.store(enable, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Refreshes `EnableMDL` from TiKV meta at `version` when `mEnableMDL` is explicitly present,
+    /// keeping `Domain::reload_at` race-free across online `tidb_enable_metadata_lock` toggles
+    /// even ahead of `/tidb/sysvars` delivery or without `SysVarSync`.
+    // glue: refresh EnableMDL from snapshot meta when explicitly set
+    async fn refresh_mdl_variable_if_set(&self, version: u64) {
+        let m = self.meta_reader_at(version, MetaReadTier::Probe, false);
+        let (enable, is_null, err) = m.get_metadata_lock().await;
+        if err.is_ok() && !is_null {
+            tidb_sessionctx::variable::tidb_vars::EnableMDL.store(enable, Ordering::SeqCst);
+        }
     }
 
     /// Reports `version` to etcd via the attached [`SchemaSyncer`] once this domain has loaded
@@ -1947,6 +2390,7 @@ impl Domain {
                     if old_schema_version < new_ver
                         && let Some(syncer) = self.schema_syncer()
                     {
+                        self.refresh_mdl_variable_if_set(version).await;
                         let gated = !tidb_sessionctx::variable::tidb_vars::EnableMDL
                             .load(Ordering::SeqCst)
                             && self
@@ -1955,13 +2399,37 @@ impl Domain {
                                 .as_ref()
                                 .is_some_and(|gate| !gate(new_ver));
                         // Update self schema version to etcd (deferred when MDL-OFF gate holds it back).
-                        if !gated && let Err(err) = syncer.update_self_version(0, new_ver).await {
+                        if gated {
+                            self.pending_self_version
+                                .fetch_max(new_ver, Ordering::SeqCst);
+                            // Re-check the gate after publishing `pending_self_version` so a
+                            // concurrent `StmtGuard::drop` draining between the first check and
+                            // `fetch_max` cannot cause a missed immediate wakeup.
+                            let now_ready = self
+                                .self_version_gate
+                                .read()
+                                .as_ref()
+                                .is_none_or(|gate| gate(new_ver));
+                            if now_ready {
+                                self.notify_mdl_check();
+                            }
+                        } else if let Err(err) = syncer.update_self_version(0, new_ver).await {
                             tidb_base::log_info!(
                                 "update self version failed",
                                 "oldSchemaVersion" => old_schema_version,
                                 "neededSchemaVersion" => new_ver,
                                 "error" => &err,
                             );
+                        } else {
+                            let prev = self.pending_self_version.load(Ordering::Acquire);
+                            if prev > 0 && prev <= new_ver {
+                                let _ = self.pending_self_version.compare_exchange(
+                                    prev,
+                                    0,
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
+                                );
+                            }
                         }
                     }
 
@@ -1985,6 +2453,10 @@ impl Domain {
                     is.schema_meta_version(),
                     changes.as_ref(),
                 );
+                self.ever_synced.store(true, Ordering::Release);
+                if let Some(cb) = self.on_schema_reload.read().clone() {
+                    cb(version, is.schema_meta_version());
+                }
             }
         } else {
             self.revoke_sessions_for_refusal().await;
@@ -2088,6 +2560,7 @@ impl Domain {
         if let Some(info) = cfg.info_syncer {
             info.set_upgrade_guard(Some(Arc::clone(&self.upgrade_guard)));
             info.init(cfg.skip_register_to_dashboard).await?;
+            info.report_min_start_ts(self.store.as_ref()).await;
             let _ = info.get_all_server_info().await;
             *self.last_l1_peer_check.lock() = Some(Instant::now());
             *self.info.write() = Some(info);
@@ -2097,6 +2570,9 @@ impl Domain {
         if let Some(syncer) = cfg.schema_syncer {
             syncer.init().await?;
             *self.schema_syncer.write() = Some(syncer);
+        }
+        if self.info_syncer().is_some() || self.schema_syncer().is_some() {
+            self.reg_epoch.fetch_add(1, Ordering::SeqCst);
         }
 
         if let Some(release_fn) = cfg.release_server_id {
@@ -2130,8 +2606,8 @@ impl Domain {
         // glue: D06.5 Part 2d enter refused mode cleanly on L2/L4 startup failure
         let reload_or_refuse = async |ver_opt: Option<u64>| -> Result<bool, Error> {
             let res = match ver_opt {
-                Some(v) => self.reload_at(v).await,
-                None => self.reload().await,
+                Some(v) => Box::pin(self.reload_at(v)).await,
+                None => Box::pin(self.reload()).await,
             };
             if let Err(err) = res {
                 if is_incompatible_metadata(&err) && self.is_node_refused() {
@@ -2219,8 +2695,15 @@ impl Domain {
                 }
             }
         }
-        if self.info_syncer().is_some() {
+        if let Some(info) = self.info_syncer() {
             self.start_info_syncer_keeper(handle);
+            {
+                let mut slot = self.ddl_owner_watcher_handle.lock();
+                if slot.is_none() {
+                    let exit_rx = self.exit_tx.subscribe();
+                    *slot = Some(handle.spawn(info.watch_ddl_owner_loop(exit_rx)));
+                }
+            }
             if !self.skip_register_to_dashboard.load(Ordering::SeqCst) {
                 let mut slot = self.topology_keeper_handle.lock();
                 if slot.is_none() {
@@ -2235,13 +2718,7 @@ impl Domain {
             self.load_and_update_stats_loop(handle)?;
         }
         if self.bind_info_lease().is_some() {
-            let mut slot = self.bind_info_loop_handle.lock();
-            if slot.is_none() {
-                let domain = Arc::clone(self);
-                *slot = Some(handle.spawn(async move {
-                    domain.load_bind_info_loop().await;
-                }));
-            }
+            self.start_load_bind_info_loop(handle);
         }
         {
             let mut slot = self.dump_file_gc_handle.lock();
@@ -2305,6 +2782,8 @@ impl Domain {
             release_fn().await;
         }
         self.exit_tx.send_replace(true);
+        self.reg_epoch.fetch_add(1, Ordering::SeqCst);
+        self.sys_processes.kill_all();
         self.slow_query.close();
         self.table_cache_shutdown.cancel();
         if let Some(rt) = self.table_cache_runtime.read().as_ref() {
@@ -2317,6 +2796,8 @@ impl Domain {
             self.min_job_id_handle.lock().take(),
             self.info_keeper_handle.lock().take(),
             self.topology_keeper_handle.lock().take(),
+            self.ddl_owner_watcher_handle.lock().take(),
+            self.server_id_keeper_handle.lock().take(),
             self.gc_old_version_handle.lock().take(),
             self.bind_info_loop_handle.lock().take(),
             self.dump_file_gc_handle.lock().take(),
@@ -2412,8 +2893,9 @@ impl Domain {
         *self.stats_lease.write() = lease;
     }
 
-    /// Returns the shared [`BindInfoCache`] holding enabled bindings from `mysql.bind_info`.
-    // glue: D13.2 binding-fallback cache accessor
+    /// Returns the shared [`BindInfoCache`] holding enabled bindings from `mysql.bind_info`
+    /// (`pkg/domain/domain.go` `Domain.BindHandle`).
+    // go: Domain.BindHandle L2 (returns shared BindInfoCache handle for D13.2 global SQL bindings)
     pub fn bind_info_cache(&self) -> Arc<BindInfoCache> {
         Arc::clone(&self.bind_info_cache)
     }
@@ -3022,10 +3504,23 @@ impl Domain {
         ))
     }
 
+    /// Spawns the background `mysql.bind_info` worker loop on `handle`
+    /// (`pkg/domain/domain.go` `Domain.LoadBindInfoLoop`).
+    // go: Domain.LoadBindInfoLoop L2 (spawns globalBindHandleWorkerLoop on explicit control runtime)
+    pub fn start_load_bind_info_loop(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
+        let mut slot = self.bind_info_loop_handle.lock();
+        if slot.is_none() {
+            let domain = Arc::clone(self);
+            *slot = Some(handle.spawn(async move {
+                domain.load_bind_info_loop().await;
+            }));
+        }
+    }
+
     /// Background loop that periodically reloads `mysql.bind_info`, drains node-local invalid
     /// global bindings (`DropInvalidGlobalBinding`), and runs owner-gated `GCGlobalBinding` every
     /// `100 * bind_info_lease` (`D13.2 S4`, matching Go `Domain.globalBindHandleWorkerLoop`).
-    // glue: D13.2 periodic mysql.bind_info loader, invalid-binding dropper, and owner-gated GC loop
+    // go: Domain.globalBindHandleWorkerLoop L2 (periodic mysql.bind_info reload, invalid-binding drop, owner-gated GC, and baseline capture)
     async fn load_bind_info_loop(self: Arc<Self>) {
         let mut exit_rx = self.exit_tx.subscribe();
         if *exit_rx.borrow() {
@@ -3478,6 +3973,97 @@ impl Domain {
         }
     }
 
+    /// Returns the node-local internal system process tracker (`pkg/domain/domain.go:1856-1858`).
+    // go: Domain.SysProcTracker L1
+    pub fn sys_proc_tracker(&self) -> Arc<SysProcesses> {
+        Arc::clone(&self.sys_processes)
+    }
+
+    /// Attaches an explicit etcd backend to this domain.
+    // glue: etcd backend setter for Domain::etcd_client / Domain::get_etcd_client
+    pub fn set_etcd_backend(&self, etcd: Option<Arc<dyn crate::infosync::EtcdBackend>>) {
+        *self.etcd_backend.write() = etcd;
+    }
+
+    /// Installs or clears the explicit etcd client backend on this domain.
+    // glue: explicit etcd backend setter for Domain::start_cluster_on
+    pub fn set_etcd_client(&self, backend: Option<Arc<dyn crate::infosync::EtcdBackend>>) {
+        *self.etcd_backend.write() = backend;
+    }
+
+    /// Returns the domain's etcd client backend (`pkg/domain/domain.go:282-284`).
+    // go: Domain.EtcdClient L2 (returns Arc<dyn EtcdBackend> from explicit slot or InfoSyncer)
+    pub fn etcd_client(&self) -> Option<Arc<dyn crate::infosync::EtcdBackend>> {
+        if let Some(cli) = self.etcd_backend.read().as_ref() {
+            return Some(Arc::clone(cli));
+        }
+        self.info_syncer().and_then(|info| info.etcd_backend())
+    }
+
+    /// Returns the domain's etcd client backend (`pkg/domain/domain.go:1866-1868`).
+    // go: Domain.GetEtcdClient L2 (returns Arc<dyn EtcdBackend> from explicit slot or InfoSyncer)
+    pub fn get_etcd_client(&self) -> Option<Arc<dyn crate::infosync::EtcdBackend>> {
+        self.etcd_client()
+    }
+
+    /// Returns the underlying PD diagnostic client interface if backed by a PD-connected store
+    /// (`pkg/domain/domain.go:1876-1881`).
+    // go: Domain.GetPDClient L2 (returns Storage::diag_storage read-only PD client handle)
+    pub fn get_pd_client(&self) -> Option<&dyn tidb_kv::diag::DiagStorage> {
+        self.store.diag_storage()
+    }
+
+    /// Returns a read-only PD HTTP helper client if backed by a PD-connected store
+    /// (`pkg/domain/domain.go:1884-1889`).
+    // go: Domain.GetPDHTTPClient L2 (returns PdHttpHelperClient over Storage::diag_storage)
+    pub fn get_pd_http_client(&self) -> Option<tidb_store::driver::helper::PdHttpHelperClient<'_>> {
+        self.store
+            .diag_storage()
+            .map(tidb_store::driver::helper::PdHttpHelperClient::from_diag)
+    }
+
+    /// Attaches the expensive-query watchdog handle (type-erased to satisfy N0 crate layering).
+    // glue: N0 inversion setter for Domain.expensive_query_handle
+    pub fn set_expensive_query_handle(&self, handle: Arc<dyn std::any::Any + Send + Sync>) {
+        *self.expensive_query_handle.write() = Some(handle);
+    }
+
+    /// Returns the expensive-query watchdog handle (`pkg/domain/domain.go:2993-2995`).
+    // go: Domain.ExpensiveQueryHandle L2 (type-erased Arc<dyn Any + Send + Sync> to satisfy N0 rank 12 < tidb-session rank 14)
+    pub fn expensive_query_handle(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.expensive_query_handle.read().as_ref().map(Arc::clone)
+    }
+
+    /// Attaches the memory-usage-alarm watchdog handle (type-erased to satisfy N0 crate layering).
+    // glue: N0 inversion setter for Domain.memory_usage_alarm_handle
+    pub fn set_memory_usage_alarm_handle(&self, handle: Arc<dyn std::any::Any + Send + Sync>) {
+        *self.memory_usage_alarm_handle.write() = Some(handle);
+    }
+
+    /// Returns the memory-usage-alarm watchdog handle (`pkg/domain/domain.go:2998-3000`).
+    // go: Domain.MemoryUsageAlarmHandle L2 (type-erased Arc<dyn Any + Send + Sync> to satisfy N0 rank 12 < tidb-session rank 14)
+    pub fn memory_usage_alarm_handle(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.memory_usage_alarm_handle
+            .read()
+            .as_ref()
+            .map(Arc::clone)
+    }
+
+    /// Attaches the server-memory-limit watchdog handle (type-erased to satisfy N0 crate layering).
+    // glue: N0 inversion setter for Domain.server_memory_limit_handle
+    pub fn set_server_memory_limit_handle(&self, handle: Arc<dyn std::any::Any + Send + Sync>) {
+        *self.server_memory_limit_handle.write() = Some(handle);
+    }
+
+    /// Returns the server-memory-limit watchdog handle (`pkg/domain/domain.go:3003-3005`).
+    // go: Domain.ServerMemoryLimitHandle L2 (type-erased Arc<dyn Any + Send + Sync> to satisfy N0 rank 12 < tidb-session rank 14)
+    pub fn server_memory_limit_handle(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.server_memory_limit_handle
+            .read()
+            .as_ref()
+            .map(Arc::clone)
+    }
+
     /// Wires a shared [`SysVarCache`] into this [`Domain`].
     // glue: shared SysVarCache wiring from SysVarSync
     pub fn set_sys_var_cache(&self, cache: Arc<SysVarCache>) {
@@ -3542,8 +4128,7 @@ impl Domain {
     async fn restart_info_syncer_from_keeper(&self, info: &InfoSyncer, only_if_done: bool) {
         let _lifecycle = self.session_lifecycle_lock.lock().await;
         if self.is_node_refused()
-            || (self.schema_syncer().is_some()
-                && self.sessions_revoked_by_refusal.load(Ordering::Acquire))
+            || (self.schema_syncer().is_some() && self.sessions_intentionally_revoked())
         {
             return;
         }
@@ -3567,7 +4152,8 @@ impl Domain {
     // go: Domain.infoSyncerKeeper L1
     pub async fn info_syncer_keeper(&self) {
         if let Some(info) = self.info_syncer() {
-            let mut ticker = tokio::time::interval(ReportInterval);
+            let interval = *self.min_start_ts_interval.read();
+            let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
             let mut exit_rx = self.exit_tx.subscribe();
@@ -3584,11 +4170,9 @@ impl Domain {
                     if self.schema_syncer().is_none() {
                         self.recover_sessions_after_refusal(None).await;
                     }
-                    if self.schema_syncer().is_some()
-                        && self.sessions_revoked_by_refusal.load(Ordering::Acquire)
-                    {
-                        // Unify re-registration through `recover_sessions_after_refusal` so
-                        // `/tidb/server/info` is never republished ahead of
+                    if self.schema_syncer().is_some() && self.sessions_intentionally_revoked() {
+                        // Unify re-registration through `recover_sessions_after_refusal` / stall
+                        // recovery so `/tidb/server/info` is never republished ahead of
                         // `/tidb/ddl/all_schema_versions/<ddl_id>`.
                         waiting_for_domain_recovery = true;
                     } else if *info.done().borrow() && !self.is_node_refused() {
@@ -3612,7 +4196,7 @@ impl Domain {
                 }
                 let now_waiting_recovery = !refused
                     && self.schema_syncer().is_some()
-                    && self.sessions_revoked_by_refusal.load(Ordering::Acquire);
+                    && self.sessions_intentionally_revoked();
                 if waiting_for_domain_recovery && !now_waiting_recovery {
                     continue;
                 }
@@ -3625,7 +4209,7 @@ impl Domain {
                     }
                     _ = ticker.tick() => {
                         if !self.is_node_refused()
-                            && !self.sessions_revoked_by_refusal.load(Ordering::Acquire)
+                            && !self.sessions_intentionally_revoked()
                         {
                             info.report_min_start_ts(self.store.as_ref()).await;
                             if Self::should_run_throttled(&self.last_l1_peer_check, self.schema_lease)
@@ -3654,7 +4238,7 @@ impl Domain {
                     } => {
                         if !self.is_node_refused()
                             && !(self.schema_syncer().is_some()
-                                && self.sessions_revoked_by_refusal.load(Ordering::Acquire))
+                                && self.sessions_intentionally_revoked())
                         {
                             tidb_base::log_info!("server info syncer need to restart");
                             self.restart_info_syncer_from_keeper(&info, false).await;
@@ -3847,7 +4431,7 @@ impl Domain {
             tokio::pin!(sessions_recovered);
             sessions_recovered.as_mut().enable();
             let refused_or_revoked =
-                self.is_node_refused() || self.sessions_revoked_by_refusal.load(Ordering::Acquire);
+                self.is_node_refused() || self.sessions_intentionally_revoked();
 
             let rx = rx_guard.rx.as_mut().expect("mdl_check_rx held by loop");
             tokio::select! {
@@ -3868,10 +4452,30 @@ impl Domain {
             if *exit_rx.borrow_and_update() {
                 return;
             }
-            if !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(Ordering::SeqCst) {
+            if self.is_node_refused() || self.sessions_intentionally_revoked() {
                 continue;
             }
-            if self.is_node_refused() || self.sessions_revoked_by_refusal.load(Ordering::Acquire) {
+            if !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(Ordering::SeqCst) {
+                let pending = self.pending_self_version.load(Ordering::Acquire);
+                if pending > 0 && !self.is_stalled() {
+                    match self.report_self_version_if_ready(pending).await {
+                        Ok(true) => {
+                            let _ = self.pending_self_version.compare_exchange(
+                                pending,
+                                0,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            tidb_base::log_warn!(
+                                "updating all_schema_versions failed",
+                                "error" => &err,
+                            );
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -3934,9 +4538,7 @@ impl Domain {
                     // Already update, skip it.
                     continue;
                 }
-                if self.is_node_refused()
-                    || self.sessions_revoked_by_refusal.load(Ordering::Acquire)
-                {
+                if self.is_node_refused() || self.sessions_intentionally_revoked() {
                     job_need_to_sync = true;
                     break;
                 }
@@ -3985,9 +4587,53 @@ impl Domain {
         }
         let mut handled_refusal_gen = 0;
         let mut backoff = RefusalBackoff::new(self.schema_lease);
+        let mut stalled_since: Option<Instant> = None;
         loop {
             if *exit_rx.borrow_and_update() {
                 break;
+            }
+            if self.is_stalled() {
+                let since = *stalled_since.get_or_insert_with(Instant::now);
+                if !self.stalled_deregistered.load(Ordering::Acquire)
+                    && since.elapsed() >= self.max_staleness()
+                {
+                    self.revoke_sessions_for_stall().await;
+                }
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut exit_rx) => break,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+                continue;
+            } else {
+                stalled_since = None;
+                if self.stalled_deregistered.load(Ordering::Acquire) {
+                    self.recover_sessions_after_stall().await;
+                    if !self.stalled_deregistered.load(Ordering::Acquire) && !self.is_node_refused()
+                    {
+                        if let Err(err) = self.reload().await {
+                            tidb_base::log_error!(
+                                "reload schema after stall recovery failed",
+                                "error" => &err,
+                            );
+                        }
+                        if !self.is_node_refused() {
+                            self.refresh_mdl_check_table_info().await;
+                            if !self.is_node_refused() {
+                                self.notify_mdl_check();
+                            }
+                        }
+                    } else if self.stalled_deregistered.load(Ordering::Acquire) {
+                        // Etcd still unreachable after stall cleared: skip schema reload and retry
+                        // session recovery every 1s (matching Go `mustRestartSyncer`).
+                        tokio::select! {
+                            biased;
+                            _ = wait_watch_true(&mut exit_rx) => break,
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        }
+                    }
+                    continue;
+                }
             }
             let was_refused = self.is_node_refused();
             if was_refused {
@@ -4051,11 +4697,24 @@ impl Domain {
             let pending_recovery_retry =
                 !refused && self.sessions_revoked_by_refusal.load(Ordering::Acquire);
 
+            let has_stall_file = self.stall_file.read().is_some();
             let mut done_rx = syncer.done();
             tokio::select! {
                 biased;
                 _ = wait_watch_true(&mut exit_rx) => {
                     break;
+                }
+                _ = self.stall_notify.notified() => {
+                    continue;
+                }
+                _ = async {
+                    if has_stall_file && !pending_recovery_retry {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    continue;
                 }
                 _ = &mut refused_notified => {
                     continue;
@@ -4067,7 +4726,9 @@ impl Domain {
                     if let Some(deadline) = backoff.next_deadline() {
                         tokio::time::sleep_until(deadline).await;
                     } else if pending_recovery_retry {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        // Etcd still unreachable after refusal cleared: skip schema reload and
+                        // retry session recovery every 1s (matching Go `mustRestartSyncer`).
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                     } else {
                         std::future::pending::<()>().await;
                     }
@@ -4141,6 +4802,8 @@ impl Domain {
                     // The schema syncer stops, we need stop the schema validator to synchronize
                     // the schema version.
                     tidb_base::log_info!("reload schema in loop, schema syncer need restart");
+                    self.deregistered_on_pd_loss.store(true, Ordering::Release);
+                    self.reg_epoch.fetch_add(1, Ordering::SeqCst);
                     self.schema_validator.stop();
                     if let Err(err) = self.must_restart_syncer().await {
                         tidb_base::log_error!(
@@ -4163,6 +4826,8 @@ impl Domain {
                     if self.is_node_refused() {
                         self.revoke_sessions_for_refusal_locked(true).await;
                     } else {
+                        self.deregistered_on_pd_loss.store(false, Ordering::Release);
+                        self.reg_epoch.fetch_add(1, Ordering::SeqCst);
                         self.sessions_revoked_by_refusal
                             .store(false, Ordering::Release);
                         self.sessions_recovered_notify.notify_waiters();
@@ -4473,8 +5138,46 @@ pub static ErrInfoSchemaChanged: std::sync::LazyLock<Error> = std::sync::LazyLoc
 });
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn mock_test_domain() -> Arc<Domain> {
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+
+        struct StubStore;
+        impl Storage for StubStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                unimplemented!("read-only test store must never open a write transaction")
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!()
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!()
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "stub".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                unimplemented!()
+            }
+            fn name(&self) -> String {
+                "stub".to_owned()
+            }
+            fn describe(&self) -> String {
+                "stub".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+        }
+
+        Arc::new(new_domain(Arc::new(StubStore)))
+    }
 
     #[test]
     fn divide_into_batches() {
@@ -4515,41 +5218,7 @@ mod tests {
 
     #[test]
     fn privilege_handle_and_conn_id_hooks() {
-        use tidb_kv::kv::{Client, KvFuture, Snapshot, Transaction, TxnOption};
-        use tidb_kv::version::Version;
-
-        struct StubStore;
-        impl Storage for StubStore {
-            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
-                unimplemented!()
-            }
-            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
-                unimplemented!()
-            }
-            fn get_client(&self) -> Arc<dyn Client> {
-                unimplemented!()
-            }
-            fn close(&self) -> Result<(), Error> {
-                Ok(())
-            }
-            fn uuid(&self) -> String {
-                "stub".to_owned()
-            }
-            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
-                unimplemented!()
-            }
-            fn name(&self) -> String {
-                "stub".to_owned()
-            }
-            fn describe(&self) -> String {
-                "stub".to_owned()
-            }
-            fn get_min_safe_ts(&self, _: &str) -> u64 {
-                0
-            }
-        }
-
-        let dom = new_domain(Arc::new(StubStore));
+        let dom = mock_test_domain();
         assert!(dom.privilege_handle().is_none());
         let handle = Arc::new(tidb_privilege::Handle::new(
             tidb_privilege::MySQLPrivilege::new(),
@@ -4575,5 +5244,107 @@ mod tests {
         assert_eq!(dom.next_conn_id(), 101);
         dom.release_conn_id(100);
         assert_eq!(*released.lock(), vec![100]);
+    }
+
+    #[test]
+    fn sys_processes_watchdogs_and_client_accessors() {
+        struct FakeProc {
+            conn_id: AtomicU64,
+            killed: AtomicBool,
+            resets: AtomicU32,
+        }
+        impl TrackProc for FakeProc {
+            fn show_process(&self) -> Option<Arc<tidb_sessionctx::session_mgr::ProcessInfo>> {
+                Some(Arc::new(tidb_sessionctx::session_mgr::ProcessInfo {
+                    id: self.conn_id.load(Ordering::SeqCst),
+                    ..Default::default()
+                }))
+            }
+            fn set_connection_id(&self, id: u64) {
+                self.conn_id.store(id, Ordering::SeqCst);
+            }
+            fn reset_kill_signal(&self) {
+                self.killed.store(false, Ordering::SeqCst);
+                self.resets.fetch_add(1, Ordering::SeqCst);
+            }
+            fn kill_query(&self) {
+                self.killed.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dom = mock_test_domain();
+        let tracker = dom.sys_proc_tracker();
+        let p1 = Arc::new(FakeProc {
+            conn_id: AtomicU64::new(0),
+            killed: AtomicBool::new(true),
+            resets: AtomicU32::new(0),
+        });
+        let p2 = Arc::new(FakeProc {
+            conn_id: AtomicU64::new(0),
+            killed: AtomicBool::new(false),
+            resets: AtomicU32::new(0),
+        });
+
+        tracker
+            .track(7, Arc::clone(&p1) as Arc<dyn TrackProc>)
+            .unwrap();
+        assert_eq!(p1.conn_id.load(Ordering::SeqCst), 7);
+        assert!(!p1.killed.load(Ordering::SeqCst));
+        // Duplicate ID with a different proc fails; same proc is idempotent.
+        assert!(
+            tracker
+                .track(7, Arc::clone(&p2) as Arc<dyn TrackProc>)
+                .is_err()
+        );
+        tracker
+            .track(7, Arc::clone(&p1) as Arc<dyn TrackProc>)
+            .unwrap();
+
+        let list = tracker.get_sys_process_list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list.get(&7).unwrap().id, 7);
+
+        tracker.kill_sys_process(7);
+        assert!(p1.killed.load(Ordering::SeqCst));
+
+        tracker.untrack(7);
+        assert_eq!(p1.conn_id.load(Ordering::SeqCst), 0);
+        assert!(!p1.killed.load(Ordering::SeqCst));
+        assert!(tracker.get_sys_process_list().is_empty());
+
+        // Watchdog handle slots.
+        assert!(dom.expensive_query_handle().is_none());
+        assert!(dom.memory_usage_alarm_handle().is_none());
+        assert!(dom.server_memory_limit_handle().is_none());
+        dom.set_expensive_query_handle(Arc::new("eq"));
+        dom.set_memory_usage_alarm_handle(Arc::new("mua"));
+        dom.set_server_memory_limit_handle(Arc::new("sml"));
+        assert_eq!(
+            *dom.expensive_query_handle()
+                .unwrap()
+                .downcast::<&str>()
+                .unwrap(),
+            "eq"
+        );
+        assert_eq!(
+            *dom.memory_usage_alarm_handle()
+                .unwrap()
+                .downcast::<&str>()
+                .unwrap(),
+            "mua"
+        );
+        assert_eq!(
+            *dom.server_memory_limit_handle()
+                .unwrap()
+                .downcast::<&str>()
+                .unwrap(),
+            "sml"
+        );
+
+        // Client accessors return None on stub store without etcd/PD.
+        assert!(dom.etcd_client().is_none());
+        assert!(dom.get_etcd_client().is_none());
+        assert!(dom.get_pd_client().is_none());
+        assert!(dom.get_pd_http_client().is_none());
     }
 }

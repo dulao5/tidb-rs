@@ -2786,48 +2786,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "poc-domain"
-version = "0.0.0"
-dependencies = [
- "bytes",
- "etcd-client",
- "futures",
- "http-body-util",
- "hyper",
- "hyper-util",
- "parking_lot 0.12.5",
- "poc-executor",
- "poc-kv",
- "prost",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tidb-base",
- "tidb-codec",
- "tidb-distsql",
- "tidb-domain",
- "tidb-infoschema",
- "tidb-kv",
- "tidb-memory",
- "tidb-meta",
- "tidb-metrics",
- "tidb-model",
- "tidb-mysql-protocol",
- "tidb-parser",
- "tidb-privilege",
- "tidb-runtime",
- "tidb-sessionctx",
- "tidb-sql",
- "tidb-store",
- "tidb-systable",
- "tidb-tablecodec",
- "tidb-types",
- "tikv-client",
- "tokio",
- "uuid 1.28.0",
-]
-
-[[package]]
 name = "poc-executor"
 version = "0.0.0"
 dependencies = [
@@ -2870,7 +2828,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "log_wrappers",
- "poc-domain",
  "poc-kv",
  "poc-session",
  "prost",
@@ -2916,7 +2873,6 @@ dependencies = [
  "etcd-client",
  "futures",
  "parking_lot 0.12.5",
- "poc-domain",
  "poc-executor",
  "poc-kv",
  "sha1 0.10.7",
@@ -4206,9 +4162,14 @@ name = "tidb-domain"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "etcd-client",
  "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "parking_lot 0.12.5",
+ "prost",
  "protobuf",
  "regex",
  "serde",
@@ -4231,6 +4192,7 @@ dependencies = [
  "tidb-systable",
  "tidb-tablecodec",
  "tidb-types",
+ "tikv-client",
  "tipb",
  "tokio",
  "tokio-util",

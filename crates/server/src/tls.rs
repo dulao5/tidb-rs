@@ -541,7 +541,7 @@ pub fn init_jwks_reload(
 ///
 /// Read-only nodes only need `cert_path` configured (no private key required); when `cert_path` is
 /// empty, this is a no-op and `tidb_session_token` remains fail-closed (`1045`).
-// glue: Go Domain.LoadSigningCertLoop control-plane reload wiring
+// go: pkg/domain/domain.go Domain.LoadSigningCertLoop L2 (control-plane signing cert reload loop on explicit runtime handle)
 pub fn init_session_token_cert_reload(
     runtime: &tokio::runtime::Handle,
     cancel: CancellationToken,

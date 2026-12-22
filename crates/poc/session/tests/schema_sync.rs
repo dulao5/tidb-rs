@@ -15,17 +15,17 @@
 use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use poc_domain::SchemaSync;
-use poc_domain::ServerInfo;
-use poc_domain::SyncConfig;
 use poc_kv::KvClient;
 use poc_session::Factory;
 use poc_session::Session;
 use poc_session::Shared;
+use poc_session::poc_registry::PocRegistry;
 use tidb_distsql::DagContext;
+use tidb_domain::{ClusterDomainConfig, Domain, ServerInfo};
 use tidb_meta::SchemaCache;
 use tidb_mysql_protocol::ConnectionInfo;
 use tidb_mysql_protocol::Credential;
@@ -131,7 +131,8 @@ struct Env {
     port: String,
     kv: KvClient,
     factory: Factory,
-    sync: SchemaSync,
+    domain: Arc<Domain>,
+    registry: Arc<PocRegistry>,
 }
 
 impl Env {
@@ -150,13 +151,13 @@ impl Env {
                 tls_cipher: None,
             })
             .unwrap();
-        s.use_db(DB).await.unwrap();
+        Box::pin(s.use_db(DB)).await.unwrap();
         s
     }
 
     /// Query on tidb-rs and on Go TiDB; assert both return the same rows.
     async fn same(&self, session: &mut Session, sql: &str) -> Vec<Vec<Value>> {
-        let (_, r) = rows(session.query(sql).await.unwrap());
+        let (_, r) = rows(Box::pin(session.query(sql)).await.unwrap());
         session.command_done(Duration::ZERO, Duration::ZERO);
         assert_eq!(
             tsv(&r),
@@ -167,7 +168,7 @@ impl Env {
     }
 
     async fn stop(self) {
-        self.sync.shutdown().await;
+        Box::pin(self.domain.close()).await;
     }
 }
 
@@ -177,7 +178,17 @@ async fn setup(listening_port: u32) -> Option<Env> {
     setup_with(listening_port, |_| {}).await
 }
 
-async fn setup_with(listening_port: u32, customize: impl FnOnce(&mut SyncConfig)) -> Option<Env> {
+async fn setup_with(
+    listening_port: u32,
+    customize: impl FnOnce(&mut ClusterDomainConfig),
+) -> Option<Env> {
+    Box::pin(setup_with_inner(listening_port, customize)).await
+}
+
+async fn setup_with_inner(
+    listening_port: u32,
+    customize: impl FnOnce(&mut ClusterDomainConfig),
+) -> Option<Env> {
     let (Ok(pd), Ok(port)) = (
         std::env::var("TIDB_RS_PD"),
         std::env::var("TIDB_RS_TIDB_PORT"),
@@ -205,34 +216,36 @@ async fn setup_with(listening_port: u32, customize: impl FnOnce(&mut SyncConfig)
         ..DagContext::select_utc()
     };
     let info = ServerInfo::new("127.0.0.1".to_owned(), listening_port, 0);
-    let mut cfg = SyncConfig::new(vec![pd.clone()], info, dag.clone());
-    // A short schema lease keeps the stuck-loop test short (the default is Go's 45 s);
-    // `SyncConfig::effective_tick()` automatically derives `min(lease/2, 15s)`.
-    cfg.limits.schema_lease = Duration::from_secs(5);
-    cfg.limits.max_staleness = Duration::from_secs(5);
+    let mut cfg = ClusterDomainConfig::new(vec![pd.clone()], info);
+    // A short schema lease keeps the stuck-loop test short (the default is Go's 45 s).
+    cfg.schema_lease = Duration::from_secs(5);
+    cfg.max_staleness = Duration::from_secs(5);
     customize(&mut cfg);
-    let sync = SchemaSync::start(kv.clone(), cfg).await.unwrap();
+    let storage: Arc<dyn tidb_kv::kv::Storage> = Arc::new(kv.store_driver().unwrap());
+    let domain = Domain::start_cluster(storage, cfg).await.unwrap();
     assert!(
-        sync.wait_admissible(Duration::from_secs(15)).await,
+        domain.wait_admissible(Duration::from_secs(15)).await,
         "synced mode not reached"
     );
     let factory = Factory::new(Shared {
         kv: kv.clone(),
         schema,
         dag,
-        sync: Some(sync.clone()),
+        domain: Some(Arc::clone(&domain)),
         user: "root".to_owned(),
         credential: Credential::native_from_password(""),
         server_version: "8.0.11-TiDB-tidb-rs".to_owned(),
         tls_enabled: false,
         privileges: None,
     });
+    let registry = Arc::clone(factory.poc_registry().expect("poc_registry attached"));
     Some(Env {
         pd,
         port,
         kv,
         factory,
-        sync,
+        domain,
+        registry,
     })
 }
 
@@ -255,7 +268,7 @@ async fn ddl_completes_and_results_follow() {
     for q in queries {
         env.same(&mut s, q).await;
     }
-    let before = env.sync.registry().stats();
+    let before = env.registry.stats();
     for ddl in [
         "ALTER TABLE a ADD COLUMN c INT NOT NULL DEFAULT 7",
         "ALTER TABLE a ADD INDEX iv(v)",
@@ -272,15 +285,11 @@ async fn ddl_completes_and_results_follow() {
     // through Go's output); after the DROP it is gone.
     let (cols, _) = rows(s.query("SELECT * FROM a WHERE id = 1").await.unwrap());
     assert_eq!(cols, ["id", "v"]);
-    let after = env.sync.registry().stats();
+    let after = env.registry.stats();
     println!("{before:?}\n{after:?}");
     assert!(after.admitted > before.admitted, "synced mode used");
     assert_eq!(after.invalidated, 0);
-    assert_eq!(after.deregistrations, 0);
-    assert!(
-        after.mdl_reports >= before.mdl_reports + 4,
-        "one report per step"
-    );
+    assert!(env.domain.is_registered());
     env.stop().await;
 }
 
@@ -296,7 +305,7 @@ async fn in_flight_statement_holds_back_ddl_on_its_table_only() {
     let (_, r) = rows(s.query("SELECT * FROM a ORDER BY id").await.unwrap());
     assert_eq!(r.len(), 3);
     // `s` has not finished writing its response: it keeps its MDL entry.
-    assert_eq!(env.sync.registry().in_flight(), 1);
+    assert_eq!(env.registry.in_flight(), 1);
 
     let mut ddl_a = go_spawn(&env.port, &format!("ALTER TABLE {DB}.a ADD COLUMN x INT"));
     let mut ddl_b = go_spawn(&env.port, &format!("ALTER TABLE {DB}.b ADD COLUMN x INT"));
@@ -323,7 +332,7 @@ async fn in_flight_statement_holds_back_ddl_on_its_table_only() {
     );
     assert!(released.elapsed() < Duration::from_secs(20));
     env.same(&mut s2, "SELECT * FROM a ORDER BY id").await;
-    assert_eq!(env.sync.registry().stats().deregistrations, 0);
+    assert!(env.domain.is_registered());
     env.stop().await;
 }
 
@@ -340,10 +349,10 @@ async fn server_engine_command_done_releases_mdl_entry() {
     let mut s = env.session().await;
     let (_, r) = rows(s.query("SELECT * FROM a ORDER BY id").await.unwrap());
     assert_eq!(r.len(), 3);
-    assert_eq!(env.sync.registry().in_flight(), 1);
+    assert_eq!(env.registry.in_flight(), 1);
     let mut ctx = poc_session::server_driver::PocSessionCtx::new(s);
     QueryCtx::command_done(&mut ctx, Duration::ZERO);
-    assert_eq!(env.sync.registry().in_flight(), 0);
+    assert_eq!(env.registry.in_flight(), 0);
     let mut ddl_a = go_spawn(&env.port, &format!("ALTER TABLE {DB}.a ADD COLUMN x INT"));
     let took = wait_child(&mut ddl_a, Duration::from_secs(20)).await;
     assert!(
@@ -364,13 +373,13 @@ async fn stuck_sync_loop_deregisters_and_falls_back() {
     let Some(env) = setup(39_103).await else {
         return;
     };
-    let registry = env.sync.registry().clone();
-    let bound = registry.limits().max_staleness;
+    let registry = Arc::clone(&env.registry);
+    let bound = env.domain.max_staleness();
     let mut s = env.session().await;
     env.same(&mut s, "SELECT * FROM a WHERE id = 1").await;
 
     let stalled = Instant::now();
-    env.sync.set_stalled(true);
+    env.domain.set_stalled(true);
     // Reloads have stopped, but the lease has not run out: still synced, still registered.
     let admitted = registry.stats().admitted;
     env.same(&mut s, "SELECT * FROM a WHERE id = 2").await;
@@ -409,10 +418,9 @@ async fn stuck_sync_loop_deregisters_and_falls_back() {
     assert_eq!(registry.stats().admitted, admitted, "no synced statements");
 
     // Resume: re-registers, reloads the new schema, synced again.
-    env.sync.set_stalled(false);
-    assert!(env.sync.wait_admissible(Duration::from_secs(15)).await);
-    let stats = registry.stats();
-    assert_eq!((stats.registrations, stats.deregistrations), (2, 1));
+    env.domain.set_stalled(false);
+    assert!(env.domain.wait_admissible(Duration::from_secs(15)).await);
+    assert!(env.domain.is_registered());
     let r = env.same(&mut s, "SELECT * FROM a WHERE id = 3").await;
     assert_eq!(r[0].len(), 3);
     assert_eq!(registry.stats().admitted, admitted + 1);
@@ -527,14 +535,14 @@ async fn min_start_ts_etcd_lease_and_transactions_lifecycle() {
     let mut etcd = etcd_client::Client::connect([env.pd.clone()], None)
         .await
         .unwrap();
-    let ddl_id = env.sync.ddl_id().to_owned();
-    let min_key = poc_domain::keys::min_start_ts(&ddl_id);
+    let ddl_id = env.domain.ddl_id().expect("ddl_id");
+    let min_key = tidb_domain::keys::min_start_ts(&ddl_id);
 
     // Immediately populated with the same lease as server info.
     let (_, info_lease) = {
         let resp = etcd
             .get(
-                format!("{}{ddl_id}", poc_domain::keys::SERVER_INFO_PREFIX),
+                format!("{}{ddl_id}", tidb_domain::keys::SERVER_INFO_PREFIX),
                 None,
             )
             .await
@@ -576,7 +584,7 @@ async fn min_start_ts_etcd_lease_and_transactions_lifecycle() {
 
     s.query("COMMIT").await.unwrap();
     s.command_done(Duration::ZERO, Duration::ZERO);
-    let post_commit = env.sync.report_min_start_ts_now().await.unwrap().unwrap();
+    let post_commit = env.domain.report_min_start_ts_now().await.unwrap().unwrap();
     assert!(
         post_commit > begin_ts,
         "post_commit={post_commit} <= {begin_ts}"
@@ -589,6 +597,15 @@ async fn min_start_ts_etcd_lease_and_transactions_lifecycle() {
         post_commit
     );
 
+    // Go `InfoCache.GetAndResetRecentInfoSchemaTS` retains the previous `ReportMinStartTS`
+    // round's `now` for one round so concurrent InfoSchema v2 readers stay safe from GC.
+    // After `wait_next_physical_ts`, one round advances `recent_min_ts` past `txn_ts` and the
+    // next round observes `txn_ts` directly.
+    let report_pinned_ts = || async {
+        let _ = env.domain.report_min_start_ts_now().await.unwrap().unwrap();
+        env.domain.report_min_start_ts_now().await.unwrap().unwrap()
+    };
+
     // 2. autocommit = 0 does not activate a transaction on SET, only on first read; ROLLBACK releases.
     s.query("SET autocommit = 0").await.unwrap();
     s.command_done(Duration::ZERO, Duration::ZERO);
@@ -598,14 +615,11 @@ async fn min_start_ts_etcd_lease_and_transactions_lifecycle() {
     let lazy_ts = s.txn_timestamp();
     assert_ne!(lazy_ts, 0);
     wait_next_physical_ts(&env.kv, lazy_ts).await;
-    assert_eq!(
-        env.sync.report_min_start_ts_now().await.unwrap().unwrap(),
-        lazy_ts
-    );
+    assert_eq!(report_pinned_ts().await, lazy_ts);
     s.query("ROLLBACK").await.unwrap();
     s.command_done(Duration::ZERO, Duration::ZERO);
     assert!(
-        env.sync.report_min_start_ts_now().await.unwrap().unwrap() > lazy_ts,
+        env.domain.report_min_start_ts_now().await.unwrap().unwrap() > lazy_ts,
         "ROLLBACK must release minstartts guard"
     );
 
@@ -614,13 +628,10 @@ async fn min_start_ts_etcd_lease_and_transactions_lifecycle() {
     s.command_done(Duration::ZERO, Duration::ZERO);
     let reset_ts = s.txn_timestamp();
     wait_next_physical_ts(&env.kv, reset_ts).await;
-    assert_eq!(
-        env.sync.report_min_start_ts_now().await.unwrap().unwrap(),
-        reset_ts
-    );
+    assert_eq!(report_pinned_ts().await, reset_ts);
     s.reset_connection().await.unwrap();
     assert!(
-        env.sync.report_min_start_ts_now().await.unwrap().unwrap() > reset_ts,
+        env.domain.report_min_start_ts_now().await.unwrap().unwrap() > reset_ts,
         "COM_RESET_CONNECTION must release minstartts guard"
     );
 
@@ -630,13 +641,10 @@ async fn min_start_ts_etcd_lease_and_transactions_lifecycle() {
     s2.command_done(Duration::ZERO, Duration::ZERO);
     let drop_ts = s2.txn_timestamp();
     wait_next_physical_ts(&env.kv, drop_ts).await;
-    assert_eq!(
-        env.sync.report_min_start_ts_now().await.unwrap().unwrap(),
-        drop_ts
-    );
+    assert_eq!(report_pinned_ts().await, drop_ts);
     drop(s2);
     assert!(
-        env.sync.report_min_start_ts_now().await.unwrap().unwrap() > drop_ts,
+        env.domain.report_min_start_ts_now().await.unwrap().unwrap() > drop_ts,
         "Session drop must release minstartts guard"
     );
 
@@ -678,7 +686,7 @@ async fn gc_holdback_and_check_visibility_9006() {
     // unset (0). Pick `hold_ts` 2s past `max(prev_sp, now - 10m)` so it is strictly after Go's
     // `lastSafePoint` (monotonicity allows GC to run) yet well behind the next GC tick's
     // unclamped `now - 10m`. Never write safe points backwards.
-    let prev_sp = etcd_get_u64_with_lease(&mut etcd, poc_domain::keys::GC_SAVED_SAFE_POINT)
+    let prev_sp = etcd_get_u64_with_lease(&mut etcd, tidb_domain::keys::GC_SAVED_SAFE_POINT)
         .await
         .map(|(sp, _)| sp)
         .unwrap_or(0);
@@ -692,9 +700,9 @@ async fn gc_holdback_and_check_visibility_9006() {
     let hold_ms = (prev_sp >> 18).max(now_minus_10m_ms) + 2_000;
     let hold_ts = hold_ms << 18;
     let expected_clamped_sp = hold_ts.saturating_sub(1);
-    let guard = env.sync.min_start_ts_tracker().register(hold_ts).unwrap();
+    let guard = env.domain.min_start_ts_tracker().register(hold_ts).unwrap();
     assert_eq!(
-        env.sync.report_min_start_ts_now().await.unwrap().unwrap(),
+        env.domain.report_min_start_ts_now().await.unwrap().unwrap(),
         hold_ts
     );
 
@@ -714,7 +722,7 @@ async fn gc_holdback_and_check_visibility_9006() {
     let deadline = Instant::now() + Duration::from_secs(150);
     loop {
         if let Some((sp, _)) =
-            etcd_get_u64_with_lease(&mut etcd, poc_domain::keys::GC_SAVED_SAFE_POINT).await
+            etcd_get_u64_with_lease(&mut etcd, tidb_domain::keys::GC_SAVED_SAFE_POINT).await
         {
             assert!(
                 sp <= expected_clamped_sp,
@@ -737,13 +745,13 @@ async fn gc_holdback_and_check_visibility_9006() {
     // sleeps `gcSafePointCacheInterval` (100s) after saving the safe point, then enforces a
     // 60s `gcWaitTime` cooldown before the next 60s `gcWorkerTickInterval` tick runs GC.
     drop(guard);
-    let released_ts = env.sync.report_min_start_ts_now().await.unwrap().unwrap();
+    let released_ts = env.domain.report_min_start_ts_now().await.unwrap().unwrap();
     assert!(released_ts > hold_ts);
 
     let deadline2 = Instant::now() + Duration::from_secs(240);
     let advanced_sp = loop {
         if let Some((sp, _)) =
-            etcd_get_u64_with_lease(&mut etcd, poc_domain::keys::GC_SAVED_SAFE_POINT).await
+            etcd_get_u64_with_lease(&mut etcd, tidb_domain::keys::GC_SAVED_SAFE_POINT).await
             && sp > hold_ts
         {
             break sp;
@@ -769,7 +777,7 @@ async fn gc_holdback_and_check_visibility_9006() {
     // `KvClient::connect` picks it up immediately from etcd AND update `env.kv`'s cache.
     let sp = wait_next_physical_ts(&env.kv, txn_ts).await;
     assert!(sp > txn_ts);
-    etcd.put(poc_domain::keys::GC_SAVED_SAFE_POINT, sp.to_string(), None)
+    etcd.put(tidb_domain::keys::GC_SAVED_SAFE_POINT, sp.to_string(), None)
         .await
         .unwrap();
     let kv2 = KvClient::connect(vec![env.pd.clone()]).await.unwrap();

@@ -748,6 +748,16 @@ pub struct PdHttpHelperClient<'a> {
 }
 
 impl<'a> PdHttpHelperClient<'a> {
+    /// Constructs a [`PdHttpHelperClient`] directly from a [`DiagStorage`] reference.
+    // glue: direct PdHttpHelperClient constructor for Domain::get_pd_http_client
+    pub fn from_diag(diag: &'a dyn DiagStorage) -> Self {
+        Self {
+            diag,
+            caller_id: "tidb-store-helper",
+            timeout: DEFAULT_PD_HTTP_TIMEOUT,
+        }
+    }
+
     // glue: shared GET + JSON decode helper for PD HTTP diagnostic endpoints
     async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
         let headers = [("X-Caller-ID", self.caller_id)];

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Mixed-cluster checks of the SET GLOBAL writer (D05.2 spec §6.6, block D06.7): Go TiDB and
-# tidb-systable (crates/poc/domain/examples/systable_cli.rs) write mysql.global_variables /
+# tidb-systable (crates/domain/examples/systable_cli.rs) write mysql.global_variables /
 # mysql.tidb of one playground. Start one first, e.g.
 #   scripts/playground.sh start -t maya-pc3 -o 27000
 #   scripts/systable-mixed.sh 127.0.0.1:29379 31000
@@ -8,8 +8,8 @@ set -euo pipefail
 pd=${1:?pd host:port}
 port=${2:?Go TiDB port}
 "$(cd "$(dirname "$0")/.." && pwd)/tools/tikv-patched.sh" --check-pd "$pd" >/dev/null
-cargo build -q -p poc-domain --example systable_cli
-C=target/debug/examples/systable_cli
+cargo build -q -p tidb-domain --features etcd --example systable_cli
+C="${CARGO_TARGET_DIR:-target}/debug/examples/systable_cli"
 m() { mysql -h 127.0.0.1 -P "$port" -u root -N -e "$1"; }
 fail() { echo "FAIL: $*"; exit 1; }
 raw() { $C "$pd" raw "$1" "$2"; }

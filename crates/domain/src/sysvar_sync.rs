@@ -1,3 +1,5 @@
+//! go-file: pkg/domain/sysvar_cache.go
+//!
 //! The read-only node's driver of the domain's sysvar cache (D06.5 spec §8, #521; Go:
 //! `Domain.LoadSysVarCacheLoop`, `rebuildSysVarCache`, `fetchTableValues`).
 //!

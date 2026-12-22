@@ -56,7 +56,7 @@ struct FakePoc {
     last_run: Option<Lowered>,
     /// The schema sync's registry: when set, the schema version is the real PoC's
     /// computation over it, and `schema_version` is ignored.
-    registry: Option<Arc<poc_domain::Registry>>,
+    registry: Option<Arc<crate::poc_registry::PocRegistry>>,
     /// The plan-cache decisions handed over at PREPARE (#512), by statement id.
     cacheability: HashMap<u32, crate::plan_cache::PrepareCacheability>,
     /// How often the router cleared the PoC's warnings.
@@ -102,7 +102,7 @@ impl FakePoc {
 impl PocEngine for FakePoc {
     fn admissible_schema_version(&self) -> Option<i64> {
         match &self.registry {
-            Some(r) => crate::router_schema_version(Some(r), std::time::Instant::now()),
+            Some(r) => crate::router_schema_version(Some(r)),
             None => self.schema_version,
         }
     }
@@ -1266,7 +1266,7 @@ fn step0_schema_versions_must_be_equal() {
 #[test]
 fn step0_unadmissible_schema_lease_goes_to_the_poc() {
     let mut p = poc();
-    p.registry = Some(poc_domain::Registry::new(poc_domain::Limits::default()));
+    p.registry = Some(crate::poc_registry::PocRegistry::new_detached());
     let (mut r, script) = scripted(NewStackMode::Strict, &p);
     script.lock().unwrap().version = Some(1);
     assert_eq!(
@@ -4117,14 +4117,17 @@ fn runtime_kill_oom_runaway_never_fallback_and_restore_preserves_kill() {
 }
 
 #[test]
-fn kill_stmt_routes_to_poc_even_in_strict_mode() {
+fn kill_stmt_routes_to_new_stack() {
     for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
         let mut p = poc();
         let (mut r, script) = scripted(mode, &p);
-        // FakePoc returns 1235 for unimplemented `_` arm, proving Router sent KILL to Poc.
-        let err = block_on(r.query(&mut p, "KILL QUERY 42")).unwrap_err();
-        assert_eq!(err.code, 1235);
-        assert!(script.lock().unwrap().log.is_empty());
+        script.lock().unwrap().answer = Some(Answer::Rows);
+        let res = block_on(r.query(&mut p, "KILL QUERY 42"));
+        assert!(
+            res.is_ok(),
+            "KILL must route to new stack in {mode:?}: {res:?}"
+        );
+        assert!(!script.lock().unwrap().log.is_empty());
     }
 }
 
@@ -5359,8 +5362,8 @@ fn i1_strict_mode_skips_checkpoint_and_stays_clean_after_blocked() {
 /// `StmtType` metrics for prepared `BEGIN`/`COMMIT`/`ROLLBACK`, and `SERVER_STATUS_IN_TRANS`.
 #[test]
 fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
-    use poc_domain::MinStartTsTracker;
     use tidb_base::mysql::ServerStatusInTrans;
+    use tidb_domain::MinStartTsTracker;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -6294,12 +6297,21 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         };
         assert_eq!(w_rs.columns[0].name, "Level");
 
-        // SHOW VARIABLES is also kept off the new stack (Reason::Kind -> PoC).
-        let err_vars = block_on(r.query(&mut p, "SHOW VARIABLES")).unwrap_err();
-        assert!(
-            !err_vars.message.contains("blocked-by:"),
-            "SHOW VARIABLES must route to PoC rather than hitting blocked-by:D12.12 in Strict mode: {err_vars:?}"
-        );
+        // SHOW [GLOBAL|SESSION] VARIABLES routes to the new stack (`ShowExec::fetch_show_variables`).
+        for sql in [
+            "SHOW VARIABLES",
+            "SHOW GLOBAL VARIABLES LIKE 'tidb_cost_model_version'",
+            "SHOW SESSION VARIABLES WHERE Variable_name = 'tidb_max_chunk_size'",
+        ] {
+            let res = block_on(r.query(&mut p, sql));
+            let Ok(Response::Encoded(rs)) = res else {
+                panic!("expected new-stack encoded response for `{sql}`, got {res:?}");
+            };
+            assert!(
+                !rs.rows.is_empty(),
+                "`{sql}` must return variables from the new stack"
+            );
+        }
 
         // Unported SHOW variant + build-time blocked SHOW CREATE TABLE / SHOW TABLE NEXT_ROW_ID /
         // SHOW COLUMNS / DESC dependencies (AUTO_ID_CACHE=1 SinglePointAlloc D06.2, TIMESTAMP
@@ -9288,14 +9300,32 @@ fn set1_a_value_the_poc_cannot_honour_guards_the_poc() {
     p.values.current_db = Some("test".into());
     p.show_warnings_enabled = true;
     let mut r = real(NewStackMode::Fallback, &p);
+    // Prepare a PoC-only statement (`SHOW VARIABLES` with allow_params=true -> Owner::Poc).
+    block_on(r.prepare(&mut p, 78, "SHOW VARIABLES")).unwrap();
     block_on(r.query(&mut p, "SET NAMES gbk")).unwrap();
     assert_eq!(get(&mut r, "character_set_client"), "gbk");
-    // The new stack blocks POINT on the stand-in store: the fallback is refused.
+    // 1. New-stack Blocked (POINT on stand-in store): fail closed with try_new's real Blocked
+    //    error rather than falling back to PoC or masking it as `D06.5` (D06.5 §8.4.3).
     let e = block_on(r.query(&mut p, POINT)).unwrap_err();
     assert_eq!(e.code, 1235);
-    assert!(e.message.contains("D06.5"), "{}", e.message);
-    assert!(e.message.contains("character_set_"), "{}", e.message);
+    assert!(!e.message.contains("D06.5"), "{}", e.message);
+    assert!(e.message.contains("blocked-by:"), "{}", e.message);
     assert!(!p.log.iter().any(|l| l == "run select"), "{:?}", p.log);
+    // 2. PoC-owned prepared statement (and PoC-routed query): fail closed with the exact locked
+    //    non-`D06.5` message naming the unfit variable.
+    let e_poc = block_on(r.execute(&mut p, 78, vec![])).unwrap_err();
+    assert_eq!(e_poc.code, 1235);
+    assert!(!e_poc.message.contains("blocked-by:"), "{}", e_poc.message);
+    assert!(
+        e_poc.message.contains("has a value the PoC cannot honour"),
+        "{}",
+        e_poc.message
+    );
+    assert!(
+        e_poc.message.contains("character_set_"),
+        "{}",
+        e_poc.message
+    );
     assert!(block_on(r.query(&mut p, "SHOW WARNINGS")).is_ok());
     block_on(r.query(&mut p, "SET NAMES utf8mb4")).unwrap();
     assert_eq!(p.values.charset, "utf8mb4");
@@ -9487,51 +9517,88 @@ fn admin_show_routes_to_new_stack_and_non_show_stays_on_poc() {
     }
 }
 
-/// SET2 (`specs/D12.12-set` §3.4): all remaining session-scoped system variables run on the new
-/// stack; any unsynced non-noop variable whose value differs from its compile-time default guards
-/// both COM_QUERY fallback and COM_STMT_EXECUTE on PoC-prepared statements with `1235
-/// blocked-by:D06.5`, while `SET` and `SHOW WARNINGS` continue to run, and setting the variable
-/// back to its default (or `DEFAULT`) lifts the guard automatically.
+/// SET2 (`specs/D12.12-set` §3.4, `specs/D06.5-domain` §8.4): all remaining session-scoped
+/// system variables run on the new stack; any unsynced non-noop variable whose value differs
+/// from its compile-time default prevents silent PoC fallback:
+/// - statements that hit a real new-stack `Blocked(<owner>, <what>)` return that real `1235`
+///   directly (never `blocked-by:D06.5`);
+/// - statements stopped by precheck or PoC-owned prepared statements return the exact locked
+///   non-`D06.5` `1235` message naming the variable;
+/// - `SHOW [GLOBAL|SESSION] VARIABLES`, `KILL`, `SET`, and `SHOW WARNINGS` continue to run;
+/// - setting the variable back to its default (or `DEFAULT`) lifts the guard automatically.
 #[test]
 fn set2_unsynced_session_vars_run_on_new_stack_and_guard_poc_fallback() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
     let mut p = poc();
     p.values.current_db = Some("test".into());
     p.show_warnings_enabled = true;
     let mut r = real(NewStackMode::Fallback, &p);
 
-    // Prepare a statement that falls back to PoC on the stand-in store (`Owner::Both`).
-    block_on(r.prepare(&mut p, 77, POINT)).unwrap();
+    // Prepare both an `Owner::Both` statement (`POINT`) and a PoC-owned statement (`SHOW VARIABLES`).
+    rt.block_on(r.prepare(&mut p, 77, POINT)).unwrap();
     if let Some(Owner::Both { columns, .. }) = r.owner(77).cloned() {
         p.columns = columns;
     }
+    rt.block_on(r.prepare(&mut p, 78, "SHOW VARIABLES"))
+        .unwrap();
 
     // Unsynced session variables execute on the new stack (not PoC).
-    block_on(r.query(&mut p, "SET tidb_max_chunk_size = 64")).unwrap();
+    rt.block_on(r.query(&mut p, "SET tidb_max_chunk_size = 64"))
+        .unwrap();
     assert_eq!(r.last_stmt().engine, Engine::New);
     assert_eq!(get(&mut r, "tidb_max_chunk_size"), "64");
     assert!(!p.log.iter().any(|l| l == "run set"), "{:?}", p.log);
 
-    // COM_QUERY fallback to PoC is refused with 1235 naming the non-default variable.
-    let e = block_on(r.query(&mut p, POINT)).unwrap_err();
+    // SHOW VARIABLES runs directly on the new stack and reflects the updated session value.
+    let show_res = rt
+        .block_on(r.query(&mut p, "SHOW VARIABLES LIKE 'tidb_max_chunk_size'"))
+        .unwrap();
+    let (_, show_rows) = decode_encoded_rows(show_res);
+    assert_eq!(
+        show_rows,
+        vec![vec![
+            Some("tidb_max_chunk_size".to_owned()),
+            Some("64".to_owned()),
+        ]]
+    );
+
+    // COM_QUERY blocked inside try_new returns the real Blocked error directly (no PoC fallback,
+    // no `blocked-by:D06.5`).
+    let e = rt.block_on(r.query(&mut p, POINT)).unwrap_err();
     assert_eq!(e.code, 1235);
-    assert!(e.message.contains("D06.5"), "{}", e.message);
-    assert!(e.message.contains("tidb_max_chunk_size"), "{}", e.message);
+    assert!(!e.message.contains("D06.5"), "{}", e.message);
+    assert!(e.message.contains("blocked-by:"), "{}", e.message);
     assert!(!p.log.iter().any(|l| l == "run select"), "{:?}", p.log);
 
-    // COM_STMT_EXECUTE fallback to PoC is likewise refused.
-    let e = block_on(r.execute(&mut p, 77, vec![])).unwrap_err();
+    // PoC-owned prepared statement returns the exact locked non-`D06.5` message naming the variable.
+    let e_poc = rt.block_on(r.execute(&mut p, 78, vec![])).unwrap_err();
+    assert_eq!(e_poc.code, 1235);
+    assert_eq!(
+        e_poc.message,
+        "This version of TiDB doesn't yet support 'this statement on the PoC while the session variable 'tidb_max_chunk_size' has a value the PoC cannot honour'"
+    );
+
+    // COM_STMT_EXECUTE on `Owner::Both` likewise refuses PoC fallback and returns the real Blocked
+    // error directly (no `blocked-by:D06.5`).
+    let e = rt.block_on(r.execute(&mut p, 77, vec![])).unwrap_err();
     assert_eq!(e.code, 1235);
-    assert!(e.message.contains("tidb_max_chunk_size"), "{}", e.message);
+    assert!(!e.message.contains("D06.5"), "{}", e.message);
+    assert!(e.message.contains("blocked-by:"), "{}", e.message);
 
     // SHOW WARNINGS still runs while guarded.
-    assert!(block_on(r.query(&mut p, "SHOW WARNINGS")).is_ok());
+    assert!(rt.block_on(r.query(&mut p, "SHOW WARNINGS")).is_ok());
 
     // Setting back to compile-time default lifts the guard immediately.
-    block_on(r.query(&mut p, "SET tidb_max_chunk_size = DEFAULT")).unwrap();
+    rt.block_on(r.query(&mut p, "SET tidb_max_chunk_size = DEFAULT"))
+        .unwrap();
     assert_eq!(get(&mut r, "tidb_max_chunk_size"), "1024");
-    let res = block_on(r.query(&mut p, POINT));
+    let res = rt.block_on(r.query(&mut p, POINT));
     assert_eq!(rows(&res).map(|r| r.0), Some(3));
-    let exec_res = block_on(r.execute(&mut p, 77, vec![]));
+    let exec_res = rt.block_on(r.execute(&mut p, 77, vec![]));
     assert_eq!(
         rows(&exec_res).map(|r| r.0),
         Some(3),
@@ -9539,12 +9606,18 @@ fn set2_unsynced_session_vars_run_on_new_stack_and_guard_poc_fallback() {
     );
 }
 
-/// SET2 (`specs/D12.12-set` §3.4): a non-default cluster global value (e.g. Go TiDB ran
-/// `SET GLOBAL tidb_cost_model_version = 1`) loads into the new session and guards PoC fallback
-/// even without a session `SET`; overriding back to the compile-time default (`2`) lifts the
-/// guard, and `SET ... = DEFAULT` (restoring the non-default global `1`) re-arms it.
+/// SET2 (`specs/D12.12-set` §3.4, `specs/D06.5-domain` §8.4): a non-default cluster global value
+/// (e.g. Go TiDB ran `SET GLOBAL tidb_cost_model_version = 1`) loads into the new session and
+/// guards PoC fallback even without a session `SET`; `SHOW VARIABLES` runs on the new stack;
+/// overriding back to the compile-time default (`2`) lifts the guard, and `SET ... = DEFAULT`
+/// (restoring the non-default global `1`) re-arms it.
 #[test]
 fn set2_non_default_global_value_guards_poc_fallback() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
     let cache = tidb_systable::sysvar_cache::SysVarCache::new();
     cache
         .rebuild(None, &mut || {
@@ -9561,30 +9634,52 @@ fn set2_non_default_global_value_guards_poc_fallback() {
         .set_domain_info_schema(sbtest_info_schema());
     let mut r = Router::new(NewStackMode::Fallback, Box::new(new), &p.values());
     assert_eq!(get(&mut r, "tidb_cost_model_version"), "1");
+    rt.block_on(r.prepare(&mut p, 78, "SHOW VARIABLES"))
+        .unwrap();
 
-    // Fallback refused without any session SET.
-    let e = block_on(r.query(&mut p, POINT)).unwrap_err();
+    // SHOW [GLOBAL|SESSION] VARIABLES runs on the new stack and reflects global `1` even under
+    // `tidb_cost_model_version = 1` (pure metadata SHOW plan does not depend on cost model v1).
+    let show_res = rt
+        .block_on(r.query(&mut p, "SHOW VARIABLES LIKE 'tidb_cost_model_version'"))
+        .expect("SHOW VARIABLES must succeed on new stack");
+    let (_, show_rows) = decode_encoded_rows(show_res);
+    assert_eq!(
+        show_rows,
+        vec![vec![
+            Some("tidb_cost_model_version".to_owned()),
+            Some("1".to_owned()),
+        ]]
+    );
+
+    // Fallback refused without any session SET (try_new Blocked -> real Blocked; PoC-owned -> exact locked 1235).
+    let e = rt.block_on(r.query(&mut p, POINT)).unwrap_err();
     assert_eq!(e.code, 1235);
-    assert!(
-        e.message.contains("tidb_cost_model_version"),
-        "{}",
-        e.message
+    assert!(!e.message.contains("D06.5"), "{}", e.message);
+    assert!(e.message.contains("blocked-by:"), "{}", e.message);
+    let e_poc = rt.block_on(r.execute(&mut p, 78, vec![])).unwrap_err();
+    assert_eq!(
+        e_poc.message,
+        "This version of TiDB doesn't yet support 'this statement on the PoC while the session variable 'tidb_cost_model_version' has a value the PoC cannot honour'"
     );
 
     // Overriding to compile-time default (2) lifts the guard.
-    block_on(r.query(&mut p, "SET tidb_cost_model_version = 2")).unwrap();
-    let res = block_on(r.query(&mut p, POINT));
+    rt.block_on(r.query(&mut p, "SET tidb_cost_model_version = 2"))
+        .unwrap();
+    let res = rt.block_on(r.query(&mut p, POINT));
     assert_eq!(rows(&res).map(|r| r.0), Some(3));
 
     // `SET ... = DEFAULT` restores global value `1`, re-arming the guard.
-    block_on(r.query(&mut p, "SET tidb_cost_model_version = DEFAULT")).unwrap();
+    rt.block_on(r.query(&mut p, "SET tidb_cost_model_version = DEFAULT"))
+        .unwrap();
     assert_eq!(get(&mut r, "tidb_cost_model_version"), "1");
-    let e = block_on(r.query(&mut p, POINT)).unwrap_err();
+    let e = rt.block_on(r.query(&mut p, POINT)).unwrap_err();
     assert_eq!(e.code, 1235);
+    assert!(!e.message.contains("D06.5"), "{}", e.message);
+    let e_poc = rt.block_on(r.execute(&mut p, 78, vec![])).unwrap_err();
     assert!(
-        e.message.contains("tidb_cost_model_version"),
+        e_poc.message.contains("tidb_cost_model_version"),
         "{}",
-        e.message
+        e_poc.message
     );
 }
 
@@ -9628,13 +9723,18 @@ fn set2_tikv_bootstrap_defaults_and_use_db_collation_do_not_trip_guard() {
     assert_eq!(rows(&res).map(|r| r.0), Some(3));
 
     // Explicit `SET collation_database` diverging from PoC DOES trip the guard.
+    block_on(r.prepare(&mut p, 78, "SHOW VARIABLES")).unwrap();
     block_on(r.query(&mut p, "SET collation_database = 'utf8_bin'")).unwrap();
     let e = block_on(r.query(&mut p, POINT)).unwrap_err();
     assert_eq!(e.code, 1235);
+    assert!(!e.message.contains("D06.5"), "{}", e.message);
+    let e_poc = block_on(r.execute(&mut p, 78, vec![])).unwrap_err();
+    assert_eq!(e_poc.code, 1235);
     assert!(
-        e.message.contains("character_set_database") || e.message.contains("collation_database"),
+        e_poc.message.contains("character_set_database")
+            || e_poc.message.contains("collation_database"),
         "{}",
-        e.message
+        e_poc.message
     );
 }
 
@@ -9818,4 +9918,226 @@ fn d132_s5_binding_ddl_and_admin_bindings_routing() {
             || err.code == 1235,
         "expected strict-mode rejection for ADMIN CAPTURE BINDINGS, got {err:?}"
     );
+}
+
+/// D06.5 S2 (§8.6.2 #2): full unsynced-sysvar matrix across both `Strict` and `Fallback` modes
+/// verifying `SET tidb_max_chunk_size = 64`, `SET tidb_cost_model_version = 1`,
+/// `SET sql_mode = 'PAD_CHAR_TO_FULL_LENGTH'`, and `SET NAMES latin1`:
+/// - `SELECT`, `SHOW [GLOBAL|SESSION] VARIABLES LIKE/WHERE`, `EXPLAIN`, `PREPARE`/`EXECUTE`,
+///   and `KILL [QUERY|CONNECTION]` route to `Engine::New` with zero `D06.5` 1235s;
+/// - Under `tidb_cost_model_version = 1`, `SHOW VARIABLES` succeeds on the new stack while
+///   `SELECT`/`EXPLAIN` over a table return `EXC.B` (never falling back to PoC and never `D06.5`);
+/// - Unported features (`D09.15`) in `Fallback` return their real owning block's `1235`;
+/// - Restoring defaults lifts the guard and restores normal PoC fallback.
+#[test]
+fn d065_s2_unsynced_sysvar_matrix_strict_and_fallback_parity() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+
+    for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = real(mode, &p);
+
+        // 1. `SET tidb_max_chunk_size = 64`, `SET sql_mode = 'PAD_CHAR_TO_FULL_LENGTH'`, `SET NAMES latin1`
+        for set_sql in [
+            "SET tidb_max_chunk_size = 64",
+            "SET sql_mode = 'PAD_CHAR_TO_FULL_LENGTH'",
+            "SET NAMES latin1",
+        ] {
+            rt.block_on(r.query(&mut p, set_sql)).unwrap();
+            assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?} {set_sql}");
+        }
+
+        // SELECT, SHOW [GLOBAL|SESSION] VARIABLES LIKE/WHERE, EXPLAIN, PREPARE/EXECUTE, KILL all route to Engine::New.
+        assert!(rt.block_on(r.query(&mut p, "SELECT 1")).is_ok());
+        assert_eq!(r.last_stmt().engine, Engine::New);
+
+        let show_like = rt
+            .block_on(r.query(&mut p, "SHOW VARIABLES LIKE 'tidb_max_chunk_size'"))
+            .unwrap();
+        assert_eq!(r.last_stmt().engine, Engine::New);
+        let (_, rows_like) = decode_encoded_rows(show_like);
+        assert_eq!(
+            rows_like,
+            vec![vec![
+                Some("tidb_max_chunk_size".to_owned()),
+                Some("64".to_owned()),
+            ]]
+        );
+
+        let show_where = rt
+            .block_on(r.query(
+                &mut p,
+                "SHOW SESSION VARIABLES WHERE Variable_name = 'sql_mode'",
+            ))
+            .unwrap();
+        assert_eq!(r.last_stmt().engine, Engine::New);
+        let (_, rows_where) = decode_encoded_rows(show_where);
+        assert_eq!(
+            rows_where,
+            vec![vec![
+                Some("sql_mode".to_owned()),
+                Some("PAD_CHAR_TO_FULL_LENGTH".to_owned()),
+            ]]
+        );
+
+        let show_global = rt
+            .block_on(r.query(&mut p, "SHOW GLOBAL VARIABLES LIKE 'tidb_max_chunk_size'"))
+            .unwrap();
+        assert_eq!(r.last_stmt().engine, Engine::New);
+        let (_, rows_global) = decode_encoded_rows(show_global);
+        assert_eq!(rows_global.len(), 1);
+
+        assert!(rt.block_on(r.query(&mut p, "EXPLAIN SELECT 1")).is_ok());
+        assert_eq!(r.last_stmt().engine, Engine::New);
+
+        rt.block_on(r.prepare(&mut p, 91, "SELECT ? + 1")).unwrap();
+        r.set_execute_raw_params(RawParams {
+            null_bitmap: vec![0],
+            param_types: vec![ColumnType::LongLong as u8, 0],
+            param_values: 41i64.to_le_bytes().to_vec(),
+            bound: vec![None],
+        });
+        let exec_res = rt
+            .block_on(r.execute(
+                &mut p,
+                91,
+                vec![Param {
+                    ty: ColumnType::LongLong,
+                    unsigned: false,
+                    value: Value::Int(41),
+                }],
+            ))
+            .unwrap();
+        assert_eq!(r.last_stmt().engine, Engine::New);
+        let (_, exec_rows) = decode_binary_rows(exec_res);
+        assert_eq!(exec_rows, vec![vec![Some("42".to_owned())]]);
+
+        // KILL [QUERY|CONNECTION] routes to Engine::New (never 1235, never falls back to PoC).
+        for kill_sql in [
+            "KILL QUERY 999999",
+            "KILL CONNECTION 999999",
+            "KILL TIDB QUERY 999999",
+        ] {
+            if let Err(err) = rt.block_on(r.query(&mut p, kill_sql)) {
+                assert_ne!(err.code, 1235, "{kill_sql} must not 1235: {err:?}");
+            }
+            assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?} {kill_sql}");
+        }
+
+        // Unported feature (`D09.15`) returns real owning block's 1235, never `D06.5` and never PoC fallback.
+        let unported_err = rt
+            .block_on(r.query(&mut p, "SELECT VALUES(c) FROM sbtest1"))
+            .unwrap_err();
+        assert_eq!(unported_err.code, 1235);
+        assert!(
+            unported_err.message.contains("blocked-by:D09.15"),
+            "expected D09.15 attribution, got: {}",
+            unported_err.message
+        );
+        assert!(!unported_err.message.contains("D06.5"));
+
+        // 2. `SET tidb_cost_model_version = 1`: `SHOW VARIABLES` still succeeds on new stack,
+        // while table `SELECT`/`EXPLAIN` return `EXC.B` (no PoC fallback, no `D06.5`).
+        rt.block_on(r.query(&mut p, "SET tidb_cost_model_version = 1"))
+            .unwrap();
+        let show_cmv = rt
+            .block_on(r.query(&mut p, "SHOW VARIABLES LIKE 'tidb_cost_model_version'"))
+            .unwrap();
+        assert_eq!(r.last_stmt().engine, Engine::New);
+        let (_, cmv_rows) = decode_encoded_rows(show_cmv);
+        assert_eq!(
+            cmv_rows,
+            vec![vec![
+                Some("tidb_cost_model_version".to_owned()),
+                Some("1".to_owned()),
+            ]]
+        );
+        for table_sql in ["SELECT 1", "EXPLAIN SELECT 1"] {
+            let err = rt.block_on(r.query(&mut p, table_sql)).unwrap_err();
+            assert_eq!(err.code, 1235, "{mode:?} {table_sql}: {err:?}");
+            assert!(
+                err.message.contains("blocked-by:EXC.B"),
+                "{mode:?} {table_sql}: expected EXC.B, got {}",
+                err.message
+            );
+            assert!(!err.message.contains("D06.5"));
+        }
+
+        // 3. Restoring all defaults lifts the guard in Fallback mode.
+        if mode == NewStackMode::Fallback {
+            for reset_sql in [
+                "SET tidb_max_chunk_size = DEFAULT",
+                "SET tidb_cost_model_version = DEFAULT",
+                "SET sql_mode = DEFAULT",
+                "SET NAMES utf8mb4 COLLATE utf8mb4_bin",
+            ] {
+                rt.block_on(r.query(&mut p, reset_sql)).unwrap();
+            }
+            let res = rt.block_on(r.query(&mut p, POINT));
+            assert_eq!(rows(&res).map(|r| r.0), Some(3));
+        }
+    }
+}
+
+/// Regression test for #1453 B2 (`executor/set:23`): when cluster-global
+/// `tidb_enable_noop_variables = OFF` is propagated via `sync_readonly_memory_globals`,
+/// `SHOW VARIABLES LIKE 'query_cache_type'` on the new stack must return 0 rows, and
+/// return 1 row once re-enabled.
+#[test]
+fn d065_s2_show_variables_honors_global_enable_noop_variables_off() {
+    use std::sync::atomic::Ordering;
+    use tidb_sessionctx::variable::session::sync_readonly_memory_globals;
+    use tidb_sessionctx::variable::tidb_vars::EnableNoopVariables;
+
+    struct NoopGuard(bool);
+    impl Drop for NoopGuard {
+        fn drop(&mut self) {
+            EnableNoopVariables.store(self.0, Ordering::SeqCst);
+        }
+    }
+    let _guard = NoopGuard(EnableNoopVariables.load(Ordering::SeqCst));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let mut r = real(NewStackMode::Fallback, &p);
+
+    sync_readonly_memory_globals(|name| {
+        (name == "tidb_enable_noop_variables").then(|| "OFF".to_owned())
+    });
+    assert!(!EnableNoopVariables.load(Ordering::SeqCst));
+    let off_res = rt
+        .block_on(r.query(&mut p, "SHOW VARIABLES LIKE 'query_cache_type'"))
+        .unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    let (_, off_rows) = decode_encoded_rows(off_res);
+    assert!(
+        off_rows.is_empty(),
+        "expected 0 rows when tidb_enable_noop_variables=OFF, got: {off_rows:?}"
+    );
+
+    sync_readonly_memory_globals(|name| {
+        (name == "tidb_enable_noop_variables").then(|| "ON".to_owned())
+    });
+    assert!(EnableNoopVariables.load(Ordering::SeqCst));
+    let on_res = rt
+        .block_on(r.query(&mut p, "SHOW VARIABLES LIKE 'query_cache_type'"))
+        .unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    let (_, on_rows) = decode_encoded_rows(on_res);
+    assert_eq!(
+        on_rows.len(),
+        1,
+        "expected 1 row when tidb_enable_noop_variables=ON, got: {on_rows:?}"
+    );
+    assert_eq!(on_rows[0][0].as_deref(), Some("query_cache_type"));
 }

@@ -1,5 +1,6 @@
 //! Cluster integration tests for `/tidb/server_id/<id>` leases, `ServerIdLease`,
-//! `SchemaSync` `ServerInfo.server_id`, and `find_server_rpc_url` against real PD etcd.
+//! `Domain` `ServerInfo.server_id`, and `find_server_rpc_url` / `InfoSyncer::lookup_server_rpc_url`
+//! against real PD etcd.
 //!
 //! Skipped unless `TIDB_RS_PD` (PD address) is set.
 
@@ -9,11 +10,11 @@ use std::time::Duration;
 
 use etcd_client::Client as EtcdClient;
 use etcd_client::ConnectOptions;
-use poc_domain::{
-    SchemaSync, ServerIdLease, ServerIdTiming, ServerInfo, SyncConfig, find_server_rpc_url, keys,
+use tidb_domain::{
+    ClusterDomainConfig, Domain, ServerIdLease, ServerIdTiming, ServerInfo, find_server_rpc_url,
+    keys,
 };
-use poc_kv::KvClient;
-use tidb_distsql::DagContext;
+use tidb_store::driver::TiKVDriver;
 
 fn pd_endpoint() -> Option<String> {
     match std::env::var("TIDB_RS_PD") {
@@ -109,7 +110,7 @@ async fn server_id_lease_lifecycle_and_keeper_against_real_etcd() {
 }
 
 #[tokio::test]
-async fn schema_sync_publishes_server_id_resolves_rpc_url_and_cleans_up_on_shutdown() {
+async fn domain_publishes_server_id_resolves_rpc_url_and_cleans_up_on_close() {
     let Some(pd) = pd_endpoint() else {
         return;
     };
@@ -119,9 +120,10 @@ async fn schema_sync_publishes_server_id_resolves_rpc_url_and_cleans_up_on_shutd
     )
     .await
     .expect("connect to PD etcd");
-    let kv = KvClient::connect(vec![pd.clone()])
+    let storage = TiKVDriver::new()
+        .open(&format!("tikv://{pd}"))
         .await
-        .expect("connect KvClient");
+        .expect("open TikvStore");
 
     // Allocate an ephemeral port so our ServerInfo entry is distinct and realistic.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -132,17 +134,19 @@ async fn schema_sync_publishes_server_id_resolves_rpc_url_and_cleans_up_on_shutd
     let info =
         ServerInfo::new("127.0.0.1".to_owned(), mysql_port, status_port).with_disable_rpc(false);
     let info_key = info.key();
-    let mut cfg = SyncConfig::new(vec![pd], info, DagContext::select_utc());
+    let mut cfg = ClusterDomainConfig::new(vec![pd], info);
     cfg.acquire_server_id = true;
     cfg.enable_32bits_conn_id = true;
 
-    let sync = SchemaSync::start(kv, cfg).await.expect("SchemaSync::start");
-    let sid = sync.server_id();
+    let domain = Domain::start_cluster(storage, cfg)
+        .await
+        .expect("Domain::start_cluster");
+    let sid = domain.server_id();
     assert!(sid > 0);
-    assert!(!sync.is_lost_connection_to_pd());
+    assert!(!domain.is_lost_connection_to_pd());
     assert!(
-        sync.wait_admissible(Duration::from_secs(15)).await,
-        "SchemaSync must register in etcd"
+        domain.wait_admissible(Duration::from_secs(15)).await,
+        "Domain must register in etcd"
     );
 
     // Verify /tidb/server/info/<ddl_id> carries server_id and disable_rpc=false.
@@ -152,11 +156,19 @@ async fn schema_sync_publishes_server_id_resolves_rpc_url_and_cleans_up_on_shutd
     assert_eq!(parsed.server_id, sid);
     assert!(!parsed.disable_rpc);
 
-    // Verify find_server_rpc_url resolves the node's status endpoint from etcd.
+    // Verify both find_server_rpc_url and InfoSyncer::lookup_server_rpc_url resolve the endpoint.
+    let expected = Some(format!("http://127.0.0.1:{status_port}"));
     let resolved = find_server_rpc_url(&etcd, sid)
         .await
         .expect("find_server_rpc_url");
-    assert_eq!(resolved, Some(format!("http://127.0.0.1:{status_port}")));
+    assert_eq!(resolved, expected);
+    let resolved_via_syncer = domain
+        .info_syncer()
+        .expect("info_syncer")
+        .lookup_server_rpc_url(sid)
+        .await
+        .expect("lookup_server_rpc_url");
+    assert_eq!(resolved_via_syncer, expected);
 
     // Verify /tidb/server_id/<sid> is present.
     let sid_key = keys::server_id_key(sid);
@@ -165,7 +177,7 @@ async fn schema_sync_publishes_server_id_resolves_rpc_url_and_cleans_up_on_shutd
     assert_eq!(sid_resp.kvs()[0].value(), b"0");
 
     // Graceful shutdown removes both /tidb/server_id/<sid> and /tidb/server/info/<ddl_id>.
-    sync.shutdown().await;
+    domain.close().await;
     let sid_after = etcd.clone().get(sid_key.as_str(), None).await.unwrap();
     assert!(sid_after.kvs().is_empty(), "{sid_key} must be deleted");
     let info_after = etcd.clone().get(info_key.as_str(), None).await.unwrap();

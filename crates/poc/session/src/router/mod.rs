@@ -515,8 +515,9 @@ pub(crate) enum Owner {
 #[derive(Debug)]
 enum NotRun {
     /// Blocked by a boundary stub of this block before any executor opened; the new session
-    /// is restored (§4.6).
-    Blocked(String),
+    /// is restored (§4.6). Carries the original `Error` so fail-closed callers preserve exact
+    /// block/feature attribution.
+    Blocked(String, Error),
     /// The new session was not idle, so it was not tried (a router bug; the PoC runs it).
     NotIdle,
     /// `Blocked`, but the checkpoint could not be restored (a bug): the error for the client.
@@ -1180,7 +1181,10 @@ impl Router {
             ast::Stmt::DropIndex(d) if d.is_hypo && !allow_params => Ok(()),
             ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params, current_db),
             ast::Stmt::Admin(admin) => precheck::admin_precheck(admin, allow_params),
-            ast::Stmt::CreateBinding(_) | ast::Stmt::DropBinding(_) | ast::Stmt::SetBinding(_)
+            ast::Stmt::CreateBinding(_)
+            | ast::Stmt::DropBinding(_)
+            | ast::Stmt::SetBinding(_)
+            | ast::Stmt::Kill(_)
                 if !allow_params =>
             {
                 Ok(())
@@ -1445,13 +1449,17 @@ impl Router {
     }
 
     /// The error of a statement that would run on the PoC while the new session holds a value
-    /// the PoC cannot honour (`specs/D12.12-set` §3.3 & §3.4): never run it there silently.
+    /// the PoC cannot honour (`specs/D12.12-set` §3.3 & §3.4, `specs/D06.5-domain` §8.4): never
+    /// run it there silently.
     ///
     /// Skipped before global variables load (step 0, §3.3 item 5). Checks both:
     /// 1. `self.poc_unfit` (SET1: synced variables whose value the PoC rejected), and
     /// 2. `sync::unsynced_non_default_sysvar` (SET2: any unsynced, non-noop session variable
     ///    whose current value differs from its compile-time default, covering session `SET`,
     ///    non-default cluster global values, `COM_RESET_CONNECTION`, and `SET x = DEFAULT`).
+    ///
+    /// Returns a plain `1235` error (same shape as `nothing_to_fall_back`, without any
+    /// `blocked-by:D06.5` tag) because this refusal is a frozen legacy-PoC limitation.
     // glue: router guard of PoC execution after a new-stack SET or non-default unsynced sysvar
     fn poc_unfit_error(&self, poc: &dyn PocEngine) -> Option<SqlError> {
         if !self.globals_loaded {
@@ -1463,10 +1471,12 @@ impl Router {
                 poc.values().collation_database.as_deref(),
             )
         })?;
-        let msg = format!(
-            "this statement on the PoC while the session variable '{name}' has a value the PoC cannot honour"
-        );
-        Some(sql_error(&tidb_base::blocked::blocked("D06.5", &msg)))
+        Some(SqlError::new(
+            1235,
+            format!(
+                "This version of TiDB doesn't yet support 'this statement on the PoC while the session variable '{name}' has a value the PoC cannot honour'"
+            ),
+        ))
     }
 
     /// The new stack finished a statement: record its state and copy it to the PoC side.
@@ -1757,7 +1767,7 @@ impl Router {
                             QueryCoreOutcome::Buffered(Err(sql_error(&e)))
                         };
                     }
-                    Err(NotRun::Blocked(block)) => {
+                    Err(NotRun::Blocked(block, _)) => {
                         let err = tidb_server::shadow::shadow_unsupported_error(&format!(
                             "blocked-by:{block}"
                         ));
@@ -1808,6 +1818,14 @@ impl Router {
                 let fallback = self.mode != NewStackMode::Strict
                     && !in_new_txn
                     && !self.stale_read_as_of(&stmt);
+                // D06.5 §8.4.3: if the session holds a PoC-unfit sysvar value, fail closed on a
+                // real new-stack `Blocked(<owner>, <what>)` error instead of falling back to PoC
+                // or masking it with `poc_unfit_error`. Only evaluated when `fallback` is enabled
+                // so `strict` mode pays zero scan overhead.
+                let poc_unfit_for_stmt = fallback
+                    && !matches!(stmt, ast::Stmt::Set(_))
+                    && !Self::is_show_warnings_stmt(&stmt)
+                    && self.poc_unfit_error(poc).is_some();
                 let op = if streaming {
                     NewOp::QueryStreaming(
                         tidb_server::driver::QueryStmt {
@@ -1823,7 +1841,12 @@ impl Router {
                     NewOp::Query(stmt, sql, new_parse_ns)
                 };
                 match self
-                    .try_new_core(poc, op, fallback, stmt_type == StmtType::Use)
+                    .try_new_core(
+                        poc,
+                        op,
+                        fallback && !poc_unfit_for_stmt,
+                        stmt_type == StmtType::Use,
+                    )
                     .await
                 {
                     Ok(Ok(NewExecOutcome::Buffered(resp))) => {
@@ -1861,7 +1884,16 @@ impl Router {
                             };
                         }
                     }
-                    Err(NotRun::Blocked(block)) => {
+                    Err(NotRun::Blocked(block, orig_err)) => {
+                        if poc_unfit_for_stmt {
+                            let sqle = sql_error(&orig_err);
+                            let _ = self.fail(poc, sqle.clone());
+                            return if streaming {
+                                QueryCoreOutcome::StreamingError(orig_err)
+                            } else {
+                                QueryCoreOutcome::Buffered(Err(sqle))
+                            };
+                        }
                         if !fallback {
                             let err = tidb_base::blocked::blocked(
                                 &block,
@@ -1887,7 +1919,11 @@ impl Router {
             }
             Route::Poc(reason) => {
                 if let Reason::Blocked(ref block) = reason
-                    && (self.mode == NewStackMode::Strict || in_new_txn)
+                    && (self.mode == NewStackMode::Strict
+                        || in_new_txn
+                        || (!matches!(stmt, ast::Stmt::Set(_))
+                            && !Self::is_show_warnings_stmt(&stmt)
+                            && self.poc_unfit_error(poc).is_some()))
                 {
                     poc.start_statement(Self::ast_stmt_type(&stmt), parse);
                     self.note(NOWHERE, block);
@@ -2357,7 +2393,7 @@ impl Router {
                     } else {
                         self.note(NOWHERE, &block);
                     }
-                    Err(NotRun::Blocked(block))
+                    Err(NotRun::Blocked(block, e))
                 }
                 None => {
                     // Kill, timeout, OOM, and runaway errors (1317/3024/8175/8176/8253) always take
@@ -2411,7 +2447,7 @@ impl Router {
                         }
                         self.new.sync_ts_guards();
                     }
-                    Err(NotRun::Blocked(block))
+                    Err(NotRun::Blocked(block, e))
                 }
                 None => Ok(Err(e)),
             },
@@ -2655,7 +2691,7 @@ impl Router {
             Ok(()) => match self.try_prepare_new_bytes(sql).await {
                 Ok(r) => Ok(r),
                 Err(NotRun::NotIdle) => Err(Reason::NotIdle),
-                Err(NotRun::Blocked(block)) => Err(Reason::Blocked(block)),
+                Err(NotRun::Blocked(block, _)) => Err(Reason::Blocked(block)),
                 Err(NotRun::Unrestorable(e)) => return Err(sql_error(&e)),
             },
             Err(reject) => {
@@ -3154,8 +3190,10 @@ impl Router {
                     // The statement is started (metrics) only once it is known which engine
                     // answers: the PoC's EXECUTE path starts it itself.
                     poc.begin_command();
-                    let fallback =
+                    let can_fallback =
                         !external_shadow && self.mode != NewStackMode::Strict && !in_new_txn;
+                    let poc_unfit = can_fallback && self.poc_unfit_error(poc).is_some();
+                    let fallback = can_fallback && !poc_unfit;
                     let (new_res, fallback_exec) = match exec_params {
                         ExecParams::Poc(params, raw) => {
                             let res = self
@@ -3205,17 +3243,25 @@ impl Router {
                                 QueryCoreOutcome::Buffered(Err(sql_error(&e)))
                             };
                         }
-                        Err(NotRun::Blocked(block))
+                        Err(NotRun::Blocked(block, orig_err))
                             if self.mode == NewStackMode::Strict
                                 || external_shadow
-                                || in_new_txn =>
+                                || in_new_txn
+                                || poc_unfit =>
                         {
                             poc.start_statement(stmt_type, Duration::ZERO);
                             self.cursor = false;
-                            let err = tidb_base::blocked::blocked(
-                                &block,
-                                "this prepared statement on the new stack",
-                            );
+                            let err = if self.mode == NewStackMode::Strict
+                                || external_shadow
+                                || in_new_txn
+                            {
+                                tidb_base::blocked::blocked(
+                                    &block,
+                                    "this prepared statement on the new stack",
+                                )
+                            } else {
+                                orig_err
+                            };
                             let sqle = sql_error(&err);
                             let _ = self.fail(poc, sqle.clone());
                             return if streaming {
@@ -3319,7 +3365,7 @@ impl Router {
                             Ok(Err(e)) | Err(NotRun::Unrestorable(e)) => {
                                 QueryCoreOutcome::Buffered(Err(sql_error(&e)))
                             }
-                            Err(NotRun::Blocked(block)) => {
+                            Err(NotRun::Blocked(block, _)) => {
                                 QueryCoreOutcome::Buffered(self.fail(
                                     poc,
                                     nothing_to_fall_back(&format!("blocked-by:{block}")),
@@ -3347,7 +3393,7 @@ impl Router {
                     Ok(Err(e)) | Err(NotRun::Unrestorable(e)) => {
                         QueryCoreOutcome::StreamingError(e)
                     }
-                    Err(NotRun::Blocked(block)) => {
+                    Err(NotRun::Blocked(block, _)) => {
                         if external_shadow {
                             let err = tidb_server::shadow::shadow_unsupported_error(&format!(
                                 "blocked-by:{block}"

@@ -514,7 +514,7 @@ fn pb_to_kill(e: &Executor) -> Result<(), String> {
 /// Sends a remote `KILL` (`ExecType::TypeKill`) RPC to `target_server_id` via its status/gRPC port.
 // go: killRemoteConn L2 (looks up target status_port in etcd and sends /tikvpb.Tikv/Coprocessor over HTTP/2)
 pub(crate) async fn send_remote_kill(
-    sync: &poc_domain::SchemaSync,
+    info_syncer: &tidb_domain::infosync::InfoSyncer,
     target_server_id: u64,
     conn_id: u64,
     query: bool,
@@ -524,10 +524,9 @@ pub(crate) async fn send_remote_kill(
             "Unexpected ZERO ServerID. Please file a bug to the TiDB Team".to_owned(),
         ));
     }
-    let url = sync
+    let url = info_syncer
         .lookup_server_rpc_url(target_server_id)
-        .await
-        .map_err(|e| tidb_base::errors::new(e.to_string()))?
+        .await?
         .ok_or_else(|| {
             tidb_base::errors::new(format!(
                 "cannot find RPC endpoint for server_id {target_server_id}"
@@ -1393,31 +1392,31 @@ mod tests {
         let kv = poc_kv::KvClient::connect(vec![pd.clone()])
             .await
             .expect("KvClient::connect");
-        let server_info = poc_domain::ServerInfo::new(
+        let storage: std::sync::Arc<dyn tidb_kv::kv::Storage> =
+            std::sync::Arc::new(kv.store_driver().expect("store_driver"));
+        let server_info = tidb_domain::ServerInfo::new(
             "127.0.0.1".to_owned(),
             u32::from(status_port.saturating_add(1)),
             u32::from(status_port),
         )
         .with_disable_rpc(false);
-        let mut cfg = poc_domain::SyncConfig::new(
-            vec![pd],
-            server_info,
-            tidb_distsql::DagContext::select_utc(),
-        );
+        let mut cfg = tidb_domain::ClusterDomainConfig::new(vec![pd], server_info);
         cfg.acquire_server_id = true;
         cfg.enable_32bits_conn_id = true;
-        let sync = poc_domain::SchemaSync::start(kv, cfg)
+        let domain = tidb_domain::Domain::start_cluster(storage, cfg)
             .await
-            .expect("SchemaSync::start");
-        let target_sid = sync.server_id();
+            .expect("Domain::start_cluster");
+        let target_sid = domain.server_id();
         assert!(target_sid > 0);
         assert!(
-            sync.wait_admissible(std::time::Duration::from_secs(15))
+            domain
+                .wait_admissible(std::time::Duration::from_secs(15))
                 .await
         );
+        let info_syncer = domain.info_syncer().expect("info_syncer");
 
         // 1. Remote KILL QUERY via /tikvpb.Tikv/Coprocessor (ExecType::TypeKill).
-        send_remote_kill(&sync, target_sid, ctrl.conn_id, true)
+        send_remote_kill(&info_syncer, target_sid, ctrl.conn_id, true)
             .await
             .expect("remote KILL QUERY RPC must succeed");
         assert!(ctrl.kill_cancel.is_killed());
@@ -1425,12 +1424,12 @@ mod tests {
 
         // 2. Remote KILL CONNECTION sets wait_shutdown too.
         ctrl.killer.reset();
-        send_remote_kill(&sync, target_sid, ctrl.conn_id, false)
+        send_remote_kill(&info_syncer, target_sid, ctrl.conn_id, false)
             .await
             .expect("remote KILL CONNECTION RPC must succeed");
         assert!(ctrl.is_wait_shutdown());
 
-        sync.shutdown().await;
+        domain.close().await;
         let _ = stop_status.send(());
         let _ = status_task.await;
     }
