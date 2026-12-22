@@ -1077,11 +1077,19 @@ impl GlobalVarAccessor for DefaultOnlyGlobalAccessor {
 /// `SetGlobal`, logging an ERROR and preserving the previous atomic value on error).
 ///
 /// Only runs the pure atomic-updating `SetGlobal` hooks for [`READONLY_MEMORY_GLOBAL_SYSVARS`];
-/// never runs write/DDL/PD hooks.
+/// never runs write/DDL/PD hooks. Variables in [`super::variable::TIDB_RS_DEFAULT_OVERRIDES`]
+/// (e.g. `tidb_enable_instance_plan_cache`, R14 / plan-cache exception A3) are skipped so
+/// cluster-stored Go defaults cannot overwrite tidb-rs's intentional defaults.
 // go-part: pkg/domain/sysvar_cache.go rebuildSysVarCache (read-only process-wide whitelist)
 pub fn sync_readonly_memory_globals(lookup: impl Fn(&str) -> Option<String>) {
     let mut scratch = SessionVars::new(Box::new(DefaultOnlyGlobalAccessor));
     for name in READONLY_MEMORY_GLOBAL_SYSVARS {
+        if super::variable::TIDB_RS_DEFAULT_OVERRIDES
+            .iter()
+            .any(|(override_name, _)| *override_name == name)
+        {
+            continue;
+        }
         let Some(sv) = get_sys_var(name) else {
             continue;
         };
@@ -1350,7 +1358,7 @@ pub(super) mod readonly_global_sync_tests {
 
         sync_readonly_memory_globals(|name| match name {
             "tidb_enable_noop_variables" => Some("OFF".to_owned()),
-            "tidb_enable_instance_plan_cache" => Some("ON".to_owned()),
+            "tidb_enable_instance_plan_cache" => Some("OFF".to_owned()),
             "tidb_ignore_inlist_plan_digest" => Some("OFF".to_owned()),
             "tidb_stats_load_pseudo_timeout" => Some("OFF".to_owned()),
             "tidb_stats_load_sync_wait" => Some("250".to_owned()),
@@ -1365,6 +1373,8 @@ pub(super) mod readonly_global_sync_tests {
         });
 
         assert!(!tidb_vars::EnableNoopVariables.load(Ordering::SeqCst));
+        // `tidb_enable_instance_plan_cache` is in `TIDB_RS_DEFAULT_OVERRIDES`, so cluster `OFF`
+        // must not overwrite tidb-rs's intentional `ON` default (#1453 B3).
         assert!(tidb_vars::EnableInstancePlanCache.load(Ordering::SeqCst));
         assert!(!tidb_vars::IgnoreInlistPlanDigest.load(Ordering::SeqCst));
         assert!(!tidb_vars::StatsLoadPseudoTimeout.load(Ordering::SeqCst));
@@ -1385,5 +1395,41 @@ pub(super) mod readonly_global_sync_tests {
         assert_eq!(tidb_vars::ConnectAttrsSize.load(Ordering::SeqCst), 1024);
         assert!(tidb_vars::EnableLocalTxn.load(Ordering::SeqCst));
         assert_eq!(tidb_base::errors::redact_log_enabled_load(), "MARKER");
+    }
+
+    /// Regression test for #1453 B3: `sync_readonly_memory_globals` skips every variable in
+    /// `TIDB_RS_DEFAULT_OVERRIDES` so cluster-stored Go defaults (such as
+    /// `tidb_enable_instance_plan_cache = OFF`) never overwrite tidb-rs's intentional `ON`
+    /// default.
+    #[test]
+    fn sync_readonly_memory_globals_skips_tidb_rs_default_overrides() {
+        use super::super::tidb_vars;
+        use super::super::variable::TIDB_RS_DEFAULT_OVERRIDES;
+
+        let _lock = SYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = GlobalsRestore::capture();
+        struct PlanCacheRestore(bool);
+        impl Drop for PlanCacheRestore {
+            fn drop(&mut self) {
+                tidb_vars::EnableInstancePlanCache.store(self.0, Ordering::SeqCst);
+            }
+        }
+        let _pc_restore =
+            PlanCacheRestore(tidb_vars::EnableInstancePlanCache.swap(true, Ordering::SeqCst));
+
+        assert!(
+            TIDB_RS_DEFAULT_OVERRIDES
+                .iter()
+                .any(|(name, val)| *name == "tidb_enable_instance_plan_cache" && *val == "ON")
+        );
+
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_enable_instance_plan_cache").then(|| "OFF".to_owned())
+        });
+
+        assert!(
+            tidb_vars::EnableInstancePlanCache.load(Ordering::SeqCst),
+            "cluster tidb_enable_instance_plan_cache=OFF must not disable tidb-rs's plan cache"
+        );
     }
 }
