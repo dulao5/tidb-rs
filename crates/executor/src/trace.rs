@@ -1,14 +1,15 @@
 //! go-file: pkg/executor/trace.go
 //!
-//! `TRACE PLAN` executor (`TraceExec`, `D14.2 O-4b` + `D14.3` TR-2):
+//! `TRACE` and `TRACE PLAN` executor (`TraceExec`, blocks `D14.2` & `D14.3`):
 //! - Default `TRACE PLAN <stmt>`: writes `trace.json` (encoded with `escape_html = false` +
 //!   trailing `\n`, or `"null\n"` when the inner statement does not trigger `doOptimize`) into a
 //!   standard DEFLATE ZIP archive `<GetOptimizerTraceDirName()>/optimizer_trace_<url_safe_b64_padded>_<unix_nano>.zip`
 //!   and returns the filename in column 0 (`Dump_link`).
 //! - `TRACE PLAN TARGET = 'estimation'`: returns inline `CE_trace` JSON bytes.
 //! - `TRACE PLAN TARGET = 'debug'`: returns inline `Debug_trace` JSON bytes (`D14.3` TR-2).
-//! - `TRACE [FORMAT = 'row' | 'json' | 'log']`: deferred to `D14.3` TR-4 and rejected before
-//!   `Executor::open` via [`trace_deferred_to_d143`].
+//! - `TRACE [FORMAT = 'row' | 'json' | 'log']`: formats spans collected during runtime execution
+//!   by `Session::run_stmt` (`execute_child` + `drain_record_set`) into row tree, 4096-byte-chunked
+//!   `appdash` JSON, or `TIMESTAMP(6)` log rows (wrapped in `SortExec` by `build_trace`).
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -18,21 +19,66 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use rand::RngCore as _;
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
+use tidb_base::mysql;
 use tidb_chunk::Chunk;
+use tidb_execdetails::tracing::util::{
+    JSON_CHUNK_MAX_BYTES, RawSpan, build_log_rows, build_row_tree, encode_appdash_json,
+    split_json_chunks,
+};
+use tidb_types::time::{from_go_time, new_time};
 
 use crate::exec::ExecCtx;
 use crate::internal::exec::executor::{BaseExecutorV2, Executor};
 
-/// Returns the `blocked-by:D14.3` boundary error for runtime `TRACE` variants deferred to
-/// `D14.3` TR-4 (`TRACE [FORMAT='row'|'json'|'log']`).
-// glue: boundary error helper for pkg/executor/trace.go nextRowJSON / nextTraceLog / executeChild / drainRecordSet / dfsTree / generateLogResult (deferred to D14.3 TR-4)
-pub(crate) fn trace_deferred_to_d143(feature: &str) -> Error {
-    blocked("D14.3", feature)
+/// RAII guard pushing a child runtime-trace span onto `SessionContext::set_trace_span` and
+/// restoring the previous span before finishing the region on normal exit, cancellation, or panic.
+pub(crate) struct SctxTraceSpanGuard<'a> {
+    sctx: &'a mut dyn crate::glue::SessionContext,
+    prev: Option<Option<tidb_execdetails::tracing::util::SpanHandle>>,
+    region: tidb_execdetails::tracing::util::RegionGuard,
 }
 
-/// Payload prepared during `executorBuilder::build_trace` (under N2, where `SessionContext` is
-/// available before `Executor::open`) and emitted on the first `TraceExec::next` call.
+impl<'a> SctxTraceSpanGuard<'a> {
+    // glue: D14.3 RAII trace-span scope guard for SessionContext
+    pub(crate) fn enter(
+        sctx: &'a mut dyn crate::glue::SessionContext,
+        op_name: &'static str,
+    ) -> Self {
+        let region =
+            tidb_execdetails::tracing::util::start_region(sctx.trace_span().as_ref(), op_name);
+        let prev = region
+            .span_cloned()
+            .map(|span| sctx.set_trace_span(Some(span)));
+        Self { sctx, prev, region }
+    }
+
+    // glue: access active child span for kv/event logging
+    pub(crate) fn span(&self) -> Option<&tidb_execdetails::tracing::util::SpanHandle> {
+        self.region.span()
+    }
+
+    // glue: access cloned child span
+    pub(crate) fn span_cloned(&self) -> Option<tidb_execdetails::tracing::util::SpanHandle> {
+        self.region.span_cloned()
+    }
+
+    // glue: mutable SessionContext access while guard is held
+    pub(crate) fn sctx(&mut self) -> &mut dyn crate::glue::SessionContext {
+        self.sctx
+    }
+}
+
+impl Drop for SctxTraceSpanGuard<'_> {
+    // glue: D14.3 restore previous trace span before TraceRegion finishes on Drop
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            self.sctx.set_trace_span(prev);
+        }
+    }
+}
+
+/// Payload prepared during `executorBuilder::build_trace` (or collected by `Session::run_stmt`
+/// for runtime `TRACE`) and emitted on the first `TraceExec::next` call.
 #[derive(Debug)]
 pub(crate) enum TracePayload {
     /// Default `TRACE PLAN <stmt>`: pre-serialized `trace.json` bytes to package into a zip file.
@@ -41,6 +87,12 @@ pub(crate) enum TracePayload {
     Ce(Vec<u8>),
     /// `TRACE PLAN TARGET = 'debug'`: inline `Debug_trace` JSON bytes (`escape_html = false` + `\n`).
     Debug(Vec<u8>),
+    /// `TRACE [FORMAT = 'row']`: collected runtime spans rendered as indented tree rows.
+    RuntimeRow(Vec<RawSpan>),
+    /// `TRACE FORMAT = 'json'`: collected runtime spans rendered as 4096-byte-chunked `appdash` JSON.
+    RuntimeJson(Vec<RawSpan>),
+    /// `TRACE FORMAT = 'log'`: collected runtime spans rendered as 4-column log rows.
+    RuntimeLog(Vec<RawSpan>),
 }
 
 /// `TraceExec` represents a root executor of a `TRACE PLAN` query (`pkg/executor/trace.go:54`).
@@ -94,10 +146,68 @@ impl TraceExec {
         self.exhausted = true;
         Ok(())
     }
+    // go: TraceExec.nextRowJSON L2 (formats collected runtime spans as row tree or 4096B-chunked appdash JSON)
+    fn next_row_json(&mut self, is_json: bool, req: &mut Chunk) -> Result<(), Error> {
+        let spans = match &self.payload {
+            TracePayload::RuntimeRow(s) | TracePayload::RuntimeJson(s) => s.as_slice(),
+            _ => &[],
+        };
+        if !is_json {
+            dfs_tree(spans, req);
+            self.exhausted = true;
+            return Ok(());
+        }
+        let data = encode_appdash_json(spans);
+        for chunk in split_json_chunks(&data, JSON_CHUNK_MAX_BYTES) {
+            req.append_string(0, &chunk);
+        }
+        self.exhausted = true;
+        Ok(())
+    }
+
+    // go: TraceExec.nextTraceLog L2 (formats collected runtime spans as 4-column TIMESTAMP(6) log rows)
+    fn next_trace_log(&mut self, req: &mut Chunk) -> Result<(), Error> {
+        let spans = match &self.payload {
+            TracePayload::RuntimeLog(s) => s.as_slice(),
+            _ => &[],
+        };
+        generate_log_result(spans, req);
+        self.exhausted = true;
+        Ok(())
+    }
+}
+
+/// Appends `TRACE [FORMAT = 'row']` rows to `chk` (`pkg/executor/trace.go:321-362`).
+// go: dfsTree L2 (delegates tree reconstruction and dfs formatting to tidb-execdetails::tracing::util::build_row_tree)
+pub(crate) fn dfs_tree(spans: &[RawSpan], chk: &mut Chunk) {
+    for row in build_row_tree(spans) {
+        chk.append_string(0, row.operation.as_bytes());
+        chk.append_string(1, row.start_ts.as_bytes());
+        chk.append_string(2, row.duration.as_bytes());
+    }
+}
+
+/// Appends `TRACE FORMAT = 'log'` rows to `chk` (`pkg/executor/trace.go:364-388`).
+// go: generateLogResult L2 (delegates log row extraction to tidb-execdetails::tracing::util::build_log_rows and converts timestamps via from_go_time fsp=6)
+pub(crate) fn generate_log_result(all_spans: &[RawSpan], chk: &mut Chunk) {
+    for row in build_log_rows(all_spans) {
+        chk.append_time(
+            0,
+            new_time(from_go_time(&row.time), mysql::TypeTimestamp, 6),
+        );
+        chk.append_string(1, row.event.as_bytes());
+        chk.append_string(2, row.tags.as_bytes());
+        chk.append_string(3, row.span_name.as_bytes());
+    }
 }
 
 #[async_trait]
 impl Executor for TraceExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.TraceExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
@@ -114,7 +224,7 @@ impl Executor for TraceExec {
         self.base.open(ctx).await
     }
 
-    // go: TraceExec.Next L2 (dispatches prepared TRACE PLAN payload; runtime TRACE is rejected in buildTrace before Open until TR-4)
+    // go: TraceExec.Next L2 (dispatches prepared TRACE PLAN and collected runtime TRACE payloads)
     async fn next(&mut self, _ctx: &ExecCtx, chk: &mut Chunk) -> Result<(), Error> {
         chk.reset();
         if self.exhausted {
@@ -137,6 +247,9 @@ impl Executor for TraceExec {
                 self.exhausted = true;
                 Ok(())
             }
+            TracePayload::RuntimeRow(_) => self.next_row_json(false, chk),
+            TracePayload::RuntimeJson(_) => self.next_row_json(true, chk),
+            TracePayload::RuntimeLog(_) => self.next_trace_log(chk),
         }
     }
 

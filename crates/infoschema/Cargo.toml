@@ -26,6 +26,8 @@ tidb-codec = { workspace = true }
 regex = "1"
 # tidb_schema_cache_size (SchemaCacheSize), the MetaOnlyInfoSchema stand-in (D06.3).
 tidb-sessionctx = { workspace = true }
+# TRACE span handle for infoschema.loadTableInfo (D14.3).
+tidb-execdetails = { workspace = true }
 # Go sync.Mutex / RWMutex (mapping rule M-LOCK): the infoschema v2 indexes and the SIEVE cache.
 parking_lot = "0.12"
 # BoxFuture / Shared: ApplyDiff's recursion, loadTableInfo's singleflight.

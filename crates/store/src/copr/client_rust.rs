@@ -336,6 +336,7 @@ pub struct ClientRustHelper {
     sender: CopSender,
     diag: DiagClient,
     grpc_channels: Arc<tokio::sync::RwLock<HashMap<String, tonic::transport::Channel>>>,
+    trace_span: Option<tidb_execdetails::tracing::util::SpanHandle>,
 }
 
 impl ClientHelper for ClientRustHelper {
@@ -354,15 +355,20 @@ impl ClientHelper for ClientRustHelper {
         let ver = to_rust_ver(region);
         let kill_cancel = bo.kill_cancel.clone();
         let exec_details = bo.exec_details.clone();
+        let _trace_guard = self.trace_span.as_ref().map(|span| {
+            Box::new(crate::trace_bridge::RpcTraceSpanCollector::new(
+                span.clone(),
+            ))
+        });
+        let mut send_opts = tikv_client::CopSendOptions::new().replica_read(replica_read);
+        if let Some(collector) = &_trace_guard {
+            send_opts = send_opts.rpc_trace_observer(Some(collector.observer()));
+        }
         let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
-        let fut = std::pin::pin!(self.sender.send_with_stale_read(
-            &mut bo.bo,
-            &ver,
-            req,
-            timeout,
-            tikv_client::CopSendOptions::new().replica_read(replica_read),
-            stale_read,
-        ));
+        let fut = std::pin::pin!(
+            self.sender
+                .send_with_stale_read(&mut bo.bo, &ver, req, timeout, send_opts, stale_read,)
+        );
         let r = run_with_cancel(kill_cancel.as_ref(), &scope, fut).await?;
         let ctx = r.rpc_ctx.map(from_rust_ctx);
         let addr = ctx.as_ref().map(|c| c.addr.clone()).unwrap_or_default();
@@ -462,6 +468,11 @@ impl ClientHelper for ClientRustHelper {
             .map(|hook| tikv_client::RpcTargetObserver::new(move |addr: &str| hook.mark(addr)));
         self.sender.set_rpc_target_observer(observer);
     }
+
+    // glue: D14.3 TRACE span propagation into CopSender
+    fn set_trace_span(&mut self, span: Option<tidb_execdetails::tracing::util::SpanHandle>) {
+        self.trace_span = span;
+    }
 }
 
 impl TiKVStore for ClientRustStore {
@@ -483,6 +494,7 @@ impl TiKVStore for ClientRustStore {
             sender,
             diag: self.client.diag_client(),
             grpc_channels: Arc::clone(&self.grpc_channels),
+            trace_span: None,
         }
     }
 

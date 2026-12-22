@@ -57,6 +57,11 @@ struct Numbers {
 
 #[async_trait]
 impl Executor for Numbers {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*test.Numbers"
+    }
+
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }
@@ -90,6 +95,11 @@ struct Even {
 
 #[async_trait]
 impl Executor for Even {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*test.Even"
+    }
+
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }
@@ -167,4 +177,129 @@ fn exec_ctx_is_shared_with_workers() {
         .join()
         .unwrap();
     assert_eq!(Arc::strong_count(&ctx.stmt), 1);
+}
+
+/// Exhaustively verifies that every production `impl Executor` in `crates/executor/src`
+/// (including every executor built by `builder.rs`) returns a non-empty Go
+/// `reflect.TypeOf(e).String()` value (`*<pkg>.<Type>`) from one of the verified Go v8.5.8
+/// executor packages (`*executor.`, `*aggregate.`, `*join.`, `*sortexec.`, `*unionexec.`).
+#[test]
+fn production_executors_go_type_names_match_go_v858() {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                collect_rs(&p, out);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs(&src_dir, &mut files);
+    files.sort();
+
+    let allowed_pkgs = [
+        "*executor.",
+        "*aggregate.",
+        "*join.",
+        "*sortexec.",
+        "*unionexec.",
+    ];
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+
+    for path in files {
+        let fname = path.file_name().unwrap().to_str().unwrap();
+        if fname == "testutil.rs"
+            || fname.ends_with("_test.rs")
+            || fname.ends_with("_tests.rs")
+            || fname == "tests.rs"
+        {
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).unwrap();
+        // Truncate at top-level `#[cfg(test)]` module so only production impls are checked.
+        let prod_section = content.split("\n#[cfg(test)]").next().unwrap_or(&content);
+        let lines: Vec<&str> = prod_section.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            let after_for = if let Some(rest) = trimmed.strip_prefix("impl Executor for ") {
+                rest
+            } else if let Some(rest) =
+                trimmed.strip_prefix("impl crate::internal::exec::executor::Executor for ")
+            {
+                rest
+            } else {
+                continue;
+            };
+            let ty = after_for
+                .split([' ', '{', '<'])
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            // Look ahead inside the impl block for `fn go_type_name(&self) -> &'static str`
+            let mut go_name: Option<String> = None;
+            for j in (i + 1)..(i + 25).min(lines.len()) {
+                if lines[j].contains("fn go_type_name") {
+                    for line_k in &lines[(j + 1)..(j + 5).min(lines.len())] {
+                        let s = line_k.trim();
+                        if s.starts_with('"') && s.ends_with('"') {
+                            go_name = Some(s.trim_matches('"').to_owned());
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            let go_name = go_name.unwrap_or_else(|| {
+                panic!(
+                    "production Executor `{ty}` in {} missing literal go_type_name()",
+                    path.display()
+                )
+            });
+            assert!(
+                allowed_pkgs.iter().any(|p| go_name.starts_with(p)),
+                "unexpected Go package prefix for `{ty}`: {go_name:?}"
+            );
+            let suffix = go_name.split_once('.').unwrap().1;
+            assert!(
+                !suffix.is_empty()
+                    && suffix
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "invalid Go type name for `{ty}`: {go_name:?}"
+            );
+            found.insert(ty, go_name);
+        }
+    }
+
+    assert!(
+        found.len() >= 49,
+        "expected at least 49 production Executor impls, found {}",
+        found.len()
+    );
+    // Spot-check non-trivial package & unexported type mappings against Go v8.5.8.
+    assert_eq!(found["HashAggExec"], "*aggregate.HashAggExec");
+    assert_eq!(found["StreamAggExec"], "*aggregate.StreamAggExec");
+    assert_eq!(found["HashJoinV1Exec"], "*join.HashJoinV1Exec");
+    assert_eq!(found["NestedLoopApplyExec"], "*join.NestedLoopApplyExec");
+    assert_eq!(
+        found["ParallelNestedLoopApplyExec"],
+        "*executor.ParallelNestedLoopApplyExec"
+    );
+    assert_eq!(found["SortExec"], "*sortexec.SortExec");
+    assert_eq!(found["TopNExec"], "*sortexec.TopNExec");
+    assert_eq!(found["UnionExec"], "*unionexec.UnionExec");
+    assert_eq!(found["ShuffleReceiverExec"], "*executor.shuffleReceiver");
+    assert_eq!(found["DDLJobsReaderExec"], "*executor.DDLJobsReaderExec");
+    assert_eq!(
+        found["TableReaderExecutor"],
+        "*executor.TableReaderExecutor"
+    );
+    assert_eq!(found["TraceExec"], "*executor.TraceExec");
 }

@@ -175,11 +175,17 @@ pub struct LimitExec {
     /// columnIdxsUsedByChild keep column indexes of child executor used for inline projection
     pub(crate) column_idxs_used_by_child: Option<Vec<usize>>,
     pub(crate) column_swap_helper: Option<ColumnSwapHelper>,
-    // Go's `span` (opentracing) is not kept: tidb-rs has no opentracing spans.
+    /// Captured `TRACE` span handle from `Open` for slow `Close > 1ms` (`limitExec.Close`).
+    pub(crate) trace_span: Option<tidb_execdetails::tracing::util::SpanHandle>,
 }
 
 #[async_trait]
 impl Executor for LimitExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.LimitExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base.base
@@ -210,8 +216,9 @@ impl Executor for LimitExec {
     }
 
     /// Open implements the Executor Open interface.
-    // go: LimitExec.Open L2 (no opentracing span)
+    // go: LimitExec.Open L1
     async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        self.trace_span = ctx.trace_span.clone();
         self.base.base.open(ctx).await?;
         self.child_result = Some(exec::try_new_cache_chunk(
             self.base.base.meta.children(0).as_ref(),
@@ -222,9 +229,10 @@ impl Executor for LimitExec {
     }
 
     /// Close implements the Executor Close interface.
-    // go: LimitExec.Close L2 (no opentracing span: only the log)
+    // go: LimitExec.Close L1
     async fn close(&mut self) -> Result<(), Error> {
         let start = Instant::now();
+        let start_sys = std::time::SystemTime::now();
 
         self.child_result = None;
         let err = self.base.base.close().await;
@@ -235,6 +243,12 @@ impl Executor for LimitExec {
                 "limit executor close takes a long time",
                 "elapsed" => elapsed,
             );
+            if let Some(span) = self.trace_span.take() {
+                let child = span.start_child_at("limitExec.Close", start_sys);
+                child.finish();
+            }
+        } else {
+            self.trace_span = None;
         }
         err
     }
@@ -343,6 +357,11 @@ pub struct TableDualExec {
 
 #[async_trait]
 impl Executor for TableDualExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.TableDualExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
@@ -431,6 +450,11 @@ pub struct SelectionExec {
 
 #[async_trait]
 impl Executor for SelectionExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.SelectionExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
@@ -649,6 +673,11 @@ pub fn new_max_one_row_exec(base: BaseExecutorV2) -> MaxOneRowExec {
 
 #[async_trait]
 impl Executor for MaxOneRowExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.MaxOneRowExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
@@ -1160,6 +1189,9 @@ pub async fn eval_subquery_first_row(
 
     let begin = Instant::now();
     let res = {
+        let mut trace_guard =
+            crate::trace::SctxTraceSpanGuard::enter(sctx, "executor.EvalSubQuery");
+        let sctx = trace_guard.sctx();
         let mut b = crate::builder::new_executor_builder(
             sctx,
             Some(is),
@@ -1176,6 +1208,7 @@ pub async fn eval_subquery_first_row(
             );
             exec_ctx.pool = sctx.exec_pool();
             exec_ctx.kv_exec_details = sctx.kv_exec_details_handle();
+            exec_ctx.trace_span = sctx.trace_span();
             let row_res = match exec::open(&exec_ctx, executor.as_mut()).await {
                 Err(err) => Err(err),
                 Ok(()) => {

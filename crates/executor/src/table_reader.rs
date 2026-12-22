@@ -173,15 +173,36 @@ pub fn new_table_reader_executor_context(
     })
 }
 
-/// Construct a lightweight `tidb_kv::Context` from `DistSQLContext` (spec §8.3, `M-GOCTX`).
-// glue: M-GOCTX request source propagation from DistSQLContext
-pub(crate) fn kv_ctx_from_dctx(dctx: &DistSQLContext) -> tidb_kv::Context {
+/// Formats `Range` slice matching Go `fmt.Sprintf("%v", []*ranger.Range)` for `TRACE FORMAT='log'`.
+// glue: D14.3 TableReaderExecutor.Next trace range formatting
+fn format_ranges_for_trace(ranges: &[Range]) -> String {
+    let mut out = String::from("[");
+    for (i, r) in ranges.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&String::from_utf8_lossy(&r.string()));
+    }
+    out.push(']');
+    out
+}
+
+/// Construct a `tidb_kv::Context` from `DistSQLContext` with an optional active `TRACE` span
+/// handle (spec §8.3, `M-GOCTX`, D14.3).
+// glue: D14.3 M-GOCTX request source + TRACE span propagation into DistSQL
+pub(crate) fn kv_ctx_from_dctx_with_span(
+    dctx: &DistSQLContext,
+    trace_span: Option<&tidb_execdetails::tracing::util::SpanHandle>,
+) -> tidb_kv::Context {
     let mut base = tidb_kv::Context::background();
     if let Some(kc) = &dctx.kill_cancel {
         base = base.with_kill_cancel(kc.clone());
     }
     if let Some(exec_details) = &dctx.kv_exec_details {
         base = base.with_exec_details(Arc::clone(exec_details));
+    }
+    if let Some(span) = trace_span {
+        base = base.with_trace_span(Some(span.clone()));
     }
     if dctx.in_restricted_sql
         || !dctx.request_source_type.is_empty()
@@ -314,6 +335,17 @@ impl TableReaderExecutor {
     /// Open initializes necessary variables for using this executor.
     // go: TableReaderExecutor.Open L2 (Drop closes partial SelectResults on error; correlated column values come from ExecCtx.eval_state, N4 §3.4)
     pub async fn open_impl(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        let _trace_region = tidb_execdetails::tracing::util::start_region(
+            ctx.trace_span.as_ref(),
+            "TableReaderExecutor.Open",
+        );
+        let open_ctx;
+        let ctx = if let Some(span) = _trace_region.span_cloned() {
+            open_ctx = ctx.with_trace_span(Some(span));
+            &open_ctx
+        } else {
+            ctx
+        };
         if let Some(t) = &self.mem_tracker {
             t.reset()?;
         } else {
@@ -374,7 +406,7 @@ impl TableReaderExecutor {
 
         // kv_ctx carries DistSQL request-source metadata rather than ExecCtx; KILL is checked
         // after each response (Go select_result.go:454), and dropping the future closes workers via Drop.
-        let kv_ctx = kv_ctx_from_dctx(&self.ctx.dctx);
+        let kv_ctx = kv_ctx_from_dctx_with_span(&self.ctx.dctx, ctx.trace_span.as_ref());
 
         // Treat temporary table as dummy table, avoid sending distsql request to TiKV.
         // Calculate the kv ranges here, UnionScan relies on these kv ranges.
@@ -433,16 +465,28 @@ impl TableReaderExecutor {
     /// Next fills data into the chunk passed by its caller.
     /// The task is delegated to [`TableResultHandler`], followed by virtual column evaluation.
     // go: TableReaderExecutor.Next L1 [M-GOCTX]
-    pub async fn next_impl(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+    pub async fn next_impl(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
         if self.dummy {
             // Treat temporary table as dummy table, avoid sending distsql request to TiKV.
             req.reset();
             return Ok(());
         }
 
+        if let Some(span) = &ctx.trace_span {
+            let table_name = self
+                .table
+                .as_ref()
+                .map(|t| t.meta().name.l.as_str())
+                .unwrap_or("");
+            let range_str = format_ranges_for_trace(&self.ranges);
+            span.event(format!(
+                "table scan table: {table_name}, range: {range_str}"
+            ));
+        }
+
         // kv_ctx carries DistSQL request-source metadata rather than ExecCtx; KILL is checked
         // after each response (Go select_result.go:454), and dropping the future closes workers via Drop.
-        let kv_ctx = kv_ctx_from_dctx(&self.ctx.dctx);
+        let kv_ctx = kv_ctx_from_dctx_with_span(&self.ctx.dctx, ctx.trace_span.as_ref());
         self.result_handler
             .as_mut()
             .expect("TableReaderExecutor.Next called before Open")
@@ -767,6 +811,11 @@ pub fn build_virtual_column_info(
 
 #[async_trait]
 impl Executor for TableReaderExecutor {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.TableReaderExecutor"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
@@ -1875,6 +1924,7 @@ mod tests {
             child_result: None,
             column_idxs_used_by_child: None,
             column_swap_helper: None,
+            trace_span: None,
         };
         limit.open(&ctx).await.unwrap();
         let mut chk = exec::new_first_chunk(&limit);

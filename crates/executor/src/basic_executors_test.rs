@@ -123,6 +123,11 @@ fn source(sctx: &MockSession, n: i64, fault: Fault) -> (Box<dyn Executor>, Arc<P
 
 #[async_trait]
 impl Executor for Source {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*test.Source"
+    }
+
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }
@@ -637,6 +642,7 @@ async fn limit_inline_projection() {
         child_result: None,
         column_idxs_used_by_child: Some(vec![1]),
         column_swap_helper: Some(new_column_swap_helper(&[1])),
+        trace_span: None,
     });
     e.open(&ctx).await.unwrap();
     let mut chk = exec::new_first_chunk(e.as_ref());

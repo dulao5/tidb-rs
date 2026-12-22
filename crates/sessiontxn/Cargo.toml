@@ -16,6 +16,8 @@ tidb-kv = { workspace = true }
 tidb-sessionctx = { workspace = true }
 # infoschema.InfoSchema of the transaction (D06.3).
 tidb-infoschema = { workspace = true }
+# TRACE span handle for isolation.newOracleFuture (D14.3).
+tidb-execdetails = { workspace = true }
 # BoxFuture: the providers wait for TSO futures (N3: async).
 futures = { workspace = true }
 # staleread: the AS OF clause (D01.x), the TIMESTAMP(3) conversion (D02.x) and

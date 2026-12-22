@@ -45,6 +45,11 @@ struct VecChunkSource {
 
 #[async_trait::async_trait]
 impl Executor for VecChunkSource {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*test.VecChunkSource"
+    }
+
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }
@@ -1167,6 +1172,11 @@ fn topn_stage2_worker_error_kill_and_concurrent_close_while_spilling() {
 
     #[async_trait::async_trait]
     impl Executor for HookedChunkSource {
+        // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+        fn go_type_name(&self) -> &'static str {
+            "*test.HookedChunkSource"
+        }
+
         fn base(&self) -> &BaseExecutorV2 {
             &self.base
         }

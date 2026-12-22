@@ -213,6 +213,11 @@ impl ProjectionExec {
 
 #[async_trait]
 impl Executor for ProjectionExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.ProjectionExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
@@ -1164,6 +1169,11 @@ mod tests {
 
     #[async_trait]
     impl Executor for YieldingSource {
+        // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+        fn go_type_name(&self) -> &'static str {
+            "*test.YieldingSource"
+        }
+
         fn base(&self) -> &BaseExecutorV2 {
             &self.base
         }

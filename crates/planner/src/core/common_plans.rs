@@ -640,6 +640,12 @@ pub struct Trace {
     pub format: String,
     pub optimizer_trace: bool,
     pub optimizer_trace_target: String,
+    /// Byte offset where the inner traceable statement starts in the raw SQL text (D14.3).
+    pub inner_start_offset: usize,
+    /// Collected runtime `TRACE` spans populated by `Session::run_stmt` before `build_trace`
+    /// constructs `TraceExec` (N2: `TraceExec` runs without a `&mut Session`, D14.3).
+    pub runtime_trace:
+        Arc<parking_lot::Mutex<Option<Vec<tidb_execdetails::tracing::util::RawSpan>>>>,
 }
 
 impl PhysicalPlan for Trace {

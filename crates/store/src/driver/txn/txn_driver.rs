@@ -207,6 +207,15 @@ impl BatchGetter for TikvTxn {
         options: &'a [BatchGetOption],
     ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
         Box::pin(async move {
+            let _region =
+                tidb_execdetails::tracing::util::start_region(ctx.trace_span(), "tikvTxn.BatchGet");
+            let child_ctx;
+            let ctx = if let Some(span) = _region.span_cloned() {
+                child_ctx = ctx.with_trace_span(Some(span));
+                &child_ctx
+            } else {
+                ctx
+            };
             let snapshot = self.tikv_snapshot();
             new_buffer_batch_getter(&EmptyMemBuffer, None, &snapshot)
                 .batch_get(ctx, keys, options)

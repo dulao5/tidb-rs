@@ -20,8 +20,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -67,6 +67,202 @@ pub struct TableItem {
     pub table_id: i64,
     pub schema_version: i64,
     pub tomb: bool,
+}
+
+/// Shared interned database metadata for `CompactTableItem`.
+/// Hundreds of thousands of tables per database share a single `Arc<InternedDb>`,
+/// shrinking `CompactTableItem` to 64 bytes (80 bytes including the `Arc` header).
+#[derive(Debug)]
+struct InternedDb {
+    id: i64,
+    name: CIStr,
+    name_l: Arc<str>,
+}
+
+/// Compact shared index entry (D06.3 part2-560-spec.md §6.1, exception A3): shared via `Arc`
+/// between [`Data::by_name`] and [`Data::by_id`], interning per-database `Arc<InternedDb>`,
+/// sharing `table_name_l: Arc<str>` with the inner `by_name` map key, and omitting `table_name_o`
+/// when `o == l`.
+#[derive(Debug)]
+struct CompactTableItem {
+    db: Arc<InternedDb>,
+    table_id: i64,
+    schema_version: i64,
+    table_name_l: Arc<str>,
+    table_name_o: Option<Box<str>>,
+    tomb: bool,
+}
+
+#[inline]
+fn compact_table_name_from_orig(orig: String) -> (Arc<str>, Option<Box<str>>) {
+    if orig.is_ascii() && !orig.bytes().any(|b| b.is_ascii_uppercase()) {
+        (Arc::from(orig.as_str()), None)
+    } else {
+        let lower = tidb_base::gostd::to_lower(&orig);
+        let l: Arc<str> = Arc::from(lower.as_str());
+        let o = if lower == orig {
+            None
+        } else {
+            Some(orig.into_boxed_str())
+        };
+        (l, o)
+    }
+}
+
+impl CompactTableItem {
+    // glue: original table name casing (borrows table_name_l when o == l)
+    #[inline]
+    fn table_name_o(&self) -> &str {
+        self.table_name_o.as_deref().unwrap_or(&self.table_name_l)
+    }
+
+    // glue: reconstruct owned CIStr for API responses (SHOW TABLES, I_S.TABLES, TableItemByID)
+    #[inline]
+    fn table_name_cistr(&self) -> CIStr {
+        CIStr {
+            o: self.table_name_o().to_owned(),
+            l: self.table_name_l.to_string(),
+        }
+    }
+
+    // glue: full (o, l) CIStr table-name equality preserving Go's case-rename dedup quirk
+    #[inline]
+    fn same_table_cistr(&self, other: &Self) -> bool {
+        self.table_name_l == other.table_name_l && self.table_name_o() == other.table_name_o()
+    }
+
+    // glue: full (o, l) CIStr db+table equality preserving Go's case-rename dedup quirk
+    #[inline]
+    fn same_db_and_table_cistr(&self, other: &Self) -> bool {
+        self.db.name.l == other.db.name.l
+            && self.db.name.o == other.db.name.o
+            && self.same_table_cistr(other)
+    }
+
+    // glue: construct a tombstone at `schema_version` reusing interned Arc fields (zero string alloc)
+    #[inline]
+    fn to_tombstone(&self, schema_version: i64) -> Arc<Self> {
+        Arc::new(Self {
+            db: Arc::clone(&self.db),
+            table_id: self.table_id,
+            schema_version,
+            table_name_l: Arc::clone(&self.table_name_l),
+            table_name_o: self.table_name_o.clone(),
+            tomb: true,
+        })
+    }
+}
+
+enum VersionRemoveResult {
+    NotFound,
+    RemovedKept,
+    RemovedLast,
+}
+
+/// Multi-version chain for a single `(db_l, table_l)` or `table_id`, sorted ascending by
+/// `schema_version`. Inline `One` avoids heap `Vec` allocation in steady-state single-version
+/// tables, and `Many(Box<Vec<...>>)` keeps `size_of::<VersionChain>() == 16` bytes.
+#[derive(Clone)]
+#[allow(clippy::box_collection)] // thin Box keeps VersionChain at 16B (vs 32B) for common `One`
+enum VersionChain {
+    One(Arc<CompactTableItem>),
+    Many(Box<Vec<Arc<CompactTableItem>>>),
+}
+
+impl VersionChain {
+    // glue: borrowed ascending version slice
+    #[inline]
+    fn as_slice(&self) -> &[Arc<CompactTableItem>] {
+        match self {
+            Self::One(item) => std::slice::from_ref(item),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    // glue: latest (highest schema_version) item in this non-empty chain
+    #[inline]
+    fn latest(&self) -> &Arc<CompactTableItem> {
+        self.as_slice().last().expect("VersionChain is non-empty")
+    }
+
+    // glue: latest item whose schema_version <= query_ver
+    #[inline]
+    fn latest_at_or_before(&self, query_ver: i64) -> Option<&Arc<CompactTableItem>> {
+        match self {
+            Self::One(item) => (item.schema_version <= query_ver).then_some(item),
+            Self::Many(v) => v.iter().rev().find(|i| i.schema_version <= query_ver),
+        }
+    }
+
+    // glue: whether an entry strictly newer than `ver` and <= `cut_ver` exists (#195 anchor check)
+    #[inline]
+    fn has_anchor_after(&self, ver: i64, cut_ver: i64) -> bool {
+        match self {
+            Self::One(_) => false,
+            Self::Many(v) => v
+                .iter()
+                .any(|i| i.schema_version > ver && i.schema_version <= cut_ver),
+        }
+    }
+
+    // glue: insert or replace by schema_version; returns true if a new version slot was added
+    fn insert(&mut self, item: Arc<CompactTableItem>) -> bool {
+        let ver = item.schema_version;
+        match self {
+            Self::One(cur) => {
+                if cur.schema_version == ver {
+                    *cur = item;
+                    return false;
+                }
+                let prev = Arc::clone(cur);
+                let vec = if prev.schema_version < ver {
+                    vec![prev, item]
+                } else {
+                    vec![item, prev]
+                };
+                *self = Self::Many(Box::new(vec));
+                true
+            }
+            Self::Many(v) => match v.binary_search_by_key(&ver, |i| i.schema_version) {
+                Ok(idx) => {
+                    v[idx] = item;
+                    false
+                }
+                Err(idx) => {
+                    v.insert(idx, item);
+                    true
+                }
+            },
+        }
+    }
+
+    // glue: remove exact schema_version, demoting Many(len==1) back to One to reclaim Vec heap
+    fn remove_version(&mut self, ver: i64) -> VersionRemoveResult {
+        match self {
+            Self::One(cur) => {
+                if cur.schema_version == ver {
+                    VersionRemoveResult::RemovedLast
+                } else {
+                    VersionRemoveResult::NotFound
+                }
+            }
+            Self::Many(v) => match v.binary_search_by_key(&ver, |i| i.schema_version) {
+                Err(_) => VersionRemoveResult::NotFound,
+                Ok(idx) => {
+                    v.remove(idx);
+                    match v.len() {
+                        0 => VersionRemoveResult::RemovedLast,
+                        1 => {
+                            let sole = v.pop().expect("len == 1");
+                            *self = Self::One(sole);
+                            VersionRemoveResult::RemovedKept
+                        }
+                        _ => VersionRemoveResult::RemovedKept,
+                    }
+                }
+            },
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -117,7 +313,8 @@ fn btree_set<K: Ord, V>(ptr: &Index<K, V>, key: K, item: V) {
     ptr.write().insert(key, item);
 }
 
-type NameKey = (String, String, i64);
+type NameIndex = RwLock<BTreeMap<Arc<str>, BTreeMap<Arc<str>, VersionChain>>>;
+type IdIndex = RwLock<BTreeMap<i64, VersionChain>>;
 type IdKey = (i64, i64);
 type SchemaKey = (String, i64);
 type FkKey = (String, String, i64);
@@ -125,20 +322,21 @@ type ResidentKey = (String, i64, i64);
 
 /// Data is the core data struct of infoschema V2.
 pub struct Data {
-    /// For the TableByName API, sorted by {dbName, tableName, schemaVersion} => tableID
-    ///
-    /// If the schema version +1 but a specific table does not change, the old record is
-    /// kept and no new {dbName, tableName, schemaVersion+1} => tableID record been added.
-    ///
-    /// It means as long as we can find an item in it, the item is available, even through
-    /// the schema version maybe smaller than required.
-    by_name: Index<NameKey, TableItem>,
+    /// For the TableByName API, two-level BTreeMap `db_l -> table_l -> VersionChain`
+    /// (D06.3 part2-560-spec.md §6.1, exception A3): zero-alloc `(&str, &str)` lookups and
+    /// shared `Arc<CompactTableItem>` entries with `by_id`.
+    by_name: NameIndex,
 
-    /// For the TableByID API, sorted by {tableID, schemaVersion} => dbID
-    /// To reload model.TableInfo, we need both table ID and database ID for meta kv API.
-    /// It provides the tableID => databaseID mapping.
+    /// Exact total number of `(db_l, table_l, schema_version)` entries across `by_name` chains.
+    by_name_entries: AtomicUsize,
+
+    /// For the TableByID API, `table_id -> VersionChain` sharing `Arc<CompactTableItem>` with `by_name`.
     /// This mapping MUST be synced with byName.
-    by_id: Index<IdKey, TableItem>,
+    by_id: IdIndex,
+
+    /// Per-database `(id, O, L)` weak interner keyed by `db.l` so 700k tables share ~100
+    /// `Arc<InternedDb>`s while dropped/renamed DBs are freed immediately and pruned on GC.
+    db_interner: RwLock<HashMap<String, Vec<Weak<InternedDb>>>>,
 
     /// For the SchemaByName API, sorted by {dbName, schemaVersion} => model.DBInfo
     /// Stores the full data in memory.
@@ -337,7 +535,9 @@ pub fn new_data() -> Arc<Data> {
     table_cache.set_status_hook(Box::new(crate::metrics::new_sieve_status_hook_impl()));
     Arc::new(Data {
         by_name: RwLock::new(BTreeMap::new()),
+        by_name_entries: AtomicUsize::new(0),
         by_id: RwLock::new(BTreeMap::new()),
+        db_interner: RwLock::new(HashMap::new()),
         schema_map: RwLock::new(BTreeMap::new()),
         schema_id2_name: RwLock::new(BTreeMap::new()),
         referred_foreign_keys: RwLock::new(BTreeMap::new()),
@@ -492,10 +692,19 @@ impl Data {
         }
         let db_l = tidb_base::gostd::to_lower(db_name);
         let tbl_l = tidb_base::gostd::to_lower(table_name);
+        self.incompatible_error_by_lower_name(&db_l, &tbl_l)
+    }
+
+    /// Lowercased variant of [`Self::incompatible_error_by_name`] avoiding redundant `to_lower()`
+    /// allocations when callers already hold `CIStr::l`.
+    fn incompatible_error_by_lower_name(&self, db_l: &str, tbl_l: &str) -> Option<Error> {
+        if !self.has_incompatible.load(Ordering::Acquire) {
+            return None;
+        }
         let tid = self
             .incompatible_by_name
             .read()
-            .get(&(db_l, tbl_l))
+            .get(&(db_l.to_owned(), tbl_l.to_owned()))
             .copied()?;
         self.incompatible_error_by_id(tid)
     }
@@ -558,14 +767,111 @@ impl Data {
             .set_capacity_and_wait_evict(schema_cache_capacity(capacity));
     }
 
+    // glue: intern per-database `(id, CIStr, Arc<str>)` via Weak refs so live tables share one Arc
+    // while dropped/renamed databases do not leak across churn
+    fn intern_db(&self, db_id: i64, db: &CIStr) -> Arc<InternedDb> {
+        {
+            let guard = self.db_interner.read();
+            if let Some(bucket) = guard.get(&db.l)
+                && let Some(found) = bucket
+                    .iter()
+                    .find_map(|w| w.upgrade().filter(|c| c.id == db_id && c.name.o == db.o))
+            {
+                return found;
+            }
+        }
+        let mut guard = self.db_interner.write();
+        let bucket = guard.entry(db.l.clone()).or_default();
+        bucket.retain(|w| w.strong_count() > 0);
+        if let Some(found) = bucket
+            .iter()
+            .find_map(|w| w.upgrade().filter(|c| c.id == db_id && c.name.o == db.o))
+        {
+            return found;
+        }
+        let arc = Arc::new(InternedDb {
+            id: db_id,
+            name: db.clone(),
+            name_l: Arc::from(db.l.as_str()),
+        });
+        bucket.push(Arc::downgrade(&arc));
+        arc
+    }
+
+    // glue: sweep dead Weak<InternedDb> entries and empty db_interner buckets during GC
+    fn prune_db_interner(&self) {
+        let mut guard = self.db_interner.write();
+        guard.retain(|_, bucket| {
+            bucket.retain(|w| w.strong_count() > 0);
+            !bucket.is_empty()
+        });
+    }
+
+    // glue: build a shared Arc<CompactTableItem> from TableItem (interning db and table_name_l)
+    fn make_compact_item(&self, item: TableItem) -> Arc<CompactTableItem> {
+        let db = self.intern_db(item.db_id, &item.db_name);
+        let table_name_l: Arc<str> = Arc::from(item.table_name.l.as_str());
+        let table_name_o = if item.table_name.o == item.table_name.l {
+            None
+        } else {
+            Some(item.table_name.o.into_boxed_str())
+        };
+        Arc::new(CompactTableItem {
+            db,
+            table_id: item.table_id,
+            schema_version: item.schema_version,
+            table_name_l,
+            table_name_o,
+            tomb: item.tomb,
+        })
+    }
+
+    // glue: insert shared Arc<CompactTableItem> into both by_id and two-level by_name
+    fn insert_compact_item(&self, compact: Arc<CompactTableItem>) {
+        {
+            let mut by_id = self.by_id.write();
+            match by_id.get_mut(&compact.table_id) {
+                Some(chain) => {
+                    chain.insert(Arc::clone(&compact));
+                }
+                None => {
+                    by_id.insert(compact.table_id, VersionChain::One(Arc::clone(&compact)));
+                }
+            }
+        }
+        let mut by_name = self.by_name.write();
+        let added = if let Some(inner) = by_name.get_mut(compact.db.name_l.as_ref()) {
+            if let Some(chain) = inner.get_mut(compact.table_name_l.as_ref()) {
+                chain.insert(compact)
+            } else {
+                let tbl_key = Arc::clone(&compact.table_name_l);
+                inner.insert(tbl_key, VersionChain::One(compact));
+                true
+            }
+        } else {
+            let db_key = Arc::clone(&compact.db.name_l);
+            let tbl_key = Arc::clone(&compact.table_name_l);
+            let mut inner = BTreeMap::new();
+            inner.insert(tbl_key, VersionChain::One(compact));
+            by_name.insert(db_key, inner);
+            true
+        };
+        if added {
+            self.by_name_entries.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     // go: Data.add L1
     pub fn add(&self, item: TableItem, tbl: TableRef) {
-        btree_set(&self.by_id, by_id_key(&item), item.clone());
-        btree_set(&self.by_name, by_name_key(&item), item.clone());
+        let table_id = item.table_id;
+        let schema_version = item.schema_version;
+        let compact = self.make_compact_item(item);
+        let db_arc = Arc::clone(&compact.db);
+        self.insert_compact_item(compact);
         self.table_cache.set(
             TableCacheKey {
-                table_id: item.table_id,
-                schema_version: item.schema_version,
+                table_id,
+                schema_version,
             },
             Arc::clone(&tbl),
         );
@@ -574,7 +880,7 @@ impl Data {
             for def in pi.definitions.iter().flatten() {
                 let p = PartitionItem {
                     partition_id: def.id,
-                    schema_version: item.schema_version,
+                    schema_version,
                     table_id: tbl.meta().id,
                     tomb: false,
                 };
@@ -583,9 +889,9 @@ impl Data {
         }
         if infoschemacontext::has_special_attributes(ti) {
             let r = TableInfoItem {
-                db_name: item.db_name.clone(),
-                table_id: item.table_id,
-                schema_version: item.schema_version,
+                db_name: db_arc.name.clone(),
+                table_id,
+                schema_version,
                 table_info: Some(Arc::clone(ti)),
                 tomb: false,
             };
@@ -597,8 +903,122 @@ impl Data {
     /// `btreeSet(&b.infoData.byID, &item)` / `byName` in `createSchemaTablesForDB`).
     // go-part: Builder.createSchemaTablesForDB
     pub fn add_name_only(&self, item: TableItem) {
-        btree_set(&self.by_id, by_id_key(&item), item.clone());
-        btree_set(&self.by_name, by_name_key(&item), item);
+        let compact = self.make_compact_item(item);
+        self.insert_compact_item(compact);
+    }
+
+    const RELOAD_WRITE_BATCH: usize = 256;
+
+    // glue: write one prepared chunk of `CompactTableItem`s into `by_id` and `by_name`
+    fn insert_name_only_chunk(&self, db: &Arc<InternedDb>, batch: &mut Vec<Arc<CompactTableItem>>) {
+        {
+            let mut by_id = self.by_id.write();
+            for compact in batch.iter() {
+                match by_id.get_mut(&compact.table_id) {
+                    Some(chain) => {
+                        chain.insert(Arc::clone(compact));
+                    }
+                    None => {
+                        by_id.insert(compact.table_id, VersionChain::One(Arc::clone(compact)));
+                    }
+                }
+            }
+        }
+        {
+            let mut by_name = self.by_name.write();
+            let mut added = 0usize;
+            let inner = match by_name.get_mut(db.name_l.as_ref()) {
+                Some(inner) => inner,
+                None => {
+                    by_name.insert(Arc::clone(&db.name_l), BTreeMap::new());
+                    by_name
+                        .get_mut(db.name_l.as_ref())
+                        .expect("just inserted db key")
+                }
+            };
+            for compact in batch.drain(..) {
+                if let Some(chain) = inner.get_mut(compact.table_name_l.as_ref()) {
+                    if chain.insert(compact) {
+                        added += 1;
+                    }
+                } else {
+                    let tbl_key = Arc::clone(&compact.table_name_l);
+                    inner.insert(tbl_key, VersionChain::One(compact));
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                self.by_name_entries.fetch_add(added, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Bulk-insert name-to-ID mappings for a single database during full load (sync variant),
+    /// interning the database metadata once and inserting in bounded chunks.
+    // go-part: Builder.createSchemaTablesForDB
+    pub fn add_name_only_batch(
+        &self,
+        db_name: &CIStr,
+        db_id: i64,
+        schema_version: i64,
+        entries: impl IntoIterator<Item = (String, i64)>,
+    ) {
+        let db = self.intern_db(db_id, db_name);
+        let mut iter = entries.into_iter();
+        let mut batch: Vec<Arc<CompactTableItem>> = Vec::with_capacity(Self::RELOAD_WRITE_BATCH);
+        loop {
+            batch.clear();
+            for (name, table_id) in iter.by_ref().take(Self::RELOAD_WRITE_BATCH) {
+                let (table_name_l, table_name_o) = compact_table_name_from_orig(name);
+                batch.push(Arc::new(CompactTableItem {
+                    db: Arc::clone(&db),
+                    table_id,
+                    schema_version,
+                    table_name_l,
+                    table_name_o,
+                    tomb: false,
+                }));
+            }
+            if batch.is_empty() {
+                break;
+            }
+            self.insert_name_only_chunk(&db, &mut batch);
+        }
+    }
+
+    /// Non-starving async bulk-insert of name-to-ID mappings for a single database during full
+    /// reload (D06.3 part2-560-spec.md §7.3), yielding cooperatively between 256-entry write
+    /// batches so concurrent readers and Tokio tasks are not starved.
+    // go-part: Builder.createSchemaTablesForDB
+    pub async fn add_name_only_batch_async(
+        &self,
+        db_name: &CIStr,
+        db_id: i64,
+        schema_version: i64,
+        entries: impl IntoIterator<Item = (String, i64)>,
+    ) {
+        let db = self.intern_db(db_id, db_name);
+        let mut iter = entries.into_iter();
+        let mut batch: Vec<Arc<CompactTableItem>> = Vec::with_capacity(Self::RELOAD_WRITE_BATCH);
+        loop {
+            batch.clear();
+            for (name, table_id) in iter.by_ref().take(Self::RELOAD_WRITE_BATCH) {
+                let (table_name_l, table_name_o) = compact_table_name_from_orig(name);
+                batch.push(Arc::new(CompactTableItem {
+                    db: Arc::clone(&db),
+                    table_id,
+                    schema_version,
+                    table_name_l,
+                    table_name_o,
+                    tomb: false,
+                }));
+            }
+            if batch.is_empty() {
+                break;
+            }
+            self.insert_name_only_chunk(&db, &mut batch);
+            tokio::task::yield_now().await;
+        }
     }
 
     /// LoadOrStore: an existing entry is kept.
@@ -613,6 +1033,7 @@ impl Data {
     // go: Data.addDB L1
     pub fn add_db(&self, schema_version: i64, mut db_info: DBInfo) {
         db_info.deprecated.tables = None;
+        db_info.table_name2_id = None;
         self.add_db_arc(schema_version, Arc::new(db_info));
     }
 
@@ -638,19 +1059,22 @@ impl Data {
     // go: Data.remove L1
     pub fn remove(&self, mut item: TableItem) {
         item.tomb = true;
-        btree_set(&self.by_id, by_id_key(&item), item.clone());
-        btree_set(&self.by_name, by_name_key(&item), item.clone());
+        let table_id = item.table_id;
+        let schema_version = item.schema_version;
+        let compact = self.make_compact_item(item);
+        let db_arc = Arc::clone(&compact.db);
+        self.insert_compact_item(compact);
         let r = TableInfoItem {
-            db_name: item.db_name.clone(),
-            table_id: item.table_id,
-            schema_version: item.schema_version,
+            db_name: db_arc.name.clone(),
+            table_id,
+            schema_version,
             table_info: None,
             tomb: true,
         };
         btree_set(&self.table_info_resident, table_info_item_key(&r), r);
         self.table_cache.remove(&TableCacheKey {
-            table_id: item.table_id,
-            schema_version: item.schema_version,
+            table_id,
+            schema_version,
         });
     }
 
@@ -896,16 +1320,14 @@ const GC_DELETE_BATCH: usize = 64;
 /// InfoSchema at v5 (a stale read, `tidb_snapshot`) then reports "table doesn't exist".
 /// tidb-rs keeps, per table, the newest item at or below the cut (what a reader at the cut
 /// uses) and deletes only the items older than it.
-// go: gcCollectTableItem L2 (deviation #195: keep newest item <= cut; S3 chunked read lock)
+// go: gcCollectTableItem L2 (deviation #195: keep newest item <= cut; S3/S4 chunked two-level read lock)
 fn gc_collect_table_item(
-    by_name: &Index<NameKey, TableItem>,
+    by_name: &NameIndex,
     cut_ver: i64,
     max_items: usize,
-) -> Vec<TableItem> {
+) -> Vec<Arc<CompactTableItem>> {
     let mut dels = Vec::new();
-    let mut cursor: Option<NameKey> = None;
-    let mut prev_key: Option<(String, String)> = None;
-    let mut anchored = false;
+    let mut cursor: Option<(Arc<str>, Arc<str>)> = None;
     // Example:
     // gcOldVersion to v4
     //	db3 tbl1 v5
@@ -919,34 +1341,42 @@ fn gc_collect_table_item(
         let mut scanned = 0usize;
         let mut reached_end = true;
         {
-            let bt = by_name.read();
-            let upper = match &cursor {
-                None => std::ops::Bound::Unbounded,
-                Some(last) => std::ops::Bound::Excluded(last.clone()),
+            let outer = by_name.read();
+            let outer_bound = match &cursor {
+                None => Bound::Unbounded,
+                Some((cur_db, _)) => Bound::Included(cur_db.as_ref()),
             };
-            for (k, item) in bt.range((std::ops::Bound::Unbounded, upper)).rev() {
-                scanned += 1;
-                let same = prev_key
-                    .as_ref()
-                    .is_some_and(|(d, t)| *d == item.db_name.l && *t == item.table_name.l);
-                if !same {
-                    anchored = false;
-                    prev_key = Some((item.db_name.l.clone(), item.table_name.l.clone()));
-                }
-                if anchored {
-                    dels.push(item.clone());
-                    if dels.len() >= max_items {
-                        reached_end = true;
-                        break;
+            'outer_loop: for (db_l, inner) in
+                outer.range::<str, _>((Bound::Unbounded, outer_bound)).rev()
+            {
+                let inner_bound = match &cursor {
+                    Some((cur_db, cur_tbl)) if db_l.as_ref() == cur_db.as_ref() => {
+                        Bound::Excluded(cur_tbl.as_ref())
                     }
-                }
-                if item.schema_version <= cut_ver {
-                    anchored = true;
-                }
-                if scanned >= GC_CHUNK_SCAN {
-                    cursor = Some(k.clone());
-                    reached_end = false;
-                    break;
+                    _ => Bound::Unbounded,
+                };
+                for (tbl_l, chain) in inner.range::<str, _>((Bound::Unbounded, inner_bound)).rev() {
+                    scanned += 1;
+                    if let VersionChain::Many(items) = chain {
+                        let mut anchored = false;
+                        for item in items.iter().rev() {
+                            if anchored {
+                                dels.push(Arc::clone(item));
+                                if dels.len() >= max_items {
+                                    reached_end = true;
+                                    break 'outer_loop;
+                                }
+                            }
+                            if item.schema_version <= cut_ver {
+                                anchored = true;
+                            }
+                        }
+                    }
+                    if scanned >= GC_CHUNK_SCAN {
+                        cursor = Some((Arc::clone(db_l), Arc::clone(tbl_l)));
+                        reached_end = false;
+                        break 'outer_loop;
+                    }
                 }
             }
         }
@@ -1055,9 +1485,10 @@ impl Data {
     pub fn gc_old_version(&self, schema_version: i64) -> (usize, i64) {
         // log-skip: pkg/infoschema/infoschema_v2.go:510 A3 RwLock<BTreeMap> cannot have CAS write conflicts
         let Some(_gc_guard) = self.gc_mu.try_lock() else {
-            return (0, self.by_name.read().len() as i64);
+            return (0, self.by_name_entries.load(Ordering::Relaxed) as i64);
         };
-        if self.by_name.read().is_empty() {
+        if self.by_name_entries.load(Ordering::Relaxed) == 0 {
+            self.prune_db_interner();
             return (0, 0);
         }
 
@@ -1068,28 +1499,41 @@ impl Data {
         // simultaneously) + per-entry re-verification + lock-free SIEVE cleanup.
         let mut total_deleted = 0usize;
         for batch in candidates.chunks(GC_DELETE_BATCH) {
-            let mut confirmed = Vec::with_capacity(batch.len());
+            let mut confirmed: Vec<&Arc<CompactTableItem>> = Vec::with_capacity(batch.len());
             {
                 let mut by_name = self.by_name.write();
                 for ti in batch {
                     if ti.schema_version >= schema_version {
                         continue;
                     }
-                    let k = by_name_key(ti);
-                    let upper = (
-                        ti.db_name.l.clone(),
-                        ti.table_name.l.clone(),
-                        schema_version,
-                    );
-                    let has_anchor = by_name
-                        .range((
-                            std::ops::Bound::Excluded(&k),
-                            std::ops::Bound::Included(&upper),
-                        ))
-                        .next()
-                        .is_some();
-                    if has_anchor && by_name.remove(&k).is_some() {
-                        confirmed.push(ti);
+                    let mut remove_db = false;
+                    if let Some(inner) = by_name.get_mut(ti.db.name_l.as_ref()) {
+                        let mut remove_tbl = false;
+                        if let Some(chain) = inner.get_mut(ti.table_name_l.as_ref())
+                            && chain.has_anchor_after(ti.schema_version, schema_version)
+                        {
+                            match chain.remove_version(ti.schema_version) {
+                                VersionRemoveResult::NotFound => {}
+                                VersionRemoveResult::RemovedKept => {
+                                    self.by_name_entries.fetch_sub(1, Ordering::Relaxed);
+                                    confirmed.push(ti);
+                                }
+                                VersionRemoveResult::RemovedLast => {
+                                    remove_tbl = true;
+                                    self.by_name_entries.fetch_sub(1, Ordering::Relaxed);
+                                    confirmed.push(ti);
+                                }
+                            }
+                        }
+                        if remove_tbl {
+                            inner.remove(ti.table_name_l.as_ref());
+                            if inner.is_empty() {
+                                remove_db = true;
+                            }
+                        }
+                    }
+                    if remove_db {
+                        by_name.remove(ti.db.name_l.as_ref());
                     }
                 }
             }
@@ -1097,7 +1541,16 @@ impl Data {
                 {
                     let mut by_id = self.by_id.write();
                     for ti in &confirmed {
-                        by_id.remove(&by_id_key(ti));
+                        let remove_id = match by_id.get_mut(&ti.table_id) {
+                            Some(chain) => matches!(
+                                chain.remove_version(ti.schema_version),
+                                VersionRemoveResult::RemovedLast
+                            ),
+                            None => false,
+                        };
+                        if remove_id {
+                            by_id.remove(&ti.table_id);
+                        }
                     }
                 }
                 // Intentional Rust improvement over Go `Data.GCOldVersion` (D06.4 part 2): evict
@@ -1115,10 +1568,18 @@ impl Data {
             }
         }
 
+        // Release our temporary `Arc<CompactTableItem>` handles before pruning `db_interner` so
+        // `Weak<InternedDb>` entries from items deleted in this GC round are reclaimed at once.
+        drop(candidates);
+
         // collect and remove old referredForeignKeyItems
         let _ = self.gc_old_fk_version(schema_version);
+        self.prune_db_interner();
 
-        (total_deleted, self.by_name.read().len() as i64)
+        (
+            total_deleted,
+            self.by_name_entries.load(Ordering::Relaxed) as i64,
+        )
     }
 
     /// resetBeforeFullLoad is called before a full recreate operation within
@@ -1128,7 +1589,35 @@ impl Data {
         reset_table_info_resident_before_full_load(&self.table_info_resident, schema_version);
 
         reset_by_id_before_full_load(&self.by_id, schema_version);
-        reset_by_name_before_full_load(&self.by_name, schema_version);
+        reset_by_name_before_full_load(&self.by_name, &self.by_name_entries, schema_version);
+
+        reset_schema_map_before_full_load(&self.schema_map, schema_version);
+        reset_schema_id2_name_before_full_load(&self.schema_id2_name, schema_version);
+
+        reset_pid2_tid_before_full_load(&self.pid2tid, schema_version);
+        reset_fk_before_full_load(&self.referred_foreign_keys, schema_version);
+    }
+
+    /// Non-starving async variant of [`Self::reset_before_full_load`] (D06.3 part2-560-spec.md
+    /// §7.3), yielding cooperatively between 256-entry write chunks so concurrent readers and
+    /// Tokio tasks are not starved during full reload.
+    // go-part: Data.resetBeforeFullLoad
+    pub async fn reset_before_full_load_async(&self, schema_version: i64) {
+        reset_table_info_resident_before_full_load(&self.table_info_resident, schema_version);
+
+        let mut id_cursor: Option<i64> = None;
+        while reset_by_id_chunk(&self.by_id, schema_version, &mut id_cursor) {
+            tokio::task::yield_now().await;
+        }
+        let mut name_cursor: Option<(Arc<str>, Arc<str>)> = None;
+        while reset_by_name_chunk(
+            &self.by_name,
+            &self.by_name_entries,
+            schema_version,
+            &mut name_cursor,
+        ) {
+            tokio::task::yield_now().await;
+        }
 
         reset_schema_map_before_full_load(&self.schema_map, schema_version);
         reset_schema_id2_name_before_full_load(&self.schema_id2_name, schema_version);
@@ -1154,41 +1643,126 @@ fn reset_pivots<K: Ord, V: Clone>(bt: &BTreeMap<K, V>, same: impl Fn(&V, &V) -> 
     items
 }
 
-// go: resetByIDBeforeFullLoad L2 (A3: collects the items, then writes; same items as Go's batches)
-fn reset_by_id_before_full_load(ptr: &Index<IdKey, TableItem>, schema_version: i64) {
-    let items = reset_pivots(&ptr.read(), |p, i| p.table_id == i.table_id);
-    for item in items {
-        let t = TableItem {
-            db_name: item.db_name,
-            db_id: item.db_id,
-            table_name: item.table_name,
-            table_id: item.table_id,
-            schema_version,
-            tomb: true,
+const RESET_CHUNK: usize = 256;
+
+// glue: advance one 256-entry write chunk of `reset_by_id_before_full_load`
+fn reset_by_id_chunk(ptr: &IdIndex, schema_version: i64, cursor: &mut Option<i64>) -> bool {
+    let mut processed = 0usize;
+    let mut next_cursor: Option<i64> = None;
+    {
+        let mut by_id = ptr.write();
+        let lower = match *cursor {
+            None => Bound::Unbounded,
+            Some(id) => Bound::Excluded(id),
         };
-        btree_set(ptr, by_id_key(&t), t);
+        for (&tid, chain) in by_id.range_mut((lower, Bound::Unbounded)) {
+            let tomb = chain.latest().to_tombstone(schema_version);
+            chain.insert(tomb);
+            next_cursor = Some(tid);
+            processed += 1;
+            if processed >= RESET_CHUNK {
+                break;
+            }
+        }
+    }
+    *cursor = next_cursor;
+    processed >= RESET_CHUNK
+}
+
+// go: resetByIDBeforeFullLoad L2 (A3: chunked in-place chain tombstone update; same items as Go's batches)
+fn reset_by_id_before_full_load(ptr: &IdIndex, schema_version: i64) {
+    let mut cursor: Option<i64> = None;
+    while reset_by_id_chunk(ptr, schema_version, &mut cursor) {}
+}
+
+// glue: advance one 256-entry write chunk of `reset_by_name_before_full_load`
+fn reset_by_name_chunk(
+    ptr: &NameIndex,
+    by_name_entries: &AtomicUsize,
+    schema_version: i64,
+    cursor: &mut Option<(Arc<str>, Arc<str>)>,
+) -> bool {
+    let mut processed = 0usize;
+    let mut added = 0usize;
+    let mut next_cursor: Option<(Arc<str>, Arc<str>)> = None;
+    {
+        let mut by_name = ptr.write();
+        let outer_lower = match cursor.as_ref() {
+            None => Bound::Unbounded,
+            Some((cur_db, _)) => Bound::Included(cur_db.as_ref()),
+        };
+        'outer: for (db_l, inner) in by_name.range_mut::<str, _>((outer_lower, Bound::Unbounded)) {
+            let inner_lower = match cursor.as_ref() {
+                Some((cur_db, cur_tbl)) if db_l.as_ref() == cur_db.as_ref() => {
+                    Bound::Excluded(cur_tbl.as_ref())
+                }
+                _ => Bound::Unbounded,
+            };
+            for (tbl_l, chain) in inner.range_mut::<str, _>((inner_lower, Bound::Unbounded)) {
+                // Preserve Go's exact `reset_pivots` casing selection when case-only renames
+                // exist in the same `(db_l, table_l)` chain: the last distinct
+                // `(db_name, table_name)` pivot in descending order wins the
+                // `(db_l, table_l, schema_version)` tombstone slot.
+                let mut last_pivot: Option<&CompactTableItem> = None;
+                for item in chain.as_slice().iter().rev() {
+                    if last_pivot.is_none_or(|p| !p.same_db_and_table_cistr(item)) {
+                        last_pivot = Some(item);
+                    }
+                }
+                if let Some(pivot) = last_pivot {
+                    let tomb = pivot.to_tombstone(schema_version);
+                    if chain.insert(tomb) {
+                        added += 1;
+                    }
+                }
+                next_cursor = Some((Arc::clone(db_l), Arc::clone(tbl_l)));
+                processed += 1;
+                if processed >= RESET_CHUNK {
+                    break 'outer;
+                }
+            }
+        }
+        if added > 0 {
+            by_name_entries.fetch_add(added, Ordering::Relaxed);
+        }
+    }
+    *cursor = next_cursor;
+    processed >= RESET_CHUNK
+}
+
+// go: resetByNameBeforeFullLoad L2 (A3: chunked in-place two-level chain tombstone update; same items as Go's batches)
+fn reset_by_name_before_full_load(
+    ptr: &NameIndex,
+    by_name_entries: &AtomicUsize,
+    schema_version: i64,
+) {
+    let mut cursor: Option<(Arc<str>, Arc<str>)> = None;
+    while reset_by_name_chunk(ptr, by_name_entries, schema_version, &mut cursor) {}
+}
+
+// glue: chunked write helper for auxiliary index resets (avoids 1 write lock per tombstone)
+fn btree_set_chunked<K: Ord, V>(
+    ptr: &Index<K, V>,
+    items: Vec<V>,
+    mut to_tomb: impl FnMut(V) -> (K, V),
+) {
+    let mut iter = items.into_iter();
+    loop {
+        let mut batch = Vec::with_capacity(RESET_CHUNK);
+        for item in iter.by_ref().take(RESET_CHUNK) {
+            batch.push(to_tomb(item));
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let mut m = ptr.write();
+        for (k, v) in batch {
+            m.insert(k, v);
+        }
     }
 }
 
-// go: resetByNameBeforeFullLoad L2 (A3: collects the items, then writes; same items as Go's batches)
-fn reset_by_name_before_full_load(ptr: &Index<NameKey, TableItem>, schema_version: i64) {
-    let items = reset_pivots(&ptr.read(), |p, i| {
-        p.db_name == i.db_name && p.table_name == i.table_name
-    });
-    for item in items {
-        let t = TableItem {
-            db_name: item.db_name,
-            db_id: item.db_id,
-            table_name: item.table_name,
-            table_id: item.table_id,
-            schema_version,
-            tomb: true,
-        };
-        btree_set(ptr, by_name_key(&t), t);
-    }
-}
-
-// go: resetTableInfoResidentBeforeFullLoad L2 (A3: collects the items, then writes)
+// go: resetTableInfoResidentBeforeFullLoad L2 (A3: collects the items, then writes in chunks)
 fn reset_table_info_resident_before_full_load(
     ptr: &Index<ResidentKey, TableInfoItem>,
     schema_version: i64,
@@ -1196,7 +1770,7 @@ fn reset_table_info_resident_before_full_load(
     let items = reset_pivots(&ptr.read(), |p, i| {
         p.db_name == i.db_name && p.table_id == i.table_id
     });
-    for item in items {
+    btree_set_chunked(ptr, items, |item| {
         let t = TableInfoItem {
             db_name: item.db_name,
             table_id: item.table_id,
@@ -1204,57 +1778,57 @@ fn reset_table_info_resident_before_full_load(
             table_info: None,
             tomb: true,
         };
-        btree_set(ptr, table_info_item_key(&t), t);
-    }
+        (table_info_item_key(&t), t)
+    });
 }
 
-// go: resetSchemaMapBeforeFullLoad L2 (A3: collects the items, then writes)
+// go: resetSchemaMapBeforeFullLoad L2 (A3: collects the items, then writes in chunks)
 fn reset_schema_map_before_full_load(ptr: &Index<SchemaKey, SchemaItem>, schema_version: i64) {
     let items = reset_pivots(&ptr.read(), |p, i| p.name() == i.name());
-    for item in items {
+    btree_set_chunked(ptr, items, |item| {
         let s = SchemaItem {
             db_info: item.db_info,
             schema_version,
             tomb: true,
         };
-        btree_set(ptr, schema_item_key(&s), s);
-    }
+        (schema_item_key(&s), s)
+    });
 }
 
-// go: resetSchemaID2NameBeforeFullLoad L2 (A3: collects the items, then writes)
+// go: resetSchemaID2NameBeforeFullLoad L2 (A3: collects the items, then writes in chunks)
 fn reset_schema_id2_name_before_full_load(ptr: &Index<IdKey, SchemaIDName>, schema_version: i64) {
     let items = reset_pivots(&ptr.read(), |p, i| p.id == i.id);
-    for item in items {
+    btree_set_chunked(ptr, items, |item| {
         let s = SchemaIDName {
             id: item.id,
             name: item.name,
             schema_version,
             tomb: true,
         };
-        btree_set(ptr, schema_id_name_key(&s), s);
-    }
+        (schema_id_name_key(&s), s)
+    });
 }
 
-// go: resetPID2TIDBeforeFullLoad L2 (A3: collects the items, then writes; same items as Go's batches)
+// go: resetPID2TIDBeforeFullLoad L2 (A3: collects the items, then writes in chunks; same items as Go's batches)
 fn reset_pid2_tid_before_full_load(ptr: &Index<IdKey, PartitionItem>, schema_version: i64) {
     let items = reset_pivots(&ptr.read(), |p, i| p.partition_id == i.partition_id);
-    for item in items {
+    btree_set_chunked(ptr, items, |item| {
         let p = PartitionItem {
             partition_id: item.partition_id,
             table_id: item.table_id,
             schema_version,
             tomb: true,
         };
-        btree_set(ptr, partition_item_key(&p), p);
-    }
+        (partition_item_key(&p), p)
+    });
 }
 
-// go: resetFKBeforeFullLoad L2 (A3: collects the items, then writes)
+// go: resetFKBeforeFullLoad L2 (A3: collects the items, then writes in chunks)
 fn reset_fk_before_full_load(ptr: &Index<FkKey, ReferredForeignKeyItem>, schema_version: i64) {
     let items = reset_pivots(&ptr.read(), |p, i| {
         p.db_name == i.db_name && p.table_name == i.table_name
     });
-    for item in items {
+    btree_set_chunked(ptr, items, |item| {
         let f = ReferredForeignKeyItem {
             db_name: item.db_name,
             table_name: item.table_name,
@@ -1262,22 +1836,8 @@ fn reset_fk_before_full_load(ptr: &Index<FkKey, ReferredForeignKeyItem>, schema_
             tomb: true,
             referred_fk_info: Vec::new(),
         };
-        btree_set(ptr, referred_foreign_key_item_key(&f), f);
-    }
-}
-
-// go: compareByID L2 (A3: the order is the map key)
-fn by_id_key(a: &TableItem) -> IdKey {
-    (a.table_id, a.schema_version)
-}
-
-// go: compareByName L2 (A3: the order is the map key)
-fn by_name_key(a: &TableItem) -> NameKey {
-    (
-        a.db_name.l.clone(),
-        a.table_name.l.clone(),
-        a.schema_version,
-    )
+        (referred_foreign_key_item_key(&f), f)
+    });
 }
 
 // go: compareTableInfoItem L2 (A3: the order is the map key)
@@ -1307,9 +1867,10 @@ fn referred_foreign_key_item_key(a: &ReferredForeignKeyItem) -> FkKey {
 
 /// The values of Go's `context.Context` the v2 lookups read: the refill option
 /// ([`with_refill_option`]).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Ctx {
     refill: Option<bool>,
+    trace_span: Option<tidb_execdetails::tracing::util::SpanHandle>,
 }
 
 impl Ctx {
@@ -1317,6 +1878,16 @@ impl Ctx {
     // glue: Go context.Background (M-GOCTX)
     pub fn background() -> Ctx {
         Ctx::default()
+    }
+
+    /// Attaches an active `TRACE` span handle for `infoschema.loadTableInfo` (D14.3).
+    // glue: D14.3 TRACE span propagation into InfoSchemaV2
+    pub fn with_trace_span(
+        mut self,
+        span: Option<tidb_execdetails::tracing::util::SpanHandle>,
+    ) -> Ctx {
+        self.trace_span = span;
+        self
     }
 }
 
@@ -1345,50 +1916,6 @@ pub fn new_info_schema_v2(
         factory,
         ts: 0,
     }
-}
-
-/// Go `search(bt, schemaVersion, end, matchFn)`: the latest item matching `end` whose
-/// schema version is at most `schema_version`; not ok if it is a tomb.
-// go: search L1
-fn search<K: Ord>(
-    bt: &BTreeMap<K, TableItem>,
-    schema_version: i64,
-    end_key: K,
-    end: &TableItem,
-    match_fn: impl Fn(&TableItem, &TableItem) -> bool,
-) -> (Option<TableItem>, bool) {
-    let mut ok = false;
-    let mut target: Option<&TableItem> = None;
-    // Iterate through the btree, find the query item whose schema version is the largest one (latest).
-    for item in bt.range(..=end_key).rev().map(|(_, v)| v) {
-        if !match_fn(end, item) {
-            break;
-        }
-        if item.schema_version > schema_version {
-            // We're seaching historical snapshot, and this record is newer than us, we can't use it.
-            // Skip the record.
-            continue;
-        }
-        // schema version of the items should <= query's schema version.
-        match target {
-            None => {
-                // The first one found.
-                ok = true;
-                target = Some(item);
-            }
-            Some(t) => {
-                // The latest one
-                if item.schema_version > t.schema_version {
-                    target = Some(item);
-                }
-            }
-        }
-    }
-    if ok && target.is_some_and(|t| t.tomb) {
-        // If the item is a tomb record, the table is dropped.
-        ok = false;
-    }
-    (target.cloned(), ok)
 }
 
 /// TableItem is exported from tableItem.
@@ -1428,24 +1955,29 @@ impl InfoSchemaV2 {
         tmp
     }
 
-    // go: infoschemaV2.searchTableItemByID L1
-    fn search_table_item_by_id(&self, table_id: i64) -> (Option<TableItem>, bool) {
-        let eq = |a: &TableItem, b: &TableItem| a.table_id == b.table_id;
-        let end = TableItem {
-            db_name: CIStr::default(),
-            db_id: 0,
-            table_name: CIStr::default(),
-            table_id,
-            schema_version: i64::MAX,
-            tomb: false,
-        };
-        search(
-            &self.data.by_id.read(),
-            self.schema_meta_version(),
-            by_id_key(&end),
-            &end,
-            eq,
-        )
+    // go: infoschemaV2.searchTableItemByID L2 (A3: zero-alloc direct lookup in VersionChain)
+    fn search_table_item_by_id(&self, table_id: i64) -> Option<Arc<CompactTableItem>> {
+        let ver = self.schema_meta_version();
+        let bt = self.data.by_id.read();
+        bt.get(&table_id)
+            .and_then(|chain| chain.latest_at_or_before(ver))
+            .filter(|itm| !itm.tomb)
+            .map(Arc::clone)
+    }
+
+    // glue: zero-alloc lookup in two-level by_name BTreeMap for TableByName / TableByNameResident
+    fn search_table_item_by_name(
+        &self,
+        schema_l: &str,
+        tbl_l: &str,
+    ) -> Option<Arc<CompactTableItem>> {
+        let ver = self.schema_meta_version();
+        let bt = self.data.by_name.read();
+        bt.get(schema_l)
+            .and_then(|inner| inner.get(tbl_l))
+            .and_then(|chain| chain.latest_at_or_before(ver))
+            .filter(|itm| !itm.tomb)
+            .map(Arc::clone)
     }
 
     /// TableByID implements the InfoSchema interface.
@@ -1466,15 +1998,13 @@ impl InfoSchemaV2 {
         if let Some(err) = self.data.incompatible_error_by_id(id) {
             return Err(err);
         }
-        let (itm, ok) = self.search_table_item_by_id(id);
-        if !ok {
+        let Some(itm) = self.search_table_item_by_id(id) else {
             return Ok(None);
-        }
-        let itm = itm.expect("found");
+        };
 
         if autoid::is_mem_schema_id(id) {
-            if let Some(sch_tbls) = self.data.specials.read().get(&itm.db_name.l) {
-                return Ok(sch_tbls.tables.get(&itm.table_name.l).cloned());
+            if let Some(sch_tbls) = self.data.specials.read().get(&itm.db.name.l) {
+                return Ok(sch_tbls.tables.get(itm.table_name_l.as_ref()).cloned());
             }
             return Ok(None);
         }
@@ -1495,10 +2025,10 @@ impl InfoSchemaV2 {
             .load_table_info(
                 ctx,
                 id,
-                itm.db_id,
+                itm.db.id,
                 self.ts,
                 self.schema_meta_version(),
-                Some((itm.db_name.o.clone(), itm.table_name.o.clone())),
+                Some((itm.db.name.o.clone(), itm.table_name_o().to_owned())),
             )
             .await
         {
@@ -1522,14 +2052,10 @@ impl InfoSchemaV2 {
         if !table_id_is_valid(table_id) {
             return None;
         }
-        let (itm, ok) = self.search_table_item_by_id(table_id);
-        if !ok {
-            return None;
-        }
-        let itm = itm.expect("found");
+        let itm = self.search_table_item_by_id(table_id)?;
         Some(TableItemOut {
-            db_name: itm.db_name,
-            table_name: itm.table_name,
+            db_name: itm.db.name.clone(),
+            table_name: itm.table_name_cistr(),
         })
     }
 
@@ -1539,32 +2065,40 @@ impl InfoSchemaV2 {
     // go: infoschemaV2.IterateAllTableItems L1
     pub fn iterate_all_table_items(&self, mut visit: impl FnMut(TableItemOut) -> bool) {
         let incompat = self.data.incompatible_filter_snapshot();
+        let ver = self.schema_meta_version();
         let bt = self.data.by_name.read();
-        let mut pivot: Option<&TableItem> = None;
-        for item in bt.values().rev() {
-            if item.schema_version > self.schema_meta_version() {
-                // skip MVCC version, those items are not visible to the queried schema version
-                continue;
-            }
-            if let Some(p) = pivot
-                && p.db_name == item.db_name
-                && p.table_name == item.table_name
-            {
-                // skip MVCC version, this db.table has been visited already
-                continue;
-            }
-            pivot = Some(item);
-            if !item.tomb {
-                if let Some(ref filter) = incompat
-                    && filter.contains(item.table_id, &item.db_name.l, &item.table_name.l)
-                {
-                    continue;
-                }
-                if !visit(TableItemOut {
-                    db_name: item.db_name.clone(),
-                    table_name: item.table_name.clone(),
-                }) {
-                    return;
+        let mut pivot: Option<&CompactTableItem> = None;
+        for inner in bt.values().rev() {
+            for chain in inner.values().rev() {
+                for item in chain.as_slice().iter().rev() {
+                    if item.schema_version > ver {
+                        // skip MVCC version, those items are not visible to the queried schema version
+                        continue;
+                    }
+                    if let Some(p) = pivot
+                        && p.same_db_and_table_cistr(item)
+                    {
+                        // skip MVCC version, this db.table has been visited already
+                        continue;
+                    }
+                    pivot = Some(item);
+                    if !item.tomb {
+                        if let Some(ref filter) = incompat
+                            && filter.contains(
+                                item.table_id,
+                                &item.db.name.l,
+                                item.table_name_l.as_ref(),
+                            )
+                        {
+                            continue;
+                        }
+                        if !visit(TableItemOut {
+                            db_name: item.db.name.clone(),
+                            table_name: item.table_name_cistr(),
+                        }) {
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -1577,15 +2111,13 @@ impl InfoSchemaV2 {
             return false;
         }
 
-        let (itm, ok) = self.search_table_item_by_id(id);
-        if !ok {
+        let Some(itm) = self.search_table_item_by_id(id) else {
             return false;
-        }
-        let itm = itm.expect("found");
+        };
 
         if autoid::is_mem_schema_id(id) {
-            if let Some(sch_tbls) = self.data.specials.read().get(&itm.db_name.l) {
-                return sch_tbls.tables.contains_key(&itm.table_name.l);
+            if let Some(sch_tbls) = self.data.specials.read().get(&itm.db.name.l) {
+                return sch_tbls.tables.contains_key(itm.table_name_l.as_ref());
             }
             return false;
         }
@@ -1600,34 +2132,41 @@ impl InfoSchemaV2 {
     /// EvictTable is exported for testing only.
     // go: infoschemaV2.EvictTable L1
     pub fn evict_table(&self, schema: &CIStr, tbl: &CIStr) {
-        let eq =
-            |a: &TableItem, b: &TableItem| a.db_name == b.db_name && a.table_name == b.table_name;
-        let end = TableItem {
-            db_name: schema.clone(),
-            db_id: 0,
-            table_name: tbl.clone(),
-            table_id: 0,
-            schema_version: i64::MAX,
-            tomb: false,
+        let ver = self.schema_meta_version();
+        let found: Option<(i64, i64)> = {
+            let bt = self.data.by_name.read();
+            bt.get(schema.l.as_str())
+                .and_then(|inner| inner.get(tbl.l.as_str()))
+                .and_then(|chain| {
+                    let mut target: Option<&CompactTableItem> = None;
+                    for item in chain.as_slice().iter().rev() {
+                        if &item.db.name != schema
+                            || item.table_name_l.as_ref() != tbl.l
+                            || item.table_name_o() != tbl.o
+                        {
+                            break;
+                        }
+                        if item.schema_version > ver {
+                            continue;
+                        }
+                        target = Some(item);
+                        break;
+                    }
+                    target
+                        .filter(|t| !t.tomb)
+                        .map(|t| (t.table_id, t.schema_version))
+                })
         };
-        let (itm, ok) = search(
-            &self.data.by_name.read(),
-            self.schema_meta_version(),
-            by_name_key(&end),
-            &end,
-            eq,
-        );
-        if !ok {
+        let Some((table_id, item_ver)) = found else {
             return;
-        }
-        let itm = itm.expect("found");
+        };
         self.data.table_cache.remove(&TableCacheKey {
-            table_id: itm.table_id,
-            schema_version: self.schema_meta_version(),
+            table_id,
+            schema_version: ver,
         });
         self.data.table_cache.remove(&TableCacheKey {
-            table_id: itm.table_id,
-            schema_version: itm.schema_version,
+            table_id,
+            schema_version: item_ver,
         });
     }
 }
@@ -1638,32 +2177,6 @@ pub fn is_special_db(db_name: &str) -> bool {
     db_name == metadef::InformationSchemaName.l
         || db_name == metadef::PerformanceSchemaName.l
         || db_name == metadef::MetricSchemaName.l
-}
-
-struct TableByNameHelper {
-    end: TableItem,
-    schema_version: i64,
-    found: bool,
-    res: Option<TableItem>,
-}
-
-impl TableByNameHelper {
-    // go: tableByNameHelper.onItem L1
-    fn on_item(&mut self, item: &TableItem) -> bool {
-        if item.db_name.l != self.end.db_name.l || item.table_name.l != self.end.table_name.l {
-            self.found = false;
-            return false;
-        }
-        if item.schema_version <= self.schema_version {
-            if !item.tomb {
-                // If the item is a tomb record, the database is dropped.
-                self.found = true;
-                self.res = Some(item.clone());
-            }
-            return false;
-        }
-        true
-    }
 }
 
 impl InfoSchemaV2 {
@@ -1688,35 +2201,15 @@ impl InfoSchemaV2 {
         }
 
         self.keep_alive();
-        let mut h = TableByNameHelper {
-            end: TableItem {
-                db_name: schema.clone(),
-                db_id: 0,
-                table_name: tbl.clone(),
-                table_id: 0,
-                schema_version: i64::MAX,
-                tomb: false,
-            },
-            schema_version: self.schema_meta_version(),
-            found: false,
-            res: None,
-        };
-        {
-            let bt = self.data.by_name.read();
-            for item in bt.range(..=by_name_key(&h.end)).rev().map(|(_, v)| v) {
-                if !h.on_item(item) {
-                    break;
-                }
-            }
-        }
-
-        if !h.found {
-            if let Some(err) = self.data.incompatible_error_by_name(&schema.l, &tbl.l) {
+        let Some(itm) = self.search_table_item_by_name(&schema.l, &tbl.l) else {
+            if let Some(err) = self
+                .data
+                .incompatible_error_by_lower_name(&schema.l, &tbl.l)
+            {
                 return Err(err);
             }
             return Err(ErrTableNotExists.fast_gen_by_args(vec![cistr_arg(schema), cistr_arg(tbl)]));
-        }
-        let itm = h.res.expect("found");
+        };
         if let Some(err) = self.data.incompatible_error_by_id(itm.table_id) {
             return Err(err);
         }
@@ -1731,18 +2224,18 @@ impl InfoSchemaV2 {
         }
 
         // Maybe the table is evicted? need to reload.
+        let refill = ctx.refill.unwrap_or(true);
         let ret = self
             .load_table_info(
                 ctx,
                 itm.table_id,
-                itm.db_id,
+                itm.db.id,
                 self.ts,
                 self.schema_meta_version(),
                 Some((schema.o.clone(), tbl.o.clone())),
             )
             .await?;
 
-        let refill = ctx.refill.unwrap_or(true);
         if refill {
             self.data.table_cache.set(old_key, Arc::clone(&ret));
         }
@@ -1769,34 +2262,15 @@ impl InfoSchemaV2 {
             return Err(ErrTableNotExists.fast_gen_by_args(vec![cistr_arg(schema), cistr_arg(tbl)]));
         }
         self.keep_alive();
-        let mut h = TableByNameHelper {
-            end: TableItem {
-                db_name: schema.clone(),
-                db_id: 0,
-                table_name: tbl.clone(),
-                table_id: 0,
-                schema_version: i64::MAX,
-                tomb: false,
-            },
-            schema_version: self.schema_meta_version(),
-            found: false,
-            res: None,
-        };
-        {
-            let bt = self.data.by_name.read();
-            for item in bt.range(..=by_name_key(&h.end)).rev().map(|(_, v)| v) {
-                if !h.on_item(item) {
-                    break;
-                }
-            }
-        }
-        if !h.found {
-            if let Some(err) = self.data.incompatible_error_by_name(&schema.l, &tbl.l) {
+        let Some(itm) = self.search_table_item_by_name(&schema.l, &tbl.l) else {
+            if let Some(err) = self
+                .data
+                .incompatible_error_by_lower_name(&schema.l, &tbl.l)
+            {
                 return Err(err);
             }
             return Err(ErrTableNotExists.fast_gen_by_args(vec![cistr_arg(schema), cistr_arg(tbl)]));
-        }
-        let itm = h.res.expect("found");
+        };
         if let Some(err) = self.data.incompatible_error_by_id(itm.table_id) {
             return Err(err);
         }
@@ -1946,14 +2420,12 @@ impl InfoSchemaV2 {
         if let Some(err) = self.data.incompatible_error_by_id(id) {
             return Err(ResidentTableByIdError::Incompatible(err));
         }
-        let (itm, ok) = self.search_table_item_by_id(id);
-        if !ok {
+        let Some(itm) = self.search_table_item_by_id(id) else {
             return Ok(None);
-        }
-        let itm = itm.expect("found");
+        };
         if autoid::is_mem_schema_id(id) {
-            if let Some(sch_tbls) = self.data.specials.read().get(&itm.db_name.l) {
-                return Ok(sch_tbls.tables.get(&itm.table_name.l).cloned());
+            if let Some(sch_tbls) = self.data.specials.read().get(&itm.db.name.l) {
+                return Ok(sch_tbls.tables.get(itm.table_name_l.as_ref()).cloned());
             }
             return Ok(None);
         }
@@ -2051,7 +2523,7 @@ impl InfoSchemaV2 {
             };
             let mut out = Vec::with_capacity(simple.len());
             for item in simple {
-                match self.table_by_id_checked(_ctx, item.id).await {
+                match self.table_by_id_checked(_ctx.clone(), item.id).await {
                     Ok(Some(tbl)) => out.push(Arc::clone(tbl.meta())),
                     Ok(None) => {}
                     Err(err) if is_incompatible_metadata(&err) => {
@@ -2152,45 +2624,43 @@ impl InfoSchemaV2 {
             return None; // something wrong?
         }
 
-        // Ascend is much more difficult than Descend.
-        // So the data is taken out first and then dedup in Descend order.
-        let mut table_items: Vec<TableItem> = Vec::new();
-        {
-            let bt = self.data.by_name.read();
-            let start = (schema.l.clone(), String::new(), 0i64);
-            for item in bt
-                .range((Bound::Included(start), Bound::Unbounded))
-                .map(|(_, v)| v)
-            {
-                if item.db_name.l != schema.l {
-                    break;
-                }
-                if self.schema_meta_version() >= item.schema_version {
-                    table_items.push(item.clone());
-                }
-            }
-        }
-        if table_items.is_empty() {
-            return None;
-        }
+        // Direct single-DB reverse walk over two-level `by_name[&schema.l]` without copying
+        // `TableItem`s into an intermediate Vec (D06.3 part2-560-spec.md §6.2).
+        let ver = self.schema_meta_version();
         let incompat = self.data.incompatible_filter_snapshot();
-        let mut tbl_infos = Vec::with_capacity(table_items.len());
-        let mut curr: Option<&TableItem> = None;
-        for item in table_items.iter().rev() {
-            if curr.is_none_or(|c| c.table_name != item.table_name) {
-                curr = Some(item);
-                if !item.tomb {
-                    if let Some(ref filter) = incompat
-                        && filter.contains(item.table_id, &item.db_name.l, &item.table_name.l)
-                    {
-                        continue;
+        let bt = self.data.by_name.read();
+        let db_map = bt.get(schema.l.as_str())?;
+        let mut saw_visible = false;
+        let mut tbl_infos = Vec::with_capacity(db_map.len());
+        let mut curr: Option<&CompactTableItem> = None;
+        for chain in db_map.values().rev() {
+            for item in chain.as_slice().iter().rev() {
+                if item.schema_version > ver {
+                    continue;
+                }
+                saw_visible = true;
+                if curr.is_none_or(|c| !c.same_table_cistr(item)) {
+                    curr = Some(item);
+                    if !item.tomb {
+                        if let Some(ref filter) = incompat
+                            && filter.contains(
+                                item.table_id,
+                                &item.db.name.l,
+                                item.table_name_l.as_ref(),
+                            )
+                        {
+                            continue;
+                        }
+                        tbl_infos.push(TableNameInfo {
+                            id: item.table_id,
+                            name: item.table_name_cistr(),
+                        });
                     }
-                    tbl_infos.push(TableNameInfo {
-                        id: item.table_id,
-                        name: item.table_name.clone(),
-                    });
                 }
             }
+        }
+        if !saw_visible {
+            return None;
         }
         Some(tbl_infos)
     }
@@ -2480,17 +2950,21 @@ impl InfoSchemaV2 {
             .get_table_referred_foreign_keys(schema, table, self.schema_meta_version())
     }
 
-    /// Go's failpoint `mockLoadTableInfoError` and tracing region are not ported.
+    /// Go's failpoint `mockLoadTableInfoError` is not ported.
     // go: infoschemaV2.loadTableInfo L1 [M-GOCTX]
     async fn load_table_info(
         &self,
-        _ctx: Ctx,
+        ctx: Ctx,
         tbl_id: i64,
         db_id: i64,
         ts: u64,
         schema_version: i64,
         name_hints: Option<(String, String)>,
     ) -> Result<TableRef, Error> {
+        let _trace_region = tidb_execdetails::tracing::util::start_region(
+            ctx.trace_span.as_ref(),
+            "infoschema.loadTableInfo",
+        );
         // Try to avoid repeated concurrency loading. Key includes `Data` pointer so isolated
         // test instances never share L3/L4 rejection state via the process global singleflight.
         let data_ptr = Arc::as_ptr(&self.data) as usize;
@@ -2859,27 +3333,22 @@ impl Builder {
         // Collect raw table IDs from `by_name` BEFORE clearing incompatible markers so tables that
         // were isolated as incompatible still receive drop tombstones.
         let raw_table_ids: Vec<i64> = {
+            let ver = self.is.schema_meta_version();
             let bt = self.is.data.by_name.read();
-            let start = (di.name.l.clone(), String::new(), 0i64);
-            let mut items = Vec::new();
-            for item in bt
-                .range((Bound::Included(start), Bound::Unbounded))
-                .map(|(_, v)| v)
-            {
-                if item.db_name.l != di.name.l {
-                    break;
-                }
-                if self.is.schema_meta_version() >= item.schema_version {
-                    items.push(item.clone());
-                }
-            }
             let mut ids = Vec::new();
-            let mut curr: Option<&TableItem> = None;
-            for item in items.iter().rev() {
-                if curr.is_none_or(|c| c.table_name != item.table_name) {
-                    curr = Some(item);
-                    if !item.tomb {
-                        ids.push(item.table_id);
+            if let Some(db_map) = bt.get(di.name.l.as_str()) {
+                let mut curr: Option<&CompactTableItem> = None;
+                for chain in db_map.values().rev() {
+                    for item in chain.as_slice().iter().rev() {
+                        if item.schema_version > ver {
+                            continue;
+                        }
+                        if curr.is_none_or(|c| !c.same_table_cistr(item)) {
+                            curr = Some(item);
+                            if !item.tomb {
+                                ids.push(item.table_id);
+                            }
+                        }
                     }
                 }
             }
@@ -3548,7 +4017,8 @@ mod tests {
             .by_name
             .read()
             .values()
-            .map(|i| i.schema_version)
+            .flat_map(|inner| inner.values())
+            .flat_map(|chain| chain.as_slice().iter().map(|i| i.schema_version))
             .collect();
         assert_eq!(vers, [3, 8]);
 
@@ -4442,13 +4912,417 @@ mod tests {
                 .table_item_by_id(tid)
                 .expect("#195 anchor v3 must survive GC at cut = 5");
             assert_eq!(itm.db_name.l, "test");
-            assert!(data.by_id.read().contains_key(&(tid, 3)));
+            assert!(
+                data.by_id
+                    .read()
+                    .get(&tid)
+                    .is_some_and(|c| c.as_slice().iter().any(|x| x.schema_version == 3))
+            );
         }
         // Remaining entries: 2,600 * 2 (v3, v8) + 200 * 2 (v3, v8) = 5,600.
-        assert_eq!(data.by_name.read().len(), 5_600);
-        assert_eq!(data.by_id.read().len(), 5_600);
+        assert_eq!(data.by_name_entries.load(Ordering::Relaxed), 5_600);
+        let by_id_entries: usize = data.by_id.read().values().map(|c| c.as_slice().len()).sum();
+        assert_eq!(by_id_entries, 5_600);
         // Verify gc_mu serialization: holding gc_mu makes a concurrent caller skip immediately.
         let _hold = data.gc_mu.lock();
         assert_eq!(data.gc_old_version(8).0, 0);
+    }
+
+    /// S4 compact index invariants (`specs/D06.3-infoschema/part2-560-spec.md` §6):
+    /// - `size_of::<VersionChain>() == 16` (inline single-version + boxed multi-version).
+    /// - `by_name` and `by_id` share the exact same `Arc<CompactTableItem>`, `db_name` is
+    ///   interned across tables in the same DB, and `o == l` omits `table_name_o`.
+    /// - Case-only table rename (`t` -> `T`) preserves Go's full `(o, l)` CIStr dedup in
+    ///   `schema_simple_table_infos` and `iterate_all_table_items`.
+    /// - `VersionChain` demotes back to `VersionChain::One` after `gc_old_version` removes
+    ///   obsolete versions.
+    #[test]
+    fn s4_compact_index_sharing_case_rename_and_demotion() {
+        assert_eq!(std::mem::size_of::<VersionChain>(), 16);
+
+        let data = new_data();
+        let mk_item = |db: &str, tbl: &str, tid: i64, ver: i64| TableItem {
+            db_name: ci(db),
+            db_id: 1,
+            table_name: ci(tbl),
+            table_id: tid,
+            schema_version: ver,
+            tomb: false,
+        };
+        data.add_name_only(mk_item("TestDB", "lower_tbl", 101, 1));
+        data.add_name_only(mk_item("TestDB", "t", 102, 1));
+        // Case-only rename at v2: same lowercase key `"t"`, different original `"T"`.
+        data.add_name_only(mk_item("TestDB", "T", 102, 2));
+
+        // Verify Arc sharing between by_name and by_id, DB interning, and o == l elision.
+        {
+            let bn = data.by_name.read();
+            let bi = data.by_id.read();
+            let db_map = bn.get("testdb").expect("testdb present");
+            let lower_bn = db_map.get("lower_tbl").unwrap().latest();
+            let lower_bi = bi.get(&101).unwrap().latest();
+            assert!(Arc::ptr_eq(lower_bn, lower_bi));
+            assert!(lower_bn.table_name_o.is_none());
+
+            let t_bn = db_map.get("t").unwrap().latest();
+            assert!(Arc::ptr_eq(&lower_bn.db, &t_bn.db));
+            assert_eq!(t_bn.table_name_o.as_deref(), Some("T"));
+            assert!(matches!(db_map.get("t").unwrap(), VersionChain::Many(_)));
+            assert!(std::mem::size_of::<CompactTableItem>() <= 64);
+            assert_eq!(std::mem::size_of::<VersionChain>(), 16);
+        }
+
+        // At v2, Go's full `(o, l)` CIStr dedup keeps BOTH `"T"` (v2) and `"t"` (v1) in
+        // `schema_simple_table_infos` and `iterate_all_table_items` (matching spec §6.2).
+        let mut is_v2 = new_info_schema_v2(None, None, Arc::clone(&data));
+        Arc::make_mut(&mut is_v2.misc).schema_meta_version = 2;
+        let simple = is_v2.schema_simple_table_infos(&ci("testdb")).unwrap();
+        let names: Vec<&str> = simple.iter().map(|t| t.name.o.as_str()).collect();
+        assert_eq!(names, vec!["T", "t", "lower_tbl"]);
+
+        let mut iter_names = Vec::new();
+        is_v2.iterate_all_table_items(|out| {
+            iter_names.push((out.db_name.o, out.table_name.o));
+            true
+        });
+        assert_eq!(
+            iter_names,
+            vec![
+                ("TestDB".to_owned(), "T".to_owned()),
+                ("TestDB".to_owned(), "t".to_owned()),
+                ("TestDB".to_owned(), "lower_tbl".to_owned()),
+            ]
+        );
+
+        // GC at cut = 2 removes v1 (`"t"`), demoting both `by_name["testdb"]["t"]` and `by_id[102]`
+        // back to `VersionChain::One`.
+        let (deleted, remaining) = data.gc_old_version(2);
+        assert_eq!(deleted, 1);
+        assert_eq!(remaining, 2);
+        assert!(matches!(
+            data.by_name.read().get("testdb").unwrap().get("t").unwrap(),
+            VersionChain::One(_)
+        ));
+        assert!(matches!(
+            data.by_id.read().get(&102).unwrap(),
+            VersionChain::One(_)
+        ));
+    }
+
+    /// Verifies chunked `add_name_only_batch` (>128), chunked `reset_before_full_load` (>256),
+    /// and that `Data::add_db` drops transient `DBInfo.table_name2_id`.
+    #[test]
+    fn s4_chunked_reset_and_batch_load_cross_boundary() {
+        let data = new_data();
+        let mut next_id = 1000i64;
+        for db_idx in 0..3 {
+            let db_name = ci(&format!("DB_{db_idx}"));
+            let db_id = db_idx + 1;
+            let mut entries = BTreeMap::new();
+            for t in 0..200 {
+                let tname = if t % 5 == 0 {
+                    format!("Mixed_{t:03}")
+                } else {
+                    format!("tbl_{t:03}")
+                };
+                entries.insert(tname, next_id);
+                next_id += 1;
+            }
+            data.add_name_only_batch(&db_name, db_id, 1, entries.clone());
+            let mut di = DBInfo {
+                id: db_id,
+                name: db_name,
+                ..Default::default()
+            };
+            di.table_name2_id = Some(entries);
+            data.add_db(1, di);
+        }
+        assert_eq!(data.by_name_entries.load(Ordering::Relaxed), 600);
+
+        // `add_db` must not retain `table_name2_id` inside `schema_map`.
+        let mut is_v1 = new_info_schema_v2(None, None, Arc::clone(&data));
+        Arc::make_mut(&mut is_v1.misc).schema_meta_version = 1;
+        let db0 = is_v1.schema_by_name(&ci("db_0")).expect("db_0 present");
+        assert!(db0.table_name2_id.is_none());
+        assert_eq!(
+            is_v1.schema_simple_table_infos(&ci("db_0")).unwrap().len(),
+            200
+        );
+        assert_eq!(
+            is_v1.table_item_by_id(1000).unwrap().table_name.o,
+            "Mixed_000"
+        );
+
+        // Chunked reset at v2 must tombstone all 600 entries across multiple 256-entry chunks
+        // without disturbing v1 readers.
+        data.reset_before_full_load(2);
+        assert_eq!(data.by_name_entries.load(Ordering::Relaxed), 1200);
+        assert_eq!(
+            is_v1.schema_simple_table_infos(&ci("db_2")).unwrap().len(),
+            200
+        );
+        assert!(is_v1.table_item_by_id(1599).is_some());
+
+        let mut is_v2 = new_info_schema_v2(None, None, Arc::clone(&data));
+        Arc::make_mut(&mut is_v2.misc).schema_meta_version = 2;
+        for db_idx in 0..3 {
+            let simple = is_v2
+                .schema_simple_table_infos(&ci(&format!("db_{db_idx}")))
+                .expect("db still has tombstones at v2");
+            assert!(simple.is_empty());
+        }
+        assert!(is_v2.table_item_by_id(1000).is_none());
+        assert!(is_v2.table_item_by_id(1599).is_none());
+
+        // Non-ASCII case folding in `add_name_only_batch` must match Go `strings.ToLower` /
+        // `CIStr::new` (not Rust `str::to_lowercase()`, which diverges on U+0130 and final sigma).
+        let udata = new_data();
+        udata.add_name_only_batch(
+            &ci("test"),
+            1,
+            1,
+            vec![("İ".to_owned(), 9001), ("ΑΟΣ".to_owned(), 9002)],
+        );
+        let mut uis = new_info_schema_v2(None, None, Arc::clone(&udata));
+        Arc::make_mut(&mut uis.misc).schema_meta_version = 1;
+        for (orig, tid) in [("İ", 9001), ("ΑΟΣ", 9002)] {
+            let expected = ci(orig);
+            assert_eq!(
+                uis.search_table_item_by_name("test", &expected.l)
+                    .map(|it| it.table_id),
+                Some(tid)
+            );
+            assert_eq!(uis.table_item_by_id(tid).unwrap().table_name, expected);
+        }
+    }
+
+    /// Concurrent reader consistency stress test across chunked full reloads (follow-up from
+    /// #1442 review): a reader pinned at v1 repeatedly lists 3 DBs x 2,000 tables (20% mixed
+    /// case) and runs name/id point lookups while the writer executes 38 rounds of
+    /// `reset_before_full_load` + `add_name_only_batch`.
+    #[test]
+    fn s4_reader_pinned_during_chunked_reload() {
+        let data = new_data();
+        let mut next_id = 1000i64;
+        let mut all = Vec::new();
+        for db_idx in 0..3i64 {
+            let db_name = ci(&format!("DB_{db_idx}"));
+            let mut entries = BTreeMap::new();
+            for t in 0..2000 {
+                let tname = if t % 5 == 0 {
+                    format!("Mixed_{t:04}")
+                } else {
+                    format!("tbl_{t:04}")
+                };
+                entries.insert(tname, next_id);
+                next_id += 1;
+            }
+            data.add_name_only_batch(&db_name, db_idx + 1, 1, entries.clone());
+            let mut di = DBInfo {
+                id: db_idx + 1,
+                name: db_name.clone(),
+                ..Default::default()
+            };
+            di.table_name2_id = Some(entries.clone());
+            data.add_db(1, di);
+            all.push((db_name, db_idx + 1, entries));
+        }
+
+        let mut is_v1 = new_info_schema_v2(None, None, Arc::clone(&data));
+        Arc::make_mut(&mut is_v1.misc).schema_meta_version = 1;
+        let is_v1 = Arc::new(is_v1);
+        let base: Vec<Vec<(i64, String)>> = (0..3)
+            .map(|d| {
+                is_v1
+                    .schema_simple_table_infos(&ci(&format!("db_{d}")))
+                    .unwrap()
+                    .into_iter()
+                    .map(|t| (t.id, t.name.o))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(base[0].len(), 2000);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let is_v1 = Arc::clone(&is_v1);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let mut iters = 0u64;
+                while !done.load(Ordering::Relaxed) {
+                    for (d, expected) in base.iter().enumerate() {
+                        let got: Vec<(i64, String)> = is_v1
+                            .schema_simple_table_infos(&ci(&format!("db_{d}")))
+                            .unwrap()
+                            .into_iter()
+                            .map(|t| (t.id, t.name.o))
+                            .collect();
+                        assert_eq!(&got, expected, "v1 listing changed during reload");
+                        for (id, name) in expected.iter().step_by(97) {
+                            let it = is_v1
+                                .search_table_item_by_name(&format!("db_{d}"), &name.to_lowercase())
+                                .expect("by name vanished");
+                            assert_eq!(it.table_id, *id);
+                            assert!(is_v1.table_item_by_id(*id).is_some(), "by id vanished");
+                        }
+                    }
+                    iters += 1;
+                }
+                iters
+            })
+        };
+
+        for v in 2..40i64 {
+            data.reset_before_full_load(v);
+            for (db_name, db_id, entries) in &all {
+                data.add_name_only_batch(db_name, *db_id, v, entries.clone());
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        let iters = reader.join().expect("reader thread panicked");
+        assert!(iters > 0);
+
+        let mut is_new = new_info_schema_v2(None, None, Arc::clone(&data));
+        Arc::make_mut(&mut is_new.misc).schema_meta_version = 39;
+        assert_eq!(
+            is_new.schema_simple_table_infos(&ci("db_1")).unwrap().len(),
+            2000
+        );
+    }
+
+    /// Async counterpart to `s4_reader_pinned_during_chunked_reload`: verifies a reader pinned
+    /// at v1 observes zero drift during cooperative `reset_before_full_load_async` +
+    /// `add_name_only_batch_async` full reloads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s5_reader_pinned_during_async_chunked_reload() {
+        let data = new_data();
+        let mut next_id = 10_000i64;
+        let mut all = Vec::new();
+        for db_idx in 0..3i64 {
+            let db_name = ci(&format!("AsyncDB_{db_idx}"));
+            let mut entries = BTreeMap::new();
+            for t in 0..600 {
+                let tname = if t % 5 == 0 {
+                    format!("Mixed_{t:04}")
+                } else {
+                    format!("tbl_{t:04}")
+                };
+                entries.insert(tname, next_id);
+                next_id += 1;
+            }
+            data.add_name_only_batch_async(&db_name, db_idx + 1, 1, entries.clone())
+                .await;
+            data.add_db(
+                1,
+                DBInfo {
+                    id: db_idx + 1,
+                    name: db_name.clone(),
+                    ..Default::default()
+                },
+            );
+            all.push((db_name, db_idx + 1, entries));
+        }
+
+        let mut is_v1 = new_info_schema_v2(None, None, Arc::clone(&data));
+        Arc::make_mut(&mut is_v1.misc).schema_meta_version = 1;
+        let is_v1 = Arc::new(is_v1);
+        let base: Vec<Vec<(i64, String)>> = (0..3)
+            .map(|d| {
+                is_v1
+                    .schema_simple_table_infos(&ci(&format!("asyncdb_{d}")))
+                    .unwrap()
+                    .into_iter()
+                    .map(|t| (t.id, t.name.o))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(base[0].len(), 600);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let is_v1 = Arc::clone(&is_v1);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let mut iters = 0u64;
+                while !done.load(Ordering::Relaxed) {
+                    for (d, expected) in base.iter().enumerate() {
+                        let got: Vec<(i64, String)> = is_v1
+                            .schema_simple_table_infos(&ci(&format!("asyncdb_{d}")))
+                            .unwrap()
+                            .into_iter()
+                            .map(|t| (t.id, t.name.o))
+                            .collect();
+                        assert_eq!(&got, expected, "v1 listing changed during async reload");
+                        for (id, name) in expected.iter().step_by(53) {
+                            let it = is_v1
+                                .search_table_item_by_name(
+                                    &format!("asyncdb_{d}"),
+                                    &name.to_lowercase(),
+                                )
+                                .expect("by name vanished during async reload");
+                            assert_eq!(it.table_id, *id);
+                            assert!(is_v1.table_item_by_id(*id).is_some());
+                        }
+                    }
+                    iters += 1;
+                }
+                iters
+            })
+        };
+
+        for v in 2..16i64 {
+            data.reset_before_full_load_async(v).await;
+            for (db_name, db_id, entries) in &all {
+                data.add_name_only_batch_async(db_name, *db_id, v, entries.clone())
+                    .await;
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        let iters = reader.join().expect("async reload reader panicked");
+        assert!(iters > 0);
+    }
+
+    /// Regression test for #1442 review nit #2: `db_interner` must not grow unboundedly across
+    /// database drop/recreate or case-rename churn; dead `Weak<InternedDb>` entries and empty
+    /// buckets are pruned during `gc_old_version` and per-bucket `intern_db` inserts.
+    #[test]
+    fn s5_db_interner_reclaims_dropped_and_renamed_dbs() {
+        let data = new_data();
+
+        // 1. Recreate the same DB name with 50 distinct db_ids + alternating case spellings.
+        for i in 1..=50i64 {
+            let db_name = if i % 2 == 0 {
+                ci("ChurnDB")
+            } else {
+                ci("churndb")
+            };
+            data.add_name_only_batch(&db_name, i, i, vec![("t1".to_owned(), 1000 + i)]);
+        }
+        // GC up to version 50 removes versions 1..=49 and prunes all 49 dead InternedDb entries.
+        let (deleted, remaining) = data.gc_old_version(50);
+        assert_eq!(deleted, 49);
+        assert_eq!(remaining, 1);
+        {
+            let guard = data.db_interner.read();
+            assert_eq!(guard.len(), 1);
+            let bucket = guard.get("churndb").expect("surviving db bucket");
+            assert_eq!(bucket.len(), 1);
+            let live = bucket[0].upgrade().expect("latest InternedDb still live");
+            assert_eq!(live.id, 50);
+            assert_eq!(live.name.o, "ChurnDB");
+        }
+
+        // 2. Distinct transient DB names whose Arc<InternedDb> drops immediately once unreferenced
+        // must have their empty buckets removed from `db_interner` by `gc_old_version`.
+        for i in 0..200i64 {
+            let _ephemeral = data.intern_db(5000 + i, &ci(&format!("temp_db_{i}")));
+        }
+        assert_eq!(data.db_interner.read().len(), 201);
+        let _ = data.gc_old_version(50);
+        assert_eq!(
+            data.db_interner.read().len(),
+            1,
+            "empty db_interner buckets must be pruned on GC"
+        );
     }
 }

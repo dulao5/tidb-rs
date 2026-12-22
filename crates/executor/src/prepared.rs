@@ -202,6 +202,11 @@ impl PrepareExec {
 
 #[async_trait]
 impl Executor for PrepareExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.PrepareExec"
+    }
+
     // glue: Go struct embedding of BaseExecutor
     fn base(&self) -> &BaseExecutorV2 {
         &self
@@ -280,6 +285,11 @@ impl DeallocateExec {
 
 #[async_trait]
 impl Executor for DeallocateExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.DeallocateExec"
+    }
+
     // glue: Go struct embedding of BaseExecutor
     fn base(&self) -> &BaseExecutorV2 {
         &self.base.base
