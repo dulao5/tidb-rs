@@ -2144,9 +2144,16 @@ impl ClientConn {
         }
         // vars.SQLCPUUsages.ResetCPUTimes(): the TiDB / TiKV CPU times of the slow log
         // (`Tidb_cpu_time`, `Tikv_cpu_time`) are per command.
-        if let Some(se) = self.ctx.as_ref().and_then(|c| c.as_tidb_session()) {
-            se.vars().sql_cpu_usages.reset_cpu_times();
-        }
+        // Also snapshot `TraceInfo` (`connection_id`, `session_alias`) once per command packet
+        // (matching Go `pkg/server/conn.go:1103-1112`, `#1454`).
+        let _cmd_trace_guard = self
+            .ctx
+            .as_ref()
+            .and_then(|c| c.as_tidb_session())
+            .map(|se| {
+                se.vars().sql_cpu_usages.reset_cpu_times();
+                se.enter_command_trace_info()
+            });
         let _guard = DispatchGuard {
             limiter,
             token,

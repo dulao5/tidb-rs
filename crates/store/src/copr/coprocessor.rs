@@ -1043,6 +1043,7 @@ impl<S: TiKVStore> CopClient<S> {
                 option,
                 ctx.rpc_interceptor().cloned(),
                 ctx.trace_span().cloned(),
+                ctx.trace_info().cloned(),
             )
             .await
         {
@@ -1071,11 +1072,11 @@ impl<S: TiKVStore> CopClient<S> {
         vars: Variables,
         option: &tidb_kv::kv::ClientSendOption,
     ) -> Result<CopIterator<S>, Error> {
-        self.build_cop_iterator_with_interceptor(req, vars, option, None, None)
+        self.build_cop_iterator_with_interceptor(req, vars, option, None, None, None)
             .await
     }
 
-    // go-part: CopClient.BuildCopIterator (threads ctx RPCInterceptor and TRACE span into ClientHelper)
+    // go-part: CopClient.BuildCopIterator (threads ctx RPCInterceptor, TRACE span, and TraceInfo into ClientHelper)
     #[allow(clippy::collapsible_if)] // Go's nested ifs
     async fn build_cop_iterator_with_interceptor(
         &self,
@@ -1084,6 +1085,7 @@ impl<S: TiKVStore> CopClient<S> {
         option: &tidb_kv::kv::ClientSendOption,
         rpc_interceptor: Option<Arc<dyn tidb_kv::option::KvExecCounterHook>>,
         trace_span: Option<tidb_execdetails::tracing::util::SpanHandle>,
+        source_stmt: Option<tidb_kv::TraceInfo>,
     ) -> Result<CopIterator<S>, Error> {
         // log-skip: pkg/store/copr/coprocessor.go:128 failpoint checkKeyRangeSortedForPaging not ported
         if req.store_type == TiDB {
@@ -1207,6 +1209,9 @@ impl<S: TiKVStore> CopClient<S> {
         }
         if let Some(span) = trace_span {
             kvclient.set_trace_span(Some(span));
+        }
+        if let Some(info) = source_stmt {
+            kvclient.set_source_stmt(Some(info));
         }
         let shared = Arc::new(CopIteratorShared {
             store: self.store.clone(),
@@ -3144,6 +3149,7 @@ impl<S: TiKVStore> tidb_kv::kv::Response for LazyCopResponse<S> {
                         &option,
                         ctx.rpc_interceptor().cloned(),
                         ctx.trace_span().cloned(),
+                        ctx.trace_info().cloned(),
                     )
                     .await
                 {
