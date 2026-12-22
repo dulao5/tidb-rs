@@ -370,14 +370,14 @@ fn optimize_stmt_with_binding(
     domain_is: Option<&dyn InfoSchemaLookup>,
     allow_sql_binding: bool,
 ) -> Result<(OptimizedPlan, NameSlice), Error> {
-    if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
-        // debugtrace.EnterContextCommon(pctx); defer debugtrace.LeaveContextCommon(pctx)
-        // glue: blocked-by:D14.3 (the optimizer debug trace is only switched on by PLAN REPLAYER / TRACE PLAN TARGET='debug')
-        return Err(blocked(
-            "D14.3",
-            "the optimizer debug trace (PLAN REPLAYER)",
-        ));
-    }
+    let _trace_guard = if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
+        Some(tidb_sessionctx::debugtrace::enter_context_common(
+            ctx.vars.stmt_ctx(),
+            "github.com/pingcap/tidb/pkg/planner.Optimize",
+        ))
+    } else {
+        None
+    };
 
     if !ctx.vars.in_restricted_sql
         && (RestrictedReadOnly.load(Ordering::SeqCst)
@@ -588,7 +588,45 @@ fn optimize_stmt_plan(
         warmup()?;
     }
 
-    let use_binding = ctx.vars.use_plan_baselines && matched_binding.is_some();
+    let enable_use_binding = ctx.vars.use_plan_baselines;
+    let is_stmt_node = true;
+    let matched = matched_binding.is_some();
+    let scope = matched_binding.as_ref().map_or("", |m| m.scope);
+    let use_binding = enable_use_binding && is_stmt_node && matched;
+    if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
+        let bindings_val = match &matched_binding {
+            Some(m) => tidb_sessionctx::debugtrace::TraceValue::array(vec![
+                crate::core::debugtrace::binding_to_trace_value(&m.entry),
+            ]),
+            None => tidb_sessionctx::debugtrace::TraceValue::null(),
+        };
+        tidb_sessionctx::debugtrace::record_named_values(
+            ctx.vars.stmt_ctx(),
+            vec![
+                (
+                    "Used binding",
+                    tidb_sessionctx::debugtrace::TraceValue::bool(use_binding),
+                ),
+                (
+                    "Enable binding",
+                    tidb_sessionctx::debugtrace::TraceValue::bool(enable_use_binding),
+                ),
+                (
+                    "IsStmtNode",
+                    tidb_sessionctx::debugtrace::TraceValue::bool(is_stmt_node),
+                ),
+                (
+                    "Matched",
+                    tidb_sessionctx::debugtrace::TraceValue::bool(matched),
+                ),
+                (
+                    "Scope",
+                    tidb_sessionctx::debugtrace::TraceValue::string(scope),
+                ),
+                ("Matched bindings", bindings_val),
+            ],
+        );
+    }
     // add the extra Limit after matching the bind record
     try_add_extra_limit(ctx.vars, node.node);
 
@@ -607,6 +645,9 @@ fn optimize_stmt_plan(
         && matched.entry.is_binding_enabled()
     {
         let origin_hints = crate::hint::collect_hint(node.node);
+        if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
+            crate::core::debugtrace::debug_trace_try_binding(ctx, Some(&matched.hints_set));
+        }
         crate::hint::bind_hint(node.node, &matched.hints_set);
         let stmt_hints_list = matched.hints_set.get_stmt_hints();
         let stmt_hint_refs: Vec<&tidb_parser::ast::TableOptimizerHint> =
@@ -647,6 +688,12 @@ fn optimize_stmt_plan(
                     ctx.vars.stmt_ctx().append_warning(Error::plain(format!(
                         "The system ignores the hints in the current query and uses the hints specified in the bindSQL: {bind_sql}"
                     )));
+                }
+                if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
+                    crate::core::debugtrace::debug_trace_best_binding(
+                        ctx,
+                        Some(&matched.hints_set),
+                    );
                 }
                 return Ok((OptimizedPlan::Physical(best_plan), names));
             }
@@ -1052,13 +1099,14 @@ pub fn optimize(
     node: &mut NodeW<'_>,
     is: &dyn InfoSchemaLookup,
 ) -> Result<(PhysicalPlanRef, NameSlice, f64), Error> {
-    if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
-        // glue: blocked-by:D14.3 (the optimizer debug trace is only switched on by PLAN REPLAYER / TRACE PLAN TARGET='debug')
-        return Err(blocked(
-            "D14.3",
-            "the optimizer debug trace (PLAN REPLAYER)",
-        ));
-    }
+    let _trace_guard = if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
+        Some(tidb_sessionctx::debugtrace::enter_context_common(
+            ctx.vars.stmt_ctx(),
+            "github.com/pingcap/tidb/pkg/planner.optimize",
+        ))
+    } else {
+        None
+    };
     let begin_opt = std::time::Instant::now();
 
     // Build the logical plan from the raw AST. The hint processor only keeps

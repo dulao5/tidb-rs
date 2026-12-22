@@ -463,6 +463,10 @@ pub fn enter_context_common(sc: &StatementContext, func_name: &str) -> DebugTrac
     if !sc.enable_optimizer_debug_trace {
         return DebugTraceGuard { slot: None };
     }
+    debug_assert!(
+        sc.optimizer_debug_trace.is_some(),
+        "enable_optimizer_debug_trace is true without an allocated optimizer_debug_trace slot; use debugtrace::enable_debug_trace(sc)"
+    );
     let Some(slot) = get_or_init_debug_trace_root(sc) else {
         return DebugTraceGuard { slot: None };
     };
@@ -675,9 +679,17 @@ mod tests {
             "null\n"
         );
 
+        // Release builds treat an unallocated slot as a safe no-op, while debug builds
+        // assert so future callers (e.g. plan replayer) catch forgetting `enable_debug_trace`.
         sc.enable_optimizer_debug_trace = true;
         sc.optimizer_debug_trace = None;
-        {
+        if cfg!(debug_assertions) {
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _g = enter_context_common(&sc, "unallocated");
+            }))
+            .is_err();
+            assert!(panicked, "expected debug_assert! on unallocated trace slot");
+        } else {
             let _g = enter_context_common(&sc, "unallocated");
             record_named_values(&sc, vec![("a", TraceValue::int(1))]);
         }

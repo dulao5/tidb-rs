@@ -507,7 +507,11 @@ pub struct StatementContext {
     pub optimizer_ce_trace: Option<
         Arc<parking_lot::Mutex<Option<Vec<tidb_execdetails::tracing::opt_trace::CETraceRecord>>>>,
     >,
-    /// EnableOptimizerDebugTrace indicate if optimizer debug trace should be enabled.
+    /// EnableOptimizerDebugTrace indicates if optimizer debug trace should be enabled.
+    ///
+    /// Callers (e.g. `TRACE PLAN TARGET = 'debug'` or future plan-replayer capture) MUST enable
+    /// tracing via [`crate::debugtrace::enable_debug_trace`] (which allocates the accompanying
+    /// [`Self::optimizer_debug_trace`] slot) rather than setting this flag alone.
     pub enable_optimizer_debug_trace: bool,
     /// OptimizerDebugTrace holds the optimizer debug trace tree collected when
     /// `enable_optimizer_debug_trace` is set (`None` on normal statements for zero hot-path
