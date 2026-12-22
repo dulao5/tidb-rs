@@ -2,10 +2,10 @@
 
 块 D06.5（ROADMAP P2 L4）：`pkg/domain`（tracker `func_blocks.tsv` 登记 `363` 个函数）与 `pkg/ddl/schemaver` 的节点侧同步协议。核心 crate 为 `tidb-domain`（`crates/domain`，N0 层级 `rank 12`）。
 
-当前状态：
-- **第 1 部分（VS1-17）** 与 **实例级 Plan Cache**：已在 `crates/domain` 落地（`Domain` 的 schema 加载器 `loadInfoSchema` / `tryLoadSchemaDiffs` / `fetch*` 与 `InstancePlanCache` 共 21 个 Go 函数；另含 1 个暂由 `D07.1` MVCC 阻塞的 `getTimestampForSchemaVersionWithNonEmptyDiff` 占位桩），目前仍由 PoC `crates/poc/domain` 同步循环在每轮 reload 同一时间戳上驱动。
-- **第 3 部分（`#539` / `#521`）**：`mysql.global_variables` 与 `mysql.tidb` 的 sysvar 缓存同步已在 `crates/poc/domain/src/sysvar_loader.rs` 接入全模式会话（含 `off` 模式），新会话按集群全局值初始化并在失败时自动 fail-safe 回退 PoC。
-- **第 2 部分（Part 2a–2g，本文统合与定案部分）**：定义 `SchemaValidator` / `SchemaChecker`、`InfoSyncer`、主循环 `loadSchemaInLoop`、3 条 Go 集群 etcd watch + 1 条缓存辅助 watch、控制面隔离（`#545` / `#542` Parts 2–4 / `#481`）、混合集群滚动升级 4 层防护（N11 §4.3）、新栈与 PoC 双轨合并 MDL 上报（`#252` / `#549`）、`PocStorage` 退役与完整 PoC 同步循环切流下线计划，以及 `#483` / `#481` / `#560` 故障与大表规模验证方案。
+当前状态（更新至 2026-12-22，基线 `main@c3f6e3ef` / `tidb-rs-tracker@b2760b8`）：
+- **第 1 部分（`VS1-17`）与第 2 部分（Part 2a–2g 主体）已合入 `main`**：`crates/domain` 已落地 `SchemaValidator`（12 函数）、`SchemaChecker`（4 函数）、`InfoSyncer`（47 函数）、`EtcdSchemaSyncer`、`loadSchemaInLoop`/`mustReload`、`mdlCheckLoop`、`UpgradeGuard`（L1–L4）、`ControlRuntime` + `ctrl_kv` 隔离、`TikvStore` 直连、`Domain::get_session_cache`/`get_global_var`、`InstancePlanCache` 与 `D14.2` TopN slow query、`D11.2` stats、`D13.2` bindinfo 挂载；`--schema-sync-engine=domain` 已为 `poc-server` 默认值，`converge.py --item VS1-17b` 已匹配 `20/20`。
+- **`#560` Phase 2 → Phase 3 过关门槛已全部解除**：D06.3 S1–S5（`#1435`/`#1438`/`#1441`/`#1442`/`#1444`）在 700k 表 / 512 MiB 基准下已达 `VmRSS = 295.9 MiB`（`0.51×` Go v8.5.8，远低于 `≤ 1.2×` 门槛）、冷加载 `7.10s`（`1.24×` 快于 Go）、并发 reload `max_stall = 0.94 ms`（`15.7×` 低于 Go）。
+- **第 3 部分（Phase 3 收口，本文新增 §8 增量规格）**：定义最终两片 **S1（`VS1-17b` 收口 + 控制面子循环迁入 `tidb-domain`）** 与 **S2（`D06.5-P3` 补齐 + 彻底删除 `crates/poc/domain` + `KILL` 入新栈与 `poc_unfit_error` 移除后未同步系统变量与 Go 一致性验收 + tracker 关块）**。
 
 ---
 
@@ -654,3 +654,112 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 | `VS1-14m` / `VS1-17` / `VS1-17b` | 垂直切片任务项：新栈 MDL 上报 / Schema 加载第 1 部分 / SchemaValidator & Checker & Loop 第 2 部分 |
 | `ADR 0003` / `ADR 0005` / `ADR 0006` / `ADR 0008` / `ADR 0009` | 逐语句历史 TS 读 schema 回退路径 / 加入集群 schema sync 协议 / Metrics 规范 / 事务可见性与 Safepoint / 流量接入 |
 | `R9` / `R13` / `R35` | `rulings.toml` 已确认裁决：`tidb_schema_cache_size=0` 无上限 / `#252` autocommit 读不锁 MDL 且不查 lease / 构建元数据版号格式 |
+
+---
+
+## 8. Phase 3 增量规格：S1（`VS1-17b` 收口）与 S2（`D06.5-P3`、`crates/poc/domain` 退役与关块）
+
+> 本节为 2026-12-22 增量规格（评审：Lucky），基于 `tidb-rs@c3f6e3ef` 与 `tidb-rs-tracker@b2760b8` 实测代码盘点编写。前置条件 `#560`（700k 表 RSS/延迟/卡顿门槛）已由 D06.3 S1–S5 全面解除，现正式推进 Phase 3 彻底删除 `crates/poc/domain` 并关闭 `D06.5`（P2）。
+
+### 8.1 基线核对（`main@c3f6e3ef` 实测）
+
+1. **函数收敛现状（`func_blocks.tsv` 共 `363` 个 `D06.5` 函数）**：
+   - `crates/domain` 已带 `// go:` 匹配 **`136`** 个（已包含 `VS1-17b` 全部 `20/20`、`VS1-17` `16/16`、`VS2-06b` `8/8`、`TOPN-SLOW-QUERY` `20/20`、`infosync/info.go` `47` 个以及 `D06.5-P3` 中的 `Domain.getExternalTimestamp`）；
+   - `crates/domain` 已带 `// go-exception:` **`48`** 个；
+   - 剩余未匹配/未重分类 **`179`** 个：包含 `D06.5-P3` 待移植的 **`32`** 个（34 个减去已移植的 `Domain.getExternalTimestamp` 1 个与只读禁止写的 `Domain.setExternalTimestamp` 1 个）+ `Domain.GetEtcdClient`（`1` 个）+ 已在 `domain.rs` 落地但未标 `// go:` 的 `D13.2` 绑定循环 `3` 个 + 应归属其他只读块或 `X`/`DEF` 的 `143` 个（含 `setExternalTimestamp`，`32 + 1 + 3 + 143 = 179`，详见 §8.5）；
+   - 另发现 `crates/domain/src/{analyze_jobs.rs,bind_info_capture.rs,meta_policy.rs,plan_cache.rs}` 存在 **`19`** 个内部辅助 `fn` 缺少溯源标注（导致 `converge.py` 报错退出），须在 S1 补齐。
+2. **`crates/poc/domain` 现存依赖面（11 文件，13,299 行）**：
+   - Workspace 中只有 **`crates/poc/session`** 与 **`crates/poc/server`** 依赖 `poc-domain`（`crates/store/Cargo.toml` 仅有注释提及、0 处代码引用）；
+   - `poc-server/src/main.rs` 虽已默认 `--schema-sync-engine=domain`，但外层仍经 `poc_domain::SchemaSync::start_on` 编排，且 `poc_domain::SysVarSync`（`sysvar_loader.rs`, 1,800 行）、`poc_domain::PrivilegeSync`（`privilege_loader.rs`, 2,802 行）、`poc_domain::ServerIdLease`（`server_id.rs`, 729 行）、`poc_domain::MinStartTsTracker`（`min_start_ts.rs`, 258 行）仍留在 `poc-domain`，且前两者仍依赖 `poc-kv` 与 `tidb-meta`；
+   - `poc-server/src/rpc.rs` 的 `send_remote_kill` 仍接收 `&poc_domain::SchemaSync`；
+   - `scripts/meta-mixed.sh` 与 `scripts/systable-mixed.sh` 仍编译 `poc-domain` 的 `examples/{meta_cli,systable_cli}.rs`；
+   - `crates/poc/session` 在 `--new-stack=off`/`fallback` 模式仍使用 `poc_domain::Registry`（`Admission`/`ResultCheck`/`StmtGuard`/`TxnMdlGuard`/`MdlJob`）维护原型内存表结构视图与语句准入。
+3. **唯一剩余 `blocked-by:D06.5` 边界桩**：
+   - `tidb-rs-tracker/data/stubs.tsv` 与 `scripts/stub_ratchet.tsv` 全仓仅剩 **1 处 `D06.5` 桩**：`crates/poc/session/src/router/mod.rs:1456` `Router::poc_unfit_error`（在会话修改未同步系统变量后拦截 PoC 回退并报 `1235 blocked-by:D06.5`）。
+
+---
+
+### 8.2 切片划分：S1 与 S2
+
+| 切片 | 目标与范围 | 预计非测试代码变动 | 依赖 | 产出与 tracker 状态 |
+|---|---|---|---|---|
+| **S1**（可按审查体量拆为 **S1a + S1b**） | **`VS1-17b` 收口 + 控制面子循环迁入 `tidb-domain`**：<br>• **S1a（子循环迁入 + 去 `poc_kv`）**：将 `keys.rs`、`min_start_ts.rs`、`server_id.rs`（`D06.5-P3` 9 函数 + `initByLDFlagsForGlobalKill` L2 no-op）、`privilege.rs`（`D06.5-P3` 5 函数）与 `sysvar_sync.rs`（`SysVarSync`）迁入 `crates/domain`（在 `crates/domain/Cargo.toml` 增加 `tidb-privilege` [rank 8 < 12]，符合 N0 分层），全部改走 `tidb_kv::kv::Storage` + `tidb_infoschema::meta`（消除 `poc-kv`/`tidb-meta` 依赖），挂入 `Domain::{start, close}` 与 `ControlRuntime`；<br>• **S1b（切直连 `Domain` + 删 `--schema-sync-engine=poc`）**：`poc-server/src/main.rs` 去掉 `--schema-sync-engine=poc` 遗留分支，改由 `tidb_domain::Domain` 直接统筹 schema reload loop、`SchemaValidator`/`SchemaChecker`、`InfoSyncer`、`EtcdSchemaSyncer`、`mdlCheckLoop`、`SysVarSync`、`PrivilegeSync`、`ServerIdLease`；补齐 `crates/domain` 19 处缺失 `// glue:` 标注。 | 净增 ~400 行（主体为文件迁移与 `poc_kv → tidb_kv::Storage` 适配；同时删去 `poc-domain` 的 `schema_validator.rs`、`serverinfo.rs` 与 `sync.rs` 中 `poc` 分支） | D06.3 S1–S5（已就绪，S2/S3/S4/S5 按队合入） | `VS1-17b` 在 `tidb-rs-tracker/data/block_parts.tsv` 标 **`done`**（`20/20` + 0 unannotated）；`D06.5-P3` 推进 **14/34**。 |
+| **S2** | **`D06.5-P3` 补齐 + 彻底退役 `crates/poc/domain` + `KILL` 入新栈与 `poc_unfit_error` 收口 + 关块**：<br>1. 补齐剩余 **19 个生产函数**（`domain_sysvars.go` 6 个、`SysProcesses` & 看门狗 8 个、客户端句柄 4 个、`GetDomain` 1 个）并补标已在 `domain.rs` 落地的 `D13.2` 3 个绑定循环函数（共 +22 `// go:`）；<br>2. **彻底删除 `crates/poc/domain` 目录**、从根 `Cargo.toml` 与 `layers.toml` 移除 `poc-domain`；`rpc::send_remote_kill` 改接 `Arc<tidb_domain::InfoSyncer>`；`examples/{meta_cli,systable_cli}.rs` 迁至 `crates/domain/examples/`（改用 `TikvStore`）并更新 `scripts/{meta,systable}-mixed.sh`；`tests/{meta_store_isolation,server_id_cluster}.rs` 迁至 `crates/domain/tests/`；`crates/poc/session` 仅保留极薄纯内存适配器 `poc_registry.rs`（订阅 `Domain` 重载回调提供过渡期 PoC `InfoSchema` 与 `TxnMdlGuard`，0 etcd / 0 后台线程 / 0 独立 `SchemaValidator`）；<br>3. `ast::Stmt::Kill(_)` 路由至新栈；按 §8.4 收口 `poc_unfit_error`（`blocked-by:D06.5` 归零，下调 `stub_ratchet.tsv`）；<br>4. 配套 `tidb-rs-tracker` PR：按 §8.5 完成 143 个剩余函数的精确归类，`D06.5-P3` 标 **`done`**，`D06.5` 加入 **`blocks_done.tsv`**。 | 净删 **> 8,000 行**（删除整个 `crates/poc/domain`；新增 ~500 行 `D06.5-P3` + 适配 + 回归测试） | S1 合入 | `D06.5` 全块 **`220/220` 收敛**（172 `go:` + 48 `go-exception:`），`0` `D06.5` 桩，**`D06.5` 关块（WIP -1）**。 |
+
+---
+
+### 8.3 S2 剩余生产函数规格（`D06.5-P3` 19 函数 + `domain.rs` 3 处补标）
+
+1. **`pkg/domain/domain_sysvars.go`（剩余 7 函数：6 移植 + 1 `X`）**：
+   - `Domain.changeSchemaCacheSize`（L2）：随 `SysVarCache` / `Domain` 更新本地 `self.info_cache.data().set_cache_capacity(size)`（`0` 保持 `R9` 无上限语义），**绝不**写 TiKV meta（§6 #4）。
+   - `Domain.setStatsCacheCapacity`（L2）：转发至 `self.stats_handle()` 更新统计缓存上限；未开启 stats 时安全 no-op。
+   - `Domain.setPDClientDynamicOption`、`Domain.updatePDClient`、`changePDMetadataCircuitBreakerErrorRateThresholdRatio`（L2）：同步只读节点支持的 PD 客户端动态读选项（如低分辨率 TSO、元数据读取策略）；对 `client-rust` 未暴露或涉及写路径的选项安全记录 `DEBUG`/`WARN` no-op，不触发写 RPC。
+   - `Domain.setGlobalResourceControl`（L2）：更新本节点只读资源控制全局开关原子量，不写 PD/TiKV。
+   - `Domain.setExternalTimestamp`（标 `X`）：写 PD external timestamp，只读节点严禁写入（§1.2 已定）。
+2. **`SysProcesses` 与运行时看门狗句柄（8 函数，`crates/domain/src/domain.rs`）**：
+   - `SysProcesses.{Track, UnTrack, GetSysProcessList, KillSysProcess}` + `Domain.SysProcTracker`（L1/L2）：维护本节点内部后台进程追踪表，与 `Domain::close` / `ServerSessionManager` 衔接，确保停机 Step 2 排空/终止路径一致。
+   - `Domain.{ExpensiveQueryHandle, MemoryUsageAlarmHandle, ServerMemoryLimitHandle}`（L2）：通过 `tidb-sessionctx` 窄句柄 trait（遵守 N0 rank 12 不反向依赖 `tidb-server` rank 16）持有并暴露已有看门狗句柄，供 `poc-server/src/main.rs` 启停接线（Rule 11 有真实生产调用方）。
+3. **客户端访问器（4 函数，`crates/domain/src/domain.rs`）**：
+   - `Domain.{EtcdClient, GetEtcdClient, GetPDClient, GetPDHTTPClient}`（L2）：返回 `Domain` 持有的只读 etcd / PD 客户端句柄或配置地址，供 `InfoSyncer`、`ServerIdLease`、`PrivilegeSync`、`SysVarSync` 与后续 `D12.15` 复用。
+4. **`pkg/domain/domainctx.go`（1 函数，`crates/domain/src/domainctx.rs`）**：
+   - `GetDomain`（L2）：通过 `tidb_sessionctx::context::DomainAccessor` 与 `Domain` 映射表提供与 Go `domain.GetDomain(sctx)` 等价的取回入口，供 `tidb-session` / `tidb-server` 生产调用。
+5. **`domain.rs` 既有绑定循环补标（3 函数）**：
+   - `Domain.BindHandle`、`Domain.LoadBindInfoLoop`、`Domain.globalBindHandleWorkerLoop` 已在 `D13.2`（`blocks_done.tsv` 已关块）落地于 `crates/domain/src/domain.rs:2995`，S2 直接在对应方法补加 `// go:` 标注纳入 `D06.5` 收敛，不回改已关块的 `D13.2`。
+
+---
+
+### 8.4 `poc_unfit_error` 移除与未同步系统变量会话行为与 Go 一致性契约（必验）
+
+`Router::poc_unfit_error`（`crates/poc/session/src/router/mod.rs:1456`）最初在 `D12.12-set`（SET1/SET2）作为 PoC 回退护栏加入，并以 `blocked("D06.5", ...)` 挂在 `stubs.tsv`。S2 退役 `crates/poc/domain` 并关闭 `D06.5` 时，**禁止**简单删掉护栏而放任未同步系统变量回退到 PoC 静默忽略——必须同时落实以下四项契约，确保修改未同步系统变量后的会话行为与 Go v8.5.8 严格一致：
+
+1. **新栈已移植语句全部直走新栈（补齐 `KILL` 路由缺口）**：
+   - 当前 `Router::candidate_with_detail`（`router/mod.rs:1158`）漏掉了 `ast::Stmt::Kill(_)`，导致 `SET tidb_max_chunk_size = 64; KILL QUERY <id>;` 被错误送去 PoC 并撞上 `poc_unfit_error` 报 `1235`；
+   - S2 在 `Router::candidate_with_detail` 放行 `ast::Stmt::Kill(_)`（走已移植的 `PlanBuilder::build_kill` + `SimpleExec::execute_kill_stmt` + `ServerSessionManager::kill_remote_conn`，跨节点 RPC 经 `tidb_domain::InfoSyncer` 发出，不再依赖 `poc_domain::SchemaSync`）；
+   - 至此，除 `SET GLOBAL <instance_var>`（仍豁免于 `Statement::Set`）与未移植语法/特性外，全部常规语句（`SELECT`、`SHOW`、`ADMIN SHOW`、`EXPLAIN`、`BEGIN`/`COMMIT`/`ROLLBACK`、`USE`、`PREPARE`/`EXECUTE`/`DEALLOCATE`、`CREATE|DROP|SET BINDING`、`KILL`、`SET`、`SHOW WARNINGS`）均在 **`Engine::New`** 上执行，**直接消费 `SessionVars` 中修改后的未同步系统变量值**（含会话 `SET`、集群 `mysql.global_variables` 非默认全局值、`SET x = DEFAULT`、`COM_RESET_CONNECTION`、`SET sql_mode = 'PAD_CHAR_TO_FULL_LENGTH'` 与非原型 `SET NAMES` 字符集），行为与 Go v8.5.8 **100% 一致**。
+2. **`--new-stack=strict` 模式（目标生产模式）**：
+   - 无 PoC 回退路径；修改任意未同步系统变量后，新栈支持的语句按新值给出与 Go 相同结果，未移植特性直接返回其真实归属块的 `1235`；`poc_unfit_error` 不可达。
+3. **`--new-stack=fallback` 模式（`poc-session` 退役前的过渡模式，Fail-Closed，绝不静默降级）**：
+   - **当 `try_new` 已运行并返回真实 `Blocked(<owner>, <what>)`**（例如 `D12.6` Hash Join v2、`D12.15` `SHOW PLACEMENT` 等）且会话持有 PoC 不适格变量（`!self.poc_unfit.is_empty()` 或 `sync::unsynced_non_default_sysvar(...)` 为 `Some`）：**禁止回退 PoC，直接返回 `try_new` 的真实 `Blocked(<owner>, <what>)` `1235` 错误**（精准归因真实未移植块，与 `strict` 一致，不再伪装为 `blocked("D06.5", ...)`）；
+   - **当语句在 `try_new` 前即被 precheck 拦截（`Reason::Ast`/`Reason::Kind`）或属于 PoC 拥有/双边预处理语句的 `COM_STMT_EXECUTE`**，且会话持有 PoC 不适格变量：**同样禁止在 PoC 上以过期/编译默认值静默执行**，改用与 `nothing_to_fall_back`（`router/mod.rs:812`）同型的普通 `SqlError::new(1235, ...)`（明示受影响的变量名，**不调用 `blocked("D06.5", ...)`**，因其限制属于冻结的 legacy PoC 引擎而非 `D06.5`）；
+   - **恢复行为与 Go/既有语义一致**：将变量改回编译默认（或 `SET x = DEFAULT` 回到默认全局值、`COM_RESET_CONNECTION` 清除会话覆盖）后，若不再存在非默认未同步变量，fallback 路径自动恢复可用；`SET` 本身与 `SHOW WARNINGS`/`SHOW ERRORS` 始终正常执行。
+4. **`SysVarSync` 迁入 `tidb-domain` 后的全局/会话一致性**：
+   - 集群 `mysql.global_variables` 修改未同步变量（例如 Go 节点执行 `SET GLOBAL tidb_cost_model_version = 1` 或 `SET GLOBAL tidb_max_chunk_size = 512`）后，`Domain` 的 `SysVarSync` 经 `/tidb/sysvars` watch / 30s 兜底刷新 `SysVarCache`，新会话通过 `Domain::get_session_cache` 立即继承新全局值并在新栈生效；`SET x = DEFAULT` 通过 `Domain::get_global_var` 读回同一集群全局值（与 Go `session.GetGlobalSystemVar` 字节级一致）。
+
+---
+
+### 8.5 `D06.5` 全量 363 函数最终收口账表（S2 配套 `tidb-rs-tracker` PR）
+
+严格遵守 `CONSTITUTION.md §9.1(c)`：**凡默认只读 SQL 可达的 PD 读取函数绝不误标 `X`**，精确分流至所属只读块（总计 **`136 + 48 + 14 + 22 + 21 + 4 + 1 + 2 + 115 = 363`**，无一遗漏、无一重复）：
+
+| 类别 | 函数数 | 归属目标 | 明细 |
+|---|--:|---|---|
+| 已在 `crates/domain` 带 `// go:` | **136** | 留 `D06.5`（已匹配） | `VS1-17` 16、`VS1-17b` 20、`VS2-06b` 8、`TOPN-SLOW-QUERY` 20、`infosync/info.go` 47、`domain_sysvars.go` 3（含 `getExternalTimestamp`）、`sysvar_cache.go` 2、`domain.go` 其余 20 |
+| 已在 `crates/domain` 带 `// go-exception:` | **48** | 留 `D06.5`（已豁免） | `domain.go` 5、`infosync/info.go` 43（`DEF.MPP` 17 + `X` 26） |
+| **S1 新移植**（迁出 `poc-domain`） | **14** | 留 `D06.5`（匹配） | `PrivilegeSync` 5（`LoadPrivilegeLoop`, `PrivilegeHandle`, `batchReadMoreData`, `decodePrivilegeEvent`, `privReloadEvent`）+ `ServerIdLease` 9（`NextConnID`, `ReleaseConnID`, `acquireServerID`, `proposeServerID`, `refreshServerIDTTL`, `releaseServerID`, `retrieveServerIDSession`, `serverIDKeeper`, `initByLDFlagsForGlobalKill`） |
+| **S2 新移植 + 既有补标** | **22** | 留 `D06.5`（匹配） | `domain_sysvars.go` 6 + `SysProcesses` 4 + 看门狗句柄 4 + 客户端访问器 4（含 `GetEtcdClient`）+ `GetDomain` 1 + `domain.rs` 已有 `D13.2` 绑定循环 3 处补标 |
+| 重标至 **`D12.15`**（只读 PD 查询） | **21** | `func_blocks.tsv → D12.15` | 供 `SHOW AFFINITY`/`SHOW PLACEMENT`/`SHOW TABLE REGIONS`/`SHOW DISTRIBUTIONS` 使用的纯读 PD 函数：`affinity/{interface,manager}` 读路径 13 个、`infosync/label_manager.go` `PDLabelManager.{GetAllLabelRules,GetLabelRules}` 2 个、`infosync/placement_manager.go` `PDPlacementManager.{GetAllRuleBundles,GetRuleBundle}` 2 个、`infosync/region.go` `{GetRegionDistributionByKeyRange,GetReplicationState,GetSchedulerConfig,PlacementScheduleState.String}` 4 个 |
+| 重标至 **`D15.2`**（资源控制） | **4** | `func_blocks.tsv → D15.2` | `Domain.{RunawayManager, ResourceGroupsController, SetResourceGroupsController}` + `runaway.go:Domain.initResourceGroupsController` |
+| 重标至 **`DEF.MPP`** | **1** | `func_blocks.tsv → DEF.MPP` | `Domain.WatchTiFlashComputeNodeChange` |
+| 重标至 **`DEF`**（`N11 D10`） | **2** | `func_blocks.tsv → DEF` | `Domain.{closestReplicaReadCheckLoop, checkReplicaRead}`（`closest-adaptive` 副本读暂缓） |
+| 重标至 **`X`**（写路径/DDL/Owner/Mock/Test） | **115** | `func_blocks.tsv → X` | `domain.go` 54（DDL 4、DistTask 2、Stats 写/Owner/AutoAnalyze 17、PlanReplayer/Extract/HistoricalStats/DumpGC 13、Privilege 写通知 3、TTL 2、SysSessionPool 1、Telemetry/AutoID/GlobalConfig/LogBackup/SigningCert/sysFacHack/Mock/Test/init 12）、`domain_sysvars.go:setExternalTimestamp` 1、`globalconfigsync` 3、`ru_stats.go` 12、`metrics/metrics.go` 2、`test_helper.go` 5、`affinity` 写/Mock 12、`infosync/{label,placement,region,resource_manager_client,schedule_manager}` 写/Mock 26 |
+| **合计** | **363** | — | S2 完成后 `D06.5` 保留 **`220`** 函数（**`172` `go:` + `48` `go-exception:` = `100%`**），`0` 缺失，`0` 未标，`0` `D06.5` 桩 |
+
+---
+
+### 8.6 验收标准（S1 / S2）
+
+1. **S1 验收**：
+   - `cargo test --locked -p tidb-domain -p poc-session -p poc-server` 全绿（含迁入的 `privilege`、`sysvar_sync`、`server_id`、`min_start_ts` 全部原单测与集成测试）；
+   - `scripts/converge.py --block D06.5 --func-blocks ../tidb-rs-tracker/data/func_blocks.tsv --part specs/VS1-vertical-slice/functions.tsv --item VS1-17b crates/domain/src/*.rs` 输出 **`matched 20/20, missing 0, extra 0, duplicated 0`** 且 **0 unannotated error**；
+   - `poc-server` CLI 移除 `--schema-sync-engine=poc`，仅走 `tidb_domain::Domain` 唯一控制面循环；`check_layers.py`（`tidb-domain` 零 legacy 依赖）及全部 8 项 `scripts/check_*.py` 全绿；
+   - `tidb-rs-tracker/data/block_parts.tsv` 将 `VS1-17b` 标 `done`。
+2. **S2 验收**：
+   - `crates/poc/domain` 目录及 workspace / `layers.toml` 中 `poc-domain` 条目完全删除；`cargo check --workspace --all-targets --locked`、`scripts/meta-mixed.sh`、`scripts/systable-mixed.sh` 均正常构建通过；
+   - **未同步系统变量会话行为与 Go 一致性测试矩阵（必含）**：
+     1. 会话执行 `SET tidb_max_chunk_size = 64`、`SET tidb_cost_model_version = 1`、`SET sql_mode = 'PAD_CHAR_TO_FULL_LENGTH'`、`SET NAMES latin1`（及经 `SysVarSync` 注入集群非默认全局 `tidb_cost_model_version = 1`）后，在 `strict` 与 `fallback` 两种模式下验证 `SELECT`、`SHOW`、`EXPLAIN`、`PREPARE`/`EXECUTE`、**`KILL [QUERY|CONNECTION]`** 均走 `Engine::New` 正确生效且输出与 Go 一致；
+     2. 在 `fallback` 模式下设置上述未同步变量后，触发未移植特性（如 `blocked("D12.15", ...)` 或 `blocked("D12.6", ...)`）验证**绝不静默回退 PoC**，且返回真实归属块的 `1235`（不含 `D06.5`）；对 precheck 拦截或 PoC 预处理语句验证返回非 `D06.5` `1235` 并在 `SET x = DEFAULT` / `COM_RESET_CONNECTION` 恢复默认后自动解封；
+     3. 验证 `Domain::change_schema_cache_size` 实时更新本地 `InfoCache` 容量且绝不写 TiKV meta；`SysProcesses`、`GetDomain`、看门狗与客户端访问器均有真实生产接线与单测；
+   - `scripts/check_stub_ratchet.py` 通过且全仓 `blocked-by:D06.5` 桩数 **`= 0`**；
+   - `scripts/converge.py --block D06.5 --func-blocks ../tidb-rs-tracker/data/func_blocks.tsv --blocks-done ../tidb-rs-tracker/data/blocks_done.tsv crates/domain/src/*.rs` 退出码 `0`（**`220/220`** 全匹配 + 豁免）；
+   - 8 项 `scripts/check_*.py` + `scripts/prototype_not_supported.py --check` 全绿；`tidb-rs-tracker` 将 `D06.5-P3` 标 `done` 并将 `D06.5` 写入 `blocks_done.tsv` 关块。
+3. **需要负责人决定的事项**：无（`#560` 门槛、只读围栏、`R9`/`R13`/`R35`、`D1`/`D4`/`D5`/`D6`/`D7` 均已在 §7.1 确认；将 21 个只读 PD 函数转归 `D12.15`、4 个转归 `D15.2` 属于 §9.2 内部块归属整理，不改变任何用户可见语义）。
