@@ -3315,17 +3315,35 @@ pub(crate) mod tests {
         );
         assert_eq!(body.as_bytes(), local_zip);
 
-        // 2. Path traversal / empty filename -> 400 Bad Request.
+        // 2. Empty filename / encoded path separators on canonical paths -> 400 Bad Request;
+        //    non-canonical `..` paths -> 301 Moved Permanently (matching Go ServeMux / gorilla/mux).
         for bad in [
             "/optimize_trace/dump/",
-            "/optimize_trace/dump/..",
             "/optimize_trace/dump/a/b.zip",
-            "/optimize_trace/dump/..%2fsecret",
+            "/optimize_trace/dump/a%2fb.zip",
+            "/optimize_trace/dump/a%5cb.zip",
         ] {
             let resp = get(addr_a, bad).await;
             assert!(
                 resp.starts_with("HTTP/1.1 400 Bad Request"),
                 "{bad}: {resp}"
+            );
+        }
+        for (non_canon, want_loc) in [
+            ("/optimize_trace/dump/..", "location: /optimize_trace\r\n"),
+            (
+                "/optimize_trace/dump/..%2fsecret",
+                "location: /optimize_trace/secret\r\n",
+            ),
+        ] {
+            let resp = get(addr_a, non_canon).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 301 Moved Permanently"),
+                "{non_canon}: {resp}"
+            );
+            assert!(
+                resp.to_ascii_lowercase().contains(want_loc),
+                "{non_canon}: expected {want_loc:?} in {resp}"
             );
         }
 
