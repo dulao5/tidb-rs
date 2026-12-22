@@ -1032,7 +1032,11 @@ impl<'a> PdHttpHelperClient<'a> {
     ) -> Result<BTreeMap<String, PdAffinityGroupState>, Error> {
         let resp: PdAffinityGroupsResponse =
             self.get_json_infosync("/pd/api/v2/affinity-groups").await?;
-        Ok(resp.affinity_groups)
+        Ok(resp
+            .affinity_groups
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|s| (k, s)))
+            .collect())
     }
 }
 
@@ -1762,7 +1766,7 @@ pub struct PdAffinityGroupState {
 #[derive(Clone, Debug, Default, Deserialize)]
 struct PdAffinityGroupsResponse {
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    affinity_groups: BTreeMap<String, PdAffinityGroupState>,
+    affinity_groups: BTreeMap<String, Option<PdAffinityGroupState>>,
 }
 
 impl PlacementScheduleState {
