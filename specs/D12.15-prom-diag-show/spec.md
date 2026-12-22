@@ -1,6 +1,6 @@
 # D12.15：Prometheus 诊断表、集群 / Placement `SHOW` 与锁解析诊断 —— 规格说明
 
-> **状态**：**规格修订版 v2**（2026-12-22，已完成 `pro` 独立自审、写入 Maya 确认的 D1–D3 决策，并吸收 Lydia 首轮评审 `71f18047` 的全部 4 项必改与 3 项 nit，待 Lydia 复审与 Maya 批准；**遵守 Rule 15（WIP <= 15）：本 PR 仅合入规格文档，必须待 `D14.3`（`#1451` + 关块 PR）正式关块释放 WIP 后才启动任何代码实现**）。
+> **状态**：**规格修订版 v3**（2026-12-22，已完成 `pro` 独立自审、写入 Maya 确认的 D1–D3 决策，并吸收 Lydia 首轮评审 `71f18047` 与二轮评审 `28d4639e` 全部修改项，待 Lydia 终审与 Maya 批准；**遵守 Rule 15（WIP <= 15）：本 PR 仅合入规格文档，必须待 `D14.3`（`#1451` + 关块 PR）正式关块释放 WIP 后才启动任何代码实现**）。
 > **基线**：Go TiDB v8.5.8（`tidb@v1.1.0-beta.0.20260827064614-8b857efa2036`、`client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb`、`pd/client@v0.0.0-20260804033407-85a975a5ca78`、`prometheus/client_golang@v1.23.2`）、`dulao5/tidb-rs` `main`（`f1dd070b`，当前 `Cargo.toml:242` 锁定 `client-rust@64abb9e`）、`dulao5/tidb-rs-tracker` `main`（`6b11713`）、`dulao5/client-rust` `master`（`210e6c38`）。
 > **上游交接**：承接 `D12.13` 关块（`#1342` + `tracker#357`）转入的 **107 个 `pkg/executor` 函数**与 **3 个临时边界桩**（含 `#1264` `DATA_LOCK_WAITS` `resolving_locks`），并与待合入的 `D06.5` S2 计划转入的 **20 个只读 PD 查询函数**（[`specs/D06.5-domain/spec.md`](../D06.5-domain/spec.md) §8.5）协同。
 
@@ -236,12 +236,18 @@
 2. **Placement & Affinity**：
    - 未设置 `TiDB_GLOBAL`/`TiDB_META` 时执行 `SHOW PLACEMENT`（核对真实 PD HTTP 行为），以及创建 `PLACEMENT POLICY` 并绑定 database/table/partition 后逐行比对 `SHOW PLACEMENT`（含 `POLICY` 行 `"NULL"` 字符串）、`SHOW PLACEMENT LABELS`、`SHOW PLACEMENT FOR DATABASE|TABLE|PARTITION`、非分区表 `FOR TABLE t PARTITION p0`（`ErrUnknownPartition`）、权限拒绝（无权限用户 `DBIsVisible`/`AllPrivMask`）；
    - `SHOW AFFINITY` 在**无任何 affinity 表（空 `infos` 仍调用 PD）**及存在 affinity 表 + `LIKE`/`WHERE` 过滤下，实机逐项对照 Go v8.5.8 返回。
-3. **`#1264` `DATA_LOCK_WAITS` `resolving_locks`（同节点自检，必须走点查）**：
+3. **`#1264` `DATA_LOCK_WAITS` `resolving_locks`（同节点自检、Prewrite 锁确定性造锁 + 悲观锁反例）**：
    - 单测通过 `client-rust` 快照 `get`/`batch_get`/`scan` 验证遇锁期间（含 backoff sleep）`resolving_locks()` 持续包含活跃锁并在完成后自动清理（含 cancel/drop）；
-   - **混合集群 E2E**：因 `resolving_locks` 为**节点本地内存状态**且仅 `PointGet`/`BatchPointGet`/`scan` 记录（Coprocessor 读不记录），必须按如下确定性步骤在**被阻塞的同一节点**验证：
-     1. 写会话在 Go 节点开启显式事务 `BEGIN; UPDATE t SET v = v + 1 WHERE id = 1;`（持续持有主键 `id = 1` 的写锁不提交）；
-     2. 分别在 `tidb-rs` 节点与 Go 节点各开一个读会话执行点查 `SELECT * FROM t WHERE id = 1`（或 `WHERE id IN (1, 2)` 触发 `PointGet`/`BatchPointGet` 在持锁 key 上持续重试/backoff 阻塞）；
-     3. 在**被阻塞读所在的同一节点**另开会话查询 `SELECT * FROM INFORMATION_SCHEMA.DATA_LOCK_WAITS`，验证 `tidb-rs` 节点与 Go 节点各自均能观测到活跃锁等待行且字段语义一致（并在写会话 `ROLLBACK` 释放锁后 `resolving_locks` 立即归零）。
+   - **混合集群 E2E（Maya 定案：用基于 `client-rust` 的轻量 helper 造长 TTL prewrite 锁，不维护自定义 failpoint Go TiDB 构建）**：
+     因 TiDB 默认悲观事务的 `BEGIN; UPDATE` 仅留下悲观锁（TiKV 快照读直接忽略悲观锁，不会进入 `RecordResolvingLocks`），且 `resolving_locks` 为**节点本地内存状态**、仅 `PointGet`/`BatchPointGet`/`scan` 记录（Coprocessor 不记录），E2E 必须同时覆盖**正例（2PC Prewrite 锁）**与**反例（仅悲观锁）**：
+     1. **正例（2PC Prewrite 锁阻塞）**：
+        - 使用基于 `client-rust` 的轻量测试 helper（通过 `tablecodec` 编码表 `t` 行 `id = 1` 的记录 key），申请 PD TSO 作为 `start_ts`，向 TiKV 发送**长 TTL（如 `60s`）的 `Prewrite` 请求且不提交**，在 TiKV 上确定性保留一把持续有效的 2PC prewrite 锁；
+        - 分别在 `tidb-rs` 节点与 Go 节点各开一个读会话执行点查 `SELECT * FROM t WHERE id = 1`（及 `WHERE id IN (1, 2)` 覆盖 `BatchPointGet`），使其命中该 prewrite 锁并持续停留在 `RecordResolvingLocks` + backoff 等待循环中；
+        - 在**被阻塞读所在的同一节点**另开会话查询 `SELECT * FROM INFORMATION_SCHEMA.DATA_LOCK_WAITS`，断言 `tidb-rs` 节点与 Go 节点各自均明确返回对应 `resolving` 锁等待行（且字段语义与列值结构一致，非 0 行空通过）；
+        - 测试 helper 发送 `BatchRollback` 清理该 prewrite 锁，待阻塞点查返回后再次在同节点查询 `DATA_LOCK_WAITS`，断言 `resolving` 行立即清零（`finally` 中兜底回滚防止残留锁）。
+     2. **反例（仅悲观锁）**：
+        - 写会话在 Go 节点开启默认悲观事务 `BEGIN; UPDATE t SET v = v + 1 WHERE id = 1;`（不提交，仅持有悲观锁）；
+        - 在 `tidb-rs` 与 Go 节点分别执行点查 `SELECT * FROM t WHERE id = 1`，验证立即返回旧值不阻塞，且双方在同节点查询 `DATA_LOCK_WAITS` 均为 **0 行 `resolving` 记录**（随后 `ROLLBACK` 清理）。
 
 ### 6.2 无 Prometheus 集群比对（Slice P3–P5，**必须在 §6.3 注册 `/topology/prometheus` 之前运行**）
 在同一无 Prometheus 混合集群（`TZ=Asia/Tokyo`，且确认 PD `pd-server.metric-storage` 为空）逐项比对 Go v8.5.8 与 `tidb-rs`；**所有涉及 `METRICS_SUMMARY*` / `INSPECTION_SUMMARY` / `INSPECTION_RESULT` 的用例一律显式携带固定 `/*+ TIME_RANGE('2026-01-01 00:00:00', '2026-01-01 00:30:00') */` 提示，消除默认 `now() - 30m` 窗口时间戳漂移**：
