@@ -4467,16 +4467,26 @@ impl tidb_sessionctx::expropt::SQLExecutor for InternalSessionSqlExecutor {
             inner.core.sctx.instance_addr = self.instance_addr.clone();
             inner.core.sctx.ddl_owner_fn = self.ddl_owner_fn.clone();
             inner.core.sctx.instance_plan_cache = self.instance_plan_cache.clone();
-            // Go `getInternalSession` runs with `User == nil` and skips privilege checks while
-            // keeping internal defaults for `time_zone`, `sql_mode`, and `StatementContext`.
+            // Go `createSessionFunc` + `getInternalSession` (`pkg/session/session.go:1185-1208`,
+            // `1880-1943`): internal sys-pool sessions run with `User == nil`, `InRestrictedSQL = true`,
+            // `CommonGlobalLoaded = true`, and default `NewSessionVars` `SQLMode = 0` (`ModeNone`,
+            // without `ONLY_FULL_GROUP_BY` — required by internal SQL such as
+            // `checkRegionHealth.genSQL`).
             inner.core.sctx.privilege_manager = None;
             inner.core.sctx.vars.user = None;
             inner.core.sctx.vars.in_restricted_sql = true;
             inner.core.sctx.vars.use_plan_baselines = false;
-            // Load global session defaults first so shared caller overrides below are not
-            // overwritten when `execute_stmt` runs `loadCommonGlobalVariablesIfNeeded`.
-            inner.core.sctx.load_common_global_variables_if_needed()?;
-            inner.core.sctx.vars.inspection_table_cache = self.inspection_table_cache.clone();
+            inner.core.sctx.common_global_loaded = true;
+            inner.core.sctx.vars.sql_mode = 0;
+            let _ = inner.core.sctx.vars.set_system_var("autocommit", "1");
+            let _ = inner
+                .core
+                .sctx
+                .vars
+                .set_system_var("max_execution_time", "0");
+            inner.core.sctx.vars.inspection_table_cache = opts
+                .inspection_table_cache
+                .or_else(|| self.inspection_table_cache.clone());
             let _ = inner.core.sctx.vars.set_system_var(
                 "tidb_opt_use_invisible_indexes",
                 if self.optimizer_use_invisible_indexes {

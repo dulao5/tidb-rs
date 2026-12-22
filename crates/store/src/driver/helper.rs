@@ -1,4 +1,7 @@
 //! go-file: pkg/store/helper/helper.go
+//! go-file: pkg/domain/infosync/region.go
+//! go-file: pkg/domain/infosync/placement_manager.go
+//! go-file: pkg/domain/affinity/interface.go
 //!
 //! TiKV MVCC helper (`NewHelper`, `Helper.GetMvccByEncodedKey`, and
 //! `Helper.GetMvccByEncodedKeyWithTS`, D07.1 Part 2b + D08.9 MISC5b-2) and pure key-range /
@@ -904,9 +907,9 @@ impl<'a> PdHttpHelperClient<'a> {
             .collect())
     }
 
-    /// `pd.Client.GetRegionsReplicatedStateByKeyRange`
+    /// `infosync.GetReplicationState` / `pd.Client.GetRegionsReplicatedStateByKeyRange`
     /// (`GET /pd/api/v1/regions/replicated?startKey=<hex>&endKey=<hex>`).
-    // glue: pd/client/http.GetRegionsReplicatedStateByKeyRange (D12.15 P1)
+    // go: pkg/domain/infosync/region.go GetReplicationState L2 (takes explicit PdHttpHelperClient instead of global InfoSyncer and returns raw PD state decoded via PlacementScheduleState::from_pd_state, N2)
     pub async fn get_regions_replicated_state_by_key_range(
         &self,
         start_key: &[u8],
@@ -918,12 +921,12 @@ impl<'a> PdHttpHelperClient<'a> {
         self.get_json_infosync(&path).await
     }
 
-    /// `pd.Client.GetRegionDistributionByKeyRange`
+    /// `infosync.GetRegionDistributionByKeyRange` / `pd.Client.GetRegionDistributionByKeyRange`
     /// (`GET /pd/api/v1/stats/region?use_hot&start_key=...&end_key=...&engine=...`).
     ///
     /// Decodes PD's `RegionStats` response and aggregates per-store distributions in deterministic
     /// ascending `store_id` order (`[M-MAPORDER]`, `pd/client/http/interface.go:351-386`).
-    // glue: pd/client/http.GetRegionDistributionByKeyRange (D12.15 P1)
+    // go: pkg/domain/infosync/region.go GetRegionDistributionByKeyRange L2 (takes explicit PdHttpHelperClient instead of global InfoSyncer, N2)
     pub async fn get_region_distribution_by_key_range(
         &self,
         start_key: &[u8],
@@ -991,8 +994,9 @@ impl<'a> PdHttpHelperClient<'a> {
         Ok(distributions)
     }
 
-    /// `pd.Client.GetSchedulerConfig` (`GET /pd/api/v1/scheduler-config/<name>/list`).
-    // glue: pd/client/http.GetSchedulerConfig (D12.15 P1)
+    /// `infosync.GetSchedulerConfig` / `pd.Client.GetSchedulerConfig`
+    /// (`GET /pd/api/v1/scheduler-config/<name>/list`).
+    // go: pkg/domain/infosync/region.go GetSchedulerConfig L2 (takes explicit PdHttpHelperClient instead of global InfoSyncer, N2)
     pub async fn get_scheduler_config(&self, name: &str) -> Result<serde_json::Value, Error> {
         let path = format!("/pd/api/v1/scheduler-config/{name}/list");
         self.get_json_infosync(&path).await
@@ -1012,21 +1016,24 @@ impl<'a> PdHttpHelperClient<'a> {
         parse_distribution_jobs_value(&config)
     }
 
-    /// `pd.Client.GetPlacementRuleBundleByGroup`
+    /// `infosync.PDPlacementManager.GetRuleBundle` / `pd.Client.GetPlacementRuleBundleByGroup`
     /// (`GET /pd/api/v1/config/placement-rule/<group>`).
-    // glue: pd/client/http.GetPlacementRuleBundleByGroup (D12.15)
+    // go: pkg/domain/infosync/placement_manager.go PDPlacementManager.GetRuleBundle L2 (takes explicit PdHttpHelperClient instead of PDPlacementManager struct, N2)
     pub async fn get_placement_rule_bundle_by_group(
         &self,
         group: &str,
     ) -> Result<PdGroupBundle, Error> {
         let path = format!("/pd/api/v1/config/placement-rule/{group}");
-        self.get_json_infosync(&path).await
+        let mut bundle: PdGroupBundle = self.get_json_infosync(&path).await?;
+        bundle.group_id = group.to_owned();
+        Ok(bundle)
     }
 
-    /// `pd.Client.GetAllAffinityGroups` (`GET /pd/api/v2/affinity-groups`).
+    /// `affinity.GetAllGroupStates` / `pd.Client.GetAllAffinityGroups`
+    /// (`GET /pd/api/v2/affinity-groups`).
     ///
     /// Returns a deterministic [`BTreeMap`] keyed by group ID (`[M-MAPORDER]`).
-    // glue: pd/client/http.GetAllAffinityGroups (D12.15)
+    // go: pkg/domain/affinity/interface.go GetAllGroupStates L2 (takes explicit PdHttpHelperClient instead of global affinity.pdClient, N2)
     pub async fn get_all_affinity_groups(
         &self,
     ) -> Result<BTreeMap<String, PdAffinityGroupState>, Error> {
@@ -1782,7 +1789,7 @@ impl PlacementScheduleState {
     }
 
     /// Formats the state matching `infosync.PlacementScheduleState.String()`.
-    // glue: PlacementScheduleState.String formatter (D12.15 P1)
+    // go: pkg/domain/infosync/region.go PlacementScheduleState.String L1
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Scheduled => "SCHEDULED",
