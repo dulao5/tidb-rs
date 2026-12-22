@@ -119,6 +119,12 @@ pub type AcquireServerIdFn = Arc<dyn Fn() -> BoxFuture<'static, Result<u64, Erro
 /// Async callback used by [`Domain::close`] to release the node's `/tidb/server_id/<id>` before stopping loops.
 pub type ReleaseServerIdFn = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
+/// Callback allocating the next connection ID (`Domain.NextConnID`).
+pub type NextConnIdFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Callback releasing a connection ID (`Domain.ReleaseConnID`).
+pub type ReleaseConnIdFn = Arc<dyn Fn(u64) + Send + Sync>;
+
 /// Callback invoked once during [`Domain::close`] (`Domain.SetOnClose`).
 type OnCloseFn = Box<dyn FnOnce() + Send + Sync>;
 
@@ -307,6 +313,14 @@ pub struct Domain {
     is_lost_connection_to_pd: AtomicU32,
     /// Optional cluster `/tidb/server_id/<id>` release callback invoked during [`Domain::close`].
     release_server_id: Mutex<Option<ReleaseServerIdFn>>,
+    /// Optional lock-free cluster privilege handle (`do.privHandle` in Go).
+    privilege_handle: RwLock<Option<Arc<tidb_privilege::Handle>>>,
+    /// Optional wired connection ID allocator `NextID` callback (`do.connIDAllocator`).
+    conn_id_next: RwLock<Option<NextConnIdFn>>,
+    /// Optional wired connection ID allocator `Release` callback (`do.connIDAllocator`).
+    conn_id_release: RwLock<Option<ReleaseConnIdFn>>,
+    /// Fallback monotonic connection ID counter when no external `ServerSessionManager` allocator is wired.
+    fallback_conn_id: AtomicU64,
     /// Optional callback invoked once during [`Domain::close`] (`do.onClose`).
     on_close: Mutex<Option<OnCloseFn>>,
     /// Shared system variable cache (`mysql.global_variables`, D06.5 spec §8).
@@ -521,6 +535,10 @@ pub fn new_domain_with_lease_and_guard(
         server_id: AtomicU64::new(0),
         is_lost_connection_to_pd: AtomicU32::new(0),
         release_server_id: Mutex::new(None),
+        privilege_handle: RwLock::new(None),
+        conn_id_next: RwLock::new(None),
+        conn_id_release: RwLock::new(None),
+        fallback_conn_id: AtomicU64::new(0),
         on_close: Mutex::new(None),
         sys_var_cache: RwLock::new(Arc::new(SysVarCache::new())),
         tidb_table: RwLock::new(Arc::new(RwLock::new(HashMap::new()))),
@@ -3421,6 +3439,45 @@ impl Domain {
         self.is_lost_connection_to_pd.load(Ordering::SeqCst) != 0
     }
 
+    /// Wires the live cluster privilege [`Handle`](tidb_privilege::Handle) into this [`Domain`].
+    // glue: wire PrivilegeSync Handle into Domain
+    pub fn set_privilege_handle(&self, handle: Arc<tidb_privilege::Handle>) {
+        *self.privilege_handle.write() = Some(handle);
+    }
+
+    /// Returns the domain's privilege [`Handle`](tidb_privilege::Handle), if initialized.
+    // go: Domain.PrivilegeHandle L1
+    pub fn privilege_handle(&self) -> Option<Arc<tidb_privilege::Handle>> {
+        self.privilege_handle.read().as_ref().map(Arc::clone)
+    }
+
+    /// Wires connection ID allocation/release callbacks (e.g. from `ServerSessionManager`).
+    // glue: N0 inversion hook wiring ServerSessionManager ConnIdAllocator into Domain
+    pub fn set_conn_id_hooks(&self, next: NextConnIdFn, release: ReleaseConnIdFn) {
+        *self.conn_id_next.write() = Some(next);
+        *self.conn_id_release.write() = Some(release);
+    }
+
+    /// Returns the next connection ID from the wired allocator (or a monotonic fallback counter
+    /// matching `SimpleAllocator` when no external allocator is attached).
+    // go: Domain.NextConnID L2 (delegates to wired ServerSessionManager allocator or monotonic fallback)
+    pub fn next_conn_id(&self) -> u64 {
+        if let Some(next_fn) = self.conn_id_next.read().as_ref().map(Arc::clone) {
+            return next_fn();
+        }
+        self.fallback_conn_id
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    /// Releases a previously allocated connection ID back to the wired allocator.
+    // go: Domain.ReleaseConnID L2 (delegates to wired ServerSessionManager allocator)
+    pub fn release_conn_id(&self, conn_id: u64) {
+        if let Some(release_fn) = self.conn_id_release.read().as_ref().map(Arc::clone) {
+            release_fn(conn_id);
+        }
+    }
+
     /// Wires a shared [`SysVarCache`] into this [`Domain`].
     // glue: shared SysVarCache wiring from SysVarSync
     pub fn set_sys_var_cache(&self, cache: Arc<SysVarCache>) {
@@ -4287,6 +4344,11 @@ impl DomainAccessor for Domain {
         }
     }
 
+    // glue: N0 DomainAccessor.latest_schema_by_id
+    fn latest_schema_by_id(&self, id: i64) -> Option<Arc<tidb_model::DBInfo>> {
+        self.info_schema().and_then(|is| is.schema_by_id(id))
+    }
+
     // glue: D06.5 Part 2d DomainAccessor.check_admission
     fn check_admission(&self) -> Result<(), Error> {
         self.upgrade_guard.check_admission()
@@ -4449,5 +4511,69 @@ mod tests {
         assert!(!*exit_tx.borrow());
         exit_tx.send_replace(true);
         assert!(*exit_tx.borrow());
+    }
+
+    #[test]
+    fn privilege_handle_and_conn_id_hooks() {
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+
+        struct StubStore;
+        impl Storage for StubStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                unimplemented!()
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!()
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!()
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "stub".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                unimplemented!()
+            }
+            fn name(&self) -> String {
+                "stub".to_owned()
+            }
+            fn describe(&self) -> String {
+                "stub".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+        }
+
+        let dom = new_domain(Arc::new(StubStore));
+        assert!(dom.privilege_handle().is_none());
+        let handle = Arc::new(tidb_privilege::Handle::new(
+            tidb_privilege::MySQLPrivilege::new(),
+        ));
+        dom.set_privilege_handle(Arc::clone(&handle));
+        assert!(Arc::ptr_eq(&dom.privilege_handle().unwrap(), &handle));
+
+        // Monotonic fallback before hooks are wired.
+        assert_eq!(dom.next_conn_id(), 1);
+        assert_eq!(dom.next_conn_id(), 2);
+        dom.release_conn_id(1);
+
+        // Wired allocator hooks delegate NextConnID and ReleaseConnID.
+        let issued = Arc::new(AtomicU64::new(100));
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let issued_cb = Arc::clone(&issued);
+        let released_cb = Arc::clone(&released);
+        dom.set_conn_id_hooks(
+            Arc::new(move || issued_cb.fetch_add(1, Ordering::SeqCst)),
+            Arc::new(move |id| released_cb.lock().push(id)),
+        );
+        assert_eq!(dom.next_conn_id(), 100);
+        assert_eq!(dom.next_conn_id(), 101);
+        dom.release_conn_id(100);
+        assert_eq!(*released.lock(), vec![100]);
     }
 }

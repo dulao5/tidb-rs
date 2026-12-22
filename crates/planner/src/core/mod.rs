@@ -9,6 +9,7 @@ pub mod common_plans;
 pub mod constraint;
 pub mod core_init;
 pub mod cost;
+pub mod debugtrace;
 pub mod encode;
 pub mod exhaust_physical_plans;
 pub mod explain;

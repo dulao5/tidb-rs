@@ -46,6 +46,7 @@ enum PatternMatcher {
 }
 
 impl PatternMatcher {
+    // glue: evaluate parsed table-filter pattern matcher
     fn match_str(&self, name: &str) -> bool {
         match self {
             Self::Literal(s) => s == name,
@@ -107,6 +108,7 @@ pub fn parse_capture_table_filter(table_filter: &str) -> Option<CaptureTableFilt
     Some(CaptureTableFilter { schema, table })
 }
 
+// glue: compile regex pattern matcher for table-filter blacklist
 fn new_regex_matcher(pat: &str) -> Option<PatternMatcher> {
     if pat == "(?s)^.*$" {
         return Some(PatternMatcher::True);
@@ -114,6 +116,7 @@ fn new_regex_matcher(pat: &str) -> Option<PatternMatcher> {
     Regex::new(pat).ok().map(PatternMatcher::Regex)
 }
 
+// glue: parse one schema/table pattern token for table-filter blacklist
 fn parse_pattern(line: &str, needs_dot_separator: bool) -> Option<(PatternMatcher, &str)> {
     let first = *line.as_bytes().first()?;
     match first {
@@ -137,6 +140,7 @@ fn parse_pattern(line: &str, needs_dot_separator: bool) -> Option<(PatternMatche
     }
 }
 
+// glue: parse wildcard pattern syntax for table-filter blacklist
 fn parse_wildcard_pattern(line: &str, needs_dot_separator: bool) -> Option<(PatternMatcher, &str)> {
     let bytes = line.as_bytes();
     let mut literal = String::with_capacity(line.len());
@@ -450,6 +454,7 @@ pub async fn load_capture_blacklist_rows(
     Ok(rows)
 }
 
+// glue: convert optional decoded Datum to UTF-8 string
 fn datum_to_string(d: Option<&Datum>) -> String {
     match d {
         None => String::new(),

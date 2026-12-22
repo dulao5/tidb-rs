@@ -100,12 +100,32 @@ pub trait SessionContext: Send {
     /// `sessiontxn.GetTxnManager(sctx).GetTxnInfoSchema()`.
     // glue: interface method sessiontxn.TxnManager.GetTxnInfoSchema (VS1-14)
     fn get_txn_info_schema(&mut self) -> Option<InfoSchemaRef>;
+    /// Synchronous [`tidb_planner::core::plan_cache_utils::InfoSchemaLookup`] overlay for the
+    /// transaction (`SessionExtendedLookup -> PreloadedInfoSchema -> InfoSchemaV2`, D06.3 §2.1 &
+    /// §2.3). Defaults to the raw [`Self::get_txn_info_schema`] `Arc<InfoSchemaV2>`.
+    // glue: synchronous planner InfoSchemaLookup overlay (D06.3 §2.1 & §2.3)
+    fn get_txn_info_schema_lookup(
+        &mut self,
+    ) -> Option<Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>> {
+        self.get_txn_info_schema()
+            .map(|is| is as Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>)
+    }
     /// `domain.GetDomain(sctx).InfoSchema()`: the newest InfoSchema, read by the metadata
     /// lock (`tryLockMDLAndUpdateSchemaIfNecessary`). None without a domain: a statement
     /// that takes the lock then stops at a boundary stub (D06.5, the session's domain).
     // glue: domain.GetDomain(sctx).InfoSchema() (D06.5)
     fn get_domain_info_schema(&self) -> Option<InfoSchemaRef> {
         None
+    }
+    /// Synchronous [`tidb_planner::core::plan_cache_utils::InfoSchemaLookup`] overlay for the
+    /// domain (`PreloadedInfoSchema -> InfoSchemaV2`, D06.3 §2.3). Defaults to the raw
+    /// [`Self::get_domain_info_schema`] `Arc<InfoSchemaV2>`.
+    // glue: synchronous planner domain InfoSchemaLookup overlay (D06.3 §2.3)
+    fn get_domain_info_schema_lookup(
+        &self,
+    ) -> Option<Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>> {
+        self.get_domain_info_schema()
+            .map(|is| is as Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>)
     }
     /// `domain.GetDomain(sctx)` narrow accessor (`N0` interface inversion for `LogSlowQuery`
     /// and `ShowSlowQuery`).

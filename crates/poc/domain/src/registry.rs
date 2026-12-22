@@ -704,6 +704,7 @@ impl Registry {
     }
 
     /// A `global_schema_version` value seen in etcd.
+    #[cfg(test)]
     pub(crate) fn note_global(&self, version: i64, now: Instant) {
         let mut state = self.lock();
         state.health.global_seen = state.health.global_seen.max(version);
@@ -797,21 +798,6 @@ impl Registry {
             self.count(|s| s.deregistrations += 1);
         }
         was
-    }
-
-    /// Record that the already-deregistered node is in a PD/etcd outage (for example when
-    /// lease revocation and fallback key deletion both failed due to unreachable etcd).
-    pub(crate) fn mark_deregistered_on_pd_loss(&self) {
-        let mut state = self.lock();
-        if state.health.registered_at.is_none() && state.health.ever_synced {
-            state.health.deregistered_on_pd_loss = true;
-        }
-    }
-
-    /// Clear `deregistered_on_pd_loss` once etcd is confirmed reachable (for example when
-    /// lease revocation or fallback key deletion succeeded).
-    pub(crate) fn clear_deregistered_on_pd_loss(&self) {
-        self.lock().health.deregistered_on_pd_loss = false;
     }
 
     /// Registers an open read-only transaction so its accessed tables withhold MDL ACKs

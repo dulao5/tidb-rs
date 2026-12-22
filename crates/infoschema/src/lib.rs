@@ -58,6 +58,12 @@ pub mod util;
 
 pub use builder::{Builder, Factory, new_builder, table_cache_factory};
 pub use cache::{ExternalTsSchema, InfoCache, new_cache};
+pub use infoschema::{
+    InfoSchema, PinnedTables, SessionExtendedInfoSchema, SessionTables, SharedSessionTables,
+    all_schema_names, find_table_by_tbl_or_part_id, find_table_by_tbl_or_part_id_checked,
+    get_sequence_by_name, new_session_tables, new_shared_session_tables, schema_by_table,
+    table_is_sequence, table_is_sequence_checked,
+};
 pub use infoschema_v2::{Data, InfoSchemaV2, new_data};
 
 impl tidb_sessionctx::expropt::MetaOnlyInfoSchema for InfoSchemaV2 {

@@ -775,6 +775,8 @@ pub fn reset_context_of_stmt(
     sc.optimize_tracer = None;
     sc.enable_optimizer_ce_trace = false;
     sc.optimizer_ce_trace = None;
+    sc.enable_optimizer_debug_trace = false;
+    sc.optimizer_debug_trace = None;
     sc.is_sync_stats_failed = false;
     sc.is_explain_analyze_dml = false;
     sc.resource_group_name.clone_from(&vars.resource_group_name);

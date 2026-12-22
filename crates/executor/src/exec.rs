@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tidb_base::Error;
 use tidb_execdetails::clientgo::AtomicExecDetails;
+use tidb_execdetails::tracing::util::SpanHandle;
 use tidb_expression::expression::EvalState;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::Tracker;
@@ -49,6 +50,8 @@ pub struct ExecCtx {
     /// so `RecordSet::fields` observes widened column lengths even when `ShowExec` runs inside
     /// a multi-child join/apply task (`None` on non-`SHOW` statements: zero allocation).
     pub show_widened_flens: Option<ShowWidenedFlens>,
+    /// Optional active `TRACE` span handle (D14.3, `None` outside `TRACE`: zero allocation).
+    pub trace_span: Option<SpanHandle>,
     /// Test-only override for [`Self::blocking_pool`], letting unit tests inject a 1-slot
     /// [`BlockingPool`](tidb_runtime::blocking::BlockingPool) to deterministically hold
     /// `BlockingKind::Spill` permits across cancellation points.
@@ -72,6 +75,7 @@ impl ExecCtx {
             kv_exec_details: None,
             eval_state: EvalState::new(),
             show_widened_flens: None,
+            trace_span: None,
             #[cfg(test)]
             blocking_pool_override: None,
         }
@@ -94,6 +98,7 @@ impl ExecCtx {
             kv_exec_details: None,
             eval_state: EvalState::new(),
             show_widened_flens: None,
+            trace_span: None,
             #[cfg(test)]
             blocking_pool_override: None,
         }
@@ -148,14 +153,26 @@ impl ExecCtx {
         next
     }
 
-    /// Builds a `tidb_kv::Context` carrying this statement's `KillCancel` and `ExecDetails`.
+    /// Clones this context with a new active [`SpanHandle`] (D14.3).
+    // glue: D14.3 TRACE span propagation into child executors
+    pub fn with_trace_span(&self, trace_span: Option<SpanHandle>) -> ExecCtx {
+        let mut next = self.clone();
+        next.trace_span = trace_span;
+        next
+    }
+
+    /// Builds a `tidb_kv::Context` carrying this statement's `KillCancel`, `ExecDetails`, and
+    /// active `TRACE` span handle.
     // glue: M-GOCTX KV context for point/batch point get executors
     pub fn kv_context(&self) -> tidb_kv::Context {
-        let ctx = tidb_kv::Context::background().with_kill_cancel(self.cancel.clone());
-        match &self.kv_exec_details {
-            Some(d) => ctx.with_exec_details(Arc::clone(d)),
-            None => ctx,
+        let mut ctx = tidb_kv::Context::background().with_kill_cancel(self.cancel.clone());
+        if let Some(d) = &self.kv_exec_details {
+            ctx = ctx.with_exec_details(Arc::clone(d));
         }
+        if let Some(span) = &self.trace_span {
+            ctx = ctx.with_trace_span(Some(span.clone()));
+        }
+        ctx
     }
 
     /// Yields cleanly at a checkpoint and checks the statement's kill / OOM signal.

@@ -516,23 +516,20 @@ pub fn adjust_optimization_flags(vars: &SessionVars, mut flag: u64) -> u64 {
 }
 
 /// DoOptimize optimizes a logical plan to a physical plan.
-///
-/// The optimizer debug trace (`EnableOptimizerDebugTrace`, set by `PLAN REPLAYER`, not in
-/// the Rust AST) is a boundary.
 // go: DoOptimize L1 [M-CTX]
 pub fn do_optimize_plan(
     ctx: &mut PlanCtx<'_>,
     flag: u64,
     logic: PlanId,
 ) -> Result<(PhysicalPlanRef, f64), Error> {
-    if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
-        // debugtrace.EnterContextCommon(sctx); defer debugtrace.LeaveContextCommon(sctx)
-        // glue: blocked-by:D14.3 (the optimizer debug trace is only switched on by PLAN REPLAYER / TRACE PLAN TARGET='debug')
-        return Err(blocked(
-            "D14.3",
-            "the optimizer debug trace (PLAN REPLAYER)",
-        ));
-    }
+    let _trace_guard = if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
+        Some(tidb_sessionctx::debugtrace::enter_context_common(
+            ctx.vars.stmt_ctx(),
+            "github.com/pingcap/tidb/pkg/planner/core.DoOptimize",
+        ))
+    } else {
+        None
+    };
     let (_, final_plan, cost) = do_optimize(ctx, flag, logic)?;
     Ok((final_plan, cost))
 }
@@ -1355,13 +1352,14 @@ pub fn logical_optimize_test(
 /// second time (the "again" list stays empty).
 // go: logicalOptimize L1 [M-CTX]
 pub fn logical_optimize(ctx: &mut PlanCtx<'_>, flag: u64, logic: PlanId) -> Result<PlanId, Error> {
-    if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
-        // glue: blocked-by:D14.3 (the optimizer debug trace is only switched on by PLAN REPLAYER / TRACE PLAN TARGET='debug')
-        return Err(blocked(
-            "D14.3",
-            "the optimizer debug trace (PLAN REPLAYER)",
-        ));
-    }
+    let _trace_guard = if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
+        Some(tidb_sessionctx::debugtrace::enter_context_common(
+            ctx.vars.stmt_ctx(),
+            "github.com/pingcap/tidb/pkg/planner/core.logicalOptimize",
+        ))
+    } else {
+        None
+    };
     let mut opt = default_logical_optimize_option();
     let logical_tracer = if ctx.vars.stmt_ctx().enable_optimize_trace {
         let opt_tracer = Arc::new(parking_lot::Mutex::new(
@@ -1448,13 +1446,14 @@ pub fn physical_optimize(
     logic: PlanId,
     plan_counter: &mut i64,
 ) -> Result<(PhysicalPlanRef, f64), Error> {
-    if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
-        // glue: blocked-by:D14.3 (the optimizer debug trace is only switched on by PLAN REPLAYER / TRACE PLAN TARGET='debug')
-        return Err(blocked(
-            "D14.3",
-            "the optimizer debug trace (PLAN REPLAYER)",
-        ));
-    }
+    let _trace_guard = if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
+        Some(tidb_sessionctx::debugtrace::enter_context_common(
+            ctx.vars.stmt_ctx(),
+            "github.com/pingcap/tidb/pkg/planner/core.physicalOptimize",
+        ))
+    } else {
+        None
+    };
     crate::logicalop::base_logical_plan::recursive_derive_stats(ctx, logic, &[])?;
 
     crate::core::property_cols_prune::prepare_possible_properties(ctx, logic);

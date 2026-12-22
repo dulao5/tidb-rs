@@ -182,11 +182,6 @@ struct Args {
     /// `tidb-mysql-protocol`, retired in Part 2g-2).
     #[arg(long, default_value = "server", value_parser = ["poc", "server"])]
     protocol_engine: String,
-    /// Schema sync engine (D06.5 spec §3 Phase 2): `domain` (ported `tidb-domain`
-    /// `EtcdSchemaSyncer` + `Domain::load_schema_in_loop` + dual-stack MDL + stats loop,
-    /// default) or `poc` (rollback flag to legacy `poc-domain` sync loop).
-    #[arg(long, default_value = "domain", value_parser = ["poc", "domain"])]
-    schema_sync_engine: String,
     /// Record which engine ran each connection's last statement and serve it on the status
     /// port as `GET /debug/route?conn=<id>` (the test harness's coverage census, #260; off by
     /// default). TIDB_RS_ROUTE_TRACE=1 turns it on too.
@@ -668,7 +663,6 @@ fn main() {
         tls: poc_tls,
         ..ServerConfig::default()
     };
-    apply_startup_global_vars(&tidb_cfg, effective_port);
     tidb_sessionctx::variable::set_sys_var(
         "default_authentication_plugin",
         &args.default_auth_plugin,
@@ -746,6 +740,26 @@ fn main() {
         }
     };
     let ctrl_handle = ctrl_rt.handle();
+    let stmt_summary_enable_persistent = tidb_cfg.instance.stmt_summary_enable_persistent;
+    if stmt_summary_enable_persistent {
+        let ss_cfg = tidb_observe::stmtsummary::v2::logger::StmtLogConfig {
+            filename: tidb_cfg.instance.stmt_summary_filename.clone(),
+            file_max_size: tidb_cfg.instance.stmt_summary_file_max_size,
+            file_max_days: tidb_cfg.instance.stmt_summary_file_max_days,
+            file_max_backups: tidb_cfg.instance.stmt_summary_file_max_backups,
+        };
+        if let Err(err) = tidb_observe::stmtsummary::v2::setup_on(&ctrl_handle, &ss_cfg) {
+            let err_str = err.to_string();
+            tidb_base::log_error!(
+                "failed to setup statements summary",
+                "error" => err_str.as_str(),
+            );
+        }
+    }
+    // Run `apply_startup_global_vars` AFTER `v2::setup_on` (matching Go `cmd/tidb-server/main.go`:
+    // `setupStmtSummary()` at L292 precedes `setGlobalVars()` at L313) so `sync_readonly_memory_globals`
+    // forwards startup sysvars through the registered v2 hooks instead of hitting a no-op.
+    apply_startup_global_vars(&tidb_cfg, effective_port);
     let pool = runtime.pool().clone();
     poc_kv::register_client_metrics();
     let socket_for_err = tidb_cfg.socket.clone();
@@ -824,17 +838,16 @@ fn main() {
         })?;
         // `@@global.tidb_external_ts` reads PD through `GetExternalTimestamp` (Go registers it
         // in `Domain.initDomainSysVars`). Register it over the control-plane store now, so
-        // runs without a ported domain (schema sync off, `--schema-sync-engine=poc` with the
-        // new stack off) have it too; the domain, when built, re-registers it over its own
-        // control-plane store. The store lives until `main` returns.
-        let ext_ts_store: std::sync::Arc<dyn tidb_kv::kv::Storage> =
+        // runs without schema sync have it too; the domain, when built, re-registers it over
+        // its own control-plane store. The store lives until `main` returns.
+        let ctrl_store: std::sync::Arc<dyn tidb_kv::kv::Storage> =
             std::sync::Arc::new(ctrl_kv.store_driver().map_err(|e| {
                 std::io::Error::other(format!("control-plane store driver: {e}"))
             })?);
         {
             let ctrl = ctrl_handle.clone();
             tidb_domain::domain_sysvars::register_get_external_timestamp(
-                std::sync::Arc::downgrade(&ext_ts_store),
+                std::sync::Arc::downgrade(&ctrl_store),
                 move || Some(ctrl.clone()),
             );
         }
@@ -929,12 +942,19 @@ fn main() {
         // the sysvar cache the loader keeps in step with the cluster, as Go's domain does
         // (D06.5 spec §8), in every `--new-stack` mode. Started before `SchemaSync` so
         // `tidb_gc_max_wait_time` is visible to `minstartts` reporting from the first tick.
-        let sys_vars = poc_domain::SysVarSync::start_with_guard(
-            ctrl_kv.clone(),
+        let sys_vars = tidb_domain::SysVarSync::start_with_guard(
+            std::sync::Arc::clone(&ctrl_store),
             args.pd.clone(),
             ctrl_handle.clone(),
             Some(std::sync::Arc::clone(&upgrade_guard)),
         );
+        // When persistent statements summary v2 is enabled without TLS, also wait for the initial
+        // `mysql.global_variables` load before serving queries so persisted `tidb_stmt_summary_*`
+        // globals are applied to `GlobalStmtSummary` before the first statement runs (matching Go
+        // `BootstrapSession` -> `loadGlobalVariables` in `cmd/tidb-server/main.go:323`).
+        if server_tls_paths.is_none() && stmt_summary_enable_persistent {
+            sys_vars.wait_initial_load(Duration::from_secs(5)).await;
+        }
         // Wait for the initial `mysql.global_variables` load attempt so persisted
         // `require_secure_transport` is synced into `RequireSecureTransport` BEFORE
         // `load_tls_certificates` chooses `ClientAuth` (matching Go `BootstrapSession` -> `NewServer`).
@@ -1024,9 +1044,6 @@ fn main() {
             cfg.limits.max_staleness = effective_max_staleness;
             cfg.stats_lease = stats_lease;
             cfg.stall_file = args.schema_sync_stall_file.clone();
-            // The new stack's InfoSchema (the ported domain) only when the new stack is on.
-            cfg.ported_domain = new_stack.uses_ported_domain();
-            cfg.use_domain_sync_loop = args.schema_sync_engine == "domain";
             cfg.acquire_server_id = tidb_cfg.enable_global_kill;
             cfg.enable_32bits_conn_id = tidb_cfg.enable_32bits_connection_id;
             if tidb_cfg.enable_global_kill {
@@ -1089,14 +1106,27 @@ fn main() {
                 None,
             )
         };
-        let priv_sync = poc_domain::PrivilegeSync::start_on_with_guard(
-            ctrl_kv.clone(),
+        let priv_sync = tidb_domain::PrivilegeSync::start_on_with_guard(
+            std::sync::Arc::clone(&ctrl_store),
             args.pd.clone(),
             ctrl_handle.clone(),
             Some(std::sync::Arc::clone(&upgrade_guard)),
         )
         .await
         .map_err(|e| std::io::Error::other(format!("load mysql.* privilege tables: {e}")))?;
+        if let Some(sync_ref) = sync.as_ref() {
+            let sync_for_sid = sync_ref.clone();
+            priv_sync.set_server_id_getter(std::sync::Arc::new(move || sync_for_sid.server_id()));
+            if let Some(domain) = sync_ref.ported_domain() {
+                domain.set_privilege_handle(std::sync::Arc::clone(priv_sync.handle()));
+                let mgr_next = std::sync::Arc::clone(&session_mgr);
+                let mgr_rel = std::sync::Arc::clone(&session_mgr);
+                domain.set_conn_id_hooks(
+                    std::sync::Arc::new(move || mgr_next.next_conn_id()),
+                    std::sync::Arc::new(move |id| mgr_rel.release_conn_id(id)),
+                );
+            }
+        }
         // `Domain::init_domain_sys_vars` (inside `SchemaSync::start_on`) sets the process-wide
         // callback to `Domain`'s control-plane `TikvStore`; chain `data_store` behind it so both
         // data-plane and control-plane `PdOracle`s track `tidb_low_resolution_tso_update_interval`.
@@ -1681,6 +1711,11 @@ fn main() {
             sync.shutdown().await;
             tidb_domain::infosync::clear_global_info_syncer();
         }
+        if stmt_summary_enable_persistent {
+            // Flush and sync persistent statements summary v2 before stopping Top SQL and
+            // shutting down ControlRuntime (Go `cmd/tidb-server/main.go:929`, D14.3).
+            tidb_observe::stmtsummary::v2::close_async().await;
+        }
         // Stop Top SQL background tasks (SingleTargetDataSink, RemoteTopSqlReporter,
         // SqlCpuCollector, stmtstats::Aggregator) before shutting down ControlRuntime
         // (Go `cmd/tidb-server/main.go:930`, D14.3).
@@ -1695,7 +1730,7 @@ fn main() {
         drop(priv_sync);
         drop(sys_vars);
         drop(ctrl_kv);
-        drop(ext_ts_store);
+        drop(ctrl_store);
         drop(kv_for_shutdown);
         drop(data_store_for_shutdown);
         // TODO(audit-plugin #448): Go calls plugin.Shutdown(context.Background()) here (cmd/tidb-server/main.go:926).
@@ -1935,12 +1970,6 @@ fn apply_startup_global_vars(cfg: &tidb_base::config::Config, effective_port: u1
     });
     // Go `cmd/tidb-server/main.go:808`: `executor.GlobalDiskUsageTracker.SetBytesLimit(cfg.TempStorageQuota)`.
     tidb_executor::select::GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(cfg.temp_storage_quota);
-    if cfg.instance.stmt_summary_enable_persistent {
-        // log-skip: startup operator notice for deferred persistent statements summary v2 (D14.3, Owner ruling V2-A)
-        tidb_base::log_warn!(
-            "tidb_stmt_summary_enable_persistent is enabled, but persistent statements summary v2 (D14.3) is not ported yet; v1 summary recording is disabled and STATEMENTS_SUMMARY* queries will fail as unsupported (D14.3)"
-        );
-    }
 }
 
 /// Verifies that the configured `tmp-storage-quota` does not exceed the available capacity of
@@ -2109,39 +2138,19 @@ mod tests {
     }
 
     #[test]
-    fn schema_sync_engine_cli_parsing() {
+    fn schema_sync_engine_poc_flag_is_removed() {
         let default_args = Args::try_parse_from(["tidb-server", "--pd", "127.0.0.1:2379"]).unwrap();
-        assert_eq!(default_args.schema_sync_engine, "domain");
+        assert!(default_args.schema_sync);
 
-        let domain_args = Args::try_parse_from([
-            "tidb-server",
-            "--pd",
-            "127.0.0.1:2379",
-            "--schema-sync-engine",
-            "domain",
-        ])
-        .unwrap();
-        assert_eq!(domain_args.schema_sync_engine, "domain");
-
-        let poc_args = Args::try_parse_from([
+        let poc_rejected = Args::try_parse_from([
             "tidb-server",
             "--pd",
             "127.0.0.1:2379",
             "--schema-sync-engine=poc",
-        ])
-        .unwrap();
-        assert_eq!(poc_args.schema_sync_engine, "poc");
-
-        let invalid = Args::try_parse_from([
-            "tidb-server",
-            "--pd",
-            "127.0.0.1:2379",
-            "--schema-sync-engine",
-            "invalid",
         ]);
         assert!(
-            invalid.is_err(),
-            "unknown schema-sync-engine must be rejected"
+            poc_rejected.is_err(),
+            "retired --schema-sync-engine=poc flag must be rejected"
         );
     }
 

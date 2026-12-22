@@ -27,6 +27,7 @@ use tidb_kv::key::Key;
 use tidb_parser::gocharset::CollationBin;
 use tidb_parser::types::ETString;
 use tidb_parser::types::FieldType;
+use tidb_sessionctx::debugtrace::{TraceValue, enter_context_common, record_named_values};
 use tidb_sessionctx::ranger::types::Range;
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::session::SessionVars;
@@ -35,6 +36,7 @@ use tidb_types::context::Context as TypeContext;
 use tidb_types::datum::*;
 use tidb_types::field_type::new_field_type;
 
+use crate::debugtrace::{debug_trace_buckets, debug_trace_locate_bucket};
 use crate::scalar::{Scalar, common_prefix_length, convert_datum_to_scalar};
 
 /// Histogram represents statistics for a column or index.
@@ -247,25 +249,55 @@ impl Histogram {
 
     /// EqualRowCount estimates the row count where the column equals to value.
     /// matched: return true if this returned row count is from Bucket.Repeat or bucket NDV, which is more accurate than if not.
-    ///
-    /// Go's `sctx` argument is only for the debug trace (spec §2, not ported).
     // go: Histogram.EqualRowCount L1
     pub fn equal_row_count(&self, value: &Datum, has_bucket_ndv: bool) -> (f64, bool) {
-        let (_, bucket_idx, in_bucket, matched) = self.locate_bucket(value);
-        if !in_bucket {
-            return (0.0, false);
-        }
-        if matched {
-            return (self.buckets[bucket_idx].repeat as f64, true);
-        }
-        if has_bucket_ndv && self.buckets[bucket_idx].ndv > 1 {
-            return (
-                (self.bucket_count(bucket_idx) - self.buckets[bucket_idx].repeat) as f64
-                    / (self.buckets[bucket_idx].ndv - 1) as f64,
-                true,
+        self.equal_row_count_with_trace(None, value, has_bucket_ndv)
+    }
+
+    /// EqualRowCount with optional optimizer debug tracing (`sc` corresponds to Go's `sctx`).
+    // glue: debug-trace-enabled variant of Histogram.EqualRowCount
+    pub fn equal_row_count_with_trace(
+        &self,
+        sc: Option<&StatementContext>,
+        value: &Datum,
+        has_bucket_ndv: bool,
+    ) -> (f64, bool) {
+        let debug_trace = sc.is_some_and(|s| s.enable_optimizer_debug_trace);
+        let _guard = sc.filter(|_| debug_trace).map(|s| {
+            enter_context_common(
+                s,
+                "github.com/pingcap/tidb/pkg/statistics.(*Histogram).EqualRowCount",
+            )
+        });
+        let (_, bucket_idx, in_bucket, matched) = self.locate_bucket_with_trace(sc, value);
+        let (count, is_matched) = if !in_bucket {
+            (0.0, false)
+        } else {
+            if debug_trace && let Some(s) = sc {
+                debug_trace_buckets(s, self, &[bucket_idx as isize]);
+            }
+            if matched {
+                (self.buckets[bucket_idx].repeat as f64, true)
+            } else if has_bucket_ndv && self.buckets[bucket_idx].ndv > 1 {
+                (
+                    (self.bucket_count(bucket_idx) - self.buckets[bucket_idx].repeat) as f64
+                        / (self.buckets[bucket_idx].ndv - 1) as f64,
+                    true,
+                )
+            } else {
+                (self.not_null_count() / self.ndv as f64, false)
+            }
+        };
+        if debug_trace && let Some(s) = sc {
+            record_named_values(
+                s,
+                vec![
+                    ("Count", TraceValue::float(count)),
+                    ("Matched", TraceValue::bool(is_matched)),
+                ],
             );
         }
-        (self.not_null_count() / self.ndv as f64, false)
+        (count, is_matched)
     }
 
     /// GreaterRowCount estimates the row count where the column greater than value.
@@ -301,31 +333,53 @@ impl Histogram {
     /// empty is never negative (a bucket appends two bounds).
     // go: Histogram.LocateBucket L1
     pub fn locate_bucket(&self, value: &Datum) -> (bool, usize, bool, bool) {
-        // Empty histogram
-        if self.bounds.num_rows() == 0 {
-            return (true, 0, false, false);
-        }
-        let (index, matched) = self.bounds.lower_bound(0, value);
-        // The value is larger than the max value in the histogram (exceed is true)
-        if index >= self.bounds.num_rows() {
-            return (true, self.len() - 1, false, false);
-        }
-        let bucket_idx = index / 2;
-        // The value is before this bucket
-        if index % 2 == 0 && !matched {
-            return (false, bucket_idx, false, false);
-        }
-        // The value matches the last value in this bucket
-        // case 1: The LowerBound()'s return value tells us the value matches an upper bound of a bucket
-        // case 2: We compare and find that the value is equal to the upper bound of this bucket. This might happen when
-        //           the bucket's lower bound is equal to its upper bound.
-        if (index % 2 == 1 && matched)
-            || chunk_compare(self.bounds.get_row(bucket_idx * 2 + 1), 0, value) == 0
+        self.locate_bucket_with_trace(None, value)
+    }
+
+    /// LocateBucket with optional optimizer debug tracing (`sc` corresponds to Go's `sctx`).
+    // glue: debug-trace-enabled variant of Histogram.LocateBucket
+    pub fn locate_bucket_with_trace(
+        &self,
+        sc: Option<&StatementContext>,
+        value: &Datum,
+    ) -> (bool, usize, bool, bool) {
+        let (exceed, bucket_idx, in_bucket, match_last_value) = if self.bounds.num_rows() == 0 {
+            // Empty histogram
+            (true, 0, false, false)
+        } else {
+            let (index, matched) = self.bounds.lower_bound(0, value);
+            if index >= self.bounds.num_rows() {
+                // The value is larger than the max value in the histogram (exceed is true)
+                (true, self.len() - 1, false, false)
+            } else {
+                let bucket_idx = index / 2;
+                if index % 2 == 0 && !matched {
+                    // The value is before this bucket
+                    (false, bucket_idx, false, false)
+                } else if (index % 2 == 1 && matched)
+                    || chunk_compare(self.bounds.get_row(bucket_idx * 2 + 1), 0, value) == 0
+                {
+                    // The value matches the last value in this bucket
+                    (false, bucket_idx, true, true)
+                } else {
+                    // The value is in the bucket and isn't the last value in this bucket
+                    (false, bucket_idx, true, false)
+                }
+            }
+        };
+        if let Some(s) = sc
+            && s.enable_optimizer_debug_trace
         {
-            return (false, bucket_idx, true, true);
+            debug_trace_locate_bucket(
+                s,
+                value,
+                exceed,
+                bucket_idx as isize,
+                in_bucket,
+                match_last_value,
+            );
         }
-        // The value is in the bucket and isn't the last value in this bucket
-        (false, bucket_idx, true, false)
+        (exceed, bucket_idx, in_bucket, match_last_value)
     }
 
     /// LessRowCountWithBktIdx estimates the row count where the column less than value.
@@ -334,53 +388,104 @@ impl Histogram {
     /// bounds are not empty, which cannot be built).
     // go: Histogram.LessRowCountWithBktIdx L1 [M-FMA]
     pub fn less_row_count_with_bkt_idx(&self, value: &Datum) -> (f64, usize) {
-        // All the values are null.
-        if self.bounds.num_rows() == 0 {
-            return (0.0, 0);
+        self.less_row_count_with_bkt_idx_with_trace(None, value)
+    }
+
+    /// LessRowCountWithBktIdx with optional optimizer debug tracing (`sc` corresponds to Go's `sctx`).
+    // glue: debug-trace-enabled variant of Histogram.LessRowCountWithBktIdx
+    pub fn less_row_count_with_bkt_idx_with_trace(
+        &self,
+        sc: Option<&StatementContext>,
+        value: &Datum,
+    ) -> (f64, usize) {
+        let debug_trace = sc.is_some_and(|s| s.enable_optimizer_debug_trace);
+        let _guard = sc.filter(|_| debug_trace).map(|s| {
+            enter_context_common(
+                s,
+                "github.com/pingcap/tidb/pkg/statistics.(*Histogram).LessRowCountWithBktIdx",
+            )
+        });
+        let (result, bucket_idx) = if self.bounds.num_rows() == 0 {
+            // All the values are null.
+            (0.0, 0)
+        } else {
+            let (exceed, bucket_idx, in_bucket, matched) = self.locate_bucket_with_trace(sc, value);
+            if exceed {
+                (self.not_null_count(), self.len() - 1)
+            } else {
+                if debug_trace && let Some(s) = sc {
+                    debug_trace_buckets(s, self, &[bucket_idx as isize - 1, bucket_idx as isize]);
+                }
+                let mut pre_count = 0.0;
+                if bucket_idx > 0 {
+                    pre_count = self.buckets[bucket_idx - 1].count as f64;
+                }
+                if !in_bucket {
+                    (pre_count, bucket_idx)
+                } else {
+                    let (cur_count, cur_repeat) = (
+                        self.buckets[bucket_idx].count as f64,
+                        self.buckets[bucket_idx].repeat as f64,
+                    );
+                    if matched {
+                        (cur_count - cur_repeat, bucket_idx)
+                    } else {
+                        // [M-FMA] histogram.go:555
+                        (
+                            madd(
+                                pre_count,
+                                self.calc_fraction(bucket_idx, value),
+                                cur_count - cur_repeat - pre_count,
+                            ),
+                            bucket_idx,
+                        )
+                    }
+                }
+            }
+        };
+        if debug_trace && let Some(s) = sc {
+            record_named_values(
+                s,
+                vec![
+                    ("Result", TraceValue::float(result)),
+                    ("Bucket idx", TraceValue::int(bucket_idx as i64)),
+                ],
+            );
         }
-        let (exceed, bucket_idx, in_bucket, matched) = self.locate_bucket(value);
-        if exceed {
-            return (self.not_null_count(), self.len() - 1);
-        }
-        let mut pre_count = 0.0;
-        if bucket_idx > 0 {
-            pre_count = self.buckets[bucket_idx - 1].count as f64;
-        }
-        if !in_bucket {
-            return (pre_count, bucket_idx);
-        }
-        let (cur_count, cur_repeat) = (
-            self.buckets[bucket_idx].count as f64,
-            self.buckets[bucket_idx].repeat as f64,
-        );
-        if matched {
-            return (cur_count - cur_repeat, bucket_idx);
-        }
-        // [M-FMA] histogram.go:555
-        (
-            madd(
-                pre_count,
-                self.calc_fraction(bucket_idx, value),
-                cur_count - cur_repeat - pre_count,
-            ),
-            bucket_idx,
-        )
+        (result, bucket_idx)
     }
 
     /// LessRowCount estimates the row count where the column less than value.
     // go: Histogram.LessRowCount L1
     pub fn less_row_count(&self, value: &Datum) -> f64 {
-        let (result, _) = self.less_row_count_with_bkt_idx(value);
+        self.less_row_count_with_trace(None, value)
+    }
+
+    /// LessRowCount with optional optimizer debug tracing (`sc` corresponds to Go's `sctx`).
+    // glue: debug-trace-enabled variant of Histogram.LessRowCount
+    pub fn less_row_count_with_trace(&self, sc: Option<&StatementContext>, value: &Datum) -> f64 {
+        let (result, _) = self.less_row_count_with_bkt_idx_with_trace(sc, value);
         result
     }
 
     /// BetweenRowCount estimates the row count where column greater or equal to a and less than b.
     // go: Histogram.BetweenRowCount L1
     pub fn between_row_count(&self, a: &Datum, b: &Datum) -> f64 {
-        let less_count_a = self.less_row_count(a);
-        let less_count_b = self.less_row_count(b);
+        self.between_row_count_with_trace(None, a, b)
+    }
+
+    /// BetweenRowCount with optional optimizer debug tracing (`sc` corresponds to Go's `sctx`).
+    // glue: debug-trace-enabled variant of Histogram.BetweenRowCount
+    pub fn between_row_count_with_trace(
+        &self,
+        sc: Option<&StatementContext>,
+        a: &Datum,
+        b: &Datum,
+    ) -> f64 {
+        let less_count_a = self.less_row_count_with_trace(sc, a);
+        let less_count_b = self.less_row_count_with_trace(sc, b);
         let range_est = less_count_b - less_count_a;
-        let (low_equal, _) = self.equal_row_count(a, false);
+        let (low_equal, _) = self.equal_row_count_with_trace(sc, a, false);
         let ndv_avg = self.not_null_count() / self.ndv as f64;
         // If values fall in the same bucket, we may underestimate the fractional result. So estimate the low value (a) as an equals, and
         // estimate the high value as the default (because the input high value may be "larger" than the true high value). The range should
@@ -624,11 +729,41 @@ impl Histogram {
         modify_count: i64,
         hist_ndv: i64,
     ) -> f64 {
+        let sc = vars.stmt_ctx();
+        let debug_trace = sc.enable_optimizer_debug_trace;
+        let _guard = debug_trace.then(|| {
+            let g = enter_context_common(
+                sc,
+                "github.com/pingcap/tidb/pkg/statistics.(*Histogram).OutOfRangeRowCount",
+            );
+            record_named_values(
+                sc,
+                vec![
+                    (
+                        "lDatum",
+                        TraceValue::string(String::from_utf8_lossy(&l_datum.string())),
+                    ),
+                    (
+                        "rDatum",
+                        TraceValue::string(String::from_utf8_lossy(&r_datum.string())),
+                    ),
+                    ("modifyCount", TraceValue::int(modify_count)),
+                    ("realtimeRowCount", TraceValue::int(realtime_row_count)),
+                ],
+            );
+            g
+        });
+        let finish = |result: f64| -> f64 {
+            if debug_trace {
+                record_named_values(sc, vec![("Result", TraceValue::float(result))]);
+            }
+            result
+        };
         if self.is_empty() {
-            return 0.0;
+            return finish(0.0);
         }
         if modify_count == 0 {
-            return 0.0;
+            return finish(0.0);
         }
         let mut common_prefix = 0;
         let first_lower = self.get_lower(0);
@@ -653,8 +788,19 @@ impl Histogram {
                 r = 0.0;
             }
         }
+        if debug_trace {
+            record_named_values(
+                sc,
+                vec![
+                    ("commonPrefix", TraceValue::int(common_prefix as i64)),
+                    ("lScalar", TraceValue::float(l)),
+                    ("rScalar", TraceValue::float(r)),
+                    ("unsigned", TraceValue::bool(unsigned)),
+                ],
+            );
+        }
         if l >= r {
-            return 0.0;
+            return finish(0.0);
         }
 
         let allow_use_modify_count = vars.get_opt_objective() != "determinate";
@@ -665,13 +811,13 @@ impl Histogram {
         let mut hist_invalid = false;
         if hist_width <= 0.0 {
             if !allow_use_modify_count {
-                return 0.0;
+                return finish(0.0);
             }
             hist_invalid = true;
         }
         if hist_width.is_infinite() && hist_width.is_sign_positive() {
             if !allow_use_modify_count {
-                return 0.0;
+                return finish(0.0);
             }
             hist_invalid = true;
         }
@@ -719,18 +865,34 @@ impl Histogram {
             row_count
         };
 
-        if !allow_use_modify_count {
-            return go_min(row_count, one_value);
+        let result = if !allow_use_modify_count {
+            go_min(row_count, one_value)
+        } else {
+            let added_rows = realtime_row_count as f64 - self.total_row_count();
+            let added_pct = added_rows / realtime_row_count as f64;
+            if added_pct > total_percent {
+                let out_of_range_added = added_rows * total_percent;
+                row_count = go_max(go_max(row_count, out_of_range_added), one_value);
+            }
+            go_min(row_count, modify_count as f64)
+        };
+        // LIFO defer order in Go (`histogram.go:1026` runs before `:941`): record bounds/percents
+        // before recording `Result` and leaving the context.
+        if debug_trace {
+            record_named_values(
+                sc,
+                vec![
+                    ("histL", TraceValue::float(hist_l)),
+                    ("histR", TraceValue::float(hist_r)),
+                    ("boundL", TraceValue::float(bound_l)),
+                    ("boundR", TraceValue::float(bound_r)),
+                    ("lPercent", TraceValue::float(left_percent)),
+                    ("rPercent", TraceValue::float(right_percent)),
+                    ("rowCount", TraceValue::float(row_count)),
+                ],
+            );
         }
-
-        let added_rows = realtime_row_count as f64 - self.total_row_count();
-        let added_pct = added_rows / realtime_row_count as f64;
-        if added_pct > total_percent {
-            let out_of_range_added = added_rows * total_percent;
-            row_count = go_max(go_max(row_count, out_of_range_added), one_value);
-        }
-
-        go_min(row_count, modify_count as f64)
+        finish(result)
     }
 
     /// TruncateHistogram truncates the histogram to `num_bkt` buckets.

@@ -7,6 +7,8 @@
 use std::sync::Arc;
 
 use tidb_model::{IndexInfo, TableItemID};
+use tidb_sessionctx::debugtrace::{TraceValue, enter_context_common, record_named_values};
+use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_types::datum::{Datum, new_bytes_datum};
 
@@ -203,20 +205,48 @@ impl Index {
     /// QueryBytes is used to query the count of specified bytes.
     // go: Index.QueryBytes L1 [M-F2I]
     pub fn query_bytes(&self, d: &[u8]) -> u64 {
+        self.query_bytes_with_trace(None, d)
+    }
+
+    /// QueryBytes with optional optimizer debug tracing (`sc` corresponds to Go's `sctx`).
+    // glue: debug-trace-enabled variant of Index.QueryBytes
+    pub fn query_bytes_with_trace(&self, sc: Option<&StatementContext>, d: &[u8]) -> u64 {
+        let debug_trace = sc.is_some_and(|s| s.enable_optimizer_debug_trace);
+        let _guard = sc.filter(|_| debug_trace).map(|s| {
+            enter_context_common(
+                s,
+                "github.com/pingcap/tidb/pkg/statistics.(*Index).QueryBytes",
+            )
+        });
         let (h1, h2) = crate::cmsketch::murmur3_sum128(d);
-        if let Some(t) = &self.top_n {
-            let (count, ok) = t.query_top_n(d);
+        let result = if let Some(t) = &self.top_n {
+            let (count, ok) = t.query_top_n_with_trace(sc, d);
             if ok {
-                return count;
+                count
+            } else if let Some(c) = &self.cm_sketch {
+                c.query_hash_value_with_trace(sc, h1, h2)
+            } else {
+                let (v, _) = self.histogram.equal_row_count_with_trace(
+                    sc,
+                    &new_bytes_datum(d.to_vec()),
+                    self.stats_ver >= Version2,
+                );
+                tidb_base::gostd::conv::f64_to_u64(v) // [M-F2I]
             }
+        } else if let Some(c) = &self.cm_sketch {
+            c.query_hash_value_with_trace(sc, h1, h2)
+        } else {
+            let (v, _) = self.histogram.equal_row_count_with_trace(
+                sc,
+                &new_bytes_datum(d.to_vec()),
+                self.stats_ver >= Version2,
+            );
+            tidb_base::gostd::conv::f64_to_u64(v) // [M-F2I]
+        };
+        if debug_trace && let Some(s) = sc {
+            record_named_values(s, vec![("Result", TraceValue::uint(result))]);
         }
-        if let Some(c) = &self.cm_sketch {
-            return c.query_hash_value(h1, h2);
-        }
-        let (v, _) = self
-            .histogram
-            .equal_row_count(&new_bytes_datum(d.to_vec()), self.stats_ver >= Version2);
-        tidb_base::gostd::conv::f64_to_u64(v) // [M-F2I]
+        result
     }
 
     /// DropUnnecessaryData drops unnecessary data for index.
@@ -282,6 +312,14 @@ pub fn index_stats_is_invalid(
     coll: &HistColl,
     cid: i64,
 ) -> bool {
+    let sc = vars.stmt_ctx();
+    let debug_trace = sc.enable_optimizer_debug_trace;
+    let _guard = debug_trace.then(|| {
+        enter_context_common(
+            sc,
+            "github.com/pingcap/tidb/pkg/statistics.IndexStatsIsInvalid",
+        )
+    });
     // If the given index statistics is nil or we found that the index's statistics hasn't been fully loaded, we add this index to NeededItems.
     // Also, we need to check that this HistColl has its physical ID and it is permitted to trigger the stats loading.
     if idx_stats.is_none_or(|i| !i.is_full_load()) && !coll.can_not_trigger_load {
@@ -289,13 +327,26 @@ pub fn index_stats_is_invalid(
             table_id: coll.physical_id,
             id: cid,
             is_index: true,
-            is_sync_load_failed: !vars.stmt_ctx().stats_load_timeout.is_zero(),
+            is_sync_load_failed: !sc.stats_load_timeout.is_zero(),
         });
         // TODO: we can return true here. But need to fix some tests first.
     }
-    let Some(idx_stats) = idx_stats else {
-        return true;
+    let (res, total_count) = match idx_stats {
+        None => (true, 0.0),
+        Some(idx_stats) => {
+            let total_count = idx_stats.total_row_count();
+            (coll.pseudo || total_count == 0.0, total_count)
+        }
     };
-    let total_count = idx_stats.total_row_count();
-    coll.pseudo || total_count == 0.0
+    if debug_trace {
+        record_named_values(
+            sc,
+            vec![
+                ("IsInvalid", TraceValue::bool(res)),
+                ("CollPseudo", TraceValue::bool(coll.pseudo)),
+                ("TotalCount", TraceValue::float(total_count)),
+            ],
+        );
+    }
+    res
 }
