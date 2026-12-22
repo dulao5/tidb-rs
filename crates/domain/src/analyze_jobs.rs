@@ -302,6 +302,7 @@ fn decode_analyze_job_with_schema(
 }
 
 /// Ordering key for `ANALYZE_STATUS`: `update_time DESC, id DESC`.
+// glue: ordering comparator for ANALYZE_STATUS bounded heap
 fn analyze_job_desc_cmp(a: &AnalyzeJobRow, b: &AnalyzeJobRow) -> std::cmp::Ordering {
     let ka = a
         .update_time_utc
@@ -320,6 +321,7 @@ fn analyze_job_desc_cmp(a: &AnalyzeJobRow, b: &AnalyzeJobRow) -> std::cmp::Order
 struct BoundedAnalyzeJob(AnalyzeJobRow);
 
 impl PartialEq for BoundedAnalyzeJob {
+    // glue: PartialEq for BoundedAnalyzeJob heap wrapper
     fn eq(&self, other: &Self) -> bool {
         analyze_job_desc_cmp(&self.0, &other.0) == std::cmp::Ordering::Equal
     }
@@ -328,17 +330,20 @@ impl PartialEq for BoundedAnalyzeJob {
 impl Eq for BoundedAnalyzeJob {}
 
 impl PartialOrd for BoundedAnalyzeJob {
+    // glue: PartialOrd for BoundedAnalyzeJob heap wrapper
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for BoundedAnalyzeJob {
+    // glue: Ord for BoundedAnalyzeJob heap wrapper
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         analyze_job_desc_cmp(&self.0, &other.0)
     }
 }
 
+// glue: push row into top-limit analyze job heap
 fn push_bounded_analyze_job(
     heap: &mut std::collections::BinaryHeap<BoundedAnalyzeJob>,
     row: AnalyzeJobRow,

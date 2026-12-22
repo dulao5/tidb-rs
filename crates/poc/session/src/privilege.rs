@@ -1,6 +1,6 @@
 //! Server-side privilege integration for `poc-session` (D04.1 Part 5/5):
 //! - [`PrivilegeSource`] wraps the live [`tidb_privilege::Handle`] (and optional cluster
-//!   [`poc_domain::PrivilegeSync`]).
+//!   [`tidb_domain::PrivilegeSync`]).
 //! - [`authenticate_user_record`] enforces fail-closed login rules against the loaded `mysql.user`
 //!   and `mysql.global_priv` snapshot (refusing non-native plugins, `REQUIRE SSL/X509/CIPHER/SAN`
 //!   or broken `global_priv`, expired or lifetime-limited passwords, and failed-login lockout
@@ -12,9 +12,9 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use poc_domain::PrivilegeSync;
 use tidb_base::gostd::time as gotime;
 use tidb_base::mysql::SelectPriv;
+use tidb_domain::PrivilegeSync;
 use tidb_meta::InfoSchema;
 use tidb_mysql_protocol::{AccountAuth, Credential, SqlError};
 use tidb_parser::auth::RoleIdentity;

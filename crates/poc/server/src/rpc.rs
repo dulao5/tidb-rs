@@ -1369,7 +1369,7 @@ mod tests {
 
         let (stop_status, status_stopped) = tokio::sync::oneshot::channel::<()>();
         let info = crate::status::StatusInfo {
-            version: poc_domain::serverinfo::version_string(),
+            version: tidb_domain::infosync::version_string(),
             git_hash: tidb_log::TIDB_GIT_HASH.to_owned(),
             listen_host: format!("127.0.0.1:{status_port}"),
             session_mgr: Some(Arc::clone(&mgr)),
