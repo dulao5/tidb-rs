@@ -1915,23 +1915,26 @@ async fn prepared_as_of_text_and_binary(ts: u64, want: i64) {
 /// `PrepareStmt`, `planner/optimize.go:59`, `parser/ast/util.go:24`) and its `Preprocess` does
 /// not replace the transaction's provider (no `InitTxnContextProvider`), so
 /// `tryLockMDLAndUpdateSchemaIfNecessary` (`planner/core/preprocess.go:2057`) does not return
-/// early and finds the domain's newer `t1`: Go puts it into the `SessionExtendedInfoSchema`
-/// that wraps the stale InfoSchema (`UpdateTableInfo`, `preprocess.go:2184`) and prepares
-/// with it. That is not ported (D06.3 part 2, the session-extended InfoSchema): the statement
-/// stops at the boundary stub. Pinned until D06.3 (D05.4 stale read spec §6).
+/// early and finds the domain's newer `t1`: `SessionExtendedLookup` wraps the stale InfoSchema
+/// and `UpdateTableInfo` (`preprocess.go:2184`) attaches the newer definition so BOTH text
+/// `PREPARE` and binary `prepare_stmt` succeed (D06.3 Part 2 §2.1).
 #[tokio::test]
-async fn stale_read_prepare_as_of_an_older_schema_with_mdl_is_blocked() {
+async fn stale_read_prepare_as_of_an_older_schema_with_mdl_succeeds() {
     let _mdl = pin_mdl(true).await;
     let (store, oracle, domain) = stale_read_store().await;
     let mut session = stale_session(&store, &oracle, &domain);
     let sql =
         format!("select v from test.t1 as of timestamp tidb_parse_tso({STALE_TS1}) where id = 1");
-    let err = run_prepare(&mut session, &format!("prepare s from '{sql}'"))
+    run_prepare(&mut session, &format!("prepare s from '{sql}'"))
         .await
-        .unwrap_err();
-    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D06.3"));
-    let err = session.prepare_stmt(&sql).await.unwrap_err();
-    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D06.3"));
+        .expect("text PREPARE ... AS OF with MDL must succeed via UpdateTableInfo");
+    let (rows, _) = stale_query(&mut session, "execute s").await.unwrap();
+    assert_eq!(rows, vec![1000]);
+    let prep = session
+        .prepare_stmt(&sql)
+        .await
+        .expect("binary PREPARE ... AS OF with MDL must succeed via UpdateTableInfo");
+    assert_eq!(prep.param_count, 0);
 }
 
 /// The plan cache's `Preprocess` (step 4): the `AS OF` of the prepared statement now selects an

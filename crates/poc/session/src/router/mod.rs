@@ -2685,10 +2685,7 @@ impl Router {
         // A statement-level stale read (`AS OF`, spec §4 SR3) the new stack could not
         // prepare: the PoC refuses `AS OF` when it lowers the statement, so the client gets
         // the new stack's boundary error (as in the query path, which never falls back for
-        // it), not the PoC's refusal. E.g. with the metadata lock on, a PREPARE whose `AS OF`
-        // falls before a schema change stops at the session-extended InfoSchema's
-        // `UpdateTableInfo` (`blocked-by:D06.3`, spec §6 item 17), where Go plans with the
-        // newer table.
+        // it), not the PoC's refusal.
         if let Err(Reason::Blocked(block)) = &new
             && self.stale_read_as_of(&stmt)
         {
@@ -2810,13 +2807,94 @@ impl Router {
         stmt: &ast::Stmt,
     ) -> Result<crate::plan_cache::PrepareCacheability, SqlError> {
         let with_is = self.new.info_schema_version().is_some() && self.schema_check(poc).is_ok();
-        if with_is {
-            // The decision is synchronous: load the statement's tables first, as the new
-            // session does before planning.
-            let load = tidb_session::session::load_stmt_tables(self.new.session().sctx(), stmt);
-            load.await.map_err(|e| sql_error(&e))?;
+        if !with_is || !self.globals_loaded {
+            return self.decide_cacheability(false, stmt, None);
         }
-        self.decide_cacheability(with_is, stmt)
+        let (is, pinned_map) =
+            tidb_session::session::load_stmt_tables_pinned(self.new.session().sctx(), stmt)
+                .await
+                .map_err(|e| sql_error(&e))?;
+        let mut pinned = Arc::new(pinned_map);
+        let mut no_progress_retries = 0usize;
+        const MAX_NO_PROGRESS_RETRIES: usize = 2;
+        const MAX_PINNED_TABLES_PER_STMT: usize = 4096;
+        loop {
+            let preloaded = tidb_planner::core::plan_cache_utils::PreloadedInfoSchema::new(
+                Arc::clone(&is) as Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>,
+                Arc::clone(&pinned),
+            );
+            let res = crate::plan_cache::prepare_time_cacheability_raw(
+                self.new.session().vars(),
+                stmt,
+                Some(&preloaded),
+            );
+            drop(preloaded);
+            match res {
+                Ok(v) => return Ok(v),
+                Err(err) => {
+                    let Some(target) =
+                        tidb_planner::core::plan_cache_utils::is_table_not_resident(&err)
+                    else {
+                        return Err(sql_error(&err));
+                    };
+                    let before_len = pinned.len();
+                    let ctx = tidb_infoschema::infoschema_v2::with_refill_option(
+                        tidb_infoschema::infoschema_v2::Ctx::background(),
+                        true,
+                    );
+                    let loaded = match target {
+                        tidb_planner::core::plan_cache_utils::NotResidentTarget::ByName {
+                            schema,
+                            table,
+                            ..
+                        } => match is
+                            .table_by_name(
+                                ctx,
+                                &tidb_parser::model::CIStr::new(&schema),
+                                &tidb_parser::model::CIStr::new(&table),
+                            )
+                            .await
+                        {
+                            Ok(tbl) => Some((Some(schema.to_lowercase()), tbl)),
+                            Err(e)
+                                if tidb_base::incompatible_metadata::is_incompatible_metadata(
+                                    &e,
+                                ) || tidb_infoschema::error::ErrTableNotExists.equal(&e) =>
+                            {
+                                return Err(sql_error(&e));
+                            }
+                            Err(_) => None,
+                        },
+                        tidb_planner::core::plan_cache_utils::NotResidentTarget::ById {
+                            table_id,
+                            ..
+                        } => match is.table_by_id_checked(ctx, table_id).await {
+                            Ok(Some(tbl)) => {
+                                let schema_lower =
+                                    is.schema_by_id(tbl.meta().dbid).map(|db| db.name.l.clone());
+                                Some((schema_lower, tbl))
+                            }
+                            Ok(None) => None,
+                            Err(e) => return Err(sql_error(&e)),
+                        },
+                    };
+                    if let Some((schema_lower, tbl)) = loaded {
+                        Arc::make_mut(&mut pinned).insert_by_id(schema_lower.as_deref(), tbl);
+                    }
+                    if pinned.len() > MAX_PINNED_TABLES_PER_STMT {
+                        return Err(sql_error(&tidb_domain::ErrInfoSchemaChanged));
+                    }
+                    if pinned.len() > before_len {
+                        no_progress_retries = 0;
+                    } else {
+                        no_progress_retries += 1;
+                        if no_progress_retries >= MAX_NO_PROGRESS_RETRIES {
+                            return Err(sql_error(&tidb_domain::ErrInfoSchemaChanged));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// [`Router::prepare_cacheability`] after the table loads. Before the session's global
@@ -2827,6 +2905,7 @@ impl Router {
         &mut self,
         with_is: bool,
         stmt: &ast::Stmt,
+        is_lookup: Option<&dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>,
     ) -> Result<crate::plan_cache::PrepareCacheability, SqlError> {
         if !self.globals_loaded {
             if self.default_vars.is_none() {
@@ -2838,6 +2917,9 @@ impl Router {
         let session = self.new.session();
         if !with_is {
             return crate::plan_cache::prepare_time_cacheability(session.vars(), stmt, None);
+        }
+        if let Some(is) = is_lookup {
+            return crate::plan_cache::prepare_time_cacheability(session.vars(), stmt, Some(is));
         }
         let is = session.sctx().get_info_schema();
         crate::plan_cache::prepare_time_cacheability(

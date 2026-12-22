@@ -5700,7 +5700,9 @@ impl<'ast> PlanBuilder<'ast> {
                             if blocked_by(&e).is_some()
                                 || tidb_base::incompatible_metadata::is_incompatible_metadata(
                                     &e,
-                                ) =>
+                                )
+                                || crate::core::plan_cache_utils::is_table_not_resident(&e)
+                                    .is_some() =>
                         {
                             return Err(e);
                         }
@@ -10835,6 +10837,7 @@ impl<'ast> PlanBuilder<'ast> {
                 if crate::planctx::is_subquery_retry_sentinel(&err)
                     || crate::planctx::is_stats_load_needs_async_wait(&err)
                     || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
+                    || crate::core::plan_cache_utils::is_table_not_resident(&err).is_some()
                 {
                     return Err(err);
                 }

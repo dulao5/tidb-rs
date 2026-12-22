@@ -50,8 +50,18 @@ pub fn prepare_time_cacheability(
     stmt: &ast::Stmt,
     is: Option<&dyn InfoSchemaLookup>,
 ) -> Result<PrepareCacheability, SqlError> {
-    let (_, reason, warnings) =
-        prepare_cacheability(vars, true, stmt, is).map_err(|e| crate::router::sql_error(&e))?;
+    prepare_time_cacheability_raw(vars, stmt, is).map_err(|e| crate::router::sql_error(&e))
+}
+
+/// Raw `tidb_base::Error`-returning form of [`prepare_time_cacheability`] so callers can inspect
+/// typed SIEVE-miss retry sentinels (`is_table_not_resident`) before mapping to `SqlError`.
+// glue: raw error form for Router::prepare_cacheability SIEVE-miss retry loop (D06.3 §2.3)
+pub(crate) fn prepare_time_cacheability_raw(
+    vars: &SessionVars,
+    stmt: &ast::Stmt,
+    is: Option<&dyn InfoSchemaLookup>,
+) -> Result<PrepareCacheability, Error> {
+    let (_, reason, warnings) = prepare_cacheability(vars, true, stmt, is)?;
     Ok(PrepareCacheability {
         reason,
         warnings: warnings

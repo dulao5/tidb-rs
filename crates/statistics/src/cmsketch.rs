@@ -18,6 +18,7 @@ use tidb_base::Error;
 use tidb_base::errors::trace;
 use tidb_base::gostd::time::utc;
 use tidb_chunk::Row;
+use tidb_sessionctx::debugtrace::{TraceValue, enter_context_common, record_named_values};
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_tablecodec::tablecodec;
@@ -166,6 +167,21 @@ pub fn new_cm_sketch(d: i32, w: i32) -> CMSketch {
 }
 
 impl CMSketch {
+    // glue: read-only accessors for crate::debugtrace::trace_cm_sketch_info
+    pub(crate) fn depth(&self) -> i32 {
+        self.depth
+    }
+
+    // glue: read-only accessors for crate::debugtrace::trace_cm_sketch_info
+    pub(crate) fn width(&self) -> i32 {
+        self.width
+    }
+
+    // glue: read-only accessor for crate::debugtrace::trace_cm_sketch_info
+    pub(crate) fn count(&self) -> u64 {
+        self.count
+    }
+
     /// MemoryUsage returns the total memory usage of a CMSketch.
     /// only calc the hashtable size(CMSketch.table) and the CMSketch.topN
     /// data are not tracked because size of CMSketch.topN take little influence
@@ -193,16 +209,43 @@ impl CMSketch {
     /// queryHashValue estimates the count for the murmur3 hash `(h1, h2)`.
     // go: CMSketch.queryHashValue L1
     pub(crate) fn query_hash_value(&self, h1: u64, h2: u64) -> u64 {
+        self.query_hash_value_with_trace(None, h1, h2)
+    }
+
+    /// queryHashValue with optional optimizer debug tracing (`sc` corresponds to Go's `sctx`).
+    // glue: debug-trace-enabled variant of CMSketch.queryHashValue
+    pub(crate) fn query_hash_value_with_trace(
+        &self,
+        sc: Option<&StatementContext>,
+        h1: u64,
+        h2: u64,
+    ) -> u64 {
+        let debug_trace = sc.is_some_and(|s| s.enable_optimizer_debug_trace);
+        let _guard = sc.filter(|_| debug_trace).map(|s| {
+            enter_context_common(
+                s,
+                "github.com/pingcap/tidb/pkg/statistics.(*CMSketch).queryHashValue",
+            )
+        });
         let depth = self.depth as usize;
         let width = self.width as u64;
         let mut vals = vec![0u32; depth];
+        let mut origin_vals = if debug_trace {
+            vec![0u32; depth]
+        } else {
+            Vec::new()
+        };
         let mut min_value = u32::MAX;
+        let mut use_default_value = false;
         // We want that when res is 0 before the noise is eliminated, the default value is not used.
         // So we need a temp value to distinguish before and after eliminating noise.
         let temp: u32 = 1;
         for i in 0..self.table.len() {
             let j = (h1.wrapping_add(h2.wrapping_mul(i as u64)) % width) as usize;
             let cell = self.table[i][j];
+            if debug_trace {
+                origin_vals[i] = cell;
+            }
             if min_value > cell {
                 min_value = cell;
             }
@@ -221,14 +264,42 @@ impl CMSketch {
         if res > min_value.wrapping_add(temp) {
             res = min_value.wrapping_add(temp);
         }
-        if res == 0 {
-            return 0;
+        let result = if res == 0 {
+            0
+        } else {
+            res = res.wrapping_sub(temp);
+            if self.consider_def_val(res as u64) {
+                use_default_value = true;
+                self.default_value
+            } else {
+                res as u64
+            }
+        };
+        if debug_trace && let Some(s) = sc {
+            record_named_values(
+                s,
+                vec![
+                    (
+                        "Origin Values",
+                        TraceValue::array(
+                            origin_vals
+                                .iter()
+                                .map(|&v| TraceValue::uint(v as u64))
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "Values",
+                        TraceValue::array(
+                            vals.iter().map(|&v| TraceValue::uint(v as u64)).collect(),
+                        ),
+                    ),
+                    ("Use default value", TraceValue::bool(use_default_value)),
+                    ("Result", TraceValue::uint(result)),
+                ],
+            );
         }
-        res = res.wrapping_sub(temp);
-        if self.consider_def_val(res as u64) {
-            return self.default_value;
-        }
-        res as u64
+        result
     }
 
     /// TotalCount returns the total count in the sketch, it is only used for test.
@@ -306,13 +377,13 @@ pub fn query_value(
         return Err(trace(e));
     }
     let (h1, h2) = murmur3_sum128(&raw_data);
-    let (ret, ok) = top_n_query(t, &raw_data);
+    let (ret, ok) = top_n_query_with_trace(t, sc, &raw_data);
     if ok {
         return Ok(ret);
     }
     Ok(
         c.expect("CMSketch must be non-nil when value is not in TopN")
-            .query_hash_value(h1, h2),
+            .query_hash_value_with_trace(sc, h1, h2),
     )
 }
 
@@ -539,11 +610,38 @@ impl TopN {
     /// QueryTopN returns the count for `d`, if not exists, returns `(0, false)`.
     // go: TopN.QueryTopN L1
     pub fn query_top_n(&self, d: &[u8]) -> (u64, bool) {
+        self.query_top_n_with_trace(None, d)
+    }
+
+    /// QueryTopN with optional optimizer debug tracing (`sc` corresponds to Go's `sctx`).
+    // glue: debug-trace-enabled variant of TopN.QueryTopN
+    pub fn query_top_n_with_trace(&self, sc: Option<&StatementContext>, d: &[u8]) -> (u64, bool) {
+        let debug_trace = sc.is_some_and(|s| s.enable_optimizer_debug_trace);
+        let _guard = sc.filter(|_| debug_trace).map(|s| {
+            enter_context_common(
+                s,
+                "github.com/pingcap/tidb/pkg/statistics.(*TopN).QueryTopN",
+            )
+        });
         let idx = self.find_top_n(d);
-        if idx < 0 {
-            return (0, false);
+        if debug_trace && let Some(s) = sc {
+            record_named_values(s, vec![("FindTopN idx", TraceValue::int(idx as i64))]);
         }
-        (self.top_n[idx as usize].count, true)
+        let (result, found) = if idx < 0 {
+            (0, false)
+        } else {
+            (self.top_n[idx as usize].count, true)
+        };
+        if debug_trace && let Some(s) = sc {
+            record_named_values(
+                s,
+                vec![
+                    ("Result", TraceValue::uint(result)),
+                    ("Found", TraceValue::bool(found)),
+                ],
+            );
+        }
+        (result, found)
     }
 
     /// FindTopN finds the index of the given value in the TopN.
@@ -585,11 +683,33 @@ impl TopN {
     /// BetweenCount estimates the row count for interval [l, r).
     // go: TopN.BetweenCount L1
     pub fn between_count(&self, l: &[u8], r: &[u8]) -> u64 {
+        self.between_count_with_trace(None, l, r)
+    }
+
+    /// BetweenCount with optional optimizer debug tracing (`sc` corresponds to Go's `sctx`).
+    // glue: debug-trace-enabled variant of TopN.BetweenCount
+    pub fn between_count_with_trace(
+        &self,
+        sc: Option<&StatementContext>,
+        l: &[u8],
+        r: &[u8],
+    ) -> u64 {
+        let debug_trace = sc.is_some_and(|s| s.enable_optimizer_debug_trace);
+        let _guard = sc.filter(|_| debug_trace).map(|s| {
+            enter_context_common(
+                s,
+                "github.com/pingcap/tidb/pkg/statistics.(*TopN).BetweenCount",
+            )
+        });
         let (l_idx, _) = self.lower_bound(l);
         let (r_idx, _) = self.lower_bound(r);
         let mut ret: u64 = 0;
         for i in l_idx..r_idx {
             ret = ret.wrapping_add(self.top_n[i].count);
+        }
+        if debug_trace && let Some(s) = sc {
+            crate::debugtrace::debug_trace_top_n_range(s, self, l_idx, r_idx);
+            record_named_values(s, vec![("Result", TraceValue::uint(ret))]);
         }
         ret
     }
@@ -640,18 +760,69 @@ pub fn top_n_string(c: Option<&TopN>) -> String {
 /// Nil-safe wrapper for `(*TopN).QueryTopN`.
 // glue: Go nil-receiver TopN.QueryTopN
 pub fn top_n_query(c: Option<&TopN>, d: &[u8]) -> (u64, bool) {
+    top_n_query_with_trace(c, None, d)
+}
+
+/// Nil-safe debug-trace wrapper for `(*TopN).QueryTopN` (enters trace context even when `c` is
+/// `None`, matching Go's nil-receiver `(*TopN).QueryTopN`).
+// glue: Go nil-receiver TopN.QueryTopN with debug trace
+pub fn top_n_query_with_trace(
+    c: Option<&TopN>,
+    sc: Option<&StatementContext>,
+    d: &[u8],
+) -> (u64, bool) {
     match c {
-        None => (0, false),
-        Some(c) => c.query_top_n(d),
+        Some(c) => c.query_top_n_with_trace(sc, d),
+        None => {
+            if let Some(s) = sc
+                && s.enable_optimizer_debug_trace
+            {
+                let _guard = enter_context_common(
+                    s,
+                    "github.com/pingcap/tidb/pkg/statistics.(*TopN).QueryTopN",
+                );
+                record_named_values(
+                    s,
+                    vec![
+                        ("Result", TraceValue::uint(0)),
+                        ("Found", TraceValue::bool(false)),
+                    ],
+                );
+            }
+            (0, false)
+        }
     }
 }
 
 /// Nil-safe wrapper for `(*TopN).BetweenCount`.
 // glue: Go nil-receiver TopN.BetweenCount
 pub fn top_n_between_count(c: Option<&TopN>, l: &[u8], r: &[u8]) -> u64 {
+    top_n_between_count_with_trace(c, None, l, r)
+}
+
+/// Nil-safe debug-trace wrapper for `(*TopN).BetweenCount` (enters trace context even when `c` is
+/// `None`, matching Go's nil-receiver `(*TopN).BetweenCount`).
+// glue: Go nil-receiver TopN.BetweenCount with debug trace
+pub fn top_n_between_count_with_trace(
+    c: Option<&TopN>,
+    sc: Option<&StatementContext>,
+    l: &[u8],
+    r: &[u8],
+) -> u64 {
     match c {
-        None => 0,
-        Some(c) => c.between_count(l, r),
+        Some(c) => c.between_count_with_trace(sc, l, r),
+        None => {
+            if let Some(s) = sc
+                && s.enable_optimizer_debug_trace
+            {
+                let _guard = enter_context_common(
+                    s,
+                    "github.com/pingcap/tidb/pkg/statistics.(*TopN).BetweenCount",
+                );
+                record_named_values(s, vec![("Result", TraceValue::uint(0))]);
+            }
+            0
+        }
     }
 }
 

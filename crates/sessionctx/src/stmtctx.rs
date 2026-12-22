@@ -509,6 +509,12 @@ pub struct StatementContext {
     >,
     /// EnableOptimizerDebugTrace indicate if optimizer debug trace should be enabled.
     pub enable_optimizer_debug_trace: bool,
+    /// OptimizerDebugTrace holds the optimizer debug trace tree collected when
+    /// `enable_optimizer_debug_trace` is set (`None` on normal statements for zero hot-path
+    /// overhead; inner `None` initializes lazily via `debugtrace::get_or_init_debug_trace_root`
+    /// and encodes as `"null\n"` when nothing was recorded).
+    pub optimizer_debug_trace:
+        Option<Arc<parking_lot::Mutex<Option<crate::debugtrace::OptimizerDebugTraceRoot>>>>,
     /// WaitLockLeaseTime is the duration of cached table read lease expiration time.
     pub wait_lock_lease_time: Duration,
     /// WeakConsistency is true when read consistency is weak and in a read statement and
@@ -721,6 +727,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         enable_optimizer_ce_trace: false,
         optimizer_ce_trace: None,
         enable_optimizer_debug_trace: false,
+        optimizer_debug_trace: None,
         wait_lock_lease_time: Duration::ZERO,
         weak_consistency: false,
         stats_load_timeout: Duration::ZERO,
@@ -930,6 +937,7 @@ impl StatementContext {
             enable_optimizer_ce_trace,
             optimizer_ce_trace,
             enable_optimizer_debug_trace,
+            optimizer_debug_trace,
             wait_lock_lease_time,
             weak_consistency,
             stats_load_timeout,
@@ -1089,6 +1097,7 @@ impl StatementContext {
         *enable_optimizer_ce_trace = false;
         *optimizer_ce_trace = None;
         *enable_optimizer_debug_trace = false;
+        *optimizer_debug_trace = None;
         *wait_lock_lease_time = Duration::ZERO;
         *weak_consistency = false;
         *stats_load_timeout = Duration::ZERO;

@@ -21,6 +21,7 @@ pub mod asyncload;
 pub mod cmsketch;
 pub mod cmsketch_util;
 pub mod column;
+pub mod debugtrace;
 pub mod fmsketch;
 pub mod handle;
 pub mod histogram;

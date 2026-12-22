@@ -89,8 +89,8 @@ use crate::internal::exec::executor::{
 use crate::show_ddl_jobs::DDLJobRetriever;
 use crate::slow_query::{SlowQueryExtractInput, SlowQueryRetriever, SlowQuerySessionInput};
 use crate::stmtsummary::{
-    DummyRetriever, StmtSummaryRetriever, build_stmt_summary_retriever_from_plan,
-    is_stmt_summary_table,
+    DummyRetriever, StmtSummaryRetriever, StmtSummaryRetrieverV2,
+    build_stmt_summary_retriever_from_plan, is_stmt_summary_table,
 };
 
 /// `dummyCloser` (`pkg/executor/memtable_reader.go:61-65`) embedded by retrievers that need
@@ -116,6 +116,8 @@ pub(crate) enum Retriever {
     Dummy(DummyRetriever),
     /// `stmtSummaryRetriever` (`D14.2`).
     StmtSummary(StmtSummaryRetriever),
+    /// `stmtSummaryRetrieverV2` (`D14.3` persistent statements summary v2).
+    StmtSummaryV2(Box<StmtSummaryRetrieverV2>),
     /// `memtableRetriever` (`D12.13`).
     MemTable(Box<MemTableRetriever>),
     /// `hugeMemTableRetriever` (`D12.13` `IS4`: `INFORMATION_SCHEMA.COLUMNS`).
@@ -170,6 +172,7 @@ impl Retriever {
             | Retriever::ClusterServerInfo(_) => DummyCloser.close(),
             Retriever::ClusterLog(r) => r.close(),
             Retriever::SlowQuery(r) => r.close().await,
+            Retriever::StmtSummaryV2(r) => r.close_async().await,
             #[cfg(test)]
             Retriever::CustomStats {
                 closed, close_err, ..
@@ -201,6 +204,7 @@ impl Retriever {
             | Retriever::ClusterServerInfo(_) => DummyCloser.get_runtime_stats(),
             Retriever::ClusterLog(r) => r.get_runtime_stats(),
             Retriever::SlowQuery(r) => r.get_runtime_stats(),
+            Retriever::StmtSummaryV2(r) => r.get_runtime_stats(),
             #[cfg(test)]
             Retriever::CustomStats { stats, .. } => stats.as_ref().map(|s| s.clone_stats()),
         }
@@ -1024,9 +1028,10 @@ impl Executor for MemTableReaderExec {
         let rows = match &mut self.retriever {
             Retriever::Dummy(r) => r.retrieve()?,
             Retriever::StmtSummary(r) => r.retrieve()?,
+            Retriever::StmtSummaryV2(r) => r.retrieve().await?,
             Retriever::MemTable(r) => r.retrieve_with_stmt(Some(ctx.stmt.as_ref())).await?,
             Retriever::HugeMemTable(r) => r.retrieve(ctx)?,
-            Retriever::TiDBTrx(r) => r.retrieve()?,
+            Retriever::TiDBTrx(r) => r.retrieve().await?,
             Retriever::Deadlocks(r) => r.retrieve().await?,
             Retriever::DataLockWaits(r) => r.retrieve().await?,
             Retriever::TiFlashSystemTable(r) => r.retrieve().await?,
