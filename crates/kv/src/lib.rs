@@ -25,7 +25,7 @@ pub mod txn;
 pub mod txn_scope_var;
 pub mod version;
 
-pub use context::Context;
+pub use context::{Context, TraceInfo};
 pub use key::Handle;
 pub use key::Key;
 pub use key::KeyRange;

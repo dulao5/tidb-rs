@@ -1,12 +1,9 @@
-//! The status port (Go TiDB's `--status`), reduced to what monitoring needs:
+//! The status port (Go TiDB's `--status`, block `D03.2`):
 //!
-//! - `GET /metrics`: Prometheus text exposition of every metric (`tidb_metrics::gather_text`).
-//! - `GET /status`: `{"connections":N,"version":"...","git_hash":"..."}` like Go's
-//!   `/status` (without Go's `status.init_stats_percentage`: there are no statistics here), or HTTP
-//!   `500 Internal Server Error` with an empty body while L2/L4 node refusal or graceful shutdown
-//!   is active.
-//! - `GET /health`: status-only health check (`200 OK` or `500 Internal Server Error`, empty body,
-//!   `Content-Length: 0`, exact same health semantics as `/status`; `#594`, ruling `R43`).
+//! Thin TCP/TLS/cmux/HTTP + gRPC transport adapter delegating HTTP status-port routes
+//! (`/`, `/status`, `/health`, `/metrics`, `/config`, `/info`, `/info/all`, `/labels`,
+//! `/settings`, `/upgrade/*`, `/optimize_trace/dump/*`, `/debug/route`, `/shadow/mismatches`,
+//! CORS middleware, and the uniform read-only node fence) to `tidb_server::http_status::dispatch`.
 //!
 //! Every other path answers `404 page not found` (Go's `http.NotFound` text). The listener
 //! speaks HTTP/1.1 and HTTP/2 (prior knowledge), optionally wrapped in cluster TLS
@@ -135,6 +132,41 @@ impl StatusInfo {
     pub fn is_healthy(&self) -> bool {
         self.health.load(Ordering::SeqCst)
             && self.upgrade_guard.as_ref().is_none_or(|g| !g.is_refused())
+    }
+
+    /// Projects [`StatusInfo`] into a [`tidb_server::http_status::HttpStatusContext`] for the
+    /// `tidb-server` HTTP status router (`D03.2`).
+    fn to_http_context(&self) -> tidb_server::http_status::HttpStatusContext {
+        let tls_client = self.optimize_trace.cluster_tls_client.clone();
+        let forward_get: tidb_server::http_status::OptimizeTraceForwardFn =
+            Arc::new(move |ip, status_port, name| {
+                let tls_client = tls_client.clone();
+                Box::pin(async move {
+                    forward_optimize_trace_get(&ip, status_port, &name, tls_client.as_ref())
+                        .await
+                        .map(|opt| opt.map(|b| b.to_vec()))
+                })
+            });
+        let route_trace: tidb_server::http_status::RouteTraceFn =
+            Arc::new(route_trace_http_response);
+        tidb_server::http_status::HttpStatusContext {
+            version: self.version.clone(),
+            git_hash: self.git_hash.clone(),
+            health: Arc::clone(&self.health),
+            upgrade_guard: self.upgrade_guard.clone(),
+            info_syncer: self.optimize_trace.info_syncer.clone(),
+            label_updater: self.label_updater.clone(),
+            shadow_mismatches: self.shadow_mismatches.clone(),
+            optimize_trace: tidb_server::http_status::OptimizeTraceConfig {
+                info_syncer: self.optimize_trace.info_syncer.clone(),
+                advertise_address: self.optimize_trace.advertise_address.clone(),
+                status_port: self.optimize_trace.status_port,
+                dir_override: self.optimize_trace.dir_override.clone(),
+                forward_get: Some(forward_get),
+            },
+            route_trace: Some(route_trace),
+            max_procs_override: None,
+        }
     }
 }
 
@@ -885,127 +917,72 @@ fn is_valid_plaintext_health_request(header_bytes: &[u8]) -> bool {
 }
 
 async fn handle(req: Request<Incoming>, info: &StatusInfo) -> Response<Body> {
-    match (req.method(), req.uri().path()) {
-        (&Method::GET, "/health") => {
-            if info.is_healthy() {
-                empty_response(StatusCode::OK)
-            } else {
-                empty_response(StatusCode::INTERNAL_SERVER_ERROR)
+    const MAX_HTTP_BODY: usize = 256 * 1024;
+    let method = req.method().as_str().to_owned();
+    let path = req.uri().path().to_owned();
+    let query = req.uri().query().map(ToOwned::to_owned);
+    let content_type = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+
+    let mut raw = Vec::new();
+    let mut body = req.into_body();
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(f) => {
+                if let Some(chunk) = f.data_ref() {
+                    if raw.len().saturating_add(chunk.len()) > MAX_HTTP_BODY {
+                        return response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "text/plain; charset=utf-8",
+                            "request body too large\n".to_owned(),
+                        );
+                    }
+                    raw.extend_from_slice(chunk);
+                }
             }
-        }
-        (_, "/metrics") => response(
-            StatusCode::OK,
-            tidb_metrics::encode::CONTENT_TYPE,
-            tidb_metrics::gather_text(),
-        ),
-        (_, "/status") => {
-            if !info.is_healthy() {
-                response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "application/json",
-                    String::new(),
-                )
-            } else {
-                response(StatusCode::OK, "application/json", status_json(info))
-            }
-        }
-        (_, "/debug/route") => route_trace(req.uri().query()),
-        (_, "/labels") => handle_labels(req, info).await,
-        (&Method::GET, "/config") => match tidb_server::http_status::global_config_json() {
-            Ok(body) => response(StatusCode::OK, "application/json", body),
-            Err(err) => response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "text/plain; charset=utf-8",
-                err.to_string(),
-            ),
-        },
-        (&Method::GET, "/shadow/mismatches") if info.shadow_mismatches.is_some() => response(
-            StatusCode::OK,
-            "application/json",
-            tidb_server::http_status::shadow_mismatches_json(
-                info.shadow_mismatches.as_deref(),
-                req.uri().query(),
-            ),
-        ),
-        (&Method::POST, "/settings") => handle_settings(req).await,
-        (&Method::GET, path) if path.starts_with("/optimize_trace/dump/") => {
-            let raw_name = path
-                .strip_prefix("/optimize_trace/dump/")
-                .unwrap_or_default();
-            match percent_decode_path_segment(raw_name) {
-                Some(name) => handle_optimize_trace_dump(req, info, &name).await,
-                None => response(
+            Err(e) => {
+                return response(
                     StatusCode::BAD_REQUEST,
                     "text/plain; charset=utf-8",
-                    "invalid filename\n".to_owned(),
-                ),
+                    e.to_string(),
+                );
             }
         }
-        _ => response(
-            StatusCode::NOT_FOUND,
-            "text/plain; charset=utf-8",
-            "404 page not found\n".to_owned(),
-        ),
     }
-}
 
-fn empty_response(status: StatusCode) -> Response<Body> {
-    let mut resp = Response::new(Body::empty());
-    *resp.status_mut() = status;
-    resp
-}
-
-fn bytes_response(status: StatusCode, content_type: &'static str, body: Bytes) -> Response<Body> {
-    let mut resp = Response::new(Body::full(body));
-    *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    resp
-}
-
-fn percent_decode_path_segment(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let hi = (bytes[i + 1] as char).to_digit(16)?;
-            let lo = (bytes[i + 2] as char).to_digit(16)?;
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn is_safe_dump_filename(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
-        && !name.contains('\0')
-}
-
-fn query_param_non_empty(query: Option<&str>, key: &str) -> bool {
-    let Some(q) = query else {
-        return false;
+    let http_req = tidb_server::http_status::HttpRequest {
+        method: &method,
+        path: &path,
+        query: query.as_deref(),
+        content_type: content_type.as_deref(),
+        body: &raw,
     };
-    for pair in q.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == key
-        {
-            return !v.is_empty();
+    let ctx = info.to_http_context();
+    let out = tidb_server::http_status::dispatch(&http_req, &ctx).await;
+    into_hyper_response(out)
+}
+
+fn into_hyper_response(out: tidb_server::http_status::HttpResponse) -> Response<Body> {
+    let status = StatusCode::from_u16(out.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let body = if out.body.is_empty() {
+        Body::empty()
+    } else {
+        Body::full(Bytes::from(out.body))
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    for (name, val) in out.headers {
+        if let (Ok(hn), Ok(hv)) = (
+            hyper::header::HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&val),
+        ) {
+            resp.headers_mut().insert(hn, hv);
         }
     }
-    false
+    resp
 }
 
 async fn forward_optimize_trace_get(
@@ -1080,436 +1057,17 @@ async fn forward_optimize_trace_get(
     }
 }
 
-/// `GET /optimize_trace/dump/{filename}` (`pkg/server/handler/optimizor/optimize_trace.go:45-59`,
-/// `plan_replayer.go:87-193`, `D03.2` / `D14.2 O-4b`).
-///
-/// Serves the local optimizer trace zip when present; otherwise broadcasts to peer TiDB nodes in
-/// `InfoSyncer::get_all_tidb_topology` when `forward` is absent/empty.
-///
-/// Go v8.5.8 parity (`go-bug-kept`): Go's `handleDownloadFile` (`plan_replayer.go:122-128,176-183`)
-/// calls `w.Write(content)` before `w.Header().Set(...)`, so Go sends `Content-Type: application/zip`
-/// (sniffed) and omits `Content-Disposition`. `tidb-rs` matches that wire behavior intentionally.
-async fn handle_optimize_trace_dump(
-    req: Request<Incoming>,
-    info: &StatusInfo,
-    name: &str,
-) -> Response<Body> {
-    if !is_safe_dump_filename(name) {
-        return response(
-            StatusCode::BAD_REQUEST,
-            "text/plain; charset=utf-8",
-            "invalid filename\n".to_owned(),
-        );
-    }
-
-    let is_forwarded = query_param_non_empty(req.uri().query(), "forward");
-    let dir = info
-        .optimize_trace
-        .dir_override
-        .clone()
-        .unwrap_or_else(tidb_domain::optimize_trace::get_optimizer_trace_dir_name);
-    let file_path = dir.join(name);
-
-    let read_path = file_path.clone();
-    let local_read = tokio::task::spawn_blocking(move || std::fs::read(&read_path)).await;
-    match local_read {
-        Ok(Ok(content)) => {
-            tidb_base::log_info!(
-                "return dump file successfully",
-                "filename" => name,
-                "forwarded" => is_forwarded
-            );
-            return bytes_response(StatusCode::OK, "application/zip", Bytes::from(content));
-        }
-        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(Err(err)) => {
-            // Match Go `handler.WriteError` (`http.StatusBadRequest`).
-            return response(
-                StatusCode::BAD_REQUEST,
-                "text/plain; charset=utf-8",
-                err.to_string(),
-            );
-        }
-        Err(join_err) => {
-            return response(
-                StatusCode::BAD_REQUEST,
-                "text/plain; charset=utf-8",
-                join_err.to_string(),
-            );
-        }
-    }
-
-    let Some(info_syncer) = info.optimize_trace.info_syncer.as_ref() else {
-        tidb_base::log_info!(
-            "failed to find dump file",
-            "filename" => name,
-            "forwarded" => is_forwarded
-        );
-        return empty_response(StatusCode::NOT_FOUND);
-    };
-    if is_forwarded {
-        tidb_base::log_info!(
-            "failed to find dump file",
-            "filename" => name,
-            "forwarded" => true
-        );
-        return empty_response(StatusCode::NOT_FOUND);
-    }
-
-    let topos = match info_syncer.get_all_tidb_topology().await {
-        Ok(t) => t,
-        Err(err) => {
-            // Match Go `handler.WriteError` (`http.StatusBadRequest`).
-            return response(
-                StatusCode::BAD_REQUEST,
-                "text/plain; charset=utf-8",
-                err.to_string(),
-            );
-        }
-    };
-
-    for topo in topos {
-        // Match Go `plan_replayer.go:150`: skip self by exact `(topo.ip, topo.status_port)`
-        // comparison; `format_go_host_port` (`net.JoinHostPort`) is used only for the peer URL.
-        if topo.ip == info.optimize_trace.advertise_address
-            && topo.status_port == info.optimize_trace.status_port
-        {
-            continue;
-        }
-        let remote = u16::try_from(topo.status_port)
-            .map(|p| format_go_host_port(&topo.ip, p))
-            .unwrap_or_else(|_| format!("{}:{}", topo.ip, topo.status_port));
-        match forward_optimize_trace_get(
-            &topo.ip,
-            topo.status_port,
-            name,
-            info.optimize_trace.cluster_tls_client.as_ref(),
-        )
-        .await
-        {
-            Ok(Some(content)) => {
-                tidb_base::log_info!(
-                    "return dump file successfully in remote server",
-                    "filename" => name,
-                    "remote-addr" => remote.as_str()
-                );
-                return bytes_response(StatusCode::OK, "application/zip", content);
-            }
-            Ok(None) => {
-                tidb_base::log_info!(
-                    "can't find file in remote server",
-                    "filename" => name,
-                    "remote-addr" => remote.as_str()
-                );
-            }
-            Err(err) => {
-                tidb_base::log_error!(
-                    "forward request failed",
-                    "remote-addr" => remote.as_str(),
-                    "error" => err.as_str()
-                );
-            }
-        }
-    }
-
-    tidb_base::log_info!(
-        "can't find dump file in any remote server",
-        "filename" => name
-    );
-    response(
-        StatusCode::NOT_FOUND,
-        "text/plain; charset=utf-8",
-        format!("can't find dump file {name} in any remote server"),
-    )
-}
-
-/// `POST /labels` (Go `pkg/server/http_status.go:249`, `tikv_handler.go:1988-2022`).
-///
-/// Merges the posted JSON `map[string]string` into global config labels while enforcing
-/// `"role": "read-only"` (`D1`), calls `InfoSyncer::update_server_label` (or the wired
-/// `label_updater`), and responds with pretty-printed JSON.
-async fn handle_labels(req: Request<Incoming>, info: &StatusInfo) -> Response<Body> {
-    if req.method() != Method::POST {
-        return response(
-            StatusCode::BAD_REQUEST,
-            "text/plain; charset=utf-8",
-            "This api only support POST method".to_owned(),
-        );
-    }
-
-    const MAX_LABELS_BODY: usize = 64 * 1024;
-    let mut raw = Vec::new();
-    let mut body = req.into_body();
-    while let Some(frame) = body.frame().await {
-        match frame {
-            Ok(f) => {
-                if let Some(chunk) = f.data_ref() {
-                    if raw.len().saturating_add(chunk.len()) > MAX_LABELS_BODY {
-                        return response(
-                            StatusCode::BAD_REQUEST,
-                            "text/plain; charset=utf-8",
-                            "labels body too large".to_owned(),
-                        );
-                    }
-                    raw.extend_from_slice(chunk);
-                }
-            }
-            Err(e) => {
-                return response(
-                    StatusCode::BAD_REQUEST,
-                    "text/plain; charset=utf-8",
-                    e.to_string(),
-                );
-            }
-        }
-    }
-
-    let posted: BTreeMap<String, String> = match serde_json::from_slice(&raw) {
-        Ok(m) => m,
-        Err(e) => {
-            return response(
-                StatusCode::BAD_REQUEST,
-                "text/plain; charset=utf-8",
-                e.to_string(),
-            );
-        }
-    };
-
-    if !posted.is_empty() {
-        let old_labels = tidb_base::config::get_global_config()
-            .labels
-            .clone()
-            .unwrap_or_default();
-        let mut merged = old_labels.clone();
-        for (k, v) in posted {
-            if k != tidb_domain::infosync::READ_ONLY_LABEL_KEY {
-                merged.insert(k, v);
-            }
-        }
-        tidb_domain::infosync::enforce_read_only_label(&mut merged);
-
-        let update_res: Result<(), String> = if let Some(updater) = &info.label_updater {
-            match tokio::time::timeout(Duration::from_secs(10), updater(merged.clone())).await {
-                Ok(res) => res,
-                Err(_) => Err("context deadline exceeded".to_owned()),
-            }
-        } else {
-            match tokio::time::timeout(
-                Duration::from_secs(10),
-                tidb_domain::infosync::update_server_label(&merged),
-            )
-            .await
-            {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(e.to_string()),
-                Err(_) => Err("context deadline exceeded".to_owned()),
-            }
-        };
-        if let Err(err_str) = update_res {
-            // Match Go tikv_handler.go:2013: log the previous `cfg.Labels` before overwriting.
-            let old_labels_json = serde_json::to_string(&old_labels).unwrap_or_default();
-            tidb_base::log_error!(
-                "update etcd labels failed",
-                "labels" => old_labels_json.as_str(),
-                "error" => err_str.as_str(),
-            );
-        }
-        let labels_for_cfg = merged.clone();
-        let has_zone = labels_for_cfg.get("zone").is_some_and(|v| !v.is_empty());
-        tidb_base::config::update_global_config(|c| c.labels = Some(labels_for_cfg));
-        tidb_sessionctx::variable::session_methods::set_enable_adaptive_replica_read(has_zone);
-        let labels_json = serde_json::to_string(&merged).unwrap_or_default();
-        tidb_base::log_info!("update server labels", "labels" => labels_json.as_str());
-    }
-
-    let mut current = tidb_base::config::get_global_config()
-        .labels
-        .clone()
-        .unwrap_or_default();
-    tidb_domain::infosync::enforce_read_only_label(&mut current);
-    // Match Go `handler.WriteData` (`pkg/server/handler/util.go:85`): `json.MarshalIndent(data, "", " ")`.
-    match format_labels_json_indent_1(&current) {
-        Ok(js) => response(StatusCode::OK, "application/json", js),
-        Err(e) => response(
-            StatusCode::BAD_REQUEST,
-            "text/plain; charset=utf-8",
-            e.to_string(),
-        ),
-    }
-}
-
-/// Formats a `BTreeMap<String, String>` with 1-space indentation and Go HTML escaping
-/// (`<`, `>`, `&`, U+2028, U+2029), matching Go's `json.MarshalIndent(data, "", " ")`
-/// (`pkg/server/handler/util.go:85`).
-fn format_labels_json_indent_1(
-    labels: &BTreeMap<String, String>,
-) -> Result<String, serde_json::Error> {
-    fn encode_go_json_str(s: &str) -> Result<String, serde_json::Error> {
-        Ok(serde_json::to_string(s)?
-            .replace('<', r"\u003c")
-            .replace('>', r"\u003e")
-            .replace('&', r"\u0026")
-            .replace('\u{2028}', r"\u2028")
-            .replace('\u{2029}', r"\u2029"))
-    }
-    if labels.is_empty() {
-        return Ok("{}".to_owned());
-    }
-    let mut out = String::from("{\n");
-    for (i, (k, v)) in labels.iter().enumerate() {
-        if i > 0 {
-            out.push_str(",\n");
-        }
-        out.push(' ');
-        out.push_str(&encode_go_json_str(k)?);
-        out.push_str(": ");
-        out.push_str(&encode_go_json_str(v)?);
-    }
-    out.push_str("\n}");
-    Ok(out)
-}
-
-/// `POST /settings` with form fields `log_level=<lv>` and/or `tidb_general_log=<0|1|off|on>`
-/// (Go `pkg/server/handler/tikvhandler/tikv_handler.go:418-437`).
-async fn handle_settings(req: Request<Incoming>) -> Response<Body> {
-    const MAX_SETTINGS_BODY: usize = 64 * 1024;
-    let mut raw = Vec::new();
-    let mut body = req.into_body();
-    while let Some(frame) = body.frame().await {
-        match frame {
-            Ok(f) => {
-                if let Some(chunk) = f.data_ref() {
-                    if raw.len().saturating_add(chunk.len()) > MAX_SETTINGS_BODY {
-                        return response(
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            "text/plain; charset=utf-8",
-                            "settings body too large\n".to_owned(),
-                        );
-                    }
-                    raw.extend_from_slice(chunk);
-                }
-            }
-            Err(e) => {
-                return response(
-                    StatusCode::BAD_REQUEST,
-                    "text/plain; charset=utf-8",
-                    format!("read body failed: {e}\n"),
-                );
-            }
-        }
-    }
-    let form = String::from_utf8_lossy(&raw);
-    let mut handled = false;
-    for pair in form.split('&') {
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
-        let key = percent_decode_form(k);
-        let val = percent_decode_form(v);
-        match key.as_str() {
-            "log_level" => {
-                if val.is_empty() {
-                    return response(
-                        StatusCode::BAD_REQUEST,
-                        "text/plain; charset=utf-8",
-                        "empty log_level value\n".to_owned(),
-                    );
-                }
-                if let Err(e) = tidb_log::set_level(&val) {
-                    return response(
-                        StatusCode::BAD_REQUEST,
-                        "text/plain; charset=utf-8",
-                        format!("{e}\n"),
-                    );
-                }
-                // Keep global config in sync so later `SET GLOBAL tidb_log_file_max_days`
-                // (`replace_logger`) does not revert the dynamic log level.
-                tidb_base::config::update_global_config(|c| c.log.level = val.clone());
-                handled = true;
-            }
-            "tidb_general_log" => {
-                // Match Go tikv_handler.go:428-436: strictly "0" or "1", else "illegal argument".
-                let on = match val.as_str() {
-                    "1" => true,
-                    "0" => false,
-                    _ => {
-                        return response(
-                            StatusCode::BAD_REQUEST,
-                            "text/plain; charset=utf-8",
-                            "illegal argument\n".to_owned(),
-                        );
-                    }
-                };
-                tidb_sessionctx::variable::tidb_vars::ProcessGeneralLog
-                    .store(on, std::sync::atomic::Ordering::SeqCst);
-                handled = true;
-            }
-            _ => {}
-        }
-    }
-    if handled {
-        response(
-            StatusCode::OK,
-            "text/plain; charset=utf-8",
-            "success\n".to_owned(),
-        )
-    } else {
-        response(
-            StatusCode::BAD_REQUEST,
-            "text/plain; charset=utf-8",
-            "missing log_level or tidb_general_log parameter\n".to_owned(),
-        )
-    }
-}
-
-fn percent_decode_form(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                    out.push((h << 4) | l);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// `GET /debug/route?conn=<id>`: the route trace of a connection
 /// (`poc_session::router::trace`), as `<seq>\t<engine>\t<reason>\n`; 404 while the trace is
 /// off (`--route-trace`).
-fn route_trace(query: Option<&str>) -> Response<Body> {
+fn route_trace_http_response(query: Option<&str>) -> tidb_server::http_status::HttpResponse {
     use poc_session::router::trace;
     const TEXT: &str = "text/plain; charset=utf-8";
     if !trace::enabled() {
-        return response(
-            StatusCode::NOT_FOUND,
+        return tidb_server::http_status::HttpResponse::with_text(
+            404,
             TEXT,
-            "route trace off (start with --route-trace)\n".to_owned(),
+            "route trace off (start with --route-trace)\n",
         );
     }
     let conn = query
@@ -1520,16 +1078,16 @@ fn route_trace(query: Option<&str>) -> Response<Body> {
     match conn {
         Some(c) => {
             let l = trace::get(c);
-            response(
-                StatusCode::OK,
+            tidb_server::http_status::HttpResponse::with_text(
+                200,
                 TEXT,
                 format!("{}\t{}\t{}\n", l.seq, l.engine, l.reason),
             )
         }
-        None => response(
-            StatusCode::BAD_REQUEST,
+        None => tidb_server::http_status::HttpResponse::with_text(
+            400,
             TEXT,
-            "want ?conn=<connection id>\n".to_owned(),
+            "want ?conn=<connection id>\n",
         ),
     }
 }
@@ -1659,17 +1217,6 @@ impl hyper::body::Body for Body {
     }
 }
 
-/// Go's `/status` body, in the field order of Go's `status` struct.
-fn status_json(info: &StatusInfo) -> String {
-    let string = |s: &str| serde_json::Value::from(s).to_string();
-    format!(
-        r#"{{"connections":{},"version":{},"git_hash":{}}}"#,
-        tidb_metrics::connections().max(0),
-        string(&info.version),
-        string(&info.git_hash)
-    )
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1776,11 +1323,22 @@ pub(crate) mod tests {
 
         let status = get(addr, "/status").await;
         assert!(status.starts_with("HTTP/1.1 200 OK"), "{status}");
+        let status_body = status.split("\r\n\r\n").nth(1).unwrap();
+        let status_v: serde_json::Value =
+            serde_json::from_str(status_body).expect("valid /status JSON");
+        assert_eq!(status_v["connections"], 0);
+        assert_eq!(status_v["version"], "8.0.11-TiDB-v8.5.8-tidb-rs");
+        assert_eq!(status_v["git_hash"], "abc");
         assert!(
-            status.ends_with(
-                r#"{"connections":0,"version":"8.0.11-TiDB-v8.5.8-tidb-rs","git_hash":"abc"}"#
-            ),
-            "{status}"
+            status_v["status"]["init_stats_percentage"].is_number(),
+            "/status missing status.init_stats_percentage: {status_body}"
+        );
+
+        let index = get(addr, "/").await;
+        assert!(index.starts_with("HTTP/1.1 200 OK"), "/: {index}");
+        assert!(
+            index.contains("TiDB Status and Metrics Report"),
+            "/: {index}"
         );
 
         let config_resp = get(addr, "/config").await;
@@ -1806,7 +1364,7 @@ pub(crate) mod tests {
             "/shadow/mismatches must 404 when --shadow-exec-enabled=false: {shadow_resp}"
         );
 
-        for path in ["/", "/info", "/metrics/x"] {
+        for path in ["/metrics/x", "/nonexistent"] {
             let resp = get(addr, path).await;
             assert!(resp.starts_with("HTTP/1.1 404 Not Found"), "{path}: {resp}");
             assert!(resp.ends_with("404 page not found\n"), "{path}: {resp}");
@@ -2581,7 +2139,7 @@ pub(crate) mod tests {
         let mut labels = BTreeMap::new();
         labels.insert("a<b>&c".to_owned(), "x<y>&z\u{2028}\u{2029}".to_owned());
         labels.insert("role".to_owned(), "read-only".to_owned());
-        let encoded = format_labels_json_indent_1(&labels).unwrap();
+        let encoded = tidb_server::http_status::util::marshal_go_indent_1(&labels).unwrap();
         assert_eq!(
             encoded,
             "{\n \"a\\u003cb\\u003e\\u0026c\": \"x\\u003cy\\u003e\\u0026z\\u2028\\u2029\",\n \"role\": \"read-only\"\n}"
@@ -2603,8 +2161,8 @@ pub(crate) mod tests {
             "{status}"
         );
         assert!(
-            status.ends_with(
-                r#"{"connections":0,"version":"8.0.11-TiDB-v8.5.8-tidb-rs","git_hash":"abc"}"#
+            status.contains(
+                r#"{"connections":0,"version":"8.0.11-TiDB-v8.5.8-tidb-rs","git_hash":"abc","status":{"init_stats_percentage":"#
             ),
             "{status}"
         );
@@ -2641,8 +2199,8 @@ pub(crate) mod tests {
             "{recovered_l2}"
         );
         assert!(
-            recovered_l2.ends_with(
-                r#"{"connections":0,"version":"8.0.11-TiDB-v8.5.8-tidb-rs","git_hash":"abc"}"#
+            recovered_l2.contains(
+                r#"{"connections":0,"version":"8.0.11-TiDB-v8.5.8-tidb-rs","git_hash":"abc","status":{"init_stats_percentage":"#
             ),
             "{recovered_l2}"
         );
@@ -2679,8 +2237,8 @@ pub(crate) mod tests {
             "{recovered_l4}"
         );
         assert!(
-            recovered_l4.ends_with(
-                r#"{"connections":0,"version":"8.0.11-TiDB-v8.5.8-tidb-rs","git_hash":"abc"}"#
+            recovered_l4.contains(
+                r#"{"connections":0,"version":"8.0.11-TiDB-v8.5.8-tidb-rs","git_hash":"abc","status":{"init_stats_percentage":"#
             ),
             "{recovered_l4}"
         );
@@ -3757,17 +3315,35 @@ pub(crate) mod tests {
         );
         assert_eq!(body.as_bytes(), local_zip);
 
-        // 2. Path traversal / empty filename -> 400 Bad Request.
+        // 2. Empty filename / encoded path separators on canonical paths -> 400 Bad Request;
+        //    non-canonical `..` paths -> 301 Moved Permanently (matching Go ServeMux / gorilla/mux).
         for bad in [
             "/optimize_trace/dump/",
-            "/optimize_trace/dump/..",
             "/optimize_trace/dump/a/b.zip",
-            "/optimize_trace/dump/..%2fsecret",
+            "/optimize_trace/dump/a%2fb.zip",
+            "/optimize_trace/dump/a%5cb.zip",
         ] {
             let resp = get(addr_a, bad).await;
             assert!(
                 resp.starts_with("HTTP/1.1 400 Bad Request"),
                 "{bad}: {resp}"
+            );
+        }
+        for (non_canon, want_loc) in [
+            ("/optimize_trace/dump/..", "location: /optimize_trace\r\n"),
+            (
+                "/optimize_trace/dump/..%2fsecret",
+                "location: /optimize_trace/secret\r\n",
+            ),
+        ] {
+            let resp = get(addr_a, non_canon).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 301 Moved Permanently"),
+                "{non_canon}: {resp}"
+            );
+            assert!(
+                resp.to_ascii_lowercase().contains(want_loc),
+                "{non_canon}: expected {want_loc:?} in {resp}"
             );
         }
 

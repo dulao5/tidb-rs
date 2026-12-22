@@ -295,7 +295,7 @@ impl IndexReaderExecutor {
             return Ok(());
         }
 
-        let kv_ctx = kv_ctx_from_dctx_with_span(&self.ctx.dctx, ctx.trace_span.as_ref());
+        let kv_ctx = kv_ctx_from_dctx_with_span(&self.ctx.dctx, ctx);
         self.result
             .as_mut()
             .expect("IndexReaderExecutor.Next called before Open")
@@ -334,7 +334,7 @@ impl IndexReaderExecutor {
 
         // Build kvRanges considering both partitions and groupedRanges.
         let kv_ranges = self.build_kv_ranges_for_index_reader()?;
-        let kv_ctx = kv_ctx_from_dctx_with_span(&self.ctx.dctx, ctx.trace_span.as_ref());
+        let kv_ctx = kv_ctx_from_dctx_with_span(&self.ctx.dctx, ctx);
         self.open_with_kv_ranges(&kv_ctx, &ctx.eval_state, kv_ranges)
             .await
     }
@@ -1743,10 +1743,8 @@ impl IndexLookUpExecutor {
                     scanned_keys: 0,
                 };
                 let index_types = shared.get_ret_tps_for_index_reader();
-                let kv_ctx = kv_ctx_from_dctx_with_span(
-                    &shared.ctx.table_ctx.dctx,
-                    worker.exec_ctx.trace_span.as_ref(),
-                );
+                let kv_ctx =
+                    kv_ctx_from_dctx_with_span(&shared.ctx.table_ctx.dctx, &worker.exec_ctx);
 
                 if !need_merge {
                     let max_in_flight = get_index_scan_max_in_flight(
@@ -3091,10 +3089,7 @@ impl TableWorker {
         _idx_rows: Option<Chunk>,
         partition_table: Option<Arc<dyn PhysicalTable>>,
     ) -> Result<LookupTableTaskResult, Error> {
-        let kv_ctx = kv_ctx_from_dctx_with_span(
-            &self.shared.ctx.table_ctx.dctx,
-            exec_ctx.trace_span.as_ref(),
-        );
+        let kv_ctx = kv_ctx_from_dctx_with_span(&self.shared.ctx.table_ctx.dctx, exec_ctx);
         let handle_cnt = handles.len();
         let handles_for_consistency =
             if !self.shared.ctx.weak_consistency && self.shared.tbl_plans.len() == 1 {

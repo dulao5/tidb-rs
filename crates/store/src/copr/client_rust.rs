@@ -337,6 +337,21 @@ pub struct ClientRustHelper {
     diag: DiagClient,
     grpc_channels: Arc<tokio::sync::RwLock<HashMap<String, tonic::transport::Channel>>>,
     trace_span: Option<tidb_execdetails::tracing::util::SpanHandle>,
+    source_stmt: Option<tikv_client::SourceStmtInfo>,
+}
+
+// go-l3: ADR-0008 pkg/store/driver/tikv_driver.go injectTraceClient (SourceStmt on TiDB copr RPCs)
+fn apply_source_stmt_to_cop_req(
+    req: &mut coprocessor::Request,
+    info: Option<&tikv_client::SourceStmtInfo>,
+) {
+    let Some(info) = info else {
+        return;
+    };
+    let ctx_pb = req.context.get_or_insert_with(Default::default);
+    let src = ctx_pb.source_stmt.get_or_insert_with(Default::default);
+    src.connection_id = info.connection_id;
+    src.session_alias = info.session_alias.clone();
 }
 
 impl ClientHelper for ClientRustHelper {
@@ -379,10 +394,11 @@ impl ClientHelper for ClientRustHelper {
     async fn send_tidb_cop_req(
         &self,
         bo: &mut ClientRustBackoffer,
-        req: coprocessor::Request,
+        mut req: coprocessor::Request,
         store_addr: &str,
         timeout: Duration,
     ) -> Result<(coprocessor::Response, Option<RPCContext>, String), Error> {
+        apply_source_stmt_to_cop_req(&mut req, self.source_stmt.as_ref());
         let kill_cancel = bo.kill_cancel.clone();
         let exec_details = bo.exec_details.clone();
         let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
@@ -473,6 +489,16 @@ impl ClientHelper for ClientRustHelper {
     fn set_trace_span(&mut self, span: Option<tidb_execdetails::tracing::util::SpanHandle>) {
         self.trace_span = span;
     }
+
+    // go-l3: ADR-0008 pkg/store/driver/tikv_driver.go injectTraceClient (SourceStmt on Cop/Lock RPCs)
+    fn set_source_stmt(&mut self, info: Option<tidb_kv::TraceInfo>) {
+        let mapped = info.map(|i| tikv_client::SourceStmtInfo {
+            connection_id: i.connection_id,
+            session_alias: i.session_alias,
+        });
+        self.sender.set_source_stmt(mapped.clone());
+        self.source_stmt = mapped;
+    }
 }
 
 impl TiKVStore for ClientRustStore {
@@ -495,6 +521,7 @@ impl TiKVStore for ClientRustStore {
             diag: self.client.diag_client(),
             grpc_channels: Arc::clone(&self.grpc_channels),
             trace_span: None,
+            source_stmt: None,
         }
     }
 
@@ -723,5 +750,49 @@ mod tests {
             status_formatted.contains("remote node shutting down"),
             "expected status message in formatted error, got: {status_formatted}"
         );
+    }
+
+    #[test]
+    fn apply_source_stmt_to_cop_req_injects_and_preserves_existing_fields() {
+        let mut req_none = coprocessor::Request::default();
+        apply_source_stmt_to_cop_req(&mut req_none, None);
+        assert!(req_none.context.is_none());
+
+        let info = tikv_client::SourceStmtInfo {
+            connection_id: 99,
+            session_alias: "cop_alias".to_owned(),
+        };
+        let mut req_empty = coprocessor::Request::default();
+        apply_source_stmt_to_cop_req(&mut req_empty, Some(&info));
+        let src = req_empty
+            .context
+            .as_ref()
+            .and_then(|c| c.source_stmt.as_ref())
+            .expect("source_stmt populated");
+        assert_eq!(src.connection_id, 99);
+        assert_eq!(src.session_alias, "cop_alias");
+
+        let mut req_existing = coprocessor::Request {
+            context: Some(kvrpcpb::Context {
+                source_stmt: Some(kvrpcpb::SourceStmt {
+                    start_ts: 12345,
+                    stmt_id: 7,
+                    connection_id: 1,
+                    session_alias: "old".to_owned(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        apply_source_stmt_to_cop_req(&mut req_existing, Some(&info));
+        let src = req_existing
+            .context
+            .as_ref()
+            .and_then(|c| c.source_stmt.as_ref())
+            .expect("source_stmt preserved");
+        assert_eq!(src.start_ts, 12345);
+        assert_eq!(src.stmt_id, 7);
+        assert_eq!(src.connection_id, 99);
+        assert_eq!(src.session_alias, "cop_alias");
     }
 }

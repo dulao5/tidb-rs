@@ -26,6 +26,10 @@ tidb-expression = { workspace = true }
 tidb-executor = { workspace = true }
 # InfoSchema / ErrTableNotExists (COM_FIELD_LIST and errStrForLog).
 tidb-infoschema = { workspace = true }
+# InfoSyncer / cluster metadata & optimizer trace dir for HTTP status port (D03.2, rank 12 < 16).
+tidb-domain = { workspace = true }
+# Init stats percentage for GET /status and stats dump helpers (D03.2, rank 10 < 16).
+tidb-statistics = { workspace = true }
 # TableInfo / IndexInfo metadata for plan-aware shadow ordering analysis.
 tidb-model = { workspace = true }
 # PlanCacheStmt and session_plan_cache_key for prepared statement close/logging (rank 13 < 16).

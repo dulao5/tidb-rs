@@ -147,6 +147,12 @@ pub const NEW_SESSION_LOG_INTERVAL_CNT: usize = 15;
 pub const NEW_SESSION_DEFAULT_RETRY_CNT: usize = 3;
 /// Etcd prefix for DDL foreground owner election (Go `ddl.DDLOwnerKey`).
 pub const DDL_OWNER_KEY: &str = "/tidb/ddl/fg/owner";
+/// Etcd key for cluster global server state (Go `ddl/util.ServerGlobalState`).
+pub const GLOBAL_SERVER_STATE_KEY: &str = "/tidb/server/global_state";
+/// Normal running cluster state (Go `serverstate.StateNormalRunning`).
+pub const STATE_NORMAL_RUNNING: &str = "";
+/// Upgrading cluster state (Go `serverstate.StateUpgrading`).
+pub const STATE_UPGRADING: &str = "upgrading";
 /// PD HTTP endpoint path for cluster config (Go `pdhttp.Config`).
 const PD_HTTP_CONFIG_PATH: &str = "/pd/api/v1/config";
 
@@ -1694,6 +1700,56 @@ impl InfoSyncer {
         let owner_info = self.get_server_info_by_id(&owner_id).await?;
         let owner_address = format!("{}:{}", owner_info.ip, owner_info.listening_port);
         Ok((owner_id, owner_address, self_id))
+    }
+
+    /// Queries `/tidb/ddl/fg/owner` (`WithFirstCreate()`, 3s timeout) and returns the current DDL
+    /// owner's `ddl_id`, matching Go `OwnerManager.GetOwnerID(ctx)` used by `/info/all` and
+    /// `/upgrade/show` (`D03.2`).
+    // glue: D03.2 GetOwnerID lookup over EtcdBackend
+    pub async fn get_ddl_owner_id(&self) -> Result<String, Error> {
+        let Some(etcd) = self.etcd_cli.as_deref() else {
+            return Ok(self.get_local_server_info().ddl_id.clone());
+        };
+        let kvs = etcd
+            .get(DDL_OWNER_KEY, true, true, Duration::from_secs(3))
+            .await?;
+        if kvs.is_empty() {
+            return Err(errors::new("election: no leader"));
+        }
+        let (owner_id_bytes, _op) = split_owner_values(&kvs[0].value);
+        Ok(String::from_utf8_lossy(owner_id_bytes).into_owned())
+    }
+
+    /// Reads `/tidb/server/global_state` from etcd (3s timeout) and returns the cluster state
+    /// (`""` for normal running, `"upgrading"` when smooth upgrade is active), matching Go
+    /// `serverstate.etcdSyncer.GetGlobalState` (`pkg/ddl/serverstate/syncer.go`, `D03.2`).
+    ///
+    /// When no etcd client is attached or the key does not exist yet, returns
+    /// `Ok(STATE_NORMAL_RUNNING)` (empty string), matching Go's `memSyncer` and `Init` defaults.
+    // glue: D03.2 read-only cluster global state lookup over EtcdBackend
+    pub async fn get_global_server_state(&self) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct StateInfoWire {
+            #[serde(default)]
+            state: String,
+        }
+        let Some(etcd) = self.etcd_cli.as_deref() else {
+            return Ok(STATE_NORMAL_RUNNING.to_owned());
+        };
+        let kvs = etcd
+            .get(
+                GLOBAL_SERVER_STATE_KEY,
+                false,
+                false,
+                Duration::from_secs(3),
+            )
+            .await?;
+        if kvs.is_empty() {
+            return Ok(STATE_NORMAL_RUNNING.to_owned());
+        }
+        let parsed: StateInfoWire = serde_json::from_slice(&kvs[0].value)
+            .map_err(|e| errors::new(format!("unmarshal global server state failed: {e}")))?;
+        Ok(parsed.state)
     }
 
     /// Queries `/tidb/ddl/fg/owner` (`WithFirstCreate()`), splits `<ddl_id>_<op>`, maps `ddl_id`
@@ -4300,5 +4356,61 @@ mod tests {
         assert!(meta.matches('-').count() <= 1, "{v}");
         let formatted = &v[v.find("TiDB-").unwrap() + 5..][1..];
         assert!(formatted.starts_with("8.5.8+tidb-rs."), "{formatted}");
+    }
+
+    #[tokio::test]
+    async fn get_global_server_state_and_ddl_owner_id() {
+        // Without etcd attached: normal running state and local ddl_id as owner.
+        let local = ServerInfo::new("127.0.0.1".to_owned(), 4000, 10080);
+        let local_id = local.ddl_id.clone();
+        let no_etcd = InfoSyncer::new_unregistered(local.clone(), None, None, None);
+        assert_eq!(
+            no_etcd.get_global_server_state().await.unwrap(),
+            STATE_NORMAL_RUNNING
+        );
+        assert_eq!(no_etcd.get_ddl_owner_id().await.unwrap(), local_id);
+
+        // With mock etcd: missing key -> normal running; no owner -> error.
+        let etcd = MockEtcd::new(vec!["127.0.0.1:2379".to_owned()]);
+        let syncer = InfoSyncer::new_unregistered(local, Some(Arc::clone(&etcd) as _), None, None);
+        assert_eq!(
+            syncer.get_global_server_state().await.unwrap(),
+            STATE_NORMAL_RUNNING
+        );
+        assert!(syncer.get_ddl_owner_id().await.is_err());
+
+        // Set upgrading state and DDL owner key.
+        etcd.put(
+            GLOBAL_SERVER_STATE_KEY,
+            r#"{"state":"upgrading"}"#,
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        etcd.put(
+            &format!("{DDL_OWNER_KEY}/lease1"),
+            "owner-ddl-uuid_0",
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            syncer.get_global_server_state().await.unwrap(),
+            STATE_UPGRADING
+        );
+        assert_eq!(syncer.get_ddl_owner_id().await.unwrap(), "owner-ddl-uuid");
+
+        // Malformed JSON returns an error.
+        etcd.put(
+            GLOBAL_SERVER_STATE_KEY,
+            "{not-json",
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(syncer.get_global_server_state().await.is_err());
     }
 }

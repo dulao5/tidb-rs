@@ -68,19 +68,28 @@ type MockRows = Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>;
 /// [`MockStore`].
 type CapturedTags = Arc<Mutex<Vec<(&'static str, Vec<u8>)>>>;
 
+/// Captured `(op, trace_info)` per KV / coprocessor request sent through [`MockStore`].
+type CapturedTraceInfos = Arc<Mutex<Vec<(&'static str, Option<tidb_kv::TraceInfo>)>>>;
+
 /// A snapshot of the mock store: it has the rows a test put there (none by default).
 struct MockSnapshot {
     rows: MockRows,
     tagger: Mutex<Option<Arc<tidb_kv::copr::ResourceGroupTagBuilder>>>,
     captured_tags: CapturedTags,
+    captured_trace_infos: CapturedTraceInfos,
 }
 
 impl MockSnapshot {
-    fn new(rows: MockRows, captured_tags: CapturedTags) -> Self {
+    fn new(
+        rows: MockRows,
+        captured_tags: CapturedTags,
+        captured_trace_infos: CapturedTraceInfos,
+    ) -> Self {
         Self {
             rows,
             tagger: Mutex::new(None),
             captured_tags,
+            captured_trace_infos,
         }
     }
 
@@ -95,11 +104,14 @@ impl MockSnapshot {
 impl Getter for MockSnapshot {
     fn get<'a>(
         &'a self,
-        _: &'a Context,
+        ctx: &'a Context,
         k: &'a Key,
         _: &'a [GetOption],
     ) -> KvFuture<'a, ValueEntry> {
         self.record_tag("get", &k.0);
+        self.captured_trace_infos
+            .lock()
+            .push(("get", ctx.trace_info().cloned()));
         let v = self.rows.lock().get(&k.0).cloned();
         Box::pin(async move {
             match v {
@@ -179,12 +191,15 @@ impl BatchGetter for MockSnapshot {
     /// The rows of `keys` that the store has (a missing key is not in the map, as client-go's).
     fn batch_get<'a>(
         &'a self,
-        _: &'a Context,
+        ctx: &'a Context,
         keys: &'a [Key],
         _: &'a [BatchGetOption],
     ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
         let first_key = keys.first().map_or(&[][..], |k| k.0.as_slice());
         self.record_tag("batch_get", first_key);
+        self.captured_trace_infos
+            .lock()
+            .push(("batch_get", ctx.trace_info().cloned()));
         let rows = self.rows.lock();
         let found: HashMap<Vec<u8>, ValueEntry> = keys
             .iter()
@@ -219,6 +234,7 @@ struct MockTxn {
     log: Arc<Mutex<Vec<String>>>,
     rows: MockRows,
     captured_tags: CapturedTags,
+    captured_trace_infos: CapturedTraceInfos,
 }
 
 impl Getter for MockTxn {
@@ -292,6 +308,7 @@ impl Transaction for MockTxn {
         Arc::new(MockSnapshot::new(
             Arc::clone(&self.rows),
             Arc::clone(&self.captured_tags),
+            Arc::clone(&self.captured_trace_infos),
         ))
     }
     fn is_pessimistic(&self) -> bool {
@@ -314,6 +331,7 @@ struct MockStore {
     log: Arc<Mutex<Vec<String>>>,
     rows: MockRows,
     captured_tags: CapturedTags,
+    captured_trace_infos: CapturedTraceInfos,
     /// The region split keys of a TiKV-like store (`store.(tikv.Storage)`): `None` is a
     /// store without a region cache.
     region_splits: Mutex<Option<Vec<Vec<u8>>>>,
@@ -392,6 +410,7 @@ impl Storage for MockStore {
         let log = Arc::clone(&self.log);
         let rows = Arc::clone(&self.rows);
         let captured_tags = Arc::clone(&self.captured_tags);
+        let captured_trace_infos = Arc::clone(&self.captured_trace_infos);
         Box::pin(async move {
             Ok(Box::new(MockTxn {
                 start_ts,
@@ -399,6 +418,7 @@ impl Storage for MockStore {
                 log,
                 rows,
                 captured_tags,
+                captured_trace_infos,
             }) as Box<dyn Transaction>)
         })
     }
@@ -406,12 +426,14 @@ impl Storage for MockStore {
         Arc::new(MockSnapshot::new(
             Arc::clone(&self.rows),
             Arc::clone(&self.captured_tags),
+            Arc::clone(&self.captured_trace_infos),
         ))
     }
     fn get_client(&self) -> Arc<dyn Client> {
         Arc::new(MockClient {
             rows: Arc::clone(&self.rows),
             captured_tags: Arc::clone(&self.captured_tags),
+            captured_trace_infos: Arc::clone(&self.captured_trace_infos),
             tidb_cop_handler: self.tidb_cop_handler.lock().clone(),
         })
     }
@@ -2953,6 +2975,7 @@ fn pushed_down_overflow_is_tikv_error_with_sqlstate_22003() {
 struct MockClient {
     rows: MockRows,
     captured_tags: CapturedTags,
+    captured_trace_infos: CapturedTraceInfos,
     tidb_cop_handler: Option<TidbCopHandler>,
 }
 
@@ -3269,11 +3292,14 @@ fn eval_tipb_expr(expr: &tipb::Expr, row: &[tidb_types::datum::Datum]) -> tidb_t
 impl Client for MockClient {
     fn send(
         &self,
-        _: &tidb_kv::Context,
+        ctx: &tidb_kv::Context,
         req: &tidb_kv::kv::Request,
         _: Option<tidb_kv::kv::OptionValue>,
         _: &tidb_kv::kv::ClientSendOption,
     ) -> Box<dyn tidb_kv::kv::Response> {
+        self.captured_trace_infos
+            .lock()
+            .push(("cop", ctx.trace_info().cloned()));
         if req.store_type == tidb_base::kv::TiDB
             && let Some(handler) = &self.tidb_cop_handler
         {
@@ -14265,4 +14291,120 @@ async fn restricted_sql_executor_runs_isolated_internal_session_and_propagates_w
     );
     drop(exec_param);
     assert_eq!(Arc::strong_count(&cache), 2);
+}
+
+#[tokio::test]
+async fn source_stmt_trace_info_propagates_across_point_get_batch_point_get_and_coprocessor() {
+    let store = MockStore::new(10);
+    let mut s = sbtest_session(&store);
+    s.core.sctx.set_connection_id(77);
+
+    async fn run_all(s: &mut Session, sql: &str) {
+        if let Some(mut rs) = s.execute_stmt(parse(sql), sql).await.unwrap() {
+            let mut chk = rs.new_chunk().unwrap();
+            loop {
+                rs.next(s, &mut chk).await.unwrap();
+                if chk.num_rows() == 0 {
+                    break;
+                }
+            }
+            rs.close(s).await.unwrap();
+        }
+    }
+
+    run_all(&mut s, "SET @@tidb_session_alias = 'alias_v1'").await;
+    store.captured_trace_infos.lock().clear();
+
+    // 1. PointGet -> Snapshot::get
+    run_all(&mut s, "SELECT * FROM sbtest1 WHERE id = 1").await;
+    // 2. BatchPointGet -> Snapshot::batch_get
+    run_all(&mut s, "SELECT * FROM sbtest1 WHERE id IN (1, 2)").await;
+    // 3. TableReader coprocessor -> Client::send
+    run_all(&mut s, "SELECT COUNT(*) FROM sbtest1").await;
+
+    let expected_v1 = Some(tidb_kv::TraceInfo {
+        connection_id: 77,
+        session_alias: "alias_v1".to_owned(),
+    });
+    let captured_v1 = std::mem::take(&mut *store.captured_trace_infos.lock());
+    assert!(
+        captured_v1.iter().any(|(op, _)| *op == "get")
+            && captured_v1.iter().any(|(op, _)| *op == "batch_get")
+            && captured_v1.iter().any(|(op, _)| *op == "cop"),
+        "expected get, batch_get, and cop requests, got: {captured_v1:?}"
+    );
+    assert!(
+        captured_v1.iter().all(|(_, info)| *info == expected_v1),
+        "every get/batch_get/cop must carry TraceInfo v1, got: {captured_v1:?}"
+    );
+
+    // 4. Inside an explicit transaction (separate commands), changing tidb_session_alias
+    //    updates subsequent KV & cop RPCs.
+    run_all(&mut s, "BEGIN").await;
+    run_all(&mut s, "SET @@tidb_session_alias = 'alias_v2'").await;
+    store.captured_trace_infos.lock().clear();
+    run_all(&mut s, "SELECT * FROM sbtest1 WHERE id = 1").await;
+    run_all(&mut s, "SELECT COUNT(*) FROM sbtest1").await;
+    run_all(&mut s, "COMMIT").await;
+
+    let expected_v2 = Some(tidb_kv::TraceInfo {
+        connection_id: 77,
+        session_alias: "alias_v2".to_owned(),
+    });
+    let captured_v2 = std::mem::take(&mut *store.captured_trace_infos.lock());
+    assert!(
+        captured_v2.iter().any(|(op, _)| *op == "get")
+            && captured_v2.iter().any(|(op, _)| *op == "cop"),
+        "expected in-txn get and cop requests, got: {captured_v2:?}"
+    );
+    assert!(
+        captured_v2.iter().all(|(_, info)| *info == expected_v2),
+        "every in-txn get/cop must carry TraceInfo v2, got: {captured_v2:?}"
+    );
+
+    // 5. Multi-statement command parity (Go pkg/server/conn.go:1103-1112):
+    //    when a single COM_QUERY packet runs `SET @@tidb_session_alias = 'alias_v3'; SELECT ...`,
+    //    Context.source_stmt stays pinned to the command-entry alias (`alias_v2`) for the rest of
+    //    that packet, while DistSQLContext.session_alias (`coprocessor.Request.connection_alias`)
+    //    already sees `alias_v3`, and the next command snapshots `alias_v3`.
+    {
+        let _cmd_guard = s.enter_command_trace_info();
+        run_all(&mut s, "SET @@tidb_session_alias = 'alias_v3'").await;
+        assert_eq!(s.core.sctx.vars.session_alias, "alias_v3");
+        store.captured_trace_infos.lock().clear();
+        run_all(&mut s, "SELECT * FROM sbtest1 WHERE id = 1").await;
+        run_all(&mut s, "SELECT COUNT(*) FROM sbtest1").await;
+        let captured_multi = std::mem::take(&mut *store.captured_trace_infos.lock());
+        assert!(
+            captured_multi.iter().any(|(op, _)| *op == "get")
+                && captured_multi.iter().any(|(op, _)| *op == "cop"),
+            "expected multi-stmt get and cop requests, got: {captured_multi:?}"
+        );
+        assert!(
+            captured_multi.iter().all(|(_, info)| *info == expected_v2),
+            "within the same command packet, TraceInfo must stay pinned to alias_v2, got: {captured_multi:?}"
+        );
+    }
+
+    // Next command snapshots the updated `alias_v3`.
+    {
+        let _cmd_guard2 = s.enter_command_trace_info();
+        store.captured_trace_infos.lock().clear();
+        run_all(&mut s, "SELECT * FROM sbtest1 WHERE id = 1").await;
+        run_all(&mut s, "SELECT COUNT(*) FROM sbtest1").await;
+        let expected_v3 = Some(tidb_kv::TraceInfo {
+            connection_id: 77,
+            session_alias: "alias_v3".to_owned(),
+        });
+        let captured_next = std::mem::take(&mut *store.captured_trace_infos.lock());
+        assert!(
+            captured_next.iter().any(|(op, _)| *op == "get")
+                && captured_next.iter().any(|(op, _)| *op == "cop"),
+            "expected next-command get and cop requests, got: {captured_next:?}"
+        );
+        assert!(
+            captured_next.iter().all(|(_, info)| *info == expected_v3),
+            "next command must snapshot updated alias_v3, got: {captured_next:?}"
+        );
+    }
 }

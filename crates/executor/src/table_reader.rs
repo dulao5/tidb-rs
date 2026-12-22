@@ -187,12 +187,12 @@ fn format_ranges_for_trace(ranges: &[Range]) -> String {
     out
 }
 
-/// Construct a `tidb_kv::Context` from `DistSQLContext` with an optional active `TRACE` span
-/// handle (spec §8.3, `M-GOCTX`, D14.3).
-// glue: D14.3 M-GOCTX request source + TRACE span propagation into DistSQL
+/// Construct a `tidb_kv::Context` from `DistSQLContext` and `ExecCtx` (propagating `KillCancel`,
+/// `ExecDetails`, optional `TRACE` span handle, and per-command `TraceInfo`, spec §8.3, `M-GOCTX`).
+// glue: D14.3/#1454 M-GOCTX request source + TRACE span + command TraceInfo propagation into DistSQL
 pub(crate) fn kv_ctx_from_dctx_with_span(
     dctx: &DistSQLContext,
-    trace_span: Option<&tidb_execdetails::tracing::util::SpanHandle>,
+    exec_ctx: &ExecCtx,
 ) -> tidb_kv::Context {
     let mut base = tidb_kv::Context::background();
     if let Some(kc) = &dctx.kill_cancel {
@@ -201,8 +201,17 @@ pub(crate) fn kv_ctx_from_dctx_with_span(
     if let Some(exec_details) = &dctx.kv_exec_details {
         base = base.with_exec_details(Arc::clone(exec_details));
     }
-    if let Some(span) = trace_span {
+    if let Some(span) = exec_ctx.trace_span.as_ref() {
         base = base.with_trace_span(Some(span.clone()));
+    }
+    let trace_info = exec_ctx.trace_info.clone().or_else(|| {
+        (dctx.connection_id != 0 || !dctx.session_alias.is_empty()).then(|| tidb_kv::TraceInfo {
+            connection_id: dctx.connection_id,
+            session_alias: dctx.session_alias.clone(),
+        })
+    });
+    if let Some(info) = trace_info {
+        base = base.with_trace_info(Some(info));
     }
     if dctx.in_restricted_sql
         || !dctx.request_source_type.is_empty()
@@ -406,7 +415,7 @@ impl TableReaderExecutor {
 
         // kv_ctx carries DistSQL request-source metadata rather than ExecCtx; KILL is checked
         // after each response (Go select_result.go:454), and dropping the future closes workers via Drop.
-        let kv_ctx = kv_ctx_from_dctx_with_span(&self.ctx.dctx, ctx.trace_span.as_ref());
+        let kv_ctx = kv_ctx_from_dctx_with_span(&self.ctx.dctx, ctx);
 
         // Treat temporary table as dummy table, avoid sending distsql request to TiKV.
         // Calculate the kv ranges here, UnionScan relies on these kv ranges.
@@ -486,7 +495,7 @@ impl TableReaderExecutor {
 
         // kv_ctx carries DistSQL request-source metadata rather than ExecCtx; KILL is checked
         // after each response (Go select_result.go:454), and dropping the future closes workers via Drop.
-        let kv_ctx = kv_ctx_from_dctx_with_span(&self.ctx.dctx, ctx.trace_span.as_ref());
+        let kv_ctx = kv_ctx_from_dctx_with_span(&self.ctx.dctx, ctx);
         self.result_handler
             .as_mut()
             .expect("TableReaderExecutor.Next called before Open")

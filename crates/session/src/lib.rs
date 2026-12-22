@@ -44,7 +44,9 @@ pub use external_read_ts::{
     ExternalReadClassification, ExternalReadConfig, ExternalReadReport,
     classify_external_read_error, is_gc_too_early_error, schema_missing_object_error_code,
 };
-pub use session::{Dialect, PreparedStmtInfo, SessCtx, Session, SessionCore};
+pub use session::{
+    CommandTraceInfoGuard, Dialect, PreparedStmtInfo, SessCtx, Session, SessionCore,
+};
 #[cfg(test)]
 mod govec_staleread_asof_test;
 #[cfg(test)]
