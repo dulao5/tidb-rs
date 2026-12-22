@@ -499,9 +499,7 @@ impl StructuredLogger for FallbackStdoutLogger {
                 buf.push(b']');
             }
         }
-        if (record.level as u8) >= (LogLevel::Error as u8)
-            && !record.fields.iter().any(|f| f.key == "stack")
-        {
+        if (record.level as u8) >= (LogLevel::Error as u8) {
             let stack =
                 crate::errors::format_backtrace_string(&std::backtrace::Backtrace::force_capture());
             if !stack.is_empty() {

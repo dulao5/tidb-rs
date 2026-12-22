@@ -493,11 +493,19 @@ mod tests {
     fn log_and_call_skip_backtrace_when_error_level_disabled() {
         use crate::structured_log::{LogLevel, LogTarget, logger, set_fallback_level};
 
-        let prev = set_fallback_level(LogLevel::Fatal);
-        assert!(!logger().enabled(LogTarget::Main, LogLevel::Error));
-        log(Some(&errors::new("expected test error")));
-        call(|| Err(errors::new("expected call error")));
-        set_fallback_level(prev);
+        struct RestoreLevel(LogLevel);
+        impl Drop for RestoreLevel {
+            fn drop(&mut self) {
+                set_fallback_level(self.0);
+            }
+        }
+
+        {
+            let _guard = RestoreLevel(set_fallback_level(LogLevel::Fatal));
+            assert!(!logger().enabled(LogTarget::Main, LogLevel::Error));
+            log(Some(&errors::new("expected test error")));
+            call(|| Err(errors::new("expected call error")));
+        }
         assert!(logger().enabled(LogTarget::Main, LogLevel::Error));
     }
 }
