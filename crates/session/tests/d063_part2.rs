@@ -1182,7 +1182,7 @@ async fn mdl_compile_retry_rolls_back_speculative_mdl_entries() {
     // t1 and v2 in plan_cache step 3 before view expansion hits the evicted t2 SIEVE miss.
     let bg = tidb_infoschema::infoschema_v2::Ctx::background();
     r2.is
-        .table_by_name(bg, &CIStr::new("test"), &CIStr::new("t1"))
+        .table_by_name(bg.clone(), &CIStr::new("test"), &CIStr::new("t1"))
         .await
         .unwrap();
     r2.is

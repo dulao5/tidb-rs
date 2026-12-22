@@ -1412,6 +1412,11 @@ pub fn get_result_for_test(topn_exec: &mut TopNExec) -> Vec<i64> {
 
 #[async_trait]
 impl Executor for TopNExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*sortexec.TopNExec"
+    }
+
     // glue: M-SELF (Go struct embedding)
     fn base(&self) -> &BaseExecutorV2 {
         &self.sort.base.base

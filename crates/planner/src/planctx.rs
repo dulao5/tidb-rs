@@ -69,6 +69,8 @@ pub struct PlanCtx<'s> {
     pub session_manager: Option<Arc<dyn SessionManager>>,
     /// `domain.GetDomain(sctx)` via `N0` interface inversion (`GetLatestIndexInfo`, MDL fallback).
     pub domain_accessor: Option<Arc<dyn DomainAccessor>>,
+    /// Active `TRACE` span handle (`None` outside `TRACE`, D14.3).
+    pub trace_span: Option<tidb_execdetails::tracing::util::SpanHandle>,
     /// `domain.GetDomain(sctx).StatsHandle()`: the read-only statistics handle (D11.2).
     /// `None` in unit/govec tests without a domain stats handle (uses pseudo statistics).
     pub stats_handle: Option<Arc<tidb_statistics::handle::Handle>>,
@@ -209,6 +211,7 @@ impl<'s> PlanCtx<'s> {
             privilege_manager: None,
             session_manager: None,
             domain_accessor: None,
+            trace_span: None,
             stats_handle: None,
             eval_subquery_first_row: None,
             plan_cache_stale_read: None,

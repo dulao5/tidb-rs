@@ -771,6 +771,11 @@ fn lock_keys_of_batch_point_get(lock_wait_time: i64, keys: Vec<Key>) -> Result<(
 
 #[async_trait]
 impl Executor for BatchPointGetExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.BatchPointGetExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base.base

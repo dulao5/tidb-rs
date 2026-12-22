@@ -58,7 +58,7 @@ use crate::internal::exec::executor::{BaseExecutorV2, Executor};
 use crate::internal::exec::indexusage::IndexUsageReporter;
 use crate::sortexec::sort_util::get_recover_error;
 use crate::table_reader::{
-    SelectResultHook, TableReaderExecutor, TableReaderExecutorContext, kv_ctx_from_dctx,
+    SelectResultHook, TableReaderExecutor, TableReaderExecutorContext, kv_ctx_from_dctx_with_span,
     new_table_reader_executor_context,
 };
 
@@ -869,6 +869,11 @@ impl Drop for IndexMergeReaderExecutor {
 
 #[async_trait]
 impl Executor for IndexMergeReaderExecutor {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.IndexMergeReaderExecutor"
+    }
+
     // glue: M-SELF embedded BaseExecutorV2
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
@@ -1091,7 +1096,7 @@ async fn run_partial_index_worker(
         eval_ctx,
     );
     let dctx = &shared.ctx.table_ctx.dctx;
-    let kv_ctx = kv_ctx_from_dctx(dctx);
+    let kv_ctx = kv_ctx_from_dctx_with_span(dctx, ctx.trace_span.as_ref());
 
     let mut results: Vec<(Box<dyn SelectResult>, usize)> = Vec::with_capacity(kv_ranges.len());
     for kr_entry in kv_ranges {
@@ -2185,7 +2190,7 @@ async fn execute_table_task(
     };
     let handle_cnt = handles.len();
     let initial_mem_usage = (handles.capacity().saturating_mul(8)) as i64;
-    let kv_ctx = kv_ctx_from_dctx(&shared.ctx.table_ctx.dctx);
+    let kv_ctx = kv_ctx_from_dctx_with_span(&shared.ctx.table_ctx.dctx, ctx.trace_span.as_ref());
     let mut table_reader = shared
         .build_final_table_reader(&kv_ctx, tbl, handles)
         .await?;

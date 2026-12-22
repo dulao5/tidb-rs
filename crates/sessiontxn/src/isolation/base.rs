@@ -743,8 +743,12 @@ pub(crate) fn can_reuse_txn_when_explicit_begin(sctx: &dyn SessionCtx) -> bool {
 }
 
 /// newOracleFuture creates new future according to the scope and the session context
-// go: newOracleFuture L2 (no tracing region and failpoint)
+// go: newOracleFuture L2 (no failpoint)
 pub(crate) fn new_oracle_future(sctx: &dyn SessionCtx, scope: &str) -> TsFuture {
+    let _trace_region = tidb_execdetails::tracing::util::start_region(
+        sctx.trace_span().as_ref(),
+        "isolation.newOracleFuture",
+    );
     let oracle_store = sctx.get_oracle();
     if sctx.get_session_vars().use_low_resolution_tso() {
         return oracle_store.get_low_resolution_timestamp_async(scope);

@@ -436,6 +436,11 @@ impl PointGetExecutor for Numbers {
 
 #[async_trait]
 impl Executor for Numbers {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*test.Numbers"
+    }
+
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }

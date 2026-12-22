@@ -187,6 +187,11 @@ pub struct TableSampleExecutor {
 
 #[async_trait]
 impl Executor for TableSampleExecutor {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.TableSampleExecutor"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base.base
@@ -205,11 +210,12 @@ impl Executor for TableSampleExecutor {
     }
 
     /// Open initializes necessary variables for using this executor.
-    ///
-    /// Go's `tracing.StartRegion(ctx, "TableSampleExecutor.Open")` is not ported (the trace
-    /// regions are D14.2).
-    // go: TableSampleExecutor.Open L2 (the tracing region is not ported: D14.2)
-    async fn open(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+    // go: TableSampleExecutor.Open L1
+    async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        let _trace_region = tidb_execdetails::tracing::util::start_region(
+            ctx.trace_span.as_ref(),
+            "TableSampleExecutor.Open",
+        );
         Ok(())
     }
 

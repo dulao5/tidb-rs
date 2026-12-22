@@ -302,6 +302,11 @@ impl<F: Future> Future for PollCount<F> {
 
 #[async_trait]
 impl Executor for Rows {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*test.Rows"
+    }
+
     // glue: test double
     fn base(&self) -> &BaseExecutorV2 {
         &self.base

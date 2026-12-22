@@ -49,6 +49,11 @@ impl ShowSlowExec {
 
 #[async_trait]
 impl Executor for ShowSlowExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.ShowSlowExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base

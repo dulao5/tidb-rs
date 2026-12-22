@@ -110,6 +110,11 @@ fn nil_agg_func(f: &Option<Box<dyn AggFunc>>) -> Result<&dyn AggFunc, Error> {
 
 #[async_trait]
 impl Executor for StreamAggExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*aggregate.StreamAggExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base.base
