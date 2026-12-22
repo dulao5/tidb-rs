@@ -1388,8 +1388,11 @@ impl Domain {
         if is_snapshot {
             let full_m = self.snapshot_meta_reader_at(start_ts, true);
             let snap_report = StrictScanReport::default();
+            let snap_force_full = unknown_diff_trigger.is_some()
+                || self.upgrade_guard.has_diff_refusal()
+                || self.upgrade_guard.needs_schema_recovery_probe();
             let schemas = self
-                .fetch_all_schemas_with_tables(&full_m, &snap_report)
+                .fetch_all_schemas_with_tables(&full_m, &snap_report, snap_force_full)
                 .await?;
             if let Some(fail) = snap_report.systable_error.lock().take() {
                 return Err(incompatible_systable_err(
@@ -1467,7 +1470,15 @@ impl Domain {
         unknown_diff_trigger: Option<(i64, i64)>,
     ) -> Result<LoadResult, Error> {
         let report = StrictScanReport::default();
-        let schemas = match self.fetch_all_schemas_with_tables(m, &report).await {
+        // L2 recovery guardrail (D06.3 part2-560-spec.md §7.2 #3): keep full AST strict decode
+        // whenever recovering from unknown schema diffs or active diff/schema refusal.
+        let force_full_strict = unknown_diff_trigger.is_some()
+            || self.upgrade_guard.has_diff_refusal()
+            || self.upgrade_guard.needs_schema_recovery_probe();
+        let schemas = match self
+            .fetch_all_schemas_with_tables(m, &report, force_full_strict)
+            .await
+        {
             Ok(s) => s,
             Err(err) => {
                 if let Some((diff_type, diff_ver)) = unknown_diff_trigger {
@@ -1636,6 +1647,7 @@ impl Domain {
         &self,
         m: &Mutator,
         report: &StrictScanReport,
+        force_full_strict: bool,
     ) -> Result<Vec<DBInfo>, Error> {
         let all_schemas = m.list_databases().await?;
         if all_schemas.is_empty() {
@@ -1643,12 +1655,11 @@ impl Domain {
         }
 
         let splitted_schemas = self.split_for_concurrent_fetch(all_schemas);
-        let fetched = futures::future::try_join_all(
-            splitted_schemas
-                .into_iter()
-                .map(|schemas| self.fetch_schemas_with_tables(schemas, m, report)),
-        )
-        .await?;
+        let fetched =
+            futures::future::try_join_all(splitted_schemas.into_iter().map(|schemas| {
+                self.fetch_schemas_with_tables(schemas, m, report, force_full_strict)
+            }))
+            .await?;
         Ok(fetched.into_iter().flatten().collect())
     }
 
@@ -1679,15 +1690,20 @@ impl Domain {
         mut schemas: Vec<DBInfo>,
         m: &Mutator,
         report: &StrictScanReport,
+        force_full_strict: bool,
     ) -> Result<Vec<DBInfo>, Error> {
         let treat_old_utf8 =
             tidb_base::config::get_global_config().treat_old_version_utf8_as_utf8mb4;
         for di in &mut schemas {
             let is_special = is_special_db(&di.name.l);
             let is_mysql = di.name.l == "mysql";
-            let scan = m
-                .scan_db_tables_strict(di.id, &di.name.o, is_special || is_mysql)
-                .await?;
+            let scan = if force_full_strict || is_special || is_mysql {
+                m.scan_db_tables_strict(di.id, &di.name.o, is_special || is_mysql)
+                    .await?
+            } else {
+                m.scan_db_tables_fast_with_strict_keys(di.id, &di.name.o)
+                    .await?
+            };
             for inc in scan.incompatible {
                 if is_mysql
                     && (is_core_systable("mysql", &inc.table_name.l)

@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -334,8 +334,9 @@ pub struct Data {
     /// This mapping MUST be synced with byName.
     by_id: IdIndex,
 
-    /// Per-database `(id, O, L)` interner keyed by `db.l` so 700k tables share ~100 `Arc<InternedDb>`s.
-    db_interner: RwLock<HashMap<String, Vec<Arc<InternedDb>>>>,
+    /// Per-database `(id, O, L)` weak interner keyed by `db.l` so 700k tables share ~100
+    /// `Arc<InternedDb>`s while dropped/renamed DBs are freed immediately and pruned on GC.
+    db_interner: RwLock<HashMap<String, Vec<Weak<InternedDb>>>>,
 
     /// For the SchemaByName API, sorted by {dbName, schemaVersion} => model.DBInfo
     /// Stores the full data in memory.
@@ -766,28 +767,44 @@ impl Data {
             .set_capacity_and_wait_evict(schema_cache_capacity(capacity));
     }
 
-    // glue: intern per-database `(id, CIStr, Arc<str>)` so all tables in the same DB share one Arc
+    // glue: intern per-database `(id, CIStr, Arc<str>)` via Weak refs so live tables share one Arc
+    // while dropped/renamed databases do not leak across churn
     fn intern_db(&self, db_id: i64, db: &CIStr) -> Arc<InternedDb> {
         {
             let guard = self.db_interner.read();
             if let Some(bucket) = guard.get(&db.l)
-                && let Some(found) = bucket.iter().find(|c| c.id == db_id && c.name.o == db.o)
+                && let Some(found) = bucket
+                    .iter()
+                    .find_map(|w| w.upgrade().filter(|c| c.id == db_id && c.name.o == db.o))
             {
-                return Arc::clone(found);
+                return found;
             }
         }
         let mut guard = self.db_interner.write();
         let bucket = guard.entry(db.l.clone()).or_default();
-        if let Some(found) = bucket.iter().find(|c| c.id == db_id && c.name.o == db.o) {
-            return Arc::clone(found);
+        bucket.retain(|w| w.strong_count() > 0);
+        if let Some(found) = bucket
+            .iter()
+            .find_map(|w| w.upgrade().filter(|c| c.id == db_id && c.name.o == db.o))
+        {
+            return found;
         }
         let arc = Arc::new(InternedDb {
             id: db_id,
             name: db.clone(),
             name_l: Arc::from(db.l.as_str()),
         });
-        bucket.push(Arc::clone(&arc));
+        bucket.push(Arc::downgrade(&arc));
         arc
+    }
+
+    // glue: sweep dead Weak<InternedDb> entries and empty db_interner buckets during GC
+    fn prune_db_interner(&self) {
+        let mut guard = self.db_interner.write();
+        guard.retain(|_, bucket| {
+            bucket.retain(|w| w.strong_count() > 0);
+            !bucket.is_empty()
+        });
     }
 
     // glue: build a shared Arc<CompactTableItem> from TableItem (interning db and table_name_l)
@@ -890,9 +907,54 @@ impl Data {
         self.insert_compact_item(compact);
     }
 
-    /// Bulk-insert name-to-ID mappings for a single database during full load, interning the
-    /// database metadata once and inserting in bounded 128-entry chunks so concurrent readers
-    /// are never starved while avoiding per-table lock and `CIStr` overhead.
+    const RELOAD_WRITE_BATCH: usize = 256;
+
+    // glue: write one prepared chunk of `CompactTableItem`s into `by_id` and `by_name`
+    fn insert_name_only_chunk(&self, db: &Arc<InternedDb>, batch: &mut Vec<Arc<CompactTableItem>>) {
+        {
+            let mut by_id = self.by_id.write();
+            for compact in batch.iter() {
+                match by_id.get_mut(&compact.table_id) {
+                    Some(chain) => {
+                        chain.insert(Arc::clone(compact));
+                    }
+                    None => {
+                        by_id.insert(compact.table_id, VersionChain::One(Arc::clone(compact)));
+                    }
+                }
+            }
+        }
+        {
+            let mut by_name = self.by_name.write();
+            let mut added = 0usize;
+            let inner = match by_name.get_mut(db.name_l.as_ref()) {
+                Some(inner) => inner,
+                None => {
+                    by_name.insert(Arc::clone(&db.name_l), BTreeMap::new());
+                    by_name
+                        .get_mut(db.name_l.as_ref())
+                        .expect("just inserted db key")
+                }
+            };
+            for compact in batch.drain(..) {
+                if let Some(chain) = inner.get_mut(compact.table_name_l.as_ref()) {
+                    if chain.insert(compact) {
+                        added += 1;
+                    }
+                } else {
+                    let tbl_key = Arc::clone(&compact.table_name_l);
+                    inner.insert(tbl_key, VersionChain::One(compact));
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                self.by_name_entries.fetch_add(added, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Bulk-insert name-to-ID mappings for a single database during full load (sync variant),
+    /// interning the database metadata once and inserting in bounded chunks.
     // go-part: Builder.createSchemaTablesForDB
     pub fn add_name_only_batch(
         &self,
@@ -901,13 +963,12 @@ impl Data {
         schema_version: i64,
         entries: impl IntoIterator<Item = (String, i64)>,
     ) {
-        const BATCH_CHUNK: usize = 128;
         let db = self.intern_db(db_id, db_name);
         let mut iter = entries.into_iter();
-        let mut batch: Vec<Arc<CompactTableItem>> = Vec::with_capacity(BATCH_CHUNK);
+        let mut batch: Vec<Arc<CompactTableItem>> = Vec::with_capacity(Self::RELOAD_WRITE_BATCH);
         loop {
             batch.clear();
-            for (name, table_id) in iter.by_ref().take(BATCH_CHUNK) {
+            for (name, table_id) in iter.by_ref().take(Self::RELOAD_WRITE_BATCH) {
                 let (table_name_l, table_name_o) = compact_table_name_from_orig(name);
                 batch.push(Arc::new(CompactTableItem {
                     db: Arc::clone(&db),
@@ -921,46 +982,42 @@ impl Data {
             if batch.is_empty() {
                 break;
             }
-            {
-                let mut by_id = self.by_id.write();
-                for compact in &batch {
-                    match by_id.get_mut(&compact.table_id) {
-                        Some(chain) => {
-                            chain.insert(Arc::clone(compact));
-                        }
-                        None => {
-                            by_id.insert(compact.table_id, VersionChain::One(Arc::clone(compact)));
-                        }
-                    }
-                }
+            self.insert_name_only_chunk(&db, &mut batch);
+        }
+    }
+
+    /// Non-starving async bulk-insert of name-to-ID mappings for a single database during full
+    /// reload (D06.3 part2-560-spec.md §7.3), yielding cooperatively between 256-entry write
+    /// batches so concurrent readers and Tokio tasks are not starved.
+    // go-part: Builder.createSchemaTablesForDB
+    pub async fn add_name_only_batch_async(
+        &self,
+        db_name: &CIStr,
+        db_id: i64,
+        schema_version: i64,
+        entries: impl IntoIterator<Item = (String, i64)>,
+    ) {
+        let db = self.intern_db(db_id, db_name);
+        let mut iter = entries.into_iter();
+        let mut batch: Vec<Arc<CompactTableItem>> = Vec::with_capacity(Self::RELOAD_WRITE_BATCH);
+        loop {
+            batch.clear();
+            for (name, table_id) in iter.by_ref().take(Self::RELOAD_WRITE_BATCH) {
+                let (table_name_l, table_name_o) = compact_table_name_from_orig(name);
+                batch.push(Arc::new(CompactTableItem {
+                    db: Arc::clone(&db),
+                    table_id,
+                    schema_version,
+                    table_name_l,
+                    table_name_o,
+                    tomb: false,
+                }));
             }
-            {
-                let mut by_name = self.by_name.write();
-                let mut added = 0usize;
-                let inner = match by_name.get_mut(db.name_l.as_ref()) {
-                    Some(inner) => inner,
-                    None => {
-                        by_name.insert(Arc::clone(&db.name_l), BTreeMap::new());
-                        by_name
-                            .get_mut(db.name_l.as_ref())
-                            .expect("just inserted db key")
-                    }
-                };
-                for compact in batch.drain(..) {
-                    if let Some(chain) = inner.get_mut(compact.table_name_l.as_ref()) {
-                        if chain.insert(compact) {
-                            added += 1;
-                        }
-                    } else {
-                        let tbl_key = Arc::clone(&compact.table_name_l);
-                        inner.insert(tbl_key, VersionChain::One(compact));
-                        added += 1;
-                    }
-                }
-                if added > 0 {
-                    self.by_name_entries.fetch_add(added, Ordering::Relaxed);
-                }
+            if batch.is_empty() {
+                break;
             }
+            self.insert_name_only_chunk(&db, &mut batch);
+            tokio::task::yield_now().await;
         }
     }
 
@@ -1431,6 +1488,7 @@ impl Data {
             return (0, self.by_name_entries.load(Ordering::Relaxed) as i64);
         };
         if self.by_name_entries.load(Ordering::Relaxed) == 0 {
+            self.prune_db_interner();
             return (0, 0);
         }
 
@@ -1510,8 +1568,13 @@ impl Data {
             }
         }
 
+        // Release our temporary `Arc<CompactTableItem>` handles before pruning `db_interner` so
+        // `Weak<InternedDb>` entries from items deleted in this GC round are reclaimed at once.
+        drop(candidates);
+
         // collect and remove old referredForeignKeyItems
         let _ = self.gc_old_fk_version(schema_version);
+        self.prune_db_interner();
 
         (
             total_deleted,
@@ -1527,6 +1590,34 @@ impl Data {
 
         reset_by_id_before_full_load(&self.by_id, schema_version);
         reset_by_name_before_full_load(&self.by_name, &self.by_name_entries, schema_version);
+
+        reset_schema_map_before_full_load(&self.schema_map, schema_version);
+        reset_schema_id2_name_before_full_load(&self.schema_id2_name, schema_version);
+
+        reset_pid2_tid_before_full_load(&self.pid2tid, schema_version);
+        reset_fk_before_full_load(&self.referred_foreign_keys, schema_version);
+    }
+
+    /// Non-starving async variant of [`Self::reset_before_full_load`] (D06.3 part2-560-spec.md
+    /// §7.3), yielding cooperatively between 256-entry write chunks so concurrent readers and
+    /// Tokio tasks are not starved during full reload.
+    // go-part: Data.resetBeforeFullLoad
+    pub async fn reset_before_full_load_async(&self, schema_version: i64) {
+        reset_table_info_resident_before_full_load(&self.table_info_resident, schema_version);
+
+        let mut id_cursor: Option<i64> = None;
+        while reset_by_id_chunk(&self.by_id, schema_version, &mut id_cursor) {
+            tokio::task::yield_now().await;
+        }
+        let mut name_cursor: Option<(Arc<str>, Arc<str>)> = None;
+        while reset_by_name_chunk(
+            &self.by_name,
+            &self.by_name_entries,
+            schema_version,
+            &mut name_cursor,
+        ) {
+            tokio::task::yield_now().await;
+        }
 
         reset_schema_map_before_full_load(&self.schema_map, schema_version);
         reset_schema_id2_name_before_full_load(&self.schema_id2_name, schema_version);
@@ -1552,34 +1643,91 @@ fn reset_pivots<K: Ord, V: Clone>(bt: &BTreeMap<K, V>, same: impl Fn(&V, &V) -> 
     items
 }
 
+const RESET_CHUNK: usize = 256;
+
+// glue: advance one 256-entry write chunk of `reset_by_id_before_full_load`
+fn reset_by_id_chunk(ptr: &IdIndex, schema_version: i64, cursor: &mut Option<i64>) -> bool {
+    let mut processed = 0usize;
+    let mut next_cursor: Option<i64> = None;
+    {
+        let mut by_id = ptr.write();
+        let lower = match *cursor {
+            None => Bound::Unbounded,
+            Some(id) => Bound::Excluded(id),
+        };
+        for (&tid, chain) in by_id.range_mut((lower, Bound::Unbounded)) {
+            let tomb = chain.latest().to_tombstone(schema_version);
+            chain.insert(tomb);
+            next_cursor = Some(tid);
+            processed += 1;
+            if processed >= RESET_CHUNK {
+                break;
+            }
+        }
+    }
+    *cursor = next_cursor;
+    processed >= RESET_CHUNK
+}
+
 // go: resetByIDBeforeFullLoad L2 (A3: chunked in-place chain tombstone update; same items as Go's batches)
 fn reset_by_id_before_full_load(ptr: &IdIndex, schema_version: i64) {
-    const RESET_CHUNK: usize = 256;
     let mut cursor: Option<i64> = None;
-    loop {
-        let mut processed = 0usize;
-        let mut next_cursor: Option<i64> = None;
-        {
-            let mut by_id = ptr.write();
-            let lower = match cursor {
-                None => Bound::Unbounded,
-                Some(id) => Bound::Excluded(id),
+    while reset_by_id_chunk(ptr, schema_version, &mut cursor) {}
+}
+
+// glue: advance one 256-entry write chunk of `reset_by_name_before_full_load`
+fn reset_by_name_chunk(
+    ptr: &NameIndex,
+    by_name_entries: &AtomicUsize,
+    schema_version: i64,
+    cursor: &mut Option<(Arc<str>, Arc<str>)>,
+) -> bool {
+    let mut processed = 0usize;
+    let mut added = 0usize;
+    let mut next_cursor: Option<(Arc<str>, Arc<str>)> = None;
+    {
+        let mut by_name = ptr.write();
+        let outer_lower = match cursor.as_ref() {
+            None => Bound::Unbounded,
+            Some((cur_db, _)) => Bound::Included(cur_db.as_ref()),
+        };
+        'outer: for (db_l, inner) in by_name.range_mut::<str, _>((outer_lower, Bound::Unbounded)) {
+            let inner_lower = match cursor.as_ref() {
+                Some((cur_db, cur_tbl)) if db_l.as_ref() == cur_db.as_ref() => {
+                    Bound::Excluded(cur_tbl.as_ref())
+                }
+                _ => Bound::Unbounded,
             };
-            for (&tid, chain) in by_id.range_mut((lower, Bound::Unbounded)) {
-                let tomb = chain.latest().to_tombstone(schema_version);
-                chain.insert(tomb);
-                next_cursor = Some(tid);
+            for (tbl_l, chain) in inner.range_mut::<str, _>((inner_lower, Bound::Unbounded)) {
+                // Preserve Go's exact `reset_pivots` casing selection when case-only renames
+                // exist in the same `(db_l, table_l)` chain: the last distinct
+                // `(db_name, table_name)` pivot in descending order wins the
+                // `(db_l, table_l, schema_version)` tombstone slot.
+                let mut last_pivot: Option<&CompactTableItem> = None;
+                for item in chain.as_slice().iter().rev() {
+                    if last_pivot.is_none_or(|p| !p.same_db_and_table_cistr(item)) {
+                        last_pivot = Some(item);
+                    }
+                }
+                if let Some(pivot) = last_pivot {
+                    let tomb = pivot.to_tombstone(schema_version);
+                    if chain.insert(tomb) {
+                        added += 1;
+                    }
+                }
+                next_cursor = Some((Arc::clone(db_l), Arc::clone(tbl_l)));
                 processed += 1;
                 if processed >= RESET_CHUNK {
-                    break;
+                    break 'outer;
                 }
             }
         }
-        if processed < RESET_CHUNK {
-            break;
+        if added > 0 {
+            by_name_entries.fetch_add(added, Ordering::Relaxed);
         }
-        cursor = next_cursor;
     }
+    *cursor = next_cursor;
+    processed >= RESET_CHUNK
 }
 
 // go: resetByNameBeforeFullLoad L2 (A3: chunked in-place two-level chain tombstone update; same items as Go's batches)
@@ -1588,63 +1736,33 @@ fn reset_by_name_before_full_load(
     by_name_entries: &AtomicUsize,
     schema_version: i64,
 ) {
-    const RESET_CHUNK: usize = 256;
     let mut cursor: Option<(Arc<str>, Arc<str>)> = None;
+    while reset_by_name_chunk(ptr, by_name_entries, schema_version, &mut cursor) {}
+}
+
+// glue: chunked write helper for auxiliary index resets (avoids 1 write lock per tombstone)
+fn btree_set_chunked<K: Ord, V>(
+    ptr: &Index<K, V>,
+    items: Vec<V>,
+    mut to_tomb: impl FnMut(V) -> (K, V),
+) {
+    let mut iter = items.into_iter();
     loop {
-        let mut processed = 0usize;
-        let mut added = 0usize;
-        let mut next_cursor: Option<(Arc<str>, Arc<str>)> = None;
-        {
-            let mut by_name = ptr.write();
-            let outer_lower = match &cursor {
-                None => Bound::Unbounded,
-                Some((cur_db, _)) => Bound::Included(cur_db.as_ref()),
-            };
-            'outer: for (db_l, inner) in
-                by_name.range_mut::<str, _>((outer_lower, Bound::Unbounded))
-            {
-                let inner_lower = match &cursor {
-                    Some((cur_db, cur_tbl)) if db_l.as_ref() == cur_db.as_ref() => {
-                        Bound::Excluded(cur_tbl.as_ref())
-                    }
-                    _ => Bound::Unbounded,
-                };
-                for (tbl_l, chain) in inner.range_mut::<str, _>((inner_lower, Bound::Unbounded)) {
-                    // Preserve Go's exact `reset_pivots` casing selection when case-only renames
-                    // exist in the same `(db_l, table_l)` chain: the last distinct
-                    // `(db_name, table_name)` pivot in descending order wins the
-                    // `(db_l, table_l, schema_version)` tombstone slot.
-                    let mut last_pivot: Option<&CompactTableItem> = None;
-                    for item in chain.as_slice().iter().rev() {
-                        if last_pivot.is_none_or(|p| !p.same_db_and_table_cistr(item)) {
-                            last_pivot = Some(item);
-                        }
-                    }
-                    if let Some(pivot) = last_pivot {
-                        let tomb = pivot.to_tombstone(schema_version);
-                        if chain.insert(tomb) {
-                            added += 1;
-                        }
-                    }
-                    next_cursor = Some((Arc::clone(db_l), Arc::clone(tbl_l)));
-                    processed += 1;
-                    if processed >= RESET_CHUNK {
-                        break 'outer;
-                    }
-                }
-            }
-            if added > 0 {
-                by_name_entries.fetch_add(added, Ordering::Relaxed);
-            }
+        let mut batch = Vec::with_capacity(RESET_CHUNK);
+        for item in iter.by_ref().take(RESET_CHUNK) {
+            batch.push(to_tomb(item));
         }
-        if processed < RESET_CHUNK {
+        if batch.is_empty() {
             break;
         }
-        cursor = next_cursor;
+        let mut m = ptr.write();
+        for (k, v) in batch {
+            m.insert(k, v);
+        }
     }
 }
 
-// go: resetTableInfoResidentBeforeFullLoad L2 (A3: collects the items, then writes)
+// go: resetTableInfoResidentBeforeFullLoad L2 (A3: collects the items, then writes in chunks)
 fn reset_table_info_resident_before_full_load(
     ptr: &Index<ResidentKey, TableInfoItem>,
     schema_version: i64,
@@ -1652,7 +1770,7 @@ fn reset_table_info_resident_before_full_load(
     let items = reset_pivots(&ptr.read(), |p, i| {
         p.db_name == i.db_name && p.table_id == i.table_id
     });
-    for item in items {
+    btree_set_chunked(ptr, items, |item| {
         let t = TableInfoItem {
             db_name: item.db_name,
             table_id: item.table_id,
@@ -1660,57 +1778,57 @@ fn reset_table_info_resident_before_full_load(
             table_info: None,
             tomb: true,
         };
-        btree_set(ptr, table_info_item_key(&t), t);
-    }
+        (table_info_item_key(&t), t)
+    });
 }
 
-// go: resetSchemaMapBeforeFullLoad L2 (A3: collects the items, then writes)
+// go: resetSchemaMapBeforeFullLoad L2 (A3: collects the items, then writes in chunks)
 fn reset_schema_map_before_full_load(ptr: &Index<SchemaKey, SchemaItem>, schema_version: i64) {
     let items = reset_pivots(&ptr.read(), |p, i| p.name() == i.name());
-    for item in items {
+    btree_set_chunked(ptr, items, |item| {
         let s = SchemaItem {
             db_info: item.db_info,
             schema_version,
             tomb: true,
         };
-        btree_set(ptr, schema_item_key(&s), s);
-    }
+        (schema_item_key(&s), s)
+    });
 }
 
-// go: resetSchemaID2NameBeforeFullLoad L2 (A3: collects the items, then writes)
+// go: resetSchemaID2NameBeforeFullLoad L2 (A3: collects the items, then writes in chunks)
 fn reset_schema_id2_name_before_full_load(ptr: &Index<IdKey, SchemaIDName>, schema_version: i64) {
     let items = reset_pivots(&ptr.read(), |p, i| p.id == i.id);
-    for item in items {
+    btree_set_chunked(ptr, items, |item| {
         let s = SchemaIDName {
             id: item.id,
             name: item.name,
             schema_version,
             tomb: true,
         };
-        btree_set(ptr, schema_id_name_key(&s), s);
-    }
+        (schema_id_name_key(&s), s)
+    });
 }
 
-// go: resetPID2TIDBeforeFullLoad L2 (A3: collects the items, then writes; same items as Go's batches)
+// go: resetPID2TIDBeforeFullLoad L2 (A3: collects the items, then writes in chunks; same items as Go's batches)
 fn reset_pid2_tid_before_full_load(ptr: &Index<IdKey, PartitionItem>, schema_version: i64) {
     let items = reset_pivots(&ptr.read(), |p, i| p.partition_id == i.partition_id);
-    for item in items {
+    btree_set_chunked(ptr, items, |item| {
         let p = PartitionItem {
             partition_id: item.partition_id,
             table_id: item.table_id,
             schema_version,
             tomb: true,
         };
-        btree_set(ptr, partition_item_key(&p), p);
-    }
+        (partition_item_key(&p), p)
+    });
 }
 
-// go: resetFKBeforeFullLoad L2 (A3: collects the items, then writes)
+// go: resetFKBeforeFullLoad L2 (A3: collects the items, then writes in chunks)
 fn reset_fk_before_full_load(ptr: &Index<FkKey, ReferredForeignKeyItem>, schema_version: i64) {
     let items = reset_pivots(&ptr.read(), |p, i| {
         p.db_name == i.db_name && p.table_name == i.table_name
     });
-    for item in items {
+    btree_set_chunked(ptr, items, |item| {
         let f = ReferredForeignKeyItem {
             db_name: item.db_name,
             table_name: item.table_name,
@@ -1718,8 +1836,8 @@ fn reset_fk_before_full_load(ptr: &Index<FkKey, ReferredForeignKeyItem>, schema_
             tomb: true,
             referred_fk_info: Vec::new(),
         };
-        btree_set(ptr, referred_foreign_key_item_key(&f), f);
-    }
+        (referred_foreign_key_item_key(&f), f)
+    });
 }
 
 // go: compareTableInfoItem L2 (A3: the order is the map key)
@@ -4976,5 +5094,235 @@ mod tests {
             );
             assert_eq!(uis.table_item_by_id(tid).unwrap().table_name, expected);
         }
+    }
+
+    /// Concurrent reader consistency stress test across chunked full reloads (follow-up from
+    /// #1442 review): a reader pinned at v1 repeatedly lists 3 DBs x 2,000 tables (20% mixed
+    /// case) and runs name/id point lookups while the writer executes 38 rounds of
+    /// `reset_before_full_load` + `add_name_only_batch`.
+    #[test]
+    fn s4_reader_pinned_during_chunked_reload() {
+        let data = new_data();
+        let mut next_id = 1000i64;
+        let mut all = Vec::new();
+        for db_idx in 0..3i64 {
+            let db_name = ci(&format!("DB_{db_idx}"));
+            let mut entries = BTreeMap::new();
+            for t in 0..2000 {
+                let tname = if t % 5 == 0 {
+                    format!("Mixed_{t:04}")
+                } else {
+                    format!("tbl_{t:04}")
+                };
+                entries.insert(tname, next_id);
+                next_id += 1;
+            }
+            data.add_name_only_batch(&db_name, db_idx + 1, 1, entries.clone());
+            let mut di = DBInfo {
+                id: db_idx + 1,
+                name: db_name.clone(),
+                ..Default::default()
+            };
+            di.table_name2_id = Some(entries.clone());
+            data.add_db(1, di);
+            all.push((db_name, db_idx + 1, entries));
+        }
+
+        let mut is_v1 = new_info_schema_v2(None, None, Arc::clone(&data));
+        Arc::make_mut(&mut is_v1.misc).schema_meta_version = 1;
+        let is_v1 = Arc::new(is_v1);
+        let base: Vec<Vec<(i64, String)>> = (0..3)
+            .map(|d| {
+                is_v1
+                    .schema_simple_table_infos(&ci(&format!("db_{d}")))
+                    .unwrap()
+                    .into_iter()
+                    .map(|t| (t.id, t.name.o))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(base[0].len(), 2000);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let is_v1 = Arc::clone(&is_v1);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let mut iters = 0u64;
+                while !done.load(Ordering::Relaxed) {
+                    for (d, expected) in base.iter().enumerate() {
+                        let got: Vec<(i64, String)> = is_v1
+                            .schema_simple_table_infos(&ci(&format!("db_{d}")))
+                            .unwrap()
+                            .into_iter()
+                            .map(|t| (t.id, t.name.o))
+                            .collect();
+                        assert_eq!(&got, expected, "v1 listing changed during reload");
+                        for (id, name) in expected.iter().step_by(97) {
+                            let it = is_v1
+                                .search_table_item_by_name(&format!("db_{d}"), &name.to_lowercase())
+                                .expect("by name vanished");
+                            assert_eq!(it.table_id, *id);
+                            assert!(is_v1.table_item_by_id(*id).is_some(), "by id vanished");
+                        }
+                    }
+                    iters += 1;
+                }
+                iters
+            })
+        };
+
+        for v in 2..40i64 {
+            data.reset_before_full_load(v);
+            for (db_name, db_id, entries) in &all {
+                data.add_name_only_batch(db_name, *db_id, v, entries.clone());
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        let iters = reader.join().expect("reader thread panicked");
+        assert!(iters > 0);
+
+        let mut is_new = new_info_schema_v2(None, None, Arc::clone(&data));
+        Arc::make_mut(&mut is_new.misc).schema_meta_version = 39;
+        assert_eq!(
+            is_new.schema_simple_table_infos(&ci("db_1")).unwrap().len(),
+            2000
+        );
+    }
+
+    /// Async counterpart to `s4_reader_pinned_during_chunked_reload`: verifies a reader pinned
+    /// at v1 observes zero drift during cooperative `reset_before_full_load_async` +
+    /// `add_name_only_batch_async` full reloads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s5_reader_pinned_during_async_chunked_reload() {
+        let data = new_data();
+        let mut next_id = 10_000i64;
+        let mut all = Vec::new();
+        for db_idx in 0..3i64 {
+            let db_name = ci(&format!("AsyncDB_{db_idx}"));
+            let mut entries = BTreeMap::new();
+            for t in 0..600 {
+                let tname = if t % 5 == 0 {
+                    format!("Mixed_{t:04}")
+                } else {
+                    format!("tbl_{t:04}")
+                };
+                entries.insert(tname, next_id);
+                next_id += 1;
+            }
+            data.add_name_only_batch_async(&db_name, db_idx + 1, 1, entries.clone())
+                .await;
+            data.add_db(
+                1,
+                DBInfo {
+                    id: db_idx + 1,
+                    name: db_name.clone(),
+                    ..Default::default()
+                },
+            );
+            all.push((db_name, db_idx + 1, entries));
+        }
+
+        let mut is_v1 = new_info_schema_v2(None, None, Arc::clone(&data));
+        Arc::make_mut(&mut is_v1.misc).schema_meta_version = 1;
+        let is_v1 = Arc::new(is_v1);
+        let base: Vec<Vec<(i64, String)>> = (0..3)
+            .map(|d| {
+                is_v1
+                    .schema_simple_table_infos(&ci(&format!("asyncdb_{d}")))
+                    .unwrap()
+                    .into_iter()
+                    .map(|t| (t.id, t.name.o))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(base[0].len(), 600);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let is_v1 = Arc::clone(&is_v1);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let mut iters = 0u64;
+                while !done.load(Ordering::Relaxed) {
+                    for (d, expected) in base.iter().enumerate() {
+                        let got: Vec<(i64, String)> = is_v1
+                            .schema_simple_table_infos(&ci(&format!("asyncdb_{d}")))
+                            .unwrap()
+                            .into_iter()
+                            .map(|t| (t.id, t.name.o))
+                            .collect();
+                        assert_eq!(&got, expected, "v1 listing changed during async reload");
+                        for (id, name) in expected.iter().step_by(53) {
+                            let it = is_v1
+                                .search_table_item_by_name(
+                                    &format!("asyncdb_{d}"),
+                                    &name.to_lowercase(),
+                                )
+                                .expect("by name vanished during async reload");
+                            assert_eq!(it.table_id, *id);
+                            assert!(is_v1.table_item_by_id(*id).is_some());
+                        }
+                    }
+                    iters += 1;
+                }
+                iters
+            })
+        };
+
+        for v in 2..16i64 {
+            data.reset_before_full_load_async(v).await;
+            for (db_name, db_id, entries) in &all {
+                data.add_name_only_batch_async(db_name, *db_id, v, entries.clone())
+                    .await;
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        let iters = reader.join().expect("async reload reader panicked");
+        assert!(iters > 0);
+    }
+
+    /// Regression test for #1442 review nit #2: `db_interner` must not grow unboundedly across
+    /// database drop/recreate or case-rename churn; dead `Weak<InternedDb>` entries and empty
+    /// buckets are pruned during `gc_old_version` and per-bucket `intern_db` inserts.
+    #[test]
+    fn s5_db_interner_reclaims_dropped_and_renamed_dbs() {
+        let data = new_data();
+
+        // 1. Recreate the same DB name with 50 distinct db_ids + alternating case spellings.
+        for i in 1..=50i64 {
+            let db_name = if i % 2 == 0 {
+                ci("ChurnDB")
+            } else {
+                ci("churndb")
+            };
+            data.add_name_only_batch(&db_name, i, i, vec![("t1".to_owned(), 1000 + i)]);
+        }
+        // GC up to version 50 removes versions 1..=49 and prunes all 49 dead InternedDb entries.
+        let (deleted, remaining) = data.gc_old_version(50);
+        assert_eq!(deleted, 49);
+        assert_eq!(remaining, 1);
+        {
+            let guard = data.db_interner.read();
+            assert_eq!(guard.len(), 1);
+            let bucket = guard.get("churndb").expect("surviving db bucket");
+            assert_eq!(bucket.len(), 1);
+            let live = bucket[0].upgrade().expect("latest InternedDb still live");
+            assert_eq!(live.id, 50);
+            assert_eq!(live.name.o, "ChurnDB");
+        }
+
+        // 2. Distinct transient DB names whose Arc<InternedDb> drops immediately once unreferenced
+        // must have their empty buckets removed from `db_interner` by `gc_old_version`.
+        for i in 0..200i64 {
+            let _ephemeral = data.intern_db(5000 + i, &ci(&format!("temp_db_{i}")));
+        }
+        assert_eq!(data.db_interner.read().len(), 201);
+        let _ = data.gc_old_version(50);
+        assert_eq!(
+            data.db_interner.read().len(),
+            1,
+            "empty db_interner buckets must be pruned on GC"
+        );
     }
 }
