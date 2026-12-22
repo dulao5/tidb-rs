@@ -24,7 +24,9 @@ use tidb_planner::core::memtable_predicate_extractor::{
     MetricSummaryTableExtractor, MetricTableExtractor,
 };
 use tidb_planner::util::misc::QueryTimeRange;
-use tidb_sessionctx::expropt::{RestrictedSqlOptions, SQLExecutorRef};
+use tidb_sessionctx::expropt::{
+    RestrictedSqlArg, RestrictedSqlOptions, SQLExecutorRef, format_restricted_sql,
+};
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_types::datum::{Datum, new_float64_datum, new_string_datum, new_time_datum};
 use tidb_types::fsp::MaxFsp;
@@ -337,7 +339,6 @@ impl MetricsSummaryRetriever {
         let opts = RestrictedSqlOptions {
             internal_request_source: Some(InternalTxnOthers),
             ignore_warning: false,
-            use_current_db: false,
         };
 
         // METRIC_TABLE_MAP is sorted by lowercase table name, matching Go `slices.Sort(tables)`.
@@ -345,7 +346,7 @@ impl MetricsSummaryRetriever {
             if !filter.enable(name) {
                 continue;
             }
-            let sql = if def.quantile > 0.0 {
+            let template = if def.quantile > 0.0 {
                 let qs: Vec<String> = if !self.extractor.quantiles.is_empty() {
                     self.extractor
                         .quantiles
@@ -356,23 +357,26 @@ impl MetricsSummaryRetriever {
                     vec!["0.99".to_owned()]
                 };
                 format!(
-                    "select sum(value),avg(value),min(value),max(value),quantile from `{}`.`{}` {} and quantile in ({}) group by quantile order by quantile",
-                    MetricSchemaName.l,
-                    name,
+                    "select sum(value),avg(value),min(value),max(value),quantile from %n.%n {} and quantile in ({}) group by quantile order by quantile",
                     condition,
                     qs.join(","),
                 )
             } else {
-                format!(
-                    "select sum(value),avg(value),min(value),max(value) from `{}`.`{}` {}",
-                    MetricSchemaName.l, name, condition,
-                )
+                format!("select sum(value),avg(value),min(value),max(value) from %n.%n {condition}")
             };
+            let args = [
+                RestrictedSqlArg::Str(&MetricSchemaName.l),
+                RestrictedSqlArg::Str(name),
+            ];
 
             let res = exec
-                .exec_restricted_sql_async(&sql, opts.clone())
+                .exec_restricted_sql_async(&template, &args, opts.clone())
                 .await
-                .map_err(|err| errors::new(format!("execute '{sql}' failed: {err}")))?;
+                .map_err(|err| {
+                    let rendered = format_restricted_sql(&template, &args)
+                        .unwrap_or_else(|_| template.clone());
+                    errors::new(format!("execute '{rendered}' failed: {err}"))
+                })?;
             for row in res.rows {
                 let quantile_datum = if def.quantile > 0.0 {
                     row.last()
@@ -451,7 +455,6 @@ impl MetricsSummaryByLabelRetriever {
         let opts = RestrictedSqlOptions {
             internal_request_source: Some(InternalTxnOthers),
             ignore_warning: false,
-            use_current_db: false,
         };
 
         for &(name, ref def) in METRIC_TABLE_MAP {
@@ -476,23 +479,27 @@ impl MetricsSummaryByLabelRetriever {
                     cond.push_str(" and quantile=0.99");
                 }
             }
-            let sql = if !cols.is_empty() {
+            let template = if !cols.is_empty() {
                 let joined = cols.join("`,`");
                 format!(
-                    "select sum(value),avg(value),min(value),max(value),`{joined}` from `{}`.`{}` {cond} group by `{joined}` order by `{joined}`",
-                    MetricSchemaName.l, name,
+                    "select sum(value),avg(value),min(value),max(value),`{joined}` from %n.%n {cond} group by `{joined}` order by `{joined}`"
                 )
             } else {
-                format!(
-                    "select sum(value),avg(value),min(value),max(value) from `{}`.`{}` {cond}",
-                    MetricSchemaName.l, name,
-                )
+                format!("select sum(value),avg(value),min(value),max(value) from %n.%n {cond}")
             };
+            let args = [
+                RestrictedSqlArg::Str(&MetricSchemaName.l),
+                RestrictedSqlArg::Str(name),
+            ];
 
             let res = exec
-                .exec_restricted_sql_async(&sql, opts.clone())
+                .exec_restricted_sql_async(&template, &args, opts.clone())
                 .await
-                .map_err(|err| errors::new(format!("execute '{sql}' failed: {err}")))?;
+                .map_err(|err| {
+                    let rendered = format_restricted_sql(&template, &args)
+                        .unwrap_or_else(|_| template.clone());
+                    errors::new(format!("execute '{rendered}' failed: {err}"))
+                })?;
 
             let non_instance_label_index =
                 usize::from(!def.labels.is_empty() && def.labels[0] == "instance");
@@ -540,9 +547,17 @@ impl MetricsSummaryByLabelRetriever {
     }
 }
 
-/// Reads a float64 from a materialized `Datum`, returning `0.0` for SQL `NULL` (matching Go
-/// `chunk.Row.GetFloat64`).
-// glue: Go chunk.Row.GetFloat64 helper on RestrictedSqlResult Datum
+/// Reads a float64 from a materialized `Datum`, returning `0.0` for SQL `NULL`.
+///
+/// Intentional determinism over Go's `chunk.Row.GetFloat64` on NULL slots: in Go
+/// `MetricsSummaryRetriever.retrieve` (`pkg/executor/metrics_reader.go:240-243`) and
+/// `MetricsSummaryByLabelRetriever.retrieve` (`:341-344`), `row.GetFloat64(col)` reads the
+/// uninitialized bytes left in `chunk.Column.elemBuf` whenever an aggregate (`sum`/`avg`/`min`/
+/// `max`) is SQL `NULL` (e.g. a label group whose samples are all `NaN -> NULL`), making Go's
+/// output non-deterministic across runs (and `0` is one of the values Go can emit). Returning
+/// `0.0` deterministically avoids reading uninitialized memory while staying within Go's valid
+/// output set.
+// glue: Go chunk.Row.GetFloat64 helper on RestrictedSqlResult Datum (deterministic 0.0 on NULL)
 fn datum_as_float64(d: &Datum) -> f64 {
     if d.is_null() { 0.0 } else { d.get_float64() }
 }
@@ -650,5 +665,92 @@ mod tests {
             err2.to_string().contains("PROCESS"),
             "expected PROCESS access denied, got: {err2}"
         );
+    }
+
+    #[tokio::test]
+    async fn metrics_summary_by_label_null_aggregates_return_deterministic_zero() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use tidb_sessionctx::expropt::{RestrictedSqlResult, SQLExecutor};
+
+        struct StubSqlExec {
+            seen_sqls: parking_lot::Mutex<Vec<String>>,
+        }
+        impl SQLExecutor for StubSqlExec {
+            fn exec_restricted_sql_async<'a>(
+                &'a self,
+                sql: &'a str,
+                args: &'a [RestrictedSqlArg<'a>],
+                _opts: RestrictedSqlOptions,
+            ) -> Pin<Box<dyn Future<Output = Result<RestrictedSqlResult, Error>> + Send + 'a>>
+            {
+                let rendered = format_restricted_sql(sql, args).unwrap();
+                self.seen_sqls.lock().push(rendered);
+                // Return one non-NULL row followed by a NULL-aggregate row (e.g. all-NaN group).
+                let rows = vec![
+                    vec![
+                        new_float64_datum(10.0),
+                        new_float64_datum(5.0),
+                        new_float64_datum(2.0),
+                        new_float64_datum(8.0),
+                        new_string_datum("127.0.0.1:10080".to_owned()),
+                        new_string_datum("get".to_owned()),
+                        new_float64_datum(0.99),
+                    ],
+                    vec![
+                        Datum::default(), // sum(value) = NULL
+                        Datum::default(), // avg(value) = NULL
+                        Datum::default(), // min(value) = NULL
+                        Datum::default(), // max(value) = NULL
+                        new_string_datum("127.0.0.1:10080".to_owned()),
+                        new_string_datum("empty_nan_cmd".to_owned()),
+                        new_float64_datum(0.99),
+                    ],
+                ];
+                Box::pin(async move {
+                    Ok(RestrictedSqlResult {
+                        columns: Vec::new(),
+                        rows,
+                        warnings: Vec::new(),
+                    })
+                })
+            }
+        }
+
+        let stub = Arc::new(StubSqlExec {
+            seen_sqls: parking_lot::Mutex::new(Vec::new()),
+        });
+        let mut ext = MetricSummaryTableExtractor::default();
+        ext.metrics_names
+            .insert("pd_client_cmd_duration".to_owned());
+        ext.quantiles = vec![0.99];
+        let mut r = MetricsSummaryByLabelRetriever::new(
+            ext,
+            QueryTimeRange::default(),
+            true,
+            Some(Arc::clone(&stub) as SQLExecutorRef),
+        );
+        let rows = r.retrieve(None).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        // Verified %n.%n parameterization rendered `metrics_schema`.`pd_client_cmd_duration`.
+        let sqls = stub.seen_sqls.lock();
+        assert_eq!(sqls.len(), 1);
+        assert!(
+            sqls[0].contains("from `metrics_schema`.`pd_client_cmd_duration`"),
+            "unexpected SQL: {}",
+            sqls[0]
+        );
+        // Row 0: non-NULL aggregates preserved.
+        assert_eq!(rows[0][4].get_float64(), 10.0);
+        assert_eq!(rows[0][5].get_float64(), 5.0);
+        assert_eq!(rows[0][6].get_float64(), 2.0);
+        assert_eq!(rows[0][7].get_float64(), 8.0);
+        // Row 1: NULL aggregates deterministically yield 0.0 (never stale residual values from row 0).
+        assert_eq!(rows[1][2].get_bytes(), b"empty_nan_cmd");
+        assert_eq!(rows[1][3].get_float64(), 0.99);
+        assert_eq!(rows[1][4].get_float64(), 0.0);
+        assert_eq!(rows[1][5].get_float64(), 0.0);
+        assert_eq!(rows[1][6].get_float64(), 0.0);
+        assert_eq!(rows[1][7].get_float64(), 0.0);
     }
 }

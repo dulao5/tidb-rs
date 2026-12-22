@@ -1,22 +1,37 @@
-//! Lightweight async Prometheus HTTP API v1 `/api/v1/query_range` client (`D12.15` Slice P3).
+//! Async Prometheus HTTP/HTTPS API v1 `/api/v1/query_range` client (`D12.15`).
 //!
 //! Mirrors `github.com/prometheus/client_golang/api/prometheus/v1` `QueryRange`:
 //! - Sends `POST <addr>/api/v1/query_range` with `Content-Type: application/x-www-form-urlencoded`
 //!   (`query`, `start`, `end`, `step`), falling back to `GET <addr>/api/v1/query_range?...` when
-//!   the server responds with HTTP `405 Method Not Allowed`.
+//!   the server responds with HTTP `405 Method Not Allowed` or `501 Not Implemented`.
+//! - Supports both `http://` and `https://` via `hyper::client::conn::http1` + `tokio-rustls`
+//!   using system CA roots only (matching Go `crypto/x509.SystemCertPool` / `net/http.DefaultTransport`,
+//!   with no bundled Mozilla/webpki root store), handles HTTP/1.1 `Content-Length` and chunked
+//!   framing without stalling on keep-alive proxies, and follows HTTP redirects (up to 10 hops,
+//!   matching Go `http.DefaultClient`).
 //! - Decodes Prometheus JSON matrix envelopes (`{"status":"success","data":{"resultType":"matrix",...}}`),
 //!   including `"NaN"`, `"+Inf"`, `"-Inf"`, and Prometheus API errors (`status == "error"` or non-2xx
 //!   HTTP status codes mapped to [`PromQueryError::Api`] so callers match Go `promv1.Error` formatting).
-//! - Built over `tokio::net::TcpStream` with zero extra crate dependencies.
 
 use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::header::{CONNECTION, CONTENT_TYPE, HOST, LOCATION};
+use hyper::{Method, Request};
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
 use serde::Deserialize;
 use tidb_base::gostd::strconv::format_float;
 use tidb_base::gostd::time as gotime;
 use tidb_base::{Error, errors};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+const MAX_REDIRECTS: usize = 10;
 
 /// Prometheus query range (`promv1.Range`).
 #[derive(Clone, Debug)]
@@ -106,20 +121,31 @@ pub fn url_query_escape(s: &str) -> String {
     out
 }
 
-/// Executes Prometheus HTTP API v1 `/api/v1/query_range` (`POST` first, falling back to `GET` on
-/// HTTP `405 Method Not Allowed`).
-// glue: Prometheus client_golang v1API.QueryRange (POST-first with 405 GET fallback)
+/// Executes Prometheus HTTP/HTTPS API v1 `/api/v1/query_range` (`POST` first, falling back to
+/// `GET` on HTTP `405 Method Not Allowed` or `501 Not Implemented`).
+// glue: Prometheus client_golang v1API.QueryRange (POST-first with 405/501 GET fallback)
 pub async fn query_range(
     prometheus_addr: &str,
     query: &str,
     range: &PromQueryRange,
     timeout: Duration,
 ) -> Result<PromValue, PromQueryError> {
-    let (host_port, base_path) = parse_http_base(prometheus_addr)?;
-    let path = if base_path == "/" {
+    query_range_with_tls(prometheus_addr, query, range, timeout, None).await
+}
+
+// glue: internal query_range entry allowing tests to inject a custom TLS root config
+async fn query_range_with_tls(
+    prometheus_addr: &str,
+    query: &str,
+    range: &PromQueryRange,
+    timeout: Duration,
+    tls_override: Option<Arc<rustls::ClientConfig>>,
+) -> Result<PromValue, PromQueryError> {
+    let base = parse_http_base(prometheus_addr)?;
+    let path = if base.path == "/" {
         "/api/v1/query_range".to_owned()
     } else {
-        format!("{}/api/v1/query_range", base_path.trim_end_matches('/'))
+        format!("{}/api/v1/query_range", base.path.trim_end_matches('/'))
     };
     let form = format!(
         "end={}&query={}&start={}&step={}",
@@ -130,16 +156,25 @@ pub async fn query_range(
     );
 
     let deadline = tokio::time::Instant::now() + timeout;
-    let post_req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
-        form.len()
-    );
-    let (mut status, mut body) =
-        send_http_request(&host_port, post_req.as_bytes(), deadline).await?;
+    let post_target = base.with_path_and_query(path.clone());
+    let (mut status, mut body) = send_with_redirects(
+        Method::POST,
+        post_target,
+        Some(Bytes::from(form.clone())),
+        deadline,
+        tls_override.as_ref(),
+    )
+    .await?;
     if status == 405 || status == 501 {
-        let get_req =
-            format!("GET {path}?{form} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
-        let fallback = send_http_request(&host_port, get_req.as_bytes(), deadline).await?;
+        let get_target = base.with_path_and_query(format!("{path}?{form}"));
+        let fallback = send_with_redirects(
+            Method::GET,
+            get_target,
+            None,
+            deadline,
+            tls_override.as_ref(),
+        )
+        .await?;
         status = fallback.0;
         body = fallback.1;
     }
@@ -147,8 +182,36 @@ pub async fn query_range(
     parse_prom_response(status, &body)
 }
 
-// glue: parse http://host:port[/prefix]
-fn parse_http_base(addr: &str) -> Result<(String, String), PromQueryError> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedPromUrl {
+    https: bool,
+    host_header: String,
+    connect_host: String,
+    port: u16,
+    path: String,
+}
+
+impl ParsedPromUrl {
+    // glue: clone parsed base URL with a new path+query
+    fn with_path_and_query(&self, path: String) -> Self {
+        Self {
+            https: self.https,
+            host_header: self.host_header.clone(),
+            connect_host: self.connect_host.clone(),
+            port: self.port,
+            path,
+        }
+    }
+
+    // glue: canonical URL string matching Go net/http url.Error formatting
+    fn full_url(&self) -> String {
+        let scheme = if self.https { "https" } else { "http" };
+        format!("{scheme}://{}{}", self.host_header, self.path)
+    }
+}
+
+// glue: parse http(s)://host[:port][/prefix]
+fn parse_http_base(addr: &str) -> Result<ParsedPromUrl, PromQueryError> {
     let trimmed = addr.trim();
     if trimmed
         .bytes()
@@ -158,120 +221,387 @@ fn parse_http_base(addr: &str) -> Result<(String, String), PromQueryError> {
             "invalid whitespace or control character in Prometheus address: {addr}"
         ))));
     }
-    let stripped = trimmed.strip_prefix("http://").ok_or_else(|| {
-        PromQueryError::Transport(errors::new(format!("unsupported URL scheme: {addr}")))
-    })?;
-    let (host_port, path) = match stripped.find('/') {
-        Some(idx) => (&stripped[..idx], &stripped[idx..]),
-        None => (stripped, "/"),
+    let (https, rest) = if let Some(s) = strip_ascii_prefix(trimmed, "https://") {
+        (true, s)
+    } else if let Some(s) = strip_ascii_prefix(trimmed, "http://") {
+        (false, s)
+    } else {
+        return Err(PromQueryError::Transport(errors::new(format!(
+            "unsupported URL scheme: {addr}"
+        ))));
     };
-    if host_port.is_empty()
-        || host_port.contains('?')
-        || host_port.contains('#')
-        || host_port.contains('@')
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty()
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
     {
         return Err(PromQueryError::Transport(errors::new(format!(
             "invalid host in Prometheus address: {addr}"
         ))));
     }
-    let clean_path = path.split(['?', '#']).next().unwrap_or("/");
-    Ok((host_port.to_owned(), clean_path.to_owned()))
-}
-
-// glue: single HTTP/1.1 request/response over tokio::net::TcpStream with overall deadline
-async fn send_http_request(
-    host_port: &str,
-    request_bytes: &[u8],
-    deadline: tokio::time::Instant,
-) -> Result<(u16, String), PromQueryError> {
-    let io_fut = async {
-        let mut stream = tokio::net::TcpStream::connect(host_port)
-            .await
-            .map_err(|e| PromQueryError::Transport(errors::new(e.to_string())))?;
-        stream
-            .write_all(request_bytes)
-            .await
-            .map_err(|e| PromQueryError::Transport(errors::new(e.to_string())))?;
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .await
-            .map_err(|e| PromQueryError::Transport(errors::new(e.to_string())))?;
-        parse_http_response(&raw)
-    };
-    tokio::time::timeout_at(deadline, io_fut)
-        .await
-        .map_err(|_| PromQueryError::Transport(errors::new("context deadline exceeded")))?
-}
-
-// glue: minimal HTTP/1.1 status + header + chunked body parser
-fn parse_http_response(raw: &[u8]) -> Result<(u16, String), PromQueryError> {
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| PromQueryError::Transport(errors::new("malformed HTTP response")))?;
-    let header_text = String::from_utf8_lossy(&raw[..header_end]);
-    let status_line = header_text.lines().next().unwrap_or("");
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| {
-            PromQueryError::Transport(errors::new(format!(
-                "invalid HTTP status line: {status_line}"
-            )))
-        })?;
-    let body_bytes = &raw[header_end + 4..];
-    let is_chunked = header_text.lines().skip(1).any(|line| {
-        if let Some((k, v)) = line.split_once(':') {
-            k.trim().eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-        } else {
-            false
-        }
-    });
-    let body = if is_chunked {
-        decode_chunked_body(body_bytes).map_err(PromQueryError::Transport)?
+    let (connect_host, port) = parse_host_port(authority, if https { 443 } else { 80 }, addr)?;
+    let clean_path = raw_path.split(['?', '#']).next().unwrap_or("/");
+    let path = if clean_path.is_empty() {
+        "/".to_owned()
     } else {
-        String::from_utf8_lossy(body_bytes).into_owned()
+        clean_path.to_owned()
     };
-    Ok((status_code, body))
+    Ok(ParsedPromUrl {
+        https,
+        host_header: authority.to_owned(),
+        connect_host,
+        port,
+        path,
+    })
 }
 
-// glue: minimal HTTP/1.1 chunked transfer-encoding decoder
-fn decode_chunked_body(mut input: &[u8]) -> Result<String, Error> {
-    let mut out = Vec::new();
-    let mut saw_terminator = false;
-    while !input.is_empty() {
-        let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
-            return Err(errors::new("truncated chunked HTTP size line"));
+// glue: case-insensitive ASCII prefix strip for URL scheme parsing
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+// glue: split IPv6/IPv4/hostname authority into (connect_host, port)
+fn parse_host_port(
+    authority: &str,
+    default_port: u16,
+    raw: &str,
+) -> Result<(String, u16), PromQueryError> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
+            return Err(PromQueryError::Transport(errors::new(format!(
+                "invalid IPv6 host in Prometheus address: {raw}"
+            ))));
         };
-        let size_line = std::str::from_utf8(&input[..crlf])
-            .map_err(|e| errors::new(e.to_string()))?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        if size_line.is_empty() || !size_line.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(errors::new(format!("invalid chunk size: {size_line}")));
+        let host = &after_open[..close];
+        if host.is_empty() {
+            return Err(PromQueryError::Transport(errors::new(format!(
+                "empty host in Prometheus address: {raw}"
+            ))));
         }
-        let size = usize::from_str_radix(size_line, 16)
-            .map_err(|e| errors::new(format!("invalid chunk size: {e}")))?;
-        input = &input[crlf + 2..];
-        if size == 0 {
-            saw_terminator = true;
+        let tail = &after_open[close + 1..];
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            port_str.parse::<u16>().map_err(|_| {
+                PromQueryError::Transport(errors::new(format!(
+                    "invalid port in Prometheus address: {raw}"
+                )))
+            })?
+        } else {
+            return Err(PromQueryError::Transport(errors::new(format!(
+                "invalid host in Prometheus address: {raw}"
+            ))));
+        };
+        return Ok((host.to_owned(), port));
+    }
+
+    match authority.rsplit_once(':') {
+        Some((host, port_str)) if !host.is_empty() => {
+            let port = port_str.parse::<u16>().map_err(|_| {
+                PromQueryError::Transport(errors::new(format!(
+                    "invalid port in Prometheus address: {raw}"
+                )))
+            })?;
+            Ok((host.to_owned(), port))
+        }
+        Some(_) => Err(PromQueryError::Transport(errors::new(format!(
+            "empty host in Prometheus address: {raw}"
+        )))),
+        None => Ok((authority.to_owned(), default_port)),
+    }
+}
+
+// glue: resolve HTTP Location header against the current target URL (absolute or relative)
+fn resolve_redirect_url(
+    current: &ParsedPromUrl,
+    location: &str,
+) -> Result<ParsedPromUrl, PromQueryError> {
+    let loc = location.trim();
+    if strip_ascii_prefix(loc, "http://").is_some() || strip_ascii_prefix(loc, "https://").is_some()
+    {
+        // Preserve query string for redirect targets.
+        let without_fragment = loc.split('#').next().unwrap_or(loc);
+        let (base_part, query_part) = match without_fragment.find('?') {
+            Some(i) => (&without_fragment[..i], Some(&without_fragment[i..])),
+            None => (without_fragment, None),
+        };
+        let mut parsed = parse_http_base(base_part)?;
+        if let Some(q) = query_part {
+            parsed.path.push_str(q);
+        }
+        return Ok(parsed);
+    }
+    let without_fragment = loc.split('#').next().unwrap_or(loc);
+    let new_path = if without_fragment.starts_with('/') {
+        without_fragment.to_owned()
+    } else if without_fragment.starts_with('?') {
+        let base_only = current.path.split('?').next().unwrap_or("/");
+        format!("{base_only}{without_fragment}")
+    } else {
+        let base_dir = current
+            .path
+            .split('?')
+            .next()
+            .unwrap_or("/")
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .unwrap_or("");
+        format!("{base_dir}/{without_fragment}")
+    };
+    Ok(current.with_path_and_query(new_path))
+}
+
+// glue: Go net/http url.Error method capitalization ("Post" / "Get")
+fn format_transport_error(
+    method: &Method,
+    url: &str,
+    cause: impl std::fmt::Display,
+) -> PromQueryError {
+    let verb = match *method {
+        Method::POST => "Post",
+        Method::GET => "Get",
+        _ => method.as_str(),
+    };
+    PromQueryError::Transport(errors::new(format!("{verb} \"{url}\": {cause}")))
+}
+
+// glue: shared rustls ClientConfig trusting system CA roots only (Go crypto/x509 SystemCertPool parity)
+fn default_tls_config() -> Result<Arc<rustls::ClientConfig>, Error> {
+    static TLS_CFG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    let res = TLS_CFG.get_or_init(|| build_tls_config(None).map_err(|e| e.to_string()));
+    res.as_ref()
+        .map(Arc::clone)
+        .map_err(|e| errors::new(e.clone()))
+}
+
+// glue: load system CA certificates matching Go crypto/x509/root_unix.go + root_linux.go
+fn load_system_ca_roots(roots: &mut rustls::RootCertStore) {
+    // 1. Cert file: $SSL_CERT_FILE overrides the default file list (Go root_unix.go).
+    let cert_files: Vec<std::path::PathBuf> = match std::env::var("SSL_CERT_FILE") {
+        Ok(env_path) if !env_path.is_empty() => vec![std::path::PathBuf::from(env_path)],
+        _ => [
+            "/etc/ssl/certs/ca-certificates.crt", // Debian/Ubuntu/Gentoo etc.
+            "/etc/pki/tls/certs/ca-bundle.crt",   // Fedora/RHEL 6
+            "/etc/ssl/ca-bundle.pem",             // OpenSUSE
+            "/etc/pki/tls/cacert.pem",            // OpenELEC
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // CentOS/RHEL 7
+            "/etc/ssl/cert.pem",                  // Alpine / macOS
+        ]
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect(),
+    };
+    for path in cert_files {
+        if let Ok(bytes) = std::fs::read(&path) {
+            let mut cursor = Cursor::new(bytes);
+            for cert in rustls_pemfile::certs(&mut cursor).flatten() {
+                let _ = roots.add(cert);
+            }
             break;
         }
-        if input.len() < size + 2 || &input[size..size + 2] != b"\r\n" {
-            return Err(errors::new("truncated chunked HTTP body"));
+    }
+
+    // 2. Cert directories: $SSL_CERT_DIR (colon-separated) overrides the default dir list.
+    let cert_dirs: Vec<std::path::PathBuf> = match std::env::var("SSL_CERT_DIR") {
+        Ok(env_dirs) if !env_dirs.is_empty() => std::env::split_paths(&env_dirs).collect(),
+        _ => [
+            "/etc/ssl/certs",
+            "/etc/pki/tls/certs",
+            "/system/etc/security/cacerts",
+        ]
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect(),
+    };
+    for dir in cert_dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&path) {
+                let mut cursor = Cursor::new(bytes);
+                for cert in rustls_pemfile::certs(&mut cursor).flatten() {
+                    let _ = roots.add(cert);
+                }
+            }
         }
-        out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
     }
-    if !saw_terminator {
-        return Err(errors::new("missing terminating 0 chunk in HTTP body"));
+}
+
+// glue: construct rustls ClientConfig from system CA roots only (or explicit test PEM)
+fn build_tls_config(extra_ca_pem: Option<&[u8]>) -> Result<Arc<rustls::ClientConfig>, Error> {
+    let mut roots = rustls::RootCertStore::empty();
+    load_system_ca_roots(&mut roots);
+
+    if let Some(pem) = extra_ca_pem {
+        let mut cursor = Cursor::new(pem);
+        let certs: Vec<_> = rustls_pemfile::certs(&mut cursor)
+            .collect::<Result<_, _>>()
+            .map_err(|e| errors::new(format!("invalid CA PEM: {e}")))?;
+        let (added, _) = roots.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err(errors::new("no valid CA certificates in provided PEM"));
+        }
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| errors::new(format!("configure TLS versions: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
+// glue: execute HTTP/1.1 request via hyper + optional TLS, following up to MAX_REDIRECTS
+async fn send_with_redirects(
+    mut method: Method,
+    mut target: ParsedPromUrl,
+    mut body: Option<Bytes>,
+    deadline: tokio::time::Instant,
+    tls_override: Option<&Arc<rustls::ClientConfig>>,
+) -> Result<(u16, String), PromQueryError> {
+    for hop in 0..=MAX_REDIRECTS {
+        let (status, location, resp_body) =
+            send_single_http_request(&method, &target, body.clone(), deadline, tls_override)
+                .await?;
+        let is_redirect = matches!(status, 301..=303 | 307 | 308);
+        if !is_redirect {
+            return Ok((status, resp_body));
+        }
+        let Some(loc) = location else {
+            return Ok((status, resp_body));
+        };
+        if hop == MAX_REDIRECTS {
+            return Err(format_transport_error(
+                &method,
+                &target.full_url(),
+                format!("stopped after {MAX_REDIRECTS} redirects"),
+            ));
+        }
+        target = resolve_redirect_url(&target, &loc)?;
+        if matches!(status, 301..=303) {
+            method = Method::GET;
+            body = None;
+        }
+    }
+    unreachable!("redirect loop always returns within MAX_REDIRECTS")
+}
+
+// glue: single HTTP/1.1 request/response over hyper::client::conn::http1 + optional tokio-rustls
+async fn send_single_http_request(
+    method: &Method,
+    target: &ParsedPromUrl,
+    body: Option<Bytes>,
+    deadline: tokio::time::Instant,
+    tls_override: Option<&Arc<rustls::ClientConfig>>,
+) -> Result<(u16, Option<String>, String), PromQueryError> {
+    let url_str = target.full_url();
+    let io_fut = async {
+        let stream = TcpStream::connect((target.connect_host.as_str(), target.port))
+            .await
+            .map_err(|e| format_transport_error(method, &url_str, e))?;
+        let _ = stream.set_nodelay(true);
+
+        let mut req_builder = Request::builder()
+            .method(method.clone())
+            .uri(&target.path)
+            .header(HOST, &target.host_header)
+            .header(CONNECTION, "close");
+        if method == Method::POST {
+            req_builder = req_builder.header(CONTENT_TYPE, "application/x-www-form-urlencoded");
+        }
+        let req = req_builder
+            .body(Full::new(body.unwrap_or_default()))
+            .map_err(|e| format_transport_error(method, &url_str, e))?;
+
+        let resp = if target.https {
+            let tls_cfg = match tls_override {
+                Some(cfg) => Arc::clone(cfg),
+                None => {
+                    default_tls_config().map_err(|e| format_transport_error(method, &url_str, e))?
+                }
+            };
+            let server_name = ServerName::try_from(target.connect_host.clone()).map_err(|e| {
+                format_transport_error(method, &url_str, format!("invalid TLS server name: {e}"))
+            })?;
+            let tls_stream = TlsConnector::from(tls_cfg)
+                .connect(server_name, stream)
+                .await
+                .map_err(|e| format_transport_error(method, &url_str, e))?;
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
+                    .await
+                    .map_err(|e| format_transport_error(method, &url_str, e))?;
+            let driver = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let resp = sender
+                .send_request(req)
+                .await
+                .map_err(|e| format_transport_error(method, &url_str, e))?;
+            let status = resp.status().as_u16();
+            let location = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let collected = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| format_transport_error(method, &url_str, e))?;
+            driver.abort();
+            (status, location, collected.to_bytes())
+        } else {
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .map_err(|e| format_transport_error(method, &url_str, e))?;
+            let driver = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let resp = sender
+                .send_request(req)
+                .await
+                .map_err(|e| format_transport_error(method, &url_str, e))?;
+            let status = resp.status().as_u16();
+            let location = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let collected = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| format_transport_error(method, &url_str, e))?;
+            driver.abort();
+            (status, location, collected.to_bytes())
+        };
+
+        let (status, location, raw_body) = resp;
+        Ok((
+            status,
+            location,
+            String::from_utf8_lossy(&raw_body).into_owned(),
+        ))
+    };
+
+    tokio::time::timeout_at(deadline, io_fut)
+        .await
+        .map_err(|_| format_transport_error(method, &url_str, "context deadline exceeded"))?
 }
 
 #[derive(Deserialize)]
@@ -389,6 +719,7 @@ fn parse_prom_sample_value(s: &str) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     async fn spawn_mock_prom(
@@ -396,13 +727,13 @@ mod tests {
     ) -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("http://{}", listener.local_addr().unwrap());
-        let handler = std::sync::Arc::new(handler);
+        let handler = Arc::new(handler);
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
-                let handler = std::sync::Arc::clone(&handler);
+                let handler = Arc::clone(&handler);
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -418,8 +749,8 @@ mod tests {
 
     #[tokio::test]
     async fn query_range_post_first_and_decodes_matrix_nan_and_inf() {
-        let seen_req = std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
-        let seen_c = std::sync::Arc::clone(&seen_req);
+        let seen_req = Arc::new(parking_lot::Mutex::new(String::new()));
+        let seen_c = Arc::clone(&seen_req);
         let (addr, server) = spawn_mock_prom(move |req| {
             *seen_c.lock() = req;
             let body = r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"instance":"127.0.0.1:10080","type":"Select"},"values":[[1700000000,"1.5"],[1700000060.25,"NaN"],[1700000120,"+Inf"]]}]}}"#;
@@ -480,8 +811,8 @@ mod tests {
 
     #[tokio::test]
     async fn query_range_falls_back_to_get_on_405_and_handles_chunked_and_api_errors() {
-        let methods = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
-        let methods_c = std::sync::Arc::clone(&methods);
+        let methods = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let methods_c = Arc::clone(&methods);
         let (addr, server) = spawn_mock_prom(move |req| {
             let method = req.split_whitespace().next().unwrap_or("").to_owned();
             methods_c.lock().push(method.clone());
@@ -525,9 +856,121 @@ mod tests {
             other => panic!("expected Api error, got {other:?}"),
         }
 
-        // Strict URL & chunked body validation.
+        // URL validation rejects control characters and unsupported schemes.
         assert!(parse_http_base("http://127.0.0.1:9090\r\nX-Inject: 1").is_err());
-        assert!(decode_chunked_body(b"4\r\nabcd\r\n").is_err());
-        assert!(decode_chunked_body(b"+4\r\nabcd\r\n0\r\n\r\n").is_err());
+        assert!(parse_http_base("ftp://127.0.0.1:9090").is_err());
+        let parsed_https = parse_http_base("https://prom.example.com/sub").unwrap();
+        assert!(parsed_https.https);
+        assert_eq!(parsed_https.connect_host, "prom.example.com");
+        assert_eq!(parsed_https.port, 443);
+        assert_eq!(parsed_https.path, "/sub");
+    }
+
+    #[tokio::test]
+    async fn query_range_supports_https_tls_keepalive_and_redirects() {
+        // 1. Real HTTPS TLS server (rcgen + tokio-rustls) with keep-alive socket that stays open.
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.signing_key.serialize_pem();
+        let cert_der = rustls_pemfile::certs(&mut Cursor::new(cert_pem.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key_der = rustls_pemfile::private_key(&mut Cursor::new(key_pem.as_bytes()))
+            .unwrap()
+            .unwrap();
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(cert_der, key_der)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let https_addr = format!("https://{}", listener.local_addr().unwrap());
+        let tls_server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(sock).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = tls.read(&mut buf).await;
+            let body = r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"instance":"tls-node"},"values":[[1700000000,"9.5"]]}]}}"#;
+            // Deliberately keep-alive (no close) to prove hyper returns as soon as Content-Length is read.
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tls.write_all(resp.as_bytes()).await;
+            let _ = tls.flush().await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let range = PromQueryRange {
+            start: gotime::unix(1_700_000_000, 0),
+            end: gotime::unix(1_700_000_060, 0),
+            step: Duration::from_secs(60),
+        };
+        let client_tls = build_tls_config(Some(cert_pem.as_bytes())).unwrap();
+        let started = tokio::time::Instant::now();
+        let val = query_range_with_tls(
+            &https_addr,
+            "up",
+            &range,
+            Duration::from_secs(5),
+            Some(client_tls),
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "keep-alive response must not wait for EOF/timeout"
+        );
+        let PromValue::Matrix(streams) = val else {
+            panic!("expected matrix");
+        };
+        assert_eq!(streams[0].values[0].value, 9.5);
+        tls_server.abort();
+
+        // 2. HTTP 307 redirect preserves POST and reaches target.
+        let (final_addr, final_srv) = spawn_mock_prom(|req| {
+            assert!(req.starts_with("POST /api/v1/query_range HTTP/1.1\r\n"), "{req}");
+            let body = r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[1700000000,"7"]]}]}}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+        let redirect_target = format!("{final_addr}/api/v1/query_range");
+        let (redir_addr, redir_srv) = spawn_mock_prom(move |_| {
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {redirect_target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        })
+        .await;
+        let val = query_range(&redir_addr, "up", &range, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let PromValue::Matrix(streams) = val else {
+            panic!("expected matrix");
+        };
+        assert_eq!(streams[0].values[0].value, 7.0);
+        redir_srv.abort();
+        final_srv.abort();
+
+        // 3. Unreachable https:// endpoint returns Go-style `Post "https://...": ...` transport error
+        //    rather than `unsupported URL scheme`.
+        let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = format!("https://{}", unused.local_addr().unwrap());
+        drop(unused);
+        let err = query_range(&dead_addr, "up", &range, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with(&format!("Post \"{dead_addr}/api/v1/query_range\": ")),
+            "expected Go-style Post URL transport error, got: {msg}"
+        );
     }
 }
