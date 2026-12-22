@@ -179,6 +179,7 @@ impl Drop for RpcTraceSpanCollector {
     }
 }
 
+// glue: saturating SystemTime + Duration helper for synthetic RPC span end timestamps
 fn add_duration(start: SystemTime, dur: Duration) -> SystemTime {
     start.checked_add(dur).unwrap_or(start)
 }
