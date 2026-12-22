@@ -309,12 +309,31 @@ pub fn clean_go_url_path(p: &str) -> String {
     out
 }
 
-/// Percent-escapes bytes that Go `url.URL.String()` / `http.Redirect` (`hexEscapeNonASCII`)
-/// escapes in a `Location` path.
+/// Percent-escapes bytes matching Go `net/url.shouldEscape(c, encodePath)` (`net/url/url.go:108-144`)
+/// as invoked by `url.URL.String()` in `http.ServeMux` and `gorilla/mux` 301 redirects.
+///
+/// Only `A-Za-z0-9-_.~$&+,/:;=@` remain unescaped; everything else (including `%`, `(`, `)`, space,
+/// `?`, `#`, non-ASCII) is `%XX`-encoded (matching Go's `%25` re-escaping of already-escaped paths).
 fn escape_redirect_path(p: &str) -> String {
     let mut out = String::with_capacity(p.len());
     for b in p.bytes() {
-        if (0x21..0x7f).contains(&b) && !matches!(b, b'%' | b'?' | b'#' | b'"' | b'<' | b'>') {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_'
+                    | b'.'
+                    | b'~'
+                    | b'$'
+                    | b'&'
+                    | b'+'
+                    | b','
+                    | b'/'
+                    | b':'
+                    | b';'
+                    | b'='
+                    | b'@'
+            );
+        if keep {
             out.push(b as char);
         } else {
             out.push('%');
@@ -368,7 +387,7 @@ pub fn canonical_path_redirect(
 
     let cleaned_raw = clean_go_url_path(raw_path);
     if cleaned_raw != raw_path {
-        let mut location = cleaned_raw;
+        let mut location = escape_redirect_path(&cleaned_raw);
         if let Some(q) = query
             && !q.is_empty()
         {
@@ -705,6 +724,23 @@ mod tests {
         assert_eq!(r3.header("Location"), Some("/optimize_trace/x"));
         assert_eq!(r3.header(HEADER_CONTENT_TYPE), None);
         assert!(r3.body.is_empty());
+
+        // Go url.URL.String() re-escapes using encodePath (including `%` -> `%25` and `()` -> `%28`/`%29`).
+        let r_pct = canonical_path_redirect("GET", "//t%20x", None).unwrap();
+        assert_eq!(r_pct.status, 301);
+        assert_eq!(r_pct.header("Location"), Some("/t%2520x"));
+        assert_eq!(
+            r_pct.body_str(),
+            "<a href=\"/t%2520x\">Moved Permanently</a>.\n\n"
+        );
+
+        let r_paren = canonical_path_redirect("GET", "//t(x)", None).unwrap();
+        assert_eq!(r_paren.status, 301);
+        assert_eq!(r_paren.header("Location"), Some("/t%28x%29"));
+        assert_eq!(
+            r_paren.body_str(),
+            "<a href=\"/t%28x%29\">Moved Permanently</a>.\n\n"
+        );
 
         // POST -> 301 + Location + no Content-Type + empty body.
         let r_post = canonical_path_redirect("POST", "//upgrade/show", None).unwrap();

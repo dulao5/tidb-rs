@@ -584,6 +584,8 @@ def run_s1a(
         ("301 GET //info/all", "GET", "//info/all"),
         ("301 GET /status/../status?a=1&b=2", "GET", "/status/../status?a=1&b=2"),
         ("301 GET /optimize_trace/dump/..%2Fx", "GET", "/optimize_trace/dump/..%2Fx"),
+        ("301 GET //t%20x", "GET", "//t%20x"),
+        ("301 GET //t(x)", "GET", "//t(x)"),
         ("301 POST //upgrade/show", "POST", "//upgrade/show"),
     ):
         errs.extend(run_diff_case(go_url, rs_url, label, method, path))
