@@ -4948,6 +4948,7 @@ version = "0.0.0"
 dependencies = [
  "arc-swap 1.9.3",
  "async-trait",
+ "backtrace",
  "base64 0.22.1",
  "bytes",
  "flate2",

@@ -189,8 +189,20 @@ fn build_heap_profiler() -> Option<tidb_server::http_status::HeapProfilerFn> {
                 if !prof_ctl.activated() {
                     return tidb_server::http_status::HeapProfileOutcome::InactiveAtRuntime;
                 }
-                match prof_ctl.dump_pprof() {
-                    Ok(bytes) => tidb_server::http_status::HeapProfileOutcome::Ok(bytes),
+                let dump_res = prof_ctl.dump_pprof();
+                drop(prof_ctl);
+                tidb_server::http_status::pprof_http::clear_symbol_cache_if_cpu_idle();
+                match dump_res {
+                    Ok(bytes) => {
+                        match tidb_server::http_status::pprof_http::strip_heap_allocator_frames(
+                            &bytes,
+                        ) {
+                            Ok(cleaned) => {
+                                tidb_server::http_status::HeapProfileOutcome::Ok(cleaned)
+                            }
+                            Err(err) => tidb_server::http_status::HeapProfileOutcome::Error(err),
+                        }
+                    }
                     Err(err) => {
                         tidb_server::http_status::HeapProfileOutcome::Error(err.to_string())
                     }

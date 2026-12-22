@@ -71,6 +71,7 @@ x509-parser = "0.18"
 zstd = "0.13"
 
 [target.'cfg(unix)'.dependencies]
+backtrace = "0.3"
 pprof = { version = "0.15", features = ["prost-codec"] }
 
 [dev-dependencies]

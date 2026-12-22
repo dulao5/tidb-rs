@@ -66,10 +66,11 @@ pub type HeapProfilerFn =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = HeapProfileOutcome> + Send>> + Send + Sync>;
 
 /// Go `serveError` (`pkg/server/http_status.go:80-87`): sets `Content-Type: text/plain; charset=utf-8`,
-/// `X-Go-Pprof: 1`, omits `Content-Disposition`, and writes `txt + "\n"`.
+/// `X-Content-Type-Options: nosniff`, `X-Go-Pprof: 1`, omits `Content-Disposition`, and writes `txt + "\n"`.
 // go: serveError L1
 pub fn serve_error(status: u16, txt: &str) -> HttpResponse {
     let mut resp = HttpResponse::with_text(status, CONTENT_TYPE_TEXT, format!("{txt}\n"));
+    resp.set_header("X-Content-Type-Options", "nosniff");
     resp.set_header("X-Go-Pprof", "1");
     resp
 }
@@ -137,6 +138,7 @@ async fn handle_heap_profile(req: &HttpRequest<'_>, ctx: &HttpStatusContext) -> 
         HeapProfileOutcome::Ok(gzipped_pprof) => {
             let mut resp = HttpResponse::with_bytes(200, CONTENT_TYPE_OCTET_STREAM, gzipped_pprof);
             resp.set_header("X-Content-Type-Options", "nosniff");
+            resp.set_header("Content-Disposition", "attachment; filename=\"heap\"");
             resp
         }
         HeapProfileOutcome::NotEnabledInBuild => {
@@ -176,24 +178,61 @@ async fn handle_cpu_profile(req: &HttpRequest<'_>) -> HttpResponse {
     }
 }
 
+/// Clears `backtrace-rs`'s global DWARF symbolization cache if the shared CPU profiler is not
+/// currently running, so one-shot `/debug/pprof/heap` dumps do not pin ~270 MB of DWARF state
+/// in memory indefinitely.
+#[cfg(unix)]
+pub fn clear_symbol_cache_if_cpu_idle() {
+    if !unix_cpu::GLOBAL_CPU_PROFILER.is_running() {
+        backtrace::clear_symbol_cache();
+    }
+}
+
+#[cfg(not(unix))]
+pub fn clear_symbol_cache_if_cpu_idle() {}
+
+/// Strips jemalloc and Rust global-allocator prefix frames from a gzipped heap pprof payload so
+/// `go tool pprof -top` attributes flat/self space to the allocating callers (matching Go's
+/// `runtime.mallocgc` frame trimming).
+#[cfg(unix)]
+pub fn strip_heap_allocator_frames(gzipped_pprof: &[u8]) -> Result<Vec<u8>, String> {
+    unix_cpu::strip_heap_allocator_frames_gzipped(gzipped_pprof)
+}
+
+#[cfg(not(unix))]
+pub fn strip_heap_allocator_frames(gzipped_pprof: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(gzipped_pprof.to_vec())
+}
+
 #[cfg(unix)]
 mod unix_cpu {
     use std::collections::HashMap;
-    use std::io::Write as _;
+    use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Condvar, LazyLock, Mutex};
     use std::time::Duration;
 
     use flate2::Compression;
+    use flate2::read::GzDecoder;
     use flate2::write::GzEncoder;
     use pprof::protos;
     use pprof::protos::Message as _;
     use tokio::sync::mpsc;
 
     const CPU_SAMPLE_FREQUENCY_HZ: i32 = 100;
-    const CPU_SAMPLE_BLOCKLIST: &[&str] = &["libc", "libgcc", "pthread", "vdso", "_rjem_"];
+    // pprof-rs matches loaded shared-object names (jemalloc is statically linked, while libgcc /
+    // libc guard against unwinding inside jemalloc's `_Unwind_Backtrace`).
+    const CPU_SAMPLE_BLOCKLIST: &[&str] = &["libc", "libgcc", "pthread", "vdso"];
     const ROUND_DURATION: Duration = Duration::from_secs(1);
 
     type RoundMessage = Result<Arc<protos::Profile>, String>;
+
+    struct ClearSymbolCacheOnExit;
+
+    impl Drop for ClearSymbolCacheOnExit {
+        fn drop(&mut self) {
+            backtrace::clear_symbol_cache();
+        }
+    }
 
     struct ProfilerState {
         next_id: u64,
@@ -211,9 +250,11 @@ mod unix_cpu {
     ///
     /// While one or more HTTP consumers are registered, a single background OS thread runs 1-second
     /// `pprof` sampling rounds at 100 Hz, converts each round into a `Send + Sync`
-    /// `pprof::protos::Profile`, and fans it out to every consumer. When the last consumer
-    /// unregisters (including via `Drop` on client disconnect), the sampler stops cleanly so
-    /// `SIGPROF` never leaks.
+    /// `pprof::protos::Profile`, and fans it out to every consumer. Each consumer folds rounds
+    /// incrementally into a [`ProfileAccumulator`] so memory is bounded by distinct stacks rather
+    /// than profile duration. When the last consumer unregisters (including via `Drop` on client
+    /// disconnect), the sampler stops cleanly and releases `backtrace-rs`'s global DWARF symbol
+    /// cache.
     pub(super) struct ParallelCpuProfiler {
         shared: Arc<ProfilerShared>,
     }
@@ -253,7 +294,7 @@ mod unix_cpu {
         }
 
         fn subscribe(&self) -> Result<CpuProfileSubscription, String> {
-            let (tx, rx) = mpsc::channel(64);
+            let (tx, rx) = mpsc::channel(4);
             let mut guard = self
                 .shared
                 .state
@@ -286,34 +327,39 @@ mod unix_cpu {
         pub(super) async fn collect_gzipped_pprof(&self, seconds: u64) -> Result<Vec<u8>, String> {
             let rounds_needed = seconds.max(1);
             let mut sub = self.subscribe()?;
-            let mut rounds = Vec::with_capacity(rounds_needed.min(1024) as usize);
+            let mut acc = ProfileAccumulator::new();
 
             for _ in 0..rounds_needed {
                 let Some(round_res) = sub.rx.recv().await else {
                     return Err("cpu profiler stopped unexpectedly".to_owned());
                 };
-                rounds.push(round_res?);
+                let round = round_res?;
+                acc.merge_round(&round);
+                drop(round);
             }
 
-            // Unregister immediately before merging/gzipping so the sampler can stop if we were
-            // the last active consumer.
+            // Unregister immediately before finalizing/gzipping so the sampler can stop and clear
+            // the DWARF symbol cache if we were the last active consumer.
             drop(sub);
 
             tokio::task::spawn_blocking(move || {
-                let merged = merge_pprof_profiles(&rounds)?;
+                let merged = acc.into_profile()?;
                 encode_profile_gzipped(&merged)
             })
             .await
             .map_err(|e| format!("cpu profile encode task failed: {e}"))?
         }
 
-        #[cfg(test)]
         pub(super) fn is_running(&self) -> bool {
             self.shared.state.lock().map(|g| g.running).unwrap_or(false)
         }
     }
 
     fn sampler_loop(shared: Arc<ProfilerShared>) {
+        // Release backtrace-rs's global DWARF symbolization cache (~270 MB on release binaries)
+        // on every exit path once the last consumer is gone.
+        let _clear_cache = ClearSymbolCacheOnExit;
+
         loop {
             {
                 let Ok(mut guard) = shared.state.lock() else {
@@ -425,66 +471,94 @@ mod unix_cpu {
             .unwrap_or("")
     }
 
-    /// Merges one or more 1-second `pprof::protos::Profile` rounds into a single valid `Profile`
-    /// with unified string, function, and location tables and aggregated sample counts.
-    pub(super) fn merge_pprof_profiles(
-        rounds: &[Arc<protos::Profile>],
-    ) -> Result<protos::Profile, String> {
-        let Some(first) = rounds.first() else {
-            return Err("no cpu profile rounds collected".to_owned());
-        };
-        if rounds.len() == 1 {
-            return Ok((**first).clone());
+    type SampleKey = (Vec<u64>, Vec<(i64, i64, i64, i64)>);
+
+    /// Incremental `pprof::protos::Profile` accumulator that folds each 1-second sampling round as
+    /// it arrives (matching Go `cpuprofile.Collector`), keeping memory O(distinct stacks) rather
+    /// than O(seconds).
+    pub(super) struct ProfileAccumulator {
+        string_table: Vec<String>,
+        string_map: HashMap<String, i64>,
+        sample_type: Vec<protos::ValueType>,
+        period_type: Option<protos::ValueType>,
+        period: i64,
+        time_nanos: i64,
+        default_sample_type: i64,
+        total_duration_nanos: i64,
+        fn_table: Vec<protos::Function>,
+        fn_map: HashMap<(i64, i64, i64, i64), u64>,
+        loc_table: Vec<protos::Location>,
+        loc_map: HashMap<Vec<(u64, i64)>, u64>,
+        sample_idx: HashMap<SampleKey, usize>,
+        samples: Vec<protos::Sample>,
+        rounds_merged: usize,
+    }
+
+    impl ProfileAccumulator {
+        pub(super) fn new() -> Self {
+            let mut string_map = HashMap::new();
+            string_map.insert(String::new(), 0);
+            Self {
+                string_table: vec![String::new()],
+                string_map,
+                sample_type: Vec::new(),
+                period_type: None,
+                period: 0,
+                time_nanos: 0,
+                default_sample_type: 0,
+                total_duration_nanos: 0,
+                fn_table: Vec::new(),
+                fn_map: HashMap::new(),
+                loc_table: Vec::new(),
+                loc_map: HashMap::new(),
+                sample_idx: HashMap::new(),
+                samples: Vec::new(),
+                rounds_merged: 0,
+            }
         }
 
-        let mut string_table = vec![String::new()];
-        let mut string_map: HashMap<String, i64> = HashMap::new();
-        string_map.insert(String::new(), 0);
-        let mut intern = |s: &str| -> i64 {
-            if let Some(&idx) = string_map.get(s) {
+        fn intern(&mut self, s: &str) -> i64 {
+            if let Some(&idx) = self.string_map.get(s) {
                 return idx;
             }
-            let idx = string_table.len() as i64;
-            string_table.push(s.to_owned());
-            string_map.insert(s.to_owned(), idx);
+            let idx = self.string_table.len() as i64;
+            self.string_table.push(s.to_owned());
+            self.string_map.insert(s.to_owned(), idx);
             idx
-        };
+        }
 
-        let sample_type: Vec<protos::ValueType> = first
-            .sample_type
-            .iter()
-            .map(|vt| protos::ValueType {
-                ty: intern(str_at(&first.string_table, vt.ty)),
-                unit: intern(str_at(&first.string_table, vt.unit)),
-            })
-            .collect();
-        let period_type = first.period_type.as_ref().map(|pt| protos::ValueType {
-            ty: intern(str_at(&first.string_table, pt.ty)),
-            unit: intern(str_at(&first.string_table, pt.unit)),
-        });
-
-        let mut fn_table: Vec<protos::Function> = Vec::new();
-        let mut fn_map: HashMap<(i64, i64, i64, i64), u64> = HashMap::new();
-        let mut loc_table: Vec<protos::Location> = Vec::new();
-        let mut loc_map: HashMap<Vec<(u64, i64)>, u64> = HashMap::new();
-
-        type SampleKey = (Vec<u64>, Vec<(i64, i64, i64, i64)>);
-        let mut sample_idx: HashMap<SampleKey, usize> = HashMap::new();
-        let mut samples: Vec<protos::Sample> = Vec::new();
-        let mut total_duration_nanos: i64 = 0;
-
-        for round in rounds {
-            total_duration_nanos = total_duration_nanos.saturating_add(round.duration_nanos);
+        pub(super) fn merge_round(&mut self, round: &protos::Profile) {
+            if self.rounds_merged == 0 {
+                self.sample_type = round
+                    .sample_type
+                    .iter()
+                    .map(|vt| protos::ValueType {
+                        ty: self.intern(str_at(&round.string_table, vt.ty)),
+                        unit: self.intern(str_at(&round.string_table, vt.unit)),
+                    })
+                    .collect();
+                self.period_type = round.period_type.as_ref().map(|pt| protos::ValueType {
+                    ty: self.intern(str_at(&round.string_table, pt.ty)),
+                    unit: self.intern(str_at(&round.string_table, pt.unit)),
+                });
+                self.period = round.period;
+                self.time_nanos = round.time_nanos;
+                self.default_sample_type = round.default_sample_type;
+            }
+            self.rounds_merged += 1;
+            self.total_duration_nanos = self
+                .total_duration_nanos
+                .saturating_add(round.duration_nanos);
 
             let mut old_fn_to_new: HashMap<u64, u64> = HashMap::with_capacity(round.function.len());
             for f in &round.function {
-                let name = intern(str_at(&round.string_table, f.name));
-                let system_name = intern(str_at(&round.string_table, f.system_name));
-                let filename = intern(str_at(&round.string_table, f.filename));
+                let name = self.intern(str_at(&round.string_table, f.name));
+                let system_name = self.intern(str_at(&round.string_table, f.system_name));
+                let filename = self.intern(str_at(&round.string_table, f.filename));
                 let key = (name, system_name, filename, f.start_line);
-                let new_id = *fn_map.entry(key).or_insert_with(|| {
-                    let id = fn_table.len() as u64 + 1;
-                    fn_table.push(protos::Function {
+                let new_id = *self.fn_map.entry(key).or_insert_with(|| {
+                    let id = self.fn_table.len() as u64 + 1;
+                    self.fn_table.push(protos::Function {
                         id,
                         name,
                         system_name,
@@ -507,9 +581,9 @@ mod unix_cpu {
                         (fid, ln.line)
                     })
                     .collect();
-                let new_id = *loc_map.entry(lines_key.clone()).or_insert_with(|| {
-                    let id = loc_table.len() as u64 + 1;
-                    loc_table.push(protos::Location {
+                let new_id = *self.loc_map.entry(lines_key.clone()).or_insert_with(|| {
+                    let id = self.loc_table.len() as u64 + 1;
+                    self.loc_table.push(protos::Location {
                         id,
                         mapping_id: 0,
                         address: l.address,
@@ -533,9 +607,9 @@ mod unix_cpu {
                 let mut labels: Vec<protos::Label> = Vec::with_capacity(s.label.len());
                 let mut label_key: Vec<(i64, i64, i64, i64)> = Vec::with_capacity(s.label.len());
                 for lb in &s.label {
-                    let k = intern(str_at(&round.string_table, lb.key));
-                    let st = intern(str_at(&round.string_table, lb.str));
-                    let nu = intern(str_at(&round.string_table, lb.num_unit));
+                    let k = self.intern(str_at(&round.string_table, lb.key));
+                    let st = self.intern(str_at(&round.string_table, lb.str));
+                    let nu = self.intern(str_at(&round.string_table, lb.num_unit));
                     labels.push(protos::Label {
                         key: k,
                         str: st,
@@ -545,15 +619,15 @@ mod unix_cpu {
                     label_key.push((k, st, lb.num, nu));
                 }
                 let skey = (loc_ids.clone(), label_key);
-                if let Some(&idx) = sample_idx.get(&skey) {
-                    let existing = &mut samples[idx];
+                if let Some(&idx) = self.sample_idx.get(&skey) {
+                    let existing = &mut self.samples[idx];
                     for (dst, src) in existing.value.iter_mut().zip(s.value.iter()) {
                         *dst = dst.saturating_add(*src);
                     }
                 } else {
-                    let idx = samples.len();
-                    sample_idx.insert(skey, idx);
-                    samples.push(protos::Sample {
+                    let idx = self.samples.len();
+                    self.sample_idx.insert(skey, idx);
+                    self.samples.push(protos::Sample {
                         location_id: loc_ids,
                         value: s.value.clone(),
                         label: labels,
@@ -562,22 +636,244 @@ mod unix_cpu {
             }
         }
 
-        Ok(protos::Profile {
-            sample_type,
-            sample: samples,
-            mapping: Vec::new(),
-            location: loc_table,
-            function: fn_table,
-            string_table,
-            drop_frames: 0,
-            keep_frames: 0,
-            time_nanos: first.time_nanos,
-            duration_nanos: total_duration_nanos,
-            period_type,
-            period: first.period,
-            comment: Vec::new(),
-            default_sample_type: first.default_sample_type,
-        })
+        pub(super) fn into_profile(self) -> Result<protos::Profile, String> {
+            if self.rounds_merged == 0 {
+                return Err("no cpu profile rounds collected".to_owned());
+            }
+            Ok(protos::Profile {
+                sample_type: self.sample_type,
+                sample: self.samples,
+                mapping: Vec::new(),
+                location: self.loc_table,
+                function: self.fn_table,
+                string_table: self.string_table,
+                drop_frames: 0,
+                keep_frames: 0,
+                time_nanos: self.time_nanos,
+                duration_nanos: self.total_duration_nanos,
+                period_type: self.period_type,
+                period: self.period,
+                comment: Vec::new(),
+                default_sample_type: self.default_sample_type,
+            })
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn merge_pprof_profiles(
+        rounds: &[Arc<protos::Profile>],
+    ) -> Result<protos::Profile, String> {
+        let mut acc = ProfileAccumulator::new();
+        for round in rounds {
+            acc.merge_round(round);
+        }
+        acc.into_profile()
+    }
+
+    /// Returns `true` when `name` or `system_name` identifies an internal jemalloc or Rust global
+    /// allocator frame at the leaf of a heap profile stack (analogous to Go trimming
+    /// `runtime.mallocgc`).
+    pub(super) fn is_heap_allocator_frame(name: &str, system_name: &str) -> bool {
+        fn matches_one(s: &str) -> bool {
+            if s.is_empty() {
+                return false;
+            }
+            // jemalloc internal C symbols (prefixed or unprefixed) & libc malloc entrypoints
+            if s.starts_with("_rjem_")
+                || s.starts_with("je_")
+                || s.starts_with("prof_backtrace")
+                || s.starts_with("prof_alloc_")
+                || s.starts_with("prof_tctx_")
+                || s.starts_with("prof_malloc")
+                || s.starts_with("prof_realloc")
+                || s.starts_with("imalloc")
+                || s.starts_with("icalloc")
+                || s.starts_with("irealloc")
+                || s.starts_with("irallocx")
+                || s.starts_with("ialloc")
+                || s.starts_with("do_rallocx")
+                || s.starts_with("do_mallocx")
+                || matches!(
+                    s,
+                    "malloc"
+                        | "calloc"
+                        | "realloc"
+                        | "posix_memalign"
+                        | "aligned_alloc"
+                        | "memalign"
+                        | "__libc_malloc"
+                        | "__libc_calloc"
+                        | "__libc_realloc"
+                )
+            {
+                return true;
+            }
+            // Rust jemallocator, global allocator shims, and stdlib/hashbrown container allocation
+            // plumbing (analogous to Go trimming `runtime.mallocgc`/`makeslice`/`growslice`/`newobject`
+            // so `go tool pprof -top` attributes flat bytes to the allocating application callers).
+            if s.contains("tikv_jemallocator::")
+                || s.contains("tikv_jemalloc_sys::")
+                || s.starts_with("__rust_alloc")
+                || s.starts_with("__rust_realloc")
+                || s.starts_with("__rdl_alloc")
+                || s.starts_with("__rdl_realloc")
+                || s.starts_with("__rg_alloc")
+                || s.starts_with("__rg_realloc")
+                || s.starts_with("__rustc::__rust_alloc")
+                || s.starts_with("__rustc::__rust_realloc")
+                || s.starts_with("__rustc::__rdl_alloc")
+                || s.starts_with("__rustc::__rdl_realloc")
+                || s.starts_with("__rustc::__rg_alloc")
+                || s.starts_with("__rustc::__rg_realloc")
+                || s.starts_with("alloc::alloc::")
+                || s.starts_with("<alloc::alloc::Global>")
+                || s.starts_with("<alloc::alloc::Global as ")
+                || s.starts_with("core::alloc::")
+                || s.starts_with("alloc::raw_vec::")
+                || s.starts_with("<alloc::raw_vec::")
+                || s.starts_with("alloc::boxed::")
+                || s.starts_with("<alloc::boxed::Box<")
+                || s.starts_with("<<alloc::boxed::Box<")
+                || s.starts_with("alloc::sync::")
+                || s.starts_with("<alloc::sync::Arc<")
+                || s.starts_with("<<alloc::sync::Arc<")
+                || s.starts_with("alloc::vec::")
+                || s.starts_with("<alloc::vec::Vec<")
+                || s.starts_with("alloc::string::")
+                || s.starts_with("<alloc::string::String")
+                || s.starts_with("alloc::slice::")
+                || (s.starts_with("<[") && s.contains("to_vec"))
+                || s.starts_with("alloc::collections::")
+                || s.starts_with("<alloc::collections::")
+                || s.starts_with("hashbrown::alloc::")
+                || s.starts_with("hashbrown::raw::")
+                || s.starts_with("<hashbrown::raw::")
+                || s.starts_with("hashbrown::table::")
+                || s.starts_with("<hashbrown::table::")
+                || s.starts_with("hashbrown::map::")
+                || s.starts_with("<hashbrown::map::")
+                || s.starts_with("std::collections::hash::")
+                || s.starts_with("<std::collections::hash::")
+            {
+                return true;
+            }
+            false
+        }
+        matches_one(name) || matches_one(system_name)
+    }
+
+    /// Strips leading jemalloc/Rust allocator frames from every sample in `profile`, trimming
+    /// inlined allocator `Line` entries within a shared `Location` without losing the caller line,
+    /// and merges samples whose stripped stacks become identical.
+    pub(super) fn strip_allocator_frames_from_profile(profile: &mut protos::Profile) {
+        let fn_is_alloc: HashMap<u64, bool> = profile
+            .function
+            .iter()
+            .map(|f| {
+                let name = str_at(&profile.string_table, f.name);
+                let sys = str_at(&profile.string_table, f.system_name);
+                (f.id, is_heap_allocator_frame(name, sys))
+            })
+            .collect();
+
+        let loc_by_id: HashMap<u64, usize> = profile
+            .location
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| (l.id, idx))
+            .collect();
+        let mut next_loc_id = profile.location.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+        let mut trimmed_locs: HashMap<(u64, usize), u64> = HashMap::new();
+
+        for sample in &mut profile.sample {
+            if sample.location_id.is_empty() {
+                continue;
+            }
+            let mut stripped: Vec<u64> = Vec::with_capacity(sample.location_id.len());
+            let mut stripping = true;
+            for &loc_id in &sample.location_id {
+                if !stripping {
+                    stripped.push(loc_id);
+                    continue;
+                }
+                let Some(&loc_idx) = loc_by_id.get(&loc_id) else {
+                    stripping = false;
+                    stripped.push(loc_id);
+                    continue;
+                };
+                let loc = &profile.location[loc_idx];
+                if loc.line.is_empty() {
+                    // Stop stripping at unsymbolized frames rather than blindly dropping callers.
+                    stripping = false;
+                    stripped.push(loc_id);
+                    continue;
+                }
+                let first_keep = loc
+                    .line
+                    .iter()
+                    .position(|ln| !fn_is_alloc.get(&ln.function_id).copied().unwrap_or(false));
+                match first_keep {
+                    None => {
+                        // Every inlined frame at this location is an allocator frame: drop it.
+                    }
+                    Some(0) => {
+                        stripping = false;
+                        stripped.push(loc_id);
+                    }
+                    Some(k) => {
+                        // Leaf inlined frame(s) were allocator glue, outer inlined frame is caller.
+                        stripping = false;
+                        let trimmed_id = *trimmed_locs.entry((loc_id, k)).or_insert_with(|| {
+                            let new_id = next_loc_id;
+                            next_loc_id += 1;
+                            let mut cloned = profile.location[loc_idx].clone();
+                            cloned.id = new_id;
+                            cloned.line = cloned.line[k..].to_vec();
+                            profile.location.push(cloned);
+                            new_id
+                        });
+                        stripped.push(trimmed_id);
+                    }
+                }
+            }
+            // Never drop all frames of a sample (preserve byte totals if a stack had only allocator frames).
+            if !stripped.is_empty() {
+                sample.location_id = stripped;
+            }
+        }
+
+        // Merge any samples whose stacks became identical after trimming the allocator prefix.
+        let mut merged: Vec<protos::Sample> = Vec::with_capacity(profile.sample.len());
+        let mut seen: HashMap<SampleKey, usize> = HashMap::with_capacity(profile.sample.len());
+        for s in std::mem::take(&mut profile.sample) {
+            let label_key: Vec<(i64, i64, i64, i64)> = s
+                .label
+                .iter()
+                .map(|lb| (lb.key, lb.str, lb.num, lb.num_unit))
+                .collect();
+            let key = (s.location_id.clone(), label_key);
+            if let Some(&idx) = seen.get(&key) {
+                for (dst, src) in merged[idx].value.iter_mut().zip(s.value.iter()) {
+                    *dst = dst.saturating_add(*src);
+                }
+            } else {
+                let idx = merged.len();
+                seen.insert(key, idx);
+                merged.push(s);
+            }
+        }
+        profile.sample = merged;
+    }
+
+    pub(super) fn strip_heap_allocator_frames_gzipped(gzipped: &[u8]) -> Result<Vec<u8>, String> {
+        let mut dec = GzDecoder::new(gzipped);
+        let mut pb = Vec::new();
+        dec.read_to_end(&mut pb)
+            .map_err(|e| format!("decompress heap profile failed: {e}"))?;
+        let mut profile = protos::Profile::decode(&pb[..])
+            .map_err(|e| format!("decode heap profile failed: {e}"))?;
+        strip_allocator_frames_from_profile(&mut profile);
+        encode_profile_gzipped(&profile)
     }
 
     fn encode_profile_gzipped(profile: &protos::Profile) -> Result<Vec<u8>, String> {
@@ -662,11 +958,16 @@ mod tests {
         assert!(idx.body_str().contains("href='profile'"));
         assert!(idx.body_str().contains("href='heap'"));
 
-        // All 8 Go-only subpaths -> 404 + X-Go-Pprof: 1 (owner ruling R11)
+        // All 8 Go-only subpaths -> 404 + X-Go-Pprof: 1 + X-Content-Type-Options: nosniff (owner ruling R11)
         for name in GO_ONLY_PPROF_SUBPATHS {
             let resp = handle_pprof(name, &req(&format!("/debug/pprof/{name}"), None), &ctx).await;
             assert_eq!(resp.status, 404, "subpath {name}");
             assert_eq!(resp.header("X-Go-Pprof"), Some("1"), "subpath {name}");
+            assert_eq!(
+                resp.header("X-Content-Type-Options"),
+                Some("nosniff"),
+                "subpath {name}"
+            );
             assert_eq!(resp.header("Content-Type"), Some(CONTENT_TYPE_TEXT));
             assert!(
                 resp.body_str().contains("not supported on tidb-rs"),
@@ -675,16 +976,18 @@ mod tests {
             assert!(resp.body_str().ends_with('\n'));
         }
 
-        // Unknown subpath -> 404 Unknown profile
+        // Unknown subpath -> 404 Unknown profile + nosniff
         let unk = handle_pprof("nosuch", &req("/debug/pprof/nosuch", None), &ctx).await;
         assert_eq!(unk.status, 404);
         assert_eq!(unk.header("X-Go-Pprof"), Some("1"));
+        assert_eq!(unk.header("X-Content-Type-Options"), Some("nosniff"));
         assert_eq!(unk.body_str(), "Unknown profile\n");
 
-        // Heap: build-disabled -> 501 + X-Go-Pprof: 1
+        // Heap: build-disabled -> 501 + X-Go-Pprof: 1 + nosniff
         let heap_off = handle_pprof("heap", &req("/debug/pprof/heap", None), &ctx).await;
         assert_eq!(heap_off.status, 501);
         assert_eq!(heap_off.header("X-Go-Pprof"), Some("1"));
+        assert_eq!(heap_off.header("X-Content-Type-Options"), Some("nosniff"));
 
         // Heap: runtime prof:false -> 501 + X-Go-Pprof: 1
         let ctx_rt_off = test_ctx(Some(Arc::new(|| {
@@ -693,6 +996,7 @@ mod tests {
         let r = handle_pprof("heap", &req("/debug/pprof/heap", None), &ctx_rt_off).await;
         assert_eq!(r.status, 501);
         assert_eq!(r.header("X-Go-Pprof"), Some("1"));
+        assert_eq!(r.header("X-Content-Type-Options"), Some("nosniff"));
         assert!(r.body_str().contains("prof:false"));
 
         // Heap: runtime prof_active:false -> 501 + X-Go-Pprof: 1
@@ -711,12 +1015,17 @@ mod tests {
         let r_dbg = handle_pprof("heap", &req("/debug/pprof/heap", Some("debug=1")), &ctx_ok).await;
         assert_eq!(r_dbg.status, 501);
         assert_eq!(r_dbg.header("X-Go-Pprof"), Some("1"));
+        assert_eq!(r_dbg.header("X-Content-Type-Options"), Some("nosniff"));
 
-        // Heap: active + ?gc=1 (ignored) -> 200 application/octet-stream
+        // Heap: active + ?gc=1 (ignored) -> 200 application/octet-stream + Content-Disposition
         let r_ok = handle_pprof("heap", &req("/debug/pprof/heap", Some("gc=1")), &ctx_ok).await;
         assert_eq!(r_ok.status, 200);
         assert_eq!(r_ok.header("Content-Type"), Some(CONTENT_TYPE_OCTET_STREAM));
         assert_eq!(r_ok.header("X-Content-Type-Options"), Some("nosniff"));
+        assert_eq!(
+            r_ok.header("Content-Disposition"),
+            Some("attachment; filename=\"heap\"")
+        );
         assert_eq!(r_ok.body, vec![0x1f, 0x8b, 0x08]);
     }
 
@@ -898,7 +1207,7 @@ mod tests {
             ..Default::default()
         });
 
-        let merged = unix_cpu::merge_pprof_profiles(&[round1, round2]).unwrap();
+        let merged = unix_cpu::merge_pprof_profiles(&[Arc::clone(&round1), round2]).unwrap();
         assert_eq!(merged.duration_nanos, 2_000_000_000);
         assert_eq!(merged.time_nanos, 1_000);
         assert_eq!(merged.function.len(), 2);
@@ -906,6 +1215,175 @@ mod tests {
         assert_eq!(merged.sample.len(), 2);
         assert_eq!(merged.sample[0].value, vec![5, 50_000_000]);
         assert_eq!(merged.sample[1].value, vec![1, 10_000_000]);
+
+        // Incremental accumulator bounds table sizes to O(distinct stacks), independent of rounds.
+        let mut acc = unix_cpu::ProfileAccumulator::new();
+        for _ in 0..200 {
+            acc.merge_round(&round1);
+        }
+        let bounded = acc.into_profile().unwrap();
+        assert_eq!(bounded.duration_nanos, 200_000_000_000);
+        assert_eq!(bounded.function.len(), 1);
+        assert_eq!(bounded.location.len(), 1);
+        assert_eq!(bounded.sample.len(), 1);
+        assert_eq!(bounded.sample[0].value, vec![600, 6_000_000_000]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strip_heap_allocator_frames_trims_jemalloc_and_inlined_alloc_prefix() {
+        use pprof::protos;
+        let mut profile = protos::Profile {
+            string_table: vec![
+                "".into(),
+                "inuse_space".into(),
+                "bytes".into(),
+                "prof_backtrace_impl".into(),
+                "_rjem_je_prof_tctx_create".into(),
+                "<tikv_jemallocator::Jemalloc as core::alloc::global::GlobalAlloc>::alloc".into(),
+                "__rustc::__rust_alloc".into(),
+                "<alloc::alloc::Global>::alloc_impl".into(),
+                "tidb_executor::table_reader::read_batch".into(),
+                "tidb_session::execute".into(),
+            ],
+            sample_type: vec![protos::ValueType { ty: 1, unit: 2 }],
+            function: vec![
+                protos::Function {
+                    id: 1,
+                    name: 3,
+                    system_name: 3,
+                    ..Default::default()
+                },
+                protos::Function {
+                    id: 2,
+                    name: 4,
+                    system_name: 4,
+                    ..Default::default()
+                },
+                protos::Function {
+                    id: 3,
+                    name: 5,
+                    system_name: 5,
+                    ..Default::default()
+                },
+                protos::Function {
+                    id: 4,
+                    name: 6,
+                    system_name: 6,
+                    ..Default::default()
+                },
+                protos::Function {
+                    id: 5,
+                    name: 7,
+                    system_name: 7,
+                    ..Default::default()
+                },
+                protos::Function {
+                    id: 6,
+                    name: 8,
+                    system_name: 8,
+                    ..Default::default()
+                },
+                protos::Function {
+                    id: 7,
+                    name: 9,
+                    system_name: 9,
+                    ..Default::default()
+                },
+            ],
+            location: vec![
+                protos::Location {
+                    id: 1,
+                    line: vec![protos::Line {
+                        function_id: 1,
+                        line: 10,
+                    }],
+                    ..Default::default()
+                },
+                protos::Location {
+                    id: 2,
+                    line: vec![
+                        protos::Line {
+                            function_id: 2,
+                            line: 20,
+                        },
+                        protos::Line {
+                            function_id: 3,
+                            line: 30,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                // Inlined `__rustc::__rust_alloc` + `<alloc::alloc::Global>::alloc_impl` inside `read_batch` at the same PC:
+                protos::Location {
+                    id: 3,
+                    line: vec![
+                        protos::Line {
+                            function_id: 4,
+                            line: 40,
+                        },
+                        protos::Line {
+                            function_id: 5,
+                            line: 45,
+                        },
+                        protos::Line {
+                            function_id: 6,
+                            line: 50,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                protos::Location {
+                    id: 4,
+                    line: vec![protos::Line {
+                        function_id: 7,
+                        line: 60,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            sample: vec![
+                // Sample 1: allocator locations [1, 2] + mixed inlined location [3] + caller [4]
+                protos::Sample {
+                    location_id: vec![1, 2, 3, 4],
+                    value: vec![1024],
+                    label: Vec::new(),
+                },
+                // Sample 2: different allocator prefix [1] + same mixed location [3] + caller [4] -> merges with Sample 1
+                protos::Sample {
+                    location_id: vec![1, 3, 4],
+                    value: vec![2048],
+                    label: Vec::new(),
+                },
+                // Sample 3: allocator-only stack is preserved intact so total bytes are never lost
+                protos::Sample {
+                    location_id: vec![1],
+                    value: vec![64],
+                    label: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        unix_cpu::strip_allocator_frames_from_profile(&mut profile);
+        assert_eq!(profile.sample.len(), 2);
+
+        // Samples 1 & 2 merged with trimmed leaf pointing to `read_batch` (fn 6), then `execute` (loc 4).
+        let s0 = &profile.sample[0];
+        assert_eq!(s0.value, vec![3072]);
+        assert_eq!(s0.location_id.len(), 2);
+        assert_eq!(s0.location_id[1], 4);
+        let leaf_loc = profile
+            .location
+            .iter()
+            .find(|l| l.id == s0.location_id[0])
+            .unwrap();
+        assert_eq!(leaf_loc.line.len(), 1);
+        assert_eq!(leaf_loc.line[0].function_id, 6);
+
+        // Allocator-only sample retained its bytes.
+        assert_eq!(profile.sample[1].value, vec![64]);
+        assert_eq!(profile.sample[1].location_id, vec![1]);
     }
 
     #[cfg(unix)]
