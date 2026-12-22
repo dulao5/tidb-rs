@@ -1850,6 +1850,9 @@ impl ExecutorBuilder {
                 | T::HistogramsInFlight
                 | T::AnalyzeStatus
                 | T::ColumnStatsUsage
+                | T::Regions
+                | T::Distributions
+                | T::DistributionJobs
         ) {
             return None;
         }
@@ -2268,7 +2271,8 @@ impl ExecutorBuilder {
             .with_column_stats_usage(column_stats_usage)
             .with_show_create_user(show_create_user)
             .with_binding_cache_status(binding_cache_status)
-            .with_expanded_view_table(expanded_view_table),
+            .with_expanded_view_table(expanded_view_table)
+            .with_partition_names(v.contents.partition_names.clone()),
         ))
     }
 
