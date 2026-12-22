@@ -1,13 +1,15 @@
 //! Differential Equivalence Oracle for `tidb_model::validate_table_info_json_zero_ast`
 //! (`specs/D06.3-infoschema/part2-560-spec.md` §7.2 #4 & §8.2).
 //!
-//! Ground truth: [`TableInfo::unmarshal_json_strict`].
+//! Ground truth: [`TableInfo::unmarshal_json_strict`] and Go's `NameExtractRegexp`
+//! (`pkg/meta/meta.go:1181,1214`: leftmost `"O":"([^"\\]*(?:\\.[^"\\]*)*)",` match).
 //!
 //! Soundness invariant asserted on every single corpus & mutated input:
 //!   `validate_table_info_json_zero_ast(bytes) == Some(hdr)`
 //!     => `ti.unmarshal_json_strict(bytes) == Ok(vec![])` (zero unknown fields, zero or non-zero)
 //!        && `ti.version <= TableInfoVersion5`
 //!        && `(hdr.id, hdr.name_o, hdr.version) == (ti.id, ti.name.o, ti.version)`
+//!        && `go_name_regex(bytes) == Some(hdr.name_o.as_bytes())`
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -23,6 +25,41 @@ use tidb_model::{
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
+
+/// Exact matcher for Go's `NameExtractRegexp`: leftmost `"O":"([^"\\]*(?:\\.[^"\\]*)*)",` match
+/// across the whole document (`pkg/meta/meta.go:1181,1214`).
+fn go_name_regex(b: &[u8]) -> Option<Vec<u8>> {
+    let pat = br#""O":""#;
+    let mut s = 0;
+    while s + pat.len() <= b.len() {
+        if &b[s..s + pat.len()] == pat {
+            let mut i = s + pat.len();
+            let start = i;
+            let mut ok = false;
+            loop {
+                match b.get(i) {
+                    None => break,
+                    Some(b'"') => {
+                        ok = b.get(i + 1) == Some(&b',');
+                        break;
+                    }
+                    Some(b'\\') => {
+                        if i + 1 >= b.len() {
+                            break;
+                        }
+                        i += 2;
+                    }
+                    Some(_) => i += 1,
+                }
+            }
+            if ok {
+                return Some(b[start..i].to_vec());
+            }
+        }
+        s += 1;
+    }
+    None
+}
 
 fn assert_soundness(bytes: &[u8], label: &str) -> bool {
     let stage1 = validate_table_info_json_zero_ast(bytes);
@@ -49,6 +86,15 @@ fn assert_soundness(bytes: &[u8], label: &str) -> bool {
             (hdr.id, hdr.name_o.as_str(), hdr.version),
             (ti.id, ti.name.o.as_str(), ti.version),
             "SOUNDNESS VIOLATION [{label}]: extracted tuple mismatch\njson={}",
+            String::from_utf8_lossy(bytes)
+        );
+        let rx = go_name_regex(bytes);
+        assert_eq!(
+            rx.as_deref(),
+            Some(hdr.name_o.as_bytes()),
+            "SOUNDNESS VIOLATION [{label}]: Go NameExtractRegexp mismatch (regex={:?}, hdr={:?})\njson={}",
+            rx.as_ref().map(|v| String::from_utf8_lossy(v)),
+            hdr.name_o,
             String::from_utf8_lossy(bytes)
         );
         true
@@ -800,4 +846,290 @@ fn seeded_differential_fuzz_oracle_2000_mutations() {
     // Sanity check: fuzz corpus exercises both accepts (e.g. trailing whitespace / case toggle)
     // and fallbacks.
     assert!(accepted_count > 0 && accepted_count < 2_000);
+}
+
+/// Stacked-mutation fuzz harness (from `#1444` review) exercising full `scan_db_tables_strict`
+/// equivalence — strict decode, `version <= 5`, `(id, name_o, version)` match, AND Go's
+/// `NameExtractRegexp` leftmost capture — with 1..=3 stacked mutations and feedback corpus growth.
+#[test]
+fn stacked_mutation_regex_equivalence_fuzz() {
+    let mut bases: Vec<Vec<u8>> = vec![
+        rich_normal_table().marshal_json().unwrap().into_bytes(),
+        rich_full_optional_table()
+            .marshal_json()
+            .unwrap()
+            .into_bytes(),
+        br#"{"id":1,"name":{"O":"T_0","L":"t_0"},"version":5,"fk_info":null,"partition":null}"#
+            .to_vec(),
+        br#"{"id":7,"name":{"O":"Ab","L":"ab"},"charset":"utf8mb4","comment":"x","cols":[{"id":1,"name":{"O":"O","L":"o"},"default":{"O":"evil","L":"e"},"origin_default":"\"O\":\"z\","}],"version":5}"#
+            .to_vec(),
+    ];
+    for base in &bases {
+        assert!(
+            assert_soundness(base, "stacked_base"),
+            "base unexpectedly rejected: {}",
+            String::from_utf8_lossy(base)
+        );
+    }
+
+    let toks: &[&[u8]] = &[
+        b"null",
+        b"true",
+        b"false",
+        b"0",
+        b"-0",
+        b"1",
+        b"-1",
+        b"255",
+        b"256",
+        b"65535",
+        b"65536",
+        b"9223372036854775807",
+        b"9223372036854775808",
+        b"-9223372036854775808",
+        b"-9223372036854775809",
+        b"18446744073709551615",
+        b"18446744073709551616",
+        b"1.0",
+        b"1e2",
+        b"1E2",
+        b"1e309",
+        b"-1e309",
+        b"0.5",
+        b"01",
+        b"\"\"",
+        b"\"x\"",
+        b"\"O\"",
+        b"\"\\u0000\"",
+        b"\"\\ud800\"",
+        b"\"\xff\"",
+        b"\"\xc3\xa9\"",
+        b"[]",
+        b"[null]",
+        b"[1]",
+        b"[\"a\"]",
+        b"[[]]",
+        b"{}",
+        b"{\"O\":\"q\",\"L\":\"q\"}",
+        b"{\"O\":\"q\"}",
+        b"{\"o\":\"q\",\"l\":\"q\"}",
+        b"{\"unk\":1}",
+        b"{\"unk\":0}",
+        b"{\"1\":true}",
+        b"{\"x\":{}}",
+        b"{\"x\":null}",
+        b"\"2024-01-01T00:00:00Z\"",
+    ];
+    let keys: &[&[u8]] = &[
+        b"id",
+        b"ID",
+        b"Id",
+        b"name",
+        b"NAME",
+        b"version",
+        b"Version",
+        b"cols",
+        b"comment",
+        b"O",
+        b"L",
+        b"o",
+        b"Tp",
+        b"tp",
+        b"default",
+        b"Default",
+        b"dependences",
+        b"state",
+        b"partition",
+        b"view",
+        b"x",
+        b"",
+        b"charset",
+        b"auto_inc_id",
+        b"is_columnar",
+        b"mode",
+        b"revision",
+        b"Lock",
+        b"lock",
+    ];
+
+    let mut rng: u64 = std::env::var("STRICT_FAST_FUZZ_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0x1444_1444_dead_beef);
+    let iters: usize = std::env::var("STRICT_FAST_FUZZ_ITERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20_000);
+    let mut next = || -> u64 {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+
+    let mut accepted = 0usize;
+    for it in 0..iters {
+        let bi = (next() as usize) % bases.len();
+        let mut buf = bases[bi].clone();
+        let nm = 1 + (next() as usize) % 3;
+        for _ in 0..nm {
+            let pick = |v: &[u8], c: u8| -> Vec<usize> {
+                v.iter()
+                    .enumerate()
+                    .filter_map(|(i, &b)| (b == c).then_some(i))
+                    .collect()
+            };
+            match (next() as usize) % 10 {
+                0 => {
+                    // Replace a JSON value after `":`
+                    let cs: Vec<usize> = buf
+                        .windows(2)
+                        .enumerate()
+                        .filter_map(|(i, w)| (w == b"\":").then_some(i + 2))
+                        .collect();
+                    if cs.is_empty() {
+                        continue;
+                    }
+                    let s = cs[(next() as usize) % cs.len()];
+                    let mut e = s;
+                    let mut depth = 0i32;
+                    let mut in_str = false;
+                    while e < buf.len() {
+                        let c = buf[e];
+                        if in_str {
+                            if c == b'\\' {
+                                e += 1;
+                            } else if c == b'"' {
+                                in_str = false;
+                            }
+                        } else {
+                            match c {
+                                b'"' => in_str = true,
+                                b'{' | b'[' => depth += 1,
+                                b'}' | b']' => {
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                    depth -= 1;
+                                }
+                                b',' if depth == 0 => break,
+                                _ => {}
+                            }
+                        }
+                        e += 1;
+                    }
+                    let t = toks[(next() as usize) % toks.len()];
+                    let mut out = buf[..s].to_vec();
+                    out.extend_from_slice(t);
+                    out.extend_from_slice(&buf[e.min(buf.len())..]);
+                    buf = out;
+                }
+                1 => {
+                    // Rename a key
+                    let qs = pick(&buf, b'"');
+                    if qs.len() < 2 {
+                        continue;
+                    }
+                    let q = (next() as usize) % (qs.len() - 1);
+                    let (a, b) = (qs[q] + 1, qs[q + 1]);
+                    if buf.get(b + 1) != Some(&b':') {
+                        continue;
+                    }
+                    let k = keys[(next() as usize) % keys.len()];
+                    let mut out = buf[..a].to_vec();
+                    out.extend_from_slice(k);
+                    out.extend_from_slice(&buf[b..]);
+                    buf = out;
+                }
+                2 => {
+                    // Insert `"k":tok,` after `{`
+                    let bs = pick(&buf, b'{');
+                    if bs.is_empty() {
+                        continue;
+                    }
+                    let p = bs[(next() as usize) % bs.len()] + 1;
+                    let k = keys[(next() as usize) % keys.len()];
+                    let t = toks[(next() as usize) % toks.len()];
+                    let mut out = buf[..p].to_vec();
+                    out.push(b'"');
+                    out.extend_from_slice(k);
+                    out.extend_from_slice(b"\":");
+                    out.extend_from_slice(t);
+                    if buf.get(p) != Some(&b'}') {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(&buf[p..]);
+                    buf = out;
+                }
+                3 => {
+                    // Insert ASCII/control whitespace anywhere
+                    let p = (next() as usize) % (buf.len() + 1);
+                    let w = [b' ', b'\t', b'\n', b'\r', 0x0b, 0x0c][(next() as usize) % 6];
+                    buf.insert(p, w);
+                }
+                4 => {
+                    // Flip a random bit
+                    let p = (next() as usize) % buf.len();
+                    buf[p] ^= 1 << (next() % 8);
+                }
+                5 => {
+                    // Delete a random byte
+                    let p = (next() as usize) % buf.len();
+                    buf.remove(p);
+                }
+                6 => {
+                    // Duplicate a byte range
+                    let a = (next() as usize) % buf.len();
+                    let len = 1 + (next() as usize) % 24;
+                    let b = (a + len).min(buf.len());
+                    let seg = buf[a..b].to_vec();
+                    let p = (next() as usize) % (buf.len() + 1);
+                    let mut out = buf[..p].to_vec();
+                    out.extend_from_slice(&seg);
+                    out.extend_from_slice(&buf[p..]);
+                    buf = out;
+                }
+                7 => {
+                    // Escape an ASCII alphanumeric char as `\u00XX`
+                    let p = (next() as usize) % buf.len();
+                    if buf[p].is_ascii_alphanumeric() {
+                        let esc = format!("\\u{:04x}", buf[p]);
+                        let mut out = buf[..p].to_vec();
+                        out.extend_from_slice(esc.as_bytes());
+                        out.extend_from_slice(&buf[p + 1..]);
+                        buf = out;
+                    }
+                }
+                8 => {
+                    // Toggle ASCII case
+                    let p = (next() as usize) % buf.len();
+                    if buf[p].is_ascii_alphabetic() {
+                        buf[p] ^= 0x20;
+                    }
+                }
+                _ => {
+                    // Splice a boundary token anywhere
+                    let t = toks[(next() as usize) % toks.len()];
+                    let p = (next() as usize) % (buf.len() + 1);
+                    let mut out = buf[..p].to_vec();
+                    out.extend_from_slice(t);
+                    out.extend_from_slice(&buf[p..]);
+                    buf = out;
+                }
+            }
+            if buf.is_empty() {
+                buf.push(b'{');
+            }
+        }
+        if assert_soundness(&buf, &format!("stacked_{it}")) {
+            accepted += 1;
+            if bases.len() < 64 && buf.len() < 20_000 {
+                bases.push(buf);
+            }
+        }
+    }
+    assert!(
+        accepted > 0 && accepted < iters,
+        "stacked fuzz must exercise both accepts and fallbacks (accepted={accepted}/{iters})"
+    );
 }

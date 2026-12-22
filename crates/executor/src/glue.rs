@@ -464,6 +464,66 @@ pub trait SessionContext: Send {
     fn fetch_ddl_owner_info(&mut self) -> BoxFuture<'_, Result<(String, String, String), Error>> {
         Box::pin(async { Ok((String::new(), String::new(), String::new())) })
     }
+    /// Returns the session's restricted SQL executor (`sctx.GetRestrictedSQLExecutor()`,
+    /// converged on [`tidb_sessionctx::expropt::SQLExecutor`], `D12.15 P0`).
+    ///
+    /// Statements run on an isolated internal session (`User == nil`, internal default
+    /// `time_zone`/`sql_mode`/`StatementContext`, `in_restricted_sql = true`), sharing only
+    /// `inspection_table_cache`, `optimizer_use_invisible_indexes`, and
+    /// `skip_missing_partition_stats` from the caller session, and copying non-ignored warnings
+    /// back to the caller's `StatementContext` via RAII guard.
+    // glue: interface method sessionctx.Context.GetRestrictedSQLExecutor (D12.15 P0)
+    fn get_restricted_sql_executor(&self) -> Option<tidb_sessionctx::expropt::SQLExecutorRef> {
+        None
+    }
+}
+
+/// Escapes and single-quotes a string literal for restricted internal SQL (matching Go
+/// `sqlexec.EscapeString` under default MySQL/TiDB `sql_mode` with backslash escapes enabled).
+// glue: SQL string literal formatter for restricted SQL (D12.15 P0)
+pub fn format_sql_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        match ch {
+            '\0' => out.push_str("\\0"),
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\x1a' => out.push_str("\\Z"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Backtick-quotes a SQL identifier, doubling any embedded backticks (`%n` parity).
+// glue: SQL identifier formatter for restricted SQL (D12.15 P0)
+pub fn format_sql_ident(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push('`');
+    for ch in name.chars() {
+        if ch == '`' {
+            out.push_str("``");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('`');
+    out
+}
+
+/// Formats a slice of string values as a comma-separated SQL literal list for `IN (...)` /
+/// `NOT IN (...)` clauses (`%?` slice parity).
+// glue: SQL string list formatter for restricted SQL (D12.15 P0)
+pub fn format_sql_string_list(values: &[String]) -> String {
+    values
+        .iter()
+        .map(|v| format_sql_string_literal(v))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// One column stats usage row scanned from `mysql.column_stats_usage` (`D12.12 SHOW6b`).
@@ -665,3 +725,23 @@ pub trait PointGetExecutor {
 }
 
 pub use tidb_execdetails::clientgo::SnapshotRuntimeStats;
+
+#[cfg(test)]
+mod sql_format_tests {
+    use super::*;
+
+    #[test]
+    fn restricted_sql_formatters_escape_special_chars() {
+        assert_eq!(format_sql_string_literal("plain"), "'plain'");
+        assert_eq!(
+            format_sql_string_literal("a'b\\c\nd\re\0f\x1ag"),
+            "'a\\'b\\\\c\\nd\\re\\0f\\Zg'"
+        );
+        assert_eq!(format_sql_ident("tbl"), "`tbl`");
+        assert_eq!(format_sql_ident("a`b``c"), "`a``b````c`");
+        assert_eq!(
+            format_sql_string_list(&["x".to_owned(), "y'z".to_owned()]),
+            "'x', 'y\\'z'"
+        );
+    }
+}

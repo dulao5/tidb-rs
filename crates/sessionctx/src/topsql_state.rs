@@ -2,10 +2,10 @@
 //!
 //! Global Top SQL toggle and limit state (`D14.2 O-2`, TS-A + A1-strict).
 //!
-//! Under owner decision TS-A (`2026-12-20`), `tidb-rs` synchronizes `tidb_enable_top_sql`
-//! and `tidb_top_sql_max_*` from `mysql.global_variables` into these atomics and attaches
-//! `ResourceGroupTag` to TiKV requests; TiDB-side CPU profiling and ng-monitoring gRPC
-//! reporting are deferred to `D14.3`.
+//! `tidb-rs` synchronizes `tidb_enable_top_sql` and `tidb_top_sql_max_*` from
+//! `mysql.global_variables` into these atomics and attaches `ResourceGroupTag` to TiKV
+//! requests; TiDB-side CPU profiling, statement-stats aggregation, and ng-monitoring gRPC
+//! reporting live in `tidb_observe::topsql` (shipped in `D14.3`).
 
 // Constants and statics keep Go names (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]

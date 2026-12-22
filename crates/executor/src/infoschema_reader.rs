@@ -5141,13 +5141,7 @@ impl TableStorageStatsRetriever {
     }
 }
 
-/// Optimistic lock-resolution entry corresponding to client-go `txnlock.ResolvingLock`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DiagResolvingLock {
-    pub(crate) txn_id: u64,
-    pub(crate) lock_txn_id: u64,
-    pub(crate) key: Vec<u8>,
-}
+use tidb_kv::diag::DiagResolvingLock;
 
 /// `dataLockWaitsTableRetriever` (`pkg/executor/infoschema_reader.go:3117-3300`).
 pub(crate) struct DataLockWaitsTableRetriever {
@@ -5166,11 +5160,6 @@ pub(crate) struct DataLockWaitsTableRetriever {
     total_rows: usize,
     processed_rows: usize,
     batch_size: usize,
-}
-
-// glue: DATA_LOCK_WAITS resolving_locks is empty until client-rust exposes LockResolver.Resolving() (#1264, blocked-by:D12.15)
-fn fetch_resolving_locks() -> Vec<DiagResolvingLock> {
-    Vec::new()
 }
 
 impl DataLockWaitsTableRetriever {
@@ -5457,9 +5446,9 @@ impl DataLockWaitsTableRetriever {
     /// - `SQL_DIGEST_TEXT` resolves digests against the local `StmtSummaryByDigestMap` first and
     ///   fans out any missing digests to `CLUSTER_STATEMENTS_SUMMARY` /
     ///   `CLUSTER_STATEMENTS_SUMMARY_HISTORY` across `AllTiDB` via `kv.TiDB` `CmdCop`.
-    /// - `resolving_locks` is empty until `client-rust` exposes `LockResolver.Resolving()`
-    ///   (#1264, tracked via `blocked-by:D12.15` in `fetch_resolving_locks`).
-    // go: dataLockWaitsTableRetriever.retrieve L2 (R99/#1254 batch-sliced digest decode avoids >1024 OOB panic; cross-node digest lookup via AllTiDB CmdCop; resolving_locks tracked in #1264)
+    /// - `resolving_locks` is fetched live from `store.diag_storage().resolving_locks()`
+    ///   (`client-rust` `DiagClient::resolving_locks` / `LockResolverState::resolving`, `#1264`).
+    // go: dataLockWaitsTableRetriever.retrieve L2 (R99/#1254 batch-sliced digest decode avoids >1024 OOB panic; cross-node digest lookup via AllTiDB CmdCop)
     pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
         let _ = &self.table;
         if self.retrieved {
@@ -5481,8 +5470,10 @@ impl DataLockWaitsTableRetriever {
                     return Err(err);
                 }
             }
-            if self.resolving_locks.is_empty() {
-                self.resolving_locks = fetch_resolving_locks();
+            if self.resolving_locks.is_empty()
+                && let Some(diag) = store.diag_storage()
+            {
+                self.resolving_locks = diag.resolving_locks();
             }
             self.total_rows = self.lock_waits.len() + self.resolving_locks.len();
             self.batch_size = 1024;
@@ -10151,11 +10142,13 @@ mod tests {
                 txn_id: 9001,
                 lock_txn_id: 9002,
                 key: vec![0x01, 0x02],
+                primary: vec![0x01, 0x02],
             },
             DiagResolvingLock {
                 txn_id: 9003,
                 lock_txn_id: 9004,
                 key: vec![0x03, 0x04],
+                primary: vec![0x03, 0x04],
             },
         ];
         let cols_no_text = cols[..5].to_vec();
@@ -10214,6 +10207,147 @@ mod tests {
         assert_eq!(p_batch1[0].len(), 2);
         assert_eq!(p_batch1[0][0].get_string(), b"ABCD");
         assert_eq!(p_batch1[0][1].get_uint64(), 1);
+
+        // 3b. Live DiagStorage::resolving_locks wiring (no test override): DATA_LOCK_WAITS pulls
+        //     in-flight snapshot lock-resolution entries directly from store.diag_storage() (#1264).
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLogStream, DiagPdMembers, DiagRegionInfo, DiagResourceGroup,
+            DiagSearchLogRequest, DiagServerInfoItem, DiagStorage, DiagStoreMeta,
+        };
+        struct LiveResolvingDiagStore(Vec<DiagResolvingLock>);
+        impl Storage for LiveResolvingDiagStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "mock-live-resolving".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "mock-live-resolving".to_owned()
+            }
+            fn describe(&self) -> String {
+                "mock-live-resolving".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn get_lock_waits<'a>(&'a self) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                Some(self)
+            }
+        }
+        impl DiagStorage for LiveResolvingDiagStore {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn resolving_locks(&self) -> Vec<DiagResolvingLock> {
+                self.0.clone()
+            }
+        }
+        let live_store: Arc<dyn Storage> =
+            Arc::new(LiveResolvingDiagStore(vec![DiagResolvingLock {
+                txn_id: 4242,
+                lock_txn_id: 4343,
+                key: vec![0xca, 0xfe],
+                primary: vec![0xca, 0xfe],
+            }]));
+        let mut live_ret = DataLockWaitsTableRetriever::new(
+            Arc::clone(&meta),
+            cols[..5].to_vec(),
+            Arc::clone(&is),
+            None,
+            Some(live_store),
+            true,
+            None,
+            tidb_kv::copr::Variables::default(),
+        );
+        let live_rows = live_ret.retrieve().await.unwrap();
+        assert_eq!(live_rows.len(), 1);
+        assert_eq!(live_rows[0][0].get_string(), b"CAFE");
+        assert_eq!(live_rows[0][2].get_uint64(), 4242);
+        assert_eq!(live_rows[0][3].get_uint64(), 4343);
+        assert!(live_rows[0][4].is_null());
 
         // 4. SQL_DIGEST_TEXT: local hit succeeds; unknown non-empty digest returns 1235 (CSD8c).
         let local_digest_bytes = [0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe];

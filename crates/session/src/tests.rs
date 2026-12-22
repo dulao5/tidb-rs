@@ -13989,3 +13989,252 @@ async fn strict_decode_and_1105_propagation_across_show_is_ddl_and_domain() {
         "keydecoder must propagate 1105, got {kd_err:?}"
     );
 }
+
+#[tokio::test]
+async fn restricted_sql_executor_runs_isolated_internal_session_and_propagates_warnings() {
+    use tidb_executor::glue::SessionContext as _;
+    use tidb_parser::auth::{RoleIdentity, UserIdentity};
+    use tidb_privilege::PrivilegeManager;
+    use tidb_sessionctx::expropt::RestrictedSqlOptions;
+    use tidb_sessionctx::variable::session::InspectionTableSnapshot;
+
+    struct DenyAllPriv;
+    impl PrivilegeManager for DenyAllPriv {
+        fn request_verification(
+            &self,
+            _active_roles: &[RoleIdentity],
+            _db: &str,
+            _table: &str,
+            _column: &str,
+            _priv: tidb_base::mysql::PrivilegeType,
+        ) -> bool {
+            false
+        }
+        fn request_verification_with_user(
+            &self,
+            _db: &str,
+            _table: &str,
+            _column: &str,
+            _priv: tidb_base::mysql::PrivilegeType,
+            _user: Option<&UserIdentity>,
+        ) -> bool {
+            false
+        }
+        fn request_dynamic_verification(
+            &self,
+            _active_roles: &[RoleIdentity],
+            _priv_name: &str,
+            _grantable: bool,
+        ) -> bool {
+            false
+        }
+        fn request_dynamic_verification_with_user(
+            &self,
+            _priv_name: &str,
+            _grantable: bool,
+            _user: Option<&UserIdentity>,
+        ) -> bool {
+            false
+        }
+        fn db_is_visible(&self, _active_roles: &[RoleIdentity], _db: &str) -> bool {
+            false
+        }
+    }
+
+    let store = MockStore::new(10);
+    let mut s = sbtest_session(&store);
+    // Configure caller with a non-PROCESS user, restrictive privilege manager, custom DB,
+    // custom sql_mode / time_zone, and an active InspectionTableCache.
+    s.core.sctx.vars.user = Some(UserIdentity {
+        username: "unprivileged_reader".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    s.set_privilege_manager(Some(Arc::new(DenyAllPriv)));
+    s.core.sctx.vars.current_db = "caller_db".to_owned();
+    s.core.sctx.vars.sql_mode = 0;
+    s.core.sctx.vars.time_zone = Some(tidb_base::gostd::time::fixed_zone(
+        "UTC+05:30",
+        5 * 3600 + 1800,
+    ));
+    s.core.sctx.vars.optimizer_use_invisible_indexes = true;
+    s.core.sctx.vars.skip_missing_partition_stats = false;
+    let cache = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::from([
+        (
+            "cluster_config".to_owned(),
+            InspectionTableSnapshot {
+                rows: Vec::new(),
+                err: None,
+            },
+        ),
+    ])));
+    s.core.sctx.vars.inspection_table_cache = Some(Arc::clone(&cache));
+    assert_eq!(Arc::strong_count(&cache), 2);
+
+    // 0. Sanity: caller session itself is denied on INFORMATION_SCHEMA.DATA_LOCK_WAITS (1142/1227).
+    let lw_sql = "SELECT * FROM INFORMATION_SCHEMA.DATA_LOCK_WAITS";
+    let caller_denied = async {
+        let mut rs = s.execute_stmt(parse(lw_sql), lw_sql).await?.unwrap();
+        let mut chk = rs.new_chunk()?;
+        let res = rs.next(&mut s, &mut chk).await;
+        let _ = rs.close(&mut s).await;
+        res
+    }
+    .await
+    .unwrap_err();
+    assert!(
+        caller_denied.to_string().contains("denied"),
+        "expected caller session privilege denial, got: {caller_denied}"
+    );
+
+    // Apply caller overrides after initial session bootstrap (`loadCommonGlobalVariablesIfNeeded`).
+    s.core.sctx.vars.current_db = "caller_db".to_owned();
+    s.core.sctx.vars.sql_mode = 0;
+    s.core.sctx.vars.time_zone = Some(tidb_base::gostd::time::fixed_zone(
+        "UTC+05:30",
+        5 * 3600 + 1800,
+    ));
+    s.core
+        .sctx
+        .vars
+        .set_system_var("tidb_opt_use_invisible_indexes", "ON")
+        .unwrap();
+    s.core
+        .sctx
+        .vars
+        .set_system_var("tidb_skip_missing_partition_stats", "OFF")
+        .unwrap();
+
+    // 1. Querying restricted SQL succeeds even though caller lacks PROCESS privilege,
+    //    uses internal default current_db ("") & time_zone & sql_mode (NOT caller's),
+    //    and leaves caller's session state intact.
+    let exec = s
+        .core
+        .get_restricted_sql_executor()
+        .expect("SessionCore provides restricted SQL executor");
+    let lw_res = exec
+        .exec_restricted_sql_async(
+            "SELECT * FROM INFORMATION_SCHEMA.DATA_LOCK_WAITS",
+            RestrictedSqlOptions::default(),
+        )
+        .await;
+    // MockStore does not implement `get_lock_waits` (returns kv:8026), proving internal session
+    // bypassed both planner 1142 and executor 1227 PROCESS privilege checks!
+    if let Err(err) = lw_res {
+        assert!(
+            !err.to_string().contains("denied") && !err.to_string().contains("PROCESS"),
+            "internal session must bypass caller privilege checks on DATA_LOCK_WAITS, got: {err}"
+        );
+    }
+    let schemata_res = exec
+        .exec_restricted_sql_async(
+            "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA ORDER BY SCHEMA_NAME",
+            RestrictedSqlOptions::default(),
+        )
+        .await
+        .expect("internal session must read INFORMATION_SCHEMA.SCHEMATA without privilege denial");
+    assert!(!schemata_res.rows.is_empty());
+
+    // Internal session has `User == nil`, so `CURRENT_USER()` returns Go's missing-user error.
+    let cu_err = exec
+        .exec_restricted_sql_async("SELECT CURRENT_USER()", RestrictedSqlOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        cu_err.to_string().contains("Missing session variable"),
+        "expected internal session User == nil, got: {cu_err}"
+    );
+
+    let res = exec
+        .exec_restricted_sql_async(
+            "SELECT DATABASE() AS db, @@session.time_zone AS tz, @@session.tidb_opt_use_invisible_indexes AS inv, 1 + 1 AS sum_col",
+            RestrictedSqlOptions::default(),
+        )
+        .await
+        .expect("restricted SQL must execute on isolated internal session without privilege denial");
+    assert_eq!(res.columns, vec!["db", "tz", "inv", "sum_col"]);
+    assert_eq!(res.rows.len(), 1);
+    assert!(
+        res.rows[0][0].is_null(),
+        "default use_current_db=false has empty DATABASE()"
+    );
+    assert_ne!(
+        res.rows[0][1].get_string(),
+        b"+05:30",
+        "internal session must not inherit caller's custom time_zone"
+    );
+    assert_eq!(
+        res.rows[0][2].to_string().unwrap(),
+        b"1",
+        "internal session must share optimizer_use_invisible_indexes"
+    );
+    assert_eq!(res.rows[0][3].get_int64(), 2);
+
+    // 2. RAII guard clears internal session's inspection_table_cache reference immediately.
+    drop(exec);
+    assert_eq!(
+        Arc::strong_count(&cache),
+        2,
+        "internal session must not retain inspection_table_cache after exit"
+    );
+    assert_eq!(s.core.sctx.vars.current_db, "caller_db");
+    assert_eq!(s.core.sctx.vars.sql_mode, 0);
+
+    // 3. `use_current_db = true` propagates caller's DATABASE() cleanly.
+    let exec_db = s.core.get_restricted_sql_executor().unwrap();
+    let res_db = exec_db
+        .exec_restricted_sql_async(
+            "SELECT DATABASE()",
+            RestrictedSqlOptions {
+                use_current_db: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_db.rows[0][0].get_string(), b"caller_db");
+
+    // 4. Warning propagation: non-ignored warnings copy back to caller StatementContext;
+    //    `ignore_warning = true` suppresses copying.
+    let caller_sc = s.core.sctx.vars.stmt_ctx_arc();
+    caller_sc.set_warnings(Vec::new());
+    let res_ignored = exec_db
+        .exec_restricted_sql_async(
+            "SELECT 1 / 0",
+            RestrictedSqlOptions {
+                ignore_warning: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res_ignored.warnings.is_empty());
+    assert!(
+        caller_sc.get_warnings().is_empty(),
+        "ignore_warning=true must not copy warnings to caller"
+    );
+
+    let res_warn = exec_db
+        .exec_restricted_sql_async("SELECT 1 / 0", RestrictedSqlOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        !res_warn.warnings.is_empty(),
+        "division by zero on internal session must emit warning"
+    );
+    assert_eq!(
+        caller_sc.get_warnings().len(),
+        res_warn.warnings.len(),
+        "non-ignored warnings must be copied back to caller StatementContext"
+    );
+
+    // 5. Internal session syntax error still drops inspection_table_cache cleanly.
+    assert!(
+        exec_db
+            .exec_restricted_sql_async("SELECT ; SELECT 1", RestrictedSqlOptions::default())
+            .await
+            .is_err()
+    );
+    drop(exec_db);
+    assert_eq!(Arc::strong_count(&cache), 2);
+}
