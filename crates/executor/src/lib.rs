@@ -83,6 +83,7 @@ pub mod show_ddl_job_queries;
 pub mod show_ddl_jobs;
 pub mod show_next_row_id;
 pub mod show_partition;
+pub mod show_regions;
 pub mod show_slow_queries;
 pub mod show_stats;
 pub mod shuffle;

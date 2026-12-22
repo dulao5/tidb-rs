@@ -14115,6 +14115,7 @@ async fn restricted_sql_executor_runs_isolated_internal_session_and_propagates_w
     let lw_res = exec
         .exec_restricted_sql_async(
             "SELECT * FROM INFORMATION_SCHEMA.DATA_LOCK_WAITS",
+            &[],
             RestrictedSqlOptions::default(),
         )
         .await;
@@ -14129,6 +14130,7 @@ async fn restricted_sql_executor_runs_isolated_internal_session_and_propagates_w
     let schemata_res = exec
         .exec_restricted_sql_async(
             "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA ORDER BY SCHEMA_NAME",
+            &[],
             RestrictedSqlOptions::default(),
         )
         .await
@@ -14137,7 +14139,11 @@ async fn restricted_sql_executor_runs_isolated_internal_session_and_propagates_w
 
     // Internal session has `User == nil`, so `CURRENT_USER()` returns Go's missing-user error.
     let cu_err = exec
-        .exec_restricted_sql_async("SELECT CURRENT_USER()", RestrictedSqlOptions::default())
+        .exec_restricted_sql_async(
+            "SELECT CURRENT_USER()",
+            &[],
+            RestrictedSqlOptions::default(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -14148,6 +14154,7 @@ async fn restricted_sql_executor_runs_isolated_internal_session_and_propagates_w
     let res = exec
         .exec_restricted_sql_async(
             "SELECT DATABASE() AS db, @@session.time_zone AS tz, @@session.tidb_opt_use_invisible_indexes AS inv, 1 + 1 AS sum_col",
+            &[],
             RestrictedSqlOptions::default(),
         )
         .await
@@ -14156,7 +14163,7 @@ async fn restricted_sql_executor_runs_isolated_internal_session_and_propagates_w
     assert_eq!(res.rows.len(), 1);
     assert!(
         res.rows[0][0].is_null(),
-        "default use_current_db=false has empty DATABASE()"
+        "isolated internal session always starts with empty DATABASE()"
     );
     assert_ne!(
         res.rows[0][1].get_string(),
@@ -14180,27 +14187,37 @@ async fn restricted_sql_executor_runs_isolated_internal_session_and_propagates_w
     assert_eq!(s.core.sctx.vars.current_db, "caller_db");
     assert_eq!(s.core.sctx.vars.sql_mode, 0);
 
-    // 3. `use_current_db = true` propagates caller's DATABASE() cleanly.
-    let exec_db = s.core.get_restricted_sql_executor().unwrap();
-    let res_db = exec_db
+    // 3. Parameterized `%?` / `%n` / `%%` escaping executes safely at the API boundary (including
+    //    arbitrary non-UTF-8 raw bytes via `X'...'`).
+    let exec_param = s.core.get_restricted_sql_executor().unwrap();
+    let injected = "a' OR '1'='1";
+    let raw_bytes: &[u8] = &[0x00, 0x80, 0xff, b'\''];
+    let res_param = exec_param
         .exec_restricted_sql_async(
-            "SELECT DATABASE()",
-            RestrictedSqlOptions {
-                use_current_db: true,
-                ..Default::default()
-            },
+            "SELECT %? AS %n, %? AS num, %? AS bin",
+            &[
+                tidb_sessionctx::expropt::RestrictedSqlArg::Str(injected),
+                tidb_sessionctx::expropt::RestrictedSqlArg::Str("ali`as"),
+                tidb_sessionctx::expropt::RestrictedSqlArg::Int(7),
+                tidb_sessionctx::expropt::RestrictedSqlArg::Bytes(raw_bytes),
+            ],
+            RestrictedSqlOptions::default(),
         )
         .await
         .unwrap();
-    assert_eq!(res_db.rows[0][0].get_string(), b"caller_db");
+    assert_eq!(res_param.columns, vec!["ali`as", "num", "bin"]);
+    assert_eq!(res_param.rows[0][0].get_string(), injected.as_bytes());
+    assert_eq!(res_param.rows[0][1].get_int64(), 7);
+    assert_eq!(res_param.rows[0][2].get_bytes(), raw_bytes);
 
     // 4. Warning propagation: non-ignored warnings copy back to caller StatementContext;
     //    `ignore_warning = true` suppresses copying.
     let caller_sc = s.core.sctx.vars.stmt_ctx_arc();
     caller_sc.set_warnings(Vec::new());
-    let res_ignored = exec_db
+    let res_ignored = exec_param
         .exec_restricted_sql_async(
             "SELECT 1 / 0",
+            &[],
             RestrictedSqlOptions {
                 ignore_warning: true,
                 ..Default::default()
@@ -14214,8 +14231,8 @@ async fn restricted_sql_executor_runs_isolated_internal_session_and_propagates_w
         "ignore_warning=true must not copy warnings to caller"
     );
 
-    let res_warn = exec_db
-        .exec_restricted_sql_async("SELECT 1 / 0", RestrictedSqlOptions::default())
+    let res_warn = exec_param
+        .exec_restricted_sql_async("SELECT 1 / 0", &[], RestrictedSqlOptions::default())
         .await
         .unwrap();
     assert!(
@@ -14230,11 +14247,11 @@ async fn restricted_sql_executor_runs_isolated_internal_session_and_propagates_w
 
     // 5. Internal session syntax error still drops inspection_table_cache cleanly.
     assert!(
-        exec_db
-            .exec_restricted_sql_async("SELECT ; SELECT 1", RestrictedSqlOptions::default())
+        exec_param
+            .exec_restricted_sql_async("SELECT ; SELECT 1", &[], RestrictedSqlOptions::default())
             .await
             .is_err()
     );
-    drop(exec_db);
+    drop(exec_param);
     assert_eq!(Arc::strong_count(&cache), 2);
 }
