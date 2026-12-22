@@ -238,9 +238,10 @@ tidb-server = { path = "crates/server" }
 # `send_with_stale_read`'s future), TiKV store connections opened on an optional connection
 # runtime (`client-rust#142`, 6a3ac817), so the control-plane client's connection tasks stay on
 # ControlRuntime, and per-attempt `RpcTargetObserver` on `Snapshot`/`Transaction`/`CopSender`
-# (`client-rust#144`, 64abb9ec, D14.3 Top SQL T-0 `KvExecCounter`), and opt-in `RpcTraceObserver`
-# (`client-rust#145`, 210e6c38, D14.3 Part 3 TR-0 `TRACE` Option K1).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "210e6c38ac0a459ed303e27da5dd62446ac4b2b5", default-features = false, features = ["client-go-metrics"] }
+# (`client-rust#144`, 64abb9ec, D14.3 Top SQL T-0 `KvExecCounter`), opt-in `RpcTraceObserver`
+# (`client-rust#145`, 210e6c38, D14.3 Part 3 TR-0 `TRACE` Option K1), and `DiagClient` resolving
+# locks / PD `GetOperator` / `load_regions_in_key_range` (`client-rust#146`, ed0101c5, D12.15 P0).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "ed0101c5d19fd8152ab7c4a045f4229c52db0c53", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"

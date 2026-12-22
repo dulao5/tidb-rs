@@ -44,6 +44,35 @@ pub struct DiagRegionInfo {
     pub leader_store_id: Option<u64>,
 }
 
+/// Pure-Rust region peer metadata (`metapb.Peer`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiagRegionPeer {
+    pub id: u64,
+    pub store_id: u64,
+    pub role: i32,
+}
+
+/// Pure-Rust region metadata with full peer list and leader (`client-go` `locate.Region`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiagRegionWithLeader {
+    pub id: u64,
+    pub start_key: Vec<u8>,
+    pub end_key: Vec<u8>,
+    pub conf_ver: u64,
+    pub version: u64,
+    pub peers: Vec<DiagRegionPeer>,
+    pub leader: Option<DiagRegionPeer>,
+}
+
+/// Pure-Rust in-flight snapshot lock-resolution entry (`client-go` `txnlock.ResolvingLock`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiagResolvingLock {
+    pub txn_id: u64,
+    pub lock_txn_id: u64,
+    pub key: Vec<u8>,
+    pub primary: Vec<u8>,
+}
+
 /// Pure-Rust PD member summary (`pdpb.Member`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiagPdMember {
@@ -225,4 +254,39 @@ pub trait DiagStorage: Send + Sync {
         addr: &'a str,
         req: DiagSearchLogRequest,
     ) -> KvFuture<'a, DiagLogStream>;
+
+    /// Point-in-time snapshot of locks currently being resolved on this node's snapshot read paths
+    /// (`client-go` `LockResolver.Resolving`, `#1264`).
+    // glue: DiagStorage method (D12.15 P0)
+    fn resolving_locks(&self) -> Vec<DiagResolvingLock> {
+        Vec::new()
+    }
+
+    /// Checks whether `region_id` currently has a running `scatter-region` operator on PD
+    /// (`client-go` `KVStore.CheckRegionInScattering`).
+    // glue: DiagStorage method (D12.15 P0)
+    fn check_region_in_scattering(&self, _region_id: u64) -> KvFuture<'_, bool> {
+        Box::pin(async {
+            Err(tidb_base::errors::new(
+                "check_region_in_scattering not implemented",
+            ))
+        })
+    }
+
+    /// Loads all regions overlapping `[start_key, end_key)` (empty `end_key` = `+inf`) directly
+    /// from PD, preserving full `peers` and `leader` metadata (`client-go`
+    /// `RegionCache.LoadRegionsInKeyRange`).
+    // glue: DiagStorage method (D12.15 P0)
+    fn load_regions_with_leader<'a>(
+        &'a self,
+        _start_key: &'a [u8],
+        _end_key: &'a [u8],
+        _max_sleep_ms: u64,
+    ) -> KvFuture<'a, Vec<DiagRegionWithLeader>> {
+        Box::pin(async {
+            Err(tidb_base::errors::new(
+                "load_regions_with_leader not implemented",
+            ))
+        })
+    }
 }
