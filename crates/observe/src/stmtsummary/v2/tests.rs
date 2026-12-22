@@ -690,3 +690,68 @@ fn test_lookup_digest_texts_propagates_history_io_error() {
         "expected non-empty error message"
     );
 }
+
+#[test]
+fn test_lookup_digest_texts_propagates_history_rows_async_read_error() {
+    use tidb_types::datum::new_string_datum;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        // Case 1: immediate rows_async() read error propagates Err and closes HistoryReader.
+        let mut history = reader::HistoryReader::from_test_read_error(
+            None,
+            tidb_base::Error::plain("simulated history scan IO failure"),
+        );
+        let mut lookup = HashMap::from([("missing-digest-1".to_owned(), String::new())]);
+        let err = fill_digest_texts_from_history(&mut history, &mut lookup, 1)
+            .await
+            .expect_err("rows_async read error must propagate");
+        assert!(
+            err.to_string()
+                .contains("simulated history scan IO failure"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            history.is_closed_for_test(),
+            "HistoryReader must be closed before returning read error"
+        );
+
+        // Case 2: partial match in first batch followed by mid-stream read error still propagates
+        // the error and closes HistoryReader while preserving the resolved entry.
+        let initial_batch = vec![vec![
+            new_string_datum("found-digest".to_owned()),
+            new_string_datum("select ?".to_owned()),
+        ]];
+        let mut history2 = reader::HistoryReader::from_test_read_error(
+            Some(initial_batch),
+            tidb_base::Error::plain("mid-stream history read error"),
+        );
+        let mut lookup2 = HashMap::from([
+            ("found-digest".to_owned(), String::new()),
+            ("missing-digest-2".to_owned(), String::new()),
+        ]);
+        let err2 = fill_digest_texts_from_history(&mut history2, &mut lookup2, 2)
+            .await
+            .expect_err("mid-stream rows_async read error must propagate");
+        assert!(
+            err2.to_string().contains("mid-stream history read error"),
+            "unexpected error: {err2}"
+        );
+        assert_eq!(
+            lookup2.get("found-digest").map(String::as_str),
+            Some("select ?")
+        );
+        assert_eq!(
+            lookup2.get("missing-digest-2").map(String::as_str),
+            Some("")
+        );
+        assert!(
+            history2.is_closed_for_test(),
+            "HistoryReader must be closed after mid-stream read error"
+        );
+    });
+}

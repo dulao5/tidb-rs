@@ -170,7 +170,7 @@ pub async fn lookup_digest_texts_async(
     if missing.is_empty() {
         return Ok(());
     }
-    let mut remaining = missing.len();
+    let remaining = missing.len();
     let mut history = reader::new_history_reader(
         &[column::DigestStr, column::DigestTextStr],
         String::new(),
@@ -182,6 +182,15 @@ pub async fn lookup_digest_texts_async(
         2,
     )
     .await?;
+    fill_digest_texts_from_history(&mut history, digests, remaining).await
+}
+
+// glue: drain HistoryReader batches into digest-text map, closing reader before returning any read error
+pub(crate) async fn fill_digest_texts_from_history(
+    history: &mut reader::HistoryReader,
+    digests: &mut HashMap<String, String>,
+    mut remaining: usize,
+) -> Result<(), Error> {
     let mut read_err = None;
     while remaining > 0 {
         match history.rows_async().await {
