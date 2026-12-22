@@ -23,11 +23,11 @@ PR 1b（叠在 1a 上）：`builder` 的其余部分、`builder_misc`、`bundle_
 
 逻辑与顺序无关的地方：`createSchemaTablesForDB` 遍历 `TableName2ID`（按键插入索引；同一库内表名按 `L` 唯一，生成器保证这一点）、`updateInfoSchemaBundlesV2` 遍历 `updateTables`、`AllPlacementBundles` / `AllPlacementPolicies` / `AllResourceGroups`（调用方自己排序）。Go 的结果依赖顺序的地方：`PolicyByID` / `ResourceGroupByID` 在 ID 重复时返回哪一个、`SchemaByID` 对内存库的 `Range`、`allSchemas` 中内存库的顺序：Rust 取确定的顺序（map 的键序），向量不含这些情形。
 
-## 第 2 部分
+## 第 2 部分与 `#560`
 
-1. `cache.go`：`InfoCache`（版本缓存、`GetBySnapshotTS`、空版本、`Upsert`、`gcOldVersion`）。`gcOldVersion` 需要 D06.2 第 2 部分的 `GetOldestSchemaVersion`（经 `store/helper` 读 MVCC）；`Insert` 中的 `go h.gcOldVersion()` 按 M-GO 放到运行时上。与 D06.5 的 domain 一起接入（替换 PoC 的 `tidb-meta::SchemaCache`）。
-2. `InfoSchema` trait（`interface.go` 与 `context.MetaOnlyInfoSchema` 的全部方法），`SessionTables`、`SessionExtendedInfoSchema`，以接口为参数的辅助函数（`AllSchemaNames`、`FindTableByTblOrPartID`、`GetSequenceByName`、`SchemaByTable`、`TableIsSequence`、`TableIsView`），sessionctx 的 `MetaOnlyInfoSchema` 替身补全。
-3. `init`：information_schema 的注册（表定义是 D06.6 的 `tableNameToColumns`）。
-4. 边界桩去掉时：D06.4 的 table 抽象（`table_from_meta` 的状态检查、缓存表的 `factory`）、D06.2 第 2 部分的 allocator 与 `ListSimpleTables`（`applyRecoverSchema` 的 `ReadTableFromMeta`）。
-5. 混合集群测试：v8.5.8 playground 上用 Go 执行 DDL，tidb-rs 增量应用 diff，与 Go 的 `information_schema` 对照（随 D06.5）。
-6. N11 §4.3 的表级检查（随 D06.5 与 D06.1 的严格解码）。
+详细设计与切片计划（S1–S5）见 [`part2-560-spec.md`](./part2-560-spec.md)。
+
+1. `cache.go`：`InfoCache`（16/16 已完成，含 `gc_old_version`、`crates/infoschema/src/cache.rs:449`）；`init`（`crates/infoschema/src/infoschema.rs:195`）与 `TableIsView`（`crates/planner/src/core/plan_cache_utils.rs:117`）已完成。
+2. S2（收口 `D06.3`）：剩余 24 个函数（`SessionTables` 10、`SessionExtendedInfoSchema` 8 + `DetachTemporaryTableInfoSchema` 划 `X`、5 个接口辅助函数）、消除 2 个 `blocked-by:D06.3` 桩（`try_lock_mdl_inner` 接线、`PreloadedInfoSchema` 消除 `not_resident`）、更新 `govec` `infoschema` 领域，合入后即写入 `data/blocks_done.tsv` 收口（不等待 `#560` 性能切片）。
+3. `#560`（`rs-native-opt`，700k 表性能专项）：S1 基准套件（可与 S2 并行）→ S3 SIEVE 去 262k 悬崖与分块 GC → S4 紧凑 A3 索引与零分配查找 → S5 两阶段轻量扫描与分批非饿死重载。
+4. 跨块依赖项：`applyRecoverSchema` 的 `Mutator.ListSimpleTables` 桩归属 `D06.2` 第 2 部分；混合集群测试与 N11 表级检查随 `D06.5`；内存表定义随 `D06.6`。

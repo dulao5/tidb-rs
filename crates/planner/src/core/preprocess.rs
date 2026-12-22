@@ -1618,6 +1618,9 @@ fn try_lock_mdl_inner(
                     schema_version,
                 ));
             }
+            tidb_sessionctx::context::LatestTableByNameLookup::Incompatible(err) => {
+                return Err(err);
+            }
         }
     } else {
         return Err(tidb_base::errors::new("domain not found for ctx"));

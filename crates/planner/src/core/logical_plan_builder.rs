@@ -2486,7 +2486,7 @@ impl<'ast> PlanBuilder<'ast> {
                 if !col_ref.is_hidden {
                     let col_arc = Arc::clone(col_ref);
                     let src_name = Arc::clone(&names_of(&ctx.arena, p)[idx]);
-                    self.record_col_visit_info(&src_name, Some(col_arc.unique_id));
+                    self.record_col_visit_info(&src_name, Some(col_arc.unique_id))?;
                     self.check_col_priv = origin_col_priv;
                     proj.exprs
                         .push(PExpr::Column((**col_ref).clone()).into_ref());

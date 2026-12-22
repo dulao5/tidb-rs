@@ -2339,7 +2339,7 @@ impl MemTableRetriever {
         is: &tidb_infoschema::InfoSchemaV2,
         table_id: i64,
     ) -> Result<tidb_store::driver::helper::PdRegionsInfo, Error> {
-        let Some(tbl) = is.table_by_id(Ctx::background(), table_id).await else {
+        let Some(tbl) = is.table_by_id_checked(Ctx::background(), table_id).await? else {
             return Err(ErrTableNotExists.fast_gen_by_args(go_args![table_id]));
         };
         let Some(pt) = tbl.meta().get_partition_info() else {
@@ -2560,7 +2560,7 @@ impl MemTableRetriever {
                 &self.is,
                 table_id,
             )
-            .await
+            .await?
             {
                 continue;
             }
@@ -3364,7 +3364,7 @@ async fn table_or_partition_not_exist(
     partition_name: &str,
     is: &InfoSchemaRef,
     table_id: i64,
-) -> bool {
+) -> Result<bool, Error> {
     if partition_name.is_empty() {
         match is
             .table_by_name(
@@ -3374,12 +3374,16 @@ async fn table_or_partition_not_exist(
             )
             .await
         {
-            Ok(cur_table) => cur_table.meta().id != table_id,
-            Err(_) => true,
+            Ok(cur_table) => Ok(cur_table.meta().id != table_id),
+            Err(err) if tidb_infoschema::error::ErrTableNotExists.equal(&err) => Ok(true),
+            Err(err) if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) => {
+                Err(err)
+            }
+            Err(_) => Ok(true),
         }
     } else {
-        let (_, _, part_info) = is.find_table_by_partition_id(table_id).await;
-        part_info.is_none()
+        let (_, _, part_info) = is.find_table_by_partition_id_checked(table_id).await?;
+        Ok(part_info.is_none())
     }
 }
 
@@ -3720,7 +3724,7 @@ pub(crate) async fn list_schemas_and_tables(
     if !ec.table_id.is_empty() {
         let table_ids = base.get_schema_object_names(ec.table_id);
         if !table_ids.is_empty() {
-            let table_map = find_tables_by_id(is, &table_ids, &table_names).await;
+            let table_map = find_tables_by_id(is, &table_ids, &table_names).await?;
             let table_slice: Vec<Arc<TableInfo>> = table_map.into_values().collect();
             let table_slice = base.filter_by_regexp(ec.table, table_slice, |t| t.name.o.as_str());
             return Ok(find_schemas_for_tables(base, is, table_slice));
@@ -3729,7 +3733,7 @@ pub(crate) async fn list_schemas_and_tables(
     if !ec.partition_id.is_empty() {
         let part_ids = base.get_schema_object_names(ec.partition_id);
         if !part_ids.is_empty() {
-            let table_map = find_tables_by_part_id(is, &part_ids, &table_names).await;
+            let table_map = find_tables_by_part_id(is, &part_ids, &table_names).await?;
             let table_slice: Vec<Arc<TableInfo>> = table_map.into_values().collect();
             let table_slice = base.filter_by_regexp(ec.table, table_slice, |t| t.name.o.as_str());
             return Ok(find_schemas_for_tables(base, is, table_slice));
@@ -3750,11 +3754,11 @@ async fn find_tables_by_id(
     is: &InfoSchemaRef,
     table_ids: &[CIStr],
     table_names: &[CIStr],
-) -> BTreeMap<i64, Arc<TableInfo>> {
+) -> Result<BTreeMap<i64, Arc<TableInfo>>, Error> {
     let tbl_name_set: HashSet<&str> = table_names.iter().map(|n| n.l.as_str()).collect();
     let mut tables = BTreeMap::new();
     for tid in parse_ids(table_ids) {
-        let Some(tbl) = is.table_by_id(Ctx::background(), tid).await else {
+        let Some(tbl) = is.table_by_id_checked(Ctx::background(), tid).await? else {
             continue;
         };
         let tbl_info = tbl.meta();
@@ -3766,7 +3770,7 @@ async fn find_tables_by_id(
         }
         tables.insert(tbl_info.id, Arc::clone(tbl_info));
     }
-    tables
+    Ok(tables)
 }
 
 /// `findTablesByPartID` (`memtable_infoschema_extractor.go:647-671`).
@@ -3775,11 +3779,11 @@ async fn find_tables_by_part_id(
     is: &InfoSchemaRef,
     part_ids: &[CIStr],
     table_names: &[CIStr],
-) -> BTreeMap<i64, Arc<TableInfo>> {
+) -> Result<BTreeMap<i64, Arc<TableInfo>>, Error> {
     let tbl_name_set: HashSet<&str> = table_names.iter().map(|n| n.l.as_str()).collect();
     let mut tables = BTreeMap::new();
     for pid in parse_ids(part_ids) {
-        let (Some(tbl), _, _) = is.find_table_by_partition_id(pid).await else {
+        let (Some(tbl), _, _) = is.find_table_by_partition_id_checked(pid).await? else {
             continue;
         };
         let tbl_info = tbl.meta();
@@ -3788,7 +3792,7 @@ async fn find_tables_by_part_id(
         }
         tables.insert(tbl_info.id, Arc::clone(tbl_info));
     }
-    tables
+    Ok(tables)
 }
 
 /// `findTableAndSchemaByName` (`memtable_infoschema_extractor.go:673-715`).
@@ -5123,6 +5127,9 @@ impl TableStorageStatsRetriever {
                 }
             } else {
                 for tb_name in &self.extractor.table_name {
+                    // Match Go `infoschema_reader.go:2456` (`if tb, err := is.TableByName(...); err == nil`):
+                    // skip on any lookup error (including incompatible metadata 1105) so the table is
+                    // omitted safely without failing the whole query.
                     if let Ok(tb) = self
                         .is
                         .table_by_name(Ctx::background(), &CIStr::new(&db), &CIStr::new(tb_name))
@@ -8650,19 +8657,46 @@ mod tests {
             })),
             ..TableInfo::default()
         });
+        let t_bad = Arc::new(TableInfo {
+            id: 300,
+            name: CIStr::new("bad_tbl"),
+            state: StatePublic,
+            ..TableInfo::default()
+        });
         let mut db = DBInfo {
             id: 10,
             name: CIStr::new("test"),
             state: StatePublic,
             ..DBInfo::default()
         };
-        db.deprecated.tables = Some(vec![t1, tp]);
-        let mut builder = new_builder(None, None, new_data());
+        db.deprecated.tables = Some(vec![t1, tp, t_bad]);
+        let data = new_data();
+        let mut builder = new_builder(None, None, Arc::clone(&data));
         builder
             .init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1)
             .await
             .unwrap();
         let is: InfoSchemaRef = Arc::new(builder.build(u64::MAX).await);
+        data.record_incompatible_table(tidb_infoschema::infoschema_v2::IncompatibleTableEntry {
+            table_id: 300,
+            db_name: "test".to_owned(),
+            table_name: "bad_tbl".to_owned(),
+            version: 6,
+            error: "TableInfo version 6 exceeds supported maximum 5".to_owned(),
+        });
+        let bad_err = is
+            .table_by_name(
+                Ctx::background(),
+                &CIStr::new("test"),
+                &CIStr::new("bad_tbl"),
+            )
+            .await
+            .err()
+            .expect("incompatible table lookup must fail with 1105");
+        assert!(
+            is_incompatible_metadata(&bad_err),
+            "unexpected err: {bad_err}"
+        );
         let meta = Arc::clone(
             is.table_by_name(
                 Ctx::background(),
@@ -8801,17 +8835,17 @@ mod tests {
             Arc::clone(&all_cols[6]),
         ];
         let mut part_r = TableStorageStatsRetriever::new(
-            meta,
+            Arc::clone(&meta),
             proj_cols,
             TableStorageStatsExtractor {
                 table_schema: ["test".to_owned()].into_iter().collect(),
                 table_name: ["tp".to_owned()].into_iter().collect(),
                 ..TableStorageStatsExtractor::default()
             },
-            is,
+            Arc::clone(&is),
             None,
             Vec::new(),
-            Some(store),
+            Some(Arc::clone(&store)),
         );
         let part_rows = part_r.retrieve().await.unwrap();
         assert_eq!(part_rows.len(), 3);
@@ -8823,6 +8857,58 @@ mod tests {
             vec![(200, 0, 0), (201, 3, 7), (202, 3, 8)]
         );
         assert!(part_r.retrieve().await.unwrap().is_empty());
+
+        // 6. Incompatible table is omitted without failing the query (both named-table
+        // and schema-wide scans, matching Go `infoschema_reader.go:2456`).
+        let mut bad_only = TableStorageStatsRetriever::new(
+            Arc::clone(&meta),
+            all_cols.clone(),
+            TableStorageStatsExtractor {
+                table_schema: ["test".to_owned()].into_iter().collect(),
+                table_name: ["bad_tbl".to_owned()].into_iter().collect(),
+                ..TableStorageStatsExtractor::default()
+            },
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            Some(Arc::clone(&store)),
+        );
+        assert!(bad_only.retrieve().await.unwrap().is_empty());
+
+        let mut bad_and_good = TableStorageStatsRetriever::new(
+            Arc::clone(&meta),
+            all_cols.clone(),
+            TableStorageStatsExtractor {
+                table_schema: ["test".to_owned()].into_iter().collect(),
+                table_name: ["T1".to_owned(), "bad_tbl".to_owned()]
+                    .into_iter()
+                    .collect(),
+                ..TableStorageStatsExtractor::default()
+            },
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            Some(Arc::clone(&store)),
+        );
+        let bad_and_good_rows = bad_and_good.retrieve().await.unwrap();
+        assert_eq!(bad_and_good_rows.len(), 1);
+        assert_eq!(bad_and_good_rows[0][1].get_string(), b"T1");
+
+        let mut all_in_schema = TableStorageStatsRetriever::new(
+            meta,
+            all_cols,
+            TableStorageStatsExtractor {
+                table_schema: ["test".to_owned()].into_iter().collect(),
+                ..TableStorageStatsExtractor::default()
+            },
+            is,
+            None,
+            Vec::new(),
+            Some(store),
+        );
+        let schema_rows = all_in_schema.retrieve().await.unwrap();
+        assert_eq!(schema_rows.len(), 4);
+        assert!(schema_rows.iter().all(|r| r[1].get_string() != b"bad_tbl"));
     }
 
     #[tokio::test]

@@ -133,17 +133,18 @@ impl<'a> PBPlanBuilder<'a> {
     fn pb_to_table_scan(&mut self, e: &tipb::Executor) -> Result<PhysicalPlanRef, Error> {
         let tbl_scan = e.get_tbl_scan();
         let table_id = tbl_scan.get_table_id();
-        let tbl = self
-            .is
-            .table_by_id_resident(table_id)
-            .ok()
-            .flatten()
-            .ok_or_else(|| {
-                ErrTableNotExists.gen_with_stack(
+        let tbl = match self.is.table_by_id_resident_checked(table_id) {
+            Ok(Some(tbl)) => tbl,
+            Ok(None) | Err(tidb_infoschema::infoschema_v2::ResidentTableByIdError::NotResident) => {
+                return Err(ErrTableNotExists.gen_with_stack(
                     "Table which ID = %d does not exist.",
                     vec![Arg::from(table_id)],
-                )
-            })?;
+                ));
+            }
+            Err(tidb_infoschema::infoschema_v2::ResidentTableByIdError::Incompatible(err)) => {
+                return Err(err);
+            }
+        };
         let db_info = self.is.schema_by_id(tbl.meta().dbid).ok_or_else(|| {
             ErrDatabaseNotExists.gen_with_stack(
                 "Database of table ID = %d does not exist.",

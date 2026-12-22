@@ -79,9 +79,21 @@ impl BundleInfoBuilder {
         misc: &mut InfoSchemaMisc,
         table_id: i64,
     ) {
-        let Some(tbl) = is.table_by_id(Ctx::background(), table_id).await else {
-            self.delete_bundle(misc, table_id);
-            return;
+        let tbl = match is.table_by_id_checked(Ctx::background(), table_id).await {
+            Ok(Some(tbl)) => tbl,
+            Ok(None) => {
+                self.delete_bundle(misc, table_id);
+                return;
+            }
+            Err(err) => {
+                tidb_base::log_warn!(
+                    "skip updating placement bundle for incompatible table",
+                    "tableID" => table_id,
+                    "error" => &err,
+                );
+                self.delete_bundle(misc, table_id);
+                return;
+            }
         };
 
         let bundle = placement::new_table_bundle(&PolicyGetterImpl { is: misc }, tbl.meta());
