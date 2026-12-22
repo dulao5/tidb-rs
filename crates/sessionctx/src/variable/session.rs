@@ -268,7 +268,7 @@ pub struct SessionVars {
 #[derive(Clone, Debug)]
 pub struct InspectionTableSnapshot {
     pub rows: Vec<Vec<tidb_types::datum::Datum>>,
-    pub err: Option<String>,
+    pub err: Option<tidb_base::Error>,
 }
 
 /// Shared per-statement inspection table cache keyed by lowercase table name

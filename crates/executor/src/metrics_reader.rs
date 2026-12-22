@@ -558,14 +558,14 @@ impl MetricsSummaryByLabelRetriever {
 /// `0.0` deterministically avoids reading uninitialized memory while staying within Go's valid
 /// output set.
 // glue: Go chunk.Row.GetFloat64 helper on RestrictedSqlResult Datum (deterministic 0.0 on NULL)
-fn datum_as_float64(d: &Datum) -> f64 {
+pub(crate) fn datum_as_float64(d: &Datum) -> f64 {
     if d.is_null() { 0.0 } else { d.get_float64() }
 }
 
 /// Reads a string from a materialized `Datum`, returning `""` for SQL `NULL` (matching Go
 /// `chunk.Row.GetString`).
 // glue: Go chunk.Row.GetString helper on RestrictedSqlResult Datum
-fn datum_as_string(d: &Datum) -> String {
+pub(crate) fn datum_as_string(d: &Datum) -> String {
     if d.is_null() {
         String::new()
     } else {
