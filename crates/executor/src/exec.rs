@@ -52,6 +52,9 @@ pub struct ExecCtx {
     pub show_widened_flens: Option<ShowWidenedFlens>,
     /// Optional active `TRACE` span handle (D14.3, `None` outside `TRACE`: zero allocation).
     pub trace_span: Option<SpanHandle>,
+    /// Optional `tracing.TraceInfo` (`connection_id`, `session_alias`) forwarded into outbound
+    /// TiKV `kvrpcpb::Context.source_stmt` (`#1454`, mirroring Go `injectTraceClient`).
+    pub trace_info: Option<tidb_kv::TraceInfo>,
     /// Test-only override for [`Self::blocking_pool`], letting unit tests inject a 1-slot
     /// [`BlockingPool`](tidb_runtime::blocking::BlockingPool) to deterministically hold
     /// `BlockingKind::Spill` permits across cancellation points.
@@ -76,6 +79,7 @@ impl ExecCtx {
             eval_state: EvalState::new(),
             show_widened_flens: None,
             trace_span: None,
+            trace_info: None,
             #[cfg(test)]
             blocking_pool_override: None,
         }
@@ -99,6 +103,7 @@ impl ExecCtx {
             eval_state: EvalState::new(),
             show_widened_flens: None,
             trace_span: None,
+            trace_info: None,
             #[cfg(test)]
             blocking_pool_override: None,
         }
@@ -161,8 +166,8 @@ impl ExecCtx {
         next
     }
 
-    /// Builds a `tidb_kv::Context` carrying this statement's `KillCancel`, `ExecDetails`, and
-    /// active `TRACE` span handle.
+    /// Builds a `tidb_kv::Context` carrying this statement's `KillCancel`, `ExecDetails`,
+    /// active `TRACE` span handle, and `TraceInfo` (`connection_id`, `session_alias`).
     // glue: M-GOCTX KV context for point/batch point get executors
     pub fn kv_context(&self) -> tidb_kv::Context {
         let mut ctx = tidb_kv::Context::background().with_kill_cancel(self.cancel.clone());
@@ -171,6 +176,9 @@ impl ExecCtx {
         }
         if let Some(span) = &self.trace_span {
             ctx = ctx.with_trace_span(Some(span.clone()));
+        }
+        if let Some(info) = &self.trace_info {
+            ctx = ctx.with_trace_info(Some(info.clone()));
         }
         ctx
     }

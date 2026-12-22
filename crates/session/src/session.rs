@@ -2701,9 +2701,16 @@ impl SessionCore {
     /// statement's execution details count.
     // glue: Go's ctx of the processor's calls (M-GOCTX)
     fn stale_read_kv_ctx(&self) -> tidb_kv::Context {
-        tidb_kv::Context::background()
+        let mut ctx = tidb_kv::Context::background()
             .with_kill_cancel(self.sctx.kill_cancel.clone())
-            .with_exec_details(Arc::clone(&self.sctx.kv_exec_details))
+            .with_exec_details(Arc::clone(&self.sctx.kv_exec_details));
+        if self.sctx.vars.connection_id != 0 || !self.sctx.vars.session_alias.is_empty() {
+            ctx = ctx.with_trace_info(Some(tidb_kv::TraceInfo {
+                connection_id: self.sctx.vars.connection_id,
+                session_alias: self.sctx.vars.session_alias.clone(),
+            }));
+        }
+        ctx
     }
 
     /// The stale read processor inputs of the `Preprocess` run over `stmt` (D05.4 stale read

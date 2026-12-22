@@ -545,6 +545,13 @@ impl ExecStmt {
             .clone()
             .or_else(|| sctx.kv_exec_details_handle());
         ctx.trace_span = sctx.trace_span();
+        let vars = sctx.get_session_vars();
+        if vars.connection_id != 0 || !vars.session_alias.is_empty() {
+            ctx.trace_info = Some(tidb_kv::TraceInfo {
+                connection_id: vars.connection_id,
+                session_alias: vars.session_alias.clone(),
+            });
+        }
         if matches!(self.stmt_node.as_deref(), Some(ast::Stmt::Show(_))) {
             ctx.enable_show_widened_flens();
         }

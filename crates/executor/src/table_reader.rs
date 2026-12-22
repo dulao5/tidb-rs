@@ -204,6 +204,12 @@ pub(crate) fn kv_ctx_from_dctx_with_span(
     if let Some(span) = trace_span {
         base = base.with_trace_span(Some(span.clone()));
     }
+    if dctx.connection_id != 0 || !dctx.session_alias.is_empty() {
+        base = base.with_trace_info(Some(tidb_kv::TraceInfo {
+            connection_id: dctx.connection_id,
+            session_alias: dctx.session_alias.clone(),
+        }));
+    }
     if dctx.in_restricted_sql
         || !dctx.request_source_type.is_empty()
         || !dctx.explicit_request_source_type.is_empty()

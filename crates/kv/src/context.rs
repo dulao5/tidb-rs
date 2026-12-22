@@ -27,6 +27,16 @@ pub struct RequestSource {
     pub explicit_request_source_type: String,
 }
 
+/// TraceInfo carried on [`Context`] (Go `tracing.TraceInfo`, `M-GOCTX`), injected into outbound
+/// TiKV `kvrpcpb::Context.source_stmt.{connection_id, session_alias}` (mirroring
+/// `pkg/store/driver/tikv_driver.go:416-446` `injectTraceClient`).
+// glue: Go tracing.TraceInfo carrier on tidb-kv Context (M-GOCTX, #1454)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TraceInfo {
+    pub connection_id: u64,
+    pub session_alias: String,
+}
+
 /// The values of a Go `context.Context` that the KV layer reads.
 #[derive(Clone, Default)]
 pub struct Context {
@@ -42,6 +52,8 @@ pub struct Context {
     rpc_interceptor: Option<Arc<dyn KvExecCounterHook>>,
     /// Active `TRACE` span handle (`opentracing.ContextWithSpan`, D14.3).
     trace_span: Option<SpanHandle>,
+    /// `tracing.ContextWithTraceInfo(ctx, &tracing.TraceInfo{...})` (`#1454`).
+    trace_info: Option<TraceInfo>,
 }
 
 impl fmt::Debug for Context {
@@ -57,6 +69,7 @@ impl fmt::Debug for Context {
             .field("exec_details", &self.exec_details)
             .field("has_rpc_interceptor", &self.rpc_interceptor.is_some())
             .field("has_trace_span", &self.trace_span.is_some())
+            .field("trace_info", &self.trace_info)
             .finish()
     }
 }
@@ -117,6 +130,14 @@ impl Context {
         next
     }
 
+    /// `tracing.ContextWithTraceInfo(ctx, info)` (`M-GOCTX`, `#1454`).
+    // glue: Go tracing.ContextWithTraceInfo for TiKV SourceStmt propagation into tidb-kv (M-GOCTX)
+    pub fn with_trace_info(&self, info: Option<TraceInfo>) -> Context {
+        let mut next = self.clone();
+        next.trace_info = info;
+        next
+    }
+
     /// `ctx.Value(util.RequestSourceKey)`.
     // glue: Go ctx.Value(RequestSourceKey) (M-GOCTX)
     pub fn request_source(&self) -> Option<&RequestSource> {
@@ -151,6 +172,12 @@ impl Context {
     // glue: Go opentracing.SpanFromContext reader (M-GOCTX)
     pub fn trace_span(&self) -> Option<&SpanHandle> {
         self.trace_span.as_ref()
+    }
+
+    /// `tracing.TraceInfoFromContext(ctx)` (`M-GOCTX`, `#1454`).
+    // glue: Go tracing.TraceInfoFromContext reader (M-GOCTX)
+    pub fn trace_info(&self) -> Option<&TraceInfo> {
+        self.trace_info.as_ref()
     }
 }
 
