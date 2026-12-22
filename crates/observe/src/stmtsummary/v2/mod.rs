@@ -146,15 +146,18 @@ pub fn lookup_digest_texts(digests: &mut HashMap<String, String>) {
 ///
 /// Checks the current memory window first; only if any requested digest is still empty does it
 /// open a `HistoryReader` filtered to those missing digests (`DIGEST`, `DIGEST_TEXT`, no time
-/// range) and closes it immediately once every missing digest is resolved.
+/// range) and closes it immediately once every missing digest is resolved. Propagates history
+/// file-IO errors matching Go `SQLDigestTextRetriever.RetrieveLocal` / `infoschema_reader.go:3070`.
 // glue: async local digest text lookup with v2 HistoryReader fallback for disk-only digests
-pub async fn lookup_digest_texts_async(digests: &mut HashMap<String, String>) {
+pub async fn lookup_digest_texts_async(
+    digests: &mut HashMap<String, String>,
+) -> Result<(), tidb_base::Error> {
     if digests.is_empty() {
-        return;
+        return Ok(());
     }
     if !is_persistent_enabled() {
         StmtSummaryByDigestMap.lookup_digest_texts(digests);
-        return;
+        return Ok(());
     }
     if let Some(s) = global_stmt_summary() {
         s.lookup_digest_texts(digests);
@@ -165,10 +168,10 @@ pub async fn lookup_digest_texts_async(digests: &mut HashMap<String, String>) {
         .map(|(k, _)| k.clone())
         .collect();
     if missing.is_empty() {
-        return;
+        return Ok(());
     }
     let mut remaining = missing.len();
-    let Ok(mut history) = reader::new_history_reader(
+    let mut history = reader::new_history_reader(
         &[column::DigestStr, column::DigestTextStr],
         String::new(),
         gotime::utc(),
@@ -178,10 +181,8 @@ pub async fn lookup_digest_texts_async(digests: &mut HashMap<String, String>) {
         Vec::new(),
         2,
     )
-    .await
-    else {
-        return;
-    };
+    .await?;
+    let mut read_err = None;
     while remaining > 0 {
         match history.rows_async().await {
             Ok(Some(rows)) => {
@@ -204,10 +205,18 @@ pub async fn lookup_digest_texts_async(digests: &mut HashMap<String, String>) {
                     }
                 }
             }
-            Ok(None) | Err(_) => break,
+            Ok(None) => break,
+            Err(err) => {
+                read_err = Some(err);
+                break;
+            }
         }
     }
     let _ = history.close_async().await;
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    Ok(())
 }
 
 type NowFn = Arc<dyn Fn() -> gotime::Time + Send + Sync>;

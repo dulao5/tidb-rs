@@ -637,7 +637,7 @@ fn test_lookup_digest_texts_disk_only_history() {
         ("older-disk-digest".to_owned(), String::new()),
         ("absent-digest".to_owned(), String::new()),
     ]);
-    rt.block_on(lookup_digest_texts_async(&mut lookup));
+    rt.block_on(lookup_digest_texts_async(&mut lookup)).unwrap();
 
     assert_eq!(lookup["mem-digest"], "select `mem` from `t`");
     assert_eq!(
@@ -649,11 +649,44 @@ fn test_lookup_digest_texts_disk_only_history() {
 
     // Early-stop path: requesting only a digest present on the latest file resolves cleanly.
     let mut early = HashMap::from([("disk-only-digest".to_owned(), String::new())]);
-    rt.block_on(lookup_digest_texts_async(&mut early));
+    rt.block_on(lookup_digest_texts_async(&mut early)).unwrap();
     assert_eq!(
         early["disk-only-digest"],
         "select `v` as `gomark` from `d1433` . `t` where `id` = ?"
     );
 
     rt.block_on(close_async());
+}
+
+#[test]
+fn test_lookup_digest_texts_propagates_history_io_error() {
+    let missing_path = std::env::temp_dir()
+        .join(format!(
+            "tidb-rs-v2-missing-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+        .join("tidb-statements.log");
+    let missing_path_str = missing_path.to_string_lossy().into_owned();
+    let _cfg_guard = GlobalConfigGuard::persistent_with_file(true, Some(&missing_path_str));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // When a requested digest is absent from memory and the history directory cannot be read,
+    // lookup_digest_texts_async must propagate the IO error instead of silently returning Ok.
+    let mut lookup = HashMap::from([("unmatched-digest".to_owned(), String::new())]);
+    let err = rt
+        .block_on(lookup_digest_texts_async(&mut lookup))
+        .expect_err("missing history directory must return IO error");
+    assert!(
+        !err.to_string().is_empty(),
+        "expected non-empty error message"
+    );
 }
