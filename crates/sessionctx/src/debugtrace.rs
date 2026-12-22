@@ -13,11 +13,10 @@
 //!   ([`Value`]), `map[string]any`, `[]any` and contexts. Strings are valid UTF-8 (Go strings
 //!   with invalid bytes are not recorded by the ported callers).
 //! - `GetOrInitDebugTraceRoot`, `EnterContextCommon`, `LeaveContextCommon` and
-//!   `RecordAnyValuesWithNames` take a `planctx.PlanContext` to reach
-//!   `SessionVars().StmtCtx.OptimizerDebugTrace`; they wait for the session's plan context (N2,
-//!   D05.3). Their logic on the root is here as glue methods ([`OptimizerDebugTraceRoot::new`],
-//!   [`OptimizerDebugTraceRoot::enter_context`], ...); `EnterContextCommon`'s
-//!   `runtime.Caller(1)` function name is passed by the caller.
+//!   `RecordAnyValuesWithNames` operate directly on [`StatementContext::optimizer_debug_trace`]
+//!   (corresponding to Go's `sctx.GetSessionVars().StmtCtx.OptimizerDebugTrace`);
+//!   `EnterContextCommon`'s `runtime.Caller(1)` function name is passed by the caller and its
+//!   `defer LeaveContextCommon` is paired via [`DebugTraceGuard`].
 //! - `EncodeJSONCommon` never returns an error in practice: when `Encode(input)` fails (NaN /
 //!   ±Inf, `*json.UnsupportedValueError`), it encodes the error value instead
 //!   (`{"Value":{},"Str":"NaN"}`) and returns the result of that second `Encode` — nil. So a
@@ -27,20 +26,87 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
-use tidb_base::gostd::json::{Value, append_string_opts, format_float};
+use parking_lot::Mutex;
+use tidb_base::gostd::json::{Value, append_string_opts, base64_std_encode, format_float};
+
+use crate::stmtctx::StatementContext;
 
 /// A debug trace step (Go `any` as recorded by the trace).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TraceValue {
     /// A generic JSON value (Go scalars, strings, maps and slices of them).
     Json(Value),
+    /// Go `uint64` (preserves full unsigned 64-bit range without `i64` truncation).
+    UInt(u64),
     /// Go `map[string]any` that may hold contexts (encoded with sorted keys).
     Map(BTreeMap<String, TraceValue>),
+    /// Go struct encoded with fields in declaration order (matching `encoding/json` structEncoder).
+    Struct(Vec<(String, TraceValue)>),
     /// Go `[]any` that may hold contexts.
     Array(Vec<TraceValue>),
     /// Go `*baseDebugTraceContext`: an index into the root's arena.
     Ctx(usize),
+}
+
+impl TraceValue {
+    /// JSON `null`.
+    // glue: TraceValue scalar constructors for Go debugtrace structs and maps
+    pub fn null() -> Self {
+        Self::Json(Value::Null)
+    }
+
+    /// JSON boolean.
+    // glue: TraceValue scalar constructor
+    pub fn bool(v: bool) -> Self {
+        Self::Json(Value::Bool(v))
+    }
+
+    /// JSON signed 64-bit integer.
+    // glue: TraceValue scalar constructor
+    pub fn int(v: i64) -> Self {
+        Self::Json(Value::Int(i128::from(v)))
+    }
+
+    /// JSON unsigned 64-bit integer.
+    // glue: TraceValue scalar constructor
+    pub fn uint(v: u64) -> Self {
+        Self::UInt(v)
+    }
+
+    /// JSON float64 (formatted with Go `encoding/json` rules; rejects NaN / ±Inf).
+    // glue: TraceValue scalar constructor
+    pub fn float(v: f64) -> Self {
+        Self::Json(Value::Number(v))
+    }
+
+    /// JSON string.
+    // glue: TraceValue scalar constructor
+    pub fn string(v: impl Into<String>) -> Self {
+        Self::Json(Value::String(v.into()))
+    }
+
+    /// Go `[]byte`: `None` encodes as `null`, `Some(b)` encodes as standard base64 string.
+    // glue: encoding/json byte slice encoding for debugtrace structs
+    pub fn bytes(v: Option<&[u8]>) -> Self {
+        match v {
+            None => Self::Json(Value::Null),
+            Some(b) => Self::Json(Value::String(base64_std_encode(b))),
+        }
+    }
+
+    /// JSON array.
+    // glue: TraceValue composite constructor
+    pub fn array(items: Vec<TraceValue>) -> Self {
+        Self::Array(items)
+    }
+
+    /// Go struct with fields emitted in declaration order.
+    // glue: TraceValue struct constructor preserving Go declaration field order
+    pub fn struct_fields(fields: Vec<(&str, TraceValue)>) -> Self {
+        Self::Struct(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+    }
 }
 
 /// The error of the first `Encode` in `EncodeJSONCommon`: `*json.UnsupportedValueError` for a
@@ -280,6 +346,10 @@ impl OptimizerDebugTraceRoot {
     fn append_value(&self, out: &mut String, v: &TraceValue) -> Result<(), EncodeError> {
         match v {
             TraceValue::Json(j) => append_json_value(out, j),
+            TraceValue::UInt(u) => {
+                out.push_str(&u.to_string());
+                Ok(())
+            }
             TraceValue::Array(a) => self.append_array(out, a),
             TraceValue::Map(m) => {
                 out.push('{');
@@ -294,8 +364,184 @@ impl OptimizerDebugTraceRoot {
                 out.push('}');
                 Ok(())
             }
+            TraceValue::Struct(fields) => {
+                out.push('{');
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    append_string_opts(out, k, false);
+                    out.push(':');
+                    self.append_value(out, v)?;
+                }
+                out.push('}');
+                Ok(())
+            }
             TraceValue::Ctx(idx) => self.append_ctx(out, *idx),
         }
+    }
+}
+
+/// Shared mutex slot type held on [`StatementContext::optimizer_debug_trace`].
+pub type DebugTraceSlot = Arc<Mutex<Option<OptimizerDebugTraceRoot>>>;
+
+/// Allocates an empty [`DebugTraceSlot`] ready to be installed on [`StatementContext`].
+// glue: constructor hiding parking_lot::Mutex from downstream crates
+pub fn init_debug_trace_slot() -> DebugTraceSlot {
+    Arc::new(Mutex::new(None))
+}
+
+/// Enables optimizer debug tracing on `sc` with a fresh trace slot, returning the previous
+/// `(enable_optimizer_debug_trace, optimizer_debug_trace)` state so callers can restore it.
+// glue: TRACE PLAN TARGET='debug' setup helper for executor/tests
+pub fn enable_debug_trace(sc: &mut StatementContext) -> (bool, Option<DebugTraceSlot>) {
+    let prev_enable = sc.enable_optimizer_debug_trace;
+    let prev_slot = sc.optimizer_debug_trace.take();
+    sc.enable_optimizer_debug_trace = true;
+    sc.optimizer_debug_trace = Some(init_debug_trace_slot());
+    (prev_enable, prev_slot)
+}
+
+/// Restores optimizer debug trace state on `sc`, returning the trace slot that was active.
+// glue: TRACE PLAN TARGET='debug' teardown helper for executor/tests
+pub fn restore_debug_trace(
+    sc: &mut StatementContext,
+    prev_enable: bool,
+    prev_slot: Option<DebugTraceSlot>,
+) -> Option<DebugTraceSlot> {
+    sc.enable_optimizer_debug_trace = prev_enable;
+    std::mem::replace(&mut sc.optimizer_debug_trace, prev_slot)
+}
+
+/// RAII guard returned by [`enter_context_common`], leaving the trace context on `Drop`
+/// so early returns and unwinds strictly match Go's `defer debugtrace.LeaveContextCommon(sctx)`.
+///
+/// Holds an owned [`DebugTraceSlot`] handle rather than borrowing [`StatementContext`], so
+/// callers taking `&mut PlanCtx` or `&mut SessionVars` can keep the guard alive across the
+/// full function body without borrow conflicts.
+// glue: RAII counterpart to Go `defer debugtrace.LeaveContextCommon(sctx)`
+pub struct DebugTraceGuard {
+    slot: Option<DebugTraceSlot>,
+}
+
+impl Drop for DebugTraceGuard {
+    // glue: RAII drop invoking leave_context on the trace root
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take()
+            && let Some(root) = slot.lock().as_mut()
+        {
+            root.leave_context();
+        }
+    }
+}
+
+/// GetOrInitDebugTraceRoot returns the debug trace root slot on `sc`, initializing the inner
+/// [`OptimizerDebugTraceRoot`] if the slot is present and still `None`.
+///
+/// Returns `None` when `sc.optimizer_debug_trace` has not been allocated (normal statements).
+// go: GetOrInitDebugTraceRoot L2 (operates on StatementContext slot instead of PlanContext)
+pub fn get_or_init_debug_trace_root(sc: &StatementContext) -> Option<DebugTraceSlot> {
+    let slot = sc.optimizer_debug_trace.as_ref().map(Arc::clone)?;
+    {
+        let mut guard = slot.lock();
+        if guard.is_none() {
+            *guard = Some(OptimizerDebugTraceRoot::new());
+        }
+    }
+    Some(slot)
+}
+
+/// EnterContextCommon creates and enters a new debug trace context named `func_name`
+/// (Go's `runtime.Caller(1)` full symbol name) and returns an RAII [`DebugTraceGuard`] that
+/// calls `leave_context` on drop.
+///
+/// No-op returning an inert guard when `sc.enable_optimizer_debug_trace` is false or the trace
+/// slot is unset.
+// go: EnterContextCommon L2 (explicit Go caller name + RAII LeaveContextCommon guard)
+#[must_use = "hold the DebugTraceGuard until leaving the traced function"]
+pub fn enter_context_common(sc: &StatementContext, func_name: &str) -> DebugTraceGuard {
+    if !sc.enable_optimizer_debug_trace {
+        return DebugTraceGuard { slot: None };
+    }
+    let Some(slot) = get_or_init_debug_trace_root(sc) else {
+        return DebugTraceGuard { slot: None };
+    };
+    if let Some(root) = slot.lock().as_mut() {
+        root.enter_context(func_name);
+    }
+    DebugTraceGuard { slot: Some(slot) }
+}
+
+/// LeaveContextCommon returns the debug trace cursor to its parent context.
+// go: LeaveContextCommon L2 (operates on StatementContext slot)
+pub fn leave_context_common(sc: &StatementContext) {
+    let Some(slot) = get_or_init_debug_trace_root(sc) else {
+        return;
+    };
+    if let Some(root) = slot.lock().as_mut() {
+        root.leave_context();
+    }
+}
+
+/// RecordAnyValuesWithNames records a `map[string]any` step into the current debug trace context.
+/// `vals` must alternate `[name_0, val_0, name_1, val_1, ...]`.
+// go: RecordAnyValuesWithNames L2 (operates on StatementContext slot)
+pub fn record_any_values_with_names(sc: &StatementContext, vals: Vec<TraceValue>) {
+    let Some(slot) = get_or_init_debug_trace_root(sc) else {
+        return;
+    };
+    if let Some(root) = slot.lock().as_mut() {
+        root.record_any_values_with_names(vals);
+    }
+}
+
+/// Convenience wrapper for `record_any_values_with_names` taking `(&str, TraceValue)` pairs.
+// glue: ergonomic pair-based wrapper over RecordAnyValuesWithNames
+pub fn record_named_values(sc: &StatementContext, pairs: Vec<(&str, TraceValue)>) {
+    let mut vals = Vec::with_capacity(pairs.len() * 2);
+    for (k, v) in pairs {
+        vals.push(TraceValue::string(k));
+        vals.push(v);
+    }
+    record_any_values_with_names(sc, vals);
+}
+
+/// Appends `step` to the current debug trace context on `sc` if initialized.
+// glue: StatementContext wrapper over OptimizerDebugTraceRoot::append_step_to_current_context
+pub fn append_step_to_current_context(sc: &StatementContext, step: TraceValue) {
+    let Some(slot) = get_or_init_debug_trace_root(sc) else {
+        return;
+    };
+    if let Some(root) = slot.lock().as_mut() {
+        root.append_step_to_current_context(step);
+    }
+}
+
+/// Appends `{name: step}` to the current debug trace context on `sc` if initialized.
+// glue: StatementContext wrapper over OptimizerDebugTraceRoot::append_step_with_name_to_current_context
+pub fn append_step_with_name_to_current_context(
+    sc: &StatementContext,
+    step: TraceValue,
+    name: &str,
+) {
+    let Some(slot) = get_or_init_debug_trace_root(sc) else {
+        return;
+    };
+    if let Some(root) = slot.lock().as_mut() {
+        root.append_step_with_name_to_current_context(step, name);
+    }
+}
+
+/// Marshals the collected [`DebugTraceSlot`] into Go `EncodeJSONCommon` JSON bytes (including
+/// trailing `\n`; an empty or uninitialized slot encodes as `"null\n"`).
+// glue: TraceExec.nextOptimizerDebugPlanTrace JSON extraction helper
+pub fn marshal_debug_trace_slot(slot: Option<&DebugTraceSlot>) -> String {
+    match slot {
+        Some(slot) => match slot.lock().as_ref() {
+            Some(root) => root.marshal_json(),
+            None => "null\n".to_owned(),
+        },
+        None => "null\n".to_owned(),
     }
 }
 
@@ -344,4 +590,100 @@ fn append_json_value(out: &mut String, v: &Value) -> Result<(), EncodeError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn traced_stmt_ctx() -> StatementContext {
+        let mut sc = crate::stmtctx::new_stmt_ctx();
+        sc.enable_optimizer_debug_trace = true;
+        sc.optimizer_debug_trace = Some(Arc::new(Mutex::new(None)));
+        sc
+    }
+
+    #[test]
+    fn test_debug_trace_guard_early_return_and_unwind_safety() {
+        let sc = traced_stmt_ctx();
+        {
+            let _outer = enter_context_common(&sc, "outer");
+            fn inner_early_return(sc: &StatementContext) -> Result<(), &'static str> {
+                let _inner = enter_context_common(sc, "inner");
+                record_named_values(sc, vec![("k", TraceValue::int(7))]);
+                Err("boom")
+            }
+            assert!(inner_early_return(&sc).is_err());
+
+            // Simulate panic unwind inside a nested guard.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _panicking = enter_context_common(&sc, "panicking");
+                panic!("unwind");
+            }));
+            assert!(res.is_err());
+
+            record_named_values(&sc, vec![("after", TraceValue::bool(true))]);
+        }
+        let json = marshal_debug_trace_slot(sc.optimizer_debug_trace.as_ref());
+        assert_eq!(
+            json,
+            "[{\"outer\":[{\"inner\":{\"k\":7}},{\"panicking\":null},{\"after\":true}]}]\n"
+        );
+    }
+
+    #[test]
+    fn test_struct_declaration_order_uint_bytes_and_nan_fallback() {
+        let sc = traced_stmt_ctx();
+        {
+            let _g = enter_context_common(&sc, "ctx");
+            append_step_with_name_to_current_context(
+                &sc,
+                TraceValue::struct_fields(vec![
+                    ("ZField", TraceValue::uint(u64::MAX)),
+                    ("AField", TraceValue::bytes(Some(b"hi"))),
+                    ("NilBytes", TraceValue::bytes(None)),
+                    ("EmptyBytes", TraceValue::bytes(Some(&[]))),
+                ]),
+                "StructStep",
+            );
+            // Map keys are sorted alphabetically, unlike Struct fields.
+            record_named_values(
+                &sc,
+                vec![("ZKey", TraceValue::int(1)), ("AKey", TraceValue::int(2))],
+            );
+            // NaN triggers Go EncodeJSONCommon UnsupportedValueError fallback inside its context.
+            let _nan_ctx = enter_context_common(&sc, "nan_ctx");
+            record_named_values(&sc, vec![("Bad", TraceValue::float(f64::NAN))]);
+        }
+        let json = marshal_debug_trace_slot(sc.optimizer_debug_trace.as_ref());
+        assert_eq!(
+            json,
+            "[{\"ctx\":[{\"StructStep\":{\"ZField\":18446744073709551615,\"AField\":\"aGk=\",\"NilBytes\":null,\"EmptyBytes\":\"\"}},{\"AKey\":2,\"ZKey\":1},{\"Value\":{},\"Str\":\"NaN\"}]}]\n"
+        );
+    }
+
+    #[test]
+    fn test_disabled_or_unallocated_stmt_ctx_is_noop() {
+        let mut sc = crate::stmtctx::new_stmt_ctx();
+        sc.enable_optimizer_debug_trace = false;
+        sc.optimizer_debug_trace = Some(Arc::new(Mutex::new(None)));
+        {
+            let _g = enter_context_common(&sc, "ignored");
+        }
+        assert_eq!(
+            marshal_debug_trace_slot(sc.optimizer_debug_trace.as_ref()),
+            "null\n"
+        );
+
+        sc.enable_optimizer_debug_trace = true;
+        sc.optimizer_debug_trace = None;
+        {
+            let _g = enter_context_common(&sc, "unallocated");
+            record_named_values(&sc, vec![("a", TraceValue::int(1))]);
+        }
+        assert_eq!(
+            marshal_debug_trace_slot(sc.optimizer_debug_trace.as_ref()),
+            "null\n"
+        );
+    }
 }
