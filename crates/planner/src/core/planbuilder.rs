@@ -940,6 +940,8 @@ impl<'ast> PlanBuilder<'ast> {
             format: trace.format.clone(),
             optimizer_trace: trace.trace_plan,
             optimizer_trace_target: trace.trace_plan_target.clone(),
+            inner_start_offset: trace.inner_start_offset,
+            runtime_trace: Arc::new(parking_lot::Mutex::new(None)),
         })
     }
 

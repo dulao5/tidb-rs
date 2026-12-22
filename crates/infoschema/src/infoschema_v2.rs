@@ -1867,9 +1867,10 @@ fn referred_foreign_key_item_key(a: &ReferredForeignKeyItem) -> FkKey {
 
 /// The values of Go's `context.Context` the v2 lookups read: the refill option
 /// ([`with_refill_option`]).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Ctx {
     refill: Option<bool>,
+    trace_span: Option<tidb_execdetails::tracing::util::SpanHandle>,
 }
 
 impl Ctx {
@@ -1877,6 +1878,16 @@ impl Ctx {
     // glue: Go context.Background (M-GOCTX)
     pub fn background() -> Ctx {
         Ctx::default()
+    }
+
+    /// Attaches an active `TRACE` span handle for `infoschema.loadTableInfo` (D14.3).
+    // glue: D14.3 TRACE span propagation into InfoSchemaV2
+    pub fn with_trace_span(
+        mut self,
+        span: Option<tidb_execdetails::tracing::util::SpanHandle>,
+    ) -> Ctx {
+        self.trace_span = span;
+        self
     }
 }
 
@@ -2213,6 +2224,7 @@ impl InfoSchemaV2 {
         }
 
         // Maybe the table is evicted? need to reload.
+        let refill = ctx.refill.unwrap_or(true);
         let ret = self
             .load_table_info(
                 ctx,
@@ -2224,7 +2236,6 @@ impl InfoSchemaV2 {
             )
             .await?;
 
-        let refill = ctx.refill.unwrap_or(true);
         if refill {
             self.data.table_cache.set(old_key, Arc::clone(&ret));
         }
@@ -2512,7 +2523,7 @@ impl InfoSchemaV2 {
             };
             let mut out = Vec::with_capacity(simple.len());
             for item in simple {
-                match self.table_by_id_checked(_ctx, item.id).await {
+                match self.table_by_id_checked(_ctx.clone(), item.id).await {
                     Ok(Some(tbl)) => out.push(Arc::clone(tbl.meta())),
                     Ok(None) => {}
                     Err(err) if is_incompatible_metadata(&err) => {
@@ -2939,17 +2950,21 @@ impl InfoSchemaV2 {
             .get_table_referred_foreign_keys(schema, table, self.schema_meta_version())
     }
 
-    /// Go's failpoint `mockLoadTableInfoError` and tracing region are not ported.
+    /// Go's failpoint `mockLoadTableInfoError` is not ported.
     // go: infoschemaV2.loadTableInfo L1 [M-GOCTX]
     async fn load_table_info(
         &self,
-        _ctx: Ctx,
+        ctx: Ctx,
         tbl_id: i64,
         db_id: i64,
         ts: u64,
         schema_version: i64,
         name_hints: Option<(String, String)>,
     ) -> Result<TableRef, Error> {
+        let _trace_region = tidb_execdetails::tracing::util::start_region(
+            ctx.trace_span.as_ref(),
+            "infoschema.loadTableInfo",
+        );
         // Try to avoid repeated concurrency loading. Key includes `Data` pointer so isolated
         // test instances never share L3/L4 rejection state via the process global singleflight.
         let data_ptr = Arc::as_ptr(&self.data) as usize;

@@ -881,6 +881,11 @@ impl SortExec {
 
 #[async_trait]
 impl Executor for SortExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*sortexec.SortExec"
+    }
+
     // glue: M-SELF (Go struct embedding)
     fn base(&self) -> &BaseExecutorV2 {
         &self.base.base

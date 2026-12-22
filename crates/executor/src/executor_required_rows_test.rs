@@ -118,6 +118,11 @@ pub(crate) fn new_required_rows_data_source(
 
 #[async_trait]
 impl Executor for RequiredRowsDataSource {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*test.RequiredRowsDataSource"
+    }
+
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }
@@ -310,6 +315,7 @@ pub(crate) fn build_limit_exec(
         child_result: None,
         column_idxs_used_by_child: None,
         column_swap_helper: None,
+        trace_span: None,
     })
 }
 

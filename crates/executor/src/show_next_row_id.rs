@@ -63,6 +63,11 @@ impl ShowNextRowIDExec {
 
 #[async_trait]
 impl Executor for ShowNextRowIDExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.ShowNextRowIDExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base

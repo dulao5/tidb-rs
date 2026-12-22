@@ -63,6 +63,19 @@ pub trait SessionContext: Send {
         let killer = self.sql_killer();
         KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle())
     }
+    /// Active `TRACE` span handle (`None` outside `TRACE`, D14.3).
+    // glue: D14.3 TRACE span accessor on SessionContext
+    fn trace_span(&self) -> Option<tidb_execdetails::tracing::util::SpanHandle> {
+        None
+    }
+    /// Replaces the active `TRACE` span handle and returns the previous one (D14.3).
+    // glue: D14.3 TRACE span scoped swap on SessionContext
+    fn set_trace_span(
+        &mut self,
+        _span: Option<tidb_execdetails::tracing::util::SpanHandle>,
+    ) -> Option<tidb_execdetails::tracing::util::SpanHandle> {
+        None
+    }
     /// `GoCtx.Value(execdetails.StmtExecDetailKey)`: the statement's execution details the
     /// server records (the time spent writing the response), read by the slow log. `None`:
     /// a context without the value (not a statement of a client connection).

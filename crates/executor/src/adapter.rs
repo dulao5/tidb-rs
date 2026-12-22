@@ -130,8 +130,17 @@ impl RecordSet {
     ) -> Result<(), Error> {
         // log-skip: recordSet.Next:164 only recover() logs in Go; HandleSignal() returns directly
         sctx.sql_killer().handle_signal()?;
-        let (Some(e), Some(ctx)) = (self.executor.as_deref_mut(), self.exec_ctx.as_ref()) else {
+        let (Some(e), Some(base_ctx)) = (self.executor.as_deref_mut(), self.exec_ctx.as_ref())
+        else {
             return Err(Error::plain("the record set is closed"));
+        };
+        let trace_span = sctx.trace_span();
+        let next_ctx;
+        let ctx = if trace_span.is_some() || base_ctx.trace_span.is_some() {
+            next_ctx = base_ctx.with_trace_span(trace_span);
+            &next_ctx
+        } else {
+            base_ctx
         };
         match stmt.next(ctx, e, req).await {
             Ok(()) => {
@@ -535,6 +544,7 @@ impl ExecStmt {
             .kv_exec_details
             .clone()
             .or_else(|| sctx.kv_exec_details_handle());
+        ctx.trace_span = sctx.trace_span();
         if matches!(self.stmt_node.as_deref(), Some(ast::Stmt::Show(_))) {
             ctx.enable_show_widened_flens();
         }
@@ -549,8 +559,15 @@ impl ExecStmt {
     }
 
     /// PointGet short path for point exec directly from plan, keep only necessary steps
-    // go: ExecStmt.PointGet L2 (no tracing region; executor type checks through Executor::as_point_get)
+    // go: ExecStmt.PointGet L2 (executor type checks through Executor::as_point_get)
     pub async fn point_get(&mut self, sctx: &mut dyn SessionContext) -> Result<RecordSet, Error> {
+        let mut trace_guard = crate::trace::SctxTraceSpanGuard::enter(sctx, "ExecStmt.PointGet");
+        tidb_execdetails::tracing::util::log_kv(trace_guard.span(), "sql", self.origin_text());
+        self.point_get_inner(trace_guard.sctx()).await
+    }
+
+    // go-part: ExecStmt.PointGet
+    async fn point_get_inner(&mut self, sctx: &mut dyn SessionContext) -> Result<RecordSet, Error> {
         self.kv_exec_details = sctx.kv_exec_details_handle();
         self.observe_stmt_begin_for_top_sql(sctx);
         // a.checkPlanReplayerCapture of FinishExecuteStmt, before anything runs (see the
@@ -965,6 +982,12 @@ impl ExecStmt {
         ctx: &mut Option<ExecCtx>,
         e: &mut dyn Executor,
     ) -> Result<(), Error> {
+        let mut trace_guard =
+            crate::trace::SctxTraceSpanGuard::enter(sctx, "executor.handleNoDelayExecutor");
+        if let (Some(c), Some(span)) = (ctx.as_mut(), trace_guard.span_cloned()) {
+            c.trace_span = Some(span);
+        }
+        let sctx = trace_guard.sctx();
         // The "tidb_snapshot" / low-resolution TSO check is for the write executors (Delete,
         // Insert, Update, Replace, LoadData, DDL, ImportInto): none exists on the read path.
         let mut chk = exec::try_new_cache_chunk(e);
@@ -1014,6 +1037,7 @@ impl ExecStmt {
         };
         // defer: exec.Close(e), a.logAudit() (audit plugins are not ported).
         tidb_base::terror::log(exec::close(e).await.err().as_ref());
+        drop(trace_guard);
         err?;
         // a.handleStmtForeignKeyTrigger(ctx, e): foreign keys are the write path.
         Ok(())

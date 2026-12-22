@@ -3805,7 +3805,7 @@ async fn find_table_and_schema_by_name(
     let ctx = with_refill_option(Ctx::background(), false);
     for n in table_names {
         for s in schemas {
-            let tbl = match is.table_by_name(ctx, s, n).await {
+            let tbl = match is.table_by_name(ctx.clone(), s, n).await {
                 Ok(t) => t,
                 Err(err) if tidb_infoschema::error::ErrTableNotExists.equal(&err) => continue,
                 Err(err) => return Err(err),
@@ -4662,6 +4662,11 @@ impl DDLJobsReaderExec {
 
 #[async_trait]
 impl crate::internal::exec::executor::Executor for DDLJobsReaderExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.DDLJobsReaderExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &crate::internal::exec::executor::BaseExecutorV2 {
         &self.base

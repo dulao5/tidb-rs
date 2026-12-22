@@ -65,6 +65,11 @@ impl Drop for Source {
 
 #[async_trait]
 impl Executor for Source {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*test.Source"
+    }
+
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }

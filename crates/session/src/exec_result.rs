@@ -286,7 +286,11 @@ impl ExecStmtResult {
         self.closed = true;
         self.slot.lock().take();
         let run = se.running.take().expect("checked above");
-        if let Err(err) = finish_stmt(&mut se.core, None, &run.stmt).await {
+        let finish_res = {
+            let mut suspend = crate::session::TraceSpanSuspendGuard::suspend(&mut se.core);
+            finish_stmt(suspend.core_mut(), None, &run.stmt).await
+        };
+        if let Err(err) = finish_res {
             if let Err(err2) = crs.close().await {
                 tidb_base::log_error!(
                     "close detached record set failed",
@@ -324,8 +328,12 @@ async fn finish_running(se: &mut Session, rs: &mut RecordSet) -> Result<(), Erro
     }
     run.finished = true;
     let err1 = rs.finish(core).await;
-    // finishStmt(ctx, rs.se, err, rs.sql): `err` is always nil there.
-    let err2 = finish_stmt(core, None, &run.stmt).await;
+    // Go `execStmtResult.Finish` calls `finishStmt(context.Background(), rs.se, err, rs.sql)`
+    // (`pkg/session/session.go:2408`), outside any active runtime `TRACE` span.
+    let err2 = {
+        let mut suspend = crate::session::TraceSpanSuspendGuard::suspend(core);
+        finish_stmt(suspend.core_mut(), None, &run.stmt).await
+    };
     err1?;
     err2
 }

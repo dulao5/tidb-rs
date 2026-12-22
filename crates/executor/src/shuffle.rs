@@ -255,6 +255,11 @@ impl Drop for ShuffleExec {
 
 #[async_trait]
 impl Executor for ShuffleExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.ShuffleExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base.base
@@ -597,6 +602,11 @@ impl ShuffleReceiverExec {
 
 #[async_trait]
 impl Executor for ShuffleReceiverExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.shuffleReceiver"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base.base

@@ -56,6 +56,11 @@ impl Drop for BatchSource {
 
 #[async_trait]
 impl Executor for BatchSource {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*test.BatchSource"
+    }
+
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }
@@ -1172,6 +1177,11 @@ struct FaultySource {
 
 #[async_trait]
 impl Executor for FaultySource {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*test.FaultySource"
+    }
+
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }
@@ -1933,6 +1943,11 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill_once() {
         }
         #[async_trait]
         impl Executor for MultiRunSource {
+            // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+            fn go_type_name(&self) -> &'static str {
+                "*test.MultiRunSource"
+            }
+
             fn base(&self) -> &BaseExecutorV2 {
                 &self.base
             }
@@ -2797,6 +2812,11 @@ struct SpillAtSource {
 
 #[async_trait]
 impl Executor for SpillAtSource {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*test.SpillAtSource"
+    }
+
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }

@@ -822,6 +822,11 @@ impl ParallelNestedLoopApplyExec {
 
 #[async_trait]
 impl Executor for ParallelNestedLoopApplyExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.ParallelNestedLoopApplyExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base

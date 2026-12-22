@@ -84,6 +84,11 @@ fn set_first_err(mut first_err: Option<Error>, new_err: Option<Error>, msg: &str
 
 #[async_trait]
 impl Executor for CTEExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.CTEExec"
+    }
+
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }
@@ -1035,6 +1040,11 @@ mod tests {
 
     #[async_trait]
     impl Executor for MockIntExec {
+        // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+        fn go_type_name(&self) -> &'static str {
+            "*test.MockIntExec"
+        }
+
         fn base(&self) -> &BaseExecutorV2 {
             &self.base
         }
@@ -1078,6 +1088,10 @@ mod tests {
 
     #[async_trait]
     impl<F: Fn(i64) -> Option<i64> + Send + Sync> Executor for MockRecStepExec<F> {
+        // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+        fn go_type_name(&self) -> &'static str {
+            "*test.MockRecStepExec"
+        }
         fn base(&self) -> &BaseExecutorV2 {
             &self.base
         }
@@ -1288,6 +1302,11 @@ mod tests {
 
         #[async_trait]
         impl Executor for PausingRecExec {
+            // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+            fn go_type_name(&self) -> &'static str {
+                "*test.PausingRecExec"
+            }
+
             fn base(&self) -> &BaseExecutorV2 {
                 &self.base
             }
@@ -1450,6 +1469,11 @@ mod tests {
 
         #[async_trait]
         impl Executor for CorSeedExec {
+            // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+            fn go_type_name(&self) -> &'static str {
+                "*test.CorSeedExec"
+            }
+
             fn base(&self) -> &BaseExecutorV2 {
                 &self.base
             }

@@ -596,6 +596,11 @@ struct Src {
 
 #[async_trait]
 impl Executor for Src {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*test.Src"
+    }
+
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }
