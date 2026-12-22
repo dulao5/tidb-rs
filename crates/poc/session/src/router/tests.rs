@@ -10083,3 +10083,61 @@ fn d065_s2_unsynced_sysvar_matrix_strict_and_fallback_parity() {
         }
     }
 }
+
+/// Regression test for #1453 B2 (`executor/set:23`): when cluster-global
+/// `tidb_enable_noop_variables = OFF` is propagated via `sync_readonly_memory_globals`,
+/// `SHOW VARIABLES LIKE 'query_cache_type'` on the new stack must return 0 rows, and
+/// return 1 row once re-enabled.
+#[test]
+fn d065_s2_show_variables_honors_global_enable_noop_variables_off() {
+    use std::sync::atomic::Ordering;
+    use tidb_sessionctx::variable::session::sync_readonly_memory_globals;
+    use tidb_sessionctx::variable::tidb_vars::EnableNoopVariables;
+
+    struct NoopGuard(bool);
+    impl Drop for NoopGuard {
+        fn drop(&mut self) {
+            EnableNoopVariables.store(self.0, Ordering::SeqCst);
+        }
+    }
+    let _guard = NoopGuard(EnableNoopVariables.load(Ordering::SeqCst));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let mut r = real(NewStackMode::Fallback, &p);
+
+    sync_readonly_memory_globals(|name| {
+        (name == "tidb_enable_noop_variables").then(|| "OFF".to_owned())
+    });
+    assert!(!EnableNoopVariables.load(Ordering::SeqCst));
+    let off_res = rt
+        .block_on(r.query(&mut p, "SHOW VARIABLES LIKE 'query_cache_type'"))
+        .unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    let (_, off_rows) = decode_encoded_rows(off_res);
+    assert!(
+        off_rows.is_empty(),
+        "expected 0 rows when tidb_enable_noop_variables=OFF, got: {off_rows:?}"
+    );
+
+    sync_readonly_memory_globals(|name| {
+        (name == "tidb_enable_noop_variables").then(|| "ON".to_owned())
+    });
+    assert!(EnableNoopVariables.load(Ordering::SeqCst));
+    let on_res = rt
+        .block_on(r.query(&mut p, "SHOW VARIABLES LIKE 'query_cache_type'"))
+        .unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    let (_, on_rows) = decode_encoded_rows(on_res);
+    assert_eq!(
+        on_rows.len(),
+        1,
+        "expected 1 row when tidb_enable_noop_variables=ON, got: {on_rows:?}"
+    );
+    assert_eq!(on_rows[0][0].as_deref(), Some("query_cache_type"));
+}

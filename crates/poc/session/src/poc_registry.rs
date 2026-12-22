@@ -188,9 +188,10 @@ impl StmtGuard {
             if !self.results_valid() {
                 return ResultCheck::Fallback;
             }
-            let (_, res) = domain
-                .schema_validator()
-                .check(ts, self.version, None, true);
+            let (_, res) =
+                domain
+                    .schema_validator()
+                    .check_with_mdl(ts, self.version, Some(&[]), false, true);
             match res {
                 CheckResult::Succ => return ResultCheck::Valid,
                 CheckResult::Fail => return ResultCheck::SchemaChanged,
@@ -609,5 +610,183 @@ impl PocRegistry {
         let msg = src.to_string();
         let bare = msg.strip_prefix("[domain:8028]").unwrap_or(&msg).to_owned();
         tidb_mysql_protocol::SqlError::new(8028, bare).with_source_err(src)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::future::BoxFuture;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tidb_domain::{
+        DomainInitConfig, GlobalVersionEvent, InfoSyncer, RelatedSchemaChange, SchemaSyncer,
+        ServerInfo,
+    };
+    use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+    use tidb_kv::version::Version;
+    use tokio::sync::watch;
+
+    struct DummySyncer {
+        done_tx: watch::Sender<bool>,
+    }
+
+    impl DummySyncer {
+        fn new() -> Arc<Self> {
+            let (done_tx, _) = watch::channel(false);
+            Arc::new(Self { done_tx })
+        }
+    }
+
+    impl SchemaSyncer for DummySyncer {
+        fn init(&self) -> BoxFuture<'_, Result<(), tidb_base::Error>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn recv_global_version(&self) -> BoxFuture<'_, GlobalVersionEvent> {
+            Box::pin(std::future::pending())
+        }
+        fn watch_global_schema_ver(&self) {}
+        fn update_self_version(
+            &self,
+            _job_id: i64,
+            _version: i64,
+        ) -> BoxFuture<'_, Result<(), tidb_base::Error>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn done(&self) -> watch::Receiver<bool> {
+            self.done_tx.subscribe()
+        }
+        fn restart(&self) -> BoxFuture<'_, Result<(), tidb_base::Error>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn remove_self_version_path(&self) -> BoxFuture<'_, Result<(), tidb_base::Error>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn revoke_session(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn close(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    struct DummyStorage;
+
+    impl Storage for DummyStorage {
+        fn begin<'a>(&'a self, _opts: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+            Box::pin(async { Err(tidb_base::errors::new("unused")) })
+        }
+        fn get_snapshot(&self, _ver: Version) -> Arc<dyn Snapshot> {
+            unimplemented!("unused")
+        }
+        fn get_client(&self) -> Arc<dyn Client> {
+            unimplemented!("unused")
+        }
+        fn close(&self) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn uuid(&self) -> String {
+            "dummy".to_owned()
+        }
+        fn current_version<'a>(&'a self, _scope: &'a str) -> KvFuture<'a, Version> {
+            Box::pin(async { Err(tidb_base::errors::new("unused")) })
+        }
+        fn name(&self) -> String {
+            "dummy".to_owned()
+        }
+        fn describe(&self) -> String {
+            "dummy".to_owned()
+        }
+        fn get_min_safe_ts(&self, _scope: &str) -> u64 {
+            0
+        }
+    }
+
+    fn now_ts() -> u64 {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        ms << 18
+    }
+
+    /// Regression test (#1453): a PoC synced read admitted on schema version `v10` that overlaps
+    /// an unrelated table's DDL advancing the node to `v11` must return `ResultCheck::Valid`
+    /// (not `SchemaChanged` / MySQL 8028), while a validator restart past `v10` still returns
+    /// `ResultCheck::SchemaChanged`.
+    #[tokio::test]
+    async fn stmt_guard_check_results_survives_unrelated_ddl_without_8028() {
+        let domain = Arc::new(tidb_domain::new_domain_with_lease(
+            Arc::new(DummyStorage),
+            Duration::from_secs(45),
+        ));
+        let _ = domain
+            .init(DomainInitConfig {
+                info_syncer: Some(InfoSyncer::new_unregistered(
+                    ServerInfo::new("127.0.0.1".to_owned(), 4000, 10080),
+                    None,
+                    None,
+                    None,
+                )),
+                schema_syncer: Some(DummySyncer::new()),
+                skip_register_to_dashboard: true,
+                ..Default::default()
+            })
+            .await;
+        assert!(domain.is_registered());
+        let ts1 = now_ts();
+        domain.schema_validator().update(ts1, 0, 10, None);
+
+        let registry = Arc::new(PocRegistry {
+            domain: Some(Arc::clone(&domain)),
+            state: Mutex::new(State::default()),
+            admitted: AtomicU64::new(0),
+            invalidated: AtomicU64::new(0),
+            new_stack_pauses: AtomicU64::new(0),
+        });
+        let epoch = registry.current_epoch();
+        let guard = StmtGuard {
+            registry: Arc::clone(&registry),
+            id: 1,
+            epoch,
+            version: 10,
+        };
+        registry.state.lock().entries.insert(
+            1,
+            Entry {
+                version: 10,
+                epoch,
+                tables: Some(vec![101]),
+            },
+        );
+
+        // An unrelated table (id = 202) undergoes DDL, advancing schema version 10 -> 11.
+        let ts2 = ts1 + (1 << 18);
+        let unrelated_change = RelatedSchemaChange {
+            phy_tbl_ids: vec![202],
+            action_types: vec![tidb_model::ActionAddColumn.0 as u64],
+        };
+        domain
+            .schema_validator()
+            .update(ts2, 10, 11, Some(&unrelated_change));
+
+        // Read started at v10 / ts1 overlapping unrelated DDL v11 must succeed without spurious
+        // 8028 (`check_with_mdl(ts, ver, Some(&[]), false, true)`).
+        assert_eq!(
+            guard.check_results(Some(ts1)).await,
+            ResultCheck::Valid,
+            "unrelated DDL overlapping a PoC read must not fail with 8028"
+        );
+
+        // After validator stop + restart at v12, v10 is older than restart_schema_ver -> 8028.
+        domain.schema_validator().stop();
+        domain.schema_validator().restart_at(12);
+        domain
+            .schema_validator()
+            .update(ts2 + (1 << 18), 11, 12, None);
+        assert_eq!(
+            guard.check_results(Some(ts1)).await,
+            ResultCheck::SchemaChanged,
+            "schema version older than validator restart must still return SchemaChanged (8028)"
+        );
     }
 }

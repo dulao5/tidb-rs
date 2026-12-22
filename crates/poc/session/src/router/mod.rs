@@ -1820,8 +1820,10 @@ impl Router {
                     && !self.stale_read_as_of(&stmt);
                 // D06.5 §8.4.3: if the session holds a PoC-unfit sysvar value, fail closed on a
                 // real new-stack `Blocked(<owner>, <what>)` error instead of falling back to PoC
-                // or masking it with `poc_unfit_error`.
-                let poc_unfit_for_stmt = !matches!(stmt, ast::Stmt::Set(_))
+                // or masking it with `poc_unfit_error`. Only evaluated when `fallback` is enabled
+                // so `strict` mode pays zero scan overhead.
+                let poc_unfit_for_stmt = fallback
+                    && !matches!(stmt, ast::Stmt::Set(_))
                     && !Self::is_show_warnings_stmt(&stmt)
                     && self.poc_unfit_error(poc).is_some();
                 let op = if streaming {
@@ -1916,11 +1918,12 @@ impl Router {
                 }
             }
             Route::Poc(reason) => {
-                let poc_unfit_for_stmt = !matches!(stmt, ast::Stmt::Set(_))
-                    && !Self::is_show_warnings_stmt(&stmt)
-                    && self.poc_unfit_error(poc).is_some();
                 if let Reason::Blocked(ref block) = reason
-                    && (self.mode == NewStackMode::Strict || in_new_txn || poc_unfit_for_stmt)
+                    && (self.mode == NewStackMode::Strict
+                        || in_new_txn
+                        || (!matches!(stmt, ast::Stmt::Set(_))
+                            && !Self::is_show_warnings_stmt(&stmt)
+                            && self.poc_unfit_error(poc).is_some()))
                 {
                     poc.start_statement(Self::ast_stmt_type(&stmt), parse);
                     self.note(NOWHERE, block);
@@ -3187,11 +3190,10 @@ impl Router {
                     // The statement is started (metrics) only once it is known which engine
                     // answers: the PoC's EXECUTE path starts it itself.
                     poc.begin_command();
-                    let poc_unfit = self.poc_unfit_error(poc).is_some();
-                    let fallback = !external_shadow
-                        && self.mode != NewStackMode::Strict
-                        && !in_new_txn
-                        && !poc_unfit;
+                    let can_fallback =
+                        !external_shadow && self.mode != NewStackMode::Strict && !in_new_txn;
+                    let poc_unfit = can_fallback && self.poc_unfit_error(poc).is_some();
+                    let fallback = can_fallback && !poc_unfit;
                     let (new_res, fallback_exec) = match exec_params {
                         ExecParams::Poc(params, raw) => {
                             let res = self

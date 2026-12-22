@@ -203,8 +203,12 @@ impl Domain {
         #[cfg(test)]
         let _hook_guard = DOMAIN_SYSVAR_HOOK_LOCK.lock();
         let store = self.store();
-        let ctrl_slot = Arc::clone(&self.ctrl_handle);
-        register_get_external_timestamp(Arc::downgrade(&store), move || ctrl_slot.read().clone());
+        if store.get_oracle().is_some() {
+            let ctrl_slot = Arc::clone(&self.ctrl_handle);
+            register_get_external_timestamp(Arc::downgrade(&store), move || {
+                ctrl_slot.read().clone()
+            });
+        }
 
         let weak_store = Arc::downgrade(&store);
         *hook_state::SetLowResolutionTSOUpdateInterval.write() =
