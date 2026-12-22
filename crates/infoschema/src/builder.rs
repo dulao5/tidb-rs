@@ -1064,7 +1064,8 @@ impl Builder {
                 driver.db_info.clone(),
                 driver.table_from_meta,
                 schema_version,
-            )?;
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1096,12 +1097,15 @@ impl Builder {
         //         112: t2 (partition p0=107, p1=114, p2=115)
         //         113: t1
         // See https://github.com/pingcap/tidb/issues/54796
-        self.info_data.reset_before_full_load(schema_version);
+        self.info_data
+            .reset_before_full_load_async(schema_version)
+            .await;
 
         self.bundle.init_bundle_info_builder();
 
         for di in db_infos {
-            self.create_schema_tables_for_db(di, table_from_meta, schema_version)?;
+            self.create_schema_tables_for_db(di, table_from_meta, schema_version)
+                .await?;
         }
 
         // initMisc depends on the tables and schemas, so it should be called after createSchemaTablesForDB
@@ -1138,7 +1142,7 @@ pub type TableFromMetaFunc =
 
 impl Builder {
     // go: Builder.createSchemaTablesForDB L1 [M-MAPORDER]
-    fn create_schema_tables_for_db(
+    async fn create_schema_tables_for_db(
         &mut self,
         mut di: DBInfo,
         table_from_meta: TableFromMetaFunc,
@@ -1210,7 +1214,8 @@ impl Builder {
         // transient full-load map is not retained inside `schema_map`.
         if let Some(name2_id) = di.table_name2_id.take() {
             self.info_data
-                .add_name_only_batch(&di.name, di.id, schema_version, name2_id);
+                .add_name_only_batch_async(&di.name, di.id, schema_version, name2_id)
+                .await;
         }
         if special {
             // Go's addSpecialDB keeps the DBInfo with its tables (the same pointers).

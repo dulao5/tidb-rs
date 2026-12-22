@@ -890,9 +890,54 @@ impl Data {
         self.insert_compact_item(compact);
     }
 
-    /// Bulk-insert name-to-ID mappings for a single database during full load, interning the
-    /// database metadata once and inserting in bounded 128-entry chunks so concurrent readers
-    /// are never starved while avoiding per-table lock and `CIStr` overhead.
+    const RELOAD_WRITE_BATCH: usize = 256;
+
+    // glue: write one prepared chunk of `CompactTableItem`s into `by_id` and `by_name`
+    fn insert_name_only_chunk(&self, db: &Arc<InternedDb>, batch: &mut Vec<Arc<CompactTableItem>>) {
+        {
+            let mut by_id = self.by_id.write();
+            for compact in batch.iter() {
+                match by_id.get_mut(&compact.table_id) {
+                    Some(chain) => {
+                        chain.insert(Arc::clone(compact));
+                    }
+                    None => {
+                        by_id.insert(compact.table_id, VersionChain::One(Arc::clone(compact)));
+                    }
+                }
+            }
+        }
+        {
+            let mut by_name = self.by_name.write();
+            let mut added = 0usize;
+            let inner = match by_name.get_mut(db.name_l.as_ref()) {
+                Some(inner) => inner,
+                None => {
+                    by_name.insert(Arc::clone(&db.name_l), BTreeMap::new());
+                    by_name
+                        .get_mut(db.name_l.as_ref())
+                        .expect("just inserted db key")
+                }
+            };
+            for compact in batch.drain(..) {
+                if let Some(chain) = inner.get_mut(compact.table_name_l.as_ref()) {
+                    if chain.insert(compact) {
+                        added += 1;
+                    }
+                } else {
+                    let tbl_key = Arc::clone(&compact.table_name_l);
+                    inner.insert(tbl_key, VersionChain::One(compact));
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                self.by_name_entries.fetch_add(added, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Bulk-insert name-to-ID mappings for a single database during full load (sync variant),
+    /// interning the database metadata once and inserting in bounded chunks.
     // go-part: Builder.createSchemaTablesForDB
     pub fn add_name_only_batch(
         &self,
@@ -901,13 +946,12 @@ impl Data {
         schema_version: i64,
         entries: impl IntoIterator<Item = (String, i64)>,
     ) {
-        const BATCH_CHUNK: usize = 128;
         let db = self.intern_db(db_id, db_name);
         let mut iter = entries.into_iter();
-        let mut batch: Vec<Arc<CompactTableItem>> = Vec::with_capacity(BATCH_CHUNK);
+        let mut batch: Vec<Arc<CompactTableItem>> = Vec::with_capacity(Self::RELOAD_WRITE_BATCH);
         loop {
             batch.clear();
-            for (name, table_id) in iter.by_ref().take(BATCH_CHUNK) {
+            for (name, table_id) in iter.by_ref().take(Self::RELOAD_WRITE_BATCH) {
                 let (table_name_l, table_name_o) = compact_table_name_from_orig(name);
                 batch.push(Arc::new(CompactTableItem {
                     db: Arc::clone(&db),
@@ -921,46 +965,42 @@ impl Data {
             if batch.is_empty() {
                 break;
             }
-            {
-                let mut by_id = self.by_id.write();
-                for compact in &batch {
-                    match by_id.get_mut(&compact.table_id) {
-                        Some(chain) => {
-                            chain.insert(Arc::clone(compact));
-                        }
-                        None => {
-                            by_id.insert(compact.table_id, VersionChain::One(Arc::clone(compact)));
-                        }
-                    }
-                }
+            self.insert_name_only_chunk(&db, &mut batch);
+        }
+    }
+
+    /// Non-starving async bulk-insert of name-to-ID mappings for a single database during full
+    /// reload (D06.3 part2-560-spec.md §7.3), yielding cooperatively between 256-entry write
+    /// batches so concurrent readers and Tokio tasks are not starved.
+    // go-part: Builder.createSchemaTablesForDB
+    pub async fn add_name_only_batch_async(
+        &self,
+        db_name: &CIStr,
+        db_id: i64,
+        schema_version: i64,
+        entries: impl IntoIterator<Item = (String, i64)>,
+    ) {
+        let db = self.intern_db(db_id, db_name);
+        let mut iter = entries.into_iter();
+        let mut batch: Vec<Arc<CompactTableItem>> = Vec::with_capacity(Self::RELOAD_WRITE_BATCH);
+        loop {
+            batch.clear();
+            for (name, table_id) in iter.by_ref().take(Self::RELOAD_WRITE_BATCH) {
+                let (table_name_l, table_name_o) = compact_table_name_from_orig(name);
+                batch.push(Arc::new(CompactTableItem {
+                    db: Arc::clone(&db),
+                    table_id,
+                    schema_version,
+                    table_name_l,
+                    table_name_o,
+                    tomb: false,
+                }));
             }
-            {
-                let mut by_name = self.by_name.write();
-                let mut added = 0usize;
-                let inner = match by_name.get_mut(db.name_l.as_ref()) {
-                    Some(inner) => inner,
-                    None => {
-                        by_name.insert(Arc::clone(&db.name_l), BTreeMap::new());
-                        by_name
-                            .get_mut(db.name_l.as_ref())
-                            .expect("just inserted db key")
-                    }
-                };
-                for compact in batch.drain(..) {
-                    if let Some(chain) = inner.get_mut(compact.table_name_l.as_ref()) {
-                        if chain.insert(compact) {
-                            added += 1;
-                        }
-                    } else {
-                        let tbl_key = Arc::clone(&compact.table_name_l);
-                        inner.insert(tbl_key, VersionChain::One(compact));
-                        added += 1;
-                    }
-                }
-                if added > 0 {
-                    self.by_name_entries.fetch_add(added, Ordering::Relaxed);
-                }
+            if batch.is_empty() {
+                break;
             }
+            self.insert_name_only_chunk(&db, &mut batch);
+            tokio::task::yield_now().await;
         }
     }
 
@@ -1534,6 +1574,34 @@ impl Data {
         reset_pid2_tid_before_full_load(&self.pid2tid, schema_version);
         reset_fk_before_full_load(&self.referred_foreign_keys, schema_version);
     }
+
+    /// Non-starving async variant of [`Self::reset_before_full_load`] (D06.3 part2-560-spec.md
+    /// §7.3), yielding cooperatively between 256-entry write chunks so concurrent readers and
+    /// Tokio tasks are not starved during full reload.
+    // go-part: Data.resetBeforeFullLoad
+    pub async fn reset_before_full_load_async(&self, schema_version: i64) {
+        reset_table_info_resident_before_full_load(&self.table_info_resident, schema_version);
+
+        let mut id_cursor: Option<i64> = None;
+        while reset_by_id_chunk(&self.by_id, schema_version, &mut id_cursor) {
+            tokio::task::yield_now().await;
+        }
+        let mut name_cursor: Option<(Arc<str>, Arc<str>)> = None;
+        while reset_by_name_chunk(
+            &self.by_name,
+            &self.by_name_entries,
+            schema_version,
+            &mut name_cursor,
+        ) {
+            tokio::task::yield_now().await;
+        }
+
+        reset_schema_map_before_full_load(&self.schema_map, schema_version);
+        reset_schema_id2_name_before_full_load(&self.schema_id2_name, schema_version);
+
+        reset_pid2_tid_before_full_load(&self.pid2tid, schema_version);
+        reset_fk_before_full_load(&self.referred_foreign_keys, schema_version);
+    }
 }
 
 /// The items of `bt` a Go reset function marks, in its (descending) order: the greatest
@@ -1552,34 +1620,91 @@ fn reset_pivots<K: Ord, V: Clone>(bt: &BTreeMap<K, V>, same: impl Fn(&V, &V) -> 
     items
 }
 
+const RESET_CHUNK: usize = 256;
+
+// glue: advance one 256-entry write chunk of `reset_by_id_before_full_load`
+fn reset_by_id_chunk(ptr: &IdIndex, schema_version: i64, cursor: &mut Option<i64>) -> bool {
+    let mut processed = 0usize;
+    let mut next_cursor: Option<i64> = None;
+    {
+        let mut by_id = ptr.write();
+        let lower = match *cursor {
+            None => Bound::Unbounded,
+            Some(id) => Bound::Excluded(id),
+        };
+        for (&tid, chain) in by_id.range_mut((lower, Bound::Unbounded)) {
+            let tomb = chain.latest().to_tombstone(schema_version);
+            chain.insert(tomb);
+            next_cursor = Some(tid);
+            processed += 1;
+            if processed >= RESET_CHUNK {
+                break;
+            }
+        }
+    }
+    *cursor = next_cursor;
+    processed >= RESET_CHUNK
+}
+
 // go: resetByIDBeforeFullLoad L2 (A3: chunked in-place chain tombstone update; same items as Go's batches)
 fn reset_by_id_before_full_load(ptr: &IdIndex, schema_version: i64) {
-    const RESET_CHUNK: usize = 256;
     let mut cursor: Option<i64> = None;
-    loop {
-        let mut processed = 0usize;
-        let mut next_cursor: Option<i64> = None;
-        {
-            let mut by_id = ptr.write();
-            let lower = match cursor {
-                None => Bound::Unbounded,
-                Some(id) => Bound::Excluded(id),
+    while reset_by_id_chunk(ptr, schema_version, &mut cursor) {}
+}
+
+// glue: advance one 256-entry write chunk of `reset_by_name_before_full_load`
+fn reset_by_name_chunk(
+    ptr: &NameIndex,
+    by_name_entries: &AtomicUsize,
+    schema_version: i64,
+    cursor: &mut Option<(Arc<str>, Arc<str>)>,
+) -> bool {
+    let mut processed = 0usize;
+    let mut added = 0usize;
+    let mut next_cursor: Option<(Arc<str>, Arc<str>)> = None;
+    {
+        let mut by_name = ptr.write();
+        let outer_lower = match cursor.as_ref() {
+            None => Bound::Unbounded,
+            Some((cur_db, _)) => Bound::Included(cur_db.as_ref()),
+        };
+        'outer: for (db_l, inner) in by_name.range_mut::<str, _>((outer_lower, Bound::Unbounded)) {
+            let inner_lower = match cursor.as_ref() {
+                Some((cur_db, cur_tbl)) if db_l.as_ref() == cur_db.as_ref() => {
+                    Bound::Excluded(cur_tbl.as_ref())
+                }
+                _ => Bound::Unbounded,
             };
-            for (&tid, chain) in by_id.range_mut((lower, Bound::Unbounded)) {
-                let tomb = chain.latest().to_tombstone(schema_version);
-                chain.insert(tomb);
-                next_cursor = Some(tid);
+            for (tbl_l, chain) in inner.range_mut::<str, _>((inner_lower, Bound::Unbounded)) {
+                // Preserve Go's exact `reset_pivots` casing selection when case-only renames
+                // exist in the same `(db_l, table_l)` chain: the last distinct
+                // `(db_name, table_name)` pivot in descending order wins the
+                // `(db_l, table_l, schema_version)` tombstone slot.
+                let mut last_pivot: Option<&CompactTableItem> = None;
+                for item in chain.as_slice().iter().rev() {
+                    if last_pivot.is_none_or(|p| !p.same_db_and_table_cistr(item)) {
+                        last_pivot = Some(item);
+                    }
+                }
+                if let Some(pivot) = last_pivot {
+                    let tomb = pivot.to_tombstone(schema_version);
+                    if chain.insert(tomb) {
+                        added += 1;
+                    }
+                }
+                next_cursor = Some((Arc::clone(db_l), Arc::clone(tbl_l)));
                 processed += 1;
                 if processed >= RESET_CHUNK {
-                    break;
+                    break 'outer;
                 }
             }
         }
-        if processed < RESET_CHUNK {
-            break;
+        if added > 0 {
+            by_name_entries.fetch_add(added, Ordering::Relaxed);
         }
-        cursor = next_cursor;
     }
+    *cursor = next_cursor;
+    processed >= RESET_CHUNK
 }
 
 // go: resetByNameBeforeFullLoad L2 (A3: chunked in-place two-level chain tombstone update; same items as Go's batches)
@@ -1588,63 +1713,33 @@ fn reset_by_name_before_full_load(
     by_name_entries: &AtomicUsize,
     schema_version: i64,
 ) {
-    const RESET_CHUNK: usize = 256;
     let mut cursor: Option<(Arc<str>, Arc<str>)> = None;
+    while reset_by_name_chunk(ptr, by_name_entries, schema_version, &mut cursor) {}
+}
+
+// glue: chunked write helper for auxiliary index resets (avoids 1 write lock per tombstone)
+fn btree_set_chunked<K: Ord, V>(
+    ptr: &Index<K, V>,
+    items: Vec<V>,
+    mut to_tomb: impl FnMut(V) -> (K, V),
+) {
+    let mut iter = items.into_iter();
     loop {
-        let mut processed = 0usize;
-        let mut added = 0usize;
-        let mut next_cursor: Option<(Arc<str>, Arc<str>)> = None;
-        {
-            let mut by_name = ptr.write();
-            let outer_lower = match &cursor {
-                None => Bound::Unbounded,
-                Some((cur_db, _)) => Bound::Included(cur_db.as_ref()),
-            };
-            'outer: for (db_l, inner) in
-                by_name.range_mut::<str, _>((outer_lower, Bound::Unbounded))
-            {
-                let inner_lower = match &cursor {
-                    Some((cur_db, cur_tbl)) if db_l.as_ref() == cur_db.as_ref() => {
-                        Bound::Excluded(cur_tbl.as_ref())
-                    }
-                    _ => Bound::Unbounded,
-                };
-                for (tbl_l, chain) in inner.range_mut::<str, _>((inner_lower, Bound::Unbounded)) {
-                    // Preserve Go's exact `reset_pivots` casing selection when case-only renames
-                    // exist in the same `(db_l, table_l)` chain: the last distinct
-                    // `(db_name, table_name)` pivot in descending order wins the
-                    // `(db_l, table_l, schema_version)` tombstone slot.
-                    let mut last_pivot: Option<&CompactTableItem> = None;
-                    for item in chain.as_slice().iter().rev() {
-                        if last_pivot.is_none_or(|p| !p.same_db_and_table_cistr(item)) {
-                            last_pivot = Some(item);
-                        }
-                    }
-                    if let Some(pivot) = last_pivot {
-                        let tomb = pivot.to_tombstone(schema_version);
-                        if chain.insert(tomb) {
-                            added += 1;
-                        }
-                    }
-                    next_cursor = Some((Arc::clone(db_l), Arc::clone(tbl_l)));
-                    processed += 1;
-                    if processed >= RESET_CHUNK {
-                        break 'outer;
-                    }
-                }
-            }
-            if added > 0 {
-                by_name_entries.fetch_add(added, Ordering::Relaxed);
-            }
+        let mut batch = Vec::with_capacity(RESET_CHUNK);
+        for item in iter.by_ref().take(RESET_CHUNK) {
+            batch.push(to_tomb(item));
         }
-        if processed < RESET_CHUNK {
+        if batch.is_empty() {
             break;
         }
-        cursor = next_cursor;
+        let mut m = ptr.write();
+        for (k, v) in batch {
+            m.insert(k, v);
+        }
     }
 }
 
-// go: resetTableInfoResidentBeforeFullLoad L2 (A3: collects the items, then writes)
+// go: resetTableInfoResidentBeforeFullLoad L2 (A3: collects the items, then writes in chunks)
 fn reset_table_info_resident_before_full_load(
     ptr: &Index<ResidentKey, TableInfoItem>,
     schema_version: i64,
@@ -1652,7 +1747,7 @@ fn reset_table_info_resident_before_full_load(
     let items = reset_pivots(&ptr.read(), |p, i| {
         p.db_name == i.db_name && p.table_id == i.table_id
     });
-    for item in items {
+    btree_set_chunked(ptr, items, |item| {
         let t = TableInfoItem {
             db_name: item.db_name,
             table_id: item.table_id,
@@ -1660,57 +1755,57 @@ fn reset_table_info_resident_before_full_load(
             table_info: None,
             tomb: true,
         };
-        btree_set(ptr, table_info_item_key(&t), t);
-    }
+        (table_info_item_key(&t), t)
+    });
 }
 
-// go: resetSchemaMapBeforeFullLoad L2 (A3: collects the items, then writes)
+// go: resetSchemaMapBeforeFullLoad L2 (A3: collects the items, then writes in chunks)
 fn reset_schema_map_before_full_load(ptr: &Index<SchemaKey, SchemaItem>, schema_version: i64) {
     let items = reset_pivots(&ptr.read(), |p, i| p.name() == i.name());
-    for item in items {
+    btree_set_chunked(ptr, items, |item| {
         let s = SchemaItem {
             db_info: item.db_info,
             schema_version,
             tomb: true,
         };
-        btree_set(ptr, schema_item_key(&s), s);
-    }
+        (schema_item_key(&s), s)
+    });
 }
 
-// go: resetSchemaID2NameBeforeFullLoad L2 (A3: collects the items, then writes)
+// go: resetSchemaID2NameBeforeFullLoad L2 (A3: collects the items, then writes in chunks)
 fn reset_schema_id2_name_before_full_load(ptr: &Index<IdKey, SchemaIDName>, schema_version: i64) {
     let items = reset_pivots(&ptr.read(), |p, i| p.id == i.id);
-    for item in items {
+    btree_set_chunked(ptr, items, |item| {
         let s = SchemaIDName {
             id: item.id,
             name: item.name,
             schema_version,
             tomb: true,
         };
-        btree_set(ptr, schema_id_name_key(&s), s);
-    }
+        (schema_id_name_key(&s), s)
+    });
 }
 
-// go: resetPID2TIDBeforeFullLoad L2 (A3: collects the items, then writes; same items as Go's batches)
+// go: resetPID2TIDBeforeFullLoad L2 (A3: collects the items, then writes in chunks; same items as Go's batches)
 fn reset_pid2_tid_before_full_load(ptr: &Index<IdKey, PartitionItem>, schema_version: i64) {
     let items = reset_pivots(&ptr.read(), |p, i| p.partition_id == i.partition_id);
-    for item in items {
+    btree_set_chunked(ptr, items, |item| {
         let p = PartitionItem {
             partition_id: item.partition_id,
             table_id: item.table_id,
             schema_version,
             tomb: true,
         };
-        btree_set(ptr, partition_item_key(&p), p);
-    }
+        (partition_item_key(&p), p)
+    });
 }
 
-// go: resetFKBeforeFullLoad L2 (A3: collects the items, then writes)
+// go: resetFKBeforeFullLoad L2 (A3: collects the items, then writes in chunks)
 fn reset_fk_before_full_load(ptr: &Index<FkKey, ReferredForeignKeyItem>, schema_version: i64) {
     let items = reset_pivots(&ptr.read(), |p, i| {
         p.db_name == i.db_name && p.table_name == i.table_name
     });
-    for item in items {
+    btree_set_chunked(ptr, items, |item| {
         let f = ReferredForeignKeyItem {
             db_name: item.db_name,
             table_name: item.table_name,
@@ -1718,8 +1813,8 @@ fn reset_fk_before_full_load(ptr: &Index<FkKey, ReferredForeignKeyItem>, schema_
             tomb: true,
             referred_fk_info: Vec::new(),
         };
-        btree_set(ptr, referred_foreign_key_item_key(&f), f);
-    }
+        (referred_foreign_key_item_key(&f), f)
+    });
 }
 
 // go: compareTableInfoItem L2 (A3: the order is the map key)
