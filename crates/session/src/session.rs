@@ -1251,6 +1251,7 @@ async fn handle_subquery_async_eval_retry(
         let mut sub_sctx = SubquerySessionCtx {
             vars: &mut core.sctx.vars,
             shared: &pending.shared,
+            trace_span: core.sctx.active_trace_span.clone(),
         };
         tidb_executor::select::eval_subquery_first_row(
             &mut sub_sctx,
@@ -1277,6 +1278,7 @@ async fn handle_subquery_async_eval_retry(
                 let mut sub_sctx = SubquerySessionCtx {
                     vars: &mut core.sctx.vars,
                     shared: &pending.shared,
+                    trace_span: core.sctx.active_trace_span.clone(),
                 };
                 res = tidb_executor::select::eval_subquery_first_row(
                     &mut sub_sctx,
@@ -3925,6 +3927,7 @@ impl SessionContext for SessionCore {
     ) -> Option<tidb_planner::planctx::EvalSubqueryFirstRowFn> {
         let refresh_expr_ctx = base_plan_ctx.refresh_expr_ctx.clone()?;
         let eval_state = self.sctx.subquery_eval_state.as_ref().map(Arc::clone);
+        let compile_trace_span = self.sctx.active_trace_span.clone();
         let sub_shared = SubquerySessionShared {
             store: Arc::clone(&self.sctx.store),
             store_wired: self.sctx.store_wired,
@@ -3966,6 +3969,7 @@ impl SessionContext for SessionCore {
                     let mut sub_sctx = SubquerySessionCtx {
                         vars,
                         shared: &sub_shared,
+                        trace_span: compile_trace_span.clone(),
                     };
                     let fut =
                         tidb_executor::select::eval_subquery_first_row(&mut sub_sctx, plan, is_v2);
@@ -4523,9 +4527,19 @@ struct SubquerySessionShared {
 struct SubquerySessionCtx<'a> {
     vars: &'a mut SessionVars,
     shared: &'a SubquerySessionShared,
+    trace_span: Option<tidb_execdetails::tracing::util::SpanHandle>,
 }
 
 impl SessionContext for SubquerySessionCtx<'_> {
+    fn trace_span(&self) -> Option<tidb_execdetails::tracing::util::SpanHandle> {
+        self.trace_span.clone()
+    }
+    fn set_trace_span(
+        &mut self,
+        span: Option<tidb_execdetails::tracing::util::SpanHandle>,
+    ) -> Option<tidb_execdetails::tracing::util::SpanHandle> {
+        std::mem::replace(&mut self.trace_span, span)
+    }
     fn get_session_vars(&self) -> &SessionVars {
         self.vars
     }
@@ -7861,6 +7875,18 @@ fn extract_runtime_trace_inner_sql(
         .to_owned()
 }
 
+/// Matches Go `pkg/executor/trace.go:284-287, 306-309`: a direct `err.(*terror.Error)` type
+/// assertion only matches unstacked `*terror.Error` values (`FastGen*` / `NewStd`); stack-wrapped
+/// errors (`GenWithStack*` / `errors.Trace`) evaluate to `0`.
+// glue: Go `err.(*terror.Error)` parity in TraceExec.{executeChild,drainRecordSet}
+fn trace_log_err_code(err: &Error) -> u16 {
+    if !tidb_base::errors::has_stack(err) && !err.rfc_code().is_empty() {
+        tidb_base::terror::to_sql_error(err).code
+    } else {
+        0
+    }
+}
+
 /// Executes the inner statement of runtime `TRACE [FORMAT = 'row' | 'json' | 'log']`, collects
 /// all spans under the root `"trace"` span, and stores them on `trace_plan.runtime_trace` so
 /// `executorBuilder::build_trace` / `TraceExec` can render them (D14.3, spec §4.3).
@@ -7925,7 +7951,7 @@ async fn execute_runtime_trace_child(
             if tidb_base::blocked::blocked_by(&err).is_some() {
                 blocked_err = Some(err);
             } else {
-                let err_code = tidb_base::terror::to_sql_error(&err).code;
+                let err_code = trace_log_err_code(&err);
                 root_span.event(format!("execute with error({err_code}): {err}"));
             }
         }
@@ -8000,7 +8026,7 @@ async fn drain_record_set(
             if tidb_base::blocked::blocked_by(&err).is_some() {
                 return Err(err);
             }
-            let err_code = tidb_base::terror::to_sql_error(&err).code;
+            let err_code = trace_log_err_code(&err);
             root_span.event(format!("execute with error({err_code}): {err}"));
             return Ok(());
         }
@@ -8014,11 +8040,13 @@ async fn drain_record_set(
                     let _ = rs.close(se).await;
                     return Err(err);
                 }
-                let err_code = tidb_base::terror::to_sql_error(&err).code;
+                let err_code = trace_log_err_code(&err);
                 root_span.event(format!("execute with error({err_code}): {err}"));
                 if let Err(close_err) = rs.close(se).await {
-                    let close_code = tidb_base::terror::to_sql_error(&close_err).code;
-                    root_span.event(format!("close with error({close_code}): {close_err}"));
+                    tidb_base::log_error!(
+                        "run trace close result with error",
+                        "error" => &close_err,
+                    );
                 }
                 return Ok(());
             }
@@ -8028,8 +8056,10 @@ async fn drain_record_set(
                     "execute done, ReturnRow: {row_count}, ModifyRow: {affected}"
                 ));
                 if let Err(close_err) = rs.close(se).await {
-                    let close_code = tidb_base::terror::to_sql_error(&close_err).code;
-                    root_span.event(format!("close with error({close_code}): {close_err}"));
+                    tidb_base::log_error!(
+                        "run trace close result with error",
+                        "error" => &close_err,
+                    );
                 }
                 return Ok(());
             }

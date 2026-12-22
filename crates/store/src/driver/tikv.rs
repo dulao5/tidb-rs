@@ -1117,6 +1117,8 @@ impl KVSnapshot {
             )
         };
         let trace_span = ctx.trace_span().cloned();
+        let _get_region =
+            tidb_execdetails::tracing::util::start_region(trace_span.as_ref(), "tikvSnapshot.get");
         let scope = super::ExecDetailsScope::new(exec_details.as_ref());
         let fut = std::pin::pin!(async {
             let mut inner = self.inner.lock().await;
