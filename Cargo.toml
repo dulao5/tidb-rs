@@ -240,8 +240,10 @@ tidb-server = { path = "crates/server" }
 # (`client-rust#145`, 210e6c38, D14.3 Part 3 TR-0 `TRACE` Option K1), `DiagClient` resolving
 # locks / PD `GetOperator` / `load_regions_in_key_range` (`client-rust#146`, ed0101c5, D12.15 P0),
 # and opt-in `SourceStmtInfo` (`kvrpcpb::Context.source_stmt.{connection_id, session_alias}`) plus
-# lazy `ResolvingLocksGuard` (`client-rust#147`, 39f2f26f, tidb-rs#1454).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "39f2f26fe99c1f69156c8c3095d38482755ca520", default-features = false, features = ["client-go-metrics"] }
+# lazy `ResolvingLocksGuard` (`client-rust#147`, 39f2f26f, tidb-rs#1454), and non-blocking
+# background PD reconnect with stale-leader/closed-TSO throttle bypass (`client-rust#148`,
+# e5212c4a, tidb-rs#1460).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "e5212c4a3d2dc69bdc76a05839dbca023c2bc112", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"

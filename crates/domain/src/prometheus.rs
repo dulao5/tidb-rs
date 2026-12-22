@@ -6,21 +6,23 @@
 //!   the server responds with HTTP `405 Method Not Allowed` or `501 Not Implemented`.
 //! - Supports both `http://` and `https://` via `hyper::client::conn::http1` + `tokio-rustls`
 //!   using system CA roots only (matching Go `crypto/x509.SystemCertPool` / `net/http.DefaultTransport`,
-//!   with no bundled Mozilla/webpki root store), handles HTTP/1.1 `Content-Length` and chunked
-//!   framing without stalling on keep-alive proxies, and follows HTTP redirects (up to 10 hops,
-//!   matching Go `http.DefaultClient`).
+//!   with no bundled Mozilla/webpki root store), honors `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`
+//!   (and lowercase variants, including `CONNECT` tunneling for HTTPS and `Proxy-Authorization`),
+//!   handles HTTP/1.1 `Content-Length` and chunked framing without stalling on keep-alive proxies,
+//!   and follows HTTP redirects (up to 10 hops, matching Go `http.DefaultClient`).
 //! - Decodes Prometheus JSON matrix envelopes (`{"status":"success","data":{"resultType":"matrix",...}}`),
 //!   including `"NaN"`, `"+Inf"`, `"-Inf"`, and Prometheus API errors (`status == "error"` or non-2xx
 //!   HTTP status codes mapped to [`PromQueryError::Api`] so callers match Go `promv1.Error` formatting).
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
+use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::header::{CONNECTION, CONTENT_TYPE, HOST, LOCATION};
+use hyper::header::{CONNECTION, CONTENT_TYPE, HOST, LOCATION, PROXY_AUTHORIZATION};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
@@ -28,10 +30,12 @@ use serde::Deserialize;
 use tidb_base::gostd::strconv::format_float;
 use tidb_base::gostd::time as gotime;
 use tidb_base::{Error, errors};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 const MAX_REDIRECTS: usize = 10;
+const MAX_CONNECT_HEADER_BYTES: usize = 16 * 1024;
 
 /// Prometheus query range (`promv1.Range`).
 #[derive(Clone, Debug)]
@@ -130,16 +134,18 @@ pub async fn query_range(
     range: &PromQueryRange,
     timeout: Duration,
 ) -> Result<PromValue, PromQueryError> {
-    query_range_with_tls(prometheus_addr, query, range, timeout, None).await
+    let proxy_cfg = ProxyConfig::from_env();
+    query_range_with_options(prometheus_addr, query, range, timeout, None, &proxy_cfg).await
 }
 
-// glue: internal query_range entry allowing tests to inject a custom TLS root config
-async fn query_range_with_tls(
+// glue: internal query_range entry allowing tests to inject TLS roots and proxy env config
+async fn query_range_with_options(
     prometheus_addr: &str,
     query: &str,
     range: &PromQueryRange,
     timeout: Duration,
     tls_override: Option<Arc<rustls::ClientConfig>>,
+    proxy_cfg: &ProxyConfig,
 ) -> Result<PromValue, PromQueryError> {
     let base = parse_http_base(prometheus_addr)?;
     let path = if base.path == "/" {
@@ -163,6 +169,7 @@ async fn query_range_with_tls(
         Some(Bytes::from(form.clone())),
         deadline,
         tls_override.as_ref(),
+        proxy_cfg,
     )
     .await?;
     if status == 405 || status == 501 {
@@ -173,6 +180,7 @@ async fn query_range_with_tls(
             None,
             deadline,
             tls_override.as_ref(),
+            proxy_cfg,
         )
         .await?;
         status = fallback.0;
@@ -208,6 +216,329 @@ impl ParsedPromUrl {
         let scheme = if self.https { "https" } else { "http" };
         format!("{scheme}://{}{}", self.host_header, self.path)
     }
+
+    // glue: host:port authority formatted for HTTP CONNECT (IPv6 bracketed)
+    fn connect_authority(&self) -> String {
+        if self.connect_host.contains(':') {
+            format!("[{}]:{}", self.connect_host, self.port)
+        } else {
+            format!("{}:{}", self.connect_host, self.port)
+        }
+    }
+}
+
+/// Environment proxy configuration mirroring Go `golang.org/x/net/http/httpproxy.Config`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ProxyConfig {
+    http_proxy: String,
+    https_proxy: String,
+    no_proxy: String,
+    cgi: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProxyUrl {
+    https: bool,
+    connect_host: String,
+    port: u16,
+    /// Pre-encoded `"Basic <base64>"` value for `Proxy-Authorization` when userinfo is present.
+    proxy_auth_header: Option<String>,
+}
+
+impl ProxyConfig {
+    // glue: Go httpproxy.FromEnvironment (uppercase takes precedence over lowercase)
+    fn from_env() -> Self {
+        Self {
+            http_proxy: env_any(&["HTTP_PROXY", "http_proxy"]),
+            https_proxy: env_any(&["HTTPS_PROXY", "https_proxy"]),
+            no_proxy: env_any(&["NO_PROXY", "no_proxy"]),
+            cgi: std::env::var("REQUEST_METHOD")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false),
+        }
+    }
+
+    // glue: Go httpproxy.config.proxyForURL
+    fn proxy_for_url(&self, target: &ParsedPromUrl) -> Result<Option<ProxyUrl>, Error> {
+        let raw = if target.https {
+            self.https_proxy.as_str()
+        } else {
+            self.http_proxy.as_str()
+        };
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let Some(proxy) = parse_proxy_url(raw)? else {
+            return Ok(None);
+        };
+        if !target.https && self.cgi {
+            return Err(errors::new(
+                "refusing to use HTTP_PROXY value in CGI environment; see golang.org/s/cgihttpproxy",
+            ));
+        }
+        if !self.use_proxy(&target.connect_host, target.port) {
+            return Ok(None);
+        }
+        Ok(Some(proxy))
+    }
+
+    // glue: Go httpproxy.config.useProxy (localhost/loopback bypass + NO_PROXY IP/CIDR/domain matchers)
+    fn use_proxy(&self, host: &str, port: u16) -> bool {
+        if host.is_empty() {
+            return true;
+        }
+        if host == "localhost" {
+            return false;
+        }
+        let target_ip = host.parse::<IpAddr>().ok();
+        if let Some(ip) = target_ip
+            && ip.is_loopback()
+        {
+            return false;
+        }
+        let target_host = host.trim().to_ascii_lowercase();
+        let target_port = port.to_string();
+
+        for raw_entry in self.no_proxy.split(',') {
+            let entry = raw_entry.trim().to_ascii_lowercase();
+            if entry.is_empty() {
+                continue;
+            }
+            if entry == "*" {
+                return false;
+            }
+            if let Some((net_ip, prefix_len)) = parse_cidr(&entry) {
+                if let Some(ip) = target_ip
+                    && ip_in_cidr(ip, net_ip, prefix_len)
+                {
+                    return false;
+                }
+                continue;
+            }
+            let (phost, pport) = split_no_proxy_host_port(&entry);
+            if phost.is_empty() {
+                continue;
+            }
+            if let Ok(entry_ip) = phost.parse::<IpAddr>() {
+                if let Some(ip) = target_ip
+                    && ip_equal_canonical(ip, entry_ip)
+                    && (pport.is_empty() || pport == target_port)
+                {
+                    return false;
+                }
+                continue;
+            }
+            if target_ip.is_some() {
+                continue;
+            }
+            // Domain match (Go httpproxy/proxy.go:261-273, 365-372):
+            // `foo.com` matches `foo.com` and `a.foo.com`;
+            // `.foo.com` / `*.foo.com` matches `a.foo.com` only.
+            let stripped = if phost.starts_with("*.") {
+                &phost[1..]
+            } else {
+                phost
+            };
+            let (match_host, suffix) = if stripped.starts_with('.') {
+                (false, stripped.to_owned())
+            } else {
+                (true, format!(".{stripped}"))
+            };
+            let host_matches =
+                target_host.ends_with(&suffix) || (match_host && target_host == suffix[1..]);
+            if host_matches && (pport.is_empty() || pport == target_port) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+// glue: Go httpproxy.getEnvAny
+fn env_any(names: &[&str]) -> String {
+    for &name in names {
+        if let Ok(val) = std::env::var(name)
+            && !val.is_empty()
+        {
+            return val;
+        }
+    }
+    String::new()
+}
+
+// glue: parse HTTP_PROXY / HTTPS_PROXY URL (prepending http:// if scheme is omitted, matching Go httpproxy.parseProxy & config.init)
+fn parse_proxy_url(raw: &str) -> Result<Option<ProxyUrl>, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_whitespace())
+    {
+        // Go `httpproxy.config.init()` silently ignores unparseable proxy env values.
+        return Ok(None);
+    }
+    let (https, rest) = if let Some(s) = strip_ascii_prefix(trimmed, "https://") {
+        (true, s)
+    } else if let Some(s) = strip_ascii_prefix(trimmed, "http://") {
+        (false, s)
+    } else if trimmed.contains("://") {
+        return Err(errors::new(format!("unsupported proxy URL scheme {raw:?}")));
+    } else {
+        (false, trimmed)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Ok(None);
+    }
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, authority),
+    };
+    let Ok((connect_host, port)) = parse_host_port(hostport, if https { 443 } else { 80 }, raw)
+    else {
+        return Ok(None);
+    };
+    // Go `net/http/transport.go:990-994` (`proxyAuth`): split userinfo on first `:` before
+    // percent-decoding and always encode `username + ":" + password`.
+    let proxy_auth_header = userinfo.map(|u| {
+        let (raw_user, raw_pass) = u.split_once(':').unwrap_or((u, ""));
+        let decoded = format!(
+            "{}:{}",
+            percent_decode_userinfo(raw_user),
+            percent_decode_userinfo(raw_pass),
+        );
+        format!("Basic {}", encode_base64(decoded.as_bytes()))
+    });
+    Ok(Some(ProxyUrl {
+        https,
+        connect_host,
+        port,
+        proxy_auth_header,
+    }))
+}
+
+// glue: percent-decode RFC 3986 userinfo (`user:pass`) before Basic base64 encoding
+fn percent_decode_userinfo(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// glue: single hex digit decode helper
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+// glue: minimal RFC 4648 standard Base64 encoder for Proxy-Authorization (zero extra deps)
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+// glue: parse IPv4/IPv6 CIDR entry in NO_PROXY
+fn parse_cidr(entry: &str) -> Option<(IpAddr, u8)> {
+    let (ip_str, prefix_str) = entry.split_once('/')?;
+    let ip = ip_str.parse::<IpAddr>().ok()?;
+    let prefix = prefix_str.parse::<u8>().ok()?;
+    let max_bits = match ip {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    (prefix <= max_bits).then_some((ip, prefix))
+}
+
+// glue: test IP membership in IPv4/IPv6 CIDR
+fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix_len: u8) -> bool {
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            if prefix_len == 0 {
+                true
+            } else {
+                let mask = !0u32 << (32 - prefix_len);
+                (u32::from(a) & mask) == (u32::from(b) & mask)
+            }
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            if prefix_len == 0 {
+                true
+            } else {
+                let mask = !0u128 << (128 - prefix_len);
+                (u128::from(a) & mask) == (u128::from(b) & mask)
+            }
+        }
+        _ => false,
+    }
+}
+
+// glue: Go net.IP.Equal semantics (treats IPv4-mapped IPv6 ::ffff:a.b.c.d equal to a.b.c.d)
+fn ip_equal_canonical(a: IpAddr, b: IpAddr) -> bool {
+    let canon = |ip: IpAddr| match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    };
+    canon(a) == canon(b)
+}
+
+// glue: split NO_PROXY host[:port] entry matching Go net.SplitHostPort fallback
+fn split_no_proxy_host_port(entry: &str) -> (&str, &str) {
+    if let Some(after_open) = entry.strip_prefix('[') {
+        if let Some(close) = after_open.find(']') {
+            let host = &after_open[..close];
+            let tail = &after_open[close + 1..];
+            if let Some(port) = tail.strip_prefix(':') {
+                return (host, port);
+            }
+            if tail.is_empty() {
+                return (host, "");
+            }
+        }
+        return (entry, "");
+    }
+    if entry.matches(':').count() == 1
+        && let Some((h, p)) = entry.split_once(':')
+    {
+        return (h, p);
+    }
+    (entry, "")
 }
 
 // glue: parse http(s)://host[:port][/prefix]
@@ -465,18 +796,35 @@ fn build_tls_config(extra_ca_pem: Option<&[u8]>) -> Result<Arc<rustls::ClientCon
     Ok(Arc::new(cfg))
 }
 
-// glue: execute HTTP/1.1 request via hyper + optional TLS, following up to MAX_REDIRECTS
+// glue: execute HTTP/1.1 request via hyper + optional TLS/proxy, following up to MAX_REDIRECTS
 async fn send_with_redirects(
     mut method: Method,
     mut target: ParsedPromUrl,
     mut body: Option<Bytes>,
     deadline: tokio::time::Instant,
     tls_override: Option<&Arc<rustls::ClientConfig>>,
+    proxy_cfg: &ProxyConfig,
 ) -> Result<(u16, String), PromQueryError> {
+    // Go `net/http` `Client.do` (`net/http/client.go:629, 688, 721`):
+    // - `url.Error.Op` always reports the initial request's method (`reqs[0].Method`).
+    // - Initial headers (`Content-Type: application/x-www-form-urlencoded` for POST) are
+    //   copied onto redirected hops (including 301/302/303 GET downgrades).
+    // - On redirect limit exhaustion, `url.Error.URL` is the raw `Location` header value.
+    let initial_method = method.clone();
+    let preserve_form_content_type = initial_method == Method::POST;
+
     for hop in 0..=MAX_REDIRECTS {
-        let (status, location, resp_body) =
-            send_single_http_request(&method, &target, body.clone(), deadline, tls_override)
-                .await?;
+        let (status, location, resp_body) = send_single_http_request(
+            &initial_method,
+            &method,
+            preserve_form_content_type,
+            &target,
+            body.clone(),
+            deadline,
+            tls_override,
+            proxy_cfg,
+        )
+        .await?;
         let is_redirect = matches!(status, 301..=303 | 307 | 308);
         if !is_redirect {
             return Ok((status, resp_body));
@@ -486,8 +834,8 @@ async fn send_with_redirects(
         };
         if hop == MAX_REDIRECTS {
             return Err(format_transport_error(
-                &method,
-                &target.full_url(),
+                &initial_method,
+                &loc,
                 format!("stopped after {MAX_REDIRECTS} redirects"),
             ));
         }
@@ -500,98 +848,260 @@ async fn send_with_redirects(
     unreachable!("redirect loop always returns within MAX_REDIRECTS")
 }
 
-// glue: single HTTP/1.1 request/response over hyper::client::conn::http1 + optional tokio-rustls
+// glue: establish HTTP CONNECT tunnel through proxy without over-reading past CRLFCRLF
+async fn establish_connect_tunnel<S>(
+    stream: &mut S,
+    authority: &str,
+    proxy_auth: Option<&str>,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(auth) = proxy_auth {
+        req.push_str("Proxy-Authorization: ");
+        req.push_str(auth);
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("proxyconnect tcp: {e}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("proxyconnect tcp: {e}"))?;
+
+    let mut hdr = Vec::with_capacity(256);
+    while hdr.len() < MAX_CONNECT_HEADER_BYTES {
+        let b = stream
+            .read_u8()
+            .await
+            .map_err(|e| format!("proxyconnect tcp: {e}"))?;
+        hdr.push(b);
+        if hdr.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    if !hdr.ends_with(b"\r\n\r\n") {
+        return Err("proxyconnect tcp: malformed CONNECT response header".to_owned());
+    }
+    let header_str = String::from_utf8_lossy(&hdr);
+    let status_line = header_str
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('\r');
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok());
+    match status_code {
+        Some(200..=299) => Ok(()),
+        _ => Err(format!("proxyconnect tcp: {status_line}")),
+    }
+}
+
+// glue: drive one HTTP/1.1 request/response over hyper::client::conn::http1
+async fn send_over_http1<S>(
+    io: S,
+    req: Request<Full<Bytes>>,
+    err_method: &Method,
+    url_str: &str,
+) -> Result<(u16, Option<String>, Bytes), PromQueryError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+        .await
+        .map_err(|e| format_transport_error(err_method, url_str, e))?;
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|e| format_transport_error(err_method, url_str, e))?;
+    let status = resp.status().as_u16();
+    let location = resp
+        .headers()
+        .get(LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let collected = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| format_transport_error(err_method, url_str, e))?;
+    driver.abort();
+    Ok((status, location, collected.to_bytes()))
+}
+
+// glue: resolve TLS config from test override or system CA roots
+fn resolve_tls_config(
+    tls_override: Option<&Arc<rustls::ClientConfig>>,
+) -> Result<Arc<rustls::ClientConfig>, Error> {
+    match tls_override {
+        Some(cfg) => Ok(Arc::clone(cfg)),
+        None => default_tls_config(),
+    }
+}
+
+// glue: single HTTP/1.1 request/response over hyper::client::conn::http1 + optional tokio-rustls/proxy
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal transport helper carrying redirect method/header state and test overrides"
+)]
 async fn send_single_http_request(
+    err_method: &Method,
     method: &Method,
+    send_form_content_type: bool,
     target: &ParsedPromUrl,
     body: Option<Bytes>,
     deadline: tokio::time::Instant,
     tls_override: Option<&Arc<rustls::ClientConfig>>,
+    proxy_cfg: &ProxyConfig,
 ) -> Result<(u16, Option<String>, String), PromQueryError> {
     let url_str = target.full_url();
-    let io_fut = async {
-        let stream = TcpStream::connect((target.connect_host.as_str(), target.port))
-            .await
-            .map_err(|e| format_transport_error(method, &url_str, e))?;
-        let _ = stream.set_nodelay(true);
+    let proxy = proxy_cfg
+        .proxy_for_url(target)
+        .map_err(|e| format_transport_error(err_method, &url_str, e))?;
 
+    let io_fut = async {
+        // Plain HTTP through an HTTP(S) proxy uses absolute-form request-target and carries
+        // Proxy-Authorization on the request itself; direct requests and HTTPS CONNECT tunnels
+        // use origin-form request-target.
+        let use_absolute_proxy_uri = proxy.is_some() && !target.https;
+        let uri = if use_absolute_proxy_uri {
+            url_str.as_str()
+        } else {
+            target.path.as_str()
+        };
         let mut req_builder = Request::builder()
             .method(method.clone())
-            .uri(&target.path)
+            .uri(uri)
             .header(HOST, &target.host_header)
             .header(CONNECTION, "close");
-        if method == Method::POST {
+        if send_form_content_type {
             req_builder = req_builder.header(CONTENT_TYPE, "application/x-www-form-urlencoded");
+        }
+        if use_absolute_proxy_uri
+            && let Some(auth) = proxy.as_ref().and_then(|p| p.proxy_auth_header.as_deref())
+        {
+            req_builder = req_builder.header(PROXY_AUTHORIZATION, auth);
         }
         let req = req_builder
             .body(Full::new(body.unwrap_or_default()))
-            .map_err(|e| format_transport_error(method, &url_str, e))?;
+            .map_err(|e| format_transport_error(err_method, &url_str, e))?;
 
-        let resp = if target.https {
-            let tls_cfg = match tls_override {
-                Some(cfg) => Arc::clone(cfg),
-                None => {
-                    default_tls_config().map_err(|e| format_transport_error(method, &url_str, e))?
-                }
-            };
-            let server_name = ServerName::try_from(target.connect_host.clone()).map_err(|e| {
-                format_transport_error(method, &url_str, format!("invalid TLS server name: {e}"))
-            })?;
-            let tls_stream = TlsConnector::from(tls_cfg)
-                .connect(server_name, stream)
-                .await
-                .map_err(|e| format_transport_error(method, &url_str, e))?;
-            let (mut sender, conn) =
-                hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
+        let (status, location, raw_body) = match proxy {
+            Some(proxy) => {
+                let proxy_stream = TcpStream::connect((proxy.connect_host.as_str(), proxy.port))
                     .await
-                    .map_err(|e| format_transport_error(method, &url_str, e))?;
-            let driver = tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let resp = sender
-                .send_request(req)
-                .await
-                .map_err(|e| format_transport_error(method, &url_str, e))?;
-            let status = resp.status().as_u16();
-            let location = resp
-                .headers()
-                .get(LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            let collected = resp
-                .into_body()
-                .collect()
-                .await
-                .map_err(|e| format_transport_error(method, &url_str, e))?;
-            driver.abort();
-            (status, location, collected.to_bytes())
-        } else {
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-                .await
-                .map_err(|e| format_transport_error(method, &url_str, e))?;
-            let driver = tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let resp = sender
-                .send_request(req)
-                .await
-                .map_err(|e| format_transport_error(method, &url_str, e))?;
-            let status = resp.status().as_u16();
-            let location = resp
-                .headers()
-                .get(LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            let collected = resp
-                .into_body()
-                .collect()
-                .await
-                .map_err(|e| format_transport_error(method, &url_str, e))?;
-            driver.abort();
-            (status, location, collected.to_bytes())
+                    .map_err(|e| {
+                        format_transport_error(
+                            err_method,
+                            &url_str,
+                            format!("proxyconnect tcp: {e}"),
+                        )
+                    })?;
+                let _ = proxy_stream.set_nodelay(true);
+
+                if proxy.https {
+                    let tls_cfg = resolve_tls_config(tls_override)
+                        .map_err(|e| format_transport_error(err_method, &url_str, e))?;
+                    let proxy_sni =
+                        ServerName::try_from(proxy.connect_host.clone()).map_err(|e| {
+                            format_transport_error(
+                                err_method,
+                                &url_str,
+                                format!("invalid proxy TLS server name: {e}"),
+                            )
+                        })?;
+                    let mut proxy_tls = TlsConnector::from(Arc::clone(&tls_cfg))
+                        .connect(proxy_sni, proxy_stream)
+                        .await
+                        .map_err(|e| format_transport_error(err_method, &url_str, e))?;
+                    if target.https {
+                        establish_connect_tunnel(
+                            &mut proxy_tls,
+                            &target.connect_authority(),
+                            proxy.proxy_auth_header.as_deref(),
+                        )
+                        .await
+                        .map_err(|e| format_transport_error(err_method, &url_str, e))?;
+                        let server_name = ServerName::try_from(target.connect_host.clone())
+                            .map_err(|e| {
+                                format_transport_error(
+                                    err_method,
+                                    &url_str,
+                                    format!("invalid TLS server name: {e}"),
+                                )
+                            })?;
+                        let tls_stream = TlsConnector::from(tls_cfg)
+                            .connect(server_name, proxy_tls)
+                            .await
+                            .map_err(|e| format_transport_error(err_method, &url_str, e))?;
+                        send_over_http1(tls_stream, req, err_method, &url_str).await?
+                    } else {
+                        send_over_http1(proxy_tls, req, err_method, &url_str).await?
+                    }
+                } else if target.https {
+                    let mut tunnel = proxy_stream;
+                    establish_connect_tunnel(
+                        &mut tunnel,
+                        &target.connect_authority(),
+                        proxy.proxy_auth_header.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| format_transport_error(err_method, &url_str, e))?;
+                    let tls_cfg = resolve_tls_config(tls_override)
+                        .map_err(|e| format_transport_error(err_method, &url_str, e))?;
+                    let server_name =
+                        ServerName::try_from(target.connect_host.clone()).map_err(|e| {
+                            format_transport_error(
+                                err_method,
+                                &url_str,
+                                format!("invalid TLS server name: {e}"),
+                            )
+                        })?;
+                    let tls_stream = TlsConnector::from(tls_cfg)
+                        .connect(server_name, tunnel)
+                        .await
+                        .map_err(|e| format_transport_error(err_method, &url_str, e))?;
+                    send_over_http1(tls_stream, req, err_method, &url_str).await?
+                } else {
+                    send_over_http1(proxy_stream, req, err_method, &url_str).await?
+                }
+            }
+            None => {
+                let stream = TcpStream::connect((target.connect_host.as_str(), target.port))
+                    .await
+                    .map_err(|e| format_transport_error(err_method, &url_str, e))?;
+                let _ = stream.set_nodelay(true);
+                if target.https {
+                    let tls_cfg = resolve_tls_config(tls_override)
+                        .map_err(|e| format_transport_error(err_method, &url_str, e))?;
+                    let server_name =
+                        ServerName::try_from(target.connect_host.clone()).map_err(|e| {
+                            format_transport_error(
+                                err_method,
+                                &url_str,
+                                format!("invalid TLS server name: {e}"),
+                            )
+                        })?;
+                    let tls_stream = TlsConnector::from(tls_cfg)
+                        .connect(server_name, stream)
+                        .await
+                        .map_err(|e| format_transport_error(err_method, &url_str, e))?;
+                    send_over_http1(tls_stream, req, err_method, &url_str).await?
+                } else {
+                    send_over_http1(stream, req, err_method, &url_str).await?
+                }
+            }
         };
 
-        let (status, location, raw_body) = resp;
         Ok((
             status,
             location,
@@ -601,7 +1111,7 @@ async fn send_single_http_request(
 
     tokio::time::timeout_at(deadline, io_fut)
         .await
-        .map_err(|_| format_transport_error(method, &url_str, "context deadline exceeded"))?
+        .map_err(|_| format_transport_error(err_method, &url_str, "context deadline exceeded"))?
 }
 
 #[derive(Deserialize)]
@@ -913,12 +1423,13 @@ mod tests {
         };
         let client_tls = build_tls_config(Some(cert_pem.as_bytes())).unwrap();
         let started = tokio::time::Instant::now();
-        let val = query_range_with_tls(
+        let val = query_range_with_options(
             &https_addr,
             "up",
             &range,
             Duration::from_secs(5),
             Some(client_tls),
+            &ProxyConfig::default(),
         )
         .await
         .unwrap();
@@ -934,7 +1445,10 @@ mod tests {
 
         // 2. HTTP 307 redirect preserves POST and reaches target.
         let (final_addr, final_srv) = spawn_mock_prom(|req| {
-            assert!(req.starts_with("POST /api/v1/query_range HTTP/1.1\r\n"), "{req}");
+            assert!(
+                req.starts_with("POST /api/v1/query_range HTTP/1.1\r\n"),
+                "{req}"
+            );
             let body = r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[1700000000,"7"]]}]}}"#;
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -959,7 +1473,60 @@ mod tests {
         redir_srv.abort();
         final_srv.abort();
 
-        // 3. Unreachable https:// endpoint returns Go-style `Post "https://...": ...` transport error
+        // 3. HTTP 302 redirect preserves Content-Type on downgraded GET, and a 302 redirect loop
+        //    reports Go's exact `Post "/loop": stopped after 10 redirects` wording (#1465).
+        let seen_302_get = Arc::new(parking_lot::Mutex::new(String::new()));
+        let seen_302_c = Arc::clone(&seen_302_get);
+        let (target_302, target_302_srv) = spawn_mock_prom(move |req| {
+            *seen_302_c.lock() = req;
+            let body = r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[1700000000,"3"]]}]}}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+        let loc_302 = format!("{target_302}/final");
+        let (redir_302, redir_302_srv) = spawn_mock_prom(move |_| {
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {loc_302}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        })
+        .await;
+        let val = query_range(&redir_302, "up", &range, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(matches!(val, PromValue::Matrix(ref s) if s[0].values[0].value == 3.0));
+        let got_302_req = seen_302_get.lock().clone();
+        assert!(
+            got_302_req.starts_with("GET /final HTTP/1.1\r\n"),
+            "{got_302_req}"
+        );
+        assert!(
+            got_302_req
+                .to_ascii_lowercase()
+                .contains("content-type: application/x-www-form-urlencoded"),
+            "redirected GET should preserve Content-Type like Go net/http: {got_302_req}"
+        );
+        redir_302_srv.abort();
+        target_302_srv.abort();
+
+        let (loop_addr, loop_srv) = spawn_mock_prom(|_| {
+            "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_owned()
+        })
+        .await;
+        let loop_err = query_range(&loop_addr, "up", &range, Duration::from_secs(5))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            loop_err, r#"Post "/loop": stopped after 10 redirects"#,
+            "redirect loop wording must match Go net/http"
+        );
+        loop_srv.abort();
+
+        // 4. Unreachable https:// endpoint returns Go-style `Post "https://...": ...` transport error
         //    rather than `unsupported URL scheme`.
         let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_addr = format!("https://{}", unused.local_addr().unwrap());
@@ -972,5 +1539,276 @@ mod tests {
             msg.starts_with(&format!("Post \"{dead_addr}/api/v1/query_range\": ")),
             "expected Go-style Post URL transport error, got: {msg}"
         );
+    }
+
+    #[test]
+    fn proxy_config_matches_go_httpproxy_rules() {
+        let cfg = ProxyConfig {
+            http_proxy: "proxy.corp:8080".to_owned(),
+            https_proxy: "http://alice:s%3Aecret@secure-proxy.corp:8443".to_owned(),
+            no_proxy: "10.0.0.0/8, 192.168.1.5:9090, .internal.local, *.wild.local, direct.org"
+                .to_owned(),
+            cgi: false,
+        };
+
+        // Plain HTTP target uses HTTP_PROXY (with implicit http:// scheme).
+        let p_http = cfg
+            .proxy_for_url(&parse_http_base("http://prom.example.com:9090").unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(!p_http.https);
+        assert_eq!(p_http.connect_host, "proxy.corp");
+        assert_eq!(p_http.port, 8080);
+        assert!(p_http.proxy_auth_header.is_none());
+
+        // HTTPS target uses HTTPS_PROXY and encodes decoded user:pass Basic auth.
+        let p_https = cfg
+            .proxy_for_url(&parse_http_base("https://prom.example.com").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(p_https.connect_host, "secure-proxy.corp");
+        assert_eq!(p_https.port, 8443);
+        assert_eq!(
+            p_https.proxy_auth_header.as_deref(),
+            Some("Basic YWxpY2U6czplY3JldA==")
+        );
+
+        // Built-in localhost & loopback bypass (Go httpproxy/proxy.go:178-188).
+        for bypass in [
+            "http://localhost:9090",
+            "http://127.0.0.1:9090",
+            "https://[::1]:9090",
+            "http://10.2.3.4:9090",
+            "http://192.168.1.5:9090",
+            "http://a.internal.local:9090",
+            "http://b.wild.local:9090",
+            "http://direct.org:9090",
+            "http://sub.direct.org:9090",
+        ] {
+            assert!(
+                cfg.proxy_for_url(&parse_http_base(bypass).unwrap())
+                    .unwrap()
+                    .is_none(),
+                "{bypass} must bypass proxy"
+            );
+        }
+
+        // Port mismatch & bare leading-dot domain do NOT bypass.
+        for proxied in [
+            "http://192.168.1.5:9091",
+            "http://internal.local:9090",
+            "http://wild.local:9090",
+        ] {
+            assert!(
+                cfg.proxy_for_url(&parse_http_base(proxied).unwrap())
+                    .unwrap()
+                    .is_some(),
+                "{proxied} must still use proxy"
+            );
+        }
+
+        // NO_PROXY="*" disables proxy for everything.
+        let all_bypass = ProxyConfig {
+            http_proxy: "http://proxy.corp:8080".to_owned(),
+            https_proxy: "http://proxy.corp:8080".to_owned(),
+            no_proxy: "*".to_owned(),
+            cgi: false,
+        };
+        assert!(
+            all_bypass
+                .proxy_for_url(&parse_http_base("https://prom.example.com").unwrap())
+                .unwrap()
+                .is_none()
+        );
+
+        // CGI guard refuses HTTP_PROXY for http:// while still allowing HTTPS_PROXY.
+        let cgi_cfg = ProxyConfig {
+            http_proxy: "http://proxy.corp:8080".to_owned(),
+            https_proxy: "http://proxy.corp:8080".to_owned(),
+            no_proxy: String::new(),
+            cgi: true,
+        };
+        assert!(
+            cgi_cfg
+                .proxy_for_url(&parse_http_base("http://prom.example.com").unwrap())
+                .is_err()
+        );
+        assert!(
+            cgi_cfg
+                .proxy_for_url(&parse_http_base("https://prom.example.com").unwrap())
+                .unwrap()
+                .is_some()
+        );
+
+        // Userinfo without `:` still encodes `"user:"` (Go `net/http/transport.go:990-994`),
+        // and percent-encoded colons are decoded after splitting on the first raw `:`.
+        let user_only = parse_proxy_url("http://alice@proxy.corp:8080")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            user_only.proxy_auth_header.as_deref(),
+            Some("Basic YWxpY2U6")
+        );
+        let encoded_colon = parse_proxy_url("http://a%3Ab:c%3Ad@proxy.corp:8080")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            encoded_colon.proxy_auth_header.as_deref(),
+            Some("Basic YTpiOmM6ZA==")
+        );
+
+        // Malformed proxy URLs are ignored silently (Go `httpproxy.config.init()`), while
+        // unsupported explicit schemes return an error.
+        assert!(parse_proxy_url("http://bad host:8080").unwrap().is_none());
+        assert!(
+            parse_proxy_url("http://proxy.corp:notaport")
+                .unwrap()
+                .is_none()
+        );
+        assert!(parse_proxy_url("ftp://proxy.corp:21").is_err());
+    }
+
+    #[tokio::test]
+    async fn query_range_routes_http_via_http_proxy_and_https_via_connect_tunnel() {
+        let range = PromQueryRange {
+            start: gotime::unix(1_700_000_000, 0),
+            end: gotime::unix(1_700_000_060, 0),
+            step: Duration::from_secs(60),
+        };
+
+        // 1. Plain HTTP routed via HTTP_PROXY with absolute-form URI and Proxy-Authorization.
+        let seen_http_proxy_req = Arc::new(parking_lot::Mutex::new(String::new()));
+        let seen_c = Arc::clone(&seen_http_proxy_req);
+        let (proxy_addr, http_proxy_srv) = spawn_mock_prom(move |req| {
+            *seen_c.lock() = req;
+            let body = r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"via":"http-proxy"},"values":[[1700000000,"11.5"]]}]}}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+        let proxy_with_auth = proxy_addr.replacen("http://", "http://user:pass@", 1);
+        let http_cfg = ProxyConfig {
+            http_proxy: proxy_with_auth,
+            ..ProxyConfig::default()
+        };
+        let val = query_range_with_options(
+            "http://prom.test:9090",
+            "up",
+            &range,
+            Duration::from_secs(5),
+            None,
+            &http_cfg,
+        )
+        .await
+        .unwrap();
+        let PromValue::Matrix(streams) = val else {
+            panic!("expected matrix");
+        };
+        assert_eq!(streams[0].values[0].value, 11.5);
+        let proxy_req = seen_http_proxy_req.lock().clone();
+        assert!(
+            proxy_req.starts_with("POST http://prom.test:9090/api/v1/query_range HTTP/1.1\r\n"),
+            "HTTP proxy request must use absolute-form URI: {proxy_req}"
+        );
+        assert!(
+            proxy_req.contains("proxy-authorization: Basic dXNlcjpwYXNz")
+                || proxy_req.contains("Proxy-Authorization: Basic dXNlcjpwYXNz"),
+            "HTTP proxy request must send Basic Proxy-Authorization: {proxy_req}"
+        );
+        http_proxy_srv.abort();
+
+        // 2. HTTPS routed via HTTPS_PROXY CONNECT tunnel to a real TLS Prometheus backend.
+        let cert = rcgen::generate_simple_self_signed(vec!["prom.test".to_owned()]).unwrap();
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.signing_key.serialize_pem();
+        let cert_der = rustls_pemfile::certs(&mut Cursor::new(cert_pem.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key_der = rustls_pemfile::private_key(&mut Cursor::new(key_pem.as_bytes()))
+            .unwrap()
+            .unwrap();
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(cert_der, key_der)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_listener.local_addr().unwrap();
+        let backend_srv = tokio::spawn(async move {
+            let (sock, _) = backend_listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(sock).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = tls.read(&mut buf).await;
+            let body = r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"via":"connect-tunnel"},"values":[[1700000000,"22.5"]]}]}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tls.write_all(resp.as_bytes()).await;
+            let _ = tls.flush().await;
+            let _ = tls.shutdown().await;
+        });
+
+        let seen_connect = Arc::new(parking_lot::Mutex::new(String::new()));
+        let seen_connect_c = Arc::clone(&seen_connect);
+        let connect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connect_proxy_addr = format!(
+            "http://user:pass@{}",
+            connect_listener.local_addr().unwrap()
+        );
+        let connect_proxy_srv = tokio::spawn(async move {
+            let (mut client_sock, _) = connect_listener.accept().await.unwrap();
+            let mut hdr = Vec::new();
+            while !hdr.ends_with(b"\r\n\r\n") {
+                let b = client_sock.read_u8().await.unwrap();
+                hdr.push(b);
+            }
+            *seen_connect_c.lock() = String::from_utf8_lossy(&hdr).into_owned();
+            let mut upstream = TcpStream::connect(backend_addr).await.unwrap();
+            client_sock
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client_sock, &mut upstream).await;
+        });
+
+        let https_cfg = ProxyConfig {
+            https_proxy: connect_proxy_addr,
+            ..ProxyConfig::default()
+        };
+        let client_tls = build_tls_config(Some(cert_pem.as_bytes())).unwrap();
+        let val = query_range_with_options(
+            "https://prom.test:9443",
+            "up",
+            &range,
+            Duration::from_secs(5),
+            Some(client_tls),
+            &https_cfg,
+        )
+        .await
+        .unwrap();
+        let PromValue::Matrix(streams) = val else {
+            panic!("expected matrix");
+        };
+        assert_eq!(streams[0].values[0].value, 22.5);
+        let connect_hdr = seen_connect.lock().clone();
+        assert!(
+            connect_hdr.starts_with("CONNECT prom.test:9443 HTTP/1.1\r\n"),
+            "HTTPS proxy must issue CONNECT tunnel: {connect_hdr}"
+        );
+        assert!(
+            connect_hdr.contains("Proxy-Authorization: Basic dXNlcjpwYXNz"),
+            "CONNECT request must send Basic Proxy-Authorization: {connect_hdr}"
+        );
+
+        connect_proxy_srv.abort();
+        backend_srv.abort();
     }
 }
