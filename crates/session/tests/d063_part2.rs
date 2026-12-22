@@ -950,15 +950,23 @@ async fn future_cancellation_releases_pinned_tables_via_raii() {
 }
 
 /// End-to-end MDL `SessionExtendedInfoSchema.UpdateTableInfo` test:
-/// - Inside an explicit transaction on v1 while live domain has v2 (with a new public index
-///   `idx_v` and higher revision), `try_lock_mdl_inner` attaches the `check_table_change` copy
-///   into `txn_manager.mdl_tables` without mutating the shared domain `Arc<TableInfo>`, and a
-///   second statement in the same transaction sees the attached definition.
+/// - Inside an explicit transaction on v1 while live domain has v2 (with a new public column `c`,
+///   a new public index `idx_v`, and higher revision), `try_lock_mdl_inner` attaches the
+///   `check_table_change` copy into `txn_manager.mdl_tables` without mutating the shared domain
+///   `Arc<TableInfo>`.
+/// - A second statement in the same transaction sees column `c` through `mdl_tables` (skipping
+///   `is.update_table_info` fails with `1054 Unknown column 'c'`) while `idx_v` remains hidden on
+///   the attached copy (`1176 Key 'idx_v' doesn't exist`).
 /// - After `COMMIT`, a new transaction gets a clean `mdl_tables` (cross-txn isolation).
 #[tokio::test]
 async fn mdl_update_table_info_visibility_isolation_and_no_shared_arc_mutation() {
     let t1_v1 = table_with_extra_index(101, "t1", 1, false);
-    let t1_v2 = table_with_extra_index(101, "t1", 2, true);
+    let mut t1_v2 = table_with_extra_index(101, "t1", 2, true);
+    t1_v2
+        .columns
+        .get_or_insert_with(Vec::new)
+        .push(int_col(3, "c", 2, false));
+    t1_v2.max_column_id = 3;
     let diff1 = create_diff(1, 101);
     let mut diff2 = create_diff(2, 101);
     diff2.regenerate_schema_map = true;
@@ -1023,15 +1031,33 @@ async fn mdl_update_table_info_visibility_isolation_and_no_shared_arc_mutation()
         "check_table_change copy must never mutate shared domain Arc<TableInfo>"
     );
 
-    // Second statement in the SAME txn: sees MDL-attached table cleanly without ErrTableExists.
-    run_sql(&mut session, "SELECT id, v FROM test.t1 WHERE id = 1")
+    // Second statement in the SAME txn: selects v2-only column `c` through `mdl_tables`
+    // (skipping `is.update_table_info` fails here with `1054 Unknown column 'c'`).
+    run_sql(&mut session, "SELECT id, v, c FROM test.t1 WHERE id = 1")
         .await
-        .expect("second statement in same txn must see attached table cleanly");
+        .expect("second statement in same txn must resolve v2-only column `c` via mdl_tables");
+
+    // And the newly added public index `idx_v` must remain hidden on the attached copy.
+    let idx_err = run_sql(
+        &mut session,
+        "SELECT id, v, c FROM test.t1 USE INDEX(idx_v) WHERE v = 1",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        idx_err.code(),
+        errno::ErrKeyDoesNotExist as isize,
+        "hidden index on check_table_change copy must return 1176, got: {idx_err}"
+    );
+    assert_eq!(
+        shared_v2_tbl.meta().indices.as_ref().unwrap()[0].state,
+        StatePublic
+    );
 
     // Cross-txn isolation: COMMIT clears mdl_tables and starts fresh on next txn.
     run_sql(&mut session, "COMMIT").await.unwrap();
     run_sql(&mut session, "BEGIN").await.unwrap();
-    run_sql(&mut session, "SELECT id, v FROM test.t1 WHERE v = 1")
+    run_sql(&mut session, "SELECT id, v, c FROM test.t1 WHERE v = 1")
         .await
         .expect("new txn after COMMIT must start with clean mdl_tables");
     run_sql(&mut session, "COMMIT").await.unwrap();
@@ -1043,4 +1069,195 @@ async fn mdl_update_table_info_visibility_isolation_and_no_shared_arc_mutation()
         .unwrap();
     let dup = st.add_table(db, shared_v2_tbl).unwrap_err();
     assert!(tidb_infoschema::error::ErrTableExists.equal(&dup), "{dup}");
+}
+
+/// Compile-retry MDL rollback test (`MdlRollbackSnapshot::rollback`):
+/// - Inside a `BEGIN` transaction on v1 (`enable_mdl = true`) with live domain at v2, statement 1
+///   locks `t0` at v2 (`100 -> 2` in `related_table_for_mdl`, `t0_v2` with `c0_v2` in `mdl_tables`).
+/// - Statement 2 (`EXECUTE` of `t1 JOIN v2`, where view `v2` selects from `t2`) has `t1` and `v2`
+///   resident in `r2.is` and `t2` evicted:
+///   - Attempt 1 deterministically locks `t1` (`101 -> 2`) and `v2` (`102 -> 2`) in `plan_cache`
+///     step 3 (inserting `t1_v2` into `txn_manager.mdl_tables`), then expands `v2` in step 4 and
+///     hits a SIEVE miss on `t2` (`103`).
+///   - During Retry 1 (`handle_sieve_miss_retry` pinning `t2`), `pinned_observer` verifies `101`
+///     was speculatively inserted and evicts `t1` from `r2.is`.
+///   - `MdlRollbackSnapshot::rollback` must then roll back `t1` (and `v2`) from BOTH
+///     `related_table_for_mdl` and `mdl_tables` while preserving Statement 1's `t0` (`100 -> 2`):
+///     - Attempt 2 re-enters `try_lock_mdl_inner(t1)`, hits the evicted `t1` SIEVE miss, and
+///       Retry 2 refills `t1` in `r2.is` (a no-op `rollback` skips `try_lock_mdl_inner(t1)` so
+///       `r2.is.table_is_cached(101)` remains `false`).
+///     - Attempt 3 re-locks `t1`, `v2`, and `t2` and re-attaches `t1_v2` into `mdl_tables` without
+///       `1050 ErrTableExists` (failing if `mdl_tables.retain_ids` is skipped), and a subsequent
+///       `SELECT id, c1_v2 FROM test.t1` succeeds (failing if `mdl_tables` was cleared without
+///       rolling back `related_table_for_mdl`).
+#[tokio::test]
+async fn mdl_compile_retry_rolls_back_speculative_mdl_entries() {
+    let t0_v1 = plain_table(100, "t0", 1);
+    let t1_v1 = plain_table(101, "t1", 1);
+    // At v1, view `v2` references only `t1`, so `PREPARE` records only `{t1, v2}` in `stmt.tbls`;
+    // at v2, `v2` is redefined to reference `t2`, guaranteeing Step 3 always locks `t1` and `v2`
+    // before Step 4 view expansion reaches the evicted `t2`.
+    let v2_v1 = view_table(102, "v2", "SELECT id, v FROM test.t1");
+    let t2_v1 = plain_table(103, "t2", 1);
+
+    let mut t0_v2 = plain_table(100, "t0", 2);
+    t0_v2
+        .columns
+        .get_or_insert_with(Vec::new)
+        .push(int_col(3, "c0_v2", 2, false));
+    t0_v2.max_column_id = 3;
+    let mut t1_v2 = plain_table(101, "t1", 2);
+    t1_v2
+        .columns
+        .get_or_insert_with(Vec::new)
+        .push(int_col(3, "c1_v2", 2, false));
+    t1_v2.max_column_id = 3;
+    let mut v2_v2 = view_table(102, "v2", "SELECT id, v FROM test.t2");
+    v2_v2.revision = 2;
+    v2_v2.update_ts = 20;
+    let t2_v2 = plain_table(103, "t2", 2);
+
+    let diff1 = create_diff(1, 100);
+    let mut diff2 = create_diff(2, 100);
+    diff2.regenerate_schema_map = true;
+
+    let store = Arc::new(MvccStore::default());
+    store.states.write().push((
+        10,
+        Arc::new(build_meta_state(
+            1,
+            &[&t0_v1, &t1_v1, &v2_v1, &t2_v1],
+            std::slice::from_ref(&diff1),
+        )),
+    ));
+    store.states.write().push((
+        20,
+        Arc::new(build_meta_state(
+            2,
+            &[&t0_v2, &t1_v2, &v2_v2, &t2_v2],
+            &[diff1, diff2],
+        )),
+    ));
+
+    let dom = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
+    let r1 = dom.reload_at(10).await.unwrap();
+    let r2 = dom.reload_at(20).await.unwrap();
+
+    let mut session = Session::with_store(
+        Dialect::MySQL,
+        Box::new(DefaultGlobals),
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Arc::new(ConstOracle(20)),
+    );
+    session.set_domain(Some(Arc::clone(&dom)));
+    session.set_domain_info_schema(Arc::clone(&r1.is));
+    session.vars_mut().current_db = "test".to_owned();
+    session.vars_mut().connection_id = 1;
+    session.vars_mut().state.txn_ctx.enable_mdl = true;
+
+    let prep = session
+        .prepare_stmt(
+            "SELECT t1.id, v2.id FROM test.t1 JOIN test.v2 ON t1.id = v2.id WHERE t1.id = ?",
+        )
+        .await
+        .unwrap();
+
+    // Start explicit txn on v1, then advance session's domain_is to v2.
+    run_sql(&mut session, "BEGIN").await.unwrap();
+    session.set_domain_info_schema(Arc::clone(&r2.is));
+    session.vars_mut().state.txn_ctx.enable_mdl = true;
+
+    // Statement 1 in txn: lock t0 at v2 (must survive Statement 2's compile-retry rollback).
+    run_sql(&mut session, "SELECT id, c0_v2 FROM test.t0 WHERE id = 1")
+        .await
+        .expect("statement 1 must lock t0 at v2");
+
+    let mdl_map_handle = session
+        .vars()
+        .state
+        .txn_ctx
+        .related_table_for_mdl()
+        .expect("statement 1 must have initialized related_table_for_mdl")
+        .clone();
+    assert_eq!(mdl_map_handle.0.lock().get(&100), Some(&2));
+
+    // Keep t1 and v2 resident in r2.is and evict t0 and t2 so Statement 2 Attempt 1 always locks
+    // t1 and v2 in plan_cache step 3 before view expansion hits the evicted t2 SIEVE miss.
+    let bg = tidb_infoschema::infoschema_v2::Ctx::background();
+    r2.is
+        .table_by_name(bg, &CIStr::new("test"), &CIStr::new("t1"))
+        .await
+        .unwrap();
+    r2.is
+        .table_by_name(bg, &CIStr::new("test"), &CIStr::new("v2"))
+        .await
+        .unwrap();
+    r2.is.evict_table(&CIStr::new("test"), &CIStr::new("t0"));
+    r2.is.evict_table(&CIStr::new("test"), &CIStr::new("t2"));
+
+    // Observer sequence during Statement 2:
+    // - call 0: `load_stmt_tables` pins txn_is (v1)
+    // - call 1: Retry 1 (`handle_sieve_miss_retry` pins `t2` in `r2.is`) BEFORE rollback ->
+    //           verify `101 -> 2` was speculatively locked by Attempt 1, then evict `t1` from r2.is
+    let obs_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let saw_speculative_t1 = Arc::new(AtomicBool::new(false));
+    let obs_calls_cb = Arc::clone(&obs_calls);
+    let saw_spec_cb = Arc::clone(&saw_speculative_t1);
+    let mdl_cb = mdl_map_handle.clone();
+    let r2_is_cb = Arc::clone(&r2.is);
+    session.set_pinned_observer(Some(Arc::new(move |_| {
+        let idx = obs_calls_cb.fetch_add(1, Ordering::SeqCst);
+        if idx == 1 {
+            if mdl_cb.0.lock().get(&101) == Some(&2) {
+                saw_spec_cb.store(true, Ordering::SeqCst);
+            }
+            // Evict t1 so Attempt 2 can only reload/refill t1 in r2.is if rollback removed 101.
+            r2_is_cb.evict_table(&CIStr::new("test"), &CIStr::new("t1"));
+        }
+    })));
+
+    if let Some(rs) = session
+        .execute_prepared_stmt(prep.stmt_id, vec![new_int_datum(1)])
+        .await
+        .expect(
+            "retried EXECUTE must roll back speculative MDL for t1 cleanly without ErrTableExists",
+        )
+    {
+        rs.close(&mut session).await.unwrap();
+    }
+
+    assert!(
+        saw_speculative_t1.load(Ordering::SeqCst),
+        "Attempt 1 must have speculatively inserted t1 (101 -> 2) into related_table_for_mdl before hitting t2 SIEVE miss"
+    );
+    assert!(
+        r2.is.table_is_cached(101),
+        "MdlRollbackSnapshot::rollback must clear speculative t1 so Attempt 2 re-enters try_lock_mdl_inner and refills evicted t1 in r2.is (no-op rollback leaves t1 uncached)"
+    );
+    assert!(
+        !r2.is.table_is_cached(100),
+        "prior statement's t0 must remain untouched by Statement 2's rollback"
+    );
+
+    // Final MDL map must contain exactly {100: 2, 101: 2, 102: 2, 103: 2}, and both t0.c0_v2 and
+    // t1.c1_v2 must remain resolvable through `mdl_tables`.
+    let mdl_versions: HashMap<i64, i64> = mdl_map_handle.0.lock().clone();
+    assert_eq!(
+        mdl_versions.len(),
+        4,
+        "unexpected MDL entries: {mdl_versions:?}"
+    );
+    assert_eq!(mdl_versions.get(&100), Some(&2));
+    assert_eq!(mdl_versions.get(&101), Some(&2));
+    assert_eq!(mdl_versions.get(&102), Some(&2));
+    assert_eq!(mdl_versions.get(&103), Some(&2));
+
+    run_sql(&mut session, "SELECT id, c1_v2 FROM test.t1 WHERE id = 1")
+        .await
+        .expect("t1 v2-only column `c1_v2` must be attached in mdl_tables after retry");
+    run_sql(&mut session, "SELECT id, c0_v2 FROM test.t0 WHERE id = 1")
+        .await
+        .expect("prior statement's t0 v2-only column `c0_v2` must remain attached in mdl_tables");
+
+    run_sql(&mut session, "COMMIT").await.unwrap();
 }

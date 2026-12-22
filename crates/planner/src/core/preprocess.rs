@@ -1673,6 +1673,12 @@ fn try_lock_mdl_inner(
                 .ok()
                 .or_else(|| tidb_infoschema::table::mock_table_from_meta(Arc::clone(&tbl))),
         };
+        // Go's `SessionExtendedInfoSchema.UpdateTableInfo(db *model.DBInfo, tbl table.Table)`
+        // passes `is.SchemaByTable(tbl.Meta())` directly (which can be `nil` in synthetic or
+        // mismatched-schema cases). Rust's `SessionTables::add_table` requires a non-null
+        // `Arc<DBInfo>`, so when `schema_by_table_lookup` / `latest_schema_by_id` cannot find one,
+        // synthesize a minimal `DBInfo` from `db_name` (when non-empty) rather than spuriously
+        // failing with "InfoSchema is not SessionExtendedInfoSchema".
         let db = domain_is
             .and_then(|d| schema_by_table_lookup(d, &tbl))
             .or_else(|| domain_accessor.and_then(|a| a.latest_schema_by_id(tbl.dbid)))
