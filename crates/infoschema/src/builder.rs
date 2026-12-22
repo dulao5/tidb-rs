@@ -46,7 +46,6 @@ use tidb_model::{
     TempTableNone,
 };
 use tidb_parser::gocharset::{CharsetUTF8, CharsetUTF8MB4, CollationUTF8MB4};
-use tidb_parser::model::CIStr;
 
 use crate::autoid::{
     self, Allocator, AllocatorType, Allocators, AutoIncrementType, AutoRandomType, Requirement,
@@ -1207,17 +1206,11 @@ impl Builder {
                 self.add_temporary_table(tbl_info.id);
             }
         }
-        // Add the rest name to ID mappings.
-        for (name, &id) in di.table_name2_id.iter().flatten() {
-            let item = TableItem {
-                db_name: di.name.clone(),
-                db_id: di.id,
-                table_name: CIStr::new(name),
-                table_id: id,
-                schema_version,
-                tomb: false,
-            };
-            self.info_data.add_name_only(item);
+        // Add the rest name to ID mappings, taking ownership of `table_name2_id` so the
+        // transient full-load map is not retained inside `schema_map`.
+        if let Some(name2_id) = di.table_name2_id.take() {
+            self.info_data
+                .add_name_only_batch(&di.name, di.id, schema_version, name2_id);
         }
         if special {
             // Go's addSpecialDB keeps the DBInfo with its tables (the same pointers).
