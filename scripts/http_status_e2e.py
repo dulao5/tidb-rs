@@ -16,8 +16,10 @@ node and asserts:
 from __future__ import annotations
 
 import argparse
+import base64
 import http.client
 import json
+import struct
 import sys
 import urllib.parse
 from dataclasses import dataclass
@@ -670,11 +672,85 @@ def run_s1a(
     return errs
 
 
+def _encode_row_v2(not_null: list[tuple[int, bytes]], null_ids: list[int] | None = None) -> str:
+    """Builds a TiDB rowcodec v2 small-format payload and returns standard base64."""
+    null_ids = null_ids or []
+    header = bytes([0x80, 0x00]) + struct.pack("<HH", len(not_null), len(null_ids))
+    col_ids = bytes([cid for cid, _ in not_null] + list(null_ids))
+    offsets = bytearray()
+    values = bytearray()
+    for _, val in not_null:
+        values.extend(val)
+        offsets.extend(struct.pack("<H", len(values)))
+    return base64.b64encode(header + col_ids + bytes(offsets) + bytes(values)).decode("ascii")
+
+
+def run_s2a(go_url: str, rs_url: str) -> list[str]:
+    errs: list[str] = []
+
+    # 1. Row v2 INT (colID=1, TypeLong=3, flag=0, len=11) — positive & negative
+    b64_int42 = _encode_row_v2([(1, struct.pack("<b", 42))])
+    b64_intneg = _encode_row_v2([(1, struct.pack("<i", -123456))])
+    errs.extend(run_diff_case(go_url, rs_url, "S2a ValueHandler INT 42", "GET", f"/tables/1/3/0/11?rowBin={b64_int42}"))
+    errs.extend(run_diff_case(go_url, rs_url, "S2a ValueHandler INT -123456", "GET", f"/tables/1/3/0/11?rowBin={b64_intneg}"))
+    # Base-0 hex colID & semicolon query separator
+    errs.extend(run_diff_case(go_url, rs_url, "S2a ValueHandler hex colID + semicolon", "GET", f"/tables/0x1/3/0/11?x=1;rowBin={b64_int42}"))
+
+    # 2. Row v2 VARCHAR (TypeVarchar=15) whose base64 contains '+' (valid ASCII & invalid UTF-8)
+    b64_plus_ascii = _encode_row_v2([(2, b"aa>hello")])
+    assert "+" in b64_plus_ascii, f"expected + in {b64_plus_ascii}"
+    errs.extend(run_diff_case(go_url, rs_url, "S2a ValueHandler base64 + ASCII", "GET", f"/tables/2/15/0/64?rowBin={b64_plus_ascii}"))
+    b64_plus_bin = _encode_row_v2([(2, b"\xfb\xef\xbehello")])
+    assert "+" in b64_plus_bin, f"expected + in {b64_plus_bin}"
+    errs.extend(run_diff_case(go_url, rs_url, "S2a ValueHandler base64 + invalid UTF-8", "GET", f"/tables/2/15/0/64?rowBin={b64_plus_bin}"))
+
+    # 3. Row v2 VARCHAR with HTML chars (<>&) — tests Go WriteData HTML escaping
+    b64_html = _encode_row_v2([(3, b"<a&b>")])
+    errs.extend(run_diff_case(go_url, rs_url, "S2a ValueHandler VARCHAR HTML escape", "GET", f"/tables/3/15/0/64?rowBin={b64_html}"))
+
+    # 4. Row v2 NULL column & missing colID
+    b64_null = _encode_row_v2([], null_ids=[1])
+    errs.extend(run_diff_case(go_url, rs_url, "S2a ValueHandler NULL column", "GET", f"/tables/1/3/0/11?rowBin={b64_null}"))
+    errs.extend(run_diff_case(go_url, rs_url, "S2a ValueHandler missing colID", "GET", f"/tables/9/3/0/11?rowBin={b64_int42}"))
+
+    # 5. Row v2 TIMESTAMP (TypeTimestamp=7, packed uint64: 2024-05-06 07:08:09.123456 UTC)
+    ym = 2024 * 13 + 5
+    ymd = (ym << 5) | 6
+    hms = (7 << 12) | (8 << 6) | 9
+    ymdhms = (ymd << 17) | hms
+    packed_ts = (ymdhms << 24) | 123456
+    b64_ts = _encode_row_v2([(4, struct.pack("<Q", packed_ts))])
+    errs.extend(run_diff_case(go_url, rs_url, "S2a ValueHandler TIMESTAMP UTC", "GET", f"/tables/4/7/0/19?rowBin={b64_ts}"))
+
+    # 6. Error paths (status + exact text byte-for-byte) & non-matching path segments (404)
+    error_cases = [
+        ("S2a ValueHandler missing rowBin", "/tables/1/3/0/11"),
+        ("S2a ValueHandler duplicate rowBin", f"/tables/1/3/0/11?rowBin={b64_int42}&rowBin={b64_int42}"),
+        ("S2a ValueHandler bad colID", f"/tables/abc/3/0/11?rowBin={b64_int42}"),
+        ("S2a ValueHandler bad colTp", f"/tables/1/xyz/0/11?rowBin={b64_int42}"),
+        ("S2a ValueHandler bad colFlag", f"/tables/1/3/-1/11?rowBin={b64_int42}"),
+        ("S2a ValueHandler bad colLen", f"/tables/1/3/0/notint?rowBin={b64_int42}"),
+        ("S2a ValueHandler bad base64", "/tables/1/3/0/11?rowBin=!!!"),
+        ("S2a ValueHandler extra segment 404", "/tables/1/3/0/11/extra"),
+        ("S2a ValueHandler encoded slash 404", "/tables/1/3/0/11%2F2"),
+    ]
+    for label, path in error_cases:
+        errs.extend(run_diff_case(go_url, rs_url, label, "GET", path))
+
+    # Truncated row v2 header: Go v8.5.8 panics in rowcodec/row.go:123 (RemoteDisconnected);
+    # tidb-rs returns a clean 400 error without panicking.
+    trunc_r = send_http(rs_url, "GET", "/tables/1/3/0/11?rowBin=gAA=")
+    if trunc_r.status != 400:
+        errs.append(f"[S2a ValueHandler truncated row] expected rs 400, got {trunc_r.status} body={trunc_r.body!r}")
+
+    return errs
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="D03.2 HTTP status-port differential comparator")
     ap.add_argument("--go-status", required=True, help="Go TiDB v8.5.8 status base URL, e.g. http://127.0.0.1:10080")
     ap.add_argument("--rs-status", required=True, help="tidb-rs status base URL, e.g. http://127.0.0.1:10081")
-    ap.add_argument("--slice", default="s1a", choices=["s1a"], help="D03.2 slice to verify")
+    ap.add_argument("--slice", default="s1a", choices=["s1a", "s2a"], help="D03.2 slice to verify")
     ap.add_argument(
         "--cors-origin",
         default=None,
@@ -692,13 +768,16 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    errs = run_s1a(
-        args.go_status,
-        args.rs_status,
-        cors_origin=args.cors_origin,
-        rs_cors_url=args.rs_cors_status,
-        go_cors_url=args.go_cors_status,
-    )
+    if args.slice == "s1a":
+        errs = run_s1a(
+            args.go_status,
+            args.rs_status,
+            cors_origin=args.cors_origin,
+            rs_cors_url=args.rs_cors_status,
+            go_cors_url=args.go_cors_status,
+        )
+    else:
+        errs = run_s2a(args.go_status, args.rs_status)
     if errs:
         print(f"FAIL ({len(errs)} mismatches):", file=sys.stderr)
         for e in errs:

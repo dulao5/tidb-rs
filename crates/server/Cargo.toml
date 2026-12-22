@@ -20,6 +20,9 @@ tidb-types = { workspace = true }
 tidb-execdetails = { workspace = true }
 # Storage interface (TiDBDriver).
 tidb-kv = { workspace = true }
+# Key encoding / table row & index encoding for HTTP status handlers (D03.2 S2a, ranks 4 & 6 < 16).
+tidb-codec = { workspace = true }
+tidb-tablecodec = { workspace = true }
 # The binary parameters (pkg/param) and ExecBinaryParam.
 tidb-expression = { workspace = true }
 # ResultField (ConvertColumnInfo).
@@ -51,6 +54,7 @@ tidb-observe = { workspace = true }
 tikv-client = { workspace = true }
 arc-swap = "1"
 async-trait = { workspace = true }
+base64 = "0.22"
 bytes = { workspace = true }
 flate2 = { version = "1.0", features = ["zlib"] }
 getrandom = "0.3"
@@ -71,7 +75,6 @@ x509-parser = "0.18"
 zstd = "0.13"
 
 [dev-dependencies]
-base64 = "0.22"
 mysql_async = { version = "0.37", default-features = false, features = ["minimal", "ring", "rustls-tls", "tls12"] }
 ring = "0.17"
 sha1 = "0.10"

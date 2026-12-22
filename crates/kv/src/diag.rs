@@ -289,4 +289,29 @@ pub trait DiagStorage: Send + Sync {
             ))
         })
     }
+
+    /// Locates the region containing `key`, preserving full `peers`, `leader`, and epoch metadata
+    /// (`client-go` `RegionCache.LocateKey`, D03.2 S2a).
+    // glue: DiagStorage method (D03.2 S2a)
+    fn locate_region_by_key<'a>(&'a self, _key: &'a [u8]) -> KvFuture<'a, DiagRegionWithLeader> {
+        Box::pin(async {
+            Err(tidb_base::errors::new(
+                "locate_region_by_key not implemented",
+            ))
+        })
+    }
+
+    /// Looks up a region by ID, preserving full `peers`, `leader`, and epoch metadata (`D03.2`
+    /// `TikvHandlerTool.GetRegionsMeta`). Returns `Ok(None)` when the region does not exist.
+    // glue: DiagStorage method (D03.2 S2a)
+    fn get_region_with_leader_by_id(
+        &self,
+        _region_id: u64,
+    ) -> KvFuture<'_, Option<DiagRegionWithLeader>> {
+        Box::pin(async {
+            Err(tidb_base::errors::new(
+                "get_region_with_leader_by_id not implemented",
+            ))
+        })
+    }
 }

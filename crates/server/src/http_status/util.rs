@@ -124,13 +124,14 @@ pub fn marshal_go_indent_1<T: Serialize>(data: &T) -> Result<String, String> {
     Ok(indent_go_json_1(&escaped))
 }
 
-/// Applies Go `encoding/json`'s default HTML-safe string escaping (`<`, `>`, `&`, U+2028, U+2029).
+/// Applies Go `encoding/json`'s default HTML-safe string escaping (`<`, `>`, `&`, U+2028, U+2029,
+/// and U+FFFD replacement characters emitted for invalid UTF-8).
 ///
-/// Safe to run on valid compact JSON text because none of these 5 characters can appear outside
+/// Safe to run on valid compact JSON text because none of these characters can appear outside
 /// JSON string literals.
 // glue: Go encoding/json HTML escape pass over compact JSON
 pub fn go_escape_json_html(compact: &str) -> String {
-    if !compact.contains(['<', '>', '&', '\u{2028}', '\u{2029}']) {
+    if !compact.contains(['<', '>', '&', '\u{2028}', '\u{2029}', '\u{FFFD}']) {
         return compact.to_owned();
     }
     let mut out = String::with_capacity(compact.len() + 16);
@@ -141,6 +142,7 @@ pub fn go_escape_json_html(compact: &str) -> String {
             '&' => out.push_str(r"\u0026"),
             '\u{2028}' => out.push_str(r"\u2028"),
             '\u{2029}' => out.push_str(r"\u2029"),
+            '\u{FFFD}' => out.push_str(r"\ufffd"),
             _ => out.push(ch),
         }
     }
