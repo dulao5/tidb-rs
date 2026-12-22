@@ -70,11 +70,11 @@ pub fn binding_to_trace_value(entry: &SqlBindingEntry) -> TraceValue {
         ("Status", TraceValue::string(&entry.status)),
         (
             "CreateTime",
-            TraceValue::uint(entry.create_time.core_time().0),
+            TraceValue::uint(entry.create_time.raw_core_time()),
         ),
         (
             "UpdateTime",
-            TraceValue::uint(entry.update_time.core_time().0),
+            TraceValue::uint(entry.update_time.raw_core_time()),
         ),
         ("Source", TraceValue::string(&entry.source)),
         ("Charset", TraceValue::string(&entry.charset)),
@@ -169,4 +169,57 @@ pub fn debug_trace_access_paths(s: &PlanCtx<'_>, paths: &[AccessPath]) {
         .map(|p| convert_access_path_for_debug_trace(eval_ctx.as_ref(), p))
         .collect();
     append_step_with_name_to_current_context(sc, TraceValue::array(items), "Access paths");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicBool;
+    use tidb_base::mysql;
+    use tidb_sessionctx::debugtrace::OptimizerDebugTraceRoot;
+    use tidb_types::time::{from_date, new_time};
+
+    #[test]
+    fn test_binding_to_trace_value_preserves_packed_fsp_tt_bits() {
+        // 2026-12-22 02:48:13.735000 TIMESTAMP(3): Go `Time.MarshalJSON` encodes the full packed
+        // `coreTime` u64 including low 4 `fspTt` bits (`(3 << 1) | 1 = 0b0111 = 7`), not masked.
+        let ts = new_time(
+            from_date(2026, 12, 22, 2, 48, 13, 735_000),
+            mysql::TypeTimestamp,
+            3,
+        );
+        let entry = SqlBindingEntry {
+            original_sql: "select * from `tr2_test` . `t` where `a` = ?".to_owned(),
+            default_db: "tr2_test".to_owned(),
+            bind_sql: "SELECT * FROM `tr2_test`.`t` USE INDEX (`idx_a`) WHERE `a` = 1".to_owned(),
+            status: "enabled".to_owned(),
+            create_time: ts,
+            update_time: ts,
+            source: "manual".to_owned(),
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+            sql_digest: "abc".to_owned(),
+            raw_sql_digest: "abc".to_owned(),
+            plan_digest: "def".to_owned(),
+            fuzzy_digest: String::new(),
+            table_names: Vec::new(),
+            is_universal: false,
+            unported_ast: false,
+            invalid: AtomicBool::new(false),
+            compiled_hints: OnceLock::new(),
+            compiled_id: OnceLock::new(),
+        };
+        let root = OptimizerDebugTraceRoot::new();
+        let encoded = root.encode_json_common(&binding_to_trace_value(&entry));
+        // Exact packed value observed from Go TiDB v8.5.8 (low 4 bits = 0b0111 -> ...175, not ...168).
+        assert!(
+            encoded.contains("\"CreateTime\":2281966203913335175"),
+            "expected full packed CreateTime (low bits 0b0111), got: {encoded}"
+        );
+        assert!(
+            encoded.contains("\"UpdateTime\":2281966203913335175"),
+            "expected full packed UpdateTime (low bits 0b0111), got: {encoded}"
+        );
+    }
 }
