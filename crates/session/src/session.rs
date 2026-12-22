@@ -6363,7 +6363,10 @@ impl Session {
         };
         if run.wrapped && !run.finished {
             run.finished = true;
-            if let Err(e) = finish_stmt(&mut self.core, None, &run.stmt).await {
+            // Go `execStmtResult.Finish` calls `finishStmt(context.Background(), ...)`
+            // (`pkg/session/session.go:2408`), outside any active runtime `TRACE` span.
+            let mut suspend = TraceSpanSuspendGuard::suspend(&mut self.core);
+            if let Err(e) = finish_stmt(suspend.core_mut(), None, &run.stmt).await {
                 tidb_base::log_warn!("finish an unfinished statement", "error" => &e);
             }
         }
@@ -7879,6 +7882,36 @@ impl<T: HasActiveTraceSpan> Drop for ActiveTraceSpanGuard<'_, T> {
     }
 }
 
+/// RAII guard temporarily clearing `core.sctx.active_trace_span` to mirror Go calls that pass
+/// `context.Background()` (such as `execStmtResult.Finish` -> `finishStmt` at
+/// `pkg/session/session.go:2408`), restoring the suspended span on normal exit, cancel, or unwind.
+pub(crate) struct TraceSpanSuspendGuard<'a> {
+    core: &'a mut SessionCore,
+    saved: Option<tidb_execdetails::tracing::util::SpanHandle>,
+}
+
+impl<'a> TraceSpanSuspendGuard<'a> {
+    // glue: D14.3 context.Background() equivalent for execStmtResult.Finish
+    pub(crate) fn suspend(core: &'a mut SessionCore) -> Self {
+        let saved = core.sctx.active_trace_span.take();
+        Self { core, saved }
+    }
+
+    // glue: mutable SessionCore access while trace span is suspended
+    pub(crate) fn core_mut(&mut self) -> &mut SessionCore {
+        self.core
+    }
+}
+
+impl Drop for TraceSpanSuspendGuard<'_> {
+    // glue: D14.3 restore suspended trace span on Drop
+    fn drop(&mut self) {
+        if let Some(span) = self.saved.take() {
+            self.core.sctx.active_trace_span = Some(span);
+        }
+    }
+}
+
 /// RAII guard saving and restoring outer session state around `execute_runtime_trace_child` so
 /// future cancellation at `.await` or a caught panic never leaks `in_restricted_sql`,
 /// `internal_request_source`, `active_trace_span`, `stmt_ctx`, or internal orchestration slots.
@@ -8008,10 +8041,11 @@ impl Drop for RuntimeTraceChildGuard<'_> {
     }
 }
 
-/// Extracts the inner statement's SQL text for runtime `TRACE` using `inner_start_offset`
-/// (Go `parser.startOffset(&yyS[yypt])`), preserving exact bounds in multi-statement batches,
-/// non-UTF-8 client encodings, and `PREPARE` / `EXECUTE` prepared `TRACE` statements.
-// glue: D14.3 runtime TRACE inner SQL slicer
+/// Extracts the inner statement's SQL text for runtime `TRACE` using `inner_start_offset`,
+/// matching Go `parser.y:5473, 5483` (`string(parser.src[startOffset:])`): slices from
+/// `inner_start_offset` verbatim to the end of the batch's raw wire bytes, decodes with
+/// `client_enc`, and does not trim trailing whitespace or subsequent statements in the batch.
+// glue: D14.3 runtime TRACE inner SQL slicer (Go parser.src[startOffset:] parity)
 pub(crate) fn extract_runtime_trace_inner_sql(
     origin_text: &str,
     raw_span_bytes: &[u8],
@@ -8019,7 +8053,7 @@ pub(crate) fn extract_runtime_trace_inner_sql(
     inner_start_offset: usize,
 ) -> String {
     let is_utf8 = client_enc.tp() == tidb_parser::gocharset::encoding::EncodingTpUTF8;
-    if !origin_text.is_empty() && inner_start_offset < raw_span_bytes.len() {
+    if !origin_text.is_empty() && inner_start_offset <= raw_span_bytes.len() {
         let encoded_origin: std::borrow::Cow<'_, [u8]> = if is_utf8 {
             std::borrow::Cow::Borrowed(origin_text.as_bytes())
         } else {
@@ -8032,32 +8066,28 @@ pub(crate) fn extract_runtime_trace_inner_sql(
         let needle = encoded_origin.as_ref();
         if !needle.is_empty()
             && needle.len() <= raw_span_bytes.len()
-            && let Some(end) =
-                raw_span_bytes
-                    .windows(needle.len())
-                    .enumerate()
-                    .find_map(|(pos, w)| {
-                        (pos <= inner_start_offset
-                            && inner_start_offset <= pos + needle.len()
-                            && w == needle)
-                            .then_some(pos + needle.len())
-                    })
+            && raw_span_bytes
+                .windows(needle.len())
+                .enumerate()
+                .any(|(pos, w)| {
+                    pos <= inner_start_offset
+                        && inner_start_offset <= pos + needle.len()
+                        && w == needle
+                })
         {
-            let slice = &raw_span_bytes[inner_start_offset..end];
-            let decoded = if is_utf8 {
+            let slice = &raw_span_bytes[inner_start_offset..];
+            return if is_utf8 {
                 String::from_utf8_lossy(slice).into_owned()
             } else {
                 let (utf8, _) =
                     client_enc.transform(slice, tidb_parser::gocharset::encoding::OpDecode);
                 String::from_utf8_lossy(&utf8).into_owned()
             };
-            return decoded.trim().to_owned();
         }
     }
     origin_text
         .get(inner_start_offset..)
         .unwrap_or(origin_text)
-        .trim()
         .to_owned()
 }
 
