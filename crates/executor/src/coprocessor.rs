@@ -80,7 +80,15 @@ impl<'a> CoprocessorDAGHandler<'a> {
         let mem_tracker = stmt_ctx.mem_tracker.as_ref().map(Arc::clone);
         let killer = self.sctx.sql_killer();
         let cancel = tidb_runtime::KillCancel::new(killer.signal_handle());
-        let ctx = ExecCtx::with_killer(Arc::clone(&stmt_ctx), killer, cancel);
+        let mut ctx = ExecCtx::with_killer(Arc::clone(&stmt_ctx), killer, cancel);
+        if let Some(src) = req.context.as_ref().and_then(|c| c.source_stmt.as_ref())
+            && (src.connection_id != 0 || !src.session_alias.is_empty())
+        {
+            ctx.trace_info = Some(tidb_kv::TraceInfo {
+                connection_id: src.connection_id,
+                session_alias: src.session_alias.clone(),
+            });
+        }
 
         if let Err(err) = exec::open(&ctx, e.as_mut()).await {
             let _ = exec::close(e.as_mut()).await;

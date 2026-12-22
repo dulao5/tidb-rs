@@ -2187,6 +2187,170 @@ impl ColumnsWithNames {
     }
 }
 
+// go: buildTableDistributionSchema L1
+fn build_table_distribution_schema() -> (tidb_expression::Schema, NameSlice) {
+    let mut schema = new_columns_with_names(14);
+    schema.append(build_column_with_name(
+        "",
+        "PARTITION_NAME",
+        mysql::TypeVarchar,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "STORE_ID",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "STORE_TYPE",
+        mysql::TypeVarchar,
+        64,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "REGION_LEADER_COUNT",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "REGION_PEER_COUNT",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "REGION_WRITE_BYTES",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "REGION_WRITE_KEYS",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "REGION_WRITE_QUERY",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "REGION_LEADER_READ_BYTES",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "REGION_LEADER_READ_KEYS",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "REGION_LEADER_READ_QUERY",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "REGION_PEER_READ_BYTES",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "REGION_PEER_READ_KEYS",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "REGION_PEER_READ_QUERY",
+        mysql::TypeLonglong,
+        4,
+    ));
+    (schema.col2_schema(), schema.names)
+}
+
+// go: buildTableRegionsSchema L1
+fn build_table_regions_schema() -> (tidb_expression::Schema, NameSlice) {
+    let mut schema = new_columns_with_names(13);
+    schema.append(build_column_with_name(
+        "",
+        "REGION_ID",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "START_KEY",
+        mysql::TypeVarchar,
+        64,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "END_KEY",
+        mysql::TypeVarchar,
+        64,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "LEADER_ID",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "LEADER_STORE_ID",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name("", "PEERS", mysql::TypeVarchar, 64));
+    schema.append(build_column_with_name("", "SCATTERING", mysql::TypeTiny, 1));
+    schema.append(build_column_with_name(
+        "",
+        "WRITTEN_BYTES",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "READ_BYTES",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "APPROXIMATE_SIZE(MB)",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "APPROXIMATE_KEYS",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "SCHEDULING_CONSTRAINTS",
+        mysql::TypeVarchar,
+        256,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "SCHEDULING_STATE",
+        mysql::TypeVarchar,
+        16,
+    ));
+    (schema.col2_schema(), schema.names)
+}
+
 // go: buildShowProcedureSchema L1
 fn build_show_procedure_schema() -> (tidb_expression::Schema, NameSlice) {
     let tbl_name = "ROUTINES";
@@ -2754,7 +2918,7 @@ pub fn convert2_output_schemas_and_names(
 }
 
 /// buildShowSchema builds column info for ShowStmt including column name and type.
-// go: buildShowSchema L2 (ShowRegions/ShowDistributions stop in buildShow)
+// go: buildShowSchema L1
 pub fn build_show_schema(
     s: &tidb_parser::ast::ShowStmt,
     is_view: bool,
@@ -2794,6 +2958,8 @@ pub fn build_show_schema(
                 return build_show_warnings_schema();
             }
         }
+        T::Regions => return build_table_regions_schema(),
+        T::Distributions => return build_table_distribution_schema(),
         T::Engines => {
             names = strs(&[
                 "Engine",
@@ -3969,7 +4135,7 @@ impl<'ast> PlanBuilder<'ast> {
     }
 
     /// Builds a logical `SHOW` plan (`pkg/planner/core/planbuilder.go:3664`).
-    // go: PlanBuilder.buildShow L2 (ShowTableNextRowId dispatches via build_show_next_row_id_plan; ShowRegions/ShowDistributions are delegated to Go TiDB)
+    // go: PlanBuilder.buildShow L2 (ShowTableNextRowId dispatches via build_show_next_row_id_plan)
     pub fn build_show(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -3981,7 +4147,8 @@ impl<'ast> PlanBuilder<'ast> {
         use crate::logicalop::{LogicalProjection, LogicalShow, LogicalSort, ShowContents};
         use crate::util::ByItems;
         use tidb_base::dbterror::plannererrors::{
-            ErrDBaccessDenied, ErrNoDB, ErrSpecificAccessDenied, ErrTableaccessDenied,
+            ErrDBaccessDenied, ErrNoDB, ErrOptOnTemporaryTable, ErrSpecificAccessDenied,
+            ErrTableaccessDenied,
         };
         use tidb_parser::ast::ShowStmtType as T;
 
@@ -3990,12 +4157,23 @@ impl<'ast> PlanBuilder<'ast> {
                 .as_ref()
                 .and_then(|rc| rc.lock().get_table_name(tn).cloned())
         });
+        let partition_names = show
+            .table
+            .as_ref()
+            .map(|tn| {
+                tn.partition_names
+                    .iter()
+                    .map(|p| CIStr::new(&p.o))
+                    .collect()
+            })
+            .unwrap_or_default();
         let contents = ShowContents {
             tp: show.tp,
             count_warnings_or_errors: show.count_warnings_or_errors,
             db_name: show.db_name.clone(),
             table: tn_w,
             partition: CIStr::default(),
+            partition_names,
             column: show.column.as_ref().map(|c| CIStr::new(&c.name.o)),
             index_name: CIStr::new(&show.index_name.o),
             resource_group_name: show.resource_group_name.clone(),
@@ -4169,9 +4347,33 @@ impl<'ast> PlanBuilder<'ast> {
                     Some(err),
                 );
             }
-            T::Regions | T::Distributions => {
-                // glue: stub (SHOW TABLE ... REGIONS/DISTRIBUTIONS delegated to Go TiDB)
-                return Err(blocked("D09.17", "SHOW TABLE ... REGIONS/DISTRIBUTIONS"));
+            T::Regions => {
+                let tbl = show
+                    .table
+                    .as_ref()
+                    .expect("SHOW TABLE REGIONS must carry a TableName");
+                if let Some(is) = self.is.as_ref() {
+                    let table_info =
+                        is.0.table_by_name(&CIStr::new(&tbl.schema.o), &CIStr::new(&tbl.name.o))?;
+                    if table_info.temp_table_type != tidb_model::TempTableNone {
+                        return Err(ErrOptOnTemporaryTable
+                            .gen_with_stack_by_args(go_args!["show table regions"]));
+                    }
+                }
+            }
+            T::Distributions => {
+                let tbl = show
+                    .table
+                    .as_ref()
+                    .expect("SHOW TABLE DISTRIBUTIONS must carry a TableName");
+                if let Some(is) = self.is.as_ref() {
+                    let table_info =
+                        is.0.table_by_name(&CIStr::new(&tbl.schema.o), &CIStr::new(&tbl.name.o))?;
+                    if table_info.temp_table_type != tidb_model::TempTableNone {
+                        return Err(ErrOptOnTemporaryTable
+                            .gen_with_stack_by_args(go_args!["show table distributions"]));
+                    }
+                }
             }
             T::StatsExtended
             | T::StatsHealthy
@@ -4370,8 +4572,96 @@ fn set_extra_phys_tbl_id_cols_on_data_source(
 // glue: stub of tryGetCommonHandleCols, blocked-by:X (D12.14 ADMIN CHECK only: planbuilder.go:1763 -> 1963/1972 -> 2016/2018)
 // glue: stub of PlanBuilder.addColumnsWithVirtualExprs, blocked-by:D09.17 (ANALYZE: the virtual columns of the analyzed indexes)
 // glue: stub of checkIsAllSpecialGlobalIndex, blocked-by:D09.17 (ANALYZE of global indexes)
+
 /// The planbuilder helpers of ADMIN, ANALYZE, the DML statements and partitioned tables
 /// (registered with the access paths): their callers are outside the first slice.
 pub fn planbuilder_helper_boundary(what: &str, block: &str) -> Error {
     blocked(block, what)
+}
+
+#[cfg(test)]
+mod show_regions_distribution_schema_tests {
+    use super::*;
+
+    #[test]
+    fn table_regions_and_distribution_schemas_match_go_v858() {
+        let (reg_schema, reg_names) = build_table_regions_schema();
+        assert_eq!(reg_schema.columns.len(), 13);
+        let reg_col_names: Vec<&str> = reg_names.iter().map(|n| n.col_name.o.as_str()).collect();
+        assert_eq!(
+            reg_col_names,
+            vec![
+                "REGION_ID",
+                "START_KEY",
+                "END_KEY",
+                "LEADER_ID",
+                "LEADER_STORE_ID",
+                "PEERS",
+                "SCATTERING",
+                "WRITTEN_BYTES",
+                "READ_BYTES",
+                "APPROXIMATE_SIZE(MB)",
+                "APPROXIMATE_KEYS",
+                "SCHEDULING_CONSTRAINTS",
+                "SCHEDULING_STATE",
+            ]
+        );
+        assert_eq!(
+            reg_schema.columns[0].ret_type.get_type(),
+            mysql::TypeLonglong
+        );
+        assert_eq!(reg_schema.columns[0].ret_type.get_flen(), 4);
+        assert_eq!(
+            reg_schema.columns[0].ret_type.get_flag(),
+            mysql::UnsignedFlag
+        );
+        assert_eq!(reg_schema.columns[6].ret_type.get_type(), mysql::TypeTiny);
+        assert_eq!(reg_schema.columns[6].ret_type.get_flen(), 1);
+        assert_eq!(
+            reg_schema.columns[11].ret_type.get_type(),
+            mysql::TypeVarchar
+        );
+        assert_eq!(reg_schema.columns[11].ret_type.get_flen(), 256);
+        assert_eq!(reg_schema.columns[11].ret_type.get_flag(), 0);
+        assert_eq!(reg_schema.columns[12].ret_type.get_flen(), 16);
+
+        let (dist_schema, dist_names) = build_table_distribution_schema();
+        assert_eq!(dist_schema.columns.len(), 14);
+        let dist_col_names: Vec<&str> = dist_names.iter().map(|n| n.col_name.o.as_str()).collect();
+        assert_eq!(
+            dist_col_names,
+            vec![
+                "PARTITION_NAME",
+                "STORE_ID",
+                "STORE_TYPE",
+                "REGION_LEADER_COUNT",
+                "REGION_PEER_COUNT",
+                "REGION_WRITE_BYTES",
+                "REGION_WRITE_KEYS",
+                "REGION_WRITE_QUERY",
+                "REGION_LEADER_READ_BYTES",
+                "REGION_LEADER_READ_KEYS",
+                "REGION_LEADER_READ_QUERY",
+                "REGION_PEER_READ_BYTES",
+                "REGION_PEER_READ_KEYS",
+                "REGION_PEER_READ_QUERY",
+            ]
+        );
+        assert_eq!(
+            dist_schema.columns[0].ret_type.get_type(),
+            mysql::TypeVarchar
+        );
+        assert_eq!(dist_schema.columns[0].ret_type.get_flen(), 4);
+        assert_eq!(dist_schema.columns[0].ret_type.get_flag(), 0);
+        assert_eq!(
+            dist_schema.columns[1].ret_type.get_type(),
+            mysql::TypeLonglong
+        );
+        assert_eq!(dist_schema.columns[1].ret_type.get_flen(), 4);
+        assert_eq!(
+            dist_schema.columns[1].ret_type.get_flag(),
+            mysql::UnsignedFlag
+        );
+        assert_eq!(dist_schema.columns[2].ret_type.get_flen(), 64);
+    }
 }
