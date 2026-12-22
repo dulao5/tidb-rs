@@ -4271,6 +4271,11 @@ impl DomainAccessor for Domain {
         }
     }
 
+    // glue: N0 DomainAccessor.latest_schema_by_id
+    fn latest_schema_by_id(&self, id: i64) -> Option<Arc<tidb_model::DBInfo>> {
+        self.info_schema().and_then(|is| is.schema_by_id(id))
+    }
+
     // glue: D06.5 Part 2d DomainAccessor.check_admission
     fn check_admission(&self) -> Result<(), Error> {
         self.upgrade_guard.check_admission()

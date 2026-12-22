@@ -136,6 +136,10 @@ file and over any task description.
     names (`Lucky`, `Lydia`) or backticked bot logins (`` `du-lucky-agent[bot]` ``,
     `` `du-linda[bot]` ``, `` `du-nora[bot]` ``, `` `du-diana[bot]` ``, `` `du-maya[bot]` ``).
     Raft `@`-mentions stay normal.
+    **No customer names (owner decision 2026-12-22)**: never write a customer's name, or the
+    names of its tables, columns or workloads, in code, tests, specs, issues, PRs, comments or
+    commit messages — this repository is public. Describe the workload instead ("a customer
+    wide-table workload with 147 columns") and use neutral identifiers (`wide_t`, `group_id`).
 17. **Bug fixes come with a regression test that fails before the fix and passes after it**
     (owner decision 2026-12-11). Paste the raw test output of both runs in the PR (the command and
     its output, not a summary). Never report a test as passing, or a task as done, without having

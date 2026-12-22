@@ -356,6 +356,47 @@ impl HistoryReader {
         Ok(())
     }
 
+    /// Test helper: constructs a [`HistoryReader`] that yields an optional `initial_batch` from
+    /// `rows_async()` and then surfaces `err` from its shared error slot (simulating a mid-stream
+    /// `StmtScanWorker` read failure). Deterministic under a single-threaded Tokio runtime.
+    #[cfg(test)]
+    pub(crate) fn from_test_read_error(initial_batch: Option<Vec<Vec<Datum>>>, err: Error) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let files_q = Arc::new(BoundedMpmcQueue::new(1, Arc::clone(&cancel)));
+        let lines_q = Arc::new(BoundedMpmcQueue::new(1, Arc::clone(&cancel)));
+        let err_slot = Arc::new(Mutex::new(None));
+        let (rows_tx, rows_rx) = mpsc::channel(1);
+        let has_initial = initial_batch.is_some();
+        if let Some(batch) = initial_batch {
+            let _ = rows_tx.try_send(batch);
+        }
+        let err_slot_task = Arc::clone(&err_slot);
+        let mgr_handle = tokio::spawn(async move {
+            if has_initial {
+                // Blocks until the first batch is consumed by rows_async(), then publishes err.
+                if rows_tx.send(Vec::new()).await.is_err() {
+                    return;
+                }
+            }
+            *err_slot_task.lock() = Some(err);
+            drop(rows_tx);
+        });
+        Self {
+            cancel,
+            files_q,
+            lines_q,
+            rows_rx: Some(rows_rx),
+            err_slot,
+            mgr_handle: Some(mgr_handle),
+        }
+    }
+
+    /// Test helper: returns whether `close_async()` has drained and closed this reader.
+    #[cfg(test)]
+    pub(crate) fn is_closed_for_test(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst) && self.rows_rx.is_none() && self.mgr_handle.is_none()
+    }
+
     /// 4-role concurrent pipeline: `workers / 2` blocking tasks scan files then switch to
     /// parsing, `workers - workers / 2` blocking tasks parse lines, while the manager closes
     /// queues in order and monitors errors/cancellation.

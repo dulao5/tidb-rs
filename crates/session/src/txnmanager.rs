@@ -66,6 +66,9 @@ impl Event {
 pub struct TxnManager {
     stmt_node: Option<Arc<ast::Stmt>>,
     ctx_provider: Option<Box<dyn TxnContextProvider>>,
+    /// Transaction-scoped MDL-updated tables backing `SessionExtendedInfoSchema` (D06.3 Part 2 §2.1).
+    /// Shared across statements within the same transaction and reset on `enter_new_txn` / `on_txn_end`.
+    mdl_tables: tidb_infoschema::SharedSessionTables,
 
     // used for slow transaction logs
     pub(crate) events: Option<Vec<Event>>,
@@ -104,6 +107,7 @@ pub fn new_txn_manager() -> TxnManager {
     TxnManager {
         stmt_node: None,
         ctx_provider: None,
+        mdl_tables: tidb_infoschema::new_shared_session_tables(),
         events: None,
         last_instant: now,
         enter_txn_instant: now,
@@ -111,7 +115,13 @@ pub fn new_txn_manager() -> TxnManager {
 }
 
 impl TxnManager {
-    // go: txnManager.GetTxnInfoSchema L2 (no SessionExtendedInfoSchema: D06.3 T9)
+    /// Returns the transaction's shared `mdl_tables` handle for `SessionExtendedLookup`.
+    // glue: transaction-scoped SessionExtendedInfoSchema.MdlTables handle (D06.3 §2.1)
+    pub fn mdl_tables(&self) -> &tidb_infoschema::SharedSessionTables {
+        &self.mdl_tables
+    }
+
+    // go: txnManager.GetTxnInfoSchema L2 (wrapped in SessionExtendedLookup with mdl_tables at the planner boundary)
     pub fn get_txn_info_schema(&mut self, sctx: &mut SessCtx) -> Option<InfoSchemaRef> {
         if let Some(p) = self.ctx_provider.as_mut() {
             return p.get_txn_info_schema(sctx);
@@ -193,6 +203,7 @@ impl TxnManager {
         }
 
         self.ctx_provider = Some(ctx_provider);
+        self.mdl_tables = tidb_infoschema::new_shared_session_tables();
         if tp == EnterNewTxnType::EnterNewTxnWithBeginStmt {
             sctx.vars.set_in_txn(true);
         }
@@ -206,6 +217,7 @@ impl TxnManager {
     pub fn on_txn_end(&mut self, sctx: &SessCtx) {
         self.ctx_provider = None;
         self.stmt_node = None;
+        self.mdl_tables = tidb_infoschema::new_shared_session_tables();
 
         let gap = self.last_instant.elapsed();
         self.events.get_or_insert_with(Vec::new).push(Event {

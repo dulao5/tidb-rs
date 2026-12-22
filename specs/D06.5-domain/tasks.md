@@ -27,12 +27,15 @@
 
 ---
 
-## PoC 同步循环退役与收口（Cut-over）
+## PoC 同步循环退役与收口（Cut-over & Phase 3 增量切片，2026-12-22）
 
-| # | 任务 | 完成条件 | 状态 |
-|---|---|---|---|
-| **T3a** | Phase 1–2 切流与 `--schema-sync-engine=domain\|poc` 灰度切换支持：以 `domain` 为主循环并统一 `poc-server/main.rs` 停机时序为 Go 原生 5 步（替换 `#562` 遗留顺序），通过轻量只读适配器维持未下线路由兼容，验证 DDL 窗口中回切 `poc` | 在集成测试与 playground 下验证：(1) 并发 DDL 下 `--schema-sync-engine=domain` 与回退 `poc` 均无版本撕裂/死锁；(2) 进行中 DDL 期间优雅停机保证排空结束才撤键且零卡死；(3) 无重复 etcd 注册 | 未开始 |
-| **T3b** | Phase 3 彻底退役 `crates/poc/domain`：待新栈接管全量语句与显式只读事务（`D12.12`）后，移除 `poc-domain` 及 `--schema-sync-engine` 兼容开关，将 `ADR 0003` 单语句历史读保留为 `tidb-domain` 历史/降级读取内部能力 | `crates/poc/domain` 下线；`scripts/converge.py --block D06.5 --func-blocks ../tidb-rs-tracker/data/func_blocks.tsv crates/domain/src/*.rs` 全部 **`144` 个目标函数（21 + 123）`100%` 匹配**，剩余 `219` 个全部精确登记豁免/`X`/延迟归属 | 未开始 |
+> 截至 `main@c3f6e3ef`：Part 2a–2g 主体与 T3a（`--schema-sync-engine=domain` 默认启流、Go 原生 5 步停机序）及 `#560` 700k 大表门槛（D06.3 S1–S5：`VmRSS` 0.51× Go、冷加载 1.24× 快于 Go、`max_stall` 0.94 ms）均已就绪；`VS1-17b` 已在 `crates/domain` 实现 `20/20`。剩余工作按 [spec.md](spec.md) §8 切为 **S1**（可拆 S1a/S1b）与 **S2** 两片完成彻底退役与关块：
+
+| # | 切片 | 任务内容 | 完成条件 | 状态 | 阻塞 / 依赖 |
+|---|---|---|---|---|---|
+| **S1a** | **S1（控制面子循环迁入）** | 将 `poc-domain` 中的 `keys.rs`、`min_start_ts.rs`、`server_id.rs`（`D06.5-P3` 9 函数 + `initByLDFlagsForGlobalKill` L2 no-op）、`privilege.rs`（`D06.5-P3` 5 函数）与 `sysvar_sync.rs`（`SysVarSync`）迁入 `crates/domain`（`Cargo.toml` 增 `tidb-privilege`），全部改用 `tidb_kv::kv::Storage` + `tidb_infoschema::meta` 摆脱 `poc-kv`/`tidb-meta`，接入 `Domain::{start, close}` 与 `ControlRuntime` | 迁入模块全量原单测与集成测试在 `tidb-domain` 绿灯；`check_layers.py` 0 违规；`D06.5` 新增 14 个 `// go:` 匹配 | 待 S1 实施 | 本 spec PR 批准 |
+| **S1b** | **S1（`VS1-17b` 收口）** | `poc-server/src/main.rs` 删去 `--schema-sync-engine=poc` 回退分支改由 `tidb_domain::Domain` 唯一驱动；补齐 `crates/domain/src/{analyze_jobs,bind_info_capture,meta_policy,plan_cache}.rs` 19 处缺失 `// glue:` 标注；`tidb-rs-tracker` 将 `VS1-17b` 标 `done` | `converge.py --item VS1-17b` 达到 `20/20` 且 **0 unannotated error**；`poc-server` / `poc-session` 全量测试绿灯 | 待 S1 实施 | S1a |
+| **S2** | **S2（`D06.5-P3` + 退役 `poc-domain` + 关块）** | 1) 补齐 `D06.5-P3` 剩余 19 函数（`domain_sysvars` 6、`SysProcesses`/看门狗 8、客户端访问器 4、`GetDomain` 1）与既有实现 5 处 `// go:` 补标（`domain.rs` 绑定循环 3 处、`crates/server/src/tls.rs:544` `Domain.LoadSigningCertLoop`、`crates/executor/src/infoschema_reader.rs:2511` `PDLabelManager.GetAllLabelRules`）；<br>2) **删除 `crates/poc/domain`** 及根 `Cargo.toml`/`layers.toml` 注册；`rpc::send_remote_kill` 改接 `InfoSyncer`；`examples/{meta_cli,systable_cli}` 与 `tests/{meta_store_isolation,server_id_cluster}` 迁入 `crates/domain` 并更新 `scripts/{meta,systable}-mixed.sh`；`poc-session` 仅保留纯内存 `poc_registry.rs` 过渡适配器；<br>3) `Router::candidate_with_detail` 放行 `ast::Stmt::Kill(_)`、`precheck::show_precheck` 放行 `SHOW [GLOBAL\|SESSION] VARIABLES`（走已移植的 `ShowExec::fetch_show_variables`）；按 §8.4 收口 `poc_unfit_error`（删 `blocked("D06.5", ...)` 桩、下调 `stub_ratchet.tsv`、验证未同步系统变量在 `strict`/`fallback` 下均与 Go 一致且绝不静默回退 PoC）；<br>4) 配套 tracker PR 按 §8.5 重标 141 函数（`D12.15` 20、`D15.2` 4、`DEF.MPP` 1、`DEF` 2、`X` 114），将 `D06.5-P3` 标 `done` 并把 `D06.5` 写入 `blocks_done.tsv` | `crates/poc/domain` 不复存在；`cargo check --workspace --all-targets --locked`、未同步系统变量/`SHOW VARIABLES`/`KILL`/回退拒服矩阵、周度 `ab`（`workload` `--new-stack=off` + `imported-fallback`）、`integrationtest -n fallback` 全量普查（对齐 `c64c0d3e` 基线零退化）与 DDL-during-fallback 测试全绿；`blocked-by:D06.5` = `0`；`converge.py --block D06.5 --blocks-done` 退出码 `0`（`222/222`）；8 项 `check_*.py` 全绿；`D06.5` 关块 | 待 S2 实施 | S1b |
 
 ---
 

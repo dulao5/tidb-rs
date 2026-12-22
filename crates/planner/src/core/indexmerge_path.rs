@@ -70,6 +70,14 @@ pub(crate) fn generate_index_merge_path(
     ds: &mut DataSource,
     ctx: &mut PlanCtx<'_>,
 ) -> Result<(), Error> {
+    let _trace_guard = if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
+        Some(tidb_sessionctx::debugtrace::enter_context_common(
+            ctx.vars.stmt_ctx(),
+            "github.com/pingcap/tidb/pkg/planner/core.generateIndexMergePath",
+        ))
+    } else {
+        None
+    };
     let mut warning_msg = String::new();
     let emit_hint_warning = |ds: &mut DataSource, ctx: &PlanCtx<'_>, msg: &str| {
         if !ds.index_merge_hints.is_empty() && !msg.is_empty() {

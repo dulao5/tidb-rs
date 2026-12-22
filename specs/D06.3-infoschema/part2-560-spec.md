@@ -491,7 +491,7 @@ enum VersionChain {
 | `list_tables_with_special_attribute` (`:2719-2773`) | **是**（仅读 `table_info_resident`，全部来自 Stage 2 / `ApplyDiff` 严格解码） | 不适用 | `bundle_builder.rs:2689,2703`、`show_stats.rs:674,773`、`util.rs:149` | 保持（依赖 Stage 2 与 `ApplyDiff` 持续严格解码） |
 | `table_info_by_name` (`:1752-1761`) | **是**（委托 `table_by_name`） | **是** | `crates/store/src/cached_table.rs:210` | 保持 |
 | `get_table_referred_foreign_keys` (`:2141-2149`) | **是**（仅由已严格解码的 FK 表写入） | 不适用 | `Data::add/delete_referred_foreign_keys` | 保持 |
-| `table_is_sequence` / `get_sequence_by_name` / `schema_by_table` / `find_table_by_tbl_or_part_id`（S2 新增） | 按 S2 设计委托 `table_by_name` / `table_by_id_checked` | **须是** | 规划器/执行器辅助函数 | **S2 交付**：`TableIsSequence` 与 `table_is_view` 一致（透传 `1105`，不折为 `false`）；`FindTableByTblOrPartID` 走 `checked` |
+| `table_is_sequence` / `get_sequence_by_name` / `schema_by_table` / `find_table_by_tbl_or_part_id`（S2 新增） | 按 S2 设计委托 `table_by_name` / `table_by_id_checked` | **须是** | 规划器/执行器辅助函数 | **S2 交付**：Go 签名 `table_is_sequence` / `find_table_by_tbl_or_part_id` 保持 Go 兼容语义，同步提供 `table_is_sequence_checked` / `find_table_by_tbl_or_part_id_checked` 透传 `1105` |
 | `schema_by_name` / `schema_by_id` / `schema_exists` / `all_schemas` / `all_schema_names` | 仅库级 `DBInfo`（非冷表 `TableInfo` 路径） | 不适用（`DBInfo` 属 D06.5 范围） | 全局 | 本次冷表审计外，维持现状 |
 
 #### B. `Mutator` 与 `meta` 层（`crates/infoschema/src/meta/mod.rs`、`crates/meta/src/`）

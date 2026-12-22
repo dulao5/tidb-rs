@@ -610,21 +610,27 @@ fn replay(path: &str) {
     let mut lines = text.lines();
     let header: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     assert_eq!(header["domain"], "infoschema");
-    let prev = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
     let mut fails = vec![];
     let mut n = 0;
     for line in lines {
         n += 1;
         let rec: Value = serde_json::from_str(line).unwrap();
-        assert_eq!(rec["op"], "build");
-        let steps = rec["args"][0].as_array().cloned().unwrap_or_default();
-        let got = block_on(exec(&steps));
+        let got = match rec["op"].as_str().unwrap() {
+            "build" => {
+                let prev = std::panic::take_hook();
+                std::panic::set_hook(Box::new(|_| {}));
+                let steps = rec["args"][0].as_array().cloned().unwrap_or_default();
+                let res = block_on(exec(&steps));
+                std::panic::set_hook(prev);
+                res
+            }
+            "part2" => block_on(exec_part2(&rec["args"][0])),
+            other => panic!("unexpected op {other}"),
+        };
         if let Some(d) = first_diff(&rec["out"], &got, "out") {
             fails.push(format!("{} {d}", rec["src"]));
         }
     }
-    std::panic::set_hook(prev);
     let shown: Vec<_> = fails.iter().take(10).cloned().collect();
     assert!(
         fails.is_empty(),
@@ -678,6 +684,7 @@ fn readers_at_a_fixed_version_while_the_builder_writes() {
         .lines()
         .skip(1)
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|r| r["op"] == "build")
         .filter(|r| {
             r["args"][0]
                 .as_array()
@@ -949,4 +956,279 @@ fn strict_scan_mixed_case_tables_match_go_lenient_path() {
     .unwrap();
     assert_eq!(full_tbl.meta().id, 101);
     assert_eq!(full_tbl.meta().name.o, "T_Full");
+}
+
+fn unmarshal_db_info(val: &Value) -> (DBInfo, Vec<u8>) {
+    let raw = serde_json::to_vec(val).unwrap();
+    let mut db = DBInfo::default();
+    db.unmarshal_json(&raw).unwrap();
+    let canonical = db.marshal_json().unwrap().into_bytes();
+    (db, canonical)
+}
+
+fn unmarshal_table_info(val: &Value) -> (TableInfo, Vec<u8>) {
+    let raw = serde_json::to_vec(val).unwrap();
+    let mut tbl = TableInfo::default();
+    tbl.unmarshal_json(&raw).unwrap();
+    let canonical = tbl.marshal_json().unwrap().into_bytes();
+    (tbl, canonical)
+}
+
+async fn exec_part2(spec: &Value) -> Value {
+    use tidb_infoschema::structure::new_structure;
+    use tidb_infoschema::table::mock_table_from_meta;
+    use tidb_infoschema::{
+        InfoSchema, SessionExtendedInfoSchema, all_schema_names, find_table_by_tbl_or_part_id,
+        get_sequence_by_name, new_session_tables, new_shared_session_tables, schema_by_table,
+        table_is_sequence,
+    };
+
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let s = new_structure(Arc::new(MemSnap::from_pairs(std::iter::empty())), b"m");
+    for db_val in spec["base_dbs"].as_array().into_iter().flatten() {
+        let (db, raw) = unmarshal_db_info(db_val);
+        pairs.push((s.encode_hash_data_key(b"DBs", &meta::db_key_of(db.id)), raw));
+    }
+    for entry in spec["base_tables"].as_array().into_iter().flatten() {
+        let db_id = entry["db_id"].as_i64().unwrap();
+        let (mut tbl, raw) = unmarshal_table_info(&entry["tbl"]);
+        tbl.dbid = db_id;
+        pairs.push((
+            s.encode_hash_data_key(&meta::db_key_of(db_id), &meta::table_key_of(tbl.id)),
+            raw,
+        ));
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let snap = Arc::new(MemSnap::from_pairs(pairs));
+    let store = Arc::new(MvccStore::default());
+    store.states.write().push((10, Arc::clone(&snap)));
+    let req: Arc<dyn Requirement> = Arc::new(Req(Arc::clone(&store)));
+    let m = meta::new_reader(snap);
+    let dbs = m.list_databases().await.unwrap();
+    let mut built_dbs = Vec::with_capacity(dbs.len());
+    for mut di in dbs {
+        let (name2_id, tables, err) = m
+            .get_all_name_to_id_and_the_must_loaded_table_info(di.id)
+            .await;
+        err.unwrap();
+        di.table_name2_id = Some(
+            name2_id
+                .into_iter()
+                .map(|(k, v)| (String::from_utf8_lossy(&k).into_owned(), v))
+                .collect(),
+        );
+        let mut di_tables = Vec::with_capacity(tables.len());
+        for mut tb in tables {
+            convert_old_version_utf8_to_utf8mb4_if_need(&mut tb);
+            convert_charset_collate_to_lower_case_if_need(&mut tb);
+            di_tables.push(Arc::new(tb));
+        }
+        di.deprecated.tables = Some(di_tables);
+        built_dbs.push(di);
+    }
+    let policies = m.list_policies().await.unwrap();
+    let groups = m.list_resource_groups().await.unwrap();
+    let data = new_data();
+    let mut b = new_builder(Some(Arc::clone(&req)), None, data);
+    b.init_with_db_infos(built_dbs, policies, groups, 1)
+        .await
+        .unwrap();
+    let base_is: Arc<dyn InfoSchema> = Arc::new(b.build(10).await);
+
+    let local_shared = new_shared_session_tables();
+    let mdl_shared = new_shared_session_tables();
+    let st_shared = new_shared_session_tables();
+    *st_shared.write() = Some(new_session_tables());
+    let mut ext = SessionExtendedInfoSchema::with_shared_tables(
+        base_is,
+        Arc::clone(&local_shared),
+        Arc::clone(&mdl_shared),
+    );
+    let ctx = Ctx::background();
+    let mut out = Vec::new();
+
+    for op in spec["ops"].as_array().into_iter().flatten() {
+        match op["k"].as_str().unwrap() {
+            "st_add" => {
+                let db = Arc::new(unmarshal_db_info(&op["db"]).0);
+                let mut ti = unmarshal_table_info(&op["tbl"]).0;
+                ti.dbid = db.id;
+                let ti = Arc::new(ti);
+                let tbl = mock_table_from_meta(ti).unwrap();
+                let mut guard = st_shared.write();
+                let st = guard.as_mut().unwrap();
+                let err = st.add_table(db, tbl).err();
+                out.push(json!({
+                    "err": opt_err(err.as_ref()),
+                    "count": st.count(),
+                }));
+            }
+            "st_remove" => {
+                let sc = CIStr::new(op["schema"].as_str().unwrap());
+                let tn = CIStr::new(op["table"].as_str().unwrap());
+                let mut guard = st_shared.write();
+                let st = guard.as_mut().unwrap();
+                let ok = st.remove_table(&sc, &tn);
+                out.push(json!({
+                    "ok": ok,
+                    "count": st.count(),
+                }));
+            }
+            "st_probe" => {
+                let guard = st_shared.read();
+                let st = guard.as_ref().unwrap();
+                let mut by_name = Vec::new();
+                for sc in op["schemas"].as_array().into_iter().flatten() {
+                    let sc = sc.as_str().unwrap();
+                    for tn in op["tables"].as_array().into_iter().flatten() {
+                        let tn = tn.as_str().unwrap();
+                        let (cs, ct) = (CIStr::new(sc), CIStr::new(tn));
+                        let found = st.table_by_name(&cs, &ct);
+                        let (ok, tid) = match found {
+                            Some(t) => (true, t.meta().id),
+                            None => (false, 0),
+                        };
+                        by_name.push(json!([sc, tn, ok, tid, st.table_exists(&cs, &ct)]));
+                    }
+                }
+                let mut by_id = Vec::new();
+                for id in op["ids"].as_array().into_iter().flatten() {
+                    let id = id.as_i64().unwrap();
+                    let (ok, tid) = match st.table_by_id(id) {
+                        Some(t) => (true, t.meta().id),
+                        None => (false, 0),
+                    };
+                    by_id.push(json!([id, ok, tid]));
+                }
+                let mut schema_by_id = Vec::new();
+                for did in op["db_ids"].as_array().into_iter().flatten() {
+                    let did = did.as_i64().unwrap();
+                    let db = st.schema_by_id(did);
+                    schema_by_id.push(json!([did, db.is_some(), db_out(db.as_deref())]));
+                }
+                out.push(json!({
+                    "count": st.count(),
+                    "by_name": list(by_name),
+                    "by_id": list(by_id),
+                    "schema_by_id": list(schema_by_id),
+                }));
+            }
+            "ext_set_local" => {
+                // Share the same SessionTables handle as Go's `ext.LocalTemporaryTables = st`.
+                ext = SessionExtendedInfoSchema::with_shared_tables(
+                    Arc::clone(ext.base()),
+                    Arc::clone(&st_shared),
+                    Arc::clone(&mdl_shared),
+                );
+                out.push(json!({
+                    "has_tmp": ext.has_temporary_table(),
+                }));
+            }
+            "ext_update_mdl" => {
+                let db = Arc::new(unmarshal_db_info(&op["db"]).0);
+                let mut ti = unmarshal_table_info(&op["tbl"]).0;
+                ti.dbid = db.id;
+                let ti = Arc::new(ti);
+                let tbl = mock_table_from_meta(ti).unwrap();
+                let err = ext.update_table_info(db, tbl).err();
+                out.push(json!({
+                    "err": opt_err(err.as_ref()),
+                }));
+            }
+            "ext_probe" => {
+                let mut all_names: Vec<String> = all_schema_names(&ext)
+                    .into_iter()
+                    .filter(|n| !is_special_db(&n.to_ascii_lowercase()))
+                    .collect();
+                all_names.sort();
+                let mut by_name = Vec::new();
+                for sc in op["schemas"].as_array().into_iter().flatten() {
+                    let sc = sc.as_str().unwrap();
+                    for tn in op["tables"].as_array().into_iter().flatten() {
+                        let tn = tn.as_str().unwrap();
+                        let (cs, ct) = (CIStr::new(sc), CIStr::new(tn));
+                        let (tid, comment, err) = match ext.table_by_name(ctx, &cs, &ct).await {
+                            Ok(t) => (t.meta().id, t.meta().comment.clone(), None),
+                            Err(e) => (0, String::new(), Some(e)),
+                        };
+                        let (ti_id, err2) = match ext.table_info_by_name(&cs, &ct).await {
+                            Ok(ti) => (ti.id, None),
+                            Err(e) => (0, Some(e)),
+                        };
+                        let is_seq = table_is_sequence(&ext, &cs, &ct).await;
+                        let (seq_id, seq_err) = match get_sequence_by_name(&ext, &cs, &ct).await {
+                            Ok(seq) => (seq.get_sequence_id(), None),
+                            Err(e) => (0, Some(e)),
+                        };
+                        by_name.push(json!([
+                            sc,
+                            tn,
+                            tid,
+                            comment,
+                            opt_err(err.as_ref()),
+                            ti_id,
+                            opt_err(err2.as_ref()),
+                            is_seq,
+                            seq_id,
+                            opt_err(seq_err.as_ref()),
+                        ]));
+                    }
+                }
+                let mut by_id = Vec::new();
+                for id in op["ids"].as_array().into_iter().flatten() {
+                    let id = id.as_i64().unwrap();
+                    let (ok, tid, comment) = match ext.table_by_id(ctx, id).await {
+                        Some(t) => (true, t.meta().id, t.meta().comment.clone()),
+                        None => (false, 0, String::new()),
+                    };
+                    let (ok2, ti_id) = match ext.table_info_by_id(id).await {
+                        Some(ti) => (true, ti.id),
+                        None => (false, 0),
+                    };
+                    let (ft, fp) = find_table_by_tbl_or_part_id(&ext, id).await;
+                    let ft_id = ft.map_or(0, |t| t.meta().id);
+                    let fp_id = fp.map_or(0, |p| p.id);
+                    let (pti, pdb, pdef) = ext.find_table_info_by_partition_id(id).await;
+                    let pti_id = pti.map_or(0, |t| t.id);
+                    let pdb_id = pdb.map_or(0, |d| d.id);
+                    let pdef_id = pdef.map_or(0, |p| p.id);
+                    by_id.push(json!([
+                        id, ok, tid, comment, ok2, ti_id, ft_id, fp_id, pti_id, pdb_id, pdef_id,
+                    ]));
+                }
+                let mut schema_by_id = Vec::new();
+                for did in op["db_ids"].as_array().into_iter().flatten() {
+                    let did = did.as_i64().unwrap();
+                    let db = ext.schema_by_id(did);
+                    schema_by_id.push(json!([did, db.is_some(), db_out(db.as_deref())]));
+                }
+                let mut schema_by_tbl = Vec::new();
+                let nil_db = schema_by_table(&ext, None).await;
+                schema_by_tbl.push(json!([0, 0, nil_db.is_some(), db_out(nil_db.as_deref())]));
+                for entry in op["probe_tbls"].as_array().into_iter().flatten() {
+                    let db_id = entry["db_id"].as_i64().unwrap();
+                    let (mut pt, _) = unmarshal_table_info(&entry["tbl"]);
+                    pt.dbid = db_id;
+                    let db = schema_by_table(&ext, Some(&pt)).await;
+                    schema_by_tbl.push(json!([
+                        pt.id,
+                        pt.dbid,
+                        db.is_some(),
+                        db_out(db.as_deref()),
+                    ]));
+                }
+                out.push(json!({
+                    "has_tmp": ext.has_temporary_table(),
+                    "all_schema_names": list(all_names.into_iter().map(Value::String).collect()),
+                    "by_name": list(by_name),
+                    "by_id": list(by_id),
+                    "schema_by_id": list(schema_by_id),
+                    "schema_by_table": list(schema_by_tbl),
+                }));
+            }
+            other => panic!("unexpected part2 op {other}"),
+        }
+    }
+    Value::Array(out)
 }

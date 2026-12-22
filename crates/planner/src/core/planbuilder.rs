@@ -4039,12 +4039,26 @@ impl<'ast> PlanBuilder<'ast> {
                     .table
                     .as_ref()
                     .expect("SHOW CREATE TABLE/SEQUENCE must carry a TableName");
-                if let Some(is) = self.is.as_ref()
-                    && let Ok(table_info) =
-                        is.0.table_by_name(&CIStr::new(&tbl.schema.o), &CIStr::new(&tbl.name.o))
-                {
-                    is_view = table_info.is_view();
-                    is_sequence = table_info.is_sequence();
+                if let Some(is) = self.is.as_ref() {
+                    match is
+                        .0
+                        .table_by_name(&CIStr::new(&tbl.schema.o), &CIStr::new(&tbl.name.o))
+                    {
+                        Ok(table_info) => {
+                            is_view = table_info.is_view();
+                            is_sequence = table_info.is_sequence();
+                        }
+                        Err(err)
+                            if crate::core::plan_cache_utils::is_table_not_resident(&err)
+                                .is_some()
+                                || tidb_base::incompatible_metadata::is_incompatible_metadata(
+                                    &err,
+                                ) =>
+                        {
+                            return Err(err);
+                        }
+                        Err(_) => {}
+                    }
                 }
                 let user = ctx.vars.user.as_ref();
                 if is_view {

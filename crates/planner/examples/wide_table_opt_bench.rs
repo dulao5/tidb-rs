@@ -1,7 +1,7 @@
-//! Multi-threaded 147-column wide-table optimizer benchmark (Colopl `QuestMaster` shape).
+//! Multi-threaded 147-column wide-table optimizer benchmark (customer wide-table shape).
 //!
 //! Measures single- and multi-threaded `parse + optimize_stmt` throughput and scaling efficiency
-//! (`QPS(t) / (t * QPS(1))`) for `SELECT QuestMaster.* FROM QuestMaster WHERE locationId IN (...) ORDER BY questId`
+//! (`QPS(t) / (t * QPS(1))`) for `SELECT WideT.* FROM WideT WHERE groupId IN (...) ORDER BY itemId`
 //! when all worker threads share the same `InfoSchema` `Arc<TableInfo>`.
 //!
 //! Usage:
@@ -37,8 +37,7 @@ use tidb_sessionctx::stmtctx::new_stmt_ctx_with_time_zone;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 
 const NUM_COLS: usize = 147;
-const SQL: &str =
-    "SELECT QuestMaster.* FROM QuestMaster WHERE locationId IN (101, 102, 103) ORDER BY questId";
+const SQL: &str = "SELECT WideT.* FROM WideT WHERE groupId IN (101, 102, 103) ORDER BY itemId";
 
 struct DummyGlobals;
 impl GlobalVarAccessor for DummyGlobals {
@@ -79,7 +78,7 @@ struct WideTableIS {
 
 impl InfoSchemaLookup for WideTableIS {
     fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
-        if schema.l == "test" && table.l == "questmaster" {
+        if schema.l == "test" && table.l == "widet" {
             return Ok(Arc::clone(&self.tbl));
         }
         Err(tidb_base::errors::new(format!(
@@ -101,18 +100,18 @@ impl InfoSchemaLookup for WideTableIS {
     }
 }
 
-fn make_quest_master_table() -> Arc<TableInfo> {
+fn make_wide_table() -> Arc<TableInfo> {
     let mut cols = Vec::with_capacity(NUM_COLS);
     for i in 0..NUM_COLS {
         let id = (i + 1) as i64;
         let (name, mut ft) = if i == 0 {
             let mut ft = FieldType::new(TypeLonglong);
             ft.set_flag(PriKeyFlag | NotNullFlag);
-            ("questId".to_owned(), ft)
+            ("itemId".to_owned(), ft)
         } else if i == 1 {
             let mut ft = FieldType::new(TypeLonglong);
             ft.set_flag(NotNullFlag);
-            ("locationId".to_owned(), ft)
+            ("groupId".to_owned(), ft)
         } else if i % 3 == 0 {
             let mut ft = FieldType::new(TypeVarchar);
             ft.set_flen(64);
@@ -135,12 +134,12 @@ fn make_quest_master_table() -> Arc<TableInfo> {
             ..Default::default()
         }));
     }
-    let idx_location = Arc::new(IndexInfo {
+    let idx_group = Arc::new(IndexInfo {
         id: 1,
-        name: CIStr::new("idx_location"),
-        table: CIStr::new("QuestMaster"),
+        name: CIStr::new("idx_group"),
+        table: CIStr::new("WideT"),
         columns: Some(vec![IndexColumn {
-            name: CIStr::new("locationId"),
+            name: CIStr::new("groupId"),
             offset: 1,
             length: -1,
             use_changing_type: false,
@@ -150,9 +149,9 @@ fn make_quest_master_table() -> Arc<TableInfo> {
     });
     Arc::new(TableInfo {
         id: 100,
-        name: CIStr::new("QuestMaster"),
+        name: CIStr::new("WideT"),
         columns: Some(cols),
-        indices: Some(vec![idx_location]),
+        indices: Some(vec![idx_group]),
         pk_is_handle: true,
         state: StatePublic,
         version: 5,
@@ -192,7 +191,7 @@ fn bench_threads(
         let is = match shared_is {
             Some(s) => Arc::clone(s),
             None => Arc::new(WideTableIS {
-                tbl: make_quest_master_table(),
+                tbl: make_wide_table(),
             }),
         };
         let client: Arc<dyn Client> = Arc::new(MockClient);
@@ -438,7 +437,7 @@ fn main() {
     }
 
     let is = Arc::new(WideTableIS {
-        tbl: make_quest_master_table(),
+        tbl: make_wide_table(),
     });
     let dur = Duration::from_secs(secs);
 

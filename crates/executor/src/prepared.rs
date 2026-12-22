@@ -124,8 +124,8 @@ impl PrepareExec {
         if self.need_reset {
             reset_context_of_stmt(sctx, &stmt0, &decoded_text)?;
         }
-        let domain_is = sctx.get_domain_info_schema();
-        let Some(is) = sctx.get_txn_info_schema() else {
+        let domain_is = sctx.get_domain_info_schema_lookup();
+        let Some(is) = sctx.get_txn_info_schema_lookup() else {
             // sessiontxn.GetTxnManager(e.Ctx()).GetTxnInfoSchema() is set by PrepareStmt and
             // never nil in Go: an internal error (D05.4 stale read spec §1.3).
             return Err(
@@ -147,9 +147,7 @@ impl PrepareExec {
             stmt0,
             param_markers,
             is.as_ref(),
-            domain_is
-                .as_deref()
-                .map(|d| d as &dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup),
+            domain_is.as_deref(),
             stale_read_inputs,
         )?;
         let _topsql_guard = if tidb_sessionctx::topsql_state::top_sql_enabled() {

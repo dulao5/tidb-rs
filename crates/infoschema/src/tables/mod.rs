@@ -309,6 +309,11 @@ impl Table for TableCommon {
         None
     }
 
+    // glue: type assertion t.(util.SequenceTable) (M-IFACE)
+    fn as_sequence_table(&self) -> Option<&dyn table::SequenceTable> {
+        Some(self)
+    }
+
     // glue: A3
     fn mem_size(&self) -> u64 {
         self.mem_size
@@ -325,6 +330,13 @@ impl PhysicalTable for TableCommon {
     // go: TableCommon.GetPhysicalID L1
     fn get_physical_id(&self) -> i64 {
         self.physical_table_id
+    }
+}
+
+impl table::SequenceTable for TableCommon {
+    // glue: read-only SequenceTable.GetSequenceID (TableCommon.GetSequenceID is X in D06.4)
+    fn get_sequence_id(&self) -> i64 {
+        self.table_id
     }
 }
 

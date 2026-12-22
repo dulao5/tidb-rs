@@ -1260,6 +1260,9 @@ pub struct TraceStmt {
     pub format: String,
     pub trace_plan: bool,
     pub trace_plan_target: String,
+    /// Byte offset where the inner traceable statement begins in the raw SQL input
+    /// (Go `parser.startOffset(&yyS[yypt])`), used by `TRACE` to record the inner SQL text.
+    pub inner_start_offset: usize,
 }
 
 impl TraceStmt {

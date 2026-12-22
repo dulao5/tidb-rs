@@ -770,8 +770,15 @@ fn hist_op(p: &[Value]) -> Value {
         let (eqc, eqm) = hg.equal_row_count(v, false);
         let (eqc_n, eqm_n) = hg.equal_row_count(v, true);
         let (ex, bi, inb, m) = hg.locate_bucket(v);
-        let under =
-            card::is_last_bucket_end_value_underrepresented(hg, v, eqc_n, hg.ndv as f64, rc, mc);
+        let under = card::is_last_bucket_end_value_underrepresented(
+            None,
+            hg,
+            v,
+            eqc_n,
+            hg.ndv as f64,
+            rc,
+            mc,
+        );
         per.push(json!([
             fo(less),
             fo(eqc),

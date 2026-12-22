@@ -47,7 +47,7 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use tidb_base::contextutil::WarnHandler;
-use tidb_base::gostd::time::utc;
+use tidb_base::gostd::time::{date, utc};
 use tidb_base::kv::TiKV;
 use tidb_base::mysql;
 use tidb_base::terror::to_sql_error;
@@ -681,8 +681,13 @@ impl Env {
                 .with_allow_negative_to_unsigned(true),
         );
         sc.set_err_levels(levels);
+        // Pin both sides to the same UTC date (2020-02-02) so CastDurationAsTime and other
+        // Duration -> Time conversions cannot disagree when the oracle runs across UTC midnight
+        // (#1436). Vendored TiKV's `Time::from_duration` uses `Utc.ymd(2020, 2, 2)` when
+        // `cfg.is_test` is true (and `is_test` has no other effect in non-test TiKV code).
         let eval = es::new_eval_context(vec![
             es::with_location(Some(utc())),
+            es::with_current_time(Arc::new(|| Ok(date(2020, 2, 2, 0, 0, 0, 0, &utc())))),
             es::with_type_flags(sc.type_flags()),
             es::with_err_level_map(sc.err_levels()),
         ]);
@@ -695,7 +700,9 @@ impl Env {
         // Go's `ConstructDAGReq` (pkg/executor/internal/builder/builder_utils.go)
         // sends no sql_mode, so TiKV evaluates with an empty one.
         dag.set_div_precision_increment(4);
-        let tikv_cfg = Arc::new(EvalConfig::from_request(&dag).unwrap());
+        let mut tikv_cfg = EvalConfig::from_request(&dag).unwrap();
+        tikv_cfg.is_test = true;
+        let tikv_cfg = Arc::new(tikv_cfg);
         Env {
             eval,
             build,
@@ -2133,4 +2140,49 @@ fn go_bug_fixed_rulings_stay_off_pushdown_or_match_tikv() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn cast_duration_as_time_pins_utc_date_on_both_sides() {
+    // Regression for #1436: local EvalContext and vendored TiKV must evaluate Duration -> Time
+    // against the same fixed UTC date (2020-02-02) rather than reading the wall clock
+    // independently, which flakes whenever the oracle runs across UTC midnight.
+    let env = Env::new();
+    let src_ft = num_ft(mysql::TypeDuration, 10, 0, false);
+    let dst_ft = num_ft(mysql::TypeDatetime, 26, 6, false);
+    let col = ExprRef::new(Expr::Column(Column {
+        index: 0,
+        ret_type: Arc::new(src_ft.clone()),
+        ..Column::default()
+    }));
+    let expr = build_cast_function(env.bctx(), col, dst_ft.clone()).unwrap();
+    assert_eq!(root_sig(&expr), "CastDurationAsTime");
+
+    let pc = new_pb_converter(
+        &*env.client,
+        env.ctx(),
+        tidb_expr_pushdown::empty_eval_state(),
+    );
+    let pb = pc.expr_to_pb(&expr).unwrap();
+    let ret = expr.get_type(env.ctx()).into_owned();
+
+    let (d, res) = dm::new_string_datum("00:00:00".to_owned())
+        .convert_to(&DefaultStmtNoWarningContext, &src_ft);
+    res.unwrap();
+    let mut chk = new_chunk_with_capacity(std::slice::from_ref(&src_ft), 1);
+    chk.append_datum(0, &d);
+
+    let schema = vec![tidb_expr_pushdown::to_pb_field_type(&src_ft)];
+    let mut raw = Vec::new();
+    encode_value(&utc(), &mut raw, std::slice::from_ref(&d)).unwrap();
+    let raws = vec![vec![raw]];
+
+    let expected = "2020-02-02 00:00:00.000000";
+    let local_s = local_scalar(&env, &expr, &chk, &ret);
+    let local_v = local_vec(&env, &expr, &chk, &ret).unwrap();
+    let (tikv_v, _) = tikv_eval(&env, &pb, &schema, &raws, &[0], &ret).unwrap();
+
+    assert_eq!(local_s[0].value.as_deref(), Ok(expected));
+    assert_eq!(local_v[0], expected);
+    assert_eq!(tikv_v[0], expected);
 }

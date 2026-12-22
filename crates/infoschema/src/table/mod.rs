@@ -251,6 +251,11 @@ pub trait Table: Send + Sync {
     /// The table as a `CachedTable` (Go: the type assertion `t.(table.CachedTable)`).
     // glue: type assertion (mapping rule M-IFACE)
     fn as_cached_table(&self) -> Option<&dyn CachedTable>;
+    /// The table as a read-only `SequenceTable` (Go: the type assertion `t.(util.SequenceTable)`).
+    // glue: type assertion (mapping rule M-IFACE)
+    fn as_sequence_table(&self) -> Option<&dyn SequenceTable> {
+        None
+    }
     /// The heap size of the table (exception A3: the size the schema cache charges for it).
     // glue: A3 (Rust memory layout of the cached tables)
     fn mem_size(&self) -> u64;
@@ -277,6 +282,14 @@ impl SieveSize for TableRef {
 pub trait PhysicalTable: Table {
     // glue: interface method PhysicalTable.GetPhysicalID
     fn get_physical_id(&self) -> i64;
+}
+
+/// Read-only projection of Go's `util.SequenceTable` (D06.3 Part 2 spec §2.2): exposes
+/// `GetSequenceID` for `GetSequenceByName` / `LASTVAL`. Write-path sequence mutations
+/// (`GetSequenceNextVal`, `SetSequenceVal`, `GetSequenceBaseEndRound`) remain `X` (D06.4 §1.2).
+pub trait SequenceTable: Send + Sync {
+    // glue: interface method util.SequenceTable.GetSequenceID
+    fn get_sequence_id(&self) -> i64;
 }
 
 /// PartitionedTable is a Table, and it has a GetPartition() method. GetPartition() gets the

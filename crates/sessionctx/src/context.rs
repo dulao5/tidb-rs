@@ -288,6 +288,12 @@ pub trait DomainAccessor: Send + Sync {
         table: &tidb_parser::model::CIStr,
     ) -> LatestTableByNameLookup;
 
+    /// Looks up a database by ID in the domain's latest InfoSchema without blocking on TiKV.
+    // glue: Domain.InfoSchema().SchemaByID (for MDL UpdateTableInfo fallback)
+    fn latest_schema_by_id(&self, _id: i64) -> Option<std::sync::Arc<tidb_model::DBInfo>> {
+        None
+    }
+
     /// Returns an explicit `1105 (HY000)` admission refusal error if this node is refused due
     /// to L2/L4 cluster metadata incompatibility (D06.5 Part 2d).
     // glue: D06.5 Part 2d L2/L4 node-level refusal admission check

@@ -10661,18 +10661,74 @@ fn trace_plan_end_to_end_errors_d143_guards_and_super_read_only() {
         "{err_fmt}"
     );
 
-    // 4. Deferred variants (TRACE [FORMAT=...] and TRACE PLAN TARGET='debug') return blocked-by:D14.3 before Open.
+    // 4. Deferred runtime TRACE variants return blocked-by:D14.3 before Open (until TR-4).
     for deferred_sql in [
         "TRACE SELECT 1",
         "TRACE FORMAT = 'json' SELECT 1",
         "TRACE FORMAT = 'log' SELECT 1",
-        "TRACE PLAN TARGET = 'debug' SELECT 1",
     ] {
         let err = block_on(s.execute_stmt(parse(deferred_sql), deferred_sql))
             .err()
             .expect(deferred_sql);
         assert_eq!(blocked(&err), Some("D14.3"), "{deferred_sql}: {err}");
     }
+
+    // 4a. TRACE PLAN TARGET = 'debug' returns Go-compatible optimizer debug trace JSON
+    //     and cleanly restores enable_optimizer_debug_trace / optimizer_debug_trace.
+    let dbg_sel1_sql = "TRACE PLAN TARGET = 'debug' SELECT 1";
+    let mut dbg_rs = block_on(s.execute_stmt(parse(dbg_sel1_sql), dbg_sel1_sql))
+        .unwrap()
+        .expect("rows");
+    let mut dbg_chk = dbg_rs.new_chunk().unwrap();
+    block_on(dbg_rs.next(&mut s, &mut dbg_chk)).unwrap();
+    assert_eq!(dbg_chk.num_rows(), 1);
+    let dbg_sel1_json = std::str::from_utf8(dbg_chk.get_row(0).get_bytes(0))
+        .unwrap()
+        .to_owned();
+    block_on(dbg_rs.close(&mut s)).unwrap();
+    assert!(dbg_sel1_json.ends_with('\n'), "{dbg_sel1_json}");
+    assert!(
+        dbg_sel1_json.contains("github.com/pingcap/tidb/pkg/planner.Optimize")
+            && dbg_sel1_json.contains("github.com/pingcap/tidb/pkg/planner/core.DoOptimize")
+            && dbg_sel1_json.contains("github.com/pingcap/tidb/pkg/planner/core.logicalOptimize")
+            && dbg_sel1_json.contains("github.com/pingcap/tidb/pkg/planner/core.physicalOptimize"),
+        "expected optimizer debug trace tree for SELECT 1: {dbg_sel1_json}"
+    );
+    let _: serde_json::Value =
+        serde_json::from_str(&dbg_sel1_json).expect("valid debug trace JSON");
+    assert!(!s.vars().stmt_ctx().enable_optimizer_debug_trace);
+    assert!(s.vars().stmt_ctx().optimizer_debug_trace.is_none());
+
+    let dbg_tbl_sql = "TRACE PLAN TARGET = 'debug' SELECT id FROM sbtest1 WHERE id < 10";
+    let mut dbg_tbl_rs = block_on(s.execute_stmt(parse(dbg_tbl_sql), dbg_tbl_sql))
+        .unwrap()
+        .expect("rows");
+    let mut dbg_tbl_chk = dbg_tbl_rs.new_chunk().unwrap();
+    block_on(dbg_tbl_rs.next(&mut s, &mut dbg_tbl_chk)).unwrap();
+    assert_eq!(dbg_tbl_chk.num_rows(), 1);
+    let dbg_tbl_json = std::str::from_utf8(dbg_tbl_chk.get_row(0).get_bytes(0))
+        .unwrap()
+        .to_owned();
+    block_on(dbg_tbl_rs.close(&mut s)).unwrap();
+    assert!(dbg_tbl_json.ends_with('\n'), "{dbg_tbl_json}");
+    assert!(
+        !dbg_tbl_json.contains("\\u003c"),
+        "SetEscapeHTML(false) must not escape '<': {dbg_tbl_json}"
+    );
+    assert!(
+        dbg_tbl_json.contains("github.com/pingcap/tidb/pkg/planner/core.getStatsTable")
+            && dbg_tbl_json
+                .contains("github.com/pingcap/tidb/pkg/planner/core.deriveStats4DataSource")
+            && dbg_tbl_json.contains("\"Access paths\"")
+            && dbg_tbl_json.contains(
+                "github.com/pingcap/tidb/pkg/planner/cardinality.GetRowCountByIntColumnRanges"
+            ),
+        "expected stats & cardinality debug trace steps: {dbg_tbl_json}"
+    );
+    let _: serde_json::Value =
+        serde_json::from_str(&dbg_tbl_json).expect("valid table debug trace JSON");
+    assert!(!s.vars().stmt_ctx().enable_optimizer_debug_trace);
+    assert!(s.vars().stmt_ctx().optimizer_debug_trace.is_none());
 
     // 4b. TRACE PLAN TARGET = 'estimation' returns deduplicated, sorted CETraceRecord JSON array
     //     with table_name populated and escape_html = false, and "null\n" when doOptimize is skipped.
