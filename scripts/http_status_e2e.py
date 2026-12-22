@@ -704,9 +704,13 @@ def run_s2a(go_url: str, rs_url: str) -> list[str]:
     assert "+" in b64_plus_bin, f"expected + in {b64_plus_bin}"
     errs.extend(run_diff_case(go_url, rs_url, "S2a ValueHandler base64 + invalid UTF-8", "GET", f"/tables/2/15/0/64?rowBin={b64_plus_bin}"))
 
-    # 3. Row v2 VARCHAR with HTML chars (<>&) — tests Go WriteData HTML escaping
+    # 3. Row v2 VARCHAR with HTML chars (<>&) and genuine UTF-8 U+FFFD vs invalid UTF-8 bytes
     b64_html = _encode_row_v2([(3, b"<a&b>")])
     errs.extend(run_diff_case(go_url, rs_url, "S2a ValueHandler VARCHAR HTML escape", "GET", f"/tables/3/15/0/64?rowBin={b64_html}"))
+    b64_real_fffd = _encode_row_v2([(3, "\uFFFD".encode("utf-8"))])
+    errs.extend(run_diff_case(go_url, rs_url, "S2a ValueHandler genuine U+FFFD", "GET", f"/tables/3/15/0/64?rowBin={b64_real_fffd}"))
+    b64_mixed_fffd = _encode_row_v2([(3, b"\xfb\xef\xbe" + "\uFFFD".encode("utf-8") + b"<>&\x08\x0c\n")])
+    errs.extend(run_diff_case(go_url, rs_url, "S2a ValueHandler mixed invalid UTF-8 + genuine U+FFFD", "GET", f"/tables/3/15/0/64?rowBin={b64_mixed_fffd}"))
 
     # 4. Row v2 NULL column & missing colID
     b64_null = _encode_row_v2([], null_ids=[1])
@@ -730,7 +734,14 @@ def run_s2a(go_url: str, rs_url: str) -> list[str]:
         ("S2a ValueHandler bad colTp", f"/tables/1/xyz/0/11?rowBin={b64_int42}"),
         ("S2a ValueHandler bad colFlag", f"/tables/1/3/-1/11?rowBin={b64_int42}"),
         ("S2a ValueHandler bad colLen", f"/tables/1/3/0/notint?rowBin={b64_int42}"),
-        ("S2a ValueHandler bad base64", "/tables/1/3/0/11?rowBin=!!!"),
+        ("S2a ValueHandler bad base64 !!!", "/tables/1/3/0/11?rowBin=!!!"),
+        ("S2a ValueHandler bad base64 a+b", "/tables/1/3/0/11?rowBin=a+b"),
+        ("S2a ValueHandler bad base64 A", "/tables/1/3/0/11?rowBin=A"),
+        ("S2a ValueHandler bad base64 AA=", "/tables/1/3/0/11?rowBin=AA="),
+        ("S2a ValueHandler bad base64 AA=A", "/tables/1/3/0/11?rowBin=AA=A"),
+        ("S2a ValueHandler bad base64 AAAA=", "/tables/1/3/0/11?rowBin=AAAA="),
+        ("S2a ValueHandler bad base64 AA==AA==", "/tables/1/3/0/11?rowBin=AA==AA=="),
+        ("S2a ValueHandler bad base64 AAAAa+b", "/tables/1/3/0/11?rowBin=AAAAa+b"),
         ("S2a ValueHandler extra segment 404", "/tables/1/3/0/11/extra"),
         ("S2a ValueHandler encoded slash 404", "/tables/1/3/0/11%2F2"),
     ]

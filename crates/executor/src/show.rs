@@ -3777,17 +3777,20 @@ mod tests {
                     id: 11,
                     store_id: 1,
                     role: 0,
+                    is_witness: false,
                 },
                 DiagRegionPeer {
                     id: 12,
                     store_id: 2,
                     role: 0,
+                    is_witness: false,
                 },
             ],
             leader: Some(DiagRegionPeer {
                 id: 11,
                 store_id: 1,
                 role: 0,
+                is_witness: false,
             }),
             ..DiagRegionWithLeader::default()
         };
@@ -3799,11 +3802,13 @@ mod tests {
                 id: 21,
                 store_id: 2,
                 role: 0,
+                is_witness: false,
             }],
             leader: Some(DiagRegionPeer {
                 id: 21,
                 store_id: 2,
                 role: 0,
+                is_witness: false,
             }),
             ..DiagRegionWithLeader::default()
         };

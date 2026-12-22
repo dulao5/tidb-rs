@@ -41,32 +41,10 @@ pub(crate) fn encode_upper_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Decodes a hex string matching Go `encoding/hex.DecodeString`.
+/// Decodes a hex string matching Go `encoding/hex.DecodeString` (exact invalid-byte-before-odd-length
+/// precedence and `%#U` formatting).
 pub(crate) fn decode_hex(s: &str) -> Result<Vec<u8>, Error> {
-    let bytes = s.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
-        return Err(errors::new("encoding/hex: odd length hex string"));
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    let (pairs, _) = bytes.as_chunks::<2>();
-    for &[hi_b, lo_b] in pairs {
-        let hi = hex_nibble(hi_b)?;
-        let lo = hex_nibble(lo_b)?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Result<u8, Error> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(errors::new(format!(
-            "encoding/hex: invalid byte: U+{:04X} '{}'",
-            b, b as char
-        ))),
-    }
+    tidb_types::binary_literal::hex_decode_string(s.as_bytes())
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -98,6 +76,8 @@ pub struct MetapbPeerJson {
     pub store_id: u64,
     #[serde(skip_serializing_if = "is_zero_i32")]
     pub role: i32,
+    #[serde(skip_serializing_if = "is_false")]
+    pub is_witness: bool,
 }
 
 impl From<&DiagRegionPeer> for MetapbPeerJson {
@@ -106,6 +86,7 @@ impl From<&DiagRegionPeer> for MetapbPeerJson {
             id: p.id,
             store_id: p.store_id,
             role: p.role,
+            is_witness: p.is_witness,
         }
     }
 }
@@ -731,15 +712,25 @@ mod tests {
                     end_key: b"z".to_vec(),
                     conf_ver: 3,
                     version: 7,
-                    peers: vec![DiagRegionPeer {
-                        id: 43,
-                        store_id: 1,
-                        role: 0,
-                    }],
+                    peers: vec![
+                        DiagRegionPeer {
+                            id: 43,
+                            store_id: 1,
+                            role: 0,
+                            is_witness: false,
+                        },
+                        DiagRegionPeer {
+                            id: 44,
+                            store_id: 2,
+                            role: 0,
+                            is_witness: true,
+                        },
+                    ],
                     leader: Some(DiagRegionPeer {
                         id: 43,
                         store_id: 1,
                         role: 0,
+                        is_witness: false,
                     }),
                 },
             );
@@ -1096,13 +1087,18 @@ mod tests {
         assert_eq!(hex_res.key, "748000AB");
         assert_eq!(hex_res.region_id, 42);
 
-        // 6. GetRegionsMeta + JSON omitempty rules (`role: 0` omitted!)
+        // 6. GetRegionsMeta + JSON omitempty rules (`role: 0` & `is_witness: false` omitted; `is_witness: true` emitted)
         let metas = tool.get_regions_meta(&[42]).await.unwrap();
         assert_eq!(metas.len(), 1);
         let meta_json = serde_json::to_string(&metas[0]).unwrap();
         assert!(
             !meta_json.contains("\"role\""),
             "zero role must be omitted: {meta_json}"
+        );
+        assert!(
+            meta_json.contains("\"id\":43,\"store_id\":1}")
+                && meta_json.contains("\"id\":44,\"store_id\":2,\"is_witness\":true}"),
+            "is_witness omitempty mismatch: {meta_json}"
         );
         assert!(meta_json.contains("\"conf_ver\":3"), "{meta_json}");
         let err_missing_reg = tool.get_regions_meta(&[999]).await.unwrap_err();
@@ -1111,6 +1107,45 @@ mod tests {
                 .to_string()
                 .contains("region not found for regionID"),
             "{err_missing_reg}"
+        );
+    }
+
+    #[test]
+    fn decode_hex_matches_go_error_order_and_formatting() {
+        assert_eq!(
+            decode_hex("748000ab").unwrap(),
+            vec![0x74, 0x80, 0x00, 0xab]
+        );
+        // Invalid byte wins over odd length (matches Go encoding/hex.Decode).
+        assert_eq!(
+            decode_hex("G").unwrap_err().to_string(),
+            "encoding/hex: invalid byte: U+0047 'G'"
+        );
+        assert_eq!(
+            decode_hex("0G").unwrap_err().to_string(),
+            "encoding/hex: invalid byte: U+0047 'G'"
+        );
+        assert_eq!(
+            decode_hex("00G").unwrap_err().to_string(),
+            "encoding/hex: invalid byte: U+0047 'G'"
+        );
+        // Odd length with all valid hex digits reports odd length.
+        assert_eq!(
+            decode_hex("0").unwrap_err().to_string(),
+            "encoding/hex: odd length hex string"
+        );
+        // Non-printable bytes omit the quoted rune (`%#U`).
+        assert_eq!(
+            decode_hex("\x000").unwrap_err().to_string(),
+            "encoding/hex: invalid byte: U+0000"
+        );
+        assert_eq!(
+            decode_hex("\n0").unwrap_err().to_string(),
+            "encoding/hex: invalid byte: U+000A"
+        );
+        assert_eq!(
+            decode_hex("\x7f0").unwrap_err().to_string(),
+            "encoding/hex: invalid byte: U+007F"
         );
     }
 }

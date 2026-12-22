@@ -438,12 +438,14 @@ fn region_with_leader_to_diag(r: tikv_client::RegionWithLeader) -> DiagRegionWit
             id: p.id,
             store_id: p.store_id,
             role: p.role,
+            is_witness: p.is_witness,
         })
         .collect();
     let leader = r.leader.map(|p| DiagRegionPeer {
         id: p.id,
         store_id: p.store_id,
         role: p.role,
+        is_witness: p.is_witness,
     });
     DiagRegionWithLeader {
         id: r.region.id,

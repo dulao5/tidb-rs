@@ -5,13 +5,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use base64::Engine as _;
+use tidb_base::gostd::json::{append_go_string, base64_std_decode};
 use tidb_base::gostd::strconv::{parse_int_base0, parse_uint_go};
 use tidb_base::{Error, errors};
 use tidb_parser::types::FieldType;
 use tidb_tablecodec::tablecodec::decode_row_to_datum_map;
 
-use super::util::{HttpResponse, percent_decode_form, write_data, write_error};
+use super::util::{CONTENT_TYPE_JSON, HttpResponse, percent_decode_form, write_error};
 
 /// Query parameter name for `ValueHandler` (`pkg/server/handler/const.go:25`).
 pub const ROW_BIN_PARAM: &str = "rowBin";
@@ -135,9 +135,9 @@ pub fn handle_value(
         ));
     }
     let bin = &row_bins[0];
-    let val_data = match base64::engine::general_purpose::STANDARD.decode(bin) {
+    let val_data = match base64_std_decode(bin.as_bytes()) {
         Ok(data) => data,
-        Err(e) => return write_error(&format_go_base64_error(bin, e)),
+        Err(pos) => return write_error(&format!("illegal base64 data at input byte {pos}")),
     };
 
     let mut ft = FieldType::default();
@@ -158,37 +158,13 @@ pub fn handle_value(
     };
 
     let datum = vals.get(&col_id).cloned().unwrap_or_default();
-    let s = match datum.to_string() {
-        Ok(bytes) => go_utf8_lossy(&bytes),
+    let raw_bytes = match datum.to_string() {
+        Ok(bytes) => bytes,
         Err(e) => return write_error(&e.to_string()),
     };
-    write_data(&s)
-}
-
-/// Decodes arbitrary bytes to a `String` matching Go `encoding/json`'s `utf8.DecodeRuneInString`:
-/// each invalid UTF-8 byte advances by 1 and emits a single `U+FFFD` (rather than Rust's WHATWG
-/// maximal-subpart coalescing).
-fn go_utf8_lossy(mut bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    while !bytes.is_empty() {
-        match std::str::from_utf8(bytes) {
-            Ok(valid) => {
-                out.push_str(valid);
-                break;
-            }
-            Err(err) => {
-                let valid_len = err.valid_up_to();
-                if valid_len > 0 {
-                    out.push_str(
-                        std::str::from_utf8(&bytes[..valid_len]).expect("validated UTF-8 prefix"),
-                    );
-                }
-                out.push('\u{FFFD}');
-                bytes = &bytes[valid_len + 1..];
-            }
-        }
-    }
-    out
+    let mut json = String::with_capacity(raw_bytes.len() + 2);
+    append_go_string(&mut json, &raw_bytes);
+    HttpResponse::with_text(200, CONTENT_TYPE_JSON, json)
 }
 
 /// Validates rowcodec v2 framing before calling `decode_row_to_datum_map` so malformed untrusted
@@ -251,33 +227,10 @@ fn validate_row_v2_framing(data: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Formats base64 decode errors matching Go `encoding/base64.CorruptInputError.Error()`.
-fn format_go_base64_error(input: &str, err: base64::DecodeError) -> String {
-    match err {
-        base64::DecodeError::InvalidByte(pos, _) => {
-            format!("illegal base64 data at input byte {pos}")
-        }
-        base64::DecodeError::InvalidLength(len) => {
-            format!(
-                "illegal base64 data at input byte {}",
-                len.saturating_sub(1)
-            )
-        }
-        base64::DecodeError::InvalidLastSymbol(pos, _) => {
-            format!("illegal base64 data at input byte {pos}")
-        }
-        base64::DecodeError::InvalidPadding => {
-            format!(
-                "illegal base64 data at input byte {}",
-                input.len().saturating_sub(1)
-            )
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use tidb_base::mysql;
     use tidb_tablecodec::rowcodec::Encoder as RowEncoder;
 
@@ -366,6 +319,69 @@ mod tests {
 
         let r_bad_b64 = handle_value("1", "8", "0", "20", Some("rowBin=***"));
         assert_eq!(r_bad_b64.status, 400);
-        assert!(r_bad_b64.body_str().contains("illegal base64 data"));
+        assert_eq!(r_bad_b64.body_str(), "illegal base64 data at input byte 0");
+
+        // Exact Go encoding/base64.CorruptInputError byte positions.
+        for (input, want_pos) in [
+            ("a+b", 0usize),
+            ("A", 0),
+            ("AA=", 3),
+            ("AA=A", 2),
+            ("AAAA=", 4),
+            ("AA==AA==", 4),
+            ("AAAAa+b", 4),
+        ] {
+            let r = handle_value("1", "8", "0", "20", Some(&format!("rowBin={input}")));
+            assert_eq!(r.status, 400, "input={input}");
+            assert_eq!(
+                r.body_str(),
+                format!("illegal base64 data at input byte {want_pos}"),
+                "input={input}"
+            );
+        }
+    }
+
+    #[test]
+    fn value_handler_preserves_valid_ufffd_and_escapes_only_invalid_utf8_bytes() {
+        let utc = tidb_base::gostd::time::utc();
+        let mut enc = RowEncoder::with_enable(true);
+        // Col 1: genuine UTF-8 U+FFFD (`\xef\xbf\xbd`).
+        // Col 2: invalid UTF-8 bytes (`\xfb\xef\xbe`) + genuine U+FFFD + HTML chars.
+        let row = enc
+            .encode(
+                Some(&utc),
+                &[1, 2],
+                &[
+                    tidb_types::datum::new_string_datum("\u{FFFD}".as_bytes().to_vec()),
+                    tidb_types::datum::new_string_datum(b"\xfb\xef\xbe\xef\xbf\xbd<>&".to_vec()),
+                ],
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&row);
+
+        let r1 = handle_value(
+            "1",
+            &mysql::TypeVarchar.to_string(),
+            "0",
+            "64",
+            Some(&format!("rowBin={b64}")),
+        );
+        assert_eq!(r1.status, 200);
+        assert_eq!(r1.body_str(), "\"\u{FFFD}\"");
+
+        let r2 = handle_value(
+            "2",
+            &mysql::TypeVarchar.to_string(),
+            "0",
+            "64",
+            Some(&format!("rowBin={b64}")),
+        );
+        assert_eq!(r2.status, 200);
+        assert_eq!(
+            r2.body_str(),
+            "\"\\ufffd\\ufffd\\ufffd\u{FFFD}\\u003c\\u003e\\u0026\""
+        );
     }
 }

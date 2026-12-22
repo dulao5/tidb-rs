@@ -50,6 +50,7 @@ pub struct DiagRegionPeer {
     pub id: u64,
     pub store_id: u64,
     pub role: i32,
+    pub is_witness: bool,
 }
 
 /// Pure-Rust region metadata with full peer list and leader (`client-go` `locate.Region`).
