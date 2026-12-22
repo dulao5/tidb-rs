@@ -189,8 +189,10 @@ async fn cluster_privilege_sync_auth_and_etcd_watch() {
     let new_collation = poc_session::detect_new_collation(&kv, &schema)
         .await
         .unwrap();
-    let priv_sync = poc_domain::PrivilegeSync::start_on_with_guard(
-        kv.clone(),
+    let kv_store: std::sync::Arc<dyn tidb_kv::kv::Storage> =
+        std::sync::Arc::new(kv.store_driver().unwrap());
+    let priv_sync = tidb_domain::PrivilegeSync::start_on_with_guard(
+        kv_store,
         vec![pd],
         tokio::runtime::Handle::current(),
         None,

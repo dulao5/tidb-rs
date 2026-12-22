@@ -920,7 +920,9 @@ impl SchemaSync {
         let Some(etcd) = self.inner.etcd() else {
             return Ok(None);
         };
-        find_server_rpc_url(&etcd, target_server_id).await
+        find_server_rpc_url(&etcd, target_server_id)
+            .await
+            .map_err(Error::Base)
     }
 
     /// Test hook: stop (or resume) the sync loop as if it were stuck.

@@ -846,14 +846,14 @@ fn main() {
         // runs without a ported domain (schema sync off, `--schema-sync-engine=poc` with the
         // new stack off) have it too; the domain, when built, re-registers it over its own
         // control-plane store. The store lives until `main` returns.
-        let ext_ts_store: std::sync::Arc<dyn tidb_kv::kv::Storage> =
+        let ctrl_store: std::sync::Arc<dyn tidb_kv::kv::Storage> =
             std::sync::Arc::new(ctrl_kv.store_driver().map_err(|e| {
                 std::io::Error::other(format!("control-plane store driver: {e}"))
             })?);
         {
             let ctrl = ctrl_handle.clone();
             tidb_domain::domain_sysvars::register_get_external_timestamp(
-                std::sync::Arc::downgrade(&ext_ts_store),
+                std::sync::Arc::downgrade(&ctrl_store),
                 move || Some(ctrl.clone()),
             );
         }
@@ -948,8 +948,8 @@ fn main() {
         // the sysvar cache the loader keeps in step with the cluster, as Go's domain does
         // (D06.5 spec §8), in every `--new-stack` mode. Started before `SchemaSync` so
         // `tidb_gc_max_wait_time` is visible to `minstartts` reporting from the first tick.
-        let sys_vars = poc_domain::SysVarSync::start_with_guard(
-            ctrl_kv.clone(),
+        let sys_vars = tidb_domain::SysVarSync::start_with_guard(
+            std::sync::Arc::clone(&ctrl_store),
             args.pd.clone(),
             ctrl_handle.clone(),
             Some(std::sync::Arc::clone(&upgrade_guard)),
@@ -1115,14 +1115,26 @@ fn main() {
                 None,
             )
         };
-        let priv_sync = poc_domain::PrivilegeSync::start_on_with_guard(
-            ctrl_kv.clone(),
+        let priv_sync = tidb_domain::PrivilegeSync::start_on_with_guard(
+            std::sync::Arc::clone(&ctrl_store),
             args.pd.clone(),
             ctrl_handle.clone(),
             Some(std::sync::Arc::clone(&upgrade_guard)),
         )
         .await
         .map_err(|e| std::io::Error::other(format!("load mysql.* privilege tables: {e}")))?;
+        if let Some(sync_ref) = sync.as_ref() {
+            priv_sync.set_server_id(sync_ref.server_id());
+            if let Some(domain) = sync_ref.ported_domain() {
+                domain.set_privilege_handle(std::sync::Arc::clone(priv_sync.handle()));
+                let mgr_next = std::sync::Arc::clone(&session_mgr);
+                let mgr_rel = std::sync::Arc::clone(&session_mgr);
+                domain.set_conn_id_hooks(
+                    std::sync::Arc::new(move || mgr_next.next_conn_id()),
+                    std::sync::Arc::new(move |id| mgr_rel.release_conn_id(id)),
+                );
+            }
+        }
         // `Domain::init_domain_sys_vars` (inside `SchemaSync::start_on`) sets the process-wide
         // callback to `Domain`'s control-plane `TikvStore`; chain `data_store` behind it so both
         // data-plane and control-plane `PdOracle`s track `tidb_low_resolution_tso_update_interval`.
@@ -1726,7 +1738,7 @@ fn main() {
         drop(priv_sync);
         drop(sys_vars);
         drop(ctrl_kv);
-        drop(ext_ts_store);
+        drop(ctrl_store);
         drop(kv_for_shutdown);
         drop(data_store_for_shutdown);
         // TODO(audit-plugin #448): Go calls plugin.Shutdown(context.Background()) here (cmd/tidb-server/main.go:926).
