@@ -1566,6 +1566,7 @@ pub struct ShowStmt {
     pub tp: ShowStmtType,
     pub db_name: String,
     pub table: Option<Box<TableName>>,
+    pub partition: CIStr,
     pub column: Option<Box<ColumnName>>,
     pub procedure: Option<Box<TableName>>,
     pub index_name: CIStr,

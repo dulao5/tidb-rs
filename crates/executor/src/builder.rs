@@ -671,7 +671,7 @@ impl ExecutorBuilder {
             }
             _ => {}
         }
-        // glue: stub, blocked-by:D12.0, D12.15, D06.6 (the buildXxx of each executor)
+        // glue: stub, blocked-by:D12.0, D06.6, X (the buildXxx of each executor)
         let (block, what) = match v.kind() {
             PhysicalKind::PointGet | PhysicalKind::BatchPointGet => unreachable!("built above"),
             PhysicalKind::Show
@@ -698,7 +698,10 @@ impl ExecutorBuilder {
                     .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShow>()
                     .is_some() =>
             {
-                ("D12.15", "unported SHOW statement (cluster/placement)")
+                (
+                    "X",
+                    "out-of-scope SHOW statement (BRIE backups/restores, IMPORT JOBS, CREATE PROCEDURE)",
+                )
             }
             // A plan of these kinds that is not their physical plan type (only a test mock):
             // Go's type switch takes the `default` branch.
@@ -1853,6 +1856,12 @@ impl ExecutorBuilder {
                 | T::Regions
                 | T::Distributions
                 | T::DistributionJobs
+                | T::Placement
+                | T::PlacementLabels
+                | T::PlacementForDatabase
+                | T::PlacementForTable
+                | T::PlacementForPartition
+                | T::Affinity
         ) {
             return None;
         }
@@ -2272,7 +2281,8 @@ impl ExecutorBuilder {
             .with_show_create_user(show_create_user)
             .with_binding_cache_status(binding_cache_status)
             .with_expanded_view_table(expanded_view_table)
-            .with_partition_names(v.contents.partition_names.clone()),
+            .with_partition_names(v.contents.partition_names.clone())
+            .with_restricted_sql_executor(sctx.get_restricted_sql_executor()),
         ))
     }
 

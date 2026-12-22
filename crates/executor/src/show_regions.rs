@@ -4,15 +4,14 @@
 //!
 //! Kept in a dedicated glue module so `D12.14` (`pkg/executor/split.go`) ownership stays clean.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use tidb_base::{Error, mysql};
-use tidb_codec::bytes::encode_bytes;
 use tidb_codec::number::decode_int;
 use tidb_kv::diag::{DiagRegionWithLeader, DiagStorage};
 use tidb_model::{IndexInfo, StatePublic, TableInfo};
-use tidb_store::driver::helper::{PdHttpHelperClient, PlacementScheduleState};
+use tidb_store::driver::helper::PdHttpHelperClient;
 use tidb_tablecodec::{
     encode_table_index_prefix, gen_table_prefix, gen_table_record_prefix,
     get_table_handle_key_range, get_table_index_key_range,
@@ -301,36 +300,6 @@ async fn get_region_info(diag: &dyn DiagStorage, regions: &mut [RegionMeta]) -> 
         region.approximate_keys = info.approximate_keys;
     }
     Ok(())
-}
-
-/// Fetches and caches PD replication scheduling state for `table_id`
-/// (`pkg/executor/show_placement.go:486-497` + `pkg/domain/infosync/region.go:50-72`).
-// glue: pkg/executor/show_placement.go fetchScheduleState (shared by D12.15 P1 and P2)
-pub(crate) async fn fetch_schedule_state(
-    diag: &dyn DiagStorage,
-    schedule_state: &mut HashMap<i64, PlacementScheduleState>,
-    id: i64,
-) -> Result<PlacementScheduleState, Error> {
-    if let Some(&cached) = schedule_state.get(&id) {
-        return Ok(cached);
-    }
-    let pd_hosts = diag.pd_http_urls().await?;
-    if pd_hosts.is_empty() {
-        let state = PlacementScheduleState::Pending;
-        schedule_state.insert(id, state);
-        return Ok(state);
-    }
-    let mut start_key = Vec::new();
-    encode_bytes(&mut start_key, &gen_table_prefix(id));
-    let mut end_key = Vec::new();
-    encode_bytes(&mut end_key, &gen_table_prefix(id + 1));
-    let pd_cli = PdHttpHelperClient::from_diag(diag);
-    let raw_state = pd_cli
-        .get_regions_replicated_state_by_key_range(&start_key, &end_key)
-        .await?;
-    let state = PlacementScheduleState::from_pd_state(&raw_state);
-    schedule_state.insert(id, state);
-    Ok(state)
 }
 
 // glue: lowercase hex formatter matching Go fmt.Sprintf("%x", bytes)
