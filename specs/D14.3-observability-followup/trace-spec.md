@@ -185,7 +185,7 @@
 
 #### 4.4.3 TiKV RPC Span 与 `ExecDetailsV2` 合成：方案 K1（默认对齐 Go）vs 方案 K2（零 `client-rust` 改动）
 
-Coprocessor 路径（`crates/store/src/copr/client_rust.rs::send_req_ctx`）已持有完整 `r.resp.exec_details_v2`、`region_id` 与 `addr`，无需改动 `client-rust` 即可产出与 Go 100% 同构的 `regionRequest.SendReqCtx` → `rpcClient.SendRequest, region ID: <id>, type: Cop` → `tikv.RPC` → `tikv.Wait`（`tikv.GetSnapshot`）/ `tikv.Process`（`tikv.RocksDBBlockRead`）/ `tikv.Suspend`（含弃用 `TimeDetail` 回退：无 `tikv.Suspend`；跳过 `dur == 0`；顺序游标推进；`async: true` 标签 `"async": "true"` 不推进游标）以及 `Eventf("send Cop request to region %d at %s")`。
+Coprocessor 路径（`crates/store/src/copr/client_rust.rs::send_req_ctx`）已持有完整 `r.resp.exec_details_v2`、`region_id` 与 `addr`，无需改动 `client-rust` 即可产出与 Go 100% 同构的 `regionRequest.SendReqCtx` → `rpcClient.SendRequest, region ID: <id>, type: Cop` → `tikv.RPC` → `tikv.Wait`（`tikv.GetSnapshot`）/ `tikv.Process`（`tikv.RocksDBBlockRead`）/ `tikv.Suspend`（含弃用 `TimeDetail` 回退：无 `tikv.Suspend`；跳过 `dur == 0`；顺序游标推进；`tikv.PersistLog` 为 `async` 不推进游标且不计入 `tikv.AsyncWrite` 耗时；Go `client-go` 在 `FinishWithOptions` 之后才调用 `SetTag("async", "true")`，`basictracer` 不会将其录入已提交的 `RawSpan`，因此不附加 `async` 标签）以及 `Eventf("send Cop request to region %d at %s")`。
 
 但对于 **PointGet / BatchGet / Scan（经 `tikv_client::Snapshot`）** 及 **`BatchCommands` 收包日志**，若**不改动 `dulao5/client-rust`**（方案 K2），与 Go `client-go` 存在以下 **3 项结构性/事件差异**：
 

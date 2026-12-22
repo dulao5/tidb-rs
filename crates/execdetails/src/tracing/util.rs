@@ -7,7 +7,9 @@
 //!
 //! glue: D14.3 C2 span recorder, appdash JSON / row / log formatters, and TiKV ExecDetailsV2 spans.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, SystemTime};
@@ -30,8 +32,16 @@ pub const TRACE_EVENT_KEY: &str = "event";
 /// Maximum byte length per `FORMAT = 'json'` result row (`pkg/executor/trace.go:262`).
 pub const JSON_CHUNK_MAX_BYTES: usize = 4096;
 
-/// Process-wide trace ID counter (always non-zero).
-static NEXT_TRACE_ID: AtomicU64 = AtomicU64::new(1);
+/// Monotonic salt mixed into [`RandomState`] when generating 64-bit trace IDs.
+static NEXT_TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn random_trace_id() -> u64 {
+    let seq = NEXT_TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(seq);
+    let id = hasher.finish();
+    if id == 0 { 1 } else { id }
+}
 
 /// A single key/value field inside a [`SpanLog`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,7 +124,7 @@ impl SpanRecorder {
     /// ([`MAX_SPANS_PER_TRACE`]).
     // glue: D14.3 SpanRecorder constructor
     pub fn new() -> Self {
-        let trace_id = NEXT_TRACE_ID.fetch_add(1, Ordering::Relaxed).max(1);
+        let trace_id = random_trace_id();
         Self::with_limits(trace_id, MAX_SPANS_PER_TRACE)
     }
 
@@ -851,6 +861,8 @@ pub fn round_go_time_micros(t: &GoTime) -> GoTime {
 /// - Emits one row per log field whose key equals [`TRACE_EVENT_KEY`] (`"event"`), skipping
 ///   non-`"event"` fields such as `LogKV("sql", ...)`.
 /// - Formats non-empty `tags` in Go `fmt.Sprintf("%v", map)` syntax (`map[k1:v1 k2:v2]`).
+/// - Returns unrounded nanosecond [`GoTime`] values; callers converting to `TIMESTAMP(6)`
+///   must apply [`round_go_time_micros`] (matching Go `types.FromGoTime` `+500ns` rounding).
 // glue: D14.3 FORMAT='log' generateLogResult projection
 pub fn build_log_rows(spans: &[RawSpan]) -> Vec<TraceLogRow> {
     let mut rows = Vec::with_capacity(spans.len());
@@ -991,14 +1003,16 @@ impl TikvSpanNode {
         }
         let end = system_time_add_nanos(start, dur);
         let span = parent.start_child_at(self.name, start);
-        if self.is_async {
-            span.set_tag("async", "true");
-        }
         let mut t = start;
         for child in &mut self.children {
             t = child.add_to(&span, t);
         }
         span.finish_at(end);
+        // Note: Go client-go calls `span.SetTag("async", "true")` after `FinishWithOptions`
+        // (`internal/client/client.go:868-870`), where basictracer has already passed the
+        // `RawSpan` (with `Tags == nil`) to the recorder (`basictracer-go/span.go:87-88`).
+        // Consequently, `tikv.PersistLog` never carries an `async` tag in Go's trace output;
+        // `is_async` only suppresses advancing the sibling cursor and parent duration sum.
         if self.is_async { start } else { end }
     }
 }
@@ -1593,7 +1607,8 @@ mod tests {
             .iter()
             .find(|s| s.operation == "tikv.AsyncWrite")
             .unwrap();
-        assert_eq!(persist.tags.get("async").map(String::as_str), Some("true"));
+        // Go client-go sets `"async": "true"` after FinishWithOptions, so the recorded span has no tags.
+        assert!(persist.tags.is_empty());
         // PersistLog is async -> cursor did NOT advance, so CommitLog starts at the exact same timestamp
         assert_eq!(persist.start, commit.start);
         // AsyncWrite duration = 10_000 + 20_000 + 300_000 + 40_000 + 150_000 = 520_000 (excludes PersistLog)
