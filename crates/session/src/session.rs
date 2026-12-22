@@ -4352,7 +4352,6 @@ impl SessionContext for SessionCore {
             inspection_table_cache: self.sctx.vars.inspection_table_cache.clone(),
             optimizer_use_invisible_indexes: self.sctx.vars.optimizer_use_invisible_indexes,
             skip_missing_partition_stats: self.sctx.vars.skip_missing_partition_stats,
-            current_db: self.sctx.vars.current_db.clone(),
             caller_stmt_ctx: self.sctx.vars.stmt_ctx_arc(),
         }))
     }
@@ -4377,7 +4376,6 @@ struct InternalSessionSqlExecutor {
     inspection_table_cache: Option<tidb_sessionctx::variable::session::InspectionTableCache>,
     optimizer_use_invisible_indexes: bool,
     skip_missing_partition_stats: bool,
-    current_db: String,
     caller_stmt_ctx: Arc<tidb_sessionctx::stmtctx::StatementContext>,
 }
 
@@ -4420,6 +4418,7 @@ impl tidb_sessionctx::expropt::SQLExecutor for InternalSessionSqlExecutor {
     fn exec_restricted_sql_async<'a>(
         &'a self,
         sql: &'a str,
+        args: &'a [tidb_sessionctx::expropt::RestrictedSqlArg<'a>],
         opts: tidb_sessionctx::expropt::RestrictedSqlOptions,
     ) -> std::pin::Pin<
         Box<
@@ -4430,6 +4429,7 @@ impl tidb_sessionctx::expropt::SQLExecutor for InternalSessionSqlExecutor {
         >,
     > {
         Box::pin(async move {
+            let formatted_sql = tidb_sessionctx::expropt::format_restricted_sql(sql, args)?;
             let mut inner = Session::build(
                 Dialect::MySQL,
                 Box::new(self.global.clone()),
@@ -4452,7 +4452,7 @@ impl tidb_sessionctx::expropt::SQLExecutor for InternalSessionSqlExecutor {
             inner.core.sctx.vars.use_plan_baselines = false;
             // Load global session defaults first so shared caller overrides below are not
             // overwritten when `execute_stmt` runs `loadCommonGlobalVariablesIfNeeded`.
-            let _ = inner.core.sctx.load_common_global_variables_if_needed();
+            inner.core.sctx.load_common_global_variables_if_needed()?;
             inner.core.sctx.vars.inspection_table_cache = self.inspection_table_cache.clone();
             let _ = inner.core.sctx.vars.set_system_var(
                 "tidb_opt_use_invisible_indexes",
@@ -4473,9 +4473,6 @@ impl tidb_sessionctx::expropt::SQLExecutor for InternalSessionSqlExecutor {
             inner.core.sctx.internal_request_source = opts
                 .internal_request_source
                 .or(Some(tidb_kv::option::InternalTxnOthers));
-            if opts.use_current_db {
-                inner.core.sctx.vars.current_db = self.current_db.clone();
-            }
 
             let mut scope = InternalSessionScope {
                 inner,
@@ -4488,14 +4485,14 @@ impl tidb_sessionctx::expropt::SQLExecutor for InternalSessionSqlExecutor {
                 sql_mode: tidb_parser::SQLMode(scope.inner.core.sctx.vars.sql_mode),
                 ..Default::default()
             };
-            let parsed = tidb_parser::parse(sql, &parse_opts)
-                .map_err(|pe| tidb_parser::format_parse_error(sql, &pe))?;
+            let parsed = tidb_parser::parse(&formatted_sql, &parse_opts)
+                .map_err(|pe| tidb_parser::format_parse_error(&formatted_sql, &pe))?;
             if parsed.stmts.len() != 1 {
                 return Err(tidb_base::terror::ClassParser.new_std(tidb_base::errno::ErrSyntax));
             }
             let stmt = parsed.stmts.into_iter().next().expect("1 stmt");
 
-            let rs_opt = scope.inner.execute_stmt(stmt, sql).await?;
+            let rs_opt = scope.inner.execute_stmt(stmt, &formatted_sql).await?;
             let Some(mut rs) = rs_opt else {
                 let warnings = scope.flush_warnings();
                 return Ok(tidb_sessionctx::expropt::RestrictedSqlResult {

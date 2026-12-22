@@ -5,7 +5,7 @@
 
 #![allow(non_upper_case_globals)]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -14,11 +14,14 @@ use tidb_base::dbterror::exeerrors::{
     ErrBadDB, ErrCannotUser, ErrDBaccessDenied, ErrRoleNotGranted, ErrTableaccessDenied,
     ErrWrongObject,
 };
+use tidb_base::dbterror::plannererrors::{ErrKeyDoesNotExist, ErrPartitionClauseOnNonpartitioned};
 use tidb_base::gofmt;
+use tidb_base::gostd::time::{Time as GoTime, duration_string};
 use tidb_base::mysql::SQLMode;
 use tidb_base::util_format::output_format;
 use tidb_base::{Error, errors, go_args, gostd, mysql};
 use tidb_chunk::chunk::Chunk;
+use tidb_codec::bytes::encode_bytes;
 use tidb_expression::builtin_registry::get_builtin_list;
 use tidb_infoschema::autoid::{
     Allocators, AutoIncrementType, AutoRandomRangeBitsDefault, AutoRandomType,
@@ -31,11 +34,13 @@ use tidb_infoschema::infoschema_v2::Ctx as IsCtx;
 use tidb_infoschema::metadef::InformationSchemaName;
 use tidb_infoschema::table::TableRef;
 use tidb_infoschema::table::column::{get_col_default_value, new_col_desc, optional_fsp};
+use tidb_infoschema::tables::partition::find_partition_by_name;
 use tidb_infoschema::util::misc::is_system_view;
+use tidb_kv::diag::DiagStorage;
 use tidb_model::{
-    AnyValue, ColumnInfo, DBInfo, DefaultJobIntervalStr, DefaultValueRef, FKVersion1, PolicyInfo,
-    ResourceGroupInfo, StatePublic, TableCacheStatusEnable, TableInfo, TempTableGlobal,
-    TempTableLocal,
+    AnyValue, ColumnInfo, DBInfo, DefaultJobIntervalStr, DefaultValueRef, FKVersion1, IndexInfo,
+    PlacementSettings, PolicyInfo, PolicyRefInfo, ResourceGroupInfo, StatePublic,
+    TableCacheStatusEnable, TableInfo, TempTableGlobal, TempTableLocal,
 };
 use tidb_parser::ast::{ShowStmtType, TimeUnitType};
 use tidb_parser::auth::{RoleIdentity, UserIdentity};
@@ -51,6 +56,10 @@ use tidb_sessionctx::exprctx::ExprContextRef;
 use tidb_sessionctx::session_mgr::SessionManager;
 use tidb_sessionctx::sessionstates::{PreparedStmtInfo, SessionStates, TombstonePreparedStmt};
 use tidb_statistics::handle::Handle as StatsHandle;
+use tidb_store::driver::helper::{
+    PdDistributionJob, PdHttpHelperClient, PdRegionDistribution, PlacementScheduleState,
+};
+use tidb_tablecodec::gen_table_prefix;
 use tidb_types::binary_literal::BinaryLiteral;
 use tidb_types::collate;
 use tidb_types::datum::Datum;
@@ -60,7 +69,7 @@ use tidb_types::json::BinaryJSON;
 use tidb_types::mydecimal::MyDecimal;
 use tidb_types::set_type::Set;
 use tidb_types::stringutil;
-use tidb_types::time::{Duration, Time, ZeroDatetimeStr};
+use tidb_types::time::{Duration, Time, ZeroDatetimeStr, from_go_time, new_time};
 use tidb_types::vector::VectorFloat32;
 
 use crate::cluster_info::ClusterTopologyInput;
@@ -71,6 +80,10 @@ use crate::glue::{
 use crate::internal::exec::executor::{self as exec, BaseExecutorV2, Executor};
 use crate::show_ddl::is_auto_random_column_id;
 use crate::show_partition::append_partition_info;
+use crate::show_regions::{
+    RegionMeta, ShowTableRegionRowItem, fetch_schedule_state, get_physical_index_regions,
+    get_physical_table_regions,
+};
 
 // go: getDefaultCollate L1
 pub fn get_default_collate(charset_name: &str) -> String {
@@ -126,6 +139,7 @@ pub struct ShowExec {
     pub db_name: CIStr,
     pub table: Option<TableNameW>,
     pub partition: CIStr,
+    pub partition_names: Vec<CIStr>,
     pub column: Option<CIStr>,
     pub index_name: CIStr,
     pub resource_group_name: CIStr,
@@ -436,6 +450,7 @@ impl ShowExec {
             db_name,
             table,
             partition,
+            partition_names: Vec::new(),
             column,
             index_name,
             resource_group_name,
@@ -584,6 +599,12 @@ impl ShowExec {
         self
     }
 
+    // glue: attach TableName.PartitionNames onto ShowExec for SHOW TABLE ... PARTITION (...) REGIONS/DISTRIBUTIONS
+    pub fn with_partition_names(mut self, partition_names: Vec<CIStr>) -> Self {
+        self.partition_names = partition_names;
+        self
+    }
+
     // go: ShowExec.fetchAll L2 (unported ShowStmtType variants stop at ExecutorBuilder::build before Open)
     async fn fetch_all(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         match self.tp {
@@ -635,6 +656,9 @@ impl ShowExec {
             }
             ShowStmtType::AnalyzeStatus => self.fetch_show_analyze_status().await,
             ShowStmtType::ColumnStatsUsage => self.fetch_show_column_stats_usage().await,
+            ShowStmtType::Regions => self.fetch_show_table_regions().await,
+            ShowStmtType::Distributions => self.fetch_show_distributions().await,
+            ShowStmtType::DistributionJobs => self.fetch_show_distribution_jobs().await,
             _ => Ok(()),
         }
     }
@@ -2885,6 +2909,359 @@ impl ShowExec {
         self.append_row(&[ShowCell::Str(show_str)]);
         Ok(())
     }
+
+    // glue: pkg/executor/show_placement.go ShowExec.getTablePlacement (shared by D12.15 P1 and P2)
+    pub(crate) fn get_table_placement(
+        &self,
+        tbl_info: &TableInfo,
+    ) -> Result<Option<PlacementSettings>, Error> {
+        self.get_policy_placement(tbl_info.placement_policy_ref.as_deref())
+    }
+
+    // glue: pkg/executor/show_placement.go ShowExec.getPolicyPlacement (shared by D12.15 P1 and P2)
+    pub(crate) fn get_policy_placement(
+        &self,
+        policy_ref: Option<&PolicyRefInfo>,
+    ) -> Result<Option<PlacementSettings>, Error> {
+        let Some(policy_ref) = policy_ref else {
+            return Ok(None);
+        };
+        let Some(is) = self.is.as_deref() else {
+            return Err(errors::new(format!(
+                "Policy with name '{}' not found",
+                policy_ref.name.o
+            )));
+        };
+        let Some(policy) = is.base().policy_by_name(&policy_ref.name) else {
+            return Err(errors::new(format!(
+                "Policy with name '{}' not found",
+                policy_ref.name.o
+            )));
+        };
+        Ok(policy.placement_settings.as_deref().cloned())
+    }
+
+    // go: ShowExec.fetchShowDistributions L1
+    async fn fetch_show_distributions(&mut self) -> Result<(), Error> {
+        let tb = self.get_table().await?;
+        let mut physical_ids: Vec<i64> = Vec::new();
+        let mut partition_names: Vec<String> = Vec::new();
+        if let Some(pi) = tb.meta().get_partition_info() {
+            for name in &self.partition_names {
+                let pid = find_partition_by_name(tb.meta(), &name.l)?;
+                physical_ids.push(pid);
+                partition_names.push(name.l.clone());
+            }
+            if physical_ids.is_empty() {
+                for p in pi.definitions.iter().flatten() {
+                    physical_ids.push(p.id);
+                    partition_names.push(p.name.l.clone());
+                }
+            }
+        } else {
+            if !self.partition_names.is_empty() {
+                return Err(ErrPartitionClauseOnNonpartitioned.clone());
+            }
+            physical_ids.push(tb.meta().id);
+            partition_names.push(tb.meta().name.l.clone());
+        }
+
+        let Some(store) = self.store.as_ref().map(Arc::clone) else {
+            return Err(errors::new("pd http cli is nil"));
+        };
+        let Some(diag) = store.diag_storage() else {
+            return Err(errors::new("pd http cli is nil"));
+        };
+        let pd_cli = PdHttpHelperClient::from_diag(diag);
+        for (idx, pid) in physical_ids.iter().copied().enumerate() {
+            let mut start_key = Vec::new();
+            encode_bytes(&mut start_key, &gen_table_prefix(pid));
+            let mut end_key = Vec::new();
+            encode_bytes(&mut end_key, &gen_table_prefix(pid + 1));
+            let dists = pd_cli
+                .get_region_distribution_by_key_range(&start_key, &end_key, "")
+                .await?;
+            self.fill_distributions_to_chunk(&partition_names[idx], &dists);
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowTableRegions L1
+    async fn fetch_show_table_regions(&mut self) -> Result<(), Error> {
+        let Some(store) = self.store.as_ref().map(Arc::clone) else {
+            return Ok(());
+        };
+        let Some(diag) = store.diag_storage() else {
+            return Ok(());
+        };
+
+        let tb = self.get_table().await?;
+        let mut physical_ids: Vec<i64> = Vec::new();
+        let mut has_global_index = false;
+        if let Some(pi) = tb.meta().get_partition_info() {
+            for name in &self.partition_names {
+                let pid = find_partition_by_name(tb.meta(), &name.l)?;
+                physical_ids.push(pid);
+            }
+            if physical_ids.is_empty() {
+                for p in pi.definitions.iter().flatten() {
+                    physical_ids.push(p.id);
+                }
+            }
+            // When table has global index, show the logical table region.
+            for index in tb.meta().indices.iter().flatten() {
+                if index.global {
+                    has_global_index = true;
+                    break;
+                }
+            }
+        } else {
+            if !self.partition_names.is_empty() {
+                return Err(ErrPartitionClauseOnNonpartitioned.clone());
+            }
+            physical_ids.push(tb.meta().id);
+        }
+
+        // Get table regions from PD, not from regionCache, because the region cache may be outdated.
+        let regions = if !self.index_name.l.is_empty() {
+            let Some(index_info) = tb.meta().find_index_by_name(&self.index_name.l) else {
+                return Err(ErrKeyDoesNotExist.gen_with_stack_by_args(go_args![
+                    self.index_name.o.clone(),
+                    tb.meta().name.o.clone()
+                ]));
+            };
+            if index_info.global {
+                get_table_index_regions(index_info, &[tb.meta().id], diag).await?
+            } else {
+                get_table_index_regions(index_info, &physical_ids, diag).await?
+            }
+        } else {
+            if has_global_index {
+                physical_ids.insert(0, tb.meta().id);
+            }
+            get_table_regions(tb.meta(), &physical_ids, diag).await?
+        };
+
+        let region_row_items = self.fetch_scheduling_info(diag, regions, tb.meta()).await?;
+        self.fill_regions_to_chunk(&region_row_items);
+        Ok(())
+    }
+
+    // go: ShowExec.fetchSchedulingInfo L1
+    async fn fetch_scheduling_info(
+        &mut self,
+        diag: &dyn DiagStorage,
+        regions: Vec<RegionMeta>,
+        tb_info: &TableInfo,
+    ) -> Result<Vec<ShowTableRegionRowItem>, Error> {
+        let mut schedule_state: HashMap<i64, PlacementScheduleState> = HashMap::new();
+        let mut scheduling_constraints: HashMap<i64, Option<PlacementSettings>> = HashMap::new();
+        let mut region_row_items = Vec::with_capacity(regions.len());
+        let tbl_placement = self.get_table_placement(tb_info)?;
+
+        if let Some(pi) = tb_info.get_partition_info() {
+            // Partitioned table
+            for part in pi.definitions.iter().flatten() {
+                fetch_schedule_state(diag, &mut schedule_state, part.id).await?;
+                let placement = self.get_policy_placement(part.placement_policy_ref.as_deref())?;
+                scheduling_constraints.insert(part.id, placement.or_else(|| tbl_placement.clone()));
+            }
+        } else {
+            // Un-partitioned table or index
+            scheduling_constraints.insert(tb_info.id, tbl_placement);
+            fetch_schedule_state(diag, &mut schedule_state, tb_info.id).await?;
+        }
+
+        for meta in regions {
+            let (constraint_str, schedule_state_str) =
+                if let Some(Some(constraint)) = scheduling_constraints.get(&meta.physical_id) {
+                    (
+                        constraint.to_string(),
+                        schedule_state
+                            .get(&meta.physical_id)
+                            .copied()
+                            .unwrap_or_default()
+                            .as_str()
+                            .to_owned(),
+                    )
+                } else {
+                    (String::new(), String::new())
+                };
+            region_row_items.push(ShowTableRegionRowItem {
+                meta,
+                scheduling_constraints: constraint_str,
+                scheduling_state: schedule_state_str,
+            });
+        }
+        Ok(region_row_items)
+    }
+
+    // go: ShowExec.fillDistributionsToChunk L1
+    fn fill_distributions_to_chunk(
+        &mut self,
+        partition_name: &str,
+        distributions: &[PdRegionDistribution],
+    ) {
+        for dis in distributions {
+            self.append_row(&[
+                ShowCell::Str(partition_name.to_owned()),
+                ShowCell::Uint64(dis.store_id),
+                ShowCell::Str(dis.engine_type.clone()),
+                ShowCell::Int64(dis.region_leader_count),
+                ShowCell::Int64(dis.region_peer_count),
+                ShowCell::Uint64(dis.region_write_bytes),
+                ShowCell::Uint64(dis.region_write_keys),
+                ShowCell::Uint64(dis.region_write_query),
+                ShowCell::Uint64(dis.region_leader_read_bytes),
+                ShowCell::Uint64(dis.region_leader_read_keys),
+                ShowCell::Uint64(dis.region_leader_read_query),
+                ShowCell::Uint64(dis.region_peer_read_bytes),
+                ShowCell::Uint64(dis.region_peer_read_keys),
+                ShowCell::Uint64(dis.region_peer_read_query),
+            ]);
+        }
+    }
+
+    // go: ShowExec.fillRegionsToChunk L1
+    fn fill_regions_to_chunk(&mut self, regions: &[ShowTableRegionRowItem]) {
+        for item in regions {
+            let r = &item.meta;
+            let mut peers = String::new();
+            for (i, peer) in r.region.peers.iter().enumerate() {
+                if i > 0 {
+                    peers.push_str(", ");
+                }
+                let _ = write!(peers, "{}", peer.id);
+            }
+            let scattering = if r.scattering { 1 } else { 0 };
+            self.append_row(&[
+                ShowCell::Uint64(r.region.id),
+                ShowCell::Str(r.start.clone()),
+                ShowCell::Str(r.end.clone()),
+                ShowCell::Uint64(r.leader_id),
+                ShowCell::Uint64(r.store_id),
+                ShowCell::Str(peers),
+                ShowCell::Int64(scattering),
+                ShowCell::Uint64(r.written_bytes),
+                ShowCell::Uint64(r.read_bytes),
+                ShowCell::Int64(r.approximate_size),
+                ShowCell::Int64(r.approximate_keys),
+                ShowCell::Str(item.scheduling_constraints.clone()),
+                ShowCell::Str(item.scheduling_state.clone()),
+            ]);
+        }
+    }
+
+    // go: ShowExec.fetchShowDistributionJobs L1
+    async fn fetch_show_distribution_jobs(&mut self) -> Result<(), Error> {
+        const BALANCE_RANGE_SCHEDULER: &str = "balance-range-scheduler";
+        let Some(store) = self.store.as_ref().map(Arc::clone) else {
+            return Err(errors::new("pd http cli is nil"));
+        };
+        let Some(diag) = store.diag_storage() else {
+            return Err(errors::new("pd http cli is nil"));
+        };
+        let pd_cli = PdHttpHelperClient::from_diag(diag);
+        let jobs = pd_cli
+            .get_distribution_jobs(BALANCE_RANGE_SCHEDULER)
+            .await?;
+        if let Some(target_id) = self.distribution_job_id {
+            for job in &jobs {
+                if target_id == job.job_id as i64 {
+                    if let Some(result) = self.result.as_mut() {
+                        fill_distribution_job_to_chunk(job, result)?;
+                    }
+                    break;
+                }
+            }
+        } else {
+            for job in &jobs {
+                if let Some(result) = self.result.as_mut() {
+                    fill_distribution_job_to_chunk(job, result)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// go: getTableRegions L1
+async fn get_table_regions(
+    table_info: &TableInfo,
+    physical_ids: &[i64],
+    diag: &dyn DiagStorage,
+) -> Result<Vec<RegionMeta>, Error> {
+    let mut regions = Vec::with_capacity(physical_ids.len());
+    let mut unique_region_map = HashSet::new();
+    for &id in physical_ids {
+        let rs = get_physical_table_regions(id, table_info, diag, &mut unique_region_map).await?;
+        regions.extend(rs);
+    }
+    Ok(regions)
+}
+
+// go: getTableIndexRegions L1
+async fn get_table_index_regions(
+    index_info: &IndexInfo,
+    physical_ids: &[i64],
+    diag: &dyn DiagStorage,
+) -> Result<Vec<RegionMeta>, Error> {
+    let mut regions = Vec::with_capacity(physical_ids.len());
+    let mut unique_region_map = HashSet::new();
+    for &id in physical_ids {
+        let rs = get_physical_index_regions(id, index_info, diag, &mut unique_region_map).await?;
+        regions.extend(rs);
+    }
+    Ok(regions)
+}
+
+// glue: parse RFC3339 timestamp field from PD distribution job into MySQL DATETIME(0)
+fn append_distribution_job_time(
+    raw: Option<&str>,
+    key: &str,
+    col_idx: usize,
+    result: &mut Chunk,
+) -> Result<(), Error> {
+    let Some(raw) = raw else {
+        result.append_null(col_idx);
+        return Ok(());
+    };
+    let go_t = GoTime::parse_strict_rfc3339(raw)
+        .map_err(|e| errors::new(format!("invalid distribution job {key} time '{raw}': {e}")))?;
+    result.append_time(
+        col_idx,
+        new_time(from_go_time(&go_t), mysql::TypeDatetime, 0),
+    );
+    Ok(())
+}
+
+// go: fillDistributionJobToChunk L1
+fn fill_distribution_job_to_chunk(
+    job: &PdDistributionJob,
+    result: &mut Chunk,
+) -> Result<(), Error> {
+    // alias is {db_name}.{table_name}.{partition_name}
+    let alias: Vec<&str> = job.alias.split('.').collect();
+    if alias.len() != 3 {
+        return Err(errors::new(format!("alias:{} is invalid", job.alias)));
+    }
+    result.append_uint64(0, job.job_id);
+    result.append_string(1, alias[0].as_bytes());
+    result.append_string(2, alias[1].as_bytes());
+    // Partition name may be empty when the table is not partitioned.
+    if alias[2].is_empty() {
+        result.append_null(3);
+    } else {
+        result.append_string(3, alias[2].as_bytes());
+    }
+    result.append_string(4, job.engine.as_bytes());
+    result.append_string(5, job.rule.as_bytes());
+    result.append_string(6, job.status.as_bytes());
+    result.append_string(7, duration_string(job.timeout as i64).as_bytes());
+    append_distribution_job_time(job.create.as_deref(), "create", 8, result)?;
+    append_distribution_job_time(job.start.as_deref(), "start", 9, result)?;
+    append_distribution_job_time(job.finish.as_deref(), "finish", 10, result)?;
+    Ok(())
 }
 
 /// Constructs the DDL string for `SHOW CREATE PLACEMENT POLICY` (`pkg/executor/show.go:1666-1668`).
@@ -3101,5 +3478,820 @@ mod tests {
             tidb_domain::bind_info::calc_bind_cache_kv_mem(&digest, &[enabled]),
             expected
         );
+    }
+
+    #[tokio::test]
+    async fn show_table_regions_distributions_and_distribution_jobs() {
+        use std::sync::Mutex;
+        use tidb_codec::number::encode_int;
+        use tidb_expression::Schema;
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagRegionPeer, DiagRegionWithLeader, DiagResourceGroup, DiagSearchLogRequest,
+            DiagServerInfoItem, DiagStoreMeta,
+        };
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+        use tidb_model::{
+            ColumnInfo, DBInfo, IndexInfo, PartitionDefinition, PartitionInfo, PlacementSettings,
+            PolicyInfo, PolicyRefInfo, StatePublic, StateWriteOnly, TableInfo,
+        };
+        use tidb_planner::core::planbuilder::build_show_schema;
+        use tidb_planner::core::resolve::{TableNameKey, TableNameW};
+        use tidb_sessionctx::exprstatic::new_expr_context;
+        use tidb_sessionctx::stmtctx::new_stmt_ctx;
+        use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+        use tidb_tablecodec::{encode_table_index_prefix, gen_table_record_prefix};
+
+        struct NoGlobals;
+        impl GlobalVarAccessor for NoGlobals {
+            fn get_global_sys_var(&self, _: &str) -> Result<String, Error> {
+                Ok(String::new())
+            }
+            fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+                Ok(())
+            }
+            fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+                Ok(String::new())
+            }
+            fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        struct MockRegionsDiagStore {
+            regions_by_range: HashMap<(Vec<u8>, Vec<u8>), Vec<DiagRegionWithLeader>>,
+            scattering: HashMap<u64, bool>,
+            http_responses: HashMap<String, DiagHttpResponse>,
+            seen_http: Mutex<Vec<String>>,
+        }
+
+        impl DiagStorage for MockRegionsDiagStore {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(vec!["http://127.0.0.1:2379".to_owned()]) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                path: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                self.seen_http.lock().unwrap().push(path.to_owned());
+                let resp =
+                    self.http_responses
+                        .get(path)
+                        .cloned()
+                        .unwrap_or_else(|| DiagHttpResponse {
+                            status: 200,
+                            body: br#""REPLICATED""#.to_vec(),
+                        });
+                Box::pin(async move { Ok(resp) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn check_region_in_scattering(&self, region_id: u64) -> KvFuture<'_, bool> {
+                let s = self.scattering.get(&region_id).copied().unwrap_or(false);
+                Box::pin(async move { Ok(s) })
+            }
+            fn load_regions_with_leader<'a>(
+                &'a self,
+                start_key: &'a [u8],
+                end_key: &'a [u8],
+                _: u64,
+            ) -> KvFuture<'a, Vec<DiagRegionWithLeader>> {
+                let res = self
+                    .regions_by_range
+                    .get(&(start_key.to_vec(), end_key.to_vec()))
+                    .cloned()
+                    .unwrap_or_default();
+                Box::pin(async move { Ok(res) })
+            }
+        }
+
+        impl Storage for MockRegionsDiagStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "mock-p1".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "mock-p1".to_owned()
+            }
+            fn describe(&self) -> String {
+                "mock-p1".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                Some(self)
+            }
+        }
+
+        // Build InfoSchema with:
+        // - placement policy `p_east`
+        // - partitioned table `pt` (id=200, p0=201 inherits p_east, p1=202 no policy -> inherits p_east,
+        //   plus local index idx_local=1, global index idx_global=2, non-public index idx_hidden=3)
+        let policy = Arc::new(PolicyInfo {
+            id: 10,
+            name: CIStr::new("p_east"),
+            placement_settings: Some(Box::new(PlacementSettings {
+                primary_region: "us-east-1".to_owned(),
+                ..PlacementSettings::default()
+            })),
+            state: StatePublic,
+        });
+        let mut pk_col = ColumnInfo {
+            id: 1,
+            name: CIStr::new("id"),
+            offset: 0,
+            state: StatePublic,
+            ..ColumnInfo::default()
+        };
+        pk_col.field_type.set_type(mysql::TypeLonglong);
+        pk_col
+            .field_type
+            .set_flag(mysql::PriKeyFlag | mysql::UnsignedFlag);
+
+        let idx_local = Arc::new(IndexInfo {
+            id: 1,
+            name: CIStr::new("idx_local"),
+            state: StatePublic,
+            global: false,
+            ..IndexInfo::default()
+        });
+        let idx_global = Arc::new(IndexInfo {
+            id: 2,
+            name: CIStr::new("idx_global"),
+            state: StatePublic,
+            global: true,
+            ..IndexInfo::default()
+        });
+        let idx_hidden = Arc::new(IndexInfo {
+            id: 3,
+            name: CIStr::new("idx_hidden"),
+            state: StateWriteOnly,
+            global: false,
+            ..IndexInfo::default()
+        });
+
+        let pt_info = Arc::new(TableInfo {
+            id: 200,
+            name: CIStr::new("pt"),
+            state: StatePublic,
+            pk_is_handle: true,
+            columns: Some(vec![Arc::new(pk_col)]),
+            indices: Some(vec![
+                Arc::clone(&idx_local),
+                Arc::clone(&idx_global),
+                Arc::clone(&idx_hidden),
+            ]),
+            placement_policy_ref: Some(Box::new(PolicyRefInfo {
+                id: 10,
+                name: CIStr::new("p_east"),
+            })),
+            partition: Some(Box::new(PartitionInfo {
+                enable: true,
+                definitions: Some(vec![
+                    PartitionDefinition {
+                        id: 201,
+                        name: CIStr::new("p0"),
+                        ..PartitionDefinition::default()
+                    },
+                    PartitionDefinition {
+                        id: 202,
+                        name: CIStr::new("p1"),
+                        ..PartitionDefinition::default()
+                    },
+                ]),
+                ..PartitionInfo::default()
+            })),
+            ..TableInfo::default()
+        });
+
+        let plain_info = Arc::new(TableInfo {
+            id: 300,
+            name: CIStr::new("plain"),
+            state: StatePublic,
+            ..TableInfo::default()
+        });
+
+        let mut db_raw = DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..DBInfo::default()
+        };
+        db_raw.deprecated.tables = Some(vec![Arc::clone(&pt_info), Arc::clone(&plain_info)]);
+        let db = Arc::new(db_raw.clone());
+
+        let mut is_builder = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        is_builder
+            .init_with_db_infos(vec![db_raw], vec![(*policy).clone()], Vec::new(), 1)
+            .await
+            .unwrap();
+        let is = Arc::new(is_builder.build(1).await);
+
+        // Populate regions for global index (tid=200) and partition p0 (pid=201).
+        let mut r201_start = gen_table_record_prefix(201).to_vec();
+        encode_int(&mut r201_start, -1); // unsigned handle -> u64::MAX
+        let mut r200_idx_start = encode_table_index_prefix(200, 2).to_vec();
+        r200_idx_start.extend_from_slice(&[0xab, 0xcd]);
+
+        let reg_global = DiagRegionWithLeader {
+            id: 9001,
+            start_key: r200_idx_start,
+            end_key: Vec::new(),
+            peers: vec![
+                DiagRegionPeer {
+                    id: 11,
+                    store_id: 1,
+                    role: 0,
+                },
+                DiagRegionPeer {
+                    id: 12,
+                    store_id: 2,
+                    role: 0,
+                },
+            ],
+            leader: Some(DiagRegionPeer {
+                id: 11,
+                store_id: 1,
+                role: 0,
+            }),
+            ..DiagRegionWithLeader::default()
+        };
+        let reg_p0 = DiagRegionWithLeader {
+            id: 9002,
+            start_key: r201_start,
+            end_key: Vec::new(),
+            peers: vec![DiagRegionPeer {
+                id: 21,
+                store_id: 2,
+                role: 0,
+            }],
+            leader: Some(DiagRegionPeer {
+                id: 21,
+                store_id: 2,
+                role: 0,
+            }),
+            ..DiagRegionWithLeader::default()
+        };
+
+        let mut regions_by_range = HashMap::new();
+        regions_by_range.insert(
+            tidb_tablecodec::get_table_index_key_range(200, 2),
+            vec![reg_global.clone()],
+        );
+        regions_by_range.insert(
+            tidb_tablecodec::get_table_handle_key_range(201),
+            vec![reg_p0.clone()],
+        );
+
+        let mut scattering = HashMap::new();
+        scattering.insert(9001, true);
+        scattering.insert(9002, false);
+
+        let mut http_responses = HashMap::new();
+        http_responses.insert(
+            "/pd/api/v1/region/id/9001".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"id":9001,"written_bytes":100,"read_bytes":200,"approximate_size":5,"approximate_keys":50}"#.to_vec(),
+            },
+        );
+        http_responses.insert(
+            "/pd/api/v1/region/id/9002".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"id":9002,"written_bytes":300,"read_bytes":400,"approximate_size":9,"approximate_keys":90}"#.to_vec(),
+            },
+        );
+        http_responses.insert(
+            "/pd/api/v1/scheduler-config/balance-range-scheduler/list".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"[
+                    {
+                        "job-id": 7,
+                        "alias": "test.pt.p0",
+                        "engine": "tikv",
+                        "rule": "leader-scatter",
+                        "status": "pending",
+                        "timeout": 1800000000000,
+                        "create": "2026-12-22T01:02:03Z"
+                    },
+                    {
+                        "job-id": 8,
+                        "alias": "test.plain.",
+                        "engine": "tikv",
+                        "rule": "region-scatter",
+                        "status": "finished",
+                        "timeout": 3600000000000,
+                        "create": "2026-12-22T01:00:00+09:00",
+                        "start": "2026-12-22T01:00:05+09:00",
+                        "finish": "2026-12-22T01:01:00+09:00"
+                    }
+                ]"#
+                .to_vec(),
+            },
+        );
+
+        let store: Arc<dyn Storage> = Arc::new(MockRegionsDiagStore {
+            regions_by_range,
+            scattering,
+            http_responses,
+            seen_http: Mutex::new(Vec::new()),
+        });
+
+        let run_show = |tp: ShowStmtType,
+                        tbl: Option<Arc<TableInfo>>,
+                        partition_names: Vec<CIStr>,
+                        index_name: &str,
+                        distribution_job_id: Option<i64>| {
+            let is = Arc::clone(&is);
+            let db = Arc::clone(&db);
+            let store = Arc::clone(&store);
+            let index_name = index_name.to_owned();
+            async move {
+                let show_ast = tidb_parser::ast::ShowStmt {
+                    tp,
+                    ..Default::default()
+                };
+                let (schema, _) = build_show_schema(&show_ast, false, false);
+                let vars = SessionVars::new(Box::new(NoGlobals));
+                let killer = tidb_memory::sqlkiller::SqlKiller::new();
+                let base =
+                    exec::new_base_executor_v2(&vars, &killer, Some(schema.clone()), 1, vec![]);
+                let tn_w = tbl.map(|ti| TableNameW {
+                    table_name: TableNameKey::from(0usize),
+                    db_info: Some(db),
+                    table_info: ti,
+                });
+                let mut exec_show = ShowExec::new(
+                    base,
+                    tp,
+                    false,
+                    CIStr::new("test"),
+                    tn_w,
+                    CIStr::default(),
+                    None,
+                    CIStr::new(&index_name),
+                    CIStr::default(),
+                    0,
+                    Vec::new(),
+                    None,
+                    Some(is),
+                    new_expr_context(Vec::new()),
+                    SQLMode(0),
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    0,
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    distribution_job_id,
+                )
+                .with_store(Some(store))
+                .with_partition_names(partition_names);
+                let ctx = ExecCtx::new(Arc::new(new_stmt_ctx()));
+                exec_show.open(&ctx).await?;
+                let mut out = exec::new_first_chunk(&exec_show);
+                exec_show.next(&ctx, &mut out).await?;
+                let _ = exec_show.close().await;
+                Ok::<(Schema, Chunk), Error>((schema, out))
+            }
+        };
+
+        // 1. SHOW TABLE pt PARTITION (p0) REGIONS (global index + p0 record; global index has empty scheduling info).
+        let (_, chk) = run_show(
+            ShowStmtType::Regions,
+            Some(Arc::clone(&pt_info)),
+            vec![CIStr::new("p0")],
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(chk.num_rows(), 2);
+        // Row 0: global index region (physical_id=200 -> empty scheduling constraints & state).
+        let r0 = chk.get_row(0);
+        assert_eq!(r0.get_uint64(0), 9001);
+        assert_eq!(r0.get_string(1), b"t_200_i_2_abcd");
+        assert_eq!(r0.get_string(2), b"");
+        assert_eq!(r0.get_uint64(3), 11);
+        assert_eq!(r0.get_uint64(4), 1);
+        assert_eq!(r0.get_string(5), b"11, 12");
+        assert_eq!(r0.get_int64(6), 1);
+        assert_eq!(r0.get_uint64(7), 100);
+        assert_eq!(r0.get_uint64(8), 200);
+        assert_eq!(r0.get_int64(9), 5);
+        assert_eq!(r0.get_int64(10), 50);
+        assert_eq!(r0.get_string(11), b"");
+        assert_eq!(r0.get_string(12), b"");
+        // Row 1: partition p0 region (unsigned handle u64::MAX, inherits table policy p_east -> SCHEDULED).
+        let r1 = chk.get_row(1);
+        assert_eq!(r1.get_uint64(0), 9002);
+        assert_eq!(r1.get_string(1), format!("t_201_r_{}", u64::MAX).as_bytes());
+        assert_eq!(r1.get_string(5), b"21");
+        assert_eq!(r1.get_int64(6), 0);
+        assert_eq!(r1.get_string(11), br#"PRIMARY_REGION="us-east-1""#);
+        assert_eq!(r1.get_string(12), b"SCHEDULED");
+
+        // 2. Nonexistent index -> ErrKeyDoesNotExist.
+        let err = run_show(
+            ShowStmtType::Regions,
+            Some(Arc::clone(&pt_info)),
+            vec![],
+            "no_such_idx",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            String::from_utf8_lossy(&err.error()).contains("no_such_idx"),
+            "unexpected error: {err:?}"
+        );
+
+        // 3. Non-partitioned table with PARTITION clause -> ErrPartitionClauseOnNonpartitioned.
+        let err_reg = run_show(
+            ShowStmtType::Regions,
+            Some(Arc::clone(&plain_info)),
+            vec![CIStr::new("p0")],
+            "",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            String::from_utf8_lossy(&err_reg.error()).contains("PARTITION"),
+            "unexpected error: {err_reg:?}"
+        );
+        let err_dist = run_show(
+            ShowStmtType::Distributions,
+            Some(Arc::clone(&plain_info)),
+            vec![CIStr::new("p0")],
+            "",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            String::from_utf8_lossy(&err_dist.error()).contains("PARTITION"),
+            "unexpected error: {err_dist:?}"
+        );
+
+        // 4. SHOW DISTRIBUTION JOBS (all 2 jobs) and SHOW DISTRIBUTION JOB 8 (filtered).
+        let (_, all_jobs) = run_show(ShowStmtType::DistributionJobs, None, vec![], "", None)
+            .await
+            .unwrap();
+        assert_eq!(all_jobs.num_rows(), 2);
+        let j0 = all_jobs.get_row(0);
+        assert_eq!(j0.get_uint64(0), 7);
+        assert_eq!(j0.get_string(1), b"test");
+        assert_eq!(j0.get_string(2), b"pt");
+        assert_eq!(j0.get_string(3), b"p0");
+        assert_eq!(j0.get_string(4), b"tikv");
+        assert_eq!(j0.get_string(5), b"leader-scatter");
+        assert_eq!(j0.get_string(6), b"pending");
+        assert_eq!(j0.get_string(7), b"30m0s");
+        assert_eq!(
+            String::from_utf8_lossy(&j0.get_time(8).string()),
+            "2026-12-22 01:02:03"
+        );
+        assert!(j0.is_null(9));
+        assert!(j0.is_null(10));
+
+        let (_, one_job) = run_show(ShowStmtType::DistributionJobs, None, vec![], "", Some(8))
+            .await
+            .unwrap();
+        assert_eq!(one_job.num_rows(), 1);
+        let j1 = one_job.get_row(0);
+        assert_eq!(j1.get_uint64(0), 8);
+        assert!(j1.is_null(3));
+        assert_eq!(j1.get_string(7), b"1h0m0s");
+        assert_eq!(
+            String::from_utf8_lossy(&j1.get_time(8).string()),
+            "2026-12-22 01:00:00"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&j1.get_time(9).string()),
+            "2026-12-22 01:00:05"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&j1.get_time(10).string()),
+            "2026-12-22 01:01:00"
+        );
+    }
+
+    #[tokio::test]
+    async fn show_table_regions_pd_unavailable_returns_mysql_1105_empty_msg() {
+        use std::sync::Arc;
+        use tidb_base::terror;
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagRegionWithLeader, DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem,
+            DiagStorage, DiagStoreMeta,
+        };
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+        use tidb_model::{DBInfo, IndexInfo, StatePublic, TableInfo};
+        use tidb_planner::core::planbuilder::build_show_schema;
+        use tidb_planner::core::resolve::{TableNameKey, TableNameW};
+        use tidb_sessionctx::exprstatic::new_expr_context;
+        use tidb_sessionctx::stmtctx::new_stmt_ctx;
+        use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+
+        struct NoGlobals;
+        impl GlobalVarAccessor for NoGlobals {
+            fn get_global_sys_var(&self, _: &str) -> Result<String, Error> {
+                Ok(String::new())
+            }
+            fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+                Ok(())
+            }
+            fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+                Ok(String::new())
+            }
+            fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        struct PdTimeoutDiagStore;
+
+        impl DiagStorage for PdTimeoutDiagStore {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn load_regions_with_leader<'a>(
+                &'a self,
+                _: &'a [u8],
+                _: &'a [u8],
+                max_sleep_ms: u64,
+            ) -> KvFuture<'a, Vec<DiagRegionWithLeader>> {
+                assert_eq!(max_sleep_ms, 20_000);
+                // Matches `crates/store/src/diag.rs::map_load_regions_err` on `BackoffType::PdRpc`.
+                Box::pin(async { Err(errors::new("")) })
+            }
+        }
+
+        impl Storage for PdTimeoutDiagStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "mock-pd-timeout".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "mock-pd-timeout".to_owned()
+            }
+            fn describe(&self) -> String {
+                "mock-pd-timeout".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                Some(self)
+            }
+        }
+
+        let tbl = Arc::new(TableInfo {
+            id: 42,
+            name: CIStr::new("t1"),
+            state: StatePublic,
+            indices: Some(vec![Arc::new(IndexInfo {
+                id: 1,
+                name: CIStr::new("ia"),
+                state: StatePublic,
+                ..Default::default()
+            })]),
+            ..Default::default()
+        });
+        let mut db_raw = DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..Default::default()
+        };
+        db_raw.deprecated.tables = Some(vec![Arc::clone(&tbl)]);
+        let db = Arc::new(db_raw.clone());
+        let mut is_builder = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        is_builder
+            .init_with_db_infos(vec![db_raw], Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        let is = Arc::new(is_builder.build(1).await);
+        let store: Arc<dyn Storage> = Arc::new(PdTimeoutDiagStore);
+
+        for index_name in ["", "ia"] {
+            let show_ast = tidb_parser::ast::ShowStmt {
+                tp: ShowStmtType::Regions,
+                ..Default::default()
+            };
+            let (schema, _) = build_show_schema(&show_ast, false, false);
+            let vars = SessionVars::new(Box::new(NoGlobals));
+            let killer = tidb_memory::sqlkiller::SqlKiller::new();
+            let base = exec::new_base_executor_v2(&vars, &killer, Some(schema), 1, vec![]);
+            let tn_w = Some(TableNameW {
+                table_name: TableNameKey::from(0usize),
+                db_info: Some(Arc::clone(&db)),
+                table_info: Arc::clone(&tbl),
+            });
+            let mut exec_show = ShowExec::new(
+                base,
+                ShowStmtType::Regions,
+                false,
+                CIStr::new("test"),
+                tn_w,
+                CIStr::default(),
+                None,
+                CIStr::new(index_name),
+                CIStr::default(),
+                0,
+                Vec::new(),
+                None,
+                Some(Arc::clone(&is)),
+                new_expr_context(Vec::new()),
+                SQLMode(0),
+                None,
+                Vec::new(),
+                None,
+                None,
+                0,
+                false,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+            )
+            .with_store(Some(Arc::clone(&store)));
+            let ctx = ExecCtx::new(Arc::new(new_stmt_ctx()));
+            exec_show.open(&ctx).await.unwrap();
+            let mut out = exec::new_first_chunk(&exec_show);
+            let err = exec_show.next(&ctx, &mut out).await.unwrap_err();
+            let _ = exec_show.close().await;
+            let sql_err = terror::to_sql_error(&err);
+            assert_eq!(sql_err.code, mysql::ErrUnknown, "index={index_name}");
+            assert_eq!(sql_err.state, "HY000", "index={index_name}");
+            assert_eq!(sql_err.message, b"", "index={index_name}");
+        }
     }
 }
