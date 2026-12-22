@@ -1209,13 +1209,15 @@ pub async fn eval_subquery_first_row(
             exec_ctx.pool = sctx.exec_pool();
             exec_ctx.kv_exec_details = sctx.kv_exec_details_handle();
             exec_ctx.trace_span = sctx.trace_span();
-            let vars = sctx.get_session_vars();
-            if vars.connection_id != 0 || !vars.session_alias.is_empty() {
-                exec_ctx.trace_info = Some(tidb_kv::TraceInfo {
-                    connection_id: vars.connection_id,
-                    session_alias: vars.session_alias.clone(),
-                });
-            }
+            exec_ctx.trace_info = sctx.command_trace_info().or_else(|| {
+                let vars = sctx.get_session_vars();
+                (vars.connection_id != 0 || !vars.session_alias.is_empty()).then(|| {
+                    tidb_kv::TraceInfo {
+                        connection_id: vars.connection_id,
+                        session_alias: vars.session_alias.clone(),
+                    }
+                })
+            });
             let row_res = match exec::open(&exec_ctx, executor.as_mut()).await {
                 Err(err) => Err(err),
                 Ok(()) => {

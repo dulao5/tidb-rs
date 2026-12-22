@@ -239,6 +239,9 @@ pub struct SessCtx {
     pub(crate) stmt_stats: Arc<tidb_observe::topsql::stmtstats::StatementStats>,
     /// Active `TRACE` span handle (`None` outside `TRACE`, `D14.3`).
     pub(crate) active_trace_span: Option<tidb_execdetails::tracing::util::SpanHandle>,
+    /// Per-command `TraceInfo` (`connection_id`, `session_alias`) snapshotted once at
+    /// `ClientConn::dispatch` entry (matching Go `pkg/server/conn.go:1103-1112`, `#1454`).
+    pub(crate) command_trace_info: Arc<parking_lot::Mutex<Option<tidb_kv::TraceInfo>>>,
 }
 
 /// Cached `(stmt_read_ts, snapshot)` used by `EvalSubqueryFirstRow` during a single compile.
@@ -1252,6 +1255,7 @@ async fn handle_subquery_async_eval_retry(
             vars: &mut core.sctx.vars,
             shared: &pending.shared,
             trace_span: core.sctx.active_trace_span.clone(),
+            command_trace_info: core.sctx.command_trace_info.lock().clone(),
         };
         tidb_executor::select::eval_subquery_first_row(
             &mut sub_sctx,
@@ -1279,6 +1283,7 @@ async fn handle_subquery_async_eval_retry(
                     vars: &mut core.sctx.vars,
                     shared: &pending.shared,
                     trace_span: core.sctx.active_trace_span.clone(),
+                    command_trace_info: core.sctx.command_trace_info.lock().clone(),
                 };
                 res = tidb_executor::select::eval_subquery_first_row(
                     &mut sub_sctx,
@@ -2704,11 +2709,16 @@ impl SessionCore {
         let mut ctx = tidb_kv::Context::background()
             .with_kill_cancel(self.sctx.kill_cancel.clone())
             .with_exec_details(Arc::clone(&self.sctx.kv_exec_details));
-        if self.sctx.vars.connection_id != 0 || !self.sctx.vars.session_alias.is_empty() {
-            ctx = ctx.with_trace_info(Some(tidb_kv::TraceInfo {
-                connection_id: self.sctx.vars.connection_id,
-                session_alias: self.sctx.vars.session_alias.clone(),
-            }));
+        let trace_info = self.sctx.command_trace_info.lock().clone().or_else(|| {
+            (self.sctx.vars.connection_id != 0 || !self.sctx.vars.session_alias.is_empty()).then(
+                || tidb_kv::TraceInfo {
+                    connection_id: self.sctx.vars.connection_id,
+                    session_alias: self.sctx.vars.session_alias.clone(),
+                },
+            )
+        });
+        if let Some(info) = trace_info {
+            ctx = ctx.with_trace_info(Some(info));
         }
         ctx
     }
@@ -3734,6 +3744,10 @@ impl SessionContext for SessionCore {
     ) -> Option<tidb_execdetails::tracing::util::SpanHandle> {
         std::mem::replace(&mut self.sctx.active_trace_span, span)
     }
+    // glue: Go conn.go:1103-1112 per-command TraceInfo snapshot on SessionContext (#1454)
+    fn command_trace_info(&self) -> Option<tidb_kv::TraceInfo> {
+        self.sctx.command_trace_info.lock().clone()
+    }
     // glue: interface method sessionctx.Context.GetBuildPBCtx
     fn get_build_pb_ctx(&self) -> Result<Arc<tidb_sessionctx::planctx::BuildPBContext>, Error> {
         Ok(SessionCore::get_build_pb_ctx(self))
@@ -3919,6 +3933,7 @@ impl SessionContext for SessionCore {
         let refresh_expr_ctx = base_plan_ctx.refresh_expr_ctx.clone()?;
         let eval_state = self.sctx.subquery_eval_state.as_ref().map(Arc::clone);
         let compile_trace_span = self.sctx.active_trace_span.clone();
+        let compile_command_trace_info = self.sctx.command_trace_info.lock().clone();
         let sub_shared = SubquerySessionShared {
             store: Arc::clone(&self.sctx.store),
             store_wired: self.sctx.store_wired,
@@ -3961,6 +3976,7 @@ impl SessionContext for SessionCore {
                         vars,
                         shared: &sub_shared,
                         trace_span: compile_trace_span.clone(),
+                        command_trace_info: compile_command_trace_info.clone(),
                     };
                     let fut =
                         tidb_executor::select::eval_subquery_first_row(&mut sub_sctx, plan, is_v2);
@@ -4726,6 +4742,7 @@ struct SubquerySessionCtx<'a> {
     vars: &'a mut SessionVars,
     shared: &'a SubquerySessionShared,
     trace_span: Option<tidb_execdetails::tracing::util::SpanHandle>,
+    command_trace_info: Option<tidb_kv::TraceInfo>,
 }
 
 impl SessionContext for SubquerySessionCtx<'_> {
@@ -4737,6 +4754,9 @@ impl SessionContext for SubquerySessionCtx<'_> {
         span: Option<tidb_execdetails::tracing::util::SpanHandle>,
     ) -> Option<tidb_execdetails::tracing::util::SpanHandle> {
         std::mem::replace(&mut self.trace_span, span)
+    }
+    fn command_trace_info(&self) -> Option<tidb_kv::TraceInfo> {
+        self.command_trace_info.clone()
     }
     fn get_session_vars(&self) -> &SessionVars {
         self.vars
@@ -5192,6 +5212,7 @@ impl Session {
                     instance_addr: None,
                     stmt_stats: tidb_observe::topsql::stmtstats::create_statement_stats(),
                     active_trace_span: None,
+                    command_trace_info: Arc::new(parking_lot::Mutex::new(None)),
                 },
                 txn_manager: new_txn_manager(),
             },
@@ -5200,6 +5221,21 @@ impl Session {
             executed_stmts: 0,
             dialect,
         }
+    }
+
+    /// Snapshots `(connection_id, session_alias)` once at command dispatch entry (matching Go
+    /// `pkg/server/conn.go:1103-1112`), so multi-statement packets that run
+    /// `SET @@tidb_session_alias` keep the command-entry `Context.source_stmt.session_alias`
+    /// for the remainder of that packet while subsequent commands pick up the updated alias.
+    // glue: Go conn.go:1103-1112 per-command TraceInfo snapshot (#1454)
+    pub fn enter_command_trace_info(&self) -> CommandTraceInfoGuard {
+        let info = Some(tidb_kv::TraceInfo {
+            connection_id: self.core.sctx.vars.connection_id,
+            session_alias: self.core.sctx.vars.session_alias.clone(),
+        });
+        let slot = Arc::clone(&self.core.sctx.command_trace_info);
+        let prev = std::mem::replace(&mut *slot.lock(), info);
+        CommandTraceInfoGuard { slot, prev }
     }
 
     /// Sets the `ExecPool` the connection runs on (N3-A1 §3.1 items 3 and 5): the
@@ -8093,6 +8129,23 @@ impl<T: HasActiveTraceSpan> Drop for ActiveTraceSpanGuard<'_, T> {
         if let Some(prev) = self.prev.take() {
             *self.target.active_trace_span_mut() = prev;
         }
+    }
+}
+
+/// RAII guard holding a per-command `TraceInfo` (`connection_id`, `session_alias`) snapshot
+/// on [`Session`] for the duration of one MySQL command packet (matching Go
+/// `pkg/server/conn.go:1103-1112`). Restores the previous slot on drop so nested or
+/// sequential commands never leak state.
+// glue: Go conn.go:1103-1112 per-command TraceInfo RAII guard (#1454)
+pub struct CommandTraceInfoGuard {
+    slot: Arc<parking_lot::Mutex<Option<tidb_kv::TraceInfo>>>,
+    prev: Option<tidb_kv::TraceInfo>,
+}
+
+impl Drop for CommandTraceInfoGuard {
+    // glue: restore command TraceInfo slot on exit, cancel, or unwind
+    fn drop(&mut self) {
+        *self.slot.lock() = self.prev.take();
     }
 }
 

@@ -14300,19 +14300,18 @@ async fn source_stmt_trace_info_propagates_across_point_get_batch_point_get_and_
     });
     let captured_v1 = std::mem::take(&mut *store.captured_trace_infos.lock());
     assert!(
-        captured_v1.contains(&("get", expected_v1.clone())),
-        "expected PointGet Snapshot::get to carry TraceInfo v1, got: {captured_v1:?}"
+        captured_v1.iter().any(|(op, _)| *op == "get")
+            && captured_v1.iter().any(|(op, _)| *op == "batch_get")
+            && captured_v1.iter().any(|(op, _)| *op == "cop"),
+        "expected get, batch_get, and cop requests, got: {captured_v1:?}"
     );
     assert!(
-        captured_v1.contains(&("batch_get", expected_v1.clone())),
-        "expected BatchPointGet Snapshot::batch_get to carry TraceInfo v1, got: {captured_v1:?}"
-    );
-    assert!(
-        captured_v1.contains(&("cop", expected_v1)),
-        "expected TableReader Client::send to carry TraceInfo v1, got: {captured_v1:?}"
+        captured_v1.iter().all(|(_, info)| *info == expected_v1),
+        "every get/batch_get/cop must carry TraceInfo v1, got: {captured_v1:?}"
     );
 
-    // 4. Inside an explicit transaction, changing tidb_session_alias updates subsequent KV & cop RPCs.
+    // 4. Inside an explicit transaction (separate commands), changing tidb_session_alias
+    //    updates subsequent KV & cop RPCs.
     run_all(&mut s, "BEGIN").await;
     run_all(&mut s, "SET @@tidb_session_alias = 'alias_v2'").await;
     store.captured_trace_infos.lock().clear();
@@ -14326,11 +14325,58 @@ async fn source_stmt_trace_info_propagates_across_point_get_batch_point_get_and_
     });
     let captured_v2 = std::mem::take(&mut *store.captured_trace_infos.lock());
     assert!(
-        captured_v2.contains(&("get", expected_v2.clone())),
-        "expected in-txn PointGet to carry updated TraceInfo v2, got: {captured_v2:?}"
+        captured_v2.iter().any(|(op, _)| *op == "get")
+            && captured_v2.iter().any(|(op, _)| *op == "cop"),
+        "expected in-txn get and cop requests, got: {captured_v2:?}"
     );
     assert!(
-        captured_v2.contains(&("cop", expected_v2)),
-        "expected in-txn TableReader to carry updated TraceInfo v2, got: {captured_v2:?}"
+        captured_v2.iter().all(|(_, info)| *info == expected_v2),
+        "every in-txn get/cop must carry TraceInfo v2, got: {captured_v2:?}"
     );
+
+    // 5. Multi-statement command parity (Go pkg/server/conn.go:1103-1112):
+    //    when a single COM_QUERY packet runs `SET @@tidb_session_alias = 'alias_v3'; SELECT ...`,
+    //    Context.source_stmt stays pinned to the command-entry alias (`alias_v2`) for the rest of
+    //    that packet, while DistSQLContext.session_alias (`coprocessor.Request.connection_alias`)
+    //    already sees `alias_v3`, and the next command snapshots `alias_v3`.
+    {
+        let _cmd_guard = s.enter_command_trace_info();
+        run_all(&mut s, "SET @@tidb_session_alias = 'alias_v3'").await;
+        assert_eq!(s.core.sctx.vars.session_alias, "alias_v3");
+        store.captured_trace_infos.lock().clear();
+        run_all(&mut s, "SELECT * FROM sbtest1 WHERE id = 1").await;
+        run_all(&mut s, "SELECT COUNT(*) FROM sbtest1").await;
+        let captured_multi = std::mem::take(&mut *store.captured_trace_infos.lock());
+        assert!(
+            captured_multi.iter().any(|(op, _)| *op == "get")
+                && captured_multi.iter().any(|(op, _)| *op == "cop"),
+            "expected multi-stmt get and cop requests, got: {captured_multi:?}"
+        );
+        assert!(
+            captured_multi.iter().all(|(_, info)| *info == expected_v2),
+            "within the same command packet, TraceInfo must stay pinned to alias_v2, got: {captured_multi:?}"
+        );
+    }
+
+    // Next command snapshots the updated `alias_v3`.
+    {
+        let _cmd_guard2 = s.enter_command_trace_info();
+        store.captured_trace_infos.lock().clear();
+        run_all(&mut s, "SELECT * FROM sbtest1 WHERE id = 1").await;
+        run_all(&mut s, "SELECT COUNT(*) FROM sbtest1").await;
+        let expected_v3 = Some(tidb_kv::TraceInfo {
+            connection_id: 77,
+            session_alias: "alias_v3".to_owned(),
+        });
+        let captured_next = std::mem::take(&mut *store.captured_trace_infos.lock());
+        assert!(
+            captured_next.iter().any(|(op, _)| *op == "get")
+                && captured_next.iter().any(|(op, _)| *op == "cop"),
+            "expected next-command get and cop requests, got: {captured_next:?}"
+        );
+        assert!(
+            captured_next.iter().all(|(_, info)| *info == expected_v3),
+            "next command must snapshot updated alias_v3, got: {captured_next:?}"
+        );
+    }
 }

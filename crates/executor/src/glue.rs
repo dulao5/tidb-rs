@@ -76,6 +76,13 @@ pub trait SessionContext: Send {
     ) -> Option<tidb_execdetails::tracing::util::SpanHandle> {
         None
     }
+    /// Per-command `TraceInfo` (`connection_id`, `session_alias`) snapshotted once at
+    /// `ClientConn::dispatch` entry (matching Go `pkg/server/conn.go:1103-1112`, `#1454`).
+    /// Returns `None` outside a client command scope (e.g., direct `Session` calls in tests).
+    // glue: Go conn.go:1103-1112 per-command TraceInfo snapshot on SessionContext (#1454)
+    fn command_trace_info(&self) -> Option<tidb_kv::TraceInfo> {
+        None
+    }
     /// `GoCtx.Value(execdetails.StmtExecDetailKey)`: the statement's execution details the
     /// server records (the time spent writing the response), read by the slow log. `None`:
     /// a context without the value (not a statement of a client connection).
