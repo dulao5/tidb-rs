@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -334,8 +334,9 @@ pub struct Data {
     /// This mapping MUST be synced with byName.
     by_id: IdIndex,
 
-    /// Per-database `(id, O, L)` interner keyed by `db.l` so 700k tables share ~100 `Arc<InternedDb>`s.
-    db_interner: RwLock<HashMap<String, Vec<Arc<InternedDb>>>>,
+    /// Per-database `(id, O, L)` weak interner keyed by `db.l` so 700k tables share ~100
+    /// `Arc<InternedDb>`s while dropped/renamed DBs are freed immediately and pruned on GC.
+    db_interner: RwLock<HashMap<String, Vec<Weak<InternedDb>>>>,
 
     /// For the SchemaByName API, sorted by {dbName, schemaVersion} => model.DBInfo
     /// Stores the full data in memory.
@@ -766,28 +767,44 @@ impl Data {
             .set_capacity_and_wait_evict(schema_cache_capacity(capacity));
     }
 
-    // glue: intern per-database `(id, CIStr, Arc<str>)` so all tables in the same DB share one Arc
+    // glue: intern per-database `(id, CIStr, Arc<str>)` via Weak refs so live tables share one Arc
+    // while dropped/renamed databases do not leak across churn
     fn intern_db(&self, db_id: i64, db: &CIStr) -> Arc<InternedDb> {
         {
             let guard = self.db_interner.read();
             if let Some(bucket) = guard.get(&db.l)
-                && let Some(found) = bucket.iter().find(|c| c.id == db_id && c.name.o == db.o)
+                && let Some(found) = bucket
+                    .iter()
+                    .find_map(|w| w.upgrade().filter(|c| c.id == db_id && c.name.o == db.o))
             {
-                return Arc::clone(found);
+                return found;
             }
         }
         let mut guard = self.db_interner.write();
         let bucket = guard.entry(db.l.clone()).or_default();
-        if let Some(found) = bucket.iter().find(|c| c.id == db_id && c.name.o == db.o) {
-            return Arc::clone(found);
+        bucket.retain(|w| w.strong_count() > 0);
+        if let Some(found) = bucket
+            .iter()
+            .find_map(|w| w.upgrade().filter(|c| c.id == db_id && c.name.o == db.o))
+        {
+            return found;
         }
         let arc = Arc::new(InternedDb {
             id: db_id,
             name: db.clone(),
             name_l: Arc::from(db.l.as_str()),
         });
-        bucket.push(Arc::clone(&arc));
+        bucket.push(Arc::downgrade(&arc));
         arc
+    }
+
+    // glue: sweep dead Weak<InternedDb> entries and empty db_interner buckets during GC
+    fn prune_db_interner(&self) {
+        let mut guard = self.db_interner.write();
+        guard.retain(|_, bucket| {
+            bucket.retain(|w| w.strong_count() > 0);
+            !bucket.is_empty()
+        });
     }
 
     // glue: build a shared Arc<CompactTableItem> from TableItem (interning db and table_name_l)
@@ -1471,6 +1488,7 @@ impl Data {
             return (0, self.by_name_entries.load(Ordering::Relaxed) as i64);
         };
         if self.by_name_entries.load(Ordering::Relaxed) == 0 {
+            self.prune_db_interner();
             return (0, 0);
         }
 
@@ -1550,8 +1568,13 @@ impl Data {
             }
         }
 
+        // Release our temporary `Arc<CompactTableItem>` handles before pruning `db_interner` so
+        // `Weak<InternedDb>` entries from items deleted in this GC round are reclaimed at once.
+        drop(candidates);
+
         // collect and remove old referredForeignKeyItems
         let _ = self.gc_old_fk_version(schema_version);
+        self.prune_db_interner();
 
         (
             total_deleted,
@@ -5056,5 +5079,235 @@ mod tests {
             );
             assert_eq!(uis.table_item_by_id(tid).unwrap().table_name, expected);
         }
+    }
+
+    /// Concurrent reader consistency stress test across chunked full reloads (follow-up from
+    /// #1442 review): a reader pinned at v1 repeatedly lists 3 DBs x 2,000 tables (20% mixed
+    /// case) and runs name/id point lookups while the writer executes 38 rounds of
+    /// `reset_before_full_load` + `add_name_only_batch`.
+    #[test]
+    fn s4_reader_pinned_during_chunked_reload() {
+        let data = new_data();
+        let mut next_id = 1000i64;
+        let mut all = Vec::new();
+        for db_idx in 0..3i64 {
+            let db_name = ci(&format!("DB_{db_idx}"));
+            let mut entries = BTreeMap::new();
+            for t in 0..2000 {
+                let tname = if t % 5 == 0 {
+                    format!("Mixed_{t:04}")
+                } else {
+                    format!("tbl_{t:04}")
+                };
+                entries.insert(tname, next_id);
+                next_id += 1;
+            }
+            data.add_name_only_batch(&db_name, db_idx + 1, 1, entries.clone());
+            let mut di = DBInfo {
+                id: db_idx + 1,
+                name: db_name.clone(),
+                ..Default::default()
+            };
+            di.table_name2_id = Some(entries.clone());
+            data.add_db(1, di);
+            all.push((db_name, db_idx + 1, entries));
+        }
+
+        let mut is_v1 = new_info_schema_v2(None, None, Arc::clone(&data));
+        Arc::make_mut(&mut is_v1.misc).schema_meta_version = 1;
+        let is_v1 = Arc::new(is_v1);
+        let base: Vec<Vec<(i64, String)>> = (0..3)
+            .map(|d| {
+                is_v1
+                    .schema_simple_table_infos(&ci(&format!("db_{d}")))
+                    .unwrap()
+                    .into_iter()
+                    .map(|t| (t.id, t.name.o))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(base[0].len(), 2000);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let is_v1 = Arc::clone(&is_v1);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let mut iters = 0u64;
+                while !done.load(Ordering::Relaxed) {
+                    for (d, expected) in base.iter().enumerate() {
+                        let got: Vec<(i64, String)> = is_v1
+                            .schema_simple_table_infos(&ci(&format!("db_{d}")))
+                            .unwrap()
+                            .into_iter()
+                            .map(|t| (t.id, t.name.o))
+                            .collect();
+                        assert_eq!(&got, expected, "v1 listing changed during reload");
+                        for (id, name) in expected.iter().step_by(97) {
+                            let it = is_v1
+                                .search_table_item_by_name(&format!("db_{d}"), &name.to_lowercase())
+                                .expect("by name vanished");
+                            assert_eq!(it.table_id, *id);
+                            assert!(is_v1.table_item_by_id(*id).is_some(), "by id vanished");
+                        }
+                    }
+                    iters += 1;
+                }
+                iters
+            })
+        };
+
+        for v in 2..40i64 {
+            data.reset_before_full_load(v);
+            for (db_name, db_id, entries) in &all {
+                data.add_name_only_batch(db_name, *db_id, v, entries.clone());
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        let iters = reader.join().expect("reader thread panicked");
+        assert!(iters > 0);
+
+        let mut is_new = new_info_schema_v2(None, None, Arc::clone(&data));
+        Arc::make_mut(&mut is_new.misc).schema_meta_version = 39;
+        assert_eq!(
+            is_new.schema_simple_table_infos(&ci("db_1")).unwrap().len(),
+            2000
+        );
+    }
+
+    /// Async counterpart to `s4_reader_pinned_during_chunked_reload`: verifies a reader pinned
+    /// at v1 observes zero drift during cooperative `reset_before_full_load_async` +
+    /// `add_name_only_batch_async` full reloads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s5_reader_pinned_during_async_chunked_reload() {
+        let data = new_data();
+        let mut next_id = 10_000i64;
+        let mut all = Vec::new();
+        for db_idx in 0..3i64 {
+            let db_name = ci(&format!("AsyncDB_{db_idx}"));
+            let mut entries = BTreeMap::new();
+            for t in 0..600 {
+                let tname = if t % 5 == 0 {
+                    format!("Mixed_{t:04}")
+                } else {
+                    format!("tbl_{t:04}")
+                };
+                entries.insert(tname, next_id);
+                next_id += 1;
+            }
+            data.add_name_only_batch_async(&db_name, db_idx + 1, 1, entries.clone())
+                .await;
+            data.add_db(
+                1,
+                DBInfo {
+                    id: db_idx + 1,
+                    name: db_name.clone(),
+                    ..Default::default()
+                },
+            );
+            all.push((db_name, db_idx + 1, entries));
+        }
+
+        let mut is_v1 = new_info_schema_v2(None, None, Arc::clone(&data));
+        Arc::make_mut(&mut is_v1.misc).schema_meta_version = 1;
+        let is_v1 = Arc::new(is_v1);
+        let base: Vec<Vec<(i64, String)>> = (0..3)
+            .map(|d| {
+                is_v1
+                    .schema_simple_table_infos(&ci(&format!("asyncdb_{d}")))
+                    .unwrap()
+                    .into_iter()
+                    .map(|t| (t.id, t.name.o))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(base[0].len(), 600);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let is_v1 = Arc::clone(&is_v1);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let mut iters = 0u64;
+                while !done.load(Ordering::Relaxed) {
+                    for (d, expected) in base.iter().enumerate() {
+                        let got: Vec<(i64, String)> = is_v1
+                            .schema_simple_table_infos(&ci(&format!("asyncdb_{d}")))
+                            .unwrap()
+                            .into_iter()
+                            .map(|t| (t.id, t.name.o))
+                            .collect();
+                        assert_eq!(&got, expected, "v1 listing changed during async reload");
+                        for (id, name) in expected.iter().step_by(53) {
+                            let it = is_v1
+                                .search_table_item_by_name(
+                                    &format!("asyncdb_{d}"),
+                                    &name.to_lowercase(),
+                                )
+                                .expect("by name vanished during async reload");
+                            assert_eq!(it.table_id, *id);
+                            assert!(is_v1.table_item_by_id(*id).is_some());
+                        }
+                    }
+                    iters += 1;
+                }
+                iters
+            })
+        };
+
+        for v in 2..16i64 {
+            data.reset_before_full_load_async(v).await;
+            for (db_name, db_id, entries) in &all {
+                data.add_name_only_batch_async(db_name, *db_id, v, entries.clone())
+                    .await;
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        let iters = reader.join().expect("async reload reader panicked");
+        assert!(iters > 0);
+    }
+
+    /// Regression test for #1442 review nit #2: `db_interner` must not grow unboundedly across
+    /// database drop/recreate or case-rename churn; dead `Weak<InternedDb>` entries and empty
+    /// buckets are pruned during `gc_old_version` and per-bucket `intern_db` inserts.
+    #[test]
+    fn s5_db_interner_reclaims_dropped_and_renamed_dbs() {
+        let data = new_data();
+
+        // 1. Recreate the same DB name with 50 distinct db_ids + alternating case spellings.
+        for i in 1..=50i64 {
+            let db_name = if i % 2 == 0 {
+                ci("ChurnDB")
+            } else {
+                ci("churndb")
+            };
+            data.add_name_only_batch(&db_name, i, i, vec![("t1".to_owned(), 1000 + i)]);
+        }
+        // GC up to version 50 removes versions 1..=49 and prunes all 49 dead InternedDb entries.
+        let (deleted, remaining) = data.gc_old_version(50);
+        assert_eq!(deleted, 49);
+        assert_eq!(remaining, 1);
+        {
+            let guard = data.db_interner.read();
+            assert_eq!(guard.len(), 1);
+            let bucket = guard.get("churndb").expect("surviving db bucket");
+            assert_eq!(bucket.len(), 1);
+            let live = bucket[0].upgrade().expect("latest InternedDb still live");
+            assert_eq!(live.id, 50);
+            assert_eq!(live.name.o, "ChurnDB");
+        }
+
+        // 2. Distinct transient DB names whose Arc<InternedDb> drops immediately once unreferenced
+        // must have their empty buckets removed from `db_interner` by `gc_old_version`.
+        for i in 0..200i64 {
+            let _ephemeral = data.intern_db(5000 + i, &ci(&format!("temp_db_{i}")));
+        }
+        assert_eq!(data.db_interner.read().len(), 201);
+        let _ = data.gc_old_version(50);
+        assert_eq!(
+            data.db_interner.read().len(),
+            1,
+            "empty db_interner buckets must be pruned on GC"
+        );
     }
 }
