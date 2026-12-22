@@ -71,6 +71,11 @@ pub trait SessionCtx: Send {
     /// `CommitTxn(ctx)`.
     // glue: interface method sessionctx.Context.CommitTxn
     fn commit_txn(&mut self) -> BoxFuture<'_, Result<(), Error>>;
+    /// Active `TRACE` span handle (`None` outside `TRACE`, D14.3).
+    // glue: D14.3 TRACE span accessor for isolation.newOracleFuture
+    fn trace_span(&self) -> Option<tidb_execdetails::tracing::util::SpanHandle> {
+        None
+    }
     /// `GetDomainInfoSchema()`.
     // glue: interface method sessionctx.Context.GetDomainInfoSchema
     fn get_domain_info_schema(&self) -> InfoSchemaRef;

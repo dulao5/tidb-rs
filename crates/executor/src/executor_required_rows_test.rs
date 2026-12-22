@@ -315,6 +315,7 @@ pub(crate) fn build_limit_exec(
         child_result: None,
         column_idxs_used_by_child: None,
         column_swap_helper: None,
+        trace_span: None,
     })
 }
 

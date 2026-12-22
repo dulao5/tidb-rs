@@ -10661,16 +10661,126 @@ fn trace_plan_end_to_end_errors_d143_guards_and_super_read_only() {
         "{err_fmt}"
     );
 
-    // 4. Deferred runtime TRACE variants return blocked-by:D14.3 before Open (until TR-4).
-    for deferred_sql in [
-        "TRACE SELECT 1",
-        "TRACE FORMAT = 'json' SELECT 1",
-        "TRACE FORMAT = 'log' SELECT 1",
-    ] {
-        let err = block_on(s.execute_stmt(parse(deferred_sql), deferred_sql))
+    // 4. Runtime TRACE [FORMAT='row'|'json'|'log'] executes and returns spans (D14.3 TR-4).
+    {
+        // 4a-row: TRACE SELECT 1
+        let mut rs = block_on(s.execute_stmt(parse("TRACE SELECT 1"), "TRACE SELECT 1"))
+            .unwrap()
+            .expect("TRACE SELECT 1 rows");
+        let mut chk = rs.new_chunk().unwrap();
+        let mut ops = Vec::new();
+        loop {
+            block_on(rs.next(&mut s, &mut chk)).unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for r in 0..chk.num_rows() {
+                let row = chk.get_row(r);
+                ops.push(String::from_utf8_lossy(row.get_string(0)).into_owned());
+                let start_ts = String::from_utf8_lossy(row.get_string(1));
+                assert_eq!(start_ts.len(), 15, "unexpected startTS format: {start_ts}");
+                assert!(!row.get_string(2).is_empty(), "duration must be non-empty");
+            }
+        }
+        block_on(rs.close(&mut s)).unwrap();
+        assert!(ops.first().is_some_and(|op| op == "trace"), "ops={ops:?}");
+        for expected in [
+            "session.ExecuteStmt",
+            "executor.Compile",
+            "planner.Preprocess",
+            "planner.Optimize",
+            "session.runStmt",
+            "*executor.ProjectionExec.Next",
+        ] {
+            assert!(
+                ops.iter().any(|op| op.ends_with(expected)),
+                "missing span {expected} in {ops:?}"
+            );
+        }
+
+        // 4a-json: TRACE FORMAT = 'json' SELECT 1
+        let mut rs = block_on(s.execute_stmt(
+            parse("TRACE FORMAT = 'json' SELECT 1"),
+            "TRACE FORMAT = 'json' SELECT 1",
+        ))
+        .unwrap()
+        .expect("TRACE FORMAT='json' rows");
+        let mut chk = rs.new_chunk().unwrap();
+        let mut json_buf = Vec::new();
+        loop {
+            block_on(rs.next(&mut s, &mut chk)).unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for r in 0..chk.num_rows() {
+                json_buf.extend_from_slice(chk.get_row(r).get_string(0));
+            }
+        }
+        block_on(rs.close(&mut s)).unwrap();
+        let trace_json: serde_json::Value =
+            serde_json::from_slice(&json_buf).expect("valid appdash JSON");
+        let roots = trace_json.as_array().expect("top-level JSON array");
+        assert_eq!(roots.len(), 1);
+
+        // 4a-log: TRACE FORMAT = 'log' SELECT 1 (sorted by time via SortExec, which requires a tokio runtime)
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut rs = rt
+            .block_on(s.execute_stmt(
+                parse("TRACE FORMAT = 'log' SELECT 1"),
+                "TRACE FORMAT = 'log' SELECT 1",
+            ))
+            .unwrap()
+            .expect("TRACE FORMAT='log' rows");
+        let mut chk = rs.new_chunk().unwrap();
+        let mut log_events = Vec::new();
+        let mut prev_ts = None;
+        loop {
+            rt.block_on(rs.next(&mut s, &mut chk)).unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for r in 0..chk.num_rows() {
+                let row = chk.get_row(r);
+                let ts = String::from_utf8_lossy(&row.get_time(0).string()).into_owned();
+                if let Some(prev) = &prev_ts {
+                    assert!(prev <= &ts, "log timestamps not sorted: {prev} > {ts}");
+                }
+                prev_ts = Some(ts);
+                log_events.push(String::from_utf8_lossy(row.get_string(1)).into_owned());
+            }
+        }
+        rt.block_on(rs.close(&mut s)).unwrap();
+        assert!(
+            log_events.iter().any(|e| e == "--- start span trace ----"),
+            "log_events={log_events:?}"
+        );
+        assert!(
+            log_events
+                .iter()
+                .any(|e| e == "execute done, ReturnRow: 1, ModifyRow: 0"),
+            "log_events={log_events:?}"
+        );
+        assert!(
+            log_events
+                .iter()
+                .any(|e| e == "execute done, modify row: 0"),
+            "log_events={log_events:?}"
+        );
+        assert!(s.vars().stmt_ctx().warning_count() == 0);
+
+        // 4a-blocked: blocked inner statement propagates cleanly without leaking trace state
+        let blocked_sql = "TRACE INSERT INTO sbtest1 VALUES (1, 1, 'a', 'b')";
+        let err = block_on(s.execute_stmt(parse(blocked_sql), blocked_sql))
             .err()
-            .expect(deferred_sql);
-        assert_eq!(blocked(&err), Some("D14.3"), "{deferred_sql}: {err}");
+            .expect("blocked inner DML must propagate");
+        assert!(
+            blocked(&err).is_some(),
+            "expected blocked error, got: {err}"
+        );
+        assert!(!s.vars().in_restricted_sql);
     }
 
     // 4a. TRACE PLAN TARGET = 'debug' returns Go-compatible optimizer debug trace JSON

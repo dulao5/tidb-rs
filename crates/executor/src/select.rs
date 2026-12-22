@@ -175,7 +175,8 @@ pub struct LimitExec {
     /// columnIdxsUsedByChild keep column indexes of child executor used for inline projection
     pub(crate) column_idxs_used_by_child: Option<Vec<usize>>,
     pub(crate) column_swap_helper: Option<ColumnSwapHelper>,
-    // Go's `span` (opentracing) is not kept: tidb-rs has no opentracing spans.
+    /// Captured `TRACE` span handle from `Open` for slow `Close > 1ms` (`limitExec.Close`).
+    pub(crate) trace_span: Option<tidb_execdetails::tracing::util::SpanHandle>,
 }
 
 #[async_trait]
@@ -215,8 +216,9 @@ impl Executor for LimitExec {
     }
 
     /// Open implements the Executor Open interface.
-    // go: LimitExec.Open L2 (no opentracing span)
+    // go: LimitExec.Open L1
     async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        self.trace_span = ctx.trace_span.clone();
         self.base.base.open(ctx).await?;
         self.child_result = Some(exec::try_new_cache_chunk(
             self.base.base.meta.children(0).as_ref(),
@@ -227,9 +229,10 @@ impl Executor for LimitExec {
     }
 
     /// Close implements the Executor Close interface.
-    // go: LimitExec.Close L2 (no opentracing span: only the log)
+    // go: LimitExec.Close L1
     async fn close(&mut self) -> Result<(), Error> {
         let start = Instant::now();
+        let start_sys = std::time::SystemTime::now();
 
         self.child_result = None;
         let err = self.base.base.close().await;
@@ -240,6 +243,12 @@ impl Executor for LimitExec {
                 "limit executor close takes a long time",
                 "elapsed" => elapsed,
             );
+            if let Some(span) = self.trace_span.take() {
+                let child = span.start_child_at("limitExec.Close", start_sys);
+                child.finish();
+            }
+        } else {
+            self.trace_span = None;
         }
         err
     }
@@ -1179,6 +1188,13 @@ pub async fn eval_subquery_first_row(
     }
 
     let begin = Instant::now();
+    let trace_region = tidb_execdetails::tracing::util::start_region(
+        sctx.trace_span().as_ref(),
+        "executor.EvalSubQuery",
+    );
+    let prev_trace_span = trace_region
+        .span_cloned()
+        .map(|span| sctx.set_trace_span(Some(span)));
     let res = {
         let mut b = crate::builder::new_executor_builder(
             sctx,
@@ -1196,6 +1212,7 @@ pub async fn eval_subquery_first_row(
             );
             exec_ctx.pool = sctx.exec_pool();
             exec_ctx.kv_exec_details = sctx.kv_exec_details_handle();
+            exec_ctx.trace_span = sctx.trace_span();
             let row_res = match exec::open(&exec_ctx, executor.as_mut()).await {
                 Err(err) => Err(err),
                 Ok(()) => {
@@ -1226,6 +1243,10 @@ pub async fn eval_subquery_first_row(
             Err(tidb_base::errors::new("executor builder returned nil"))
         }
     };
+    if let Some(prev) = prev_trace_span {
+        sctx.set_trace_span(prev);
+    }
+    drop(trace_region);
 
     if !matches!(&res, Err(e) if is_subquery_needs_read_ts(e)) {
         let vars = sctx.get_session_vars_mut();

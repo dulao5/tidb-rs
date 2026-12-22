@@ -338,6 +338,18 @@ fn get_plan_from_non_prepared_plan_cache(
 /// error 1105, port-block rules); the session keeps no `PointPlanKey` value (multi-statement
 /// point plans are not routed to the new stack); global SQL bindings from `mysql.bind_info`
 /// are matched and applied in `optimize_stmt_plan` (`#832`).
+// glue: drop guard recording planner.Optimize on exit, matching Go pkg/planner/optimize.go:139-140
+struct OptimizeExitTraceGuard(Option<tidb_execdetails::tracing::util::SpanHandle>);
+
+impl Drop for OptimizeExitTraceGuard {
+    // glue: Go defer func() { tracing.StartRegion(ctx, "planner.Optimize").End() }()
+    fn drop(&mut self) {
+        if let Some(span) = &self.0 {
+            let _ = span.start_region("planner.Optimize");
+        }
+    }
+}
+
 // go: Optimize L2 (panics: the router's recovery; global SQL bindings applied, session bindings stay on Go)
 pub fn optimize_stmt(
     ctx: &mut PlanCtx<'_>,
@@ -345,6 +357,7 @@ pub fn optimize_stmt(
     is: &dyn InfoSchemaLookup,
     domain_is: Option<&dyn InfoSchemaLookup>,
 ) -> Result<(OptimizedPlan, NameSlice), Error> {
+    let _exit_trace = OptimizeExitTraceGuard(ctx.trace_span.clone());
     optimize_stmt_with_binding(ctx, node, is, domain_is, true)
 }
 

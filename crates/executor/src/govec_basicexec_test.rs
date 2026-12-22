@@ -314,6 +314,7 @@ fn adjust_required_rows(a: &[Value]) -> Value {
         child_result: None,
         column_idxs_used_by_child: None,
         column_swap_helper: None,
+        trace_span: None,
     };
     let mut chk = exec::new_first_chunk(&e);
     chk.set_required_rows(required as isize, max as usize);

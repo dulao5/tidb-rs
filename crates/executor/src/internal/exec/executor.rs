@@ -818,8 +818,19 @@ pub async fn open(ctx: &ExecCtx, e: &mut dyn Executor) -> Result<(), Error> {
 }
 
 /// Next is a wrapper function on e.Next(), it handles some common codes.
-// go: Next L2 (panics are caught at the task boundary, M-PANIC; no tracing region)
+// go: Next L2 (panics are caught at the task boundary, M-PANIC)
 pub async fn next(ctx: &ExecCtx, e: &mut dyn Executor, req: &mut Chunk) -> Result<(), Error> {
+    let _trace_region = ctx
+        .trace_span
+        .as_ref()
+        .map(|s| s.start_region(format!("{}.Next", e.go_type_name())));
+    let next_ctx;
+    let ctx = if let Some(span) = _trace_region.as_ref().and_then(|r| r.span_cloned()) {
+        next_ctx = ctx.with_trace_span(Some(span));
+        &next_ctx
+    } else {
+        ctx
+    };
     let start = e.runtime_stats().map(|_| Instant::now());
 
     let result = async {

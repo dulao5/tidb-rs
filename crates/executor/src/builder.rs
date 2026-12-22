@@ -2272,28 +2272,62 @@ impl ExecutorBuilder {
         ))
     }
 
-    /// Builds a [`TraceExec`](crate::trace::TraceExec) for `TRACE PLAN` (`pkg/executor/builder.go:1315`).
+    /// Builds a [`TraceExec`](crate::trace::TraceExec) for `TRACE` and `TRACE PLAN`
+    /// (`pkg/executor/builder.go:1315`).
     ///
-    /// Runtime `TRACE [FORMAT='row'|'json'|'log']` returns `blocked-by:D14.3` here (before
-    /// `Executor::open`) until TR-4. For `TRACE PLAN` (default, `TARGET='estimation'`, and
-    /// `TARGET='debug'`), inner `OptimizeAstNode` runs here while `SessionContext` is available so
-    /// any inner `Blocked` or SQL error surfaces before `Open` without leaving an orphan zip file.
-    // go: executorBuilder.buildTrace L2 (runtime TRACE returns blocked-by:D14.3 before Open until TR-4; inner OptimizeAstNode preflighted here under N2)
+    /// Runtime `TRACE [FORMAT='row'|'json'|'log']` consumes spans collected by `Session::run_stmt`
+    /// (wrapping `FORMAT='log'` in a `SortExec` on column 0). For `TRACE PLAN` (default,
+    /// `TARGET='estimation'`, and `TARGET='debug'`), inner `OptimizeAstNode` runs here while
+    /// `SessionContext` is available so any inner `Blocked` or SQL error surfaces before `Open`
+    /// without leaving an orphan zip file.
+    // go: executorBuilder.buildTrace L2 (runtime TRACE consumes spans collected in Session::run_stmt; TRACE PLAN inner OptimizeAstNode runs here under N2)
     fn build_trace(
         &mut self,
         sctx: &mut dyn SessionContext,
         v: &tidb_planner::core::common_plans::Trace,
     ) -> Option<Box<dyn Executor>> {
         use tidb_planner::core::planbuilder::{
-            TRACE_PLAN_TARGET_DEBUG, TRACE_PLAN_TARGET_ESTIMATION,
+            TRACE_FORMAT_JSON, TRACE_FORMAT_LOG, TRACE_PLAN_TARGET_DEBUG,
+            TRACE_PLAN_TARGET_ESTIMATION,
         };
         use tidb_planner::core::resolve::{new_node_w, new_node_w_with_ctx};
 
         if !v.optimizer_trace {
-            self.err = Some(crate::trace::trace_deferred_to_d143(
-                "runtime TRACE [FORMAT='row'|'json'|'log']",
-            ));
-            return None;
+            let Some(spans) = v.runtime_trace.lock().take() else {
+                self.err = Some(tidb_base::errors::new("runtime trace spans not collected"));
+                return None;
+            };
+            let payload = match v.format.as_str() {
+                TRACE_FORMAT_JSON => crate::trace::TracePayload::RuntimeJson(spans),
+                TRACE_FORMAT_LOG => crate::trace::TracePayload::RuntimeLog(spans),
+                _ => crate::trace::TracePayload::RuntimeRow(spans),
+            };
+            let killer = sctx.sql_killer();
+            let base = new_base_executor_v2(
+                sctx.get_session_vars(),
+                &killer,
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            );
+            let trace_exec: Box<dyn Executor> =
+                Box::new(crate::trace::TraceExec::new(base, payload));
+            if v.format == TRACE_FORMAT_LOG {
+                let by_items = [ByItems {
+                    expr: Arc::new(tidb_expression::Expr::Column(tidb_expression::Column {
+                        index: 0,
+                        ret_type: Arc::new(tidb_types::field_type::new_field_type(
+                            tidb_base::mysql::TypeTimestamp,
+                        )),
+                        ..tidb_expression::Column::default()
+                    })),
+                    desc: false,
+                }];
+                let sort_exec =
+                    new_sort_exec_of(sctx, v.schema(), v.id(), Some(trace_exec), &by_items);
+                return Some(Box::new(sort_exec));
+            }
+            return Some(trace_exec);
         }
         let Some(mut inner_stmt) = v.stmt_node.lock().take() else {
             self.err = Some(tidb_base::errors::new("Trace plan missing inner stmtNode"));
@@ -2562,6 +2596,7 @@ impl ExecutorBuilder {
             child_result: None,
             column_idxs_used_by_child: None,
             column_swap_helper: None,
+            trace_span: None,
         };
 
         let child_schema = v.children()[0].schema();

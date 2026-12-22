@@ -76,6 +76,9 @@ fn preprocess(
     if let Some(pm) = plan_ctx.privilege_manager {
         opts.push(tidb_planner::core::preprocess::with_privilege_manager(pm));
     }
+    if let Some(span) = sctx.trace_span() {
+        opts.push(tidb_planner::core::preprocess::with_trace_span(Some(span)));
+    }
     let (ret, res) =
         tidb_planner::core::preprocess::preprocess(sctx.get_session_vars_mut(), node_w, opts);
     sctx.set_readonly_user_var_map(ret.readonly_user_vars);
@@ -121,7 +124,9 @@ fn planner_optimize(
     if stmt_may_eval_subquery(node_w) {
         parts.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&parts);
     }
+    let trace_span = sctx.trace_span();
     let mut ctx = parts.plan_ctx(sctx.get_session_vars_mut());
+    ctx.trace_span = trace_span;
     let (p, names) = optimize_stmt(&mut ctx, node_w, is.as_ref(), domain_is.map(|d| d.as_ref()))?;
     Ok((p, names))
 }
@@ -371,7 +376,18 @@ impl Compiler {
         raw_span_bytes: &[u8],
         client_enc: tidb_parser::gocharset::encoding::Encoding,
     ) -> Result<ExecStmt, (Option<ast::Stmt>, Error)> {
+        let trace_region = tidb_execdetails::tracing::util::start_region(
+            sctx.trace_span().as_ref(),
+            "executor.Compile",
+        );
+        let prev_trace_span = trace_region
+            .span_cloned()
+            .map(|span| sctx.set_trace_span(Some(span)));
         let res = self.compile_inner(sctx, stmt_node, text, raw_span_bytes, client_enc);
+        if let Some(prev) = prev_trace_span {
+            sctx.set_trace_span(prev);
+        }
+        drop(trace_region);
         if let Err((_, err)) = &res
             && tidb_memory::sqlkiller::is_runtime_kill_or_oom_error(err)
         {

@@ -136,6 +136,12 @@ pub fn with_privilege_manager(pm: tidb_privilege::PrivilegeManagerRef) -> Prepro
     Box::new(move |p| p.privilege_manager = Some(pm))
 }
 
+/// Active `TRACE` span handle (`None` outside `TRACE`) for recording `planner.Preprocess` (D14.3).
+// glue: D14.3 TRACE span propagation into planner.Preprocess
+pub fn with_trace_span(span: Option<tidb_execdetails::tracing::util::SpanHandle>) -> PreprocessOpt {
+    Box::new(move |p| p.trace_span = span)
+}
+
 /// TryAddExtraLimit trys to add an extra limit for SELECT or UNION statement when sql_select_limit is set.
 ///
 /// Go returns a shallow copy of the statement with `Limit` set; the statement is changed in
@@ -205,10 +211,13 @@ pub fn preprocess(
         domain_info_schema: None,
         domain_accessor: None,
         privilege_manager: None,
+        trace_span: None,
     };
     for opt_fn in preprocess_opt {
         opt_fn(&mut v);
     }
+    let _trace_region =
+        tidb_execdetails::tracing::util::start_region(v.trace_span.as_ref(), "planner.Preprocess");
     // PreprocessorReturn must be non-nil before preprocessing
     if v.ret.is_none() {
         v.ret = Some(PreprocessorReturn::default());
@@ -389,6 +398,8 @@ pub struct Preprocessor<'a> {
     domain_accessor: Option<Arc<dyn tidb_sessionctx::context::DomainAccessor>>,
     /// The session's privilege manager ([`with_privilege_manager`]).
     privilege_manager: Option<tidb_privilege::PrivilegeManagerRef>,
+    /// Active `TRACE` span handle ([`with_trace_span`], D14.3).
+    trace_span: Option<tidb_execdetails::tracing::util::SpanHandle>,
 }
 
 /// A node the walker hands to `Enter` / `Leave` (Go: `ast.Node`).

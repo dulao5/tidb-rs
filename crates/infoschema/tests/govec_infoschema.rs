@@ -193,7 +193,7 @@ async fn queries(is: &InfoSchemaV2) -> Value {
             .map(|t| json!([t.id, t.name.o]))
             .collect();
         simple.push(list(s));
-        let (ts, err) = match is.schema_table_infos(ctx, &cn).await {
+        let (ts, err) = match is.schema_table_infos(ctx.clone(), &cn).await {
             Ok(t) => (t.unwrap_or_default(), None),
             Err(e) => (vec![], Some(e)),
         };
@@ -241,7 +241,7 @@ async fn queries(is: &InfoSchemaV2) -> Value {
     q.insert("bundles".into(), list(bundles));
     let mut tbls = vec![];
     for id in 1..=MAX_PROBE_ID {
-        if let Some(t) = is.table_by_id(ctx, id).await {
+        if let Some(t) = is.table_by_id(ctx.clone(), id).await {
             let ti = is.table_info_by_id(id).await;
             tbls.push(json!([
                 id,
@@ -252,9 +252,9 @@ async fn queries(is: &InfoSchemaV2) -> Value {
     }
     q.insert("tbyid".into(), list(tbls));
     let mut refill = vec![];
-    let rctx = with_refill_option(ctx, true);
+    let rctx = with_refill_option(ctx.clone(), true);
     for id in (1..=MAX_PROBE_ID).step_by(3) {
-        if let Some(t) = is.table_by_id(rctx, id).await {
+        if let Some(t) = is.table_by_id(rctx.clone(), id).await {
             let (ti, db, def) = is.find_table_info_by_partition_id(id).await;
             refill.push(json!([
                 id,
@@ -270,7 +270,7 @@ async fn queries(is: &InfoSchemaV2) -> Value {
     for n in PROBE_NAMES {
         for tn in PROBE_TABLES {
             let (cn, ct) = (CIStr::new(n), CIStr::new(tn));
-            let r = is.table_by_name(ctx, &cn, &ct).await;
+            let r = is.table_by_name(ctx.clone(), &cn, &ct).await;
             let (to, auto_inc) = match &r {
                 Ok(t) => {
                     let (has, col) = has_auto_increment_column(t.meta());

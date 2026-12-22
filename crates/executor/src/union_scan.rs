@@ -80,6 +80,17 @@ impl UnionScanExec {
     /// Open implements the Executor Open interface (`union_scan.go:75`).
     // go: UnionScanExec.Open L1 [M-GOCTX]
     pub async fn open_impl(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        let _trace_region = tidb_execdetails::tracing::util::start_region(
+            ctx.trace_span.as_ref(),
+            "UnionScanExec.Open",
+        );
+        let open_ctx;
+        let ctx = if let Some(span) = _trace_region.span_cloned() {
+            open_ctx = ctx.with_trace_span(Some(span));
+            &open_ctx
+        } else {
+            ctx
+        };
         self.base.base.open(ctx).await?;
         self.open_self(ctx)
     }
@@ -125,17 +136,47 @@ impl UnionScanExec {
         let any = reader
             .as_any()
             .ok_or_else(|| tidb_base::errors::new("unexpected union scan child executor"))?;
+        let trace_span = _ctx.trace_span.as_ref();
         let iter = if let Some(tr) = any.downcast_ref::<TableReaderExecutor>() {
             let kv_ranges = tr
                 .kv_ranges
                 .iter()
                 .flat_map(|part| part.iter().cloned())
                 .collect();
-            build_mem_table_reader(self, kv_ranges).get_mem_rows_iter(eval_ctx.as_ref())?
+            let reader = {
+                let _r = tidb_execdetails::tracing::util::start_region(
+                    trace_span,
+                    "buildMemTableReader",
+                );
+                build_mem_table_reader(self, kv_ranges)
+            };
+            let _r = tidb_execdetails::tracing::util::start_region(
+                trace_span,
+                "memTableReader.getMemRows",
+            );
+            reader.get_mem_rows_iter(eval_ctx.as_ref())?
         } else if let Some(ir) = any.downcast_ref::<IndexReaderExecutor>() {
-            build_mem_index_reader(self, ir).get_mem_rows_iter(eval_ctx.as_ref())?
+            let reader = {
+                let _r = tidb_execdetails::tracing::util::start_region(
+                    trace_span,
+                    "buildMemIndexReader",
+                );
+                build_mem_index_reader(self, ir)
+            };
+            let _r = tidb_execdetails::tracing::util::start_region(
+                trace_span,
+                "memIndexReader.getMemRows",
+            );
+            reader.get_mem_rows_iter(eval_ctx.as_ref())?
         } else if let Some(il) = any.downcast_ref::<IndexLookUpExecutor>() {
-            build_mem_index_look_up_reader(self, il).get_mem_rows_iter(eval_ctx.as_ref())?
+            let reader = {
+                let _r = tidb_execdetails::tracing::util::start_region(
+                    trace_span,
+                    "buildMemIndexLookUpReader",
+                );
+                build_mem_index_look_up_reader(self, il)
+            };
+            reader.get_mem_rows_iter(eval_ctx.as_ref())?
         } else if any.downcast_ref::<IndexMergeReaderExecutor>().is_some() {
             // Go's buildUnionScanFromReader does not call handleCachedTable for IndexMerge,
             // so cache_table is always None for IndexMergeReaderExecutor.
