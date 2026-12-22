@@ -180,6 +180,11 @@ pub struct LimitExec {
 
 #[async_trait]
 impl Executor for LimitExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.LimitExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base.base
@@ -343,6 +348,11 @@ pub struct TableDualExec {
 
 #[async_trait]
 impl Executor for TableDualExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.TableDualExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
@@ -431,6 +441,11 @@ pub struct SelectionExec {
 
 #[async_trait]
 impl Executor for SelectionExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.SelectionExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
@@ -649,6 +664,11 @@ pub fn new_max_one_row_exec(base: BaseExecutorV2) -> MaxOneRowExec {
 
 #[async_trait]
 impl Executor for MaxOneRowExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.MaxOneRowExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base

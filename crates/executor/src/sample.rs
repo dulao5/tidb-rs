@@ -187,6 +187,11 @@ pub struct TableSampleExecutor {
 
 #[async_trait]
 impl Executor for TableSampleExecutor {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.TableSampleExecutor"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base.base

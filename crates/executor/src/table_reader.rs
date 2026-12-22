@@ -767,6 +767,11 @@ pub fn build_virtual_column_info(
 
 #[async_trait]
 impl Executor for TableReaderExecutor {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.TableReaderExecutor"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base

@@ -123,6 +123,11 @@ fn source(sctx: &MockSession, n: i64, fault: Fault) -> (Box<dyn Executor>, Arc<P
 
 #[async_trait]
 impl Executor for Source {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*test.Source"
+    }
+
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }

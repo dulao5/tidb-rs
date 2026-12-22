@@ -71,6 +71,11 @@ impl Drop for BatchSource {
 
 #[async_trait]
 impl Executor for BatchSource {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*test.BatchSource"
+    }
+
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }

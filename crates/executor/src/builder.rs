@@ -9015,6 +9015,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Executor for StaticStringRowsExec {
+        // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+        fn go_type_name(&self) -> &'static str {
+            "*test.StaticStringRowsExec"
+        }
+
         fn base(&self) -> &crate::internal::exec::executor::BaseExecutorV2 {
             &self.base
         }
@@ -9049,6 +9054,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Executor for StaticIntRowsExec {
+        // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+        fn go_type_name(&self) -> &'static str {
+            "*test.StaticIntRowsExec"
+        }
+
         fn base(&self) -> &crate::internal::exec::executor::BaseExecutorV2 {
             &self.base
         }

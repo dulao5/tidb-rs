@@ -479,6 +479,11 @@ impl PipelinedWindowExec {
 
 #[async_trait]
 impl Executor for PipelinedWindowExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.PipelinedWindowExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base.base

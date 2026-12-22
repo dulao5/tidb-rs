@@ -56,6 +56,11 @@ pub trait Executor: Send {
     /// The embedded `BaseExecutorV2` (`M-SELF`).
     // glue: M-SELF (Go struct embedding)
     fn base_mut(&mut self) -> &mut BaseExecutorV2;
+    /// Go's `reflect.TypeOf(e).String()` (e.g. `"*executor.TableReaderExecutor"`,
+    /// `"*aggregate.HashAggExec"`), used by runtime `TRACE` (`internal/exec/executor.go:452`)
+    /// to name `<GoExecType>.Next` spans without a default empty fallback.
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name (D14.3 TR-4)
+    fn go_type_name(&self) -> &'static str;
 
     // glue: Go interface method Executor.NewChunk
     fn new_chunk(&self) -> Chunk {

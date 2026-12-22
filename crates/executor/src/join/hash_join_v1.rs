@@ -1197,6 +1197,11 @@ async fn handle_unmatched_rows_from_hash_table(
 
 #[async_trait]
 impl Executor for HashJoinV1Exec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*join.HashJoinV1Exec"
+    }
+
     // glue: M-SELF (Go struct embedding)
     fn base(&self) -> &BaseExecutorV2 {
         &self.base.base

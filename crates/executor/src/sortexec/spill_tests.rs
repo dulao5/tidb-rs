@@ -37,6 +37,11 @@ struct VecChunkSource {
 
 #[async_trait::async_trait]
 impl Executor for VecChunkSource {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*test.VecChunkSource"
+    }
+
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
     }
@@ -903,6 +908,11 @@ async fn sp5a_followup_2_close_continues_cleanup_after_first_error() {
 
     #[async_trait::async_trait]
     impl Executor for TrackCloseChild {
+        // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+        fn go_type_name(&self) -> &'static str {
+            "*test.TrackCloseChild"
+        }
+
         fn base(&self) -> &BaseExecutorV2 {
             &self.base
         }

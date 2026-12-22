@@ -1235,6 +1235,11 @@ fn panic_value_string(r: &(dyn Any + Send)) -> String {
 
 #[async_trait]
 impl Executor for IndexNestedLoopHashJoin {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*join.IndexNestedLoopHashJoin"
+    }
+
     // glue: M-SELF (Go struct embedding)
     fn base(&self) -> &BaseExecutorV2 {
         &self.lookup.base.base

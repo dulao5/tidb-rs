@@ -298,6 +298,11 @@ impl UnionScanExec {
 
 #[async_trait::async_trait]
 impl Executor for UnionScanExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.UnionScanExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base.base

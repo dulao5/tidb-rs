@@ -3746,6 +3746,11 @@ fn default_runtime_schema_only_widens_varchar_flen_without_replacing_metadata() 
 
     #[async_trait]
     impl Executor for DummyExec {
+        // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+        fn go_type_name(&self) -> &'static str {
+            "*test.DummyExec"
+        }
+
         fn base(&self) -> &BaseExecutorV2 {
             &self.base
         }
@@ -3785,6 +3790,11 @@ fn default_runtime_schema_only_widens_varchar_flen_without_replacing_metadata() 
 
     #[async_trait]
     impl Executor for PassThroughExec {
+        // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+        fn go_type_name(&self) -> &'static str {
+            "*test.PassThroughExec"
+        }
+
         fn base(&self) -> &BaseExecutorV2 {
             &self.base
         }

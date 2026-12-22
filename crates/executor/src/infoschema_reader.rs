@@ -4662,6 +4662,11 @@ impl DDLJobsReaderExec {
 
 #[async_trait]
 impl crate::internal::exec::executor::Executor for DDLJobsReaderExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.DDLJobsReaderExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &crate::internal::exec::executor::BaseExecutorV2 {
         &self.base

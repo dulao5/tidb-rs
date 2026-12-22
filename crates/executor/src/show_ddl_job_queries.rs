@@ -99,6 +99,11 @@ impl ShowDDLJobQueriesExec {
 
 #[async_trait]
 impl Executor for ShowDDLJobQueriesExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.ShowDDLJobQueriesExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
@@ -181,6 +186,11 @@ impl ShowDDLJobQueriesWithRangeExec {
 
 #[async_trait]
 impl Executor for ShowDDLJobQueriesWithRangeExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.ShowDDLJobQueriesWithRangeExec"
+    }
+
     // glue: M-SELF
     fn base(&self) -> &BaseExecutorV2 {
         &self.base
