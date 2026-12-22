@@ -20,10 +20,17 @@ struct GlobalConfigGuard {
 
 impl GlobalConfigGuard {
     fn persistent(enable: bool) -> Self {
+        Self::persistent_with_file(enable, None)
+    }
+
+    fn persistent_with_file(enable: bool, filename: Option<&str>) -> Self {
         let lock = crate::stmtsummary::OPTS_LOCK.lock();
         let prev_cfg = Arc::clone(&get_global_config());
         let mut next = (*prev_cfg).clone();
         next.instance.stmt_summary_enable_persistent = enable;
+        if let Some(f) = filename {
+            next.instance.stmt_summary_filename = f.to_owned();
+        }
         store_global_config(Arc::new(next));
         Self {
             _lock: lock,
@@ -565,4 +572,121 @@ fn clear_internal_leaving_only_evicted_skips_persist_on_flush_and_rotate() {
         "flush must not persist when LRU is empty even if evicted.count() > 0"
     );
     assert_eq!(storage.sync_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_lookup_digest_texts_disk_only_history() {
+    let dir = std::env::temp_dir().join(format!(
+        "tidb-rs-v2-lookup-disk-only-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct DirCleanup(std::path::PathBuf);
+    impl Drop for DirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _dir_cleanup = DirCleanup(dir.clone());
+
+    let log_path = dir.join("tidb-statements.log");
+    let log_path_str = log_path.to_string_lossy().into_owned();
+    let _cfg_guard = GlobalConfigGuard::persistent_with_file(true, Some(&log_path_str));
+
+    // Pre-write rotated disk history files containing digests that are absent from the
+    // current in-memory window.
+    std::fs::write(
+        &log_path,
+        "{\"begin\":1700000000,\"end\":1700000005,\"digest\":\"disk-only-digest\",\"normalized_sql\":\"select `v` as `gomark` from `d1433` . `t` where `id` = ?\",\"exec_count\":1,\"auth_users\":{\"root\":{}}}\n",
+    )
+    .unwrap();
+    let older_path = dir.join("tidb-statements-2023-11-14T22-10-00.000.log");
+    std::fs::write(
+        &older_path,
+        "{\"begin\":1699999000,\"end\":1699999005,\"digest\":\"older-disk-digest\",\"normalized_sql\":\"select `older` from `t`\",\"exec_count\":1,\"auth_users\":{\"root\":{}}}\n",
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let cfg = StmtLogConfig {
+        filename: log_path_str,
+        file_max_size: 16,
+        file_max_days: 0,
+        file_max_backups: 0,
+    };
+    setup_on(rt.handle(), &cfg).unwrap();
+
+    // Add ONLY `mem-digest` to the current memory window; `disk-only-digest` and
+    // `older-disk-digest` exist solely on disk.
+    let sc = new_test_stmt_ctx();
+    let mut mem_info = generate_stmt_exec_info_for_test("mem-digest", &sc);
+    mem_info.normalized_sql = "select `mem` from `t`".to_owned();
+    add(&mem_info);
+
+    let mut lookup = HashMap::from([
+        ("mem-digest".to_owned(), String::new()),
+        ("disk-only-digest".to_owned(), String::new()),
+        ("older-disk-digest".to_owned(), String::new()),
+        ("absent-digest".to_owned(), String::new()),
+    ]);
+    rt.block_on(lookup_digest_texts_async(&mut lookup)).unwrap();
+
+    assert_eq!(lookup["mem-digest"], "select `mem` from `t`");
+    assert_eq!(
+        lookup["disk-only-digest"],
+        "select `v` as `gomark` from `d1433` . `t` where `id` = ?"
+    );
+    assert_eq!(lookup["older-disk-digest"], "select `older` from `t`");
+    assert_eq!(lookup["absent-digest"], "");
+
+    // Early-stop path: requesting only a digest present on the latest file resolves cleanly.
+    let mut early = HashMap::from([("disk-only-digest".to_owned(), String::new())]);
+    rt.block_on(lookup_digest_texts_async(&mut early)).unwrap();
+    assert_eq!(
+        early["disk-only-digest"],
+        "select `v` as `gomark` from `d1433` . `t` where `id` = ?"
+    );
+
+    rt.block_on(close_async());
+}
+
+#[test]
+fn test_lookup_digest_texts_propagates_history_io_error() {
+    let missing_path = std::env::temp_dir()
+        .join(format!(
+            "tidb-rs-v2-missing-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+        .join("tidb-statements.log");
+    let missing_path_str = missing_path.to_string_lossy().into_owned();
+    let _cfg_guard = GlobalConfigGuard::persistent_with_file(true, Some(&missing_path_str));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // When a requested digest is absent from memory and the history directory cannot be read,
+    // lookup_digest_texts_async must propagate the IO error instead of silently returning Ok.
+    let mut lookup = HashMap::from([("unmatched-digest".to_owned(), String::new())]);
+    let err = rt
+        .block_on(lookup_digest_texts_async(&mut lookup))
+        .expect_err("missing history directory must return IO error");
+    assert!(
+        !err.to_string().is_empty(),
+        "expected non-empty error message"
+    );
 }

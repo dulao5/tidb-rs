@@ -140,6 +140,85 @@ pub fn lookup_digest_texts(digests: &mut HashMap<String, String>) {
     StmtSummaryByDigestMap.lookup_digest_texts(digests);
 }
 
+/// Async digest text lookup covering both the current in-memory window and persisted v2 disk
+/// history files (matching Go `SQLDigestTextRetriever` querying `STATEMENTS_SUMMARY UNION DISTINCT
+/// STATEMENTS_SUMMARY_HISTORY`).
+///
+/// Checks the current memory window first; only if any requested digest is still empty does it
+/// open a `HistoryReader` filtered to those missing digests (`DIGEST`, `DIGEST_TEXT`, no time
+/// range) and closes it immediately once every missing digest is resolved. Propagates history
+/// file-IO errors matching Go `SQLDigestTextRetriever.RetrieveLocal` / `infoschema_reader.go:3070`.
+// glue: async local digest text lookup with v2 HistoryReader fallback for disk-only digests
+pub async fn lookup_digest_texts_async(
+    digests: &mut HashMap<String, String>,
+) -> Result<(), tidb_base::Error> {
+    if digests.is_empty() {
+        return Ok(());
+    }
+    if !is_persistent_enabled() {
+        StmtSummaryByDigestMap.lookup_digest_texts(digests);
+        return Ok(());
+    }
+    if let Some(s) = global_stmt_summary() {
+        s.lookup_digest_texts(digests);
+    }
+    let missing: std::collections::HashSet<String> = digests
+        .iter()
+        .filter(|(_, v)| v.is_empty())
+        .map(|(k, _)| k.clone())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut remaining = missing.len();
+    let mut history = reader::new_history_reader(
+        &[column::DigestStr, column::DigestTextStr],
+        String::new(),
+        gotime::utc(),
+        None,
+        true,
+        Some(missing),
+        Vec::new(),
+        2,
+    )
+    .await?;
+    let mut read_err = None;
+    while remaining > 0 {
+        match history.rows_async().await {
+            Ok(Some(rows)) => {
+                for row in rows {
+                    if row.len() >= 2
+                        && !row[0].is_null()
+                        && !row[1].is_null()
+                        && let Ok(digest) = std::str::from_utf8(row[0].get_string())
+                        && let Some(slot) = digests.get_mut(digest)
+                        && slot.is_empty()
+                    {
+                        let text = String::from_utf8_lossy(row[1].get_string());
+                        if !text.is_empty() {
+                            *slot = text.into_owned();
+                            remaining -= 1;
+                            if remaining == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                read_err = Some(err);
+                break;
+            }
+        }
+    }
+    let _ = history.close_async().await;
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
 type NowFn = Arc<dyn Fn() -> gotime::Time + Send + Sync>;
 
 /// Tracks in-flight async persistence tasks for `close` / `close_async` draining.
