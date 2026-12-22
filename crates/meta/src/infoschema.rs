@@ -37,6 +37,7 @@ struct SchemaEntry {
 }
 
 /// All public databases and tables as of one schema version (Go: `infoschema.InfoSchema`).
+// go-dup: legacy prototype tidb-meta InfoSchema struct; canonical D06.3 InfoSchema trait lives in tidb-infoschema/src/infoschema.rs
 #[derive(Debug)]
 pub struct InfoSchema {
     version: i64,
