@@ -44,8 +44,8 @@
 | **B. 默认只读 SQL 可达，依赖 Prometheus** | `pkg/executor/inspection_summary.go` | 1 | `INFORMATION_SCHEMA.INSPECTION_SUMMARY` | 经内部受限 SQL 查 `METRICS_SCHEMA.*` | **实现（Slice P4）** |
 | **B. 默认只读 SQL 可达，依赖 Prometheus + 既有集群诊断表** | `pkg/executor/inspection_result.go` | 40 | `INFORMATION_SCHEMA.INSPECTION_RESULT`（5 规则：`config`/`version`/`node-load`/`critical-error`/`threshold-check`） | `CLUSTER_CONFIG`/`CLUSTER_INFO`/`CLUSTER_SYSTEMINFO`/`CLUSTER_LOG`（**均已移植**）+ `METRICS_SCHEMA.*` | **实现（Slice P4）** |
 | **B. 剩余边界桩（桩 #2、#3）** | `crates/executor/src/builder.rs::build`（`:696-702`）<br>`crates/executor/src/memtable_reader.rs::build_mem_table`（`:1002`） | 桩 2 | 上述 `SHOW` 与 `METRICS`/`INSPECTION` 的 executor catch-all | — | **分别在 P2 / P4 彻底消桩**（清理 `memtable_reader.rs:307,1000` 旧 "74" 注释） |
-| **C. 不可达（HTTP-only，零 SQL 调用方）** | `pkg/executor/inspection_profile.go` | **25** | **SQL 不可达**：全仓唯一非测调用方为 `pkg/server/handler/tikvhandler/tikv_handler.go:1875`（状态端口 `GET /metrics/profile` 输出 Graphviz `.dot`） | 状态端口 HTTP 路由（`crates/server` 不存在 `/metrics/profile`） | **不实现！提议重标为 `X`（决策 D1）** |
-| **合计（当前 `D12.15` 账面）** | **8 个 Go 文件** | **107 函数 + 3 桩** | **82 函数 SQL 可达 / 25 函数 HTTP-only 不可达** | — | **82 实现 + 25 重标 `X` + 3 桩清零** |
+| **C. 不可达（HTTP-only，零 SQL 调用方）** | `pkg/executor/inspection_profile.go` | **25** | **SQL 不可达**：全仓唯一非测调用方为 `pkg/server/handler/tikvhandler/tikv_handler.go:1875`（状态端口 `GET /metrics/profile` 输出 Graphviz `.dot`） | 状态端口 HTTP 路由（`crates/server` 暂未实现 `/metrics/profile`） | **不实现！转挂 `D03.2`（HTTP 状态端口块，决策 D1 已定案）** |
+| **合计（当前 `D12.15` 账面）** | **8 个 Go 文件** | **107 函数 + 3 桩** | **82 函数 SQL 可达 / 25 函数 HTTP-only** | — | **82 实现 + 25 转挂 `D03.2` + 3 桩清零** |
 
 ### 2.2 逐项可达性、权限与无 Prometheus 精确行为
 
@@ -54,7 +54,7 @@
 全部 25 个符号：`NewProfileBuilder`、`metricValueType.String`、`metricValue.{getValue,getComment}`、`metricNode.{getName,getValue,getLabelValue,queryRowsByLabel,initializeMetricValue}`、`profileBuilder.{Collect,Build,getNameID,init,GetTotalValue,GetMaxNodeValue,traversal,addNodeEdge,addNode,addNodeDef,addEdge,ignoreFraction,formatValueByTp,dotColor,genTiDBGCTree,genTiDBQueryTree}`。
 
 - **证据**：在 Go TiDB v8.5.8 全仓搜索上述符号，除 `inspection_profile_test.go` 外唯一调用点为 `pkg/server/handler/tikvhandler/tikv_handler.go:1875`（`ProfileHandler.ServeHTTP` → `GET /metrics/profile`）。
-- **结论**：无任何 SQL 入口可触达，且 `crates/server/` 不存在 `/metrics/profile` 路由。遵守宪法 §9.1 不实现死代码桩，经决策 D1 确认后于 tracker PR 中重标为 `X`。
+- **结论**：无任何 SQL 入口可触达，且 `crates/server/` 尚未移植 `/metrics/profile` 路由。遵守宪法 §9.1 不在 `D12.15` 实现无 SQL 入口的死代码桩；因其属于 Go 对外暴露的状态端口 HTTP 接口，按决策 D1（Maya 2026-12-22 拍板）**不标 `X`，转挂 `D03.2`（HTTP 状态端口块）**，后续移植状态端口 `/metrics/profile` 时一并实现。
 
 #### 2.2.2 `METRICS_SCHEMA.*` 与 `METRICS_SUMMARY*`（7 函数 — 依赖 Prometheus）
 
@@ -195,7 +195,7 @@ fn exec_restricted_sql<'a>(
 | 项 | Go v8.5.8 行为 | `tidb-rs` 设计 | 依据 |
 |---|---|---|---|
 | `inspectionSummaryRules` 遍历顺序 | 遍历 Go `map[string][]string` 随机顺序 | 按 rule 名称字典序遍历（`BTreeMap` / 排序切片） | 映射规则 `[M-MAPORDER]`，结果集无 `ORDER BY`，输出确定且为 Go 合法顺序之一 |
-| `inspection_profile.go` 25 函数 | 仅 `/metrics/profile` HTTP 端点使用，非 SQL | **不实现**，提议重标 `X`（决策 D1） | 宪法 §9.1：不实现不可达死代码 |
+| `inspection_profile.go` 25 函数 | 仅 `/metrics/profile` HTTP 状态端口使用，非 SQL | **不在 `D12.15` 实现，转挂 `D03.2`（HTTP 状态端口块，决策 D1）** | 对外 HTTP 接口后续随状态端口块移植，不误标 `X`、亦不在 `D12.15` 写无 SQL 入口死代码 |
 | `D06.6` / `D10.11` 标注 | Go 中表定义属 `pkg/infoschema`、提取器属 `pkg/planner/core` | 遵循 HOLD，用 `// glue:` 挂于 `D12.15`，不修改 `D06.6`/`D10.11` tracker 数据 | 负责人 HOLD 指令（`msg=e25d0566`） |
 
 ---
@@ -210,7 +210,7 @@ fn exec_restricted_sql<'a>(
 | **P1** | `tidb-rs` | ~950 | `SHOW TABLE ... [INDEX ...] REGIONS` + `SHOW TABLE ... DISTRIBUTIONS` + `SHOW DISTRIBUTION JOB[S]`（含 `split.go` 区域解码 + PD HTTP `RegionStats`/`GetSchedulerConfig`/`GetReplicationState` + planner 2 个 schema） | `show.go` **9** 函数（并覆盖 `D06.5` S2 `region.go` 4 函数） | P0 |
 | **P2** | `tidb-rs` + `tracker` | ~1,000 | `SHOW PLACEMENT*`（parser `ShowPlacementTarget` + `show_placement.go` 23 函数）+ `SHOW AFFINITY`（`show_affinity.go` 1 函数）+ `SessionContext::exec_restricted_sql` 回调 + PD HTTP `GetRuleBundle`/`GetAllAffinityGroups` + `SHOW IMPORT JOBS` 显式 `X` 拒服 | `show_placement.go` **23** + `show_affinity.go` **1** 函数；消桩 2/3（`builder.rs::build` `D12.15` 桩） | P1 |
 | **P3** | `tidb-rs` | ~1,150 | `METRICS_SCHEMA.*` + `I_S.METRICS_SUMMARY` + `I_S.METRICS_SUMMARY_BY_LABEL`（表定义 + `UserPrivileges.is_metric_table` 接线 + `QueryTimeRange`/`TIME_RANGE` hint + 2 个提取器 + `tidb-domain` Prometheus HTTP POST-first 客户端 + `metrics_reader.go`） | `metrics_reader.go` **7** 函数 | P2（复用 `exec_restricted_sql`） |
-| **P4** | `tidb-rs` + `tracker`（关块） | ~1,300 | `I_S.INSPECTION_RULES` + `I_S.INSPECTION_SUMMARY` + `I_S.INSPECTION_RESULT`（3 个提取器 + `InspectionTableCache` RAII + 42 函数）+ 消桩 `memtable_reader.rs` + 重标 `inspection_profile.go` 25 函数为 `X` + 关块 `D12.15` 迁入 `blocks_done.tsv` | `inspection_{common,summary,result}.go` **42** 函数；消桩 3/3；`D12.15` **82/82（或含 S2 对齐后 100%）收敛关块** | P3（+ `D06.5` S2 若已合入则一并收敛 20 函数） |
+| **P4** | `tidb-rs` + `tracker`（关块） | ~1,300 | `I_S.INSPECTION_RULES` + `I_S.INSPECTION_SUMMARY` + `I_S.INSPECTION_RESULT`（3 个提取器 + `InspectionTableCache` RAII + 42 函数）+ 消桩 `memtable_reader.rs` + 将 `inspection_profile.go` 25 函数转挂 `D03.2` + 关块 `D12.15` 迁入 `blocks_done.tsv` | `inspection_{common,summary,result}.go` **42** 函数；消桩 3/3；`D12.15` **82/82（或含 S2 对齐后 100%）收敛关块** | P3（+ `D06.5` S2 若已合入则一并收敛 20 函数） |
 
 ---
 
@@ -252,8 +252,8 @@ fn exec_restricted_sql<'a>(
 
 ---
 
-## 7. 需确认的决策项
+## 7. 决策定案（Maya 2026-12-22 确认）
 
-1. **D1（`inspection_profile.go` 25 个 HTTP-only 函数）**：确认在 `D12.15` 不实现该文件，于 `D12.15` 关块（或配套 tracker PR）中将这 25 个函数重标为 `X`（状态端口 HTTP 专属工具，零 SQL 调用方）。
-2. **D2（`D06.6` / `D10.11` HOLD 合规接线）**：确认 `D12.15` 必需的 5 张 `INFORMATION_SCHEMA` 表定义与 5 个内存表提取器按 `// glue:` 挂在 `D12.15` 下落地，不修改 `D06.6`/`D10.11` 的 tracker 记录。
-3. **D3（与 `D06.5` S2 20 个只读 PD 函数的协同）**：`D12.15` Slice P1/P2 直接实现 `SHOW` 所需的 5 个只读 PD HTTP 方法与 `PlacementScheduleState`；待 `D06.5` S2 合入重标后，再于 `D12.15` 收官 PR 核对并收敛剩余函数（不提前改动 `D06.5` 的 `func_blocks.tsv`）。
+1. **D1（`inspection_profile.go` 25 个 HTTP-only 函数 → 转挂 `D03.2`）**：**不标 `X`**。该文件为 Go 对外 HTTP 状态端口接口（`GET /metrics/profile`），不在 `D12.15` 内实现，于 `D12.15` 配套 tracker PR 中将这 25 个函数**重标挂入 `D03.2`（HTTP 状态端口块）**，后续移植状态端口时实现。
+2. **D2（`D06.6` / `D10.11` HOLD 合规接线 → 同意）**：`D12.15` 必需的 5 张 `INFORMATION_SCHEMA` 表定义与 5 个内存表提取器按 `// glue:` 挂在 `D12.15` 下落地，不修改 `D06.6`/`D10.11` 的 tracker 记录。
+3. **D3（与 `D06.5` S2 20 个只读 PD 函数的协同 → 同意，先与 Diana 对齐、谁先合谁实现）**：5 个只读 PD 方法中凡落入 Diana `D06.5` S2 20 函数清单内的部分（`infosync/region.go` 4 函数、`PDPlacementManager.GetRuleBundle`、`affinity.GetAllGroupStates`），**开工前先与 Diana 对齐进度——谁先合入谁实现，另一方直接复用**，避免重复移植；待 `D06.5` S2 合入重标后，再于 `D12.15` 收官 PR 核对并收敛其余函数（不提前改动 `D06.5` 的 `func_blocks.tsv`）。
