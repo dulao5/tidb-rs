@@ -535,14 +535,15 @@ fn metadata_lock_skips_as_go() {
         assert_eq!(mdl_map(&v), vec![], "{name}");
         assert!(v.stmt_ctx().related_table_ids.contains(&10), "{name}");
     }
-    // A global temporary table (Go: skipLock): skips MDL map writes and succeeds when the domain
-    // matches the transaction's table definition; stops at `UpdateTableInfo` (`blocked-by:D06.3`)
-    // only when the domain has a newer definition (still without writing MDL).
-    let mut v = mdl_vars(false, false);
+    // A global temporary table (Go: skipLock): skips MDL map writes, succeeds on plain mock
+    // when domain matches, fails with Go's non-blocked "InfoSchema is not
+    // SessionExtendedInfoSchema" on a plain non-extended lookup when domain has a newer
+    // definition, and attaches into `mdl_tables` when wrapped in `SessionExtendedLookup`.
     let mut g = mdl_table(1);
     g.temp_table_type = tidb_model::TempTableGlobal;
     let g = Arc::new(g);
     let g_is = OneTable(5, Arc::clone(&g));
+    let mut v = mdl_vars(false, false);
     let r = lock(&mut v, &db, Arc::clone(&g), &g_is, Some(&g_is), None).unwrap();
     assert!(Arc::ptr_eq(&r, &g));
     assert_eq!(mdl_map(&v), vec![]);
@@ -551,11 +552,54 @@ fn metadata_lock_skips_as_go() {
     let mut g_newer = mdl_table(1);
     g_newer.temp_table_type = tidb_model::TempTableGlobal;
     g_newer.update_ts = 9;
-    let g_newer_is = OneTable(6, Arc::new(g_newer));
+    let g_newer_arc = Arc::new(g_newer);
+    let g_newer_is = OneTable(6, Arc::clone(&g_newer_arc));
     let mut v = mdl_vars(false, false);
     let e = lock(&mut v, &db, Arc::clone(&g), &g_is, Some(&g_newer_is), None).unwrap_err();
-    assert_eq!(blocked_by(&e), Some("D06.3"));
+    assert_eq!(blocked_by(&e), None);
+    assert!(
+        e.to_string()
+            .contains("InfoSchema is not SessionExtendedInfoSchema"),
+        "{e}"
+    );
     assert_eq!(mdl_map(&v), vec![]);
+
+    // Wrapped in SessionExtendedLookup: attaches newer definition into mdl_tables without writing
+    // MDL, and a second call sees it as already attached (Go line 2106).
+    let ext_g_is = crate::core::plan_cache_utils::SessionExtendedLookup::empty(Arc::new(OneTable(
+        5,
+        Arc::clone(&g),
+    )));
+    let mut v = mdl_vars(false, false);
+    let attached = lock(
+        &mut v,
+        &db,
+        Arc::clone(&g),
+        &ext_g_is,
+        Some(&g_newer_is),
+        None,
+    )
+    .unwrap();
+    assert_eq!(attached.update_ts, 9);
+    assert_eq!(mdl_map(&v), vec![]);
+    assert_eq!(
+        ext_g_is
+            .table_by_name(&db, &CIStr::new("t"))
+            .unwrap()
+            .update_ts,
+        9
+    );
+    // Second call hits "Already attach" instead of failing with ErrTableExists.
+    let again = lock(
+        &mut v,
+        &db,
+        Arc::clone(&attached),
+        &ext_g_is,
+        Some(&g_newer_is),
+        None,
+    )
+    .unwrap();
+    assert_eq!(again.update_ts, 9);
 }
 
 /// A statement that is not an autocommit read (PREPARE's fresh statement context, a
@@ -586,13 +630,37 @@ fn metadata_lock_registers_at_the_domain_version() {
     assert!(e.to_string().contains("domain not found for ctx"), "{e}");
     assert_eq!(mdl_map(&v), vec![]);
     // The domain has a newer definition of the table than the transaction's InfoSchema:
-    // the session-extended InfoSchema that would carry it is not ported (blocked).
+    // on a plain non-extended lookup, returns Go's non-blocked error and cleans up placeholder 0.
     let mut n = mdl_table(1);
     n.update_ts = 9;
     let newer = OneTable(6, Arc::new(n));
     let e = lock(&mut v, &db, Arc::clone(&t), &is, Some(&newer), None).unwrap_err();
-    assert_eq!(blocked_by(&e), Some("D06.3"));
+    assert_eq!(blocked_by(&e), None);
+    assert!(
+        e.to_string()
+            .contains("InfoSchema is not SessionExtendedInfoSchema"),
+        "{e}"
+    );
     assert_eq!(mdl_map(&v), vec![]);
+    // Wrapped in SessionExtendedLookup: succeeds, updates mdl_tables, and shares it across
+    // snapshots for later statements in the same transaction.
+    let ext_is = crate::core::plan_cache_utils::SessionExtendedLookup::empty(Arc::new(OneTable(
+        5,
+        Arc::clone(&t),
+    )));
+    let snap_is = ext_is.snapshot();
+    let mut v_ext = mdl_vars(false, true);
+    let updated = lock(&mut v_ext, &db, Arc::clone(&t), &ext_is, Some(&newer), None).unwrap();
+    assert_eq!(updated.update_ts, 9);
+    assert_eq!(mdl_map(&v_ext), vec![(10, 6)]);
+    assert_eq!(
+        snap_is
+            .table_by_name(&db, &CIStr::new("t"))
+            .unwrap()
+            .update_ts,
+        9
+    );
+    assert_eq!(snap_is.table_by_id(10).unwrap().unwrap().update_ts, 9);
     // A table that is not public: ErrTableNotExists with the database and table names.
     let mut np = mdl_table(1);
     np.state = tidb_model::StateWriteOnly;
@@ -2167,4 +2235,141 @@ fn non_prepared_plan_cacheable_matches_go_test_suite() {
     let (ok, reason) = non_prepared_plan_cacheable_with_ctx(&v, &too_many, Some(&is)).unwrap();
     assert!(!ok);
     assert_eq!(reason, "query has too many constants");
+}
+
+#[test]
+fn preprocessor_propagates_not_resident_before_privilege_denial() {
+    use crate::core::plan_cache_utils::{
+        InfoSchemaLookup, NotResidentTarget, is_table_not_resident,
+        table_not_resident_by_name_error,
+    };
+    use crate::core::preprocess::{
+        InfoSchemaHandle, PreprocessorReturn, preprocess, with_preprocessor_return,
+        with_privilege_manager,
+    };
+    use crate::core::resolve::new_node_w;
+    use tidb_base::mysql::{PrivilegeType, SelectPriv};
+    use tidb_model::{DBInfo, TableInfo};
+    use tidb_parser::auth::UserIdentity;
+    use tidb_privilege::{
+        ColumnsPrivRecord, Handle, MySQLPrivilege, PrivilegeManagerRef, UserPrivileges, UserRecord,
+    };
+
+    struct AlwaysNotResident;
+    impl InfoSchemaLookup for AlwaysNotResident {
+        fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
+            Err(table_not_resident_by_name_error(schema, table, 7))
+        }
+        fn table_by_id(&self, _id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+            Ok(None)
+        }
+        fn schema_by_id(&self, _id: i64) -> Option<Arc<DBInfo>> {
+            None
+        }
+        fn schema_name_by_id(&self, _id: i64) -> Option<CIStr> {
+            None
+        }
+        fn schema_meta_version(&self) -> i64 {
+            7
+        }
+        fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+            Arc::new(AlwaysNotResident)
+        }
+    }
+
+    let mut mp = MySQLPrivilege::new();
+    mp.add_user(UserRecord::new("%", "u_cola", PrivilegeType(0)));
+    mp.add_column_priv(ColumnsPrivRecord::new(
+        "u_cola", "%", "test", "t", "a", SelectPriv,
+    ));
+    let handle = Arc::new(Handle::new(mp));
+    let pm: PrivilegeManagerRef = Arc::new(UserPrivileges::new("u_cola", "%", handle));
+
+    let mut v = vars();
+    v.user = Some(UserIdentity {
+        username: "u_cola".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    let mut stmt = parse("SELECT a FROM test.t", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .swap_remove(0);
+    let mut node_w = new_node_w(&mut stmt);
+    let ret = PreprocessorReturn {
+        info_schema: Some(InfoSchemaHandle(Arc::new(AlwaysNotResident))),
+        ..Default::default()
+    };
+    let (_, res) = preprocess(
+        &mut v,
+        &mut node_w,
+        vec![with_preprocessor_return(ret), with_privilege_manager(pm)],
+    );
+    let err = res.expect_err("SIEVE miss must propagate rather than become 1142");
+    assert_eq!(
+        is_table_not_resident(&err),
+        Some(NotResidentTarget::ByName {
+            schema: "test".to_owned(),
+            table: "t".to_owned(),
+            schema_version: 7,
+        }),
+        "expected NotResidentByName, got: {err}"
+    );
+}
+
+#[test]
+fn stale_read_wrap_preserves_preloaded_pinned_tables() {
+    use crate::core::plan_cache_utils::{InfoSchemaLookup, SessionExtendedLookup};
+    use tidb_infoschema::infoschema_v2::new_info_schema_v2;
+    use tidb_infoschema::{PinnedTables, new_data};
+    use tidb_model::{DBInfo, TableInfo};
+
+    let data = new_data();
+    let db = Arc::new(DBInfo {
+        id: 1,
+        name: CIStr::new("test"),
+        state: tidb_model::StatePublic,
+        ..Default::default()
+    });
+    let tbl_info = Arc::new(TableInfo {
+        id: 42,
+        dbid: 1,
+        name: CIStr::new("t"),
+        state: tidb_model::StatePublic,
+        ..Default::default()
+    });
+    let tbl_ref = tidb_infoschema::table::mock_table_from_meta(Arc::clone(&tbl_info)).unwrap();
+    data.add_db_arc(1, Arc::clone(&db));
+    data.add(
+        tidb_infoschema::infoschema_v2::TableItem {
+            db_name: db.name.clone(),
+            db_id: 1,
+            table_name: tbl_info.name.clone(),
+            table_id: 42,
+            schema_version: 0,
+            tomb: false,
+        },
+        Arc::clone(&tbl_ref),
+    );
+    let stale_is = new_info_schema_v2(None, None, data);
+    // Evict from SIEVE cache so raw InfoSchemaV2 lookup would fail with NotResident.
+    stale_is.evict_table(&CIStr::new("test"), &CIStr::new("t"));
+    let stale_arc = Arc::new(stale_is);
+
+    let mut pinned = PinnedTables::default();
+    pinned.insert("test", tbl_ref);
+    let pinned_arc = Arc::new(pinned);
+
+    let base_empty = Arc::new(new_info_schema_v2(None, None, new_data()));
+    let ext = SessionExtendedLookup::empty(base_empty as Arc<dyn InfoSchemaLookup>)
+        .with_stale_pinned_lookup(Arc::new(move |ver| {
+            (ver == 0).then(|| Arc::clone(&pinned_arc))
+        }));
+
+    let wrapped = ext.wrap_stale_info_schema(stale_arc);
+    assert!(wrapped.supports_update_table_info());
+    let found = wrapped
+        .table_by_name(&CIStr::new("test"), &CIStr::new("t"))
+        .expect("stale-read overlay must serve pinned table even when evicted from SIEVE");
+    assert_eq!(found.id, 42);
 }

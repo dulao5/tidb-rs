@@ -849,7 +849,8 @@ async fn sieve_miss_exhausting_eight_retries_returns_infoschema_changed() {
         .unwrap();
 
     // Prepare on v1, then switch to racy_domain (v2, non-resident) so Execute skips
-    // `load_stmt_tables` and exercises all 8 compile retries inside `handle_sieve_miss_retry`.
+    // `load_stmt_tables` and exercises progress-based no-progress termination inside
+    // `handle_sieve_miss_retry` (1 initial progress load + MAX_NO_PROGRESS_RETRIES=2 reloads).
     let prep = session
         .prepare_stmt("SELECT id, u FROM test.t1 WHERE u = ?")
         .await
@@ -860,11 +861,12 @@ async fn sieve_miss_exhausting_eight_retries_returns_infoschema_changed() {
         .execute_prepared_stmt(prep.stmt_id, vec![new_int_datum(7)])
         .await
     else {
-        panic!("exhausting 8 SIEVE retries must fail cleanly");
+        panic!("exhausting no-progress SIEVE retries must fail cleanly");
     };
-    assert_eq!(warm_loads.load(Ordering::SeqCst), 8);
+    assert_eq!(warm_loads.load(Ordering::SeqCst), 3);
     assert_eq!(err.code(), errno::ErrInfoSchemaChanged as isize);
     assert_ne!(err.code(), 1105);
+    assert_ne!(err.code(), 1235);
     assert!(
         !err.to_string().contains("latest table not resident"),
         "internal sentinel text leaked: {err}"

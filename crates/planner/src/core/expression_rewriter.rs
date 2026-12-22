@@ -712,7 +712,9 @@ impl<'ast> PlanBuilder<'ast> {
                 match crate::core::plan_cache_utils::table_is_view(&*is.0, db_name, tbl_name) {
                     Ok(v) => v,
                     Err(err)
-                        if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) =>
+                        if tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+                            || crate::core::plan_cache_utils::is_table_not_resident(&err)
+                                .is_some() =>
                     {
                         return Err(err);
                     }
@@ -3078,7 +3080,9 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                 ) {
                     Ok(v) => v,
                     Err(err)
-                        if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) =>
+                        if tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+                            || crate::core::plan_cache_utils::is_table_not_resident(&err)
+                                .is_some() =>
                     {
                         return Err(err);
                     }

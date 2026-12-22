@@ -23,14 +23,16 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_base::dbterror::plannererrors::{
     ErrPrepareDDL, ErrPsManyParam, ErrStmtNotFound, ErrUnsupportedPs,
 };
-use tidb_infoschema::InfoSchemaV2;
+use tidb_base::errno;
+use tidb_base::errors::{self, Error};
+use tidb_base::gofmt::Arg;
+use tidb_infoschema::{InfoSchemaV2, PinnedTables, SharedSessionTables, new_session_tables};
 use tidb_model::TableInfo;
 use tidb_parser::ast::{ExecuteStmt, Stmt};
 use tidb_parser::model::CIStr;
@@ -102,6 +104,40 @@ pub trait InfoSchemaLookup: Send + Sync {
     fn has_temporary_table(&self) -> bool {
         true
     }
+    /// Looks up a table already attached to this transaction's `mdl_tables` by ID (Go
+    /// `se.MdlTables.TableByID(tableInfo.ID)` in `tryLockMDLAndUpdateSchemaIfNecessary`).
+    // glue: SessionExtendedInfoSchema.MdlTables.TableByID
+    fn mdl_table_by_id(&self, _id: i64) -> Option<tidb_infoschema::table::TableRef> {
+        None
+    }
+    /// Whether [`Self::update_table_info`] is backed by a `SessionExtendedInfoSchema`.
+    // glue: type assertion is.(*infoschema.SessionExtendedInfoSchema)
+    fn supports_update_table_info(&self) -> bool {
+        false
+    }
+    /// Attaches a newer table definition into the transaction's `SessionExtendedInfoSchema`
+    /// (`se.UpdateTableInfo(db, tbl)`). Returns `None` if this lookup is not backed by a
+    /// session-extended InfoSchema.
+    // glue: SessionExtendedInfoSchema.UpdateTableInfo
+    fn update_table_info(
+        &self,
+        _db: Arc<tidb_model::DBInfo>,
+        _tbl: tidb_infoschema::table::TableRef,
+    ) -> Option<Result<(), Error>> {
+        None
+    }
+    /// Wraps a stale-read [`tidb_infoschema::InfoSchemaV2`] in a [`SessionExtendedLookup`] that
+    /// preserves the active compile frame's [`PreloadedInfoSchema`] pinned tables for that schema
+    /// version (D06.3 Part 2 §2.3).
+    // glue: stale-read InfoSchema overlay preserving PreloadedInfoSchema
+    fn wrap_stale_info_schema(
+        &self,
+        is: Arc<tidb_infoschema::InfoSchemaV2>,
+    ) -> Arc<dyn InfoSchemaLookup> {
+        Arc::new(SessionExtendedLookup::empty(
+            is as Arc<dyn InfoSchemaLookup>,
+        ))
+    }
     /// The InfoSchema as a shared value (Go copies the interface value into
     /// `PreprocessorReturn.InfoSchema`).
     // glue: Go interface value copy
@@ -111,9 +147,9 @@ pub trait InfoSchemaLookup: Send + Sync {
 /// TableIsView indicates whether the schema.table is a view.
 ///
 /// L2: the `InfoSchema` interface is the planner's [`InfoSchemaLookup`]. Go treats every
-/// `TableByName` error as "not a view"; a `blocked` lookup error (an InfoSchema part not
-/// ported yet) is returned instead, so the answer never silently differs from Go's.
-// go: pkg/infoschema/infoschema.go TableIsView L2 (InfoSchemaLookup; a blocked lookup error is returned)
+/// `TableByName` error as "not a view"; a `blocked`, incompatible-metadata, or SIEVE-miss
+/// retry sentinel error is returned instead, so the answer never silently differs from Go's.
+// go: pkg/infoschema/infoschema.go TableIsView L2 (InfoSchemaLookup; blocked/1105/not-resident errors are returned)
 pub fn table_is_view(
     is: &dyn InfoSchemaLookup,
     schema: &CIStr,
@@ -123,7 +159,8 @@ pub fn table_is_view(
         Ok(tbl) => Ok(tbl.is_view()),
         Err(e)
             if tidb_base::blocked::blocked_by(&e).is_some()
-                || tidb_base::incompatible_metadata::is_incompatible_metadata(&e) =>
+                || tidb_base::incompatible_metadata::is_incompatible_metadata(&e)
+                || is_table_not_resident(&e).is_some() =>
         {
             Err(e)
         }
@@ -131,24 +168,526 @@ pub fn table_is_view(
     }
 }
 
-/// The error of a table that is in the InfoSchema but not in its table cache: loading it
-/// reads TiKV, which the synchronous planner does not do (D06.3 spec §11.2).
-// glue: the cache miss of a synchronous table lookup
-fn not_resident() -> Error {
-    // glue: blocked-by:D06.3 (a table the session did not load before planning)
-    blocked(
-        "D06.3",
-        "a table not loaded into the InfoSchema cache before planning",
-    )
+/// Target of a synchronous SIEVE table-cache miss in [`InfoSchemaLookup`] (D06.3 Part 2 §2.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotResidentTarget {
+    ByName {
+        schema: String,
+        table: String,
+        schema_version: i64,
+    },
+    ById {
+        table_id: i64,
+        schema_version: i64,
+    },
 }
 
-/// The new session's InfoSchema (D06.3): the lookups without TiKV reads (see the module doc).
+const ERR_TABLE_NOT_RESIDENT_BY_NAME_RFC: &str = "internal:infoschema:TableNotResidentByName";
+const ERR_TABLE_NOT_RESIDENT_BY_ID_RFC: &str = "internal:infoschema:TableNotResidentById";
+
+#[allow(non_upper_case_globals)]
+static ErrTableNotResidentByName: LazyLock<Error> = LazyLock::new(|| {
+    errors::normalize(
+        "table not resident in infoschema cache: schema=%s table=%s schema_version=%d",
+        [
+            errors::rfc_code_text(ERR_TABLE_NOT_RESIDENT_BY_NAME_RFC),
+            errors::mysql_error_code(errno::ErrInfoSchemaChanged as isize),
+        ],
+    )
+});
+
+#[allow(non_upper_case_globals)]
+static ErrTableNotResidentById: LazyLock<Error> = LazyLock::new(|| {
+    errors::normalize(
+        "table not resident in infoschema cache: table_id=%d schema_version=%d",
+        [
+            errors::rfc_code_text(ERR_TABLE_NOT_RESIDENT_BY_ID_RFC),
+            errors::mysql_error_code(errno::ErrInfoSchemaChanged as isize),
+        ],
+    )
+});
+
+/// Constructs the non-`blocked` SIEVE-miss retry sentinel for a synchronous `TableByName` miss.
+// glue: typed SIEVE cache miss sentinel for InfoSchemaLookup::table_by_name (D06.3 §2.3)
+pub fn table_not_resident_by_name_error(
+    schema: &CIStr,
+    table: &CIStr,
+    schema_version: i64,
+) -> Error {
+    ErrTableNotResidentByName.gen_with_stack_by_args(vec![
+        Arg::from(schema.l.clone()),
+        Arg::from(table.l.clone()),
+        Arg::Int(schema_version, "int64"),
+    ])
+}
+
+/// Constructs the non-`blocked` SIEVE-miss retry sentinel for a synchronous `TableByID` miss.
+// glue: typed SIEVE cache miss sentinel for InfoSchemaLookup::table_by_id (D06.3 §2.3)
+pub fn table_not_resident_by_id_error(table_id: i64, schema_version: i64) -> Error {
+    ErrTableNotResidentById.gen_with_stack_by_args(vec![
+        Arg::Int(table_id, "int64"),
+        Arg::Int(schema_version, "int64"),
+    ])
+}
+
+/// Extracts the missing [`NotResidentTarget`] if `err` (or any cause in its `cause()` chain) is
+/// a synchronous `InfoSchemaLookup` SIEVE-miss retry sentinel.
+// glue: typed SIEVE cache miss sentinel detector for async session retry (D06.3 §2.3)
+pub fn is_table_not_resident(mut err: &Error) -> Option<NotResidentTarget> {
+    loop {
+        if err.equal(&ErrTableNotResidentByName)
+            && let [
+                Arg::Str(schema),
+                Arg::Str(table),
+                Arg::Int(schema_version, _),
+            ] = err.args()
+        {
+            return Some(NotResidentTarget::ByName {
+                schema: String::from_utf8_lossy(schema).into_owned(),
+                table: String::from_utf8_lossy(table).into_owned(),
+                schema_version: *schema_version,
+            });
+        }
+        if err.equal(&ErrTableNotResidentById)
+            && let [Arg::Int(table_id, _), Arg::Int(schema_version, _)] = err.args()
+        {
+            return Some(NotResidentTarget::ById {
+                table_id: *table_id,
+                schema_version: *schema_version,
+            });
+        }
+        err = err.cause()?;
+    }
+}
+
+/// Statement-local [`InfoSchemaLookup`] overlay holding asynchronously preloaded table references
+/// (`Arc<PinnedTables>`) ahead of an underlying [`InfoSchemaLookup`] (D06.3 Part 2 spec §2.3).
+///
+/// Non-retention invariant: must exist only within a single compile/prepare frame and never be
+/// stored in `PlanCacheValue`, `PreparedStmtInfo`, `SessionBindingHandle`, or long-lived
+/// `SessCtx` fields.
+#[derive(Clone)]
+pub struct PreloadedInfoSchema {
+    inner: Arc<dyn InfoSchemaLookup>,
+    pinned: Arc<PinnedTables>,
+}
+
+impl PreloadedInfoSchema {
+    /// Wraps `inner` with statement-local `pinned` tables.
+    // glue: PreloadedInfoSchema constructor (D06.3 §2.3)
+    pub fn new(inner: Arc<dyn InfoSchemaLookup>, pinned: Arc<PinnedTables>) -> Self {
+        Self { inner, pinned }
+    }
+}
+
+impl InfoSchemaLookup for PreloadedInfoSchema {
+    // glue: InfoSchemaLookup::table_by_name with pinned-table fast path
+    fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
+        if let Some(t) = self.pinned.get_by_name(&schema.l, &table.l) {
+            return Ok(Arc::clone(t.meta()));
+        }
+        self.inner.table_by_name(schema, table)
+    }
+
+    // glue: InfoSchemaLookup::full_table_by_name with pinned-table fast path
+    fn full_table_by_name(
+        &self,
+        schema: &CIStr,
+        table: &CIStr,
+    ) -> Result<Option<tidb_infoschema::table::TableRef>, Error> {
+        if let Some(t) = self.pinned.get_by_name(&schema.l, &table.l) {
+            return Ok(Some(Arc::clone(t)));
+        }
+        self.inner.full_table_by_name(schema, table)
+    }
+
+    // glue: InfoSchemaLookup::table_by_id with pinned-table fast path
+    fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        if let Some(t) = self.pinned.get_by_id(id) {
+            return Ok(Some(Arc::clone(t.meta())));
+        }
+        self.inner.table_by_id(id)
+    }
+
+    // glue: InfoSchemaLookup::full_table_by_id with pinned-table fast path
+    fn full_table_by_id(&self, id: i64) -> Result<Option<tidb_infoschema::table::TableRef>, Error> {
+        if let Some(t) = self.pinned.get_by_id(id) {
+            return Ok(Some(Arc::clone(t)));
+        }
+        self.inner.full_table_by_id(id)
+    }
+
+    // glue: InfoSchemaLookup::find_table_by_tbl_or_part_id with pinned table & partition fast path
+    fn find_table_by_tbl_or_part_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        if let Some(t) = self.pinned.get_by_id(id) {
+            return Ok(Some(Arc::clone(t.meta())));
+        }
+        if let Some(t) = self.pinned.get_by_part_id(id) {
+            return Ok(Some(Arc::clone(t.meta())));
+        }
+        self.inner.find_table_by_tbl_or_part_id(id)
+    }
+
+    // glue: InfoSchemaLookup delegation
+    fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
+        self.inner.schema_name_by_id(id)
+    }
+
+    // glue: InfoSchemaLookup delegation
+    fn schema_by_id(&self, id: i64) -> Option<Arc<tidb_model::DBInfo>> {
+        self.inner.schema_by_id(id)
+    }
+
+    // glue: InfoSchemaLookup delegation
+    fn schema_meta_version(&self) -> i64 {
+        self.inner.schema_meta_version()
+    }
+
+    // glue: InfoSchemaLookup delegation
+    fn has_temporary_table(&self) -> bool {
+        self.inner.has_temporary_table()
+    }
+
+    // glue: InfoSchemaLookup delegation
+    fn mdl_table_by_id(&self, id: i64) -> Option<tidb_infoschema::table::TableRef> {
+        self.inner.mdl_table_by_id(id)
+    }
+
+    // glue: InfoSchemaLookup delegation
+    fn supports_update_table_info(&self) -> bool {
+        self.inner.supports_update_table_info()
+    }
+
+    // glue: InfoSchemaLookup delegation
+    fn update_table_info(
+        &self,
+        db: Arc<tidb_model::DBInfo>,
+        tbl: tidb_infoschema::table::TableRef,
+    ) -> Option<Result<(), Error>> {
+        self.inner.update_table_info(db, tbl)
+    }
+
+    // glue: zero-map-copy snapshot sharing Arc<PinnedTables>
+    fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+        Arc::new(Self {
+            inner: self.inner.snapshot(),
+            pinned: Arc::clone(&self.pinned),
+        })
+    }
+}
+
+/// Compile-frame callback resolving pinned tables for a stale-read schema version.
+pub type StalePinnedLookupFn = Arc<dyn Fn(i64) -> Option<Arc<PinnedTables>> + Send + Sync>;
+
+/// Synchronous [`InfoSchemaLookup`] overlay implementing Go's `SessionExtendedInfoSchema`
+/// precedence (`local_temporary_tables` -> `mdl_tables` -> `inner`) over any [`InfoSchemaLookup`]
+/// (e.g. [`PreloadedInfoSchema`] wrapping [`InfoSchemaV2`]), sharing the transaction's
+/// `mdl_tables` across statements (D06.3 Part 2 spec §2.1 & §2.3).
+#[derive(Clone)]
+pub struct SessionExtendedLookup {
+    inner: Arc<dyn InfoSchemaLookup>,
+    local_temporary_tables: SharedSessionTables,
+    mdl_tables: SharedSessionTables,
+    pinned: Option<Arc<PinnedTables>>,
+    stale_pinned_lookup: Option<StalePinnedLookupFn>,
+}
+
+impl SessionExtendedLookup {
+    /// Wraps `inner` with shared `local_temporary_tables` and `mdl_tables` handles.
+    // glue: SessionExtendedLookup constructor (D06.3 §2.1)
+    pub fn new(
+        inner: Arc<dyn InfoSchemaLookup>,
+        local_temporary_tables: SharedSessionTables,
+        mdl_tables: SharedSessionTables,
+    ) -> Self {
+        Self {
+            inner,
+            local_temporary_tables,
+            mdl_tables,
+            pinned: None,
+            stale_pinned_lookup: None,
+        }
+    }
+
+    /// Attaches statement-local pinned tables checked strictly after `local_temporary_tables` and
+    /// `mdl_tables` and before `inner`, avoiding a nested `Arc<PreloadedInfoSchema>` allocation.
+    // glue: inline PreloadedInfoSchema overlay on SessionExtendedLookup (D06.3 §2.3)
+    pub fn with_pinned(mut self, pinned: Option<Arc<PinnedTables>>) -> Self {
+        self.pinned = pinned;
+        self
+    }
+
+    /// Attaches a compile-frame pinned-table resolver for stale-read `AS OF` InfoSchemas.
+    // glue: SessionExtendedLookup stale-read pinned lookup hook (D06.3 §2.3)
+    pub fn with_stale_pinned_lookup(mut self, lookup: StalePinnedLookupFn) -> Self {
+        self.stale_pinned_lookup = Some(lookup);
+        self
+    }
+
+    /// Convenience constructor with empty `local_temporary_tables` and `mdl_tables`.
+    // glue: SessionExtendedLookup fresh constructor
+    pub fn empty(inner: Arc<dyn InfoSchemaLookup>) -> Self {
+        Self {
+            inner,
+            local_temporary_tables: tidb_infoschema::new_shared_session_tables(),
+            mdl_tables: tidb_infoschema::new_shared_session_tables(),
+            pinned: None,
+            stale_pinned_lookup: None,
+        }
+    }
+}
+
+impl InfoSchemaLookup for SessionExtendedLookup {
+    // glue: SessionExtendedInfoSchema.TableByName precedence over InfoSchemaLookup
+    fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
+        if let Some(t) = self
+            .local_temporary_tables
+            .read()
+            .as_ref()
+            .and_then(|st| st.table_by_name(schema, table))
+        {
+            return Ok(Arc::clone(t.meta()));
+        }
+        if let Some(t) = self
+            .mdl_tables
+            .read()
+            .as_ref()
+            .and_then(|st| st.table_by_name(schema, table))
+        {
+            return Ok(Arc::clone(t.meta()));
+        }
+        if let Some(t) = self
+            .pinned
+            .as_deref()
+            .and_then(|p| p.get_by_name(&schema.l, &table.l))
+        {
+            return Ok(Arc::clone(t.meta()));
+        }
+        self.inner.table_by_name(schema, table)
+    }
+
+    // glue: SessionExtendedInfoSchema.TableByName (full TableRef) precedence over InfoSchemaLookup
+    fn full_table_by_name(
+        &self,
+        schema: &CIStr,
+        table: &CIStr,
+    ) -> Result<Option<tidb_infoschema::table::TableRef>, Error> {
+        if let Some(t) = self
+            .local_temporary_tables
+            .read()
+            .as_ref()
+            .and_then(|st| st.table_by_name(schema, table))
+        {
+            return Ok(Some(t));
+        }
+        if let Some(t) = self
+            .mdl_tables
+            .read()
+            .as_ref()
+            .and_then(|st| st.table_by_name(schema, table))
+        {
+            return Ok(Some(t));
+        }
+        if let Some(t) = self
+            .pinned
+            .as_deref()
+            .and_then(|p| p.get_by_name(&schema.l, &table.l))
+        {
+            return Ok(Some(Arc::clone(t)));
+        }
+        self.inner.full_table_by_name(schema, table)
+    }
+
+    // glue: SessionExtendedInfoSchema.TableByID precedence over InfoSchemaLookup
+    fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        if id <= 0 {
+            return Ok(None);
+        }
+        if let Some(t) = self
+            .local_temporary_tables
+            .read()
+            .as_ref()
+            .and_then(|st| st.table_by_id(id))
+        {
+            return Ok(Some(Arc::clone(t.meta())));
+        }
+        if let Some(t) = self
+            .mdl_tables
+            .read()
+            .as_ref()
+            .and_then(|st| st.table_by_id(id))
+        {
+            return Ok(Some(Arc::clone(t.meta())));
+        }
+        if let Some(t) = self.pinned.as_deref().and_then(|p| p.get_by_id(id)) {
+            return Ok(Some(Arc::clone(t.meta())));
+        }
+        self.inner.table_by_id(id)
+    }
+
+    // glue: SessionExtendedInfoSchema.TableByID (full TableRef) precedence over InfoSchemaLookup
+    fn full_table_by_id(&self, id: i64) -> Result<Option<tidb_infoschema::table::TableRef>, Error> {
+        if id <= 0 {
+            return Ok(None);
+        }
+        if let Some(t) = self
+            .local_temporary_tables
+            .read()
+            .as_ref()
+            .and_then(|st| st.table_by_id(id))
+        {
+            return Ok(Some(t));
+        }
+        if let Some(t) = self
+            .mdl_tables
+            .read()
+            .as_ref()
+            .and_then(|st| st.table_by_id(id))
+        {
+            return Ok(Some(t));
+        }
+        if let Some(t) = self.pinned.as_deref().and_then(|p| p.get_by_id(id)) {
+            return Ok(Some(Arc::clone(t)));
+        }
+        self.inner.full_table_by_id(id)
+    }
+
+    // glue: FindTableByTblOrPartID precedence over InfoSchemaLookup
+    fn find_table_by_tbl_or_part_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        if id > 0 {
+            if let Some(t) = self
+                .local_temporary_tables
+                .read()
+                .as_ref()
+                .and_then(|st| st.table_by_id(id))
+            {
+                return Ok(Some(Arc::clone(t.meta())));
+            }
+            if let Some(t) = self
+                .mdl_tables
+                .read()
+                .as_ref()
+                .and_then(|st| st.table_by_id(id))
+            {
+                return Ok(Some(Arc::clone(t.meta())));
+            }
+            if let Some(p) = self.pinned.as_deref() {
+                if let Some(t) = p.get_by_id(id) {
+                    return Ok(Some(Arc::clone(t.meta())));
+                }
+                if let Some(t) = p.get_by_part_id(id) {
+                    return Ok(Some(Arc::clone(t.meta())));
+                }
+            }
+        }
+        self.inner.find_table_by_tbl_or_part_id(id)
+    }
+
+    // glue: SessionExtendedInfoSchema.SchemaByID precedence over InfoSchemaLookup
+    fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
+        self.schema_by_id(id).map(|db| db.name.clone())
+    }
+
+    // glue: SessionExtendedInfoSchema.SchemaByID precedence over InfoSchemaLookup
+    fn schema_by_id(&self, id: i64) -> Option<Arc<tidb_model::DBInfo>> {
+        if let Some(db) = self
+            .local_temporary_tables
+            .read()
+            .as_ref()
+            .and_then(|st| st.schema_by_id(id))
+        {
+            return Some(db);
+        }
+        if let Some(db) = self
+            .mdl_tables
+            .read()
+            .as_ref()
+            .and_then(|st| st.schema_by_id(id))
+        {
+            return Some(db);
+        }
+        self.inner.schema_by_id(id)
+    }
+
+    // glue: SessionExtendedInfoSchema.SchemaMetaVersion
+    fn schema_meta_version(&self) -> i64 {
+        self.inner.schema_meta_version()
+    }
+
+    // glue: SessionExtendedInfoSchema.HasTemporaryTable
+    fn has_temporary_table(&self) -> bool {
+        self.local_temporary_tables
+            .read()
+            .as_ref()
+            .is_some_and(|st| st.count() > 0)
+            || self.inner.has_temporary_table()
+    }
+
+    // glue: SessionExtendedInfoSchema.MdlTables.TableByID
+    fn mdl_table_by_id(&self, id: i64) -> Option<tidb_infoschema::table::TableRef> {
+        self.mdl_tables
+            .read()
+            .as_ref()
+            .and_then(|st| st.table_by_id(id))
+    }
+
+    // glue: SessionExtendedInfoSchema type assertion
+    fn supports_update_table_info(&self) -> bool {
+        true
+    }
+
+    // glue: SessionExtendedInfoSchema.UpdateTableInfo
+    fn update_table_info(
+        &self,
+        db: Arc<tidb_model::DBInfo>,
+        tbl: tidb_infoschema::table::TableRef,
+    ) -> Option<Result<(), Error>> {
+        let mut guard = self.mdl_tables.write();
+        Some(
+            guard
+                .get_or_insert_with(new_session_tables)
+                .add_table(db, tbl),
+        )
+    }
+
+    // glue: stale-read InfoSchema overlay preserving PreloadedInfoSchema
+    fn wrap_stale_info_schema(
+        &self,
+        is: Arc<tidb_infoschema::InfoSchemaV2>,
+    ) -> Arc<dyn InfoSchemaLookup> {
+        let ver = is.schema_meta_version();
+        let pinned = self.stale_pinned_lookup.as_ref().and_then(|f| f(ver));
+        let mut ext =
+            SessionExtendedLookup::empty(is as Arc<dyn InfoSchemaLookup>).with_pinned(pinned);
+        ext.stale_pinned_lookup = self.stale_pinned_lookup.clone();
+        Arc::new(ext)
+    }
+
+    // glue: snapshot sharing the transaction's mdl_tables handle
+    fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+        Arc::new(Self {
+            inner: self.inner.snapshot(),
+            local_temporary_tables: Arc::clone(&self.local_temporary_tables),
+            mdl_tables: Arc::clone(&self.mdl_tables),
+            pinned: self.pinned.clone(),
+            stale_pinned_lookup: self.stale_pinned_lookup.clone(),
+        })
+    }
+}
+
+/// The new session's InfoSchema (D06.3): synchronous resident lookups returning a typed retry
+/// sentinel ([`table_not_resident_by_name_error`] / [`table_not_resident_by_id_error`]) on a SIEVE
+/// cache miss so the async session boundary can load, pin, and retry (D06.3 Part 2 §2.3).
 impl InfoSchemaLookup for InfoSchemaV2 {
     // glue: interface method infoschema.InfoSchema.TableByName (infoschemaV2.TableByName without the TiKV load)
     fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
         match self.table_by_name_resident(schema, table)? {
             Some(t) => Ok(Arc::clone(t.meta())),
-            None => Err(not_resident()),
+            None => Err(table_not_resident_by_name_error(
+                schema,
+                table,
+                self.schema_meta_version(),
+            )),
         }
     }
     // glue: interface method infoschema.InfoSchema.TableByName (resident TableRef, N13 M-SHARE)
@@ -159,7 +698,11 @@ impl InfoSchemaLookup for InfoSchemaV2 {
     ) -> Result<Option<tidb_infoschema::table::TableRef>, Error> {
         match self.table_by_name_resident(schema, table)? {
             Some(t) => Ok(Some(t)),
-            None => Err(not_resident()),
+            None => Err(table_not_resident_by_name_error(
+                schema,
+                table,
+                self.schema_meta_version(),
+            )),
         }
     }
     // glue: interface method infoschema.InfoSchema.TableByID (infoschemaV2.TableByID without the TiKV load)
@@ -169,7 +712,10 @@ impl InfoSchemaLookup for InfoSchemaV2 {
         }
         match self.table_by_id_resident(id) {
             Ok(t) => Ok(t.map(|t| Arc::clone(t.meta()))),
-            Err(()) => Err(not_resident()),
+            Err(()) => Err(table_not_resident_by_id_error(
+                id,
+                self.schema_meta_version(),
+            )),
         }
     }
     // glue: interface method infoschema.InfoSchema.TableByID (resident TableRef, N13 M-SHARE)
@@ -179,7 +725,10 @@ impl InfoSchemaLookup for InfoSchemaV2 {
         }
         match self.table_by_id_resident(id) {
             Ok(t) => Ok(t),
-            Err(()) => Err(not_resident()),
+            Err(()) => Err(table_not_resident_by_id_error(
+                id,
+                self.schema_meta_version(),
+            )),
         }
     }
     // glue: interface method infoschema.FindTableByTblOrPartID (infoschemaV2 without the TiKV load)

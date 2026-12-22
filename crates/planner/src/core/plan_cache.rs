@@ -206,6 +206,7 @@ pub fn plan_cache_preprocess(
                     .map_err(|err| {
                         if blocked_by(&err).is_some()
                             || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+                            || crate::core::plan_cache_utils::is_table_not_resident(&err).is_some()
                         {
                             return err;
                         }
@@ -232,6 +233,7 @@ pub fn plan_cache_preprocess(
                 if blocked_by(&err).is_some()
                     || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
                     || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
+                    || crate::core::plan_cache_utils::is_table_not_resident(&err).is_some()
                 {
                     return Err(err);
                 }
@@ -316,6 +318,7 @@ pub fn plan_cache_preprocess(
             }
             if blocked_by(&err).is_some()
                 || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
+                || crate::core::plan_cache_utils::is_table_not_resident(&err).is_some()
             {
                 return Err(err);
             }

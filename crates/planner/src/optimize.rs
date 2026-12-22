@@ -408,6 +408,7 @@ fn optimize_stmt_with_binding(
                 || crate::planctx::is_subquery_retry_sentinel(&err)
                 || crate::planctx::is_stats_load_needs_async_wait(&err)
                 || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
+                || crate::core::plan_cache_utils::is_table_not_resident(&err).is_some()
             {
                 revert_set_var_hints(ctx);
             }
@@ -700,7 +701,8 @@ fn optimize_stmt_plan(
                 if blocked_by(&err).is_some()
                     || crate::planctx::is_subquery_retry_sentinel(&err)
                     || crate::planctx::is_stats_load_needs_async_wait(&err)
-                    || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some() =>
+                    || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
+                    || crate::core::plan_cache_utils::is_table_not_resident(&err).is_some() =>
             {
                 // Propagate boundary blocks and internal retry sentinels (R62 TiFlash replan,
                 // D10.7 index merge, D15.2, lazy EvalSubqueryFirstRow read-TS, SIEVE cache miss)
@@ -1253,7 +1255,10 @@ fn hypo_index_checker(
 ) -> Result<isize, Error> {
     let t = match is.table_by_name(db, tbl) {
         Ok(t) => t,
-        Err(err) if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) => {
+        Err(err)
+            if tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+                || crate::core::plan_cache_utils::is_table_not_resident(&err).is_some() =>
+        {
             return Err(err);
         }
         Err(_) => {
