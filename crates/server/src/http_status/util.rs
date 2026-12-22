@@ -1,0 +1,535 @@
+//! Shared HTTP status-port response, JSON formatting, and query/form parsing helpers
+//! (`pkg/server/handler/util.go`, block `D03.2`).
+
+use serde::Serialize;
+
+/// Standard `Content-Type` header name.
+pub const HEADER_CONTENT_TYPE: &str = "Content-Type";
+/// JSON `Content-Type` value (`pkg/server/handler/util.go:71`).
+pub const CONTENT_TYPE_JSON: &str = "application/json";
+/// Plain-text UTF-8 `Content-Type` value (Go `net/http` default sniff for text).
+pub const CONTENT_TYPE_TEXT: &str = "text/plain; charset=utf-8";
+/// HTML UTF-8 `Content-Type` value (Go `net/http` default sniff for HTML).
+pub const CONTENT_TYPE_HTML: &str = "text/html; charset=utf-8";
+/// ZIP `Content-Type` value (Go `net/http` default sniff for zip bytes).
+pub const CONTENT_TYPE_ZIP: &str = "application/zip";
+
+/// Transport-agnostic HTTP request representation consumed by `tidb_server::http_status`.
+#[derive(Clone, Debug)]
+pub struct HttpRequest<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub query: Option<&'a str>,
+    pub content_type: Option<&'a str>,
+    pub body: &'a [u8],
+}
+
+/// Transport-agnostic HTTP response produced by `tidb_server::http_status`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// Constructs an empty-body response with the given HTTP status code.
+    // glue: lightweight empty HTTP response builder
+    pub fn empty(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    /// Constructs a response with a `Content-Type` header and raw byte body.
+    // glue: lightweight HTTP response builder with content type
+    pub fn with_bytes(status: u16, content_type: &str, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            headers: vec![(HEADER_CONTENT_TYPE.to_owned(), content_type.to_owned())],
+            body,
+        }
+    }
+
+    /// Constructs a response with a `Content-Type` header and UTF-8 string body.
+    // glue: lightweight HTTP response builder with text body
+    pub fn with_text(status: u16, content_type: &str, body: impl Into<String>) -> Self {
+        Self::with_bytes(status, content_type, body.into().into_bytes())
+    }
+
+    /// Sets or replaces a response header (case-insensitive name match).
+    // glue: HTTP response header mutator
+    pub fn set_header(&mut self, name: &str, value: impl Into<String>) {
+        let value = value.into();
+        if let Some((_, existing)) = self
+            .headers
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        {
+            *existing = value;
+        } else {
+            self.headers.push((name.to_owned(), value));
+        }
+    }
+
+    /// Returns the first header value matching `name` (case-insensitive).
+    // glue: HTTP response header accessor
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Returns the response body decoded as UTF-8 (lossy).
+    // glue: test/inspection helper for response body text
+    pub fn body_str(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.body)
+    }
+}
+
+/// Go `handler.WriteError` (`pkg/server/handler/util.go:77-81`): HTTP `400 Bad Request` with
+/// plain-text error string and no trailing newline.
+// go: WriteError L1
+pub fn write_error(err: &str) -> HttpResponse {
+    HttpResponse::with_text(400, CONTENT_TYPE_TEXT, err)
+}
+
+/// Go `handler.WriteData` (`pkg/server/handler/util.go:84-95`): HTTP `200 OK`,
+/// `Content-Type: application/json`, formatted with `json.MarshalIndent(data, "", " ")` (1-space
+/// indent + Go HTML escaping `<`, `>`, `&`, U+2028, U+2029).
+// go: WriteData L1
+pub fn write_data<T: Serialize>(data: &T) -> HttpResponse {
+    match marshal_go_indent_1(data) {
+        Ok(js) => HttpResponse::with_text(200, CONTENT_TYPE_JSON, js),
+        Err(err) => write_error(&err),
+    }
+}
+
+/// Formats an already-Go-encoded compact JSON document (such as `config::marshal_json`,
+/// `DBInfo::marshal_json`, `TableInfo::marshal_json`, or `Job::marshal_json`) with Go's
+/// 1-space `json.Indent(dst, src, "", " ")` and returns a `200 OK` `application/json` response.
+// glue: WriteData adapter for pre-marshaled Go compact JSON
+pub fn write_data_compact_json(compact_json: &str) -> HttpResponse {
+    HttpResponse::with_text(200, CONTENT_TYPE_JSON, indent_go_json_1(compact_json))
+}
+
+/// Serializes `data` matching Go's `encoding/json.MarshalIndent(data, "", " ")`.
+// glue: serde_json + Go HTML escaping + 1-space indent
+pub fn marshal_go_indent_1<T: Serialize>(data: &T) -> Result<String, String> {
+    let compact = serde_json::to_string(data).map_err(|e| e.to_string())?;
+    let escaped = go_escape_json_html(&compact);
+    Ok(indent_go_json_1(&escaped))
+}
+
+/// Applies Go `encoding/json`'s default HTML-safe string escaping (`<`, `>`, `&`, U+2028, U+2029).
+///
+/// Safe to run on valid compact JSON text because none of these 5 characters can appear outside
+/// JSON string literals.
+// glue: Go encoding/json HTML escape pass over compact JSON
+pub fn go_escape_json_html(compact: &str) -> String {
+    if !compact.contains(['<', '>', '&', '\u{2028}', '\u{2029}']) {
+        return compact.to_owned();
+    }
+    let mut out = String::with_capacity(compact.len() + 16);
+    for ch in compact.chars() {
+        match ch {
+            '<' => out.push_str(r"\u003c"),
+            '>' => out.push_str(r"\u003e"),
+            '&' => out.push_str(r"\u0026"),
+            '\u{2028}' => out.push_str(r"\u2028"),
+            '\u{2029}' => out.push_str(r"\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Indents valid compact JSON matching Go's `encoding/json.Indent(dst, src, "", " ")`:
+/// 1 space per nesting level, `: ` after object keys, and empty `{}` / `[]` kept compact.
+// glue: Go encoding/json.Indent(dst, src, "", " ") over compact JSON preserving key order
+pub fn indent_go_json_1(compact: &str) -> String {
+    let bytes = compact.as_bytes();
+    let mut out = String::with_capacity(compact.len() + compact.len() / 4);
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            // Preserve multi-byte UTF-8 characters intact by copying slice.
+            if escaped {
+                escaped = false;
+                let ch_len = utf8_char_len(bytes[i]);
+                out.push_str(&compact[i..i + ch_len]);
+                i += ch_len;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+                out.push('\\');
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+                out.push('"');
+                i += 1;
+                continue;
+            }
+            let ch_len = utf8_char_len(bytes[i]);
+            out.push_str(&compact[i..i + ch_len]);
+            i += ch_len;
+            continue;
+        }
+
+        match b {
+            b'"' => {
+                in_string = true;
+                out.push('"');
+                i += 1;
+            }
+            b'{' | b'[' => {
+                let closing = if b == b'{' { b'}' } else { b']' };
+                let next_non_ws = skip_json_ws(bytes, i + 1);
+                if next_non_ws < bytes.len() && bytes[next_non_ws] == closing {
+                    out.push(b as char);
+                    out.push(closing as char);
+                    i = next_non_ws + 1;
+                } else {
+                    out.push(b as char);
+                    depth += 1;
+                    push_indent(&mut out, depth);
+                    i += 1;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                push_indent(&mut out, depth);
+                out.push(b as char);
+                i += 1;
+            }
+            b',' => {
+                out.push(',');
+                push_indent(&mut out, depth);
+                i += 1;
+            }
+            b':' => {
+                out.push_str(": ");
+                i += 1;
+            }
+            b' ' | b'\t' | b'\n' | b'\r' => {
+                i += 1;
+            }
+            _ => {
+                let ch_len = utf8_char_len(b);
+                out.push_str(&compact[i..i + ch_len]);
+                i += ch_len;
+            }
+        }
+    }
+    out
+}
+
+fn push_indent(out: &mut String, depth: usize) {
+    out.push('\n');
+    for _ in 0..depth {
+        out.push(' ');
+    }
+}
+
+fn skip_json_ws(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t' | b'\n' | b'\r') {
+        idx += 1;
+    }
+    idx
+}
+
+fn utf8_char_len(first_byte: u8) -> usize {
+    if first_byte < 0x80 {
+        1
+    } else if first_byte < 0xE0 {
+        2
+    } else if first_byte < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Go `handler.ExtractTableAndPartitionName` (`pkg/server/handler/util.go:98-110`):
+/// extracts `(table, partition)` from `"table(partition)"`.
+// go: ExtractTableAndPartitionName L1
+pub fn extract_table_and_partition_name(s: &str) -> (&str, &str) {
+    let Some(start) = s.find('(') else {
+        return (s, "");
+    };
+    let Some(end) = s.find(')') else {
+        return (s, "");
+    };
+    if end < start {
+        return (s, "");
+    }
+    (&s[..start], &s[start + 1..end])
+}
+
+/// Percent-decodes a URL path segment (does NOT turn `+` into space).
+// glue: path-segment percent decoder
+pub fn percent_decode_path_segment(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Decodes a single `application/x-www-form-urlencoded` key or value (`+` -> space, `%XX` -> byte).
+// glue: form-urlencoded component decoder
+pub fn percent_decode_form(s: &str) -> Result<String, String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    let bad = String::from_utf8_lossy(&bytes[i..]);
+                    return Err(format!("invalid URL escape \"{bad}\""));
+                }
+                let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
+                    let bad = String::from_utf8_lossy(&bytes[i..i + 3]);
+                    return Err(format!("invalid URL escape \"{bad}\""));
+                };
+                out.push((h << 4) | l);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parses URL query + POST form body matching Go `(*http.Request).ParseForm()`:
+/// POST body is parsed only when `Content-Type` has media type `application/x-www-form-urlencoded`
+/// (case-insensitive, ignoring parameters such as `; charset=utf-8`); POST form entries come first
+/// (taking precedence in `Form.Get(k)`), followed by URL query parameters.
+// glue: Go http.Request.ParseForm equivalent
+pub fn parse_form_params(
+    query: Option<&str>,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    let mut first_err: Option<String> = None;
+
+    let mut parse_into = |raw: &str| {
+        if raw.is_empty() {
+            return;
+        }
+        for pair in raw.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            if pair.contains(';') {
+                if first_err.is_none() {
+                    first_err = Some("invalid semicolon separator in query".to_owned());
+                }
+                continue;
+            }
+            let (raw_k, raw_v) = match pair.split_once('=') {
+                Some((k, v)) => (k, v),
+                None => (pair, ""),
+            };
+            let k = match percent_decode_form(raw_k) {
+                Ok(v) => v,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
+            };
+            let v = match percent_decode_form(raw_v) {
+                Ok(v) => v,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
+            };
+            out.push((k, v));
+        }
+    };
+
+    let is_form_body = content_type.is_some_and(|ct| {
+        ct.split(';').next().is_some_and(|mt| {
+            mt.trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
+    });
+    if is_form_body && !body.is_empty() {
+        let body_str = String::from_utf8_lossy(body);
+        parse_into(&body_str);
+    }
+    if let Some(q) = query {
+        parse_into(q);
+    }
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(out)
+}
+
+/// Returns the first value for `key` in a parsed form list (matching Go `url.Values.Get`).
+// glue: Go url.Values.Get helper
+pub fn form_get<'a>(params: &'a [(String, String)], key: &str) -> &'a str {
+    params
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("")
+}
+
+/// Returns `true` if query parameter `key` is present with a non-empty value.
+// glue: Go URL.Query().Get(key) != "" check
+pub fn query_param_non_empty(query: Option<&str>, key: &str) -> bool {
+    let Some(q) = query else {
+        return false;
+    };
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return !v.is_empty();
+        }
+    }
+    false
+}
+
+/// Exact Go `strconv.ParseBool` (`"1"`, `"t"`, `"T"`, `"true"`, `"TRUE"`, `"True"` /
+/// `"0"`, `"f"`, `"F"`, `"false"`, `"FALSE"`, `"False"`).
+// glue: Go strconv.ParseBool matcher
+pub fn parse_go_bool(s: &str) -> Result<bool, &'static str> {
+    match s {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => Ok(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => Ok(false),
+        _ => Err("illegal argument"),
+    }
+}
+
+/// Formats `host` and `port` matching Go `net.JoinHostPort` (brackets IPv6 literals).
+// glue: Go net.JoinHostPort equivalent
+pub fn format_go_host_port(host: &str, port: u16) -> String {
+    let bare = host.trim_matches(|c| c == '[' || c == ']');
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_table_and_partition_matches_go() {
+        assert_eq!(extract_table_and_partition_name("t1"), ("t1", ""));
+        assert_eq!(extract_table_and_partition_name("t1(p0)"), ("t1", "p0"));
+        assert_eq!(extract_table_and_partition_name("t1(p0"), ("t1(p0", ""));
+        assert_eq!(extract_table_and_partition_name("t1)p0("), ("t1)p0(", ""));
+    }
+
+    #[test]
+    fn write_data_and_indent_match_go_format() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("a<b".to_owned(), "x&y>z".to_owned());
+        map.insert("empty".to_owned(), String::new());
+        let resp = write_data(&map);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.header(HEADER_CONTENT_TYPE), Some(CONTENT_TYPE_JSON));
+        assert_eq!(
+            resp.body_str(),
+            "{\n \"a\\u003cb\": \"x\\u0026y\\u003ez\",\n \"empty\": \"\"\n}"
+        );
+
+        assert_eq!(indent_go_json_1("{}"), "{}");
+        assert_eq!(indent_go_json_1("[]"), "[]");
+        assert_eq!(
+            indent_go_json_1(r#"{"a":{},"b":[],"c":[1,{"k":"v"}]}"#),
+            "{\n \"a\": {},\n \"b\": [],\n \"c\": [\n  1,\n  {\n   \"k\": \"v\"\n  }\n ]\n}"
+        );
+    }
+
+    #[test]
+    fn write_error_has_no_trailing_newline() {
+        let resp = write_error("illegal argument");
+        assert_eq!(resp.status, 400);
+        assert_eq!(resp.header(HEADER_CONTENT_TYPE), Some(CONTENT_TYPE_TEXT));
+        assert_eq!(resp.body_str(), "illegal argument");
+    }
+
+    #[test]
+    fn parse_form_precedence_body_over_query() {
+        let params = parse_form_params(
+            Some("log_level=warn&a=1"),
+            Some("application/x-www-form-urlencoded; charset=utf-8"),
+            b"log_level=debug&b=hello+world",
+        )
+        .unwrap();
+        assert_eq!(form_get(&params, "log_level"), "debug");
+        assert_eq!(form_get(&params, "a"), "1");
+        assert_eq!(form_get(&params, "b"), "hello world");
+
+        // Non-form Content-Type leaves POST body unread (matching Go req.ParseForm).
+        let json_params =
+            parse_form_params(Some("a=1"), Some("application/json"), br#"{"pct":"100%"}"#).unwrap();
+        assert_eq!(form_get(&json_params, "a"), "1");
+
+        // Semicolon separator is rejected like Go url.ParseQuery.
+        assert!(parse_form_params(Some("a=1;b=2"), None, b"").is_err());
+    }
+
+    #[test]
+    fn percent_decode_form_invalid_multibyte_escape_does_not_panic() {
+        assert!(percent_decode_form("%中").is_err());
+        assert!(percent_decode_form("%aé").is_err());
+        assert!(percent_decode_form("%").is_err());
+        assert!(percent_decode_form("%a").is_err());
+    }
+}
