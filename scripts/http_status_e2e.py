@@ -6,7 +6,10 @@ node and asserts:
   1. Exact HTTP status code parity (except documented divergences).
   2. Exact header parity for Content-Type and (whenever set) CORS / pprof /
      Content-Disposition / X-Content-Type-Options headers.
-  3. Byte-for-byte response body parity after explicit Spec §6.2 normalizations.
+  3. Byte-for-byte response body parity after explicit Spec §6.2 normalizations
+     applied directly to raw JSON byte spans (preserving exact field order,
+     whitespace/indentation, JSON types, and number formatting — never
+     re-serializing with json.dumps or sorting struct keys).
   4. Byte-for-byte error-path parity (WriteError 400 + exact error text).
 """
 
@@ -65,7 +68,12 @@ def send_http(
         conn.close()
 
 
-def compare_headers(name: str, go_r: Resp, rs_r: Resp, ignore_headers: set[str] | None = None) -> list[str]:
+def compare_headers(
+    name: str,
+    go_r: Resp,
+    rs_r: Resp,
+    ignore_headers: set[str] | None = None,
+) -> list[str]:
     errs: list[str] = []
     ignore = ignore_headers or set()
     for h in TRACKED_HEADERS:
@@ -78,43 +86,326 @@ def compare_headers(name: str, go_r: Resp, rs_r: Resp, ignore_headers: set[str] 
     return errs
 
 
-def normalize_server_info(obj: dict[str, Any], shared_cluster: bool) -> None:
-    # ADR 0005 documented extension present on tidb-rs ServerInfo.
-    obj.pop("disable_rpc", None)
-    if not shared_cluster:
-        for k in ("version", "git_hash", "ddl_id", "ip", "listening_port", "status_port", "start_timestamp", "server_id", "labels"):
-            if k in obj:
-                obj[k] = f"<{k}>"
+# ---------------------------------------------------------------------------
+# Raw-JSON span transformer (Spec §6.2)
+#
+# Operates directly on raw UTF-8 JSON bytes without re-serializing or
+# reordering struct fields:
+#   - `mask_paths`: replaces ONLY the value token slice with a type-tagged
+#     placeholder (`"<str>"`, `<int>`, `<float>`, `<bool>`, `<null>`, `<obj>`,
+#     `<arr>`) so key names, field order, whitespace, indentation, and JSON
+#     types / integer-vs-float formatting stay strictly checked byte-for-byte.
+#   - `strip_paths`: removes documented extension object members (with their
+#     adjacent comma/whitespace) without altering any other byte.
+#   - `sort_array_paths`: sorts elements of Go map-iteration arrays (e.g.
+#     `all_servers_diff_versions`) while keeping each element's raw field
+#     order and exact bytes intact.
+# ---------------------------------------------------------------------------
+
+
+def _path_matches(path: tuple[str, ...], patterns: set[tuple[str, ...]]) -> bool:
+    for pat in patterns:
+        if len(pat) != len(path):
+            continue
+        if all(p == "*" or p == k for p, k in zip(pat, path)):
+            return True
+    return False
+
+
+def _find_sort_fn(
+    path: tuple[str, ...],
+    sort_array_paths: dict[tuple[str, ...], Callable[[Any], Any]],
+) -> Callable[[Any], Any] | None:
+    for pat, fn in sort_array_paths.items():
+        if len(pat) == len(path) and all(p == "*" or p == k for p, k in zip(pat, path)):
+            return fn
+    return None
+
+
+def _type_placeholder(raw_val: str) -> str:
+    c = raw_val[0]
+    if c == '"':
+        return '"<str>"'
+    if c == "{":
+        return "<obj>"
+    if c == "[":
+        return "<arr>"
+    if raw_val in ("true", "false"):
+        return "<bool>"
+    if raw_val == "null":
+        return "<null>"
+    if "." in raw_val or "e" in raw_val or "E" in raw_val:
+        return "<float>"
+    return "<int>"
+
+
+class _RawJsonTransformer:
+    def __init__(
+        self,
+        text: str,
+        mask_paths: set[tuple[str, ...]],
+        strip_paths: set[tuple[str, ...]],
+        sort_array_paths: dict[tuple[str, ...], Callable[[Any], Any]],
+    ) -> None:
+        self.s = text
+        self.n = len(text)
+        self.mask_paths = mask_paths
+        self.strip_paths = strip_paths
+        self.sort_array_paths = sort_array_paths
+
+    def _skip_ws(self, i: int) -> int:
+        s, n = self.s, self.n
+        while i < n and s[i] in " \t\r\n":
+            i += 1
+        return i
+
+    def _scan_string(self, i: int) -> int:
+        s, n = self.s, self.n
+        assert s[i] == '"'
+        i += 1
+        while i < n:
+            ch = s[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                return i + 1
+            i += 1
+        raise ValueError("unterminated JSON string")
+
+    def _scan_primitive(self, i: int) -> int:
+        s, n = self.s, self.n
+        while i < n and s[i] not in " \t\r\n,]}":
+            i += 1
+        return i
+
+    def transform_root(self) -> str:
+        ws_start = self._skip_ws(0)
+        end, out = self._transform_value(ws_start, ())
+        return self.s[:ws_start] + out + self.s[end:]
+
+    def _transform_value(self, i: int, path: tuple[str, ...]) -> tuple[int, str]:
+        ch = self.s[i]
+        if ch == "{":
+            end, raw_out = self._transform_object(i, path)
+        elif ch == "[":
+            end, raw_out = self._transform_array(i, path)
+        elif ch == '"':
+            end = self._scan_string(i)
+            raw_out = self.s[i:end]
+        else:
+            end = self._scan_primitive(i)
+            raw_out = self.s[i:end]
+
+        if _path_matches(path, self.mask_paths):
+            return end, _type_placeholder(self.s[i:end])
+        return end, raw_out
+
+    def _transform_object(self, start: int, path: tuple[str, ...]) -> tuple[int, str]:
+        s = self.s
+        i = self._skip_ws(start + 1)
+        if s[i] == "}":
+            return i + 1, s[start : i + 1]
+
+        # Collect (key_start, val_end, transformed_member_text, stripped) for each member.
+        members: list[tuple[int, int, str, bool]] = []
+        while True:
+            key_start = self._skip_ws(i)
+            key_end = self._scan_string(key_start)
+            key = json.loads(s[key_start:key_end])
+            colon = self._skip_ws(key_end)
+            assert s[colon] == ":"
+            val_start = self._skip_ws(colon + 1)
+            child_path = path + (key,)
+            val_end, val_out = self._transform_value(val_start, child_path)
+            stripped = _path_matches(child_path, self.strip_paths)
+            member_text = s[key_start:val_start] + val_out
+            members.append((key_start, val_end, member_text, stripped))
+
+            after = self._skip_ws(val_end)
+            if s[after] == ",":
+                i = after + 1
+                continue
+            assert s[after] == "}"
+            close_brace = after
+            break
+
+        kept = [idx for idx, m in enumerate(members) if not m[3]]
+        if not kept:
+            return close_brace + 1, "{}"
+
+        # Rebuild object preserving exact whitespace/separators from original raw bytes.
+        first_orig_kstart = members[0][0]
+        last_orig_vend = members[-1][1]
+        prefix = s[start:first_orig_kstart]
+        suffix = s[last_orig_vend : close_brace + 1]
+
+        parts: list[str] = [prefix]
+        for pos_in_kept, m_idx in enumerate(kept):
+            if pos_in_kept > 0:
+                # Reuse the separator immediately preceding this member in the original text.
+                prev_vend = members[m_idx - 1][1]
+                cur_kstart = members[m_idx][0]
+                parts.append(s[prev_vend:cur_kstart])
+            parts.append(members[m_idx][2])
+        parts.append(suffix)
+        return close_brace + 1, "".join(parts)
+
+    def _transform_array(self, start: int, path: tuple[str, ...]) -> tuple[int, str]:
+        s = self.s
+        i = self._skip_ws(start + 1)
+        if s[i] == "]":
+            return i + 1, s[start : i + 1]
+
+        elems: list[tuple[int, int, str, str]] = []
+        while True:
+            el_start = self._skip_ws(i)
+            el_end, el_out = self._transform_value(el_start, path + ("*",))
+            elems.append((el_start, el_end, s[el_start:el_end], el_out))
+            after = self._skip_ws(el_end)
+            if s[after] == ",":
+                i = after + 1
+                continue
+            assert s[after] == "]"
+            close_bracket = after
+            break
+
+        sort_fn = _find_sort_fn(path, self.sort_array_paths)
+        ordered_outs = [e[3] for e in elems]
+        if sort_fn is not None and len(elems) > 1:
+            paired = [(sort_fn(json.loads(e[2])), e[3]) for e in elems]
+            paired.sort(key=lambda item: item[0])
+            ordered_outs = [p[1] for p in paired]
+
+        parts: list[str] = [s[start : elems[0][0]]]
+        for idx, out in enumerate(ordered_outs):
+            if idx > 0:
+                parts.append(s[elems[idx - 1][1] : elems[idx][0]])
+            parts.append(out)
+        parts.append(s[elems[-1][1] : close_bracket + 1])
+        return close_bracket + 1, "".join(parts)
+
+
+def normalize_raw_json(
+    body: bytes,
+    *,
+    mask_paths: set[tuple[str, ...]] | None = None,
+    strip_paths: set[tuple[str, ...]] | None = None,
+    sort_array_paths: dict[tuple[str, ...], Callable[[Any], Any]] | None = None,
+) -> bytes:
+    text = body.decode("utf-8")
+    tr = _RawJsonTransformer(
+        text,
+        mask_paths=mask_paths or set(),
+        strip_paths=strip_paths or set(),
+        sort_array_paths=sort_array_paths or {},
+    )
+    return tr.transform_root().encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Per-endpoint Spec §6.2 raw-JSON normalizers
+# ---------------------------------------------------------------------------
 
 
 def normalize_status(body: bytes) -> bytes:
-    d = json.loads(body)
-    d["connections"] = 0
-    d["version"] = "<version>"
-    d["git_hash"] = "<git_hash>"
-    if "status" in d and isinstance(d["status"], dict):
-        d["status"]["init_stats_percentage"] = "<pct>"
-    return json.dumps(d, sort_keys=False, separators=(",", ":")).encode()
+    # Only volatile instance fields are type-masked; raw field order, spacing, and types stay exact.
+    return normalize_raw_json(
+        body,
+        mask_paths={
+            ("connections",),
+            ("version",),
+            ("git_hash",),
+            ("status", "init_stats_percentage"),
+        },
+    )
 
 
 def normalize_info(body: bytes) -> bytes:
-    d = json.loads(body)
-    d["is_owner"] = "<is_owner>"
-    d["max_procs"] = "<max_procs>"
-    d["gogc"] = "<gogc>"
-    normalize_server_info(d, shared_cluster=False)
-    return json.dumps(d, indent=1).encode()
+    # Mask instance-specific & documented Go/rs runtime fields (`is_owner`, `max_procs`, `gogc`)
+    # and strip documented ADR 0005 `disable_rpc`; preserve exact struct field order and formatting.
+    return normalize_raw_json(
+        body,
+        mask_paths={
+            ("is_owner",),
+            ("max_procs",),
+            ("gogc",),
+            ("version",),
+            ("git_hash",),
+            ("ddl_id",),
+            ("ip",),
+            ("listening_port",),
+            ("status_port",),
+            ("start_timestamp",),
+            ("server_id",),
+            ("labels",),
+        },
+        strip_paths={("disable_rpc",)},
+    )
 
 
 def normalize_info_all(body: bytes) -> bytes:
-    d = json.loads(body)
-    if "all_servers_info" in d and isinstance(d["all_servers_info"], dict):
-        for v in d["all_servers_info"].values():
-            if isinstance(v, dict):
-                v.pop("disable_rpc", None)
-    if "all_servers_diff_versions" in d and isinstance(d["all_servers_diff_versions"], list):
-        d["all_servers_diff_versions"].sort(key=lambda x: (x.get("version", ""), x.get("git_hash", "")))
-    return json.dumps(d, indent=1, sort_keys=True).encode()
+    # Preserve exact struct field order inside every ServerInfo and ServerVersionInfo; only strip
+    # documented ADR 0005 `disable_rpc` and sort Go's map-iteration `all_servers_diff_versions` array.
+    return normalize_raw_json(
+        body,
+        strip_paths={("all_servers_info", "*", "disable_rpc")},
+        sort_array_paths={
+            ("all_servers_diff_versions",): lambda x: (
+                x.get("version", ""),
+                x.get("git_hash", ""),
+            )
+        },
+    )
+
+
+# Deployment-specific config keys that necessarily differ between the Go and tidb-rs nodes running
+# side by side in a shared cluster (ports, log file path, socket, tmp dir, labels, etc.).
+CONFIG_DEPLOYMENT_MASK_PATHS: set[tuple[str, ...]] = {
+    ("host",),
+    ("advertise-address",),
+    ("port",),
+    ("path",),
+    ("socket",),
+    ("tmp-storage-path",),
+    ("temp-dir",),
+    ("labels",),
+    ("log", "file", "filename"),
+    ("status", "status-host"),
+    ("status", "status-port"),
+    ("security", "auto-tls"),
+    # When tidb-rs joins a cluster with --schema-sync, lease/host/port may match or differ per CLI.
+    ("lease",),
+    ("cors",),
+}
+
+# Documented tidb-rs-only config extensions (`docs/compatibility.md`: R43 plaintext-health-check,
+# R39/A3/other rs-only keys if present in Config serialization).
+CONFIG_RS_EXTENSION_STRIP_PATHS: set[tuple[str, ...]] = {
+    ("status", "plaintext-health-check"),
+    ("tidb-rs",),
+}
+
+
+def normalize_config_or_settings(body: bytes, *, strip_rs_extensions: bool) -> bytes:
+    return normalize_raw_json(
+        body,
+        mask_paths=CONFIG_DEPLOYMENT_MASK_PATHS,
+        strip_paths=CONFIG_RS_EXTENSION_STRIP_PATHS if strip_rs_extensions else set(),
+    )
+
+
+def first_diff_snippet(a: bytes, b: bytes, ctx: int = 120) -> str:
+    limit = min(len(a), len(b))
+    idx = 0
+    while idx < limit and a[idx] == b[idx]:
+        idx += 1
+    lo = max(0, idx - ctx)
+    return (
+        f"first diff at byte {idx} (go len={len(a)}, rs len={len(b)}):\n"
+        f"  go: {a[lo : idx + ctx]!r}\n"
+        f"  rs: {b[lo : idx + ctx]!r}"
+    )
 
 
 def run_diff_case(
@@ -125,6 +416,8 @@ def run_diff_case(
     path: str,
     body: bytes = b"",
     headers: dict[str, str] | None = None,
+    go_normalizer: Callable[[bytes], bytes] | None = None,
+    rs_normalizer: Callable[[bytes], bytes] | None = None,
     normalizer: Callable[[bytes], bytes] | None = None,
     ignore_headers: set[str] | None = None,
 ) -> list[str]:
@@ -134,54 +427,75 @@ def run_diff_case(
     if go_r.status != rs_r.status:
         errs.append(f"[{name}] status mismatch: go={go_r.status} vs rs={rs_r.status}")
     errs.extend(compare_headers(name, go_r, rs_r, ignore_headers=ignore_headers))
-    gb = normalizer(go_r.body) if normalizer else go_r.body
-    rb = normalizer(rs_r.body) if normalizer else rs_r.body
+    gn = go_normalizer or normalizer
+    rn = rs_normalizer or normalizer
+    gb = gn(go_r.body) if gn else go_r.body
+    rb = rn(rs_r.body) if rn else rs_r.body
     if gb != rb:
-        errs.append(
-            f"[{name}] body mismatch:\n  go ({len(gb)}B): {gb[:300]!r}\n  rs ({len(rb)}B): {rb[:300]!r}"
-        )
+        errs.append(f"[{name}] body mismatch ({first_diff_snippet(gb, rb)})")
     return errs
 
 
-def run_s1a(go_url: str, rs_url: str) -> list[str]:
+def run_s1a(
+    go_url: str,
+    rs_url: str,
+    cors_origin: str | None = None,
+    rs_cors_url: str | None = None,
+    go_cors_url: str | None = None,
+) -> list[str]:
     errs: list[str] = []
 
-    # 1. Core read-only routes (200 OK).
+    # 1. Core read-only routes (200 OK) — raw byte-for-byte after explicit field masking.
     errs.extend(run_diff_case(go_url, rs_url, "GET /", "GET", "/"))
     errs.extend(run_diff_case(go_url, rs_url, "GET /status", "GET", "/status", normalizer=normalize_status))
     errs.extend(run_diff_case(go_url, rs_url, "GET /info", "GET", "/info", normalizer=normalize_info))
     errs.extend(run_diff_case(go_url, rs_url, "GET /info/all", "GET", "/info/all", normalizer=normalize_info_all))
 
-    # /config (compact JSON + trailing \n) & /settings (1-space-indented WriteData).
-    go_cfg = send_http(go_url, "GET", "/config")
-    rs_cfg = send_http(rs_url, "GET", "/config")
-    if go_cfg.status != 200 or rs_cfg.status != 200:
-        errs.append(f"[GET /config] status go={go_cfg.status} rs={rs_cfg.status}")
-    errs.extend(compare_headers("GET /config", go_cfg, rs_cfg))
-    if go_cfg.body.endswith(b"\n") != rs_cfg.body.endswith(b"\n"):
-        errs.append(f"[GET /config] trailing newline mismatch: go={go_cfg.body.endswith(b'\\n')} rs={rs_cfg.body.endswith(b'\\n')}")
-    go_cfg_keys = list(json.loads(go_cfg.body).keys())
-    rs_cfg_keys = list(json.loads(rs_cfg.body).keys())
-    if go_cfg_keys != rs_cfg_keys:
-        errs.append(f"[GET /config] top-level key order mismatch: go={go_cfg_keys} vs rs={rs_cfg_keys}")
-
-    go_set = send_http(go_url, "GET", "/settings")
-    rs_set = send_http(rs_url, "GET", "/settings")
-    if go_set.status != 200 or rs_set.status != 200:
-        errs.append(f"[GET /settings] status go={go_set.status} rs={rs_set.status}")
-    errs.extend(compare_headers("GET /settings", go_set, rs_set))
-    if not rs_set.body.startswith(b"{\n "):
-        errs.append(f"[GET /settings] expected 1-space indent, got {rs_set.body[:32]!r}")
-    if list(json.loads(go_set.body).keys()) != list(json.loads(rs_set.body).keys()):
-        errs.append("[GET /settings] top-level key order mismatch vs Go")
+    # /config (compact JSON + trailing \n) & /settings (1-space-indented WriteData):
+    # Full raw byte-for-byte body diff after masking only listed deployment keys and stripping
+    # documented tidb-rs-only config extension keys.
+    errs.extend(
+        run_diff_case(
+            go_url,
+            rs_url,
+            "GET /config",
+            "GET",
+            "/config",
+            go_normalizer=lambda b: normalize_config_or_settings(b, strip_rs_extensions=False),
+            rs_normalizer=lambda b: normalize_config_or_settings(b, strip_rs_extensions=True),
+        )
+    )
+    errs.extend(
+        run_diff_case(
+            go_url,
+            rs_url,
+            "GET /settings",
+            "GET",
+            "/settings",
+            go_normalizer=lambda b: normalize_config_or_settings(b, strip_rs_extensions=False),
+            rs_normalizer=lambda b: normalize_config_or_settings(b, strip_rs_extensions=True),
+        )
+    )
 
     # 2. /upgrade/show (go-bug-kept double write, exact 40-byte match in normal state) + errors.
     errs.extend(run_diff_case(go_url, rs_url, "POST /upgrade/show", "POST", "/upgrade/show"))
     errs.extend(run_diff_case(go_url, rs_url, "GET /upgrade/show", "GET", "/upgrade/show"))
     errs.extend(run_diff_case(go_url, rs_url, "POST /upgrade/bogus", "POST", "/upgrade/bogus"))
 
-    # 3. /labels error paths + valid POST (empty object and JSON null).
+    # 3. /labels: fixed label payload byte-for-byte (ZERO masking!), plus empty object & null
+    # (stripping only documented tidb-rs forced `role: read-only` label when Go has no role label).
     errs.extend(run_diff_case(go_url, rs_url, "GET /labels", "GET", "/labels"))
+    errs.extend(
+        run_diff_case(
+            go_url,
+            rs_url,
+            "POST /labels fixed labels (zero-mask byte-for-byte)",
+            "POST",
+            "/labels",
+            b'{"role":"read-only","zone":"e2e"}',
+            {"Content-Type": "application/json"},
+        )
+    )
     for label_name, payload in (("POST /labels empty object", b"{}"), ("POST /labels null", b"null")):
         errs.extend(
             run_diff_case(
@@ -192,7 +506,8 @@ def run_s1a(go_url: str, rs_url: str) -> list[str]:
                 "/labels",
                 payload,
                 {"Content-Type": "application/json"},
-                normalizer=lambda b: b"<labels-json>" if json.loads(b) is not None else b"bad",
+                go_normalizer=lambda b: normalize_raw_json(b, strip_paths={("role",)}),
+                rs_normalizer=lambda b: normalize_raw_json(b, strip_paths={("role",)}),
             )
         )
 
@@ -229,7 +544,42 @@ def run_s1a(go_url: str, rs_url: str) -> list[str]:
     # 5. Unmatched 404 path byte-for-byte.
     errs.extend(run_diff_case(go_url, rs_url, "GET /nonexistent 404", "GET", "/nonexistent"))
 
-    # 6. All 16 fenced route groups + 3 fenced POST /settings params on tidb-rs (Decision A/B/C, D1).
+    # 6. /optimize_trace/dump:
+    # - With ?forward=true / ?forward=1, Go returns 404 empty body cleanly (plan_replayer.go:135),
+    #   so compare byte-for-byte directly against Go v8.5.8.
+    # - Without ?forward, Go panics on nil err at plan_replayer.go:192 (documented go-bug-fixed in
+    #   docs/compatibility.md); tidb-rs returns clean 404 + "can't find dump file <name> in any remote server".
+    # - Non-clean path traversal: Go ServeMux answers 301; tidb-rs rejects directly with 400.
+    errs.extend(
+        run_diff_case(
+            go_url,
+            rs_url,
+            "GET /optimize_trace/dump/nosuch.zip?forward=true",
+            "GET",
+            "/optimize_trace/dump/nosuch.zip?forward=true",
+        )
+    )
+    errs.extend(
+        run_diff_case(
+            go_url,
+            rs_url,
+            "GET /optimize_trace/dump/nosuch.zip?forward=1",
+            "GET",
+            "/optimize_trace/dump/nosuch.zip?forward=1",
+        )
+    )
+    ot_missing = send_http(rs_url, "GET", "/optimize_trace/dump/nosuch.zip")
+    expected_ot_body = b"can't find dump file nosuch.zip in any remote server"
+    if ot_missing.status != 404 or ot_missing.body != expected_ot_body:
+        errs.append(
+            f"[GET /optimize_trace/dump/nosuch.zip] expected 404 {expected_ot_body!r}, got "
+            f"status={ot_missing.status} body={ot_missing.body!r}"
+        )
+    ot_trav_rs = send_http(rs_url, "GET", "/optimize_trace/dump/..%2Fx")
+    if ot_trav_rs.status != 400:
+        errs.append(f"[GET /optimize_trace/dump/..%2Fx] expected rs 400, got {ot_trav_rs.status}")
+
+    # 7. All 16 fenced route groups + 3 fenced POST /settings params on tidb-rs (Decision A/B/C, D1).
     fenced_paths = [
         ("POST", "/upgrade/start"),
         ("POST", "/upgrade/finish"),
@@ -264,7 +614,13 @@ def run_s1a(go_url: str, rs_url: str) -> list[str]:
             )
 
     for param in ("tidb_enable_async_commit=1", "tidb_enable_1pc=1", "tidb_enable_mutation_checker=1"):
-        r = send_http(rs_url, "POST", "/settings", body=f"deadlock_history_capacity=99&{param}".encode(), headers=form_hdr)
+        r = send_http(
+            rs_url,
+            "POST",
+            "/settings",
+            body=f"deadlock_history_capacity=99&{param}".encode(),
+            headers=form_hdr,
+        )
         if r.status != 400 or r.headers.get("content-type") != "text/plain; charset=utf-8" or r.body.decode() != FENCE_MSG:
             errs.append(
                 f"[FENCE POST /settings {param}] expected 400 FENCE_MSG, got "
@@ -275,6 +631,31 @@ def run_s1a(go_url: str, rs_url: str) -> list[str]:
     if after_cfg.get("pessimistic-txn", {}).get("deadlock-history-capacity") == 99:
         errs.append("[FENCE POST /settings atomicity] deadlock-history-capacity was mutated to 99!")
 
+    # 8. Optional explicit CORS verification (when `cors = <origin>` is configured).
+    if cors_origin is not None:
+        expected_methods = "GET"
+        target_rs = rs_cors_url or rs_url
+        target_go = go_cors_url or (go_url if rs_cors_url is None else None)
+        for label, method, path, want_status in (
+            ("CORS 200 /status", "GET", "/status", 200),
+            ("CORS 404 /nonexistent", "GET", "/nonexistent", 404),
+            ("CORS fenced POST /ddl/owner/resign", "POST", "/ddl/owner/resign", 400),
+        ):
+            r = send_http(target_rs, method, path)
+            if (
+                r.status != want_status
+                or r.headers.get("access-control-allow-origin") != cors_origin
+                or r.headers.get("access-control-allow-methods") != expected_methods
+            ):
+                errs.append(
+                    f"[{label}] CORS mismatch on rs: status={r.status} "
+                    f"origin={r.headers.get('access-control-allow-origin')!r} "
+                    f"methods={r.headers.get('access-control-allow-methods')!r}"
+                )
+            if target_go is not None and path != "/ddl/owner/resign":
+                gr = send_http(target_go, method, path)
+                errs.extend(compare_headers(label, gr, r))
+
     return errs
 
 
@@ -283,9 +664,30 @@ def main() -> int:
     ap.add_argument("--go-status", required=True, help="Go TiDB v8.5.8 status base URL, e.g. http://127.0.0.1:10080")
     ap.add_argument("--rs-status", required=True, help="tidb-rs status base URL, e.g. http://127.0.0.1:10081")
     ap.add_argument("--slice", default="s1a", choices=["s1a"], help="D03.2 slice to verify")
+    ap.add_argument(
+        "--cors-origin",
+        default=None,
+        help="Expected Access-Control-Allow-Origin when `cors` is configured",
+    )
+    ap.add_argument(
+        "--rs-cors-status",
+        default=None,
+        help="Optional separate tidb-rs status URL configured with `cors` (defaults to --rs-status)",
+    )
+    ap.add_argument(
+        "--go-cors-status",
+        default=None,
+        help="Optional separate Go TiDB status URL configured with `cors`",
+    )
     args = ap.parse_args()
 
-    errs = run_s1a(args.go_status, args.rs_status)
+    errs = run_s1a(
+        args.go_status,
+        args.rs_status,
+        cors_origin=args.cors_origin,
+        rs_cors_url=args.rs_cors_status,
+        go_cors_url=args.go_cors_status,
+    )
     if errs:
         print(f"FAIL ({len(errs)} mismatches):", file=sys.stderr)
         for e in errs:
