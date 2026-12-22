@@ -75,6 +75,7 @@ impl Default for MetaReadPolicy {
 
 impl MetaReadPolicy {
     /// Returns the per-try timeout duration for `tier`.
+    // glue: select probe vs full-load timeout duration
     pub fn timeout_for(&self, tier: MetaReadTier) -> Duration {
         match tier {
             MetaReadTier::Probe => self.probe_timeout,
@@ -83,6 +84,7 @@ impl MetaReadPolicy {
     }
 
     /// Returns the per-try timeout in milliseconds (`0` when disabled).
+    // glue: convert tiered timeout to TiKVClientReadTimeout milliseconds
     pub fn timeout_ms(&self, tier: MetaReadTier) -> u64 {
         let d = self.timeout_for(tier);
         if d.is_zero() {
@@ -93,6 +95,7 @@ impl MetaReadPolicy {
 
     /// Applies high request priority, internal `RequestSource`, and the tiered
     /// `TiKVClientReadTimeout` onto a snapshot handle used for control-plane reads.
+    // glue: apply control-plane priority, internal source, and tiered timeout to KV snapshot
     pub fn apply_snapshot_options(
         &self,
         snap: &dyn Snapshot,
@@ -109,6 +112,7 @@ impl MetaReadPolicy {
     }
 
     /// Computes the maximum retry budget allowed within `schema_lease`.
+    // glue: compute retry budget bounded by schema_lease
     pub fn effective_retry_budget(&self, schema_lease: Duration) -> Duration {
         match self.max_retry_budget {
             Some(cap) => cap.min(schema_lease),
@@ -118,6 +122,7 @@ impl MetaReadPolicy {
 
     /// Returns the jittered delay for zero-based `retry_index` (`None` once retries are
     /// exhausted).
+    // glue: compute symmetric jittered backoff delay for retry attempt
     pub fn jittered_delay(&self, retry_index: usize) -> Option<Duration> {
         let base = *self.retry_backoffs.get(retry_index)?;
         if base.is_zero() || self.jitter_percent == 0 {
@@ -137,6 +142,7 @@ impl MetaReadPolicy {
 
     /// Returns the sleep delay to wait before retry `retry_index + 1` if it still fits within
     /// the remaining budget derived from `schema_lease`.
+    // glue: budget-checked retry sleep duration
     pub fn sleep_delay(
         &self,
         retry_index: usize,
@@ -159,6 +165,7 @@ impl MetaReadPolicy {
     /// Returns `false` for deterministic / incompatible-metadata / missing-object errors that must
     /// fail fast without burning retry budget (`L2–L4`, `blocked-by`, `ErrDBNotExists`,
     /// `ErrTableNotExists`, flashback, or `ErrGCTooEarly`).
+    // glue: classify transient vs fast-fail metadata read errors
     pub fn is_retryable_meta_error(err: &Error) -> bool {
         if is_incompatible_metadata(err)
             || is_strict_json_metadata_error(err)

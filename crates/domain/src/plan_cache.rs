@@ -55,6 +55,7 @@ impl Domain {
     /// Installs the control-plane runtime handle (`ControlRuntime`) used for lazy domain
     /// background tasks such as the instance plan cache loops, and starts them immediately if
     /// [`Domain::init_instance_plan_cache`] has already been called.
+    // glue: install ControlRuntime handle for Domain background loops
     pub fn set_ctrl_handle(self: &Arc<Self>, handle: tokio::runtime::Handle) {
         *self.ctrl_handle.write() = Some(handle.clone());
         if self.instance_plan_cache.get().is_some() {
@@ -62,6 +63,7 @@ impl Domain {
         }
     }
 
+    // glue: spawn instance plan cache background loops once on ControlRuntime
     fn spawn_plan_cache_loops(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
         if self
             .plan_cache_loops_started
