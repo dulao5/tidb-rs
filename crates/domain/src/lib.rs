@@ -153,3 +153,30 @@ pub use user_attributes::{
 /// (`EnableMDL`, `maxDeltaSchemaCount`, retry atomics, and Prometheus metrics).
 #[cfg(test)]
 pub(crate) static TEST_GLOBAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Panic-safe RAII guard that restores process-global `EnableMDL` on drop.
+/// Callers must hold [`TEST_GLOBAL_LOCK`] for the entire lifetime of this guard.
+#[cfg(test)]
+pub(crate) struct EnableMdlGuard(bool);
+
+#[cfg(test)]
+impl EnableMdlGuard {
+    pub(crate) fn save() -> Self {
+        use std::sync::atomic::Ordering;
+        Self(tidb_sessionctx::variable::tidb_vars::EnableMDL.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn set(val: bool) -> Self {
+        use std::sync::atomic::Ordering;
+        let prev = tidb_sessionctx::variable::tidb_vars::EnableMDL.swap(val, Ordering::SeqCst);
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for EnableMdlGuard {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        tidb_sessionctx::variable::tidb_vars::EnableMDL.store(self.0, Ordering::SeqCst);
+    }
+}

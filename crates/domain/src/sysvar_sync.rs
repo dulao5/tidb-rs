@@ -827,8 +827,6 @@ mod tests {
         panic!("condition not reached");
     }
 
-    static SYSVAR_TEST_LOCK: Mutex<()> = Mutex::new(());
-
     fn stop_and_join(rt: &tokio::runtime::Runtime, sync: SysVarSync) {
         let task = sync.inner.task.lock().take();
         drop(sync);
@@ -839,7 +837,8 @@ mod tests {
 
     #[test]
     fn failed_first_load_is_retried_and_the_cache_stays_unbuilt_meanwhile() {
-        let _guard = SYSVAR_TEST_LOCK.lock();
+        let _guard = crate::TEST_GLOBAL_LOCK.blocking_lock();
+        let _mdl = crate::EnableMdlGuard::save();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -864,7 +863,8 @@ mod tests {
 
     #[test]
     fn watch_events_and_the_timer_rebuild_and_drop_ends_the_loop() {
-        let _guard = SYSVAR_TEST_LOCK.lock();
+        let _guard = crate::TEST_GLOBAL_LOCK.blocking_lock();
+        let _mdl = crate::EnableMdlGuard::save();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -910,7 +910,8 @@ mod tests {
 
     #[test]
     fn rebuild_syncs_five_readonly_memory_globals() {
-        let _guard = SYSVAR_TEST_LOCK.lock();
+        let _guard = crate::TEST_GLOBAL_LOCK.blocking_lock();
+        let _mdl = crate::EnableMdlGuard::save();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -973,7 +974,8 @@ mod tests {
 
     #[test]
     fn rebuild_syncs_max_prepared_stmt_count_atomic() {
-        let _guard = SYSVAR_TEST_LOCK.lock();
+        let _guard = crate::TEST_GLOBAL_LOCK.blocking_lock();
+        let _mdl = crate::EnableMdlGuard::save();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1017,7 +1019,8 @@ mod tests {
 
     #[test]
     fn sysvar_fetch_and_loop_run_directly_on_explicit_control_runtime() {
-        let _guard = SYSVAR_TEST_LOCK.lock();
+        let _guard = crate::TEST_GLOBAL_LOCK.blocking_lock();
+        let _mdl = crate::EnableMdlGuard::save();
         let ctrl_rt = tidb_runtime::ControlRuntime::new().unwrap();
         let ctrl_handle = ctrl_rt.handle();
 
@@ -1048,13 +1051,12 @@ mod tests {
 
     #[test]
     fn syncs_enable_mdl_from_global_variables() {
-        let _guard = SYSVAR_TEST_LOCK.lock();
-        let _mdl_guard = crate::TEST_GLOBAL_LOCK.blocking_lock();
+        let _guard = crate::TEST_GLOBAL_LOCK.blocking_lock();
+        let _mdl = crate::EnableMdlGuard::save();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let prev_mdl = tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst);
 
         let val = Arc::new(Mutex::new(Some("OFF".to_owned())));
         let val_f = Arc::clone(&val);
@@ -1091,18 +1093,16 @@ mod tests {
         );
 
         stop_and_join(&rt, sync);
-        tidb_sessionctx::variable::tidb_vars::EnableMDL.store(prev_mdl, SeqCst);
     }
 
     #[test]
     fn refuses_enable_mdl_switch_while_ddl_jobs_are_running() {
-        let _guard = SYSVAR_TEST_LOCK.lock();
-        let _mdl_guard = crate::TEST_GLOBAL_LOCK.blocking_lock();
+        let _guard = crate::TEST_GLOBAL_LOCK.blocking_lock();
+        let _mdl = crate::EnableMdlGuard::save();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let prev_mdl = tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst);
 
         struct Fixture {
             sql_mode: String,
@@ -1243,14 +1243,12 @@ mod tests {
         );
 
         stop_and_join(&rt, sync);
-        tidb_sessionctx::variable::tidb_vars::EnableMDL.store(prev_mdl, SeqCst);
     }
 
     #[test]
     fn initial_load_honors_meta_mdl_and_guards_mismatch_during_ddl() {
-        let _guard = SYSVAR_TEST_LOCK.lock();
-        let _mdl_guard = crate::TEST_GLOBAL_LOCK.blocking_lock();
-        let prev_mdl = tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst);
+        let _guard = crate::TEST_GLOBAL_LOCK.blocking_lock();
+        let _mdl = crate::EnableMdlGuard::save();
 
         tidb_sessionctx::variable::tidb_vars::EnableMDL.store(true, SeqCst);
         sync_enable_mdl(
@@ -1282,13 +1280,12 @@ mod tests {
             },
         );
         assert!(!tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst));
-
-        tidb_sessionctx::variable::tidb_vars::EnableMDL.store(prev_mdl, SeqCst);
     }
 
     #[test]
     fn sysvar_rebuild_syncs_require_secure_transport_and_fires_callback() {
-        let _guard = SYSVAR_TEST_LOCK.lock();
+        let _guard = crate::TEST_GLOBAL_LOCK.blocking_lock();
+        let _mdl = crate::EnableMdlGuard::save();
         let prev_rst = tidb_sessionctx::variable::hook_state::RequireSecureTransport
             .swap(false, Ordering::SeqCst);
 
@@ -1336,7 +1333,8 @@ mod tests {
 
     #[test]
     fn sysvar_rebuild_syncs_low_resolution_tso_update_interval_and_invokes_hook() {
-        let _guard = SYSVAR_TEST_LOCK.lock();
+        let _guard = crate::TEST_GLOBAL_LOCK.blocking_lock();
+        let _mdl = crate::EnableMdlGuard::save();
 
         type TsoIntervalHookFn = dyn Fn(Duration) -> Result<(), Error> + Send + Sync;
         struct RestoreHook {
@@ -1433,8 +1431,8 @@ mod tests {
 
     #[test]
     fn sysvar_loader_l1_bootstrap_version_and_l4_refusal_vs_transient_kv_error() {
-        let _guard = SYSVAR_TEST_LOCK.lock();
-        let _global_lock = crate::TEST_GLOBAL_LOCK.blocking_lock();
+        let _guard = crate::TEST_GLOBAL_LOCK.blocking_lock();
+        let _mdl = crate::EnableMdlGuard::save();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
