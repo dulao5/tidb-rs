@@ -43,6 +43,11 @@ pub enum RestrictedSqlArg<'a> {
     Float(f64),
     Bool(bool),
     Str(&'a str),
+    /// Binary byte slice formatted as `CAST(X'<HEX>' AS BINARY)` so arbitrary non-UTF-8 bytes
+    /// are represented losslessly inside a Rust `String` while preserving binary-string semantics
+    /// in every SQL context (including numeric contexts: `CAST(X'31' AS BINARY) + 0 = 1`, matching
+    /// Go `_binary'1'`, unlike bare `X'31' + 0 = 49`). Use [`Self::Null`] for SQL `NULL` (Go's
+    /// `[]byte(nil)` formats as `NULL`, whereas `Bytes(&[])` formats as `CAST(X'' AS BINARY)`).
     Bytes(&'a [u8]),
     StrSlice(&'a [String]),
 }
@@ -65,13 +70,15 @@ fn escape_str_backslash(out: &mut String, s: &str) {
 
 /// Formats `template` with `args` using Go `sqlescape.EscapeSQL` specifiers:
 /// - `%?`: formats a typed literal (`Null`, integers, Go `%g` floats, bools, escaped single-quoted
-///   strings, `X'<HEX>'` binary literals lossless for arbitrary non-UTF-8 byte slices, or
-///   comma-separated escaped single-quoted string lists);
+///   strings, `CAST(X'<HEX>' AS BINARY)` binary-string literals lossless for arbitrary non-UTF-8
+///   byte slices across both string and numeric contexts, or comma-separated escaped single-quoted
+///   string lists);
 /// - `%n`: formats a backtick-quoted SQL identifier (doubling embedded `` ` ``; requires `Str`);
 /// - `%%`: emits a literal `%`.
 ///
-/// Missing or extra unused arguments return an error to catch mismatched placeholders at the API
-/// boundary.
+/// Missing arguments return an error matching Go; extra unused trailing arguments also return an
+/// error (intentionally stricter than Go `sqlescape.EscapeSQL`, which silently ignores unused
+/// arguments) to catch mismatched placeholders at the API boundary.
 // glue: Go sqlescape.EscapeSQL equivalent enforced at SQLExecutor API boundary (D12.15)
 pub fn format_restricted_sql(
     template: &str,
@@ -139,12 +146,12 @@ pub fn format_restricted_sql(
                     }
                     RestrictedSqlArg::Bytes(b) => {
                         const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                        out.push_str("X'");
+                        out.push_str("CAST(X'");
                         for &byte in *b {
                             out.push(HEX[(byte >> 4) as usize] as char);
                             out.push(HEX[(byte & 0x0f) as usize] as char);
                         }
-                        out.push('\'');
+                        out.push_str("' AS BINARY)");
                     }
                     RestrictedSqlArg::StrSlice(items) => {
                         for (idx, item) in items.iter().enumerate() {
@@ -287,15 +294,19 @@ mod tests {
         );
 
         let bin = format_restricted_sql(
-            "SELECT %?, %?, %?",
+            "SELECT %?, %?, %?, %?",
             &[
                 RestrictedSqlArg::Bytes(&[0x00, 0x80, 0xff, b'\'']),
+                RestrictedSqlArg::Bytes(&[]),
                 RestrictedSqlArg::Float(1e-5),
                 RestrictedSqlArg::Float(1e20),
             ],
         )
         .unwrap();
-        assert_eq!(bin, "SELECT X'0080FF27', 1e-05, 1e+20");
+        assert_eq!(
+            bin,
+            "SELECT CAST(X'0080FF27' AS BINARY), CAST(X'' AS BINARY), 1e-05, 1e+20"
+        );
 
         assert!(format_restricted_sql("SELECT %?", &[]).is_err());
         assert!(format_restricted_sql("SELECT %n", &[RestrictedSqlArg::Int(1)]).is_err());

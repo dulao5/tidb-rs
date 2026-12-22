@@ -4058,4 +4058,240 @@ mod tests {
             "2026-12-22 01:01:00"
         );
     }
+
+    #[tokio::test]
+    async fn show_table_regions_pd_unavailable_returns_mysql_1105_empty_msg() {
+        use std::sync::Arc;
+        use tidb_base::terror;
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagRegionWithLeader, DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem,
+            DiagStorage, DiagStoreMeta,
+        };
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+        use tidb_model::{DBInfo, IndexInfo, StatePublic, TableInfo};
+        use tidb_planner::core::planbuilder::build_show_schema;
+        use tidb_planner::core::resolve::{TableNameKey, TableNameW};
+        use tidb_sessionctx::exprstatic::new_expr_context;
+        use tidb_sessionctx::stmtctx::new_stmt_ctx;
+        use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+
+        struct NoGlobals;
+        impl GlobalVarAccessor for NoGlobals {
+            fn get_global_sys_var(&self, _: &str) -> Result<String, Error> {
+                Ok(String::new())
+            }
+            fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+                Ok(())
+            }
+            fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+                Ok(String::new())
+            }
+            fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        struct PdTimeoutDiagStore;
+
+        impl DiagStorage for PdTimeoutDiagStore {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: std::time::Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn load_regions_with_leader<'a>(
+                &'a self,
+                _: &'a [u8],
+                _: &'a [u8],
+                max_sleep_ms: u64,
+            ) -> KvFuture<'a, Vec<DiagRegionWithLeader>> {
+                assert_eq!(max_sleep_ms, 20_000);
+                // Matches `crates/store/src/diag.rs::map_load_regions_err` on `BackoffType::PdRpc`.
+                Box::pin(async { Err(errors::new("")) })
+            }
+        }
+
+        impl Storage for PdTimeoutDiagStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "mock-pd-timeout".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "mock-pd-timeout".to_owned()
+            }
+            fn describe(&self) -> String {
+                "mock-pd-timeout".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                Some(self)
+            }
+        }
+
+        let tbl = Arc::new(TableInfo {
+            id: 42,
+            name: CIStr::new("t1"),
+            state: StatePublic,
+            indices: Some(vec![Arc::new(IndexInfo {
+                id: 1,
+                name: CIStr::new("ia"),
+                state: StatePublic,
+                ..Default::default()
+            })]),
+            ..Default::default()
+        });
+        let mut db_raw = DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..Default::default()
+        };
+        db_raw.deprecated.tables = Some(vec![Arc::clone(&tbl)]);
+        let db = Arc::new(db_raw.clone());
+        let mut is_builder = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        is_builder
+            .init_with_db_infos(vec![db_raw], Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        let is = Arc::new(is_builder.build(1).await);
+        let store: Arc<dyn Storage> = Arc::new(PdTimeoutDiagStore);
+
+        for index_name in ["", "ia"] {
+            let show_ast = tidb_parser::ast::ShowStmt {
+                tp: ShowStmtType::Regions,
+                ..Default::default()
+            };
+            let (schema, _) = build_show_schema(&show_ast, false, false);
+            let vars = SessionVars::new(Box::new(NoGlobals));
+            let killer = tidb_memory::sqlkiller::SqlKiller::new();
+            let base = exec::new_base_executor_v2(&vars, &killer, Some(schema), 1, vec![]);
+            let tn_w = Some(TableNameW {
+                table_name: TableNameKey::from(0usize),
+                db_info: Some(Arc::clone(&db)),
+                table_info: Arc::clone(&tbl),
+            });
+            let mut exec_show = ShowExec::new(
+                base,
+                ShowStmtType::Regions,
+                false,
+                CIStr::new("test"),
+                tn_w,
+                CIStr::default(),
+                None,
+                CIStr::new(index_name),
+                CIStr::default(),
+                0,
+                Vec::new(),
+                None,
+                Some(Arc::clone(&is)),
+                new_expr_context(Vec::new()),
+                SQLMode(0),
+                None,
+                Vec::new(),
+                None,
+                None,
+                0,
+                false,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+            )
+            .with_store(Some(Arc::clone(&store)));
+            let ctx = ExecCtx::new(Arc::new(new_stmt_ctx()));
+            exec_show.open(&ctx).await.unwrap();
+            let mut out = exec::new_first_chunk(&exec_show);
+            let err = exec_show.next(&ctx, &mut out).await.unwrap_err();
+            let _ = exec_show.close().await;
+            let sql_err = terror::to_sql_error(&err);
+            assert_eq!(sql_err.code, mysql::ErrUnknown, "index={index_name}");
+            assert_eq!(sql_err.state, "HY000", "index={index_name}");
+            assert_eq!(sql_err.message, b"", "index={index_name}");
+        }
+    }
 }

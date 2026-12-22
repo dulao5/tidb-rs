@@ -14194,21 +14194,32 @@ async fn restricted_sql_executor_runs_isolated_internal_session_and_propagates_w
     let raw_bytes: &[u8] = &[0x00, 0x80, 0xff, b'\''];
     let res_param = exec_param
         .exec_restricted_sql_async(
-            "SELECT %? AS %n, %? AS num, %? AS bin",
+            "SELECT %? AS %n, %? AS num, %? AS bin, %? AS empty_bin, %? + 0 AS num_bin, %? = '1' AS str_cmp",
             &[
                 tidb_sessionctx::expropt::RestrictedSqlArg::Str(injected),
                 tidb_sessionctx::expropt::RestrictedSqlArg::Str("ali`as"),
                 tidb_sessionctx::expropt::RestrictedSqlArg::Int(7),
                 tidb_sessionctx::expropt::RestrictedSqlArg::Bytes(raw_bytes),
+                tidb_sessionctx::expropt::RestrictedSqlArg::Bytes(&[]),
+                tidb_sessionctx::expropt::RestrictedSqlArg::Bytes(b"1"),
+                tidb_sessionctx::expropt::RestrictedSqlArg::Bytes(b"1"),
             ],
             RestrictedSqlOptions::default(),
         )
         .await
         .unwrap();
-    assert_eq!(res_param.columns, vec!["ali`as", "num", "bin"]);
+    assert_eq!(
+        res_param.columns,
+        vec!["ali`as", "num", "bin", "empty_bin", "num_bin", "str_cmp"]
+    );
     assert_eq!(res_param.rows[0][0].get_string(), injected.as_bytes());
     assert_eq!(res_param.rows[0][1].get_int64(), 7);
     assert_eq!(res_param.rows[0][2].get_bytes(), raw_bytes);
+    assert_eq!(res_param.rows[0][3].get_bytes(), b"");
+    // Must evaluate as binary string in numeric context (`1`, matching Go `_binary'1' + 0`),
+    // NOT as hex numeric literal `X'31' + 0 = 49`.
+    assert_eq!(res_param.rows[0][4].get_float64(), 1.0);
+    assert_eq!(res_param.rows[0][5].get_int64(), 1);
 
     // 4. Warning propagation: non-ignored warnings copy back to caller StatementContext;
     //    `ignore_warning = true` suppresses copying.
