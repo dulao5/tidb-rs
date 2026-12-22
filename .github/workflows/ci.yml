@@ -43,6 +43,14 @@ jobs:
         # already uses ubuntu-24.04-arm.
         os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
+    env:
+      # Full DWARF (the dev default, debug = true) makes target/debug the bulk of
+      # disk use; the job still hit "No space left on device" four times on
+      # 2026-12-22 after the cleanup step below. "limited" keeps qualified
+      # function names and line tables (what [profile.release] uses for the
+      # stack-frame goldens), only dropping variable/type info, so panic and
+      # Backtrace output are unchanged while debug artifacts shrink a lot.
+      CARGO_PROFILE_DEV_DEBUG: limited
     steps:
       - uses: actions/checkout@v4
 
