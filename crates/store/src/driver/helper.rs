@@ -1011,6 +1011,33 @@ impl<'a> PdHttpHelperClient<'a> {
         let config = self.get_scheduler_config(scheduler_name).await?;
         parse_distribution_jobs_value(&config)
     }
+
+    /// `pd.Client.GetPlacementRuleBundleByGroup`
+    /// (`GET /pd/api/v1/config/placement-rule/<group>`).
+    // glue: pd/client/http.GetPlacementRuleBundleByGroup (D12.15)
+    pub async fn get_placement_rule_bundle_by_group(
+        &self,
+        group: &str,
+    ) -> Result<PdGroupBundle, Error> {
+        let path = format!("/pd/api/v1/config/placement-rule/{group}");
+        self.get_json_infosync(&path).await
+    }
+
+    /// `pd.Client.GetAllAffinityGroups` (`GET /pd/api/v2/affinity-groups`).
+    ///
+    /// Returns a deterministic [`BTreeMap`] keyed by group ID (`[M-MAPORDER]`).
+    // glue: pd/client/http.GetAllAffinityGroups (D12.15)
+    pub async fn get_all_affinity_groups(
+        &self,
+    ) -> Result<BTreeMap<String, PdAffinityGroupState>, Error> {
+        let resp: PdAffinityGroupsResponse =
+            self.get_json_infosync("/pd/api/v2/affinity-groups").await?;
+        Ok(resp
+            .affinity_groups
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|s| (k, s)))
+            .collect())
+    }
 }
 
 /// Parses the raw JSON value returned by `GetSchedulerConfig` into [`PdDistributionJob`]s.
@@ -1681,12 +1708,65 @@ pub struct PdDistributionJob {
 }
 
 /// Third-valued placement scheduling state (`pkg/domain/infosync/region.go:25-47`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PlacementScheduleState {
     #[default]
     Pending,
     InProgress,
     Scheduled,
+}
+
+/// PD HTTP placement `Rule` projection (`pd/client/http/types.go`, `GetPlacementRuleBundleByGroup`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct PdPlacementRule {
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub start_key: String,
+    #[serde(default)]
+    pub end_key: String,
+}
+
+/// PD HTTP placement `GroupBundle` (`pd/client/http/types.go:612-617`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct PdGroupBundle {
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(default)]
+    pub group_index: i64,
+    #[serde(default)]
+    pub group_override: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub rules: Vec<PdPlacementRule>,
+}
+
+/// PD HTTP `AffinityGroupState` (`pd/client/http/types.go:725-742`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct PdAffinityGroupState {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub create_timestamp: u64,
+    #[serde(default)]
+    pub leader_store_id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub voter_store_ids: Vec<u64>,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub range_count: i64,
+    #[serde(default)]
+    pub region_count: i64,
+    #[serde(default)]
+    pub affinity_region_count: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct PdAffinityGroupsResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    affinity_groups: BTreeMap<String, Option<PdAffinityGroupState>>,
 }
 
 impl PlacementScheduleState {
@@ -3561,6 +3641,46 @@ mod tests {
         assert!(not_found_jobs.is_empty());
 
         assert!(parse_distribution_jobs_value(&serde_json::json!([123])).is_err());
+
+        let bundle_path = "/pd/api/v1/config/placement-rule/TiDB_META".to_owned();
+        let affinity_path = "/pd/api/v2/affinity-groups".to_owned();
+        let mut placement_affinity_responses = HashMap::new();
+        placement_affinity_responses.insert(
+            bundle_path.clone(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"group_id":"TiDB_META","group_index":20,"group_override":true,"rules":[{"group_id":"TiDB_META","id":"my_pol_rule_0","start_key":"","end_key":""}]}"#.to_vec(),
+            },
+        );
+        placement_affinity_responses.insert(
+            affinity_path.clone(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"{"affinity_groups":{"_tidb_t_10":{"id":"_tidb_t_10","leader_store_id":1,"voter_store_ids":[1,2,3],"phase":"stable","region_count":4,"affinity_region_count":4}}}"#.to_vec(),
+            },
+        );
+        let diag2 = MockPdHttpDiag {
+            responses: placement_affinity_responses,
+            seen_paths: Mutex::new(Vec::new()),
+        };
+        let cli2 = PdHttpHelperClient::from_diag(&diag2);
+        let bundle = cli2
+            .get_placement_rule_bundle_by_group("TiDB_META")
+            .await
+            .unwrap();
+        assert_eq!(bundle.group_id, "TiDB_META");
+        assert_eq!(bundle.rules.len(), 1);
+        assert_eq!(bundle.rules[0].id, "my_pol_rule_0");
+        let missing_bundle = cli2
+            .get_placement_rule_bundle_by_group("TiDB_GLOBAL")
+            .await
+            .unwrap();
+        assert!(missing_bundle.rules.is_empty());
+        let groups = cli2.get_all_affinity_groups().await.unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups["_tidb_t_10"].leader_store_id, 1);
+        assert_eq!(groups["_tidb_t_10"].voter_store_ids, vec![1, 2, 3]);
+        assert_eq!(groups["_tidb_t_10"].phase, "stable");
 
         let seen = diag.seen_paths.lock().clone();
         assert_eq!(
