@@ -12,7 +12,7 @@
 
 1. **原决策早已包含第 4 阶段**：[A3 spec](../exceptions/A3-plan-cache/spec.md) §1.3 与 §6 决定 10（负责人 2026-11-23 于 `#305` 确认）已明确将非预处理计划缓存（`tidb_enable_non_prepared_plan_cache`，Go 默认 `OFF`）纳入 A3 范围作为**第 4 阶段**，复用共享的 `InstancePlanCache`（`lookupPlanCache` / `adjustCachedPlan` / `generateNewPlan` / `rebuildPlan4CachedPlan`）。
 2. **D13.1 收尾误标为永久豁免**：D13.1 收尾时（`tidb-rs-tracker/data/blocks_done.tsv:52` 与 `data/stubs.tsv:83,88,90,123`），将 20 个非预处理函数（`plan_cache_param.go` 11 个 + `plan_cacheable_checker.go` 9 个）及 `getPlanFromNonPreparedPlanCache`（D09.13）和 `checkTableCacheable` 的 `isNonPrep` 分支统一标记为永久 `EXC.A3`；随后 `#1380` 将 `get_plan_from_non_prepared_plan_cache` 由返回 `1235` 改为静默未命中（`Ok(())`，`crates/planner/src/optimize.rs:216-239`），避免混合集群开启该变量后报错。
-3. **真实负载需求**：Colopl 等线上只读负载会在开启 `tidb_enable_non_prepared_plan_cache = ON` 时发送大量字面量 SQL（例如对 cached table 的宽表查询）。静默未命中导致每次查询都完整走逻辑构建与物理优化，无法复用共享的 `InstancePlanCache`。
+3. **真实负载需求**：线上客户的只读负载会在开启 `tidb_enable_non_prepared_plan_cache = ON` 时发送大量字面量 SQL（例如对 cached table 的宽表查询）。静默未命中导致每次查询都完整走逻辑构建与物理优化，无法复用共享的 `InstancePlanCache`。
 
 ### 0.2 本 spec 撤销与保留的边界
 
@@ -199,7 +199,7 @@ optimize_stmt (optimize.rs:250)
 
 - `if tb.is_view()` → `Ok((false, "queries that access views are not supported".to_owned()))`（Go `:703-705`）。
 - 调 `schema.full_table_by_name(&table_schema, &name)?`（透传 `blocked` / `incompatible_metadata`）：若 `Some(t)` 且 `!t.type_().is_normal_table()`，返回 `Ok((false, "queries that access in-memory tables".to_owned()))`（Go `:706-708`）。
-  - 已核实 `crates/infoschema/src/tables/cache.rs:1006-1008` 的 cached table 委托 `self.common.type_()` 返回 `NormalTable`（`tables/mod.rs:258-260`），因此 Colopl 的 cached table（如 `QuestMaster`）可通过该检查。
+  - 已核实 `crates/infoschema/src/tables/cache.rs:1006-1008` 的 cached table 委托 `self.common.type_()` 返回 `NormalTable`（`tables/mod.rs:258-260`），因此客户宽表场景中的 cached table可通过该检查。
   - 若 mock `InfoSchemaLookup` 返回 `None`（`mock_table_from_meta` 无法构造），保守返回 `"queries that access in-memory tables"` 或仅在 `Some(t)` 时校验；单测 mock 应返回正常 `TableRef`。
 - **`session_plan_cache_size` 与 `size == 0` 行为（已定，照 Go）**：`tidb_session_plan_cache_size` 合法范围为 `1..=100000`（默认 `100`，`sysvar_data.rs:399`）；`add_non_prepared_plan_cache_stmt`（`lazy_text.rs:204-209`）**保持 Go 的 panic-on-0 行为**，不做静默跳过。底层 `SessionVarsFields::default()`（`session_fields.rs:1172`，由 `SessionVars::new` 在 `crates/sessionctx/src/variable/session.rs:605-611` 调用）中 `session_plan_cache_size` 为 `0`，真实会话经 `load_common_global_variables_if_needed`（`crates/session/src/session.rs:1839-1854`）应用默认值 `100`。因此会话初始化以及所有行使非预处理计划缓存的单测辅助函数**必须**将 `session_plan_cache_size` 初始化为系统变量默认值 `100`（不得依赖未加载 sysvar 的裸 `SessionVars::new`）。
 
@@ -243,7 +243,7 @@ optimize_stmt (optimize.rs:250)
 
 ## 3. 性能考量与预期收益
 
-- **典型受益场景**：宽表非预处理字面量查询（例如 147 列 cached table `QuestMaster` 的 `SELECT * FROM QuestMaster WHERE locationId = <lit>`，不命中 `try_fast_plan` 的范围/非唯一索引查询）。
+- **典型受益场景**：宽表非预处理字面量查询（例如 147 列 cached table `wide_t` 的 `SELECT * FROM wide_t WHERE group_id = <lit>`，不命中 `try_fast_plan` 的范围/非唯一索引查询）。
   - **未缓存路径**：每次查询需完整执行 `Preprocess` → `PlanBuilder.build`（展开 147 列 schema、改写表达式）→ `DoOptimize`（参考估算约 `~368 us` 级别，实际数值待 PR-2 后由宽表基准实测确认）。
   - **命中路径**：`non_prepared_plan_cacheable_with_ctx`（单次只读 AST 遍历）→ `restore_for_non_prep_plan_cache`（单遍只读序列化，无 AST 二次还原）→ `non_prepared_plan_cache_stmts` LRU 命中（跳过 `parse_bytes` 与 `generate_plan_cache_stmt_with_ast_bytes`）→ `InstancePlanCacheImpl::get`（分片读锁 + `Arc::clone`）→ `rebuild_plan4_cached_plan`（仅路径复制改写节点，同参数 0 复制）。估算命中路径约 `~15–25 us` 级别（**估算值，需 PR-2 落地后用基准实测**）。
 - **明确不在本期范围的优化**：跳过完整 AST 解析与 Restore 的词法级快速参数化（lexer-level fast parameterization）不在初始 L1/L2 移植范围内，按 [A3 spec](../exceptions/A3-plan-cache/spec.md) §7 第 4 阶段原则，先完整落地并测量，再依据火焰图与 p50/p99 决定是否需要快速路径。

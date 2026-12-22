@@ -4534,8 +4534,8 @@ impl TiDBTrxTableRetriever {
     /// Users with `PROCESS` privilege see all active transactions; others see only their own.
     /// `CURRENT_SQL_DIGEST_TEXT` is resolved from the local in-memory `StmtSummaryByDigestMap`,
     /// and `MEM_BUFFER_BYTES` is `0` on this read-only node.
-    // go: tidbTrxTableRetriever.retrieve L2 (local StmtSummaryByDigestMap digest lookup; MEM_BUFFER_BYTES is 0 on read-only node)
-    pub(crate) fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
+    // go: tidbTrxTableRetriever.retrieve L2 (local v1/v2 statements summary + disk history digest lookup; MEM_BUFFER_BYTES is 0 on read-only node)
+    pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
         use tidb_sessionctx::txninfo;
 
         if self.retrieved {
@@ -4590,8 +4590,7 @@ impl TiDBTrxTableRetriever {
                         .or_default();
                 }
             }
-            tidb_observe::stmtsummary::StmtSummaryByDigestMap
-                .lookup_digest_texts(&mut digest_texts);
+            tidb_observe::stmtsummary::v2::lookup_digest_texts_async(&mut digest_texts).await?;
         }
 
         let mut res = Vec::with_capacity(end - start);
@@ -4868,8 +4867,7 @@ impl DeadlocksTableRetriever {
                     .or_default();
                 (idx, wc_idx) = self.next_index_pair(idx, wc_idx);
             }
-            tidb_observe::stmtsummary::StmtSummaryByDigestMap
-                .lookup_digest_texts(&mut digest_texts);
+            tidb_observe::stmtsummary::v2::lookup_digest_texts_async(&mut digest_texts).await?;
         }
 
         let mut res = Vec::with_capacity(end - start);
@@ -5536,8 +5534,7 @@ impl DataLockWaitsTableRetriever {
                     digest_texts.entry(digest.clone()).or_default();
                 }
             }
-            tidb_observe::stmtsummary::StmtSummaryByDigestMap
-                .lookup_digest_texts(&mut digest_texts);
+            tidb_observe::stmtsummary::v2::lookup_digest_texts_async(&mut digest_texts).await?;
             if digest_texts.values().any(String::is_empty) {
                 self.lookup_cluster_digest_texts(&mut digest_texts).await?;
             }

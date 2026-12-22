@@ -2,21 +2,17 @@
 //!
 //! The reader of `information_schema.STATEMENTS_SUMMARY` / `STATEMENTS_SUMMARY_HISTORY` /
 //! `STATEMENTS_SUMMARY_EVICTED` and their `CLUSTER_*` counterparts (`MemTableReaderExec` with
-//! the statements summary retriever, D14.2 spec §3.3 + D12.13 RL2 / CSD8c). Only the v1 retriever
-//! is ported (`tidb_stmt_summary_enable_persistent` off); when persistent mode is enabled and the
-//! request is not skipped (`SkipRequest`), `build_stmt_summary_retriever` returns
-//! `blocked-by:D14.3` before `Open`.
+//! the statements summary v1 or persistent v2 retriever, D14.2 spec §3.3 + D12.13 RL2 / CSD8c +
+//! D14.3 Part 2).
 //!
-//! L2: Go's retriever reads the user, the PROCESS privilege and the time zone from the session
-//! when it first reads; here they are taken when the executor is built (the same statement,
-//! so the same values) because `Next` has no session.
+//! L2: Go's retriever reads the user, the PROCESS privilege, DistSQLScanConcurrency, and the
+//! time zone from the session when it first reads; here they are taken when the executor is
+//! built (the same statement, so the same values) because `Next` has no session.
 
-use std::collections::BTreeSet;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied;
 use tidb_base::go_args;
 use tidb_base::gostd::time::Location;
@@ -29,10 +25,16 @@ use tidb_infoschema::memtables::{
     TableStatementsSummary, TableStatementsSummaryEvicted, TableStatementsSummaryHistory,
 };
 use tidb_model::{ColumnInfo, TableInfo};
+use tidb_observe::stmtsummary::v2::{
+    self as stmtsummary_v2, StmtSummary as StmtSummaryV2,
+    reader::{HistoryReader, StmtTimeRange, new_history_reader, new_mem_reader},
+};
 use tidb_observe::stmtsummary::{
     StmtSummaryByDigestMap, new_stmt_summary_checker, new_stmt_summary_reader,
 };
-use tidb_planner::core::memtable_predicate_extractor::StatementsSummaryExtractor;
+use tidb_planner::core::memtable_predicate_extractor::{
+    StatementsSummaryExtractor, StatementsSummaryTimeRange,
+};
 use tidb_planner::core::physical_plans::PhysicalMemTable;
 use tidb_types::datum::Datum;
 
@@ -56,6 +58,8 @@ pub struct RetrieverSession {
     pub tz: Arc<Location>,
     /// `infoschema.GetInstanceAddr(sctx)` captured at build time for `CLUSTER_*` tables.
     pub instance_addr: Option<String>,
+    /// `vars.DistSQLScanConcurrency()` captured at build time for v2 `HistoryReader`.
+    pub dist_sql_scan_concurrency: usize,
 }
 
 /// hasPriv of the session (the planner's translation, with the session's privilege manager
@@ -70,10 +74,10 @@ fn has_priv(sctx: &dyn SessionContext, priv_: tidb_base::mysql::PrivilegeType) -
     )
 }
 
-/// buildStmtSummaryRetriever. Checks `SkipRequest` first (matching Go L51-53); when persistent v2
-/// (`StmtSummaryEnablePersistent`) is enabled on a non-skipped request, fails before `Open` with
-/// `blocked-by:D14.3` (Rule 15, Owner ruling V2-A).
-// go: buildStmtSummaryRetriever L2 (the v2 retriever is blocked-by:D14.3; session values are taken here, module doc)
+/// buildStmtSummaryRetriever. Checks `SkipRequest` first (matching Go L51-53); dispatches to
+/// [`StmtSummaryRetrieverV2`] when `StmtSummaryEnablePersistent` is enabled, or v1
+/// [`StmtSummaryRetriever`] otherwise.
+// go: buildStmtSummaryRetriever L2 (session values are captured at build time, module doc)
 fn build_stmt_summary_retriever(
     table: Arc<TableInfo>,
     columns: Vec<Arc<ColumnInfo>>,
@@ -97,7 +101,16 @@ fn build_stmt_summary_retriever(
         .instance
         .stmt_summary_enable_persistent
     {
-        return Err(stmt_summary_v2_blocked());
+        let time_ranges = build_time_ranges(extractor.coarse_time_range.as_ref());
+        return Ok(Retriever::StmtSummaryV2(Box::new(StmtSummaryRetrieverV2 {
+            stmt_summary: stmtsummary_v2::global_stmt_summary(),
+            table,
+            columns,
+            digests,
+            time_ranges,
+            session,
+            rows_reader: None,
+        })));
     }
     Ok(Retriever::StmtSummary(StmtSummaryRetriever {
         table,
@@ -236,19 +249,157 @@ impl StmtSummaryRetriever {
     }
 }
 
-/// rowsReader without a puller (the v1 reader only has the simple one).
+/// stmtSummaryRetrieverV2 retrieves persistent statements summary v2 rows (memory window +
+/// disk history files + evicted summary).
+pub struct StmtSummaryRetrieverV2 {
+    stmt_summary: Option<Arc<StmtSummaryV2>>,
+    table: Arc<TableInfo>,
+    columns: Vec<Arc<ColumnInfo>>,
+    digests: Option<BTreeSet<String>>,
+    time_ranges: Vec<StmtTimeRange>,
+    session: RetrieverSession,
+
+    /// lazily initialized
+    rows_reader: Option<RowsReader>,
+}
+
+impl StmtSummaryRetrieverV2 {
+    // go: stmtSummaryRetrieverV2.retrieve L2 (async read_async driving HistoryReader)
+    pub async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
+        self.ensure_rows_reader().await?;
+        self.rows_reader
+            .as_mut()
+            .expect("ensured")
+            .read_async(DEFAULT_RETRIEVE_COUNT)
+            .await
+    }
+
+    // go: stmtSummaryRetrieverV2.close L2 (async close draining HistoryReader workers)
+    pub async fn close_async(&mut self) -> Result<(), Error> {
+        if let Some(mut reader) = self.rows_reader.take() {
+            return reader.close_async().await;
+        }
+        Ok(())
+    }
+
+    // go: stmtSummaryRetrieverV2.getRuntimeStats L1
+    pub fn get_runtime_stats(&self) -> Option<Box<dyn RuntimeStats>> {
+        None
+    }
+
+    /// Pre-Open boundary check (matching [`StmtSummaryRetriever::check_boundaries`]): verifies
+    /// `CLUSTER_*` instance address and validates column factories so uncollected N10 RU columns
+    /// fail before `Open`.
+    // glue: pre-Open boundary check for StmtSummaryRetrieverV2 (router fallback)
+    fn check_boundaries(&self) -> Result<(), Error> {
+        let _ =
+            cluster_table_instance_addr(&self.table.name.o, self.session.instance_addr.as_deref())?;
+        if is_evicted_table(&self.table.name.o) {
+            return Ok(());
+        }
+        let columns: Vec<&str> = self.columns.iter().map(|c| c.name.o.as_str()).collect();
+        stmtsummary_v2::column::make_column_factories(&columns).map(drop)
+    }
+
+    // go: stmtSummaryRetrieverV2.ensureRowsReader L2 (async init for HistoryReader discovery)
+    async fn ensure_rows_reader(&mut self) -> Result<(), Error> {
+        if self.rows_reader.is_some() {
+            return Ok(());
+        }
+        let reader = if is_evicted_table(&self.table.name.o) {
+            self.init_evicted_rows_reader()?
+        } else {
+            self.init_summary_rows_reader().await?
+        };
+        self.rows_reader = Some(reader);
+        Ok(())
+    }
+
+    // go: stmtSummaryRetrieverV2.initEvictedRowsReader L2 (session privilege and instance addr captured at build time)
+    fn init_evicted_rows_reader(&self) -> Result<RowsReader, Error> {
+        check_privilege(self.session.has_process_priv)?;
+        let mut rows = Vec::new();
+        if let Some(row) = self.stmt_summary.as_ref().and_then(|s| s.evicted()) {
+            rows.push(row);
+        }
+        if is_cluster_table(&self.table.name.o) {
+            let instance_addr = cluster_table_instance_addr(
+                &self.table.name.o,
+                self.session.instance_addr.as_deref(),
+            )?;
+            rows = append_host_info_to_rows(&instance_addr, rows);
+        }
+        Ok(new_simple_rows_reader(adjust_columns(
+            &rows,
+            &self.columns,
+            &self.table,
+        )))
+    }
+
+    // go: stmtSummaryRetrieverV2.initSummaryRowsReader L2 (session values captured at build time; async HistoryReader)
+    async fn init_summary_rows_reader(&self) -> Result<RowsReader, Error> {
+        let columns: Vec<&str> = self.columns.iter().map(|c| c.name.o.as_str()).collect();
+        let instance_addr =
+            cluster_table_instance_addr(&self.table.name.o, self.session.instance_addr.as_deref())?;
+        let digests: Option<HashSet<String>> = self
+            .digests
+            .as_ref()
+            .map(|set| set.iter().cloned().collect());
+
+        let mem = new_mem_reader(
+            self.stmt_summary.clone(),
+            &columns,
+            instance_addr.clone(),
+            Arc::clone(&self.session.tz),
+            self.session.user.clone(),
+            self.session.has_process_priv,
+            digests.clone(),
+            self.time_ranges.clone(),
+        )?;
+        let mem_rows = mem.rows();
+
+        if is_history_table(&self.table.name.o) {
+            let history = new_history_reader(
+                &columns,
+                instance_addr,
+                Arc::clone(&self.session.tz),
+                self.session.user.clone(),
+                self.session.has_process_priv,
+                digests,
+                self.time_ranges.clone(),
+                self.session.dist_sql_scan_concurrency,
+            )
+            .await?;
+            return Ok(new_rows_reader(mem_rows, history));
+        }
+
+        Ok(new_simple_rows_reader(mem_rows))
+    }
+}
+
+/// rowsReader batches pre-loaded memory rows followed by optional async puller batches
+/// (`HistoryReader` for persistent v2 history tables).
 struct RowsReader {
+    puller: Option<HistoryReader>,
     rows: Vec<Vec<Datum>>,
 }
 
 // go: newSimpleRowsReader L1
 fn new_simple_rows_reader(rows: Vec<Vec<Datum>>) -> RowsReader {
-    RowsReader { rows }
+    RowsReader { puller: None, rows }
+}
+
+// go: newRowsReader L1
+fn new_rows_reader(rows: Vec<Vec<Datum>>, puller: HistoryReader) -> RowsReader {
+    RowsReader {
+        puller: Some(puller),
+        rows,
+    }
 }
 
 impl RowsReader {
-    /// `read`; `pull` has nothing to do without a puller.
-    // go: rowsReader.read L2 (no puller)
+    /// Sync `read` for v1 `simpleRowsReader` (no puller).
+    // go: rowsReader.read L2 (sync path for puller-less v1 reader; async v2 path uses read_async)
     fn read(&mut self, max_count: usize) -> Vec<Vec<Datum>> {
         if max_count >= self.rows.len() {
             return std::mem::take(&mut self.rows);
@@ -256,16 +407,41 @@ impl RowsReader {
         let rest = self.rows.split_off(max_count);
         std::mem::replace(&mut self.rows, rest)
     }
-}
 
-/// Persistent statements summary v2 (`tidb_stmt_summary_enable_persistent=ON`) is deferred to
-/// `D14.3` (Owner ruling V2-A).
-// glue: blocked-by:D14.3 (persistent statements summary v2: stmtSummaryRetrieverV2)
-fn stmt_summary_v2_blocked() -> Error {
-    blocked(
-        "D14.3",
-        "persistent statements summary v2 (stmtSummaryRetrieverV2)",
-    )
+    /// Async `read` pulling batches from `HistoryReader` once in-memory rows are exhausted.
+    // glue: async counterpart of rowsReader.read for StmtSummaryRetrieverV2
+    async fn read_async(&mut self, max_count: usize) -> Result<Vec<Vec<Datum>>, Error> {
+        self.pull_async().await?;
+        Ok(self.read(max_count))
+    }
+
+    // go: rowsReader.pull L2 (async pull from HistoryReader; closes puller on EOF)
+    async fn pull_async(&mut self) -> Result<(), Error> {
+        if !self.rows.is_empty() {
+            return Ok(());
+        }
+        let Some(puller) = self.puller.as_mut() else {
+            return Ok(());
+        };
+        if let Some(rows) = puller.rows_async().await?
+            && !rows.is_empty()
+        {
+            self.rows = rows;
+            return Ok(());
+        }
+        if let Some(mut puller) = self.puller.take() {
+            puller.close_async().await?;
+        }
+        Ok(())
+    }
+
+    // go: rowsReader.close L2 (async close of HistoryReader puller)
+    async fn close_async(&mut self) -> Result<(), Error> {
+        if let Some(mut puller) = self.puller.take() {
+            return puller.close_async().await;
+        }
+        Ok(())
+    }
 }
 
 /// checkPrivilege verifies PROCESS privilege for `STATEMENTS_SUMMARY_EVICTED`.
@@ -325,6 +501,18 @@ fn cluster_table_instance_addr(
     Ok(String::new())
 }
 
+/// Converts planner coarse time range into v2 `StmtTimeRange` slice (`buildTimeRanges`).
+// go: buildTimeRanges L1
+fn build_time_ranges(tr: Option<&StatementsSummaryTimeRange>) -> Vec<StmtTimeRange> {
+    let Some(tr) = tr else {
+        return Vec::new();
+    };
+    vec![StmtTimeRange {
+        begin: tr.start_time.unix(),
+        end: tr.end_time.unix(),
+    }]
+}
+
 /// Whether `name_l` (lowercased) is one of the statements summary tables.
 // glue: table-name check for statements summary dispatch in build_mem_table
 pub(crate) fn is_stmt_summary_table(name_l: &str) -> bool {
@@ -361,11 +549,14 @@ pub(crate) fn build_stmt_summary_retriever_from_plan(
         has_process_priv: has_priv(sctx, tidb_base::mysql::ProcessPriv),
         tz: vars.stmt_ctx().time_zone(),
         instance_addr,
+        dist_sql_scan_concurrency: vars.dist_sql_scan_concurrency().max(1) as usize,
     };
     let retriever =
         build_stmt_summary_retriever(Arc::clone(&v.table), v.columns.clone(), extractor, session)?;
-    if let Retriever::StmtSummary(r) = &retriever {
-        r.check_boundaries()?;
+    match &retriever {
+        Retriever::StmtSummary(r) => r.check_boundaries()?,
+        Retriever::StmtSummaryV2(r) => r.check_boundaries()?,
+        _ => {}
     }
     Ok(retriever)
 }
@@ -493,6 +684,7 @@ mod tests {
             has_process_priv,
             tz: tidb_base::gostd::time::utc(),
             instance_addr: Some("127.0.0.1:10080".to_string()),
+            dist_sql_scan_concurrency: 4,
         }
     }
 
@@ -564,44 +756,196 @@ mod tests {
     }
 
     #[test]
-    fn persistent_v2_guard_covers_all_three_tables_and_respects_skip_request() {
-        let _cfg_guard = crate::testutil::GlobalConfigGuard::update_blocking(|c| {
-            c.instance.stmt_summary_enable_persistent = true;
-        });
-
-        // All 3 local tables must fail with blocked-by:D14.3 before Open when skip_request == false.
-        for tbl_name in [
-            TableStatementsSummary,
-            TableStatementsSummaryHistory,
-            TableStatementsSummaryEvicted,
-        ] {
-            let table = make_table_info(tbl_name, &["BEGIN_TIME"]);
-            let cols = table.columns.as_ref().unwrap().clone();
-            let err = match build_stmt_summary_retriever(table, cols, None, make_session(true)) {
-                Err(e) => e,
-                Ok(_) => panic!("expected blocked-by:D14.3 for {tbl_name}"),
-            };
-            assert!(
-                err.to_string().contains("D14.3"),
-                "expected D14.3 blocked error for {tbl_name}, got {err}"
-            );
-        }
-
-        // SkipRequest MUST be checked BEFORE StmtSummaryEnablePersistent and yield DummyRetriever.
-        let skip_ext = StatementsSummaryExtractor {
-            skip_request: true,
-            ..StatementsSummaryExtractor::default()
-        };
-        for tbl_name in [TableStatementsSummary, TableStatementsSummaryHistory] {
-            let table = make_table_info(tbl_name, &["DIGEST"]);
-            let cols = table.columns.as_ref().unwrap().clone();
-            let ret =
-                build_stmt_summary_retriever(table, cols, Some(&skip_ext), make_session(true))
-                    .unwrap();
-            match ret {
-                Retriever::Dummy(mut d) => assert!(d.retrieve().unwrap().is_empty()),
-                _ => panic!("expected DummyRetriever on skip_request for {tbl_name}"),
+    fn persistent_v2_retriever_serves_current_history_evicted_and_boundaries() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
             }
         }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tidb-rs-stmtsummary-v2-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let _tmp_guard = TempDirGuard(tmp_dir.clone());
+        let log_path = tmp_dir.join("tidb-statements.log");
+        let log_path_str = log_path.to_string_lossy().into_owned();
+        let _cfg_guard = crate::testutil::GlobalConfigGuard::update_blocking(|c| {
+            c.instance.stmt_summary_enable_persistent = true;
+            c.instance.stmt_summary_filename = log_path_str.clone();
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        struct CloseV2Guard;
+        impl Drop for CloseV2Guard {
+            fn drop(&mut self) {
+                stmtsummary_v2::close();
+            }
+        }
+
+        let ss_cfg = stmtsummary_v2::logger::StmtLogConfig {
+            filename: log_path_str.clone(),
+            file_max_size: 16,
+            file_max_days: 3,
+            file_max_backups: 0,
+        };
+        stmtsummary_v2::setup_on(rt.handle(), &ss_cfg).unwrap();
+        let _v2_guard = CloseV2Guard;
+
+        // Shrink max_stmt_count to 1 so the second statement triggers eviction.
+        stmtsummary_v2::set_max_stmt_count(1).unwrap();
+        let sc = tidb_sessionctx::stmtctx::new_stmt_ctx();
+        let lazy1 = TestLazyInfo("select 101");
+        let lazy2 = TestLazyInfo("select 202");
+        let sei1 = make_stmt_exec_info("db_v2", "digest_v2_1", &sc, &lazy1);
+        let sei2 = make_stmt_exec_info("db_v2", "digest_v2_2", &sc, &lazy2);
+        stmtsummary_v2::add(&sei1);
+        stmtsummary_v2::add(&sei2);
+
+        // Pre-write a persisted history line on disk so HistoryReader merges memory + disk.
+        std::fs::write(
+            &log_path,
+            "{\"begin\":1700000000,\"end\":1700001800,\"digest\":\"digest_v2_disk\",\"exec_count\":7,\"auth_users\":{\"root\":{}}}\n",
+        )
+        .unwrap();
+
+        rt.block_on(async {
+            // 1. SkipRequest MUST be checked BEFORE StmtSummaryEnablePersistent -> DummyRetriever.
+            let skip_ext = StatementsSummaryExtractor {
+                skip_request: true,
+                ..StatementsSummaryExtractor::default()
+            };
+            for tbl_name in [TableStatementsSummary, TableStatementsSummaryHistory] {
+                let table = make_table_info(tbl_name, &["DIGEST"]);
+                let cols = table.columns.as_ref().unwrap().clone();
+                let ret =
+                    build_stmt_summary_retriever(table, cols, Some(&skip_ext), make_session(true))
+                        .unwrap();
+                match ret {
+                    Retriever::Dummy(mut d) => assert!(d.retrieve().unwrap().is_empty()),
+                    _ => panic!("expected DummyRetriever on skip_request for {tbl_name}"),
+                }
+            }
+
+            // 2. N10 RU column fails before Open via check_boundaries.
+            let n10_table = make_table_info(TableStatementsSummary, &["AVG_REQUEST_UNIT_READ"]);
+            let n10_cols = n10_table.columns.as_ref().unwrap().clone();
+            let n10_ret =
+                build_stmt_summary_retriever(n10_table, n10_cols, None, make_session(true))
+                    .unwrap();
+            match n10_ret {
+                Retriever::StmtSummaryV2(r) => {
+                    let err = r.check_boundaries().unwrap_err();
+                    assert!(err.to_string().contains("N10"), "got {err}");
+                }
+                _ => panic!("expected StmtSummaryV2"),
+            }
+
+            // 3. STATEMENTS_SUMMARY returns current window active + evicted rows (2 rows).
+            let cur_table = make_table_info(TableStatementsSummary, &["DIGEST", "EXEC_COUNT"]);
+            let cur_cols = cur_table.columns.as_ref().unwrap().clone();
+            let mut cur_ret =
+                match build_stmt_summary_retriever(cur_table, cur_cols, None, make_session(true))
+                    .unwrap()
+                {
+                    Retriever::StmtSummaryV2(r) => r,
+                    _ => panic!("expected StmtSummaryV2"),
+                };
+            assert!(cur_ret.check_boundaries().is_ok());
+            assert!(cur_ret.get_runtime_stats().is_none());
+            let cur_rows = cur_ret.retrieve().await.unwrap();
+            assert_eq!(cur_rows.len(), 2);
+            assert!(cur_ret.retrieve().await.unwrap().is_empty());
+            cur_ret.close_async().await.unwrap();
+
+            // 4. STATEMENTS_SUMMARY_HISTORY returns memory (2) + disk (1) = 3 rows.
+            let hist_table =
+                make_table_info(TableStatementsSummaryHistory, &["DIGEST", "EXEC_COUNT"]);
+            let hist_cols = hist_table.columns.as_ref().unwrap().clone();
+            let mut hist_ret =
+                match build_stmt_summary_retriever(hist_table, hist_cols, None, make_session(true))
+                    .unwrap()
+                {
+                    Retriever::StmtSummaryV2(r) => r,
+                    _ => panic!("expected StmtSummaryV2"),
+                };
+            let mut all_hist = Vec::new();
+            loop {
+                let batch = hist_ret.retrieve().await.unwrap();
+                if batch.is_empty() {
+                    break;
+                }
+                all_hist.extend(batch);
+            }
+            hist_ret.close_async().await.unwrap();
+            assert_eq!(all_hist.len(), 3);
+            assert!(
+                all_hist
+                    .iter()
+                    .any(|r| r[0].get_string() == b"digest_v2_disk" && r[1].get_int64() == 7)
+            );
+
+            // 5. STATEMENTS_SUMMARY_EVICTED checks PROCESS privilege at execution time and projects columns.
+            let ev_table = make_table_info(
+                ClusterTableStatementsSummaryEvicted,
+                &["INSTANCE", "BEGIN_TIME", "END_TIME", "EVICTED_COUNT"],
+            );
+            let ev_cols = ev_table.columns.as_ref().unwrap().clone();
+            let mut ev_no_priv = match build_stmt_summary_retriever(
+                Arc::clone(&ev_table),
+                ev_cols.clone(),
+                None,
+                make_session(false),
+            )
+            .unwrap()
+            {
+                Retriever::StmtSummaryV2(r) => r,
+                _ => panic!("expected StmtSummaryV2"),
+            };
+            assert!(ev_no_priv.check_boundaries().is_ok());
+            let err = ev_no_priv.retrieve().await.unwrap_err();
+            assert!(err.to_string().contains("PROCESS"), "got {err}");
+
+            let mut ev_priv = match build_stmt_summary_retriever(
+                ev_table,
+                vec![Arc::clone(&ev_cols[0]), Arc::clone(&ev_cols[3])],
+                None,
+                make_session(true),
+            )
+            .unwrap()
+            {
+                Retriever::StmtSummaryV2(r) => r,
+                _ => panic!("expected StmtSummaryV2"),
+            };
+            let ev_rows = ev_priv.retrieve().await.unwrap();
+            assert_eq!(ev_rows.len(), 1);
+            assert_eq!(ev_rows[0][0].get_string(), b"127.0.0.1:10080");
+            assert_eq!(ev_rows[0][1].get_int64(), 1);
+            ev_priv.close_async().await.unwrap();
+
+            // 6. build_time_ranges converts coarse time range accurately.
+            assert!(build_time_ranges(None).is_empty());
+            let tr = StatementsSummaryTimeRange {
+                start_time: tidb_base::gostd::time::unix(100, 0),
+                end_time: tidb_base::gostd::time::unix(200, 0),
+            };
+            assert_eq!(
+                build_time_ranges(Some(&tr)),
+                vec![StmtTimeRange {
+                    begin: 100,
+                    end: 200
+                }]
+            );
+        });
     }
 }
