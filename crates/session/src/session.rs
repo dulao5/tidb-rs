@@ -4335,6 +4335,213 @@ impl SessionContext for SessionCore {
         }
         .boxed()
     }
+    // glue: interface method sessionctx.Context.GetRestrictedSQLExecutor (D12.15 P0)
+    fn get_restricted_sql_executor(&self) -> Option<tidb_sessionctx::expropt::SQLExecutorRef> {
+        Some(Arc::new(InternalSessionSqlExecutor {
+            global: self.sctx.vars.global_vars_accessor.clone(),
+            store: Arc::clone(&self.sctx.store),
+            oracle: Arc::clone(&self.sctx.oracle),
+            store_wired: self.sctx.store_wired,
+            domain: self.sctx.domain.clone(),
+            domain_is: Arc::clone(&self.sctx.domain_is),
+            session_manager: self.sctx.session_manager.clone(),
+            exec_pool: self.sctx.exec_pool.clone(),
+            instance_addr: self.sctx.instance_addr.clone(),
+            ddl_owner_fn: self.sctx.ddl_owner_fn.clone(),
+            instance_plan_cache: self.sctx.instance_plan_cache.clone(),
+            inspection_table_cache: self.sctx.vars.inspection_table_cache.clone(),
+            optimizer_use_invisible_indexes: self.sctx.vars.optimizer_use_invisible_indexes,
+            skip_missing_partition_stats: self.sctx.vars.skip_missing_partition_stats,
+            current_db: self.sctx.vars.current_db.clone(),
+            caller_stmt_ctx: self.sctx.vars.stmt_ctx_arc(),
+        }))
+    }
+}
+
+/// Isolated internal-session restricted SQL executor implementing
+/// [`tidb_sessionctx::expropt::SQLExecutor`] (Go `pkg/session/session.go:1880-1943`
+/// `getInternalSession`, `D12.15 P0`).
+// glue: isolated internal-session SQLExecutor bridge (D12.15 P0)
+struct InternalSessionSqlExecutor {
+    global: tidb_sessionctx::variable::session::SharedGlobalVarAccessor,
+    store: Arc<dyn Storage>,
+    oracle: Arc<dyn Oracle>,
+    store_wired: bool,
+    domain: Option<Arc<tidb_domain::Domain>>,
+    domain_is: InfoSchemaRef,
+    session_manager: Option<Arc<dyn SessionManager>>,
+    exec_pool: Option<tidb_runtime::pool::ExecPool>,
+    instance_addr: Option<String>,
+    ddl_owner_fn: Option<tidb_executor::table_reader::GetDDLOwnerFn>,
+    instance_plan_cache: Option<Arc<dyn tidb_sessionctx::context::InstancePlanCache>>,
+    inspection_table_cache: Option<tidb_sessionctx::variable::session::InspectionTableCache>,
+    optimizer_use_invisible_indexes: bool,
+    skip_missing_partition_stats: bool,
+    current_db: String,
+    caller_stmt_ctx: Arc<tidb_sessionctx::stmtctx::StatementContext>,
+}
+
+/// RAII scope owning the isolated internal [`Session`] so cancellation, errors, or panics
+/// always clear `inspection_table_cache` and propagate non-ignored warnings back to the caller.
+// glue: RAII cleanup guard for internal-session restricted SQL (D12.15 P0)
+struct InternalSessionScope {
+    inner: Session,
+    caller_stmt_ctx: Arc<tidb_sessionctx::stmtctx::StatementContext>,
+    ignore_warning: bool,
+    warnings_flushed: bool,
+}
+
+impl InternalSessionScope {
+    fn flush_warnings(&mut self) -> Vec<tidb_base::contextutil::SQLWarn> {
+        if self.warnings_flushed {
+            return Vec::new();
+        }
+        self.warnings_flushed = true;
+        if self.ignore_warning {
+            return Vec::new();
+        }
+        let warns = self.inner.core.sctx.vars.stmt_ctx().get_warnings();
+        if !warns.is_empty() {
+            self.caller_stmt_ctx.append_warnings(&warns);
+        }
+        warns
+    }
+}
+
+impl Drop for InternalSessionScope {
+    fn drop(&mut self) {
+        self.inner.core.sctx.vars.inspection_table_cache = None;
+        let _ = self.flush_warnings();
+    }
+}
+
+impl tidb_sessionctx::expropt::SQLExecutor for InternalSessionSqlExecutor {
+    // go-part: session.ExecRestrictedSQL (pkg/session/session.go:1880-1943 getInternalSession + ExecRestrictedSQL) L2
+    fn exec_restricted_sql_async<'a>(
+        &'a self,
+        sql: &'a str,
+        opts: tidb_sessionctx::expropt::RestrictedSqlOptions,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<tidb_sessionctx::expropt::RestrictedSqlResult, Error>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let mut inner = Session::build(
+                Dialect::MySQL,
+                Box::new(self.global.clone()),
+                Arc::clone(&self.store),
+                Arc::clone(&self.oracle),
+                self.store_wired,
+            );
+            inner.core.sctx.domain = self.domain.clone();
+            inner.core.sctx.domain_is = Arc::clone(&self.domain_is);
+            inner.core.sctx.session_manager = self.session_manager.clone();
+            inner.core.sctx.exec_pool = self.exec_pool.clone();
+            inner.core.sctx.instance_addr = self.instance_addr.clone();
+            inner.core.sctx.ddl_owner_fn = self.ddl_owner_fn.clone();
+            inner.core.sctx.instance_plan_cache = self.instance_plan_cache.clone();
+            // Go `getInternalSession` runs with `User == nil` and skips privilege checks while
+            // keeping internal defaults for `time_zone`, `sql_mode`, and `StatementContext`.
+            inner.core.sctx.privilege_manager = None;
+            inner.core.sctx.vars.user = None;
+            inner.core.sctx.vars.in_restricted_sql = true;
+            inner.core.sctx.vars.use_plan_baselines = false;
+            // Load global session defaults first so shared caller overrides below are not
+            // overwritten when `execute_stmt` runs `loadCommonGlobalVariablesIfNeeded`.
+            let _ = inner.core.sctx.load_common_global_variables_if_needed();
+            inner.core.sctx.vars.inspection_table_cache = self.inspection_table_cache.clone();
+            let _ = inner.core.sctx.vars.set_system_var(
+                "tidb_opt_use_invisible_indexes",
+                if self.optimizer_use_invisible_indexes {
+                    "ON"
+                } else {
+                    "OFF"
+                },
+            );
+            let _ = inner.core.sctx.vars.set_system_var(
+                "tidb_skip_missing_partition_stats",
+                if self.skip_missing_partition_stats {
+                    "ON"
+                } else {
+                    "OFF"
+                },
+            );
+            inner.core.sctx.internal_request_source = opts
+                .internal_request_source
+                .or(Some(tidb_kv::option::InternalTxnOthers));
+            if opts.use_current_db {
+                inner.core.sctx.vars.current_db = self.current_db.clone();
+            }
+
+            let mut scope = InternalSessionScope {
+                inner,
+                caller_stmt_ctx: Arc::clone(&self.caller_stmt_ctx),
+                ignore_warning: opts.ignore_warning,
+                warnings_flushed: false,
+            };
+
+            let parse_opts = tidb_parser::ParseOptions {
+                sql_mode: tidb_parser::SQLMode(scope.inner.core.sctx.vars.sql_mode),
+                ..Default::default()
+            };
+            let parsed = tidb_parser::parse(sql, &parse_opts)
+                .map_err(|pe| tidb_parser::format_parse_error(sql, &pe))?;
+            if parsed.stmts.len() != 1 {
+                return Err(tidb_base::terror::ClassParser.new_std(tidb_base::errno::ErrSyntax));
+            }
+            let stmt = parsed.stmts.into_iter().next().expect("1 stmt");
+
+            let rs_opt = scope.inner.execute_stmt(stmt, sql).await?;
+            let Some(mut rs) = rs_opt else {
+                let warnings = scope.flush_warnings();
+                return Ok(tidb_sessionctx::expropt::RestrictedSqlResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    warnings,
+                });
+            };
+
+            let fields = rs.fields(&scope.inner)?;
+            let columns: Vec<String> = fields
+                .iter()
+                .map(|f| {
+                    if !f.column_as_name.o.is_empty() {
+                        f.column_as_name.o.clone()
+                    } else {
+                        f.column_name.o.clone()
+                    }
+                })
+                .collect();
+            let field_types: Vec<_> = fields.iter().map(|f| f.column_type.clone()).collect();
+
+            let mut rows = Vec::new();
+            let mut chk = rs.new_chunk()?;
+            loop {
+                if let Err(err) = rs.next(&mut scope.inner, &mut chk).await {
+                    let _ = rs.close(&mut scope.inner).await;
+                    return Err(err);
+                }
+                if chk.num_rows() == 0 {
+                    break;
+                }
+                for r in 0..chk.num_rows() {
+                    rows.push(chk.get_row(r).get_datum_row(&field_types));
+                }
+            }
+            let close_res = rs.close(&mut scope.inner).await;
+            let warnings = scope.flush_warnings();
+            close_res?;
+            Ok(tidb_sessionctx::expropt::RestrictedSqlResult {
+                columns,
+                rows,
+                warnings,
+            })
+        })
+    }
 }
 
 // glue: shared Domain::fetch_runaway_watches helper for SessionCore and SubquerySessionCtx

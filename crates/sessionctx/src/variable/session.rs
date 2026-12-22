@@ -256,7 +256,26 @@ pub struct SessionVars {
     /// (#685 / I1). Reset in place when `Arc::get_mut` confirms no other holder retains them.
     cached_oom_panic: Option<Arc<tidb_memory::action::PanicOnExceed>>,
     cached_oom_log: Option<Arc<tidb_memory::action::LogOnExceed>>,
+    /// Per-statement cache of cluster/inspection tables keyed by lowercase table name
+    /// (Go `SessionVars.InspectionTableCache`, shared with internal restricted SQL sessions
+    /// during `INSPECTION_RESULT` and cleared by RAII guard on exit/cancel/panic).
+    pub inspection_table_cache: Option<InspectionTableCache>,
 }
+
+/// Cached snapshot of one cluster/inspection table within a single `INSPECTION_RESULT` statement
+/// (Go `variable.TableSnapshot`).
+// glue: D12.15 InspectionTableCache entry
+#[derive(Clone, Debug)]
+pub struct InspectionTableSnapshot {
+    pub rows: Vec<Vec<tidb_types::datum::Datum>>,
+    pub err: Option<String>,
+}
+
+/// Shared per-statement inspection table cache keyed by lowercase table name
+/// (Go `SessionVars.InspectionTableCache`).
+// glue: D12.15 InspectionTableCache handle
+pub type InspectionTableCache =
+    Arc<parking_lot::Mutex<std::collections::HashMap<String, InspectionTableSnapshot>>>;
 
 /// The value type of the session's statement caches (Go `any`: planner objects).
 pub type StmtCacheValue = Arc<dyn std::any::Any + Send + Sync>;
@@ -653,6 +672,7 @@ impl SessionVars {
             cached_stmt_ctx: None,
             cached_oom_panic: None,
             cached_oom_log: None,
+            inspection_table_cache: None,
         }
     }
 

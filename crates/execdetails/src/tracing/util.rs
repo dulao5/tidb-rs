@@ -35,6 +35,7 @@ pub const JSON_CHUNK_MAX_BYTES: usize = 4096;
 /// Monotonic salt mixed into [`RandomState`] when generating 64-bit trace IDs.
 static NEXT_TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+// glue: D14.3 random 64-bit trace ID generator
 fn random_trace_id() -> u64 {
     let seq = NEXT_TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut hasher = RandomState::new().build_hasher();
@@ -91,10 +92,12 @@ struct RecorderInner {
 }
 
 impl RecorderInner {
+    // glue: D14.3 monotonic span ID allocator
     fn alloc_span_id(&self) -> u64 {
         self.next_span_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    // glue: D14.3 bounded finished-span buffer insertion
     fn record(&self, raw: RawSpan) {
         let is_root = raw.parent_span_id == 0;
         let Ok(mut guard) = self.spans.lock() else {
@@ -211,6 +214,7 @@ pub struct SpanHandle {
 }
 
 impl SpanHandle {
+    // glue: D14.3 SpanHandle internal constructor
     fn new(
         recorder: Arc<RecorderInner>,
         parent_span_id: u64,
@@ -365,6 +369,7 @@ impl SpanHandle {
         self.finish_locked(&mut m, duration);
     }
 
+    // glue: D14.3 finalize span under mutable lock
     fn finish_locked(&self, m: &mut SpanMutable, duration: GoDuration) {
         m.finished = true;
         finalize_log_ring(&mut m.logs, m.num_dropped_logs);
@@ -491,6 +496,7 @@ pub fn log_kv(span: Option<&SpanHandle>, key: impl Into<String>, value: impl Int
 }
 
 /// Signed nanosecond difference `end - start`, saturating to `i64::MAX`/`i64::MIN`.
+// glue: D14.3 SystemTime nanosecond diff helper
 fn system_time_diff_nanos(end: SystemTime, start: SystemTime) -> GoDuration {
     match end.duration_since(start) {
         Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
@@ -501,6 +507,7 @@ fn system_time_diff_nanos(end: SystemTime, start: SystemTime) -> GoDuration {
     }
 }
 
+// glue: D14.3 SystemTime nanosecond add helper
 fn system_time_add_nanos(base: SystemTime, nanos: u64) -> SystemTime {
     base.checked_add(StdDuration::from_nanos(nanos))
         .unwrap_or(base)
@@ -519,6 +526,7 @@ struct TraceTreeNode<'a> {
 ///
 /// Spans whose `parent_span_id` is missing (or would form a cycle) fall back to the first root
 /// span (`parent_span_id == 0`), matching `trace-spec.md` §4.5.
+// glue: D14.3 parent-child trace tree builder
 fn build_trace_trees(spans: &[RawSpan]) -> Vec<TraceTreeNode<'_>> {
     if spans.is_empty() {
         return Vec::new();
@@ -582,6 +590,7 @@ fn build_trace_trees(spans: &[RawSpan]) -> Vec<TraceTreeNode<'_>> {
     out
 }
 
+// glue: D14.3 recursive cycle-safe trace tree materializer
 fn materialize_node<'a>(
     idx: usize,
     spans: &'a [RawSpan],
@@ -634,6 +643,7 @@ pub fn build_row_tree(spans: &[RawSpan]) -> Vec<TraceRow> {
     rows
 }
 
+// glue: D14.3 recursive FORMAT='row' DFS formatter
 fn dfs_row_tree(
     node: &mut TraceTreeNode<'_>,
     prefix: &str,
@@ -702,6 +712,7 @@ pub fn encode_appdash_json(spans: &[RawSpan]) -> Vec<u8> {
     out.into_bytes()
 }
 
+// glue: D14.3 recursive appdash JSON node encoder
 fn encode_trace_node(out: &mut String, node: &TraceTreeNode<'_>) {
     let sp = node.span;
     out.push_str("{\"ID\":{\"Trace\":\"");
@@ -759,11 +770,13 @@ fn encode_trace_node(out: &mut String, node: &TraceTreeNode<'_>) {
     out.push('}');
 }
 
+// glue: D14.3 16-digit lowercase hex span ID formatter
 fn push_hex16(out: &mut String, id: u64) {
     use std::fmt::Write as _;
     let _ = write!(out, "{id:016x}");
 }
 
+// glue: D14.3 appdash base64 annotation encoder
 fn push_annotation_bytes(out: &mut String, first: &mut bool, key: &str, value: &[u8]) {
     if !*first {
         out.push(',');
@@ -776,6 +789,7 @@ fn push_annotation_bytes(out: &mut String, first: &mut bool, key: &str, value: &
     out.push_str("\"}");
 }
 
+// glue: D14.3 appdash null annotation encoder
 fn push_annotation_null(out: &mut String, first: &mut bool, key: &str) {
     if !*first {
         out.push(',');
@@ -786,6 +800,7 @@ fn push_annotation_null(out: &mut String, first: &mut bool, key: &str) {
     out.push_str(",\"Value\":null}");
 }
 
+// glue: D14.3 RFC3339Nano local-TZ timestamp formatter
 fn format_rfc3339_nano_local(st: SystemTime) -> Vec<u8> {
     let mut buf = Vec::with_capacity(40);
     from_system_time(st).append_format_rfc3339_nano(&mut buf);
@@ -891,6 +906,7 @@ pub fn build_log_rows(spans: &[RawSpan]) -> Vec<TraceLogRow> {
     rows
 }
 
+// glue: D14.3 Go fmt.Sprintf("%v", map) tag formatter
 fn format_go_tags(tags: &BTreeMap<String, String>) -> String {
     if tags.is_empty() {
         return String::new();
@@ -971,6 +987,7 @@ struct TikvSpanNode {
 }
 
 impl TikvSpanNode {
+    // glue: D14.3 TiKV leaf span node constructor
     fn leaf(name: &'static str, dur: u64) -> Self {
         Self {
             name,

@@ -8,9 +8,9 @@ use futures::StreamExt;
 use tidb_base::{Error, errors};
 use tidb_kv::diag::{
     DiagBackgroundSettings, DiagHttpResponse, DiagLockWaitEntry, DiagLogMessage, DiagLogStream,
-    DiagPdMember, DiagPdMembers, DiagRegionInfo, DiagResourceGroup, DiagRunawayRule,
-    DiagRunawaySettings, DiagRunawayWatch, DiagSearchLogRequest, DiagServerInfoItem, DiagStorage,
-    DiagStoreLabel, DiagStoreMeta,
+    DiagPdMember, DiagPdMembers, DiagRegionInfo, DiagRegionPeer, DiagRegionWithLeader,
+    DiagResolvingLock, DiagResourceGroup, DiagRunawayRule, DiagRunawaySettings, DiagRunawayWatch,
+    DiagSearchLogRequest, DiagServerInfoItem, DiagStorage, DiagStoreLabel, DiagStoreMeta,
 };
 use tidb_kv::kv::KvFuture;
 use tikv_client::proto::{diagnosticspb, kvrpcpb, metapb, pdpb, resource_manager};
@@ -338,6 +338,82 @@ impl DiagStorage for TikvStore {
                 .map_err(|s| errors::new(s.to_string()))
             });
             Ok(mapped.boxed())
+        })
+    }
+
+    // glue: DiagStorage -> client-rust DiagClient::resolving_locks (D12.15 P0, #1264)
+    fn resolving_locks(&self) -> Vec<DiagResolvingLock> {
+        self.kv_store()
+            .client()
+            .diag_client()
+            .resolving_locks()
+            .into_iter()
+            .map(|l| DiagResolvingLock {
+                txn_id: l.txn_id,
+                lock_txn_id: l.lock_txn_id,
+                key: l.key,
+                primary: l.primary,
+            })
+            .collect()
+    }
+
+    // glue: DiagStorage -> client-rust DiagClient::check_region_in_scattering (D12.15 P0)
+    fn check_region_in_scattering(&self, region_id: u64) -> KvFuture<'_, bool> {
+        let diag = self.kv_store().client().diag_client();
+        Box::pin(async move {
+            diag.check_region_in_scattering(region_id)
+                .await
+                .map_err(map_client_err)
+        })
+    }
+
+    // glue: DiagStorage -> client-rust DiagClient::load_regions_in_key_range (D12.15 P0)
+    fn load_regions_with_leader<'a>(
+        &'a self,
+        start_key: &'a [u8],
+        end_key: &'a [u8],
+        max_sleep_ms: u64,
+    ) -> KvFuture<'a, Vec<DiagRegionWithLeader>> {
+        let diag = self.kv_store().client().diag_client();
+        Box::pin(async move {
+            let regions = diag
+                .load_regions_in_key_range(start_key, end_key, max_sleep_ms)
+                .await
+                .map_err(map_client_err)?;
+            Ok(regions
+                .into_iter()
+                .map(|r| {
+                    let (conf_ver, version) = r
+                        .region
+                        .region_epoch
+                        .as_ref()
+                        .map_or((0, 0), |e| (e.conf_ver, e.version));
+                    let peers = r
+                        .region
+                        .peers
+                        .iter()
+                        .map(|p| DiagRegionPeer {
+                            id: p.id,
+                            store_id: p.store_id,
+                            role: p.role,
+                        })
+                        .collect();
+                    let leader = r.leader.map(|p| DiagRegionPeer {
+                        id: p.id,
+                        store_id: p.store_id,
+                        role: p.role,
+                    });
+                    DiagRegionWithLeader {
+                        id: r.region.id,
+                        start_key: r.region.start_key.clone(),
+                        end_key: r.region.end_key.clone(),
+                        conf_ver,
+                        version,
+                        peers,
+                        leader,
+                    }
+                })
+                .collect())
         })
     }
 }

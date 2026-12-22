@@ -2,9 +2,8 @@
 //!
 //! The statements summary of `information_schema.STATEMENTS_SUMMARY` /
 //! `STATEMENTS_SUMMARY_HISTORY` (the D14.2 statements-summary part, specs/D14.2-stmtsummary
-//! spec §3 & §7.4). Persistent v2 (`tidb_stmt_summary_enable_persistent`, off by default) is
-//! deferred to `D14.3` (Owner ruling V2-A); [`v2`] holds the Go `stmtsummaryv2` dispatch
-//! wrappers so v1 stays a faithful L1 port.
+//! spec §3 & §7.4). Persistent v2 (`tidb_stmt_summary_enable_persistent`, off by default)
+//! lives in [`v2`] (shipped in `D14.3`); v1 stays a faithful L1 port.
 
 pub mod evicted;
 pub mod reader;
