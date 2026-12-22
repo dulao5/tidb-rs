@@ -1,9 +1,9 @@
 # D03.2：HTTP 状态端口 API 与状态端口 gRPC 调度 —— 规格说明
 
-> **状态**：**待评审**（2026-12-22，评审人 **Lydia**；`D06.5` 已随 `#1453` + `tracker#386` 正式关块，满足 Rule 15 WIP <= 15）。
+> **状态**：**待复审**（2026-12-22，评审人 **Lydia**；已按评审意见与 Maya 裁决 D1–D4 修订；`D06.5` 已随 `#1453` + `tracker#386` 正式关块，满足 Rule 15 WIP <= 15）。
 > **基线**：Go TiDB v8.5.8（`8b857efa2036`、`go-tipb@v0.0.0-20260605083900-f9f651ef5fbc`、`kvproto`、`fn@v1.0.0`）、`dulao5/tidb-rs` `main`（`cf442b5f`，锁定 `client-rust@210e6c38`）、`dulao5/tidb-rs-tracker` `main`（`b1b6831`）。
 > **评审人**：**Lydia**。
-> **决策依据**：协调人 Maya 确认的 A / B / C 范围决策（2026-12-22）。
+> **决策依据**：协调人 Maya 确认的 A / B / C 范围决策及最终裁决 D1–D4（2026-12-22）、owner ruling `R11`（`zhigang-du`）与 owner 2026-12-18 非致命 Go bug 策略。
 > **上游协同**：承接 `D12.15` 转入的 `pkg/executor/inspection_profile.go`（**25 个函数**），并与 `D12.15` Slice `P0` / `P3`（内部 session 受限 SQL 桥接、`METRICS_SCHEMA.*`、`DiagStorage` PD 扩展）协同。
 
 ---
@@ -16,8 +16,8 @@
 |---|---|---|
 | **Tier 1 / 2** | 只读状态端口路由 | 按优先级实现全部只读 cluster / info / schema / table / region / MVCC / DDL history / upgrade show / settings / metrics-profile 路由，以及 `rpc_server.go` 与 `helper.go` 遗留对齐。 |
 | **决策 A** | Stats / Plan Replayer / Extract | `/stats/dump/{db}/{table}` 与 `/stats/dump/{db}/{table}/{snapshot}` **实现（只读）**，输出 JSON 字段逐项对齐 Go 并可被 Go TiDB `LOAD STATS` 回读；`/stats/priority-queue`、`/plan_replayer/dump/{filename}`、`/extract_task/dump` 保持 **`X`**。 |
-| **决策 B** | 写操作 / DDL owner / PD 调度 / Ingest / TiFlash / 测试 / 集群级写 `POST /settings` | 全部保持 **`X`** 并施以**统一只读围栏**（返回明确 HTTP 错误码与提示"请在 Go TiDB 节点上执行"），包括 `POST /settings` 中写 `mysql.global_variables` 的 3 个参数（`tidb_enable_async_commit`、`tidb_enable_1pc`、`tidb_enable_mutation_checker`）。所有围栏路由写入 `docs/compatibility.md`（与 `docs/testing/rulings.toml`）。 |
-| **决策 C** | Go 运行时路由 | `/debug/pprof/profile`（CPU）**实现**（`pprof` crate，`prost-codec` + gzip，`?seconds=N` 默认 30s，互斥串行守卫）；`/debug/pprof/heap`（Heap）**实现**（`tikv-jemallocator` `profiling` feature + `jemalloc_pprof`）；Go 专属子路径（`goroutine`、`block`、`mutex`、`threadcreate`、`allocs`、`trace`、`cmdline`、`symbol`）返回明确不支持错误；`/debug/ballast-object-sz`、`/debug/gogc`、`/debug/zip`、`/web/trace*`、`/static/*` 保持 **`X`**。 |
+| **决策 B** | 写操作 / DDL owner / PD 调度 / Ingest / TiFlash / 测试 / 集群级写 `POST /settings` | 全部保持 **`X`** 并施以**统一只读围栏**（对齐 Go `handler.WriteError`：HTTP `400 Bad Request`、`text/plain; charset=utf-8`、无 JSON 包装、无尾部换行，正文 `"this HTTP API is not supported on a read-only tidb-rs node; please execute it on a Go TiDB node"`，见 §5.1、§8 D1），包括 `POST /settings` 中写 `mysql.global_variables` 的 3 个参数（`tidb_enable_async_commit`、`tidb_enable_1pc`、`tidb_enable_mutation_checker`）。所有围栏路由写入 `docs/compatibility.md`（与 `docs/testing/rulings.toml`）。 |
+| **决策 C** | Go 运行时路由 | `/debug/pprof/profile`（CPU）**实现**（`pprof` crate，`prost-codec` + gzip，`?seconds=N` 默认 30s、无上限，对齐 Go `parallelCPUProfiler` 共享采样器并发 fan-out，不返回 `500`）；`/debug/pprof/heap`（Heap）**实现**（`tikv-jemallocator` `profiling` + `jemalloc_pprof` `symbolize` feature，release 构建默认开启 `heap-prof`；运行时关闭/未激活或 `?debug>0` 返回 `501`）；`/debug/pprof/` 返回 `200 OK` 极简 HTML 索引页；Go 专属子路径（`goroutine`、`block`、`mutex`、`threadcreate`、`allocs`、`trace`、`cmdline`、`symbol`）按 owner ruling `R11` 保持 **`404 Not Found`**（`X-Go-Pprof: 1` + 明文原因，见 §8 D3）；`/debug/ballast-object-sz`、`/debug/gogc`、`/debug/zip`、`/web/trace*`、`/static/*` 保持 **`X`**。 |
 
 ### 1.2 源码核验关键发现
 
@@ -28,7 +28,7 @@
 5. **`crates/model` 已生成 Go 精确 `marshal_json`**：`DBInfo`、`TableInfo`、`Job` 在 `crates/model/src/types_gen.rs`（`:234,1438` 等）已自带 Go 精确 `marshal_json()`；`TableNameInfo` 位于 `crates/model/src/table.rs:950`（仅 `id`、`name` 两字段）。无需手写全量 `DBInfo`/`TableInfo`/`Job` serde 镜像。
 6. **`POST /settings` 的 8 个节点本地参数底层状态均已存在**：`DDLSlowOprThreshold`（`crates/sessionctx/src/variable/session_hooks_global.rs:22,387`）、`GlobalDeadlockHistory`（`crates/poc/server/src/main.rs:1944`）、`trx_summary::Recorder`（`crates/poc/server/src/main.rs:1948-1950`）、`tidb_check_mb4_value_in_utf8`（`sysvar_data.rs:183`）均已就绪。
 7. **`#![forbid(unsafe_code)]` 与 `#![deny(unsafe_code)]` 约束**：`crates/server/src/lib.rs:19` 为 `#![deny(unsafe_code)]`，`crates/poc/server/src/main.rs:6` 为 `#![forbid(unsafe_code)]`；S4a 引入 `#[unsafe(export_name = "_rjem_malloc_conf")]`（Rust 2024 edition）须隔离到独立极小 crate 或独立模块（见 §5.3）。
-8. **Go `handler.WriteError` 是纯文本而非 JSON**：`pkg/server/handler/util.go:77-81` 返回 HTTP `400` + `err.Error()` 纯文本字节，无 JSON 错误体；决策 B 关于围栏错误格式的对齐细则见 §5.1。
+8. **Go `handler.WriteError` 是纯文本而非 JSON**：`pkg/server/handler/util.go:77-81` 返回 HTTP `400` + `err.Error()` 纯文本字节，无 JSON 错误体；决策 B 已最终拍板直接复用 `handler.WriteError`（详见 §5.1、§8 D1）。
 
 ---
 
@@ -65,8 +65,8 @@
 | **集群** | `/info/all` | `*` | 无 | `200` `application/json`（`WriteData`） | `{"servers_num"?:int,"owner_id":string,"is_all_server_version_consistent"?:bool,"all_servers_diff_versions"?:[ServerVersionInfo],"all_servers_info"?:map[ddl_id]ServerInfo}` | `servers_num`/`is_all_server_version_consistent`/`all_servers_diff_versions`/`all_servers_info` 均有 `omitempty` | **实现（S1a）** |
 | **集群** | `/labels` | `POST` | JSON `map[string]string` | `200` `application/json`（`WriteData`） | 合并后的 `labels` JSON map | 非 `POST` 返回 `400` `"This api only support POST method"`；`tidb-rs` 强制 `"role":"read-only"` | **迁移至 `tidb-server`（S1a）** |
 | **设置** | `/settings` | `GET` | 无 | `200` `application/json`（`WriteData`，1 空格缩进） | `config.Config` 全量 JSON | **安全脱敏**：复用 `sanitize_config_for_http`（禁止绕过 `/config` 泄露私钥路径！） | **实现（S1a）** |
-| **设置** | `/settings` | `POST` | `application/x-www-form-urlencoded`（Go `req.ParseForm()`，兼读 query） | `200`（Go 空体；现状 `status.rs` 返回 `"success\n"`，对齐 Go 空体或保真说明） | 8 个本地安全参数：`log_level`, `tidb_general_log` (`"0"\|"1"`), `ddl_slow_threshold` (`>0`), `check_mb4_value_in_utf8` (`"0"\|"1"`), `deadlock_history_capacity` (`0..=10000`), `deadlock_history_collect_retryable` (`ParseBool`), `transaction_summary_capacity` (`0..=5000`), `transaction_id_digest_min_duration` (`0..=2147483647`) | 3 个写全局系统表参数**围栏拒绝**：`tidb_enable_async_commit`, `tidb_enable_1pc`, `tidb_enable_mutation_checker`（混合提交时**原子拒绝**，见 §5.1） | **补齐 + 围栏（S1a）** |
-| **升级** | `/upgrade/show` | `POST` | 无 | `200` `application/json`（`WriteData`） | 正常态：JSON 字符串 `"The cluster state is normal."`；升级态：`{"servers_num"?:int,"owner_id":string,"upgraded_percent":int,"is_all_server_version_consistent"?:bool,"all_servers_diff_info"?:[SimpleServerInfo]}`（`SimpleServerInfo` 含 `version,git_hash,ddl_id,ip,listening_port,server_id`） | 非 `POST` 返回 `400` `"This API only support POST method"`；**Go bug 发现**（`upgrade_handler.go:59,79`）：Go 在 `showUpgrade` 写入 JSON 后又追加 `"success!"`（见 §5.1 建议修复 `go-bug-fixed`） | **实现（S1a）** |
+| **设置** | `/settings` | `POST` | `application/x-www-form-urlencoded`（Go `req.ParseForm()`，兼读 query） | `200`（Go 空体；现状 `status.rs` 返回 `"success\n"`，对齐 Go 空体或保真说明） | 8 个本地安全参数：`log_level`, `tidb_general_log` (`"0"\|"1"`), `ddl_slow_threshold` (`>0`), `check_mb4_value_in_utf8` (`"0"\|"1"`), `deadlock_history_capacity` (`0..=10000`), `deadlock_history_collect_retryable` (`ParseBool`), `transaction_summary_capacity` (`0..=5000`), `transaction_id_digest_min_duration` (`0..=2147483647`) | 3 个写全局系统表参数**围栏拒绝**（`400` `WriteError` 纯文本）：`tidb_enable_async_commit`, `tidb_enable_1pc`, `tidb_enable_mutation_checker`（混合提交时**仅围栏预扫原子拒绝**；通过围栏后 8 个本地参数按 Go 顺序逐项校验生效，见 §5.1） | **补齐 + 围栏（S1a）** |
+| **升级** | `/upgrade/show` | `POST` | 无 | `200` `application/json`（`WriteData`） | 正常态：JSON 字符串 `"The cluster state is normal."`；升级态：`{"servers_num"?:int,"owner_id":string,"upgraded_percent":int,"is_all_server_version_consistent"?:bool,"all_servers_diff_info"?:[SimpleServerInfo]}`（`SimpleServerInfo` 含 `version,git_hash,ddl_id,ip,listening_port,server_id`） | 非 `POST` 返回 `400` `"This API only support POST method"`；**go-bug-kept（D2）**（`upgrade_handler.go:59,79`）：Go 在 `showUpgrade` 写入 JSON 后又追加 `"success!"`（实测 `200`，`Content-Length: 40`，`"The cluster state is normal.""success!"`，见 §5.1、§8 D2） | **实现（S1a）** |
 | **升级** | `/upgrade/start`, `/upgrade/finish` | `POST`（全方法围栏） | 无 | — | — | **围栏 `X`**（决策 B）；未知 `{op}` 在 `POST` 下返回 `400` `"wrong operation:<op>"` | **围栏 `X`（S1a）** |
 | **Trace** | `/optimize_trace/dump/{filename}` | `*` | `forward=<non-empty>` | `200` `application/zip` | 本地zip 文件或广播 peer 节点（`InfoSyncer::get_all_tidb_topology`） | **go-bug-kept**：Go 先 `w.Write` 后设 `Header`（嗅探 `application/zip`，无 `Content-Disposition`）；不存在返回 `404`；S1a 须防路径穿越（已有 `is_safe_dump_filename`） | **迁移至 `tidb-server`（S1a）** |
 | **Schema** | `/schema` | `*` | `table_id=<int>` 或 `table_ids=<id1,id2,...>` | `200` `application/json`（`WriteData`） | 无参：`[]*model.DBInfo`；`table_id`：单个 `*model.TableInfo`（含 partition ID 回退）；`table_ids`：`map[int64]*model.TableInfo` | `table_id < 0` 报 `ErrTableNotExists`；`table_ids` 忽略不存在的 ID，全部不存在才报 `400` `"All tables are not found"` | **实现（S1b）** |
@@ -75,7 +75,7 @@
 | **Schema** | `/db-table/{tableID}` | `*` | 无 | `200` `application/json`（`WriteData`） | `{"db_info":*model.DBInfo,"table_info":*model.TableInfo,"schema_version":int64}`（支持 partition ID 反查） | 非法整数报 `400` `"Wrong tableID: <v>"`；不存在报 `ErrTableNotExists` | **实现（S1b）** |
 | **Schema** | `/schema_storage` | `*` | 无 | `200` `application/json`（`WriteData`） | `[{"table_schema","table_name","table_rows","avg_row_length","data_length","max_data_length","index_length","data_free"},...]`（查 `INFORMATION_SCHEMA.TABLES`） | 内部 SQL 执行失败报 `400` | **实现（S1b）** |
 | **Schema** | `/schema_storage/{db}` | `*` | 无 | `200` `application/json`（`WriteData`） | 同上，过滤 `TABLE_SCHEMA = db.O`（数组） | DB 不存在报 `400` `ErrDatabaseNotExists` | **实现（S1b）** |
-| **Schema** | `/schema_storage/{db}/{table}` | `*` | 无 | `200` `application/json`（`WriteData`） | **单个对象** `results[0]`（非数组！） | DB/表不存在报 `400`；若 `results` 为空须保护不 panic（Go `results[0]` 会 panic） | **实现（S1b）** |
+| **Schema** | `/schema_storage/{db}/{table}` | `*` | 无 | `200` `application/json`（`WriteData`） | **单个对象** `results[0]`（非数组！） | DB/表不存在报 `400`；若 `results` 意外为空则返回 `400 Bad Request`（`WriteError`：`"table storage info not found"`），避免 Go `results[0]` panic 断连（记入 `docs/compatibility.md`） | **实现（S1b）** |
 | **DDL** | `/ddl/history` | `*` | `start_job_id=<int>=1`, `limit=<1..=2048>` | `200` `application/json`（`WriteData`） | `[]*model.Job`（按 `job.ID` 降序；`Job::marshal_json`） | `start_job_id < 1` 报 `400`；`limit < 1 \|\| limit > 2048` 报 `400`；传 `start_job_id` 不传 `limit` 报 `400`；无参默认 `limit = 2048` | **实现（S1b）** |
 | **DDL** | `/ddl/owner/resign` | `*` | 无 | — | — | **围栏 `X`**（决策 B；原 Go 为 `POST`） | **围栏 `X`（S1a）** |
 | **编解码** | `/tables/{colID}/{colTp}/{colFlag}/{colLen}` | `*` | `rowBin=<base64>`（**不** unescape `+`） | `200` `application/json`（`WriteData`） | JSON 字符串（`datum.ToString()`） | `defaultDecimal = 6`，时区 `UTC`；`len(rowBin) != 1` 或解码失败报 `400` | **实现（S2a）** |
@@ -97,10 +97,11 @@
 | **优化器** | `/extract_task/dump` | `*` | — | — | — | **围栏 `X`**（决策 A） | **围栏 `X`（S1a）** |
 | **TiFlash** | `/tiflash/replica-deprecated` | `*` | — | — | — | **围栏 `X`**（决策 B，GET 依赖 DDL jobs/TiFlash 弃用接口，POST 写 DDL 进度） | **围栏 `X`（S1a）** |
 | **Ingest** | `/ingest/max-batch-split-ranges`, `/ingest/max-split-ranges-per-sec`, `/ingest/max-ingest-inflight`, `/ingest/max-ingest-per-sec` | `*` | — | — | — | **围栏 `X`**（决策 B，写 meta；读写均按只读节点不支持处理） | **围栏 `X`（S1a）** |
-| **Metrics** | `/metrics/profile` | `*` | `start=<RFC3339>`, `end=<RFC3339>`（默认近 10m）, `type=<sum\|avg\|count\|"">`（默认 `sum`） | `200`，嗅探 `text/plain; charset=utf-8` | Graphviz `.dot` 文本（`digraph "tidb_profile" { ... }`） | 经内部 session 查 `METRICS_SCHEMA.*`（协同 `D12.15` P3）；详见 §5.4 | **实现（S4b）** |
-| **Profiling** | `/debug/pprof/profile` | `*` | `seconds=<int>`（默认 `30`，非正/非法回退 `30`） | `200` `application/octet-stream` | gzip 压缩的 protobuf pprof（`Content-Disposition: attachment; filename="profile"`, `X-Content-Type-Options: nosniff`） | 并发互斥保护；`go tool pprof -top` 可解析；详见 §5.3 | **实现（S4a，决策 C）** |
-| **Profiling** | `/debug/pprof/heap` | `*` | `gc=<int>`（Rust 中忽略） | `200` `application/octet-stream` | `jemalloc_pprof` 输出的 gzip 压缩 protobuf pprof（`X-Content-Type-Options: nosniff`） | 平台/feature 不可用时返回 `501`；详见 §5.3 | **实现（S4a，决策 C）** |
-| **Profiling** | `/debug/pprof/{goroutine,block,mutex,threadcreate,allocs,trace,cmdline,symbol}` 与 `/debug/pprof/` | `*` | — | — | — | **`501 Not Implemented`**，`Content-Type: text/plain; charset=utf-8`, `X-Go-Pprof: 1`（**替代旧 `docs/compatibility.md:48` 与 `rulings.toml:182` 的 `404` 记述**） | **明确不支持（S4a，决策 C）** |
+| **Metrics** | `/metrics/profile` | `*` | `start=<RFC3339>`, `end=<RFC3339>`（默认近 10m）, `type=<sum\|avg\|count\|"">`（默认 `sum`） | `200`，嗅探 `text/plain; charset=utf-8` | Graphviz `.dot` 文本（`digraph "tidb_profile" { ... }`） | 经内部 session 查 `METRICS_SCHEMA.*`（协同 `D12.15` P3）；3 处 Go quirk 按 **`go-bug-kept`（D4）** 保留，详见 §5.4 | **实现（S4b）** |
+| **Profiling** | `/debug/pprof/` | `*` | 无 | `200` `text/html; charset=utf-8` | 极简 HTML 索引页（`X-Content-Type-Options: nosniff`），列出支持的 `profile`、`heap` 并注明 Go 运行时专属 profile 在 `tidb-rs` 不可用（匹配 `/` 链接） | 详见 §5.3 | **实现（S4a，决策 C）** |
+| **Profiling** | `/debug/pprof/profile` | `*` | `seconds=<int>`（默认 `30`，非正/非法回退 `30`，无上限） | `200` `application/octet-stream` | gzip 压缩的 protobuf pprof（`Content-Disposition: attachment; filename="profile"`, `X-Content-Type-Options: nosniff`） | 对齐 Go `parallelCPUProfiler` 共享采样器并发 fan-out（并发请求均 `200 OK`，绝不返回 `500`）；`go tool pprof -top` 可解析；详见 §5.3 | **实现（S4a，决策 C）** |
+| **Profiling** | `/debug/pprof/heap` | `*` | `gc=<int>`（Rust 中忽略）；`debug=<int>`（`0`/省略返回二进制，`>0` 返回 `501`） | `200` `application/octet-stream` | `jemalloc_pprof`（`symbolize`）输出的 gzip 压缩 protobuf pprof（`X-Content-Type-Options: nosniff`） | release 构建默认开启 `heap-prof`；未编译开启 / 运行时 `prof:false` / `prof_active:false` / `debug>0` 均返回 `501` + `X-Go-Pprof: 1`；详见 §5.3 | **实现（S4a，决策 C）** |
+| **Profiling** | `/debug/pprof/{goroutine,block,mutex,threadcreate,allocs,trace,cmdline,symbol}` | `*` | — | — | — | **`404 Not Found`**（owner ruling **`R11`** 保持不变），`Content-Type: text/plain; charset=utf-8`, `X-Go-Pprof: 1`，明文说明 `<name>` 为 Go 运行时专属 profile | **保持 `404`（S4a，D3 / `R11`）** |
 | **Go 调试** | `/debug/ballast-object-sz`, `/debug/gogc`, `/debug/zip` | `*` | — | — | — | **围栏 `X`**（决策 C） | **围栏 `X`（S1a）** |
 | **Web UI** | `/web/trace`, `/web/trace/*`, `/static/*` | `*` | — | — | — | **围栏 `X`**（决策 C） | **围栏 `X`（S1a）** |
 | **测试** | `/fail/*`, `/test/{mod}/{op}`, `/test/ddl/hook`, `/test/ttl/trigger/{db}/{table}` | `*` | — | — | — | **围栏 `X`**（决策 B，测试写触发器 / failpoint） | **围栏 `X`（S1a）** |
@@ -185,7 +186,7 @@ rank 16  tidb-server        crates/server/src/http_status/{mod,fence,util,cors,c
                             regions,mvcc,stats,metrics_profile,pprof_http}.rs
                             crates/server/src/coprocessor.rs (已有)
                             (crates/poc/server/src/status.rs 收敛为薄适配器；
-                             crates/poc/server 仅保留全局 allocator + profiling 启动钩子)
+                             crates/poc/server 保留全局 allocator + 显式链接 prof-conf crate)
    │
    ├──▶ rank 15  tidb-session       (已有依赖：受限/内部会话执行 /schema_storage 与 /metrics/profile)
    ├──▶ rank 14  tidb-executor      crates/executor/src/inspection_profile.rs (25 funcs, 复用 D12.15 P0 内部 SQL 桥接)
@@ -204,7 +205,7 @@ rank 16  tidb-server        crates/server/src/http_status/{mod,fence,util,cors,c
 
 - **为何 `JSONTable` / `GenJSONTableFromStats` / `BlocksToJSONTable` 放 `tidb-statistics`（rank 10）而非 `tidb-domain` / `tidb-server`**：它们是纯内存统计对象到 JSON / gzip block 的转换，不依赖 etcd / InfoCache / Storage，放在 `tidb-statistics` 可同时被单测、`tidb-domain` 与 `tidb-server` 复用；`TableStatsToJSON`、`DumpStatsToJSON*`、`DumpHistoricalStatsBySnapshot` 则位于 `tidb-server`（或 `tidb-domain` 的读协调层，推荐放 `crates/server/src/http_status/stats.rs` 直接编排 `tidb-domain` 的 KV 快照与 `tidb-statistics` 的纯序列化，避免把 `D03.2` 标进 `tidb-domain`）。
 - **为何 `inspection_profile.go` 放 `tidb-executor`（rank 14）**：它依赖 `RestrictedSQLExecutor`（`crates/sessionctx/src/expropt/sqlexec.rs`，由 Nora 的 `D12.15` Slice `P0` 落地）以及 `infoschema::MetricTableMap`（`D12.15` P3）；放 `tidb-executor` 避免在 `tidb-server` 复制内部 SQL 桥接。`layers.toml` 中 `tidb-server`（rank 16）已合法依赖 `tidb-executor`（rank 14），无需修改 `layers.toml`！（`inspection_profile.rs` 顶部注明 `D03.2` 归属，`// go:` 标签指向 `pkg/executor/inspection_profile.go`。）
-- **依赖增补（`crates/server/Cargo.toml`）**：新增 `tidb-domain`、`tidb-statistics`、`tidb-store`、`tidb-tablecodec`、`tidb-codec`（rank 均严格 `< 16`）、`base64`、`hex`、`protobuf`、`tipb`（移出 dev-deps 为正式依赖）、`pprof`（`prost-codec` + 仅 Unix）；`flate2` 已存在。`jemalloc_pprof` 仅在二进制/独立 prof 模块启用，见 §5.3。
+- **依赖增补（`crates/server/Cargo.toml`）**：新增 `tidb-domain`、`tidb-statistics`、`tidb-store`、`tidb-tablecodec`、`tidb-codec`（rank 均严格 `< 16`）、`base64`、`hex`、`protobuf`、`tipb`（移出 dev-deps 为正式依赖）、`pprof`（`prost-codec` + 仅 Unix）；`flate2` 已存在。`jemalloc_pprof`（开启 **`symbolize`** feature）与独立 `prof-conf` crate 仅在 `poc-server` 的默认 Cargo feature `heap-prof`（Linux `x86_64`/`aarch64` release 默认开启）下启用，见 §5.3。
 
 ---
 
@@ -212,18 +213,15 @@ rank 16  tidb-server        crates/server/src/http_status/{mod,fence,util,cors,c
 
 ### 5.1 统一只读围栏（决策 B）、`/settings`、`/info` 与 `/upgrade/show` 细节
 
-1. **围栏错误格式矛盾核验与推荐契约**：
+1. **已拍板统一只读围栏契约（D1，决策 B）**：
    - Go v8.5.8 的 `handler.WriteError`（`pkg/server/handler/util.go:77-81`）实际返回 **HTTP `400 Bad Request` + 纯文本 `err.Error()`**（**非 JSON**），Go `http_status` 包内不存在统一错误 JSON 结构体。
-   - 依据 Maya 决策 B（"返回明确的错误（HTTP 状态码 + 说明'请在 Go TiDB 节点上执行'），格式对齐 Go 的错误 JSON"），推荐统一采用以下**单一围栏契约**（待 Lydia / Maya 在评审本规格时最终拍板二选一）：
-     - **方案 1（推荐）**：HTTP **`403 Forbidden`**，`Content-Type: application/json`，Body（1 空格缩进对齐 `WriteData`）：
-       ```json
-       {
-        "code": "read_only_node",
-        "error": "this HTTP API is not supported on a read-only tidb-rs node; please execute it on a Go TiDB node"
-       }
+   - **最终决议（D1，见 §8）**：统一复用 Go `handler.WriteError` 格式，**不引入 JSON 错误包装** ——
+     - HTTP 状态码：**`400 Bad Request`**
+     - `Content-Type`：`text/plain; charset=utf-8`（对齐 Go `WriteError` / `net/http` 嗅探结果）
+     - Body（**无 JSON 包装、无尾部换行**）：
+       ```text
+       this HTTP API is not supported on a read-only tidb-rs node; please execute it on a Go TiDB node
        ```
-       优点：语义上清晰区分于客户端参数错误（`400`）和未知路由（`404`），同时携带机器可读 `code` 与明确中文/英文操作指引（建议英文消息对齐 TiDB 其余 HTTP 错误文本，文档中给出说明）。
-     - **方案 2（备选）**：HTTP `400 Bad Request`，`text/plain; charset=utf-8`，Body = `"this HTTP API is not supported on a read-only tidb-rs node; please execute it on a Go TiDB node"`（严格对齐 `handler.WriteError`）。
    - **全部围栏路径（16 类）**：
      - `/upgrade/start`, `/upgrade/finish`
      - `/ddl/owner/resign`
@@ -236,13 +234,13 @@ rank 16  tidb-server        crates/server/src/http_status/{mod,fence,util,cors,c
      - `/debug/ballast-object-sz`, `/debug/gogc`, `/debug/zip`
      - `/web/trace`, `/web/trace/*`, `/static/*`
      - `/fail/*`, `/test/{mod}/{op}`, `/test/ddl/hook`, `/test/ttl/trigger/{db}/{table}`
-   - **`POST /settings` 原子围栏规则**：解析表单与 query 参数后，**先扫描全部键**：若包含 `tidb_enable_async_commit`、`tidb_enable_1pc`、`tidb_enable_mutation_checker` 中任意非空参数，在修改**任何**节点本地参数之前直接返回只读围栏错误（绝不产生部分生效）。所有其余 8 个本地安全参数按 Go `tikv_handler.go:418-576` 顺序校验并更新，全成功返回 `200 OK` 空体（对齐 Go，修正当前 `status.rs:1451` 返回 `"success\n"` 的差异；另注 Go 允许多次提交无参数时 200 空体，需核对现有单测）。
+   - **`POST /settings` 围栏预扫与顺序生效规则**：解析表单与 query 参数后，**先扫描全部键**：若包含 `tidb_enable_async_commit`、`tidb_enable_1pc`、`tidb_enable_mutation_checker` 中任意非空参数，在修改**任何**节点本地参数之前直接返回上述 `400 Bad Request` `WriteError` 只读围栏错误（**仅该围栏预扫为原子拒绝**）。一旦通过围栏预扫，其余 8 个节点本地安全参数按 Go 精确顺序（`tikv_handler.go:418-576`）逐项校验并依次应用：若后续参数校验失败，**保留此前已生效的本地修改**（与 Go 行为一致）；全部成功返回 `200 OK` 空体（对齐 Go，修正当前 `status.rs:1451` 返回 `"success\n"` 的差异；另注 Go 允许多次提交无参数时 200 空体，需核对现有单测）。
    - **`GET /settings` 私钥脱敏**：必须调用与 `GET /config` 相同的 `sanitize_config_for_http`（清空 `security.{ssl-key,cluster-ssl-key,session-token-signing-key}`），防止经 `/settings` 旁路泄露私钥路径；输出 1 空格缩进（`WriteData`）。
    - **`/status` 的 `status.init_stats_percentage`**：当前 `status.rs:1663` 缺少嵌套 `"status"` 对象。S1a 补齐 `{"connections":N,"version":"...","git_hash":"...","status":{"init_stats_percentage":P}}`，`P` 读取 `tidb-statistics` 的初始化进度（`min(100.0, p)`；若未启用/已完成则为 `100.0`）。
    - **`/info` 与 `/info/all` 的 `disable_rpc` 字段**：`crates/domain/src/infosync.rs:278-297` 的 `ServerInfo` 含有 ADR 0005 扩展字段 `disable_rpc: bool`（Go v8.5.8 无此字段）。`GET /info` 与 `/info/all` 直接复用 `infosync::ServerInfo`（与 etcd `/tidb/server/info` 保持一致），并在 `docs/compatibility.md` 注记此只读扩展字段（Go JSON 反序列化器忽略未知字段）；`/info` 的 `gogc` 固定输出 `0`（无 Go GC）、`max_procs` 输出当前工作线程池并发度（`std::thread::available_parallelism` 或配置值）、`is_owner` 固定 `false`。
-   - **`POST /upgrade/show` 读路径与 Go 双写 Bug**：
+   - **`POST /upgrade/show` 读路径与 Go 双写 Bug（D2：`go-bug-kept`）**：
      - Go 读取 etcd `/tidb/server/global_state`（`pkg/ddl/util/util.go:65`，JSON `{"state":"upgrading" | ""}`）；在 `crates/domain/src/infosync.rs` 新增 `get_global_server_state()`（3s 超时，key 不存在返回 `StateNormalRunning = ""`）。
-     - **Go Bug 发现**：`pkg/server/handler/upgrade_handler.go:59,79` 在 `case "show": err = h.showUpgrade(w)` 已调用 `WriteData(w, ...)` 写完 JSON 后未 `return`，继续落到行 79 再次调用 `WriteData(w, "success!")`，导致 Go 实际响应拼接为 `"The cluster state is normal.""success!"`（非法 JSON！）。**建议 `go-bug-fixed`**：`showUpgrade` 完成后直接返回单个合法 JSON（待 Lydia / Maya 在评审中确认；同步记入 `docs/compatibility.md` + `rulings.toml`）。
+     - **已拍板 `go-bug-kept`（D2，依据 owner 2026-12-18 非致命 Go bug 策略）**：`pkg/server/handler/upgrade_handler.go:59,79` 在 `case "show": err = h.showUpgrade(w)` 已调用 `WriteData(w, ...)` 写完 JSON 后未 `return`，继续落到行 79 再次调用 `WriteData(w, "success!")`。`tidb-rs` 完整保留该双写拼接行为（Go v8.5.8 实测：`200`、`Content-Length: 40`、`"The cluster state is normal.""success!"`），同步记入 `docs/compatibility.md` + `rulings.toml`。
      - 升级态 `all_servers_diff_info`（注意字段名无尾 `s`！）仅在 `upgraded_percent != 100` 时输出；若 `all_servers_info` 为空则保护不除零（返回 `400`）。
 
 ### 5.2 统计信息 JSON Dump 与历史统计（决策 A）
@@ -251,12 +249,12 @@ rank 16  tidb-server        crates/server/src/http_status/{mod,fence,util,cors,c
 
 Go `handler.WriteData` 使用标准库 `encoding/json.MarshalIndent(data, "", " ")`（**非 `jsonpb`**！），因此字段名、`omitempty`、base64 与枚举编码完全遵循 Go struct tags：
 
-**`JSONTable`**（所有字段均**无** `omitempty`；nil map/slice 输出 `null`）：
+**`JSONTable`**（所有字段均**无** `omitempty`；nil map/slice 输出 `null`，但 dump 路径中 `columns`/`indices` 始终经 `make` 初始化而恒输出 `{}`）：
 
 | JSON 字段 | Go 类型 | Rust 序列化规则 |
 |---|---|---|
-| `columns` | `map[string]*JSONColumn` | key = `col.info.name.l`（小写）；`Option<BTreeMap<...>>`（`BTreeMap` 保序） |
-| `indices` | `map[string]*JSONColumn` | key = `idx.info.name.l`（小写）；`Option<BTreeMap<...>>` |
+| `columns` | `map[string]*JSONColumn` | key = `col.info.name.l`（小写）；`GenJSONTableFromStats` 始终 `make` 初始化，故 dump 路径使用 `BTreeMap<String, JSONColumn>`（保序，恒输出 `{}` 而非 `null`）；仅在 `BlocksToJSONTable` 反序列化外部历史块时使用 `Option` / `#[serde(default)]` |
+| `indices` | `map[string]*JSONColumn` | key = `idx.info.name.l`（小写）；同 `columns`，dump 路径使用 `BTreeMap<String, JSONColumn>`（恒输出 `{}` 而非 `null`）；仅在 `BlocksToJSONTable` 反序列化外部历史块时使用 `Option` / `#[serde(default)]` |
 | `partitions` | `map[string]*JSONTable` | 非分区表为 `null`；分区表 key = `def.name.l` 及 `"global"`（若存在） |
 | `database_name` | `string` | 保留路径参数原始大小写（对齐 Go `params[handler.DBName]`） |
 | `table_name` | `string` | `table_info.name.l`（小写！） |
@@ -310,37 +308,56 @@ Go `handler.WriteData` 使用标准库 `encoding/json.MarshalIndent(data, "", " 
 6. **`dumpPartitionStats`**：默认 `true`；通过 `strconv::parse_bool` 解析；从 live 全局系统变量读取 `tidb_partition_prune_mode`（`static` / `static-only` 强制转储全部分区，`dynamic` 下由 `dumpPartitionStats` 控制）。
 7. **E2E 回环验收**：在真实 Go TiDB v8.5.8 集群上 `ANALYZE TABLE` 后，从 `tidb-rs` 拉取 `/stats/dump/{db}/{table}` 与 `/stats/dump/{db}/{table}/{snapshot}`，逐字段比对 Go `/stats/dump/...` 输出，并执行 **`LOAD STATS '<dump.json>'` 于 Go TiDB v8.5.8** 后比对 `SHOW STATS_META`、`SHOW STATS_HISTOGRAMS`、`SHOW STATS_BUCKETS`、`SHOW STATS_TOPN`！
 
-### 5.3 Profiling：`/debug/pprof/profile` 与 `/debug/pprof/heap`（决策 C）
+### 5.3 Profiling：`/debug/pprof/`、`/debug/pprof/profile` 与 `/debug/pprof/heap`（决策 C）
 
 1. **CPU Profile（`/debug/pprof/profile`）**：
    - 依赖：`pprof = { version = "0.15", features = ["prost-codec"] }` + 现有 `flate2` gzip 编码（仅 Unix 目标 `cfg(unix)` 编译；非 Unix 返回 `501`）。
-   - 参数：`?seconds=N`，解析为 `i64`；缺失、非法或 `<= 0` 回退 `30`；增加安全上限校验（如 `seconds > 300` 返回 `400` 或按 HTTP write timeout 检查，对齐 `cpuprofile/pprof_api.go:42-45`）。
-   - 并发互斥：全局 `tokio::sync::Semaphore::new(1)`（`try_acquire()` 失败立即返回 `500` + `X-Go-Pprof: 1` + `"Could not enable CPU profiling: another profile is already in progress\n"`），防止双并发 `SIGPROF` 冲突；采样期间使用 `blocklist(&["libc", "libgcc", "pthread", "vdso", "_rjem_"])` 避免信号处理器死锁。
-   - 响应头：`X-Content-Type-Options: nosniff`、`Content-Type: application/octet-stream`、`Content-Disposition: attachment; filename="profile"`；Body 为 gzip 压缩的 pprof `Profile` protobuf；在 `tokio::time::sleep` 完成或客户端断开时 Drop guard 自动停止采样（防泄漏）。
+   - 参数：`?seconds=N`，解析为 `i64`；缺失、非法或 `<= 0` 回退 `30`。**不设 `seconds > 300 -> 400` 非 Go 上限**（Go `pprof_api.go:42-45` 仅校验 `http.Server.WriteTimeout`，而 `http_status.go:495` 未设置 `WriteTimeout`，故 Go 从不截断/拒绝大 `seconds`）。
+   - **并发共享采样器（对齐 Go `parallelCPUProfiler`，`pkg/util/cpuprofile/cpuprofile.go:89-220`）**：
+     - 维护单个后台采样器；只要活跃消费者数 `>= 1`，即循环执行 **1 秒一轮**的采样：
+       ```rust
+       pprof::ProfilerGuardBuilder::default()
+           .frequency(100)
+           .blocklist(&["libc", "libgcc", "pthread", "vdso", "_rjem_"])
+           .build()
+       ```
+       每轮结束生成一份 `pprof::protos::Profile`，并向当前全部已注册消费者广播 fan-out。
+     - 每个消费者按其请求的 `seconds` 收集对应轮次的 `Profile`，合并为单个合法 `Profile` 后 gzip 压缩并输出 `200 OK`。
+     - 连续 profiling（每分钟抓取 `/debug/pprof/profile`）与手工 Dashboard profiling 并发请求**必须全部返回 `200 OK`**，**绝不对第二个并发请求返回 `500`**。
+     - 当最后一个消费者注销时（包括客户端断开连接触发 `Drop`），后台采样器自动停止，避免空转采样与 `SIGPROF` 泄漏。
+   - 响应头：`X-Content-Type-Options: nosniff`、`Content-Type: application/octet-stream`、`Content-Disposition: attachment; filename="profile"`；Body 为 gzip 压缩的 pprof `Profile` protobuf。
    - 符号化：依赖仓库既有 `[profile.release] debug = "limited"`（`Cargo.toml:285`），`go tool pprof -top` 直接展示完整 Rust 函数名与行号。
 2. **Heap Profile（`/debug/pprof/heap`）**：
-   - 依赖：`tikv-jemallocator = { version = "0.6", features = ["profiling"] }` + `jemalloc_pprof`（`PROF_CTL`），仅在二进制 crate `poc-server`（可选 Cargo feature `heap-prof`，默认于 Linux `x86_64`/`aarch64` 开启验证）启用。
-   - `_rjem_malloc_conf` 配置：通过独立极小 `prof-conf` 模块/crate（避免触碰 `crates/server/src/lib.rs:19` `#![deny(unsafe_code)]` 与 `crates/poc/server/src/main.rs:6` `#![forbid(unsafe_code)]`）导出：
+   - 依赖与默认开关：`tikv-jemallocator = { version = "0.6", features = ["profiling"] }` + `jemalloc_pprof`（**必须启用 `symbolize` feature**，确保 `go tool pprof -top` 解析出 Rust 函数名而非裸十六进制地址）。在二进制 crate `poc-server` 上作为 **default Cargo feature `heap-prof`**，在受支持的 Unix 目标（`Linux x86_64`/`aarch64`）的 **release 构建中默认启用**；可通过构建参数（`--no-default-features` / 关闭 `heap-prof`）或运行时环境变量（`_RJEM_MALLOC_CONF=prof:false`）关闭。
+   - `_rjem_malloc_conf` 与链接防裁剪：通过独立极小 `prof-conf` crate（避免触碰 `crates/server/src/lib.rs:19` `#![deny(unsafe_code)]` 与 `crates/poc/server/src/main.rs:6` `#![forbid(unsafe_code)]`）导出：
      ```rust
      #[cfg(all(feature = "heap-prof", unix))]
      #[unsafe(export_name = "_rjem_malloc_conf")]
      pub static MALLOC_CONF: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:19\0";
      ```
-     **关键链接验证**：`tikv-jemallocator` 默认使用 `_rjem_` 符号前缀，不会覆盖 libc `malloc`。S4a 实施时必须执行 `nm -D target/release/tidb-server | grep -E 'malloc$|_rjem_malloc'` 确认与 `grpcio-sys` / `openssl` / `tikv_util` 零符号冲突，并用 `cargo test` + 实机运行验证 RSS 与 `lg_prof_sample:19`（512 KiB 采样）开销。
-   - **回退方案（显式降级边界）**：若某目标平台构建 `jemalloc_pprof` 失败（如缺少 libunwind/交叉编译限制）或以 `--no-default-features` 关闭 `heap-prof` 编译，`/debug/pprof/heap` 返回 `501 Not Implemented` + `X-Go-Pprof: 1` + `"heap profiling is not enabled in this build\n"`，绝不静默返回空 200。
+     必须在 `crates/poc/server/src/main.rs` 中显式引用 `prof-conf`（如 `use prof_conf as _;` 并配合 `#[used]` 活跃符号引用或调用 `prof_conf::ensure_linked()`），防止 `rustc`/`lld` 丢弃该 crate 或裁剪 `_rjem_malloc_conf`。
+     **关键链接与符号验证**：`tikv-jemallocator` 默认使用 `_rjem_` 符号前缀，不会覆盖 libc `malloc`。S4a 实施时必须执行 `nm` 确认 `_rjem_malloc_conf` 确实出现在最终二进制中，并执行 `nm -D target/release/tidb-server | grep -E 'malloc$|_rjem_malloc'` 确认与 `grpcio-sys` / `openssl` / `tikv_util` 零符号冲突。
+   - **性能开销门禁与运行时 kill switch**：由于内置 `_rjem_malloc_conf` 默认为 `prof:true,prof_active:true,lg_prof_sample:19`（512 KiB 采样），S4a **必须实测 sysbench 吞吐/延迟差异**（`prof_active:true,lg_prof_sample:19` 对比 `_RJEM_MALLOC_CONF=prof:false`），并在 `docs/compatibility.md` 记录运行时 kill switch（`_RJEM_MALLOC_CONF=prof:false` 或 `_RJEM_MALLOC_CONF=prof_active:false`）。
+   - **完整回退与 `501` 边界（绝不 panic、绝不返回 `500` 或空 `200`）**：
+     - **(a) 构建期未启用**（`--no-default-features` / 未开启 `heap-prof`，或目标平台构建 `jemalloc_pprof` 受限）：返回 `501 Not Implemented` + `X-Go-Pprof: 1` + `"heap profiling is not enabled in this build"`（经 `serveError` 输出，附尾换行）。
+     - **(b) 运行期关闭（`_RJEM_MALLOC_CONF=prof:false`）**：即便编译期开启了 `heap-prof`，若运行时通过 `_RJEM_MALLOC_CONF=prof:false` 覆盖内置 `_rjem_malloc_conf`，`jemalloc_pprof::PROF_CTL` 为 `None`；必须返回 `501 Not Implemented` + `X-Go-Pprof: 1` + `"heap profiling is disabled at runtime (prof:false)"`。
+     - **(c) 运行期未激活（`prof_active=false`）**：显式检查 `prof_ctl.activated()`（或 `tikv_jemalloc_ctl::profiling::prof_active`）；为 `false` 时返回 `501 Not Implemented` + `X-Go-Pprof: 1` + `"heap profiling is inactive (prof_active:false)"`。**禁止按需自动激活**，以尊重运维的运行时 kill switch。
+     - **(d) `?debug=1`（或任意 `debug > 0`）文本格式**：Go 对 `debug > 0` 返回可读文本 dump；`tidb-rs` 仅支持二进制 pprof protobuf（`debug=0` 或省略），`debug > 0` 返回 `501 Not Implemented` + `X-Go-Pprof: 1` + `"text-format heap debug dump (debug>0) is not supported on tidb-rs"`（记入 `docs/compatibility.md`）。
    - 响应头：`X-Content-Type-Options: nosniff`、`Content-Type: application/octet-stream`（`gc=1` 查询参数在 Rust 中静默忽略，无 Go GC）。
-   - 验收：对运行中的 `tidb-server` 抓取 `/debug/pprof/profile?seconds=5` 与 `/debug/pprof/heap`，两侧均经 **`go tool pprof -top`** 校验返回非空符号化采样栈且退出码为 `0`。
-3. **Go 专属子路径**：`/debug/pprof/goroutine`、`block`、`mutex`、`threadcreate`、`allocs`、`trace`、`cmdline`、`symbol` 及索引页 `/debug/pprof/` 统一通过 `serveError(501, "<name> profile is not supported on tidb-rs (Go runtime only)")` 响应（`Content-Type: text/plain; charset=utf-8`、`X-Go-Pprof: 1`）。**同步更新** `docs/compatibility.md:48` 与 `docs/testing/rulings.toml:182` 中既有的 `404` 描述（见 §7）。
+   - 验收：对运行中的 `tidb-server` 并发抓取多路 `/debug/pprof/profile?seconds=5`（全部 `200 OK`）与 `/debug/pprof/heap`，均经 **`go tool pprof -top`** 校验返回非空**符号化 Rust 函数名**采样栈且退出码为 `0`；另逐项验证 `prof:false`、`prof_active:false`、`?debug=1` 均返回 `501` + `X-Go-Pprof: 1`。
+3. **索引页 `/debug/pprof/` 与 Go 专属子路径（D3 / `R11`）**：
+   - **`/debug/pprof/`（精确索引路径）**：Go `net/http/pprof.Index` 返回 HTML 索引页；`tidb-rs` 返回 **`200 OK`**（`Content-Type: text/html; charset=utf-8`、`X-Content-Type-Options: nosniff`），输出极简 HTML 索引页列出受支持的 profile（`profile`、`heap`），并注明 Go 运行时专属 profile 在 `tidb-rs` 上不可用（与 `/` 页面中的 `/debug/pprof/` 链接保持一致）。
+   - **8 个 Go 专属子路径**（`/debug/pprof/{goroutine,block,mutex,threadcreate,allocs,trace,cmdline,symbol}`）：严格遵循 owner ruling **`R11`**（`pprof-goroutine-mutex-unsupported`，`approver = "zhigang-du"`），**保持 HTTP `404 Not Found`**，调用 `serveError(404, "<name> profile is not supported on tidb-rs (Go runtime only)")`（`Content-Type: text/plain; charset=utf-8`、`X-Go-Pprof: 1`）。`rulings.toml` 中 `R11` **维持 `404` 不改**；`docs/compatibility.md:48` 仅补充完整子路径清单与响应正文说明（见 §7、§8 D3）。
 
 ### 5.4 `/metrics/profile`（`inspection_profile.go` 25 函数）
 
 - **依赖协同**：依赖 Nora 的 `D12.15` Slice `P0`（`crates/sessionctx/src/expropt/sqlexec.rs` 内部无权限限制 session 的异步受限 SQL 桥接）与 Slice `P3`（`METRICS_SCHEMA.*` + `UserPrivileges.is_metric_table` 接线）。
 - **实现位置**：`crates/executor/src/inspection_profile.rs`（25 函数完整移植 `ProfileBuilder` 与 `genTiDBQueryTree`/`genTiDBGCTree`），`crates/server/src/http_status/metrics_profile.rs`（`ProfileHandler` 解析 RFC3339 `start`/`end` 与 `type`）。
-- **Go 已知 Quirks 标注（实现前与 Lydia 核对是否 `go-bug-kept`）**：
+- **Go 已知 Quirks（已拍板 `go-bug-kept`，D4，依据 owner 2026-12-18 非致命 Go bug 策略）**：
   1. `inspection_profile.go:181-183, 240-242, 275-277`：`n.unit` 除数在 `total_time` 与 `duration` quantile 的回调中被应用了**两次**（而 `total_count` 仅一次）。
   2. `inspection_profile.go:581`：微秒分支格式串写为 `"%.2f ms"`（实际是微秒量级）。
   3. `inspection_profile.go:285`：`cnt == 0` 时 `totalValue / float64(cnt)` 产生 `NaN`，Go 打印 `-2562047h47m16.854775808s`。
-  - 默认原则：若无数据正确性/安全风险且不影响 `.dot` 消费，可逐条标 `go-bug-kept` 或在评审中确认修复（`cnt == 0` 除零 / `unit` 双除为明显数值缺陷）。
+  - 以上 3 处均原样保留（`go-bug-kept`），确保与 Go TiDB v8.5.8 `.dot` 输出逐字节一致，并同步登记至 `docs/compatibility.md`。
 - **无 Prometheus 行为**：与 `D12.15` P3 一致，内部 SQL 返回 `[domain:9009]Prometheus address is not set in PD and etcd`，`ProfileHandler` 经 `WriteError` 返回 `400`。
 
 ### 5.5 MVCC 与 Region/Table 诊断 API
@@ -360,19 +377,33 @@ Go `handler.WriteData` 使用标准库 `encoding/json.MarshalIndent(data, "", " 
 
 ---
 
-## 6. 独立可合入切片规划（每 PR 严控 `<= ~2,000` 行）
+## 6. 独立可合入切片规划与统一 E2E 比对契约（每 PR 严控 `<= ~2,000` 行）
 
-| 切片 | 目标范围与主要文件 | 涉及函数数（`D03.2` 口径） | 预估增量（LoC） | 依赖 | E2E 验收（对比 Go v8.5.8） |
+### 6.1 切片规划表
+
+| 切片 | 目标范围与主要文件 | 涉及函数数（`D03.2` 口径） | 预估增量（LoC） | 依赖 | E2E 验收（按 §6.2 比对器对比 Go v8.5.8） |
 |---|---|---:|---:|---|---|
-| **S1a** | `http_status/{mod,fence,util,cors,cluster,settings,upgrade,optimize_trace}.rs` + `poc-server/src/status.rs` 瘦身 + `domain/infosync.rs`（`get_global_server_state`）+ `docs/compatibility.md`（围栏） | **25**（含迁入/补标既有 `status.rs` 路由） | ~1,400–1,800 | `D06.5` 关块 | 逐字段对比 `/`, `/status`, `/info`, `/info/all`, `/settings` (GET+8安全POST+3围栏POST原子拒), `/labels`, `/upgrade/show`, `/optimize_trace/dump`, CORS 头、全部 16 类围栏路由、Cluster TLS + 明文 `/health`。 |
-| **S1b** | `http_status/{schema,ddl_history}.rs`（`/schema*`, `/db-table/{tableID}`, `/schema_storage*`, `/ddl/history`） | **14** | ~1,100–1,450 | S1a | 逐字段对比 `/schema`, `/schema/{db}`, `?id_name_only=true`, `/schema/{db}/{table}`, `?table_id=`, `?table_ids=`, `/db-table/{tableID}`（含分区 ID）, `/schema_storage*`（单对象 vs 数组）, `/ddl/history`（分页与边界报错）。 |
-| **S2a** | `dulao5/client-rust` 最小 PR（`mvcc_get_by_start_ts` + region helpers）+ `tidb-kv/diag.rs` + `tidb-store/driver/helper.rs`（`GetMvccByStartTs`）+ `http_status/{tikv_tool,value}.rs` | **13** | ~900–1,300（跨 2 仓） | S1a（与 `D12.15` P0 协调 `DiagStorage`） | 单测 + mock TiKV 验证 `GetMvccByStartTs`（region 分裂/重试/空结果）；E2E 对比 `/tables/{colID}/{colTp}/{colFlag}/{colLen}?rowBin=...`（含 `+` base64、NULL、多数据类型）。 |
-| **S2b** | `http_status/{regions,mvcc}.rs`（`/tables/*/{regions,ranges,disk-usage}`, `/regions/{meta,hot,{regionID}}`, `/mvcc/{key,txn,hex,index}/*`） | **18** | ~1,400–1,850 | S2a | 逐字段对比非分区表与分区表的 `regions`/`ranges`/`disk-usage`、`/regions/meta`、`/regions/hot`、`/regions/{id}`；`/mvcc/key`（含 `?decode=1` 与 clustered PK）、`/mvcc/txn`、`/mvcc/hex`、`/mvcc/index`（双元素数组 + `?a=` vs `?a`）。 |
-| **S3** | `tidb-statistics/{histogram,cmsketch,fmsketch}.rs`（3 个 `*_to_proto` `[D11.1]`）+ `tidb-statistics/json_dump.rs` + `tidb-domain/{column_stats_usage,stats_history}.rs` + `http_status/stats.rs`（`/stats/dump/*`） | **22**（原 8 + `X→D03.2` 14；另 3 个 `[D11.1]`） | ~1,400–1,800 | S1a（可与 S2 并行） | 逐字段对比 Go `/stats/dump/{db}/{table}`（含 `dumpPartitionStats=true/false`、static/dynamic 模式、TopN/CM/FM/ExtStats/PredicateCols）与 `/stats/dump/{db}/{table}/{snapshot}`（命中 + 回退 + OFF 报错）；**Go TiDB v8.5.8 实机 `LOAD STATS` 回环验证！** |
-| **S4a** | 隔离 `prof-conf` 模块（`_rjem_malloc_conf`）+ `http_status/pprof_http.rs`（CPU `pprof` + Heap `jemalloc_pprof` + `501` Go 专属子路径 + `serveError`）+ `NewRPCServer` 收口 + `docs/compatibility.md` & `rulings.toml` | **2**（另替代 `D00.3` `cpuprofile`） | ~700–950 | S1a（可与 S2/S3 并行） | `nm -D` 符号冲突检查；`go tool pprof -top` 验证真实 CPU & Heap 输出；并发双请求互斥 `500`；8 个 Go 专属子路径返回 `501` + `X-Go-Pprof: 1`。 |
-| **S4b** | `crates/executor/src/inspection_profile.rs`（25 函数）+ `http_status/metrics_profile.rs`（`/metrics/profile`）+ `tidb-rs-tracker` 关块 PR（`D12.15→D03.2` 25 + `X→D03.2` 14 + `DEF.MPP` 1 + `X` 48 收口） | **27**（原 2 + `D12.15→D03.2` 25） | ~1,100–1,400 | S1a + `D12.15` P0/P3 | 无 Prometheus 精确报 `9009`；有 Prometheus（mock 或实机）对比 Go `/metrics/profile?type=sum\|avg\|count` `.dot` 节点/边/权重；tracker `blocks_done` 校验通过。 |
+| **S1a** | `http_status/{mod,fence,util,cors,cluster,settings,upgrade,optimize_trace}.rs` + `poc-server/src/status.rs` 瘦身 + `domain/infosync.rs`（`get_global_server_state`）+ `docs/compatibility.md`（围栏） | **25**（含迁入/补标既有 `status.rs` 路由） | ~1,400–1,800 | `D06.5` 关块 | 按 §6.2 对比 `/`, `/status`, `/info`, `/info/all`, `/settings` (GET+8安全POST+3围栏POST原子拒+顺序生效), `/labels`, `/upgrade/show`（含 `go-bug-kept` 双写）, `/optimize_trace/dump`, CORS 头、全部 16 类围栏路由（`400` `WriteError` 纯文本）、Cluster TLS + 明文 `/health`。 |
+| **S1b** | `http_status/{schema,ddl_history}.rs`（`/schema*`, `/db-table/{tableID}`, `/schema_storage*`, `/ddl/history`） | **14** | ~1,100–1,450 | S1a | 按 §6.2 对比 `/schema`, `/schema/{db}`, `?id_name_only=true`, `/schema/{db}/{table}`, `?table_id=`, `?table_ids=`, `/db-table/{tableID}`（含分区 ID）, `/schema_storage*`（单对象 vs 数组，含空 `results` `400` 保护）, `/ddl/history`（分页与边界报错）。 |
+| **S2a** | `dulao5/client-rust` 最小 PR（`mvcc_get_by_start_ts` + region helpers）+ `tidb-kv/diag.rs` + `tidb-store/driver/helper.rs`（`GetMvccByStartTs`）+ `http_status/{tikv_tool,value}.rs` | **13** | ~900–1,300（跨 2 仓） | S1a（与 `D12.15` P0 协调 `DiagStorage`） | 单测 + mock TiKV 验证 `GetMvccByStartTs`（region 分裂/重试/空结果）；按 §6.2 对比 `/tables/{colID}/{colTp}/{colFlag}/{colLen}?rowBin=...`（含 `+` base64、NULL、多数据类型与错误路径）。 |
+| **S2b** | `http_status/{regions,mvcc}.rs`（`/tables/*/{regions,ranges,disk-usage}`, `/regions/{meta,hot,{regionID}}`, `/mvcc/{key,txn,hex,index}/*`） | **18** | ~1,400–1,850 | S2a | 按 §6.2 对比非分区表与分区表的 `regions`/`ranges`/`disk-usage`、`/regions/meta`、`/regions/hot`、`/regions/{id}`；`/mvcc/key`（含 `?decode=1` 与 clustered PK）、`/mvcc/txn`、`/mvcc/hex`、`/mvcc/index`（双元素数组 + `?a=` vs `?a`）及错误路径。 |
+| **S3** | `tidb-statistics/{histogram,cmsketch,fmsketch}.rs`（3 个 `*_to_proto` `[D11.1]`）+ `tidb-statistics/json_dump.rs` + `tidb-domain/{column_stats_usage,stats_history}.rs` + `http_status/stats.rs`（`/stats/dump/*`） | **22**（原 8 + `X→D03.2` 14；另 3 个 `[D11.1]`） | ~1,400–1,800 | S1a（可与 S2 并行） | 按 §6.2 对比 Go `/stats/dump/{db}/{table}`（含 `dumpPartitionStats=true/false`、static/dynamic 模式、TopN/CM/FM/ExtStats/PredicateCols、`columns`/`indices` `{}`）与 `/stats/dump/{db}/{table}/{snapshot}`（命中 + 回退 + OFF 报错）；**Go TiDB v8.5.8 实机 `LOAD STATS` 回环验证！** |
+| **S4a** | 隔离 `prof-conf` crate（`_rjem_malloc_conf`，`main.rs` 显式引用防裁剪）+ `poc-server` 默认 feature `heap-prof` + `http_status/pprof_http.rs`（`/debug/pprof/` HTML 索引、CPU `parallelCPUProfiler` 共享采样器、Heap `jemalloc_pprof` `symbolize`、`404` Go 专属子路径 + `serveError`）+ `NewRPCServer` 收口 + `docs/compatibility.md`（`rulings.toml` `R11` 保持 `404`） | **2**（另替代 `D00.3` `cpuprofile`） | ~800–1,100 | S1a（可与 S2/S3 并行） | `nm` 确认 `_rjem_malloc_conf` 保留且与 libc `malloc` 零冲突；sysbench 对比 `prof_active:true,lg_prof_sample:19` vs `_RJEM_MALLOC_CONF=prof:false` 开销；并发双请求 CPU profile（模拟连续 profiling + Dashboard）均 `200 OK`、无 `seconds > 300` 上限、末消费者 `Drop` 停采；`go tool pprof -top` 验证 CPU & Heap 非空符号化 Rust 函数名（退出码 `0`）；验证 `prof:false` / `prof_active:false` / `?debug=1` 均返回 `501` + `X-Go-Pprof: 1`；`/debug/pprof/` 返回 `200 text/html`；8 个 Go 专属子路径保持 `404` + `X-Go-Pprof: 1`（`R11`）。 |
+| **S4b** | `crates/executor/src/inspection_profile.rs`（25 函数）+ `http_status/metrics_profile.rs`（`/metrics/profile`）+ `tidb-rs-tracker` 关块 PR（`D12.15→D03.2` 25 + `X→D03.2` 14 + `DEF.MPP` 1 + `X` 48 收口） | **27**（原 2 + `D12.15→D03.2` 25） | ~1,100–1,400 | S1a + `D12.15` P0/P3 | 无 Prometheus 精确报 `9009`（`400` `WriteError`）；有 Prometheus（mock 或实机）按 §6.2 对比 Go `/metrics/profile?type=sum\|avg\|count` `.dot` 节点/边/权重（含 3 处 `go-bug-kept`）；tracker `blocks_done` 校验通过。 |
 
-> **并行度提示**：S1a 合入后，**S1b、S2a、S3、S4a** 四条线彼此无文件冲突，可并行推进（遵守每 PR <= ~2k 行与 WIP 上限）。
+> **并行度与启动优先级**：切片编号顺序保持不变。S1a 合入后，**S1b、S2a、S3、S4a** 四条线彼此无文件冲突，可并行推进（遵守每 PR <= ~2k 行与 WIP 上限）；其中**优先最先启动 S4a（profiling）**，因为持续 profiling 每分钟会查询 `/debug/pprof/profile`。
+
+### 6.2 统一 E2E 差分比对器契约（全切片 S1a–S4b 共用）
+
+所有切片（S1a、S1b、S2a、S2b、S3、S4a、S4b）针对真实 Go TiDB v8.5.8 的 E2E 验收统一复用同一套差分比对器。比对器向 Go v8.5.8 与 `tidb-rs` 发送**完全相同的 HTTP 请求**，并逐项断言：
+
+1. **HTTP 状态码精确一致**（已记录的显式差异除外，如只读围栏路由、`heap` 的 `501` 降级边界、`R11` 的 8 个 Go 专属 pprof `404` 路由）。
+2. **关键响应头精确一致**：始终断言 `Content-Type`；若任一侧设置了以下头部，则精确比对：`Access-Control-Allow-Origin`、`Access-Control-Allow-Methods`、`X-Go-Pprof`、`Content-Disposition`、`X-Content-Type-Options`。
+3. **响应体逐字节一致（仅允许以下显式归一化）**：
+   - **易变运行时 / 集群字段**：`connections`、`start_timestamp`、`ddl_id`、`server_id`、`ip` / `listening_port` / `status_port`、`owner_id`、`version` / `git_hash`（含 SemVer `+tidb-rs.<hash>`）、`init_stats_percentage`、`region_id` / `region_epoch` / `leader` / `peers`（独立集群对比时归一化；共享同一集群时精确比对）、DDL job 时间戳、`last_used_at` / `last_analyzed_at` / `stats.version`、以及二进制 pprof 采样载荷（改由 `go tool pprof -top` 退出码 `0` 且输出非空符号化函数名验收）。
+   - **Go 非确定性 map 迭代顺序**：`FMSketch.hashset`（`tidb-rs` 排序输出）、`predicate_columns`（`tidb-rs` 按 `id` 排序输出）、`all_servers_diff_versions` / `all_servers_diff_info`（Go 遍历 `allServersInfo` map；比对前按 `(version, git_hash)` 或 `ddl_id` 排序）。
+   - 注：`/info` 与 `/info/all` 的 `disable_rpc` 字段为已登记的 ADR 0005 只读扩展差异（见 §5.1、§7.1），不作未声明的静默忽略。
+4. **错误路径逐字节一致**：除 `200 OK` 路径外，比对器**必须覆盖全部有文档记录的错误路径**（`WriteError` 的 HTTP `400` 状态码及精确错误文本字节，含边界参数、不存在的库/表/ID、非法 hex/base64、`tidb_enable_historical_stats=OFF`、无 Prometheus `9009` 等）。
 
 ---
 
@@ -380,11 +411,12 @@ Go `handler.WriteData` 使用标准库 `encoding/json.MarshalIndent(data, "", " 
 
 ### 7.1 文档与差异台账更新项
 
-1. **S1a**：新增 **D03.2 只读围栏路由表**（全部 16 类围栏路径 + `POST /settings` 的 3 个集群写参数，写明状态码、错误 JSON 与指引"请在 Go TiDB 节点上执行"）；补充 `GET /settings` 私钥路径脱敏（扩展现有 `:36` `/config` 行）；记录 `/info` 的 `gogc=0`、`is_owner=false`、`disable_rpc` 扩展字段；记录 `POST /upgrade/show` 修复 Go 双写非法 JSON 的结论（若获批 `go-bug-fixed`）；记录 `POST /settings` 响应体对齐 Go 空体；记录 `/` HTML `<td></tr>` `go-bug-kept`。
-2. **S2b**：记录 `GetPartition` `"partitionted"` 拼写 `go-bug-kept`（或只记在代码注释，若不影响用户契约）。
-3. **S3**：记录历史统计 `BlocksToJSONTable` 按正确顺序先解压再释放（与 Go 外部表现一致，无需单列偏差）；若存在 `stats_ver` 边界差异则补录。
-4. **S4a**：**更新** `docs/compatibility.md:48` 与 `docs/testing/rulings.toml:182`（`pprof-goroutine-mutex-unsupported`），将原 `404` 记述更新为决策 C 最终契约（`501 Not Implemented` + `X-Go-Pprof: 1`），并登记 `heap-prof` feature 开关与无 Go GC 时忽略 `?gc=1`。
-5. **S4b**：登记 `/metrics/profile` 对 Go `inspection_profile.go` 3 处数值/格式 quirk 的处置结论（`go-bug-kept` 或 `go-bug-fixed`）。
+1. **S1a**：新增 **D03.2 只读围栏路由表**（全部 16 类围栏路径 + `POST /settings` 的 3 个集群写参数，写明 HTTP `400 Bad Request`、`text/plain; charset=utf-8`、`WriteError` 纯文本错误体（无 JSON 包装、无尾部换行）与指引 `"this HTTP API is not supported on a read-only tidb-rs node; please execute it on a Go TiDB node"`）；补充 `GET /settings` 私钥路径脱敏（扩展现有 `:36` `/config` 行）；记录 `/info` 的 `gogc=0`、`is_owner=false`、`disable_rpc` 扩展字段；记录 `POST /upgrade/show` 保留 Go 双写拼接行为（`go-bug-kept`，D2，Go v8.5.8 实测 `200`、`Content-Length: 40`）；记录 `POST /settings` 响应体对齐 Go 空体及"仅围栏预扫原子，通过后 8 参数按 Go 顺序逐项生效"；记录 `/` HTML `<td></tr>` `go-bug-kept`。
+2. **S1b**：记录 `/schema_storage/{db}/{table}` 在 `results` 意外为空时返回 `400 Bad Request`（`WriteError`：`"table storage info not found"`），避免 Go `results[0]` panic 导致断连。
+3. **S2b**：记录 `GetPartition` `"partitionted"` 拼写 `go-bug-kept`（或只记在代码注释，若不影响用户契约）。
+4. **S3**：记录历史统计 `BlocksToJSONTable` 按正确顺序先解压再释放（与 Go 外部表现一致，无需单列偏差）；若存在 `stats_ver` 边界差异则补录。
+5. **S4a**：**保持** `docs/testing/rulings.toml:182`（`R11`，`pprof-goroutine-mutex-unsupported`，`approver = "zhigang-du"`）为 **`404`** 不改状态码；仅在 `docs/compatibility.md:48` 补充完整 8 个 Go 专属子路径清单与明文响应正文说明（保留 `404` + `X-Go-Pprof: 1`）。同时登记：`/debug/pprof/` `200 OK` 极简 HTML 索引页；`heap-prof` 为 Linux `x86_64`/`aarch64` release 默认开启 feature、编译期关闭方式（`--no-default-features`）与运行时 kill switch（`_RJEM_MALLOC_CONF=prof:false` 或 `_RJEM_MALLOC_CONF=prof_active:false`，均返回 `501` + `X-Go-Pprof: 1`）；忽略 `?gc=1`；`?debug=1`（`debug > 0`）返回 `501`（不支持文本格式 heap debug dump）。
+6. **S4b**：登记 `/metrics/profile` 对 Go `inspection_profile.go` 3 处数值/格式 quirk 的处置结论（全部 **`go-bug-kept`**，D4）。
 
 ### 7.2 Rule 16 合规自检
 
@@ -393,9 +425,12 @@ Go `handler.WriteData` 使用标准库 `encoding/json.MarshalIndent(data, "", " 
 
 ---
 
-## 8. 待 Lydia / Maya 评审拍板的 4 个小决策点
+## 8. 已确认决策（2026-12-22，全部闭环）
 
-1. **只读围栏 HTTP 状态码与格式**（§5.1）：确认采用方案 1（`403 Forbidden` + `{"code":"read_only_node","error":"..."}`）还是严格跟随 Go `handler.WriteError` 的方案 2（`400 Bad Request` + 纯文本）。
-2. **`POST /upgrade/show` 双写 Bug**（§5.1）：确认修复为单份合法 JSON（`go-bug-fixed`）还是保留 Go 拼接 `"success!"`。
-3. **`/debug/pprof/{goroutine,block,mutex,...}` 状态码**（§5.3）：确认从旧 `docs/compatibility.md:48` 的 `404` 改为 `501 Not Implemented`（并同步更新 `rulings.toml:182`）。
-4. **`/metrics/profile` 3 处 Go Quirk**（§5.4）：`n.unit` 双除、`%.2f ms` 微秒标签、`cnt == 0` `NaN` 持续时间是保真 `go-bug-kept` 还是修复 `go-bug-fixed`。
+| 编号 | 议题 | 最终决议 | 依据 / 影响范围 |
+|---|---|---|---|
+| **D1** | 只读围栏 HTTP 状态码与格式（§5.1） | **HTTP `400 Bad Request`**、`text/plain; charset=utf-8`，复用 Go `handler.WriteError` 纯文本（**无 JSON 包装、无尾部换行**）：`"this HTTP API is not supported on a read-only tidb-rs node; please execute it on a Go TiDB node"` | 全部 16 类围栏路由及 `POST /settings` 3 个集群写参数围栏预扫（S1a、§1.1、§2.2、§5.1、§6、§7） |
+| **D2** | `POST /upgrade/show` 双写 Bug（§5.1） | **`go-bug-kept`**：保留 Go `WriteData(w, ...)` + `WriteData(w, "success!")` 拼接输出（Go v8.5.8 实测 `200`、`Content-Length: 40`、`"The cluster state is normal.""success!"`） | owner 2026-12-18 非致命 Go bug 策略（S1a、§2.2、§5.1、§7） |
+| **D3** | `/debug/pprof/{goroutine,block,mutex,threadcreate,allocs,trace,cmdline,symbol}` 状态码（§5.3） | **保持 HTTP `404 Not Found`** + `Content-Type: text/plain; charset=utf-8` + `X-Go-Pprof: 1` + 明文说明（Go 运行时专属）；另补齐 `/debug/pprof/` `200 OK` 极简 HTML 索引页 | owner ruling **`R11`**（`pprof-goroutine-mutex-unsupported`，`approver = "zhigang-du"`），`rulings.toml` 维持 `404`，`docs/compatibility.md:48` 仅补子路径与正文细节（S4a、§1.1、§2.2、§5.3、§6、§7） |
+| **D4** | `/metrics/profile` 3 处 Go Quirk（§5.4） | **`go-bug-kept`**：保留 `n.unit` 双除、微秒分支 `"%.2f ms"`、`cnt == 0` `NaN` → `-2562047h47m16.854775808s` | owner 2026-12-18 非致命 Go bug 策略（S4b、§2.2、§5.4、§6、§7） |
+| **并行优先级** | S1a 后四条并行切片启动顺序（§6.1） | 保持既有切片编号顺序不变；在 `S1b`、`S2a`、`S3`、`S4a` 中**最先启动 `S4a`（profiling）** | 持续 profiling 每分钟查询 `/debug/pprof/profile`（§6.1） |
