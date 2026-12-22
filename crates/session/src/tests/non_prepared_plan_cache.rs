@@ -854,21 +854,16 @@ fn non_prep_wide_table_147_cols_hit_and_perf() {
 
     let mut cols = Vec::with_capacity(147);
     cols.push(mk_int_col(1, "id", 0, NotNullFlag | PriKeyFlag));
-    cols.push(mk_int_col(
-        2,
-        "location_id",
-        1,
-        NotNullFlag | MultipleKeyFlag,
-    ));
+    cols.push(mk_int_col(2, "group_id", 1, NotNullFlag | MultipleKeyFlag));
     for i in 3..=147 {
         cols.push(mk_varchar_col(i, &format!("c{i}"), (i - 1) as isize, 32));
     }
     let idx = Arc::new(IndexInfo {
         id: 1,
         name: CIStr::new("idx_loc"),
-        table: CIStr::new("quest_master"),
+        table: CIStr::new("wide_t"),
         columns: Some(vec![IndexColumn {
-            name: CIStr::new("location_id"),
+            name: CIStr::new("group_id"),
             offset: 1,
             length: UnspecifiedLength,
             ..Default::default()
@@ -879,7 +874,7 @@ fn non_prep_wide_table_147_cols_hit_and_perf() {
     let wide_tbl = TableInfo {
         id: 601,
         dbid: 2,
-        name: CIStr::new("quest_master"),
+        name: CIStr::new("wide_t"),
         columns: Some(cols),
         indices: Some(vec![idx]),
         pk_is_handle: true,
@@ -939,7 +934,7 @@ fn non_prep_wide_table_147_cols_hit_and_perf() {
 
     // Baseline with non-prepared plan cache OFF.
     s.vars_mut().enable_non_prepared_plan_cache = false;
-    let baseline = exec_sql(&mut s, "SELECT * FROM quest_master WHERE location_id = 300").unwrap();
+    let baseline = exec_sql(&mut s, "SELECT * FROM wide_t WHERE group_id = 300").unwrap();
     assert_eq!(baseline.len(), 1);
     assert_eq!(baseline[0].len(), 147);
     assert_eq!(baseline[0][0], "3");
@@ -949,7 +944,7 @@ fn non_prep_wide_table_147_cols_hit_and_perf() {
     let t_off = std::time::Instant::now();
     for i in 1..=20i64 {
         let loc = ((i - 1) % 10 + 1) * 100;
-        let q = format!("SELECT * FROM quest_master WHERE location_id = {loc}");
+        let q = format!("SELECT * FROM wide_t WHERE group_id = {loc}");
         let r = exec_sql(&mut s, &q).unwrap();
         assert_eq!(r.len(), 1);
     }
@@ -957,7 +952,7 @@ fn non_prep_wide_table_147_cols_hit_and_perf() {
 
     s.vars_mut().enable_non_prepared_plan_cache = true;
     // Cold miss
-    let first = exec_sql(&mut s, "SELECT * FROM quest_master WHERE location_id = 300").unwrap();
+    let first = exec_sql(&mut s, "SELECT * FROM wide_t WHERE group_id = 300").unwrap();
     assert_eq!(first, baseline);
     assert_eq!(last_plan_from_cache(&mut s), 0);
 
@@ -965,7 +960,7 @@ fn non_prep_wide_table_147_cols_hit_and_perf() {
     let t_on = std::time::Instant::now();
     for i in 1..=20i64 {
         let loc = ((i - 1) % 10 + 1) * 100;
-        let q = format!("SELECT * FROM quest_master WHERE location_id = {loc}");
+        let q = format!("SELECT * FROM wide_t WHERE group_id = {loc}");
         let r = exec_sql(&mut s, &q).unwrap();
         assert_eq!(r.len(), 1);
         assert!(
