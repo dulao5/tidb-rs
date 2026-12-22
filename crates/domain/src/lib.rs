@@ -14,9 +14,12 @@ pub mod analyze_jobs;
 pub mod bind_info;
 pub mod bind_info_capture;
 pub mod bind_info_write;
+#[cfg(feature = "etcd")]
+pub mod cluster;
 pub mod column_stats_usage;
 pub mod domain;
 pub mod domain_sysvars;
+pub mod domainctx;
 pub mod infosync;
 pub mod keys;
 pub mod mdl;
@@ -61,15 +64,20 @@ pub use bind_info_write::{
     sql_index_prefix_range, time_index_lt_range, utc_now_timestamp3,
     utc_timestamp3_from_system_time,
 };
+#[cfg(feature = "etcd")]
+pub use cluster::ClusterDomainConfig;
 pub use column_stats_usage::{
     ColumnStatsUsageRow, decode_column_stats_usage_row, load_column_stats_usage,
 };
 pub use domain::{
     AcquireServerIdFn, DEFAULT_SCHEMA_LEASE, DEFAULT_SCHEMA_RELOAD_INTERVAL, DEFAULT_STATS_LEASE,
-    Domain, DomainInitConfig, ErrInfoSchemaChanged, ErrInfoSchemaExpired, RelatedSchemaChange,
-    ReleaseServerIdFn, SelfVersionGate, new_domain, new_domain_with_lease,
-    new_domain_with_lease_and_guard, schema_reload_interval,
+    Domain, DomainInitConfig, ErrInfoSchemaChanged, ErrInfoSchemaExpired, OnSchemaReloadFn,
+    RelatedSchemaChange, ReleaseServerIdFn, SelfVersionGate, SysProcesses, TrackProc, new_domain,
+    new_domain_with_lease, new_domain_with_lease_and_guard, schema_reload_interval,
+    validate_schema_lease_limits,
 };
+pub use domain_sysvars::change_pd_metadata_circuit_breaker_error_rate_threshold_ratio;
+pub use domainctx::get_domain;
 #[cfg(feature = "etcd")]
 pub use infosync::EtcdClientBackend;
 pub use infosync::{

@@ -1047,6 +1047,106 @@ impl Mutator {
         (res, table_infos, err)
     }
 
+    /// Stage-2 full strict decode of a single `Table*` hash entry into `scan`.
+    fn decode_single_table_strict(
+        db_id: i64,
+        db_name: &str,
+        collect_all_tables: bool,
+        field: &[u8],
+        value: &[u8],
+        scan: &mut StrictDbTablesScan,
+    ) {
+        let key_id = parse_table_key(field).0;
+        let regex_id = idRegex
+            .captures(value)
+            .and_then(|c| c.get(1))
+            .and_then(|m| {
+                let (id, res) = strconv::atoi(m.as_bytes());
+                res.ok().map(|()| id)
+            })
+            .unwrap_or(0);
+        let regex_name = nameLRegex
+            .captures(value)
+            .map(|c| {
+                let raw = c.get(1).map(|m| m.as_bytes().to_vec()).unwrap_or_default();
+                String::from_utf8_lossy(&unescape(&raw)).into_owned()
+            })
+            .unwrap_or_default();
+
+        let mut tb_info = TableInfo::default();
+        let strict_res = tb_info.unmarshal_json_strict(value);
+        if tb_info.id == 0 {
+            tb_info.id = if key_id > 0 { key_id } else { regex_id };
+        }
+        if tb_info.name.l.is_empty() && !regex_name.is_empty() {
+            tb_info.name = CIStr::new(&regex_name);
+        }
+        tb_info.dbid = db_id;
+
+        match strict_res {
+            Err(err) => {
+                let tbl_name = if tb_info.name.o.is_empty() {
+                    CIStr::new(&format!("(Table ID {})", tb_info.id))
+                } else {
+                    tb_info.name.clone()
+                };
+                scan.incompatible.push(StrictIncompatibleTable {
+                    table_id: tb_info.id,
+                    table_name: tbl_name,
+                    table_info: tb_info,
+                    error: err,
+                });
+                return;
+            }
+            Ok(warns) => {
+                for w in warns {
+                    log_unknown_zero_field_once(&tb_info, &w);
+                }
+            }
+        }
+
+        if tb_info.version > tidb_model::TableInfoVersion5 {
+            let tbl_name = if tb_info.name.o.is_empty() {
+                CIStr::new(&format!("(Table ID {})", tb_info.id))
+            } else {
+                tb_info.name.clone()
+            };
+            let err = tidb_base::incompatible_metadata::incompatible_table_err(
+                db_name,
+                &tbl_name.o,
+                Some(tb_info.version),
+                "",
+            );
+            scan.incompatible.push(StrictIncompatibleTable {
+                table_id: tb_info.id,
+                table_name: tbl_name,
+                table_info: tb_info,
+                error: err,
+            });
+            return;
+        }
+
+        // Match Go's `GetAllNameToIDAndTheMustLoadedTableInfo` (`NameExtractRegexp`
+        // extracts `"O"`, despite Go calling the regex `nameLRegex`) so mixed-case
+        // `SchemaSimpleTableInfos` and must-load tables behave identically to Go.
+        let id_for_map = tb_info.id;
+        let key_name = if !regex_name.is_empty() {
+            regex_name.into_bytes()
+        } else if !tb_info.name.o.is_empty() {
+            tb_info.name.o.as_bytes().to_vec()
+        } else {
+            tb_info.name.l.as_bytes().to_vec()
+        };
+        scan.name2_id.insert(key_name, id_for_map);
+        let must_load = is_table_info_must_load_impl(value, true, &checkAttributesInOrder);
+        if collect_all_tables {
+            scan.extra_checked_tables.push(tb_info.go_copy());
+        }
+        if must_load {
+            scan.must_load_tables.push(tb_info);
+        }
+    }
+
     /// Scans every `Table*` key under `db_id` with strict `D7 = (a1)` JSON decoding and
     /// `TableInfoVersion5` verification (D06.5 Part 2d L2–L4 Unified Strict Full Reload).
     /// Incompatible tables are partitioned into [`StrictDbTablesScan::incompatible`] instead
@@ -1065,95 +1165,51 @@ impl Mutator {
                 if !field.starts_with(mTablePrefix.as_bytes()) {
                     return Ok(());
                 }
-                let key_id = parse_table_key(field).0;
-                let regex_id = idRegex
-                    .captures(value)
-                    .and_then(|c| c.get(1))
-                    .and_then(|m| {
-                        let (id, res) = strconv::atoi(m.as_bytes());
-                        res.ok().map(|()| id)
-                    })
-                    .unwrap_or(0);
-                let regex_name = nameLRegex
-                    .captures(value)
-                    .map(|c| {
-                        let raw = c.get(1).map(|m| m.as_bytes().to_vec()).unwrap_or_default();
-                        String::from_utf8_lossy(&unescape(&raw)).into_owned()
-                    })
-                    .unwrap_or_default();
+                Self::decode_single_table_strict(
+                    db_id,
+                    db_name,
+                    collect_all_tables,
+                    field,
+                    value,
+                    &mut scan,
+                );
+                Ok(())
+            })
+            .await?;
+        Ok(scan)
+    }
 
-                let mut tb_info = TableInfo::default();
-                let strict_res = tb_info.unmarshal_json_strict(value);
-                if tb_info.id == 0 {
-                    tb_info.id = if key_id > 0 { key_id } else { regex_id };
-                }
-                if tb_info.name.l.is_empty() && !regex_name.is_empty() {
-                    tb_info.name = CIStr::new(&regex_name);
-                }
-                tb_info.dbid = db_id;
-
-                match strict_res {
-                    Err(err) => {
-                        let tbl_name = if tb_info.name.o.is_empty() {
-                            CIStr::new(&format!("(Table ID {})", tb_info.id))
-                        } else {
-                            tb_info.name.clone()
-                        };
-                        scan.incompatible.push(StrictIncompatibleTable {
-                            table_id: tb_info.id,
-                            table_name: tbl_name,
-                            table_info: tb_info,
-                            error: err,
-                        });
-                        return Ok(());
-                    }
-                    Ok(warns) => {
-                        for w in warns {
-                            log_unknown_zero_field_once(&tb_info, &w);
-                        }
-                    }
-                }
-
-                if tb_info.version > tidb_model::TableInfoVersion5 {
-                    let tbl_name = if tb_info.name.o.is_empty() {
-                        CIStr::new(&format!("(Table ID {})", tb_info.id))
-                    } else {
-                        tb_info.name.clone()
-                    };
-                    let err = tidb_base::incompatible_metadata::incompatible_table_err(
-                        db_name,
-                        &tbl_name.o,
-                        Some(tb_info.version),
-                        "",
-                    );
-                    scan.incompatible.push(StrictIncompatibleTable {
-                        table_id: tb_info.id,
-                        table_name: tbl_name,
-                        table_info: tb_info,
-                        error: err,
-                    });
+    /// Two-stage strict metadata scan for normal user databases (D06.3 S5,
+    /// `specs/D06.3-infoschema/part2-560-spec.md` §7.2):
+    ///
+    /// - **Stage 1 (zero-AST streaming validator)**: for non-`must_load` cold tables, validates
+    ///   all JSON object keys, scalar types/ranges, and `version <= TableInfoVersion5` without
+    ///   building a `Raw` DOM or `TableInfo` AST, inserting `(name.O, id)` directly into
+    ///   `scan.name2_id`.
+    /// - **Stage 2 (full `unmarshal_json_strict`)**: any `must_load` table, `version > 5` table,
+    ///   table with any unknown key (zero or non-zero), or non-canonical/edge-case payload falls
+    ///   back to [`Self::decode_single_table_strict`], guaranteeing 100% behavioral equivalence
+    ///   with [`Self::scan_db_tables_strict`].
+    pub async fn scan_db_tables_fast_with_strict_keys(
+        &self,
+        db_id: i64,
+        db_name: &str,
+    ) -> Result<StrictDbTablesScan, Error> {
+        let db_key = Self::db_key(db_id);
+        self.check_db_exists(&db_key).await?;
+        let mut scan = StrictDbTablesScan::default();
+        self.txn
+            .iterate_hash(&db_key, |field, value| {
+                if !field.starts_with(mTablePrefix.as_bytes()) {
                     return Ok(());
                 }
-
-                // Match Go's `GetAllNameToIDAndTheMustLoadedTableInfo` (`NameExtractRegexp`
-                // extracts `"O"`, despite Go calling the regex `nameLRegex`) so mixed-case
-                // `SchemaSimpleTableInfos` and must-load tables behave identically to Go.
-                let id_for_map = tb_info.id;
-                let key_name = if !regex_name.is_empty() {
-                    regex_name.into_bytes()
-                } else if !tb_info.name.o.is_empty() {
-                    tb_info.name.o.as_bytes().to_vec()
-                } else {
-                    tb_info.name.l.as_bytes().to_vec()
-                };
-                scan.name2_id.insert(key_name, id_for_map);
-                let must_load = is_table_info_must_load_impl(value, true, &checkAttributesInOrder);
-                if collect_all_tables {
-                    scan.extra_checked_tables.push(tb_info.go_copy());
+                if !is_table_info_must_load_impl(value, true, &checkAttributesInOrder)
+                    && let Some(hdr) = tidb_model::validate_table_info_json_zero_ast(value)
+                {
+                    scan.name2_id.insert(hdr.name_o.into_bytes(), hdr.id);
+                    return Ok(());
                 }
-                if must_load {
-                    scan.must_load_tables.push(tb_info);
-                }
+                Self::decode_single_table_strict(db_id, db_name, false, field, value, &mut scan);
                 Ok(())
             })
             .await?;

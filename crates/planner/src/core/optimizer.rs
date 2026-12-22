@@ -1440,6 +1440,28 @@ fn is_logical_rule_disabled(r: &dyn LogicalOptRule) -> bool {
 /// here and dropped before the best plan is written (N1 §3 item 9.3): the plan is moved out
 /// of the best task and the memo, so `ResolveIndices` and `postOptimize` write the nodes in
 /// place (no `clone_node`).
+/// Returns `true` when `p` is a deterministic single-path `SHOW` plan (only `LogicalShow` /
+/// `LogicalShowDDLJobs` leaves wrapped in `Selection` / `Projection` / `Sort` / `Limit` / `TopN`),
+/// whose physical plan is completely independent of `tidb_cost_model_version` (zero `DataSource`,
+/// index choice, or join reorder). Allows `SHOW VARIABLES` / `SHOW TABLES` etc. to run normally
+/// after `SET tidb_cost_model_version = 1` while keeping `SELECT` and `EXPLAIN` under `EXC.B`.
+// glue: bypass cost-model-v1 EXC.B check for pure metadata SHOW plans without DataSource
+fn is_pure_show_plan(ctx: &PlanCtx<'_>, p: PlanId) -> bool {
+    let node = ctx.arena.get(p);
+    match node.kind() {
+        LogicalKind::Show | LogicalKind::ShowDDLJobs => true,
+        LogicalKind::Selection
+        | LogicalKind::Projection
+        | LogicalKind::Sort
+        | LogicalKind::Limit
+        | LogicalKind::TopN => {
+            let children = node.children();
+            !children.is_empty() && children.iter().all(|&c| is_pure_show_plan(ctx, c))
+        }
+        _ => false,
+    }
+}
+
 // go: physicalOptimize L1 [M-CTX]
 pub fn physical_optimize(
     ctx: &mut PlanCtx<'_>,
@@ -1475,22 +1497,50 @@ pub fn physical_optimize(
         None
     };
 
+    // Scope guard so pure metadata `SHOW` plans never leak a temporary cost-model-v2 override
+    // across early error returns or unwinds.
+    struct CostModelVersionGuard<'a, 'b> {
+        ctx: &'a mut PlanCtx<'b>,
+        saved: Option<i64>,
+    }
+    impl Drop for CostModelVersionGuard<'_, '_> {
+        fn drop(&mut self) {
+            if let Some(prev) = self.saved {
+                self.ctx.vars.cost_model_version = prev;
+            }
+        }
+    }
+
     ctx.vars.stmt_ctx_mut().task_map_bak_ts = 0;
     let mut memo = TaskMap::new();
     let mut counter = PlanCounterTp(*plan_counter);
-    let r = crate::base::find_best_task(ctx, logic, &mut memo, &prop, &mut counter, &opt);
+    let override_cost_ver = ctx.vars.cost_model_version != super::plan_cost_ver1::modelVer2
+        && is_pure_show_plan(ctx, logic);
+    let cost_guard = CostModelVersionGuard {
+        saved: override_cost_ver.then_some(ctx.vars.cost_model_version),
+        ctx,
+    };
+    if override_cost_ver {
+        cost_guard.ctx.vars.cost_model_version = super::plan_cost_ver1::modelVer2;
+    }
+    let r =
+        crate::base::find_best_task(cost_guard.ctx, logic, &mut memo, &prop, &mut counter, &opt);
     *plan_counter = counter.0;
     let (t, _) = r?;
     // The memo holds the best task of every node: drop it before writing the plan.
     drop(memo);
     if *plan_counter > 0 {
-        ctx.vars
+        cost_guard
+            .ctx
+            .vars
             .stmt_ctx()
             .append_warning(Error::plain("The parameter of nth_plan() is out of range"));
     }
     if t.invalid() {
         let mut err_msg = "Can't find a proper physical plan for this query".to_owned();
-        if config::get_global_config().disaggregated_tiflash && !ctx.vars.is_mpp_allowed() {
+        if config::get_global_config().disaggregated_tiflash
+            && !cost_guard.ctx.vars.is_mpp_allowed()
+        {
             err_msg += ": cop and batchCop are not allowed in disaggregated tiflash mode, you should turn on tidb_allow_mpp switch";
         }
         return Err(tidb_base::dbterror::plannererrors::ErrInternal
@@ -1499,13 +1549,14 @@ pub fn physical_optimize(
 
     // Move the plan out of the task (and drop the task) before writing it.
     let mut plan = take_task_plan(t);
-    make_mut_plan(&mut plan).resolve_indices(ctx)?;
+    make_mut_plan(&mut plan).resolve_indices(cost_guard.ctx)?;
     let cost = crate::core::plan_cost_ver2::get_plan_cost_impl(
-        ctx,
+        cost_guard.ctx,
         &*plan,
         crate::property::RootTaskType,
         &crate::util::optimizetrace::new_default_plan_cost_option(),
     )?;
+    drop(cost_guard);
     if let Some(tracer) = physical_tracer {
         let final_trace = plan.build_plan_trace(ctx);
         let mut guard = tracer.lock();

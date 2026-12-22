@@ -528,3 +528,124 @@ async fn self_version_gate_holds_mdl_off_report_until_ready() {
 
     domain.close().await;
 }
+
+/// Regression test for D06.5 S2 (follow-up from #1449): whenever the node is unregistered
+/// (session expiry, post-stall recovery, or post-refusal recovery) and etcd is unreachable,
+/// `Domain::load_schema_in_loop` must perform zero schema reloads and retry etcd reconnect
+/// at Go's 1-second `mustRestartSyncer` interval rather than spinning or reloading on ticks.
+#[tokio::test]
+async fn unregistered_etcd_unreachable_retries_every_1s_without_reloading() {
+    use tidb_domain::SystableSource;
+
+    let base_store = Arc::new(MvccStore::default());
+    let t1 = table(110, "t1");
+    let ts1 = now_ts();
+    base_store
+        .states
+        .write()
+        .push((ts1, Arc::new(state(1, &[&t1], &[create_diff(1, 110)]))));
+    let store = FaultyStore::new(Arc::clone(&base_store));
+
+    // Short 40ms lease -> 20ms reload ticker and 40ms max_staleness so any accidental
+    // periodic reload or fast retry spin shows up immediately.
+    let domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Duration::from_millis(40),
+    ));
+    domain.set_max_staleness(Duration::from_millis(40));
+    let syncer = MockSchemaSyncer::new();
+    domain.set_schema_syncer(Arc::clone(&syncer) as Arc<dyn SchemaSyncer>);
+    domain.reload().await.unwrap();
+    domain.start_load_schema_loop(&tokio::runtime::Handle::current());
+
+    // Helper: assert 0 reloads and ~1s reconnect cadence while `fail_restart_forever` is set,
+    // then clear failure and confirm recovery + validator restart.
+    async fn assert_1s_retry_no_reload_then_recover(
+        store: &FaultyStore,
+        syncer: &MockSchemaSyncer,
+        domain: &tidb_domain::Domain,
+        expected_first: usize,
+    ) {
+        wait_until(Duration::from_secs(2), || {
+            syncer.restart_calls.load(Ordering::SeqCst) >= expected_first
+        })
+        .await;
+        let first_attempt_at = Instant::now();
+        let reloads_at_first = store.current_version_calls.load(Ordering::SeqCst);
+
+        // Wait 600ms (30x the 20ms reload tick): must NOT reload and must NOT retry before ~1s.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            store.current_version_calls.load(Ordering::SeqCst),
+            reloads_at_first,
+            "unregistered loop must not reload schema while etcd is unreachable"
+        );
+        assert_eq!(
+            syncer.restart_calls.load(Ordering::SeqCst),
+            expected_first,
+            "unregistered loop must wait ~1s between reconnect retries"
+        );
+
+        // Wait for the second reconnect attempt (~1s after the first) with still 0 reloads.
+        wait_until(Duration::from_secs(2), || {
+            syncer.restart_calls.load(Ordering::SeqCst) > expected_first
+        })
+        .await;
+        assert!(
+            first_attempt_at.elapsed() >= Duration::from_millis(800),
+            "second retry fired too early: {:?}",
+            first_attempt_at.elapsed()
+        );
+        assert_eq!(
+            store.current_version_calls.load(Ordering::SeqCst),
+            reloads_at_first,
+            "unregistered loop must still not reload schema across retry"
+        );
+
+        // Etcd recovers -> next 1s retry succeeds and validator restarts.
+        syncer.fail_restart_forever.store(false, Ordering::SeqCst);
+        wait_until(Duration::from_secs(3), || {
+            domain.schema_validator().is_started()
+        })
+        .await;
+    }
+
+    // Case 1: Normal session expiry (`must_restart_syncer`).
+    syncer.fail_restart_forever.store(true, Ordering::SeqCst);
+    syncer.expire_session();
+    assert_1s_retry_no_reload_then_recover(&store, &syncer, &domain, 1).await;
+
+    // Case 2: Post-stall recovery (`recover_sessions_after_stall`).
+    let calls_before_stall = syncer.restart_calls.load(Ordering::SeqCst);
+    syncer.fail_restart_forever.store(true, Ordering::SeqCst);
+    domain.set_stalled(true);
+    wait_until(Duration::from_secs(2), || {
+        !domain.schema_validator().is_started()
+    })
+    .await;
+    domain.set_stalled(false);
+    assert_1s_retry_no_reload_then_recover(&store, &syncer, &domain, calls_before_stall + 1).await;
+
+    // Case 3: Post-refusal recovery (`recover_sessions_after_refusal` / `pending_recovery_retry`).
+    let calls_before_refusal = syncer.restart_calls.load(Ordering::SeqCst);
+    syncer.fail_restart_forever.store(true, Ordering::SeqCst);
+    domain.upgrade_guard().trigger_systable_refusal(
+        SystableSource::SysVar,
+        "mysql",
+        "global_variables",
+        1,
+        5,
+        "injected test refusal",
+    );
+    wait_until(Duration::from_secs(2), || {
+        !domain.schema_validator().is_started() && *syncer.done().borrow()
+    })
+    .await;
+    domain
+        .upgrade_guard()
+        .clear_systable_refusal(SystableSource::SysVar);
+    assert_1s_retry_no_reload_then_recover(&store, &syncer, &domain, calls_before_refusal + 1)
+        .await;
+
+    domain.close().await;
+}

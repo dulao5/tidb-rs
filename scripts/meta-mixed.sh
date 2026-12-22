@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Mixed-cluster check of block D06.2 (meta reads): Go TiDB v8.5.8 runs DDL on a playground,
-# tidb-infoschema reads the meta data it wrote from TiKV (crates/poc/domain/examples/meta_cli.rs)
+# tidb-infoschema reads the meta data it wrote from TiKV (crates/domain/examples/meta_cli.rs)
 # and the results are compared with Go's SQL view. Start a playground first, e.g.
 #   scripts/playground.sh start -t maya-d062 -o 28000
 #   scripts/meta-mixed.sh 127.0.0.1:30379 32000
@@ -8,8 +8,8 @@ set -euo pipefail
 pd=${1:?pd host:port}
 port=${2:?Go TiDB port}
 "$(cd "$(dirname "$0")/.." && pwd)/tools/tikv-patched.sh" --check-pd "$pd" >/dev/null
-cargo build -q -p poc-domain --example meta_cli
-C=target/debug/examples/meta_cli
+cargo build -q -p tidb-domain --example meta_cli
+C="${CARGO_TARGET_DIR:-target}/debug/examples/meta_cli"
 m() { mysql -h 127.0.0.1 -P "$port" -u root -N -r -e "$1"; }
 fail() { echo "FAIL: $*"; exit 1; }
 

@@ -237,8 +237,9 @@ fn ast_precheck_inner(
 
 /// Step 1–2 for `SHOW` statements (`specs/D12.12-show/spec.md` §1.5):
 /// - Prepared `SHOW` (`allow_params == true`) stays on PoC (`Reason::Kind`).
-/// - `SHOW VARIABLES` and non-`COUNT(*)` `SHOW WARNINGS` / `SHOW ERRORS` stay on PoC so
-///   previous-statement diagnostics and existing PoC `SHOW` coverage remain untouched.
+/// - Non-`COUNT(*)` `SHOW WARNINGS` / `SHOW ERRORS` stay on the router/PoC warnings path so
+///   previous-statement diagnostics remain intact (`SHOW [GLOBAL|SESSION] VARIABLES` routes to
+///   the new stack's `ShowExec::fetch_show_variables`).
 /// - All other parsed `SHOW` statements validate their `Table`, `Pattern`, `Where`, and
 ///   `Limit` expressions before entering the new stack (unported `ShowStmtType` variants
 ///   stop at `ExecutorBuilder::build_show` before `open` and fall back cleanly in `fallback`
@@ -255,9 +256,7 @@ pub(super) fn show_precheck(
     if show.unported.is_some() {
         return Err(Reject::reason(super::Reason::Ast("unported syntax")));
     }
-    if show.tp == T::Variables
-        || (matches!(show.tp, T::Warnings | T::Errors) && !show.count_warnings_or_errors)
-    {
+    if matches!(show.tp, T::Warnings | T::Errors) && !show.count_warnings_or_errors {
         return Err(Reject::reason(super::Reason::Kind));
     }
     let mut v = Walker::new(false);

@@ -201,7 +201,7 @@ phases = ["P1", "P2", "P3", "P4", "P5", "EXC", "DONE"]
 [legacy]
 crates = [
   "poc-server", "tidb-mysql-protocol", "poc-kv", "tidb-meta", "tidb-distsql", "tidb-sql",
-  "poc-executor", "poc-session", "poc-domain", "tidb-query-smoke", "tidb-ab",
+  "poc-executor", "poc-session", "tidb-query-smoke", "tidb-ab",
 ]
 
 # ---------------------------------------------------------------- test_only

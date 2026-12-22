@@ -10853,7 +10853,7 @@ impl TraceInfo {
 }
 
 /// The encoding/json field names of Go `auth.UserIdentity`.
-const USER_IDENTITY_FIELDS: &[&str] = &[
+pub(crate) const USER_IDENTITY_FIELDS: &[&str] = &[
     "Username",
     "Hostname",
     "CurrentUser",

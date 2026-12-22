@@ -18,13 +18,11 @@ use clap::CommandFactory;
 use clap::FromArgMatches;
 use clap::Parser;
 use clap::parser::ValueSource;
-use poc_domain::SchemaSync;
-use poc_domain::ServerInfo;
-use poc_domain::SyncConfig;
 use poc_kv::KvClient;
 use poc_session::Factory;
 use poc_session::Shared;
 use tidb_distsql::DagContext;
+use tidb_domain::{ClusterDomainConfig, Domain, ServerInfo};
 use tidb_meta::SchemaCache;
 use tidb_mysql_protocol::constants::auth_plugin;
 use tidb_mysql_protocol::tls::{self, TlsConfig};
@@ -309,12 +307,7 @@ fn validate_schema_lease_limits(
     schema_lease: Duration,
     max_staleness: Duration,
 ) -> Result<(), String> {
-    let limits = poc_domain::Limits {
-        schema_lease,
-        max_staleness,
-        ..poc_domain::Limits::default()
-    };
-    limits.check()
+    tidb_domain::validate_schema_lease_limits(schema_lease, max_staleness)
 }
 
 /// `--new-stack`, overridden by `TIDB_RS_NEW_STACK` (vertical-slice plan §4.3).
@@ -1019,7 +1012,7 @@ fn main() {
             || server_tls_state
                 .as_ref()
                 .is_some_and(|(srv_tls, ..)| srv_tls.is_some());
-        let (session_mgr, sync) = if args.schema_sync {
+        let (session_mgr, domain) = if args.schema_sync {
             let mgr = tidb_server::session_mgr::ServerSessionManager::new_with_config(
                 0,
                 false,
@@ -1039,10 +1032,10 @@ fn main() {
             .with_lease(lease_str)
             .with_labels(tidb_cfg.labels.clone().unwrap_or_default())
             .with_disable_rpc(!has_status_server);
-            let mut cfg = SyncConfig::new(args.pd.clone(), info, dag.clone());
-            cfg.limits.schema_lease = effective_lease;
-            cfg.limits.max_staleness = effective_max_staleness;
-            cfg.stats_lease = stats_lease;
+            let mut cfg = ClusterDomainConfig::new(args.pd.clone(), info);
+            cfg.schema_lease = effective_lease;
+            cfg.max_staleness = effective_max_staleness;
+            cfg.stats_lease = Some(stats_lease);
             cfg.stall_file = args.schema_sync_stall_file.clone();
             cfg.acquire_server_id = tidb_cfg.enable_global_kill;
             cfg.enable_32bits_conn_id = tidb_cfg.enable_32bits_connection_id;
@@ -1062,36 +1055,51 @@ fn main() {
             cfg.tidb_table = Some(sys_vars.tidb_table());
             cfg.skip_register_to_dashboard = tidb_cfg.skip_register_to_dashboard;
             cfg.upgrade_guard = Some(std::sync::Arc::clone(&upgrade_guard));
-            let sync = SchemaSync::start_on(ctrl_kv.clone(), cfg, ctrl_handle.clone())
-                .await
-                .map_err(|e| std::io::Error::other(format!("start schema sync: {e}")))?;
-            // Install the live SchemaSync InfoSyncer as both process-global InfoSyncer and
+            let domain = Domain::start_cluster_on(
+                std::sync::Arc::clone(&ctrl_store),
+                cfg,
+                ctrl_handle.clone(),
+            )
+            .await
+            .map_err(|e| std::io::Error::other(format!("start schema sync: {e}")))?;
+            // Install the live Domain InfoSyncer as both process-global InfoSyncer and
             // tidb_kv::ServerInfoProvider (D06.5 Part 2b, D07.2-1).
-            tidb_domain::infosync::set_global_info_syncer(Some(sync.info_syncer()));
-            if tidb_cfg.enable_global_kill {
-                let sid = sync.server_id();
-                mgr.set_server_id(sid, sid != 0 && !sync.is_lost_connection_to_pd());
-                let sync_for_kill = sync.clone();
-                let ctrl_for_kill = ctrl_handle.clone();
-                mgr.set_remote_kill_hook(std::sync::Arc::new(move |target_sid, conn_id, query| {
-                    let sync = sync_for_kill.clone();
-                    let ctrl = ctrl_for_kill.clone();
-                    Box::pin(async move {
-                        match ctrl
-                            .spawn(async move {
-                                rpc::send_remote_kill(&sync, target_sid, conn_id, query).await
+            if let Some(info_syncer) = domain.info_syncer() {
+                tidb_domain::infosync::set_global_info_syncer(Some(std::sync::Arc::clone(
+                    &info_syncer,
+                )));
+                if tidb_cfg.enable_global_kill {
+                    let sid = domain.server_id();
+                    let lost_pd = domain.is_lost_connection_to_pd()
+                        || domain
+                            .server_id_lease()
+                            .is_some_and(|l| l.is_lost_connection_to_pd());
+                    mgr.set_server_id(sid, sid != 0 && !lost_pd);
+                    let info_for_kill = std::sync::Arc::clone(&info_syncer);
+                    let ctrl_for_kill = ctrl_handle.clone();
+                    mgr.set_remote_kill_hook(std::sync::Arc::new(
+                        move |target_sid, conn_id, query| {
+                            let info = std::sync::Arc::clone(&info_for_kill);
+                            let ctrl = ctrl_for_kill.clone();
+                            Box::pin(async move {
+                                match ctrl
+                                    .spawn(async move {
+                                        rpc::send_remote_kill(&info, target_sid, conn_id, query)
+                                            .await
+                                    })
+                                    .await
+                                {
+                                    Ok(res) => res,
+                                    Err(e) => Err(tidb_base::errors::new(format!(
+                                        "remote kill task failed: {e}"
+                                    ))),
+                                }
                             })
-                            .await
-                        {
-                            Ok(res) => res,
-                            Err(e) => Err(tidb_base::errors::new(format!(
-                                "remote kill task failed: {e}"
-                            ))),
-                        }
-                    })
-                }));
+                        },
+                    ));
+                }
             }
-            (mgr, Some(sync))
+            (mgr, Some(domain))
         } else {
             tidb_base::log_info!(
                 "schema sync is off: every statement checks the schema version (ADR 0003)",
@@ -1114,23 +1122,27 @@ fn main() {
         )
         .await
         .map_err(|e| std::io::Error::other(format!("load mysql.* privilege tables: {e}")))?;
-        if let Some(sync_ref) = sync.as_ref() {
-            let sync_for_sid = sync_ref.clone();
-            priv_sync.set_server_id_getter(std::sync::Arc::new(move || sync_for_sid.server_id()));
-            if let Some(domain) = sync_ref.ported_domain() {
-                domain.set_privilege_handle(std::sync::Arc::clone(priv_sync.handle()));
-                let mgr_next = std::sync::Arc::clone(&session_mgr);
-                let mgr_rel = std::sync::Arc::clone(&session_mgr);
-                domain.set_conn_id_hooks(
-                    std::sync::Arc::new(move || mgr_next.next_conn_id()),
-                    std::sync::Arc::new(move |id| mgr_rel.release_conn_id(id)),
-                );
-            }
+        if let Some(domain_ref) = domain.as_ref() {
+            let domain_for_sid = std::sync::Arc::clone(domain_ref);
+            priv_sync.set_server_id_getter(std::sync::Arc::new(move || {
+                if domain_for_sid.is_lost_connection_to_pd() {
+                    0
+                } else {
+                    domain_for_sid.server_id()
+                }
+            }));
+            domain_ref.set_privilege_handle(std::sync::Arc::clone(priv_sync.handle()));
+            let mgr_next = std::sync::Arc::clone(&session_mgr);
+            let mgr_rel = std::sync::Arc::clone(&session_mgr);
+            domain_ref.set_conn_id_hooks(
+                std::sync::Arc::new(move || mgr_next.next_conn_id()),
+                std::sync::Arc::new(move |id| mgr_rel.release_conn_id(id)),
+            );
         }
-        // `Domain::init_domain_sys_vars` (inside `SchemaSync::start_on`) sets the process-wide
+        // `Domain::init_domain_sys_vars` (inside `Domain::start_cluster_on`) sets the process-wide
         // callback to `Domain`'s control-plane `TikvStore`; chain `data_store` behind it so both
         // data-plane and control-plane `PdOracle`s track `tidb_low_resolution_tso_update_interval`.
-        if sync.is_some() {
+        if domain.is_some() {
             install_low_resolution_tso_hook(std::sync::Arc::downgrade(&data_store));
             let tso_ms = tidb_sessionctx::variable::tidb_vars::LowResolutionTSOUpdateInterval
                 .load(std::sync::atomic::Ordering::SeqCst);
@@ -1145,7 +1157,7 @@ fn main() {
             kv,
             schema,
             dag,
-            sync: sync.clone(),
+            domain: domain.clone(),
             privileges: Some(poc_session::privilege::PrivilegeSource::from_sync(
                 priv_sync.clone(),
             )),
@@ -1173,10 +1185,7 @@ fn main() {
         // Go `pkg/server/server.go:449-455`: wait for initial stats load before binding the
         // MySQL protocol listener when `performance.force-init-stats` is enabled.
         if tidb_cfg.performance.force_init_stats
-            && let Some(stats_handle) = sync
-                .as_ref()
-                .and_then(|s| s.ported_domain())
-                .and_then(|d| d.stats_handle())
+            && let Some(stats_handle) = domain.as_ref().and_then(|d| d.stats_handle())
         {
             stats_handle.wait_init_stats_done().await;
         }
@@ -1247,6 +1256,16 @@ fn main() {
         server_mem_limit_handle.set_session_manager(
             std::sync::Arc::clone(&session_mgr) as std::sync::Arc<dyn SessionManager>
         );
+        if let Some(domain_ref) = domain.as_ref() {
+            domain_ref.set_expensive_query_handle(
+                std::sync::Arc::clone(&expensive_query_handle)
+                    as std::sync::Arc<dyn std::any::Any + Send + Sync>,
+            );
+            domain_ref.set_server_memory_limit_handle(
+                std::sync::Arc::clone(&server_mem_limit_handle)
+                    as std::sync::Arc<dyn std::any::Any + Send + Sync>,
+            );
+        }
         let (eq_done_tx, eq_done_rx) = tokio::sync::oneshot::channel::<()>();
         let (sml_done_tx, sml_done_rx) = tokio::sync::oneshot::channel::<()>();
         {
@@ -1344,9 +1363,11 @@ fn main() {
                 tidb_server.set_shadow_exec_config(shadow_cfg);
                 tidb_server.set_shadow_compare_handler(Some(shadow_handler));
             }
-            if let Some(ref s) = sync {
+            if let Some(ref d) = domain {
                 let domain_hooks: std::sync::Arc<dyn tidb_server::server::DomainHooks> =
-                    std::sync::Arc::new(PocDomainHooks { sync: s.clone() });
+                    std::sync::Arc::new(PocDomainHooks {
+                        domain: std::sync::Arc::clone(d),
+                    });
                 tidb_server.set_domain(Some(domain_hooks));
             }
             let shutdown_notify_hook = std::sync::Arc::clone(&local_shutdown_notify);
@@ -1458,40 +1479,45 @@ fn main() {
         let (stop_status, status_stopped) = tokio::sync::oneshot::channel::<()>();
         let (status_done_tx, status_done_rx) = tokio::sync::oneshot::channel::<()>();
         if let Some(status_listener) = status_listener {
-            let label_updater: Option<status::LabelUpdater> = sync.as_ref().map(|sync| {
-                let sync_for_labels = sync.clone();
-                let ctrl_for_labels = ctrl_handle.clone();
-                std::sync::Arc::new(move |labels: std::collections::BTreeMap<String, String>| {
-                    let sync = sync_for_labels.clone();
-                    let ctrl = ctrl_for_labels.clone();
-                    Box::pin(async move {
-                        struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
-                        impl<T> Drop for AbortOnDrop<T> {
-                            fn drop(&mut self) {
-                                if let Some(h) = self.0.take() {
-                                    h.abort();
+            let label_updater: Option<status::LabelUpdater> =
+                domain.as_ref().and_then(|d| d.info_syncer()).map(|info_syncer| {
+                    let ctrl_for_labels = ctrl_handle.clone();
+                    std::sync::Arc::new(
+                        move |labels: std::collections::BTreeMap<String, String>| {
+                            let info_syncer = std::sync::Arc::clone(&info_syncer);
+                            let ctrl = ctrl_for_labels.clone();
+                            Box::pin(async move {
+                                struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+                                impl<T> Drop for AbortOnDrop<T> {
+                                    fn drop(&mut self) {
+                                        if let Some(h) = self.0.take() {
+                                            h.abort();
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        let mut guard = AbortOnDrop(Some(ctrl.spawn(async move {
-                            sync.update_server_labels(labels)
-                                .await
-                                .map_err(|e| e.to_string())
-                        })));
-                        let task_res = guard.0.as_mut().expect("handle present").await;
-                        guard.0 = None;
-                        match task_res {
-                            Ok(r) => r,
-                            Err(e) => Err(format!("label update task failed: {e}")),
-                        }
-                    })
-                        as std::pin::Pin<
-                            Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
-                        >
-                }) as status::LabelUpdater
-            });
+                                let mut guard = AbortOnDrop(Some(ctrl.spawn(async move {
+                                    info_syncer
+                                        .update_server_label_inner(&labels)
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                })));
+                                let task_res = guard.0.as_mut().expect("handle present").await;
+                                guard.0 = None;
+                                match task_res {
+                                    Ok(r) => r,
+                                    Err(e) => Err(format!("label update task failed: {e}")),
+                                }
+                            })
+                                as std::pin::Pin<
+                                    Box<
+                                        dyn std::future::Future<Output = Result<(), String>> + Send,
+                                    >,
+                                >
+                        },
+                    ) as status::LabelUpdater
+                });
             let fallback_cop_is = tidb_server::coprocessor::build_virtual_info_schema().await;
-            let cop_domain = sync.as_ref().and_then(|s| s.ported_domain().cloned());
+            let cop_domain = domain.clone();
             let cop_info_schema_fn: tidb_server::coprocessor::InfoSchemaProvider =
                 std::sync::Arc::new(move || {
                     cop_domain
@@ -1513,7 +1539,7 @@ fn main() {
                         .with_tidb_table(std::sync::Arc::clone(&cop_tidb_table)),
                     )
                 });
-            let cop_fallback_addr = if sync.is_some() {
+            let cop_fallback_addr = if domain.is_some() {
                 None
             } else {
                 Some(tidb_server::coprocessor::format_instance_addr(
@@ -1548,7 +1574,7 @@ fn main() {
                 log_file: tidb_cfg.log.file.file_log_config.filename.clone(),
                 coprocessor: Some(cop_server),
                 optimize_trace: status::OptimizeTraceStatusConfig {
-                    info_syncer: sync.as_ref().map(|s| s.info_syncer()),
+                    info_syncer: domain.as_ref().and_then(|d| d.info_syncer()),
                     advertise_address: advertise_ip(&args, &effective_host).to_string(),
                     status_port: u32::from(advertised_status_port),
                     cluster_tls_client: status_cluster_tls_client,
@@ -1707,8 +1733,13 @@ fn main() {
         // `/tidb/server/info`, `minstartts`, schema syncer lease, and `/tidb/server_id`.
         priv_sync.shutdown();
         sys_vars.shutdown();
-        if let Some(sync) = &sync {
-            sync.shutdown().await;
+        if let Some(domain_ref) = &domain {
+            let d = std::sync::Arc::clone(domain_ref);
+            let _ = ctrl_handle
+                .spawn(async move {
+                    d.close().await;
+                })
+                .await;
             tidb_domain::infosync::clear_global_info_syncer();
         }
         if stmt_summary_enable_persistent {
@@ -1726,7 +1757,7 @@ fn main() {
         let _ = data_store_for_shutdown.close();
         kv_for_shutdown.shutdown_liveness();
         ctrl_kv.shutdown_liveness();
-        drop(sync);
+        drop(domain);
         drop(priv_sync);
         drop(sys_vars);
         drop(ctrl_kv);
@@ -1776,22 +1807,26 @@ fn install_low_resolution_tso_hook(store: std::sync::Weak<tidb_store::driver::Ti
 }
 
 struct PocDomainHooks {
-    sync: SchemaSync,
+    domain: std::sync::Arc<Domain>,
 }
 
 impl tidb_server::server::DomainHooks for PocDomainHooks {
     fn server_id(&self) -> u64 {
-        self.sync.server_id()
+        self.domain.server_id()
     }
 
     fn is_lost_connection_to_pd(&self) -> bool {
-        self.sync.is_lost_connection_to_pd()
+        self.domain.is_lost_connection_to_pd()
+            || self
+                .domain
+                .server_id_lease()
+                .is_some_and(|l| l.is_lost_connection_to_pd())
     }
 
     fn wait_init_stats_done(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        let stats_handle = self.sync.ported_domain().and_then(|d| d.stats_handle());
+        let stats_handle = self.domain.stats_handle();
         Box::pin(async move {
             if let Some(handle) = stats_handle {
                 handle.wait_init_stats_done().await;

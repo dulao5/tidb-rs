@@ -1584,16 +1584,14 @@ impl PocSessionCtx {
         } else {
             self.last_was_new_stack = false;
             let span_bytes = span_opt.unwrap_or(stmt.orig_bytes());
-            match self
-                .session
-                .query_parsed_bytes(
-                    &stmt.node,
-                    &stmt.raw_sql,
-                    span_bytes,
-                    stmt.client_enc,
-                    parse_dur,
-                )
-                .await
+            match Box::pin(self.session.query_parsed_bytes(
+                &stmt.node,
+                &stmt.raw_sql,
+                span_bytes,
+                stmt.client_enc,
+                parse_dur,
+            ))
+            .await
             {
                 Ok(resp) => resp,
                 Err(e) => {
@@ -3470,16 +3468,24 @@ mod tests {
             250
         );
 
-        // 3. PoC fallback SELECT (`SHOW VARIABLES`) wraps rows in MaterializedResultSet and streams cleanly.
+        // 3. PoC fallback SELECT (`SELECT 1` while inside a PoC transaction -> Route::Poc) wraps
+        //    rows in MaterializedResultSet and streams cleanly.
+        cc.get_ctx_mut()
+            .unwrap()
+            .as_any_mut()
+            .downcast_mut::<TestDualStackCtx>()
+            .unwrap()
+            .poc
+            .in_txn = true;
         cc.pkt_mut().unwrap().set_sequence(0);
-        let (mut stmts, _) = cc.get_ctx_mut().unwrap().parse("SHOW VARIABLES").unwrap();
+        let (mut stmts, _) = cc.get_ctx_mut().unwrap().parse("SELECT 1").unwrap();
         let mut poc_rs = cc
             .get_ctx_mut()
             .unwrap()
             .execute_stmt(stmts.remove(0))
             .await
             .unwrap()
-            .expect("SHOW VARIABLES produces MaterializedResultSet");
+            .expect("PoC fallback SELECT produces MaterializedResultSet");
         let (_, write_res) = cc
             .write_result_set(&mut *poc_rs, false, mysql::ServerStatusAutocommit, 0, None)
             .await;
@@ -3594,12 +3600,12 @@ mod tests {
         // under cost_model_version=1) hits Blocked (EXC.B) and falls back to PoC — proving PoC
         // re-parses ONLY stmt 1's own Go-exact `stmt.Text()` instead of the entire batch, and
         // every statement in the batch sees the same COM_QUERY `DurationParse`.
-        let (stmts, warns) = ctx.parse("SELECT 1; SELECT 2; SHOW VARIABLES").unwrap();
+        let (stmts, warns) = ctx.parse("SELECT 1; SELECT 2; SHOW WARNINGS").unwrap();
         assert!(warns.is_empty());
         assert_eq!(stmts.len(), 3);
         assert_eq!(stmts[0].raw_sql, "SELECT 1;");
         assert_eq!(stmts[1].raw_sql, " SELECT 2;");
-        assert_eq!(stmts[2].raw_sql, " SHOW VARIABLES");
+        assert_eq!(stmts[2].raw_sql, " SHOW WARNINGS");
 
         let mut iter = stmts.into_iter();
         let mut rs0 = ctx

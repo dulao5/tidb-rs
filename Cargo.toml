@@ -11,7 +11,6 @@ members = [
   "crates/sql",
   "crates/poc/executor",
   "crates/poc/session",
-  "crates/poc/domain",
   "crates/metrics",
   "crates/types",
   "crates/base",
@@ -126,7 +125,6 @@ tikv_util = { path = "third_party/tikv-shims/tikv_util" }
 tracker = { path = "third_party/tikv-shims/tracker" }
 # First-party crates.
 tidb-distsql = { path = "crates/distsql" }
-poc-domain = { path = "crates/poc/domain" }
 poc-kv = { path = "crates/poc/kv" }
 tidb-meta = { path = "crates/meta" }
 tidb-metrics = { path = "crates/metrics" }

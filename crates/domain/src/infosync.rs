@@ -1,4 +1,5 @@
 //! go-file: pkg/domain/infosync/info.go
+//! go-file: pkg/domain/infosync/label_manager.go
 //!
 //! Node-side `InfoSyncer` port (D06.5 Part 2b, spec §2.2):
 //! - `/tidb/server/info/<ddl_id>` registration (`ServerInfo`, 90s session lease, dynamic
@@ -89,7 +90,7 @@ use tokio::sync::{mpsc, watch};
 // go-exception: X DeleteResourceGroup (PD resource group write RPC, spec §1.2)
 // go-exception: X PutLabelRule (PD label rule write RPC, spec §1.2)
 // go-exception: X UpdateLabelRules (PD label rule write RPC, spec §1.2)
-// go-exception: X GetAllLabelRules (PD label rule admin RPC, spec §1.2)
+// go-exception: X GetAllLabelRules (PD label rule global wrapper; I_S.ATTRIBUTES uses PDLabelManager.GetAllLabelRules in infoschema_reader.rs, spec §1.2)
 // go-exception: X GetLabelRules (PD label rule admin RPC, spec §1.2)
 // go-exception: X GetPDScheduleConfig (PD schedule config admin RPC, spec §1.2)
 // go-exception: X SetPDScheduleConfig (PD schedule config write RPC, spec §1.2)
@@ -1477,6 +1478,12 @@ pub struct InfoSyncer {
 }
 
 impl InfoSyncer {
+    /// Returns the attached etcd backend, if any.
+    // glue: etcd backend accessor for Domain::etcd_client / Domain::get_etcd_client
+    pub fn etcd_backend(&self) -> Option<Arc<dyn EtcdBackend>> {
+        self.etcd_cli.as_ref().map(Arc::clone)
+    }
+
     /// Constructs an [`InfoSyncer`] with an explicit local [`ServerInfo`] without performing
     /// `/tidb/server/info/<ddl_id>` registration or overwriting the process-global singleton.
     ///
@@ -1921,6 +1928,31 @@ impl InfoSyncer {
             Some(lease),
         )
         .await
+    }
+
+    /// Resolves `target_server_id`'s status/RPC URL (`http://ip:status_port`) from cluster
+    /// `/tidb/server/info/*` entries via [`Self::get_all_server_info`], preferring the newest
+    /// `start_timestamp` when multiple entries share `target_server_id`.
+    // glue: lookup target server RPC endpoint via InfoSyncer::get_all_server_info for cross-node Global KILL
+    pub async fn lookup_server_rpc_url(
+        &self,
+        target_server_id: u64,
+    ) -> Result<Option<String>, Error> {
+        let all = self.get_all_server_info().await?;
+        let mut best: Option<(i64, String)> = None;
+        for info in all.values() {
+            if info.server_id != target_server_id {
+                continue;
+            }
+            let Some(url) = info.rpc_base_url() else {
+                continue;
+            };
+            match &best {
+                Some((ts, _)) if info.start_timestamp <= *ts => {}
+                _ => best = Some((info.start_timestamp, url)),
+            }
+        }
+        Ok(best.map(|(_, url)| url))
     }
 
     /// Removes self server info from `/tidb/server/info/<ddl_id>`.

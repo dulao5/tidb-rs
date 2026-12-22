@@ -1032,7 +1032,7 @@ impl SessionVars {
 /// `tidb_top_sql_sample_rate`). `tidb_enable_top_sql` is intentionally excluded because Go
 /// `sysvar.go:1056` has no `SetGlobal` hook for it: `TopSQLEnable` is controlled solely by
 /// `DefaultDataSinkRegisterer` (`datasink.go:88/104`) as subscribers register/deregister.
-pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 19] = [
+pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 34] = [
     super::names::TiDBServerMemoryLimit,
     super::names::TiDBServerMemoryLimitSessMinSize,
     "tidb_mem_oom_action",
@@ -1052,6 +1052,22 @@ pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 19] = [
     "tidb_top_sql_max_time_series_count",
     "tidb_top_sql_max_meta_count",
     super::variable::TiDBTopSQLSampleRate,
+    // Read-path / SHOW VARIABLES pure-atomic ScopeGlobal sysvars (D06.5 S2 B2).
+    "tidb_enable_noop_variables",
+    "tidb_enable_instance_plan_cache",
+    "tidb_prepared_plan_cache_memory_guard_ratio",
+    "tidb_instance_plan_cache_reserved_percentage",
+    "tidb_instance_plan_cache_max_size",
+    "tidb_ignore_inlist_plan_digest",
+    "tidb_stats_load_pseudo_timeout",
+    "tidb_stats_load_sync_wait",
+    "tidb_mem_quota_binding_cache",
+    "tidb_schema_version_cache_limit",
+    "tidb_max_delta_schema_count",
+    "max_user_connections",
+    "performance_schema_session_connect_attrs_size",
+    "tidb_enable_local_txn",
+    "tidb_redact_log",
 ];
 
 pub(super) struct DefaultOnlyGlobalAccessor;
@@ -1081,11 +1097,19 @@ impl GlobalVarAccessor for DefaultOnlyGlobalAccessor {
 /// `SetGlobal`, logging an ERROR and preserving the previous atomic value on error).
 ///
 /// Only runs the pure atomic-updating `SetGlobal` hooks for [`READONLY_MEMORY_GLOBAL_SYSVARS`];
-/// never runs write/DDL/PD hooks.
+/// never runs write/DDL/PD hooks. Variables in [`super::variable::TIDB_RS_DEFAULT_OVERRIDES`]
+/// (e.g. `tidb_enable_instance_plan_cache`, R14 / plan-cache exception A3) are skipped so
+/// cluster-stored Go defaults cannot overwrite tidb-rs's intentional defaults.
 // go-part: pkg/domain/sysvar_cache.go rebuildSysVarCache (read-only process-wide whitelist)
 pub fn sync_readonly_memory_globals(lookup: impl Fn(&str) -> Option<String>) {
     let mut scratch = SessionVars::new(Box::new(DefaultOnlyGlobalAccessor));
     for name in READONLY_MEMORY_GLOBAL_SYSVARS {
+        if super::variable::TIDB_RS_DEFAULT_OVERRIDES
+            .iter()
+            .any(|(override_name, _)| *override_name == name)
+        {
+            continue;
+        }
         let Some(sv) = get_sys_var(name) else {
             continue;
         };
@@ -1297,5 +1321,135 @@ pub(super) mod readonly_global_sync_tests {
 
         let vars = SessionVars::new(Box::new(DefaultOnlyGlobalAccessor));
         assert_eq!(vars.fields.slow_query_file, "/tmp/custom-tidb-slow.log");
+    }
+
+    /// Regression test for #1453 B2: `sync_readonly_memory_globals` must propagate cluster-global
+    /// `tidb_enable_noop_variables` and the other pure-atomic read-path `ScopeGlobal` variables.
+    #[test]
+    fn sync_readonly_memory_globals_updates_noop_and_read_path_atomics() {
+        use super::super::tidb_vars;
+
+        let _lock = SYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = GlobalsRestore::capture();
+        struct ExtraRestore {
+            noop: bool,
+            inst_pc: bool,
+            ignore_inlist: bool,
+            pseudo_timeout: bool,
+            sync_wait: i64,
+            binding_quota: i64,
+            schema_cache_lim: i64,
+            max_delta: i64,
+            max_user_conns: u32,
+            conn_attrs: i64,
+            local_txn: bool,
+            redact: String,
+        }
+        impl Drop for ExtraRestore {
+            fn drop(&mut self) {
+                tidb_vars::EnableNoopVariables.store(self.noop, Ordering::SeqCst);
+                tidb_vars::EnableInstancePlanCache.store(self.inst_pc, Ordering::SeqCst);
+                tidb_vars::IgnoreInlistPlanDigest.store(self.ignore_inlist, Ordering::SeqCst);
+                tidb_vars::StatsLoadPseudoTimeout.store(self.pseudo_timeout, Ordering::SeqCst);
+                tidb_vars::StatsLoadSyncWait.store(self.sync_wait, Ordering::SeqCst);
+                tidb_vars::MemQuotaBindingCache.store(self.binding_quota, Ordering::SeqCst);
+                tidb_vars::SchemaVersionCacheLimit.store(self.schema_cache_lim, Ordering::SeqCst);
+                super::super::varsutil::set_max_delta_schema_count(self.max_delta);
+                tidb_vars::MaxUserConnectionsValue.store(self.max_user_conns, Ordering::SeqCst);
+                tidb_vars::ConnectAttrsSize.store(self.conn_attrs, Ordering::SeqCst);
+                tidb_vars::EnableLocalTxn.store(self.local_txn, Ordering::SeqCst);
+                tidb_base::errors::redact_log_enabled_store(&self.redact);
+            }
+        }
+        let _extra = ExtraRestore {
+            noop: tidb_vars::EnableNoopVariables.load(Ordering::SeqCst),
+            inst_pc: tidb_vars::EnableInstancePlanCache.load(Ordering::SeqCst),
+            ignore_inlist: tidb_vars::IgnoreInlistPlanDigest.load(Ordering::SeqCst),
+            pseudo_timeout: tidb_vars::StatsLoadPseudoTimeout.load(Ordering::SeqCst),
+            sync_wait: tidb_vars::StatsLoadSyncWait.load(Ordering::SeqCst),
+            binding_quota: tidb_vars::MemQuotaBindingCache.load(Ordering::SeqCst),
+            schema_cache_lim: tidb_vars::SchemaVersionCacheLimit.load(Ordering::SeqCst),
+            max_delta: super::super::varsutil::get_max_delta_schema_count(),
+            max_user_conns: tidb_vars::MaxUserConnectionsValue.load(Ordering::SeqCst),
+            conn_attrs: tidb_vars::ConnectAttrsSize.load(Ordering::SeqCst),
+            local_txn: tidb_vars::EnableLocalTxn.load(Ordering::SeqCst),
+            redact: tidb_base::errors::redact_log_enabled_load().to_owned(),
+        };
+
+        sync_readonly_memory_globals(|name| match name {
+            "tidb_enable_noop_variables" => Some("OFF".to_owned()),
+            "tidb_enable_instance_plan_cache" => Some("OFF".to_owned()),
+            "tidb_ignore_inlist_plan_digest" => Some("OFF".to_owned()),
+            "tidb_stats_load_pseudo_timeout" => Some("OFF".to_owned()),
+            "tidb_stats_load_sync_wait" => Some("250".to_owned()),
+            "tidb_mem_quota_binding_cache" => Some("33554432".to_owned()),
+            "tidb_schema_version_cache_limit" => Some("32".to_owned()),
+            "tidb_max_delta_schema_count" => Some("512".to_owned()),
+            "max_user_connections" => Some("42".to_owned()),
+            "performance_schema_session_connect_attrs_size" => Some("1024".to_owned()),
+            "tidb_enable_local_txn" => Some("ON".to_owned()),
+            "tidb_redact_log" => Some("MARKER".to_owned()),
+            _ => None,
+        });
+
+        assert!(!tidb_vars::EnableNoopVariables.load(Ordering::SeqCst));
+        // `tidb_enable_instance_plan_cache` is in `TIDB_RS_DEFAULT_OVERRIDES`, so cluster `OFF`
+        // must not overwrite tidb-rs's intentional `ON` default (#1453 B3).
+        assert!(tidb_vars::EnableInstancePlanCache.load(Ordering::SeqCst));
+        assert!(!tidb_vars::IgnoreInlistPlanDigest.load(Ordering::SeqCst));
+        assert!(!tidb_vars::StatsLoadPseudoTimeout.load(Ordering::SeqCst));
+        assert_eq!(tidb_vars::StatsLoadSyncWait.load(Ordering::SeqCst), 250);
+        assert_eq!(
+            tidb_vars::MemQuotaBindingCache.load(Ordering::SeqCst),
+            33_554_432
+        );
+        assert_eq!(
+            tidb_vars::SchemaVersionCacheLimit.load(Ordering::SeqCst),
+            32
+        );
+        assert_eq!(super::super::varsutil::get_max_delta_schema_count(), 512);
+        assert_eq!(
+            tidb_vars::MaxUserConnectionsValue.load(Ordering::SeqCst),
+            42
+        );
+        assert_eq!(tidb_vars::ConnectAttrsSize.load(Ordering::SeqCst), 1024);
+        assert!(tidb_vars::EnableLocalTxn.load(Ordering::SeqCst));
+        assert_eq!(tidb_base::errors::redact_log_enabled_load(), "MARKER");
+    }
+
+    /// Regression test for #1453 B3: `sync_readonly_memory_globals` skips every variable in
+    /// `TIDB_RS_DEFAULT_OVERRIDES` so cluster-stored Go defaults (such as
+    /// `tidb_enable_instance_plan_cache = OFF`) never overwrite tidb-rs's intentional `ON`
+    /// default.
+    #[test]
+    fn sync_readonly_memory_globals_skips_tidb_rs_default_overrides() {
+        use super::super::tidb_vars;
+        use super::super::variable::TIDB_RS_DEFAULT_OVERRIDES;
+
+        let _lock = SYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = GlobalsRestore::capture();
+        struct PlanCacheRestore(bool);
+        impl Drop for PlanCacheRestore {
+            fn drop(&mut self) {
+                tidb_vars::EnableInstancePlanCache.store(self.0, Ordering::SeqCst);
+            }
+        }
+        let _pc_restore =
+            PlanCacheRestore(tidb_vars::EnableInstancePlanCache.swap(true, Ordering::SeqCst));
+
+        assert!(
+            TIDB_RS_DEFAULT_OVERRIDES
+                .iter()
+                .any(|(name, val)| *name == "tidb_enable_instance_plan_cache" && *val == "ON")
+        );
+
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_enable_instance_plan_cache").then(|| "OFF".to_owned())
+        });
+
+        assert!(
+            tidb_vars::EnableInstancePlanCache.load(Ordering::SeqCst),
+            "cluster tidb_enable_instance_plan_cache=OFF must not disable tidb-rs's plan cache"
+        );
     }
 }
