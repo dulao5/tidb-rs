@@ -1,13 +1,14 @@
 //! go-file: pkg/executor/trace.go
 //!
-//! `TRACE PLAN` executor (`TraceExec`, `D14.2 O-4b`, `specs/D14.2-stmtsummary/trace-spec.md`):
+//! `TRACE PLAN` executor (`TraceExec`, `D14.2 O-4b` + `D14.3` TR-2):
 //! - Default `TRACE PLAN <stmt>`: writes `trace.json` (encoded with `escape_html = false` +
 //!   trailing `\n`, or `"null\n"` when the inner statement does not trigger `doOptimize`) into a
 //!   standard DEFLATE ZIP archive `<GetOptimizerTraceDirName()>/optimizer_trace_<url_safe_b64_padded>_<unix_nano>.zip`
 //!   and returns the filename in column 0 (`Dump_link`).
-//! - `TRACE [FORMAT = 'row' | 'json' | 'log']` and `TRACE PLAN TARGET = 'debug'`: deferred to
-//!   `D14.3` per owner-approved `trace-spec.md` (1A/2A) and rejected before `Executor::open` via
-//!   [`trace_deferred_to_d143`].
+//! - `TRACE PLAN TARGET = 'estimation'`: returns inline `CE_trace` JSON bytes.
+//! - `TRACE PLAN TARGET = 'debug'`: returns inline `Debug_trace` JSON bytes (`D14.3` TR-2).
+//! - `TRACE [FORMAT = 'row' | 'json' | 'log']`: deferred to `D14.3` TR-4 and rejected before
+//!   `Executor::open` via [`trace_deferred_to_d143`].
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -23,9 +24,9 @@ use tidb_chunk::Chunk;
 use crate::exec::ExecCtx;
 use crate::internal::exec::executor::{BaseExecutorV2, Executor};
 
-/// Returns the `blocked-by:D14.3` boundary error for `TRACE` variants deferred to `D14.3`
-/// (`TRACE [FORMAT='row'|'json'|'log']` per T-A and `TRACE PLAN TARGET='debug'` per P2).
-// glue: boundary error helper for pkg/executor/trace.go nextOptimizerDebugPlanTrace / nextRowJSON / nextTraceLog / executeChild / drainRecordSet / dfsTree / generateLogResult (deferred to D14.3 per trace-spec.md 1A/2A)
+/// Returns the `blocked-by:D14.3` boundary error for runtime `TRACE` variants deferred to
+/// `D14.3` TR-4 (`TRACE [FORMAT='row'|'json'|'log']`).
+// glue: boundary error helper for pkg/executor/trace.go nextRowJSON / nextTraceLog / executeChild / drainRecordSet / dfsTree / generateLogResult (deferred to D14.3 TR-4)
 pub(crate) fn trace_deferred_to_d143(feature: &str) -> Error {
     blocked("D14.3", feature)
 }
@@ -35,9 +36,11 @@ pub(crate) fn trace_deferred_to_d143(feature: &str) -> Error {
 #[derive(Debug)]
 pub(crate) enum TracePayload {
     /// Default `TRACE PLAN <stmt>`: pre-serialized `trace.json` bytes to package into a zip file.
-    PlanTraceJson(Vec<u8>),
+    Plan(Vec<u8>),
     /// `TRACE PLAN TARGET = 'estimation'`: inline `CE_trace` JSON bytes (`escape_html = false` + `\n`).
-    CeTraceJson(Vec<u8>),
+    Ce(Vec<u8>),
+    /// `TRACE PLAN TARGET = 'debug'`: inline `Debug_trace` JSON bytes (`escape_html = false` + `\n`).
+    Debug(Vec<u8>),
 }
 
 /// `TraceExec` represents a root executor of a `TRACE PLAN` query (`pkg/executor/trace.go:54`).
@@ -111,19 +114,25 @@ impl Executor for TraceExec {
         self.base.open(ctx).await
     }
 
-    // go: TraceExec.Next L2 (dispatches prepared TRACE PLAN payload; runtime TRACE and TARGET='debug' are rejected in buildTrace before Open)
+    // go: TraceExec.Next L2 (dispatches prepared TRACE PLAN payload; runtime TRACE is rejected in buildTrace before Open until TR-4)
     async fn next(&mut self, _ctx: &ExecCtx, chk: &mut Chunk) -> Result<(), Error> {
         chk.reset();
         if self.exhausted {
             return Ok(());
         }
         match &self.payload {
-            TracePayload::PlanTraceJson(json_bytes) => {
+            TracePayload::Plan(json_bytes) => {
                 let bytes = json_bytes.clone();
                 self.next_optimizer_plan_trace(bytes, chk).await
             }
-            TracePayload::CeTraceJson(json_bytes) => {
+            TracePayload::Ce(json_bytes) => {
                 // go: TraceExec.nextOptimizerCEPlanTrace L2 (inner OptimizeAstNode ran in buildTrace under N2)
+                chk.append_bytes(0, json_bytes);
+                self.exhausted = true;
+                Ok(())
+            }
+            TracePayload::Debug(json_bytes) => {
+                // go: TraceExec.nextOptimizerDebugPlanTrace L2 (inner OptimizeAstNode ran in buildTrace under N2)
                 chk.append_bytes(0, json_bytes);
                 self.exhausted = true;
                 Ok(())
@@ -358,8 +367,8 @@ mod tests {
         );
         let payload = br#"{"logical":null,"physical":null,"final":null,"isFastPlan":false}
 "#;
-        let mut exec = TraceExec::new(base, TracePayload::PlanTraceJson(payload.to_vec()))
-            .with_output_dir(dir.clone());
+        let mut exec =
+            TraceExec::new(base, TracePayload::Plan(payload.to_vec())).with_output_dir(dir.clone());
         let stmt_ctx = std::sync::Arc::new(tidb_sessionctx::stmtctx::new_stmt_ctx());
         let ctx = ExecCtx::new(stmt_ctx);
         exec.open(&ctx).await.unwrap();

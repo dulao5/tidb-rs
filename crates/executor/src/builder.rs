@@ -2274,11 +2274,11 @@ impl ExecutorBuilder {
 
     /// Builds a [`TraceExec`](crate::trace::TraceExec) for `TRACE PLAN` (`pkg/executor/builder.go:1315`).
     ///
-    /// Runtime `TRACE [FORMAT='row'|'json'|'log']` and `TRACE PLAN TARGET='debug'` return
-    /// `blocked-by:D14.3` here (before `Executor::open`) per `trace-spec.md` (1A/2A). For default
-    /// `TRACE PLAN`, inner `OptimizeAstNode` runs here while `SessionContext` is available so any
-    /// inner `Blocked` or SQL error surfaces before `Open` without leaving an orphan zip file.
-    // go: executorBuilder.buildTrace L2 (runtime TRACE and TARGET='debug' return blocked-by:D14.3 before Open; inner OptimizeAstNode preflighted here under N2)
+    /// Runtime `TRACE [FORMAT='row'|'json'|'log']` returns `blocked-by:D14.3` here (before
+    /// `Executor::open`) until TR-4. For `TRACE PLAN` (default, `TARGET='estimation'`, and
+    /// `TARGET='debug'`), inner `OptimizeAstNode` runs here while `SessionContext` is available so
+    /// any inner `Blocked` or SQL error surfaces before `Open` without leaving an orphan zip file.
+    // go: executorBuilder.buildTrace L2 (runtime TRACE returns blocked-by:D14.3 before Open until TR-4; inner OptimizeAstNode preflighted here under N2)
     fn build_trace(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -2292,12 +2292,6 @@ impl ExecutorBuilder {
         if !v.optimizer_trace {
             self.err = Some(crate::trace::trace_deferred_to_d143(
                 "runtime TRACE [FORMAT='row'|'json'|'log']",
-            ));
-            return None;
-        }
-        if v.optimizer_trace_target == TRACE_PLAN_TARGET_DEBUG {
-            self.err = Some(crate::trace::trace_deferred_to_d143(
-                "TRACE PLAN TARGET='debug'",
             ));
             return None;
         }
@@ -2323,6 +2317,43 @@ impl ExecutorBuilder {
         let mut parts = sctx.get_plan_ctx();
         if crate::compiler::stmt_may_eval_subquery(&node_w) {
             parts.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&parts);
+        }
+
+        if v.optimizer_trace_target == TRACE_PLAN_TARGET_DEBUG {
+            let (prev_enable, prev_slot) = tidb_sessionctx::debugtrace::enable_debug_trace(
+                sctx.get_session_vars_mut().stmt_ctx_mut(),
+            );
+            let opt_res = tidb_planner::optimize::optimize_ast_node(
+                &parts,
+                sctx.get_session_vars_mut(),
+                &mut node_w,
+                is.as_ref(),
+            );
+            let collected_debug = tidb_sessionctx::debugtrace::restore_debug_trace(
+                sctx.get_session_vars_mut().stmt_ctx_mut(),
+                prev_enable,
+                prev_slot,
+            );
+            drop(node_w);
+            *v.stmt_node.lock() = Some(inner_stmt);
+            if let Err(err) = opt_res {
+                self.err = Some(err);
+                return None;
+            }
+            let json_str =
+                tidb_sessionctx::debugtrace::marshal_debug_trace_slot(collected_debug.as_ref());
+            let killer = sctx.sql_killer();
+            let base = new_base_executor_v2(
+                sctx.get_session_vars(),
+                &killer,
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            );
+            return Some(Box::new(crate::trace::TraceExec::new(
+                base,
+                crate::trace::TracePayload::Debug(json_str.into_bytes()),
+            )));
         }
 
         if v.optimizer_trace_target == TRACE_PLAN_TARGET_ESTIMATION {
@@ -2371,7 +2402,7 @@ impl ExecutorBuilder {
             );
             return Some(Box::new(crate::trace::TraceExec::new(
                 base,
-                crate::trace::TracePayload::CeTraceJson(json_str.into_bytes()),
+                crate::trace::TracePayload::Ce(json_str.into_bytes()),
             )));
         }
 
@@ -2431,7 +2462,7 @@ impl ExecutorBuilder {
         );
         Some(Box::new(crate::trace::TraceExec::new(
             base,
-            crate::trace::TracePayload::PlanTraceJson(json_str.into_bytes()),
+            crate::trace::TracePayload::Plan(json_str.into_bytes()),
         )))
     }
 

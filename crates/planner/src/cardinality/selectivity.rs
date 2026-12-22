@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use tidb_base::Error;
+use tidb_base::errors::RedactLogDisable;
 use tidb_base::gostd::conv::f64_to_i64;
 use tidb_base::gostd::math::min as fmin;
 use tidb_chunk::chunk::new_chunk_with_capacity;
@@ -29,8 +30,8 @@ use tidb_expression::eval::RpnState;
 use tidb_expression::expression::EvalState;
 use tidb_expression::scalar_function::ScalarFunction;
 use tidb_expression::util::{
-    contain_correlated_column, extract_columns, extract_columns_from_expressions,
-    get_expr_inside_is_truth, is_mutable_effects_expr,
+    contain_correlated_column, exprs_to_strings_for_display, extract_columns,
+    extract_columns_from_expressions, get_expr_inside_is_truth, is_mutable_effects_expr,
 };
 use tidb_expression::{
     Column, Constant, Expr, ExprRef, ast_funcs as ast, flatten_cnf_conditions,
@@ -38,7 +39,9 @@ use tidb_expression::{
 };
 use tidb_model::IndexInfo;
 use tidb_parser::types::UnspecifiedLength;
+use tidb_sessionctx::debugtrace::{TraceValue, enter_context_common, record_named_values};
 use tidb_sessionctx::ranger::types::Range;
+use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_statistics::cmsketch::top_n_total_count;
 use tidb_statistics::{
     HistColl, Histogram, Index, Version2, column_stats_is_invalid, index_stats_is_invalid,
@@ -52,7 +55,7 @@ use super::row_count_column::{
     get_column_row_count, get_row_count_by_column_ranges, get_row_count_by_int_column_ranges,
 };
 use super::row_count_index::{get_row_count_by_index_ranges, out_of_range_on_index};
-use super::trace::{StatsItem, ce_trace_expr, check_no_trace, record_used_item_stats_status};
+use super::trace::{StatsItem, ce_trace_expr, record_used_item_stats_status};
 use crate::PlanCtx;
 use crate::ranger::{self, RangeType};
 use crate::util::path::AccessPath;
@@ -75,7 +78,38 @@ pub fn selectivity(
     exprs: &[ExprRef],
     filled_paths: &[AccessPath],
 ) -> Result<(f64, Vec<StatsNode>), Error> {
-    check_no_trace(ctx)?;
+    let vars = &*ctx.vars;
+    let sc = vars.stmt_ctx();
+    let debug_trace = sc.enable_optimizer_debug_trace;
+    let mut expr_strs: Vec<String> = Vec::new();
+    let _trace_guard = if debug_trace {
+        let g = enter_context_common(
+            sc,
+            "github.com/pingcap/tidb/pkg/planner/cardinality.Selectivity",
+        );
+        expr_strs = exprs_to_strings_for_display(ctx.expr_ctx.get_eval_ctx().as_ref(), exprs);
+        let vals: Vec<TraceValue> = expr_strs.iter().map(TraceValue::string).collect();
+        record_named_values(sc, vec![("Input Expressions", TraceValue::array(vals))]);
+        Some(g)
+    } else {
+        None
+    };
+    let res = selectivity_inner(ctx, coll, exprs, filled_paths, &expr_strs);
+    if debug_trace {
+        let result_val = res.as_ref().map(|(r, _)| *r).unwrap_or(0.0);
+        record_named_values(sc, vec![("Result", TraceValue::float(result_val))]);
+    }
+    res
+}
+
+// glue: inner body of Selectivity so Result is recorded on every return path matching Go defer
+fn selectivity_inner(
+    ctx: &PlanCtx<'_>,
+    coll: &HistColl,
+    exprs: &[ExprRef],
+    filled_paths: &[AccessPath],
+    expr_strs: &[String],
+) -> Result<(f64, Vec<StatsNode>), Error> {
     // If the table's count is zero or conditions are empty, we should return 100% selectivity.
     if coll.realtime_count == 0 || exprs.is_empty() {
         return Ok((1.0, Vec::new()));
@@ -105,11 +139,15 @@ pub fn selectivity(
 
     let mut nodes: Vec<StatsNode> = Vec::new();
     let mut remained_exprs: Vec<ExprRef> = Vec::with_capacity(exprs.len());
+    let mut remained_expr_strs: Vec<String> = Vec::new();
 
     // Deal with the correlated column.
-    for expr in exprs {
+    for (i, expr) in exprs.iter().enumerate() {
         let Some(c) = is_col_eq_cor_col(expr) else {
             remained_exprs.push(Arc::clone(expr));
+            if sc.enable_optimizer_debug_trace {
+                remained_expr_strs.push(expr_strs[i].clone());
+            }
             continue;
         };
 
@@ -121,6 +159,19 @@ pub fn selectivity(
         } else {
             1.0 / pseudoEqualRate
         };
+        if sc.enable_optimizer_debug_trace {
+            let expr_s = String::from_utf8_lossy(
+                &expr.string_with_ctx(ctx.expr_ctx.get_eval_ctx().as_ref(), RedactLogDisable),
+            )
+            .into_owned();
+            record_named_values(
+                sc,
+                vec![
+                    ("Expression", TraceValue::string(expr_s)),
+                    ("Selectivity", TraceValue::float(sel)),
+                ],
+            );
+        }
         ret *= sel;
     }
 
@@ -280,6 +331,26 @@ pub fn selectivity(
                     ret * coll.realtime_count as f64,
                 );
             }
+        } else if sc.enable_optimizer_debug_trace {
+            let mut strs: Vec<TraceValue> = Vec::new();
+            for (i, s) in remained_expr_strs.iter().enumerate() {
+                if set.mask & (1i64 << i) > 0 {
+                    strs.push(TraceValue::string(s));
+                }
+            }
+            let exprs_val = if strs.is_empty() {
+                TraceValue::null()
+            } else {
+                TraceValue::array(strs)
+            };
+            record_named_values(
+                sc,
+                vec![
+                    ("Expressions", exprs_val),
+                    ("Selectivity", TraceValue::float(set.selectivity)),
+                    ("partial cover", TraceValue::bool(set.part_cover)),
+                ],
+            );
         }
     }
 
@@ -422,6 +493,14 @@ pub fn selectivity(
                 &remained_exprs[i],
                 selectivity * coll.realtime_count as f64,
             );
+        } else if sc.enable_optimizer_debug_trace {
+            record_named_values(
+                sc,
+                vec![
+                    ("Expression", TraceValue::string(&remained_expr_strs[i])),
+                    ("Selectivity", TraceValue::float(selectivity)),
+                ],
+            );
         }
 
         if selectivity != 0.0 {
@@ -468,6 +547,15 @@ pub fn selectivity(
             ret *= sel;
             mask &= !(1i64 << i);
             not_covered_str_match.remove(&i);
+            if sc.enable_optimizer_debug_trace {
+                record_named_values(
+                    sc,
+                    vec![
+                        ("Expression", TraceValue::string(&remained_expr_strs[i])),
+                        ("Selectivity", TraceValue::float(sel)),
+                    ],
+                );
+            }
         }
         let neg_str_match_keys: Vec<usize> = not_covered_negate_str_match.keys().copied().collect();
         for i in neg_str_match_keys {
@@ -489,6 +577,15 @@ pub fn selectivity(
             ret *= sel;
             mask &= !(1i64 << i);
             not_covered_negate_str_match.remove(&i);
+            if sc.enable_optimizer_debug_trace {
+                record_named_values(
+                    sc,
+                    vec![
+                        ("Expression", TraceValue::string(&remained_expr_strs[i])),
+                        ("Selectivity", TraceValue::float(sel)),
+                    ],
+                );
+            }
         }
     }
 
@@ -517,6 +614,12 @@ pub fn selectivity(
             );
         }
         ret *= min_selectivity;
+        if sc.enable_optimizer_debug_trace {
+            record_named_values(
+                sc,
+                vec![("Default Selectivity", TraceValue::float(min_selectivity))],
+            );
+        }
     }
 
     if sc.enable_optimizer_ce_trace
@@ -715,10 +818,9 @@ const valueAwareRowAddedThreshold: f64 = 0.5;
 
 /// IsLastBucketEndValueUnderrepresented detects when the last value (upper bound) of the last bucket
 /// has a suspiciously low count that may be stale due to concentrated writes after ANALYZE.
-///
-/// Go's `sctx` is only for the debug trace of `LocateBucket`.
 // go: IsLastBucketEndValueUnderrepresented L1
 pub fn is_last_bucket_end_value_underrepresented(
+    sc: Option<&StatementContext>,
     hg: &Histogram,
     val: &Datum,
     hist_cnt: f64,
@@ -743,7 +845,7 @@ pub fn is_last_bucket_end_value_underrepresented(
     }
 
     // Use LocateBucket to check if this value is at the last bucket's upper bound
-    let (_, bucket_idx, in_bucket, match_last_value) = hg.locate_bucket(val);
+    let (_, bucket_idx, in_bucket, match_last_value) = hg.locate_bucket_with_trace(sc, val);
 
     // Check if this is the last bucket's upper bound value (end value)
     let is_last_bucket_end_value =
@@ -1351,52 +1453,94 @@ pub(crate) fn get_equal_cond_selectivity(
     used_cols_len: usize,
     idx_point_range: &Range,
 ) -> Result<f64, Error> {
-    let idx_info = idx.info.as_ref().expect("Index.Info");
-    let cover_all = idx_info.columns.as_ref().map_or(0, Vec::len) == used_cols_len;
-    // In this case, the row count is at most 1.
-    if idx_info.unique && cover_all {
-        return Ok(1.0 / idx.total_row_count());
-    }
-    let val = new_bytes_datum(bytes.to_vec());
-    if out_of_range_on_index(idx, &val) {
-        let (realtime_cnt, _) = coll.get_scaled_realtime_and_modify_cnt(Some(idx));
-        if idx.histogram.ndv > 0 && cover_all {
+    let sc = sctx.vars.stmt_ctx();
+    let debug_trace = sc.enable_optimizer_debug_trace;
+    let _trace_guard = if debug_trace {
+        Some(enter_context_common(
+            sc,
+            "github.com/pingcap/tidb/pkg/planner/cardinality.getEqualCondSelectivity",
+        ))
+    } else {
+        None
+    };
+    let res = (|| -> Result<f64, Error> {
+        let idx_info = idx.info.as_ref().expect("Index.Info");
+        let cover_all = idx_info.columns.as_ref().map_or(0, Vec::len) == used_cols_len;
+        // In this case, the row count is at most 1.
+        if idx_info.unique && cover_all {
+            return Ok(1.0 / idx.total_row_count());
+        }
+        let val = new_bytes_datum(bytes.to_vec());
+        if out_of_range_on_index(idx, &val) {
+            let (realtime_cnt, _) = coll.get_scaled_realtime_and_modify_cnt(Some(idx));
+            if idx.histogram.ndv > 0 && cover_all {
+                return Ok(out_of_range_eq_selectivity(
+                    Some(sctx),
+                    idx.histogram.ndv,
+                    realtime_cnt,
+                    f64_to_i64(idx.total_row_count()),
+                ));
+            }
+            // The equal condition only uses prefix columns of the index.
+            let col_ids = coll
+                .idx2_col_unique_ids
+                .get(&idx.histogram.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut ndv: i64 = 0;
+            for (i, &col_id) in col_ids.iter().enumerate() {
+                if i >= used_cols_len {
+                    break;
+                }
+                if let Some(col) = coll.get_col(col_id) {
+                    ndv = ndv.max(col.histogram.ndv);
+                }
+            }
             return Ok(out_of_range_eq_selectivity(
-                idx.histogram.ndv,
+                Some(sctx),
+                ndv,
                 realtime_cnt,
                 f64_to_i64(idx.total_row_count()),
             ));
         }
-        // The equal condition only uses prefix columns of the index.
-        let col_ids = coll
-            .idx2_col_unique_ids
-            .get(&idx.histogram.id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let mut ndv: i64 = 0;
-        for (i, &col_id) in col_ids.iter().enumerate() {
-            if i >= used_cols_len {
-                break;
-            }
-            if let Some(col) = coll.get_col(col_id) {
-                ndv = ndv.max(col.histogram.ndv);
-            }
+
+        let (min_row_count, cross_valid_selectivity) =
+            cross_validation_selectivity(sctx, coll, idx, used_cols_len, idx_point_range)?;
+
+        let idx_count = idx.query_bytes_with_trace(Some(sc), bytes) as f64;
+        if min_row_count < idx_count {
+            return Ok(cross_valid_selectivity);
         }
-        return Ok(out_of_range_eq_selectivity(
-            ndv,
-            realtime_cnt,
-            f64_to_i64(idx.total_row_count()),
-        ));
+        Ok(idx_count / idx.total_row_count())
+    })();
+    if debug_trace {
+        let idx_name = idx
+            .info
+            .as_ref()
+            .map(|i| i.name.o.as_str())
+            .unwrap_or_default();
+        let (result_val, err_val) = match &res {
+            Ok(v) => (*v, TraceValue::null()),
+            Err(_) => (0.0, TraceValue::Map(BTreeMap::new())),
+        };
+        record_named_values(
+            sc,
+            vec![
+                ("Index Name", TraceValue::string(idx_name)),
+                ("Encoded", TraceValue::bytes(Some(bytes))),
+                ("UsedColLen", TraceValue::int(used_cols_len as i64)),
+                (
+                    "Range",
+                    TraceValue::string(
+                        String::from_utf8_lossy(&idx_point_range.string()).into_owned(),
+                    ),
+                ),
+                ("Result", TraceValue::float(result_val)),
+                ("error", err_val),
+            ],
+        );
     }
-
-    let (min_row_count, cross_valid_selectivity) =
-        cross_validation_selectivity(sctx, coll, idx, used_cols_len, idx_point_range)?;
-
-    let idx_count = idx.query_bytes(bytes) as f64;
-    if min_row_count < idx_count {
-        return Ok(cross_valid_selectivity);
-    }
-    Ok(idx_count / idx.total_row_count())
+    res
 }
 
 /// outOfRangeEQSelectivity estimates selectivities for out-of-range values.
@@ -1405,22 +1549,41 @@ pub(crate) fn get_equal_cond_selectivity(
 /// same number of rows(Tot/NDV) of it.
 // go: outOfRangeEQSelectivity L1
 pub fn out_of_range_eq_selectivity(
+    sctx: Option<&PlanCtx<'_>>,
     mut ndv: i64,
     realtime_row_count: i64,
     column_row_count: i64,
 ) -> f64 {
-    let increase_row_count = realtime_row_count.wrapping_sub(column_row_count);
-    if increase_row_count <= 0 {
-        return 0.0; // it must be 0 since the histogram contains the whole data
+    let sc = sctx.map(|s| s.vars.stmt_ctx());
+    let debug_trace = sc.is_some_and(|s| s.enable_optimizer_debug_trace);
+    let _trace_guard = if debug_trace {
+        sc.map(|s| {
+            enter_context_common(
+                s,
+                "github.com/pingcap/tidb/pkg/planner/cardinality.outOfRangeEQSelectivity",
+            )
+        })
+    } else {
+        None
+    };
+    let result = (|| -> f64 {
+        let increase_row_count = realtime_row_count.wrapping_sub(column_row_count);
+        if increase_row_count <= 0 {
+            return 0.0; // it must be 0 since the histogram contains the whole data
+        }
+        if ndv < outOfRangeBetweenRate {
+            ndv = outOfRangeBetweenRate; // avoid inaccurate selectivity caused by small NDV
+        }
+        let mut selectivity = 1.0 / ndv as f64;
+        if selectivity * column_row_count as f64 > increase_row_count as f64 {
+            selectivity = increase_row_count as f64 / column_row_count as f64;
+        }
+        selectivity
+    })();
+    if debug_trace && let Some(s) = sc {
+        record_named_values(s, vec![("Result", TraceValue::float(result))]);
     }
-    if ndv < outOfRangeBetweenRate {
-        ndv = outOfRangeBetweenRate; // avoid inaccurate selectivity caused by small NDV
-    }
-    let mut selectivity = 1.0 / ndv as f64;
-    if selectivity * column_row_count as f64 > increase_row_count as f64 {
-        selectivity = increase_row_count as f64 / column_row_count as f64;
-    }
-    selectivity
+    result
 }
 
 /// outOfRangeFullNDV estimates the number of qualified rows when the topN represents all NDV values
@@ -1472,44 +1635,80 @@ fn cross_validation_selectivity(
     used_cols_len: usize,
     idx_point_range: &Range,
 ) -> Result<(f64, f64), Error> {
+    let sc = sctx.vars.stmt_ctx();
+    let debug_trace = sc.enable_optimizer_debug_trace;
+    let _trace_guard = if debug_trace {
+        Some(enter_context_common(
+            sc,
+            "github.com/pingcap/tidb/pkg/planner/cardinality.crossValidationSelectivity",
+        ))
+    } else {
+        None
+    };
     let mut min_row_count = f64::MAX;
-    let cols = coll
-        .idx2_col_unique_ids
-        .get(&idx.histogram.id)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
     let mut cross_validation_selectivity = 1.0;
-    let total_row_count = idx.total_row_count();
-    for (i, &col_id) in cols.iter().enumerate() {
-        if i >= used_cols_len {
-            break;
+    let res = (|| -> Result<(), Error> {
+        let cols = coll
+            .idx2_col_unique_ids
+            .get(&idx.histogram.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let total_row_count = idx.total_row_count();
+        for (i, &col_id) in cols.iter().enumerate() {
+            if i >= used_cols_len {
+                break;
+            }
+            let col = coll.get_col(col_id).map(Arc::as_ref);
+            if column_stats_is_invalid(col, Some(&*sctx.vars), coll, col_id) {
+                continue;
+            }
+            let col = col.expect("valid column stats");
+            let rang = Range {
+                low_val: vec![idx_point_range.low_val[i].clone()],
+                low_exclude: false,
+                high_val: vec![idx_point_range.high_val[i].clone()],
+                high_exclude: false,
+                collators: vec![idx_point_range.collators[i]],
+            };
+            let row_count = get_column_row_count(
+                sctx,
+                col,
+                &[rang],
+                coll.realtime_count,
+                coll.modify_count,
+                col.is_handle,
+            )?;
+            cross_validation_selectivity *= row_count / total_row_count;
+            if row_count < min_row_count {
+                min_row_count = row_count;
+            }
         }
-        let col = coll.get_col(col_id).map(Arc::as_ref);
-        if column_stats_is_invalid(col, Some(&*sctx.vars), coll, col_id) {
-            continue;
-        }
-        let col = col.expect("valid column stats");
-        let rang = Range {
-            low_val: vec![idx_point_range.low_val[i].clone()],
-            low_exclude: false,
-            high_val: vec![idx_point_range.high_val[i].clone()],
-            high_exclude: false,
-            collators: vec![idx_point_range.collators[i]],
+        Ok(())
+    })();
+    if debug_trace {
+        let idx_name = idx
+            .info
+            .as_ref()
+            .map(|i| i.name.o.as_str())
+            .unwrap_or_default();
+        let err_val = match &res {
+            Ok(()) => TraceValue::null(),
+            Err(_) => TraceValue::Map(BTreeMap::new()),
         };
-        let row_count = get_column_row_count(
-            sctx,
-            col,
-            &[rang],
-            coll.realtime_count,
-            coll.modify_count,
-            col.is_handle,
-        )?;
-        cross_validation_selectivity *= row_count / total_row_count;
-        if row_count < min_row_count {
-            min_row_count = row_count;
-        }
+        record_named_values(
+            sc,
+            vec![
+                ("Index Name", TraceValue::string(idx_name)),
+                ("minRowCount", TraceValue::float(min_row_count)),
+                (
+                    "crossValidationSelectivity",
+                    TraceValue::float(cross_validation_selectivity),
+                ),
+                ("error", err_val),
+            ],
+        );
     }
-    Ok((min_row_count, cross_validation_selectivity))
+    res.map(|()| (min_row_count, cross_validation_selectivity))
 }
 
 #[cfg(test)]
@@ -1550,9 +1749,9 @@ mod tests {
 
     #[test]
     fn out_of_range_helpers() {
-        assert_eq!(out_of_range_eq_selectivity(10, 100, 100), 0.0);
-        assert_eq!(out_of_range_eq_selectivity(10, 150, 100), 0.01);
-        assert_eq!(out_of_range_eq_selectivity(1000, 101, 100), 0.001);
+        assert_eq!(out_of_range_eq_selectivity(None, 10, 100, 100), 0.0);
+        assert_eq!(out_of_range_eq_selectivity(None, 10, 150, 100), 0.01);
+        assert_eq!(out_of_range_eq_selectivity(None, 1000, 101, 100), 0.001);
         assert_eq!(out_of_range_full_ndv(0.0, 0.0, 0.0, 0.0, 1.0, 0), 0.0);
         assert_eq!(out_of_range_full_ndv(10.0, 100.0, 90.0, 200.0, 2.0, 5), 5.0);
         assert_eq!(compare_type(ColType, PkType), -1);
