@@ -10,6 +10,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use tidb_execdetails::clientgo::AtomicExecDetails;
+use tidb_execdetails::tracing::util::SpanHandle;
 use tidb_runtime::KillCancel;
 
 use crate::option::KvExecCounterHook;
@@ -39,6 +40,8 @@ pub struct Context {
     exec_details: Option<Arc<AtomicExecDetails>>,
     /// `interceptor.WithRPCInterceptor(ctx, ...)` (Top SQL `KvExecCounter`).
     rpc_interceptor: Option<Arc<dyn KvExecCounterHook>>,
+    /// Active `TRACE` span handle (`opentracing.ContextWithSpan`, D14.3).
+    trace_span: Option<SpanHandle>,
 }
 
 impl fmt::Debug for Context {
@@ -53,6 +56,7 @@ impl fmt::Debug for Context {
             )
             .field("exec_details", &self.exec_details)
             .field("has_rpc_interceptor", &self.rpc_interceptor.is_some())
+            .field("has_trace_span", &self.trace_span.is_some())
             .finish()
     }
 }
@@ -67,62 +71,50 @@ impl Context {
     /// `context.WithValue(ctx, util.RequestSourceKey, source)`.
     // glue: Go context.WithValue for RequestSourceKey (M-GOCTX)
     pub fn with_request_source(&self, source: RequestSource) -> Context {
-        Context {
-            request_source: Some(source),
-            kill_cancel: self.kill_cancel.clone(),
-            validate_read_ts_for_tidb_snapshot: self.validate_read_ts_for_tidb_snapshot,
-            exec_details: self.exec_details.clone(),
-            rpc_interceptor: self.rpc_interceptor.clone(),
-        }
+        let mut next = self.clone();
+        next.request_source = Some(source);
+        next
     }
 
     /// Attaches a session-level [`KillCancel`] handle (Go `context.WithCancel`, M-GOCTX).
     // glue: N3 §3.3 session cancellation propagation into tidb-kv
     pub fn with_kill_cancel(&self, cancel: KillCancel) -> Context {
-        Context {
-            request_source: self.request_source.clone(),
-            kill_cancel: Some(cancel),
-            validate_read_ts_for_tidb_snapshot: self.validate_read_ts_for_tidb_snapshot,
-            exec_details: self.exec_details.clone(),
-            rpc_interceptor: self.rpc_interceptor.clone(),
-        }
+        let mut next = self.clone();
+        next.kill_cancel = Some(cancel);
+        next
     }
 
     /// `context.WithValue(ctx, oracles.ValidateReadTSForTidbSnapshot{}, struct{}{})`
     /// (M-GOCTX).
     // go-dep: github.com/tikv/client-go/v2/oracle/oracles.ValidateReadTSForTidbSnapshot L1 [M-GOCTX]
     pub fn with_validate_read_ts_for_tidb_snapshot(&self, enabled: bool) -> Context {
-        Context {
-            request_source: self.request_source.clone(),
-            kill_cancel: self.kill_cancel.clone(),
-            validate_read_ts_for_tidb_snapshot: enabled,
-            exec_details: self.exec_details.clone(),
-            rpc_interceptor: self.rpc_interceptor.clone(),
-        }
+        let mut next = self.clone();
+        next.validate_read_ts_for_tidb_snapshot = enabled;
+        next
     }
 
     /// `context.WithValue(ctx, util.ExecDetailsKey, details)` (M-GOCTX).
     // glue: Go context.WithValue for util.ExecDetailsKey (M-GOCTX)
     pub fn with_exec_details(&self, details: Arc<AtomicExecDetails>) -> Context {
-        Context {
-            request_source: self.request_source.clone(),
-            kill_cancel: self.kill_cancel.clone(),
-            validate_read_ts_for_tidb_snapshot: self.validate_read_ts_for_tidb_snapshot,
-            exec_details: Some(details),
-            rpc_interceptor: self.rpc_interceptor.clone(),
-        }
+        let mut next = self.clone();
+        next.exec_details = Some(details);
+        next
     }
 
     /// `interceptor.WithRPCInterceptor(ctx, hook)` (M-GOCTX).
     // glue: Go interceptor.WithRPCInterceptor for Top SQL KvExecCounter (M-GOCTX)
     pub fn with_rpc_interceptor(&self, interceptor: Option<Arc<dyn KvExecCounterHook>>) -> Context {
-        Context {
-            request_source: self.request_source.clone(),
-            kill_cancel: self.kill_cancel.clone(),
-            validate_read_ts_for_tidb_snapshot: self.validate_read_ts_for_tidb_snapshot,
-            exec_details: self.exec_details.clone(),
-            rpc_interceptor: interceptor,
-        }
+        let mut next = self.clone();
+        next.rpc_interceptor = interceptor;
+        next
+    }
+
+    /// `opentracing.ContextWithSpan(ctx, span)` (M-GOCTX, D14.3).
+    // glue: Go opentracing.ContextWithSpan for TRACE propagation into tidb-kv (M-GOCTX)
+    pub fn with_trace_span(&self, span: Option<SpanHandle>) -> Context {
+        let mut next = self.clone();
+        next.trace_span = span;
+        next
     }
 
     /// `ctx.Value(util.RequestSourceKey)`.
@@ -153,6 +145,12 @@ impl Context {
     // glue: Go interceptor.GetRPCInterceptor reader (M-GOCTX)
     pub fn rpc_interceptor(&self) -> Option<&Arc<dyn KvExecCounterHook>> {
         self.rpc_interceptor.as_ref()
+    }
+
+    /// `opentracing.SpanFromContext(ctx)` (M-GOCTX, D14.3).
+    // glue: Go opentracing.SpanFromContext reader (M-GOCTX)
+    pub fn trace_span(&self) -> Option<&SpanHandle> {
+        self.trace_span.as_ref()
     }
 }
 
