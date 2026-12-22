@@ -390,6 +390,15 @@ pub fn logger() -> &'static dyn StructuredLogger {
     }
 }
 
+/// Sets the level threshold of the pre-init fallback stdout logger and returns the previous level.
+///
+/// Only affects records emitted when `tidb_log::init_logger` has not registered a dedicated
+/// backend (for example, in unit/fuzz tests that intentionally trigger `terror::log`).
+// glue: fallback logger level override for tests and pre-init callers
+pub fn set_fallback_level(level: LogLevel) -> LogLevel {
+    LogLevel::from_u8(FALLBACK_LOGGER.level.swap(level as u8, Ordering::Relaxed))
+}
+
 /// Emit a structured log record through the active global logger.
 // glue: dispatch helper for log_*! macros
 pub fn emit(
@@ -490,7 +499,9 @@ impl StructuredLogger for FallbackStdoutLogger {
                 buf.push(b']');
             }
         }
-        if (record.level as u8) >= (LogLevel::Error as u8) {
+        if (record.level as u8) >= (LogLevel::Error as u8)
+            && !record.fields.iter().any(|f| f.key == "stack")
+        {
             let stack =
                 crate::errors::format_backtrace_string(&std::backtrace::Backtrace::force_capture());
             if !stack.is_empty() {
