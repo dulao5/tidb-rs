@@ -82,7 +82,17 @@ async fn select_impl(
         return Err(blocked("DEF.MPP", "distsql.Select with StoreType::TiFlash"));
     }
 
-    let ctx = with_sql_kv_exec_counter_interceptor(ctx, dctx.kv_exec_counter.as_ref());
+    let _select_region =
+        tidb_execdetails::tracing::util::start_region(ctx.trace_span(), "distsql.Select");
+    let ctx_with_span;
+    let ctx_ref = if let Some(span) = _select_region.span_cloned() {
+        ctx_with_span = ctx.with_trace_span(Some(span));
+        &ctx_with_span
+    } else {
+        ctx
+    };
+
+    let ctx = with_sql_kv_exec_counter_interceptor(ctx_ref, dctx.kv_exec_counter.as_ref());
     let enable_collect_execution_info = tidb_base::config::get_global_config()
         .instance
         .enable_collect_execution_info

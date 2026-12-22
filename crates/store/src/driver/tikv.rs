@@ -825,6 +825,26 @@ fn attach_snapshot_runtime_stats(
     }
 }
 
+// glue: D14.3 attach opt-in RpcTraceObserver to client-rust Snapshot, flushing spans on Drop
+fn attach_snapshot_rpc_trace_observer(
+    snap: &mut tikv_client::Snapshot,
+    trace_span: Option<&tidb_execdetails::tracing::util::SpanHandle>,
+) -> Option<Box<crate::trace_bridge::RpcTraceSpanCollector>> {
+    match trace_span {
+        Some(span) => {
+            let collector = Box::new(crate::trace_bridge::RpcTraceSpanCollector::new(
+                span.clone(),
+            ));
+            snap.set_rpc_trace_observer(Some(collector.observer()));
+            Some(collector)
+        }
+        None => {
+            snap.set_rpc_trace_observer(None);
+            None
+        }
+    }
+}
+
 /// Shared cancellation and local per-attempt `TiKVClientReadTimeout` wrapper around client-rust
 /// RPCs, preventing stalled regions from falling back to client-rust's 30s/60s defaults.
 ///
@@ -1096,11 +1116,13 @@ impl KVSnapshot {
                 o.runtime_stats.clone(),
             )
         };
+        let trace_span = ctx.trace_span().cloned();
         let scope = super::ExecDetailsScope::new(exec_details.as_ref());
         let fut = std::pin::pin!(async {
             let mut inner = self.inner.lock().await;
             let snap = self.client_snapshot(&mut inner, k);
             let _stats_guard = attach_snapshot_runtime_stats(snap, runtime_stats.as_ref());
+            let _trace_guard = attach_snapshot_rpc_trace_observer(snap, trace_span.as_ref());
             snap.get(k.to_vec()).await
         });
         let value = run_with_cancel_and_timeout(
@@ -1157,12 +1179,14 @@ impl KVSnapshot {
                 o.runtime_stats.clone(),
             )
         };
+        let trace_span = ctx.trace_span().cloned();
         let scope = super::ExecDetailsScope::new(exec_details.as_ref());
         let fut = std::pin::pin!(async {
             let first_key = keys.first().map_or(&[][..], Vec::as_slice);
             let mut inner = self.inner.lock().await;
             let snap = self.client_snapshot(&mut inner, first_key);
             let _stats_guard = attach_snapshot_runtime_stats(snap, runtime_stats.as_ref());
+            let _trace_guard = attach_snapshot_rpc_trace_observer(snap, trace_span.as_ref());
             snap.batch_get(keys.to_vec()).await
         });
         let pairs: Vec<tikv_client::KvPair> = run_with_cancel_and_timeout(
@@ -1259,10 +1283,18 @@ impl KVSnapshot {
 
         // Acquire the snapshot lock only long enough to construct the owned KVScanner (0 RPCs)
         // and drop the MutexGuard before running network RPCs.
+        let trace_collector = ctx.trace_span().map(|span| {
+            Box::new(crate::trace_bridge::RpcTraceSpanCollector::new(
+                span.clone(),
+            ))
+        });
         let scanner = {
             let mut inner = self.inner.lock().await;
-            self.client_snapshot_with_tag(&mut inner, rg_tag)
-                .scanner_with_options(range, scan_opts)
+            let snap = self.client_snapshot_with_tag(&mut inner, rg_tag);
+            snap.set_rpc_trace_observer(trace_collector.as_ref().map(|c| c.observer()));
+            let scanner = snap.scanner_with_options(range, scan_opts);
+            snap.set_rpc_trace_observer(None);
+            scanner
         };
 
         let mut stream = KVStreamScanner {
@@ -1272,6 +1304,7 @@ impl KVSnapshot {
             kill_cancel,
             killed: o.vars.killed,
             exec_details,
+            trace_collector,
             scanner: Some(scanner),
             current: None,
         };
@@ -1509,6 +1542,7 @@ pub struct KVStreamScanner {
     kill_cancel: Option<KillCancel>,
     killed: Option<Arc<AtomicU32>>,
     exec_details: Option<Arc<AtomicExecDetails>>,
+    trace_collector: Option<Box<crate::trace_bridge::RpcTraceSpanCollector>>,
     scanner: Option<KVScanner>,
     current: Option<(Key, Vec<u8>)>,
 }
@@ -1523,6 +1557,7 @@ impl KVStreamScanner {
             kill_cancel: None,
             killed: None,
             exec_details: None,
+            trace_collector: None,
             scanner: None,
             current: None,
         }
@@ -1661,6 +1696,9 @@ impl KVStreamScanner {
         self.current = None;
         if let Some(mut scanner) = self.scanner.take() {
             scanner.close();
+        }
+        if let Some(collector) = self.trace_collector.take() {
+            collector.flush();
         }
     }
 }

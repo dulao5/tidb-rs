@@ -345,6 +345,11 @@ pub trait ClientHelper: Send + Sync + 'static {
         _interceptor: Option<std::sync::Arc<dyn tidb_kv::option::KvExecCounterHook>>,
     ) {
     }
+
+    /// Attaches an active `TRACE` span handle (`distsql.Select`) so coprocessor RPCs emit
+    /// `regionRequest.SendReqCtx` / `rpcClient.SendRequest` / `tikv.*` child spans (D14.3).
+    // glue: D14.3 TRACE span propagation into CopSender
+    fn set_trace_span(&mut self, _span: Option<tidb_execdetails::tracing::util::SpanHandle>) {}
 }
 
 /// The `tikv.KVStore` methods copr calls besides the region cache.
