@@ -228,7 +228,7 @@ impl ParsedPromUrl {
 }
 
 /// Environment proxy configuration mirroring Go `golang.org/x/net/http/httpproxy.Config`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct ProxyConfig {
     http_proxy: String,
     https_proxy: String,
@@ -236,13 +236,54 @@ struct ProxyConfig {
     cgi: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl std::fmt::Debug for ProxyConfig {
+    // glue: redact proxy URLs that may embed userinfo credentials
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field(
+                "http_proxy",
+                if self.http_proxy.is_empty() {
+                    &""
+                } else {
+                    &"<redacted>"
+                },
+            )
+            .field(
+                "https_proxy",
+                if self.https_proxy.is_empty() {
+                    &""
+                } else {
+                    &"<redacted>"
+                },
+            )
+            .field("no_proxy", &self.no_proxy)
+            .field("cgi", &self.cgi)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct ProxyUrl {
     https: bool,
     connect_host: String,
     port: u16,
     /// Pre-encoded `"Basic <base64>"` value for `Proxy-Authorization` when userinfo is present.
     proxy_auth_header: Option<String>,
+}
+
+impl std::fmt::Debug for ProxyUrl {
+    // glue: redact Proxy-Authorization credential in Debug output
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyUrl")
+            .field("https", &self.https)
+            .field("connect_host", &self.connect_host)
+            .field("port", &self.port)
+            .field(
+                "proxy_auth_header",
+                &self.proxy_auth_header.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl ProxyConfig {
@@ -290,7 +331,7 @@ impl ProxyConfig {
         if host == "localhost" {
             return false;
         }
-        let target_ip = host.parse::<IpAddr>().ok();
+        let target_ip = host.parse::<IpAddr>().ok().map(canonicalize_ip);
         if let Some(ip) = target_ip
             && ip.is_loopback()
         {
@@ -328,10 +369,9 @@ impl ProxyConfig {
                 }
                 continue;
             }
-            if target_ip.is_some() {
-                continue;
-            }
-            // Domain match (Go httpproxy/proxy.go:261-273, 365-372):
+            // Domain match (Go httpproxy/proxy.go:197-202, 261-273, 365-372):
+            // Go runs `domainMatchers` even when `target_ip` is an IP address (so e.g.
+            // `NO_PROXY=0.2.3` bypasses `10.0.2.3`).
             // `foo.com` matches `foo.com` and `a.foo.com`;
             // `.foo.com` / `*.foo.com` matches `a.foo.com` only.
             let stripped = if phost.starts_with("*.") {
@@ -383,8 +423,19 @@ fn parse_proxy_url(raw: &str) -> Result<Option<ProxyUrl>, Error> {
         (true, s)
     } else if let Some(s) = strip_ascii_prefix(trimmed, "http://") {
         (false, s)
-    } else if trimmed.contains("://") {
-        return Err(errors::new(format!("unsupported proxy URL scheme {raw:?}")));
+    } else if let Some((raw_scheme, _)) = trimmed.split_once("://") {
+        // Validate RFC 3986 scheme syntax so malformed env strings containing userinfo/host
+        // before `://` are ignored silently and never echoed into client-visible SQL errors.
+        let valid_scheme = !raw_scheme.is_empty()
+            && raw_scheme.as_bytes()[0].is_ascii_alphabetic()
+            && raw_scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if !valid_scheme {
+            return Ok(None);
+        }
+        let scheme = raw_scheme.to_ascii_lowercase();
+        return Err(errors::new(format!("unsupported proxy scheme {scheme:?}")));
     } else {
         (false, trimmed)
     };
@@ -486,7 +537,15 @@ fn parse_cidr(entry: &str) -> Option<(IpAddr, u8)> {
     (prefix <= max_bits).then_some((ip, prefix))
 }
 
-// glue: test IP membership in IPv4/IPv6 CIDR
+// glue: canonicalize IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to IPv4, matching Go `net.IP` semantics
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+// glue: test IP membership in IPv4/IPv6 CIDR (matching Go `net.IPNet.Contains` for IPv4-mapped IPv6)
 fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix_len: u8) -> bool {
     match (ip, net) {
         (IpAddr::V4(a), IpAddr::V4(b)) => {
@@ -497,6 +556,9 @@ fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix_len: u8) -> bool {
                 (u32::from(a) & mask) == (u32::from(b) & mask)
             }
         }
+        (IpAddr::V6(a), IpAddr::V4(b)) => a
+            .to_ipv4_mapped()
+            .is_some_and(|a4| ip_in_cidr(IpAddr::V4(a4), IpAddr::V4(b), prefix_len)),
         (IpAddr::V6(a), IpAddr::V6(b)) => {
             if prefix_len == 0 {
                 true
@@ -505,17 +567,15 @@ fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix_len: u8) -> bool {
                 (u128::from(a) & mask) == (u128::from(b) & mask)
             }
         }
-        _ => false,
+        (IpAddr::V4(a), IpAddr::V6(b)) => {
+            ip_in_cidr(IpAddr::V6(a.to_ipv6_mapped()), IpAddr::V6(b), prefix_len)
+        }
     }
 }
 
 // glue: Go net.IP.Equal semantics (treats IPv4-mapped IPv6 ::ffff:a.b.c.d equal to a.b.c.d)
 fn ip_equal_canonical(a: IpAddr, b: IpAddr) -> bool {
-    let canon = |ip: IpAddr| match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    };
-    canon(a) == canon(b)
+    canonicalize_ip(a) == canonicalize_ip(b)
 }
 
 // glue: split NO_PROXY host[:port] entry matching Go net.SplitHostPort fallback
@@ -893,13 +953,19 @@ where
         .next()
         .unwrap_or("")
         .trim_end_matches('\r');
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok());
+    // Go `net/http/transport.go:1899-1906`: accept only HTTP 200 for CONNECT, and return
+    // the bare status reason phrase (or `"unknown status code"`) without proxy URL/credentials.
+    let mut parts = status_line.splitn(3, ' ');
+    let _proto = parts.next();
+    let status_code = parts.next().and_then(|s| s.parse::<u16>().ok());
+    let reason = parts.next();
     match status_code {
-        Some(200..=299) => Ok(()),
-        _ => Err(format!("proxyconnect tcp: {status_line}")),
+        Some(200) => Ok(()),
+        Some(_) => match reason {
+            Some(text) => Err(text.to_owned()),
+            None => Err("unknown status code".to_owned()),
+        },
+        None => Err("unknown status code".to_owned()),
     }
 }
 
@@ -1658,14 +1724,175 @@ mod tests {
         );
 
         // Malformed proxy URLs are ignored silently (Go `httpproxy.config.init()`), while
-        // unsupported explicit schemes return an error.
+        // unsupported explicit schemes return an error naming only the scheme.
         assert!(parse_proxy_url("http://bad host:8080").unwrap().is_none());
         assert!(
             parse_proxy_url("http://proxy.corp:notaport")
                 .unwrap()
                 .is_none()
         );
-        assert!(parse_proxy_url("ftp://proxy.corp:21").is_err());
+        assert!(
+            parse_proxy_url("alice:s3cret@bad://proxy.corp:8080")
+                .unwrap()
+                .is_none()
+        );
+        let ftp_err = parse_proxy_url("ftp://bob:pw@proxy.corp:21")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(ftp_err, r#"unsupported proxy scheme "ftp""#);
+        assert!(!ftp_err.contains("bob") && !ftp_err.contains("pw"));
+
+        // Manual Debug redacts credentials on both ProxyConfig and ProxyUrl.
+        let secret_cfg = ProxyConfig {
+            http_proxy: "http://alice:s3cret@proxy.corp:8080".to_owned(),
+            https_proxy: "https://bob:topsecret@proxy.corp:8443".to_owned(),
+            no_proxy: "10.0.0.0/8".to_owned(),
+            cgi: false,
+        };
+        let cfg_dbg = format!("{secret_cfg:?}");
+        assert!(
+            !cfg_dbg.contains("alice")
+                && !cfg_dbg.contains("s3cret")
+                && !cfg_dbg.contains("bob")
+                && !cfg_dbg.contains("topsecret"),
+            "ProxyConfig Debug must redact credentials: {cfg_dbg}"
+        );
+        let secret_proxy = parse_proxy_url("http://alice:s3cret@proxy.corp:8080")
+            .unwrap()
+            .unwrap();
+        let proxy_dbg = format!("{secret_proxy:?}");
+        assert!(
+            !proxy_dbg.contains("alice")
+                && !proxy_dbg.contains("s3cret")
+                && !proxy_dbg.contains("YWxpY2U6czNjcmV0"),
+            "ProxyUrl Debug must redact credentials: {proxy_dbg}"
+        );
+
+        // Go applies domain matchers to IP targets too (`NO_PROXY=0.2.3` matches `10.0.2.3`).
+        let ip_domain_cfg = ProxyConfig {
+            http_proxy: "http://proxy.corp:8080".to_owned(),
+            no_proxy: "0.2.3".to_owned(),
+            ..ProxyConfig::default()
+        };
+        assert!(
+            ip_domain_cfg
+                .proxy_for_url(&parse_http_base("http://10.0.2.3:9090").unwrap())
+                .unwrap()
+                .is_none(),
+            "NO_PROXY=0.2.3 must bypass 10.0.2.3 matching Go domainMatchers"
+        );
+
+        // IPv4-mapped IPv6 targets follow Go `net.IP` semantics (loopback & IPv4 CIDR).
+        let mapped_cfg = ProxyConfig {
+            http_proxy: "http://proxy.corp:8080".to_owned(),
+            no_proxy: "10.0.0.0/8".to_owned(),
+            ..ProxyConfig::default()
+        };
+        assert!(
+            mapped_cfg
+                .proxy_for_url(&parse_http_base("http://[::ffff:127.0.0.1]:9090").unwrap())
+                .unwrap()
+                .is_none(),
+            "::ffff:127.0.0.1 must bypass proxy as loopback"
+        );
+        assert!(
+            mapped_cfg
+                .proxy_for_url(&parse_http_base("http://[::ffff:10.1.2.3]:9090").unwrap())
+                .unwrap()
+                .is_none(),
+            "::ffff:10.1.2.3 must match IPv4 CIDR 10.0.0.0/8"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_range_unsupported_proxy_scheme_and_connect_errors_never_leak_credentials() {
+        let range = PromQueryRange {
+            start: gotime::unix(1_700_000_000, 0),
+            end: gotime::unix(1_700_000_060, 0),
+            step: Duration::from_secs(60),
+        };
+
+        // B1 regression: unsupported proxy schemes must report only the scheme, never userinfo/host.
+        for (proxy_env, expected_scheme, secret_user, secret_pass) in [
+            (
+                "socks5://alice:s3cret@127.0.0.1:1080",
+                "socks5",
+                "alice",
+                "s3cret",
+            ),
+            ("ftp://bob:pw@proxy.corp:21", "ftp", "bob", "pw"),
+        ] {
+            let cfg = ProxyConfig {
+                http_proxy: proxy_env.to_owned(),
+                ..ProxyConfig::default()
+            };
+            let err = query_range_with_options(
+                "http://10.1.2.3:9090",
+                "up",
+                &range,
+                Duration::from_secs(5),
+                None,
+                &cfg,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "Post \"http://10.1.2.3:9090/api/v1/query_range\": unsupported proxy scheme {expected_scheme:?}"
+                )
+            );
+            assert!(
+                !err.contains(secret_user) && !err.contains(secret_pass),
+                "error leaked proxy credentials: {err}"
+            );
+        }
+
+        // CONNECT non-200 (both 407 and non-200 2xx like 201) matches Go `net/http/transport.go:1899`:
+        // only 200 is accepted, and non-200 returns the bare status reason phrase without credentials.
+        for (status_line, expected_reason) in [
+            (
+                "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n",
+                "Proxy Authentication Required",
+            ),
+            ("HTTP/1.1 201 Created\r\n\r\n", "Created"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = format!("http://alice:s3cret@{}", listener.local_addr().unwrap());
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut hdr = Vec::new();
+                while !hdr.ends_with(b"\r\n\r\n") {
+                    hdr.push(sock.read_u8().await.unwrap());
+                }
+                let _ = sock.write_all(status_line.as_bytes()).await;
+            });
+            let cfg = ProxyConfig {
+                https_proxy: proxy_addr,
+                ..ProxyConfig::default()
+            };
+            let err = query_range_with_options(
+                "https://prom.test:9443",
+                "up",
+                &range,
+                Duration::from_secs(5),
+                None,
+                &cfg,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            srv.abort();
+            assert_eq!(
+                err,
+                format!("Post \"https://prom.test:9443/api/v1/query_range\": {expected_reason}")
+            );
+            assert!(
+                !err.contains("alice") && !err.contains("s3cret"),
+                "CONNECT error leaked proxy credentials: {err}"
+            );
+        }
     }
 
     #[tokio::test]
