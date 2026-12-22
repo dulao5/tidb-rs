@@ -1139,10 +1139,10 @@ EmptyStmt -> Option<Stmt>:
      { None }
   ;
 TraceStmt -> Stmt:
-    trace TraceableStmt { Stmt::Trace(Box::new(TraceStmt { stmt: $2, format: "row".to_owned(), trace_plan: false, trace_plan_target: String::new() })) }
-  | trace format eq stringLit TraceableStmt { Stmt::Trace(Box::new(TraceStmt { stmt: $5, format: tok_text($lexer, &$4), trace_plan: false, trace_plan_target: String::new() })) }
-  | trace plan TraceableStmt { Stmt::Trace(Box::new(TraceStmt { stmt: $3, format: String::new(), trace_plan: true, trace_plan_target: String::new() })) }
-  | trace plan target eq stringLit TraceableStmt { Stmt::Trace(Box::new(TraceStmt { stmt: $6, format: String::new(), trace_plan: true, trace_plan_target: tok_text($lexer, &$5) })) }
+    trace TraceableStmt { Stmt::Trace(Box::new(TraceStmt { stmt: $2.0, format: "row".to_owned(), trace_plan: false, trace_plan_target: String::new(), inner_start_offset: $2.1 })) }
+  | trace format eq stringLit TraceableStmt { Stmt::Trace(Box::new(TraceStmt { stmt: $5.0, format: tok_text($lexer, &$4), trace_plan: false, trace_plan_target: String::new(), inner_start_offset: $5.1 })) }
+  | trace plan TraceableStmt { Stmt::Trace(Box::new(TraceStmt { stmt: $3.0, format: String::new(), trace_plan: true, trace_plan_target: String::new(), inner_start_offset: $3.1 })) }
+  | trace plan target eq stringLit TraceableStmt { Stmt::Trace(Box::new(TraceStmt { stmt: $6.0, format: String::new(), trace_plan: true, trace_plan_target: tok_text($lexer, &$5), inner_start_offset: $6.1 })) }
   ;
 ExplainSym -> String:
     explain { tok_text($lexer, &$1) }
@@ -4149,23 +4149,23 @@ Statement -> Option<Stmt>:
   | OptimizeTableStmt { Some($1) }
   | CancelImportStmt { Some($1) }
   ;
-TraceableStmt -> Stmt:
-    DeleteFromStmt { $1 }
-  | UpdateStmt { $1 }
-  | InsertIntoStmt { $1 }
-  | ReplaceIntoStmt { $1 }
-  | SetOprStmt { $1 }
-  | SelectStmt { $1 }
-  | SelectStmtWithClause { $1 }
-  | SubSelect { subselect_to_stmt($1, $span) }
-  | LoadDataStmt { $1 }
-  | BeginTransactionStmt { $1 }
-  | CommitStmt { $1 }
-  | SavepointStmt { $1 }
-  | ReleaseSavepointStmt { $1 }
-  | RollbackStmt { $1 }
-  | SetStmt { $1 }
-  | AnalyzeTableStmt { $1 }
+TraceableStmt -> (Stmt, usize):
+    DeleteFromStmt { ($1, $span.start()) }
+  | UpdateStmt { ($1, $span.start()) }
+  | InsertIntoStmt { ($1, $span.start()) }
+  | ReplaceIntoStmt { ($1, $span.start()) }
+  | SetOprStmt { ($1, $span.start()) }
+  | SelectStmt { ($1, $span.start()) }
+  | SelectStmtWithClause { ($1, $span.start()) }
+  | SubSelect { (subselect_to_stmt($1, $span), $span.start()) }
+  | LoadDataStmt { ($1, $span.start()) }
+  | BeginTransactionStmt { ($1, $span.start()) }
+  | CommitStmt { ($1, $span.start()) }
+  | SavepointStmt { ($1, $span.start()) }
+  | ReleaseSavepointStmt { ($1, $span.start()) }
+  | RollbackStmt { ($1, $span.start()) }
+  | SetStmt { ($1, $span.start()) }
+  | AnalyzeTableStmt { ($1, $span.start()) }
   ;
 ExplainableStmt -> Stmt:
     DeleteFromStmt { $1 }
