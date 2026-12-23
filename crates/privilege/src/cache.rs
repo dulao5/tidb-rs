@@ -74,6 +74,11 @@ fn compare_user_record(x: &UserRecord, y: &UserRecord) -> Ordering {
     compare_base_record(&x.base, &y.base)
 }
 
+// go: compareGlobalPrivRecord L1
+fn compare_global_priv_record(x: &GlobalPrivRecord, y: &GlobalPrivRecord) -> Ordering {
+    compare_base_record(&x.base, &y.base)
+}
+
 // go: compareDBRecord L1
 fn compare_db_record(x: &DbRecord, y: &DbRecord) -> Ordering {
     compare_base_record(&x.base, &y.base).then_with(|| x.db.cmp(&y.db))
@@ -630,6 +635,7 @@ struct RawGlobalPrivJson {
 }
 
 impl Default for RawGlobalPrivJson {
+    // glue: Rust Default impl for mysql.global_priv.Priv JSON decoder
     fn default() -> Self {
         Self {
             ssl_type: SslType::None,
@@ -642,6 +648,7 @@ impl Default for RawGlobalPrivJson {
 }
 
 impl<'de> serde::Deserialize<'de> for RawGlobalPrivJson {
+    // glue: serde Deserialize impl matching Go json.Unmarshal for mysql.global_priv.Priv
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -651,10 +658,12 @@ impl<'de> serde::Deserialize<'de> for RawGlobalPrivJson {
         impl<'de> serde::de::Visitor<'de> for GlobalPrivVisitor {
             type Value = RawGlobalPrivJson;
 
+            // glue: serde Visitor::expecting for RawGlobalPrivJson
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str("a JSON object or null for mysql.global_priv.Priv")
             }
 
+            // glue: serde Visitor::visit_unit for JSON null in mysql.global_priv.Priv
             fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
             where
                 E: serde::de::Error,
@@ -662,6 +671,7 @@ impl<'de> serde::Deserialize<'de> for RawGlobalPrivJson {
                 Ok(RawGlobalPrivJson::default())
             }
 
+            // glue: serde Visitor::visit_map for case-insensitive mysql.global_priv.Priv keys
             fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
             where
                 A: serde::de::MapAccess<'de>,
@@ -1003,7 +1013,7 @@ impl Default for MySQLPrivilege {
 
 impl MySQLPrivilege {
     /// Creates an empty privilege cache.
-    // glue: constructor
+    // go: newMySQLPrivilege L1
     pub fn new() -> Self {
         Self::default()
     }
@@ -1236,7 +1246,7 @@ impl MySQLPrivilege {
             .entry(record.base.user.clone())
             .or_default();
         recs.push(record);
-        recs.sort_by(|x, y| compare_base_record(&x.base, &y.base));
+        recs.sort_by(compare_global_priv_record);
     }
 
     /// Sorts every privilege bucket using Go's host-specificity order (`SortUserTable`,
@@ -1247,7 +1257,7 @@ impl MySQLPrivilege {
             recs.sort_by(compare_user_record);
         }
         for recs in self.global_priv.values_mut() {
-            recs.sort_by(|x, y| compare_base_record(&x.base, &y.base));
+            recs.sort_by(compare_global_priv_record);
         }
         for recs in self.db.values_mut() {
             recs.sort_by(compare_db_record);

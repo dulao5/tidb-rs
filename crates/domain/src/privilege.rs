@@ -197,6 +197,7 @@ pub async fn batch_read_more_data<S: PrivilegeEventStream>(
 /// via `tidb-tablecodec`, so both full and user-list events atomically swap a full consistent
 /// snapshot into `handle`.
 // go: privReloadEvent L2 (direct Storage tablecodec snapshot swap instead of Update(userList) SQL query)
+// go: pkg/privilege/privileges/cache.go Handle.Update L2 (direct Storage tablecodec full snapshot swap instead of incremental SQL query)
 pub async fn priv_reload_event(
     store: &dyn Storage,
     handle: &Handle,
@@ -307,7 +308,7 @@ impl PrivilegeSync {
 
     /// Reloads all `mysql.*` privilege tables from TiKV at a fresh TSO and atomically swaps the
     /// [`Handle`] snapshot. On error, leaves the existing snapshot intact.
-    // glue: explicit on-demand privilege reload
+    // go: pkg/privilege/privileges/cache.go Handle.UpdateAll L2 (reloads full privilege snapshot from TiKV and atomically swaps Handle)
     pub async fn reload_now(&self) -> Result<(), Error> {
         self.inner
             .reload(&PrivilegeEvent {
@@ -756,7 +757,7 @@ pub async fn load_privileges_from_storage(store: &dyn Storage) -> Result<MySQLPr
 }
 
 /// Loads all `mysql.*` privilege tables from `store` under `policy` and `schema_lease`.
-// glue: tiered control-plane privilege snapshot loader over Storage
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.LoadAll L2 (loads all 8 mysql.* privilege tables + global_variables at a single TSO snapshot via tablecodec)
 pub async fn load_privileges_from_storage_with_policy(
     store: &dyn Storage,
     policy: &MetaReadPolicy,
@@ -1046,7 +1047,7 @@ pub(crate) fn decode_mysql_table_infos_hash_pairs(
 }
 
 /// Scans all record keys `t<table_id>_r...` of `table_id` at snapshot `ver`.
-// glue: streaming Storage snapshot range scan for mysql.* system tables
+// go: pkg/privilege/privileges/cache.go loadTable L2 (direct Storage snapshot range scan replacing SQL query)
 pub(crate) async fn scan_table_records(
     store: &dyn Storage,
     ver: Version,
@@ -1348,7 +1349,7 @@ fn decode_user_attributes(
 
 /// Converts a MySQL `SET` column string (e.g. `"Select,Insert,Update"`) into a [`PrivilegeType`]
 /// bitmask (Go: `decodeSetToPrivilege` in `pkg/privilege/privileges/cache.go`).
-// glue: decode MySQL SET privilege column string to bitmask
+// go: pkg/privilege/privileges/cache.go decodeSetToPrivilege L1
 pub fn decode_set_to_privilege(s: &str) -> PrivilegeType {
     if s.is_empty() {
         return PrivilegeType(0);
@@ -1400,7 +1401,8 @@ fn decode_max_user_connections(row: &HashMap<i64, Datum>, col_id: Option<i64>) -
 }
 
 /// Decodes scanned TiKV records of `mysql.user` into `out`.
-// glue: decode mysql.user tablecodec rows into MySQLPrivilege
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.LoadUserTable L2 (direct tablecodec snapshot decode of mysql.user rows)
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.decodeUserTableRow L2 (decodes mysql.user columns into UserRecord)
 pub fn decode_mysql_user(
     tbl: &TableInfo,
     records: &[(Vec<u8>, Vec<u8>)],
@@ -1523,7 +1525,8 @@ pub fn decode_mysql_global_variables(
 }
 
 /// Decodes scanned TiKV records of `mysql.global_priv` into `out` (Go `decodeGlobalPrivTableRow`).
-// glue: decode mysql.global_priv tablecodec rows into MySQLPrivilege
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.LoadGlobalPrivTable L2 (direct tablecodec snapshot decode of mysql.global_priv rows)
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.decodeGlobalPrivTableRow L2 (decodes mysql.global_priv JSON into GlobalPrivRecord)
 pub fn decode_mysql_global_priv(
     tbl: &TableInfo,
     records: &[(Vec<u8>, Vec<u8>)],
@@ -1581,7 +1584,8 @@ fn parse_global_priv_json(priv_data: &str, user: &str, host: &str) -> (GlobalPri
 }
 
 /// Decodes scanned TiKV records of `mysql.db` into `out`.
-// glue: decode mysql.db tablecodec rows into MySQLPrivilege
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.LoadDBTable L2 (direct tablecodec snapshot decode of mysql.db rows)
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.decodeDBTableRow L2 (decodes mysql.db columns into DbRecord)
 pub fn decode_mysql_db(
     tbl: &TableInfo,
     records: &[(Vec<u8>, Vec<u8>)],
@@ -1620,7 +1624,8 @@ pub fn decode_mysql_db(
 }
 
 /// Decodes scanned TiKV records of `mysql.tables_priv` into `out`.
-// glue: decode mysql.tables_priv tablecodec rows into MySQLPrivilege
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.LoadTablesPrivTable L2 (direct tablecodec snapshot decode of mysql.tables_priv rows)
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.decodeTablesPrivTableRow L2 (decodes mysql.tables_priv columns into TablesPrivRecord)
 pub fn decode_mysql_tables_priv(
     tbl: &TableInfo,
     records: &[(Vec<u8>, Vec<u8>)],
@@ -1654,7 +1659,8 @@ pub fn decode_mysql_tables_priv(
 }
 
 /// Decodes scanned TiKV records of `mysql.columns_priv` into `out`.
-// glue: decode mysql.columns_priv tablecodec rows into MySQLPrivilege
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.LoadColumnsPrivTable L2 (direct tablecodec snapshot decode of mysql.columns_priv rows)
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.decodeColumnsPrivTableRow L2 (decodes mysql.columns_priv columns into ColumnsPrivRecord)
 pub fn decode_mysql_columns_priv(
     tbl: &TableInfo,
     records: &[(Vec<u8>, Vec<u8>)],
@@ -1692,7 +1698,8 @@ pub fn decode_mysql_columns_priv(
 }
 
 /// Decodes scanned TiKV records of `mysql.global_grants` into `out`.
-// glue: decode mysql.global_grants tablecodec rows into MySQLPrivilege
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.LoadGlobalGrantsTable L2 (direct tablecodec snapshot decode of mysql.global_grants rows)
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.decodeGlobalGrantsTableRow L2 (decodes mysql.global_grants columns into DynamicPrivRecord)
 pub fn decode_mysql_global_grants(
     tbl: &TableInfo,
     records: &[(Vec<u8>, Vec<u8>)],
@@ -1719,7 +1726,8 @@ pub fn decode_mysql_global_grants(
 }
 
 /// Decodes scanned TiKV records of `mysql.default_roles` into `out`.
-// glue: decode mysql.default_roles tablecodec rows into MySQLPrivilege
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.LoadDefaultRoles L2 (direct tablecodec snapshot decode of mysql.default_roles rows)
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.decodeDefaultRoleTableRow L2 (decodes mysql.default_roles columns into DefaultRoleRecord)
 pub fn decode_mysql_default_roles(
     tbl: &TableInfo,
     records: &[(Vec<u8>, Vec<u8>)],
@@ -1746,7 +1754,8 @@ pub fn decode_mysql_default_roles(
 }
 
 /// Decodes scanned TiKV records of `mysql.role_edges` into `out`.
-// glue: decode mysql.role_edges tablecodec rows into MySQLPrivilege
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.LoadRoleGraph L2 (direct tablecodec snapshot decode of mysql.role_edges rows)
+// go: pkg/privilege/privileges/cache.go MySQLPrivilege.decodeRoleEdgesTable L2 (decodes mysql.role_edges columns into RoleGraph)
 pub fn decode_mysql_role_edges(
     tbl: &TableInfo,
     records: &[(Vec<u8>, Vec<u8>)],
