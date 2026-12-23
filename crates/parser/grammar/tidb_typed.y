@@ -5351,7 +5351,7 @@ QueryWatchTextOption -> Box<QueryWatchTextOption>:
   | sql textType ResourceGroupRunawayWatchOption to SimpleExpr { ph("QueryWatchTextOption#2", $span, vec![Box::new($3) as Item, Box::new($5) as Item]) }
   ;
 DropQueryWatchStmt -> Stmt:
-    query watch remove NUM { ph("DropQueryWatchStmt#0", $span, vec![Box::new($4) as Item]) }
+    query watch remove NUM { Stmt::DropQueryWatch(Box::new(DropQueryWatchStmt { int_value: $4 })) }
   ;
 %%
 #[allow(unused_imports)] use crate::ast::*;

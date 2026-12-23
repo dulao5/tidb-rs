@@ -1169,6 +1169,126 @@ fn register_all() {
     for kind in UNKNOWN_META_KINDS {
         UNKNOWN_METADATA.with_label_values(&[kind]);
     }
+    LazyLock::force(&RUNAWAY_CHECKER_COUNTER);
+    LazyLock::force(&RUNAWAY_SYNCER_DURATION_SYNC);
+    LazyLock::force(&RUNAWAY_SYNCER_INTERVAL_SYNC);
+    LazyLock::force(&RUNAWAY_SYNCER_CHECKPOINT_WATCH);
+    LazyLock::force(&RUNAWAY_SYNCER_CHECKPOINT_WATCH_DONE);
+    LazyLock::force(&RUNAWAY_SYNCER_OK);
+    LazyLock::force(&RUNAWAY_SYNCER_ERROR);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Resource group / runaway query metrics (`pkg/metrics/resource_group.go`).
+
+static RUNAWAY_CHECKER_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "server", "query_runaway_check"),
+        "Counter of query triggering runaway check.",
+        &["resource_group", "type", "action"],
+    )
+});
+
+static RUNAWAY_SYNCER_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "server", "runaway_syncer_duration_seconds"),
+        "Duration of runaway syncer read operations in seconds.",
+        exp_buckets(0.001, 2.0, 15),
+        &["type"],
+    )
+});
+
+static RUNAWAY_SYNCER_DURATION_SYNC: LazyLock<Histogram> =
+    LazyLock::new(|| RUNAWAY_SYNCER_DURATION.with_label_values(&["sync"]));
+
+static RUNAWAY_SYNCER_INTERVAL: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "server", "runaway_syncer_interval_seconds"),
+        "Interval between runaway syncer read operations in seconds.",
+        exp_buckets(0.1, 2.0, 12),
+        &["type"],
+    )
+});
+
+static RUNAWAY_SYNCER_INTERVAL_SYNC: LazyLock<Histogram> =
+    LazyLock::new(|| RUNAWAY_SYNCER_INTERVAL.with_label_values(&["sync"]));
+
+static RUNAWAY_SYNCER_CHECKPOINT: LazyLock<prometheus::GaugeVec> = LazyLock::new(|| {
+    register(
+        prometheus::GaugeVec::new(
+            Opts::new(
+                "runaway_syncer_checkpoint",
+                "Current lower-bound checkpoint of runaway syncer: Unix milliseconds of the next scan window for start_time (watch) or done_time (watch_done).",
+            )
+            .namespace("tidb")
+            .subsystem("server"),
+            &["type"],
+        )
+        .expect("valid metric"),
+    )
+});
+
+static RUNAWAY_SYNCER_CHECKPOINT_WATCH: LazyLock<Gauge> =
+    LazyLock::new(|| RUNAWAY_SYNCER_CHECKPOINT.with_label_values(&["watch"]));
+
+static RUNAWAY_SYNCER_CHECKPOINT_WATCH_DONE: LazyLock<Gauge> =
+    LazyLock::new(|| RUNAWAY_SYNCER_CHECKPOINT.with_label_values(&["watch_done"]));
+
+static RUNAWAY_SYNCER_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "server", "runaway_syncer_total"),
+        "Counter of runaway syncer operations.",
+        &["type", "result"],
+    )
+});
+
+static RUNAWAY_SYNCER_OK: LazyLock<IntCounter> =
+    LazyLock::new(|| RUNAWAY_SYNCER_COUNTER.with_label_values(&["sync", "ok"]));
+
+static RUNAWAY_SYNCER_ERROR: LazyLock<IntCounter> =
+    LazyLock::new(|| RUNAWAY_SYNCER_COUNTER.with_label_values(&["sync", "error"]));
+
+/// Pre-resolved counter handle for `tidb_server_query_runaway_check` (cached per resource group).
+pub use prometheus::IntCounter as RunawayCheckerCounter;
+
+/// Returns a pre-resolved `tidb_server_query_runaway_check{resource_group, type, action}` counter
+/// (Go `metrics.RunawayCheckerCounter.WithLabelValues(...)`).
+pub fn runaway_checker_counter(
+    resource_group: &str,
+    match_type: &str,
+    action: &str,
+) -> RunawayCheckerCounter {
+    RUNAWAY_CHECKER_COUNTER.with_label_values(&[resource_group, match_type, action])
+}
+
+/// Observes `tidb_server_runaway_syncer_duration_seconds{type="sync"}`.
+pub fn observe_runaway_syncer_duration(secs: f64) {
+    RUNAWAY_SYNCER_DURATION_SYNC.observe(secs);
+}
+
+/// Observes `tidb_server_runaway_syncer_interval_seconds{type="sync"}`.
+pub fn observe_runaway_syncer_interval(secs: f64) {
+    RUNAWAY_SYNCER_INTERVAL_SYNC.observe(secs);
+}
+
+/// Sets `tidb_server_runaway_syncer_checkpoint{type="watch"}` (Unix milliseconds, or `0.0`).
+pub fn set_runaway_syncer_checkpoint_watch(ms: f64) {
+    RUNAWAY_SYNCER_CHECKPOINT_WATCH.set(ms);
+}
+
+/// Sets `tidb_server_runaway_syncer_checkpoint{type="watch_done"}` (Unix milliseconds, or `0.0`).
+pub fn set_runaway_syncer_checkpoint_watch_done(ms: f64) {
+    RUNAWAY_SYNCER_CHECKPOINT_WATCH_DONE.set(ms);
+}
+
+/// Increments `tidb_server_runaway_syncer_total{type="sync", result="ok"}`.
+pub fn inc_runaway_syncer_ok() {
+    RUNAWAY_SYNCER_OK.inc();
+}
+
+/// Increments `tidb_server_runaway_syncer_total{type="sync", result="error"}`.
+pub fn inc_runaway_syncer_error() {
+    RUNAWAY_SYNCER_ERROR.inc();
 }
 
 // ---------------------------------------------------------------------------------------------

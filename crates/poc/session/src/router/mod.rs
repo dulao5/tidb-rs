@@ -1178,6 +1178,7 @@ impl Router {
             }
             ast::Stmt::Use(_) => Ok(()),
             ast::Stmt::SetResourceGroup(_) => Ok(()),
+            ast::Stmt::DropQueryWatch(_) => Ok(()),
             ast::Stmt::SetRole(_) => Ok(()),
             ast::Stmt::Set(set) => precheck::set_precheck(set, allow_params),
             ast::Stmt::Prepare(prep) => precheck::prepare_precheck(prep),

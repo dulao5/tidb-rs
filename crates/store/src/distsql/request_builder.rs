@@ -383,11 +383,8 @@ impl RequestBuilder {
     /// SetFromSessionVars sets the following fields for `kv.Request` from session variables:
     /// `Concurrency`, `IsolationLevel`, `NotFillCache`, `TaskID`, `Priority`, `ReplicaRead`,
     /// `ResourceGroupTagger`, `ResourceGroupName`, `Paging`, `RequestSource`, `StoreBatchSize`,
-    /// `StoreBusyThreshold`, `TiKVClientReadTimeout`.
-    ///
-    /// When `dctx.has_runaway_rule` is true, records `blocked("N10", ...)` so `build()`
-    /// fails explicitly rather than silently ignoring runaway rules (D07.3 spec §5).
-    // go: RequestBuilder.SetFromSessionVars L2 (has_runaway_rule sets blocked-by:N10)
+    /// `StoreBusyThreshold`, `RunawayChecker`, `TiKVClientReadTimeout`.
+    // go: RequestBuilder.SetFromSessionVars L1
     pub fn set_from_session_vars(&mut self, dctx: &DistSQLContext) -> &mut Self {
         let distsql_concurrency = dctx.dist_sql_concurrency;
         if self.request.concurrency == 0 {
@@ -423,12 +420,7 @@ impl RequestBuilder {
         self.request.store_batch_size = dctx.store_batch_size;
         self.request.resource_group_name = dctx.resource_group_name.clone();
         self.request.store_busy_threshold = dctx.load_based_replica_read_threshold;
-        if dctx.has_runaway_rule && self.err.is_none() {
-            self.err = Some(blocked(
-                "N10",
-                "resource group runaway rule enforcement in distsql",
-            ));
-        }
+        self.request.runaway_checker = dctx.runaway_checker.clone();
         self.request.tikv_client_read_timeout = dctx.tikv_client_read_timeout;
         self
     }

@@ -44,6 +44,10 @@ tidb-systable = { workspace = true }
 tidb-privilege = { workspace = true }
 # Control-plane BindInfoStore / BindInfoWriteTxn traits for D13.2 S4 (rank 11 < 12).
 tidb-store = { workspace = true }
+# ResourceGroupController and resource_manager protobuf types for D15.2 RunawayManager.
+tikv-client = { workspace = true }
+# RUDetails for RunawayChecker threshold checks (D15.2, rank 4 < 12).
+tidb-execdetails = { workspace = true }
 # Domain.m (Reload runs once at a time, held across the loads' awaits); the instance plan
 # cache's background loops (time, rt); InfoSyncer etcd & Prometheus HTTP helpers (net, io-util).
 tokio = { workspace = true, features = ["sync", "time", "rt", "net", "io-util"] }
@@ -81,7 +85,6 @@ protobuf = { workspace = true }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 tidb-memory = { workspace = true }
 tidb-runtime = { workspace = true }
-tikv-client = { workspace = true }
 tipb = { workspace = true }
 tokio = { workspace = true, features = ["sync", "macros", "net", "rt", "rt-multi-thread", "test-util", "time"] }
 

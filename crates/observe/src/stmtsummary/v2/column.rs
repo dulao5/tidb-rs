@@ -2,9 +2,7 @@
 //!
 //! 108-column value factory table for persistent statements summary v2 (`D14.3` Part 2, Slice V2-1).
 //!
-//! Uncollected N10 resource-unit columns delegate to `super::super::reader::uncollected_err` so
-//! the single `blocked-by:N10` boundary site is shared with v1 (zero additional ratchet stubs),
-//! while `AVG_TIDB_CPU_TIME` returns live TiDB CPU averages.
+//! All columns including `AVG_TIDB_CPU_TIME` and the 6 RU columns (wired in `D15.2`) are collected.
 
 // Constants keep their Go names (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
@@ -184,9 +182,8 @@ fn timestamp(info: &dyn ColumnInfo, t: &gotime::Time) -> GoValue {
 
 /// Builds the column factory vector for the requested upper-case column names.
 ///
-/// Uncollected N10 RU columns return `Err(blocked("N10", ...))` via the shared v1 boundary check;
-/// unknown column names panic identically to Go `makeColumnFactories`.
-// go: makeColumnFactories L2 (uncollected N10 RU columns return Err(blocked) before Open via shared reader::uncollected_err)
+/// Unknown column names panic identically to Go `makeColumnFactories`.
+// go: makeColumnFactories L1
 pub fn make_column_factories(columns: &[&str]) -> Result<Vec<ColumnFactory>, Error> {
     let mut factories = Vec::with_capacity(columns.len());
     for &col in columns {
@@ -662,23 +659,32 @@ mod tests {
         assert!(matches!(vals[78], GoValue::Int64(20))); // AVG_TIDB_CPU_TIME
         assert!(matches!(vals[79], GoValue::Int64(10_000))); // AVG_TIKV_CPU_TIME
 
-        // All 6 N10 RU columns must fail with blocked-by:N10 before Open.
-        for ru_col in [
+        // All 6 RU columns are collected after D15.2.
+        let ru_cols = [
             AvgRequestUnitRead,
             MaxRequestUnitRead,
             AvgRequestUnitWrite,
             MaxRequestUnitWrite,
             AvgQueuedRcTimeStr,
             MaxQueuedRcTimeStr,
-        ] {
-            let err = make_column_factories(&[ru_col]).unwrap_err();
-            assert!(
-                err.to_string().contains("N10"),
-                "expected N10 boundary for {ru_col}, got {err}"
-            );
-            // Verify lookup table still knows the column for future N10 enablement.
-            assert!(lookup_column_factory(ru_col).is_some());
-        }
+        ];
+        let ru_factories = make_column_factories(&ru_cols).unwrap();
+        let mut info_with_ru = generate_stmt_exec_info_for_test("digest_ru", &sc);
+        info_with_ru.ru_details = Some(tidb_execdetails::clientgo::RUDetails::new_with(
+            3.5,
+            1.25,
+            std::time::Duration::from_millis(4).as_nanos() as i64,
+        ));
+        let mut ru_rec = StmtRecord::new(&info_with_ru);
+        ru_rec.add(&info_with_ru);
+        let ru_view = ColumnRecordView::with_window(&ru_rec, 100, 200);
+        let ru_vals: Vec<GoValue> = ru_factories.iter().map(|f| f(&col_info, ru_view)).collect();
+        assert!(matches!(ru_vals[0], GoValue::Float64(v) if (v - 3.5).abs() < 1e-9));
+        assert!(matches!(ru_vals[1], GoValue::Float64(v) if (v - 3.5).abs() < 1e-9));
+        assert!(matches!(ru_vals[2], GoValue::Float64(v) if (v - 1.25).abs() < 1e-9));
+        assert!(matches!(ru_vals[3], GoValue::Float64(v) if (v - 1.25).abs() < 1e-9));
+        assert!(matches!(ru_vals[4], GoValue::Int64(4_000_000)));
+        assert!(matches!(ru_vals[5], GoValue::Int64(4_000_000)));
     }
 
     #[test]

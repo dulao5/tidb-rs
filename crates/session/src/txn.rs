@@ -193,6 +193,7 @@ impl LazyTxn {
             killed: self.killed.clone(),
             kill_cancel: self.kill_cancel.clone(),
             exec_details: None,
+            ru_details: None,
         }
     }
 

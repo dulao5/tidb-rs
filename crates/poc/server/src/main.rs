@@ -1146,8 +1146,13 @@ fn main() {
         }
         // `Domain::init_domain_sys_vars` (inside `Domain::start_cluster_on`) sets the process-wide
         // callback to `Domain`'s control-plane `TikvStore`; chain `data_store` behind it so both
-        // data-plane and control-plane `PdOracle`s track `tidb_low_resolution_tso_update_interval`.
-        if domain.is_some() {
+        // data-plane and control-plane `PdOracle`s track `tidb_low_resolution_tso_update_interval`,
+        // and share `Domain`'s PD-backed `ResourceGroupController` on `data_store` so user-query
+        // TiKV/Coprocessor RPCs account RU and apply `OverridePriority` (block D15.2).
+        if let Some(domain_ref) = domain.as_ref() {
+            if let Some(ctl) = domain_ref.resource_groups_controller() {
+                data_store.client().set_resource_group_controller(Some(ctl));
+            }
             install_low_resolution_tso_hook(std::sync::Arc::downgrade(&data_store));
             let tso_ms = tidb_sessionctx::variable::tidb_vars::LowResolutionTSOUpdateInterval
                 .load(std::sync::atomic::Ordering::SeqCst);
