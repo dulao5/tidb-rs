@@ -472,7 +472,7 @@ impl UserPrivileges {
     }
 
     /// Matches a user assigned `resource_group_name` in `mysql.user` (`UserPrivileges.MatchUserResourceGroupName`).
-    // go: UserPrivileges.MatchUserResourceGroupName L2 (scans cached mysql.user UserRecord.resource_group instead of RestrictedSQLExecutor)
+    // go: UserPrivileges.MatchUserResourceGroupName L2 (scans cached mysql.user UserRecord.resource_group in user order instead of RestrictedSQLExecutor LIMIT 1 in (Host, User) PK order; sole Go caller is DDL ddl/executor.go:6327, X)
     pub fn match_user_resource_group_name(&self, resource_group_name: &str) -> (String, bool) {
         match self
             .handle

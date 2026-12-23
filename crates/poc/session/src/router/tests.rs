@@ -67,6 +67,8 @@ struct FakePoc {
     warnings: Vec<tidb_base::contextutil::SQLWarn>,
     /// Optional error returned by `FakePoc::run` / `FakePoc::execute` for `SELECT` statements.
     select_err: Option<SqlError>,
+    /// Active roles synced back from the new stack after `SET ROLE`.
+    active_roles: Vec<tidb_parser::auth::RoleIdentity>,
 }
 
 fn col(name: &str) -> ColumnDef {
@@ -121,6 +123,9 @@ impl PocEngine for FakePoc {
         if collation_database.is_some() {
             self.values.collation_database = collation_database;
         }
+    }
+    fn set_active_roles_from_new(&mut self, roles: Vec<tidb_parser::auth::RoleIdentity>) {
+        self.active_roles = roles;
     }
     fn set_session_values_from_new(&mut self, changed: &[(String, String)]) -> Vec<String> {
         // Like the PoC: the connection charset and collation follow the new session; a
@@ -10157,4 +10162,199 @@ fn d065_s2_show_variables_honors_global_enable_noop_variables_off() {
         "expected 1 row when tidb_enable_noop_variables=ON, got: {on_rows:?}"
     );
     assert_eq!(on_rows[0][0].as_deref(), Some("query_cache_type"));
+}
+
+/// Regression test for #1496: `SET ROLE` (direct, text `EXECUTE`, binary `COM_STMT_EXECUTE`,
+/// and streaming query/execute paths) must sync `active_roles` back into the PoC engine so a
+/// subsequent PoC fallback SELECT checks privileges against the updated role list, while a
+/// failed `SET ROLE` (3530) leaves the PoC role list unchanged.
+#[test]
+fn set_role_syncs_active_roles_back_to_poc() {
+    use tidb_base::mysql::{PrivilegeType, SelectPriv};
+    use tidb_parser::auth::{RoleIdentity, UserIdentity};
+    use tidb_privilege::{
+        Handle as PrivHandle, MySQLPrivilege, TablesPrivRecord, UserPrivileges, UserRecord,
+    };
+
+    let mut mp = MySQLPrivilege::new();
+    mp.add_user(UserRecord::new("%", "u1", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "r1", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "r2", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "r_ungranted", PrivilegeType(0)));
+    mp.add_table_priv(TablesPrivRecord::new("r1", "%", "test", "t", SelectPriv));
+    mp.add_table_priv(TablesPrivRecord::new("r2", "%", "test", "t2", SelectPriv));
+    mp.add_role_edge("r1", "%", "u1", "%");
+    mp.add_role_edge("r2", "%", "u1", "%");
+    mp.add_default_role("u1", "%", "r1", "%");
+    mp.sort_all();
+
+    let priv_handle = Arc::new(PrivHandle::new(mp));
+    let pm = Arc::new(UserPrivileges::new("u1", "%", Arc::clone(&priv_handle)));
+
+    let role = |name: &str| RoleIdentity {
+        username: name.to_owned(),
+        hostname: "%".to_owned(),
+    };
+    let r1 = role("r1");
+    let r2 = role("r2");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    p.active_roles = vec![r1.clone()];
+    let mut r = real(NewStackMode::Fallback, &p);
+    {
+        let sess = r.new_stack_mut().session_mut();
+        sess.set_privilege_manager(Some(Arc::clone(&pm) as tidb_privilege::PrivilegeManagerRef));
+        sess.vars_mut().user = Some(UserIdentity {
+            username: "u1".to_owned(),
+            hostname: "127.0.0.1".to_owned(),
+            current_user: false,
+            auth_username: "u1".to_owned(),
+            auth_hostname: "%".to_owned(),
+            auth_plugin: String::new(),
+        });
+        sess.vars_mut().active_roles = vec![r1.clone()];
+    }
+
+    let db = tidb_meta::model::DbInfo {
+        id: 1,
+        name: tidb_meta::model::CIStr {
+            o: "test".to_owned(),
+            l: "test".to_owned(),
+        },
+        state: tidb_meta::model::SchemaState::Public,
+        ..Default::default()
+    };
+    let make_tbl = |id: i64, name: &str| tidb_meta::model::TableInfo {
+        id,
+        name: tidb_meta::model::CIStr {
+            o: name.to_owned(),
+            l: name.to_owned(),
+        },
+        columns: vec![tidb_meta::model::ColumnInfo {
+            id: 1,
+            name: tidb_meta::model::CIStr {
+                o: "id".to_owned(),
+                l: "id".to_owned(),
+            },
+            offset: 0,
+            field_type: tidb_meta::model::FieldType {
+                tp: 3,
+                flag: 1,
+                ..Default::default()
+            },
+            state: tidb_meta::model::SchemaState::Public,
+            ..Default::default()
+        }],
+        pk_is_handle: true,
+        state: tidb_meta::model::SchemaState::Public,
+        ..Default::default()
+    };
+    let is = tidb_meta::InfoSchema::new(1, vec![(db, vec![make_tbl(10, "t"), make_tbl(11, "t2")])]);
+    let sel_t = match tidb_sql::parse_and_lower("SELECT id FROM test.t")
+        .unwrap()
+        .stmt
+    {
+        tidb_sql::Statement::Select(s) => s,
+        other => panic!("expected Select, got {other:?}"),
+    };
+    let sel_t2 = match tidb_sql::parse_and_lower("SELECT id FROM test.t2")
+        .unwrap()
+        .stmt
+    {
+        tidb_sql::Statement::Select(s) => s,
+        other => panic!("expected Select, got {other:?}"),
+    };
+    let poc_can_select =
+        |poc_roles: &[RoleIdentity], sel: &tidb_sql::ir::Select| -> Result<(), u16> {
+            crate::privilege::check_poc_select_privilege(
+                pm.as_ref(),
+                poc_roles,
+                "u1",
+                "%",
+                Some("test"),
+                sel,
+                &is,
+            )
+            .map_err(|e| e.code)
+        };
+
+    // Baseline: default role r1 grants SELECT on test.t, not test.t2.
+    assert_eq!(poc_can_select(&p.active_roles, &sel_t), Ok(()));
+    assert_eq!(poc_can_select(&p.active_roles, &sel_t2), Err(1142));
+
+    // 1. Direct SET ROLE NONE -> PoC loses r1 and denies SELECT on test.t.
+    rt.block_on(r.query(&mut p, "SET ROLE NONE")).unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert!(p.active_roles.is_empty());
+    assert_eq!(poc_can_select(&p.active_roles, &sel_t), Err(1142));
+    assert_eq!(poc_can_select(&p.active_roles, &sel_t2), Err(1142));
+
+    // Direct SET ROLE r2 -> PoC gains r2 (t2 allowed, t denied).
+    rt.block_on(r.query(&mut p, "SET ROLE r2")).unwrap();
+    assert_eq!(p.active_roles, vec![r2.clone()]);
+    assert_eq!(poc_can_select(&p.active_roles, &sel_t), Err(1142));
+    assert_eq!(poc_can_select(&p.active_roles, &sel_t2), Ok(()));
+
+    // Failed SET ROLE (ungranted role -> 3530) must leave PoC active_roles unchanged.
+    let err = rt
+        .block_on(r.query(&mut p, "SET ROLE r_ungranted"))
+        .unwrap_err();
+    assert_eq!(err.code, 3530);
+    assert_eq!(p.active_roles, vec![r2.clone()]);
+    assert_eq!(poc_can_select(&p.active_roles, &sel_t2), Ok(()));
+
+    // 2. Text PREPARE / EXECUTE of SET ROLE.
+    rt.block_on(r.query(&mut p, "PREPARE sr_none FROM 'SET ROLE NONE'"))
+        .unwrap();
+    rt.block_on(r.query(&mut p, "EXECUTE sr_none")).unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert!(p.active_roles.is_empty());
+    assert_eq!(poc_can_select(&p.active_roles, &sel_t2), Err(1142));
+
+    rt.block_on(r.query(&mut p, "PREPARE sr_all FROM 'SET ROLE ALL'"))
+        .unwrap();
+    rt.block_on(r.query(&mut p, "EXECUTE sr_all")).unwrap();
+    assert_eq!(p.active_roles, vec![r1.clone(), r2.clone()]);
+    assert_eq!(poc_can_select(&p.active_roles, &sel_t), Ok(()));
+    assert_eq!(poc_can_select(&p.active_roles, &sel_t2), Ok(()));
+
+    // 3. Binary COM_STMT_PREPARE / COM_STMT_EXECUTE of SET ROLE.
+    rt.block_on(r.prepare(&mut p, 1, "SET ROLE DEFAULT"))
+        .unwrap();
+    rt.block_on(r.execute(&mut p, 1, vec![])).unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert_eq!(p.active_roles, vec![r1.clone()]);
+    assert_eq!(poc_can_select(&p.active_roles, &sel_t), Ok(()));
+    assert_eq!(poc_can_select(&p.active_roles, &sel_t2), Err(1142));
+
+    rt.block_on(r.prepare(&mut p, 2, "SET ROLE NONE")).unwrap();
+    rt.block_on(r.execute(&mut p, 2, vec![])).unwrap();
+    assert!(p.active_roles.is_empty());
+    assert_eq!(poc_can_select(&p.active_roles, &sel_t), Err(1142));
+
+    // 4. Streaming query & prepared execute paths.
+    let raw_sql = "SET ROLE r2";
+    let q = tidb_server::driver::QueryStmt {
+        node: Box::new(parse(raw_sql)),
+        raw_sql: raw_sql.to_owned(),
+        orig_bytes: raw_sql.as_bytes().to_vec(),
+        client_enc: tidb_parser::gocharset::encoding::Encoding::UTF8,
+    };
+    let outcome =
+        rt.block_on(r.try_query_streaming(&mut p, q, None, Duration::ZERO, Duration::ZERO));
+    assert!(matches!(outcome, StreamingOutcome::Ok));
+    assert_eq!(p.active_roles, vec![r2.clone()]);
+    assert_eq!(poc_can_select(&p.active_roles, &sel_t2), Ok(()));
+
+    let exec_outcome = rt.block_on(r.try_execute_prepared_streaming(&mut p, 2, &[]));
+    assert!(matches!(exec_outcome, StreamingOutcome::Ok));
+    assert!(p.active_roles.is_empty());
+    assert_eq!(poc_can_select(&p.active_roles, &sel_t2), Err(1142));
 }
