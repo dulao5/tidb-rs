@@ -26,7 +26,7 @@ use tidb_statistics::handle::cache::StatsTableRowCache;
 use crate::coprocessor::InfoSchemaProvider;
 
 use super::util::{
-    CONTENT_TYPE_JSON, HttpRequest, HttpResponse, form_get, indent_go_json_1, parse_form_params,
+    CONTENT_TYPE_JSON, HttpRequest, HttpResponse, form_get, indent_go_json_1, parse_form_values,
     write_data, write_data_compact_json, write_error,
 };
 
@@ -98,7 +98,7 @@ impl SchemaHandler {
             Err(err) => return write_error(&err.to_string()),
         };
 
-        let form = parse_form_params(req.query, req.content_type, req.body).unwrap_or_default();
+        let form = parse_form_values(req.query, req.content_type, req.body);
 
         if let Some(db_name) = db_name {
             let c_db_name = CIStr::new(db_name);
@@ -484,7 +484,14 @@ pub async fn get_schema_tables_storage_info(
     let mut target_pairs: Vec<(CIStr, Arc<TableInfo>)> = Vec::new();
     let dbs: Vec<Arc<DBInfo>> = match db_filter {
         Some(db) => schema.schema_by_name(db).into_iter().collect(),
-        None => schema.all_schemas(),
+        None => {
+            // Match Go `InfoSchemaBaseExtractor.ListSchemas`
+            // (`pkg/planner/core/memtable_infoschema_extractor.go:120-124`):
+            // sort all schemas ascending by lowercase schema name.
+            let mut all = schema.all_schemas();
+            all.sort_by(|a, b| a.name.l.cmp(&b.name.l));
+            all
+        }
     };
 
     for db in dbs {
@@ -641,9 +648,32 @@ mod tests {
             ..Default::default()
         };
 
+        let mut a_db = DBInfo {
+            id: 3,
+            name: CIStr::new("AlphaDB"),
+            state: StatePublic,
+            ..Default::default()
+        };
+        a_db.deprecated.tables = Some(vec![Arc::new(TableInfo {
+            id: 30,
+            dbid: 3,
+            name: CIStr::new("ta"),
+            state: StatePublic,
+            pk_is_handle: true,
+            columns: Some(vec![Arc::new(ColumnInfo {
+                id: 1,
+                name: CIStr::new("id"),
+                offset: 0,
+                field_type: new_field_type(mysql::TypeLonglong),
+                state: StatePublic,
+                ..Default::default()
+            })]),
+            ..Default::default()
+        })]);
+
         let mut builder = new_builder(None, None, new_data());
         let _ = builder
-            .init_with_db_infos(vec![db, empty_db], Vec::new(), Vec::new(), 77)
+            .init_with_db_infos(vec![db, empty_db, a_db], Vec::new(), Vec::new(), 77)
             .await;
         Arc::new(builder.build(u64::MAX).await)
     }
@@ -759,5 +789,58 @@ mod tests {
         assert_eq!(ss_one_v["table_schema"], "test");
         assert_eq!(ss_one_v["table_name"], "v1");
         assert_eq!(ss_one_v["table_rows"], 0);
+
+        // 8. B1: GET /schema_storage (no db) sorts schemas ascending by lowercase name (Go ListSchemas).
+        let ss_all = ss.serve_http(None, None).await;
+        assert_eq!(ss_all.status, 200);
+        let ss_all_v: serde_json::Value = serde_json::from_slice(&ss_all.body).unwrap();
+        let mut seen_schemas: Vec<String> = Vec::new();
+        for row in ss_all_v.as_array().unwrap() {
+            let s = row["table_schema"].as_str().unwrap().to_owned();
+            if seen_schemas.last() != Some(&s) {
+                seen_schemas.push(s);
+            }
+        }
+        let lower_schemas: Vec<String> = seen_schemas
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let mut sorted_lower = lower_schemas.clone();
+        sorted_lower.sort();
+        assert_eq!(
+            lower_schemas, sorted_lower,
+            "/schema_storage must emit schemas in ascending lowercase order: {seen_schemas:?}"
+        );
+        assert_eq!(seen_schemas.first().map(String::as_str), Some("AlphaDB"));
+        assert_eq!(seen_schemas.last().map(String::as_str), Some("test"));
+
+        // 9. B2: information_schema and metrics_schema virtual tables serialize `"index_info": null`.
+        for (vdb, vtbl) in [
+            ("information_schema", "tables"),
+            ("metrics_schema", "tidb_query_duration"),
+        ] {
+            let vresp = sh
+                .serve_http(
+                    Some(vdb),
+                    Some(vtbl),
+                    &req(&format!("/schema/{vdb}/{vtbl}"), None),
+                )
+                .await;
+            assert_eq!(vresp.status, 200, "{vdb}.{vtbl}: {}", vresp.body_str());
+            let vv: serde_json::Value = serde_json::from_slice(&vresp.body).unwrap();
+            assert!(
+                vv["index_info"].is_null(),
+                "{vdb}.{vtbl} must serialize index_info as null, got {}",
+                vv["index_info"]
+            );
+        }
+
+        // 10. Malformed sibling query param does not drop valid `table_id`.
+        let partial_q = sh
+            .serve_http(None, None, &req("/schema", Some("table_id=2&x=%zz")))
+            .await;
+        assert_eq!(partial_q.status, 200);
+        let partial_v: serde_json::Value = serde_json::from_slice(&partial_q.body).unwrap();
+        assert_eq!(partial_v["id"], 2);
     }
 }

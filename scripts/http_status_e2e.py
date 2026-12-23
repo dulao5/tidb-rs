@@ -983,6 +983,14 @@ def run_s1b(
         ids_csv = ",".join(str(x) for x in tids[:2])
         errs.extend(run_diff_case(go_url, rs_url, f"S1b GET /schema?table_ids={ids_csv}", "GET", f"/schema?table_ids={ids_csv}"))
 
+    # 3b. System memory tables (`information_schema` and `metrics_schema`) must serialize
+    #     `"index_info": null` (matching Go `buildTableMeta`), not `[]`.
+    for label, path in (
+        ("S1b GET /schema/information_schema/tables", "/schema/information_schema/tables"),
+        ("S1b GET /schema/metrics_schema/tidb_query_duration", "/schema/metrics_schema/tidb_query_duration"),
+    ):
+        errs.extend(run_diff_case(go_url, rs_url, label, "GET", path))
+
     # 4. Schema & db-table error paths byte-for-byte
     for label, path in (
         ("S1b /schema/nosuch_db", "/schema/nosuch_db_s1b"),
@@ -1005,25 +1013,44 @@ def run_s1b(
     #   the preceding table's stale `chunk.Column.elemBuf` in multi-row responses (`docs/compatibility.md`);
     #   assert RS reports all-zero storage metrics for `view` while matching Go byte-for-byte on
     #   single-view `GET /schema_storage/{db}/{view}` and all non-view tables.
+    mem_schemas = {"INFORMATION_SCHEMA", "METRICS_SCHEMA", "PERFORMANCE_SCHEMA"}
+
     def _filter_storage_rows(raw: bytes, *, skip_views: set[tuple[str, str]], keep_keys: set[tuple[str, str]] | None = None) -> bytes:
         rows = json.loads(raw)
-        out = []
+        # Preserve exact schema order returned by the server (Go sorts schemas ascending by
+        # lowercase name via `InfoSchemaBaseExtractor.ListSchemas`). Only sort table names
+        # within contiguous memory-schema runs where Go's map iteration order is nondeterministic.
+        runs: list[tuple[str, list[dict]]] = []
         for r in rows:
-            key = (r.get("table_schema", ""), r.get("table_name", ""))
+            schema_name = r.get("table_schema", "")
+            key = (schema_name, r.get("table_name", ""))
             if key in skip_views:
                 continue
             if keep_keys is not None and key not in keep_keys:
                 continue
-            out.append(r)
-        out.sort(key=lambda x: (x.get("table_schema", ""), x.get("table_name", "")))
+            if runs and runs[-1][0] == schema_name:
+                runs[-1][1].append(r)
+            else:
+                runs.append((schema_name, [r]))
+        out: list[dict] = []
+        for schema_name, group in runs:
+            if schema_name in mem_schemas:
+                group.sort(key=lambda x: x.get("table_name", ""))
+            out.extend(group)
         return json.dumps(out, indent=1, ensure_ascii=False).encode("utf-8")
 
     skip_views: set[tuple[str, str]] = {(db, view)} if view else set()
     go_all_st = send_http(go_url, "GET", "/schema_storage")
     rs_all_st = send_http(rs_url, "GET", "/schema_storage")
     if go_all_st.status == 200 and rs_all_st.status == 200:
-        go_keys = {(r["table_schema"], r["table_name"]) for r in json.loads(go_all_st.body)}
-        rs_keys = {(r["table_schema"], r["table_name"]) for r in json.loads(rs_all_st.body)}
+        go_rows = json.loads(go_all_st.body)
+        rs_rows = json.loads(rs_all_st.body)
+        go_schema_order = list(dict.fromkeys(r["table_schema"] for r in go_rows))
+        rs_schema_order = list(dict.fromkeys(r["table_schema"] for r in rs_rows))
+        if go_schema_order != rs_schema_order:
+            errs.append(f"[S1b GET /schema_storage] schema order mismatch: go={go_schema_order} rs={rs_schema_order}")
+        go_keys = {(r["table_schema"], r["table_name"]) for r in go_rows}
+        rs_keys = {(r["table_schema"], r["table_name"]) for r in rs_rows}
         extra_rs = sorted(rs_keys - go_keys)
         non_is_missing = sorted(k for k in (go_keys - rs_keys) if k[0] != "INFORMATION_SCHEMA")
         if extra_rs:
@@ -1035,7 +1062,7 @@ def run_s1b(
             run_diff_case(
                 go_url,
                 rs_url,
-                "S1b GET /schema_storage (common non-view tables)",
+                "S1b GET /schema_storage (common non-view tables, exact schema order)",
                 "GET",
                 "/schema_storage",
                 normalizer=lambda b: _filter_storage_rows(b, skip_views=skip_views, keep_keys=common_keys),

@@ -13,7 +13,7 @@ use tidb_kv::txn_scope_var::GlobalTxnScope;
 use tidb_model::Job;
 
 use super::util::{
-    HttpRequest, HttpResponse, form_get, parse_form_params, write_data_compact_json, write_error,
+    HttpRequest, HttpResponse, form_get, parse_form_values, write_data_compact_json, write_error,
 };
 
 /// Go `ddl.DefNumGetDDLHistoryJobs` (`pkg/ddl/ddl_history.go:43`).
@@ -48,7 +48,7 @@ impl DDLHistoryJobHandler {
     /// Go `DDLHistoryJobHandler.ServeHTTP` (`pkg/server/handler/tikvhandler/tikv_handler.go:1086-1122`).
     // go: DDLHistoryJobHandler.ServeHTTP L1
     pub async fn serve_http(&self, req: &HttpRequest<'_>) -> HttpResponse {
-        let form = parse_form_params(req.query, req.content_type, req.body).unwrap_or_default();
+        let form = parse_form_values(req.query, req.content_type, req.body);
         let mut job_id: i64 = 0;
         let mut limit_id: i64 = 0;
 
@@ -351,5 +351,20 @@ mod tests {
             r_job_no_limit.body_str(),
             "when 'start_job_id' is specified, it must work with a 'limit'"
         );
+
+        // 4. Malformed sibling query param does not drop valid `start_job_id`/`limit`.
+        let page_bad_sibling = h
+            .serve_http(&req(Some("start_job_id=20&limit=1&x=%zz")))
+            .await;
+        assert_eq!(
+            page_bad_sibling.status,
+            200,
+            "{}",
+            page_bad_sibling.body_str()
+        );
+        let page_bad_arr: serde_json::Value =
+            serde_json::from_slice(&page_bad_sibling.body).unwrap();
+        assert_eq!(page_bad_arr.as_array().unwrap().len(), 1);
+        assert_eq!(page_bad_arr[0]["id"], 20);
     }
 }

@@ -222,73 +222,58 @@ async fn dispatch_inner(req: &HttpRequest<'_>, ctx: &HttpStatusContext) -> HttpR
             .await;
     }
 
+    // Decode the request path once (matching Go `net/http` populating `r.URL.Path` before
+    // `gorilla/mux` routes against it). Non-clean decoded paths (e.g. `..%2F`) were already
+    // redirected in step 1 above.
+    let decoded_path = util::percent_decode_path_segment(path);
+
     // 3b. Parameterized routes in S2a: `/tables/{colID}/{colTp}/{colFlag}/{colLen}` (`ValueHandler`).
-    if let Some(rest) = path.strip_prefix("/tables/") {
+    if let Some(decoded) = decoded_path.as_deref()
+        && let Some(rest) = decoded.strip_prefix("/tables/")
+    {
         let parts: Vec<&str> = rest.split('/').collect();
         if parts.len() == 4 && parts.iter().all(|p| !p.is_empty()) {
-            let decoded: Option<Vec<String>> = parts
-                .iter()
-                .map(|p| util::percent_decode_path_segment(p))
-                .collect();
-            if let Some(segs) = decoded
-                && segs.iter().all(|s| !s.is_empty() && !s.contains('/'))
-            {
-                return value::handle_value(&segs[0], &segs[1], &segs[2], &segs[3], req.query);
-            }
+            return value::handle_value(parts[0], parts[1], parts[2], parts[3], req.query);
         }
     }
 
     // 3c. Parameterized routes in S1b (`/schema/{db}[/{table}]`, `/schema_storage/{db}[/{table}]`, `/db-table/{tableID}`).
-    if let Some(rest) = path.strip_prefix("/schema/") {
+    if let Some(decoded) = decoded_path.as_deref()
+        && let Some(rest) = decoded.strip_prefix("/schema/")
+    {
         let parts: Vec<&str> = rest.split('/').collect();
         if (parts.len() == 1 || parts.len() == 2) && parts.iter().all(|p| !p.is_empty()) {
-            let decoded: Option<Vec<String>> = parts
-                .iter()
-                .map(|p| util::percent_decode_path_segment(p))
-                .collect();
-            if let Some(segs) = decoded
-                && segs.iter().all(|s| !s.is_empty() && !s.contains('/'))
-            {
-                let db = segs[0].as_str();
-                let tbl = segs.get(1).map(String::as_str);
-                return schema::new_schema_handler(ctx.info_schema_fn.clone())
-                    .serve_http(Some(db), tbl, req)
-                    .await;
-            }
-        }
-    }
-
-    if let Some(rest) = path.strip_prefix("/schema_storage/") {
-        let parts: Vec<&str> = rest.split('/').collect();
-        if (parts.len() == 1 || parts.len() == 2) && parts.iter().all(|p| !p.is_empty()) {
-            let decoded: Option<Vec<String>> = parts
-                .iter()
-                .map(|p| util::percent_decode_path_segment(p))
-                .collect();
-            if let Some(segs) = decoded
-                && segs.iter().all(|s| !s.is_empty() && !s.contains('/'))
-            {
-                let db = segs[0].as_str();
-                let tbl = segs.get(1).map(String::as_str);
-                return schema::new_schema_storage_handler(
-                    ctx.info_schema_fn.clone(),
-                    ctx.stats_handle.clone(),
-                )
-                .serve_http(Some(db), tbl)
+            let db = parts[0];
+            let tbl = parts.get(1).copied();
+            return schema::new_schema_handler(ctx.info_schema_fn.clone())
+                .serve_http(Some(db), tbl, req)
                 .await;
-            }
         }
     }
 
-    if let Some(raw_tid) = path.strip_prefix("/db-table/")
-        && !raw_tid.is_empty()
-        && !raw_tid.contains('/')
-        && let Some(tid) = util::percent_decode_path_segment(raw_tid)
+    if let Some(decoded) = decoded_path.as_deref()
+        && let Some(rest) = decoded.strip_prefix("/schema_storage/")
+    {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if (parts.len() == 1 || parts.len() == 2) && parts.iter().all(|p| !p.is_empty()) {
+            let db = parts[0];
+            let tbl = parts.get(1).copied();
+            return schema::new_schema_storage_handler(
+                ctx.info_schema_fn.clone(),
+                ctx.stats_handle.clone(),
+            )
+            .serve_http(Some(db), tbl)
+            .await;
+        }
+    }
+
+    if let Some(decoded) = decoded_path.as_deref()
+        && let Some(tid) = decoded.strip_prefix("/db-table/")
         && !tid.is_empty()
         && !tid.contains('/')
     {
         return schema::new_db_table_handler(ctx.info_schema_fn.clone())
-            .serve_http(&tid)
+            .serve_http(tid)
             .await;
     }
 
