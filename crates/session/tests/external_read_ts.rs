@@ -2363,3 +2363,101 @@ async fn d054_stale_txn_tx_read_ts_read_staleness_and_external_ts_read_old_schem
     *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() = prev_ext;
     ext_res.unwrap();
 }
+
+#[tokio::test]
+async fn d054_prepared_begin_as_of_prefetch() {
+    let (store, oracle, domain) = stale_read_store().await;
+    let mut session = stale_session(&store, &oracle, &domain);
+
+    // 1. PREPARE with bare `?` evaluates `?` as NULL during PREPARE and returns 8135 (matching Go).
+    let err = exec_cmd(
+        &mut session,
+        "PREPARE p_null FROM 'START TRANSACTION READ ONLY AS OF TIMESTAMP ?'",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(tidb_base::terror::to_sql_error(&err).code, 8135, "{err}");
+
+    // 2. Text-protocol PREPARE + EXECUTE with parameterized COALESCE(?, TIDB_PARSE_TSO(...))
+    // prefetches the bound parameter timestamp during EXECUTE and reads v1 schema & row.
+    exec_cmd(
+        &mut session,
+        &format!(
+            "PREPARE p_coalesce FROM 'START TRANSACTION READ ONLY AS OF TIMESTAMP COALESCE(?, TIDB_PARSE_TSO({STALE_TS2}))'"
+        ),
+    )
+    .await
+    .unwrap();
+    // STALE_TS1 = 1_700_000_000_000 ms = 2023-11-14 22:13:20 UTC.
+    let ts1_str = "2023-11-14 22:13:20.000000".to_owned();
+    exec_cmd(&mut session, &format!("SET @ts1 = '{ts1_str}'"))
+        .await
+        .unwrap();
+    exec_cmd(&mut session, "EXECUTE p_coalesce USING @ts1")
+        .await
+        .unwrap();
+    assert!(session.vars().state.txn_ctx.is_staleness);
+    assert_eq!(session.vars().state.txn_ctx.start_ts, STALE_TS1);
+    let (v_rows, fields_v1) = stale_query(&mut session, "SELECT * FROM test.t1 WHERE id = 1")
+        .await
+        .unwrap();
+    let col_names_v1: Vec<&str> = fields_v1.iter().map(|f| f.0.as_str()).collect();
+    assert_eq!(col_names_v1, vec!["id", "v"]);
+    assert_eq!(v_rows, vec![1]);
+    exec_cmd(&mut session, "COMMIT").await.unwrap();
+
+    // 3. Text-protocol EXECUTE with a future bound timestamp rejects with 1105.
+    // STALE_NOW = 1_700_000_002_000 ms (22:13:22 UTC); +10s is 22:13:32 UTC.
+    exec_cmd(
+        &mut session,
+        "SET @ts_future = '2023-11-14 22:13:32.000000'",
+    )
+    .await
+    .unwrap();
+    let err = exec_cmd(&mut session, "EXECUTE p_coalesce USING @ts_future")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot set read timestamp to a future time"),
+        "{err}"
+    );
+
+    // 4. Text-protocol PREPARE + EXECUTE with literal AS OF timestamp (0 params).
+    exec_cmd(
+        &mut session,
+        &format!(
+            "PREPARE p_lit FROM 'START TRANSACTION READ ONLY AS OF TIMESTAMP TIDB_PARSE_TSO({STALE_TS1})'"
+        ),
+    )
+    .await
+    .unwrap();
+    exec_cmd(&mut session, "EXECUTE p_lit").await.unwrap();
+    assert!(session.vars().state.txn_ctx.is_staleness);
+    assert_eq!(session.vars().state.txn_ctx.start_ts, STALE_TS1);
+    exec_cmd(&mut session, "COMMIT").await.unwrap();
+
+    // 5. Binary-protocol COM_STMT_PREPARE + COM_STMT_EXECUTE with bound parameter.
+    let prep = session
+        .prepare_stmt(&format!(
+            "START TRANSACTION READ ONLY AS OF TIMESTAMP COALESCE(?, TIDB_PARSE_TSO({STALE_TS2}))"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(prep.param_count, 1);
+    let rs = session
+        .execute_prepared_stmt(
+            prep.stmt_id,
+            vec![tidb_types::datum::new_string_datum(ts1_str)],
+        )
+        .await
+        .unwrap();
+    assert!(rs.is_none());
+    assert!(session.vars().state.txn_ctx.is_staleness);
+    assert_eq!(session.vars().state.txn_ctx.start_ts, STALE_TS1);
+    let (v_bin, _) = stale_query(&mut session, "SELECT v FROM test.t1 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(v_bin, vec![1000]);
+    exec_cmd(&mut session, "COMMIT").await.unwrap();
+}

@@ -1638,3 +1638,19 @@ rationale = "Fixes SSRF, cross-session state leakage, and an unrecoverable proce
 approver = "maintainer-9.3"
 approved = "2026-12-23"
 reopen = "Upstream upgrades or replaces `qri-io/jsonschema` to block remote `$ref` fetches, isolate `$id` registries per call, and reject cyclic `$ref` without crashing, or the owner overrides Art. 9.3."
+
+# ---- Failed SET tidb_snapshot / tx_read_ts cross-variable rollback (D05.4, #1547, go-bug-fixed) ----
+
+[[ruling]]
+id = "R113"
+name = "failed-set-snapshot-or-tx-read-ts-full-rollback"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/executor/src/set.rs::set_tidb_snapshot_and_tx_read_ts_validate_cache_and_rollback_on_error"
+source = "Issue #1547 (upstream-pitfall, go-bug-fixed); PR #1546 (D05.4); Constitution Art. 9.3 (maintainer confirmation 2026-12-23 on #1547)"
+evidence = "Reproduced live on Go TiDB v8.5.8 (8b857efa2, `tiup playground v8.5.8`): `SetExecutor.setSysVariable` (`pkg/executor/set.go:200-250`) validates `tidb_snapshot`/`tx_read_ts` after `SetSystemVar`, and on validation or snapshot-InfoSchema load failure `fallbackOldSnapshotTS` (`set.go:201-207`) restores only the target variable without undoing the cross-variable side effects of `setSnapshotTS`/`setTxnReadTS` (`pkg/sessionctx/variable/varsutil.go:447-485`). Case B: after `SET tx_read_ts = T1` (schema `(id, v)`) followed by DDL `ALTER TABLE t ADD COLUMN extra` + DML, a rejected `SET tidb_snapshot = '<future>'` (1105) clears `TxnReadTS = 0` and restores `SnapshotTS = 0` while leaving `SnapshotInfoschema` stuck at `@T1`; subsequent `SELECT * FROM t` plans against the historical `@T1` schema (`['id', 'v']`) while reading the latest rows (`(1, 20), (2, 200)`), and `SELECT id, v, extra FROM t` fails with `1054 Unknown column 'extra'` despite returning post-DDL row `id=2`. Case A: after `SET tidb_snapshot = T1`, a rejected `SET tx_read_ts = '<future>'` (1105) clears `SnapshotTS = 0` and `SnapshotInfoschema = nil`, silently jumping subsequent reads to latest data while `@@tidb_snapshot` still reports `T1`. `tidb-rs` restores all three of `snapshot_ts`, `txn_read_ts`, and `snapshot_infoschema` to their pre-`SET` values on failure."
+rationale = "Reproducible data-correctness bug in Go TiDB v8.5.8 (Constitution Art. 1.2 & Art. 9.3, `go-bug-fixed`, maintainer confirmation 2026-12-23 on #1547): prevents historical-schema-on-latest-data corruption (Case B) and silent loss of an active snapshot after a failed `SET` (Case A)."
+approver = "maintainer-9.3"
+approved = "2026-12-23"
+reopen = "Upstream fixes `fallbackOldSnapshotTS` (or validates before mutating session state) and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."

@@ -2762,6 +2762,62 @@ impl SessionCore {
     /// evaluator that refers to an `AS OF` reads it in the prepared AST. The statement's
     /// tables are then loaded into each InfoSchema at a stale read ts, which the planner reads
     /// synchronously (D06.3 spec §11.2).
+    // glue: D05.4 stale read prefetch for BeginStmt (top-level and prepared EXECUTE)
+    async fn prefetch_begin_stale_read(&mut self, raw: &ast::BeginStmt) {
+        use tidb_sessiontxn::staleread::{calculate_as_of_ts_expr, get_external_timestamp};
+        let ctx = self.stale_read_kv_ctx();
+        let peak_read_ts = self
+            .sctx
+            .vars
+            .state
+            .txn_read_ts
+            .as_ref()
+            .map_or(0, |t| t.peak_txn_read_ts());
+        let prefetched = if let Some(as_of) = &raw.as_of {
+            match calculate_as_of_ts_expr(&mut self.sctx, &as_of.ts_expr) {
+                Ok(start_ts) => {
+                    let store = self.sctx.get_store();
+                    match tidb_sessionctx::context::validate_snapshot_read_ts(
+                        &ctx,
+                        store.as_ref(),
+                        start_ts,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(()) => Some(Ok(start_ts)),
+                        Err(err) => Some(Err(err)),
+                    }
+                }
+                Err(err) => Some(Err(err)),
+            }
+        } else if peak_read_ts == 0
+            && self.sctx.vars.enable_external_ts_read
+            && !self.sctx.vars.in_restricted_sql
+        {
+            match get_external_timestamp(self.sctx.vars.stmt_ctx()) {
+                Ok(start_ts) => {
+                    let store = self.sctx.get_store();
+                    match tidb_sessionctx::context::validate_snapshot_read_ts(
+                        &ctx,
+                        store.as_ref(),
+                        start_ts,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(()) => Some(Ok(start_ts)),
+                        Err(err) => Some(Err(err)),
+                    }
+                }
+                Err(err) => Some(Err(err)),
+            }
+        } else {
+            None
+        };
+        self.sctx.vars.state.prefetched_begin_stale_ts = prefetched;
+    }
+
     // glue: D05.4 stale read spec §2.7 (the session's prefetch before a Preprocess run)
     pub(crate) async fn prefetch_stale_read_for_preprocess(
         &mut self,
@@ -2771,62 +2827,12 @@ impl SessionCore {
             StaleReadCallSites, prepared_stale_read_as_of, stale_read_call_sites,
         };
         use tidb_sessiontxn::staleread::{
-            ProcessorCalls, StalenessTSEvaluator, calculate_as_of_ts_expr, get_external_timestamp,
-            prefetch_stale_read_inputs,
+            ProcessorCalls, StalenessTSEvaluator, prefetch_stale_read_inputs,
         };
         let ctx = self.stale_read_kv_ctx();
         self.sctx.vars.state.prefetched_begin_stale_ts = None;
         if let ast::Stmt::Begin(raw) = stmt {
-            let peak_read_ts = self
-                .sctx
-                .vars
-                .state
-                .txn_read_ts
-                .as_ref()
-                .map_or(0, |t| t.peak_txn_read_ts());
-            let prefetched = if let Some(as_of) = &raw.as_of {
-                match calculate_as_of_ts_expr(&mut self.sctx, &as_of.ts_expr) {
-                    Ok(start_ts) => {
-                        let store = self.sctx.get_store();
-                        match tidb_sessionctx::context::validate_snapshot_read_ts(
-                            &ctx,
-                            store.as_ref(),
-                            start_ts,
-                            true,
-                        )
-                        .await
-                        {
-                            Ok(()) => Some(Ok(start_ts)),
-                            Err(err) => Some(Err(err)),
-                        }
-                    }
-                    Err(err) => Some(Err(err)),
-                }
-            } else if peak_read_ts == 0
-                && self.sctx.vars.enable_external_ts_read
-                && !self.sctx.vars.in_restricted_sql
-            {
-                match get_external_timestamp(self.sctx.vars.stmt_ctx()) {
-                    Ok(start_ts) => {
-                        let store = self.sctx.get_store();
-                        match tidb_sessionctx::context::validate_snapshot_read_ts(
-                            &ctx,
-                            store.as_ref(),
-                            start_ts,
-                            true,
-                        )
-                        .await
-                        {
-                            Ok(()) => Some(Ok(start_ts)),
-                            Err(err) => Some(Err(err)),
-                        }
-                    }
-                    Err(err) => Some(Err(err)),
-                }
-            } else {
-                None
-            };
-            self.sctx.vars.state.prefetched_begin_stale_ts = prefetched;
+            self.prefetch_begin_stale_read(raw).await;
             return Ok(Default::default());
         }
         let inputs = match stale_read_call_sites(&self.sctx.vars, stmt) {
@@ -2892,6 +2898,11 @@ impl SessionCore {
         let ctx = self.stale_read_kv_ctx();
         let inputs = {
             let taken = TakenPreparedAst::take(&prepared);
+            if let ast::Stmt::Begin(raw) = taken.stmt() {
+                self.prefetch_begin_stale_read(raw).await;
+                slot.lock().begin_prefetched = true;
+                return Ok(());
+            }
             let StaleReadCallSites::SelectTables(tables) =
                 stale_read_call_sites(&self.sctx.vars, taken.stmt())
             else {

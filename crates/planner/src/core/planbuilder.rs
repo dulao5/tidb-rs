@@ -867,6 +867,14 @@ impl<'ast> PlanBuilder<'ast> {
                         Some(Ok(ts)) => ts,
                         Some(Err(err)) => return Err(err),
                         None => {
+                            if let Some(slot) = &ctx.plan_cache_stale_read
+                                && !slot.lock().begin_prefetched
+                            {
+                                return Err(
+                                    crate::core::plan_cache::err_plan_cache_needs_stale_read_inputs(
+                                    ),
+                                );
+                            }
                             return Err(tidb_base::dbterror::plannererrors::ErrInternal
                                 .gen_with_stack(
                                     "stale read: START TRANSACTION AS OF timestamp was not prefetched",
@@ -885,6 +893,14 @@ impl<'ast> PlanBuilder<'ast> {
                         Some(Ok(ts)) => ts,
                         Some(Err(err)) => return Err(err),
                         None => {
+                            if let Some(slot) = &ctx.plan_cache_stale_read
+                                && !slot.lock().begin_prefetched
+                            {
+                                return Err(
+                                    crate::core::plan_cache::err_plan_cache_needs_stale_read_inputs(
+                                    ),
+                                );
+                            }
                             return Err(tidb_base::dbterror::plannererrors::ErrInternal
                                 .gen_with_stack(
                                     "stale read: BEGIN external timestamp was not prefetched",

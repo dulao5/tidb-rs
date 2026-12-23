@@ -153,7 +153,7 @@ impl SetExecutor {
         Ok(())
     }
 
-    // go: SetExecutor.setSysVariable L2 (non-instance and excluded GLOBAL writes are refused by PlanBuilder::build_set before open; INSTANCE-scope SET GLOBAL delegates to session.SetGlobalSysVar without Audit plugin or DXF TiDBServiceScope InitMetaSession; RequireDynamicPrivileges is set only by extension sysvars, which tidb-rs does not register)
+    // go: SetExecutor.setSysVariable L2 (non-instance and excluded GLOBAL writes are refused by PlanBuilder::build_set before open; INSTANCE-scope SET GLOBAL delegates to session.SetGlobalSysVar without Audit plugin or DXF TiDBServiceScope InitMetaSession; RequireDynamicPrivileges is set only by extension sysvars, which tidb-rs does not register; on tidb_snapshot/tx_read_ts validation or InfoSchema load failure, full rollback restores snapshot_ts, txn_read_ts, and snapshot_infoschema per Constitution Art. 9.3, ruling R113, #1547)
     async fn set_sys_variable(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -284,12 +284,7 @@ impl SetExecutor {
             }
         }
 
-        if new_snapshot_ts > 0
-            && new_snapshot_ts == old_snapshot_ts
-            && old_snapshot_infoschema.is_some()
-        {
-            sctx.get_session_vars_mut().state.snapshot_infoschema = old_snapshot_infoschema;
-        } else if let Err(err) = self
+        if let Err(err) = self
             .load_snapshot_info_schema_if_needed(sctx, name, new_snapshot_ts)
             .await
         {
@@ -655,24 +650,23 @@ mod d054_tests {
             .await
             .unwrap();
         assert_eq!(sctx.inner.vars.snapshot_ts, valid_ts);
+        assert!(sctx.inner.vars.state.snapshot_infoschema.is_some());
+        assert_eq!(sctx.is_loads.load(Ordering::SeqCst), 1);
+
+        // 2. Repeating SET tidb_snapshot with identical ts still calls loadSnapshotInfoSchemaIfNeeded
+        // (matching Go set.go:246; Domain::get_snapshot_info_schema returns the cached Arc).
+        exec.set_sys_variable(&mut sctx, TiDBSnapshot, &assign_valid)
+            .await
+            .unwrap();
+        assert_eq!(sctx.is_loads.load(Ordering::SeqCst), 2);
+        assert!(sctx.inner.vars.state.snapshot_infoschema.is_some());
         let is_v1 = sctx
             .inner
             .vars
             .state
             .snapshot_infoschema
             .clone()
-            .expect("snapshot infoschema loaded");
-        assert_eq!(sctx.is_loads.load(Ordering::SeqCst), 1);
-
-        // 2. Repeating SET tidb_snapshot with identical ts reuses cached SnapshotInfoschema (0 extra loads).
-        exec.set_sys_variable(&mut sctx, TiDBSnapshot, &assign_valid)
-            .await
-            .unwrap();
-        assert_eq!(sctx.is_loads.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            sctx.inner.vars.state.snapshot_infoschema.as_ref(),
-            Some(&is_v1)
-        );
+            .expect("snapshot infoschema reloaded");
 
         // 3. Future ts fails ValidateSnapshotReadTS and rolls back BOTH snapshot_ts and SnapshotInfoschema.
         let assign_future = sys_assign(TiDBSnapshot, &future_ts.to_string());
@@ -754,7 +748,53 @@ mod d054_tests {
             0
         );
 
-        // 7. Clearing tidb_snapshot clears SnapshotInfoschema without loading from domain.
+        // 7. Case B (#1547): SET tx_read_ts = valid, then failed SET tidb_snapshot = future
+        // rolls back snapshot_ts=0, preserves tx_read_ts and SnapshotInfoschema (avoiding Go's
+        // mismatched historical schema on latest data).
+        let assign_valid_read_ts = sys_assign(TiDBTxnReadTS, "2023-11-14 22:13:25");
+        exec.set_sys_variable(&mut sctx, TiDBTxnReadTS, &assign_valid_read_ts)
+            .await
+            .unwrap();
+        let saved_read_ts = sctx
+            .inner
+            .vars
+            .state
+            .txn_read_ts
+            .as_ref()
+            .map_or(0, |t| t.peak_txn_read_ts());
+        assert_eq!(saved_read_ts, valid_ts);
+        let is_read_ts = sctx
+            .inner
+            .vars
+            .state
+            .snapshot_infoschema
+            .clone()
+            .expect("tx_read_ts infoschema loaded");
+        let err = exec
+            .set_sys_variable(&mut sctx, TiDBSnapshot, &assign_future)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot set read timestamp to a future time"),
+            "{err}"
+        );
+        assert_eq!(sctx.inner.vars.snapshot_ts, 0);
+        assert_eq!(
+            sctx.inner
+                .vars
+                .state
+                .txn_read_ts
+                .as_ref()
+                .map_or(0, |t| t.peak_txn_read_ts()),
+            saved_read_ts
+        );
+        assert_eq!(
+            sctx.inner.vars.state.snapshot_infoschema.as_ref(),
+            Some(&is_read_ts)
+        );
+
+        // 8. Clearing tidb_snapshot clears SnapshotInfoschema without loading from domain.
         let loads_before_clear = sctx.is_loads.load(Ordering::SeqCst);
         let assign_clear = sys_assign(TiDBSnapshot, "");
         exec.set_sys_variable(&mut sctx, TiDBSnapshot, &assign_clear)
