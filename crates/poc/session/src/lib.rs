@@ -2048,39 +2048,10 @@ impl PocState {
     }
 }
 
-/// Whether a `ScopeInstance` system variable can be updated in-process via `SET GLOBAL`
-/// (or legacy non-`GLOBAL` when `tidb_enable_legacy_instance_scope` is ON) with live runtime
-/// effect and no cluster metadata write.
-///
-/// Matches Go v8.5.8 `pkg/sessionctx/variable/sysvar.go` & `pkg/executor/set.go`:
-/// - Included (11): every writable `ScopeInstance` variable whose `set_global` hook is ported
-///   AND whose updated process-global state is actively consumed by `tidb-rs`.
-/// - Excluded / stays `1235` (6):
-///   - `tidb_service_scope`: Go `pkg/executor/set.go:171-183` also writes disttask cluster
-///     metadata via `taskMgr.InitMetaSession` (cannot write cluster metadata on this node).
-///   - `tidb_rc_read_check_ts`: fenced in `FENCED_SYSVARS` (`N11 D11`, provisional `#146`;
-///     `client-rust` does not yet support RC check-TS reads).
-///   - `tidb_pprof_sql_cpu`, `ddl_slow_threshold`, `tidb_enable_ddl`, `tidb_enable_stats_owner`:
-///     underlying subsystems (SQL CPU pprof goroutine labels, DDL, stats owner) are not yet
-///     ported, so accepting `SET GLOBAL` would silently no-op (Constitution Art. 5).
+/// Delegates to [`tidb_planner::core::planbuilder::is_supported_instance_scope_set`] so the
+/// `#890` allowlist has a single source of truth across router and `PlanBuilder`.
 pub(crate) fn supports_global_instance_set(sv: &tidb_sessionctx::variable::SysVar) -> bool {
-    sv.has_instance_scope()
-        && !sv.read_only
-        && sv.set_global.is_some()
-        && matches!(
-            sv.name,
-            "tidb_log_file_max_days"
-                | "tidb_general_log"
-                | "tidb_slow_log_threshold"
-                | "tidb_record_plan_in_slow_log"
-                | "tidb_enable_slow_log"
-                | "tidb_check_mb4_value_in_utf8"
-                | "tidb_force_priority"
-                | "tidb_expensive_query_time_threshold"
-                | "tidb_expensive_txn_time_threshold"
-                | "tidb_enable_collect_execution_info"
-                | "max_connections"
-        )
+    tidb_planner::core::planbuilder::is_supported_instance_scope_set(sv)
 }
 
 fn check_set_global_instance_privilege(
