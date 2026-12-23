@@ -1060,8 +1060,11 @@ impl Builder {
         // Initialize virtual tables.
         let drivers: Vec<Arc<VirtualTableDriver>> = DRIVERS.read().clone();
         for driver in drivers {
+            // Match Go `pkg/infoschema/builder.go:1014` (`createSchemaTablesForDB(driver.DBInfo, ...)`):
+            // shallow-copy `DBInfo` so virtual `TableInfo` pointers are shared without invoking
+            // `TableInfo::clone`, which would turn nil `indices` (`"index_info": null`) into `[]`.
             self.create_schema_tables_for_db(
-                driver.db_info.clone(),
+                driver.db_info.copy(),
                 driver.table_from_meta,
                 schema_version,
             )

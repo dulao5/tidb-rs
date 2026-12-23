@@ -1552,19 +1552,45 @@ fn main() {
                     advertised_status_port,
                 ))
             };
-            let cop_server = std::sync::Arc::new(tidb_server::coprocessor::CoprocessorServer::new(
-                cop_info_schema_fn,
-                cop_priv_fn,
-                cop_globals_fn,
-                Some(
-                    std::sync::Arc::clone(&session_mgr)
-                        as std::sync::Arc<dyn tidb_sessionctx::session_mgr::SessionManager>,
-                ),
-                std::sync::Arc::clone(&data_store) as std::sync::Arc<dyn tidb_kv::kv::Storage>,
-                std::sync::Arc::new(data_store.get_oracle())
-                    as std::sync::Arc<dyn tidb_kv::kv::Oracle>,
-                cop_fallback_addr,
-            ));
+            let mp_is_fn = std::sync::Arc::clone(&cop_info_schema_fn);
+            let mp_globals_fn = std::sync::Arc::clone(&cop_globals_fn);
+            let mp_domain = domain.clone();
+            let mp_store =
+                std::sync::Arc::clone(&data_store) as std::sync::Arc<dyn tidb_kv::kv::Storage>;
+            let mp_oracle = std::sync::Arc::new(data_store.get_oracle())
+                as std::sync::Arc<dyn tidb_kv::kv::Oracle>;
+            let mp_session_mgr = std::sync::Arc::clone(&session_mgr)
+                as std::sync::Arc<dyn tidb_sessionctx::session_mgr::SessionManager>;
+            let metrics_profile_factory: tidb_server::http_status::MetricsProfileSessionFactory =
+                std::sync::Arc::new(move || {
+                    let mut se = tidb_session::Session::with_store(
+                        tidb_session::Dialect::MySQL,
+                        mp_globals_fn(),
+                        std::sync::Arc::clone(&mp_store),
+                        std::sync::Arc::clone(&mp_oracle),
+                    );
+                    se.set_domain_info_schema(mp_is_fn());
+                    se.set_domain(mp_domain.clone());
+                    se.set_session_manager(Some(std::sync::Arc::clone(&mp_session_mgr)));
+                    let loc = se.vars().location();
+                    Ok((se.restricted_sql_executor(), loc))
+                });
+            let cop_server = std::sync::Arc::new(
+                tidb_server::coprocessor::CoprocessorServer::new(
+                    cop_info_schema_fn,
+                    cop_priv_fn,
+                    cop_globals_fn,
+                    Some(
+                        std::sync::Arc::clone(&session_mgr)
+                            as std::sync::Arc<dyn tidb_sessionctx::session_mgr::SessionManager>,
+                    ),
+                    std::sync::Arc::clone(&data_store) as std::sync::Arc<dyn tidb_kv::kv::Storage>,
+                    std::sync::Arc::new(data_store.get_oracle())
+                        as std::sync::Arc<dyn tidb_kv::kv::Oracle>,
+                    cop_fallback_addr,
+                )
+                .with_stats_handle(domain.as_ref().and_then(|d| d.stats_handle())),
+            );
             let info = status::StatusInfo {
                 version: config.server_version.clone(),
                 git_hash: tidb_log::TIDB_GIT_HASH.to_owned(),
@@ -1578,6 +1604,8 @@ fn main() {
                 shadow_mismatches,
                 log_file: tidb_cfg.log.file.file_log_config.filename.clone(),
                 coprocessor: Some(cop_server),
+                domain: domain.clone(),
+                metrics_profile_factory: Some(metrics_profile_factory),
                 optimize_trace: status::OptimizeTraceStatusConfig {
                     info_syncer: domain.as_ref().and_then(|d| d.info_syncer()),
                     advertise_address: advertise_ip(&args, &effective_host).to_string(),

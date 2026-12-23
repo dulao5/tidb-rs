@@ -1,3 +1,6 @@
+//! go-file: pkg/server/handler/optimizor/optimize_trace.go
+//! go-file: pkg/server/handler/optimizor/plan_replayer.go
+//!
 //! `GET /optimize_trace/dump/{filename}` (`pkg/server/handler/optimizor/optimize_trace.go` and
 //! `pkg/server/handler/optimizor/plan_replayer.go:87-193`, block `D03.2`).
 

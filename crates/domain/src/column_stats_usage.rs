@@ -1,3 +1,5 @@
+//! go-file: pkg/statistics/handle/usage/predicatecolumn/predicate_column.go
+//!
 //! Direct read-only KV loader for `mysql.column_stats_usage` (`D12.12 SHOW6b`).
 //!
 //! Scans `mysql.column_stats_usage` at a fresh TSO snapshot using `TableInfo`-driven column
@@ -10,16 +12,20 @@ use std::sync::Arc;
 
 use tidb_base::Error;
 use tidb_base::gostd::time::{self as gotime, Location, utc};
-use tidb_base::mysql::has_pri_key_flag;
+use tidb_base::mysql::{self, has_pri_key_flag};
+use tidb_codec::codec::encode_key;
 use tidb_infoschema::InfoCache;
 use tidb_infoschema::infoschema_v2::Ctx;
 use tidb_kv::kv::Storage;
 use tidb_kv::txn_scope_var::GlobalTxnScope;
-use tidb_model::{ColumnInfo, TableInfo};
+use tidb_model::{ColumnInfo, TableInfo, TableItemID};
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
+use tidb_statistics::json_dump::ColStatsTimeInfo;
 use tidb_tablecodec::tablecodec as tc;
-use tidb_types::datum::{Datum, KindInt64, KindMysqlTime, KindUint64};
+use tidb_types::datum::{Datum, KindInt64, KindMysqlTime, KindUint64, new_int_datum};
+use tidb_types::fsp::DefaultFsp;
+use tidb_types::time::{from_go_time, new_time};
 
 use crate::meta_policy::{MetaReadPolicy, MetaReadTier};
 
@@ -220,6 +226,71 @@ pub async fn load_column_stats_usage(
     info_cache: &InfoCache,
     policy: &MetaReadPolicy,
 ) -> Result<Vec<ColumnStatsUsageRow>, Error> {
+    load_column_stats_usage_inner(store, info_cache, policy, None).await
+}
+
+/// Loads `mysql.column_stats_usage` rows for a single `table_id` in UTC for `/stats/dump/*`.
+// go: pkg/statistics/handle/usage/predicatecolumn/predicate_column.go LoadColumnStatsUsageForTable L2 (direct KV scan of mysql.column_stats_usage filtered by table_id instead of SQL)
+pub async fn load_column_stats_usage_for_table(
+    store: &Arc<dyn Storage>,
+    info_cache: &InfoCache,
+    policy: &MetaReadPolicy,
+    table_id: i64,
+) -> Result<HashMap<TableItemID, ColStatsTimeInfo>, Error> {
+    let rows = load_column_stats_usage_inner(store, info_cache, policy, Some(table_id)).await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let fmt_utc = |opt: Option<gotime::Time>| -> Option<String> {
+            opt.map(|gt| {
+                let t = new_time(from_go_time(&gt), mysql::TypeTimestamp, DefaultFsp);
+                String::from_utf8_lossy(&t.string()).into_owned()
+            })
+        };
+        let key = TableItemID {
+            table_id: row.table_id,
+            id: row.column_id,
+            is_index: false,
+            is_sync_load_failed: false,
+        };
+        out.insert(
+            key,
+            ColStatsTimeInfo {
+                last_used_at: fmt_utc(row.last_used_at_utc),
+                last_analyzed_at: fmt_utc(row.last_analyzed_at_utc),
+            },
+        );
+    }
+    Ok(out)
+}
+
+// glue: checks whether tbl uses a clustered common-handle PK starting with `table_id`
+fn clustered_pk_starts_with_table_id(tbl: &TableInfo) -> bool {
+    if !tbl.is_common_handle {
+        return false;
+    }
+    let Some(pk) = tbl
+        .indices
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .find(|i| i.primary)
+    else {
+        return false;
+    };
+    pk.columns
+        .as_deref()
+        .unwrap_or(&[])
+        .first()
+        .is_some_and(|c| c.name.l == "table_id")
+}
+
+// go: pkg/statistics/handle/usage/predicatecolumn/predicate_column.go loadColumnStatsUsage L2 (direct KV scan of mysql.column_stats_usage with optional table_id prefix seek instead of SQL)
+async fn load_column_stats_usage_inner(
+    store: &Arc<dyn Storage>,
+    info_cache: &InfoCache,
+    policy: &MetaReadPolicy,
+    table_id_filter: Option<i64>,
+) -> Result<Vec<ColumnStatsUsageRow>, Error> {
     let Some(is) = info_cache.get_latest() else {
         return Ok(Vec::new());
     };
@@ -248,8 +319,20 @@ pub async fn load_column_stats_usage(
         tidb_kv::option::InternalTxnStats,
     );
 
-    let start = tc::gen_table_record_prefix(tbl.id);
-    let end = start.prefix_next();
+    let (start, end) = match table_id_filter {
+        Some(tid) if clustered_pk_starts_with_table_id(&tbl) => {
+            let mut enc = Vec::new();
+            encode_key(&loc, &mut enc, &[new_int_datum(tid)])?;
+            let s = tc::encode_row_key(tbl.id, &enc);
+            let e = s.prefix_next();
+            (s, e)
+        }
+        _ => {
+            let s = tc::gen_table_record_prefix(tbl.id);
+            let e = s.prefix_next();
+            (s, e)
+        }
+    };
     let mut it = snap.iter(&start, &end).await?;
     let mut rows = Vec::new();
     let mut steps = 0usize;
@@ -261,7 +344,8 @@ pub async fn load_column_stats_usage(
             if let (Some(table_id), Some(column_id)) = (
                 datum_opt_i64(&decoded, schema.table_id.id)?,
                 datum_opt_i64(&decoded, schema.column_id.id)?,
-            ) {
+            ) && table_id_filter.is_none_or(|want| table_id == want)
+            {
                 rows.push(ColumnStatsUsageRow {
                     table_id,
                     column_id,

@@ -1,3 +1,5 @@
+//! go-file: pkg/server/http_status.go
+//!
 //! The status port (Go TiDB's `--status`, block `D03.2`):
 //!
 //! Thin TCP/TLS/cmux/HTTP + gRPC transport adapter delegating HTTP status-port routes
@@ -15,7 +17,9 @@
 //! splits the port the same way): the TiDB coprocessor and diagnostics services that Go TiDB calls
 //! on every node's status port (issue #161, `docs/adr/0006-metrics.md`).
 
-use std::collections::{BTreeMap, HashSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -68,11 +72,7 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PLAINTEXT_HEADER_BYTES: usize = 8 * 1024;
 
 /// Async callback invoked by `POST /labels` to publish updated labels to etcd.
-pub type LabelUpdater = Arc<
-    dyn Fn(BTreeMap<String, String>) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
-        + Send
-        + Sync,
->;
+pub use tidb_server::http_status::LabelUpdater;
 
 /// Bound on single cross-node `/optimize_trace/dump/{filename}?forward=true` peer request.
 const OPTIMIZE_TRACE_FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -123,6 +123,10 @@ pub struct StatusInfo {
     pub log_file: String,
     /// Server-side `kv.TiDB` coprocessor DAG handler (`D12.13 CSD8c`).
     pub coprocessor: Option<Arc<tidb_server::coprocessor::CoprocessorServer>>,
+    /// Live `Domain` handle for `/stats/dump/*` and domain-backed status handlers (`D03.2` S3).
+    pub domain: Option<Arc<tidb_domain::Domain>>,
+    /// Optional internal-session SQL factory for `GET /metrics/profile` (`D03.2` S4b).
+    pub metrics_profile_factory: Option<tidb_server::http_status::MetricsProfileSessionFactory>,
     /// `GET /optimize_trace/dump/{filename}` handler config (`D03.2` / `D14.2 O-4b`).
     pub optimize_trace: OptimizeTraceStatusConfig,
 }
@@ -170,6 +174,9 @@ impl StatusInfo {
             max_procs_override: None,
             storage: self.coprocessor.as_ref().map(|c| c.store()),
             info_schema_fn: self.coprocessor.as_ref().map(|c| c.info_schema_provider()),
+            stats_handle: self.coprocessor.as_ref().and_then(|c| c.stats_handle()),
+            domain: self.domain.clone(),
+            metrics_profile_factory: self.metrics_profile_factory.clone(),
         }
     }
 }
@@ -423,6 +430,7 @@ impl ResolvesServerCert for NoClusterCertResolver {
 /// When `cluster-ssl-ca` is set without `cluster-ssl-cert`/`cluster-ssl-key`, outbound clients
 /// may still use CA-only TLS while the status port remains on TLS with [`NoClusterCertResolver`]
 /// so it never falls back to plaintext HTTP.
+// go: Server.SetCNChecker L2 (uses rustls ClientCertVerifier for cluster-verify-cn instead of Go tls.Config.VerifyPeerCertificate)
 pub fn build_cluster_tls_config(
     security: &tidb_base::config::Security,
 ) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
@@ -717,6 +725,8 @@ pub async fn serve(listener: TcpListener, info: StatusInfo, shutdown: impl Futur
 
 /// Serve the status API on `listener` until `shutdown` completes, explicitly spawning every
 /// accepted HTTP/gRPC connection task onto `ctrl_handle` (`#474 R-5`, `#542 Part 4`).
+// go: Server.startStatusHTTP L2 (runs status HTTP/gRPC server accept loop on ControlRuntime instead of Go goroutine)
+// go: Server.listenStatusHTTPServer L2 (receives pre-bound status TcpListener from poc-server startup and logs Go listening addr)
 pub async fn serve_on(
     listener: TcpListener,
     info: StatusInfo,
@@ -856,6 +866,7 @@ async fn serve_tls_connection(
     }
 }
 
+// go: Server.startStatusServerAndRPCServer L2 (multiplexes HTTP status and gRPC over one hyper auto HTTP/1.1+HTTP/2 connection instead of Go cmux)
 async fn serve_http_connection<S>(stream: S, info: Arc<StatusInfo>, peer: std::net::SocketAddr)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1354,6 +1365,8 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -1656,6 +1669,8 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: log_path.to_string_lossy().into_owned(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -1857,6 +1872,8 @@ pub(crate) mod tests {
                 shadow_mismatches: None,
                 log_file: String::new(),
                 coprocessor: None,
+                domain: None,
+                metrics_profile_factory: None,
                 optimize_trace: OptimizeTraceStatusConfig::default(),
             };
             let handle = tokio::spawn(async move {
@@ -1945,6 +1962,8 @@ pub(crate) mod tests {
                     shadow_mismatches: None,
                     log_file: String::new(),
                     coprocessor: None,
+                    domain: None,
+                    metrics_profile_factory: None,
                     optimize_trace: OptimizeTraceStatusConfig::default(),
                 };
                 let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2157,6 +2176,8 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -2340,6 +2361,8 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -2541,6 +2564,8 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -3156,6 +3181,8 @@ pub(crate) mod tests {
             shadow_mismatches: Some(buf),
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -3305,6 +3332,8 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: OptimizeTraceStatusConfig {
                 info_syncer: None,
                 advertise_address: "127.0.0.1".to_owned(),
@@ -3362,6 +3391,8 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: OptimizeTraceStatusConfig {
                 info_syncer: Some(info_syncer_a),
                 advertise_address: "127.0.0.1".to_owned(),

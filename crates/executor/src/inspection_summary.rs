@@ -14,7 +14,8 @@ use tidb_sessionctx::expropt::{
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_types::datum::{Datum, new_float64_datum, new_string_datum};
 
-use crate::metrics_reader::{InspectionFilter, datum_as_float64, datum_as_string};
+use crate::inspection_result::InspectionFilter;
+use crate::metrics_reader::{datum_as_float64, datum_as_string};
 
 /// Sorted `(rule_name, metric_tables)` mapping matching Go `inspectionSummaryRules`
 /// (`pkg/executor/inspection_summary.go:42-410`).
@@ -460,14 +461,17 @@ impl InspectionSummaryRetriever {
 
         let rules = InspectionFilter {
             set: self.extractor.rules.clone(),
+            ..Default::default()
         };
         let names = InspectionFilter {
             set: self.extractor.metric_names.clone(),
+            ..Default::default()
         };
         let condition = self.time_range.condition();
         let opts = RestrictedSqlOptions {
             internal_request_source: Some(InternalTxnMeta),
             ignore_warning: false,
+            ..Default::default()
         };
 
         let mut final_rows = Vec::new();
