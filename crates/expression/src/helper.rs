@@ -167,6 +167,8 @@ pub fn get_time_value(
         }
         TimeValueArg::UnaryOperation(x) => {
             // support some expression, like `-1`
+            // Note: in Go v8.5.8 the caller of this arm is DDL; in tidb-rs (read-only) it is
+            // kept for L1 parity and exercised by the unit tests.
             let mut v = crate::simple_rewriter::eval_simple_unary_ast(ctx, x)?;
             let ft = tidb_types::field_type::new_field_type(TypeLonglong);
             let (xval, err) = v.convert_to(&tc, &ft);

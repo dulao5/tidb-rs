@@ -212,14 +212,79 @@ pub struct RelatedSchemaChange {
     pub action_types: Vec<u64>,
 }
 
-/// `autoid.Requirement` of the builder: Go passes the domain itself (`Domain.Store`).
+/// `autoid.Requirement` of the builder: Go passes the domain itself (`Domain.Store` and
+/// `Domain.AutoIDClient`).
 // glue: the domain as autoid.Requirement
-pub struct StoreRequirement(pub Arc<dyn Storage>);
+pub struct StoreRequirement {
+    store: Arc<dyn Storage>,
+    auto_id_client: Arc<RwLock<Option<Arc<tidb_infoschema::autoid::ClientDiscover>>>>,
+}
+
+impl StoreRequirement {
+    // glue: constructor sharing Domain's auto_id_client slot
+    fn new(
+        store: Arc<dyn Storage>,
+        auto_id_client: Arc<RwLock<Option<Arc<tidb_infoschema::autoid::ClientDiscover>>>>,
+    ) -> Self {
+        Self {
+            store,
+            auto_id_client,
+        }
+    }
+}
 
 impl Requirement for StoreRequirement {
     // glue: interface method Requirement.Store (Domain.Store)
     fn store(&self) -> Arc<dyn Storage> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.store)
+    }
+
+    // glue: interface method Requirement.AutoIDClient (Domain.AutoIDClient)
+    fn auto_id_client(&self) -> Option<Arc<tidb_infoschema::autoid::ClientDiscover>> {
+        self.auto_id_client.read().as_ref().map(Arc::clone)
+    }
+}
+
+/// Adapts `Domain`'s [`crate::infosync::EtcdBackend`] (`first_create = true`) to
+/// [`tidb_infoschema::autoid::AutoIDLeaderDiscover`], routing etcd I/O onto `ctrl_handle` when
+/// configured (`#474 R-5`).
+struct EtcdBackendAutoIDDiscover {
+    backend: Arc<dyn crate::infosync::EtcdBackend>,
+    ctrl_handle: Arc<RwLock<Option<tokio::runtime::Handle>>>,
+}
+
+impl tidb_infoschema::autoid::AutoIDLeaderDiscover for EtcdBackendAutoIDDiscover {
+    // glue: adapts EtcdBackend::get(first_create=true) to AutoIDLeaderDiscover
+    fn get_first_create<'a>(
+        &'a self,
+        key: &'a str,
+        timeout: Duration,
+    ) -> futures::future::BoxFuture<'a, Result<Option<String>, Error>> {
+        let backend = Arc::clone(&self.backend);
+        let ctrl = self.ctrl_handle.read().clone();
+        let key = key.to_owned();
+        Box::pin(async move {
+            let fut = async move {
+                let kvs = backend.get(&key, false, true, timeout).await?;
+                let Some(first) = kvs.into_iter().next() else {
+                    return Ok(None);
+                };
+                let addr = String::from_utf8(first.value).map_err(|e| {
+                    tidb_base::errors::new(format!("invalid autoid leader utf-8: {e}"))
+                })?;
+                if addr.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(addr))
+            };
+            if let Some(h) = ctrl {
+                h.spawn(fut).await.map_err(|e| {
+                    tidb_base::errors::new(format!("autoid etcd lookup task failed: {e}"))
+                })?
+            } else {
+                fut.await
+            }
+        })
     }
 }
 
@@ -454,6 +519,8 @@ pub struct Domain {
     table_cache_shutdown: CancellationToken,
     /// Optional explicit etcd client backend (`do.etcdClient` in Go); falls back to `InfoSyncer::etcd_backend`.
     etcd_backend: RwLock<Option<Arc<dyn crate::infosync::EtcdBackend>>>,
+    /// Shared `AUTO_ID_CACHE = 1` read-only `ClientDiscover` slot wired into [`StoreRequirement`].
+    auto_id_client: Arc<RwLock<Option<Arc<tidb_infoschema::autoid::ClientDiscover>>>>,
     /// Node-local tracker for internal background system processes (`do.sysProcesses` in Go).
     sys_processes: Arc<SysProcesses>,
     /// Type-erased watchdog handles (`ExpensiveQueryHandle`, `MemoryUsageAlarmHandle`,
@@ -618,7 +685,12 @@ pub fn new_domain_with_lease_and_guard(
     upgrade_guard: Arc<UpgradeGuard>,
 ) -> Domain {
     let capacity = SchemaVersionCacheLimit.load(Ordering::SeqCst).max(0) as usize;
-    let requirement: Arc<dyn Requirement> = Arc::new(StoreRequirement(Arc::clone(&store)));
+    let auto_id_client: Arc<RwLock<Option<Arc<tidb_infoschema::autoid::ClientDiscover>>>> =
+        Arc::new(RwLock::new(None));
+    let requirement: Arc<dyn Requirement> = Arc::new(StoreRequirement::new(
+        Arc::clone(&store),
+        Arc::clone(&auto_id_client),
+    ));
     let info_cache = Arc::new(new_cache(Some(Arc::clone(&requirement)), capacity));
     info_cache.data.enable_incompatible_table_gauge();
     let cache_for_validator = Arc::clone(&info_cache);
@@ -766,6 +838,7 @@ pub fn new_domain_with_lease_and_guard(
         table_cache_runtime: RwLock::new(None),
         table_cache_shutdown: CancellationToken::new(),
         etcd_backend: RwLock::new(None),
+        auto_id_client,
         sys_processes: Arc::new(SysProcesses::new()),
         expensive_query_handle: RwLock::new(None),
         memory_usage_alarm_handle: RwLock::new(None),
@@ -4117,16 +4190,46 @@ impl Domain {
         Arc::clone(&self.sys_processes)
     }
 
-    /// Attaches an explicit etcd backend to this domain.
-    // glue: etcd backend setter for Domain::etcd_client / Domain::get_etcd_client
+    /// Attaches an explicit etcd backend to this domain and updates its `AUTO_ID_CACHE = 1`
+    /// [`tidb_infoschema::autoid::ClientDiscover`] accordingly.
+    // glue: etcd backend setter for Domain::etcd_client / Domain::get_etcd_client / autoid ClientDiscover
     pub fn set_etcd_backend(&self, etcd: Option<Arc<dyn crate::infosync::EtcdBackend>>) {
+        let client_discover = etcd.as_ref().map(|eb| {
+            let discover: Arc<dyn tidb_infoschema::autoid::AutoIDLeaderDiscover> =
+                Arc::new(EtcdBackendAutoIDDiscover {
+                    backend: Arc::clone(eb),
+                    ctrl_handle: Arc::clone(&self.ctrl_handle),
+                });
+            let dialer: Arc<dyn tidb_infoschema::autoid::AutoIDRpcDialer> = Arc::new(
+                tidb_store::autoid_client::TonicAutoIDDialer::new()
+                    .with_ctrl_handle(Arc::clone(&self.ctrl_handle)),
+            );
+            Arc::new(tidb_infoschema::autoid::new_client_discover(
+                discover, dialer,
+            ))
+        });
         *self.etcd_backend.write() = etcd;
+        *self.auto_id_client.write() = client_discover;
     }
 
     /// Installs or clears the explicit etcd client backend on this domain.
     // glue: explicit etcd backend setter for Domain::start_cluster_on
     pub fn set_etcd_client(&self, backend: Option<Arc<dyn crate::infosync::EtcdBackend>>) {
-        *self.etcd_backend.write() = backend;
+        self.set_etcd_backend(backend);
+    }
+
+    /// Returns the domain's `AUTO_ID_CACHE = 1` [`tidb_infoschema::autoid::ClientDiscover`], if
+    /// an etcd backend (or test override) has been attached.
+    // glue: accessor for Domain's autoid ClientDiscover
+    pub fn auto_id_client(&self) -> Option<Arc<tidb_infoschema::autoid::ClientDiscover>> {
+        self.auto_id_client.read().as_ref().map(Arc::clone)
+    }
+
+    /// Explicitly installs or clears the domain's `AUTO_ID_CACHE = 1`
+    /// [`tidb_infoschema::autoid::ClientDiscover`] (useful for tests).
+    // glue: setter for Domain's autoid ClientDiscover
+    pub fn set_auto_id_client(&self, client: Option<Arc<tidb_infoschema::autoid::ClientDiscover>>) {
+        *self.auto_id_client.write() = client;
     }
 
     /// Returns the domain's etcd client backend (`pkg/domain/domain.go:282-284`).
@@ -5482,7 +5585,196 @@ pub(crate) mod tests {
         // Client accessors return None on stub store without etcd/PD.
         assert!(dom.etcd_client().is_none());
         assert!(dom.get_etcd_client().is_none());
+        assert!(dom.auto_id_client().is_none());
         assert!(dom.get_pd_client().is_none());
         assert!(dom.get_pd_http_client().is_none());
+    }
+
+    #[tokio::test]
+    async fn domain_etcd_backend_wires_autoid_client_discover_and_handles_missing_leader() {
+        use bytes::{BufMut, BytesMut};
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::Incoming;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use hyper_util::server::conn::auto::Builder as ServerBuilder;
+        use prost::Message;
+        use tidb_infoschema::autoid::{
+            AUTO_ID_LEADER_PATH, AllocOption, AllocOptionTableInfoVersion, AutoIncrementType,
+            CustomAutoIncCacheOption, NULLSPACE_ID, new_allocator,
+        };
+        use tidb_model::TableInfoVersion5;
+        use tidb_store::autoid_client::{ALLOC_AUTO_ID_PATH, AutoIdRequestPb, AutoIdResponsePb};
+        use tokio::net::TcpListener;
+
+        struct StubEtcd {
+            leader: Mutex<Option<String>>,
+        }
+        impl crate::infosync::EtcdBackend for StubEtcd {
+            fn endpoints(&self) -> Vec<String> {
+                vec!["127.0.0.1:2379".to_owned()]
+            }
+            fn get(
+                &self,
+                key: &str,
+                _prefix: bool,
+                first_create: bool,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, Result<Vec<crate::infosync::EtcdKv>, Error>> {
+                assert_eq!(key, AUTO_ID_LEADER_PATH);
+                assert!(first_create);
+                let val = self.leader.lock().clone();
+                Box::pin(async move {
+                    Ok(match val {
+                        Some(addr) => vec![crate::infosync::EtcdKv {
+                            key: format!("{AUTO_ID_LEADER_PATH}/lease1").into_bytes(),
+                            value: addr.into_bytes(),
+                        }],
+                        None => Vec::new(),
+                    })
+                })
+            }
+            fn put(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<i64>,
+                _: Duration,
+            ) -> BoxFuture<'_, Result<(), Error>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn put_mono_once(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<i64>,
+                _: Duration,
+            ) -> BoxFuture<'_, Result<bool, Error>> {
+                Box::pin(async { Ok(true) })
+            }
+            fn delete(&self, _: &str, _: Duration) -> BoxFuture<'_, Result<(), Error>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn new_session(
+                &self,
+                _: i64,
+            ) -> BoxFuture<'_, Result<crate::infosync::EtcdSession, Error>> {
+                unimplemented!()
+            }
+            fn revoke_lease(&self, _: i64, _: Duration) -> BoxFuture<'_, Result<(), Error>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn watch_key(
+                &self,
+                _: &str,
+            ) -> BoxFuture<'_, Result<tokio::sync::mpsc::Receiver<()>, Error>> {
+                unimplemented!()
+            }
+            fn watch_prefix(
+                &self,
+                _: &str,
+            ) -> BoxFuture<'_, Result<tokio::sync::mpsc::Receiver<()>, Error>> {
+                unimplemented!()
+            }
+        }
+
+        // 1. Live leader in etcd: Domain::set_etcd_client automatically wires StoreRequirement's
+        //    ClientDiscover to talk to the in-process HTTP/2 gRPC server.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = TokioIo::new(stream);
+            let _ = ServerBuilder::new(TokioExecutor::new())
+                .http2_only()
+                .serve_connection(
+                    io,
+                    service_fn(move |req: hyper::Request<Incoming>| async move {
+                        assert_eq!(req.uri().path(), ALLOC_AUTO_ID_PATH);
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let pb_req = AutoIdRequestPb::decode(&body[5..]).unwrap();
+                        assert_eq!(pb_req.n, 0);
+                        assert_eq!(pb_req.db_id, 3);
+                        assert_eq!(pb_req.tbl_id, 88);
+                        assert_eq!(pb_req.keyspace_id, NULLSPACE_ID);
+                        let payload = AutoIdResponsePb {
+                            min: 77,
+                            max: 77,
+                            errmsg: Vec::new(),
+                        }
+                        .encode_to_vec();
+                        let mut frame = BytesMut::with_capacity(5 + payload.len());
+                        frame.put_u8(0);
+                        frame.put_u32(payload.len() as u32);
+                        frame.put_slice(&payload);
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .header("grpc-status", "0")
+                                .body(Full::new(frame.freeze()))
+                                .unwrap(),
+                        )
+                    }),
+                )
+                .await;
+        });
+
+        let dom = mock_test_domain();
+        let etcd = Arc::new(StubEtcd {
+            leader: Mutex::new(Some(addr.to_string())),
+        });
+        dom.set_etcd_client(Some(
+            Arc::clone(&etcd) as Arc<dyn crate::infosync::EtcdBackend>
+        ));
+        assert!(dom.auto_id_client().is_some());
+
+        let opts = [
+            AllocOption::CustomAutoIncCache(CustomAutoIncCacheOption(1)),
+            AllocOption::TableInfoVersion(AllocOptionTableInfoVersion(TableInfoVersion5)),
+        ];
+        let alloc = new_allocator(
+            Some(&dom.requirement),
+            3,
+            88,
+            false,
+            AutoIncrementType,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(alloc.next_global_auto_id().await.unwrap(), 78);
+        srv.abort();
+
+        // 2. Missing leader in etcd (no Go TiDB node): bounded timeout returns error cleanly
+        //    without hanging the session.
+        let empty_etcd: Arc<dyn crate::infosync::EtcdBackend> = Arc::new(StubEtcd {
+            leader: Mutex::new(None),
+        });
+        let discover: Arc<dyn tidb_infoschema::autoid::AutoIDLeaderDiscover> =
+            Arc::new(EtcdBackendAutoIDDiscover {
+                backend: empty_etcd,
+                ctrl_handle: Arc::clone(&dom.ctrl_handle),
+            });
+        let dialer: Arc<dyn tidb_infoschema::autoid::AutoIDRpcDialer> =
+            Arc::new(tidb_store::autoid_client::TonicAutoIDDialer::new());
+        dom.set_auto_id_client(Some(Arc::new(
+            tidb_infoschema::autoid::new_client_discover(discover, dialer)
+                .with_request_timeout(Duration::from_millis(550)),
+        )));
+        let alloc_no_leader = new_allocator(
+            Some(&dom.requirement),
+            3,
+            88,
+            false,
+            AutoIncrementType,
+            &opts,
+        )
+        .unwrap();
+        let err = alloc_no_leader.next_global_auto_id().await.unwrap_err();
+        assert!(
+            err.to_string().contains("context deadline exceeded")
+                && err.to_string().contains("autoid service leader not found"),
+            "unexpected missing-leader error: {err}"
+        );
     }
 }

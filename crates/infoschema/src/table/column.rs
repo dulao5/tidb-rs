@@ -623,9 +623,9 @@ fn get_col_default_expr_value(
     default_value: &str,
 ) -> Result<Datum, Error> {
     let expr = format!("select {default_value}");
-    let out = tidb_parser::parse(&expr, &tidb_parser::ParseOptions::default())
-        .map_err(|e| tidb_base::errors::new(e.to_string()))?;
-    let default_expr = match out.stmts.first() {
+    // Match Go: ignore the parse error and fail in buildSimpleExpr with "expression node should be present".
+    let parsed = tidb_parser::parse(&expr, &tidb_parser::ParseOptions::default()).ok();
+    let default_expr = match parsed.as_ref().and_then(|out| out.stmts.first()) {
         Some(ast::Stmt::Select(sel)) => {
             match sel.fields.fields.first().and_then(|f| f.expr.as_ref()) {
                 Some(e) => e,
