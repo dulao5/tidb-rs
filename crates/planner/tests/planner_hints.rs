@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked_by;
 use tidb_base::mysql::{NotNullFlag, PriKeyFlag, SQLMode, TypeLong, TypeVarchar};
 use tidb_model::{ColumnInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
 use tidb_parser::model::CIStr;
@@ -440,11 +439,15 @@ fn leading_hint_across_three_tables_and_resource_group_and_set_var_folding() {
         assert!(warns.is_empty(), "sql={sql} unexpected warns={warns:?}");
     }
 
-    // Regression: RESOURCE_GROUP hint must fail closed at D15.2 rather than emitting warning 8250.
-    let err = plan_sql("SELECT /*+ RESOURCE_GROUP(rg1) */ a FROM t1")
-        .err()
-        .expect("expected D15.2 boundary");
-    assert_eq!(blocked_by(&err), Some("D15.2"));
+    // Regression (D15.2 S1): RESOURCE_GROUP(rg1) for a nonexistent group matches Go v8.5.8 —
+    // planning succeeds with warning 8250 ("Unknown resource group 'rg1'") instead of failing.
+    let (_, rg_warns, _) = plan_sql("SELECT /*+ RESOURCE_GROUP(rg1) */ a FROM t1").unwrap();
+    assert!(
+        rg_warns
+            .iter()
+            .any(|w| w.contains("8250") || w.contains("Unknown resource group 'rg1'")),
+        "expected warning 8250 for unknown resource group 'rg1', got {rg_warns:?}"
+    );
 
     // Regression: SET_VAR(div_precision_increment=8) refreshes expr_ctx before constant folding
     // so `1/3` folds with scale 8 (`0.33333333`) rather than stale default 4 (`0.3333`).
