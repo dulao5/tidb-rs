@@ -676,7 +676,7 @@ mod tests {
         use tidb_planner::PhysicalPlan;
         use tidb_planner::core::common_plans::{Simple, SimpleKillStmt, SimpleStmt};
         use tidb_planner::core::physical_plans::{PhysicalLimit, PhysicalTableDual};
-        use tidb_planner::core::point_get_plan::PointGetPlan;
+        use tidb_planner::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
         use tidb_planner::property::StatsInfo;
 
         let threshold = tidb_base::config::get_global_config()
@@ -704,6 +704,31 @@ mod tests {
         // 2. PointGetPlan has stats_count() == 1.0 (below default expensive_threshold).
         let pg: Plan = Arc::new(PointGetPlan::default());
         assert!(!is_physical_plan_need_lower_priority(&pg));
+
+        // 2b. BatchPointGetPlan carries stats_info (set by BatchPointGetPlan::init) and is
+        //     evaluated via StatsCount() just like Go.
+        let bpg_small: Plan = Arc::new(BatchPointGetPlan::default().init(
+            &ctx,
+            Some(Arc::new(StatsInfo {
+                row_count: threshold,
+                ..Default::default()
+            })),
+            tidb_expression::new_schema(Vec::new()),
+            tidb_types::field_name::NameSlice::new(),
+            0,
+        ));
+        assert!(!is_physical_plan_need_lower_priority(&bpg_small));
+        let bpg_large: Plan = Arc::new(BatchPointGetPlan::default().init(
+            &ctx,
+            Some(Arc::new(StatsInfo {
+                row_count: threshold + 1.0,
+                ..Default::default()
+            })),
+            tidb_expression::new_schema(Vec::new()),
+            tidb_types::field_name::NameSlice::new(),
+            0,
+        ));
+        assert!(is_physical_plan_need_lower_priority(&bpg_large));
 
         // 3. Plan at or below threshold returns false; strictly above returns true.
         let at_thresh: Plan = Arc::new(

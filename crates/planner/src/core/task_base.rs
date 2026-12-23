@@ -16,6 +16,7 @@
 //!   (`M-CTX`).
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
@@ -498,15 +499,18 @@ impl CopTask {
 
     /// `convertToRootTaskImpl`.
     ///
-    /// - When the leaf `PhysicalTableScan` has virtual generated columns, expands its dependent
-    ///   base columns via [`expand_virtual_column`] on a copy-on-write path (`make_mut_plan` /
-    ///   `map_children`) and propagates the expanded schema to any `PhysicalLimit` ancestor inside
-    ///   `table_plan` (in Go, pushed-down `PhysicalLimit` shares `*Schema` with its child so
-    ///   virtual columns resolve cleanly). When the expansion adds columns and `!self.need_extra_proj`,
-    ///   sets `need_extra_proj = true` and `origin_schema = Some(prev_schema)` so the reader is
-    ///   wrapped in an extra `PhysicalProjection`, matching Go v8.5.8 (`task_base.go:355-374`).
+    /// - In Go (`pkg/planner/core/task_base.go:355-374`), `ExpandVirtualColumn` mutates the shared
+    ///   `*PhysicalTableScan`'s `Columns` and `schema` in place, so the first conversion of a
+    ///   `CopTask` sharing that scan sees `len(ts.Columns) > prevColumnLen` and sets
+    ///   `needExtraProj = true`, while any later conversion of a sibling task sharing the same scan
+    ///   sees the already-expanded columns and adds no extra `PhysicalProjection`.
+    /// - Rust emulates that shared-pointer aliasing via `PhysicalTableScan::virtual_cols_expanded`
+    ///   (`AtomicBool`): every conversion expands its copy-on-write leaf scan (and refreshes any
+    ///   pushed-down `PhysicalLimit` ancestor schema per `task.go:649-650`) so the reader can
+    ///   evaluate the virtual columns, while only the first conversion (`!already_expanded`) sets
+    ///   `need_extra_proj = true` and `origin_schema = Some(prev_schema)` (D10.1 spec §5 item 1).
     /// - A join in the table plan (`PhysicalHashJoin`, TiFlash MPP) remains a boundary stub.
-    // go: CopTask.convertToRootTaskImpl L2 (TiFlash PhysicalHashJoin in table_plan is a boundary stub; Rust expands virtual columns via copy-on-write rather than Go's shared-pointer mutation)
+    // go: CopTask.convertToRootTaskImpl L2 (TiFlash PhysicalHashJoin in table_plan is a boundary stub; Go's in-place task_base.go:355-374 shared-scan ExpandVirtualColumn aliasing is emulated via copy-on-write plus PhysicalTableScan.virtual_cols_expanded AtomicBool)
     pub fn convert_to_root_task_impl(&mut self, ctx: &PlanCtx<'_>) -> Result<RootTask, Error> {
         // copTasks are run in parallel, to make the estimated cost closer to execution time, we amortize
         // the cost to cop iterator workers. According to `CopClient::Send`, the concurrency
@@ -525,7 +529,18 @@ impl CopTask {
                     let columns =
                         expand_virtual_column(&ts.columns, &mut expanded_schema, table_columns);
                     if columns.len() > prev_column_len {
-                        Some((ColInfos::from(columns), expanded_schema, prev_schema))
+                        // Go (`task_base.go:366-373`) mutates the shared `*PhysicalTableScan` in
+                        // place, so subsequent conversions of tasks sharing this scan observe
+                        // `len(ts.Columns) == prevColumnLen` and skip injecting a duplicate
+                        // `PhysicalProjection`.
+                        let already_expanded =
+                            ts.virtual_cols_expanded.swap(true, Ordering::Relaxed);
+                        Some((
+                            ColInfos::from(columns),
+                            expanded_schema,
+                            prev_schema,
+                            already_expanded,
+                        ))
                     } else {
                         None
                     }
@@ -533,9 +548,9 @@ impl CopTask {
                     None
                 }
             };
-            if let Some((expanded_cols, expanded_schema, prev_schema)) = expand {
+            if let Some((expanded_cols, expanded_schema, prev_schema, already_expanded)) = expand {
                 apply_expanded_table_scan(table_plan, expanded_cols, expanded_schema);
-                if !self.need_extra_proj {
+                if !already_expanded && !self.need_extra_proj {
                     // Add a projection to make sure not to output extract columns.
                     self.need_extra_proj = true;
                     self.origin_schema = Some(Arc::new(prev_schema));

@@ -1492,7 +1492,7 @@ pub fn reset_row_count_as_zero_recursively(p: &mut PhysicalPlanRef) {
 }
 
 /// PhysicalTableScan represents a table scan plan.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct PhysicalTableScan {
     /// The embedded `physicalSchemaProducer`.
     pub sp: PhysicalSchemaProducer,
@@ -1573,6 +1573,53 @@ pub struct PhysicalTableScan {
     pub grouped_ranges: Vec<Vec<Range>>,
     /// GroupByColIdxs.
     pub group_by_col_idxs: Vec<isize>,
+    /// Emulates Go's in-place `ExpandVirtualColumn` aliasing on a shared `*PhysicalTableScan`
+    /// across multiple `CopTask.convertToRootTaskImpl` calls (`pkg/planner/core/task_base.go:355-374`).
+    /// Once the first conversion expands virtual columns on a shared scan, subsequent conversions
+    /// of sibling tasks sharing the same `Arc<PhysicalTableScan>` still expand their own copy-on-write
+    /// columns/schema but skip injecting a duplicate extra `PhysicalProjection` (D10.1 spec §5 item 1).
+    pub virtual_cols_expanded: AtomicBool,
+}
+
+// glue: N1 structural copy (clone_node) for AtomicBool field
+impl Clone for PhysicalTableScan {
+    fn clone(&self) -> Self {
+        Self {
+            sp: self.sp.clone(),
+            access_condition: self.access_condition.clone(),
+            filter_condition: self.filter_condition.clone(),
+            late_materialization_filter_condition: self
+                .late_materialization_filter_condition
+                .clone(),
+            table: Arc::clone(&self.table),
+            columns: self.columns.clone(),
+            db_name: self.db_name.clone(),
+            ranges: self.ranges.clone(),
+            table_as_name: self.table_as_name.clone(),
+            physical_table_id: self.physical_table_id,
+            range_info: self.range_info.clone(),
+            handle_idx: self.handle_idx.clone(),
+            handle_cols: self.handle_cols.clone(),
+            store_type: self.store_type,
+            is_mpp_or_batch_cop: self.is_mpp_or_batch_cop,
+            is_partition: self.is_partition,
+            keep_order: self.keep_order,
+            desc: self.desc,
+            by_items: self.by_items.clone(),
+            is_child_of_index_look_up: self.is_child_of_index_look_up,
+            plan_part_info: self.plan_part_info.clone(),
+            tbl_cols: self.tbl_cols.clone(),
+            tbl_col_hists: self.tbl_col_hists.clone(),
+            prop: self.prop.clone(),
+            const_cols_by_cond: self.const_cols_by_cond.clone(),
+            used_stats_info: self.used_stats_info.clone(),
+            grouped_ranges: self.grouped_ranges.clone(),
+            group_by_col_idxs: self.group_by_col_idxs.clone(),
+            virtual_cols_expanded: AtomicBool::new(
+                self.virtual_cols_expanded.load(Ordering::Relaxed),
+            ),
+        }
+    }
 }
 
 /// `unsafe.Sizeof(PhysicalTableScan{})` on 64-bit Go (`emptyPhysicalTableScanSize`).

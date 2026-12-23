@@ -580,6 +580,44 @@ fn projection_and_filter_expressions_referencing_virtual_columns() {
     );
 }
 
+#[test]
+fn double_converted_cop_task_matches_go_explain_projection_above_topn() {
+    // Regression test for #1519 review (D10.1 spec §5 item 1):
+    // When `FindBestTask` converts a shared `CopTask` with virtual columns more than once, Go's
+    // in-place `ExpandVirtualColumn` (`task_base.go:355-374`) skips adding a duplicate extra
+    // `PhysicalProjection` on the 2nd conversion. For both chained (`v_chain`) and single-level
+    // (`v_mix`) virtual columns, `SELECT * FROM (SELECT v FROM t_mix ORDER BY v LIMIT 3) x ORDER BY v`
+    // must match Go v8.5.8's plan shape: `Projection -> TopN -> TableReader -> TableFullScan`
+    // (NOT `TopN -> Projection -> TableReader`).
+    for sql in [
+        "SELECT * FROM (SELECT v_chain FROM t_mix ORDER BY v_chain LIMIT 3) x ORDER BY v_chain",
+        "SELECT * FROM (SELECT v_mix FROM t_mix ORDER BY v_mix LIMIT 3) x ORDER BY v_mix",
+    ] {
+        let plan = plan_sql(sql, |_| {}).unwrap();
+        assert_eq!(
+            plan.tp(),
+            "Projection",
+            "expected Go v8.5.8 top-level Projection for `{sql}`, got {}",
+            plan.tp()
+        );
+        let child = &plan.children()[0];
+        assert_eq!(
+            child.tp(),
+            "TopN",
+            "expected TopN directly below Projection for `{sql}`, got {}",
+            child.tp()
+        );
+        let grand = &child.children()[0];
+        assert_eq!(
+            grand.tp(),
+            "TableReader",
+            "expected TableReader directly below TopN (no duplicate inner Projection) for `{sql}`, got {}",
+            grand.tp()
+        );
+        assert_eq!(plan.schema().len(), 1);
+    }
+}
+
 fn collect_selection_conds(p: &dyn PhysicalPlan, out: &mut Vec<String>) {
     let ev = es::new_eval_context(vec![]);
     if let Some(sel) = p.as_any().downcast_ref::<PhysicalSelection>() {

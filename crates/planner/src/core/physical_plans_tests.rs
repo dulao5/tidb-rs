@@ -2936,9 +2936,11 @@ fn d101_s1_small_helpers_and_cop_task_cow_virtual_expansion() {
     assert!(!rows.is_empty(), "expected rendered explain rows");
 
     // 5. CopTask.convertToRootTaskImpl with PhysicalLimit -> PhysicalTableScan expands virtual
-    //    column base dependencies via copy-on-write, refreshes PhysicalLimit's schema, wraps
-    //    TableReader in an extra Projection(origin_schema), and leaves the original CopTask's
-    //    TableScan unmutated so a second conversion behaves identically.
+    //    column base dependencies via copy-on-write, refreshes PhysicalLimit's schema, and
+    //    emulates Go's shared-scan in-place aliasing (`task_base.go:355-374`): the 1st conversion
+    //    wraps TableReader in an extra Projection(origin_schema), while a 2nd conversion of a
+    //    task sharing the same TableScan still expands its copy-on-write columns/schema (and
+    //    refreshes PhysicalLimit) without injecting a duplicate extra Projection.
     let mk_col_info = |id: i64, name: &str| {
         Arc::new(ColumnInfo {
             id,
@@ -2980,37 +2982,72 @@ fn d101_s1_small_helpers_and_cop_task_cow_virtual_expansion() {
     let root1 = cop.convert_to_root_task(&ctx).unwrap();
     let root2 = cop.convert_to_root_task(&ctx).unwrap();
 
-    // Original CopTask's TableScan remains unexpanded (1 col) due to copy-on-write.
+    // Original CopTask's TableScan stays unmutated on its columns/schema, but carries the
+    // shared `virtual_cols_expanded` flag set by the 1st conversion.
     assert_eq!(
         ts_ref.schema().len(),
         1,
-        "shared source TableScan must remain unmutated"
+        "shared source TableScan columns/schema stay unmutated"
     );
-    for root in [root1, root2] {
-        let p = root.plan().expect("root plan");
-        let proj = p
-            .as_any()
-            .downcast_ref::<PhysicalProjection>()
-            .expect("expected extra PhysicalProjection above TableReader");
-        assert_eq!(proj.schema().len(), 1, "origin_schema keeps only [v]");
-        let tr = proj.children()[0]
-            .as_any()
-            .downcast_ref::<PhysicalTableReader>()
-            .expect("expected PhysicalTableReader child");
-        // Reader schema and pushed-down Limit schema must both include expanded base column `a`.
-        assert_eq!(tr.schema().len(), 2, "TableReader schema must be [v, a]");
-        let tp = tr.table_plan.as_ref().expect("table_plan");
-        assert_eq!(tp.kind(), PhysicalKind::Limit);
-        assert_eq!(
-            tp.schema().len(),
-            2,
-            "pushed-down PhysicalLimit schema must be refreshed to [v, a]"
-        );
-        let leaf = tp.children()[0]
+    assert!(
+        ts_ref
             .as_any()
             .downcast_ref::<PhysicalTableScan>()
-            .expect("PhysicalTableScan leaf");
-        assert_eq!(leaf.columns.len(), 2);
-        assert_eq!(leaf.schema().len(), 2);
-    }
+            .unwrap()
+            .virtual_cols_expanded
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "1st conversion must mark shared TableScan as virtual_cols_expanded"
+    );
+
+    // 1st conversion: extra PhysicalProjection([v]) -> PhysicalTableReader([v, a]).
+    let p1 = root1.plan().expect("root1 plan");
+    let proj1 = p1
+        .as_any()
+        .downcast_ref::<PhysicalProjection>()
+        .expect("1st conversion must add extra PhysicalProjection above TableReader");
+    assert_eq!(proj1.schema().len(), 1, "origin_schema keeps only [v]");
+    let tr1 = proj1.children()[0]
+        .as_any()
+        .downcast_ref::<PhysicalTableReader>()
+        .expect("expected PhysicalTableReader child");
+    assert_eq!(tr1.schema().len(), 2, "TableReader schema must be [v, a]");
+    let tp1 = tr1.table_plan.as_ref().expect("table_plan");
+    assert_eq!(tp1.kind(), PhysicalKind::Limit);
+    assert_eq!(
+        tp1.schema().len(),
+        2,
+        "pushed-down PhysicalLimit schema must be refreshed to [v, a]"
+    );
+    let leaf1 = tp1.children()[0]
+        .as_any()
+        .downcast_ref::<PhysicalTableScan>()
+        .expect("PhysicalTableScan leaf");
+    assert_eq!(leaf1.columns.len(), 2);
+    assert_eq!(leaf1.schema().len(), 2);
+
+    // 2nd conversion of a task sharing the same TableScan: NO duplicate extra Projection
+    // (matches Go task_base.go:366-373), while still expanding its own copy-on-write scan/Limit.
+    let p2 = root2.plan().expect("root2 plan");
+    let tr2 = p2
+        .as_any()
+        .downcast_ref::<PhysicalTableReader>()
+        .expect("2nd conversion of shared scan must NOT add a duplicate PhysicalProjection");
+    assert_eq!(
+        tr2.schema().len(),
+        2,
+        "2nd conversion TableReader schema must still be expanded [v, a]"
+    );
+    let tp2 = tr2.table_plan.as_ref().expect("table_plan");
+    assert_eq!(tp2.kind(), PhysicalKind::Limit);
+    assert_eq!(
+        tp2.schema().len(),
+        2,
+        "2nd conversion pushed-down PhysicalLimit schema must still be refreshed to [v, a]"
+    );
+    let leaf2 = tp2.children()[0]
+        .as_any()
+        .downcast_ref::<PhysicalTableScan>()
+        .expect("PhysicalTableScan leaf");
+    assert_eq!(leaf2.columns.len(), 2);
+    assert_eq!(leaf2.schema().len(), 2);
 }
