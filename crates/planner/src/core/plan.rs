@@ -34,9 +34,9 @@ use crate::util::misc::clone_exprs;
 /// `enforceProperty` adds a `PhysicalSort` (and MPP exchangers) on top of a task to give it
 /// the property `p`.
 ///
-/// The MPP exchanger (`MppTask.enforceExchanger`) is outside the first vertical slice: a
-/// boundary stub on that branch.
-// go: enforceProperty L2 (the MPP exchanger is blocked-by:D10.1)
+/// The MPP exchanger (`MppTask.enforceExchanger`) belongs to `DEF.MPP`: a boundary stub on that
+/// branch.
+// go: enforceProperty L2 (the MPP exchanger is blocked-by:DEF.MPP)
 pub fn enforce_property(
     p: &PhysicalProperty,
     mut tsk: Task,
@@ -55,9 +55,9 @@ pub fn enforce_property(
             );
             return Ok(Task::invalid_task());
         }
-        // glue: blocked-by:D10.1 (MppTask.enforceExchanger; MPP is outside the first slice)
+        // glue: blocked-by:DEF.MPP (MppTask.enforceExchanger; MPP is deferred to DEF.MPP)
         return Err(blocked(
-            "D10.1",
+            "DEF.MPP",
             "enforceProperty of an MPP task (enforceExchanger)",
         ));
     }

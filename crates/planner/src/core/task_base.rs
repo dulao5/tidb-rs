@@ -315,12 +315,12 @@ impl MppTask {
     /// ConvertToRootTaskImpl implements Task interface.
     ///
     /// The MPP gather (`PhysicalExchangeSender` under a TiFlash `PhysicalTableReader`,
-    /// `collectPartitionInfosFromMPPPlan`) is outside the first vertical slice.
-    // glue: stub of MppTask.ConvertToRootTaskImpl, blocked-by:D10.1 (the MPP exchange sender and the TiFlash reader are outside the first slice)
+    /// `collectPartitionInfosFromMPPPlan`) belongs to `DEF.MPP`.
+    // glue: stub of MppTask.ConvertToRootTaskImpl, blocked-by:DEF.MPP (the MPP exchange sender and the TiFlash reader)
     pub fn convert_to_root_task_impl(&mut self, ctx: &PlanCtx<'_>) -> Result<RootTask, Error> {
         let _ = ctx;
         Err(blocked(
-            "D10.1",
+            "DEF.MPP",
             "MppTask.ConvertToRootTaskImpl (the MPP exchange sender)",
         ))
     }
@@ -665,7 +665,7 @@ impl CopTask {
 
 /// Go's walk from the table plan's root to its leaf `PhysicalTableScan`
 /// (`tp.(*PhysicalTableScan)`); a node with several children is a `PhysicalHashJoin`
-/// (TiFlash), outside the first slice.
+/// (TiFlash), deferred to `DEF.MPP`.
 // glue: the leaf walk of CopTask.convertToRootTaskImpl
 fn leaf_table_scan(table_plan: &PhysicalPlanRef) -> Result<&PhysicalTableScan, Error> {
     let mut tp = table_plan;
@@ -673,9 +673,9 @@ fn leaf_table_scan(table_plan: &PhysicalPlanRef) -> Result<&PhysicalTableScan, E
         if tp.children().len() == 1 {
             tp = &tp.children()[0];
         } else {
-            // glue: blocked-by:D10.1 (PhysicalHashJoin in a TiFlash table plan is outside the first slice)
+            // glue: blocked-by:DEF.MPP (PhysicalHashJoin in a TiFlash table plan)
             return Err(blocked(
-                "D10.1",
+                "DEF.MPP",
                 "a join in the table plan of a cop task (PhysicalHashJoin)",
             ));
         }

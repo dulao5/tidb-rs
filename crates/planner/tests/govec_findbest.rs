@@ -76,10 +76,10 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // `SELECT NAME_CONST('n', 1) FROM t2` result-column naming hits `eval_ast_expr` (D09.2).
     ("D09.2", 2),
-    // 4 TiFlash replica records (`sys/tiflash`, blocked-by:D10.1 at convert_to_table_scan).
+    // 4 TiFlash replica records (`sys/tiflash`, blocked-by:DEF.MPP at convert_to_table_scan)
+    // + 2 MPP hash-join records (`blocked-by:DEF.MPP`).
     // (The 3 `sys/gc_substitute` virtual-column records now plan via D10.1 S1 with 0 diffs.)
-    ("D10.1", 4),
-    ("DEF.MPP", 2),
+    ("DEF.MPP", 6),
     // Static partition pruning mode (B1 / EXC.B: mock context has skip_missing_partition_stats = false & no global stats).
     ("EXC.B", 4),
 ];

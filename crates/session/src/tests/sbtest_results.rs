@@ -4415,7 +4415,7 @@ fn tiflash_boundary_is_planned_again_with_tikv_paths() {
     let err = compile_error(&mut s, sql);
     let block = tidb_base::blocked::blocked_by(&err).map(str::to_owned);
     assert!(
-        matches!(block.as_deref(), Some("DEF.MPP" | "D10.1" | "D10.7")),
+        matches!(block.as_deref(), Some("DEF.MPP" | "D10.7")),
         "{sql}: {err}"
     );
     assert!(crate::session::should_replan_without_tiflash(
@@ -4506,7 +4506,7 @@ fn tiflash_only_engines_are_not_planned_again() {
     assert!(
         matches!(
             tidb_base::blocked::blocked_by(&err),
-            Some("DEF.MPP" | "D10.1" | "D10.7")
+            Some("DEF.MPP" | "D10.7")
         ),
         "{sql}: {err}"
     );
@@ -4522,7 +4522,7 @@ fn tiflash_replan_guard_takes_only_tiflash_boundaries() {
     use tidb_base::blocked::blocked;
     let (_store, mut s) = sysbench_session();
     let mpp = blocked("DEF.MPP", "MPP join");
-    let scan = blocked("D10.1", "a TiFlash table scan");
+    let scan = blocked("DEF.MPP", "a TiFlash table scan");
     let merge = blocked("D10.7", "index merge paths");
     let other = blocked("D12.2", "an executor");
     let not_blocked = tidb_base::errors::new("some error");

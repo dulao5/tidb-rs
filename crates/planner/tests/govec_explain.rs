@@ -1198,9 +1198,9 @@ fn is_batch_point_get_redact_ruling_diff(
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // The TiFlash replica records (specs/DEF.MPP-mpp-planner/spec.md §6.2, part MP0): a table
     // with a TiFlash replica stops at the TiFlash table scan
-    // (crates/planner/src/core/find_best_task.rs convert_to_table_scan, blocked-by:D10.1;
+    // (crates/planner/src/core/find_best_task.rs convert_to_table_scan, blocked-by:DEF.MPP;
     // MP2 removes it).
-    ("D10.1", 4),
+    ("DEF.MPP", 4),
 ];
 
 /// The ops of `explain_encode.go`, replayed by their own tests.

@@ -35,3 +35,10 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'package(tidb-expr-pushdown-oracle) & binary(copr_eval_oracle)'
 # Each test evaluates the full pushdown oracle corpus (~65s per test on arm64).
 slow-timeout = { period = "90s", terminate-after = 5 }
+
+[[profile.ci.overrides]]
+filter = 'package(tidb-server) & binary(auth_no_steal)'
+# Timing-sensitive 1-worker no-steal concurrency regression test (#1520): hold
+# all runner slots exclusively (~1.5s) so concurrent test binaries do not starve
+# the single server worker on shared CI runners.
+threads-required = "num-cpus"
