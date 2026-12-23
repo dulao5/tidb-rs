@@ -1380,6 +1380,8 @@ mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: crate::status::OptimizeTraceStatusConfig::default(),
         };
         let status_task = tokio::spawn(async move {

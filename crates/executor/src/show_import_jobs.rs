@@ -318,6 +318,7 @@ pub(crate) async fn get_import_job(
     let opts = RestrictedSqlOptions {
         internal_request_source: Some(InternalImportInto),
         ignore_warning: true,
+        ..Default::default()
     };
     let res = exec
         .exec_restricted_sql_async(&sql, &[RestrictedSqlArg::Int(job_id)], opts)
@@ -343,6 +344,7 @@ pub(crate) async fn get_all_viewable_import_jobs(
     let opts = RestrictedSqlOptions {
         internal_request_source: Some(InternalImportInto),
         ignore_warning: true,
+        ..Default::default()
     };
     let res = if has_super_priv {
         exec.exec_restricted_sql_async(BASE_QUERY_SQL, &[], opts)
@@ -370,6 +372,7 @@ pub(crate) async fn get_task_imported_rows(
     let opts = RestrictedSqlOptions {
         internal_request_source: Some(InternalDistTask),
         ignore_warning: true,
+        ..Default::default()
     };
     let task_sql = "SELECT id, meta FROM mysql.tidb_global_task WHERE task_key = %? \
         UNION SELECT id, meta FROM mysql.tidb_global_task_history WHERE task_key = %?";

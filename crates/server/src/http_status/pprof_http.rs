@@ -903,6 +903,8 @@ mod tests {
             storage: None,
             info_schema_fn: None,
             stats_handle: None,
+            domain: None,
+            metrics_profile_factory: None,
         }
     }
 

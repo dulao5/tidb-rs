@@ -18,8 +18,9 @@ tidb-chunk = { workspace = true }
 tidb-types = { workspace = true }
 # Execution details (StmtExecDetails.write_sql_resp_duration).
 tidb-execdetails = { workspace = true }
-# Storage interface (TiDBDriver).
+# Storage interface (TiDBDriver) and TiKV helper diagnostics (D03.2 S2b, rank 7 < 16).
 tidb-kv = { workspace = true }
+tidb-store = { workspace = true }
 # Key encoding / table row & index encoding for HTTP status handlers (D03.2 S2a, ranks 4 & 6 < 16).
 tidb-codec = { workspace = true }
 tidb-tablecodec = { workspace = true }

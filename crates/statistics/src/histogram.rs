@@ -986,6 +986,25 @@ pub fn deep_slice<T: Clone>(s: &[T]) -> Vec<T> {
     s.to_vec()
 }
 
+/// HistogramToProto converts Histogram to its protobuf representation.
+/// Note that when this is used, the lower/upper bound in the bucket must be BytesDatum.
+// go: HistogramToProto L1
+pub fn histogram_to_proto(hg: &Histogram) -> tipb::Histogram {
+    let mut proto_hg = tipb::Histogram::new();
+    proto_hg.set_ndv(hg.ndv);
+    let buckets = proto_hg.mut_buckets();
+    for i in 0..hg.len() {
+        let mut bkt = tipb::Bucket::new();
+        bkt.set_count(hg.buckets[i].count);
+        bkt.set_lower_bound(deep_slice(hg.get_lower(i).get_bytes()));
+        bkt.set_upper_bound(deep_slice(hg.get_upper(i).get_bytes()));
+        bkt.set_repeats(hg.buckets[i].repeat);
+        bkt.set_ndv(hg.buckets[i].ndv);
+        buckets.push(bkt);
+    }
+    proto_hg
+}
+
 /// HistogramFromProto converts Histogram from its protobuf representation.
 /// Note that we will set BytesDatum for the lower/upper bound in the bucket; decode happens later.
 // go: HistogramFromProto L1

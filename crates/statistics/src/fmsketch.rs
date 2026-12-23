@@ -75,6 +75,19 @@ impl FMSketch {
     }
 }
 
+/// FMSketchToProto converts FMSketch to its protobuf representation.
+// go: FMSketchToProto L1
+pub fn fm_sketch_to_proto(s: Option<&FMSketch>) -> tipb::FmSketch {
+    let mut proto_sketch = tipb::FmSketch::new();
+    if let Some(s) = s {
+        proto_sketch.set_mask(s.mask);
+        let mut vals: Vec<u64> = s.hashset.iter().copied().collect();
+        vals.sort_unstable();
+        proto_sketch.set_hashset(vals);
+    }
+    proto_sketch
+}
+
 /// FMSketchFromProto converts FMSketch from its protobuf representation.
 // go: FMSketchFromProto L1 [M-POOL]
 pub fn fm_sketch_from_proto(proto_sketch: Option<&tipb::FmSketch>) -> Option<FMSketch> {

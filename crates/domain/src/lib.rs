@@ -33,6 +33,7 @@ pub mod runaway_watches;
 pub mod schema_checker;
 pub mod schema_validator;
 pub mod server_id;
+pub mod stats_history;
 pub mod stats_kv;
 pub mod syncer;
 pub mod sysvar_sync;
@@ -69,6 +70,7 @@ pub use bind_info_write::{
 pub use cluster::ClusterDomainConfig;
 pub use column_stats_usage::{
     ColumnStatsUsageRow, decode_column_stats_usage_row, load_column_stats_usage,
+    load_column_stats_usage_for_table,
 };
 pub use domain::{
     AcquireServerIdFn, DEFAULT_SCHEMA_LEASE, DEFAULT_SCHEMA_RELOAD_INTERVAL, DEFAULT_STATS_LEASE,
@@ -131,6 +133,7 @@ pub use server_id::{
 };
 #[cfg(feature = "etcd")]
 pub use server_id::{ServerIdLease, find_server_rpc_url};
+pub use stats_history::table_historical_stats_to_json;
 pub use stats_kv::{DomainStatsReadSnapshot, DomainStatsStorageReader};
 pub use syncer::{
     DDL_SESSION_TTL, DDLAllSchemaVersions, DDLAllSchemaVersionsByJob, DDLGlobalSchemaVersion,
