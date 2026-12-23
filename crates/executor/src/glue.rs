@@ -450,6 +450,16 @@ pub trait SessionContext: Send {
     ) -> BoxFuture<'_, Result<Vec<TiCDCServerInfoEntry>, Error>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    /// Local CPU profiler callback for `PERFORMANCE_SCHEMA.tidb_profile_cpu` (`D06.6` S2, N0).
+    // glue: D06.6 S2 local CPU profiler hook (defaults to process-global tidb-server hook)
+    fn local_cpu_profiler(&self) -> Option<crate::profile::LocalCpuProfileFn> {
+        crate::profile::global_local_cpu_profiler()
+    }
+    /// Local jemalloc heap profiler callback for `PERFORMANCE_SCHEMA.tidb_profile_memory` (`D06.6` S2, N0).
+    // glue: D06.6 S2 local heap profiler hook (defaults to process-global poc-server hook)
+    fn local_heap_profiler(&self) -> Option<crate::profile::LocalHeapProfileFn> {
+        crate::profile::global_local_heap_profiler()
+    }
     /// Fresh-TSO scan of `mysql.analyze_jobs` returning up to 30 latest analyze jobs ordered by
     /// `update_time DESC` for `INFORMATION_SCHEMA.ANALYZE_STATUS` (`D12.13 CSD3`).
     // glue: D12.13 CSD3 Domain::fetch_analyze_jobs hook for MemTableRetriever
