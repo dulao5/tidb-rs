@@ -313,6 +313,25 @@ impl PhysicalPlan for Simple {
     fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
         Ok(Arc::new(self.clone()))
     }
+
+    /// MemoryUsage return the memory usage of Simple
+    // go: Simple.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        const SIZE_OF_POINTER: i64 = 8;
+        const SIZE_OF_SLICE: i64 = 24;
+        const SIZE_OF_INTERFACE: i64 = 16;
+        const SIZE_OF_BOOL: i64 = 1;
+        const SIZE_OF_UINT64: i64 = 8;
+        let mut base_schema_producer = SIZE_OF_POINTER
+            + SIZE_OF_SLICE
+            + self.output_names.capacity() as i64 * SIZE_OF_POINTER
+            + self.base.plan.memory_usage()
+            + self.schema.memory_usage();
+        for name in &self.output_names {
+            base_schema_producer += name.memory_usage();
+        }
+        base_schema_producer + SIZE_OF_INTERFACE + SIZE_OF_BOOL + SIZE_OF_UINT64
+    }
 }
 
 /// Set represents a plan for set stmt (`pkg/planner/core/common_plans.go:255`).
@@ -1895,6 +1914,15 @@ impl Explain {
         let sc = ctx.vars.stmt_ctx_arc();
         self.render_result_deferred(ctx)?
             .finish(&sc, self.runtime_stats_coll.as_ref())
+    }
+
+    /// GetExplainAnalyzeRowsForPlan get explain rows for plan.
+    // go: GetExplainAnalyzeRowsForPlan L1 [M-CTX]
+    pub fn get_explain_analyze_rows_for_plan(&mut self, ctx: &PlanCtx<'_>) -> Vec<Vec<String>> {
+        if self.prepare_schema().is_err() {
+            return Vec::new();
+        }
+        self.render_result(ctx).unwrap_or_default()
     }
 
     /// RenderResult renders the explain result as specified format.
