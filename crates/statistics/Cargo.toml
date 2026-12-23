@@ -44,7 +44,8 @@ arc-swap = "1"
 async-trait = { workspace = true }
 # Concurrent bounded paging for InitStats.
 futures = { workspace = true }
-# JSON decoding for mysql.stats_extended.column_ids.
+# Gzip decompression for historical stats blocks (D03.2) and JSON decoding for mysql.stats_extended.column_ids.
+flate2 = "1.0"
 serde_json = { workspace = true }
 # Bounded concurrency semaphores and cooperative yields for ControlRuntime-friendly bootstrap;
 # `block_in_place` (rt-multi-thread) for the sync-load wait on session worker threads.

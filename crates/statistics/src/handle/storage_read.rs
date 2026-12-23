@@ -1623,6 +1623,16 @@ impl StatsReader {
         .await
     }
 
+    /// Reads `(version, modify_count, count)` for `table_id` at an optional `snapshot` TS.
+    // glue: delegates to stats_meta_by_table_id_from_storage using StatsReader's storage_reader
+    pub async fn stats_meta_by_table_id_from_storage(
+        &self,
+        table_id: i64,
+        snapshot: u64,
+    ) -> Result<(u64, i64, i64), Error> {
+        stats_meta_by_table_id_from_storage(self.storage_reader.as_ref(), table_id, snapshot).await
+    }
+
     /// LoadNeededHistograms loads histograms for all needed columns/indices using ONE consistent snapshot.
     // go: pkg/statistics/handle/storage/stats_read_writer.go statsReadWriter.LoadNeededHistograms L2 (opens single StatsReadSnapshot via StatsStorageReader instead of SysSessionPool)
     pub async fn load_needed_histograms(&self, is: &InfoSchemaV2) -> Result<(), Error> {
