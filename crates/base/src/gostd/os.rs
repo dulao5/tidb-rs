@@ -8,15 +8,21 @@ use std::io::Read;
 // go-std: syscall.Errno.Error L2 (the common errnos; others: std's text without " (os error N)")
 pub fn errno_text(e: &io::Error) -> String {
     use io::ErrorKind::*;
-    // ELOOP / ENAMETOOLONG (their ErrorKinds are not stable).
-    let (eloop, enametoolong) = if cfg!(target_os = "linux") {
-        (40, 36)
-    } else {
-        (62, 63)
-    };
+    // Platform-specific raw errno codes for errnos whose ErrorKinds are unstable or absent.
+    let (eloop, enametoolong, ehostunreach, enetunreach, ehostdown, etimedout) =
+        if cfg!(target_os = "linux") {
+            (40, 36, 113, 101, 112, 110)
+        } else {
+            // Darwin / BSD ($GOROOT/src/syscall/zerrors_darwin_arm64.go).
+            (62, 63, 65, 51, 64, 60)
+        };
     match e.raw_os_error() {
         Some(c) if c == eloop => return "too many levels of symbolic links".to_owned(),
         Some(c) if c == enametoolong => return "file name too long".to_owned(),
+        Some(c) if c == ehostunreach => return "no route to host".to_owned(),
+        Some(c) if c == enetunreach => return "network is unreachable".to_owned(),
+        Some(c) if c == ehostdown => return "host is down".to_owned(),
+        Some(c) if c == etimedout => return "connection timed out".to_owned(),
         _ => {}
     }
     match e.kind() {
@@ -24,6 +30,15 @@ pub fn errno_text(e: &io::Error) -> String {
         PermissionDenied => "permission denied".to_owned(),
         NotADirectory => "not a directory".to_owned(),
         IsADirectory => "is a directory".to_owned(),
+        ConnectionRefused => "connection refused".to_owned(),
+        ConnectionReset => "connection reset by peer".to_owned(),
+        ConnectionAborted => "software caused connection abort".to_owned(),
+        BrokenPipe => "broken pipe".to_owned(),
+        AddrInUse => "address already in use".to_owned(),
+        AddrNotAvailable => "cannot assign requested address".to_owned(),
+        HostUnreachable => "no route to host".to_owned(),
+        NetworkUnreachable => "network is unreachable".to_owned(),
+        TimedOut => "i/o timeout".to_owned(),
         _ => {
             let s = e.to_string();
             let s = match s.find(" (os error") {
