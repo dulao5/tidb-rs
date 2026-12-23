@@ -39,6 +39,7 @@ use tidb_base::errno::{
 };
 use tidb_base::errors::{self, Error};
 use tidb_base::gofmt::Arg;
+use tidb_base::gostd::net as gonet;
 use tidb_base::incompatible_metadata::DedupLogSet;
 use tidb_kv::kv::{KvFuture, Storage};
 use tidb_kv::txn_scope_var::GlobalTxnScope;
@@ -2922,10 +2923,29 @@ fn compose_url(endpoint: &str, path: &str) -> String {
     format!("{base}{path}")
 }
 
+// glue: split host[:port] or [ipv6][:port] for default_http_get_fn TCP dialing
+fn split_http_host_port(host_port: &str) -> (&str, u16) {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(80);
+            return (host, port);
+        }
+    } else if let Some((host, port_str)) = host_port.rsplit_once(':')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return (host, port);
+    }
+    (host_port, 80)
+}
+
 // glue: lightweight HTTP/1.1 GET over tokio::net::TcpStream (zero extra crates)
 fn default_http_get_fn() -> HttpGetFn {
     Arc::new(|url: String| {
         Box::pin(async move {
+            let get_err = |cause: &str| errors::new(format!("Get \"{url}\": {cause}"));
             let stripped = url
                 .strip_prefix("http://")
                 .ok_or_else(|| errors::new(format!("unsupported URL scheme: {url}")))?;
@@ -2933,28 +2953,34 @@ fn default_http_get_fn() -> HttpGetFn {
                 Some(idx) => (&stripped[..idx], &stripped[idx..]),
                 None => (stripped, "/"),
             };
+            let (host, port) = split_http_host_port(host_port);
             let mut stream = tokio::time::timeout(
                 Duration::from_secs(5),
-                tokio::net::TcpStream::connect(host_port),
+                crate::prometheus::connect_tcp_go(host, port),
             )
             .await
-            .map_err(|_| errors::new("http connect timeout"))?
-            .map_err(|e| errors::new(e.to_string()))?;
+            .map_err(|_| get_err(&format!("dial tcp {host_port}: i/o timeout")))?
+            .map_err(|e| get_err(&e))?;
+            let local = stream.local_addr().ok();
+            let remote = stream.peer_addr().ok();
             let req =
                 format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
             tokio::time::timeout(Duration::from_secs(5), stream.write_all(req.as_bytes()))
                 .await
-                .map_err(|_| errors::new("http write timeout"))?
-                .map_err(|e| errors::new(e.to_string()))?;
+                .map_err(|_| get_err("context deadline exceeded"))?
+                .map_err(|e| get_err(&gonet::conn_io_error("write", local, remote, &e)))?;
             let mut raw = Vec::new();
             tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw))
                 .await
-                .map_err(|_| errors::new("http read timeout"))?
-                .map_err(|e| errors::new(e.to_string()))?;
+                .map_err(|_| get_err("context deadline exceeded"))?
+                .map_err(|e| get_err(&gonet::conn_io_error("read", local, remote, &e)))?;
+            if raw.is_empty() {
+                return Err(get_err("EOF"));
+            }
             let header_end = raw
                 .windows(4)
                 .position(|w| w == b"\r\n\r\n")
-                .ok_or_else(|| errors::new("malformed HTTP response"))?;
+                .ok_or_else(|| get_err("unexpected EOF"))?;
             let headers = String::from_utf8_lossy(&raw[..header_end]);
             let body = &raw[header_end + 4..];
             if headers
@@ -4412,5 +4438,80 @@ mod tests {
         .await
         .unwrap();
         assert!(syncer.get_global_server_state().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn default_http_get_fn_errors_match_go_net_http_wording() {
+        let http_get = default_http_get_fn();
+
+        // 1. Closed port (IP literal & hostname `localhost`) -> Go resolved-IP `Get "<url>": dial tcp <ip>:<port>: connect: connection refused`.
+        let dead_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_ln.local_addr().unwrap();
+        let dead_port = dead_addr.port();
+        drop(dead_ln);
+        let dead_url = format!("http://{dead_addr}/pd/api/v1/config");
+        let err = http_get(dead_url.clone()).await.unwrap_err().to_string();
+        assert_eq!(
+            err,
+            format!("Get \"{dead_url}\": dial tcp {dead_addr}: connect: connection refused")
+        );
+
+        let expected_localhost = tokio::net::lookup_host(("localhost", dead_port))
+            .await
+            .unwrap()
+            .next()
+            .unwrap();
+        let localhost_url = format!("http://localhost:{dead_port}/pd/api/v1/config");
+        let err = http_get(localhost_url.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "Get \"{localhost_url}\": dial tcp {expected_localhost}: connect: connection refused"
+            )
+        );
+
+        // 2. Unresolvable DNS -> Go `Get "<url>": dial tcp: lookup <host>: no such host`.
+        let dns_url = "http://nohost-1491.invalid:2379/pd/api/v1/config".to_owned();
+        let err = http_get(dns_url.clone()).await.unwrap_err().to_string();
+        assert_eq!(
+            err,
+            format!("Get \"{dns_url}\": dial tcp: lookup nohost-1491.invalid: no such host")
+        );
+
+        // 3. Clean FIN with 0 bytes -> Go `Get "<url>": EOF`.
+        let fin_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fin_addr = fin_ln.local_addr().unwrap();
+        let fin_srv = tokio::spawn(async move {
+            let (mut sock, _) = fin_ln.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tokio::time::timeout(Duration::from_millis(200), sock.read(&mut buf)).await;
+            let _ = sock.shutdown().await;
+        });
+        let fin_url = format!("http://{fin_addr}/pd/api/v1/config");
+        let err = http_get(fin_url.clone()).await.unwrap_err().to_string();
+        fin_srv.abort();
+        assert_eq!(err, format!("Get \"{fin_url}\": EOF"));
+
+        // 4. TCP RST -> Go `Get "<url>": read tcp <local>-><remote>: read: connection reset by peer`.
+        let rst_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rst_addr = rst_ln.local_addr().unwrap();
+        let rst_srv = tokio::spawn(async move {
+            let (mut sock, _) = rst_ln.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tokio::time::timeout(Duration::from_millis(200), sock.read(&mut buf)).await;
+            let _ = sock.set_zero_linger();
+            drop(sock);
+        });
+        let rst_url = format!("http://{rst_addr}/pd/api/v1/config");
+        let err = http_get(rst_url.clone()).await.unwrap_err().to_string();
+        rst_srv.abort();
+        assert!(
+            err.starts_with(&format!("Get \"{rst_url}\": read tcp 127.0.0.1:"))
+                && err.ends_with(&format!("->{rst_addr}: read: connection reset by peer")),
+            "{err}"
+        );
     }
 }

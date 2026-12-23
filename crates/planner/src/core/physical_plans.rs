@@ -1573,6 +1573,14 @@ pub struct PhysicalTableScan {
     pub grouped_ranges: Vec<Vec<Range>>,
     /// GroupByColIdxs.
     pub group_by_col_idxs: Vec<isize>,
+    /// Emulates Go's in-place `ExpandVirtualColumn` aliasing on a shared `*PhysicalTableScan`
+    /// across multiple `CopTask.convertToRootTaskImpl` calls (`pkg/planner/core/task_base.go:355-374`).
+    /// Held in an `Arc<AtomicBool>` so structural copy-on-write (`make_mut_plan` / `Clone`, e.g.
+    /// `set_stats` in `task.rs:1394` or `append_extra_handle_col` in `exhaust_physical_plans.rs:2512`
+    /// before the first conversion) continues to share the exact same flag across sibling tasks,
+    /// matching Go's single `*PhysicalTableScan` pointer; explicit deep `clone_plan()` (Go
+    /// `PhysicalTableScan.Clone`) detaches a fresh `Arc<AtomicBool>` (D10.1 spec §5 item 1).
+    pub virtual_cols_expanded: Arc<AtomicBool>,
 }
 
 /// `unsafe.Sizeof(PhysicalTableScan{})` on 64-bit Go (`emptyPhysicalTableScanSize`).
@@ -1711,6 +1719,9 @@ impl PhysicalPlan for PhysicalTableScan {
         cloned_scan.ranges = clone_ranges(&self.ranges);
         cloned_scan.table_as_name = self.table_as_name.clone();
         cloned_scan.range_info = self.range_info.clone();
+        cloned_scan.virtual_cols_expanded = Arc::new(AtomicBool::new(
+            self.virtual_cols_expanded.load(Ordering::Relaxed),
+        ));
         // runtimeFilterList is not carried, see the module doc.
         Ok(Arc::new(cloned_scan))
     }
@@ -2468,6 +2479,15 @@ pub struct PhysicalApply {
     pub outer_schema: Vec<Arc<CorrelatedColumn>>,
 }
 
+impl PhysicalApply {
+    /// PhysicalJoinImplement overrides `basePhysicalJoin.PhysicalJoinImplement` so `PhysicalApply`
+    /// is not treated as a general physical join.
+    // go: PhysicalApply.PhysicalJoinImplement L1
+    pub fn physical_join_implement(&self) -> bool {
+        false
+    }
+}
+
 impl Deref for PhysicalApply {
     type Target = PhysicalHashJoin;
 
@@ -2882,6 +2902,31 @@ impl PhysicalPlan for PhysicalMergeJoin {
             + self.compare_funcs.capacity() as i64 * SIZE_OF_FUNC
             + SIZE_OF_BOOL
     }
+}
+
+/// BuildMergeJoinPlan builds a PhysicalMergeJoin from the given fields.
+// go: BuildMergeJoinPlan L1 [M-CTX]
+pub fn build_merge_join_plan(
+    ctx: &PlanCtx<'_>,
+    join_type: JoinType,
+    left_keys: Vec<Arc<Column>>,
+    right_keys: Vec<Arc<Column>>,
+) -> PhysicalMergeJoin {
+    let base_join = BasePhysicalJoin {
+        join_type,
+        default_values: vec![
+            tidb_types::datum::new_int_datum(1),
+            tidb_types::datum::new_int_datum(1),
+        ],
+        left_join_keys: left_keys,
+        right_join_keys: right_keys,
+        ..Default::default()
+    };
+    PhysicalMergeJoin {
+        base_join,
+        ..Default::default()
+    }
+    .init(ctx, None, 0)
 }
 
 /// PhysicalIndexJoin represents the plan of index look up join.

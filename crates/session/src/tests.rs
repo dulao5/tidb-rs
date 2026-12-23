@@ -4806,6 +4806,36 @@ impl Drop for SuperReadOnlyWriteGuard {
     }
 }
 
+/// Write-locked RAII guard for temporarily toggling `RestrictedReadOnly` in tests.
+///
+/// `Drop::drop` restores `RestrictedReadOnly` before `_write_lock` is dropped, so no concurrent
+/// plan-cache reader or sibling test can observe the mutated value even when unwinding from a panic.
+struct RestrictedReadOnlyWriteGuard {
+    prev: bool,
+    _write_lock: PlanCacheKeyGlobalsWriteGuard,
+}
+
+impl RestrictedReadOnlyWriteGuard {
+    fn set(val: bool) -> Self {
+        let write_lock = lock_plan_cache_key_globals_write();
+        let prev = tidb_sessionctx::variable::tidb_vars::RestrictedReadOnly.swap(val, SeqCst);
+        Self {
+            prev,
+            _write_lock: write_lock,
+        }
+    }
+
+    fn set_value(&mut self, val: bool) {
+        tidb_sessionctx::variable::tidb_vars::RestrictedReadOnly.store(val, SeqCst);
+    }
+}
+
+impl Drop for RestrictedReadOnlyWriteGuard {
+    fn drop(&mut self) {
+        tidb_sessionctx::variable::tidb_vars::RestrictedReadOnly.store(self.prev, SeqCst);
+    }
+}
+
 struct GuardedTestCache {
     inner: tidb_planner::core::plan_cache_instance::InstancePlanCacheImpl,
     _globals_read_guard: PlanCacheKeyGlobalsReadGuard,
@@ -14423,6 +14453,7 @@ async fn set_role_end_to_end_privileges_current_role_show_grants_and_errors() {
         UserRecord,
     };
 
+    let mut rro_guard = RestrictedReadOnlyWriteGuard::set(false);
     let mut mp = MySQLPrivilege::new();
     mp.add_user(UserRecord::new("%", "u1", PrivilegeType(0)));
     mp.add_user(UserRecord::new("%", "r1", PrivilegeType(0)));
@@ -14620,8 +14651,7 @@ async fn set_role_end_to_end_privileges_current_role_show_grants_and_errors() {
         .unwrap();
 
     // Under tidb_restricted_read_only = ON, SET ROLE returns 1836 (ErrReadOnlyMode) unless RESTRICTED_REPLICA_WRITER_ADMIN is held.
-    let prev_rro = tidb_sessionctx::variable::tidb_vars::RestrictedReadOnly
-        .swap(true, std::sync::atomic::Ordering::SeqCst);
+    rro_guard.set_value(true);
     let rro_err = query_strings(&mut s, "SET ROLE NONE").await;
     // Grant RESTRICTED_REPLICA_WRITER_ADMIN to u1 -> allowed under read-only mode.
     let mut mp2 = (*priv_handle.get()).clone();
@@ -14634,8 +14664,7 @@ async fn set_role_end_to_end_privileges_current_role_show_grants_and_errors() {
     mp2.sort_all();
     priv_handle.replace(mp2);
     let rro_ok = query_strings(&mut s, "SET ROLE NONE").await;
-    tidb_sessionctx::variable::tidb_vars::RestrictedReadOnly
-        .store(prev_rro, std::sync::atomic::Ordering::SeqCst);
+    drop(rro_guard);
     assert_eq!(rro_err.unwrap_err().code(), 1836);
     rro_ok.unwrap();
     assert_eq!(
@@ -14657,25 +14686,23 @@ async fn set_resource_group_and_hint_end_to_end() {
         DynamicPrivRecord, Handle as PrivHandle, MySQLPrivilege, UserPrivileges, UserRecord,
     };
     use tidb_sessionctx::variable::tidb_vars::{
-        EnableResourceControl, EnableResourceControlStrictMode, RestrictedReadOnly,
+        EnableResourceControl, EnableResourceControlStrictMode,
     };
 
-    struct GlobalRestore(bool, bool, bool);
+    struct GlobalRestore(bool, bool);
     impl Drop for GlobalRestore {
         fn drop(&mut self) {
             EnableResourceControl.store(self.0, SeqCst);
             EnableResourceControlStrictMode.store(self.1, SeqCst);
-            RestrictedReadOnly.store(self.2, SeqCst);
         }
     }
+    let mut rro_guard = RestrictedReadOnlyWriteGuard::set(false);
     let _guard = GlobalRestore(
         EnableResourceControl.load(SeqCst),
         EnableResourceControlStrictMode.load(SeqCst),
-        RestrictedReadOnly.load(SeqCst),
     );
     EnableResourceControl.store(true, SeqCst);
     EnableResourceControlStrictMode.store(true, SeqCst);
-    RestrictedReadOnly.store(false, SeqCst);
 
     let mut mp = MySQLPrivilege::new();
     mp.add_user(UserRecord::new("%", "u_none", PrivilegeType(0)));
@@ -14852,7 +14879,7 @@ async fn set_resource_group_and_hint_end_to_end() {
     assert_eq!(s_rg.vars().resource_group_name, "default");
 
     // 7. tidb_restricted_read_only = ON rejects SET RESOURCE GROUP with 1836.
-    RestrictedReadOnly.store(true, SeqCst);
+    rro_guard.set_value(true);
     let err = s_rg
         .execute_stmt(parse("SET RESOURCE GROUP rg1"), "SET RESOURCE GROUP rg1")
         .await

@@ -29,6 +29,10 @@ blocks = ["D14.1"]
 rank = 0
 blocks = []   # D03.2 S4a: isolated _rjem_malloc_conf symbol export for jemalloc heap profiling
 
+[crate.tidb-cpu-profiler]
+rank = 0
+blocks = []   # #1472: isolated async-signal-safe SIGPROF CPU sampler (~1 MiB double-buffer)
+
 [crate.tidb-parser]
 rank = 1
 blocks = ["D02.1", "D02.2", "D02.3"]   # D02.3: parser model/types/auth/duration（忠实移植）
