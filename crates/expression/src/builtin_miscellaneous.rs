@@ -1205,7 +1205,7 @@ pub fn is_free_lock_eval(
     let lock_ctx = AdvisoryLockPropReader.advisory_lock_ctx(ctx)?;
     let raw_name = args.string(ctx, 0)?;
     let lock_name = validate_and_lower_lock_name(raw_name.as_deref(), "is_free_lock")?;
-    let lock = lock_ctx.is_used_advisory_lock(&lock_name);
+    let lock = lock_ctx.is_used_advisory_lock(&lock_name)?;
     Ok(Some(if lock > 0 { 0 } else { 1 }))
 }
 
@@ -1256,7 +1256,7 @@ pub fn is_used_lock_eval(
     let lock_ctx = AdvisoryLockPropReader.advisory_lock_ctx(ctx)?;
     let raw_name = args.string(ctx, 0)?;
     let lock_name = validate_and_lower_lock_name(raw_name.as_deref(), "is_used_lock")?;
-    let lock = lock_ctx.is_used_advisory_lock(&lock_name);
+    let lock = lock_ctx.is_used_advisory_lock(&lock_name)?;
     if lock == 0 {
         Ok(None)
     } else {

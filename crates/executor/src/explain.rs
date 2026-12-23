@@ -71,7 +71,7 @@ impl ExplainExec {
     /// Go's deferred `exec.Close` becomes a step every path of the function reaches: the body
     /// before it is one expression without early returns, and an async `Close` cannot run in
     /// a drop guard. Panics are caught at the task boundary (M-PANIC) as for every executor.
-    // go: ExplainExec.executeAnalyzeExec L2 (deferred Close is the last step on every path; the memory debug mode is a builder stub; RU details are those of a statement without resource control, RU:0.00 per ruling)
+    // go: ExplainExec.executeAnalyzeExec L2 (deferred Close is the last step on every path; the memory debug mode is a builder stub)
     async fn execute_analyze_exec(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         let mut err = Ok(());
         let run = self.explain.analyze && self.analyze_exec.is_some() && !self.executed;

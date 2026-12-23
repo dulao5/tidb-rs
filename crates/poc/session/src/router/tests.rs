@@ -760,7 +760,7 @@ fn kind_and_ast_precheck() {
             "SET @@sql_mode = '', @@global.time_zone = '+00:00'",
             Reason::Kind,
         ),
-        ("SET tidb_general_log = 1", Reason::Kind),
+        ("SET tidb_enable_ddl = OFF", Reason::Kind),
         ("SET tidb_snapshot = '2020-01-01 00:00:00'", Reason::Kind),
         ("SET tidb_read_staleness = -5", Reason::Kind),
         ("SET tx_read_ts = 1", Reason::Kind),
@@ -918,6 +918,8 @@ fn kind_and_ast_precheck() {
         "SET tidb_cost_model_version = 1",
         "SET tidb_enable_non_prepared_plan_cache = ON",
         "SET tidb_max_chunk_size = 64",
+        "SET GLOBAL tidb_general_log = 1",
+        "SET tidb_general_log = 1",
         "SELECT @tidb_current_ts, EXISTS (SELECT 1 FROM t)",
         "SELECT SLEEP(0)",
         "SELECT GET_LOCK('k', 0), RELEASE_LOCK('k'), RELEASE_ALL_LOCKS()",
@@ -2272,7 +2274,7 @@ fn last_stmt_new_then_poc() {
     assert_eq!(last.query_info.start_ts, 99, "@@tidb_last_query_info");
     assert_eq!(last.txn_info, "{\"start_ts\":99}", "@@tidb_last_txn_info");
     // A PoC statement next: it sees nothing new; a SET keeps FOUND_ROWS and LAST_INSERT_ID.
-    block_on(r.query(&mut p, "SET tidb_general_log = 0")).unwrap();
+    block_on(r.query(&mut p, "SET tidb_snapshot = ''")).unwrap();
     let last = r.last_stmt().clone();
     assert_eq!(last.engine, Engine::Poc);
     assert_eq!((last.found_rows, last.last_insert_id), (5, 7));
@@ -2311,7 +2313,7 @@ fn show_warnings_go_to_the_engine_that_ran_the_previous_statement() {
         "the new stack ran only the SELECT"
     );
     // A PoC statement next: SHOW WARNINGS is the PoC's again.
-    block_on(r.query(&mut p, "SET tidb_general_log = 0")).unwrap();
+    block_on(r.query(&mut p, "SET tidb_snapshot = ''")).unwrap();
     assert!(block_on(r.query(&mut p, "SHOW WARNINGS")).is_err());
 }
 

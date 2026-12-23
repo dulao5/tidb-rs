@@ -874,7 +874,7 @@ impl TiDBDriver {
         if let Some(is) = self.info_schema.as_ref() {
             se.set_domain_info_schema(Arc::clone(is));
         }
-        se.vars_mut().tls_connection_state = tls_state;
+        se.set_tls_state(tls_state);
         se.set_collation(i32::from(collation))?;
         se.set_client_capability(capability);
         se.set_connection_id(conn_id);
@@ -1380,7 +1380,7 @@ impl QueryCtx for TiDBContext {
 
     // glue: QueryCtx.last_insert_id
     fn last_insert_id(&self) -> u64 {
-        self.session.vars().stmt_ctx().last_insert_id()
+        self.session.last_insert_id()
     }
 
     // glue: QueryCtx.warnings
@@ -1669,17 +1669,17 @@ impl QueryCtx for TiDBContext {
 
     // glue: QueryCtx.set_port
     fn set_port(&mut self, port: &str) {
-        self.session.vars_mut().port = port.to_owned();
+        self.session.set_port(port);
     }
 
     // glue: QueryCtx.set_compression_level
     fn set_compression_level(&mut self, level: i32) {
-        self.session.vars_mut().compression_level = i64::from(level);
+        self.session.set_compression_level(level);
     }
 
     // glue: QueryCtx.set_compression_algorithm
     fn set_compression_algorithm(&mut self, alg: isize) {
-        self.session.vars_mut().compression_algorithm = alg as i64;
+        self.session.set_compression_algorithm(alg);
     }
 
     // glue: QueryCtx.has_connection_admin_priv
@@ -1758,24 +1758,12 @@ impl QueryCtx for TiDBContext {
         self.parse_bytes(sql.as_bytes())
     }
 
-    // go: session.Parse L2 (raw wire bytes with GetParseParams, #582; sets SessionVars.DurationParse)
+    // glue: QueryCtx.parse_bytes delegating to Session::parse_bytes (Go session.Parse)
     fn parse_bytes(&mut self, sql: &[u8]) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
-        let parse_start = std::time::Instant::now();
-        let opts = self.session.vars_mut().parse_options(true);
-        let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
-        let out = match tidb_parser::parse_bytes(sql, &opts) {
-            Ok(out) => out,
-            Err(e) => {
-                let err = tidb_parser::format_parse_error_bytes(sql, &e);
-                let vars = self.session.vars();
-                if !vars.in_restricted_sql {
-                    vars.stmt_ctx().append_error(err.clone());
-                }
-                return Err(err);
-            }
-        };
-        let dur_parse = i64::try_from(parse_start.elapsed().as_nanos()).unwrap_or(i64::MAX);
-        self.session.vars_mut().duration_parse = dur_parse;
+        let parsed = self.session.parse_bytes(sql)?;
+        let out = parsed.output;
+        let opts = parsed.opts;
+        let client_enc = parsed.client_enc;
         let warns = out.warnings.iter().map(parser_warning).collect();
         let is_exact_single = out.stmts.len() == 1
             && out
@@ -1930,20 +1918,7 @@ impl QueryCtx for TiDBContext {
 
     // glue: QueryCtx.db_names (Go session.GetDBNames)
     fn db_names(&self) -> Vec<String> {
-        if !tidb_base::config::get_global_config()
-            .status
-            .record_db_label
-        {
-            return vec![String::new()];
-        }
-        let mut names = std::collections::BTreeSet::new();
-        for t in &self.session.vars().stmt_ctx().tables {
-            names.insert(t.db.clone());
-        }
-        if names.is_empty() {
-            names.insert(self.session.vars().current_db.clone());
-        }
-        names.into_iter().collect()
+        tidb_session::session::get_db_names(self.session.vars())
     }
 
     // glue: QueryCtx.is_last_execute_ddl
