@@ -294,7 +294,7 @@ pub struct BaseRecord {
 
 impl BaseRecord {
     /// Builds a `BaseRecord` compiling the host pattern and optional IPv4 netmask.
-    // go-part: baseRecord.assignUserOrHost L1
+    // go: baseRecord.assignUserOrHost L2 (constructs BaseRecord with compiled host pattern and parsed IPv4 netmask)
     pub fn new(user: impl Into<String>, host: impl Into<String>) -> Self {
         let user = user.into();
         let host = host.into();
