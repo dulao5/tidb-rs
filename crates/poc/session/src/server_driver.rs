@@ -7164,7 +7164,7 @@ mod tests {
                     vec![vec![Some("1".to_owned())]]
                 );
                 for (sql, expect_blocked_by) in [
-                    ("SELECT JSON_SCHEMA_VALID('{}', '{}')", false),
+                    ("SELECT NEXTVAL(seq)", false),
                     // `VALUES(col)` passes the router's precheck and hits the new-stack
                     // `blocked-by:D09.15` stub in `expression_rewriter`.
                     ("SELECT VALUES(a)", true),
