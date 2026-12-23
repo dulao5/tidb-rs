@@ -377,9 +377,72 @@ impl Executor for ProjectionExec {
         }
         self.base.close().await
     }
+
+    // glue: Go interface method Executor.Detach
+    fn detach(&self) -> Option<Box<dyn Executor>> {
+        crate::detach::projection_exec_detach(self)
+    }
+
+    // glue: 2-phase detachability check for ProjectionExec
+    fn can_detach(&self) -> bool {
+        self.can_detach_impl()
+    }
+
+    // glue: 2-phase opened-state transfer for ProjectionExec
+    fn detach_opened(&mut self) -> Option<Box<dyn Executor>> {
+        crate::detach::projection_exec_detach_opened(self)
+    }
 }
 
 impl ProjectionExec {
+    // glue: shared detachability check (Go ProjectionExec.Detach optional-prop gate + !prepared)
+    pub(crate) fn can_detach_impl(&self) -> bool {
+        self.evaluator_suit
+            .required_optional_eval_props()
+            .is_empty()
+            && !self.prepared
+    }
+
+    // glue: shared ProjectionExec detached clone helper (leaves original untouched and usable)
+    pub(crate) fn detach_struct(&self, ctx: ProjectionExecutorContext) -> ProjectionExec {
+        ProjectionExec {
+            ctx,
+            base: self.base.clone_without_children(),
+            evaluator_suit: Arc::clone(&self.evaluator_suit),
+            finish_tx: None,
+            output_rx: None,
+            fetcher_output_tx: None,
+            num_workers: self.num_workers,
+            fetcher_handle: None,
+            worker_handles: Vec::new(),
+            child_result: None,
+            parent_req_rows: Arc::new(AtomicI64::new(self.parent_req_rows.load(Ordering::SeqCst))),
+            mem_tracker: None,
+            alloc: None,
+            calculate_no_delay: self.calculate_no_delay,
+            prepared: false,
+            eval_state: self.eval_state.clone(),
+            rpn: RpnState::default(),
+            #[cfg(test)]
+            last_owner_gone_tx: parking_lot::Mutex::new(None),
+            final_detach: None,
+        }
+    }
+
+    // glue: phase-2 opened-state transfer for ProjectionExec (called only after can_detach_tree)
+    pub(crate) fn detach_opened_struct(
+        &mut self,
+        ctx: ProjectionExecutorContext,
+    ) -> ProjectionExec {
+        let mut new_exec = self.detach_struct(ctx);
+        new_exec.child_result = self.child_result.take();
+        new_exec.mem_tracker = self.mem_tracker.take();
+        new_exec.alloc = self.alloc.take();
+        new_exec.final_detach = self.final_detach.take();
+        new_exec.rpn = std::mem::take(&mut self.rpn);
+        new_exec
+    }
+
     // go: ProjectionExec.open L1
     pub(crate) fn open_inner(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         self.eval_state = ctx.eval_state.clone();

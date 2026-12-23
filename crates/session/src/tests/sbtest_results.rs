@@ -7392,7 +7392,8 @@ fn try_detach_lazy_cursor_and_process_info_start_ts() {
             .is_none()
     );
 
-    // 3. Non-detachable executor (SELECT 1 -> ProjectionExec) returns NotDetached and stays usable.
+    // 3. Non-detachable executor (SELECT 1 -> ProjectionExec(TableDualExec)) returns NotDetached
+    //    because TableDualExec is not detachable, and stays usable.
     s.vars_mut().set_status_flag(ServerStatusCursorExists, true);
     let stmt3 = parse_one("SELECT 1");
     let mut rs3 = block_on(s.execute_stmt(stmt3, "SELECT 1"))
@@ -7407,6 +7408,81 @@ fn try_detach_lazy_cursor_and_process_info_start_ts() {
     assert_eq!(chk3.num_rows(), 1);
     assert_eq!(chk3.get_row(0).get_int64(0), 1);
     block_on(rs3.close(&mut s)).unwrap();
+
+    // 4. D12.2: ProjectionExec + SelectionExec over TableReaderExecutor detaches cleanly and
+    //    stays isolated across subsequent statements on the same session.
+    s.vars_mut().set_status_flag(ServerStatusCursorExists, true);
+    let stmt4 = parse_one("SELECT id + 1 FROM sbtest1 WHERE id > 50");
+    let mut rs4 = block_on(s.execute_stmt(stmt4, "SELECT id + 1 FROM sbtest1 WHERE id > 50"))
+        .unwrap()
+        .unwrap();
+    let mut crs4 = match block_on(rs4.try_detach(&mut s)).unwrap() {
+        crate::TryDetachOutcome::Detached(crs) => crs,
+        crate::TryDetachOutcome::NotDetached => {
+            panic!("expected Detached for Projection/Selection over TableReader, got NotDetached")
+        }
+        crate::TryDetachOutcome::DetachedFinishFailed(err) => {
+            panic!("expected Detached, got DetachedFinishFailed({err:?})")
+        }
+    };
+    s.vars_mut()
+        .set_status_flag(ServerStatusCursorExists, false);
+    // Run an unrelated query on the same session before reading the detached cursor.
+    let mut rs_mid = block_on(s.execute_stmt(parse_one("SELECT 42"), "SELECT 42"))
+        .unwrap()
+        .unwrap();
+    let mut chk_mid = rs_mid.new_chunk().unwrap();
+    block_on(rs_mid.next(&mut s, &mut chk_mid)).unwrap();
+    assert_eq!(chk_mid.get_row(0).get_int64(0), 42);
+    block_on(rs_mid.close(&mut s)).unwrap();
+
+    let mut got4 = Vec::new();
+    let mut chk4 = crs4.new_chunk(None).unwrap();
+    loop {
+        block_on(crs4.next(&mut chk4)).unwrap();
+        if chk4.num_rows() == 0 {
+            break;
+        }
+        for i in 0..chk4.num_rows() {
+            got4.push(chk4.get_row(i).get_int64(0));
+        }
+    }
+    got4.sort_unstable();
+    assert_eq!(got4, (52..=101).collect::<Vec<i64>>());
+    block_on(crs4.close()).unwrap();
+
+    // 5. D12.2: ProjectionExec / SelectionExec requiring optional eval props (user-var assignment
+    //    referencing a column, so not constant-folded) must refuse TryDetach and leave the
+    //    original ExecStmtResult usable.
+    for sql in [
+        "SELECT id, (@d122 := id) FROM sbtest1",
+        "SELECT id FROM sbtest1 WHERE (@d122 := id) > 0",
+    ] {
+        s.vars_mut().set_status_flag(ServerStatusCursorExists, true);
+        let mut rs_opt = block_on(s.execute_stmt(parse_one(sql), sql))
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                block_on(rs_opt.try_detach(&mut s)).unwrap(),
+                crate::TryDetachOutcome::NotDetached
+            ),
+            "`{sql}` with runtime optional eval prop must not detach"
+        );
+        let mut chk_opt = rs_opt.new_chunk().unwrap();
+        let mut total_opt = 0usize;
+        loop {
+            block_on(rs_opt.next(&mut s, &mut chk_opt)).unwrap();
+            if chk_opt.num_rows() == 0 {
+                break;
+            }
+            total_opt += chk_opt.num_rows();
+        }
+        assert_eq!(total_opt, 100, "`{sql}` must still return all 100 rows");
+        block_on(rs_opt.close(&mut s)).unwrap();
+        s.vars_mut()
+            .set_status_flag(ServerStatusCursorExists, false);
+    }
 }
 
 /// D12.12 Slice 4 (`ADMIN-SHOW`): end-to-end verification of `ADMIN SHOW DDL`,

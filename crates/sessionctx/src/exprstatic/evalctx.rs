@@ -619,6 +619,12 @@ pub(crate) fn new_session_vars_with_system_variables(
 /// MakeEvalContextStatic converts the `exprctx.StaticConvertibleEvalContext` to `EvalContext`.
 // go: MakeEvalContextStatic L1
 pub fn make_eval_context_static(ctx: &StaticConvertibleEvalContextRef) -> Arc<EvalContext> {
+    make_eval_context_static_ref(ctx.as_ref())
+}
+
+/// Borrowed counterpart of [`make_eval_context_static`] for `EvalContext::detach_into_static`.
+// glue: borrowed MakeEvalContextStatic helper for M-IFACE EvalContext::detach_into_static
+pub fn make_eval_context_static_ref(ctx: &dyn StaticConvertibleEvalContext) -> Arc<EvalContext> {
     let type_ctx = ctx.type_ctx();
     let err_ctx = ctx.err_ctx();
 
