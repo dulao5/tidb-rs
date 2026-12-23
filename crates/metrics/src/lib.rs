@@ -737,6 +737,63 @@ static LOAD_SCHEMA_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
 });
 
+static LOAD_SCHEMA_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "domain", "load_schema_duration_seconds"),
+        "Bucketed histogram of processing time (s) in load schema.",
+        exp_buckets(0.001, 2.0, 20),
+        &["action"],
+    )
+});
+
+static INFO_CACHE_COUNTERS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "domain", "infocache_counters"),
+        "Counters of infoCache: get/hit.",
+        &["action", "type"],
+    )
+});
+
+/// Pre-bound infoschema cache and load-schema metric series
+/// (Go `pkg/infoschema/metrics/metrics.go:23-58`).
+#[derive(Clone)]
+pub struct InfoSchemaMetrics {
+    pub get_latest_counter: IntCounter,
+    pub get_ts_counter: IntCounter,
+    pub get_version_counter: IntCounter,
+    pub hit_latest_counter: IntCounter,
+    pub hit_ts_counter: IntCounter,
+    pub hit_version_counter: IntCounter,
+    pub load_schema_counter_snapshot: IntCounter,
+    pub load_schema_duration_total: Histogram,
+    pub load_schema_duration_load_diff: Histogram,
+    pub load_schema_duration_load_all: Histogram,
+}
+
+impl InfoSchemaMetrics {
+    /// Initializes all 10 infoschema metric children matching Go `InitMetricsVars`.
+    pub fn new() -> Self {
+        Self {
+            get_latest_counter: INFO_CACHE_COUNTERS.with_label_values(&["get", "latest"]),
+            get_ts_counter: INFO_CACHE_COUNTERS.with_label_values(&["get", "ts"]),
+            get_version_counter: INFO_CACHE_COUNTERS.with_label_values(&["get", "version"]),
+            hit_latest_counter: INFO_CACHE_COUNTERS.with_label_values(&["hit", "latest"]),
+            hit_ts_counter: INFO_CACHE_COUNTERS.with_label_values(&["hit", "ts"]),
+            hit_version_counter: INFO_CACHE_COUNTERS.with_label_values(&["hit", "version"]),
+            load_schema_counter_snapshot: LOAD_SCHEMA_COUNTER.with_label_values(&["snapshot"]),
+            load_schema_duration_total: LOAD_SCHEMA_DURATION.with_label_values(&["total"]),
+            load_schema_duration_load_diff: LOAD_SCHEMA_DURATION.with_label_values(&["load-diff"]),
+            load_schema_duration_load_all: LOAD_SCHEMA_DURATION.with_label_values(&["load-all"]),
+        }
+    }
+}
+
+impl Default for InfoSchemaMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // tidb_domain_infoschema_v2_cache* (Go pkg/metrics/infoschema.go `InitInfoSchemaV2Metrics`).
 

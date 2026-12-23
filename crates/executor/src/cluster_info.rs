@@ -174,7 +174,7 @@ fn json_i64_field(obj: &std::collections::BTreeMap<String, GoJsonValue>, key: &s
 }
 
 // go: pkg/infoschema/tables.go GetPDServerInfo L2 (uses DiagStorage::http_get_node with pre-resolved etcd members)
-async fn get_pd_server_info(
+pub(crate) async fn get_pd_server_info(
     diag: &dyn DiagStorage,
     members: &[String],
     stmt_ctx: Option<&StatementContext>,
@@ -385,7 +385,9 @@ async fn get_micro_service_server_info(
 }
 
 // go: pkg/infoschema/tables.go GetStoreServerInfo L2 (uses DiagStorage::get_all_stores, no failpoint hooks)
-async fn get_store_server_info(diag: &dyn DiagStorage) -> Result<Vec<ClusterServerInfo>, Error> {
+pub(crate) async fn get_store_server_info(
+    diag: &dyn DiagStorage,
+) -> Result<Vec<ClusterServerInfo>, Error> {
     let stores = diag.get_all_stores(true).await?;
     let mut servers = Vec::with_capacity(stores.len());
     for store in stores {
@@ -417,12 +419,15 @@ async fn get_store_server_info(diag: &dyn DiagStorage) -> Result<Vec<ClusterServ
 }
 
 /// Returns the count of TiFlash stores (`infoschema.GetTiFlashStoreCount`, `pkg/infoschema/tables.go:2193-2210`).
+///
+/// Note: in Go TiDB v8.5.8 this helper is called only from the DDL write path (`pkg/ddl`);
+/// on the read-only node it is retained for `D06.6` parity and exercised by unit tests.
 // go: pkg/infoschema/tables.go GetTiFlashStoreCount L2 (uses DiagStorage::get_all_stores, no failpoint hooks)
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "D06.6 Go infoschema helper; unit-tested in cluster_info::tests"
+        reason = "D06.6 Go infoschema helper (Go callers are in DDL write path); unit-tested in cluster_info::tests"
     )
 )]
 pub(crate) async fn get_tiflash_store_count(store: Option<&dyn Storage>) -> Result<u64, Error> {
@@ -438,12 +443,15 @@ pub(crate) async fn get_tiflash_store_count(store: Option<&dyn Storage>) -> Resu
 }
 
 /// Returns all TiFlash server infos (`infoschema.GetTiFlashServerInfo`, `pkg/infoschema/tables.go:2616-2626`).
+///
+/// Note: in Go TiDB v8.5.8 this helper is called only from the DDL write path (`pkg/ddl`);
+/// on the read-only node it is retained for `D06.6` parity and exercised by unit tests.
 // go: pkg/infoschema/tables.go GetTiFlashServerInfo L2 (uses DiagStorage::get_all_stores)
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "D06.6 Go infoschema helper; unit-tested in cluster_info::tests"
+        reason = "D06.6 Go infoschema helper (Go callers are in DDL write path); unit-tested in cluster_info::tests"
     )
 )]
 pub(crate) async fn get_tiflash_server_info(
