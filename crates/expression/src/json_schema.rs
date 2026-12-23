@@ -7,7 +7,7 @@
 //! and format validators. Remote `$ref` HTTP fetches are intentionally omitted (unresolved
 //! external references fail validation without network I/O).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::LazyLock;
 
@@ -41,6 +41,15 @@ impl SchemaUnmarshalError {
             SchemaUnmarshalError::Keyword(msg) => msg,
         }
     }
+}
+
+/// Error returned while validating a JSON document against a compiled [`JsonSchema`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SchemaValidateError {
+    /// Failed to unmarshal document JSON bytes.
+    InvalidDocument(String),
+    /// A `$ref` / `$recursiveRef` cycle does not descend into a deeper instance value.
+    CyclicRef(String),
 }
 
 /// Compiled JSON Schema (arena-backed, immutable, `Send + Sync`).
@@ -214,22 +223,87 @@ fn keyword_sort_key(name: &str) -> Option<(u8, u8)> {
     Some((order, insert))
 }
 
-struct Builder {
-    nodes: Vec<SchemaNode>,
+struct ParseWorkItem<'a> {
+    slot: SchemaId,
+    raw: &'a Raw,
+    wrappers: Vec<String>,
+    /// True when queued from a single-schema `items` object (so any inner unmarshal error falls
+    /// back to Go's `cannot unmarshal object into Go value of type []*jsonschema.Schema`).
+    items_single_fallback: bool,
 }
 
-impl Builder {
+struct Builder<'a> {
+    nodes: Vec<SchemaNode>,
+    work: Vec<ParseWorkItem<'a>>,
+    pending_children: Vec<ParseWorkItem<'a>>,
+    current_wrappers: Vec<String>,
+}
+
+impl<'a> Builder<'a> {
     fn alloc(&mut self, kind: SchemaKind) -> SchemaId {
         let id = SchemaId(self.nodes.len());
         self.nodes.push(SchemaNode { kind });
         id
     }
 
-    fn parse_schema(&mut self, raw: &Raw) -> Result<SchemaId, SchemaUnmarshalError> {
+    fn wrap_keyword_err(wrappers: &[String], mut msg: String) -> SchemaUnmarshalError {
+        for kw in wrappers.iter().rev() {
+            msg = format!("error unmarshaling {kw} from json: {msg}");
+        }
+        SchemaUnmarshalError::Keyword(msg)
+    }
+
+    fn parse_all(&mut self, root_raw: &'a Raw) -> Result<SchemaId, SchemaUnmarshalError> {
+        let root = self.alloc(SchemaKind::False);
+        self.work.push(ParseWorkItem {
+            slot: root,
+            raw: root_raw,
+            wrappers: Vec::new(),
+            items_single_fallback: false,
+        });
+        while let Some(item) = self.work.pop() {
+            self.current_wrappers = item.wrappers;
+            self.pending_children.clear();
+            let res = self.parse_one_object_or_prim(item.raw);
+            let wrappers = std::mem::take(&mut self.current_wrappers);
+            match res {
+                Ok(kind) => {
+                    self.nodes[item.slot.0].kind = kind;
+                    // Push children in reverse so DFS order matches recursive parsing.
+                    while let Some(child) = self.pending_children.pop() {
+                        self.work.push(child);
+                    }
+                }
+                Err(err) => {
+                    if wrappers.is_empty() {
+                        return Err(err);
+                    }
+                    let msg = if item.items_single_fallback {
+                        go_unmarshal_type_err(item.raw, "[]*jsonschema.Schema")
+                    } else {
+                        match err {
+                            SchemaUnmarshalError::TypeError => format!(
+                                "json: cannot unmarshal {} into Go value of type jsonschema._schema",
+                                item.raw.kind()
+                            ),
+                            SchemaUnmarshalError::Keyword(m) => m,
+                        }
+                    };
+                    return Err(Self::wrap_keyword_err(&wrappers, msg));
+                }
+            }
+        }
+        Ok(root)
+    }
+
+    fn parse_one_object_or_prim(
+        &mut self,
+        raw: &'a Raw,
+    ) -> Result<SchemaKind, SchemaUnmarshalError> {
         match raw {
-            Raw::Bool(true) => Ok(self.alloc(SchemaKind::True)),
+            Raw::Bool(true) => Ok(SchemaKind::True),
             // In Go: `var b bool; json.Unmarshal([]byte("null"), &b)` succeeds with b=false -> schemaTypeFalse.
-            Raw::Bool(false) | Raw::Null => Ok(self.alloc(SchemaKind::False)),
+            Raw::Bool(false) | Raw::Null => Ok(SchemaKind::False),
             Raw::Number(_) | Raw::String(..) | Raw::Array(..) => {
                 Err(SchemaUnmarshalError::TypeError)
             }
@@ -248,7 +322,7 @@ impl Builder {
                 }
 
                 // Deduplicate object keys preserving last value (as Go map[string]json.RawMessage does).
-                let mut valprops: BTreeMap<&str, &Raw> = BTreeMap::new();
+                let mut valprops: BTreeMap<&str, &'a Raw> = BTreeMap::new();
                 for (k, v) in entries {
                     valprops.insert(k.as_str(), v);
                 }
@@ -321,16 +395,17 @@ impl Builder {
 
                     if prop == "$defs" {
                         if let Raw::Object(def_entries, _) = raw_val {
-                            let mut dedup: BTreeMap<&str, &Raw> = BTreeMap::new();
+                            let mut dedup: BTreeMap<&str, &'a Raw> = BTreeMap::new();
                             for (dk, dv) in def_entries {
                                 dedup.insert(dk.as_str(), dv);
                             }
                             for (dk, dv) in dedup {
-                                let sub = self.parse_subschema(dv).map_err(|msg| {
-                                    SchemaUnmarshalError::Keyword(format!(
-                                        "error unmarshaling $defs from json: {msg}"
-                                    ))
-                                })?;
+                                let sub =
+                                    self.enqueue_subschema(dv, "$defs", false).map_err(|msg| {
+                                        SchemaUnmarshalError::Keyword(format!(
+                                            "error unmarshaling $defs from json: {msg}"
+                                        ))
+                                    })?;
                                 defs.insert(dk.to_owned(), sub);
                             }
                         }
@@ -346,7 +421,7 @@ impl Builder {
                 parsed_kws.sort_by_key(|(k, _)| *k);
                 let keywords = parsed_kws.into_iter().map(|(_, kw)| kw).collect();
 
-                Ok(self.alloc(SchemaKind::Object(Box::new(ObjectSchema {
+                Ok(SchemaKind::Object(Box::new(ObjectSchema {
                     id: schema_id,
                     doc_path: String::new(),
                     keywords,
@@ -371,22 +446,40 @@ impl Builder {
                     has_ref,
                     has_recursive_anchor,
                     anchor,
-                }))))
+                })))
             }
         }
     }
 
-    fn parse_subschema(&mut self, raw: &Raw) -> Result<SchemaId, String> {
-        self.parse_schema(raw).map_err(|e| match e {
-            SchemaUnmarshalError::TypeError => format!(
+    fn enqueue_subschema(
+        &mut self,
+        raw: &'a Raw,
+        parent_kw: &str,
+        items_single_fallback: bool,
+    ) -> Result<SchemaId, String> {
+        match raw {
+            Raw::Bool(true) => Ok(self.alloc(SchemaKind::True)),
+            Raw::Bool(false) | Raw::Null => Ok(self.alloc(SchemaKind::False)),
+            Raw::Number(_) | Raw::String(..) | Raw::Array(..) => Err(format!(
                 "json: cannot unmarshal {} into Go value of type jsonschema._schema",
                 raw.kind()
-            ),
-            SchemaUnmarshalError::Keyword(msg) => msg,
-        })
+            )),
+            Raw::Object(..) => {
+                let slot = self.alloc(SchemaKind::False);
+                let mut wrappers = self.current_wrappers.clone();
+                wrappers.push(parent_kw.to_owned());
+                self.pending_children.push(ParseWorkItem {
+                    slot,
+                    raw,
+                    wrappers,
+                    items_single_fallback,
+                });
+                Ok(slot)
+            }
+        }
     }
 
-    fn parse_keyword(&mut self, prop: &str, raw: &Raw) -> Result<Keyword, String> {
+    fn parse_keyword(&mut self, prop: &str, raw: &'a Raw) -> Result<Keyword, String> {
         match prop {
             "$schema" => {
                 decode_go_string(raw, "jsonschema.SchemaURI")?;
@@ -443,7 +536,7 @@ impl Builder {
                 Ok(Keyword::RecursiveRef(s))
             }
             "$recursiveAnchor" => {
-                let _ = self.parse_subschema(raw)?;
+                let _ = self.enqueue_subschema(raw, "$recursiveAnchor", false)?;
                 Ok(Keyword::RecursiveAnchor)
             }
             "type" => {
@@ -507,21 +600,33 @@ impl Builder {
                 let re = GoRegexp::compile(s.as_bytes()).map_err(|e| e.to_string())?;
                 Ok(Keyword::Pattern(re))
             }
-            "allOf" => Ok(Keyword::AllOf(
-                self.parse_schema_array(raw, "jsonschema.AllOf")?,
-            )),
-            "anyOf" => Ok(Keyword::AnyOf(
-                self.parse_schema_array(raw, "jsonschema.AnyOf")?,
-            )),
-            "oneOf" => Ok(Keyword::OneOf(
-                self.parse_schema_array(raw, "jsonschema.OneOf")?,
-            )),
-            "not" => Ok(Keyword::Not(self.parse_subschema(raw)?)),
-            "properties" => Ok(Keyword::Properties(
-                self.parse_schema_map(raw, "jsonschema.Properties")?,
-            )),
+            "allOf" => Ok(Keyword::AllOf(self.parse_schema_array(
+                raw,
+                "jsonschema.AllOf",
+                "allOf",
+            )?)),
+            "anyOf" => Ok(Keyword::AnyOf(self.parse_schema_array(
+                raw,
+                "jsonschema.AnyOf",
+                "anyOf",
+            )?)),
+            "oneOf" => Ok(Keyword::OneOf(self.parse_schema_array(
+                raw,
+                "jsonschema.OneOf",
+                "oneOf",
+            )?)),
+            "not" => Ok(Keyword::Not(self.enqueue_subschema(raw, "not", false)?)),
+            "properties" => Ok(Keyword::Properties(self.parse_schema_map(
+                raw,
+                "jsonschema.Properties",
+                "properties",
+            )?)),
             "patternProperties" => {
-                let map = self.parse_schema_map(raw, "map[string]*jsonschema.Schema")?;
+                let map = self.parse_schema_map(
+                    raw,
+                    "map[string]*jsonschema.Schema",
+                    "patternProperties",
+                )?;
                 let mut out = Vec::with_capacity(map.len());
                 for (k, sch_id) in map {
                     let re = GoRegexp::compile(k.as_bytes())
@@ -530,12 +635,20 @@ impl Builder {
                 }
                 Ok(Keyword::PatternProperties(out))
             }
-            "additionalProperties" => Ok(Keyword::AdditionalProperties(self.parse_subschema(raw)?)),
+            "additionalProperties" => Ok(Keyword::AdditionalProperties(self.enqueue_subschema(
+                raw,
+                "additionalProperties",
+                false,
+            )?)),
             "required" => Ok(Keyword::Required(decode_go_string_slice(
                 raw,
                 "jsonschema.Required",
             )?)),
-            "propertyNames" => Ok(Keyword::PropertyNames(self.parse_subschema(raw)?)),
+            "propertyNames" => Ok(Keyword::PropertyNames(self.enqueue_subschema(
+                raw,
+                "propertyNames",
+                false,
+            )?)),
             "maxProperties" => Ok(Keyword::MaxProperties(decode_go_i64(
                 raw,
                 "jsonschema.MaxProperties",
@@ -544,9 +657,11 @@ impl Builder {
                 raw,
                 "jsonschema.MinProperties",
             )?)),
-            "dependentSchemas" => Ok(Keyword::DependentSchemas(
-                self.parse_schema_map(raw, "jsonschema._dependentSchemas")?,
-            )),
+            "dependentSchemas" => Ok(Keyword::DependentSchemas(self.parse_schema_map(
+                raw,
+                "jsonschema._dependentSchemas",
+                "dependentSchemas",
+            )?)),
             "dependentRequired" => match raw {
                 Raw::Null => Ok(Keyword::DependentRequired(BTreeMap::new())),
                 Raw::Object(entries, _) => {
@@ -559,24 +674,32 @@ impl Builder {
                 }
                 _ => Err(go_unmarshal_type_err(raw, "jsonschema._dependentRequired")),
             },
-            "unevaluatedProperties" => {
-                Ok(Keyword::UnevaluatedProperties(self.parse_subschema(raw)?))
-            }
-            "items" => {
-                if let Ok(single) = self.parse_schema(raw) {
+            "unevaluatedProperties" => Ok(Keyword::UnevaluatedProperties(self.enqueue_subschema(
+                raw,
+                "unevaluatedProperties",
+                false,
+            )?)),
+            "items" => match raw {
+                Raw::Bool(_) | Raw::Null | Raw::Object(..) => {
+                    let single = self.enqueue_subschema(raw, "items", true)?;
                     Ok(Keyword::Items {
                         single: true,
                         schemas: vec![single],
                     })
-                } else {
-                    let list = self.parse_schema_array(raw, "[]*jsonschema.Schema")?;
+                }
+                _ => {
+                    let list = self.parse_schema_array(raw, "[]*jsonschema.Schema", "items")?;
                     Ok(Keyword::Items {
                         single: false,
                         schemas: list,
                     })
                 }
-            }
-            "additionalItems" => Ok(Keyword::AdditionalItems(self.parse_subschema(raw)?)),
+            },
+            "additionalItems" => Ok(Keyword::AdditionalItems(self.enqueue_subschema(
+                raw,
+                "additionalItems",
+                false,
+            )?)),
             "maxItems" => Ok(Keyword::MaxItems(decode_go_i64(
                 raw,
                 "jsonschema.MaxItems",
@@ -591,7 +714,9 @@ impl Builder {
                 decode_go_bool(raw, "jsonschema.UniqueItems")?;
                 Ok(Keyword::UniqueItems)
             }
-            "contains" => Ok(Keyword::Contains(self.parse_subschema(raw)?)),
+            "contains" => Ok(Keyword::Contains(
+                self.enqueue_subschema(raw, "contains", false)?,
+            )),
             "maxContains" => Ok(Keyword::MaxContains(decode_go_i64(
                 raw,
                 "jsonschema.MaxContains",
@@ -600,22 +725,31 @@ impl Builder {
                 raw,
                 "jsonschema.MinContains",
             )?)),
-            "unevaluatedItems" => Ok(Keyword::UnevaluatedItems(self.parse_subschema(raw)?)),
-            "if" => Ok(Keyword::If(self.parse_subschema(raw)?)),
-            "then" => Ok(Keyword::Then(self.parse_subschema(raw)?)),
-            "else" => Ok(Keyword::Else(self.parse_subschema(raw)?)),
+            "unevaluatedItems" => Ok(Keyword::UnevaluatedItems(self.enqueue_subschema(
+                raw,
+                "unevaluatedItems",
+                false,
+            )?)),
+            "if" => Ok(Keyword::If(self.enqueue_subschema(raw, "if", false)?)),
+            "then" => Ok(Keyword::Then(self.enqueue_subschema(raw, "then", false)?)),
+            "else" => Ok(Keyword::Else(self.enqueue_subschema(raw, "else", false)?)),
             "format" => Ok(Keyword::Format(decode_go_string(raw, "jsonschema.Format")?)),
             _ => Ok(Keyword::NoOp),
         }
     }
 
-    fn parse_schema_array(&mut self, raw: &Raw, go_type: &str) -> Result<Vec<SchemaId>, String> {
+    fn parse_schema_array(
+        &mut self,
+        raw: &'a Raw,
+        go_type: &str,
+        parent_kw: &str,
+    ) -> Result<Vec<SchemaId>, String> {
         match raw {
             Raw::Null => Ok(Vec::new()),
             Raw::Array(items, _) => {
                 let mut out = Vec::with_capacity(items.len());
                 for it in items {
-                    out.push(self.parse_subschema(it)?);
+                    out.push(self.enqueue_subschema(it, parent_kw, false)?);
                 }
                 Ok(out)
             }
@@ -625,19 +759,20 @@ impl Builder {
 
     fn parse_schema_map(
         &mut self,
-        raw: &Raw,
+        raw: &'a Raw,
         go_type: &str,
+        parent_kw: &str,
     ) -> Result<BTreeMap<String, SchemaId>, String> {
         match raw {
             Raw::Null => Ok(BTreeMap::new()),
             Raw::Object(entries, _) => {
-                let mut dedup: BTreeMap<&str, &Raw> = BTreeMap::new();
+                let mut dedup: BTreeMap<&str, &'a Raw> = BTreeMap::new();
                 for (k, v) in entries {
                     dedup.insert(k.as_str(), v);
                 }
                 let mut out = BTreeMap::new();
                 for (k, v) in dedup {
-                    out.insert(k.to_owned(), self.parse_subschema(v)?);
+                    out.insert(k.to_owned(), self.enqueue_subschema(v, parent_kw, false)?);
                 }
                 Ok(out)
             }
@@ -777,117 +912,125 @@ impl JsonSchema {
     /// Parses a JSON schema from UTF-8 JSON bytes (from `BinaryJSON::marshal_json`).
     pub fn unmarshal_json(data: &[u8]) -> Result<Self, SchemaUnmarshalError> {
         let raw = unmarshal_raw(data).map_err(SchemaUnmarshalError::Keyword)?;
-        let mut builder = Builder { nodes: Vec::new() };
-        let root = builder.parse_schema(&raw)?;
+        let mut builder = Builder {
+            nodes: Vec::new(),
+            work: Vec::new(),
+            pending_children: Vec::new(),
+            current_wrappers: Vec::new(),
+        };
+        let root = builder.parse_all(&raw)?;
         let mut schema = JsonSchema {
             root,
             nodes: builder.nodes,
             local_anchors: BTreeMap::new(),
             doc_ids: BTreeMap::new(),
         };
-        schema.register(root, "");
+        schema.register(root);
         Ok(schema)
     }
 
-    /// Registers `$id` and `$anchor` across the schema tree (mirrors `Schema.Register`).
-    fn register(&mut self, id: SchemaId, parent_uri: &str) {
-        let (schema_id, anchor, children) = match &self.nodes[id.0].kind {
-            SchemaKind::True | SchemaKind::False => return,
-            SchemaKind::Object(obj) => {
-                let mut ch = Vec::new();
-                ch.extend(obj.defs.values().copied());
-                ch.extend(obj.properties_map.values().copied());
-                ch.extend(obj.pattern_properties_map.iter().map(|(_, s)| *s));
-                if let Some(s) = obj.additional_properties {
-                    ch.push(s);
-                }
-                if let Some(s) = obj.property_names {
-                    ch.push(s);
-                }
-                ch.extend(obj.dependent_schemas.values().copied());
-                if let Some(s) = obj.unevaluated_properties {
-                    ch.push(s);
-                }
-                ch.extend(obj.items_list.iter().copied());
-                if let Some(s) = obj.additional_items {
-                    ch.push(s);
-                }
-                if let Some(s) = obj.unevaluated_items {
-                    ch.push(s);
-                }
-                if let Some(s) = obj.contains {
-                    ch.push(s);
-                }
-                ch.extend(obj.all_of.iter().copied());
-                ch.extend(obj.any_of.iter().copied());
-                ch.extend(obj.one_of.iter().copied());
-                if let Some(s) = obj.not {
-                    ch.push(s);
-                }
-                for kw in &obj.keywords {
-                    if let Keyword::If(s) = kw {
-                        ch.push(*s);
+    /// Registers `$id` and `$anchor` across the schema tree iteratively (mirrors `Schema.Register`).
+    fn register(&mut self, root_id: SchemaId) {
+        let mut work = vec![(root_id, String::new())];
+        while let Some((id, parent_uri)) = work.pop() {
+            let (schema_id, anchor, children) = match &self.nodes[id.0].kind {
+                SchemaKind::True | SchemaKind::False => continue,
+                SchemaKind::Object(obj) => {
+                    let mut ch = Vec::new();
+                    ch.extend(obj.defs.values().copied());
+                    ch.extend(obj.properties_map.values().copied());
+                    ch.extend(obj.pattern_properties_map.iter().map(|(_, s)| *s));
+                    if let Some(s) = obj.additional_properties {
+                        ch.push(s);
                     }
+                    if let Some(s) = obj.property_names {
+                        ch.push(s);
+                    }
+                    ch.extend(obj.dependent_schemas.values().copied());
+                    if let Some(s) = obj.unevaluated_properties {
+                        ch.push(s);
+                    }
+                    ch.extend(obj.items_list.iter().copied());
+                    if let Some(s) = obj.additional_items {
+                        ch.push(s);
+                    }
+                    if let Some(s) = obj.unevaluated_items {
+                        ch.push(s);
+                    }
+                    if let Some(s) = obj.contains {
+                        ch.push(s);
+                    }
+                    ch.extend(obj.all_of.iter().copied());
+                    ch.extend(obj.any_of.iter().copied());
+                    ch.extend(obj.one_of.iter().copied());
+                    if let Some(s) = obj.not {
+                        ch.push(s);
+                    }
+                    for kw in &obj.keywords {
+                        if let Keyword::If(s) = kw {
+                            ch.push(*s);
+                        }
+                    }
+                    if let Some(s) = obj.then_schema {
+                        ch.push(s);
+                    }
+                    if let Some(s) = obj.else_schema {
+                        ch.push(s);
+                    }
+                    (obj.id.clone(), obj.anchor.clone(), ch)
                 }
-                if let Some(s) = obj.then_schema {
-                    ch.push(s);
-                }
-                if let Some(s) = obj.else_schema {
-                    ch.push(s);
-                }
-                (obj.id.clone(), obj.anchor.clone(), ch)
+            };
+
+            let mut uri = parent_uri;
+            if !schema_id.is_empty() && is_local_schema_id(&schema_id) {
+                self.local_anchors
+                    .insert(schema_id.trim_end_matches('#').to_owned(), id);
             }
-        };
 
-        let mut uri = parent_uri.to_owned();
-        if !schema_id.is_empty() && is_local_schema_id(&schema_id) {
-            self.local_anchors
-                .insert(schema_id.trim_end_matches('#').to_owned(), id);
-        }
+            let address = if !uri.is_empty() && !schema_id.is_empty() {
+                resolve_uri(&uri, &schema_id)
+            } else {
+                schema_id.clone()
+            };
 
-        let address = if !uri.is_empty() && !schema_id.is_empty() {
-            resolve_uri(&uri, &schema_id)
-        } else {
-            schema_id.clone()
-        };
-
-        let mut doc_path = String::new();
-        if !address.is_empty() && !address.starts_with('#') {
-            doc_path = address.clone();
-            if let SchemaKind::Object(obj) = &mut self.nodes[id.0].kind {
-                obj.doc_path = doc_path.clone();
+            let mut doc_path = String::new();
+            if !address.is_empty() && !address.starts_with('#') {
+                doc_path = address.clone();
+                if let SchemaKind::Object(obj) = &mut self.nodes[id.0].kind {
+                    obj.doc_path = doc_path.clone();
+                }
+                self.doc_ids
+                    .insert(doc_path.trim_end_matches('#').to_owned(), id);
+                uri = doc_path.clone();
             }
-            self.doc_ids
-                .insert(doc_path.trim_end_matches('#').to_owned(), id);
-            uri = doc_path.clone();
-        }
 
-        if let Some(anc) = anchor {
-            let full_anchor = format!("{doc_path}#{anc}");
-            self.local_anchors.insert(full_anchor, id);
-            // Also register bare `#anchor` so `#foo` resolves even when a parent has `$id`.
-            self.local_anchors.insert(format!("#{anc}"), id);
-        }
+            if let Some(anc) = anchor {
+                let full_anchor = format!("{doc_path}#{anc}");
+                self.local_anchors.insert(full_anchor, id);
+                // Also register bare `#anchor` so `#foo` resolves even when a parent has `$id`.
+                self.local_anchors.insert(format!("#{anc}"), id);
+            }
 
-        for child in children {
-            self.register(child, &uri);
+            for child in children.into_iter().rev() {
+                work.push((child, uri.clone()));
+            }
         }
     }
 
     /// Validates JSON document bytes (from `BinaryJSON::marshal_json`).
-    /// Returns `Ok(true)` if valid, `Ok(false)` if validation fails.
-    pub fn validate_bytes(&self, data: &[u8]) -> Result<bool, String> {
-        let doc = unmarshal(data)?;
+    /// Returns `Ok(true)` if valid, `Ok(false)` if validation fails, or
+    /// `Err(SchemaValidateError::CyclicRef(_))` if a non-converging `$ref` cycle is encountered.
+    pub fn validate_bytes(&self, data: &[u8]) -> Result<bool, SchemaValidateError> {
+        let doc = unmarshal(data).map_err(SchemaValidateError::InvalidDocument)?;
         let mut ctx = ValidateCtx {
             schema: self,
             root: self.root,
             recursive_anchor: None,
             base_uri: String::new(),
-            active_refs: BTreeSet::new(),
-            depth: 0,
+            active_nodes: HashSet::new(),
+            next_instance_id: 1,
         };
-        let mut state = EvalTrack::default();
-        Ok(ctx.validate_node(self.root, &doc, "", &mut state))
+        ctx.validate_root(self.root, &doc)
     }
 
     /// Resolves a JSON Pointer (list of decoded reference tokens) starting at `node`.
@@ -996,566 +1139,1108 @@ impl EvalTrack {
     }
 }
 
+enum DataRef<'d> {
+    Borrowed(&'d Value),
+    Owned(Box<Value>),
+}
+
+impl<'d> DataRef<'d> {
+    fn as_value(&self) -> &Value {
+        match self {
+            DataRef::Borrowed(v) => v,
+            DataRef::Owned(v) => v,
+        }
+    }
+
+    fn clone_ref(&self) -> DataRef<'d> {
+        match self {
+            DataRef::Borrowed(v) => DataRef::Borrowed(v),
+            DataRef::Owned(v) => DataRef::Owned(v.clone()),
+        }
+    }
+
+    fn as_borrowed_object(&self) -> Option<&'d BTreeMap<String, Value>> {
+        match *self {
+            DataRef::Borrowed(Value::Object(obj)) => Some(obj),
+            _ => None,
+        }
+    }
+
+    fn as_borrowed_array(&self) -> Option<&'d [Value]> {
+        match *self {
+            DataRef::Borrowed(Value::Array(arr)) => Some(arr.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MergeTrackMode {
+    Never,
+    Always,
+    OnValidOnly,
+}
+
+enum PendingOp<'a, 'd> {
+    None,
+    Ref {
+        saved_root: SchemaId,
+        saved_uri: String,
+    },
+    AllOf {
+        schemas: &'a [SchemaId],
+        idx: usize,
+        combined: EvalTrack,
+        all_ok: bool,
+    },
+    AnyOf {
+        schemas: &'a [SchemaId],
+        idx: usize,
+        matched: bool,
+    },
+    OneOf {
+        schemas: &'a [SchemaId],
+        idx: usize,
+        matches: usize,
+        combined: EvalTrack,
+    },
+    Not,
+    Children {
+        items: Vec<(SchemaId, DataRef<'d>, u64, Option<isize>)>,
+        idx: usize,
+        merge_track_mode: MergeTrackMode,
+    },
+    Contains {
+        items: Vec<(SchemaId, DataRef<'d>, u64)>,
+        idx: usize,
+        matches: i64,
+    },
+    If,
+    Then,
+    Else,
+}
+
+struct EvalFrame<'a, 'd> {
+    node_id: SchemaId,
+    data: DataRef<'d>,
+    instance_id: u64,
+    saved_base_uri: String,
+    kw_idx: usize,
+    valid: bool,
+    if_result: Option<bool>,
+    contains_count: Option<i64>,
+    track: EvalTrack,
+    pending: PendingOp<'a, 'd>,
+}
+
 struct ValidateCtx<'a> {
     schema: &'a JsonSchema,
     root: SchemaId,
     recursive_anchor: Option<SchemaId>,
     base_uri: String,
-    active_refs: BTreeSet<(SchemaId, String)>,
-    depth: usize,
+    active_nodes: HashSet<(SchemaId, u64)>,
+    next_instance_id: u64,
 }
 
-const MAX_VALIDATION_DEPTH: usize = 512;
-
 impl<'a> ValidateCtx<'a> {
-    fn validate_node(
-        &mut self,
-        node_id: SchemaId,
-        data: &Value,
-        inst_path: &str,
-        track: &mut EvalTrack,
-    ) -> bool {
-        if self.depth >= MAX_VALIDATION_DEPTH {
-            return false;
-        }
-        self.depth += 1;
-        let ok = self.validate_node_inner(node_id, data, inst_path, track);
-        self.depth -= 1;
-        ok
+    fn alloc_instance_id(&mut self) -> u64 {
+        let id = self.next_instance_id;
+        self.next_instance_id += 1;
+        id
     }
 
-    fn validate_node_inner(
+    fn try_push_frame<'d>(
         &mut self,
+        stack: &mut Vec<EvalFrame<'a, 'd>>,
         node_id: SchemaId,
-        data: &Value,
-        inst_path: &str,
-        track: &mut EvalTrack,
-    ) -> bool {
+        data: DataRef<'d>,
+        instance_id: u64,
+        ref_label: Option<&str>,
+    ) -> Result<Option<(bool, EvalTrack)>, SchemaValidateError> {
         let SchemaKind::Object(obj) = &self.schema.nodes[node_id.0].kind else {
-            return matches!(self.schema.nodes[node_id.0].kind, SchemaKind::True);
+            let ok = matches!(self.schema.nodes[node_id.0].kind, SchemaKind::True);
+            return Ok(Some((ok, EvalTrack::fresh())));
         };
-        let local_id = &obj.id;
-        let doc_path = &obj.doc_path;
-        let keywords = &obj.keywords;
-        let has_then_or_else = &obj.has_then_or_else;
-        let has_ref = &obj.has_ref;
-
+        if !self.active_nodes.insert((node_id, instance_id)) {
+            return Err(SchemaValidateError::CyclicRef(
+                ref_label.unwrap_or("#").to_owned(),
+            ));
+        }
         let saved_base_uri = self.base_uri.clone();
-        if !*has_ref {
+        if !obj.has_ref {
             if self.base_uri.is_empty() {
-                self.base_uri = doc_path.clone();
-            } else if !doc_path.is_empty() {
-                self.base_uri = resolve_uri(&self.base_uri, doc_path);
+                self.base_uri = obj.doc_path.clone();
+            } else if !obj.doc_path.is_empty() {
+                self.base_uri = resolve_uri(&self.base_uri, &obj.doc_path);
             }
         }
         if self.base_uri.ends_with('#') {
             self.base_uri = self.base_uri.trim_end_matches('#').to_owned();
         }
+        stack.push(EvalFrame {
+            node_id,
+            data,
+            instance_id,
+            saved_base_uri,
+            kw_idx: 0,
+            valid: true,
+            if_result: None,
+            contains_count: None,
+            track: EvalTrack::fresh(),
+            pending: PendingOp::None,
+        });
+        Ok(None)
+    }
 
-        let mut valid = true;
-        let mut if_result: Option<bool> = None;
-        let mut contains_count: Option<i64> = None;
+    /// Evaluates `root_node` against `root_data` using an explicit heap stack (`Vec<EvalFrame>`)
+    /// so arbitrary finite schema/`$ref` nesting depths never overflow the OS thread stack.
+    fn validate_root<'d>(
+        &mut self,
+        root_node: SchemaId,
+        root_data: &'d Value,
+    ) -> Result<bool, SchemaValidateError> {
+        let mut stack: Vec<EvalFrame<'a, 'd>> = Vec::new();
+        if let Some((ok, _)) =
+            self.try_push_frame(&mut stack, root_node, DataRef::Borrowed(root_data), 0, None)?
+        {
+            return Ok(ok);
+        }
 
-        for kw in keywords {
-            match kw {
-                Keyword::NoOp => {}
-                Keyword::RecursiveAnchor => {
-                    if self.recursive_anchor.is_none() {
-                        self.recursive_anchor = Some(node_id);
-                    }
-                }
-                Keyword::Ref(reference) => {
-                    let resolved = self.resolve_ref(reference, local_id, false);
-                    let Some((target_id, target_root)) = resolved else {
-                        valid = false;
-                        continue;
-                    };
-                    let key = (target_id, inst_path.to_owned());
-                    if !self.active_refs.insert(key.clone()) {
-                        continue;
-                    }
-                    let saved_root = self.root;
-                    let saved_uri2 = self.base_uri.clone();
-                    if let Some(tr) = target_root {
-                        self.root = tr;
-                        if let SchemaKind::Object(t_obj) = &self.schema.nodes[tr.0].kind {
-                            self.base_uri = t_obj.doc_path.clone();
+        let mut child_result: Option<(bool, EvalTrack)> = None;
+
+        loop {
+            // 1. Deliver completed child result into the top frame's pending operation.
+            if let Some((sub_ok, mut sub_track)) = child_result.take() {
+                let Some(frame) = stack.last_mut() else {
+                    return Ok(sub_ok);
+                };
+                let mut next_push: Option<(SchemaId, DataRef<'d>, u64, Option<&str>)> = None;
+                match &mut frame.pending {
+                    PendingOp::None => {}
+                    PendingOp::Ref {
+                        saved_root,
+                        saved_uri,
+                    } => {
+                        self.root = *saved_root;
+                        self.base_uri = std::mem::take(saved_uri);
+                        frame.track.update_from(&sub_track);
+                        if !sub_ok {
+                            frame.valid = false;
                         }
+                        frame.pending = PendingOp::None;
                     }
-                    let mut sub_track = EvalTrack::fresh();
-                    let sub_ok = self.validate_node(target_id, data, inst_path, &mut sub_track);
-                    self.root = saved_root;
-                    self.base_uri = saved_uri2;
-                    self.active_refs.remove(&key);
-                    track.update_from(&sub_track);
-                    if !sub_ok {
-                        valid = false;
-                    }
-                }
-                Keyword::RecursiveRef(reference) => {
-                    let key = (node_id, inst_path.to_owned());
-                    if self.active_refs.contains(&key) {
-                        continue;
-                    }
-                    let resolved = self.resolve_ref(reference, local_id, true);
-                    let Some((target_id, target_root)) = resolved else {
-                        valid = false;
-                        continue;
-                    };
-                    self.active_refs.insert(key.clone());
-                    let saved_root = self.root;
-                    let saved_uri2 = self.base_uri.clone();
-                    if let Some(tr) = target_root {
-                        self.root = tr;
-                        if let SchemaKind::Object(t_obj) = &self.schema.nodes[tr.0].kind {
-                            self.base_uri = t_obj.doc_path.clone();
-                        }
-                    }
-                    let mut sub_track = EvalTrack::fresh();
-                    let sub_ok = self.validate_node(target_id, data, inst_path, &mut sub_track);
-                    self.root = saved_root;
-                    self.base_uri = saved_uri2;
-                    self.active_refs.remove(&key);
-                    track.update_from(&sub_track);
-                    if !sub_ok {
-                        valid = false;
-                    }
-                }
-                Keyword::Type(vals) => {
-                    if !check_type(data, vals) {
-                        valid = false;
-                    }
-                }
-                Keyword::Enum(items) => {
-                    if !items.iter().any(|v| json_deep_equal(v, data)) {
-                        valid = false;
-                    }
-                }
-                Keyword::Const(expected) => {
-                    if !json_deep_equal(expected, data) {
-                        valid = false;
-                    }
-                }
-                Keyword::MultipleOf(m) => {
-                    if let Some(num) = value_as_f64(data) {
-                        let div = num / *m;
-                        if !f64_is_go_int(div) {
-                            valid = false;
-                        }
-                    }
-                }
-                Keyword::Maximum(m) => {
-                    if let Some(num) = value_as_f64(data)
-                        && num > *m
-                    {
-                        valid = false;
-                    }
-                }
-                Keyword::ExclusiveMaximum(m) => {
-                    if let Some(num) = value_as_f64(data)
-                        && num >= *m
-                    {
-                        valid = false;
-                    }
-                }
-                Keyword::Minimum(m) => {
-                    if let Some(num) = value_as_f64(data)
-                        && num < *m
-                    {
-                        valid = false;
-                    }
-                }
-                Keyword::ExclusiveMinimum(m) => {
-                    if let Some(num) = value_as_f64(data)
-                        && num <= *m
-                    {
-                        valid = false;
-                    }
-                }
-                Keyword::MaxLength(m) => {
-                    if let Value::String(s) = data
-                        && (s.chars().count() as i64) > *m
-                    {
-                        valid = false;
-                    }
-                }
-                Keyword::MinLength(m) => {
-                    if let Value::String(s) = data
-                        && (s.chars().count() as i64) < *m
-                    {
-                        valid = false;
-                    }
-                }
-                Keyword::Pattern(re) => {
-                    if let Value::String(s) = data
-                        && !re.is_match(s.as_bytes())
-                    {
-                        valid = false;
-                    }
-                }
-                Keyword::AllOf(schemas) => {
-                    let mut combined = EvalTrack::fresh();
-                    let mut all_ok = true;
-                    for &sub_id in schemas {
-                        let mut sub_track = EvalTrack::fresh();
-                        let ok = self.validate_node(sub_id, data, inst_path, &mut sub_track);
+                    PendingOp::AllOf {
+                        schemas,
+                        idx,
+                        combined,
+                        all_ok,
+                    } => {
                         combined.update_from(&sub_track);
-                        if !ok {
-                            all_ok = false;
+                        if !sub_ok {
+                            *all_ok = false;
                         }
-                    }
-                    if all_ok {
-                        track.update_from(&combined);
-                    } else {
-                        valid = false;
-                    }
-                }
-                Keyword::AnyOf(schemas) => {
-                    let mut matched = false;
-                    for &sub_id in schemas {
-                        let mut sub_track = EvalTrack::fresh();
-                        if self.validate_node(sub_id, data, inst_path, &mut sub_track) {
-                            track.update_from(&sub_track);
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if !matched {
-                        valid = false;
-                    }
-                }
-                Keyword::OneOf(schemas) => {
-                    let mut matches = 0usize;
-                    let mut combined = EvalTrack::fresh();
-                    for &sub_id in schemas {
-                        let mut sub_track = EvalTrack::fresh();
-                        let ok = self.validate_node(sub_id, data, inst_path, &mut sub_track);
-                        combined.update_from(&sub_track);
-                        if ok {
-                            matches += 1;
-                            if matches > 1 {
-                                break;
-                            }
-                        }
-                    }
-                    if matches == 1 {
-                        track.update_from(&combined);
-                    } else {
-                        valid = false;
-                    }
-                }
-                Keyword::Not(sub_id) => {
-                    let mut sub_track = EvalTrack::fresh();
-                    if self.validate_node(*sub_id, data, inst_path, &mut sub_track) {
-                        valid = false;
-                    }
-                }
-                Keyword::Properties(props) => {
-                    if let Value::Object(obj) = data {
-                        for (k, &sub_id) in props {
-                            if let Some(val) = obj.get(k) {
-                                track.set_evaluated_key(k);
-                                let mut sub_track = EvalTrack::fresh();
-                                let child_path = append_instance_path(inst_path, k);
-                                if self.validate_node(sub_id, val, &child_path, &mut sub_track) {
-                                    track.update_from(&sub_track);
+                        *idx += 1;
+                        if *idx < schemas.len() {
+                            next_push = Some((
+                                schemas[*idx],
+                                frame.data.clone_ref(),
+                                frame.instance_id,
+                                None,
+                            ));
+                        } else {
+                            let all_ok = *all_ok;
+                            if let PendingOp::AllOf { combined, .. } =
+                                std::mem::replace(&mut frame.pending, PendingOp::None)
+                            {
+                                if all_ok {
+                                    frame.track.update_from(&combined);
                                 } else {
-                                    valid = false;
+                                    frame.valid = false;
                                 }
                             }
                         }
                     }
+                    PendingOp::AnyOf {
+                        schemas,
+                        idx,
+                        matched,
+                    } => {
+                        if sub_ok {
+                            frame.track.update_from(&sub_track);
+                            *matched = true;
+                        }
+                        *idx += 1;
+                        if *idx < schemas.len() {
+                            next_push = Some((
+                                schemas[*idx],
+                                frame.data.clone_ref(),
+                                frame.instance_id,
+                                None,
+                            ));
+                        } else {
+                            if !*matched {
+                                frame.valid = false;
+                            }
+                            frame.pending = PendingOp::None;
+                        }
+                    }
+                    PendingOp::OneOf {
+                        schemas,
+                        idx,
+                        matches,
+                        combined,
+                    } => {
+                        combined.update_from(&sub_track);
+                        if sub_ok {
+                            *matches += 1;
+                        }
+                        *idx += 1;
+                        if *idx < schemas.len() {
+                            next_push = Some((
+                                schemas[*idx],
+                                frame.data.clone_ref(),
+                                frame.instance_id,
+                                None,
+                            ));
+                        } else {
+                            let matches = *matches;
+                            if let PendingOp::OneOf { combined, .. } =
+                                std::mem::replace(&mut frame.pending, PendingOp::None)
+                            {
+                                if matches == 1 {
+                                    frame.track.update_from(&combined);
+                                } else {
+                                    frame.valid = false;
+                                }
+                            }
+                        }
+                    }
+                    PendingOp::Not => {
+                        if sub_ok {
+                            frame.valid = false;
+                        }
+                        frame.pending = PendingOp::None;
+                    }
+                    PendingOp::Children {
+                        items,
+                        idx,
+                        merge_track_mode,
+                    } => {
+                        if let Some(eval_idx) = items[*idx].3 {
+                            sub_track.set_evaluated_index(eval_idx);
+                        }
+                        match *merge_track_mode {
+                            MergeTrackMode::Never => {
+                                if !sub_ok {
+                                    frame.valid = false;
+                                }
+                            }
+                            MergeTrackMode::Always => {
+                                if !sub_ok {
+                                    frame.valid = false;
+                                }
+                                frame.track.update_from(&sub_track);
+                            }
+                            MergeTrackMode::OnValidOnly => {
+                                if sub_ok {
+                                    frame.track.update_from(&sub_track);
+                                } else {
+                                    frame.valid = false;
+                                }
+                            }
+                        }
+                        *idx += 1;
+                        if *idx < items.len() {
+                            let (sub_id, ref child_data, child_inst, _) = items[*idx];
+                            next_push = Some((sub_id, child_data.clone_ref(), child_inst, None));
+                        } else {
+                            frame.pending = PendingOp::None;
+                        }
+                    }
+                    PendingOp::Contains {
+                        items,
+                        idx,
+                        matches,
+                    } => {
+                        if sub_ok {
+                            *matches += 1;
+                        }
+                        *idx += 1;
+                        if *idx < items.len() {
+                            let (sub_id, ref child_data, child_inst) = items[*idx];
+                            next_push = Some((sub_id, child_data.clone_ref(), child_inst, None));
+                        } else {
+                            if *matches > 0 {
+                                frame.contains_count = Some(*matches);
+                            } else {
+                                frame.valid = false;
+                            }
+                            frame.pending = PendingOp::None;
+                        }
+                    }
+                    PendingOp::If => {
+                        frame.if_result = Some(sub_ok);
+                        frame.pending = PendingOp::None;
+                    }
+                    PendingOp::Then => {
+                        if !sub_ok {
+                            frame.valid = false;
+                        }
+                        frame.track.update_from(&sub_track);
+                        frame.pending = PendingOp::None;
+                    }
+                    PendingOp::Else => {
+                        if !sub_ok {
+                            frame.valid = false;
+                        }
+                        frame.pending = PendingOp::None;
+                    }
                 }
-                Keyword::PatternProperties(patterns) => {
-                    if let Value::Object(obj) = data {
-                        for (k, val) in obj {
+                if let Some((sub_id, child_data, child_inst, ref_lbl)) = next_push {
+                    if let Some(imm) =
+                        self.try_push_frame(&mut stack, sub_id, child_data, child_inst, ref_lbl)?
+                    {
+                        child_result = Some(imm);
+                    }
+                    continue;
+                }
+            }
+
+            // 2. Advance the top frame through its keywords until a sub-schema push or completion.
+            let Some(frame_idx) = stack.len().checked_sub(1) else {
+                unreachable!("validation stack cannot be empty without a result");
+            };
+            let node_id = stack[frame_idx].node_id;
+            let SchemaKind::Object(obj) = &self.schema.nodes[node_id.0].kind else {
+                unreachable!("only ObjectSchema nodes are pushed onto the validation stack");
+            };
+            let local_id = obj.id.as_str();
+            let keywords = obj.keywords.as_slice();
+            let has_then_or_else = obj.has_then_or_else;
+
+            let mut pushed_child = false;
+            while stack[frame_idx].kw_idx < keywords.len() {
+                let kw = &keywords[stack[frame_idx].kw_idx];
+                stack[frame_idx].kw_idx += 1;
+
+                match kw {
+                    Keyword::NoOp => {}
+                    Keyword::RecursiveAnchor => {
+                        if self.recursive_anchor.is_none() {
+                            self.recursive_anchor = Some(node_id);
+                        }
+                    }
+                    Keyword::Ref(reference) => {
+                        let resolved = self.resolve_ref(reference, local_id, false);
+                        let Some((target_id, target_root)) = resolved else {
+                            stack[frame_idx].valid = false;
+                            continue;
+                        };
+                        let saved_root = self.root;
+                        let saved_uri = self.base_uri.clone();
+                        if let Some(tr) = target_root {
+                            self.root = tr;
+                            if let SchemaKind::Object(t_obj) = &self.schema.nodes[tr.0].kind {
+                                self.base_uri = t_obj.doc_path.clone();
+                            }
+                        }
+                        let data_ref = stack[frame_idx].data.clone_ref();
+                        let inst_id = stack[frame_idx].instance_id;
+                        stack[frame_idx].pending = PendingOp::Ref {
+                            saved_root,
+                            saved_uri,
+                        };
+                        if let Some(imm) = self.try_push_frame(
+                            &mut stack,
+                            target_id,
+                            data_ref,
+                            inst_id,
+                            Some(reference.as_str()),
+                        )? {
+                            child_result = Some(imm);
+                        }
+                        pushed_child = true;
+                        break;
+                    }
+                    Keyword::RecursiveRef(reference) => {
+                        let resolved = self.resolve_ref(reference, local_id, true);
+                        let Some((target_id, target_root)) = resolved else {
+                            stack[frame_idx].valid = false;
+                            continue;
+                        };
+                        let saved_root = self.root;
+                        let saved_uri = self.base_uri.clone();
+                        if let Some(tr) = target_root {
+                            self.root = tr;
+                            if let SchemaKind::Object(t_obj) = &self.schema.nodes[tr.0].kind {
+                                self.base_uri = t_obj.doc_path.clone();
+                            }
+                        }
+                        let data_ref = stack[frame_idx].data.clone_ref();
+                        let inst_id = stack[frame_idx].instance_id;
+                        stack[frame_idx].pending = PendingOp::Ref {
+                            saved_root,
+                            saved_uri,
+                        };
+                        if let Some(imm) = self.try_push_frame(
+                            &mut stack,
+                            target_id,
+                            data_ref,
+                            inst_id,
+                            Some(reference.as_str()),
+                        )? {
+                            child_result = Some(imm);
+                        }
+                        pushed_child = true;
+                        break;
+                    }
+                    Keyword::Type(vals) => {
+                        if !check_type(stack[frame_idx].data.as_value(), vals) {
+                            stack[frame_idx].valid = false;
+                        }
+                    }
+                    Keyword::Enum(items) => {
+                        let d = stack[frame_idx].data.as_value();
+                        if !items.iter().any(|v| json_deep_equal(v, d)) {
+                            stack[frame_idx].valid = false;
+                        }
+                    }
+                    Keyword::Const(expected) => {
+                        if !json_deep_equal(expected, stack[frame_idx].data.as_value()) {
+                            stack[frame_idx].valid = false;
+                        }
+                    }
+                    Keyword::MultipleOf(m) => {
+                        if let Some(num) = value_as_f64(stack[frame_idx].data.as_value()) {
+                            let div = num / *m;
+                            if !f64_is_go_int(div) {
+                                stack[frame_idx].valid = false;
+                            }
+                        }
+                    }
+                    Keyword::Maximum(m) => {
+                        if let Some(num) = value_as_f64(stack[frame_idx].data.as_value())
+                            && num > *m
+                        {
+                            stack[frame_idx].valid = false;
+                        }
+                    }
+                    Keyword::ExclusiveMaximum(m) => {
+                        if let Some(num) = value_as_f64(stack[frame_idx].data.as_value())
+                            && num >= *m
+                        {
+                            stack[frame_idx].valid = false;
+                        }
+                    }
+                    Keyword::Minimum(m) => {
+                        if let Some(num) = value_as_f64(stack[frame_idx].data.as_value())
+                            && num < *m
+                        {
+                            stack[frame_idx].valid = false;
+                        }
+                    }
+                    Keyword::ExclusiveMinimum(m) => {
+                        if let Some(num) = value_as_f64(stack[frame_idx].data.as_value())
+                            && num <= *m
+                        {
+                            stack[frame_idx].valid = false;
+                        }
+                    }
+                    Keyword::MaxLength(m) => {
+                        if let Value::String(s) = stack[frame_idx].data.as_value()
+                            && (s.chars().count() as i64) > *m
+                        {
+                            stack[frame_idx].valid = false;
+                        }
+                    }
+                    Keyword::MinLength(m) => {
+                        if let Value::String(s) = stack[frame_idx].data.as_value()
+                            && (s.chars().count() as i64) < *m
+                        {
+                            stack[frame_idx].valid = false;
+                        }
+                    }
+                    Keyword::Pattern(re) => {
+                        if let Value::String(s) = stack[frame_idx].data.as_value()
+                            && !re.is_match(s.as_bytes())
+                        {
+                            stack[frame_idx].valid = false;
+                        }
+                    }
+                    Keyword::AllOf(schemas) => {
+                        if schemas.is_empty() {
+                            continue;
+                        }
+                        let first = schemas[0];
+                        let data_ref = stack[frame_idx].data.clone_ref();
+                        let inst_id = stack[frame_idx].instance_id;
+                        stack[frame_idx].pending = PendingOp::AllOf {
+                            schemas: schemas.as_slice(),
+                            idx: 0,
+                            combined: EvalTrack::fresh(),
+                            all_ok: true,
+                        };
+                        if let Some(imm) =
+                            self.try_push_frame(&mut stack, first, data_ref, inst_id, None)?
+                        {
+                            child_result = Some(imm);
+                        }
+                        pushed_child = true;
+                        break;
+                    }
+                    Keyword::AnyOf(schemas) => {
+                        if schemas.is_empty() {
+                            stack[frame_idx].valid = false;
+                            continue;
+                        }
+                        let first = schemas[0];
+                        let data_ref = stack[frame_idx].data.clone_ref();
+                        let inst_id = stack[frame_idx].instance_id;
+                        stack[frame_idx].pending = PendingOp::AnyOf {
+                            schemas: schemas.as_slice(),
+                            idx: 0,
+                            matched: false,
+                        };
+                        if let Some(imm) =
+                            self.try_push_frame(&mut stack, first, data_ref, inst_id, None)?
+                        {
+                            child_result = Some(imm);
+                        }
+                        pushed_child = true;
+                        break;
+                    }
+                    Keyword::OneOf(schemas) => {
+                        if schemas.is_empty() {
+                            stack[frame_idx].valid = false;
+                            continue;
+                        }
+                        let first = schemas[0];
+                        let data_ref = stack[frame_idx].data.clone_ref();
+                        let inst_id = stack[frame_idx].instance_id;
+                        stack[frame_idx].pending = PendingOp::OneOf {
+                            schemas: schemas.as_slice(),
+                            idx: 0,
+                            matches: 0,
+                            combined: EvalTrack::fresh(),
+                        };
+                        if let Some(imm) =
+                            self.try_push_frame(&mut stack, first, data_ref, inst_id, None)?
+                        {
+                            child_result = Some(imm);
+                        }
+                        pushed_child = true;
+                        break;
+                    }
+                    Keyword::Not(sub_id) => {
+                        let data_ref = stack[frame_idx].data.clone_ref();
+                        let inst_id = stack[frame_idx].instance_id;
+                        stack[frame_idx].pending = PendingOp::Not;
+                        if let Some(imm) =
+                            self.try_push_frame(&mut stack, *sub_id, data_ref, inst_id, None)?
+                        {
+                            child_result = Some(imm);
+                        }
+                        pushed_child = true;
+                        break;
+                    }
+                    Keyword::Properties(props) => {
+                        let Some(obj_val) = stack[frame_idx].data.as_borrowed_object() else {
+                            continue;
+                        };
+                        let mut items = Vec::new();
+                        for (k, &sub_id) in props {
+                            if let Some(val) = obj_val.get(k) {
+                                stack[frame_idx].track.set_evaluated_key(k);
+                                let cid = self.alloc_instance_id();
+                                items.push((sub_id, DataRef::Borrowed(val), cid, None));
+                            }
+                        }
+                        if !items.is_empty() {
+                            let (sub_id, ref first_data, first_cid, _) = items[0];
+                            let first_data = first_data.clone_ref();
+                            stack[frame_idx].pending = PendingOp::Children {
+                                items,
+                                idx: 0,
+                                merge_track_mode: MergeTrackMode::OnValidOnly,
+                            };
+                            if let Some(imm) = self
+                                .try_push_frame(&mut stack, sub_id, first_data, first_cid, None)?
+                            {
+                                child_result = Some(imm);
+                            }
+                            pushed_child = true;
+                            break;
+                        }
+                    }
+                    Keyword::PatternProperties(patterns) => {
+                        let Some(obj_val) = stack[frame_idx].data.as_borrowed_object() else {
+                            continue;
+                        };
+                        let mut items = Vec::new();
+                        for (k, val) in obj_val {
                             for (_, re, sub_id) in patterns {
                                 if re.is_match(k.as_bytes()) {
-                                    track.set_evaluated_key(k);
-                                    let mut sub_track = EvalTrack::fresh();
-                                    let child_path = append_instance_path(inst_path, k);
-                                    if self.validate_node(*sub_id, val, &child_path, &mut sub_track)
-                                    {
-                                        track.update_from(&sub_track);
-                                    } else {
-                                        valid = false;
+                                    stack[frame_idx].track.set_evaluated_key(k);
+                                    let cid = self.alloc_instance_id();
+                                    items.push((*sub_id, DataRef::Borrowed(val), cid, None));
+                                }
+                            }
+                        }
+                        if !items.is_empty() {
+                            let (sub_id, ref first_data, first_cid, _) = items[0];
+                            let first_data = first_data.clone_ref();
+                            stack[frame_idx].pending = PendingOp::Children {
+                                items,
+                                idx: 0,
+                                merge_track_mode: MergeTrackMode::OnValidOnly,
+                            };
+                            if let Some(imm) = self
+                                .try_push_frame(&mut stack, sub_id, first_data, first_cid, None)?
+                            {
+                                child_result = Some(imm);
+                            }
+                            pushed_child = true;
+                            break;
+                        }
+                    }
+                    Keyword::AdditionalProperties(sub_id) => {
+                        let Some(obj_val) = stack[frame_idx].data.as_borrowed_object() else {
+                            continue;
+                        };
+                        let is_false =
+                            matches!(self.schema.nodes[sub_id.0].kind, SchemaKind::False);
+                        let mut items = Vec::new();
+                        for (k, val) in obj_val {
+                            if stack[frame_idx].track.local_evaluated_props.contains(k) {
+                                continue;
+                            }
+                            if is_false {
+                                stack[frame_idx].valid = false;
+                                items.clear();
+                                break;
+                            }
+                            stack[frame_idx].track.set_evaluated_key(k);
+                            let cid = self.alloc_instance_id();
+                            items.push((*sub_id, DataRef::Borrowed(val), cid, None));
+                        }
+                        if !items.is_empty() {
+                            let (first_id, ref first_data, first_cid, _) = items[0];
+                            let first_data = first_data.clone_ref();
+                            stack[frame_idx].pending = PendingOp::Children {
+                                items,
+                                idx: 0,
+                                merge_track_mode: MergeTrackMode::Always,
+                            };
+                            if let Some(imm) = self
+                                .try_push_frame(&mut stack, first_id, first_data, first_cid, None)?
+                            {
+                                child_result = Some(imm);
+                            }
+                            pushed_child = true;
+                            break;
+                        }
+                    }
+                    Keyword::Required(req) => {
+                        let frame = &mut stack[frame_idx];
+                        if let Value::Object(obj_val) = frame.data.as_value() {
+                            for k in req {
+                                if !obj_val.contains_key(k) {
+                                    frame.valid = false;
+                                }
+                            }
+                        }
+                    }
+                    Keyword::PropertyNames(sub_id) => {
+                        let Some(obj_val) = stack[frame_idx].data.as_borrowed_object() else {
+                            continue;
+                        };
+                        let mut items = Vec::with_capacity(obj_val.len());
+                        for k in obj_val.keys() {
+                            let cid = self.alloc_instance_id();
+                            items.push((
+                                *sub_id,
+                                DataRef::Owned(Box::new(Value::String(k.clone()))),
+                                cid,
+                                None,
+                            ));
+                        }
+                        if !items.is_empty() {
+                            let (first_id, ref first_data, first_cid, _) = items[0];
+                            let first_data = first_data.clone_ref();
+                            stack[frame_idx].pending = PendingOp::Children {
+                                items,
+                                idx: 0,
+                                merge_track_mode: MergeTrackMode::Never,
+                            };
+                            if let Some(imm) = self
+                                .try_push_frame(&mut stack, first_id, first_data, first_cid, None)?
+                            {
+                                child_result = Some(imm);
+                            }
+                            pushed_child = true;
+                            break;
+                        }
+                    }
+                    Keyword::MaxProperties(m) => {
+                        if let Value::Object(obj_val) = stack[frame_idx].data.as_value()
+                            && (obj_val.len() as i64) > *m
+                        {
+                            stack[frame_idx].valid = false;
+                        }
+                    }
+                    Keyword::MinProperties(m) => {
+                        if let Value::Object(obj_val) = stack[frame_idx].data.as_value()
+                            && (obj_val.len() as i64) < *m
+                        {
+                            stack[frame_idx].valid = false;
+                        }
+                    }
+                    Keyword::DependentSchemas(deps) => {
+                        let Some(obj_val) = stack[frame_idx].data.as_borrowed_object() else {
+                            continue;
+                        };
+                        let inst_id = stack[frame_idx].instance_id;
+                        let mut items = Vec::new();
+                        for (prop, &sub_id) in deps {
+                            if obj_val.contains_key(prop) {
+                                items.push((
+                                    sub_id,
+                                    stack[frame_idx].data.clone_ref(),
+                                    inst_id,
+                                    None,
+                                ));
+                            }
+                        }
+                        if !items.is_empty() {
+                            let (first_id, ref first_data, first_cid, _) = items[0];
+                            let first_data = first_data.clone_ref();
+                            stack[frame_idx].pending = PendingOp::Children {
+                                items,
+                                idx: 0,
+                                merge_track_mode: MergeTrackMode::Never,
+                            };
+                            if let Some(imm) = self
+                                .try_push_frame(&mut stack, first_id, first_data, first_cid, None)?
+                            {
+                                child_result = Some(imm);
+                            }
+                            pushed_child = true;
+                            break;
+                        }
+                    }
+                    Keyword::DependentRequired(deps) => {
+                        let frame = &mut stack[frame_idx];
+                        if let Value::Object(obj_val) = frame.data.as_value() {
+                            for (prop, req_list) in deps {
+                                // Mirrors qri-io/jsonschema keywords_object.go:618-625:
+                                // Go checks `obj[p.prop] == nil` and `obj[dep] == nil`.
+                                match obj_val.get(prop) {
+                                    None | Some(Value::Null) => continue,
+                                    Some(_) => {}
+                                }
+                                for dep in req_list {
+                                    match obj_val.get(dep) {
+                                        None | Some(Value::Null) => frame.valid = false,
+                                        Some(_) => {}
                                     }
                                 }
                             }
                         }
                     }
-                }
-                Keyword::AdditionalProperties(sub_id) => {
-                    if let Value::Object(obj) = data {
-                        for (k, val) in obj {
-                            if track.local_evaluated_props.contains(k) {
+                    Keyword::UnevaluatedProperties(sub_id) => {
+                        let Some(obj_val) = stack[frame_idx].data.as_borrowed_object() else {
+                            continue;
+                        };
+                        let is_false =
+                            matches!(self.schema.nodes[sub_id.0].kind, SchemaKind::False);
+                        let mut items = Vec::new();
+                        for (k, val) in obj_val {
+                            if stack[frame_idx].track.evaluated_props.contains(k) {
                                 continue;
                             }
-                            if matches!(self.schema.nodes[sub_id.0].kind, SchemaKind::False) {
-                                valid = false;
+                            if is_false {
+                                stack[frame_idx].valid = false;
+                                items.clear();
                                 break;
                             }
-                            track.set_evaluated_key(k);
-                            let mut sub_track = EvalTrack::fresh();
-                            let child_path = append_instance_path(inst_path, k);
-                            if !self.validate_node(*sub_id, val, &child_path, &mut sub_track) {
-                                valid = false;
+                            let cid = self.alloc_instance_id();
+                            items.push((*sub_id, DataRef::Borrowed(val), cid, None));
+                        }
+                        if !items.is_empty() {
+                            let (first_id, ref first_data, first_cid, _) = items[0];
+                            let first_data = first_data.clone_ref();
+                            stack[frame_idx].pending = PendingOp::Children {
+                                items,
+                                idx: 0,
+                                merge_track_mode: MergeTrackMode::Never,
+                            };
+                            if let Some(imm) = self
+                                .try_push_frame(&mut stack, first_id, first_data, first_cid, None)?
+                            {
+                                child_result = Some(imm);
                             }
-                            track.update_from(&sub_track);
+                            pushed_child = true;
+                            break;
                         }
                     }
-                }
-                Keyword::Required(req) => {
-                    if let Value::Object(obj) = data {
-                        for k in req {
-                            if !obj.contains_key(k) {
-                                valid = false;
-                            }
-                        }
-                    }
-                }
-                Keyword::PropertyNames(sub_id) => {
-                    if let Value::Object(obj) = data {
-                        for k in obj.keys() {
-                            let mut sub_track = EvalTrack::fresh();
-                            let child_path = append_instance_path(inst_path, k);
-                            let key_val = Value::String(k.clone());
-                            if !self.validate_node(*sub_id, &key_val, &child_path, &mut sub_track) {
-                                valid = false;
-                            }
-                        }
-                    }
-                }
-                Keyword::MaxProperties(m) => {
-                    if let Value::Object(obj) = data
-                        && (obj.len() as i64) > *m
-                    {
-                        valid = false;
-                    }
-                }
-                Keyword::MinProperties(m) => {
-                    if let Value::Object(obj) = data
-                        && (obj.len() as i64) < *m
-                    {
-                        valid = false;
-                    }
-                }
-                Keyword::DependentSchemas(deps) => {
-                    if let Value::Object(obj) = data {
-                        for (prop, &sub_id) in deps {
-                            if obj.contains_key(prop) {
-                                let mut sub_track = EvalTrack::fresh();
-                                if !self.validate_node(sub_id, data, inst_path, &mut sub_track) {
-                                    valid = false;
-                                }
-                            }
-                        }
-                    }
-                }
-                Keyword::DependentRequired(deps) => {
-                    if let Value::Object(obj) = data {
-                        for (prop, req_list) in deps {
-                            // Mirrors qri-io/jsonschema keywords_object.go:618-625:
-                            // Go checks `obj[p.prop] == nil` and `obj[dep] == nil`.
-                            match obj.get(prop) {
-                                None | Some(Value::Null) => continue,
-                                Some(_) => {}
-                            }
-                            for dep in req_list {
-                                match obj.get(dep) {
-                                    None | Some(Value::Null) => valid = false,
-                                    Some(_) => {}
-                                }
-                            }
-                        }
-                    }
-                }
-                Keyword::UnevaluatedProperties(sub_id) => {
-                    if let Value::Object(obj) = data {
-                        for (k, val) in obj {
-                            if track.evaluated_props.contains(k) {
-                                continue;
-                            }
-                            if matches!(self.schema.nodes[sub_id.0].kind, SchemaKind::False) {
-                                valid = false;
-                                break;
-                            }
-                            let mut sub_track = EvalTrack::fresh();
-                            let child_path = append_instance_path(inst_path, k);
-                            if !self.validate_node(*sub_id, val, &child_path, &mut sub_track) {
-                                valid = false;
-                            }
-                        }
-                    }
-                }
-                Keyword::Items { single, schemas } => {
-                    if let Value::Array(arr) = data {
+                    Keyword::Items { single, schemas } => {
+                        let Some(arr) = stack[frame_idx].data.as_borrowed_array() else {
+                            continue;
+                        };
+                        let mut items = Vec::new();
                         if *single {
                             let sub_id = schemas[0];
                             for (i, elem) in arr.iter().enumerate() {
-                                let mut sub_track = EvalTrack::fresh();
-                                let child_path = append_instance_path(inst_path, &i.to_string());
-                                if !self.validate_node(sub_id, elem, &child_path, &mut sub_track) {
-                                    valid = false;
-                                }
-                                sub_track.set_evaluated_index(i as isize);
-                                track.update_from(&sub_track);
+                                let cid = self.alloc_instance_id();
+                                items.push((
+                                    sub_id,
+                                    DataRef::Borrowed(elem),
+                                    cid,
+                                    Some(i as isize),
+                                ));
                             }
                         } else {
                             for (i, &sub_id) in schemas.iter().enumerate() {
                                 if i < arr.len() {
-                                    let mut sub_track = EvalTrack::fresh();
-                                    let child_path =
-                                        append_instance_path(inst_path, &i.to_string());
-                                    if !self.validate_node(
+                                    let cid = self.alloc_instance_id();
+                                    items.push((
                                         sub_id,
-                                        &arr[i],
-                                        &child_path,
-                                        &mut sub_track,
-                                    ) {
-                                        valid = false;
+                                        DataRef::Borrowed(&arr[i]),
+                                        cid,
+                                        Some(i as isize),
+                                    ));
+                                }
+                            }
+                        }
+                        if !items.is_empty() {
+                            let (first_id, ref first_data, first_cid, _) = items[0];
+                            let first_data = first_data.clone_ref();
+                            stack[frame_idx].pending = PendingOp::Children {
+                                items,
+                                idx: 0,
+                                merge_track_mode: MergeTrackMode::Always,
+                            };
+                            if let Some(imm) = self
+                                .try_push_frame(&mut stack, first_id, first_data, first_cid, None)?
+                            {
+                                child_result = Some(imm);
+                            }
+                            pushed_child = true;
+                            break;
+                        }
+                    }
+                    Keyword::AdditionalItems(sub_id) => {
+                        let Some(arr) = stack[frame_idx].data.as_borrowed_array() else {
+                            continue;
+                        };
+                        let last_idx = stack[frame_idx].track.last_evaluated_index;
+                        if last_idx > -1 && (last_idx as usize) < arr.len() {
+                            let start = (last_idx + 1) as usize;
+                            let is_false =
+                                matches!(self.schema.nodes[sub_id.0].kind, SchemaKind::False);
+                            let mut items = Vec::new();
+                            for (i, elem) in arr.iter().enumerate().skip(start) {
+                                if is_false {
+                                    stack[frame_idx].valid = false;
+                                    items.clear();
+                                    break;
+                                }
+                                let cid = self.alloc_instance_id();
+                                items.push((
+                                    *sub_id,
+                                    DataRef::Borrowed(elem),
+                                    cid,
+                                    Some(i as isize),
+                                ));
+                            }
+                            if !items.is_empty() {
+                                let (first_id, ref first_data, first_cid, _) = items[0];
+                                let first_data = first_data.clone_ref();
+                                stack[frame_idx].pending = PendingOp::Children {
+                                    items,
+                                    idx: 0,
+                                    merge_track_mode: MergeTrackMode::Always,
+                                };
+                                if let Some(imm) = self.try_push_frame(
+                                    &mut stack, first_id, first_data, first_cid, None,
+                                )? {
+                                    child_result = Some(imm);
+                                }
+                                pushed_child = true;
+                                break;
+                            }
+                        }
+                    }
+                    Keyword::MaxItems(m) => {
+                        if let Value::Array(arr) = stack[frame_idx].data.as_value()
+                            && (arr.len() as i64) > *m
+                        {
+                            stack[frame_idx].valid = false;
+                        }
+                    }
+                    Keyword::MinItems(m) => {
+                        if let Value::Array(arr) = stack[frame_idx].data.as_value()
+                            && (arr.len() as i64) < *m
+                        {
+                            stack[frame_idx].valid = false;
+                        }
+                    }
+                    Keyword::UniqueItems => {
+                        if let Value::Array(arr) = stack[frame_idx].data.as_value() {
+                            'outer: for i in 0..arr.len() {
+                                for j in 0..i {
+                                    if json_deep_equal(&arr[j], &arr[i]) {
+                                        stack[frame_idx].valid = false;
+                                        break 'outer;
                                     }
-                                    sub_track.set_evaluated_index(i as isize);
-                                    track.update_from(&sub_track);
                                 }
                             }
                         }
                     }
-                }
-                Keyword::AdditionalItems(sub_id) => {
-                    if let Value::Array(arr) = data
-                        && track.last_evaluated_index > -1
-                        && (track.last_evaluated_index as usize) < arr.len()
-                    {
-                        let start = (track.last_evaluated_index + 1) as usize;
-                        for (i, elem) in arr.iter().enumerate().skip(start) {
-                            if matches!(self.schema.nodes[sub_id.0].kind, SchemaKind::False) {
-                                valid = false;
-                                break;
-                            }
-                            let mut sub_track = EvalTrack::fresh();
-                            sub_track.set_evaluated_index(i as isize);
-                            let child_path = append_instance_path(inst_path, &i.to_string());
-                            if !self.validate_node(*sub_id, elem, &child_path, &mut sub_track) {
-                                valid = false;
-                            }
-                            track.update_from(&sub_track);
+                    Keyword::Contains(sub_id) => {
+                        let Some(arr) = stack[frame_idx].data.as_borrowed_array() else {
+                            continue;
+                        };
+                        if arr.is_empty() {
+                            stack[frame_idx].valid = false;
+                            continue;
+                        }
+                        let mut items = Vec::with_capacity(arr.len());
+                        for elem in arr {
+                            let cid = self.alloc_instance_id();
+                            items.push((*sub_id, DataRef::Borrowed(elem), cid));
+                        }
+                        let (first_id, ref first_data, first_cid) = items[0];
+                        let first_data = first_data.clone_ref();
+                        stack[frame_idx].pending = PendingOp::Contains {
+                            items,
+                            idx: 0,
+                            matches: 0,
+                        };
+                        if let Some(imm) =
+                            self.try_push_frame(&mut stack, first_id, first_data, first_cid, None)?
+                        {
+                            child_result = Some(imm);
+                        }
+                        pushed_child = true;
+                        break;
+                    }
+                    Keyword::MaxContains(m) => {
+                        if let Value::Array(_) = stack[frame_idx].data.as_value()
+                            && let Some(cnt) = stack[frame_idx].contains_count
+                            && cnt > *m
+                        {
+                            stack[frame_idx].valid = false;
                         }
                     }
-                }
-                Keyword::MaxItems(m) => {
-                    if let Value::Array(arr) = data
-                        && (arr.len() as i64) > *m
-                    {
-                        valid = false;
+                    Keyword::MinContains(m) => {
+                        if let Value::Array(_) = stack[frame_idx].data.as_value()
+                            && let Some(cnt) = stack[frame_idx].contains_count
+                            && cnt < *m
+                        {
+                            stack[frame_idx].valid = false;
+                        }
                     }
-                }
-                Keyword::MinItems(m) => {
-                    if let Value::Array(arr) = data
-                        && (arr.len() as i64) < *m
-                    {
-                        valid = false;
-                    }
-                }
-                Keyword::UniqueItems => {
-                    if let Value::Array(arr) = data {
-                        'outer: for i in 0..arr.len() {
-                            for j in 0..i {
-                                if json_deep_equal(&arr[j], &arr[i]) {
-                                    valid = false;
-                                    break 'outer;
+                    Keyword::UnevaluatedItems(sub_id) => {
+                        let Some(arr) = stack[frame_idx].data.as_borrowed_array() else {
+                            continue;
+                        };
+                        let last_idx = stack[frame_idx].track.last_evaluated_index;
+                        if last_idx < arr.len() as isize {
+                            let start = (last_idx + 1).max(0) as usize;
+                            let is_false =
+                                matches!(self.schema.nodes[sub_id.0].kind, SchemaKind::False);
+                            let mut items = Vec::new();
+                            for elem in arr.iter().skip(start) {
+                                if is_false {
+                                    stack[frame_idx].valid = false;
+                                    items.clear();
+                                    break;
                                 }
+                                let cid = self.alloc_instance_id();
+                                items.push((*sub_id, DataRef::Borrowed(elem), cid, None));
                             }
-                        }
-                    }
-                }
-                Keyword::Contains(sub_id) => {
-                    if let Value::Array(arr) = data {
-                        let mut matches = 0i64;
-                        for (i, elem) in arr.iter().enumerate() {
-                            let mut sub_track = EvalTrack::fresh();
-                            let child_path = append_instance_path(inst_path, &i.to_string());
-                            if self.validate_node(*sub_id, elem, &child_path, &mut sub_track) {
-                                matches += 1;
-                            }
-                        }
-                        if matches > 0 {
-                            contains_count = Some(matches);
-                        } else {
-                            valid = false;
-                        }
-                    }
-                }
-                Keyword::MaxContains(m) => {
-                    if let Value::Array(_) = data
-                        && let Some(cnt) = contains_count
-                        && cnt > *m
-                    {
-                        valid = false;
-                    }
-                }
-                Keyword::MinContains(m) => {
-                    if let Value::Array(_) = data
-                        && let Some(cnt) = contains_count
-                        && cnt < *m
-                    {
-                        valid = false;
-                    }
-                }
-                Keyword::UnevaluatedItems(sub_id) => {
-                    if let Value::Array(arr) = data
-                        && track.last_evaluated_index < arr.len() as isize
-                    {
-                        let start = (track.last_evaluated_index + 1).max(0) as usize;
-                        for (i, elem) in arr.iter().enumerate().skip(start) {
-                            if matches!(self.schema.nodes[sub_id.0].kind, SchemaKind::False) {
-                                valid = false;
+                            if !items.is_empty() {
+                                let (first_id, ref first_data, first_cid, _) = items[0];
+                                let first_data = first_data.clone_ref();
+                                stack[frame_idx].pending = PendingOp::Children {
+                                    items,
+                                    idx: 0,
+                                    merge_track_mode: MergeTrackMode::Never,
+                                };
+                                if let Some(imm) = self.try_push_frame(
+                                    &mut stack, first_id, first_data, first_cid, None,
+                                )? {
+                                    child_result = Some(imm);
+                                }
+                                pushed_child = true;
                                 break;
                             }
-                            let mut sub_track = EvalTrack::fresh();
-                            let child_path = append_instance_path(inst_path, &i.to_string());
-                            if !self.validate_node(*sub_id, elem, &child_path, &mut sub_track) {
-                                valid = false;
+                        }
+                    }
+                    Keyword::If(sub_id) => {
+                        if has_then_or_else {
+                            let data_ref = stack[frame_idx].data.clone_ref();
+                            let inst_id = stack[frame_idx].instance_id;
+                            stack[frame_idx].pending = PendingOp::If;
+                            if let Some(imm) =
+                                self.try_push_frame(&mut stack, *sub_id, data_ref, inst_id, None)?
+                            {
+                                child_result = Some(imm);
                             }
+                            pushed_child = true;
+                            break;
                         }
                     }
-                }
-                Keyword::If(sub_id) => {
-                    if *has_then_or_else {
-                        let mut sub_track = EvalTrack::fresh();
-                        let ok = self.validate_node(*sub_id, data, inst_path, &mut sub_track);
-                        if_result = Some(ok);
-                    }
-                }
-                Keyword::Then(sub_id) => {
-                    if if_result == Some(true) {
-                        let mut sub_track = EvalTrack::fresh();
-                        if !self.validate_node(*sub_id, data, inst_path, &mut sub_track) {
-                            valid = false;
-                        }
-                        track.update_from(&sub_track);
-                    }
-                }
-                Keyword::Else(sub_id) => {
-                    if if_result == Some(false) {
-                        let mut sub_track = EvalTrack::fresh();
-                        if !self.validate_node(*sub_id, data, inst_path, &mut sub_track) {
-                            valid = false;
+                    Keyword::Then(sub_id) => {
+                        if stack[frame_idx].if_result == Some(true) {
+                            let data_ref = stack[frame_idx].data.clone_ref();
+                            let inst_id = stack[frame_idx].instance_id;
+                            stack[frame_idx].pending = PendingOp::Then;
+                            if let Some(imm) =
+                                self.try_push_frame(&mut stack, *sub_id, data_ref, inst_id, None)?
+                            {
+                                child_result = Some(imm);
+                            }
+                            pushed_child = true;
+                            break;
                         }
                     }
-                }
-                Keyword::Format(fmt_name) => {
-                    if let Value::String(s) = data
-                        && !validate_format(fmt_name, s)
-                    {
-                        valid = false;
+                    Keyword::Else(sub_id) => {
+                        if stack[frame_idx].if_result == Some(false) {
+                            let data_ref = stack[frame_idx].data.clone_ref();
+                            let inst_id = stack[frame_idx].instance_id;
+                            stack[frame_idx].pending = PendingOp::Else;
+                            if let Some(imm) =
+                                self.try_push_frame(&mut stack, *sub_id, data_ref, inst_id, None)?
+                            {
+                                child_result = Some(imm);
+                            }
+                            pushed_child = true;
+                            break;
+                        }
+                    }
+                    Keyword::Format(fmt_name) => {
+                        if let Value::String(s) = stack[frame_idx].data.as_value()
+                            && !validate_format(fmt_name, s)
+                        {
+                            stack[frame_idx].valid = false;
+                        }
                     }
                 }
             }
-        }
 
-        self.base_uri = saved_base_uri;
-        valid
+            if !pushed_child {
+                let frame = stack.pop().expect("top frame exists");
+                self.active_nodes
+                    .remove(&(frame.node_id, frame.instance_id));
+                self.base_uri = frame.saved_base_uri;
+                if stack.is_empty() {
+                    return Ok(frame.valid);
+                }
+                child_result = Some((frame.valid, frame.track));
+            }
+        }
     }
 
     fn resolve_ref(
@@ -1679,14 +2364,6 @@ impl<'a> ValidateCtx<'a> {
 
 fn decode_json_pointer_token(tok: &str) -> String {
     tok.replace("~1", "/").replace("~0", "~")
-}
-
-fn append_instance_path(base: &str, seg: &str) -> String {
-    let mut out = String::with_capacity(base.len() + 1 + seg.len());
-    out.push_str(base);
-    out.push('/');
-    out.push_str(seg);
-    out
 }
 
 /// Checks whether `f` satisfies Go's `float64(int(f)) == f` on 64-bit platforms without UB.

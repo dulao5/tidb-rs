@@ -233,3 +233,245 @@ fn json_schema_valid_dynamic_columns_and_constant_fold() {
     assert!(matches!(folded.as_ref(), Expr::Constant(_)));
     assert_eq!(folded.eval_int(&*ev, &st, Row::default()).unwrap(), Some(1));
 }
+
+fn eval_schema_doc(schema: &str, doc: &str) -> Result<Option<i64>, (u16, String, String)> {
+    let ev = es::new_eval_context(vec![]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let args = vec![
+        make_const(&ArgSpec {
+            kind: "str".to_owned(),
+            val: schema.to_owned(),
+        }),
+        make_const(&ArgSpec {
+            kind: "str".to_owned(),
+            val: doc.to_owned(),
+        }),
+    ];
+    let expr = new_function_base(
+        &*ctx,
+        ast::JSONSchemaValid,
+        new_field_type(mysql::TypeUnspecified),
+        args,
+    )
+    .map_err(|e| {
+        let se = tidb_base::terror::to_sql_error(&e);
+        (
+            se.code,
+            se.state.clone(),
+            String::from_utf8_lossy(&se.message).into_owned(),
+        )
+    })?;
+    let st = EvalState::new();
+    expr.eval_int(&*ev, &st, Row::default()).map_err(|e| {
+        let se = tidb_base::terror::to_sql_error(&e);
+        (
+            se.code,
+            se.state.clone(),
+            String::from_utf8_lossy(&se.message).into_owned(),
+        )
+    })
+}
+
+/// Builds a deep acyclic `allOf` + `$ref` chain of `n` `$defs` stages (exceeding the old
+/// 512-frame recursion cap when `n >= 260`, or nested 60–90+ levels deep) validating an integer
+/// leaf (valid for `42`, invalid for `"nope"`).
+fn build_allof_ref_chain_schema(n: usize) -> String {
+    let mut defs = String::new();
+    for i in 0..n {
+        if i > 0 {
+            defs.push(',');
+        }
+        if i + 1 < n {
+            defs.push_str(&format!(
+                r##""d{i}":{{"allOf":[{{"$ref":"#/$defs/d{}"}}]}}"##,
+                i + 1
+            ));
+        } else {
+            defs.push_str(&format!(r#""d{i}":{{"type":"integer","minimum":10}}"#));
+        }
+    }
+    format!(r##"{{"$defs":{{{defs}}},"$ref":"#/$defs/d0"}}"##)
+}
+
+/// Builds a nested object `{"a":{"a":...{"a":leaf}...}}` with `depth` wrapper objects.
+fn build_nested_object(depth: usize, leaf: &str) -> String {
+    let mut s = String::new();
+    for _ in 0..depth {
+        s.push_str(r#"{"a":"#);
+    }
+    s.push_str(leaf);
+    for _ in 0..depth {
+        s.push('}');
+    }
+    s
+}
+
+#[test]
+fn json_schema_valid_cyclic_ref_returns_3853_and_deep_nesting_succeeds() {
+    // 1. Cyclic `$ref` / `$recursiveRef` schemas MUST fail with ErrInvalidJSONType (3853 / 22032)
+    // instead of crashing or silently returning 1.
+    let cyclic_cases = [
+        (r##"{"$ref":"#"}"##, "123"),
+        (r##"{"$ref":"#"}"##, "{}"),
+        (r##"{"anyOf":[{"$ref":"#"},{"type":"string"}]}"##, "123"),
+        (
+            r##"{"anyOf":[{"$ref":"#"},{"type":"string"}]}"##,
+            r#""hello""#,
+        ),
+        (r##"{"anyOf":[{"type":"string"},{"$ref":"#"}]}"##, "123"),
+        (
+            r##"{"anyOf":[{"type":"string"},{"$ref":"#"}]}"##,
+            r#""hello""#,
+        ),
+        (r##"{"oneOf":[{"$ref":"#"},{"type":"integer"}]}"##, "1"),
+        (r##"{"not":{"$ref":"#"}}"##, "1"),
+        (r##"{"if":{"$ref":"#"},"then":true}"##, "1"),
+        (
+            r##"{"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}},"$ref":"#/$defs/a"}"##,
+            "1",
+        ),
+        (
+            r##"{"$defs":{"a":{"allOf":[{"$ref":"#/$defs/a"}]}},"$ref":"#/$defs/a"}"##,
+            "1",
+        ),
+        (
+            r##"{"$id":"https://example.com/root","$recursiveAnchor":true,"$recursiveRef":"#"}"##,
+            "1",
+        ),
+    ];
+    for (schema, doc) in cyclic_cases {
+        let err = eval_schema_doc(schema, doc).expect_err(&format!(
+            "expected 3853 cyclic error for schema={schema} doc={doc}"
+        ));
+        assert_eq!(
+            err.0,
+            mysql::ErrInvalidJSONType,
+            "schema={schema} doc={doc} err={err:?}"
+        );
+        assert_eq!(err.1, "22032", "schema={schema} doc={doc} err={err:?}");
+        assert!(
+            err.2.contains("cyclic $ref"),
+            "schema={schema} doc={doc} unexpected msg: {}",
+            err.2
+        );
+    }
+
+    // 2. Deep finite `allOf` + `$ref` chains (60, 90, 400 stages -> >800 validation frames)
+    // must evaluate accurately (1 for valid, 0 for invalid) with no 512-depth truncation.
+    for stages in [60usize, 90, 400] {
+        let schema = build_allof_ref_chain_schema(stages);
+        assert_eq!(
+            eval_schema_doc(&schema, "42"),
+            Ok(Some(1)),
+            "stages={stages} valid doc"
+        );
+        assert_eq!(
+            eval_schema_doc(&schema, "5"),
+            Ok(Some(0)),
+            "stages={stages} invalid minimum"
+        );
+        assert_eq!(
+            eval_schema_doc(&schema, r#""str""#),
+            Ok(Some(0)),
+            "stages={stages} invalid type"
+        );
+    }
+
+    // 3. Legitimate deep recursive schema (`allOf` + `$ref` + `properties`) across 90 nested
+    // document levels (each level enters node -> allOf -> properties -> $ref -> 360+ frames;
+    // combined with a 10-stage allOf+$ref chain per level -> >1,800 frames).
+    let rec_schema = r##"{
+        "$defs": {
+            "leaf": {"type": "integer"},
+            "hop1": {"allOf": [{"$ref": "#/$defs/hop2"}]},
+            "hop2": {"allOf": [{"$ref": "#/$defs/hop3"}]},
+            "hop3": {"allOf": [{"$ref": "#/$defs/node"}]},
+            "node": {
+                "anyOf": [
+                    {"$ref": "#/$defs/leaf"},
+                    {
+                        "type": "object",
+                        "properties": {
+                            "a": {"allOf": [{"$ref": "#/$defs/hop1"}]}
+                        },
+                        "required": ["a"],
+                        "additionalProperties": false
+                    }
+                ]
+            }
+        },
+        "$ref": "#/$defs/hop1"
+    }"##;
+    let doc90_ok = build_nested_object(90, "7");
+    let doc90_bad = build_nested_object(90, r#""bad""#);
+    assert_eq!(eval_schema_doc(rec_schema, &doc90_ok), Ok(Some(1)));
+    assert_eq!(eval_schema_doc(rec_schema, &doc90_bad), Ok(Some(0)));
+
+    // 4. Remote HTTP `$ref` fails cleanly (0) without network I/O, and `$id` does not leak
+    // across calls.
+    assert_eq!(
+        eval_schema_doc(r##"{"$ref":"http://127.0.0.1:1/remote.json"}"##, "{}"),
+        Ok(Some(0))
+    );
+    assert_eq!(
+        eval_schema_doc(
+            r##"{"$id":"https://example.com/only-this-call","type":"integer"}"##,
+            "1"
+        ),
+        Ok(Some(1))
+    );
+    assert_eq!(
+        eval_schema_doc(r##"{"$ref":"https://example.com/only-this-call"}"##, "1"),
+        Ok(Some(0))
+    );
+}
+
+#[test]
+fn json_schema_valid_worst_case_json_depth_no_stack_overflow_on_small_stack() {
+    // Run on a tiny 512 KiB thread stack (far smaller than default 8 MiB worker stacks) at
+    // maximum BinaryJSON nesting depth (99 nested objects) combined with a 500-stage acyclic
+    // allOf+$ref chain (>1,000 logical validation frames) to prove the explicit heap stack
+    // prevents OS stack overflow under worst-case JSON depth limits.
+    let handle = std::thread::Builder::new()
+        .name("jschema-small-stack".to_owned())
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let chain = build_allof_ref_chain_schema(500);
+            assert_eq!(eval_schema_doc(&chain, "99"), Ok(Some(1)));
+            assert_eq!(eval_schema_doc(&chain, "1"), Ok(Some(0)));
+
+            // 98-level nested JSON document (at BinaryJSON's MAX_DEPTH=100 limit) validated by a
+            // recursive allOf+$ref schema with 8 hops per level (~1,500+ logical validation frames).
+            let mut hops = String::new();
+            for i in 0..8 {
+                let next = if i + 1 < 8 {
+                    format!("#/$defs/h{}", i + 1)
+                } else {
+                    "#/$defs/node".to_owned()
+                };
+                hops.push_str(&format!(r#""h{i}":{{"allOf":[{{"$ref":"{next}"}}]}},"#));
+            }
+            let schema = format!(
+                r##"{{"$defs":{{{hops}"node":{{"anyOf":[{{"type":"integer"}},{{"type":"object","properties":{{"a":{{"$ref":"#/$defs/h0"}}}}}}]}}}},"$ref":"#/$defs/h0"}}"##
+            );
+            let deep_ok = build_nested_object(98, "42");
+            let deep_bad = build_nested_object(98, "true");
+            assert_eq!(eval_schema_doc(&schema, &deep_ok), Ok(Some(1)));
+            assert_eq!(eval_schema_doc(&schema, &deep_bad), Ok(Some(0)));
+
+            // Directly nested 48-level `{"allOf":[{"allOf":[...]}]}` schema (JSON depth 98, near
+            // BinaryJSON's MAX_DEPTH=100) also compiles, registers, and validates on 512 KiB stack.
+            let mut nested_allof = String::new();
+            for _ in 0..48 {
+                nested_allof.push_str(r#"{"allOf":["#);
+            }
+            nested_allof.push_str(r#"{"type":"integer"}"#);
+            for _ in 0..48 {
+                nested_allof.push_str("]}");
+            }
+            assert_eq!(eval_schema_doc(&nested_allof, "7"), Ok(Some(1)));
+            assert_eq!(eval_schema_doc(&nested_allof, r#""x""#), Ok(Some(0)));
+        })
+        .expect("spawn small-stack thread");
+    handle.join().expect("small-stack validation panicked");
+}

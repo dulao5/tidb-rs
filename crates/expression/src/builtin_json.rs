@@ -2922,9 +2922,17 @@ fn json_schema_valid_row(
         return Ok(None);
     };
     let doc_data_bin = doc_data.marshal_json()?;
-    let valid = schema
-        .validate_bytes(&doc_data_bin)
-        .map_err(tidb_base::errors::new)?;
+    let valid = schema.validate_bytes(&doc_data_bin).map_err(|e| match e {
+        crate::json_schema::SchemaValidateError::CyclicRef(r) => ErrInvalidJSONType
+            .gen_with_stack_by_args(vec![
+                Arg::from(1i64),
+                Arg::from("json_schema_valid"),
+                Arg::from(format!("acyclic $ref schema (cyclic $ref {r:?} detected)")),
+            ]),
+        crate::json_schema::SchemaValidateError::InvalidDocument(msg) => {
+            tidb_base::errors::new(msg)
+        }
+    })?;
     Ok(Some(i64::from(valid)))
 }
 
