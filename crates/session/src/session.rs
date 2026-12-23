@@ -1690,10 +1690,10 @@ async fn handle_external_schema_lag_retry(
 }
 
 /// The boundaries where planning stops when a TiFlash access path is considered: the MPP
-/// tasks and TiFlash readers (`DEF.MPP`), the TiFlash table scan (`D10.1`) and the index merge
+/// tasks, TiFlash readers and TiFlash table scans (`DEF.MPP`), and the index merge
 /// paths that the extra TiFlash path opens (`generateIndexMergePath` with more than one path,
 /// `D10.7`).
-const TIFLASH_REPLAN_BLOCKS: [&str; 3] = ["DEF.MPP", "D10.1", "D10.7"];
+const TIFLASH_REPLAN_BLOCKS: [&str; 2] = ["DEF.MPP", "D10.7"];
 
 /// Whether a statement whose `Compile` failed with `err` is planned again with TiKV-only access
 /// paths (D05.3 spec §12, ruling R62; temporary until MPP execution is ported). All of: the

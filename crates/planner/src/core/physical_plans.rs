@@ -4521,7 +4521,7 @@ pub struct PhysicalCTE {
 
 impl PhysicalCTE {
     /// `Init` only assigns type and context.
-    // go: PhysicalCTE.Init L1
+    // go: pkg/planner/core/initialize.go PhysicalCTE.Init L1
     pub fn init(mut self, ctx: &PlanCtx<'_>, stats: Option<Arc<StatsInfo>>) -> Self {
         self.sp.base = new_base_physical_plan(ctx, crate::logicalop::TYPE_CTE, 0);
         self.sp.base.plan.set_stats(stats);
@@ -4722,7 +4722,7 @@ pub struct PhysicalCTETable {
 
 impl PhysicalCTETable {
     /// `Init` only assigns type and context.
-    // go: PhysicalCTETable.Init L1
+    // go: pkg/planner/core/initialize.go PhysicalCTETable.Init L1
     pub fn init(mut self, ctx: &PlanCtx<'_>, stats: Option<Arc<StatsInfo>>) -> Self {
         self.sp.base = new_base_physical_plan(ctx, crate::logicalop::TYPE_CTE_TABLE, 0);
         self.sp.base.plan.set_stats(stats);
