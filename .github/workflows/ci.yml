@@ -43,6 +43,8 @@ jobs:
         # already uses ubuntu-24.04-arm.
         os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
+    # Measured last 25 successful runs: p50=38.4m, p95=45.1m, max=45.1m (#1401).
+    timeout-minutes: 120
     env:
       # Full DWARF (the dev default, debug = true) makes target/debug the bulk of
       # disk use; the job still hit "No space left on device" four times on
@@ -53,9 +55,11 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: limited
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       - name: Free disk space (Linux)
         if: runner.os == 'Linux'
+        timeout-minutes: 10
         # The full-workspace debug test binaries can exhaust the ~14 GB free on
         # the hosted ubuntu-24.04 image, intermittently failing the heavy test
         # steps (notably the govec_timefuncs tz_local step) with "No space left
@@ -76,6 +80,7 @@ jobs:
       # - tidb_query_expr -> openssl-sys (system OpenSSL), flate2 -> libz-sys.
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
+        timeout-minutes: 10
         # The Azure apt mirror has been failing to resolve on the amd64 runners
         # (2026-11-11, both ubuntu-latest and ubuntu-24.04). The compilers, cmake,
         # pkg-config and the OpenSSL / zlib headers are preinstalled on the GitHub
@@ -99,31 +104,42 @@ jobs:
       # CMake and Xcode's clang ship with the macOS runner image.
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
+        timeout-minutes: 10
         run: |
           brew install protobuf openssl@3
           echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
 
       # Installs the toolchain pinned in rust-toolchain.toml (with rustfmt, clippy).
       - name: Install Rust
+        timeout-minutes: 10
         run: rustup toolchain install
 
+      - name: Install cargo-nextest
+        timeout-minutes: 5
+        run: scripts/install_nextest.sh
+
       - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 10
 
       - name: Versions
+        timeout-minutes: 5
         run: |
           rustc --version
           cargo --version
+          cargo nextest --version
           cmake --version | head -n 1
           protoc --version
 
       # N0: crate layering (layers.toml). Fails on upward / same-rank / legacy dependencies.
       - name: crate layering
+        timeout-minutes: 5
         run: python3 scripts/check_layers.py
 
       # ADR 0007 point 3 (test-only exception, owner decision 2026-11-28): the vendored TiKV
       # evaluator tidb_query_expr is a dev-dependency only and never reaches the production
       # build. The script's own tests run first.
       - name: test-only dependencies
+        timeout-minutes: 5
         run: |
           python3 scripts/test_check_test_only_deps.py
           python3 scripts/check_test_only_deps.py
@@ -132,6 +148,7 @@ jobs:
       # metadata types (crates/model/src, FieldType); reviewed exceptions carry
       # `// N13-allow: <reason>`. The script's own tests run first.
       - name: model interior mutability
+        timeout-minutes: 5
         run: |
           python3 scripts/test_check_model_mutability.py
           python3 scripts/check_model_mutability.py
@@ -140,9 +157,11 @@ jobs:
       # TiDB checkout CI does not have): every hand-ported action is in it verbatim, so an edit
       # made only in the grammar, which a regen would undo, is red.
       - name: parser grammar carries the hand-ported actions
+        timeout-minutes: 5
         run: python3 -I tools/parser-port/check_handport.py
 
       - name: weekly report verdicts, fault error classification
+        timeout-minutes: 5
         run: |
           python3 scripts/test_prototype_not_supported.py
           python3 scripts/prototype_not_supported.py --check
@@ -153,27 +172,35 @@ jobs:
       # The divergence ledger (#262, docs/testing/rulings.md): schema, and the checks that must
       # go red (a ruling that cannot match, an expired cosmetic ruling, a ruling with no hits).
       - name: divergence ledger
+        timeout-minutes: 5
         run: |
           python3 scripts/test_check_rulings.py
           python3 scripts/check_rulings.py
 
       - name: rustfmt (first-party crates)
+        timeout-minutes: 5
         run: cargo fmt --check $(tools/first-party.sh)
 
       - name: clippy (first-party crates)
+        timeout-minutes: 25
         run: cargo clippy --no-deps --all-targets --locked $(tools/first-party.sh) -- -D warnings
 
       - name: test
-        run: cargo test --workspace --locked
+        timeout-minutes: 45
+        run: |
+          cargo nextest run --profile ci --workspace --locked
+          cargo test --workspace --doc --locked
 
       - name: test (statistics cache stress/proptest, needs test-util hooks)
-        run: cargo test --locked -p tidb-statistics --features test-util --test cache_proptest
+        timeout-minutes: 10
+        run: cargo nextest run --profile ci --locked -p tidb-statistics --features test-util --test cache_proptest
 
       # Stack frames in errorVerbose / [stack=...] (spec D00.3 §2.1, the unified log format) as a
       # production (release) build prints them: qualified names need [profile.release]
       # debug = "limited", and inlining / tail calls only show up when optimised (#490).
       - name: test (release profile, stack frame golden)
-        run: cargo test --release --locked -p tidb-log --test stack_frame_golden --test error_panic_golden
+        timeout-minutes: 10
+        run: cargo nextest run --profile ci --release --locked -p tidb-log --test stack_frame_golden --test error_panic_golden
 
       # Go-ported crates again, optimised but with integer overflow checks (profile
       # release-checked): vector replay plus a few minutes of the overflow fuzz. A Go
@@ -182,26 +209,30 @@ jobs:
       # version 0 use the system location) also run in a non-UTC zone (#217 review).
       - name: test (govec_table, non-UTC TZ)
         if: runner.os == 'Linux'
+        timeout-minutes: 5
         env:
           TZ: America/Sao_Paulo
-        run: cargo test --locked -p tidb-infoschema --test govec_table
+        run: cargo nextest run --profile ci --locked -p tidb-infoschema --test govec_table
       - name: test (govec_pointget, non-UTC TZ)
         if: runner.os == 'Linux'
+        timeout-minutes: 10
         env:
           TZ: America/Sao_Paulo
-        run: cargo test --locked -p tidb-executor --test govec_pointget
+        run: cargo nextest run --profile ci --locked -p tidb-executor --test govec_pointget
       - name: test (govec_fastplan_uidx, non-UTC TZ)
         if: runner.os == 'Linux'
+        timeout-minutes: 5
         env:
           TZ: America/Sao_Paulo
-        run: cargo test --locked -p tidb-executor --test govec_fastplan_uidx
+        run: cargo nextest run --profile ci --locked -p tidb-executor --test govec_fastplan_uidx
       - name: test (govec_timefuncs + tz_local, non-UTC TZ)
         if: runner.os == 'Linux'
+        timeout-minutes: 5
         env:
           TZ: America/Sao_Paulo
         run: |
-          cargo test --locked -p tidb-expression --test govec_timefuncs
-          cargo test --locked -p tidb-expression builtin_time
+          cargo nextest run --profile ci --locked -p tidb-expression --test govec_timefuncs
+          cargo nextest run --profile ci --locked -p tidb-expression builtin_time
       # The release-checked build below needs several GB more. By now the debug test
       # executables of the whole workspace (in target/debug/deps) are
       # no longer needed: delete them, keeping the dependency .rlib/.rmeta/.so files that
@@ -209,16 +240,18 @@ jobs:
       # runner intermittently fails with "No space left on device" (#1421, #1419, #1420).
       - name: Free debug test executables (Linux)
         if: runner.os == 'Linux'
+        timeout-minutes: 5
         run: |
           df -h /
           find target/debug/deps -maxdepth 1 -type f -perm -u+x ! -name '*.so' -delete
           df -h /
       - name: test (release-checked, Go-ported crates)
+        timeout-minutes: 45
         env:
           TIDB_TYPES_FUZZ_ITERS: "500000000"
           # fuzz_json (A4 §6.3): about 5 s per 300,000 iterations.
           TIDB_TYPES_FUZZ_JSON_ITERS: "300000"
-        run: cargo test --profile release-checked --locked -p tidb-types -p tidb-memory -p tidb-chunk -p tidb-kv -p tidb-codec -p tidb-sessionctx -p tidb-tablecodec -p tidb-systable -p tidb-expression -p tidb-expr-pushdown -p tidb-execdetails -p tidb-infoschema -p tidb-store -p tidb-sessiontxn
+        run: cargo nextest run --profile ci --cargo-profile release-checked --locked -p tidb-types -p tidb-memory -p tidb-chunk -p tidb-kv -p tidb-codec -p tidb-sessionctx -p tidb-tablecodec -p tidb-systable -p tidb-expression -p tidb-expr-pushdown -p tidb-execdetails -p tidb-infoschema -p tidb-store -p tidb-sessiontxn
 
   # The Go TiDB reference tree (tidb-reference.lock): the pinned source archive still has the
   # recorded sha256 and commit, the tree built from it passes `--check` (which never fetches),
@@ -232,29 +265,40 @@ jobs:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: reference tree lock
     runs-on: ubuntu-24.04
+    # Measured last 25 successful runs: p50=0.3m, p95=0.3m, max=0.4m (headroom for cold fetch).
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
       - uses: actions/cache@v4
+        timeout-minutes: 5
         with:
           path: ~/.cache/tidb-rs
           key: tidb-reference-${{ hashFiles('tidb-reference.lock') }}
       - name: fetch and verify (only when the cache is empty)
+        timeout-minutes: 10
         run: scripts/tidb-reference.sh --check || scripts/tidb-reference.sh
       - name: tidb-reference.sh --check
+        timeout-minutes: 5
         run: scripts/tidb-reference.sh --check
       # The module trees live in ~/.cache/tidb-rs/gomod, inside the cache above (their versions
       # follow tidb-reference.lock); a cache saved before they existed fetches them each run.
       - name: fetch and verify client-go and PD client (only when not cached)
+        timeout-minutes: 10
         run: scripts/client-go-reference.sh --check || scripts/client-go-reference.sh
       - name: client-go-reference.sh --check
+        timeout-minutes: 5
         run: scripts/client-go-reference.sh --check
       - name: client-go-reference.sh tests (tampered zip, edited tree)
+        timeout-minutes: 5
         run: scripts/test_client_go_reference.sh
       # Every matched ruling's example is a statement of the pinned integration tests that its
       # match rule covers (docs/testing/rulings.md): a rule that cannot match anything is red.
       - name: divergence ledger examples
+        timeout-minutes: 5
         run: python3 scripts/check_rulings.py --tests "$(scripts/tidb-reference.sh)/tests/integrationtest/t"
       - name: lock matches CONSTITUTION.md
+        timeout-minutes: 5
         run: |
           tag=$(sed -n 's/^tag=//p' tidb-reference.lock)
           commit=$(sed -n 's/^commit=//p' tidb-reference.lock)
@@ -272,31 +316,52 @@ jobs:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Go-ported crates (ubuntu-24.04-arm)
     runs-on: ubuntu-24.04-arm
+    # Measured last 25 successful runs: p50=28.7m, p95=30.0m, max=30.2m (#1401).
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
       - name: Install Rust
+        timeout-minutes: 10
         run: rustup toolchain install
+      - name: Install cargo-nextest
+        timeout-minutes: 5
+        run: scripts/install_nextest.sh
       - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 10
       - name: test
-        run: cargo test --locked -p tidb-types -p tidb-base -p tidb-memory -p tidb-parser -p tidb-model -p tidb-chunk -p tidb-kv -p tidb-codec -p tidb-sessionctx -p tidb-tablecodec -p tidb-systable -p tidb-expression -p tidb-expr-pushdown -p tidb-execdetails -p tidb-infoschema -p tidb-store -p tidb-sessiontxn
+        timeout-minutes: 25
+        run: |
+          cargo nextest run --profile ci --locked -p tidb-types -p tidb-base -p tidb-memory -p tidb-parser -p tidb-model -p tidb-chunk -p tidb-kv -p tidb-codec -p tidb-sessionctx -p tidb-tablecodec -p tidb-systable -p tidb-expression -p tidb-expr-pushdown -p tidb-execdetails -p tidb-infoschema -p tidb-store -p tidb-sessiontxn
+          cargo test --doc --locked -p tidb-types -p tidb-base -p tidb-memory -p tidb-parser -p tidb-model -p tidb-chunk -p tidb-kv -p tidb-codec -p tidb-sessionctx -p tidb-tablecodec -p tidb-systable -p tidb-expression -p tidb-expr-pushdown -p tidb-execdetails -p tidb-infoschema -p tidb-store -p tidb-sessiontxn
       # The point get replay (govec pointget, VS1-12) on this target's vectors.
       - name: test (govec_pointget)
-        run: cargo test --locked -p tidb-executor --test govec_pointget
+        timeout-minutes: 10
+        run: cargo nextest run --profile ci --locked -p tidb-executor --test govec_pointget
       # The point get fast path and its unique-index path (govec fastplan, VS1-11).
       - name: test (govec_fastplan)
-        run: cargo test --locked -p tidb-planner --test govec_fastplan && cargo test --locked -p tidb-executor --test govec_fastplan_uidx
+        timeout-minutes: 5
+        run: |
+          cargo nextest run --profile ci --locked -p tidb-planner --test govec_fastplan
+          cargo nextest run --profile ci --locked -p tidb-executor --test govec_fastplan_uidx
       # The core aggregate functions (govec aggfuncs, part A of the aggregate functions D12.4):
       # NaN results of float sums differ between the targets (the hardware's default NaN).
       - name: test (govec_aggfuncs)
-        run: cargo test --locked -p tidb-executor --test govec_aggfuncs
+        timeout-minutes: 5
+        run: cargo nextest run --profile ci --locked -p tidb-executor --test govec_aggfuncs
       # The stream aggregation executor (govec aggexec, part A of the aggregation executors D12.3).
       - name: test (govec_aggexec)
-        run: cargo test --locked -p tidb-executor --lib govec_aggexec
+        timeout-minutes: 10
+        run: cargo nextest run --profile ci --locked -p tidb-executor --lib govec_aggexec
       - name: test (release-checked)
-        run: cargo test --profile release-checked --locked -p tidb-types -p tidb-memory -p tidb-chunk -p tidb-kv -p tidb-codec -p tidb-sessionctx -p tidb-tablecodec -p tidb-systable -p tidb-expression -p tidb-expr-pushdown -p tidb-execdetails -p tidb-infoschema -p tidb-store -p tidb-sessiontxn
+        timeout-minutes: 20
+        run: cargo nextest run --profile ci --cargo-profile release-checked --locked -p tidb-types -p tidb-memory -p tidb-chunk -p tidb-kv -p tidb-codec -p tidb-sessionctx -p tidb-tablecodec -p tidb-systable -p tidb-expression -p tidb-expr-pushdown -p tidb-execdetails -p tidb-infoschema -p tidb-store -p tidb-sessiontxn
       # The cardinality vectors (VS1-29) differ by target (M-FMA in the estimation formulas).
       - name: test (statistics, planner)
-        run: cargo test --locked -p tidb-statistics -p tidb-planner
+        timeout-minutes: 15
+        run: |
+          cargo nextest run --profile ci --locked -p tidb-statistics -p tidb-planner
+          cargo test --doc --locked -p tidb-statistics -p tidb-planner
 
   # The coprocessor evaluation oracle (#476) on aarch64: TiKV's float math calls the platform
   # libm, so its results can differ by target. It needs the vendored TiKV crates' native build
@@ -306,19 +371,29 @@ jobs:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: coprocessor evaluation oracle (ubuntu-24.04-arm)
     runs-on: ubuntu-24.04-arm
+    # Measured last 25 successful runs: p50=1.9m, p95=2.1m, max=2.4m (headroom for cold C++ build).
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
       - name: Install system dependencies
+        timeout-minutes: 10
         run: |
           sudo apt-get -o Acquire::Retries=5 update
           sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
             build-essential cmake pkg-config libssl-dev zlib1g-dev protobuf-compiler
           protoc --version
       - name: Install Rust
+        timeout-minutes: 10
         run: rustup toolchain install
+      - name: Install cargo-nextest
+        timeout-minutes: 5
+        run: scripts/install_nextest.sh
       - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 10
       - name: test
-        run: cargo test --locked -p tidb-expr-pushdown-oracle --test copr_eval_oracle
+        timeout-minutes: 15
+        run: cargo nextest run --profile ci --locked -p tidb-expr-pushdown-oracle --test copr_eval_oracle
 
   # One translation per Go symbol (#264): no Go function, std/module function or Go type gets
   # a second Rust translation (scripts/check_one_translation.py; known duplicates are listed
@@ -330,17 +405,22 @@ jobs:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: one translation per Go symbol
     runs-on: ubuntu-24.04
+    # Measured last 25 successful runs: p50=0.5m, p95=0.7m, max=0.8m (#1401).
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
         with:
           fetch-depth: 2
       - name: check (and its tests)
+        timeout-minutes: 5
         run: |
           python3 scripts/test_check_one_translation.py
           python3 scripts/check_one_translation.py
       # Temporary boundary stubs (blocked-by) may only go down per area (#262): a new stub over
       # scripts/stub_ratchet.tsv fails; after removing stubs, lower it with --write.
       - name: blocked-by ratchet (and its tests)
+        timeout-minutes: 5
         run: |
           python3 scripts/test_check_stub_ratchet.py
           python3 scripts/check_stub_ratchet.py
@@ -349,17 +429,20 @@ jobs:
       # per crate (scripts/async_blocking_ratchet.tsv, may only go down). Escape with
       # `// async-blocking-ok: <reason>`; see port-block's concurrency translation checklist.
       - name: blocking calls in async code ratchet (and its tests)
+        timeout-minutes: 5
         run: |
           python3 scripts/test_check_async_blocking.py
           python3 scripts/check_async_blocking.py
       - uses: actions/checkout@v4
         if: github.event_name == 'pull_request'
+        timeout-minutes: 5
         with:
           repository: dulao5/tidb-rs-tracker
           path: tracker
           sparse-checkout: data
       - name: PR report (Go files cited, stubs registered; not blocking)
         if: github.event_name == 'pull_request'
+        timeout-minutes: 5
         run: |
           jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/pr-body.md"
           {

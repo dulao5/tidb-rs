@@ -1,0 +1,37 @@
+# Per-test slow-test reporting and timeout configuration for CI (#1401).
+# Local runs use the default profile; CI invokes `cargo nextest run --profile ci`.
+
+[profile.ci]
+# Run all tests in a step rather than aborting on the first failure (matching
+# `cargo test` per-binary visibility) while still terminating hung tests fast.
+fail-fast = false
+# Show per-test pass/slow/fail status and highlight slow/timed-out tests at the end.
+status-level = "pass"
+final-status-level = "slow"
+# Default per-test threshold: report SLOW at 60s and 120s, then terminate and
+# fail the test at 180s (3m) with its exact binary and test name in the log.
+# In normal runs only `tidb-types::fuzz_decimal` exceeds 60s (~127s on amd64
+# release-checked); a deadlocked test (e.g. #1467) now names itself at 60s and
+# is terminated at 3m instead of holding the runner until the step/job timeout.
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+# Known long-running fuzz / property / oracle test binaries get explicit budgets
+# while still failing fast on genuine hangs.
+[[profile.ci.overrides]]
+filter = 'package(tidb-types) & binary(fuzz_decimal)'
+# Runs 500M iterations in `release-checked` (~127s p50 on amd64).
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+[[profile.ci.overrides]]
+filter = 'package(tidb-types) & binary(fuzz_json)'
+# Runs 300k iterations in `release-checked`.
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.ci.overrides]]
+filter = 'package(tidb-statistics) & binary(cache_proptest)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.ci.overrides]]
+filter = 'package(tidb-expr-pushdown-oracle) & binary(copr_eval_oracle)'
+# Each test evaluates the full pushdown oracle corpus (~65s per test on arm64).
+slow-timeout = { period = "90s", terminate-after = 5 }
