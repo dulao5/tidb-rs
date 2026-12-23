@@ -732,6 +732,20 @@ fn unescape_mount_field(s: &str) -> String {
         .replace("\\134", "\\")
 }
 
+// glue: unify nix Statvfs block count (u32 on macOS, u64 on 64-bit Linux) and block size widths
+fn statvfs_bytes<B: Into<u64>, S: Into<u64>>(
+    blocks: B,
+    blocks_free: B,
+    blocks_available: B,
+    bsize: S,
+) -> (u64, u64, u64) {
+    let bsize = bsize.into();
+    let total = blocks.into().saturating_mul(bsize);
+    let free_all = blocks_free.into().saturating_mul(bsize);
+    let avail = blocks_available.into().saturating_mul(bsize);
+    (total, free_all, avail)
+}
+
 fn get_disk_hardware_info() -> Vec<DiagServerInfoItem> {
     let Ok(text) = fs::read_to_string("/proc/mounts") else {
         return Vec::new();
@@ -757,9 +771,8 @@ fn get_disk_hardware_info() -> Vec<DiagServerInfoItem> {
         } else {
             st.block_size()
         };
-        let total = st.blocks().saturating_mul(bsize);
-        let free_all = st.blocks_free().saturating_mul(bsize);
-        let avail = st.blocks_available().saturating_mul(bsize);
+        let (total, free_all, avail) =
+            statvfs_bytes(st.blocks(), st.blocks_free(), st.blocks_available(), bsize);
         let used = total.saturating_sub(free_all);
         let used_pct = if used + avail > 0 {
             (used as f64) / ((used + avail) as f64) * 100.0
@@ -1656,5 +1669,25 @@ mod tests {
         assert!(parse_timestamp("2026/01/+1 00:00:00.000 +00:00").is_err());
         assert!(parse_timestamp("+026/01/01 00:00:00.000 +00:00").is_err());
         assert!(parse_timestamp("2026/01/01 00:00:00.+01 +00:00").is_err());
+    }
+
+    #[test]
+    fn statvfs_bytes_handles_macos_u32_blocks_and_linux_u64_blocks() {
+        // macOS `fsblkcnt_t` is `u32` while `c_ulong` (`fragment_size`/`block_size`) is `u64`.
+        let (total_mac, free_mac, avail_mac) = statvfs_bytes(u32::MAX, 200u32, 100u32, 4096u64);
+        assert_eq!(total_mac, u64::from(u32::MAX) * 4096);
+        assert_eq!(free_mac, 200 * 4096);
+        assert_eq!(avail_mac, 100 * 4096);
+
+        // 64-bit Linux uses `u64` for both block counts and block size.
+        let (total_lin, free_lin, avail_lin) =
+            statvfs_bytes(1_000_000u64, 400_000u64, 300_000u64, 4096u64);
+        assert_eq!(total_lin, 4_096_000_000);
+        assert_eq!(free_lin, 1_638_400_000);
+        assert_eq!(avail_lin, 1_228_800_000);
+
+        // Overflow saturates instead of wrapping.
+        let (sat_total, _, _) = statvfs_bytes(u64::MAX, 0u64, 0u64, 4096u64);
+        assert_eq!(sat_total, u64::MAX);
     }
 }
