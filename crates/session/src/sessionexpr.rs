@@ -31,10 +31,12 @@
 //! election), the current user and active roles (`SessionVars::user` / `active_roles`), the
 //! privilege checker (delegated to the session's `PrivilegeManager`, allowing all checks when
 //! `None` as in Go's nil-manager branch), the session variables provider (`SessionVars` via
-//! `ExprSessionVars`), and the read-only sequence operator (`InfoSchemaV2` sequence lookup for
-//! `LASTVAL`; write methods `GetSequenceNextVal`/`SetSequenceVal` are blocked-by:X). Taking the
-//! other two returns a boundary error so the statement falls back (spec §8.3): advisory locks
-//! (the session's lock table, D05.3) and the restricted SQL executor (D00.3).
+//! `ExprSessionVars`), the read-only sequence operator (`InfoSchemaV2` sequence lookup for
+//! `LASTVAL`; write methods `GetSequenceNextVal`/`SetSequenceVal` are blocked-by:X), and the
+//! read-only advisory-lock provider (`RELEASE_LOCK`/`RELEASE_ALL_LOCKS` return `false`/`0` on an
+//! always-empty session lock map; write-path `GET_LOCK`/`IS_FREE_LOCK`/`IS_USED_LOCK` are
+//! blocked-by:X). Only the restricted SQL executor (`D00.3`, tracked in `dulao5/tidb-rs#1526`)
+//! remains a boundary stub.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -56,16 +58,16 @@ use tidb_privilege::PrivilegeManagerRef;
 use tidb_sessionctx::errctx;
 use tidb_sessionctx::exprctx::{
     BuildContext, EvalContext as EvalContextTrait, EvalContextRef, ExprContext as ExprContextTrait,
-    MysqlRngRef, OptPropAdvisoryLock, OptionalEvalPropKey, OptionalEvalPropKeySet,
-    OptionalEvalPropProviderRef, ParamValues, StaticConvertibleEvalContext,
-    StaticConvertibleEvalContextRef, StaticConvertibleExprContext, WarnHandlerRef,
-    err_param_index_exceed_param_counts,
+    MysqlRngRef, OptionalEvalPropKey, OptionalEvalPropKeySet, OptionalEvalPropProviderRef,
+    ParamValues, StaticConvertibleEvalContext, StaticConvertibleEvalContextRef,
+    StaticConvertibleExprContext, WarnHandlerRef, err_param_index_exceed_param_counts,
 };
 use tidb_sessionctx::expropt::{
-    BlockedPropProvider, CurrentUserPropProvider, DDLOwnerInfoProvider, ExprSessionVarsRef,
+    AdvisoryLockContext, CurrentUserPropProvider, DDLOwnerInfoProvider, ExprSessionVarsRef,
     InfoSchemaPropProvider, KVStorePropProvider, MetaOnlyInfoSchemaRef, OptionalEvalPropProviders,
     PrivilegeChecker, PrivilegeCheckerProvider, SQLExecutorPropProvider, SQLExecutorRef,
-    SequenceOperator, SequenceOperatorProvider, SequenceOperatorRef, new_session_vars_provider,
+    SequenceOperator, SequenceOperatorProvider, SequenceOperatorRef,
+    new_advisory_lock_prop_provider, new_session_vars_provider,
 };
 use tidb_sessionctx::exprstatic;
 use tidb_sessionctx::stmtctx::{
@@ -854,10 +856,10 @@ impl PrivilegeChecker for SessionPrivilegeChecker {
 /// shared by every context (Go builds them once per session, with its `ExprContext`; the
 /// session's context is built per use here, N2, so they would be allocated for every use).
 ///
-/// Two of them are boundary stubs and stateless only because of that: when one is ported
-/// (advisory locks, D05.3; the restricted SQL executor, D00.3), it reads
-/// the session and must move out of this shared set (built per context, per session as in
-/// Go). Only the DDL owner answer (always false on tidb-rs) stays shared.
+/// The restricted SQL executor (`D00.3`, tracked in `dulao5/tidb-rs#1526`) stays a boundary stub
+/// here until ported; the read-only advisory-lock provider (`RELEASE_*` returns `false`/`0`,
+/// `GET_LOCK`/`IS_FREE_LOCK`/`IS_USED_LOCK` return `blocked-by:X`) and the DDL owner answer
+/// (always `false` on tidb-rs) are stateless and remain shared.
 // glue: the session-independent providers of NewEvalContext, shared (perf, N2); a provider leaves this set when ported
 struct FixedProps {
     sql_executor: OptionalEvalPropProviderRef,
@@ -865,25 +867,52 @@ struct FixedProps {
     ddl_owner: OptionalEvalPropProviderRef,
 }
 
+/// Read-only `expropt.AdvisoryLockContext` for `OptPropAdvisoryLock`:
+/// - `GET_LOCK`, `IS_FREE_LOCK`, and `IS_USED_LOCK` require pessimistic writes to
+///   `mysql.advisory_locks` and are permanently refused with `ERROR 1235` (`blocked-by:X`).
+/// - `RELEASE_LOCK` and `RELEASE_ALL_LOCKS` only inspect the session's in-memory lock map;
+///   since `GET_LOCK` is `X`, this session never holds a lock, so Go's exact results are
+///   `false` / `0`.
+// glue: read-only AdvisoryLockContext (GET_LOCK/IS_USED_LOCK write-path X; RELEASE_* always empty)
+struct ReadOnlyAdvisoryLockCtx;
+
+impl AdvisoryLockContext for ReadOnlyAdvisoryLockCtx {
+    // glue: blocked-by:X (GET_LOCK writes to mysql.advisory_locks; Go session.GetAdvisoryLock)
+    fn get_advisory_lock(&self, _name: &str, _timeout: i64) -> Result<(), Error> {
+        Err(blocked(
+            "X",
+            "advisory locks (GET_LOCK writes to mysql.advisory_locks)",
+        ))
+    }
+
+    // glue: blocked-by:X (IS_FREE_LOCK / IS_USED_LOCK write to mysql.advisory_locks; Go session.IsUsedAdvisoryLock)
+    fn is_used_advisory_lock(&self, _name: &str) -> Result<u64, Error> {
+        Err(blocked(
+            "X",
+            "advisory locks (IS_FREE_LOCK / IS_USED_LOCK write to mysql.advisory_locks)",
+        ))
+    }
+
+    // glue: delegates to SessionCore::release_advisory_lock_readonly (always-empty lock map: GET_LOCK is X)
+    fn release_advisory_lock(&self, name: &str) -> bool {
+        crate::session::SessionCore::release_advisory_lock_readonly(name)
+    }
+
+    // glue: delegates to SessionCore::release_all_advisory_locks_readonly (always-empty lock map: GET_LOCK is X)
+    fn release_all_advisory_locks(&self) -> i64 {
+        crate::session::SessionCore::release_all_advisory_locks_readonly()
+    }
+}
+
 static FIXED_PROPS: std::sync::LazyLock<FixedProps> = std::sync::LazyLock::new(|| FixedProps {
     sql_executor: Arc::new(sql_executor_prop()),
-    // expropt.NewAdvisoryLockPropProvider(sctx): the session's advisory lock table is not
-    // ported; the property exists, taking it is a boundary.
-    // glue: blocked-by:D05.3 (the session's advisory locks, GET_LOCK / RELEASE_LOCK)
-    advisory_lock: Arc::new(BlockedPropProvider::new(
-        OptPropAdvisoryLock,
-        "D05.3",
-        "advisory locks (the session's lock table, GET_LOCK / RELEASE_LOCK)",
-    )),
-    ddl_owner: Arc::new(DDLOwnerInfoProvider(Arc::new(is_ddl_owner))),
+    advisory_lock: Arc::new(new_advisory_lock_prop_provider(Arc::new(
+        ReadOnlyAdvisoryLockCtx,
+    ))),
+    ddl_owner: Arc::new(DDLOwnerInfoProvider(Arc::new(
+        crate::session::SessionCore::is_ddl_owner_readonly,
+    ))),
 });
-
-/// `sctx.IsDDLOwner`: tidb-rs never takes part in the DDL owner election (DDL runs on Go
-/// TiDB), so this instance is never the owner.
-// glue: session.IsDDLOwner (no DDL owner manager in tidb-rs)
-fn is_ddl_owner() -> bool {
-    false
-}
 
 impl EvalContext {
     // go: EvalContext.setOptionalProp L1
@@ -1181,11 +1210,12 @@ fn info_schema_prop(sctx: Arc<SessionView>) -> InfoSchemaPropProvider {
 }
 
 /// `sqlExecutorProp`: `sctx.GetRestrictedSQLExecutor()`; the restricted SQL executor
-/// (`util/sqlexec`, D00.3) is not ported, so asking for it is a boundary.
-// go: sqlExecutorProp L2 (the restricted SQL executor is blocked-by:D00.3)
+/// (`util/sqlexec`, D00.3, tracked in `dulao5/tidb-rs#1526`) is not wired into synchronous
+/// expression evaluation (`no-steal` deadlock), so asking for it is a boundary.
+// go: sqlExecutorProp L2 (the restricted SQL executor is blocked-by:D00.3; tracked in dulao5/tidb-rs#1526)
 fn sql_executor_prop() -> SQLExecutorPropProvider {
     SQLExecutorPropProvider(Arc::new(|| -> Result<SQLExecutorRef, Error> {
-        // glue: blocked-by:D00.3 (the restricted SQL executor of the session, util/sqlexec)
+        // glue: blocked-by:D00.3 (the restricted SQL executor of the session, util/sqlexec; tracked in dulao5/tidb-rs#1526)
         Err(blocked(
             "D00.3",
             "the restricted SQL executor of the session (GetRestrictedSQLExecutor)",

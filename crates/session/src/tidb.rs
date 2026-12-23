@@ -25,7 +25,7 @@ pub struct StmtHistory {
 
 impl StmtHistory {
     /// Count returns the count of the history.
-    // glue: Go method StmtHistory.Count (one line)
+    // go: pkg/session/session.go StmtHistory.Count L1
     pub fn count(&self) -> usize {
         self.history.len()
     }
