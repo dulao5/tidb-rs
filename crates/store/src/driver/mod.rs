@@ -547,7 +547,7 @@ async fn fetch_pd_members_grpc(
         match pd.get_members(pdpb::GetMembersRequest::default()).await {
             Ok(resp) => return Ok(resp.into_inner().members),
             Err(status) => {
-                last_err = errors::new(status.to_string());
+                last_err = errors::new(crate::diag::go_grpc_error_text(&status));
             }
         }
     }
@@ -1598,5 +1598,52 @@ max-batch-wait-time = 500000
         let seen = mock.seen.lock().unwrap();
         assert_eq!(seen.len(), 3);
         assert!(seen.iter().all(|(_, t)| *t == Duration::from_secs(30)));
+    }
+
+    #[tokio::test]
+    async fn fetch_pd_members_grpc_formats_grpc_error_like_go() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pd_addr = listener.local_addr().unwrap().to_string();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let io = TokioIo::new(stream);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        let _ = req.into_body().collect().await;
+                        let mut resp = Response::new(TestBody {
+                            chunks: Vec::new(),
+                            trailers: None,
+                        });
+                        *resp.status_mut() = StatusCode::OK;
+                        resp.headers_mut()
+                            .insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+                        resp.headers_mut().insert(
+                            "date",
+                            HeaderValue::from_static("Wed, 23 Dec 2026 00:00:00 GMT"),
+                        );
+                        resp.headers_mut()
+                            .insert("grpc-status", HeaderValue::from_static("2"));
+                        resp.headers_mut().insert(
+                            "grpc-message",
+                            HeaderValue::from_static(
+                                "empty%20log%20file%20location%20configuration",
+                            ),
+                        );
+                        Ok::<_, Infallible>(resp)
+                    });
+                    let _ = auto::Builder::new(TokioExecutor::new())
+                        .http2_only()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let err = fetch_pd_members_grpc(&[pd_addr], None).await.unwrap_err();
+        srv.abort();
+        assert_eq!(
+            err.to_string(),
+            "rpc error: code = Unknown desc = empty log file location configuration"
+        );
     }
 }

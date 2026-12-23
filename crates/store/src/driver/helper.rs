@@ -803,12 +803,12 @@ impl<'a> PdHttpHelperClient<'a> {
         if resp.status == 404 || resp.status == 412 {
             return Ok(T::default());
         }
-        let body = String::from_utf8_lossy(&resp.body);
-        Err(errors::new(format!(
-            "pd http request '{path}' failed with status {}: {}",
-            resp.status,
-            body.trim()
-        )))
+        // Mirror Go `infosync.pdResponseHandler` (`pkg/domain/infosync/info.go:573-575`):
+        // `return ErrHTTPServiceError.FastGen("%s", bodyBytes)` (error 8243, raw untrimmed body).
+        let body = String::from_utf8_lossy(&resp.body).into_owned();
+        Err(tidb_base::dbterror::ClassDomain
+            .new_std(tidb_base::errno::ErrHTTPServiceError)
+            .fast_gen("%s", vec![tidb_base::gofmt::Arg::from(body)]))
     }
 
     /// `pd.Client.GetStores` (`GET /pd/api/v1/stores`).
@@ -3693,5 +3693,168 @@ mod tests {
                 "/pd/api/v1/scheduler-config/unregistered-scheduler/list".to_owned(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn pd_http_infosync_non_200_returns_err_http_service_error_8243_with_raw_body() {
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem, DiagStoreMeta,
+        };
+        use tidb_kv::kv::KvFuture;
+
+        struct MockDiag {
+            responses: HashMap<String, DiagHttpResponse>,
+        }
+        impl DiagStorage for MockDiag {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(vec!["http://127.0.0.1:2379".to_owned()]) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                path: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                let resp = self
+                    .responses
+                    .get(path)
+                    .cloned()
+                    .unwrap_or(DiagHttpResponse {
+                        status: 404,
+                        body: b"not found\n".to_vec(),
+                    });
+                Box::pin(async move { Ok(resp) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+        }
+
+        let mut responses = HashMap::new();
+        responses.insert(
+            "/pd/api/v1/scheduler-config/broken-500/list".to_owned(),
+            DiagHttpResponse {
+                status: 500,
+                body: b"pd internal error\n".to_vec(),
+            },
+        );
+        responses.insert(
+            "/pd/api/v1/config/placement-rule/broken-503".to_owned(),
+            DiagHttpResponse {
+                status: 503,
+                body: b"service unavailable".to_vec(),
+            },
+        );
+        responses.insert(
+            "/pd/api/v2/affinity-groups".to_owned(),
+            DiagHttpResponse {
+                status: 500,
+                body: b"affinity backend down\n".to_vec(),
+            },
+        );
+        responses.insert(
+            "/pd/api/v1/scheduler-config/precond-412/list".to_owned(),
+            DiagHttpResponse {
+                status: 412,
+                body: b"precondition failed".to_vec(),
+            },
+        );
+
+        let diag = MockDiag { responses };
+        let cli = PdHttpHelperClient::from_diag(&diag);
+
+        // 404 and 412 continue to return zero value with no error.
+        assert!(
+            cli.get_distribution_jobs("missing-404")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            cli.get_distribution_jobs("precond-412")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // 500 returns Go ErrHTTPServiceError (8243) with raw untrimmed body.
+        let err500 = cli.get_scheduler_config("broken-500").await.unwrap_err();
+        let sql500 = tidb_base::terror::to_sql_error(&err500);
+        assert_eq!(sql500.code, tidb_base::errno::ErrHTTPServiceError);
+        assert_eq!(sql500.message, b"pd internal error\n");
+        assert_eq!(err500.to_string(), "[domain:8243]pd internal error\n");
+
+        // 503 on placement bundle returns 8243 with exact body.
+        let err503 = cli
+            .get_placement_rule_bundle_by_group("broken-503")
+            .await
+            .unwrap_err();
+        let sql503 = tidb_base::terror::to_sql_error(&err503);
+        assert_eq!(sql503.code, tidb_base::errno::ErrHTTPServiceError);
+        assert_eq!(sql503.message, b"service unavailable");
+        assert_eq!(err503.to_string(), "[domain:8243]service unavailable");
+
+        // 500 on affinity groups returns 8243 with exact body.
+        let err_aff = cli.get_all_affinity_groups().await.unwrap_err();
+        let sql_aff = tidb_base::terror::to_sql_error(&err_aff);
+        assert_eq!(sql_aff.code, tidb_base::errno::ErrHTTPServiceError);
+        assert_eq!(sql_aff.message, b"affinity backend down\n");
     }
 }

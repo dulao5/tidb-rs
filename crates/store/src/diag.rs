@@ -22,6 +22,97 @@ fn map_client_err(err: tikv_client::Error) -> Error {
     to_tidb_err(err.into())
 }
 
+/// Formats a [`tonic::Status`] identically to Go
+/// `google.golang.org/grpc/internal/status.(*Status).String`:
+/// `"rpc error: code = <codes.Code.String()> desc = <message>"`.
+///
+/// Omits tonic's `details` and `metadata` (such as per-request `date` headers) so external
+/// warnings (e.g. `INFORMATION_SCHEMA.CLUSTER_LOG`, `INSPECTION_RESULT`) match Go TiDB v8.5.8
+/// verbatim and stay deterministic across requests.
+// glue: Go grpc-go status.Status.String() + codes.Code.String() formatting (#1481)
+pub(crate) fn go_grpc_error_text(status: &tonic::Status) -> String {
+    let code = match status.code() {
+        tonic::Code::Ok => "OK",
+        tonic::Code::Cancelled => "Canceled",
+        tonic::Code::Unknown => "Unknown",
+        tonic::Code::InvalidArgument => "InvalidArgument",
+        tonic::Code::DeadlineExceeded => "DeadlineExceeded",
+        tonic::Code::NotFound => "NotFound",
+        tonic::Code::AlreadyExists => "AlreadyExists",
+        tonic::Code::PermissionDenied => "PermissionDenied",
+        tonic::Code::ResourceExhausted => "ResourceExhausted",
+        tonic::Code::FailedPrecondition => "FailedPrecondition",
+        tonic::Code::Aborted => "Aborted",
+        tonic::Code::OutOfRange => "OutOfRange",
+        tonic::Code::Unimplemented => "Unimplemented",
+        tonic::Code::Internal => "Internal",
+        tonic::Code::Unavailable => "Unavailable",
+        tonic::Code::DataLoss => "DataLoss",
+        tonic::Code::Unauthenticated => "Unauthenticated",
+    };
+    format!("rpc error: code = {code} desc = {}", status.message())
+}
+
+// glue: DiagnosticsClient::server_info RPC on an established gRPC channel
+async fn server_info_on_channel(
+    ch: tonic::transport::Channel,
+    info_tp: i32,
+    timeout: Duration,
+) -> Result<Vec<DiagServerInfoItem>, (tonic::Code, Error)> {
+    let mut client = diagnosticspb::diagnostics_client::DiagnosticsClient::new(ch);
+    let mut req = tonic::Request::new(diagnosticspb::ServerInfoRequest { tp: info_tp });
+    req.set_timeout(timeout);
+    let resp = client
+        .server_info(req)
+        .await
+        .map_err(|s| (s.code(), errors::new(go_grpc_error_text(&s))))?
+        .into_inner();
+    Ok(resp
+        .items
+        .into_iter()
+        .map(|item| DiagServerInfoItem {
+            tp: item.tp,
+            name: item.name,
+            pairs: item.pairs.into_iter().map(|p| (p.key, p.value)).collect(),
+        })
+        .collect())
+}
+
+// glue: DiagnosticsClient::search_log streaming RPC on an established gRPC channel
+async fn search_log_on_channel(
+    ch: tonic::transport::Channel,
+    req: DiagSearchLogRequest,
+) -> Result<DiagLogStream, (tonic::Code, Error)> {
+    let mut client = diagnosticspb::diagnostics_client::DiagnosticsClient::new(ch);
+    let pb_req = diagnosticspb::SearchLogRequest {
+        start_time: req.start_time,
+        end_time: req.end_time,
+        levels: req.levels,
+        patterns: req.patterns,
+        target: req.target,
+    };
+    let stream = client
+        .search_log(tonic::Request::new(pb_req))
+        .await
+        .map_err(|s| (s.code(), errors::new(go_grpc_error_text(&s))))?
+        .into_inner();
+    let mapped = stream.map(|res| {
+        res.map(|batch| {
+            batch
+                .messages
+                .into_iter()
+                .map(|m| DiagLogMessage {
+                    time: m.time,
+                    level: m.level,
+                    message: m.message,
+                })
+                .collect()
+        })
+        .map_err(|s| errors::new(go_grpc_error_text(&s)))
+    });
+    Ok(mapped.boxed())
+}
+
 // glue: raw client-go RegionCache.LoadRegionsInKeyRange error parity (no ToTiDBErr, D12.15 P1)
 fn map_load_regions_err(err: tikv_client::Error) -> Error {
     match err {
@@ -281,27 +372,15 @@ impl DiagStorage for TikvStore {
                 .map_err(|_| errors::new(format!("connect to {addr} timed out after {timeout:?}")))?
                 .map_err(|e| map_client_err(*e))?;
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let mut client = diagnosticspb::diagnostics_client::DiagnosticsClient::new(ch);
-            let mut req = tonic::Request::new(diagnosticspb::ServerInfoRequest { tp: info_tp });
-            req.set_timeout(remaining);
-            let resp = match client.server_info(req).await {
-                Ok(resp) => resp.into_inner(),
-                Err(status) => {
-                    if status.code() != tonic::Code::DeadlineExceeded {
+            match server_info_on_channel(ch, info_tp, remaining).await {
+                Ok(items) => Ok(items),
+                Err((code, err)) => {
+                    if code != tonic::Code::DeadlineExceeded {
                         copr_store.evict_grpc_channel(addr).await;
                     }
-                    return Err(errors::new(status.to_string()));
+                    Err(err)
                 }
-            };
-            Ok(resp
-                .items
-                .into_iter()
-                .map(|item| DiagServerInfoItem {
-                    tp: item.tp,
-                    name: item.name,
-                    pairs: item.pairs.into_iter().map(|p| (p.key, p.value)).collect(),
-                })
-                .collect())
+            }
         })
     }
 
@@ -317,38 +396,15 @@ impl DiagStorage for TikvStore {
                 .connect_grpc_cached(addr)
                 .await
                 .map_err(|e| map_client_err(*e))?;
-            let mut client = diagnosticspb::diagnostics_client::DiagnosticsClient::new(ch);
-            let pb_req = diagnosticspb::SearchLogRequest {
-                start_time: req.start_time,
-                end_time: req.end_time,
-                levels: req.levels,
-                patterns: req.patterns,
-                target: req.target,
-            };
-            let stream = match client.search_log(tonic::Request::new(pb_req)).await {
-                Ok(resp) => resp.into_inner(),
-                Err(status) => {
-                    if status.code() != tonic::Code::DeadlineExceeded {
+            match search_log_on_channel(ch, req).await {
+                Ok(stream) => Ok(stream),
+                Err((code, err)) => {
+                    if code != tonic::Code::DeadlineExceeded {
                         copr_store.evict_grpc_channel(addr).await;
                     }
-                    return Err(errors::new(status.to_string()));
+                    Err(err)
                 }
-            };
-            let mapped = stream.map(|res| {
-                res.map(|batch| {
-                    batch
-                        .messages
-                        .into_iter()
-                        .map(|m| DiagLogMessage {
-                            time: m.time,
-                            level: m.level,
-                            message: m.message,
-                        })
-                        .collect()
-                })
-                .map_err(|s| errors::new(s.to_string()))
-            });
-            Ok(mapped.boxed())
+            }
         })
     }
 
@@ -457,5 +513,243 @@ mod tests {
             "unexpected message: {:?}",
             String::from_utf8_lossy(&other_sql.message)
         );
+    }
+
+    #[test]
+    fn go_grpc_error_text_matches_go_codes_and_omits_metadata() {
+        // Golden table matching `google.golang.org/grpc/codes/code_string.go:31-70`
+        // and `google.golang.org/grpc/internal/status/status.go:201-203`.
+        let cases = [
+            (tonic::Code::Ok, "OK"),
+            (tonic::Code::Cancelled, "Canceled"),
+            (tonic::Code::Unknown, "Unknown"),
+            (tonic::Code::InvalidArgument, "InvalidArgument"),
+            (tonic::Code::DeadlineExceeded, "DeadlineExceeded"),
+            (tonic::Code::NotFound, "NotFound"),
+            (tonic::Code::AlreadyExists, "AlreadyExists"),
+            (tonic::Code::PermissionDenied, "PermissionDenied"),
+            (tonic::Code::ResourceExhausted, "ResourceExhausted"),
+            (tonic::Code::FailedPrecondition, "FailedPrecondition"),
+            (tonic::Code::Aborted, "Aborted"),
+            (tonic::Code::OutOfRange, "OutOfRange"),
+            (tonic::Code::Unimplemented, "Unimplemented"),
+            (tonic::Code::Internal, "Internal"),
+            (tonic::Code::Unavailable, "Unavailable"),
+            (tonic::Code::DataLoss, "DataLoss"),
+            (tonic::Code::Unauthenticated, "Unauthenticated"),
+        ];
+        for (code, go_name) in cases {
+            let mut status = tonic::Status::new(code, "empty log file location configuration");
+            status
+                .metadata_mut()
+                .insert("date", "Wed, 23 Dec 2026 00:00:00 GMT".parse().unwrap());
+            status
+                .metadata_mut()
+                .insert("content-type", "application/grpc".parse().unwrap());
+            let text = go_grpc_error_text(&status);
+            assert_eq!(
+                text,
+                format!("rpc error: code = {go_name} desc = empty log file location configuration")
+            );
+            assert!(!text.contains("MetadataMap"), "{text}");
+            assert!(!text.contains("2026"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnostics_grpc_errors_format_like_go_on_unary_and_stream_recv() {
+        use std::convert::Infallible;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use bytes::Bytes;
+        use http_body_util::BodyExt;
+        use hyper::body::{Body, Frame, Incoming};
+        use hyper::header::CONTENT_TYPE;
+        use hyper::service::service_fn;
+        use hyper::{HeaderMap, Request, Response, StatusCode, header::HeaderValue};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use hyper_util::server::conn::auto;
+        use prost::Message;
+        use tokio::net::TcpListener;
+        use tonic::transport::Endpoint;
+
+        struct TestBody {
+            chunks: Vec<Bytes>,
+            trailers: Option<HeaderMap>,
+        }
+        impl Body for TestBody {
+            type Data = Bytes;
+            type Error = Infallible;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+                if !self.chunks.is_empty() {
+                    let b = self.chunks.remove(0);
+                    return Poll::Ready(Some(Ok(Frame::data(b))));
+                }
+                if let Some(t) = self.trailers.take() {
+                    return Poll::Ready(Some(Ok(Frame::trailers(t))));
+                }
+                Poll::Ready(None)
+            }
+        }
+        fn frame_msg(msg: &[u8]) -> Bytes {
+            let mut buf = Vec::with_capacity(5 + msg.len());
+            buf.push(0);
+            buf.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+            buf.extend_from_slice(msg);
+            Bytes::from(buf)
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let io = TokioIo::new(stream);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        let path = req.uri().path().to_owned();
+                        let raw = req.into_body().collect().await.unwrap().to_bytes();
+                        if path.ends_with("/server_info") {
+                            let mut resp = Response::new(TestBody {
+                                chunks: Vec::new(),
+                                trailers: None,
+                            });
+                            *resp.status_mut() = StatusCode::OK;
+                            resp.headers_mut()
+                                .insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+                            resp.headers_mut().insert(
+                                "date",
+                                HeaderValue::from_static("Wed, 23 Dec 2026 00:00:00 GMT"),
+                            );
+                            resp.headers_mut()
+                                .insert("grpc-status", HeaderValue::from_static("4"));
+                            resp.headers_mut().insert(
+                                "grpc-message",
+                                HeaderValue::from_static("context%20deadline%20exceeded"),
+                            );
+                            return Ok::<_, Infallible>(resp);
+                        }
+                        // Decode SearchLogRequest: start_time == 1 => trailers-only unary error;
+                        // start_time == 2 => 1 data frame then mid-stream Recv trailer error.
+                        let pb = diagnosticspb::SearchLogRequest::decode(&raw[5..]).unwrap();
+                        if pb.start_time == 1 {
+                            let mut resp = Response::new(TestBody {
+                                chunks: Vec::new(),
+                                trailers: None,
+                            });
+                            *resp.status_mut() = StatusCode::OK;
+                            resp.headers_mut()
+                                .insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+                            resp.headers_mut().insert(
+                                "date",
+                                HeaderValue::from_static("Wed, 23 Dec 2026 00:00:00 GMT"),
+                            );
+                            resp.headers_mut()
+                                .insert("grpc-status", HeaderValue::from_static("2"));
+                            resp.headers_mut().insert(
+                                "grpc-message",
+                                HeaderValue::from_static(
+                                    "empty%20log%20file%20location%20configuration",
+                                ),
+                            );
+                            return Ok::<_, Infallible>(resp);
+                        }
+                        let msg = diagnosticspb::SearchLogResponse {
+                            messages: vec![diagnosticspb::LogMessage {
+                                time: 1000,
+                                level: 2,
+                                message: "first line".to_owned(),
+                            }],
+                        }
+                        .encode_to_vec();
+                        let mut trailers = HeaderMap::new();
+                        trailers.insert("grpc-status", HeaderValue::from_static("1"));
+                        trailers.insert(
+                            "grpc-message",
+                            HeaderValue::from_static("context%20canceled"),
+                        );
+                        let mut resp = Response::new(TestBody {
+                            chunks: vec![frame_msg(&msg)],
+                            trailers: Some(trailers),
+                        });
+                        *resp.status_mut() = StatusCode::OK;
+                        resp.headers_mut()
+                            .insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+                        resp.headers_mut().insert(
+                            "date",
+                            HeaderValue::from_static("Wed, 23 Dec 2026 00:00:00 GMT"),
+                        );
+                        Ok::<_, Infallible>(resp)
+                    });
+                    let _ = auto::Builder::new(TokioExecutor::new())
+                        .http2_only()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let ch = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+
+        // 1. server_info unary error -> Go format
+        let (info_code, info_err) = server_info_on_channel(ch.clone(), 0, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(info_code, tonic::Code::DeadlineExceeded);
+        assert_eq!(
+            info_err.to_string(),
+            "rpc error: code = DeadlineExceeded desc = context deadline exceeded"
+        );
+
+        // 2. search_log initial error -> Go format (exact CLUSTER_LOG repro from #1481)
+        let (init_code, init_err) = search_log_on_channel(
+            ch.clone(),
+            DiagSearchLogRequest {
+                start_time: 1,
+                end_time: 2,
+                levels: Vec::new(),
+                patterns: Vec::new(),
+                target: 0,
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(init_code, tonic::Code::Unknown);
+        assert_eq!(
+            init_err.to_string(),
+            "rpc error: code = Unknown desc = empty log file location configuration"
+        );
+
+        // 3. search_log mid-stream Recv error -> Go format (single-'l' Canceled, no metadata)
+        let mut stream = search_log_on_channel(
+            ch,
+            DiagSearchLogRequest {
+                start_time: 2,
+                end_time: 3,
+                levels: Vec::new(),
+                patterns: Vec::new(),
+                target: 0,
+            },
+        )
+        .await
+        .unwrap();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].message, "first line");
+        let recv_err = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(
+            recv_err.to_string(),
+            "rpc error: code = Canceled desc = context canceled"
+        );
+
+        srv.abort();
     }
 }
