@@ -16,9 +16,14 @@ node and asserts:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import http.client
 import json
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -670,11 +675,156 @@ def run_s1a(
     return errs
 
 
+GO_ONLY_PPROF_SUBPATHS = (
+    "goroutine",
+    "block",
+    "mutex",
+    "threadcreate",
+    "allocs",
+    "trace",
+    "cmdline",
+    "symbol",
+)
+
+
+def find_go_binary() -> str:
+    for candidate in (shutil.which("go"), "/home/admin/.local/go/bin/go", "/usr/local/go/bin/go"):
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return "go"
+
+
+def verify_pprof_with_go_tool(label: str, payload: bytes, require_symbolized: bool = True) -> list[str]:
+    errs: list[str] = []
+    go_bin = find_go_binary()
+    with tempfile.NamedTemporaryFile(suffix=".pb.gz", delete=False) as tf:
+        tf.write(payload)
+        path = tf.name
+    try:
+        proc = subprocess.run(
+            [go_bin, "tool", "pprof", "-top", path],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            errs.append(f"[{label}] go tool pprof -top failed (rc={proc.returncode}): {proc.stderr.strip()}")
+            return errs
+        out = proc.stdout.strip()
+        if not out or "Showing nodes accounting for" not in out:
+            errs.append(f"[{label}] go tool pprof -top output unexpectedly empty/malformed: {out[:200]!r}")
+        elif require_symbolized and "::" not in out and "tidb" not in out and "tokio" not in out and "std" not in out:
+            errs.append(f"[{label}] go tool pprof -top lacks symbolized Rust frames:\n{out[:400]}")
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return errs
+
+
+def run_s4a(go_url: str | None, rs_url: str, heap_mode: str) -> list[str]:
+    errs: list[str] = []
+
+    # 1. /debug/pprof/ minimal HTML index -> 200 text/html + nosniff.
+    idx = send_http(rs_url, "GET", "/debug/pprof/")
+    if idx.status != 200 or idx.headers.get("content-type") != "text/html; charset=utf-8" or idx.headers.get("x-content-type-options") != "nosniff":
+        errs.append(
+            f"[GET /debug/pprof/] unexpected status/headers: status={idx.status} "
+            f"ct={idx.headers.get('content-type')!r} nosniff={idx.headers.get('x-content-type-options')!r}"
+        )
+    idx_text = idx.body.decode("utf-8", errors="replace")
+    if "href='profile'" not in idx_text or "href='heap'" not in idx_text:
+        errs.append(f"[GET /debug/pprof/] missing profile/heap links in index: {idx_text[:200]!r}")
+
+    # 2. All 8 Go-only subpaths -> 404 + X-Go-Pprof: 1 (owner ruling R11).
+    for sub in GO_ONLY_PPROF_SUBPATHS:
+        r = send_http(rs_url, "GET", f"/debug/pprof/{sub}")
+        if (
+            r.status != 404
+            or r.headers.get("x-go-pprof") != "1"
+            or r.headers.get("content-type") != "text/plain; charset=utf-8"
+            or "not supported on tidb-rs" not in r.body.decode("utf-8", errors="replace")
+        ):
+            errs.append(
+                f"[GET /debug/pprof/{sub}] expected R11 404 + X-Go-Pprof:1, got "
+                f"status={r.status} hdrs={r.headers} body={r.body!r}"
+            )
+
+    unk = send_http(rs_url, "GET", "/debug/pprof/nosuch")
+    if unk.status != 404 or unk.headers.get("x-go-pprof") != "1" or unk.body != b"Unknown profile\n":
+        errs.append(f"[GET /debug/pprof/nosuch] unexpected: status={unk.status} hdrs={unk.headers} body={unk.body!r}")
+
+    # 3. /debug/pprof/heap?debug=1 -> 501 + X-Go-Pprof: 1.
+    for q in ("debug=1", "debug=2"):
+        r = send_http(rs_url, "GET", f"/debug/pprof/heap?{q}")
+        if r.status != 501 or r.headers.get("x-go-pprof") != "1":
+            errs.append(f"[GET /debug/pprof/heap?{q}] expected 501 + X-Go-Pprof:1, got status={r.status} body={r.body!r}")
+
+    # 4. Heap endpoint according to expected mode (active / disabled / inactive / build-off).
+    for path in ("/debug/pprof/heap", "/debug/pprof/heap?gc=1"):
+        r = send_http(rs_url, "GET", path)
+        if heap_mode == "active":
+            if (
+                r.status != 200
+                or r.headers.get("content-type") != "application/octet-stream"
+                or r.headers.get("x-content-type-options") != "nosniff"
+            ):
+                errs.append(f"[GET {path}] expected 200 octet-stream, got status={r.status} hdrs={r.headers} body={r.body[:120]!r}")
+            else:
+                errs.extend(verify_pprof_with_go_tool(f"GET {path}", r.body, require_symbolized=True))
+                if go_url and path == "/debug/pprof/heap":
+                    go_r = send_http(go_url, "GET", "/debug/pprof/heap")
+                    errs.extend(
+                        compare_headers(
+                            "GET /debug/pprof/heap",
+                            go_r,
+                            r,
+                            ignore_headers={"content-disposition"},
+                        )
+                    )
+        else:
+            expected_substr = {
+                "disabled": "prof:false",
+                "inactive": "prof_active:false",
+                "build-off": "not enabled in this build",
+            }[heap_mode]
+            body_txt = r.body.decode("utf-8", errors="replace")
+            if r.status != 501 or r.headers.get("x-go-pprof") != "1" or expected_substr not in body_txt:
+                errs.append(
+                    f"[GET {path} mode={heap_mode}] expected 501 + X-Go-Pprof:1 + {expected_substr!r}, got "
+                    f"status={r.status} hdrs={r.headers} body={r.body!r}"
+                )
+
+    # 5. Concurrent CPU profiles (both must return 200 OK and pass go tool pprof -top).
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(send_http, rs_url, "GET", "/debug/pprof/profile?seconds=3")
+        f2 = pool.submit(send_http, rs_url, "GET", "/debug/pprof/profile?seconds=2")
+        r1, r2 = f1.result(), f2.result()
+
+    for label, r in (("CPU profile #1 (3s)", r1), ("CPU profile #2 (2s)", r2)):
+        if (
+            r.status != 200
+            or r.headers.get("content-type") != "application/octet-stream"
+            or r.headers.get("x-content-type-options") != "nosniff"
+            or r.headers.get("content-disposition") != 'attachment; filename="profile"'
+        ):
+            errs.append(f"[{label}] unexpected status/headers: status={r.status} hdrs={r.headers} body={r.body[:120]!r}")
+        else:
+            errs.extend(verify_pprof_with_go_tool(label, r.body, require_symbolized=False))
+
+    if go_url:
+        go_cpu = send_http(go_url, "GET", "/debug/pprof/profile?seconds=1")
+        errs.extend(compare_headers("GET /debug/pprof/profile", go_cpu, r2))
+
+    return errs
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="D03.2 HTTP status-port differential comparator")
-    ap.add_argument("--go-status", required=True, help="Go TiDB v8.5.8 status base URL, e.g. http://127.0.0.1:10080")
+    ap.add_argument("--go-status", required=False, help="Go TiDB v8.5.8 status base URL, e.g. http://127.0.0.1:10080")
     ap.add_argument("--rs-status", required=True, help="tidb-rs status base URL, e.g. http://127.0.0.1:10081")
-    ap.add_argument("--slice", default="s1a", choices=["s1a"], help="D03.2 slice to verify")
+    ap.add_argument("--slice", default="s1a", choices=["s1a", "s4a", "all"], help="D03.2 slice to verify")
     ap.add_argument(
         "--cors-origin",
         default=None,
@@ -690,15 +840,29 @@ def main() -> int:
         default=None,
         help="Optional separate Go TiDB status URL configured with `cors`",
     )
+    ap.add_argument(
+        "--heap-mode",
+        default="active",
+        choices=["active", "disabled", "inactive", "build-off"],
+        help="Expected /debug/pprof/heap behavior for s4a checks",
+    )
     args = ap.parse_args()
 
-    errs = run_s1a(
-        args.go_status,
-        args.rs_status,
-        cors_origin=args.cors_origin,
-        rs_cors_url=args.rs_cors_status,
-        go_cors_url=args.go_cors_status,
-    )
+    errs: list[str] = []
+    if args.slice in ("s1a", "all"):
+        if not args.go_status:
+            ap.error("--go-status is required for slice s1a/all")
+        errs.extend(
+            run_s1a(
+                args.go_status,
+                args.rs_status,
+                cors_origin=args.cors_origin,
+                rs_cors_url=args.rs_cors_status,
+                go_cors_url=args.go_cors_status,
+            )
+        )
+    if args.slice in ("s4a", "all"):
+        errs.extend(run_s4a(args.go_status, args.rs_status, args.heap_mode))
     if errs:
         print(f"FAIL ({len(errs)} mismatches):", file=sys.stderr)
         for e in errs:

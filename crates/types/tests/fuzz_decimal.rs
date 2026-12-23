@@ -13,10 +13,25 @@
 //! `TIDB_TYPES_FUZZ_SEED` picks the seed (printed on failure).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use tidb_base::structured_log::{LogLevel, set_fallback_level};
 use tidb_types::{
     MODE_CEILING, MODE_HALF_UP, MODE_TRUNCATE, MyDecimal, RoundMode, decimal_add, decimal_div,
     decimal_mod, decimal_mul, decimal_neg, decimal_peak, decimal_sub,
 };
+
+struct FallbackLogLevelGuard(LogLevel);
+
+impl FallbackLogLevelGuard {
+    fn set(level: LogLevel) -> Self {
+        Self(set_fallback_level(level))
+    }
+}
+
+impl Drop for FallbackLogLevelGuard {
+    fn drop(&mut self) {
+        set_fallback_level(self.0);
+    }
+}
 
 /// splitmix64.
 struct Rng(u64);
@@ -270,6 +285,11 @@ fn step(rng: &mut Rng, pool: &mut Vec<MyDecimal>) {
 fn fuzz_no_integer_overflow() {
     let iters = env_u64("TIDB_TYPES_FUZZ_ITERS", 30_000);
     let seed = env_u64("TIDB_TYPES_FUZZ_SEED", 0x2026_1106);
+
+    // Silence expected `terror::log` ERROR stack traces from `MyDecimal::string()` on random
+    // oversized decimals (e.g. `ErrTruncated` 1265), which otherwise flood >1.7 GB in CI's
+    // 500M-iteration release-checked run (#1475).
+    let _log_guard = FallbackLogLevelGuard::set(LogLevel::Fatal);
 
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
