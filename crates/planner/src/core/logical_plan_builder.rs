@@ -9066,9 +9066,9 @@ impl<'ast> PlanBuilder<'ast> {
         };
         use crate::core::memtable_predicate_extractor::{
             ClusterLogTableExtractor, ClusterTableExtractor, HotRegionsHistoryTableExtractor,
-            MemTablePredicateExtractor, SlowQueryExtractor, StatementsSummaryExtractor,
-            TableStorageStatsExtractor, TiFlashSystemTableExtractor, TiKVRegionStatusExtractor,
-            TikvRegionPeersExtractor,
+            MemTablePredicateExtractor, MetricSummaryTableExtractor, MetricTableExtractor,
+            SlowQueryExtractor, StatementsSummaryExtractor, TableStorageStatsExtractor,
+            TiFlashSystemTableExtractor, TiKVRegionStatusExtractor, TikvRegionPeersExtractor,
         };
         use tidb_infoschema::memtables::{
             TableAnalyzeStatus, TableAttributes, TableCharacterSets, TableCheckConstraints,
@@ -9078,24 +9078,39 @@ impl<'ast> PlanBuilder<'ast> {
             TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
             TableColumns, TableConstraints, TableDDLJobs, TableDataLockWaits, TableDeadlocks,
             TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
-            TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions, TablePlacementPolicies,
-            TableProcesslist, TableProfiling, TableReferConst, TableResourceGroups,
-            TableRunawayWatches, TableSchemaPrivileges, TableSchemata, TableSequences,
-            TableSlowQuery, TableStatementsSummary, TableStatementsSummaryEvicted,
-            TableStatementsSummaryHistory, TableStatistics, TableStorageStats,
-            TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions,
-            TableTiDBHotRegionsHistory, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
-            TableTiFlashIndexes, TableTiFlashSegments, TableTiFlashTables, TableTiKVRegionPeers,
-            TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes,
-            TableUserPrivileges, TableVariablesInfo, TableViews,
+            TableMemoryUsageOpsHistory, TableMetricSummary, TableMetricSummaryByLabel,
+            TableMetricTables, TablePartitions, TablePlacementPolicies, TableProcesslist,
+            TableProfiling, TableReferConst, TableResourceGroups, TableRunawayWatches,
+            TableSchemaPrivileges, TableSchemata, TableSequences, TableSlowQuery,
+            TableStatementsSummary, TableStatementsSummaryEvicted, TableStatementsSummaryHistory,
+            TableStatistics, TableStorageStats, TableTablePrivileges, TableTables,
+            TableTiDBCheckConstraints, TableTiDBHotRegions, TableTiDBHotRegionsHistory,
+            TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx, TableTiFlashIndexes,
+            TableTiFlashSegments, TableTiFlashTables, TableTiKVRegionPeers, TableTiKVRegionStatus,
+            TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
+            TableVariablesInfo, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
+        let mut query_time_range = crate::util::misc::QueryTimeRange::default();
         let (allow_mem_table, extractor_opt): (bool, Option<Box<dyn MemTablePredicateExtractor>>) =
-            if db_name.l == tidb_infoschema::metadef::InformationSchemaName.l {
+            if db_name.l == tidb_infoschema::metadef::MetricSchemaName.l {
+                (
+                    true,
+                    Some(Box::new(MetricTableExtractor::with_explain_ctx(
+                        ctx.vars.stmt_ctx().time_zone(),
+                        ctx.vars.fields.metric_schema_range_duration,
+                        ctx.vars.fields.metric_schema_step,
+                    ))),
+                )
+            } else if db_name.l == tidb_infoschema::metadef::InformationSchemaName.l {
                 match up_tbl.as_str() {
                     TableStatementsSummary | TableStatementsSummaryHistory => {
                         (true, Some(Box::new(StatementsSummaryExtractor::default())))
+                    }
+                    TableMetricSummary | TableMetricSummaryByLabel => {
+                        query_time_range = self.time_range_for_summary_table(ctx);
+                        (true, Some(Box::new(MetricSummaryTableExtractor::default())))
                     }
                     TableColumns => (true, Some(Box::new(InfoSchemaColumnsExtractor::new()))),
                     TableTables => (true, Some(Box::new(InfoSchemaTablesExtractor::new()))),
@@ -9252,7 +9267,55 @@ impl<'ast> PlanBuilder<'ast> {
         p.sp.set_schema(Some(schema));
         p.sp.set_output_names(names);
         p.extractor = extractor_opt;
+        p.query_time_range = query_time_range;
         Ok(ctx.arena.alloc(Box::new(p)))
+    }
+
+    /// Parses the `TIME_RANGE(from, to)` optimizer hint for summary/inspection memory tables
+    /// (Go `PlanBuilder.timeRangeForSummaryTable`, `pkg/planner/core/logical_plan_builder.go:5459-5490`).
+    // glue: Go PlanBuilder.timeRangeForSummaryTable (D10.11 HOLD; used by D12.15 P3/P4/P5)
+    pub(crate) fn time_range_for_summary_table(
+        &self,
+        ctx: &mut PlanCtx<'_>,
+    ) -> crate::util::misc::QueryTimeRange {
+        use tidb_base::gostd::time as gotime;
+
+        const DEFAULT_SUMMARY_DURATION: gotime::Duration = 30 * gotime::MINUTE;
+        let hints = self.table_hints();
+        if hints
+            .is_none_or(|h| h.time_range_hint.from.is_empty() && h.time_range_hint.to.is_empty())
+        {
+            let to = gotime::now();
+            let from = to.add(-DEFAULT_SUMMARY_DURATION);
+            return crate::util::misc::QueryTimeRange { from, to };
+        }
+        let tr = &hints.expect("checked above").time_range_hint;
+        let local = gotime::local();
+        let parse = |s: &str| -> (gotime::Time, bool) {
+            match crate::util::misc::parse_metric_time_in_location(s, &local) {
+                Ok(t) => (t, true),
+                Err(err) => {
+                    ctx.vars.stmt_ctx().append_warning(err);
+                    (gotime::Time::default(), false)
+                }
+            }
+        };
+        let (mut from, from_valid) = parse(&tr.from);
+        let (mut to, to_valid) = parse(&tr.to);
+        match (from_valid, to_valid) {
+            (false, false) => {
+                to = gotime::now();
+                from = to.add(-DEFAULT_SUMMARY_DURATION);
+            }
+            (true, false) => {
+                to = from.add(DEFAULT_SUMMARY_DURATION);
+            }
+            (false, true) => {
+                from = to.add(-DEFAULT_SUMMARY_DURATION);
+            }
+            (true, true) => {}
+        }
+        crate::util::misc::QueryTimeRange { from, to }
     }
 
     // go: PlanBuilder.buildTableDual L1

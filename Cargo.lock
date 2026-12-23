@@ -4479,7 +4479,10 @@ dependencies = [
  "parking_lot 0.12.5",
  "prost 0.13.5",
  "protobuf",
+ "rcgen",
  "regex",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "tidb-base",
@@ -4503,6 +4506,7 @@ dependencies = [
  "tikv-client",
  "tipb",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "uuid 1.28.0",
 ]

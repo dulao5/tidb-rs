@@ -126,49 +126,170 @@ impl Drop for ControlRuntime {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::sync::Arc;
-    use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     use super::*;
     use crate::{Runtime, RuntimeConfig, Topology};
 
+    /// Bounded rendezvous for `parties` threads that releases all waiters once every party arrives
+    /// or `timeout` elapses — preventing a Tokio work-stealing scheduling hazard (e.g. two tasks
+    /// landing on the same worker's local queue) from deadlocking the test (#1467).
+    struct BoundedRendezvous {
+        parties: usize,
+        state: Mutex<(usize, bool)>,
+        cvar: Condvar,
+    }
+
+    impl BoundedRendezvous {
+        fn new(parties: usize) -> Self {
+            Self {
+                parties,
+                state: Mutex::new((0, false)),
+                cvar: Condvar::new(),
+            }
+        }
+
+        fn arrive(&self, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut guard = self.state.lock().expect("rendezvous lock poisoned");
+            if guard.1 {
+                return false;
+            }
+            guard.0 += 1;
+            if guard.0 >= self.parties {
+                self.cvar.notify_all();
+                return true;
+            }
+            loop {
+                if guard.0 >= self.parties {
+                    return true;
+                }
+                if guard.1 {
+                    return false;
+                }
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    guard.1 = true;
+                    self.cvar.notify_all();
+                    return false;
+                };
+                if rem.is_zero() {
+                    guard.1 = true;
+                    self.cvar.notify_all();
+                    return false;
+                }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "test-only bounded rendezvous preventing Barrier deadlock (#1467)"
+                )]
+                let (g, wait_res) = self
+                    .cvar
+                    .wait_timeout(guard, rem)
+                    .expect("rendezvous lock poisoned");
+                guard = g;
+                if guard.0 >= self.parties {
+                    return true;
+                }
+                if guard.1 || wait_res.timed_out() {
+                    guard.1 = true;
+                    self.cvar.notify_all();
+                    return false;
+                }
+            }
+        }
+
+        fn cancel(&self) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.1 = true;
+                self.cvar.notify_all();
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_rendezvous_times_out_instead_of_deadlocking() {
+        let r = BoundedRendezvous::new(2);
+        let started = Instant::now();
+        assert!(!r.arrive(Duration::from_millis(20)));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "bounded rendezvous did not time out promptly: {:?}",
+            started.elapsed()
+        );
+        // Subsequent arrival after timeout also returns false immediately.
+        assert!(!r.arrive(Duration::from_secs(5)));
+    }
+
     #[test]
     fn default_control_runtime_has_two_workers_named_tidb_rs_ctrl() {
+        const OVERALL_DEADLINE: Duration = Duration::from_secs(10);
+        const ROUND_TIMEOUT: Duration = Duration::from_millis(50);
+
         let ctrl = ControlRuntime::new().expect("ControlRuntime::new");
         assert_eq!(ctrl.worker_threads(), 2);
 
-        // Hold both workers simultaneously on a barrier to prove there are 2 distinct OS
-        // worker threads and every worker is named "tidb-rs-ctrl".
-        let barrier = Arc::new(Barrier::new(2));
-        let mut handles = Vec::new();
-        for _ in 0..2 {
-            let b = Arc::clone(&barrier);
-            handles.push(ctrl.spawn(async move {
-                let current = std::thread::current();
-                let name = current.name().unwrap_or("").to_owned();
-                let tid = current.id();
-                b.wait();
-                (tid, name)
-            }));
-        }
+        // Hold both workers simultaneously on a bounded rendezvous to prove there are 2 distinct
+        // OS worker threads and every worker is named "tidb-rs-ctrl". Retrying short rounds with
+        // an overall deadline prevents the Tokio same-worker LIFO/local-queue deadlock (#1467).
+        let started = Instant::now();
+        let deadline = started + OVERALL_DEADLINE;
+        let mut seen_tids = HashSet::new();
+        let mut observed_two_simultaneously = false;
 
-        let results = ctrl.block_on(async move {
-            let mut out = Vec::new();
-            for h in handles {
-                out.push(h.await.expect("worker task joined"));
+        while Instant::now() < deadline {
+            let rendezvous = Arc::new(BoundedRendezvous::new(2));
+            let mut handles = Vec::with_capacity(2);
+            for _ in 0..2 {
+                let r = Arc::clone(&rendezvous);
+                handles.push(ctrl.spawn(async move {
+                    let current = std::thread::current();
+                    let name = current.name().unwrap_or("").to_owned();
+                    let tid = current.id();
+                    let met = r.arrive(ROUND_TIMEOUT);
+                    (tid, name, met)
+                }));
             }
-            out
-        });
 
-        let tids: HashSet<_> = results.iter().map(|(tid, _)| *tid).collect();
-        assert_eq!(tids.len(), 2, "expected 2 distinct worker threads");
-        for (_, name) in &results {
-            assert_eq!(name, DEFAULT_CONTROL_THREAD_NAME);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let round_res = ctrl.block_on(async move {
+                tokio::time::timeout(remaining, async move {
+                    let mut out = Vec::with_capacity(handles.len());
+                    for h in handles {
+                        out.push(h.await.expect("worker task joined"));
+                    }
+                    out
+                })
+                .await
+            });
+
+            let Ok(results) = round_res else {
+                rendezvous.cancel();
+                break;
+            };
+
+            let mut round_tids = HashSet::new();
+            let mut all_met = true;
+            for (tid, name, met) in results {
+                assert_eq!(name, DEFAULT_CONTROL_THREAD_NAME);
+                seen_tids.insert(tid);
+                round_tids.insert(tid);
+                all_met &= met;
+            }
+            if all_met && round_tids.len() == 2 {
+                observed_two_simultaneously = true;
+                break;
+            }
         }
 
         ctrl.shutdown_timeout(Duration::from_secs(2));
+        assert!(
+            observed_two_simultaneously,
+            "timed out after {:?} waiting to observe 2 distinct '{}' workers simultaneously (distinct tids seen: {})",
+            started.elapsed(),
+            DEFAULT_CONTROL_THREAD_NAME,
+            seen_tids.len()
+        );
     }
 
     #[test]
@@ -188,6 +309,9 @@ mod tests {
 
     #[test]
     fn control_runtime_stays_responsive_when_data_runtime_is_cpu_blocked() {
+        const SPIN_SETUP_DEADLINE: Duration = Duration::from_secs(10);
+        const SPIN_ROUND_TIMEOUT: Duration = Duration::from_millis(100);
+
         for topology in [Topology::Steal, Topology::NoSteal] {
             let data_rt = Runtime::new(RuntimeConfig {
                 topology,
@@ -206,22 +330,41 @@ mod tests {
             });
             assert_eq!(warm_name, DEFAULT_CONTROL_THREAD_NAME);
 
-            // Saturate both data-plane worker threads 100% with synchronous spin loops.
-            let stop_spin = Arc::new(AtomicBool::new(false));
-            let spin_barrier = Arc::new(Barrier::new(3));
-            let mut blockers = Vec::new();
-            for _ in 0..2 {
-                let stop = Arc::clone(&stop_spin);
-                let b = Arc::clone(&spin_barrier);
-                blockers.push(data_rt.pool().spawn_connection("cpu-hog", async move {
-                    b.wait();
-                    while !stop.load(Ordering::Relaxed) {
-                        std::hint::spin_loop();
-                    }
-                }));
-            }
-            // Wait until both data-plane worker threads are actively spinning.
-            spin_barrier.wait();
+            // Saturate both data-plane worker threads 100% with synchronous spin loops, using a
+            // bounded rendezvous so Topology::Steal cannot deadlock if both tasks land on one
+            // worker's local queue (#1467).
+            let setup_started = Instant::now();
+            let setup_deadline = setup_started + SPIN_SETUP_DEADLINE;
+            let (stop_spin, blockers) = loop {
+                assert!(
+                    Instant::now() < setup_deadline,
+                    "topology={topology:?}: timed out after {:?} saturating both data-plane workers",
+                    setup_started.elapsed()
+                );
+                let stop_spin = Arc::new(AtomicBool::new(false));
+                let spin_rendezvous = Arc::new(BoundedRendezvous::new(3));
+                let mut blockers = Vec::with_capacity(2);
+                for _ in 0..2 {
+                    let stop = Arc::clone(&stop_spin);
+                    let r = Arc::clone(&spin_rendezvous);
+                    blockers.push(data_rt.pool().spawn_connection("cpu-hog", async move {
+                        if !r.arrive(SPIN_ROUND_TIMEOUT) {
+                            return;
+                        }
+                        while !stop.load(Ordering::Relaxed) {
+                            std::hint::spin_loop();
+                        }
+                    }));
+                }
+                if spin_rendezvous.arrive(SPIN_ROUND_TIMEOUT) {
+                    break (stop_spin, blockers);
+                }
+                stop_spin.store(true, Ordering::Relaxed);
+                spin_rendezvous.cancel();
+                for h in blockers {
+                    let _ = data_rt.block_on(h);
+                }
+            };
 
             let mut max_latency = Duration::ZERO;
             for _ in 0..20 {

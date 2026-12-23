@@ -232,7 +232,7 @@ pub fn clone_handles(handles: &[Handle]) -> Vec<Handle> {
 }
 
 /// QueryTimeRange represents a time range specified by TIME_RANGE hint
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct QueryTimeRange {
     /// From.
     pub from: Time,
@@ -248,7 +248,7 @@ pub const MetricTableTimeFormat: &str = "2006-01-02 15:04:05.999";
 /// fraction of a second to at most 3 digits with trailing zeros (and an empty fraction's
 /// dot) removed.
 // go-std: time.Time.Format L2 (only the layout MetricTableTimeFormat)
-fn format_metric_time(t: &Time) -> String {
+pub fn format_metric_time(t: &Time) -> String {
     let (year, month, day) = t.date();
     let (hour, min, sec) = t.clock();
     let mut s = format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}");
@@ -261,6 +261,81 @@ fn format_metric_time(t: &Time) -> String {
         s.push_str(&frac);
     }
     s
+}
+
+/// Parses `s` using Go layout [`MetricTableTimeFormat`] (`"2006-01-02 15:04:05.999"`) in `loc`,
+/// matching Go `time.ParseInLocation(util.MetricTableTimeFormat, s, loc)`.
+// glue: MetricTableTimeFormat parser for TIME_RANGE hint
+pub fn parse_metric_time_in_location(
+    s: &str,
+    loc: &std::sync::Arc<tidb_base::gostd::time::Location>,
+) -> Result<Time, tidb_base::Error> {
+    let parse_err = || {
+        tidb_base::errors::new(format!(
+            "parsing time \"{s}\" as \"{MetricTableTimeFormat}\": cannot parse \"{s}\""
+        ))
+    };
+    let bytes = s.as_bytes();
+    if bytes.len() < 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b' '
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return Err(parse_err());
+    }
+    let parse_digits = |slice: &[u8]| -> Option<i64> {
+        if slice.is_empty() || !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse::<i64>().ok()
+    };
+    let year = parse_digits(&bytes[0..4]).ok_or_else(parse_err)?;
+    let month = parse_digits(&bytes[5..7]).ok_or_else(parse_err)?;
+    let day = parse_digits(&bytes[8..10]).ok_or_else(parse_err)?;
+    let hour = parse_digits(&bytes[11..13]).ok_or_else(parse_err)?;
+    let min = parse_digits(&bytes[14..16]).ok_or_else(parse_err)?;
+    let sec = parse_digits(&bytes[17..19]).ok_or_else(parse_err)?;
+
+    let mut nsec = 0i64;
+    if bytes.len() > 19 {
+        if bytes[19] != b'.' {
+            return Err(parse_err());
+        }
+        let frac = &bytes[20..];
+        // Go `.999` accepts 1..=3 fractional digits (`parseNanoseconds(..., 4)`).
+        if frac.is_empty() || frac.len() > 3 || !frac.iter().all(u8::is_ascii_digit) {
+            return Err(parse_err());
+        }
+        let mut val = parse_digits(frac).ok_or_else(parse_err)?;
+        for _ in frac.len()..9 {
+            val *= 10;
+        }
+        nsec = val;
+    }
+
+    if !(1..=12).contains(&month)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=59).contains(&sec)
+    {
+        return Err(parse_err());
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return Err(parse_err()),
+    };
+    if !(1..=max_day).contains(&day) {
+        return Err(parse_err());
+    }
+    Ok(tidb_base::gostd::time::date(
+        year, month, day, hour, min, sec, nsec, loc,
+    ))
 }
 
 impl QueryTimeRange {

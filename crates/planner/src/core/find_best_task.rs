@@ -253,6 +253,7 @@ pub fn find_best_task4_logical_mem_table(
             table: Arc::clone(&p.table_info),
             columns: p.columns.clone(),
             extractor: p.extractor.as_ref().map(|e| Arc::from(e.clone_box())),
+            query_time_range: p.query_time_range.clone(),
             ..Default::default()
         }
         .init(

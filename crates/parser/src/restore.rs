@@ -1853,7 +1853,33 @@ impl ShowStmt {
                     T::Backups => out.push_str("BACKUPS"),
                     T::Restores => out.push_str("RESTORES"),
                     T::Placement => out.push_str("PLACEMENT"),
+                    T::PlacementForDatabase => {
+                        out.push_str("PLACEMENT FOR DATABASE ");
+                        name(out, &self.db_name);
+                        return Ok(());
+                    }
+                    T::PlacementForTable => {
+                        out.push_str("PLACEMENT FOR TABLE ");
+                        table(out)?;
+                        return Ok(());
+                    }
+                    T::PlacementForPartition => {
+                        out.push_str("PLACEMENT FOR TABLE ");
+                        table(out)?;
+                        out.push_str(" PARTITION ");
+                        name(out, &self.partition.o);
+                        return Ok(());
+                    }
                     T::PlacementLabels => out.push_str("PLACEMENT LABELS"),
+                    T::Affinity => out.push_str("AFFINITY"),
+                    T::DistributionJobs => {
+                        if let Some(id) = self.distribution_job_id {
+                            out.push_str("DISTRIBUTION JOB ");
+                            out.push_str(&id.to_string());
+                            return Ok(());
+                        }
+                        out.push_str("DISTRIBUTION JOBS");
+                    }
                     T::SessionStates => out.push_str("SESSION_STATES"),
                     T::ReplicaStatus => out.push_str("REPLICA STATUS"),
                     _ => return Err("Unknown ShowStmt type".into()),

@@ -7,7 +7,7 @@
 //! stays in `Selection`).
 
 use std::any::Any;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use tidb_base::Error;
@@ -692,6 +692,68 @@ impl ExtractHelper {
             }
         }
         (remained, start_time, end_time)
+    }
+
+    /// `extractHelper.parseQuantiles` (`pkg/planner/core/memtable_predicate_extractor.go:620-632`).
+    // glue: Go extractHelper.parseQuantiles (D10.11 HOLD; used by D12.15 P3/P4/P5)
+    pub fn parse_quantiles(&self, quantile_set: &BTreeSet<Vec<u8>>) -> Vec<f64> {
+        let mut quantiles = Vec::with_capacity(quantile_set.len());
+        for k in quantile_set {
+            let Ok(s) = std::str::from_utf8(k) else {
+                continue;
+            };
+            let Ok(v) = s.trim().parse::<f64>() else {
+                continue;
+            };
+            if v.is_nan() {
+                continue;
+            }
+            quantiles.push(v);
+        }
+        quantiles.sort_by(f64::total_cmp);
+        quantiles
+    }
+
+    /// `extractHelper.extractCols` (`pkg/planner/core/memtable_predicate_extractor.go:648-674`).
+    // glue: Go extractHelper.extractCols (D10.11 HOLD; used by D12.15 P3)
+    pub fn extract_cols(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+        exclude_cols: &HashSet<&str>,
+        value_to_lower: bool,
+    ) -> (Vec<ExprRef>, bool, HashMap<String, HashSet<String>>) {
+        let mut cols: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut remained = predicates;
+        let mut skip_request = false;
+        for name in names {
+            if exclude_cols.contains(name.col_name.l.as_str()) {
+                continue;
+            }
+            let values;
+            (remained, skip_request, values) = self.extract_col(
+                ctx,
+                schema,
+                names,
+                remained,
+                &name.col_name.l,
+                value_to_lower,
+            );
+            if skip_request {
+                return (Vec::new(), true, HashMap::new());
+            }
+            if values.is_empty() {
+                continue;
+            }
+            let set: HashSet<String> = values
+                .into_iter()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .collect();
+            cols.insert(name.col_name.l.clone(), set);
+        }
+        (remained, skip_request, cols)
     }
 
     /// `extractHelper.parseUint64` (`pkg/planner/core/memtable_predicate_extractor.go:634-646`).
@@ -1888,6 +1950,252 @@ impl MemTablePredicateExtractor for SlowQueryExtractor {
     }
 }
 
+/// `MetricTableExtractor` extracts `quantile`, `time`, and label predicates for `METRICS_SCHEMA.*`
+/// tables (Go `pkg/planner/core/memtable_predicate_extractor.go:1004-1114`).
+#[derive(Clone, Debug)]
+pub struct MetricTableExtractor {
+    helper: ExtractHelper,
+    /// `SkipRequest` means the `WHERE` clause is always false; skip querying Prometheus.
+    pub skip_request: bool,
+    /// Beginning time of metric data (`StartTime`).
+    pub start_time: gotime::Time,
+    /// Ending time of metric data (`EndTime`).
+    pub end_time: gotime::Time,
+    /// Extracted label predicates keyed by lowercase column name (`LabelConditions`).
+    pub label_conditions: HashMap<String, HashSet<String>>,
+    /// Extracted sorted quantile values (`Quantiles`).
+    pub quantiles: Vec<f64>,
+    /// Captured `StmtCtx.TimeZone()` for `ExplainInfo` formatting (`memtable_predicate_extractor.go:1089`).
+    tz: Arc<Location>,
+    /// Captured `SessionVars.MetricSchemaRangeDuration` for `ExplainInfo` PromQL rendering.
+    metric_schema_range_duration: i64,
+    /// Captured `SessionVars.MetricSchemaStep` for `ExplainInfo` step rendering.
+    metric_schema_step: i64,
+}
+
+impl Default for MetricTableExtractor {
+    // glue: Default MetricTableExtractor
+    fn default() -> Self {
+        Self::with_explain_ctx(
+            gotime::local(),
+            tidb_sessionctx::variable::tidb_defs::DefTiDBMetricSchemaRangeDuration,
+            tidb_sessionctx::variable::tidb_defs::DefTiDBMetricSchemaStep,
+        )
+    }
+}
+
+impl MetricTableExtractor {
+    /// Creates a `MetricTableExtractor` initialized with the default 10-minute window and
+    /// captured session context needed for `EXPLAIN` formatting.
+    // glue: Go newMetricTableExtractor (D10.11 HOLD; used by D12.15 P3)
+    pub fn with_explain_ctx(
+        tz: Arc<Location>,
+        metric_schema_range_duration: i64,
+        metric_schema_step: i64,
+    ) -> Self {
+        let mut e = Self {
+            helper: ExtractHelper::default(),
+            skip_request: false,
+            start_time: gotime::Time::default(),
+            end_time: gotime::Time::default(),
+            label_conditions: HashMap::new(),
+            quantiles: Vec::new(),
+            tz,
+            metric_schema_range_duration,
+            metric_schema_step,
+        };
+        let (start, end) = e.get_time_range(0, 0);
+        e.start_time = start;
+        e.end_time = end;
+        e
+    }
+
+    // glue: Go MetricTableExtractor.getTimeRange (D10.11 HOLD; memtable_predicate_extractor.go:1056-1076)
+    pub fn get_time_range(&self, start: i64, end: i64) -> (gotime::Time, gotime::Time) {
+        const DEFAULT_METRIC_QUERY_DURATION: gotime::Duration = 10 * gotime::MINUTE;
+        if start == 0 && end == 0 {
+            let end_time = gotime::now();
+            return (end_time.add(-DEFAULT_METRIC_QUERY_DURATION), end_time);
+        }
+        let mut start_time = if start != 0 {
+            self.helper.convert_to_time(start)
+        } else {
+            gotime::Time::default()
+        };
+        let mut end_time = if end != 0 {
+            self.helper.convert_to_time(end)
+        } else {
+            gotime::Time::default()
+        };
+        if start == 0 {
+            start_time = end_time.add(-DEFAULT_METRIC_QUERY_DURATION);
+        }
+        if end == 0 {
+            end_time = start_time.add(DEFAULT_METRIC_QUERY_DURATION);
+        }
+        (start_time, end_time)
+    }
+
+    /// Generates the comma-joined PromQL string(s) for `lower_table_name`
+    /// (`MetricTableExtractor.GetMetricTablePromQL`, `memtable_predicate_extractor.go:1096-1114`).
+    // glue: Go MetricTableExtractor.GetMetricTablePromQL (D10.11 HOLD; used by D12.15 P3)
+    pub fn get_metric_table_prom_ql(&self, lower_table_name: &str) -> String {
+        let Ok(def) = tidb_infoschema::metrics_schema::get_metric_table_def(lower_table_name)
+        else {
+            return String::new();
+        };
+        let quantiles: Vec<f64> = if self.quantiles.is_empty() {
+            vec![def.quantile]
+        } else {
+            self.quantiles.clone()
+        };
+        let mut out = String::new();
+        for (i, &quantile) in quantiles.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&def.gen_prom_ql(
+                self.metric_schema_range_duration,
+                &self.label_conditions,
+                quantile,
+            ));
+        }
+        out
+    }
+}
+
+impl MemTablePredicateExtractor for MetricTableExtractor {
+    // glue: Go MetricTableExtractor.Extract (D10.11 HOLD; memtable_predicate_extractor.go:1024-1054)
+    fn extract(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+    ) -> Result<Vec<ExprRef>, Error> {
+        let (remained, skip_request, quantile_set) = self
+            .helper
+            .extract_col(ctx, schema, names, predicates, "quantile", true);
+        self.quantiles = self.helper.parse_quantiles(&quantile_set);
+        self.skip_request = skip_request;
+        if self.skip_request {
+            return Ok(Vec::new());
+        }
+
+        let tz = ctx.vars.stmt_ctx().time_zone();
+        self.tz = Arc::clone(&tz);
+        self.metric_schema_range_duration = ctx.vars.fields.metric_schema_range_duration;
+        self.metric_schema_step = ctx.vars.fields.metric_schema_step;
+
+        let (remained, start_time, end_time) = self
+            .helper
+            .extract_time_range(ctx, schema, names, remained, "time", &tz);
+        let (st, et) = self.get_time_range(start_time, end_time);
+        self.start_time = st;
+        self.end_time = et;
+        self.skip_request = self.start_time.after(&self.end_time);
+        if self.skip_request {
+            return Ok(Vec::new());
+        }
+
+        let exclude_cols: HashSet<&str> = ["quantile", "time", "value"].into_iter().collect();
+        let (_label_remained, skip_request, extracted_cols) =
+            self.helper
+                .extract_cols(ctx, schema, names, remained.clone(), &exclude_cols, false);
+        self.skip_request = skip_request;
+        if self.skip_request {
+            return Ok(Vec::new());
+        }
+        self.label_conditions = extracted_cols;
+        // Keep all label conditions in remained (matching Go memtable_predicate_extractor.go:1053).
+        Ok(remained)
+    }
+
+    // glue: Go MetricTableExtractor.ExplainInfo (D10.11 HOLD; memtable_predicate_extractor.go:1079-1093)
+    fn explain_info(&self, pp: &dyn PhysicalPlan) -> String {
+        if self.skip_request {
+            return "skip_request: true".to_owned();
+        }
+        let table_name_l = pp
+            .as_any()
+            .downcast_ref::<crate::core::physical_plans::PhysicalMemTable>()
+            .map(|p| p.table.name.l.as_str())
+            .unwrap_or("");
+        let prom_ql = self.get_metric_table_prom_ql(table_name_l);
+        let start_s = crate::util::misc::format_metric_time(&self.start_time.in_loc(&self.tz));
+        let end_s = crate::util::misc::format_metric_time(&self.end_time.in_loc(&self.tz));
+        let step_s = gotime::duration_string(self.metric_schema_step * gotime::SECOND);
+        format!("PromQL:{prom_ql}, start_time:{start_s}, end_time:{end_s}, step:{step_s}")
+    }
+
+    // glue: M-IFACE
+    fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor> {
+        Box::new(self.clone())
+    }
+
+    // glue: M-IFACE
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// `MetricSummaryTableExtractor` extracts `quantile` and `metrics_name` predicates for
+/// `INFORMATION_SCHEMA.METRICS_SUMMARY` and `METRICS_SUMMARY_BY_LABEL`
+/// (Go `pkg/planner/core/memtable_predicate_extractor.go:1117-1143`).
+#[derive(Clone, Debug, Default)]
+pub struct MetricSummaryTableExtractor {
+    helper: ExtractHelper,
+    /// `SkipRequest` means the `WHERE` clause is always false.
+    pub skip_request: bool,
+    /// Lowercase metric table names to include (`MetricsNames`).
+    pub metrics_names: BTreeSet<String>,
+    /// Sorted quantile values (`Quantiles`).
+    pub quantiles: Vec<f64>,
+}
+
+impl MemTablePredicateExtractor for MetricSummaryTableExtractor {
+    // glue: Go MetricSummaryTableExtractor.Extract (D10.11 HOLD; memtable_predicate_extractor.go:1126-1138)
+    fn extract(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+    ) -> Result<Vec<ExprRef>, Error> {
+        // Match Go memtable_predicate_extractor.go:1131-1132 (`//nolint: ineffassign`):
+        // extract `quantile` without removing it from `remained`, so a `Selection` above
+        // `MemTableScan` still filters out non-quantile metrics (`QUANTILE IS NULL`).
+        let (_quantile_remained, quantile_skip, quantiles) =
+            self.helper
+                .extract_col(ctx, schema, names, predicates.clone(), "quantile", false);
+        let (remained, metrics_name_skip, metrics_names) =
+            self.helper
+                .extract_col(ctx, schema, names, predicates, "metrics_name", true);
+        self.skip_request = quantile_skip || metrics_name_skip;
+        self.quantiles = self.helper.parse_quantiles(&quantiles);
+        self.metrics_names = metrics_names
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        Ok(remained)
+    }
+
+    // glue: Go MetricSummaryTableExtractor.ExplainInfo (D10.11 HOLD; memtable_predicate_extractor.go:1141-1143)
+    fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
+        String::new()
+    }
+
+    // glue: M-IFACE
+    fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor> {
+        Box::new(self.clone())
+    }
+
+    // glue: M-IFACE
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2863,5 +3171,212 @@ mod tests {
         assert!(ex_skip.skip_request);
         assert!(rem_skip.is_empty());
         assert_eq!(ex_skip.explain_info(&dummy_plan), "skip_request: true");
+    }
+
+    #[test]
+    fn metric_and_summary_extractors_handle_timezones_quantiles_labels_and_skip() {
+        use tidb_parser::model::CIStr;
+        use tidb_types::datum::{new_float64_datum, new_string_datum};
+
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        let jst = gotime::fixed_zone("Asia/Tokyo", 9 * 3600);
+        vars.stmt_ctx_mut().set_time_zone(Arc::clone(&jst));
+        vars.fields.metric_schema_range_duration = 60;
+        vars.fields.metric_schema_step = 30;
+        let ctx = PlanCtx::new(
+            &mut vars,
+            tidb_sessionctx::exprstatic::new_expr_context(vec![]),
+        );
+        let bctx = tidb_sessionctx::exprstatic::new_expr_context(vec![]);
+
+        let mk_col = |id: i64, tp: u8| {
+            Arc::new(Column {
+                unique_id: id,
+                ret_type: Arc::new(new_field_type(tp)),
+                ..Column::default()
+            })
+        };
+        let mk_name = |name: &str| {
+            Arc::new(FieldName {
+                col_name: CIStr::new(name),
+                ..FieldName::default()
+            })
+        };
+        let mk_str = |s: &str| -> ExprRef {
+            Arc::new(Expr::Constant(Constant::new(
+                new_string_datum(s.as_bytes().to_vec()),
+                new_field_type(mysql::TypeVarchar),
+            )))
+        };
+        let mk_f64 = |v: f64| -> ExprRef {
+            Arc::new(Expr::Constant(Constant::new(
+                new_float64_datum(v),
+                new_field_type(mysql::TypeDouble),
+            )))
+        };
+
+        let col_time = mk_col(1, mysql::TypeDatetime);
+        let col_inst = mk_col(2, mysql::TypeVarchar);
+        let col_sql_type = mk_col(3, mysql::TypeVarchar);
+        let col_quantile = mk_col(4, mysql::TypeDouble);
+        let col_val = mk_col(5, mysql::TypeDouble);
+        let schema = new_schema(vec![
+            Arc::clone(&col_time),
+            Arc::clone(&col_inst),
+            Arc::clone(&col_sql_type),
+            Arc::clone(&col_quantile),
+            Arc::clone(&col_val),
+        ]);
+        let names = vec![
+            mk_name("time"),
+            mk_name("instance"),
+            mk_name("sql_type"),
+            mk_name("quantile"),
+            mk_name("value"),
+        ];
+
+        let time_expr: ExprRef = Arc::new(Expr::Column((*col_time).clone()));
+        let inst_expr: ExprRef = Arc::new(Expr::Column((*col_inst).clone()));
+        let quantile_expr: ExprRef = Arc::new(Expr::Column((*col_quantile).clone()));
+
+        let p_ge = new_function(
+            bctx.as_ref(),
+            ast::GE,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&time_expr), mk_str("2026-01-01 00:00:00")],
+        )
+        .unwrap();
+        let p_le = new_function(
+            bctx.as_ref(),
+            ast::LE,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&time_expr), mk_str("2026-01-01 00:10:00")],
+        )
+        .unwrap();
+        let p_q = new_function(
+            bctx.as_ref(),
+            ast::In,
+            new_field_type(mysql::TypeTiny),
+            vec![quantile_expr, mk_f64(0.99), mk_f64(0.95)],
+        )
+        .unwrap();
+        let p_inst = new_function(
+            bctx.as_ref(),
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![inst_expr, mk_str("127.0.0.1:10080")],
+        )
+        .unwrap();
+
+        let mut ex = MetricTableExtractor::with_explain_ctx(Arc::clone(&jst), 60, 30);
+        let remained = ex
+            .extract(
+                &ctx,
+                &schema,
+                &names,
+                vec![p_ge, p_le, p_q, Arc::clone(&p_inst)],
+            )
+            .unwrap();
+        assert!(!ex.skip_request);
+        assert_eq!(ex.quantiles, vec![0.95, 0.99]);
+        // Label condition remains in `remained` (Go memtable_predicate_extractor.go:1053).
+        assert_eq!(remained.len(), 1);
+        assert_eq!(
+            ex.label_conditions
+                .get("instance")
+                .map(|s| s.contains("127.0.0.1:10080")),
+            Some(true)
+        );
+        let plan = crate::core::physical_plans::PhysicalMemTable {
+            table: Arc::new(tidb_model::TableInfo {
+                name: CIStr::new("tidb_query_duration"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let explain = ex.explain_info(&plan);
+        assert!(
+            explain
+                .contains("start_time:2026-01-01 00:00:00, end_time:2026-01-01 00:10:00, step:30s"),
+            "{explain}"
+        );
+        assert!(
+            explain.contains("instance=\"127.0.0.1:10080\""),
+            "{explain}"
+        );
+        assert!(
+            explain.contains("0.95") && explain.contains("0.99"),
+            "{explain}"
+        );
+
+        // Inverted time window sets skip_request = true.
+        let p_gt_late = new_function(
+            bctx.as_ref(),
+            ast::GT,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&time_expr), mk_str("2026-01-02 00:00:00")],
+        )
+        .unwrap();
+        let p_lt_early = new_function(
+            bctx.as_ref(),
+            ast::LT,
+            new_field_type(mysql::TypeTiny),
+            vec![time_expr, mk_str("2026-01-01 00:00:00")],
+        )
+        .unwrap();
+        let mut ex_skip = MetricTableExtractor::with_explain_ctx(Arc::clone(&jst), 60, 60);
+        let rem_skip = ex_skip
+            .extract(&ctx, &schema, &names, vec![p_gt_late, p_lt_early])
+            .unwrap();
+        assert!(ex_skip.skip_request);
+        assert!(rem_skip.is_empty());
+        assert_eq!(ex_skip.explain_info(&plan), "skip_request: true");
+
+        // MetricSummaryTableExtractor extracts lowercase metrics_name and sorted quantiles.
+        let col_mname = mk_col(10, mysql::TypeVarchar);
+        let col_mq = mk_col(11, mysql::TypeDouble);
+        let sum_schema = new_schema(vec![Arc::clone(&col_mname), Arc::clone(&col_mq)]);
+        let sum_names = vec![mk_name("metrics_name"), mk_name("quantile")];
+        let p_mname = new_function(
+            bctx.as_ref(),
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![
+                Arc::new(Expr::Column((*col_mname).clone())),
+                mk_str("TiDB_QPS"),
+            ],
+        )
+        .unwrap();
+        let p_mq = new_function(
+            bctx.as_ref(),
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::new(Expr::Column((*col_mq).clone())), mk_f64(0.95)],
+        )
+        .unwrap();
+        let mut sum_ex = MetricSummaryTableExtractor::default();
+        let sum_rem = sum_ex
+            .extract(&ctx, &sum_schema, &sum_names, vec![p_mname, p_mq])
+            .unwrap();
+        assert!(!sum_ex.skip_request);
+        // `quantile` stays in `remained` (matching Go `memtable_predicate_extractor.go:1131-1132`)
+        // so non-quantile metrics (`QUANTILE IS NULL`) are filtered out by Selection.
+        assert_eq!(sum_rem.len(), 1);
+        assert!(sum_ex.metrics_names.contains("tidb_qps"));
+        assert_eq!(sum_ex.quantiles, vec![0.95]);
+        assert_eq!(sum_ex.explain_info(&plan), "");
+
+        // parse_metric_time_in_location parses valid timestamps and rejects invalid ones.
+        let parsed =
+            crate::util::misc::parse_metric_time_in_location("2026-01-01 00:30:00.5", &jst)
+                .unwrap();
+        assert_eq!(
+            crate::util::misc::format_metric_time(&parsed),
+            "2026-01-01 00:30:00.5"
+        );
+        assert!(
+            crate::util::misc::parse_metric_time_in_location("2026-02-30 00:00:00", &jst).is_err()
+        );
+        assert!(crate::util::misc::parse_metric_time_in_location("not-a-time", &jst).is_err());
     }
 }
