@@ -9,8 +9,10 @@
 //! [`tidb_executor::coprocessor::CoprocessorDAGHandler`].
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tidb_base::Error;
+use tidb_base::config::Config;
 use tidb_infoschema::InfoSchemaV2;
 use tidb_infoschema::builder::new_builder;
 use tidb_infoschema::infoschema_v2::new_data;
@@ -57,6 +59,80 @@ pub fn privilege_provider_from_handle(handle: Arc<PrivilegeHandle>) -> Privilege
 // glue: re-export helper for status-port fallback instance_addr
 pub fn format_instance_addr(host: &str, port: u16) -> String {
     tidb_infoschema::cluster::join_host_port(host, u64::from(port))
+}
+
+/// Status-port gRPC transport limits derived from `config.status.grpc_*` (`pkg/server/rpc_server.go:58-72`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RpcServerConfig {
+    /// Server-side HTTP/2 keepalive ping interval (`status.grpc-keepalive-time`, seconds).
+    pub keepalive_time: Duration,
+    /// Server-side HTTP/2 keepalive ping timeout (`status.grpc-keepalive-timeout`, seconds).
+    pub keepalive_timeout: Duration,
+    /// Minimum client ping interval enforced by Go (`keepalive.EnforcementPolicy{MinTime: 5s}`).
+    pub keepalive_min_time: Duration,
+    /// Maximum concurrent HTTP/2 streams (`status.grpc-concurrent-streams`).
+    pub max_concurrent_streams: u32,
+    /// Initial HTTP/2 stream flow-control window size (`status.grpc-initial-window-size`).
+    pub initial_window_size: u32,
+    /// Maximum outbound gRPC message size (`status.grpc-max-send-msg-size`).
+    pub max_send_msg_size: usize,
+    /// Log file path passed to `DiagnosticsServer` (`log.file.filename`).
+    pub log_file: String,
+}
+
+impl RpcServerConfig {
+    /// Extracts status-port gRPC limits from `cfg` matching `NewRPCServer` (`pkg/server/rpc_server.go:58-72`).
+    // glue: map Config::status grpc_* fields to RpcServerConfig
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            keepalive_time: Duration::from_secs(cfg.status.grpc_keep_alive_time as u64),
+            keepalive_timeout: Duration::from_secs(cfg.status.grpc_keep_alive_timeout as u64),
+            keepalive_min_time: Duration::from_secs(5),
+            max_concurrent_streams: u32::try_from(cfg.status.grpc_concurrent_streams)
+                .unwrap_or(u32::MAX),
+            initial_window_size: u32::try_from(cfg.status.grpc_initial_window_size.max(0))
+                .unwrap_or(u32::MAX),
+            max_send_msg_size: usize::try_from(cfg.status.grpc_max_send_msg_size.max(0))
+                .unwrap_or(usize::MAX),
+            log_file: cfg.log.file.file_log_config.filename.clone(),
+        }
+    }
+}
+
+/// Bundled status-port gRPC server descriptor created by [`new_rpc_server`] (`pkg/server/rpc_server.go:50-82`).
+///
+/// Mirrors Go's `NewRPCServer`, which configures the 5 `status.grpc_*` limits and registers
+/// `diagnosticspb.Diagnostics`, `tikvpb.Tikv`, and `tipb.TopSQLPubSub` on the shared status-port
+/// HTTP/2 listener (`crates/poc/server/src/status.rs` + `rpc.rs`).
+pub struct RpcServer {
+    pub config: RpcServerConfig,
+    pub diagnostics: crate::diagnostics::DiagnosticsServer,
+    pub coprocessor: Option<Arc<CoprocessorServer>>,
+    pub session_mgr: Option<Arc<dyn SessionManager>>,
+    pub registered_services: [&'static str; 3],
+}
+
+/// `NewRPCServer` (`pkg/server/rpc_server.go:50-82`): configures status-port gRPC limits and
+/// registers the Diagnostics, TiKV Coprocessor, and TopSQL PubSub services.
+// go: NewRPCServer L2 (builds RpcServerConfig from status.grpc_* and registers Diagnostics, Tikv, and TopSQLPubSub; HTTP/2 transport runs in poc-server)
+pub fn new_rpc_server(
+    cfg: &Config,
+    coprocessor: Option<Arc<CoprocessorServer>>,
+    session_mgr: Option<Arc<dyn SessionManager>>,
+) -> RpcServer {
+    let config = RpcServerConfig::from_config(cfg);
+    let diagnostics = crate::diagnostics::DiagnosticsServer::new(config.log_file.clone());
+    RpcServer {
+        config,
+        diagnostics,
+        coprocessor,
+        session_mgr,
+        registered_services: [
+            "diagnosticspb.Diagnostics",
+            "tikvpb.Tikv",
+            "tipb.TopSQLPubSub",
+        ],
+    }
 }
 
 /// Server-side `kv.TiDB` Coprocessor DAG RPC handler (`pkg/server/rpc_server.go:196-250`).
@@ -490,6 +566,34 @@ mod tests {
             resp_ok.other_error.is_empty(),
             "root should succeed on CLUSTER_DEADLOCKS, got: {}",
             resp_ok.other_error
+        );
+    }
+
+    #[test]
+    fn new_rpc_server_maps_status_grpc_config_and_registers_services() {
+        let mut cfg = Config::default();
+        cfg.status.grpc_keep_alive_time = 15;
+        cfg.status.grpc_keep_alive_timeout = 4;
+        cfg.status.grpc_concurrent_streams = 2048;
+        cfg.status.grpc_initial_window_size = 4 * 1024 * 1024;
+        cfg.status.grpc_max_send_msg_size = 64 * 1024 * 1024;
+        cfg.log.file.file_log_config.filename = "/tmp/tidb-test.log".to_owned();
+
+        let rpc = new_rpc_server(&cfg, None, None);
+        assert_eq!(rpc.config.keepalive_time, Duration::from_secs(15));
+        assert_eq!(rpc.config.keepalive_timeout, Duration::from_secs(4));
+        assert_eq!(rpc.config.keepalive_min_time, Duration::from_secs(5));
+        assert_eq!(rpc.config.max_concurrent_streams, 2048);
+        assert_eq!(rpc.config.initial_window_size, 4 * 1024 * 1024);
+        assert_eq!(rpc.config.max_send_msg_size, 64 * 1024 * 1024);
+        assert_eq!(rpc.config.log_file, "/tmp/tidb-test.log");
+        assert_eq!(
+            rpc.registered_services,
+            [
+                "diagnosticspb.Diagnostics",
+                "tikvpb.Tikv",
+                "tipb.TopSQLPubSub",
+            ]
         );
     }
 }

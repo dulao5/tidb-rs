@@ -41,6 +41,7 @@ use hyper::header::HeaderValue;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioExecutor;
 use hyper_util::rt::TokioIo;
+use hyper_util::rt::TokioTimer;
 use hyper_util::server::conn::auto;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -165,11 +166,62 @@ impl StatusInfo {
                 forward_get: Some(forward_get),
             },
             route_trace: Some(route_trace),
+            heap_profiler: build_heap_profiler(),
             max_procs_override: None,
             storage: self.coprocessor.as_ref().map(|c| c.store()),
             info_schema_fn: self.coprocessor.as_ref().map(|c| c.info_schema_provider()),
         }
     }
+}
+
+/// Builds the `/debug/pprof/heap` jemalloc profiler callback (`D03.2` S4a).
+///
+/// Never panics and never auto-activates jemalloc profiling: respects both build-time
+/// (`--no-default-features`) and runtime (`_RJEM_MALLOC_CONF=prof:false` / `prof_active:false`)
+/// kill switches by returning `501 Not Implemented` outcomes.
+#[cfg(all(feature = "heap-prof", target_os = "linux"))]
+fn build_heap_profiler() -> Option<tidb_server::http_status::HeapProfilerFn> {
+    Some(Arc::new(|| {
+        Box::pin(async {
+            let Some(ctl) = jemalloc_pprof::PROF_CTL.as_ref() else {
+                return tidb_server::http_status::HeapProfileOutcome::DisabledAtRuntime;
+            };
+            match tokio::task::spawn_blocking(move || {
+                let mut prof_ctl = ctl.blocking_lock();
+                if !prof_ctl.activated() {
+                    return tidb_server::http_status::HeapProfileOutcome::InactiveAtRuntime;
+                }
+                let dump_res = prof_ctl.dump_pprof();
+                drop(prof_ctl);
+                tidb_server::http_status::pprof_http::clear_symbol_cache_if_cpu_idle();
+                match dump_res {
+                    Ok(bytes) => {
+                        match tidb_server::http_status::pprof_http::strip_heap_allocator_frames(
+                            &bytes,
+                        ) {
+                            Ok(cleaned) => {
+                                tidb_server::http_status::HeapProfileOutcome::Ok(cleaned)
+                            }
+                            Err(err) => tidb_server::http_status::HeapProfileOutcome::Error(err),
+                        }
+                    }
+                    Err(err) => {
+                        tidb_server::http_status::HeapProfileOutcome::Error(err.to_string())
+                    }
+                }
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => tidb_server::http_status::HeapProfileOutcome::Error(err.to_string()),
+            }
+        })
+    }))
+}
+
+#[cfg(not(all(feature = "heap-prof", target_os = "linux")))]
+fn build_heap_profiler() -> Option<tidb_server::http_status::HeapProfilerFn> {
+    None
 }
 
 impl std::fmt::Debug for StatusInfo {
@@ -828,7 +880,27 @@ where
             Ok::<_, Infallible>(resp)
         }
     });
-    if let Err(e) = auto::Builder::new(TokioExecutor::new())
+    let rpc_cfg = tidb_server::coprocessor::RpcServerConfig::from_config(
+        &tidb_base::config::get_global_config(),
+    );
+    let mut builder = auto::Builder::new(TokioExecutor::new());
+    {
+        let mut h2 = builder.http2();
+        h2.timer(TokioTimer::new());
+        if rpc_cfg.max_concurrent_streams > 0 {
+            h2.max_concurrent_streams(rpc_cfg.max_concurrent_streams);
+        }
+        if rpc_cfg.initial_window_size > 0 {
+            h2.initial_stream_window_size(rpc_cfg.initial_window_size);
+        }
+        if !rpc_cfg.keepalive_time.is_zero() {
+            h2.keep_alive_interval(Some(rpc_cfg.keepalive_time));
+        }
+        if !rpc_cfg.keepalive_timeout.is_zero() {
+            h2.keep_alive_timeout(rpc_cfg.keepalive_timeout);
+        }
+    }
+    if let Err(e) = builder
         .serve_connection(TokioIo::new(stream), service)
         .await
     {
@@ -3317,20 +3389,25 @@ pub(crate) mod tests {
         );
         assert_eq!(body.as_bytes(), local_zip);
 
-        // 2. Empty filename / encoded path separators on canonical paths -> 400 Bad Request;
-        //    non-canonical `..` paths -> 301 Moved Permanently (matching Go ServeMux / gorilla/mux).
-        for bad in [
+        // 2. Multi-segment / empty / encoded-slash paths under `/optimize_trace/dump/` fall through
+        //    to 404 (matching Go gorilla/mux `{filename}` single-segment route); encoded backslash
+        //    is rejected with 400 Bad Request; non-canonical `..` paths -> 301 Moved Permanently.
+        for unmatched in [
             "/optimize_trace/dump/",
             "/optimize_trace/dump/a/b.zip",
             "/optimize_trace/dump/a%2fb.zip",
-            "/optimize_trace/dump/a%5cb.zip",
         ] {
-            let resp = get(addr_a, bad).await;
+            let resp = get(addr_a, unmatched).await;
             assert!(
-                resp.starts_with("HTTP/1.1 400 Bad Request"),
-                "{bad}: {resp}"
+                resp.starts_with("HTTP/1.1 404 Not Found"),
+                "{unmatched}: {resp}"
             );
         }
+        let backslash_resp = get(addr_a, "/optimize_trace/dump/a%5cb.zip").await;
+        assert!(
+            backslash_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "/optimize_trace/dump/a%5cb.zip: {backslash_resp}"
+        );
         for (non_canon, want_loc) in [
             ("/optimize_trace/dump/..", "location: /optimize_trace\r\n"),
             (

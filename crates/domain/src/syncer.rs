@@ -339,6 +339,8 @@ pub struct EtcdSchemaSyncer {
     rt_handle: Option<tokio::runtime::Handle>,
     rewatch_retry_interval: Duration,
     session_retry_interval: Duration,
+    /// Optional per-instance MDL flag override; `None` reads process-global [`EnableMDL`].
+    mdl_flag: Option<Arc<AtomicBool>>,
 }
 
 /// `NewEtcdSyncer` creates a node-side [`EtcdSchemaSyncer`].
@@ -360,6 +362,7 @@ pub fn new_etcd_syncer(etcd: Arc<dyn EtcdBackend>, ddl_id: impl Into<String>) ->
         rt_handle: None,
         rewatch_retry_interval: DEFAULT_REWATCH_RETRY_INTERVAL,
         session_retry_interval: NEW_SESSION_RETRY_INTERVAL,
+        mdl_flag: None,
     }
 }
 
@@ -370,6 +373,21 @@ impl EtcdSchemaSyncer {
     pub fn with_runtime_handle(mut self, handle: tokio::runtime::Handle) -> Self {
         self.rt_handle = Some(handle);
         self
+    }
+
+    /// Injects an explicit MDL toggle flag instead of reading process-global [`EnableMDL`].
+    // glue: per-instance EnableMDL override for test isolation
+    pub fn with_mdl_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.mdl_flag = Some(flag);
+        self
+    }
+
+    // glue: read injected MDL flag or fall back to process-global EnableMDL
+    fn is_mdl_enabled(&self) -> bool {
+        match &self.mdl_flag {
+            Some(flag) => flag.load(Ordering::SeqCst),
+            None => EnableMDL.load(Ordering::SeqCst),
+        }
     }
 
     /// Registers a callback invoked on every `/tidb/ddl/global_schema_version` watch event,
@@ -566,7 +584,7 @@ impl EtcdSchemaSyncer {
         let start_time = Instant::now();
         let ver = version.to_string();
         let mut closed_rx = self.closed_tx.subscribe();
-        let res = if EnableMDL.load(Ordering::SeqCst) {
+        let res = if self.is_mdl_enabled() {
             let path = format!("{DDLAllSchemaVersionsByJob}/{job_id}/{}", self.ddl_id);
             put_kv_to_etcd_mono(
                 self.etcd.as_ref(),
@@ -822,19 +840,6 @@ mod tests {
     use crate::TEST_GLOBAL_LOCK;
     use crate::infosync::EtcdKv;
 
-    struct EnableMdlGuard(bool);
-    impl EnableMdlGuard {
-        fn set(val: bool) -> Self {
-            let prev = EnableMDL.swap(val, Ordering::SeqCst);
-            Self(prev)
-        }
-    }
-    impl Drop for EnableMdlGuard {
-        fn drop(&mut self) {
-            EnableMDL.store(self.0, Ordering::SeqCst);
-        }
-    }
-
     #[derive(Default)]
     struct MockSyncerEtcdState {
         kvs: BTreeMap<String, (Vec<u8>, Option<i64>)>,
@@ -1053,9 +1058,9 @@ mod tests {
     #[tokio::test]
     async fn init_skips_global_version_write_and_writes_self_version_even_with_mdl() {
         let _lock = TEST_GLOBAL_LOCK.lock().await;
-        let _mdl = EnableMdlGuard::set(true);
         let etcd = MockSyncerEtcd::new();
-        let syncer = new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, "node-1");
+        let syncer = new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, "node-1")
+            .with_mdl_flag(Arc::new(AtomicBool::new(true)));
 
         let init_before = tidb_metrics::deploy_syncer_sample_count(tidb_metrics::SYNCER_INIT, true);
         syncer.init().await.unwrap();
@@ -1085,9 +1090,9 @@ mod tests {
     #[tokio::test]
     async fn restart_creates_new_90s_session_and_unconditionally_writes_self_path() {
         let _lock = TEST_GLOBAL_LOCK.lock().await;
-        let _mdl = EnableMdlGuard::set(true);
         let etcd = MockSyncerEtcd::new();
-        let syncer = new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, "node-2");
+        let syncer = new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, "node-2")
+            .with_mdl_flag(Arc::new(AtomicBool::new(true)));
         syncer.init().await.unwrap();
         let old_lease = syncer.lease_id().unwrap();
 
@@ -1123,13 +1128,15 @@ mod tests {
     async fn update_self_version_routes_by_enable_mdl_and_observes_metrics() {
         let _lock = TEST_GLOBAL_LOCK.lock().await;
         let etcd = MockSyncerEtcd::new();
-        let syncer = new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, "node-3");
+        let mdl_flag = Arc::new(AtomicBool::new(true));
+        let syncer = new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, "node-3")
+            .with_mdl_flag(Arc::clone(&mdl_flag));
         syncer.init().await.unwrap();
         let lease_id = syncer.lease_id().unwrap();
 
-        // EnableMDL = true -> CAS put to /tidb/ddl/all_schema_by_job_versions/<job>/<ddl_id>, no lease.
+        // MDL enabled -> CAS put to /tidb/ddl/all_schema_by_job_versions/<job>/<ddl_id>, no lease.
         {
-            let _mdl = EnableMdlGuard::set(true);
+            mdl_flag.store(true, Ordering::SeqCst);
             etcd.state.lock().fail_mono_cas_remaining = 1; // Exercise retry once before succeeding.
             let ok_before = tidb_metrics::update_self_version_sample_count(true);
             syncer.update_self_version(42, 17).await.unwrap();
@@ -1144,9 +1151,9 @@ mod tests {
             );
         }
 
-        // EnableMDL = false -> plain put to /tidb/ddl/all_schema_versions/<ddl_id> with lease.
+        // MDL disabled -> plain put to /tidb/ddl/all_schema_versions/<ddl_id> with lease.
         {
-            let _mdl = EnableMdlGuard::set(false);
+            mdl_flag.store(false, Ordering::SeqCst);
             let ok_before = tidb_metrics::update_self_version_sample_count(true);
             syncer.update_self_version(0, 18).await.unwrap();
             assert_eq!(
@@ -1165,9 +1172,9 @@ mod tests {
     #[tokio::test]
     async fn remove_self_version_path_deletes_key_only_and_close_revokes_lease() {
         let _lock = TEST_GLOBAL_LOCK.lock().await;
-        let _mdl = EnableMdlGuard::set(false);
         let etcd = MockSyncerEtcd::new();
-        let syncer = new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, "node-4");
+        let syncer = new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, "node-4")
+            .with_mdl_flag(Arc::new(AtomicBool::new(false)));
         syncer.init().await.unwrap();
         let lease_id = syncer.lease_id().unwrap();
 
@@ -1196,9 +1203,9 @@ mod tests {
     #[tokio::test]
     async fn restart_and_mdl_off_update_retry_past_three_transient_failures() {
         let _lock = TEST_GLOBAL_LOCK.lock().await;
-        let _mdl = EnableMdlGuard::set(false);
         let etcd = MockSyncerEtcd::new();
         let syncer = new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, "node-retry")
+            .with_mdl_flag(Arc::new(AtomicBool::new(false)))
             .with_session_retry_interval(Duration::from_millis(5));
         syncer.init().await.unwrap();
 
@@ -1341,5 +1348,41 @@ mod tests {
         );
 
         syncer.close().await;
+    }
+
+    #[tokio::test]
+    async fn injected_mdl_flag_is_isolated_from_process_global_enable_mdl() {
+        let _lock = TEST_GLOBAL_LOCK.lock().await;
+        let _global_mdl = crate::EnableMdlGuard::set(true);
+
+        let etcd = MockSyncerEtcd::new();
+        let syncer = new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, "node-iso")
+            .with_mdl_flag(Arc::new(AtomicBool::new(false)));
+        syncer.init().await.unwrap();
+        let lease_id = syncer.lease_id().unwrap();
+
+        // Global EnableMDL is true, but the injected flag is false -> writes plain leased key.
+        syncer.update_self_version(77, 12).await.unwrap();
+        assert_eq!(
+            etcd.get_kv("/tidb/ddl/all_schema_versions/node-iso"),
+            Some(("12".to_owned(), Some(lease_id)))
+        );
+        assert_eq!(
+            etcd.get_kv("/tidb/ddl/all_schema_by_job_versions/77/node-iso"),
+            None
+        );
+
+        // Without an injected flag, syncer falls back to process-global EnableMDL (true here).
+        let default_syncer =
+            new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, "node-global");
+        default_syncer.init().await.unwrap();
+        default_syncer.update_self_version(77, 13).await.unwrap();
+        assert_eq!(
+            etcd.get_kv("/tidb/ddl/all_schema_by_job_versions/77/node-global"),
+            Some(("13".to_owned(), None))
+        );
+
+        syncer.close().await;
+        default_syncer.close().await;
     }
 }
