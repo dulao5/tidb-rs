@@ -367,6 +367,7 @@ impl Server {
         Self::check_unsupported_server_config(&cfg)?;
         init();
         crate::metrics::init();
+        tidb_session::metrics::init();
         crate::conn::init();
 
         let token_limit = if cfg.token_limit == 0 {
@@ -558,6 +559,7 @@ impl Server {
         Self::check_unsupported_server_config(&cfg)?;
         init();
         crate::metrics::init();
+        tidb_session::metrics::init();
         crate::conn::init();
         let mut cap = DEFAULT_CAPABILITY;
         if tls_config.is_some() {
