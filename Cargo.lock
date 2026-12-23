@@ -4472,6 +4472,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "etcd-client",
+ "flate2",
  "futures",
  "http-body-util",
  "hyper",
@@ -4994,6 +4995,7 @@ dependencies = [
  "tidb-sessionctx",
  "tidb-sessiontxn",
  "tidb-statistics",
+ "tidb-store",
  "tidb-tablecodec",
  "tidb-types",
  "tikv-client",
@@ -5104,6 +5106,7 @@ version = "0.0.0"
 dependencies = [
  "arc-swap 1.9.3",
  "async-trait",
+ "flate2",
  "futures",
  "proptest",
  "protobuf",

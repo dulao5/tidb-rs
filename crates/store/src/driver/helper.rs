@@ -1309,15 +1309,14 @@ pub fn new_frame_item_from_region_key(key: &[u8]) -> Result<FrameItem, Error> {
                     if handle.is_int() {
                         frame.record_id = handle.int_value();
                     } else {
+                        let data = handle.data()?;
                         frame.index_name = "PRIMARY".to_owned();
-                        // Note: currently stores raw encoded column bytes rather than Go's decoded
-                        // datum strings; neither TIDB_HOT_REGIONS nor TIDB_HOT_REGIONS_HISTORY
-                        // surfaces `index_values`. Decode via datum codec before any table exposes it.
-                        for col_idx in 0..handle.num_cols() {
-                            let col_bytes = handle.encoded_col(col_idx);
+                        frame.index_values = Vec::with_capacity(data.len());
+                        for datum in data {
+                            let s = datum.to_string()?;
                             frame
                                 .index_values
-                                .push(String::from_utf8_lossy(&col_bytes).into_owned());
+                                .push(String::from_utf8_lossy(&s).into_owned());
                         }
                     }
                     None
@@ -4006,5 +4005,30 @@ mod tests {
         let null_map: PdAffinityGroupsResponse =
             serde_json::from_str(r#"{"affinity_groups":null}"#).unwrap();
         assert!(null_map.affinity_groups.is_empty());
+    }
+
+    #[test]
+    fn new_frame_item_from_region_key_decodes_common_handle_index_values() {
+        use tidb_codec::codec::encode_key;
+        use tidb_kv::key::{Handle, new_common_handle};
+        use tidb_tablecodec::tablecodec::encode_record_key;
+        use tidb_types::datum::{new_int_datum, new_string_datum};
+
+        let mut encoded = Vec::new();
+        encode_key(
+            &tidb_base::gostd::time::utc(),
+            &mut encoded,
+            &[new_string_datum(b"hello"), new_int_datum(42)],
+        )
+        .unwrap();
+        let ch = Handle::Common(Arc::new(new_common_handle(encoded).unwrap()));
+        let rec_prefix = gen_table_record_prefix(123);
+        let rec_key = encode_record_key(&rec_prefix.0, &ch);
+
+        let frame = new_frame_item_from_region_key(&rec_key.0).unwrap();
+        assert!(frame.is_record);
+        assert_eq!(frame.table_id, 123);
+        assert_eq!(frame.index_name, "PRIMARY");
+        assert_eq!(frame.index_values, vec!["hello", "42"]);
     }
 }
