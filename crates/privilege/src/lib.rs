@@ -28,7 +28,8 @@ pub use cache::{
 };
 pub use privileges::{
     ErrAccessDenied, ErrAccountHasBeenLocked, ErrMustChangePasswordLogin, ErrNonexistingGrant,
-    UserPrivileges, VerificationInfo,
+    UserPrivileges, VerificationInfo, get_dynamic_privileges, register_dynamic_privilege,
+    remove_dynamic_privilege,
 };
 pub use session_token::{
     ErrCannotMigrateSession, GLOBAL_SESSION_TOKEN_CERT, LOAD_CERT_INTERVAL, OLD_CERT_VALID_TIME,
@@ -125,6 +126,37 @@ pub trait PrivilegeManager: Send + Sync {
     // glue: interface method Manager.FindEdge
     fn find_edge(&self, _role: &RoleIdentity, _user: &UserIdentity) -> bool {
         false
+    }
+
+    /// ActiveRoles validates `role_list` against the authenticated user's direct role edges and
+    /// updates `active_roles` on success, returning `(false, role.to_string())` on the first
+    /// ungranted role (`privilege.Manager.ActiveRoles`).
+    // glue: interface method Manager.ActiveRoles
+    fn active_roles(
+        &self,
+        active_roles: &mut Vec<RoleIdentity>,
+        role_list: Vec<RoleIdentity>,
+    ) -> (bool, String) {
+        *active_roles = role_list;
+        (true, String::new())
+    }
+
+    /// GetAllRoles returns all roles directly granted to `(user, host)` (`Manager.GetAllRoles`).
+    // glue: interface method Manager.GetAllRoles
+    fn get_all_roles(&self, _user: &str, _host: &str) -> Vec<RoleIdentity> {
+        Vec::new()
+    }
+
+    /// GetDefaultRoles returns all default roles configured for `(user, host)` (`Manager.GetDefaultRoles`).
+    // glue: interface method Manager.GetDefaultRoles
+    fn get_default_roles(&self, _user: &str, _host: &str) -> Vec<RoleIdentity> {
+        Vec::new()
+    }
+
+    /// IsDynamicPrivilege returns true if `priv_name` is a registered dynamic privilege.
+    // glue: interface method Manager.IsDynamicPrivilege
+    fn is_dynamic_privilege(&self, priv_name: &str) -> bool {
+        privileges::is_registered_dynamic_privilege(priv_name)
     }
 
     /// UserPrivilegesTable returns rows for `INFORMATION_SCHEMA.USER_PRIVILEGES`.

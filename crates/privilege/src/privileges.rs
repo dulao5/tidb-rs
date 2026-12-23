@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use tidb_base::dbterror::ClassPrivilege;
 use tidb_base::gostd::time as gotime;
@@ -432,6 +432,56 @@ impl UserPrivileges {
             return Ok(record.auth_plugin.clone());
         }
         Err(errors::new("Failed to get plugin for user"))
+    }
+
+    /// Gets the authentication plugin for `(user, host)` (`UserPrivileges.GetAuthPlugin`).
+    // go: UserPrivileges.GetAuthPlugin L1
+    pub fn get_auth_plugin(&self, user: &str, host: &str) -> Result<String, Error> {
+        if self.skip_with_grant {
+            return Ok(mysql::AuthNativePassword.to_owned());
+        }
+        let mysql_priv = self.handle.get();
+        let Some(record) = mysql_priv.connection_verification(user, host) else {
+            return Err(errors::new("Failed to get user record"));
+        };
+        if !self.is_valid_hash(record) {
+            return Err(errors::new("Failed to get plugin for user"));
+        }
+        Ok(record.auth_plugin.clone())
+    }
+
+    /// Gets the encoded authentication string for `(user, host)` (`UserPrivileges.GetEncodedPassword`).
+    // go: UserPrivileges.GetEncodedPassword L1
+    pub fn get_encoded_password(&self, user: &str, host: &str) -> String {
+        if self.skip_with_grant {
+            return String::new();
+        }
+        let mysql_priv = self.handle.get();
+        let Some(record) = mysql_priv.connection_verification(user, host) else {
+            tidb_base::log_error!(
+                "get user privilege record fail",
+                "user" => user,
+                "host" => host,
+            );
+            return String::new();
+        };
+        if self.is_valid_hash(record) {
+            return record.auth_string.clone();
+        }
+        String::new()
+    }
+
+    /// Matches a user assigned `resource_group_name` in `mysql.user` (`UserPrivileges.MatchUserResourceGroupName`).
+    // go: UserPrivileges.MatchUserResourceGroupName L2 (scans cached mysql.user UserRecord.resource_group instead of RestrictedSQLExecutor)
+    pub fn match_user_resource_group_name(&self, resource_group_name: &str) -> (String, bool) {
+        match self
+            .handle
+            .get()
+            .match_user_resource_group_name(resource_group_name)
+        {
+            Some(user) => (user, true),
+            None => (String::new(), false),
+        }
     }
 
     /// Checks whether `record.auth_string` has a valid length for `record.auth_plugin`.
@@ -1057,6 +1107,53 @@ impl UserPrivileges {
         true
     }
 
+    /// ActiveRoles validates every role in `role_list` against `(self.user, self.host)` and
+    /// updates `active_roles` on success (`UserPrivileges.ActiveRoles`).
+    // go: UserPrivileges.ActiveRoles L2 (updates SessionVars.active_roles slice directly instead of taking sessionctx.Context)
+    pub fn active_roles(
+        &self,
+        active_roles: &mut Vec<RoleIdentity>,
+        role_list: Vec<RoleIdentity>,
+    ) -> (bool, String) {
+        if self.skip_with_grant {
+            return (true, String::new());
+        }
+        let mysql_priv = self.handle.get();
+        for r in &role_list {
+            if !mysql_priv.find_role(&self.user, &self.host, r) {
+                let role_str = r.to_string();
+                tidb_base::log_error!("find role failed", "role" => role_str.as_str());
+                return (false, role_str);
+            }
+        }
+        *active_roles = role_list;
+        (true, String::new())
+    }
+
+    /// GetDefaultRoles returns all default roles for `(user, host)` (`UserPrivileges.GetDefaultRoles`).
+    // go: UserPrivileges.GetDefaultRoles L1
+    pub fn get_default_roles(&self, user: &str, host: &str) -> Vec<RoleIdentity> {
+        if self.skip_with_grant {
+            return Vec::new();
+        }
+        self.handle.get().get_default_roles(user, host)
+    }
+
+    /// GetAllRoles returns all roles directly granted to `(user, host)` (`UserPrivileges.GetAllRoles`).
+    // go: UserPrivileges.GetAllRoles L1
+    pub fn get_all_roles(&self, user: &str, host: &str) -> Vec<RoleIdentity> {
+        if self.skip_with_grant {
+            return Vec::new();
+        }
+        self.handle.get().get_all_roles(user, host)
+    }
+
+    /// IsDynamicPrivilege returns true if `priv_name` is built-in or registered (`UserPrivileges.IsDynamicPrivilege`).
+    // go: UserPrivileges.IsDynamicPrivilege L1
+    pub fn is_dynamic_privilege(&self, priv_name: &str) -> bool {
+        is_registered_dynamic_privilege(priv_name)
+    }
+
     /// UserPrivilegesTable builds rows for `INFORMATION_SCHEMA.USER_PRIVILEGES`.
     // go: UserPrivileges.UserPrivilegesTable L1
     pub fn user_privileges_table(
@@ -1346,6 +1443,30 @@ impl PrivilegeManager for UserPrivileges {
         UserPrivileges::find_edge(self, role, user)
     }
 
+    // glue: delegates PrivilegeManager::active_roles to UserPrivileges::active_roles
+    fn active_roles(
+        &self,
+        active_roles: &mut Vec<RoleIdentity>,
+        role_list: Vec<RoleIdentity>,
+    ) -> (bool, String) {
+        UserPrivileges::active_roles(self, active_roles, role_list)
+    }
+
+    // glue: delegates PrivilegeManager::get_all_roles to UserPrivileges::get_all_roles
+    fn get_all_roles(&self, user: &str, host: &str) -> Vec<RoleIdentity> {
+        UserPrivileges::get_all_roles(self, user, host)
+    }
+
+    // glue: delegates PrivilegeManager::get_default_roles to UserPrivileges::get_default_roles
+    fn get_default_roles(&self, user: &str, host: &str) -> Vec<RoleIdentity> {
+        UserPrivileges::get_default_roles(self, user, host)
+    }
+
+    // glue: delegates PrivilegeManager::is_dynamic_privilege to UserPrivileges::is_dynamic_privilege
+    fn is_dynamic_privilege(&self, priv_name: &str) -> bool {
+        UserPrivileges::is_dynamic_privilege(self, priv_name)
+    }
+
     // glue: delegates PrivilegeManager::user_privileges_table
     fn user_privileges_table(
         &self,
@@ -1415,7 +1536,7 @@ impl PrivilegeManager for UserPrivileges {
 }
 
 /// Built-in dynamic privileges registered by Go TiDB v8.5.8 (`pkg/privilege/privileges/privileges.go:55-72`).
-const DYNAMIC_PRIVS: &[&str] = &[
+const BUILTIN_DYNAMIC_PRIVS: &[&str] = &[
     "BACKUP_ADMIN",
     "RESTORE_ADMIN",
     "SYSTEM_USER",
@@ -1434,11 +1555,62 @@ const DYNAMIC_PRIVS: &[&str] = &[
     "RESOURCE_GROUP_USER",
 ];
 
+// go: init L2 (extension package is X per #448; initializes the dynamic privilege registry)
+fn init_dynamic_privileges() -> RwLock<Vec<String>> {
+    RwLock::new(
+        BUILTIN_DYNAMIC_PRIVS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+    )
+}
+
+static DYNAMIC_PRIVS: LazyLock<RwLock<Vec<String>>> = LazyLock::new(init_dynamic_privileges);
+
+/// Helper backing [`UserPrivileges::is_dynamic_privilege`] and the default [`PrivilegeManager`] impl.
+// glue: shared lookup over DYNAMIC_PRIVS registry
+pub(crate) fn is_registered_dynamic_privilege(priv_name: &str) -> bool {
+    let upper = priv_name.to_uppercase();
+    let guard = DYNAMIC_PRIVS.read().unwrap_or_else(|e| e.into_inner());
+    guard.iter().any(|p| p == &upper)
+}
+
+/// RegisterDynamicPrivilege adds a dynamic privilege name to the global registry.
+// go: RegisterDynamicPrivilege L1
+pub fn register_dynamic_privilege(priv_name: &str) -> Result<(), Error> {
+    if priv_name.is_empty() {
+        return Err(errors::new("privilege name should not be empty"));
+    }
+    let upper = priv_name.to_uppercase();
+    if upper.len() > 32 {
+        return Err(errors::new("privilege name is longer than 32 characters"));
+    }
+    let mut guard = DYNAMIC_PRIVS.write().unwrap_or_else(|e| e.into_inner());
+    if guard.iter().any(|p| p == &upper) {
+        return Err(errors::new("privilege is already registered"));
+    }
+    guard.push(upper);
+    Ok(())
+}
+
 /// GetDynamicPrivileges returns the list of registered DYNAMIC privileges
 /// for use in meta data commands (i.e. SHOW PRIVILEGES).
-// go: GetDynamicPrivileges L2 (returns static built-in dynamicPrivs; extension plugins are not supported)
-pub fn get_dynamic_privileges() -> Vec<&'static str> {
-    DYNAMIC_PRIVS.to_vec()
+// go: GetDynamicPrivileges L1
+pub fn get_dynamic_privileges() -> Vec<String> {
+    let guard = DYNAMIC_PRIVS.read().unwrap_or_else(|e| e.into_inner());
+    guard.clone()
+}
+
+/// RemoveDynamicPrivilege removes a dynamic privilege from the global registry (used in tests).
+// go: RemoveDynamicPrivilege L1
+pub fn remove_dynamic_privilege(priv_name: &str) -> bool {
+    let upper = priv_name.to_uppercase();
+    let mut guard = DYNAMIC_PRIVS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(idx) = guard.iter().position(|p| p == &upper) {
+        guard.remove(idx);
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -2269,5 +2441,122 @@ mod tests {
         assert!(all_grants.contains(
             &"GRANT SELECT(`col_all`), INSERT(`col_all`), UPDATE(`col_all`), REFERENCES(`col_all`) ON `d_all`.`t_all` TO 'u_all'@'%'".to_owned()
         ));
+    }
+
+    #[test]
+    fn set_role_helpers_and_account_accessors_match_go() {
+        let mut mp = MySQLPrivilege::new();
+        let valid_native_hash = format!("*{}", "A".repeat(40));
+        mp.add_user(
+            UserRecord::new("%", "alice", PrivilegeType(0))
+                .with_auth_plugin(mysql::AuthNativePassword)
+                .with_auth_string(valid_native_hash.clone())
+                .with_resource_group("rg_analytics"),
+        );
+        mp.add_user(
+            UserRecord::new("%", "badhash", PrivilegeType(0))
+                .with_auth_plugin(mysql::AuthNativePassword)
+                .with_auth_string("short"),
+        );
+        mp.add_user(UserRecord::new("%", "r_a", PrivilegeType(0)));
+        mp.add_user(UserRecord::new("%", "r_b", PrivilegeType(0)));
+        mp.add_user(UserRecord::new("%", "r_sub", PrivilegeType(0)));
+        mp.add_role_edge("r_a", "%", "alice", "%");
+        mp.add_role_edge("r_b", "%", "alice", "%");
+        mp.add_role_edge("r_sub", "%", "r_a", "%");
+        mp.add_default_role("alice", "%", "r_a", "%");
+        mp.sort_all();
+
+        let handle = Arc::new(Handle::new(mp));
+        let up = UserPrivileges::new("alice", "%", Arc::clone(&handle));
+
+        let rid = |u: &str, h: &str| RoleIdentity {
+            username: u.to_owned(),
+            hostname: h.to_owned(),
+        };
+
+        // get_all_roles returns direct edges only, deterministically sorted.
+        assert_eq!(
+            up.get_all_roles("alice", "%"),
+            vec![rid("r_a", "%"), rid("r_b", "%")]
+        );
+        assert!(up.get_all_roles("nobody", "%").is_empty());
+
+        // get_default_roles returns configured defaults.
+        assert_eq!(up.get_default_roles("alice", "%"), vec![rid("r_a", "%")]);
+
+        // active_roles validates direct edges and leaves active_roles untouched on error.
+        let mut active = vec![rid("r_a", "%")];
+        assert_eq!(
+            up.active_roles(&mut active, vec![rid("r_a", "%"), rid("r_b", "%")]),
+            (true, String::new())
+        );
+        assert_eq!(active, vec![rid("r_a", "%"), rid("r_b", "%")]);
+
+        // Transitive-only role `r_sub` is rejected without clobbering `active`.
+        assert_eq!(
+            up.active_roles(&mut active, vec![rid("r_sub", "%")]),
+            (false, "`r_sub`@`%`".to_owned())
+        );
+        assert_eq!(active, vec![rid("r_a", "%"), rid("r_b", "%")]);
+
+        // Empty list (`SET ROLE NONE`) succeeds.
+        assert_eq!(up.active_roles(&mut active, vec![]), (true, String::new()));
+        assert!(active.is_empty());
+
+        // get_auth_plugin & get_encoded_password.
+        assert_eq!(
+            up.get_auth_plugin("alice", "%").unwrap(),
+            mysql::AuthNativePassword
+        );
+        assert!(up.get_auth_plugin("badhash", "%").is_err());
+        assert!(up.get_auth_plugin("nobody", "%").is_err());
+        assert_eq!(up.get_encoded_password("alice", "%"), valid_native_hash);
+        assert_eq!(up.get_encoded_password("badhash", "%"), "");
+        assert_eq!(up.get_encoded_password("nobody", "%"), "");
+
+        // match_user_resource_group_name.
+        assert_eq!(
+            up.match_user_resource_group_name("rg_analytics"),
+            ("alice".to_owned(), true)
+        );
+        assert_eq!(
+            up.match_user_resource_group_name("rg_missing"),
+            (String::new(), false)
+        );
+
+        // Dynamic privilege registry validation & lifecycle.
+        assert!(up.is_dynamic_privilege("role_admin"));
+        assert!(!up.is_dynamic_privilege("D041_TEST_CUSTOM_PRIV"));
+        assert!(register_dynamic_privilege("").is_err());
+        assert!(register_dynamic_privilege(&"X".repeat(33)).is_err());
+        register_dynamic_privilege("d041_test_custom_priv").unwrap();
+        assert!(up.is_dynamic_privilege("D041_TEST_CUSTOM_PRIV"));
+        assert!(register_dynamic_privilege("D041_TEST_CUSTOM_PRIV").is_err());
+        assert!(
+            get_dynamic_privileges()
+                .iter()
+                .any(|p| p == "D041_TEST_CUSTOM_PRIV")
+        );
+        assert!(remove_dynamic_privilege("d041_test_custom_priv"));
+        assert!(!remove_dynamic_privilege("d041_test_custom_priv"));
+        assert!(!up.is_dynamic_privilege("D041_TEST_CUSTOM_PRIV"));
+
+        // skip_with_grant short-circuits cleanly.
+        let mut up_skip = UserPrivileges::new("alice", "%", handle);
+        up_skip.skip_with_grant = true;
+        assert!(up_skip.get_all_roles("alice", "%").is_empty());
+        assert!(up_skip.get_default_roles("alice", "%").is_empty());
+        assert_eq!(
+            up_skip.get_auth_plugin("nobody", "%").unwrap(),
+            mysql::AuthNativePassword
+        );
+        assert_eq!(up_skip.get_encoded_password("alice", "%"), "");
+        let mut keep = vec![rid("r_a", "%")];
+        assert_eq!(
+            up_skip.active_roles(&mut keep, vec![]),
+            (true, String::new())
+        );
+        assert_eq!(keep, vec![rid("r_a", "%")]);
     }
 }
