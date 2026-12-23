@@ -1650,3 +1650,19 @@ rationale = "Wrong-rows bug in Go TiDB v8.5.8 (Constitution Art. 1.2 & Art. 9.3,
 approver = "maintainer-9.3"
 approved = "2026-12-21"
 reopen = "Upstream includes `sql_mode` and charset/collation in the `nonPreparedPlanCacheStmts` key (or invalidates it on `sql_mode`/charset changes) and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- JSON_SCHEMA_VALID security & availability guards (D08.10, #1506, go-bug-fixed) ----
+
+[[ruling]]
+id = "R112"
+name = "json-schema-valid-security-and-cycle-guards"
+class = "divergence"
+plane = "error"
+layer = "none"
+test = "crates/expression/tests/json_schema_valid.rs::json_schema_valid_cyclic_ref_returns_3853_and_deep_nesting_succeeds"
+source = "PR #1506 (D08.10 JSON_SCHEMA_VALID, go-bug-fixed); Constitution Art. 9.3 and owner 2026-12-18 security/availability policy (maintainer confirmation 2026-12-23)"
+evidence = "Go TiDB v8.5.8 embeds `qri-io/jsonschema v0.2.1` in `builtinJSONSchemaValidSig.evalInt` (`pkg/expression/builtin_json.go:1858-1934`). Verified live on Go TiDB v8.5.8: (1) unresolved remote HTTP/HTTPS `$ref` causes `tidb-server` to issue outbound HTTP GET requests (SSRF); (2) `$id` resolution shares a process-global `schemaRegistry` across all connections (cross-session schema leakage); (3) non-converging cyclic `$ref` such as `SELECT JSON_SCHEMA_VALID('{\"$ref\":\"#\"}', '1')` or `SELECT JSON_SCHEMA_VALID('{\"anyOf\":[{\"$ref\":\"#\"},{\"type\":\"string\"}]}', '1')` overflows Go's 1 GB goroutine stack and crashes the entire `tidb-server` process. `tidb-rs` (`crates/expression/src/json_schema.rs`, `builtin_json.rs`) disables remote HTTP `$ref` fetches, isolates `$id` tables per compiled schema, and detects non-converging `$ref`/`$recursiveRef` cycles returning `ERROR 3853 (22032)` (`ErrInvalidJSONType`) while validating arbitrarily deep acyclic schemas via an explicit heap stack."
+rationale = "Fixes SSRF, cross-session state leakage, and an unrecoverable process crash on untrusted SQL inputs while refusing cyclic schemas with SQL error 3853 instead of silently accepting invalid documents."
+approver = "maintainer-9.3"
+approved = "2026-12-23"
+reopen = "Upstream upgrades or replaces `qri-io/jsonschema` to block remote `$ref` fetches, isolate `$id` registries per call, and reject cyclic `$ref` without crashing, or the owner overrides Art. 9.3."

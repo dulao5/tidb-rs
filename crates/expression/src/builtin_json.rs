@@ -30,7 +30,7 @@
 //! - `jsonKeysFunctionClass` / `builtinJSONKeysSig` / `builtinJSONKeys2ArgsSig`
 //! - `jsonLengthFunctionClass` / `builtinJSONLengthSig`
 //!
-//! Slice `JSON4` (mutations + `JSON_SCHEMA_VALID` narrow stub):
+//! Slice `JSON4` (mutations + `JSON_SCHEMA_VALID`):
 //! - `jsonSetFunctionClass` / `builtinJSONSetSig`
 //! - `jsonInsertFunctionClass` / `builtinJSONInsertSig`
 //! - `jsonReplaceFunctionClass` / `builtinJSONReplaceSig`
@@ -38,8 +38,8 @@
 //! - `jsonArrayAppendFunctionClass` / `builtinJSONArrayAppendSig`
 //! - `jsonArrayInsertFunctionClass` / `builtinJSONArrayInsertSig`
 //! - `jsonModify` / `vecJSONModify`
-//! - `JSON_SCHEMA_VALID` remains a narrow `blocked-by:D08.10` stub in the registry
-//!   (`specs/exceptions/A4-json/spec.md` §8: Go v8.5.8 uses `qri-io/jsonschema v0.2.1`).
+//! - `jsonSchemaValidFunctionClass` / `builtinJSONSchemaValidSig`
+//!   (Draft 2019-09 validator matching Go v8.5.8 `qri-io/jsonschema v0.2.1`).
 
 #![allow(non_upper_case_globals)]
 
@@ -58,16 +58,16 @@ use tidb_parser::types::{ETInt, ETJson, ETString};
 use tidb_types::errors::ErrJSONBadOneOrAllArg;
 use tidb_types::json::{
     BinaryJSON, ErrInvalidJSONCharset, ErrInvalidJSONContainsPathType,
-    ErrInvalidJSONPathMultipleSelection, ErrInvalidJSONText, ErrJSONDocumentNULLKey,
-    JSONContainsPathAll, JSONContainsPathOne, JSONModifyInsert, JSONModifyReplace, JSONModifySet,
-    JSONModifyType, JSONPathExpression, JSONTypeCodeArray, JSONTypeCodeObject, JSONValue,
-    compare_binary_json, contains_binary_json, create_binary_json, create_binary_json_with_check,
-    json_valid, merge_binary_json, merge_patch_binary_json, overlaps_binary_json,
-    parse_json_path_expr, unquote_string,
+    ErrInvalidJSONPathMultipleSelection, ErrInvalidJSONText, ErrInvalidJSONTextInParam,
+    ErrInvalidJSONType, ErrJSONDocumentNULLKey, JSONContainsPathAll, JSONContainsPathOne,
+    JSONModifyInsert, JSONModifyReplace, JSONModifySet, JSONModifyType, JSONPathExpression,
+    JSONTypeCodeArray, JSONTypeCodeObject, JSONValue, compare_binary_json, contains_binary_json,
+    create_binary_json, create_binary_json_with_check, json_valid, merge_binary_json,
+    merge_patch_binary_json, overlaps_binary_json, parse_json_path_expr, unquote_string,
 };
 
 use crate::ast_funcs as ast;
-use crate::builtin::{BaseFunctionClass, new_base_builtin_func_with_tp};
+use crate::builtin::{BaseFunctionClass, BuiltinFuncCache, new_base_builtin_func_with_tp};
 use crate::builtin_registry::FunctionClass;
 use crate::context::{BuildContext, EvalContext, type_ctx};
 use crate::errors::{
@@ -77,7 +77,8 @@ use crate::errors::{
 use crate::eval::{
     ArgColumnFn, Args, ArgsFallback, BuiltinFunc, SigDesc, SigDrivers, SigExtra, SigView, rt,
 };
-use crate::expression::{ConstStrict, EvalState, ExprRef};
+use crate::expression::{ConstOnlyInContext, ConstStrict, EvalState, Expr, ExprRef};
+use crate::json_schema::JsonSchema;
 use crate::util::disable_parse_json_flag4_expr;
 
 // ---------------------------------------------------------------- shared helpers
@@ -2810,6 +2811,144 @@ pub static builtinJSONArrayInsertSig: SigDesc = SigDesc {
     args_fallback: ArgsFallback::OwnArgs(json_array_insert_vec),
 };
 
+// ---------------------------------------------------------------- JSON_SCHEMA_VALID
+
+/// `jsonSchemaValidFunctionClass` (`pkg/expression/builtin_json.go:1812`).
+pub struct JsonSchemaValidFunctionClass {
+    /// Embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// Singleton function class for `JSON_SCHEMA_VALID`.
+pub static JSON_SCHEMA_VALID_CLASS: JsonSchemaValidFunctionClass = JsonSchemaValidFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::JSONSchemaValid,
+        min_args: 2,
+        max_args: 2,
+    },
+};
+
+impl JsonSchemaValidFunctionClass {
+    // go: jsonSchemaValidFunctionClass.verifyArgs L1
+    fn verify_args(&self, ctx: &dyn EvalContext, args: &[ExprRef]) -> Result<(), Error> {
+        self.base.verify_args(args)?;
+        verify_json_args_type(ctx, self.base.func_name, true, args, &[0, 1])?;
+        if let Expr::Constant(c0) = args[0].as_ref()
+            && !c0.value.is_null()
+        {
+            if c0.value.get_bytes().is_empty() {
+                return Err(ErrInvalidJSONTextInParam.gen_with_stack_by_args(vec![
+                    Arg::from(1i64),
+                    Arg::from("json_schema_valid"),
+                    Arg::from("The document is empty."),
+                    Arg::from(0i64),
+                ]));
+            }
+            if let Expr::Constant(c1) = args[1].as_ref()
+                && !c1.value.is_null()
+                && c1.value.get_bytes().is_empty()
+            {
+                return Err(ErrInvalidJSONTextInParam.gen_with_stack_by_args(vec![
+                    Arg::from(2i64),
+                    Arg::from("json_schema_valid"),
+                    Arg::from("The document is empty."),
+                    Arg::from(0i64),
+                ]));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FunctionClass for JsonSchemaValidFunctionClass {
+    // go: jsonSchemaValidFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.verify_args(&*ctx.get_eval_ctx(), &args)?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            self.base.func_name,
+            args,
+            ETInt,
+            &[ETJson, ETJson],
+        )?;
+        bf.extra = SigExtra::JsonSchemaCache(BuiltinFuncCache::new());
+        Ok(bf.with_sig(&builtinJSONSchemaValidSig))
+    }
+}
+
+/// Parses a JSON schema from `schema_data`, mapping unmarshal errors identically to Go
+/// `pkg/expression/builtin_json.go:1887-1898`.
+// glue: shared helper for cached and uncached schema compilation in builtinJSONSchemaValidSig.evalInt
+fn compile_json_schema(schema_data: &BinaryJSON<'_>) -> Result<Arc<JsonSchema>, Error> {
+    let data_bin = schema_data.marshal_json()?;
+    JsonSchema::unmarshal_json(&data_bin)
+        .map(Arc::new)
+        .map_err(|e| {
+            ErrInvalidJSONType.gen_with_stack_by_args(vec![
+                Arg::from(1i64),
+                Arg::from("json_schema_valid"),
+                Arg::from(e.into_err_type_arg()),
+            ])
+        })
+}
+
+// go: builtinJSONSchemaValidSig.evalInt L1
+// go: builtinJSONSchemaValidSig.Clone L2 (BuiltinFunc::clone_from_base resets BuiltinFuncCache)
+fn json_schema_valid_row(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<i64>, Error> {
+    let Some(schema_data) = b.args[0].eval_json(ctx, st, row)? else {
+        return Ok(None);
+    };
+
+    let schema = if b.args[0].const_level() >= ConstOnlyInContext {
+        if let SigExtra::JsonSchemaCache(cache) = &b.extra {
+            cache.get_or_init_cache(ctx, || compile_json_schema(&schema_data))?
+        } else {
+            compile_json_schema(&schema_data)?
+        }
+    } else {
+        compile_json_schema(&schema_data)?
+    };
+
+    let Some(doc_data) = b.args[1].eval_json(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let doc_data_bin = doc_data.marshal_json()?;
+    let valid = schema.validate_bytes(&doc_data_bin).map_err(|e| match e {
+        crate::json_schema::SchemaValidateError::CyclicRef(r) => ErrInvalidJSONType
+            .gen_with_stack_by_args(vec![
+                Arg::from(1i64),
+                Arg::from("json_schema_valid"),
+                Arg::from(format!("acyclic $ref schema (cyclic $ref {r:?} detected)")),
+            ]),
+        crate::json_schema::SchemaValidateError::InvalidDocument(msg) => {
+            tidb_base::errors::new(msg)
+        }
+    })?;
+    Ok(Some(i64::from(valid)))
+}
+
+/// `builtinJSONSchemaValidSig` (`pkg/expression/builtin_json.go:1858`, not pushed down / non-vectorized).
+pub static builtinJSONSchemaValidSig: SigDesc = SigDesc {
+    name: "builtinJSONSchemaValidSig",
+    pb_code: 0,
+    vectorized: false,
+    drivers: SigDrivers::Int {
+        row: json_schema_valid_row,
+        vec: json_own_args_vec_placeholder,
+        args: &[],
+    },
+    args_fallback: ArgsFallback::None,
+};
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -2948,22 +3087,339 @@ mod tests {
     }
 
     #[test]
-    fn json_schema_valid_remains_narrow_blocked_by_stub() {
+    fn json_schema_valid_core_and_error_parity() {
         let ev = es::new_eval_context(vec![]);
-        let ctx = es::new_expr_context(vec![es::with_eval_ctx(ev)]);
+        let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+        let str_ft = new_field_type(mysql::TypeVarchar);
+        let null_ft = new_field_type(mysql::TypeNull);
+
+        let mk_arg = |val: Option<&str>| -> ExprRef {
+            match val {
+                None => {
+                    let mut d = Datum::default();
+                    d.set_null();
+                    Expr::Constant(Constant::new(d, null_ft.clone())).into_ref()
+                }
+                Some(s) => {
+                    let mut d = Datum::default();
+                    d.set_string(s.as_bytes().to_vec(), "utf8mb4_bin".to_owned());
+                    Expr::Constant(Constant::new(d, str_ft.clone())).into_ref()
+                }
+            }
+        };
+
+        let eval_one = |schema: Option<&str>, doc: Option<&str>| -> Result<Option<i64>, Error> {
+            let e = new_function_base(
+                &*ctx,
+                ast::JSONSchemaValid,
+                new_field_type(mysql::TypeUnspecified),
+                vec![mk_arg(schema), mk_arg(doc)],
+            )?;
+            let st = EvalState::new();
+            e.eval_int(&*ev, &st, Row::default())
+        };
+
+        // NULL propagation & empty-string build errors (3141)
+        assert_eq!(eval_one(None, None).unwrap(), None);
+        assert_eq!(eval_one(None, Some("")).unwrap(), None);
+        assert_eq!(eval_one(None, Some("{}")).unwrap(), None);
+        assert_eq!(eval_one(Some("{}"), None).unwrap(), None);
+
+        let err_empty1 = eval_one(Some(""), None).unwrap_err();
+        let se1 = tidb_base::terror::to_sql_error(&err_empty1);
+        assert_eq!(se1.code, 3141);
+        assert_eq!(
+            String::from_utf8_lossy(&se1.message),
+            "Invalid JSON text in argument 1 to function json_schema_valid: \"The document is empty.\" at position 0."
+        );
+
+        let err_empty2 = eval_one(Some("{}"), Some("")).unwrap_err();
+        let se2 = tidb_base::terror::to_sql_error(&err_empty2);
+        assert_eq!(se2.code, 3141);
+        assert_eq!(
+            String::from_utf8_lossy(&se2.message),
+            "Invalid JSON text in argument 2 to function json_schema_valid: \"The document is empty.\" at position 0."
+        );
+
+        // Invalid JSON syntax in schema (3140)
+        let err_syntax = eval_one(Some("invalid"), None).unwrap_err();
+        assert_eq!(tidb_base::terror::to_sql_error(&err_syntax).code, 3140);
+
+        // Invalid schema JSON type (3853, evaluated before NULL doc short-circuit)
+        for bad in ["123", "[]", "\"str\"", r#"{"$id": 123}"#] {
+            let err = eval_one(Some(bad), Some("{}")).unwrap_err();
+            let se = tidb_base::terror::to_sql_error(&err);
+            assert_eq!(se.code, 3853, "case {bad}");
+            assert_eq!(
+                String::from_utf8_lossy(&se.message),
+                "Invalid JSON type in argument 1 to function json_schema_valid; an object is required.",
+                "case {bad}"
+            );
+        }
+        let err_123_null = eval_one(Some("123"), None).unwrap_err();
+        assert_eq!(tidb_base::terror::to_sql_error(&err_123_null).code, 3853);
+
+        // Invalid keyword values (3853 with keyword unmarshal error text)
+        for (bad_schema, expected_substr) in [
+            (r#"{"type": 123}"#, "error unmarshaling type from json:"),
+            (
+                r#"{"type": "bogus"}"#,
+                r#"error unmarshaling type from json: "bogus" is not a valid type"#,
+            ),
+            (
+                r#"{"type": null}"#,
+                r#"error unmarshaling type from json: "" is not a valid type"#,
+            ),
+            (
+                r#"{"minimum": "abc"}"#,
+                "error unmarshaling minimum from json:",
+            ),
+            (
+                r#"{"pattern": "["}"#,
+                "error unmarshaling pattern from json: error parsing regexp: missing closing ]: `[`",
+            ),
+        ] {
+            let err = eval_one(Some(bad_schema), Some("{}")).unwrap_err();
+            let se = tidb_base::terror::to_sql_error(&err);
+            let msg = String::from_utf8_lossy(&se.message);
+            assert_eq!(se.code, 3853, "case {bad_schema}");
+            assert!(
+                msg.contains(expected_substr),
+                "case {bad_schema}: got {msg}"
+            );
+        }
+
+        // Go v8.5.8 qri-io/jsonschema parity matrix
+        let cases: &[(&str, &str, i64)] = &[
+            ("null", "{}", 0),
+            ("true", "123", 1),
+            ("false", "123", 0),
+            ("{}", "{}", 1),
+            (r#"{"required": ["a","b"]}"#, r#"{"a": 5}"#, 0),
+            (r#"{"required": ["a","b"]}"#, r#"{"a": 5, "b": 6}"#, 1),
+            (r#"{"type": ["string"]}"#, "{}", 0),
+            (r#"{"type": ["string"]}"#, r#""foobar""#, 1),
+            (r#"{"type": ["object"]}"#, "{}", 1),
+            (r#"{"type": ["object"]}"#, r#""foobar""#, 0),
+            (r#"{"type": "boolean"}"#, r#""true""#, 1),
+            (r#"{"type": "boolean"}"#, r#""1""#, 1),
+            (r#"{"type": "boolean"}"#, r#""yes""#, 0),
+            (r#"{"properties": {"a": {"type": "number"}}}"#, "{}", 1),
+            (
+                r#"{"properties": {"a": {"type": "number"}}}"#,
+                r#"{"a": "foobar"}"#,
+                0,
+            ),
+            (
+                r#"{"properties": {"a": {"type": "number"}}}"#,
+                r#"{"a": 5}"#,
+                1,
+            ),
+            (
+                r#"{"properties": {"a": {"type": "number", "minimum": 6}}}"#,
+                r#"{"a": 5}"#,
+                0,
+            ),
+            (r#"{"minimum": null}"#, "5", 1),
+            (
+                r#"{"properties": {"a": {"type": "string", "pattern": "^a"}}}"#,
+                r#"{"a": "abc"}"#,
+                1,
+            ),
+            (
+                r#"{"properties": {"a": {"type": "string", "pattern": "^a"}}}"#,
+                r#"{"a": "cba"}"#,
+                0,
+            ),
+            (r#"{"uniqueItems": false}"#, "[1, 1]", 0),
+            (r#"{"uniqueItems": true}"#, "[1, 1]", 0),
+            (r#"{"uniqueItems": true}"#, "[1, 2]", 1),
+            (
+                r##"{"$defs": {"a": {"type": "integer"}}, "$ref": "#/$defs/a"}"##,
+                "42",
+                1,
+            ),
+            (
+                r##"{"$defs": {"a": {"type": "integer"}}, "$ref": "#/$defs/a"}"##,
+                r#""hi""#,
+                0,
+            ),
+            (
+                r##"{"definitions": {"a": {"type": "integer"}}, "$ref": "#/definitions/a"}"##,
+                "42",
+                0,
+            ),
+            (
+                r##"{"$id": "https://example.com/root.json", "$defs": {"a": {"$anchor": "foo", "type": "integer"}}, "$ref": "#foo"}"##,
+                "42",
+                1,
+            ),
+            (
+                r##"{"$id": "https://example.com/root.json", "$defs": {"a": {"$anchor": "foo", "type": "integer"}}, "$ref": "#foo"}"##,
+                r#""x""#,
+                0,
+            ),
+            (
+                r#"{"dependentRequired": {"a": ["b"]}}"#,
+                r#"{"a": null}"#,
+                1,
+            ),
+            (
+                r#"{"dependentRequired": {"a": ["b"]}}"#,
+                r#"{"a": 1, "b": null}"#,
+                0,
+            ),
+            (
+                r#"{"dependentRequired": {"a": ["b"]}}"#,
+                r#"{"a": 1, "b": 2}"#,
+                1,
+            ),
+            (
+                r#"{"dependentSchemas": {"a": {"required": ["b"]}}}"#,
+                r#"{"a": null}"#,
+                0,
+            ),
+            (r#"{"format": "email"}"#, r#""foo@bar.com""#, 1),
+            (r#"{"format": "email"}"#, r#""Foo <foo@bar.com>""#, 1),
+            (r#"{"format": "email"}"#, r#""not-an-email""#, 0),
+            (r#"{"format": "ipv4"}"#, r#""::ffff:192.0.2.1""#, 1),
+            (r#"{"format": "ipv6"}"#, r#""192.0.2.1""#, 0),
+            (r#"{"format": "date-time"}"#, r#""2020-01-01t00:00:00z""#, 1),
+            (r#"{"format": "date"}"#, r#""2020-02-29""#, 1),
+            (r#"{"format": "date"}"#, r#""2021-02-29""#, 0),
+            (r#"{"format": "time"}"#, r#""12:34:56Z""#, 1),
+            (
+                r#"{"properties": {"a": {"type": "integer"}}, "additionalProperties": false}"#,
+                r#"{"a": 1, "b": 2}"#,
+                0,
+            ),
+            (
+                r#"{"allOf": [{"properties": {"a": true}}], "unevaluatedProperties": false}"#,
+                r#"{"a": 1}"#,
+                1,
+            ),
+            (
+                r#"{"allOf": [{"properties": {"a": true}}], "unevaluatedProperties": false}"#,
+                r#"{"a": 1, "b": 2}"#,
+                0,
+            ),
+            (
+                r#"{"items": [{"type": "integer"}], "additionalItems": false}"#,
+                "[1, 2]",
+                0,
+            ),
+            (
+                r#"{"items": [{"type": "integer"}], "additionalItems": false}"#,
+                "[1]",
+                1,
+            ),
+            (
+                r#"{"items": {"type": "integer"}, "additionalItems": false}"#,
+                "[1, 2]",
+                1,
+            ),
+            (
+                r#"{"contains": {"type": "integer"}, "minContains": 2, "maxContains": 3}"#,
+                r#"[1, "a", 2]"#,
+                1,
+            ),
+            (
+                r#"{"contains": {"type": "integer"}, "minContains": 2, "maxContains": 3}"#,
+                r#"[1, "a"]"#,
+                0,
+            ),
+            (
+                r#"{"if": {"type": "integer"}, "then": {"minimum": 10}, "else": {"type": "string"}}"#,
+                "5",
+                0,
+            ),
+            (
+                r#"{"if": {"type": "integer"}, "then": {"minimum": 10}, "else": {"type": "string"}}"#,
+                "15",
+                1,
+            ),
+            (
+                r#"{"if": {"type": "integer"}, "then": {"minimum": 10}, "else": {"type": "string"}}"#,
+                r#""ok""#,
+                1,
+            ),
+            (
+                r#"{"if": {"type": "integer"}, "then": {"minimum": 10}, "else": {"type": "string"}}"#,
+                "true",
+                0,
+            ),
+            (r#"{"const": 1}"#, "1.0", 1),
+            (r#"{"const": true}"#, "1", 0),
+            (r#"{"enum": [1, "a", null]}"#, "1.0", 1),
+            (r#"{"multipleOf": 0.5}"#, "1.5", 1),
+            (r#"{"multipleOf": 0.5}"#, "1.2", 0),
+            (r#"{"minLength": 2, "maxLength": 3}"#, r#""你好""#, 1),
+            (r#"{"minLength": 2, "maxLength": 3}"#, r#""你好世界""#, 0),
+        ];
+
+        for (schema, doc, expected) in cases {
+            let got = eval_one(Some(schema), Some(doc))
+                .unwrap_or_else(|e| panic!("JSON_SCHEMA_VALID({schema}, {doc}) failed: {e}"));
+            assert_eq!(got, Some(*expected), "JSON_SCHEMA_VALID({schema}, {doc})");
+        }
+    }
+
+    #[test]
+    fn json_schema_valid_cache_and_clone_reset() {
+        let ev = es::new_eval_context(vec![]);
+        let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
         let str_ft = new_field_type(mysql::TypeVarchar);
         let mut d = Datum::default();
-        d.set_string(b"{}".to_vec(), "utf8mb4_bin".to_owned());
-        let schema = Expr::Constant(Constant::new(d.clone(), str_ft.clone())).into_ref();
-        let doc = Expr::Constant(Constant::new(d, str_ft)).into_ref();
-        let err = new_function_base(
+        d.set_string(
+            br#"{"type": "integer", "minimum": 10}"#.to_vec(),
+            "utf8mb4_bin".to_owned(),
+        );
+        let schema_const = Expr::Constant(Constant::new(d, str_ft.clone())).into_ref();
+        let doc_col = Expr::Column(Column {
+            unique_id: 1,
+            index: 0,
+            ret_type: Arc::new(str_ft.clone()),
+            ..Column::default()
+        })
+        .into_ref();
+
+        let e = new_function_base(
             &*ctx,
             ast::JSONSchemaValid,
             new_field_type(mysql::TypeUnspecified),
-            vec![schema, doc],
+            vec![schema_const, doc_col],
         )
-        .unwrap_err();
-        assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D08.10"));
-        assert!(err.to_string().contains("json_schema_valid"), "{err}");
+        .unwrap();
+        let e_clone = (*e).clone().into_ref();
+
+        let mut chk = new_chunk_with_capacity(&[str_ft], 2);
+        chk.append_string(0, b"5");
+        chk.append_string(0, b"15");
+
+        let st = EvalState::new();
+        assert_eq!(e.eval_int(&*ev, &st, chk.get_row(0)).unwrap(), Some(0));
+        assert_eq!(e.eval_int(&*ev, &st, chk.get_row(1)).unwrap(), Some(1));
+
+        // Original populated its schema cache; clone starts with an empty cache.
+        let Expr::ScalarFunction(sf_orig) = e.as_ref() else {
+            panic!("expected ScalarFunction");
+        };
+        let SigExtra::JsonSchemaCache(orig_cache) = &sf_orig.function.extra else {
+            panic!("expected JsonSchemaCache");
+        };
+        assert!(orig_cache.get_cache(ev.ctx_id()).is_some());
+
+        let Expr::ScalarFunction(sf_clone) = e_clone.as_ref() else {
+            panic!("expected ScalarFunction");
+        };
+        let SigExtra::JsonSchemaCache(clone_cache) = &sf_clone.function.extra else {
+            panic!("expected JsonSchemaCache");
+        };
+        assert!(clone_cache.get_cache(ev.ctx_id()).is_none());
+        assert_eq!(
+            e_clone.eval_int(&*ev, &st, chk.get_row(1)).unwrap(),
+            Some(1)
+        );
+        assert!(clone_cache.get_cache(ev.ctx_id()).is_some());
     }
 }
