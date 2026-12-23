@@ -523,7 +523,7 @@ pub fn const_expr_consider_plan_cache(expr: &Expr, in_plan_cache: bool) -> bool 
 //
 // Expression tree utilities of util.go whose dependencies are ported (D08.12 spec §1).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use tidb_base::gofmt::strconv_quote;
 use tidb_base::gostd::strconv::{atoi, format_float};
@@ -856,11 +856,9 @@ pub fn extract_columns_and_cor_columns_from_expressions(
 }
 
 /// ExtractColumnSet extracts the different values of `UniqueId` for columns in expressions.
-/// `intset.FastIntSet` (D00.3) is not ported; an ordered set of the same values stands for
-/// it (its `Ordered()` iterates in ascending order too).
-// go: ExtractColumnSet L2 (BTreeSet for intset.FastIntSet, D08.12 spec §4)
-pub fn extract_column_set(exprs: &[ExprRef]) -> BTreeSet<i64> {
-    let mut set = BTreeSet::new();
+// go: ExtractColumnSet L1
+pub fn extract_column_set(exprs: &[ExprRef]) -> tidb_base::intset::FastIntSet {
+    let mut set = tidb_base::intset::new_fast_int_set(&[]);
     for expr in exprs {
         extract_column_set_impl(expr, &mut set);
     }
@@ -868,11 +866,11 @@ pub fn extract_column_set(exprs: &[ExprRef]) -> BTreeSet<i64> {
 }
 
 // Go converts UniqueID to int (a no-op on 64-bit).
-// go: extractColumnSet L2 (BTreeSet for intset.FastIntSet, D08.12 spec §4)
-fn extract_column_set_impl(expr: &ExprRef, set: &mut BTreeSet<i64>) {
+// go: extractColumnSet L1
+fn extract_column_set_impl(expr: &ExprRef, set: &mut tidb_base::intset::FastIntSet) {
     match &**expr {
         Expr::Column(v) => {
-            set.insert(v.unique_id);
+            set.insert(v.unique_id as isize);
         }
         Expr::ScalarFunction(v) => {
             for arg in v.get_args() {
