@@ -9229,6 +9229,8 @@ impl<'ast> PlanBuilder<'ast> {
                     name if is_empty_information_schema_table(name) => (true, None),
                     _ => (false, None),
                 }
+            } else if db_name.l == tidb_infoschema::metadef::PerformanceSchemaName.l {
+                (true, None)
             } else {
                 (false, None)
             };

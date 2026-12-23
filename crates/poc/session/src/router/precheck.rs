@@ -247,7 +247,6 @@ fn ast_precheck_inner(
 pub(super) fn show_precheck(
     show: &tidb_parser::ast::ShowStmt,
     allow_params: bool,
-    _current_db: &str,
 ) -> Result<(), Reject> {
     use tidb_parser::ast::ShowStmtType as T;
     if allow_params {
@@ -367,18 +366,18 @@ pub(super) fn execute_precheck(exec: &tidb_parser::ast::ExecuteStmt) -> Result<(
 /// Guards prepared inner statements against retry-unsafe subquery shapes (`@var := ...` inside a
 /// subquery body, or `@@tidb_current_ts` paired with a subquery) and unported `SHOW` / `SET` /
 /// set-operation shapes when executed via text-protocol `EXECUTE`.
-pub(super) fn check_prepared_inner_stmt(stmt: &Stmt, current_db: &str) -> Result<(), Reject> {
+pub(super) fn check_prepared_inner_stmt(stmt: &Stmt) -> Result<(), Reject> {
     match stmt {
         Stmt::Select(sel) => ast_precheck(QueryStmt::Select(sel), true),
         Stmt::SetOpr(set) => ast_precheck(QueryStmt::SetOpr(set), true),
         Stmt::Set(set) => set_precheck(set, true),
-        Stmt::Show(show) => show_precheck(show, true, current_db),
+        Stmt::Show(show) => show_precheck(show, true),
         Stmt::Admin(admin) => admin_precheck(admin, true),
         Stmt::CreateBinding(_) | Stmt::DropBinding(_) | Stmt::SetBinding(_) => {
             Err(Reject::reason(super::Reason::Kind))
         }
-        Stmt::Explain(ex) => check_prepared_inner_stmt(&ex.stmt, current_db),
-        Stmt::Trace(tr) => check_prepared_inner_stmt(&tr.stmt, current_db),
+        Stmt::Explain(ex) => check_prepared_inner_stmt(&ex.stmt),
+        Stmt::Trace(tr) => check_prepared_inner_stmt(&tr.stmt),
         _ => Ok(()),
     }
 }

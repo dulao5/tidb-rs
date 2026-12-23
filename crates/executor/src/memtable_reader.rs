@@ -170,6 +170,8 @@ pub(crate) enum Retriever {
     InspectionSummary(Box<InspectionSummaryRetriever>),
     /// `inspectionResultRetriever` (`D12.15` P5: `INFORMATION_SCHEMA.INSPECTION_RESULT`).
     InspectionResult(Box<InspectionResultRetriever>),
+    /// `PerfSchemaRetriever` (`D06.6` S2: `PERFORMANCE_SCHEMA.*`).
+    PerfSchema(Box<crate::perfschema_reader::PerfSchemaRetriever>),
     /// Test-only retriever double for verifying `MemTableReaderExec.Close` stats registration.
     #[cfg(test)]
     CustomStats {
@@ -208,7 +210,8 @@ impl Retriever {
             | Retriever::MetricsSummaryByLabel(_)
             | Retriever::InspectionRule(_)
             | Retriever::InspectionSummary(_)
-            | Retriever::InspectionResult(_) => DummyCloser.close(),
+            | Retriever::InspectionResult(_)
+            | Retriever::PerfSchema(_) => DummyCloser.close(),
             Retriever::ClusterLog(r) => r.close(),
             Retriever::SlowQuery(r) => r.close().await,
             Retriever::StmtSummaryV2(r) => r.close_async().await,
@@ -248,7 +251,8 @@ impl Retriever {
             | Retriever::MetricsSummaryByLabel(_)
             | Retriever::InspectionRule(_)
             | Retriever::InspectionSummary(_)
-            | Retriever::InspectionResult(_) => DummyCloser.get_runtime_stats(),
+            | Retriever::InspectionResult(_)
+            | Retriever::PerfSchema(_) => DummyCloser.get_runtime_stats(),
             Retriever::ClusterLog(r) => r.get_runtime_stats(),
             Retriever::SlowQuery(r) => r.get_runtime_stats(),
             Retriever::StmtSummaryV2(r) => r.get_runtime_stats(),
@@ -316,6 +320,7 @@ impl MemTableReaderExec {
             Retriever::InspectionRule(r) => r.retrieve(),
             Retriever::InspectionSummary(r) => r.retrieve(Some(ctx.stmt.as_ref())).await,
             Retriever::InspectionResult(r) => r.retrieve(Some(ctx.stmt.as_ref())).await,
+            Retriever::PerfSchema(r) => r.retrieve(Some(ctx.stmt.as_ref())).await,
             #[cfg(test)]
             Retriever::CustomStats { .. } => Ok(Vec::new()),
             #[cfg(test)]
@@ -1206,6 +1211,42 @@ pub async fn build_mem_table(
             v.query_time_range.clone(),
             restricted_sql,
         )));
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
+            retriever,
+        )));
+    }
+
+    if v.db_name.l == tidb_infoschema::metadef::PerformanceSchemaName.l {
+        let precomputed_session_vars =
+            if v.table.name.l == tidb_infoschema::perfschema::tables::tableNameSessionVariables {
+                Some(get_data_from_session_variables(
+                    sctx.get_session_vars_mut(),
+                )?)
+            } else {
+                None
+            };
+        let store = sctx.get_store();
+        let session_manager = sctx.session_manager();
+        let local_cpu_profiler = sctx.local_cpu_profiler();
+        let local_heap_profiler = sctx.local_heap_profiler();
+        let vars = sctx.get_session_vars();
+        let retriever = Retriever::PerfSchema(Box::new(
+            crate::perfschema_reader::PerfSchemaRetriever::new(
+                Arc::clone(&v.table),
+                v.columns.clone(),
+                store,
+                session_manager,
+                vars.user.clone(),
+                precomputed_session_vars,
+                local_cpu_profiler,
+                local_heap_profiler,
+            ),
+        ));
         return Ok(Box::new(MemTableReaderExec::new(
             vars,
             &sctx.sql_killer(),

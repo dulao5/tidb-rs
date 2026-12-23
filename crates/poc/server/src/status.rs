@@ -231,6 +231,37 @@ fn build_heap_profiler() -> Option<tidb_server::http_status::HeapProfilerFn> {
     None
 }
 
+/// Registers the process-global local CPU and jemalloc heap profilers with
+/// `tidb-executor::profile` so `SELECT * FROM performance_schema.tidb_profile_{cpu,memory}`
+/// uses the same samplers as `/debug/pprof/{profile,heap}` (`D06.6` S2, N0 inversion).
+pub fn register_local_profilers() {
+    tidb_server::http_status::pprof_http::register_local_cpu_profiler();
+    if let Some(profiler) = build_heap_profiler() {
+        tidb_executor::profile::register_local_heap_profiler(Arc::new(move || {
+            let profiler = Arc::clone(&profiler);
+            Box::pin(async move {
+                match profiler().await {
+                    tidb_server::http_status::HeapProfileOutcome::Ok(bytes) => Ok(bytes),
+                    tidb_server::http_status::HeapProfileOutcome::NotEnabledInBuild => Err(
+                        tidb_base::errors::new("heap profiling is not enabled in this build"),
+                    ),
+                    tidb_server::http_status::HeapProfileOutcome::DisabledAtRuntime => {
+                        Err(tidb_base::errors::new(
+                            "heap profiling is disabled at runtime (prof:false)",
+                        ))
+                    }
+                    tidb_server::http_status::HeapProfileOutcome::InactiveAtRuntime => Err(
+                        tidb_base::errors::new("heap profiling is inactive (prof_active:false)"),
+                    ),
+                    tidb_server::http_status::HeapProfileOutcome::Error(err) => Err(
+                        tidb_base::errors::new(format!("Could not dump heap profile: {err}")),
+                    ),
+                }
+            })
+        }));
+    }
+}
+
 impl std::fmt::Debug for StatusInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StatusInfo")

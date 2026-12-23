@@ -48,6 +48,7 @@ pub mod metadef;
 pub mod metric_table_def;
 pub mod metrics;
 pub mod metrics_schema;
+pub mod metrics_vars;
 pub mod perfschema;
 pub mod placement;
 pub mod sieve;

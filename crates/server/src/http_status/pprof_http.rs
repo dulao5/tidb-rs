@@ -174,6 +174,35 @@ async fn handle_cpu_profile(req: &HttpRequest<'_>) -> HttpResponse {
     }
 }
 
+/// Registers `GLOBAL_CPU_PROFILER` as the process-global local CPU profiler callback for
+/// `PERFORMANCE_SCHEMA.tidb_profile_cpu` (`D06.6` S2, N0 inversion).
+// glue: registers tidb-server shared CPU sampler into tidb-executor::profile
+pub fn register_local_cpu_profiler() {
+    #[cfg(unix)]
+    {
+        tidb_executor::profile::register_local_cpu_profiler(std::sync::Arc::new(|seconds| {
+            Box::pin(async move {
+                unix_cpu::GLOBAL_CPU_PROFILER
+                    .collect_gzipped_pprof(seconds)
+                    .await
+                    .map_err(|e| {
+                        tidb_base::errors::new(format!("Could not enable CPU profiling: {e}"))
+                    })
+            })
+        }));
+    }
+    #[cfg(not(unix))]
+    {
+        tidb_executor::profile::register_local_cpu_profiler(std::sync::Arc::new(|_| {
+            Box::pin(async {
+                Err(tidb_base::errors::new(
+                    "CPU profiling is not supported on this platform",
+                ))
+            })
+        }));
+    }
+}
+
 /// Clears `backtrace-rs`'s global DWARF symbolization cache if the shared CPU profiler is not
 /// currently running, so one-shot `/debug/pprof/heap` dumps do not pin ~270 MB of DWARF state
 /// in memory indefinitely.
