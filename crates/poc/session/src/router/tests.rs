@@ -6164,7 +6164,147 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
                 schema_version: 1,
                 tomb: false,
             };
-            let allocs = new_allocators_from_tbl_info(None, 1, &ti);
+            let allocs = if ti.auto_id_cache == 1 {
+                struct MockDiscover;
+                impl tidb_infoschema::autoid::AutoIDLeaderDiscover for MockDiscover {
+                    fn get_first_create<'a>(
+                        &'a self,
+                        _key: &'a str,
+                        _timeout: std::time::Duration,
+                    ) -> futures::future::BoxFuture<'a, Result<Option<String>, tidb_base::Error>>
+                    {
+                        Box::pin(async { Ok(Some("127.0.0.1:10080".to_owned())) })
+                    }
+                }
+                struct MockClient;
+                impl tidb_infoschema::autoid::AutoIDRpcClient for MockClient {
+                    fn alloc_auto_id<'a>(
+                        &'a self,
+                        _req: tidb_infoschema::autoid::AutoIDRequest,
+                        _timeout: std::time::Duration,
+                    ) -> futures::future::BoxFuture<
+                        'a,
+                        Result<
+                            tidb_infoschema::autoid::AutoIDResponse,
+                            tidb_infoschema::autoid::AutoIDRpcError,
+                        >,
+                    > {
+                        Box::pin(async {
+                            Ok(tidb_infoschema::autoid::AutoIDResponse {
+                                min: 41,
+                                max: 41,
+                                errmsg: Vec::new(),
+                            })
+                        })
+                    }
+                }
+                struct MockDialer;
+                impl tidb_infoschema::autoid::AutoIDRpcDialer for MockDialer {
+                    fn dial(
+                        &self,
+                        _addr: &str,
+                    ) -> Result<Arc<dyn tidb_infoschema::autoid::AutoIDRpcClient>, tidb_base::Error>
+                    {
+                        Ok(Arc::new(MockClient))
+                    }
+                }
+                struct DummyStore;
+                impl tidb_kv::kv::Storage for DummyStore {
+                    fn begin<'a>(
+                        &'a self,
+                        _: &'a [tidb_kv::kv::TxnOption],
+                    ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>>
+                    {
+                        unimplemented!()
+                    }
+                    fn get_snapshot(
+                        &self,
+                        _: tidb_kv::version::Version,
+                    ) -> Arc<dyn tidb_kv::kv::Snapshot> {
+                        unimplemented!()
+                    }
+                    fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+                        unimplemented!()
+                    }
+                    fn close(&self) -> Result<(), tidb_base::Error> {
+                        Ok(())
+                    }
+                    fn uuid(&self) -> String {
+                        "dummy".to_owned()
+                    }
+                    fn current_version<'a>(
+                        &'a self,
+                        _: &'a str,
+                    ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+                        unimplemented!()
+                    }
+                    fn name(&self) -> String {
+                        "dummy".to_owned()
+                    }
+                    fn describe(&self) -> String {
+                        "dummy".to_owned()
+                    }
+                    fn get_min_safe_ts(&self, _: &str) -> u64 {
+                        0
+                    }
+                }
+                struct Cache1Req(Arc<tidb_infoschema::autoid::ClientDiscover>);
+                impl tidb_infoschema::autoid::Requirement for Cache1Req {
+                    fn store(&self) -> Arc<dyn tidb_kv::kv::Storage> {
+                        Arc::new(DummyStore)
+                    }
+                    fn auto_id_client(
+                        &self,
+                    ) -> Option<Arc<tidb_infoschema::autoid::ClientDiscover>> {
+                        Some(Arc::clone(&self.0))
+                    }
+                }
+                let cd = Arc::new(tidb_infoschema::autoid::new_client_discover(
+                    Arc::new(MockDiscover),
+                    Arc::new(MockDialer),
+                ));
+                let req: Arc<dyn tidb_infoschema::autoid::Requirement> = Arc::new(Cache1Req(cd));
+                // Build RowID allocator without a backing KV store (returns 1) and AutoIncrement
+                // allocator via SinglePointAlloc backed by our mock ClientDiscover (returns 42).
+                let row_alloc = tidb_infoschema::autoid::new_allocator(
+                    None,
+                    1,
+                    ti.id,
+                    ti.is_auto_inc_col_unsigned(),
+                    tidb_infoschema::autoid::RowIDAllocType,
+                    &[
+                        tidb_infoschema::autoid::AllocOption::CustomAutoIncCache(
+                            tidb_infoschema::autoid::CustomAutoIncCacheOption(ti.auto_id_cache),
+                        ),
+                        tidb_infoschema::autoid::AllocOption::TableInfoVersion(
+                            tidb_infoschema::autoid::AllocOptionTableInfoVersion(ti.version),
+                        ),
+                    ],
+                )
+                .unwrap();
+                let inc_alloc = tidb_infoschema::autoid::new_allocator(
+                    Some(&req),
+                    1,
+                    ti.id,
+                    ti.is_auto_inc_col_unsigned(),
+                    tidb_infoschema::autoid::AutoIncrementType,
+                    &[
+                        tidb_infoschema::autoid::AllocOption::CustomAutoIncCache(
+                            tidb_infoschema::autoid::CustomAutoIncCacheOption(ti.auto_id_cache),
+                        ),
+                        tidb_infoschema::autoid::AllocOption::TableInfoVersion(
+                            tidb_infoschema::autoid::AllocOptionTableInfoVersion(ti.version),
+                        ),
+                    ],
+                )
+                .unwrap();
+                tidb_infoschema::autoid::new_allocators(
+                    ti.sep_auto_inc(),
+                    vec![row_alloc, inc_alloc],
+                )
+            } else {
+                new_allocators_from_tbl_info(None, 1, &ti)
+            };
             data.add(item, table_from_meta(allocs, ti).unwrap());
         }
         let tbl_stats_meta = Arc::new(TableInfo {
@@ -6338,16 +6478,40 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         assert_eq!(placement_cols, ["Target", "Placement", "Scheduling_State"]);
         assert!(placement_rs.rows.is_empty());
 
+        // AUTO_ID_CACHE=1 (`t_cache1`, D06.2) now runs on the new stack via SinglePointAlloc
+        // N=0 peek for both `SHOW CREATE TABLE` and `SHOW TABLE ... NEXT_ROW_ID`.
+        let Ok(Response::Encoded(cache1_create)) =
+            block_on(r.query(&mut p, "SHOW CREATE TABLE t_cache1"))
+        else {
+            panic!("expected new-stack SHOW CREATE TABLE t_cache1");
+        };
+        assert_eq!(r.last_stmt().engine, Engine::New);
+        let create_ddl = String::from_utf8_lossy(&cache1_create.rows[0]);
+        assert!(
+            create_ddl.contains("AUTO_INCREMENT=42") && create_ddl.contains("AUTO_ID_CACHE=1"),
+            "unexpected SHOW CREATE TABLE t_cache1: {create_ddl}"
+        );
+        let Ok(Response::Encoded(cache1_next)) =
+            block_on(r.query(&mut p, "SHOW TABLE t_cache1 NEXT_ROW_ID"))
+        else {
+            panic!("expected new-stack SHOW TABLE t_cache1 NEXT_ROW_ID");
+        };
+        assert_eq!(r.last_stmt().engine, Engine::New);
+        assert!(
+            cache1_next.rows.iter().any(|row| {
+                let text = String::from_utf8_lossy(row);
+                text.contains("42") && text.contains("AUTO_INCREMENT")
+            }),
+            "expected AUTO_INCREMENT next id 42 in SHOW TABLE t_cache1 NEXT_ROW_ID"
+        );
+
         // Out-of-scope SHOW variant (`SHOW BACKUPS`, X) + build-time blocked
-        // SHOW CREATE TABLE / SHOW TABLE NEXT_ROW_ID / SHOW COLUMNS / DESC dependencies
-        // (AUTO_ID_CACHE=1 SinglePointAlloc D06.2, TIMESTAMP default expr D09.2, view column
-        // expansion D09.4) must all stop BEFORE Executor::open (`executed_stmts` unchanged) in
-        // Strict mode.
+        // SHOW CREATE TABLE / SHOW COLUMNS / DESC dependencies
+        // (TIMESTAMP default expr D09.2) must all stop BEFORE Executor::open (`executed_stmts`
+        // unchanged) in Strict mode.
         let exec_before = r.new.session().executed_stmts();
         for (sql, expected_block) in [
             ("SHOW BACKUPS", "blocked-by:X"),
-            ("SHOW CREATE TABLE t_cache1", "blocked-by:D06.2"),
-            ("SHOW TABLE t_cache1 NEXT_ROW_ID", "blocked-by:D06.2"),
             ("SHOW CREATE TABLE t_ts_expr", "blocked-by:D09.2"),
             ("SHOW COLUMNS FROM t_ts_expr", "blocked-by:D09.2"),
             ("DESC t_ts_expr", "blocked-by:D09.2"),
@@ -6371,12 +6535,11 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         }
     }
 
-    // 2. Fallback mode: unported SHOW TRIGGERS AND build-time blocked SHOW CREATE TABLE /
-    //    SHOW TABLE NEXT_ROW_ID / SHOW COLUMNS / DESC cases (`t_cache1` D06.2, `t_ts_expr` D09.2,
-    //    `v1` D09.4) all stop before Executor::open (`executed_stmts` unchanged), restore
-    //    StmtCheckpoint on the new stack (rolling back plan_id / plan_column_id / session state),
-    //    and delegate cleanly to PoC (returning PoC's unsupported response with zero `blocked-by:`
-    //    tag and `Engine::Poc`).
+    // 2. Fallback mode: unported SHOW BACKUPS AND build-time blocked SHOW CREATE TABLE /
+    //    SHOW COLUMNS / DESC cases (`t_ts_expr` D09.2) all stop before Executor::open
+    //    (`executed_stmts` unchanged), restore StmtCheckpoint on the new stack (rolling back
+    //    plan_id / plan_column_id / session state), and delegate cleanly to PoC (returning PoC's
+    //    unsupported response with zero `blocked-by:` tag and `Engine::Poc`).
     {
         use std::sync::atomic::Ordering::SeqCst;
         const POC_SHOW: &str = "This version of TiDB doesn't yet support 'SHOW statements other than SHOW VARIABLES/WARNINGS/ERRORS'";
@@ -6384,8 +6547,6 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             "This version of TiDB doesn't yet support 'EXPLAIN statements (read-only prototype)'";
         for (sql, expected_poc_msg) in [
             ("SHOW BACKUPS", POC_SHOW),
-            ("SHOW CREATE TABLE t_cache1", POC_SHOW),
-            ("SHOW TABLE t_cache1 NEXT_ROW_ID", POC_SHOW),
             ("SHOW CREATE TABLE t_ts_expr", POC_SHOW),
             ("SHOW COLUMNS FROM t_ts_expr", POC_SHOW),
             ("DESC t_ts_expr", POC_EXPLAIN),
