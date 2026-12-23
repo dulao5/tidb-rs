@@ -22,6 +22,320 @@ fn map_client_err(err: tikv_client::Error) -> Error {
     to_tidb_err(err.into())
 }
 
+// glue: strip optional http:// or https:// prefix when formatting Go dial tcp <addr> text (#1481)
+fn strip_url_scheme(addr: &str) -> &str {
+    addr.strip_prefix("http://")
+        .or_else(|| addr.strip_prefix("https://"))
+        .unwrap_or(addr)
+}
+
+// glue: walk std::error::Error::source() chain to locate an underlying std::io::Error (#1481)
+fn find_io_error<'a>(mut err: &'a (dyn std::error::Error + 'static)) -> Option<&'a std::io::Error> {
+    loop {
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            return Some(io_err);
+        }
+        err = err.source()?;
+    }
+}
+
+// glue: map std::io::Error to Go net.OpError dial syscall suffix (#1481)
+fn go_dial_io_error_text(io_err: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    match io_err.kind() {
+        ErrorKind::ConnectionRefused => "connect: connection refused".to_owned(),
+        ErrorKind::TimedOut => "i/o timeout".to_owned(),
+        ErrorKind::ConnectionReset => "connect: connection reset by peer".to_owned(),
+        ErrorKind::AddrNotAvailable => "connect: cannot assign requested address".to_owned(),
+        ErrorKind::PermissionDenied => "connect: permission denied".to_owned(),
+        #[cfg(unix)]
+        _ if io_err.raw_os_error() == Some(113) => "connect: no route to host".to_owned(),
+        #[cfg(unix)]
+        _ if io_err.raw_os_error() == Some(101) => "connect: network is unreachable".to_owned(),
+        _ => {
+            let msg = io_err.to_string();
+            let trimmed = msg
+                .split_once(" (os error ")
+                .map(|(head, _)| head)
+                .unwrap_or(&msg)
+                .to_ascii_lowercase();
+            format!("connect: {trimmed}")
+        }
+    }
+}
+
+// glue: extract hostname without port or IPv6 brackets for Go `dial tcp: lookup <host>: ...` (#1481)
+fn split_host_only(host_port: &str) -> &str {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split_once(']').map(|(h, _)| h).unwrap_or(host_port)
+    } else if let Some((h, _)) = host_port.rsplit_once(':') {
+        h
+    } else {
+        host_port
+    }
+}
+
+// glue: format getaddrinfo / DNS resolution io::Error like Go net.DNSError (#1481)
+fn go_dns_lookup_cause(host_port: &str, io_err: &std::io::Error) -> Option<String> {
+    let msg = io_err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if !lower.contains("failed to lookup address information")
+        && !lower.contains("name or service not known")
+        && !lower.contains("nodename nor servname")
+    {
+        return None;
+    }
+    let host = split_host_only(host_port);
+    if lower.contains("name or service not known")
+        || lower.contains("nodename nor servname")
+        || lower.contains("no address associated with hostname")
+    {
+        Some(format!("dial tcp: lookup {host}: no such host"))
+    } else {
+        let detail = msg
+            .split_once(": ")
+            .map(|(_, tail)| tail.to_ascii_lowercase())
+            .unwrap_or(lower);
+        Some(format!("dial tcp: lookup {host}: {detail}"))
+    }
+}
+
+/// Formats a gRPC transport/connect failure identically to Go grpc-go's dial error:
+/// `rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp <addr>: <cause>"`.
+// glue: Go grpc-go dial/connect error text parity (#1481)
+pub(crate) fn go_grpc_connect_error_text(
+    addr: &str,
+    err: &(dyn std::error::Error + 'static),
+) -> String {
+    let host_port = strip_url_scheme(addr);
+    let dial_cause = if let Some(io_err) = find_io_error(err) {
+        if let Some(dns_cause) = go_dns_lookup_cause(host_port, io_err) {
+            dns_cause
+        } else {
+            format!("dial tcp {host_port}: {}", go_dial_io_error_text(io_err))
+        }
+    } else {
+        // Walk to the deepest non-generic source for DNS / TLS / URI errors.
+        let mut deepest: &dyn std::error::Error = err;
+        while let Some(src) = deepest.source() {
+            deepest = src;
+        }
+        format!("dial tcp {host_port}: {deepest}")
+    };
+    format!(
+        "rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: {dial_cause}\""
+    )
+}
+
+// glue: map DiagClient::connect_grpc errors to Go grpc-go connect/status error text (#1481)
+fn map_grpc_connect_err(addr: &str, err: tikv_client::Error) -> Error {
+    match &err {
+        tikv_client::Error::Grpc(transport_err) => {
+            errors::new(go_grpc_connect_error_text(addr, transport_err))
+        }
+        tikv_client::Error::Io(io_err) => errors::new(go_grpc_connect_error_text(addr, io_err)),
+        tikv_client::Error::GrpcAPI(status) => {
+            errors::new(go_grpc_status_error_text(Some(addr), status))
+        }
+        _ => map_client_err(err),
+    }
+}
+
+// glue: Go grpc-go context.WithTimeout / DeadlineExceeded text on a ready connection (#1481)
+const GO_GRPC_DEADLINE_EXCEEDED: &str =
+    "rpc error: code = DeadlineExceeded desc = context deadline exceeded";
+// glue: Go grpc-go picker_wrapper.go:129 deadline exceeded before a transport becomes ready (#1481)
+const GO_GRPC_CONNECT_DEADLINE_EXCEEDED: &str = "rpc error: code = DeadlineExceeded desc = context deadline exceeded while waiting for connections to become ready";
+
+// glue: detect tonic 0.12 client-side GrpcTimeout expiry (maps TimeoutExpired to Code::Cancelled
+// "Timeout expired", whereas Go grpc-go reports Code::DeadlineExceeded "context deadline exceeded") (#1481)
+fn is_tonic_timeout_expired(status: &tonic::Status) -> bool {
+    use std::error::Error as StdError;
+
+    if status.message() == "Timeout expired"
+        && matches!(
+            status.code(),
+            tonic::Code::Cancelled | tonic::Code::DeadlineExceeded
+        )
+    {
+        return true;
+    }
+    let mut src = status.source();
+    while let Some(err) = src {
+        if err.is::<tonic::TimeoutExpired>() {
+            return true;
+        }
+        src = err.source();
+    }
+    false
+}
+
+/// Formats a [`tonic::Status`] identically to Go
+/// `google.golang.org/grpc/internal/status.(*Status).String`:
+/// `"rpc error: code = <codes.Code.String()> desc = <message>"`.
+///
+/// When `addr` is provided and `status` wraps a client-side dial/transport failure (such as a
+/// cached channel reconnecting to a stopped peer) or a local tonic timeout, formats it as Go's
+/// `Unavailable` dial error or `DeadlineExceeded` (`context deadline exceeded`).
+///
+/// Omits tonic's `details` and `metadata` (such as per-request `date` headers) so external
+/// warnings (e.g. `INFORMATION_SCHEMA.CLUSTER_LOG`, `INSPECTION_RESULT`) match Go TiDB v8.5.8
+/// verbatim and stay deterministic across requests.
+// glue: Go grpc-go status.Status.String() + codes.Code.String() formatting (#1481)
+pub(crate) fn go_grpc_status_error_text(addr: Option<&str>, status: &tonic::Status) -> String {
+    use std::error::Error as StdError;
+
+    if is_tonic_timeout_expired(status) {
+        return GO_GRPC_DEADLINE_EXCEEDED.to_owned();
+    }
+    if status.code() == tonic::Code::Unavailable
+        && let Some(addr) = addr
+        && let Some(src) = status.source()
+        && let Some(io_err) = find_io_error(src)
+    {
+        let is_dial = status.message().contains("connect")
+            || go_dns_lookup_cause(strip_url_scheme(addr), io_err).is_some()
+            || matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::AddrNotAvailable
+                    | std::io::ErrorKind::PermissionDenied
+            )
+            || {
+                #[cfg(unix)]
+                {
+                    matches!(io_err.raw_os_error(), Some(101 | 113))
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            };
+        if is_dial {
+            return go_grpc_connect_error_text(addr, src);
+        }
+    }
+    go_grpc_error_text(status)
+}
+
+/// Formats a [`tonic::Status`] code and message using Go `codes.Code.String()`.
+// glue: Go grpc-go status.Status.String() + codes.Code.String() formatting (#1481)
+pub(crate) fn go_grpc_error_text(status: &tonic::Status) -> String {
+    let code = match status.code() {
+        tonic::Code::Ok => "OK",
+        tonic::Code::Cancelled => "Canceled",
+        tonic::Code::Unknown => "Unknown",
+        tonic::Code::InvalidArgument => "InvalidArgument",
+        tonic::Code::DeadlineExceeded => "DeadlineExceeded",
+        tonic::Code::NotFound => "NotFound",
+        tonic::Code::AlreadyExists => "AlreadyExists",
+        tonic::Code::PermissionDenied => "PermissionDenied",
+        tonic::Code::ResourceExhausted => "ResourceExhausted",
+        tonic::Code::FailedPrecondition => "FailedPrecondition",
+        tonic::Code::Aborted => "Aborted",
+        tonic::Code::OutOfRange => "OutOfRange",
+        tonic::Code::Unimplemented => "Unimplemented",
+        tonic::Code::Internal => "Internal",
+        tonic::Code::Unavailable => "Unavailable",
+        tonic::Code::DataLoss => "DataLoss",
+        tonic::Code::Unauthenticated => "Unauthenticated",
+    };
+    format!("rpc error: code = {code} desc = {}", status.message())
+}
+
+// glue: await a gRPC dial within `timeout`, matching Go grpc-go picker_wrapper.go:129 text (#1481)
+async fn connect_grpc_with_budget<F>(
+    addr: &str,
+    timeout: Duration,
+    connect: F,
+) -> Result<tonic::transport::Channel, Error>
+where
+    F: std::future::Future<Output = Result<tonic::transport::Channel, Box<tikv_client::Error>>>,
+{
+    tokio::time::timeout(timeout, connect)
+        .await
+        .map_err(|_| errors::new(GO_GRPC_CONNECT_DEADLINE_EXCEEDED))?
+        .map_err(|e| map_grpc_connect_err(addr, *e))
+}
+
+// glue: DiagnosticsClient::server_info RPC on an established gRPC channel
+async fn server_info_on_channel(
+    ch: tonic::transport::Channel,
+    addr: &str,
+    info_tp: i32,
+    timeout: Duration,
+) -> Result<Vec<DiagServerInfoItem>, (tonic::Code, Error)> {
+    let mut client = diagnosticspb::diagnostics_client::DiagnosticsClient::new(ch);
+    let mut req = tonic::Request::new(diagnosticspb::ServerInfoRequest { tp: info_tp });
+    req.set_timeout(timeout);
+    let resp = client
+        .server_info(req)
+        .await
+        .map_err(|s| {
+            let code = if is_tonic_timeout_expired(&s) {
+                tonic::Code::DeadlineExceeded
+            } else {
+                s.code()
+            };
+            (code, errors::new(go_grpc_status_error_text(Some(addr), &s)))
+        })?
+        .into_inner();
+    Ok(resp
+        .items
+        .into_iter()
+        .map(|item| DiagServerInfoItem {
+            tp: item.tp,
+            name: item.name,
+            pairs: item.pairs.into_iter().map(|p| (p.key, p.value)).collect(),
+        })
+        .collect())
+}
+
+// glue: DiagnosticsClient::search_log streaming RPC on an established gRPC channel
+async fn search_log_on_channel(
+    ch: tonic::transport::Channel,
+    addr: &str,
+    req: DiagSearchLogRequest,
+) -> Result<DiagLogStream, (tonic::Code, Error)> {
+    let mut client = diagnosticspb::diagnostics_client::DiagnosticsClient::new(ch);
+    let pb_req = diagnosticspb::SearchLogRequest {
+        start_time: req.start_time,
+        end_time: req.end_time,
+        levels: req.levels,
+        patterns: req.patterns,
+        target: req.target,
+    };
+    let stream = client
+        .search_log(tonic::Request::new(pb_req))
+        .await
+        .map_err(|s| {
+            let code = if is_tonic_timeout_expired(&s) {
+                tonic::Code::DeadlineExceeded
+            } else {
+                s.code()
+            };
+            (code, errors::new(go_grpc_status_error_text(Some(addr), &s)))
+        })?
+        .into_inner();
+    let addr_owned = addr.to_owned();
+    let mapped = stream.map(move |res| {
+        res.map(|batch| {
+            batch
+                .messages
+                .into_iter()
+                .map(|m| DiagLogMessage {
+                    time: m.time,
+                    level: m.level,
+                    message: m.message,
+                })
+                .collect()
+        })
+        .map_err(|s| errors::new(go_grpc_status_error_text(Some(&addr_owned), &s)))
+    });
+    Ok(mapped.boxed())
+}
+
 // glue: raw client-go RegionCache.LoadRegionsInKeyRange error parity (no ToTiDBErr, D12.15 P1)
 fn map_load_regions_err(err: tikv_client::Error) -> Error {
     match err {
@@ -276,32 +590,18 @@ impl DiagStorage for TikvStore {
         let copr_store = std::sync::Arc::clone(self.copr_client_store());
         Box::pin(async move {
             let deadline = tokio::time::Instant::now() + timeout;
-            let ch = tokio::time::timeout(timeout, copr_store.connect_grpc_cached(addr))
-                .await
-                .map_err(|_| errors::new(format!("connect to {addr} timed out after {timeout:?}")))?
-                .map_err(|e| map_client_err(*e))?;
+            let ch = connect_grpc_with_budget(addr, timeout, copr_store.connect_grpc_cached(addr))
+                .await?;
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let mut client = diagnosticspb::diagnostics_client::DiagnosticsClient::new(ch);
-            let mut req = tonic::Request::new(diagnosticspb::ServerInfoRequest { tp: info_tp });
-            req.set_timeout(remaining);
-            let resp = match client.server_info(req).await {
-                Ok(resp) => resp.into_inner(),
-                Err(status) => {
-                    if status.code() != tonic::Code::DeadlineExceeded {
+            match server_info_on_channel(ch, addr, info_tp, remaining).await {
+                Ok(items) => Ok(items),
+                Err((code, err)) => {
+                    if code != tonic::Code::DeadlineExceeded {
                         copr_store.evict_grpc_channel(addr).await;
                     }
-                    return Err(errors::new(status.to_string()));
+                    Err(err)
                 }
-            };
-            Ok(resp
-                .items
-                .into_iter()
-                .map(|item| DiagServerInfoItem {
-                    tp: item.tp,
-                    name: item.name,
-                    pairs: item.pairs.into_iter().map(|p| (p.key, p.value)).collect(),
-                })
-                .collect())
+            }
         })
     }
 
@@ -316,39 +616,16 @@ impl DiagStorage for TikvStore {
             let ch = copr_store
                 .connect_grpc_cached(addr)
                 .await
-                .map_err(|e| map_client_err(*e))?;
-            let mut client = diagnosticspb::diagnostics_client::DiagnosticsClient::new(ch);
-            let pb_req = diagnosticspb::SearchLogRequest {
-                start_time: req.start_time,
-                end_time: req.end_time,
-                levels: req.levels,
-                patterns: req.patterns,
-                target: req.target,
-            };
-            let stream = match client.search_log(tonic::Request::new(pb_req)).await {
-                Ok(resp) => resp.into_inner(),
-                Err(status) => {
-                    if status.code() != tonic::Code::DeadlineExceeded {
+                .map_err(|e| map_grpc_connect_err(addr, *e))?;
+            match search_log_on_channel(ch, addr, req).await {
+                Ok(stream) => Ok(stream),
+                Err((code, err)) => {
+                    if code != tonic::Code::DeadlineExceeded {
                         copr_store.evict_grpc_channel(addr).await;
                     }
-                    return Err(errors::new(status.to_string()));
+                    Err(err)
                 }
-            };
-            let mapped = stream.map(|res| {
-                res.map(|batch| {
-                    batch
-                        .messages
-                        .into_iter()
-                        .map(|m| DiagLogMessage {
-                            time: m.time,
-                            level: m.level,
-                            message: m.message,
-                        })
-                        .collect()
-                })
-                .map_err(|s| errors::new(s.to_string()))
-            });
-            Ok(mapped.boxed())
+            }
         })
     }
 
@@ -485,6 +762,409 @@ mod tests {
             String::from_utf8_lossy(&other_sql.message).contains("pd down"),
             "unexpected message: {:?}",
             String::from_utf8_lossy(&other_sql.message)
+        );
+    }
+
+    #[test]
+    fn go_grpc_error_text_matches_go_codes_and_omits_metadata() {
+        // Golden table matching `google.golang.org/grpc/codes/code_string.go:31-70`
+        // and `google.golang.org/grpc/internal/status/status.go:201-203`.
+        let cases = [
+            (tonic::Code::Ok, "OK"),
+            (tonic::Code::Cancelled, "Canceled"),
+            (tonic::Code::Unknown, "Unknown"),
+            (tonic::Code::InvalidArgument, "InvalidArgument"),
+            (tonic::Code::DeadlineExceeded, "DeadlineExceeded"),
+            (tonic::Code::NotFound, "NotFound"),
+            (tonic::Code::AlreadyExists, "AlreadyExists"),
+            (tonic::Code::PermissionDenied, "PermissionDenied"),
+            (tonic::Code::ResourceExhausted, "ResourceExhausted"),
+            (tonic::Code::FailedPrecondition, "FailedPrecondition"),
+            (tonic::Code::Aborted, "Aborted"),
+            (tonic::Code::OutOfRange, "OutOfRange"),
+            (tonic::Code::Unimplemented, "Unimplemented"),
+            (tonic::Code::Internal, "Internal"),
+            (tonic::Code::Unavailable, "Unavailable"),
+            (tonic::Code::DataLoss, "DataLoss"),
+            (tonic::Code::Unauthenticated, "Unauthenticated"),
+        ];
+        for (code, go_name) in cases {
+            let mut status = tonic::Status::new(code, "empty log file location configuration");
+            status
+                .metadata_mut()
+                .insert("date", "Wed, 23 Dec 2026 00:00:00 GMT".parse().unwrap());
+            status
+                .metadata_mut()
+                .insert("content-type", "application/grpc".parse().unwrap());
+            let text = go_grpc_error_text(&status);
+            assert_eq!(
+                text,
+                format!("rpc error: code = {go_name} desc = empty log file location configuration")
+            );
+            assert!(!text.contains("MetadataMap"), "{text}");
+            assert!(!text.contains("2026"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnostics_grpc_errors_format_like_go_on_unary_and_stream_recv() {
+        use std::convert::Infallible;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use bytes::Bytes;
+        use http_body_util::BodyExt;
+        use hyper::body::{Body, Frame, Incoming};
+        use hyper::header::CONTENT_TYPE;
+        use hyper::service::service_fn;
+        use hyper::{HeaderMap, Request, Response, StatusCode, header::HeaderValue};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use hyper_util::server::conn::auto;
+        use prost::Message;
+        use tokio::net::TcpListener;
+        use tonic::transport::Endpoint;
+
+        struct TestBody {
+            chunks: Vec<Bytes>,
+            trailers: Option<HeaderMap>,
+        }
+        impl Body for TestBody {
+            type Data = Bytes;
+            type Error = Infallible;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+                if !self.chunks.is_empty() {
+                    let b = self.chunks.remove(0);
+                    return Poll::Ready(Some(Ok(Frame::data(b))));
+                }
+                if let Some(t) = self.trailers.take() {
+                    return Poll::Ready(Some(Ok(Frame::trailers(t))));
+                }
+                Poll::Ready(None)
+            }
+        }
+        fn frame_msg(msg: &[u8]) -> Bytes {
+            let mut buf = Vec::with_capacity(5 + msg.len());
+            buf.push(0);
+            buf.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+            buf.extend_from_slice(msg);
+            Bytes::from(buf)
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let io = TokioIo::new(stream);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        let path = req.uri().path().to_owned();
+                        let raw = req.into_body().collect().await.unwrap().to_bytes();
+                        if path.ends_with("/server_info") {
+                            let mut resp = Response::new(TestBody {
+                                chunks: Vec::new(),
+                                trailers: None,
+                            });
+                            *resp.status_mut() = StatusCode::OK;
+                            resp.headers_mut()
+                                .insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+                            resp.headers_mut().insert(
+                                "date",
+                                HeaderValue::from_static("Wed, 23 Dec 2026 00:00:00 GMT"),
+                            );
+                            resp.headers_mut()
+                                .insert("grpc-status", HeaderValue::from_static("4"));
+                            resp.headers_mut().insert(
+                                "grpc-message",
+                                HeaderValue::from_static("context%20deadline%20exceeded"),
+                            );
+                            return Ok::<_, Infallible>(resp);
+                        }
+                        // Decode SearchLogRequest: start_time == 1 => trailers-only unary error;
+                        // start_time == 2 => 1 data frame then mid-stream Recv trailer error.
+                        let pb = diagnosticspb::SearchLogRequest::decode(&raw[5..]).unwrap();
+                        if pb.start_time == 1 {
+                            let mut resp = Response::new(TestBody {
+                                chunks: Vec::new(),
+                                trailers: None,
+                            });
+                            *resp.status_mut() = StatusCode::OK;
+                            resp.headers_mut()
+                                .insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+                            resp.headers_mut().insert(
+                                "date",
+                                HeaderValue::from_static("Wed, 23 Dec 2026 00:00:00 GMT"),
+                            );
+                            resp.headers_mut()
+                                .insert("grpc-status", HeaderValue::from_static("2"));
+                            resp.headers_mut().insert(
+                                "grpc-message",
+                                HeaderValue::from_static(
+                                    "empty%20log%20file%20location%20configuration",
+                                ),
+                            );
+                            return Ok::<_, Infallible>(resp);
+                        }
+                        let msg = diagnosticspb::SearchLogResponse {
+                            messages: vec![diagnosticspb::LogMessage {
+                                time: 1000,
+                                level: 2,
+                                message: "first line".to_owned(),
+                            }],
+                        }
+                        .encode_to_vec();
+                        let mut trailers = HeaderMap::new();
+                        trailers.insert("grpc-status", HeaderValue::from_static("1"));
+                        trailers.insert(
+                            "grpc-message",
+                            HeaderValue::from_static("context%20canceled"),
+                        );
+                        let mut resp = Response::new(TestBody {
+                            chunks: vec![frame_msg(&msg)],
+                            trailers: Some(trailers),
+                        });
+                        *resp.status_mut() = StatusCode::OK;
+                        resp.headers_mut()
+                            .insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+                        resp.headers_mut().insert(
+                            "date",
+                            HeaderValue::from_static("Wed, 23 Dec 2026 00:00:00 GMT"),
+                        );
+                        Ok::<_, Infallible>(resp)
+                    });
+                    let _ = auto::Builder::new(TokioExecutor::new())
+                        .http2_only()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let ch = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+
+        // 1. server_info unary error -> Go format
+        let (info_code, info_err) =
+            server_info_on_channel(ch.clone(), &addr, 0, Duration::from_secs(5))
+                .await
+                .unwrap_err();
+        assert_eq!(info_code, tonic::Code::DeadlineExceeded);
+        assert_eq!(
+            info_err.to_string(),
+            "rpc error: code = DeadlineExceeded desc = context deadline exceeded"
+        );
+
+        // 2. search_log initial error -> Go format (exact CLUSTER_LOG repro from #1481)
+        let (init_code, init_err) = search_log_on_channel(
+            ch.clone(),
+            &addr,
+            DiagSearchLogRequest {
+                start_time: 1,
+                end_time: 2,
+                levels: Vec::new(),
+                patterns: Vec::new(),
+                target: 0,
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(init_code, tonic::Code::Unknown);
+        assert_eq!(
+            init_err.to_string(),
+            "rpc error: code = Unknown desc = empty log file location configuration"
+        );
+
+        // 3. search_log mid-stream Recv error -> Go format (single-'l' Canceled, no metadata)
+        let mut stream = search_log_on_channel(
+            ch,
+            &addr,
+            DiagSearchLogRequest {
+                start_time: 2,
+                end_time: 3,
+                levels: Vec::new(),
+                patterns: Vec::new(),
+                target: 0,
+            },
+        )
+        .await
+        .unwrap();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].message, "first line");
+        let recv_err = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(
+            recv_err.to_string(),
+            "rpc error: code = Canceled desc = context canceled"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn closed_port_connect_and_cached_channel_match_go_unavailable_dial_text() {
+        use tokio::net::TcpListener;
+        use tonic::transport::Endpoint;
+
+        // Bind an ephemeral port and immediately drop the listener so connecting gets ECONNREFUSED.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        let expected = format!(
+            "rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp {closed_addr}: connect: connection refused\""
+        );
+
+        // 1. Fresh connect path (`connect_grpc_cached` -> `map_grpc_connect_err`)
+        let connect_err = Endpoint::from_shared(format!("http://{closed_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap_err();
+        let mapped_connect =
+            map_grpc_connect_err(&closed_addr, tikv_client::Error::Grpc(connect_err));
+        assert_eq!(mapped_connect.to_string(), expected);
+
+        // 2. Cached/lazy channel path for BOTH `fetch_server_info` (`server_info_on_channel`)
+        //    and `search_log` (`search_log_on_channel`) against the closed port.
+        let lazy_ch = Endpoint::from_shared(format!("http://{closed_addr}"))
+            .unwrap()
+            .connect_lazy();
+
+        let (info_code, info_err) =
+            server_info_on_channel(lazy_ch.clone(), &closed_addr, 0, Duration::from_secs(5))
+                .await
+                .unwrap_err();
+        assert_eq!(info_code, tonic::Code::Unavailable);
+        assert_eq!(info_err.to_string(), expected);
+
+        let (log_code, log_err) = search_log_on_channel(
+            lazy_ch,
+            &closed_addr,
+            DiagSearchLogRequest {
+                start_time: 1,
+                end_time: 2,
+                levels: Vec::new(),
+                patterns: Vec::new(),
+                target: 0,
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(log_code, tonic::Code::Unavailable);
+        assert_eq!(log_err.to_string(), expected);
+
+        // 3. Local timeout (`DeadlineExceeded` with tonic's "Timeout expired") -> Go text.
+        let local_timeout = tonic::Status::deadline_exceeded("Timeout expired");
+        assert_eq!(
+            go_grpc_status_error_text(Some(&closed_addr), &local_timeout),
+            "rpc error: code = DeadlineExceeded desc = context deadline exceeded"
+        );
+
+        // 4. Syscall mapping for common io::Error kinds / Linux errnos.
+        assert_eq!(
+            go_dial_io_error_text(&std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out"
+            )),
+            "i/o timeout"
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                go_dial_io_error_text(&std::io::Error::from_raw_os_error(113)),
+                "connect: no route to host"
+            );
+            assert_eq!(
+                go_dial_io_error_text(&std::io::Error::from_raw_os_error(101)),
+                "connect: network is unreachable"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn deadline_exceeded_distinguishes_connect_timeout_from_rpc_timeout_and_dns_lookup() {
+        use std::convert::Infallible;
+
+        use http_body_util::Empty;
+        use hyper::body::{Bytes, Incoming};
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use hyper_util::server::conn::auto;
+        use tokio::net::TcpListener;
+        use tonic::transport::Endpoint;
+
+        // 1. Connect timeout before transport is ready (grpc-go picker_wrapper.go:129).
+        let connect_timeout_err = connect_grpc_with_budget(
+            "10.255.255.1:10080",
+            Duration::from_millis(20),
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            connect_timeout_err.to_string(),
+            "rpc error: code = DeadlineExceeded desc = context deadline exceeded while waiting for connections to become ready"
+        );
+
+        // 2. RPC timeout on an already-established ready connection -> plain Go text.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let io = TokioIo::new(stream);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<Incoming>| async move {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        let mut resp = Response::new(Empty::<Bytes>::new());
+                        *resp.status_mut() = StatusCode::OK;
+                        Ok::<_, Infallible>(resp)
+                    });
+                    let _ = auto::Builder::new(TokioExecutor::new())
+                        .http2_only()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let ch = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let (rpc_code, rpc_timeout_err) =
+            server_info_on_channel(ch, &addr, 0, Duration::from_millis(50))
+                .await
+                .unwrap_err();
+        srv.abort();
+        assert_eq!(rpc_code, tonic::Code::DeadlineExceeded);
+        assert_eq!(
+            rpc_timeout_err.to_string(),
+            "rpc error: code = DeadlineExceeded desc = context deadline exceeded"
+        );
+
+        // 3. DNS lookup failure -> `dial tcp: lookup <host>: no such host` (no port or `connect:`).
+        let dns_linux = std::io::Error::other(
+            "failed to lookup address information: Name or service not known",
+        );
+        assert_eq!(
+            go_grpc_connect_error_text("nohost-1483.invalid:10080", &dns_linux),
+            "rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp: lookup nohost-1483.invalid: no such host\""
+        );
+        let dns_macos = std::io::Error::other(
+            "failed to lookup address information: nodename nor servname provided, or not known",
+        );
+        assert_eq!(
+            go_grpc_connect_error_text("http://nohost-1483.invalid:10080", &dns_macos),
+            "rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp: lookup nohost-1483.invalid: no such host\""
         );
     }
 }

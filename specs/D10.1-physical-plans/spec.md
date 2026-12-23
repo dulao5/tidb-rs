@@ -81,11 +81,11 @@ Go 函数 28 个，落在 13 个 Rust 桩函数上（tracker `data/stubs.tsv` �
 | `computePartialCursorOffset` | D08.11 | 要用 `aggregation.NeedCount` / `NeedValue`，只有聚合下推调用 |
 | 12 个算子的 `ExplainInfo` / `ExplainNormalizedInfo`（`explain.go`，放在 `core/explain.rs`） | D10.9 | EXPLAIN 文本。与 `PointGetPlan.ExplainInfo` 一样，调用时以 `blocked` 错误 panic（trait 方法返回 `String`） |
 
-另外，在 Go 会走、而切片做不到的分支上，函数内部直接返回 `blocked-by:D10.1`（不留空值或默认值）：cop task 的 index merge、index lookup、index read 收成 root task；index lookup 的 `finishIndexPlan`；Limit / TopN 下推到 index merge；table plan 中有 join（TiFlash）；`enforceProperty` 的 MPP 交换；带虚拟生成列的 TableScan 收成 root task（§5 第 1 条）。
+另外，在 Go 会走、而切片做不到的分支上，函数内部直接返回 `blocked-by:D10.1`（不留空值或默认值）：cop task 的 index merge、index lookup、index read 收成 root task；index lookup 的 `finishIndexPlan`；Limit / TopN 下推到 index merge；table plan 中有 join（TiFlash）；`enforceProperty` 的 MPP 交换。（其中 index reader / index lookup / index merge、Limit/TopN 下推及带虚拟生成列的 TableScan 收成 root task 已在后续 D10.2 / D10.7 / D10.1 S1 中落地，见 §5 第 1 条。）
 
 ## 5. 与 Go 的已知差异
 
-1. **虚拟生成列的展开**：`convertToRootTaskImpl` 用 `ExpandVirtualColumn` 原地改 TableScan 的 `Columns` 和 schema。task 是浅拷贝，这个 TableScan 被 `taskMap` 中的原 task 以及其他候选共享，所以 Go 的改动对它们都可见：同一个 cop task 第二次收成 root task 时列已经展开过，不再加额外的 Projection。Rust 的 `Arc` 树写时复制，做不到"改一处、处处可见"。没有虚拟列时这次展开得到的结果与原来相同，Rust 在副本上算一遍、不改共享的节点；真正多出列时返回 `blocked-by:D10.1`（回退）。sysbench 的表没有生成列。是否需要模拟、怎样模拟（例如把展开提前到建 cop task 时），留给 FindBestTask（VS1-28）和 N1 一起决定（待定问题 1）。
+1. **虚拟生成列的展开（D10.1 S1 已定案，#1519）**：`convertToRootTaskImpl`（Go `task_base.go:355-374`）用 `ExpandVirtualColumn` 原地改共享 `*PhysicalTableScan` 的 `Columns` 和 schema。task 是浅拷贝，该 `PhysicalTableScan` 被 `taskMap` 中的原 task 及其他候选共享，因此 Go 第一次转换时 `len(ts.Columns) > prevColumnLen` 会加额外的 `PhysicalProjection`，而后续转换共享同一 scan 的 task 看到已展开的列、不再重复加 `PhysicalProjection`（影响如 `select * from (select vb from v order by vb limit 3) x order by vb` 的 EXPLAIN：`Projection -> TopN -> TableReader`）。维护者决定（2026-12-23，#1519）：在 `Arc` 树上**模拟 Go 语义**，不走回退。`PhysicalTableScan` 携带 `virtual_cols_expanded: Arc<AtomicBool>`：结构写时复制（`make_mut_plan` / `Clone`，如在首次转换之前发生 `set_stats` 等修改）共享同一 `Arc<AtomicBool>`，深拷贝 `clone_plan()`（对应 Go `PhysicalTableScan.Clone`）分离出独立副本；每次转换均通过写时复制（`make_mut_plan` / `map_children`）为自身的 `TableScan`（及 `table_plan` 上共享 schema 的下推 `PhysicalLimit` 祖先，对应 `task.go:649-650`）展开依赖基列，保证 reader 能求值虚拟列；但只有首次转换（`!already_expanded && !need_extra_proj`）才置 `need_extra_proj = true` / `origin_schema`，后续共享同一 scan 的转换不再重复插入 `PhysicalProjection`，从而与 Go v8.5.8 的 EXPLAIN 逐字一致。
 2. **schema 共享**：Go 中下推的 Limit 和它的子节点共享同一个 `*Schema`（注释 "Don't use clone()"），TableReader 的 schema 就是 table plan 的 schema，枚举出的 Projection / Limit 共享逻辑算子的 schema。Rust 每个节点有自己的 schema（N1 §3.3），在这些地方复制。之后通过共享指针写 schema 的只有两处：上面第 1 条（已是边界）和 D10.9 的 `resolveIndicesForVirtualColumn`（同样只在有虚拟列时写）。VS1-31 移植 `ResolveIndices` 时要再核对一次。M-FT 审计的赋值和方法调用（`.RetType =`、`SetFlag` 等）在这几个文件中只出现在聚合和 join 部分，不在本任务移植的函数里。
 3. **`PhysicalTableScan` 的 TP**：Go 的 `TP()` 按扫描方式返回 `TableFullScan` / `TableRangeScan` / `TableRowIDScan` / `MemTableScan`（`explain.go`，D10.9）。这里没有覆盖，扫描的 TP 是 `TableScan`，`ExplainID` 跟着不同。只影响 EXPLAIN 文本和优化器 trace，两者都属于 D10.9（VS1-31）。
 4. **`expandVirtualColumn` 找不到列**：Go 追加 `FindColumnInfoByID` 的结果，找不到时是 nil；`Vec<Arc<ColumnInfo>>` 没有 nil，这里 panic。虚拟列只依赖本表的列，不会找不到（L2）。
@@ -104,7 +104,7 @@ Go 函数 28 个，落在 13 个 Rust 桩函数上（tracker `data/stubs.tsv` �
 
 ## 7. 待定问题
 
-1. 虚拟生成列（§5 第 1 条）：Go 原地展开共享的 TableScan，跨 task 可见。要不要、怎样在 `Arc` 树上模拟，待 FindBestTask（VS1-28）确定 cop task 的构造后，与 N1 一起决定。
+1. ~~虚拟生成列（§5 第 1 条）：Go 原地展开共享的 TableScan，跨 task 可见。要不要、怎样在 `Arc` 树上模拟，待 FindBestTask（VS1-28）确定 cop task 的构造后，与 N1 一起决定。~~ **（已解决，2026-12-23，#1519 / D10.1 S1）**：采用 `PhysicalTableScan::virtual_cols_expanded: Arc<AtomicBool>`（结构 `make_mut_plan` 共享、深拷贝 `clone_plan` 分离）+ 写时复制展开（及下推 `PhysicalLimit` schema 刷新）模拟 Go `task_base.go:355-374` 的共享别名行为，见 §5 第 1 条。
 2. FMA 登记表加入 `planner/core` 后，`converge.py --fma-sites` 会对部分移植的文件报告未移植函数中的融合位置（目前是 `exhaust_physical_plans.go` 的 3 个 index join 位置）。要么移植时再补注释，要么让脚本只检查已移植函数中的位置；本任务没有改脚本。
 
 ## 本文所用 ID

@@ -393,6 +393,7 @@ pub mod fnv;
 pub mod heap;
 pub mod json;
 pub mod math;
+pub mod net;
 pub mod os;
 pub mod path;
 pub mod regexp;

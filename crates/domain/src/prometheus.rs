@@ -18,7 +18,8 @@
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -29,6 +30,7 @@ use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde::Deserialize;
+use tidb_base::gostd::net as gonet;
 use tidb_base::gostd::strconv::format_float;
 use tidb_base::gostd::time as gotime;
 use tidb_base::{Error, errors};
@@ -969,11 +971,101 @@ async fn send_with_redirects(
     unreachable!("redirect loop always returns within MAX_REDIRECTS")
 }
 
+// glue: resolve host:port and dial each SocketAddr like Go net.Dialer (reports first failed IP:port)
+pub(crate) async fn connect_tcp_go(host: &str, port: u16) -> Result<TcpStream, String> {
+    let bare_host = host.trim_matches(['[', ']']);
+    let authority = if bare_host.contains(':') {
+        format!("[{bare_host}]:{port}")
+    } else {
+        format!("{bare_host}:{port}")
+    };
+    if let Ok(ip) = bare_host.parse::<IpAddr>() {
+        let sock_addr = SocketAddr::new(ip, port);
+        return TcpStream::connect(sock_addr)
+            .await
+            .map_err(|e| gonet::dial_tcp_error(&sock_addr.to_string(), &e));
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare_host, port))
+        .await
+        .map_err(|e| gonet::dial_tcp_error(&authority, &e))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("dial tcp: lookup {bare_host}: no such host"));
+    }
+    let mut first_err: Option<(SocketAddr, std::io::Error)> = None;
+    for sock_addr in addrs {
+        match TcpStream::connect(sock_addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some((sock_addr, e));
+                }
+            }
+        }
+    }
+    let (failed_addr, err) = first_err.expect("addrs is non-empty");
+    Err(gonet::dial_tcp_error(&failed_addr.to_string(), &err))
+}
+
+// glue: Go io.ReadFull error semantics (0 bytes -> "EOF", partial -> "unexpected EOF", OS err -> net.OpError)
+async fn read_full_go<S>(
+    stream: &mut S,
+    buf: &mut [u8],
+    local: Option<SocketAddr>,
+    remote: Option<SocketAddr>,
+) -> Result<(), String>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut filled = 0;
+    while filled < buf.len() {
+        match stream.read(&mut buf[filled..]).await {
+            Ok(0) => {
+                return Err(if filled == 0 {
+                    "EOF".to_owned()
+                } else {
+                    "unexpected EOF".to_owned()
+                });
+            }
+            Ok(n) => filled += n,
+            Err(e) => return Err(gonet::conn_io_error("read", local, remote, &e)),
+        }
+    }
+    Ok(())
+}
+
+// glue: map hyper HTTP/1.1 transport error to Go net/http EOF / unexpected EOF / net.OpError wording
+fn format_hyper_error(
+    e: &hyper::Error,
+    local: Option<SocketAddr>,
+    remote: Option<SocketAddr>,
+    reading_body: bool,
+) -> String {
+    if let Some(io_err) = gonet::find_io_error(e) {
+        let op = if e.is_body_write_aborted() {
+            "write"
+        } else {
+            "read"
+        };
+        return gonet::conn_io_error(op, local, remote, io_err);
+    }
+    if e.is_incomplete_message() || e.is_closed() || e.is_canceled() {
+        return if reading_body {
+            "unexpected EOF".to_owned()
+        } else {
+            "EOF".to_owned()
+        };
+    }
+    e.to_string()
+}
+
 // glue: establish HTTP CONNECT tunnel through proxy without over-reading past CRLFCRLF
 async fn establish_connect_tunnel<S>(
     stream: &mut S,
     authority: &str,
     proxy_auth: Option<&str>,
+    local: Option<SocketAddr>,
+    remote: Option<SocketAddr>,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -985,28 +1077,31 @@ where
         req.push_str("\r\n");
     }
     req.push_str("\r\n");
+    // Go `net/http/transport.go:1886-1890`: CONNECT request write and response read errors are
+    // returned directly (not wrapped in `proxyconnect tcp:`).
     stream
         .write_all(req.as_bytes())
         .await
-        .map_err(|e| format!("proxyconnect tcp: {e}"))?;
+        .map_err(|e| gonet::conn_io_error("write", local, remote, &e))?;
     stream
         .flush()
         .await
-        .map_err(|e| format!("proxyconnect tcp: {e}"))?;
+        .map_err(|e| gonet::conn_io_error("write", local, remote, &e))?;
 
     let mut hdr = Vec::with_capacity(256);
     while hdr.len() < MAX_CONNECT_HEADER_BYTES {
-        let b = stream
-            .read_u8()
-            .await
-            .map_err(|e| format!("proxyconnect tcp: {e}"))?;
-        hdr.push(b);
+        let mut byte = [0u8; 1];
+        match stream.read(&mut byte).await {
+            Ok(0) => return Err("unexpected EOF".to_owned()),
+            Ok(_) => hdr.push(byte[0]),
+            Err(e) => return Err(gonet::conn_io_error("read", local, remote, &e)),
+        }
         if hdr.ends_with(b"\r\n\r\n") {
             break;
         }
     }
     if !hdr.ends_with(b"\r\n\r\n") {
-        return Err("proxyconnect tcp: malformed CONNECT response header".to_owned());
+        return Err("malformed HTTP response".to_owned());
     }
     let header_str = String::from_utf8_lossy(&hdr);
     let status_line = header_str
@@ -1051,6 +1146,8 @@ async fn establish_socks5_tunnel<S>(
     proxy_authority: &str,
     target: &ParsedPromUrl,
     credentials: Option<&ProxyCredentials>,
+    local: Option<SocketAddr>,
+    remote: Option<SocketAddr>,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1108,17 +1205,16 @@ where
     stream
         .write_all(greeting)
         .await
-        .map_err(|e| socks_err(&e.to_string()))?;
+        .map_err(|e| socks_err(&gonet::conn_io_error("write", local, remote, &e)))?;
     stream
         .flush()
         .await
-        .map_err(|e| socks_err(&e.to_string()))?;
+        .map_err(|e| socks_err(&gonet::conn_io_error("write", local, remote, &e)))?;
 
     let mut method_resp = [0u8; 2];
-    stream
-        .read_exact(&mut method_resp)
+    read_full_go(stream, &mut method_resp, local, remote)
         .await
-        .map_err(|e| socks_err(&e.to_string()))?;
+        .map_err(|e| socks_err(&e))?;
     if method_resp[0] != SOCKS5_VERSION {
         return Err(socks_err(&format!(
             "unexpected protocol version {}",
@@ -1148,17 +1244,16 @@ where
             stream
                 .write_all(&auth_req)
                 .await
-                .map_err(|e| socks_err(&e.to_string()))?;
+                .map_err(|e| socks_err(&gonet::conn_io_error("write", local, remote, &e)))?;
             stream
                 .flush()
                 .await
-                .map_err(|e| socks_err(&e.to_string()))?;
+                .map_err(|e| socks_err(&gonet::conn_io_error("write", local, remote, &e)))?;
 
             let mut auth_resp = [0u8; 2];
-            stream
-                .read_exact(&mut auth_resp)
+            read_full_go(stream, &mut auth_resp, local, remote)
                 .await
-                .map_err(|e| socks_err(&e.to_string()))?;
+                .map_err(|e| socks_err(&e))?;
             if auth_resp[0] != SOCKS5_USER_PASS_VERSION {
                 return Err(socks_err("invalid username/password version"));
             }
@@ -1180,17 +1275,16 @@ where
     stream
         .write_all(&connect_req)
         .await
-        .map_err(|e| socks_err(&e.to_string()))?;
+        .map_err(|e| socks_err(&gonet::conn_io_error("write", local, remote, &e)))?;
     stream
         .flush()
         .await
-        .map_err(|e| socks_err(&e.to_string()))?;
+        .map_err(|e| socks_err(&gonet::conn_io_error("write", local, remote, &e)))?;
 
     let mut reply_hdr = [0u8; 4];
-    stream
-        .read_exact(&mut reply_hdr)
+    read_full_go(stream, &mut reply_hdr, local, remote)
         .await
-        .map_err(|e| socks_err(&e.to_string()))?;
+        .map_err(|e| socks_err(&e))?;
     if reply_hdr[0] != SOCKS5_VERSION {
         return Err(socks_err(&format!(
             "unexpected protocol version {}",
@@ -1211,28 +1305,26 @@ where
     match reply_hdr[3] {
         SOCKS5_ATYP_IPV4 => {
             let mut bnd = [0u8; 6];
-            stream
-                .read_exact(&mut bnd)
+            read_full_go(stream, &mut bnd, local, remote)
                 .await
-                .map_err(|e| socks_err(&e.to_string()))?;
+                .map_err(|e| socks_err(&e))?;
         }
         SOCKS5_ATYP_IPV6 => {
             let mut bnd = [0u8; 18];
-            stream
-                .read_exact(&mut bnd)
+            read_full_go(stream, &mut bnd, local, remote)
                 .await
-                .map_err(|e| socks_err(&e.to_string()))?;
+                .map_err(|e| socks_err(&e))?;
         }
         SOCKS5_ATYP_DOMAIN => {
-            let domain_len = stream
-                .read_u8()
+            let mut len_buf = [0u8; 1];
+            read_full_go(stream, &mut len_buf, local, remote)
                 .await
-                .map_err(|e| socks_err(&e.to_string()))? as usize;
+                .map_err(|e| socks_err(&e))?;
+            let domain_len = len_buf[0] as usize;
             let mut bnd = [0u8; 257];
-            stream
-                .read_exact(&mut bnd[..domain_len + 2])
+            read_full_go(stream, &mut bnd[..domain_len + 2], local, remote)
                 .await
-                .map_err(|e| socks_err(&e.to_string()))?;
+                .map_err(|e| socks_err(&e))?;
         }
         other => {
             return Err(socks_err(&format!("unknown address type {other}")));
@@ -1242,6 +1334,10 @@ where
 }
 
 // glue: upgrade stream to TLS when target is https://, then drive HTTP/1.1 request/response
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal transport helper preserving socket addresses and header-phase flag for Go error parity"
+)]
 async fn send_over_target_stream<S>(
     stream: S,
     target: &ParsedPromUrl,
@@ -1249,6 +1345,9 @@ async fn send_over_target_stream<S>(
     err_method: &Method,
     url_str: &str,
     tls_override: Option<&Arc<rustls::ClientConfig>>,
+    local: Option<SocketAddr>,
+    remote: Option<SocketAddr>,
+    headers_received: &AtomicBool,
 ) -> Result<(u16, Option<String>, Bytes), PromQueryError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1262,10 +1361,34 @@ where
         let tls_stream = TlsConnector::from(tls_cfg)
             .connect(server_name, stream)
             .await
-            .map_err(|e| format_transport_error(err_method, url_str, e))?;
-        send_over_http1(tls_stream, req, err_method, url_str).await
+            .map_err(|e| {
+                format_transport_error(
+                    err_method,
+                    url_str,
+                    gonet::tls_handshake_io_error(local, remote, &e),
+                )
+            })?;
+        send_over_http1(
+            tls_stream,
+            req,
+            err_method,
+            url_str,
+            local,
+            remote,
+            headers_received,
+        )
+        .await
     } else {
-        send_over_http1(stream, req, err_method, url_str).await
+        send_over_http1(
+            stream,
+            req,
+            err_method,
+            url_str,
+            local,
+            remote,
+            headers_received,
+        )
+        .await
     }
 }
 
@@ -1275,31 +1398,45 @@ async fn send_over_http1<S>(
     req: Request<Full<Bytes>>,
     err_method: &Method,
     url_str: &str,
+    local: Option<SocketAddr>,
+    remote: Option<SocketAddr>,
+    headers_received: &AtomicBool,
 ) -> Result<(u16, Option<String>, Bytes), PromQueryError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
         .await
-        .map_err(|e| format_transport_error(err_method, url_str, e))?;
+        .map_err(|e| {
+            format_transport_error(
+                err_method,
+                url_str,
+                format_hyper_error(&e, local, remote, false),
+            )
+        })?;
     let driver = tokio::spawn(async move {
         let _ = conn.await;
     });
-    let resp = sender
-        .send_request(req)
-        .await
-        .map_err(|e| format_transport_error(err_method, url_str, e))?;
+    let resp = sender.send_request(req).await.map_err(|e| {
+        format_transport_error(
+            err_method,
+            url_str,
+            format_hyper_error(&e, local, remote, false),
+        )
+    })?;
+    // Headers have arrived: Go `client_golang` (`api/client.go` `httpClient.Do`) returns from
+    // `http.Client.Do` here and reads `resp.Body` afterward, so any subsequent I/O error or
+    // context deadline expiry surfaces bare without the `Post "<url>": ` prefix.
+    headers_received.store(true, Ordering::Relaxed);
     let status = resp.status().as_u16();
     let location = resp
         .headers()
         .get(LOCATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let collected = resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| format_transport_error(err_method, url_str, e))?;
+    let collected = resp.into_body().collect().await.map_err(|e| {
+        PromQueryError::Transport(errors::new(format_hyper_error(&e, local, remote, true)))
+    })?;
     driver.abort();
     Ok((status, location, collected.to_bytes()))
 }
@@ -1334,6 +1471,7 @@ async fn send_single_http_request(
         .proxy_for_url(target)
         .map_err(|e| format_transport_error(err_method, &url_str, e))?;
 
+    let headers_received = AtomicBool::new(false);
     let io_fut = async {
         // Plain HTTP through an HTTP(S) proxy uses absolute-form request-target and carries
         // Proxy-Authorization on the request itself; direct requests, HTTPS CONNECT tunnels,
@@ -1368,22 +1506,25 @@ async fn send_single_http_request(
             Some(proxy) => match proxy.scheme {
                 ProxyScheme::Socks5 => {
                     let proxy_authority = proxy.connect_authority();
-                    let mut proxy_stream =
-                        TcpStream::connect((proxy.connect_host.as_str(), proxy.port))
-                            .await
-                            .map_err(|e| {
-                                format_transport_error(
-                                    err_method,
-                                    &url_str,
-                                    format!("proxyconnect tcp: dial tcp {proxy_authority}: {e}"),
-                                )
-                            })?;
+                    let mut proxy_stream = connect_tcp_go(&proxy.connect_host, proxy.port)
+                        .await
+                        .map_err(|e| {
+                            format_transport_error(
+                                err_method,
+                                &url_str,
+                                format!("proxyconnect tcp: {e}"),
+                            )
+                        })?;
                     let _ = proxy_stream.set_nodelay(true);
+                    let local = proxy_stream.local_addr().ok();
+                    let remote = proxy_stream.peer_addr().ok();
                     establish_socks5_tunnel(
                         &mut proxy_stream,
                         &proxy_authority,
                         target,
                         proxy.credentials.as_ref(),
+                        local,
+                        remote,
                     )
                     .await
                     .map_err(|e| format_transport_error(err_method, &url_str, e))?;
@@ -1394,21 +1535,25 @@ async fn send_single_http_request(
                         err_method,
                         &url_str,
                         tls_override,
+                        local,
+                        remote,
+                        &headers_received,
                     )
                     .await?
                 }
                 ProxyScheme::Https => {
-                    let proxy_stream =
-                        TcpStream::connect((proxy.connect_host.as_str(), proxy.port))
-                            .await
-                            .map_err(|e| {
-                                format_transport_error(
-                                    err_method,
-                                    &url_str,
-                                    format!("proxyconnect tcp: {e}"),
-                                )
-                            })?;
+                    let proxy_stream = connect_tcp_go(&proxy.connect_host, proxy.port)
+                        .await
+                        .map_err(|e| {
+                            format_transport_error(
+                                err_method,
+                                &url_str,
+                                format!("proxyconnect tcp: {e}"),
+                            )
+                        })?;
                     let _ = proxy_stream.set_nodelay(true);
+                    let local = proxy_stream.local_addr().ok();
+                    let remote = proxy_stream.peer_addr().ok();
                     let tls_cfg = resolve_tls_config(tls_override)
                         .map_err(|e| format_transport_error(err_method, &url_str, e))?;
                     let proxy_sni =
@@ -1422,13 +1567,24 @@ async fn send_single_http_request(
                     let mut proxy_tls = TlsConnector::from(tls_cfg)
                         .connect(proxy_sni, proxy_stream)
                         .await
-                        .map_err(|e| format_transport_error(err_method, &url_str, e))?;
+                        .map_err(|e| {
+                            format_transport_error(
+                                err_method,
+                                &url_str,
+                                format!(
+                                    "proxyconnect tcp: {}",
+                                    gonet::tls_handshake_io_error(local, remote, &e)
+                                ),
+                            )
+                        })?;
                     if target.https {
                         let auth_hdr = proxy.proxy_auth_header();
                         establish_connect_tunnel(
                             &mut proxy_tls,
                             &target.connect_authority(),
                             auth_hdr.as_deref(),
+                            local,
+                            remote,
                         )
                         .await
                         .map_err(|e| format_transport_error(err_method, &url_str, e))?;
@@ -1439,30 +1595,45 @@ async fn send_single_http_request(
                             err_method,
                             &url_str,
                             tls_override,
+                            local,
+                            remote,
+                            &headers_received,
                         )
                         .await?
                     } else {
-                        send_over_http1(proxy_tls, req, err_method, &url_str).await?
+                        send_over_http1(
+                            proxy_tls,
+                            req,
+                            err_method,
+                            &url_str,
+                            local,
+                            remote,
+                            &headers_received,
+                        )
+                        .await?
                     }
                 }
                 ProxyScheme::Http => {
-                    let mut proxy_stream =
-                        TcpStream::connect((proxy.connect_host.as_str(), proxy.port))
-                            .await
-                            .map_err(|e| {
-                                format_transport_error(
-                                    err_method,
-                                    &url_str,
-                                    format!("proxyconnect tcp: {e}"),
-                                )
-                            })?;
+                    let mut proxy_stream = connect_tcp_go(&proxy.connect_host, proxy.port)
+                        .await
+                        .map_err(|e| {
+                            format_transport_error(
+                                err_method,
+                                &url_str,
+                                format!("proxyconnect tcp: {e}"),
+                            )
+                        })?;
                     let _ = proxy_stream.set_nodelay(true);
+                    let local = proxy_stream.local_addr().ok();
+                    let remote = proxy_stream.peer_addr().ok();
                     if target.https {
                         let auth_hdr = proxy.proxy_auth_header();
                         establish_connect_tunnel(
                             &mut proxy_stream,
                             &target.connect_authority(),
                             auth_hdr.as_deref(),
+                            local,
+                            remote,
                         )
                         .await
                         .map_err(|e| format_transport_error(err_method, &url_str, e))?;
@@ -1473,20 +1644,44 @@ async fn send_single_http_request(
                             err_method,
                             &url_str,
                             tls_override,
+                            local,
+                            remote,
+                            &headers_received,
                         )
                         .await?
                     } else {
-                        send_over_http1(proxy_stream, req, err_method, &url_str).await?
+                        send_over_http1(
+                            proxy_stream,
+                            req,
+                            err_method,
+                            &url_str,
+                            local,
+                            remote,
+                            &headers_received,
+                        )
+                        .await?
                     }
                 }
             },
             None => {
-                let stream = TcpStream::connect((target.connect_host.as_str(), target.port))
+                let stream = connect_tcp_go(&target.connect_host, target.port)
                     .await
                     .map_err(|e| format_transport_error(err_method, &url_str, e))?;
                 let _ = stream.set_nodelay(true);
-                send_over_target_stream(stream, target, req, err_method, &url_str, tls_override)
-                    .await?
+                let local = stream.local_addr().ok();
+                let remote = stream.peer_addr().ok();
+                send_over_target_stream(
+                    stream,
+                    target,
+                    req,
+                    err_method,
+                    &url_str,
+                    tls_override,
+                    local,
+                    remote,
+                    &headers_received,
+                )
+                .await?
             }
         };
 
@@ -1499,7 +1694,13 @@ async fn send_single_http_request(
 
     tokio::time::timeout_at(deadline, io_fut)
         .await
-        .map_err(|_| format_transport_error(err_method, &url_str, "context deadline exceeded"))?
+        .map_err(|_| {
+            if headers_received.load(Ordering::Relaxed) {
+                PromQueryError::Transport(errors::new("context deadline exceeded"))
+            } else {
+                format_transport_error(err_method, &url_str, "context deadline exceeded")
+            }
+        })?
 }
 
 #[derive(Deserialize)]
@@ -3110,11 +3311,11 @@ mod tests {
         .await
         .unwrap_err()
         .to_string();
-        assert!(
-            err.starts_with(&format!(
-                "Post \"http://prom.test:9090/api/v1/query_range\": proxyconnect tcp: dial tcp {dead_proxy_addr}: "
-            )),
-            "{err}"
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://prom.test:9090/api/v1/query_range\": proxyconnect tcp: dial tcp {dead_proxy_addr}: connect: connection refused"
+            )
         );
         assert!(!err.contains("alice") && !err.contains("s3cret"), "{err}");
 
@@ -3141,5 +3342,526 @@ mod tests {
         .to_string();
         hang_srv.abort();
         assert!(err.ends_with("context deadline exceeded"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn dial_and_io_errors_match_go_net_op_error_wording() {
+        let range = PromQueryRange {
+            start: gotime::unix(1_700_000_000, 0),
+            end: gotime::unix(1_700_000_060, 0),
+            step: Duration::from_secs(60),
+        };
+        let no_proxy = ProxyConfig::default();
+
+        // 1. Direct closed port (IP literal and hostname `localhost`) -> exact Go resolved-IP `dial tcp <ip>:<port>: connect: connection refused`.
+        let dead_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_ln.local_addr().unwrap();
+        let dead_port = dead_addr.port();
+        drop(dead_ln);
+        let err = query_range_with_options(
+            &format!("http://{dead_addr}"),
+            "up",
+            &range,
+            Duration::from_secs(2),
+            None,
+            &no_proxy,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://{dead_addr}/api/v1/query_range\": dial tcp {dead_addr}: connect: connection refused"
+            )
+        );
+
+        let expected_localhost = tokio::net::lookup_host(("localhost", dead_port))
+            .await
+            .unwrap()
+            .next()
+            .unwrap();
+        let err = query_range_with_options(
+            &format!("http://localhost:{dead_port}"),
+            "up",
+            &range,
+            Duration::from_secs(2),
+            None,
+            &no_proxy,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://localhost:{dead_port}/api/v1/query_range\": dial tcp {expected_localhost}: connect: connection refused"
+            )
+        );
+
+        // Proxy hostname (`localhost`) also formats the resolved IP in `proxyconnect tcp: dial tcp <ip>:<port>: ...`.
+        for (target_url, cfg) in [
+            (
+                "http://prom.test:9090",
+                ProxyConfig {
+                    http_proxy: format!("http://localhost:{dead_port}"),
+                    ..ProxyConfig::default()
+                },
+            ),
+            (
+                "https://prom.test:9090",
+                ProxyConfig {
+                    https_proxy: format!("https://localhost:{dead_port}"),
+                    ..ProxyConfig::default()
+                },
+            ),
+            (
+                "http://prom.test:9090",
+                ProxyConfig {
+                    http_proxy: format!("socks5://localhost:{dead_port}"),
+                    ..ProxyConfig::default()
+                },
+            ),
+        ] {
+            let err = query_range_with_options(
+                target_url,
+                "up",
+                &range,
+                Duration::from_secs(2),
+                None,
+                &cfg,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "Post \"{target_url}/api/v1/query_range\": proxyconnect tcp: dial tcp {expected_localhost}: connect: connection refused"
+                )
+            );
+        }
+
+        // 2. Direct unresolvable DNS -> Go `dial tcp: lookup <host>: no such host`.
+        let err = query_range_with_options(
+            "http://nohost-1491.invalid:9090",
+            "up",
+            &range,
+            Duration::from_secs(2),
+            None,
+            &no_proxy,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "Post \"http://nohost-1491.invalid:9090/api/v1/query_range\": dial tcp: lookup nohost-1491.invalid: no such host"
+        );
+
+        // Helper: server that reads client bytes, optionally writes a partial reply, then closes cleanly (FIN).
+        async fn spawn_fin_server(
+            reply: &'static [u8],
+        ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+            let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = ln.local_addr().unwrap();
+            let h = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = ln.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(200), sock.read(&mut buf))
+                                .await;
+                        if !reply.is_empty() {
+                            let _ = sock.write_all(reply).await;
+                            let _ = sock.flush().await;
+                        }
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            });
+            (addr, h)
+        }
+
+        // Helper: server that reads client bytes and resets connection (SO_LINGER=0 -> TCP RST).
+        async fn spawn_rst_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+            let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = ln.local_addr().unwrap();
+            let h = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = ln.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(200), sock.read(&mut buf))
+                                .await;
+                        let _ = sock.set_zero_linger();
+                        drop(sock);
+                    });
+                }
+            });
+            (addr, h)
+        }
+
+        let (fin0_addr, fin0_h) = spawn_fin_server(b"").await;
+        let (trunc_addr, trunc_h) =
+            spawn_fin_server(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello").await;
+        let (socks_partial_addr, socks_partial_h) = spawn_fin_server(&[SOCKS5_VERSION]).await;
+        let (rst_addr, rst_h) = spawn_rst_server().await;
+
+        // 3. Direct clean FIN -> EOF; truncated body -> bare `unexpected EOF` (client_golang reads body after client.Do);
+        //    pre-header RST -> `Post "...": read tcp ...`; mid-body RST -> bare `read tcp ...`.
+        let err = query_range_with_options(
+            &format!("http://{fin0_addr}"),
+            "up",
+            &range,
+            Duration::from_secs(2),
+            None,
+            &no_proxy,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            format!("Post \"http://{fin0_addr}/api/v1/query_range\": EOF")
+        );
+
+        let err = query_range_with_options(
+            &format!("http://{trunc_addr}"),
+            "up",
+            &range,
+            Duration::from_secs(2),
+            None,
+            &no_proxy,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, "unexpected EOF");
+
+        let body_rst_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let body_rst_addr = body_rst_ln.local_addr().unwrap();
+        let body_rst_h = tokio::spawn(async move {
+            let Ok((mut sock, _)) = body_rst_ln.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = tokio::time::timeout(Duration::from_millis(200), sock.read(&mut buf)).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello")
+                .await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = sock.set_zero_linger();
+            drop(sock);
+        });
+        let err = query_range_with_options(
+            &format!("http://{body_rst_addr}"),
+            "up",
+            &range,
+            Duration::from_secs(2),
+            None,
+            &no_proxy,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        body_rst_h.abort();
+        assert!(
+            err.starts_with("read tcp 127.0.0.1:")
+                && err.ends_with(&format!(
+                    "->{body_rst_addr}: read: connection reset by peer"
+                )),
+            "{err}"
+        );
+
+        // Header-phase timeout carries `Post "<url>": context deadline exceeded`; body-phase
+        // timeout (headers already received) is bare `context deadline exceeded` (Go client_golang).
+        let hang_hdr_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_hdr_addr = hang_hdr_ln.local_addr().unwrap();
+        let hang_hdr_h = tokio::spawn(async move {
+            let Ok((mut sock, _)) = hang_hdr_ln.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = tokio::time::timeout(Duration::from_millis(200), sock.read(&mut buf)).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let err = query_range_with_options(
+            &format!("http://{hang_hdr_addr}"),
+            "up",
+            &range,
+            Duration::from_millis(120),
+            None,
+            &no_proxy,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        hang_hdr_h.abort();
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://{hang_hdr_addr}/api/v1/query_range\": context deadline exceeded"
+            )
+        );
+
+        let hang_body_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_body_addr = hang_body_ln.local_addr().unwrap();
+        let hang_body_h = tokio::spawn(async move {
+            let Ok((mut sock, _)) = hang_body_ln.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = tokio::time::timeout(Duration::from_millis(200), sock.read(&mut buf)).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello")
+                .await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let err = query_range_with_options(
+            &format!("http://{hang_body_addr}"),
+            "up",
+            &range,
+            Duration::from_millis(120),
+            None,
+            &no_proxy,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        hang_body_h.abort();
+        assert_eq!(err, "context deadline exceeded");
+
+        let err = query_range_with_options(
+            &format!("http://{rst_addr}"),
+            "up",
+            &range,
+            Duration::from_secs(2),
+            None,
+            &no_proxy,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with(&format!(
+                "Post \"http://{rst_addr}/api/v1/query_range\": read tcp 127.0.0.1:"
+            )) && err.ends_with(&format!("->{rst_addr}: read: connection reset by peer")),
+            "{err}"
+        );
+
+        // 4. HTTP/HTTPS/SOCKS5 proxy closed port -> `proxyconnect tcp: dial tcp <proxy>: connect: connection refused`.
+        for (target_url, cfg) in [
+            (
+                "http://prom.test:9090",
+                ProxyConfig {
+                    http_proxy: format!("http://{dead_addr}"),
+                    ..ProxyConfig::default()
+                },
+            ),
+            (
+                "https://prom.test:9090",
+                ProxyConfig {
+                    https_proxy: format!("http://{dead_addr}"),
+                    ..ProxyConfig::default()
+                },
+            ),
+            (
+                "http://prom.test:9090",
+                ProxyConfig {
+                    http_proxy: format!("https://{dead_addr}"),
+                    ..ProxyConfig::default()
+                },
+            ),
+            (
+                "https://prom.test:9090",
+                ProxyConfig {
+                    https_proxy: format!("https://{dead_addr}"),
+                    ..ProxyConfig::default()
+                },
+            ),
+            (
+                "http://prom.test:9090",
+                ProxyConfig {
+                    http_proxy: format!("socks5://{dead_addr}"),
+                    ..ProxyConfig::default()
+                },
+            ),
+        ] {
+            let err = query_range_with_options(
+                target_url,
+                "up",
+                &range,
+                Duration::from_secs(2),
+                None,
+                &cfg,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "Post \"{target_url}/api/v1/query_range\": proxyconnect tcp: dial tcp {dead_addr}: connect: connection refused"
+                )
+            );
+        }
+
+        // 5. HTTPS proxy TLS clean FIN -> `proxyconnect tcp: EOF`.
+        let err = query_range_with_options(
+            "http://prom.test:9090",
+            "up",
+            &range,
+            Duration::from_secs(2),
+            None,
+            &ProxyConfig {
+                http_proxy: format!("https://{fin0_addr}"),
+                ..ProxyConfig::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "Post \"http://prom.test:9090/api/v1/query_range\": proxyconnect tcp: EOF"
+        );
+
+        // 6. HTTP proxy CONNECT clean FIN -> `unexpected EOF`; RST -> `read tcp ...: read: connection reset by peer`.
+        let err = query_range_with_options(
+            "https://prom.test:9090",
+            "up",
+            &range,
+            Duration::from_secs(2),
+            None,
+            &ProxyConfig {
+                https_proxy: format!("http://{fin0_addr}"),
+                ..ProxyConfig::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "Post \"https://prom.test:9090/api/v1/query_range\": unexpected EOF"
+        );
+
+        let err = query_range_with_options(
+            "https://prom.test:9090",
+            "up",
+            &range,
+            Duration::from_secs(2),
+            None,
+            &ProxyConfig {
+                https_proxy: format!("http://{rst_addr}"),
+                ..ProxyConfig::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with(
+                "Post \"https://prom.test:9090/api/v1/query_range\": read tcp 127.0.0.1:"
+            ) && err.ends_with(&format!("->{rst_addr}: read: connection reset by peer")),
+            "{err}"
+        );
+
+        // 7. SOCKS5 DNS failure, clean FIN (0 bytes -> EOF), partial FIN (1 byte -> unexpected EOF), and RST.
+        let err = query_range_with_options(
+            "http://prom.test:9090",
+            "up",
+            &range,
+            Duration::from_secs(2),
+            None,
+            &ProxyConfig {
+                http_proxy: "socks5://nohost-1491.invalid:1080".to_owned(),
+                ..ProxyConfig::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "Post \"http://prom.test:9090/api/v1/query_range\": proxyconnect tcp: dial tcp: lookup nohost-1491.invalid: no such host"
+        );
+
+        let err = query_range_with_options(
+            "http://prom.test:9090",
+            "up",
+            &range,
+            Duration::from_secs(2),
+            None,
+            &ProxyConfig {
+                http_proxy: format!("socks5://{fin0_addr}"),
+                ..ProxyConfig::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://prom.test:9090/api/v1/query_range\": socks connect tcp {fin0_addr}->prom.test:9090: EOF"
+            )
+        );
+
+        let err = query_range_with_options(
+            "http://prom.test:9090",
+            "up",
+            &range,
+            Duration::from_secs(2),
+            None,
+            &ProxyConfig {
+                http_proxy: format!("socks5://{socks_partial_addr}"),
+                ..ProxyConfig::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://prom.test:9090/api/v1/query_range\": socks connect tcp {socks_partial_addr}->prom.test:9090: unexpected EOF"
+            )
+        );
+
+        let err = query_range_with_options(
+            "http://prom.test:9090",
+            "up",
+            &range,
+            Duration::from_secs(2),
+            None,
+            &ProxyConfig {
+                http_proxy: format!("socks5://{rst_addr}"),
+                ..ProxyConfig::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with(&format!(
+                "Post \"http://prom.test:9090/api/v1/query_range\": socks connect tcp {rst_addr}->prom.test:9090: read tcp 127.0.0.1:"
+            )) && err.ends_with(&format!("->{rst_addr}: read: connection reset by peer")),
+            "{err}"
+        );
+
+        fin0_h.abort();
+        trunc_h.abort();
+        socks_partial_h.abort();
+        rst_h.abort();
     }
 }
