@@ -1,3 +1,6 @@
+//! go-file: pkg/server/handler/tikvhandler/tikv_handler.go
+//! go-file: pkg/server/http_status.go
+//!
 //! Core & cluster status HTTP handlers: `/`, `/status`, `/info`, `/info/all`, `/labels`
 //! (`pkg/server/http_status.go` and `pkg/server/handler/tikvhandler/tikv_handler.go`, block `D03.2`).
 

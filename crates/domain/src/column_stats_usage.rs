@@ -1,3 +1,5 @@
+//! go-file: pkg/statistics/handle/usage/predicatecolumn/predicate_column.go
+//!
 //! Direct read-only KV loader for `mysql.column_stats_usage` (`D12.12 SHOW6b`).
 //!
 //! Scans `mysql.column_stats_usage` at a fresh TSO snapshot using `TableInfo`-driven column
