@@ -943,21 +943,19 @@ fn handle_invalid_binding(
     entry: &tidb_sessionctx::context::SqlBindingEntry,
 ) {
     entry.mark_invalid();
-    if let Some(session_handle) = vars.state.session_binding_handle.as_deref().and_then(|s| {
-        s.as_any()
-            .downcast_ref::<crate::session_binding::SessionBindingHandle>()
-    }) && !entry.sql_digest.is_empty()
+    if level == "session"
+        && let Some(session_handle) = vars.state.session_binding_handle.as_deref().and_then(|s| {
+            s.as_any()
+                .downcast_ref::<crate::session_binding::SessionBindingHandle>()
+        })
+        && !entry.sql_digest.is_empty()
         && session_handle
             .drop_session_binding(std::slice::from_ref(&entry.sql_digest))
             .is_err()
     {
         tidb_base::log_info!("drop session bindings failed");
     }
-    if level == "session" {
-        // Session bindings are dropped above; nothing to enqueue globally.
-    } else {
-        // Global invalid-binding deletion in mysql.bind_info deferred per #1406.
-    }
+    // Global AddInvalidGlobalBinding (mysql.bind_info deletion) is deferred per #1406.
 }
 
 /// `buildAndOptimizeLogicalPlanRound`: one build of the logical plan and its optimization.
@@ -1072,7 +1070,7 @@ fn build_and_optimize_with_builder<'ast>(
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
         let names = explain_plan.output_names();
-        return Ok((Arc::new(explain_plan) as PhysicalPlanRef, names, 0.0));
+        return Ok((Arc::new(explain_plan) as PhysicalPlanRef, names, 0.0, true));
     }
     if matches!(
         *node.node,
