@@ -1,8 +1,15 @@
+//! go-file: pkg/parser/auth/caching_sha2.go
+//! go-file: pkg/parser/auth/mysql_native_password.go
+//! go-file: pkg/parser/auth/tidb_sm3.go
+//!
 //! Cryptographic password verification and hashing helpers for MySQL / TiDB authentication
 //! plugins (`mysql_native_password`, `caching_sha2_password`, and `tidb_sm3_password`).
 //!
 //! Includes a pure-Rust, `#![deny(unsafe_code)]` implementation of the GB/T 32905 SM3
-//! cryptographic hash algorithm matching Go `pkg/parser/auth/{tidb_sm3,caching_sha2,auth}.go`.
+//! cryptographic hash algorithm matching Go `pkg/parser/auth/{tidb_sm3,caching_sha2,mysql_native_password}.go`.
+
+// go-exception: M-STD Sha1Hash (inlined via sha1::Sha1::digest)
+// go-exception: M-STD leftRotate (inlined as u32::rotate_left)
 
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
@@ -29,7 +36,7 @@ const B64T: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop
 // ---------------------------------------------------------------------------
 
 /// Decodes a `mysql_native_password` stored hash (`[*]<40 hex chars>`) into 20 raw SHA-1 bytes.
-// go: pkg/parser/auth/auth.go DecodePassword L1
+// go: pkg/parser/auth/mysql_native_password.go DecodePassword L1
 pub fn decode_password(pwd: &str) -> Result<[u8; 20], Error> {
     let bytes = pwd.as_bytes();
     if bytes.is_empty() {
@@ -94,7 +101,7 @@ pub(crate) fn scramble_native_password(salt: &[u8], pwd: &str) -> [u8; 20] {
 
 /// Verifies a `mysql_native_password` client response against the 20-byte `salt` and
 /// 20-byte decoded stored `hpwd` (`SHA1(SHA1(password))`).
-// go: pkg/parser/auth/auth.go CheckScrambledPassword L1
+// go: pkg/parser/auth/mysql_native_password.go CheckScrambledPassword L1
 pub fn check_scrambled_password(salt: &[u8], hpwd: &[u8], auth: &[u8]) -> bool {
     if auth.len() != 20 || hpwd.len() != 20 {
         return false;
@@ -114,31 +121,37 @@ pub fn check_scrambled_password(salt: &[u8], hpwd: &[u8], auth: &[u8]) -> bool {
 // GB/T 32905 SM3 cryptographic hash (pure Rust, zero unsafe)
 // ---------------------------------------------------------------------------
 
+// go: pkg/parser/auth/tidb_sm3.go ff0 L1
 #[inline]
 fn sm3_ff0(x: u32, y: u32, z: u32) -> u32 {
     x ^ y ^ z
 }
 
+// go: pkg/parser/auth/tidb_sm3.go ff1 L1
 #[inline]
 fn sm3_ff1(x: u32, y: u32, z: u32) -> u32 {
     (x & y) | (x & z) | (y & z)
 }
 
+// go: pkg/parser/auth/tidb_sm3.go gg0 L1
 #[inline]
 fn sm3_gg0(x: u32, y: u32, z: u32) -> u32 {
     x ^ y ^ z
 }
 
+// go: pkg/parser/auth/tidb_sm3.go gg1 L1
 #[inline]
 fn sm3_gg1(x: u32, y: u32, z: u32) -> u32 {
     (x & y) | (!x & z)
 }
 
+// go: pkg/parser/auth/tidb_sm3.go p0 L1
 #[inline]
 fn sm3_p0(x: u32) -> u32 {
     x ^ x.rotate_left(9) ^ x.rotate_left(17)
 }
 
+// go: pkg/parser/auth/tidb_sm3.go p1 L1
 #[inline]
 fn sm3_p1(x: u32) -> u32 {
     x ^ x.rotate_left(15) ^ x.rotate_left(23)
