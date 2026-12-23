@@ -929,8 +929,8 @@ pub fn topn_meta_compare(i: &TopNMeta, j: &TopNMeta) -> Ordering {
     i.encoded.cmp(&j.encoded)
 }
 
-// glue: stub of TopN.calculateCount, blocked-by:D11.1 (replaced by TopN::new; spec §2)
-// glue: stub of TopN.onceCalculateCount, blocked-by:D11.1 (replaced by TopN::new; spec §2)
+// go-exception: D11.1-spec TopN.calculateCount (replaced by TopN::new; spec §2)
+// go-exception: D11.1-spec TopN.onceCalculateCount (replaced by TopN::new; spec §2)
 
 #[cfg(test)]
 mod tests {

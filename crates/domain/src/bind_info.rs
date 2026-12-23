@@ -1,3 +1,6 @@
+//! go-file: pkg/bindinfo/binding_cache.go
+//! go-file: pkg/bindinfo/global_handle.go
+//!
 //! Direct read-only KV loader and in-memory LRU cache for `mysql.bind_info` (`D13.2`, `#832`).
 //!
 //! Scans `mysql.bind_info` directly from TiKV via `Storage` + `InfoCache` + `MetaReadPolicy`
@@ -761,7 +764,7 @@ impl FuzzyBindingCache {
     }
 
     /// Looks up candidate enabled bindings in the LRU cache for planner matching.
-    // glue: planner candidate lookup backed by FuzzyBindingCache
+    // go: pkg/bindinfo/binding_cache.go fuzzyBindingCache.getFromMemory L2 (returns lookup result without blocking on storage reload per Decision 4A)
     pub fn candidates(
         &self,
         exact_digest: Option<&str>,
@@ -867,7 +870,7 @@ pub struct BindInfoRow {
     pub plan_digest: String,
 }
 
-// glue: build one SqlBindingEntry from a raw mysql.bind_info row (matching Go newBinding)
+// go: pkg/bindinfo/global_handle.go newBinding L2 (reads BindInfoRow from direct KV instead of chunk.Row)
 fn build_binding_entry(row: BindInfoRow) -> Option<(String, Arc<SqlBindingEntry>)> {
     if row.original_sql == BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK
         || row.source.eq_ignore_ascii_case("builtin")
@@ -1286,7 +1289,7 @@ impl Default for BindInfoCache {
 
 impl BindInfoCache {
     /// Creates an unloaded [`BindInfoCache`] sized from `MemQuotaBindingCache`.
-    // glue: construct unloaded BindInfoCache
+    // go: pkg/bindinfo/global_handle.go NewGlobalBindingHandle L2 (lock-free BindInfoCache + FuzzyBindingCache)
     pub fn new() -> Self {
         let cap = MemQuotaBindingCache.load(Ordering::SeqCst);
         Self {
@@ -1301,6 +1304,7 @@ impl BindInfoCache {
 
     /// Resets the binding cache and clears `last_update_time` (mirrors Go `globalBindingHandle.Reset`).
     // go: pkg/bindinfo/global_handle.go globalBindingHandle.Reset L2 (statusvar registration lives on Domain lifecycle so dropped test domains unregister cleanly)
+    // go: pkg/bindinfo/global_handle.go globalBindingHandle.Clear L2 (clears cache and resets last_update_time together with Reset)
     pub fn reset(&self) {
         let mut snap_guard = self.snapshot.write();
         self.set_last_update_time(*ZeroTimestamp);
@@ -1368,7 +1372,7 @@ impl BindInfoCache {
     }
 
     /// Returns the current [`FuzzyBindingCache`] handle.
-    // glue: expose FuzzyBindingCache for diagnostics and tests
+    // go: pkg/bindinfo/global_handle.go globalBindingHandle.getCache L1
     pub fn fuzzy_cache(&self) -> Arc<FuzzyBindingCache> {
         Arc::clone(&self.fuzzy_cache.read())
     }
@@ -1389,14 +1393,14 @@ impl BindInfoCache {
     /// Replaces the active snapshot atomically, rebuilding the LRU [`FuzzyBindingCache`] only when
     /// the surviving rows changed (so steady-state `bind_info_lease` reloads preserve both lazily
     /// compiled `HintsSet` entries and hot preloaded LRU entries), and updates Prometheus gauges.
-    // glue: swap BindInfoCache snapshot and refresh LRU + metrics
+    // go: pkg/bindinfo/global_handle.go globalBindingHandle.setCache L1
     pub fn store(&self, snapshot: BindInfoSnapshot) {
         self.store_inner(snapshot, false);
     }
 
     /// Forces a full rebuild of the LRU [`FuzzyBindingCache`] from `snapshot` (for explicit
     /// `ADMIN RELOAD BINDINGS`, matching Go `LoadFromStorageToCache(true)`).
-    // glue: forced full rebuild for ADMIN RELOAD BINDINGS (S3)
+    // go: pkg/bindinfo/global_handle.go globalBindingHandle.LoadFromStorageToCache L2 (merges direct-KV BindInfoSnapshot into FuzzyBindingCache)
     pub fn store_full(&self, snapshot: BindInfoSnapshot) {
         self.store_inner(snapshot, true);
     }
@@ -1526,7 +1530,7 @@ impl BindInfoCache {
 
     /// Returns the total number of binding entries currently held in the LRU cache
     /// (Go `globalBindingHandle.Size()`).
-    // glue: total cached binding entries
+    // go: pkg/bindinfo/global_handle.go globalBindingHandle.Size L1
     pub fn size(&self) -> usize {
         self.fuzzy_cache.read().total_bindings()
     }
@@ -1546,13 +1550,13 @@ impl BindInfoCache {
 
     /// Returns all surviving non-`"deleted"` global bindings held in the LRU cache sorted
     /// descending by `(update_time, create_time)` for `SHOW GLOBAL BINDINGS`.
-    // glue: synchronous list of all cached non-deleted global bindings
+    // go: pkg/bindinfo/global_handle.go globalBindingHandle.GetAllGlobalBindings L1
     pub fn all_bindings(&self) -> Vec<Arc<SqlBindingEntry>> {
         self.fuzzy_cache.read().all_bindings_sorted()
     }
 
     /// Looks up candidate enabled bindings in the live LRU cache.
-    // glue: synchronous candidate lookup called by DomainAccessor::sql_binding_candidates
+    // go: pkg/bindinfo/global_handle.go globalBindingHandle.MatchGlobalBinding L2 (returns candidates for planner match_sql_binding)
     pub fn candidates(
         &self,
         exact_digest: Option<&str>,
