@@ -85,7 +85,7 @@ fn write_hex_lower(bytes: &[u8], out: &mut Vec<u8>) {
 }
 
 /// MySQL 4.1+ `PASSWORD()` digest: `"*" + UPPER_HEX(SHA1(SHA1(pass)))` (`auth.EncodePasswordBytes`).
-// glue: MySQL 4.1+ double-SHA1 password encoding helper (auth.EncodePasswordBytes; rank-8 sibling tidb-privilege cannot be imported)
+// go: pkg/parser/auth/mysql_native_password.go EncodePasswordBytes L2 (writes into caller scratch Vec<u8> instead of allocating a String; rank-8 sibling tidb-privilege cannot be imported)
 fn write_mysql_password_bytes(pass: &[u8], out: &mut Vec<u8>) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let stage1 = Sha1::digest(pass);

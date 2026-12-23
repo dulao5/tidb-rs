@@ -3,10 +3,65 @@
 //! go-file: pkg/parser/ast/expressions.go
 //! go-file: pkg/parser/ast/functions.go
 //! go-file: pkg/parser/ast/misc.go
+//! go-file: pkg/parser/format/format.go
+//! go-file: pkg/parser/opcode/opcode.go
+//! go-file: pkg/types/parser_driver/value_expr.go
 //! Restore: port of the Go `Restore(ctx *format.RestoreCtx)` methods for the ported AST subset,
 //! with `format.DefaultRestoreFlags` (single-quoted strings, upper-case keywords, back-quoted
 //! names). Used to verify the hand-ported actions against the `Restore()` texts expected by
 //! parser_test.go. A node built by a still-unported action makes restore fail with `Err`.
+
+// Pre-marker clean-room SQL restorer, typed `Op` enum, and AST literal/param nodes (`D02.2`
+// closed with 0 stubs): only functions with a direct 1:1 correspondence carry `// go:`; the
+// remaining helpers of `format/format.go`, `opcode/opcode.go`, and
+// `parser_driver/value_expr.go` are superseded by the typed Rust AST and `restore.rs`.
+// go-exception: D02.2-cleanroom IndentFormatter (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom indentFormatter.format (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom indentFormatter.Format (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom FlatFormatter (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom flatFormatter.Format (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.has (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasWithoutTableNameFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasStringSingleQuotesFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasStringDoubleQuotesFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasStringEscapeBackslashFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasKeyWordUppercaseFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasKeyWordLowercaseFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasNameUppercaseFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasNameLowercaseFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasNameDoubleQuotesFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasNameBackQuotesFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasSpacesAroundBinaryOperationFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasRestoreBracketAroundBinaryOperation (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasStringWithoutDefaultCharset (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasStringWithoutCharset (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasTiDBSpecialCommentFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasSkipPlacementRuleForRestoreFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasRestoreWithTTLEnableOff (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasRestoreForNonPrepPlanCache (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom NewRestoreCtx (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreCtx.WriteWithSpecialComments (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreCtx.WritePlain (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreCtx.WritePlainf (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Op.String (clean-room typed Op enum in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Op.Format (clean-room typed Op enum in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Op.IsKeyword (clean-room typed Op enum in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Op.Restore (clean-room typed Op enum in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom init (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ValueExpr.SetValue (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ValueExpr.Restore (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ValueExpr.GetDatumString (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ValueExpr.Format (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom WrapInSingleQuotes (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom UnwrapFromSingleQuotes (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom newValueExpr (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ValueExpr.SetProjectionOffset (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ValueExpr.GetProjectionOffset (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ValueExpr.Accept (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ParamMarkerExpr.Restore (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom newParamMarkerExpr (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ParamMarkerExpr.Format (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ParamMarkerExpr.Accept (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
 use std::cell::RefCell;
 
 use crate::ast::*;
