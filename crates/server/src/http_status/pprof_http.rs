@@ -217,12 +217,33 @@ mod unix_cpu {
 
     const CPU_SAMPLE_FREQUENCY_HZ: i32 = 100;
     // Shared-object name substrings skipped in the SIGPROF handler before unwinding
-    // (jemalloc is statically linked, while libgcc / libc guard against unwinding inside
-    // libgcc `_Unwind_Backtrace` or libc locks).
-    const CPU_SAMPLE_BLOCKLIST: &[&str] = &["libc", "libgcc", "pthread", "vdso"];
+    // (jemalloc is statically linked, while libgcc / libc / macOS libunwind & libsystem guard
+    // against unwinding inside unwinder or allocator/loader locks).
+    const CPU_SAMPLE_BLOCKLIST: &[&str] = &[
+        "libc",
+        "libgcc",
+        "pthread",
+        "vdso",
+        "libunwind",
+        "libsystem_c",
+        "libsystem_malloc",
+        "dyld",
+    ];
     const ROUND_DURATION: Duration = Duration::from_secs(1);
+    // Drain the 1 MiB double-buffer every 100 ms (matching Go `runtime/pprof/pprof.go:863`
+    // `profileWriter`) so the fixed 1 MiB buffer sustains ~8k samples/s (~80 busy cores at 100 Hz)
+    // while still emitting one merged profile round per second.
+    const DRAIN_INTERVAL: Duration = Duration::from_millis(100);
+    // Synthetic function name for dropped samples, matching Go `runtime/pprof/pprof.go:332`.
+    const LOST_PROFILE_EVENT_FN: &str = "runtime/pprof.lostProfileEvent";
 
-    type RoundMessage = Result<Arc<protos::Profile>, String>;
+    struct RoundData {
+        profile: protos::Profile,
+        dropped_buffer_full: u64,
+        dropped_unwind_busy: u64,
+    }
+
+    type RoundMessage = Result<Arc<RoundData>, String>;
 
     struct ProfilerState {
         next_id: u64,
@@ -324,19 +345,34 @@ mod unix_cpu {
             let rounds_needed = seconds.max(1);
             let mut sub = self.subscribe()?;
             let mut acc = ProfileAccumulator::new();
+            let mut total_dropped_full = 0u64;
+            let mut total_dropped_busy = 0u64;
 
             for _ in 0..rounds_needed {
                 let Some(round_res) = sub.rx.recv().await else {
                     return Err("cpu profiler stopped unexpectedly".to_owned());
                 };
                 let round = round_res?;
-                acc.merge_round(&round);
+                total_dropped_full = total_dropped_full.saturating_add(round.dropped_buffer_full);
+                total_dropped_busy = total_dropped_busy.saturating_add(round.dropped_unwind_busy);
+                acc.merge_round(&round.profile);
                 drop(round);
             }
 
             // Unregister immediately before finalizing/gzipping so the sampler can stop and clear
             // the DWARF symbol cache if we were the last active consumer.
             drop(sub);
+
+            let total_dropped = total_dropped_full.saturating_add(total_dropped_busy);
+            if total_dropped > 0 {
+                tidb_base::log_warn!(
+                    "cpu profile dropped samples (emitted as runtime/pprof.lostProfileEvent)",
+                    "seconds" => seconds,
+                    "dropped_buffer_full" => total_dropped_full,
+                    "dropped_unwind_busy" => total_dropped_busy,
+                    "total_dropped" => total_dropped,
+                );
+            }
 
             tokio::task::spawn_blocking(move || {
                 let merged = acc.into_profile()?;
@@ -348,6 +384,11 @@ mod unix_cpu {
 
         pub(super) fn is_running(&self) -> bool {
             self.shared.state.lock().map(|g| g.running).unwrap_or(false)
+        }
+
+        #[cfg(test)]
+        pub(super) fn generation(&self) -> u64 {
+            self.shared.state.lock().map(|g| g.generation).unwrap_or(0)
         }
 
         #[cfg(test)]
@@ -388,12 +429,13 @@ mod unix_cpu {
         }
     }
 
-    fn build_round_profile(
+    pub(super) fn build_round_profile(
         raw_samples: &HashMap<RawStackKey, u64>,
         sym_cache: &mut HashMap<usize, ResolvedFrame>,
         frequency_hz: i32,
         round_start_wall: SystemTime,
         round_duration: Duration,
+        dropped_samples: u64,
     ) -> protos::Profile {
         let mut string_table = vec![String::new()];
         let mut string_map: HashMap<String, i64> = HashMap::new();
@@ -504,6 +546,38 @@ mod unix_cpu {
             });
         }
 
+        if dropped_samples > 0 {
+            let lost_name = intern(LOST_PROFILE_EVENT_FN);
+            let fn_id = *fn_map.entry((lost_name, lost_name, 0)).or_insert_with(|| {
+                let id = fn_table.len() as u64 + 1;
+                fn_table.push(protos::Function {
+                    id,
+                    name: lost_name,
+                    system_name: lost_name,
+                    filename: 0,
+                    start_line: 0,
+                });
+                id
+            });
+            let loc_id = loc_table.len() as u64 + 1;
+            loc_table.push(protos::Location {
+                id: loc_id,
+                mapping_id: 0,
+                address: 0,
+                line: vec![protos::Line {
+                    function_id: fn_id,
+                    line: 0,
+                }],
+                is_folded: false,
+            });
+            let dropped_i64 = dropped_samples.min(i64::MAX as u64) as i64;
+            samples.push(protos::Sample {
+                location_id: vec![loc_id],
+                value: vec![dropped_i64, dropped_i64.saturating_mul(period)],
+                label: Vec::new(),
+            });
+        }
+
         let samples_vt = protos::ValueType {
             ty: samples_str,
             unit: count_str,
@@ -583,36 +657,60 @@ mod unix_cpu {
             loop {
                 let round_start_wall = SystemTime::now();
                 let round_start = Instant::now();
-                let deadline = round_start + ROUND_DURATION;
+                let round_deadline = round_start + ROUND_DURATION;
+                raw_samples.clear();
+                let mut round_dropped_full = 0u64;
+                let mut round_dropped_busy = 0u64;
                 let mut aborted_empty = false;
 
-                {
-                    let Ok(mut guard) = shared.state.lock() else {
-                        return;
-                    };
-                    loop {
-                        if guard.consumers.is_empty() {
-                            aborted_empty = true;
-                            break;
-                        }
-                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                            break;
-                        };
-                        if rem.is_zero() {
-                            break;
-                        }
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "dedicated OS cpu-profiler thread, off tokio runtime"
-                        )]
-                        let Ok((g, wait_res)) = shared.cvar.wait_timeout(guard, rem) else {
+                loop {
+                    let now = Instant::now();
+                    if now >= round_deadline {
+                        break;
+                    }
+                    let next_drain = (now + DRAIN_INTERVAL).min(round_deadline);
+                    {
+                        let Ok(mut guard) = shared.state.lock() else {
                             return;
                         };
-                        guard = g;
-                        if wait_res.timed_out() {
-                            break;
+                        loop {
+                            if guard.consumers.is_empty() {
+                                aborted_empty = true;
+                                break;
+                            }
+                            let Some(rem) = next_drain.checked_duration_since(Instant::now())
+                            else {
+                                break;
+                            };
+                            if rem.is_zero() {
+                                break;
+                            }
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "dedicated OS cpu-profiler thread, off tokio runtime"
+                            )]
+                            let Ok((g, wait_res)) = shared.cvar.wait_timeout(guard, rem) else {
+                                return;
+                            };
+                            guard = g;
+                            if wait_res.timed_out() {
+                                break;
+                            }
                         }
                     }
+
+                    if aborted_empty {
+                        break;
+                    }
+
+                    let Some(session_ref) = exit_guard.session.as_mut() else {
+                        return;
+                    };
+                    let stats = session_ref.drain_into(&mut raw_samples);
+                    round_dropped_full =
+                        round_dropped_full.saturating_add(stats.dropped_buffer_full);
+                    round_dropped_busy =
+                        round_dropped_busy.saturating_add(stats.dropped_unwind_busy);
                 }
 
                 if aborted_empty {
@@ -623,16 +721,21 @@ mod unix_cpu {
                 let Some(session_ref) = exit_guard.session.as_mut() else {
                     return;
                 };
-                let _stats = session_ref.drain_round(&mut raw_samples);
                 let freq = session_ref.frequency_hz();
+                let total_dropped = round_dropped_full.saturating_add(round_dropped_busy);
                 let profile = build_round_profile(
                     &raw_samples,
                     &mut sym_cache,
                     freq,
                     round_start_wall,
                     round_duration,
+                    total_dropped,
                 );
-                let msg: RoundMessage = Ok(Arc::new(profile));
+                let msg: RoundMessage = Ok(Arc::new(RoundData {
+                    profile,
+                    dropped_buffer_full: round_dropped_full,
+                    dropped_unwind_busy: round_dropped_busy,
+                }));
 
                 let Ok(mut guard) = shared.state.lock() else {
                     return;
@@ -1617,6 +1720,162 @@ mod tests {
                 .wait_until_stopped(std::time::Duration::from_secs(10))
                 .await,
             "background cpu-profiler thread must stop after last consumer drops"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_round_profile_emits_lost_profile_event_and_merges_across_rounds() {
+        use std::collections::HashMap;
+        use std::time::{Duration, SystemTime};
+
+        let raw = HashMap::new();
+        let mut sym_cache = HashMap::new();
+        let round1 = unix_cpu::build_round_profile(
+            &raw,
+            &mut sym_cache,
+            100,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(10),
+            Duration::from_secs(1),
+            7,
+        );
+        let round2 = unix_cpu::build_round_profile(
+            &raw,
+            &mut sym_cache,
+            100,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(11),
+            Duration::from_secs(1),
+            5,
+        );
+
+        let mut acc = unix_cpu::ProfileAccumulator::new();
+        acc.merge_round(&round1);
+        acc.merge_round(&round2);
+        let merged = acc.into_profile().unwrap();
+
+        assert_eq!(merged.sample.len(), 1);
+        assert_eq!(merged.sample[0].value, vec![12, 120_000_000]);
+        assert!(
+            merged
+                .string_table
+                .iter()
+                .any(|s| s == "runtime/pprof.lostProfileEvent"),
+            "expected synthetic runtime/pprof.lostProfileEvent function in merged profile"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn overlapping_and_staggered_http_profiles_share_single_session_and_restart_cleanly() {
+        use std::io::Read as _;
+
+        use flate2::read::GzDecoder;
+        use pprof::protos;
+        use pprof::protos::Message as _;
+
+        let _guard = CPU_TEST_LOCK.lock().await;
+        // Ensure no previous test left the sampler running.
+        assert!(
+            unix_cpu::GLOBAL_CPU_PROFILER
+                .wait_until_stopped(std::time::Duration::from_secs(10))
+                .await
+        );
+
+        let gen_before = unix_cpu::GLOBAL_CPU_PROFILER.generation();
+        let ctx = test_ctx(None);
+
+        // Start a 3s profile first.
+        let long_task = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let r = req("/debug/pprof/profile", Some("seconds=3"));
+                handle_pprof("profile", &r, &ctx).await
+            }
+        });
+
+        // Wait until the background sampler thread has started for the 3s request.
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        assert!(
+            unix_cpu::GLOBAL_CPU_PROFILER.is_running(),
+            "sampler should be running for active 3s profile"
+        );
+        let gen_during = unix_cpu::GLOBAL_CPU_PROFILER.generation();
+        assert_eq!(
+            gen_during,
+            gen_before + 1,
+            "3s profile should start exactly one sampler generation"
+        );
+
+        // Stagger an overlapping 1s profile while the 3s profile is in flight.
+        let r_short = req("/debug/pprof/profile", Some("seconds=1"));
+        let short_resp = handle_pprof("profile", &r_short, &ctx).await;
+        assert_eq!(
+            short_resp.status, 200,
+            "overlapping 1s profile must succeed"
+        );
+        assert!(
+            unix_cpu::GLOBAL_CPU_PROFILER.is_running(),
+            "sampler must stay running while 3s profile is still active"
+        );
+        assert_eq!(
+            unix_cpu::GLOBAL_CPU_PROFILER.generation(),
+            gen_during,
+            "overlapping profile must share the single active sampler generation"
+        );
+
+        // Wait for the 3s profile to complete.
+        let long_resp = long_task.await.unwrap();
+        assert_eq!(long_resp.status, 200, "3s profile must succeed");
+        assert_eq!(
+            unix_cpu::GLOBAL_CPU_PROFILER.generation(),
+            gen_during,
+            "no extra sampler generation should start while 3s profile ran"
+        );
+
+        // Decode both gzipped profiles and verify valid pprof payloads.
+        for (label, body, min_dur_ns) in [
+            ("1s", &short_resp.body, 500_000_000i64),
+            ("3s", &long_resp.body, 2_000_000_000i64),
+        ] {
+            let mut decoder = GzDecoder::new(body.as_slice());
+            let mut decoded = Vec::new();
+            decoder.read_to_end(&mut decoded).unwrap();
+            let profile = protos::Profile::decode(decoded.as_slice()).unwrap();
+            assert!(
+                profile.duration_nanos >= min_dur_ns,
+                "{label} profile duration_nanos {} below expected {}",
+                profile.duration_nanos,
+                min_dur_ns
+            );
+        }
+
+        // Wait for the sampler to stop after the last consumer exits.
+        assert!(
+            unix_cpu::GLOBAL_CPU_PROFILER
+                .wait_until_stopped(std::time::Duration::from_secs(10))
+                .await,
+            "sampler must stop cleanly after last overlapping consumer finishes"
+        );
+
+        // Immediately start a brand-new 1s profile right after stop — must not hit AlreadyRunning.
+        let r_restart = req("/debug/pprof/profile", Some("seconds=1"));
+        let restart_resp = handle_pprof("profile", &r_restart, &ctx).await;
+        assert_eq!(
+            restart_resp.status,
+            200,
+            "immediate restart after stop must succeed without AlreadyRunning: {:?}",
+            String::from_utf8_lossy(&restart_resp.body)
+        );
+        assert_eq!(
+            unix_cpu::GLOBAL_CPU_PROFILER.generation(),
+            gen_during + 1,
+            "restarted profile should advance generation cleanly"
+        );
+        assert!(
+            unix_cpu::GLOBAL_CPU_PROFILER
+                .wait_until_stopped(std::time::Duration::from_secs(10))
+                .await,
+            "sampler must stop cleanly after restarted profile finishes"
         );
     }
 }

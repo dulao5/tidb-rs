@@ -44,8 +44,11 @@ struct SampleSlot {
 
 // SAFETY: Concurrent access to `words` is strictly partitioned by the single-writer
 // `SIGNAL_UNWIND_BUSY` guard (writers only touch `cur..cur+rec_len` before publishing `write_pos`
-// with `Release`) and the double-buffer `active_idx` + `writers` handshake (the drainer only reads
-// the inactive slot after `writers == 0` with `Acquire`).
+// with `Release`) and the double-buffer Dekker `SeqCst` handshake (`writers.fetch_add(1, SeqCst)`
+// -> `active_idx.load(SeqCst)` in the handler vs `active_idx.store(new_idx, SeqCst)` ->
+// `writers.load(SeqCst)` in `drain_into`). Under `SeqCst` total order, once the drainer observes
+// `writers == 0` after flipping `active_idx`, no writer can enter this slot until a subsequent
+// flip, giving the drainer exclusive access to `words` and `write_pos`.
 unsafe impl Sync for SampleSlot {}
 
 impl SampleSlot {
@@ -59,16 +62,118 @@ impl SampleSlot {
             writers: AtomicUsize::new(0),
         }
     }
+
+    /// Appends one variable-length `[header, tid, name_w0, name_w1, ip_0..ip_{depth-1}]` record
+    /// into this slot. Returns `false` if the slot does not have room (without partial writes).
+    ///
+    /// # Safety
+    /// Caller must guarantee exclusive writer access to `words[write_pos..]` (either in the
+    /// `SIGPROF` handler while holding `SIGNAL_UNWIND_BUSY` and `self.writers > 0` after the
+    /// `SeqCst` slot-flip handshake, or in a single-threaded unit test owning `self`).
+    // glue: shared record append helper used by signal handler and unit tests
+    #[inline]
+    unsafe fn try_append(
+        &self,
+        tid: u64,
+        name: &[u8; MAX_THREAD_NAME],
+        name_len: usize,
+        ips: &[usize],
+    ) -> bool {
+        let depth = ips.len().min(MAX_DEPTH);
+        if depth == 0 {
+            return false;
+        }
+        let clamped_name_len = name_len.min(MAX_THREAD_NAME);
+        let rec_len = RECORD_HEADER_WORDS + depth;
+        let cur = self.write_pos.load(Ordering::Relaxed);
+        if cur.saturating_add(rec_len) > self.words.len() {
+            return false;
+        }
+        let name_w0 = u64::from_ne_bytes([
+            name[0], name[1], name[2], name[3], name[4], name[5], name[6], name[7],
+        ]) as usize;
+        let name_w1 = u64::from_ne_bytes([
+            name[8], name[9], name[10], name[11], name[12], name[13], name[14], name[15],
+        ]) as usize;
+        let header = (depth << 8) | (clamped_name_len & 0xff);
+        // SAFETY: Caller guarantees exclusive writer access to `cur..cur + rec_len`, and
+        // `cur + rec_len <= self.words.len()` was verified above.
+        unsafe {
+            *self.words[cur].get() = header;
+            *self.words[cur + 1].get() = tid as usize;
+            *self.words[cur + 2].get() = name_w0;
+            *self.words[cur + 3].get() = name_w1;
+            for (i, &ip) in ips.iter().take(depth).enumerate() {
+                *self.words[cur + RECORD_HEADER_WORDS + i].get() = ip;
+            }
+        }
+        self.write_pos.store(cur + rec_len, Ordering::Release);
+        true
+    }
+
+    /// Reads all complete records from this inactive slot into `out` and resets `write_pos` to 0.
+    ///
+    /// # Safety
+    /// Caller must guarantee exclusive access to this slot (the slot is inactive and
+    /// `self.writers.load(Ordering::SeqCst) == 0` after the `SeqCst` flip, or single-threaded
+    /// unit test).
+    // glue: shared record drain helper used by CpuSamplerSession and unit tests
+    unsafe fn drain_records(&self, out: &mut HashMap<RawStackKey, u64>) -> u64 {
+        let written = self.write_pos.load(Ordering::Acquire).min(self.words.len());
+        let mut cursor = 0usize;
+        let mut samples = 0u64;
+        while cursor + RECORD_HEADER_WORDS <= written {
+            // SAFETY: Caller guarantees exclusive read access to `self.words[0..written]`.
+            let (header, tid, name_w0, name_w1) = unsafe {
+                (
+                    *self.words[cursor].get(),
+                    *self.words[cursor + 1].get() as u64,
+                    *self.words[cursor + 2].get() as u64,
+                    *self.words[cursor + 3].get() as u64,
+                )
+            };
+            let depth = header >> 8;
+            let name_len = (header & 0xff).min(MAX_THREAD_NAME) as u8;
+            if depth == 0 || depth > MAX_DEPTH {
+                break;
+            }
+            let rec_end = cursor + RECORD_HEADER_WORDS + depth;
+            if rec_end > written {
+                break;
+            }
+            let mut ips = Vec::with_capacity(depth);
+            for i in 0..depth {
+                // SAFETY: `cursor + RECORD_HEADER_WORDS + i < rec_end <= written <= self.words.len()`.
+                let ip = unsafe { *self.words[cursor + RECORD_HEADER_WORDS + i].get() };
+                ips.push(ip);
+            }
+            let mut thread_name = [0u8; MAX_THREAD_NAME];
+            thread_name[0..8].copy_from_slice(&name_w0.to_ne_bytes());
+            thread_name[8..16].copy_from_slice(&name_w1.to_ne_bytes());
+
+            let key = RawStackKey {
+                ips,
+                thread_id: tid,
+                thread_name,
+                thread_name_len: name_len,
+            };
+            *out.entry(key).or_insert(0) += 1;
+            samples += 1;
+            cursor = rec_end;
+        }
+        self.write_pos.store(0, Ordering::Release);
+        samples
+    }
 }
 
 struct SamplerState {
     buffers: [SampleSlot; 2],
     active_idx: AtomicUsize,
     blocklist_segments: Box<[(usize, usize)]>,
-    active: AtomicBool,
     excluded_tid: AtomicU64,
     dropped_buffer_full: AtomicU64,
     dropped_unwind_busy: AtomicU64,
+    observed_samples: AtomicU64,
 }
 
 impl SamplerState {
@@ -136,7 +241,10 @@ impl InFlightGuard {
     // glue: increment in-flight signal handler counter
     #[inline]
     fn enter() -> Self {
-        IN_FLIGHT_SIGNALS.fetch_add(1, Ordering::AcqRel);
+        // `SeqCst` pairs with `ACTIVE_STATE.load(SeqCst)` here and with
+        // `ACTIVE_STATE.store(null, SeqCst)` -> `IN_FLIGHT_SIGNALS.load(SeqCst)` in
+        // `cleanup_state` (Dekker store-then-load handshake).
+        IN_FLIGHT_SIGNALS.fetch_add(1, Ordering::SeqCst);
         Self
     }
 }
@@ -266,24 +374,9 @@ fn read_thread_name(current_thread: libc::pthread_t, out: &mut [u8; MAX_THREAD_N
         }
     }
 
-    // Fallback: format thread id as ASCII decimal into `out` with zero allocation.
-    let mut n = current_thread as usize as u128;
-    let mut tmp = [0u8; 32];
-    let mut digits = 0usize;
-    if n == 0 {
-        out[0] = b'0';
-        return 1;
-    }
-    while n > 0 && digits < tmp.len() {
-        tmp[digits] = b'0' + (n % 10) as u8;
-        n /= 10;
-        digits += 1;
-    }
-    let len = digits.min(MAX_THREAD_NAME);
-    for (i, dst) in out.iter_mut().take(len).enumerate() {
-        *dst = tmp[digits - 1 - i];
-    }
-    len
+    // Leave empty so `RawStackKey::thread_name_or_id()` formats `ThreadId(<tid>)`, matching
+    // `pprof-rs` and avoiding 16-byte truncation of 64-bit `pthread_t` pointers on Linux.
+    0
 }
 
 /// Async-signal-safe `SIGPROF` handler.
@@ -300,18 +393,17 @@ extern "C" fn tidb_cpu_prof_signal_handler(
     let _errno = ErrnoGuard::new();
     let _in_flight = InFlightGuard::enter();
 
-    let state_ptr = ACTIVE_STATE.load(Ordering::Acquire);
+    let state_ptr = ACTIVE_STATE.load(Ordering::SeqCst);
     if state_ptr.is_null() {
         return;
     }
-    // SAFETY: `IN_FLIGHT_SIGNALS` was incremented with `AcqRel` before loading `ACTIVE_STATE`,
-    // and `CpuSamplerSession::drop` clears `ACTIVE_STATE` and waits until `IN_FLIGHT_SIGNALS == 0`
-    // before freeing `SamplerState`. Therefore `state_ptr` remains valid for the lifetime of
-    // `_in_flight`.
+    // SAFETY: Dekker `SeqCst` handshake with `cleanup_state`:
+    //   * Handler: `IN_FLIGHT_SIGNALS.fetch_add(1, SeqCst)` then `ACTIVE_STATE.load(SeqCst)`.
+    //   * Shutdown: `ACTIVE_STATE.store(null, SeqCst)` then `IN_FLIGHT_SIGNALS.load(SeqCst)`.
+    // Under the `SeqCst` total order, it is impossible for `cleanup_state` to observe
+    // `IN_FLIGHT_SIGNALS == 0` while this handler observes a non-null `state_ptr`. Therefore
+    // `state_ptr` remains valid for the entire lifetime of `_in_flight`.
     let state = unsafe { &*state_ptr };
-    if !state.active.load(Ordering::Acquire) {
-        return;
-    }
 
     // SAFETY: `pthread_self()` is async-signal-safe on POSIX systems.
     let current_thread = unsafe { libc::pthread_self() };
@@ -331,6 +423,7 @@ extern "C" fn tidb_cpu_prof_signal_handler(
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
+        state.observed_samples.fetch_add(1, Ordering::Relaxed);
         state.dropped_unwind_busy.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -344,8 +437,11 @@ extern "C" fn tidb_cpu_prof_signal_handler(
     unsafe {
         backtrace::trace_unsynchronized(|frame| {
             if depth < MAX_DEPTH {
-                ips[depth] = frame.ip() as usize;
-                depth += 1;
+                let ip = frame.ip() as usize;
+                if ip != 0 {
+                    ips[depth] = ip;
+                    depth += 1;
+                }
                 depth < MAX_DEPTH
             } else {
                 false
@@ -358,18 +454,14 @@ extern "C" fn tidb_cpu_prof_signal_handler(
 
     let mut name = [0u8; MAX_THREAD_NAME];
     let name_len = read_thread_name(current_thread, &mut name);
-    let name_w0 = u64::from_ne_bytes([
-        name[0], name[1], name[2], name[3], name[4], name[5], name[6], name[7],
-    ]) as usize;
-    let name_w1 = u64::from_ne_bytes([
-        name[8], name[9], name[10], name[11], name[12], name[13], name[14], name[15],
-    ]) as usize;
 
-    // Acquire the active double-buffer slot via lock-free `active_idx` + `writers` handshake.
+    // Acquire the active double-buffer slot via the `SeqCst` Dekker handshake:
+    //   * Handler: `writers.fetch_add(1, SeqCst)` then `active_idx.load(SeqCst)`.
+    //   * Drainer: `active_idx.store(new_idx, SeqCst)` then `writers.load(SeqCst)`.
     let slot_idx = loop {
         let idx = state.active_idx.load(Ordering::Acquire);
-        state.buffers[idx].writers.fetch_add(1, Ordering::AcqRel);
-        if state.active_idx.load(Ordering::Acquire) == idx {
+        state.buffers[idx].writers.fetch_add(1, Ordering::SeqCst);
+        if state.active_idx.load(Ordering::SeqCst) == idx {
             break idx;
         }
         state.buffers[idx].writers.fetch_sub(1, Ordering::Release);
@@ -377,26 +469,12 @@ extern "C" fn tidb_cpu_prof_signal_handler(
     let slot = &state.buffers[slot_idx];
     let _slot_guard = SlotWriterGuard(slot);
 
-    let rec_len = RECORD_HEADER_WORDS + depth;
-    let cur = slot.write_pos.load(Ordering::Relaxed);
-    if cur.saturating_add(rec_len) > slot.words.len() {
+    state.observed_samples.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: `SIGNAL_UNWIND_BUSY` ensures we are the sole writer, and the `SeqCst` handshake
+    // above guarantees `drain_into` cannot read `slot` while `_slot_guard` holds `writers > 0`.
+    if !unsafe { slot.try_append(tid, &name, name_len, &ips[..depth]) } {
         state.dropped_buffer_full.fetch_add(1, Ordering::Relaxed);
-        return;
     }
-
-    let header = (depth << 8) | (name_len & 0xff);
-    // SAFETY: `SIGNAL_UNWIND_BUSY` ensures we are the sole writer, `slot.writers > 0` prevents
-    // the drainer from reading this slot, and `cur + rec_len <= slot.words.len()` was just verified.
-    unsafe {
-        *slot.words[cur].get() = header;
-        *slot.words[cur + 1].get() = tid as usize;
-        *slot.words[cur + 2].get() = name_w0;
-        *slot.words[cur + 3].get() = name_w1;
-        for (i, &ip) in ips.iter().take(depth).enumerate() {
-            *slot.words[cur + RECORD_HEADER_WORDS + i].get() = ip;
-        }
-    }
-    slot.write_pos.store(cur + rec_len, Ordering::Release);
 }
 
 // glue: resolve shared-object address ranges for signal-handler blocklist once per session
@@ -488,6 +566,15 @@ impl CpuSamplerSession {
     /// with a precomputed shared-library `blocklist`.
     // glue: start bounded 1 MiB double-buffered SIGPROF session
     pub fn start(frequency_hz: i32, blocklist: &[&str]) -> Result<Self, SamplerError> {
+        Self::start_with_slot_words(frequency_hz, blocklist, BUFFER_WORDS_PER_SLOT)
+    }
+
+    // glue: internal constructor allowing unit tests to exercise small slot capacities
+    fn start_with_slot_words(
+        frequency_hz: i32,
+        blocklist: &[&str],
+        slot_words: usize,
+    ) -> Result<Self, SamplerError> {
         if !(1..=MAX_FREQUENCY_HZ).contains(&frequency_hz) {
             return Err(SamplerError::InvalidFrequency(frequency_hz));
         }
@@ -504,19 +591,16 @@ impl CpuSamplerSession {
 
         let blocklist_segments = collect_blocklist_segments(blocklist);
         let state = Box::new(SamplerState {
-            buffers: [
-                SampleSlot::new(BUFFER_WORDS_PER_SLOT),
-                SampleSlot::new(BUFFER_WORDS_PER_SLOT),
-            ],
+            buffers: [SampleSlot::new(slot_words), SampleSlot::new(slot_words)],
             active_idx: AtomicUsize::new(0),
             blocklist_segments,
-            active: AtomicBool::new(true),
             excluded_tid: AtomicU64::new(0),
             dropped_buffer_full: AtomicU64::new(0),
             dropped_unwind_busy: AtomicU64::new(0),
+            observed_samples: AtomicU64::new(0),
         });
         let state_ptr = Box::into_raw(state);
-        ACTIVE_STATE.store(state_ptr, Ordering::Release);
+        ACTIVE_STATE.store(state_ptr, Ordering::SeqCst);
 
         if let Err(err) = install_signal_handler() {
             cleanup_state(state_ptr);
@@ -540,68 +624,34 @@ impl CpuSamplerSession {
 
     /// Swaps the active double-buffer slot and drains all samples collected since the previous
     /// call into `out` (clearing `out` first so callers reuse its allocation across rounds).
-    // glue: lock-free double-buffer swap and sample drain
+    // glue: lock-free double-buffer swap and sample drain (clearing map first)
     pub fn drain_round(&mut self, out: &mut HashMap<RawStackKey, u64>) -> DrainStats {
         out.clear();
+        self.drain_into(out)
+    }
+
+    /// Swaps the active double-buffer slot and accumulates all samples collected since the
+    /// previous drain into `out` without clearing existing entries.
+    // glue: lock-free double-buffer swap and sample accumulation
+    pub fn drain_into(&mut self, out: &mut HashMap<RawStackKey, u64>) -> DrainStats {
         // SAFETY: `self` exclusively owns `self.state_ptr` until `Drop`.
         let state = unsafe { &*self.state_ptr };
 
-        // Flip active slot so signal handlers immediately write into the fresh slot while we
-        // exclusively read the old slot.
+        // Flip active slot using `SeqCst` to complete the Dekker handshake with signal handlers:
+        //   * Drainer: `active_idx.store(new_idx, SeqCst)` then `slot.writers.load(SeqCst)`.
+        //   * Handler: `slot.writers.fetch_add(1, SeqCst)` then `active_idx.load(SeqCst)`.
         let old_idx = state.active_idx.load(Ordering::Relaxed);
         let new_idx = 1 - old_idx;
-        state.active_idx.store(new_idx, Ordering::Release);
+        state.active_idx.store(new_idx, Ordering::SeqCst);
 
         let slot = &state.buffers[old_idx];
-        while slot.writers.load(Ordering::Acquire) != 0 {
+        while slot.writers.load(Ordering::SeqCst) != 0 {
             std::hint::spin_loop();
         }
 
-        let written = slot.write_pos.load(Ordering::Acquire).min(slot.words.len());
-        let mut cursor = 0usize;
-        let mut samples = 0u64;
-        while cursor + RECORD_HEADER_WORDS <= written {
-            // SAFETY: `old_idx` is inactive and `slot.writers == 0` with `Acquire`, so we have
-            // exclusive read access to `slot.words[0..written]`.
-            let (header, tid, name_w0, name_w1) = unsafe {
-                (
-                    *slot.words[cursor].get(),
-                    *slot.words[cursor + 1].get() as u64,
-                    *slot.words[cursor + 2].get() as u64,
-                    *slot.words[cursor + 3].get() as u64,
-                )
-            };
-            let depth = header >> 8;
-            let name_len = (header & 0xff).min(MAX_THREAD_NAME) as u8;
-            if depth == 0 || depth > MAX_DEPTH {
-                break;
-            }
-            let rec_end = cursor + RECORD_HEADER_WORDS + depth;
-            if rec_end > written {
-                break;
-            }
-            let mut ips = Vec::with_capacity(depth);
-            for i in 0..depth {
-                // SAFETY: `cursor + RECORD_HEADER_WORDS + i < rec_end <= written <= slot.words.len()`.
-                let ip = unsafe { *slot.words[cursor + RECORD_HEADER_WORDS + i].get() };
-                ips.push(ip);
-            }
-            let mut thread_name = [0u8; MAX_THREAD_NAME];
-            thread_name[0..8].copy_from_slice(&name_w0.to_ne_bytes());
-            thread_name[8..16].copy_from_slice(&name_w1.to_ne_bytes());
-
-            let key = RawStackKey {
-                ips,
-                thread_id: tid,
-                thread_name,
-                thread_name_len: name_len,
-            };
-            *out.entry(key).or_insert(0) += 1;
-            samples += 1;
-            cursor = rec_end;
-        }
-
-        slot.write_pos.store(0, Ordering::Release);
+        // SAFETY: `old_idx` is inactive and `slot.writers == 0` under the `SeqCst` Dekker
+        // handshake above, so no signal handler can read or write `slot` until a subsequent flip.
+        let samples = unsafe { slot.drain_records(out) };
 
         let cur_full = state.dropped_buffer_full.load(Ordering::Relaxed);
         let cur_busy = state.dropped_unwind_busy.load(Ordering::Relaxed);
@@ -613,6 +663,32 @@ impl CpuSamplerSession {
         self.prev_dropped_full = cur_full;
         self.prev_dropped_busy = cur_busy;
         stats
+    }
+
+    #[cfg(test)]
+    fn stop_and_drain_remaining(
+        &mut self,
+        out: &mut HashMap<RawStackKey, u64>,
+    ) -> (DrainStats, u64) {
+        let _ = set_itimer_prof(0);
+        ignore_signal_handler();
+        ACTIVE_STATE.store(ptr::null_mut(), Ordering::SeqCst);
+        while IN_FLIGHT_SIGNALS.load(Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+        let s1 = self.drain_into(out);
+        let s2 = self.drain_into(out);
+        // SAFETY: `self` exclusively owns `self.state_ptr` until `Drop` and all signal handlers
+        // have exited.
+        let observed = unsafe { (*self.state_ptr).observed_samples.load(Ordering::Relaxed) };
+        (
+            DrainStats {
+                samples: s1.samples + s2.samples,
+                dropped_buffer_full: s1.dropped_buffer_full + s2.dropped_buffer_full,
+                dropped_unwind_busy: s1.dropped_unwind_busy + s2.dropped_unwind_busy,
+            },
+            observed,
+        )
     }
 
     /// Excludes the calling OS thread from sampling for the lifetime of this session (so the
@@ -637,22 +713,24 @@ impl CpuSamplerSession {
     /// Returns the total byte size of the two sample buffer slots (`~1 MiB` on 64-bit).
     // glue: accessor for allocated sample buffer size
     pub fn buffer_bytes(&self) -> usize {
-        2 * BUFFER_WORDS_PER_SLOT * std::mem::size_of::<usize>()
+        // SAFETY: `self` exclusively owns `self.state_ptr` until `Drop`.
+        let state = unsafe { &*self.state_ptr };
+        (state.buffers[0].words.len() + state.buffers[1].words.len()) * std::mem::size_of::<usize>()
     }
 }
 
 // glue: wait for in-flight signals and free SamplerState
 fn cleanup_state(state_ptr: *mut SamplerState) {
-    // SAFETY: `state_ptr` is owned by the ending session until freed below.
-    unsafe {
-        (*state_ptr).active.store(false, Ordering::Release);
-    }
-    ACTIVE_STATE.store(ptr::null_mut(), Ordering::Release);
-    while IN_FLIGHT_SIGNALS.load(Ordering::Acquire) != 0 {
+    // Dekker `SeqCst` handshake with `tidb_cpu_prof_signal_handler`:
+    //   * Shutdown: `ACTIVE_STATE.store(null, SeqCst)` then `IN_FLIGHT_SIGNALS.load(SeqCst)`.
+    //   * Handler: `IN_FLIGHT_SIGNALS.fetch_add(1, SeqCst)` then `ACTIVE_STATE.load(SeqCst)`.
+    ACTIVE_STATE.store(ptr::null_mut(), Ordering::SeqCst);
+    while IN_FLIGHT_SIGNALS.load(Ordering::SeqCst) != 0 {
         std::hint::spin_loop();
     }
-    // SAFETY: `ITIMER_PROF` is disarmed, `SIGPROF` is `SIG_IGN`, `ACTIVE_STATE` is null, and
-    // `IN_FLIGHT_SIGNALS == 0` with `Acquire`, so no signal handler holds a reference to `state_ptr`.
+    // SAFETY: `ITIMER_PROF` is disarmed, `SIGPROF` is `SIG_IGN`, and under the `SeqCst` Dekker
+    // handshake above no signal handler can dereference `state_ptr` once `IN_FLIGHT_SIGNALS == 0`
+    // is observed after `ACTIVE_STATE = null`.
     unsafe {
         drop(Box::from_raw(state_ptr));
     }
@@ -725,8 +803,11 @@ pub fn clear_symbol_cache() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+
+    /// Serializes tests that start a process-global `CpuSamplerSession`.
+    static TEST_SESSION_LOCK: Mutex<()> = Mutex::new(());
 
     #[inline(never)]
     fn cpu_burn_helper(iters: u64) -> u64 {
@@ -738,8 +819,58 @@ mod tests {
         acc
     }
 
+    #[inline(never)]
+    fn deep_cpu_burn_helper(depth: usize, iters: u64) -> u64 {
+        if depth == 0 {
+            return cpu_burn_helper(iters);
+        }
+        std::hint::black_box(deep_cpu_burn_helper(depth - 1, iters).wrapping_add(depth as u64))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current_rss_bytes() -> Option<u64> {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is a safe POSIX query.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 {
+            return None;
+        }
+        Some(resident_pages.saturating_mul(page_size as u64))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn current_rss_bytes() -> Option<u64> {
+        None
+    }
+
+    #[test]
+    fn thread_name_or_id_formats_named_and_unnamed_threads() {
+        let mut named = [0u8; MAX_THREAD_NAME];
+        named[..6].copy_from_slice(b"worker");
+        let key_named = RawStackKey {
+            ips: vec![0x1000],
+            thread_id: 42,
+            thread_name: named,
+            thread_name_len: 6,
+        };
+        assert_eq!(key_named.thread_name_or_id(), "worker");
+
+        let key_unnamed = RawStackKey {
+            ips: vec![0x1000],
+            thread_id: 0x1234_5678,
+            thread_name: [0u8; MAX_THREAD_NAME],
+            thread_name_len: 0,
+        };
+        assert_eq!(
+            key_unnamed.thread_name_or_id(),
+            format!("ThreadId({})", 0x1234_5678u64)
+        );
+    }
+
     #[test]
     fn sampler_captures_samples_strips_handler_and_frees_on_drop() {
+        let _lock = TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(is_supported_platform());
 
         // Invalid frequency rejected without leaking SESSION_ACTIVE.
@@ -828,7 +959,8 @@ mod tests {
         // Drop session and verify global state is completely cleared so a fresh session can start.
         drop(session);
         clear_symbol_cache();
-        assert!(ACTIVE_STATE.load(Ordering::Acquire).is_null());
+        assert!(ACTIVE_STATE.load(Ordering::SeqCst).is_null());
+        assert_eq!(IN_FLIGHT_SIGNALS.load(Ordering::SeqCst), 0);
         assert!(!SESSION_ACTIVE.load(Ordering::Acquire));
 
         let restarted = CpuSamplerSession::start(100, &["libc", "libgcc", "pthread", "vdso"]);
@@ -838,28 +970,330 @@ mod tests {
 
     #[test]
     fn buffer_overflow_drops_cleanly_without_blocking_or_corrupting_records() {
-        // Test the exact full-buffer boundary via a tiny local SampleSlot to ensure no out-of-bounds
-        // write or partial record corruption occurs when capacity is exceeded.
-        let slot = SampleSlot::new(16);
-        let depth = 4usize;
-        let rec_len = RECORD_HEADER_WORDS + depth; // 8 words -> fits twice, 3rd drops
-        for k in 0..3usize {
-            let cur = slot.write_pos.load(Ordering::Relaxed);
-            if cur + rec_len <= slot.words.len() {
-                let header = (depth << 8) | 2;
-                // SAFETY: Single-threaded unit test owning `slot`.
-                unsafe {
-                    *slot.words[cur].get() = header;
-                    *slot.words[cur + 1].get() = k + 1;
-                    *slot.words[cur + 2].get() = u64::from_ne_bytes(*b"t1\0\0\0\0\0\0") as usize;
-                    *slot.words[cur + 3].get() = 0;
-                    for i in 0..depth {
-                        *slot.words[cur + RECORD_HEADER_WORDS + i].get() = 0x1000 + k * 16 + i;
-                    }
-                }
-                slot.write_pos.store(cur + rec_len, Ordering::Release);
-            }
+        let _lock = TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Part 1: Deterministic slot-boundary test calling the shared production `try_append`
+        // and `drain_records` helpers directly.
+        let slot = SampleSlot::new(16); // fits two 8-word records (4 header + 4 IPs), 3rd drops
+        let mut name = [0u8; MAX_THREAD_NAME];
+        name[..2].copy_from_slice(b"t1");
+        let ips1 = [0x1000usize, 0x1001, 0x1002, 0x1003];
+        let ips2 = [0x2000usize, 0x2001, 0x2002, 0x2003];
+        let ips3 = [0x3000usize, 0x3001, 0x3002, 0x3003];
+        // SAFETY: Single-threaded unit test exclusively owns `slot`.
+        unsafe {
+            assert!(slot.try_append(1, &name, 2, &ips1));
+            assert!(slot.try_append(2, &name, 2, &ips2));
+            assert!(
+                !slot.try_append(3, &name, 2, &ips3),
+                "3rd record must drop cleanly when slot is full"
+            );
         }
         assert_eq!(slot.write_pos.load(Ordering::Acquire), 16);
+
+        let mut drained = HashMap::new();
+        // SAFETY: Single-threaded unit test exclusively owns `slot`.
+        let count = unsafe { slot.drain_records(&mut drained) };
+        assert_eq!(count, 2);
+        assert_eq!(slot.write_pos.load(Ordering::Acquire), 0);
+        assert_eq!(drained.len(), 2);
+        assert!(
+            drained
+                .keys()
+                .any(|k| k.thread_id == 1 && k.ips == ips1 && k.thread_name_or_id() == "t1")
+        );
+        assert!(
+            drained
+                .keys()
+                .any(|k| k.thread_id == 2 && k.ips == ips2 && k.thread_name_or_id() == "t1")
+        );
+
+        // Part 2: Live SIGPROF capacity test with a tiny slot (128 words ~= 2-4 real stacks)
+        // confirming that `dropped_buffer_full` is reported and kept + dropped == observed.
+        let mut session = CpuSamplerSession::start_with_slot_words(
+            1_000,
+            &["libc", "libgcc", "pthread", "vdso"],
+            128,
+        )
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for idx in 0..2 {
+            let stop_w = Arc::clone(&stop);
+            workers.push(
+                std::thread::Builder::new()
+                    .name(format!("cap-burn-{idx}"))
+                    .spawn(move || {
+                        while !stop_w.load(Ordering::Relaxed) {
+                            std::hint::black_box(cpu_burn_helper(100_000));
+                        }
+                    })
+                    .unwrap(),
+            );
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            std::hint::black_box(cpu_burn_helper(100_000));
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+
+        let mut raw = HashMap::new();
+        let (stats, observed) = session.stop_and_drain_remaining(&mut raw);
+        drop(session);
+
+        assert!(stats.samples > 0, "expected kept samples, got {stats:?}");
+        assert!(
+            stats.dropped_buffer_full > 0,
+            "expected dropped_buffer_full > 0 on 128-word slot at 1000 Hz, got {stats:?}"
+        );
+        assert_eq!(
+            stats.samples + stats.dropped_buffer_full + stats.dropped_unwind_busy,
+            observed,
+            "kept + dropped must equal observed samples"
+        );
+    }
+
+    #[test]
+    fn start_stop_stress_1000_cycles_under_load() {
+        let _lock = TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const CYCLES: usize = 1_000;
+        const BURNERS: usize = 4;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::with_capacity(BURNERS);
+        for idx in 0..BURNERS {
+            let stop_w = Arc::clone(&stop);
+            workers.push(
+                std::thread::Builder::new()
+                    .name(format!("stress-burn-{idx}"))
+                    .spawn(move || {
+                        while !stop_w.load(Ordering::Relaxed) {
+                            std::hint::black_box(cpu_burn_helper(50_000));
+                        }
+                    })
+                    .unwrap(),
+            );
+        }
+
+        // Warm up one session so baseline RSS includes any one-time libc/backtrace allocations.
+        {
+            let warmup =
+                CpuSamplerSession::start(10_000, &["libc", "libgcc", "pthread", "vdso"]).unwrap();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "synchronous unit test without tokio runtime"
+            )]
+            std::thread::sleep(Duration::from_millis(5));
+            drop(warmup);
+        }
+        let baseline_rss = current_rss_bytes();
+
+        let mut raw = HashMap::new();
+        let mut total_samples = 0u64;
+        for cycle in 0..CYCLES {
+            let mut session =
+                CpuSamplerSession::start(10_000, &["libc", "libgcc", "pthread", "vdso"])
+                    .unwrap_or_else(|err| panic!("cycle {cycle}: unexpected start error: {err}"));
+
+            // Give ITIMER_PROF a brief window to deliver signals to the burner threads across
+            // start/drain/drop transitions.
+            std::hint::black_box(cpu_burn_helper(20_000));
+            let stats = session.drain_round(&mut raw);
+            total_samples = total_samples.saturating_add(stats.samples);
+            drop(session);
+
+            assert!(
+                ACTIVE_STATE.load(Ordering::SeqCst).is_null(),
+                "cycle {cycle}: ACTIVE_STATE must be null after drop"
+            );
+            assert_eq!(
+                IN_FLIGHT_SIGNALS.load(Ordering::SeqCst),
+                0,
+                "cycle {cycle}: IN_FLIGHT_SIGNALS must be 0 after drop"
+            );
+            assert!(
+                !SESSION_ACTIVE.load(Ordering::Acquire),
+                "cycle {cycle}: SESSION_ACTIVE must be false after drop"
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+        clear_symbol_cache();
+        drop(raw);
+
+        assert!(
+            total_samples > 0,
+            "expected SIGPROF samples to fire during {CYCLES} stress cycles"
+        );
+        if let (Some(before), Some(after)) = (baseline_rss, current_rss_bytes()) {
+            let growth = after.saturating_sub(before);
+            // 1,000 cycles allocate 1 GiB cumulatively; returning to baseline proves each 1 MiB
+            // buffer is freed cleanly on Drop rather than leaked.
+            assert!(
+                growth < 32 * 1024 * 1024,
+                "unexpected RSS growth after {CYCLES} start/stop cycles: before={before} after={after} growth={growth}"
+            );
+        }
+    }
+
+    #[test]
+    fn high_hz_concurrent_drain_matches_observed_samples() {
+        let _lock = TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const BURNERS: usize = 4;
+        const ROUNDS: usize = 40;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::with_capacity(BURNERS);
+        for idx in 0..BURNERS {
+            let stop_w = Arc::clone(&stop);
+            workers.push(
+                std::thread::Builder::new()
+                    .name(format!("drain-burn-{idx}"))
+                    .spawn(move || {
+                        while !stop_w.load(Ordering::Relaxed) {
+                            std::hint::black_box(cpu_burn_helper(50_000));
+                        }
+                    })
+                    .unwrap(),
+            );
+        }
+
+        let mut session =
+            CpuSamplerSession::start(1_000, &["libc", "libgcc", "pthread", "vdso"]).unwrap();
+        session.exclude_current_thread();
+
+        let mut acc = HashMap::new();
+        let mut total_samples = 0u64;
+        let mut total_dropped_full = 0u64;
+        let mut total_dropped_busy = 0u64;
+
+        for _ in 0..ROUNDS {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "synchronous unit test without tokio runtime"
+            )]
+            std::thread::sleep(Duration::from_millis(10));
+            let stats = session.drain_into(&mut acc);
+            total_samples += stats.samples;
+            total_dropped_full += stats.dropped_buffer_full;
+            total_dropped_busy += stats.dropped_unwind_busy;
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+
+        let (tail, observed) = session.stop_and_drain_remaining(&mut acc);
+        total_samples += tail.samples;
+        total_dropped_full += tail.dropped_buffer_full;
+        total_dropped_busy += tail.dropped_unwind_busy;
+        drop(session);
+
+        assert!(
+            total_samples > 0,
+            "expected samples across {ROUNDS} high-Hz drain rounds"
+        );
+
+        let mut sum_counts = 0u64;
+        for (key, &count) in &acc {
+            assert!(count > 0);
+            assert!(
+                (1..=MAX_DEPTH).contains(&key.ips.len()),
+                "invalid stack depth {}",
+                key.ips.len()
+            );
+            assert!(
+                key.ips.iter().all(|&ip| ip != 0),
+                "unexpected zero IP in drained record"
+            );
+            assert!(
+                usize::from(key.thread_name_len) <= MAX_THREAD_NAME,
+                "invalid thread_name_len {}",
+                key.thread_name_len
+            );
+            assert_ne!(key.thread_id, 0, "unexpected zero thread_id");
+            sum_counts += count;
+        }
+        assert_eq!(
+            sum_counts, total_samples,
+            "accumulated map counts must equal sum of drained sample counts"
+        );
+        assert_eq!(
+            total_samples + total_dropped_full + total_dropped_busy,
+            observed,
+            "kept ({total_samples}) + dropped_full ({total_dropped_full}) + dropped_busy ({total_dropped_busy}) must exactly equal observed ({observed}); mismatch indicates double-counting or silent loss"
+        );
+    }
+
+    #[test]
+    fn ten_deep_burners_with_100ms_drain_have_zero_buffer_full_drops() {
+        let _lock = TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const BURNERS: usize = 10;
+        const STACK_DEPTH: usize = 70;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::with_capacity(BURNERS);
+        for idx in 0..BURNERS {
+            let stop_w = Arc::clone(&stop);
+            workers.push(
+                std::thread::Builder::new()
+                    .name(format!("deep-burn-{idx}"))
+                    .spawn(move || {
+                        while !stop_w.load(Ordering::Relaxed) {
+                            std::hint::black_box(deep_cpu_burn_helper(STACK_DEPTH, 100_000));
+                        }
+                    })
+                    .unwrap(),
+            );
+        }
+
+        let mut session =
+            CpuSamplerSession::start(100, &["libc", "libgcc", "pthread", "vdso"]).unwrap();
+        session.exclude_current_thread();
+
+        let mut acc = HashMap::new();
+        let mut kept = 0u64;
+        let mut dropped_full = 0u64;
+        let mut dropped_busy = 0u64;
+        for _ in 0..10 {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "synchronous unit test without tokio runtime"
+            )]
+            std::thread::sleep(Duration::from_millis(100));
+            let stats = session.drain_into(&mut acc);
+            kept += stats.samples;
+            dropped_full += stats.dropped_buffer_full;
+            dropped_busy += stats.dropped_unwind_busy;
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+        let (tail, observed) = session.stop_and_drain_remaining(&mut acc);
+        kept += tail.samples;
+        dropped_full += tail.dropped_buffer_full;
+        dropped_busy += tail.dropped_unwind_busy;
+        drop(session);
+
+        eprintln!(
+            "10-thread deep-stack 100ms drain (1s @ 100Hz): kept={kept} dropped_full={dropped_full} dropped_busy={dropped_busy} observed={observed}"
+        );
+        assert!(kept > 0, "expected samples from 10 deep burner threads");
+        assert_eq!(
+            dropped_full, 0,
+            "100ms drain on 1 MiB double-buffer must sustain 10 deep burner threads with 0 buffer-full drops"
+        );
+        assert_eq!(kept + dropped_full + dropped_busy, observed);
     }
 }

@@ -92,15 +92,24 @@ impl RawStackKey {
     }
 }
 
-/// Statistics returned by [`CpuSamplerSession::drain_round`].
+/// Statistics returned by [`CpuSamplerSession::drain_round`] and [`CpuSamplerSession::drain_into`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DrainStats {
-    /// Total samples drained from the ring buffer during this round.
+    /// Total samples drained from the ring buffer during this drain.
     pub samples: u64,
     /// Samples dropped since the previous drain because the active buffer slot was full.
     pub dropped_buffer_full: u64,
     /// Samples skipped since the previous drain because another thread was mid-unwind.
     pub dropped_unwind_busy: u64,
+}
+
+impl DrainStats {
+    /// Total samples dropped during this drain (full buffer + unwind busy).
+    // glue: helper summing dropped sample counters
+    pub fn total_dropped(&self) -> u64 {
+        self.dropped_buffer_full
+            .saturating_add(self.dropped_unwind_busy)
+    }
 }
 
 /// One symbolized frame entry (an IP may expand to multiple inlined frames).
@@ -201,6 +210,12 @@ mod unsupported {
         /// Unreachable on unsupported platforms.
         // glue: unsupported platform fallback
         pub fn drain_round(&mut self, _out: &mut HashMap<RawStackKey, u64>) -> DrainStats {
+            DrainStats::default()
+        }
+
+        /// Unreachable on unsupported platforms.
+        // glue: unsupported platform fallback
+        pub fn drain_into(&mut self, _out: &mut HashMap<RawStackKey, u64>) -> DrainStats {
             DrainStats::default()
         }
 
