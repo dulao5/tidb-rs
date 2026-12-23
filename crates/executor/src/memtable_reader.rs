@@ -20,7 +20,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied;
 use tidb_base::go_args;
 use tidb_base::gostd::json::{self as gojson, Value as GoJsonValue};
@@ -39,16 +38,16 @@ use tidb_infoschema::memtables::{
     TableClusterConfig, TableClusterHardware, TableClusterInfo, TableClusterLoad, TableClusterLog,
     TableClusterSystemInfo, TableCollationCharacterSetApplicability, TableCollations,
     TableColumnPrivileges, TableColumns, TableConstraints, TableDDLJobs, TableDataLockWaits,
-    TableDeadlocks, TableEngines, TableInspectionRules, TableInspectionSummary, TableKeyColumn,
-    TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory, TableMetricSummary,
-    TableMetricSummaryByLabel, TableMetricTables, TablePartitions, TablePlacementPolicies,
-    TableProcesslist, TableProfiling, TableReferConst, TableResourceGroups, TableRunawayWatches,
-    TableSchemaPrivileges, TableSchemata, TableSequences, TableSlowQuery, TableStatistics,
-    TableStorageStats, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
-    TableTiDBHotRegions, TableTiDBHotRegionsHistory, TableTiDBIndexes, TableTiDBServersInfo,
-    TableTiDBTrx, TableTiFlashIndexes, TableTiFlashSegments, TableTiFlashTables,
-    TableTiKVRegionPeers, TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary,
-    TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+    TableDeadlocks, TableEngines, TableInspectionResult, TableInspectionRules,
+    TableInspectionSummary, TableKeyColumn, TableKeywords, TableMemoryUsage,
+    TableMemoryUsageOpsHistory, TableMetricSummary, TableMetricSummaryByLabel, TableMetricTables,
+    TablePartitions, TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst,
+    TableResourceGroups, TableRunawayWatches, TableSchemaPrivileges, TableSchemata, TableSequences,
+    TableSlowQuery, TableStatistics, TableStorageStats, TableTablePrivileges, TableTables,
+    TableTiDBCheckConstraints, TableTiDBHotRegions, TableTiDBHotRegionsHistory, TableTiDBIndexes,
+    TableTiDBServersInfo, TableTiDBTrx, TableTiFlashIndexes, TableTiFlashSegments,
+    TableTiFlashTables, TableTiKVRegionPeers, TableTiKVRegionStatus, TableTiKVStoreStatus,
+    TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
 };
 use tidb_kv::diag::{DiagLogMessage, DiagLogStream, DiagSearchLogRequest};
 use tidb_memory::tracker::new_tracker;
@@ -56,9 +55,9 @@ use tidb_model::{ColumnInfo, TableInfo};
 use tidb_planner::PhysicalPlan;
 use tidb_planner::core::memtable_predicate_extractor::{
     ClusterLogTableExtractor, ClusterTableExtractor, HotRegionsHistoryTableExtractor,
-    InspectionRuleTableExtractor, InspectionSummaryTableExtractor, MetricSummaryTableExtractor,
-    MetricTableExtractor, SlowQueryExtractor, TableStorageStatsExtractor,
-    TiFlashSystemTableExtractor, TikvRegionPeersExtractor,
+    InspectionResultTableExtractor, InspectionRuleTableExtractor, InspectionSummaryTableExtractor,
+    MetricSummaryTableExtractor, MetricTableExtractor, SlowQueryExtractor,
+    TableStorageStatsExtractor, TiFlashSystemTableExtractor, TikvRegionPeersExtractor,
 };
 use tidb_planner::core::physical_plans::PhysicalMemTable;
 use tidb_sessionctx::stmtctx::StatementContext;
@@ -89,6 +88,7 @@ use crate::infoschema_reader::{
     build_servers_info_rows, build_user_attributes_rows, build_variables_info_rows,
 };
 use crate::inspection_common::InspectionRuleRetriever;
+use crate::inspection_result::InspectionResultRetriever;
 use crate::inspection_summary::InspectionSummaryRetriever;
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor_v2,
@@ -164,6 +164,8 @@ pub(crate) enum Retriever {
     InspectionRule(Box<InspectionRuleRetriever>),
     /// `inspectionSummaryRetriever` (`D12.15` P4: `INFORMATION_SCHEMA.INSPECTION_SUMMARY`).
     InspectionSummary(Box<InspectionSummaryRetriever>),
+    /// `inspectionResultRetriever` (`D12.15` P5: `INFORMATION_SCHEMA.INSPECTION_RESULT`).
+    InspectionResult(Box<InspectionResultRetriever>),
     /// Test-only retriever double for verifying `MemTableReaderExec.Close` stats registration.
     #[cfg(test)]
     CustomStats {
@@ -201,7 +203,8 @@ impl Retriever {
             | Retriever::MetricsSummary(_)
             | Retriever::MetricsSummaryByLabel(_)
             | Retriever::InspectionRule(_)
-            | Retriever::InspectionSummary(_) => DummyCloser.close(),
+            | Retriever::InspectionSummary(_)
+            | Retriever::InspectionResult(_) => DummyCloser.close(),
             Retriever::ClusterLog(r) => r.close(),
             Retriever::SlowQuery(r) => r.close().await,
             Retriever::StmtSummaryV2(r) => r.close_async().await,
@@ -240,7 +243,8 @@ impl Retriever {
             | Retriever::MetricsSummary(_)
             | Retriever::MetricsSummaryByLabel(_)
             | Retriever::InspectionRule(_)
-            | Retriever::InspectionSummary(_) => DummyCloser.get_runtime_stats(),
+            | Retriever::InspectionSummary(_)
+            | Retriever::InspectionResult(_) => DummyCloser.get_runtime_stats(),
             Retriever::ClusterLog(r) => r.get_runtime_stats(),
             Retriever::SlowQuery(r) => r.get_runtime_stats(),
             Retriever::StmtSummaryV2(r) => r.get_runtime_stats(),
@@ -307,6 +311,7 @@ impl MemTableReaderExec {
             Retriever::MetricsSummaryByLabel(r) => r.retrieve(Some(ctx.stmt.as_ref())).await,
             Retriever::InspectionRule(r) => r.retrieve(),
             Retriever::InspectionSummary(r) => r.retrieve(Some(ctx.stmt.as_ref())).await,
+            Retriever::InspectionResult(r) => r.retrieve(Some(ctx.stmt.as_ref())).await,
             #[cfg(test)]
             Retriever::CustomStats { .. } => Ok(Vec::new()),
             #[cfg(test)]
@@ -409,7 +414,7 @@ pub(crate) async fn fetch_cluster_topology(
 /// Lazy transaction activation (`sctx.activate_txn()`) and session context capture happen here,
 /// before `Executor::open`, because `open(&mut self, _ctx: &ExecCtx)` does not hold the session
 /// (N2).
-// go: executorBuilder.buildMemTable L2 (D12.13 IS/SM/RL/CSD, statements_summary v1, and D14.2 SLOW_QUERY / CLUSTER_SLOW_QUERY implemented; fallback catch-all for remaining D12.15 Prometheus metrics/inspection tables is defense in depth since precheck D06.6 and extractor D10.11 stop them first)
+// go: executorBuilder.buildMemTable L2 (D12.13 IS/SM/RL/CSD, D14.2/D14.3 statements_summary & slow_query, and D12.15 METRICS_SCHEMA/METRICS_SUMMARY*/INSPECTION_* implemented)
 pub async fn build_mem_table(
     sctx: &mut dyn SessionContext,
     v: &PhysicalMemTable,
@@ -1176,8 +1181,36 @@ pub async fn build_mem_table(
         )));
     }
 
-    // Remaining D12.15 memory table (`INFORMATION_SCHEMA.INSPECTION_RESULT`, Slice P5).
-    Err(blocked("D12.15", "a memory table (buildMemTable)"))
+    if v.db_name.l == tidb_infoschema::metadef::InformationSchemaName.l
+        && v.table.name.l == TableInspectionResult.to_ascii_lowercase()
+    {
+        let restricted_sql = sctx.get_restricted_sql_executor();
+        let extractor = v
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<InspectionResultTableExtractor>())
+            .cloned()
+            .unwrap_or_default();
+        let vars = sctx.get_session_vars();
+        let retriever = Retriever::InspectionResult(Box::new(InspectionResultRetriever::new(
+            extractor,
+            v.query_time_range.clone(),
+            restricted_sql,
+        )));
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
+            retriever,
+        )));
+    }
+
+    Err(tidb_base::errors::new(format!(
+        "unknown memory table {}.{}",
+        v.db_name.o, v.table.name.o
+    )))
 }
 
 #[async_trait]
@@ -4277,7 +4310,11 @@ mod tests {
                 );
             }
         }
-        for table_name in ["INSPECTION_RULES", "INSPECTION_SUMMARY"] {
+        for table_name in [
+            "INSPECTION_RULES",
+            "INSPECTION_SUMMARY",
+            "INSPECTION_RESULT",
+        ] {
             let table = TableInfo {
                 name: CIStr::new(table_name),
                 ..Default::default()
@@ -4292,30 +4329,7 @@ mod tests {
             };
             assert!(
                 build_mem_table(&mut sctx, &plan).await.is_ok(),
-                "{table_name} must not be blocked in D12.15 P4"
-            );
-        }
-        for (table_name, expected_block) in [("INSPECTION_RESULT", "D12.15")] {
-            let table = TableInfo {
-                name: CIStr::new(table_name),
-                ..Default::default()
-            };
-            let plan = PhysicalMemTable {
-                sp: tidb_planner::core::util::PhysicalSchemaProducer::default(),
-                db_name: CIStr::new("INFORMATION_SCHEMA"),
-                table: Arc::new(table),
-                columns: Vec::new(),
-                extractor: None,
-                query_time_range: Default::default(),
-            };
-            let err = match build_mem_table(&mut sctx, &plan).await {
-                Ok(_) => panic!("{table_name} should remain blocked"),
-                Err(err) => err,
-            };
-            assert_eq!(
-                tidb_base::blocked::blocked_by(&err),
-                Some(expected_block),
-                "{table_name}: {err}"
+                "{table_name} must not be blocked in D12.15 P5"
             );
         }
     }
