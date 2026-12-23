@@ -56,7 +56,8 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.column.explain_normalized_info4_in_list(),
             Expr::Constant(c) => c.explain_normalized_info4_in_list(),
             Expr::ScalarFunction(sf) => sf.explain_normalized_info4_in_list(),
-            Expr::ScalarSubQuery(s) => s.display_string().into_bytes(),
+            // Go's ScalarSubQueryExpr inherits Constant.ExplainNormalizedInfo4InList ("?").
+            Expr::ScalarSubQuery(s) => s.constant.explain_normalized_info4_in_list(),
         }
     }
 }

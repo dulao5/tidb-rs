@@ -441,9 +441,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.eval_vector_float32(ctx, st, row),
             Expr::Constant(c) => c.eval_vector_float32(ctx, st, row),
             Expr::ScalarFunction(f) => f.eval_vector_float32(ctx, st, row),
-            Expr::ScalarSubQuery(_) => Err(tidb_base::errors::new(
-                "Evaluation methods is not implemented for ScalarSubQueryExpr",
-            )),
+            Expr::ScalarSubQuery(s) => s.constant.eval_vector_float32(ctx, st, row),
         }
     }
 
@@ -483,7 +481,9 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.column.string_with_ctx(ctx, redact),
             Expr::Constant(c) => c.string_with_ctx(ctx, redact),
             Expr::ScalarFunction(f) => f.string_with_ctx(ctx, redact),
-            Expr::ScalarSubQuery(s) => s.display_string().into_bytes(),
+            // Go's ScalarSubQueryExpr embeds *Constant without overriding StringWithCtx, so
+            // Projection and tidb_json operatorInfo render the embedded NULL Constant (`<nil>`).
+            Expr::ScalarSubQuery(s) => s.constant.string_with_ctx(ctx, redact),
         }
     }
 
