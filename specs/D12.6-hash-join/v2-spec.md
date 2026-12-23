@@ -1,6 +1,6 @@
 # D12.6 hash join v2（`tidb_hash_join_version = optimized`）与落盘：spec
 
-状态：Tier-2 规格修订稿（2026-12-23，基于 2026-12-18 草案更新：Part 0 `#1223`、D12.12 sysvar-SET `#1237`/`#1321`、D01.10 落盘基础设施 `#1217`/`#1227`/`#1284`/`#1287` 已全部合入 `main`；收敛为 5 个可独立合入 PR 的切片计划，补充零 `Arc` 争用并发设计与实测基线；已完成 `pro` 模型自审并修正全部 8 项审查发现，待 Lucky 评审）。只有 spec，本 PR 不含代码。
+状态：Tier-2 规格修订稿（2026-12-23，基于 2026-12-18 草案更新：Part 0 `#1223`、D12.12 sysvar-SET `#1237`/`#1321`、D01.10 落盘基础设施 `#1217`/`#1227`/`#1284`/`#1287` 已全部合入 `main`；收敛为 5 个可独立合入 PR 的切片计划，补充零 `Arc` 争用并发设计与实测基线；已完成 `pro` 模型自审并纳入 Lucky 第 1 轮评审的全部修改与 §9.1 拍板）。只有 spec，本 PR 不含代码。
 
 块：D12.6（hash join 与 joiner，ROADMAP P4），承接 [D12.6 v1 spec](./spec.md) §2.1 中留给 `VS-HashJoinV2` 的全部剩余函数（tracker `func_blocks.tsv` 剩余 **245** 个 D12.6 符号，含 **19** 个仅测试用 `X` 符号、**226** 个非测试符号，另含 D12.1 叶子函数 `collectColumnIndexFromExpr`；消除 `stubs.tsv` 全部 **5** 条 D12.6 桩并关闭 D12.6 块）。crate：`tidb-executor`（N0 rank 14）。
 
@@ -48,7 +48,7 @@ if b.sctx.GetSessionVars().UseHashJoinV2 && join.IsHashJoinV2Supported() && v.Ca
   - `crates/executor/src/builder.rs:6175`：现有桩 `extract_used_columns_in_join_other_condition` 的签名为 `(expr: &[ExprRef], col_pos: &HashMap<i64, usize>) -> Result<Vec<usize>, Error>`，S3 需恢复为与 Go `pkg/executor/builder.go:1672` 一致的 `(expr: &[ExprRef], left_column_size: usize) -> (Vec<usize>, Vec<usize>)`；
   - `crates/executor/src/join/hash_join_base.rs:392,404`：现有 `HashJoinSpillHelper` 为空枚举且 `fetch_build_side_rows` 未传 `BlockingPool` / worker 行表槽位句柄；S4 需将其替换为真正的落盘助手并传入异步写盘上下文（`v1` 继续传 `None`）。
 - **当前剩余桩（`stubs.tsv` 全部 5 条，均为 D12.6）**：
-  1. `crates/executor/src/builder.rs::build_hash_join`（v2 分支，S3 消除）
+  1. `crates/executor/src/builder.rs::build_hash_join`（v2 分支：S3 缩窄为临时落盘门控 `!EnableTmpStorageOnOOM || P <= 1`，S5 彻底消除）
   2. `crates/executor/src/builder.rs::build_hash_join_v2`（S3 消除）
   3. `crates/executor/src/builder.rs::extract_used_columns_in_join_other_condition`（S3 消除）
   4. `crates/executor/src/join/hash_join_base.rs::HashJoinSpillHelper`（S4 消除）
@@ -109,7 +109,7 @@ if b.sctx.GetSessionVars().UseHashJoinV2 && join.IsHashJoinV2Supported() && v.Ca
 
 `build_hash_join_v2`、`extract_used_columns_in_join_other_condition`、`collect_column_index_from_expr` 位于 `crates/executor/src/builder.rs`（S3）。
 
-**S1–S2 与 S4 的解耦接缝（避免循环依赖与临时桩）**：Go 中 `HashTableContext`（S1）与 `BaseJoinProbe`（S2）只查询 `isPartitionSpilled(part_idx)` 和 `isSpillTriggered()`。S1–S2 中这些方法接收轻量只读切片 `spilled_partitions: &[bool]`（非落盘路径传空切片或全 `false`），不引用 `HashJoinSpillHelper` 类型，从而 S1/S2/S3 编译独立且不引入任何新桩；S4/S5 直接向该切片传入真实落盘状态。
+**S1–S2 与 S4 的解耦接缝（避免循环依赖与临时桩）**：Go 中 `HashTableContext`（S1）与 `BaseJoinProbe`（S2）只查询 `isPartitionSpilled(part_idx)` 和 `isSpillTriggered()`。S1–S2 中这些方法接收轻量只读切片 `spilled_partitions: &[bool]`（非落盘路径传空切片或全 `false`），不引用 `HashJoinSpillHelper` 类型，从而 S1/S2/S3 编译独立且不引入任何新桩。Go 仅在建表 worker 同步点修改分区落盘状态，因此 **S4 在每次落盘同步点结束后必须刷新一份最新的 `spilled_partitions` 快照**传给后续步骤。
 
 ---
 
@@ -119,7 +119,7 @@ if b.sctx.GetSessionVars().UseHashJoinV2 && join.IsHashJoinV2Supported() && v.Ca
 
 1. **`Open`（`hash_join_v2.go:713`）**：构建 `JoinTableMeta`（外侧建表 outer join 开启 `need_used_flag`）；挂接执行器 `MemTracker`（子 tracker 标签 `LabelForHashTableInHashJoinV2`）与 `DiskTracker`；当 `tidb_enable_tmp_storage_on_oom = ON` 且 `partition_number > 1` 时向会话 `MemTracker` 注册硬限额动作 `HashJoinSpillAction`（`fallback_old_and_set_new_action`，与 Go `hash_join_v2.go:750` 和 v1 一致）。分区数 `P = next_pow2(concurrency).min(16)`（默认并发度 5 → 8 分区）。
 2. **建表阶段一（分区填段，`fetchAndBuildHashTableImpl`）**：1 个取数 task 读建表侧子节点，经容量 1 的多消费者通道送给 `concurrency` 个建表 worker；每个 worker 执行：建表侧过滤 → `SerializeKeys` → FNV-1 64 位哈希 → 高 `log2(P)` 位取分区号 → 写入**本 worker 私有**的对应分区 `RowTableSegment`。被过滤或键含 NULL 的行：需保留（外侧建表）时按 `fake_part_index` 轮询写入各分区但不进哈希表，否则丢弃。段满 1024 行或 64 MiB 封段并 `flush()` 记账。
-3. **建表阶段二（合并与建哈希表）**：合并各 worker 段（按 worker 序号，仅移 `Vec` 头不拷贝字节）；预记桶数组估算内存以触发可能落盘（`try_to_spill`，注意 §4.7 防重复扣减约束）；随后 `can_spill_flag` 置 `false`；对未落盘分区分配桶数组（`next_pow2(valid_keys).max(32)`）；由 `check_balance` / `create_tasks` 切分建桶任务，单任务覆盖整分区走非原子写，多任务共享分区走 CAS，新行头插进桶链。
+3. **建表阶段二（合并与建哈希表）**：合并各 worker 段（按 worker 序号，仅移 `Vec` 头不拷贝字节）；预记桶数组估算内存以触发可能落盘（`try_to_spill`，注意 §4.7 防重复扣减约束）；随后 `can_spill_flag` 置 `false`；照 Go `mergeRowTablesToHashTable` 对**全部分区 `0..P`**（含空分区与已落盘分区）创建 `SubTable` 与桶数组——已落盘分区的段已清空，因此按 `max(next_pow2(0), 32)` 分配最小的 **32 槽**桶数组（探测行仍会查它）；由 `check_balance` / `create_tasks` 切分建桶任务，单任务覆盖整分区走非原子写，多任务共享分区走 CAS，新行头插进桶链。
 4. **探测阶段**：复用 `hash_join_base.rs` 的 1 个探测取数 task + `concurrency` 个探测 worker。每个探测 chunk：`set_chunk_for_probe`（过滤、序列化键、FNV-1 哈希、批量查桶头；已落盘分区的行写入探测侧落盘 chunk），随后循环调用 `probe`：沿链比键，每累积 32 条匹配建表行批量行转列（`batch_construct_build_rows`），结果 chunk 满即发出并回收空闲 chunk。（注意保留 `outer_join_probe.go:292` `probeForInnerSideBuild` 在 `if matchedRowsHeaders != 0` 之外递减 `remainCap` 的精确行为，保证并发度 1 批次边界一致。）
 5. **扫描未匹配行（外侧建表 outer join）**：全部探测 worker 结束后，`concurrency` 个扫描 task 按总行数均分行表，输出 `used == 0` 的建表行（探测侧补 NULL）。
 6. **恢复轮次（`startBuildAndProbe` 循环）**：一轮探测结束后若 `restore_stack` 非空，弹出一个已落盘分区，以其落盘的建表/探测 `DataInDiskByChunks` 为输入重新 FNV-1 `rehash` 到新分区（可再次落盘），上限按 Go `hash_join_v2.go:659-667`：`P <= 1` 时为 `1`，否则 `int(math.Log(1024) / math.Log(float64(P)))`（`P=8` 为 3），超出返回 `"Exceed max spill round"`。
@@ -149,7 +149,7 @@ RowRef(u64) = [ tag : 24 位 ][ seg : 30 位 ][ row : 10 位 ]
   row : 段内行号（0..1024，maxRowTableSegmentSize = 1024）
 ```
 
-- **核实 Go 标记宽度**：Go `pkg/executor/join/tagged_ptr.go:22-23` 明确定义 `maxTaggedBits = int8(24)`、`maxTaggedMask = 0xffffffffff`（低 40 位指针 + 高 24 位 tag），与 `RowRef(u64)` 的 `24 + 30 + 10` 逐位一致；S1 单测将在 amd64/arm64 上复核 `getTaggedBitsFromUintptr` 实际输出。
+- **固定 24 位标记（标注 L2）**：Go 的实际有效标记宽度为每段 `min(24, LeadingZeros64(seg start | end))`，合并时对所有段取最小值（`join_row_table.go:131`、`hash_join_v2.go:266`）；在 64 位平台上实际为 24 仅是因为 Go 的堆 arena hint 起始于 `0xc0 << 32`（40 位地址，高 24 位前导零）。Rust 采用固定 24 位 `RowRef` 标记属于安全 Rust 所需的 **L2 改写**（与 Go 40 位堆地址布局下结果一致；S1 单测仍保留在 amd64/arm64 上复核 Go 运行时实际位宽的校验）。
 - **行字节布局与 Go 逐字节对齐**：`[next: 8B LE RowRef][null_map][key_len / serialized_key][columns][8B align]`，`new_table_meta` 按 L1 移植（含 `need_used_flag` 时 null map 多留 1 bit 且按 4 字节对齐）。建表结束、探测之前，除首 8 字节外与 Go `rawData` 逐字节相同，供 S1 的 `hashjoin_rowtable` govec 逐字节验证。
 - **独立 `used` 原子位图**：外侧建表 outer join 时，每段（含落盘恢复新建的段！）分配 `used: Option<Box<[AtomicU64]>>`（每段最多 16 个 `u64`，全零初始化，仅 128 字节），行字节中的 null map 预留位恒为 0，行字节在建完哈希表后**完全只读**。省去 Go 对前 31 列 null map 的 `atomic.LoadUint32` 与字节序掩码表。
 - **段结构体与定长步长条件**：
@@ -201,10 +201,10 @@ S3 性能验证中除 TPC-H 外，须专门跑一组 **147 列宽表多核 Join 
 ### 4.7 内存记账、KILL 与 panic
 
 - **A1 记账**：`RowTableSegment` 各 `AllocVec`、桶数组、`used` 位图全部绑定 `LabelForHashTableInHashJoinV2` 子 tracker（挂在执行器 tracker 下），每 worker 经独立 `TrackedAlloc::new_account()` 按实际字节记账，并在封段与落盘判断前 `flush()`。
-- **桶分配前预记（`try_to_spill` 时机与防重复扣减）**：Go `hash_join_v2.go:203-233` 先 `consume(est)`（全部未落盘分区的桶估算内存）再调 `spillRowTable(hashTableMemoryUsage)`（后者同时扣减 `seg_bytes + est[spilled]`）并补回 `minimalHashTableLen * spilled_count`。Rust 在 A1 下由 `TrackedAlloc` 记录实际分配的桶内存，若照搬 `consume(-est)` 又在 `spill_row_table_impl` 中减去 `est[spilled]` 会造成**重复扣减**。因此 Rust 明确约定：
+- **桶分配前预记（`try_to_spill` 时机与防重复扣减）**：Go `hash_join_v2.go:203-233` 先 `consume(est)`（全部分区的桶估算内存）再调 `spillRowTable(hashTableMemoryUsage)`（后者同时扣减 `seg_bytes + est[spilled]`）并补回 `getHashTableMemoryUsage(32) * len(spilled)`（因为已落盘分区随后仍建 32 槽最小 `SubTable`）。Rust 在 A1 下由 `TrackedAlloc` 记录**全部 `P` 个分区**（包括已落盘和空分区的 32 槽最小 `SubTable`）实际分配的桶内存，若照搬 `consume(-est)` 又在 `spill_row_table_impl` 中减去 `est[spilled]` 会造成**重复扣减**。因此 Rust 明确约定：
   1. `try_to_spill` 先 `consume(est)` 触发配额检查；
-  2. 若触发落盘，`spill_row_table_impl` 仅从行表释放中释放/归还 `seg_bytes`（由落盘后的段 `drop` 自动经 `TrackedAlloc` 释放，**绝不**额外扣减 `est[spilled]`）；
-  3. 无论是否落盘，`try_to_spill` 在退出前精确执行一次 `consume(-est)` 撤销估算预记，随后对剩余未落盘分区通过 `TrackedAlloc` 分配真实桶数组。
+  2. 若触发落盘，`spill_row_table_impl` 仅释放落盘分区的段内存（段 `drop` 时由 `TrackedAlloc` 自动释放 `seg_bytes`，**绝不**额外扣减 `est[spilled]`）；
+  3. 无论是否落盘，`try_to_spill` 在退出前精确执行一次 `consume(-est)` 撤销估算预记，随后为**全部 `P` 个分区**（未落盘分区按有效键数、已落盘/空分区按 32 槽）通过 `TrackedAlloc` 分配真实 `SubTable` 桶数组。
 - **Panic 边界**：全部后台 task 主体使用 `catch_unwind_future`，按 Go 各自 recover 函数转成错误经 `err_ch` / `build_finished` / `join_result_ch` 上报并唤醒等待方，禁止孤儿 task 或死锁。
 
 ### 4.8 落盘设计（S4–S5，复用已合入的 D01.10 基础设施）
@@ -215,13 +215,13 @@ D01.10 已完整关闭，Hash Join v2 直接复用以下现成组件，**不新�
 |---|---|---|
 | 分区落盘文件读写 | `tidb_chunk::chunk_in_disk::DataInDiskByChunks`（`add` / `num_chunks` / `fill_chunk` / `close`） | 按 `(worker_id, partition_id)` 建实例；内部基于 `SpillFile`（校验和、加密、临时目录、全局磁盘配额） |
 | 内存动作注册与解绑 | `ExecCtx::session_mem_tracker` + `fallback_old_and_set_new_action`（硬限额，同 Go `hash_join_v2.go:750` 与 v1）+ `retire_spill_action`（同 `hash_join_v1.rs:117-125`） | `Open` 注册（当 `EnableTmpStorageOnOOM && P > 1`），`Close` / `Drop` 调用 `set_finished()` + `unbind_action_from_hard_limit()` |
-| 非阻塞 OOM 动作与背压 | 复用 `crates/executor/src/aggregate/agg_spill.rs:320-325` 已验证的非阻塞 `Mutex` + `tokio::sync::Notify` 模式 | 替换 Go `hashJoinSpillAction.actionImpl` 的阻塞 `sync.Cond.Wait()`：`action()` 永不阻塞 Tokio 线程；当状态为 **`InSpilling` 或 `NeedSpill`** 且 `executor_tracker.bytes_consumed() > 0` 时直接返回 `true` 抑制虚假回退，由异步 worker 在 `await` 点等待 `Notify` 完成落盘（兼容 `Topology::Steal` 与 `Topology::NoSteal`） |
+| 非阻塞 OOM 动作与背压 | 借鉴 `crates/executor/src/aggregate/agg_spill.rs` 的非阻塞 `Mutex` + `tokio::sync::Notify` 机制，**严格保留 Go `hash_join_spill.go:47-85` 的回退条件** | 替换 Go `hashJoinSpillAction.actionImpl` 中的阻塞 `sync.Cond.Wait()`：(1) **仅在 `InSpilling`** 时直接返回、不触发 fallback（作为 `cond.Wait` 的非阻塞替代，异步 worker 在 `await` 点等待 `Notify` 完成落盘，兼容 `Topology::Steal` 与 `NoSteal`）；(2) **其他状态（`NotSpilled` 及 `NeedSpill`）**严格按 Go 两段判断：仅当处于 `NotSpilled && t.check_exceed() && has_enough_data_to_spill(hj_tracker, t) && can_spill()` 时转入 `NeedSpill` 并从**传入的 `t`** 记录 `bytes_consumed` / `bytes_limit` 后返回；否则（包括已在 `NeedSpill` 但 `can_spill_flag` 已变为 `false` 或数据不足）若 `t.check_exceed() && (!has_enough_data_to_spill(hj_tracker, t) || !can_spill())`，立即调用 `trigger_fallback_action(t)` 升级回退（8175 / cancel），防止越过最后可落盘点后内存无界增长 |
 | 异步磁盘 I/O | `BlockingPool::spawn_blocking(BlockingKind::Spill, ..)` | `hash_join_base.rs::fetch_build_side_rows` 新增传入 `BlockingPool` 与 worker 段槽位句柄，使建表侧写盘（`check_and_spill_row_table_if_needed`、`spill_remaining_rows`、`try_to_spill`）、探测侧写盘（`spill_probe_chk`）与恢复读盘全部在 worker 异步上下文中通过 `BlockingPool` 执行并 `await` |
 
 **核心策略与 Go 不变量（L1 移植 `hash_join_spill.go` & `hash_join_spill_helper.go`）**：
-1. **触发阈值**：`has_enough_data_to_spill` 要求先 `flush()` 后 `hj_mem_tracker.bytes_consumed() >= session_limit / 20`（5% 门槛）且 `can_spill_flag == true`（合并后、建桶前置 `false`）；不满足时转发 fallback action（最终触发 8175 `Out Of Memory Quota`）。
+1. **触发阈值（基于传入 `Action(t)` 的 tracker `t`）**：`has_enough_data_to_spill(hj_tracker, t)` 在先 `flush()` 后检查 `hj_tracker.bytes_consumed() >= t.get_bytes_limit() / 20`（`t` 为触发 `Action` 时传入的 tracker，不一定是 session tracker）且 `can_spill_flag == true`（合并后、建桶前置 `false`）；触发时在 `action_impl` 中从 `t` 记录 `bytes_consumed = t.bytes_consumed()` 与 `bytes_limit = t.get_bytes_limit()`；不满足时转发 fallback action（最终触发 8175 `Out Of Memory Quota`）。
 2. **分区选择（逐条对齐 `hash_join_spill_helper.go:235-291`）**：
-   - 使用执行器 `h.mem_tracker.bytes_consumed()`（**不是**仅用于日志的会话 `h.bytes_consumed`）对比目标 `target = (h.bytes_limit.load() as f64 * 0.5) as i64`；
+   - 使用执行器 `h.mem_tracker.bytes_consumed()`（**不是**仅用于日志的 `h.bytes_consumed`）对比目标 `target = (h.bytes_limit.load() as f64 * 0.5) as i64`（其中 `h.bytes_limit` 来自触发时传入 `Action(t)` 的 `t.get_bytes_limit()`）；
    - **第一步**先累加已落盘分区新产生的行表内存（及 `hash_table_mem_usage`），若已足够降至 `target` 以下则立即返回，**不新增落盘分区**；
    - **第二步**对未落盘分区按内存降序做稳定排序（对应 Go `sort.SliceStable`），依次选中直到释放量达标；记录 `spillInfo` 日志（`"memory exceeds quota, spill to disk now."`，带 `consumed` / `quota`）。
 3. **落盘格式（逐列对齐 Go）**：
@@ -246,14 +246,14 @@ D01.10 已完整关闭，Hash Join v2 直接复用以下现成组件，**不新�
 | G4 | 多核宽表扩展性（147 列宽表 Join，`t=1, 4, 8`） | 8 核扩展无 `Arc` 引用计数瓶颈（原子引用计数热点 `< 2%` CPU） |
 | G5 | 落盘（S5） | 同一 `tidb_mem_quota_query` 下结果一致，落盘字节同量级，峰值 RSS ≤ Go v2 的 0.6x |
 
-### 5.2 不改 Go 算法即可落地的零风险优化（S1–S5 直接做，L2）
+### 5.2 不改 Go 算法即可落地的零风险优化（S1–S5 直接做）
 
-均不改变并发度 1 的行序与 `probe_collision`：
-1. **无 GC 即时释放**：`clear_segments` / `reset` / `Close` 立即归还 64 MiB 级段内存，避免 Go GOGC=100 导致的 2x 峰值堆膨胀。
-2. **段缓冲一次预留**：满足 `is_fixed_length && is_join_keys_fixed_length` 时精确预留 `1024 * row_stride` 字节，消除 Go `rawData` 倍增拷贝。
-3. **行字节探测期纯只读**：独立 `used` 位图消除 Go 前 31 列 null map 的 `atomic.LoadUint32`。
-4. **预计算列映射与特化拷贝**：`Open` 时算好 `Vec` 映射和定长/变长列拷贝路径，消除每 32 行 `HashMap` 分配。
-5. **§4.5.2 全套零 `Arc` 争用约束**（`type_ctx_ref()`、`TrackedAlloc::new_account()`、read-before-write `used` 位图、粗粒度单层 `Arc`）。
+均不改变并发度 1 的行序与 `probe_collision`。按项目规则，其中 **Go 不存在的 Rust 原生优化**（第 1、2、4 项及第 5 项中的 read-before-write `used` 检查）在对应 PR 上必须加 **`rs-native-opt`** 标签；而安全 Rust 必需的结构转换（`RowRef` 与独立 `used` 位图，第 3 项）标注 L2 即可：
+1. **无 GC 即时释放**（`rs-native-opt`）：`clear_segments` / `reset` / `Close` 立即归还 64 MiB 级段内存，避免 Go GOGC=100 导致的 2x 峰值堆膨胀。
+2. **段缓冲一次预留**（`rs-native-opt`）：满足 `is_fixed_length && is_join_keys_fixed_length` 时精确预留 `1024 * row_stride` 字节，消除 Go `rawData` 倍增拷贝。
+3. **行字节探测期纯只读**（L2 安全 Rust 必需转换）：独立 `used` 位图消除 Go 前 31 列 null map 的 `atomic.LoadUint32`。
+4. **预计算列映射与特化拷贝**（`rs-native-opt`）：`Open` 时算好 `Vec` 映射和定长/变长列拷贝路径，消除每 32 行 `HashMap` 分配。
+5. **§4.5.2 零 `Arc` 争用约束**（`type_ctx_ref()`、`TrackedAlloc::new_account()`、粗粒度单层 `Arc`、以及 `rs-native-opt` 读前检查 `used` 位图）。
 
 *(注：若 S3/S5 基准显示需要换哈希函数、`KeyBatch` 连续键缓冲或 `OneInt64` 快速路径等改变 Go 算法/顺序的优化，另按 N6 规格立项为独立实现例外 PR，不阻塞 D12.6 关闭。)*
 
@@ -279,11 +279,11 @@ Part 0（`#1223`）已合入 `main`。剩余工作拆分为 **S1–S5 共 5 个�
 | **Part 0** *(已合入 `#1223`)* | `CanUseHashJoinV2`、`IsHashJoinV2Supported`、`build_hash_join` 三条件判定 | ~150 | 无 | 已合入 `c9e4c2a3` | 0（缩小桩范围） |
 | **S1** | **行表与哈希表 Core**：`tagged_ptr.rs`（5）、`join_table_meta.rs`（10）、`join_row_table.rs`（20）、`row_table_builder.rs`（非恢复 12）、`hash_table_v2.rs`（18）、`hash_join_v2_core.rs`（`HashTableContext`、分区函数、任务切分，约 18）；`spilled_partitions: &[bool]` 只读接缝 | ~1,400 | Part 0 | 移植 `tagged_ptr_test.go`、`join_table_meta_test.go`、`join_row_table_test.go`、`row_table_builder_test.go`、`hash_table_v2_test.go`；新增 govec 领域 **`hashjoin_meta`** 与 **`hashjoin_rowtable`**（含 `NeedSignFlag`、`KeepVarColumnLength -> Normal` 降级、浮点/DECIMAL/collation、`needUsedFlag=true`；arm64 本地生成 + amd64 取自 CI）；B4 `RowRef` 链长微基准 | 0 |
 | **S2** | **Inner & Outer 探测 Core**：`base_join_probe.rs`（非落盘 19）、`inner_join_probe.rs`（5）、`outer_join_probe.rs`（14，保留 `probeForInnerSideBuild` `remainCap` 语义）、`HashJoinCtxV2` 核心字段；落实 §4.5.2 零 `Arc` 争用与预计算列映射 | ~1,300 | S1 | 移植 `inner_join_probe_test.go`、`left_outer_join_probe_test.go`、`right_outer_join_probe_test.go`；**proptest 对照 Rust v1 Core**（Inner / Left / Right × 内外建表 × NULL / 重复键 / collation / `other_condition` / `Sel` / chunk 满恢复）；单 worker 批末未匹配行序断言 | 0 |
-| **S3** | **并发外壳 + Builder 接线 + 基准**：`hash_join_v2.rs`（`HashJoinV2Exec` `Open`/`Next`/`Close`/`Drop`、建表/探测/扫描 task、panic 边界、`HashJoinRuntimeStatsV2`，约 48 个非恢复符号）、`builder.rs`（拓宽 `build_hash_join` 返回 `Option<Box<dyn Executor>>`、`build_hash_join_v2`、`extract_used_columns_in_join_other_condition` 对齐 Go 签名、`collect_column_index_from_expr`，移除 `build_hash_join` v2 `blocked`） | ~1,400 | S2 | 完整外壳单测（多 worker = Core、并发度 1 逐行 = Core、子算子错、中途 `Close`+重 `Open`、早 `Drop` tracker 归零、KILL、8175、新增 `HashJoinRuntimeStatsV2.String` 格式测试）；builder 单测；**实集群 strict/fallback E2E vs Go v8.5.8**（覆盖 `SET` 与 `SET_VAR` hint、并发度 1 逐行与默认并发多重集、`EXPLAIN ANALYZE`）；**B1 & B2 基准写入 `v2-report.md`**（含 `pro` `audit-block`） | **3 条**（`build_hash_join`、`build_hash_join_v2`、`extract_used_columns_in_join_other_condition`） |
-| **S4** | **落盘动作、助手状态机与建表侧写盘**：`hash_join_spill.rs`（6，非阻塞 `Notify` 背压 + `NeedSpill`/`InSpilling` 双态守卫）、`hash_join_spill_helper.rs`（状态机、两阶段 `choose_partitions_to_spill`、全 worker 预分配与建表侧 3 列 `DataInDiskByChunks` 写盘，约 17）、`hash_join_base.rs`（`check_and_spill_row_table_if_needed` + `fetch_build_side_rows` 传入 `BlockingPool`/槽位并实现非空 `spill_helper` 分支）、`hash_join_v2.rs`（硬限额注册/`retire_spill_action`、`try_to_spill` 防重复扣减、`BlockingPool` 建表写盘与 `FinalDetach` 早 `Drop` 清理） | ~900 | S3 | 移植 `inner_join_spill_test.go` / `outer_join_spill_test.go` 中建表侧落盘、`hasEnoughDataToSpill` / 8175 回退与 `ApplyExec` 关联列用例（`TestInnerJoinUnderApplyExec` / `TestOuterJoinUnderApplyExec`）；`NeedSpill`/`InSpilling` 非阻塞背压测试（`Topology::Steal` & `NoSteal`）；正常/报错/KILL/早 `Drop` 下磁盘 tracker 归零与临时文件全删断言 | **2 条**（`HashJoinSpillHelper`、`fetch_build_side_rows`；至此 D12.6 **0 桩**） |
-| **S5** | **探测侧落盘、多轮恢复与关闭 D12.6**：`base_join_probe.rs`（落盘/恢复 3，含 `chk.sel().is_none()` 断言）、`row_table_builder.rs`（恢复 2，重建全零 `used` 位图）、`hash_join_spill_helper.rs`（`2 + k` 列探测侧写盘、`restoreStack`、`rehash`、`prepare_for_restoring`，约 13）、`hash_join_v2.rs`（`start_build_and_probe` 多轮恢复循环、`max_spill_round`、`Exceed max spill round`，约 11）；配对 `tidb-rs-tracker` 关闭 `D12.6` | ~850 | S4 | 移植全部剩余落盘单测（含 `TestFallBackAction`、`TestIssue59377`、多轮再落盘、`Exceed max spill round`）；**实集群低配额落盘 E2E vs Go v8.5.8**（结果一致 + `EXPLAIN ANALYZE` disk 列 > 0）；B3 落盘基准补充进 `v2-report.md`；tracker `converge.py --block D12.6` **393/393**、`check_blocks_done_converge.py`、`govec TestBlockCoverage` 全绿 | 0（**关闭 D12.6 块**） |
+| **S3** | **并发外壳 + Builder 接线 + 基准**：`hash_join_v2.rs`（`HashJoinV2Exec` `Open`/`Next`/`Close`/`Drop`、建表/探测/扫描 task、panic 边界、`HashJoinRuntimeStatsV2`，约 48 个非恢复符号）、`builder.rs`（拓宽 `build_hash_join` 返回 `Option<Box<dyn Executor>>`、`build_hash_join_v2`、`extract_used_columns_in_join_other_condition` 对齐 Go 签名、`collect_column_index_from_expr`；`build_hash_join` 暂加 S5 临时门控：仅在 `!EnableTmpStorageOnOOM || P <= 1` 时选 v2，其余走 v1） | ~1,400 | S2 | 完整外壳单测（多 worker = Core、并发度 1 逐行 = Core、子算子错、中途 `Close`+重 `Open`、早 `Drop` tracker 归零、KILL、8175、新增 `HashJoinRuntimeStatsV2.String` 格式测试）；builder 单测（含临时门控判定）；**实集群 strict/fallback E2E vs Go v8.5.8**（`tidb_enable_tmp_storage_on_oom = OFF` 与 `concurrency = 1`，覆盖 `SET` 与 `SET_VAR` hint、逐行与多重集、`EXPLAIN ANALYZE`）；**B1 & B2 基准写入 `v2-report.md`**（含 `pro` `audit-block`） | **2 条消除 + 1 条缩窄**（消除 `build_hash_join_v2`、`extract_used_columns_in_join_other_condition`；`build_hash_join` 保留 S5 临时落盘门控桩） |
+| **S4** | **落盘动作、助手状态机与建表侧写盘**：`hash_join_spill.rs`（6，仅 `InSpilling` 抑制回退、`NotSpilled`/`NeedSpill` 严格保留 Go 回退条件）、`hash_join_spill_helper.rs`（状态机、两阶段 `choose_partitions_to_spill`、全 worker 预分配、每次同步点刷新 `spilled_partitions` 快照与建表侧 3 列 `DataInDiskByChunks` 写盘，约 17）、`hash_join_base.rs`（`check_and_spill_row_table_if_needed` + `fetch_build_side_rows` 传入 `BlockingPool`/槽位并实现非空 `spill_helper` 分支）、`hash_join_v2.rs`（硬限额注册/`retire_spill_action`、`try_to_spill` 防重复扣减、全部分区建 `SubTable`、`BlockingPool` 建表写盘与 `FinalDetach` 早 `Drop` 清理） | ~900 | S3 | 移植 `inner_join_spill_test.go` / `outer_join_spill_test.go` 中建表侧落盘、`hasEnoughDataToSpill` / 8175 回退、**"`can_spill_flag = false` 后超限 → 8175"（含 `NeedSpill` 状态）**与 `ApplyExec` 关联列用例（`TestInnerJoinUnderApplyExec` / `TestOuterJoinUnderApplyExec`）；`InSpilling` 非阻塞背压测试（`Topology::Steal` & `NoSteal`）；正常/报错/KILL/早 `Drop` 下磁盘 tracker 归零与临时文件全删断言 | **2 条**（`HashJoinSpillHelper`、`fetch_build_side_rows`；仅剩 `build_hash_join` 临时门控 1 条） |
+| **S5** | **探测侧落盘、多轮恢复与关闭 D12.6**：`base_join_probe.rs`（落盘/恢复 3，含 `chk.sel().is_none()` 断言）、`row_table_builder.rs`（恢复 2，重建全零 `used` 位图）、`hash_join_spill_helper.rs`（`2 + k` 列探测侧写盘、`restoreStack`、`rehash`、`prepare_for_restoring`，约 13）、`hash_join_v2.rs`（`start_build_and_probe` 多轮恢复循环、`max_spill_round`、`Exceed max spill round`，约 11）；**移除 `build_hash_join` 的 S3/S4 临时落盘门控**；配对 `tidb-rs-tracker` 关闭 `D12.6` | ~850 | S4 | 移植全部剩余落盘单测（含 `TestFallBackAction`、`TestIssue59377`、多轮再落盘、`Exceed max spill round`）；**实集群低配额落盘 E2E vs Go v8.5.8**（`tidb_enable_tmp_storage_on_oom = ON`，结果一致 + `EXPLAIN ANALYZE` disk 列 > 0）；B3 落盘基准补充进 `v2-report.md`；tracker `converge.py --block D12.6` **393/393**、`check_blocks_done_converge.py`、`govec TestBlockCoverage` 全绿 | **1 条**（移除 `build_hash_join` 临时门控 → **D12.6 0 桩，关闭块**） |
 
-> **关于 S3 → S5 之间的超额行为说明**：S3 合入后至 S5 合入前（仅隔 S4、S5 两个紧邻 PR），`tidb_hash_join_version = optimized` 在超配额时返回 8175（与 `tidb_enable_tmp_storage_on_oom = OFF` 一致），默认路径 `legacy`（v1）不受任何影响（v1 落盘已在 D01.10 SP8a 合入）。由于 S4、S5 紧接 S3 连续交付，无需重开 `R51`；若评审倾向 `main` 上零未落盘窗口，可将 `builder.rs` 移除 `blocked` 的 5 行开关推迟到 S5 一起打开（默认建议在 S3 打开以便尽早执行实集群 E2E 与性能基准，§9 确认）。
+> **S3/S4 期间的临时落盘门控（已由 Lucky & Maya 拍板）**：不在 `main` 上留"Go 本该落盘但我们报 8175"的窗口。S3、S4 期间 `build_hash_join` 仅在 Go v2 自身绝对不会落盘的场景下进入 v2（`!EnableTmpStorageOnOOM.load() || partition_number <= 1`），其余情形回落 v1（结果多重集与 Go 一致，仅 `EXPLAIN ANALYZE` 统计文本不同）。该门控标为临时 `glue` 并登记在 `stubs.tsv` / `stub_ratchet.tsv` 中，由 S5 合入时强制移除；S3 的实集群 E2E 与 B1/B2 基准在 `tidb_enable_tmp_storage_on_oom = OFF`（及 `concurrency = 1`）下执行。
 
 ---
 
@@ -312,7 +312,7 @@ Part 0（`#1223`）已合入 `main`。剩余工作拆分为 **S1–S5 共 5 个�
 
 ### 7.4 实集群端到端对照（S3 与 S5，独立 `tiup playground v8.5.8` + `tools/tikv-patched.sh`）
 
-- **S3（非落盘全量）**：同时测试会话级 `SET tidb_hash_join_version = optimized` 与 `SET_VAR(tidb_hash_join_version=optimized)` hint（strict 与 fallback 双模式）：
+- **S3（非落盘全量，在 `tidb_enable_tmp_storage_on_oom = OFF` 及 `concurrency = 1` 下触发 v2）**：同时测试会话级 `SET tidb_hash_join_version = optimized` 与 `SET_VAR(tidb_hash_join_version=optimized)` hint（strict 与 fallback 双模式）：
   1. Go `HashJoinV2Strings` 测试语料摘录（Inner / Left / Right Outer × `HASH_JOIN_BUILD` / `HASH_JOIN_PROBE` 内外建表 × 单键/多键/collation/NULL/重复键/`other_condition`）；
   2. TPC-H SF1 join 重查询（结果多重集、列类型/列名、plan digest 一致）；
   3. **并发度 1**（`SET tidb_executor_concurrency = 1` 与 `SET_VAR(tidb_executor_concurrency=1)`）逐行顺序比对，验证与 Go 逐行一致；
@@ -324,7 +324,7 @@ Part 0（`#1223`）已合入 `main`。剩余工作拆分为 **S1–S5 共 5 个�
 
 ## 8. 与 Go 的已知内部差异
 
-1. **安全 `RowRef` 替代 `unsafe.Pointer` / `taggedPtr`**（§4.3）：标记宽度固定 24 位（与 Go `maxTaggedBits=24` 一致），`used` 标志独立到每段原子位图。用户不可见；并发度 1 的行序与 `probe_collision` 保持与 Go 一致。
+1. **安全 `RowRef` 替代 `unsafe.Pointer` / `taggedPtr`**（§4.3，标注 L2）：标记宽度固定 24 位（Go 为 `min(24, 地址前导零)`，40 位堆地址布局下同为 24），`used` 标志独立到每段原子位图。用户不可见；并发度 1 的行序与 `probe_collision` 在 Go 常规 64 位堆布局下保持一致。
 2. **A1 实际内存记账**：按 Rust 实际分配字节记账，落盘触发点和选中的分区可能与 Go 不同，但结果多重集与落盘清理语义完全一致（与 v1 / HashAgg 落盘相同）。
 3. **非阻塞 OOM 背压**：`HashJoinSpillAction::action` 用 `Mutex + Notify` 替代 Go 的阻塞 `sync.Cond.Wait()`（D01.10 §3.4），避免阻塞异步运行时线程。
 4. **并发度 > 1 的输出顺序**：与 Go 一样非确定（`M-MAPORDER`），Rust 产出合法多重集。
@@ -333,7 +333,7 @@ Part 0（`#1223`）已合入 `main`。剩余工作拆分为 **S1–S5 共 5 个�
 
 ---
 
-## 9. 评审确认点
+## 9. 已拍板决定与验收点
 
-1. **5 切片拆分（S1–S5）与 S3 接线时机**：默认按 §6 推进（S3 接通 `builder.rs` 跑通实集群 E2E 与四方性能基准，S4/S5 紧随补齐落盘并关闭 D12.6）。若评审倾向 `main` 上零未落盘窗口，可将移除 `build_hash_join` `blocked` 的开关推迟到 S5。
-2. **性能目标与宽表 `Arc` 争用验收**：§4.5.2 作为 S1–S5 代码审查必查项，S3 报告 B1/B2（含 147 列宽表 `t=1,4,8` 扩展性），确认是否需要立项后续 Rust 原生算法例外。
+1. **§9.1 接线门控（已拍板：Lucky & Maya，2026-12-23）**：S3/S4 期间 `build_hash_join` 仅在 `!EnableTmpStorageOnOOM || P <= 1` 时路由至 v2，其余走 v1（`main` 上零"该落盘时报 8175"窗口），以临时 `glue` 记入 `stubs.tsv` / `stub_ratchet.tsv`，在 S5 合入落盘与恢复轮次时移除并关闭 D12.6。
+2. **性能目标与宽表 `Arc` 争用验收**：§4.5.2 作为 S1–S5 代码审查必查项，§5.2 的 Rust 原生优化在对应 PR 标注 `rs-native-opt`；S3 在 `tidb_enable_tmp_storage_on_oom = OFF` 下报告 B1/B2（含 147 列宽表 `t=1,4,8` 扩展性），确认是否需要立项后续 Rust 原生算法例外。
