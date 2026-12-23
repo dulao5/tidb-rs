@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -1335,7 +1336,7 @@ where
 // glue: upgrade stream to TLS when target is https://, then drive HTTP/1.1 request/response
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal transport helper preserving socket addresses for Go net.OpError formatting"
+    reason = "internal transport helper preserving socket addresses and header-phase flag for Go error parity"
 )]
 async fn send_over_target_stream<S>(
     stream: S,
@@ -1346,6 +1347,7 @@ async fn send_over_target_stream<S>(
     tls_override: Option<&Arc<rustls::ClientConfig>>,
     local: Option<SocketAddr>,
     remote: Option<SocketAddr>,
+    headers_received: &AtomicBool,
 ) -> Result<(u16, Option<String>, Bytes), PromQueryError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1366,9 +1368,27 @@ where
                     gonet::tls_handshake_io_error(local, remote, &e),
                 )
             })?;
-        send_over_http1(tls_stream, req, err_method, url_str, local, remote).await
+        send_over_http1(
+            tls_stream,
+            req,
+            err_method,
+            url_str,
+            local,
+            remote,
+            headers_received,
+        )
+        .await
     } else {
-        send_over_http1(stream, req, err_method, url_str, local, remote).await
+        send_over_http1(
+            stream,
+            req,
+            err_method,
+            url_str,
+            local,
+            remote,
+            headers_received,
+        )
+        .await
     }
 }
 
@@ -1380,6 +1400,7 @@ async fn send_over_http1<S>(
     url_str: &str,
     local: Option<SocketAddr>,
     remote: Option<SocketAddr>,
+    headers_received: &AtomicBool,
 ) -> Result<(u16, Option<String>, Bytes), PromQueryError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1403,14 +1424,16 @@ where
             format_hyper_error(&e, local, remote, false),
         )
     })?;
+    // Headers have arrived: Go `client_golang` (`api/client.go` `httpClient.Do`) returns from
+    // `http.Client.Do` here and reads `resp.Body` afterward, so any subsequent I/O error or
+    // context deadline expiry surfaces bare without the `Post "<url>": ` prefix.
+    headers_received.store(true, Ordering::Relaxed);
     let status = resp.status().as_u16();
     let location = resp
         .headers()
         .get(LOCATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    // Go `client_golang` (`api/client.go` `httpClient.Do`) calls `io.ReadAll(resp.Body)` after
-    // `http.Client.Do` returns, so body-read failures are returned bare (no `Post "<url>": `).
     let collected = resp.into_body().collect().await.map_err(|e| {
         PromQueryError::Transport(errors::new(format_hyper_error(&e, local, remote, true)))
     })?;
@@ -1448,6 +1471,7 @@ async fn send_single_http_request(
         .proxy_for_url(target)
         .map_err(|e| format_transport_error(err_method, &url_str, e))?;
 
+    let headers_received = AtomicBool::new(false);
     let io_fut = async {
         // Plain HTTP through an HTTP(S) proxy uses absolute-form request-target and carries
         // Proxy-Authorization on the request itself; direct requests, HTTPS CONNECT tunnels,
@@ -1513,6 +1537,7 @@ async fn send_single_http_request(
                         tls_override,
                         local,
                         remote,
+                        &headers_received,
                     )
                     .await?
                 }
@@ -1572,10 +1597,20 @@ async fn send_single_http_request(
                             tls_override,
                             local,
                             remote,
+                            &headers_received,
                         )
                         .await?
                     } else {
-                        send_over_http1(proxy_tls, req, err_method, &url_str, local, remote).await?
+                        send_over_http1(
+                            proxy_tls,
+                            req,
+                            err_method,
+                            &url_str,
+                            local,
+                            remote,
+                            &headers_received,
+                        )
+                        .await?
                     }
                 }
                 ProxyScheme::Http => {
@@ -1611,11 +1646,20 @@ async fn send_single_http_request(
                             tls_override,
                             local,
                             remote,
+                            &headers_received,
                         )
                         .await?
                     } else {
-                        send_over_http1(proxy_stream, req, err_method, &url_str, local, remote)
-                            .await?
+                        send_over_http1(
+                            proxy_stream,
+                            req,
+                            err_method,
+                            &url_str,
+                            local,
+                            remote,
+                            &headers_received,
+                        )
+                        .await?
                     }
                 }
             },
@@ -1635,6 +1679,7 @@ async fn send_single_http_request(
                     tls_override,
                     local,
                     remote,
+                    &headers_received,
                 )
                 .await?
             }
@@ -1649,7 +1694,13 @@ async fn send_single_http_request(
 
     tokio::time::timeout_at(deadline, io_fut)
         .await
-        .map_err(|_| format_transport_error(err_method, &url_str, "context deadline exceeded"))?
+        .map_err(|_| {
+            if headers_received.load(Ordering::Relaxed) {
+                PromQueryError::Transport(errors::new("context deadline exceeded"))
+            } else {
+                format_transport_error(err_method, &url_str, "context deadline exceeded")
+            }
+        })?
 }
 
 #[derive(Deserialize)]
@@ -3529,6 +3580,65 @@ mod tests {
                 )),
             "{err}"
         );
+
+        // Header-phase timeout carries `Post "<url>": context deadline exceeded`; body-phase
+        // timeout (headers already received) is bare `context deadline exceeded` (Go client_golang).
+        let hang_hdr_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_hdr_addr = hang_hdr_ln.local_addr().unwrap();
+        let hang_hdr_h = tokio::spawn(async move {
+            let Ok((mut sock, _)) = hang_hdr_ln.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = tokio::time::timeout(Duration::from_millis(200), sock.read(&mut buf)).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let err = query_range_with_options(
+            &format!("http://{hang_hdr_addr}"),
+            "up",
+            &range,
+            Duration::from_millis(120),
+            None,
+            &no_proxy,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        hang_hdr_h.abort();
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://{hang_hdr_addr}/api/v1/query_range\": context deadline exceeded"
+            )
+        );
+
+        let hang_body_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_body_addr = hang_body_ln.local_addr().unwrap();
+        let hang_body_h = tokio::spawn(async move {
+            let Ok((mut sock, _)) = hang_body_ln.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = tokio::time::timeout(Duration::from_millis(200), sock.read(&mut buf)).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello")
+                .await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let err = query_range_with_options(
+            &format!("http://{hang_body_addr}"),
+            "up",
+            &range,
+            Duration::from_millis(120),
+            None,
+            &no_proxy,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        hang_body_h.abort();
+        assert_eq!(err, "context deadline exceeded");
 
         let err = query_range_with_options(
             &format!("http://{rst_addr}"),
