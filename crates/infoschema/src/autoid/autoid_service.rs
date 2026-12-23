@@ -73,7 +73,12 @@ pub enum AutoIDRpcError {
     /// Transport / gRPC status error (`strings.Contains(err.Error(), "rpc error")` in Go);
     /// triggers `resetConn(ver, err)` + `backoffer.Backoff` + retry while within deadline.
     Rpc(Error),
-    /// Caller cancellation or deadline expiry; returns immediately without resetting connection.
+    /// Per-attempt RPC deadline expiry (for example, a blackholed / network-partitioned leader
+    /// whose TCP socket stays open without replying); resets the cached connection via
+    /// `resetConn(ver, err)` so the next query re-discovers the leader from etcd, then returns.
+    DeadlineExceeded(Error),
+    /// Explicit external cancellation (e.g. `KILL QUERY`); returns immediately without resetting
+    /// the cached connection.
     Cancelled(Error),
     /// Non-RPC local error; returns immediately without retry.
     Other(Error),
@@ -83,7 +88,7 @@ impl AutoIDRpcError {
     // glue: unwrap inner tidb_base::Error
     pub fn into_error(self) -> Error {
         match self {
-            Self::Rpc(e) | Self::Cancelled(e) | Self::Other(e) => e,
+            Self::Rpc(e) | Self::DeadlineExceeded(e) | Self::Cancelled(e) | Self::Other(e) => e,
         }
     }
 }
@@ -446,18 +451,26 @@ impl SinglePointAlloc {
                 Err(AutoIDRpcError::Cancelled(err)) => {
                     return Err(err);
                 }
+                Err(AutoIDRpcError::DeadlineExceeded(err)) => {
+                    // An in-flight RPC attempt exhausted the entire remaining budget (e.g. a
+                    // network-partitioned / blackholed leader whose TCP connection stays open).
+                    // Reset the cached connection so the next query re-queries etcd instead of
+                    // staying pinned to the stalled peer forever.
+                    cd.reset_conn_versioned(ver, Some(&err)).await;
+                    return Err(err);
+                }
                 Err(AutoIDRpcError::Rpc(err)) => {
                     if let Some(tok) = cancel
                         && tok.is_cancelled()
                     {
                         return Err(errors::new("context canceled"));
                     }
+                    cd.reset_conn_versioned(ver, Some(&err)).await;
                     if let Some(dl) = deadline
                         && Instant::now() >= dl
                     {
                         return Err(errors::new(format!("context deadline exceeded: {err}")));
                     }
-                    cd.reset_conn_versioned(ver, Some(&err)).await;
                     if let Err(bo_err) = bo.backoff(deadline, cancel).await {
                         return Err(errors::new(format!("{bo_err}: {err}")));
                     }
@@ -789,5 +802,53 @@ mod tests {
         assert!(err.to_string().contains("context canceled"));
         // Cancelled RPC must NOT reset connection (matches Go autoid_service.go:166-168).
         assert_eq!(cd.version(), 0);
+    }
+
+    #[tokio::test]
+    async fn single_point_alloc_resets_conn_on_blackholed_leader_timeout_and_rediscovers() {
+        let discover = Arc::new(MockDiscover::new(Some("10.0.0.1:10080")));
+        let dialer = Arc::new(MockDialer {
+            dials: Mutex::new(Vec::new()),
+            behavior: Arc::new(|addr, _req| {
+                if addr == "10.0.0.1:10080" {
+                    Err(AutoIDRpcError::DeadlineExceeded(errors::new(
+                        "context deadline exceeded",
+                    )))
+                } else {
+                    Ok(AutoIDResponse {
+                        min: 200,
+                        max: 200,
+                        errmsg: Vec::new(),
+                    })
+                }
+            }),
+        });
+        let cd = Arc::new(
+            new_client_discover(
+                Arc::clone(&discover) as Arc<dyn AutoIDLeaderDiscover>,
+                Arc::clone(&dialer) as Arc<dyn AutoIDRpcDialer>,
+            )
+            .with_request_timeout(Duration::from_millis(300)),
+        );
+        let alloc = SinglePointAlloc::new(1, 7, false, NULLSPACE_ID, Some(Arc::clone(&cd)));
+
+        // First call hits a partitioned/blackholed leader that exhausts the entire budget:
+        // returns context deadline exceeded AND resets the cached connection (version 0 -> 1).
+        let err = alloc.next_global_auto_id().await.unwrap_err();
+        assert!(
+            err.to_string().contains("context deadline exceeded"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(cd.version(), 1);
+        assert_eq!(*dialer.dials.lock(), vec!["10.0.0.1:10080".to_owned()]);
+
+        // Etcd now points to the newly elected leader; the next call must re-query etcd and dial it.
+        discover.set_addr(Some("10.0.0.2:10080"));
+        assert_eq!(alloc.next_global_auto_id().await.unwrap(), 201);
+        assert_eq!(discover.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *dialer.dials.lock(),
+            vec!["10.0.0.1:10080".to_owned(), "10.0.0.2:10080".to_owned()]
+        );
     }
 }

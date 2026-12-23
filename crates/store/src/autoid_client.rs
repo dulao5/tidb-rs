@@ -298,6 +298,9 @@ impl TonicAutoIDClient {
             tonic_req.set_timeout(timeout);
             match grpc.unary(tonic_req, path, codec).await {
                 Ok(resp) => Ok(AutoIDResponse::from(resp.into_inner())),
+                Err(status) if crate::diag::is_tonic_timeout_expired(&status) => Err(
+                    AutoIDRpcError::DeadlineExceeded(errors::new("context deadline exceeded")),
+                ),
                 Err(status) => {
                     let msg = crate::diag::go_grpc_error_text(&status);
                     Err(AutoIDRpcError::Rpc(errors::new(msg)))
@@ -306,7 +309,7 @@ impl TonicAutoIDClient {
         };
         match tokio::time::timeout(timeout, fut).await {
             Ok(res) => res,
-            Err(_) => Err(AutoIDRpcError::Cancelled(errors::new(
+            Err(_) => Err(AutoIDRpcError::DeadlineExceeded(errors::new(
                 "context deadline exceeded",
             ))),
         }
@@ -474,5 +477,37 @@ mod tests {
         assert_eq!((r2.min, r2.max), (101, 101));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn tonic_autoid_client_classifies_blackhole_timeout_as_deadline_exceeded() {
+        // Accept TCP connection and never respond (simulates network-partitioned / blackholed leader).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let blackhole = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let dialer = TonicAutoIDDialer::new().with_tls_override(None);
+        let cli = dialer.dial(&addr.to_string()).unwrap();
+        let req = AutoIDRequest {
+            db_id: 7,
+            tbl_id: 99,
+            is_unsigned: false,
+            n: 0,
+            increment: 1,
+            offset: 1,
+            keyspace_id: tidb_infoschema::autoid::NULLSPACE_ID,
+        };
+        let err = cli
+            .alloc_auto_id(req, Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AutoIDRpcError::DeadlineExceeded(e) if e.to_string().contains("context deadline exceeded")),
+            "expected DeadlineExceeded for blackholed leader, got {err:?}"
+        );
+        blackhole.abort();
     }
 }
