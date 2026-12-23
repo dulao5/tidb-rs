@@ -119,6 +119,10 @@ pub const TableResourceGroups: &str = "RESOURCE_GROUPS";
 pub const TableTiDBServersInfo: &str = "TIDB_SERVERS_INFO";
 /// TableMetricTables is a table that contains all metrics table definition.
 pub const TableMetricTables: &str = "METRICS_TABLES";
+/// TableMetricSummary is a summary table that contains all metrics.
+pub const TableMetricSummary: &str = "METRICS_SUMMARY";
+/// TableMetricSummaryByLabel is a metric table that contains all metrics that group by label info.
+pub const TableMetricSummaryByLabel: &str = "METRICS_SUMMARY_BY_LABEL";
 /// TableTiFlashTables is the string constant of tiflash tables table.
 pub const TableTiFlashTables: &str = "TIFLASH_TABLES";
 /// TableTiFlashSegments is the string constant of tiflash segments table.
@@ -239,6 +243,8 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TableClusterLog, InformationSchemaDBID + 48),
     (TableClusterHardware, InformationSchemaDBID + 49),
     (TableClusterSystemInfo, InformationSchemaDBID + 50),
+    (TableMetricSummary, InformationSchemaDBID + 52),
+    (TableMetricSummaryByLabel, InformationSchemaDBID + 53),
     (TableMetricTables, InformationSchemaDBID + 54),
     (TableDDLJobs, InformationSchemaDBID + 57),
     (TableSequences, InformationSchemaDBID + 58),
@@ -2483,6 +2489,48 @@ fn table_metric_tables_cols() -> Vec<columnInfo> {
     ]
 }
 
+// glue: Go package-level var tableMetricSummaryCols (pkg/infoschema/tables.go:1257-1265; D06.6 HOLD)
+fn table_metric_summary_cols() -> Vec<columnInfo> {
+    let dbl6 = |name| columnInfo {
+        name,
+        tp: mysql::TypeDouble,
+        size: 22,
+        decimal: 6,
+        ..columnInfo::default()
+    };
+    vec![
+        col("METRICS_NAME", mysql::TypeVarchar, 64),
+        col("QUANTILE", mysql::TypeDouble, 22),
+        dbl6("SUM_VALUE"),
+        dbl6("AVG_VALUE"),
+        dbl6("MIN_VALUE"),
+        dbl6("MAX_VALUE"),
+        col("COMMENT", mysql::TypeVarchar, 256),
+    ]
+}
+
+// glue: Go package-level var tableMetricSummaryByLabelCols (pkg/infoschema/tables.go:1267-1277; D06.6 HOLD)
+fn table_metric_summary_by_label_cols() -> Vec<columnInfo> {
+    let dbl6 = |name| columnInfo {
+        name,
+        tp: mysql::TypeDouble,
+        size: 22,
+        decimal: 6,
+        ..columnInfo::default()
+    };
+    vec![
+        col("INSTANCE", mysql::TypeVarchar, 64),
+        col("METRICS_NAME", mysql::TypeVarchar, 64),
+        col("LABEL", mysql::TypeVarchar, 64),
+        col("QUANTILE", mysql::TypeDouble, 22),
+        dbl6("SUM_VALUE"),
+        dbl6("AVG_VALUE"),
+        dbl6("MIN_VALUE"),
+        dbl6("MAX_VALUE"),
+        col("COMMENT", mysql::TypeVarchar, 256),
+    ]
+}
+
 /// Go `tableNameToColumns` after the package's `init` functions: the defined tables in Go's
 /// source order (Go iterates the map in random order; any fixed order is one Go may give,
 /// `tableTableTiFlashTablesCols` (`pkg/infoschema/tables.go:1431-1490`, 54 columns).
@@ -2736,6 +2784,11 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             (TableClusterHardware, table_cluster_hardware_cols()),
             (TableClusterSystemInfo, table_cluster_system_info_cols()),
             (TableTiFlashReplica, table_tiflash_replica_cols()),
+            (TableMetricSummary, table_metric_summary_cols()),
+            (
+                TableMetricSummaryByLabel,
+                table_metric_summary_by_label_cols(),
+            ),
             (TableMetricTables, table_metric_tables_cols()),
             (TableDDLJobs, table_ddl_jobs_cols()),
             (TableSequences, table_sequences_cols()),

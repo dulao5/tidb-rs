@@ -423,6 +423,12 @@ pub fn must_nil(err: Option<&Error>, close_funs: &mut [&mut dyn FnMut()]) {
 // go: Call L1
 pub fn call(f: impl FnOnce() -> Result<(), Error>) {
     if let Err(err) = f() {
+        if !crate::structured_log::logger().enabled(
+            crate::structured_log::LogTarget::Main,
+            crate::structured_log::LogLevel::Error,
+        ) {
+            return;
+        }
         let bt = errors::format_backtrace_string(&std::backtrace::Backtrace::force_capture());
         crate::log_error!("function call errored", "error" => &err, "stack" => &bt);
     }
@@ -432,6 +438,12 @@ pub fn call(f: impl FnOnce() -> Result<(), Error>) {
 // go: Log L1
 pub fn log(err: Option<&Error>) {
     if let Some(err) = err {
+        if !crate::structured_log::logger().enabled(
+            crate::structured_log::LogTarget::Main,
+            crate::structured_log::LogLevel::Error,
+        ) {
+            return;
+        }
         let bt = errors::format_backtrace_string(&std::backtrace::Backtrace::force_capture());
         crate::log_error!("encountered error", "error" => err, "stack" => &bt);
     }
@@ -475,5 +487,25 @@ mod tests {
                 .error(),
             b"[global:3]critical error x"
         );
+    }
+
+    #[test]
+    fn log_and_call_skip_backtrace_when_error_level_disabled() {
+        use crate::structured_log::{LogLevel, LogTarget, logger, set_fallback_level};
+
+        struct RestoreLevel(LogLevel);
+        impl Drop for RestoreLevel {
+            fn drop(&mut self) {
+                set_fallback_level(self.0);
+            }
+        }
+
+        {
+            let _guard = RestoreLevel(set_fallback_level(LogLevel::Fatal));
+            assert!(!logger().enabled(LogTarget::Main, LogLevel::Error));
+            log(Some(&errors::new("expected test error")));
+            call(|| Err(errors::new("expected call error")));
+        }
+        assert!(logger().enabled(LogTarget::Main, LogLevel::Error));
     }
 }

@@ -28,6 +28,7 @@ pub mod min_start_ts;
 pub mod optimize_trace;
 pub mod plan_cache;
 pub mod privilege;
+pub mod prometheus;
 pub mod runaway_watches;
 pub mod schema_checker;
 pub mod schema_validator;

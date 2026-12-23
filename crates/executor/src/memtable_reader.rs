@@ -40,14 +40,14 @@ use tidb_infoschema::memtables::{
     TableClusterSystemInfo, TableCollationCharacterSetApplicability, TableCollations,
     TableColumnPrivileges, TableColumns, TableConstraints, TableDDLJobs, TableDataLockWaits,
     TableDeadlocks, TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
-    TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions, TablePlacementPolicies,
-    TableProcesslist, TableProfiling, TableReferConst, TableResourceGroups, TableRunawayWatches,
-    TableSchemaPrivileges, TableSchemata, TableSequences, TableSlowQuery, TableStatistics,
-    TableStorageStats, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
-    TableTiDBHotRegions, TableTiDBHotRegionsHistory, TableTiDBIndexes, TableTiDBServersInfo,
-    TableTiDBTrx, TableTiFlashIndexes, TableTiFlashSegments, TableTiFlashTables,
-    TableTiKVRegionPeers, TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary,
-    TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+    TableMemoryUsageOpsHistory, TableMetricSummary, TableMetricSummaryByLabel, TableMetricTables,
+    TablePartitions, TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst,
+    TableResourceGroups, TableRunawayWatches, TableSchemaPrivileges, TableSchemata, TableSequences,
+    TableSlowQuery, TableStatistics, TableStorageStats, TableTablePrivileges, TableTables,
+    TableTiDBCheckConstraints, TableTiDBHotRegions, TableTiDBHotRegionsHistory, TableTiDBIndexes,
+    TableTiDBServersInfo, TableTiDBTrx, TableTiFlashIndexes, TableTiFlashSegments,
+    TableTiFlashTables, TableTiKVRegionPeers, TableTiKVRegionStatus, TableTiKVStoreStatus,
+    TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
 };
 use tidb_kv::diag::{DiagLogMessage, DiagLogStream, DiagSearchLogRequest};
 use tidb_memory::tracker::new_tracker;
@@ -55,8 +55,8 @@ use tidb_model::{ColumnInfo, TableInfo};
 use tidb_planner::PhysicalPlan;
 use tidb_planner::core::memtable_predicate_extractor::{
     ClusterLogTableExtractor, ClusterTableExtractor, HotRegionsHistoryTableExtractor,
-    SlowQueryExtractor, TableStorageStatsExtractor, TiFlashSystemTableExtractor,
-    TikvRegionPeersExtractor,
+    MetricSummaryTableExtractor, MetricTableExtractor, SlowQueryExtractor,
+    TableStorageStatsExtractor, TiFlashSystemTableExtractor, TikvRegionPeersExtractor,
 };
 use tidb_planner::core::physical_plans::PhysicalMemTable;
 use tidb_sessionctx::stmtctx::StatementContext;
@@ -85,6 +85,9 @@ use crate::infoschema_reader::{
 };
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor_v2,
+};
+use crate::metrics_reader::{
+    MetricRetriever, MetricsSummaryByLabelRetriever, MetricsSummaryRetriever,
 };
 use crate::show_ddl_jobs::DDLJobRetriever;
 use crate::slow_query::{SlowQueryExtractInput, SlowQueryRetriever, SlowQuerySessionInput};
@@ -144,6 +147,12 @@ pub(crate) enum Retriever {
     ClusterLog(Box<ClusterLogRetriever>),
     /// `slowQueryRetriever` (`D14.2` `O-3a`/`O-3b`: `SLOW_QUERY` / `CLUSTER_SLOW_QUERY`).
     SlowQuery(Box<SlowQueryRetriever>),
+    /// `MetricRetriever` (`D12.15` P3: `METRICS_SCHEMA.*`).
+    Metric(Box<MetricRetriever>),
+    /// `MetricsSummaryRetriever` (`D12.15` P3: `INFORMATION_SCHEMA.METRICS_SUMMARY`).
+    MetricsSummary(Box<MetricsSummaryRetriever>),
+    /// `MetricsSummaryByLabelRetriever` (`D12.15` P3: `INFORMATION_SCHEMA.METRICS_SUMMARY_BY_LABEL`).
+    MetricsSummaryByLabel(Box<MetricsSummaryByLabelRetriever>),
     /// Test-only retriever double for verifying `MemTableReaderExec.Close` stats registration.
     #[cfg(test)]
     CustomStats {
@@ -169,7 +178,10 @@ impl Retriever {
             | Retriever::TikvRegionPeers(_)
             | Retriever::TableStorageStats(_)
             | Retriever::HotRegionsHistory(_)
-            | Retriever::ClusterServerInfo(_) => DummyCloser.close(),
+            | Retriever::ClusterServerInfo(_)
+            | Retriever::Metric(_)
+            | Retriever::MetricsSummary(_)
+            | Retriever::MetricsSummaryByLabel(_) => DummyCloser.close(),
             Retriever::ClusterLog(r) => r.close(),
             Retriever::SlowQuery(r) => r.close().await,
             Retriever::StmtSummaryV2(r) => r.close_async().await,
@@ -201,7 +213,10 @@ impl Retriever {
             | Retriever::TikvRegionPeers(_)
             | Retriever::TableStorageStats(_)
             | Retriever::HotRegionsHistory(_)
-            | Retriever::ClusterServerInfo(_) => DummyCloser.get_runtime_stats(),
+            | Retriever::ClusterServerInfo(_)
+            | Retriever::Metric(_)
+            | Retriever::MetricsSummary(_)
+            | Retriever::MetricsSummaryByLabel(_) => DummyCloser.get_runtime_stats(),
             Retriever::ClusterLog(r) => r.get_runtime_stats(),
             Retriever::SlowQuery(r) => r.get_runtime_stats(),
             Retriever::StmtSummaryV2(r) => r.get_runtime_stats(),
@@ -996,6 +1011,81 @@ pub async fn build_mem_table(
         }));
     }
 
+    if v.db_name.l == tidb_infoschema::metadef::MetricSchemaName.l {
+        let extractor = v
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<MetricTableExtractor>())
+            .cloned()
+            .unwrap_or_default();
+        let vars = sctx.get_session_vars();
+        let retriever = Retriever::Metric(Box::new(MetricRetriever::new(
+            Arc::clone(&v.table),
+            extractor,
+            vars.fields.metric_schema_range_duration,
+            vars.fields.metric_schema_step,
+        )));
+        return Ok(Box::new(MemTableReaderExec {
+            base: new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            table: Arc::clone(&v.table),
+            retriever,
+        }));
+    }
+
+    if v.db_name.l == tidb_infoschema::metadef::InformationSchemaName.l
+        && matches!(
+            v.table.name.o.as_str(),
+            TableMetricSummary | TableMetricSummaryByLabel
+        )
+    {
+        let plan_ctx = sctx.get_plan_ctx();
+        let restricted_sql = sctx.get_restricted_sql_executor();
+        let vars = sctx.get_session_vars();
+        let has_process_priv = tidb_planner::core::logical_plan_builder::has_priv(
+            plan_ctx.privilege_manager.as_deref(),
+            &vars.active_roles,
+            mysql::ProcessPriv,
+        );
+        let extractor = v
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<MetricSummaryTableExtractor>())
+            .cloned()
+            .unwrap_or_default();
+        let retriever = if v.table.name.o.as_str() == TableMetricSummary {
+            Retriever::MetricsSummary(Box::new(MetricsSummaryRetriever::new(
+                extractor,
+                v.query_time_range.clone(),
+                has_process_priv,
+                restricted_sql,
+            )))
+        } else {
+            Retriever::MetricsSummaryByLabel(Box::new(MetricsSummaryByLabelRetriever::new(
+                extractor,
+                v.query_time_range.clone(),
+                has_process_priv,
+                restricted_sql,
+            )))
+        };
+        return Ok(Box::new(MemTableReaderExec {
+            base: new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            table: Arc::clone(&v.table),
+            retriever,
+        }));
+    }
+
     // Defense in depth: precheck (D06.6) and extractor (D10.11) stop unported Prometheus
     // metrics/inspection tables earlier; remaining 74 metrics_reader / inspection_* functions
     // are tracked in follow-up block D12.15 (owner Option B, DM card 6050facb).
@@ -1047,6 +1137,9 @@ impl Executor for MemTableReaderExec {
             Retriever::ClusterLog(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
             Retriever::ClusterConfig(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
             Retriever::SlowQuery(r) => r.retrieve(ctx).await?,
+            Retriever::Metric(r) => r.retrieve().await?,
+            Retriever::MetricsSummary(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
+            Retriever::MetricsSummaryByLabel(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
             #[cfg(test)]
             Retriever::CustomStats { .. } => Vec::new(),
         };
@@ -3926,6 +4019,7 @@ mod tests {
                 table: Arc::new(table),
                 columns: Vec::new(),
                 extractor: None,
+                query_time_range: Default::default(),
             };
             assert!(
                 build_mem_table(&mut sctx, &plan).await.is_ok(),
@@ -3943,6 +4037,7 @@ mod tests {
                 table: Arc::new(table),
                 columns: Vec::new(),
                 extractor: None,
+                query_time_range: Default::default(),
             };
             // Reaches SlowQuerySessionInput::from_session (which asks MockSession for an
             // instance_addr), no longer stopping at any `blocked-by:*` boundary.
@@ -3958,7 +4053,6 @@ mod tests {
             ("INSPECTION_RULES", "D12.15"),
             ("INSPECTION_SUMMARY", "D12.15"),
             ("INSPECTION_RESULT", "D12.15"),
-            ("METRICS_SUMMARY", "D12.15"),
         ] {
             let table = TableInfo {
                 name: CIStr::new(table_name),
@@ -3970,6 +4064,7 @@ mod tests {
                 table: Arc::new(table),
                 columns: Vec::new(),
                 extractor: None,
+                query_time_range: Default::default(),
             };
             let err = match build_mem_table(&mut sctx, &plan).await {
                 Ok(_) => panic!("{table_name} should remain blocked"),
