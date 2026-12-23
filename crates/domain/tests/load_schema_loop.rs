@@ -280,33 +280,30 @@ async fn periodic_tick_reloads_updates_validator_and_reports_self_version() {
 
     let (reload_tx, mut reload_rx) = mpsc::unbounded_channel();
     domain.set_on_schema_reload(Some(Arc::new(move |ts, ver| {
-        let _ = reload_tx.send((ts, ver));
+        let _ = reload_tx.send((ts, ver, tokio::time::Instant::now()));
     })));
 
+    let started = tokio::time::Instant::now();
     domain.start_load_schema_loop(&tokio::runtime::Handle::current());
 
-    // Let `load_schema_in_loop` consume `interval`'s immediate first tick and enter `select!`.
-    for _ in 0..4 {
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        reload_rx.try_recv().is_err(),
-        "initial skipped tick must not trigger a reload"
+    // Under `start_paused = true`, awaiting the reload signal lets Tokio's virtual clock
+    // advance directly to the first scheduled timer without any `yield_now()` polling loop.
+    // Because `MvccStore` and `MockSchemaSyncer` await no timers, `fired_at - started` records
+    // the exact virtual timestamp of the reload:
+    // - 0ms if `interval`'s immediate first tick was not skipped,
+    // - <20ms if the ticker fired early (e.g. period / 2),
+    // - >20ms if the ticker fired late (e.g. period * 2),
+    // - timeout if the periodic tick never reloaded.
+    let (_reload_ts, reloaded_ver, fired_at) =
+        tokio::time::timeout(Duration::from_secs(1), reload_rx.recv())
+            .await
+            .expect("periodic tick did not trigger reload")
+            .expect("reload channel closed unexpectedly");
+    assert_eq!(
+        fired_at - started,
+        Duration::from_millis(20),
+        "first periodic reload must fire at exactly the 20ms tick"
     );
-
-    // Advancing just shy of the 20ms period must not trigger a reload yet.
-    tokio::time::advance(Duration::from_millis(19)).await;
-    assert!(
-        reload_rx.try_recv().is_err(),
-        "reload fired before the 20ms periodic tick elapsed"
-    );
-
-    // Crossing the 20ms tick deterministically drives the periodic reload.
-    tokio::time::advance(Duration::from_millis(1)).await;
-    let (_reload_ts, reloaded_ver) = tokio::time::timeout(Duration::from_secs(1), reload_rx.recv())
-        .await
-        .expect("periodic tick did not trigger reload")
-        .expect("reload channel closed unexpectedly");
     assert_eq!(reloaded_ver, 1);
     assert_eq!(domain.info_schema().unwrap().schema_meta_version(), 1);
     assert_eq!(syncer.updated_versions(), vec![(0, 1)]);
