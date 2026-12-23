@@ -4445,6 +4445,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidb-cpu-profiler"
+version = "0.0.0"
+dependencies = [
+ "backtrace",
+ "findshlibs",
+ "libc",
+]
+
+[[package]]
 name = "tidb-distsql"
 version = "0.0.0"
 dependencies = [
@@ -4953,7 +4962,6 @@ version = "0.0.0"
 dependencies = [
  "arc-swap 1.9.3",
  "async-trait",
- "backtrace",
  "base64 0.22.1",
  "bytes",
  "flate2",
@@ -4976,6 +4984,7 @@ dependencies = [
  "tidb-base",
  "tidb-chunk",
  "tidb-codec",
+ "tidb-cpu-profiler",
  "tidb-domain",
  "tidb-execdetails",
  "tidb-executor",

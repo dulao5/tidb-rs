@@ -13,6 +13,7 @@ members = [
   "crates/poc/session",
   "crates/metrics",
   "crates/prof-conf",
+  "crates/cpu-profiler",
   "crates/types",
   "crates/base",
   "crates/log",
@@ -130,6 +131,7 @@ poc-kv = { path = "crates/poc/kv" }
 tidb-meta = { path = "crates/meta" }
 tidb-metrics = { path = "crates/metrics" }
 tidb-prof-conf = { path = "crates/prof-conf" }
+tidb-cpu-profiler = { path = "crates/cpu-profiler" }
 tidb-mysql-protocol = { path = "crates/mysql-protocol" }
 tidb-parser = { path = "crates/parser" }
 tidb-sql = { path = "crates/sql" }

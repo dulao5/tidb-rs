@@ -180,7 +180,7 @@ async fn handle_cpu_profile(req: &HttpRequest<'_>) -> HttpResponse {
 #[cfg(unix)]
 pub fn clear_symbol_cache_if_cpu_idle() {
     if !unix_cpu::GLOBAL_CPU_PROFILER.is_running() {
-        backtrace::clear_symbol_cache();
+        tidb_cpu_profiler::clear_symbol_cache();
     }
 }
 
@@ -205,18 +205,20 @@ mod unix_cpu {
     use std::collections::HashMap;
     use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Condvar, LazyLock, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant, SystemTime};
 
     use flate2::Compression;
     use flate2::read::GzDecoder;
     use flate2::write::GzEncoder;
     use pprof::protos;
     use pprof::protos::Message as _;
+    use tidb_cpu_profiler::{CpuSamplerSession, RawStackKey, ResolvedFrame};
     use tokio::sync::{Notify, mpsc};
 
     const CPU_SAMPLE_FREQUENCY_HZ: i32 = 100;
-    // pprof-rs matches loaded shared-object names (jemalloc is statically linked, while libgcc /
-    // libc guard against unwinding inside jemalloc's `_Unwind_Backtrace`).
+    // Shared-object name substrings skipped in the SIGPROF handler before unwinding
+    // (jemalloc is statically linked, while libgcc / libc guard against unwinding inside
+    // libgcc `_Unwind_Backtrace` or libc locks).
     const CPU_SAMPLE_BLOCKLIST: &[&str] = &["libc", "libgcc", "pthread", "vdso"];
     const ROUND_DURATION: Duration = Duration::from_secs(1);
 
@@ -366,13 +368,17 @@ mod unix_cpu {
     }
 
     struct SamplerExitGuard {
+        session: Option<CpuSamplerSession>,
         shared: Arc<ProfilerShared>,
         generation: u64,
     }
 
     impl Drop for SamplerExitGuard {
         fn drop(&mut self) {
-            backtrace::clear_symbol_cache();
+            // Stop ITIMER_PROF, restore SIG_IGN, wait for in-flight signals, free the 1 MiB
+            // sample buffer, and release the global session lock BEFORE marking stopped.
+            drop(self.session.take());
+            tidb_cpu_profiler::clear_symbol_cache();
             if let Ok(mut guard) = self.shared.state.lock()
                 && guard.generation == self.generation
             {
@@ -382,112 +388,281 @@ mod unix_cpu {
         }
     }
 
+    fn build_round_profile(
+        raw_samples: &HashMap<RawStackKey, u64>,
+        sym_cache: &mut HashMap<usize, ResolvedFrame>,
+        frequency_hz: i32,
+        round_start_wall: SystemTime,
+        round_duration: Duration,
+    ) -> protos::Profile {
+        let mut string_table = vec![String::new()];
+        let mut string_map: HashMap<String, i64> = HashMap::new();
+        string_map.insert(String::new(), 0);
+        let mut intern = |s: &str| -> i64 {
+            if let Some(&idx) = string_map.get(s) {
+                return idx;
+            }
+            let idx = string_table.len() as i64;
+            string_table.push(s.to_owned());
+            string_map.insert(s.to_owned(), idx);
+            idx
+        };
+
+        let samples_str = intern("samples");
+        let count_str = intern("count");
+        let cpu_str = intern("cpu");
+        let nanos_str = intern("nanoseconds");
+        let thread_str = intern("thread");
+
+        let period = 1_000_000_000i64 / i64::from(frequency_hz.max(1));
+
+        let mut fn_table: Vec<protos::Function> = Vec::new();
+        let mut fn_map: HashMap<(i64, i64, i64), u64> = HashMap::new();
+        let mut loc_table: Vec<protos::Location> = Vec::new();
+        let mut loc_map: HashMap<usize, u64> = HashMap::new();
+        let mut samples: Vec<protos::Sample> = Vec::with_capacity(raw_samples.len());
+
+        for (key, &count) in raw_samples {
+            if count == 0 {
+                continue;
+            }
+            // Populate per-session IP symbolization cache and locate the signal-handler frame
+            // so we strip the handler and its adjacent kernel signal trampoline cleanly.
+            let mut skip_prefix = 0usize;
+            for (idx, &ip) in key.ips.iter().enumerate() {
+                let resolved = sym_cache
+                    .entry(ip)
+                    .or_insert_with(|| tidb_cpu_profiler::resolve_ip(ip));
+                if resolved.is_signal_handler {
+                    skip_prefix = idx + 2;
+                }
+            }
+
+            let mut locs = Vec::with_capacity(key.ips.len().saturating_sub(skip_prefix));
+            for &ip in key.ips.iter().skip(skip_prefix) {
+                if let Some(&loc_id) = loc_map.get(&ip) {
+                    if loc_id != 0 {
+                        locs.push(loc_id);
+                    }
+                    continue;
+                }
+                let resolved = &sym_cache[&ip];
+                if resolved.symbols.is_empty() {
+                    loc_map.insert(ip, 0);
+                    continue;
+                }
+                let mut lines = Vec::with_capacity(resolved.symbols.len());
+                for sym in &resolved.symbols {
+                    let name_idx = intern(&sym.name);
+                    let sys_idx = intern(&sym.system_name);
+                    let file_idx = intern(&sym.filename);
+                    let fn_id = *fn_map
+                        .entry((name_idx, sys_idx, file_idx))
+                        .or_insert_with(|| {
+                            let id = fn_table.len() as u64 + 1;
+                            fn_table.push(protos::Function {
+                                id,
+                                name: name_idx,
+                                system_name: sys_idx,
+                                filename: file_idx,
+                                start_line: 0,
+                            });
+                            id
+                        });
+                    lines.push(protos::Line {
+                        function_id: fn_id,
+                        line: i64::from(sym.lineno),
+                    });
+                }
+                let loc_id = loc_table.len() as u64 + 1;
+                loc_table.push(protos::Location {
+                    id: loc_id,
+                    mapping_id: 0,
+                    address: ip as u64,
+                    line: lines,
+                    is_folded: false,
+                });
+                loc_map.insert(ip, loc_id);
+                locs.push(loc_id);
+            }
+
+            if locs.is_empty() {
+                continue;
+            }
+
+            let thread_label = intern(&key.thread_name_or_id());
+            let count_i64 = count as i64;
+            samples.push(protos::Sample {
+                location_id: locs,
+                value: vec![count_i64, count_i64.saturating_mul(period)],
+                label: vec![protos::Label {
+                    key: thread_str,
+                    str: thread_label,
+                    num: 0,
+                    num_unit: 0,
+                }],
+            });
+        }
+
+        let samples_vt = protos::ValueType {
+            ty: samples_str,
+            unit: count_str,
+        };
+        let cpu_vt = protos::ValueType {
+            ty: cpu_str,
+            unit: nanos_str,
+        };
+        let time_nanos = round_start_wall
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .min(i64::MAX as u128) as i64;
+        let duration_nanos = round_duration.as_nanos().min(i64::MAX as u128) as i64;
+
+        protos::Profile {
+            sample_type: vec![samples_vt, cpu_vt.clone()],
+            sample: samples,
+            mapping: Vec::new(),
+            location: loc_table,
+            function: fn_table,
+            string_table,
+            drop_frames: 0,
+            keep_frames: 0,
+            time_nanos,
+            duration_nanos,
+            period_type: Some(cpu_vt),
+            period,
+            comment: Vec::new(),
+            default_sample_type: 0,
+        }
+    }
+
     fn sampler_loop(shared: Arc<ProfilerShared>, generation: u64) {
-        // Release backtrace-rs's global DWARF symbolization cache (~270 MB on release binaries),
-        // ensure `running` is cleared for this generation, and wake any stop waiters on every exit.
-        let _exit_guard = SamplerExitGuard {
+        // Release the 1 MiB sample buffer + backtrace-rs DWARF cache (~270 MB on release
+        // binaries), clear `running` for this generation, and wake stop waiters on every exit.
+        let mut exit_guard = SamplerExitGuard {
+            session: None,
             shared: Arc::clone(&shared),
             generation,
         };
 
         loop {
             {
-                let Ok(mut guard) = shared.state.lock() else {
+                let Ok(guard) = shared.state.lock() else {
                     return;
                 };
                 if guard.consumers.is_empty() {
-                    guard.running = false;
                     return;
                 }
             }
 
-            let prof_guard = match pprof::ProfilerGuardBuilder::default()
-                .frequency(CPU_SAMPLE_FREQUENCY_HZ)
-                .blocklist(CPU_SAMPLE_BLOCKLIST)
-                .build()
-            {
-                Ok(g) => g,
-                Err(err) => {
-                    let msg = err.to_string();
+            // Start ONE continuous SIGPROF session with a single 1 MiB double-buffer and reuse
+            // both the buffer and per-session symbol cache across all 1-second rounds.
+            let session =
+                match CpuSamplerSession::start(CPU_SAMPLE_FREQUENCY_HZ, CPU_SAMPLE_BLOCKLIST) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let Ok(guard) = shared.state.lock() else {
+                            return;
+                        };
+                        for tx in guard.consumers.values() {
+                            let _ = tx.try_send(Err(msg.clone()));
+                        }
+                        return;
+                    }
+                };
+            // Keep DWARF symbolization work on this dedicated cpu-profiler thread out of
+            // application CPU profiles.
+            session.exclude_current_thread();
+            exit_guard.session = Some(session);
+
+            let mut raw_samples: HashMap<RawStackKey, u64> = HashMap::new();
+            let mut sym_cache: HashMap<usize, ResolvedFrame> = HashMap::new();
+
+            loop {
+                let round_start_wall = SystemTime::now();
+                let round_start = Instant::now();
+                let deadline = round_start + ROUND_DURATION;
+                let mut aborted_empty = false;
+
+                {
                     let Ok(mut guard) = shared.state.lock() else {
                         return;
                     };
-                    for tx in guard.consumers.values() {
-                        let _ = tx.try_send(Err(msg.clone()));
+                    loop {
+                        if guard.consumers.is_empty() {
+                            aborted_empty = true;
+                            break;
+                        }
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        if rem.is_zero() {
+                            break;
+                        }
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "dedicated OS cpu-profiler thread, off tokio runtime"
+                        )]
+                        let Ok((g, wait_res)) = shared.cvar.wait_timeout(guard, rem) else {
+                            return;
+                        };
+                        guard = g;
+                        if wait_res.timed_out() {
+                            break;
+                        }
                     }
-                    guard.running = false;
-                    return;
                 }
-            };
 
-            // Wait for ROUND_DURATION on this dedicated OS thread, waking immediately if the last
-            // consumer unregisters (e.g. client disconnect) so SIGPROF stops without delay.
-            let deadline = std::time::Instant::now() + ROUND_DURATION;
-            let mut aborted_empty = false;
-            {
-                let Ok(mut guard) = shared.state.lock() else {
-                    drop(prof_guard);
+                if aborted_empty {
+                    break;
+                }
+
+                let round_duration = round_start.elapsed();
+                let Some(session_ref) = exit_guard.session.as_mut() else {
                     return;
                 };
-                loop {
-                    if guard.consumers.is_empty() {
-                        aborted_empty = true;
-                        break;
-                    }
-                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
-                    else {
-                        break;
-                    };
-                    if rem.is_zero() {
-                        break;
-                    }
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "dedicated OS cpu-profiler thread, off tokio runtime"
-                    )]
-                    let Ok((g, wait_res)) = shared.cvar.wait_timeout(guard, rem) else {
-                        drop(prof_guard);
-                        return;
-                    };
-                    guard = g;
-                    if wait_res.timed_out() {
-                        break;
-                    }
-                }
-            }
+                let _stats = session_ref.drain_round(&mut raw_samples);
+                let freq = session_ref.frequency_hz();
+                let profile = build_round_profile(
+                    &raw_samples,
+                    &mut sym_cache,
+                    freq,
+                    round_start_wall,
+                    round_duration,
+                );
+                let msg: RoundMessage = Ok(Arc::new(profile));
 
-            if aborted_empty {
-                drop(prof_guard);
                 let Ok(mut guard) = shared.state.lock() else {
                     return;
                 };
+                guard
+                    .consumers
+                    .retain(|_, tx| match tx.try_send(msg.clone()) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
+                        Err(mpsc::error::TrySendError::Closed(_)) => false,
+                    });
                 if guard.consumers.is_empty() {
-                    guard.running = false;
-                    return;
+                    break;
                 }
-                continue;
             }
 
-            let built = prof_guard.report().build().and_then(|r| r.pprof());
-            // Always drop ProfilerGuard (stopping SIGPROF) before fan-out / exit check.
-            drop(prof_guard);
-
-            let msg: RoundMessage = match built {
-                Ok(profile) => Ok(Arc::new(profile)),
-                Err(err) => Err(err.to_string()),
-            };
+            // Drop the active session and symbol caches BEFORE checking whether a new consumer
+            // arrived during shutdown; this ensures zero idle RSS retention and zero `AlreadyRunning`
+            // race with the next sampler generation.
+            drop(exit_guard.session.take());
+            drop(sym_cache);
+            drop(raw_samples);
+            tidb_cpu_profiler::clear_symbol_cache();
 
             let Ok(mut guard) = shared.state.lock() else {
                 return;
             };
-            guard
-                .consumers
-                .retain(|_, tx| match tx.try_send(msg.clone()) {
-                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
-                    Err(mpsc::error::TrySendError::Closed(_)) => false,
-                });
             if guard.consumers.is_empty() {
-                guard.running = false;
+                if guard.generation == generation {
+                    guard.running = false;
+                }
                 return;
             }
         }
