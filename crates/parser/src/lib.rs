@@ -448,11 +448,13 @@ pub struct Parser {
 
 impl Parser {
     /// Create a parser with empty stacks.
+    // go: pkg/parser/yy_parser.go New L2 (allocates reusable LR driver stacks)
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Parse `sql` (one or more `;`-separated statements). See [`parse`].
+    // go: pkg/parser/yy_parser.go Parser.Parse L2 (delegates to parse_bytes with ParseOptions)
     pub fn parse(&mut self, sql: &str, opts: &ParseOptions) -> Result<ParseOutput, ParseError> {
         self.parse_bytes(sql.as_bytes(), opts)
     }
@@ -462,7 +464,7 @@ impl Parser {
     ///
     /// On any parse error (`Lex`, `Syntax`, or `Semantic` including strict-mode `1300`), all
     /// lexer warnings are discarded (matching Go `pkg/session/session.go:1583-1607`).
-    // go-part: pkg/parser/yy_parser.go Parser.ParseSQL L1
+    // go: pkg/parser/yy_parser.go Parser.ParseSQL L2 (parses raw SQL bytes with ParseOptions)
     pub fn parse_bytes(
         &mut self,
         sql: &[u8],
@@ -647,7 +649,7 @@ pub fn format_parse_error_parts_bytes(sql: &[u8], err: &ParseError) -> (u16, Vec
 /// The text of Go's `Scanner.Errorf` (`pkg/parser/lexer.go:131-141`) over raw SQL bytes:
 /// `line L column C near "<from near_pos, at most 2048 bytes>"<msg> <(total length N)>`, with
 /// `line` and `col` counted up to `col_pos` as `reader.inc()` (`lexer.go:1103-1110`) does.
-// go-part: pkg/parser/lexer.go Scanner.Errorf L1
+// go: pkg/parser/lexer.go Scanner.Errorf L2 (formats raw SQL bytes with Go 2048-byte truncation and near/line/col)
 fn scanner_errorf_bytes(sql: &[u8], near_pos: usize, col_pos: usize, msg: &str) -> Vec<u8> {
     const MAX_NEAR_BYTES: usize = 2048;
     // Exact port of Go `reader.inc()` (`pkg/parser/lexer.go:1103-1110`).

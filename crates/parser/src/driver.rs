@@ -5,18 +5,16 @@
 //! No per-call setup: the tables are decoded once (`OnceLock`) from `include_bytes!`, and the
 //! three parse stacks (states, values, spans) are reused across calls.
 
-// Pre-marker clean-room table-driven LR parser runtime (`D02.2` closed with 0 stubs): only
-// functions with a direct 1:1 correspondence (`ParseErrorWith`, `toDecimal` in `lexer.rs`)
-// carry `// go:`; the remaining `pkg/parser/yy_parser.go` driver/action helpers are
-// superseded by `build.rs` + `driver.rs` + `lib.rs` + `actions_rt.rs`.
+// Pre-marker clean-room table-driven LR parser runtime (`D02.2` closed with 0 stubs):
+// functions with a 1:1 Rust counterpart (`New`, `Parser.Parse`, `Parser.ParseSQL`,
+// `Parser.parseHint`, `ParseErrorWith`, `toDecimal`) carry `// go:` in `lib.rs`,
+// `hint_parser.rs`, or `lexer.rs`; the remaining Go-only driver/action helpers below have
+// no 1:1 Rust equivalent (superseded by `build.rs` + `driver.rs` + `lib.rs` + `actions_rt.rs`).
 // go-exception: D02.2-cleanroom TrimComment (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
 // go-exception: D02.2-cleanroom yySetOffset (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
 // go-exception: D02.2-cleanroom yyhintSetOffset (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
-// go-exception: D02.2-cleanroom New (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
 // go-exception: D02.2-cleanroom Parser.SetStrictDoubleTypeCheck (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
 // go-exception: D02.2-cleanroom Parser.SetParserConfig (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
-// go-exception: D02.2-cleanroom Parser.ParseSQL (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
-// go-exception: D02.2-cleanroom Parser.Parse (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
 // go-exception: D02.2-cleanroom Parser.lastErrorAsWarn (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
 // go-exception: D02.2-cleanroom checkASTDepth (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
 // go-exception: D02.2-cleanroom astDepthChecker.Enter (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
@@ -27,7 +25,6 @@
 // go-exception: D02.2-cleanroom Parser.setLastSelectFieldText (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
 // go-exception: D02.2-cleanroom Parser.startOffset (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
 // go-exception: D02.2-cleanroom Parser.endOffset (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
-// go-exception: D02.2-cleanroom Parser.parseHint (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
 // go-exception: D02.2-cleanroom toInt (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
 // go-exception: D02.2-cleanroom toFloat (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)
 // go-exception: D02.2-cleanroom toHex (clean-room table-driven LR parser runtime in driver.rs/lib.rs/actions_rt.rs, D02.2 closed with 0 stubs)

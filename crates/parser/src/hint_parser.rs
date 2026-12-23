@@ -314,10 +314,12 @@ struct HintScanner<'a> {
     errs: Vec<Diagnostic>,
 }
 
+// glue: hint scanner copy of pkg/parser/misc.go isIdentChar (canonical go: in crates/parser/src/lexer.rs)
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }
 
+// glue: hint scanner copy of pkg/parser/misc.go isUserVarChar (canonical go: in crates/parser/src/lexer.rs)
 fn is_user_var_char(b: u8) -> bool {
     is_ident_char(b) || b == b'.'
 }
@@ -359,6 +361,7 @@ impl<'a> HintScanner<'a> {
         }
     }
 
+    // go: pkg/parser/lexer.go reader.pos L1
     fn pos(&self) -> Pos {
         Pos {
             line: self.line,
@@ -367,16 +370,19 @@ impl<'a> HintScanner<'a> {
         }
     }
 
+    // go: pkg/parser/lexer.go reader.updatePos L1
     fn update_pos(&mut self, p: Pos) {
         self.line = p.line;
         self.col = p.col;
         self.offset = p.offset;
     }
 
+    // go: pkg/parser/lexer.go reader.peek L2 (returns Option<u8> instead of 0 sentinel)
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.offset).copied()
     }
 
+    // go: pkg/parser/lexer.go reader.inc L1
     fn inc(&mut self) -> Option<u8> {
         let b = self.peek()?;
         if b == b'\n' {
@@ -388,16 +394,19 @@ impl<'a> HintScanner<'a> {
         Some(b)
     }
 
+    // go: pkg/parser/lexer.go reader.incN L1
     fn inc_n(&mut self, n: usize) {
         for _ in 0..n {
             self.inc();
         }
     }
 
+    // go: pkg/parser/lexer.go reader.readByte L1
     fn read_byte(&mut self) -> u8 {
         self.inc().unwrap_or(0)
     }
 
+    // go: pkg/parser/lexer.go reader.incAsLongAs L1
     fn inc_while<F: Fn(u8) -> bool>(&mut self, pred: F) -> u8 {
         while let Some(b) = self.peek() {
             if !pred(b) {
@@ -408,14 +417,17 @@ impl<'a> HintScanner<'a> {
         0
     }
 
+    // go: pkg/parser/lexer.go reader.data L1
     fn data(&self, from: Pos) -> &'a str {
         &self.src[from.offset..self.offset]
     }
 
+    // glue: hint scanner copy of pkg/parser/lexer.go Scanner.skipWhitespace
     fn skip_whitespace(&mut self) {
         self.inc_while(is_space);
     }
 
+    // go: pkg/parser/lexer.go Scanner.AppendError L2 (stores structured Diagnostic)
     fn append_error(&mut self, code: u16, msg: String) {
         self.errs.push(Diagnostic {
             msg,
@@ -427,6 +439,7 @@ impl<'a> HintScanner<'a> {
         });
     }
 
+    // go: pkg/parser/lexer.go Scanner.AppendWarn L2 (stores structured Diagnostic)
     fn append_warn(&mut self, code: u16, msg: String) {
         self.warns.push(Diagnostic {
             msg,
@@ -483,6 +496,7 @@ impl<'a> HintScanner<'a> {
         true
     }
 
+    // go: pkg/parser/lexer.go scanQuotedIdent L1
     fn scan_quoted_ident(&mut self) -> (RawTok, Pos, String) {
         let pos = self.pos();
         self.inc(); // '`'
@@ -512,6 +526,7 @@ impl<'a> HintScanner<'a> {
         (RawTok::Other(GO_TOK_INVALID), pos, String::new())
     }
 
+    // go: pkg/parser/lexer.go Scanner.scanString L1
     fn scan_string(&mut self) -> (RawTok, Pos, String) {
         let pos = self.pos();
         let quote = self.read_byte();
@@ -570,12 +585,14 @@ impl<'a> HintScanner<'a> {
         (RawTok::Other(GO_TOK_INVALID), pos, String::new())
     }
 
+    // go: pkg/parser/lexer.go scanIdentifier L1
     fn scan_identifier(&mut self) -> (RawTok, Pos, String) {
         let pos = self.pos();
         self.inc_while(is_ident_char);
         (RawTok::Ident, pos, self.data(pos).to_owned())
     }
 
+    // go: pkg/parser/lexer.go scanIdentifierOrString L1
     fn scan_ident_or_string(&mut self) -> (RawTok, String) {
         match self.peek() {
             Some(b'\'' | b'"') => {
@@ -596,22 +613,27 @@ impl<'a> HintScanner<'a> {
         }
     }
 
+    // go: pkg/parser/lexer.go Scanner.scanOct L1
     fn scan_oct(&mut self) {
         self.inc_while(|ch| matches!(ch, b'0'..=b'7'));
     }
 
+    // go: pkg/parser/lexer.go Scanner.scanHex L1
     fn scan_hex(&mut self) {
         self.inc_while(|ch| ch.is_ascii_hexdigit());
     }
 
+    // go: pkg/parser/lexer.go Scanner.scanBit L1
     fn scan_bit(&mut self) {
         self.inc_while(|ch| ch == b'0' || ch == b'1');
     }
 
+    // go: pkg/parser/lexer.go Scanner.scanDigits L1
     fn scan_digits(&mut self) {
         self.inc_while(|ch| ch.is_ascii_digit());
     }
 
+    // go: pkg/parser/lexer.go Scanner.scanVersionDigits L1
     fn scan_version_digits(&mut self, minv: usize, maxv: usize) {
         let pos = self.pos();
         for i in 0..maxv {
@@ -639,6 +661,7 @@ impl<'a> HintScanner<'a> {
         }
     }
 
+    // go: pkg/parser/lexer.go startWithXx L1
     fn start_with_xx(&mut self) -> (RawTok, Pos, String) {
         let pos = self.pos();
         self.inc();
@@ -655,6 +678,7 @@ impl<'a> HintScanner<'a> {
         self.scan_identifier()
     }
 
+    // go: pkg/parser/lexer.go startWithNn L1
     fn start_with_nn(&mut self) -> (RawTok, Pos, String) {
         let (mut tok, pos, mut lit) = self.scan_identifier();
         if (lit == "N" || lit == "n") && self.peek() == Some(b'\'') {
@@ -664,6 +688,7 @@ impl<'a> HintScanner<'a> {
         (tok, pos, lit)
     }
 
+    // go: pkg/parser/lexer.go startWithBb L1
     fn start_with_bb(&mut self) -> (RawTok, Pos, String) {
         let pos = self.pos();
         self.inc();
@@ -680,6 +705,7 @@ impl<'a> HintScanner<'a> {
         self.scan_identifier()
     }
 
+    // go: pkg/parser/lexer.go startWithAt L1
     fn start_with_at(&mut self) -> (RawTok, Pos, String) {
         let pos = self.pos();
         self.inc();
@@ -723,6 +749,7 @@ impl<'a> HintScanner<'a> {
         (tok, pos, lit)
     }
 
+    // go: pkg/parser/lexer.go startWithNumber L1
     fn start_with_number(&mut self) -> (RawTok, Pos, String) {
         let pos = self.pos();
         let mut tok = RawTok::IntLit;
@@ -782,6 +809,7 @@ impl<'a> HintScanner<'a> {
         (tok, pos, self.data(pos).to_owned())
     }
 
+    // go: pkg/parser/lexer.go startWithDot L1
     fn start_with_dot(&mut self) -> (RawTok, Pos, String) {
         let pos = self.pos();
         self.inc();
@@ -795,6 +823,7 @@ impl<'a> HintScanner<'a> {
         (RawTok::Char(b'.'), pos, ".".to_owned())
     }
 
+    // go: pkg/parser/lexer.go Scanner.scanFloat L1
     fn scan_float(&mut self, beg: Pos) -> (RawTok, Pos, String) {
         self.update_pos(beg);
         self.scan_digits();
@@ -822,6 +851,7 @@ impl<'a> HintScanner<'a> {
     }
 
     /// Mirrors Go `Scanner.scan()` (`pkg/parser/lexer.go:424-640` + `misc.go:93-148`).
+    // go: pkg/parser/lexer.go Scanner.scan L2 (hint scanner rule table and scan loop)
     fn scan_raw(&mut self) -> (RawTok, Pos, String) {
         loop {
             if self.peek().is_some_and(is_space) {
@@ -1952,7 +1982,7 @@ pub fn parse_hint(
 }
 
 /// Grammar action helper for `TableOptimizerHints: hintComment` (`pkg/parser/parser.y:10309-10319`).
-// go-part: pkg/parser/yy_parser.go Parser.parseHint L1
+// go: pkg/parser/yy_parser.go Parser.parseHint L1
 pub(crate) fn parse_hint_in_action<L: SrcText + ?Sized>(
     p: &Ctx,
     lexer: &L,

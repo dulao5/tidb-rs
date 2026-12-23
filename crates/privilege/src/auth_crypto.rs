@@ -66,7 +66,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 /// Encodes a plaintext password as a `mysql_native_password` stored hash (`*<40 UPPER HEX>`).
-// go: pkg/parser/auth/mysql_native_password.go EncodePassword L2 (#[cfg(test)]: read-only server verifies stored hashes; SQL PASSWORD() uses EncodePasswordBytes in tidb-expression)
+// glue: test helper
 #[cfg(test)]
 pub(crate) fn encode_native_password(pwd: &str) -> String {
     if pwd.is_empty() {
@@ -653,7 +653,7 @@ pub async fn check_hashing_password_async(
 }
 
 /// Generates a new `$A$005$...` password hash for `caching_sha2_password` or `tidb_sm3_password`.
-// go: pkg/parser/auth/caching_sha2.go NewHashPassword L2 (#[cfg(test)]: read-only server verifies stored hashes)
+// glue: test helper
 #[cfg(test)]
 pub(crate) fn new_hash_password(pwd: &str, plugin: &str) -> String {
     let mut salt = [0u8; SALT_LENGTH];
