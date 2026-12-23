@@ -2052,13 +2052,17 @@ impl SessCtx {
     }
 
     /// `GetInfoSchema()`: the external snapshot schema (when pinned to a cached historical
-    /// snapshot), else the snapshot schema (`SnapshotInfoschema`, D06.5; `tidb_snapshot`
-    /// statements run on the PoC), else the transaction's, else the domain's.
-    // go: session.GetInfoSchema L2 (no SnapshotInfoschema / temporary tables: D06.5, D06.4)
+    /// snapshot), else `SnapshotInfoschema` (`tidb_snapshot` / `tx_read_ts`), else the
+    /// transaction's, else the domain's.
+    // go: session.GetInfoSchema L2 (no local temporary tables: D06.4)
     pub fn get_info_schema(&self) -> InfoSchemaRef {
-        // log-skip: session.GetInfoSchema:4494 SnapshotInfoschema is blocked-by:D05.4 (stale read)
         if let Some(is) = &self.external_read.cached_info_schema {
             return Arc::clone(is);
+        }
+        if let Some(is) = &self.vars.state.snapshot_infoschema
+            && let Ok(is) = Arc::clone(&is.0).downcast::<tidb_infoschema::InfoSchemaV2>()
+        {
+            return is;
         }
         if let Some(is) = &self.vars.state.txn_ctx.info_schema
             && let Ok(is) = Arc::clone(&is.0).downcast::<tidb_infoschema::InfoSchemaV2>()
@@ -2767,9 +2771,64 @@ impl SessionCore {
             StaleReadCallSites, prepared_stale_read_as_of, stale_read_call_sites,
         };
         use tidb_sessiontxn::staleread::{
-            ProcessorCalls, StalenessTSEvaluator, prefetch_stale_read_inputs,
+            ProcessorCalls, StalenessTSEvaluator, calculate_as_of_ts_expr, get_external_timestamp,
+            prefetch_stale_read_inputs,
         };
         let ctx = self.stale_read_kv_ctx();
+        self.sctx.vars.state.prefetched_begin_stale_ts = None;
+        if let ast::Stmt::Begin(raw) = stmt {
+            let peak_read_ts = self
+                .sctx
+                .vars
+                .state
+                .txn_read_ts
+                .as_ref()
+                .map_or(0, |t| t.peak_txn_read_ts());
+            let prefetched = if let Some(as_of) = &raw.as_of {
+                match calculate_as_of_ts_expr(&mut self.sctx, &as_of.ts_expr) {
+                    Ok(start_ts) => {
+                        let store = self.sctx.get_store();
+                        match tidb_sessionctx::context::validate_snapshot_read_ts(
+                            &ctx,
+                            store.as_ref(),
+                            start_ts,
+                            true,
+                        )
+                        .await
+                        {
+                            Ok(()) => Some(Ok(start_ts)),
+                            Err(err) => Some(Err(err)),
+                        }
+                    }
+                    Err(err) => Some(Err(err)),
+                }
+            } else if peak_read_ts == 0
+                && self.sctx.vars.enable_external_ts_read
+                && !self.sctx.vars.in_restricted_sql
+            {
+                match get_external_timestamp(self.sctx.vars.stmt_ctx()) {
+                    Ok(start_ts) => {
+                        let store = self.sctx.get_store();
+                        match tidb_sessionctx::context::validate_snapshot_read_ts(
+                            &ctx,
+                            store.as_ref(),
+                            start_ts,
+                            true,
+                        )
+                        .await
+                        {
+                            Ok(()) => Some(Ok(start_ts)),
+                            Err(err) => Some(Err(err)),
+                        }
+                    }
+                    Err(err) => Some(Err(err)),
+                }
+            } else {
+                None
+            };
+            self.sctx.vars.state.prefetched_begin_stale_ts = prefetched;
+            return Ok(Default::default());
+        }
         let inputs = match stale_read_call_sites(&self.sctx.vars, stmt) {
             StaleReadCallSites::SelectTables(tables) => {
                 if tables.is_empty() {
@@ -4451,7 +4510,7 @@ impl SessionContext for SessionCore {
         }
         .boxed()
     }
-    // glue: D12.12 SHOW6b Domain::get_snapshot_info_schema hook for SHOW TABLE STATUS
+    // glue: D12.12 SHOW6b / D05.4 Domain::get_snapshot_info_schema hook
     fn get_snapshot_info_schema(
         &mut self,
         snapshot_ts: u64,
@@ -4462,6 +4521,27 @@ impl SessionContext for SessionCore {
                 Some(d) => d.get_snapshot_info_schema(snapshot_ts).await.map(Some),
                 None => Ok(None),
             }
+        }
+        .boxed()
+    }
+    // glue: D05.4 sessionctx.ValidateSnapshotReadTS hook for SetExecutor.setSysVariable
+    fn validate_snapshot_read_ts(
+        &mut self,
+        read_ts: u64,
+        is_stale_read: bool,
+        for_tidb_snapshot: bool,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        let store = self.sctx.get_store();
+        let ctx = tidb_kv::Context::background()
+            .with_validate_read_ts_for_tidb_snapshot(for_tidb_snapshot);
+        async move {
+            tidb_sessionctx::context::validate_snapshot_read_ts(
+                &ctx,
+                store.as_ref(),
+                read_ts,
+                is_stale_read,
+            )
+            .await
         }
         .boxed()
     }
@@ -6568,9 +6648,12 @@ impl Session {
                 .expect("stmt_node present before compile");
             self.core.sctx.stale_read_inputs = stale_read_inputs.clone();
             let compile_res = {
-                let prev_snapshot_is = self.core.sctx.vars.state.snapshot_infoschema;
-                if self.core.sctx.external_read.used_cached_snapshot_schema {
-                    self.core.sctx.vars.state.snapshot_infoschema = true;
+                let prev_snapshot_is = self.core.sctx.vars.state.snapshot_infoschema.clone();
+                if self.core.sctx.external_read.used_cached_snapshot_schema
+                    && let Some(is) = self.core.sctx.external_read.cached_info_schema.as_ref()
+                {
+                    self.core.sctx.vars.state.snapshot_infoschema =
+                        Some(TxnInfoSchema(Arc::clone(is) as _));
                 }
                 let r = compiler.compile_retryable_with_raw_span(
                     &mut self.core,
@@ -8069,7 +8152,7 @@ fn validate_statement_in_txn(vars: &SessionVars, node: &ast::Stmt) -> Result<(),
 /// (D02.2): they are told apart by their grammar rule ([`ast::Node::kind`]), `DO` and
 /// `SPLIT REGION` among them; `SetOprSelectList` is never a statement of the Rust AST.
 // go: session.validateStatementReadOnlyInStaleness L1
-pub(crate) fn validate_statement_read_only_in_staleness(
+pub fn validate_statement_read_only_in_staleness(
     vars: &SessionVars,
     stmt_node: &ast::Stmt,
 ) -> Result<(), Error> {
