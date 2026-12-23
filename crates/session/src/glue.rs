@@ -104,6 +104,7 @@ pub fn stmt_kind(node: &ast::Stmt) -> &'static str {
         ast::Stmt::Set(_) => "Set",
         ast::Stmt::SetSessionStates(_) => "SetSessionStates",
         ast::Stmt::SetResourceGroup(_) => "SetResourceGroup",
+        ast::Stmt::DropQueryWatch(_) => "DropQueryWatch",
         ast::Stmt::SetRole(_) => "SetRole",
         ast::Stmt::Show(_) => "Show",
         ast::Stmt::Prepare(_) => "Prepare",
@@ -124,7 +125,10 @@ pub fn stmt_kind(node: &ast::Stmt) -> &'static str {
         ast::Stmt::CreateBinding(_) => "CreateBinding",
         ast::Stmt::DropBinding(_) => "DropBinding",
         ast::Stmt::Trace(_) => "Trace",
-        ast::Stmt::Admin(_) | ast::Stmt::SetBinding(_) => "other",
+        ast::Stmt::Admin(_)
+        | ast::Stmt::SetBinding(_)
+        | ast::Stmt::Do(_)
+        | ast::Stmt::ExplainFor(_) => "other",
         ast::Stmt::Unported(_) => "other",
     }
 }

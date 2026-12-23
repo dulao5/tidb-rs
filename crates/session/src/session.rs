@@ -218,6 +218,9 @@ pub struct SessCtx {
     /// statement entry (matching `pkg/server/conn.go:2113` / `conn_stmt.go:237`) and filled
     /// atomically by `tidb-store` across KV, PD, and backoff waits.
     pub(crate) kv_exec_details: Arc<tidb_execdetails::clientgo::AtomicExecDetails>,
+    /// `GoCtx.Value(util.RUDetailsCtxKey)` of the running statement (M-GOCTX, block D15.2):
+    /// reset at statement entry alongside `kv_exec_details` and filled atomically by `tidb-store`.
+    pub(crate) ru_details: Arc<tidb_execdetails::clientgo::AtomicRUDetails>,
     /// Resolved `(stmt_read_ts, snapshot)` populated on demand during the compile loop when an
     /// uncorrelated subquery evaluated via `EvalSubqueryFirstRow` accesses TiKV, ensuring the
     /// subquery and outer statement share the same snapshot timestamp. Cleared after compile.
@@ -2474,13 +2477,16 @@ impl SessCtx {
             killed: Some(self.killer.signal_handle()),
             kill_cancel: Some(self.kill_cancel.clone()),
             exec_details: Some(Arc::clone(&self.kv_exec_details)),
+            ru_details: Some(Arc::clone(&self.ru_details)),
         }
     }
 
-    /// Replaces the per-statement `util.ExecDetails` accumulator with a fresh zeroed instance.
-    // glue: fresh util.ExecDetails per statement (pkg/server/conn.go:2113, conn_stmt.go:237)
+    /// Replaces the per-statement `util.ExecDetails` and `util.RUDetails` accumulators with
+    /// fresh zeroed instances.
+    // glue: fresh util.ExecDetails + util.RUDetails per statement (pkg/server/conn.go:2113, conn_stmt.go:237)
     pub(crate) fn reset_kv_exec_details(&mut self) {
         self.kv_exec_details = Arc::new(tidb_execdetails::clientgo::AtomicExecDetails::default());
+        self.ru_details = Arc::new(tidb_execdetails::clientgo::AtomicRUDetails::default());
     }
 }
 
@@ -2600,7 +2606,8 @@ impl SessionCtx for SessCtx {
     fn get_oracle(&self) -> Arc<dyn Oracle> {
         let ctx = tidb_kv::Context::background()
             .with_kill_cancel(self.kill_cancel.clone())
-            .with_exec_details(Arc::clone(&self.kv_exec_details));
+            .with_exec_details(Arc::clone(&self.kv_exec_details))
+            .with_ru_details(Arc::clone(&self.ru_details));
         Arc::new(crate::glue::CtxOracle::new(Arc::clone(&self.oracle), ctx))
     }
     // glue: domain.GetDomain(sctx).GetSnapshotInfoSchema (D06.5)
@@ -2708,7 +2715,8 @@ impl SessionCore {
     fn stale_read_kv_ctx(&self) -> tidb_kv::Context {
         let mut ctx = tidb_kv::Context::background()
             .with_kill_cancel(self.sctx.kill_cancel.clone())
-            .with_exec_details(Arc::clone(&self.sctx.kv_exec_details));
+            .with_exec_details(Arc::clone(&self.sctx.kv_exec_details))
+            .with_ru_details(Arc::clone(&self.sctx.ru_details));
         let trace_info = self.sctx.command_trace_info.lock().clone().or_else(|| {
             (self.sctx.vars.connection_id != 0 || !self.sctx.vars.session_alias.is_empty()).then(
                 || tidb_kv::TraceInfo {
@@ -3087,9 +3095,9 @@ impl SessionCore {
         );
     }
 
-    /// SetProcessInfo sets the process info of the session (SHOW PROCESSLIST, KILL, the
-    /// expensive query checker).
-    // go: session.SetProcessInfo L2 (omits PlanExplainRows/RunawayChecker fields not yet on ProcessInfo)
+    /// SetProcessInfo sets the process info of the session (SHOW PROCESSLIST, KILL,
+    /// `EXPLAIN FOR CONNECTION`, and the expensive query checker).
+    // go: session.SetProcessInfo L2 (omits RunawayChecker field not yet on ProcessInfo)
     pub fn set_process_info(
         &mut self,
         sql: &str,
@@ -3110,6 +3118,31 @@ impl SessionCore {
                 max_execution_time,
             });
         }
+
+        let plan_for_process: Option<Plan> = self.sctx.current_plan.as_ref().map(|plan| {
+            if let Some(ex) = plan
+                .as_any()
+                .downcast_ref::<tidb_planner::core::common_plans::Explain>()
+                && ex.analyze
+                && let Some(tp) = &ex.target_plan
+            {
+                Arc::clone(tp)
+            } else {
+                Arc::clone(plan)
+            }
+        });
+        let plan_explain_rows: Option<Arc<Vec<Vec<String>>>> =
+            plan_for_process.as_ref().map(|plan| {
+                let expr_ctx = self.sctx.expr_ctx() as tidb_sessionctx::exprctx::ExprContextRef;
+                let plan_ctx = tidb_planner::planctx::PlanCtx::new(&mut self.sctx.vars, expr_ctx);
+                Arc::new(tidb_planner::core::common_plans::get_explain_rows_for_plan(
+                    &plan_ctx,
+                    Some(Arc::clone(plan)),
+                ))
+            });
+        let plan_any: Option<Arc<dyn std::any::Any + Send + Sync>> = plan_for_process
+            .as_ref()
+            .map(|plan| Arc::new(Arc::clone(plan)) as Arc<dyn std::any::Any + Send + Sync>);
 
         let vars = &self.sctx.vars;
         let sc = vars.stmt_ctx();
@@ -3207,9 +3240,24 @@ impl SessionCore {
                 {
                     pi.sql_cpu_usage = Some(Arc::clone(&vars.sql_cpu_usages));
                 }
-                match (&mut pi.runtime_stats_coll, &sc.runtime_stats_coll) {
-                    (Some(cur), Some(next)) if Arc::ptr_eq(cur, next) => {}
-                    (dst, src) => *dst = src.clone(),
+                // Store the last valid plan when `plan_any` is None so `EXPLAIN FOR CONNECTION`
+                // can inspect the last completed query's plan and runtime stats (Go session.go:1465).
+                if let Some(p_any) = plan_any.as_ref() {
+                    pi.plan = Some(Arc::clone(p_any));
+                    pi.plan_explain_rows = plan_explain_rows.clone();
+                    match (&mut pi.runtime_stats_coll, &sc.runtime_stats_coll) {
+                        (Some(cur), Some(next)) if Arc::ptr_eq(cur, next) => {}
+                        (dst, src) => *dst = src.clone(),
+                    }
+                } else if !(pi.plan.is_some()
+                    && pi.plan_explain_rows.as_ref().is_some_and(|r| !r.is_empty()))
+                {
+                    pi.plan = None;
+                    pi.plan_explain_rows = None;
+                    match (&mut pi.runtime_stats_coll, &sc.runtime_stats_coll) {
+                        (Some(cur), Some(next)) if Arc::ptr_eq(cur, next) => {}
+                        (dst, src) => *dst = src.clone(),
+                    }
                 }
                 if !pi
                     .sync_exec_details
@@ -3224,6 +3272,7 @@ impl SessionCore {
                 sc.copy_index_names_into(&mut pi.index_names);
                 write_stats_info_into(current_plan, &mut pi.stats_info);
                 pi.oom_alarm_variables_info = oom_alarm_variables_info.clone();
+                pi.runaway_checker = sc.runaway_checker.clone();
             },
             |old_pi| {
                 let sql_cpu_usage = if command == tidb_base::mysql::ComSleep {
@@ -3247,6 +3296,27 @@ impl SessionCore {
                 } else {
                     old_pi.map(|old| old.port.clone()).unwrap_or_default()
                 };
+                let (plan, explain_rows, runtime_stats_coll) = if plan_any.is_some() {
+                    (
+                        plan_any.clone(),
+                        plan_explain_rows.clone(),
+                        sc.runtime_stats_coll.clone(),
+                    )
+                } else if let Some(old) = old_pi
+                    && old.plan.is_some()
+                    && old
+                        .plan_explain_rows
+                        .as_ref()
+                        .is_some_and(|r| !r.is_empty())
+                {
+                    (
+                        old.plan.clone(),
+                        old.plan_explain_rows.clone(),
+                        old.runtime_stats_coll.clone(),
+                    )
+                } else {
+                    (None, None, sc.runtime_stats_coll.clone())
+                };
                 let mut stats_info = String::new();
                 write_stats_info_into(current_plan, &mut stats_info);
                 ProcessInfo {
@@ -3256,6 +3326,8 @@ impl SessionCore {
                     port,
                     db: vars.current_db.clone(),
                     command,
+                    plan,
+                    plan_explain_rows: explain_rows,
                     time,
                     state,
                     info: sql.to_owned(),
@@ -3283,7 +3355,7 @@ impl SessionCore {
                     mem_tracker: Some(Arc::clone(&vars.mem_root)),
                     disk_tracker: Some(Arc::clone(&vars.disk_root)),
                     sql_cpu_usage,
-                    runtime_stats_coll: sc.runtime_stats_coll.clone(),
+                    runtime_stats_coll,
                     sync_exec_details: Some(Arc::clone(&sc.sync_exec_details)),
                     in_restricted_sql: sc.in_restricted_sql,
                     affected_rows,
@@ -3291,6 +3363,7 @@ impl SessionCore {
                     index_names: sc.index_names(),
                     stats_info,
                     oom_alarm_variables_info: oom_alarm_variables_info.clone(),
+                    runaway_checker: sc.runaway_checker.clone(),
                 }
             },
         );
@@ -3343,11 +3416,10 @@ fn write_stats_info_into(plan: Option<&Plan>, dst: &mut String) {
 impl SessionCore {
     /// `GetDistSQLCtx()`: the `DistSQLContext` of the coprocessor reads (its KV variables are
     /// [`SessCtx::copr_vars`]).
-    // go: session.GetDistSQLCtx L2 (omits Top SQL KvExecCounter and DEF.MPP TiFlash fields; computes has_runaway_rule for N10 fence; passes stmt mem_tracker until A1 session tracker lands, D07.3 spec §7 item 18)
+    // go: session.GetDistSQLCtx L2 (omits Top SQL KvExecCounter and DEF.MPP TiFlash fields; passes stmt mem_tracker until A1 session tracker lands, D07.3 spec §7 item 18)
     pub fn get_dist_sql_ctx(&self) -> Arc<tidb_sessionctx::distsql_ctx::DistSQLContext> {
         let vars = &self.sctx.vars;
         let sc = vars.stmt_ctx();
-        let has_runaway_rule = self.has_runaway_rule();
         sc.get_or_init_dist_sql_from_cache(|| {
             let client = self.sctx.store_wired.then(|| self.sctx.get_client());
             let warn_handler: tidb_base::contextutil::WarnAppenderRef = sc.warn_handler();
@@ -3384,40 +3456,18 @@ impl SessionCore {
                 load_based_replica_read_threshold: std::time::Duration::from_nanos(
                     vars.load_based_replica_read_threshold.max(0) as u64,
                 ),
-                has_runaway_rule,
+                runaway_checker: sc.runaway_checker.clone(),
                 tikv_client_read_timeout: vars.get_tikv_client_read_timeout(),
                 replica_closest_read_threshold: vars.replica_closest_read_threshold,
                 connection_id: vars.connection_id,
                 session_alias: vars.session_alias.clone(),
                 exec_details: Arc::clone(&sc.sync_exec_details),
                 kv_exec_details: Some(Arc::clone(&self.sctx.kv_exec_details)),
+                ru_details: Some(Arc::clone(&self.sctx.ru_details)),
                 kv_exec_counter: sc.kv_exec_counter(),
                 try_cop_lite_worker: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             })
         })
-    }
-
-    /// O(1) check whether the statement/session's bound resource group configures a runaway
-    /// rule (D07.3 spec §2.2 & §5: N10 fence).
-    // glue: N10 runaway rule check on bound resource group
-    fn has_runaway_rule(&self) -> bool {
-        let sc_rg = &self.sctx.vars.stmt_ctx().resource_group_name;
-        let rg_name = if !sc_rg.is_empty() {
-            sc_rg.as_str()
-        } else {
-            self.sctx.vars.resource_group_name.as_str()
-        };
-        if rg_name.is_empty() {
-            return false;
-        }
-        let is = self.sctx.get_info_schema();
-        is.base()
-            .resource_group_by_name(&tidb_parser::model::CIStr::new(rg_name))
-            .is_some_and(|rg| {
-                rg.resource_group_settings
-                    .as_ref()
-                    .is_some_and(|s| s.runaway.is_some())
-            })
     }
 
     /// `GetBuildPBCtx()` returns the context used in `PhysicalPlan.ToPB`.
@@ -3598,6 +3648,14 @@ impl SessionContext for SessionCore {
     // glue: the GoCtx value util.ExecDetailsKey handle (M-GOCTX)
     fn kv_exec_details_handle(&self) -> Option<Arc<tidb_execdetails::clientgo::AtomicExecDetails>> {
         Some(Arc::clone(&self.sctx.kv_exec_details))
+    }
+    // glue: the GoCtx value util.RUDetailsCtxKey handle (M-GOCTX, block D15.2)
+    fn ru_details_handle(&self) -> Option<Arc<tidb_execdetails::clientgo::AtomicRUDetails>> {
+        Some(Arc::clone(&self.sctx.ru_details))
+    }
+    // glue: domain.GetDomain(sctx).RunawayManager() (block D15.2)
+    fn runaway_manager(&self) -> Option<Arc<tidb_domain::runaway::Manager>> {
+        self.sctx.domain.as_ref().and_then(|d| d.runaway_manager())
     }
     // glue: ExpensiveQueryHandle.LogOnQueryExceedMemQuota hook on SessionContext (N0 rank 14)
     fn mem_exceed_log_hook(&self) -> Option<tidb_memory::action::LogHook> {
@@ -3938,12 +3996,12 @@ impl SessionContext for SessionCore {
             store: Arc::clone(&self.sctx.store),
             store_wired: self.sctx.store_wired,
             copr_vars: self.sctx.copr_vars(),
-            has_runaway_rule: self.has_runaway_rule(),
             killer: Arc::clone(&self.sctx.killer),
             kill_cancel: self.sctx.kill_cancel.clone(),
             session_manager: self.sctx.session_manager.clone(),
             stmt_exec_details: self.sctx.stmt_exec_details,
             kv_exec_details: Arc::clone(&self.sctx.kv_exec_details),
+            ru_details: Arc::clone(&self.sctx.ru_details),
             mem_exceed_log_hook: Arc::clone(&self.sctx.mem_exceed_log_hook),
             info_schema: self.sctx.get_info_schema(),
             domain: self.get_domain(),
@@ -4209,6 +4267,15 @@ impl SessionContext for SessionCore {
         &mut self,
     ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::RunawayWatchEntry>, Error>> {
         fetch_runaway_watches_from_domain(self.get_domain()).boxed()
+    }
+    // glue: D15.2 Option 1B node-local QUERY WATCH REMOVE hook
+    fn remove_local_runaway_watch(&mut self, id: i64) -> Result<(), Error> {
+        match self.get_domain() {
+            Some(d) => d.remove_local_runaway_watch(id),
+            None => Err(tidb_base::errors::new(
+                "no runaway watch with the specific ID",
+            )),
+        }
     }
     // glue: D12.13 CSD3 Domain::fetch_analyze_jobs hook for INFORMATION_SCHEMA.ANALYZE_STATUS
     fn fetch_analyze_jobs(
@@ -4726,12 +4793,12 @@ struct SubquerySessionShared {
     store: Arc<dyn Storage>,
     store_wired: bool,
     copr_vars: tidb_kv::copr::Variables,
-    has_runaway_rule: bool,
     killer: Arc<SqlKiller>,
     kill_cancel: KillCancel,
     session_manager: Option<Arc<dyn SessionManager>>,
     stmt_exec_details: Option<tidb_execdetails::execdetails::StmtExecDetails>,
     kv_exec_details: Arc<tidb_execdetails::clientgo::AtomicExecDetails>,
+    ru_details: Arc<tidb_execdetails::clientgo::AtomicRUDetails>,
     mem_exceed_log_hook: tidb_memory::action::LogHook,
     info_schema: InfoSchemaRef,
     domain: Option<Arc<tidb_domain::Domain>>,
@@ -4788,6 +4855,15 @@ impl SessionContext for SubquerySessionCtx<'_> {
     fn kv_exec_details_handle(&self) -> Option<Arc<tidb_execdetails::clientgo::AtomicExecDetails>> {
         Some(Arc::clone(&self.shared.kv_exec_details))
     }
+    fn ru_details_handle(&self) -> Option<Arc<tidb_execdetails::clientgo::AtomicRUDetails>> {
+        Some(Arc::clone(&self.shared.ru_details))
+    }
+    fn runaway_manager(&self) -> Option<Arc<tidb_domain::runaway::Manager>> {
+        self.shared
+            .domain
+            .as_ref()
+            .and_then(|d| d.runaway_manager())
+    }
     fn session_manager(&self) -> Option<Arc<dyn SessionManager>> {
         self.shared.session_manager.clone()
     }
@@ -4838,7 +4914,6 @@ impl SessionContext for SubquerySessionCtx<'_> {
     fn get_dist_sql_ctx(&self) -> Arc<tidb_sessionctx::distsql_ctx::DistSQLContext> {
         let vars = &*self.vars;
         let sc = vars.stmt_ctx();
-        let has_runaway_rule = self.shared.has_runaway_rule;
         sc.get_or_init_dist_sql_from_cache(|| {
             let client = self
                 .shared
@@ -4878,13 +4953,14 @@ impl SessionContext for SubquerySessionCtx<'_> {
                 load_based_replica_read_threshold: std::time::Duration::from_nanos(
                     vars.load_based_replica_read_threshold.max(0) as u64,
                 ),
-                has_runaway_rule,
+                runaway_checker: sc.runaway_checker.clone(),
                 tikv_client_read_timeout: vars.get_tikv_client_read_timeout(),
                 replica_closest_read_threshold: vars.replica_closest_read_threshold,
                 connection_id: vars.connection_id,
                 session_alias: vars.session_alias.clone(),
                 exec_details: Arc::clone(&sc.sync_exec_details),
                 kv_exec_details: Some(Arc::clone(&self.shared.kv_exec_details)),
+                ru_details: Some(Arc::clone(&self.shared.ru_details)),
                 kv_exec_counter: sc.kv_exec_counter(),
                 try_cop_lite_worker: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             })
@@ -5217,6 +5293,7 @@ impl Session {
                     kv_exec_details: Arc::new(
                         tidb_execdetails::clientgo::AtomicExecDetails::default(),
                     ),
+                    ru_details: Arc::new(tidb_execdetails::clientgo::AtomicRUDetails::default()),
                     subquery_read_ts: None,
                     stale_read_inputs: Default::default(),
                     plan_cache_stale_read: None,
@@ -7120,7 +7197,7 @@ impl Session {
     /// mirroring Go `fetchRecordFromClusterStmtSummary` + `GetBindableStmtFromCluster`), caching
     /// the resolved [`tidb_sessionctx::session_binding::HistoryBindableStmt`]s on `SessionState`
     /// for synchronous consumption by `PlanBuilder::build_create_bind_plan_from_plan_digest`.
-    // glue: D13.2 S6 async cluster_statements_summary prefetcher for CREATE BINDING FROM HISTORY
+    // go: pkg/planner/core/planbuilder.go fetchRecordFromClusterStmtSummary L2 (async prefetch in Session before synchronous planning; queries cluster_statements_summary union distinct cluster_statements_summary_history)
     async fn prefetch_create_binding_from_history(
         &mut self,
         stmt: &ast::Stmt,
@@ -7773,6 +7850,7 @@ pub(crate) fn validate_statement_read_only_in_staleness(
         }
         ast::Stmt::Explain(_)
         | ast::Stmt::Show(_)
+        | ast::Stmt::Do(_)
         | ast::Stmt::SetOpr(_)
         | ast::Stmt::Execute(_) => {
             if !tidb_planner::optimize::is_read_only(stmt_node, vars)? {
@@ -7782,8 +7860,6 @@ pub(crate) fn validate_statement_read_only_in_staleness(
         }
         ast::Stmt::Unported(n) => match n.kind.split('#').next().unwrap_or("") {
             "SplitRegionStmt" => return Ok(()),
-            // ast.IsReadOnly(*ast.DoStmt) is true.
-            "DoStmt" => return Ok(()),
             // covered DeleteStmt/InsertStmt/UpdateStmt/CallStmt/LoadDataStmt: the other
             // ast.DMLNode statements.
             "InsertIntoStmt"

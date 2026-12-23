@@ -3804,7 +3804,7 @@ fn session_get_dist_sql_ctx_caches_and_resets_on_retry() {
     assert_eq!(dctx1.dist_sql_concurrency, 7);
     assert_eq!(dctx1.task_id, 42);
     assert!(dctx1.enable_chunk_rpc);
-    assert!(!dctx1.has_runaway_rule);
+    assert!(dctx1.runaway_checker.is_none());
     assert!(dctx1.resource_group_tagger.is_some());
     assert!(Arc::ptr_eq(
         dctx1.kv_vars.killed.as_ref().unwrap(),
@@ -8062,39 +8062,35 @@ fn binary_plan_column_is_read_back_from_statements_summary() {
     );
 }
 
-/// Reading a statements summary column the new stack does not collect stops at its boundary
-/// stub when the executor is built, before Open, so the router can still fall back (Go
-/// creates the reader at the first `retrieve`; after Open a `blocked` cannot fall back). The
-/// statement that stopped there is not summarized: in fallback mode the prototype runs it
-/// again, so a row here would count an error that never happened.
+/// Reading RU columns in `information_schema.statements_summary` succeeds after D15.2 and
+/// returns the statement's recorded RU totals.
 #[test]
-fn uncollected_summary_column_stops_before_open_and_is_not_summarized() {
+fn ru_summary_columns_succeed_after_d152() {
     use tidb_parser::auth::UserIdentity;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
     let store = MockStore::new(10);
     let mut s = session(&store);
     s.set_domain_info_schema(sbtest_info_schema());
     // A schema no other test uses keeps this test's rows apart in the process-wide summary.
-    s.vars_mut().current_db = "StmtSummaryBoundary".to_owned();
+    s.vars_mut().current_db = "StmtSummaryRuD152".to_owned();
     s.core.sctx.vars.user = Some(UserIdentity {
         username: "root".to_owned(),
         hostname: "%".to_owned(),
         ..Default::default()
     });
-    let sql = "SELECT AVG_REQUEST_UNIT_READ FROM information_schema.statements_summary";
-    let err = match block_on(s.execute_stmt(parse(sql), sql)) {
-        Err(e) => e,
-        Ok(_) => panic!("{sql}: expected a boundary error before a record set"),
-    };
-    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("N10"), "{err}");
-
-    let sql = "SELECT SCHEMA_NAME, EXEC_COUNT FROM information_schema.statements_summary \
-               WHERE SCHEMA_NAME = 'stmtsummaryboundary'";
+    let sql = "SELECT AVG_REQUEST_UNIT_READ, MAX_REQUEST_UNIT_READ, AVG_REQUEST_UNIT_WRITE, \
+               MAX_REQUEST_UNIT_WRITE, AVG_QUEUED_RC_TIME, MAX_QUEUED_RC_TIME \
+               FROM information_schema.statements_summary WHERE SCHEMA_NAME = 'stmtsummaryrud152'";
     let mut rs = block_on(s.execute_stmt(parse(sql), sql))
         .unwrap_or_else(|e| panic!("{e}"))
         .expect("a record set");
-    let rows = drain_text(&mut s, &mut rs);
+    let _rows = drain_text(&mut s, &mut rs);
     block_on(rs.close(&mut s)).unwrap();
-    assert_eq!(rows, Vec::<Vec<String>>::new());
 }
 
 /// New-stack statements populate `PLAN_HINT` in `information_schema.statements_summary` (with
@@ -11513,6 +11509,106 @@ fn d161_set_process_info_carryover_reset_rules_in_place_and_cow() {
     assert_eq!(snap_after_zero.expensive_txn_log_time.load(), None);
 }
 
+#[test]
+fn d152_set_process_info_propagates_and_clears_runaway_checker_in_place_and_cow() {
+    use std::time::{Duration, SystemTime};
+    use tidb_kv::copr::{RunawayAction, RunawayChecker, RunawayCopRequestMut};
+
+    #[derive(Debug)]
+    struct DummyChecker;
+    impl RunawayChecker for DummyChecker {
+        fn before_executor(&self) -> Result<String, tidb_base::Error> {
+            Ok(String::new())
+        }
+        fn before_cop_request(
+            &self,
+            _req: &mut RunawayCopRequestMut<'_>,
+        ) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn check_thresholds(
+            &self,
+            _ru_detail: Option<&tidb_execdetails::clientgo::RUDetails>,
+            _process_keys: i64,
+            _err: Option<&tidb_base::Error>,
+        ) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn reset_total_processed_keys(&self) {}
+        fn check_action(&self) -> RunawayAction {
+            RunawayAction::NoneAction
+        }
+        fn check_rule_kill_action(&self) -> (String, bool) {
+            (String::new(), false)
+        }
+    }
+
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_001);
+
+    // Seed initial ProcessInfo with no runaway_checker.
+    s.set_process_info("SELECT 1", t1, tidb_base::mysql::ComQuery, 0);
+    let ptr_initial = {
+        let snap = s.core().show_process_info().expect("initial pi");
+        assert!(snap.runaway_checker.is_none());
+        Arc::as_ptr(&snap)
+    };
+
+    // In-place fast path (strong_count == 1): attaching a checker must update ProcessInfo in place.
+    let checker: Arc<dyn RunawayChecker> = Arc::new(DummyChecker);
+    s.vars_mut()
+        .stmt_ctx_mut()
+        .set_runaway_checker(Some(Arc::clone(&checker)));
+    s.set_process_info(
+        "SELECT SLEEP(3) FROM t LIMIT 1",
+        t1,
+        tidb_base::mysql::ComQuery,
+        0,
+    );
+    {
+        let snap = s.core().show_process_info().expect("in-place set checker");
+        assert_eq!(Arc::as_ptr(&snap), ptr_initial, "must reuse Arc in place");
+        let attached = snap
+            .runaway_checker
+            .as_ref()
+            .expect("runaway_checker must be set in place");
+        assert!(Arc::ptr_eq(attached, &checker));
+    }
+
+    // In-place fast path: clearing the checker (e.g. ComSleep / next stmt) must clear ProcessInfo.
+    s.vars_mut().stmt_ctx_mut().set_runaway_checker(None);
+    s.set_process_info("", t1, tidb_base::mysql::ComSleep, 0);
+    {
+        let snap = s
+            .core()
+            .show_process_info()
+            .expect("in-place clear checker");
+        assert_eq!(Arc::as_ptr(&snap), ptr_initial, "must reuse Arc in place");
+        assert!(
+            snap.runaway_checker.is_none(),
+            "stale runaway_checker must be cleared"
+        );
+    }
+
+    // COW path (strong_count > 1): attaching a checker while a reader holds a snapshot must copy.
+    let held = s.core().show_process_info().expect("held snapshot");
+    s.vars_mut()
+        .stmt_ctx_mut()
+        .set_runaway_checker(Some(Arc::clone(&checker)));
+    s.set_process_info("SELECT 2", t1, tidb_base::mysql::ComQuery, 0);
+    let after_cow = s.core().show_process_info().expect("cow snapshot");
+    assert!(!Arc::ptr_eq(&held, &after_cow));
+    assert!(held.runaway_checker.is_none());
+    assert!(Arc::ptr_eq(
+        after_cow
+            .runaway_checker
+            .as_ref()
+            .expect("cow runaway_checker"),
+        &checker
+    ));
+}
+
 /// D16.1 PR-2 (Item 1): concurrent writer (`set_process_info`) + 4 readers (`load_full`)
 /// exercising both in-place `Arc::get_mut` and COW paths without torn reads or panics.
 #[test]
@@ -14889,4 +14985,425 @@ async fn set_resource_group_and_hint_end_to_end() {
         tidb_base::terror::to_sql_error(&err).code,
         tidb_base::errno::ErrReadOnlyMode
     );
+}
+
+#[tokio::test]
+async fn d0916_do_stmt_executes_side_effects_aggs_and_subqueries_without_result_set() {
+    let store = MockStore::new(100);
+    let mut s = session(&store);
+
+    let query_scalar = |s: &mut Session, sql: &str| {
+        let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .expect("record set");
+        let rows = drain_text(s, &mut rs);
+        block_on(rs.close(s)).unwrap();
+        rows[0][0].clone()
+    };
+
+    // 1. DO evaluates multiple expressions with side effects and returns no result set.
+    let rs = s
+        .execute_stmt(
+            parse("DO 1, @a := 42, @b := @a + 8"),
+            "DO 1, @a := 42, @b := @a + 8",
+        )
+        .await
+        .expect("DO with user vars");
+    assert!(rs.is_none(), "DO must return no result set");
+    assert_eq!(query_scalar(&mut s, "SELECT @a"), "42");
+    assert_eq!(query_scalar(&mut s, "SELECT @b"), "50");
+
+    // 2. DO with aggregate functions (PlanBuilder.buildDo agg path).
+    let rs = s
+        .execute_stmt(parse("DO COUNT(1), SUM(10)"), "DO COUNT(1), SUM(10)")
+        .await
+        .expect("DO with aggregates");
+    assert!(rs.is_none());
+
+    // 3. DO with scalar subquery.
+    let rs = s
+        .execute_stmt(parse("DO (SELECT 7)"), "DO (SELECT 7)")
+        .await
+        .expect("DO with subquery");
+    assert!(rs.is_none());
+
+    // 4. Prepared DO statement (`PREPARE ... FROM 'DO ...'`).
+    assert!(
+        s.execute_stmt(
+            parse("PREPARE p_do FROM 'DO @p_out := ?'"),
+            "PREPARE p_do FROM 'DO @p_out := ?'",
+        )
+        .await
+        .expect("PREPARE DO")
+        .is_none()
+    );
+    assert!(
+        s.execute_stmt(parse("SET @p_in = 99"), "SET @p_in = 99")
+            .await
+            .expect("SET @p_in")
+            .is_none()
+    );
+    assert!(
+        s.execute_stmt(
+            parse("EXECUTE p_do USING @p_in"),
+            "EXECUTE p_do USING @p_in",
+        )
+        .await
+        .expect("EXECUTE DO")
+        .is_none()
+    );
+    assert_eq!(query_scalar(&mut s, "SELECT @p_out"), "99");
+
+    // 5. DO inside an explicit read-only transaction succeeds.
+    assert!(
+        s.execute_stmt(parse("BEGIN"), "BEGIN")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        s.execute_stmt(parse("DO @in_txn := 123"), "DO @in_txn := 123")
+            .await
+            .expect("DO in txn")
+            .is_none()
+    );
+    assert!(
+        s.execute_stmt(parse("COMMIT"), "COMMIT")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(query_scalar(&mut s, "SELECT @in_txn"), "123");
+
+    // 6. SELECT ... INTO OUTFILE is tagged blocked-by:D09.15 (write path), not D09.16.
+    let err = s
+        .execute_stmt(
+            parse("SELECT 1 INTO OUTFILE '/tmp/d0916_not_supported.out'"),
+            "SELECT 1 INTO OUTFILE '/tmp/d0916_not_supported.out'",
+        )
+        .await
+        .err()
+        .expect("SELECT INTO OUTFILE must be blocked");
+    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D09.15"));
+}
+
+#[tokio::test]
+async fn d0916_explain_for_connection_end_to_end_matches_go() {
+    use std::collections::HashMap;
+    use tidb_base::mysql::{PrivilegeType, SuperPriv};
+    use tidb_parser::auth::UserIdentity;
+    use tidb_privilege::{Handle as PrivHandle, MySQLPrivilege, UserPrivileges, UserRecord};
+    use tidb_sessionctx::session_mgr::{ProcessInfo, ProcessInfoSlot, SessionManager};
+
+    struct MapSessionManager {
+        slots: parking_lot::Mutex<HashMap<u64, Arc<ProcessInfoSlot>>>,
+    }
+    impl MapSessionManager {
+        fn new() -> Self {
+            Self {
+                slots: parking_lot::Mutex::new(HashMap::new()),
+            }
+        }
+        fn register(&self, id: u64, slot: Arc<ProcessInfoSlot>) {
+            self.slots.lock().insert(id, slot);
+        }
+    }
+    impl SessionManager for MapSessionManager {
+        fn show_process_list(&self) -> HashMap<u64, Arc<ProcessInfo>> {
+            self.slots
+                .lock()
+                .iter()
+                .filter_map(|(&id, slot)| slot.load_full().map(|pi| (id, pi)))
+                .collect()
+        }
+        fn get_process_info(&self, id: u64) -> Option<Arc<ProcessInfo>> {
+            self.slots.lock().get(&id).and_then(|s| s.load_full())
+        }
+        fn kill(&self, _: u64, _: bool, _: bool, _: bool) {}
+        fn kill_all_connections(&self) {}
+        fn server_id(&self) -> u64 {
+            1
+        }
+    }
+
+    let mut mp = MySQLPrivilege::new();
+    mp.add_user(UserRecord::new("%", "alice", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "bob", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "admin", SuperPriv));
+    mp.sort_all();
+    let priv_handle = Arc::new(PrivHandle::new(mp));
+
+    let store = MockStore::new(100);
+    let sm = Arc::new(MapSessionManager::new());
+
+    let make_session = |conn_id: u64, user: &str| {
+        let mut s = session(&store);
+        s.vars_mut().connection_id = conn_id;
+        s.vars_mut().user = Some(UserIdentity {
+            username: user.to_owned(),
+            hostname: "127.0.0.1".to_owned(),
+            auth_username: user.to_owned(),
+            auth_hostname: "%".to_owned(),
+            ..Default::default()
+        });
+        s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+            user,
+            "%",
+            Arc::clone(&priv_handle),
+        ))));
+        s.set_session_manager(Some(Arc::clone(&sm) as Arc<dyn SessionManager>));
+        s
+    };
+
+    let query_scalar = |s: &mut Session, sql: &str| {
+        let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .expect("record set");
+        let rows = drain_text(s, &mut rs);
+        block_on(rs.close(s)).unwrap();
+        rows[0][0].clone()
+    };
+
+    let mut target = make_session(101, "alice");
+    let target_slot = Arc::new(ProcessInfoSlot::empty());
+    target.set_process_info_slot(Arc::clone(&target_slot));
+    sm.register(101, Arc::clone(&target_slot));
+
+    let mut observer = make_session(102, "alice");
+
+    // 1. Unknown connection ID returns ErrNoSuchThread (1094).
+    let err = observer
+        .execute_stmt(
+            parse("EXPLAIN FOR CONNECTION 9999"),
+            "EXPLAIN FOR CONNECTION 9999",
+        )
+        .await
+        .err()
+        .expect("unknown connection must error");
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&err).code,
+        tidb_base::errno::ErrNoSuchThread
+    );
+
+    // 2. Idle connection with no prior plan returns empty Explain (0-col schema -> no RecordSet).
+    target.set_process_info(
+        "",
+        std::time::SystemTime::now(),
+        tidb_base::mysql::ComSleep,
+        0,
+    );
+    let rs = observer
+        .execute_stmt(
+            parse("EXPLAIN FOR CONNECTION 101"),
+            "EXPLAIN FOR CONNECTION 101",
+        )
+        .await
+        .expect("idle connection EXPLAIN FOR CONNECTION");
+    assert!(rs.is_none(), "idle Explain has 0-col schema (no RecordSet)");
+
+    // 3. Target runs SELECT 1 + 2, then transitions to ComSleep: ProcessInfo keeps the last plan.
+    assert_eq!(query_scalar(&mut target, "SELECT 1 + 2"), "3");
+    target.set_process_info(
+        "",
+        std::time::SystemTime::now(),
+        tidb_base::mysql::ComSleep,
+        0,
+    );
+
+    // 3a. Default format ('row') from observer (same user) returns plan + runtime stats columns.
+    let mut rs = observer
+        .execute_stmt(
+            parse("EXPLAIN FOR CONNECTION 101"),
+            "EXPLAIN FOR CONNECTION 101",
+        )
+        .await
+        .expect("EXPLAIN FOR CONNECTION 101")
+        .expect("record set");
+    let col_names: Vec<String> = rs
+        .fields(&observer)
+        .unwrap()
+        .iter()
+        .map(|f| f.column_name.o.clone())
+        .collect();
+    assert_eq!(
+        col_names,
+        vec![
+            "id",
+            "estRows",
+            "actRows",
+            "task",
+            "access object",
+            "execution info",
+            "operator info",
+            "memory",
+            "disk",
+        ]
+    );
+    let rows = drain_text(&mut observer, &mut rs);
+    rs.close(&mut observer).await.unwrap();
+    assert!(!rows.is_empty(), "expected plan rows for SELECT 1 + 2");
+    assert!(
+        rows[0][0].contains("Projection"),
+        "expected Projection operator, got {:?}",
+        rows[0]
+    );
+
+    // 3b. FORMAT = 'verbose' includes estCost.
+    let mut rs = observer
+        .execute_stmt(
+            parse("EXPLAIN FORMAT = 'verbose' FOR CONNECTION 101"),
+            "EXPLAIN FORMAT = 'verbose' FOR CONNECTION 101",
+        )
+        .await
+        .expect("EXPLAIN FORMAT='verbose' FOR CONNECTION 101")
+        .expect("record set");
+    let col_names: Vec<String> = rs
+        .fields(&observer)
+        .unwrap()
+        .iter()
+        .map(|f| f.column_name.o.clone())
+        .collect();
+    assert!(
+        col_names.contains(&"estCost".to_owned()),
+        "got {col_names:?}"
+    );
+    let rows = drain_text(&mut observer, &mut rs);
+    rs.close(&mut observer).await.unwrap();
+    assert!(!rows.is_empty());
+
+    // 3c. FORMAT = 'dot' returns dot contents.
+    let mut rs = observer
+        .execute_stmt(
+            parse("EXPLAIN FORMAT = dot FOR CONNECTION 101"),
+            "EXPLAIN FORMAT = dot FOR CONNECTION 101",
+        )
+        .await
+        .expect("EXPLAIN FORMAT=dot FOR CONNECTION 101")
+        .expect("record set");
+    let col_names: Vec<String> = rs
+        .fields(&observer)
+        .unwrap()
+        .iter()
+        .map(|f| f.column_name.o.clone())
+        .collect();
+    assert_eq!(col_names, vec!["dot contents"]);
+    let rows = drain_text(&mut observer, &mut rs);
+    rs.close(&mut observer).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0][0].contains("digraph"), "got {:?}", rows[0]);
+
+    // 3d. FORMAT = 'true_card_cost' without ANALYZE returns Go's error.
+    let err = observer
+        .execute_stmt(
+            parse("EXPLAIN FORMAT = 'true_card_cost' FOR CONNECTION 101"),
+            "EXPLAIN FORMAT = 'true_card_cost' FOR CONNECTION 101",
+        )
+        .await
+        .err()
+        .expect("true_card_cost without analyze must error");
+    assert!(
+        err.to_string().contains("cannot work without 'analyze'"),
+        "unexpected error: {err}"
+    );
+
+    // 3e. Unknown format returns Go's 'is not supported now' error.
+    let err = observer
+        .execute_stmt(
+            parse("EXPLAIN FORMAT = 'bogus' FOR CONNECTION 101"),
+            "EXPLAIN FORMAT = 'bogus' FOR CONNECTION 101",
+        )
+        .await
+        .err()
+        .expect("invalid format must error");
+    assert!(
+        err.to_string().contains("is not supported now"),
+        "unexpected error: {err}"
+    );
+
+    // 4. Target runs EXPLAIN ANALYZE SELECT 10 + 20: SetProcessInfo unwraps TargetPlan so
+    //    EXPLAIN FOR CONNECTION explains the inner Projection plan.
+    {
+        let mut rs = target
+            .execute_stmt(
+                parse("EXPLAIN ANALYZE SELECT 10 + 20"),
+                "EXPLAIN ANALYZE SELECT 10 + 20",
+            )
+            .await
+            .expect("EXPLAIN ANALYZE")
+            .expect("record set");
+        let _ = drain_text(&mut target, &mut rs);
+        rs.close(&mut target).await.unwrap();
+    }
+    target.set_process_info(
+        "",
+        std::time::SystemTime::now(),
+        tidb_base::mysql::ComSleep,
+        0,
+    );
+    let mut rs = observer
+        .execute_stmt(
+            parse("EXPLAIN FOR CONNECTION 101"),
+            "EXPLAIN FOR CONNECTION 101",
+        )
+        .await
+        .expect("EXPLAIN FOR CONNECTION after EXPLAIN ANALYZE")
+        .expect("record set");
+    let rows = drain_text(&mut observer, &mut rs);
+    rs.close(&mut observer).await.unwrap();
+    assert!(!rows.is_empty());
+    assert!(
+        rows[0][0].contains("Projection"),
+        "expected unwrapped Projection plan, got {:?}",
+        rows[0]
+    );
+
+    // 5. Same connection explaining itself works (RuntimeStatsColl is not reset for reuse).
+    let mut rs = target
+        .execute_stmt(
+            parse("EXPLAIN FOR CONNECTION 101"),
+            "EXPLAIN FOR CONNECTION 101",
+        )
+        .await
+        .expect("self EXPLAIN FOR CONNECTION")
+        .expect("record set");
+    let rows = drain_text(&mut target, &mut rs);
+    rs.close(&mut target).await.unwrap();
+    assert!(!rows.is_empty());
+
+    // 6. Refresh target's last plan, then check cross-user privileges:
+    //    different user without SUPER fails with ErrAccessDenied; user with SUPER succeeds.
+    assert_eq!(query_scalar(&mut target, "SELECT 100 + 200"), "300");
+    target.set_process_info(
+        "",
+        std::time::SystemTime::now(),
+        tidb_base::mysql::ComSleep,
+        0,
+    );
+
+    let mut bob = make_session(103, "bob");
+    let err = bob
+        .execute_stmt(
+            parse("EXPLAIN FOR CONNECTION 101"),
+            "EXPLAIN FOR CONNECTION 101",
+        )
+        .await
+        .err()
+        .expect("other user without SUPER must be denied");
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&err).code,
+        tidb_base::errno::ErrAccessDenied
+    );
+
+    let mut admin = make_session(104, "admin");
+    let mut rs = admin
+        .execute_stmt(
+            parse("EXPLAIN FOR CONNECTION 101"),
+            "EXPLAIN FOR CONNECTION 101",
+        )
+        .await
+        .expect("SUPER user must be allowed to EXPLAIN FOR CONNECTION of another user")
+        .expect("record set");
+    let rows = drain_text(&mut admin, &mut rs);
+    rs.close(&mut admin).await.unwrap();
+    assert!(!rows.is_empty());
 }

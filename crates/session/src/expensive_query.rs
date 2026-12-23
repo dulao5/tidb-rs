@@ -365,7 +365,20 @@ impl ExpensiveQueryHandle {
                 sm.kill(info.id, true, true, false);
             }
             // log-skip: Handle.Run:104 auto analyze is not ported on the read-only node
-            // log-skip: Handle.Run:111 runaway checker is blocked-by:N10
+            if let Some(checker) = &info.runaway_checker {
+                let (cause, kill) = checker.check_rule_kill_action();
+                if kill {
+                    let pi_str = info.summary_string();
+                    tidb_base::log_warn!(
+                        "runaway query timeout",
+                        "costTime" => cost_time,
+                        "groupName" => info.resource_group_name.as_str(),
+                        "exceedCause" => cause.as_str(),
+                        "processInfo" => pi_str.as_str(),
+                    );
+                    sm.kill(info.id, true, false, true);
+                }
+            }
         }
     }
 
@@ -585,8 +598,11 @@ mod tests {
         s
     }
 
+    static LOG_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     #[test]
     fn log_expensive_query_and_oom_match_go_golden_samples_byte_for_byte() {
+        let _log_guard = LOG_TEST_LOCK.lock();
         let sink = tidb_log::MemorySink::new();
         let cfg = tidb_base::config::LogConfig {
             level: "warn".to_owned(),
@@ -679,5 +695,99 @@ mod tests {
         log_on_query_exceed_mem_quota(2097198, Duration::from_secs(10), Some(&sample2_info));
         assert!(sink.snapshot().is_empty());
         tidb_log::set_level("info").unwrap();
+    }
+
+    #[test]
+    fn runaway_checker_kill_action_triggers_runaway_kill_on_tick() {
+        let _log_guard = LOG_TEST_LOCK.lock();
+        use std::collections::HashMap;
+        use tidb_kv::copr::{RunawayAction, RunawayChecker, RunawayCopRequestMut};
+        use tidb_sessionctx::session_mgr::ProcessInfo;
+
+        #[derive(Debug)]
+        struct KillChecker(bool);
+        impl RunawayChecker for KillChecker {
+            fn before_executor(&self) -> Result<String, tidb_base::Error> {
+                Ok(String::new())
+            }
+            fn before_cop_request(
+                &self,
+                _req: &mut RunawayCopRequestMut<'_>,
+            ) -> Result<(), tidb_base::Error> {
+                Ok(())
+            }
+            fn check_thresholds(
+                &self,
+                _ru_details: Option<&tidb_execdetails::clientgo::RUDetails>,
+                _process_keys: i64,
+                _err: Option<&tidb_base::Error>,
+            ) -> Result<(), tidb_base::Error> {
+                Ok(())
+            }
+            fn check_action(&self) -> RunawayAction {
+                RunawayAction::Kill
+            }
+            fn check_rule_kill_action(&self) -> (String, bool) {
+                if self.0 {
+                    ("ElapsedTime exceeded".to_owned(), true)
+                } else {
+                    (String::new(), false)
+                }
+            }
+            fn reset_total_processed_keys(&self) {}
+        }
+
+        struct FakeSM {
+            procs: HashMap<u64, Arc<ProcessInfo>>,
+            kills: parking_lot::Mutex<Vec<(u64, bool, bool, bool)>>,
+        }
+        impl SessionManager for FakeSM {
+            fn show_process_list(&self) -> HashMap<u64, Arc<ProcessInfo>> {
+                self.procs.clone()
+            }
+            fn get_process_info(&self, id: u64) -> Option<Arc<ProcessInfo>> {
+                self.procs.get(&id).cloned()
+            }
+            fn kill(&self, id: u64, query: bool, max_exec: bool, runaway: bool) {
+                self.kills.lock().push((id, query, max_exec, runaway));
+            }
+            fn kill_all_connections(&self) {}
+            fn server_id(&self) -> u64 {
+                1
+            }
+        }
+
+        let mut procs = HashMap::new();
+        procs.insert(
+            77,
+            Arc::new(ProcessInfo {
+                id: 77,
+                info: "SELECT SLEEP(10)".to_owned(),
+                resource_group_name: "rg_kill".to_owned(),
+                time: SystemTime::now() - Duration::from_secs(2),
+                runaway_checker: Some(Arc::new(KillChecker(true))),
+                ..ProcessInfo::default()
+            }),
+        );
+        procs.insert(
+            78,
+            Arc::new(ProcessInfo {
+                id: 78,
+                info: "SELECT 1".to_owned(),
+                resource_group_name: "rg_ok".to_owned(),
+                time: SystemTime::now(),
+                runaway_checker: Some(Arc::new(KillChecker(false))),
+                ..ProcessInfo::default()
+            }),
+        );
+        let sm = Arc::new(FakeSM {
+            procs,
+            kills: parking_lot::Mutex::new(Vec::new()),
+        });
+        let handle = ExpensiveQueryHandle::new();
+        handle.set_session_manager(Arc::clone(&sm) as Arc<dyn SessionManager>);
+        let mut state = ExpensiveQueryRunState::default();
+        handle.tick_once(&mut state, Instant::now(), SystemTime::now());
+        assert_eq!(*sm.kills.lock(), vec![(77, true, false, true)]);
     }
 }

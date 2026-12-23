@@ -28,8 +28,8 @@ use tidb_model::TableCacheStatusDisable;
 use tidb_observe::plancodec::codec::compress;
 use tidb_observe::tipb_explain::marshal_explain_data;
 use tidb_parser::ast::{
-    self, BeginStmt, CommitStmt, KillStmt, RollbackStmt, SetResourceGroupStmt, SetRoleStmt,
-    SetRoleStmtType, SetSessionStatesStmt, UseStmt,
+    self, BeginStmt, CommitStmt, DropQueryWatchStmt, KillStmt, RollbackStmt, SetResourceGroupStmt,
+    SetRoleStmt, SetRoleStmtType, SetSessionStatesStmt, UseStmt,
 };
 use tidb_sessionctx::exprctx::ExprContextRef;
 use tidb_sessionctx::stmtctx::StatementContext;
@@ -119,6 +119,7 @@ pub enum SimpleStmt {
     Kill(SimpleKillStmt),
     SetSessionStates(String),
     SetResourceGroup(tidb_parser::model::CIStr),
+    DropQueryWatch(i64),
     Begin(SimpleBeginStmt),
     Commit(SimpleCommitStmt),
     Rollback(SimpleRollbackStmt),
@@ -295,6 +296,21 @@ impl Simple {
         Self::from_stmt(
             ctx,
             SimpleStmt::SetResourceGroup(tidb_parser::model::CIStr::new(&raw.name.o)),
+            0,
+            resolve_ctx,
+        )
+    }
+
+    /// Constructs a [`Simple`] plan from an `ast::DropQueryWatchStmt` (D15.2 Option 1B).
+    // glue: constructor of plannercore.Simple for DropQueryWatchStmt
+    pub fn from_drop_query_watch(
+        ctx: &PlanCtx<'_>,
+        raw: &DropQueryWatchStmt,
+        resolve_ctx: Option<ContextRef>,
+    ) -> Simple {
+        Self::from_stmt(
+            ctx,
+            SimpleStmt::DropQueryWatch(raw.int_value),
             0,
             resolve_ctx,
         )

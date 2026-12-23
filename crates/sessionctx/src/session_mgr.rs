@@ -176,6 +176,12 @@ pub struct ProcessInfo {
     pub port: String,
     pub db: String,
     pub command: u8,
+    /// `ProcessInfo.Plan`: type-erased physical plan (`Arc<PhysicalPlanRef>`) of the active or
+    /// most recently completed statement, used by `EXPLAIN FOR CONNECTION`.
+    pub plan: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// `ProcessInfo.PlanExplainRows`: pre-rendered `FORMAT='row'` explain rows for `plan`,
+    /// cached at `SetProcessInfo` time for `EXPLAIN FOR CONNECTION`.
+    pub plan_explain_rows: Option<Arc<Vec<Vec<String>>>>,
     pub time: SystemTime,
     pub state: u16,
     pub info: String,
@@ -185,6 +191,7 @@ pub struct ProcessInfo {
     pub redact_sql: String,
     pub session_alias: String,
     pub resource_group_name: String,
+    pub runaway_checker: Option<Arc<dyn tidb_kv::copr::RunawayChecker>>,
     pub cur_txn_start_ts: u64,
     pub cur_txn_create_time: Option<SystemTime>,
     /// Live per-session cursor tracker for `ReportMinStartTS` (Go `ProcessInfo.CursorTracker`).
@@ -218,6 +225,8 @@ impl Default for ProcessInfo {
             port: String::new(),
             db: String::new(),
             command: tidb_base::mysql::ComSleep,
+            plan: None,
+            plan_explain_rows: None,
             time: SystemTime::UNIX_EPOCH,
             state: 0,
             info: String::new(),
@@ -226,6 +235,7 @@ impl Default for ProcessInfo {
             redact_sql: String::new(),
             session_alias: String::new(),
             resource_group_name: String::new(),
+            runaway_checker: None,
             cur_txn_start_ts: 0,
             cur_txn_create_time: None,
             cursor_tracker: None,

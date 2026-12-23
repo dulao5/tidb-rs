@@ -448,6 +448,9 @@ pub fn lower_statement_bytes(
         ast::Stmt::SetResourceGroup(_) => {
             return Err(unsupported("SET RESOURCE GROUP (handled by new stack)"));
         }
+        ast::Stmt::DropQueryWatch(_) => {
+            return Err(unsupported("QUERY WATCH REMOVE (handled by new stack)"));
+        }
         ast::Stmt::SetRole(_) => {
             return Err(unsupported("SET ROLE (handled by new stack)"));
         }
@@ -514,8 +517,11 @@ pub fn lower_statement_bytes(
                 expr_invalid,
             })
         }
-        ast::Stmt::Explain(_) => {
+        ast::Stmt::Explain(_) | ast::Stmt::ExplainFor(_) => {
             return Err(unsupported("EXPLAIN statements (read-only prototype)"));
+        }
+        ast::Stmt::Do(_) => {
+            return Err(unsupported("DO statements (read-only prototype)"));
         }
         ast::Stmt::CreateIndex(_) => {
             return Err(unsupported("CREATE INDEX statements (read-only prototype)"));

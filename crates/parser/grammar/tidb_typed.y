@@ -1068,7 +1068,7 @@ ViewCheckOption -> Option<ViewCheckOption>:
   | with local check option { ph("ViewCheckOption#2", $span, vec![]) }
   ;
 DoStmt -> Stmt:
-    do ExpressionList { ph("DoStmt#0", $span, vec![Box::new($2) as Item]) }
+    do ExpressionList { Stmt::Do(Box::new(DoStmt { exprs: $2 })) }
   ;
 DeleteWithoutUsingStmt -> Stmt:
     deleteKwd TableOptimizerHintsOpt PriorityOpt QuickOptional IgnoreOptional from TableName PartitionNameListOpt TableAsNameOpt IndexHintListOpt WhereClauseOptional OrderByOptional LimitClause { ph("DeleteWithoutUsingStmt#0", $span, vec![Box::new($2) as Item, Box::new($3) as Item, Box::new($4) as Item, Box::new($5) as Item, Box::new($7) as Item, Box::new($8) as Item, Box::new($9) as Item, Box::new($10) as Item, Box::new($11) as Item, Box::new($12) as Item, Box::new($13) as Item]) }
@@ -1153,10 +1153,10 @@ ExplainStmt -> Stmt:
     ExplainSym TableName { Stmt::Explain(Box::new(ExplainStmt { stmt: Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Columns, table: Some($2), ..Default::default() })), format: String::new(), analyze: false })) }
   | ExplainSym TableName ColumnName { Stmt::Explain(Box::new(ExplainStmt { stmt: Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Columns, table: Some($2), column: Some($3), ..Default::default() })), format: String::new(), analyze: false })) }
   | ExplainSym ExplainableStmt { Stmt::Explain(Box::new(ExplainStmt { stmt: $2, format: "row".to_owned(), analyze: false })) }
-  | ExplainSym forKwd connection NUM { ph("ExplainStmt#3", $span, vec![Box::new($1) as Item, Box::new($4) as Item]) }
-  | ExplainSym format eq stringLit forKwd connection NUM { ph("ExplainStmt#4", $span, vec![Box::new($1) as Item, Box::new($7) as Item]) }
+  | ExplainSym forKwd connection NUM { Stmt::ExplainFor(Box::new(ExplainForStmt { format: "row".to_owned(), connection_id: kill_num($lexer.src_bytes($span), p) })) }
+  | ExplainSym format eq stringLit forKwd connection NUM { Stmt::ExplainFor(Box::new(ExplainForStmt { format: tok_text($lexer, &$4), connection_id: kill_num($lexer.src_bytes($span), p) })) }
   | ExplainSym format eq stringLit ExplainableStmt { Stmt::Explain(Box::new(ExplainStmt { stmt: $5, format: tok_text($lexer, &$4), analyze: false })) }
-  | ExplainSym format eq ExplainFormatType forKwd connection NUM { ph("ExplainStmt#6", $span, vec![Box::new($1) as Item, Box::new($4) as Item, Box::new($7) as Item]) }
+  | ExplainSym format eq ExplainFormatType forKwd connection NUM { Stmt::ExplainFor(Box::new(ExplainForStmt { format: $4, connection_id: kill_num($lexer.src_bytes($span), p) })) }
   | ExplainSym format eq ExplainFormatType ExplainableStmt { Stmt::Explain(Box::new(ExplainStmt { stmt: $5, format: $4, analyze: false })) }
   | ExplainSym analyze ExplainableStmt { Stmt::Explain(Box::new(ExplainStmt { stmt: $3, format: "row".to_owned(), analyze: true })) }
   | ExplainSym analyze format eq ExplainFormatType ExplainableStmt { Stmt::Explain(Box::new(ExplainStmt { stmt: $6, format: $5, analyze: true })) }
@@ -5351,7 +5351,7 @@ QueryWatchTextOption -> Box<QueryWatchTextOption>:
   | sql textType ResourceGroupRunawayWatchOption to SimpleExpr { ph("QueryWatchTextOption#2", $span, vec![Box::new($3) as Item, Box::new($5) as Item]) }
   ;
 DropQueryWatchStmt -> Stmt:
-    query watch remove NUM { ph("DropQueryWatchStmt#0", $span, vec![Box::new($4) as Item]) }
+    query watch remove NUM { Stmt::DropQueryWatch(Box::new(DropQueryWatchStmt { int_value: $4 })) }
   ;
 %%
 #[allow(unused_imports)] use crate::ast::*;

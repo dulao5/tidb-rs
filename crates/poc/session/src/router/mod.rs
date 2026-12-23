@@ -1178,6 +1178,7 @@ impl Router {
             }
             ast::Stmt::Use(_) => Ok(()),
             ast::Stmt::SetResourceGroup(_) => Ok(()),
+            ast::Stmt::DropQueryWatch(_) => Ok(()),
             ast::Stmt::SetRole(_) => Ok(()),
             ast::Stmt::Set(set) => precheck::set_precheck(set, allow_params),
             ast::Stmt::Prepare(prep) => precheck::prepare_precheck(prep),
@@ -1187,6 +1188,8 @@ impl Router {
             ast::Stmt::DropIndex(d) if d.is_hypo && !allow_params => Ok(()),
             ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params),
             ast::Stmt::Admin(admin) => precheck::admin_precheck(admin, allow_params),
+            ast::Stmt::Do(do_stmt) => precheck::do_precheck(do_stmt, allow_params),
+            ast::Stmt::ExplainFor(_) if !allow_params => Ok(()),
             ast::Stmt::CreateBinding(_)
             | ast::Stmt::DropBinding(_)
             | ast::Stmt::SetBinding(_)

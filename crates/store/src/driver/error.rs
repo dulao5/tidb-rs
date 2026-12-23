@@ -131,6 +131,8 @@ pub(crate) enum ClientGoError<'a> {
     RegionUnavailable,
     /// `tikverr.ErrResultUndetermined`.
     Undetermined,
+    /// `*pderr.ErrClientGetResourceGroup` (PD resource group lookup failed / missing).
+    ResourceGroupNotExists(&'a str),
     /// Any other error: Go `errors.Trace(err)`, the error with its message.
     Other(Error),
 }
@@ -204,6 +206,7 @@ pub(crate) fn client_go_error(err: &TiKVError) -> ClientGoError<'_> {
             "txn %d not found",
             &[Arg::from(t.start_ts)],
         )),
+        E::ResourceGroupError { name, .. } => ClientGoError::ResourceGroupNotExists(name),
         _ => ClientGoError::Other(Error::plain(e.to_string())),
     }
 }
@@ -383,8 +386,12 @@ pub fn to_tidb_err(err: TiKVError) -> Error {
         return terror::ErrResultUndetermined.clone();
     }
 
-    // *pderr.ErrClientGetResourceGroup, pderr.ErrClientResourceGroupConfigUnavailable,
-    // pderr.ErrClientResourceGroupThrottled: resource control is N10 (not in client-rust).
+    if let ClientGoError::ResourceGroupNotExists(name) = e {
+        return ErrResourceGroupNotExists.fast_gen_by_args(go_args![name.to_owned()]);
+    }
+
+    // pderr.ErrClientResourceGroupConfigUnavailable, pderr.ErrClientResourceGroupThrottled:
+    // client-side token-bucket throttling is deferred (D2-A, #1518).
 
     match e {
         ClientGoError::Other(err) => err,
@@ -636,5 +643,18 @@ mod tests {
             .into(),
         );
         assert!(ErrPDServerTimeout.equal(&err));
+    }
+
+    #[test]
+    fn resource_group_error_maps_to_8249_unknown_resource_group() {
+        let err = to_tidb_err(
+            tikv_client::Error::ResourceGroupError {
+                name: "RG2".to_owned(),
+                message: "resource group RG2 does not exist".to_owned(),
+            }
+            .into(),
+        );
+        assert!(ErrResourceGroupNotExists.equal(&err));
+        assert_eq!(err.to_string(), "[tikv:8249]Unknown resource group 'RG2'");
     }
 }

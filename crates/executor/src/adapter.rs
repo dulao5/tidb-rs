@@ -484,6 +484,10 @@ pub struct ExecStmt {
     /// (e.g. interleaved statements with lazy cursor fetch, D12.12).
     // glue: per-statement KV/PD/backoff exec details handle (M-GOCTX)
     pub kv_exec_details: Option<Arc<tidb_execdetails::clientgo::AtomicExecDetails>>,
+    /// Per-statement resource-unit accumulator captured from the session when execution begins
+    /// (Go's `a.GoCtx.Value(util.RUDetailsCtxKey)`, block D15.2).
+    // glue: per-statement RU details handle (M-GOCTX)
+    pub ru_details: Option<Arc<tidb_execdetails::clientgo::AtomicRUDetails>>,
     /// Per-statement Top SQL sampling snapshot (`N9` / `#116`) captured at statement begin
     /// so `observe_stmt_finished_for_top_sql` uses the exact same weight.
     // glue: N9/D14.3 per-statement Top SQL sampling snapshot and task-tag RAII guards
@@ -508,6 +512,7 @@ impl ExecStmt {
             is_select_for_update: false,
             executor_opened: false,
             kv_exec_details: None,
+            ru_details: None,
             topsql_sampled: false,
             topsql_sample_weight: 0.0,
             topsql_proc_guard: None,
@@ -544,6 +549,7 @@ impl ExecStmt {
             .kv_exec_details
             .clone()
             .or_else(|| sctx.kv_exec_details_handle());
+        ctx.ru_details = self.ru_details.clone().or_else(|| sctx.ru_details_handle());
         ctx.trace_span = sctx.trace_span();
         ctx.trace_info = sctx.command_trace_info().or_else(|| {
             let vars = sctx.get_session_vars();
@@ -578,6 +584,7 @@ impl ExecStmt {
     // go-part: ExecStmt.PointGet
     async fn point_get_inner(&mut self, sctx: &mut dyn SessionContext) -> Result<RecordSet, Error> {
         self.kv_exec_details = sctx.kv_exec_details_handle();
+        self.ru_details = sctx.ru_details_handle();
         self.observe_stmt_begin_for_top_sql(sctx);
         // a.checkPlanReplayerCapture of FinishExecuteStmt, before anything runs (see the
         // function).
@@ -768,6 +775,7 @@ impl ExecStmt {
         sctx: &mut dyn SessionContext,
     ) -> Result<Option<RecordSet>, Error> {
         self.kv_exec_details = sctx.kv_exec_details_handle();
+        self.ru_details = sctx.ru_details_handle();
         // The Analyze plan is delegated to Go TiDB (constitution §4.3); no plan of the new
         // stack is one.
         if sctx
@@ -786,6 +794,40 @@ impl ExecStmt {
 
         // must set plan according to the `Execute` plan before getting planDigest
         self.inherit_context_from_execute_stmt(sctx);
+        // Runaway query watch & rule check (`pkg/executor/adapter.go:595-608`, block D15.2).
+        if tidb_sessionctx::variable::tidb_vars::EnableResourceControl.load(Ordering::SeqCst)
+            && let Some(rm) = sctx.runaway_manager()
+        {
+            let (_, plan_digest) = get_plan_digest(sctx);
+            let (rg_name, orig_sql, sql_digest, start_time) = {
+                let vars = sctx.get_session_vars();
+                let sc = vars.stmt_ctx();
+                let (_, sql_digest) = sc.sql_digest();
+                (
+                    sc.resource_group_name.clone(),
+                    sc.original_sql.clone(),
+                    sql_digest.string().to_owned(),
+                    vars.start_time.clone(),
+                )
+            };
+            if let Some(checker) = rm
+                .derive_checker(
+                    &rg_name,
+                    &orig_sql,
+                    &sql_digest,
+                    plan_digest.string(),
+                    start_time,
+                )
+                .await
+            {
+                let switch_group = checker.before_executor()?;
+                let sc = Self::stmt_ctx_mut(sctx);
+                if !switch_group.is_empty() {
+                    sc.resource_group_name = switch_group;
+                }
+                sc.set_runaway_checker(Some(checker));
+            }
+        }
         // Computes plan digest once, attaches Top SQL task tags / KvExecCounter, and registers
         // SQL/Plan metadata when Top SQL is enabled (before checkPlanReplayerCapture & build_executor).
         self.observe_stmt_begin_for_top_sql(sctx);
@@ -1423,7 +1465,7 @@ impl ExecStmt {
         sctx.get_session_vars().stmt_ctx().detach_mem_disk_tracker();
     }
 
-    // go: ExecStmt.recordLastQueryInfo L2 (no RU details: resource control, N10)
+    // go: ExecStmt.recordLastQueryInfo L1
     fn record_last_query_info(&self, sctx: &mut dyn SessionContext, err: Option<&Error>) {
         // Record diagnostic information for DML statements
         let record_last_query = match self.stmt_node.as_deref() {
@@ -1433,8 +1475,12 @@ impl ExecStmt {
             _ => false,
         };
         if record_last_query {
-            // RU consumption (util.RUDetailsCtxKey): resource control (N10), 0.
-            let last_ru_consumption = 0.0;
+            let last_ru_consumption = self
+                .ru_details
+                .as_deref()
+                .map(tidb_execdetails::clientgo::AtomicRUDetails::snapshot)
+                .or_else(|| sctx.ru_details())
+                .map_or(0.0, |ru| ru.rru() + ru.wru());
             let sess_vars = sctx.get_session_vars_mut();
             // Keep the previous queryInfo for `show session_states` because the statement
             // needs to encode it.
@@ -1783,6 +1829,11 @@ impl ExecStmt {
         let sl_ctx = slow_log_ctx(self, sctx);
         let stmt_exec_details = sl_ctx.stmt_exec_details.unwrap_or_default();
         let tikv_exec_details = sl_ctx.kv_exec_details.unwrap_or_default();
+        let ru_details = self
+            .ru_details
+            .as_deref()
+            .map(tidb_execdetails::clientgo::AtomicRUDetails::snapshot)
+            .or_else(|| sctx.ru_details());
         let cpu_usages = sess_vars.sql_cpu_usages.get_cpu_usages();
         let schema_name = sess_vars.current_db.to_lowercase();
         let parse_latency = sess_vars.duration_parse;
@@ -1829,7 +1880,7 @@ impl ExecStmt {
             cpu_usages,
             prepared: self.is_prepared_stmt,
             resource_group_name: stmt_ctx.resource_group_name.clone(),
-            ru_details: None,
+            ru_details,
             plan_cache_unqualified: stmt_ctx.plan_cache_tracker.plan_cache_unqualified(),
             lazy_info: &lazy,
         };

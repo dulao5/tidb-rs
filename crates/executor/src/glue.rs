@@ -101,6 +101,22 @@ pub trait SessionContext: Send {
     fn kv_exec_details(&self) -> Option<tidb_execdetails::clientgo::ExecDetails> {
         self.kv_exec_details_handle().map(|d| d.snapshot())
     }
+    /// `GoCtx.Value(util.RUDetailsCtxKey)`: shared atomic handle carrying per-statement
+    /// resource-unit (RRU / WRU / wait) totals for this statement (block D15.2).
+    // glue: the GoCtx value util.RUDetailsCtxKey handle (M-GOCTX)
+    fn ru_details_handle(&self) -> Option<Arc<tidb_execdetails::clientgo::AtomicRUDetails>> {
+        None
+    }
+    /// Point-in-time snapshot of [`Self::ru_details_handle`].
+    // glue: the GoCtx value util.RUDetailsCtxKey snapshot (M-GOCTX)
+    fn ru_details(&self) -> Option<tidb_execdetails::clientgo::RUDetails> {
+        self.ru_details_handle().map(|d| d.snapshot())
+    }
+    /// `domain.GetDomain(sctx).RunawayManager()` (block D15.2).
+    // glue: RunawayManager accessor on SessionContext
+    fn runaway_manager(&self) -> Option<Arc<tidb_domain::runaway::Manager>> {
+        None
+    }
     /// `GetSessionManager()` for `KILL` statement execution (`N0` interface inversion).
     // glue: SessionManager accessor on SessionContext
     fn session_manager(&self) -> Option<Arc<dyn SessionManager>> {
@@ -403,6 +419,13 @@ pub trait SessionContext: Send {
     // glue: D12.13 RL6 Domain::fetch_runaway_watches hook for MemTableRetriever
     fn fetch_runaway_watches(&mut self) -> BoxFuture<'_, Result<Vec<RunawayWatchEntry>, Error>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Removes a node-local runaway auto-watch by ID (`QUERY WATCH REMOVE <id>`, D15.2 Option 1B).
+    // glue: D15.2 Option 1B node-local QUERY WATCH REMOVE hook for SimpleExec
+    fn remove_local_runaway_watch(&mut self, _id: i64) -> Result<(), Error> {
+        Err(tidb_base::errors::new(
+            "no runaway watch with the specific ID",
+        ))
     }
     /// Fetches all registered TiDB servers from `InfoSyncer` (falling back to local server info
     /// when `--schema-sync=false` leaves no `InfoSyncer` initialized) for

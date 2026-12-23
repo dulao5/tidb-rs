@@ -421,6 +421,8 @@ pub struct StatementContext {
     pub not_fill_cache: bool,
     /// ResourceGroupName is the name of the resource group of the statement.
     pub resource_group_name: String,
+    /// RunawayChecker checks runaway query rules and watch list for this statement.
+    pub runaway_checker: Option<Arc<dyn tidb_kv::copr::RunawayChecker>>,
     pub is_tikv: AtomicBool,
     pub is_tiflash: AtomicBool,
     /// TableIDs (Go `[]int64`). Behind a lock: the executor builder appends to it while
@@ -693,6 +695,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         priority: PriorityEnum::default(),
         not_fill_cache: false,
         resource_group_name: String::new(),
+        runaway_checker: None,
         is_tikv: AtomicBool::new(false),
         is_tiflash: AtomicBool::new(false),
         table_ids: Arc::new(Mutex::new(Vec::new())),
@@ -984,6 +987,7 @@ impl StatementContext {
             cached_disk_tracker,
             cached_disk_log_action: _, // released when recycled disk_tracker drops its hard-limit action
             cached_runtime_stats_coll,
+            runaway_checker,
         } = self;
 
         *stmt_hints = crate::hint::StmtHints::default();
@@ -1146,6 +1150,7 @@ impl StatementContext {
         recycle_tracker(disk_tracker, cached_disk_tracker);
         *used_stats_info = OnceLock::new();
         *lock(cte_storage_map) = None;
+        *runaway_checker = None;
         true
     }
 
@@ -2004,6 +2009,15 @@ impl StatementContext {
     // glue: Top SQL KvExecCounter getter on StatementContext
     pub fn kv_exec_counter(&self) -> Option<Arc<dyn KvExecCounterHook>> {
         self.kv_exec_counter.lock().clone()
+    }
+
+    /// Sets the per-statement [`RunawayChecker`](tidb_kv::copr::RunawayChecker) and clears any
+    /// cached `DistSQLContext` so subsequent DistSQL requests observe both the checker and any
+    /// `SwitchGroup`-updated `resource_group_name`.
+    // glue: RunawayChecker setter on StatementContext
+    pub fn set_runaway_checker(&mut self, checker: Option<Arc<dyn tidb_kv::copr::RunawayChecker>>) {
+        self.runaway_checker = checker;
+        *self.dist_sql_ctx_cache.get_mut() = None;
     }
 
     /// GetOrInitRangerCtxFromCache returns the `RangerContext` inside cache. If it didn't

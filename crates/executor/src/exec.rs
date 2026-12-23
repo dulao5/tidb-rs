@@ -43,6 +43,8 @@ pub struct ExecCtx {
     pub store_windows: Option<Arc<StoreWindows>>,
     /// Per-statement client-go `util.ExecDetails` accumulator (`KV_total` / `PD_total` / `Backoff_total`).
     pub kv_exec_details: Option<Arc<AtomicExecDetails>>,
+    /// Per-statement resource-unit accumulator (`RRU` / `WRU` / `RUWaitDuration`, block D15.2).
+    pub ru_details: Option<Arc<tidb_execdetails::clientgo::AtomicRUDetails>>,
     /// Per-execution correlated column values written by Apply and read by inner operators
     /// and DistSQL request builders (N4 §3.4). Empty (`None`-backed, zero allocation) outside Apply.
     pub eval_state: EvalState,
@@ -76,6 +78,7 @@ impl ExecCtx {
             cpu: None,
             store_windows: None,
             kv_exec_details: None,
+            ru_details: None,
             eval_state: EvalState::new(),
             show_widened_flens: None,
             trace_span: None,
@@ -100,6 +103,7 @@ impl ExecCtx {
             cpu: None,
             store_windows: None,
             kv_exec_details: None,
+            ru_details: None,
             eval_state: EvalState::new(),
             show_widened_flens: None,
             trace_span: None,
@@ -173,6 +177,9 @@ impl ExecCtx {
         let mut ctx = tidb_kv::Context::background().with_kill_cancel(self.cancel.clone());
         if let Some(d) = &self.kv_exec_details {
             ctx = ctx.with_exec_details(Arc::clone(d));
+        }
+        if let Some(d) = &self.ru_details {
+            ctx = ctx.with_ru_details(Arc::clone(d));
         }
         if let Some(span) = &self.trace_span {
             ctx = ctx.with_trace_span(Some(span.clone()));

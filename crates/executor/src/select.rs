@@ -944,6 +944,13 @@ pub fn reset_context_of_stmt(
         sc.ignore_explain_id_suffix = fmt_lower == tidb_types::explain_format::ExplainFormatBrief;
         sc.in_verbose_explain = fmt_lower == tidb_types::explain_format::ExplainFormatVerbose;
         &explain_stmt.stmt
+    } else if let ast::Stmt::ExplainFor(explain_for_stmt) = s {
+        sc.in_explain_stmt = true;
+        sc.in_explain_analyze_stmt = true;
+        sc.explain_format.clear();
+        let fmt_lower = explain_for_stmt.format.to_lowercase();
+        sc.in_verbose_explain = fmt_lower == tidb_types::explain_format::ExplainFormatVerbose;
+        s
     } else {
         sc.explain_format.clear();
         s
@@ -1092,7 +1099,12 @@ pub fn reset_context_of_stmt(
         // because ExplainFor need to display the last statement information.
         // `old.runtime_stats_coll` stays untouched (it may be shared with a checkpoint or
         // `ProcessInfo`); reuse only the unshared collector stashed on the recycled `sc` (#685).
-        sc.runtime_stats_coll = Some(RuntimeStatsColl::new(sc.take_reusable_runtime_stats_coll()));
+        let reuse = if matches!(s, ast::Stmt::ExplainFor(_)) {
+            None
+        } else {
+            sc.take_reusable_runtime_stats_coll()
+        };
+        sc.runtime_stats_coll = Some(RuntimeStatsColl::new(reuse));
         // also enable index usage collector: D11.2.
     } else {
         // turn off the index usage collector: D11.2.
@@ -1208,6 +1220,7 @@ pub async fn eval_subquery_first_row(
             );
             exec_ctx.pool = sctx.exec_pool();
             exec_ctx.kv_exec_details = sctx.kv_exec_details_handle();
+            exec_ctx.ru_details = sctx.ru_details_handle();
             exec_ctx.trace_span = sctx.trace_span();
             exec_ctx.trace_info = sctx.command_trace_info().or_else(|| {
                 let vars = sctx.get_session_vars();
