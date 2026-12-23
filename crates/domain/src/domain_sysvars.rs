@@ -185,8 +185,18 @@ where
 }
 
 // glue: shared local implementation of Domain.setGlobalResourceControl
-fn apply_global_resource_control(enable: bool) {
+fn apply_global_resource_control(
+    enable: bool,
+    controller_slot: Option<
+        &parking_lot::RwLock<Option<Arc<tikv_client::ResourceGroupController>>>,
+    >,
+) {
     tidb_vars::EnableResourceControl.store(enable, Ordering::SeqCst);
+    if let Some(slot) = controller_slot
+        && let Some(ctl) = slot.read().as_ref()
+    {
+        ctl.set_enabled(enable);
+    }
 }
 
 #[cfg(test)]
@@ -243,8 +253,11 @@ impl Domain {
                 })
             }));
 
-        *hook_state::SetGlobalResourceControl.write() =
-            Some(Arc::new(apply_global_resource_control));
+        let weak_rc = Arc::downgrade(&self.resource_groups_controller);
+        *hook_state::SetGlobalResourceControl.write() = Some(Arc::new(move |enable: bool| {
+            let slot = weak_rc.upgrade();
+            apply_global_resource_control(enable, slot.as_deref());
+        }));
 
         let weak_info_cache = Arc::downgrade(&self.info_cache);
         *hook_state::ChangeSchemaCacheSize.write() = Some(Arc::new(move |size: u64| {
@@ -278,11 +291,12 @@ impl Domain {
         apply_pd_client_dynamic_option(name, s_val, |opt, val| self.update_pd_client(opt, val))
     }
 
-    /// Updates the read-only node's global resource-control switch atomic without writing PD/TiKV
+    /// Updates the read-only node's global resource-control switch atomic and syncs the
+    /// PD-backed `ResourceGroupController` without writing PD/TiKV
     /// (`pkg/domain/domain_sysvars.go:120-126`).
-    // go: Domain.setGlobalResourceControl L2 (updates local EnableResourceControl atomic without PD/TiKV writes; D15.2 wires full controller)
+    // go: Domain.setGlobalResourceControl L1
     pub fn set_global_resource_control(&self, enable: bool) {
-        apply_global_resource_control(enable);
+        apply_global_resource_control(enable, Some(&self.resource_groups_controller));
     }
 
     /// Updates `tidb_low_resolution_tso_update_interval` on this domain's store oracle

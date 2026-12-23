@@ -2222,6 +2222,7 @@ fn store_process_info_entry(
             pi.index_names.clear();
             pi.stats_info.clear();
             pi.oom_alarm_variables_info = oom_alarm_variables_info.clone();
+            pi.runaway_checker = None;
         },
         |old| {
             let time = match old {

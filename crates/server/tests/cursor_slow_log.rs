@@ -921,8 +921,8 @@ async fn com_query_multi_stmt_and_execute_emit_parse_kv_pd_backoff_timing() {
         exec_recs[0]
     );
     assert!(
-        exec_recs[0].contains("# Blocked_fields: Request_unit_read,Time_queued_by_rc\n"),
-        "{}",
+        !exec_recs[0].contains("# Blocked_fields:"),
+        "expected no Blocked_fields for COM_STMT_EXECUTE:\n{}",
         exec_recs[0]
     );
 

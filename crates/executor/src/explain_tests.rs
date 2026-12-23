@@ -164,6 +164,29 @@ async fn next_runs_the_target_and_closes_it_after_registering_ru() {
     assert_eq!(probe.closed.load(Ordering::SeqCst), 1, "closed once");
 }
 
+/// When `ExecCtx.ru_details` carries accumulated RU from storage RPCs, `EXPLAIN ANALYZE`
+/// registers those RU totals on the target plan (`RU:x.xx`, block D15.2).
+#[tokio::test]
+async fn explain_analyze_registers_accumulated_ru_details() {
+    let mut sctx = default_ctx();
+    let (mut e, mut ctx, probe, coll) = explain_exec(&mut sctx, false, false);
+    let ru = Arc::new(tidb_execdetails::clientgo::AtomicRUDetails::default());
+    ru.add(tidb_execdetails::clientgo::RUDetails::new_with(
+        1.25, 0.5, 0,
+    ));
+    ctx.ru_details = Some(ru);
+    exec::open(&ctx, &mut e).await.unwrap();
+    let mut chk = exec::new_first_chunk(&e);
+    exec::next(&ctx, &mut e, &mut chk).await.unwrap();
+    assert_eq!(
+        probe.root_stats_at_close.lock().as_deref(),
+        Some("RU:1.75"),
+        "accumulated RU registered before the target's Close"
+    );
+    assert_eq!(coll.get_root_stats(TARGET_PLAN_ID).string(), "RU:1.75");
+    exec::close(&mut e).await.unwrap();
+}
+
 /// Go joins the errors of `Next` and the deferred `Close` as `err + ", " + err1` (a plain
 /// error), and returns the one that happened otherwise. The deferred `Close` runs on each
 /// path.

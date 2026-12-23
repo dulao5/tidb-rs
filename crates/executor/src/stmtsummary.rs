@@ -838,16 +838,14 @@ mod tests {
                 }
             }
 
-            // 2. N10 RU column fails before Open via check_boundaries.
-            let n10_table = make_table_info(TableStatementsSummary, &["AVG_REQUEST_UNIT_READ"]);
-            let n10_cols = n10_table.columns.as_ref().unwrap().clone();
-            let n10_ret =
-                build_stmt_summary_retriever(n10_table, n10_cols, None, make_session(true))
-                    .unwrap();
-            match n10_ret {
+            // 2. RU columns succeed after D15.2 via check_boundaries.
+            let ru_table = make_table_info(TableStatementsSummary, &["AVG_REQUEST_UNIT_READ"]);
+            let ru_cols = ru_table.columns.as_ref().unwrap().clone();
+            let ru_ret =
+                build_stmt_summary_retriever(ru_table, ru_cols, None, make_session(true)).unwrap();
+            match ru_ret {
                 Retriever::StmtSummaryV2(r) => {
-                    let err = r.check_boundaries().unwrap_err();
-                    assert!(err.to_string().contains("N10"), "got {err}");
+                    assert!(r.check_boundaries().is_ok());
                 }
                 _ => panic!("expected StmtSummaryV2"),
             }

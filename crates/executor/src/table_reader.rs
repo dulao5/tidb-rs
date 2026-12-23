@@ -201,6 +201,9 @@ pub(crate) fn kv_ctx_from_dctx_with_span(
     if let Some(exec_details) = &dctx.kv_exec_details {
         base = base.with_exec_details(Arc::clone(exec_details));
     }
+    if let Some(ru_details) = &dctx.ru_details {
+        base = base.with_ru_details(Arc::clone(ru_details));
+    }
     if let Some(span) = exec_ctx.trace_span.as_ref() {
         base = base.with_trace_span(Some(span.clone()));
     }

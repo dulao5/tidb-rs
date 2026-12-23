@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 
 use tidb_base::Error;
 use tidb_base::structured_log::LogLevel;
-use tidb_execdetails::clientgo::{AtomicExecDetails, RUDetails};
+use tidb_execdetails::clientgo::{AtomicExecDetails, AtomicRUDetails};
 use tidb_parser::ast;
 use tidb_sessionctx::variable::hook_state::GenerateBinaryPlan;
 use tidb_sessionctx::variable::lazy_text::LazyStmtText;
@@ -28,9 +28,9 @@ use tidb_sessionctx::variable::session::SessionVars;
 use tidb_sessionctx::variable::session_methods::RewritePhaseInfo;
 use tidb_sessionctx::variable::slow_log::{
     MatchValue, SLOW_LOG_RULE_FIELD_SETTERS, SlowLogBinaryPlan, SlowLogBinaryPlanPrefix,
-    SlowLogCtx, SlowLogFieldMatcher, SlowLogKeyspaceID, SlowLogPlanSuffix, SlowLogRRU,
-    SlowLogWaitRUDuration, SlowQueryLogItems, collect_warnings_for_slow_log, match_equal,
-    slow_log_rule_field_matcher, slow_log_rule_field_setter,
+    SlowLogCtx, SlowLogFieldMatcher, SlowLogKeyspaceID, SlowLogPlanSuffix, SlowQueryLogItems,
+    collect_warnings_for_slow_log, match_equal, slow_log_rule_field_matcher,
+    slow_log_rule_field_setter,
 };
 use tidb_sessionctx::variable::slow_log_rules::{
     GlobalSlowLogRules, SlowLogRules, UnsetConnID, check_slow_log_rule_fields_collected,
@@ -395,18 +395,12 @@ pub fn set_slow_log_items(
         index_names = buf;
     }
 
-    // a.GoCtx.Value(util.RUDetailsCtxKey): no request unit is counted (resource control),
-    // so Go's `util.NewRUDetails()` stands. Go writes Request_unit_read for a statement that
-    // read from the storage, and Time_queued_by_rc when its requests waited for the resource
-    // group; a read-only statement writes no request unit (Request_unit_write).
-    let ru_details = RUDetails::new();
-    let read_storage =
-        stmt_ctx.is_tikv.load(Ordering::SeqCst) || stmt_ctx.is_tiflash.load(Ordering::SeqCst);
-    if read_storage {
-        // glue: blocked-by:N10 (the request units and the resource group wait of util.RUDetailsCtxKey: resource control does not count them on the new stack)
-        items.blocked_fields.insert(SlowLogRRU);
-        items.blocked_fields.insert(SlowLogWaitRUDuration);
-    }
+    let ru_details = a
+        .ru_details
+        .as_deref()
+        .map(AtomicRUDetails::snapshot)
+        .or_else(|| sctx.ru_details())
+        .unwrap_or_default();
 
     let mut binary_plan = String::new();
     if GenerateBinaryPlan.load(Ordering::SeqCst) {

@@ -1208,6 +1208,7 @@ pub async fn eval_subquery_first_row(
             );
             exec_ctx.pool = sctx.exec_pool();
             exec_ctx.kv_exec_details = sctx.kv_exec_details_handle();
+            exec_ctx.ru_details = sctx.ru_details_handle();
             exec_ctx.trace_span = sctx.trace_span();
             exec_ctx.trace_info = sctx.command_trace_info().or_else(|| {
                 let vars = sctx.get_session_vars();
