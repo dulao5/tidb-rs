@@ -507,13 +507,10 @@ impl CopTask {
 ///
 /// 4: attach the limit to the TOP of root index merge operator if there is some root condition exists for index merge
 /// intersection/union case.
-///
-/// The index merge cases (2, 3, 4) are outside the first slice: a cop task with partial
-/// index merge plans is a boundary stub. Go's pushed-down Limit shares its child's schema
-/// object ("don't use clone()"); it gets a copy here, which is equal: the virtual column
-/// expansion that would change the shared schema is itself a boundary stub
-/// (`convertToRootTaskImpl`).
-// go: PhysicalLimit.Attach2Task L2 (the index merge branches are blocked-by:D10.1)
+/// Go's pushed-down Limit shares its child's schema object ("don't use clone()"); it gets a
+/// copy here, and `CopTask::convert_to_root_task_impl` refreshes any pushed-down `PhysicalLimit`
+/// ancestor schema when virtual generated columns expand the leaf `PhysicalTableScan`.
+// go: PhysicalLimit.Attach2Task L1 [M-CTX, M-PLAN]
 fn attach2_task_limit(
     ctx: &PlanCtx<'_>,
     p: PhysicalPlanRef,
@@ -1407,10 +1404,7 @@ impl PhysicalTopN {
 }
 
 /// Attach2Task implements the PhysicalPlan interface.
-///
-/// The index merge reader with advisory sort items (`handleAdvisorySortItemsForIndexMerge`)
-/// is outside the first slice: a boundary stub on that branch.
-// go: PhysicalTopN.Attach2Task L2 (the index merge branch is blocked-by:D10.1)
+// go: PhysicalTopN.Attach2Task L1 [M-CTX, M-PLAN]
 fn attach2_task_top_n(
     ctx: &PlanCtx<'_>,
     p: PhysicalPlanRef,

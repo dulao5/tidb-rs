@@ -126,8 +126,7 @@ pub enum SimpleStmt {
 }
 
 /// `plannercore.Simple`: non-relational utility statement plan (`KILL`, `SET SESSION_STATES`,
-/// `BEGIN`, `COMMIT`, `ROLLBACK`, `USE`, etc.).
-// go: plannercore.Simple L2 (covers KILL, SET SESSION_STATES, BEGIN, COMMIT, ROLLBACK, USE; SET/ACL remain on their paths)
+/// `BEGIN`, `COMMIT`, `ROLLBACK`, `USE`, `SET ROLE`, etc.; `SET`/ACL remain on their paths).
 #[derive(Clone)]
 pub struct Simple {
     pub base: BasePhysicalPlan,
@@ -335,7 +334,6 @@ impl PhysicalPlan for Simple {
 }
 
 /// Set represents a plan for set stmt (`pkg/planner/core/common_plans.go:255`).
-// go: plannercore.Set L1
 #[derive(Clone)]
 pub struct Set {
     pub base: BasePhysicalPlan,
@@ -536,8 +534,8 @@ pub enum DDLStmt {
     DropHypoIndex(DropHypoIndexSpec),
 }
 
-/// `plannercore.DDL`: DDL statement plan (`pkg/planner/core/common_plans.go:228`).
-// go: plannercore.DDL L2 (carries session-only hypothetical index DDL; cluster DDL stays out of scope)
+/// `plannercore.DDL`: DDL statement plan (`pkg/planner/core/common_plans.go:228`;
+/// carries session-only hypothetical index DDL, cluster DDL stays out of scope).
 #[derive(Clone)]
 pub struct DDL {
     pub base: BasePhysicalPlan,
@@ -1264,6 +1262,7 @@ struct TrueCardCostDeferred {
 }
 
 impl std::fmt::Debug for TrueCardCostDeferred {
+    // glue: Debug impl for TrueCardCostDeferred
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TrueCardCostDeferred")
             .field("target_plan", &self.target_plan)

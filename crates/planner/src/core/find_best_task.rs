@@ -1122,8 +1122,8 @@ fn is_full_index_match(candidate: &CandidatePath) -> bool {
 }
 
 /// `matchProperty`. The vector property (vector indexes) is not ported (TiFlash ANN
-/// indexes, outside the first slice): a property with a vector helper is a boundary.
-// go: matchProperty L2 (the vector index property is a boundary of D10.1)
+/// indexes, `DEF.MPP`): a property with a vector helper is a boundary.
+// go: matchProperty L2 (the vector index property is a boundary of DEF.MPP)
 pub(crate) fn match_property(
     ds: &DataSource,
     ctx: &PlanCtx<'_>,
@@ -1143,9 +1143,9 @@ pub(crate) fn match_property(
     if prop.vector_prop.vector_helper.is_some()
         && path.index.as_ref().is_some_and(|i| i.vector_info.is_some())
     {
-        // glue: blocked-by:D10.1 (vector index properties: TiFlash ANN indexes)
+        // glue: blocked-by:DEF.MPP (vector index properties: TiFlash ANN indexes)
         return Err(blocked(
-            "D10.1",
+            "DEF.MPP",
             "a vector index property (TiFlash ANN index)",
         ));
     }
@@ -1928,8 +1928,8 @@ fn get_index_merge_candidate(
     Ok(candidate)
 }
 
-// glue: stub of PhysicalTableScan.addPushedDownSelectionToMppTask, blocked-by:D10.1 (the MPP task of a TiFlash table scan)
-/// The functions of MPP that FindBestTask does not reach in the first slice:
+// glue: stub of PhysicalTableScan.addPushedDownSelectionToMppTask, blocked-by:DEF.MPP (the MPP task of a TiFlash table scan)
+/// The functions of MPP that FindBestTask does not reach:
 /// the table path returns its boundary (TiFlash scans) before them.
 pub fn find_best_task_boundary(what: &str, block: &str) -> Error {
     blocked(block, what)
@@ -4068,8 +4068,8 @@ fn validate_table_sample_plan(ds: &DataSource, t: &Task) -> Result<(), Error> {
 }
 
 /// convertToTableScan converts the DataSource to table scan. TiFlash table scans (the MPP
-/// task, the batch cop of TiFlash) are outside the first slice: a boundary.
-// go: convertToTableScan L2 (TiFlash and MPP table scans are a boundary of D10.1)
+/// task, the batch cop of TiFlash) belong to `DEF.MPP`: a boundary.
+// go: convertToTableScan L2 (TiFlash and MPP table scans are a boundary of DEF.MPP)
 fn convert_to_table_scan(
     ds: &mut DataSource,
     ctx: &PlanCtx<'_>,
@@ -4108,8 +4108,8 @@ fn convert_to_table_scan(
     // So if prop.TaskTp is RootTaskType, have to use mppTask then convert to rootTask.
     let is_tiflash_path = ts.store_type == kv::TiFlash;
     if prop.task_tp == MppTaskType || is_tiflash_path {
-        // glue: blocked-by:D10.1 (TiFlash table scans: the MPP task and the TiFlash cop / batch cop reads, outside the first slice)
-        return Err(blocked("D10.1", "a TiFlash table scan (MPP / batch cop)"));
+        // glue: blocked-by:DEF.MPP (TiFlash table scans: the MPP task and the TiFlash cop / batch cop reads)
+        return Err(blocked("DEF.MPP", "a TiFlash table scan (MPP / batch cop)"));
     }
     let mut cop_task = CopTask {
         index_plan_finished: true,

@@ -81,7 +81,7 @@ Go 函数 28 个，落在 13 个 Rust 桩函数上（tracker `data/stubs.tsv` �
 | `computePartialCursorOffset` | D08.11 | 要用 `aggregation.NeedCount` / `NeedValue`，只有聚合下推调用 |
 | 12 个算子的 `ExplainInfo` / `ExplainNormalizedInfo`（`explain.go`，放在 `core/explain.rs`） | D10.9 | EXPLAIN 文本。与 `PointGetPlan.ExplainInfo` 一样，调用时以 `blocked` 错误 panic（trait 方法返回 `String`） |
 
-另外，在 Go 会走、而切片做不到的分支上，函数内部直接返回 `blocked-by:D10.1`（不留空值或默认值）：cop task 的 index merge、index lookup、index read 收成 root task；index lookup 的 `finishIndexPlan`；Limit / TopN 下推到 index merge；table plan 中有 join（TiFlash）；`enforceProperty` 的 MPP 交换。（其中 index reader / index lookup / index merge、Limit/TopN 下推及带虚拟生成列的 TableScan 收成 root task 已在后续 D10.2 / D10.7 / D10.1 S1 中落地，见 §5 第 1 条。）
+另外，在 Go 会走、而切片做不到的分支上，函数内部直接返回边界错误（不留空值或默认值）：cop task 的 index merge、index lookup、index read 收成 root task；index lookup 的 `finishIndexPlan`；Limit / TopN 下推到 index merge；table plan 中有 join（TiFlash）；`enforceProperty` 的 MPP 交换。（其中 index reader / index lookup / index merge、Limit/TopN 下推及带虚拟生成列的 TableScan 收成 root task 已在后续 D10.2 / D10.7 / D10.1 S1 中落地，见 §5 第 1 条；剩余 6 处纯 TiFlash/MPP 边界桩已在 D10.1 S2 关块收口时全部归类到 `DEF.MPP`。）
 
 ## 5. 与 Go 的已知差异
 
