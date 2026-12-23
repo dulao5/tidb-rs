@@ -150,8 +150,10 @@ async fn temp_table_global_and_single_point_alloc_semantics() {
         100
     );
 
-    // AUTO_ID_CACHE = 1 on v5 table uses SinglePointAlloc for AutoIncrementType (blocked-by:D06.2)
-    // while keeping StoreAllocator on RowIDAllocType.
+    // AUTO_ID_CACHE = 1 on v5 table uses SinglePointAlloc for AutoIncrementType while keeping
+    // StoreAllocator on RowIDAllocType. Without an attached ClientDiscover, NextGlobalAutoID
+    // fails cleanly (no blocked-by:D06.2 stub); with a ClientDiscover, it peeks N = 0 and returns
+    // max + 1.
     let mut cache1_tbl = tbl;
     cache1_tbl.temp_table_type = tidb_model::TempTableNone;
     cache1_tbl.pk_is_handle = false;
@@ -175,7 +177,162 @@ async fn temp_table_global_and_single_point_alloc_semantics() {
         .await
         .unwrap_err();
     assert!(
-        err.to_string().contains("blocked-by:D06.2"),
+        err.to_string()
+            .contains("autoid service client is not configured"),
         "unexpected error: {err}"
+    );
+    assert!(
+        !err.to_string().contains("blocked-by:"),
+        "D06.2 stub must be gone: {err}"
+    );
+
+    // With a ClientDiscover attached via Requirement::auto_id_client(), SinglePointAlloc peeks
+    // N = 0 from the leader and returns max + 1.
+    struct StaticDiscover(&'static str);
+    impl tidb_infoschema::autoid::AutoIDLeaderDiscover for StaticDiscover {
+        fn get_first_create<'a>(
+            &'a self,
+            _key: &'a str,
+            _timeout: std::time::Duration,
+        ) -> futures::future::BoxFuture<'a, Result<Option<String>, tidb_base::Error>> {
+            let addr = self.0.to_owned();
+            Box::pin(async move { Ok(Some(addr)) })
+        }
+    }
+    struct StaticClient(i64);
+    impl tidb_infoschema::autoid::AutoIDRpcClient for StaticClient {
+        fn alloc_auto_id<'a>(
+            &'a self,
+            req: tidb_infoschema::autoid::AutoIDRequest,
+            _timeout: std::time::Duration,
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<
+                tidb_infoschema::autoid::AutoIDResponse,
+                tidb_infoschema::autoid::AutoIDRpcError,
+            >,
+        > {
+            assert_eq!(req.n, 0);
+            assert_eq!(req.db_id, 1);
+            assert_eq!(req.tbl_id, 77);
+            let max = self.0;
+            Box::pin(async move {
+                Ok(tidb_infoschema::autoid::AutoIDResponse {
+                    min: max,
+                    max,
+                    errmsg: Vec::new(),
+                })
+            })
+        }
+    }
+    struct StaticDialer(i64);
+    impl tidb_infoschema::autoid::AutoIDRpcDialer for StaticDialer {
+        fn dial(
+            &self,
+            _addr: &str,
+        ) -> Result<Arc<dyn tidb_infoschema::autoid::AutoIDRpcClient>, tidb_base::Error> {
+            Ok(Arc::new(StaticClient(self.0)))
+        }
+    }
+    struct AutoIDReq {
+        inner: Arc<dyn Requirement>,
+        cd: Arc<tidb_infoschema::autoid::ClientDiscover>,
+    }
+    impl Requirement for AutoIDReq {
+        fn store(&self) -> Arc<dyn tidb_kv::kv::Storage> {
+            self.inner.store()
+        }
+        fn auto_id_client(&self) -> Option<Arc<tidb_infoschema::autoid::ClientDiscover>> {
+            Some(Arc::clone(&self.cd))
+        }
+    }
+    let cd = Arc::new(tidb_infoschema::autoid::new_client_discover(
+        Arc::new(StaticDiscover("127.0.0.1:10080")),
+        Arc::new(StaticDialer(123)),
+    ));
+    let req_with_cd: Arc<dyn Requirement> = Arc::new(AutoIDReq {
+        inner: Arc::clone(&req),
+        cd,
+    });
+    let allocs_live = new_allocators_from_tbl_info(Some(&req_with_cd), 1, &cache1_tbl);
+    assert_eq!(
+        allocs_live
+            .get(AutoIncrementType)
+            .unwrap()
+            .next_global_auto_id()
+            .await
+            .unwrap(),
+        124
+    );
+}
+
+#[tokio::test]
+async fn apply_recover_schema_read_table_from_meta() {
+    use tidb_infoschema::builder::new_builder;
+    use tidb_infoschema::infoschema_v2::{Ctx, new_data, new_info_schema_v2};
+    use tidb_model::{ActionRecoverSchema, SchemaDiff};
+    use tidb_parser::model::CIStr;
+
+    let enc = structure::new_structure(Arc::new(MemSnap::from_pairs([])), b"m");
+    let db_id = 50_i64;
+    let db_json = br#"{"id":50,"db_name":{"O":"recovered_db","L":"recovered_db"},"state":5}"#;
+    let t1_json = br#"{"id":501,"name":{"O":"T1","L":"t1"},"state":5,"cols":[]}"#;
+    let t2_json = br#"{"id":502,"name":{"O":"T2","L":"t2"},"state":5,"cols":[]}"#;
+
+    let mut pairs = BTreeMap::new();
+    pairs.insert(
+        enc.encode_hash_data_key(b"DBs", &meta::db_key_of(db_id)),
+        db_json.to_vec(),
+    );
+    pairs.insert(
+        enc.encode_hash_data_key(&meta::db_key_of(db_id), b"Table:501"),
+        t1_json.to_vec(),
+    );
+    pairs.insert(
+        enc.encode_hash_data_key(&meta::db_key_of(db_id), b"Table:502"),
+        t2_json.to_vec(),
+    );
+    let mem_snap = Arc::new(MemSnap::from_pairs(pairs));
+    let store = Arc::new(MvccStore::default());
+    store.states.write().push((100, Arc::clone(&mem_snap)));
+    let req: Arc<dyn Requirement> = Arc::new(Req(store));
+
+    let data = new_data();
+    let base_is = new_info_schema_v2(Some(Arc::clone(&req)), None, Arc::clone(&data));
+    let mut b = new_builder(Some(Arc::clone(&req)), None, data);
+    b.init_with_old_info_schema(&base_is).unwrap();
+
+    let snap: Arc<dyn tidb_kv::kv::Snapshot> = mem_snap;
+    let m = meta::new_reader(snap);
+    let diff = SchemaDiff {
+        version: 2,
+        type_: ActionRecoverSchema,
+        schema_id: db_id,
+        read_table_from_meta: true,
+        ..Default::default()
+    };
+    let mut affected = b.apply_diff(&m, &diff).await.unwrap();
+    affected.sort();
+    assert_eq!(affected, vec![501, 502]);
+
+    let is = b.build(u64::MAX).await;
+    assert!(is.schema_by_id(db_id).is_some());
+    assert!(
+        is.table_by_name(
+            Ctx::background(),
+            &CIStr::new("recovered_db"),
+            &CIStr::new("t1")
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        is.table_by_name(
+            Ctx::background(),
+            &CIStr::new("recovered_db"),
+            &CIStr::new("t2")
+        )
+        .await
+        .is_ok()
     );
 }

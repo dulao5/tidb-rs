@@ -40,9 +40,10 @@ use tidb_base::incompatible_metadata::{
 use tidb_base::terror;
 use tidb_kv::kv::PriorityHigh;
 use tidb_kv::option::{Priority, TiKVClientReadTimeout};
-use tidb_kv::version::new_version;
+use tidb_kv::version::{MaxVersion, new_version};
 use tidb_model::{
-    DBInfo, FKVersion1, PartitionDefinition, ReferredFKInfo, SchemaDiff, TableInfo, TableNameInfo,
+    AffectedOption, DBInfo, FKVersion1, PartitionDefinition, ReferredFKInfo, SchemaDiff, TableInfo,
+    TableNameInfo,
 };
 use tidb_parser::model::CIStr;
 
@@ -3189,8 +3190,6 @@ pub(crate) async fn apply_drop_schema(b: &mut Builder, diff: &SchemaDiff) -> Vec
     b.apply_drop_schema_v2(diff).await
 }
 
-/// `ReadTableFromMeta` (BR's recover schema) lists the tables with
-/// `meta.ListSimpleTables`, which is D06.2 part 2.
 // go: applyRecoverSchema L1
 pub(crate) async fn apply_recover_schema(
     b: &mut Builder,
@@ -3199,10 +3198,26 @@ pub(crate) async fn apply_recover_schema(
 ) -> Result<Vec<i64>, Error> {
     if diff.read_table_from_meta {
         // recover tables under the database and set them to diff.AffectedOpts
-        // glue: stub, blocked-by:D06.2 (part 2: Mutator.ListSimpleTables)
-        return Err(tidb_base::errors::new(
-            "infoschema: recover schema with ReadTableFromMeta is not supported yet (blocked-by:D06.2 part 2, Mutator.ListSimpleTables)",
-        ));
+        let tables = if let Some(store) = &b.store {
+            let s = store.get_snapshot(MaxVersion);
+            let recover_meta = meta::new_reader(s);
+            recover_meta.list_simple_tables(diff.schema_id).await?
+        } else {
+            m.list_simple_tables(diff.schema_id).await?
+        };
+        let mut local_diff = diff.clone();
+        local_diff.affected_opts = Some(
+            tables
+                .into_iter()
+                .map(|t| AffectedOption {
+                    schema_id: diff.schema_id,
+                    old_schema_id: diff.schema_id,
+                    table_id: t.id,
+                    old_table_id: t.id,
+                })
+                .collect(),
+        );
+        return b.apply_recover_schema_v2(m, &local_diff).await;
     }
 
     b.apply_recover_schema_v2(m, diff).await

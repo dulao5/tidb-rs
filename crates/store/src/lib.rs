@@ -6,6 +6,7 @@
 //! util file `pkg/util/paging` it needs. The TiKV client is the client-rust fork (ADR 0008),
 //! reached through the [`driver::tikv`] and [`copr::tikv`] boundaries.
 
+pub mod autoid_client;
 pub mod bind_info;
 pub mod cached_table;
 pub mod copr;
