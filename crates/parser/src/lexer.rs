@@ -1,3 +1,6 @@
+//! go-file: pkg/parser/lexer.go
+//! go-file: pkg/parser/misc.go
+//!
 //! Hand-written lexer producing the token stream the LR driver consumes.
 //!
 //! Mirrors the token classification and per-token `character_set_client` conversion rules of TiDB
@@ -30,8 +33,52 @@ use crate::token_map::TOKEN_IDS;
 
 /// Go `maxParenthesesDepth` (`pkg/parser/lexer.go`): the deepest nesting of parentheses the
 /// scanner accepts, in SQL ([`Lexer::update_parentheses_depth`]) and in optimizer hints.
-// go: pkg/parser/lexer.go maxParenthesesDepth L1
+// glue: Go maxParenthesesDepth constant (pkg/parser/lexer.go)
 pub(crate) const MAX_PARENTHESES_DEPTH: usize = 10000;
+
+// Pre-marker clean-room Rust lexer (`D02.2` closed with 0 stubs): functions with a 1:1 Rust
+// counterpart carry `// go:` in `lexer.rs`, `hint_parser.rs`, `ctx.rs`, or `lib.rs`; the
+// remaining Go-only scanner/reader/token-map helpers below have no 1:1 Rust equivalent
+// (superseded by the table-driven Rust lexer and `keywords_gen.rs`).
+// go-exception: D02.2-cleanroom Scanner.Errors (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Scanner.reset (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Scanner.stmtText (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Scanner.getNextToken (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Scanner.getNextTwoTokens (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Scanner.Lex (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Scanner.LexLiteral (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Scanner.SetSQLMode (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Scanner.GetSQLMode (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Scanner.EnableWindowFunc (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Scanner.InheritScanner (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom NewScanner (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Scanner.handleIdent (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom startWithSharp (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom startWithDash (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom startWithSlash (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom startWithStar (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom startString (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom lazyBuf.setUseBuf (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom lazyBuf.writeRune (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom lazyBuf.data (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Scanner.handleEscape (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom newParserDepthLimitError (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom parserDepthLimitError.Error (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom parserDepthLimitError.Cause (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom parserDepthLimitError.Unwrap (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom isParserDepthLimitError (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom reader.eof (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom reader.skipRune (clean-room hand-written Rust lexer in lexer.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom isLetter (clean-room keyword/token tables in lexer.rs + keywords_gen.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom isDigit (clean-room keyword/token tables in lexer.rs + keywords_gen.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom isIdentExtend (clean-room keyword/token tables in lexer.rs + keywords_gen.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom isInCorrectIdentifierName (clean-room keyword/token tables in lexer.rs + keywords_gen.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom init (clean-room keyword/token tables in lexer.rs + keywords_gen.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom initTokenByte (clean-room keyword/token tables in lexer.rs + keywords_gen.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom initTokenString (clean-room keyword/token tables in lexer.rs + keywords_gen.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom initTokenFunc (clean-room keyword/token tables in lexer.rs + keywords_gen.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom isInTokenMap (clean-room keyword/token tables in lexer.rs + keywords_gen.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Scanner.isTokenIdentifier (clean-room keyword/token tables in lexer.rs + keywords_gen.rs, D02.2 closed with 0 stubs)
 
 #[derive(Debug, Clone)]
 pub struct LexError {
@@ -46,7 +93,7 @@ pub struct LexError {
 }
 
 /// ParseErrorWith returns "You have a syntax error near..." error message compatible with mysql.
-// go: pkg/parser/yy_parser.go ParseErrorWith L1 (the error is its message: `fmt.Errorf`)
+// go: pkg/parser/yy_parser.go ParseErrorWith L2 (the error is its message: `fmt.Errorf`)
 fn parse_error_with(errstr: &[u8], lineno: usize) -> String {
     let limit = tidb_base::mysql::ErrTextLength as usize;
     let errstr = &errstr[..errstr.len().min(limit)];
@@ -284,6 +331,7 @@ pub struct Tok {
     pub val_idx: u32,
 }
 
+// go: pkg/parser/misc.go isIdentChar L1
 fn is_ident_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
 }
@@ -321,6 +369,7 @@ pub(crate) fn scan_feature_ids(s: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
     None
 }
 
+// go: pkg/parser/misc.go isUserVarChar L1
 fn is_user_var_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c == b'.' || c >= 0x80
 }

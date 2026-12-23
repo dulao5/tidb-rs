@@ -7,6 +7,17 @@
 //!   cascades-only `Hash64`/`Equals` (EXC.B).
 //! - `intest.AssertNoError`/`AssertNotNil` are `debug_assert!`s.
 
+// go-exception: EXC.B Constant.Hash64 (cascades base.HashEquals only, D08.1 spec §4)
+// go-exception: EXC.B Constant.Equals (cascades base.HashEquals only, D08.1 spec §4)
+// go-exception: M-EVAL Constant.VecEvalInt (RPN driver fills constant column directly, N4 §3.3)
+// go-exception: M-EVAL Constant.VecEvalReal (RPN driver fills constant column directly, N4 §3.3)
+// go-exception: M-EVAL Constant.VecEvalString (RPN driver fills constant column directly, N4 §3.3)
+// go-exception: M-EVAL Constant.VecEvalDecimal (RPN driver fills constant column directly, N4 §3.3)
+// go-exception: M-EVAL Constant.VecEvalTime (RPN driver fills constant column directly, N4 §3.3)
+// go-exception: M-EVAL Constant.VecEvalDuration (RPN driver fills constant column directly, N4 §3.3)
+// go-exception: M-EVAL Constant.VecEvalJSON (RPN driver fills constant column directly, N4 §3.3)
+// go-exception: M-EVAL Constant.VecEvalVectorFloat32 (RPN driver fills constant column directly, N4 §3.3)
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};

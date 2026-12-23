@@ -47,6 +47,7 @@ pub struct Encoder {
 struct GbkEncoder;
 
 /// NewCustomGBKEncoder return a custom GBK encoding.
+// go: pkg/parser/charset/encoding_gbk.go init L2 (M-SELF: Encoding enum dispatch replaces Go init() self-pointer wiring)
 // go: pkg/parser/charset/encoding_gbk.go NewCustomGBKEncoder L1
 pub fn new_custom_gbk_encoder() -> Encoder {
     custom_gbk_new_encoder()

@@ -16,6 +16,9 @@
 
 #![allow(non_upper_case_globals)]
 
+// go-exception: EXC.B ScalarFunction.Hash64 (cascades base.HashEquals only, D08.1 spec §4)
+// go-exception: EXC.B ScalarFunction.Equals (cascades base.HashEquals only, D08.1 spec §4)
+
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
