@@ -18,6 +18,7 @@ pub mod index_lookup_hash_join;
 pub mod index_lookup_hash_join_core;
 pub mod index_lookup_join;
 pub mod index_lookup_join_core;
+pub mod index_lookup_merge_join;
 pub mod joiner;
 pub mod merge_join;
 pub mod merge_join_core;
