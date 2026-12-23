@@ -39,7 +39,7 @@
   - `src/transaction/transaction.rs:1565,2118` 已透传 `resource_group_name` 到 `Context.resource_control_context`；`src/util/exec_details.rs:217` 已有 `extract_exec_details_v2`。
 - **缺失**：
   - `TransactionOptions` / `Snapshot` / `Coprocessor` 请求尚未透传 `override_priority: u64`（`COOLDOWN` 设 `1` 与组优先级覆盖必需）与 `penalty: Option<Consumption>`。
-  - 尚未封装 PD RU 系数加载（从 PD etcd `controllerConfigPath` 加载，默认值兜底）、`KVCalculator`（`OnRequestWait` / `OnResponseWait` 计算 `RRU` 并更新 `RUDetails`）以及客户端侧组优先级覆盖（`OverridePriority = group.priority`）。
+  - 尚未封装 PD RU 系数加载与监听热更新（PD etcd `resource_group/controller`，默认值兜底）、`KVCalculator`（`OnRequestWait` / `OnResponseWait` 计算 `RRU` 并更新 `RUDetails`）以及客户端侧组优先级覆盖（`OverridePriority = group.priority`）。
   - 尚未封装 PD `AcquireTokenBuckets` 双向流令牌桶限速与等待队列（最长 30s）及跨节点 `penalty` 上报。
 
 ### 2.3 当前缺失的用户可见能力
@@ -98,7 +98,7 @@
 | `pkg/resourcegroup/runaway/manager.go` | 21 | 内存 TTL `watchList`（上限 10,000）、`activeGroup` 无锁计数、`RunawayWatchSyncLoop`、`UpdateNewAndDoneWatch`、`examineWatchList`、`AddWatch`/`removeWatch`；其中 `RunawayRecordFlushLoop` 及 3 个 flush channel 依赖 **决策 D1** |
 | `pkg/resourcegroup/runaway/flusher.go` | 5 | `batchFlusher` 批量刷表（写 `mysql.tidb_runaway_*`，依赖 **决策 D1**） |
 | `pkg/resourcegroup/runaway/record.go` | 16 | **4 个**读侧 `QuarantineRecord` 辅助（`GetActionString` / `GetExceedCause` / `getRecordKey` / `getSwitchGroupName`）+ **1 个**读侧同步器辅助（`ExecRCRestrictedSQL`，L383，由直接 tablecodec 扫描替代，归 `X`）+ **11 个**写侧 SQL / DDL / GC 函数（`AddRunawayWatch`、`RemoveRunawayWatch`、`deleteExpiredRows`、`genDeletionStmt`、`genInsertionDoneStmt`、`genInsertionStmt`、`genBatchDeleteWatchByIDStmt`、`genBatchInsertWatchStmt`、`genRunawayQueriesStmt`、`handleRunawayWatchDone`、`writeInsert`，依赖 **决策 D1**） |
-| **合计** | **81** | 写侧函数按 **决策 D1** 分类：<br>• **D1-C（推荐）**：保留 `flusher.go`（5）+ `RunawayRecordFlushLoop`/`runawayRecordChan` + `genRunawayQueriesStmt`/`writeInsert`（写 `tidb_runaway_queries`）收敛；`watch`/`watch_done` 写表、手动 DDL、7 天 GC（`record.go` 9 个写表 + `ExecRCRestrictedSQL` 1 个读表辅助 + `manager.go` 2 个 watch flush channel）归 `X`。<br>• **D1-A**：`flusher.go` 5 + `record.go` 12（11 写侧 + 1 读表辅助 `ExecRCRestrictedSQL`）+ `manager.go` flush 相关 4 归 `X`，读侧核心 **60 个** 全部收敛。<br>• **D1-B**：仅手动 DDL（`AddRunawayWatch`、`RemoveRunawayWatch`）与 `ExecRCRestrictedSQL` 归 `X`，其余 78 个全部收敛。 |
+| **合计** | **81** | 写侧函数按 **决策 D1** 分类：<br>• **D1-A（推荐）**：`flusher.go` 5 + `record.go` 12（11 写侧 + 1 读表辅助 `ExecRCRestrictedSQL`）+ `manager.go` flush 相关 4 归 `X`，读侧核心 **60 个** 全部收敛。<br>• **D1-C**：保留 `flusher.go`（5）+ `RunawayRecordFlushLoop`/`runawayRecordChan` + `genRunawayQueriesStmt`/`writeInsert`（写 `tidb_runaway_queries`）收敛；`watch`/`watch_done` 写表、手动 DDL、7 天 GC（`record.go` 9 个写表 + `ExecRCRestrictedSQL` 1 个读表辅助 + `manager.go` 2 个 watch flush channel）归 `X`。<br>• **D1-B**：仅手动 DDL（`AddRunawayWatch`、`RemoveRunawayWatch`）与 `ExecRCRestrictedSQL` 归 `X`，其余 78 个全部收敛。 |
 
 > **边界 stub 盘点**：全库仅 1 个 `D15.2` stub —— `crates/planner/src/optimize.rs::optimize_stmt_on_success`（`RESOURCE_GROUP` hint），将在 Slice S1 彻底清除；另 `observe` / `store` / `executor` 中遗留的 `N10` 边界（`stmtsummary/reader.rs`、`adapter_slow_log.rs`、`distsql/request_builder.rs`）随 S1/S2 一并按 D2 决议清理。
 
@@ -118,9 +118,9 @@
 
 | 选项 | 方案说明 | 优点 | 缺点 / 代价 |
 |---|---|---|---|
-| **D1-C（推荐）** | **只追加写 `mysql.tidb_runaway_queries`，其余保持只读**：`tidb-rs` 通过 30s 批量刷盘追加写 `mysql.tidb_runaway_queries`（参考 `D13.2` direct-KV 写模式，仅追加无删除/更新），让 DBA 能统一在 `mysql.tidb_runaway_queries` 查到 `tidb-rs` 触发的 runaway 历史；`mysql.tidb_runaway_watch` / `tidb_runaway_watch_done` 仍保持 1s 只读增量同步；自动 `WATCH` 隔离仅写入本节点内存 TTL 缓存；7 天历史 GC 与 watch 过期清理留给集群内 Go TiDB 节点。 | DBA 在混合集群中可直接通过 `mysql.tidb_runaway_queries` 看到所有节点的 runaway 审计历史；写面极窄（仅单表纯追加 `INSERT`，无并发 `DELETE`/GC/事务性搬迁冲突）。 | 1. 需对 `mysql.tidb_runaway_queries` 开放窄范围 direct-KV 追加写（依赖 `tidb_runaway_queries` schema 校验，不满足时降级告警不阻塞读路径）；<br>2. 因 `INFORMATION_SCHEMA.RUNAWAY_WATCHES` 在 S2 改为读内存列表（对齐 Go），本节点自动发现的 `WATCH` 记录仅出现在该 `tidb-rs` 节点且 `ID` 恒为 `0`，Go 节点看不到（跨节点隔离需由 Go TiDB 发现或执行 `QUERY WATCH ADD`）；<br>3. 若集群中完全没有 Go TiDB 节点，需外部/后续处理 `tidb_runaway_queries` 7 天过期清理。 |
-| **D1-A** | **严格只读，零系统表写入**：仅 1s 只读增量同步 `mysql.tidb_runaway_watch` / `tidb_runaway_watch_done`；检测与动作（`KILL`/`COOLDOWN`/`SWITCH_GROUP`/`DRYRUN`）、Prometheus 指标、告警日志与 Go 一致；自动 `WATCH` 仅写本节点内存 TTL；写表/GC 函数全部归 `X` 并写入 `docs/compatibility.md`。 | 恪守只读节点零 KV 写入不变量；无任何后台写事务或表 schema 演进耦合，实现最简。 | 1. 仅在 `tidb-rs` 节点触发的 runaway 查询不写入 `mysql.tidb_runaway_queries`（仅见于本节点日志与 Prometheus）；<br>2. 本节点自动发现的 `WATCH` 记录仅出现在该 `tidb-rs` 节点的 `INFORMATION_SCHEMA.RUNAWAY_WATCHES` 且 `ID` 恒为 `0`，Go 节点看不到。 |
-| **D1-B** | **三张系统表全量 direct-KV 持久化**：为 `mysql.tidb_runaway_queries` / `tidb_runaway_watch` / `tidb_runaway_watch_done` 全部实现 direct-KV 写引擎与后台 flush/GC 循环（`QUERY WATCH ADD/REMOVE` DDL 仍保持 `X`）。 | 混合集群中历史表与自动 `WATCH` 100% 跨节点一致。 | 需实现自增 ID 分配、并发去重、事务性 watch->done 搬迁与并发 GC 协调，工程与运维复杂度最高。 |
+| **D1-A（推荐）** | **严格只读，零系统表写入**：仅 1s 只读增量同步 `mysql.tidb_runaway_watch` / `tidb_runaway_watch_done`；检测与动作（`KILL`/`COOLDOWN`/`SWITCH_GROUP`/`DRYRUN`）、Prometheus 指标、告警日志与 Go 一致；自动 `WATCH` 仅写本节点内存 TTL；写表/GC 函数全部归 `X` 并写入 `docs/compatibility.md`。 | 恪守只读节点零 KV 写入不变量；无自增 `_tidb_rowid` 分配、二级索引写入、后台写事务或表 schema 演进耦合，实现最简且零写冲突风险。 | 1. 仅在 `tidb-rs` 节点触发的 runaway 查询不写入 `mysql.tidb_runaway_queries`（仅见于本节点日志与 Prometheus）；<br>2. 本节点自动发现的 `WATCH` 记录仅出现在该 `tidb-rs` 节点的 `INFORMATION_SCHEMA.RUNAWAY_WATCHES` 且 `ID` 恒为 `0`，Go 节点看不到。 |
+| **D1-C** | **只追加写 `mysql.tidb_runaway_queries`，其余保持只读**：`tidb-rs` 通过 30s 批量刷盘追加写 `mysql.tidb_runaway_queries`，让 DBA 能统一查到 `tidb-rs` 触发的 runaway 历史；`mysql.tidb_runaway_watch` / `tidb_runaway_watch_done` 仍保持 1s 只读增量同步；自动 `WATCH` 隔离仅写入本节点内存 TTL 缓存；7 天历史 GC 与 watch 过期清理留给集群内 Go TiDB 节点。 | DBA 在混合集群中可直接通过 `mysql.tidb_runaway_queries` 看到所有节点的 runaway 审计历史；不写 `watch`/`watch_done` 也无 GC 删表逻辑。 | 1. **实际写入代价并不轻**：`mysql.tidb_runaway_queries` 无显式主键，且有**两个二级索引（其中一个是前缀索引）**——每写一行须从表自增 ID 元数据键与 Go 节点协同分配隐式 `_tidb_rowid`，同时写 1 个记录键 + 2 个二级索引键（含前缀截断编码），且每批 flush 须像 Go 一样按记录去重合并并累计 `repeats`；<br>2. 打破只读节点零 KV 写入原则，依赖 `tidb_runaway_queries` schema 校验与共享自增 ID 事务；<br>3. 因 `INFORMATION_SCHEMA.RUNAWAY_WATCHES` 在 S2 改为读内存列表（对齐 Go），本节点自动发现的 `WATCH` 记录仅出现在该 `tidb-rs` 节点且 `ID` 恒为 `0`，Go 节点看不到；<br>4. 若集群中完全没有 Go TiDB 节点，需外部/后续处理 7 天过期清理。 |
+| **D1-B** | **三张系统表全量 direct-KV 持久化**：为 `mysql.tidb_runaway_queries` / `tidb_runaway_watch` / `tidb_runaway_watch_done` 全部实现 direct-KV 写引擎与后台 flush/GC 循环（`QUERY WATCH ADD/REMOVE` DDL 仍保持 `X`）。 | 混合集群中历史表与自动 `WATCH` 100% 跨节点一致。 | 除 D1-C 全部代价外，还需为三表实现自增 ID 分配、并发去重、事务性 watch->done 搬迁与并发 GC 协调，工程与运维复杂度最高。 |
 
 ---
 
@@ -128,7 +128,7 @@
 
 **背景（源码核验）**：
 - 在 Go TiDB v8.5.8 中，`RUDetails`（`RRU` / `WRU` / `RUWaitDuration`）、客户端组优先级覆盖与 `penalty` **完全由 PD 资源组控制器拦截器产出**（`client-go/internal/client/client_interceptor.go:46-85` 的 `OnRequestWait` / `OnResponseWait` -> `ruDetails.Update(...)`，在 `pkg/domain/runaway.go:50` 通过 `tikv.SetResourceControlInterceptor(control)` 挂载）。若未安装该拦截器，语句的 `RUDetails` 恒为 0。
-- **RU 系数并非硬编码常量**：控制器启动时从 PD 加载集群级 RU 配置（`pd/client/resource_group/controller/controller.go:205` `loadServerConfig` 读取 `controllerConfigPath`），仅当 PD 未存储配置时才回退至 `DefaultConfig()`：
+- **RU 系数并非硬编码常量**：控制器启动时从 PD 加载集群级 RU 配置（`pd/client/resource_group/controller/controller.go:205` `loadServerConfig` 读取配置键 `resource_group/controller`，并监听该键变更以热更新），仅当 PD 未存储配置时才回退至 `DefaultConfig()`：
   - `ReadBaseCost = 1/8 = 0.125`
   - `ReadPerBatchBaseCost = 1/2 = 0.5`（乘以 `defaultAvgBatchProportion = 0.7`，单次读 RPC 基础成本 `0.125 + 0.5 * 0.7 = 0.475`）
   - `ReadCostPerByte = 1 / (64 * 1024)`（1 RU = 64 KiB 读字节，优先取 `ScanDetailV2.processed_versions_size`，缺失时回退响应字节数）
@@ -139,7 +139,7 @@
 
 | 选项 | 方案说明 | 优点 | 缺点 / 代价 |
 |---|---|---|---|
-| **D2-A（推荐）** | **本块移植 RU 计算器 + PD 系数加载 + 客户端组优先级覆盖，仅推迟令牌桶限速**：在 `client-rust` / `tidb-rs` 实现 PD `controllerConfigPath` 系数加载（默认兜底）、`KVCalculator` 读侧 RRU 精确计算（写入 `RUDetails`、语句摘要、慢查询与 Runaway `RequestUnit` 阈值）以及 `ResourceControlContext.override_priority`（常规填组优先级、`COOLDOWN` 填 `1`）；仅推迟 `AcquireTokenBuckets` 双向流令牌桶等待与 `penalty` 上报（`RU_WAIT_DURATION` / `AVG_QUEUED_RC_TIME` / `MAX_QUEUED_RC_TIME` 恒为 0，在 `docs/compatibility.md` 记录并单开追踪 issue）。 | 语句摘要 RU 列、慢查询 `Request_unit_read`、`EXPLAIN ANALYZE` RU 统计、Runaway `RU` 阈值及 TiKV 优先级下推全部与 Go v8.5.8 精确一致；同时避开高复杂度的异步令牌桶流控状态机，交付风险可控。 | 客户端侧不在发往 TiKV 前主动 sleep 限速（超额突发流量依赖 TiKV 侧调度与 Runaway 阈值保护）；`RU_WAIT_DURATION` 与 `penalty` 暂为 0。 |
+| **D2-A（推荐）** | **本块移植 RU 计算器 + PD 系数加载（含热更新）+ 客户端组优先级覆盖，仅推迟令牌桶限速**：在 `client-rust` / `tidb-rs` 实现 PD `resource_group/controller` 系数加载与监听热更新（默认兜底）、`KVCalculator` 读侧 RRU 精确计算（写入 `RUDetails`、语句摘要、慢查询与 Runaway `RequestUnit` 阈值）以及 `ResourceControlContext.override_priority`（常规填组优先级、`COOLDOWN` 填 `1`）；仅推迟 `AcquireTokenBuckets` 双向流令牌桶等待与 `penalty` 上报（`RU_WAIT_DURATION` / `AVG_QUEUED_RC_TIME` / `MAX_QUEUED_RC_TIME` 恒为 0，在 `docs/compatibility.md` 记录并单开追踪 issue）。 | 语句摘要 RU 列、慢查询 `Request_unit_read`、`EXPLAIN ANALYZE` RU 统计、Runaway `RU` 阈值及 TiKV 优先级下推全部与 Go v8.5.8 精确一致；同时避开高复杂度的异步令牌桶流控状态机，交付风险可控。 | 客户端侧不在发往 TiKV 前主动 sleep 限速（超额突发流量依赖 TiKV 侧调度与 Runaway 阈值保护）；`RU_WAIT_DURATION` 与 `penalty` 暂为 0。 |
 | **D2-B** | **全部推迟控制器/计算器，RU 列保持为 0**：仅在 `client-rust` 透传 `COOLDOWN` 的 `override_priority = 1`；常规请求发送 `override_priority = 0`（由 TiKV 侧自行解析组优先级，需记入 `docs/compatibility.md`）；语句摘要/慢查询 RU 列保持为 0（解除或保留 `N10` 边界），Runaway `RU` 阈值不生效（仅 `EXEC_ELAPSED` 与 `PROCESSED_KEYS` 生效）。 | 改动最小、周期最短。 | 慢查询与语句摘要 RU 列恒为 0，且集群配置的 Runaway `RU` 阈值在 `tidb-rs` 上无法触发。 |
 | **D2-C** | **本块全量交付（含 PD `AcquireTokenBuckets` 双向流令牌桶限速与 `penalty` 上报）**：在 `D2-A` 基础上同步在 `client-rust` 完成 `AcquireTokenBuckets` 流控控制器、本地令牌桶等待（最长 30s）与 `penalty` 上报并接入 `Domain.initResourceGroupsController` 后关块。 | 单块端到端 100% 完整，无客户端限速缺口。 | `D15.2` 周期明显拉长（需跨仓设计与压测异步 gRPC 双向流状态机）。 |
 
@@ -182,7 +182,7 @@
 1. **`StmtRUSummary`（`D14.2` 移交项，无条件在 S1 交付）**：
    - 按 `pkg/util/stmtsummary/statement_summary.go:999-1058` 在 `crates/observe/src/stmtsummary/` 补齐 `avgSumFloat`、`StmtRUSummary.Add`、`StmtRUSummary.Merge`（同时清理 `tidb-rs-tracker/govec/domains/explain_stmtsummary.go` 中 3 条 `"owned by D15.2"` 豁免并勾选 `specs/D15.2-resource-control/tasks.md`）。
 2. **RU 系数加载与 `KVCalculator`（按 D2 决议落地，D2-A 推荐）**：
-   - **PD 系数加载**：启动及定期刷新时从 PD etcd 读取 `controllerConfigPath`（`/resource_group/controller/config`）解析 `RequestUnitConfig`（`read-base-cost`、`read-per-batch-base-cost`、`read-cost-per-byte`、`read-cpu-ms-cost`），PD 无配置时回退 `DefaultRequestUnitConfig()`：
+   - **PD 系数加载与热更新**：启动时从 PD etcd 读取 `resource_group/controller` 并监听热更新，解析 `RequestUnitConfig`（`read-base-cost`、`read-per-batch-base-cost`、`read-cost-per-byte`、`read-cpu-ms-cost`），PD 无配置时回退 `DefaultRequestUnitConfig()`：
      - `ReadBaseCost = 1.0 / 8.0`（`0.125`）
      - `ReadPerBatchBaseCost = 1.0 / 2.0`（`0.5`），`defaultAvgBatchProportion = 0.7`
      - `ReadCostPerByte = 1.0 / (64.0 * 1024.0)`（1 RU = 64 KiB）
@@ -237,7 +237,7 @@
 #### 5.4.3 `D1-C` `mysql.tidb_runaway_queries` 追加写（若采用 D1-C）
 
 - 复用 `D13.2` 验证过的 direct-KV 写事务模式：启动前校验 `mysql.tidb_runaway_queries` 表结构（列集/类型不匹配时仅告警并降级为不写表，绝不阻塞读路径或拒绝节点）。
-- 30s 定时或达到 `flushThreshold` 批量 `INSERT`（编码行键值与二级索引，如存在），纯追加无 `DELETE`/`UPDATE`，7 天历史 GC 留给集群内 Go TiDB 节点。
+- 30s 定时或达到 `flushThreshold` 批量 `INSERT`：先按记录去重合并并累计 `repeats`，再从该表自增 ID 元数据键（与集群 Go 节点共享）分配隐式 `_tidb_rowid`，同时写入行记录键与 2 个二级索引键（含前缀索引截断编码），纯追加无 `DELETE`/`UPDATE`，7 天历史 GC 留给集群内 Go TiDB 节点。
 
 ---
 
@@ -247,7 +247,7 @@
 |---|---|---|---|
 | **S0（本 PR）** | `specs/D15.2-resource-control/spec.md`；确认 Owner 决策 **D1 / D2** | — | 评审通过 + D1/D2 拍板定案。 |
 | **S1** | `tidb_enable_resource_control` / `tidb_resource_control_strict_mode` 集群同步与默认值对齐；`ast::SetResourceGroupStmt` + `SimpleExec.executeSetResourceGroupName`；`RESOURCE_GROUP(...)` hint（清除唯一 `D15.2` stub）；`StmtRUSummary.{Add,Merge}` / `avgSumFloat`（收尾 `D14.2` 3 个移交项并清豁免）；`func_blocks.tsv` 重分类（`pkg/resourcemanager/*` 83 -> `X`，`executeSetResourceGroupName` `X -> D15.2`） | S0 | `SET RESOURCE GROUP` 与 `/*+ RESOURCE_GROUP(...) */` 实机对照 Go v8.5.8 0 diff（含 strict mode `1227`、禁用 `8250`、不存在组 `8249`、`CURRENT_RESOURCE_GROUP()`）；`D15.2` stub 清零（`1 -> 0`）；`D14.2` 3 个移交项勾选并清豁免。 |
-| **S2a（`client-rust`）** | 按 **D2**：<br>• 若 **D2-A**：透传 `override_priority`（常规填组优先级、`COOLDOWN` 填 `1`）、暴露 PD `controllerConfigPath` 读取与 KV/Cop 响应 `ExecDetailsV2` RU 计算挂点（`KVCalculator` + `AtomicRUDetails`）；<br>• 若 **D2-B**：仅透传 `override_priority`（`COOLDOWN` 填 `1`，常规填 `0`）；<br>• 若 **D2-C**：完整 PD `AcquireTokenBuckets` 双向流令牌桶控制器 + `penalty`。 | D2 | `client-rust` 单元测试与 CI 绿并合入。 |
+| **S2a（`client-rust`）** | 按 **D2**：<br>• 若 **D2-A**：透传 `override_priority`（常规填组优先级、`COOLDOWN` 填 `1`）、暴露 PD `resource_group/controller` 读取与监听热更新，以及 KV/Cop 响应 `ExecDetailsV2` RU 计算挂点（`KVCalculator` + `AtomicRUDetails`）；<br>• 若 **D2-B**：仅透传 `override_priority`（`COOLDOWN` 填 `1`，常规填 `0`）；<br>• 若 **D2-C**：完整 PD `AcquireTokenBuckets` 双向流令牌桶控制器 + `penalty`。 | D2 | `client-rust` 单元测试（D2-A/C 须含 `resource_group/controller` 系数热更新测试）与 CI 绿并合入。 |
 | **S2b（Runaway + RU 接线）** | 接入 S2a `client-rust`（若 D2-A/C：启用读侧 RRU 精确计算、PD 系数加载、组优先级覆盖，清理 `stmtsummary`/`slow_log` `N10` 边界）；实现 `RunawayManager` + 1s 只读增量同步器（严格遵守 §5.4.1 五条规则）+ `Checker` 全套执行期钩子 + `Domain` 接线；将 `INFORMATION_SCHEMA.RUNAWAY_WATCHES` 切换为 `RunawayManager` 内存列表；清理 `distsql/request_builder.rs` `N10` 边界。 | S1 + S2a | 混合集群实机对照 Go v8.5.8：配置资源组 runaway 规则与 `QUERY WATCH ADD/REMOVE`，在 `tidb-rs`（`--new-stack strict`）验证 `KILL`（`8253`/`8254`）、`COOLDOWN`（`override_priority = 1`）、`SWITCH_GROUP`、`DRYRUN`、同步器边界（空批/满批/首次跳过 `watch_done`/手动覆盖/ID 删除）及 `RUNAWAY_WATCHES` 与 RU 列（D2-A/C）0 diff。 |
 | **S3（条件，按 D1）** | • 若 **D1-C**：实现 `mysql.tidb_runaway_queries` 30s 批量 direct-KV 追加写，其余写侧函数标 `X`，补齐 `docs/compatibility.md` 后关块；<br>• 若 **D1-A**：跳过写表，写侧函数标 `X`、补齐 `docs/compatibility.md` 后随 S2b 关块；<br>• 若 **D1-B**：三张系统表全量 direct-KV 写入 + GC 后关块。 | S2b + D1 | 视 D1 决定（D1-C：实机触发 runaway 后在 Go 节点 `SELECT * FROM mysql.tidb_runaway_queries` 可见 `tidb-rs` 写入行，列格式与 Go 一致）；`converge.py --block D15.2` 全绿并关闭 `D15.2`。 |
 
