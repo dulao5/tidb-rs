@@ -102,7 +102,7 @@ pub(crate) async fn data_for_remote_profile(
                     status_addr,
                     Err(errors::new(format!(
                         "request {url} failed: {}",
-                        resp.status
+                        resp.status_text()
                     ))),
                 );
             }
@@ -496,6 +496,13 @@ mod tests {
                     status_address: "10.0.0.4:20180".to_owned(),
                     ..DiagStoreMeta::default()
                 },
+                // Non-200 HTTP response -> Go `resp.Status` warning ("404 Not Found").
+                DiagStoreMeta {
+                    id: 5,
+                    address: "10.0.0.5:20160".to_owned(),
+                    status_address: "10.0.0.5:20180".to_owned(),
+                    ..DiagStoreMeta::default()
+                },
             ],
             responses: HashMap::from([
                 (
@@ -528,6 +535,16 @@ mod tests {
                         body: b"\x1f\x8bnot-a-valid-gzip".to_vec(),
                     }),
                 ),
+                (
+                    (
+                        "10.0.0.5:20180".to_owned(),
+                        "/debug/pprof/profile?seconds=1".to_owned(),
+                    ),
+                    Ok(DiagHttpResponse {
+                        status: 404,
+                        body: b"404 page not found\n".to_vec(),
+                    }),
+                ),
             ]),
             seen_headers: Mutex::new(Vec::new()),
         };
@@ -555,19 +572,19 @@ mod tests {
 
         // Verify required headers were sent on every remote HTTP call.
         let seen = mock.seen_headers.lock().unwrap();
-        assert_eq!(seen.len(), 3);
+        assert_eq!(seen.len(), 4);
         for (_, _, hdrs) in seen.iter() {
             assert!(hdrs.contains(&("PD-Allow-follower-handle".to_owned(), "true".to_owned())));
             assert!(hdrs.contains(&("Content-Type".to_owned(), "application/protobuf".to_owned())));
         }
 
-        // Verify both warnings: missing status address + malformed profile.
+        // Verify all three warnings: missing status address + malformed profile + 404 Not Found.
         let warns: Vec<String> = sc
             .get_warnings()
             .into_iter()
             .map(|w| w.err.to_string())
             .collect();
-        assert_eq!(warns.len(), 2, "{warns:?}");
+        assert_eq!(warns.len(), 3, "{warns:?}");
         assert!(
             warns
                 .iter()
@@ -576,6 +593,12 @@ mod tests {
         );
         assert!(
             warns.iter().any(|w| w.contains("gzip decode failed")),
+            "{warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| {
+                w == "request http://10.0.0.5:20180/debug/pprof/profile?seconds=1 failed: 404 Not Found"
+            }),
             "{warns:?}"
         );
     }
