@@ -5,9 +5,11 @@
 
 pub mod cluster;
 pub mod cors;
+pub mod ddl_history;
 pub mod fence;
 pub mod optimize_trace;
 pub mod pprof_http;
+pub mod schema;
 pub mod settings;
 pub mod tikv_tool;
 pub mod upgrade;
@@ -68,10 +70,12 @@ pub struct HttpStatusContext {
     pub heap_profiler: Option<HeapProfilerFn>,
     /// Optional `max_procs` override for `/info` (defaults to `std::thread::available_parallelism`).
     pub max_procs_override: Option<usize>,
-    /// Underlying KV storage handle used by `Server.NewTikvHandlerTool` (D03.2 S2a+).
+    /// Underlying KV storage handle used by `Server.NewTikvHandlerTool` & status-port handlers (D03.2).
     pub storage: Option<Arc<dyn tidb_kv::kv::Storage>>,
-    /// Live `InfoSchemaV2` provider used by `Server.NewTikvHandlerTool` (D03.2 S2a+).
+    /// Live `InfoSchemaV2` provider used by `Server.NewTikvHandlerTool` & status-port handlers (D03.2).
     pub info_schema_fn: Option<crate::coprocessor::InfoSchemaProvider>,
+    /// Live `StatsHandle` used by `/schema_storage*` (D03.2 S1b+).
+    pub stats_handle: Option<Arc<tidb_statistics::handle::Handle>>,
 }
 
 impl HttpStatusContext {
@@ -160,6 +164,24 @@ async fn dispatch_inner(req: &HttpRequest<'_>, ctx: &HttpStatusContext) -> HttpR
         (_, "/info/all") => return cluster::new_all_server_info_handler().serve_http(ctx).await,
         (_, "/labels") => return cluster::LabelHandler.serve_http(req, ctx).await,
         (_, "/settings") => return settings::new_settings_handler().serve_http(req),
+        (_, "/schema") => {
+            return schema::new_schema_handler(ctx.info_schema_fn.clone())
+                .serve_http(None, None, req)
+                .await;
+        }
+        (_, "/schema_storage") => {
+            return schema::new_schema_storage_handler(
+                ctx.info_schema_fn.clone(),
+                ctx.stats_handle.clone(),
+            )
+            .serve_http(None, None)
+            .await;
+        }
+        (_, "/ddl/history") => {
+            return ddl_history::new_ddl_history_job_handler(ctx.storage.clone())
+                .serve_http(req)
+                .await;
+        }
         (_, "/debug/route") => {
             if let Some(cb) = ctx.route_trace.as_ref() {
                 return cb(req.query);
@@ -200,20 +222,59 @@ async fn dispatch_inner(req: &HttpRequest<'_>, ctx: &HttpStatusContext) -> HttpR
             .await;
     }
 
+    // Decode the request path once (matching Go `net/http` populating `r.URL.Path` before
+    // `gorilla/mux` routes against it). Non-clean decoded paths (e.g. `..%2F`) were already
+    // redirected in step 1 above.
+    let decoded_path = util::percent_decode_path_segment(path);
+
     // 3b. Parameterized routes in S2a: `/tables/{colID}/{colTp}/{colFlag}/{colLen}` (`ValueHandler`).
-    if let Some(rest) = path.strip_prefix("/tables/") {
+    if let Some(decoded) = decoded_path.as_deref()
+        && let Some(rest) = decoded.strip_prefix("/tables/")
+    {
         let parts: Vec<&str> = rest.split('/').collect();
         if parts.len() == 4 && parts.iter().all(|p| !p.is_empty()) {
-            let decoded: Option<Vec<String>> = parts
-                .iter()
-                .map(|p| util::percent_decode_path_segment(p))
-                .collect();
-            if let Some(segs) = decoded
-                && segs.iter().all(|s| !s.is_empty() && !s.contains('/'))
-            {
-                return value::handle_value(&segs[0], &segs[1], &segs[2], &segs[3], req.query);
-            }
+            return value::handle_value(parts[0], parts[1], parts[2], parts[3], req.query);
         }
+    }
+
+    // 3c. Parameterized routes in S1b (`/schema/{db}[/{table}]`, `/schema_storage/{db}[/{table}]`, `/db-table/{tableID}`).
+    if let Some(decoded) = decoded_path.as_deref()
+        && let Some(rest) = decoded.strip_prefix("/schema/")
+    {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if (parts.len() == 1 || parts.len() == 2) && parts.iter().all(|p| !p.is_empty()) {
+            let db = parts[0];
+            let tbl = parts.get(1).copied();
+            return schema::new_schema_handler(ctx.info_schema_fn.clone())
+                .serve_http(Some(db), tbl, req)
+                .await;
+        }
+    }
+
+    if let Some(decoded) = decoded_path.as_deref()
+        && let Some(rest) = decoded.strip_prefix("/schema_storage/")
+    {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if (parts.len() == 1 || parts.len() == 2) && parts.iter().all(|p| !p.is_empty()) {
+            let db = parts[0];
+            let tbl = parts.get(1).copied();
+            return schema::new_schema_storage_handler(
+                ctx.info_schema_fn.clone(),
+                ctx.stats_handle.clone(),
+            )
+            .serve_http(Some(db), tbl)
+            .await;
+        }
+    }
+
+    if let Some(decoded) = decoded_path.as_deref()
+        && let Some(tid) = decoded.strip_prefix("/db-table/")
+        && !tid.is_empty()
+        && !tid.contains('/')
+    {
+        return schema::new_db_table_handler(ctx.info_schema_fn.clone())
+            .serve_http(tid)
+            .await;
     }
 
     if let Some(subpath) = path.strip_prefix("/debug/pprof/") {
@@ -456,6 +517,7 @@ mod tests {
             max_procs_override: Some(8),
             storage: None,
             info_schema_fn: None,
+            stats_handle: None,
         }
     }
 

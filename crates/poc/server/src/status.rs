@@ -170,6 +170,7 @@ impl StatusInfo {
             max_procs_override: None,
             storage: self.coprocessor.as_ref().map(|c| c.store()),
             info_schema_fn: self.coprocessor.as_ref().map(|c| c.info_schema_provider()),
+            stats_handle: self.coprocessor.as_ref().and_then(|c| c.stats_handle()),
         }
     }
 }

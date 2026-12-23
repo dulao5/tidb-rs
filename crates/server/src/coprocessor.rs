@@ -144,6 +144,7 @@ pub struct CoprocessorServer {
     store: Arc<dyn Storage>,
     oracle: Arc<dyn Oracle>,
     instance_addr: Option<String>,
+    stats_handle: Option<Arc<tidb_statistics::handle::Handle>>,
 }
 
 impl CoprocessorServer {
@@ -167,7 +168,19 @@ impl CoprocessorServer {
             store,
             oracle,
             instance_addr,
+            stats_handle: None,
         }
+    }
+
+    /// Attaches the live [`tidb_statistics::handle::Handle`] used by status-port handlers
+    /// (`/schema_storage*`, `/stats/dump/*`).
+    // glue: optional stats handle builder for status-port handlers
+    pub fn with_stats_handle(
+        mut self,
+        stats_handle: Option<Arc<tidb_statistics::handle::Handle>>,
+    ) -> Self {
+        self.stats_handle = stats_handle;
+        self
     }
 
     /// Returns the underlying KV storage handle (`D03.2` status-port `TikvHandlerTool`).
@@ -182,6 +195,11 @@ impl CoprocessorServer {
         Arc::clone(&self.info_schema_fn)
     }
 
+    /// Returns the live `StatsHandle` if initialized.
+    // glue: accessor for status-port handlers
+    pub fn stats_handle(&self) -> Option<Arc<tidb_statistics::handle::Handle>> {
+        self.stats_handle.clone()
+    }
     /// `rpcServer.Coprocessor` (`pkg/server/rpc_server.go:75-97`).
     // go: rpcServer.Coprocessor L2 (unary kv.TiDB DAG dispatch without Go panic recovery)
     pub async fn coprocessor(&self, req: &coppb::Request, source_addr: &str) -> coppb::Response {
