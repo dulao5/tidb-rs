@@ -3438,14 +3438,14 @@ fn ported_domain_only_with_the_new_stack_on() {
     assert!(NewStackMode::Strict.uses_ported_domain());
 }
 
-/// `EXPLAIN [ANALYZE] <SELECT>` routes to the new stack when the inner `SELECT` passes
-/// `ast_precheck`, while `EXPLAIN ANALYZE` of DML, `EXPLAIN FOR CONNECTION`, and `DESC <table>`
-/// stay off the new stack (`Reason::Kind`).
+/// `EXPLAIN [ANALYZE] <SELECT>`, `DESC <table>`, and `EXPLAIN FOR CONNECTION <id>` route to the
+/// new stack when the inner `SELECT` passes `ast_precheck`, while `EXPLAIN ANALYZE` of DML stays
+/// off the new stack (`Reason::Kind`).
 #[test]
 fn explain_routing_unlocks_select_and_keeps_dml_analyze_off() {
     for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
-        // EXPLAIN [ANALYZE] (and DESC <SELECT>) of a candidate SELECT, plus table DESC / EXPLAIN
-        // (`ExplainStmt` wrapping `ShowStmt`), route to the new stack.
+        // EXPLAIN [ANALYZE] (and DESC <SELECT>) of a candidate SELECT, table DESC / EXPLAIN
+        // (`ExplainStmt` wrapping `ShowStmt`), and EXPLAIN FOR CONNECTION route to the new stack.
         for sql in [
             format!("EXPLAIN {POINT}"),
             format!("EXPLAIN ANALYZE {POINT}"),
@@ -3458,6 +3458,7 @@ fn explain_routing_unlocks_select_and_keeps_dml_analyze_off() {
             "DESC sbtest1".to_owned(),
             "DESC sbtest1 id".to_owned(),
             "EXPLAIN sbtest1".to_owned(),
+            "EXPLAIN FOR CONNECTION 1".to_owned(),
         ] {
             let mut p = poc();
             let (mut r, script) = scripted(mode, &p);
@@ -3472,12 +3473,11 @@ fn explain_routing_unlocks_select_and_keeps_dml_analyze_off() {
             );
         }
 
-        // EXPLAIN ANALYZE of DML and EXPLAIN FOR CONNECTION stay off the new stack.
+        // EXPLAIN ANALYZE of DML stays off the new stack.
         for sql in [
             "EXPLAIN ANALYZE UPDATE sbtest1 SET k = k + 1 WHERE id = 1".to_owned(),
             "EXPLAIN ANALYZE DELETE FROM sbtest1 WHERE id = 1".to_owned(),
             "EXPLAIN ANALYZE INSERT INTO sbtest1 (id) VALUES (1)".to_owned(),
-            "EXPLAIN FOR CONNECTION 1".to_owned(),
         ] {
             let mut p = poc();
             let (mut r, script) = scripted(mode, &p);
@@ -10597,4 +10597,49 @@ fn set_resource_group_syncs_back_to_poc() {
     let exec_outcome = rt.block_on(r.try_execute_prepared_streaming(&mut p, 1, &[]));
     assert!(matches!(exec_outcome, StreamingOutcome::Ok));
     assert_eq!(p.resource_group_name, "default");
+}
+
+#[test]
+fn d0916_do_and_explain_for_route_to_new_stack() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let mut p = poc();
+    let mut r = real(NewStackMode::Fallback, &p);
+
+    // 1. DO routes to the new stack, evaluates user variable side effect, returns OK packet (no rows).
+    let res = rt.block_on(r.query(&mut p, "DO 1, @d0916 := 77")).unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert!(matches!(res, Response::Ok(_)), "expected Ok, got {res:?}");
+
+    let res = rt.block_on(r.query(&mut p, "SELECT @d0916")).unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    let Response::Encoded(rs) = res else {
+        panic!("expected Encoded result set, got {res:?}");
+    };
+    assert_eq!(rs.rows, vec![vec![2, b'7', b'7']]);
+
+    // 2. Text PREPARE / EXECUTE of DO routes to the new stack.
+    rt.block_on(r.query(&mut p, "PREPARE pdo FROM 'DO @d0916_p := ?'"))
+        .unwrap();
+    rt.block_on(r.query(&mut p, "SET @d0916_v = 88")).unwrap();
+    let res = rt
+        .block_on(r.query(&mut p, "EXECUTE pdo USING @d0916_v"))
+        .unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert!(matches!(res, Response::Ok(_)), "expected Ok, got {res:?}");
+    let res = rt.block_on(r.query(&mut p, "SELECT @d0916_p")).unwrap();
+    let Response::Encoded(rs) = res else {
+        panic!("expected Encoded result set, got {res:?}");
+    };
+    assert_eq!(rs.rows, vec![vec![2, b'8', b'8']]);
+
+    // 3. EXPLAIN FOR CONNECTION routes to the new stack and returns 1094 (not PoC 1235).
+    let err = rt
+        .block_on(r.query(&mut p, "EXPLAIN FOR CONNECTION 999999"))
+        .unwrap_err();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert_eq!(err.code, 1094);
 }

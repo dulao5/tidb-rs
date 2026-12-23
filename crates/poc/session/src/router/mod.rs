@@ -1188,6 +1188,8 @@ impl Router {
             ast::Stmt::DropIndex(d) if d.is_hypo && !allow_params => Ok(()),
             ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params, current_db),
             ast::Stmt::Admin(admin) => precheck::admin_precheck(admin, allow_params),
+            ast::Stmt::Do(do_stmt) => precheck::do_precheck(do_stmt, allow_params),
+            ast::Stmt::ExplainFor(_) if !allow_params => Ok(()),
             ast::Stmt::CreateBinding(_)
             | ast::Stmt::DropBinding(_)
             | ast::Stmt::SetBinding(_)
