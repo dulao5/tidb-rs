@@ -100,15 +100,39 @@ fn go_dns_lookup_cause(host_port: &str, io_err: &std::io::Error) -> Option<Strin
     }
 }
 
+// glue: detect hyper-util / tonic Endpoint::connect_timeout Elapsed errors ("deadline has elapsed") (#1513)
+fn is_connect_timeout_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        if e.is::<tokio::time::error::Elapsed>() {
+            return true;
+        }
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && io_err.kind() == std::io::ErrorKind::TimedOut
+            && io_err.raw_os_error().is_none()
+        {
+            return true;
+        }
+        let msg = e.to_string();
+        if msg == "deadline has elapsed" || msg == "operation timed out" {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
 /// Formats a gRPC transport/connect failure identically to Go grpc-go's dial error:
 /// `rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp <addr>: <cause>"`.
-// glue: Go grpc-go dial/connect error text parity (#1481)
+// glue: Go grpc-go dial/connect error text parity (#1481, #1513)
 pub(crate) fn go_grpc_connect_error_text(
     addr: &str,
     err: &(dyn std::error::Error + 'static),
 ) -> String {
     let host_port = strip_url_scheme(addr);
-    let dial_cause = if let Some(io_err) = find_io_error(err) {
+    let dial_cause = if is_connect_timeout_error(err) {
+        format!("dial tcp {host_port}: i/o timeout")
+    } else if let Some(io_err) = find_io_error(err) {
         if let Some(dns_cause) = go_dns_lookup_cause(host_port, io_err) {
             dns_cause
         } else {
@@ -149,7 +173,7 @@ const GO_GRPC_CONNECT_DEADLINE_EXCEEDED: &str = "rpc error: code = DeadlineExcee
 
 // glue: detect tonic 0.12 client-side GrpcTimeout expiry (maps TimeoutExpired to Code::Cancelled
 // "Timeout expired", whereas Go grpc-go reports Code::DeadlineExceeded "context deadline exceeded") (#1481)
-fn is_tonic_timeout_expired(status: &tonic::Status) -> bool {
+pub(crate) fn is_tonic_timeout_expired(status: &tonic::Status) -> bool {
     use std::error::Error as StdError;
 
     if status.message() == "Timeout expired"
@@ -191,29 +215,33 @@ pub(crate) fn go_grpc_status_error_text(addr: Option<&str>, status: &tonic::Stat
     if status.code() == tonic::Code::Unavailable
         && let Some(addr) = addr
         && let Some(src) = status.source()
-        && let Some(io_err) = find_io_error(src)
     {
-        let is_dial = status.message().contains("connect")
-            || go_dns_lookup_cause(strip_url_scheme(addr), io_err).is_some()
-            || matches!(
-                io_err.kind(),
-                std::io::ErrorKind::ConnectionRefused
-                    | std::io::ErrorKind::TimedOut
-                    | std::io::ErrorKind::AddrNotAvailable
-                    | std::io::ErrorKind::PermissionDenied
-            )
-            || {
-                #[cfg(unix)]
-                {
-                    matches!(io_err.raw_os_error(), Some(101 | 113))
-                }
-                #[cfg(not(unix))]
-                {
-                    false
-                }
-            };
-        if is_dial {
+        if is_connect_timeout_error(src) {
             return go_grpc_connect_error_text(addr, src);
+        }
+        if let Some(io_err) = find_io_error(src) {
+            let is_dial = status.message().contains("connect")
+                || go_dns_lookup_cause(strip_url_scheme(addr), io_err).is_some()
+                || matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::AddrNotAvailable
+                        | std::io::ErrorKind::PermissionDenied
+                )
+                || {
+                    #[cfg(unix)]
+                    {
+                        matches!(io_err.raw_os_error(), Some(101 | 113))
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        false
+                    }
+                };
+            if is_dial {
+                return go_grpc_connect_error_text(addr, src);
+            }
         }
     }
     go_grpc_error_text(status)
