@@ -152,9 +152,6 @@ impl FromNode for InsertStmt { fn from_node(n: Node) -> Self { InsertStmt(Some(B
 /// Go: ast.AlterOrderItem
 #[derive(Debug, Default)] pub struct AlterOrderItem(pub Option<Box<Node>>);
 impl FromNode for AlterOrderItem { fn from_node(n: Node) -> Self { AlterOrderItem(Some(Box::new(n))) } }
-/// Go: ast.SetRoleStmt
-#[derive(Debug, Default)] pub struct SetRoleStmt(pub Option<Box<Node>>);
-impl FromNode for SetRoleStmt { fn from_node(n: Node) -> Self { SetRoleStmt(Some(Box::new(n))) } }
 /// Go: ast.BDRRole
 #[derive(Debug, Default)] pub struct BDRRole(pub Option<Box<Node>>);
 impl FromNode for BDRRole { fn from_node(n: Node) -> Self { BDRRole(Some(Box::new(n))) } }

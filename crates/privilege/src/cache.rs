@@ -1457,6 +1457,41 @@ impl MySQLPrivilege {
         ret
     }
 
+    // go: MySQLPrivilege.getAllRoles L1 [M-MAPORDER]
+    pub fn get_all_roles(&self, user: &str, host: &str) -> Vec<RoleIdentity> {
+        let key = RoleKey {
+            username: user.to_owned(),
+            hostname: host.to_owned(),
+        };
+        let Some(edge_table) = self.role_graph.get(&key) else {
+            return Vec::new();
+        };
+        let mut ret: Vec<RoleIdentity> = edge_table.role_list.values().cloned().collect();
+        ret.sort_by(|a, b| {
+            a.username
+                .cmp(&b.username)
+                .then_with(|| a.hostname.cmp(&b.hostname))
+        });
+        ret
+    }
+
+    /// Scans cached `mysql.user` records for any account assigned `resource_group_name`.
+    // glue: helper for UserPrivileges::match_user_resource_group_name over cached UserRecord
+    pub fn match_user_resource_group_name(&self, resource_group_name: &str) -> Option<String> {
+        let mut users: Vec<&String> = self.user.keys().collect();
+        users.sort();
+        for u in users {
+            if let Some(recs) = self.user.get(u)
+                && recs.iter().any(|r| {
+                    !r.resource_group.is_empty() && r.resource_group == resource_group_name
+                })
+            {
+                return Some(u.clone());
+            }
+        }
+        None
+    }
+
     // go: MySQLPrivilege.HasExplicitlyGrantedDynamicPrivilege L1
     pub fn has_explicitly_granted_dynamic_privilege(
         &self,
