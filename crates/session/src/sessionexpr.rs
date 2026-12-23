@@ -1089,6 +1089,11 @@ impl EvalContextTrait for EvalContext {
     ) -> Option<OptionalEvalPropProviderRef> {
         self.props.get(key)
     }
+
+    // glue: M-IFACE hook implementing Go `(*sessionexpr.EvalContext).IntoStatic()` for detach.go
+    fn detach_into_static(&self) -> Option<EvalContextRef> {
+        Some(exprstatic::make_eval_context_static_ref(self) as EvalContextRef)
+    }
 }
 
 impl PrivilegeChecker for EvalContext {
