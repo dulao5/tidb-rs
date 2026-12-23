@@ -101,6 +101,22 @@ pub trait SessionContext: Send {
     fn kv_exec_details(&self) -> Option<tidb_execdetails::clientgo::ExecDetails> {
         self.kv_exec_details_handle().map(|d| d.snapshot())
     }
+    /// `GoCtx.Value(util.RUDetailsCtxKey)`: shared atomic handle carrying per-statement
+    /// resource-unit (RRU / WRU / wait) totals for this statement (block D15.2).
+    // glue: the GoCtx value util.RUDetailsCtxKey handle (M-GOCTX)
+    fn ru_details_handle(&self) -> Option<Arc<tidb_execdetails::clientgo::AtomicRUDetails>> {
+        None
+    }
+    /// Point-in-time snapshot of [`Self::ru_details_handle`].
+    // glue: the GoCtx value util.RUDetailsCtxKey snapshot (M-GOCTX)
+    fn ru_details(&self) -> Option<tidb_execdetails::clientgo::RUDetails> {
+        self.ru_details_handle().map(|d| d.snapshot())
+    }
+    /// `domain.GetDomain(sctx).RunawayManager()` (block D15.2).
+    // glue: RunawayManager accessor on SessionContext
+    fn runaway_manager(&self) -> Option<Arc<tidb_domain::runaway::Manager>> {
+        None
+    }
     /// `GetSessionManager()` for `KILL` statement execution (`N0` interface inversion).
     // glue: SessionManager accessor on SessionContext
     fn session_manager(&self) -> Option<Arc<dyn SessionManager>> {

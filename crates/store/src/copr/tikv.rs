@@ -293,6 +293,11 @@ pub trait Backoffer: Send + Sync + 'static {
     /// `bo.GetBackoffSleepMS()`: backoff sleep milliseconds keyed by Go config name.
     // go-l3: ADR-0008 client-go config/retry Backoffer.GetBackoffSleepMS
     fn get_backoff_sleep_ms(&self) -> HashMap<String, isize>;
+    /// Per-statement client-go `util.RUDetails` accumulator bound to this backoffer (`D15.2`).
+    // glue: M-GOCTX reader for util.RUDetailsCtxKey on Backoffer
+    fn ru_details(&self) -> Option<Arc<tidb_execdetails::clientgo::AtomicRUDetails>> {
+        None
+    }
 }
 
 /// client-go `txnsnapshot.ClientHelper` bound to one iterator's lock sets

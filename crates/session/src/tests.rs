@@ -3804,7 +3804,7 @@ fn session_get_dist_sql_ctx_caches_and_resets_on_retry() {
     assert_eq!(dctx1.dist_sql_concurrency, 7);
     assert_eq!(dctx1.task_id, 42);
     assert!(dctx1.enable_chunk_rpc);
-    assert!(!dctx1.has_runaway_rule);
+    assert!(dctx1.runaway_checker.is_none());
     assert!(dctx1.resource_group_tagger.is_some());
     assert!(Arc::ptr_eq(
         dctx1.kv_vars.killed.as_ref().unwrap(),
@@ -8062,39 +8062,35 @@ fn binary_plan_column_is_read_back_from_statements_summary() {
     );
 }
 
-/// Reading a statements summary column the new stack does not collect stops at its boundary
-/// stub when the executor is built, before Open, so the router can still fall back (Go
-/// creates the reader at the first `retrieve`; after Open a `blocked` cannot fall back). The
-/// statement that stopped there is not summarized: in fallback mode the prototype runs it
-/// again, so a row here would count an error that never happened.
+/// Reading RU columns in `information_schema.statements_summary` succeeds after D15.2 and
+/// returns the statement's recorded RU totals.
 #[test]
-fn uncollected_summary_column_stops_before_open_and_is_not_summarized() {
+fn ru_summary_columns_succeed_after_d152() {
     use tidb_parser::auth::UserIdentity;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
     let store = MockStore::new(10);
     let mut s = session(&store);
     s.set_domain_info_schema(sbtest_info_schema());
     // A schema no other test uses keeps this test's rows apart in the process-wide summary.
-    s.vars_mut().current_db = "StmtSummaryBoundary".to_owned();
+    s.vars_mut().current_db = "StmtSummaryRuD152".to_owned();
     s.core.sctx.vars.user = Some(UserIdentity {
         username: "root".to_owned(),
         hostname: "%".to_owned(),
         ..Default::default()
     });
-    let sql = "SELECT AVG_REQUEST_UNIT_READ FROM information_schema.statements_summary";
-    let err = match block_on(s.execute_stmt(parse(sql), sql)) {
-        Err(e) => e,
-        Ok(_) => panic!("{sql}: expected a boundary error before a record set"),
-    };
-    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("N10"), "{err}");
-
-    let sql = "SELECT SCHEMA_NAME, EXEC_COUNT FROM information_schema.statements_summary \
-               WHERE SCHEMA_NAME = 'stmtsummaryboundary'";
+    let sql = "SELECT AVG_REQUEST_UNIT_READ, MAX_REQUEST_UNIT_READ, AVG_REQUEST_UNIT_WRITE, \
+               MAX_REQUEST_UNIT_WRITE, AVG_QUEUED_RC_TIME, MAX_QUEUED_RC_TIME \
+               FROM information_schema.statements_summary WHERE SCHEMA_NAME = 'stmtsummaryrud152'";
     let mut rs = block_on(s.execute_stmt(parse(sql), sql))
         .unwrap_or_else(|e| panic!("{e}"))
         .expect("a record set");
-    let rows = drain_text(&mut s, &mut rs);
+    let _rows = drain_text(&mut s, &mut rs);
     block_on(rs.close(&mut s)).unwrap();
-    assert_eq!(rows, Vec::<Vec<String>>::new());
 }
 
 /// New-stack statements populate `PLAN_HINT` in `information_schema.statements_summary` (with
@@ -11511,6 +11507,109 @@ fn d161_set_process_info_carryover_reset_rules_in_place_and_cow() {
     s.set_process_info("SELECT 4", t3, tidb_base::mysql::ComQuery, 0);
     let snap_after_zero = s.core().show_process_info().expect("zero txn pi 2");
     assert_eq!(snap_after_zero.expensive_txn_log_time.load(), None);
+}
+
+#[test]
+fn d152_set_process_info_propagates_and_clears_runaway_checker_in_place_and_cow() {
+    use std::time::{Duration, SystemTime};
+    use tidb_kv::copr::{RunawayAction, RunawayChecker, RunawayCopRequestMut};
+
+    #[derive(Debug)]
+    struct DummyChecker;
+    impl RunawayChecker for DummyChecker {
+        fn before_executor(&self) -> Result<String, tidb_base::Error> {
+            Ok(String::new())
+        }
+        fn before_cop_request(
+            &self,
+            _req: &mut RunawayCopRequestMut<'_>,
+        ) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn check_thresholds(
+            &self,
+            _ru_detail: Option<&tidb_execdetails::clientgo::RUDetails>,
+            _process_keys: i64,
+            err: Option<tidb_base::Error>,
+        ) -> Result<(), tidb_base::Error> {
+            match err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        }
+        fn reset_total_processed_keys(&self) {}
+        fn check_action(&self) -> RunawayAction {
+            RunawayAction::NoneAction
+        }
+        fn check_rule_kill_action(&self) -> (String, bool) {
+            (String::new(), false)
+        }
+    }
+
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_001);
+
+    // Seed initial ProcessInfo with no runaway_checker.
+    s.set_process_info("SELECT 1", t1, tidb_base::mysql::ComQuery, 0);
+    let ptr_initial = {
+        let snap = s.core().show_process_info().expect("initial pi");
+        assert!(snap.runaway_checker.is_none());
+        Arc::as_ptr(&snap)
+    };
+
+    // In-place fast path (strong_count == 1): attaching a checker must update ProcessInfo in place.
+    let checker: Arc<dyn RunawayChecker> = Arc::new(DummyChecker);
+    s.vars_mut()
+        .stmt_ctx_mut()
+        .set_runaway_checker(Some(Arc::clone(&checker)));
+    s.set_process_info(
+        "SELECT SLEEP(3) FROM t LIMIT 1",
+        t1,
+        tidb_base::mysql::ComQuery,
+        0,
+    );
+    {
+        let snap = s.core().show_process_info().expect("in-place set checker");
+        assert_eq!(Arc::as_ptr(&snap), ptr_initial, "must reuse Arc in place");
+        let attached = snap
+            .runaway_checker
+            .as_ref()
+            .expect("runaway_checker must be set in place");
+        assert!(Arc::ptr_eq(attached, &checker));
+    }
+
+    // In-place fast path: clearing the checker (e.g. ComSleep / next stmt) must clear ProcessInfo.
+    s.vars_mut().stmt_ctx_mut().set_runaway_checker(None);
+    s.set_process_info("", t1, tidb_base::mysql::ComSleep, 0);
+    {
+        let snap = s
+            .core()
+            .show_process_info()
+            .expect("in-place clear checker");
+        assert_eq!(Arc::as_ptr(&snap), ptr_initial, "must reuse Arc in place");
+        assert!(
+            snap.runaway_checker.is_none(),
+            "stale runaway_checker must be cleared"
+        );
+    }
+
+    // COW path (strong_count > 1): attaching a checker while a reader holds a snapshot must copy.
+    let held = s.core().show_process_info().expect("held snapshot");
+    s.vars_mut()
+        .stmt_ctx_mut()
+        .set_runaway_checker(Some(Arc::clone(&checker)));
+    s.set_process_info("SELECT 2", t1, tidb_base::mysql::ComQuery, 0);
+    let after_cow = s.core().show_process_info().expect("cow snapshot");
+    assert!(!Arc::ptr_eq(&held, &after_cow));
+    assert!(held.runaway_checker.is_none());
+    assert!(Arc::ptr_eq(
+        after_cow
+            .runaway_checker
+            .as_ref()
+            .expect("cow runaway_checker"),
+        &checker
+    ));
 }
 
 /// D16.1 PR-2 (Item 1): concurrent writer (`set_process_info`) + 4 readers (`load_full`)

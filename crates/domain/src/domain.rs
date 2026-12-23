@@ -493,6 +493,15 @@ pub struct Domain {
     /// Optional cluster `/tidb/server_id/<id>` lease handle when global kill is enabled.
     #[cfg(feature = "etcd")]
     server_id_lease: RwLock<Option<Arc<crate::server_id::ServerIdLease>>>,
+    /// PD-backed resource group controller (`do.resourceGroupsController`, block D15.2).
+    pub(crate) resource_groups_controller:
+        Arc<RwLock<Option<Arc<tikv_client::ResourceGroupController>>>>,
+    /// Read-only runaway query manager (`do.runawayManager`, block D15.2 / D1-A).
+    pub(crate) runaway_manager: RwLock<Option<Arc<crate::runaway::Manager>>>,
+    /// Cancellation token stopping [`runaway::Manager::runaway_watch_sync_loop`] on `Domain::close`.
+    pub(crate) runaway_cancel: CancellationToken,
+    /// Background task handle for [`runaway::Manager::runaway_watch_sync_loop`].
+    runaway_sync_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// Interface implemented by internal system sessions tracked in [`SysProcesses`]
@@ -777,6 +786,10 @@ pub fn new_domain_with_lease_and_guard(
         server_id_keeper_handle: Mutex::new(None),
         #[cfg(feature = "etcd")]
         server_id_lease: RwLock::new(None),
+        resource_groups_controller: Arc::new(RwLock::new(None)),
+        runaway_manager: RwLock::new(None),
+        runaway_cancel: CancellationToken::new(),
+        runaway_sync_handle: Mutex::new(None),
     };
     domain.init_domain_sys_vars();
     domain
@@ -2761,7 +2774,54 @@ impl Domain {
                 }));
             }
         }
+        if self.runaway_manager().is_some() {
+            self.start_runaway_watch_sync_loop(handle);
+        }
         Ok(())
+    }
+
+    /// Returns the runaway query manager (`pkg/domain/domain.go:2295-2298`).
+    // go: Domain.RunawayManager L1
+    pub fn runaway_manager(&self) -> Option<Arc<crate::runaway::Manager>> {
+        self.runaway_manager.read().as_ref().map(Arc::clone)
+    }
+
+    /// Installs or clears the domain's runaway query manager.
+    // glue: installs runaway::Manager (init_resource_groups_controller and unit tests)
+    pub fn set_runaway_manager(&self, manager: Option<Arc<crate::runaway::Manager>>) {
+        *self.runaway_manager.write() = manager;
+    }
+
+    /// Returns the PD-backed resource group controller (`pkg/domain/domain.go:2300-2303`).
+    // go: Domain.ResourceGroupsController L1
+    pub fn resource_groups_controller(&self) -> Option<Arc<tikv_client::ResourceGroupController>> {
+        self.resource_groups_controller
+            .read()
+            .as_ref()
+            .map(Arc::clone)
+    }
+
+    /// Installs or clears the domain's resource group controller (`pkg/domain/domain.go:2305-2308`).
+    // go: Domain.SetResourceGroupsController L1
+    pub fn set_resource_groups_controller(
+        &self,
+        controller: Option<Arc<tikv_client::ResourceGroupController>>,
+    ) {
+        *self.resource_groups_controller.write() = controller;
+    }
+
+    /// Spawns `RunawayManager::runaway_watch_sync_loop` on `handle` if not already running.
+    // glue: spawns runaway watch sync background loop on control runtime
+    pub fn start_runaway_watch_sync_loop(&self, handle: &tokio::runtime::Handle) {
+        let Some(rm) = self.runaway_manager() else {
+            return;
+        };
+        let mut slot = self.runaway_sync_handle.lock();
+        if slot.is_none() {
+            *slot = Some(handle.spawn(async move {
+                rm.runaway_watch_sync_loop().await;
+            }));
+        }
     }
 
     /// Close closes the Domain and releases its resources (bounding background loop shutdown to 5s).
@@ -2785,6 +2845,13 @@ impl Domain {
         self.reg_epoch.fetch_add(1, Ordering::SeqCst);
         self.sys_processes.kill_all();
         self.slow_query.close();
+        self.runaway_cancel.cancel();
+        if let Some(rm) = self.runaway_manager() {
+            rm.stop();
+        }
+        if let Some(ctl) = self.resource_groups_controller() {
+            ctl.stop();
+        }
         self.table_cache_shutdown.cancel();
         if let Some(rt) = self.table_cache_runtime.read().as_ref() {
             rt.shutdown();
@@ -2802,6 +2869,7 @@ impl Domain {
             self.bind_info_loop_handle.lock().take(),
             self.dump_file_gc_handle.lock().take(),
             self.top_n_slow_query_handle.lock().take(),
+            self.runaway_sync_handle.lock().take(),
         ]
         .into_iter()
         .flatten()
@@ -3434,12 +3502,24 @@ impl Domain {
         crate::user_attributes::load_user_attributes(&self.store, &self.info_cache, &policy).await
     }
 
-    /// Scans `mysql.tidb_runaway_watch` at a fresh TSO snapshot and returns active, deduplicated
-    /// runaway watches for `INFORMATION_SCHEMA.RUNAWAY_WATCHES` (`D12.13 RL6`, Option A).
-    // glue: D12.13 RL6 fresh mysql.tidb_runaway_watch snapshot scan replacing RunawayManager internal SQL
+    /// Returns active runaway watches for `INFORMATION_SCHEMA.RUNAWAY_WATCHES`.
+    ///
+    /// When `RunawayManager` is initialized, performs an incremental sync
+    /// (`UpdateNewAndDoneWatch`) and returns its bounded TTL watch list (including any
+    /// node-local auto-watched `ID = 0` records under D1-A). Otherwise falls back to a
+    /// fresh direct KV snapshot scan of `mysql.tidb_runaway_watch`.
+    // glue: serves INFORMATION_SCHEMA.RUNAWAY_WATCHES via RunawayManager (fallback direct KV scan)
     pub async fn fetch_runaway_watches(
         &self,
     ) -> Result<Vec<crate::runaway_watches::RunawayWatchRow>, Error> {
+        if let Some(rm) = self.runaway_manager() {
+            rm.update_new_and_done_watch().await?;
+            return Ok(rm
+                .get_watch_list()
+                .into_iter()
+                .map(|r| r.to_watch_row())
+                .collect());
+        }
         let policy = self.meta_read_policy();
         crate::runaway_watches::load_runaway_watches(&self.store, &self.info_cache, &policy).await
     }

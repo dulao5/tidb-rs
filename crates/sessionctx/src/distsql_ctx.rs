@@ -11,10 +11,10 @@ use tidb_base::Error;
 use tidb_base::contextutil::WarnAppenderRef;
 use tidb_base::gostd::time::{Location, utc};
 use tidb_base::mysql::PriorityEnum;
-use tidb_execdetails::clientgo::AtomicExecDetails;
+use tidb_execdetails::clientgo::{AtomicExecDetails, AtomicRUDetails};
 use tidb_execdetails::execdetails::{RuntimeStatsColl, SyncExecDetails};
 use tidb_execdetails::ppcpuusage::SQLCPUUsages;
-use tidb_kv::copr::{ResourceGroupTagBuilder, Variables};
+use tidb_kv::copr::{ResourceGroupTagBuilder, RunawayChecker, Variables};
 use tidb_kv::kv::Client;
 use tidb_kv::option::{KvExecCounterHook, ReplicaReadLeader, ReplicaReadType};
 use tidb_memory::sqlkiller::SqlKiller;
@@ -26,8 +26,6 @@ use crate::errctx;
 /// DistSQLContext provides all information needed by using functions in `distsql`.
 ///
 /// The 7 `TiFlash*` fields (`DEF.MPP`) are omitted on the read-only TiKV path (D07.3 spec §4.2).
-/// `has_runaway_rule` replaces Go's `RunawayChecker` until N10 is decided: when `true`,
-/// `RequestBuilder::set_from_session_vars` returns `blocked("N10", ...)`.
 pub struct DistSQLContext {
     pub warn_handler: Option<WarnAppenderRef>,
 
@@ -63,8 +61,8 @@ pub struct DistSQLContext {
     pub store_batch_size: isize,
     pub resource_group_name: String,
     pub load_based_replica_read_threshold: Duration,
-    /// True when the session's bound resource group configures a runaway rule (N10 fence).
-    pub has_runaway_rule: bool,
+    /// Runaway checker derived for the current statement (`D15.2`).
+    pub runaway_checker: Option<Arc<dyn RunawayChecker>>,
     pub tikv_client_read_timeout: u64,
 
     pub replica_closest_read_threshold: i64,
@@ -74,6 +72,8 @@ pub struct DistSQLContext {
     pub exec_details: Arc<SyncExecDetails>,
     /// Per-statement client-go `util.ExecDetails` accumulator (`KV_total` / `PD_total` / `Backoff_total`).
     pub kv_exec_details: Option<Arc<AtomicExecDetails>>,
+    /// Per-statement client-go `util.RUDetails` accumulator (`RRU` / `WRU` / `WaitDuration`).
+    pub ru_details: Option<Arc<AtomicRUDetails>>,
     /// Per-statement Top SQL `KvExecCounter` RPC target hook (`D14.3`).
     pub kv_exec_counter: Option<Arc<dyn KvExecCounterHook>>,
 
@@ -116,13 +116,14 @@ impl Default for DistSQLContext {
             store_batch_size: 0,
             resource_group_name: String::new(),
             load_based_replica_read_threshold: Duration::ZERO,
-            has_runaway_rule: false,
+            runaway_checker: None,
             tikv_client_read_timeout: 0,
             replica_closest_read_threshold: 0,
             connection_id: 0,
             session_alias: String::new(),
             exec_details: Arc::new(SyncExecDetails::default()),
             kv_exec_details: None,
+            ru_details: None,
             kv_exec_counter: None,
             try_cop_lite_worker: Arc::new(AtomicU32::new(0)),
         }
@@ -139,7 +140,7 @@ impl std::fmt::Debug for DistSQLContext {
             .field("dist_sql_concurrency", &self.dist_sql_concurrency)
             .field("task_id", &self.task_id)
             .field("resource_group_name", &self.resource_group_name)
-            .field("has_runaway_rule", &self.has_runaway_rule)
+            .field("has_runaway_checker", &self.runaway_checker.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -197,13 +198,14 @@ impl DistSQLContext {
             store_batch_size: self.store_batch_size,
             resource_group_name: self.resource_group_name.clone(),
             load_based_replica_read_threshold: self.load_based_replica_read_threshold,
-            has_runaway_rule: self.has_runaway_rule,
+            runaway_checker: self.runaway_checker.clone(),
             tikv_client_read_timeout: self.tikv_client_read_timeout,
             replica_closest_read_threshold: self.replica_closest_read_threshold,
             connection_id: self.connection_id,
             session_alias: self.session_alias.clone(),
             exec_details: Arc::clone(&self.exec_details),
             kv_exec_details: self.kv_exec_details.clone(),
+            ru_details: self.ru_details.clone(),
             kv_exec_counter: self.kv_exec_counter.clone(),
             try_cop_lite_worker: Arc::new(AtomicU32::new(
                 self.try_cop_lite_worker.load(Ordering::Relaxed),
@@ -243,6 +245,7 @@ mod tests {
                 killer.conn_id_handle(),
             )),
             exec_details: None,
+            ru_details: None,
         };
         let warn_handler = Arc::new(new_static_warn_handler(5));
 
@@ -280,13 +283,14 @@ mod tests {
             store_batch_size: 1,
             resource_group_name: "c".to_owned(),
             load_based_replica_read_threshold: Duration::from_secs(1),
-            has_runaway_rule: true,
+            runaway_checker: None,
             tikv_client_read_timeout: 1,
             replica_closest_read_threshold: 1,
             connection_id: 1,
             session_alias: "c".to_owned(),
             exec_details: Arc::new(SyncExecDetails::default()),
             kv_exec_details: Some(Arc::new(AtomicExecDetails::default())),
+            ru_details: Some(Arc::new(AtomicRUDetails::default())),
             kv_exec_counter: Some(Arc::new(NoopCounter)),
             try_cop_lite_worker: Arc::new(AtomicU32::new(1)),
         };
@@ -325,7 +329,10 @@ mod tests {
             detached.load_based_replica_read_threshold,
             obj.load_based_replica_read_threshold
         );
-        assert_eq!(detached.has_runaway_rule, obj.has_runaway_rule);
+        assert_eq!(
+            detached.runaway_checker.is_some(),
+            obj.runaway_checker.is_some()
+        );
         assert_eq!(
             detached.tikv_client_read_timeout,
             obj.tikv_client_read_timeout

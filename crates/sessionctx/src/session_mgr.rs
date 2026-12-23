@@ -185,6 +185,7 @@ pub struct ProcessInfo {
     pub redact_sql: String,
     pub session_alias: String,
     pub resource_group_name: String,
+    pub runaway_checker: Option<Arc<dyn tidb_kv::copr::RunawayChecker>>,
     pub cur_txn_start_ts: u64,
     pub cur_txn_create_time: Option<SystemTime>,
     /// Live per-session cursor tracker for `ReportMinStartTS` (Go `ProcessInfo.CursorTracker`).
@@ -226,6 +227,7 @@ impl Default for ProcessInfo {
             redact_sql: String::new(),
             session_alias: String::new(),
             resource_group_name: String::new(),
+            runaway_checker: None,
             cur_txn_start_ts: 0,
             cur_txn_create_time: None,
             cursor_tracker: None,

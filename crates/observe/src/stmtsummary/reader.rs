@@ -17,7 +17,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::gostd::time::{self as gotime, Location};
 use tidb_base::mysql;
 use tidb_types::datum::{Datum, GoValue, new_datum};
@@ -26,7 +25,7 @@ use tidb_types::time::{from_go_time, new_time};
 use super::evicted::StmtSummaryByDigestEvicted;
 use super::statement_summary::{
     DigestInner, ElementInner, StmtSummaryByDigest, StmtSummaryByDigestElement,
-    StmtSummaryByDigestMap, avg_float, avg_int, format_backoff_types, history_size,
+    StmtSummaryByDigestMap, avg_float, avg_int, avg_sum_float, format_backoff_types, history_size,
 };
 use crate::plancodec::codec::decode_plan;
 
@@ -410,22 +409,11 @@ fn timestamp(reader: &StmtSummaryReader, t: &gotime::Time) -> GoValue {
     GoValue::Time(new_time(from_go_time(&t), mysql::TypeTimestamp, 0))
 }
 
-/// The boundary error of a column whose input the new stack does not collect (spec §3.4 & §7.7).
-// glue: boundary of the columns of spec §3.4: blocked-by:N10 (request units)
-pub(crate) fn uncollected_err(column: &str) -> Option<Error> {
-    let (block, what) = match column {
-        AvgRequestUnitReadStr
-        | MaxRequestUnitReadStr
-        | AvgRequestUnitWriteStr
-        | MaxRequestUnitWriteStr
-        | AvgQueuedRcTimeStr
-        | MaxQueuedRcTimeStr => (
-            "N10",
-            "the statements summary request units (resource control is not collected)",
-        ),
-        _ => return None,
-    };
-    Some(blocked(block, what))
+/// Returns any boundary error for an uncollected summary column (currently none: all 109
+/// `STATEMENTS_SUMMARY` columns including the 6 RU columns are collected after D15.2).
+// glue: uncollected column boundary hook (empty after D15.2 RU wiring)
+pub(crate) fn uncollected_err(_column: &str) -> Option<Error> {
+    None
 }
 
 // glue: column-factory wrapper over uncollected_err for v1 StmtSummaryReader
@@ -672,6 +660,27 @@ fn column_value_factory(column: &str) -> Option<Result<ColumnValueFactory, Error
         PlanHint => |_, _, e, _| Ok(s(&e.plan_hint)),
         Charset => |_, _, e, _| Ok(s(&e.charset)),
         Collation => |_, _, e, _| Ok(s(&e.collation)),
+        AvgRequestUnitReadStr => |_, _, e, _| {
+            Ok(GoValue::Float64(avg_sum_float(
+                e.ru_summary.sum_rru,
+                e.exec_count,
+            )))
+        },
+        MaxRequestUnitReadStr => |_, _, e, _| Ok(GoValue::Float64(e.ru_summary.max_rru)),
+        AvgRequestUnitWriteStr => |_, _, e, _| {
+            Ok(GoValue::Float64(avg_sum_float(
+                e.ru_summary.sum_wru,
+                e.exec_count,
+            )))
+        },
+        MaxRequestUnitWriteStr => |_, _, e, _| Ok(GoValue::Float64(e.ru_summary.max_wru)),
+        AvgQueuedRcTimeStr => |_, _, e, _| {
+            Ok(GoValue::Int64(avg_int(
+                e.ru_summary.sum_ru_wait_duration,
+                e.exec_count,
+            )))
+        },
+        MaxQueuedRcTimeStr => |_, _, e, _| Ok(GoValue::Int64(e.ru_summary.max_ru_wait_duration)),
         ResourceGroupName => |_, _, e, _| Ok(s(&e.resource_group_name)),
         PlanCacheUnqualifiedStr => |_, _, e, _| Ok(GoValue::Int64(e.plan_cache_unqualified_count)),
         PlanCacheUnqualifiedLastReasonStr => |_, _, e, _| Ok(s(&e.last_plan_cache_unqualified)),

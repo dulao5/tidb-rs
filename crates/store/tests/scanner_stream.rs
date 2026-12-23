@@ -1271,6 +1271,7 @@ async fn kill_cancel_aborts_inflight_scan_page_and_local_read_timeout_enables_re
         killed: Some(killer.signal_handle()),
         kill_cancel: Some(kill_cancel.clone()),
         exec_details: None,
+        ru_details: None,
     });
     let mut txn_it = txn.iter(&Key::default(), &Key::default()).await.unwrap();
     assert!(txn_it.valid());

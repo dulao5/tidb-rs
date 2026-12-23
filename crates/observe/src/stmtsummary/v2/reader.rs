@@ -1442,9 +1442,9 @@ mod tests {
     }
 
     #[test]
-    fn test_mem_reader_rows_evicted_and_n10_boundary() {
+    fn test_mem_reader_rows_evicted_and_ru_columns() {
         let loc = gotime::fixed_zone("Asia/Shanghai", 8 * 3600);
-        // N10 RU column fails before Open at constructor time.
+        // RU columns succeed after D15.2.
         assert!(
             new_mem_reader(
                 None,
@@ -1456,7 +1456,7 @@ mod tests {
                 None,
                 Vec::new(),
             )
-            .is_err()
+            .is_ok()
         );
 
         let (ss, _storage) = StmtSummary::new_for_test(3);

@@ -25,7 +25,7 @@
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_chunk::chunk::Chunk;
-use tidb_execdetails::clientgo::RUDetails;
+use tidb_execdetails::clientgo::AtomicRUDetails;
 use tidb_execdetails::execdetails::RURuntimeStats;
 use tidb_planner::core::common_plans::{Explain, ExplainRendered};
 
@@ -92,18 +92,18 @@ impl ExplainExec {
         // Register the RU runtime stats to the runtime stats collection after the analyze
         // executor has been executed.
         if self.explain.analyze && self.analyze_exec.is_some() && self.executed {
-            // Go reads the statement's `RUDetails` from the context (`util.RUDetailsCtxKey`;
-            // the connection always sets one) and client-go's resource control interceptor
-            // adds each request's RU to it. Resource control is not ported (N10): no request
-            // consumes RU through it, so the details are the zero ones Go has with resource
-            // control off (`RU:0.00`; temporary ruling, docs/testing/rulings.toml).
+            let ru_details = ctx
+                .ru_details
+                .as_deref()
+                .map(AtomicRUDetails::snapshot)
+                .unwrap_or_default();
             if let (Some(coll), Some(target_plan)) =
                 (&ctx.stmt.runtime_stats_coll, &self.explain.target_plan)
             {
                 coll.register_stats(
                     target_plan.id() as i64,
                     Box::new(RURuntimeStats {
-                        ru_details: Some(RUDetails::new()),
+                        ru_details: Some(ru_details),
                     }),
                 );
             }

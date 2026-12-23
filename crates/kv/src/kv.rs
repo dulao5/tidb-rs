@@ -718,6 +718,8 @@ pub struct Request {
     pub resource_group_tagger: Option<Arc<ResourceGroupTagBuilder>>,
     /// CoprRequestRateLimit limits in-flight cop requests across readers.
     pub copr_request_rate_limit: Option<Arc<RateLimit>>,
+    /// RunawayChecker checks runaway query rules before/after coprocessor requests.
+    pub runaway_checker: Option<Arc<dyn crate::copr::RunawayChecker>>,
 }
 
 /// The `Paging` field of [`Request`].
