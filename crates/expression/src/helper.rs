@@ -2,9 +2,9 @@
 //!
 //! The current-time helpers of `helper.go` (block D08.12) and `boolToInt64`. `GetTimeValue`
 //! is owned by D06.4 (column default values, D06.4 tasks P1-1); its `-1`-style unary
-//! operator case needs `EvalSimpleAst` (the expression rewriter, D09.2) and is a boundary
-//! stub. Not ported here (registered exemptions in the tracker's `cast` domain):
-//! `IsValidCurrentTimestampExpr` (DDL only) and `pickRandomLocationForTest` (`intest` only).
+//! operator case delegates to `eval_simple_ast` (D09.2). Not ported here (registered
+//! exemptions in the tracker's `cast` domain): `IsValidCurrentTimestampExpr` (DDL only) and
+//! `pickRandomLocationForTest` (`intest` only).
 
 use tidb_base::Error;
 use tidb_base::gostd::math::pow10;
@@ -165,14 +165,15 @@ pub fn get_time_value(
             }
             return Err(crate::errors::errDefaultValue.clone());
         }
-        TimeValueArg::UnaryOperation(_) => {
-            // support some expression, like `-1`: EvalSimpleAst, then a cast to BIGINT.
-            // glue: stub, blocked-by:D09.2 (GetTimeValue's UnaryOperationExpr case: EvalSimpleAst)
-            let _ = TypeLonglong;
-            return Err(tidb_base::blocked::blocked(
-                "D09.2",
-                "a unary-operator time default value (expression.EvalSimpleAst)",
-            ));
+        TimeValueArg::UnaryOperation(x) => {
+            // support some expression, like `-1`
+            let mut v = crate::simple_rewriter::eval_simple_unary_ast(ctx, x)?;
+            let ft = tidb_types::field_type::new_field_type(TypeLonglong);
+            let (xval, err) = v.convert_to(&tc, &ft);
+            err?;
+            let (value, err) = parse_time_from_num(&tc, xval.get_int64(), tp, fsp);
+            err?;
+            value
         }
         TimeValueArg::Other => return Ok(d),
     };

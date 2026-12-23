@@ -6340,19 +6340,30 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         assert_eq!(placement_cols, ["Target", "Placement", "Scheduling_State"]);
         assert!(placement_rs.rows.is_empty());
 
+        // TIMESTAMP column with expression default (`t_ts_expr`) now evaluates via D09.2
+        // `eval_simple_ast` on the new stack.
+        for (sql, expected_rows) in [
+            ("SHOW CREATE TABLE t_ts_expr", 1usize),
+            ("SHOW COLUMNS FROM t_ts_expr", 2),
+            ("DESC t_ts_expr", 2),
+        ] {
+            let res = block_on(r.query(&mut p, sql)).unwrap();
+            let Response::Encoded(rs) = res else {
+                panic!("expected new-stack encoded response for `{sql}`, got {res:?}");
+            };
+            assert_eq!(r.last_stmt().engine, Engine::New, "`{sql}`");
+            assert_eq!(rs.rows.len(), expected_rows, "`{sql}`");
+        }
+
         // Out-of-scope SHOW variant (`SHOW BACKUPS`, X) + build-time blocked
-        // SHOW CREATE TABLE / SHOW TABLE NEXT_ROW_ID / SHOW COLUMNS / DESC dependencies
-        // (AUTO_ID_CACHE=1 SinglePointAlloc D06.2, TIMESTAMP default expr D09.2, view column
-        // expansion D09.4) must all stop BEFORE Executor::open (`executed_stmts` unchanged) in
-        // Strict mode.
+        // SHOW CREATE TABLE / SHOW TABLE NEXT_ROW_ID dependencies
+        // (AUTO_ID_CACHE=1 SinglePointAlloc D06.2) must all stop BEFORE Executor::open
+        // (`executed_stmts` unchanged) in Strict mode.
         let exec_before = r.new.session().executed_stmts();
         for (sql, expected_block) in [
             ("SHOW BACKUPS", "blocked-by:X"),
             ("SHOW CREATE TABLE t_cache1", "blocked-by:D06.2"),
             ("SHOW TABLE t_cache1 NEXT_ROW_ID", "blocked-by:D06.2"),
-            ("SHOW CREATE TABLE t_ts_expr", "blocked-by:D09.2"),
-            ("SHOW COLUMNS FROM t_ts_expr", "blocked-by:D09.2"),
-            ("DESC t_ts_expr", "blocked-by:D09.2"),
             (
                 "SELECT * FROM information_schema.tidb_index_usage",
                 "blocked-by:X",
@@ -6382,15 +6393,10 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
     {
         use std::sync::atomic::Ordering::SeqCst;
         const POC_SHOW: &str = "This version of TiDB doesn't yet support 'SHOW statements other than SHOW VARIABLES/WARNINGS/ERRORS'";
-        const POC_EXPLAIN: &str =
-            "This version of TiDB doesn't yet support 'EXPLAIN statements (read-only prototype)'";
         for (sql, expected_poc_msg) in [
             ("SHOW BACKUPS", POC_SHOW),
             ("SHOW CREATE TABLE t_cache1", POC_SHOW),
             ("SHOW TABLE t_cache1 NEXT_ROW_ID", POC_SHOW),
-            ("SHOW CREATE TABLE t_ts_expr", POC_SHOW),
-            ("SHOW COLUMNS FROM t_ts_expr", POC_SHOW),
-            ("DESC t_ts_expr", POC_EXPLAIN),
         ] {
             let mut p = poc();
             p.values.current_db = Some("test".into());

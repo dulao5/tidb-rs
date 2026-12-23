@@ -603,32 +603,46 @@ pub fn get_col_default_value(ctx: &dyn BuildContext, col: &ColumnInfo) -> Result
 }
 
 /// EvalColDefaultExpr eval default expr node to explicit default value.
-///
-/// Needs `expression.EvalSimpleAst`, which the expression rewriter assigns (D09.2).
-// glue: stub of EvalColDefaultExpr, blocked-by:D09.2 (expression.EvalSimpleAst)
+// go: EvalColDefaultExpr L1
 pub fn eval_col_default_expr(
-    _ctx: &dyn BuildContext,
-    _col: &ColumnInfo,
-    _default_expr: &ast::Expr,
+    ctx: &dyn BuildContext,
+    col: &ColumnInfo,
+    default_expr: &ast::Expr,
 ) -> Result<Datum, Error> {
-    Err(tidb_base::blocked::blocked(
-        "D09.2",
-        "a column default expression (expression.EvalSimpleAst)",
-    ))
+    let d = tidb_expression::simple_rewriter::eval_simple_ast(ctx, default_expr)?;
+    // Check the evaluated data type by cast.
+    let (value, err) = cast_column_value(ctx, d, col, false, false);
+    err?;
+    Ok(value)
 }
 
-/// getColDefaultExprValue: `select <default expr>` evaluated by `expression.EvalSimpleAst`
-/// (D09.2).
-// glue: stub of getColDefaultExprValue, blocked-by:D09.2 (expression.EvalSimpleAst)
+// go: getColDefaultExprValue L1
 fn get_col_default_expr_value(
-    _ctx: &dyn BuildContext,
-    _col: &ColumnInfo,
-    _default_value: &str,
+    ctx: &dyn BuildContext,
+    col: &ColumnInfo,
+    default_value: &str,
 ) -> Result<Datum, Error> {
-    Err(tidb_base::blocked::blocked(
-        "D09.2",
-        "a column default expression (expression.EvalSimpleAst)",
-    ))
+    let expr = format!("select {default_value}");
+    let out = tidb_parser::parse(&expr, &tidb_parser::ParseOptions::default())
+        .map_err(|e| tidb_base::errors::new(e.to_string()))?;
+    let default_expr = match out.stmts.first() {
+        Some(ast::Stmt::Select(sel)) => {
+            match sel.fields.fields.first().and_then(|f| f.expr.as_ref()) {
+                Some(e) => e,
+                None => {
+                    return Err(tidb_base::errors::new("expression node should be present"));
+                }
+            }
+        }
+        _ => {
+            return Err(tidb_base::errors::new("expression node should be present"));
+        }
+    };
+    let d = tidb_expression::simple_rewriter::eval_simple_ast(ctx, default_expr)?;
+    // Check the evaluated data type by cast.
+    let (value, err) = cast_column_value(ctx, d, col, false, false);
+    err?;
+    Ok(value)
 }
 
 // go: getColDefaultValue L1 [M-ERRVAL]
