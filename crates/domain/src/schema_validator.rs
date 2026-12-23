@@ -871,7 +871,7 @@ mod tests {
     #[test]
     fn related_tables_conflict_cache_empty_miss_and_sentinels() {
         let _guard = TEST_GLOBAL_LOCK.blocking_lock();
-        let prev_mdl = EnableMDL.swap(false, Ordering::SeqCst);
+        let _mdl = crate::EnableMdlGuard::set(false);
         let prev_max = get_max_delta_schema_count();
         set_max_delta_schema_count(1024);
 
@@ -983,7 +983,6 @@ mod tests {
         assert_eq!(v.check(ts(4_000), 12, Some(&[]), true).1, CheckResult::Succ);
 
         set_max_delta_schema_count(prev_max);
-        EnableMDL.store(prev_mdl, Ordering::SeqCst);
     }
 
     #[test]

@@ -33,6 +33,9 @@ use tidb_sessionctx::session_mgr::SessionManager;
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+#[cfg(feature = "heap-prof")]
+use tidb_prof_conf as _;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "tidb-server",
@@ -327,6 +330,8 @@ fn cli_tikv_connections(matches: &clap::ArgMatches, args: &Args) -> Option<usize
 }
 
 fn main() {
+    #[cfg(feature = "heap-prof")]
+    tidb_prof_conf::ensure_linked();
     tidb_planner::register_expression_hooks();
     let matches = Args::command().get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
