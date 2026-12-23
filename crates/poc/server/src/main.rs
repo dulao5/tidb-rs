@@ -574,6 +574,7 @@ fn main() {
     };
     let effective_status_port =
         u16::try_from(tidb_cfg.status.status_port).unwrap_or(args.status_port);
+    status::register_local_profilers();
     let (addr, effective_socket) = if args.protocol_engine == "server" {
         match resolve_server_listen_targets(&effective_host, effective_port, &tidb_cfg.socket) {
             Ok(pair) => pair,

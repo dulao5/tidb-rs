@@ -43,7 +43,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use tidb_execdetails::clientgo::{
-    AtomicExecDetails, AtomicRUDetails, SnapshotRuntimeStats, TimeDetail,
+    AtomicExecDetails, AtomicRUDetails, RPCRuntimeStats, RegionRequestRuntimeStats,
+    RequestErrorStats, ScanDetail, SnapshotRuntimeStats, TimeDetail,
 };
 
 use tidb_base::Error;
@@ -783,39 +784,80 @@ impl Default for SnapshotOptions {
 }
 
 /// RAII drop guard that flushes a single call's `client-rust` [`tikv_client::SnapshotRuntimeStats`]
-/// `TimeDetail` into the snapshot's [`SnapshotRuntimeStats`] on completion, error, or cancellation.
+/// (`TimeDetail`, `ScanDetail`, RPC stats/errors, backoffs, and `ResolveLockTime`) into the
+/// snapshot's [`SnapshotRuntimeStats`] on completion, error, or cancellation.
 // glue: bridge client-rust per-snapshot SnapshotRuntimeStats into tidb-execdetails SnapshotRuntimeStats
-struct SnapshotTimeDetailGuard {
+struct SnapshotRuntimeStatsGuard {
     local: Arc<tikv_client::SnapshotRuntimeStats>,
     dst: Arc<SnapshotRuntimeStats>,
 }
 
-impl Drop for SnapshotTimeDetailGuard {
+impl Drop for SnapshotRuntimeStatsGuard {
     fn drop(&mut self) {
-        let td = self.local.time_detail();
+        let snap = self.local.snapshot();
         self.dst.record_time_detail(TimeDetail {
-            process_time: td.process_time,
-            suspend_time: td.suspend_time,
-            wait_time: td.wait_time,
-            kv_read_wall_time: td.kv_read_wall_time,
-            total_rpc_wall_time: td.total_rpc_wall_time,
+            process_time: snap.time_detail.process_time,
+            suspend_time: snap.time_detail.suspend_time,
+            wait_time: snap.time_detail.wait_time,
+            kv_read_wall_time: snap.time_detail.kv_read_wall_time,
+            total_rpc_wall_time: snap.time_detail.total_rpc_wall_time,
         });
+        self.dst.record_scan_detail(ScanDetail {
+            total_keys: snap.scan_detail.total_keys,
+            processed_keys: snap.scan_detail.processed_keys,
+            processed_keys_size: snap.scan_detail.processed_keys_size,
+            rocksdb_delete_skipped_count: snap.scan_detail.rocksdb_delete_skipped_count,
+            rocksdb_key_skipped_count: snap.scan_detail.rocksdb_key_skipped_count,
+            rocksdb_block_cache_hit_count: snap.scan_detail.rocksdb_block_cache_hit_count,
+            rocksdb_block_read_count: snap.scan_detail.rocksdb_block_read_count,
+            rocksdb_block_read_byte: snap.scan_detail.rocksdb_block_read_byte,
+            rocksdb_block_read_duration: snap.scan_detail.rocksdb_block_read_duration,
+            get_snapshot_duration: snap.scan_detail.get_snapshot_duration,
+        });
+        if !snap.rpc_stats.rpc_stats.is_empty()
+            || !snap.rpc_stats.err_stats.is_empty()
+            || snap.rpc_stats.other_err_cnt > 0
+        {
+            self.dst.record_rpc_stats(&RegionRequestRuntimeStats {
+                rpc_stats_list: snap
+                    .rpc_stats
+                    .rpc_stats
+                    .into_iter()
+                    .map(|s| RPCRuntimeStats {
+                        cmd: s.cmd.to_owned(),
+                        count: s.count,
+                        consume: s.consume_nanos,
+                    })
+                    .collect(),
+                error_stats: RequestErrorStats {
+                    err_stats: snap.rpc_stats.err_stats,
+                    other_err_cnt: snap.rpc_stats.other_err_cnt,
+                },
+            });
+        }
+        for (kind, times) in snap.backoff_times {
+            let sleep_ms = snap.backoff_sleep_ms.get(kind).copied().unwrap_or(0) as usize;
+            self.dst.record_backoff(kind, times as usize, sleep_ms);
+        }
+        if snap.resolve_lock_time > 0 {
+            self.dst.record_resolve_lock_time(snap.resolve_lock_time);
+        }
     }
 }
 
 /// Attaches a fresh per-call `client-rust` [`tikv_client::SnapshotRuntimeStats`] to `snap` when
 /// `dst` is `Some` (and clears it when `None`), returning a guard that flushes accumulated
-/// `TimeDetail` into `dst` on drop.
+/// snapshot stats into `dst` on drop.
 // glue: opt-in per-snapshot SnapshotRuntimeStats bridge
 fn attach_snapshot_runtime_stats(
     snap: &mut tikv_client::Snapshot,
     dst: Option<&Arc<SnapshotRuntimeStats>>,
-) -> Option<SnapshotTimeDetailGuard> {
+) -> Option<SnapshotRuntimeStatsGuard> {
     match dst {
         Some(dst) => {
             let local = Arc::new(tikv_client::SnapshotRuntimeStats::new());
             snap.set_runtime_stats(Some(Arc::clone(&local)));
-            Some(SnapshotTimeDetailGuard {
+            Some(SnapshotRuntimeStatsGuard {
                 local,
                 dst: Arc::clone(dst),
             })

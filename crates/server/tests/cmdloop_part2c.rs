@@ -1514,8 +1514,10 @@ async fn com_refresh_shutdown_stats_ping_gbk_input_decoder_and_show_session_upti
 
 struct StubGlobalVars;
 impl GlobalVarAccessor for StubGlobalVars {
-    fn get_global_sys_var(&self, _name: &str) -> Result<String, Error> {
-        Ok(String::new())
+    fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+        Ok(tidb_sessionctx::variable::get_sys_var(name)
+            .map(|sv| sv.value.clone())
+            .unwrap_or_default())
     }
     fn set_global_sys_var_only(&mut self, _n: &str, _v: &str, _u: bool) -> Result<(), Error> {
         Ok(())

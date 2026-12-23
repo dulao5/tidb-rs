@@ -1768,38 +1768,10 @@ pub(crate) fn collect_show_status(
 pub(crate) fn collect_show_session_states(
     sctx: &mut dyn SessionContext,
 ) -> Result<(Vec<u8>, Vec<u8>), Error> {
-    use tidb_privilege::ErrCannotMigrateSession;
-    use tidb_sessionctx::variable::variable::get_sys_vars;
-
-    // Active transactions cannot be migrated (Go session.go:4668-4673).
-    // Go's remaining migration-rejection checks (local temporary tables, advisory locks via
-    // `GET_LOCK`, `LOCK TABLES`, and open server-side cursors) are unreachable on a read-only
-    // tidb-rs node because none of those stateful write/lock/cursor sessions can exist here.
-    if sctx.txn_valid_and_internal().0 {
-        return Err(ErrCannotMigrateSession
-            .gen_with_stack_by_args(go_args!("session has an active transaction")));
-    }
+    let mut states = SessionStates::default();
+    sctx.encode_session_states(&mut states)?;
 
     let vars = sctx.get_session_vars_mut();
-    let mut states = SessionStates::default();
-    vars.encode_session_states(&mut states)?;
-    if let Some(handle) = &vars.state.session_binding_handle {
-        handle.encode_session_states(&mut states)?;
-    }
-
-    // Encode session system variables (Go session.go:4705-4743).
-    let mut sys_vars = HashMap::new();
-    for sv in get_sys_vars() {
-        if sv.has_none_scope() || !sv.has_session_scope() || sv.read_only {
-            continue;
-        }
-        let (val, keep) = vars.get_session_states_system_var(sv.name)?;
-        if !keep {
-            continue;
-        }
-        sys_vars.insert(sv.name.to_owned(), val);
-    }
-    states.system_vars = Some(sys_vars);
 
     // Encode prepared statements (Go TiDBContext.EncodeSessionStates, driver_tidb.go:440-458).
     // `param_types` stays empty because `tidb-session`'s `prepared_stmts` only stores SQL-text

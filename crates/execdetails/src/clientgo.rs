@@ -21,8 +21,9 @@
 //! - [`RUDetails`]'s `*uatomic.Float64` / `*uatomic.Duration` are plain values; `Clone` is a
 //!   deep copy, as Go's.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tidb_base::gostd::strconv::format_float;
 use tidb_base::gostd::time::{Duration, duration_string};
@@ -509,12 +510,168 @@ impl TimeDetail {
     }
 }
 
+/// `RPCRuntimeStats` indicates the RPC request count and consume time
+/// (`client-go` `locate.RPCRuntimeStats`, `internal/locate/region_request.go:151-156`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RPCRuntimeStats {
+    pub cmd: String,
+    pub count: u32,
+    pub consume: Duration,
+}
+
+/// `RequestErrorStats` records request error (region error label and RPC error) counts
+/// (`client-go` `locate.RequestErrorStats`, `internal/locate/region_request.go:136-141`).
+///
+/// Uses `BTreeMap` for deterministic output ordering (`M-MAPORDER`, D12.12 §9.2 item 5).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestErrorStats {
+    pub err_stats: BTreeMap<String, usize>,
+    pub other_err_cnt: usize,
+}
+
+impl RequestErrorStats {
+    /// Records an error label, checking `err_stats.len() < 16` first (matching `client-go`
+    /// `RequestErrorStats.RecordRPCErrorStats`, `internal/locate/region_request.go:195-200`):
+    /// once 16 distinct keys exist, every subsequent error increments `other_err_cnt`.
+    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.RequestErrorStats.RecordRPCErrorStats L1
+    pub fn record_rpc_error_stats(&mut self, err_label: &str) {
+        if self.err_stats.len() < 16 {
+            *self.err_stats.entry(err_label.to_owned()).or_insert(0) += 1;
+        } else {
+            self.other_err_cnt += 1;
+        }
+    }
+
+    /// Merges `other`'s error counts into `self`.
+    // glue: RequestErrorStats merge helper used by RegionRequestRuntimeStats::merge
+    pub fn merge(&mut self, other: &RequestErrorStats) {
+        for (err, &cnt) in &other.err_stats {
+            *self.err_stats.entry(err.clone()).or_insert(0) += cnt;
+        }
+        self.other_err_cnt += other.other_err_cnt;
+    }
+
+    /// Formats error counts (`"{err1:1, err2:2, other_error:1}"`, or `""` when empty).
+    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.RequestErrorStats.String L1 [M-MAPORDER]
+    pub fn string(&self) -> String {
+        if self.err_stats.is_empty() {
+            return String::new();
+        }
+        let mut buf = String::from("{");
+        for (err, &cnt) in &self.err_stats {
+            if buf.len() > 2 {
+                buf.push_str(", ");
+            }
+            buf.push_str(err);
+            buf.push(':');
+            buf.push_str(&cnt.to_string());
+        }
+        if self.other_err_cnt > 0 {
+            buf.push_str(", other_error:");
+            buf.push_str(&self.other_err_cnt.to_string());
+        }
+        buf.push('}');
+        buf
+    }
+}
+
+/// `RegionRequestRuntimeStats` records RPC request counts, durations, and error counts
+/// (`client-go` `locate.RegionRequestRuntimeStats`, `internal/locate/region_request.go:129-302`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegionRequestRuntimeStats {
+    pub rpc_stats_list: Vec<RPCRuntimeStats>,
+    pub error_stats: RequestErrorStats,
+}
+
+impl RegionRequestRuntimeStats {
+    /// Creates an empty [`RegionRequestRuntimeStats`].
+    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.NewRegionRequestRuntimeStats L1
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records one RPC attempt of command `cmd` taking `d` nanoseconds.
+    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.RegionRequestRuntimeStats.RecordRPCRuntimeStats L1
+    pub fn record_rpc_runtime_stats(&mut self, cmd: &str, d: Duration) {
+        for stat in &mut self.rpc_stats_list {
+            if stat.cmd == cmd {
+                stat.count = stat.count.saturating_add(1);
+                stat.consume = stat.consume.wrapping_add(d);
+                return;
+            }
+        }
+        self.rpc_stats_list.push(RPCRuntimeStats {
+            cmd: cmd.to_owned(),
+            count: 1,
+            consume: d,
+        });
+    }
+
+    /// Returns the total RPC count for `cmd`.
+    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.RegionRequestRuntimeStats.GetCmdRPCCount L1
+    pub fn get_cmd_rpc_count(&self, cmd: &str) -> u32 {
+        self.rpc_stats_list
+            .iter()
+            .find(|s| s.cmd == cmd)
+            .map_or(0, |s| s.count)
+    }
+
+    /// Merges `other` into `self`.
+    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.RegionRequestRuntimeStats.Merge L1
+    pub fn merge(&mut self, other: &RegionRequestRuntimeStats) {
+        for stat in &other.rpc_stats_list {
+            if let Some(existing) = self.rpc_stats_list.iter_mut().find(|s| s.cmd == stat.cmd) {
+                existing.count = existing.count.saturating_add(stat.count);
+                existing.consume = existing.consume.wrapping_add(stat.consume);
+            } else {
+                self.rpc_stats_list.push(stat.clone());
+            }
+        }
+        if !other.error_stats.err_stats.is_empty() || other.error_stats.other_err_cnt > 0 {
+            self.error_stats.merge(&other.error_stats);
+        }
+    }
+
+    /// Formats RPC counts, durations, and error counts (`Get:{num_rpc:1, total_time:324.3µs}`).
+    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.RegionRequestRuntimeStats.String L1
+    pub fn string(&self) -> String {
+        let mut buf = String::new();
+        for stat in &self.rpc_stats_list {
+            if !buf.is_empty() {
+                buf.push(',');
+            }
+            buf.push_str(&stat.cmd);
+            buf.push_str(":{num_rpc:");
+            buf.push_str(&stat.count.to_string());
+            buf.push_str(", total_time:");
+            buf.push_str(&format_duration(stat.consume));
+            buf.push('}');
+        }
+        let err_str = self.error_stats.string();
+        if !err_str.is_empty() {
+            buf.push_str(", rpc_errors:");
+            buf.push_str(&err_str);
+        }
+        buf
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct SnapshotStatsInner {
+    rpc_stats: Option<RegionRequestRuntimeStats>,
+    backoff_sleep_ms: BTreeMap<String, usize>,
+    backoff_times: BTreeMap<String, usize>,
+    scan_detail: ScanDetail,
+    resolve_lock_detail: ResolveLockDetail,
+}
+
 /// `SnapshotRuntimeStats` records the runtime stats of a KV snapshot
 /// (`client-go` `txnsnapshot.SnapshotRuntimeStats`, `txnkv/txnsnapshot/snapshot.go:1274-1382`).
 ///
-/// Currently accumulates TiKV `TimeDetail` atomically (RPC count, backoff, resolve-lock, and
-/// scan details are not yet populated by `client-rust`). [`Clone`] returns a deep copy of the
-/// current counters, matching Go's `SnapshotRuntimeStats.Clone()`.
+/// Accumulates TiKV `TimeDetail`, `ScanDetail`, `RegionRequestRuntimeStats` (RPC counts,
+/// durations, and error counts), per-type backoff counts/sleeps, and `ResolveLockDetail`.
+/// [`Clone`] returns a deep copy of the current counters, matching Go's
+/// `SnapshotRuntimeStats.Clone()`.
 #[derive(Debug, Default)]
 pub struct SnapshotRuntimeStats {
     process_time: AtomicI64,
@@ -522,6 +679,7 @@ pub struct SnapshotRuntimeStats {
     wait_time: AtomicI64,
     kv_read_wall_time: AtomicI64,
     total_rpc_wall_time: AtomicI64,
+    inner: Mutex<SnapshotStatsInner>,
 }
 
 impl Clone for SnapshotRuntimeStats {
@@ -538,16 +696,18 @@ impl SnapshotRuntimeStats {
         Self::default()
     }
 
-    /// Deep-copies the current atomic `TimeDetail` counters (`SnapshotRuntimeStats.Clone`).
-    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.SnapshotRuntimeStats.Clone L2
+    /// Deep-copies all accumulated counters (`SnapshotRuntimeStats.Clone`).
+    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.SnapshotRuntimeStats.Clone L1
     pub fn clone_snapshot(&self) -> Self {
         let td = self.get_time_detail();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Self {
             process_time: AtomicI64::new(td.process_time),
             suspend_time: AtomicI64::new(td.suspend_time),
             wait_time: AtomicI64::new(td.wait_time),
             kv_read_wall_time: AtomicI64::new(td.kv_read_wall_time),
             total_rpc_wall_time: AtomicI64::new(td.total_rpc_wall_time),
+            inner: Mutex::new(inner),
         }
     }
 
@@ -575,6 +735,77 @@ impl SnapshotRuntimeStats {
         }
     }
 
+    /// Merges `sd` into this snapshot's `ScanDetail` counters.
+    // glue: ScanDetail merge into SnapshotRuntimeStats
+    pub fn record_scan_detail(&self, sd: ScanDetail) {
+        if sd == ScanDetail::default() {
+            return;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scan_detail
+            .merge(&sd);
+    }
+
+    /// Merges `other`'s `RegionRequestRuntimeStats` into this snapshot's `rpc_stats`.
+    // glue: RegionRequestRuntimeStats merge into SnapshotRuntimeStats
+    pub fn record_rpc_stats(&self, other: &RegionRequestRuntimeStats) {
+        if other.rpc_stats_list.is_empty()
+            && other.error_stats.err_stats.is_empty()
+            && other.error_stats.other_err_cnt == 0
+        {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut g.rpc_stats {
+            Some(existing) => existing.merge(other),
+            None => g.rpc_stats = Some(other.clone()),
+        }
+    }
+
+    /// Records a single RPC attempt of command `cmd` taking `d` nanoseconds.
+    // glue: single-RPC helper for SnapshotRuntimeStats
+    pub fn record_rpc(&self, cmd: &str, d: Duration) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.rpc_stats
+            .get_or_insert_with(RegionRequestRuntimeStats::new)
+            .record_rpc_runtime_stats(cmd, d);
+    }
+
+    /// Records a single RPC or region error label.
+    // glue: single-error helper for SnapshotRuntimeStats
+    pub fn record_rpc_error(&self, err_label: &str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.rpc_stats
+            .get_or_insert_with(RegionRequestRuntimeStats::new)
+            .error_stats
+            .record_rpc_error_stats(err_label);
+    }
+
+    /// Records `times` backoffs of kind `kind` totalling `sleep_ms` milliseconds.
+    // glue: backoff recording helper for SnapshotRuntimeStats
+    pub fn record_backoff(&self, kind: &str, times: usize, sleep_ms: usize) {
+        if times == 0 {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *g.backoff_times.entry(kind.to_owned()).or_insert(0) += times;
+        *g.backoff_sleep_ms.entry(kind.to_owned()).or_insert(0) += sleep_ms;
+    }
+
+    /// Adds lock-resolution wall time in nanoseconds.
+    // glue: resolve-lock recording helper for SnapshotRuntimeStats
+    pub fn record_resolve_lock_time(&self, nanos: i64) {
+        if nanos == 0 {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.resolve_lock_detail.merge(&ResolveLockDetail {
+            resolve_lock_time: nanos,
+        });
+    }
+
     /// Returns a point-in-time snapshot of the accumulated `TimeDetail`.
     // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.SnapshotRuntimeStats.GetTimeDetail L1
     pub fn get_time_detail(&self) -> TimeDetail {
@@ -587,28 +818,115 @@ impl SnapshotRuntimeStats {
         }
     }
 
+    /// Returns a point-in-time snapshot of the accumulated `ScanDetail`.
+    // glue: ScanDetail getter for SnapshotRuntimeStats
+    pub fn get_scan_detail(&self) -> ScanDetail {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scan_detail
+    }
+
+    /// Returns a point-in-time snapshot of the accumulated `ResolveLockDetail`.
+    // glue: ResolveLockDetail getter for SnapshotRuntimeStats
+    pub fn get_resolve_lock_detail(&self) -> ResolveLockDetail {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_lock_detail
+    }
+
     /// Merges `other`'s accumulated counters into `self`.
-    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.SnapshotRuntimeStats.Merge L2
+    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.SnapshotRuntimeStats.Merge L1
     pub fn merge(&self, other: &SnapshotRuntimeStats) {
         self.record_time_detail(other.get_time_detail());
+        let other_inner = other
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(other_rpc) = &other_inner.rpc_stats {
+            g.rpc_stats
+                .get_or_insert_with(RegionRequestRuntimeStats::new)
+                .merge(other_rpc);
+        }
+        for (k, v) in other_inner.backoff_sleep_ms {
+            *g.backoff_sleep_ms.entry(k).or_insert(0) += v;
+        }
+        for (k, v) in other_inner.backoff_times {
+            *g.backoff_times.entry(k).or_insert(0) += v;
+        }
+        g.scan_detail.merge(&other_inner.scan_detail);
+        g.resolve_lock_detail
+            .merge(&other_inner.resolve_lock_detail);
     }
 
     /// Formats the snapshot's runtime stats for `EXPLAIN ANALYZE` (`SnapshotRuntimeStats.String`).
-    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.SnapshotRuntimeStats.String L2
+    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.SnapshotRuntimeStats.String L1 [M-MAPORDER]
     pub fn string(&self) -> String {
-        self.get_time_detail().string()
+        let td = self.get_time_detail();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut buf = String::new();
+        if let Some(rpc_stats) = &g.rpc_stats {
+            buf.push_str(&rpc_stats.string());
+        }
+        for (k, &v) in &g.backoff_times {
+            if !buf.is_empty() {
+                buf.push(',');
+            }
+            let ms = g.backoff_sleep_ms.get(k).copied().unwrap_or(0);
+            let d = (ms as i64).saturating_mul(1_000_000);
+            buf.push_str(k);
+            buf.push_str("_backoff:{num:");
+            buf.push_str(&v.to_string());
+            buf.push_str(", total_time:");
+            buf.push_str(&format_duration(d));
+            buf.push('}');
+        }
+        let time_detail = td.string();
+        if !time_detail.is_empty() {
+            if !buf.is_empty() {
+                buf.push_str(", ");
+            }
+            buf.push_str(&time_detail);
+        }
+        if g.resolve_lock_detail.resolve_lock_time > 0 {
+            if !buf.is_empty() {
+                buf.push_str(", ");
+            }
+            buf.push_str("resolve_lock_time:");
+            buf.push_str(&format_duration(g.resolve_lock_detail.resolve_lock_time));
+        }
+        let scan_detail = g.scan_detail.string();
+        if !scan_detail.is_empty() {
+            if !buf.is_empty() {
+                buf.push_str(", ");
+            }
+            buf.push_str(&scan_detail);
+        }
+        buf
     }
 
-    /// `GetCmdRPCCount(tikvrpc.CmdGet)` (RPC counts are not yet collected by `client-rust`).
-    // glue: client-go SnapshotRuntimeStats.GetCmdRPCCount (not yet collected)
+    /// Returns the RPC count for command `cmd` (`SnapshotRuntimeStats.GetCmdRPCCount`).
+    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.SnapshotRuntimeStats.GetCmdRPCCount L1
+    pub fn get_cmd_rpc_count(&self, cmd: &str) -> i64 {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.rpc_stats
+            .as_ref()
+            .map_or(0, |s| i64::from(s.get_cmd_rpc_count(cmd)))
+    }
+
+    /// `GetCmdRPCCount(tikvrpc.CmdGet)`.
+    // glue: typed wrapper for SnapshotRuntimeStats::get_cmd_rpc_count("Get")
     pub fn get_cmd_rpc_count_get(&self) -> i64 {
-        0
+        self.get_cmd_rpc_count("Get")
     }
 
-    /// `GetCmdRPCCount(tikvrpc.CmdBatchGet)` (RPC counts are not yet collected by `client-rust`).
-    // glue: client-go SnapshotRuntimeStats.GetCmdRPCCount (not yet collected)
+    /// `GetCmdRPCCount(tikvrpc.CmdBatchGet)`.
+    // glue: typed wrapper for SnapshotRuntimeStats::get_cmd_rpc_count("BatchGet")
     pub fn get_cmd_rpc_count_batch_get(&self) -> i64 {
-        0
+        self.get_cmd_rpc_count("BatchGet")
     }
 }
 
@@ -875,4 +1193,97 @@ pub fn bytes_to_string(num_bytes: i64) -> String {
         return format!("{} KB", format_float(kb, b'g', -1, 64));
     }
     format!("{num_bytes} Bytes")
+}
+
+#[cfg(test)]
+mod snapshot_runtime_stats_tests {
+    use super::*;
+
+    #[test]
+    fn request_error_stats_caps_at_16_and_formats_deterministically() {
+        let mut stats = RequestErrorStats::default();
+        assert_eq!(stats.string(), "");
+        // Before 16 distinct keys, repeating "err_00" increments its own counter.
+        stats.record_rpc_error_stats("err_00");
+        stats.record_rpc_error_stats("err_00");
+        for i in (1..16).rev() {
+            stats.record_rpc_error_stats(&format!("err_{i:02}"));
+        }
+        // Once len == 16, even an already-recorded key increments other_err_cnt (Go order).
+        stats.record_rpc_error_stats("err_00");
+        stats.record_rpc_error_stats("overflow_a");
+        stats.record_rpc_error_stats("overflow_b");
+        assert_eq!(stats.err_stats.len(), 16);
+        assert_eq!(stats.err_stats.get("err_00"), Some(&2));
+        assert_eq!(stats.other_err_cnt, 3);
+        let s = stats.string();
+        assert!(s.starts_with("{err_00:2, err_01:1, "), "{s}");
+        assert!(s.ends_with(", other_error:3}"), "{s}");
+    }
+
+    #[test]
+    fn region_request_runtime_stats_records_merges_and_formats() {
+        let mut a = RegionRequestRuntimeStats::new();
+        a.record_rpc_runtime_stats("Get", 200_000);
+        a.record_rpc_runtime_stats("Get", 124_300);
+        assert_eq!(a.get_cmd_rpc_count("Get"), 2);
+        assert_eq!(a.get_cmd_rpc_count("BatchGet"), 0);
+        assert_eq!(a.string(), "Get:{num_rpc:2, total_time:324.3µs}");
+
+        let mut b = RegionRequestRuntimeStats::new();
+        b.record_rpc_runtime_stats("BatchGet", 500_000);
+        b.error_stats.record_rpc_error_stats("not_leader");
+        a.merge(&b);
+        assert_eq!(a.get_cmd_rpc_count("Get"), 2);
+        assert_eq!(a.get_cmd_rpc_count("BatchGet"), 1);
+        assert_eq!(
+            a.string(),
+            "Get:{num_rpc:2, total_time:324.3µs},BatchGet:{num_rpc:1, total_time:500µs}, rpc_errors:{not_leader:1}"
+        );
+    }
+
+    #[test]
+    fn snapshot_runtime_stats_full_string_clone_and_merge() {
+        let s = SnapshotRuntimeStats::new();
+        s.record_rpc("Get", 324_300);
+        s.record_backoff("txnLockFast", 1, 2);
+        s.record_backoff("regionMiss", 2, 5);
+        s.record_time_detail(TimeDetail {
+            process_time: 44_300,
+            wait_time: 60_400,
+            kv_read_wall_time: 108_900,
+            total_rpc_wall_time: 159_500,
+            ..Default::default()
+        });
+        s.record_resolve_lock_time(1_500_000);
+        s.record_scan_detail(ScanDetail {
+            total_keys: 1,
+            processed_keys: 1,
+            processed_keys_size: 41,
+            get_snapshot_duration: 15_700,
+            rocksdb_block_cache_hit_count: 2,
+            ..Default::default()
+        });
+
+        assert_eq!(s.get_cmd_rpc_count_get(), 1);
+        assert_eq!(s.get_cmd_rpc_count_batch_get(), 0);
+        assert_eq!(
+            s.string(),
+            "Get:{num_rpc:1, total_time:324.3µs},regionMiss_backoff:{num:2, total_time:5ms},txnLockFast_backoff:{num:1, total_time:2ms}, time_detail: {total_process_time: 44.3µs, total_wait_time: 60.4µs, total_kv_read_wall_time: 108.9µs, tikv_wall_time: 159.5µs}, resolve_lock_time:1.5ms, scan_detail: {total_process_keys: 1, total_process_keys_size: 41, total_keys: 1, get_snapshot_time: 15.7µs, rocksdb: {block: {cache_hit_count: 2}}}"
+        );
+
+        let cloned = s.clone();
+        s.merge(&cloned);
+        assert_eq!(s.get_cmd_rpc_count_get(), 2);
+        assert_eq!(s.get_scan_detail().processed_keys, 2);
+        assert_eq!(s.get_resolve_lock_detail().resolve_lock_time, 3_000_000);
+
+        // TimeDetail-only fallback (no RPC stats recorded) does not emit a leading comma.
+        let td_only = SnapshotRuntimeStats::new();
+        td_only.record_time_detail(TimeDetail {
+            process_time: 10_000,
+            ..Default::default()
+        });
+        assert_eq!(td_only.string(), "time_detail: {total_process_time: 10µs}");
+    }
 }

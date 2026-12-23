@@ -627,6 +627,8 @@ static PARSE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
 });
 static PARSE_GENERAL: LazyLock<Histogram> =
     LazyLock::new(|| PARSE_DURATION.with_label_values(&[GENERAL]));
+static PARSE_INTERNAL: LazyLock<Histogram> =
+    LazyLock::new(|| PARSE_DURATION.with_label_values(&["internal"]));
 
 static COMPILE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     histogram_vec(
@@ -736,6 +738,63 @@ static LOAD_SCHEMA_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
         &["type"],
     )
 });
+
+static LOAD_SCHEMA_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "domain", "load_schema_duration_seconds"),
+        "Bucketed histogram of processing time (s) in load schema.",
+        exp_buckets(0.001, 2.0, 20),
+        &["action"],
+    )
+});
+
+static INFO_CACHE_COUNTERS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "domain", "infocache_counters"),
+        "Counters of infoCache: get/hit.",
+        &["action", "type"],
+    )
+});
+
+/// Pre-bound infoschema cache and load-schema metric series
+/// (Go `pkg/infoschema/metrics/metrics.go:23-58`).
+#[derive(Clone)]
+pub struct InfoSchemaMetrics {
+    pub get_latest_counter: IntCounter,
+    pub get_ts_counter: IntCounter,
+    pub get_version_counter: IntCounter,
+    pub hit_latest_counter: IntCounter,
+    pub hit_ts_counter: IntCounter,
+    pub hit_version_counter: IntCounter,
+    pub load_schema_counter_snapshot: IntCounter,
+    pub load_schema_duration_total: Histogram,
+    pub load_schema_duration_load_diff: Histogram,
+    pub load_schema_duration_load_all: Histogram,
+}
+
+impl InfoSchemaMetrics {
+    /// Initializes all 10 infoschema metric children matching Go `InitMetricsVars`.
+    pub fn new() -> Self {
+        Self {
+            get_latest_counter: INFO_CACHE_COUNTERS.with_label_values(&["get", "latest"]),
+            get_ts_counter: INFO_CACHE_COUNTERS.with_label_values(&["get", "ts"]),
+            get_version_counter: INFO_CACHE_COUNTERS.with_label_values(&["get", "version"]),
+            hit_latest_counter: INFO_CACHE_COUNTERS.with_label_values(&["hit", "latest"]),
+            hit_ts_counter: INFO_CACHE_COUNTERS.with_label_values(&["hit", "ts"]),
+            hit_version_counter: INFO_CACHE_COUNTERS.with_label_values(&["hit", "version"]),
+            load_schema_counter_snapshot: LOAD_SCHEMA_COUNTER.with_label_values(&["snapshot"]),
+            load_schema_duration_total: LOAD_SCHEMA_DURATION.with_label_values(&["total"]),
+            load_schema_duration_load_diff: LOAD_SCHEMA_DURATION.with_label_values(&["load-diff"]),
+            load_schema_duration_load_all: LOAD_SCHEMA_DURATION.with_label_values(&["load-all"]),
+        }
+    }
+}
+
+impl Default for InfoSchemaMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // tidb_domain_infoschema_v2_cache* (Go pkg/metrics/infoschema.go `InitInfoSchemaV2Metrics`).
@@ -1148,12 +1207,7 @@ fn register_all() {
     CONN_IDLE.with_label_values(&["1"]);
     LazyLock::force(&SERVER_INFO);
     LazyLock::force(&TOKENS);
-    LazyLock::force(&PARSE_GENERAL);
-    LazyLock::force(&COMPILE_GENERAL);
-    LazyLock::force(&EXECUTE_GENERAL);
-    LazyLock::force(&TXN_OPTIMISTIC_COMMIT);
-    LazyLock::force(&TXN_OPTIMISTIC_ABORT);
-    LazyLock::force(&STATEMENT_PER_TRANSACTION_CHILDREN);
+    init_session_metrics_vars();
     LazyLock::force(&SCHEMA_LEASE_ERROR_COUNTER);
     LazyLock::force(&LEASE_EXPIRE_TIME);
     LazyLock::force(&LOAD_SCHEMA_COUNTER);
@@ -1756,7 +1810,44 @@ pub fn statement(t: StmtType) {
 }
 
 pub fn parse_duration(d: Duration) {
-    PARSE_GENERAL.observe(d.as_secs_f64());
+    parse_duration_scoped(d, false);
+}
+
+/// Observes `tidb_session_parse_duration_seconds{sql_type}` (`"internal"` vs `"general"`,
+/// Go `SessionExecuteParseDurationInternal` / `SessionExecuteParseDurationGeneral`).
+pub fn parse_duration_scoped(d: Duration, internal: bool) {
+    let hist = if internal {
+        &*PARSE_INTERNAL
+    } else {
+        &*PARSE_GENERAL
+    };
+    hist.observe(d.as_secs_f64());
+}
+
+/// Pre-initializes the session metrics children (`pkg/session/metrics.InitMetricsVars`).
+pub fn init_session_metrics_vars() {
+    LazyLock::force(&PARSE_GENERAL);
+    LazyLock::force(&PARSE_INTERNAL);
+    LazyLock::force(&COMPILE_GENERAL);
+    LazyLock::force(&EXECUTE_GENERAL);
+    LazyLock::force(&TXN_OPTIMISTIC_COMMIT);
+    LazyLock::force(&TXN_OPTIMISTIC_ABORT);
+    for pessimistic in [false, true] {
+        for (end_idx, tp) in [(0, "commit"), (1, "rollback"), (2, "abort")] {
+            for internal in [false, true] {
+                let mode = if pessimistic {
+                    "pessimistic"
+                } else {
+                    "optimistic"
+                };
+                let scope = if internal { "internal" } else { GENERAL };
+                TRANSACTION_DURATION_CHILDREN[usize::from(pessimistic)][end_idx]
+                    [usize::from(internal)]
+                .get_or_init(|| TRANSACTION_DURATION.with_label_values(&[mode, tp, scope]));
+            }
+        }
+    }
+    LazyLock::force(&STATEMENT_PER_TRANSACTION_CHILDREN);
 }
 
 pub fn compile_duration(d: Duration) {

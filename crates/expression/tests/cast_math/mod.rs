@@ -320,8 +320,8 @@ impl AdvisoryLockContext for Misc2bMockLockCtx {
         Ok(())
     }
 
-    fn is_used_advisory_lock(&self, name: &str) -> u64 {
-        self.held.lock().unwrap().get(name).copied().unwrap_or(0)
+    fn is_used_advisory_lock(&self, name: &str) -> Result<u64, tidb_base::Error> {
+        Ok(self.held.lock().unwrap().get(name).copied().unwrap_or(0))
     }
 
     fn release_advisory_lock(&self, name: &str) -> bool {
