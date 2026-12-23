@@ -175,24 +175,35 @@ pub struct ClientRustStore {
     cache_sender: CopSender,
     /// Shared GC safe point cache checked before returning coprocessor responses.
     safe_point: Arc<SafePointCache>,
-    /// Per-address gRPC channel cache shared across `kv.TiDB` coprocessor and `Diagnostics`
-    /// RPCs so repeated cluster queries reuse HTTP/2 connections instead of redialing per call.
-    grpc_channels: Arc<tokio::sync::RwLock<HashMap<String, tonic::transport::Channel>>>,
+    /// Per-(address, connect_timeout) gRPC channel cache shared across `kv.TiDB` coprocessor
+    /// (5 s connect timeout matching client-go `dialTimeout`) and `Diagnostics` RPCs (20 s
+    /// default connect timeout matching Go `grpc-go` `minConnectTimeout`) so repeated cluster
+    /// queries reuse HTTP/2 connections without mixing different baked-in connect timeouts.
+    grpc_channels: Arc<tokio::sync::RwLock<HashMap<(String, Duration), tonic::transport::Channel>>>,
 }
 
-/// Looks up or dials a cached tonic gRPC channel for `addr`.
-// glue: per-addr tonic Channel cache over client-rust DiagClient::connect_grpc
+/// gRPC connect timeout for coprocessor RPCs (`EndpointType::TiDB`), matching Go `client-go`
+/// `dialTimeout = 5 * time.Second`.
+const COPR_GRPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Looks up or dials a cached tonic gRPC channel for `(addr, connect_timeout)`.
+// glue: per-(addr, timeout) tonic Channel cache over client-rust DiagClient::connect_grpc_with_timeout
 async fn connect_grpc_cached_inner(
     diag: &DiagClient,
-    cache: &tokio::sync::RwLock<HashMap<String, tonic::transport::Channel>>,
+    cache: &tokio::sync::RwLock<HashMap<(String, Duration), tonic::transport::Channel>>,
     addr: &str,
+    connect_timeout: Duration,
 ) -> Result<tonic::transport::Channel, Box<tikv_client::Error>> {
-    if let Some(ch) = cache.read().await.get(addr).cloned() {
+    let key = (addr.to_owned(), connect_timeout);
+    if let Some(ch) = cache.read().await.get(&key).cloned() {
         return Ok(ch);
     }
-    let ch = diag.connect_grpc(addr).await.map_err(Box::new)?;
+    let ch = diag
+        .connect_grpc_with_timeout(addr, connect_timeout)
+        .await
+        .map_err(Box::new)?;
     let mut guard = cache.write().await;
-    Ok(guard.entry(addr.to_owned()).or_insert(ch).clone())
+    Ok(guard.entry(key).or_insert(ch).clone())
 }
 
 impl ClientRustStore {
@@ -225,20 +236,31 @@ impl ClientRustStore {
         })
     }
 
-    /// Returns a cached tonic gRPC channel to `addr`, dialing via [`DiagClient::connect_grpc`]
-    /// on first use.
-    // glue: per-addr gRPC channel cache for Diagnostics / TiDB coprocessor RPCs
+    /// Returns a cached tonic gRPC channel to `addr` for Diagnostics RPCs, dialing with
+    /// [`tikv_client::DEFAULT_GRPC_CONNECT_TIMEOUT`] (20 s, matching Go `grpc-go`
+    /// `minConnectTimeout`) on first use.
+    // glue: per-addr gRPC channel cache for Diagnostics RPCs (20s connect timeout)
     pub(crate) async fn connect_grpc_cached(
         &self,
         addr: &str,
     ) -> Result<tonic::transport::Channel, Box<tikv_client::Error>> {
-        connect_grpc_cached_inner(&self.client.diag_client(), &self.grpc_channels, addr).await
+        connect_grpc_cached_inner(
+            &self.client.diag_client(),
+            &self.grpc_channels,
+            addr,
+            tikv_client::DEFAULT_GRPC_CONNECT_TIMEOUT,
+        )
+        .await
     }
 
-    /// Evicts a cached gRPC channel (e.g. after a transport error so the next call redials).
-    // glue: evicts broken channel from per-addr gRPC channel cache
+    /// Evicts a cached Diagnostics gRPC channel (e.g. after a transport error so the next call
+    /// redials).
+    // glue: evicts broken channel from per-addr Diagnostics gRPC channel cache
     pub(crate) async fn evict_grpc_channel(&self, addr: &str) {
-        self.grpc_channels.write().await.remove(addr);
+        self.grpc_channels
+            .write()
+            .await
+            .remove(&(addr.to_owned(), tikv_client::DEFAULT_GRPC_CONNECT_TIMEOUT));
     }
 
     /// client-go `RegionCache.LoadRegionsInKeyRange(bo, startKey, endKey)`: the locations of
@@ -335,7 +357,7 @@ impl TiKVRegionCache for ClientRustStore {
 pub struct ClientRustHelper {
     sender: CopSender,
     diag: DiagClient,
-    grpc_channels: Arc<tokio::sync::RwLock<HashMap<String, tonic::transport::Channel>>>,
+    grpc_channels: Arc<tokio::sync::RwLock<HashMap<(String, Duration), tonic::transport::Channel>>>,
     trace_span: Option<tidb_execdetails::tracing::util::SpanHandle>,
     source_stmt: Option<tikv_client::SourceStmtInfo>,
 }
@@ -390,7 +412,7 @@ impl ClientHelper for ClientRustHelper {
         Ok((r.resp, ctx, addr))
     }
 
-    // glue: ClientHelper.SendReqCtx (EndpointType::TiDB) over client-rust DiagClient::connect_grpc + TikvClient::coprocessor
+    // glue: ClientHelper.SendReqCtx (EndpointType::TiDB) over client-rust DiagClient::connect_grpc_with_timeout(5s) + TikvClient::coprocessor
     async fn send_tidb_cop_req(
         &self,
         bo: &mut ClientRustBackoffer,
@@ -407,9 +429,14 @@ impl ClientHelper for ClientRustHelper {
         let grpc_channels = Arc::clone(&self.grpc_channels);
         let rpc_fut = std::pin::pin!(async move {
             let fut = async {
-                let channel = connect_grpc_cached_inner(&diag, &grpc_channels, &addr)
-                    .await
-                    .map_err(|e| format_tidb_conn_err(&addr, &e))?;
+                let channel = connect_grpc_cached_inner(
+                    &diag,
+                    &grpc_channels,
+                    &addr,
+                    COPR_GRPC_CONNECT_TIMEOUT,
+                )
+                .await
+                .map_err(|e| format_tidb_conn_err(&addr, &e))?;
                 let mut client = TikvClient::new(channel)
                     .max_decoding_message_size(usize::MAX)
                     .max_encoding_message_size(usize::MAX);
@@ -425,7 +452,10 @@ impl ClientHelper for ClientRustHelper {
                         ))
                     }
                     Err(status) => {
-                        grpc_channels.write().await.remove(&addr);
+                        grpc_channels
+                            .write()
+                            .await
+                            .remove(&(addr.clone(), COPR_GRPC_CONNECT_TIMEOUT));
                         Err(format_tidb_conn_err(&addr, &status))
                     }
                 }
