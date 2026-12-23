@@ -683,12 +683,14 @@ impl Manager {
         syncer.last_sync_time = Some(now);
         let res = self.do_sync(&mut syncer).await;
         tidb_metrics::observe_runaway_syncer_duration(now.elapsed().as_secs_f64());
-        tidb_metrics::set_runaway_syncer_checkpoint_watch(checkpoint_gauge_value(
-            &syncer.new_watch_reader.check_point,
-        ));
-        tidb_metrics::set_runaway_syncer_checkpoint_watch_done(checkpoint_gauge_value(
-            &syncer.deletion_watch_reader.check_point,
-        ));
+        if res.is_ok() {
+            tidb_metrics::set_runaway_syncer_checkpoint_watch(checkpoint_gauge_value(
+                &syncer.new_watch_reader.check_point,
+            ));
+            tidb_metrics::set_runaway_syncer_checkpoint_watch_done(checkpoint_gauge_value(
+                &syncer.deletion_watch_reader.check_point,
+            ));
+        }
         if res.is_ok() {
             tidb_metrics::inc_runaway_syncer_ok();
         } else {
