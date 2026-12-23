@@ -606,7 +606,7 @@ impl ConfigInspection {
                     status_address: String::new(),
                     item: item.to_owned(),
                     actual: block_size.to_string(),
-                    expected: format!("< {:.0}", memory_size * 0.45),
+                    expected: format!("< {}", fmt_go_fixed(memory_size * 0.45, 0)),
                     severity: "warning".to_owned(),
                     detail,
                     degree: 0.0,
@@ -754,7 +754,10 @@ impl RuleChecker for InspectVirtualMemUsage {
             instance: row.first().map(datum_as_string).unwrap_or_default(),
             status_address: String::new(),
             item: self.get_item(),
-            actual: format!("{:.1}%", row.get(1).map(datum_as_float64).unwrap_or(0.0)),
+            actual: format!(
+                "{}%",
+                fmt_go_fixed(row.get(1).map(datum_as_float64).unwrap_or(0.0), 1)
+            ),
             expected: "< 70%".to_owned(),
             severity: "warning".to_owned(),
             detail: "the memory-usage is too high".to_owned(),
@@ -786,7 +789,7 @@ impl RuleChecker for InspectSwapMemoryUsed {
             instance: row.first().map(datum_as_string).unwrap_or_default(),
             status_address: String::new(),
             item: self.get_item(),
-            actual: format!("{:.1}", row.get(1).map(datum_as_float64).unwrap_or(0.0)),
+            actual: fmt_go_fixed(row.get(1).map(datum_as_float64).unwrap_or(0.0), 1),
             expected: "0".to_owned(),
             severity: "warning".to_owned(),
             detail: String::new(),
@@ -819,7 +822,10 @@ impl RuleChecker for InspectDiskUsage {
             instance: row.first().map(datum_as_string).unwrap_or_default(),
             status_address: String::new(),
             item: self.get_item(),
-            actual: format!("{:.1}%", row.get(2).map(datum_as_float64).unwrap_or(0.0)),
+            actual: format!(
+                "{}%",
+                fmt_go_fixed(row.get(2).map(datum_as_float64).unwrap_or(0.0), 1)
+            ),
             expected: "< 70%".to_owned(),
             severity: "warning".to_owned(),
             detail: format!("the disk-usage of {device} is too high"),
@@ -856,8 +862,11 @@ impl RuleChecker for InspectCPULoad {
             instance: row.first().map(datum_as_string).unwrap_or_default(),
             status_address: String::new(),
             item: item.clone(),
-            actual: format!("{:.1}", row.get(1).map(datum_as_float64).unwrap_or(0.0)),
-            expected: format!("< {:.1}", row.get(2).map(datum_as_float64).unwrap_or(0.0)),
+            actual: fmt_go_fixed(row.get(1).map(datum_as_float64).unwrap_or(0.0), 1),
+            expected: format!(
+                "< {}",
+                fmt_go_fixed(row.get(2).map(datum_as_float64).unwrap_or(0.0), 1)
+            ),
             severity: "warning".to_owned(),
             detail: format!("{item} should less than (cpu_logical_cores * 0.7)"),
             degree: 0.0,
@@ -943,10 +952,13 @@ impl CriticalErrorInspection {
                         values.push(row.get(i + 1).map(datum_as_string).unwrap_or_default());
                     }
                     let total = row.get(1 + rest.len()).map(datum_as_float64).unwrap_or(0.0);
-                    (format!("{total:.2}({})", values.join(", ")), total)
+                    (
+                        format!("{}({})", fmt_go_fixed(total, 2), values.join(", ")),
+                        total,
+                    )
                 } else {
                     let total = row.get(1).map(datum_as_float64).unwrap_or(0.0);
-                    (format!("{total:.2}"), total)
+                    (fmt_go_fixed(total, 2), total)
                 };
                 let detail = format!("the total number of errors about '{item}' is too many");
                 results.push(InspectionResult {
@@ -1151,17 +1163,16 @@ impl ThresholdCheckInspection {
             if !filter.enable(rule.item) {
                 continue;
             }
+            let thr_sql = fmt_go_fixed(rule.threshold, 6);
             let sql = if !rule.config_key.is_empty() {
                 format!(
-                    "select t1.status_address, t1.cpu, (t2.value * {thr:.6}) as threshold, t2.value from\n\t\t\t\t(select status_address, max(sum_value) as cpu from (select instance as status_address, sum(value) as sum_value from metrics_schema.tikv_thread_cpu {condition} and name like '{comp}' group by instance, time) as tmp group by tmp.status_address) as t1 join\n\t\t\t\t(select instance, value from information_schema.cluster_config where type='tikv' and `key` = '{key}') as t2 join\n\t\t\t\t(select instance,status_address from information_schema.cluster_info where type='tikv') as t3\n\t\t\t\ton t1.status_address=t3.status_address and t2.instance=t3.instance where t1.cpu > (t2.value * {thr:.6})",
-                    thr = rule.threshold,
+                    "select t1.status_address, t1.cpu, (t2.value * {thr_sql}) as threshold, t2.value from\n\t\t\t\t(select status_address, max(sum_value) as cpu from (select instance as status_address, sum(value) as sum_value from metrics_schema.tikv_thread_cpu {condition} and name like '{comp}' group by instance, time) as tmp group by tmp.status_address) as t1 join\n\t\t\t\t(select instance, value from information_schema.cluster_config where type='tikv' and `key` = '{key}') as t2 join\n\t\t\t\t(select instance,status_address from information_schema.cluster_info where type='tikv') as t3\n\t\t\t\ton t1.status_address=t3.status_address and t2.instance=t3.instance where t1.cpu > (t2.value * {thr_sql})",
                     comp = rule.component,
                     key = rule.config_key,
                 )
             } else {
                 format!(
-                    "select t1.instance, t1.cpu, {thr:.6} from\n\t\t\t\t(select instance, max(value) as cpu from metrics_schema.tikv_thread_cpu {condition} and name like '{comp}' group by instance) as t1\n\t\t\t\twhere t1.cpu > {thr:.6};",
-                    thr = rule.threshold,
+                    "select t1.instance, t1.cpu, {thr_sql} from\n\t\t\t\t(select instance, max(value) as cpu from metrics_schema.tikv_thread_cpu {condition} and name like '{comp}' group by instance) as t1\n\t\t\t\twhere t1.cpu > {thr_sql};",
                     comp = rule.component,
                 )
             };
@@ -1175,14 +1186,22 @@ impl ThresholdCheckInspection {
             for row in rows {
                 let status_addr = row.first().map(datum_as_string).unwrap_or_default();
                 let cpu = row.get(1).map(datum_as_float64).unwrap_or(0.0);
+                // Note: for config-less rules such as `split-check-cpu`, column 2 is a DECIMAL
+                // literal (`0.800000`). Go's `row.GetFloat64(2)` (`inspection_result.go:829-845`)
+                // reinterprets raw DECIMAL column bytes as float64 (`0.00`), which `datum_as_float64`
+                // intentionally mirrors (returning `0.0` -> `"< 0.00"`).
                 let thr = row.get(2).map(datum_as_float64).unwrap_or(0.0);
-                let actual = format!("{cpu:.2}");
+                let actual = fmt_go_fixed(cpu, 2);
                 let degree = (cpu - thr).abs() / cpu.max(thr);
                 let expected = if !rule.config_key.is_empty() {
                     let cfg_val = row.get(3).map(datum_as_string).unwrap_or_default();
-                    format!("< {thr:.2}, config: {}={cfg_val}", rule.config_key)
+                    format!(
+                        "< {}, config: {}={cfg_val}",
+                        fmt_go_fixed(thr, 2),
+                        rule.config_key
+                    )
                 } else {
-                    format!("< {thr:.2}")
+                    format!("< {}", fmt_go_fixed(thr, 2))
                 };
                 let detail = format!(
                     "the '{}' max cpu-usage of {status_addr} tikv is too high",
@@ -1375,15 +1394,17 @@ impl ThresholdCheckInspection {
                 condition.clone()
             };
             let factor = if rule.factor == 0.0 { 1.0 } else { rule.factor };
+            let factor_s = fmt_go_fixed(factor, 0);
+            let thr_sql = fmt_go_fixed(rule.threshold, 6);
             let sql = if rule.is_min {
                 format!(
-                    "select instance, min(value)/{factor:.0} as min_value from metrics_schema.{} {cond} group by instance having min_value < {:.6};",
-                    rule.tbl, rule.threshold
+                    "select instance, min(value)/{factor_s} as min_value from metrics_schema.{} {cond} group by instance having min_value < {thr_sql};",
+                    rule.tbl
                 )
             } else {
                 format!(
-                    "select instance, max(value)/{factor:.0} as max_value from metrics_schema.{} {cond} group by instance having max_value > {:.6};",
-                    rule.tbl, rule.threshold
+                    "select instance, max(value)/{factor_s} as max_value from metrics_schema.{} {cond} group by instance having max_value > {thr_sql};",
+                    rule.tbl
                 )
             };
             let rows = match ictx.query_raw(&sql).await {
@@ -1396,12 +1417,12 @@ impl ThresholdCheckInspection {
             for row in rows {
                 let status_addr = row.first().map(datum_as_string).unwrap_or_default();
                 let val = row.get(1).map(datum_as_float64).unwrap_or(0.0);
-                let actual = format!("{val:.3}");
+                let actual = fmt_go_fixed(val, 3);
                 let degree = (val - rule.threshold).abs() / val.max(rule.threshold);
                 let expected = if rule.is_min {
-                    format!("> {:.3}", rule.threshold)
+                    format!("> {}", fmt_go_fixed(rule.threshold, 3))
                 } else {
-                    format!("< {:.3}", rule.threshold)
+                    format!("< {}", fmt_go_fixed(rule.threshold, 3))
                 };
                 let detail = if rule.detail.is_empty() {
                     if rule.item.ends_with("duration") {
@@ -1517,11 +1538,13 @@ impl ThresholdCheckInspection {
                         instance: address.clone(),
                         status_address: String::new(),
                         item: "leader-drop".to_owned(),
-                        actual: format!("{:.0}", last_value - v),
-                        expected: format!("<= {threshold:.0}"),
+                        actual: fmt_go_fixed(last_value - v, 0),
+                        expected: format!("<= {}", fmt_go_fixed(threshold, 0)),
                         severity: level.to_owned(),
                         detail: format!(
-                            "{address} tikv has too many leader-drop around time {tm}, leader count from {last_value:.0} drop to {v:.0}"
+                            "{address} tikv has too many leader-drop around time {tm}, leader count from {} drop to {}",
+                            fmt_go_fixed(last_value, 0),
+                            fmt_go_fixed(v, 0)
                         ),
                         degree: last_value - v,
                     });
@@ -1563,16 +1586,19 @@ impl RuleChecker for CompareStoreStatus {
         let value2 = row.get(3).map(datum_as_float64).unwrap_or(0.0);
         let ratio = row.get(4).map(datum_as_float64).unwrap_or(0.0);
         let detail = format!(
-            "{addr1} max {} is {value1:.2}, much more than {addr2} min {} {value2:.2}",
-            self.tp, self.tp
+            "{addr1} max {} is {}, much more than {addr2} min {} {}",
+            self.tp,
+            fmt_go_fixed(value1, 2),
+            self.tp,
+            fmt_go_fixed(value2, 2)
         );
         InspectionResult {
             tp: "tikv".to_owned(),
             instance: addr2,
             status_address: String::new(),
             item: self.item.to_owned(),
-            actual: format!("{:.2}%", ratio * 100.0),
-            expected: format!("< {:.2}%", self.threshold * 100.0),
+            actual: format!("{}%", fmt_go_fixed(ratio * 100.0, 2)),
+            expected: format!("< {}%", fmt_go_fixed(self.threshold * 100.0, 2)),
             severity: "warning".to_owned(),
             detail,
             degree: ratio,
@@ -1604,7 +1630,7 @@ impl RuleChecker for CheckRegionHealth {
         let detail = format!(
             "the count of extra-perr and learner-peer and pending-peer are {val_v}, it means the scheduling is too frequent or too slow"
         );
-        let actual = format!("{val:.2}");
+        let actual = fmt_go_fixed(val, 2);
         let degree = (val - 100.0).abs() / val.max(100.0);
         InspectionResult {
             tp: "pd".to_owned(),
@@ -1640,7 +1666,7 @@ impl RuleChecker for CheckStoreRegionTooMuch {
     fn gen_result(&self, _sql: &str, row: &[Datum]) -> InspectionResult {
         let addr = row.first().map(datum_as_string).unwrap_or_default();
         let val = row.get(1).map(datum_as_float64).unwrap_or(0.0);
-        let actual = format!("{val:.2}");
+        let actual = fmt_go_fixed(val, 2);
         let degree = (val - 20000.0).abs() / val.max(20000.0);
         InspectionResult {
             tp: "tikv".to_owned(),
@@ -1687,6 +1713,11 @@ async fn check_rules(
         }
     }
     results
+}
+
+// glue: Go fmt.Sprintf("%.<prec>f", v) parity (formats infinities as "+Inf" / "-Inf", not "inf")
+fn fmt_go_fixed(v: f64, prec: isize) -> String {
+    format_float(v, b'f', prec, 64)
 }
 
 // glue: Go chunk.Row.GetUint64 helper on RestrictedSqlResult Datum
@@ -2018,5 +2049,101 @@ mod tests {
         );
         assert!(r2.retrieve(None).await.unwrap().is_empty());
         assert!(mock2.sqls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn inspection_result_formats_infinities_like_go_and_preserves_sort_order() {
+        assert_eq!(fmt_go_fixed(f64::INFINITY, 3), "+Inf");
+        assert_eq!(fmt_go_fixed(f64::NEG_INFINITY, 2), "-Inf");
+        assert_eq!(fmt_go_fixed(f64::NAN, 1), "NaN");
+
+        let mock = Arc::new(MockExec {
+            sqls: Mutex::new(Vec::new()),
+            caches_seen: Mutex::new(Vec::new()),
+            reply: Box::new(|sql, _| {
+                if sql.starts_with(
+                    "select type, instance, status_address from information_schema.cluster_info",
+                ) {
+                    return Ok(vec![vec![
+                        new_string_datum("tikv".to_owned()),
+                        new_string_datum("10.0.0.2:20160".to_owned()),
+                        new_string_datum("10.0.0.2:20180".to_owned()),
+                    ]]);
+                }
+                if sql.contains("metrics_schema.node_memory_usage") {
+                    return Ok(vec![vec![
+                        new_string_datum("10.0.0.2".to_owned()),
+                        new_float64_datum(f64::INFINITY),
+                    ]]);
+                }
+                if sql.contains("metrics_schema.node_memory_swap_used") {
+                    return Ok(vec![
+                        vec![
+                            new_string_datum("10.0.0.2".to_owned()),
+                            new_float64_datum(5.0),
+                        ],
+                        vec![
+                            new_string_datum("10.0.0.1".to_owned()),
+                            new_float64_datum(f64::INFINITY),
+                        ],
+                    ]);
+                }
+                if sql.contains("tikv_channel_full_total_count") {
+                    return Ok(vec![vec![
+                        new_string_datum("10.0.0.2:20180".to_owned()),
+                        new_string_datum("test".to_owned()),
+                        new_string_datum("t2".to_owned()),
+                        new_float64_datum(f64::INFINITY),
+                    ]]);
+                }
+                if sql.contains("metrics_schema.pd_tso_wait_duration") {
+                    return Ok(vec![vec![
+                        new_string_datum("10.0.0.2:20180".to_owned()),
+                        new_float64_datum(f64::INFINITY),
+                    ]]);
+                }
+                Ok(Vec::new())
+            }),
+        });
+
+        let mut ex = InspectionResultTableExtractor::default();
+        ex.rules = BTreeSet::from([
+            "node-load".to_owned(),
+            "critical-error".to_owned(),
+            "threshold-check".to_owned(),
+        ]);
+        let mut r = InspectionResultRetriever::new(
+            ex,
+            fixed_range(),
+            Some(Arc::clone(&mock) as SQLExecutorRef),
+        );
+        let rows = r.retrieve(None).await.unwrap();
+        let got: Vec<Vec<String>> = rows
+            .iter()
+            .map(|r| r.iter().map(datum_as_string).collect())
+            .collect();
+
+        // `node-load`: `+Inf%` for virtual-memory-usage, and for swap-memory-used `+Inf` sorts
+        // BEFORE `5.0` (ASCII '+' < '5', unlike Rust's `"inf"` > `"5.0"`).
+        let nl_vmem = got
+            .iter()
+            .find(|r| r[0] == "node-load" && r[1] == "virtual-memory-usage")
+            .unwrap();
+        assert_eq!(nl_vmem[5], "+Inf%");
+
+        let swap_actuals: Vec<&str> = got
+            .iter()
+            .filter(|r| r[0] == "node-load" && r[1] == "swap-memory-used")
+            .map(|r| r[5].as_str())
+            .collect();
+        assert_eq!(swap_actuals, vec!["+Inf", "5.0"]);
+
+        // `critical-error`: `+Inf(test, t2)`.
+        let ce = got.iter().find(|r| r[0] == "critical-error").unwrap();
+        assert_eq!(ce[5], "+Inf(test, t2)");
+
+        // `threshold-check`: `+Inf`.
+        let tc = got.iter().find(|r| r[0] == "threshold-check").unwrap();
+        assert_eq!(tc[5], "+Inf");
     }
 }

@@ -4484,6 +4484,11 @@ impl tidb_sessionctx::expropt::SQLExecutor for InternalSessionSqlExecutor {
                 .sctx
                 .vars
                 .set_system_var("max_execution_time", "0");
+            let _ = inner
+                .core
+                .sctx
+                .vars
+                .set_system_var("tidb_constraint_check_in_place_pessimistic", "ON");
             inner.core.sctx.vars.inspection_table_cache = opts
                 .inspection_table_cache
                 .or_else(|| self.inspection_table_cache.clone());
