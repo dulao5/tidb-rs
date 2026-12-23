@@ -210,9 +210,12 @@ impl SchemaSyncer for MockSchemaSyncer {
 }
 
 async fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now() + timeout;
     while !cond() {
-        assert!(Instant::now() < deadline, "condition timed out");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "condition timed out"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -257,7 +260,7 @@ async fn default_lease_is_45s_and_reload_interval_is_15s() {
     domain.close().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn periodic_tick_reloads_updates_validator_and_reports_self_version() {
     let store = Arc::new(MvccStore::default());
     let t1 = table(110, "t1");
@@ -274,14 +277,38 @@ async fn periodic_tick_reloads_updates_validator_and_reports_self_version() {
     ));
     let syncer = MockSchemaSyncer::new();
     domain.set_schema_syncer(Arc::clone(&syncer) as Arc<dyn SchemaSyncer>);
+
+    let (reload_tx, mut reload_rx) = mpsc::unbounded_channel();
+    domain.set_on_schema_reload(Some(Arc::new(move |ts, ver| {
+        let _ = reload_tx.send((ts, ver));
+    })));
+
     domain.start_load_schema_loop(&tokio::runtime::Handle::current());
 
-    wait_until(Duration::from_secs(1), || {
-        domain
-            .info_schema()
-            .is_some_and(|is| is.schema_meta_version() == 1)
-    })
-    .await;
+    // Let `load_schema_in_loop` consume `interval`'s immediate first tick and enter `select!`.
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        reload_rx.try_recv().is_err(),
+        "initial skipped tick must not trigger a reload"
+    );
+
+    // Advancing just shy of the 20ms period must not trigger a reload yet.
+    tokio::time::advance(Duration::from_millis(19)).await;
+    assert!(
+        reload_rx.try_recv().is_err(),
+        "reload fired before the 20ms periodic tick elapsed"
+    );
+
+    // Crossing the 20ms tick deterministically drives the periodic reload.
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let (_reload_ts, reloaded_ver) = tokio::time::timeout(Duration::from_secs(1), reload_rx.recv())
+        .await
+        .expect("periodic tick did not trigger reload")
+        .expect("reload channel closed unexpectedly");
+    assert_eq!(reloaded_ver, 1);
+    assert_eq!(domain.info_schema().unwrap().schema_meta_version(), 1);
     assert_eq!(syncer.updated_versions(), vec![(0, 1)]);
     assert!(domain.schema_validator().is_started());
 
@@ -289,7 +316,7 @@ async fn periodic_tick_reloads_updates_validator_and_reports_self_version() {
     assert_eq!(syncer.close_calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn global_version_watch_triggers_immediate_reload_and_close_triggers_rewatch() {
     let store = Arc::new(MvccStore::default());
     let t1 = table(110, "t1");
@@ -310,6 +337,11 @@ async fn global_version_watch_triggers_immediate_reload_and_close_triggers_rewat
     domain.reload().await.unwrap();
     assert_eq!(syncer.updated_versions(), vec![(0, 1)]);
 
+    let (reload_tx, mut reload_rx) = mpsc::unbounded_channel();
+    domain.set_on_schema_reload(Some(Arc::new(move |ts, ver| {
+        let _ = reload_tx.send((ts, ver));
+    })));
+
     domain.start_load_schema_loop(&tokio::runtime::Handle::current());
 
     // Push version 2 and send global watch notification.
@@ -322,18 +354,23 @@ async fn global_version_watch_triggers_immediate_reload_and_close_triggers_rewat
         .push((ts2, Arc::new(state(2, &[&t1, &t2], &[d1, d2]))));
     syncer.send_global(GlobalVersionEvent::Updated);
 
-    wait_until(Duration::from_secs(1), || {
-        domain
-            .info_schema()
-            .is_some_and(|is| is.schema_meta_version() == 2)
-    })
-    .await;
+    let (_ts, ver) = tokio::time::timeout(Duration::from_secs(1), reload_rx.recv())
+        .await
+        .expect("global watch event did not trigger reload")
+        .expect("reload channel closed unexpectedly");
+    assert_eq!(ver, 2);
+    assert_eq!(domain.info_schema().unwrap().schema_meta_version(), 2);
     assert!(common::has_table(&domain.info_schema().unwrap(), "t2").await);
     assert_eq!(syncer.updated_versions(), vec![(0, 1), (0, 2)]);
     assert_eq!(syncer.rewatch_calls.load(Ordering::SeqCst), 0);
 
     // Watch channel close triggers reload + exactly one rewatch call.
     syncer.send_global(GlobalVersionEvent::Closed);
+    let (_ts, ver) = tokio::time::timeout(Duration::from_secs(1), reload_rx.recv())
+        .await
+        .expect("global watch close did not trigger reload")
+        .expect("reload channel closed unexpectedly");
+    assert_eq!(ver, 2);
     wait_until(Duration::from_secs(1), || {
         syncer.rewatch_calls.load(Ordering::SeqCst) == 1
     })
@@ -346,7 +383,7 @@ async fn global_version_watch_triggers_immediate_reload_and_close_triggers_rewat
     assert_eq!(syncer.close_calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn session_done_stops_validator_retries_restart_and_must_reload_then_resumes() {
     let base_store = Arc::new(MvccStore::default());
     let t1 = table(110, "t1");
@@ -423,7 +460,7 @@ async fn session_done_stops_validator_retries_restart_and_must_reload_then_resum
     domain.close().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn close_exits_must_restart_syncer_and_must_reload_promptly() {
     // 1. Exit promptly while stuck inside must_restart_syncer (1s retry loop).
     {
@@ -443,7 +480,7 @@ async fn close_exits_must_restart_syncer_and_must_reload_promptly() {
         })
         .await;
 
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         tokio::time::timeout(Duration::from_millis(500), domain.close())
             .await
             .expect("close exited must_restart_syncer promptly");
@@ -470,7 +507,7 @@ async fn close_exits_must_restart_syncer_and_must_reload_promptly() {
         })
         .await;
 
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         tokio::time::timeout(Duration::from_millis(500), domain.close())
             .await
             .expect("close exited must_reload promptly");
