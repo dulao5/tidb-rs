@@ -1,3 +1,5 @@
+//! go-file: pkg/server/internal/util/util.go
+//!
 //! CORS response-header middleware (`pkg/server/internal/util/util.go:202-220`, block `D03.1`).
 
 use tidb_base::config::Config;

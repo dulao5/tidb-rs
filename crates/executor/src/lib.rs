@@ -65,6 +65,7 @@ pub mod index_merge_core;
 pub mod infoschema_reader;
 pub mod inspection_common;
 pub mod inspection_profile;
+pub mod inspection_result;
 pub mod inspection_summary;
 pub mod internal;
 pub mod join;
