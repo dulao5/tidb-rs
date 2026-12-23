@@ -844,6 +844,21 @@ mod tests {
         None
     }
 
+    /// Waits with a bounded deadline for any late process-wide `SIGPROF` handler (queued on
+    /// another thread in the test binary before `SIG_IGN` was installed) to exit, while failing
+    /// deterministically if `IN_FLIGHT_SIGNALS` were ever leaked.
+    fn assert_in_flight_signals_drain(timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while IN_FLIGHT_SIGNALS.load(Ordering::SeqCst) != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "IN_FLIGHT_SIGNALS stuck at {} after all sessions dropped",
+                IN_FLIGHT_SIGNALS.load(Ordering::SeqCst)
+            );
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn thread_name_or_id_formats_named_and_unnamed_threads() {
         let mut named = [0u8; MAX_THREAD_NAME];
@@ -960,7 +975,7 @@ mod tests {
         drop(session);
         clear_symbol_cache();
         assert!(ACTIVE_STATE.load(Ordering::SeqCst).is_null());
-        assert_eq!(IN_FLIGHT_SIGNALS.load(Ordering::SeqCst), 0);
+        assert_in_flight_signals_drain(Duration::from_secs(5));
         assert!(!SESSION_ACTIVE.load(Ordering::Acquire));
 
         let restarted = CpuSamplerSession::start(100, &["libc", "libgcc", "pthread", "vdso"]);
@@ -1125,11 +1140,7 @@ mod tests {
         for w in workers {
             w.join().unwrap();
         }
-        assert_eq!(
-            IN_FLIGHT_SIGNALS.load(Ordering::SeqCst),
-            0,
-            "IN_FLIGHT_SIGNALS must return to 0 after all burner threads exit"
-        );
+        assert_in_flight_signals_drain(Duration::from_secs(5));
         clear_symbol_cache();
         drop(raw);
 
