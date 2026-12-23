@@ -592,13 +592,14 @@ impl<'ast> PlanBuilder<'ast> {
         match node {
             Stmt::Select(x) => {
                 if x.select_into_opt.is_some() {
-                    // glue: blocked-by:D09.16 (SELECT ... INTO: buildSelectInto)
-                    return Err(blocked("D09.16", "SELECT ... INTO (buildSelectInto)"));
+                    // glue: blocked-by:D09.15 (SELECT ... INTO OUTFILE: buildSelectInto)
+                    return Err(blocked("D09.15", "SELECT ... INTO OUTFILE"));
                 }
                 self.build_select(ctx, x)
             }
             Stmt::SetOpr(x) => self.build_set_opr(ctx, x),
             Stmt::Show(x) => self.build_show(ctx, x),
+            Stmt::Do(x) => self.build_do(ctx, x),
             Stmt::Admin(x) if x.tp == tidb_parser::ast::AdminStmtType::AdminShowDDLJobs => {
                 self.build_admin_show_ddl_jobs(ctx, x)
             }
@@ -608,6 +609,92 @@ impl<'ast> PlanBuilder<'ast> {
             },
             _ => Err(blocked("X", "unported write/DDL/ACL statement")),
         }
+    }
+
+    /// `PlanBuilder.buildDo` (`pkg/planner/core/planbuilder.go:678`): builds a
+    /// `calculate_no_delay` [`LogicalProjection`] over a 1-row [`LogicalTableDual`] (and an
+    /// intermediate [`LogicalAggregation`] when any expression contains an aggregate function).
+    // go: PlanBuilder.buildDo L1 [M-CTX]
+    pub fn build_do(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        v: &'ast tidb_parser::ast::DoStmt,
+    ) -> Result<PlanId, Error> {
+        use std::collections::HashMap;
+        use tidb_expression::{Column, new_schema};
+        use tidb_types::field_name::EmptyName;
+
+        let mut dual = crate::logicalop::logical_table_dual::LogicalTableDual::init(
+            ctx,
+            self.get_select_offset(),
+        );
+        dual.row_count = 1;
+        dual.sp.set_schema(Some(new_schema(Vec::new())));
+        let mut p = ctx.arena.alloc(Box::new(dual));
+
+        let mut proj = crate::logicalop::LogicalProjection::init(
+            Vec::with_capacity(v.exprs.len()),
+            ctx,
+            self.get_select_offset(),
+        );
+        proj.sp
+            .set_output_names(vec![EmptyName.clone(); v.exprs.len()]);
+        let mut schema = new_schema(Vec::with_capacity(v.exprs.len()));
+
+        // Since DO statement only contains an expression list and may contain aggFunc, detect
+        // and build the aggMapper first.
+        let has_agg = self.detect_agg_in_expr_node(&v.exprs);
+        let mut need_build_agg = has_agg;
+        let mut agg_funcs = Vec::new();
+        let mut total_map = crate::core::expression_rewriter::AggMapper::new();
+        if has_agg {
+            if self.building_recursive_part_for_cte {
+                return Err(
+                    tidb_base::dbterror::plannererrors::ErrCTERecursiveForbidsAggregation
+                        .gen_with_stack_by_args(vec![Arg::go_string(
+                            self.gen_cte_table_name_for_error().into_bytes(),
+                        )]),
+                );
+            }
+            (agg_funcs, total_map) = self.extract_agg_funcs_in_exprs(&v.exprs);
+            if agg_funcs.is_empty() {
+                need_build_agg = false;
+            }
+        }
+        if need_build_agg {
+            let (np, agg_index_map) =
+                self.build_aggregation(ctx, p, &agg_funcs, Vec::new(), None, &[], &HashMap::new())?;
+            p = np;
+            for idx in total_map.values_mut() {
+                *idx = agg_index_map[&(*idx as usize)] as isize;
+            }
+        }
+
+        let agg_mapper = need_build_agg.then_some(&total_map);
+        for ast_expr in &v.exprs {
+            let (rewritten, np) = self.rewrite_in_plan(
+                ctx,
+                crate::core::expression_rewriter::VisitExpr::Ast(ast_expr),
+                p,
+                agg_mapper,
+                true,
+            )?;
+            p = np;
+            let expr = rewritten.ok_or_else(|| {
+                tidb_base::errors::new("DO expression rewrote to empty".to_owned())
+            })?;
+            let ret_type = Arc::new(expr.get_type(&*ctx.expr_ctx.get_eval_ctx()).into_owned());
+            proj.exprs.push(expr);
+            schema.append([Arc::new(Column {
+                unique_id: ctx.vars.alloc_plan_column_id(),
+                ret_type,
+                ..Column::default()
+            })]);
+        }
+        proj.base.set_children(vec![p]);
+        proj.sp.set_schema(Some(schema));
+        proj.calculate_no_delay = true;
+        Ok(ctx.arena.alloc(Box::new(proj)))
     }
 
     /// `PlanBuilder.buildSet` (`pkg/planner/core/planbuilder.go:736`): builds a [`Set`] plan.
@@ -996,6 +1083,72 @@ impl<'ast> PlanBuilder<'ast> {
         };
         p.prepare_schema()?;
         Ok(p)
+    }
+
+    /// `buildExplainFor` gets the last (running or finished) query plan from connection
+    /// `#connection_id` (`pkg/planner/core/planbuilder.go:5859`).
+    // go: PlanBuilder.buildExplainFor L1 [M-CTX]
+    pub fn build_explain_for(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        explain_for: &tidb_parser::ast::ExplainForStmt,
+    ) -> Result<Explain, Error> {
+        let Some(process_info) = ctx
+            .session_manager
+            .as_ref()
+            .and_then(|sm| sm.get_process_info(explain_for.connection_id))
+        else {
+            return Err(tidb_base::dbterror::plannererrors::ErrNoSuchThread
+                .gen_with_stack_by_args(vec![Arg::Uint(explain_for.connection_id, "uint64")]));
+        };
+        if let Some(user) = &ctx.vars.user
+            && user.username != process_info.user
+        {
+            let err =
+                tidb_base::dbterror::plannererrors::ErrAccessDenied.gen_with_stack_by_args(vec![
+                    Arg::go_string(user.username.as_bytes().to_vec()),
+                    Arg::go_string(user.hostname.as_bytes().to_vec()),
+                ]);
+            // Different from MySQL's behavior and document.
+            crate::core::logical_plan_builder::append_visit_info(
+                &mut self.visit_info,
+                tidb_base::mysql::SuperPriv.0,
+                "",
+                "",
+                "",
+                Some(err),
+            );
+        }
+
+        let target_plan = process_info
+            .plan
+            .as_ref()
+            .and_then(|p| p.downcast_ref::<PhysicalPlanRef>())
+            .cloned();
+        let explain_for_format = explain_for.format.to_lowercase();
+        let Some(target_plan) = target_plan else {
+            return Ok(Explain {
+                format: explain_for_format,
+                ..Default::default()
+            });
+        };
+        let explain_rows = if explain_for_format == tidb_types::explain_format::ExplainFormatROW {
+            process_info
+                .plan_explain_rows
+                .as_ref()
+                .map(|r| (**r).clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.build_explain_plan(
+            Some(target_plan),
+            &explain_for_format,
+            explain_rows,
+            false,
+            process_info.runtime_stats_coll.clone(),
+            Vec::new(),
+        )
     }
 
     /// buildExplain builds an `Explain` plan by optimizing the inner statement.

@@ -10418,3 +10418,48 @@ fn set_resource_group_syncs_back_to_poc() {
     assert!(matches!(exec_outcome, StreamingOutcome::Ok));
     assert_eq!(p.resource_group_name, "default");
 }
+
+#[test]
+fn d0916_do_and_explain_for_route_to_new_stack() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let mut p = poc();
+    let mut r = real(NewStackMode::Fallback, &p);
+
+    // 1. DO routes to the new stack, evaluates user variable side effect, returns OK packet (no rows).
+    let res = rt.block_on(r.query(&mut p, "DO 1, @d0916 := 77")).unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert!(matches!(res, Response::Ok(_)), "expected Ok, got {res:?}");
+
+    let res = rt.block_on(r.query(&mut p, "SELECT @d0916")).unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    let Response::Encoded(rs) = res else {
+        panic!("expected Encoded result set, got {res:?}");
+    };
+    assert_eq!(rs.rows, vec![vec![2, b'7', b'7']]);
+
+    // 2. Text PREPARE / EXECUTE of DO routes to the new stack.
+    rt.block_on(r.query(&mut p, "PREPARE pdo FROM 'DO @d0916_p := ?'"))
+        .unwrap();
+    rt.block_on(r.query(&mut p, "SET @d0916_v = 88")).unwrap();
+    let res = rt
+        .block_on(r.query(&mut p, "EXECUTE pdo USING @d0916_v"))
+        .unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert!(matches!(res, Response::Ok(_)), "expected Ok, got {res:?}");
+    let res = rt.block_on(r.query(&mut p, "SELECT @d0916_p")).unwrap();
+    let Response::Encoded(rs) = res else {
+        panic!("expected Encoded result set, got {res:?}");
+    };
+    assert_eq!(rs.rows, vec![vec![2, b'8', b'8']]);
+
+    // 3. EXPLAIN FOR CONNECTION routes to the new stack and returns 1094 (not PoC 1235).
+    let err = rt
+        .block_on(r.query(&mut p, "EXPLAIN FOR CONNECTION 999999"))
+        .unwrap_err();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert_eq!(err.code, 1094);
+}

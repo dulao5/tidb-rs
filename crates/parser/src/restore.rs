@@ -1019,6 +1019,8 @@ impl Stmt {
             Stmt::Deallocate(d) => d.restore(out),
             Stmt::Kill(k) => k.restore(out),
             Stmt::Explain(e) => e.restore(out),
+            Stmt::ExplainFor(e) => e.restore(out),
+            Stmt::Do(d) => d.restore(out),
             Stmt::CreateIndex(c) => c.restore(out),
             Stmt::DropIndex(d) => d.restore(out),
             Stmt::Admin(a) => a.restore(out),
@@ -1220,6 +1222,31 @@ impl ExplainStmt {
             out.push(' ');
         }
         self.stmt.restore(out)
+    }
+}
+
+impl ExplainForStmt {
+    // go: ExplainForStmt.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("EXPLAIN FORMAT = ");
+        string(out, &self.format);
+        out.push_str(" FOR CONNECTION ");
+        out.push_str(&self.connection_id.to_string());
+        Ok(())
+    }
+}
+
+impl DoStmt {
+    // go: DoStmt.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("DO ");
+        for (i, expr) in self.exprs.iter().enumerate() {
+            if i != 0 {
+                out.push_str(", ");
+            }
+            expr.restore(out)?;
+        }
+        Ok(())
     }
 }
 
@@ -4198,5 +4225,81 @@ mod raw_restore_tests {
         let mut restored_def = String::new();
         out_def.stmts[0].restore(&mut restored_def).unwrap();
         assert_eq!(restored_def, "SET RESOURCE GROUP `default`");
+    }
+
+    #[test]
+    fn parse_and_restore_do_and_explain_for_matches_go() {
+        // DO statement
+        let out = parse("DO 1, @a := 2, COUNT(1)", &ParseOptions::default()).unwrap();
+        assert_eq!(out.stmts.len(), 1);
+        match &out.stmts[0] {
+            ast::Stmt::Do(d) => assert_eq!(d.exprs.len(), 3),
+            other => panic!("expected Do, got {other:?}"),
+        }
+        let mut restored = String::new();
+        out.stmts[0].restore(&mut restored).unwrap();
+        assert_eq!(restored, "DO 1, @`a`:=2, COUNT(1)");
+
+        // EXPLAIN FOR CONNECTION (default row format)
+        let out = parse("EXPLAIN FOR CONNECTION 42", &ParseOptions::default()).unwrap();
+        match &out.stmts[0] {
+            ast::Stmt::ExplainFor(e) => {
+                assert_eq!(e.format, "row");
+                assert_eq!(e.connection_id, 42);
+            }
+            other => panic!("expected ExplainFor, got {other:?}"),
+        }
+        let mut restored = String::new();
+        out.stmts[0].restore(&mut restored).unwrap();
+        assert_eq!(restored, "EXPLAIN FORMAT = 'row' FOR CONNECTION 42");
+
+        // EXPLAIN FORMAT = 'verbose' FOR CONNECTION 7
+        let out = parse(
+            "DESCRIBE FORMAT = 'verbose' FOR CONNECTION 7",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        match &out.stmts[0] {
+            ast::Stmt::ExplainFor(e) => {
+                assert_eq!(e.format, "verbose");
+                assert_eq!(e.connection_id, 7);
+            }
+            other => panic!("expected ExplainFor, got {other:?}"),
+        }
+        let mut restored = String::new();
+        out.stmts[0].restore(&mut restored).unwrap();
+        assert_eq!(restored, "EXPLAIN FORMAT = 'verbose' FOR CONNECTION 7");
+
+        // DESC FORMAT = brief FOR CONNECTION 99
+        let out = parse(
+            "DESC FORMAT = brief FOR CONNECTION 99",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        match &out.stmts[0] {
+            ast::Stmt::ExplainFor(e) => {
+                assert_eq!(e.format, "brief");
+                assert_eq!(e.connection_id, 99);
+            }
+            other => panic!("expected ExplainFor, got {other:?}"),
+        }
+
+        // u64::MAX parses cleanly; u64::MAX + 1 is a syntax error (lexed as decLit, not NUM).
+        let out_max = parse(
+            "EXPLAIN FOR CONNECTION 18446744073709551615",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        match &out_max.stmts[0] {
+            ast::Stmt::ExplainFor(e) => assert_eq!(e.connection_id, u64::MAX),
+            other => panic!("expected ExplainFor, got {other:?}"),
+        }
+        assert!(
+            parse(
+                "EXPLAIN FOR CONNECTION 18446744073709551616",
+                &ParseOptions::default(),
+            )
+            .is_err()
+        );
     }
 }

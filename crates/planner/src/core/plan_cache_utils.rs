@@ -1298,6 +1298,8 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         | Stmt::Set(_)
         | Stmt::Show(_)
         | Stmt::Explain(_)
+        | Stmt::ExplainFor(_)
+        | Stmt::Do(_)
         | Stmt::Trace(_)
         | Stmt::Admin(_)
         | Stmt::CreateBinding(_)
@@ -1426,6 +1428,12 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
             unreachable!()
         };
         let explain_plan = dest_builder.build_explain(ctx, explain, ret_is.as_ref())?;
+        Some(BuiltPlanInfo {
+            schema: explain_plan.schema.clone(),
+            output_names: explain_plan.output_names.clone(),
+        })
+    } else if let Stmt::ExplainFor(ref explain_for) = *prepared.stmt {
+        let explain_plan = dest_builder.build_explain_for(ctx, explain_for)?;
         Some(BuiltPlanInfo {
             schema: explain_plan.schema.clone(),
             output_names: explain_plan.output_names.clone(),

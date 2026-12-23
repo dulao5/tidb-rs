@@ -534,7 +534,9 @@ pub fn get_stmt_label(stmt_node: &Stmt) -> Option<&'static str> {
         | Stmt::SetRole(_)
         | Stmt::Kill(_)
         | Stmt::Admin(_)
-        | Stmt::SetBinding(_) => "other",
+        | Stmt::SetBinding(_)
+        | Stmt::Do(_)
+        | Stmt::ExplainFor(_) => "other",
         Stmt::Unported(_) => return None,
     })
 }
@@ -937,6 +939,10 @@ pub enum Stmt {
     Kill(Box<KillStmt>),
     /// `ExplainStmt` (`EXPLAIN [ANALYZE] [FORMAT = <fmt>] <stmt>`).
     Explain(Box<ExplainStmt>),
+    /// `ExplainForStmt` (`EXPLAIN [FORMAT = <fmt>] FOR CONNECTION <id>`).
+    ExplainFor(Box<ExplainForStmt>),
+    /// `DoStmt` (`DO expr [, expr ...]`).
+    Do(Box<DoStmt>),
     /// `CreateIndexStmt` (`CREATE [UNIQUE|...] INDEX ... ON ...`).
     CreateIndex(Box<CreateIndexStmt>),
     /// `DropIndexStmt` (`DROP [HYPO] INDEX [IF EXISTS] ... ON ...`).
@@ -1256,6 +1262,21 @@ pub struct ExplainStmt {
     pub stmt: Stmt,
     pub format: String,
     pub analyze: bool,
+}
+
+/// `ast.ExplainForStmt` (`EXPLAIN [FORMAT = <fmt>] FOR CONNECTION <id>`).
+// go: ast.ExplainForStmt L1
+#[derive(Debug, Default)]
+pub struct ExplainForStmt {
+    pub format: String,
+    pub connection_id: u64,
+}
+
+/// `ast.DoStmt` (`DO expr [, expr ...]`).
+// go: ast.DoStmt L1
+#[derive(Debug, Default)]
+pub struct DoStmt {
+    pub exprs: Vec<Expr>,
 }
 
 /// `ast.TraceStmt` (`TRACE [FORMAT = <fmt>] <stmt>` / `TRACE PLAN [TARGET = <target>] <stmt>`).
