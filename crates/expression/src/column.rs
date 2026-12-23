@@ -13,7 +13,6 @@
 //!   `resolveIndicesByVirtualExpr` need `ScalarFunction.Equal` and come with part 2.
 
 // go-exception: EXC.B Column.Hash64 (cascades base.HashEquals only, D08.1 spec §4)
-// go-exception: EXC.B Column.Equals (cascades base.HashEquals only, D08.1 spec §4)
 // go-exception: EXC.B CorrelatedColumn.Hash64 (cascades base.HashEquals only, D08.1 spec §4)
 // go-exception: EXC.B CorrelatedColumn.Equals (cascades base.HashEquals only, D08.1 spec §4)
 // go-exception: M-EVAL Column.VecEvalDecimal (RPN driver copies column directly, N4 §3.3)

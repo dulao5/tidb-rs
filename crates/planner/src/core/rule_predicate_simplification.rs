@@ -95,7 +95,7 @@ fn find_predicate_type(expr: &Expr) -> (Option<&Column>, PredicateType) {
 }
 
 /// Go's `col1.Equals(col2)` (`UniqueID` comparison).
-// glue: logical equality comparison of two *Column (module doc)
+// go: pkg/expression/column.go Column.Equals L2 (compares UniqueID only; used by predicate simplification unsatisfiable)
 fn same_column(a: Option<&Column>, b: Option<&Column>) -> bool {
     match (a, b) {
         (None, None) => true,
