@@ -123,6 +123,12 @@ pub const TableMetricTables: &str = "METRICS_TABLES";
 pub const TableMetricSummary: &str = "METRICS_SUMMARY";
 /// TableMetricSummaryByLabel is a metric table that contains all metrics that group by label info.
 pub const TableMetricSummaryByLabel: &str = "METRICS_SUMMARY_BY_LABEL";
+/// TableInspectionResult is a table that contains all inspection result.
+pub const TableInspectionResult: &str = "INSPECTION_RESULT";
+/// TableInspectionSummary is a summary table that aggregates the inspection data.
+pub const TableInspectionSummary: &str = "INSPECTION_SUMMARY";
+/// TableInspectionRules is a table that contains all inspection and summary rules.
+pub const TableInspectionRules: &str = "INSPECTION_RULES";
 /// TableTiFlashTables is the string constant of tiflash tables table.
 pub const TableTiFlashTables: &str = "TIFLASH_TABLES";
 /// TableTiFlashSegments is the string constant of tiflash segments table.
@@ -243,9 +249,12 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TableClusterLog, InformationSchemaDBID + 48),
     (TableClusterHardware, InformationSchemaDBID + 49),
     (TableClusterSystemInfo, InformationSchemaDBID + 50),
+    (TableInspectionResult, InformationSchemaDBID + 51),
     (TableMetricSummary, InformationSchemaDBID + 52),
     (TableMetricSummaryByLabel, InformationSchemaDBID + 53),
     (TableMetricTables, InformationSchemaDBID + 54),
+    (TableInspectionSummary, InformationSchemaDBID + 55),
+    (TableInspectionRules, InformationSchemaDBID + 56),
     (TableDDLJobs, InformationSchemaDBID + 57),
     (TableSequences, InformationSchemaDBID + 58),
     (TableStatementsSummary, InformationSchemaDBID + 59),
@@ -2477,6 +2486,52 @@ fn table_tidb_servers_info_cols() -> Vec<columnInfo> {
     ]
 }
 
+// glue: Go package-level var tableInspectionResultCols (pkg/infoschema/tables.go:1219-1229; D06.6 HOLD)
+fn table_inspection_result_cols() -> Vec<columnInfo> {
+    vec![
+        col("RULE", mysql::TypeVarchar, 64),
+        col("ITEM", mysql::TypeVarchar, 64),
+        col("TYPE", mysql::TypeVarchar, 64),
+        col("INSTANCE", mysql::TypeVarchar, 64),
+        col("STATUS_ADDRESS", mysql::TypeVarchar, 64),
+        col("VALUE", mysql::TypeVarchar, 64),
+        col("REFERENCE", mysql::TypeVarchar, 64),
+        col("SEVERITY", mysql::TypeVarchar, 64),
+        col("DETAILS", mysql::TypeVarchar, 256),
+    ]
+}
+
+// glue: Go package-level var tableInspectionSummaryCols (pkg/infoschema/tables.go:1231-1241; D06.6 HOLD)
+fn table_inspection_summary_cols() -> Vec<columnInfo> {
+    let dbl6 = |name| columnInfo {
+        name,
+        tp: mysql::TypeDouble,
+        size: 22,
+        decimal: 6,
+        ..columnInfo::default()
+    };
+    vec![
+        col("RULE", mysql::TypeVarchar, 64),
+        col("INSTANCE", mysql::TypeVarchar, 64),
+        col("METRICS_NAME", mysql::TypeVarchar, 64),
+        col("LABEL", mysql::TypeVarchar, 64),
+        col("QUANTILE", mysql::TypeDouble, 22),
+        dbl6("AVG_VALUE"),
+        dbl6("MIN_VALUE"),
+        dbl6("MAX_VALUE"),
+        col("COMMENT", mysql::TypeVarchar, 256),
+    ]
+}
+
+// glue: Go package-level var tableInspectionRulesCols (pkg/infoschema/tables.go:1243-1247; D06.6 HOLD)
+fn table_inspection_rules_cols() -> Vec<columnInfo> {
+    vec![
+        col("NAME", mysql::TypeVarchar, 64),
+        col("TYPE", mysql::TypeVarchar, 64),
+        col("COMMENT", mysql::TypeVarchar, 256),
+    ]
+}
+
 /// `tableMetricTablesCols` (`pkg/infoschema/tables.go:1249-1255`, 5 columns).
 // glue: Go package-level var tableMetricTablesCols (pkg/infoschema/tables.go)
 fn table_metric_tables_cols() -> Vec<columnInfo> {
@@ -2784,12 +2839,15 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             (TableClusterHardware, table_cluster_hardware_cols()),
             (TableClusterSystemInfo, table_cluster_system_info_cols()),
             (TableTiFlashReplica, table_tiflash_replica_cols()),
+            (TableInspectionResult, table_inspection_result_cols()),
             (TableMetricSummary, table_metric_summary_cols()),
             (
                 TableMetricSummaryByLabel,
                 table_metric_summary_by_label_cols(),
             ),
             (TableMetricTables, table_metric_tables_cols()),
+            (TableInspectionSummary, table_inspection_summary_cols()),
+            (TableInspectionRules, table_inspection_rules_cols()),
             (TableDDLJobs, table_ddl_jobs_cols()),
             (TableSequences, table_sequences_cols()),
             (TableStatementsSummary, table_statements_summary_cols()),
@@ -4049,5 +4107,73 @@ mod tests {
             create_info_schema_table(Allocators::default(), None, Arc::new(tfr_meta)).unwrap();
         assert!(tfr_tbl.type_().is_cluster_table());
         assert!(!is_unported_information_schema_table("tiflash_replica"));
+    }
+
+    #[test]
+    fn d1215_p4_inspection_tables_meta_match_go() {
+        for (name, expected_id, expected_cols, lower) in [
+            (
+                TableInspectionResult,
+                InformationSchemaDBID + 51,
+                9usize,
+                "inspection_result",
+            ),
+            (
+                TableInspectionSummary,
+                InformationSchemaDBID + 55,
+                9usize,
+                "inspection_summary",
+            ),
+            (
+                TableInspectionRules,
+                InformationSchemaDBID + 56,
+                3usize,
+                "inspection_rules",
+            ),
+        ] {
+            let cols = &TABLE_NAME_TO_COLUMNS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap()
+                .1;
+            let mut meta = build_table_meta(name, cols);
+            meta.id = table_id(name).unwrap();
+            assert_eq!(meta.id, expected_id, "{name} table id");
+            let meta_cols = meta.columns.as_ref().unwrap();
+            assert_eq!(meta_cols.len(), expected_cols, "{name} col count");
+            let tbl =
+                create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
+            assert!(tbl.type_().is_virtual_table());
+            assert!(!is_unported_information_schema_table(lower));
+        }
+
+        let summary_cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == TableInspectionSummary)
+            .unwrap()
+            .1;
+        let summary_meta = build_table_meta(TableInspectionSummary, summary_cols);
+        let scols = summary_meta.columns.as_ref().unwrap();
+        let snames: Vec<&str> = scols.iter().map(|c| c.name.o.as_str()).collect();
+        assert_eq!(
+            snames,
+            [
+                "RULE",
+                "INSTANCE",
+                "METRICS_NAME",
+                "LABEL",
+                "QUANTILE",
+                "AVG_VALUE",
+                "MIN_VALUE",
+                "MAX_VALUE",
+                "COMMENT",
+            ]
+        );
+        assert_eq!(scols[4].field_type.get_type(), mysql::TypeDouble);
+        assert_eq!(scols[4].field_type.get_decimal(), 0);
+        for col in &scols[5..=7] {
+            assert_eq!(col.field_type.get_type(), mysql::TypeDouble);
+            assert_eq!(col.field_type.get_decimal(), 6);
+        }
     }
 }
