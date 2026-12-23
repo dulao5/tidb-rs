@@ -122,12 +122,12 @@ pub(crate) fn table_id(name: &str) -> Option<i64> {
 /// `perfSchemaTable` stands for the fake table all its data is in the memory.
 #[allow(non_camel_case_types)]
 pub struct perfSchemaTable {
+    virtual_table: crate::memtables::DummyVirtualTable,
     meta: Arc<TableInfo>,
     cols: Vec<ColumnRef>,
     tp: Type,
     indices: Vec<IndexRef>,
     mem_size: u64,
-    no_key: Key,
 }
 
 /// IsPredefinedTable judges whether this table is predefined.
@@ -156,12 +156,12 @@ pub(crate) fn create_perf_schema_table(meta: Arc<TableInfo>) -> Result<perfSchem
         .collect();
     let mem_size = crate::table::table_info_mem_size(&meta);
     let mut t = perfSchemaTable {
+        virtual_table: crate::memtables::DummyVirtualTable::default(),
         meta,
         cols: columns,
         tp: VirtualTable,
         indices: Vec::new(),
         mem_size,
-        no_key: Key::default(),
     };
     init_table_indices(&mut t)?;
     Ok(t)
@@ -222,19 +222,19 @@ impl Table for perfSchemaTable {
         &[]
     }
 
-    // glue: VirtualTable.RecordPrefix
+    // glue: delegates to embedded DummyVirtualTable (Go VirtualTable.RecordPrefix)
     fn record_prefix(&self) -> &Key {
-        &self.no_key
+        self.virtual_table.record_prefix()
     }
 
-    // glue: VirtualTable.IndexPrefix
+    // glue: delegates to embedded DummyVirtualTable (Go VirtualTable.IndexPrefix)
     fn index_prefix(&self) -> &Key {
-        &self.no_key
+        self.virtual_table.index_prefix()
     }
 
-    // glue: VirtualTable.Allocators
+    // glue: delegates to embedded DummyVirtualTable (Go VirtualTable.Allocators)
     fn allocators(&self) -> Allocators {
-        Allocators::default()
+        self.virtual_table.allocators()
     }
 
     // go: perfSchemaTable.Meta L1

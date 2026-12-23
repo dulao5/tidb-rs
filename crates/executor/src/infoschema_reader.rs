@@ -52,11 +52,11 @@ use tidb_infoschema::memtables::{
     TableColumnPrivileges, TableConstraints, TableEngines, TableKeyColumn, TableKeywords,
     TableMemoryUsage, TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions,
     TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst, TableResourceGroups,
-    TableRunawayWatches, TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics,
-    TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions,
-    TableTiDBIndexes, TableTiDBServersInfo, TableTiKVRegionStatus, TableTiKVStoreStatus,
-    TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
-    UniqueKeyType, get_sharding_info,
+    TableRunawayWatches, TableSchemaPrivileges, TableSchemata, TableSequences, TableSessionVar,
+    TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
+    TableTiDBHotRegions, TableTiDBIndexes, TableTiDBServersInfo, TableTiKVRegionStatus,
+    TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
+    TableVariablesInfo, TableViews, UniqueKeyType, get_sharding_info,
 };
 use tidb_infoschema::metadef::ClusterTableInstanceColumnName;
 use tidb_infoschema::metric_table_def::METRIC_TABLE_MAP;
@@ -362,6 +362,9 @@ impl MemTableRetriever {
                 }
                 TableProfiling => self.set_data_for_pseudo_profiling()?,
                 TableVariablesInfo => self.set_data_for_variables_info()?,
+                TableSessionVar => {
+                    self.rows = self.precomputed_rows.take().unwrap_or_default();
+                }
                 TableKeywords => self.set_data_from_keywords()?,
                 TableViews => self.set_data_from_views().await?,
                 TableSequences => self.set_data_from_sequences().await?,

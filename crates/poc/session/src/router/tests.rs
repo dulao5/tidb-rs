@@ -6351,28 +6351,10 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             ("SHOW CREATE TABLE t_ts_expr", "blocked-by:D09.2"),
             ("SHOW COLUMNS FROM t_ts_expr", "blocked-by:D09.2"),
             ("DESC t_ts_expr", "blocked-by:D09.2"),
-            ("SHOW TABLES FROM information_schema", "blocked-by:D06.6"),
             (
-                "SHOW FULL TABLES FROM information_schema LIKE 'STATEMENTS_SUMMARY'",
-                "blocked-by:D06.6",
+                "SELECT * FROM information_schema.tidb_index_usage",
+                "blocked-by:X",
             ),
-            (
-                "SHOW COLUMNS FROM information_schema.triggers",
-                "blocked-by:D06.6",
-            ),
-            (
-                "SHOW FULL COLUMNS FROM triggers IN INFORMATION_SCHEMA",
-                "blocked-by:D06.6",
-            ),
-            (
-                "SHOW INDEX FROM information_schema.routines",
-                "blocked-by:D06.6",
-            ),
-            (
-                "SHOW CREATE TABLE information_schema.triggers",
-                "blocked-by:D06.6",
-            ),
-            ("DESC information_schema.triggers", "blocked-by:D06.6"),
         ] {
             let err = block_on(r.query(&mut p, sql)).unwrap_err();
             assert_eq!(err.code, 1235, "`{sql}`: {err:?}");
@@ -6407,11 +6389,6 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             ("SHOW CREATE TABLE t_ts_expr", POC_SHOW),
             ("SHOW COLUMNS FROM t_ts_expr", POC_SHOW),
             ("DESC t_ts_expr", POC_EXPLAIN),
-            ("SHOW TABLES FROM information_schema", POC_SHOW),
-            ("SHOW COLUMNS FROM information_schema.triggers", POC_SHOW),
-            ("SHOW INDEX FROM information_schema.routines", POC_SHOW),
-            ("SHOW CREATE TABLE information_schema.triggers", POC_SHOW),
-            ("DESC information_schema.triggers", POC_EXPLAIN),
         ] {
             let mut p = poc();
             p.values.current_db = Some("test".into());
@@ -6468,38 +6445,84 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
     // 3. Off mode: builds no ported domain / router (`NewStackMode::Off.uses_ported_domain() == false`).
     assert!(!NewStackMode::Off.uses_ported_domain());
 
-    // 4. Ported INFORMATION_SCHEMA tables (`statements_summary`) still execute on the new stack,
-    //    genuinely nonexistent tables (`information_schema.no_such_table`) still return 1146, and
-    //    unqualified `DESC columns` after `USE information_schema` blocks cleanly with 1235 (#933).
+    // 4. All 93 INFORMATION_SCHEMA tables (including SHOW TABLES/TABLE STATUS, DESC,
+    //    SESSION_VARIABLES, the 12 MySQL-compat empty virtual tables, and metadata of
+    //    TIDB_INDEX_USAGE / CLUSTER_TIDB_INDEX_USAGE) now execute on the new stack (D06.6-S1),
+    //    while genuinely nonexistent tables (`information_schema.no_such_table`) return 1146.
     {
         let mut p = poc();
         p.values.current_db = Some("information_schema".into());
         let mut r_strict = make_router(NewStackMode::Strict, &p);
-        let Ok(Response::Encoded(rs)) =
-            block_on(r_strict.query(&mut p, "DESC information_schema.statements_summary"))
+
+        let Ok(Response::Encoded(show_tables)) =
+            block_on(r_strict.query(&mut p, "SHOW TABLES FROM information_schema"))
         else {
-            panic!("ported information_schema.statements_summary must execute on the new stack");
+            panic!("SHOW TABLES FROM information_schema must execute on the new stack");
         };
-        assert!(!rs.rows.is_empty());
+        assert_eq!(show_tables.rows.len(), 93);
+
+        let Ok(Response::Encoded(show_status)) =
+            block_on(r_strict.query(&mut p, "SHOW TABLE STATUS FROM information_schema"))
+        else {
+            panic!("SHOW TABLE STATUS FROM information_schema must execute on the new stack");
+        };
+        assert_eq!(show_status.rows.len(), 93);
+
+        let Ok(Response::Encoded(show_full_like)) = block_on(r_strict.query(
+            &mut p,
+            "SHOW FULL TABLES FROM information_schema LIKE 'STATEMENTS_SUMMARY'",
+        )) else {
+            panic!(
+                "SHOW FULL TABLES FROM information_schema LIKE ... must execute on the new stack"
+            );
+        };
+        assert_eq!(show_full_like.rows.len(), 1);
+
+        for (sql, min_rows) in [
+            ("DESC information_schema.statements_summary", 1usize),
+            ("SHOW COLUMNS FROM information_schema.triggers", 22),
+            ("SHOW FULL COLUMNS FROM triggers IN INFORMATION_SCHEMA", 22),
+            ("SHOW INDEX FROM information_schema.routines", 0),
+            ("SHOW CREATE TABLE information_schema.triggers", 1),
+            ("DESC information_schema.triggers", 22),
+            ("DESC triggers", 22),
+            ("DESC information_schema.tidb_index_usage", 14),
+            ("DESC information_schema.cluster_tidb_index_usage", 15),
+        ] {
+            let Ok(Response::Encoded(rs)) = block_on(r_strict.query(&mut p, sql)) else {
+                panic!("`{sql}` must execute on the new stack");
+            };
+            assert!(
+                rs.rows.len() >= min_rows,
+                "`{sql}` returned {} rows, expected >= {min_rows}",
+                rs.rows.len()
+            );
+            assert_eq!(r_strict.last_stmt().engine, Engine::New, "`{sql}`");
+        }
+
+        let (_, sv_rows) = decode_encoded_rows(
+            block_on(r_strict.query(
+                &mut p,
+                "SELECT VARIABLE_NAME, VARIABLE_VALUE FROM information_schema.session_variables WHERE VARIABLE_NAME = 'autocommit'",
+            ))
+            .expect("SELECT FROM information_schema.session_variables must execute on the new stack"),
+        );
+        assert_eq!(sv_rows.len(), 1);
+        assert_eq!(sv_rows[0][0].as_deref(), Some("autocommit"));
+        assert_eq!(sv_rows[0][1].as_deref(), Some("ON"));
+
+        for tbl in tidb_infoschema::memtables::EMPTY_INFORMATION_SCHEMA_TABLES {
+            let sql = format!("SELECT * FROM information_schema.{tbl}");
+            let Ok(Response::Encoded(rs)) = block_on(r_strict.query(&mut p, &sql)) else {
+                panic!("`{sql}` must execute on the new stack");
+            };
+            assert_eq!(rs.rows.len(), 0, "`{sql}` must return 0 rows");
+            assert_eq!(r_strict.last_stmt().engine, Engine::New, "`{sql}`");
+        }
 
         let err_missing =
             block_on(r_strict.query(&mut p, "DESC information_schema.no_such_table")).unwrap_err();
         assert_eq!(err_missing.code, 1146, "{err_missing:?}");
-
-        let err_unqual_strict = block_on(r_strict.query(&mut p, "DESC triggers")).unwrap_err();
-        assert_eq!(err_unqual_strict.code, 1235, "{err_unqual_strict:?}");
-        assert!(
-            err_unqual_strict.message.contains("blocked-by:D06.6"),
-            "{err_unqual_strict:?}"
-        );
-
-        let mut r_fallback = make_router(NewStackMode::Fallback, &p);
-        let err_unqual_fb = block_on(r_fallback.query(&mut p, "DESC triggers")).unwrap_err();
-        assert_eq!(err_unqual_fb.code, 1235, "{err_unqual_fb:?}");
-        assert!(
-            !err_unqual_fb.message.contains("blocked-by:"),
-            "{err_unqual_fb:?}"
-        );
     }
 }
 
@@ -8572,15 +8595,11 @@ fn show_warnings_and_poc_set_flush_set_var_hint_restore() {
 
         // 5. `set_var(...)` SELECT followed by a failing PoC-path statement (early return in
         //    `run_poc_stmt` such as `param_in_query` or `lower_statement_bytes` error, or
-        //    strict-mode `Route::Poc(Reason::Blocked)`): must flush the restore immediately so
+        //    strict-mode `NotRun::Blocked`): must flush the restore immediately so
         //    the variable does not stay overridden, and a subsequent `SHOW WARNINGS` /
         //    `@@warning_count` must not overwrite `self.last` with stale new-stack counts (4).
         let failing_stmts: &[&str] = match mode {
-            NewStackMode::Strict => &[
-                "SELECT ?",
-                "INSERT INTO t VALUES (1)",
-                "SHOW COLUMNS FROM information_schema.triggers",
-            ],
+            NewStackMode::Strict => &["SELECT ?", "INSERT INTO t VALUES (1)", "SHOW BACKUPS"],
             NewStackMode::Fallback | NewStackMode::Off => &["SELECT ?", "INSERT INTO t VALUES (1)"],
         };
         for bad_sql in failing_stmts {
