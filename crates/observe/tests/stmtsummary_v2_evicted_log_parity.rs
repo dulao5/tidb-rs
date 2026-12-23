@@ -80,6 +80,7 @@ fn make_exec_info<'a>(
         cpu_usages: CPUUsages::default(),
         prepared: false,
         resource_group_name: "default".to_owned(),
+        ru_details: None,
         plan_cache_unqualified: String::new(),
         lazy_info: lazy,
     }

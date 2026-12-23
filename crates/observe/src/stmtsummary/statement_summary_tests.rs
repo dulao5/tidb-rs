@@ -114,6 +114,7 @@ pub(crate) fn exec_info<'a>(
         cpu_usages: CPUUsages::default(),
         prepared: false,
         resource_group_name: "rg".to_string(),
+        ru_details: None,
         plan_cache_unqualified: String::new(),
         lazy_info,
     }
@@ -723,4 +724,38 @@ fn d132_s6_get_more_than_cnt_bindable_stmt_and_from_cluster() {
     persistent_cfg.instance.stmt_summary_enable_persistent = true;
     tidb_base::config::store_global_config(Arc::new(persistent_cfg));
     assert!(super::super::v2::get_more_than_cnt_bindable_stmt(0).is_empty());
+}
+
+#[test]
+fn stmt_ru_summary_add_merge_and_avg_sum_float() {
+    use tidb_execdetails::clientgo::RUDetails;
+
+    assert_eq!(avg_sum_float(9.0, 4), 2.25);
+    assert_eq!(avg_sum_float(9.0, 0), 0.0);
+    assert_eq!(avg_sum_float(9.0, -2), 0.0);
+
+    let mut s1 = StmtRUSummary::default();
+    s1.add(None);
+    assert_eq!(s1, StmtRUSummary::default());
+
+    let d1 = RUDetails::new_with(1.5, 0.25, 100);
+    let d2 = RUDetails::new_with(3.5, 0.10, 50);
+    s1.add(Some(&d1));
+    s1.add(Some(&d2));
+    assert!((s1.sum_rru - 5.0).abs() < 1e-12);
+    assert!((s1.max_rru - 3.5).abs() < 1e-12);
+    assert!((s1.sum_wru - 0.35).abs() < 1e-12);
+    assert!((s1.max_wru - 0.25).abs() < 1e-12);
+    assert_eq!(s1.sum_ru_wait_duration, 150);
+    assert_eq!(s1.max_ru_wait_duration, 100);
+
+    let mut s2 = StmtRUSummary::default();
+    s2.add(Some(&RUDetails::new_with(2.0, 0.5, 250)));
+    s1.merge(&s2);
+    assert!((s1.sum_rru - 7.0).abs() < 1e-12);
+    assert!((s1.max_rru - 3.5).abs() < 1e-12);
+    assert!((s1.sum_wru - 0.85).abs() < 1e-12);
+    assert!((s1.max_wru - 0.5).abs() < 1e-12);
+    assert_eq!(s1.sum_ru_wait_duration, 400);
+    assert_eq!(s1.max_ru_wait_duration, 250);
 }

@@ -6487,8 +6487,31 @@ impl Session {
         self.core.sctx.subquery_eval_state = None;
         self.core.sctx.vars.state.prefetched_history_bindings = None;
         restore_tiflash_replan_engines(&mut self.core.sctx);
-        // The resource group hint check (StmtCtx.ResourceGroupName): resource control, N10.
-        // log-skip: session.ExecuteStmt:2118 resource group hint check is blocked-by:N10
+        // Check if resource group hint is valid (`pkg/session/session.go:2115-2124`):
+        // if target resource group doesn't exist, log warning and fallback to session group.
+        let stmt_rg = self.core.sctx.vars.stmt_ctx().resource_group_name.clone();
+        let sess_rg = self.core.sctx.vars.resource_group_name.clone();
+        if stmt_rg != sess_rg {
+            let exists = self
+                .core
+                .sctx
+                .get_info_schema()
+                .base()
+                .resource_group_by_name(&tidb_parser::model::CIStr::new(&stmt_rg))
+                .is_some();
+            if !exists {
+                tidb_base::log_warn!(
+                    "Unknown resource group from hint",
+                    "name" => stmt_rg.as_str(),
+                );
+                self.core.sctx.vars.stmt_ctx_mut().resource_group_name = sess_rg.clone();
+                if self.core.sctx.txn.valid() {
+                    self.core.sctx.txn.set_resource_group_name(&sess_rg);
+                }
+            } else if self.core.sctx.txn.valid() {
+                self.core.sctx.txn.set_resource_group_name(&stmt_rg);
+            }
+        }
         let stmt = match stmt {
             Ok(stmt) => {
                 // Go's transaction manager holds the node since OnStmtStart; here it gets the

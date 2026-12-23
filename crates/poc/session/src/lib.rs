@@ -3880,6 +3880,12 @@ impl router::PocEngine for PocState {
         }
     }
 
+    fn set_resource_group_from_new(&mut self, name: String) {
+        if let Ok(vars) = self.default_vars_mut() {
+            vars.set_resource_group_name(&name);
+        }
+    }
+
     fn set_active_roles_from_new(&mut self, roles: Vec<tidb_parser::auth::RoleIdentity>) {
         self.active_roles = roles;
     }

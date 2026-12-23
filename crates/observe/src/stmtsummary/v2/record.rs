@@ -1277,6 +1277,7 @@ pub(crate) mod test_helpers {
             },
             prepared: false,
             resource_group_name: "rg1".to_owned(),
+            ru_details: None,
             plan_cache_unqualified: String::new(),
             lazy_info: &MOCK_LAZY_INFO,
         }

@@ -459,7 +459,7 @@ fn add_info(add_to: &StmtSummaryByDigestElement, add_with: &ElementInner) {
     add_to.sum_write_sql_resp_total += add_with.sum_write_sql_resp_total;
     add_to.sum_tidb_cpu += add_with.sum_tidb_cpu;
     add_to.sum_tikv_cpu += add_with.sum_tikv_cpu;
-    // StmtRUSummary.Merge: not collected (N10).
+    add_to.ru_summary.merge(&add_with.ru_summary);
     add_to.sum_errors += add_with.sum_errors;
 
     // resourceGroupName might not be inited because when it is a evicted item.

@@ -3581,7 +3581,7 @@ SetStmt -> Stmt:
   | set config Identifier ConfigItemName EqOrAssignmentEq SetExpr { ph("SetStmt#6", $span, vec![Box::new($3) as Item, Box::new($4) as Item, Box::new($6) as Item]) }
   | set config stringLit ConfigItemName EqOrAssignmentEq SetExpr { ph("SetStmt#7", $span, vec![Box::new($4) as Item, Box::new($6) as Item]) }
   | set sessionStates stringLit { Stmt::SetSessionStates(Box::new(SetSessionStatesStmt { session_states: tok_text($lexer, &$3) })) }
-  | set resource group ResourceGroupName { ph("SetStmt#9", $span, vec![Box::new($4) as Item]) }
+  | set resource group ResourceGroupName { Stmt::SetResourceGroup(Box::new(SetResourceGroupStmt { name: CIStr::new(&$4) })) }
   ;
 SetRoleStmt -> Stmt:
     set role SetRoleOpt { Stmt::SetRole($3) }
