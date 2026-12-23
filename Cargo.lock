@@ -5105,6 +5105,7 @@ version = "0.0.0"
 dependencies = [
  "arc-swap 1.9.3",
  "async-trait",
+ "flate2",
  "futures",
  "proptest",
  "protobuf",
