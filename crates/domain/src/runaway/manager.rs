@@ -36,6 +36,34 @@ pub const MAX_WAIT_DURATION: Duration = Duration::from_secs(30);
 /// Maximum entries kept in the in-memory watch list (Go `maxWatchListCap`).
 pub const MAX_WATCH_LIST_CAP: usize = 10_000;
 
+/// Starting ID for node-local auto-watches allocated under D1-A Option 1B (`10^15`).
+///
+/// Chosen well above realistic MySQL `AUTO_INCREMENT` IDs while fitting signed `i64` and SQL
+/// `QUERY WATCH REMOVE <id>` unsigned `NUM` literals. Local watches are visible in
+/// `INFORMATION_SCHEMA.RUNAWAY_WATCHES` on this node and removable via `QUERY WATCH REMOVE <id>`
+/// without writing `mysql.tidb_runaway_watch`.
+pub const LOCAL_WATCH_ID_BASE: i64 = 1_000_000_000_000_000;
+
+/// Returns whether `id` identifies a node-local auto-watch rather than a cluster watch row.
+// glue: D15.2 Option 1B local watch ID range predicate
+pub fn is_local_watch_id(id: i64) -> bool {
+    id == 0 || id >= LOCAL_WATCH_ID_BASE
+}
+
+/// Rate-limit window for `Manager::mark_runaway` WARN logs (matches Go 1/min `sampleLogger`).
+const MARK_RUNAWAY_LOG_WINDOW: Duration = Duration::from_secs(60);
+
+/// Cap on distinct keys tracked by the `mark_runaway` WARN rate limiter.
+const MARK_RUNAWAY_LOG_CAP: usize = 1024;
+
+type WarnLogKey = (String, String, String, String);
+
+/// Per-key rate-limit state for `Manager::mark_runaway` WARN logs.
+struct WarnLogState {
+    last_logged: Instant,
+    suppressed: u64,
+}
+
 /// One entry in the in-memory TTL watch list.
 #[derive(Clone, Debug)]
 struct WatchEntry {
@@ -70,6 +98,13 @@ pub struct Manager {
     watch_list: RwLock<WatchListState>,
     /// Per-resource-group active watch counts for lock-free hot-path reads in `DeriveChecker`.
     active_group: RwLock<HashMap<String, Arc<AtomicI64>>>,
+    /// Per-resource-group cached `tidb_server_query_runaway_check{..., type="hit", action=""}`
+    /// counters (Go `Manager.MetricsMap`).
+    metrics_map: RwLock<HashMap<String, tidb_metrics::RunawayCheckerCounter>>,
+    /// Monotonic node-local ID generator for D1-A Option 1B auto-watches (`>= LOCAL_WATCH_ID_BASE`).
+    next_local_watch_id: AtomicI64,
+    /// Bounded 1-per-minute WARN log rate limiter for `mark_runaway` (matching Go `sampleLogger`).
+    warn_log_limiter: Mutex<HashMap<WarnLogKey, WarnLogState>>,
     /// Syncer guarded by an async mutex (Go `syncer.mu`).
     runaway_syncer: AsyncMutex<Syncer>,
     stopped: AtomicBool,
@@ -97,13 +132,21 @@ pub fn new_runaway_manager(
     meta_read_policy: MetaReadPolicy,
     cancel: CancellationToken,
 ) -> Arc<Manager> {
-    let syncer = new_syncer(store, Arc::clone(&info_cache), meta_read_policy);
+    let syncer = new_syncer(
+        store,
+        Arc::clone(&info_cache),
+        meta_read_policy,
+        cancel.clone(),
+    );
     Arc::new(Manager {
         resource_group_ctl,
         server_id: server_addr,
         query_lock: Mutex::new(()),
         watch_list: RwLock::new(WatchListState::default()),
         active_group: RwLock::new(HashMap::new()),
+        metrics_map: RwLock::new(HashMap::new()),
+        next_local_watch_id: AtomicI64::new(LOCAL_WATCH_ID_BASE),
+        warn_log_limiter: Mutex::new(HashMap::new()),
         runaway_syncer: AsyncMutex::new(syncer),
         stopped: AtomicBool::new(false),
         cancel,
@@ -125,6 +168,18 @@ impl Manager {
     // glue: returns the attached PD ResourceGroupController, if any
     pub fn resource_group_controller(&self) -> Option<&Arc<ResourceGroupController>> {
         self.resource_group_ctl.as_ref()
+    }
+
+    // glue: cached RunawayCheckerCounter{resource_group, type="hit", action=""} (Go Manager.MetricsMap)
+    pub(crate) fn checker_hit_counter(&self, name: &str) -> tidb_metrics::RunawayCheckerCounter {
+        if let Some(c) = self.metrics_map.read().get(name) {
+            return c.clone();
+        }
+        let mut guard = self.metrics_map.write();
+        guard
+            .entry(name.to_owned())
+            .or_insert_with(|| tidb_metrics::runaway_checker_counter(name, "hit", ""))
+            .clone()
     }
 
     // glue: resolves a resource group from the PD controller cache, falling back to InfoSchema
@@ -232,11 +287,19 @@ impl Manager {
                     if self.stopped.load(Ordering::Acquire) {
                         return;
                     }
-                    if let Err(err) = self.update_new_and_done_watch().await {
-                        tidb_base::log_warn!(
-                            "get runaway watch record failed",
-                            "error" => &err,
-                        );
+                    tokio::select! {
+                        _ = self.cancel.cancelled() => {
+                            tidb_base::log_info!("runaway watch sync loop exit");
+                            return;
+                        }
+                        res = self.update_new_and_done_watch() => {
+                            if let Err(err) = res {
+                                tidb_base::log_warn!(
+                                    "get runaway watch record failed",
+                                    "error" => &err,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -250,9 +313,10 @@ impl Manager {
         self.cancel.cancel();
     }
 
-    /// Adds a local quarantine watch (`ID == 0`) immediately to this node's in-memory watch list.
-    /// Under D1-A, does NOT write to `mysql.tidb_runaway_watch`.
-    // go: Manager.markQuarantine L2 (adds local ID=0 watch without writing mysql.tidb_runaway_watch under D1-A)
+    /// Adds a local quarantine watch with a unique node-local ID (`>= LOCAL_WATCH_ID_BASE`)
+    /// immediately to this node's in-memory watch list. Under D1-A Option 1B, does NOT write to
+    /// `mysql.tidb_runaway_watch`, and can be removed on this node via `QUERY WATCH REMOVE <id>`.
+    // go: Manager.markQuarantine L2 (adds node-local watch with unique local ID without writing mysql.tidb_runaway_watch under D1-A Option 1B)
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mark_quarantine(
         &self,
@@ -271,8 +335,9 @@ impl Manager {
         } else {
             super::record::null_time()
         };
+        let local_id = self.next_local_watch_id.fetch_add(1, Ordering::Relaxed);
         let record = QuarantineRecord {
-            id: 0,
+            id: local_id,
             resource_group_name: resource_group_name.to_owned(),
             start_time: now_utc,
             end_time,
@@ -284,6 +349,41 @@ impl Manager {
             exceed_cause: exceed_cause.to_owned(),
         };
         self.add_watch_list(record, ttl, false);
+    }
+
+    /// Removes a node-local auto-watch entry by its local ID (`QUERY WATCH REMOVE <id>`, D1-A
+    /// Option 1B). Never writes `mysql.tidb_runaway_watch`; non-local cluster IDs return an error
+    /// instructing operators to run `QUERY WATCH REMOVE` on a Go TiDB node.
+    // glue: D15.2 Option 1B node-local QUERY WATCH REMOVE <id>
+    pub fn remove_local_watch(&self, id: i64) -> Result<(), Error> {
+        if !is_local_watch_id(id) {
+            return Err(
+                tidb_base::dbterror::plannererrors::ErrNotSupportedYet.fast_gen_by_args(
+                    tidb_base::go_args![
+                        "QUERY WATCH REMOVE for cluster watch IDs on read-only node (run on a Go TiDB node)"
+                    ],
+                ),
+            );
+        }
+        let _guard = self.query_lock.lock();
+        let now = Instant::now();
+        let target_key = {
+            let mut wl = self.watch_list.write();
+            self.evict_expired_locked(&mut wl, now);
+            wl.entries
+                .iter()
+                .find(|(_, e)| e.record.id == id)
+                .map(|(k, _)| k.clone())
+        };
+        match target_key {
+            Some(key) => {
+                self.delete_watch_entry_locked(&key);
+                Ok(())
+            }
+            None => Err(tidb_base::errors::new(
+                "no runaway watch with the specific ID",
+            )),
+        }
     }
 
     /// Inserts or updates a watch entry in the bounded in-memory TTL cache while maintaining
@@ -307,9 +407,10 @@ impl Manager {
                 self.set_watch_entry_locked(key, record, ttl);
             }
         } else if let Some(existing) = item
-            && existing.id == 0
+            && is_local_watch_id(existing.id)
+            && !is_local_watch_id(record.id)
         {
-            // Cluster record replaces local ID == 0 record.
+            // Synced cluster record replaces node-local auto-watch record.
             let _guard = self.query_lock.lock();
             self.set_watch_entry_locked(key, record, ttl);
         }
@@ -433,9 +534,10 @@ impl Manager {
         None
     }
 
-    /// Records a runaway query match (structured log under D1-A; never writes
-    /// `mysql.tidb_runaway_queries`).
-    // go: Manager.markRunaway L2 (logs runaway match without writing mysql.tidb_runaway_queries under D1-A)
+    /// Records a runaway query match (rate-limited structured log under D1-A; never writes
+    /// `mysql.tidb_runaway_queries`). Emits at most one WARN per 60s per
+    /// `(resource_group, sql_digest, plan_digest, match_type)` with aggregated `repeats`.
+    // go: Manager.markRunaway L2 (rate-limited WARN log without writing mysql.tidb_runaway_queries under D1-A)
     pub(crate) fn mark_runaway(
         &self,
         checker: &Checker,
@@ -444,6 +546,15 @@ impl Manager {
         now: &gotime::Time,
         exceed_cause: &str,
     ) {
+        let Some(repeats) = self.should_log_runaway_match(
+            checker.resource_group_name(),
+            checker.sql_digest(),
+            checker.plan_digest(),
+            match_type,
+            Instant::now(),
+        ) else {
+            return;
+        };
         let record = Record {
             resource_group_name: checker.resource_group_name().to_owned(),
             start_time: now.clone(),
@@ -454,7 +565,7 @@ impl Manager {
             plan_digest: checker.plan_digest().to_owned(),
             source: self.server_id.clone(),
             exceed_cause: exceed_cause.to_owned(),
-            repeats: 1,
+            repeats: repeats as usize,
         };
         tidb_base::log_warn!(
             "identified runaway query",
@@ -465,7 +576,50 @@ impl Manager {
             "plan_digest" => &record.plan_digest,
             "rule" => &record.exceed_cause,
             "source" => &record.source,
+            "repeats" => record.repeats,
         );
+    }
+
+    // glue: 1-per-minute bounded WARN log sampler keyed by (rg, sql_digest, plan_digest, match_type)
+    pub(crate) fn should_log_runaway_match(
+        &self,
+        resource_group_name: &str,
+        sql_digest: &str,
+        plan_digest: &str,
+        match_type: &str,
+        now: Instant,
+    ) -> Option<u64> {
+        let key: WarnLogKey = (
+            resource_group_name.to_owned(),
+            sql_digest.to_owned(),
+            plan_digest.to_owned(),
+            match_type.to_owned(),
+        );
+        let mut map = self.warn_log_limiter.lock();
+        if let Some(state) = map.get_mut(&key) {
+            if now.duration_since(state.last_logged) < MARK_RUNAWAY_LOG_WINDOW {
+                state.suppressed = state.suppressed.saturating_add(1);
+                return None;
+            }
+            let repeats = state.suppressed.saturating_add(1);
+            state.last_logged = now;
+            state.suppressed = 0;
+            return Some(repeats);
+        }
+        if map.len() >= MARK_RUNAWAY_LOG_CAP {
+            map.retain(|_, s| now.duration_since(s.last_logged) < MARK_RUNAWAY_LOG_WINDOW);
+            if map.len() >= MARK_RUNAWAY_LOG_CAP {
+                map.clear();
+            }
+        }
+        map.insert(
+            key,
+            WarnLogState {
+                last_logged: now,
+                suppressed: 0,
+            },
+        );
+        Some(1)
     }
 
     /// Checks whether `(resource_group_name, convict)` matches an active watch entry.
@@ -521,10 +675,25 @@ impl Manager {
     pub async fn update_new_and_done_watch(&self) -> Result<(), Error> {
         let mut syncer = self.runaway_syncer.lock().await;
         let now = Instant::now();
+        if let Some(prev) = syncer.last_sync_time {
+            tidb_metrics::observe_runaway_syncer_interval(
+                now.saturating_duration_since(prev).as_secs_f64(),
+            );
+        }
         syncer.last_sync_time = Some(now);
         let res = self.do_sync(&mut syncer).await;
-        let _watch_cp = checkpoint_gauge_value(&syncer.new_watch_reader.check_point);
-        let _done_cp = checkpoint_gauge_value(&syncer.deletion_watch_reader.check_point);
+        tidb_metrics::observe_runaway_syncer_duration(now.elapsed().as_secs_f64());
+        tidb_metrics::set_runaway_syncer_checkpoint_watch(checkpoint_gauge_value(
+            &syncer.new_watch_reader.check_point,
+        ));
+        tidb_metrics::set_runaway_syncer_checkpoint_watch_done(checkpoint_gauge_value(
+            &syncer.deletion_watch_reader.check_point,
+        ));
+        if res.is_ok() {
+            tidb_metrics::inc_runaway_syncer_ok();
+        } else {
+            tidb_metrics::inc_runaway_syncer_error();
+        }
         res
     }
 

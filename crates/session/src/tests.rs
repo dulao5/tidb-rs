@@ -11530,12 +11530,9 @@ fn d152_set_process_info_propagates_and_clears_runaway_checker_in_place_and_cow(
             &self,
             _ru_detail: Option<&tidb_execdetails::clientgo::RUDetails>,
             _process_keys: i64,
-            err: Option<tidb_base::Error>,
+            _err: Option<&tidb_base::Error>,
         ) -> Result<(), tidb_base::Error> {
-            match err {
-                Some(e) => Err(e),
-                None => Ok(()),
-            }
+            Ok(())
         }
         fn reset_total_processed_keys(&self) {}
         fn check_action(&self) -> RunawayAction {

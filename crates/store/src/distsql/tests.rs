@@ -1311,12 +1311,9 @@ async fn verify_txn_scope_and_boundary_stubs() {
             &self,
             _ru_detail: Option<&tidb_execdetails::clientgo::RUDetails>,
             _process_keys: i64,
-            err: Option<tidb_base::Error>,
+            _err: Option<&tidb_base::Error>,
         ) -> Result<(), tidb_base::Error> {
-            match err {
-                Some(e) => Err(e),
-                None => Ok(()),
-            }
+            Ok(())
         }
         fn reset_total_processed_keys(&self) {}
         fn check_action(&self) -> tidb_kv::copr::RunawayAction {

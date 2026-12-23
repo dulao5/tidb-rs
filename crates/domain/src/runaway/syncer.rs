@@ -16,16 +16,22 @@ use tidb_base::gostd::time::{self as gotime, Location, utc};
 use tidb_base::mysql::has_pri_key_flag;
 use tidb_infoschema::InfoCache;
 use tidb_infoschema::infoschema_v2::Ctx;
+use tidb_kv::context::Context as KvContext;
 use tidb_kv::copr::RunawayAction;
+use tidb_kv::key::Key;
 use tidb_kv::kv::Storage;
 use tidb_kv::txn_scope_var::GlobalTxnScope;
-use tidb_model::{ColumnInfo, TableInfo};
+use tidb_model::{ColumnInfo, IndexInfo, StatePublic, TableInfo};
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
 use tidb_tablecodec::tablecodec as tc;
-use tidb_types::datum::{Datum, KindBytes, KindInt64, KindMysqlTime, KindString, KindUint64};
+use tidb_types::datum::{
+    Datum, KindBytes, KindInt64, KindMysqlTime, KindString, KindUint64, new_time_datum,
+};
+use tidb_types::time::{from_go_time, new_time};
+use tokio_util::sync::CancellationToken;
 
-use super::record::{QuarantineRecord, null_time};
+use super::record::{QuarantineRecord, is_zero_time, null_time};
 use crate::meta_policy::{MetaReadPolicy, MetaReadTier};
 
 const YIELD_STRIDE: usize = 256;
@@ -94,6 +100,7 @@ pub(crate) struct Syncer {
     store: Arc<dyn Storage>,
     info_cache: Arc<InfoCache>,
     meta_read_policy: MetaReadPolicy,
+    cancel: CancellationToken,
     pub last_sync_time: Option<Instant>,
     now_fn: Option<NowFn>,
     test_scan_hook: Option<TestScanHook>,
@@ -105,6 +112,7 @@ pub(crate) fn new_syncer(
     store: Arc<dyn Storage>,
     info_cache: Arc<InfoCache>,
     meta_read_policy: MetaReadPolicy,
+    cancel: CancellationToken,
 ) -> Syncer {
     Syncer {
         new_watch_reader: new_system_table_reader(RUNAWAY_WATCH_TABLE_NAME, "start_time", false),
@@ -116,6 +124,7 @@ pub(crate) fn new_syncer(
         store,
         info_cache,
         meta_read_policy,
+        cancel,
         last_sync_time: None,
         now_fn: None,
         test_scan_hook: None,
@@ -244,11 +253,16 @@ impl Syncer {
         Ok(records)
     }
 
-    // glue: direct read-only KV table scan of mysql.<reader.table_name> via TableInfo + tablecodec
+    // glue: direct read-only KV scan of mysql.<reader.table_name> via secondary index range
+    // `[CheckPoint, UpperBound)` on `idx_start_time` / `idx_done_time` (limit 2048) with fallback
+    // to full table scan if the index is absent.
     async fn scan_table_kv(
         &self,
         reader: &SystemTableReader,
     ) -> Result<Vec<ScannedWatchRow>, Error> {
+        if self.cancel.is_cancelled() {
+            return Ok(Vec::new());
+        }
         let Some(is) = self.info_cache.get_latest() else {
             return Ok(Vec::new());
         };
@@ -277,12 +291,80 @@ impl Syncer {
             tidb_kv::option::InternalTxnOthers,
         );
 
+        // Fast path: push `[CheckPoint, UpperBound)` down to TiKV via the public secondary index
+        // on `start_time` (`idx_start_time`) or `done_time` (`idx_done_time`), collecting at most
+        // `WATCH_SYNC_BATCH_LIMIT` row handles and fetching only those records with `batch_get`.
+        let key_col = if reader.is_done_table {
+            schema.done_time.unwrap_or(schema.start_time)
+        } else {
+            schema.start_time
+        };
+        if let Some(idx) = find_public_single_col_index(tbl_info, reader.key_col) {
+            let (start_key, end_key) = build_time_index_range(
+                tbl_info,
+                idx,
+                key_col,
+                &reader.check_point,
+                &reader.upper_bound,
+                &utc_loc,
+            )?;
+            let idx_cols_len = idx.columns.as_deref().map_or(1, |c| c.len());
+            let mut iter = snap.iter(&start_key, &end_key).await?;
+            let mut record_keys = Vec::new();
+            let mut scanned = 0usize;
+            while iter.valid() && record_keys.len() < WATCH_SYNC_BATCH_LIMIT {
+                if self.cancel.is_cancelled() {
+                    iter.close();
+                    return Ok(Vec::new());
+                }
+                let key_bytes = &iter.key().0;
+                if tc::is_index_key(key_bytes)
+                    && let Some(handle) =
+                        tc::decode_index_handle(key_bytes, iter.value(), idx_cols_len)?
+                {
+                    record_keys.push(tc::encode_row_key_with_handle(tbl_info.id, &handle));
+                }
+                iter.next().await?;
+                scanned += 1;
+                if scanned.is_multiple_of(YIELD_STRIDE) {
+                    tokio::task::yield_now().await;
+                }
+            }
+            iter.close();
+            if record_keys.is_empty() || self.cancel.is_cancelled() {
+                return Ok(Vec::new());
+            }
+            let kv_ctx = KvContext::default();
+            let fetched = snap.batch_get(&kv_ctx, &record_keys, &[]).await?;
+            let mut out = Vec::with_capacity(fetched.len());
+            for rk in &record_keys {
+                if let Some(entry) = fetched.get(&rk.0)
+                    && let Some(row) = decode_quarantine_record(
+                        &rk.0,
+                        &entry.value,
+                        &schema,
+                        &col_types,
+                        &handle_cols,
+                        &utc_loc,
+                    )?
+                {
+                    out.push(row);
+                }
+            }
+            return Ok(out);
+        }
+
+        // Fallback when the table schema lacks an index on `key_col` (e.g. minimal test schema).
         let start_key = tc::gen_table_record_prefix(tbl_info.id);
         let end_key = start_key.prefix_next();
         let mut iter = snap.iter(&start_key, &end_key).await?;
         let mut out = Vec::new();
         let mut scanned = 0usize;
         while iter.valid() {
+            if self.cancel.is_cancelled() {
+                iter.close();
+                return Ok(Vec::new());
+            }
             if let Some(row) = decode_quarantine_record(
                 &iter.key().0,
                 iter.value(),
@@ -302,6 +384,54 @@ impl Syncer {
         iter.close();
         Ok(out)
     }
+}
+
+// glue: locate public single-column secondary index leading on `col_name` (idx_start_time / idx_done_time)
+fn find_public_single_col_index<'a>(tbl: &'a TableInfo, col_name: &str) -> Option<&'a IndexInfo> {
+    tbl.indices
+        .as_deref()?
+        .iter()
+        .find(|idx| {
+            idx.state == StatePublic
+                && !idx.primary
+                && !idx.unique
+                && idx.columns.as_deref().is_some_and(|cols| {
+                    cols.len() == 1 && cols[0].name.l.eq_ignore_ascii_case(col_name)
+                })
+        })
+        .map(|v| &**v)
+}
+
+// glue: build half-open `[check_point, upper_bound)` index scan key range on a UTC DATETIME/TIMESTAMP column
+pub(crate) fn build_time_index_range(
+    tbl: &TableInfo,
+    idx: &IndexInfo,
+    col: &ColumnInfo,
+    check_point: &gotime::Time,
+    upper_bound: &gotime::Time,
+    utc_loc: &Arc<Location>,
+) -> Result<(Key, Key), Error> {
+    let col_tp = col.field_type.get_type();
+    let fsp = col.field_type.get_decimal().clamp(0, 6);
+    let start = if is_zero_time(check_point) {
+        tc::encode_index_seek_key(tbl.id, idx.id, &[])
+    } else {
+        let lo_utc = check_point.in_loc(utc_loc);
+        let lo_t = new_time(from_go_time(&lo_utc), col_tp, fsp);
+        let mut lo_datums = [new_time_datum(lo_t)];
+        let (bytes, _) = tc::gen_index_key(utc_loc, tbl, idx, tbl.id, &mut lo_datums, None, None)?;
+        Key(bytes)
+    };
+    let end = if is_zero_time(upper_bound) {
+        tc::encode_index_seek_key(tbl.id, idx.id, &[]).prefix_next()
+    } else {
+        let hi_utc = upper_bound.in_loc(utc_loc);
+        let hi_t = new_time(from_go_time(&hi_utc), col_tp, fsp);
+        let mut hi_datums = [new_time_datum(hi_t)];
+        let (bytes, _) = tc::gen_index_key(utc_loc, tbl, idx, tbl.id, &mut hi_datums, None, None)?;
+        Key(bytes)
+    };
+    Ok((start, end))
 }
 
 /// Column metadata resolved from `TableInfo` for either `mysql.tidb_runaway_watch` or

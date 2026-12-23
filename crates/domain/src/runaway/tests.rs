@@ -576,7 +576,11 @@ async fn checker_hot_path_before_executor_cop_request_thresholds_and_kill_action
     let auto_watch = rm
         .get_watch_from_watch_list(&("rg_kill".to_owned(), "select ru_heavy".to_owned()))
         .expect("auto-watch inserted locally under D1-A");
-    assert_eq!(auto_watch.id, 0);
+    assert!(
+        auto_watch.id >= super::LOCAL_WATCH_ID_BASE,
+        "expected unique node-local ID >= LOCAL_WATCH_ID_BASE, got {}",
+        auto_watch.id
+    );
     assert_eq!(auto_watch.action, RunawayAction::Kill);
 
     // RU threshold triggers 8253.
@@ -643,4 +647,269 @@ async fn checker_hot_path_before_executor_cop_request_thresholds_and_kill_action
         })
         .unwrap();
     assert_eq!(rg_name, "rg_target");
+}
+
+#[tokio::test]
+async fn option_1b_local_auto_watch_unique_ids_and_remove_local_watch() {
+    let rg_kill = make_rg(
+        1,
+        "rg_1b",
+        Some(ResourceGroupRunawaySettings {
+            exec_elapsed_time_ms: 50,
+            processed_keys: 10,
+            request_unit: 0,
+            action: RunawayActionType(3), // Kill
+            switch_group_name: String::new(),
+            watch_type: RunawayWatchType(1), // Exact
+            watch_duration_ms: 0,            // UNLIMITED
+        }),
+    );
+    let (rm, _) = make_manager_with_groups(vec![rg_kill]).await;
+    let future_start = gotime::now().add(60_000_000_000);
+
+    let c1 = rm
+        .derive_checker("rg_1b", "select q1", "d1", "p1", future_start.clone())
+        .await
+        .unwrap();
+    assert!(c1.check_thresholds(None, 20, None).is_err());
+
+    let c2 = rm
+        .derive_checker("rg_1b", "select q2", "d2", "p2", future_start)
+        .await
+        .unwrap();
+    assert!(c2.check_thresholds(None, 20, None).is_err());
+
+    let w1 = rm
+        .get_watch_from_watch_list(&("rg_1b".to_owned(), "select q1".to_owned()))
+        .unwrap();
+    let w2 = rm
+        .get_watch_from_watch_list(&("rg_1b".to_owned(), "select q2".to_owned()))
+        .unwrap();
+    assert!(w1.id >= super::LOCAL_WATCH_ID_BASE);
+    assert!(
+        w2.id > w1.id,
+        "local IDs must be unique: {} vs {}",
+        w1.id,
+        w2.id
+    );
+    assert_eq!(rm.get_active_watch_count("rg_1b"), 2);
+
+    // Non-local cluster ID (< LOCAL_WATCH_ID_BASE) is rejected on read-only tidb-rs.
+    let cluster_err = rm.remove_local_watch(42).unwrap_err();
+    assert!(
+        cluster_err.to_string().contains("Go TiDB"),
+        "expected read-only cluster watch error, got: {cluster_err}"
+    );
+
+    // Removing local ID w1 deletes only w1 and decrements activeGroup.
+    rm.remove_local_watch(w1.id).unwrap();
+    assert_eq!(rm.get_active_watch_count("rg_1b"), 1);
+    assert!(!rm.examine_watch_list("rg_1b", "select q1").0);
+    assert!(rm.examine_watch_list("rg_1b", "select q2").0);
+
+    // Removing the same local ID a second time returns Go's exact error message.
+    let missing_err = rm.remove_local_watch(w1.id).unwrap_err();
+    assert!(
+        missing_err
+            .to_string()
+            .contains("no runaway watch with the specific ID"),
+        "got: {missing_err}"
+    );
+
+    // Synced cluster row replaces remaining local auto-watch w2 without double-counting.
+    rm.add_watch(make_record(
+        99,
+        "rg_1b",
+        gotime::now().unix() - 5,
+        None,
+        1,
+        "select q2",
+        "n_go",
+        RunawayAction::Kill,
+        "",
+    ));
+    assert_eq!(rm.get_active_watch_count("rg_1b"), 1);
+    assert_eq!(
+        rm.get_watch_from_watch_list(&("rg_1b".to_owned(), "select q2".to_owned()))
+            .unwrap()
+            .id,
+        99
+    );
+}
+
+#[tokio::test]
+async fn fetch_runaway_watches_returns_cached_list_on_sync_error() {
+    let dom = mock_test_domain();
+    let store: Arc<dyn Storage> = dom.store();
+    let ic = Arc::new(tidb_infoschema::new_cache(None, 8));
+    let rm = new_runaway_manager(
+        None,
+        "127.0.0.1:4000".to_owned(),
+        store,
+        ic,
+        MetaReadPolicy::default(),
+        CancellationToken::new(),
+    );
+    rm.add_watch(make_record(
+        7,
+        "rg_cached",
+        gotime::now().unix() - 5,
+        None,
+        1,
+        "select cached",
+        MANUAL_SOURCE,
+        RunawayAction::Kill,
+        "",
+    ));
+    let failing_hook = Arc::new(|_table: &str, _cp: &gotime::Time, _ub: &gotime::Time| {
+        Err(tidb_base::errors::new("injected transient KV error"))
+    });
+    rm.set_test_sync_hooks(None, Some(failing_hook)).await;
+    dom.set_runaway_manager(Some(rm));
+
+    let rows = dom
+        .fetch_runaway_watches()
+        .await
+        .expect("M2: sync failure must log warning and still return cached watches");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, 7);
+    assert_eq!(rows[0].resource_group_name, "rg_cached");
+}
+
+#[tokio::test]
+async fn runaway_metrics_and_warn_rate_limiter_work() {
+    let rg_m = make_rg(
+        1,
+        "rg_metrics_test",
+        Some(ResourceGroupRunawaySettings {
+            exec_elapsed_time_ms: 50,
+            processed_keys: 5,
+            request_unit: 0,
+            action: RunawayActionType(1), // DryRun
+            switch_group_name: String::new(),
+            watch_type: RunawayWatchType(0),
+            watch_duration_ms: 0,
+        }),
+    );
+    let (rm, _) = make_manager_with_groups(vec![rg_m]).await;
+
+    // 1. S1 rate limiter: 100 rapid hits within 60s emit once; next hit after 60s reports repeats=100.
+    let t0 = std::time::Instant::now();
+    assert_eq!(
+        rm.should_log_runaway_match("rg_metrics_test", "sqld", "pland", "identify", t0),
+        Some(1)
+    );
+    for _ in 0..99 {
+        assert_eq!(
+            rm.should_log_runaway_match(
+                "rg_metrics_test",
+                "sqld",
+                "pland",
+                "identify",
+                t0 + std::time::Duration::from_secs(10),
+            ),
+            None
+        );
+    }
+    assert_eq!(
+        rm.should_log_runaway_match(
+            "rg_metrics_test",
+            "sqld",
+            "pland",
+            "identify",
+            t0 + std::time::Duration::from_secs(61),
+        ),
+        Some(100)
+    );
+
+    // 2. M3 metrics: DeriveChecker + markRunaway + UpdateNewAndDoneWatch populate Prometheus series.
+    let c = rm
+        .derive_checker(
+            "rg_metrics_test",
+            "select m",
+            "sqld_m",
+            "pland_m",
+            gotime::now().add(60_000_000_000),
+        )
+        .await
+        .unwrap();
+    c.check_thresholds(None, 10, None).unwrap();
+
+    let hook = Arc::new(|_table: &str, _cp: &gotime::Time, _ub: &gotime::Time| Ok(Vec::new()));
+    rm.set_test_sync_hooks(None, Some(hook)).await;
+    rm.update_new_and_done_watch().await.unwrap();
+    rm.update_new_and_done_watch().await.unwrap();
+
+    let text = tidb_metrics::gather_text();
+    assert!(
+        text.contains(r#"tidb_server_query_runaway_check{action="",resource_group="rg_metrics_test",type="hit"}"#),
+        "missing hit metric in:\n{text}"
+    );
+    assert!(
+        text.contains(r#"tidb_server_query_runaway_check{action="dryrun",resource_group="rg_metrics_test",type="identify"}"#),
+        "missing identify metric in:\n{text}"
+    );
+    assert!(text.contains(r#"tidb_server_runaway_syncer_total{result="ok",type="sync"}"#));
+    assert!(text.contains(r#"tidb_server_runaway_syncer_checkpoint{type="watch"}"#));
+    assert!(text.contains(r#"tidb_server_runaway_syncer_duration_seconds_count{type="sync"}"#));
+    assert!(text.contains(r#"tidb_server_runaway_syncer_interval_seconds_count{type="sync"}"#));
+}
+
+#[test]
+fn time_index_range_orders_half_open_bounds() {
+    use tidb_model::{ColumnInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
+    use tidb_parser::types::FieldType;
+
+    let mut ft = FieldType::default();
+    ft.set_type(tidb_base::mysql::TypeDatetime);
+    ft.set_decimal(6);
+    let col = ColumnInfo {
+        id: 3,
+        name: CIStr::new("start_time"),
+        offset: 0,
+        field_type: ft,
+        state: StatePublic,
+        ..Default::default()
+    };
+    let idx = IndexInfo {
+        id: 3,
+        name: CIStr::new("idx_start_time"),
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("start_time"),
+            offset: 0,
+            length: -1,
+            use_changing_type: false,
+        }]),
+        state: StatePublic,
+        ..Default::default()
+    };
+    let tbl = TableInfo {
+        id: 100,
+        name: CIStr::new("tidb_runaway_watch"),
+        columns: Some(vec![Arc::new(col.clone())]),
+        indices: Some(vec![Arc::new(idx.clone())]),
+        state: StatePublic,
+        ..Default::default()
+    };
+    let loc = utc();
+    let (s0, e0) = super::syncer::build_time_index_range(
+        &tbl,
+        &idx,
+        &col,
+        &null_time(),
+        &utc_sec(1_700_000_100),
+        &loc,
+    )
+    .unwrap();
+    assert!(s0.0 < e0.0);
+    let (s1, e1) = super::syncer::build_time_index_range(
+        &tbl,
+        &idx,
+        &col,
+        &utc_sec(1_700_000_050),
+        &utc_sec(1_700_000_100),
+        &loc,
+    )
+    .unwrap();
+    assert!(s0.0 < s1.0 && s1.0 < e1.0 && e1.0 == e0.0);
 }

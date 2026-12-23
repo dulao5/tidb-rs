@@ -16,7 +16,10 @@ pub mod record;
 pub mod syncer;
 
 pub use checker::{Checker, new_checker};
-pub use manager::{MAX_WAIT_DURATION, MAX_WATCH_LIST_CAP, Manager, new_runaway_manager};
+pub use manager::{
+    LOCAL_WATCH_ID_BASE, MAX_WAIT_DURATION, MAX_WATCH_LIST_CAP, Manager, is_local_watch_id,
+    new_runaway_manager,
+};
 pub use record::{MANUAL_SOURCE, QuarantineRecord, Record, null_time};
 
 #[cfg(test)]

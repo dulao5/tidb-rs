@@ -125,6 +125,24 @@ impl Manager {
         {
             return None;
         }
+        self.checker_hit_counter(resource_group_name).inc();
+        // Warm any SwitchGroup target into the PD controller cache asynchronously so the sync
+        // `before_executor` / `before_cop_request` hooks do not miss on a newly created group.
+        if let Some(ref s) = group.runaway_settings
+            && RunawayAction::from_i32(s.action) == RunawayAction::SwitchGroup
+            && !s.switch_group_name.is_empty()
+        {
+            let _ = self.lookup_resource_group_async(&s.switch_group_name).await;
+        }
+        if self.get_active_watch_count(resource_group_name) > 0 {
+            for convict in [original_sql, sql_digest, plan_digest] {
+                let (watched, action, switch_target, _) =
+                    self.examine_watch_list(resource_group_name, convict);
+                if watched && action == RunawayAction::SwitchGroup && !switch_target.is_empty() {
+                    let _ = self.lookup_resource_group_async(&switch_target).await;
+                }
+            }
+        }
         Some(new_checker(
             Arc::clone(self),
             resource_group_name.to_owned(),
@@ -429,6 +447,8 @@ impl Checker {
             }
             _ => action.as_str().to_lowercase(),
         };
+        tidb_metrics::runaway_checker_counter(&self.resource_group_name, match_type, &action_str)
+            .inc();
         self.manager
             .mark_runaway(self, &action_str, match_type, now, exceed_cause);
     }
@@ -456,21 +476,21 @@ impl Checker {
 
     /// Checks thresholds after receiving a coprocessor response or error
     /// (`pkg/resourcegroup/runaway/checker.go:327-368`).
+    ///
+    /// Returns `Err(ErrResourceGroupQueryRunawayInterrupted)` when a runaway `KILL` threshold is
+    /// exceeded, or `Ok(())` otherwise (callers with an original `err` keep their error).
     // go: Checker.CheckThresholds L1
     pub fn check_thresholds(
         &self,
         ru_detail: Option<&RUDetails>,
         process_keys: i64,
-        err: Option<Error>,
+        err: Option<&Error>,
     ) -> Result<(), Error> {
         let Some(ref settings) = self.settings else {
-            return match err {
-                Some(e) => Err(e),
-                None => Ok(()),
-            };
+            return Ok(());
         };
         let now = gotime::now();
-        let check_time = match &err {
+        let check_time = match err {
             Some(e)
                 if e.to_string()
                     .starts_with("Coprocessor task terminated due to exceeding the deadline") =>
@@ -485,20 +505,14 @@ impl Checker {
             + process_keys;
         let exceed_cause = self.exceeds_thresholds(&check_time, ru_detail, total_processed_keys);
         if exceed_cause.is_empty() {
-            return match err {
-                Some(e) => Err(e),
-                None => Ok(()),
-            };
+            return Ok(());
         }
         self.mark_runaway_by_identify_in_runaway_settings(&now, &exceed_cause);
         if RunawayAction::from_i32(settings.action) == RunawayAction::Kill {
             return Err(exeerrors::ErrResourceGroupQueryRunawayInterrupted
                 .fast_gen_by_args(go_args![exceed_cause]));
         }
-        match err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     // go: Checker.exceedsThresholds L1
@@ -562,7 +576,7 @@ impl RunawayChecker for Checker {
         &self,
         ru_detail: Option<&RUDetails>,
         process_keys: i64,
-        err: Option<Error>,
+        err: Option<&Error>,
     ) -> Result<(), Error> {
         Checker::check_thresholds(self, ru_detail, process_keys, err)
     }

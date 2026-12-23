@@ -72,11 +72,15 @@ pub trait RunawayChecker: Send + Sync + std::fmt::Debug {
     fn before_cop_request(&self, req: &mut RunawayCopRequestMut<'_>) -> Result<(), Error>;
 
     /// Checks TiKV response / error against configured runaway thresholds.
+    ///
+    /// Returns `Err(ErrResourceGroupQueryRunawayInterrupted)` when a runaway `KILL` threshold is
+    /// exceeded, or `Ok(())` when no runaway interruption occurred (callers on the error path keep
+    /// their original error).
     fn check_thresholds(
         &self,
         ru_detail: Option<&RUDetails>,
         process_keys: i64,
-        err: Option<Error>,
+        err: Option<&Error>,
     ) -> Result<(), Error>;
 
     /// Resets accumulated processed keys after a coprocessor iterator completes.

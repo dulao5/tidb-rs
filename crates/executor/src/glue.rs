@@ -420,6 +420,13 @@ pub trait SessionContext: Send {
     fn fetch_runaway_watches(&mut self) -> BoxFuture<'_, Result<Vec<RunawayWatchEntry>, Error>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    /// Removes a node-local runaway auto-watch by ID (`QUERY WATCH REMOVE <id>`, D15.2 Option 1B).
+    // glue: D15.2 Option 1B node-local QUERY WATCH REMOVE hook for SimpleExec
+    fn remove_local_runaway_watch(&mut self, _id: i64) -> Result<(), Error> {
+        Err(tidb_base::errors::new(
+            "no runaway watch with the specific ID",
+        ))
+    }
     /// Fetches all registered TiDB servers from `InfoSyncer` (falling back to local server info
     /// when `--schema-sync=false` leaves no `InfoSyncer` initialized) for
     /// `INFORMATION_SCHEMA.TIDB_SERVERS_INFO` (`D12.13 CSD1`) and `CLUSTER_*` (`CSD6`).

@@ -3505,15 +3505,21 @@ impl Domain {
     /// Returns active runaway watches for `INFORMATION_SCHEMA.RUNAWAY_WATCHES`.
     ///
     /// When `RunawayManager` is initialized, performs an incremental sync
-    /// (`UpdateNewAndDoneWatch`) and returns its bounded TTL watch list (including any
-    /// node-local auto-watched `ID = 0` records under D1-A). Otherwise falls back to a
-    /// fresh direct KV snapshot scan of `mysql.tidb_runaway_watch`.
+    /// (`UpdateNewAndDoneWatch`) — logging a warning and falling back to the cached watch list if
+    /// sync fails (matching Go `setDataFromRunawayWatches`) — and returns its bounded TTL watch
+    /// list (including any node-local auto-watched records under D1-A Option 1B). Otherwise falls
+    /// back to a fresh direct KV snapshot scan of `mysql.tidb_runaway_watch`.
     // glue: serves INFORMATION_SCHEMA.RUNAWAY_WATCHES via RunawayManager (fallback direct KV scan)
     pub async fn fetch_runaway_watches(
         &self,
     ) -> Result<Vec<crate::runaway_watches::RunawayWatchRow>, Error> {
         if let Some(rm) = self.runaway_manager() {
-            rm.update_new_and_done_watch().await?;
+            if let Err(err) = rm.update_new_and_done_watch().await {
+                tidb_base::log_warn!(
+                    "read runaway watch list",
+                    "error" => &err,
+                );
+            }
             return Ok(rm
                 .get_watch_list()
                 .into_iter()
@@ -3522,6 +3528,17 @@ impl Domain {
         }
         let policy = self.meta_read_policy();
         crate::runaway_watches::load_runaway_watches(&self.store, &self.info_cache, &policy).await
+    }
+
+    /// Removes a node-local auto-watch entry by ID (`QUERY WATCH REMOVE <id>`, D1-A Option 1B).
+    // glue: D15.2 Option 1B node-local QUERY WATCH REMOVE hook for SimpleExec
+    pub fn remove_local_runaway_watch(&self, id: i64) -> Result<(), Error> {
+        let Some(rm) = self.runaway_manager() else {
+            return Err(tidb_base::errors::new(
+                "no runaway watch with the specific ID",
+            ));
+        };
+        rm.remove_local_watch(id)
     }
 
     /// Scans `mysql.analyze_jobs` at a fresh TSO snapshot and returns up to 30 latest analyze

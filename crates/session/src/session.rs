@@ -4205,6 +4205,15 @@ impl SessionContext for SessionCore {
     ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::RunawayWatchEntry>, Error>> {
         fetch_runaway_watches_from_domain(self.get_domain()).boxed()
     }
+    // glue: D15.2 Option 1B node-local QUERY WATCH REMOVE hook
+    fn remove_local_runaway_watch(&mut self, id: i64) -> Result<(), Error> {
+        match self.get_domain() {
+            Some(d) => d.remove_local_runaway_watch(id),
+            None => Err(tidb_base::errors::new(
+                "no runaway watch with the specific ID",
+            )),
+        }
+    }
     // glue: D12.13 CSD3 Domain::fetch_analyze_jobs hook for INFORMATION_SCHEMA.ANALYZE_STATUS
     fn fetch_analyze_jobs(
         &mut self,

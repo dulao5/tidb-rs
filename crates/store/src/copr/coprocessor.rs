@@ -2182,8 +2182,8 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
             Ok(r) => r,
             Err(e) => {
                 let e = if let Some(checker) = &req.runaway_checker {
-                    match checker.check_thresholds(None, 0, Some(e)) {
-                        Ok(()) => unreachable!("check_thresholds with Some(err) must return Err"),
+                    match checker.check_thresholds(None, 0, Some(&e)) {
+                        Ok(()) => e,
                         Err(checked) => checked,
                     }
                 } else {

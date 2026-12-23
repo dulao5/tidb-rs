@@ -720,7 +720,7 @@ mod tests {
                 &self,
                 _ru_details: Option<&tidb_execdetails::clientgo::RUDetails>,
                 _process_keys: i64,
-                _err: Option<tidb_base::Error>,
+                _err: Option<&tidb_base::Error>,
             ) -> Result<(), tidb_base::Error> {
                 Ok(())
             }
