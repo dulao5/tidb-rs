@@ -1,0 +1,16 @@
+[package]
+name = "tidb-cpu-profiler"
+version = "0.0.0"
+description = "Isolated async-signal-safe SIGPROF CPU sampler with bounded 1 MiB double-buffer (tidb-rs#1472)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+backtrace = "0.3"
+findshlibs = "0.10"
+libc = "0.2"
+
+[lints]
+workspace = true
