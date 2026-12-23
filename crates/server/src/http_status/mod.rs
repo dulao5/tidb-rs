@@ -7,6 +7,7 @@ pub mod cluster;
 pub mod cors;
 pub mod ddl_history;
 pub mod fence;
+pub mod metrics_profile;
 pub mod mvcc;
 pub mod optimize_trace;
 pub mod pprof_http;
@@ -34,6 +35,7 @@ use crate::shadow_compare::{
     DEFAULT_SHADOW_MISMATCH_QUERY_LIMIT, ShadowCompareRecord, ShadowMismatchBuffer,
 };
 
+pub use self::metrics_profile::MetricsProfileSessionFactory;
 pub use self::optimize_trace::{OptimizeTraceConfig, OptimizeTraceForwardFn};
 pub use self::pprof_http::{HeapProfileOutcome, HeapProfilerFn};
 pub use self::util::{HttpRequest, HttpResponse};
@@ -81,6 +83,8 @@ pub struct HttpStatusContext {
     pub stats_handle: Option<Arc<tidb_statistics::handle::Handle>>,
     /// Live `Domain` handle used by `/stats/dump/*` and other domain-backed status handlers (D03.2 S3).
     pub domain: Option<Arc<tidb_domain::Domain>>,
+    /// Optional internal-session SQL factory for `GET /metrics/profile` (D03.2 S4b).
+    pub metrics_profile_factory: Option<MetricsProfileSessionFactory>,
 }
 
 impl HttpStatusContext {
@@ -152,6 +156,16 @@ async fn dispatch_inner(req: &HttpRequest<'_>, ctx: &HttpStatusContext) -> HttpR
                 tidb_metrics::encode::CONTENT_TYPE,
                 tidb_metrics::gather_text(),
             );
+        }
+        (_, "/metrics/profile") => {
+            return match ctx.metrics_profile_factory.clone() {
+                Some(factory) => {
+                    metrics_profile::new_profile_handler(factory)
+                        .serve_http(req)
+                        .await
+                }
+                None => util::write_error("metrics profile session factory is not configured"),
+            };
         }
         (_, "/status") => return cluster::handle_status(ctx),
         (_, "/config") => {
@@ -671,6 +685,7 @@ mod tests {
             info_schema_fn: None,
             stats_handle: None,
             domain: None,
+            metrics_profile_factory: None,
         }
     }
 

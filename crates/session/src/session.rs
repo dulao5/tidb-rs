@@ -5729,6 +5729,14 @@ impl Session {
         self.core.sctx.domain = domain;
     }
 
+    /// Returns an isolated internal-session [`tidb_sessionctx::expropt::SQLExecutorRef`] backed
+    /// by this session's store, oracle, InfoSchema, domain, and global variables (`D03.2` S4b).
+    // glue: exposes SessionCore's InternalSessionSqlExecutor for HTTP /metrics/profile
+    pub fn restricted_sql_executor(&self) -> tidb_sessionctx::expropt::SQLExecutorRef {
+        SessionContext::get_restricted_sql_executor(&self.core)
+            .expect("SessionCore always provides InternalSessionSqlExecutor")
+    }
+
     /// Hands the session the domain's instance plan cache (`domain.GetDomain(s)`'s, the
     /// plan-cache exception A3), shared by every session of the process.
     // glue: domain.GetDomain(s).GetInstancePlanCache() (the session holds no domain)
