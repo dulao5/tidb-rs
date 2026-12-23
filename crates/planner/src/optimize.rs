@@ -939,16 +939,14 @@ fn should_try_correlate_round(sess_vars: &SessionVars) -> bool {
 // go: handleInvalidBinding L2 (global AddInvalidGlobalBinding deferred per #1406)
 fn handle_invalid_binding(
     vars: &SessionVars,
-    level: &str,
+    _level: &str,
     entry: &tidb_sessionctx::context::SqlBindingEntry,
 ) {
     entry.mark_invalid();
-    if level == "session"
-        && let Some(session_handle) = vars.state.session_binding_handle.as_deref().and_then(|s| {
-            s.as_any()
-                .downcast_ref::<crate::session_binding::SessionBindingHandle>()
-        })
-        && !entry.sql_digest.is_empty()
+    if let Some(session_handle) = vars.state.session_binding_handle.as_deref().and_then(|s| {
+        s.as_any()
+            .downcast_ref::<crate::session_binding::SessionBindingHandle>()
+    }) && !entry.sql_digest.is_empty()
         && session_handle
             .drop_session_binding(std::slice::from_ref(&entry.sql_digest))
             .is_err()
@@ -1961,5 +1959,63 @@ mod kill_privilege_tests {
             tidb_base::incompatible_metadata::is_incompatible_metadata(&view_err),
             "check_table_is_view must propagate 1105, got {view_err:?}"
         );
+    }
+
+    #[test]
+    fn handle_invalid_binding_drops_matching_session_binding_for_global_scope() {
+        let make_entry = |digest: &str, bind_sql: &str| tidb_sessionctx::context::SqlBindingEntry {
+            original_sql: "select * from `t` where `a` = ?".to_owned(),
+            bind_sql: bind_sql.to_owned(),
+            default_db: "test".to_owned(),
+            status: "enabled".to_owned(),
+            create_time: tidb_types::time::Time::default(),
+            update_time: tidb_types::time::Time::default(),
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+            source: "manual".to_owned(),
+            sql_digest: digest.to_owned(),
+            raw_sql_digest: digest.to_owned(),
+            plan_digest: String::new(),
+            fuzzy_digest: String::new(),
+            table_names: vec![("test".to_owned(), "t".to_owned())],
+            is_universal: false,
+            unported_ast: false,
+            invalid: std::sync::atomic::AtomicBool::new(false),
+            compiled_hints: std::sync::OnceLock::new(),
+            compiled_id: std::sync::OnceLock::new(),
+        };
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        let handle = Arc::new(crate::session_binding::new_session_binding_handle());
+        let session_entry = Arc::new(make_entry(
+            "digest_shared",
+            "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM t WHERE a = ?",
+        ));
+        let unrelated_entry = Arc::new(make_entry(
+            "digest_other",
+            "SELECT /*+ USE_INDEX(t, idx_b) */ * FROM t WHERE b = ?",
+        ));
+        handle.append_session_binding("digest_shared", vec![Arc::clone(&session_entry)]);
+        handle.append_session_binding("digest_other", vec![Arc::clone(&unrelated_entry)]);
+        vars.state.session_binding_handle = Some(Arc::clone(&handle) as _);
+
+        let global_entry = make_entry(
+            "digest_shared",
+            "SELECT /*+ USE_INDEX(t, missing_idx) */ * FROM t WHERE a = ?",
+        );
+        // Go `optimize.go:839-851` unconditionally drops any matching session binding before
+        // returning for `level == "session"`, even when the failing binding came from global scope.
+        handle_invalid_binding(&vars, "global", &global_entry);
+
+        assert!(
+            global_entry
+                .invalid
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        let remaining: Vec<String> = handle
+            .get_all_session_bindings()
+            .into_iter()
+            .map(|b| b.sql_digest.clone())
+            .collect();
+        assert_eq!(remaining, vec!["digest_other".to_owned()]);
     }
 }
