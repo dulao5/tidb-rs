@@ -3584,20 +3584,20 @@ SetStmt -> Stmt:
   | set resource group ResourceGroupName { ph("SetStmt#9", $span, vec![Box::new($4) as Item]) }
   ;
 SetRoleStmt -> Stmt:
-    set role SetRoleOpt { ph("SetRoleStmt#0", $span, vec![Box::new($3) as Item]) }
+    set role SetRoleOpt { Stmt::SetRole($3) }
   ;
 SetDefaultRoleStmt -> Stmt:
     set defaultKwd role SetDefaultRoleOpt to UsernameList { ph("SetDefaultRoleStmt#0", $span, vec![Box::new($4) as Item, Box::new($6) as Item]) }
   ;
 SetDefaultRoleOpt -> Box<SetRoleStmt>:
-    none { ph("SetDefaultRoleOpt#0", $span, vec![]) }
-  | all { ph("SetDefaultRoleOpt#1", $span, vec![]) }
-  | RolenameList { ph("SetDefaultRoleOpt#2", $span, vec![Box::new($1) as Item]) }
+    none { Box::new(SetRoleStmt { set_role_opt: SetRoleStmtType::None, role_list: Vec::new() }) }
+  | all { Box::new(SetRoleStmt { set_role_opt: SetRoleStmtType::All, role_list: Vec::new() }) }
+  | RolenameList { Box::new(SetRoleStmt { set_role_opt: SetRoleStmtType::Regular, role_list: $1 }) }
   ;
 SetRoleOpt -> Box<SetRoleStmt>:
-    all except RolenameList { ph("SetRoleOpt#0", $span, vec![Box::new($3) as Item]) }
+    all except RolenameList { Box::new(SetRoleStmt { set_role_opt: SetRoleStmtType::AllExcept, role_list: $3 }) }
   | SetDefaultRoleOpt { $1 }
-  | defaultKwd { ph("SetRoleOpt#2", $span, vec![]) }
+  | defaultKwd { Box::new(SetRoleStmt { set_role_opt: SetRoleStmtType::Default, role_list: Vec::new() }) }
   ;
 TransactionChars -> Vec<VariableAssignment>:
     TransactionChar { $1 }
