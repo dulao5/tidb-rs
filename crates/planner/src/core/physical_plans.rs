@@ -4031,7 +4031,8 @@ pub struct PhysicalMemTable {
     /// Extractor (shared with the logical plan in Go; a copy here).
     pub extractor:
         Option<Arc<dyn crate::core::memtable_predicate_extractor::MemTablePredicateExtractor>>,
-    // QueryTimeRange: not carried (LogicalMemTable's module doc).
+    /// QueryTimeRange is used to specify the time range for metrics/inspection summary tables.
+    pub query_time_range: crate::util::misc::QueryTimeRange,
 }
 
 impl PhysicalPlan for PhysicalMemTable {

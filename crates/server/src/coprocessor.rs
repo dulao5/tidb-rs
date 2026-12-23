@@ -45,7 +45,11 @@ pub async fn build_virtual_info_schema() -> Arc<InfoSchemaV2> {
 // glue: per-request UserPrivileges factory for CoprocessorServer
 pub fn privilege_provider_from_handle(handle: Arc<PrivilegeHandle>) -> PrivilegeProvider {
     Arc::new(move || {
-        Some(Arc::new(UserPrivileges::new("", "", Arc::clone(&handle))) as PrivilegeManagerRef)
+        let mut up = UserPrivileges::new("", "", Arc::clone(&handle));
+        up.is_metric_table = Some(Arc::new(|t: &str| {
+            tidb_infoschema::metrics_schema::is_metric_table(&t.to_ascii_lowercase())
+        }));
+        Some(Arc::new(up) as PrivilegeManagerRef)
     })
 }
 

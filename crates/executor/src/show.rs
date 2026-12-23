@@ -39,8 +39,8 @@ use tidb_infoschema::util::misc::is_system_view;
 use tidb_kv::diag::DiagStorage;
 use tidb_model::{
     AnyValue, ColumnInfo, DBInfo, DefaultJobIntervalStr, DefaultValueRef, FKVersion1, IndexInfo,
-    PlacementSettings, PolicyInfo, PolicyRefInfo, ResourceGroupInfo, StatePublic,
-    TableCacheStatusEnable, TableInfo, TempTableGlobal, TempTableLocal,
+    PlacementSettings, PolicyInfo, ResourceGroupInfo, StatePublic, TableCacheStatusEnable,
+    TableInfo, TempTableGlobal, TempTableLocal,
 };
 use tidb_parser::ast::{ShowStmtType, TimeUnitType};
 use tidb_parser::auth::{RoleIdentity, UserIdentity};
@@ -80,9 +80,9 @@ use crate::glue::{
 use crate::internal::exec::executor::{self as exec, BaseExecutorV2, Executor};
 use crate::show_ddl::is_auto_random_column_id;
 use crate::show_partition::append_partition_info;
+use crate::show_placement::fetch_schedule_state;
 use crate::show_regions::{
-    RegionMeta, ShowTableRegionRowItem, fetch_schedule_state, get_physical_index_regions,
-    get_physical_table_regions,
+    RegionMeta, ShowTableRegionRowItem, get_physical_index_regions, get_physical_table_regions,
 };
 
 // go: getDefaultCollate L1
@@ -218,6 +218,10 @@ pub struct ShowExec {
     /// Pre-expanded view [`TableInfo`] (or SQL error such as `ErrViewInvalid`) computed in
     /// `ExecutorBuilder::build_show` for `SHOW COLUMNS` / `DESC` on a view (`N2`).
     pub(crate) expanded_view_table: Option<Result<Arc<TableInfo>, Error>>,
+
+    /// Internal-session restricted SQL executor (`sctx.GetRestrictedSQLExecutor()`) used by
+    /// `SHOW PLACEMENT LABELS`.
+    pub(crate) restricted_sql_executor: Option<tidb_sessionctx::expropt::SQLExecutorRef>,
 }
 
 /// Pre-captured `(name, value)` rows for `SHOW VARIABLES` / `SHOW STATUS`.
@@ -490,6 +494,7 @@ impl ShowExec {
             show_create_user: None,
             binding_cache_status: None,
             expanded_view_table: None,
+            restricted_sql_executor: None,
         }
     }
 
@@ -605,6 +610,15 @@ impl ShowExec {
         self
     }
 
+    // glue: attach internal-session restricted SQL executor onto ShowExec for SHOW PLACEMENT LABELS
+    pub fn with_restricted_sql_executor(
+        mut self,
+        exec: Option<tidb_sessionctx::expropt::SQLExecutorRef>,
+    ) -> Self {
+        self.restricted_sql_executor = exec;
+        self
+    }
+
     // go: ShowExec.fetchAll L2 (unported ShowStmtType variants stop at ExecutorBuilder::build before Open)
     async fn fetch_all(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         match self.tp {
@@ -659,6 +673,12 @@ impl ShowExec {
             ShowStmtType::Regions => self.fetch_show_table_regions().await,
             ShowStmtType::Distributions => self.fetch_show_distributions().await,
             ShowStmtType::DistributionJobs => self.fetch_show_distribution_jobs().await,
+            ShowStmtType::PlacementLabels => self.fetch_show_placement_labels().await,
+            ShowStmtType::Placement => self.fetch_show_placement().await,
+            ShowStmtType::PlacementForDatabase => self.fetch_show_placement_for_db().await,
+            ShowStmtType::PlacementForTable => self.fetch_show_placement_for_table().await,
+            ShowStmtType::PlacementForPartition => self.fetch_show_placement_for_partition().await,
+            ShowStmtType::Affinity => self.fetch_show_affinity().await,
             _ => Ok(()),
         }
     }
@@ -1459,7 +1479,7 @@ impl ShowExec {
     }
 
     // go: ShowExec.getTable L1
-    async fn get_table(&mut self) -> Result<TableRef, Error> {
+    pub(crate) async fn get_table(&mut self) -> Result<TableRef, Error> {
         let Some(ref tbl) = self.table else {
             return Err(errors::new("table not found"));
         };
@@ -2910,37 +2930,6 @@ impl ShowExec {
         Ok(())
     }
 
-    // glue: pkg/executor/show_placement.go ShowExec.getTablePlacement (shared by D12.15 P1 and P2)
-    pub(crate) fn get_table_placement(
-        &self,
-        tbl_info: &TableInfo,
-    ) -> Result<Option<PlacementSettings>, Error> {
-        self.get_policy_placement(tbl_info.placement_policy_ref.as_deref())
-    }
-
-    // glue: pkg/executor/show_placement.go ShowExec.getPolicyPlacement (shared by D12.15 P1 and P2)
-    pub(crate) fn get_policy_placement(
-        &self,
-        policy_ref: Option<&PolicyRefInfo>,
-    ) -> Result<Option<PlacementSettings>, Error> {
-        let Some(policy_ref) = policy_ref else {
-            return Ok(None);
-        };
-        let Some(is) = self.is.as_deref() else {
-            return Err(errors::new(format!(
-                "Policy with name '{}' not found",
-                policy_ref.name.o
-            )));
-        };
-        let Some(policy) = is.base().policy_by_name(&policy_ref.name) else {
-            return Err(errors::new(format!(
-                "Policy with name '{}' not found",
-                policy_ref.name.o
-            )));
-        };
-        Ok(policy.placement_settings.as_deref().cloned())
-    }
-
     // go: ShowExec.fetchShowDistributions L1
     async fn fetch_show_distributions(&mut self) -> Result<(), Error> {
         let tb = self.get_table().await?;
@@ -3062,14 +3051,14 @@ impl ShowExec {
         if let Some(pi) = tb_info.get_partition_info() {
             // Partitioned table
             for part in pi.definitions.iter().flatten() {
-                fetch_schedule_state(diag, &mut schedule_state, part.id).await?;
+                fetch_schedule_state(Some(diag), Some(&mut schedule_state), part.id).await?;
                 let placement = self.get_policy_placement(part.placement_policy_ref.as_deref())?;
                 scheduling_constraints.insert(part.id, placement.or_else(|| tbl_placement.clone()));
             }
         } else {
             // Un-partitioned table or index
             scheduling_constraints.insert(tb_info.id, tbl_placement);
-            fetch_schedule_state(diag, &mut schedule_state, tb_info.id).await?;
+            fetch_schedule_state(Some(diag), Some(&mut schedule_state), tb_info.id).await?;
         }
 
         for meta in regions {

@@ -3863,7 +3863,7 @@ ShowStmt -> Stmt:
   | show profile ShowProfileTypesOpt ShowProfileArgsOpt SelectStmtLimitOpt { ph("ShowStmt#18", $span, vec![Box::new($3) as Item, Box::new($4) as Item, Box::new($5) as Item]) }
   | show privileges { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Privileges, ..Default::default() })) }
   | show builtins { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Builtins, ..Default::default() })) }
-  | show placement forKwd ShowPlacementTarget { ph("ShowStmt#21", $span, vec![Box::new($4) as Item]) }
+  | show placement forKwd ShowPlacementTarget { Stmt::Show($4) }
   | show importKwd job Int64Num { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::ImportJobs, import_job_id: Some($4), ..Default::default() })) }
   | show distribution job Int64Num { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::DistributionJobs, distribution_job_id: Some($4), ..Default::default() })) }
   | show create procedure TableName { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::CreateProcedure, procedure: Some($4), ..Default::default() })) }
@@ -3874,9 +3874,9 @@ ShowStmt -> Stmt:
     } }
   ;
 ShowPlacementTarget -> Box<ShowStmt>:
-    DatabaseSym DBName { ph("ShowPlacementTarget#0", $span, vec![Box::new($1) as Item, Box::new($2) as Item]) }
-  | tableKwd TableName { ph("ShowPlacementTarget#1", $span, vec![Box::new($2) as Item]) }
-  | tableKwd TableName partition Identifier { ph("ShowPlacementTarget#2", $span, vec![Box::new($2) as Item, Box::new($4) as Item]) }
+    DatabaseSym DBName { Box::new(ShowStmt { tp: ShowStmtType::PlacementForDatabase, db_name: $2, ..Default::default() }) }
+  | tableKwd TableName { Box::new(ShowStmt { tp: ShowStmtType::PlacementForTable, table: Some($2), ..Default::default() }) }
+  | tableKwd TableName partition Identifier { Box::new(ShowStmt { tp: ShowStmtType::PlacementForPartition, table: Some($2), partition: CIStr::new($4), ..Default::default() }) }
   ;
 ShowProfileTypesOpt -> Vec<i64>:
      { Vec::new() }

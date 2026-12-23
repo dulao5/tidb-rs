@@ -4172,7 +4172,7 @@ impl<'ast> PlanBuilder<'ast> {
             count_warnings_or_errors: show.count_warnings_or_errors,
             db_name: show.db_name.clone(),
             table: tn_w,
-            partition: CIStr::default(),
+            partition: CIStr::new(&show.partition.o),
             partition_names,
             column: show.column.as_ref().map(|c| CIStr::new(&c.name.o)),
             index_name: CIStr::new(&show.index_name.o),
