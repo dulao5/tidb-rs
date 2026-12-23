@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use super::HttpStatusContext;
 use super::util::{
-    CONTENT_TYPE_HTML, CONTENT_TYPE_TEXT, HttpRequest, HttpResponse, form_get, parse_form_params,
+    CONTENT_TYPE_HTML, CONTENT_TYPE_TEXT, HttpRequest, HttpResponse, form_get, parse_form_values,
 };
 
 /// Default CPU profile duration in seconds when `seconds` is omitted, invalid, or `<= 0`
@@ -104,10 +104,8 @@ fn handle_pprof_index() -> HttpResponse {
 
 /// Parses `?seconds=N` matching Go `pkg/util/cpuprofile/pprof_api.go:37-40` (no upper cap).
 pub fn parse_cpu_profile_seconds(req: &HttpRequest<'_>) -> u64 {
-    let raw = parse_form_params(req.query, req.content_type, req.body)
-        .ok()
-        .map(|p| form_get(&p, "seconds").to_owned())
-        .unwrap_or_default();
+    let params = parse_form_values(req.query, req.content_type, req.body);
+    let raw = form_get(&params, "seconds");
     match raw.parse::<i64>() {
         Ok(sec) if sec > 0 => sec as u64,
         _ => DEFAULT_CPU_PROFILE_SECONDS,
@@ -116,10 +114,8 @@ pub fn parse_cpu_profile_seconds(req: &HttpRequest<'_>) -> u64 {
 
 /// Parses `?debug=N` for `/debug/pprof/heap` (returns `true` if `debug` parses as an integer `> 0`).
 pub fn is_heap_text_debug_requested(req: &HttpRequest<'_>) -> bool {
-    let raw = parse_form_params(req.query, req.content_type, req.body)
-        .ok()
-        .map(|p| form_get(&p, "debug").to_owned())
-        .unwrap_or_default();
+    let params = parse_form_values(req.query, req.content_type, req.body);
+    let raw = form_get(&params, "debug");
     matches!(raw.parse::<i64>(), Ok(v) if v > 0)
 }
 
@@ -940,6 +936,8 @@ mod tests {
             max_procs_override: Some(4),
             storage: None,
             info_schema_fn: None,
+            stats_handle: None,
+            domain: None,
         }
     }
 

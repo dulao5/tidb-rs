@@ -26,6 +26,7 @@ pub mod fmsketch;
 pub mod handle;
 pub mod histogram;
 pub mod index;
+pub mod json_dump;
 pub mod scalar;
 pub mod table;
 

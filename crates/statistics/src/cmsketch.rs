@@ -387,6 +387,31 @@ pub fn query_value(
     )
 }
 
+/// CMSketchToProto converts CMSketch to its protobuf representation.
+// go: CMSketchToProto L1
+pub fn cm_sketch_to_proto(c: Option<&CMSketch>, topn: Option<&TopN>) -> tipb::CmSketch {
+    let mut proto_sketch = tipb::CmSketch::new();
+    if let Some(c) = c {
+        let rows = proto_sketch.mut_rows();
+        for row in &c.table {
+            let mut proto_row = tipb::CmSketchRow::new();
+            proto_row.set_counters(row.clone());
+            rows.push(proto_row);
+        }
+        proto_sketch.set_default_value(c.default_value);
+    }
+    if let Some(topn) = topn {
+        let proto_top_n = proto_sketch.mut_top_n();
+        for data_meta in &topn.top_n {
+            let mut item = tipb::CmSketchTopN::new();
+            item.set_data(data_meta.encoded.clone());
+            item.set_count(data_meta.count);
+            proto_top_n.push(item);
+        }
+    }
+    proto_sketch
+}
+
 /// CMSketchAndTopNFromProto converts CMSketch and TopN from its protobuf representation.
 // go: CMSketchAndTopNFromProto L1
 pub fn cm_sketch_and_top_n_from_proto(
