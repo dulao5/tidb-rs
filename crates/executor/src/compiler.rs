@@ -569,16 +569,21 @@ fn need_lower_priority(p: &OptimizedPlan) -> bool {
     }
 }
 
-/// `p.StatsCount()` comes with the physical plan base (D10.1, VS1-19): until then no plan is
-/// estimated above the threshold.
-// go: isPhysicalPlanNeedLowerPriority L2 (StatsCount comes with D10.1: no plan is lowered yet)
+/// Returns whether any operator in the physical plan tree has an estimated row count exceeding
+/// `config.log.expensive_threshold` (Go `isPhysicalPlanNeedLowerPriority`).
+///
+/// In Go, non-physical plans (`Explain`, `Set`, `Simple`, `Prepare`, `Deallocate`, etc.) do not
+/// implement `base.PhysicalPlan` and return `false` in `needLowerPriority`; in Rust they share
+/// `PhysicalPlanRef` with `stats_info() == None`, so checking `stats_info().is_some()` (plus
+/// `PointGet`, whose `StatsCount` is always `1.0`) avoids panicking on stats-less plans.
+// go: isPhysicalPlanNeedLowerPriority L1
 fn is_physical_plan_need_lower_priority(p: &Plan) -> bool {
     let expensive_threshold = tidb_base::config::get_global_config()
         .log
         .expensive_threshold as i64;
-    // glue: stub, blocked-by:D10.1 (PhysicalPlan.StatsCount)
-    let stats_count: i64 = 0;
-    if stats_count > expensive_threshold {
+    if (p.stats_info().is_some() || matches!(p.kind(), tidb_planner::base::PhysicalKind::PointGet))
+        && (p.stats_count() as i64) > expensive_threshold
+    {
         return true;
     }
 
@@ -664,5 +669,91 @@ mod tests {
             .unwrap();
         assert!(warn_missing_closest_zone_label(&s));
         assert!(!warn_missing_closest_zone_label(&s));
+    }
+
+    #[test]
+    fn is_physical_plan_need_lower_priority_uses_stats_count_and_handles_statsless_plans() {
+        use tidb_planner::PhysicalPlan;
+        use tidb_planner::core::common_plans::{Simple, SimpleKillStmt, SimpleStmt};
+        use tidb_planner::core::physical_plans::{PhysicalLimit, PhysicalTableDual};
+        use tidb_planner::core::point_get_plan::PointGetPlan;
+        use tidb_planner::property::StatsInfo;
+
+        let threshold = tidb_base::config::get_global_config()
+            .log
+            .expensive_threshold as f64;
+        let mut s = MockSession::new(u64::MAX);
+        let expr_ctx = tidb_sessionctx::exprstatic::new_expr_context(Vec::new());
+        let ctx = tidb_planner::PlanCtx::new(&mut s.vars, expr_ctx);
+
+        // 1. Stats-less non-physical plan (Simple) must not panic and returns false.
+        let simple: Plan = Arc::new(Simple::from_stmt(
+            &ctx,
+            SimpleStmt::Kill(SimpleKillStmt {
+                query: true,
+                connection_id: 1,
+                tidb_extension: false,
+                expr_func_name: None,
+                expr_invalid: false,
+            }),
+            0,
+            None,
+        ));
+        assert!(!is_physical_plan_need_lower_priority(&simple));
+
+        // 2. PointGetPlan has stats_count() == 1.0 (below default expensive_threshold).
+        let pg: Plan = Arc::new(PointGetPlan::default());
+        assert!(!is_physical_plan_need_lower_priority(&pg));
+
+        // 3. Plan at or below threshold returns false; strictly above returns true.
+        let at_thresh: Plan = Arc::new(
+            PhysicalTableDual {
+                row_count: 1,
+                ..Default::default()
+            }
+            .init(
+                &ctx,
+                Some(Arc::new(StatsInfo {
+                    row_count: threshold,
+                    ..Default::default()
+                })),
+                0,
+            ),
+        );
+        assert!(!is_physical_plan_need_lower_priority(&at_thresh));
+
+        let over_thresh: Plan = Arc::new(
+            PhysicalTableDual {
+                row_count: 1,
+                ..Default::default()
+            }
+            .init(
+                &ctx,
+                Some(Arc::new(StatsInfo {
+                    row_count: threshold + 1.0,
+                    ..Default::default()
+                })),
+                0,
+            ),
+        );
+        assert!(is_physical_plan_need_lower_priority(&over_thresh));
+
+        // 4. Child exceeding threshold makes parent return true even when parent is small.
+        let mut parent = PhysicalLimit {
+            count: 5,
+            ..Default::default()
+        }
+        .init(
+            &ctx,
+            Some(Arc::new(StatsInfo {
+                row_count: 5.0,
+                ..Default::default()
+            })),
+            0,
+            Vec::new(),
+        );
+        parent.set_children(vec![over_thresh]);
+        let parent_ref: Plan = Arc::new(parent);
+        assert!(is_physical_plan_need_lower_priority(&parent_ref));
     }
 }

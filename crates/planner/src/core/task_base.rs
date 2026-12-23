@@ -20,12 +20,13 @@ use std::sync::Arc;
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_expression::{Column, ExprRef, Schema, column2_exprs};
+use tidb_model::ColInfos;
 use tidb_statistics::HistColl;
 use tidb_types::CowVec;
 
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::physical_plans::{
-    PhysPlanPartInfo, PhysicalIndexReader, PhysicalProjection, PhysicalTableReader,
+    PhysPlanPartInfo, PhysicalIndexReader, PhysicalLimit, PhysicalProjection, PhysicalTableReader,
     PhysicalTableScan, expand_virtual_column,
 };
 use crate::physicalop::PhysicalPlanRef;
@@ -497,17 +498,15 @@ impl CopTask {
 
     /// `convertToRootTaskImpl`.
     ///
-    /// - Go rewrites the leaf `PhysicalTableScan`'s `Columns` and schema in place with
-    ///   `ExpandVirtualColumn`. Without virtual generated columns the rewrite gives the same
-    ///   columns back, so Rust computes it on a copy and leaves the (shared) scan alone. When
-    ///   the scan does gain columns, Go's in-place write is also seen by every other task
-    ///   sharing the scan (the next conversion no longer adds the extra projection): that
-    ///   aliasing has no representation on the `Arc` tree yet (spec §5), so the conversion
-    ///   is a boundary stub.
-    /// - The index merge reader, the index lookup reader and the index reader are outside the
-    ///   first vertical slice (boundary stubs on the branch Go takes); a join in the table
-    ///   plan (`PhysicalHashJoin`, TiFlash) likewise.
-    // go: CopTask.convertToRootTaskImpl L2 (index merge / joins / virtual column expansion are blocked-by:D10.1)
+    /// - When the leaf `PhysicalTableScan` has virtual generated columns, expands its dependent
+    ///   base columns via [`expand_virtual_column`] on a copy-on-write path (`make_mut_plan` /
+    ///   `map_children`) and propagates the expanded schema to any `PhysicalLimit` ancestor inside
+    ///   `table_plan` (in Go, pushed-down `PhysicalLimit` shares `*Schema` with its child so
+    ///   virtual columns resolve cleanly). When the expansion adds columns and `!self.need_extra_proj`,
+    ///   sets `need_extra_proj = true` and `origin_schema = Some(prev_schema)` so the reader is
+    ///   wrapped in an extra `PhysicalProjection`, matching Go v8.5.8 (`task_base.go:355-374`).
+    /// - A join in the table plan (`PhysicalHashJoin`, TiFlash MPP) remains a boundary stub.
+    // go: CopTask.convertToRootTaskImpl L2 (TiFlash PhysicalHashJoin in table_plan is a boundary stub; Rust expands virtual columns via copy-on-write rather than Go's shared-pointer mutation)
     pub fn convert_to_root_task_impl(&mut self, ctx: &PlanCtx<'_>) -> Result<RootTask, Error> {
         // copTasks are run in parallel, to make the estimated cost closer to execution time, we amortize
         // the cost to cop iterator workers. According to `CopClient::Send`, the concurrency
@@ -515,21 +514,31 @@ impl CopTask {
         // the number of regions involved, we simply use DistSQLScanConcurrency.
         self.finish_index_plan()?;
         // Network cost of transferring rows of table scan to TiDB.
-        if let Some(table_plan) = &self.table_plan {
-            let ts = leaf_table_scan(table_plan)?;
-            if ts.schema().columns.iter().any(|c| c.virtual_expr.is_some()) {
-                let prev_column_len = ts.columns.len();
-                let mut schema = ts.schema().clone_schema();
-                let table_columns = ts.table.columns.as_deref().unwrap_or(&[]);
-                let columns = expand_virtual_column(&ts.columns, &mut schema, table_columns);
-                // Go: `if !t.needExtraProj && len(ts.Columns) > prevColumnLen` adds a projection to
-                // make sure not to output extract columns (`t.originSchema = prevSchema`).
-                if columns.len() > prev_column_len {
-                    // glue: blocked-by:D10.1 (Go expands the shared scan in place, seen by every task holding it; spec §5)
-                    return Err(blocked(
-                        "D10.1",
-                        "convertToRootTask of a table scan with virtual generated columns (in-place expansion of a shared scan)",
-                    ));
+        if let Some(table_plan) = &mut self.table_plan {
+            let expand = {
+                let ts = leaf_table_scan(table_plan)?;
+                if ts.schema().columns.iter().any(|c| c.virtual_expr.is_some()) {
+                    let prev_column_len = ts.columns.len();
+                    let prev_schema = ts.schema().clone_schema();
+                    let mut expanded_schema = prev_schema.clone_schema();
+                    let table_columns = ts.table.columns.as_deref().unwrap_or(&[]);
+                    let columns =
+                        expand_virtual_column(&ts.columns, &mut expanded_schema, table_columns);
+                    if columns.len() > prev_column_len {
+                        Some((ColInfos::from(columns), expanded_schema, prev_schema))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((expanded_cols, expanded_schema, prev_schema)) = expand {
+                apply_expanded_table_scan(table_plan, expanded_cols, expanded_schema);
+                if !self.need_extra_proj {
+                    // Add a projection to make sure not to output extract columns.
+                    self.need_extra_proj = true;
+                    self.origin_schema = Some(Arc::new(prev_schema));
                 }
             }
         }
@@ -663,6 +672,54 @@ fn leaf_table_scan(table_plan: &PhysicalPlanRef) -> Result<&PhysicalTableScan, E
         .as_any()
         .downcast_ref::<PhysicalTableScan>()
         .expect("PhysicalTableScan"))
+}
+
+/// Applies the expanded virtual-column `columns` and `schema` to the leaf `PhysicalTableScan`
+/// inside `table_plan` via copy-on-write (`make_mut_plan` / `map_children`), and refreshes the
+/// schema of any `PhysicalLimit` ancestor on the path (which in Go shares its child's `*Schema`
+/// pointer so virtual generated columns resolve across pushed-down limits; `task.go:649-650`).
+// glue: copy-on-write virtual column expansion for CopTask.convertToRootTaskImpl (N1 §3.3 / §3.4)
+fn apply_expanded_table_scan(
+    plan: &mut PhysicalPlanRef,
+    expanded_cols: ColInfos,
+    expanded_schema: Schema,
+) {
+    if plan.children().is_empty() {
+        if plan.kind() != PhysicalKind::TableScan {
+            panic!(
+                "interface conversion: base.PhysicalPlan is {}, not *core.PhysicalTableScan",
+                plan.tp()
+            );
+        }
+        let ts = crate::make_mut_plan(plan)
+            .as_any_mut()
+            .downcast_mut::<PhysicalTableScan>()
+            .expect("PhysicalTableScan");
+        ts.columns = expanded_cols;
+        ts.set_schema(expanded_schema);
+        return;
+    }
+    assert_eq!(
+        plan.children().len(),
+        1,
+        "leaf_table_scan already rejected multi-child table plans"
+    );
+    let mut cols_opt = Some(expanded_cols);
+    let mut schema_opt = Some(expanded_schema);
+    crate::map_children(plan, |mut child| {
+        if let (Some(cols), Some(schema)) = (cols_opt.take(), schema_opt.take()) {
+            apply_expanded_table_scan(&mut child, cols, schema);
+        }
+        child
+    });
+    if plan.kind() == PhysicalKind::Limit {
+        let child_schema = plan.children()[0].schema().clone_schema();
+        let limit = crate::make_mut_plan(plan)
+            .as_any_mut()
+            .downcast_mut::<PhysicalLimit>()
+            .expect("PhysicalLimit");
+        limit.set_schema(child_schema);
+    }
 }
 
 // ************************************* CopTask End ******************************************

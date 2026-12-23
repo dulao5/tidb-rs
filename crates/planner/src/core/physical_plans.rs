@@ -2468,6 +2468,15 @@ pub struct PhysicalApply {
     pub outer_schema: Vec<Arc<CorrelatedColumn>>,
 }
 
+impl PhysicalApply {
+    /// PhysicalJoinImplement overrides `basePhysicalJoin.PhysicalJoinImplement` so `PhysicalApply`
+    /// is not treated as a general physical join.
+    // go: PhysicalApply.PhysicalJoinImplement L1
+    pub fn physical_join_implement(&self) -> bool {
+        false
+    }
+}
+
 impl Deref for PhysicalApply {
     type Target = PhysicalHashJoin;
 
@@ -2882,6 +2891,31 @@ impl PhysicalPlan for PhysicalMergeJoin {
             + self.compare_funcs.capacity() as i64 * SIZE_OF_FUNC
             + SIZE_OF_BOOL
     }
+}
+
+/// BuildMergeJoinPlan builds a PhysicalMergeJoin from the given fields.
+// go: BuildMergeJoinPlan L1 [M-CTX]
+pub fn build_merge_join_plan(
+    ctx: &PlanCtx<'_>,
+    join_type: JoinType,
+    left_keys: Vec<Arc<Column>>,
+    right_keys: Vec<Arc<Column>>,
+) -> PhysicalMergeJoin {
+    let base_join = BasePhysicalJoin {
+        join_type,
+        default_values: vec![
+            tidb_types::datum::new_int_datum(1),
+            tidb_types::datum::new_int_datum(1),
+        ],
+        left_join_keys: left_keys,
+        right_join_keys: right_keys,
+        ..Default::default()
+    };
+    PhysicalMergeJoin {
+        base_join,
+        ..Default::default()
+    }
+    .init(ctx, None, 0)
 }
 
 /// PhysicalIndexJoin represents the plan of index look up join.

@@ -2883,3 +2883,134 @@ fn can_use_hash_join_v2_follows_go() {
         assert!(!join(tp, 0, 0, &[]), "{tp:?}");
     }
 }
+
+#[test]
+fn d101_s1_small_helpers_and_cop_task_cow_virtual_expansion() {
+    use crate::core::common_plans::{Explain, Simple, SimpleKillStmt, SimpleStmt};
+    use crate::core::physical_plans::{PhysicalApply, PhysicalLimit, build_merge_join_plan};
+    use crate::logicalop::JoinType;
+
+    let mut vars = session();
+    let ctx = ctx_of(&mut vars);
+
+    // 1. PhysicalApply.PhysicalJoinImplement returns false.
+    let apply = PhysicalApply::default();
+    assert!(!apply.physical_join_implement());
+
+    // 2. BuildMergeJoinPlan initializes a PhysicalMergeJoin with default values [1, 1].
+    let mj = build_merge_join_plan(&ctx, JoinType::InnerJoin, vec![col(1)], vec![col(2)]);
+    assert_eq!(mj.base_join.join_type, JoinType::InnerJoin);
+    assert_eq!(mj.base_join.default_values.len(), 2);
+    assert_eq!(mj.base_join.default_values[0].get_int64(), 1);
+    assert_eq!(mj.base_join.default_values[1].get_int64(), 1);
+    assert_eq!(mj.base_join.left_join_keys.len(), 1);
+    assert_eq!(mj.base_join.right_join_keys.len(), 1);
+
+    // 3. Simple.MemoryUsage includes baseSchemaProducer + interface + bool + uint64.
+    let simple = Simple::from_stmt(
+        &ctx,
+        SimpleStmt::Kill(SimpleKillStmt {
+            query: true,
+            connection_id: 42,
+            tidb_extension: false,
+            expr_func_name: None,
+            expr_invalid: false,
+        }),
+        0,
+        None,
+    );
+    assert!(simple.memory_usage() > 0);
+
+    // 4. GetExplainAnalyzeRowsForPlan renders rows for a valid Explain plan.
+    let dual = PhysicalTableDual {
+        row_count: 1,
+        ..Default::default()
+    }
+    .init(&ctx, stats(1.0), 0);
+    let mut exp = Explain {
+        target_plan: Some(Arc::new(dual)),
+        format: tidb_types::explain_format::ExplainFormatBrief.to_owned(),
+        ..Default::default()
+    };
+    let rows = exp.get_explain_analyze_rows_for_plan(&ctx);
+    assert!(!rows.is_empty(), "expected rendered explain rows");
+
+    // 5. CopTask.convertToRootTaskImpl with PhysicalLimit -> PhysicalTableScan expands virtual
+    //    column base dependencies via copy-on-write, refreshes PhysicalLimit's schema, wraps
+    //    TableReader in an extra Projection(origin_schema), and leaves the original CopTask's
+    //    TableScan unmutated so a second conversion behaves identically.
+    let mk_col_info = |id: i64, name: &str| {
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            ..Default::default()
+        })
+    };
+    let table_cols = vec![mk_col_info(1, "a"), mk_col_info(2, "v")];
+    let mut v_col = (*col(2)).clone();
+    v_col.virtual_expr = Some(col_expr(&col(1)));
+    let v_col = Arc::new(v_col);
+    let mut ts = PhysicalTableScan {
+        table: Arc::new(TableInfo {
+            id: 1,
+            columns: Some(table_cols.clone()),
+            ..Default::default()
+        }),
+        columns: tidb_model::ColInfos::from(vec![Arc::clone(&table_cols[1])]),
+        ..Default::default()
+    }
+    .init(&ctx, 0);
+    ts.set_schema(new_schema(vec![Arc::clone(&v_col)]));
+    ts.set_stats(stats(10.0));
+    let ts_ref: PhysicalPlanRef = Arc::new(ts);
+
+    let mut lim = PhysicalLimit {
+        count: 5,
+        ..Default::default()
+    }
+    .init(&ctx, stats(5.0), 0, Vec::new());
+    lim.set_schema(ts_ref.schema().clone_schema());
+    lim.set_children(vec![Arc::clone(&ts_ref)]);
+
+    let cop = CopTask {
+        table_plan: Some(Arc::new(lim)),
+        index_plan_finished: true,
+        ..Default::default()
+    };
+    let root1 = cop.convert_to_root_task(&ctx).unwrap();
+    let root2 = cop.convert_to_root_task(&ctx).unwrap();
+
+    // Original CopTask's TableScan remains unexpanded (1 col) due to copy-on-write.
+    assert_eq!(
+        ts_ref.schema().len(),
+        1,
+        "shared source TableScan must remain unmutated"
+    );
+    for root in [root1, root2] {
+        let p = root.plan().expect("root plan");
+        let proj = p
+            .as_any()
+            .downcast_ref::<PhysicalProjection>()
+            .expect("expected extra PhysicalProjection above TableReader");
+        assert_eq!(proj.schema().len(), 1, "origin_schema keeps only [v]");
+        let tr = proj.children()[0]
+            .as_any()
+            .downcast_ref::<PhysicalTableReader>()
+            .expect("expected PhysicalTableReader child");
+        // Reader schema and pushed-down Limit schema must both include expanded base column `a`.
+        assert_eq!(tr.schema().len(), 2, "TableReader schema must be [v, a]");
+        let tp = tr.table_plan.as_ref().expect("table_plan");
+        assert_eq!(tp.kind(), PhysicalKind::Limit);
+        assert_eq!(
+            tp.schema().len(),
+            2,
+            "pushed-down PhysicalLimit schema must be refreshed to [v, a]"
+        );
+        let leaf = tp.children()[0]
+            .as_any()
+            .downcast_ref::<PhysicalTableScan>()
+            .expect("PhysicalTableScan leaf");
+        assert_eq!(leaf.columns.len(), 2);
+        assert_eq!(leaf.schema().len(), 2);
+    }
+}

@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked_by;
 use tidb_base::mysql::{
     NotNullFlag, PriKeyFlag, SQLMode, TypeJSON, TypeLong, TypeLonglong, TypeVarchar,
 };
@@ -24,8 +23,8 @@ use tidb_parser::model::CIStr;
 use tidb_parser::types::{FieldType, UnspecifiedLength};
 use tidb_parser::{ParseOptions, parse};
 use tidb_planner::core::physical_plans::{
-    PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalSelection,
-    PhysicalTableReader,
+    PhysicalIndexLookUpReader, PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalIndexScan,
+    PhysicalProjection, PhysicalSelection, PhysicalTableReader, PhysicalTableScan,
 };
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::resolve::new_node_w;
@@ -248,9 +247,38 @@ fn make_is() -> Arc<MockIS> {
         ..Default::default()
     });
 
+    // Table for D10.1 S1 virtual generated column expansion coverage:
+    // - stored (`s`) + virtual (`v_mix`, `v_chain`, `v_idx`) mixed columns
+    // - secondary index on base columns (`idx_a`, `idx_b` for IndexLookUp / IndexMerge) and on a
+    //   virtual generated column (`idx_v`)
+    let mut s_stored = (*gen_col(4, 3, "s", TypeLong, 11, "`a` * 2", false, false)).clone();
+    s_stored.generated_stored = true;
+    let t_mix = Arc::new(TableInfo {
+        id: 102,
+        name: CIStr::new("t_mix"),
+        pk_is_handle: true,
+        state: StatePublic,
+        columns: Some(vec![
+            int_col(1, 0, "id", true),
+            int_col(2, 1, "a", false),
+            int_col(3, 2, "b", false),
+            Arc::new(s_stored),
+            gen_col(5, 4, "v_mix", TypeLong, 11, "`a` + `s`", false, false),
+            gen_col(6, 5, "v_chain", TypeLong, 11, "`v_mix` + 1", false, false),
+            gen_col(7, 6, "v_idx", TypeLong, 11, "`b` * 3", false, false),
+        ]),
+        indices: Some(vec![
+            mk_idx(1, "idx_a", "a", 1, false),
+            mk_idx(2, "idx_b", "b", 2, false),
+            mk_idx(3, "idx_v", "v_idx", 6, false),
+        ]),
+        ..Default::default()
+    });
+
     let mut tables = HashMap::new();
     tables.insert(("test".to_owned(), "t_expr".to_owned()), t_expr);
     tables.insert(("test".to_owned(), "t_mv_col".to_owned()), t_mv_col);
+    tables.insert(("test".to_owned(), "t_mix".to_owned()), t_mix);
     Arc::new(MockIS { tables })
 }
 
@@ -364,13 +392,192 @@ fn build_data_source_rewrites_mv_index_cast_as_array_virtual_column() {
     );
 }
 
+fn find_table_reader(p: &dyn PhysicalPlan) -> Option<&PhysicalTableReader> {
+    if let Some(tr) = p.as_any().downcast_ref::<PhysicalTableReader>() {
+        return Some(tr);
+    }
+    for c in p.children() {
+        if let Some(tr) = find_table_reader(&**c) {
+            return Some(tr);
+        }
+    }
+    None
+}
+
+fn find_index_lookup(p: &dyn PhysicalPlan) -> Option<&PhysicalIndexLookUpReader> {
+    if let Some(il) = p.as_any().downcast_ref::<PhysicalIndexLookUpReader>() {
+        return Some(il);
+    }
+    for c in p.children() {
+        if let Some(il) = find_index_lookup(&**c) {
+            return Some(il);
+        }
+    }
+    None
+}
+
+fn find_index_merge(p: &dyn PhysicalPlan) -> Option<&PhysicalIndexMergeReader> {
+    if let Some(im) = p.as_any().downcast_ref::<PhysicalIndexMergeReader>() {
+        return Some(im);
+    }
+    for c in p.children() {
+        if let Some(im) = find_index_merge(&**c) {
+            return Some(im);
+        }
+    }
+    None
+}
+
+fn leaf_scan_col_names(mut p: &dyn PhysicalPlan) -> Vec<String> {
+    while !p.children().is_empty() {
+        p = &*p.children()[0];
+    }
+    let ts = p
+        .as_any()
+        .downcast_ref::<PhysicalTableScan>()
+        .expect("expected leaf PhysicalTableScan");
+    ts.columns.iter().map(|c| c.name.l.clone()).collect()
+}
+
 #[test]
-fn visible_virtual_column_without_base_col_fails_closed_at_d10_1() {
-    // Selecting only a visible virtual generated column without its base column `a` leaves
-    // `expand_virtual_column` (D10.1, task_base.rs:527) to fail closed cleanly.
-    let err = plan_sql("SELECT v_int FROM t_expr", |_| {})
-        .expect_err("expected D10.1 expand_virtual_column boundary");
-    assert_eq!(blocked_by(&err), Some("D10.1"), "unexpected err: {err}");
+fn visible_virtual_column_without_base_col_plans_cleanly_on_index_and_table_scan() {
+    // 1. Indexed virtual column `v_int` can be served by covering IndexReader (`iv_int`).
+    let plan = plan_sql("SELECT v_int FROM t_expr", |_| {}).unwrap();
+    let mut idxs = Vec::new();
+    collect_index_scans(&*plan, &mut idxs);
+    assert!(
+        idxs.contains(&"iv_int".to_owned()),
+        "expected covering index scan on iv_int, got {idxs:?}"
+    );
+
+    // 2. Forcing TableScan without selecting base column `a` expands `a` via
+    //    `CopTask::convert_to_root_task_impl` and wraps TableReader in an extra Projection.
+    let plan = plan_sql(
+        "SELECT /*+ IGNORE_INDEX(t_expr, iv_int) */ v_int FROM t_expr",
+        |_| {},
+    )
+    .unwrap();
+    let proj = plan
+        .as_any()
+        .downcast_ref::<PhysicalProjection>()
+        .expect("expected extra PhysicalProjection to prune expanded base col `a`");
+    assert_eq!(proj.schema().len(), 1);
+    let tr = find_table_reader(&*plan).expect("expected PhysicalTableReader");
+    let cols = leaf_scan_col_names(&**tr.table_plan.as_ref().unwrap());
+    assert_eq!(cols, vec!["v_int", "a"]);
+}
+
+#[test]
+fn stored_and_virtual_mixed_and_chained_columns_expand_and_prune() {
+    // 1. Virtual column depending on normal (`a`) + stored generated (`s`) column.
+    let plan = plan_sql("SELECT v_mix FROM t_mix", |_| {}).unwrap();
+    assert_eq!(plan.schema().len(), 1);
+    assert!(
+        plan.as_any().downcast_ref::<PhysicalProjection>().is_some(),
+        "expected extra Projection above TableReader"
+    );
+    let tr = find_table_reader(&*plan).expect("expected PhysicalTableReader");
+    let cols = leaf_scan_col_names(&**tr.table_plan.as_ref().unwrap());
+    assert!(cols.contains(&"v_mix".to_owned()));
+    assert!(cols.contains(&"a".to_owned()));
+    assert!(cols.contains(&"s".to_owned()));
+    assert!(
+        !cols.contains(&"b".to_owned()),
+        "unrelated column `b` must stay pruned: {cols:?}"
+    );
+
+    // 2. Stored + virtual mixed projection: only `a` needs expansion (`s` is already selected in
+    //    table definition order before `v_mix`).
+    let plan = plan_sql("SELECT v_mix, s FROM t_mix", |_| {}).unwrap();
+    assert_eq!(plan.schema().len(), 2);
+    let tr = find_table_reader(&*plan).expect("expected PhysicalTableReader");
+    let cols = leaf_scan_col_names(&**tr.table_plan.as_ref().unwrap());
+    assert_eq!(cols, vec!["s", "v_mix", "a"]);
+
+    // 3. Chained virtual column (`v_chain = v_mix + 1`, `v_mix = a + s`).
+    let plan = plan_sql("SELECT v_chain FROM t_mix", |_| {}).unwrap();
+    assert_eq!(plan.schema().len(), 1);
+    let tr = find_table_reader(&*plan).expect("expected PhysicalTableReader");
+    let cols = leaf_scan_col_names(&**tr.table_plan.as_ref().unwrap());
+    assert!(cols.contains(&"v_chain".to_owned()));
+    assert!(cols.contains(&"v_mix".to_owned()));
+    assert!(cols.contains(&"a".to_owned()));
+    assert!(cols.contains(&"s".to_owned()));
+
+    // 4. Pushed-down PhysicalLimit on TableScan with virtual column must refresh Limit schema.
+    let plan = plan_sql("SELECT v_mix FROM t_mix LIMIT 5", |_| {}).unwrap();
+    assert_eq!(plan.schema().len(), 1);
+    let tr = find_table_reader(&*plan).expect("expected PhysicalTableReader");
+    assert_eq!(
+        tr.schema().len(),
+        3,
+        "TableReader schema (from pushed-down Limit) must contain [v_mix, a, s]"
+    );
+}
+
+#[test]
+fn index_on_virtual_column_and_index_lookup_and_index_merge_paths() {
+    // 1. Covering secondary index on virtual generated column (`idx_v`).
+    let plan = plan_sql("SELECT v_idx FROM t_mix WHERE v_idx = 9", |_| {}).unwrap();
+    let mut idxs = Vec::new();
+    collect_index_scans(&*plan, &mut idxs);
+    assert!(
+        idxs.contains(&"idx_v".to_owned()),
+        "expected index scan on virtual column index idx_v, got {idxs:?}"
+    );
+    assert!(
+        find_table_reader(&*plan).is_none() && find_index_lookup(&*plan).is_none(),
+        "covering virtual index query should use IndexReader"
+    );
+
+    // 2. IndexLookUp path reading unindexed virtual column `v_mix` via `idx_b`.
+    let plan = plan_sql(
+        "SELECT /*+ USE_INDEX(t_mix, idx_b) */ v_mix FROM t_mix WHERE b = 2",
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(plan.schema().len(), 1);
+    let il = find_index_lookup(&*plan).expect("expected PhysicalIndexLookUpReader");
+    let cols = leaf_scan_col_names(&**il.table_plan.as_ref().unwrap());
+    assert!(cols.contains(&"v_mix".to_owned()));
+    assert!(cols.contains(&"a".to_owned()));
+    assert!(cols.contains(&"s".to_owned()));
+
+    // 3. IndexMerge path reading virtual column `v_mix` via `idx_a` OR `idx_b`.
+    let plan = plan_sql(
+        "SELECT /*+ USE_INDEX_MERGE(t_mix, idx_a, idx_b) */ v_mix FROM t_mix WHERE a = 1 OR b = 2",
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(plan.schema().len(), 1);
+    let im = find_index_merge(&*plan).expect("expected PhysicalIndexMergeReader");
+    let cols = leaf_scan_col_names(&**im.table_plan.as_ref().unwrap());
+    assert!(cols.contains(&"v_mix".to_owned()));
+    assert!(cols.contains(&"a".to_owned()));
+    assert!(cols.contains(&"s".to_owned()));
+}
+
+#[test]
+fn projection_and_filter_expressions_referencing_virtual_columns() {
+    // Expressions in SELECT projection, WHERE predicate (root_task_conds), and ORDER BY + LIMIT
+    // referencing virtual and stored generated columns must rewrite, expand, prune, and resolve
+    // indices cleanly.
+    let plan = plan_sql(
+        "SELECT v_mix + 10, v_chain * 2, s - 1 FROM t_mix WHERE v_mix > 3 ORDER BY v_mix LIMIT 2",
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(plan.schema().len(), 3);
+    let tr = find_table_reader(&*plan).expect("expected PhysicalTableReader");
+    let cols = leaf_scan_col_names(&**tr.table_plan.as_ref().unwrap());
+    assert!(cols.contains(&"v_mix".to_owned()));
+    assert!(cols.contains(&"v_chain".to_owned()));
+    assert!(cols.contains(&"a".to_owned()));
+    assert!(cols.contains(&"s".to_owned()));
+    assert!(
+        !cols.contains(&"b".to_owned()) && !cols.contains(&"v_idx".to_owned()),
+        "unused columns must stay pruned: {cols:?}"
+    );
 }
 
 fn collect_selection_conds(p: &dyn PhysicalPlan, out: &mut Vec<String>) {
