@@ -76,8 +76,8 @@ x509-parser = "0.18"
 zstd = "0.13"
 
 [target.'cfg(unix)'.dependencies]
-backtrace = "0.3"
 pprof = { version = "0.15", features = ["prost-codec"] }
+tidb-cpu-profiler = { workspace = true }
 
 [dev-dependencies]
 mysql_async = { version = "0.37", default-features = false, features = ["minimal", "ring", "rustls-tls", "tls12"] }
