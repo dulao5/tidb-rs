@@ -1,0 +1,2548 @@
+[
+  {
+    "name": "null_null",
+    "schema": {
+      "kind": "null",
+      "val": ""
+    },
+    "doc": {
+      "kind": "null",
+      "val": ""
+    },
+    "stage": "null"
+  },
+  {
+    "name": "null_empty",
+    "schema": {
+      "kind": "null",
+      "val": ""
+    },
+    "doc": {
+      "kind": "str",
+      "val": ""
+    },
+    "stage": "null"
+  },
+  {
+    "name": "null_invalid_doc",
+    "schema": {
+      "kind": "null",
+      "val": ""
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{bad"
+    },
+    "stage": "null"
+  },
+  {
+    "name": "empty_null",
+    "schema": {
+      "kind": "str",
+      "val": ""
+    },
+    "doc": {
+      "kind": "null",
+      "val": ""
+    },
+    "stage": "build_err",
+    "code": 3141,
+    "msg": "Invalid JSON text in argument 1 to function json_schema_valid: \"The document is empty.\" at position 0."
+  },
+  {
+    "name": "empty_obj",
+    "schema": {
+      "kind": "str",
+      "val": ""
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "build_err",
+    "code": 3141,
+    "msg": "Invalid JSON text in argument 1 to function json_schema_valid: \"The document is empty.\" at position 0."
+  },
+  {
+    "name": "obj_empty",
+    "schema": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": ""
+    },
+    "stage": "build_err",
+    "code": 3141,
+    "msg": "Invalid JSON text in argument 2 to function json_schema_valid: \"The document is empty.\" at position 0."
+  },
+  {
+    "name": "obj_null",
+    "schema": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "doc": {
+      "kind": "null",
+      "val": ""
+    },
+    "stage": "null"
+  },
+  {
+    "name": "invalid_json_schema_null_doc",
+    "schema": {
+      "kind": "str",
+      "val": "{bad"
+    },
+    "doc": {
+      "kind": "null",
+      "val": ""
+    },
+    "stage": "eval_err",
+    "code": 3140,
+    "msg": "Invalid JSON text: The document root must not be followed by other values."
+  },
+  {
+    "name": "invalid_json_doc",
+    "schema": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{bad"
+    },
+    "stage": "eval_err",
+    "code": 3140,
+    "msg": "Invalid JSON text: The document root must not be followed by other values."
+  },
+  {
+    "name": "bin_schema",
+    "schema": {
+      "kind": "bin",
+      "val": "{}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "build_err",
+    "code": 3144,
+    "msg": "Cannot create a JSON value from a string with CHARACTER SET 'binary'."
+  },
+  {
+    "name": "bin_doc",
+    "schema": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "doc": {
+      "kind": "bin",
+      "val": "{}"
+    },
+    "stage": "build_err",
+    "code": 3144,
+    "msg": "Cannot create a JSON value from a string with CHARACTER SET 'binary'."
+  },
+  {
+    "name": "int_schema",
+    "schema": {
+      "kind": "int",
+      "val": ""
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "build_err",
+    "code": 3146,
+    "msg": "Invalid data type for JSON data in argument 1 to function json_schema_valid; a JSON string or JSON type is required."
+  },
+  {
+    "name": "int_doc",
+    "schema": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "doc": {
+      "kind": "int",
+      "val": ""
+    },
+    "stage": "build_err",
+    "code": 3146,
+    "msg": "Invalid data type for JSON data in argument 2 to function json_schema_valid; a JSON string or JSON type is required."
+  },
+  {
+    "name": "json_typed_args",
+    "schema": {
+      "kind": "json",
+      "val": "{\"type\":\"integer\"}"
+    },
+    "doc": {
+      "kind": "json",
+      "val": "42"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "json_typed_bool_true",
+    "schema": {
+      "kind": "json",
+      "val": "true"
+    },
+    "doc": {
+      "kind": "json",
+      "val": "null"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "json_typed_bool_false",
+    "schema": {
+      "kind": "json",
+      "val": "false"
+    },
+    "doc": {
+      "kind": "json",
+      "val": "{}"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "json_typed_null_schema",
+    "schema": {
+      "kind": "json",
+      "val": "null"
+    },
+    "doc": {
+      "kind": "json",
+      "val": "{}"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "json_typed_num_schema",
+    "schema": {
+      "kind": "json",
+      "val": "123"
+    },
+    "doc": {
+      "kind": "json",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an object is required."
+  },
+  {
+    "name": "json_typed_arr_schema",
+    "schema": {
+      "kind": "json",
+      "val": "[]"
+    },
+    "doc": {
+      "kind": "json",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an object is required."
+  },
+  {
+    "name": "json_typed_str_schema",
+    "schema": {
+      "kind": "json",
+      "val": "\"hi\""
+    },
+    "doc": {
+      "kind": "json",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an object is required."
+  },
+  {
+    "name": "bad_id_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"$id\": 123}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an object is required."
+  },
+  {
+    "name": "bad_type_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\": 123}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling type from json: json: cannot unmarshal number into Go value of type []string is required."
+  },
+  {
+    "name": "bad_type_bogus",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\": \"bogus\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling type from json: \"bogus\" is not a valid type is required."
+  },
+  {
+    "name": "bad_type_null",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\": null}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling type from json: \"\" is not a valid type is required."
+  },
+  {
+    "name": "bad_type_arr_elem",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\": [\"string\", 123]}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling type from json: json: cannot unmarshal number into Go value of type string is required."
+  },
+  {
+    "name": "bad_type_arr_bogus",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\": [\"string\", \"nope\"]}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling type from json: \"nope\" is not a valid type is required."
+  },
+  {
+    "name": "bad_minimum_str",
+    "schema": {
+      "kind": "str",
+      "val": "{\"minimum\": \"abc\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "5"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling minimum from json: json: cannot unmarshal string into Go value of type jsonschema.Minimum is required."
+  },
+  {
+    "name": "bad_maximum_bool",
+    "schema": {
+      "kind": "str",
+      "val": "{\"maximum\": true}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "5"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling maximum from json: json: cannot unmarshal bool into Go value of type jsonschema.Maximum is required."
+  },
+  {
+    "name": "bad_excl_min_obj",
+    "schema": {
+      "kind": "str",
+      "val": "{\"exclusiveMinimum\": {}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "5"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling exclusiveMinimum from json: json: cannot unmarshal object into Go value of type jsonschema.ExclusiveMinimum is required."
+  },
+  {
+    "name": "bad_excl_max_arr",
+    "schema": {
+      "kind": "str",
+      "val": "{\"exclusiveMaximum\": []}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "5"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling exclusiveMaximum from json: json: cannot unmarshal array into Go value of type jsonschema.ExclusiveMaximum is required."
+  },
+  {
+    "name": "bad_multipleOf_str",
+    "schema": {
+      "kind": "str",
+      "val": "{\"multipleOf\": \"2\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "4"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling multipleOf from json: json: cannot unmarshal string into Go value of type jsonschema.MultipleOf is required."
+  },
+  {
+    "name": "bad_minLength_float",
+    "schema": {
+      "kind": "str",
+      "val": "{\"minLength\": 1.5}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"a\""
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling minLength from json: json: cannot unmarshal number 1.5 into Go value of type jsonschema.MinLength is required."
+  },
+  {
+    "name": "bad_maxLength_str",
+    "schema": {
+      "kind": "str",
+      "val": "{\"maxLength\": \"3\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"a\""
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling maxLength from json: json: cannot unmarshal string into Go value of type jsonschema.MaxLength is required."
+  },
+  {
+    "name": "bad_pattern_syntax",
+    "schema": {
+      "kind": "str",
+      "val": "{\"pattern\": \"[\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"a\""
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling pattern from json: error parsing regexp: missing closing ]: `[` is required."
+  },
+  {
+    "name": "bad_pattern_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"pattern\": 123}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"a\""
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling pattern from json: json: cannot unmarshal number into Go value of type string is required."
+  },
+  {
+    "name": "bad_required_str",
+    "schema": {
+      "kind": "str",
+      "val": "{\"required\": \"a\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling required from json: json: cannot unmarshal string into Go value of type jsonschema.Required is required."
+  },
+  {
+    "name": "bad_minProps_str",
+    "schema": {
+      "kind": "str",
+      "val": "{\"minProperties\": \"1\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling minProperties from json: json: cannot unmarshal string into Go value of type jsonschema.MinProperties is required."
+  },
+  {
+    "name": "bad_maxProps_float",
+    "schema": {
+      "kind": "str",
+      "val": "{\"maxProperties\": 2.5}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling maxProperties from json: json: cannot unmarshal number 2.5 into Go value of type jsonschema.MaxProperties is required."
+  },
+  {
+    "name": "bad_properties_arr",
+    "schema": {
+      "kind": "str",
+      "val": "{\"properties\": []}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling properties from json: json: cannot unmarshal array into Go value of type jsonschema.Properties is required."
+  },
+  {
+    "name": "bad_properties_sub",
+    "schema": {
+      "kind": "str",
+      "val": "{\"properties\": {\"a\": 123}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling properties from json: json: cannot unmarshal number into Go value of type jsonschema._schema is required."
+  },
+  {
+    "name": "bad_patternProps_re",
+    "schema": {
+      "kind": "str",
+      "val": "{\"patternProperties\": {\"[\": {}}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling patternProperties from json: invalid pattern: [: error parsing regexp: missing closing ]: `[` is required."
+  },
+  {
+    "name": "bad_addProps_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"additionalProperties\": 123}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling additionalProperties from json: json: cannot unmarshal number into Go value of type jsonschema._schema is required."
+  },
+  {
+    "name": "bad_propNames_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"propertyNames\": 123}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling propertyNames from json: json: cannot unmarshal number into Go value of type jsonschema._schema is required."
+  },
+  {
+    "name": "bad_depReq_str",
+    "schema": {
+      "kind": "str",
+      "val": "{\"dependentRequired\": {\"a\": \"b\"}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling dependentRequired from json: json: cannot unmarshal string into Go value of type []string is required."
+  },
+  {
+    "name": "bad_depSch_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"dependentSchemas\": {\"a\": 123}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling dependentSchemas from json: json: cannot unmarshal number into Go value of type jsonschema._schema is required."
+  },
+  {
+    "name": "bad_items_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"items\": 123}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[]"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling items from json: json: cannot unmarshal number into Go value of type []*jsonschema.Schema is required."
+  },
+  {
+    "name": "bad_items_arr_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"items\": [123]}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[]"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling items from json: json: cannot unmarshal number into Go value of type jsonschema._schema is required."
+  },
+  {
+    "name": "bad_addItems_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"additionalItems\": 123}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[]"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling additionalItems from json: json: cannot unmarshal number into Go value of type jsonschema._schema is required."
+  },
+  {
+    "name": "bad_minItems_str",
+    "schema": {
+      "kind": "str",
+      "val": "{\"minItems\": \"1\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[]"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling minItems from json: json: cannot unmarshal string into Go value of type jsonschema.MinItems is required."
+  },
+  {
+    "name": "bad_maxItems_str",
+    "schema": {
+      "kind": "str",
+      "val": "{\"maxItems\": \"1\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[]"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling maxItems from json: json: cannot unmarshal string into Go value of type jsonschema.MaxItems is required."
+  },
+  {
+    "name": "bad_uniqueItems_str",
+    "schema": {
+      "kind": "str",
+      "val": "{\"uniqueItems\": \"true\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[]"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling uniqueItems from json: json: cannot unmarshal string into Go value of type jsonschema.UniqueItems is required."
+  },
+  {
+    "name": "bad_contains_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"contains\": 123}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[]"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling contains from json: json: cannot unmarshal number into Go value of type jsonschema._schema is required."
+  },
+  {
+    "name": "bad_minContains_str",
+    "schema": {
+      "kind": "str",
+      "val": "{\"minContains\": \"1\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[]"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling minContains from json: json: cannot unmarshal string into Go value of type jsonschema.MinContains is required."
+  },
+  {
+    "name": "bad_maxContains_str",
+    "schema": {
+      "kind": "str",
+      "val": "{\"maxContains\": \"1\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[]"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling maxContains from json: json: cannot unmarshal string into Go value of type jsonschema.MaxContains is required."
+  },
+  {
+    "name": "bad_allOf_obj",
+    "schema": {
+      "kind": "str",
+      "val": "{\"allOf\": {}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling allOf from json: json: cannot unmarshal object into Go value of type jsonschema.AllOf is required."
+  },
+  {
+    "name": "bad_anyOf_obj",
+    "schema": {
+      "kind": "str",
+      "val": "{\"anyOf\": {}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling anyOf from json: json: cannot unmarshal object into Go value of type jsonschema.AnyOf is required."
+  },
+  {
+    "name": "bad_oneOf_obj",
+    "schema": {
+      "kind": "str",
+      "val": "{\"oneOf\": {}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling oneOf from json: json: cannot unmarshal object into Go value of type jsonschema.OneOf is required."
+  },
+  {
+    "name": "bad_not_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"not\": 123}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling not from json: json: cannot unmarshal number into Go value of type jsonschema._schema is required."
+  },
+  {
+    "name": "bad_if_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"if\": 123}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling if from json: json: cannot unmarshal number into Go value of type jsonschema._schema is required."
+  },
+  {
+    "name": "bad_then_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"then\": 123}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling then from json: json: cannot unmarshal number into Go value of type jsonschema._schema is required."
+  },
+  {
+    "name": "bad_else_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"else\": 123}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling else from json: json: cannot unmarshal number into Go value of type jsonschema._schema is required."
+  },
+  {
+    "name": "bad_enum_obj",
+    "schema": {
+      "kind": "str",
+      "val": "{\"enum\": {}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "1"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling enum from json: json: cannot unmarshal object into Go value of type jsonschema.Enum is required."
+  },
+  {
+    "name": "bad_format_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\": 123}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"a\""
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling format from json: json: cannot unmarshal number into Go value of type jsonschema.Format is required."
+  },
+  {
+    "name": "bad_ref_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"$ref\": 123}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling $ref from json: json: cannot unmarshal number into Go value of type string is required."
+  },
+  {
+    "name": "bad_defs_arr",
+    "schema": {
+      "kind": "str",
+      "val": "{\"$defs\": []}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling $defs from json: json: cannot unmarshal array into Go value of type jsonschema.Defs is required."
+  },
+  {
+    "name": "bad_readOnly_str",
+    "schema": {
+      "kind": "str",
+      "val": "{\"readOnly\": \"yes\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling readOnly from json: json: cannot unmarshal string into Go value of type jsonschema.ReadOnly is required."
+  },
+  {
+    "name": "bad_writeOnly_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"writeOnly\": 1}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling writeOnly from json: json: cannot unmarshal number into Go value of type jsonschema.WriteOnly is required."
+  },
+  {
+    "name": "bad_examples_obj",
+    "schema": {
+      "kind": "str",
+      "val": "{\"examples\": {}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling examples from json: json: cannot unmarshal object into Go value of type jsonschema.Examples is required."
+  },
+  {
+    "name": "bad_title_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"title\": 123}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling title from json: json: cannot unmarshal number into Go value of type jsonschema.Title is required."
+  },
+  {
+    "name": "bad_desc_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"description\": 123}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{}"
+    },
+    "stage": "eval_err",
+    "code": 3853,
+    "msg": "Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling description from json: json: cannot unmarshal number into Go value of type jsonschema.Description is required."
+  },
+  {
+    "name": "type_null_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":\"null\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "null"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "type_null_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":\"null\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "0"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "type_int_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":\"integer\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "42"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "type_int_float0",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":\"integer\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "42.0"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "type_int_frac",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":\"integer\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "42.5"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "type_num_int",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":\"number\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "42"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "type_num_float",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":\"number\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "3.14"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "type_num_str",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":\"number\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"42\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "type_bool_true",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":\"boolean\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "true"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "type_bool_str_true",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":\"boolean\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"true\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "type_bool_str_1",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":\"boolean\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"1\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "type_bool_str_f",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":\"boolean\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"f\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "type_bool_str_yes",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":\"boolean\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"yes\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "type_multi_match",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":[\"string\",\"null\"]}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "null"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "type_multi_miss",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":[\"string\",\"null\"]}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "123"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "num_min_eq",
+    "schema": {
+      "kind": "str",
+      "val": "{\"minimum\": 5}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "5"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "num_min_lt",
+    "schema": {
+      "kind": "str",
+      "val": "{\"minimum\": 5}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "4.999"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "num_max_eq",
+    "schema": {
+      "kind": "str",
+      "val": "{\"maximum\": 5}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "5"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "num_max_gt",
+    "schema": {
+      "kind": "str",
+      "val": "{\"maximum\": 5}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "5.001"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "num_exmin_eq",
+    "schema": {
+      "kind": "str",
+      "val": "{\"exclusiveMinimum\": 5}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "5"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "num_exmin_gt",
+    "schema": {
+      "kind": "str",
+      "val": "{\"exclusiveMinimum\": 5}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "5.001"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "num_exmax_eq",
+    "schema": {
+      "kind": "str",
+      "val": "{\"exclusiveMaximum\": 5}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "5"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "num_exmax_lt",
+    "schema": {
+      "kind": "str",
+      "val": "{\"exclusiveMaximum\": 5}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "4.999"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "num_mult_int",
+    "schema": {
+      "kind": "str",
+      "val": "{\"multipleOf\": 3}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "9"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "num_mult_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"multipleOf\": 3}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "10"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "num_mult_float_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"multipleOf\": 0.25}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "1.5"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "num_mult_nonnum_ignored",
+    "schema": {
+      "kind": "str",
+      "val": "{\"minimum\": 10}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"abc\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "str_len_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"minLength\": 2, \"maxLength\": 4}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"abc\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "str_len_utf8_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"minLength\": 2, \"maxLength\": 2}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"你好\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "str_len_utf8_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"minLength\": 3}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"你好\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "str_pattern_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"pattern\": \"^[a-z]+[0-9]+$\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"abc123\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "str_pattern_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"pattern\": \"^[a-z]+[0-9]+$\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"ABC123\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "str_non_str_ignored",
+    "schema": {
+      "kind": "str",
+      "val": "{\"minLength\": 5, \"pattern\": \"^x$\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "123"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "const_obj_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"const\": {\"a\": 1, \"b\": [true, null]}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"b\": [true, null], \"a\": 1.0}"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "const_obj_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"const\": {\"a\": 1}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"a\": 2}"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "enum_match_null",
+    "schema": {
+      "kind": "str",
+      "val": "{\"enum\": [1, null, \"x\"]}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "null"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "enum_miss",
+    "schema": {
+      "kind": "str",
+      "val": "{\"enum\": [1, false]}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "0"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "allOf_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"allOf\": [{\"type\":\"integer\"}, {\"minimum\": 5}, {\"maximum\": 10}]}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "7"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "allOf_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"allOf\": [{\"type\":\"integer\"}, {\"minimum\": 5}, {\"maximum\": 10}]}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "11"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "anyOf_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"anyOf\": [{\"type\":\"string\"}, {\"minimum\": 10}]}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "12"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "anyOf_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"anyOf\": [{\"type\":\"string\"}, {\"minimum\": 10}]}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "5"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "oneOf_1match",
+    "schema": {
+      "kind": "str",
+      "val": "{\"oneOf\": [{\"multipleOf\": 3}, {\"multipleOf\": 5}]}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "9"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "oneOf_2match",
+    "schema": {
+      "kind": "str",
+      "val": "{\"oneOf\": [{\"multipleOf\": 3}, {\"multipleOf\": 5}]}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "15"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "oneOf_0match",
+    "schema": {
+      "kind": "str",
+      "val": "{\"oneOf\": [{\"multipleOf\": 3}, {\"multipleOf\": 5}]}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "7"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "not_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"not\": {\"type\": \"string\"}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "42"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "not_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"not\": {\"type\": \"string\"}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"hi\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "obj_props_add_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"properties\":{\"a\":{\"type\":\"integer\"}},\"additionalProperties\":{\"type\":\"string\"}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"a\":1,\"b\":\"ok\"}"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "obj_props_add_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"properties\":{\"a\":{\"type\":\"integer\"}},\"additionalProperties\":{\"type\":\"string\"}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"a\":1,\"b\":2}"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "obj_patternProps_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"patternProperties\":{\"^S_\":{\"type\":\"string\"},\"^I_\":{\"type\":\"integer\"}},\"additionalProperties\":false}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"S_a\":\"hi\",\"I_b\":3}"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "obj_patternProps_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"patternProperties\":{\"^S_\":{\"type\":\"string\"}},\"additionalProperties\":false}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"S_a\":\"hi\",\"other\":1}"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "obj_propNames_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"propertyNames\":{\"pattern\":\"^[a-z]+$\"}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"abc\":1,\"xyz\":2}"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "obj_propNames_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"propertyNames\":{\"pattern\":\"^[a-z]+$\"}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"abc\":1,\"BAD\":2}"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "obj_min_max_props_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"minProperties\":1,\"maxProperties\":2}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"a\":1}"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "obj_min_props_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"minProperties\":2}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"a\":1}"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "obj_max_props_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"maxProperties\":1}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"a\":1,\"b\":2}"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "obj_req_null_val_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"required\":[\"a\"]}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"a\":null}"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "obj_depSch_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"dependentSchemas\":{\"a\":{\"required\":[\"b\"]}}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"a\":1,\"b\":2}"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "obj_depSch_absent_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"dependentSchemas\":{\"a\":{\"required\":[\"b\"]}}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"c\":3}"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "obj_depSch_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"dependentSchemas\":{\"a\":{\"required\":[\"b\"]}}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"a\":1}"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "obj_uneval_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"allOf\":[{\"properties\":{\"a\":true}},{\"properties\":{\"b\":true}}],\"unevaluatedProperties\":false}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"a\":1,\"b\":2}"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "obj_uneval_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"allOf\":[{\"properties\":{\"a\":true}}],\"unevaluatedProperties\":false}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"a\":1,\"c\":3}"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "arr_items_single_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"items\":{\"type\":\"integer\"}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[1,2,3]"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "arr_items_single_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"items\":{\"type\":\"integer\"}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[1,\"x\",3]"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "arr_items_tuple_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"items\":[{\"type\":\"integer\"},{\"type\":\"string\"}],\"additionalItems\":{\"type\":\"boolean\"}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[1,\"a\",true,false]"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "arr_items_tuple_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"items\":[{\"type\":\"integer\"},{\"type\":\"string\"}],\"additionalItems\":{\"type\":\"boolean\"}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[1,\"a\",99]"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "arr_min_max_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"minItems\":2,\"maxItems\":3}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[1,2]"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "arr_min_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"minItems\":2}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[1]"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "arr_max_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"maxItems\":2}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[1,2,3]"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "arr_unique_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"uniqueItems\":true}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[1,\"1\",true,null]"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "arr_unique_dup_num",
+    "schema": {
+      "kind": "str",
+      "val": "{\"uniqueItems\":true}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[1,1.0]"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "arr_unique_dup_obj",
+    "schema": {
+      "kind": "str",
+      "val": "{\"uniqueItems\":true}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[{\"a\":1,\"b\":2},{\"b\":2,\"a\":1}]"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "arr_contains_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"contains\":{\"type\":\"integer\"},\"minContains\":2,\"maxContains\":2}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[\"a\",1,\"b\",2]"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "arr_contains_max_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"contains\":{\"type\":\"integer\"},\"maxContains\":1}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[1,2]"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "arr_contains_zero_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"contains\":{\"type\":\"integer\"}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[\"a\",\"b\"]"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "arr_uneval_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"items\":[{\"type\":\"integer\"}],\"unevaluatedItems\":false}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[1]"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "arr_uneval_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"items\":[{\"type\":\"integer\"}],\"unevaluatedItems\":false}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "[1,2]"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "if_only_ignored",
+    "schema": {
+      "kind": "str",
+      "val": "{\"if\":{\"type\":\"string\"}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "123"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "then_without_if",
+    "schema": {
+      "kind": "str",
+      "val": "{\"then\":{\"type\":\"string\"}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "123"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "else_without_if",
+    "schema": {
+      "kind": "str",
+      "val": "{\"else\":{\"type\":\"string\"}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "123"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "if_then_pass",
+    "schema": {
+      "kind": "str",
+      "val": "{\"if\":{\"properties\":{\"kind\":{\"const\":\"a\"}}},\"then\":{\"required\":[\"x\"]}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"kind\":\"a\",\"x\":1}"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "if_then_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"if\":{\"properties\":{\"kind\":{\"const\":\"a\"}}},\"then\":{\"required\":[\"x\"]}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"kind\":\"a\"}"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "if_else_pass",
+    "schema": {
+      "kind": "str",
+      "val": "{\"if\":{\"properties\":{\"kind\":{\"const\":\"a\"}}},\"else\":{\"required\":[\"y\"]}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"kind\":\"b\",\"y\":2}"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "if_else_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"if\":{\"properties\":{\"kind\":{\"const\":\"a\"}}},\"else\":{\"required\":[\"y\"]}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"kind\":\"b\"}"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "ref_nested_defs_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"$defs\":{\"pos\":{\"type\":\"integer\",\"minimum\":1}},\"properties\":{\"n\":{\"$ref\":\"#/$defs/pos\"}}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"n\":5}"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "ref_nested_defs_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"$defs\":{\"pos\":{\"type\":\"integer\",\"minimum\":1}},\"properties\":{\"n\":{\"$ref\":\"#/$defs/pos\"}}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"n\":0}"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "ref_missing",
+    "schema": {
+      "kind": "str",
+      "val": "{\"$ref\":\"#/$defs/missing\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "1"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "ref_escaped_ptr",
+    "schema": {
+      "kind": "str",
+      "val": "{\"$defs\":{\"a/b~c\":{\"type\":\"string\"}},\"$ref\":\"#/$defs/a~1b~0c\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"hi\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "ref_root_recursive_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"integer\"},\"next\":{\"$ref\":\"#\"}}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"v\":1,\"next\":{\"v\":2}}"
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "ref_root_recursive_fail",
+    "schema": {
+      "kind": "str",
+      "val": "{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"integer\"},\"next\":{\"$ref\":\"#\"}}}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "{\"v\":1,\"next\":{\"v\":\"bad\"}}"
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_dt_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"date-time\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"2026-12-23T07:45:00+08:00\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_dt_bad",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"date-time\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"2026-13-23T07:45:00Z\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_date_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"date\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"2026-12-23\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_date_bad",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"date\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"2026-02-30\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_time_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"time\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"23:59:59.123Z\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_time_bad",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"time\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"25:00:00Z\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_email_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"email\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"user+tag@sub.example.com\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_email_name",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"email\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"Alice \u003calice@example.com\u003e\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_email_bad1",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"email\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"missing-at\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_email_bad2",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"email\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"@nodomain\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_email_bad3",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"email\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"a@b@c\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_idn_email_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"idn-email\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"用户@example.com\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_host_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"hostname\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"sub-1.example.com\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_host_bad",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"hostname\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"-bad.example.com\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_idnhost_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"idn-hostname\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"例え.jp\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_idnhost_bad",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"idn-hostname\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"bad host\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_ipv4_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"ipv4\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"192.168.1.1\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_ipv4_bad",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"ipv4\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"999.1.1.1\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_ipv6_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"ipv6\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"2001:db8::1\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_ipv6_bad",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"ipv6\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"2001:db8:::1\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_uri_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"uri\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"https://example.com/a?b=1#c\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_uri_bad",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"uri\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"/relative/path\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_uriref_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"uri-reference\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"/relative/path?x=1\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_uriref_bad",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"uri-reference\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"bad\\\\path\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_uritempl_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"uri-template\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"https://example.com/{id}/items\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_uritempl_bad",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"uri-template\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"https://example.com/{id/items\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_jptr_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"json-pointer\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"/a/b~0c/d~1e\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_jptr_empty",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"json-pointer\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_jptr_bad1",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"json-pointer\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"a/b\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_jptr_bad2",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"json-pointer\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"/a~2b\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_jptr_bad3",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"json-pointer\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"/a~\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_reljptr_ok1",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"relative-json-pointer\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"0/a/b\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_reljptr_ok2",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"relative-json-pointer\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"1#\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_reljptr_bad",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"relative-json-pointer\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"-1/a\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_regex_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"regex\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"^[a-z]+$\""
+    },
+    "stage": "ok",
+    "val": 1
+  },
+  {
+    "name": "fmt_regex_bad",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"regex\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"[unclosed\""
+    },
+    "stage": "ok"
+  },
+  {
+    "name": "fmt_unknown_ok",
+    "schema": {
+      "kind": "str",
+      "val": "{\"format\":\"my-custom-format\"}"
+    },
+    "doc": {
+      "kind": "str",
+      "val": "\"anything\""
+    },
+    "stage": "ok",
+    "val": 1
+  }
+]

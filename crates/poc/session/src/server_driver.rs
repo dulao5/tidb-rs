@@ -7744,6 +7744,8 @@ mod tests {
                 "SELECT user(), format_bytes(1024)",
                 "SELECT user(), @a := 1",
                 "SELECT last_insert_id()",
+                "SELECT json_schema_valid('{}', '{}')",
+                "SELECT json_schema_valid('{\"type\":\"integer\"}', '42')",
             ] {
                 let rows = parity_query(&mut cc, &mut client, sql).await.unwrap();
                 assert_eq!(rows.len(), 1, "{mode:?}: {sql} should return 1 row");
@@ -7751,34 +7753,34 @@ mod tests {
 
             for (sql, expected_msg) in [
                 (
-                    "SELECT coercibility(json_schema_valid('{}', '{}'))",
-                    "This version of TiDB doesn't yet support 'function json_schema_valid'",
+                    "SELECT coercibility(nextval(seq))",
+                    "This version of TiDB doesn't yet support 'function nextval'",
                 ),
                 (
-                    "SELECT collation(json_schema_valid('{}', '{}'))",
-                    "This version of TiDB doesn't yet support 'function json_schema_valid'",
+                    "SELECT collation(nextval(seq))",
+                    "This version of TiDB doesn't yet support 'function nextval'",
                 ),
                 (
-                    "SELECT json_schema_valid()",
-                    "This version of TiDB doesn't yet support 'function json_schema_valid'",
+                    "SELECT nextval(seq)",
+                    "This version of TiDB doesn't yet support 'function nextval'",
                 ),
                 // When a ported 0-arg function (`user()`, `database()`) appears earlier in
                 // the statement, the 1235 error must name the actual unported function that failed.
                 (
-                    "SELECT user(), json_schema_valid('{}', '{}')",
-                    "This version of TiDB doesn't yet support 'function json_schema_valid'",
+                    "SELECT user(), nextval(seq)",
+                    "This version of TiDB doesn't yet support 'function nextval'",
                 ),
                 (
-                    "SELECT user() FROM t ORDER BY json_schema_valid('{}', '{}')",
-                    "This version of TiDB doesn't yet support 'function json_schema_valid'",
+                    "SELECT user() FROM t ORDER BY nextval(seq)",
+                    "This version of TiDB doesn't yet support 'function nextval'",
                 ),
                 (
-                    "SELECT coercibility(user()), json_schema_valid('{}', '{}')",
-                    "This version of TiDB doesn't yet support 'function json_schema_valid'",
+                    "SELECT coercibility(user()), nextval(seq)",
+                    "This version of TiDB doesn't yet support 'function nextval'",
                 ),
                 (
-                    "SELECT database(), coercibility(json_schema_valid('{}', '{}'))",
-                    "This version of TiDB doesn't yet support 'function json_schema_valid'",
+                    "SELECT database(), coercibility(nextval(seq))",
+                    "This version of TiDB doesn't yet support 'function nextval'",
                 ),
                 (
                     "SELECT user() FROM t FOR UPDATE",

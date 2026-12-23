@@ -479,6 +479,10 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
         &crate::builtin_json::JSON_ARRAY_APPEND_CLASS,
     ),
     (
+        ast::JSONSchemaValid,
+        &crate::builtin_json::JSON_SCHEMA_VALID_CLASS,
+    ),
+    (
         ast::AnyValue,
         &crate::builtin_miscellaneous::ANY_VALUE_CLASS,
     ),
