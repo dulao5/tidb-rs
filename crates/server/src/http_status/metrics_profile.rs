@@ -1,3 +1,5 @@
+//! go-file: pkg/server/handler/tikvhandler/tikv_handler.go
+//!
 //! HTTP handler for `GET /metrics/profile` (`pkg/server/handler/tikvhandler/tikv_handler.go`,
 //! block `D03.2` S4b, `specs/D03.2-http-status/spec.md` §5.4).
 

@@ -1,3 +1,6 @@
+//! go-file: pkg/server/http_handler.go
+//! go-file: pkg/server/http_status.go
+//!
 //! HTTP status-port API in `tidb-server` (block `D03.2`, `specs/D03.2-http-status/spec.md`).
 //!
 //! Keeps `crates/poc/server/src/status.rs` as a thin TCP/TLS/cmux/HTTP adapter while hosting the

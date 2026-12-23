@@ -1,3 +1,5 @@
+//! go-file: pkg/server/http_status.go
+//!
 //! The status port (Go TiDB's `--status`, block `D03.2`):
 //!
 //! Thin TCP/TLS/cmux/HTTP + gRPC transport adapter delegating HTTP status-port routes
@@ -15,7 +17,9 @@
 //! splits the port the same way): the TiDB coprocessor and diagnostics services that Go TiDB calls
 //! on every node's status port (issue #161, `docs/adr/0006-metrics.md`).
 
-use std::collections::{BTreeMap, HashSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -68,11 +72,7 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PLAINTEXT_HEADER_BYTES: usize = 8 * 1024;
 
 /// Async callback invoked by `POST /labels` to publish updated labels to etcd.
-pub type LabelUpdater = Arc<
-    dyn Fn(BTreeMap<String, String>) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
-        + Send
-        + Sync,
->;
+pub use tidb_server::http_status::LabelUpdater;
 
 /// Bound on single cross-node `/optimize_trace/dump/{filename}?forward=true` peer request.
 const OPTIMIZE_TRACE_FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -430,6 +430,7 @@ impl ResolvesServerCert for NoClusterCertResolver {
 /// When `cluster-ssl-ca` is set without `cluster-ssl-cert`/`cluster-ssl-key`, outbound clients
 /// may still use CA-only TLS while the status port remains on TLS with [`NoClusterCertResolver`]
 /// so it never falls back to plaintext HTTP.
+// go: Server.SetCNChecker L2 (uses rustls ClientCertVerifier for cluster-verify-cn instead of Go tls.Config.VerifyPeerCertificate)
 pub fn build_cluster_tls_config(
     security: &tidb_base::config::Security,
 ) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
@@ -724,6 +725,8 @@ pub async fn serve(listener: TcpListener, info: StatusInfo, shutdown: impl Futur
 
 /// Serve the status API on `listener` until `shutdown` completes, explicitly spawning every
 /// accepted HTTP/gRPC connection task onto `ctrl_handle` (`#474 R-5`, `#542 Part 4`).
+// go: Server.startStatusHTTP L2 (runs status HTTP/gRPC server accept loop on ControlRuntime instead of Go goroutine)
+// go: Server.listenStatusHTTPServer L2 (receives pre-bound status TcpListener from poc-server startup and logs Go listening addr)
 pub async fn serve_on(
     listener: TcpListener,
     info: StatusInfo,
@@ -863,6 +866,7 @@ async fn serve_tls_connection(
     }
 }
 
+// go: Server.startStatusServerAndRPCServer L2 (multiplexes HTTP status and gRPC over one hyper auto HTTP/1.1+HTTP/2 connection instead of Go cmux)
 async fn serve_http_connection<S>(stream: S, info: Arc<StatusInfo>, peer: std::net::SocketAddr)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,

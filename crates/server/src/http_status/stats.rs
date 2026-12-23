@@ -1,3 +1,6 @@
+//! go-file: pkg/server/handler/optimizor/statistics_handler.go
+//! go-file: pkg/statistics/handle/history/history_stats.go
+//!
 //! HTTP handlers and read-only dump orchestration for `/stats/dump/{db}/{table}` and
 //! `/stats/dump/{db}/{table}/{snapshot}` (`D03.2` S3, `specs/D03.2-http-status/spec.md` §5.2).
 //!
