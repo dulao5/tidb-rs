@@ -760,6 +760,12 @@ pub fn initialize_config(
         ));
         return Err(InitializeExit::Exit(1));
     }
+    if cfg.security.enable_sem {
+        pre_logger_eprintln(
+            "invalid config: security.enable-sem = true is not supported by tidb-rs yet; refusing to start without Security Enhanced Mode enforcement",
+        );
+        return Err(InitializeExit::Exit(1));
+    }
     if config_check {
         pre_logger_println("config check successful");
         return Err(InitializeExit::Exit(0));
@@ -1449,6 +1455,27 @@ mod tests {
             initialize_config(&invalid, false, false, |_| {}),
             Err(InitializeExit::Exit(1))
         );
+        // Fail closed when security.enable-sem = true (#1499): both startup and --config-check
+        // refuse to run without SEM enforcement, and global config is not updated.
+        let sem_on = conf_file("sem_on", "port = 4103\n[security]\nenable-sem = true\n");
+        assert_eq!(
+            initialize_config(&sem_on, false, false, |_| {}),
+            Err(InitializeExit::Exit(1))
+        );
+        assert_eq!(
+            initialize_config(&sem_on, true, false, |_| {}),
+            Err(InitializeExit::Exit(1))
+        );
+        assert!(!get_global_config().security.enable_sem);
+        assert_ne!(get_global_config().port, 4103);
+        // Explicit security.enable-sem = false remains allowed.
+        let sem_off = conf_file("sem_off", "port = 4104\n[security]\nenable-sem = false\n");
+        assert_eq!(
+            initialize_config(&sem_off, true, false, |_| {}),
+            Err(InitializeExit::Exit(0))
+        );
+        assert_eq!(initialize_config(&sem_off, false, false, |_| {}), Ok(()));
+        assert_eq!(get_global_config().port, 4104);
         restore();
         assert_eq!(get_global_config().port, DefPort);
     }

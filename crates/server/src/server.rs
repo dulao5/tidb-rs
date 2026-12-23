@@ -354,6 +354,11 @@ impl Server {
         session_mgr: Arc<ServerSessionManager>,
         ctrl_handle: Option<tokio::runtime::Handle>,
     ) -> Result<Arc<Self>, Error> {
+        if cfg.security.enable_sem {
+            return Err(tidb_base::errors::new(
+                "security.enable-sem = true is not supported by tidb-rs yet; refusing to start without Security Enhanced Mode enforcement",
+            ));
+        }
         init();
         crate::metrics::init();
         crate::conn::init();
@@ -1912,5 +1917,23 @@ mod tests {
         );
         let stat_arc: Arc<dyn Statistics> = srv;
         unregister_statistics(&stat_arc);
+    }
+
+    #[test]
+    fn new_server_rejects_enable_sem_true() {
+        let mut cfg = Config::default();
+        cfg.security.enable_sem = true;
+        let err = Server::new_server(
+            cfg,
+            Arc::new(DummyDriver),
+            ServerSessionManager::new_standalone(),
+            None,
+        )
+        .err()
+        .expect("Server::new_server must fail closed when security.enable-sem = true");
+        assert!(
+            err.to_string().contains("security.enable-sem"),
+            "unexpected error message: {err}"
+        );
     }
 }
