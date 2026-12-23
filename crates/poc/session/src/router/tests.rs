@@ -9525,7 +9525,7 @@ fn admin_show_routes_to_new_stack_and_non_show_stays_on_poc() {
         };
         assert!(precheck::admin_precheck(admin, false).is_ok());
         assert!(precheck::admin_precheck(admin, true).is_err());
-        assert!(precheck::check_prepared_inner_stmt(&parsed_admin.stmts[0], "test").is_err());
+        assert!(precheck::check_prepared_inner_stmt(&parsed_admin.stmts[0]).is_err());
     }
 }
 
@@ -9882,7 +9882,7 @@ fn d132_s5_binding_ddl_and_admin_bindings_routing() {
             "expected typed binding AST for `{sql}`"
         );
         assert!(
-            precheck::check_prepared_inner_stmt(stmt, "test").is_err(),
+            precheck::check_prepared_inner_stmt(stmt).is_err(),
             "`{sql}` must not be admitted as prepared statement"
         );
     }
@@ -10438,6 +10438,60 @@ fn set_resource_group_syncs_back_to_poc() {
     let exec_outcome = rt.block_on(r.try_execute_prepared_streaming(&mut p, 1, &[]));
     assert!(matches!(exec_outcome, StreamingOutcome::Ok));
     assert_eq!(p.resource_group_name, "default");
+}
+
+#[test]
+fn d066_s2_performance_schema_tables_end_to_end() {
+    let mut p = poc();
+    p.values.current_db = Some("performance_schema".into());
+    let mut r = real(NewStackMode::Strict, &p);
+
+    // 1. PERFORMANCE_SCHEMA.SESSION_VARIABLES returns real sysvars.
+    let (_, sv_rows) = decode_encoded_rows(
+        block_on(r.query(
+            &mut p,
+            "SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.session_variables WHERE VARIABLE_NAME = 'autocommit'",
+        ))
+        .expect("performance_schema.session_variables must succeed"),
+    );
+    assert_eq!(sv_rows.len(), 1);
+    assert_eq!(sv_rows[0][0].as_deref(), Some("autocommit"));
+    assert_eq!(sv_rows[0][1].as_deref(), Some("ON"));
+    assert_eq!(r.last_stmt().engine, Engine::New);
+
+    // 2. Empty PERFORMANCE_SCHEMA tables & session_connect_attrs without SessionManager return 0 rows.
+    for sql in [
+        "SELECT * FROM performance_schema.session_connect_attrs",
+        "SELECT * FROM performance_schema.session_account_connect_attrs",
+        "SELECT * FROM performance_schema.events_statements_summary_by_digest",
+        "SELECT * FROM performance_schema.global_status",
+        "SELECT * FROM performance_schema.setup_actors",
+    ] {
+        let (_, rows) = decode_encoded_rows(
+            block_on(r.query(&mut p, sql)).unwrap_or_else(|e| panic!("`{sql}` failed: {e:?}")),
+        );
+        assert!(rows.is_empty(), "`{sql}` must return 0 rows");
+        assert_eq!(r.last_stmt().engine, Engine::New, "`{sql}`");
+    }
+
+    // 3. The 4 Go-runtime-only local profile tables return Go's "cannot retrieve <name> profile" error (R11).
+    for (tbl, expected) in [
+        ("tidb_profile_mutex", "cannot retrieve mutex profile"),
+        ("tidb_profile_allocs", "cannot retrieve allocs profile"),
+        ("tidb_profile_block", "cannot retrieve block profile"),
+        (
+            "tidb_profile_goroutines",
+            "cannot retrieve goroutine profile",
+        ),
+    ] {
+        let sql = format!("SELECT * FROM performance_schema.{tbl}");
+        let err = block_on(r.query(&mut p, &sql)).unwrap_err();
+        assert!(
+            err.message.contains(expected),
+            "`{sql}` error `{}` did not contain `{expected}`",
+            err.message
+        );
+    }
 }
 
 #[test]
