@@ -3438,14 +3438,14 @@ fn ported_domain_only_with_the_new_stack_on() {
     assert!(NewStackMode::Strict.uses_ported_domain());
 }
 
-/// `EXPLAIN [ANALYZE] <SELECT>` routes to the new stack when the inner `SELECT` passes
-/// `ast_precheck`, while `EXPLAIN ANALYZE` of DML, `EXPLAIN FOR CONNECTION`, and `DESC <table>`
-/// stay off the new stack (`Reason::Kind`).
+/// `EXPLAIN [ANALYZE] <SELECT>`, `DESC <table>`, and `EXPLAIN FOR CONNECTION <id>` route to the
+/// new stack when the inner `SELECT` passes `ast_precheck`, while `EXPLAIN ANALYZE` of DML stays
+/// off the new stack (`Reason::Kind`).
 #[test]
 fn explain_routing_unlocks_select_and_keeps_dml_analyze_off() {
     for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
-        // EXPLAIN [ANALYZE] (and DESC <SELECT>) of a candidate SELECT, plus table DESC / EXPLAIN
-        // (`ExplainStmt` wrapping `ShowStmt`), route to the new stack.
+        // EXPLAIN [ANALYZE] (and DESC <SELECT>) of a candidate SELECT, table DESC / EXPLAIN
+        // (`ExplainStmt` wrapping `ShowStmt`), and EXPLAIN FOR CONNECTION route to the new stack.
         for sql in [
             format!("EXPLAIN {POINT}"),
             format!("EXPLAIN ANALYZE {POINT}"),
@@ -3458,6 +3458,7 @@ fn explain_routing_unlocks_select_and_keeps_dml_analyze_off() {
             "DESC sbtest1".to_owned(),
             "DESC sbtest1 id".to_owned(),
             "EXPLAIN sbtest1".to_owned(),
+            "EXPLAIN FOR CONNECTION 1".to_owned(),
         ] {
             let mut p = poc();
             let (mut r, script) = scripted(mode, &p);
@@ -3472,12 +3473,11 @@ fn explain_routing_unlocks_select_and_keeps_dml_analyze_off() {
             );
         }
 
-        // EXPLAIN ANALYZE of DML and EXPLAIN FOR CONNECTION stay off the new stack.
+        // EXPLAIN ANALYZE of DML stays off the new stack.
         for sql in [
             "EXPLAIN ANALYZE UPDATE sbtest1 SET k = k + 1 WHERE id = 1".to_owned(),
             "EXPLAIN ANALYZE DELETE FROM sbtest1 WHERE id = 1".to_owned(),
             "EXPLAIN ANALYZE INSERT INTO sbtest1 (id) VALUES (1)".to_owned(),
-            "EXPLAIN FOR CONNECTION 1".to_owned(),
         ] {
             let mut p = poc();
             let (mut r, script) = scripted(mode, &p);

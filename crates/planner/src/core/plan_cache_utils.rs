@@ -1315,7 +1315,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
             return Err(blocked("D09.17", "preparing non-hypothetical DDL"));
         }
         // Unported statements: primarily DML/DDL write-path statements, plus a small set of
-        // unported non-DML statements (e.g. DO, SHOW PROFILE). Temporary stub until those
+        // unported non-DML statements (e.g. SHOW PROFILE). Temporary stub until those
         // statements enter the Rust AST.
         Stmt::Unported(_) => return Err(blocked("D09.15", "preparing unported statements")),
     }
