@@ -287,7 +287,8 @@ async fn tcp_server_honors_set_global_max_connections_over_nonzero_startup_confi
         Arc::clone(&mgr),
         None,
         Arc::new(AtomicBool::new(true)),
-    );
+    )
+    .unwrap();
     srv.set_allow_ephemeral_port(true);
     let mut ready = srv.ready_receiver();
     let srv_run = Arc::clone(&srv);

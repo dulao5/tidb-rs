@@ -654,6 +654,9 @@ fn is_all_removed_config_items(items: &[String]) -> bool {
         .all(|item| removedConfig.contains(&item.as_str()))
 }
 
+/// Error message returned when `security.enable-sem = true` is configured (`#1499`).
+pub const ERR_ENABLE_SEM_UNSUPPORTED: &str = "security.enable-sem = true is not supported by tidb-rs yet; refusing to start without Security Enhanced Mode enforcement. Please set security.enable-sem = false";
+
 /// The outcome of [`initialize_config`] where Go calls `os.Exit` (the caller exits).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InitializeExit {
@@ -761,9 +764,7 @@ pub fn initialize_config(
         return Err(InitializeExit::Exit(1));
     }
     if cfg.security.enable_sem {
-        pre_logger_eprintln(
-            "invalid config: security.enable-sem = true is not supported by tidb-rs yet; refusing to start without Security Enhanced Mode enforcement",
-        );
+        pre_logger_eprintln(&format!("invalid config: {ERR_ENABLE_SEM_UNSUPPORTED}"));
         return Err(InitializeExit::Exit(1));
     }
     if config_check {

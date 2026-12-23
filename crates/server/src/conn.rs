@@ -5110,7 +5110,8 @@ mod tests {
             crate::session_mgr::ServerSessionManager::new_standalone(),
             None,
             Arc::new(AtomicBool::new(true)),
-        );
+        )
+        .unwrap();
         let (lim, tok) = srv.get_token_with_limiter().await;
 
         let (server_io, mut client_io) = tokio::io::duplex(8192);

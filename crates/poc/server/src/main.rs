@@ -1362,7 +1362,8 @@ fn main() {
                 std::sync::Arc::clone(&session_mgr),
                 srv_tls,
                 std::sync::Arc::clone(&server_ready),
-            );
+            )
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
             tidb_server.set_port(effective_port);
             if let Some((shadow_cfg, shadow_handler)) = shadow_setup {
                 tidb_server.set_shadow_exec_config(shadow_cfg);
