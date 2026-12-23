@@ -732,7 +732,6 @@ impl Executor for TableScanExec {
     // go: TableScanExec.Open L1
     async fn open(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
         self.virtual_table_chunk_list = None;
-        self.virtual_table_chunk_idx = 0;
         Ok(())
     }
 

@@ -753,12 +753,11 @@ mod tests {
             collect_i64(&mut scan, &exec_ctx).await,
             vec![10, 20, 30, 40, 50]
         );
-        // Re-opening resets cached chunk list and yields all rows again.
+        // Matching Go TiDB v8.5.8 TableScanExec.Open: Open clears virtualTableChunkList
+        // without resetting virtualTableChunkIdx, so re-opening after draining yields 0 rows.
         exec::open(&exec_ctx, &mut scan).await.unwrap();
-        assert_eq!(
-            collect_i64(&mut scan, &exec_ctx).await,
-            vec![10, 20, 30, 40, 50]
-        );
+        assert!(scan.virtual_table_chunk_list.is_none());
+        assert_eq!(collect_i64(&mut scan, &exec_ctx).await, Vec::<i64>::new());
         exec::close(&mut scan).await.unwrap();
     }
 }
