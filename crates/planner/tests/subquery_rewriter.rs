@@ -557,3 +557,119 @@ fn correlated_aggregates_having_order_by_and_on_clause_rejection() {
         "only the inner derived table's LIMIT 10 should exist (no extra Limit 1 from EXISTS)"
     );
 }
+
+/// D09.6 close-out: `EXPLAIN` with `tidb_opt_enable_non_eval_scalar_subquery = ON` creates
+/// `Expr::ScalarSubQuery` (`ScalarQueryCol#N`) and registers `ScalarSubqueryEvalCtx` without
+/// invoking `EvalSubqueryFirstRow`, rendering `ScalarSubquery_M` (`Output: ScalarQueryCol#N`)
+/// in both row and `tidb_json` EXPLAIN formats.
+#[test]
+fn d096_explain_non_evaled_scalar_and_exists_subquery_renders_scalar_subquery_tree() {
+    fn explain_rows(sql: &str) -> Vec<Vec<String>> {
+        let out =
+            parse(sql, &ParseOptions::default()).unwrap_or_else(|e| panic!("parse {sql}: {e}"));
+        let mut stmt = out.stmts.into_iter().next().unwrap();
+        let is_arc = tables() as Arc<dyn InfoSchemaLookup>;
+        let is = InfoSchemaHandle(Arc::clone(&is_arc));
+        let mut vars = new_vars();
+        vars.explain_non_evaled_sub_query = true;
+        vars.stmt_ctx_mut().in_explain_stmt = true;
+        let resolve_ctx = {
+            let mut node = new_node_w(&mut stmt);
+            let (_, res) = preprocess(
+                &mut vars,
+                &mut node,
+                vec![with_preprocessor_return(PreprocessorReturn {
+                    info_schema: Some(is.clone()),
+                    ..Default::default()
+                })],
+            );
+            res.unwrap_or_else(|e| panic!("preprocess {sql}: {}", err_str(&e)));
+            node.get_resolve_context()
+        };
+        let mut pb = new_plan_builder(&[]);
+        pb.init(&mut vars, Some(is), None);
+        pb.raw_sql = sql.as_bytes();
+        pb.resolve_ctx = Some(resolve_ctx);
+        let mut ctx = PlanCtx::new(&mut vars, new_expr_ctx());
+        ctx.client = Some(Arc::new(MockClient));
+        ctx.has_dirty_content = Some(Arc::new(|_| false));
+        // Deliberately leave `eval_subquery_first_row = None` to prove EXPLAIN never evaluates.
+        ctx.eval_subquery_first_row = None;
+        let tidb_parser::ast::Stmt::Explain(mut explain_stmt) = stmt else {
+            panic!("expected ExplainStmt for {sql}");
+        };
+        let mut explain = pb
+            .build_explain(&mut ctx, &mut explain_stmt, is_arc.as_ref())
+            .unwrap_or_else(|e| panic!("build_explain `{sql}` failed: {}", err_str(&e)));
+        explain.prepare_schema().unwrap();
+        explain
+            .render_result(&ctx)
+            .unwrap_or_else(|e| panic!("render_result `{sql}` failed: {}", err_str(&e)))
+    }
+
+    // 1. Scalar subquery (single column) in row format.
+    let rows = explain_rows("EXPLAIN SELECT (SELECT 1) FROM t1");
+    let joined: String = rows
+        .iter()
+        .map(|r| r.join(" | "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("ScalarQueryCol#"),
+        "main plan must reference ScalarQueryCol#N:\n{joined}"
+    );
+    assert!(
+        rows.iter().any(|r| r[0].starts_with("ScalarSubQuery_")
+            && r.last().unwrap().starts_with("Output: ScalarQueryCol#")),
+        "EXPLAIN must render ScalarSubQuery_M with Output: ScalarQueryCol#N:\n{joined}"
+    );
+
+    // 2. Multi-column scalar subquery (RowFunc of ScalarSubQueryExprs).
+    let rows = explain_rows("EXPLAIN SELECT (SELECT 1, 2) = (1, 2) FROM t1");
+    let joined: String = rows
+        .iter()
+        .map(|r| r.join(" | "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rows.iter().any(|r| {
+            r[0].starts_with("ScalarSubQuery_")
+                && r.last().unwrap().contains("Output: ScalarQueryCol#")
+                && r.last().unwrap().contains(",ScalarQueryCol#")
+        }),
+        "multi-column scalar subquery must list both ScalarQueryCol outputs:\n{joined}"
+    );
+
+    // 3. Uncorrelated EXISTS and NOT EXISTS (both table-backed and table-less).
+    for sql in [
+        "EXPLAIN SELECT EXISTS (SELECT 1 FROM t2) FROM t1",
+        "EXPLAIN SELECT NOT EXISTS (SELECT 1 FROM t2) FROM t1",
+        "EXPLAIN SELECT EXISTS (SELECT 1) FROM t1",
+        "EXPLAIN SELECT NOT EXISTS (SELECT 1) FROM t1",
+    ] {
+        let rows = explain_rows(sql);
+        let joined: String = rows
+            .iter()
+            .map(|r| r.join(" | "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("ScalarQueryCol#"),
+            "{sql}: expected ScalarQueryCol#N:\n{joined}"
+        );
+        assert!(
+            rows.iter().any(|r| r[0].starts_with("ScalarSubQuery_")
+                && r.last().unwrap().starts_with("Output: ScalarQueryCol#")),
+            "{sql}: expected ScalarSubQuery_M:\n{joined}"
+        );
+    }
+
+    // 4. `FORMAT = 'tidb_json'` includes the `ScalarSubQuery_M` root node in the JSON array.
+    let json_rows = explain_rows("EXPLAIN FORMAT = 'tidb_json' SELECT (SELECT 1) FROM t1");
+    assert_eq!(json_rows.len(), 1);
+    let json_text = &json_rows[0][0];
+    assert!(
+        json_text.contains("ScalarSubQuery_") && json_text.contains("Output: ScalarQueryCol#"),
+        "tidb_json EXPLAIN must include ScalarSubQuery_M and Output:\n{json_text}"
+    );
+}

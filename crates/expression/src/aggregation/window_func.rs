@@ -155,6 +155,7 @@ pub fn new_window_func_desc(
                     Expr::CorrelatedColumn(c) => c.column.ret_type = shared,
                     Expr::ScalarFunction(f) => f.function.tp = shared,
                     Expr::Constant(c) => c.ret_type = (*shared).clone(),
+                    Expr::ScalarSubQuery(s) => s.constant.ret_type = (*shared).clone(),
                 }
             }
         }

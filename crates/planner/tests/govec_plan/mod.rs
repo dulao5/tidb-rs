@@ -741,6 +741,9 @@ pub fn light(ctx: &PlanCtx<'_>, e: &Expr) -> Value {
             gs(c.orig_name.as_bytes())
         ]),
         Expr::CorrelatedColumn(c) => json!(["r", c.column.unique_id, ft_out(&c.column.ret_type)]),
+        Expr::ScalarSubQuery(s) => {
+            json!(["sq", s.scalar_subquery_col_id, ft_out(&s.constant.ret_type)])
+        }
         Expr::Constant(k) => {
             let ectx = ctx.eval_ctx();
             json!([
