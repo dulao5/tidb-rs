@@ -805,6 +805,8 @@ impl<'a> PdHttpHelperClient<'a> {
         }
         // Mirror Go `infosync.pdResponseHandler` (`pkg/domain/infosync/info.go:573-575`):
         // `return ErrHTTPServiceError.FastGen("%s", bodyBytes)` (error 8243, raw untrimmed body).
+        // Note: Go `%s` on `[]byte` preserves invalid UTF-8 bytes verbatim; PD HTTP responses are
+        // JSON/text in practice, so `from_utf8_lossy` is exact for real PD error bodies.
         let body = String::from_utf8_lossy(&resp.body).into_owned();
         Err(tidb_base::dbterror::ClassDomain
             .new_std(tidb_base::errno::ErrHTTPServiceError)
