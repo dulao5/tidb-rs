@@ -15199,19 +15199,49 @@ async fn d053_c1_set_global_instance_scope_and_privileges() {
         4324
     );
 
-    // 6. Non-instance SET GLOBAL remains refused as `blocked-by:X`.
+    // 6. Non-instance SET GLOBAL and excluded ScopeInstance vars remain refused as `blocked-by:X`,
+    // while read-only ScopeInstance returns 1238 and unknown global sysvar returns Go's 1193.
+    for sql in [
+        "SET GLOBAL max_allowed_packet = 67108864",
+        "SET GLOBAL tidb_enable_ddl = OFF",
+        "SET GLOBAL tidb_service_scope = 'background'",
+    ] {
+        let err = s
+            .execute_stmt(parse(sql), sql)
+            .await
+            .err()
+            .expect("non-instance / excluded SET GLOBAL must fail");
+        assert_eq!(
+            tidb_base::blocked::blocked_by(&err),
+            Some("X"),
+            "{sql} must remain blocked-by:X, got {err}"
+        );
+    }
     let err = s
         .execute_stmt(
-            parse("SET GLOBAL max_allowed_packet = 67108864"),
-            "SET GLOBAL max_allowed_packet = 67108864",
+            parse("SET GLOBAL tidb_config = 'x'"),
+            "SET GLOBAL tidb_config = 'x'",
         )
         .await
         .err()
-        .expect("non-instance SET GLOBAL must fail");
+        .expect("read-only ScopeInstance var must fail with 1238");
     assert_eq!(
-        tidb_base::blocked::blocked_by(&err),
-        Some("X"),
-        "non-instance SET GLOBAL must remain blocked-by:X, got {err}"
+        err.code(),
+        1238,
+        "expected 1238 for read-only ScopeInstance, got {err}"
+    );
+    let err = s
+        .execute_stmt(
+            parse("SET GLOBAL no_such_d053_sysvar = 1"),
+            "SET GLOBAL no_such_d053_sysvar = 1",
+        )
+        .await
+        .err()
+        .expect("unknown SET GLOBAL var must fail with 1193");
+    assert_eq!(
+        err.code(),
+        1193,
+        "expected 1193 for unknown SET GLOBAL var, got {err}"
     );
 }
 

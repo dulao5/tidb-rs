@@ -9921,14 +9921,14 @@ mod kill_and_guard_tests {
                     "{mode:?}: read back DEFAULT"
                 );
 
-                // Legacy instance scope (without GLOBAL): succeeds with ErrInstanceScope warning and
-                // must not mark the router session diverged.
+                // Legacy instance scope (without GLOBAL): succeeds on the new stack with
+                // ErrInstanceScope warning (8142) and must not mark the router session diverged.
                 router
                     .query(&mut poc, "SET tidb_slow_log_threshold = 0")
                     .await
                     .unwrap();
                 assert_eq!(
-                    poc.last_warnings.len(),
+                    router.last_stmt().warning_count,
                     1,
                     "{mode:?}: expected ErrInstanceScope warning"
                 );

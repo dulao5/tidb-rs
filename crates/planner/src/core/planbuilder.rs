@@ -476,17 +476,50 @@ pub fn collect_kill_visit_info(
     visit_info
 }
 
+/// Whether a writable `ScopeInstance` system variable is allowed to run in-process via
+/// `SET GLOBAL` (or legacy non-`GLOBAL` when `tidb_enable_legacy_instance_scope` is ON) on the
+/// read-only node (#890, Constitution Art. 5):
+/// - Included (11): writable `ScopeInstance` variables whose `set_global` hook is ported AND
+///   whose updated process-global state is actively consumed by `tidb-rs`.
+/// - Excluded / stays `X` (`1235`) (6): `tidb_service_scope` (writes disttask cluster metadata
+///   via `taskMgr.InitMetaSession`), `tidb_rc_read_check_ts` (fenced in `FENCED_SYSVARS`,
+///   `N11 D11`), and `tidb_pprof_sql_cpu` / `ddl_slow_threshold` / `tidb_enable_ddl` /
+///   `tidb_enable_stats_owner` (subsystems not ported on the read-only node; accepting would
+///   silently no-op).
+// glue: ScopeInstance allowlist for read-only SET GLOBAL (#890, Constitution Art. 5)
+pub fn is_supported_instance_scope_set(sv: &tidb_sessionctx::variable::SysVar) -> bool {
+    sv.has_instance_scope()
+        && !sv.read_only
+        && sv.set_global.is_some()
+        && matches!(
+            sv.name,
+            "tidb_log_file_max_days"
+                | "tidb_general_log"
+                | "tidb_slow_log_threshold"
+                | "tidb_record_plan_in_slow_log"
+                | "tidb_enable_slow_log"
+                | "tidb_check_mb4_value_in_utf8"
+                | "tidb_force_priority"
+                | "tidb_expensive_query_time_threshold"
+                | "tidb_expensive_txn_time_threshold"
+                | "tidb_enable_collect_execution_info"
+                | "max_connections"
+        )
+}
+
 /// The `SET` assignments the new stack does not run yet (system-variable SET, D12.12 spec
 /// `specs/D12.12-set` §3.1; D05.3 close-out spec §2.1(3)), shared by `PlanBuilder::build_set`
 /// and the router's precheck:
 /// - non-instance `SET GLOBAL` (`X`, owner #58: Go persists it to `mysql.global_variables`,
-///   `session.SetGlobalSysVar` `session.go:1352`); `HasInstanceScope()` variables run their
-///   local `SetGlobal` hook without persisting to storage and are allowed on the read-only node;
+///   `session.SetGlobalSysVar` `session.go:1352`) and the 6 excluded `ScopeInstance` variables
+///   (see [`is_supported_instance_scope_set`]); the 11 live `ScopeInstance` variables and
+///   read-only `ScopeInstance` variables (which return Go's 1238), as well as unknown/removed
+///   variables (1193 / ignored), run on the new stack;
 /// - the stale-read variables (`D05.4`: `tidb_snapshot`, `tx_read_ts`, `tidb_read_staleness`,
 ///   `tidb_enable_external_ts_read`), which the stale-read slices (D05.4 SR4–SR6) own.
 ///
 /// Returns `Some((block, reason))` when refused, or `None` when the assignment is built.
-// glue: boundary of system-variable SET (non-instance GLOBAL write X, stale-read variables D05.4)
+// glue: boundary of system-variable SET (non-instance / excluded GLOBAL write X, stale-read variables D05.4)
 pub fn set_stmt_unported(
     var: &tidb_parser::ast::VariableAssignment,
 ) -> Option<(&'static str, &'static str)> {
@@ -498,11 +531,20 @@ pub fn set_stmt_unported(
         return None;
     }
     let sys_var = tidb_sessionctx::variable::get_sys_var(&var.name);
-    if var.is_global && !sys_var.as_deref().is_some_and(|sv| sv.has_instance_scope()) {
-        return Some((
-            "X",
-            "SET GLOBAL (non-instance global variable write to mysql.global_variables)",
-        ));
+    if let Some(sv) = sys_var.as_deref() {
+        if sv.has_instance_scope() {
+            if !sv.read_only && !is_supported_instance_scope_set(sv) {
+                return Some((
+                    "X",
+                    "SET GLOBAL (unsupported/fenced instance-scope variable)",
+                ));
+            }
+        } else if var.is_global {
+            return Some((
+                "X",
+                "SET GLOBAL (non-instance global variable write to mysql.global_variables)",
+            ));
+        }
     }
     if sys_var.as_deref().is_some_and(|sv| {
         [

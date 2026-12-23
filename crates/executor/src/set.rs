@@ -190,7 +190,10 @@ impl SetExecutor {
         }
 
         if is_global {
-            if !sys_var.has_instance_scope() {
+            if !sys_var.has_instance_scope()
+                || (!sys_var.read_only
+                    && !tidb_planner::core::planbuilder::is_supported_instance_scope_set(&sys_var))
+            {
                 return Err(refused_by_planner("SET GLOBAL"));
             }
             let val_str = self.get_var_value(sctx, v, Some(&sys_var)).await?;
