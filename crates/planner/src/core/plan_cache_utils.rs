@@ -1304,7 +1304,8 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         | Stmt::DropBinding(_)
         | Stmt::SetBinding(_)
         | Stmt::Kill(_)
-        | Stmt::SetSessionStates(_) => {}
+        | Stmt::SetSessionStates(_)
+        | Stmt::SetResourceGroup(_) => {}
         Stmt::CreateIndex(c) if c.is_hypo() => {}
         Stmt::DropIndex(d) if d.is_hypo => {}
         Stmt::CreateIndex(_) | Stmt::DropIndex(_) => {
@@ -1442,7 +1443,12 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         })
     } else {
         match &*prepared.stmt {
-            Stmt::Begin(_) | Stmt::Commit(_) | Stmt::Rollback(_) | Stmt::Kill(_) | Stmt::Use(_) => {
+            Stmt::Begin(_)
+            | Stmt::Commit(_)
+            | Stmt::Rollback(_)
+            | Stmt::Kill(_)
+            | Stmt::Use(_)
+            | Stmt::SetResourceGroup(_) => {
                 let simple = dest_builder.build_simple(ctx, &prepared.stmt)?;
                 Some(BuiltPlanInfo {
                     schema: simple.schema.clone(),

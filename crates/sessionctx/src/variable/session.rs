@@ -1032,7 +1032,7 @@ impl SessionVars {
 /// `tidb_top_sql_sample_rate`). `tidb_enable_top_sql` is intentionally excluded because Go
 /// `sysvar.go:1056` has no `SetGlobal` hook for it: `TopSQLEnable` is controlled solely by
 /// `DefaultDataSinkRegisterer` (`datasink.go:88/104`) as subscribers register/deregister.
-pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 34] = [
+pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 35] = [
     super::names::TiDBServerMemoryLimit,
     super::names::TiDBServerMemoryLimitSessMinSize,
     "tidb_mem_oom_action",
@@ -1068,6 +1068,8 @@ pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 34] = [
     "performance_schema_session_connect_attrs_size",
     "tidb_enable_local_txn",
     "tidb_redact_log",
+    // Resource control strict mode (pure atomic, D15.2 S1).
+    "tidb_resource_control_strict_mode",
 ];
 
 pub(super) struct DefaultOnlyGlobalAccessor;
@@ -1118,6 +1120,22 @@ pub fn sync_readonly_memory_globals(lookup: impl Fn(&str) -> Option<String>) {
         if let Err(err) = sv.set_global_from_hook(&mut scratch, &val, false) {
             let msg = format!("load global variable {} error", sv.name);
             tidb_base::log_error!(msg.as_str(), "error" => &err);
+        }
+    }
+    // `tidb_enable_resource_control` (Go sysvar.go:L3112): sync the atomic directly and invoke
+    // `SetGlobalResourceControl` only when registered (avoiding a nil-callback panic in unit
+    // tests or before Domain registers its hook, while preserving Go's `sg_tidb_enable_resource_control`
+    // hook parity for govec).
+    if let Some(sv) = get_sys_var("tidb_enable_resource_control") {
+        let raw = lookup(sv.name).unwrap_or_else(|| sv.value.clone());
+        let val = sv.validate_with_relaxed_validation(&mut scratch, &raw, ScopeGlobal);
+        let next = super::varsutil::tidb_opt_on(&val);
+        let prev =
+            super::tidb_vars::EnableResourceControl.swap(next, std::sync::atomic::Ordering::SeqCst);
+        if prev != next
+            && let Some(cb) = super::hook_state::SetGlobalResourceControl.read().clone()
+        {
+            cb(next);
         }
     }
 }
@@ -1451,5 +1469,46 @@ pub(super) mod readonly_global_sync_tests {
             tidb_vars::EnableInstancePlanCache.load(Ordering::SeqCst),
             "cluster tidb_enable_instance_plan_cache=OFF must not disable tidb-rs's plan cache"
         );
+    }
+
+    #[test]
+    fn sync_readonly_memory_globals_syncs_resource_control_atomics() {
+        use super::super::tidb_vars;
+
+        let _lock = SYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = GlobalsRestore::capture();
+        struct RcRestore(bool, bool);
+        impl Drop for RcRestore {
+            fn drop(&mut self) {
+                tidb_vars::EnableResourceControl.store(self.0, Ordering::SeqCst);
+                tidb_vars::EnableResourceControlStrictMode.store(self.1, Ordering::SeqCst);
+            }
+        }
+        let _rc_restore = RcRestore(
+            tidb_vars::EnableResourceControl.load(Ordering::SeqCst),
+            tidb_vars::EnableResourceControlStrictMode.load(Ordering::SeqCst),
+        );
+
+        // Default sync enables both variables (Go v8.5.8 default ON) without panicking when
+        // SetGlobalResourceControl callback is unset.
+        sync_readonly_memory_globals(|_| None);
+        assert!(tidb_vars::EnableResourceControl.load(Ordering::SeqCst));
+        assert!(tidb_vars::EnableResourceControlStrictMode.load(Ordering::SeqCst));
+
+        sync_readonly_memory_globals(|name| match name {
+            "tidb_enable_resource_control" => Some("OFF".to_owned()),
+            "tidb_resource_control_strict_mode" => Some("OFF".to_owned()),
+            _ => None,
+        });
+        assert!(!tidb_vars::EnableResourceControl.load(Ordering::SeqCst));
+        assert!(!tidb_vars::EnableResourceControlStrictMode.load(Ordering::SeqCst));
+
+        sync_readonly_memory_globals(|name| match name {
+            "tidb_enable_resource_control" => Some("ON".to_owned()),
+            "tidb_resource_control_strict_mode" => Some("ON".to_owned()),
+            _ => None,
+        });
+        assert!(tidb_vars::EnableResourceControl.load(Ordering::SeqCst));
+        assert!(tidb_vars::EnableResourceControlStrictMode.load(Ordering::SeqCst));
     }
 }

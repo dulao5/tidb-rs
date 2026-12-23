@@ -103,6 +103,7 @@ pub fn stmt_kind(node: &ast::Stmt) -> &'static str {
         ast::Stmt::Use(_) => "Use",
         ast::Stmt::Set(_) => "Set",
         ast::Stmt::SetSessionStates(_) => "SetSessionStates",
+        ast::Stmt::SetResourceGroup(_) => "SetResourceGroup",
         ast::Stmt::Show(_) => "Show",
         ast::Stmt::Prepare(_) => "Prepare",
         ast::Stmt::Execute(_) => "Execute",

@@ -28,7 +28,7 @@ use std::sync::{Arc, LazyLock};
 use parking_lot::Mutex;
 use tidb_base::Error;
 use tidb_base::gostd::time::{self as gotime, Duration};
-use tidb_execdetails::clientgo::ExecDetails as TiKVExecDetails;
+use tidb_execdetails::clientgo::{ExecDetails as TiKVExecDetails, RUDetails};
 use tidb_execdetails::execdetails::{CopTasksSummary, ExecDetails, StmtExecDetails};
 use tidb_execdetails::ppcpuusage::CPUUsages;
 use tidb_sessionctx::kvcache::{Key, SimpleLRUCache, new_simple_lru_cache};
@@ -260,6 +260,8 @@ pub(crate) struct ElementInner {
     pub(crate) storage_kv: bool,
     /// query read from TiFlash
     pub(crate) storage_mpp: bool,
+    /// Request-unit summary (`StmtRUSummary`).
+    pub(crate) ru_summary: StmtRUSummary,
 }
 
 /// stmtSummaryByDigestElement is the summary for each type of statements in current interval.
@@ -308,6 +310,7 @@ pub struct StmtExecInfo<'a> {
     pub cpu_usages: CPUUsages,
     pub prepared: bool,
     pub resource_group_name: String,
+    pub ru_details: Option<RUDetails>,
 
     pub plan_cache_unqualified: String,
 
@@ -1025,7 +1028,7 @@ impl StmtSummaryByDigestElement {
             i64::try_from(sei.cpu_usages.tidb_cpu_time.as_nanos()).unwrap_or(i64::MAX);
         e.sum_tikv_cpu +=
             i64::try_from(sei.cpu_usages.tikv_cpu_time.as_nanos()).unwrap_or(i64::MAX);
-        // The request-unit summary (sei.RUDetail): not collected (N10).
+        e.ru_summary.add(sei.ru_details.as_ref());
 
         e.storage_kv = sei.stmt_ctx.is_tikv.load(Ordering::SeqCst);
         e.storage_mpp = sei.stmt_ctx.is_tiflash.load(Ordering::SeqCst);
@@ -1081,6 +1084,69 @@ pub fn avg_float(sum: i64, count: i64) -> f64 {
         return sum as f64 / count as f64;
     }
     0.0
+}
+
+// go: avgSumFloat L1
+pub fn avg_sum_float(sum: f64, count: i64) -> f64 {
+    if count > 0 {
+        return sum / count as f64;
+    }
+    0.0
+}
+
+/// `StmtRUSummary` is the request-units summary for each type of statements
+/// (`pkg/util/stmtsummary/statement_summary.go:1014-1058`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StmtRUSummary {
+    pub sum_rru: f64,
+    pub sum_wru: f64,
+    pub sum_ru_wait_duration: Duration,
+    pub max_rru: f64,
+    pub max_wru: f64,
+    pub max_ru_wait_duration: Duration,
+}
+
+impl StmtRUSummary {
+    /// Adds a new sample value to the RU summary record.
+    // go: StmtRUSummary.Add L1
+    pub fn add(&mut self, info: Option<&RUDetails>) {
+        if let Some(info) = info {
+            let rru = info.rru();
+            self.sum_rru += rru;
+            if self.max_rru < rru {
+                self.max_rru = rru;
+            }
+            let wru = info.wru();
+            self.sum_wru += wru;
+            if self.max_wru < wru {
+                self.max_wru = wru;
+            }
+            let ru_wait_dur = info.ru_wait_duration();
+            self.sum_ru_wait_duration = self.sum_ru_wait_duration.wrapping_add(ru_wait_dur);
+            if self.max_ru_wait_duration < ru_wait_dur {
+                self.max_ru_wait_duration = ru_wait_dur;
+            }
+        }
+    }
+
+    /// Merges the value of 2 RU summary records.
+    // go: StmtRUSummary.Merge L1
+    pub fn merge(&mut self, other: &StmtRUSummary) {
+        self.sum_rru += other.sum_rru;
+        self.sum_wru += other.sum_wru;
+        self.sum_ru_wait_duration = self
+            .sum_ru_wait_duration
+            .wrapping_add(other.sum_ru_wait_duration);
+        if self.max_rru < other.max_rru {
+            self.max_rru = other.max_rru;
+        }
+        if self.max_wru < other.max_wru {
+            self.max_wru = other.max_wru;
+        }
+        if self.max_ru_wait_duration < other.max_ru_wait_duration {
+            self.max_ru_wait_duration = other.max_ru_wait_duration;
+        }
+    }
 }
 
 #[cfg(test)]

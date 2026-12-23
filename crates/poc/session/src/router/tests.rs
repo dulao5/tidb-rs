@@ -67,6 +67,8 @@ struct FakePoc {
     warnings: Vec<tidb_base::contextutil::SQLWarn>,
     /// Optional error returned by `FakePoc::run` / `FakePoc::execute` for `SELECT` statements.
     select_err: Option<SqlError>,
+    /// Resource group synced back from the new stack after `SET RESOURCE GROUP`.
+    resource_group_name: String,
 }
 
 fn col(name: &str) -> ColumnDef {
@@ -121,6 +123,9 @@ impl PocEngine for FakePoc {
         if collation_database.is_some() {
             self.values.collation_database = collation_database;
         }
+    }
+    fn set_resource_group_from_new(&mut self, name: String) {
+        self.resource_group_name = name;
     }
     fn set_session_values_from_new(&mut self, changed: &[(String, String)]) -> Vec<String> {
         // Like the PoC: the connection charset and collation follow the new session; a
@@ -10157,4 +10162,95 @@ fn d065_s2_show_variables_honors_global_enable_noop_variables_off() {
         "expected 1 row when tidb_enable_noop_variables=ON, got: {on_rows:?}"
     );
     assert_eq!(on_rows[0][0].as_deref(), Some("query_cache_type"));
+}
+
+#[test]
+fn set_resource_group_syncs_back_to_poc() {
+    use tidb_model::{ResourceGroupInfo, ResourceGroupSettings, StatePublic};
+    use tidb_parser::model::CIStr;
+
+    let make_rg = |id: i64, name: &str| ResourceGroupInfo {
+        id,
+        name: CIStr::new(name),
+        resource_group_settings: Some(Box::new(ResourceGroupSettings {
+            ru_rate: 1000,
+            priority: tidb_parser::model::MediumPriorityValue,
+            ..Default::default()
+        })),
+        state: StatePublic,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    p.resource_group_name = "default".to_owned();
+    let mut r = real(NewStackMode::Fallback, &p);
+    {
+        let sess = r.new_stack_mut().session_mut();
+        let db_test = tidb_model::DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..Default::default()
+        };
+        let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        rt.block_on(b.init_with_db_infos(
+            vec![db_test],
+            vec![],
+            vec![make_rg(1, "default"), make_rg(2, "rg1"), make_rg(3, "rg2")],
+            1,
+        ))
+        .unwrap();
+        let is = Arc::new(rt.block_on(b.build(1)));
+        sess.set_domain_info_schema(is);
+    }
+
+    // 1. Direct SET RESOURCE GROUP rg1.
+    rt.block_on(r.query(&mut p, "SET RESOURCE GROUP rg1"))
+        .unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert_eq!(p.resource_group_name, "rg1");
+
+    // Failed SET RESOURCE GROUP (8249) must leave PoC resource_group_name unchanged.
+    let err = rt
+        .block_on(r.query(&mut p, "SET RESOURCE GROUP missing_rg"))
+        .unwrap_err();
+    assert_eq!(err.code, 8249);
+    assert_eq!(p.resource_group_name, "rg1");
+
+    // 2. Text PREPARE / EXECUTE.
+    rt.block_on(r.query(&mut p, "PREPARE srg FROM 'SET RESOURCE GROUP rg2'"))
+        .unwrap();
+    rt.block_on(r.query(&mut p, "EXECUTE srg")).unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert_eq!(p.resource_group_name, "rg2");
+
+    // 3. Binary COM_STMT_PREPARE / COM_STMT_EXECUTE.
+    rt.block_on(r.prepare(&mut p, 1, "SET RESOURCE GROUP default"))
+        .unwrap();
+    rt.block_on(r.execute(&mut p, 1, vec![])).unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert_eq!(p.resource_group_name, "default");
+
+    // 4. Streaming query & prepared execute paths.
+    let raw_sql = "SET RESOURCE GROUP rg1";
+    let q = tidb_server::driver::QueryStmt {
+        node: Box::new(parse(raw_sql)),
+        raw_sql: raw_sql.to_owned(),
+        orig_bytes: raw_sql.as_bytes().to_vec(),
+        client_enc: tidb_parser::gocharset::encoding::Encoding::UTF8,
+    };
+    let outcome =
+        rt.block_on(r.try_query_streaming(&mut p, q, None, Duration::ZERO, Duration::ZERO));
+    assert!(matches!(outcome, StreamingOutcome::Ok));
+    assert_eq!(p.resource_group_name, "rg1");
+
+    let exec_outcome = rt.block_on(r.try_execute_prepared_streaming(&mut p, 1, &[]));
+    assert!(matches!(exec_outcome, StreamingOutcome::Ok));
+    assert_eq!(p.resource_group_name, "default");
 }

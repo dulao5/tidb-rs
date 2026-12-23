@@ -3880,6 +3880,12 @@ impl router::PocEngine for PocState {
         }
     }
 
+    fn set_resource_group_from_new(&mut self, name: String) {
+        if let Ok(vars) = self.default_vars_mut() {
+            vars.set_resource_group_name(&name);
+        }
+    }
+
     // glue: the PoC side of the new-stack SET back-sync (specs/D12.12-set §3.3)
     fn set_session_values_from_new(&mut self, changed: &[(String, String)]) -> Vec<String> {
         let Ok(vars) = self.default_vars_mut() else {

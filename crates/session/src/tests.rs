@@ -14408,3 +14408,221 @@ async fn source_stmt_trace_info_propagates_across_point_get_batch_point_get_and_
         );
     }
 }
+
+#[tokio::test]
+async fn set_resource_group_and_hint_end_to_end() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use tidb_base::mysql::PrivilegeType;
+    use tidb_model::{ResourceGroupInfo, ResourceGroupSettings, StatePublic};
+    use tidb_parser::auth::UserIdentity;
+    use tidb_parser::model::CIStr;
+    use tidb_privilege::{
+        DynamicPrivRecord, Handle as PrivHandle, MySQLPrivilege, UserPrivileges, UserRecord,
+    };
+    use tidb_sessionctx::variable::tidb_vars::{
+        EnableResourceControl, EnableResourceControlStrictMode, RestrictedReadOnly,
+    };
+
+    struct GlobalRestore(bool, bool, bool);
+    impl Drop for GlobalRestore {
+        fn drop(&mut self) {
+            EnableResourceControl.store(self.0, SeqCst);
+            EnableResourceControlStrictMode.store(self.1, SeqCst);
+            RestrictedReadOnly.store(self.2, SeqCst);
+        }
+    }
+    let _guard = GlobalRestore(
+        EnableResourceControl.load(SeqCst),
+        EnableResourceControlStrictMode.load(SeqCst),
+        RestrictedReadOnly.load(SeqCst),
+    );
+    EnableResourceControl.store(true, SeqCst);
+    EnableResourceControlStrictMode.store(true, SeqCst);
+    RestrictedReadOnly.store(false, SeqCst);
+
+    let mut mp = MySQLPrivilege::new();
+    mp.add_user(UserRecord::new("%", "u_none", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "u_rg", PrivilegeType(0)));
+    mp.add_dynamic_priv(DynamicPrivRecord::new(
+        "u_rg",
+        "%",
+        "RESOURCE_GROUP_USER",
+        false,
+    ));
+    mp.sort_all();
+    let priv_handle = Arc::new(PrivHandle::new(mp));
+
+    let make_rg = |id: i64, name: &str| ResourceGroupInfo {
+        id,
+        name: CIStr::new(name),
+        resource_group_settings: Some(Box::new(ResourceGroupSettings {
+            ru_rate: 1000,
+            priority: tidb_parser::model::MediumPriorityValue,
+            ..Default::default()
+        })),
+        state: StatePublic,
+    };
+    let db_test = tidb_model::DBInfo {
+        id: 1,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+    b.init_with_db_infos(
+        vec![db_test],
+        vec![],
+        vec![make_rg(1, "default"), make_rg(2, "rg1"), make_rg(3, "rg2")],
+        1,
+    )
+    .await
+    .unwrap();
+    let is = Arc::new(b.build(1).await);
+
+    let store = MockStore::new(100);
+    let make_user_session = |user: &str| {
+        let mut s = session(&store);
+        s.set_domain_info_schema(Arc::clone(&is));
+        let pm = Arc::new(UserPrivileges::new(user, "%", Arc::clone(&priv_handle)));
+        s.set_privilege_manager(Some(pm));
+        s.vars_mut().current_db = "test".to_owned();
+        s.vars_mut().user = Some(UserIdentity {
+            username: user.to_owned(),
+            hostname: "127.0.0.1".to_owned(),
+            current_user: false,
+            auth_username: user.to_owned(),
+            auth_hostname: "%".to_owned(),
+            auth_plugin: String::new(),
+        });
+        s
+    };
+
+    let query_scalar = |s: &mut Session, sql: &str| {
+        let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .expect("record set");
+        let rows = drain_text(s, &mut rs);
+        block_on(rs.close(s)).unwrap();
+        rows[0][0].clone()
+    };
+
+    // 1. Strict mode ON: u_none gets 1227 on SET RESOURCE GROUP and warning 1227 on hint.
+    let mut s_none = make_user_session("u_none");
+    let err = s_none
+        .execute_stmt(parse("SET RESOURCE GROUP rg1"), "SET RESOURCE GROUP rg1")
+        .await
+        .err()
+        .expect("u_none must be denied SET RESOURCE GROUP under strict mode");
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&err).code,
+        tidb_base::errno::ErrSpecificAccessDenied
+    );
+    let _ = query_scalar(&mut s_none, "SELECT /*+ RESOURCE_GROUP(rg1) */ 1");
+    let warns = s_none.vars().stmt_ctx().get_warnings();
+    assert_eq!(warns.len(), 1, "expected 1227 warning, got {warns:?}");
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&warns[0].err).code,
+        tidb_base::errno::ErrSpecificAccessDenied
+    );
+    assert_eq!(s_none.vars().stmt_ctx().resource_group_name, "default");
+
+    // 2. u_rg (has RESOURCE_GROUP_USER): SET RESOURCE GROUP succeeds, case-folded, unknown -> 8249.
+    let mut s_rg = make_user_session("u_rg");
+    assert_eq!(
+        query_scalar(&mut s_rg, "SELECT CURRENT_RESOURCE_GROUP()"),
+        "default"
+    );
+
+    assert!(
+        s_rg.execute_stmt(parse("SET RESOURCE GROUP Rg1"), "SET RESOURCE GROUP Rg1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(s_rg.vars().resource_group_name, "rg1");
+    assert_eq!(
+        query_scalar(&mut s_rg, "SELECT CURRENT_RESOURCE_GROUP()"),
+        "rg1"
+    );
+
+    let err = s_rg
+        .execute_stmt(
+            parse("SET RESOURCE GROUP no_such_rg"),
+            "SET RESOURCE GROUP no_such_rg",
+        )
+        .await
+        .err()
+        .expect("unknown resource group must fail with 8249");
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&err).code,
+        tidb_base::errno::ErrResourceGroupNotExists
+    );
+    assert_eq!(s_rg.vars().resource_group_name, "rg1");
+
+    // 3. Valid RESOURCE_GROUP(rg2) hint overrides stmt_ctx only (does not mutate session group).
+    let val = query_scalar(
+        &mut s_rg,
+        "SELECT /*+ RESOURCE_GROUP(rg2) */ CURRENT_RESOURCE_GROUP()",
+    );
+    assert_eq!(val, "rg2");
+    assert_eq!(s_rg.vars().stmt_ctx().resource_group_name, "rg2");
+    assert!(s_rg.vars().stmt_ctx().get_warnings().is_empty());
+    assert_eq!(s_rg.vars().resource_group_name, "rg1");
+
+    // 4. Unknown RESOURCE_GROUP(no_such_rg) hint falls back stmt_ctx to session group with 0 SQL warnings.
+    let _ = query_scalar(&mut s_rg, "SELECT /*+ RESOURCE_GROUP(no_such_rg) */ 1");
+    assert_eq!(s_rg.vars().stmt_ctx().resource_group_name, "rg1");
+    assert!(s_rg.vars().stmt_ctx().get_warnings().is_empty());
+
+    // 5. PREPARE / EXECUTE of SET RESOURCE GROUP.
+    assert!(
+        s_rg.execute_stmt(
+            parse("PREPARE p_rg FROM 'SET RESOURCE GROUP rg2'"),
+            "PREPARE p_rg FROM 'SET RESOURCE GROUP rg2'",
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        s_rg.execute_stmt(parse("EXECUTE p_rg"), "EXECUTE p_rg")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(s_rg.vars().resource_group_name, "rg2");
+
+    // 6. EnableResourceControl = OFF: hint emits 8250 warning; SET RESOURCE GROUP still works.
+    EnableResourceControl.store(false, SeqCst);
+    let _ = query_scalar(&mut s_rg, "SELECT /*+ RESOURCE_GROUP(rg1) */ 1");
+    let warns = s_rg.vars().stmt_ctx().get_warnings();
+    assert_eq!(warns.len(), 1, "expected 8250 warning, got {warns:?}");
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&warns[0].err).code,
+        tidb_base::errno::ErrResourceGroupSupportDisabled
+    );
+    assert_eq!(s_rg.vars().stmt_ctx().resource_group_name, "rg2");
+
+    assert!(
+        s_rg.execute_stmt(
+            parse("SET RESOURCE GROUP default"),
+            "SET RESOURCE GROUP default",
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(s_rg.vars().resource_group_name, "default");
+
+    // 7. tidb_restricted_read_only = ON rejects SET RESOURCE GROUP with 1836.
+    RestrictedReadOnly.store(true, SeqCst);
+    let err = s_rg
+        .execute_stmt(parse("SET RESOURCE GROUP rg1"), "SET RESOURCE GROUP rg1")
+        .await
+        .err()
+        .expect("restricted read-only must reject SET RESOURCE GROUP with 1836");
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&err).code,
+        tidb_base::errno::ErrReadOnlyMode
+    );
+}

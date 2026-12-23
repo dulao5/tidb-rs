@@ -530,6 +530,7 @@ pub fn get_stmt_label(stmt_node: &Stmt) -> Option<&'static str> {
         Stmt::Trace(_) => "Trace",
         Stmt::SetOpr(_)
         | Stmt::SetSessionStates(_)
+        | Stmt::SetResourceGroup(_)
         | Stmt::Kill(_)
         | Stmt::Admin(_)
         | Stmt::SetBinding(_) => "other",
@@ -920,6 +921,8 @@ pub enum Stmt {
     Set(Box<SetStmt>),
     /// `SetSessionStatesStmt` (`SET SESSION_STATES '<json>'`).
     SetSessionStates(Box<SetSessionStatesStmt>),
+    /// `SetResourceGroupStmt` (`SET RESOURCE GROUP <name>`).
+    SetResourceGroup(Box<SetResourceGroupStmt>),
     Show(Box<ShowStmt>),
     /// `PrepareStmt` (`PREPARE <name> FROM '<sql>' | @var`).
     Prepare(Box<PrepareStmt>),
@@ -1295,6 +1298,13 @@ pub struct KillStmt {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SetSessionStatesStmt {
     pub session_states: String,
+}
+
+/// `ast.SetResourceGroupStmt` (`SET RESOURCE GROUP <name>`).
+// go: ast.SetResourceGroupStmt L1
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SetResourceGroupStmt {
+    pub name: CIStr,
 }
 
 /// `ast.BeginStmt`.
