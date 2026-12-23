@@ -1111,21 +1111,25 @@ mod tests {
                 ACTIVE_STATE.load(Ordering::SeqCst).is_null(),
                 "cycle {cycle}: ACTIVE_STATE must be null after drop"
             );
-            assert_eq!(
-                IN_FLIGHT_SIGNALS.load(Ordering::SeqCst),
-                0,
-                "cycle {cycle}: IN_FLIGHT_SIGNALS must be 0 after drop"
-            );
             assert!(
                 !SESSION_ACTIVE.load(Ordering::Acquire),
                 "cycle {cycle}: SESSION_ACTIVE must be false after drop"
             );
+            // Note: `IN_FLIGHT_SIGNALS` may transiently be non-zero right after `drop(session)`
+            // if a burner thread received a queued `SIGPROF` before `SIG_IGN` was installed and
+            // entered the handler only after `drop()` returned (where it sees `ACTIVE_STATE == null`
+            // and exits immediately — the exact window made safe by the R1 `SeqCst` handshake).
         }
 
         stop.store(true, Ordering::Relaxed);
         for w in workers {
             w.join().unwrap();
         }
+        assert_eq!(
+            IN_FLIGHT_SIGNALS.load(Ordering::SeqCst),
+            0,
+            "IN_FLIGHT_SIGNALS must return to 0 after all burner threads exit"
+        );
         clear_symbol_cache();
         drop(raw);
 
