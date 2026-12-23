@@ -4,7 +4,7 @@ area	stubs
 executor	39
 expression	1
 infoschema	7
-planner	84
+planner	82
 poc/session	2
 session	14
 sessionctx	1

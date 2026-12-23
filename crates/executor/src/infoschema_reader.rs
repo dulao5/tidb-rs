@@ -3678,6 +3678,18 @@ pub(crate) fn adjust_columns(
     rows
 }
 
+/// `extractStrCIStr` (`pkg/planner/core/memtable_infoschema_extractor.go:826-828`).
+// go: pkg/planner/core/memtable_infoschema_extractor.go extractStrCIStr L1
+fn extract_str_ci_str(str: &CIStr) -> &str {
+    str.o.as_str()
+}
+
+/// `extractStrTableInfo` (`pkg/planner/core/memtable_infoschema_extractor.go:830-832`).
+// go: pkg/planner/core/memtable_infoschema_extractor.go extractStrTableInfo L1
+fn extract_str_table_info(tbl_info: &Arc<TableInfo>) -> &str {
+    tbl_info.name.o.as_str()
+}
+
 /// Lists all schemas matching extracted predicates (`memtable_infoschema_extractor.go:117-127`).
 // go: InfoSchemaBaseExtractor.ListSchemas L1
 pub(crate) fn list_schemas(base: &InfoSchemaBaseExtractor, is: &InfoSchemaRef) -> Vec<CIStr> {
@@ -3685,7 +3697,7 @@ pub(crate) fn list_schemas(base: &InfoSchemaBaseExtractor, is: &InfoSchemaRef) -
     if unspecified {
         let mut ret = is.all_schema_names();
         ret.sort_by(|a, b| a.l.cmp(&b.l));
-        return base.filter_by_regexp(base.extractable_columns.schema, ret, |s| s.o.as_str());
+        return base.filter_by_regexp(base.extractable_columns.schema, ret, extract_str_ci_str);
     }
     extracted
 }
@@ -3709,7 +3721,7 @@ fn list_predicate_schemas(
         }
     }
     (
-        base.filter_by_regexp(schema_col, ret, |s| s.o.as_str()),
+        base.filter_by_regexp(schema_col, ret, extract_str_ci_str),
         false,
     )
 }
@@ -3732,7 +3744,7 @@ pub(crate) async fn list_schemas_and_tables(
         if !table_ids.is_empty() {
             let table_map = find_tables_by_id(is, &table_ids, &table_names).await?;
             let table_slice: Vec<Arc<TableInfo>> = table_map.into_values().collect();
-            let table_slice = base.filter_by_regexp(ec.table, table_slice, |t| t.name.o.as_str());
+            let table_slice = base.filter_by_regexp(ec.table, table_slice, extract_str_table_info);
             return Ok(find_schemas_for_tables(base, is, table_slice));
         }
     }
@@ -3741,12 +3753,12 @@ pub(crate) async fn list_schemas_and_tables(
         if !part_ids.is_empty() {
             let table_map = find_tables_by_part_id(is, &part_ids, &table_names).await?;
             let table_slice: Vec<Arc<TableInfo>> = table_map.into_values().collect();
-            let table_slice = base.filter_by_regexp(ec.table, table_slice, |t| t.name.o.as_str());
+            let table_slice = base.filter_by_regexp(ec.table, table_slice, extract_str_table_info);
             return Ok(find_schemas_for_tables(base, is, table_slice));
         }
     }
     if !table_names.is_empty() {
-        let table_names = base.filter_by_regexp(ec.table, table_names, |s| s.o.as_str());
+        let table_names = base.filter_by_regexp(ec.table, table_names, extract_str_ci_str);
         let schemas = list_schemas(base, is);
         return find_table_and_schema_by_name(is, &schemas, &table_names).await;
     }
@@ -3843,7 +3855,7 @@ async fn list_tables_for_each_schema(
         let Some(tables) = is.schema_table_infos(Ctx::background(), s).await? else {
             continue;
         };
-        let tables = base.filter_by_regexp(table_col, tables, |t| t.name.o.as_str());
+        let tables = base.filter_by_regexp(table_col, tables, extract_str_table_info);
         for t in tables {
             schema_slice.push(s.clone());
             table_slice.push(t);
@@ -3904,7 +3916,7 @@ async fn list_tables_for_columns(
     if !table_names.is_empty() {
         let table_names = ex
             .base
-            .filter_by_regexp(ec.table, table_names, |s| s.o.as_str());
+            .filter_by_regexp(ec.table, table_names, extract_str_ci_str);
         let (_, tbl_infos) = find_table_and_schema_by_name(is, &schemas, &table_names).await?;
         return Ok(tbl_infos);
     }

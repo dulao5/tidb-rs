@@ -9048,7 +9048,7 @@ impl<'ast> PlanBuilder<'ast> {
     /// `INFORMATION_SCHEMA` tables (`D12.13` IS1); the other memory tables remain at the
     /// existing boundary stub, checked first so their extractors and retrievers are
     /// never needed.
-    // go: PlanBuilder.buildMemTable L2 (statements summary + core 8 IS tables; the others are blocked-by:D10.11)
+    // go: PlanBuilder.buildMemTable L1
     pub fn build_mem_table(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -9062,7 +9062,7 @@ impl<'ast> PlanBuilder<'ast> {
             InfoSchemaSchemataExtractor, InfoSchemaSequenceExtractor,
             InfoSchemaStatisticsExtractor, InfoSchemaTableConstraintsExtractor,
             InfoSchemaTablesExtractor, InfoSchemaTiDBCheckConstraintsExtractor,
-            InfoSchemaViewsExtractor,
+            InfoSchemaTiDBIndexUsageExtractor, InfoSchemaViewsExtractor,
         };
         use crate::core::memtable_predicate_extractor::{
             ClusterLogTableExtractor, ClusterTableExtractor, HotRegionsHistoryTableExtractor,
@@ -9073,171 +9073,85 @@ impl<'ast> PlanBuilder<'ast> {
             TiKVRegionStatusExtractor, TikvRegionPeersExtractor,
         };
         use tidb_infoschema::memtables::{
-            TableAnalyzeStatus, TableAttributes, TableCharacterSets, TableCheckConstraints,
-            TableClientErrorsSummaryByHost, TableClientErrorsSummaryByUser,
-            TableClientErrorsSummaryGlobal, TableClusterConfig, TableClusterHardware,
-            TableClusterInfo, TableClusterLoad, TableClusterLog, TableClusterSystemInfo,
-            TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
-            TableColumns, TableConstraints, TableDDLJobs, TableDataLockWaits, TableDeadlocks,
-            TableEngines, TableInspectionResult, TableInspectionRules, TableInspectionSummary,
-            TableKeyColumn, TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory,
-            TableMetricSummary, TableMetricSummaryByLabel, TableMetricTables, TablePartitions,
-            TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst,
-            TableResourceGroups, TableRunawayWatches, TableSchemaPrivileges, TableSchemata,
-            TableSequences, TableSessionVar, TableSlowQuery, TableStatementsSummary,
-            TableStatementsSummaryEvicted, TableStatementsSummaryHistory, TableStatistics,
-            TableStorageStats, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
-            TableTiDBHotRegions, TableTiDBHotRegionsHistory, TableTiDBIndexUsage, TableTiDBIndexes,
-            TableTiDBServersInfo, TableTiDBTrx, TableTiFlashIndexes, TableTiFlashSegments,
-            TableTiFlashTables, TableTiKVRegionPeers, TableTiKVRegionStatus, TableTiKVStoreStatus,
-            TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo,
-            TableViews, is_empty_information_schema_table,
+            TableCheckConstraints, TableClusterConfig, TableClusterHardware, TableClusterLoad,
+            TableClusterLog, TableClusterSystemInfo, TableColumns, TableConstraints, TableDDLJobs,
+            TableInspectionResult, TableInspectionRules, TableInspectionSummary, TableKeyColumn,
+            TableMetricSummary, TableMetricSummaryByLabel, TablePartitions, TableReferConst,
+            TableSchemata, TableSequences, TableSlowQuery, TableStatementsSummary,
+            TableStatementsSummaryHistory, TableStatistics, TableStorageStats, TableTables,
+            TableTiDBCheckConstraints, TableTiDBHotRegionsHistory, TableTiDBIndexUsage,
+            TableTiDBIndexes, TableTiFlashIndexes, TableTiFlashSegments, TableTiFlashTables,
+            TableTiKVRegionPeers, TableTiKVRegionStatus, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
         let mut query_time_range = crate::util::misc::QueryTimeRange::default();
-        let (allow_mem_table, extractor_opt): (bool, Option<Box<dyn MemTablePredicateExtractor>>) =
-            if db_name.l == tidb_infoschema::metadef::MetricSchemaName.l {
-                (
-                    true,
-                    Some(Box::new(MetricTableExtractor::with_explain_ctx(
-                        ctx.vars.stmt_ctx().time_zone(),
-                        ctx.vars.fields.metric_schema_range_duration,
-                        ctx.vars.fields.metric_schema_step,
-                    ))),
-                )
-            } else if db_name.l == tidb_infoschema::metadef::InformationSchemaName.l {
-                match up_tbl.as_str() {
-                    TableStatementsSummary | TableStatementsSummaryHistory => {
-                        (true, Some(Box::new(StatementsSummaryExtractor::default())))
-                    }
-                    TableInspectionResult => {
-                        query_time_range = self.time_range_for_summary_table(ctx);
-                        (
-                            true,
-                            Some(Box::new(InspectionResultTableExtractor::default())),
-                        )
-                    }
-                    TableInspectionSummary => {
-                        query_time_range = self.time_range_for_summary_table(ctx);
-                        (
-                            true,
-                            Some(Box::new(InspectionSummaryTableExtractor::default())),
-                        )
-                    }
-                    TableInspectionRules => (
-                        true,
-                        Some(Box::new(InspectionRuleTableExtractor::default())),
-                    ),
-                    TableMetricSummary | TableMetricSummaryByLabel => {
-                        query_time_range = self.time_range_for_summary_table(ctx);
-                        (true, Some(Box::new(MetricSummaryTableExtractor::default())))
-                    }
-                    TableColumns => (true, Some(Box::new(InfoSchemaColumnsExtractor::new()))),
-                    TableTables => (true, Some(Box::new(InfoSchemaTablesExtractor::new()))),
-                    TablePartitions => (true, Some(Box::new(InfoSchemaPartitionsExtractor::new()))),
-                    TableStatistics => (true, Some(Box::new(InfoSchemaStatisticsExtractor::new()))),
-                    TableSchemata => (true, Some(Box::new(InfoSchemaSchemataExtractor::new()))),
-                    TableReferConst => (true, Some(Box::new(InfoSchemaReferConstExtractor::new()))),
-                    TableTiDBIndexes => (true, Some(Box::new(InfoSchemaIndexesExtractor::new()))),
-                    TableKeyColumn => (
-                        true,
-                        Some(Box::new(InfoSchemaKeyColumnUsageExtractor::new())),
-                    ),
-                    TableViews => (true, Some(Box::new(InfoSchemaViewsExtractor::new()))),
-                    TableDDLJobs => (true, Some(Box::new(InfoSchemaDDLExtractor::new()))),
-                    TableSequences => (true, Some(Box::new(InfoSchemaSequenceExtractor::new()))),
-                    TableConstraints => (
-                        true,
-                        Some(Box::new(InfoSchemaTableConstraintsExtractor::new())),
-                    ),
-                    TableCheckConstraints => (
-                        true,
-                        Some(Box::new(InfoSchemaCheckConstraintsExtractor::new())),
-                    ),
-                    TableTiDBCheckConstraints => (
-                        true,
-                        Some(Box::new(InfoSchemaTiDBCheckConstraintsExtractor::new())),
-                    ),
-                    TableTiFlashTables | TableTiFlashSegments | TableTiFlashIndexes => {
-                        (true, Some(Box::new(TiFlashSystemTableExtractor::default())))
-                    }
-                    TableClusterConfig
-                    | TableClusterLoad
-                    | TableClusterHardware
-                    | TableClusterSystemInfo => {
-                        (true, Some(Box::new(ClusterTableExtractor::default())))
-                    }
-                    TableClusterLog => (true, Some(Box::new(ClusterLogTableExtractor::default()))),
-                    TableTiKVRegionStatus => {
-                        (true, Some(Box::new(TiKVRegionStatusExtractor::default())))
-                    }
-                    TableTiDBHotRegionsHistory => (
-                        true,
-                        Some(Box::new(HotRegionsHistoryTableExtractor::default())),
-                    ),
-                    TableTiKVRegionPeers => {
-                        (true, Some(Box::new(TikvRegionPeersExtractor::default())))
-                    }
-                    TableStorageStats => {
-                        (true, Some(Box::new(TableStorageStatsExtractor::default())))
-                    }
-                    TableSlowQuery => (
-                        true,
-                        Some(Box::new(SlowQueryExtractor::with_explain_ctx(
-                            ctx.vars.stmt_ctx().time_zone(),
-                            ctx.vars.fields.slow_query_file.clone(),
-                        ))),
-                    ),
-                    // Ported extractor-less INFORMATION_SCHEMA tables (`p.Extractor == nil` in Go
-                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4 + RL1–RL2 + CSD1/CSD2a/CSD5/CSD6).
-                    TableEngines
-                    | TableCharacterSets
-                    | TableCollations
-                    | TableCollationCharacterSetApplicability
-                    | TableProfiling
-                    | TableVariablesInfo
-                    | TableKeywords
-                    | TablePlacementPolicies
-                    | TableUserPrivileges
-                    | TableSchemaPrivileges
-                    | TableTablePrivileges
-                    | TableColumnPrivileges
-                    | TableUserAttributes
-                    | TableProcesslist
-                    | TableMemoryUsage
-                    | TableMemoryUsageOpsHistory
-                    | TableClientErrorsSummaryGlobal
-                    | TableClientErrorsSummaryByUser
-                    | TableClientErrorsSummaryByHost
-                    | TableStatementsSummaryEvicted
-                    | TableTiDBTrx
-                    | TableTrxSummary
-                    | TableDeadlocks
-                    | TableDataLockWaits
-                    | TableRunawayWatches
-                    | TableMetricTables
-                    | TableTiDBServersInfo
-                    | TableTiKVStoreStatus
-                    | TableTiDBHotRegions
-                    | TableClusterInfo
-                    | TableAnalyzeStatus
-                    | TableAttributes
-                    | TableResourceGroups
-                    | TableSessionVar
-                    | TableTiDBIndexUsage => (true, None),
-                    name if is_empty_information_schema_table(name) => (true, None),
-                    _ => (false, None),
+        let extractor_opt: Option<Box<dyn MemTablePredicateExtractor>> = if db_name.l
+            == tidb_infoschema::metadef::MetricSchemaName.l
+        {
+            Some(Box::new(MetricTableExtractor::with_explain_ctx(
+                ctx.vars.stmt_ctx().time_zone(),
+                ctx.vars.fields.metric_schema_range_duration,
+                ctx.vars.fields.metric_schema_step,
+            )))
+        } else if db_name.l == tidb_infoschema::metadef::InformationSchemaName.l {
+            match up_tbl.as_str() {
+                TableStatementsSummary | TableStatementsSummaryHistory => {
+                    Some(Box::new(StatementsSummaryExtractor::default()))
                 }
-            } else if db_name.l == tidb_infoschema::metadef::PerformanceSchemaName.l {
-                (true, None)
-            } else {
-                (false, None)
-            };
-        if !allow_mem_table {
-            // glue: blocked-by:D10.11 (memory tables other than statements summary + core 8 IS + SM1 tables: buildMemTable)
-            return Err(blocked("D10.11", "a memory table (buildMemTable)"));
-        }
+                TableInspectionResult => {
+                    query_time_range = self.time_range_for_summary_table(ctx);
+                    Some(Box::new(InspectionResultTableExtractor::default()))
+                }
+                TableInspectionSummary => {
+                    query_time_range = self.time_range_for_summary_table(ctx);
+                    Some(Box::new(InspectionSummaryTableExtractor::default()))
+                }
+                TableInspectionRules => Some(Box::new(InspectionRuleTableExtractor::default())),
+                TableMetricSummary | TableMetricSummaryByLabel => {
+                    query_time_range = self.time_range_for_summary_table(ctx);
+                    Some(Box::new(MetricSummaryTableExtractor::default()))
+                }
+                TableColumns => Some(Box::new(InfoSchemaColumnsExtractor::new())),
+                TableTables => Some(Box::new(InfoSchemaTablesExtractor::new())),
+                TablePartitions => Some(Box::new(InfoSchemaPartitionsExtractor::new())),
+                TableStatistics => Some(Box::new(InfoSchemaStatisticsExtractor::new())),
+                TableSchemata => Some(Box::new(InfoSchemaSchemataExtractor::new())),
+                TableReferConst => Some(Box::new(InfoSchemaReferConstExtractor::new())),
+                TableTiDBIndexes => Some(Box::new(InfoSchemaIndexesExtractor::new())),
+                TableKeyColumn => Some(Box::new(InfoSchemaKeyColumnUsageExtractor::new())),
+                TableViews => Some(Box::new(InfoSchemaViewsExtractor::new())),
+                TableDDLJobs => Some(Box::new(InfoSchemaDDLExtractor::new())),
+                TableSequences => Some(Box::new(InfoSchemaSequenceExtractor::new())),
+                TableTiDBIndexUsage => Some(Box::new(InfoSchemaTiDBIndexUsageExtractor::new())),
+                TableConstraints => Some(Box::new(InfoSchemaTableConstraintsExtractor::new())),
+                TableCheckConstraints => Some(Box::new(InfoSchemaCheckConstraintsExtractor::new())),
+                TableTiDBCheckConstraints => {
+                    Some(Box::new(InfoSchemaTiDBCheckConstraintsExtractor::new()))
+                }
+                TableTiFlashTables | TableTiFlashSegments | TableTiFlashIndexes => {
+                    Some(Box::new(TiFlashSystemTableExtractor::default()))
+                }
+                TableClusterConfig
+                | TableClusterLoad
+                | TableClusterHardware
+                | TableClusterSystemInfo => Some(Box::new(ClusterTableExtractor::default())),
+                TableClusterLog => Some(Box::new(ClusterLogTableExtractor::default())),
+                TableTiKVRegionStatus => Some(Box::new(TiKVRegionStatusExtractor::default())),
+                TableTiDBHotRegionsHistory => {
+                    Some(Box::new(HotRegionsHistoryTableExtractor::default()))
+                }
+                TableTiKVRegionPeers => Some(Box::new(TikvRegionPeersExtractor::default())),
+                TableStorageStats => Some(Box::new(TableStorageStatsExtractor::default())),
+                TableSlowQuery => Some(Box::new(SlowQueryExtractor::with_explain_ctx(
+                    ctx.vars.stmt_ctx().time_zone(),
+                    ctx.vars.fields.slow_query_file.clone(),
+                ))),
+                _ => None,
+            }
+        } else {
+            None
+        };
 
         // We can use the `TableInfo.Columns` directly because the memory table has
         // a stable schema and there is no online DDL on the memory table.
@@ -9299,7 +9213,7 @@ impl<'ast> PlanBuilder<'ast> {
 
     /// Parses the `TIME_RANGE(from, to)` optimizer hint for summary/inspection memory tables
     /// (Go `PlanBuilder.timeRangeForSummaryTable`, `pkg/planner/core/logical_plan_builder.go:5459-5490`).
-    // glue: Go PlanBuilder.timeRangeForSummaryTable (D10.11 HOLD; used by D12.15 P3/P4/P5)
+    // go: PlanBuilder.timeRangeForSummaryTable L1
     pub(crate) fn time_range_for_summary_table(
         &self,
         ctx: &mut PlanCtx<'_>,
