@@ -28,7 +28,8 @@ pub use cache::{
 };
 pub use privileges::{
     ErrAccessDenied, ErrAccountHasBeenLocked, ErrMustChangePasswordLogin, ErrNonexistingGrant,
-    UserPrivileges, VerificationInfo,
+    UserPrivileges, VerificationInfo, get_dynamic_privileges, register_dynamic_privilege,
+    remove_dynamic_privilege,
 };
 pub use session_token::{
     ErrCannotMigrateSession, GLOBAL_SESSION_TOKEN_CERT, LOAD_CERT_INTERVAL, OLD_CERT_VALID_TIME,
@@ -127,6 +128,43 @@ pub trait PrivilegeManager: Send + Sync {
         false
     }
 
+    /// ActiveRoles validates `role_list` against the authenticated user's direct role edges and
+    /// updates `active_roles` on success, returning `(false, role.to_string())` on the first
+    /// ungranted role (`privilege.Manager.ActiveRoles`).
+    ///
+    /// Fails closed by default: any non-empty `role_list` is rejected without mutating
+    /// `active_roles`, while an empty list (`SET ROLE NONE`) clears `active_roles`.
+    // glue: interface method Manager.ActiveRoles
+    fn active_roles(
+        &self,
+        active_roles: &mut Vec<RoleIdentity>,
+        role_list: Vec<RoleIdentity>,
+    ) -> (bool, String) {
+        if let Some(first) = role_list.first() {
+            return (false, first.to_string());
+        }
+        active_roles.clear();
+        (true, String::new())
+    }
+
+    /// GetAllRoles returns all roles directly granted to `(user, host)` (`Manager.GetAllRoles`).
+    // glue: interface method Manager.GetAllRoles
+    fn get_all_roles(&self, _user: &str, _host: &str) -> Vec<RoleIdentity> {
+        Vec::new()
+    }
+
+    /// GetDefaultRoles returns all default roles configured for `(user, host)` (`Manager.GetDefaultRoles`).
+    // glue: interface method Manager.GetDefaultRoles
+    fn get_default_roles(&self, _user: &str, _host: &str) -> Vec<RoleIdentity> {
+        Vec::new()
+    }
+
+    /// IsDynamicPrivilege returns true if `priv_name` is a registered dynamic privilege.
+    // glue: interface method Manager.IsDynamicPrivilege
+    fn is_dynamic_privilege(&self, priv_name: &str) -> bool {
+        privileges::is_registered_dynamic_privilege(priv_name)
+    }
+
     /// UserPrivilegesTable returns rows for `INFORMATION_SCHEMA.USER_PRIVILEGES`.
     // glue: interface method Manager.UserPrivilegesTable
     fn user_privileges_table(
@@ -194,3 +232,81 @@ pub trait PrivilegeManager: Send + Sync {
 
 /// Shared reference to a [`PrivilegeManager`].
 pub type PrivilegeManagerRef = Arc<dyn PrivilegeManager>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DefaultPm;
+    impl PrivilegeManager for DefaultPm {
+        fn request_verification(
+            &self,
+            _active_roles: &[RoleIdentity],
+            _db: &str,
+            _table: &str,
+            _column: &str,
+            _priv_: PrivilegeType,
+        ) -> bool {
+            false
+        }
+        fn request_verification_with_user(
+            &self,
+            _db: &str,
+            _table: &str,
+            _column: &str,
+            _priv_: PrivilegeType,
+            _user: Option<&UserIdentity>,
+        ) -> bool {
+            false
+        }
+        fn request_dynamic_verification(
+            &self,
+            _active_roles: &[RoleIdentity],
+            _priv_name: &str,
+            _grantable: bool,
+        ) -> bool {
+            false
+        }
+        fn request_dynamic_verification_with_user(
+            &self,
+            _priv_name: &str,
+            _grantable: bool,
+            _user: Option<&UserIdentity>,
+        ) -> bool {
+            false
+        }
+        fn db_is_visible(&self, _active_roles: &[RoleIdentity], _db: &str) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn default_active_roles_fails_closed() {
+        let pm = DefaultPm;
+        let initial = RoleIdentity {
+            username: "existing".to_owned(),
+            hostname: "%".to_owned(),
+        };
+        let mut active = vec![initial.clone()];
+        let candidate = RoleIdentity {
+            username: "r1".to_owned(),
+            hostname: "%".to_owned(),
+        };
+        let (ok, failed) = pm.active_roles(&mut active, vec![candidate.clone()]);
+        assert!(!ok, "default active_roles must reject non-empty role list");
+        assert_eq!(failed, candidate.to_string());
+        assert_eq!(
+            active,
+            vec![initial],
+            "rejected active_roles must leave existing active_roles unchanged"
+        );
+
+        let (ok, failed) = pm.active_roles(&mut active, Vec::new());
+        assert!(
+            ok,
+            "default active_roles must allow clearing via SET ROLE NONE"
+        );
+        assert!(failed.is_empty());
+        assert!(active.is_empty());
+    }
+}

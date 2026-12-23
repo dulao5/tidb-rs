@@ -210,6 +210,7 @@ pub fn unported_binding_ast_error(bind_sql: &str, reason: &str) -> Error {
 ///   global binding has fewer wildcards).
 /// - Selects the enabled binding with the fewest wildcard schemas (`leastWildcards`),
 ///   respecting `tidb_opt_enable_fuzzy_binding`.
+// go: MatchSQLBinding L1
 // go: matchSQLBinding L1
 pub fn match_sql_binding(
     vars: &SessionVars,

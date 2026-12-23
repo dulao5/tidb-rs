@@ -1785,7 +1785,7 @@ impl FunctionClass for ValuesFunctionClass {
 
 /// Builds a `VALUES(col)` `ScalarFunction` at column `offset` with return type `ret_tp`
 /// (Go's `NewValuesFunc`, `expression.go:1128`).
-// glue: builder for valuesFunctionClass matching NewValuesFunc (D08.1)
+// go: pkg/expression/expression.go NewValuesFunc L1
 pub fn new_values_func(
     ctx: &dyn BuildContext,
     offset: usize,

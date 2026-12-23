@@ -1,5 +1,6 @@
 //! go-file: pkg/statistics/handle/util/lease_getter.go
 //! go-file: pkg/statistics/handle/util/table_info.go
+//! go-file: pkg/statistics/handle/util/util.go
 //!
 //! Lease duration holder and table metadata lookup helpers for the statistics handle.
 
@@ -13,7 +14,7 @@ use tidb_infoschema::infoschema_v2::{Ctx, TableItemOut, is_v2};
 use tidb_infoschema::table::TableRef;
 
 /// Converts a Go `time.Duration` to a TSO delta (`oracle.ComposeTS(d / 1ms, 0)`).
-// glue: Go pkg/statistics/handle/util/util.go DurationToTS (oracle.ComposeTS(ms, 0))
+// go: pkg/statistics/handle/util/util.go DurationToTS L1
 pub fn duration_to_ts(d: Duration) -> u64 {
     let ms = d.as_millis() as u64;
     ms << 18

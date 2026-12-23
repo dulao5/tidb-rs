@@ -946,7 +946,12 @@ fn build_and_optimize_with_builder<'ast>(
     }
     if matches!(
         *node.node,
-        Stmt::Kill(_) | Stmt::Begin(_) | Stmt::Commit(_) | Stmt::Rollback(_) | Stmt::Use(_)
+        Stmt::Kill(_)
+            | Stmt::Begin(_)
+            | Stmt::Commit(_)
+            | Stmt::Rollback(_)
+            | Stmt::Use(_)
+            | Stmt::SetRole(_)
     ) {
         reset_for_build(ctx.vars);
         builder.resolve_ctx = Some(node.get_resolve_context());
