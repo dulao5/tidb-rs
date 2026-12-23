@@ -1598,21 +1598,29 @@ fn d022_slice4_prepare_accept_walk_and_dispatch() {
     let (_, _, param_count) = res.expect("PREPARE DROP HYPO INDEX should succeed");
     assert_eq!(param_count, 0);
 
-    // 8. ADMIN SHOW DDL / JOBS (with ?) / BDR ROLE and SET SESSION_STATES all prepare cleanly.
+    // 8. ADMIN SHOW DDL / JOBS (with ?) / BDR ROLE, SET SESSION_STATES, and DO all prepare cleanly;
+    //    EXPLAIN FOR CONNECTION enters buildExplainFor (returning 1094 when thread id is absent).
     for (sql, want_params) in [
         ("ADMIN SHOW DDL", 0),
         ("ADMIN SHOW DDL JOBS WHERE job_id = ?", 1),
         ("ADMIN SHOW BDR ROLE", 0),
         ("SET SESSION_STATES '{}'", 0),
+        ("DO 1", 0),
+        ("DO ?", 1),
     ] {
         let (res, _) = run(sql);
         let (_, _, param_count) = res.unwrap_or_else(|e| panic!("{sql}: {e}"));
         assert_eq!(param_count, want_params, "{sql}");
     }
+    let (res, _) = run("EXPLAIN FOR CONNECTION 1");
+    let err = res
+        .err()
+        .expect("EXPLAIN FOR CONNECTION 1 with no matching thread id returns 1094");
+    assert_eq!(err.code(), 1094, "{err}");
 
-    // 9. Unported statement (e.g. DO 1) hits D09.15 (not D02.2).
-    let (res, _) = run("DO 1");
-    let err = res.err().expect("DO 1 is unported");
+    // 9. Unported statement (e.g. SHOW PROFILE) hits D09.15 (not D02.2).
+    let (res, _) = run("SHOW PROFILE");
+    let err = res.err().expect("SHOW PROFILE is unported");
     assert_eq!(blocked_by(&err), Some("D09.15"), "{err}");
 }
 

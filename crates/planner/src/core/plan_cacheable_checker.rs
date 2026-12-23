@@ -324,6 +324,12 @@ impl<V: Visit> Walker<'_, V> {
             // ExplainStmt.Accept: visit the inner statement so TableNameCollector preloads its tables;
             // QBHintHandler skips CNode::Explain so EXPLAIN does not double-walk the inner query.
             Stmt::Explain(explain) => self.node(CNode::Explain, |w| w.stmt(&explain.stmt)),
+            // ExplainForStmt.Accept: leaf statement.
+            Stmt::ExplainFor(_) => self.node(CNode::Other, |_| true),
+            // DoStmt.Accept: visit each expression in order.
+            Stmt::Do(do_stmt) => {
+                self.node(CNode::Other, |w| do_stmt.exprs.iter().all(|e| w.expr(e)))
+            }
             Stmt::Trace(trace) => self.node(CNode::Other, |w| w.stmt(&trace.stmt)),
             // ShowStmt.Accept: Table, Column, Pattern, Where, Limit.
             Stmt::Show(show) => {

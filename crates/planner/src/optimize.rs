@@ -91,14 +91,14 @@ pub fn is_read_only(node: &Stmt, vars: &SessionVars) -> Result<bool, Error> {
 }
 
 /// `ast.IsReadOnly` of the parser for the statements of the Rust AST: SELECT (with the
-/// `readOnlyChecker` walk), EXPLAIN, set operations and SHOW are Go's arms; DO and ADMIN are
-/// not in the Rust AST (D02.2), the other statements take Go's `default: return false`.
-// go: pkg/parser/ast/util.go IsReadOnly L2 (DO / ADMIN are not in the Rust AST)
+/// `readOnlyChecker` walk), EXPLAIN, DO, SHOW, set operations and read-only ADMIN are Go's arms;
+/// the other statements take Go's `default: return false`.
+// go: pkg/parser/ast/util.go IsReadOnly L1
 pub fn ast_is_read_only(node: &Stmt) -> Result<bool, Error> {
     match node {
         Stmt::Select(st) => select_is_read_only(st),
         Stmt::Explain(st) => Ok(!st.analyze || ast_is_read_only(&st.stmt)?),
-        Stmt::Show(_) => Ok(true),
+        Stmt::Do(_) | Stmt::Show(_) => Ok(true),
         Stmt::Admin(st) => {
             use tidb_parser::ast::AdminStmtType as A;
             Ok(matches!(
@@ -1062,6 +1062,17 @@ fn build_and_optimize_with_builder<'ast>(
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
         let names = explain_plan.output_names();
         return Ok((Arc::new(explain_plan) as PhysicalPlanRef, names, 0.0, true));
+    }
+    if let Stmt::ExplainFor(ref explain_for) = *node.node {
+        reset_for_build(ctx.vars);
+        builder.resolve_ctx = Some(node.get_resolve_context());
+        let begin_rewrite = std::time::Instant::now();
+        let explain_plan = builder.build_explain_for(ctx, explain_for)?;
+        ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
+        ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
+        check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
+        let names = explain_plan.output_names();
+        return Ok((Arc::new(explain_plan) as PhysicalPlanRef, names, 0.0));
     }
     if matches!(
         *node.node,
