@@ -7,8 +7,10 @@ pub mod cluster;
 pub mod cors;
 pub mod ddl_history;
 pub mod fence;
+pub mod mvcc;
 pub mod optimize_trace;
 pub mod pprof_http;
+pub mod regions;
 pub mod schema;
 pub mod settings;
 pub mod tikv_tool;
@@ -227,13 +229,115 @@ async fn dispatch_inner(req: &HttpRequest<'_>, ctx: &HttpStatusContext) -> HttpR
     // redirected in step 1 above.
     let decoded_path = util::percent_decode_path_segment(path);
 
-    // 3b. Parameterized routes in S2a: `/tables/{colID}/{colTp}/{colFlag}/{colLen}` (`ValueHandler`).
+    // 3b. Parameterized routes in S2a & S2b under `/tables/...`.
     if let Some(decoded) = decoded_path.as_deref()
         && let Some(rest) = decoded.strip_prefix("/tables/")
     {
         let parts: Vec<&str> = rest.split('/').collect();
         if parts.len() == 4 && parts.iter().all(|p| !p.is_empty()) {
             return value::handle_value(parts[0], parts[1], parts[2], parts[3], req.query);
+        } else if parts.len() == 3 && parts.iter().all(|p| !p.is_empty()) {
+            let op = match parts[2] {
+                regions::OP_TABLE_REGIONS => Some(regions::OP_TABLE_REGIONS),
+                regions::OP_TABLE_RANGES => Some(regions::OP_TABLE_RANGES),
+                regions::OP_TABLE_DISK_USAGE => Some(regions::OP_TABLE_DISK_USAGE),
+                _ => None,
+            };
+            if let Some(op) = op {
+                return match ctx.new_tikv_handler_tool() {
+                    Some(tool) => {
+                        regions::new_table_handler(tool, op)
+                            .serve_http(parts[0], parts[1])
+                            .await
+                    }
+                    None => util::write_error("storage is not available"),
+                };
+            }
+        }
+    }
+
+    // 3c. Parameterized routes in S2b under `/regions/...`.
+    if let Some(decoded) = decoded_path.as_deref()
+        && let Some(seg) = decoded.strip_prefix("/regions/")
+        && !seg.is_empty()
+        && !seg.contains('/')
+    {
+        let route = match seg {
+            "meta" => regions::RegionRoute::Meta,
+            "hot" => regions::RegionRoute::Hot,
+            id => regions::RegionRoute::ById(id),
+        };
+        return match ctx.new_tikv_handler_tool() {
+            Some(tool) => regions::new_region_handler(tool).serve_http(route).await,
+            None => util::write_error("storage is not available"),
+        };
+    }
+
+    // 3d. Parameterized routes in S2b under `/mvcc/...`.
+    if let Some(decoded) = decoded_path.as_deref()
+        && let Some(rest) = decoded.strip_prefix("/mvcc/")
+    {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.iter().all(|p| !p.is_empty()) {
+            let matched = match (parts[0], parts.len()) {
+                ("hex", 2) => Some((
+                    mvcc::OP_MVCC_GET_BY_HEX,
+                    mvcc::MvccParams::Hex { hex_key: parts[1] },
+                )),
+                ("txn", 4) => Some((
+                    mvcc::OP_MVCC_GET_BY_TXN,
+                    mvcc::MvccParams::Txn {
+                        start_ts: parts[1],
+                        db: parts[2],
+                        table: parts[3],
+                    },
+                )),
+                ("key", 3) => Some((
+                    mvcc::OP_MVCC_GET_BY_KEY,
+                    mvcc::MvccParams::Key {
+                        db: parts[1],
+                        table: parts[2],
+                        handle: None,
+                    },
+                )),
+                ("key", 4) => Some((
+                    mvcc::OP_MVCC_GET_BY_KEY,
+                    mvcc::MvccParams::Key {
+                        db: parts[1],
+                        table: parts[2],
+                        handle: Some(parts[3]),
+                    },
+                )),
+                ("index", 4) => Some((
+                    mvcc::OP_MVCC_GET_BY_IDX,
+                    mvcc::MvccParams::Idx {
+                        db: parts[1],
+                        table: parts[2],
+                        index: parts[3],
+                        handle: None,
+                    },
+                )),
+                ("index", 5) => Some((
+                    mvcc::OP_MVCC_GET_BY_IDX,
+                    mvcc::MvccParams::Idx {
+                        db: parts[1],
+                        table: parts[2],
+                        index: parts[3],
+                        handle: Some(parts[4]),
+                    },
+                )),
+                _ => None,
+            };
+            if let Some((op, params)) = matched {
+                return match ctx.new_tikv_handler_tool() {
+                    Some(tool) => {
+                        mvcc::new_mvcc_txn_handler(tool, op)
+                            .serve_http(params, req.query)
+                            .await
+                    }
+                    None => util::write_error("storage is not available"),
+                };
+            }
         }
     }
 
@@ -866,5 +970,63 @@ mod tests {
         assert_eq!(slash_404.status, 404);
         let extra_404 = dispatch(&req("GET", "/tables/1/3/0/11/extra"), &ctx).await;
         assert_eq!(extra_404.status, 404);
+    }
+
+    #[tokio::test]
+    async fn s2b_routes_match_expected_arities_and_reject_mismatches() {
+        let ctx = make_ctx(None);
+
+        // Matched S2b routes reach handlers (returning 400 "storage is not available" without
+        // storage rather than 404), while unknown ops or wrong segment arities return 404.
+        for matched_path in [
+            "/tables/test/t1/regions",
+            "/tables/test/t1/ranges",
+            "/tables/test/t1/disk-usage",
+            "/tables/test/t1%28p0%29/regions",
+            "/regions/meta",
+            "/regions/hot",
+            "/regions/42",
+            "/mvcc/hex/7480",
+            "/mvcc/txn/123/test/t1",
+            "/mvcc/key/test/t1",
+            "/mvcc/key/test/t1/1",
+            "/mvcc/index/test/t1/idx_a",
+            "/mvcc/index/test/t1/idx_a/1",
+        ] {
+            let resp = dispatch(&req("GET", matched_path), &ctx).await;
+            assert_eq!(
+                resp.status,
+                400,
+                "expected S2b route {matched_path} to match handler (400 without storage), got {} ({})",
+                resp.status,
+                resp.body_str()
+            );
+            assert_eq!(resp.body_str(), "storage is not available");
+        }
+
+        for unmatched_path in [
+            "/tables/test/t1/unknown",
+            "/tables/test/t1",
+            "/regions",
+            "/regions/42/extra",
+            "/mvcc/hex",
+            "/mvcc/hex/7480/extra",
+            "/mvcc/txn/123/test",
+            "/mvcc/txn/123/test/t1/extra",
+            "/mvcc/key/test",
+            "/mvcc/key/test/t1/1/extra",
+            "/mvcc/index/test/t1",
+            "/mvcc/index/test/t1/idx_a/1/extra",
+            "/mvcc/unknown/a/b",
+        ] {
+            let resp = dispatch(&req("GET", unmatched_path), &ctx).await;
+            assert_eq!(
+                resp.status,
+                404,
+                "expected {unmatched_path} to 404, got {} ({})",
+                resp.status,
+                resp.body_str()
+            );
+        }
     }
 }
