@@ -1,9 +1,11 @@
-//! Integration tests for issue #939: SELECT on unported INFORMATION_SCHEMA tables returns 1235
-//! instead of 1146, matching the behavior of SHOW/DESC on such tables.
+//! Integration tests originally added for issue #939 (SELECT/EXPLAIN on unported
+//! INFORMATION_SCHEMA tables).
 //!
-//! The fix in `preprocess.rs` ensures that when a SELECT references an INFORMATION_SCHEMA table
-//! that exists in Go v8.5.8 but has not yet been ported to the Rust implementation, it returns
-//! error code 1235 (ER_NOT_SUPPORTED_YET) rather than 1146 (ErrTableNotExists).
+//! D06.6-S1 registered all 93/93 Go v8.5.8 `INFORMATION_SCHEMA` tables in `tidb-infoschema` and
+//! retired the temporary `1235` (`is_unported_information_schema_table`) guard in `preprocess.rs`.
+//! These tests now verify that previously-unported tables such as `information_schema.triggers`
+//! plan cleanly (both `SELECT` and `EXPLAIN`), regular tables in `test` continue to work, and
+//! genuinely non-existent `information_schema` tables still return `1146` (`ErrTableNotExists`).
 
 use std::sync::Arc;
 
@@ -67,13 +69,16 @@ struct MockIs(Vec<Arc<TableInfo>>);
 
 impl InfoSchemaLookup for MockIs {
     fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
-        if schema.l == "information_schema"
-            && let Some(t) = self.0.iter().find(|t| t.name.l == table.l)
-        {
-            return Ok(Arc::clone(t));
-        }
-        if schema.l == "test"
-            && let Some(t) = self.0.iter().find(|t| t.name.l == table.l)
+        let want_dbid = match schema.l.as_str() {
+            "test" => Some(1),
+            "information_schema" => Some(2),
+            _ => None,
+        };
+        if let Some(dbid) = want_dbid
+            && let Some(t) = self
+                .0
+                .iter()
+                .find(|t| t.dbid == dbid && t.name.l == table.l)
         {
             return Ok(Arc::clone(t));
         }
@@ -88,7 +93,11 @@ impl InfoSchemaLookup for MockIs {
         Ok(self.0.iter().find(|t| t.id == id).cloned())
     }
     fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
-        (id == 1).then(|| CIStr::new("test"))
+        match id {
+            1 => Some(CIStr::new("test")),
+            2 => Some(CIStr::new("information_schema")),
+            _ => None,
+        }
     }
     fn schema_by_id(&self, id: i64) -> Option<Arc<tidb_model::DBInfo>> {
         let name = self.schema_name_by_id(id)?;
@@ -122,25 +131,21 @@ fn int_col(id: i64, offset: isize, name: &str, pk: bool) -> Arc<ColumnInfo> {
     })
 }
 
-/// Mock information schema for tests: only includes tables that are "ported" to the Rust implementation.
-/// The unported tables (like `tables`, `columns`, `key_column_usage`) are NOT included, so they
-/// will trigger the #939 fix and return 1235 instead of 1146.
+/// Mock information schema backed by all `INFORMATION_SCHEMA` memory tables registered in
+/// `tidb-infoschema` plus `test.t` for normal privilege/planning checks.
 fn spec_tables() -> Arc<MockIs> {
-    // Only include "collations" as a ported table to test the error code path
-    let collations = Arc::new(TableInfo {
-        id: 1,
-        dbid: 1,
-        name: CIStr::new("collations"),
-        columns: Some(vec![
-            int_col(1, 0, "COLLATION_NAME", true),
-            int_col(2, 1, "CHARACTER_SET_NAME", false),
-            int_col(3, 2, "ID", false),
-        ]),
-        state: StatePublic,
-        ..Default::default()
-    });
+    let mut tables: Vec<Arc<TableInfo>> = tidb_infoschema::memtables::TABLE_NAME_TO_COLUMNS
+        .iter()
+        .enumerate()
+        .map(|(i, (name, cols))| {
+            let mut t = tidb_infoschema::memtables::build_table_meta(name, cols);
+            t.id = 100 + i as i64;
+            t.dbid = 2;
+            Arc::new(t)
+        })
+        .collect();
 
-    // Include a test table for normal privilege checks
+    // Include a test table for normal privilege checks.
     let t = Arc::new(TableInfo {
         id: 2,
         dbid: 1,
@@ -149,8 +154,9 @@ fn spec_tables() -> Arc<MockIs> {
         state: StatePublic,
         ..Default::default()
     });
+    tables.push(t);
 
-    Arc::new(MockIs(vec![collations, t]))
+    Arc::new(MockIs(tables))
 }
 
 /// Create a mock privilege handle with root user
@@ -229,75 +235,32 @@ fn err_code(res: &Result<(), Error>) -> Option<isize> {
     res.as_ref().err().map(|e| e.code())
 }
 
-/// Test ①: SELECT * FROM an unported information_schema table (`views`) → 1235 (blocked)
-///
-/// The `information_schema.triggers` table exists in Go v8.5.8 but is not yet ported to the Rust
-/// implementation (core 8 + SM1-SM3 tables are registered in D12.13).
-///
-/// Issue #939 requests that we return 1235 (ER_NOT_SUPPORTED_YET) with a message showing
-/// "information_schema.triggers is not supported" instead of 1146.
+/// Test ①: SELECT * FROM `information_schema.triggers` now plans cleanly (all 93/93 Go v8.5.8
+/// INFORMATION_SCHEMA tables registered in D06.6-S1).
 #[test]
-fn test_select_from_information_schema_tables_returns_1235() {
+fn test_select_from_information_schema_triggers_plans() {
     let tables = spec_tables();
     let handle = spec_privilege_handle();
 
-    // `information_schema.triggers` remains unported in D12.13 SM3.
     let sql = "SELECT * FROM information_schema.triggers";
-
-    // Act
     let res = plan_as_user(&tables, &handle, Some("root"), "information_schema", sql);
-
-    // Expect we get error 1235 (ER_NOT_SUPPORTED_YET)
-    let code = err_code(&res);
-
-    // Assert error code 1235
-    assert_eq!(
-        code,
-        Some(1235),
-        "expected error code 1235, got {code:?}, err = {res:?}"
-    );
-
-    // Assert that the error message indicates the table is not supported
-    let msg = format!("{res:?}");
     assert!(
-        msg.contains("information_schema")
-            || msg.contains("triggers")
-            || msg.contains("not supported"),
-        "error message should mention information_schema or 'not supported', got: {msg}"
+        res.is_ok(),
+        "expected information_schema.triggers to plan cleanly after D06.6-S1, got: {res:?}"
     );
 }
 
-/// Test ②: EXPLAIN SELECT on unported INFORMATION_SCHEMA tables → 1235 (blocked)
-///
-/// EXPLAIN should have the same behavior as SELECT when it comes to unported information_schema tables.
+/// Test ②: EXPLAIN SELECT on `information_schema.triggers` now plans cleanly.
 #[test]
-fn test_explain_select_from_information_schema_tables_returns_1235() {
+fn test_explain_select_from_information_schema_triggers_plans() {
     let tables = spec_tables();
     let handle = spec_privilege_handle();
 
-    // `information_schema.triggers` remains unported in D12.13 SM3.
     let sql = "EXPLAIN SELECT * FROM information_schema.triggers";
-
-    // Act
     let res = plan_as_user(&tables, &handle, Some("root"), "information_schema", sql);
-
-    // Expect we get error 1235 (ER_NOT_SUPPORTED_YET)
-    let code = err_code(&res);
-
-    // Assert error code 1235
-    assert_eq!(
-        code,
-        Some(1235),
-        "expected error code 1235, got {code:?}, err = {res:?}"
-    );
-
-    // Assert that the error message indicates the table is not supported
-    let msg = format!("{res:?}");
     assert!(
-        msg.contains("information_schema")
-            || msg.contains("triggers")
-            || msg.contains("not supported"),
-        "error message should mention information_schema or 'not supported', got: {msg}"
+        res.is_ok(),
+        "expected EXPLAIN information_schema.triggers to plan cleanly after D06.6-S1, got: {res:?}"
     );
 }
 

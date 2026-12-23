@@ -9084,13 +9084,14 @@ impl<'ast> PlanBuilder<'ast> {
             TableMetricSummary, TableMetricSummaryByLabel, TableMetricTables, TablePartitions,
             TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst,
             TableResourceGroups, TableRunawayWatches, TableSchemaPrivileges, TableSchemata,
-            TableSequences, TableSlowQuery, TableStatementsSummary, TableStatementsSummaryEvicted,
-            TableStatementsSummaryHistory, TableStatistics, TableStorageStats,
-            TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions,
-            TableTiDBHotRegionsHistory, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
-            TableTiFlashIndexes, TableTiFlashSegments, TableTiFlashTables, TableTiKVRegionPeers,
-            TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes,
-            TableUserPrivileges, TableVariablesInfo, TableViews,
+            TableSequences, TableSessionVar, TableSlowQuery, TableStatementsSummary,
+            TableStatementsSummaryEvicted, TableStatementsSummaryHistory, TableStatistics,
+            TableStorageStats, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
+            TableTiDBHotRegions, TableTiDBHotRegionsHistory, TableTiDBIndexUsage, TableTiDBIndexes,
+            TableTiDBServersInfo, TableTiDBTrx, TableTiFlashIndexes, TableTiFlashSegments,
+            TableTiFlashTables, TableTiKVRegionPeers, TableTiKVRegionStatus, TableTiKVStoreStatus,
+            TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo,
+            TableViews, is_empty_information_schema_table,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -9222,7 +9223,10 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableClusterInfo
                     | TableAnalyzeStatus
                     | TableAttributes
-                    | TableResourceGroups => (true, None),
+                    | TableResourceGroups
+                    | TableSessionVar
+                    | TableTiDBIndexUsage => (true, None),
+                    name if is_empty_information_schema_table(name) => (true, None),
                     _ => (false, None),
                 }
             } else {

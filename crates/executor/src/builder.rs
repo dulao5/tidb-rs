@@ -671,28 +671,9 @@ impl ExecutorBuilder {
             }
             _ => {}
         }
-        // glue: stub, blocked-by:D12.0, D06.6, X (the buildXxx of each executor)
+        // glue: stub, blocked-by:D12.0, X (the buildXxx of each executor)
         let (block, what) = match v.kind() {
             PhysicalKind::PointGet | PhysicalKind::BatchPointGet => unreachable!("built above"),
-            PhysicalKind::Show
-                if v.as_any()
-                    .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShow>()
-                    .is_some_and(|ps| {
-                        matches!(
-                            ps.contents.tp,
-                            tidb_parser::ast::ShowStmtType::Tables
-                                | tidb_parser::ast::ShowStmtType::TableStatus
-                        ) && ps
-                            .contents
-                            .db_name
-                            .eq_ignore_ascii_case("information_schema")
-                    }) =>
-            {
-                (
-                    "D06.6",
-                    "SHOW TABLES/TABLE STATUS FROM information_schema (remaining INFORMATION_SCHEMA table definitions)",
-                )
-            }
             PhysicalKind::Show
                 if v.as_any()
                     .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShow>()
@@ -1865,22 +1846,6 @@ impl ExecutorBuilder {
                 | T::ImportJobs
         ) {
             return None;
-        }
-        if matches!(v.contents.tp, T::Tables | T::TableStatus)
-            && v.contents
-                .db_name
-                .eq_ignore_ascii_case("information_schema")
-        {
-            let exact_defined = v.extractor.as_ref().is_some_and(|ext| {
-                let f = ext.field();
-                !f.is_empty()
-                    && tidb_infoschema::memtables::TABLE_NAME_TO_COLUMNS
-                        .iter()
-                        .any(|(n, _)| n.eq_ignore_ascii_case(f))
-            });
-            if !exact_defined {
-                return None;
-            }
         }
         let expr_ctx = sctx.get_expr_ctx();
         if v.contents.tp == T::CreateTable
