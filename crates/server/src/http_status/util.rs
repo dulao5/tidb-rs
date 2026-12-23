@@ -1,3 +1,5 @@
+//! go-file: pkg/server/handler/util.go
+//!
 //! Shared HTTP status-port response, JSON formatting, and query/form parsing helpers
 //! (`pkg/server/handler/util.go`, block `D03.2`).
 

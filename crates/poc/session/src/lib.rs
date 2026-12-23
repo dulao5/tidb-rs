@@ -3880,6 +3880,10 @@ impl router::PocEngine for PocState {
         }
     }
 
+    fn set_active_roles_from_new(&mut self, roles: Vec<tidb_parser::auth::RoleIdentity>) {
+        self.active_roles = roles;
+    }
+
     // glue: the PoC side of the new-stack SET back-sync (specs/D12.12-set §3.3)
     fn set_session_values_from_new(&mut self, changed: &[(String, String)]) -> Vec<String> {
         let Ok(vars) = self.default_vars_mut() else {
@@ -10073,7 +10077,8 @@ mod kill_and_guard_tests {
             ServerSessionManager::new_standalone(),
             None,
             Arc::new(AtomicBool::new(true)),
-        );
+        )
+        .unwrap();
         let new_srv = Server::new_server(
             startup_cfg,
             Arc::new(StubDriver),

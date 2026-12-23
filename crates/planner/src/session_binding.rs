@@ -669,6 +669,7 @@ fn parse_one_stmt_raw_err(sql: &str, charset: &str, collation: &str) -> Result<S
 /// `getHintsForSQL` (`EXPLAIN FORMAT='hint'`) and `hints.Restore()` so callers validate in exact
 /// Go order (`ParseOneStmt` -> `ParseHintsSet` -> `getHintsForSQL` -> `hints.Restore()`/warns).
 // go-part: pkg/bindinfo/binding.go prepareHints L1
+// go: pkg/bindinfo/binding_match.go isFuzzyBinding L2 (inlined as table_names.iter().any(|(s, _)| s == "*"))
 pub fn begin_prepare_session_binding(
     rec: RawSessionBindingRecord,
 ) -> Result<PendingSessionBinding, Error> {

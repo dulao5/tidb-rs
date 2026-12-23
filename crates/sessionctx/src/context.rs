@@ -1,4 +1,5 @@
 //! go-file: pkg/sessionctx/context.go
+//! go-file: pkg/bindinfo/binding.go
 //!
 //! Block D00.1 holds two functions of this file: `basicCtxType.String` and
 //! `ValidateSnapshotReadTS`. The `sessionctx.Context` interface itself is the session (N2 §3.1:

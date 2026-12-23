@@ -151,7 +151,7 @@ impl Ctx {
     /// error becomes a warning, so the parse does not fail on it. Go skips a
     /// `parserDepthLimitError`, which only its scanner appends (`lexer.go:346`); `errors` holds
     /// grammar-action errors only, so that branch never applies here.
-    // go: pkg/parser/lexer.go Scanner.lastErrorAsWarn L1 (called as Parser.lastErrorAsWarn, yy_parser.go:195-197)
+    // go: pkg/parser/lexer.go Scanner.lastErrorAsWarn L2 (called as Parser.lastErrorAsWarn, yy_parser.go:195-197)
     pub fn last_error_as_warn(&self) {
         let last = self.errors.borrow_mut().pop();
         if let Some(e) = last {

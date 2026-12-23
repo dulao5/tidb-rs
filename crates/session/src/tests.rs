@@ -14179,13 +14179,13 @@ async fn restricted_sql_executor_runs_isolated_internal_session_and_propagates_w
 
     let res = exec
         .exec_restricted_sql_async(
-            "SELECT DATABASE() AS db, @@session.time_zone AS tz, @@session.tidb_opt_use_invisible_indexes AS inv, 1 + 1 AS sum_col",
+            "SELECT DATABASE() AS db, @@session.time_zone AS tz, @@session.tidb_opt_use_invisible_indexes AS inv, 1 + 1 AS sum_col, @@session.tidb_constraint_check_in_place_pessimistic AS ccp",
             &[],
             RestrictedSqlOptions::default(),
         )
         .await
         .expect("restricted SQL must execute on isolated internal session without privilege denial");
-    assert_eq!(res.columns, vec!["db", "tz", "inv", "sum_col"]);
+    assert_eq!(res.columns, vec!["db", "tz", "inv", "sum_col", "ccp"]);
     assert_eq!(res.rows.len(), 1);
     assert!(
         res.rows[0][0].is_null(),
@@ -14202,6 +14202,11 @@ async fn restricted_sql_executor_runs_isolated_internal_session_and_propagates_w
         "internal session must share optimizer_use_invisible_indexes"
     );
     assert_eq!(res.rows[0][3].get_int64(), 2);
+    assert_eq!(
+        res.rows[0][4].to_string().unwrap(),
+        b"1",
+        "internal session must set tidb_constraint_check_in_place_pessimistic=ON matching Go createSessionFunc"
+    );
 
     // 2. RAII guard clears internal session's inspection_table_cache reference immediately.
     drop(exec);
@@ -14407,4 +14412,236 @@ async fn source_stmt_trace_info_propagates_across_point_get_batch_point_get_and_
             "next command must snapshot updated alias_v3, got: {captured_next:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn set_role_end_to_end_privileges_current_role_show_grants_and_errors() {
+    use tidb_base::mysql::{PrivilegeType, SelectPriv};
+    use tidb_parser::auth::{RoleIdentity, UserIdentity};
+    use tidb_privilege::{
+        DynamicPrivRecord, Handle as PrivHandle, MySQLPrivilege, TablesPrivRecord, UserPrivileges,
+        UserRecord,
+    };
+
+    let mut mp = MySQLPrivilege::new();
+    mp.add_user(UserRecord::new("%", "u1", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "r1", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "r2", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "r_parent", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "r_ungranted", PrivilegeType(0)));
+    // r1 grants SELECT on test.sbtest1; r_parent grants SELECT on test.t2 via r2 -> r_parent.
+    mp.add_table_priv(TablesPrivRecord::new(
+        "r1", "%", "test", "sbtest1", SelectPriv,
+    ));
+    mp.add_table_priv(TablesPrivRecord::new(
+        "r_parent", "%", "test", "t2", SelectPriv,
+    ));
+    mp.add_role_edge("r1", "%", "u1", "%");
+    mp.add_role_edge("r2", "%", "u1", "%");
+    mp.add_role_edge("r_parent", "%", "r2", "%");
+    mp.add_default_role("u1", "%", "r1", "%");
+    mp.sort_all();
+
+    let priv_handle = Arc::new(PrivHandle::new(mp));
+    let pm = Arc::new(UserPrivileges::new("u1", "%", Arc::clone(&priv_handle)));
+
+    let store = MockStore::new(100);
+    let mut s = session(&store);
+    s.set_domain_info_schema(join_info_schema());
+    s.set_privilege_manager(Some(pm));
+    s.vars_mut().current_db = "test".to_owned();
+    s.vars_mut().user = Some(UserIdentity {
+        username: "u1".to_owned(),
+        hostname: "127.0.0.1".to_owned(),
+        current_user: false,
+        auth_username: "u1".to_owned(),
+        auth_hostname: "%".to_owned(),
+        auth_plugin: String::new(),
+    });
+    s.vars_mut().active_roles = vec![RoleIdentity {
+        username: "r1".to_owned(),
+        hostname: "%".to_owned(),
+    }];
+
+    async fn query_strings(s: &mut Session, sql: &str) -> Result<Vec<String>, tidb_base::Error> {
+        let mut out = Vec::new();
+        if let Some(mut rs) = s.execute_stmt(parse(sql), sql).await? {
+            let mut chk = rs.new_chunk()?;
+            loop {
+                rs.next(s, &mut chk).await?;
+                if chk.num_rows() == 0 {
+                    break;
+                }
+                for row in 0..chk.num_rows() {
+                    out.push(String::from_utf8_lossy(chk.get_row(row).get_string(0)).into_owned());
+                }
+            }
+            rs.close(s).await?;
+        }
+        Ok(out)
+    }
+
+    // Initially default role r1 is active: SELECT on test.sbtest1 allowed, test.t2 denied (1142).
+    assert_eq!(
+        query_strings(&mut s, "SELECT CURRENT_ROLE()")
+            .await
+            .unwrap(),
+        vec!["`r1`@`%`"]
+    );
+    assert!(
+        query_strings(&mut s, "SELECT 1 FROM test.sbtest1")
+            .await
+            .is_ok()
+    );
+    let err = query_strings(&mut s, "SELECT 1 FROM test.t2")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), 1142);
+
+    // SET ROLE NONE clears active roles and immediately revokes test.sbtest1 access.
+    query_strings(&mut s, "SET ROLE NONE").await.unwrap();
+    assert_eq!(
+        query_strings(&mut s, "SELECT CURRENT_ROLE()")
+            .await
+            .unwrap(),
+        vec!["NONE"]
+    );
+    assert_eq!(
+        query_strings(&mut s, "SELECT 1 FROM test.sbtest1")
+            .await
+            .unwrap_err()
+            .code(),
+        1142
+    );
+
+    // SET ROLE r2, r2 (duplicate dedup) activates transitive r_parent -> test.t2 allowed, test.sbtest1 denied.
+    query_strings(&mut s, "SET ROLE r2, r2").await.unwrap();
+    assert_eq!(
+        query_strings(&mut s, "SELECT CURRENT_ROLE()")
+            .await
+            .unwrap(),
+        vec!["`r2`@`%`"]
+    );
+    assert!(query_strings(&mut s, "SELECT 1 FROM test.t2").await.is_ok());
+    assert_eq!(
+        query_strings(&mut s, "SELECT 1 FROM test.sbtest1")
+            .await
+            .unwrap_err()
+            .code(),
+        1142
+    );
+    let grants = query_strings(&mut s, "SHOW GRANTS").await.unwrap();
+    assert!(
+        grants
+            .iter()
+            .any(|g| g.contains("GRANT SELECT ON `test`.`t2` TO 'u1'@'%'")),
+        "SHOW GRANTS should reflect active role r2 -> r_parent: {grants:?}"
+    );
+
+    // SET ROLE ALL activates both r1 and r2.
+    query_strings(&mut s, "SET ROLE ALL").await.unwrap();
+    assert_eq!(
+        query_strings(&mut s, "SELECT CURRENT_ROLE()")
+            .await
+            .unwrap(),
+        vec!["`r1`@`%`,`r2`@`%`"]
+    );
+    assert!(
+        query_strings(&mut s, "SELECT 1 FROM test.sbtest1")
+            .await
+            .is_ok()
+    );
+    assert!(query_strings(&mut s, "SELECT 1 FROM test.t2").await.is_ok());
+
+    // SET ROLE ALL EXCEPT r2, nonexistent_role keeps only r1 (nonexistent in EXCEPT is ignored).
+    query_strings(&mut s, "SET ROLE ALL EXCEPT r2, nonexistent_role")
+        .await
+        .unwrap();
+    assert_eq!(
+        query_strings(&mut s, "SELECT CURRENT_ROLE()")
+            .await
+            .unwrap(),
+        vec!["`r1`@`%`"]
+    );
+    assert!(
+        query_strings(&mut s, "SELECT 1 FROM test.sbtest1")
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        query_strings(&mut s, "SELECT 1 FROM test.t2")
+            .await
+            .unwrap_err()
+            .code(),
+        1142
+    );
+
+    // Ungranted direct role, transitive-only role, and nonexistent role fail with 3530 and preserve active_roles.
+    for bad_sql in [
+        "SET ROLE r_ungranted",
+        "SET ROLE r_parent",
+        "SET ROLE no_such_role",
+        "SET ROLE r1, no_such_role",
+    ] {
+        let err = query_strings(&mut s, bad_sql).await.unwrap_err();
+        assert_eq!(err.code(), 3530, "expected 3530 for `{bad_sql}`, got {err}");
+        assert_eq!(
+            query_strings(&mut s, "SELECT CURRENT_ROLE()")
+                .await
+                .unwrap(),
+            vec!["`r1`@`%`"],
+            "failed `{bad_sql}` must not clobber active_roles"
+        );
+    }
+
+    // SET ROLE DEFAULT restores r1 after switching to NONE.
+    query_strings(&mut s, "SET ROLE NONE").await.unwrap();
+    query_strings(&mut s, "SET ROLE DEFAULT").await.unwrap();
+    assert_eq!(
+        query_strings(&mut s, "SELECT CURRENT_ROLE()")
+            .await
+            .unwrap(),
+        vec!["`r1`@`%`"]
+    );
+
+    // PREPARE / EXECUTE SET ROLE works on the new stack.
+    query_strings(&mut s, "PREPARE p_role FROM 'SET ROLE r2'")
+        .await
+        .unwrap();
+    query_strings(&mut s, "EXECUTE p_role").await.unwrap();
+    assert_eq!(
+        query_strings(&mut s, "SELECT CURRENT_ROLE()")
+            .await
+            .unwrap(),
+        vec!["`r2`@`%`"]
+    );
+    query_strings(&mut s, "DEALLOCATE PREPARE p_role")
+        .await
+        .unwrap();
+
+    // Under tidb_restricted_read_only = ON, SET ROLE returns 1836 (ErrReadOnlyMode) unless RESTRICTED_REPLICA_WRITER_ADMIN is held.
+    let prev_rro = tidb_sessionctx::variable::tidb_vars::RestrictedReadOnly
+        .swap(true, std::sync::atomic::Ordering::SeqCst);
+    let rro_err = query_strings(&mut s, "SET ROLE NONE").await;
+    // Grant RESTRICTED_REPLICA_WRITER_ADMIN to u1 -> allowed under read-only mode.
+    let mut mp2 = (*priv_handle.get()).clone();
+    mp2.add_dynamic_priv(DynamicPrivRecord::new(
+        "u1",
+        "%",
+        "RESTRICTED_REPLICA_WRITER_ADMIN",
+        false,
+    ));
+    mp2.sort_all();
+    priv_handle.replace(mp2);
+    let rro_ok = query_strings(&mut s, "SET ROLE NONE").await;
+    tidb_sessionctx::variable::tidb_vars::RestrictedReadOnly
+        .store(prev_rro, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(rro_err.unwrap_err().code(), 1836);
+    rro_ok.unwrap();
+    assert_eq!(
+        query_strings(&mut s, "SELECT CURRENT_ROLE()")
+            .await
+            .unwrap(),
+        vec!["NONE"]
+    );
 }

@@ -28,7 +28,8 @@ use tidb_model::TableCacheStatusDisable;
 use tidb_observe::plancodec::codec::compress;
 use tidb_observe::tipb_explain::marshal_explain_data;
 use tidb_parser::ast::{
-    self, BeginStmt, CommitStmt, KillStmt, RollbackStmt, SetSessionStatesStmt, UseStmt,
+    self, BeginStmt, CommitStmt, KillStmt, RollbackStmt, SetRoleStmt, SetRoleStmtType,
+    SetSessionStatesStmt, UseStmt,
 };
 use tidb_sessionctx::exprctx::ExprContextRef;
 use tidb_sessionctx::stmtctx::StatementContext;
@@ -105,6 +106,13 @@ pub struct SimpleUseStmt {
     pub db_name: String,
 }
 
+/// Lowered fields of `ast.SetRoleStmt` carried by [`Simple`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimpleSetRoleStmt {
+    pub set_role_opt: SetRoleStmtType,
+    pub role_list: Vec<tidb_parser::auth::RoleIdentity>,
+}
+
 /// Statements handled directly by `SimpleExec`.
 #[derive(Clone, Debug)]
 pub enum SimpleStmt {
@@ -114,6 +122,7 @@ pub enum SimpleStmt {
     Commit(SimpleCommitStmt),
     Rollback(SimpleRollbackStmt),
     Use(SimpleUseStmt),
+    SetRole(SimpleSetRoleStmt),
 }
 
 /// `plannercore.Simple`: non-relational utility statement plan (`KILL`, `SET SESSION_STATES`,
@@ -237,6 +246,24 @@ impl Simple {
             ctx,
             SimpleStmt::Use(SimpleUseStmt {
                 db_name: raw.db_name.clone(),
+            }),
+            0,
+            resolve_ctx,
+        )
+    }
+
+    /// Constructs a [`Simple`] plan from an `ast::SetRoleStmt`.
+    // glue: constructor of plannercore.Simple for SetRoleStmt
+    pub fn from_set_role(
+        ctx: &PlanCtx<'_>,
+        raw: &SetRoleStmt,
+        resolve_ctx: Option<ContextRef>,
+    ) -> Simple {
+        Self::from_stmt(
+            ctx,
+            SimpleStmt::SetRole(SimpleSetRoleStmt {
+                set_role_opt: raw.set_role_opt,
+                role_list: raw.role_list.clone(),
             }),
             0,
             resolve_ctx,
