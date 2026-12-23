@@ -9066,9 +9066,11 @@ impl<'ast> PlanBuilder<'ast> {
         };
         use crate::core::memtable_predicate_extractor::{
             ClusterLogTableExtractor, ClusterTableExtractor, HotRegionsHistoryTableExtractor,
-            MemTablePredicateExtractor, MetricSummaryTableExtractor, MetricTableExtractor,
-            SlowQueryExtractor, StatementsSummaryExtractor, TableStorageStatsExtractor,
-            TiFlashSystemTableExtractor, TiKVRegionStatusExtractor, TikvRegionPeersExtractor,
+            InspectionResultTableExtractor, InspectionRuleTableExtractor,
+            InspectionSummaryTableExtractor, MemTablePredicateExtractor,
+            MetricSummaryTableExtractor, MetricTableExtractor, SlowQueryExtractor,
+            StatementsSummaryExtractor, TableStorageStatsExtractor, TiFlashSystemTableExtractor,
+            TiKVRegionStatusExtractor, TikvRegionPeersExtractor,
         };
         use tidb_infoschema::memtables::{
             TableAnalyzeStatus, TableAttributes, TableCharacterSets, TableCheckConstraints,
@@ -9077,18 +9079,18 @@ impl<'ast> PlanBuilder<'ast> {
             TableClusterInfo, TableClusterLoad, TableClusterLog, TableClusterSystemInfo,
             TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
             TableColumns, TableConstraints, TableDDLJobs, TableDataLockWaits, TableDeadlocks,
-            TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
-            TableMemoryUsageOpsHistory, TableMetricSummary, TableMetricSummaryByLabel,
-            TableMetricTables, TablePartitions, TablePlacementPolicies, TableProcesslist,
-            TableProfiling, TableReferConst, TableResourceGroups, TableRunawayWatches,
-            TableSchemaPrivileges, TableSchemata, TableSequences, TableSlowQuery,
-            TableStatementsSummary, TableStatementsSummaryEvicted, TableStatementsSummaryHistory,
-            TableStatistics, TableStorageStats, TableTablePrivileges, TableTables,
-            TableTiDBCheckConstraints, TableTiDBHotRegions, TableTiDBHotRegionsHistory,
-            TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx, TableTiFlashIndexes,
-            TableTiFlashSegments, TableTiFlashTables, TableTiKVRegionPeers, TableTiKVRegionStatus,
-            TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
-            TableVariablesInfo, TableViews,
+            TableEngines, TableInspectionResult, TableInspectionRules, TableInspectionSummary,
+            TableKeyColumn, TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory,
+            TableMetricSummary, TableMetricSummaryByLabel, TableMetricTables, TablePartitions,
+            TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst,
+            TableResourceGroups, TableRunawayWatches, TableSchemaPrivileges, TableSchemata,
+            TableSequences, TableSlowQuery, TableStatementsSummary, TableStatementsSummaryEvicted,
+            TableStatementsSummaryHistory, TableStatistics, TableStorageStats,
+            TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions,
+            TableTiDBHotRegionsHistory, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
+            TableTiFlashIndexes, TableTiFlashSegments, TableTiFlashTables, TableTiKVRegionPeers,
+            TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes,
+            TableUserPrivileges, TableVariablesInfo, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -9108,6 +9110,24 @@ impl<'ast> PlanBuilder<'ast> {
                     TableStatementsSummary | TableStatementsSummaryHistory => {
                         (true, Some(Box::new(StatementsSummaryExtractor::default())))
                     }
+                    TableInspectionResult => {
+                        query_time_range = self.time_range_for_summary_table(ctx);
+                        (
+                            true,
+                            Some(Box::new(InspectionResultTableExtractor::default())),
+                        )
+                    }
+                    TableInspectionSummary => {
+                        query_time_range = self.time_range_for_summary_table(ctx);
+                        (
+                            true,
+                            Some(Box::new(InspectionSummaryTableExtractor::default())),
+                        )
+                    }
+                    TableInspectionRules => (
+                        true,
+                        Some(Box::new(InspectionRuleTableExtractor::default())),
+                    ),
                     TableMetricSummary | TableMetricSummaryByLabel => {
                         query_time_range = self.time_range_for_summary_table(ctx);
                         (true, Some(Box::new(MetricSummaryTableExtractor::default())))

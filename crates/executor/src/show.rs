@@ -679,6 +679,7 @@ impl ShowExec {
             ShowStmtType::PlacementForTable => self.fetch_show_placement_for_table().await,
             ShowStmtType::PlacementForPartition => self.fetch_show_placement_for_partition().await,
             ShowStmtType::Affinity => self.fetch_show_affinity().await,
+            ShowStmtType::ImportJobs => self.fetch_show_import_jobs().await,
             _ => Ok(()),
         }
     }

@@ -3940,7 +3940,7 @@ mod tests {
             affinity_path.clone(),
             DiagHttpResponse {
                 status: 200,
-                body: br#"{"affinity_groups":{"_tidb_t_10":{"id":"_tidb_t_10","leader_store_id":1,"voter_store_ids":[1,2,3],"phase":"stable","region_count":4,"affinity_region_count":4}}}"#.to_vec(),
+                body: br#"{"affinity_groups":{"_tidb_t_10":{"id":"_tidb_t_10","leader_store_id":1,"voter_store_ids":[1,2,3],"phase":"stable","region_count":4,"affinity_region_count":4},"_tidb_t_null":null}}"#.to_vec(),
             },
         );
         let diag2 = MockPdHttpDiag {
@@ -3962,6 +3962,7 @@ mod tests {
         assert!(missing_bundle.rules.is_empty());
         let groups = cli2.get_all_affinity_groups().await.unwrap();
         assert_eq!(groups.len(), 1);
+        assert!(!groups.contains_key("_tidb_t_null"));
         assert_eq!(groups["_tidb_t_10"].leader_store_id, 1);
         assert_eq!(groups["_tidb_t_10"].voter_store_ids, vec![1, 2, 3]);
         assert_eq!(groups["_tidb_t_10"].phase, "stable");
@@ -3977,5 +3978,26 @@ mod tests {
                 "/pd/api/v1/scheduler-config/unregistered-scheduler/list".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn pd_affinity_groups_response_deserializes_null_entries_and_null_map() {
+        let resp: PdAffinityGroupsResponse = serde_json::from_str(
+            r#"{"affinity_groups":{"_tidb_t_10":{"id":"_tidb_t_10","leader_store_id":2,"voter_store_ids":null,"phase":"pending"},"_tidb_t_null":null}}"#,
+        )
+        .unwrap();
+        let filtered: BTreeMap<String, PdAffinityGroupState> = resp
+            .affinity_groups
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|s| (k, s)))
+            .collect();
+        assert_eq!(filtered.len(), 1);
+        assert!(!filtered.contains_key("_tidb_t_null"));
+        assert_eq!(filtered["_tidb_t_10"].leader_store_id, 2);
+        assert!(filtered["_tidb_t_10"].voter_store_ids.is_empty());
+
+        let null_map: PdAffinityGroupsResponse =
+            serde_json::from_str(r#"{"affinity_groups":null}"#).unwrap();
+        assert!(null_map.affinity_groups.is_empty());
     }
 }
