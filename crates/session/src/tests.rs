@@ -3955,12 +3955,20 @@ fn session_eval_context_privileges_and_optional_props() {
             .unwrap()
             .is_empty()
     );
-    // The remaining unported session properties answer a boundary error when taken.
-    let e = AdvisoryLockPropReader
-        .advisory_lock_ctx(dyn_ctx)
-        .err()
-        .unwrap();
-    assert_eq!(blocked(&e), Some("D05.3"));
+    // Advisory locks: `RELEASE_LOCK` / `RELEASE_ALL_LOCKS` return `false` / `0` (session never
+    // holds a lock); `GET_LOCK` / `IS_FREE_LOCK` / `IS_USED_LOCK` write to `mysql.advisory_locks`
+    // and stay permanently blocked (X).
+    let lock_ctx = AdvisoryLockPropReader.advisory_lock_ctx(dyn_ctx).unwrap();
+    assert!(!lock_ctx.release_advisory_lock("k"));
+    assert_eq!(lock_ctx.release_all_advisory_locks(), 0);
+    assert_eq!(
+        blocked(&lock_ctx.get_advisory_lock("k", 0).unwrap_err()),
+        Some("X")
+    );
+    assert_eq!(
+        blocked(&lock_ctx.is_used_advisory_lock("k").unwrap_err()),
+        Some("X")
+    );
     use tidb_sessionctx::exprctx::UserVarsReader as _;
     let sv = SessionVarsPropReader.get_session_vars(dyn_ctx).unwrap();
     sv.set_string_user_var("Foo", b"bar", "");
@@ -14889,4 +14897,394 @@ async fn set_resource_group_and_hint_end_to_end() {
         tidb_base::terror::to_sql_error(&err).code,
         tidb_base::errno::ErrReadOnlyMode
     );
+}
+
+#[tokio::test]
+async fn d053_c1_parse_bytes_loads_global_sql_mode_metrics_and_rollback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tidb_parser::ast;
+
+    struct CustomGlobal {
+        sql_mode: String,
+        fail_load: Arc<AtomicBool>,
+    }
+    impl GlobalVarAccessor for CustomGlobal {
+        fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+            if self.fail_load.load(Ordering::SeqCst) {
+                return Err(tidb_base::errors::new("injected global sysvar load error"));
+            }
+            if name == "sql_mode" {
+                return Ok(self.sql_mode.clone());
+            }
+            Defaults.get_global_sys_var(name)
+        }
+        fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+            Ok(())
+        }
+        fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+            Ok(String::new())
+        }
+        fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    let store = MockStore::new(100);
+    let fail_load = Arc::new(AtomicBool::new(false));
+    let mut s = Session::with_store(
+        Dialect::MySQL,
+        Box::new(CustomGlobal {
+            sql_mode: "ANSI_QUOTES".to_owned(),
+            fail_load: Arc::clone(&fail_load),
+        }),
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Arc::clone(&store) as Arc<dyn Oracle>,
+    );
+    s.core.sctx.set_connection_id(41);
+
+    // 1. First parse on a fresh session loads global `sql_mode = ANSI_QUOTES` before parsing so
+    // `"a"` is parsed as an identifier (`ColumnNameExpr`), not a string literal.
+    crate::metrics::init();
+    let parse_count = |sql_type: &str| -> u64 {
+        let prefix =
+            format!("tidb_session_parse_duration_seconds_count{{sql_type=\"{sql_type}\"}} ");
+        tidb_metrics::gather_text()
+            .lines()
+            .find_map(|l| l.strip_prefix(&prefix)?.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let before_general = parse_count("general");
+    let parsed = s
+        .parse_bytes(b"SELECT \"a\" FROM t")
+        .expect("parse with global ANSI_QUOTES");
+    let ast::Stmt::Select(sel) = &parsed.output.stmts[0] else {
+        panic!("expected SELECT stmt");
+    };
+    assert!(
+        matches!(sel.fields.fields[0].expr, Some(ast::Expr::Column(_))),
+        "expected ANSI_QUOTES identifier column, got {:?}",
+        sel.fields.fields[0].expr
+    );
+    assert!(s.vars().duration_parse > 0);
+    assert!(parse_count("general") > before_general);
+
+    // 2. Internal session strips ModeNoBackslashEscapes in `parse_sql` (Go session.go:1394-1396)
+    // and records parse duration under `sql_type="internal"`.
+    s.vars_mut().in_restricted_sql = true;
+    s.vars_mut().sql_mode |= tidb_base::mysql::ModeNoBackslashEscapes.0;
+    let before_internal = parse_count("internal");
+    let internal_parsed = s
+        .parse_bytes(b"SELECT '\\''")
+        .expect("internal session must ignore ModeNoBackslashEscapes");
+    assert_eq!(internal_parsed.output.stmts.len(), 1);
+    assert!(parse_count("internal") > before_internal);
+    s.vars_mut().in_restricted_sql = false;
+
+    // 3. Syntax error calls `rollback_on_error()`: rolls back a pending non-explicit txn
+    // (`!in_txn()`) and appends the syntax error to StmtCtx when `!in_restricted_sql`.
+    let pending_req = || tidb_sessiontxn::EnterNewTxnRequest {
+        tp: tidb_sessiontxn::EnterNewTxnType::EnterNewTxnDefault,
+        provider: None,
+        txn_mode: String::new(),
+        causal_consistency_only: false,
+        stale_read_ts: 0,
+    };
+    s.core
+        .txn_manager
+        .enter_new_txn(&mut s.core.sctx, pending_req())
+        .await
+        .unwrap();
+    assert!(!s.vars().in_txn());
+    assert!(s.core.sctx.txn.valid_or_pending());
+    let err = s.parse_bytes(b"SELECT FROM").err().expect("syntax error");
+    assert_eq!(err.code(), 1064, "expected syntax error 1064, got {err}");
+    assert!(
+        !s.core.sctx.txn.valid_or_pending(),
+        "syntax error in parse_bytes must call rollback_on_error() on pending non-explicit txn"
+    );
+    assert!(
+        s.vars()
+            .stmt_ctx()
+            .get_warnings()
+            .iter()
+            .any(|w| w.err.code() == 1064),
+        "syntax error must be recorded in StmtCtx when !in_restricted_sql"
+    );
+
+    // 4. Error from `load_common_global_variables_if_needed` returns before parsing with NO
+    // rollback even when `!in_txn()` and a pending txn is present (Go session.go:1578-1580).
+    let fail_load2 = Arc::new(AtomicBool::new(true));
+    let mut s2 = Session::with_store(
+        Dialect::MySQL,
+        Box::new(CustomGlobal {
+            sql_mode: String::new(),
+            fail_load: Arc::clone(&fail_load2),
+        }),
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Arc::clone(&store) as Arc<dyn Oracle>,
+    );
+    s2.core
+        .txn_manager
+        .enter_new_txn(&mut s2.core.sctx, pending_req())
+        .await
+        .unwrap();
+    assert!(!s2.vars().in_txn());
+    assert!(s2.core.sctx.txn.valid_or_pending());
+    let err = s2
+        .parse_bytes(b"SELECT 1")
+        .err()
+        .expect("load error must fail parse_bytes");
+    assert!(
+        err.to_string()
+            .contains("injected global sysvar load error"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        s2.core.sctx.txn.valid_or_pending(),
+        "load_common_global_variables_if_needed error must NOT call rollback_on_error()"
+    );
+}
+
+#[tokio::test]
+async fn d053_c1_set_global_instance_scope_and_privileges() {
+    use tidb_base::mysql::PrivilegeType;
+    use tidb_parser::auth::UserIdentity;
+    use tidb_privilege::{
+        DynamicPrivRecord, Handle as PrivHandle, MySQLPrivilege, UserPrivileges, UserRecord,
+    };
+
+    struct RestoreSlowThreshold(u64);
+    impl Drop for RestoreSlowThreshold {
+        fn drop(&mut self) {
+            let v = self.0;
+            tidb_base::config::update_global_config(|c| c.instance.slow_threshold = v);
+        }
+    }
+
+    let orig = tidb_base::config::get_global_config()
+        .instance
+        .slow_threshold;
+    let _guard = RestoreSlowThreshold(orig);
+
+    let store = MockStore::new(100);
+    let mut s = session(&store);
+    s.set_domain_info_schema(join_info_schema());
+
+    // 1. SET GLOBAL on an INSTANCE-scope variable executes through SetExecutor -> Session::set_global_sys_var.
+    s.execute_stmt(
+        parse("SET GLOBAL tidb_slow_log_threshold = 4321"),
+        "SET GLOBAL tidb_slow_log_threshold = 4321",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tidb_base::config::get_global_config()
+            .instance
+            .slow_threshold,
+        4321
+    );
+
+    // 2. SET GLOBAL <instance_var> = DEFAULT resets to compiled-in default (300).
+    s.execute_stmt(
+        parse("SET GLOBAL tidb_slow_log_threshold = DEFAULT"),
+        "SET GLOBAL tidb_slow_log_threshold = DEFAULT",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tidb_base::config::get_global_config()
+            .instance
+            .slow_threshold,
+        300
+    );
+
+    // 3. Legacy instance scope (`SET tidb_slow_log_threshold = 4322` with
+    // `tidb_enable_legacy_instance_scope = ON`) promotes to global and appends ErrInstanceScope warning.
+    s.execute_stmt(
+        parse("SET tidb_slow_log_threshold = 4322"),
+        "SET tidb_slow_log_threshold = 4322",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tidb_base::config::get_global_config()
+            .instance
+            .slow_threshold,
+        4322
+    );
+    assert!(
+        s.vars()
+            .stmt_ctx()
+            .get_warnings()
+            .iter()
+            .any(|w| w.err.code() == 8142),
+        "expected ErrInstanceScope (8142) warning, got {:?}",
+        s.vars().stmt_ctx().get_warnings()
+    );
+
+    // 4. With `tidb_enable_legacy_instance_scope = OFF`, non-GLOBAL SET fails with ErrIncorrectGlobalLocalVar (1229).
+    s.execute_stmt(
+        parse("SET tidb_enable_legacy_instance_scope = OFF"),
+        "SET tidb_enable_legacy_instance_scope = OFF",
+    )
+    .await
+    .unwrap();
+    let err = s
+        .execute_stmt(
+            parse("SET tidb_slow_log_threshold = 4323"),
+            "SET tidb_slow_log_threshold = 4323",
+        )
+        .await
+        .err()
+        .expect("non-GLOBAL SET of INSTANCE var with legacy switch OFF must fail");
+    assert_eq!(
+        err.code(),
+        1229,
+        "expected ErrIncorrectGlobalLocalVar, got {err}"
+    );
+
+    // 5. Privilege check: unprivileged user is denied `SET GLOBAL <instance_var>` with 1227
+    // (SUPER or SYSTEM_VARIABLES_ADMIN), and allowed once SYSTEM_VARIABLES_ADMIN is granted.
+    let mut mp = MySQLPrivilege::new();
+    mp.add_user(UserRecord::new("%", "u_nopriv", PrivilegeType(0)));
+    mp.sort_all();
+    let priv_handle = Arc::new(PrivHandle::new(mp));
+    let pm = Arc::new(UserPrivileges::new(
+        "u_nopriv",
+        "%",
+        Arc::clone(&priv_handle),
+    ));
+    s.set_privilege_manager(Some(pm));
+    s.vars_mut().user = Some(UserIdentity {
+        username: "u_nopriv".to_owned(),
+        hostname: "127.0.0.1".to_owned(),
+        current_user: false,
+        auth_username: "u_nopriv".to_owned(),
+        auth_hostname: "%".to_owned(),
+        auth_plugin: String::new(),
+    });
+    let err = s
+        .execute_stmt(
+            parse("SET GLOBAL tidb_slow_log_threshold = 4324"),
+            "SET GLOBAL tidb_slow_log_threshold = 4324",
+        )
+        .await
+        .err()
+        .expect("unprivileged SET GLOBAL must fail");
+    assert_eq!(
+        err.code(),
+        1227,
+        "expected ErrSpecificAccessDenied 1227, got {err}"
+    );
+
+    let mut mp2 = (*priv_handle.get()).clone();
+    mp2.add_dynamic_priv(DynamicPrivRecord::new(
+        "u_nopriv",
+        "%",
+        "SYSTEM_VARIABLES_ADMIN",
+        false,
+    ));
+    mp2.sort_all();
+    priv_handle.replace(mp2);
+    s.execute_stmt(
+        parse("SET GLOBAL tidb_slow_log_threshold = 4324"),
+        "SET GLOBAL tidb_slow_log_threshold = 4324",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tidb_base::config::get_global_config()
+            .instance
+            .slow_threshold,
+        4324
+    );
+
+    // 6. Non-instance SET GLOBAL remains refused as `blocked-by:X`.
+    let err = s
+        .execute_stmt(
+            parse("SET GLOBAL max_allowed_packet = 67108864"),
+            "SET GLOBAL max_allowed_packet = 67108864",
+        )
+        .await
+        .err()
+        .expect("non-instance SET GLOBAL must fail");
+    assert_eq!(
+        tidb_base::blocked::blocked_by(&err),
+        Some("X"),
+        "non-instance SET GLOBAL must remain blocked-by:X, got {err}"
+    );
+}
+
+#[tokio::test]
+async fn d053_c1_advisory_lock_release_zero_and_acquire_blocked() {
+    let store = MockStore::new(100);
+    let mut s = session(&store);
+    s.set_domain_info_schema(join_info_schema());
+
+    async fn query_i64(s: &mut Session, sql: &str) -> Result<i64, tidb_base::Error> {
+        let mut rs = s
+            .execute_stmt(parse(sql), sql)
+            .await?
+            .expect("SELECT must return a RecordSet");
+        let mut chk = rs.new_chunk()?;
+        rs.next(s, &mut chk).await?;
+        let val = chk.get_row(0).get_int64(0);
+        rs.close(s).await?;
+        Ok(val)
+    }
+
+    // RELEASE_LOCK and RELEASE_ALL_LOCKS return 0 on the read-only node (session never holds a lock).
+    assert_eq!(
+        query_i64(&mut s, "SELECT RELEASE_LOCK('k')").await.unwrap(),
+        0
+    );
+    assert_eq!(
+        query_i64(&mut s, "SELECT RELEASE_ALL_LOCKS()")
+            .await
+            .unwrap(),
+        0
+    );
+
+    // GET_LOCK, IS_FREE_LOCK, and IS_USED_LOCK stay permanently refused with 1235 (`blocked-by:X`).
+    for sql in [
+        "SELECT GET_LOCK('k', 0)",
+        "SELECT IS_FREE_LOCK('k')",
+        "SELECT IS_USED_LOCK('k')",
+    ] {
+        let err = query_i64(&mut s, sql).await.unwrap_err();
+        assert_eq!(
+            tidb_base::blocked::blocked_by(&err),
+            Some("X"),
+            "{sql} must return blocked-by:X, got {err}"
+        );
+        assert_eq!(err.code(), 1235, "{sql} must return 1235, got {err}");
+    }
+
+    assert!(!s.release_advisory_lock("k"));
+    assert_eq!(s.release_all_advisory_locks(), 0);
+    s.close();
+}
+
+#[test]
+fn d053_c1_last_insert_id_and_session_accessors() {
+    let store = MockStore::new(100);
+    let mut s = session(&store);
+
+    // LastInsertID falls back to StmtCtx.insert_id when LastInsertID == 0 (Go session.go:355-360).
+    s.vars().stmt_ctx().set_last_insert_id(0);
+    s.vars_mut().stmt_ctx_mut().insert_id = 77;
+    assert_eq!(s.last_insert_id(), 77);
+    s.vars().stmt_ctx().set_last_insert_id(99);
+    assert_eq!(s.last_insert_id(), 99);
+
+    s.set_port("54321");
+    assert_eq!(s.vars().port, "54321");
+    s.set_compression_algorithm(2);
+    assert_eq!(s.vars().compression_algorithm, 2);
+    s.set_compression_level(6);
+    assert_eq!(s.vars().compression_level, 6);
+    s.set_tls_state(None);
+    assert!(s.vars().tls_connection_state.is_none());
+    assert!(!s.is_ddl_owner());
+    assert_eq!(crate::session::get_db_names(s.vars()), vec![String::new()]);
 }

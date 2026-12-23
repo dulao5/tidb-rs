@@ -5,9 +5,9 @@ executor	40
 expression	1
 infoschema	7
 observe	1
-planner	85
+planner	83
 poc/session	2
-session	14
+session	13
 sessionctx	1
 sessiontxn	1
 store	3

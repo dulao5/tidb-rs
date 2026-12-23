@@ -2293,20 +2293,11 @@ impl SessCtx {
             let dur = create_time
                 .and_then(|ct| SystemTime::now().duration_since(ct).ok())
                 .unwrap_or_default();
-            tidb_metrics::transaction_ended_scoped(
+            Self::record_on_transaction_execution(
+                err.as_ref().err(),
+                counter,
                 dur,
                 is_pessimistic,
-                if err.is_ok() {
-                    tidb_metrics::TxnEnd::Commit
-                } else {
-                    tidb_metrics::TxnEnd::Abort
-                },
-                is_internal,
-            );
-            tidb_metrics::transaction_statement_num(
-                counter,
-                is_pessimistic,
-                err.is_ok(),
                 is_internal,
             );
             if let Err(e) = &err
@@ -2328,6 +2319,34 @@ impl SessCtx {
         se.clean_retry_info();
         drop(trace_guard);
         r
+    }
+
+    /// Records transaction execution duration and statement-count metrics on commit/abort
+    /// (Go `session.recordOnTransactionExecution`, `pkg/session/session.go:4369-4403`).
+    // go: session.recordOnTransactionExecution L2 (duration as std::time::Duration; metric handles via tidb_metrics helpers)
+    fn record_on_transaction_execution(
+        err: Option<&Error>,
+        counter: i32,
+        dur: std::time::Duration,
+        is_pessimistic: bool,
+        is_internal: bool,
+    ) {
+        tidb_metrics::transaction_ended_scoped(
+            dur,
+            is_pessimistic,
+            if err.is_none() {
+                tidb_metrics::TxnEnd::Commit
+            } else {
+                tidb_metrics::TxnEnd::Abort
+            },
+            is_internal,
+        );
+        tidb_metrics::transaction_statement_num(
+            counter,
+            is_pessimistic,
+            err.is_none(),
+            is_internal,
+        );
     }
 
     /// `CommitTxn` without the manager's `OnTxnEnd`.
@@ -3131,11 +3150,7 @@ impl SessionCore {
         {
             cur_txn_start_ts = ext_ts;
         }
-        let oom_alarm_variables_info = OOMAlarmVariablesInfo {
-            session_analyze_version: vars.analyze_version as isize,
-            session_enabled_rate_limit_action: vars.enabled_rate_limit_action,
-            session_mem_quota_query: vars.mem_quota_query,
-        };
+        let oom_alarm_variables_info = self.get_oom_alarm_variables_info();
         let state = vars.status();
         let affected_rows = sc.affected_rows();
         let (_, digest_obj) = sc.sql_digest();
@@ -3446,8 +3461,75 @@ impl SessionCore {
             .expect("StatementContext build_pb_ctx_cache holds BuildPBContext")
     }
 
+    /// `getOomAlarmVariablesInfo` snapshots the session variables reported in OOM alarms
+    /// (Go `session.getOomAlarmVariablesInfo`, `pkg/session/session.go:1510-1516`).
+    // go: session.getOomAlarmVariablesInfo L1
+    fn get_oom_alarm_variables_info(&self) -> OOMAlarmVariablesInfo {
+        let vars = &self.sctx.vars;
+        OOMAlarmVariablesInfo {
+            session_analyze_version: vars.analyze_version as isize,
+            session_enabled_rate_limit_action: vars.enabled_rate_limit_action,
+            session_mem_quota_query: vars.mem_quota_query,
+        }
+    }
+
+    /// `HasDirtyContent`: Go looks for the table's keys in the transaction's membuffer; a
+    /// read-only (or no, or pipelined) transaction has none, so the answer is false for every
+    /// table. A transaction that wrote is not on the new stack (writes run on the PoC) and
+    /// the Rust transaction has no membuffer yet, so the check is then unknown (`None`, a
+    /// boundary of the plan builder).
+    // go: pkg/session/txn.go session.HasDirtyContent L2 (only the no-write answer: the membuffer is not in the Rust transaction)
+    fn has_dirty_content(&self) -> Option<tidb_planner::planctx::HasDirtyContentFn> {
+        let txn = &self.sctx.txn;
+        let no_dirty_content =
+            !txn.valid() || tidb_sessiontxn::sctx::LazyTxn::is_pipelined(txn) || txn.is_read_only();
+        static NO_DIRTY_CONTENT: std::sync::LazyLock<tidb_planner::planctx::HasDirtyContentFn> =
+            std::sync::LazyLock::new(|| Arc::new(|_tid: i64| false));
+        no_dirty_content.then(|| Arc::clone(&*NO_DIRTY_CONTENT))
+    }
+
+    /// Stateless read-only `IsDDLOwner` answer used by `FIXED_PROPS.ddl_owner`: tidb-rs never
+    /// takes part in the DDL owner election (DDL runs on Go TiDB).
+    // glue: stateless helper backing SessionCore::is_ddl_owner and FIXED_PROPS.ddl_owner
+    pub(crate) fn is_ddl_owner_readonly() -> bool {
+        false
+    }
+
+    /// `IsDDLOwner` returns whether this TiDB instance is the DDL owner
+    /// (Go `session.IsDDLOwner`, `pkg/session/session.go:302`).
+    // go: session.IsDDLOwner L2 (read-only tidb-rs never takes part in DDL owner election)
+    pub fn is_ddl_owner(&self) -> bool {
+        Self::is_ddl_owner_readonly()
+    }
+
+    /// Stateless read-only `ReleaseAdvisoryLock` answer used by `ReadOnlyAdvisoryLockCtx`.
+    // glue: stateless helper backing SessionCore::release_advisory_lock and ReadOnlyAdvisoryLockCtx
+    pub(crate) fn release_advisory_lock_readonly(_lock_name: &str) -> bool {
+        false
+    }
+
+    /// `ReleaseAdvisoryLock` releases an advisory lock held by the session
+    /// (Go `session.ReleaseAdvisoryLock`, `pkg/session/session.go:1717`).
+    // go: session.ReleaseAdvisoryLock L2 (always-empty advisory lock map: GET_LOCK is write-path X, so this session never holds a lock)
+    pub fn release_advisory_lock(&self, lock_name: &str) -> bool {
+        Self::release_advisory_lock_readonly(lock_name)
+    }
+
+    /// Stateless read-only `ReleaseAllAdvisoryLocks` answer used by `ReadOnlyAdvisoryLockCtx`.
+    // glue: stateless helper backing SessionCore::release_all_advisory_locks and ReadOnlyAdvisoryLockCtx
+    pub(crate) fn release_all_advisory_locks_readonly() -> i64 {
+        0
+    }
+
+    /// `ReleaseAllAdvisoryLocks` releases all advisory locks held by the session and returns the
+    /// count released (Go `session.ReleaseAllAdvisoryLocks`, `pkg/session/session.go:1734`).
+    // go: session.ReleaseAllAdvisoryLocks L2 (always-empty advisory lock map: GET_LOCK is write-path X, so this session never holds a lock)
+    pub fn release_all_advisory_locks(&self) -> i64 {
+        Self::release_all_advisory_locks_readonly()
+    }
+
     /// `GetRangerCtx()` returns the ranger context of the current statement.
-    // glue: N2 (planctx.PlanContext.GetRangerCtx on SessionCore)
+    // go: session.GetRangerCtx L2 (N2)
     pub fn get_ranger_ctx(&self) -> Arc<tidb_sessionctx::ranger::context::RangerContext> {
         let vars = &self.sctx.vars;
         let sc = vars.stmt_ctx();
@@ -3771,20 +3853,10 @@ impl SessionContext for SessionCore {
     /// `GetPlanCtx()`: the expression context ([`SessionContext::get_expr_ctx`]), the
     /// store client when the session runs over a wired store (`None` over the stand-in
     /// store: the push down checks are then a boundary of the store driver, D07.1) and
-    /// `HasDirtyContent`: Go looks for the table's keys in the transaction's membuffer; a
-    /// read-only (or no, or pipelined) transaction has none, so the answer is false for every
-    /// table. A transaction that wrote is not on the new stack (writes run on the PoC) and
-    /// the Rust transaction has no membuffer yet, so the check is then unknown (`None`, a
-    /// boundary of the plan builder).
-    // go: pkg/session/txn.go session.HasDirtyContent L2 (only the no-write answer: the membuffer is not in the Rust transaction)
+    /// `HasDirtyContent`.
+    // go: session.GetPlanCtx L2 (N2)
     fn get_plan_ctx(&self) -> tidb_planner::planctx::SessionPlanCtx {
-        let txn = &self.sctx.txn;
-        let no_dirty_content =
-            !txn.valid() || tidb_sessiontxn::sctx::LazyTxn::is_pipelined(txn) || txn.is_read_only();
-        static NO_DIRTY_CONTENT: std::sync::LazyLock<tidb_planner::planctx::HasDirtyContentFn> =
-            std::sync::LazyLock::new(|| Arc::new(|_tid: i64| false));
-        let has_dirty_content: Option<tidb_planner::planctx::HasDirtyContentFn> =
-            no_dirty_content.then(|| Arc::clone(&*NO_DIRTY_CONTENT));
+        let has_dirty_content = self.has_dirty_content();
         let (domain_info_schema, domain_accessor) =
             if self.sctx.external_read.used_cached_snapshot_schema
                 && let Some(snap_is) = &self.sctx.external_read.cached_info_schema
@@ -4358,6 +4430,51 @@ impl SessionContext for SessionCore {
         }
         .boxed()
     }
+    /// Encodes the session-layer `SessionStates` fields for `SHOW SESSION_STATES`
+    /// (Go `session.EncodeSessionStates`, `pkg/session/session.go:4665-4743`).
+    // go: session.EncodeSessionStates L2 (read-only node: no temporary tables, advisory locks, LOCK TABLES, or SEM; prepared_stmts/token encoded in executor show.rs)
+    fn encode_session_states(
+        &mut self,
+        states: &mut tidb_sessionctx::sessionstates::SessionStates,
+    ) -> Result<(), Error> {
+        use std::collections::HashMap;
+        use tidb_base::go_args;
+        use tidb_privilege::ErrCannotMigrateSession;
+        use tidb_sessionctx::variable::variable::get_sys_vars;
+
+        // Active transactions cannot be migrated (Go session.go:4668-4673).
+        if self.txn_valid_and_internal().0 {
+            return Err(ErrCannotMigrateSession
+                .gen_with_stack_by_args(go_args!("session has an active transaction")));
+        }
+        let vars = &mut self.sctx.vars;
+        vars.encode_session_states(states)?;
+        if let Some(handle) = &vars.state.session_binding_handle {
+            handle.encode_session_states(states)?;
+        }
+        // Encode session system variables (Go session.go:4705-4743).
+        let mut sys_vars = HashMap::new();
+        for sv in get_sys_vars() {
+            if sv.has_none_scope() || !sv.has_session_scope() || sv.read_only {
+                continue;
+            }
+            let (val, keep) = vars.get_session_states_system_var(sv.name)?;
+            if !keep {
+                continue;
+            }
+            sys_vars.insert(sv.name.to_owned(), val);
+        }
+        states.system_vars = Some(sys_vars);
+        Ok(())
+    }
+
+    /// Sets a global system variable on the session (Go `session.SetGlobalSysVar`,
+    /// `pkg/session/session.go:1336-1353`).
+    // go: session.SetGlobalSysVar L2 (INSTANCE scope; persisting to mysql.global_variables is write path, owner #58(a))
+    fn set_global_sys_var(&mut self, name: &str, value: &str) -> Result<(), Error> {
+        self.sctx.vars.set_global_sys_var(name, value)
+    }
+
     // glue: interface method sessionctx.Context.GetRestrictedSQLExecutor (D12.15 P0)
     fn get_restricted_sql_executor(&self) -> Option<tidb_sessionctx::expropt::SQLExecutorRef> {
         Some(Arc::new(InternalSessionSqlExecutor {
@@ -4437,7 +4554,7 @@ impl Drop for InternalSessionScope {
 }
 
 impl tidb_sessionctx::expropt::SQLExecutor for InternalSessionSqlExecutor {
-    // go-part: session.ExecRestrictedSQL (pkg/session/session.go:1880-1943 getInternalSession + ExecRestrictedSQL) L2
+    // go: session.ExecRestrictedSQL L2 (N2 isolated internal session via InternalSessionSqlExecutor; pkg/session/session.go:1970)
     fn exec_restricted_sql_async<'a>(
         &'a self,
         sql: &'a str,
@@ -5424,6 +5541,137 @@ impl Session {
         self.core.set_collation(co_id)
     }
 
+    /// `LastInsertID` returns `StmtCtx.LastInsertID` when non-zero, falling back to
+    /// `StmtCtx.InsertID` (Go `session.LastInsertID`, `pkg/session/session.go:355-360`).
+    // go: session.LastInsertID L1
+    pub fn last_insert_id(&self) -> u64 {
+        let sc = self.core.sctx.vars.stmt_ctx();
+        let last = sc.last_insert_id();
+        if last > 0 { last } else { sc.insert_id }
+    }
+
+    /// `SetTLSState` records the connection's TLS state on `SessionVars`
+    /// (Go `session.SetTLSState`, `pkg/session/session.go:378`).
+    // go: session.SetTLSState L1
+    pub fn set_tls_state(&mut self, tls_state: Option<Arc<tidb_base::tls::TlsConnectionState>>) {
+        self.core.sctx.vars.tls_connection_state = tls_state;
+    }
+
+    /// `SetCompressionAlgorithm` records the MySQL wire compression algorithm on `SessionVars`
+    /// (Go `session.SetCompressionAlgorithm`, `pkg/session/session.go:385`).
+    // go: session.SetCompressionAlgorithm L1
+    pub fn set_compression_algorithm(&mut self, alg: isize) {
+        self.core.sctx.vars.compression_algorithm = alg as i64;
+    }
+
+    /// `SetCompressionLevel` records the MySQL wire compression level on `SessionVars`
+    /// (Go `session.SetCompressionLevel`, `pkg/session/session.go:389`).
+    // go: session.SetCompressionLevel L1
+    pub fn set_compression_level(&mut self, level: i32) {
+        self.core.sctx.vars.compression_level = i64::from(level);
+    }
+
+    /// `SetPort` records the client TCP port on `SessionVars`
+    /// (Go `session.SetPort`, `pkg/session/session.go:4478`).
+    // go: session.SetPort L1
+    pub fn set_port(&mut self, port: &str) {
+        self.core.sctx.vars.port = port.to_owned();
+    }
+
+    /// Returns whether this TiDB instance is the DDL owner (`SessionCore::is_ddl_owner`).
+    // glue: delegator to SessionCore::is_ddl_owner
+    pub fn is_ddl_owner(&self) -> bool {
+        self.core.is_ddl_owner()
+    }
+
+    /// Sets a global system variable (`SessionCore::set_global_sys_var`).
+    // glue: delegator to SessionCore::set_global_sys_var
+    pub fn set_global_sys_var(&mut self, name: &str, value: &str) -> Result<(), Error> {
+        self.core.set_global_sys_var(name, value)
+    }
+
+    /// Releases an advisory lock held by the session (`SessionCore::release_advisory_lock`).
+    // glue: delegator to SessionCore::release_advisory_lock
+    pub fn release_advisory_lock(&self, lock_name: &str) -> bool {
+        self.core.release_advisory_lock(lock_name)
+    }
+
+    /// Releases all advisory locks held by the session (`SessionCore::release_all_advisory_locks`).
+    // glue: delegator to SessionCore::release_all_advisory_locks
+    pub fn release_all_advisory_locks(&self) -> i64 {
+        self.core.release_all_advisory_locks()
+    }
+
+    /// Parses raw wire SQL bytes with explicit [`tidb_parser::ParseOptions`]
+    /// (Go `session.ParseSQL`, `pkg/session/session.go:1387-1408`).
+    ///
+    /// Clears `ModeNoBackslashEscapes` for internal sessions to match Go `session.go:1394-1396`.
+    // go: session.ParseSQL L2 (raw wire bytes with ParseOptions; no parser pool)
+    pub fn parse_sql(
+        &mut self,
+        sql: &[u8],
+        mut opts: tidb_parser::ParseOptions,
+    ) -> Result<tidb_parser::ParseOutput, Error> {
+        if self.core.sctx.is_internal() {
+            opts.sql_mode = tidb_base::mysql::del_sql_mode(
+                opts.sql_mode,
+                tidb_base::mysql::ModeNoBackslashEscapes,
+            );
+        }
+        tidb_parser::parse_bytes(sql, &opts)
+            .map_err(|e| tidb_parser::format_parse_error_bytes(sql, &e))
+    }
+
+    /// Parses raw wire SQL bytes for the session (Go `session.Parse`,
+    /// `pkg/session/session.go:1572-1608`):
+    /// 1. Loads common global variables (including cluster `@@global.sql_mode`) before parsing;
+    ///    any load error is returned immediately with no rollback (`session.go:1578-1580`).
+    /// 2. Calls [`Self::parse_sql`]; on parse error calls `rollback_on_error()`, logs redacted
+    ///    `WARN "parse SQL failed"` when `!in_restricted_sql`, and appends the error to `StmtCtx`.
+    /// 3. Records `SessionVars.duration_parse` and observes `tidb_session_parse_duration_seconds`.
+    ///
+    /// Parser warnings are returned in [`ParsedWireBytes::output`] rather than appended to
+    /// `StmtCtx` here because `ResetContextOfStmt` clears warnings at statement start; callers
+    /// append them after `execute_stmt` (matching `conn.rs:2968-2971`).
+    // go: session.Parse L2 (raw wire bytes with ParseOptions, #582; returns parser warnings for caller to append after ResetContextOfStmt)
+    pub fn parse_bytes(&mut self, sql: &[u8]) -> Result<ParsedWireBytes, Error> {
+        let parse_start = std::time::Instant::now();
+        // Load the session variables to the context before parsing so the parser sees the
+        // cluster's current `sql_mode` (Go session.go:1576-1580). A load error returns
+        // immediately without rolling back.
+        self.load_common_global_variables_if_needed()?;
+
+        let opts = self.core.sctx.vars.parse_options(true);
+        let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
+        let output = match self.parse_sql(sql, opts) {
+            Ok(out) => out,
+            Err(err) => {
+                self.core.rollback_on_error();
+                let vars = &self.core.sctx.vars;
+                if !vars.in_restricted_sql {
+                    let sql_text = String::from_utf8_lossy(sql);
+                    let redacted = tidb_base::redact::string(&vars.enable_redact_log, &sql_text);
+                    tidb_base::log_warn!(
+                        "parse SQL failed",
+                        "error" => &err,
+                        "SQL" => redacted.as_str(),
+                    );
+                    vars.stmt_ctx().append_error(err.clone());
+                }
+                return Err(err);
+            }
+        };
+
+        let elapsed = parse_start.elapsed();
+        self.core.sctx.vars.duration_parse = i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX);
+        tidb_metrics::parse_duration_scoped(elapsed, self.core.sctx.is_internal());
+        Ok(ParsedWireBytes {
+            output,
+            opts,
+            client_enc,
+        })
+    }
+
     /// Sets the session's connection ID and syncs `SqlKiller::conn_id`.
     // glue: delegator to SessCtx::set_connection_id
     pub fn set_connection_id(&mut self, conn_id: u64) {
@@ -5840,12 +6088,14 @@ impl Session {
         format!("{{\n{}\n}}", body.join(",\n"))
     }
 
-    /// `Close()`: the read-only node holds no table or advisory locks, no stats collector
-    /// and no session plan cache yet; the transaction is rolled back.
-    // go: session.Close L2 (table / advisory locks, stats and index usage collectors, plan cache: not on the read-only node or not ported)
+    /// `Close()`: the read-only node holds no table locks, no stats collector and no session
+    /// plan cache yet; advisory locks are released (no-op on the empty lock map) and the
+    /// transaction is rolled back.
+    // go: session.Close L2 (table locks, stats and index usage collectors, plan cache: not on the read-only node or not ported)
     pub fn close(&mut self) {
         self.running = None;
         // log-skip: session.Close:2724 table locks are not held on the read-only node
+        let _ = self.release_all_advisory_locks();
         // RollbackTxn(context.WithValue(ctx, inCloseSession{}, struct{}{})).
         self.core.sctx.rollback_txn_state_in(true);
         self.core.txn_manager.on_txn_end(&self.core.sctx);
@@ -7729,8 +7979,8 @@ pub fn is_read_only_txn_write_or_lock(stmt: &ast::Stmt, vars: &SessionVars) -> b
 
 /// `validateStatementInTxn`: rejects DML writes and locking reads inside an active or
 /// `autocommit=0` read-only transaction with 1792 (`ErrCantExecuteInReadOnlyTransaction`, N11 D8).
-/// (`IMPORT INTO` is owned by Go / D09.17.)
-// glue: stub of session.validateStatementInTxn, blocked-by:D09.17 (ast.ImportIntoStmt; enforces N11 D8 1792 for writes and locking reads)
+/// (`IMPORT INTO` is write-path `X` / D09.17.)
+// glue: stub of session.validateStatementInTxn, blocked-by:X (ast.ImportIntoStmt is write-path D09.17/X; enforces N11 D8 1792 for writes and locking reads)
 fn validate_statement_in_txn(vars: &SessionVars, node: &ast::Stmt) -> Result<(), Error> {
     if (vars.in_txn() || !vars.is_autocommit()) && is_read_only_txn_write_or_lock(node, vars) {
         return Err(tidb_sessiontxn::isolation::err_read_only_txn());
@@ -8633,4 +8883,34 @@ pub fn remove_lock_ddl_jobs_from_state(
             !blocked
         });
     }
+}
+
+/// Output of [`Session::parse_bytes`] returned to `tidb-server` without creating a reverse
+/// dependency from `tidb-session` (rank 15) to `tidb-server`'s `QueryStmt` (rank 16).
+// glue: return carrier of Session::parse_bytes (avoids tidb-session -> tidb-server layer violation)
+pub struct ParsedWireBytes {
+    pub output: tidb_parser::ParseOutput,
+    pub opts: tidb_parser::ParseOptions,
+    pub client_enc: tidb_parser::gocharset::encoding::Encoding,
+}
+
+/// `GetDBNames` returns the distinct database names referenced by the current statement when
+/// `status.record-db-label` is enabled, or `[""]` otherwise
+/// (Go `GetDBNames`, `pkg/session/session.go:4964`).
+// go: GetDBNames L1
+pub fn get_db_names(vars: &SessionVars) -> Vec<String> {
+    if !tidb_base::config::get_global_config()
+        .status
+        .record_db_label
+    {
+        return vec![String::new()];
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for t in &vars.stmt_ctx().tables {
+        names.insert(t.db.clone());
+    }
+    if names.is_empty() {
+        names.insert(vars.current_db.clone());
+    }
+    names.into_iter().collect()
 }

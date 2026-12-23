@@ -1,6 +1,6 @@
 //! go-file: pkg/planner/core/plan.go
 //!
-//! `AsSctx` (a boundary stub), `enforceProperty` and the probe-count helpers `BasePhysicalPlan` calls (Go reaches them through
+//! `enforceProperty` and the probe-count helpers `BasePhysicalPlan` calls (Go reaches them through
 //! `utilfuncp` function pointers to break an import cycle; here they are called directly).
 //!
 //! Only `PhysicalApply`, `PhysicalIndexJoin`, `PhysicalIndexHashJoin` and
@@ -30,15 +30,6 @@ use crate::planctx::PlanCtx;
 use crate::property::{MppTaskType, PhysicalProperty, RootTaskType};
 use crate::util::ByItems;
 use crate::util::misc::clone_exprs;
-
-/// AsSctx converts PlanContext to sessionctx.Context.
-///
-/// The planner gets `PlanCtx` (N2), never the session; the callers that need the session
-/// (plan replayer, `EXPLAIN ANALYZE`, `IMPORT INTO`) come with D05.3 / D12.12.
-// glue: stub of AsSctx, blocked-by:D05.3 (sessionctx.Context)
-pub fn as_sctx() -> Result<(), Error> {
-    Err(blocked("D05.3", "AsSctx (sessionctx.Context)"))
-}
 
 /// `enforceProperty` adds a `PhysicalSort` (and MPP exchangers) on top of a task to give it
 /// the property `p`.

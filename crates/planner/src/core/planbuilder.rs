@@ -477,17 +477,16 @@ pub fn collect_kill_visit_info(
 }
 
 /// The `SET` assignments the new stack does not run yet (system-variable SET, D12.12 spec
-/// `specs/D12.12-set` §3.1), shared by `PlanBuilder::build_set` and the router's precheck:
-/// - `SET GLOBAL` (`X`, owner #58: Go persists it to `mysql.global_variables` or runs an instance
-///   hook, `SetExecutor.setSysVariable` `set.go:146-186`) and any instance-scope variable, whatever
-///   `tidb_enable_legacy_instance_scope` is (Go turns a non-GLOBAL one into a GLOBAL one when
-///   the switch is on, `set.go:139-144`, and the switch may change earlier in the same
-///   statement, so the answer must not depend on it);
+/// `specs/D12.12-set` §3.1; D05.3 close-out spec §2.1(3)), shared by `PlanBuilder::build_set`
+/// and the router's precheck:
+/// - non-instance `SET GLOBAL` (`X`, owner #58: Go persists it to `mysql.global_variables`,
+///   `session.SetGlobalSysVar` `session.go:1352`); `HasInstanceScope()` variables run their
+///   local `SetGlobal` hook without persisting to storage and are allowed on the read-only node;
 /// - the stale-read variables (`D05.4`: `tidb_snapshot`, `tx_read_ts`, `tidb_read_staleness`,
 ///   `tidb_enable_external_ts_read`), which the stale-read slices (D05.4 SR4–SR6) own.
 ///
 /// Returns `Some((block, reason))` when refused, or `None` when the assignment is built.
-// glue: boundary of system-variable SET (GLOBAL/instance scope X, stale-read variables D05.4)
+// glue: boundary of system-variable SET (non-instance GLOBAL write X, stale-read variables D05.4)
 pub fn set_stmt_unported(
     var: &tidb_parser::ast::VariableAssignment,
 ) -> Option<(&'static str, &'static str)> {
@@ -499,10 +498,10 @@ pub fn set_stmt_unported(
         return None;
     }
     let sys_var = tidb_sessionctx::variable::get_sys_var(&var.name);
-    if var.is_global || sys_var.as_deref().is_some_and(|sv| sv.has_instance_scope()) {
+    if var.is_global && !sys_var.as_deref().is_some_and(|sv| sv.has_instance_scope()) {
         return Some((
             "X",
-            "SET GLOBAL (system-variable SET of global or instance scope)",
+            "SET GLOBAL (non-instance global variable write to mysql.global_variables)",
         ));
     }
     if sys_var.as_deref().is_some_and(|sv| {
@@ -614,10 +613,11 @@ impl<'ast> PlanBuilder<'ast> {
     ///
     /// User variables (`SET @var = <expr>`, including scalar subqueries via
     /// `EvalSubqueryFirstRow`), session-scope system variables (`SET x = ...`,
-    /// `SET @@session.x = ...`) and `SET NAMES` / `SET CHARSET` are built. `SET GLOBAL` (and a
-    /// legacy instance-scope `SET` that Go turns into a global one), `tidb_snapshot` and
-    /// `tx_read_ts` are refused before the executor opens ([`set_stmt_unported`]).
-    // go: PlanBuilder.buildSet L2 (GLOBAL / tidb_snapshot / tx_read_ts refused before open, so no SYSTEM_VARIABLES_ADMIN visitInfo; no SEM check: SEM is not enabled on this node)
+    /// `SET @@session.x = ...`), instance-scope `SET GLOBAL` (with `SYSTEM_VARIABLES_ADMIN` /
+    /// `SUPER` privilege enforcement), and `SET NAMES` / `SET CHARSET` are built. Non-instance
+    /// `SET GLOBAL`, `tidb_snapshot`, and `tx_read_ts` are refused before the executor opens
+    /// ([`set_stmt_unported`]).
+    // go: PlanBuilder.buildSet L2 (non-instance GLOBAL / tidb_snapshot / tx_read_ts refused before open; no SEM check: SEM is not enabled on this node)
     pub fn build_set(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -625,9 +625,19 @@ impl<'ast> PlanBuilder<'ast> {
     ) -> Result<crate::core::common_plans::Set, Error> {
         let mut var_assigns = Vec::with_capacity(v.variables.len());
         for var in &v.variables {
-            // glue: stub, blocked-by:D05.4, X (stale-read variables D05.4 SR4-SR6; SET GLOBAL / legacy instance scope X per #58)
+            // glue: stub, blocked-by:D05.4, X (stale-read variables D05.4 SR4-SR6; non-instance SET GLOBAL write X per #58)
             if let Some((block, reason)) = set_stmt_unported(var) {
                 return Err(blocked(block, reason));
+            }
+            if var.is_global {
+                let err = tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied
+                    .gen_with_stack_by_args(tidb_base::go_args!["SUPER or SYSTEM_VARIABLES_ADMIN"]);
+                crate::core::logical_plan_builder::append_dynamic_visit_info(
+                    &mut self.visit_info,
+                    vec!["SYSTEM_VARIABLES_ADMIN".to_owned()],
+                    false,
+                    Some(err),
+                );
             }
             let mut assign = tidb_expression::VarAssignment {
                 name: var.name.clone(),

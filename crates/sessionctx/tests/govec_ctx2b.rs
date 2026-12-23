@@ -75,8 +75,8 @@ impl AdvisoryLockContext for Lock {
     fn get_advisory_lock(&self, _: &str, _: i64) -> Result<(), Error> {
         Ok(())
     }
-    fn is_used_advisory_lock(&self, _: &str) -> u64 {
-        self.0
+    fn is_used_advisory_lock(&self, _: &str) -> Result<u64, Error> {
+        Ok(self.0)
     }
     fn release_advisory_lock(&self, _: &str) -> bool {
         false
@@ -235,7 +235,8 @@ fn expropt(key: i64, pl: &Value) -> Value {
                 "lock".into(),
                 res(r
                     .advisory_lock_ctx(&*eval(has, p.clone()))
-                    .map(|c| json!(c.is_used_advisory_lock("x")))),
+                    .and_then(|c| c.is_used_advisory_lock("x"))
+                    .map(|v| json!(v))),
             );
         }
         8 => {

@@ -331,6 +331,57 @@ pub trait SessionContext: Send {
     fn txn_valid_and_internal(&self) -> (bool, bool) {
         (false, false)
     }
+    /// Encodes the session-layer `SessionStates` fields for `SHOW SESSION_STATES`
+    /// (Go `session.EncodeSessionStates`, `pkg/session/session.go:4665-4743`): active transaction
+    /// check, `SessionVars::encode_session_states`, session SQL bindings, and session-scoped
+    /// writable system variables.
+    ///
+    /// Default implementation covers executor-only unit-test mocks; `SessionCore` overrides with
+    /// the canonical `// go: session.EncodeSessionStates` implementation.
+    // glue: interface method session.EncodeSessionStates for ShowExec.fetchShowSessionStates (N2)
+    fn encode_session_states(
+        &mut self,
+        states: &mut tidb_sessionctx::sessionstates::SessionStates,
+    ) -> Result<(), Error> {
+        use std::collections::HashMap;
+        use tidb_base::go_args;
+        use tidb_privilege::ErrCannotMigrateSession;
+        use tidb_sessionctx::variable::variable::get_sys_vars;
+
+        if self.txn_valid_and_internal().0 {
+            return Err(ErrCannotMigrateSession
+                .gen_with_stack_by_args(go_args!("session has an active transaction")));
+        }
+        let vars = self.get_session_vars_mut();
+        vars.encode_session_states(states)?;
+        if let Some(handle) = &vars.state.session_binding_handle {
+            handle.encode_session_states(states)?;
+        }
+        let mut sys_vars = HashMap::new();
+        for sv in get_sys_vars() {
+            if sv.has_none_scope() || !sv.has_session_scope() || sv.read_only {
+                continue;
+            }
+            let (val, keep) = vars.get_session_states_system_var(sv.name)?;
+            if !keep {
+                continue;
+            }
+            sys_vars.insert(sv.name.to_owned(), val);
+        }
+        states.system_vars = Some(sys_vars);
+        Ok(())
+    }
+    /// Sets a global system variable on the session (Go `session.SetGlobalSysVar`,
+    /// `pkg/session/session.go:1336-1353`).
+    ///
+    /// Default implementation delegates to [`SessionVars::set_global_sys_var`] for executor-only
+    /// unit-test mocks; `SessionCore` overrides with the canonical `// go: session.SetGlobalSysVar`
+    /// implementation (INSTANCE-scope variables run their local hook; non-instance variables
+    /// return not-supported per owner #58(a)).
+    // glue: interface method session.SetGlobalSysVar for SetExecutor.setSysVariable (N2)
+    fn set_global_sys_var(&mut self, name: &str, value: &str) -> Result<(), Error> {
+        self.get_session_vars_mut().set_global_sys_var(name, value)
+    }
     /// `txn.Rollback()` for `SimpleExec::execute_rollback`.
     // glue: interface method kv.Transaction.Rollback for SimpleExec.executeRollback
     fn rollback_active_txn(&mut self) -> Result<(), Error> {

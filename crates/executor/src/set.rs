@@ -1,9 +1,10 @@
 //! go-file: pkg/executor/set.go
 //!
 //! `SetExecutor` (block D12.12): user-defined variables (`SET @a = expr, ...`), session-scope
-//! system variables (`SET x = ...`, `SET @@session.x = ...`) and `SET NAMES` / `SET CHARSET`
-//! (`specs/D12.12-set`). `SET GLOBAL`, the legacy instance scope and `tidb_snapshot` /
-//! `tx_read_ts` are refused by `PlanBuilder::build_set` before the executor opens
+//! system variables (`SET x = ...`, `SET @@session.x = ...`), instance-scope `SET GLOBAL`
+//! (`specs/D05.3-session/closeout-spec.md` §2.1(3)), and `SET NAMES` / `SET CHARSET`
+//! (`specs/D12.12-set`). Non-instance `SET GLOBAL` and `tidb_snapshot` / `tx_read_ts` are
+//! refused by `PlanBuilder::build_set` before the executor opens
 //! (`tidb_planner::core::planbuilder::set_stmt_unported`).
 
 use async_trait::async_trait;
@@ -150,7 +151,7 @@ impl SetExecutor {
         Ok(())
     }
 
-    // go: SetExecutor.setSysVariable L2 (the GLOBAL branch, the legacy instance scope and the snapshot read-TS validation of tidb_snapshot / tx_read_ts are refused by PlanBuilder::build_set before open; RequireDynamicPrivileges is set only by extension sysvars, which tidb-rs does not register)
+    // go: SetExecutor.setSysVariable L2 (non-instance GLOBAL and snapshot read-TS validation of tidb_snapshot / tx_read_ts are refused by PlanBuilder::build_set before open; INSTANCE-scope SET GLOBAL delegates to session.SetGlobalSysVar without Audit plugin or DXF TiDBServiceScope InitMetaSession; RequireDynamicPrivileges is set only by extension sysvars, which tidb-rs does not register)
     async fn set_sys_variable(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -179,15 +180,29 @@ impl SetExecutor {
         }
         let mut is_global = v.is_global;
         if sys_var.has_instance_scope() && !is_global && session_vars.enable_legacy_instance_scope {
-            // For backward compatibility Go changes v.IsGlobal to true (with the
-            // ErrInstanceScope warning); PlanBuilder::build_set refuses it before open.
-            // Unreachable: set_stmt_unported refuses every instance-scope variable, so the
-            // ErrInstanceScope warning is not appended here.
+            // For backward compatibility we change is_global to true,
+            // and append a warning saying this will not be supported in future.
             is_global = true;
+            session_vars.stmt_ctx().append_warning(
+                tidb_base::dbterror::exeerrors::ErrInstanceScope
+                    .fast_gen_by_args(vec![Arg::from(sys_var.name.to_owned())]),
+            );
         }
 
         if is_global {
-            return Err(refused_by_planner("SET GLOBAL"));
+            if !sys_var.has_instance_scope() {
+                return Err(refused_by_planner("SET GLOBAL"));
+            }
+            let val_str = self.get_var_value(sctx, v, Some(&sys_var)).await?;
+            sctx.set_global_sys_var(name, &val_str)?;
+            // Audit plugin hooks and DXF `TiDBServiceScope` `InitMetaSession` are omitted on the
+            // read-only node (`TiDBCloudStorageURI` is ScopeGlobal, not ScopeInstance).
+            let conn = sctx.get_session_vars().connection_id;
+            tidb_base::log_info!("set global var",
+                "conn" => conn,
+                "name" => name,
+                "val" => val_str.as_str());
+            return Ok(());
         }
         // Set session variable
         let val_str = self.get_var_value(sctx, v, None).await?;

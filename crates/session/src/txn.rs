@@ -263,13 +263,13 @@ impl LazyTxn {
     }
 
     /// `pending`.
-    // glue: Go method LazyTxn.pending (one line)
+    // go: LazyTxn.pending L1
     pub fn pending(&self) -> bool {
         self.transaction.is_none() && self.txn_future.is_some()
     }
 
     /// `validOrPending`.
-    // glue: Go method LazyTxn.validOrPending (one line)
+    // go: LazyTxn.validOrPending L1
     pub fn valid_or_pending(&self) -> bool {
         self.txn_future.is_some() || self.valid()
     }
@@ -333,7 +333,7 @@ impl LazyTxn {
     ///
     /// The statement buffer (`initStmtBuf`) and fair locking are the write path; the size
     /// limits (`kv.SizeLimits`) only bound writes.
-    // go-part: LazyTxn.Wait (changePendingToValid)
+    // go: LazyTxn.changePendingToValid L2 (no staging buffer or fair locking: write path)
     async fn change_pending_to_valid(&mut self, resource_group_name: String) -> Result<(), Error> {
         let Some(future) = self.txn_future.take() else {
             return Err(tidb_base::errors::new("transaction future is not set"));

@@ -21,8 +21,12 @@ pub trait AdvisoryLockContext: Send + Sync {
     // glue: interface method of expropt.AdvisoryLockContext
     fn get_advisory_lock(&self, name: &str, timeout: i64) -> Result<(), Error>;
     /// IsUsedAdvisoryLock checks for existing locks (aka IS_USED_LOCK()).
-    // glue: interface method of expropt.AdvisoryLockContext
-    fn is_used_advisory_lock(&self, name: &str) -> u64;
+    ///
+    /// Returns `Result<u64, Error>` (extending Go's bare `uint64`) so read-only nodes can
+    /// refuse `IS_FREE_LOCK` / `IS_USED_LOCK` with `ERROR 1235` (`blocked-by:X`) while still
+    /// serving `RELEASE_LOCK` / `RELEASE_ALL_LOCKS` through the same provider.
+    // glue: interface method of expropt.AdvisoryLockContext (Result return for read-only boundary)
+    fn is_used_advisory_lock(&self, name: &str) -> Result<u64, Error>;
     /// ReleaseAdvisoryLock releases an advisory lock (aka RELEASE_LOCK()).
     // glue: interface method of expropt.AdvisoryLockContext
     fn release_advisory_lock(&self, name: &str) -> bool;
@@ -54,7 +58,7 @@ impl AdvisoryLockContext for AdvisoryLockPropProvider {
         self.advisory_lock_context.get_advisory_lock(name, timeout)
     }
     // glue: forwarded AdvisoryLockContext.IsUsedAdvisoryLock (Go struct embedding)
-    fn is_used_advisory_lock(&self, name: &str) -> u64 {
+    fn is_used_advisory_lock(&self, name: &str) -> Result<u64, Error> {
         self.advisory_lock_context.is_used_advisory_lock(name)
     }
     // glue: forwarded AdvisoryLockContext.ReleaseAdvisoryLock (Go struct embedding)
