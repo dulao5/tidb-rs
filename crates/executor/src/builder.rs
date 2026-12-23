@@ -696,18 +696,6 @@ impl ExecutorBuilder {
             PhysicalKind::Show
                 if v.as_any()
                     .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShow>()
-                    .is_some_and(|ps| {
-                        matches!(ps.contents.tp, tidb_parser::ast::ShowStmtType::ImportJobs)
-                    }) =>
-            {
-                (
-                    "D12.0",
-                    "SHOW IMPORT JOBS is not yet ported (#1466); run SHOW IMPORT JOBS on a Go TiDB node",
-                )
-            }
-            PhysicalKind::Show
-                if v.as_any()
-                    .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShow>()
                     .is_some() =>
             {
                 (
@@ -1874,6 +1862,7 @@ impl ExecutorBuilder {
                 | T::PlacementForTable
                 | T::PlacementForPartition
                 | T::Affinity
+                | T::ImportJobs
         ) {
             return None;
         }
