@@ -126,7 +126,7 @@ pub fn marshal_go_indent_1<T: Serialize>(data: &T) -> Result<String, String> {
 
 /// Applies Go `encoding/json`'s default HTML-safe string escaping (`<`, `>`, `&`, U+2028, U+2029).
 ///
-/// Safe to run on valid compact JSON text because none of these 5 characters can appear outside
+/// Safe to run on valid compact JSON text because none of these characters can appear outside
 /// JSON string literals.
 // glue: Go encoding/json HTML escape pass over compact JSON
 pub fn go_escape_json_html(compact: &str) -> String {
@@ -645,6 +645,11 @@ mod tests {
             indent_go_json_1(r#"{"a":{},"b":[],"c":[1,{"k":"v"}]}"#),
             "{\n \"a\": {},\n \"b\": [],\n \"c\": [\n  1,\n  {\n   \"k\": \"v\"\n  }\n ]\n}"
         );
+
+        // Genuine UTF-8 U+FFFD must remain literal UTF-8 (Go only emits `\ufffd` for invalid UTF-8 bytes).
+        let fffd_resp = write_data(&"a\u{FFFD}b");
+        assert_eq!(fffd_resp.status, 200);
+        assert_eq!(fffd_resp.body_str(), "\"a\u{FFFD}b\"");
     }
 
     #[test]

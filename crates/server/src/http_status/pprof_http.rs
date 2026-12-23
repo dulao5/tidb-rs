@@ -904,6 +904,8 @@ mod tests {
             route_trace: None,
             heap_profiler,
             max_procs_override: Some(4),
+            storage: None,
+            info_schema_fn: None,
         }
     }
 

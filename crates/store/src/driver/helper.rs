@@ -24,8 +24,8 @@ use tidb_infoschema::infoschema_v2::Ctx;
 use tidb_infoschema::metadef::is_mem_db;
 use tidb_kv::diag::DiagStorage;
 use tidb_kv::kv::{
-    MvccGetByKeyResponse, MvccInfo, MvccInfoDetail, MvccLockDetail, MvccValueDetail, MvccWrite,
-    MvccWriteDetail, MvccWriteType, Storage,
+    MvccGetByKeyResponse, MvccInfo, MvccInfoDetail, MvccKV, MvccLockDetail, MvccValueDetail,
+    MvccWrite, MvccWriteDetail, MvccWriteType, Storage,
 };
 use tidb_model::{DBInfo, IndexInfo, PartitionDefinition, TableInfo};
 use tidb_tablecodec::tablecodec::{
@@ -89,6 +89,23 @@ trait MvccBackend: Send + Sync {
         for_read: bool,
         backoff: Backoff,
     ) -> BoxFuture<'a, Result<u64, tikv_client::Error>>;
+
+    // glue: internal MvccBackend seam for Helper.GetMvccByStartTs (D03.2 S2a)
+    fn mvcc_get_by_start_ts_in_region<'a>(
+        &'a self,
+        key: Vec<u8>,
+        start_ts: u64,
+        retry_backoff: Backoff,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            (
+                tikv_client::RegionWithLeader,
+                kvrpcpb::MvccGetByStartTsResponse,
+            ),
+            tikv_client::Error,
+        >,
+    >;
 }
 
 impl MvccBackend for KVStore {
@@ -127,6 +144,29 @@ impl MvccBackend for KVStore {
         Box::pin(async move {
             self.client()
                 .resolve_lock_info(lock, caller_start_ts, for_read, backoff)
+                .await
+        })
+    }
+
+    // go-l3: ADR-0008 client-rust TransactionClient::mvcc_get_by_start_ts_in_region (D03.2 S2a)
+    fn mvcc_get_by_start_ts_in_region<'a>(
+        &'a self,
+        key: Vec<u8>,
+        start_ts: u64,
+        retry_backoff: Backoff,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            (
+                tikv_client::RegionWithLeader,
+                kvrpcpb::MvccGetByStartTsResponse,
+            ),
+            tikv_client::Error,
+        >,
+    > {
+        Box::pin(async move {
+            self.client()
+                .mvcc_get_by_start_ts_in_region(&key, start_ts, retry_backoff)
                 .await
         })
     }
@@ -381,6 +421,95 @@ impl Helper {
         encoded_key: &[u8],
     ) -> Result<kvrpcpb::MvccGetByKeyResponse, Error> {
         self.get_mvcc_by_encoded_key_with_ts(encoded_key, 0).await
+    }
+
+    /// GetMvccByStartTs gets MVCC info by `start_ts` across regions overlapping
+    /// `[start_key, end_key)` (`end_key.is_empty()` scans to `+inf`), using `CommandPri::Low`
+    /// and a 5000ms backoff budget (`pkg/store/helper/helper.go:228-290`, D03.2 S2a).
+    // go: Helper.GetMvccByStartTs L2 (client-rust encapsulates LocateKey + CommandPri::Low + bounded RegionError backoff; ADR 0008)
+    pub async fn get_mvcc_by_start_ts(
+        &self,
+        start_ts: u64,
+        mut start_key: Vec<u8>,
+        end_key: Vec<u8>,
+    ) -> Result<Option<MvccKV>, Error> {
+        let backend = self
+            .backend
+            .as_deref()
+            .ok_or_else(|| errors::new("Helper has no TiKV MVCC backend"))?;
+        let mut bo = Backoff::time_budget(self.max_backoff_ms).start();
+
+        loop {
+            let (cur_region, data) = match backend
+                .mvcc_get_by_start_ts_in_region(start_key.clone(), start_ts, bo.clone())
+                .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let tidb_err = to_tidb_err(err.into());
+                    let key_str = redact::key(&start_key);
+                    tidb_base::log_error!(
+                        "get MVCC by startTS failed",
+                        "txnStartTS" => start_ts,
+                        "startKey" => &key_str,
+                        "error" => &tidb_err,
+                    );
+                    return Err(tidb_err);
+                }
+            };
+
+            if let Some(region_err) = data.region_error {
+                let err_str = format!("{region_err:?}");
+                let key_str = redact::key(&start_key);
+                tidb_base::log_warn!(
+                    "get MVCC by startTS failed",
+                    "txnStartTS" => start_ts,
+                    "startKey" => &key_str,
+                    "error" => &err_str,
+                );
+                let err = tikv_client::Error::StringError(err_str);
+                if let Err(err) = bo.backoff(BackoffType::RegionMiss, err).await {
+                    return Err(to_tidb_err(err.into()));
+                }
+                continue;
+            }
+
+            if !data.error.is_empty() {
+                let err_msg = data.error;
+                let key_str = redact::key(&start_key);
+                tidb_base::log_error!(
+                    "get MVCC by startTS failed",
+                    "txnStartTS" => start_ts,
+                    "startKey" => &key_str,
+                    "error" => &err_msg,
+                );
+                return Err(errors::new(err_msg));
+            }
+
+            if !data.key.is_empty() {
+                let hex_key = encode_upper_hex(&data.key);
+                let resp = kvrpcpb::MvccGetByKeyResponse {
+                    info: data.info,
+                    region_error: data.region_error,
+                    error: data.error,
+                };
+                return Ok(Some(MvccKV {
+                    key: hex_key,
+                    region_id: cur_region.id(),
+                    value: project_mvcc_response(resp),
+                }));
+            }
+
+            let reg_start = cur_region.region.start_key.as_slice();
+            let reg_end = cur_region.region.end_key.as_slice();
+            let contains_end = !end_key.is_empty()
+                && reg_start <= end_key.as_slice()
+                && (reg_end.is_empty() || end_key.as_slice() < reg_end);
+            if contains_end || reg_end.is_empty() {
+                return Ok(None);
+            }
+            start_key = reg_end.to_vec();
+        }
     }
 
     /// ScrapeHotInfo gets the needed hot region information for `"read"` or `"write"`.
@@ -2047,6 +2176,16 @@ pub fn bytes_key_to_hex(key: &[u8]) -> String {
 /// Projects TiKV's protobuf [`kvrpcpb::MvccGetByKeyResponse`] into the pure-Rust
 /// [`MvccGetByKeyResponse`] DTO used by `TIDB_MVCC_INFO` via `tidb_kv::kv::MvccStorage`.
 // glue: projects kvrpcpb::MvccGetByKeyResponse to pure-Rust tidb_kv::kv::MvccGetByKeyResponse (N0 rank 5 boundary)
+fn encode_upper_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 pub(crate) fn project_mvcc_response(resp: kvrpcpb::MvccGetByKeyResponse) -> MvccGetByKeyResponse {
     MvccGetByKeyResponse {
         error: resp.error,
@@ -2133,6 +2272,13 @@ mod tests {
     use super::*;
 
     type MvccRespResult = Result<kvrpcpb::MvccGetByKeyResponse, tikv_client::Error>;
+    type MvccStartTsRespResult = Result<
+        (
+            tikv_client::RegionWithLeader,
+            kvrpcpb::MvccGetByStartTsResponse,
+        ),
+        tikv_client::Error,
+    >;
     type ResolveResult = Result<u64, tikv_client::Error>;
 
     #[derive(Clone, Debug)]
@@ -2144,9 +2290,11 @@ mod tests {
 
     struct MockBackend {
         mvcc_responses: Mutex<VecDeque<MvccRespResult>>,
+        mvcc_start_ts_responses: Mutex<VecDeque<MvccStartTsRespResult>>,
         low_res_ts: Mutex<VecDeque<Result<u64, tikv_client::Error>>>,
         resolve_results: Mutex<VecDeque<ResolveResult>>,
         seen_keys: Mutex<Vec<Vec<u8>>>,
+        seen_start_ts_keys: Mutex<Vec<(u64, Vec<u8>)>>,
         seen_resolves: Mutex<Vec<RecordedResolve>>,
         repeat_last_mvcc: bool,
     }
@@ -2155,9 +2303,11 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 mvcc_responses: Mutex::new(VecDeque::new()),
+                mvcc_start_ts_responses: Mutex::new(VecDeque::new()),
                 low_res_ts: Mutex::new(VecDeque::new()),
                 resolve_results: Mutex::new(VecDeque::new()),
                 seen_keys: Mutex::new(Vec::new()),
+                seen_start_ts_keys: Mutex::new(Vec::new()),
                 seen_resolves: Mutex::new(Vec::new()),
                 repeat_last_mvcc: false,
             })
@@ -2165,6 +2315,10 @@ mod tests {
 
         fn push_mvcc(&self, resp: MvccRespResult) {
             self.mvcc_responses.lock().push_back(resp);
+        }
+
+        fn push_mvcc_start_ts(&self, resp: MvccStartTsRespResult) {
+            self.mvcc_start_ts_responses.lock().push_back(resp);
         }
 
         fn push_low_res_ts(&self, res: Result<u64, tikv_client::Error>) {
@@ -2224,6 +2378,134 @@ mod tests {
                 .expect("mock resolve_lock_info queue exhausted");
             Box::pin(async move { res })
         }
+
+        fn mvcc_get_by_start_ts_in_region<'a>(
+            &'a self,
+            key: Vec<u8>,
+            start_ts: u64,
+            _retry_backoff: Backoff,
+        ) -> BoxFuture<'a, MvccStartTsRespResult> {
+            self.seen_start_ts_keys.lock().push((start_ts, key));
+            let res = self
+                .mvcc_start_ts_responses
+                .lock()
+                .pop_front()
+                .expect("mock mvcc_start_ts response queue exhausted");
+            Box::pin(async move { res })
+        }
+    }
+
+    fn mock_region(id: u64, start: &[u8], end: &[u8]) -> tikv_client::RegionWithLeader {
+        tikv_client::RegionWithLeader::new(
+            tikv_client::proto::metapb::Region {
+                id,
+                start_key: start.to_vec(),
+                end_key: end.to_vec(),
+                ..Default::default()
+            },
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn get_mvcc_by_start_ts_scans_regions_retries_split_and_handles_empty_or_error() {
+        // 1. Region 1 empty -> Region 2 RegionError (split/retry) -> Region 2 hit.
+        let b = MockBackend::new();
+        b.push_mvcc_start_ts(Ok((
+            mock_region(10, b"a", b"m"),
+            kvrpcpb::MvccGetByStartTsResponse::default(),
+        )));
+        b.push_mvcc_start_ts(Ok((
+            mock_region(20, b"m", b"z"),
+            kvrpcpb::MvccGetByStartTsResponse {
+                region_error: Some(tikv_client::proto::errorpb::Error {
+                    message: "epoch not match".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )));
+        b.push_mvcc_start_ts(Ok((
+            mock_region(21, b"m", b"s"),
+            kvrpcpb::MvccGetByStartTsResponse {
+                key: vec![0x74, 0x80, 0x00, 0xab],
+                info: Some(kvrpcpb::MvccInfo {
+                    writes: vec![kvrpcpb::MvccWrite {
+                        start_ts: 99,
+                        commit_ts: 100,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )));
+        let h = Helper::with_backend_and_budget(Arc::clone(&b) as Arc<dyn MvccBackend>, 500);
+        let found = h
+            .get_mvcc_by_start_ts(99, b"a".to_vec(), b"z".to_vec())
+            .await
+            .unwrap()
+            .expect("should find key in region 21");
+        assert_eq!(found.key, "748000AB");
+        assert_eq!(found.region_id, 21);
+        assert_eq!(found.value.info.as_ref().unwrap().writes.len(), 1);
+        assert_eq!(
+            *b.seen_start_ts_keys.lock(),
+            vec![
+                (99, b"a".to_vec()),
+                (99, b"m".to_vec()),
+                (99, b"m".to_vec()),
+            ]
+        );
+
+        // 2. Empty result stops when region contains end_key.
+        let b2 = MockBackend::new();
+        b2.push_mvcc_start_ts(Ok((
+            mock_region(10, b"a", b"m"),
+            kvrpcpb::MvccGetByStartTsResponse::default(),
+        )));
+        b2.push_mvcc_start_ts(Ok((
+            mock_region(20, b"m", b"z"),
+            kvrpcpb::MvccGetByStartTsResponse::default(),
+        )));
+        let h2 = Helper::with_backend(Arc::clone(&b2) as Arc<dyn MvccBackend>);
+        assert!(
+            h2.get_mvcc_by_start_ts(99, b"a".to_vec(), b"p".to_vec())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(b2.seen_start_ts_keys.lock().len(), 2);
+
+        // 3. Empty result with empty end_key stops on last region (reg_end == []).
+        let b3 = MockBackend::new();
+        b3.push_mvcc_start_ts(Ok((
+            mock_region(30, b"", b""),
+            kvrpcpb::MvccGetByStartTsResponse::default(),
+        )));
+        let h3 = Helper::with_backend(Arc::clone(&b3) as Arc<dyn MvccBackend>);
+        assert!(
+            h3.get_mvcc_by_start_ts(99, b"".to_vec(), Vec::new())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 4. TiKV error string in response returns Err.
+        let b4 = MockBackend::new();
+        b4.push_mvcc_start_ts(Ok((
+            mock_region(40, b"", b""),
+            kvrpcpb::MvccGetByStartTsResponse {
+                error: "tikv mvcc failure".to_owned(),
+                ..Default::default()
+            },
+        )));
+        let h4 = Helper::with_backend(Arc::clone(&b4) as Arc<dyn MvccBackend>);
+        let err = h4
+            .get_mvcc_by_start_ts(99, b"".to_vec(), Vec::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("tikv mvcc failure"), "{err}");
     }
 
     async fn log_sink() -> (tokio::sync::MutexGuard<'static, ()>, Arc<MemorySink>) {
@@ -2421,6 +2703,8 @@ mod tests {
             seen_keys: Mutex::new(Vec::new()),
             seen_resolves: Mutex::new(Vec::new()),
             repeat_last_mvcc: true,
+            mvcc_start_ts_responses: Mutex::new(VecDeque::new()),
+            seen_start_ts_keys: Mutex::new(Vec::new()),
         });
         let helper = Helper::with_backend_and_budget(persistent.clone(), 20);
         let err = helper
@@ -3663,7 +3947,7 @@ mod tests {
             affinity_path.clone(),
             DiagHttpResponse {
                 status: 200,
-                body: br#"{"affinity_groups":{"_tidb_t_10":{"id":"_tidb_t_10","leader_store_id":1,"voter_store_ids":[1,2,3],"phase":"stable","region_count":4,"affinity_region_count":4}}}"#.to_vec(),
+                body: br#"{"affinity_groups":{"_tidb_t_10":{"id":"_tidb_t_10","leader_store_id":1,"voter_store_ids":[1,2,3],"phase":"stable","region_count":4,"affinity_region_count":4},"_tidb_t_null":null}}"#.to_vec(),
             },
         );
         let diag2 = MockPdHttpDiag {
@@ -3685,6 +3969,7 @@ mod tests {
         assert!(missing_bundle.rules.is_empty());
         let groups = cli2.get_all_affinity_groups().await.unwrap();
         assert_eq!(groups.len(), 1);
+        assert!(!groups.contains_key("_tidb_t_null"));
         assert_eq!(groups["_tidb_t_10"].leader_store_id, 1);
         assert_eq!(groups["_tidb_t_10"].voter_store_ids, vec![1, 2, 3]);
         assert_eq!(groups["_tidb_t_10"].phase, "stable");
@@ -3700,5 +3985,26 @@ mod tests {
                 "/pd/api/v1/scheduler-config/unregistered-scheduler/list".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn pd_affinity_groups_response_deserializes_null_entries_and_null_map() {
+        let resp: PdAffinityGroupsResponse = serde_json::from_str(
+            r#"{"affinity_groups":{"_tidb_t_10":{"id":"_tidb_t_10","leader_store_id":2,"voter_store_ids":null,"phase":"pending"},"_tidb_t_null":null}}"#,
+        )
+        .unwrap();
+        let filtered: BTreeMap<String, PdAffinityGroupState> = resp
+            .affinity_groups
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|s| (k, s)))
+            .collect();
+        assert_eq!(filtered.len(), 1);
+        assert!(!filtered.contains_key("_tidb_t_null"));
+        assert_eq!(filtered["_tidb_t_10"].leader_store_id, 2);
+        assert!(filtered["_tidb_t_10"].voter_store_ids.is_empty());
+
+        let null_map: PdAffinityGroupsResponse =
+            serde_json::from_str(r#"{"affinity_groups":null}"#).unwrap();
+        assert!(null_map.affinity_groups.is_empty());
     }
 }
