@@ -1139,16 +1139,191 @@ def run_s1b(
     return errs
 
 
+def run_s2b(
+    go_url: str,
+    rs_url: str,
+    *,
+    db: str,
+    table: str,
+    clustered_table: str | None = None,
+    part_table: str | None = None,
+    index: str | None = None,
+    handle: str = "1",
+    clustered_query: str | None = None,
+    index_query: str | None = None,
+) -> list[str]:
+    """Compare D03.2 S2b endpoints (`/tables/*/{regions,ranges,disk-usage}`, `/regions/*`, `/mvcc/*`)."""
+    errs: list[str] = []
+
+    # 1. `/tables/{db}/{table}/{regions,ranges,disk-usage}` for int-PK, clustered, partitioned, and encoded names.
+    targets: list[tuple[str, str]] = [
+        (db, table),
+        (db.upper(), table.upper()),
+    ]
+    if clustered_table:
+        targets.append((db, clustered_table))
+    if part_table:
+        targets.append((db, part_table))
+        # Also test partition syntax `t(p0)` and URL-encoded `t%28p0%29` when partition exists.
+        part_meta = send_http(go_url, "GET", f"/schema/{db}/{part_table}")
+        if part_meta.status == 200:
+            pinfo = json.loads(part_meta.body).get("partition") or {}
+            defs = pinfo.get("definitions") or []
+            if defs:
+                pname = defs[0]["name"]["O"]
+                targets.append((db, f"{part_table}({pname})"))
+                targets.append((db, f"{part_table}%28{pname}%29"))
+
+    region_ids: list[int] = []
+    for tdb, tname in targets:
+        for op in ("regions", "ranges", "disk-usage"):
+            path = f"/tables/{tdb}/{tname}/{op}"
+            errs.extend(run_diff_case(go_url, rs_url, f"S2b GET {path}", "GET", path))
+        if tdb == db and tname in (table, clustered_table, part_table):
+            rr = send_http(go_url, "GET", f"/tables/{tdb}/{tname}/regions")
+            if rr.status == 200:
+                rdata = json.loads(rr.body)
+                entries = rdata if isinstance(rdata, list) else [rdata]
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    for reg in entry.get("record_regions") or []:
+                        rid = reg.get("region_id")
+                        if isinstance(rid, int) and rid not in region_ids:
+                            region_ids.append(rid)
+                    for idx_obj in entry.get("indices") or []:
+                        for reg in idx_obj.get("regions") or []:
+                            rid = reg.get("region_id")
+                            if isinstance(rid, int) and rid not in region_ids:
+                                region_ids.append(rid)
+
+    # 2. `/regions/meta`, `/regions/hot` (normalized for Go map order), and `/regions/{regionID}`
+    errs.extend(run_diff_case(go_url, rs_url, "S2b GET /regions/meta", "GET", "/regions/meta"))
+
+    def _norm_hot(raw: bytes) -> bytes:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            for k in ("write", "read"):
+                if isinstance(obj.get(k), list):
+                    obj[k].sort(
+                        key=lambda x: (
+                            x.get("region_id", 0),
+                            x.get("db_name", ""),
+                            x.get("table_name", ""),
+                            x.get("index_name", ""),
+                        )
+                    )
+        return json.dumps(obj, indent=1, sort_keys=True, ensure_ascii=False).encode("utf-8")
+
+    errs.extend(
+        run_diff_case(
+            go_url,
+            rs_url,
+            "S2b GET /regions/hot",
+            "GET",
+            "/regions/hot",
+            normalizer=_norm_hot,
+        )
+    )
+    for rid in region_ids[:16]:
+        errs.extend(
+            run_diff_case(go_url, rs_url, f"S2b GET /regions/{rid}", "GET", f"/regions/{rid}")
+        )
+
+    # 3. `/mvcc/key`, `/mvcc/index`, `/mvcc/txn`, and `/mvcc/hex`
+    mvcc_key_path = f"/mvcc/key/{db}/{table}/{handle}"
+    errs.extend(run_diff_case(go_url, rs_url, f"S2b GET {mvcc_key_path}", "GET", mvcc_key_path))
+    errs.extend(
+        run_diff_case(
+            go_url,
+            rs_url,
+            f"S2b GET {mvcc_key_path}?decode=1",
+            "GET",
+            f"{mvcc_key_path}?decode=1",
+        )
+    )
+    mvcc_r = send_http(go_url, "GET", mvcc_key_path)
+    if mvcc_r.status == 200:
+        mv = json.loads(mvcc_r.body)
+        hex_key = mv.get("key")
+        if hex_key:
+            errs.extend(
+                run_diff_case(
+                    go_url, rs_url, f"S2b GET /mvcc/hex/{hex_key}", "GET", f"/mvcc/hex/{hex_key}"
+                )
+            )
+        writes = (mv.get("value") or {}).get("writes") or []
+        if writes:
+            start_ts = writes[0].get("start_ts")
+            if isinstance(start_ts, int):
+                errs.extend(
+                    run_diff_case(
+                        go_url,
+                        rs_url,
+                        f"S2b GET /mvcc/txn/{start_ts}/{db}/{table}",
+                        "GET",
+                        f"/mvcc/txn/{start_ts}/{db}/{table}",
+                    )
+                )
+                errs.extend(
+                    run_diff_case(
+                        go_url,
+                        rs_url,
+                        f"S2b GET /mvcc/txn/{hex(start_ts)}/{db}/{table}",
+                        "GET",
+                        f"/mvcc/txn/{hex(start_ts)}/{db}/{table}",
+                    )
+                )
+
+    if clustered_table and clustered_query:
+        cpath = f"/mvcc/key/{db}/{clustered_table}?{clustered_query}"
+        errs.extend(run_diff_case(go_url, rs_url, f"S2b GET {cpath}", "GET", cpath))
+        errs.extend(
+            run_diff_case(go_url, rs_url, f"S2b GET {cpath}&decode=1", "GET", f"{cpath}&decode=1")
+        )
+    if index and index_query:
+        ipath = f"/mvcc/index/{db}/{table}/{index}/{handle}?{index_query}"
+        errs.extend(run_diff_case(go_url, rs_url, f"S2b GET {ipath}", "GET", ipath))
+
+    # 4. S2b error paths & route arity mismatches byte-for-byte
+    for label, path in (
+        ("S2b /tables/nosuch/t/regions", "/tables/nosuch_s2b/t/regions"),
+        ("S2b /tables/db/nosuch/ranges", f"/tables/{db}/nosuch_s2b/ranges"),
+        ("S2b /tables/db/nosuch/disk-usage", f"/tables/{db}/nosuch_s2b/disk-usage"),
+        ("S2b /regions/-1", "/regions/-1"),
+        ("S2b /regions/0", "/regions/0"),
+        ("S2b /regions/abc", "/regions/abc"),
+        ("S2b /regions/overflow", "/regions/9223372036854775808"),
+        ("S2b /regions/42/extra", "/regions/42/extra"),
+        ("S2b /mvcc/hex/zzzz", "/mvcc/hex/zzzz"),
+        ("S2b /mvcc/txn/notats/db/t", f"/mvcc/txn/notats/{db}/{table}"),
+        ("S2b /mvcc/key/db/nosuch/1", f"/mvcc/key/{db}/nosuch_s2b/1"),
+        ("S2b /mvcc/key/db/t/notanint", f"/mvcc/key/{db}/{table}/notanint"),
+        ("S2b /mvcc/index/db/t/nosuch_idx/1", f"/mvcc/index/{db}/{table}/nosuch_idx/1"),
+    ):
+        errs.extend(run_diff_case(go_url, rs_url, label, "GET", path))
+
+    return errs
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="D03.2 HTTP status-port differential comparator")
     ap.add_argument("--go-status", required=False, help="Go TiDB v8.5.8 status base URL, e.g. http://127.0.0.1:10080")
     ap.add_argument("--rs-status", required=True, help="tidb-rs status base URL, e.g. http://127.0.0.1:10081")
-    ap.add_argument("--slice", default="s1a", choices=["s1a", "s1b", "s2a", "s4a", "all"], help="D03.2 slice to verify")
+    ap.add_argument("--slice", default="s1a", choices=["s1a", "s1b", "s2a", "s2b", "s4a", "all"], help="D03.2 slice to verify")
     ap.add_argument("--s1b-db", default="test", help="Database name for S1b checks")
     ap.add_argument("--s1b-empty-db", default=None, help="Empty database name for S1b checks")
     ap.add_argument("--s1b-table", default=None, help="Regular table name for S1b checks")
     ap.add_argument("--s1b-part-table", default=None, help="Partitioned table name for S1b checks")
     ap.add_argument("--s1b-view", default=None, help="View name for S1b checks")
+    ap.add_argument("--s2b-db", default="test", help="Database name for S2b checks")
+    ap.add_argument("--s2b-table", default="t1", help="Int-PK table name for S2b checks")
+    ap.add_argument("--s2b-clustered-table", default=None, help="Clustered common-handle table name for S2b checks")
+    ap.add_argument("--s2b-part-table", default=None, help="Partitioned table name for S2b checks")
+    ap.add_argument("--s2b-index", default=None, help="Secondary index name on --s2b-table for S2b /mvcc/index checks")
+    ap.add_argument("--s2b-handle", default="1", help="Row handle for S2b /mvcc/key checks")
+    ap.add_argument("--s2b-clustered-query", default=None, help="Query string for clustered /mvcc/key (e.g. 'k=alpha&n=1')")
+    ap.add_argument("--s2b-index-query", default=None, help="Query string for /mvcc/index (e.g. 'b=hello')")
     ap.add_argument(
         "--cors-origin",
         default=None,
@@ -1203,6 +1378,23 @@ def main() -> int:
         if not args.go_status:
             ap.error("--go-status is required for slice s2a/all")
         errs.extend(run_s2a(args.go_status, args.rs_status))
+    if args.slice in ("s2b", "all"):
+        if not args.go_status:
+            ap.error("--go-status is required for slice s2b/all")
+        errs.extend(
+            run_s2b(
+                args.go_status,
+                args.rs_status,
+                db=args.s2b_db,
+                table=args.s2b_table,
+                clustered_table=args.s2b_clustered_table,
+                part_table=args.s2b_part_table,
+                index=args.s2b_index,
+                handle=args.s2b_handle,
+                clustered_query=args.s2b_clustered_query,
+                index_query=args.s2b_index_query,
+            )
+        )
     if args.slice in ("s4a", "all"):
         errs.extend(run_s4a(args.go_status, args.rs_status, args.heap_mode))
     if errs:

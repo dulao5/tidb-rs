@@ -4994,6 +4994,7 @@ dependencies = [
  "tidb-sessionctx",
  "tidb-sessiontxn",
  "tidb-statistics",
+ "tidb-store",
  "tidb-tablecodec",
  "tidb-types",
  "tikv-client",

@@ -350,7 +350,7 @@ impl TikvHandlerTool {
         if let Some(int_handle_str) = int_handle_param {
             if tb.meta().is_common_handle {
                 return Err(errors::new(
-                    "For clustered index tables, please use query strings to specify the column values.",
+                    "For clustered index tables, please use query strings to specify the column values. bad request",
                 ));
             }
             let int_handle = parse_int_base0_go(int_handle_str).map_err(errors::new)?;
@@ -360,7 +360,9 @@ impl TikvHandlerTool {
         let tbl_info = tb.meta();
         let pk_idx = find_primary_index(tbl_info);
         if pk_idx.is_none() || !tbl_info.is_common_handle {
-            return Err(errors::new("Clustered common handle not found."));
+            return Err(errors::new(
+                "Clustered common handle not found. bad request",
+            ));
         }
         let pk_idx = pk_idx.unwrap();
         let cols = tbl_info.cols();
@@ -443,7 +445,7 @@ impl TikvHandlerTool {
             let col_name = col.name.o.as_str();
             let Some(vals_opt) = values.get(col_name) else {
                 return Err(errors::new(format!(
-                    "Missing value for index column {col_name}."
+                    "Missing value for index column {col_name}. bad request"
                 )));
             };
             match vals_opt.as_deref() {
@@ -460,7 +462,7 @@ impl TikvHandlerTool {
                 }
                 Some(multi) => {
                     return Err(errors::new(format!(
-                        "Invalid query form for column '{col_name}', it's values are [{}]. Column value should be unique for one index record.",
+                        "Invalid query form for column '{col_name}', it's values are [{}]. Column value should be unique for one index record. bad request",
                         multi.join(" ")
                     )));
                 }
