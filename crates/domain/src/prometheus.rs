@@ -320,6 +320,15 @@ impl ProxyUrl {
             .as_ref()
             .map(ProxyCredentials::basic_auth_header)
     }
+
+    // glue: host:port authority of the proxy (no userinfo, IPv6 bracketed)
+    fn connect_authority(&self) -> String {
+        if self.connect_host.contains(':') {
+            format!("[{}]:{}", self.connect_host, self.port)
+        } else {
+            format!("{}:{}", self.connect_host, self.port)
+        }
+    }
 }
 
 impl std::fmt::Debug for ProxyUrl {
@@ -1039,12 +1048,19 @@ fn socks5_reply_message(rep: u8) -> std::borrow::Cow<'static, str> {
 // glue: establish RFC 1928 / RFC 1929 SOCKS5 CONNECT tunnel matching Go net/http/socks_bundle.go
 async fn establish_socks5_tunnel<S>(
     stream: &mut S,
+    proxy_authority: &str,
     target: &ParsedPromUrl,
     credentials: Option<&ProxyCredentials>,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let dst_authority = target.connect_authority();
+    // Match Go `net.OpError{Op: "socks connect", Net: "tcp", Source: proxy, Addr: dst}`
+    // (`net/http/socks_bundle.go:310-369`): includes proxy host:port only (never userinfo).
+    let socks_err =
+        |cause: &str| format!("socks connect tcp {proxy_authority}->{dst_authority}: {cause}");
+
     // Build target CONNECT payload upfront so invalid target hostnames fail before any I/O.
     let mut connect_req = Vec::with_capacity(6 + target.connect_host.len());
     connect_req.extend_from_slice(&[SOCKS5_VERSION, SOCKS5_CMD_CONNECT, 0x00]);
@@ -1066,10 +1082,10 @@ where
         Err(_) => {
             let host_bytes = target.connect_host.as_bytes();
             if host_bytes.is_empty() {
-                return Err("socks connect: empty target host".to_owned());
+                return Err(socks_err("empty target host"));
             }
             if host_bytes.len() > 255 {
-                return Err("socks connect: FQDN too long".to_owned());
+                return Err(socks_err("FQDN too long"));
             }
             connect_req.push(SOCKS5_ATYP_DOMAIN);
             connect_req.push(host_bytes.len() as u8);
@@ -1092,36 +1108,36 @@ where
     stream
         .write_all(greeting)
         .await
-        .map_err(|e| format!("socks connect: {e}"))?;
+        .map_err(|e| socks_err(&e.to_string()))?;
     stream
         .flush()
         .await
-        .map_err(|e| format!("socks connect: {e}"))?;
+        .map_err(|e| socks_err(&e.to_string()))?;
 
     let mut method_resp = [0u8; 2];
     stream
         .read_exact(&mut method_resp)
         .await
-        .map_err(|e| format!("socks connect: {e}"))?;
+        .map_err(|e| socks_err(&e.to_string()))?;
     if method_resp[0] != SOCKS5_VERSION {
-        return Err(format!(
-            "socks connect: unexpected protocol version {}",
+        return Err(socks_err(&format!(
+            "unexpected protocol version {}",
             method_resp[0]
-        ));
+        )));
     }
     match method_resp[1] {
         SOCKS5_AUTH_NO_AUTH => {}
         SOCKS5_AUTH_USER_PASS => {
             let Some(creds) = credentials else {
-                return Err(format!(
-                    "socks connect: unsupported authentication method {SOCKS5_AUTH_USER_PASS}"
-                ));
+                return Err(socks_err(&format!(
+                    "unsupported authentication method {SOCKS5_AUTH_USER_PASS}"
+                )));
             };
             // 2. Username/password subnegotiation (RFC 1929 §2, Go `socks_bundle.go`).
             let user = creds.username.as_bytes();
             let pass = creds.password.as_bytes();
             if user.is_empty() || user.len() > 255 || pass.len() > 255 {
-                return Err("socks connect: invalid username/password".to_owned());
+                return Err(socks_err("invalid username/password"));
             }
             let mut auth_req = Vec::with_capacity(3 + user.len() + pass.len());
             auth_req.push(SOCKS5_USER_PASS_VERSION);
@@ -1132,31 +1148,31 @@ where
             stream
                 .write_all(&auth_req)
                 .await
-                .map_err(|e| format!("socks connect: {e}"))?;
+                .map_err(|e| socks_err(&e.to_string()))?;
             stream
                 .flush()
                 .await
-                .map_err(|e| format!("socks connect: {e}"))?;
+                .map_err(|e| socks_err(&e.to_string()))?;
 
             let mut auth_resp = [0u8; 2];
             stream
                 .read_exact(&mut auth_resp)
                 .await
-                .map_err(|e| format!("socks connect: {e}"))?;
+                .map_err(|e| socks_err(&e.to_string()))?;
             if auth_resp[0] != SOCKS5_USER_PASS_VERSION {
-                return Err("socks connect: invalid username/password version".to_owned());
+                return Err(socks_err("invalid username/password version"));
             }
             if auth_resp[1] != 0x00 {
-                return Err("socks connect: username/password authentication failed".to_owned());
+                return Err(socks_err("username/password authentication failed"));
             }
         }
         SOCKS5_AUTH_NO_ACCEPTABLE => {
-            return Err("socks connect: no acceptable authentication methods".to_owned());
+            return Err(socks_err("no acceptable authentication methods"));
         }
         other => {
-            return Err(format!(
-                "socks connect: unsupported authentication method {other}"
-            ));
+            return Err(socks_err(&format!(
+                "unsupported authentication method {other}"
+            )));
         }
     }
 
@@ -1164,31 +1180,32 @@ where
     stream
         .write_all(&connect_req)
         .await
-        .map_err(|e| format!("socks connect: {e}"))?;
+        .map_err(|e| socks_err(&e.to_string()))?;
     stream
         .flush()
         .await
-        .map_err(|e| format!("socks connect: {e}"))?;
+        .map_err(|e| socks_err(&e.to_string()))?;
 
     let mut reply_hdr = [0u8; 4];
     stream
         .read_exact(&mut reply_hdr)
         .await
-        .map_err(|e| format!("socks connect: {e}"))?;
+        .map_err(|e| socks_err(&e.to_string()))?;
     if reply_hdr[0] != SOCKS5_VERSION {
-        return Err(format!(
-            "socks connect: unexpected protocol version {}",
+        return Err(socks_err(&format!(
+            "unexpected protocol version {}",
             reply_hdr[0]
-        ));
+        )));
     }
     if reply_hdr[1] != 0x00 {
-        return Err(format!(
-            "socks connect: {}",
+        // Match Go `socks_bundle.go:122`: `errors.New("unknown error " + cmdErr.String())`.
+        return Err(socks_err(&format!(
+            "unknown error {}",
             socks5_reply_message(reply_hdr[1])
-        ));
+        )));
     }
     if reply_hdr[2] != 0x00 {
-        return Err("socks connect: non-zero reserved field".to_owned());
+        return Err(socks_err("non-zero reserved field"));
     }
     // Drain exact BND.ADDR + BND.PORT without over-reading into tunneled application bytes.
     match reply_hdr[3] {
@@ -1197,28 +1214,28 @@ where
             stream
                 .read_exact(&mut bnd)
                 .await
-                .map_err(|e| format!("socks connect: {e}"))?;
+                .map_err(|e| socks_err(&e.to_string()))?;
         }
         SOCKS5_ATYP_IPV6 => {
             let mut bnd = [0u8; 18];
             stream
                 .read_exact(&mut bnd)
                 .await
-                .map_err(|e| format!("socks connect: {e}"))?;
+                .map_err(|e| socks_err(&e.to_string()))?;
         }
         SOCKS5_ATYP_DOMAIN => {
             let domain_len = stream
                 .read_u8()
                 .await
-                .map_err(|e| format!("socks connect: {e}"))? as usize;
+                .map_err(|e| socks_err(&e.to_string()))? as usize;
             let mut bnd = [0u8; 257];
             stream
                 .read_exact(&mut bnd[..domain_len + 2])
                 .await
-                .map_err(|e| format!("socks connect: {e}"))?;
+                .map_err(|e| socks_err(&e.to_string()))?;
         }
         other => {
-            return Err(format!("socks connect: unknown address type {other}"));
+            return Err(socks_err(&format!("unknown address type {other}")));
         }
     }
     Ok(())
@@ -1350,6 +1367,7 @@ async fn send_single_http_request(
         let (status, location, raw_body) = match proxy {
             Some(proxy) => match proxy.scheme {
                 ProxyScheme::Socks5 => {
+                    let proxy_authority = proxy.connect_authority();
                     let mut proxy_stream =
                         TcpStream::connect((proxy.connect_host.as_str(), proxy.port))
                             .await
@@ -1357,13 +1375,18 @@ async fn send_single_http_request(
                                 format_transport_error(
                                     err_method,
                                     &url_str,
-                                    format!("socks connect: {e}"),
+                                    format!("proxyconnect tcp: dial tcp {proxy_authority}: {e}"),
                                 )
                             })?;
                     let _ = proxy_stream.set_nodelay(true);
-                    establish_socks5_tunnel(&mut proxy_stream, target, proxy.credentials.as_ref())
-                        .await
-                        .map_err(|e| format_transport_error(err_method, &url_str, e))?;
+                    establish_socks5_tunnel(
+                        &mut proxy_stream,
+                        &proxy_authority,
+                        target,
+                        proxy.credentials.as_ref(),
+                    )
+                    .await
+                    .map_err(|e| format_transport_error(err_method, &url_str, e))?;
                     send_over_target_stream(
                         proxy_stream,
                         target,
@@ -2815,9 +2838,11 @@ mod tests {
         .unwrap_err()
         .to_string();
         srv_bad_auth.abort();
-        assert!(
-            err.ends_with("socks connect: username/password authentication failed"),
-            "{err}"
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://prom.test:9090/api/v1/query_range\": socks connect tcp {addr_bad_auth}->prom.test:9090: username/password authentication failed"
+            )
         );
         assert!(!err.contains("alice") && !err.contains("s3cret"), "{err}");
 
@@ -2839,9 +2864,11 @@ mod tests {
         .unwrap_err()
         .to_string();
         srv_no_method.abort();
-        assert!(
-            err.ends_with("socks connect: no acceptable authentication methods"),
-            "{err}"
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://prom.test:9090/api/v1/query_range\": socks connect tcp {addr_no_method}->prom.test:9090: no acceptable authentication methods"
+            )
         );
         assert!(!err.contains("alice") && !err.contains("s3cret"), "{err}");
 
@@ -2863,9 +2890,11 @@ mod tests {
         .unwrap_err()
         .to_string();
         srv_unoffered.abort();
-        assert!(
-            err.ends_with("socks connect: unsupported authentication method 2"),
-            "{err}"
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://prom.test:9090/api/v1/query_range\": socks connect tcp {addr_unoffered}->prom.test:9090: unsupported authentication method 2"
+            )
         );
 
         // 4. Empty username / >255-byte password rejected locally before wire write without leaking secret.
@@ -2886,9 +2915,11 @@ mod tests {
         .unwrap_err()
         .to_string();
         srv_empty_user.abort();
-        assert!(
-            err.ends_with("socks connect: invalid username/password"),
-            "{err}"
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://prom.test:9090/api/v1/query_range\": socks connect tcp {addr_empty_user}->prom.test:9090: invalid username/password"
+            )
         );
         assert!(!err.contains("s3cret"), "{err}");
 
@@ -2910,13 +2941,15 @@ mod tests {
         .unwrap_err()
         .to_string();
         srv_long_pass.abort();
-        assert!(
-            err.ends_with("socks connect: invalid username/password"),
-            "{err}"
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://prom.test:9090/api/v1/query_range\": socks connect tcp {addr_long_pass}->prom.test:9090: invalid username/password"
+            )
         );
         assert!(!err.contains("alice") && !err.contains(&long_pass), "{err}");
 
-        // 5. CONNECT reply failure (0x05 connection refused) and non-zero RSV field.
+        // 5. CONNECT reply failures (REP=5 connection refused, REP=9 unknown code), bad version, and non-zero RSV.
         let (addr_refused, _, srv_refused) = spawn_mock_socks5(
             SOCKS5_AUTH_NO_AUTH,
             None,
@@ -2939,7 +2972,70 @@ mod tests {
         .unwrap_err()
         .to_string();
         srv_refused.abort();
-        assert!(err.ends_with("socks connect: connection refused"), "{err}");
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://prom.test:9090/api/v1/query_range\": socks connect tcp {addr_refused}->prom.test:9090: unknown error connection refused"
+            )
+        );
+
+        let (addr_rep9, _, srv_rep9) = spawn_mock_socks5(
+            SOCKS5_AUTH_NO_AUTH,
+            None,
+            vec![0x05, 0x09, 0x00, 0x01, 0, 0, 0, 0, 0, 0],
+            None,
+        )
+        .await;
+        let err = query_range_with_options(
+            "http://prom.test:9090",
+            "up",
+            &range,
+            Duration::from_secs(5),
+            None,
+            &ProxyConfig {
+                http_proxy: format!("socks5://{addr_rep9}"),
+                ..ProxyConfig::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        srv_rep9.abort();
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://prom.test:9090/api/v1/query_range\": socks connect tcp {addr_rep9}->prom.test:9090: unknown error unknown code: 9"
+            )
+        );
+
+        let (addr_ver4, _, srv_ver4) = spawn_mock_socks5(
+            SOCKS5_AUTH_NO_AUTH,
+            None,
+            vec![0x04, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0],
+            None,
+        )
+        .await;
+        let err = query_range_with_options(
+            "http://prom.test:9090",
+            "up",
+            &range,
+            Duration::from_secs(5),
+            None,
+            &ProxyConfig {
+                http_proxy: format!("socks5://{addr_ver4}"),
+                ..ProxyConfig::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        srv_ver4.abort();
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://prom.test:9090/api/v1/query_range\": socks connect tcp {addr_ver4}->prom.test:9090: unexpected protocol version 4"
+            )
+        );
 
         let (addr_rsv, _, srv_rsv) = spawn_mock_socks5(
             SOCKS5_AUTH_NO_AUTH,
@@ -2963,9 +3059,11 @@ mod tests {
         .unwrap_err()
         .to_string();
         srv_rsv.abort();
-        assert!(
-            err.ends_with("socks connect: non-zero reserved field"),
-            "{err}"
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://prom.test:9090/api/v1/query_range\": socks connect tcp {addr_rsv}->prom.test:9090: non-zero reserved field"
+            )
         );
 
         // 6. Target FQDN > 255 bytes rejected with Go wording.
@@ -2987,9 +3085,40 @@ mod tests {
         .unwrap_err()
         .to_string();
         srv_fqdn.abort();
-        assert!(err.ends_with("socks connect: FQDN too long"), "{err}");
+        assert_eq!(
+            err,
+            format!(
+                "Post \"http://{long_host}:9090/api/v1/query_range\": socks connect tcp {addr_fqdn}->{long_host}:9090: FQDN too long"
+            )
+        );
 
-        // 7. Hung SOCKS5 proxy honors query_range timeout.
+        // 7. Unreachable SOCKS5 proxy uses Go `proxyconnect tcp: dial tcp <proxy>: ...` without leaking credentials.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_proxy_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let err = query_range_with_options(
+            "http://prom.test:9090",
+            "up",
+            &range,
+            Duration::from_secs(5),
+            None,
+            &ProxyConfig {
+                http_proxy: format!("socks5://alice:s3cret@{dead_proxy_addr}"),
+                ..ProxyConfig::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with(&format!(
+                "Post \"http://prom.test:9090/api/v1/query_range\": proxyconnect tcp: dial tcp {dead_proxy_addr}: "
+            )),
+            "{err}"
+        );
+        assert!(!err.contains("alice") && !err.contains("s3cret"), "{err}");
+
+        // 8. Hung SOCKS5 proxy honors query_range timeout.
         let hang_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hang_addr = hang_listener.local_addr().unwrap();
         let hang_srv = tokio::spawn(async move {
