@@ -37,30 +37,52 @@ fn to_tidb_err(e: tikv_client::Error) -> Error {
 
 /// Formats a TiDB coprocessor connection or non-timeout RPC error in client-go's
 /// `ErrConn.Error()` form (`[%s](%d) %s`, `internal/client/client.go:137`), reusing the
-/// Diagnostics Go grpc-go text helpers (`crate::diag::go_grpc_connect_error_text` and
-/// `crate::diag::go_grpc_status_error_text`) so `INFORMATION_SCHEMA.CLUSTER_PROCESSLIST` and
-/// other `EndpointType::TiDB` fan-out memtables match Go TiDB v8.5.8 warning text (`#1513`).
+/// Diagnostics Go grpc-go text helpers (`crate::diag::go_grpc_connect_error_text_resolved` and
+/// `crate::diag::go_grpc_status_error_text_resolved`) so `INFORMATION_SCHEMA.CLUSTER_PROCESSLIST`
+/// and other `EndpointType::TiDB` fan-out memtables match Go TiDB v8.5.8 warning text (`#1513`).
 // glue: client-go internal/client.ErrConn.Error formatting for EndpointType::TiDB errors (#1513)
-fn format_tidb_conn_err(addr: &str, err: &(dyn std::error::Error + 'static)) -> Error {
+fn format_tidb_conn_err(
+    addr: &str,
+    err: &(dyn std::error::Error + 'static),
+) -> impl Future<Output = Error> + Send + 'static {
+    enum Detail {
+        Ready(String),
+        Pending(std::pin::Pin<Box<dyn Future<Output = String> + Send + 'static>>),
+    }
     let detail = if let Some(tikv_err) = err.downcast_ref::<tikv_client::Error>() {
         match tikv_err {
-            tikv_client::Error::Grpc(transport_err) => {
-                crate::diag::go_grpc_connect_error_text(addr, transport_err)
-            }
-            tikv_client::Error::Io(io_err) => crate::diag::go_grpc_connect_error_text(addr, io_err),
-            tikv_client::Error::GrpcAPI(status) => {
-                crate::diag::go_grpc_status_error_text(Some(addr), status)
-            }
-            other => format_error_chain(other),
+            tikv_client::Error::Grpc(transport_err) => Detail::Pending(Box::pin(
+                crate::diag::go_grpc_connect_error_text_resolved(addr, transport_err),
+            )),
+            tikv_client::Error::Io(io_err) => Detail::Pending(Box::pin(
+                crate::diag::go_grpc_connect_error_text_resolved(addr, io_err),
+            )),
+            tikv_client::Error::GrpcAPI(status) => Detail::Pending(Box::pin(
+                crate::diag::go_grpc_status_error_text_resolved(Some(addr), status),
+            )),
+            other => Detail::Ready(format_error_chain(other)),
         }
     } else if let Some(status) = err.downcast_ref::<tonic::Status>() {
-        crate::diag::go_grpc_status_error_text(Some(addr), status)
+        Detail::Pending(Box::pin(crate::diag::go_grpc_status_error_text_resolved(
+            Some(addr),
+            status,
+        )))
     } else if let Some(transport_err) = err.downcast_ref::<tonic::transport::Error>() {
-        crate::diag::go_grpc_connect_error_text(addr, transport_err)
+        Detail::Pending(Box::pin(crate::diag::go_grpc_connect_error_text_resolved(
+            addr,
+            transport_err,
+        )))
     } else {
-        format_error_chain(err)
+        Detail::Ready(format_error_chain(err))
     };
-    Error::plain(format!("[{addr}](1) {detail}"))
+    let addr = addr.to_owned();
+    async move {
+        let detail = match detail {
+            Detail::Ready(s) => s,
+            Detail::Pending(f) => f.await,
+        };
+        Error::plain(format!("[{addr}](1) {detail}"))
+    }
 }
 
 // glue: deduplicated std::error::Error::source() fallback for non-gRPC TiDB copr errors
@@ -452,14 +474,17 @@ impl ClientHelper for ClientRustHelper {
         let grpc_channels = Arc::clone(&self.grpc_channels);
         let rpc_fut = std::pin::pin!(async move {
             let fut = async {
-                let channel = connect_grpc_cached_inner(
+                let channel = match connect_grpc_cached_inner(
                     &diag,
                     &grpc_channels,
                     &addr,
                     COPR_GRPC_CONNECT_TIMEOUT,
                 )
                 .await
-                .map_err(|e| format_tidb_conn_err(&addr, &*e))?;
+                {
+                    Ok(ch) => ch,
+                    Err(e) => return Err(format_tidb_conn_err(&addr, &*e).await),
+                };
                 let mut client = TikvClient::new(channel)
                     .max_decoding_message_size(usize::MAX)
                     .max_encoding_message_size(usize::MAX);
@@ -482,7 +507,7 @@ impl ClientHelper for ClientRustHelper {
                             .write()
                             .await
                             .remove(&(addr.clone(), COPR_GRPC_CONNECT_TIMEOUT));
-                        Err(format_tidb_conn_err(&addr, &status))
+                        Err(format_tidb_conn_err(&addr, &status).await)
                     }
                 }
             };
@@ -783,12 +808,37 @@ mod tests {
             .await
             .expect_err("connect to closed port must fail");
         let tikv_err = tikv_client::Error::from(transport_err);
-        let formatted = format_tidb_conn_err(&addr, &tikv_err).to_string();
+        let formatted = format_tidb_conn_err(&addr, &tikv_err).await.to_string();
         assert_eq!(
             formatted,
             format!(
                 "[{addr}](1) rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp {addr}: connect: connection refused\""
             )
+        );
+
+        // 1b. Hostname target (`localhost:<port>`) keeps `[localhost:<port>](1)` in client-go's
+        //     outer prefix while printing the resolved IP inside `dial tcp <ip>:<port>: ...`.
+        let port = addr.rsplit_once(':').unwrap().1;
+        let host_addr = format!("localhost:{port}");
+        let host_transport_err =
+            tonic::transport::Endpoint::from_shared(format!("http://{host_addr}"))
+                .unwrap()
+                .connect()
+                .await
+                .expect_err("connect to closed localhost port must fail");
+        let host_tikv_err = tikv_client::Error::from(host_transport_err);
+        let host_formatted = format_tidb_conn_err(&host_addr, &host_tikv_err)
+            .await
+            .to_string();
+        let expected_v4 = format!(
+            "[{host_addr}](1) rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp 127.0.0.1:{port}: connect: connection refused\""
+        );
+        let expected_v6 = format!(
+            "[{host_addr}](1) rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp [::1]:{port}: connect: connection refused\""
+        );
+        assert!(
+            host_formatted == expected_v4 || host_formatted == expected_v6,
+            "unexpected hostname formatted error: {host_formatted}"
         );
 
         // 2. Connect timeout (tonic Endpoint::connect_timeout -> Elapsed "deadline has elapsed") -> Go `dial tcp <addr>: i/o timeout`.
@@ -822,7 +872,9 @@ mod tests {
             .expect_err("stalled connector must hit connect_timeout");
         let timeout_tikv_err = tikv_client::Error::from(timeout_err);
         assert_eq!(
-            format_tidb_conn_err(timeout_addr, &timeout_tikv_err).to_string(),
+            format_tidb_conn_err(timeout_addr, &timeout_tikv_err)
+                .await
+                .to_string(),
             format!(
                 "[{timeout_addr}](1) rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp {timeout_addr}: i/o timeout\""
             )
@@ -837,7 +889,9 @@ mod tests {
             .expect_err("unresolvable host must fail");
         let dns_tikv_err = tikv_client::Error::from(dns_err);
         assert_eq!(
-            format_tidb_conn_err(dns_addr, &dns_tikv_err).to_string(),
+            format_tidb_conn_err(dns_addr, &dns_tikv_err)
+                .await
+                .to_string(),
             format!(
                 "[{dns_addr}](1) rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp: lookup nohost-1483.invalid: no such host\""
             )
@@ -849,7 +903,7 @@ mod tests {
             .metadata_mut()
             .insert("date", "Wed, 23 Dec 2026 00:00:00 GMT".parse().unwrap());
         assert_eq!(
-            format_tidb_conn_err(&addr, &status).to_string(),
+            format_tidb_conn_err(&addr, &status).await.to_string(),
             format!("[{addr}](1) rpc error: code = Unavailable desc = remote node shutting down")
         );
     }

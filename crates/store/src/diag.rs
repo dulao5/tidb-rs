@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use futures::StreamExt;
+use tidb_base::gostd::net as gonet;
 use tidb_base::{Error, errors};
 use tidb_kv::diag::{
     DiagBackgroundSettings, DiagHttpResponse, DiagLockWaitEntry, DiagLogMessage, DiagLogStream,
@@ -20,84 +21,6 @@ use crate::driver::error::to_tidb_err;
 
 fn map_client_err(err: tikv_client::Error) -> Error {
     to_tidb_err(err.into())
-}
-
-// glue: strip optional http:// or https:// prefix when formatting Go dial tcp <addr> text (#1481)
-fn strip_url_scheme(addr: &str) -> &str {
-    addr.strip_prefix("http://")
-        .or_else(|| addr.strip_prefix("https://"))
-        .unwrap_or(addr)
-}
-
-// glue: walk std::error::Error::source() chain to locate an underlying std::io::Error (#1481)
-fn find_io_error<'a>(mut err: &'a (dyn std::error::Error + 'static)) -> Option<&'a std::io::Error> {
-    loop {
-        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-            return Some(io_err);
-        }
-        err = err.source()?;
-    }
-}
-
-// glue: map std::io::Error to Go net.OpError dial syscall suffix (#1481)
-fn go_dial_io_error_text(io_err: &std::io::Error) -> String {
-    use std::io::ErrorKind;
-    match io_err.kind() {
-        ErrorKind::ConnectionRefused => "connect: connection refused".to_owned(),
-        ErrorKind::TimedOut => "i/o timeout".to_owned(),
-        ErrorKind::ConnectionReset => "connect: connection reset by peer".to_owned(),
-        ErrorKind::AddrNotAvailable => "connect: cannot assign requested address".to_owned(),
-        ErrorKind::PermissionDenied => "connect: permission denied".to_owned(),
-        #[cfg(unix)]
-        _ if io_err.raw_os_error() == Some(113) => "connect: no route to host".to_owned(),
-        #[cfg(unix)]
-        _ if io_err.raw_os_error() == Some(101) => "connect: network is unreachable".to_owned(),
-        _ => {
-            let msg = io_err.to_string();
-            let trimmed = msg
-                .split_once(" (os error ")
-                .map(|(head, _)| head)
-                .unwrap_or(&msg)
-                .to_ascii_lowercase();
-            format!("connect: {trimmed}")
-        }
-    }
-}
-
-// glue: extract hostname without port or IPv6 brackets for Go `dial tcp: lookup <host>: ...` (#1481)
-fn split_host_only(host_port: &str) -> &str {
-    if let Some(rest) = host_port.strip_prefix('[') {
-        rest.split_once(']').map(|(h, _)| h).unwrap_or(host_port)
-    } else if let Some((h, _)) = host_port.rsplit_once(':') {
-        h
-    } else {
-        host_port
-    }
-}
-
-// glue: format getaddrinfo / DNS resolution io::Error like Go net.DNSError (#1481)
-fn go_dns_lookup_cause(host_port: &str, io_err: &std::io::Error) -> Option<String> {
-    let msg = io_err.to_string();
-    let lower = msg.to_ascii_lowercase();
-    if !lower.contains("failed to lookup address information")
-        && !lower.contains("name or service not known")
-        && !lower.contains("nodename nor servname")
-    {
-        return None;
-    }
-    let host = split_host_only(host_port);
-    if lower.contains("name or service not known")
-        || lower.contains("nodename nor servname")
-        || lower.contains("no address associated with hostname")
-    {
-        Some(format!("dial tcp: lookup {host}: no such host"))
-    } else {
-        let detail = msg
-            .split_once(": ")
-            .map(|(_, tail)| tail.to_ascii_lowercase())
-            .unwrap_or(lower);
-        Some(format!("dial tcp: lookup {host}: {detail}"))
-    }
 }
 
 // glue: detect hyper-util / tonic Endpoint::connect_timeout Elapsed errors ("deadline has elapsed") (#1513)
@@ -122,46 +45,111 @@ fn is_connect_timeout_error(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-/// Formats a gRPC transport/connect failure identically to Go grpc-go's dial error:
-/// `rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp <addr>: <cause>"`.
-// glue: Go grpc-go dial/connect error text parity (#1481, #1513)
-pub(crate) fn go_grpc_connect_error_text(
-    addr: &str,
-    err: &(dyn std::error::Error + 'static),
-) -> String {
-    let host_port = strip_url_scheme(addr);
-    let dial_cause = if is_connect_timeout_error(err) {
-        format!("dial tcp {host_port}: i/o timeout")
-    } else if let Some(io_err) = find_io_error(err) {
-        if let Some(dns_cause) = go_dns_lookup_cause(host_port, io_err) {
-            dns_cause
-        } else {
-            format!("dial tcp {host_port}: {}", go_dial_io_error_text(io_err))
+// glue: resolve hostname `host:port` to its first socket address for Go `dial tcp <ip>:<port>`
+// wording on non-DNS dial failures; IP literals return immediately without DNS I/O (#1481, #1491)
+async fn resolve_dial_addr_for_err(addr: &str) -> String {
+    let host_port = gonet::strip_url_scheme(addr);
+    if host_port.parse::<std::net::SocketAddr>().is_ok() {
+        return host_port.to_owned();
+    }
+    match tokio::time::timeout(
+        Duration::from_millis(200),
+        tokio::net::lookup_host(host_port),
+    )
+    .await
+    {
+        Ok(Ok(mut addrs)) => addrs
+            .next()
+            .map(|sa| sa.to_string())
+            .unwrap_or_else(|| host_port.to_owned()),
+        _ => host_port.to_owned(),
+    }
+}
+
+// glue: classify a gRPC dial failure into either a formatted DNS lookup string or a per-address
+// dial suffix so async callers can resolve hostnames without holding `&dyn Error` across `.await`
+enum GrpcDialCause {
+    Dns(String),
+    DialSuffix(String),
+}
+
+// glue: classify a gRPC dial failure into a DNS lookup string or per-address dial suffix (#1481, #1491, #1513)
+fn classify_grpc_dial_cause(addr: &str, err: &(dyn std::error::Error + 'static)) -> GrpcDialCause {
+    let host_port = gonet::strip_url_scheme(addr);
+    if is_connect_timeout_error(err) {
+        return GrpcDialCause::DialSuffix("i/o timeout".to_owned());
+    }
+    if let Some(io_err) = gonet::find_io_error(err) {
+        if let Some(dns) = gonet::dns_lookup_error(host_port, io_err) {
+            return GrpcDialCause::Dns(dns);
         }
-    } else {
-        // Walk to the deepest non-generic source for DNS / TLS / URI errors.
-        let mut deepest: &dyn std::error::Error = err;
-        while let Some(src) = deepest.source() {
-            deepest = src;
-        }
-        format!("dial tcp {host_port}: {deepest}")
+        return GrpcDialCause::DialSuffix(gonet::dial_io_error_text(io_err));
+    }
+    // Walk to the deepest non-generic source for DNS / TLS / URI errors.
+    let mut deepest: &dyn std::error::Error = err;
+    while let Some(src) = deepest.source() {
+        deepest = src;
+    }
+    GrpcDialCause::DialSuffix(deepest.to_string())
+}
+
+// glue: wrap classified gRPC dial cause in Go grpc-go Unavailable transport envelope (#1481, #1491, #1513)
+fn format_grpc_dial_cause(host_port: &str, cause: GrpcDialCause) -> String {
+    let dial_cause = match cause {
+        GrpcDialCause::Dns(dns) => dns,
+        GrpcDialCause::DialSuffix(suffix) => format!("dial tcp {host_port}: {suffix}"),
     };
     format!(
         "rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: {dial_cause}\""
     )
 }
 
-// glue: map DiagClient::connect_grpc errors to Go grpc-go connect/status error text (#1481)
-fn map_grpc_connect_err(addr: &str, err: tikv_client::Error) -> Error {
-    match &err {
+/// Formats a gRPC transport/connect failure identically to Go grpc-go's dial error:
+/// `rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp <addr>: <cause>"`.
+// glue: Go grpc-go dial/connect error text parity (#1481, #1491, #1513)
+pub(crate) fn go_grpc_connect_error_text(
+    addr: &str,
+    err: &(dyn std::error::Error + 'static),
+) -> String {
+    let cause = classify_grpc_dial_cause(addr, err);
+    format_grpc_dial_cause(gonet::strip_url_scheme(addr), cause)
+}
+
+/// Async counterpart to [`go_grpc_connect_error_text`] that resolves non-IP hostnames to their
+/// IP address on non-DNS dial failures, matching Go `net.Dial`'s resolved `OpError.Addr`.
+// glue: Go grpc-go dial error with resolved IP for hostname targets (#1481, #1491, #1513)
+pub(crate) fn go_grpc_connect_error_text_resolved(
+    addr: &str,
+    err: &(dyn std::error::Error + 'static),
+) -> impl std::future::Future<Output = String> + Send + 'static {
+    let cause = classify_grpc_dial_cause(addr, err);
+    let addr = addr.to_owned();
+    async move {
+        match cause {
+            GrpcDialCause::Dns(_) => format_grpc_dial_cause(gonet::strip_url_scheme(&addr), cause),
+            GrpcDialCause::DialSuffix(_) => {
+                let dial_addr = resolve_dial_addr_for_err(&addr).await;
+                format_grpc_dial_cause(&dial_addr, cause)
+            }
+        }
+    }
+}
+
+// glue: map DiagClient::connect_grpc errors to Go grpc-go connect/status error text (#1481, #1491)
+async fn map_grpc_connect_err(addr: &str, err: tikv_client::Error) -> Error {
+    let fut = match &err {
         tikv_client::Error::Grpc(transport_err) => {
-            errors::new(go_grpc_connect_error_text(addr, transport_err))
+            Some(go_grpc_connect_error_text_resolved(addr, transport_err))
         }
-        tikv_client::Error::Io(io_err) => errors::new(go_grpc_connect_error_text(addr, io_err)),
+        tikv_client::Error::Io(io_err) => Some(go_grpc_connect_error_text_resolved(addr, io_err)),
         tikv_client::Error::GrpcAPI(status) => {
-            errors::new(go_grpc_status_error_text(Some(addr), status))
+            return errors::new(go_grpc_status_error_text_resolved(Some(addr), status).await);
         }
-        _ => map_client_err(err),
+        _ => None,
+    };
+    match fut {
+        Some(f) => errors::new(f.await),
+        None => map_client_err(err),
     }
 }
 
@@ -194,6 +182,53 @@ pub(crate) fn is_tonic_timeout_expired(status: &tonic::Status) -> bool {
     false
 }
 
+// glue: detect whether a tonic::Status::Unavailable wraps a client-side dial failure (#1481, #1491)
+fn dial_source_in_status<'a>(
+    addr: &str,
+    status: &'a tonic::Status,
+) -> Option<&'a (dyn std::error::Error + 'static)> {
+    use std::error::Error as StdError;
+
+    if status.code() != tonic::Code::Unavailable {
+        return None;
+    }
+    let src = status.source()?;
+    if is_connect_timeout_error(src) {
+        return Some(src);
+    }
+    if let Some(io_err) = gonet::find_io_error(src) {
+        let is_dial = status.message().contains("connect")
+            || gonet::dns_lookup_error(gonet::strip_url_scheme(addr), io_err).is_some()
+            || matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::AddrNotAvailable
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::NetworkUnreachable
+            )
+            || {
+                #[cfg(target_os = "macos")]
+                {
+                    matches!(io_err.raw_os_error(), Some(51 | 65))
+                }
+                #[cfg(all(unix, not(target_os = "macos")))]
+                {
+                    matches!(io_err.raw_os_error(), Some(101 | 113))
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            };
+        if is_dial {
+            return Some(src);
+        }
+    }
+    None
+}
+
 /// Formats a [`tonic::Status`] identically to Go
 /// `google.golang.org/grpc/internal/status.(*Status).String`:
 /// `"rpc error: code = <codes.Code.String()> desc = <message>"`.
@@ -207,44 +242,44 @@ pub(crate) fn is_tonic_timeout_expired(status: &tonic::Status) -> bool {
 /// verbatim and stay deterministic across requests.
 // glue: Go grpc-go status.Status.String() + codes.Code.String() formatting (#1481)
 pub(crate) fn go_grpc_status_error_text(addr: Option<&str>, status: &tonic::Status) -> String {
-    use std::error::Error as StdError;
-
     if is_tonic_timeout_expired(status) {
         return GO_GRPC_DEADLINE_EXCEEDED.to_owned();
     }
-    if status.code() == tonic::Code::Unavailable
-        && let Some(addr) = addr
-        && let Some(src) = status.source()
+    if let Some(addr) = addr
+        && let Some(src) = dial_source_in_status(addr, status)
     {
-        if is_connect_timeout_error(src) {
-            return go_grpc_connect_error_text(addr, src);
-        }
-        if let Some(io_err) = find_io_error(src) {
-            let is_dial = status.message().contains("connect")
-                || go_dns_lookup_cause(strip_url_scheme(addr), io_err).is_some()
-                || matches!(
-                    io_err.kind(),
-                    std::io::ErrorKind::ConnectionRefused
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::AddrNotAvailable
-                        | std::io::ErrorKind::PermissionDenied
-                )
-                || {
-                    #[cfg(unix)]
-                    {
-                        matches!(io_err.raw_os_error(), Some(101 | 113))
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        false
-                    }
-                };
-            if is_dial {
-                return go_grpc_connect_error_text(addr, src);
-            }
-        }
+        return go_grpc_connect_error_text(addr, src);
     }
     go_grpc_error_text(status)
+}
+
+/// Async counterpart to [`go_grpc_status_error_text`] that resolves non-IP hostnames to their
+/// IP address when `status` wraps a non-DNS client-side dial failure.
+// glue: Go grpc-go status error with resolved IP for hostname dial failures (#1481, #1491, #1513)
+pub(crate) fn go_grpc_status_error_text_resolved(
+    addr: Option<&str>,
+    status: &tonic::Status,
+) -> impl std::future::Future<Output = String> + Send + 'static {
+    let dial_fut = if !is_tonic_timeout_expired(status)
+        && let Some(addr) = addr
+        && let Some(src) = dial_source_in_status(addr, status)
+    {
+        Some(go_grpc_connect_error_text_resolved(addr, src))
+    } else {
+        None
+    };
+    let immediate = if dial_fut.is_none() {
+        Some(go_grpc_status_error_text(addr, status))
+    } else {
+        None
+    };
+    async move {
+        if let Some(fut) = dial_fut {
+            fut.await
+        } else {
+            immediate.unwrap_or_default()
+        }
+    }
 }
 
 /// Formats a [`tonic::Status`] code and message using Go `codes.Code.String()`.
@@ -281,10 +316,11 @@ async fn connect_grpc_with_budget<F>(
 where
     F: std::future::Future<Output = Result<tonic::transport::Channel, Box<tikv_client::Error>>>,
 {
-    tokio::time::timeout(timeout, connect)
-        .await
-        .map_err(|_| errors::new(GO_GRPC_CONNECT_DEADLINE_EXCEEDED))?
-        .map_err(|e| map_grpc_connect_err(addr, *e))
+    match tokio::time::timeout(timeout, connect).await {
+        Err(_) => Err(errors::new(GO_GRPC_CONNECT_DEADLINE_EXCEEDED)),
+        Ok(Ok(ch)) => Ok(ch),
+        Ok(Err(e)) => Err(map_grpc_connect_err(addr, *e).await),
+    }
 }
 
 // glue: DiagnosticsClient::server_info RPC on an established gRPC channel
@@ -297,18 +333,18 @@ async fn server_info_on_channel(
     let mut client = diagnosticspb::diagnostics_client::DiagnosticsClient::new(ch);
     let mut req = tonic::Request::new(diagnosticspb::ServerInfoRequest { tp: info_tp });
     req.set_timeout(timeout);
-    let resp = client
-        .server_info(req)
-        .await
-        .map_err(|s| {
+    let resp = match client.server_info(req).await {
+        Ok(r) => r.into_inner(),
+        Err(s) => {
             let code = if is_tonic_timeout_expired(&s) {
                 tonic::Code::DeadlineExceeded
             } else {
                 s.code()
             };
-            (code, errors::new(go_grpc_status_error_text(Some(addr), &s)))
-        })?
-        .into_inner();
+            let msg = go_grpc_status_error_text_resolved(Some(addr), &s).await;
+            return Err((code, errors::new(msg)));
+        }
+    };
     Ok(resp
         .items
         .into_iter()
@@ -334,18 +370,18 @@ async fn search_log_on_channel(
         patterns: req.patterns,
         target: req.target,
     };
-    let stream = client
-        .search_log(tonic::Request::new(pb_req))
-        .await
-        .map_err(|s| {
+    let stream = match client.search_log(tonic::Request::new(pb_req)).await {
+        Ok(r) => r.into_inner(),
+        Err(s) => {
             let code = if is_tonic_timeout_expired(&s) {
                 tonic::Code::DeadlineExceeded
             } else {
                 s.code()
             };
-            (code, errors::new(go_grpc_status_error_text(Some(addr), &s)))
-        })?
-        .into_inner();
+            let msg = go_grpc_status_error_text_resolved(Some(addr), &s).await;
+            return Err((code, errors::new(msg)));
+        }
+    };
     let addr_owned = addr.to_owned();
     let mapped = stream.map(move |res| {
         res.map(|batch| {
@@ -641,10 +677,10 @@ impl DiagStorage for TikvStore {
     ) -> KvFuture<'a, DiagLogStream> {
         let copr_store = std::sync::Arc::clone(self.copr_client_store());
         Box::pin(async move {
-            let ch = copr_store
-                .connect_grpc_cached(addr)
-                .await
-                .map_err(|e| map_grpc_connect_err(addr, *e))?;
+            let ch = match copr_store.connect_grpc_cached(addr).await {
+                Ok(ch) => ch,
+                Err(e) => return Err(map_grpc_connect_err(addr, *e).await),
+            };
             match search_log_on_channel(ch, addr, req).await {
                 Ok(stream) => Ok(stream),
                 Err((code, err)) => {
@@ -1055,7 +1091,7 @@ mod tests {
             .await
             .unwrap_err();
         let mapped_connect =
-            map_grpc_connect_err(&closed_addr, tikv_client::Error::Grpc(connect_err));
+            map_grpc_connect_err(&closed_addr, tikv_client::Error::Grpc(connect_err)).await;
         assert_eq!(mapped_connect.to_string(), expected);
 
         // 2. Cached/lazy channel path for BOTH `fetch_server_info` (`server_info_on_channel`)
@@ -1095,22 +1131,22 @@ mod tests {
             "rpc error: code = DeadlineExceeded desc = context deadline exceeded"
         );
 
-        // 4. Syscall mapping for common io::Error kinds / Linux errnos.
+        // 4. Syscall mapping delegated to `tidb_base::gostd::net::dial_io_error_text`.
         assert_eq!(
-            go_dial_io_error_text(&std::io::Error::new(
+            gonet::dial_io_error_text(&std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "timed out"
             )),
             "i/o timeout"
         );
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             assert_eq!(
-                go_dial_io_error_text(&std::io::Error::from_raw_os_error(113)),
+                gonet::dial_io_error_text(&std::io::Error::from_raw_os_error(113)),
                 "connect: no route to host"
             );
             assert_eq!(
-                go_dial_io_error_text(&std::io::Error::from_raw_os_error(101)),
+                gonet::dial_io_error_text(&std::io::Error::from_raw_os_error(101)),
                 "connect: network is unreachable"
             );
         }
@@ -1192,6 +1228,85 @@ mod tests {
         );
         assert_eq!(
             go_grpc_connect_error_text("http://nohost-1483.invalid:10080", &dns_macos),
+            "rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp: lookup nohost-1483.invalid: no such host\""
+        );
+    }
+
+    #[test]
+    fn diag_http_error_preserves_go_net_http_text_verbatim() {
+        let dial = "Get \"http://127.0.0.1:10080/config\": dial tcp 127.0.0.1:10080: connect: connection refused";
+        assert_eq!(
+            map_client_err(tikv_client::Error::PdClientError(dial.to_owned())).to_string(),
+            dial
+        );
+
+        let eof = "Get \"http://127.0.0.1:10080/config\": EOF";
+        assert_eq!(
+            map_client_err(tikv_client::Error::PdClientError(eof.to_owned())).to_string(),
+            eof
+        );
+
+        assert_eq!(
+            map_client_err(tikv_client::Error::PdClientError(
+                "unexpected EOF".to_owned()
+            ))
+            .to_string(),
+            "unexpected EOF"
+        );
+
+        let body_timeout =
+            "context deadline exceeded (Client.Timeout or context cancellation while reading body)";
+        assert_eq!(
+            map_client_err(tikv_client::Error::PdClientError(body_timeout.to_owned())).to_string(),
+            body_timeout
+        );
+    }
+
+    #[tokio::test]
+    async fn grpc_connect_error_resolves_hostname_to_ip() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let host_addr = format!("localhost:{port}");
+        let expected_v4 = format!(
+            "rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp 127.0.0.1:{port}: connect: connection refused\""
+        );
+        let expected_v6 = format!(
+            "rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp [::1]:{port}: connect: connection refused\""
+        );
+
+        // 1. Fresh connect path resolves `localhost:<port>` -> `127.0.0.1:<port>` (or `[::1]:<port>`).
+        let connect_err = tonic::transport::Endpoint::from_shared(format!("http://{host_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .expect_err("connect to closed localhost port must fail");
+        let got = go_grpc_connect_error_text_resolved(&host_addr, &connect_err).await;
+        assert!(
+            got == expected_v4 || got == expected_v6,
+            "expected resolved loopback IP in dial tcp error, got: {got}"
+        );
+
+        // 2. Lazy/cached channel status path resolves `localhost:<port>` as well.
+        let lazy_ch = tonic::transport::Endpoint::from_shared(format!("http://{host_addr}"))
+            .unwrap()
+            .connect_lazy();
+        let (_, lazy_err) = server_info_on_channel(lazy_ch, &host_addr, 0, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        let got_lazy = lazy_err.to_string();
+        assert!(
+            got_lazy == expected_v4 || got_lazy == expected_v6,
+            "expected resolved loopback IP on lazy channel dial error, got: {got_lazy}"
+        );
+
+        // 3. DNS lookup failure keeps hostname (does not resolve) and prints Go lookup text.
+        let dns_err = std::io::Error::other(
+            "failed to lookup address information: Name or service not known",
+        );
+        assert_eq!(
+            go_grpc_connect_error_text_resolved("nohost-1483.invalid:10080", &dns_err).await,
             "rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp: lookup nohost-1483.invalid: no such host\""
         );
     }

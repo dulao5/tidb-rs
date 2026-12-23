@@ -542,7 +542,9 @@ async fn fetch_pd_members_grpc(
         let channel = match endpoint.connect().await {
             Ok(ch) => ch,
             Err(e) => {
-                last_err = errors::new(crate::diag::go_grpc_connect_error_text(stripped, &e));
+                last_err = errors::new(
+                    crate::diag::go_grpc_connect_error_text_resolved(stripped, &e).await,
+                );
                 continue;
             }
         };
@@ -550,10 +552,9 @@ async fn fetch_pd_members_grpc(
         match pd.get_members(pdpb::GetMembersRequest::default()).await {
             Ok(resp) => return Ok(resp.into_inner().members),
             Err(status) => {
-                last_err = errors::new(crate::diag::go_grpc_status_error_text(
-                    Some(stripped),
-                    &status,
-                ));
+                last_err = errors::new(
+                    crate::diag::go_grpc_status_error_text_resolved(Some(stripped), &status).await,
+                );
             }
         }
     }
