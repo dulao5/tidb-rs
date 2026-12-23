@@ -2923,6 +2923,24 @@ fn compose_url(endpoint: &str, path: &str) -> String {
     format!("{base}{path}")
 }
 
+// glue: split host[:port] or [ipv6][:port] for default_http_get_fn TCP dialing
+fn split_http_host_port(host_port: &str) -> (&str, u16) {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(80);
+            return (host, port);
+        }
+    } else if let Some((host, port_str)) = host_port.rsplit_once(':')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return (host, port);
+    }
+    (host_port, 80)
+}
+
 // glue: lightweight HTTP/1.1 GET over tokio::net::TcpStream (zero extra crates)
 fn default_http_get_fn() -> HttpGetFn {
     Arc::new(|url: String| {
@@ -2930,18 +2948,19 @@ fn default_http_get_fn() -> HttpGetFn {
             let get_err = |cause: &str| errors::new(format!("Get \"{url}\": {cause}"));
             let stripped = url
                 .strip_prefix("http://")
-                .ok_or_else(|| get_err(&format!("unsupported protocol scheme in {url}")))?;
+                .ok_or_else(|| errors::new(format!("unsupported URL scheme: {url}")))?;
             let (host_port, path) = match stripped.find('/') {
                 Some(idx) => (&stripped[..idx], &stripped[idx..]),
                 None => (stripped, "/"),
             };
+            let (host, port) = split_http_host_port(host_port);
             let mut stream = tokio::time::timeout(
                 Duration::from_secs(5),
-                tokio::net::TcpStream::connect(host_port),
+                crate::prometheus::connect_tcp_go(host, port),
             )
             .await
             .map_err(|_| get_err(&format!("dial tcp {host_port}: i/o timeout")))?
-            .map_err(|e| get_err(&gonet::dial_tcp_error(host_port, &e)))?;
+            .map_err(|e| get_err(&e))?;
             let local = stream.local_addr().ok();
             let remote = stream.peer_addr().ok();
             let req =
@@ -4425,15 +4444,33 @@ mod tests {
     async fn default_http_get_fn_errors_match_go_net_http_wording() {
         let http_get = default_http_get_fn();
 
-        // 1. Closed port -> Go `Get "<url>": dial tcp <addr>: connect: connection refused`.
+        // 1. Closed port (IP literal & hostname `localhost`) -> Go resolved-IP `Get "<url>": dial tcp <ip>:<port>: connect: connection refused`.
         let dead_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_addr = dead_ln.local_addr().unwrap();
+        let dead_port = dead_addr.port();
         drop(dead_ln);
         let dead_url = format!("http://{dead_addr}/pd/api/v1/config");
         let err = http_get(dead_url.clone()).await.unwrap_err().to_string();
         assert_eq!(
             err,
             format!("Get \"{dead_url}\": dial tcp {dead_addr}: connect: connection refused")
+        );
+
+        let expected_localhost = tokio::net::lookup_host(("localhost", dead_port))
+            .await
+            .unwrap()
+            .next()
+            .unwrap();
+        let localhost_url = format!("http://localhost:{dead_port}/pd/api/v1/config");
+        let err = http_get(localhost_url.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "Get \"{localhost_url}\": dial tcp {expected_localhost}: connect: connection refused"
+            )
         );
 
         // 2. Unresolvable DNS -> Go `Get "<url>": dial tcp: lookup <host>: no such host`.

@@ -3,27 +3,35 @@
 use std::io;
 use std::io::Read;
 
-/// The text of the `syscall.Errno` behind `e`, as Go prints it (Linux and Darwin share
-/// these strings).
+/// The text of the `syscall.Errno` behind `e`, as Go prints it (Linux and Darwin).
 // go-std: syscall.Errno.Error L2 (the common errnos; others: std's text without " (os error N)")
 pub fn errno_text(e: &io::Error) -> String {
     use io::ErrorKind::*;
-    // Platform-specific raw errno codes for errnos whose ErrorKinds are unstable or absent.
-    let (eloop, enametoolong, ehostunreach, enetunreach, ehostdown, etimedout) =
-        if cfg!(target_os = "linux") {
-            (40, 36, 113, 101, 112, 110)
-        } else {
-            // Darwin / BSD ($GOROOT/src/syscall/zerrors_darwin_arm64.go).
-            (62, 63, 65, 51, 64, 60)
-        };
-    match e.raw_os_error() {
-        Some(c) if c == eloop => return "too many levels of symbolic links".to_owned(),
-        Some(c) if c == enametoolong => return "file name too long".to_owned(),
-        Some(c) if c == ehostunreach => return "no route to host".to_owned(),
-        Some(c) if c == enetunreach => return "network is unreachable".to_owned(),
-        Some(c) if c == ehostdown => return "host is down".to_owned(),
-        Some(c) if c == etimedout => return "connection timed out".to_owned(),
-        _ => {}
+    // Platform-specific raw errno codes for errnos whose ErrorKinds are unstable, absent,
+    // or differ in wording between Linux and Darwin ($GOROOT/src/syscall/zerrors_*.go).
+    if cfg!(target_os = "linux") {
+        match e.raw_os_error() {
+            Some(36) => return "file name too long".to_owned(),
+            Some(40) => return "too many levels of symbolic links".to_owned(),
+            Some(99) => return "cannot assign requested address".to_owned(),
+            Some(101) => return "network is unreachable".to_owned(),
+            Some(110) => return "connection timed out".to_owned(),
+            Some(112) => return "host is down".to_owned(),
+            Some(113) => return "no route to host".to_owned(),
+            _ => {}
+        }
+    } else {
+        // Darwin / BSD ($GOROOT/src/syscall/zerrors_darwin_arm64.go).
+        match e.raw_os_error() {
+            Some(49) => return "can't assign requested address".to_owned(),
+            Some(51) => return "network is unreachable".to_owned(),
+            Some(60) => return "operation timed out".to_owned(),
+            Some(62) => return "too many levels of symbolic links".to_owned(),
+            Some(63) => return "file name too long".to_owned(),
+            Some(64) => return "host is down".to_owned(),
+            Some(65) => return "no route to host".to_owned(),
+            _ => {}
+        }
     }
     match e.kind() {
         NotFound => "no such file or directory".to_owned(),
@@ -35,10 +43,15 @@ pub fn errno_text(e: &io::Error) -> String {
         ConnectionAborted => "software caused connection abort".to_owned(),
         BrokenPipe => "broken pipe".to_owned(),
         AddrInUse => "address already in use".to_owned(),
-        AddrNotAvailable => "cannot assign requested address".to_owned(),
+        AddrNotAvailable => {
+            if cfg!(target_os = "linux") {
+                "cannot assign requested address".to_owned()
+            } else {
+                "can't assign requested address".to_owned()
+            }
+        }
         HostUnreachable => "no route to host".to_owned(),
         NetworkUnreachable => "network is unreachable".to_owned(),
-        TimedOut => "i/o timeout".to_owned(),
         _ => {
             let s = e.to_string();
             let s = match s.find(" (os error") {

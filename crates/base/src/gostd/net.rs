@@ -82,10 +82,12 @@ pub fn syscall_errno_text(io_err: &io::Error) -> String {
 }
 
 /// Formats the inner cause of a TCP dial failure after `dial tcp <addr>: `, matching Go's
-/// `os.SyscallError{Syscall: "connect", Err: errno}` (`connect: <errno>`) or `i/o timeout`.
+/// `os.SyscallError{Syscall: "connect", Err: errno}` (`connect: <errno>`) or `i/o timeout`
+/// for non-OS dial timeouts (while preserving kernel `ETIMEDOUT` as `connect: connection timed out`
+/// on Linux / `connect: operation timed out` on Darwin).
 // go-std: os.SyscallError.Error L2 (connect syscall + net.errTimeout)
 pub fn dial_io_error_text(io_err: &io::Error) -> String {
-    if io_err.kind() == io::ErrorKind::TimedOut {
+    if io_err.kind() == io::ErrorKind::TimedOut && io_err.raw_os_error().is_none() {
         return "i/o timeout".to_owned();
     }
     format!("connect: {}", syscall_errno_text(io_err))
@@ -198,13 +200,6 @@ mod tests {
                 "dial tcp 127.0.0.1:9090: connect: connection reset by peer",
             ),
             (
-                io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "Cannot assign requested address",
-                ),
-                "dial tcp 127.0.0.1:9090: connect: cannot assign requested address",
-            ),
-            (
                 io::Error::new(io::ErrorKind::PermissionDenied, "Permission denied"),
                 "dial tcp 127.0.0.1:9090: connect: permission denied",
             ),
@@ -220,6 +215,38 @@ mod tests {
         for (err, expected) in cases {
             assert_eq!(dial_tcp_error("127.0.0.1:9090", &err), expected);
         }
+
+        let expected_addr_not_avail = if cfg!(target_os = "linux") {
+            "dial tcp 127.0.0.1:9090: connect: cannot assign requested address"
+        } else {
+            "dial tcp 127.0.0.1:9090: connect: can't assign requested address"
+        };
+        assert_eq!(
+            dial_tcp_error(
+                "127.0.0.1:9090",
+                &io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "Cannot assign requested address",
+                ),
+            ),
+            expected_addr_not_avail
+        );
+
+        let (raw_etimedout, expected_etimedout) = if cfg!(target_os = "linux") {
+            (
+                110,
+                "dial tcp 127.0.0.1:9090: connect: connection timed out",
+            )
+        } else {
+            (60, "dial tcp 127.0.0.1:9090: connect: operation timed out")
+        };
+        assert_eq!(
+            dial_tcp_error(
+                "127.0.0.1:9090",
+                &io::Error::from_raw_os_error(raw_etimedout)
+            ),
+            expected_etimedout
+        );
 
         let dns =
             io::Error::other("failed to lookup address information: Name or service not known");
