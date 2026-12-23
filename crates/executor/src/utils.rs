@@ -140,11 +140,11 @@ impl BatchRetrieverHelper {
 /// encodePassword encodes the password for the user. It invokes the auth plugin if it is
 /// available.
 ///
-/// `CREATE USER` / `ALTER USER` / `SET PASSWORD` are privilege statements (D04.1, with the
-/// extension auth plugins): not on the read path.
-// go: encodePassword L2 (boundary stub, blocked-by:D04.1)
+/// `CREATE USER` / `ALTER USER` / `SET PASSWORD` are write-path user DDL statements (`X`):
+/// not on the read path.
+// go: encodePassword L2 (boundary stub, blocked-by:X)
 pub fn encode_password() -> Result<(String, bool), Error> {
-    Err(blocked("D04.1", "password encoding of user statements"))
+    Err(blocked("X", "password encoding of user statements"))
 }
 
 #[cfg(test)]

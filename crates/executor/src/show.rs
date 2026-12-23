@@ -1359,7 +1359,7 @@ impl ShowExec {
         }
         for priv_name in get_dynamic_privileges() {
             self.append_row(&[
-                ShowCell::Str(priv_name.to_owned()),
+                ShowCell::Str(priv_name),
                 ShowCell::Str("Server Admin".to_owned()),
                 ShowCell::Str(String::new()),
             ]);
