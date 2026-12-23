@@ -1040,6 +1040,7 @@ impl UserPrivileges {
 
     /// FindEdge implements `privilege.Manager.FindEdge`.
     // go: UserPrivileges.FindEdge L1
+    // go: pkg/privilege/privileges/cache.go findRole L2 (inlined via self.handle.get().find_role(...) in find_edge)
     pub fn find_edge(&self, role: &RoleIdentity, user: &UserIdentity) -> bool {
         if self.skip_with_grant {
             return false;
