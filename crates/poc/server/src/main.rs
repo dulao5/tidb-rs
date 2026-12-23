@@ -1552,19 +1552,22 @@ fn main() {
                     advertised_status_port,
                 ))
             };
-            let cop_server = std::sync::Arc::new(tidb_server::coprocessor::CoprocessorServer::new(
-                cop_info_schema_fn,
-                cop_priv_fn,
-                cop_globals_fn,
-                Some(
-                    std::sync::Arc::clone(&session_mgr)
-                        as std::sync::Arc<dyn tidb_sessionctx::session_mgr::SessionManager>,
-                ),
-                std::sync::Arc::clone(&data_store) as std::sync::Arc<dyn tidb_kv::kv::Storage>,
-                std::sync::Arc::new(data_store.get_oracle())
-                    as std::sync::Arc<dyn tidb_kv::kv::Oracle>,
-                cop_fallback_addr,
-            ));
+            let cop_server = std::sync::Arc::new(
+                tidb_server::coprocessor::CoprocessorServer::new(
+                    cop_info_schema_fn,
+                    cop_priv_fn,
+                    cop_globals_fn,
+                    Some(
+                        std::sync::Arc::clone(&session_mgr)
+                            as std::sync::Arc<dyn tidb_sessionctx::session_mgr::SessionManager>,
+                    ),
+                    std::sync::Arc::clone(&data_store) as std::sync::Arc<dyn tidb_kv::kv::Storage>,
+                    std::sync::Arc::new(data_store.get_oracle())
+                        as std::sync::Arc<dyn tidb_kv::kv::Oracle>,
+                    cop_fallback_addr,
+                )
+                .with_stats_handle(domain.as_ref().and_then(|d| d.stats_handle())),
+            );
             let info = status::StatusInfo {
                 version: config.server_version.clone(),
                 git_hash: tidb_log::TIDB_GIT_HASH.to_owned(),
@@ -1578,6 +1581,7 @@ fn main() {
                 shadow_mismatches,
                 log_file: tidb_cfg.log.file.file_log_config.filename.clone(),
                 coprocessor: Some(cop_server),
+                domain: domain.clone(),
                 optimize_trace: status::OptimizeTraceStatusConfig {
                     info_syncer: domain.as_ref().and_then(|d| d.info_syncer()),
                     advertise_address: advertise_ip(&args, &effective_host).to_string(),
