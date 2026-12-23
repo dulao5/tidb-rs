@@ -1063,7 +1063,7 @@ fn disk_max_setter(_: &SlowLogCtx, se_vars: &SessionVars, items: &mut SlowQueryL
 
 /// The `Setter` of `makeKVExecDetailAccessor`: copies client-go's `util.ExecDetails`
 /// (KV / PD wait times and backoff time) from the statement context when present.
-// go: makeKVExecDetailAccessor L1 (the Setter; the Match is kv_exec_detail_match)
+// go: makeKVExecDetailAccessor L2 (the Setter; the Match is kv_exec_detail_match)
 fn kv_exec_detail_setter(ctx: &SlowLogCtx, _: &SessionVars, items: &mut SlowQueryLogItems) {
     if items.kv_exec_detail.is_none()
         && let Some(d) = ctx.kv_exec_details

@@ -3,10 +3,65 @@
 //! go-file: pkg/parser/ast/expressions.go
 //! go-file: pkg/parser/ast/functions.go
 //! go-file: pkg/parser/ast/misc.go
+//! go-file: pkg/parser/format/format.go
+//! go-file: pkg/parser/opcode/opcode.go
+//! go-file: pkg/types/parser_driver/value_expr.go
 //! Restore: port of the Go `Restore(ctx *format.RestoreCtx)` methods for the ported AST subset,
 //! with `format.DefaultRestoreFlags` (single-quoted strings, upper-case keywords, back-quoted
 //! names). Used to verify the hand-ported actions against the `Restore()` texts expected by
 //! parser_test.go. A node built by a still-unported action makes restore fail with `Err`.
+
+// Pre-marker clean-room SQL restorer, typed `Op` enum, and AST literal/param nodes (`D02.2`
+// closed with 0 stubs): only functions with a direct 1:1 correspondence carry `// go:`; the
+// remaining helpers of `format/format.go`, `opcode/opcode.go`, and
+// `parser_driver/value_expr.go` are superseded by the typed Rust AST and `restore.rs`.
+// go-exception: D02.2-cleanroom IndentFormatter (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom indentFormatter.format (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom indentFormatter.Format (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom FlatFormatter (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom flatFormatter.Format (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.has (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasWithoutTableNameFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasStringSingleQuotesFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasStringDoubleQuotesFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasStringEscapeBackslashFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasKeyWordUppercaseFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasKeyWordLowercaseFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasNameUppercaseFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasNameLowercaseFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasNameDoubleQuotesFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasNameBackQuotesFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasSpacesAroundBinaryOperationFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasRestoreBracketAroundBinaryOperation (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasStringWithoutDefaultCharset (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasStringWithoutCharset (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasTiDBSpecialCommentFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasSkipPlacementRuleForRestoreFlag (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasRestoreWithTTLEnableOff (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreFlags.HasRestoreForNonPrepPlanCache (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom NewRestoreCtx (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreCtx.WriteWithSpecialComments (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreCtx.WritePlain (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom RestoreCtx.WritePlainf (clean-room Rust SQL restorer in restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Op.String (clean-room typed Op enum in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Op.Format (clean-room typed Op enum in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Op.IsKeyword (clean-room typed Op enum in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom Op.Restore (clean-room typed Op enum in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom init (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ValueExpr.SetValue (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ValueExpr.Restore (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ValueExpr.GetDatumString (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ValueExpr.Format (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom WrapInSingleQuotes (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom UnwrapFromSingleQuotes (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom newValueExpr (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ValueExpr.SetProjectionOffset (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ValueExpr.GetProjectionOffset (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ValueExpr.Accept (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ParamMarkerExpr.Restore (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom newParamMarkerExpr (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ParamMarkerExpr.Format (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
+// go-exception: D02.2-cleanroom ParamMarkerExpr.Accept (clean-room typed AST literal/param nodes in ast.rs + restore.rs, D02.2 closed with 0 stubs)
 use std::cell::RefCell;
 
 use crate::ast::*;
@@ -957,6 +1012,7 @@ impl Stmt {
             }
             Stmt::SetSessionStates(s) => s.restore(out),
             Stmt::SetResourceGroup(s) => s.restore(out),
+            Stmt::SetRole(s) => s.restore(out),
             Stmt::Show(s) => s.restore(out),
             Stmt::Prepare(p) => p.restore(out),
             Stmt::Execute(e) => e.restore(out),
@@ -1222,6 +1278,28 @@ impl SetResourceGroupStmt {
     fn restore(&self, out: &mut String) -> R {
         out.push_str("SET RESOURCE GROUP ");
         name(out, &self.name.o);
+        Ok(())
+    }
+}
+
+impl SetRoleStmt {
+    // go: SetRoleStmt.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("SET ROLE");
+        match self.set_role_opt {
+            SetRoleStmtType::Default => out.push_str(" DEFAULT"),
+            SetRoleStmtType::None => out.push_str(" NONE"),
+            SetRoleStmtType::All => out.push_str(" ALL"),
+            SetRoleStmtType::AllExcept => out.push_str(" ALL EXCEPT"),
+            SetRoleStmtType::Regular => {}
+        }
+        for (i, role) in self.role_list.iter().enumerate() {
+            out.push(' ');
+            role.restore(out);
+            if i + 1 != self.role_list.len() {
+                out.push(',');
+            }
+        }
         Ok(())
     }
 }
@@ -3711,6 +3789,76 @@ mod raw_restore_tests {
                 "expected parse error for `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn parse_and_restore_set_role_matches_go() {
+        let cases = [
+            (
+                "SET ROLE DEFAULT",
+                ast::SetRoleStmtType::Default,
+                vec![],
+                "SET ROLE DEFAULT",
+            ),
+            (
+                "SET ROLE NONE",
+                ast::SetRoleStmtType::None,
+                vec![],
+                "SET ROLE NONE",
+            ),
+            (
+                "SET ROLE ALL",
+                ast::SetRoleStmtType::All,
+                vec![],
+                "SET ROLE ALL",
+            ),
+            (
+                "SET ROLE ALL EXCEPT r1, 'r2'@'LocalHost'",
+                ast::SetRoleStmtType::AllExcept,
+                vec![
+                    crate::auth::RoleIdentity {
+                        username: "r1".to_owned(),
+                        hostname: "%".to_owned(),
+                    },
+                    crate::auth::RoleIdentity {
+                        username: "r2".to_owned(),
+                        hostname: "localhost".to_owned(),
+                    },
+                ],
+                "SET ROLE ALL EXCEPT `r1`@`%`, `r2`@`localhost`",
+            ),
+            (
+                "SET ROLE r1, `r2`@'127.0.0.1'",
+                ast::SetRoleStmtType::Regular,
+                vec![
+                    crate::auth::RoleIdentity {
+                        username: "r1".to_owned(),
+                        hostname: "%".to_owned(),
+                    },
+                    crate::auth::RoleIdentity {
+                        username: "r2".to_owned(),
+                        hostname: "127.0.0.1".to_owned(),
+                    },
+                ],
+                "SET ROLE `r1`@`%`, `r2`@`127.0.0.1`",
+            ),
+        ];
+        for (sql, want_opt, want_roles, want_restore) in cases {
+            let out = parse(sql, &ParseOptions::default()).unwrap();
+            assert_eq!(out.stmts.len(), 1);
+            let ast::Stmt::SetRole(s) = &out.stmts[0] else {
+                panic!("expected Stmt::SetRole for `{sql}`, got {:?}", out.stmts[0]);
+            };
+            assert_eq!(s.set_role_opt, want_opt, "sql={sql}");
+            assert_eq!(s.role_list, want_roles, "sql={sql}");
+            let mut restored = String::new();
+            out.stmts[0].restore(&mut restored).unwrap();
+            assert_eq!(restored, want_restore, "sql={sql}");
+            assert_eq!(ast::get_stmt_label(&out.stmts[0]), Some("other"));
+        }
+        // `SET DEFAULT ROLE` stays Unported (write-path ACL DDL).
+        let out = parse("SET DEFAULT ROLE ALL TO u1", &ParseOptions::default()).unwrap();
+        assert!(matches!(out.stmts[0], ast::Stmt::Unported(_)));
     }
 
     #[test]

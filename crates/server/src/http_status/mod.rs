@@ -1,3 +1,6 @@
+//! go-file: pkg/server/http_handler.go
+//! go-file: pkg/server/http_status.go
+//!
 //! HTTP status-port API in `tidb-server` (block `D03.2`, `specs/D03.2-http-status/spec.md`).
 //!
 //! Keeps `crates/poc/server/src/status.rs` as a thin TCP/TLS/cmux/HTTP adapter while hosting the
@@ -7,10 +10,14 @@ pub mod cluster;
 pub mod cors;
 pub mod ddl_history;
 pub mod fence;
+pub mod metrics_profile;
+pub mod mvcc;
 pub mod optimize_trace;
 pub mod pprof_http;
+pub mod regions;
 pub mod schema;
 pub mod settings;
+pub mod stats;
 pub mod tikv_tool;
 pub mod upgrade;
 pub mod util;
@@ -31,6 +38,7 @@ use crate::shadow_compare::{
     DEFAULT_SHADOW_MISMATCH_QUERY_LIMIT, ShadowCompareRecord, ShadowMismatchBuffer,
 };
 
+pub use self::metrics_profile::MetricsProfileSessionFactory;
 pub use self::optimize_trace::{OptimizeTraceConfig, OptimizeTraceForwardFn};
 pub use self::pprof_http::{HeapProfileOutcome, HeapProfilerFn};
 pub use self::util::{HttpRequest, HttpResponse};
@@ -76,6 +84,10 @@ pub struct HttpStatusContext {
     pub info_schema_fn: Option<crate::coprocessor::InfoSchemaProvider>,
     /// Live `StatsHandle` used by `/schema_storage*` (D03.2 S1b+).
     pub stats_handle: Option<Arc<tidb_statistics::handle::Handle>>,
+    /// Live `Domain` handle used by `/stats/dump/*` and other domain-backed status handlers (D03.2 S3).
+    pub domain: Option<Arc<tidb_domain::Domain>>,
+    /// Optional internal-session SQL factory for `GET /metrics/profile` (D03.2 S4b).
+    pub metrics_profile_factory: Option<MetricsProfileSessionFactory>,
 }
 
 impl HttpStatusContext {
@@ -147,6 +159,16 @@ async fn dispatch_inner(req: &HttpRequest<'_>, ctx: &HttpStatusContext) -> HttpR
                 tidb_metrics::encode::CONTENT_TYPE,
                 tidb_metrics::gather_text(),
             );
+        }
+        (_, "/metrics/profile") => {
+            return match ctx.metrics_profile_factory.clone() {
+                Some(factory) => {
+                    metrics_profile::new_profile_handler(factory)
+                        .serve_http(req)
+                        .await
+                }
+                None => util::write_error("metrics profile session factory is not configured"),
+            };
         }
         (_, "/status") => return cluster::handle_status(ctx),
         (_, "/config") => {
@@ -227,13 +249,115 @@ async fn dispatch_inner(req: &HttpRequest<'_>, ctx: &HttpStatusContext) -> HttpR
     // redirected in step 1 above.
     let decoded_path = util::percent_decode_path_segment(path);
 
-    // 3b. Parameterized routes in S2a: `/tables/{colID}/{colTp}/{colFlag}/{colLen}` (`ValueHandler`).
+    // 3b. Parameterized routes in S2a & S2b under `/tables/...`.
     if let Some(decoded) = decoded_path.as_deref()
         && let Some(rest) = decoded.strip_prefix("/tables/")
     {
         let parts: Vec<&str> = rest.split('/').collect();
         if parts.len() == 4 && parts.iter().all(|p| !p.is_empty()) {
             return value::handle_value(parts[0], parts[1], parts[2], parts[3], req.query);
+        } else if parts.len() == 3 && parts.iter().all(|p| !p.is_empty()) {
+            let op = match parts[2] {
+                regions::OP_TABLE_REGIONS => Some(regions::OP_TABLE_REGIONS),
+                regions::OP_TABLE_RANGES => Some(regions::OP_TABLE_RANGES),
+                regions::OP_TABLE_DISK_USAGE => Some(regions::OP_TABLE_DISK_USAGE),
+                _ => None,
+            };
+            if let Some(op) = op {
+                return match ctx.new_tikv_handler_tool() {
+                    Some(tool) => {
+                        regions::new_table_handler(tool, op)
+                            .serve_http(parts[0], parts[1])
+                            .await
+                    }
+                    None => util::write_error("storage is not available"),
+                };
+            }
+        }
+    }
+
+    // 3c. Parameterized routes in S2b under `/regions/...`.
+    if let Some(decoded) = decoded_path.as_deref()
+        && let Some(seg) = decoded.strip_prefix("/regions/")
+        && !seg.is_empty()
+        && !seg.contains('/')
+    {
+        let route = match seg {
+            "meta" => regions::RegionRoute::Meta,
+            "hot" => regions::RegionRoute::Hot,
+            id => regions::RegionRoute::ById(id),
+        };
+        return match ctx.new_tikv_handler_tool() {
+            Some(tool) => regions::new_region_handler(tool).serve_http(route).await,
+            None => util::write_error("storage is not available"),
+        };
+    }
+
+    // 3d. Parameterized routes in S2b under `/mvcc/...`.
+    if let Some(decoded) = decoded_path.as_deref()
+        && let Some(rest) = decoded.strip_prefix("/mvcc/")
+    {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.iter().all(|p| !p.is_empty()) {
+            let matched = match (parts[0], parts.len()) {
+                ("hex", 2) => Some((
+                    mvcc::OP_MVCC_GET_BY_HEX,
+                    mvcc::MvccParams::Hex { hex_key: parts[1] },
+                )),
+                ("txn", 4) => Some((
+                    mvcc::OP_MVCC_GET_BY_TXN,
+                    mvcc::MvccParams::Txn {
+                        start_ts: parts[1],
+                        db: parts[2],
+                        table: parts[3],
+                    },
+                )),
+                ("key", 3) => Some((
+                    mvcc::OP_MVCC_GET_BY_KEY,
+                    mvcc::MvccParams::Key {
+                        db: parts[1],
+                        table: parts[2],
+                        handle: None,
+                    },
+                )),
+                ("key", 4) => Some((
+                    mvcc::OP_MVCC_GET_BY_KEY,
+                    mvcc::MvccParams::Key {
+                        db: parts[1],
+                        table: parts[2],
+                        handle: Some(parts[3]),
+                    },
+                )),
+                ("index", 4) => Some((
+                    mvcc::OP_MVCC_GET_BY_IDX,
+                    mvcc::MvccParams::Idx {
+                        db: parts[1],
+                        table: parts[2],
+                        index: parts[3],
+                        handle: None,
+                    },
+                )),
+                ("index", 5) => Some((
+                    mvcc::OP_MVCC_GET_BY_IDX,
+                    mvcc::MvccParams::Idx {
+                        db: parts[1],
+                        table: parts[2],
+                        index: parts[3],
+                        handle: Some(parts[4]),
+                    },
+                )),
+                _ => None,
+            };
+            if let Some((op, params)) = matched {
+                return match ctx.new_tikv_handler_tool() {
+                    Some(tool) => {
+                        mvcc::new_mvcc_txn_handler(tool, op)
+                            .serve_http(params, req.query)
+                            .await
+                    }
+                    None => util::write_error("storage is not available"),
+                };
+            }
         }
     }
 
@@ -281,6 +405,37 @@ async fn dispatch_inner(req: &HttpRequest<'_>, ctx: &HttpStatusContext) -> HttpR
         return pprof_http::handle_pprof(subpath, req, ctx).await;
     }
 
+    if let Some(decoded) = decoded_path.as_deref()
+        && let Some(rest) = decoded.strip_prefix("/stats/dump/")
+    {
+        let mut parts = rest.split('/');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(db), Some(tbl), None, None) if !db.is_empty() && !tbl.is_empty() => {
+                return match new_stats_handler_for_server(ctx) {
+                    Some(h) => h.serve_http(db, tbl, req).await,
+                    None => {
+                        let mut resp = util::write_error("domain is not initialized");
+                        resp.set_header(util::HEADER_CONTENT_TYPE, util::CONTENT_TYPE_JSON);
+                        resp
+                    }
+                };
+            }
+            (Some(db), Some(tbl), Some(snap), None)
+                if !db.is_empty() && !tbl.is_empty() && !snap.is_empty() =>
+            {
+                return match new_stats_history_handler_for_server(ctx) {
+                    Some(h) => h.serve_http(db, tbl, snap).await,
+                    None => {
+                        let mut resp = util::write_error("domain is not initialized");
+                        resp.set_header(util::HEADER_CONTENT_TYPE, util::CONTENT_TYPE_JSON);
+                        resp
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
+
     // 4. Unmatched path -> Go http.NotFound ("404 page not found\n", X-Content-Type-Options: nosniff).
     let mut not_found =
         HttpResponse::with_text(404, util::CONTENT_TYPE_TEXT, "404 page not found\n");
@@ -294,6 +449,20 @@ fn new_optimize_trace_handler_for_server(
     ctx: &HttpStatusContext,
 ) -> optimize_trace::OptimizeTraceHandler {
     optimize_trace::new_optimize_trace_handler(ctx.optimize_trace.clone())
+}
+
+/// Go `Server.newStatsHandler` (`pkg/server/http_status.go:613-623`).
+// go: pkg/server/http_status.go Server.newStatsHandler L2 (reads Domain from HttpStatusContext instead of TiDBDriver)
+fn new_stats_handler_for_server(ctx: &HttpStatusContext) -> Option<stats::StatsHandler> {
+    ctx.domain.clone().map(stats::new_stats_handler)
+}
+
+/// Go `Server.newStatsHistoryHandler` (`pkg/server/http_status.go:626-636`).
+// go: pkg/server/http_status.go Server.newStatsHistoryHandler L2 (reads Domain from HttpStatusContext instead of TiDBDriver)
+fn new_stats_history_handler_for_server(
+    ctx: &HttpStatusContext,
+) -> Option<stats::StatsHistoryHandler> {
+    ctx.domain.clone().map(stats::new_stats_history_handler)
 }
 
 /// Returns a sanitized copy of `cfg` suitable for exposure via `GET /config` and `GET /settings`.
@@ -518,6 +687,8 @@ mod tests {
             storage: None,
             info_schema_fn: None,
             stats_handle: None,
+            domain: None,
+            metrics_profile_factory: None,
         }
     }
 
@@ -866,5 +1037,117 @@ mod tests {
         assert_eq!(slash_404.status, 404);
         let extra_404 = dispatch(&req("GET", "/tables/1/3/0/11/extra"), &ctx).await;
         assert_eq!(extra_404.status, 404);
+    }
+
+    #[tokio::test]
+    async fn s2b_routes_match_expected_arities_and_reject_mismatches() {
+        let ctx = make_ctx(None);
+
+        // Matched S2b routes reach handlers (returning 400 "storage is not available" without
+        // storage rather than 404), while unknown ops or wrong segment arities return 404.
+        for matched_path in [
+            "/tables/test/t1/regions",
+            "/tables/test/t1/ranges",
+            "/tables/test/t1/disk-usage",
+            "/tables/test/t1%28p0%29/regions",
+            "/regions/meta",
+            "/regions/hot",
+            "/regions/42",
+            "/mvcc/hex/7480",
+            "/mvcc/txn/123/test/t1",
+            "/mvcc/key/test/t1",
+            "/mvcc/key/test/t1/1",
+            "/mvcc/index/test/t1/idx_a",
+            "/mvcc/index/test/t1/idx_a/1",
+        ] {
+            let resp = dispatch(&req("GET", matched_path), &ctx).await;
+            assert_eq!(
+                resp.status,
+                400,
+                "expected S2b route {matched_path} to match handler (400 without storage), got {} ({})",
+                resp.status,
+                resp.body_str()
+            );
+            assert_eq!(resp.body_str(), "storage is not available");
+        }
+
+        for unmatched_path in [
+            "/tables/test/t1/unknown",
+            "/tables/test/t1",
+            "/regions",
+            "/regions/42/extra",
+            "/mvcc/hex",
+            "/mvcc/hex/7480/extra",
+            "/mvcc/txn/123/test",
+            "/mvcc/txn/123/test/t1/extra",
+            "/mvcc/key/test",
+            "/mvcc/key/test/t1/1/extra",
+            "/mvcc/index/test/t1",
+            "/mvcc/index/test/t1/idx_a/1/extra",
+            "/mvcc/unknown/a/b",
+        ] {
+            let resp = dispatch(&req("GET", unmatched_path), &ctx).await;
+            assert_eq!(
+                resp.status,
+                404,
+                "expected {unmatched_path} to 404, got {} ({})",
+                resp.status,
+                resp.body_str()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn s3b_stats_dump_routes_decode_path_first_and_enforce_arities() {
+        let mut ctx = make_ctx(None);
+
+        // Without Domain, matched /stats/dump routes return 400 application/json "domain is not initialized".
+        for matched_path in [
+            "/stats/dump/test/t1",
+            "/stats/dump/test/t1/2025-01-01",
+            "/stats/dump/test/t1%2F2025-01-01",
+            "/stats/dump/test/a%2Fb",
+        ] {
+            let resp = dispatch(&req("GET", matched_path), &ctx).await;
+            assert_eq!(resp.status, 400, "{matched_path}");
+            assert_eq!(resp.header("Content-Type"), Some(util::CONTENT_TYPE_JSON));
+            assert_eq!(resp.body_str(), "domain is not initialized");
+        }
+
+        // Unmatched arities -> 404.
+        for unmatched_path in [
+            "/stats/dump",
+            "/stats/dump/test",
+            "/stats/dump/test/t1/2025-01-01/extra",
+            "/stats/dump/test/a%2Fb%2Fc",
+        ] {
+            let resp = dispatch(&req("GET", unmatched_path), &ctx).await;
+            assert_eq!(resp.status, 404, "{unmatched_path}");
+        }
+
+        // With a live Domain (historical stats enabled), `/stats/dump/s2b/a%2Fb` routes to the
+        // 3-segment history handler and produces `[types:1292]Incorrect datetime value: 'b'`
+        // (NOT table-not-found for `a/b`).
+        let dom = stats::tests::new_test_domain();
+        let mut vars = std::collections::HashMap::new();
+        vars.insert("tidb_enable_historical_stats".to_owned(), "ON".to_owned());
+        dom.sys_var_cache()
+            .rebuild(None, &mut || Ok(vars.clone()))
+            .unwrap();
+        ctx.domain = Some(dom);
+
+        let resp_encoded_slash = dispatch(&req("GET", "/stats/dump/s2b/a%2Fb"), &ctx).await;
+        assert_eq!(resp_encoded_slash.status, 400);
+        assert_eq!(
+            resp_encoded_slash.header("Content-Type"),
+            Some(util::CONTENT_TYPE_JSON)
+        );
+        assert!(
+            resp_encoded_slash
+                .body_str()
+                .contains("[types:1292]Incorrect datetime value: 'b'"),
+            "expected history datetime error for /stats/dump/s2b/a%2Fb, got: {}",
+            resp_encoded_slash.body_str()
+        );
     }
 }

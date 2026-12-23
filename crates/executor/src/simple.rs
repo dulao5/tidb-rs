@@ -2,6 +2,7 @@
 //!
 //! Utility / administrative simple executors (`ADMIN FLUSH ... PLAN_CACHE`, `KILL`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -10,9 +11,11 @@ use tidb_base::blocked::blocked;
 use tidb_base::{Error, config, errors};
 use tidb_chunk::chunk::Chunk;
 use tidb_expression::errors::ErrFunctionsNoopImpl;
+use tidb_parser::ast::SetRoleStmtType;
 use tidb_parser::model::CIStr;
 use tidb_planner::core::common_plans::{
-    SimpleBeginStmt, SimpleKillStmt, SimpleRollbackStmt, SimpleStmt, SimpleUseStmt,
+    SimpleBeginStmt, SimpleKillStmt, SimpleRollbackStmt, SimpleSetRoleStmt, SimpleStmt,
+    SimpleUseStmt,
 };
 use tidb_sessionctx::context::InstancePlanCache;
 use tidb_sessionctx::globalconn::parse_conn_id;
@@ -226,8 +229,8 @@ impl SimpleExec {
     }
 
     /// `SimpleExec.autoNewTxn` (`pkg/executor/simple.go:3040`): none of `KILL`, `BEGIN`,
-    /// `COMMIT`, `ROLLBACK`, `USE` triggers an implicit auto-new-txn commit here.
-    // glue: SimpleExec.autoNewTxn subset for KILL/BEGIN/COMMIT/ROLLBACK/USE
+    /// `COMMIT`, `ROLLBACK`, `USE`, `SET ROLE` triggers an implicit auto-new-txn commit here.
+    // glue: SimpleExec.autoNewTxn subset for KILL/BEGIN/COMMIT/ROLLBACK/USE/SET ROLE
     pub fn auto_new_txn(&self) -> bool {
         match &self.stmt {
             SimpleStmt::Kill(_)
@@ -236,13 +239,14 @@ impl SimpleExec {
             | SimpleStmt::Begin(_)
             | SimpleStmt::Commit(_)
             | SimpleStmt::Rollback(_)
-            | SimpleStmt::Use(_) => false,
+            | SimpleStmt::Use(_)
+            | SimpleStmt::SetRole(_) => false,
         }
     }
 
     /// `SimpleExec.Next`: runs the simple statement on the first call with session context,
     /// then returns empty.
-    // go: SimpleExec.Next L2 (supports KILL, BEGIN, COMMIT, ROLLBACK, USE; remaining SimpleExec arms handled on their paths)
+    // go: SimpleExec.Next L2 (supports KILL, BEGIN, COMMIT, ROLLBACK, USE, SET ROLE; remaining SimpleExec arms handled on their paths)
     pub async fn next_with_sctx(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -280,6 +284,7 @@ impl SimpleExec {
             SimpleStmt::Rollback(rollback_stmt) => self.execute_rollback(sctx, &rollback_stmt),
             SimpleStmt::Use(use_stmt) => self.execute_use(sctx, &use_stmt),
             SimpleStmt::SetResourceGroup(name) => self.execute_set_resource_group_name(sctx, &name),
+            SimpleStmt::SetRole(set_role_stmt) => self.execute_set_role(sctx, &set_role_stmt),
         };
         self.done = true;
         res
@@ -307,6 +312,158 @@ impl SimpleExec {
         };
         sctx.get_session_vars_mut().set_resource_group_name(target);
         Ok(())
+    }
+
+    /// `SimpleExec.setRoleRegular` (`pkg/executor/simple.go:464`).
+    // go: SimpleExec.setRoleRegular L1 [M-MAPORDER]
+    fn set_role_regular(
+        &self,
+        sctx: &mut dyn SessionContext,
+        s: &SimpleSetRoleStmt,
+    ) -> Result<(), Error> {
+        let mut seen = HashSet::with_capacity(s.role_list.len());
+        let mut role_list = Vec::with_capacity(s.role_list.len());
+        for r in &s.role_list {
+            if seen.insert(r.to_string()) {
+                role_list.push(r.clone());
+            }
+        }
+        let Some(checker) = sctx.get_privilege_manager() else {
+            return Ok(());
+        };
+        let vars = sctx.get_session_vars_mut();
+        let (ok, role_name) = checker.active_roles(&mut vars.active_roles, role_list);
+        if !ok {
+            let user_str = vars
+                .user
+                .as_ref()
+                .map_or_else(String::new, |u| u.to_string());
+            return Err(tidb_base::dbterror::exeerrors::ErrRoleNotGranted
+                .gen_with_stack_by_args(vec![role_name.into(), user_str.into()]));
+        }
+        Ok(())
+    }
+
+    /// `SimpleExec.setRoleAll` (`pkg/executor/simple.go:486`).
+    // go: SimpleExec.setRoleAll L1
+    fn set_role_all(&self, sctx: &mut dyn SessionContext) -> Result<(), Error> {
+        let Some(checker) = sctx.get_privilege_manager() else {
+            return Ok(());
+        };
+        let (user, host) = match sctx.get_session_vars().user.as_ref() {
+            Some(u) => (u.auth_username.clone(), u.auth_hostname.clone()),
+            None => (String::new(), String::new()),
+        };
+        let roles = checker.get_all_roles(&user, &host);
+        let vars = sctx.get_session_vars_mut();
+        let (ok, role_name) = checker.active_roles(&mut vars.active_roles, roles);
+        if !ok {
+            let user_str = vars
+                .user
+                .as_ref()
+                .map_or_else(String::new, |u| u.to_string());
+            return Err(tidb_base::dbterror::exeerrors::ErrRoleNotGranted
+                .gen_with_stack_by_args(vec![role_name.into(), user_str.into()]));
+        }
+        Ok(())
+    }
+
+    /// `SimpleExec.setRoleAllExcept` (`pkg/executor/simple.go:499`).
+    // go: SimpleExec.setRoleAllExcept L1
+    fn set_role_all_except(
+        &self,
+        sctx: &mut dyn SessionContext,
+        s: &SimpleSetRoleStmt,
+    ) -> Result<(), Error> {
+        let mut ban_list = s.role_list.clone();
+        for r in &mut ban_list {
+            if r.hostname.is_empty() {
+                r.hostname = "%".to_owned();
+            }
+        }
+        let Some(checker) = sctx.get_privilege_manager() else {
+            return Ok(());
+        };
+        let (user, host) = match sctx.get_session_vars().user.as_ref() {
+            Some(u) => (u.auth_username.clone(), u.auth_hostname.clone()),
+            None => (String::new(), String::new()),
+        };
+        let mut roles = checker.get_all_roles(&user, &host);
+        roles.retain(|r| {
+            !ban_list
+                .iter()
+                .any(|ban| ban.hostname == r.hostname && ban.username == r.username)
+        });
+        let vars = sctx.get_session_vars_mut();
+        let (ok, role_name) = checker.active_roles(&mut vars.active_roles, roles);
+        if !ok {
+            let user_str = vars
+                .user
+                .as_ref()
+                .map_or_else(String::new, |u| u.to_string());
+            return Err(tidb_base::dbterror::exeerrors::ErrRoleNotGranted
+                .gen_with_stack_by_args(vec![role_name.into(), user_str.into()]));
+        }
+        Ok(())
+    }
+
+    /// `SimpleExec.setRoleDefault` (`pkg/executor/simple.go:538`).
+    // go: SimpleExec.setRoleDefault L1
+    fn set_role_default(&self, sctx: &mut dyn SessionContext) -> Result<(), Error> {
+        let Some(checker) = sctx.get_privilege_manager() else {
+            return Ok(());
+        };
+        let (user, host) = match sctx.get_session_vars().user.as_ref() {
+            Some(u) => (u.auth_username.clone(), u.auth_hostname.clone()),
+            None => (String::new(), String::new()),
+        };
+        let roles = checker.get_default_roles(&user, &host);
+        let vars = sctx.get_session_vars_mut();
+        let (ok, role_name) = checker.active_roles(&mut vars.active_roles, roles);
+        if !ok {
+            let user_str = vars
+                .user
+                .as_ref()
+                .map_or_else(String::new, |u| u.to_string());
+            return Err(tidb_base::dbterror::exeerrors::ErrRoleNotGranted
+                .gen_with_stack_by_args(vec![role_name.into(), user_str.into()]));
+        }
+        Ok(())
+    }
+
+    /// `SimpleExec.setRoleNone` (`pkg/executor/simple.go:551`).
+    // go: SimpleExec.setRoleNone L1
+    fn set_role_none(&self, sctx: &mut dyn SessionContext) -> Result<(), Error> {
+        let Some(checker) = sctx.get_privilege_manager() else {
+            return Ok(());
+        };
+        let vars = sctx.get_session_vars_mut();
+        let (ok, role_name) = checker.active_roles(&mut vars.active_roles, Vec::new());
+        if !ok {
+            let user_str = vars
+                .user
+                .as_ref()
+                .map_or_else(String::new, |u| u.to_string());
+            return Err(tidb_base::dbterror::exeerrors::ErrRoleNotGranted
+                .gen_with_stack_by_args(vec![role_name.into(), user_str.into()]));
+        }
+        Ok(())
+    }
+
+    /// `SimpleExec.executeSetRole` (`pkg/executor/simple.go:563`).
+    // go: SimpleExec.executeSetRole L1
+    fn execute_set_role(
+        &self,
+        sctx: &mut dyn SessionContext,
+        s: &SimpleSetRoleStmt,
+    ) -> Result<(), Error> {
+        match s.set_role_opt {
+            SetRoleStmtType::Regular => self.set_role_regular(sctx, s),
+            SetRoleStmtType::All => self.set_role_all(sctx),
+            SetRoleStmtType::AllExcept => self.set_role_all_except(sctx, s),
+            SetRoleStmtType::None => self.set_role_none(sctx),
+            SetRoleStmtType::Default => self.set_role_default(sctx),
+        }
     }
 
     /// `SimpleExec.dbAccessDenied` (`pkg/executor/simple.go:579`).
@@ -486,7 +643,8 @@ impl Executor for SimpleExec {
             | SimpleStmt::Commit(_)
             | SimpleStmt::Rollback(_)
             | SimpleStmt::Use(_)
-            | SimpleStmt::SetResourceGroup(_) => {
+            | SimpleStmt::SetResourceGroup(_)
+            | SimpleStmt::SetRole(_) => {
                 Err(errors::new("SimpleExec statement requires SessionContext"))
             }
         }

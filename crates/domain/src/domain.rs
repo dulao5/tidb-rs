@@ -3464,6 +3464,47 @@ impl Domain {
             .await
     }
 
+    /// Loads `mysql.column_stats_usage` entries for `table_id` in UTC for `/stats/dump/*` (`D03.2` S3).
+    // glue: Domain helper delegating to column_stats_usage::load_column_stats_usage_for_table
+    pub async fn load_column_stats_usage_for_table(
+        &self,
+        table_id: i64,
+    ) -> Result<
+        std::collections::HashMap<
+            tidb_model::TableItemID,
+            tidb_statistics::json_dump::ColStatsTimeInfo,
+        >,
+        Error,
+    > {
+        let policy = self.meta_read_policy();
+        crate::column_stats_usage::load_column_stats_usage_for_table(
+            &self.store,
+            &self.info_cache,
+            &policy,
+            table_id,
+        )
+        .await
+    }
+
+    /// Reads historical stats for `physical_id` at or before `snapshot` from
+    /// `mysql.stats_meta_history` and `mysql.stats_history` (`D03.2` S3).
+    // glue: Domain helper delegating to stats_history::table_historical_stats_to_json
+    pub async fn table_historical_stats_to_json(
+        &self,
+        physical_id: i64,
+        snapshot: u64,
+    ) -> Result<Option<tidb_statistics::json_dump::JsonTable>, Error> {
+        let policy = self.meta_read_policy();
+        crate::stats_history::table_historical_stats_to_json(
+            &self.store,
+            &self.info_cache,
+            &policy,
+            physical_id,
+            snapshot,
+        )
+        .await
+    }
+
     /// Scans `mysql.user` and `mysql.global_priv` at a single fresh TSO snapshot for `SHOW CREATE USER` (`D12.12 SHOW6b`).
     // glue: D12.12 SHOW6b fresh mysql.user + mysql.global_priv snapshot read replacing ExecRestrictedSQL
     pub async fn fetch_show_create_user(

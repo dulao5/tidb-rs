@@ -11260,7 +11260,7 @@ fn union_join_field_type(a: &FieldType, b: &FieldType) -> FieldType {
 /// the same column: the apply's own full schema (a LATERAL join over a USING / NATURAL join),
 /// or, without one, its outer (left) child. A column not in the full schema returns `None`
 /// (Go would index the names with -1).
-// go: findColFromNaturalUsingJoin L2 [M-PLAN] (adds the LogicalApply case of findFieldNameFromNaturalUsingJoin, #1203)
+// go: findColFromNaturalUsingJoin L2 (M-PLAN; adds the LogicalApply case of findFieldNameFromNaturalUsingJoin, #1203)
 fn find_col_from_natural_using_join(
     arena: &PlanArena,
     p: PlanId,

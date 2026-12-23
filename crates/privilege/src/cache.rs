@@ -74,6 +74,11 @@ fn compare_user_record(x: &UserRecord, y: &UserRecord) -> Ordering {
     compare_base_record(&x.base, &y.base)
 }
 
+// go: compareGlobalPrivRecord L1
+fn compare_global_priv_record(x: &GlobalPrivRecord, y: &GlobalPrivRecord) -> Ordering {
+    compare_base_record(&x.base, &y.base)
+}
+
 // go: compareDBRecord L1
 fn compare_db_record(x: &DbRecord, y: &DbRecord) -> Ordering {
     compare_base_record(&x.base, &y.base).then_with(|| x.db.cmp(&y.db))
@@ -289,7 +294,7 @@ pub struct BaseRecord {
 
 impl BaseRecord {
     /// Builds a `BaseRecord` compiling the host pattern and optional IPv4 netmask.
-    // go-part: baseRecord.assignUserOrHost L1
+    // go: baseRecord.assignUserOrHost L2 (constructs BaseRecord with compiled host pattern and parsed IPv4 netmask)
     pub fn new(user: impl Into<String>, host: impl Into<String>) -> Self {
         let user = user.into();
         let host = host.into();
@@ -630,6 +635,7 @@ struct RawGlobalPrivJson {
 }
 
 impl Default for RawGlobalPrivJson {
+    // glue: Rust Default impl for mysql.global_priv.Priv JSON decoder
     fn default() -> Self {
         Self {
             ssl_type: SslType::None,
@@ -642,6 +648,7 @@ impl Default for RawGlobalPrivJson {
 }
 
 impl<'de> serde::Deserialize<'de> for RawGlobalPrivJson {
+    // glue: serde Deserialize impl matching Go json.Unmarshal for mysql.global_priv.Priv
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -651,10 +658,12 @@ impl<'de> serde::Deserialize<'de> for RawGlobalPrivJson {
         impl<'de> serde::de::Visitor<'de> for GlobalPrivVisitor {
             type Value = RawGlobalPrivJson;
 
+            // glue: serde Visitor::expecting for RawGlobalPrivJson
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str("a JSON object or null for mysql.global_priv.Priv")
             }
 
+            // glue: serde Visitor::visit_unit for JSON null in mysql.global_priv.Priv
             fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
             where
                 E: serde::de::Error,
@@ -662,6 +671,7 @@ impl<'de> serde::Deserialize<'de> for RawGlobalPrivJson {
                 Ok(RawGlobalPrivJson::default())
             }
 
+            // glue: serde Visitor::visit_map for case-insensitive mysql.global_priv.Priv keys
             fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
             where
                 A: serde::de::MapAccess<'de>,
@@ -1003,7 +1013,7 @@ impl Default for MySQLPrivilege {
 
 impl MySQLPrivilege {
     /// Creates an empty privilege cache.
-    // glue: constructor
+    // go: newMySQLPrivilege L1
     pub fn new() -> Self {
         Self::default()
     }
@@ -1236,7 +1246,7 @@ impl MySQLPrivilege {
             .entry(record.base.user.clone())
             .or_default();
         recs.push(record);
-        recs.sort_by(|x, y| compare_base_record(&x.base, &y.base));
+        recs.sort_by(compare_global_priv_record);
     }
 
     /// Sorts every privilege bucket using Go's host-specificity order (`SortUserTable`,
@@ -1247,7 +1257,7 @@ impl MySQLPrivilege {
             recs.sort_by(compare_user_record);
         }
         for recs in self.global_priv.values_mut() {
-            recs.sort_by(|x, y| compare_base_record(&x.base, &y.base));
+            recs.sort_by(compare_global_priv_record);
         }
         for recs in self.db.values_mut() {
             recs.sort_by(compare_db_record);
@@ -1445,6 +1455,41 @@ impl MySQLPrivilege {
             }
         }
         ret
+    }
+
+    // go: MySQLPrivilege.getAllRoles L1 [M-MAPORDER]
+    pub fn get_all_roles(&self, user: &str, host: &str) -> Vec<RoleIdentity> {
+        let key = RoleKey {
+            username: user.to_owned(),
+            hostname: host.to_owned(),
+        };
+        let Some(edge_table) = self.role_graph.get(&key) else {
+            return Vec::new();
+        };
+        let mut ret: Vec<RoleIdentity> = edge_table.role_list.values().cloned().collect();
+        ret.sort_by(|a, b| {
+            a.username
+                .cmp(&b.username)
+                .then_with(|| a.hostname.cmp(&b.hostname))
+        });
+        ret
+    }
+
+    /// Scans cached `mysql.user` records for any account assigned `resource_group_name`.
+    // glue: helper for UserPrivileges::match_user_resource_group_name over cached UserRecord
+    pub fn match_user_resource_group_name(&self, resource_group_name: &str) -> Option<String> {
+        let mut users: Vec<&String> = self.user.keys().collect();
+        users.sort();
+        for u in users {
+            if let Some(recs) = self.user.get(u)
+                && recs.iter().any(|r| {
+                    !r.resource_group.is_empty() && r.resource_group == resource_group_name
+                })
+            {
+                return Some(u.clone());
+            }
+        }
+        None
     }
 
     // go: MySQLPrivilege.HasExplicitlyGrantedDynamicPrivilege L1

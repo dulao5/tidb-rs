@@ -531,6 +531,7 @@ pub fn get_stmt_label(stmt_node: &Stmt) -> Option<&'static str> {
         Stmt::SetOpr(_)
         | Stmt::SetSessionStates(_)
         | Stmt::SetResourceGroup(_)
+        | Stmt::SetRole(_)
         | Stmt::Kill(_)
         | Stmt::Admin(_)
         | Stmt::SetBinding(_) => "other",
@@ -923,6 +924,8 @@ pub enum Stmt {
     SetSessionStates(Box<SetSessionStatesStmt>),
     /// `SetResourceGroupStmt` (`SET RESOURCE GROUP <name>`).
     SetResourceGroup(Box<SetResourceGroupStmt>),
+    /// `SetRoleStmt` (`SET ROLE ...`).
+    SetRole(Box<SetRoleStmt>),
     Show(Box<ShowStmt>),
     /// `PrepareStmt` (`PREPARE <name> FROM '<sql>' | @var`).
     Prepare(Box<PrepareStmt>),
@@ -1305,6 +1308,25 @@ pub struct SetSessionStatesStmt {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SetResourceGroupStmt {
     pub name: CIStr,
+}
+
+/// `ast.SetRoleStmtType` (`pkg/parser/ast/misc.go:1303`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SetRoleStmtType {
+    #[default]
+    Default,
+    None,
+    All,
+    AllExcept,
+    Regular,
+}
+
+/// `ast.SetRoleStmt` (`SET ROLE {DEFAULT | NONE | ALL | ALL EXCEPT <roles> | <roles>}`).
+// go: ast.SetRoleStmt L1
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SetRoleStmt {
+    pub set_role_opt: SetRoleStmtType,
+    pub role_list: Vec<AuthRoleIdentity>,
 }
 
 /// `ast.BeginStmt`.

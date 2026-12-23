@@ -1304,6 +1304,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         | Stmt::DropBinding(_)
         | Stmt::SetBinding(_)
         | Stmt::Kill(_)
+        | Stmt::SetRole(_)
         | Stmt::SetSessionStates(_)
         | Stmt::SetResourceGroup(_) => {}
         Stmt::CreateIndex(c) if c.is_hypo() => {}
@@ -1448,6 +1449,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
             | Stmt::Rollback(_)
             | Stmt::Kill(_)
             | Stmt::Use(_)
+            | Stmt::SetRole(_)
             | Stmt::SetResourceGroup(_) => {
                 let simple = dest_builder.build_simple(ctx, &prepared.stmt)?;
                 Some(BuiltPlanInfo {

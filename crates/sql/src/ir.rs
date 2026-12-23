@@ -448,6 +448,9 @@ pub fn lower_statement_bytes(
         ast::Stmt::SetResourceGroup(_) => {
             return Err(unsupported("SET RESOURCE GROUP (handled by new stack)"));
         }
+        ast::Stmt::SetRole(_) => {
+            return Err(unsupported("SET ROLE (handled by new stack)"));
+        }
         ast::Stmt::Begin(b) => {
             // A stale-read transaction (D05.4 part 2) is not supported, like the prototype's
             // other stale reads.

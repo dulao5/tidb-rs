@@ -1139,16 +1139,405 @@ def run_s1b(
     return errs
 
 
+def run_s2b(
+    go_url: str,
+    rs_url: str,
+    *,
+    db: str,
+    table: str,
+    clustered_table: str | None = None,
+    part_table: str | None = None,
+    index: str | None = None,
+    handle: str = "1",
+    clustered_query: str | None = None,
+    index_query: str | None = None,
+) -> list[str]:
+    """Compare D03.2 S2b endpoints (`/tables/*/{regions,ranges,disk-usage}`, `/regions/*`, `/mvcc/*`)."""
+    errs: list[str] = []
+
+    # 1. `/tables/{db}/{table}/{regions,ranges,disk-usage}` for int-PK, clustered, partitioned, and encoded names.
+    targets: list[tuple[str, str]] = [
+        (db, table),
+        (db.upper(), table.upper()),
+    ]
+    if clustered_table:
+        targets.append((db, clustered_table))
+    if part_table:
+        targets.append((db, part_table))
+        # Also test partition syntax `t(p0)` and URL-encoded `t%28p0%29` when partition exists.
+        part_meta = send_http(go_url, "GET", f"/schema/{db}/{part_table}")
+        if part_meta.status == 200:
+            pinfo = json.loads(part_meta.body).get("partition") or {}
+            defs = pinfo.get("definitions") or []
+            if defs:
+                pname = defs[0]["name"]["O"]
+                targets.append((db, f"{part_table}({pname})"))
+                targets.append((db, f"{part_table}%28{pname}%29"))
+
+    region_ids: list[int] = []
+    for tdb, tname in targets:
+        for op in ("regions", "ranges", "disk-usage"):
+            path = f"/tables/{tdb}/{tname}/{op}"
+            errs.extend(run_diff_case(go_url, rs_url, f"S2b GET {path}", "GET", path))
+        if tdb == db and tname in (table, clustered_table, part_table):
+            rr = send_http(go_url, "GET", f"/tables/{tdb}/{tname}/regions")
+            if rr.status == 200:
+                rdata = json.loads(rr.body)
+                entries = rdata if isinstance(rdata, list) else [rdata]
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    for reg in entry.get("record_regions") or []:
+                        rid = reg.get("region_id")
+                        if isinstance(rid, int) and rid not in region_ids:
+                            region_ids.append(rid)
+                    for idx_obj in entry.get("indices") or []:
+                        for reg in idx_obj.get("regions") or []:
+                            rid = reg.get("region_id")
+                            if isinstance(rid, int) and rid not in region_ids:
+                                region_ids.append(rid)
+
+    # 2. `/regions/meta`, `/regions/hot` (normalized for Go map order), and `/regions/{regionID}`
+    errs.extend(run_diff_case(go_url, rs_url, "S2b GET /regions/meta", "GET", "/regions/meta"))
+
+    def _norm_hot(raw: bytes) -> bytes:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            for k in ("write", "read"):
+                if isinstance(obj.get(k), list):
+                    obj[k].sort(
+                        key=lambda x: (
+                            x.get("region_id", 0),
+                            x.get("db_name", ""),
+                            x.get("table_name", ""),
+                            x.get("index_name", ""),
+                        )
+                    )
+        return json.dumps(obj, indent=1, sort_keys=True, ensure_ascii=False).encode("utf-8")
+
+    errs.extend(
+        run_diff_case(
+            go_url,
+            rs_url,
+            "S2b GET /regions/hot",
+            "GET",
+            "/regions/hot",
+            normalizer=_norm_hot,
+        )
+    )
+    for rid in region_ids[:16]:
+        errs.extend(
+            run_diff_case(go_url, rs_url, f"S2b GET /regions/{rid}", "GET", f"/regions/{rid}")
+        )
+
+    # 3. `/mvcc/key`, `/mvcc/index`, `/mvcc/txn`, and `/mvcc/hex`
+    mvcc_key_path = f"/mvcc/key/{db}/{table}/{handle}"
+    errs.extend(run_diff_case(go_url, rs_url, f"S2b GET {mvcc_key_path}", "GET", mvcc_key_path))
+    errs.extend(
+        run_diff_case(
+            go_url,
+            rs_url,
+            f"S2b GET {mvcc_key_path}?decode=1",
+            "GET",
+            f"{mvcc_key_path}?decode=1",
+        )
+    )
+    mvcc_r = send_http(go_url, "GET", mvcc_key_path)
+    if mvcc_r.status == 200:
+        mv = json.loads(mvcc_r.body)
+        hex_key = mv.get("key")
+        if hex_key:
+            errs.extend(
+                run_diff_case(
+                    go_url, rs_url, f"S2b GET /mvcc/hex/{hex_key}", "GET", f"/mvcc/hex/{hex_key}"
+                )
+            )
+        writes = (mv.get("value") or {}).get("writes") or []
+        if writes:
+            start_ts = writes[0].get("start_ts")
+            if isinstance(start_ts, int):
+                errs.extend(
+                    run_diff_case(
+                        go_url,
+                        rs_url,
+                        f"S2b GET /mvcc/txn/{start_ts}/{db}/{table}",
+                        "GET",
+                        f"/mvcc/txn/{start_ts}/{db}/{table}",
+                    )
+                )
+                errs.extend(
+                    run_diff_case(
+                        go_url,
+                        rs_url,
+                        f"S2b GET /mvcc/txn/{hex(start_ts)}/{db}/{table}",
+                        "GET",
+                        f"/mvcc/txn/{hex(start_ts)}/{db}/{table}",
+                    )
+                )
+
+    if clustered_table and clustered_query:
+        cpath = f"/mvcc/key/{db}/{clustered_table}?{clustered_query}"
+        errs.extend(run_diff_case(go_url, rs_url, f"S2b GET {cpath}", "GET", cpath))
+        errs.extend(
+            run_diff_case(go_url, rs_url, f"S2b GET {cpath}&decode=1", "GET", f"{cpath}&decode=1")
+        )
+    if index and index_query:
+        ipath = f"/mvcc/index/{db}/{table}/{index}/{handle}?{index_query}"
+        errs.extend(run_diff_case(go_url, rs_url, f"S2b GET {ipath}", "GET", ipath))
+
+    # 4. S2b error paths & route arity mismatches byte-for-byte
+    for label, path in (
+        ("S2b /tables/nosuch/t/regions", "/tables/nosuch_s2b/t/regions"),
+        ("S2b /tables/db/nosuch/ranges", f"/tables/{db}/nosuch_s2b/ranges"),
+        ("S2b /tables/db/nosuch/disk-usage", f"/tables/{db}/nosuch_s2b/disk-usage"),
+        ("S2b /regions/-1", "/regions/-1"),
+        ("S2b /regions/0", "/regions/0"),
+        ("S2b /regions/abc", "/regions/abc"),
+        ("S2b /regions/overflow", "/regions/9223372036854775808"),
+        ("S2b /regions/42/extra", "/regions/42/extra"),
+        ("S2b /mvcc/hex/zzzz", "/mvcc/hex/zzzz"),
+        ("S2b /mvcc/txn/notats/db/t", f"/mvcc/txn/notats/{db}/{table}"),
+        ("S2b /mvcc/key/db/nosuch/1", f"/mvcc/key/{db}/nosuch_s2b/1"),
+        ("S2b /mvcc/key/db/t/notanint", f"/mvcc/key/{db}/{table}/notanint"),
+        ("S2b /mvcc/index/db/t/nosuch_idx/1", f"/mvcc/index/{db}/{table}/nosuch_idx/1"),
+    ):
+        errs.extend(run_diff_case(go_url, rs_url, label, "GET", path))
+
+    return errs
+
+
+def _normalize_stats_dump(raw: bytes, *, strip_versions: bool = False) -> bytes:
+    """Normalize Go map-iteration order in FMSketch `hashset` and `predicate_columns` (Spec §6.2)."""
+    obj = json.loads(raw)
+
+    def _walk(v):
+        if isinstance(v, dict):
+            if strip_versions:
+                v.pop("version", None)
+                v.pop("last_update_version", None)
+            if "hashset" in v and isinstance(v["hashset"], list):
+                v["hashset"] = sorted(v["hashset"])
+            if "predicate_columns" in v and isinstance(v["predicate_columns"], list):
+                v["predicate_columns"] = sorted(
+                    v["predicate_columns"],
+                    key=lambda x: x.get("id", 0) if isinstance(x, dict) else 0,
+                )
+            for k in list(v.keys()):
+                _walk(v[k])
+        elif isinstance(v, list):
+            for item in v:
+                _walk(item)
+
+    _walk(obj)
+    return json.dumps(obj, indent=1, ensure_ascii=False).encode("utf-8")
+
+
+def run_s3b(
+    go_url: str,
+    rs_url: str,
+    *,
+    db: str,
+    table: str,
+    clustered_table: str | None = None,
+    part_table: str | None = None,
+    snapshot: str | None = None,
+    go_mysql: str | None = None,
+) -> list[str]:
+    """Compare D03.2 S3b `/stats/dump/{db}/{table}[/{snapshot}]` plus optional Go LOAD STATS round-trip."""
+    errs: list[str] = []
+
+    tables = [t for t in (table, clustered_table, part_table) if t]
+    for tbl in tables:
+        errs.extend(
+            run_diff_case(
+                go_url,
+                rs_url,
+                f"S3b GET /stats/dump/{db}/{tbl}",
+                "GET",
+                f"/stats/dump/{db}/{tbl}",
+                normalizer=_normalize_stats_dump,
+            )
+        )
+
+    # Query-parameter matrix on partitioned (or regular) table: true, false, partial bad pairs, invalid & control-char quoting.
+    q_tbl = part_table or table
+    for label, path in (
+        ("S3b dumpPartitionStats=true", f"/stats/dump/{db}/{q_tbl}?dumpPartitionStats=true"),
+        ("S3b dumpPartitionStats=false", f"/stats/dump/{db}/{q_tbl}?dumpPartitionStats=false"),
+        ("S3b dumpPartitionStats=false&x=%zz", f"/stats/dump/{db}/{q_tbl}?dumpPartitionStats=false&x=%zz"),
+        ("S3b a;b&dumpPartitionStats=false", f"/stats/dump/{db}/{q_tbl}?a;b&dumpPartitionStats=false"),
+    ):
+        errs.extend(
+            run_diff_case(
+                go_url, rs_url, label, "GET", path, normalizer=_normalize_stats_dump
+            )
+        )
+
+    for label, path in (
+        ("S3b dumpPartitionStats=invalid", f"/stats/dump/{db}/{q_tbl}?dumpPartitionStats=invalid"),
+        ("S3b dumpPartitionStats=%01", f"/stats/dump/{db}/{q_tbl}?dumpPartitionStats=%01"),
+        ("S3b unknown db", "/stats/dump/nosuch_s3b/t1"),
+        ("S3b unknown table", f"/stats/dump/{db}/nosuch_s3b"),
+        ("S3b %2F bad snapshot", f"/stats/dump/{db}/a%2Fb"),
+        ("S3b snapshot invalid datetime", f"/stats/dump/{db}/{table}/not-a-timestamp"),
+        ("S3b snapshot older than GC safepoint", f"/stats/dump/{db}/{table}/2000-01-01%2000:00:00"),
+    ):
+        errs.extend(run_diff_case(go_url, rs_url, label, "GET", path))
+
+    if snapshot:
+        enc_snap = urllib.parse.quote(snapshot, safe="")
+        for tbl in tables:
+            errs.extend(
+                run_diff_case(
+                    go_url,
+                    rs_url,
+                    f"S3b GET /stats/dump/{db}/{tbl}/{snapshot}",
+                    "GET",
+                    f"/stats/dump/{db}/{tbl}/{enc_snap}",
+                    normalizer=_normalize_stats_dump,
+                )
+            )
+        # Encoded slash `%2F` routes on decoded path like Go gorilla/mux.
+        errs.extend(
+            run_diff_case(
+                go_url,
+                rs_url,
+                f"S3b GET /stats/dump/{db}/{table}%2F{snapshot}",
+                "GET",
+                f"/stats/dump/{db}/{table}%2F{enc_snap}",
+                normalizer=_normalize_stats_dump,
+            )
+        )
+
+    # Optional LOAD STATS round-trip on Go TiDB (`--go-mysql host:port`):
+    # dump from tidb-rs, load into a fresh copy table on Go, then compare Go's re-dump against Go's source dump.
+    if go_mysql:
+        try:
+            import pymysql  # type: ignore
+        except ImportError:
+            errs.append("[S3b LOAD STATS] --go-mysql requested but pymysql is not installed")
+            return errs
+        host, port_s = go_mysql.rsplit(":", 1)
+        conn = pymysql.connect(
+            host=host,
+            port=int(port_s),
+            user="root",
+            database=db,
+            autocommit=True,
+            local_infile=True,
+        )
+        try:
+            with conn.cursor() as cur:
+                for tbl in tables:
+                    rs_dump = send_http(rs_url, "GET", f"/stats/dump/{db}/{tbl}")
+                    if rs_dump.status != 200:
+                        errs.append(f"[S3b LOAD STATS {tbl}] rs dump status={rs_dump.status}")
+                        continue
+                    copy_tbl = f"{tbl}_rs_load_rt"
+                    cur.execute(f"DROP TABLE IF EXISTS `{copy_tbl}`")
+                    cur.execute(f"CREATE TABLE `{copy_tbl}` LIKE `{tbl}`")
+                    try:
+                        # Rewrite table_name inside dumped JSON to copy_tbl so LOAD STATS targets it.
+                        payload = json.loads(rs_dump.body)
+                        payload["table_name"] = copy_tbl
+                        if isinstance(payload.get("partitions"), dict):
+                            for pval in payload["partitions"].values():
+                                if isinstance(pval, dict):
+                                    pval["table_name"] = copy_tbl
+                        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+                            json.dump(payload, tf)
+                            tmp_path = tf.name
+                        try:
+                            cur.execute(f"LOAD STATS '{tmp_path}'")
+                        finally:
+                            os.unlink(tmp_path)
+                        go_rt = send_http(go_url, "GET", f"/stats/dump/{db}/{copy_tbl}")
+                        if go_rt.status != 200:
+                            errs.append(f"[S3b LOAD STATS {tbl}] go re-dump status={go_rt.status}")
+                            continue
+                        go_rt_obj = json.loads(go_rt.body)
+                        go_rt_obj["table_name"] = tbl
+                        if isinstance(go_rt_obj.get("partitions"), dict):
+                            for pval in go_rt_obj["partitions"].values():
+                                if isinstance(pval, dict):
+                                    pval["table_name"] = tbl
+                        go_src = send_http(go_url, "GET", f"/stats/dump/{db}/{tbl}")
+                        if go_src.status == 200:
+                            # Compare columns/indices/count/modify_count round-trip integrity
+                            # (dropping TSO `version` / `last_update_version`, which advance on every load).
+                            if _normalize_stats_dump(go_src.body, strip_versions=True) != _normalize_stats_dump(
+                                json.dumps(go_rt_obj).encode("utf-8"), strip_versions=True
+                            ):
+                                # Note: Go LOAD STATS itself omits partition fm_sketch on partitioned tables;
+                                # verify round-trip matches loading Go's own dump into the same copy table.
+                                copy_go_tbl = f"{tbl}_go_load_rt"
+                                cur.execute(f"DROP TABLE IF EXISTS `{copy_go_tbl}`")
+                                cur.execute(f"CREATE TABLE `{copy_go_tbl}` LIKE `{tbl}`")
+                                try:
+                                    go_payload = json.loads(go_src.body)
+                                    go_payload["table_name"] = copy_go_tbl
+                                    if isinstance(go_payload.get("partitions"), dict):
+                                        for pval in go_payload["partitions"].values():
+                                            if isinstance(pval, dict):
+                                                pval["table_name"] = copy_go_tbl
+                                    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as gf:
+                                        json.dump(go_payload, gf)
+                                        gtmp = gf.name
+                                    try:
+                                        cur.execute(f"LOAD STATS '{gtmp}'")
+                                    finally:
+                                        os.unlink(gtmp)
+                                    go_ref = send_http(go_url, "GET", f"/stats/dump/{db}/{copy_go_tbl}")
+                                    go_ref_obj = json.loads(go_ref.body)
+                                    go_ref_obj["table_name"] = tbl
+                                    if isinstance(go_ref_obj.get("partitions"), dict):
+                                        for pval in go_ref_obj["partitions"].values():
+                                            if isinstance(pval, dict):
+                                                pval["table_name"] = tbl
+                                    if _normalize_stats_dump(
+                                        json.dumps(go_ref_obj).encode("utf-8"),
+                                        strip_versions=True,
+                                    ) != _normalize_stats_dump(
+                                        json.dumps(go_rt_obj).encode("utf-8"),
+                                        strip_versions=True,
+                                    ):
+                                        errs.append(
+                                            f"[S3b LOAD STATS {tbl}] Go re-dump of rs JSON differed from Go re-dump of Go JSON"
+                                        )
+                                finally:
+                                    cur.execute(f"DROP TABLE IF EXISTS `{copy_go_tbl}`")
+                    finally:
+                        cur.execute(f"DROP TABLE IF EXISTS `{copy_tbl}`")
+        finally:
+            conn.close()
+
+    return errs
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="D03.2 HTTP status-port differential comparator")
     ap.add_argument("--go-status", required=False, help="Go TiDB v8.5.8 status base URL, e.g. http://127.0.0.1:10080")
     ap.add_argument("--rs-status", required=True, help="tidb-rs status base URL, e.g. http://127.0.0.1:10081")
-    ap.add_argument("--slice", default="s1a", choices=["s1a", "s1b", "s2a", "s4a", "all"], help="D03.2 slice to verify")
+    ap.add_argument("--slice", default="s1a", choices=["s1a", "s1b", "s2a", "s2b", "s3b", "s4a", "all"], help="D03.2 slice to verify")
     ap.add_argument("--s1b-db", default="test", help="Database name for S1b checks")
     ap.add_argument("--s1b-empty-db", default=None, help="Empty database name for S1b checks")
     ap.add_argument("--s1b-table", default=None, help="Regular table name for S1b checks")
     ap.add_argument("--s1b-part-table", default=None, help="Partitioned table name for S1b checks")
     ap.add_argument("--s1b-view", default=None, help="View name for S1b checks")
+    ap.add_argument("--s2b-db", default="test", help="Database name for S2b checks")
+    ap.add_argument("--s2b-table", default="t1", help="Int-PK table name for S2b checks")
+    ap.add_argument("--s2b-clustered-table", default=None, help="Clustered common-handle table name for S2b checks")
+    ap.add_argument("--s2b-part-table", default=None, help="Partitioned table name for S2b checks")
+    ap.add_argument("--s2b-index", default=None, help="Secondary index name on --s2b-table for S2b /mvcc/index checks")
+    ap.add_argument("--s2b-handle", default="1", help="Row handle for S2b /mvcc/key checks")
+    ap.add_argument("--s2b-clustered-query", default=None, help="Query string for clustered /mvcc/key (e.g. 'k=alpha&n=1')")
+    ap.add_argument("--s2b-index-query", default=None, help="Query string for /mvcc/index (e.g. 'b=hello')")
+    ap.add_argument("--s3b-db", default="test", help="Database name for S3b checks")
+    ap.add_argument("--s3b-table", default="t1", help="Int-PK table name for S3b checks")
+    ap.add_argument("--s3b-clustered-table", default=None, help="Clustered table name for S3b checks")
+    ap.add_argument("--s3b-part-table", default=None, help="Partitioned table name for S3b checks")
+    ap.add_argument("--s3b-snapshot", default=None, help="Snapshot timestamp string for S3b historical dump checks")
+    ap.add_argument("--go-mysql", default=None, help="Optional Go TiDB MySQL host:port for S3b LOAD STATS round-trip")
     ap.add_argument(
         "--cors-origin",
         default=None,
@@ -1203,6 +1592,38 @@ def main() -> int:
         if not args.go_status:
             ap.error("--go-status is required for slice s2a/all")
         errs.extend(run_s2a(args.go_status, args.rs_status))
+    if args.slice in ("s2b", "all"):
+        if not args.go_status:
+            ap.error("--go-status is required for slice s2b/all")
+        errs.extend(
+            run_s2b(
+                args.go_status,
+                args.rs_status,
+                db=args.s2b_db,
+                table=args.s2b_table,
+                clustered_table=args.s2b_clustered_table,
+                part_table=args.s2b_part_table,
+                index=args.s2b_index,
+                handle=args.s2b_handle,
+                clustered_query=args.s2b_clustered_query,
+                index_query=args.s2b_index_query,
+            )
+        )
+    if args.slice in ("s3b", "all"):
+        if not args.go_status:
+            ap.error("--go-status is required for slice s3b/all")
+        errs.extend(
+            run_s3b(
+                args.go_status,
+                args.rs_status,
+                db=args.s3b_db,
+                table=args.s3b_table,
+                clustered_table=args.s3b_clustered_table,
+                part_table=args.s3b_part_table,
+                snapshot=args.s3b_snapshot,
+                go_mysql=args.go_mysql,
+            )
+        )
     if args.slice in ("s4a", "all"):
         errs.extend(run_s4a(args.go_status, args.rs_status, args.heap_mode))
     if errs:

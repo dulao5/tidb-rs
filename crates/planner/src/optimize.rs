@@ -993,6 +993,7 @@ fn build_and_optimize_with_builder<'ast>(
             | Stmt::Rollback(_)
             | Stmt::Use(_)
             | Stmt::SetResourceGroup(_)
+            | Stmt::SetRole(_)
     ) {
         reset_for_build(ctx.vars);
         builder.resolve_ctx = Some(node.get_resolve_context());

@@ -1384,6 +1384,7 @@ fn check_index_info(
 
 /// EraseLastSemicolon removes last semicolon of sql (`pkg/planner/core/preprocess.go:463`).
 // go: EraseLastSemicolon L1
+// go: pkg/bindinfo/norm/normalize.go eraseLastSemicolon L1
 pub fn erase_last_semicolon(sql: &mut String) {
     if sql.ends_with(';') {
         sql.pop();

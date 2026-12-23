@@ -40,6 +40,7 @@ SET CHARACTER SET .*
 SET GLOBAL
 SET NAMES .*
 SET RESOURCE GROUP \(handled by new stack\)
+SET ROLE \(handled by new stack\)
 SET SESSION_STATES \(handled by new stack\)
 SHOW statements other than SHOW VARIABLES/WARNINGS/ERRORS
 SQL binding statements \(read\-only prototype\)

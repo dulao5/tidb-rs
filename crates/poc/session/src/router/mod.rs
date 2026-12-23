@@ -452,6 +452,8 @@ pub trait PocEngine: Send {
     fn set_db_from_new(&mut self, _db: Option<String>, _collation_database: Option<String>) {}
     /// Syncs `resource_group_name` into the PoC after `SET RESOURCE GROUP` ran on the new stack.
     fn set_resource_group_from_new(&mut self, _name: String) {}
+    /// Syncs `active_roles` into the PoC after `SET ROLE` ran on the new stack.
+    fn set_active_roles_from_new(&mut self, _roles: Vec<tidb_parser::auth::RoleIdentity>) {}
     /// Writes the session variables a `SET` changed on the new stack into the PoC
     /// (`specs/D12.12-set` §3.3: the new session is the source of truth, the PoC only receives
     /// the values). Returns the variables the PoC cannot honour (the write failed, or the value
@@ -1176,6 +1178,7 @@ impl Router {
             }
             ast::Stmt::Use(_) => Ok(()),
             ast::Stmt::SetResourceGroup(_) => Ok(()),
+            ast::Stmt::SetRole(_) => Ok(()),
             ast::Stmt::Set(set) => precheck::set_precheck(set, allow_params),
             ast::Stmt::Prepare(prep) => precheck::prepare_precheck(prep),
             ast::Stmt::Execute(exec) => precheck::execute_precheck(exec),
@@ -1404,6 +1407,37 @@ impl Router {
                     .ok()
                 })
                 .is_some_and(prepared_is_set_rg),
+        }
+    }
+
+    /// Whether `op` runs a `SET ROLE` statement on the new stack (direct or prepared `EXECUTE`).
+    fn op_runs_set_role(&self, op: &NewOp<'_>) -> bool {
+        let vars = self.new.session().vars();
+        let prepared_is_set_role =
+            |ps: Arc<parking_lot::Mutex<tidb_planner::core::plan_cache_utils::PlanCacheStmt>>| {
+                matches!(ps.lock().prepared_ast.stmt.as_ref(), ast::Stmt::SetRole(_))
+            };
+        let stmt_runs_set_role = |stmt: &ast::Stmt| match stmt {
+            ast::Stmt::SetRole(_) => true,
+            ast::Stmt::Execute(exec) => {
+                tidb_planner::core::plan_cache_utils::get_prepared_stmt(exec, vars)
+                    .is_ok_and(prepared_is_set_role)
+            }
+            _ => false,
+        };
+        match op {
+            NewOp::Query(stmt, ..) => stmt_runs_set_role(stmt),
+            NewOp::QueryStreaming(q, ..) => stmt_runs_set_role(&q.node),
+            NewOp::Execute(id, ..) | NewOp::ExecuteStreaming(id, ..) => vars
+                .get_prepared_stmt_by_id(*id)
+                .ok()
+                .and_then(|ps| {
+                    ps.downcast::<parking_lot::Mutex<
+                        tidb_planner::core::plan_cache_utils::PlanCacheStmt,
+                    >>()
+                    .ok()
+                })
+                .is_some_and(prepared_is_set_role),
         }
     }
 
@@ -2276,6 +2310,7 @@ impl Router {
         // it changes is written back to the PoC afterwards (`specs/D12.12-set` §3.3).
         let mut set_before = self.op_runs_set(&op).then(|| self.poc_visible_values());
         let is_set_rg_op = self.op_runs_set_resource_group(&op);
+        let is_set_role_op = self.op_runs_set_role(&op);
         // Always snapshot `UserVars` when no full `StmtCheckpoint` is taken (`in_new_txn` or
         // `!fallback` strict mode) so a `Blocked` exit never leaks partial `@var` types/values.
         let user_vars_cp = cp
@@ -2349,6 +2384,9 @@ impl Router {
                         self.new.session().vars().resource_group_name.clone(),
                     );
                 }
+                if is_set_role_op {
+                    poc.set_active_roles_from_new(self.new.session().vars().active_roles.clone());
+                }
                 self.sync_set_back(poc, set_before.take());
                 self.finish_new(poc);
                 self.note(Engine::New.label(), "ok");
@@ -2368,6 +2406,9 @@ impl Router {
                     poc.set_resource_group_from_new(
                         self.new.session().vars().resource_group_name.clone(),
                     );
+                }
+                if is_set_role_op {
+                    poc.set_active_roles_from_new(self.new.session().vars().active_roles.clone());
                 }
                 self.sync_set_back(poc, set_before.take());
                 self.finish_new(poc);

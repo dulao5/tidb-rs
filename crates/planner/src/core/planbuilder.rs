@@ -103,14 +103,12 @@ impl VisitInfo {
     }
 }
 
-/// `appendVisitInfoIsRestrictedUser` asks the privilege manager (D04.1) whether a user is
-/// RESTRICTED (SEM).
-// glue: stub of appendVisitInfoIsRestrictedUser, blocked-by:D04.1 (privilege manager, SEM)
-pub fn append_visit_info_is_restricted_user() -> Result<(), Error> {
-    Err(blocked(
-        "D04.1",
-        "appendVisitInfoIsRestrictedUser (privilege manager)",
-    ))
+/// `appendVisitInfoIsRestrictedUser` appends additional `VisitInfo` when SEM is enabled and the
+/// target user holds `RESTRICTED_USER_ADMIN`. SEM is not enabled in `tidb-rs`, so this is a no-op
+/// returning `visit_info` unchanged (matching Go `if !sem.IsEnabled() { return visitInfo }`).
+// go: appendVisitInfoIsRestrictedUser L2 (SEM is disabled in tidb-rs; returns visit_info unchanged)
+pub fn append_visit_info_is_restricted_user(visit_info: Vec<VisitInfo>) -> Vec<VisitInfo> {
+    visit_info
 }
 
 /// GetDBTableInfo gets the accessed dbs and tables info.
@@ -729,8 +727,8 @@ impl<'ast> PlanBuilder<'ast> {
     }
 
     /// `PlanBuilder.buildSimple` (`pkg/planner/core/planbuilder.go:3848`): builds a [`Simple`]
-    /// physical plan for non-relational statements (`KILL`, `BEGIN`, `COMMIT`, `ROLLBACK`, `USE`).
-    // go: PlanBuilder.buildSimple L2 (covers KillStmt, BeginStmt, CommitStmt, RollbackStmt, and UseStmt; ACL/BRIE/Flush/stale-read AS OF remain stubs)
+    /// physical plan for non-relational statements (`KILL`, `BEGIN`, `COMMIT`, `ROLLBACK`, `USE`, `SET ROLE`).
+    // go: PlanBuilder.buildSimple L2 (covers KillStmt, BeginStmt, CommitStmt, RollbackStmt, UseStmt, and SetRoleStmt; ACL/BRIE/Flush/stale-read AS OF remain stubs)
     pub fn build_simple(&mut self, ctx: &mut PlanCtx<'_>, node: &Stmt) -> Result<Simple, Error> {
         let resolve_ctx = self.resolve_ctx.as_ref().map(Arc::clone);
         match node {
@@ -799,6 +797,7 @@ impl<'ast> PlanBuilder<'ast> {
                 }
                 Ok(Simple::from_set_resource_group(ctx, raw, resolve_ctx))
             }
+            Stmt::SetRole(raw) => Ok(Simple::from_set_role(ctx, raw, resolve_ctx)),
             _ => Err(blocked("X", "unported write/ACL/DDL Simple statement")),
         }
     }

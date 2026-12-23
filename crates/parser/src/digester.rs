@@ -4,6 +4,28 @@
 //! digests (`Digest`, `NormalizeDigest`, `DigestNormalized`). The pooled `sqlDigester` is not
 //! kept: its buffer and hasher are locals of each call.
 
+// Pooled `sqlDigester` wrappers and `tokenDeque` ring-buffer methods are inlined into
+// top-level functions and `Vec<NormTok>` (M-POOL), and single-token predicates are matched
+// inline on `TokKind` inside `normalize_bytes_inner` / `reduce_lit`.
+// go-exception: M-POOL sqlDigester.doDigest (inlined into digest_hash; no sync.Pool digester)
+// go-exception: M-POOL sqlDigester.doDigestNormalized (inlined into digest_normalized; no sync.Pool digester)
+// go-exception: M-POOL sqlDigester.doNormalize (inlined into normalize_bytes / normalize_keep_hint_bytes; no sync.Pool digester)
+// go-exception: M-POOL sqlDigester.doNormalizeDigest (inlined into normalize_digest; no sync.Pool digester)
+// go-exception: M-POOL sqlDigester.doNormalizeDigestForBinding (inlined into normalize_digest_for_binding; no sync.Pool digester)
+// go-exception: M-POOL sqlDigester.doNormalizeForBinding (inlined into normalize_for_binding_bytes; no sync.Pool digester)
+// go-exception: M-POOL tokenDeque.reset (replaced by Vec<NormTok> allocation/clear)
+// go-exception: M-POOL tokenDeque.pushBack (replaced by Vec::push)
+// go-exception: M-POOL tokenDeque.popBack (replaced by Vec::pop)
+// go-exception: M-POOL tokenDeque.back (replaced by Vec::last / slice indexing)
+// go-exception: D02.2-inline sqlDigester.isComma (matched inline on token lit ",")
+// go-exception: D02.2-inline sqlDigester.isLeftParen (matched inline on token lit "(")
+// go-exception: D02.2-inline sqlDigester.isRightParen (matched inline on token lit ")")
+// go-exception: D02.2-inline sqlDigester.isInKeyword (matched inline on TokKind::Other && lit == "in")
+// go-exception: D02.2-inline sqlDigester.isRowKeyword (matched inline on TokKind::Other && lit == "row")
+// go-exception: D02.2-inline sqlDigester.isStarParam (matched inline on curr.lit == "*" after "(")
+// go-exception: D02.2-inline sqlDigester.reduceOptimizerHint (inlined in normalize_bytes_inner !keep_hint branch)
+// go-exception: D02.2-inline sqlDigester.replaceSingleLiteralWithInList (inlined in reduce_in_list_with_single_literal)
+
 use sha2::{Digest as _, Sha256};
 
 use crate::lexer::{Ids, Lexer, TokenTable};
@@ -137,7 +159,7 @@ pub fn normalize_for_binding_bytes(sql: &[u8], keep_hint: bool, tt: &TokenTable)
     normalize_bytes_inner(sql, "ON", keep_hint, true, tt)
 }
 
-// go-part: Normalize (Go sqlDigester.normalize, shared by Normalize / NormalizeKeepHint / NormalizeDigest / NormalizeDigestForBinding)
+// go: sqlDigester.normalize L2 (lexer-based normalize shared by Normalize / NormalizeKeepHint / NormalizeDigest / NormalizeDigestForBinding)
 fn normalize_bytes_inner(
     sql: &[u8],
     redact: &str,
@@ -347,12 +369,12 @@ fn unquote_sql_string(raw: &str) -> String {
     out
 }
 
-// go-part: Normalize (Go sqlDigester.isNumLit, part of the lexer-based L2 Normalize)
+// go: sqlDigester.isNumLit L2 (TokKind predicate)
 fn is_num_lit(k: TokKind) -> bool {
     matches!(k, TokKind::IntLit | TokKind::OtherNumLit)
 }
 
-// go-part: Normalize (Go sqlDigester.isLit, part of the lexer-based L2 Normalize)
+// go: sqlDigester.isLit L2 (NormTok predicate)
 fn is_lit(t: &NormTok) -> bool {
     is_num_lit(t.kind)
         || matches!(
@@ -363,7 +385,7 @@ fn is_lit(t: &NormTok) -> bool {
         || (t.kind == TokKind::Identifier && t.lit == "null")
 }
 
-// go-part: Normalize (Go sqlDigester.isGenericList, part of the lexer-based L2 Normalize)
+// go: sqlDigester.isGenericList L2 (operates on Vec<NormTok> slice)
 fn is_generic_list(tokens: &[NormTok]) -> bool {
     let n = tokens.len();
     if n < 2 {
@@ -376,7 +398,7 @@ fn is_generic_list(tokens: &[NormTok]) -> bool {
         )
 }
 
-// go-part: Normalize (Go sqlDigester.isGenericListWithCharset, part of the lexer-based L2 Normalize)
+// go: sqlDigester.isGenericListWithCharset L2 (operates on Vec<NormTok> slice)
 fn is_generic_list_with_charset(tokens: &[NormTok]) -> usize {
     let n = tokens.len();
     if n < 3 {
@@ -407,7 +429,7 @@ fn is_generic_list_with_charset(tokens: &[NormTok]) -> usize {
     to_pop + 3
 }
 
-// go-part: Normalize (Go sqlDigester.isGenericLists, part of the lexer-based L2 Normalize)
+// go: sqlDigester.isGenericLists L2 (operates on Vec<NormTok> slice)
 fn is_generic_lists(tokens: &[NormTok]) -> bool {
     let n = tokens.len();
     if n < 4 {
@@ -422,7 +444,7 @@ fn is_generic_lists(tokens: &[NormTok]) -> bool {
         && last4[3].lit == "("
 }
 
-// go-part: Normalize (Go sqlDigester.isPrefixByUnary, part of the lexer-based L2 Normalize)
+// go: sqlDigester.isPrefixByUnary L2 (operates on Vec<NormTok> slice)
 fn is_prefix_by_unary(tokens: &[NormTok], curr_kind: TokKind) -> bool {
     if !is_num_lit(curr_kind) {
         return false;
@@ -443,7 +465,7 @@ fn is_prefix_by_unary(tokens: &[NormTok], curr_kind: TokKind) -> bool {
     )
 }
 
-// go-part: Normalize (Go sqlDigester.isOrderOrGroupBy, part of the lexer-based L2 Normalize)
+// go: sqlDigester.isOrderOrGroupBy L2 (operates on Vec<NormTok> slice)
 fn is_order_or_group_by(tokens: &[NormTok]) -> bool {
     let mut back = 2usize;
     loop {
@@ -466,7 +488,7 @@ fn is_order_or_group_by(tokens: &[NormTok]) -> bool {
     }
 }
 
-// go-part: Normalize (Go sqlDigester.isGenericRowListsWithIn, part of the lexer-based L2 NormalizeForBinding)
+// go: sqlDigester.isGenericRowListsWithIn L2 (operates on Vec<NormTok> slice)
 fn is_generic_row_lists_with_in(tokens: &[NormTok]) -> bool {
     let n = tokens.len();
     if n < 9 {
@@ -490,7 +512,7 @@ fn is_generic_row_lists_with_in(tokens: &[NormTok]) -> bool {
         && last9[8].lit == "("
 }
 
-// go-part: Normalize (Go sqlDigester.reduceInListWithSingleLiteral, IN (?) => IN (...))
+// go: sqlDigester.reduceInListWithSingleLiteral L2 (IN (?) => IN (...))
 fn reduce_in_list_with_single_literal(tokens: &mut Vec<NormTok>, curr: &NormTok) {
     let n = tokens.len();
     if n < 3 || curr.lit != ")" {
@@ -510,7 +532,7 @@ fn reduce_in_list_with_single_literal(tokens: &mut Vec<NormTok>, curr: &NormTok)
     }
 }
 
-// go-part: Normalize (Go sqlDigester.reduceInRowListWithSingleLiteral, IN (ROW(...)) => IN (...))
+// go: sqlDigester.reduceInRowListWithSingleLiteral L2 (IN (ROW(...)) => IN (...))
 fn reduce_in_row_list_with_single_literal(tokens: &mut Vec<NormTok>, curr: &NormTok) {
     let n = tokens.len();
     if n < 6 || curr.lit != ")" {
@@ -537,7 +559,7 @@ fn reduce_in_row_list_with_single_literal(tokens: &mut Vec<NormTok>, curr: &Norm
     }
 }
 
-// go-part: Normalize (Go sqlDigester.reduceLit, part of the lexer-based L2 Normalize)
+// go: sqlDigester.reduceLit L2 (operates on Vec<NormTok>)
 fn reduce_lit(tokens: &mut Vec<NormTok>, curr: &mut NormTok, redact: &str, for_binding: bool) {
     if !is_lit(curr) {
         return;
