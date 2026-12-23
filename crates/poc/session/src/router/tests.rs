@@ -761,11 +761,11 @@ fn kind_and_ast_precheck() {
         ("SET tx_read_ts = 1", Reason::Kind),
         ("SET tidb_enable_external_ts_read = ON", Reason::Kind),
         (
-            "WITH c AS (SELECT json_schema_valid('{}', c) FROM t) SELECT * FROM c",
+            "WITH c AS (SELECT `nextval`() FROM t) SELECT * FROM c",
             Reason::Ast("function not ported"),
         ),
         (
-            "SELECT c FROM t UNION SELECT json_schema_valid('{}', c) FROM u",
+            "SELECT c FROM t UNION SELECT nextval(seq) FROM u",
             Reason::Ast("function not ported"),
         ),
         (
@@ -775,7 +775,7 @@ fn kind_and_ast_precheck() {
         // Unported functions and parameter markers in a join's ON condition stay with the
         // PoC.
         (
-            "SELECT c FROM t JOIN u ON json_schema_valid('{}', t.id) = u.id",
+            "SELECT c FROM t JOIN u ON nextval(seq) = u.id",
             Reason::Ast("function not ported"),
         ),
         (
@@ -789,7 +789,7 @@ fn kind_and_ast_precheck() {
             Reason::Ast("locking clause"),
         ),
         (
-            "SELECT c FROM (SELECT json_schema_valid('{}', c) AS c FROM t) x",
+            "SELECT c FROM (SELECT nextval(seq) AS c FROM t) x",
             Reason::Ast("function not ported"),
         ),
         (
@@ -852,7 +852,7 @@ fn kind_and_ast_precheck() {
             Reason::Ast("function not ported"),
         ),
         (
-            "SELECT c FROM t WHERE id = (SELECT json_schema_valid('{}', id) FROM u)",
+            "SELECT c FROM t WHERE id = (SELECT nextval(seq) FROM u)",
             Reason::Ast("function not ported"),
         ),
         (
@@ -864,7 +864,7 @@ fn kind_and_ast_precheck() {
             Reason::Ast("parameter marker"),
         ),
         (
-            "SELECT SUM(json_schema_valid('{}', k)) FROM t",
+            "SELECT SUM(nextval(seq)) FROM t",
             Reason::Ast("function not ported"),
         ),
         ("SELECT c FROM t FOR UPDATE", Reason::Ast("locking clause")),
@@ -873,15 +873,15 @@ fn kind_and_ast_precheck() {
             Reason::Ast("locking clause"),
         ),
         (
-            "SELECT SUM(json_schema_valid('{}', c)) OVER () FROM t",
+            "SELECT SUM(nextval(seq)) OVER () FROM t",
             Reason::Ast("function not ported"),
         ),
         (
-            "SELECT ROW_NUMBER() OVER (ORDER BY json_schema_valid('{}', c)) FROM t",
+            "SELECT ROW_NUMBER() OVER (ORDER BY nextval(seq)) FROM t",
             Reason::Ast("function not ported"),
         ),
         (
-            "SELECT json_schema_valid('{}', c) FROM t",
+            "SELECT `nextval`() FROM t",
             Reason::Ast("function not ported"),
         ),
         (
@@ -1399,13 +1399,12 @@ fn w48_sql_mode_cases_match_go() {
     }
 
     // Also verify scripted strict mode still rejects unported functions without touching the new
-    // stack under PIPES_AS_CONCAT (json_schema_valid is an unported Go v8.5.8 built-in).
+    // stack under PIPES_AS_CONCAT (nextval is an unported Go v8.5.8 built-in).
     {
         let mut p = poc();
         let (mut r, script) = scripted(NewStackMode::Strict, &p);
         block_on(r.query(&mut p, "SET sql_mode = 'PIPES_AS_CONCAT'")).unwrap();
-        let e = block_on(r.query(&mut p, "SELECT json_schema_valid('{}', 'hello' || 'world')"))
-            .unwrap_err();
+        let e = block_on(r.query(&mut p, "SELECT nextval(seq), 'hello' || 'world'")).unwrap_err();
         assert_eq!(e.code, 1235, "{}", e.message);
         assert_eq!(script.lock().unwrap().log, ["execute set"]);
     }
@@ -2052,7 +2051,7 @@ fn phase0_session_falls_back_or_reports_1235() {
     // Not a candidate: still the PoC in strict mode (a 0-arg unported function is rejected by
     // ast_precheck and lowered by the PoC).
     assert!(block_on(r.query(&mut p, "SET NAMES utf8mb4")).is_ok());
-    assert!(block_on(r.query(&mut p, "SELECT json_schema_valid() FROM t")).is_ok());
+    assert!(block_on(r.query(&mut p, "SELECT `nextval`() FROM t")).is_ok());
 
     let mut p = poc();
     let mut r = real(NewStackMode::Fallback, &p);
@@ -2947,7 +2946,7 @@ fn prepared_poc_only() {
     assert_eq!(script.lock().unwrap().log, ["prepare"]);
     // Not a candidate: the new stack is not asked (a 0-arg unported function is rejected by
     // ast_precheck and lowered by the PoC).
-    block_on(r.prepare(&mut p, 2, "SELECT json_schema_valid() FROM t")).unwrap();
+    block_on(r.prepare(&mut p, 2, "SELECT `nextval`() FROM t")).unwrap();
     assert_eq!(
         r.owner(2),
         Some(&Owner::Poc(Reason::Ast("function not ported")))
@@ -2959,7 +2958,7 @@ fn prepared_poc_only() {
     let e = block_on(s.execute(&mut p, 3, vec![])).unwrap_err();
     assert!(e.code == 1235 && e.message.contains("blocked-by:EXC.A3"));
     // ... but not one that was never a candidate.
-    block_on(s.prepare(&mut p, 4, "SELECT json_schema_valid() FROM t")).unwrap();
+    block_on(s.prepare(&mut p, 4, "SELECT `nextval`() FROM t")).unwrap();
     assert!(block_on(s.execute(&mut p, 4, vec![])).is_ok());
 }
 
@@ -3687,9 +3686,9 @@ fn poc_prepare_takes_the_plan_cache_decision() {
     let (mut r, script) = scripted(NewStackMode::Fallback, &p);
     r.last.engine = Engine::New;
     // `SELECT DATABASE()` is now ported on the new stack (D08.9 MISC5a); combine with a
-    // permanently unported Go built-in (`json_schema_valid`, D08.10) to exercise PoC-prepared
+    // permanently unported Go built-in (`nextval`, X) to exercise PoC-prepared
     // plan-cache warnings.
-    block_on(r.prepare(&mut p, 1, "SELECT DATABASE(), json_schema_valid()")).unwrap();
+    block_on(r.prepare(&mut p, 1, "SELECT DATABASE(), `nextval`()")).unwrap();
     assert_eq!(
         r.owner(1),
         Some(&Owner::Poc(Reason::Ast("function not ported")))
@@ -3704,7 +3703,7 @@ fn poc_prepare_takes_the_plan_cache_decision() {
     assert_eq!(r.last.engine, Engine::Poc);
     // Cacheable (no InfoSchema here: the table checks are left out). A 0-arg unported function
     // stays gated by ast_precheck and is lowered by the PoC as cacheable.
-    block_on(r.prepare(&mut p, 2, "SELECT json_schema_valid() FROM t")).unwrap();
+    block_on(r.prepare(&mut p, 2, "SELECT `nextval`() FROM t")).unwrap();
     assert_eq!(
         p.cacheability[&2],
         crate::plan_cache::PrepareCacheability::default()
@@ -3723,7 +3722,7 @@ fn poc_prepare_uses_the_new_session_variables() {
         .set_system_var("tidb_enable_prepared_plan_cache", "OFF")
         .unwrap();
     // A 0-arg unported function stays gated by ast_precheck and is lowered by the PoC.
-    block_on(r.prepare(&mut p, 1, "SELECT json_schema_valid() FROM t")).unwrap();
+    block_on(r.prepare(&mut p, 1, "SELECT `nextval`() FROM t")).unwrap();
     assert_eq!(p.cacheability[&1].reason, "plan cache is disabled");
 }
 
@@ -3766,7 +3765,7 @@ fn poc_prepare_checks_tables_in_the_new_session_info_schema() {
         .set_domain_info_schema(sbtest_info_schema());
     // A 0-arg unported function stays gated by ast_precheck and is lowered by the PoC while
     // still exercising the InfoSchema table check on test.sbtest1.
-    block_on(r.prepare(&mut p, 1, "SELECT json_schema_valid() FROM test.sbtest1")).unwrap();
+    block_on(r.prepare(&mut p, 1, "SELECT `nextval`() FROM test.sbtest1")).unwrap();
     assert_eq!(
         r.owner(1),
         Some(&Owner::Poc(Reason::Ast("function not ported")))
@@ -3791,7 +3790,7 @@ fn router_error_clears_the_poc_warnings() {
     assert_eq!(s.last.engine, Engine::Poc);
     // A statement the PoC answered: the PoC cleared its own list, the router does not.
     // A 0-arg unported function stays gated by ast_precheck and is lowered by the PoC.
-    block_on(s.prepare(&mut p, 2, "SELECT json_schema_valid() FROM t")).unwrap();
+    block_on(s.prepare(&mut p, 2, "SELECT `nextval`() FROM t")).unwrap();
     block_on(s.execute(&mut p, 2, vec![])).unwrap();
     assert_eq!(p.warnings_cleared, 1);
 }
@@ -4553,7 +4552,7 @@ fn parse_error_preserves_last_stmt_and_appends_error() {
 
     // 4. After a PoC SELECT statement (affected_rows == -1, e.g. unported function), parse error
     // preserves -1 across to NewSession. (`ROW_COUNT()` is now ported in D08.9 MISC5a.)
-    let _ = block_on(r.query(&mut p, "SELECT json_schema_valid()")).unwrap();
+    let _ = block_on(r.query(&mut p, "SELECT `nextval`()")).unwrap();
     assert_eq!(r.last.engine, Engine::Poc);
     assert_eq!(r.last.affected_rows, -1);
     let _ = block_on(r.query(&mut p, "SELEKT 4")).unwrap_err();
@@ -5419,7 +5418,7 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
             .block_on(r.prepare(&mut p, 13, "SELECT c FROM sbtest1 WHERE id = ?"))
             .unwrap();
         let poc_only_info = rt
-            .block_on(r.prepare(&mut p, 14, "SELECT json_schema_valid() FROM sbtest1"))
+            .block_on(r.prepare(&mut p, 14, "SELECT `nextval`() FROM sbtest1"))
             .unwrap();
         assert!(begin_info.columns.is_empty());
         assert!(commit_info.columns.is_empty());
@@ -8729,37 +8728,22 @@ fn nested_unported_function_1235_names_inner_function() {
     for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
         // 1. Nested unported functions in COM_QUERY (buffered) across SELECT / EXPLAIN / SET / SHOW.
         let cases = [
+            ("SELECT coercibility(nextval(seq))", "function nextval"),
+            ("SELECT coercibility(NEXTVAL(seq))", "function nextval"),
+            ("SELECT collation(nextval(seq))", "function nextval"),
             (
-                "SELECT coercibility(json_schema_valid('{}', '{}'))",
-                "function json_schema_valid",
+                "SELECT coercibility(lower(nextval(seq)))",
+                "function nextval",
             ),
+            ("SELECT coercibility(1 + nextval(seq))", "function nextval"),
             (
-                "SELECT coercibility(JSON_SCHEMA_VALID('{}', '{}'))",
-                "function json_schema_valid",
+                "EXPLAIN SELECT coercibility(nextval(seq))",
+                "function nextval",
             ),
+            ("SET @v = coercibility(nextval(seq))", "function nextval"),
             (
-                "SELECT collation(json_schema_valid('{}', '{}'))",
-                "function json_schema_valid",
-            ),
-            (
-                "SELECT coercibility(lower(json_schema_valid('{}', '{}')))",
-                "function json_schema_valid",
-            ),
-            (
-                "SELECT coercibility(1 + json_schema_valid('{}', '{}'))",
-                "function json_schema_valid",
-            ),
-            (
-                "EXPLAIN SELECT coercibility(json_schema_valid('{}', '{}'))",
-                "function json_schema_valid",
-            ),
-            (
-                "SET @v = coercibility(json_schema_valid('{}', '{}'))",
-                "function json_schema_valid",
-            ),
-            (
-                "SHOW TABLES WHERE coercibility(json_schema_valid('{}', '{}')) = 1",
-                "function json_schema_valid",
+                "SHOW TABLES WHERE coercibility(nextval(seq)) = 1",
+                "function nextval",
             ),
         ];
         for (sql, expected_what) in cases {
@@ -8794,7 +8778,7 @@ fn nested_unported_function_1235_names_inner_function() {
             let mut p = poc();
             p.values.current_db = Some("test".into());
             let mut r = real(mode, &p);
-            let sql = "SELECT coercibility(json_schema_valid('{}', '{}'))";
+            let sql = "SELECT coercibility(nextval(seq))";
             let stmt = parse(sql);
             let qstmt = tidb_server::driver::QueryStmt {
                 node: Box::new(stmt),
@@ -8814,8 +8798,7 @@ fn nested_unported_function_1235_names_inner_function() {
             };
             assert_eq!(err.code, 1235, "{mode:?}: {err:?}");
             assert_eq!(
-                err.message,
-                "This version of TiDB doesn't yet support 'function json_schema_valid'",
+                err.message, "This version of TiDB doesn't yet support 'function nextval'",
                 "{mode:?}: streaming path"
             );
             assert_eq!(r.new_stack().executed_stmts(), 0);
@@ -8844,19 +8827,18 @@ fn nested_unported_function_1235_names_inner_function() {
                 "this expression in a SELECT without FROM",
             ));
             let err = rt
-                .block_on(r.query(&mut p, "SELECT json_schema_valid()"))
+                .block_on(r.query(&mut p, "SELECT `nextval`()"))
                 .unwrap_err();
             assert_eq!(err.code, 1235);
             assert_eq!(
-                err.message,
-                "This version of TiDB doesn't yet support 'function json_schema_valid'",
+                err.message, "This version of TiDB doesn't yet support 'function nextval'",
                 "{mode:?}: PoC 1235 from poc.run"
             );
 
             // Non-1235 error from PoC is preserved untouched.
             p.select_err = Some(SqlError::new(1146, "Table 'test.t' doesn't exist"));
             let err = rt
-                .block_on(r.query(&mut p, "SELECT json_schema_valid() FROM t"))
+                .block_on(r.query(&mut p, "SELECT `nextval`() FROM t"))
                 .unwrap_err();
             assert_eq!(err.code, 1146);
             assert_eq!(err.message, "Table 'test.t' doesn't exist");
@@ -8866,7 +8848,7 @@ fn nested_unported_function_1235_names_inner_function() {
                 .gen_with_stack_by_args(vec![tidb_base::gofmt::Arg::from("go-ported feature")]);
             p.select_err = Some(sql_error(&go_1235));
             let err = rt
-                .block_on(r.query(&mut p, "SELECT json_schema_valid()"))
+                .block_on(r.query(&mut p, "SELECT `nextval`()"))
                 .unwrap_err();
             assert_eq!(err.code, 1235);
             assert_eq!(
@@ -8898,22 +8880,17 @@ fn nested_unported_function_1235_names_inner_function() {
             let mut r = real(mode, &p);
 
             let err = rt
-                .block_on(r.prepare(
-                    &mut p,
-                    1,
-                    "SELECT coercibility(json_schema_valid('{}', '{}'))",
-                ))
+                .block_on(r.prepare(&mut p, 1, "SELECT coercibility(nextval(seq))"))
                 .unwrap_err();
             assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_PREPARE");
             assert_eq!(
-                err.message,
-                "This version of TiDB doesn't yet support 'function json_schema_valid'",
+                err.message, "This version of TiDB doesn't yet support 'function nextval'",
                 "{mode:?}: COM_STMT_PREPARE"
             );
 
             // 0-arg unported function prepared on PoC succeeds at PREPARE; PoC 1235 at EXECUTE
             // attributes the refusal to the unported function.
-            rt.block_on(r.prepare(&mut p, 2, "SELECT json_schema_valid()"))
+            rt.block_on(r.prepare(&mut p, 2, "SELECT `nextval`()"))
                 .unwrap();
             assert_eq!(
                 r.owner(2),
@@ -8925,29 +8902,24 @@ fn nested_unported_function_1235_names_inner_function() {
             let err = rt.block_on(r.execute(&mut p, 2, vec![])).unwrap_err();
             assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_EXECUTE");
             assert_eq!(
-                err.message,
-                "This version of TiDB doesn't yet support 'function json_schema_valid'",
+                err.message, "This version of TiDB doesn't yet support 'function nextval'",
                 "{mode:?}: COM_STMT_EXECUTE"
             );
         }
 
-        // 6. Binary COM_STMT_PREPARE for an unported inner function (`json_schema_valid`) and ported SELECT DATABASE().
+        // 6. Binary COM_STMT_PREPARE for an unported inner function (`nextval`) and ported SELECT DATABASE().
         {
             let mut p = poc();
             p.values.current_db = Some("test".into());
             let mut r = real(mode, &p);
 
             let err = rt
-                .block_on(r.prepare(&mut p, 1, "SELECT collation(json_schema_valid('{}', '{}'))"))
+                .block_on(r.prepare(&mut p, 1, "SELECT collation(nextval(seq))"))
                 .unwrap_err();
+            assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_PREPARE nextval");
             assert_eq!(
-                err.code, 1235,
-                "{mode:?}: COM_STMT_PREPARE json_schema_valid"
-            );
-            assert_eq!(
-                err.message,
-                "This version of TiDB doesn't yet support 'function json_schema_valid'",
-                "{mode:?}: COM_STMT_PREPARE json_schema_valid"
+                err.message, "This version of TiDB doesn't yet support 'function nextval'",
+                "{mode:?}: COM_STMT_PREPARE nextval"
             );
 
             // Ported `SELECT DATABASE()` prepares and executes on the new stack cleanly
@@ -8971,7 +8943,7 @@ fn nested_unported_function_1235_names_inner_function() {
             let mut r = Router::new(mode, Box::new(new), &p.values());
 
             // Prepare a PoC-owned 0-arg unported function before BEGIN.
-            rt.block_on(r.prepare(&mut p, 1, "SELECT json_schema_valid()"))
+            rt.block_on(r.prepare(&mut p, 1, "SELECT `nextval`()"))
                 .unwrap();
             assert_eq!(
                 r.owner(1),
@@ -8982,26 +8954,22 @@ fn nested_unported_function_1235_names_inner_function() {
             assert!(r.new_stack().session().vars().in_txn());
 
             let err = rt
-                .block_on(r.query(&mut p, "SELECT coercibility(json_schema_valid('{}', '{}'))"))
+                .block_on(r.query(&mut p, "SELECT coercibility(nextval(seq))"))
                 .unwrap_err();
             assert_eq!(err.code, 1235, "{mode:?}: in_new_txn query");
             assert_eq!(
                 err.message,
-                "This version of TiDB doesn't yet support 'function json_schema_valid inside an active read-only transaction on the new stack'",
+                "This version of TiDB doesn't yet support 'function nextval inside an active read-only transaction on the new stack'",
                 "{mode:?}: in_new_txn query"
             );
 
             let err = rt
-                .block_on(r.prepare(
-                    &mut p,
-                    2,
-                    "SELECT coercibility(json_schema_valid('{}', '{}'))",
-                ))
+                .block_on(r.prepare(&mut p, 2, "SELECT coercibility(nextval(seq))"))
                 .unwrap_err();
             assert_eq!(err.code, 1235, "{mode:?}: in_new_txn prepare");
             assert_eq!(
                 err.message,
-                "This version of TiDB doesn't yet support 'function json_schema_valid inside an active read-only transaction on the new stack'",
+                "This version of TiDB doesn't yet support 'function nextval inside an active read-only transaction on the new stack'",
                 "{mode:?}: in_new_txn prepare"
             );
 
@@ -9009,7 +8977,7 @@ fn nested_unported_function_1235_names_inner_function() {
             assert_eq!(err.code, 1235, "{mode:?}: in_new_txn execute");
             assert_eq!(
                 err.message,
-                "This version of TiDB doesn't yet support 'function json_schema_valid inside an active read-only transaction on the new stack'",
+                "This version of TiDB doesn't yet support 'function nextval inside an active read-only transaction on the new stack'",
                 "{mode:?}: in_new_txn execute"
             );
             assert!(
@@ -9028,7 +8996,7 @@ fn nested_unported_function_1235_names_inner_function() {
 ///   and schema-qualified calls (`test.database()`) route to the new stack and return Go's exact
 ///   1305 (`FUNCTION <db>.<name> does not exist`) or 1046 (`No database selected`) error instead of
 ///   1235.
-/// - Genuinely unported Go v8.5.8 built-ins (e.g. `json_schema_valid`, `format_bytes`) still route
+/// - Genuinely unported Go v8.5.8 built-ins (e.g. `nextval`, `setval`) still route
 ///   to PoC with `Reason::Ast("function not ported")`, including when nested inside `NULLIF(...)`.
 #[test]
 fn precheck_admits_nullif_and_nonexistent_functions_for_new_stack() {
@@ -9115,26 +9083,22 @@ fn precheck_admits_nullif_and_nonexistent_functions_for_new_stack() {
 
         // 4. Genuinely unported Go v8.5.8 built-ins remain Route::Poc("function not ported"),
         //    including when nested inside NULLIF(...).
-        for sql in [
-            "SELECT json_schema_valid('{}', '{}')",
-            "SELECT nullif(json_schema_valid('{}', '{}'), 1)",
-        ] {
+        for sql in ["SELECT nextval(seq)", "SELECT nullif(nextval(seq), 1)"] {
             assert_eq!(
                 r.route(&parse(sql), &p, false),
                 Route::Poc(Reason::Ast("function not ported")),
                 "{mode:?}: {sql}"
             );
         }
-        // When PoC rejects `SELECT nullif(json_schema_valid('{}', '{}'), 1)` with `'function nullif'`,
-        // `attribute_unported_fn_err` must overwrite it with `'function json_schema_valid'` since
+        // When PoC rejects `SELECT nullif(nextval(seq), 1)` with `'function nullif'`,
+        // `attribute_unported_fn_err` must overwrite it with `'function nextval'` since
         // `nullif` is not an unported Go built-in.
         let err_nested = rt
-            .block_on(r.query(&mut p, "SELECT nullif(json_schema_valid('{}', '{}'), 1)"))
+            .block_on(r.query(&mut p, "SELECT nullif(nextval(seq), 1)"))
             .unwrap_err();
         assert_eq!(err_nested.code, 1235, "{mode:?}: {}", err_nested.message);
         assert_eq!(
-            err_nested.message,
-            "This version of TiDB doesn't yet support 'function json_schema_valid'",
+            err_nested.message, "This version of TiDB doesn't yet support 'function nextval'",
             "{mode:?}: nested unported inside NULLIF"
         );
     }
