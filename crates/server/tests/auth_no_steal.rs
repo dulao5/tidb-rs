@@ -221,9 +221,13 @@ fn no_steal_full_auth_password_hashing_does_not_block_worker() {
         .build()
         .unwrap();
 
-    // Pick a password long enough that 5000 rounds takes ~1s on debug builds without making
-    // the test slow. (2 KB × 5000 rounds blocks a single worker well past the 150ms peer bound.)
+    // Pick a password long enough that 5000 rounds takes several hundred milliseconds without
+    // making the test slow, so the peer connection clearly runs concurrently while hashing is in
+    // flight on both debug and optimized builds.
+    #[cfg(debug_assertions)]
     let long_wrong_pwd = vec![b'x'; 2048];
+    #[cfg(not(debug_assertions))]
+    let long_wrong_pwd = vec![b'x'; 65536];
 
     for (conn_id, user, plugin, valid_pwd) in [
         (10u64, "u_sha2", mysql::AuthCachingSha2Password, "pw_sha2"),
@@ -314,10 +318,21 @@ fn no_steal_full_auth_password_hashing_does_not_block_worker() {
             "{plugin}: long wrong password must error"
         );
 
+        // If password hashing regresses onto the 1-worker no-steal thread, `peer_handshake`
+        // cannot progress until hashing finishes (`peer_done_at >= auth_done_at` and
+        // `peer_elapsed ≈ auth_elapsed - 25ms`). Checking both strict completion ordering and a
+        // bound relative to `auth_elapsed` stays immune to shared-CI scheduling jitter (#1520)
+        // while catching any blocking regression deterministically.
         assert!(
-            peer_elapsed < Duration::from_millis(150),
+            peer_done_at < auth_done_at,
+            "{plugin}: peer connection on 1-worker no-steal runtime did not finish before \
+             long-password auth (peer_elapsed={peer_elapsed:?}, auth_elapsed={auth_elapsed:?})"
+        );
+        let max_peer_elapsed = (auth_elapsed / 2).max(Duration::from_millis(150));
+        assert!(
+            peer_elapsed < max_peer_elapsed,
             "{plugin}: peer connection on 1-worker no-steal runtime stalled for {peer_elapsed:?} \
-             (>= 150ms) while long-password auth took {auth_elapsed:?}"
+             (>= {max_peer_elapsed:?}) while long-password auth took {auth_elapsed:?}"
         );
 
         // 2) Valid password over Unix socket still succeeds with OK.
