@@ -43,13 +43,17 @@ use tidb_infoschema::memtables::{
     TableMemoryUsageOpsHistory, TableMetricSummary, TableMetricSummaryByLabel, TableMetricTables,
     TablePartitions, TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst,
     TableResourceGroups, TableRunawayWatches, TableSchemaPrivileges, TableSchemata, TableSequences,
-    TableSlowQuery, TableStatistics, TableStorageStats, TableTablePrivileges, TableTables,
-    TableTiDBCheckConstraints, TableTiDBHotRegions, TableTiDBHotRegionsHistory, TableTiDBIndexes,
-    TableTiDBServersInfo, TableTiDBTrx, TableTiFlashIndexes, TableTiFlashSegments,
-    TableTiFlashTables, TableTiKVRegionPeers, TableTiKVRegionStatus, TableTiKVStoreStatus,
-    TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+    TableSessionVar, TableSlowQuery, TableStatistics, TableStorageStats, TableTablePrivileges,
+    TableTables, TableTiDBCheckConstraints, TableTiDBHotRegions, TableTiDBHotRegionsHistory,
+    TableTiDBIndexUsage, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx, TableTiFlashIndexes,
+    TableTiFlashSegments, TableTiFlashTables, TableTiKVRegionPeers, TableTiKVRegionStatus,
+    TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
+    TableVariablesInfo, TableViews, get_data_from_session_variables,
+    is_empty_information_schema_table,
 };
-use tidb_kv::diag::{DiagLogMessage, DiagLogStream, DiagSearchLogRequest};
+use tidb_kv::diag::{
+    DiagLogMessage, DiagLogStream, DiagSearchLogRequest, DiagServerInfoItem, DiagStorage,
+};
 use tidb_memory::tracker::new_tracker;
 use tidb_model::{ColumnInfo, TableInfo};
 use tidb_planner::PhysicalPlan;
@@ -359,6 +363,7 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
             | TableCollationCharacterSetApplicability
             | TableProfiling
             | TableVariablesInfo
+            | TableSessionVar
             | TableKeywords
             | TableViews
             | TableSequences
@@ -447,6 +452,10 @@ pub async fn build_mem_table(
         let plan_ctx = sctx.get_plan_ctx();
         let precomputed_rows = if v.table.name.o.as_str() == TableVariablesInfo {
             Some(build_variables_info_rows(sctx.get_session_vars_mut()))
+        } else if v.table.name.o.as_str() == TableSessionVar {
+            Some(get_data_from_session_variables(
+                sctx.get_session_vars_mut(),
+            )?)
         } else if v.table.name.o.as_str() == TableUserAttributes {
             let raw_rows = sctx.fetch_user_attributes().await?;
             let vars = sctx.get_session_vars();
@@ -1204,6 +1213,29 @@ pub async fn build_mem_table(
             v.id() as isize,
             Arc::clone(&v.table),
             retriever,
+        )));
+    }
+
+    if v.db_name.l == tidb_infoschema::metadef::InformationSchemaName.l
+        && v.table.name.o.eq_ignore_ascii_case(TableTiDBIndexUsage)
+    {
+        return Err(tidb_base::blocked::blocked(
+            "X",
+            "information_schema.tidb_index_usage (pkg/statistics/handle/usage/indexusage is permanently X)",
+        ));
+    }
+
+    if v.db_name.l == tidb_infoschema::metadef::InformationSchemaName.l
+        && is_empty_information_schema_table(&v.table.name.o)
+    {
+        let vars = sctx.get_session_vars();
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
+            Retriever::Dummy(DummyRetriever),
         )));
     }
 
@@ -2124,10 +2156,46 @@ async fn collect_pd_status_addrs(
     Ok(addrs)
 }
 
+/// Converts diagnostic `ServerInfoItem` entries into 6-column cluster rows
+/// (`pkg/infoschema/tables.go:2681-2697`).
+// go: pkg/infoschema/tables.go serverInfoItemToRows L1
+fn server_info_item_to_rows(
+    items: Vec<DiagServerInfoItem>,
+    tp: &str,
+    addr: &str,
+) -> Vec<Vec<Datum>> {
+    let mut rows = Vec::with_capacity(items.len());
+    for item in items {
+        for (k, v) in item.pairs {
+            rows.push(vec![
+                new_string_datum(tp),
+                new_string_datum(addr),
+                new_string_datum(item.tp.as_str()),
+                new_string_datum(item.name.as_str()),
+                new_string_datum(k),
+                new_string_datum(v),
+            ]);
+        }
+    }
+    rows
+}
+
+/// Fetches diagnostic server info from one remote node via `DiagStorage::fetch_server_info`
+/// (`pkg/infoschema/tables.go:2699-2729`).
+// go: pkg/infoschema/tables.go getServerInfoByGRPC L2 (delegates gRPC dial/TLS/10s timeout to DiagStorage::fetch_server_info)
+async fn get_server_info_by_grpc(
+    diag: &dyn DiagStorage,
+    address: &str,
+    tp: i32,
+) -> Result<Vec<DiagServerInfoItem>, Error> {
+    diag.fetch_server_info(address, tp, Duration::from_secs(10))
+        .await
+}
+
 /// Fetches hardware/load/system info from each node via `DiagStorage::fetch_server_info`
 /// concurrently, preserving input node order and recording per-node failures as warnings
-/// (`pkg/infoschema/tables.go:2629-2697`).
-// glue: Go infoschema.FetchClusterServerInfoWithoutPrivilegeCheck
+/// (`pkg/infoschema/tables.go:2629-2679`).
+// go: pkg/infoschema/tables.go FetchClusterServerInfoWithoutPrivilegeCheck L2 (uses DiagStorage::fetch_server_info + futures::future::join_all)
 async fn fetch_cluster_server_info_without_privilege_check(
     store: Option<&Arc<dyn tidb_kv::kv::Storage>>,
     servers_info: &[ClusterServerInfo],
@@ -2137,7 +2205,6 @@ async fn fetch_cluster_server_info_without_privilege_check(
     let Some(diag) = store.and_then(|s| s.diag_storage()) else {
         return Ok(Vec::new());
     };
-    let timeout = Duration::from_secs(10);
     let mut futs = Vec::with_capacity(servers_info.len());
     for (idx, srv) in servers_info.iter().enumerate() {
         let remote = if srv.server_type == "tidb" || srv.server_type == "tiproxy" {
@@ -2148,24 +2215,9 @@ async fn fetch_cluster_server_info_without_privilege_check(
         let server_tp = srv.server_type.clone();
         let addr = srv.address.clone();
         futs.push(async move {
-            match diag
-                .fetch_server_info(&remote, server_info_type, timeout)
-                .await
-            {
+            match get_server_info_by_grpc(diag, &remote, server_info_type).await {
                 Ok(items) => {
-                    let mut rows = Vec::new();
-                    for item in items {
-                        for (k, v) in item.pairs {
-                            rows.push(vec![
-                                new_string_datum(server_tp.as_str()),
-                                new_string_datum(addr.as_str()),
-                                new_string_datum(item.tp.as_str()),
-                                new_string_datum(item.name.as_str()),
-                                new_string_datum(k),
-                                new_string_datum(v),
-                            ]);
-                        }
-                    }
+                    let rows = server_info_item_to_rows(items, &server_tp, &addr);
                     (idx, Ok(rows))
                 }
                 Err(err) => (idx, Err(err)),

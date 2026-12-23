@@ -4191,7 +4191,7 @@ impl SessionContext for SessionCore {
         *self.sctx.cached_refresh_expr_ctx.lock() = None;
     }
     /// `infoschema.GetInstanceAddr` (`pkg/infoschema/cluster.go:151-164`).
-    // glue: SessionContext::get_instance_addr implementing infoschema.GetInstanceAddr (explicit override or global InfoSyncer; SEM not ported)
+    // go: pkg/infoschema/cluster.go GetInstanceAddr L2 (SEM fails closed at startup, #1499; supports explicit override or global InfoSyncer)
     fn get_instance_addr(&self) -> Result<String, Error> {
         if let Some(addr) = &self.sctx.instance_addr {
             return Ok(addr.clone());
