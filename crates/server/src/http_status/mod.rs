@@ -7,6 +7,7 @@ pub mod cluster;
 pub mod cors;
 pub mod fence;
 pub mod optimize_trace;
+pub mod pprof_http;
 pub mod settings;
 pub mod upgrade;
 pub mod util;
@@ -27,6 +28,7 @@ use crate::shadow_compare::{
 };
 
 pub use self::optimize_trace::{OptimizeTraceConfig, OptimizeTraceForwardFn};
+pub use self::pprof_http::{HeapProfileOutcome, HeapProfilerFn};
 pub use self::util::{HttpRequest, HttpResponse};
 
 /// Async callback invoked by `POST /labels` to publish updated labels to etcd.
@@ -60,6 +62,8 @@ pub struct HttpStatusContext {
     pub optimize_trace: OptimizeTraceConfig,
     /// Optional handler for the `tidb-rs` `/debug/route` extension.
     pub route_trace: Option<RouteTraceFn>,
+    /// Optional jemalloc heap profiler callback for `GET /debug/pprof/heap` (`D03.2` S4a).
+    pub heap_profiler: Option<HeapProfilerFn>,
     /// Optional `max_procs` override for `/info` (defaults to `std::thread::available_parallelism`).
     pub max_procs_override: Option<usize>,
 }
@@ -172,10 +176,18 @@ async fn dispatch_inner(req: &HttpRequest<'_>, ctx: &HttpStatusContext) -> HttpR
             .await;
     }
 
-    if let Some(raw_name) = path.strip_prefix("/optimize_trace/dump/") {
+    if let Some(raw_name) = path.strip_prefix("/optimize_trace/dump/")
+        && !raw_name.is_empty()
+        && !raw_name.contains('/')
+        && util::percent_decode_path_segment(raw_name).is_none_or(|d| !d.contains('/'))
+    {
         return new_optimize_trace_handler_for_server(ctx)
             .serve_http(raw_name, req)
             .await;
+    }
+
+    if let Some(subpath) = path.strip_prefix("/debug/pprof/") {
+        return pprof_http::handle_pprof(subpath, req, ctx).await;
     }
 
     // 4. Unmatched path -> Go http.NotFound ("404 page not found\n", X-Content-Type-Options: nosniff).
@@ -410,6 +422,7 @@ mod tests {
                 ..Default::default()
             },
             route_trace: None,
+            heap_profiler: None,
             max_procs_override: Some(8),
         }
     }

@@ -70,6 +70,10 @@ tokio-util = "0.7"
 x509-parser = "0.18"
 zstd = "0.13"
 
+[target.'cfg(unix)'.dependencies]
+backtrace = "0.3"
+pprof = { version = "0.15", features = ["prost-codec"] }
+
 [dev-dependencies]
 base64 = "0.22"
 mysql_async = { version = "0.37", default-features = false, features = ["minimal", "ring", "rustls-tls", "tls12"] }

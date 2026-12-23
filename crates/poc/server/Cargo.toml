@@ -11,6 +11,16 @@ publish.workspace = true
 name = "tidb-server"
 path = "src/main.rs"
 
+[features]
+# D03.2 S4a: enable jemalloc heap profiling + symbolization by default on supported Unix targets
+# (disable at build time with --no-default-features or at runtime with _RJEM_MALLOC_CONF=prof:false).
+default = ["heap-prof"]
+heap-prof = [
+    "tikv-jemallocator/profiling",
+    "dep:jemalloc_pprof",
+    "dep:tidb-prof-conf",
+]
+
 [dependencies]
 bytes = { workspace = true }
 clap = { version = "4", features = ["derive"] }
@@ -51,6 +61,7 @@ tidb-runtime = { workspace = true }
 # D01.10 temp storage directory initialization, _dir.lock cleanup, and capacity check.
 tidb-memory = { workspace = true }
 tikv-jemallocator = { workspace = true }
+tidb-prof-conf = { workspace = true, optional = true }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal"] }
 tokio-util = "0.7"
 # Status-port cluster TLS (security.cluster-ssl-ca/cert/key + cluster-verify-cn, #594).
@@ -59,6 +70,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["loggin
 x509-parser = "0.18"
 # Wire TiKV shim redaction hook to tidb_base::errors::redact_log_enabled_load() at startup (D00.3 Batch 4).
 log_wrappers = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+jemalloc_pprof = { version = "0.8", features = ["symbolize"], optional = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
