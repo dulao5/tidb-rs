@@ -5363,7 +5363,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.4.0"
-source = "git+https://github.com/dulao5/client-rust.git?rev=ea22de20cebdc59206d37d4d93c29e6af9dd3de3#ea22de20cebdc59206d37d4d93c29e6af9dd3de3"
+source = "git+https://github.com/dulao5/client-rust.git?rev=c86ca847611582e645c05d91d8be05e822296370#c86ca847611582e645c05d91d8be05e822296370"
 dependencies = [
  "async-recursion",
  "async-trait",
