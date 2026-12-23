@@ -786,7 +786,8 @@ async fn start_server(
         ServerSessionManager::new_standalone(),
         tls,
         Arc::new(AtomicBool::new(true)),
-    );
+    )
+    .unwrap();
     srv.set_allow_ephemeral_port(true);
     srv.init_tidb_listener().unwrap();
     let addr = srv.listen_addr().unwrap();
