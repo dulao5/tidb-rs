@@ -2185,7 +2185,14 @@ fn store_process_info_entry(
             pi.mem_tracker = None;
             pi.disk_tracker = None;
             pi.sql_cpu_usage = None;
-            pi.runtime_stats_coll = None;
+            if command != tidb_base::mysql::ComSleep
+                || !(pi.plan.is_some()
+                    && pi.plan_explain_rows.as_ref().is_some_and(|r| !r.is_empty()))
+            {
+                pi.plan = None;
+                pi.plan_explain_rows = None;
+                pi.runtime_stats_coll = None;
+            }
             pi.sync_exec_details = None;
             pi.in_restricted_sql = false;
             pi.affected_rows = 0;
@@ -2206,6 +2213,23 @@ fn store_process_info_entry(
                 })
                 .and_then(|prev| prev.expensive_txn_log_time.load()),
             );
+            let (plan, plan_explain_rows, runtime_stats_coll) = if command
+                == tidb_base::mysql::ComSleep
+                && let Some(prev) = old
+                && prev.plan.is_some()
+                && prev
+                    .plan_explain_rows
+                    .as_ref()
+                    .is_some_and(|r| !r.is_empty())
+            {
+                (
+                    prev.plan.clone(),
+                    prev.plan_explain_rows.clone(),
+                    prev.runtime_stats_coll.clone(),
+                )
+            } else {
+                (None, None, None)
+            };
             ProcessInfo {
                 id: ctrl.conn_id,
                 user: user.to_owned(),
@@ -2213,6 +2237,8 @@ fn store_process_info_entry(
                 port: port.to_owned(),
                 db: db.to_owned(),
                 command,
+                plan,
+                plan_explain_rows,
                 time,
                 state: state_flags,
                 info: sql.to_owned(),
@@ -2222,6 +2248,7 @@ fn store_process_info_entry(
                 cur_txn_start_ts: txn_start_ts,
                 cur_txn_create_time: txn_create_time,
                 expensive_txn_log_time,
+                runtime_stats_coll,
                 oom_alarm_variables_info: oom_alarm_variables_info.clone(),
                 ..ProcessInfo::default()
             }

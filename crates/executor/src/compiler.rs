@@ -172,6 +172,7 @@ fn stmt_has_subquery(stmt: &ast::Stmt) -> bool {
                 || show.where_.as_ref().is_some_and(expr_has_subquery)
         }
         ast::Stmt::Set(set) => set.variables.iter().any(|v| expr_has_subquery(&v.value)),
+        ast::Stmt::Do(do_stmt) => do_stmt.exprs.iter().any(expr_has_subquery),
         _ => false,
     }
 }

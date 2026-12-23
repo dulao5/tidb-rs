@@ -517,8 +517,11 @@ pub fn lower_statement_bytes(
                 expr_invalid,
             })
         }
-        ast::Stmt::Explain(_) => {
+        ast::Stmt::Explain(_) | ast::Stmt::ExplainFor(_) => {
             return Err(unsupported("EXPLAIN statements (read-only prototype)"));
+        }
+        ast::Stmt::Do(_) => {
+            return Err(unsupported("DO statements (read-only prototype)"));
         }
         ast::Stmt::CreateIndex(_) => {
             return Err(unsupported("CREATE INDEX statements (read-only prototype)"));

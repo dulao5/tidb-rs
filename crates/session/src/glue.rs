@@ -125,7 +125,10 @@ pub fn stmt_kind(node: &ast::Stmt) -> &'static str {
         ast::Stmt::CreateBinding(_) => "CreateBinding",
         ast::Stmt::DropBinding(_) => "DropBinding",
         ast::Stmt::Trace(_) => "Trace",
-        ast::Stmt::Admin(_) | ast::Stmt::SetBinding(_) => "other",
+        ast::Stmt::Admin(_)
+        | ast::Stmt::SetBinding(_)
+        | ast::Stmt::Do(_)
+        | ast::Stmt::ExplainFor(_) => "other",
         ast::Stmt::Unported(_) => "other",
     }
 }

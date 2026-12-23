@@ -367,6 +367,17 @@ pub(super) fn execute_precheck(exec: &tidb_parser::ast::ExecuteStmt) -> Result<(
 /// Guards prepared inner statements against retry-unsafe subquery shapes (`@var := ...` inside a
 /// subquery body, or `@@tidb_current_ts` paired with a subquery) and unported `SHOW` / `SET` /
 /// set-operation shapes when executed via text-protocol `EXECUTE`.
+pub(super) fn do_precheck(
+    do_stmt: &tidb_parser::ast::DoStmt,
+    allow_params: bool,
+) -> Result<(), Reject> {
+    let mut v = Walker::new(allow_params);
+    for expr in &do_stmt.exprs {
+        v.step(expr)?;
+    }
+    Ok(())
+}
+
 pub(super) fn check_prepared_inner_stmt(stmt: &Stmt, current_db: &str) -> Result<(), Reject> {
     match stmt {
         Stmt::Select(sel) => ast_precheck(QueryStmt::Select(sel), true),
@@ -374,6 +385,8 @@ pub(super) fn check_prepared_inner_stmt(stmt: &Stmt, current_db: &str) -> Result
         Stmt::Set(set) => set_precheck(set, true),
         Stmt::Show(show) => show_precheck(show, true, current_db),
         Stmt::Admin(admin) => admin_precheck(admin, true),
+        Stmt::Do(do_stmt) => do_precheck(do_stmt, true),
+        Stmt::ExplainFor(_) => Ok(()),
         Stmt::CreateBinding(_) | Stmt::DropBinding(_) | Stmt::SetBinding(_) => {
             Err(Reject::reason(super::Reason::Kind))
         }

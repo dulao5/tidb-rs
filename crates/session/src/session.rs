@@ -3114,9 +3114,9 @@ impl SessionCore {
         );
     }
 
-    /// SetProcessInfo sets the process info of the session (SHOW PROCESSLIST, KILL, the
-    /// expensive query checker).
-    // go: session.SetProcessInfo L2 (omits PlanExplainRows/RunawayChecker fields not yet on ProcessInfo)
+    /// SetProcessInfo sets the process info of the session (SHOW PROCESSLIST, KILL,
+    /// `EXPLAIN FOR CONNECTION`, and the expensive query checker).
+    // go: session.SetProcessInfo L2 (omits RunawayChecker field not yet on ProcessInfo)
     pub fn set_process_info(
         &mut self,
         sql: &str,
@@ -3137,6 +3137,31 @@ impl SessionCore {
                 max_execution_time,
             });
         }
+
+        let plan_for_process: Option<Plan> = self.sctx.current_plan.as_ref().map(|plan| {
+            if let Some(ex) = plan
+                .as_any()
+                .downcast_ref::<tidb_planner::core::common_plans::Explain>()
+                && ex.analyze
+                && let Some(tp) = &ex.target_plan
+            {
+                Arc::clone(tp)
+            } else {
+                Arc::clone(plan)
+            }
+        });
+        let plan_explain_rows: Option<Arc<Vec<Vec<String>>>> =
+            plan_for_process.as_ref().map(|plan| {
+                let expr_ctx = self.sctx.expr_ctx() as tidb_sessionctx::exprctx::ExprContextRef;
+                let plan_ctx = tidb_planner::planctx::PlanCtx::new(&mut self.sctx.vars, expr_ctx);
+                Arc::new(tidb_planner::core::common_plans::get_explain_rows_for_plan(
+                    &plan_ctx,
+                    Some(Arc::clone(plan)),
+                ))
+            });
+        let plan_any: Option<Arc<dyn std::any::Any + Send + Sync>> = plan_for_process
+            .as_ref()
+            .map(|plan| Arc::new(Arc::clone(plan)) as Arc<dyn std::any::Any + Send + Sync>);
 
         let vars = &self.sctx.vars;
         let sc = vars.stmt_ctx();
@@ -3230,9 +3255,24 @@ impl SessionCore {
                 {
                     pi.sql_cpu_usage = Some(Arc::clone(&vars.sql_cpu_usages));
                 }
-                match (&mut pi.runtime_stats_coll, &sc.runtime_stats_coll) {
-                    (Some(cur), Some(next)) if Arc::ptr_eq(cur, next) => {}
-                    (dst, src) => *dst = src.clone(),
+                // Store the last valid plan when `plan_any` is None so `EXPLAIN FOR CONNECTION`
+                // can inspect the last completed query's plan and runtime stats (Go session.go:1465).
+                if let Some(p_any) = plan_any.as_ref() {
+                    pi.plan = Some(Arc::clone(p_any));
+                    pi.plan_explain_rows = plan_explain_rows.clone();
+                    match (&mut pi.runtime_stats_coll, &sc.runtime_stats_coll) {
+                        (Some(cur), Some(next)) if Arc::ptr_eq(cur, next) => {}
+                        (dst, src) => *dst = src.clone(),
+                    }
+                } else if !(pi.plan.is_some()
+                    && pi.plan_explain_rows.as_ref().is_some_and(|r| !r.is_empty()))
+                {
+                    pi.plan = None;
+                    pi.plan_explain_rows = None;
+                    match (&mut pi.runtime_stats_coll, &sc.runtime_stats_coll) {
+                        (Some(cur), Some(next)) if Arc::ptr_eq(cur, next) => {}
+                        (dst, src) => *dst = src.clone(),
+                    }
                 }
                 if !pi
                     .sync_exec_details
@@ -3271,6 +3311,27 @@ impl SessionCore {
                 } else {
                     old_pi.map(|old| old.port.clone()).unwrap_or_default()
                 };
+                let (plan, explain_rows, runtime_stats_coll) = if plan_any.is_some() {
+                    (
+                        plan_any.clone(),
+                        plan_explain_rows.clone(),
+                        sc.runtime_stats_coll.clone(),
+                    )
+                } else if let Some(old) = old_pi
+                    && old.plan.is_some()
+                    && old
+                        .plan_explain_rows
+                        .as_ref()
+                        .is_some_and(|r| !r.is_empty())
+                {
+                    (
+                        old.plan.clone(),
+                        old.plan_explain_rows.clone(),
+                        old.runtime_stats_coll.clone(),
+                    )
+                } else {
+                    (None, None, sc.runtime_stats_coll.clone())
+                };
                 let mut stats_info = String::new();
                 write_stats_info_into(current_plan, &mut stats_info);
                 ProcessInfo {
@@ -3280,6 +3341,8 @@ impl SessionCore {
                     port,
                     db: vars.current_db.clone(),
                     command,
+                    plan,
+                    plan_explain_rows: explain_rows,
                     time,
                     state,
                     info: sql.to_owned(),
@@ -3307,7 +3370,7 @@ impl SessionCore {
                     mem_tracker: Some(Arc::clone(&vars.mem_root)),
                     disk_tracker: Some(Arc::clone(&vars.disk_root)),
                     sql_cpu_usage,
-                    runtime_stats_coll: sc.runtime_stats_coll.clone(),
+                    runtime_stats_coll,
                     sync_exec_details: Some(Arc::clone(&sc.sync_exec_details)),
                     in_restricted_sql: sc.in_restricted_sql,
                     affected_rows,
@@ -7384,7 +7447,7 @@ impl Session {
     /// mirroring Go `fetchRecordFromClusterStmtSummary` + `GetBindableStmtFromCluster`), caching
     /// the resolved [`tidb_sessionctx::session_binding::HistoryBindableStmt`]s on `SessionState`
     /// for synchronous consumption by `PlanBuilder::build_create_bind_plan_from_plan_digest`.
-    // glue: D13.2 S6 async cluster_statements_summary prefetcher for CREATE BINDING FROM HISTORY
+    // go: pkg/planner/core/planbuilder.go fetchRecordFromClusterStmtSummary L2 (async prefetch in Session before synchronous planning; queries cluster_statements_summary union distinct cluster_statements_summary_history)
     async fn prefetch_create_binding_from_history(
         &mut self,
         stmt: &ast::Stmt,
@@ -8037,6 +8100,7 @@ pub(crate) fn validate_statement_read_only_in_staleness(
         }
         ast::Stmt::Explain(_)
         | ast::Stmt::Show(_)
+        | ast::Stmt::Do(_)
         | ast::Stmt::SetOpr(_)
         | ast::Stmt::Execute(_) => {
             if !tidb_planner::optimize::is_read_only(stmt_node, vars)? {
@@ -8046,8 +8110,6 @@ pub(crate) fn validate_statement_read_only_in_staleness(
         }
         ast::Stmt::Unported(n) => match n.kind.split('#').next().unwrap_or("") {
             "SplitRegionStmt" => return Ok(()),
-            // ast.IsReadOnly(*ast.DoStmt) is true.
-            "DoStmt" => return Ok(()),
             // covered DeleteStmt/InsertStmt/UpdateStmt/CallStmt/LoadDataStmt: the other
             // ast.DMLNode statements.
             "InsertIntoStmt"
