@@ -505,12 +505,15 @@ impl CopTask {
     ///   `needExtraProj = true`, while any later conversion of a sibling task sharing the same scan
     ///   sees the already-expanded columns and adds no extra `PhysicalProjection`.
     /// - Rust emulates that shared-pointer aliasing via `PhysicalTableScan::virtual_cols_expanded`
-    ///   (`AtomicBool`): every conversion expands its copy-on-write leaf scan (and refreshes any
-    ///   pushed-down `PhysicalLimit` ancestor schema per `task.go:649-650`) so the reader can
-    ///   evaluate the virtual columns, while only the first conversion (`!already_expanded`) sets
+    ///   (`Arc<AtomicBool>`): structural copy-on-write (`make_mut_plan` / `Clone`) shares the same
+    ///   `Arc<AtomicBool>` even if a candidate mutates the scan (e.g. `set_stats` in `task.rs:1394`)
+    ///   before the first conversion, while deep `clone_plan()` detaches a fresh flag. Every
+    ///   conversion expands its copy-on-write leaf scan (and refreshes any pushed-down
+    ///   `PhysicalLimit` ancestor schema per `task.go:649-650`) so the reader can evaluate the
+    ///   virtual columns, while only the first conversion (`!already_expanded`) sets
     ///   `need_extra_proj = true` and `origin_schema = Some(prev_schema)` (D10.1 spec §5 item 1).
     /// - A join in the table plan (`PhysicalHashJoin`, TiFlash MPP) remains a boundary stub.
-    // go: CopTask.convertToRootTaskImpl L2 (TiFlash PhysicalHashJoin in table_plan is a boundary stub; Go's in-place task_base.go:355-374 shared-scan ExpandVirtualColumn aliasing is emulated via copy-on-write plus PhysicalTableScan.virtual_cols_expanded AtomicBool)
+    // go: CopTask.convertToRootTaskImpl L2 (TiFlash PhysicalHashJoin in table_plan is a boundary stub; Go's in-place task_base.go:355-374 shared-scan ExpandVirtualColumn aliasing is emulated via copy-on-write plus PhysicalTableScan.virtual_cols_expanded Arc<AtomicBool>)
     pub fn convert_to_root_task_impl(&mut self, ctx: &PlanCtx<'_>) -> Result<RootTask, Error> {
         // copTasks are run in parallel, to make the estimated cost closer to execution time, we amortize
         // the cost to cop iterator workers. According to `CopClient::Send`, the concurrency

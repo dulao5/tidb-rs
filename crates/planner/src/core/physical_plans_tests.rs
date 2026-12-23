@@ -3050,4 +3050,52 @@ fn d101_s1_small_helpers_and_cop_task_cow_virtual_expansion() {
         .expect("PhysicalTableScan leaf");
     assert_eq!(leaf2.columns.len(), 2);
     assert_eq!(leaf2.schema().len(), 2);
+
+    // 6. Pre-conversion structural copy-on-write (`make_mut_plan`, e.g. `set_stats` in
+    //    `task.rs:1394`) still shares the `Arc<AtomicBool>` with the original `CopTask`, whereas
+    //    an explicit deep `clone_plan()` detaches an independent `Arc<AtomicBool>`.
+    let mut ts_cow = PhysicalTableScan {
+        table: Arc::new(TableInfo {
+            id: 2,
+            columns: Some(table_cols.clone()),
+            ..Default::default()
+        }),
+        columns: tidb_model::ColInfos::from(vec![Arc::clone(&table_cols[1])]),
+        ..Default::default()
+    }
+    .init(&ctx, 0);
+    ts_cow.set_schema(new_schema(vec![Arc::clone(&v_col)]));
+    ts_cow.set_stats(stats(20.0));
+    let ts_cow_ref: PhysicalPlanRef = Arc::new(ts_cow);
+    let ts_deep = ts_cow_ref.clone_plan().unwrap();
+
+    // Mutate copy 1 via `make_mut_plan` BEFORE any conversion (as `task.rs:1394` does).
+    let mut ts_copy1 = Arc::clone(&ts_cow_ref);
+    crate::make_mut_plan(&mut ts_copy1).set_stats(stats(5.0));
+    assert!(!Arc::ptr_eq(&ts_copy1, &ts_cow_ref));
+
+    let cop_a = CopTask {
+        table_plan: Some(ts_copy1),
+        index_plan_finished: true,
+        ..Default::default()
+    };
+    let cop_b = CopTask {
+        table_plan: Some(Arc::clone(&ts_cow_ref)),
+        index_plan_finished: true,
+        ..Default::default()
+    };
+    let cop_deep = CopTask {
+        table_plan: Some(ts_deep),
+        index_plan_finished: true,
+        ..Default::default()
+    };
+
+    // First conversion on `cop_a` adds Projection; second conversion on `cop_b` sees the shared
+    // `Arc<AtomicBool>` and skips duplicate Projection; deep clone `cop_deep` is independent.
+    let ra = cop_a.convert_to_root_task(&ctx).unwrap();
+    let rb = cop_b.convert_to_root_task(&ctx).unwrap();
+    let rd = cop_deep.convert_to_root_task(&ctx).unwrap();
+    assert_eq!(ra.plan().unwrap().kind(), PhysicalKind::Projection);
+    assert_eq!(rb.plan().unwrap().kind(), PhysicalKind::TableReader);
+    assert_eq!(rd.plan().unwrap().kind(), PhysicalKind::Projection);
 }
