@@ -2276,6 +2276,7 @@ pub(crate) static PORTED: &[&SigDesc] = &[
     &tidb_expression::builtin_json::builtinJSONRemoveSig,
     &tidb_expression::builtin_json::builtinJSONArrayAppendSig,
     &tidb_expression::builtin_json::builtinJSONArrayInsertSig,
+    &tidb_expression::builtin_json::builtinJSONSchemaValidSig,
     &tidb_expression::builtin_like::builtinLikeSig,
     &tidb_expression::builtin_math::builtinCeilIntToDecSig,
     &tidb_expression::builtin_math::builtinCeilIntToIntSig,

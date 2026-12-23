@@ -36,12 +36,57 @@ fn to_tidb_err(e: tikv_client::Error) -> Error {
 }
 
 /// Formats a TiDB coprocessor connection or non-timeout RPC error in client-go's
-/// `ErrConn.Error()` form (`[%s](%d) %s`, `internal/client/client.go:137`), appending the
-/// deduplicated `std::error::Error::source` chain so `handle_tidb_send_req_err` reports the
-/// failing node address and root cause (for example, `connection refused`) rather than bare
-/// `gRPC error: transport error`.
-// glue: client-go internal/client.ErrConn.Error formatting for EndpointType::TiDB errors
-fn format_tidb_conn_err(addr: &str, err: &dyn std::error::Error) -> Error {
+/// `ErrConn.Error()` form (`[%s](%d) %s`, `internal/client/client.go:137`), reusing the
+/// Diagnostics Go grpc-go text helpers (`crate::diag::go_grpc_connect_error_text_resolved` and
+/// `crate::diag::go_grpc_status_error_text_resolved`) so `INFORMATION_SCHEMA.CLUSTER_PROCESSLIST`
+/// and other `EndpointType::TiDB` fan-out memtables match Go TiDB v8.5.8 warning text (`#1513`).
+// glue: client-go internal/client.ErrConn.Error formatting for EndpointType::TiDB errors (#1513)
+fn format_tidb_conn_err(
+    addr: &str,
+    err: &(dyn std::error::Error + 'static),
+) -> impl Future<Output = Error> + Send + 'static {
+    enum Detail {
+        Ready(String),
+        Pending(std::pin::Pin<Box<dyn Future<Output = String> + Send + 'static>>),
+    }
+    let detail = if let Some(tikv_err) = err.downcast_ref::<tikv_client::Error>() {
+        match tikv_err {
+            tikv_client::Error::Grpc(transport_err) => Detail::Pending(Box::pin(
+                crate::diag::go_grpc_connect_error_text_resolved(addr, transport_err),
+            )),
+            tikv_client::Error::Io(io_err) => Detail::Pending(Box::pin(
+                crate::diag::go_grpc_connect_error_text_resolved(addr, io_err),
+            )),
+            tikv_client::Error::GrpcAPI(status) => Detail::Pending(Box::pin(
+                crate::diag::go_grpc_status_error_text_resolved(Some(addr), status),
+            )),
+            other => Detail::Ready(format_error_chain(other)),
+        }
+    } else if let Some(status) = err.downcast_ref::<tonic::Status>() {
+        Detail::Pending(Box::pin(crate::diag::go_grpc_status_error_text_resolved(
+            Some(addr),
+            status,
+        )))
+    } else if let Some(transport_err) = err.downcast_ref::<tonic::transport::Error>() {
+        Detail::Pending(Box::pin(crate::diag::go_grpc_connect_error_text_resolved(
+            addr,
+            transport_err,
+        )))
+    } else {
+        Detail::Ready(format_error_chain(err))
+    };
+    let addr = addr.to_owned();
+    async move {
+        let detail = match detail {
+            Detail::Ready(s) => s,
+            Detail::Pending(f) => f.await,
+        };
+        Error::plain(format!("[{addr}](1) {detail}"))
+    }
+}
+
+// glue: deduplicated std::error::Error::source() fallback for non-gRPC TiDB copr errors
+fn format_error_chain(err: &dyn std::error::Error) -> String {
     let mut detail = err.to_string();
     let mut cur = err.source();
     while let Some(src) = cur {
@@ -52,7 +97,7 @@ fn format_tidb_conn_err(addr: &str, err: &dyn std::error::Error) -> Error {
         }
         cur = src.source();
     }
-    Error::plain(format!("[{addr}](1) {detail}"))
+    detail
 }
 
 // glue: RegionVerID conversion between the copr boundary and client-rust
@@ -175,24 +220,35 @@ pub struct ClientRustStore {
     cache_sender: CopSender,
     /// Shared GC safe point cache checked before returning coprocessor responses.
     safe_point: Arc<SafePointCache>,
-    /// Per-address gRPC channel cache shared across `kv.TiDB` coprocessor and `Diagnostics`
-    /// RPCs so repeated cluster queries reuse HTTP/2 connections instead of redialing per call.
-    grpc_channels: Arc<tokio::sync::RwLock<HashMap<String, tonic::transport::Channel>>>,
+    /// Per-(address, connect_timeout) gRPC channel cache shared across `kv.TiDB` coprocessor
+    /// (5 s connect timeout matching client-go `dialTimeout`) and `Diagnostics` RPCs (20 s
+    /// default connect timeout matching Go `grpc-go` `minConnectTimeout`) so repeated cluster
+    /// queries reuse HTTP/2 connections without mixing different baked-in connect timeouts.
+    grpc_channels: Arc<tokio::sync::RwLock<HashMap<(String, Duration), tonic::transport::Channel>>>,
 }
 
-/// Looks up or dials a cached tonic gRPC channel for `addr`.
-// glue: per-addr tonic Channel cache over client-rust DiagClient::connect_grpc
+/// gRPC connect timeout for coprocessor RPCs (`EndpointType::TiDB`), matching Go `client-go`
+/// `dialTimeout = 5 * time.Second`.
+const COPR_GRPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Looks up or dials a cached tonic gRPC channel for `(addr, connect_timeout)`.
+// glue: per-(addr, timeout) tonic Channel cache over client-rust DiagClient::connect_grpc_with_timeout
 async fn connect_grpc_cached_inner(
     diag: &DiagClient,
-    cache: &tokio::sync::RwLock<HashMap<String, tonic::transport::Channel>>,
+    cache: &tokio::sync::RwLock<HashMap<(String, Duration), tonic::transport::Channel>>,
     addr: &str,
+    connect_timeout: Duration,
 ) -> Result<tonic::transport::Channel, Box<tikv_client::Error>> {
-    if let Some(ch) = cache.read().await.get(addr).cloned() {
+    let key = (addr.to_owned(), connect_timeout);
+    if let Some(ch) = cache.read().await.get(&key).cloned() {
         return Ok(ch);
     }
-    let ch = diag.connect_grpc(addr).await.map_err(Box::new)?;
+    let ch = diag
+        .connect_grpc_with_timeout(addr, connect_timeout)
+        .await
+        .map_err(Box::new)?;
     let mut guard = cache.write().await;
-    Ok(guard.entry(addr.to_owned()).or_insert(ch).clone())
+    Ok(guard.entry(key).or_insert(ch).clone())
 }
 
 impl ClientRustStore {
@@ -225,20 +281,31 @@ impl ClientRustStore {
         })
     }
 
-    /// Returns a cached tonic gRPC channel to `addr`, dialing via [`DiagClient::connect_grpc`]
-    /// on first use.
-    // glue: per-addr gRPC channel cache for Diagnostics / TiDB coprocessor RPCs
+    /// Returns a cached tonic gRPC channel to `addr` for Diagnostics RPCs, dialing with
+    /// [`tikv_client::DEFAULT_GRPC_CONNECT_TIMEOUT`] (20 s, matching Go `grpc-go`
+    /// `minConnectTimeout`) on first use.
+    // glue: per-addr gRPC channel cache for Diagnostics RPCs (20s connect timeout)
     pub(crate) async fn connect_grpc_cached(
         &self,
         addr: &str,
     ) -> Result<tonic::transport::Channel, Box<tikv_client::Error>> {
-        connect_grpc_cached_inner(&self.client.diag_client(), &self.grpc_channels, addr).await
+        connect_grpc_cached_inner(
+            &self.client.diag_client(),
+            &self.grpc_channels,
+            addr,
+            tikv_client::DEFAULT_GRPC_CONNECT_TIMEOUT,
+        )
+        .await
     }
 
-    /// Evicts a cached gRPC channel (e.g. after a transport error so the next call redials).
-    // glue: evicts broken channel from per-addr gRPC channel cache
+    /// Evicts a cached Diagnostics gRPC channel (e.g. after a transport error so the next call
+    /// redials).
+    // glue: evicts broken channel from per-addr Diagnostics gRPC channel cache
     pub(crate) async fn evict_grpc_channel(&self, addr: &str) {
-        self.grpc_channels.write().await.remove(addr);
+        self.grpc_channels
+            .write()
+            .await
+            .remove(&(addr.to_owned(), tikv_client::DEFAULT_GRPC_CONNECT_TIMEOUT));
     }
 
     /// client-go `RegionCache.LoadRegionsInKeyRange(bo, startKey, endKey)`: the locations of
@@ -335,7 +402,7 @@ impl TiKVRegionCache for ClientRustStore {
 pub struct ClientRustHelper {
     sender: CopSender,
     diag: DiagClient,
-    grpc_channels: Arc<tokio::sync::RwLock<HashMap<String, tonic::transport::Channel>>>,
+    grpc_channels: Arc<tokio::sync::RwLock<HashMap<(String, Duration), tonic::transport::Channel>>>,
     trace_span: Option<tidb_execdetails::tracing::util::SpanHandle>,
     source_stmt: Option<tikv_client::SourceStmtInfo>,
 }
@@ -390,7 +457,7 @@ impl ClientHelper for ClientRustHelper {
         Ok((r.resp, ctx, addr))
     }
 
-    // glue: ClientHelper.SendReqCtx (EndpointType::TiDB) over client-rust DiagClient::connect_grpc + TikvClient::coprocessor
+    // glue: ClientHelper.SendReqCtx (EndpointType::TiDB) over client-rust DiagClient::connect_grpc_with_timeout(5s) + TikvClient::coprocessor
     async fn send_tidb_cop_req(
         &self,
         bo: &mut ClientRustBackoffer,
@@ -407,9 +474,17 @@ impl ClientHelper for ClientRustHelper {
         let grpc_channels = Arc::clone(&self.grpc_channels);
         let rpc_fut = std::pin::pin!(async move {
             let fut = async {
-                let channel = connect_grpc_cached_inner(&diag, &grpc_channels, &addr)
-                    .await
-                    .map_err(|e| format_tidb_conn_err(&addr, &e))?;
+                let channel = match connect_grpc_cached_inner(
+                    &diag,
+                    &grpc_channels,
+                    &addr,
+                    COPR_GRPC_CONNECT_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(ch) => ch,
+                    Err(e) => return Err(format_tidb_conn_err(&addr, &*e).await),
+                };
                 let mut client = TikvClient::new(channel)
                     .max_decoding_message_size(usize::MAX)
                     .max_encoding_message_size(usize::MAX);
@@ -419,14 +494,20 @@ impl ClientHelper for ClientRustHelper {
                 }
                 match client.coprocessor(tonic_req).await {
                     Ok(resp) => Ok(resp.into_inner()),
-                    Err(status) if status.code() == tonic::Code::DeadlineExceeded => {
+                    Err(status)
+                        if status.code() == tonic::Code::DeadlineExceeded
+                            || crate::diag::is_tonic_timeout_expired(&status) =>
+                    {
                         Err(crate::driver::error::ErrTiKVServerTimeout.fast_gen_by_args(
                             tidb_base::go_args![format!("TiDB server timeout, address is {addr}")],
                         ))
                     }
                     Err(status) => {
-                        grpc_channels.write().await.remove(&addr);
-                        Err(format_tidb_conn_err(&addr, &status))
+                        grpc_channels
+                            .write()
+                            .await
+                            .remove(&(addr.clone(), COPR_GRPC_CONNECT_TIMEOUT));
+                        Err(format_tidb_conn_err(&addr, &status).await)
                     }
                 }
             };
@@ -716,7 +797,7 @@ mod tests {
 
     #[tokio::test]
     async fn format_tidb_conn_err_includes_addr_and_cause_chain() {
-        // Bind and immediately drop a loopback listener so the port refuses TCP connections.
+        // 1. Closed port -> exact Go `[addr](1) rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp <addr>: connect: connection refused"`.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         drop(listener);
@@ -727,28 +808,103 @@ mod tests {
             .await
             .expect_err("connect to closed port must fail");
         let tikv_err = tikv_client::Error::from(transport_err);
-        let formatted = format_tidb_conn_err(&addr, &tikv_err).to_string();
-        let prefix = format!("[{addr}](1) ");
-        assert!(
-            formatted.starts_with(&prefix),
-            "expected client-go ErrConn prefix `{prefix}`, got: {formatted}"
-        );
-        assert!(
-            formatted
-                .to_ascii_lowercase()
-                .contains("connection refused"),
-            "expected root cause (`connection refused`) in formatted error, got: {formatted}"
+        let formatted = format_tidb_conn_err(&addr, &tikv_err).await.to_string();
+        assert_eq!(
+            formatted,
+            format!(
+                "[{addr}](1) rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp {addr}: connect: connection refused\""
+            )
         );
 
-        let status = tonic::Status::unavailable("remote node shutting down");
-        let status_formatted = format_tidb_conn_err(&addr, &status).to_string();
-        assert!(
-            status_formatted.starts_with(&prefix),
-            "expected client-go ErrConn prefix `{prefix}`, got: {status_formatted}"
+        // 1b. Hostname target (`localhost:<port>`) keeps `[localhost:<port>](1)` in client-go's
+        //     outer prefix while printing the resolved IP inside `dial tcp <ip>:<port>: ...`.
+        let port = addr.rsplit_once(':').unwrap().1;
+        let host_addr = format!("localhost:{port}");
+        let host_transport_err =
+            tonic::transport::Endpoint::from_shared(format!("http://{host_addr}"))
+                .unwrap()
+                .connect()
+                .await
+                .expect_err("connect to closed localhost port must fail");
+        let host_tikv_err = tikv_client::Error::from(host_transport_err);
+        let host_formatted = format_tidb_conn_err(&host_addr, &host_tikv_err)
+            .await
+            .to_string();
+        let expected_v4 = format!(
+            "[{host_addr}](1) rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp 127.0.0.1:{port}: connect: connection refused\""
+        );
+        let expected_v6 = format!(
+            "[{host_addr}](1) rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp [::1]:{port}: connect: connection refused\""
         );
         assert!(
-            status_formatted.contains("remote node shutting down"),
-            "expected status message in formatted error, got: {status_formatted}"
+            host_formatted == expected_v4 || host_formatted == expected_v6,
+            "unexpected hostname formatted error: {host_formatted}"
+        );
+
+        // 2. Connect timeout (tonic Endpoint::connect_timeout -> Elapsed "deadline has elapsed") -> Go `dial tcp <addr>: i/o timeout`.
+        struct StalledConnector;
+        impl tonic::codegen::Service<tonic::transport::Uri> for StalledConnector {
+            type Response = hyper_util::rt::TokioIo<tokio::net::TcpStream>;
+            type Error = std::io::Error;
+            type Future =
+                std::pin::Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+            fn poll_ready(
+                &mut self,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _req: tonic::transport::Uri) -> Self::Future {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Err(std::io::Error::other("unreachable"))
+                })
+            }
+        }
+        let timeout_addr = "10.255.255.1:10080";
+        let timeout_err = tonic::transport::Endpoint::from_shared(format!("http://{timeout_addr}"))
+            .unwrap()
+            .connect_timeout(Duration::from_millis(50))
+            .connect_with_connector(StalledConnector)
+            .await
+            .expect_err("stalled connector must hit connect_timeout");
+        let timeout_tikv_err = tikv_client::Error::from(timeout_err);
+        assert_eq!(
+            format_tidb_conn_err(timeout_addr, &timeout_tikv_err)
+                .await
+                .to_string(),
+            format!(
+                "[{timeout_addr}](1) rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp {timeout_addr}: i/o timeout\""
+            )
+        );
+
+        // 3. Unresolvable DNS host -> Go `dial tcp: lookup <host>: no such host`.
+        let dns_addr = "nohost-1483.invalid:10080";
+        let dns_err = tonic::transport::Endpoint::from_shared(format!("http://{dns_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .expect_err("unresolvable host must fail");
+        let dns_tikv_err = tikv_client::Error::from(dns_err);
+        assert_eq!(
+            format_tidb_conn_err(dns_addr, &dns_tikv_err)
+                .await
+                .to_string(),
+            format!(
+                "[{dns_addr}](1) rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp: lookup nohost-1483.invalid: no such host\""
+            )
+        );
+
+        // 4. gRPC status error -> Go `rpc error: code = <Code> desc = <msg>` omitting metadata.
+        let mut status = tonic::Status::unavailable("remote node shutting down");
+        status
+            .metadata_mut()
+            .insert("date", "Wed, 23 Dec 2026 00:00:00 GMT".parse().unwrap());
+        assert_eq!(
+            format_tidb_conn_err(&addr, &status).await.to_string(),
+            format!("[{addr}](1) rpc error: code = Unavailable desc = remote node shutting down")
         );
     }
 

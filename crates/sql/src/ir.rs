@@ -445,6 +445,9 @@ pub fn lower_statement_bytes(
         ast::Stmt::SetSessionStates(_) => {
             return Err(unsupported("SET SESSION_STATES (handled by new stack)"));
         }
+        ast::Stmt::SetResourceGroup(_) => {
+            return Err(unsupported("SET RESOURCE GROUP (handled by new stack)"));
+        }
         ast::Stmt::SetRole(_) => {
             return Err(unsupported("SET ROLE (handled by new stack)"));
         }

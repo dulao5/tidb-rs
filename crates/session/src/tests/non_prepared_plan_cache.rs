@@ -551,17 +551,21 @@ fn non_prep_select_limit_hints_and_for_update() {
         "SET_VAR must also be restored after cache hit"
     );
 
-    // RESOURCE_GROUP hint passes checker (no skip warning) and fails closed at D15.2.
-    let err_rg = exec_sql(
+    // RESOURCE_GROUP hint passes checker (no skip warning) and executes cleanly (D15.2 S1).
+    let r_rg1 = exec_sql(
         &mut s,
-        "SELECT /*+ RESOURCE_GROUP(rg1) */ id FROM sbtest1 WHERE id BETWEEN 1 AND 2",
+        "SELECT /*+ RESOURCE_GROUP(rg1) */ id FROM sbtest1 WHERE id BETWEEN 1 AND 2 ORDER BY id",
     )
-    .unwrap_err();
-    assert_eq!(
-        blocked_by(&err_rg),
-        Some("D15.2"),
-        "RESOURCE_GROUP hint must stay fail-closed at D15.2, got {err_rg}"
-    );
+    .unwrap();
+    assert_eq!(r_rg1, texts(&[&["1"], &["2"]]));
+    assert_eq!(last_plan_from_cache(&mut s), 0);
+    let r_rg2 = exec_sql(
+        &mut s,
+        "SELECT /*+ RESOURCE_GROUP(rg1) */ id FROM sbtest1 WHERE id BETWEEN 3 AND 4 ORDER BY id",
+    )
+    .unwrap();
+    assert_eq!(r_rg2, texts(&[&["3"], &["4"]]));
+    assert_eq!(last_plan_from_cache(&mut s), 1);
 
     // 9. SELECT ... FOR UPDATE: skipped when for_dml = OFF (with skip warning), admitted past
     // the checker and cached in `non_prepared_plan_cache_stmts` under Go's lowercase `for update`

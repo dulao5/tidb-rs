@@ -311,6 +311,18 @@ impl LazyTxn {
         }
     }
 
+    /// Updates `kv.ResourceGroupName` on a currently valid active transaction
+    /// (`kv.SetTxnResourceGroup`, called for `/*+ RESOURCE_GROUP(...) */` hint).
+    // glue: Go kv.SetTxnResourceGroup helper on LazyTxn
+    pub fn set_resource_group_name(&mut self, name: &str) {
+        if let Some(t) = self.transaction.as_mut() {
+            t.set_option(
+                tidb_kv::option::ResourceGroupName,
+                Box::new(name.to_owned()),
+            );
+        }
+    }
+
     // go: LazyTxn.changeToPending L1
     pub fn change_to_pending(&mut self, future: TxnFuture) {
         self.transaction = None;

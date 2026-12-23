@@ -28,8 +28,8 @@ use tidb_model::TableCacheStatusDisable;
 use tidb_observe::plancodec::codec::compress;
 use tidb_observe::tipb_explain::marshal_explain_data;
 use tidb_parser::ast::{
-    self, BeginStmt, CommitStmt, KillStmt, RollbackStmt, SetRoleStmt, SetRoleStmtType,
-    SetSessionStatesStmt, UseStmt,
+    self, BeginStmt, CommitStmt, KillStmt, RollbackStmt, SetResourceGroupStmt, SetRoleStmt,
+    SetRoleStmtType, SetSessionStatesStmt, UseStmt,
 };
 use tidb_sessionctx::exprctx::ExprContextRef;
 use tidb_sessionctx::stmtctx::StatementContext;
@@ -118,6 +118,7 @@ pub struct SimpleSetRoleStmt {
 pub enum SimpleStmt {
     Kill(SimpleKillStmt),
     SetSessionStates(String),
+    SetResourceGroup(tidb_parser::model::CIStr),
     Begin(SimpleBeginStmt),
     Commit(SimpleCommitStmt),
     Rollback(SimpleRollbackStmt),
@@ -282,6 +283,21 @@ impl Simple {
             is_refreshed: false,
             resolve_ctx: None,
         }
+    }
+
+    /// Constructs a [`Simple`] plan from an `ast::SetResourceGroupStmt`.
+    // glue: constructor of plannercore.Simple for SetResourceGroupStmt
+    pub fn from_set_resource_group(
+        ctx: &PlanCtx<'_>,
+        raw: &SetResourceGroupStmt,
+        resolve_ctx: Option<ContextRef>,
+    ) -> Simple {
+        Self::from_stmt(
+            ctx,
+            SimpleStmt::SetResourceGroup(tidb_parser::model::CIStr::new(&raw.name.o)),
+            0,
+            resolve_ctx,
+        )
     }
 }
 

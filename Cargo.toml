@@ -248,10 +248,11 @@ tidb-server = { path = "crates/server" }
 # `locate_key` / `mvcc_get_by_start_ts_in_region` (`client-rust#149`, d23902a6, D03.2 S2a), and
 # non-blocking background PD reconnect with stale-leader/closed-TSO throttle bypass
 # (`client-rust#148`, e5212c4a, tidb-rs#1460; `client-rust#151`, 7049ae14), 20s default
-# `DiagClient::connect_grpc` timeout (`client-rust#152`, 097f6263, tidb-rs#1484), and opt-in
+# `DiagClient::connect_grpc` timeout (`client-rust#152`, 097f6263, tidb-rs#1484), opt-in
 # `Config::with_tikv_dial_timeout` (`DEFAULT_TIKV_DIAL_TIMEOUT = 5s`, `client-rust#153`,
-# ea22de20, tidb-rs#1511).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "ea22de20cebdc59206d37d4d93c29e6af9dd3de3", default-features = false, features = ["client-go-metrics"] }
+# ea22de20, tidb-rs#1511), and Go `net/http` error text parity in `DiagHttpClient`
+# (`client-rust#154`, c86ca847, tidb-rs#1491).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "c86ca847611582e645c05d91d8be05e822296370", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"

@@ -1011,6 +1011,7 @@ impl Stmt {
                 Ok(())
             }
             Stmt::SetSessionStates(s) => s.restore(out),
+            Stmt::SetResourceGroup(s) => s.restore(out),
             Stmt::SetRole(s) => s.restore(out),
             Stmt::Show(s) => s.restore(out),
             Stmt::Prepare(p) => p.restore(out),
@@ -1268,6 +1269,15 @@ impl SetSessionStatesStmt {
     fn restore(&self, out: &mut String) -> R {
         out.push_str("SET SESSION_STATES ");
         string(out, &self.session_states);
+        Ok(())
+    }
+}
+
+impl SetResourceGroupStmt {
+    // go: SetResourceGroupStmt.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("SET RESOURCE GROUP ");
+        name(out, &self.name.o);
         Ok(())
     }
 }
@@ -4161,5 +4171,32 @@ mod raw_restore_tests {
         );
         assert_eq!(params_fmt.len(), 1);
         assert!(parse_bytes(&param_fmt, &opts).is_ok());
+    }
+
+    #[test]
+    fn parse_and_restore_set_resource_group_matches_go() {
+        let out = parse("SET RESOURCE GROUP Rg1", &ParseOptions::default()).unwrap();
+        assert_eq!(out.stmts.len(), 1);
+        match &out.stmts[0] {
+            ast::Stmt::SetResourceGroup(s) => {
+                assert_eq!(s.name.o, "Rg1");
+                assert_eq!(s.name.l(), "rg1");
+            }
+            other => panic!("expected SetResourceGroup, got {other:?}"),
+        }
+        let mut restored = String::new();
+        out.stmts[0].restore(&mut restored).unwrap();
+        assert_eq!(restored, "SET RESOURCE GROUP `Rg1`");
+
+        let out_def = parse("SET RESOURCE GROUP default", &ParseOptions::default()).unwrap();
+        match &out_def.stmts[0] {
+            ast::Stmt::SetResourceGroup(s) => {
+                assert_eq!(s.name.l(), "default");
+            }
+            other => panic!("expected SetResourceGroup, got {other:?}"),
+        }
+        let mut restored_def = String::new();
+        out_def.stmts[0].restore(&mut restored_def).unwrap();
+        assert_eq!(restored_def, "SET RESOURCE GROUP `default`");
     }
 }

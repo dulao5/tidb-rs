@@ -235,6 +235,7 @@ impl SimpleExec {
         match &self.stmt {
             SimpleStmt::Kill(_)
             | SimpleStmt::SetSessionStates(_)
+            | SimpleStmt::SetResourceGroup(_)
             | SimpleStmt::Begin(_)
             | SimpleStmt::Commit(_)
             | SimpleStmt::Rollback(_)
@@ -282,10 +283,35 @@ impl SimpleExec {
             }
             SimpleStmt::Rollback(rollback_stmt) => self.execute_rollback(sctx, &rollback_stmt),
             SimpleStmt::Use(use_stmt) => self.execute_use(sctx, &use_stmt),
+            SimpleStmt::SetResourceGroup(name) => self.execute_set_resource_group_name(sctx, &name),
             SimpleStmt::SetRole(set_role_stmt) => self.execute_set_role(sctx, &set_role_stmt),
         };
         self.done = true;
         res
+    }
+
+    /// `SimpleExec.executeSetResourceGroupName` (`pkg/executor/simple.go:3176`).
+    // go: SimpleExec.executeSetResourceGroupName L1
+    fn execute_set_resource_group_name(
+        &self,
+        sctx: &mut dyn SessionContext,
+        name: &tidb_parser::model::CIStr,
+    ) -> Result<(), Error> {
+        let target = if !name.l.is_empty() {
+            let is = self.is.clone().or_else(|| sctx.get_info_schema());
+            let exists = is
+                .as_ref()
+                .is_some_and(|is| is.base().resource_group_by_name(name).is_some());
+            if !exists {
+                return Err(tidb_infoschema::error::ErrResourceGroupNotExists
+                    .gen_with_stack_by_args(tidb_base::go_args![name.o.clone()]));
+            }
+            name.l.as_str()
+        } else {
+            "default"
+        };
+        sctx.get_session_vars_mut().set_resource_group_name(target);
+        Ok(())
     }
 
     /// `SimpleExec.setRoleRegular` (`pkg/executor/simple.go:464`).
@@ -617,6 +643,7 @@ impl Executor for SimpleExec {
             | SimpleStmt::Commit(_)
             | SimpleStmt::Rollback(_)
             | SimpleStmt::Use(_)
+            | SimpleStmt::SetResourceGroup(_)
             | SimpleStmt::SetRole(_) => {
                 Err(errors::new("SimpleExec statement requires SessionContext"))
             }

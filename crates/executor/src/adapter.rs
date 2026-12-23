@@ -1829,6 +1829,7 @@ impl ExecStmt {
             cpu_usages,
             prepared: self.is_prepared_stmt,
             resource_group_name: stmt_ctx.resource_group_name.clone(),
+            ru_details: None,
             plan_cache_unqualified: stmt_ctx.plan_cache_tracker.plan_cache_unqualified(),
             lazy_info: &lazy,
         };

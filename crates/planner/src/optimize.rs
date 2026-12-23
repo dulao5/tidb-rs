@@ -432,16 +432,46 @@ fn optimize_stmt_with_binding(
 
 /// The deferred function of `Optimize` that runs when it succeeds: the resource group hint
 /// and the `SET_VAR` hints.
-// go-part: Optimize (the deferred resource group / SetVars handling) L2 (the privilege manager of the strict resource control mode is D04.1)
+// go-part: Optimize (the deferred resource group / SetVars handling) L1
 fn optimize_stmt_on_success(ctx: &mut PlanCtx<'_>) -> Result<(), Error> {
-    // Override the resource group if the hint is set.
+    // Override the resource group if the hint is set (`pkg/planner/optimize.go:164-191`).
     if ctx.vars.stmt_ctx().stmt_hints.has_resource_group {
-        // The `EnableResourceControl` static defaults to false and is not yet wired to the
-        // global `tidb_enable_resource_control` sysvar (default ON in Go v8.5.8). Fail closed
-        // at D15.2 whenever the hint is present rather than emitting a false 8250 warning and
-        // executing in the default group.
-        // glue: blocked-by:D15.2 (the resource group of a RESOURCE_GROUP hint: resource control is D15.2)
-        return Err(blocked("D15.2", "the RESOURCE_GROUP hint"));
+        if tidb_sessionctx::variable::tidb_vars::EnableResourceControl
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let mut has_priv = true;
+            // only check dynamic privilege when strict-mode is enabled.
+            if tidb_sessionctx::variable::tidb_vars::EnableResourceControlStrictMode
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && let Some(checker) = ctx.privilege_manager.as_deref()
+            {
+                let active_roles = &ctx.vars.active_roles;
+                let has_rg_admin_priv = checker.request_dynamic_verification(
+                    active_roles,
+                    "RESOURCE_GROUP_ADMIN",
+                    false,
+                );
+                let has_rg_user_priv = checker.request_dynamic_verification(
+                    active_roles,
+                    "RESOURCE_GROUP_USER",
+                    false,
+                );
+                has_priv = has_rg_admin_priv || has_rg_user_priv;
+            }
+            if has_priv {
+                let rg = ctx.vars.stmt_ctx().stmt_hints.resource_group.clone();
+                ctx.vars.stmt_ctx_mut().resource_group_name = rg;
+            } else {
+                let err = tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied
+                    .gen_with_stack_by_args(tidb_base::go_args![
+                        "SUPER or RESOURCE_GROUP_ADMIN or RESOURCE_GROUP_USER"
+                    ]);
+                ctx.vars.stmt_ctx().append_warning(err);
+            }
+        } else {
+            let err = tidb_infoschema::error::ErrResourceGroupSupportDisabled.clone();
+            ctx.vars.stmt_ctx().append_warning(err);
+        }
     }
 
     // Handle SetVars hints for cached plans.
@@ -521,6 +551,9 @@ fn optimize_stmt_body(
     let has_table_hints = !table_hints.is_empty();
     drop(table_hints);
     ctx.vars.stmt_ctx_mut().stmt_hints = origin_stmt_hints.clone_shallow();
+    if ctx.vars.stmt_ctx().stmt_hints.has_resource_group {
+        ctx.refresh_expr_ctx();
+    }
     for warn in warns {
         ctx.vars.stmt_ctx().append_warning(warn);
     }
@@ -675,7 +708,11 @@ fn optimize_stmt_plan(
             &current_db,
             tidb_kv::option::ReplicaReadFollower.0,
         );
+        let had_rg = ctx.vars.stmt_ctx().stmt_hints.has_resource_group;
         ctx.vars.stmt_ctx_mut().stmt_hints = cur_stmt_hints.clone_shallow();
+        if had_rg || ctx.vars.stmt_ctx().stmt_hints.has_resource_group {
+            ctx.refresh_expr_ctx();
+        }
         set_var_hints(ctx);
 
         let opt_res = optimize(ctx, node, is);
@@ -742,7 +779,11 @@ fn optimize_stmt_plan(
     }
 
     // No plan found from the bindings, or the bindings are ignored.
+    let had_rg = ctx.vars.stmt_ctx().stmt_hints.has_resource_group;
     ctx.vars.stmt_ctx_mut().stmt_hints = origin_stmt_hints;
+    if had_rg || ctx.vars.stmt_ctx().stmt_hints.has_resource_group {
+        ctx.refresh_expr_ctx();
+    }
     let (best_plan, names, _) = optimize(ctx, node, is)?;
 
     Ok((OptimizedPlan::Physical(best_plan), names))
@@ -951,6 +992,7 @@ fn build_and_optimize_with_builder<'ast>(
             | Stmt::Commit(_)
             | Stmt::Rollback(_)
             | Stmt::Use(_)
+            | Stmt::SetResourceGroup(_)
             | Stmt::SetRole(_)
     ) {
         reset_for_build(ctx.vars);

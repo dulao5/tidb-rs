@@ -7,7 +7,8 @@
 //! - `EXPLAIN` and `EXPLAIN FORMAT='verbose'` (applied once, no double-matching)
 //! - `SET_VAR` / `MAX_EXECUTION_TIME` / `IGNORE_PLAN_CACHE` inside `bind_sql`
 //! - `PREPARE` / `EXECUTE` plan cache key differentiation and `IGNORE_PLAN_CACHE`
-//! - Invalid binding skipping and clean propagation of boundary blocks (`D15.2`) without leaking `SET_VAR`
+//! - Invalid binding skipping, `RESOURCE_GROUP` binding planning (D15.2), and clean propagation of
+//!   boundary blocks (`D09.17`) without leaking `SET_VAR`
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -861,12 +862,39 @@ fn invalid_binding_is_skipped_and_boundary_block_propagates_without_leaking_set_
         "invalid hint binding must be skipped"
     );
 
-    // 2. Binding with RESOURCE_GROUP + SET_VAR must propagate blocked-by:D15.2 cleanly and
-    //    NOT leak the SET_VAR value into SessionVars.
+    // 2. Binding with RESOURCE_GROUP + SET_VAR now plans cleanly (D15.2 S1), matching Go v8.5.8
+    //    (sets `found_in_binding` and emits warning 8250 for unknown resource group `rg1`).
     let is = MockIS::new();
     let dom_rg = MockBindingsDomain::from_specs(&[(
         "SELECT * FROM `test`.`t1` WHERE `a` = 1",
         "SELECT /*+ SET_VAR(div_precision_increment=9) RESOURCE_GROUP(rg1) */ * FROM `test`.`t1` WHERE `a` = 1",
+        "test",
+    )]);
+    let (_, vars_rg, _) = plan_with_binding(
+        "SELECT * FROM t1 WHERE a = 9",
+        "test",
+        dom_rg as Arc<dyn DomainAccessor>,
+        |_| {},
+    );
+    assert!(
+        vars_rg.found_in_binding,
+        "RESOURCE_GROUP + SET_VAR binding must apply cleanly under D15.2 S1"
+    );
+    assert!(
+        vars_rg
+            .stmt_ctx()
+            .get_warnings()
+            .iter()
+            .any(|w| w.err.code() == 8250),
+        "expected warning 8250 for unknown resource group 'rg1', got {:?}",
+        vars_rg.stmt_ctx().get_warnings()
+    );
+
+    // 3. Binding that hits a boundary block (here cascades planner, D09.17) must propagate the
+    //    block cleanly and NOT leak an earlier `SET_VAR` value into `SessionVars`.
+    let dom_blocked = MockBindingsDomain::from_specs(&[(
+        "SELECT * FROM `test`.`t1` WHERE `a` = 1",
+        "SELECT /*+ SET_VAR(div_precision_increment=9) SET_VAR(tidb_enable_cascades_planner=ON) */ * FROM `test`.`t1` WHERE `a` = 1",
         "test",
     )]);
     let mut vars = make_vars("test");
@@ -877,13 +905,13 @@ fn invalid_binding_is_skipped_and_boundary_block_propagates_without_leaking_set_
         .pop()
         .unwrap();
     let err = {
-        let mut ctx = make_plan_ctx(&mut vars, dom_rg as Arc<dyn DomainAccessor>);
+        let mut ctx = make_plan_ctx(&mut vars, dom_blocked as Arc<dyn DomainAccessor>);
         let mut node = new_node_w(&mut stmt);
         optimize_stmt(&mut ctx, &mut node, &is, None)
             .err()
-            .expect("RESOURCE_GROUP binding must fail closed at D15.2")
+            .expect("cascades binding must fail closed at D09.17")
     };
-    assert_eq!(blocked_by(&err), Some("D15.2"), "unexpected error: {err}");
+    assert_eq!(blocked_by(&err), Some("D09.17"), "unexpected error: {err}");
     assert_eq!(
         vars.div_precision_increment, 4,
         "SET_VAR must be reverted when binding hits a boundary block"
