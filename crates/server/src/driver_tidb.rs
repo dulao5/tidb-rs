@@ -1582,6 +1582,9 @@ impl QueryCtx for TiDBContext {
         };
 
         let mut up = UserPrivileges::new("", "", Arc::clone(&handle));
+        up.is_metric_table = Some(Arc::new(|t: &str| {
+            tidb_infoschema::metrics_schema::is_metric_table(&t.to_ascii_lowercase())
+        }));
         let Some((auth_user, auth_host)) = up.match_identity(&user.username, &user.hostname, true)
         else {
             return Err(
@@ -1640,6 +1643,9 @@ impl QueryCtx for TiDBContext {
             return true;
         };
         let mut up = UserPrivileges::new("", "", Arc::clone(&handle));
+        up.is_metric_table = Some(Arc::new(|t: &str| {
+            tidb_infoschema::metrics_schema::is_metric_table(&t.to_ascii_lowercase())
+        }));
         let auth_user = if user.auth_username.is_empty() {
             user.username.as_str()
         } else {

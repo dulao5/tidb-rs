@@ -69,6 +69,7 @@ pub mod keydecoder;
 pub mod mem_reader;
 pub mod memtable_reader;
 pub mod metrics;
+pub mod metrics_reader;
 pub mod pipelined_window;
 pub mod point_get;
 pub mod prepared;

@@ -19,6 +19,7 @@ use crate::core::memtable_predicate_extractor::MemTablePredicateExtractor;
 use crate::logicalop::{BaseLogicalPlan, LogicalSchemaProducer, new_base_logical_plan};
 use crate::planctx::PlanCtx;
 use crate::util::logicaltrace;
+use crate::util::misc::QueryTimeRange;
 use crate::util::optimizetrace::LogicalOptimizeOp;
 
 /// LogicalMemTable represents a memory table or virtual table
@@ -44,6 +45,8 @@ pub struct LogicalMemTable {
     pub table_info: Arc<TableInfo>,
     /// Columns.
     pub columns: Vec<Arc<ColumnInfo>>,
+    /// QueryTimeRange is used to specify the time range for metrics/inspection summary tables.
+    pub query_time_range: QueryTimeRange,
 }
 
 impl LogicalMemTable {
@@ -63,6 +66,7 @@ impl LogicalMemTable {
             db_name,
             table_info,
             columns,
+            query_time_range: QueryTimeRange::default(),
         }
     }
 }

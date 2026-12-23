@@ -63,14 +63,21 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 parking_lot = "0.12"
 uuid = { version = "1", features = ["v4"] }
-
-[dev-dependencies]
+# Prometheus HTTP/HTTPS v1 client (D12.15).
 bytes = { workspace = true }
 http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
+rustls-pemfile = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
+
+[dev-dependencies]
 hyper = { version = "1", features = ["http2", "server"] }
 hyper-util = { version = "0.1", features = ["http2", "server-auto", "tokio"] }
 prost = "0.13"
 protobuf = { workspace = true }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 tidb-memory = { workspace = true }
 tidb-runtime = { workspace = true }
 tikv-client = { workspace = true }
