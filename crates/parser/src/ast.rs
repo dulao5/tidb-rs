@@ -531,6 +531,7 @@ pub fn get_stmt_label(stmt_node: &Stmt) -> Option<&'static str> {
         Stmt::SetOpr(_)
         | Stmt::SetSessionStates(_)
         | Stmt::SetResourceGroup(_)
+        | Stmt::DropQueryWatch(_)
         | Stmt::SetRole(_)
         | Stmt::Kill(_)
         | Stmt::Admin(_)
@@ -926,6 +927,8 @@ pub enum Stmt {
     SetSessionStates(Box<SetSessionStatesStmt>),
     /// `SetResourceGroupStmt` (`SET RESOURCE GROUP <name>`).
     SetResourceGroup(Box<SetResourceGroupStmt>),
+    /// `DropQueryWatchStmt` (`QUERY WATCH REMOVE <id>`).
+    DropQueryWatch(Box<DropQueryWatchStmt>),
     /// `SetRoleStmt` (`SET ROLE ...`).
     SetRole(Box<SetRoleStmt>),
     Show(Box<ShowStmt>),
@@ -1329,6 +1332,13 @@ pub struct SetSessionStatesStmt {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SetResourceGroupStmt {
     pub name: CIStr,
+}
+
+/// `ast.DropQueryWatchStmt` (`QUERY WATCH REMOVE <id>`).
+// glue: D15.2 Option 1B AST node for node-local QUERY WATCH REMOVE <id>
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DropQueryWatchStmt {
+    pub int_value: i64,
 }
 
 /// `ast.SetRoleStmtType` (`pkg/parser/ast/misc.go:1303`).

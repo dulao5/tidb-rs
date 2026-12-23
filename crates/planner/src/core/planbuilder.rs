@@ -884,6 +884,17 @@ impl<'ast> PlanBuilder<'ast> {
                 }
                 Ok(Simple::from_set_resource_group(ctx, raw, resolve_ctx))
             }
+            Stmt::DropQueryWatch(raw) => {
+                let err = tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied
+                    .gen_with_stack_by_args(tidb_base::go_args!["SUPER or RESOURCE_GROUP_ADMIN"]);
+                crate::core::logical_plan_builder::append_dynamic_visit_info(
+                    &mut self.visit_info,
+                    vec!["RESOURCE_GROUP_ADMIN".to_owned()],
+                    false,
+                    Some(err),
+                );
+                Ok(Simple::from_drop_query_watch(ctx, raw, resolve_ctx))
+            }
             Stmt::SetRole(raw) => Ok(Simple::from_set_role(ctx, raw, resolve_ctx)),
             _ => Err(blocked("X", "unported write/ACL/DDL Simple statement")),
         }

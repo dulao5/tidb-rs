@@ -1035,6 +1035,7 @@ impl KvSnapshot {
             killed,
             kill_cancel,
             exec_details: None,
+            ru_details: None,
         });
         let option = tidb_kv::kv::ClientSendOption::default();
         let mut resp = client.send(&req, Some(&vars), &option);

@@ -1012,6 +1012,7 @@ impl Stmt {
             }
             Stmt::SetSessionStates(s) => s.restore(out),
             Stmt::SetResourceGroup(s) => s.restore(out),
+            Stmt::DropQueryWatch(s) => s.restore(out),
             Stmt::SetRole(s) => s.restore(out),
             Stmt::Show(s) => s.restore(out),
             Stmt::Prepare(p) => p.restore(out),
@@ -1305,6 +1306,15 @@ impl SetResourceGroupStmt {
     fn restore(&self, out: &mut String) -> R {
         out.push_str("SET RESOURCE GROUP ");
         name(out, &self.name.o);
+        Ok(())
+    }
+}
+
+impl DropQueryWatchStmt {
+    // glue: D15.2 Option 1B restore for QUERY WATCH REMOVE <id>
+    fn restore(&self, out: &mut String) -> R {
+        use std::fmt::Write;
+        let _ = write!(out, "QUERY WATCH REMOVE {}", self.int_value);
         Ok(())
     }
 }

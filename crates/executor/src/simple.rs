@@ -236,6 +236,7 @@ impl SimpleExec {
             SimpleStmt::Kill(_)
             | SimpleStmt::SetSessionStates(_)
             | SimpleStmt::SetResourceGroup(_)
+            | SimpleStmt::DropQueryWatch(_)
             | SimpleStmt::Begin(_)
             | SimpleStmt::Commit(_)
             | SimpleStmt::Rollback(_)
@@ -284,6 +285,7 @@ impl SimpleExec {
             SimpleStmt::Rollback(rollback_stmt) => self.execute_rollback(sctx, &rollback_stmt),
             SimpleStmt::Use(use_stmt) => self.execute_use(sctx, &use_stmt),
             SimpleStmt::SetResourceGroup(name) => self.execute_set_resource_group_name(sctx, &name),
+            SimpleStmt::DropQueryWatch(id) => sctx.remove_local_runaway_watch(id),
             SimpleStmt::SetRole(set_role_stmt) => self.execute_set_role(sctx, &set_role_stmt),
         };
         self.done = true;
@@ -644,6 +646,7 @@ impl Executor for SimpleExec {
             | SimpleStmt::Rollback(_)
             | SimpleStmt::Use(_)
             | SimpleStmt::SetResourceGroup(_)
+            | SimpleStmt::DropQueryWatch(_)
             | SimpleStmt::SetRole(_) => {
                 Err(errors::new("SimpleExec statement requires SessionContext"))
             }

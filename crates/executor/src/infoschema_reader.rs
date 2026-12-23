@@ -2094,7 +2094,7 @@ impl MemTableRetriever {
     ///   (`R97` / #1216) instead of Go's ambiguous `ResourceGroupName + "/" + WatchText`.
     /// - Scan errors propagate to the query instead of Go's log-and-swallow cached fallback
     ///   (`infoschema_reader.go:3820-3823`), as Option A keeps no in-memory cache.
-    // go: memtableRetriever.setDataFromRunawayWatches L2 ([M-MAPORDER] Option A fresh TSO KV snapshot scan via Domain::fetch_runaway_watches in build_mem_table; deterministic order, R97/#1216 tuple key, propagates scan error without cache)
+    // go: memtableRetriever.setDataFromRunawayWatches L2 ([M-MAPORDER] delegates to Domain::fetch_runaway_watches backed by RunawayManager incremental sync + cached fallback on sync error, deterministic order, R97/#1216 tuple key)
     fn set_data_from_runaway_watches(&mut self) -> Result<(), Error> {
         let rows = self.precomputed_rows.take().unwrap_or_default();
         for row in &rows {

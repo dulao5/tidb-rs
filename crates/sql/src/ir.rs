@@ -448,6 +448,9 @@ pub fn lower_statement_bytes(
         ast::Stmt::SetResourceGroup(_) => {
             return Err(unsupported("SET RESOURCE GROUP (handled by new stack)"));
         }
+        ast::Stmt::DropQueryWatch(_) => {
+            return Err(unsupported("QUERY WATCH REMOVE (handled by new stack)"));
+        }
         ast::Stmt::SetRole(_) => {
             return Err(unsupported("SET ROLE (handled by new stack)"));
         }

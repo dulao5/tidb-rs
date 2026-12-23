@@ -1180,7 +1180,16 @@ impl<S: TiKVStore> CopClient<S> {
             // Make sure that there is at least one worker.
             concurrency = 1;
         }
-        // N10: no runaway checker before resource control (the CoolDown branch).
+        // If the request triggered CoolDown by the runaway checker, lower concurrency to 1
+        // so the query runs slowly (`pkg/store/copr/coprocessor.go:229-232`).
+        if req
+            .runaway_checker
+            .as_ref()
+            .is_some_and(|c| c.check_action() == tidb_kv::copr::RunawayAction::CoolDown)
+        {
+            concurrency = 1;
+            small_task_concurrency = 0;
+        }
         let keep_order = req.keep_order;
         let send_rate = if keep_order {
             if small_task_concurrency > 20 {
@@ -1758,6 +1767,10 @@ impl<S: TiKVStore> CopIterator<S> {
         for h in self.handles.drain(..) {
             let _ = h.await;
         }
+        if let Some(checker) = &self.shared.req.runaway_checker {
+            // Runaway checker tracks processed keys per coprocessor iterator (`coprocessor.go:970-973`).
+            checker.reset_total_processed_keys();
+        }
         Ok(())
     }
 }
@@ -2107,8 +2120,17 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
             timeout = Duration::from_millis(task.tikv_client_read_timeout);
             ctx.max_execution_duration_ms = task.tikv_client_read_timeout;
         }
-        // N10: no runaway checker. TiFlash batch cop is DEF.MPP; TiKV goes through
-        // `send_req_ctx` and `kv.TiDB` cluster-table tasks go through `send_tidb_cop_req`.
+        if let Some(checker) = &req.runaway_checker {
+            let rc_ctx = ctx
+                .resource_control_context
+                .get_or_insert_with(Default::default);
+            let mut cop_mut = tidb_kv::copr::RunawayCopRequestMut {
+                resource_group_name: &mut rc_ctx.resource_group_name,
+                override_priority: &mut rc_ctx.override_priority,
+                max_execution_duration_ms: &mut ctx.max_execution_duration_ms,
+            };
+            checker.before_cop_request(&mut cop_mut)?;
+        }
         let endpoint = get_end_point_type(task.store_type);
         // set ReadReplicaScope and TxnScope so that req.IsStaleRead will be true when it's a
         // global scope stale read. (client-rust has no read replica scope: every stale read
@@ -2159,6 +2181,14 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
         let (cop_resp, rpc_ctx, store_addr) = match send {
             Ok(r) => r,
             Err(e) => {
+                let e = if let Some(checker) = &req.runaway_checker {
+                    match checker.check_thresholds(None, 0, Some(&e)) {
+                        Ok(()) => e,
+                        Err(checked) => checked,
+                    }
+                } else {
+                    e
+                };
                 if task.store_type == TiDB {
                     return self.handle_tidb_send_req_err(e, &task).map(Some);
                 }
@@ -2939,7 +2969,10 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
                 }
             }
         }
-        // N10: no runaway checker.
+        if let Some(checker) = &self.shared.req.runaway_checker {
+            let ru_snap = bo.ru_details().map(|ru| ru.snapshot());
+            checker.check_thresholds(ru_snap.as_ref(), d.scan_detail.processed_keys, None)?;
+        }
         Ok(())
     }
 

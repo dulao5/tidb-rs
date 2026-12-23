@@ -12,8 +12,87 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
-use tidb_execdetails::clientgo::AtomicExecDetails;
+use tidb_base::Error;
+use tidb_execdetails::clientgo::{AtomicExecDetails, AtomicRUDetails, RUDetails};
 use tidb_runtime::KillCancel;
+
+/// `rmpb.RunawayAction` mirror for `tidb-kv` / `tidb-store` / `tidb-domain` without pulling
+/// kvproto into rank-5 `tidb-kv` (`pkg/resourcegroup/checker.go`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub enum RunawayAction {
+    #[default]
+    NoneAction = 0,
+    DryRun = 1,
+    CoolDown = 2,
+    Kill = 3,
+    SwitchGroup = 4,
+}
+
+impl RunawayAction {
+    // glue: proto i32 -> RunawayAction
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => Self::DryRun,
+            2 => Self::CoolDown,
+            3 => Self::Kill,
+            4 => Self::SwitchGroup,
+            _ => Self::NoneAction,
+        }
+    }
+
+    /// Exact `rmpb.RunawayAction.String()` text.
+    // glue: rmpb.RunawayAction.String
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoneAction => "NoneAction",
+            Self::DryRun => "DryRun",
+            Self::CoolDown => "CoolDown",
+            Self::Kill => "Kill",
+            Self::SwitchGroup => "SwitchGroup",
+        }
+    }
+}
+
+/// Mutable view of the outbound coprocessor request fields inspected/modified by
+/// [`RunawayChecker::before_cop_request`] (`pkg/resourcegroup/runaway/checker.go:179-224`).
+pub struct RunawayCopRequestMut<'a> {
+    pub resource_group_name: &'a mut String,
+    pub override_priority: &'a mut u64,
+    pub max_execution_duration_ms: &'a mut u64,
+}
+
+/// Go `pkg/resourcegroup/checker.go:RunawayChecker` interface.
+pub trait RunawayChecker: Send + Sync + std::fmt::Debug {
+    /// Checks whether the query is in the watch list before executing and after compiling.
+    /// Returns `Ok(switch_group_name)` (empty if unchanged) or `Err(8254)`.
+    fn before_executor(&self) -> Result<String, Error>;
+
+    /// Checks runaway state and modifies the outbound coprocessor request if needed.
+    fn before_cop_request(&self, req: &mut RunawayCopRequestMut<'_>) -> Result<(), Error>;
+
+    /// Checks TiKV response / error against configured runaway thresholds.
+    ///
+    /// Returns `Err(ErrResourceGroupQueryRunawayInterrupted)` when a runaway `KILL` threshold is
+    /// exceeded, or `Ok(())` when no runaway interruption occurred (callers on the error path keep
+    /// their original error).
+    fn check_thresholds(
+        &self,
+        ru_detail: Option<&RUDetails>,
+        process_keys: i64,
+        err: Option<&Error>,
+    ) -> Result<(), Error>;
+
+    /// Resets accumulated processed keys after a coprocessor iterator completes.
+    fn reset_total_processed_keys(&self);
+
+    /// Returns the current runaway action triggered on this query (safe to call concurrently).
+    fn check_action(&self) -> RunawayAction;
+
+    /// Checks whether the query should be killed according to group runaway settings
+    /// (called periodically by `expensive_query`).
+    fn check_rule_kill_action(&self) -> (String, bool);
+}
 
 /// `tikv.Variables`: the per-session values the client reads.
 #[derive(Clone, Debug)]
@@ -26,6 +105,8 @@ pub struct Variables {
     pub kill_cancel: Option<KillCancel>,
     /// Per-statement client-go `util.ExecDetails` accumulator (`KV_total` / `PD_total` / `Backoff_total`).
     pub exec_details: Option<Arc<AtomicExecDetails>>,
+    /// Per-statement client-go `util.RUDetails` accumulator (`RRU` / `WRU` / `WaitDuration`).
+    pub ru_details: Option<Arc<AtomicRUDetails>>,
 }
 
 impl Default for Variables {
@@ -36,6 +117,7 @@ impl Default for Variables {
             killed: None,
             kill_cancel: None,
             exec_details: None,
+            ru_details: None,
         }
     }
 }

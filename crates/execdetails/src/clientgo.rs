@@ -753,6 +753,72 @@ impl RUDetails {
     }
 }
 
+/// Shared lock-free atomic accumulator for [`RUDetails`] attached to a statement's KV context
+/// (M-GOCTX, analogous to `*util.RUDetails` stored under `util.RUDetailsCtxKey`).
+#[derive(Debug, Default)]
+pub struct AtomicRUDetails {
+    read_ru_bits: std::sync::atomic::AtomicU64,
+    write_ru_bits: std::sync::atomic::AtomicU64,
+    ru_wait_duration: AtomicI64,
+}
+
+impl AtomicRUDetails {
+    /// Returns a point-in-time snapshot as [`RUDetails`].
+    // glue: atomic snapshot of client-go util.RUDetails
+    pub fn snapshot(&self) -> RUDetails {
+        RUDetails {
+            read_ru: f64::from_bits(self.read_ru_bits.load(Ordering::Relaxed)),
+            write_ru: f64::from_bits(self.write_ru_bits.load(Ordering::Relaxed)),
+            ru_wait_duration: self.ru_wait_duration.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Accumulates `delta` into the atomic RU counters.
+    // glue: atomic merge into client-go util.RUDetails
+    pub fn add(&self, delta: RUDetails) {
+        if delta.read_ru != 0.0 {
+            atomic_add_f64(&self.read_ru_bits, delta.read_ru);
+        }
+        if delta.write_ru != 0.0 {
+            atomic_add_f64(&self.write_ru_bits, delta.write_ru);
+        }
+        if delta.ru_wait_duration != 0 {
+            self.ru_wait_duration
+                .fetch_add(delta.ru_wait_duration, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the accumulated read RU.
+    // glue: atomic reader for RUDetails.RRU
+    pub fn rru(&self) -> f64 {
+        f64::from_bits(self.read_ru_bits.load(Ordering::Relaxed))
+    }
+
+    /// Returns the accumulated write RU.
+    // glue: atomic reader for RUDetails.WRU
+    pub fn wru(&self) -> f64 {
+        f64::from_bits(self.write_ru_bits.load(Ordering::Relaxed))
+    }
+
+    /// Returns the accumulated RU wait duration (ns).
+    // glue: atomic reader for RUDetails.RUWaitDuration
+    pub fn ru_wait_duration(&self) -> Duration {
+        self.ru_wait_duration.load(Ordering::Relaxed)
+    }
+}
+
+// glue: lock-free CAS f64 addition for AtomicRUDetails
+fn atomic_add_f64(slot: &std::sync::atomic::AtomicU64, delta: f64) {
+    let mut cur = slot.load(Ordering::Relaxed);
+    loop {
+        let next = (f64::from_bits(cur) + delta).to_bits();
+        match slot.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 const BYTE_SIZE_GB: i64 = 1 << 30;
 const BYTE_SIZE_MB: i64 = 1 << 20;
 const BYTE_SIZE_KB: i64 = 1 << 10;

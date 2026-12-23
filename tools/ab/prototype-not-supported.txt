@@ -34,6 +34,7 @@ ORDER BY a column that is neither selected nor grouped by
 ORDER BY items other than columns or positions
 PARTITION selection
 PREPARE statements \(read\-only prototype\)
+QUERY WATCH REMOVE \(handled by new stack\)
 ROLLBACK TO SAVEPOINT
 SELECT \.\.\. INTO
 SELECT without FROM in the planner
