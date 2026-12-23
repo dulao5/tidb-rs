@@ -9,8 +9,10 @@ pub mod fence;
 pub mod optimize_trace;
 pub mod pprof_http;
 pub mod settings;
+pub mod tikv_tool;
 pub mod upgrade;
 pub mod util;
+pub mod value;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -66,9 +68,21 @@ pub struct HttpStatusContext {
     pub heap_profiler: Option<HeapProfilerFn>,
     /// Optional `max_procs` override for `/info` (defaults to `std::thread::available_parallelism`).
     pub max_procs_override: Option<usize>,
+    /// Underlying KV storage handle used by `Server.NewTikvHandlerTool` (D03.2 S2a+).
+    pub storage: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    /// Live `InfoSchemaV2` provider used by `Server.NewTikvHandlerTool` (D03.2 S2a+).
+    pub info_schema_fn: Option<crate::coprocessor::InfoSchemaProvider>,
 }
 
 impl HttpStatusContext {
+    /// Go `Server.NewTikvHandlerTool` (`pkg/server/http_handler.go`): builds a
+    /// [`tikv_tool::TikvHandlerTool`] bound to this server's storage and live schema provider.
+    // go: Server.NewTikvHandlerTool L2 (returns Option when status server runs without KV storage)
+    pub fn new_tikv_handler_tool(&self) -> Option<tikv_tool::TikvHandlerTool> {
+        self.storage
+            .as_ref()
+            .map(|s| tikv_tool::new_tikv_handler_tool(Arc::clone(s), self.info_schema_fn.clone()))
+    }
     /// Returns `true` when the node is serving requests (not shutting down and not refusing
     /// requests under rolling-upgrade schema incompatibility).
     // glue: shared node health check for /status and /health
@@ -184,6 +198,22 @@ async fn dispatch_inner(req: &HttpRequest<'_>, ctx: &HttpStatusContext) -> HttpR
         return new_optimize_trace_handler_for_server(ctx)
             .serve_http(raw_name, req)
             .await;
+    }
+
+    // 3b. Parameterized routes in S2a: `/tables/{colID}/{colTp}/{colFlag}/{colLen}` (`ValueHandler`).
+    if let Some(rest) = path.strip_prefix("/tables/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() == 4 && parts.iter().all(|p| !p.is_empty()) {
+            let decoded: Option<Vec<String>> = parts
+                .iter()
+                .map(|p| util::percent_decode_path_segment(p))
+                .collect();
+            if let Some(segs) = decoded
+                && segs.iter().all(|s| !s.is_empty() && !s.contains('/'))
+            {
+                return value::handle_value(&segs[0], &segs[1], &segs[2], &segs[3], req.query);
+            }
+        }
     }
 
     if let Some(subpath) = path.strip_prefix("/debug/pprof/") {
@@ -424,6 +454,8 @@ mod tests {
             route_trace: None,
             heap_profiler: None,
             max_procs_override: Some(8),
+            storage: None,
+            info_schema_fn: None,
         }
     }
 
@@ -740,5 +772,37 @@ mod tests {
             .store(orig_general_log, Ordering::SeqCst);
         tidb_sessionctx::variable::tidb_vars::DDLSlowOprThreshold
             .store(orig_ddl_slow, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn value_handler_dispatch_decodes_row_and_rejects_extra_segments() {
+        use base64::Engine as _;
+
+        let ctx = make_ctx(None);
+        // Row v2: col 1 = int 42
+        let row = vec![0x80, 0x00, 1, 0, 0, 0, 1, 1, 0, 42];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&row);
+        let q = format!("rowBin={b64}");
+
+        let ok = dispatch(
+            &HttpRequest {
+                method: "GET",
+                path: "/tables/1/3/0/11",
+                query: Some(&q),
+                content_type: None,
+                body: b"",
+            },
+            &ctx,
+        )
+        .await;
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.header("Content-Type"), Some(util::CONTENT_TYPE_JSON));
+        assert_eq!(ok.body_str(), "\"42\"");
+
+        // Encoded slash inside segment or extra segment -> 404 (matching Go gorilla/mux).
+        let slash_404 = dispatch(&req("GET", "/tables/1/3/0/11%2F2"), &ctx).await;
+        assert_eq!(slash_404.status, 404);
+        let extra_404 = dispatch(&req("GET", "/tables/1/3/0/11/extra"), &ctx).await;
+        assert_eq!(extra_404.status, 404);
     }
 }

@@ -168,6 +168,8 @@ impl StatusInfo {
             route_trace: Some(route_trace),
             heap_profiler: build_heap_profiler(),
             max_procs_override: None,
+            storage: self.coprocessor.as_ref().map(|c| c.store()),
+            info_schema_fn: self.coprocessor.as_ref().map(|c| c.info_schema_provider()),
         }
     }
 }

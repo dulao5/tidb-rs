@@ -958,6 +958,15 @@ pub struct MvccGetByKeyResponse {
     pub info: Option<MvccInfoDetail>,
 }
 
+/// Pure-Rust projection of Go `helper.MvccKV` (`pkg/store/helper/helper.go:221-225`, D03.2 S2a).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MvccKV {
+    /// Uppercase hex-encoded MVCC key.
+    pub key: String,
+    pub region_id: u64,
+    pub value: MvccGetByKeyResponse,
+}
+
 /// Narrow MVCC lookup interface exposed from [`Storage::mvcc_storage`] so lower-rank crates
 /// (`tidb-expression`, `tidb-infoschema`, `tidb-domain`) can query TiKV MVCC metadata without
 /// depending on `tidb-store` or proto crates (`N0` `layers.toml`, `specs/D07.1-store/spec.md` §1.4).
@@ -977,6 +986,22 @@ pub trait MvccStorage: Send + Sync {
         &'a self,
         encoded_key: &'a [u8],
     ) -> KvFuture<'a, MvccGetByKeyResponse>;
+
+    // glue: N0 dependency inversion for store/helper Helper.GetMvccByStartTs (D03.2 S2a)
+    /// Scans regions in `[start_key, end_key)` (`end_key == []` means `+inf`) for a key written at
+    /// `start_ts`, returning the first matching [`MvccKV`] or `Ok(None)` if not found.
+    fn get_mvcc_by_start_ts<'a>(
+        &'a self,
+        _start_ts: u64,
+        _start_key: &'a [u8],
+        _end_key: &'a [u8],
+    ) -> KvFuture<'a, Option<MvccKV>> {
+        Box::pin(async {
+            Err(tidb_base::errors::new(
+                "get_mvcc_by_start_ts not implemented",
+            ))
+        })
+    }
 }
 
 /// The part of client-go's `tikv.Storage` that TiDB reaches by the type assertion

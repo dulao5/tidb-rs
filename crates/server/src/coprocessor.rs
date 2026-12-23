@@ -170,6 +170,18 @@ impl CoprocessorServer {
         }
     }
 
+    /// Returns the underlying KV storage handle (`D03.2` status-port `TikvHandlerTool`).
+    // glue: accessor for Server.NewTikvHandlerTool storage injection
+    pub fn store(&self) -> Arc<dyn Storage> {
+        Arc::clone(&self.store)
+    }
+
+    /// Returns the live `InfoSchemaProvider` (`D03.2` status-port `TikvHandlerTool`).
+    // glue: accessor for Server.NewTikvHandlerTool schema injection
+    pub fn info_schema_provider(&self) -> InfoSchemaProvider {
+        Arc::clone(&self.info_schema_fn)
+    }
+
     /// `rpcServer.Coprocessor` (`pkg/server/rpc_server.go:75-97`).
     // go: rpcServer.Coprocessor L2 (unary kv.TiDB DAG dispatch without Go panic recovery)
     pub async fn coprocessor(&self, req: &coppb::Request, source_addr: &str) -> coppb::Response {

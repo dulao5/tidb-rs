@@ -393,39 +393,68 @@ impl DiagStorage for TikvStore {
                 .map_err(map_load_regions_err)?;
             Ok(regions
                 .into_iter()
-                .map(|r| {
-                    let (conf_ver, version) = r
-                        .region
-                        .region_epoch
-                        .as_ref()
-                        .map_or((0, 0), |e| (e.conf_ver, e.version));
-                    let peers = r
-                        .region
-                        .peers
-                        .iter()
-                        .map(|p| DiagRegionPeer {
-                            id: p.id,
-                            store_id: p.store_id,
-                            role: p.role,
-                        })
-                        .collect();
-                    let leader = r.leader.map(|p| DiagRegionPeer {
-                        id: p.id,
-                        store_id: p.store_id,
-                        role: p.role,
-                    });
-                    DiagRegionWithLeader {
-                        id: r.region.id,
-                        start_key: r.region.start_key.clone(),
-                        end_key: r.region.end_key.clone(),
-                        conf_ver,
-                        version,
-                        peers,
-                        leader,
-                    }
-                })
+                .map(region_with_leader_to_diag)
                 .collect())
         })
+    }
+
+    // glue: DiagStorage -> client-rust DiagClient::locate_key (D03.2 S2a)
+    fn locate_region_by_key<'a>(&'a self, key: &'a [u8]) -> KvFuture<'a, DiagRegionWithLeader> {
+        let diag = self.kv_store().client().diag_client();
+        let key = key.to_vec();
+        Box::pin(async move {
+            let region = diag.locate_key(&key).await.map_err(map_client_err)?;
+            Ok(region_with_leader_to_diag(region))
+        })
+    }
+
+    // glue: DiagStorage -> client-rust DiagClient::get_region_by_id with full leader/peers (D03.2 S2a)
+    fn get_region_with_leader_by_id(
+        &self,
+        region_id: u64,
+    ) -> KvFuture<'_, Option<DiagRegionWithLeader>> {
+        let diag = self.kv_store().client().diag_client();
+        Box::pin(async move {
+            let region = diag
+                .get_region_by_id(region_id)
+                .await
+                .map_err(map_client_err)?;
+            Ok(region.map(region_with_leader_to_diag))
+        })
+    }
+}
+
+fn region_with_leader_to_diag(r: tikv_client::RegionWithLeader) -> DiagRegionWithLeader {
+    let (conf_ver, version) = r
+        .region
+        .region_epoch
+        .as_ref()
+        .map_or((0, 0), |e| (e.conf_ver, e.version));
+    let peers = r
+        .region
+        .peers
+        .iter()
+        .map(|p| DiagRegionPeer {
+            id: p.id,
+            store_id: p.store_id,
+            role: p.role,
+            is_witness: p.is_witness,
+        })
+        .collect();
+    let leader = r.leader.map(|p| DiagRegionPeer {
+        id: p.id,
+        store_id: p.store_id,
+        role: p.role,
+        is_witness: p.is_witness,
+    });
+    DiagRegionWithLeader {
+        id: r.region.id,
+        start_key: r.region.start_key.clone(),
+        end_key: r.region.end_key.clone(),
+        conf_ver,
+        version,
+        peers,
+        leader,
     }
 }
 
