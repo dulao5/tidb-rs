@@ -240,6 +240,9 @@ impl TiKVDriver {
         if self.pd_config.pd_server_timeout > 0 {
             cfg = cfg.with_timeout(Duration::from_secs(self.pd_config.pd_server_timeout as u64));
         }
+        // Match Go client-go `dialTimeout = 5 * time.Second` (`internal/client/client.go:86,316,341`),
+        // which is fixed and independent of `[pd-client] pd-server-timeout` (#1511).
+        cfg = cfg.with_tikv_dial_timeout(tikv_client::DEFAULT_TIKV_DIAL_TIMEOUT);
         let conn_count = self
             .tikv_connections
             .unwrap_or_else(|| self.tikv_config.grpc_connection_count.max(1));
@@ -1350,6 +1353,14 @@ mod tests {
         assert_eq!(default_cfg.batch, tikv_client::BatchConfig::default());
         assert_eq!(default_cfg.grpc_connection_count, 4);
         assert_eq!(default_cfg.timeout, Duration::from_secs(3));
+        assert_eq!(
+            default_cfg.tikv_dial_timeout,
+            Some(tikv_client::DEFAULT_TIKV_DIAL_TIMEOUT)
+        );
+        assert_eq!(
+            default_cfg.resolved_tikv_dial_timeout(),
+            Duration::from_secs(5)
+        );
         assert_eq!(default_cfg.grpc_keepalive_time, Duration::from_secs(10));
         assert_eq!(default_cfg.grpc_keepalive_timeout, Duration::from_secs(3));
         assert_eq!(default_cfg.ca_path, None);
@@ -1384,6 +1395,11 @@ max-concurrency-request-limit = 4096
         driver.set_default_and_options(Vec::new());
         let built = driver.build_tikv_client_config();
         assert_eq!(built.timeout, Duration::from_secs(7));
+        assert_eq!(
+            built.tikv_dial_timeout,
+            Some(tikv_client::DEFAULT_TIKV_DIAL_TIMEOUT)
+        );
+        assert_eq!(built.resolved_tikv_dial_timeout(), Duration::from_secs(5));
         assert_eq!(built.grpc_connection_count, 8);
         assert_eq!(built.grpc_keepalive_time, Duration::from_secs(25));
         assert_eq!(built.grpc_keepalive_timeout, Duration::from_millis(200));
@@ -1414,6 +1430,14 @@ max-concurrency-request-limit = 4096
         .build_tikv_client_config();
         assert_eq!(ctrl_cfg.grpc_connection_count, 1);
         assert_eq!(ctrl_cfg.timeout, Duration::from_secs(7));
+        assert_eq!(
+            ctrl_cfg.tikv_dial_timeout,
+            Some(tikv_client::DEFAULT_TIKV_DIAL_TIMEOUT)
+        );
+        assert_eq!(
+            ctrl_cfg.resolved_tikv_dial_timeout(),
+            Duration::from_secs(5)
+        );
         assert_eq!(ctrl_cfg.grpc_keepalive_time, Duration::from_secs(25));
         assert_eq!(ctrl_cfg.grpc_keepalive_timeout, Duration::from_millis(200));
         assert_eq!(ctrl_cfg.batch, built.batch);

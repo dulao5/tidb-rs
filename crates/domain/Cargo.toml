@@ -83,7 +83,7 @@ tidb-memory = { workspace = true }
 tidb-runtime = { workspace = true }
 tikv-client = { workspace = true }
 tipb = { workspace = true }
-tokio = { workspace = true, features = ["sync", "macros", "net", "rt", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["sync", "macros", "net", "rt", "rt-multi-thread", "test-util", "time"] }
 
 [[example]]
 name = "meta_cli"
