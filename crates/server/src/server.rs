@@ -347,6 +347,16 @@ impl Server {
     /// capability flags, `init()`, `setTxnScope()`, `setSystemTimeZoneVariable()`, TLS certificate
     /// loading + optional 30-day auto-TLS rotation on `ctrl_handle`, `setSSLVariable()`,
     /// `ClientSSL` capability bit, and `variable.RegisterStatistics`.
+    // glue: fail-closed check for unsupported security config options (#1499)
+    fn check_unsupported_server_config(cfg: &Config) -> Result<(), Error> {
+        if cfg.security.enable_sem {
+            return Err(tidb_base::errors::new(
+                tidb_base::config::ERR_ENABLE_SEM_UNSUPPORTED,
+            ));
+        }
+        Ok(())
+    }
+
     // go: NewServer L1
     pub fn new_server(
         cfg: Config,
@@ -354,6 +364,7 @@ impl Server {
         session_mgr: Arc<ServerSessionManager>,
         ctrl_handle: Option<tokio::runtime::Handle>,
     ) -> Result<Arc<Self>, Error> {
+        Self::check_unsupported_server_config(&cfg)?;
         init();
         crate::metrics::init();
         crate::conn::init();
@@ -530,6 +541,7 @@ impl Server {
             tls_config,
             sysvar_ready,
         )
+        .expect("Config::default() must be accepted by Server")
     }
 
     /// Creates a [`Server`] carrying the live TiDB [`Config`] (including `proxy_protocol`,
@@ -542,7 +554,8 @@ impl Server {
         session_mgr: Arc<ServerSessionManager>,
         tls_config: Option<Arc<TlsServerConfig>>,
         sysvar_ready: Arc<AtomicBool>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, Error> {
+        Self::check_unsupported_server_config(&cfg)?;
         init();
         crate::metrics::init();
         crate::conn::init();
@@ -604,7 +617,7 @@ impl Server {
         register_statistics(
             Arc::clone(&s) as Arc<dyn tidb_sessionctx::variable::statusvar::Statistics>
         );
-        s
+        Ok(s)
     }
 
     /// Configures opt-in `COM_SHADOW_EXEC (0xf8)` handling on this [`Server`].
@@ -1896,7 +1909,8 @@ mod tests {
             ServerSessionManager::new_standalone(),
             None,
             Arc::new(AtomicBool::new(true)),
-        );
+        )
+        .expect("default config must be accepted");
         let vars = get_status_vars(None).expect("get_status_vars");
         assert!(
             vars.contains_key(crate::stat::UP_TIME),
@@ -1912,5 +1926,46 @@ mod tests {
         );
         let stat_arc: Arc<dyn Statistics> = srv;
         unregister_statistics(&stat_arc);
+    }
+
+    #[test]
+    fn new_server_rejects_enable_sem_true() {
+        let mut cfg = Config::default();
+        cfg.security.enable_sem = true;
+        let err = Server::new_server(
+            cfg,
+            Arc::new(DummyDriver),
+            ServerSessionManager::new_standalone(),
+            None,
+        )
+        .err()
+        .expect("Server::new_server must fail closed when security.enable-sem = true");
+        assert!(
+            err.to_string().contains("security.enable-sem")
+                && err.to_string().contains("enable-sem = false"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[test]
+    fn new_with_config_and_sysvar_ready_rejects_enable_sem_true() {
+        let mut cfg = Config::default();
+        cfg.security.enable_sem = true;
+        let err = Server::new_with_config_and_sysvar_ready(
+            cfg,
+            Arc::new(DummyDriver),
+            ServerSessionManager::new_standalone(),
+            None,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .err()
+        .expect(
+            "Server::new_with_config_and_sysvar_ready must fail closed when security.enable-sem = true",
+        );
+        assert!(
+            err.to_string().contains("security.enable-sem")
+                && err.to_string().contains("enable-sem = false"),
+            "unexpected error message: {err}"
+        );
     }
 }

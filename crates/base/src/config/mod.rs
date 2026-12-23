@@ -654,6 +654,9 @@ fn is_all_removed_config_items(items: &[String]) -> bool {
         .all(|item| removedConfig.contains(&item.as_str()))
 }
 
+/// Error message returned when `security.enable-sem = true` is configured (`#1499`).
+pub const ERR_ENABLE_SEM_UNSUPPORTED: &str = "security.enable-sem = true is not supported by tidb-rs yet; refusing to start without Security Enhanced Mode enforcement. Please set security.enable-sem = false";
+
 /// The outcome of [`initialize_config`] where Go calls `os.Exit` (the caller exits).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InitializeExit {
@@ -758,6 +761,10 @@ pub fn initialize_config(
             "invalid config {}",
             String::from_utf8_lossy(&e.error())
         ));
+        return Err(InitializeExit::Exit(1));
+    }
+    if cfg.security.enable_sem {
+        pre_logger_eprintln(&format!("invalid config: {ERR_ENABLE_SEM_UNSUPPORTED}"));
         return Err(InitializeExit::Exit(1));
     }
     if config_check {
@@ -1449,6 +1456,27 @@ mod tests {
             initialize_config(&invalid, false, false, |_| {}),
             Err(InitializeExit::Exit(1))
         );
+        // Fail closed when security.enable-sem = true (#1499): both startup and --config-check
+        // refuse to run without SEM enforcement, and global config is not updated.
+        let sem_on = conf_file("sem_on", "port = 4103\n[security]\nenable-sem = true\n");
+        assert_eq!(
+            initialize_config(&sem_on, false, false, |_| {}),
+            Err(InitializeExit::Exit(1))
+        );
+        assert_eq!(
+            initialize_config(&sem_on, true, false, |_| {}),
+            Err(InitializeExit::Exit(1))
+        );
+        assert!(!get_global_config().security.enable_sem);
+        assert_ne!(get_global_config().port, 4103);
+        // Explicit security.enable-sem = false remains allowed.
+        let sem_off = conf_file("sem_off", "port = 4104\n[security]\nenable-sem = false\n");
+        assert_eq!(
+            initialize_config(&sem_off, true, false, |_| {}),
+            Err(InitializeExit::Exit(0))
+        );
+        assert_eq!(initialize_config(&sem_off, false, false, |_| {}), Ok(()));
+        assert_eq!(get_global_config().port, 4104);
         restore();
         assert_eq!(get_global_config().port, DefPort);
     }
