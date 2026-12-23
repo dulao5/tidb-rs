@@ -1,3 +1,5 @@
+//! go-file: pkg/server/handler/tikvhandler/tikv_handler.go
+//!
 //! `GET /settings` and `POST /settings` (`pkg/server/handler/tikvhandler/tikv_handler.go:411-580`,
 //! block `D03.2`).
 

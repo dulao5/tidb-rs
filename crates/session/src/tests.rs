@@ -14179,13 +14179,13 @@ async fn restricted_sql_executor_runs_isolated_internal_session_and_propagates_w
 
     let res = exec
         .exec_restricted_sql_async(
-            "SELECT DATABASE() AS db, @@session.time_zone AS tz, @@session.tidb_opt_use_invisible_indexes AS inv, 1 + 1 AS sum_col",
+            "SELECT DATABASE() AS db, @@session.time_zone AS tz, @@session.tidb_opt_use_invisible_indexes AS inv, 1 + 1 AS sum_col, @@session.tidb_constraint_check_in_place_pessimistic AS ccp",
             &[],
             RestrictedSqlOptions::default(),
         )
         .await
         .expect("restricted SQL must execute on isolated internal session without privilege denial");
-    assert_eq!(res.columns, vec!["db", "tz", "inv", "sum_col"]);
+    assert_eq!(res.columns, vec!["db", "tz", "inv", "sum_col", "ccp"]);
     assert_eq!(res.rows.len(), 1);
     assert!(
         res.rows[0][0].is_null(),
@@ -14202,6 +14202,11 @@ async fn restricted_sql_executor_runs_isolated_internal_session_and_propagates_w
         "internal session must share optimizer_use_invisible_indexes"
     );
     assert_eq!(res.rows[0][3].get_int64(), 2);
+    assert_eq!(
+        res.rows[0][4].to_string().unwrap(),
+        b"1",
+        "internal session must set tidb_constraint_check_in_place_pessimistic=ON matching Go createSessionFunc"
+    );
 
     // 2. RAII guard clears internal session's inspection_table_cache reference immediately.
     drop(exec);

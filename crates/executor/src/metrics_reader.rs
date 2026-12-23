@@ -4,7 +4,7 @@
 //! (`MetricsSummaryRetriever`), and `INFORMATION_SCHEMA.METRICS_SUMMARY_BY_LABEL`
 //! (`MetricsSummaryByLabelRetriever`) retrievers (`D12.15` Slice P3).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,22 +32,10 @@ use tidb_types::datum::{Datum, new_float64_datum, new_string_datum, new_time_dat
 use tidb_types::fsp::MaxFsp;
 use tidb_types::time::{from_go_time, new_time};
 
+use crate::inspection_result::InspectionFilter;
+
 /// Go `promReadTimeout` (`pkg/executor/metrics_reader.go:43`).
 const PROM_READ_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Simple name-set filter mirroring Go `inspectionFilter` (`pkg/executor/inspection_common.go`).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct InspectionFilter {
-    pub(crate) set: BTreeSet<String>,
-}
-
-impl InspectionFilter {
-    /// Returns `true` when the filter is empty or contains `name`.
-    // glue: Go inspectionFilter.enable helper shared across metrics_reader and inspection_*
-    pub(crate) fn enable(&self, name: &str) -> bool {
-        self.set.is_empty() || self.set.contains(name)
-    }
-}
 
 /// `MetricRetriever` reads time-series samples from Prometheus for `METRICS_SCHEMA.*` tables.
 pub(crate) struct MetricRetriever {
@@ -334,11 +322,13 @@ impl MetricsSummaryRetriever {
         let mut total_rows = Vec::with_capacity(METRIC_TABLE_MAP.len());
         let filter = InspectionFilter {
             set: self.extractor.metrics_names.clone(),
+            ..Default::default()
         };
         let condition = self.time_range.condition();
         let opts = RestrictedSqlOptions {
             internal_request_source: Some(InternalTxnOthers),
             ignore_warning: false,
+            ..Default::default()
         };
 
         // METRIC_TABLE_MAP is sorted by lowercase table name, matching Go `slices.Sort(tables)`.
@@ -450,11 +440,13 @@ impl MetricsSummaryByLabelRetriever {
         let mut total_rows = Vec::with_capacity(METRIC_TABLE_MAP.len());
         let filter = InspectionFilter {
             set: self.extractor.metrics_names.clone(),
+            ..Default::default()
         };
         let condition = self.time_range.condition();
         let opts = RestrictedSqlOptions {
             internal_request_source: Some(InternalTxnOthers),
             ignore_warning: false,
+            ..Default::default()
         };
 
         for &(name, ref def) in METRIC_TABLE_MAP {

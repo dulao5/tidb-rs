@@ -785,34 +785,40 @@ pub async fn load_privileges_from_storage_with_policy(
 
                 let mut mp = MySQLPrivilege::new();
 
-                // `mysql.user` is mandatory (matching Go `MySQLPrivilege.LoadAll`).
-                let user_tbl = tables.get("user").ok_or_else(|| {
-                    SystableLoadError::NonRetryable(tidb_base::errors::new(
-                        "mysql.user table not found in cluster metadata",
-                    ))
-                })?;
-                let user_rows = scan_table_records(
-                    store,
-                    ver,
-                    user_tbl.id,
-                    policy,
-                    tidb_kv::option::InternalTxnPrivilege,
-                )
-                .await
-                .map_err(SystableLoadError::Retryable)?;
-                decode_mysql_user(user_tbl, &user_rows, &mut mp)
-                    .map_err(SystableLoadError::NonRetryable)?;
-
-                // Remaining tables (7 privilege tables + `mysql.global_variables` for
-                // `default_password_lifetime`): load if present; fail the whole snapshot on decode/KV error.
                 type DecoderFn =
                     fn(&TableInfo, &[(Vec<u8>, Vec<u8>)], &mut MySQLPrivilege) -> Result<(), Error>;
+
+                // `mysql.user`, `mysql.global_priv`, and `mysql.global_grants` are mandatory
+                // (matching Go `MySQLPrivilege.LoadAll`, `pkg/privilege/privileges/cache.go:440-460`).
                 for (name, decoder) in [
-                    ("global_priv", decode_mysql_global_priv as DecoderFn),
-                    ("db", decode_mysql_db),
+                    ("user", decode_mysql_user as DecoderFn),
+                    ("global_priv", decode_mysql_global_priv),
+                    ("global_grants", decode_mysql_global_grants),
+                ] {
+                    let tbl = tables.get(name).ok_or_else(|| {
+                        SystableLoadError::NonRetryable(tidb_base::errors::new(format!(
+                            "mysql.{name} table not found in cluster metadata"
+                        )))
+                    })?;
+                    let rows = scan_table_records(
+                        store,
+                        ver,
+                        tbl.id,
+                        policy,
+                        tidb_kv::option::InternalTxnPrivilege,
+                    )
+                    .await
+                    .map_err(SystableLoadError::Retryable)?;
+                    decoder(tbl, &rows, &mut mp).map_err(SystableLoadError::NonRetryable)?;
+                }
+
+                // Optional privilege tables (Go `noSuchTable` fallback in `LoadAll`) plus
+                // `mysql.global_variables` (for `default_password_lifetime`): skip with warning
+                // when absent from metadata; fail the whole snapshot on decode/KV error.
+                for (name, decoder) in [
+                    ("db", decode_mysql_db as DecoderFn),
                     ("tables_priv", decode_mysql_tables_priv),
                     ("columns_priv", decode_mysql_columns_priv),
-                    ("global_grants", decode_mysql_global_grants),
                     ("default_roles", decode_mysql_default_roles),
                     ("role_edges", decode_mysql_role_edges),
                     ("global_variables", decode_mysql_global_variables),
@@ -3064,6 +3070,31 @@ mod tests {
             b"m",
         );
         let db_key = meta::db_key_of(MYSQL_DB_ID);
+        let global_priv_tbl = TableInfo {
+            id: 5,
+            name: CIStr::new("global_priv"),
+            columns: Some(vec![
+                char_col(1, 0, "Host"),
+                char_col(2, 1, "User"),
+                char_col(3, 2, "Priv"),
+            ]),
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        let global_grants_tbl = TableInfo {
+            id: 6,
+            name: CIStr::new("global_grants"),
+            columns: Some(vec![
+                char_col(1, 0, "User"),
+                char_col(2, 1, "Host"),
+                char_col(3, 2, "Priv"),
+                char_col(4, 3, "With_grant_option"),
+            ]),
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        };
         {
             let mut map = data.lock();
             map.insert(
@@ -3073,6 +3104,14 @@ mod tests {
             map.insert(
                 encoder.encode_hash_data_key(&db_key, &meta::table_key_of(4)),
                 gv_tbl.marshal_json().unwrap().into_bytes(),
+            );
+            map.insert(
+                encoder.encode_hash_data_key(&db_key, &meta::table_key_of(5)),
+                global_priv_tbl.marshal_json().unwrap().into_bytes(),
+            );
+            map.insert(
+                encoder.encode_hash_data_key(&db_key, &meta::table_key_of(6)),
+                global_grants_tbl.marshal_json().unwrap().into_bytes(),
             );
             map.insert(user_row.0, user_row.1);
             map.insert(gv_row.0, gv_row.1);
@@ -3213,11 +3252,44 @@ mod tests {
             b"m",
         );
         let db_key = meta::db_key_of(MYSQL_DB_ID);
+        let global_priv_tbl = TableInfo {
+            id: 5,
+            name: CIStr::new("global_priv"),
+            columns: Some(vec![
+                char_col(1, 0, "Host"),
+                char_col(2, 1, "User"),
+                char_col(3, 2, "Priv"),
+            ]),
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        let global_grants_tbl = TableInfo {
+            id: 6,
+            name: CIStr::new("global_grants"),
+            columns: Some(vec![
+                char_col(1, 0, "User"),
+                char_col(2, 1, "Host"),
+                char_col(3, 2, "Priv"),
+                char_col(4, 3, "With_grant_option"),
+            ]),
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        };
         {
             let mut map = data.lock();
             map.insert(
                 encoder.encode_hash_data_key(&db_key, &meta::table_key_of(3)),
                 user_tbl.marshal_json().unwrap().into_bytes(),
+            );
+            map.insert(
+                encoder.encode_hash_data_key(&db_key, &meta::table_key_of(5)),
+                global_priv_tbl.marshal_json().unwrap().into_bytes(),
+            );
+            map.insert(
+                encoder.encode_hash_data_key(&db_key, &meta::table_key_of(6)),
+                global_grants_tbl.marshal_json().unwrap().into_bytes(),
             );
             map.insert(root_row.0, root_row.1);
             map.insert(alice_row.0.clone(), alice_row.1);
@@ -3297,6 +3369,167 @@ mod tests {
         assert!(
             !ev3.all && ev3.user_list.is_empty(),
             "event from new live server_id=99 must be skipped"
+        );
+
+        sync.shutdown();
+    }
+
+    #[tokio::test]
+    async fn missing_required_global_priv_or_global_grants_fails_load_and_preserves_snapshot() {
+        let user_tbl = TableInfo {
+            id: 3,
+            name: CIStr::new("user"),
+            columns: Some(vec![
+                char_col(1, 0, "Host"),
+                char_col(2, 1, "User"),
+                char_col(3, 2, "authentication_string"),
+            ]),
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        let global_priv_tbl = TableInfo {
+            id: 5,
+            name: CIStr::new("global_priv"),
+            columns: Some(vec![
+                char_col(1, 0, "Host"),
+                char_col(2, 1, "User"),
+                char_col(3, 2, "Priv"),
+            ]),
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        let global_grants_tbl = TableInfo {
+            id: 6,
+            name: CIStr::new("global_grants"),
+            columns: Some(vec![
+                char_col(1, 0, "User"),
+                char_col(2, 1, "Host"),
+                char_col(3, 2, "Priv"),
+                char_col(4, 3, "With_grant_option"),
+            ]),
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        let root_row = encode_v2_record(
+            3,
+            1,
+            &[1, 2, 3],
+            &[
+                new_string_datum("%".to_owned()),
+                new_string_datum("root".to_owned()),
+                new_string_datum(String::new()),
+            ],
+        );
+
+        let data = Arc::new(Mutex::new(BTreeMap::new()));
+        let store = Arc::new(RecordingStorage {
+            data: Arc::clone(&data),
+            recorded: Arc::new(Mutex::new(Vec::new())),
+            transient_failures_left: Arc::new(AtomicUsize::new(0)),
+            ts_calls: AtomicUsize::new(0),
+        });
+        let encoder = new_structure(
+            store.get_snapshot(new_version(1)) as Arc<dyn Retriever>,
+            b"m",
+        );
+        let db_key = meta::db_key_of(MYSQL_DB_ID);
+        let k_user = encoder.encode_hash_data_key(&db_key, &meta::table_key_of(3));
+        let k_global_priv = encoder.encode_hash_data_key(&db_key, &meta::table_key_of(5));
+        let k_global_grants = encoder.encode_hash_data_key(&db_key, &meta::table_key_of(6));
+
+        let fast_policy = MetaReadPolicy {
+            probe_timeout: Duration::from_secs(1),
+            full_load_timeout: Duration::from_secs(5),
+            retry_backoffs: vec![Duration::from_millis(2)],
+            jitter_percent: 0,
+            max_retry_budget: None,
+        };
+
+        // 1. All 3 required tables present (optional db/tables_priv/columns_priv/default_roles/role_edges absent) -> succeeds.
+        {
+            let mut map = data.lock();
+            map.insert(
+                k_user.clone(),
+                user_tbl.marshal_json().unwrap().into_bytes(),
+            );
+            map.insert(
+                k_global_priv.clone(),
+                global_priv_tbl.marshal_json().unwrap().into_bytes(),
+            );
+            map.insert(
+                k_global_grants.clone(),
+                global_grants_tbl.marshal_json().unwrap().into_bytes(),
+            );
+            map.insert(root_row.0.clone(), root_row.1.clone());
+        }
+        let sync = PrivilegeSync::start_on_with_guard(
+            Arc::clone(&store) as Arc<dyn Storage>,
+            Vec::new(),
+            tokio::runtime::Handle::current(),
+            None,
+        )
+        .await
+        .expect("load succeeds when user, global_priv, and global_grants are present");
+        assert!(
+            sync.handle()
+                .get()
+                .match_user("root", "127.0.0.1")
+                .is_some()
+        );
+
+        // 2. Missing `mysql.global_priv` fails non-retryably in 1 attempt and preserves prior snapshot.
+        let saved_gp = data.lock().remove(&k_global_priv).unwrap();
+        store.ts_calls.store(0, Ordering::SeqCst);
+        let err = load_privileges_from_storage_with_policy(
+            store.as_ref(),
+            &fast_policy,
+            Duration::from_secs(15),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("mysql.global_priv"),
+            "expected mysql.global_priv error, got {err}"
+        );
+        assert_eq!(store.ts_calls.load(Ordering::SeqCst), 1);
+        assert!(sync.reload_now().await.is_err());
+        assert!(
+            sync.handle()
+                .get()
+                .match_user("root", "127.0.0.1")
+                .is_some()
+        );
+
+        // 3. Missing `mysql.global_grants` fails non-retryably in 1 attempt and preserves prior snapshot.
+        {
+            let mut map = data.lock();
+            map.insert(k_global_priv.clone(), saved_gp);
+            map.remove(&k_global_grants).unwrap();
+        }
+        store.ts_calls.store(0, Ordering::SeqCst);
+        let err = load_privileges_from_storage_with_policy(
+            store.as_ref(),
+            &fast_policy,
+            Duration::from_secs(15),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("mysql.global_grants"),
+            "expected mysql.global_grants error, got {err}"
+        );
+        assert_eq!(store.ts_calls.load(Ordering::SeqCst), 1);
+        assert!(sync.reload_now().await.is_err());
+        assert!(
+            sync.handle()
+                .get()
+                .match_user("root", "127.0.0.1")
+                .is_some()
         );
 
         sync.shutdown();

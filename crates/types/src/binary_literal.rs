@@ -135,7 +135,7 @@ impl BinaryLiteral {
 /// `BinaryLiteral(b).Compare(BinaryLiteral(b2))` on borrowed bytes: compares after trimming
 /// leading zero bytes, the longer value is larger. Comparators over chunk cells call it
 /// without building an owned `BinaryLiteral` per comparison.
-// go: BinaryLiteral.Compare L1 (receiver and argument as borrowed bytes)
+// go: BinaryLiteral.Compare L2 (receiver and argument as borrowed bytes)
 pub fn compare_bytes(b: &[u8], b2: &[u8]) -> isize {
     let buf_b = trim_leading_zero_bytes(b);
     let buf_b2 = trim_leading_zero_bytes(b2);

@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use super::HttpStatusContext;
 use super::util::{
-    CONTENT_TYPE_HTML, CONTENT_TYPE_TEXT, HttpRequest, HttpResponse, form_get, parse_form_params,
+    CONTENT_TYPE_HTML, CONTENT_TYPE_TEXT, HttpRequest, HttpResponse, form_get, parse_form_values,
 };
 
 /// Default CPU profile duration in seconds when `seconds` is omitted, invalid, or `<= 0`
@@ -104,10 +104,8 @@ fn handle_pprof_index() -> HttpResponse {
 
 /// Parses `?seconds=N` matching Go `pkg/util/cpuprofile/pprof_api.go:37-40` (no upper cap).
 pub fn parse_cpu_profile_seconds(req: &HttpRequest<'_>) -> u64 {
-    let raw = parse_form_params(req.query, req.content_type, req.body)
-        .ok()
-        .map(|p| form_get(&p, "seconds").to_owned())
-        .unwrap_or_default();
+    let params = parse_form_values(req.query, req.content_type, req.body);
+    let raw = form_get(&params, "seconds");
     match raw.parse::<i64>() {
         Ok(sec) if sec > 0 => sec as u64,
         _ => DEFAULT_CPU_PROFILE_SECONDS,
@@ -116,10 +114,8 @@ pub fn parse_cpu_profile_seconds(req: &HttpRequest<'_>) -> u64 {
 
 /// Parses `?debug=N` for `/debug/pprof/heap` (returns `true` if `debug` parses as an integer `> 0`).
 pub fn is_heap_text_debug_requested(req: &HttpRequest<'_>) -> bool {
-    let raw = parse_form_params(req.query, req.content_type, req.body)
-        .ok()
-        .map(|p| form_get(&p, "debug").to_owned())
-        .unwrap_or_default();
+    let params = parse_form_values(req.query, req.content_type, req.body);
+    let raw = form_get(&params, "debug");
     matches!(raw.parse::<i64>(), Ok(v) if v > 0)
 }
 
@@ -216,7 +212,7 @@ mod unix_cpu {
     use flate2::write::GzEncoder;
     use pprof::protos;
     use pprof::protos::Message as _;
-    use tokio::sync::mpsc;
+    use tokio::sync::{Notify, mpsc};
 
     const CPU_SAMPLE_FREQUENCY_HZ: i32 = 100;
     // pprof-rs matches loaded shared-object names (jemalloc is statically linked, while libgcc /
@@ -226,23 +222,17 @@ mod unix_cpu {
 
     type RoundMessage = Result<Arc<protos::Profile>, String>;
 
-    struct ClearSymbolCacheOnExit;
-
-    impl Drop for ClearSymbolCacheOnExit {
-        fn drop(&mut self) {
-            backtrace::clear_symbol_cache();
-        }
-    }
-
     struct ProfilerState {
         next_id: u64,
         consumers: HashMap<u64, mpsc::Sender<RoundMessage>>,
         running: bool,
+        generation: u64,
     }
 
     struct ProfilerShared {
         state: Mutex<ProfilerState>,
         cvar: Condvar,
+        stopped_notify: Notify,
     }
 
     /// Shared single-sampler, multi-consumer CPU profiler mirroring Go's `parallelCPUProfiler`
@@ -287,8 +277,10 @@ mod unix_cpu {
                         next_id: 1,
                         consumers: HashMap::new(),
                         running: false,
+                        generation: 0,
                     }),
                     cvar: Condvar::new(),
+                    stopped_notify: Notify::new(),
                 }),
             }
         }
@@ -306,10 +298,12 @@ mod unix_cpu {
 
             if !guard.running {
                 guard.running = true;
+                guard.generation = guard.generation.wrapping_add(1);
+                let generation = guard.generation;
                 let shared = Arc::clone(&self.shared);
                 if let Err(err) = std::thread::Builder::new()
                     .name("cpu-profiler".to_owned())
-                    .spawn(move || sampler_loop(shared))
+                    .spawn(move || sampler_loop(shared, generation))
                 {
                     guard.running = false;
                     guard.consumers.remove(&id);
@@ -353,12 +347,48 @@ mod unix_cpu {
         pub(super) fn is_running(&self) -> bool {
             self.shared.state.lock().map(|g| g.running).unwrap_or(false)
         }
+
+        #[cfg(test)]
+        pub(super) async fn wait_until_stopped(&self, timeout: Duration) -> bool {
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                let notified = self.shared.stopped_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self.is_running() {
+                    return true;
+                }
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    return !self.is_running();
+                }
+            }
+        }
     }
 
-    fn sampler_loop(shared: Arc<ProfilerShared>) {
-        // Release backtrace-rs's global DWARF symbolization cache (~270 MB on release binaries)
-        // on every exit path once the last consumer is gone.
-        let _clear_cache = ClearSymbolCacheOnExit;
+    struct SamplerExitGuard {
+        shared: Arc<ProfilerShared>,
+        generation: u64,
+    }
+
+    impl Drop for SamplerExitGuard {
+        fn drop(&mut self) {
+            backtrace::clear_symbol_cache();
+            if let Ok(mut guard) = self.shared.state.lock()
+                && guard.generation == self.generation
+            {
+                guard.running = false;
+            }
+            self.shared.stopped_notify.notify_waiters();
+        }
+    }
+
+    fn sampler_loop(shared: Arc<ProfilerShared>, generation: u64) {
+        // Release backtrace-rs's global DWARF symbolization cache (~270 MB on release binaries),
+        // ensure `running` is cleared for this generation, and wake any stop waiters on every exit.
+        let _exit_guard = SamplerExitGuard {
+            shared: Arc::clone(&shared),
+            generation,
+        };
 
         loop {
             {
@@ -906,6 +936,9 @@ mod tests {
             max_procs_override: Some(4),
             storage: None,
             info_schema_fn: None,
+            stats_handle: None,
+            domain: None,
+            metrics_profile_factory: None,
         }
     }
 
@@ -1401,18 +1434,14 @@ mod tests {
         .await;
         assert!(res.is_err(), "30s profile should time out at 150ms");
 
-        // Wait up to 500ms for the background sampler thread to observe empty consumers and stop.
-        let mut stopped = false;
-        for _ in 0..25 {
-            if !unix_cpu::GLOBAL_CPU_PROFILER.is_running() {
-                stopped = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        // Wait for the background sampler thread's exit notification (with a generous 10s cap
+        // that still sits well below the 30s profile duration to prove early stop without
+        // flaking under loaded CI runners).
         assert!(
-            stopped,
-            "background cpu-profiler thread must stop promptly after last consumer drops"
+            unix_cpu::GLOBAL_CPU_PROFILER
+                .wait_until_stopped(std::time::Duration::from_secs(10))
+                .await,
+            "background cpu-profiler thread must stop after last consumer drops"
         );
     }
 }

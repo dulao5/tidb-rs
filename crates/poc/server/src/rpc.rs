@@ -512,7 +512,7 @@ fn pb_to_kill(e: &Executor) -> Result<(), String> {
 }
 
 /// Sends a remote `KILL` (`ExecType::TypeKill`) RPC to `target_server_id` via its status/gRPC port.
-// go: killRemoteConn L2 (looks up target status_port in etcd and sends /tikvpb.Tikv/Coprocessor over HTTP/2)
+// go: pkg/executor/simple.go killRemoteConn L2 (looks up target status_port in etcd and sends /tikvpb.Tikv/Coprocessor over HTTP/2)
 pub(crate) async fn send_remote_kill(
     info_syncer: &tidb_domain::infosync::InfoSyncer,
     target_server_id: u64,
@@ -1380,6 +1380,8 @@ mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: crate::status::OptimizeTraceStatusConfig::default(),
         };
         let status_task = tokio::spawn(async move {

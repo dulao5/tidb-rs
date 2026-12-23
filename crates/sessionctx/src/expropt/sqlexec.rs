@@ -30,6 +30,9 @@ pub struct RestrictedSqlOptions {
     /// Suppresses copying internal session warnings back to the caller's `StatementContext`
     /// (`sqlexec.ExecOptionIgnoreWarning`).
     pub ignore_warning: bool,
+    /// Optional per-statement `InspectionTableCache` to install on the internal session
+    /// (Go `SessionVars.InspectionTableCache` during `INSPECTION_RESULT`).
+    pub inspection_table_cache: Option<crate::variable::session::InspectionTableCache>,
 }
 
 /// Typed parameter value for [`SQLExecutor::exec_restricted_sql_async`] /

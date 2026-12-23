@@ -6,8 +6,8 @@ use tidb_base::Error;
 use tidb_planner::core::memtable_predicate_extractor::InspectionRuleTableExtractor;
 use tidb_types::datum::{Datum, new_string_datum};
 
+use crate::inspection_result::InspectionFilter;
 use crate::inspection_summary::INSPECTION_SUMMARY_RULES;
-use crate::metrics_reader::InspectionFilter;
 
 /// Ordered inspection rule names matching Go `inspectionRules`
 /// (`pkg/executor/inspection_result.go:100-106`).
@@ -50,6 +50,7 @@ impl InspectionRuleRetriever {
 
         let tps = InspectionFilter {
             set: self.extractor.types.clone(),
+            ..Default::default()
         };
         let mut final_rows = Vec::new();
 
