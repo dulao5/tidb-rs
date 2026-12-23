@@ -4698,6 +4698,7 @@ dependencies = [
  "flate2",
  "futures",
  "hashbrown 0.17.2",
+ "http",
  "parking_lot 0.12.5",
  "protobuf",
  "rand 0.8.8",

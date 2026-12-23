@@ -1567,7 +1567,7 @@ pub async fn fetch_history_hot_regions_from_node(
     if resp.status != 200 {
         return Err(errors::new(format!(
             "request http://{addr}{HOT_HISTORY_PATH} failed: {}",
-            resp.status
+            resp.status_text()
         )));
     }
     serde_json::from_slice(&resp.body).map_err(|e| {
@@ -4195,5 +4195,107 @@ mod tests {
         assert_eq!(frame.table_id, 123);
         assert_eq!(frame.index_name, "PRIMARY");
         assert_eq!(frame.index_values, vec!["hello", "42"]);
+    }
+
+    #[tokio::test]
+    async fn fetch_history_hot_regions_non_200_includes_canonical_reason() {
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem, DiagStorage,
+            DiagStoreMeta,
+        };
+        use tidb_kv::kv::KvFuture;
+
+        struct StatusMockDiag(u16);
+        impl DiagStorage for StatusMockDiag {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                let status = self.0;
+                Box::pin(async move {
+                    Ok(DiagHttpResponse {
+                        status,
+                        body: Vec::new(),
+                    })
+                })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+        }
+
+        let err = fetch_history_hot_regions_from_node(
+            &StatusMockDiag(404),
+            "10.0.0.1:2379",
+            &HistoryHotRegionsRequest::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "request http://10.0.0.1:2379/pd/api/v1/hotspot/regions/history failed: 404 Not Found"
+        );
     }
 }
