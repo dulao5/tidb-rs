@@ -8137,6 +8137,7 @@ mod kill_and_guard_tests {
             session_values: Vec<SessionValue>,
             warnings: Vec<SQLWarn>,
             current_db: Option<String>,
+            in_txn: bool,
             poc_runs: usize,
         }
 
@@ -8147,6 +8148,7 @@ mod kill_and_guard_tests {
                     session_values: Vec::new(),
                     warnings: Vec::new(),
                     current_db: None,
+                    in_txn: false,
                     poc_runs: 0,
                 }
             }
@@ -8172,7 +8174,7 @@ mod kill_and_guard_tests {
                 None
             }
             fn in_txn(&self) -> bool {
-                false
+                self.in_txn
             }
             fn values(&self) -> PocValues {
                 PocValues {
@@ -8328,8 +8330,10 @@ mod kill_and_guard_tests {
 
         // Sub-case C (M1): `SET SESSION_STATES` with `autocommit=0` + `tidb_read_staleness=-5` +
         // `time_zone='-03:30'` + `sql_mode` + `transaction_isolation` + user vars propagates to
-        // PoC-routed statements.
+        // PoC-routed statements (kept on PoC via an active PoC txn now that `tidb_read_staleness`
+        // runs on the new stack per D05.4).
         let poc_runs_before = poc.poc_runs;
+        poc.in_txn = true;
         let json1 = r#"{"current-db":"test","sys-vars":{"time_zone":"-03:30","autocommit":"0","tidb_read_staleness":"-5","sql_mode":"STRICT_TRANS_TABLES","transaction_isolation":"READ-COMMITTED"},"user-var-values":{"u":{"k":5,"b":"aGVsbG8="}},"status":0}"#;
         let sql1 = format!("SET SESSION_STATES '{json1}'");
         {
@@ -8340,15 +8344,16 @@ mod kill_and_guard_tests {
             router.reset_after_set_session_states(&mut poc);
         }
 
-        // `tidb_read_staleness` keeps queries on the PoC path (Router step 0) while `autocommit=0`
-        // is now handled on the new stack (`VS2-09`) and still propagated to PoC vars.
-        assert_eq!(router.session_condition(&poc), Some("tidb_read_staleness"));
+        // Active PoC transaction keeps queries on the PoC path (Router step 0) while
+        // `autocommit=0` and `tidb_read_staleness` are now handled on the new stack and still
+        // propagated to PoC vars.
+        assert_eq!(router.session_condition(&poc), Some("explicit transaction"));
         let query = "SELECT @@time_zone, @@autocommit, @@sql_mode, @@transaction_isolation";
         let resp = router.query(&mut poc, query).await.unwrap();
         assert_eq!(
             poc.poc_runs,
             poc_runs_before + 1,
-            "SELECT must route through PoC under tidb_read_staleness"
+            "SELECT must route through PoC under active PoC txn"
         );
         let Response::ResultSet(rs) = resp else {
             panic!("expected ResultSet");
