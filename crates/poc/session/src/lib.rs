@@ -10073,7 +10073,8 @@ mod kill_and_guard_tests {
             ServerSessionManager::new_standalone(),
             None,
             Arc::new(AtomicBool::new(true)),
-        );
+        )
+        .unwrap();
         let new_srv = Server::new_server(
             startup_cfg,
             Arc::new(StubDriver),

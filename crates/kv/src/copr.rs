@@ -1,3 +1,5 @@
+//! go-file: pkg/kv/kv.go
+//!
 //! Coprocessor-shared KV types sunk from `tidb-store::copr` to `tidb-kv` (N0 §4 rule 1,
 //! D07.3 spec §2.2 & §4.3):
 //! - [`Variables`] (`tikv.Variables`) and [`RateLimit`] (`util.RateLimit`), held by

@@ -1,3 +1,5 @@
+//! go-file: pkg/server/handler/upgrade_handler.go
+//!
 //! `POST /upgrade/{op}` (`pkg/server/handler/upgrade_handler.go`, block `D03.2`).
 
 use std::collections::BTreeMap;

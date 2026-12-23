@@ -37,6 +37,10 @@ use super::{CharsetASCII, CharsetBin, CharsetGBK, CharsetLatin1, CharsetUTF8, Ch
 ///
 /// The variants are Go's `EncodingUTF8Impl`, `EncodingUTF8MB3StrictImpl`,
 /// `EncodingASCIIImpl`, `EncodingLatin1Impl`, `EncodingBinImpl` and `EncodingGBKImpl`.
+// go: pkg/parser/charset/encoding_utf8.go init L2 (M-SELF: Encoding enum dispatch replaces Go init() self-pointer wiring)
+// go: pkg/parser/charset/encoding_latin1.go init L2 (M-SELF: Encoding enum dispatch replaces Go init() self-pointer wiring)
+// go: pkg/parser/charset/encoding_ascii.go init L2 (M-SELF: Encoding enum dispatch replaces Go init() self-pointer wiring)
+// go: pkg/parser/charset/encoding_bin.go init L2 (M-SELF: Encoding enum dispatch replaces Go init() self-pointer wiring)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoding {
     /// `*encodingUTF8`: TiDB's default encoding.

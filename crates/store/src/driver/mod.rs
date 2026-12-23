@@ -955,6 +955,22 @@ impl MvccStorage for TikvStore {
             Ok(helper::project_mvcc_response(resp))
         })
     }
+
+    // glue: delegates tidb_kv::kv::MvccStorage to store/helper Helper.GetMvccByStartTs (D03.2 S2a)
+    fn get_mvcc_by_start_ts<'a>(
+        &'a self,
+        start_ts: u64,
+        start_key: &'a [u8],
+        end_key: &'a [u8],
+    ) -> KvFuture<'a, Option<tidb_kv::kv::MvccKV>> {
+        let start_key = start_key.to_vec();
+        let end_key = end_key.to_vec();
+        Box::pin(async move {
+            helper::new_helper(self)
+                .get_mvcc_by_start_ts(start_ts, start_key, end_key)
+                .await
+        })
+    }
 }
 
 #[cfg(test)]

@@ -12,6 +12,23 @@
 //!   ported (spec §4): the cascades-only `Hash64`/`Equals` (EXC.B). `EqualByExprAndID` and
 //!   `resolveIndicesByVirtualExpr` need `ScalarFunction.Equal` and come with part 2.
 
+// go-exception: EXC.B Column.Hash64 (cascades base.HashEquals only, D08.1 spec §4)
+// go-exception: EXC.B CorrelatedColumn.Hash64 (cascades base.HashEquals only, D08.1 spec §4)
+// go-exception: EXC.B CorrelatedColumn.Equals (cascades base.HashEquals only, D08.1 spec §4)
+// go-exception: M-EVAL Column.VecEvalDecimal (RPN driver copies column directly, N4 §3.3)
+// go-exception: M-EVAL Column.VecEvalTime (RPN driver copies column directly, N4 §3.3)
+// go-exception: M-EVAL Column.VecEvalDuration (RPN driver copies column directly, N4 §3.3)
+// go-exception: M-EVAL Column.VecEvalJSON (RPN driver copies column directly, N4 §3.3)
+// go-exception: M-EVAL Column.VecEvalVectorFloat32 (RPN driver copies column directly, N4 §3.3)
+// go-exception: M-EVAL CorrelatedColumn.VecEvalInt (RPN driver reads correlated slot directly, N4 §3.3)
+// go-exception: M-EVAL CorrelatedColumn.VecEvalReal (RPN driver reads correlated slot directly, N4 §3.3)
+// go-exception: M-EVAL CorrelatedColumn.VecEvalString (RPN driver reads correlated slot directly, N4 §3.3)
+// go-exception: M-EVAL CorrelatedColumn.VecEvalDecimal (RPN driver reads correlated slot directly, N4 §3.3)
+// go-exception: M-EVAL CorrelatedColumn.VecEvalTime (RPN driver reads correlated slot directly, N4 §3.3)
+// go-exception: M-EVAL CorrelatedColumn.VecEvalDuration (RPN driver reads correlated slot directly, N4 §3.3)
+// go-exception: M-EVAL CorrelatedColumn.VecEvalJSON (RPN driver reads correlated slot directly, N4 §3.3)
+// go-exception: M-EVAL CorrelatedColumn.VecEvalVectorFloat32 (RPN driver reads correlated slot directly, N4 §3.3)
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};

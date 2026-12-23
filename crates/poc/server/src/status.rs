@@ -1,3 +1,5 @@
+//! go-file: pkg/server/http_status.go
+//!
 //! The status port (Go TiDB's `--status`, block `D03.2`):
 //!
 //! Thin TCP/TLS/cmux/HTTP + gRPC transport adapter delegating HTTP status-port routes
@@ -15,7 +17,9 @@
 //! splits the port the same way): the TiDB coprocessor and diagnostics services that Go TiDB calls
 //! on every node's status port (issue #161, `docs/adr/0006-metrics.md`).
 
-use std::collections::{BTreeMap, HashSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -41,6 +45,7 @@ use hyper::header::HeaderValue;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioExecutor;
 use hyper_util::rt::TokioIo;
+use hyper_util::rt::TokioTimer;
 use hyper_util::server::conn::auto;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -67,11 +72,7 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PLAINTEXT_HEADER_BYTES: usize = 8 * 1024;
 
 /// Async callback invoked by `POST /labels` to publish updated labels to etcd.
-pub type LabelUpdater = Arc<
-    dyn Fn(BTreeMap<String, String>) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
-        + Send
-        + Sync,
->;
+pub use tidb_server::http_status::LabelUpdater;
 
 /// Bound on single cross-node `/optimize_trace/dump/{filename}?forward=true` peer request.
 const OPTIMIZE_TRACE_FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -122,6 +123,10 @@ pub struct StatusInfo {
     pub log_file: String,
     /// Server-side `kv.TiDB` coprocessor DAG handler (`D12.13 CSD8c`).
     pub coprocessor: Option<Arc<tidb_server::coprocessor::CoprocessorServer>>,
+    /// Live `Domain` handle for `/stats/dump/*` and domain-backed status handlers (`D03.2` S3).
+    pub domain: Option<Arc<tidb_domain::Domain>>,
+    /// Optional internal-session SQL factory for `GET /metrics/profile` (`D03.2` S4b).
+    pub metrics_profile_factory: Option<tidb_server::http_status::MetricsProfileSessionFactory>,
     /// `GET /optimize_trace/dump/{filename}` handler config (`D03.2` / `D14.2 O-4b`).
     pub optimize_trace: OptimizeTraceStatusConfig,
 }
@@ -165,9 +170,65 @@ impl StatusInfo {
                 forward_get: Some(forward_get),
             },
             route_trace: Some(route_trace),
+            heap_profiler: build_heap_profiler(),
             max_procs_override: None,
+            storage: self.coprocessor.as_ref().map(|c| c.store()),
+            info_schema_fn: self.coprocessor.as_ref().map(|c| c.info_schema_provider()),
+            stats_handle: self.coprocessor.as_ref().and_then(|c| c.stats_handle()),
+            domain: self.domain.clone(),
+            metrics_profile_factory: self.metrics_profile_factory.clone(),
         }
     }
+}
+
+/// Builds the `/debug/pprof/heap` jemalloc profiler callback (`D03.2` S4a).
+///
+/// Never panics and never auto-activates jemalloc profiling: respects both build-time
+/// (`--no-default-features`) and runtime (`_RJEM_MALLOC_CONF=prof:false` / `prof_active:false`)
+/// kill switches by returning `501 Not Implemented` outcomes.
+#[cfg(all(feature = "heap-prof", target_os = "linux"))]
+fn build_heap_profiler() -> Option<tidb_server::http_status::HeapProfilerFn> {
+    Some(Arc::new(|| {
+        Box::pin(async {
+            let Some(ctl) = jemalloc_pprof::PROF_CTL.as_ref() else {
+                return tidb_server::http_status::HeapProfileOutcome::DisabledAtRuntime;
+            };
+            match tokio::task::spawn_blocking(move || {
+                let mut prof_ctl = ctl.blocking_lock();
+                if !prof_ctl.activated() {
+                    return tidb_server::http_status::HeapProfileOutcome::InactiveAtRuntime;
+                }
+                let dump_res = prof_ctl.dump_pprof();
+                drop(prof_ctl);
+                tidb_server::http_status::pprof_http::clear_symbol_cache_if_cpu_idle();
+                match dump_res {
+                    Ok(bytes) => {
+                        match tidb_server::http_status::pprof_http::strip_heap_allocator_frames(
+                            &bytes,
+                        ) {
+                            Ok(cleaned) => {
+                                tidb_server::http_status::HeapProfileOutcome::Ok(cleaned)
+                            }
+                            Err(err) => tidb_server::http_status::HeapProfileOutcome::Error(err),
+                        }
+                    }
+                    Err(err) => {
+                        tidb_server::http_status::HeapProfileOutcome::Error(err.to_string())
+                    }
+                }
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => tidb_server::http_status::HeapProfileOutcome::Error(err.to_string()),
+            }
+        })
+    }))
+}
+
+#[cfg(not(all(feature = "heap-prof", target_os = "linux")))]
+fn build_heap_profiler() -> Option<tidb_server::http_status::HeapProfilerFn> {
+    None
 }
 
 impl std::fmt::Debug for StatusInfo {
@@ -369,6 +430,7 @@ impl ResolvesServerCert for NoClusterCertResolver {
 /// When `cluster-ssl-ca` is set without `cluster-ssl-cert`/`cluster-ssl-key`, outbound clients
 /// may still use CA-only TLS while the status port remains on TLS with [`NoClusterCertResolver`]
 /// so it never falls back to plaintext HTTP.
+// go: Server.SetCNChecker L2 (uses rustls ClientCertVerifier for cluster-verify-cn instead of Go tls.Config.VerifyPeerCertificate)
 pub fn build_cluster_tls_config(
     security: &tidb_base::config::Security,
 ) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
@@ -663,6 +725,8 @@ pub async fn serve(listener: TcpListener, info: StatusInfo, shutdown: impl Futur
 
 /// Serve the status API on `listener` until `shutdown` completes, explicitly spawning every
 /// accepted HTTP/gRPC connection task onto `ctrl_handle` (`#474 R-5`, `#542 Part 4`).
+// go: Server.startStatusHTTP L2 (runs status HTTP/gRPC server accept loop on ControlRuntime instead of Go goroutine)
+// go: Server.listenStatusHTTPServer L2 (receives pre-bound status TcpListener from poc-server startup and logs Go listening addr)
 pub async fn serve_on(
     listener: TcpListener,
     info: StatusInfo,
@@ -802,6 +866,7 @@ async fn serve_tls_connection(
     }
 }
 
+// go: Server.startStatusServerAndRPCServer L2 (multiplexes HTTP status and gRPC over one hyper auto HTTP/1.1+HTTP/2 connection instead of Go cmux)
 async fn serve_http_connection<S>(stream: S, info: Arc<StatusInfo>, peer: std::net::SocketAddr)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -826,7 +891,27 @@ where
             Ok::<_, Infallible>(resp)
         }
     });
-    if let Err(e) = auto::Builder::new(TokioExecutor::new())
+    let rpc_cfg = tidb_server::coprocessor::RpcServerConfig::from_config(
+        &tidb_base::config::get_global_config(),
+    );
+    let mut builder = auto::Builder::new(TokioExecutor::new());
+    {
+        let mut h2 = builder.http2();
+        h2.timer(TokioTimer::new());
+        if rpc_cfg.max_concurrent_streams > 0 {
+            h2.max_concurrent_streams(rpc_cfg.max_concurrent_streams);
+        }
+        if rpc_cfg.initial_window_size > 0 {
+            h2.initial_stream_window_size(rpc_cfg.initial_window_size);
+        }
+        if !rpc_cfg.keepalive_time.is_zero() {
+            h2.keep_alive_interval(Some(rpc_cfg.keepalive_time));
+        }
+        if !rpc_cfg.keepalive_timeout.is_zero() {
+            h2.keep_alive_timeout(rpc_cfg.keepalive_timeout);
+        }
+    }
+    if let Err(e) = builder
         .serve_connection(TokioIo::new(stream), service)
         .await
     {
@@ -1280,6 +1365,8 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -1582,6 +1669,8 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: log_path.to_string_lossy().into_owned(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -1783,6 +1872,8 @@ pub(crate) mod tests {
                 shadow_mismatches: None,
                 log_file: String::new(),
                 coprocessor: None,
+                domain: None,
+                metrics_profile_factory: None,
                 optimize_trace: OptimizeTraceStatusConfig::default(),
             };
             let handle = tokio::spawn(async move {
@@ -1871,6 +1962,8 @@ pub(crate) mod tests {
                     shadow_mismatches: None,
                     log_file: String::new(),
                     coprocessor: None,
+                    domain: None,
+                    metrics_profile_factory: None,
                     optimize_trace: OptimizeTraceStatusConfig::default(),
                 };
                 let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2083,6 +2176,8 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -2266,6 +2361,8 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -2467,6 +2564,8 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -3082,6 +3181,8 @@ pub(crate) mod tests {
             shadow_mismatches: Some(buf),
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -3231,6 +3332,8 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: OptimizeTraceStatusConfig {
                 info_syncer: None,
                 advertise_address: "127.0.0.1".to_owned(),
@@ -3288,6 +3391,8 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
+            metrics_profile_factory: None,
             optimize_trace: OptimizeTraceStatusConfig {
                 info_syncer: Some(info_syncer_a),
                 advertise_address: "127.0.0.1".to_owned(),
@@ -3315,20 +3420,25 @@ pub(crate) mod tests {
         );
         assert_eq!(body.as_bytes(), local_zip);
 
-        // 2. Empty filename / encoded path separators on canonical paths -> 400 Bad Request;
-        //    non-canonical `..` paths -> 301 Moved Permanently (matching Go ServeMux / gorilla/mux).
-        for bad in [
+        // 2. Multi-segment / empty / encoded-slash paths under `/optimize_trace/dump/` fall through
+        //    to 404 (matching Go gorilla/mux `{filename}` single-segment route); encoded backslash
+        //    is rejected with 400 Bad Request; non-canonical `..` paths -> 301 Moved Permanently.
+        for unmatched in [
             "/optimize_trace/dump/",
             "/optimize_trace/dump/a/b.zip",
             "/optimize_trace/dump/a%2fb.zip",
-            "/optimize_trace/dump/a%5cb.zip",
         ] {
-            let resp = get(addr_a, bad).await;
+            let resp = get(addr_a, unmatched).await;
             assert!(
-                resp.starts_with("HTTP/1.1 400 Bad Request"),
-                "{bad}: {resp}"
+                resp.starts_with("HTTP/1.1 404 Not Found"),
+                "{unmatched}: {resp}"
             );
         }
+        let backslash_resp = get(addr_a, "/optimize_trace/dump/a%5cb.zip").await;
+        assert!(
+            backslash_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "/optimize_trace/dump/a%5cb.zip: {backslash_resp}"
+        );
         for (non_canon, want_loc) in [
             ("/optimize_trace/dump/..", "location: /optimize_trace\r\n"),
             (

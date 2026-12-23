@@ -20,7 +20,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied;
 use tidb_base::go_args;
 use tidb_base::gostd::json::{self as gojson, Value as GoJsonValue};
@@ -39,7 +38,8 @@ use tidb_infoschema::memtables::{
     TableClusterConfig, TableClusterHardware, TableClusterInfo, TableClusterLoad, TableClusterLog,
     TableClusterSystemInfo, TableCollationCharacterSetApplicability, TableCollations,
     TableColumnPrivileges, TableColumns, TableConstraints, TableDDLJobs, TableDataLockWaits,
-    TableDeadlocks, TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
+    TableDeadlocks, TableEngines, TableInspectionResult, TableInspectionRules,
+    TableInspectionSummary, TableKeyColumn, TableKeywords, TableMemoryUsage,
     TableMemoryUsageOpsHistory, TableMetricSummary, TableMetricSummaryByLabel, TableMetricTables,
     TablePartitions, TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst,
     TableResourceGroups, TableRunawayWatches, TableSchemaPrivileges, TableSchemata, TableSequences,
@@ -55,11 +55,15 @@ use tidb_model::{ColumnInfo, TableInfo};
 use tidb_planner::PhysicalPlan;
 use tidb_planner::core::memtable_predicate_extractor::{
     ClusterLogTableExtractor, ClusterTableExtractor, HotRegionsHistoryTableExtractor,
+    InspectionResultTableExtractor, InspectionRuleTableExtractor, InspectionSummaryTableExtractor,
     MetricSummaryTableExtractor, MetricTableExtractor, SlowQueryExtractor,
     TableStorageStatsExtractor, TiFlashSystemTableExtractor, TikvRegionPeersExtractor,
 };
 use tidb_planner::core::physical_plans::PhysicalMemTable;
 use tidb_sessionctx::stmtctx::StatementContext;
+use tidb_sessionctx::variable::session::{
+    InspectionTableCache, InspectionTableSnapshot, SessionVars,
+};
 use tidb_sessionctx::variable::varsutil::tidb_opt_on;
 use tidb_store::driver::helper::{
     Helper, HistoryHotRegion, HistoryHotRegions, HistoryHotRegionsRequest, PdRegionInfo,
@@ -83,6 +87,9 @@ use crate::infoschema_reader::{
     TiFlashSystemTableRetriever, adjust_columns, build_runaway_watches_rows,
     build_servers_info_rows, build_user_attributes_rows, build_variables_info_rows,
 };
+use crate::inspection_common::InspectionRuleRetriever;
+use crate::inspection_result::InspectionResultRetriever;
+use crate::inspection_summary::InspectionSummaryRetriever;
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor_v2,
 };
@@ -153,12 +160,25 @@ pub(crate) enum Retriever {
     MetricsSummary(Box<MetricsSummaryRetriever>),
     /// `MetricsSummaryByLabelRetriever` (`D12.15` P3: `INFORMATION_SCHEMA.METRICS_SUMMARY_BY_LABEL`).
     MetricsSummaryByLabel(Box<MetricsSummaryByLabelRetriever>),
+    /// `inspectionRuleRetriever` (`D12.15` P4: `INFORMATION_SCHEMA.INSPECTION_RULES`).
+    InspectionRule(Box<InspectionRuleRetriever>),
+    /// `inspectionSummaryRetriever` (`D12.15` P4: `INFORMATION_SCHEMA.INSPECTION_SUMMARY`).
+    InspectionSummary(Box<InspectionSummaryRetriever>),
+    /// `inspectionResultRetriever` (`D12.15` P5: `INFORMATION_SCHEMA.INSPECTION_RESULT`).
+    InspectionResult(Box<InspectionResultRetriever>),
     /// Test-only retriever double for verifying `MemTableReaderExec.Close` stats registration.
     #[cfg(test)]
     CustomStats {
         stats: Option<Box<dyn RuntimeStats>>,
         closed: Arc<std::sync::atomic::AtomicBool>,
         close_err: Option<String>,
+    },
+    /// Test-only retriever double for verifying `InspectionTableCache` behavior in `Next`.
+    #[cfg(test)]
+    CustomCacheable {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        result: Result<Vec<Vec<Datum>>, Error>,
+        returned: bool,
     },
 }
 
@@ -181,7 +201,10 @@ impl Retriever {
             | Retriever::ClusterServerInfo(_)
             | Retriever::Metric(_)
             | Retriever::MetricsSummary(_)
-            | Retriever::MetricsSummaryByLabel(_) => DummyCloser.close(),
+            | Retriever::MetricsSummaryByLabel(_)
+            | Retriever::InspectionRule(_)
+            | Retriever::InspectionSummary(_)
+            | Retriever::InspectionResult(_) => DummyCloser.close(),
             Retriever::ClusterLog(r) => r.close(),
             Retriever::SlowQuery(r) => r.close().await,
             Retriever::StmtSummaryV2(r) => r.close_async().await,
@@ -195,6 +218,8 @@ impl Retriever {
                     None => Ok(()),
                 }
             }
+            #[cfg(test)]
+            Retriever::CustomCacheable { .. } => DummyCloser.close(),
         }
     }
 
@@ -216,12 +241,17 @@ impl Retriever {
             | Retriever::ClusterServerInfo(_)
             | Retriever::Metric(_)
             | Retriever::MetricsSummary(_)
-            | Retriever::MetricsSummaryByLabel(_) => DummyCloser.get_runtime_stats(),
+            | Retriever::MetricsSummaryByLabel(_)
+            | Retriever::InspectionRule(_)
+            | Retriever::InspectionSummary(_)
+            | Retriever::InspectionResult(_) => DummyCloser.get_runtime_stats(),
             Retriever::ClusterLog(r) => r.get_runtime_stats(),
             Retriever::SlowQuery(r) => r.get_runtime_stats(),
             Retriever::StmtSummaryV2(r) => r.get_runtime_stats(),
             #[cfg(test)]
             Retriever::CustomStats { stats, .. } => stats.as_ref().map(|s| s.clone_stats()),
+            #[cfg(test)]
+            Retriever::CustomCacheable { .. } => DummyCloser.get_runtime_stats(),
         }
     }
 }
@@ -231,10 +261,75 @@ pub struct MemTableReaderExec {
     base: BaseExecutorV2,
     table: Arc<TableInfo>,
     retriever: Retriever,
-    // cacheRetrieved: the inspection cache is for the cluster diagnostics tables only.
+    /// Shared per-statement inspection table cache captured from `SessionVars` in
+    /// `build_mem_table` (`None` outside inspection mode, N2).
+    inspection_table_cache: Option<InspectionTableCache>,
+    /// Indicates whether this executor has already served rows from `inspection_table_cache`.
+    cache_retrieved: bool,
 }
 
 impl MemTableReaderExec {
+    // glue: MemTableReaderExec constructor capturing InspectionTableCache from SessionVars (N2)
+    fn new(
+        vars: &SessionVars,
+        sql_killer: &Arc<tidb_memory::sqlkiller::SqlKiller>,
+        schema: Option<tidb_expression::Schema>,
+        id: isize,
+        table: Arc<TableInfo>,
+        retriever: Retriever,
+    ) -> Self {
+        Self {
+            base: new_base_executor_v2(vars, sql_killer, schema, id, Vec::new()),
+            table,
+            retriever,
+            inspection_table_cache: vars.inspection_table_cache.as_ref().map(Arc::clone),
+            cache_retrieved: false,
+        }
+    }
+
+    // glue: memTableRetriever.retrieve dispatch
+    async fn retrieve_rows(&mut self, ctx: &ExecCtx) -> Result<Vec<Vec<Datum>>, Error> {
+        match &mut self.retriever {
+            Retriever::Dummy(r) => r.retrieve(),
+            Retriever::StmtSummary(r) => r.retrieve(),
+            Retriever::StmtSummaryV2(r) => r.retrieve().await,
+            Retriever::MemTable(r) => r.retrieve_with_stmt(Some(ctx.stmt.as_ref())).await,
+            Retriever::HugeMemTable(r) => r.retrieve(ctx),
+            Retriever::TiDBTrx(r) => r.retrieve().await,
+            Retriever::Deadlocks(r) => r.retrieve().await,
+            Retriever::DataLockWaits(r) => r.retrieve().await,
+            Retriever::TiFlashSystemTable(r) => r.retrieve().await,
+            Retriever::TikvRegionPeers(r) => r.retrieve().await,
+            Retriever::TableStorageStats(r) => r.retrieve().await,
+            Retriever::HotRegionsHistory(r) => r.retrieve(ctx).await,
+            Retriever::ClusterServerInfo(r) => r.retrieve(Some(ctx.stmt.as_ref())).await,
+            Retriever::ClusterLog(r) => r.retrieve(Some(ctx.stmt.as_ref())).await,
+            Retriever::ClusterConfig(r) => r.retrieve(Some(ctx.stmt.as_ref())).await,
+            Retriever::SlowQuery(r) => r.retrieve(ctx).await,
+            Retriever::Metric(r) => r.retrieve().await,
+            Retriever::MetricsSummary(r) => r.retrieve(Some(ctx.stmt.as_ref())).await,
+            Retriever::MetricsSummaryByLabel(r) => r.retrieve(Some(ctx.stmt.as_ref())).await,
+            Retriever::InspectionRule(r) => r.retrieve(),
+            Retriever::InspectionSummary(r) => r.retrieve(Some(ctx.stmt.as_ref())).await,
+            Retriever::InspectionResult(r) => r.retrieve(Some(ctx.stmt.as_ref())).await,
+            #[cfg(test)]
+            Retriever::CustomStats { .. } => Ok(Vec::new()),
+            #[cfg(test)]
+            Retriever::CustomCacheable {
+                calls,
+                result,
+                returned,
+            } => {
+                if *returned {
+                    return Ok(Vec::new());
+                }
+                *returned = true;
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                result.clone()
+            }
+        }
+    }
+
     /// `MemTableReaderExec.isInspectionCacheableTable` (`pkg/executor/memtable_reader.go:83-94`).
     // go: MemTableReaderExec.isInspectionCacheableTable L1
     pub fn is_inspection_cacheable_table(&self, tbl_name: &str) -> bool {
@@ -319,7 +414,7 @@ pub(crate) async fn fetch_cluster_topology(
 /// Lazy transaction activation (`sctx.activate_txn()`) and session context capture happen here,
 /// before `Executor::open`, because `open(&mut self, _ctx: &ExecCtx)` does not hold the session
 /// (N2).
-// go: executorBuilder.buildMemTable L2 (D12.13 IS/SM/RL/CSD, statements_summary v1, and D14.2 SLOW_QUERY / CLUSTER_SLOW_QUERY implemented; fallback catch-all for remaining D12.15 Prometheus metrics/inspection tables is defense in depth since precheck D06.6 and extractor D10.11 stop them first)
+// go: executorBuilder.buildMemTable L2 (D12.13 IS/SM/RL/CSD, D14.2/D14.3 statements_summary & slow_query, and D12.15 METRICS_SCHEMA/METRICS_SUMMARY*/INSPECTION_* implemented)
 pub async fn build_mem_table(
     sctx: &mut dyn SessionContext,
     v: &PhysicalMemTable,
@@ -328,17 +423,14 @@ pub async fn build_mem_table(
     if is_stmt_summary_table(name_l) {
         let retriever = build_stmt_summary_retriever_from_plan(sctx, v)?;
         let vars = sctx.get_session_vars();
-        return Ok(Box::new(MemTableReaderExec {
-            base: new_base_executor_v2(
-                vars,
-                &sctx.sql_killer(),
-                Some(v.schema().clone()),
-                v.id() as isize,
-                Vec::new(),
-            ),
-            table: Arc::clone(&v.table),
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
             retriever,
-        }));
+        )));
     }
 
     if is_ported_infoschema_table(&v.table.name.o) {
@@ -455,17 +547,14 @@ pub async fn build_mem_table(
             .with_cluster_context(store, cluster_topo)
             .with_analyze_jobs(analyze_jobs),
         ));
-        return Ok(Box::new(MemTableReaderExec {
-            base: new_base_executor_v2(
-                vars,
-                &sctx.sql_killer(),
-                Some(v.schema().clone()),
-                v.id() as isize,
-                Vec::new(),
-            ),
-            table: Arc::clone(&v.table),
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
             retriever,
-        }));
+        )));
     }
 
     if v.table.name.o.as_str() == TableColumns {
@@ -507,17 +596,14 @@ pub async fn build_mem_table(
             .await?,
         ));
         let vars = sctx.get_session_vars();
-        return Ok(Box::new(MemTableReaderExec {
-            base: new_base_executor_v2(
-                vars,
-                &sctx.sql_killer(),
-                Some(v.schema().clone()),
-                v.id() as isize,
-                Vec::new(),
-            ),
-            table: Arc::clone(&v.table),
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
             retriever,
-        }));
+        )));
     }
 
     if matches!(v.table.name.o.as_str(), TableTiDBTrx | ClusterTableTiDBTrx) {
@@ -542,17 +628,14 @@ pub async fn build_mem_table(
             )
             .with_instance_addr(instance_addr),
         ));
-        return Ok(Box::new(MemTableReaderExec {
-            base: new_base_executor_v2(
-                vars,
-                &sctx.sql_killer(),
-                Some(v.schema().clone()),
-                v.id() as isize,
-                Vec::new(),
-            ),
-            table: Arc::clone(&v.table),
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
             retriever,
-        }));
+        )));
     }
 
     if v.table.name.o.as_str() == TableDDLJobs {
@@ -615,17 +698,14 @@ pub async fn build_mem_table(
             )
             .with_instance_addr(instance_addr),
         ));
-        return Ok(Box::new(MemTableReaderExec {
-            base: new_base_executor_v2(
-                vars,
-                &sctx.sql_killer(),
-                Some(v.schema().clone()),
-                v.id() as isize,
-                Vec::new(),
-            ),
-            table: Arc::clone(&v.table),
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
             retriever,
-        }));
+        )));
     }
 
     if v.table.name.o.as_str() == TableDataLockWaits {
@@ -653,17 +733,14 @@ pub async fn build_mem_table(
             vars.user.clone(),
             kv_vars,
         )));
-        return Ok(Box::new(MemTableReaderExec {
-            base: new_base_executor_v2(
-                vars,
-                &sctx.sql_killer(),
-                Some(v.schema().clone()),
-                v.id() as isize,
-                Vec::new(),
-            ),
-            table: Arc::clone(&v.table),
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
             retriever,
-        }));
+        )));
     }
 
     if matches!(
@@ -689,17 +766,14 @@ pub async fn build_mem_table(
             store,
             extractor,
         )));
-        return Ok(Box::new(MemTableReaderExec {
-            base: new_base_executor_v2(
-                vars,
-                &sctx.sql_killer(),
-                Some(v.schema().clone()),
-                v.id() as isize,
-                Vec::new(),
-            ),
-            table: Arc::clone(&v.table),
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
             retriever,
-        }));
+        )));
     }
 
     if v.table.name.o.as_str() == TableClusterConfig {
@@ -731,17 +805,14 @@ pub async fn build_mem_table(
             cluster_topo,
             store,
         )));
-        return Ok(Box::new(MemTableReaderExec {
-            base: new_base_executor_v2(
-                vars,
-                &sctx.sql_killer(),
-                Some(v.schema().clone()),
-                v.id() as isize,
-                Vec::new(),
-            ),
-            table: Arc::clone(&v.table),
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
             retriever,
-        }));
+        )));
     }
 
     if v.table.name.o.as_str() == TableTiKVRegionPeers {
@@ -758,17 +829,14 @@ pub async fn build_mem_table(
         let vars = sctx.get_session_vars();
         let retriever =
             Retriever::TikvRegionPeers(Box::new(TikvRegionPeersRetriever::new(extractor, store)));
-        return Ok(Box::new(MemTableReaderExec {
-            base: new_base_executor_v2(
-                vars,
-                &sctx.sql_killer(),
-                Some(v.schema().clone()),
-                v.id() as isize,
-                Vec::new(),
-            ),
-            table: Arc::clone(&v.table),
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
             retriever,
-        }));
+        )));
     }
 
     if v.table.name.o.as_str() == TableStorageStats {
@@ -797,17 +865,14 @@ pub async fn build_mem_table(
             vars.active_roles.clone(),
             store,
         )));
-        return Ok(Box::new(MemTableReaderExec {
-            base: new_base_executor_v2(
-                vars,
-                &sctx.sql_killer(),
-                Some(v.schema().clone()),
-                v.id() as isize,
-                Vec::new(),
-            ),
-            table: Arc::clone(&v.table),
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
             retriever,
-        }));
+        )));
     }
 
     if v.table.name.o.as_str() == TableTiDBHotRegionsHistory {
@@ -846,17 +911,14 @@ pub async fn build_mem_table(
             has_process_priv,
             time_zone,
         )));
-        return Ok(Box::new(MemTableReaderExec {
-            base: new_base_executor_v2(
-                vars,
-                &sctx.sql_killer(),
-                Some(v.schema().clone()),
-                v.id() as isize,
-                Vec::new(),
-            ),
-            table: Arc::clone(&v.table),
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
             retriever,
-        }));
+        )));
     }
 
     if matches!(
@@ -896,17 +958,14 @@ pub async fn build_mem_table(
             cluster_topo,
             store,
         )));
-        return Ok(Box::new(MemTableReaderExec {
-            base: new_base_executor_v2(
-                vars,
-                &sctx.sql_killer(),
-                Some(v.schema().clone()),
-                v.id() as isize,
-                Vec::new(),
-            ),
-            table: Arc::clone(&v.table),
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
             retriever,
-        }));
+        )));
     }
 
     if v.table.name.o.as_str() == TableClusterLog {
@@ -940,17 +999,14 @@ pub async fn build_mem_table(
             cluster_topo,
             store,
         )));
-        return Ok(Box::new(MemTableReaderExec {
-            base: new_base_executor_v2(
-                vars,
-                &sctx.sql_killer(),
-                Some(v.schema().clone()),
-                v.id() as isize,
-                Vec::new(),
-            ),
-            table: Arc::clone(&v.table),
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
             retriever,
-        }));
+        )));
     }
 
     if v.table.name.o.eq_ignore_ascii_case(TableSlowQuery)
@@ -998,17 +1054,14 @@ pub async fn build_mem_table(
             session_input,
         )));
         let vars = sctx.get_session_vars();
-        return Ok(Box::new(MemTableReaderExec {
-            base: new_base_executor_v2(
-                vars,
-                &sctx.sql_killer(),
-                Some(v.schema().clone()),
-                v.id() as isize,
-                Vec::new(),
-            ),
-            table: Arc::clone(&v.table),
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
             retriever,
-        }));
+        )));
     }
 
     if v.db_name.l == tidb_infoschema::metadef::MetricSchemaName.l {
@@ -1025,17 +1078,14 @@ pub async fn build_mem_table(
             vars.fields.metric_schema_range_duration,
             vars.fields.metric_schema_step,
         )));
-        return Ok(Box::new(MemTableReaderExec {
-            base: new_base_executor_v2(
-                vars,
-                &sctx.sql_killer(),
-                Some(v.schema().clone()),
-                v.id() as isize,
-                Vec::new(),
-            ),
-            table: Arc::clone(&v.table),
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
             retriever,
-        }));
+        )));
     }
 
     if v.db_name.l == tidb_infoschema::metadef::InformationSchemaName.l
@@ -1073,23 +1123,94 @@ pub async fn build_mem_table(
                 restricted_sql,
             )))
         };
-        return Ok(Box::new(MemTableReaderExec {
-            base: new_base_executor_v2(
-                vars,
-                &sctx.sql_killer(),
-                Some(v.schema().clone()),
-                v.id() as isize,
-                Vec::new(),
-            ),
-            table: Arc::clone(&v.table),
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
             retriever,
-        }));
+        )));
     }
 
-    // Defense in depth: precheck (D06.6) and extractor (D10.11) stop unported Prometheus
-    // metrics/inspection tables earlier; remaining 74 metrics_reader / inspection_* functions
-    // are tracked in follow-up block D12.15 (owner Option B, DM card 6050facb).
-    Err(blocked("D12.15", "a memory table (buildMemTable)"))
+    if v.db_name.l == tidb_infoschema::metadef::InformationSchemaName.l
+        && v.table.name.l == TableInspectionRules.to_ascii_lowercase()
+    {
+        let extractor = v
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<InspectionRuleTableExtractor>())
+            .cloned()
+            .unwrap_or_default();
+        let vars = sctx.get_session_vars();
+        let retriever =
+            Retriever::InspectionRule(Box::new(InspectionRuleRetriever::new(extractor)));
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
+            retriever,
+        )));
+    }
+
+    if v.db_name.l == tidb_infoschema::metadef::InformationSchemaName.l
+        && v.table.name.l == TableInspectionSummary.to_ascii_lowercase()
+    {
+        let restricted_sql = sctx.get_restricted_sql_executor();
+        let extractor = v
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<InspectionSummaryTableExtractor>())
+            .cloned()
+            .unwrap_or_default();
+        let vars = sctx.get_session_vars();
+        let retriever = Retriever::InspectionSummary(Box::new(InspectionSummaryRetriever::new(
+            extractor,
+            v.query_time_range.clone(),
+            restricted_sql,
+        )));
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
+            retriever,
+        )));
+    }
+
+    if v.db_name.l == tidb_infoschema::metadef::InformationSchemaName.l
+        && v.table.name.l == TableInspectionResult.to_ascii_lowercase()
+    {
+        let restricted_sql = sctx.get_restricted_sql_executor();
+        let extractor = v
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<InspectionResultTableExtractor>())
+            .cloned()
+            .unwrap_or_default();
+        let vars = sctx.get_session_vars();
+        let retriever = Retriever::InspectionResult(Box::new(InspectionResultRetriever::new(
+            extractor,
+            v.query_time_range.clone(),
+            restricted_sql,
+        )));
+        return Ok(Box::new(MemTableReaderExec::new(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Arc::clone(&v.table),
+            retriever,
+        )));
+    }
+
+    Err(tidb_base::errors::new(format!(
+        "unknown memory table {}.{}",
+        v.db_name.o, v.table.name.o
+    )))
 }
 
 #[async_trait]
@@ -1115,33 +1236,41 @@ impl Executor for MemTableReaderExec {
         Ok(())
     }
 
-    /// Next implements the Executor Next interface. The inspection cache is not consulted:
-    /// it only holds the cluster diagnostics tables (`isInspectionCacheableTable`).
-    // go: MemTableReaderExec.Next L2 (no inspection cache: not a cacheable table)
+    /// Next implements the Executor Next interface (`pkg/executor/memtable_reader.go:113-154`).
+    // go: MemTableReaderExec.Next L2 (InspectionTableCache captured from SessionVars in build_mem_table, N2)
     async fn next(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
-        let _ = &self.table;
-        let rows = match &mut self.retriever {
-            Retriever::Dummy(r) => r.retrieve()?,
-            Retriever::StmtSummary(r) => r.retrieve()?,
-            Retriever::StmtSummaryV2(r) => r.retrieve().await?,
-            Retriever::MemTable(r) => r.retrieve_with_stmt(Some(ctx.stmt.as_ref())).await?,
-            Retriever::HugeMemTable(r) => r.retrieve(ctx)?,
-            Retriever::TiDBTrx(r) => r.retrieve().await?,
-            Retriever::Deadlocks(r) => r.retrieve().await?,
-            Retriever::DataLockWaits(r) => r.retrieve().await?,
-            Retriever::TiFlashSystemTable(r) => r.retrieve().await?,
-            Retriever::TikvRegionPeers(r) => r.retrieve().await?,
-            Retriever::TableStorageStats(r) => r.retrieve().await?,
-            Retriever::HotRegionsHistory(r) => r.retrieve(ctx).await?,
-            Retriever::ClusterServerInfo(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
-            Retriever::ClusterLog(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
-            Retriever::ClusterConfig(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
-            Retriever::SlowQuery(r) => r.retrieve(ctx).await?,
-            Retriever::Metric(r) => r.retrieve().await?,
-            Retriever::MetricsSummary(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
-            Retriever::MetricsSummaryByLabel(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
-            #[cfg(test)]
-            Retriever::CustomStats { .. } => Vec::new(),
+        // The `InspectionTableCache` is assigned at the start of `INSPECTION_RESULT` retrieval
+        // and cleared at the end, so `None` represents non-inspection mode.
+        let rows = if let Some(cache) = self.inspection_table_cache.as_ref().map(Arc::clone)
+            && self.is_inspection_cacheable_table(&self.table.name.l)
+        {
+            if !self.cache_retrieved {
+                let tbl = self.table.name.l.clone();
+                let cached = cache.lock().get(&tbl).cloned();
+                let snapshot = match cached {
+                    Some(snap) => snap,
+                    None => {
+                        let snap = match self.retrieve_rows(ctx).await {
+                            Ok(rows) => InspectionTableSnapshot { rows, err: None },
+                            Err(err) => InspectionTableSnapshot {
+                                rows: Vec::new(),
+                                err: Some(err),
+                            },
+                        };
+                        cache.lock().insert(tbl, snap.clone());
+                        snap
+                    }
+                };
+                self.cache_retrieved = true;
+                if let Some(err) = snapshot.err {
+                    return Err(err);
+                }
+                snapshot.rows
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.retrieve_rows(ctx).await?
         };
         if rows.is_empty() {
             req.reset();
@@ -2501,15 +2630,18 @@ mod tests {
         let custom = RuntimeStatsWithConcurrencyInfo::default();
         custom.set_concurrency_info(&[ConcurrencyInfo::new("test_memtable", 3)]);
 
-        let mut exec = MemTableReaderExec {
-            base: new_base_executor_v2(&vars, &killer, None, 42, Vec::new()),
-            table: Arc::new(TableInfo::default()),
-            retriever: Retriever::CustomStats {
+        let mut exec = MemTableReaderExec::new(
+            &vars,
+            &killer,
+            None,
+            42,
+            Arc::new(TableInfo::default()),
+            Retriever::CustomStats {
                 stats: Some(Box::new(custom)),
                 closed: Arc::clone(&closed),
                 close_err: None,
             },
-        };
+        );
 
         for cacheable in [
             "cluster_config",
@@ -2542,6 +2674,135 @@ mod tests {
             registered.contains("test_memtable:3"),
             "expected registered retriever stats in root stats, got: {registered}"
         );
+    }
+
+    #[tokio::test]
+    async fn d1215_p4_inspection_table_cache_hits_and_replays_errors() {
+        use std::sync::atomic::AtomicUsize;
+        use tidb_expression::{Column, new_schema};
+        use tidb_parser::model::CIStr;
+        use tidb_types::field_type::new_field_type;
+
+        let cache: InspectionTableCache = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        vars.inspection_table_cache = Some(Arc::clone(&cache));
+        let killer = Arc::new(SqlKiller::default());
+        let ft = new_field_type(mysql::TypeVarchar);
+        let schema = new_schema(vec![Arc::new(Column {
+            unique_id: 1,
+            ret_type: Arc::new(ft.clone()),
+            ..Column::default()
+        })]);
+        let ctx = ExecCtx::new(Arc::new(tidb_sessionctx::stmtctx::new_stmt_ctx()));
+
+        // 1. Cacheable table (`cluster_config`): second executor hits cache without re-invoking retriever.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tbl = Arc::new(TableInfo {
+            name: CIStr::new(TableClusterConfig),
+            ..TableInfo::default()
+        });
+        let mut exec1 = MemTableReaderExec::new(
+            &vars,
+            &killer,
+            Some(schema.clone()),
+            1,
+            Arc::clone(&tbl),
+            Retriever::CustomCacheable {
+                calls: Arc::clone(&calls),
+                result: Ok(vec![vec![new_string_datum("row1")]]),
+                returned: false,
+            },
+        );
+        let mut chk = tidb_chunk::chunk::new_chunk_with_capacity(std::slice::from_ref(&ft), 4);
+        exec1.next(&ctx, &mut chk).await.unwrap();
+        assert_eq!(chk.num_rows(), 1);
+        assert_eq!(chk.get_row(0).get_string(0), b"row1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // Second Next() on same executor returns EOF (0 rows).
+        exec1.next(&ctx, &mut chk).await.unwrap();
+        assert_eq!(chk.num_rows(), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Fresh executor for same table hits cache and never calls retriever.
+        let mut exec2 = MemTableReaderExec::new(
+            &vars,
+            &killer,
+            Some(schema.clone()),
+            2,
+            Arc::clone(&tbl),
+            Retriever::CustomCacheable {
+                calls: Arc::clone(&calls),
+                result: Ok(vec![vec![new_string_datum("should_not_run")]]),
+                returned: false,
+            },
+        );
+        exec2.next(&ctx, &mut chk).await.unwrap();
+        assert_eq!(chk.num_rows(), 1);
+        assert_eq!(chk.get_row(0).get_string(0), b"row1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Cached error is preserved (structured Error) and replayed on cache hit.
+        let err_calls = Arc::new(AtomicUsize::new(0));
+        let err_tbl = Arc::new(TableInfo {
+            name: CIStr::new(TableClusterLoad),
+            ..TableInfo::default()
+        });
+        let sample_err = ErrSpecificAccessDenied.gen_with_stack_by_args(go_args!["PROCESS"]);
+        let mut exec_err1 = MemTableReaderExec::new(
+            &vars,
+            &killer,
+            Some(schema.clone()),
+            3,
+            Arc::clone(&err_tbl),
+            Retriever::CustomCacheable {
+                calls: Arc::clone(&err_calls),
+                result: Err(sample_err.clone()),
+                returned: false,
+            },
+        );
+        let got_err1 = exec_err1.next(&ctx, &mut chk).await.unwrap_err();
+        assert!(got_err1.equal(&ErrSpecificAccessDenied));
+        assert_eq!(err_calls.load(Ordering::SeqCst), 1);
+
+        let mut exec_err2 = MemTableReaderExec::new(
+            &vars,
+            &killer,
+            Some(schema.clone()),
+            4,
+            Arc::clone(&err_tbl),
+            Retriever::CustomCacheable {
+                calls: Arc::clone(&err_calls),
+                result: Ok(Vec::new()),
+                returned: false,
+            },
+        );
+        let got_err2 = exec_err2.next(&ctx, &mut chk).await.unwrap_err();
+        assert!(got_err2.equal(&ErrSpecificAccessDenied));
+        assert_eq!(err_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Non-cacheable table (`cluster_log`) bypasses cache even when cache is active.
+        let log_calls = Arc::new(AtomicUsize::new(0));
+        let log_tbl = Arc::new(TableInfo {
+            name: CIStr::new(TableClusterLog),
+            ..TableInfo::default()
+        });
+        for id in [5, 6] {
+            let mut exec_log = MemTableReaderExec::new(
+                &vars,
+                &killer,
+                Some(schema.clone()),
+                id,
+                Arc::clone(&log_tbl),
+                Retriever::CustomCacheable {
+                    calls: Arc::clone(&log_calls),
+                    result: Ok(vec![vec![new_string_datum("log_row")]]),
+                    returned: false,
+                },
+            );
+            exec_log.next(&ctx, &mut chk).await.unwrap();
+            assert_eq!(chk.num_rows(), 1);
+        }
+        assert_eq!(log_calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -4049,10 +4310,10 @@ mod tests {
                 );
             }
         }
-        for (table_name, expected_block) in [
-            ("INSPECTION_RULES", "D12.15"),
-            ("INSPECTION_SUMMARY", "D12.15"),
-            ("INSPECTION_RESULT", "D12.15"),
+        for table_name in [
+            "INSPECTION_RULES",
+            "INSPECTION_SUMMARY",
+            "INSPECTION_RESULT",
         ] {
             let table = TableInfo {
                 name: CIStr::new(table_name),
@@ -4066,14 +4327,9 @@ mod tests {
                 extractor: None,
                 query_time_range: Default::default(),
             };
-            let err = match build_mem_table(&mut sctx, &plan).await {
-                Ok(_) => panic!("{table_name} should remain blocked"),
-                Err(err) => err,
-            };
-            assert_eq!(
-                tidb_base::blocked::blocked_by(&err),
-                Some(expected_block),
-                "{table_name}: {err}"
+            assert!(
+                build_mem_table(&mut sctx, &plan).await.is_ok(),
+                "{table_name} must not be blocked in D12.15 P5"
             );
         }
     }

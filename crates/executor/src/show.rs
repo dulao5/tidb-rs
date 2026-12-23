@@ -679,6 +679,7 @@ impl ShowExec {
             ShowStmtType::PlacementForTable => self.fetch_show_placement_for_table().await,
             ShowStmtType::PlacementForPartition => self.fetch_show_placement_for_partition().await,
             ShowStmtType::Affinity => self.fetch_show_affinity().await,
+            ShowStmtType::ImportJobs => self.fetch_show_import_jobs().await,
             _ => Ok(()),
         }
     }
@@ -3766,17 +3767,20 @@ mod tests {
                     id: 11,
                     store_id: 1,
                     role: 0,
+                    is_witness: false,
                 },
                 DiagRegionPeer {
                     id: 12,
                     store_id: 2,
                     role: 0,
+                    is_witness: false,
                 },
             ],
             leader: Some(DiagRegionPeer {
                 id: 11,
                 store_id: 1,
                 role: 0,
+                is_witness: false,
             }),
             ..DiagRegionWithLeader::default()
         };
@@ -3788,11 +3792,13 @@ mod tests {
                 id: 21,
                 store_id: 2,
                 role: 0,
+                is_witness: false,
             }],
             leader: Some(DiagRegionPeer {
                 id: 21,
                 store_id: 2,
                 role: 0,
+                is_witness: false,
             }),
             ..DiagRegionWithLeader::default()
         };

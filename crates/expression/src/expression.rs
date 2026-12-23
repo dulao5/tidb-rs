@@ -16,6 +16,11 @@
 
 #![allow(non_upper_case_globals)]
 
+// go-exception: M-POOL allocSelSlice (VecEvalBool sel slice pool replaced by local Vec allocation)
+// go-exception: M-POOL deallocateSelSlice (VecEvalBool sel slice pool replaced by local Vec allocation)
+// go-exception: M-POOL allocZeroSlice (VecEvalBool isZero slice pool replaced by local Vec allocation)
+// go-exception: M-POOL deallocateZeroSlice (VecEvalBool isZero slice pool replaced by local Vec allocation)
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};

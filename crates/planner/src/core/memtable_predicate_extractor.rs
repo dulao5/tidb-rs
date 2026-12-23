@@ -705,9 +705,6 @@ impl ExtractHelper {
             let Ok(v) = s.trim().parse::<f64>() else {
                 continue;
             };
-            if v.is_nan() {
-                continue;
-            }
             quantiles.push(v);
         }
         quantiles.sort_by(f64::total_cmp);
@@ -2196,6 +2193,232 @@ impl MemTablePredicateExtractor for MetricSummaryTableExtractor {
     }
 }
 
+/// `InspectionResultTableExtractor` extracts `rule` and `item` predicates for
+/// `INFORMATION_SCHEMA.INSPECTION_RESULT`
+/// (Go `pkg/planner/core/memtable_predicate_extractor.go:1145-1182`).
+#[derive(Clone, Debug, Default)]
+pub struct InspectionResultTableExtractor {
+    helper: ExtractHelper,
+    /// `SkipInspection` means the `WHERE` clause is always false.
+    pub skip_inspection: bool,
+    /// Rules applied to (`Rules`).
+    pub rules: BTreeSet<String>,
+    /// Items applied to (`Items`).
+    pub items: BTreeSet<String>,
+}
+
+impl MemTablePredicateExtractor for InspectionResultTableExtractor {
+    // glue: Go InspectionResultTableExtractor.Extract (D10.11 HOLD; memtable_predicate_extractor.go:1158-1171)
+    fn extract(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+    ) -> Result<Vec<ExprRef>, Error> {
+        let (remained, rule_skip, rules) = self
+            .helper
+            .extract_col(ctx, schema, names, predicates, "rule", true);
+        let (remained, item_skip, items) = self
+            .helper
+            .extract_col(ctx, schema, names, remained, "item", true);
+        self.skip_inspection = rule_skip || item_skip;
+        self.rules = rules
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        self.items = items
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        Ok(remained)
+    }
+
+    // glue: Go InspectionResultTableExtractor.ExplainInfo (D10.11 HOLD; memtable_predicate_extractor.go:1174-1182)
+    fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
+        if self.skip_inspection {
+            return "skip_inspection:true".to_owned();
+        }
+        format!(
+            "rules:[{}], items:[{}]",
+            extract_string_from_string_set(&self.rules),
+            extract_string_from_string_set(&self.items),
+        )
+    }
+
+    // glue: M-IFACE
+    fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor> {
+        Box::new(self.clone())
+    }
+
+    // glue: M-IFACE
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// `InspectionSummaryTableExtractor` extracts `rule`, `metrics_name`, and `quantile` predicates
+/// for `INFORMATION_SCHEMA.INSPECTION_SUMMARY`
+/// (Go `pkg/planner/core/memtable_predicate_extractor.go:1184-1245`).
+#[derive(Clone, Debug, Default)]
+pub struct InspectionSummaryTableExtractor {
+    helper: ExtractHelper,
+    /// `SkipInspection` means the `WHERE` clause is always false.
+    pub skip_inspection: bool,
+    /// Rules applied to (`Rules`).
+    pub rules: BTreeSet<String>,
+    /// Metric names applied to (`MetricNames`).
+    pub metric_names: BTreeSet<String>,
+    /// Sorted quantile values (`Quantiles`).
+    pub quantiles: Vec<f64>,
+}
+
+impl MemTablePredicateExtractor for InspectionSummaryTableExtractor {
+    // glue: Go InspectionSummaryTableExtractor.Extract (D10.11 HOLD; memtable_predicate_extractor.go:1197-1213)
+    fn extract(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+    ) -> Result<Vec<ExprRef>, Error> {
+        // Match Go memtable_predicate_extractor.go:1203-1208: keep `rule` and `metrics_name`
+        // predicates in `remained` while consuming `quantile`.
+        let (_, rule_skip, rules) =
+            self.helper
+                .extract_col(ctx, schema, names, predicates.clone(), "rule", true);
+        let (_, metric_name_skip, metric_names) =
+            self.helper
+                .extract_col(ctx, schema, names, predicates.clone(), "metrics_name", true);
+        let (remained, quantile_skip, quantile_set) = self
+            .helper
+            .extract_col(ctx, schema, names, predicates, "quantile", false);
+        self.skip_inspection = rule_skip || quantile_skip || metric_name_skip;
+        self.rules = rules
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        self.quantiles = self.helper.parse_quantiles(&quantile_set);
+        self.metric_names = metric_names
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        Ok(remained)
+    }
+
+    // glue: Go InspectionSummaryTableExtractor.ExplainInfo (D10.11 HOLD; memtable_predicate_extractor.go:1216-1245)
+    fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
+        if self.skip_inspection {
+            return "skip_inspection: true".to_owned();
+        }
+        let mut r = String::new();
+        if !self.rules.is_empty() {
+            r.push_str(&format!(
+                "rules:[{}], ",
+                extract_string_from_string_set(&self.rules)
+            ));
+        }
+        if !self.metric_names.is_empty() {
+            r.push_str(&format!(
+                "metric_names:[{}], ",
+                extract_string_from_string_set(&self.metric_names)
+            ));
+        }
+        if !self.quantiles.is_empty() {
+            r.push_str("quantiles:[");
+            for (i, &quantile) in self.quantiles.iter().enumerate() {
+                if i > 0 {
+                    r.push(',');
+                }
+                if quantile.is_nan() {
+                    r.push_str("NaN");
+                } else if quantile.is_infinite() {
+                    r.push_str(if quantile.is_sign_positive() {
+                        "+Inf"
+                    } else {
+                        "-Inf"
+                    });
+                } else {
+                    r.push_str(&format!("{quantile:.6}"));
+                }
+            }
+            r.push_str("], ");
+        }
+        if r.len() > 2 {
+            r.truncate(r.len() - 2);
+        }
+        r
+    }
+
+    // glue: M-IFACE
+    fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor> {
+        Box::new(self.clone())
+    }
+
+    // glue: M-IFACE
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// `InspectionRuleTableExtractor` extracts `type` predicates for
+/// `INFORMATION_SCHEMA.INSPECTION_RULES`
+/// (Go `pkg/planner/core/memtable_predicate_extractor.go:1247-1279`).
+#[derive(Clone, Debug, Default)]
+pub struct InspectionRuleTableExtractor {
+    helper: ExtractHelper,
+    /// `SkipRequest` means the `WHERE` clause is always false.
+    pub skip_request: bool,
+    /// Rule types applied to (`Types`, lowercased).
+    pub types: BTreeSet<String>,
+}
+
+impl MemTablePredicateExtractor for InspectionRuleTableExtractor {
+    // glue: Go InspectionRuleTableExtractor.Extract (D10.11 HOLD; memtable_predicate_extractor.go:1256-1266)
+    fn extract(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+    ) -> Result<Vec<ExprRef>, Error> {
+        let (remained, tp_skip, tps) = self
+            .helper
+            .extract_col(ctx, schema, names, predicates, "type", true);
+        self.skip_request = tp_skip;
+        self.types = tps
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        Ok(remained)
+    }
+
+    // glue: Go InspectionRuleTableExtractor.ExplainInfo (D10.11 HOLD; memtable_predicate_extractor.go:1269-1279)
+    fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
+        if self.skip_request {
+            return "skip_request: true".to_owned();
+        }
+        if !self.types.is_empty() {
+            format!(
+                "node_types:[{}]",
+                extract_string_from_string_set(&self.types)
+            )
+        } else {
+            String::new()
+        }
+    }
+
+    // glue: M-IFACE
+    fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor> {
+        Box::new(self.clone())
+    }
+
+    // glue: M-IFACE
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3378,5 +3601,219 @@ mod tests {
             crate::util::misc::parse_metric_time_in_location("2026-02-30 00:00:00", &jst).is_err()
         );
         assert!(crate::util::misc::parse_metric_time_in_location("not-a-time", &jst).is_err());
+    }
+
+    #[test]
+    fn d1215_p4_inspection_extractors_match_go_extract_and_explain() {
+        use tidb_parser::model::CIStr;
+        use tidb_types::datum::new_float64_datum;
+
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        let bctx = tidb_sessionctx::exprstatic::new_expr_context(vec![]);
+        let ctx = PlanCtx::new(
+            &mut vars,
+            tidb_sessionctx::exprstatic::new_expr_context(vec![]),
+        );
+
+        let mk_col = |id: i64, tp: u8| {
+            Arc::new(Column {
+                unique_id: id,
+                ret_type: Arc::new(new_field_type(tp)),
+                ..Column::default()
+            })
+        };
+        let mk_name = |name: &str| {
+            Arc::new(FieldName {
+                col_name: CIStr::new(name),
+                ..FieldName::default()
+            })
+        };
+        let mk_str = |s: &str| {
+            Arc::new(Expr::Constant(Constant::new(
+                new_string_datum(s.to_owned()),
+                new_field_type(mysql::TypeVarchar),
+            )))
+        };
+        let mk_f64 = |v: f64| {
+            Arc::new(Expr::Constant(Constant::new(
+                new_float64_datum(v),
+                new_field_type(mysql::TypeDouble),
+            )))
+        };
+        let dummy_plan = crate::core::physical_plans::PhysicalMemTable::default();
+
+        // 1. InspectionResultTableExtractor
+        let col_rule = mk_col(1, mysql::TypeVarchar);
+        let col_item = mk_col(2, mysql::TypeVarchar);
+        let res_schema = new_schema(vec![Arc::clone(&col_rule), Arc::clone(&col_item)]);
+        let res_names = vec![mk_name("rule"), mk_name("item")];
+        let res_empty = InspectionResultTableExtractor::default();
+        assert_eq!(res_empty.explain_info(&dummy_plan), "rules:[], items:[]");
+
+        let p_rule = new_function(
+            bctx.as_ref(),
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![
+                Arc::new(Expr::Column((*col_rule).clone())),
+                mk_str("Config"),
+            ],
+        )
+        .unwrap();
+        let p_item = new_function(
+            bctx.as_ref(),
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![
+                Arc::new(Expr::Column((*col_item).clone())),
+                mk_str("DDL.Lease"),
+            ],
+        )
+        .unwrap();
+        let mut res_ex = InspectionResultTableExtractor::default();
+        let res_rem = res_ex
+            .extract(
+                &ctx,
+                &res_schema,
+                &res_names,
+                vec![Arc::clone(&p_rule), p_item],
+            )
+            .unwrap();
+        assert!(res_rem.is_empty());
+        assert!(!res_ex.skip_inspection);
+        assert_eq!(
+            res_ex.explain_info(&dummy_plan),
+            r#"rules:["config"], items:["ddl.lease"]"#
+        );
+
+        let p_rule_conflict = new_function(
+            bctx.as_ref(),
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![
+                Arc::new(Expr::Column((*col_rule).clone())),
+                mk_str("version"),
+            ],
+        )
+        .unwrap();
+        let mut res_skip = InspectionResultTableExtractor::default();
+        res_skip
+            .extract(&ctx, &res_schema, &res_names, vec![p_rule, p_rule_conflict])
+            .unwrap();
+        assert!(res_skip.skip_inspection);
+        // No space after colon (Go memtable_predicate_extractor.go:1176).
+        assert_eq!(res_skip.explain_info(&dummy_plan), "skip_inspection:true");
+
+        // 2. InspectionSummaryTableExtractor
+        let col_srule = mk_col(3, mysql::TypeVarchar);
+        let col_smname = mk_col(4, mysql::TypeVarchar);
+        let col_sq = mk_col(5, mysql::TypeDouble);
+        let sum_schema = new_schema(vec![
+            Arc::clone(&col_srule),
+            Arc::clone(&col_smname),
+            Arc::clone(&col_sq),
+        ]);
+        let sum_names = vec![
+            mk_name("rule"),
+            mk_name("metrics_name"),
+            mk_name("quantile"),
+        ];
+        let p_srule = new_function(
+            bctx.as_ref(),
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![
+                Arc::new(Expr::Column((*col_srule).clone())),
+                mk_str("Query-Summary"),
+            ],
+        )
+        .unwrap();
+        let p_smname = new_function(
+            bctx.as_ref(),
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![
+                Arc::new(Expr::Column((*col_smname).clone())),
+                mk_str("TiDB_QPS"),
+            ],
+        )
+        .unwrap();
+        let p_sq = new_function(
+            bctx.as_ref(),
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::new(Expr::Column((*col_sq).clone())), mk_f64(0.95)],
+        )
+        .unwrap();
+        let mut sum_ex = InspectionSummaryTableExtractor::default();
+        let sum_rem = sum_ex
+            .extract(
+                &ctx,
+                &sum_schema,
+                &sum_names,
+                vec![Arc::clone(&p_srule), p_smname, p_sq],
+            )
+            .unwrap();
+        assert!(!sum_ex.skip_inspection);
+        // `rule` and `metrics_name` stay in `remained`; `quantile` is consumed (Go :1203-1212).
+        assert_eq!(sum_rem.len(), 2);
+        assert_eq!(
+            sum_ex.explain_info(&dummy_plan),
+            r#"rules:["query-summary"], metric_names:["tidb_qps"], quantiles:[0.950000]"#
+        );
+
+        let p_srule2 = new_function(
+            bctx.as_ref(),
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::new(Expr::Column((*col_srule).clone())), mk_str("ddl")],
+        )
+        .unwrap();
+        let mut sum_skip = InspectionSummaryTableExtractor::default();
+        sum_skip
+            .extract(&ctx, &sum_schema, &sum_names, vec![p_srule, p_srule2])
+            .unwrap();
+        assert!(sum_skip.skip_inspection);
+        // Space after colon (Go memtable_predicate_extractor.go:1218).
+        assert_eq!(sum_skip.explain_info(&dummy_plan), "skip_inspection: true");
+
+        // 3. InspectionRuleTableExtractor
+        let col_tp = mk_col(6, mysql::TypeVarchar);
+        let rule_schema = new_schema(vec![Arc::clone(&col_tp)]);
+        let rule_names = vec![mk_name("type")];
+        let p_tp = new_function(
+            bctx.as_ref(),
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::new(Expr::Column((*col_tp).clone())), mk_str("Summary")],
+        )
+        .unwrap();
+        let mut rule_ex = InspectionRuleTableExtractor::default();
+        let rule_rem = rule_ex
+            .extract(&ctx, &rule_schema, &rule_names, vec![Arc::clone(&p_tp)])
+            .unwrap();
+        assert!(rule_rem.is_empty());
+        assert!(!rule_ex.skip_request);
+        assert_eq!(
+            rule_ex.explain_info(&dummy_plan),
+            r#"node_types:["summary"]"#
+        );
+
+        let p_tp2 = new_function(
+            bctx.as_ref(),
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![
+                Arc::new(Expr::Column((*col_tp).clone())),
+                mk_str("inspection"),
+            ],
+        )
+        .unwrap();
+        let mut rule_skip = InspectionRuleTableExtractor::default();
+        rule_skip
+            .extract(&ctx, &rule_schema, &rule_names, vec![p_tp, p_tp2])
+            .unwrap();
+        assert!(rule_skip.skip_request);
+        assert_eq!(rule_skip.explain_info(&dummy_plan), "skip_request: true");
     }
 }

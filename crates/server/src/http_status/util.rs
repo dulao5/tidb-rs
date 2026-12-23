@@ -1,3 +1,5 @@
+//! go-file: pkg/server/handler/util.go
+//!
 //! Shared HTTP status-port response, JSON formatting, and query/form parsing helpers
 //! (`pkg/server/handler/util.go`, block `D03.2`).
 
@@ -126,7 +128,7 @@ pub fn marshal_go_indent_1<T: Serialize>(data: &T) -> Result<String, String> {
 
 /// Applies Go `encoding/json`'s default HTML-safe string escaping (`<`, `>`, `&`, U+2028, U+2029).
 ///
-/// Safe to run on valid compact JSON text because none of these 5 characters can appear outside
+/// Safe to run on valid compact JSON text because none of these characters can appear outside
 /// JSON string literals.
 // glue: Go encoding/json HTML escape pass over compact JSON
 pub fn go_escape_json_html(compact: &str) -> String {
@@ -493,16 +495,20 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Parses URL query + POST form body matching Go `(*http.Request).ParseForm()`:
+/// Parses URL query + POST form body matching Go `(*http.Request).ParseForm()` / `url.ParseQuery()`:
 /// POST body is parsed only when `Content-Type` has media type `application/x-www-form-urlencoded`
 /// (case-insensitive, ignoring parameters such as `; charset=utf-8`); POST form entries come first
 /// (taking precedence in `Form.Get(k)`), followed by URL query parameters.
-// glue: Go http.Request.ParseForm equivalent
-pub fn parse_form_params(
+///
+/// Like Go `url.ParseQuery`, always returns all valid `(key, value)` pairs alongside the first
+/// parse error (if any) so `FormValue` / `URL.Query()` callers keep valid parameters even when
+/// another parameter has a malformed escape or semicolon.
+// glue: Go http.Request.ParseForm partial-preserving core
+pub fn parse_form_params_lossy(
     query: Option<&str>,
     content_type: Option<&str>,
     body: &[u8],
-) -> Result<Vec<(String, String)>, String> {
+) -> (Vec<(String, String)>, Option<String>) {
     let mut out = Vec::new();
     let mut first_err: Option<String> = None;
 
@@ -560,10 +566,39 @@ pub fn parse_form_params(
         parse_into(q);
     }
 
+    (out, first_err)
+}
+
+/// Strict `ParseForm()` wrapper returning `Err` on the first malformed pair (for callers that
+/// check `err := req.ParseForm()`).
+// glue: Go http.Request.ParseForm strict wrapper
+pub fn parse_form_params(
+    query: Option<&str>,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Result<Vec<(String, String)>, String> {
+    let (out, first_err) = parse_form_params_lossy(query, content_type, body);
     if let Some(err) = first_err {
         return Err(err);
     }
     Ok(out)
+}
+
+/// Lossy `req.FormValue()` parser: keeps all valid form + query parameters while skipping
+/// malformed pairs (matching Go `(*http.Request).FormValue` ignoring `ParseForm` error).
+// glue: Go http.Request.FormValue helper
+pub fn parse_form_values(
+    query: Option<&str>,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Vec<(String, String)> {
+    parse_form_params_lossy(query, content_type, body).0
+}
+
+/// Lossy `req.URL.Query()` parser: keeps all valid query parameters while skipping malformed pairs.
+// glue: Go url.URL.Query helper
+pub fn parse_query_values(query: Option<&str>) -> Vec<(String, String)> {
+    parse_form_params_lossy(query, None, &[]).0
 }
 
 /// Returns the first value for `key` in a parsed form list (matching Go `url.Values.Get`).
@@ -645,6 +680,11 @@ mod tests {
             indent_go_json_1(r#"{"a":{},"b":[],"c":[1,{"k":"v"}]}"#),
             "{\n \"a\": {},\n \"b\": [],\n \"c\": [\n  1,\n  {\n   \"k\": \"v\"\n  }\n ]\n}"
         );
+
+        // Genuine UTF-8 U+FFFD must remain literal UTF-8 (Go only emits `\ufffd` for invalid UTF-8 bytes).
+        let fffd_resp = write_data(&"a\u{FFFD}b");
+        assert_eq!(fffd_resp.status, 200);
+        assert_eq!(fffd_resp.body_str(), "\"a\u{FFFD}b\"");
     }
 
     #[test]
@@ -674,6 +714,20 @@ mod tests {
 
         // Semicolon separator is rejected like Go url.ParseQuery.
         assert!(parse_form_params(Some("a=1;b=2"), None, b"").is_err());
+
+        // Lossy helpers keep valid parameters even when another pair is malformed (`x=%zz` or `;`),
+        // matching Go `req.FormValue` / `req.URL.Query()`.
+        let partial = parse_query_values(Some("table_id=42&x=%zz&a;b&limit=5"));
+        assert_eq!(form_get(&partial, "table_id"), "42");
+        assert_eq!(form_get(&partial, "limit"), "5");
+        assert_eq!(form_get(&partial, "x"), "");
+        let partial_form = parse_form_values(
+            Some("limit=1&x=%zz"),
+            Some("application/x-www-form-urlencoded"),
+            b"bad=%zz&k=ok",
+        );
+        assert_eq!(form_get(&partial_form, "k"), "ok");
+        assert_eq!(form_get(&partial_form, "limit"), "1");
     }
 
     #[test]

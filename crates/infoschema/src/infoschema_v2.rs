@@ -18,6 +18,11 @@
 
 #![allow(non_upper_case_globals)]
 
+// go-exception: A3 compareByID (D06.3 spec §5 / #560 S4: BTreeMap<i64, VersionChain> replaces Go BTreeG comparator)
+// go-exception: A3 compareByName (D06.3 spec §5 / #560 S4: two-level db->table BTreeMap replaces Go BTreeG comparator)
+// go-exception: A3 search (D06.3 spec §5 / #560 S4: VersionChain direct lookup replaces Go BTreeG generic search)
+// go-exception: A3 tableByNameHelper.onItem (D06.3 spec §5 / #560 S4: two-level BTreeMap lookup replaces Go BTreeG visitor)
+
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

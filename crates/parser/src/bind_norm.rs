@@ -1,3 +1,6 @@
+//! go-file: pkg/bindinfo/norm/normalize.go
+//! go-file: pkg/bindinfo/binding_match.go
+//!
 //! SQL-binding normalization and table-name collection helpers over the parsed AST.
 //!
 //! Used by the `D13.2` binding-fallback check (Option 2 of `#832`) to match statements
@@ -19,7 +22,10 @@ use crate::digester::{digest_normalized, normalize_digest_for_binding};
 /// - When `fuzzy` is `false`, unqualified non-CTE table names are qualified with `default_db`
 ///   (`RestoreWithDefaultDB`).
 /// - When `fuzzy` is `true`, schema names are stripped (`RestoreWithoutDB`) for fuzzy matching.
-// glue: D13.2 binding-fallback normalization helper (mirrors pkg/bindinfo/norm/normalize.go)
+// go: pkg/bindinfo/norm/normalize.go NormalizeStmtForBinding L1
+// go: pkg/bindinfo/norm/normalize.go normalizeStmt L1
+// go: pkg/bindinfo/norm/normalize.go WithFuzz L2 (passed as fuzzy: bool parameter)
+// go: pkg/bindinfo/norm/normalize.go WithSpecifiedDB L2 (passed as default_db: &str parameter)
 pub fn normalize_stmt_for_binding(
     stmt: &Stmt,
     default_db: &str,
@@ -70,7 +76,8 @@ pub fn normalize_stmt_for_binding(
 
 /// Collects all `(schema_lower, table_lower)` references from a statement AST in Go `Accept`
 /// pre-order, mirroring `pkg/bindinfo/binding_match.go:CollectTableNames`.
-// glue: D13.2 binding-fallback table-name collector (mirrors pkg/bindinfo.CollectTableNames)
+// go: pkg/bindinfo/binding_match.go CollectTableNames L1
+// go: pkg/bindinfo/binding_match.go newCollectTableName L2 (uses Vec<(String, String)> directly instead of Go visitor struct)
 pub fn collect_table_names(stmt: &Stmt) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let _ = walk_stmt(stmt, &mut out, false);
@@ -87,6 +94,8 @@ pub fn collect_table_names_checked(stmt: &Stmt) -> Option<Vec<(String, String)>>
     walk_stmt(stmt, &mut out, true).then_some(out)
 }
 
+// go: pkg/bindinfo/binding_match.go tableNameCollector.Enter L1
+// go: pkg/bindinfo/binding_match.go tableNameCollector.Leave L1
 fn push_table_name(tn: &TableName, out: &mut Vec<(String, String)>) {
     // Match Go `pkg/bindinfo/binding_match.go:164-168` and `pkg/executor/show.go:310-326`:
     // return `skipChildren = true` on `*ast.TableName`, so subqueries inside
