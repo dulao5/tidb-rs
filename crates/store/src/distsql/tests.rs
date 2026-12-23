@@ -1294,15 +1294,42 @@ async fn verify_txn_scope_and_boundary_stubs() {
         .unwrap();
     assert_eq!(req.schema_var, 7);
 
-    // has_runaway_rule == true -> blocked("N10", ...).
+    // RunawayChecker is forwarded from DistSQLContext onto kv::Request (D15.2).
+    #[derive(Debug)]
+    struct DummyRunawayChecker;
+    impl tidb_kv::copr::RunawayChecker for DummyRunawayChecker {
+        fn before_executor(&self) -> Result<String, tidb_base::Error> {
+            Ok(String::new())
+        }
+        fn before_cop_request(
+            &self,
+            _req: &mut tidb_kv::copr::RunawayCopRequestMut<'_>,
+        ) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn check_thresholds(
+            &self,
+            _ru_detail: Option<&tidb_execdetails::clientgo::RUDetails>,
+            _process_keys: i64,
+            _err: Option<&tidb_base::Error>,
+        ) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn reset_total_processed_keys(&self) {}
+        fn check_action(&self) -> tidb_kv::copr::RunawayAction {
+            tidb_kv::copr::RunawayAction::NoneAction
+        }
+        fn check_rule_kill_action(&self) -> (String, bool) {
+            (String::new(), false)
+        }
+    }
     let mut dctx = default_test_dctx();
-    dctx.has_runaway_rule = true;
-    let err = RequestBuilder::default()
+    dctx.runaway_checker = Some(Arc::new(DummyRunawayChecker));
+    let req = RequestBuilder::default()
         .set_from_session_vars(&dctx)
         .build()
-        .err()
         .unwrap();
-    assert_eq!(blocked_by(&err), Some("N10"));
+    assert!(req.runaway_checker.is_some());
 
     // Select with StoreType::TiFlash -> blocked("DEF.MPP", ...).
     let tiflash_req = Request {

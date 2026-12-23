@@ -698,3 +698,169 @@ async fn close_merges_snapshot_tikv_cpu_time_when_runtime_stats_enabled() {
         Duration::ZERO
     );
 }
+
+/// Regression test for #1533: both `EXPLAIN ANALYZE` and `EXPLAIN FOR CONNECTION`
+/// (`Explain { analyze: false, runtime_stats_coll: Some(coll), .. }`) render `Point_Get`'s
+/// `RU`, `Get:{num_rpc, total_time}`, `time_detail`, and `scan_detail` in `execution info`.
+#[tokio::test]
+async fn explain_analyze_and_explain_for_connection_render_point_get_snapshot_stats_and_ru() {
+    use tidb_execdetails::clientgo::{AtomicRUDetails, RUDetails, ScanDetail, TimeDetail};
+    use tidb_execdetails::execdetails::RuntimeStatsColl;
+    use tidb_planner::core::common_plans::Explain;
+
+    struct StatsSnapshot {
+        inner: MemSnapshot,
+    }
+    impl Getter for StatsSnapshot {
+        fn get<'a>(
+            &'a self,
+            ctx: &'a Context,
+            k: &'a Key,
+            opts: &'a [GetOption],
+        ) -> KvFuture<'a, ValueEntry> {
+            if let Some(stats) = self.inner.runtime_stats.lock().as_ref() {
+                stats.record_rpc("Get", 324_300);
+                stats.record_time_detail(TimeDetail {
+                    process_time: 44_300,
+                    wait_time: 60_400,
+                    kv_read_wall_time: 108_900,
+                    total_rpc_wall_time: 159_500,
+                    ..Default::default()
+                });
+                stats.record_scan_detail(ScanDetail {
+                    total_keys: 1,
+                    processed_keys: 1,
+                    processed_keys_size: 41,
+                    get_snapshot_duration: 15_700,
+                    rocksdb_block_cache_hit_count: 2,
+                    ..Default::default()
+                });
+            }
+            if let Some(ru) = ctx.ru_details() {
+                ru.add(RUDetails::new_with(0.48, 0.0, 0));
+            }
+            self.inner.get(ctx, k, opts)
+        }
+    }
+    impl Retriever for StatsSnapshot {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            k: &'f Key,
+            u: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            self.inner.iter(k, u)
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            k: &'f Key,
+            l: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            self.inner.iter_reverse(k, l)
+        }
+    }
+    impl BatchGetter for StatsSnapshot {
+        fn batch_get<'a>(
+            &'a self,
+            ctx: &'a Context,
+            keys: &'a [Key],
+            opts: &'a [BatchGetOption],
+        ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+            self.inner.batch_get(ctx, keys, opts)
+        }
+    }
+    impl Snapshot for StatsSnapshot {
+        fn set_option(&self, opt: isize, val: OptionValue) {
+            self.inner.set_option(opt, val);
+        }
+    }
+
+    let tbl = table();
+    let snap = Arc::new(StatsSnapshot {
+        inner: snapshot_with_row(tbl.id, 2, "b2"),
+    });
+
+    // 1. EXPLAIN ANALYZE executes Point_Get and renders RU + Get RPC + time_detail + scan_detail.
+    let mut s = MockSession::new(u64::MAX);
+    let mut sc = tidb_sessionctx::stmtctx::new_stmt_ctx();
+    sc.runtime_stats_coll = Some(RuntimeStatsColl::new(None));
+    s.vars.set_stmt_ctx(Arc::new(sc));
+    s.snapshot = Some(Arc::clone(&snap) as Arc<dyn Snapshot>);
+
+    let target: crate::glue::Plan = Arc::new(plan(&tbl, &[0, 1], 2));
+    let mut explain = Explain {
+        target_plan: Some(Arc::clone(&target)),
+        format: "row".to_owned(),
+        analyze: true,
+        ..Default::default()
+    };
+    explain.prepare_schema().unwrap();
+    let explain_plan: crate::glue::Plan = Arc::new(explain);
+
+    let mut b = new_executor_builder(&s, None, Arc::new(TelemetryInfo::default()));
+    let mut e = b.build(&mut s, Some(&explain_plan)).await.expect("built");
+    assert!(b.err.is_none());
+
+    let mut ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+    ctx.ru_details = Some(Arc::new(AtomicRUDetails::default()));
+    exec::open(&ctx, e.as_mut()).await.unwrap();
+    let mut chk = exec::new_first_chunk(e.as_ref());
+    exec::next(&ctx, e.as_mut(), &mut chk).await.unwrap();
+    exec::close(e.as_mut()).await.unwrap();
+
+    assert_eq!(chk.num_rows(), 1);
+    let exec_info = std::str::from_utf8(chk.get_row(0).get_string(5)).unwrap();
+    assert!(exec_info.contains("RU:0.48"), "exec_info={exec_info}");
+    assert!(
+        exec_info.contains("Get:{num_rpc:1, total_time:324.3µs}"),
+        "exec_info={exec_info}"
+    );
+    assert!(
+        exec_info.contains(
+            "time_detail: {total_process_time: 44.3µs, total_wait_time: 60.4µs, total_kv_read_wall_time: 108.9µs, tikv_wall_time: 159.5µs}"
+        ),
+        "exec_info={exec_info}"
+    );
+    assert!(
+        exec_info.contains(
+            "scan_detail: {total_process_keys: 1, total_process_keys_size: 41, total_keys: 1, get_snapshot_time: 15.7µs, rocksdb: {block: {cache_hit_count: 2}}}"
+        ),
+        "exec_info={exec_info}"
+    );
+
+    // 2. EXPLAIN FOR CONNECTION renders the recorded RuntimeStatsColl with the same fields.
+    let recorded_coll = s
+        .vars
+        .stmt_ctx()
+        .runtime_stats_coll
+        .clone()
+        .expect("recorded coll");
+    let mut s_obs = MockSession::new(u64::MAX);
+    let mut efc = Explain {
+        target_plan: Some(target),
+        format: "row".to_owned(),
+        analyze: false,
+        runtime_stats_coll: Some(recorded_coll),
+        ..Default::default()
+    };
+    efc.prepare_schema().unwrap();
+    let efc_plan: crate::glue::Plan = Arc::new(efc);
+    let mut b_obs = new_executor_builder(&s_obs, None, Arc::new(TelemetryInfo::default()));
+    let mut e_obs = b_obs
+        .build(&mut s_obs, Some(&efc_plan))
+        .await
+        .expect("built");
+    assert!(b_obs.err.is_none());
+    let ctx_obs = ExecCtx::new(s_obs.vars.stmt_ctx_arc());
+    exec::open(&ctx_obs, e_obs.as_mut()).await.unwrap();
+    let mut chk_obs = exec::new_first_chunk(e_obs.as_ref());
+    exec::next(&ctx_obs, e_obs.as_mut(), &mut chk_obs)
+        .await
+        .unwrap();
+    exec::close(e_obs.as_mut()).await.unwrap();
+
+    assert_eq!(chk_obs.num_rows(), 1);
+    assert_eq!(
+        std::str::from_utf8(chk_obs.get_row(0).get_string(5)).unwrap(),
+        exec_info
+    );
+}

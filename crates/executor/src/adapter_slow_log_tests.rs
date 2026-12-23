@@ -757,3 +757,31 @@ fn slow_log_ctx_prefers_statement_captured_exec_details() {
     assert_eq!(snap.wait_kv_resp_duration, 7 * MILLISECOND);
     assert_eq!(snap.wait_pd_resp_duration, 5 * MILLISECOND);
 }
+
+#[test]
+fn slow_log_records_captured_ru_without_n10_blocked_fields() {
+    let mut s = session();
+    {
+        let sc = s.vars.stmt_ctx_mut();
+        sc.is_tikv.store(true, std::sync::atomic::Ordering::SeqCst);
+        sc.set_encoded_plan("plan".to_owned());
+        sc.set_binary_plan("bin".to_owned());
+    }
+    let ru = Arc::new(clientgo::AtomicRUDetails::default());
+    ru.add(clientgo::RUDetails::new_with(2.75, 0.0, 0));
+    let mut stmt = crate::testutil::TestExecStmt::new_blocking("select 1".to_owned(), None, None);
+    stmt.ru_details = Some(ru);
+
+    let mut items = SlowQueryLogItems::default();
+    set_slow_log_items(&stmt, &mut s, 0, false, &mut items);
+    assert!(
+        !items.blocked_fields.contains("Request_unit_read"),
+        "Request_unit_read must no longer be N10-blocked"
+    );
+    assert!(
+        !items.blocked_fields.contains("Time_queued_by_rc"),
+        "Time_queued_by_rc must no longer be N10-blocked"
+    );
+    let ru_snap = items.ru_details.expect("ru_details populated");
+    assert!((ru_snap.rru() - 2.75).abs() < 1e-9);
+}

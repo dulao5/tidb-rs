@@ -65,6 +65,8 @@ type PdMembersFetcher = Arc<dyn Fn(&[String], Option<&TlsConfig>) -> MembersFutu
 pub(crate) struct ExecDetailsScope<'a> {
     local: Option<Arc<tikv_client::ExecDetails>>,
     dst: Option<&'a tidb_execdetails::clientgo::AtomicExecDetails>,
+    ru_local: Option<Arc<tikv_client::RuDetails>>,
+    ru_dst: Option<&'a tidb_execdetails::clientgo::AtomicRUDetails>,
 }
 
 impl<'a> ExecDetailsScope<'a> {
@@ -72,25 +74,51 @@ impl<'a> ExecDetailsScope<'a> {
     pub(crate) fn new(
         target: Option<&'a Arc<tidb_execdetails::clientgo::AtomicExecDetails>>,
     ) -> Self {
-        match target {
-            Some(dst) => Self {
-                local: Some(Arc::new(tikv_client::ExecDetails::default())),
-                dst: Some(dst.as_ref()),
-            },
-            None => Self {
-                local: None,
-                dst: None,
-            },
+        Self::new_with_ru(target, None)
+    }
+
+    // glue: construct opt-in ExecDetailsScope with optional RUDetails accumulator
+    pub(crate) fn new_with_ru(
+        target: Option<&'a Arc<tidb_execdetails::clientgo::AtomicExecDetails>>,
+        ru_target: Option<&'a Arc<tidb_execdetails::clientgo::AtomicRUDetails>>,
+    ) -> Self {
+        let (local, dst) = match target {
+            Some(dst) => (
+                Some(Arc::new(tikv_client::ExecDetails::default())),
+                Some(dst.as_ref()),
+            ),
+            None => (None, None),
+        };
+        let (ru_local, ru_dst) = match ru_target {
+            Some(dst) => (
+                Some(Arc::new(tikv_client::RuDetails::new())),
+                Some(dst.as_ref()),
+            ),
+            None => (None, None),
+        };
+        Self {
+            local,
+            dst,
+            ru_local,
+            ru_dst,
         }
     }
 
-    /// Polls `fut` inside the task-local `ExecDetails` scope when active. Taking `Pin<&mut F>`
-    /// keeps the wrapper future O(1)-sized instead of duplicating `F` inside `with_exec_details`.
-    // glue: poll pinned RPC future under optional client-rust ExecDetails task-local
+    /// Polls `fut` inside the task-local `ExecDetails` and/or `RuDetails` scope(s) when active.
+    /// Taking `Pin<&mut F>` keeps the wrapper future O(1)-sized.
+    // glue: poll pinned RPC future under optional client-rust ExecDetails / RuDetails task-locals
     pub(crate) async fn run<F: Future>(&self, fut: Pin<&mut F>) -> F::Output {
-        match &self.local {
-            Some(local) => tikv_client::with_exec_details(Arc::clone(local), fut).await,
-            None => fut.await,
+        match (&self.local, &self.ru_local) {
+            (Some(local), Some(ru_local)) => {
+                tikv_client::with_exec_details(
+                    Arc::clone(local),
+                    tikv_client::with_ru_details(Arc::clone(ru_local), fut),
+                )
+                .await
+            }
+            (Some(local), None) => tikv_client::with_exec_details(Arc::clone(local), fut).await,
+            (None, Some(ru_local)) => tikv_client::with_ru_details(Arc::clone(ru_local), fut).await,
+            (None, None) => fut.await,
         }
     }
 }
@@ -105,6 +133,13 @@ impl Drop for ExecDetailsScope<'_> {
                 wait_kv_resp_duration: snap.wait_kv_resp_duration,
                 wait_pd_resp_duration: snap.wait_pd_resp_duration,
             });
+        }
+        if let (Some(ru_local), Some(ru_dst)) = (&self.ru_local, self.ru_dst) {
+            let snap = ru_local.snapshot();
+            let wait_ns = i64::try_from(snap.ru_wait_duration.as_nanos()).unwrap_or(i64::MAX);
+            ru_dst.add(tidb_execdetails::clientgo::RUDetails::new_with(
+                snap.rru, snap.wru, wait_ns,
+            ));
         }
     }
 }

@@ -39,6 +39,29 @@ pub struct StmtRuSummary {
 }
 
 impl StmtRuSummary {
+    /// Accumulates one statement's `RUDetails` into `self` (matching Go `StmtRUSummary.Add`).
+    // glue: helper mirroring Go StmtRUSummary.Add for StmtRecord::add
+    pub fn add(&mut self, ru: Option<&tidb_execdetails::clientgo::RUDetails>) {
+        let Some(ru) = ru else {
+            return;
+        };
+        let rru = ru.rru();
+        self.sum_rru += rru;
+        if self.max_rru < rru {
+            self.max_rru = rru;
+        }
+        let wru = ru.wru();
+        self.sum_wru += wru;
+        if self.max_wru < wru {
+            self.max_wru = wru;
+        }
+        let wait = ru.ru_wait_duration();
+        self.sum_ru_wait_duration += wait;
+        if self.max_ru_wait_duration < wait {
+            self.max_ru_wait_duration = wait;
+        }
+    }
+
     /// Merges another `StmtRuSummary` into `self` (matching Go `StmtRUSummary.Merge`).
     // glue: helper mirroring Go StmtRUSummary.Merge for StmtRecord::merge
     pub fn merge(&mut self, other: &StmtRuSummary) {
@@ -735,7 +758,7 @@ impl StmtRecord {
     }
 
     /// Add adds the statistics of `StmtExecInfo` to `StmtRecord`.
-    // go: StmtRecord.Add L2 (RUDetail is not collected on StmtExecInfo yet, N10)
+    // go: StmtRecord.Add L1
     pub fn add(&mut self, info: &StmtExecInfo<'_>) {
         self.is_internal = self.is_internal && info.is_internal;
         // Add user to auth users set.
@@ -935,7 +958,7 @@ impl StmtRecord {
             i64::try_from(info.cpu_usages.tidb_cpu_time.as_nanos()).unwrap_or(i64::MAX);
         self.sum_tikv_cpu +=
             i64::try_from(info.cpu_usages.tikv_cpu_time.as_nanos()).unwrap_or(i64::MAX);
-        // RU (N10): not collected yet.
+        self.ru_summary.add(info.ru_details.as_ref());
 
         self.storage_kv = info.stmt_ctx.is_tikv.load(Ordering::SeqCst);
         self.storage_mpp = info.stmt_ctx.is_tiflash.load(Ordering::SeqCst);

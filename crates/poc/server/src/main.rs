@@ -574,6 +574,7 @@ fn main() {
     };
     let effective_status_port =
         u16::try_from(tidb_cfg.status.status_port).unwrap_or(args.status_port);
+    status::register_local_profilers();
     let (addr, effective_socket) = if args.protocol_engine == "server" {
         match resolve_server_listen_targets(&effective_host, effective_port, &tidb_cfg.socket) {
             Ok(pair) => pair,
@@ -1146,8 +1147,13 @@ fn main() {
         }
         // `Domain::init_domain_sys_vars` (inside `Domain::start_cluster_on`) sets the process-wide
         // callback to `Domain`'s control-plane `TikvStore`; chain `data_store` behind it so both
-        // data-plane and control-plane `PdOracle`s track `tidb_low_resolution_tso_update_interval`.
-        if domain.is_some() {
+        // data-plane and control-plane `PdOracle`s track `tidb_low_resolution_tso_update_interval`,
+        // and share `Domain`'s PD-backed `ResourceGroupController` on `data_store` so user-query
+        // TiKV/Coprocessor RPCs account RU and apply `OverridePriority` (block D15.2).
+        if let Some(domain_ref) = domain.as_ref() {
+            if let Some(ctl) = domain_ref.resource_groups_controller() {
+                data_store.client().set_resource_group_controller(Some(ctl));
+            }
             install_low_resolution_tso_hook(std::sync::Arc::downgrade(&data_store));
             let tso_ms = tidb_sessionctx::variable::tidb_vars::LowResolutionTSOUpdateInterval
                 .load(std::sync::atomic::Ordering::SeqCst);

@@ -325,6 +325,16 @@ impl Domain {
                 if cfg.acquire_server_id {
                     server_id_atomic.store(domain.server_id(), Ordering::SeqCst);
                 }
+                let server_addr = crate::domain_runaway::join_host_port(
+                    &cfg.info.ip,
+                    cfg.info.listening_port,
+                );
+                if let Err(e) = domain.init_resource_groups_controller(server_addr).await {
+                    tidb_base::log_warn!(
+                        "init resource groups controller failed; continuing without resource control",
+                        "error" => &e,
+                    );
+                }
                 if let Err(e) = domain.start(&handle) {
                     Box::pin(domain.close()).await;
                     return Err(tidb_base::errors::new(format!("domain start: {e}")));

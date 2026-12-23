@@ -531,10 +531,13 @@ pub fn get_stmt_label(stmt_node: &Stmt) -> Option<&'static str> {
         Stmt::SetOpr(_)
         | Stmt::SetSessionStates(_)
         | Stmt::SetResourceGroup(_)
+        | Stmt::DropQueryWatch(_)
         | Stmt::SetRole(_)
         | Stmt::Kill(_)
         | Stmt::Admin(_)
-        | Stmt::SetBinding(_) => "other",
+        | Stmt::SetBinding(_)
+        | Stmt::Do(_)
+        | Stmt::ExplainFor(_) => "other",
         Stmt::Unported(_) => return None,
     })
 }
@@ -924,6 +927,8 @@ pub enum Stmt {
     SetSessionStates(Box<SetSessionStatesStmt>),
     /// `SetResourceGroupStmt` (`SET RESOURCE GROUP <name>`).
     SetResourceGroup(Box<SetResourceGroupStmt>),
+    /// `DropQueryWatchStmt` (`QUERY WATCH REMOVE <id>`).
+    DropQueryWatch(Box<DropQueryWatchStmt>),
     /// `SetRoleStmt` (`SET ROLE ...`).
     SetRole(Box<SetRoleStmt>),
     Show(Box<ShowStmt>),
@@ -937,6 +942,10 @@ pub enum Stmt {
     Kill(Box<KillStmt>),
     /// `ExplainStmt` (`EXPLAIN [ANALYZE] [FORMAT = <fmt>] <stmt>`).
     Explain(Box<ExplainStmt>),
+    /// `ExplainForStmt` (`EXPLAIN [FORMAT = <fmt>] FOR CONNECTION <id>`).
+    ExplainFor(Box<ExplainForStmt>),
+    /// `DoStmt` (`DO expr [, expr ...]`).
+    Do(Box<DoStmt>),
     /// `CreateIndexStmt` (`CREATE [UNIQUE|...] INDEX ... ON ...`).
     CreateIndex(Box<CreateIndexStmt>),
     /// `DropIndexStmt` (`DROP [HYPO] INDEX [IF EXISTS] ... ON ...`).
@@ -1258,6 +1267,21 @@ pub struct ExplainStmt {
     pub analyze: bool,
 }
 
+/// `ast.ExplainForStmt` (`EXPLAIN [FORMAT = <fmt>] FOR CONNECTION <id>`).
+// go: ast.ExplainForStmt L1
+#[derive(Debug, Default)]
+pub struct ExplainForStmt {
+    pub format: String,
+    pub connection_id: u64,
+}
+
+/// `ast.DoStmt` (`DO expr [, expr ...]`).
+// go: ast.DoStmt L1
+#[derive(Debug, Default)]
+pub struct DoStmt {
+    pub exprs: Vec<Expr>,
+}
+
 /// `ast.TraceStmt` (`TRACE [FORMAT = <fmt>] <stmt>` / `TRACE PLAN [TARGET = <target>] <stmt>`).
 // go: ast.TraceStmt L1
 #[derive(Debug)]
@@ -1308,6 +1332,13 @@ pub struct SetSessionStatesStmt {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SetResourceGroupStmt {
     pub name: CIStr,
+}
+
+/// `ast.DropQueryWatchStmt` (`QUERY WATCH REMOVE <id>`).
+// glue: D15.2 Option 1B AST node for node-local QUERY WATCH REMOVE <id>
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DropQueryWatchStmt {
+    pub int_value: i64,
 }
 
 /// `ast.SetRoleStmtType` (`pkg/parser/ast/misc.go:1303`).

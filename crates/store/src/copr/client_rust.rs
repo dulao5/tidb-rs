@@ -126,11 +126,12 @@ fn from_rust_ctx(c: tikv_client::transaction::CopRpcContext) -> RPCContext {
 }
 
 /// TiDB's `backoff.Backoffer` over client-rust's time-budget [`Backoff`] with session
-/// cancellation and `ExecDetails` support.
+/// cancellation, `ExecDetails`, and `RUDetails` support.
 pub struct ClientRustBackoffer {
     pub bo: Backoff,
     pub kill_cancel: Option<KillCancel>,
     pub exec_details: Option<Arc<AtomicExecDetails>>,
+    pub ru_details: Option<Arc<tidb_execdetails::clientgo::AtomicRUDetails>>,
 }
 
 impl Backoffer for ClientRustBackoffer {
@@ -183,6 +184,11 @@ impl Backoffer for ClientRustBackoffer {
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v as isize))
             .collect()
+    }
+
+    // glue: M-GOCTX reader for util.RUDetailsCtxKey on ClientRustBackoffer
+    fn ru_details(&self) -> Option<Arc<tidb_execdetails::clientgo::AtomicRUDetails>> {
+        self.ru_details.clone()
     }
 }
 
@@ -437,6 +443,7 @@ impl ClientHelper for ClientRustHelper {
         let ver = to_rust_ver(region);
         let kill_cancel = bo.kill_cancel.clone();
         let exec_details = bo.exec_details.clone();
+        let ru_details = bo.ru_details.clone();
         let _trace_guard = self.trace_span.as_ref().map(|span| {
             Box::new(crate::trace_bridge::RpcTraceSpanCollector::new(
                 span.clone(),
@@ -446,7 +453,10 @@ impl ClientHelper for ClientRustHelper {
         if let Some(collector) = &_trace_guard {
             send_opts = send_opts.rpc_trace_observer(Some(collector.observer()));
         }
-        let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
+        let scope = crate::driver::ExecDetailsScope::new_with_ru(
+            exec_details.as_ref(),
+            ru_details.as_ref(),
+        );
         let fut = std::pin::pin!(
             self.sender
                 .send_with_stale_read(&mut bo.bo, &ver, req, timeout, send_opts, stale_read,)
@@ -613,6 +623,7 @@ impl TiKVStore for ClientRustStore {
             bo: Backoff::time_budget(ms).start(),
             kill_cancel: vars.kill_cancel.clone(),
             exec_details: vars.exec_details.clone(),
+            ru_details: vars.ru_details.clone(),
         }
     }
 
@@ -640,6 +651,7 @@ mod tests {
             bo: Backoff::time_budget(60_000).start(),
             kill_cancel: Some(kc),
             exec_details: Some(Arc::clone(&details)),
+            ru_details: None,
         };
         // Advance past initial 1-2ms sleeps so the tested backoff sleeps long enough to race kill.
         for _ in 0..7 {
@@ -714,6 +726,7 @@ mod tests {
             bo: Backoff::time_budget(10_000).start(),
             kill_cancel: None,
             exec_details: None,
+            ru_details: None,
         };
         bo.backoff_region_miss(Error::plain("epoch")).await.unwrap();
         // Simulate an internal client-rust backoff on a cloned Backoff handle (as

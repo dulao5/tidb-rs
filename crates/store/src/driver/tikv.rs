@@ -42,7 +42,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use tidb_execdetails::clientgo::{AtomicExecDetails, SnapshotRuntimeStats, TimeDetail};
+use tidb_execdetails::clientgo::{
+    AtomicExecDetails, AtomicRUDetails, RPCRuntimeStats, RegionRequestRuntimeStats,
+    RequestErrorStats, ScanDetail, SnapshotRuntimeStats, TimeDetail,
+};
 
 use tidb_base::Error;
 use tidb_kv::context::RequestSource;
@@ -781,39 +784,80 @@ impl Default for SnapshotOptions {
 }
 
 /// RAII drop guard that flushes a single call's `client-rust` [`tikv_client::SnapshotRuntimeStats`]
-/// `TimeDetail` into the snapshot's [`SnapshotRuntimeStats`] on completion, error, or cancellation.
+/// (`TimeDetail`, `ScanDetail`, RPC stats/errors, backoffs, and `ResolveLockTime`) into the
+/// snapshot's [`SnapshotRuntimeStats`] on completion, error, or cancellation.
 // glue: bridge client-rust per-snapshot SnapshotRuntimeStats into tidb-execdetails SnapshotRuntimeStats
-struct SnapshotTimeDetailGuard {
+struct SnapshotRuntimeStatsGuard {
     local: Arc<tikv_client::SnapshotRuntimeStats>,
     dst: Arc<SnapshotRuntimeStats>,
 }
 
-impl Drop for SnapshotTimeDetailGuard {
+impl Drop for SnapshotRuntimeStatsGuard {
     fn drop(&mut self) {
-        let td = self.local.time_detail();
+        let snap = self.local.snapshot();
         self.dst.record_time_detail(TimeDetail {
-            process_time: td.process_time,
-            suspend_time: td.suspend_time,
-            wait_time: td.wait_time,
-            kv_read_wall_time: td.kv_read_wall_time,
-            total_rpc_wall_time: td.total_rpc_wall_time,
+            process_time: snap.time_detail.process_time,
+            suspend_time: snap.time_detail.suspend_time,
+            wait_time: snap.time_detail.wait_time,
+            kv_read_wall_time: snap.time_detail.kv_read_wall_time,
+            total_rpc_wall_time: snap.time_detail.total_rpc_wall_time,
         });
+        self.dst.record_scan_detail(ScanDetail {
+            total_keys: snap.scan_detail.total_keys,
+            processed_keys: snap.scan_detail.processed_keys,
+            processed_keys_size: snap.scan_detail.processed_keys_size,
+            rocksdb_delete_skipped_count: snap.scan_detail.rocksdb_delete_skipped_count,
+            rocksdb_key_skipped_count: snap.scan_detail.rocksdb_key_skipped_count,
+            rocksdb_block_cache_hit_count: snap.scan_detail.rocksdb_block_cache_hit_count,
+            rocksdb_block_read_count: snap.scan_detail.rocksdb_block_read_count,
+            rocksdb_block_read_byte: snap.scan_detail.rocksdb_block_read_byte,
+            rocksdb_block_read_duration: snap.scan_detail.rocksdb_block_read_duration,
+            get_snapshot_duration: snap.scan_detail.get_snapshot_duration,
+        });
+        if !snap.rpc_stats.rpc_stats.is_empty()
+            || !snap.rpc_stats.err_stats.is_empty()
+            || snap.rpc_stats.other_err_cnt > 0
+        {
+            self.dst.record_rpc_stats(&RegionRequestRuntimeStats {
+                rpc_stats_list: snap
+                    .rpc_stats
+                    .rpc_stats
+                    .into_iter()
+                    .map(|s| RPCRuntimeStats {
+                        cmd: s.cmd.to_owned(),
+                        count: s.count,
+                        consume: s.consume_nanos,
+                    })
+                    .collect(),
+                error_stats: RequestErrorStats {
+                    err_stats: snap.rpc_stats.err_stats,
+                    other_err_cnt: snap.rpc_stats.other_err_cnt,
+                },
+            });
+        }
+        for (kind, times) in snap.backoff_times {
+            let sleep_ms = snap.backoff_sleep_ms.get(kind).copied().unwrap_or(0) as usize;
+            self.dst.record_backoff(kind, times as usize, sleep_ms);
+        }
+        if snap.resolve_lock_time > 0 {
+            self.dst.record_resolve_lock_time(snap.resolve_lock_time);
+        }
     }
 }
 
 /// Attaches a fresh per-call `client-rust` [`tikv_client::SnapshotRuntimeStats`] to `snap` when
 /// `dst` is `Some` (and clears it when `None`), returning a guard that flushes accumulated
-/// `TimeDetail` into `dst` on drop.
+/// snapshot stats into `dst` on drop.
 // glue: opt-in per-snapshot SnapshotRuntimeStats bridge
 fn attach_snapshot_runtime_stats(
     snap: &mut tikv_client::Snapshot,
     dst: Option<&Arc<SnapshotRuntimeStats>>,
-) -> Option<SnapshotTimeDetailGuard> {
+) -> Option<SnapshotRuntimeStatsGuard> {
     match dst {
         Some(dst) => {
             let local = Arc::new(tikv_client::SnapshotRuntimeStats::new());
             snap.set_runtime_stats(Some(Arc::clone(&local)));
-            Some(SnapshotTimeDetailGuard {
+            Some(SnapshotRuntimeStatsGuard {
                 local,
                 dst: Arc::clone(dst),
             })
@@ -1106,7 +1150,7 @@ impl KVSnapshot {
         // snapshot.go:707-713: the deferred `TxnCmdHistogramWithGet*` observation.
         let _observe = TxnCmdObserver::start(&self.opts, TxnCmd::Get);
         self.check_supported(true)?;
-        let (version, read_timeout, kill_cancel, killed, exec_details, runtime_stats) = {
+        let (version, read_timeout, kill_cancel, killed, exec_details, ru_details, runtime_stats) = {
             let o = self.opts.lock();
             (
                 o.version,
@@ -1121,6 +1165,9 @@ impl KVSnapshot {
                 ctx.exec_details()
                     .cloned()
                     .or_else(|| o.vars.exec_details.clone()),
+                ctx.ru_details()
+                    .cloned()
+                    .or_else(|| o.vars.ru_details.clone()),
                 o.runtime_stats.clone(),
             )
         };
@@ -1128,7 +1175,8 @@ impl KVSnapshot {
         let source_stmt = source_stmt_from_ctx(ctx);
         let _get_region =
             tidb_execdetails::tracing::util::start_region(trace_span.as_ref(), "tikvSnapshot.get");
-        let scope = super::ExecDetailsScope::new(exec_details.as_ref());
+        let scope =
+            super::ExecDetailsScope::new_with_ru(exec_details.as_ref(), ru_details.as_ref());
         let fut = std::pin::pin!(async {
             let mut inner = self.inner.lock().await;
             let snap = self.client_snapshot(&mut inner, k);
@@ -1176,7 +1224,7 @@ impl KVSnapshot {
         // retries inside `batch_get`, so this observes once per call.
         let _observe = TxnCmdObserver::start(&self.opts, TxnCmd::BatchGet);
         self.check_supported(true)?;
-        let (version, read_timeout, kill_cancel, killed, exec_details, runtime_stats) = {
+        let (version, read_timeout, kill_cancel, killed, exec_details, ru_details, runtime_stats) = {
             let o = self.opts.lock();
             (
                 o.version,
@@ -1191,12 +1239,16 @@ impl KVSnapshot {
                 ctx.exec_details()
                     .cloned()
                     .or_else(|| o.vars.exec_details.clone()),
+                ctx.ru_details()
+                    .cloned()
+                    .or_else(|| o.vars.ru_details.clone()),
                 o.runtime_stats.clone(),
             )
         };
         let trace_span = ctx.trace_span().cloned();
         let source_stmt = source_stmt_from_ctx(ctx);
-        let scope = super::ExecDetailsScope::new(exec_details.as_ref());
+        let scope =
+            super::ExecDetailsScope::new_with_ru(exec_details.as_ref(), ru_details.as_ref());
         let fut = std::pin::pin!(async {
             let first_key = keys.first().map_or(&[][..], Vec::as_slice);
             let mut inner = self.inner.lock().await;
@@ -1270,6 +1322,7 @@ impl KVSnapshot {
         let rg_tag = Self::resolve_resource_group_tag(&o, first_key);
         let kill_cancel = ctx.kill_cancel().cloned().or(o.vars.kill_cancel);
         let exec_details = ctx.exec_details().cloned().or(o.vars.exec_details);
+        let ru_details = ctx.ru_details().cloned().or(o.vars.ru_details);
         let range = BoundRange::new(
             std::ops::Bound::Included(tikv_client::Key::from(start.to_vec())),
             if end.is_empty() {
@@ -1327,6 +1380,7 @@ impl KVSnapshot {
             kill_cancel,
             killed: o.vars.killed,
             exec_details,
+            ru_details,
             trace_collector,
             scanner: Some(scanner),
             current: None,
@@ -1565,6 +1619,7 @@ pub struct KVStreamScanner {
     kill_cancel: Option<KillCancel>,
     killed: Option<Arc<AtomicU32>>,
     exec_details: Option<Arc<AtomicExecDetails>>,
+    ru_details: Option<Arc<AtomicRUDetails>>,
     trace_collector: Option<Box<crate::trace_bridge::RpcTraceSpanCollector>>,
     scanner: Option<KVScanner>,
     current: Option<(Key, Vec<u8>)>,
@@ -1580,6 +1635,7 @@ impl KVStreamScanner {
             kill_cancel: None,
             killed: None,
             exec_details: None,
+            ru_details: None,
             trace_collector: None,
             scanner: None,
             current: None,
@@ -1614,6 +1670,7 @@ impl KVStreamScanner {
         let killed = self.killed.clone();
         let read_timeout = self.read_timeout;
         let exec_details = self.exec_details.clone();
+        let ru_details = self.ru_details.clone();
         loop {
             if let Some(kc) = kill_cancel.as_ref()
                 && kc.is_killed()
@@ -1635,7 +1692,10 @@ impl KVStreamScanner {
             if scanner.current_page_remaining() > 0 {
                 let needs_rpc = scanner.next_pair_needs_lock_resolution();
                 let res = if needs_rpc {
-                    let scope = super::ExecDetailsScope::new(exec_details.as_ref());
+                    let scope = super::ExecDetailsScope::new_with_ru(
+                        exec_details.as_ref(),
+                        ru_details.as_ref(),
+                    );
                     let fut = std::pin::pin!(scanner.next_in_page());
                     run_with_cancel_and_timeout(
                         kill_cancel.as_ref(),
@@ -1679,7 +1739,10 @@ impl KVStreamScanner {
             }
 
             let page_res = {
-                let scope = super::ExecDetailsScope::new(exec_details.as_ref());
+                let scope = super::ExecDetailsScope::new_with_ru(
+                    exec_details.as_ref(),
+                    ru_details.as_ref(),
+                );
                 let fut = std::pin::pin!(scanner.next_page());
                 run_with_cancel_and_timeout(
                     kill_cancel.as_ref(),

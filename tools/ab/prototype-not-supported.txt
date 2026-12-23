@@ -14,6 +14,7 @@ CREATE INDEX statements \(read\-only prototype\)
 DEALLOCATE statements \(read\-only prototype\)
 DISTINCT in aggregate functions
 DISTINCT together with GROUP BY
+DO statements \(read\-only prototype\)
 DROP INDEX statements \(read\-only prototype\)
 EXECUTE statements \(read\-only prototype\)
 EXPLAIN statements \(read\-only prototype\)
@@ -33,6 +34,7 @@ ORDER BY a column that is neither selected nor grouped by
 ORDER BY items other than columns or positions
 PARTITION selection
 PREPARE statements \(read\-only prototype\)
+QUERY WATCH REMOVE \(handled by new stack\)
 ROLLBACK TO SAVEPOINT
 SELECT \.\.\. INTO
 SELECT without FROM in the planner

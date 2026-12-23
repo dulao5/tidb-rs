@@ -9,7 +9,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use tidb_execdetails::clientgo::AtomicExecDetails;
+use tidb_execdetails::clientgo::{AtomicExecDetails, AtomicRUDetails};
 use tidb_execdetails::tracing::util::SpanHandle;
 use tidb_runtime::KillCancel;
 
@@ -48,6 +48,8 @@ pub struct Context {
     validate_read_ts_for_tidb_snapshot: bool,
     /// `ctx.Value(util.ExecDetailsKey)`.
     exec_details: Option<Arc<AtomicExecDetails>>,
+    /// `ctx.Value(util.RUDetailsCtxKey)`.
+    ru_details: Option<Arc<AtomicRUDetails>>,
     /// `interceptor.WithRPCInterceptor(ctx, ...)` (Top SQL `KvExecCounter`).
     rpc_interceptor: Option<Arc<dyn KvExecCounterHook>>,
     /// Active `TRACE` span handle (`opentracing.ContextWithSpan`, D14.3).
@@ -67,6 +69,7 @@ impl fmt::Debug for Context {
                 &self.validate_read_ts_for_tidb_snapshot,
             )
             .field("exec_details", &self.exec_details)
+            .field("ru_details", &self.ru_details)
             .field("has_rpc_interceptor", &self.rpc_interceptor.is_some())
             .field("has_trace_span", &self.trace_span.is_some())
             .field("trace_info", &self.trace_info)
@@ -111,6 +114,14 @@ impl Context {
     pub fn with_exec_details(&self, details: Arc<AtomicExecDetails>) -> Context {
         let mut next = self.clone();
         next.exec_details = Some(details);
+        next
+    }
+
+    /// `context.WithValue(ctx, util.RUDetailsCtxKey, details)` (M-GOCTX).
+    // glue: Go context.WithValue for util.RUDetailsCtxKey (M-GOCTX)
+    pub fn with_ru_details(&self, details: Arc<AtomicRUDetails>) -> Context {
+        let mut next = self.clone();
+        next.ru_details = Some(details);
         next
     }
 
@@ -160,6 +171,12 @@ impl Context {
     // glue: Go ctx.Value(util.ExecDetailsKey) reader (M-GOCTX)
     pub fn exec_details(&self) -> Option<&Arc<AtomicExecDetails>> {
         self.exec_details.as_ref()
+    }
+
+    /// `ctx.Value(util.RUDetailsCtxKey)` (M-GOCTX).
+    // glue: Go ctx.Value(util.RUDetailsCtxKey) reader (M-GOCTX)
+    pub fn ru_details(&self) -> Option<&Arc<AtomicRUDetails>> {
+        self.ru_details.as_ref()
     }
 
     /// `interceptor.GetRPCInterceptor(ctx)` (M-GOCTX).

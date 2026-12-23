@@ -3,7 +3,6 @@
 use super::*;
 use crate::stmtsummary::OPTS_LOCK;
 use crate::stmtsummary::statement_summary::tests::{Opts, exec_info, lazy, new_map, stmt_ctx};
-use tidb_base::blocked::blocked_by;
 
 const COLS: &[&str] = &[
     SummaryBeginTimeStr,
@@ -277,17 +276,36 @@ fn uncollected_columns() {
         .is_ok(),
         "AVG_TIDB_CPU_TIME must succeed when tidb_enable_top_sql=ON (D14.3 Top SQL landed)"
     );
-    let err = new_stmt_summary_reader_of(
-        new_map(),
+    // RU columns succeed after D15.2 and return computed averages and maxima.
+    let m_ru = new_map();
+    let sc_ru = stmt_ctx();
+    let li_ru = lazy("q_ru");
+    for (rru, wru) in [(2.0_f64, 0.5_f64), (6.0_f64, 1.5_f64)] {
+        let mut sei = exec_info(&sc_ru, &li_ru);
+        sei.ru_details = Some(tidb_execdetails::clientgo::RUDetails::new_with(rru, wru, 0));
+        m_ru.add_statement_at(&sei, 1_600_000_100);
+    }
+    let ru_reader = new_stmt_summary_reader_of(
+        m_ru,
         None,
         false,
-        &[MaxRequestUnitReadStr],
+        &[
+            AvgRequestUnitReadStr,
+            MaxRequestUnitReadStr,
+            AvgRequestUnitWriteStr,
+            MaxRequestUnitWriteStr,
+            AvgQueuedRcTimeStr,
+            MaxQueuedRcTimeStr,
+        ],
         String::new(),
         gotime::utc(),
     )
-    .err()
-    .unwrap_or_else(|| panic!("{MaxRequestUnitReadStr} should be a boundary"));
-    assert_eq!(blocked_by(&err), Some("N10"), "{MaxRequestUnitReadStr}");
+    .unwrap();
+    let ru_rows = ru_reader.get_stmt_summary_current_rows().unwrap();
+    assert_eq!(
+        ru_rows.iter().map(|r| texts(r)).collect::<Vec<_>>(),
+        vec![vec!["4", "6", "1", "1.5", "0", "0"]]
+    );
     tidb_sessionctx::topsql_state::disable_top_sql();
 
     // Parse latency columns are collected and return computed averages and maxima.

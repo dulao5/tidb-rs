@@ -1271,6 +1271,7 @@ async fn kill_cancel_aborts_inflight_scan_page_and_local_read_timeout_enables_re
         killed: Some(killer.signal_handle()),
         kill_cancel: Some(kill_cancel.clone()),
         exec_details: None,
+        ru_details: None,
     });
     let mut txn_it = txn.iter(&Key::default(), &Key::default()).await.unwrap();
     assert!(txn_it.valid());
@@ -1767,6 +1768,94 @@ async fn snapshot_collect_runtime_stats_captures_get_and_batch_get_time_detail()
         .push_back(make_details(8_000, 400));
     assert_eq!(snap_a.get(&ctx, &k4, &[]).await.unwrap().value, b"v4");
     assert_eq!(stats_a.get_time_detail().process_time, 4_000);
+}
+
+#[tokio::test]
+async fn snapshot_collect_runtime_stats_captures_rpc_scan_detail_and_formatting() {
+    use tidb_execdetails::clientgo::SnapshotRuntimeStats;
+
+    let cluster = MockCluster::start(&[]).await;
+    cluster.set_kv(b"k1", b"v1");
+    cluster.set_kv(b"k2", b"v2");
+    cluster.set_kv(b"k3", b"v3");
+
+    let make_details =
+        |proc_ns: u64, keys: u64, bytes: u64, cache_hits: u64| kvrpcpb::ExecDetailsV2 {
+            time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                wait_wall_time_ns: 50_000,
+                process_wall_time_ns: proc_ns,
+                kv_read_wall_time_ns: proc_ns + 40_000,
+                total_rpc_wall_time_ns: proc_ns + 80_000,
+                ..Default::default()
+            }),
+            scan_detail_v2: Some(kvrpcpb::ScanDetailV2 {
+                processed_versions: keys,
+                processed_versions_size: bytes,
+                total_versions: keys,
+                get_snapshot_nanos: 15_700,
+                rocksdb_block_cache_hit_count: cache_hits,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+    let ctx = Context::background();
+    let k1 = Key(b"k1".to_vec());
+    let k2 = Key(b"k2".to_vec());
+    let k3 = Key(b"k3".to_vec());
+
+    // 1. Point Get populates Get RPC stats + time_detail + scan_detail.
+    let snap_get = cluster.store.get_snapshot(new_version(100));
+    let stats_get = Arc::new(SnapshotRuntimeStats::new());
+    snap_get.set_option(CollectRuntimeStats, Box::new(Some(Arc::clone(&stats_get))));
+    cluster
+        .state
+        .next_exec_details_v2
+        .lock()
+        .push_back(make_details(44_300, 1, 41, 2));
+    assert_eq!(snap_get.get(&ctx, &k1, &[]).await.unwrap().value, b"v1");
+    assert_eq!(stats_get.get_cmd_rpc_count_get(), 1);
+    assert_eq!(stats_get.get_cmd_rpc_count_batch_get(), 0);
+    let rendered_get = stats_get.string();
+    assert!(
+        rendered_get.starts_with("Get:{num_rpc:1, total_time:"),
+        "expected Get RPC summary, got: {rendered_get}"
+    );
+    assert!(
+        rendered_get.contains(", time_detail: {"),
+        "expected time_detail, got: {rendered_get}"
+    );
+    assert!(
+        rendered_get.contains(
+            ", scan_detail: {total_process_keys: 1, total_process_keys_size: 41, total_keys: 1, get_snapshot_time: 15.7µs, rocksdb: {block: {cache_hit_count: 2}}}"
+        ),
+        "expected scan_detail, got: {rendered_get}"
+    );
+
+    // 2. Batch Get populates BatchGet RPC stats + time_detail + scan_detail.
+    let snap_bg = cluster.store.get_snapshot(new_version(100));
+    let stats_bg = Arc::new(SnapshotRuntimeStats::new());
+    snap_bg.set_option(CollectRuntimeStats, Box::new(Some(Arc::clone(&stats_bg))));
+    cluster
+        .state
+        .next_exec_details_v2
+        .lock()
+        .push_back(make_details(60_000, 2, 82, 3));
+    let pairs = snap_bg.batch_get(&ctx, &[k2, k3], &[]).await.unwrap();
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(stats_bg.get_cmd_rpc_count_get(), 0);
+    assert_eq!(stats_bg.get_cmd_rpc_count_batch_get(), 1);
+    let rendered_bg = stats_bg.string();
+    assert!(
+        rendered_bg.starts_with("BatchGet:{num_rpc:1, total_time:"),
+        "expected BatchGet RPC summary, got: {rendered_bg}"
+    );
+    assert!(
+        rendered_bg.contains(
+            ", scan_detail: {total_process_keys: 2, total_process_keys_size: 82, total_keys: 2, get_snapshot_time: 15.7µs, rocksdb: {block: {cache_hit_count: 3}}}"
+        ),
+        "expected scan_detail, got: {rendered_bg}"
+    );
 }
 
 #[tokio::test]

@@ -25,7 +25,7 @@
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_chunk::chunk::Chunk;
-use tidb_execdetails::clientgo::RUDetails;
+use tidb_execdetails::clientgo::AtomicRUDetails;
 use tidb_execdetails::execdetails::RURuntimeStats;
 use tidb_planner::core::common_plans::{Explain, ExplainRendered};
 
@@ -71,7 +71,7 @@ impl ExplainExec {
     /// Go's deferred `exec.Close` becomes a step every path of the function reaches: the body
     /// before it is one expression without early returns, and an async `Close` cannot run in
     /// a drop guard. Panics are caught at the task boundary (M-PANIC) as for every executor.
-    // go: ExplainExec.executeAnalyzeExec L2 (deferred Close is the last step on every path; the memory debug mode is a builder stub; RU details are those of a statement without resource control, RU:0.00 per ruling)
+    // go: ExplainExec.executeAnalyzeExec L2 (deferred Close is the last step on every path; the memory debug mode is a builder stub)
     async fn execute_analyze_exec(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         let mut err = Ok(());
         let run = self.explain.analyze && self.analyze_exec.is_some() && !self.executed;
@@ -92,18 +92,18 @@ impl ExplainExec {
         // Register the RU runtime stats to the runtime stats collection after the analyze
         // executor has been executed.
         if self.explain.analyze && self.analyze_exec.is_some() && self.executed {
-            // Go reads the statement's `RUDetails` from the context (`util.RUDetailsCtxKey`;
-            // the connection always sets one) and client-go's resource control interceptor
-            // adds each request's RU to it. Resource control is not ported (N10): no request
-            // consumes RU through it, so the details are the zero ones Go has with resource
-            // control off (`RU:0.00`; temporary ruling, docs/testing/rulings.toml).
+            let ru_details = ctx
+                .ru_details
+                .as_deref()
+                .map(AtomicRUDetails::snapshot)
+                .unwrap_or_default();
             if let (Some(coll), Some(target_plan)) =
                 (&ctx.stmt.runtime_stats_coll, &self.explain.target_plan)
             {
                 coll.register_stats(
                     target_plan.id() as i64,
                     Box::new(RURuntimeStats {
-                        ru_details: Some(RUDetails::new()),
+                        ru_details: Some(ru_details),
                     }),
                 );
             }

@@ -1047,7 +1047,6 @@ fn timing_fields_and_rules_collect_parse_kv_pd_backoff() {
          # Backoff_total: 0.005\n\
          # Write_sql_response_total: 0\n\
          # Result_rows: 2\n\
-         # Blocked_fields: Request_unit_read,Time_queued_by_rc\n\
          # Succ: true\n\
          # IsExplicitTxn: false\n\
          # IsSyncStatsFailed: false\n\

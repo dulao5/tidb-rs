@@ -101,6 +101,22 @@ pub trait SessionContext: Send {
     fn kv_exec_details(&self) -> Option<tidb_execdetails::clientgo::ExecDetails> {
         self.kv_exec_details_handle().map(|d| d.snapshot())
     }
+    /// `GoCtx.Value(util.RUDetailsCtxKey)`: shared atomic handle carrying per-statement
+    /// resource-unit (RRU / WRU / wait) totals for this statement (block D15.2).
+    // glue: the GoCtx value util.RUDetailsCtxKey handle (M-GOCTX)
+    fn ru_details_handle(&self) -> Option<Arc<tidb_execdetails::clientgo::AtomicRUDetails>> {
+        None
+    }
+    /// Point-in-time snapshot of [`Self::ru_details_handle`].
+    // glue: the GoCtx value util.RUDetailsCtxKey snapshot (M-GOCTX)
+    fn ru_details(&self) -> Option<tidb_execdetails::clientgo::RUDetails> {
+        self.ru_details_handle().map(|d| d.snapshot())
+    }
+    /// `domain.GetDomain(sctx).RunawayManager()` (block D15.2).
+    // glue: RunawayManager accessor on SessionContext
+    fn runaway_manager(&self) -> Option<Arc<tidb_domain::runaway::Manager>> {
+        None
+    }
     /// `GetSessionManager()` for `KILL` statement execution (`N0` interface inversion).
     // glue: SessionManager accessor on SessionContext
     fn session_manager(&self) -> Option<Arc<dyn SessionManager>> {
@@ -455,6 +471,13 @@ pub trait SessionContext: Send {
     fn fetch_runaway_watches(&mut self) -> BoxFuture<'_, Result<Vec<RunawayWatchEntry>, Error>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    /// Removes a node-local runaway auto-watch by ID (`QUERY WATCH REMOVE <id>`, D15.2 Option 1B).
+    // glue: D15.2 Option 1B node-local QUERY WATCH REMOVE hook for SimpleExec
+    fn remove_local_runaway_watch(&mut self, _id: i64) -> Result<(), Error> {
+        Err(tidb_base::errors::new(
+            "no runaway watch with the specific ID",
+        ))
+    }
     /// Fetches all registered TiDB servers from `InfoSyncer` (falling back to local server info
     /// when `--schema-sync=false` leaves no `InfoSyncer` initialized) for
     /// `INFORMATION_SCHEMA.TIDB_SERVERS_INFO` (`D12.13 CSD1`) and `CLUSTER_*` (`CSD6`).
@@ -477,6 +500,16 @@ pub trait SessionContext: Send {
         &mut self,
     ) -> BoxFuture<'_, Result<Vec<TiCDCServerInfoEntry>, Error>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Local CPU profiler callback for `PERFORMANCE_SCHEMA.tidb_profile_cpu` (`D06.6` S2, N0).
+    // glue: D06.6 S2 local CPU profiler hook (defaults to process-global tidb-server hook)
+    fn local_cpu_profiler(&self) -> Option<crate::profile::LocalCpuProfileFn> {
+        crate::profile::global_local_cpu_profiler()
+    }
+    /// Local jemalloc heap profiler callback for `PERFORMANCE_SCHEMA.tidb_profile_memory` (`D06.6` S2, N0).
+    // glue: D06.6 S2 local heap profiler hook (defaults to process-global poc-server hook)
+    fn local_heap_profiler(&self) -> Option<crate::profile::LocalHeapProfileFn> {
+        crate::profile::global_local_heap_profiler()
     }
     /// Fresh-TSO scan of `mysql.analyze_jobs` returning up to 30 latest analyze jobs ordered by
     /// `update_time DESC` for `INFORMATION_SCHEMA.ANALYZE_STATUS` (`D12.13 CSD3`).

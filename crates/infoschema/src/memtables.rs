@@ -417,6 +417,7 @@ fn col(name: &'static str, tp: u8, size: isize) -> columnInfo {
 }
 
 /// `tableClusterInfoCols`.
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn table_cluster_info_cols() -> Vec<columnInfo> {
     vec![
         col("TYPE", mysql::TypeVarchar, 64),
@@ -434,6 +435,7 @@ fn table_cluster_info_cols() -> Vec<columnInfo> {
 }
 
 /// `tableClusterConfigCols`.
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn table_cluster_config_cols() -> Vec<columnInfo> {
     vec![
         col("TYPE", mysql::TypeVarchar, 64),
@@ -444,6 +446,7 @@ fn table_cluster_config_cols() -> Vec<columnInfo> {
 }
 
 /// `tableClusterLogCols`.
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn table_cluster_log_cols() -> Vec<columnInfo> {
     vec![
         col("TIME", mysql::TypeVarchar, 32),
@@ -455,6 +458,7 @@ fn table_cluster_log_cols() -> Vec<columnInfo> {
 }
 
 /// `tableClusterLoadCols`.
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn table_cluster_load_cols() -> Vec<columnInfo> {
     vec![
         col("TYPE", mysql::TypeVarchar, 64),
@@ -467,6 +471,7 @@ fn table_cluster_load_cols() -> Vec<columnInfo> {
 }
 
 /// `tableClusterHardwareCols`.
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn table_cluster_hardware_cols() -> Vec<columnInfo> {
     vec![
         col("TYPE", mysql::TypeVarchar, 64),
@@ -479,6 +484,7 @@ fn table_cluster_hardware_cols() -> Vec<columnInfo> {
 }
 
 /// `tableClusterSystemInfoCols`.
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn table_cluster_system_info_cols() -> Vec<columnInfo> {
     vec![
         col("TYPE", mysql::TypeVarchar, 64),
@@ -491,6 +497,7 @@ fn table_cluster_system_info_cols() -> Vec<columnInfo> {
 }
 
 /// `tableStatementsSummaryCols` (the names are `pkg/util/stmtsummary`'s column constants).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn table_statements_summary_cols() -> Vec<columnInfo> {
     vec![
         columnInfo {
@@ -1020,6 +1027,7 @@ fn table_statements_summary_cols() -> Vec<columnInfo> {
 }
 
 /// `tableDeadlocksCols` (the names are `pkg/util/deadlockhistory`'s column constants).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn table_deadlocks_cols() -> Vec<columnInfo> {
     vec![
         columnInfo {
@@ -1071,6 +1079,7 @@ fn table_deadlocks_cols() -> Vec<columnInfo> {
 }
 
 /// `schemataCols` (`pkg/infoschema/tables.go:433-440`).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn schemata_cols() -> Vec<columnInfo> {
     vec![
         col("CATALOG_NAME", mysql::TypeVarchar, 512),
@@ -1083,6 +1092,7 @@ fn schemata_cols() -> Vec<columnInfo> {
 }
 
 /// `tablesCols` (`pkg/infoschema/tables.go:442-470`, 27 columns incl. `TIDB_TABLE_MODE` and `TIDB_AFFINITY`).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn tables_cols() -> Vec<columnInfo> {
     vec![
         col("TABLE_CATALOG", mysql::TypeVarchar, 512),
@@ -1121,6 +1131,7 @@ fn tables_cols() -> Vec<columnInfo> {
 }
 
 /// `columnsCols` (`pkg/infoschema/tables.go:473-495`, 21 columns).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn columns_cols() -> Vec<columnInfo> {
     vec![
         col("TABLE_CATALOG", mysql::TypeVarchar, 512),
@@ -1151,6 +1162,7 @@ fn columns_cols() -> Vec<columnInfo> {
 }
 
 /// `statisticsCols` (`pkg/infoschema/tables.go:504-523`, 18 columns).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn statistics_cols() -> Vec<columnInfo> {
     vec![
         col("TABLE_CATALOG", mysql::TypeVarchar, 512),
@@ -1175,6 +1187,7 @@ fn statistics_cols() -> Vec<columnInfo> {
 }
 
 /// `keyColumnUsageCols` (`pkg/infoschema/tables.go:563-576`, 12 columns).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn key_column_usage_cols() -> Vec<columnInfo> {
     vec![
         columnInfo {
@@ -1217,6 +1230,7 @@ fn key_column_usage_cols() -> Vec<columnInfo> {
 }
 
 /// `referConstCols` (`pkg/infoschema/tables.go:579-591`, 11 columns).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn refer_const_cols() -> Vec<columnInfo> {
     vec![
         columnInfo {
@@ -1264,6 +1278,7 @@ fn refer_const_cols() -> Vec<columnInfo> {
 }
 
 /// `partitionsCols` (`pkg/infoschema/tables.go:615-644`, 28 columns).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn partitions_cols() -> Vec<columnInfo> {
     vec![
         col("TABLE_CATALOG", mysql::TypeVarchar, 512),
@@ -1310,6 +1325,7 @@ fn partitions_cols() -> Vec<columnInfo> {
 }
 
 /// `slowQueryCols` (`pkg/infoschema/tables.go:892-977`, 84 columns).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn slow_query_cols() -> Vec<columnInfo> {
     vec![
         columnInfo {
@@ -1440,6 +1456,7 @@ fn slow_query_cols() -> Vec<columnInfo> {
 }
 
 /// `tableTableTiFlashReplicaCols` (`pkg/infoschema/tables.go:1209-1217`, 7 columns).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn table_tiflash_replica_cols() -> Vec<columnInfo> {
     vec![
         col("TABLE_SCHEMA", mysql::TypeVarchar, 64),
@@ -1453,6 +1470,7 @@ fn table_tiflash_replica_cols() -> Vec<columnInfo> {
 }
 
 /// `tableTiDBIndexesCols` (`pkg/infoschema/tables.go:875-890`, 14 columns incl. `PREDICATE`).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn table_tidb_indexes_cols() -> Vec<columnInfo> {
     vec![
         col("TABLE_SCHEMA", mysql::TypeVarchar, 64),
@@ -1788,6 +1806,7 @@ fn table_keywords_cols() -> Vec<columnInfo> {
 }
 
 /// `tableUserPrivilegesCols` (`pkg/infoschema/tables.go:680-685`, 4 columns).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn table_user_privileges_cols() -> Vec<columnInfo> {
     vec![
         col("GRANTEE", mysql::TypeVarchar, 81),
@@ -1798,6 +1817,7 @@ fn table_user_privileges_cols() -> Vec<columnInfo> {
 }
 
 /// `tableSchemaPrivilegesCols` (`pkg/infoschema/tables.go:687-693`, 5 columns).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn table_schema_privileges_cols() -> Vec<columnInfo> {
     vec![
         columnInfo {
@@ -1824,6 +1844,7 @@ fn table_schema_privileges_cols() -> Vec<columnInfo> {
 }
 
 /// `tableTablePrivilegesCols` (`pkg/infoschema/tables.go:695-702`, 6 columns).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn table_table_privileges_cols() -> Vec<columnInfo> {
     vec![
         columnInfo {
@@ -1854,6 +1875,7 @@ fn table_table_privileges_cols() -> Vec<columnInfo> {
 }
 
 /// `tableColumnPrivilegesCols` (`pkg/infoschema/tables.go:704-712`, 7 columns).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn table_column_privileges_cols() -> Vec<columnInfo> {
     vec![
         columnInfo {
@@ -1888,6 +1910,7 @@ fn table_column_privileges_cols() -> Vec<columnInfo> {
 }
 
 /// `tableUserAttributesCols` (`pkg/infoschema/tables.go:1659-1663`, 3 columns).
+// glue: Go package-level columnInfo slice (pkg/infoschema/tables.go)
 fn table_user_attributes_cols() -> Vec<columnInfo> {
     vec![
         columnInfo {
@@ -3842,6 +3865,39 @@ pub fn get_data_from_session_variables(
     Ok(rows)
 }
 
+/// Produces the rows for `PERFORMANCE_SCHEMA.SESSION_CONNECT_ATTRS` (`same_account = false`)
+/// and `PERFORMANCE_SCHEMA.SESSION_ACCOUNT_CONNECT_ATTRS` (`same_account = true`)
+/// (`pkg/infoschema/tables.go:2285-2317`).
+// go: GetDataFromSessionConnectAttrs L2 (sorts connection IDs ascending for deterministic output, M-MAPORDER)
+pub fn get_data_from_session_connect_attrs(
+    sm: Option<&dyn tidb_sessionctx::session_mgr::SessionManager>,
+    user: Option<&tidb_parser::auth::UserIdentity>,
+    same_account: bool,
+) -> Result<Vec<Vec<tidb_types::datum::Datum>>, Error> {
+    let Some(sm) = sm else {
+        return Ok(Vec::new());
+    };
+    let filter_user = if same_account { user } else { None };
+    let all_attrs = sm.get_con_attrs(filter_user);
+    let mut pids: Vec<u64> = all_attrs.keys().copied().collect();
+    pids.sort_unstable();
+    let mut rows = Vec::with_capacity(all_attrs.len() * 10);
+    for pid in pids {
+        let attrs = &all_attrs[&pid];
+        let mut attrnames: Vec<&str> = attrs.keys().map(String::as_str).collect();
+        attrnames.sort_unstable();
+        for (ord, attrkey) in attrnames.into_iter().enumerate() {
+            rows.push(vec![
+                tidb_types::datum::new_uint_datum(pid),
+                tidb_types::datum::new_string_datum(attrkey),
+                tidb_types::datum::new_string_datum(attrs[attrkey].as_str()),
+                tidb_types::datum::new_int_datum(ord as i64),
+            ]);
+        }
+    }
+    Ok(rows)
+}
+
 /// Sorted lowercase list of all 93 `INFORMATION_SCHEMA` memory/cluster tables defined in
 /// Go TiDB v8.5.8 (`pkg/infoschema/tables.go:tableNameToColumns` + `cluster.go:init`).
 pub const ALL_GO_INFORMATION_SCHEMA_TABLES: &[&str] = &[
@@ -4955,5 +5011,96 @@ mod tests {
                 && String::from_utf8_lossy(r[0].get_bytes()) == "autocommit"
                 && String::from_utf8_lossy(r[1].get_bytes()) == "ON"
         }));
+    }
+
+    #[test]
+    fn d066_session_connect_attrs_ordering_and_same_account_filter() {
+        use std::collections::HashMap;
+        use tidb_parser::auth::UserIdentity;
+        use tidb_sessionctx::session_mgr::SessionManager;
+
+        struct FakeSm;
+        impl SessionManager for FakeSm {
+            fn show_process_list(
+                &self,
+            ) -> HashMap<u64, Arc<tidb_sessionctx::session_mgr::ProcessInfo>> {
+                HashMap::new()
+            }
+            fn get_process_info(
+                &self,
+                _id: u64,
+            ) -> Option<Arc<tidb_sessionctx::session_mgr::ProcessInfo>> {
+                None
+            }
+            fn kill(
+                &self,
+                _connection_id: u64,
+                _query: bool,
+                _max_execution_time_exceeded: bool,
+                _runaway: bool,
+            ) {
+            }
+            fn kill_all_connections(&self) {}
+            fn server_id(&self) -> u64 {
+                1
+            }
+            fn get_con_attrs(
+                &self,
+                user: Option<&UserIdentity>,
+            ) -> HashMap<u64, HashMap<String, String>> {
+                let mut m = HashMap::new();
+                if user.is_none() || user.is_some_and(|u| u.username == "alice") {
+                    m.insert(
+                        20,
+                        HashMap::from([
+                            ("z_key".to_owned(), "z_val".to_owned()),
+                            ("a_key".to_owned(), "a_val".to_owned()),
+                        ]),
+                    );
+                }
+                if user.is_none() || user.is_some_and(|u| u.username == "bob") {
+                    m.insert(
+                        10,
+                        HashMap::from([("_client_name".to_owned(), "mysql".to_owned())]),
+                    );
+                }
+                m
+            }
+        }
+
+        // None SessionManager returns empty rows.
+        assert!(
+            get_data_from_session_connect_attrs(None, None, false)
+                .unwrap()
+                .is_empty()
+        );
+
+        let alice = UserIdentity {
+            username: "alice".to_owned(),
+            hostname: "%".to_owned(),
+            ..UserIdentity::default()
+        };
+        let sm = FakeSm;
+
+        // same_account = false returns all connections sorted by PID asc, then key asc with 0-based ordinal.
+        let all = get_data_from_session_connect_attrs(Some(&sm), Some(&alice), false).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0][0].get_uint64(), 10);
+        assert_eq!(all[0][1].get_bytes(), b"_client_name");
+        assert_eq!(all[0][2].get_bytes(), b"mysql");
+        assert_eq!(all[0][3].get_int64(), 0);
+        assert_eq!(all[1][0].get_uint64(), 20);
+        assert_eq!(all[1][1].get_bytes(), b"a_key");
+        assert_eq!(all[1][2].get_bytes(), b"a_val");
+        assert_eq!(all[1][3].get_int64(), 0);
+        assert_eq!(all[2][0].get_uint64(), 20);
+        assert_eq!(all[2][1].get_bytes(), b"z_key");
+        assert_eq!(all[2][2].get_bytes(), b"z_val");
+        assert_eq!(all[2][3].get_int64(), 1);
+
+        // same_account = true filters by current user.
+        let mine = get_data_from_session_connect_attrs(Some(&sm), Some(&alice), true).unwrap();
+        assert_eq!(mine.len(), 2);
+        assert!(mine.iter().all(|r| r[0].get_uint64() == 20));
     }
 }

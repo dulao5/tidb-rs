@@ -1155,7 +1155,7 @@ impl Router {
     fn candidate_with_detail(
         stmt: &ast::Stmt,
         allow_params: bool,
-        current_db: &str,
+        _current_db: &str,
     ) -> Result<(), precheck::Reject> {
         if let Some(q) = precheck::query_of(stmt, allow_params) {
             return precheck::ast_precheck(q, allow_params);
@@ -1178,6 +1178,7 @@ impl Router {
             }
             ast::Stmt::Use(_) => Ok(()),
             ast::Stmt::SetResourceGroup(_) => Ok(()),
+            ast::Stmt::DropQueryWatch(_) => Ok(()),
             ast::Stmt::SetRole(_) => Ok(()),
             ast::Stmt::Set(set) => precheck::set_precheck(set, allow_params),
             ast::Stmt::Prepare(prep) => precheck::prepare_precheck(prep),
@@ -1185,8 +1186,10 @@ impl Router {
             ast::Stmt::Deallocate(_) => Ok(()),
             ast::Stmt::CreateIndex(c) if c.is_hypo() && !allow_params => Ok(()),
             ast::Stmt::DropIndex(d) if d.is_hypo && !allow_params => Ok(()),
-            ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params, current_db),
+            ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params),
             ast::Stmt::Admin(admin) => precheck::admin_precheck(admin, allow_params),
+            ast::Stmt::Do(do_stmt) => precheck::do_precheck(do_stmt, allow_params),
+            ast::Stmt::ExplainFor(_) if !allow_params => Ok(()),
             ast::Stmt::CreateBinding(_)
             | ast::Stmt::DropBinding(_)
             | ast::Stmt::SetBinding(_)
@@ -1196,7 +1199,7 @@ impl Router {
                 Ok(())
             }
             ast::Stmt::Explain(explain) => match &explain.stmt {
-                ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params, current_db),
+                ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params),
                 _ => Err(precheck::Reject::reason(Reason::Kind)),
             },
             ast::Stmt::Trace(trace) if !allow_params => match &trace.stmt {
@@ -1353,10 +1356,8 @@ impl Router {
                         exec,
                         self.new.session().vars(),
                     )
-                    && let Err(reject) = precheck::check_prepared_inner_stmt(
-                        &prep_stmt.lock().prepared_ast.stmt,
-                        current_db,
-                    )
+                    && let Err(reject) =
+                        precheck::check_prepared_inner_stmt(&prep_stmt.lock().prepared_ast.stmt)
                 {
                     return (Route::Poc(reject.reason), reject.unported_fn);
                 }

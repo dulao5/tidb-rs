@@ -9229,6 +9229,8 @@ impl<'ast> PlanBuilder<'ast> {
                     name if is_empty_information_schema_table(name) => (true, None),
                     _ => (false, None),
                 }
+            } else if db_name.l == tidb_infoschema::metadef::PerformanceSchemaName.l {
+                (true, None)
             } else {
                 (false, None)
             };
@@ -10313,7 +10315,7 @@ impl<'ast> PlanBuilder<'ast> {
 
     /// `genCTETableNameForError` finds the nearest CTE name currently being built.
     // go: PlanBuilder.genCTETableNameForError L1
-    fn gen_cte_table_name_for_error(&self) -> String {
+    pub(crate) fn gen_cte_table_name_for_error(&self) -> String {
         for cte in self.outer_ctes.iter().rev() {
             if cte.is_building {
                 return cte.def.name.o.clone();

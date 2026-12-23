@@ -67,18 +67,6 @@
     "reason": "EXPLAIN estRows 2.00 vs 3.00: Go's 3 s DDL stats worker flushes DROP PARTITION stats_meta count 3->2 during ADD PARTITION, which tidb-rs's 100 ms stats-lease reloads before Go's 3 s statsCache ticker",
     "issue": "#918"
   },
-  "executor/point_get:345": {
-    "class": "bug",
-    "category": "explain-only",
-    "reason": "EXPLAIN ANALYZE on Point_Get does not include snapshot RPC runtime stats (Get:{num_rpc:..., total_time:...}) yet (part EA3, R60); rows agree",
-    "issue": "#561"
-  },
-  "executor/point_get:352": {
-    "class": "bug",
-    "category": "explain-only",
-    "reason": "EXPLAIN ANALYZE on Point_Get does not include snapshot RPC runtime stats (Get:{num_rpc:..., total_time:...}) yet (part EA3, R60); rows agree",
-    "issue": "#561"
-  },
   "executor/set:211": {
     "class": "bug",
     "category": "warning/error",

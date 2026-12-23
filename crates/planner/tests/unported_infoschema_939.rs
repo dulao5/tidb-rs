@@ -235,33 +235,40 @@ fn err_code(res: &Result<(), Error>) -> Option<isize> {
     res.as_ref().err().map(|e| e.code())
 }
 
-/// Test ①: SELECT * FROM `information_schema.triggers` now plans cleanly (all 93/93 Go v8.5.8
-/// INFORMATION_SCHEMA tables registered in D06.6-S1).
+/// Test ①: SELECT * FROM every registered `INFORMATION_SCHEMA` table (all 93/93 Go v8.5.8
+/// tables in `TABLE_NAME_TO_COLUMNS`) now plans cleanly.
 #[test]
-fn test_select_from_information_schema_triggers_plans() {
+fn test_select_from_all_information_schema_tables_plans() {
     let tables = spec_tables();
     let handle = spec_privilege_handle();
 
-    let sql = "SELECT * FROM information_schema.triggers";
-    let res = plan_as_user(&tables, &handle, Some("root"), "information_schema", sql);
-    assert!(
-        res.is_ok(),
-        "expected information_schema.triggers to plan cleanly after D06.6-S1, got: {res:?}"
-    );
+    assert_eq!(tidb_infoschema::memtables::TABLE_NAME_TO_COLUMNS.len(), 93);
+    for (name, _) in tidb_infoschema::memtables::TABLE_NAME_TO_COLUMNS.iter() {
+        let sql = format!("SELECT * FROM information_schema.`{name}`");
+        let res = plan_as_user(&tables, &handle, Some("root"), "information_schema", &sql);
+        assert!(
+            res.is_ok(),
+            "expected `{sql}` to plan cleanly after D06.6, got: {res:?}"
+        );
+    }
 }
 
-/// Test ②: EXPLAIN SELECT on `information_schema.triggers` now plans cleanly.
+/// Test ②: EXPLAIN SELECT * FROM every registered `INFORMATION_SCHEMA` table (all 93/93) now
+/// plans cleanly.
 #[test]
-fn test_explain_select_from_information_schema_triggers_plans() {
+fn test_explain_select_from_all_information_schema_tables_plans() {
     let tables = spec_tables();
     let handle = spec_privilege_handle();
 
-    let sql = "EXPLAIN SELECT * FROM information_schema.triggers";
-    let res = plan_as_user(&tables, &handle, Some("root"), "information_schema", sql);
-    assert!(
-        res.is_ok(),
-        "expected EXPLAIN information_schema.triggers to plan cleanly after D06.6-S1, got: {res:?}"
-    );
+    assert_eq!(tidb_infoschema::memtables::TABLE_NAME_TO_COLUMNS.len(), 93);
+    for (name, _) in tidb_infoschema::memtables::TABLE_NAME_TO_COLUMNS.iter() {
+        let sql = format!("EXPLAIN SELECT * FROM information_schema.`{name}`");
+        let res = plan_as_user(&tables, &handle, Some("root"), "information_schema", &sql);
+        assert!(
+            res.is_ok(),
+            "expected `{sql}` to plan cleanly after D06.6, got: {res:?}"
+        );
+    }
 }
 
 /// Test ③: Regular tables in the "test" database work normally
