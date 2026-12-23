@@ -40,7 +40,7 @@ pub struct BuildOptions<'a> {
 
 impl<'a> BuildOptions<'a> {
     /// WithTableInfo specifies table meta for the expression to build.
-    // glue: BuildOptions constructor mirroring pkg/expression/expression.go WithTableInfo
+    // go: pkg/expression/expression.go WithTableInfo L2 (BuildOptions struct constructor replacing Go functional option)
     pub fn with_table_info(db: &str, tbl_info: &'a TableInfo) -> Self {
         Self {
             source_table_db: CIStr::new(db),
@@ -50,7 +50,7 @@ impl<'a> BuildOptions<'a> {
     }
 
     /// WithInputSchemaAndNames specifies the input schema and names for the expression to build.
-    // glue: BuildOptions constructor mirroring pkg/expression/expression.go WithInputSchemaAndNames
+    // go: pkg/expression/expression.go WithInputSchemaAndNames L2 (BuildOptions struct constructor replacing Go functional option)
     pub fn with_input_schema_and_names(
         schema: Option<&'a Schema>,
         names: Option<&'a [Arc<FieldName>]>,
@@ -65,14 +65,14 @@ impl<'a> BuildOptions<'a> {
     }
 
     /// WithAllowCastArray specifies whether to allow casting to an array type.
-    // glue: BuildOptions builder mirroring pkg/expression/expression.go WithAllowCastArray
+    // go: pkg/expression/expression.go WithAllowCastArray L2 (BuildOptions builder method replacing Go functional option)
     pub fn with_allow_cast_array(mut self, allow: bool) -> Self {
         self.allow_cast_array = allow;
         self
     }
 
     /// WithCastExprTo indicates that we need to cast the generated expression to the target type.
-    // glue: BuildOptions builder mirroring pkg/expression/expression.go WithCastExprTo
+    // go: pkg/expression/expression.go WithCastExprTo L2 (BuildOptions builder method replacing Go functional option)
     pub fn with_cast_expr_to(mut self, target_ft: &'a FieldType) -> Self {
         self.target_field_type = Some(target_ft);
         self
