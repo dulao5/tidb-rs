@@ -25,6 +25,10 @@ blocks = []   # #[eval_fn] proc macro of tidb-expression (N4 §3.2); no runtime 
 rank = 0
 blocks = ["D14.1"]
 
+[crate.tidb-prof-conf]
+rank = 0
+blocks = []   # D03.2 S4a: isolated _rjem_malloc_conf symbol export for jemalloc heap profiling
+
 [crate.tidb-parser]
 rank = 1
 blocks = ["D02.1", "D02.2", "D02.3"]   # D02.3: parser model/types/auth/duration（忠实移植）
