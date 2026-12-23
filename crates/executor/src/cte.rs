@@ -508,7 +508,7 @@ impl CteProducer {
             if self.limit_done(&self.iter_in_tbl) {
                 break;
             }
-            let mut chk = {
+            let chk = {
                 let seed_exec = self
                     .seed_exec
                     .as_deref_mut()
@@ -520,21 +520,8 @@ impl CteProducer {
             if chk.num_rows() == 0 {
                 break;
             }
-            if self.is_distinct {
-                let iter_in_tbl = Arc::clone(&self.iter_in_tbl);
-                let mut hash_tbl = self
-                    .hash_tbl
-                    .take()
-                    .expect("is_distinct CTEProducer must have hash_tbl");
-                let dedup_res = self
-                    .deduplicate_async(ctx, &mut chk, &iter_in_tbl, &mut hash_tbl)
-                    .await;
-                self.hash_tbl = Some(hash_tbl);
-                dedup_res?;
-            }
-            if chk.num_rows() > 0 {
-                self.iter_in_tbl.add_async(chk, pool).await?;
-            }
+            let iter_in_tbl = Arc::clone(&self.iter_in_tbl);
+            self.try_dedup_and_add(ctx, chk, &iter_in_tbl).await?;
         }
         self.iter_in_tbl.spill_if_needed(pool).await?;
         self.iter_in_tbl.mark_read_only(ctx.blocking_handle());
@@ -637,24 +624,9 @@ impl CteProducer {
 
         // Setup resTbl's data.
         for i in 0..num {
-            let mut chk = iter_out_storage.get_chunk_copy_async(i, ctx).await?;
-            if self.is_distinct {
-                let res_tbl = Arc::clone(&self.res_tbl);
-                let mut hash_tbl = self
-                    .hash_tbl
-                    .take()
-                    .expect("is_distinct CTEProducer must have hash_tbl");
-                let dedup_res = self
-                    .deduplicate_async(ctx, &mut chk, &res_tbl, &mut hash_tbl)
-                    .await;
-                self.hash_tbl = Some(hash_tbl);
-                dedup_res?;
-                if chk.num_rows() > 0 {
-                    self.res_tbl.add_async(chk, pool).await?;
-                }
-            } else {
-                self.res_tbl.add_async(chk, pool).await?;
-            }
+            let chk = iter_out_storage.get_chunk_copy_async(i, ctx).await?;
+            let res_tbl = Arc::clone(&self.res_tbl);
+            self.try_dedup_and_add(ctx, chk, &res_tbl).await?;
         }
 
         // Setup new iteration data in iterInTbl.
@@ -761,6 +733,30 @@ impl CteProducer {
             )?;
         }
         Ok(sel_ori)
+    }
+
+    // go: cteProducer.tryDedupAndAdd L2 (async BlockingPool offload for spilled storage deduplication & add [D01.10 SP8])
+    async fn try_dedup_and_add(
+        &mut self,
+        ctx: &ExecCtx,
+        mut chk: Chunk,
+        storage: &StorageRC,
+    ) -> Result<(), Error> {
+        if self.is_distinct {
+            let mut hash_tbl = self
+                .hash_tbl
+                .take()
+                .expect("is_distinct CTEProducer must have hash_tbl");
+            let dedup_res = self
+                .deduplicate_async(ctx, &mut chk, storage, &mut hash_tbl)
+                .await;
+            self.hash_tbl = Some(hash_tbl);
+            dedup_res?;
+            if chk.num_rows() == 0 {
+                return Ok(());
+            }
+        }
+        storage.add_async(chk, ctx.blocking_pool()).await
     }
 
     // go: cteProducer.deduplicate L2 (async BlockingPool offload for spilled storage GetRow [D01.10 SP8])
