@@ -1581,6 +1581,7 @@ fn main() {
                 shadow_mismatches,
                 log_file: tidb_cfg.log.file.file_log_config.filename.clone(),
                 coprocessor: Some(cop_server),
+                domain: domain.clone(),
                 optimize_trace: status::OptimizeTraceStatusConfig {
                     info_syncer: domain.as_ref().and_then(|d| d.info_syncer()),
                     advertise_address: advertise_ip(&args, &effective_host).to_string(),

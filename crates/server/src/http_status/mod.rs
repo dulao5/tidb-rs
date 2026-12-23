@@ -13,6 +13,7 @@ pub mod pprof_http;
 pub mod regions;
 pub mod schema;
 pub mod settings;
+pub mod stats;
 pub mod tikv_tool;
 pub mod upgrade;
 pub mod util;
@@ -78,6 +79,8 @@ pub struct HttpStatusContext {
     pub info_schema_fn: Option<crate::coprocessor::InfoSchemaProvider>,
     /// Live `StatsHandle` used by `/schema_storage*` (D03.2 S1b+).
     pub stats_handle: Option<Arc<tidb_statistics::handle::Handle>>,
+    /// Live `Domain` handle used by `/stats/dump/*` and other domain-backed status handlers (D03.2 S3).
+    pub domain: Option<Arc<tidb_domain::Domain>>,
 }
 
 impl HttpStatusContext {
@@ -385,6 +388,37 @@ async fn dispatch_inner(req: &HttpRequest<'_>, ctx: &HttpStatusContext) -> HttpR
         return pprof_http::handle_pprof(subpath, req, ctx).await;
     }
 
+    if let Some(decoded) = decoded_path.as_deref()
+        && let Some(rest) = decoded.strip_prefix("/stats/dump/")
+    {
+        let mut parts = rest.split('/');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(db), Some(tbl), None, None) if !db.is_empty() && !tbl.is_empty() => {
+                return match new_stats_handler_for_server(ctx) {
+                    Some(h) => h.serve_http(db, tbl, req).await,
+                    None => {
+                        let mut resp = util::write_error("domain is not initialized");
+                        resp.set_header(util::HEADER_CONTENT_TYPE, util::CONTENT_TYPE_JSON);
+                        resp
+                    }
+                };
+            }
+            (Some(db), Some(tbl), Some(snap), None)
+                if !db.is_empty() && !tbl.is_empty() && !snap.is_empty() =>
+            {
+                return match new_stats_history_handler_for_server(ctx) {
+                    Some(h) => h.serve_http(db, tbl, snap).await,
+                    None => {
+                        let mut resp = util::write_error("domain is not initialized");
+                        resp.set_header(util::HEADER_CONTENT_TYPE, util::CONTENT_TYPE_JSON);
+                        resp
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
+
     // 4. Unmatched path -> Go http.NotFound ("404 page not found\n", X-Content-Type-Options: nosniff).
     let mut not_found =
         HttpResponse::with_text(404, util::CONTENT_TYPE_TEXT, "404 page not found\n");
@@ -398,6 +432,20 @@ fn new_optimize_trace_handler_for_server(
     ctx: &HttpStatusContext,
 ) -> optimize_trace::OptimizeTraceHandler {
     optimize_trace::new_optimize_trace_handler(ctx.optimize_trace.clone())
+}
+
+/// Go `Server.newStatsHandler` (`pkg/server/http_status.go:613-623`).
+// go: pkg/server/http_status.go Server.newStatsHandler L2 (reads Domain from HttpStatusContext instead of TiDBDriver)
+fn new_stats_handler_for_server(ctx: &HttpStatusContext) -> Option<stats::StatsHandler> {
+    ctx.domain.clone().map(stats::new_stats_handler)
+}
+
+/// Go `Server.newStatsHistoryHandler` (`pkg/server/http_status.go:626-636`).
+// go: pkg/server/http_status.go Server.newStatsHistoryHandler L2 (reads Domain from HttpStatusContext instead of TiDBDriver)
+fn new_stats_history_handler_for_server(
+    ctx: &HttpStatusContext,
+) -> Option<stats::StatsHistoryHandler> {
+    ctx.domain.clone().map(stats::new_stats_history_handler)
 }
 
 /// Returns a sanitized copy of `cfg` suitable for exposure via `GET /config` and `GET /settings`.
@@ -622,6 +670,7 @@ mod tests {
             storage: None,
             info_schema_fn: None,
             stats_handle: None,
+            domain: None,
         }
     }
 
@@ -1028,5 +1077,59 @@ mod tests {
                 resp.body_str()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn s3b_stats_dump_routes_decode_path_first_and_enforce_arities() {
+        let mut ctx = make_ctx(None);
+
+        // Without Domain, matched /stats/dump routes return 400 application/json "domain is not initialized".
+        for matched_path in [
+            "/stats/dump/test/t1",
+            "/stats/dump/test/t1/2025-01-01",
+            "/stats/dump/test/t1%2F2025-01-01",
+            "/stats/dump/test/a%2Fb",
+        ] {
+            let resp = dispatch(&req("GET", matched_path), &ctx).await;
+            assert_eq!(resp.status, 400, "{matched_path}");
+            assert_eq!(resp.header("Content-Type"), Some(util::CONTENT_TYPE_JSON));
+            assert_eq!(resp.body_str(), "domain is not initialized");
+        }
+
+        // Unmatched arities -> 404.
+        for unmatched_path in [
+            "/stats/dump",
+            "/stats/dump/test",
+            "/stats/dump/test/t1/2025-01-01/extra",
+            "/stats/dump/test/a%2Fb%2Fc",
+        ] {
+            let resp = dispatch(&req("GET", unmatched_path), &ctx).await;
+            assert_eq!(resp.status, 404, "{unmatched_path}");
+        }
+
+        // With a live Domain (historical stats enabled), `/stats/dump/s2b/a%2Fb` routes to the
+        // 3-segment history handler and produces `[types:1292]Incorrect datetime value: 'b'`
+        // (NOT table-not-found for `a/b`).
+        let dom = stats::tests::new_test_domain();
+        let mut vars = std::collections::HashMap::new();
+        vars.insert("tidb_enable_historical_stats".to_owned(), "ON".to_owned());
+        dom.sys_var_cache()
+            .rebuild(None, &mut || Ok(vars.clone()))
+            .unwrap();
+        ctx.domain = Some(dom);
+
+        let resp_encoded_slash = dispatch(&req("GET", "/stats/dump/s2b/a%2Fb"), &ctx).await;
+        assert_eq!(resp_encoded_slash.status, 400);
+        assert_eq!(
+            resp_encoded_slash.header("Content-Type"),
+            Some(util::CONTENT_TYPE_JSON)
+        );
+        assert!(
+            resp_encoded_slash
+                .body_str()
+                .contains("[types:1292]Incorrect datetime value: 'b'"),
+            "expected history datetime error for /stats/dump/s2b/a%2Fb, got: {}",
+            resp_encoded_slash.body_str()
+        );
     }
 }

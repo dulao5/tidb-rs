@@ -123,6 +123,8 @@ pub struct StatusInfo {
     pub log_file: String,
     /// Server-side `kv.TiDB` coprocessor DAG handler (`D12.13 CSD8c`).
     pub coprocessor: Option<Arc<tidb_server::coprocessor::CoprocessorServer>>,
+    /// Live `Domain` handle for `/stats/dump/*` and domain-backed status handlers (`D03.2` S3).
+    pub domain: Option<Arc<tidb_domain::Domain>>,
     /// `GET /optimize_trace/dump/{filename}` handler config (`D03.2` / `D14.2 O-4b`).
     pub optimize_trace: OptimizeTraceStatusConfig,
 }
@@ -171,6 +173,7 @@ impl StatusInfo {
             storage: self.coprocessor.as_ref().map(|c| c.store()),
             info_schema_fn: self.coprocessor.as_ref().map(|c| c.info_schema_provider()),
             stats_handle: self.coprocessor.as_ref().and_then(|c| c.stats_handle()),
+            domain: self.domain.clone(),
         }
     }
 }
@@ -1355,6 +1358,7 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -1657,6 +1661,7 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: log_path.to_string_lossy().into_owned(),
             coprocessor: None,
+            domain: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -1858,6 +1863,7 @@ pub(crate) mod tests {
                 shadow_mismatches: None,
                 log_file: String::new(),
                 coprocessor: None,
+                domain: None,
                 optimize_trace: OptimizeTraceStatusConfig::default(),
             };
             let handle = tokio::spawn(async move {
@@ -1946,6 +1952,7 @@ pub(crate) mod tests {
                     shadow_mismatches: None,
                     log_file: String::new(),
                     coprocessor: None,
+                    domain: None,
                     optimize_trace: OptimizeTraceStatusConfig::default(),
                 };
                 let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2158,6 +2165,7 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -2341,6 +2349,7 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -2542,6 +2551,7 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -3157,6 +3167,7 @@ pub(crate) mod tests {
             shadow_mismatches: Some(buf),
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
             optimize_trace: OptimizeTraceStatusConfig::default(),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
@@ -3306,6 +3317,7 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
             optimize_trace: OptimizeTraceStatusConfig {
                 info_syncer: None,
                 advertise_address: "127.0.0.1".to_owned(),
@@ -3363,6 +3375,7 @@ pub(crate) mod tests {
             shadow_mismatches: None,
             log_file: String::new(),
             coprocessor: None,
+            domain: None,
             optimize_trace: OptimizeTraceStatusConfig {
                 info_syncer: Some(info_syncer_a),
                 advertise_address: "127.0.0.1".to_owned(),
