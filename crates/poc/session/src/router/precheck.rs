@@ -247,7 +247,7 @@ fn ast_precheck_inner(
 pub(super) fn show_precheck(
     show: &tidb_parser::ast::ShowStmt,
     allow_params: bool,
-    current_db: &str,
+    _current_db: &str,
 ) -> Result<(), Reject> {
     use tidb_parser::ast::ShowStmtType as T;
     if allow_params {
@@ -260,30 +260,6 @@ pub(super) fn show_precheck(
         return Err(Reject::reason(super::Reason::Kind));
     }
     let mut v = Walker::new(false);
-    if let Some(t) = &show.table
-        && matches!(
-            show.tp,
-            T::Columns
-                | T::Index
-                | T::CreateTable
-                | T::CreateView
-                | T::CreateSequence
-                | T::TableNextRowId
-        )
-    {
-        let schema = if !t.schema.o.is_empty() {
-            t.schema.o.as_str()
-        } else if !show.db_name.is_empty() {
-            show.db_name.as_str()
-        } else {
-            current_db
-        };
-        if schema.eq_ignore_ascii_case("information_schema")
-            && tidb_infoschema::memtables::is_unported_information_schema_table(&t.name.o)
-        {
-            return Err(Reject::reason(super::Reason::Blocked("D06.6".to_owned())));
-        }
-    }
     if let Some(pat) = &show.pattern {
         v.step(pat)?;
     }

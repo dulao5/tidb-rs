@@ -44,7 +44,7 @@ pub(crate) struct ClusterServerInfo {
 }
 
 impl ClusterServerInfo {
-    // glue: D06.6 infoschema.ServerInfo.isLoopBackOrUnspecifiedAddr
+    // go: pkg/infoschema/tables.go ServerInfo.isLoopBackOrUnspecifiedAddr L1
     fn is_loopback_or_unspecified_addr(addr: &str) -> bool {
         let Ok(sock) = addr.parse::<SocketAddr>() else {
             return false;
@@ -55,7 +55,7 @@ impl ClusterServerInfo {
 
     /// Replaces a loopback/unspecified IP in `address` or `status_addr` with the non-loopback IP
     /// from the counterpart field (`infoschema.ServerInfo.ResolveLoopBackAddr`).
-    // glue: D06.6 infoschema.ServerInfo.ResolveLoopBackAddr
+    // go: pkg/infoschema/tables.go ServerInfo.ResolveLoopBackAddr L1
     pub(crate) fn resolve_loopback_addr(&mut self) {
         let addr_lo = Self::is_loopback_or_unspecified_addr(&self.address);
         let status_lo = Self::is_loopback_or_unspecified_addr(&self.status_addr);
@@ -106,7 +106,7 @@ fn strip_http_scheme(url: &str) -> &str {
 /// Note: when `is_default_version` is true and `"TiDB-"` is absent (unreachable with default
 /// version strings), Go's `strings.Index` returns `-1` and slices from index 4; Rust returns the
 /// original string unchanged.
-// glue: D06.6 infoschema.FormatTiDBVersion
+// go: pkg/infoschema/tables.go FormatTiDBVersion L2 (returns original string unchanged when "TiDB-" is absent instead of Go negative-index slice)
 pub(crate) fn format_tidb_version(tidb_version: &str, is_default_version: bool) -> String {
     if is_default_version && let Some(pos) = tidb_version.find("TiDB-") {
         let node_version = &tidb_version[pos + "TiDB-".len()..];
@@ -117,12 +117,12 @@ pub(crate) fn format_tidb_version(tidb_version: &str, is_default_version: bool) 
 }
 
 /// Strips a leading `v` from TiKV/TiFlash store version (`infoschema.FormatStoreServerVersion`).
-// glue: D06.6 infoschema.FormatStoreServerVersion
+// go: pkg/infoschema/tables.go FormatStoreServerVersion L1
 pub(crate) fn format_store_server_version(version: &str) -> String {
     version.strip_prefix('v').unwrap_or(version).to_owned()
 }
 
-// glue: D06.6 infoschema.isTiFlashStore
+// go: pkg/infoschema/tables.go isTiFlashStore L1
 fn is_tiflash_store(store: &DiagStoreMeta) -> bool {
     store
         .labels
@@ -130,7 +130,7 @@ fn is_tiflash_store(store: &DiagStoreMeta) -> bool {
         .any(|l| l.key == ENGINE_LABEL_KEY && l.value == ENGINE_LABEL_TIFLASH)
 }
 
-// glue: D06.6 infoschema.isTiFlashWriteNode
+// go: pkg/infoschema/tables.go isTiFlashWriteNode L1
 fn is_tiflash_write_node(store: &DiagStoreMeta) -> bool {
     store
         .labels
@@ -138,8 +138,13 @@ fn is_tiflash_write_node(store: &DiagStoreMeta) -> bool {
         .any(|l| l.key == ENGINE_ROLE_LABEL_KEY && l.value == ENGINE_ROLE_LABEL_WRITE)
 }
 
-// glue: extracts unique host:port PD member endpoints from DiagStorage::pd_http_urls
-async fn get_pd_member_addrs(diag: &dyn DiagStorage) -> Result<Vec<String>, Error> {
+/// Returns unique `host:port` PD/etcd member endpoints from `Storage::diag_storage`
+/// (`infoschema.getEtcdMembers`, `pkg/infoschema/tables.go:2086-2097`).
+// go: pkg/infoschema/tables.go getEtcdMembers L2 (resolves endpoints via DiagStorage::pd_http_urls)
+pub(crate) async fn get_etcd_members(store: Option<&dyn Storage>) -> Result<Vec<String>, Error> {
+    let diag = store
+        .and_then(|s| s.diag_storage())
+        .ok_or_else(|| errors::new("storage is not an etcd backend"))?;
     let urls = diag.pd_http_urls().await?;
     let mut addrs = Vec::with_capacity(urls.len());
     for u in urls {
@@ -168,7 +173,7 @@ fn json_i64_field(obj: &std::collections::BTreeMap<String, GoJsonValue>, key: &s
     }
 }
 
-// glue: D06.6 infoschema.GetPDServerInfo
+// go: pkg/infoschema/tables.go GetPDServerInfo L2 (uses DiagStorage::http_get_node with pre-resolved etcd members)
 async fn get_pd_server_info(
     diag: &dyn DiagStorage,
     members: &[String],
@@ -269,7 +274,27 @@ async fn get_pd_server_info(
     Ok(servers)
 }
 
-// glue: D06.6 infoschema.getMicroServiceServerInfo
+/// Returns all TSO nodes information of cluster (`infoschema.GetTSOServerInfo`, `pkg/infoschema/tables.go:2010-2012`).
+// go: pkg/infoschema/tables.go GetTSOServerInfo L2 (uses DiagStorage::http_get_node with pre-resolved etcd members)
+pub(crate) async fn get_tso_server_info(
+    diag: &dyn DiagStorage,
+    members: &[String],
+    stmt_ctx: Option<&StatementContext>,
+) -> Result<Vec<ClusterServerInfo>, Error> {
+    get_micro_service_server_info(diag, members, "tso", stmt_ctx).await
+}
+
+/// Returns all scheduling nodes information of cluster (`infoschema.GetSchedulingServerInfo`, `pkg/infoschema/tables.go:2015-2017`).
+// go: pkg/infoschema/tables.go GetSchedulingServerInfo L2 (uses DiagStorage::http_get_node with pre-resolved etcd members)
+pub(crate) async fn get_scheduling_server_info(
+    diag: &dyn DiagStorage,
+    members: &[String],
+    stmt_ctx: Option<&StatementContext>,
+) -> Result<Vec<ClusterServerInfo>, Error> {
+    get_micro_service_server_info(diag, members, "scheduling", stmt_ctx).await
+}
+
+// go: pkg/infoschema/tables.go getMicroServiceServerInfo L2 (uses DiagStorage::http_get_node with pre-resolved etcd members)
 async fn get_micro_service_server_info(
     diag: &dyn DiagStorage,
     members: &[String],
@@ -359,7 +384,7 @@ async fn get_micro_service_server_info(
     Ok(Vec::new())
 }
 
-// glue: D06.6 infoschema.GetStoreServerInfo
+// go: pkg/infoschema/tables.go GetStoreServerInfo L2 (uses DiagStorage::get_all_stores, no failpoint hooks)
 async fn get_store_server_info(diag: &dyn DiagStorage) -> Result<Vec<ClusterServerInfo>, Error> {
     let stores = diag.get_all_stores(true).await?;
     let mut servers = Vec::with_capacity(stores.len());
@@ -391,22 +416,64 @@ async fn get_store_server_info(diag: &dyn DiagStorage) -> Result<Vec<ClusterServ
     Ok(servers)
 }
 
-/// Aggregates all cluster components (`tidb`, `pd`, `tikv`/`tiflash`, `tiproxy`, `ticdc`, `tso`,
-/// `scheduling`) in Go's exact retriever order and resolves loopback/unspecified addresses
-/// (`infoschema.GetClusterServerInfo`, `pkg/infoschema/tables.go:1840-1882`).
-// glue: D06.6 infoschema.GetClusterServerInfo
-pub(crate) async fn get_cluster_server_info(
-    topo: &ClusterTopologyInput,
+/// Returns the count of TiFlash stores (`infoschema.GetTiFlashStoreCount`, `pkg/infoschema/tables.go:2193-2210`).
+// go: pkg/infoschema/tables.go GetTiFlashStoreCount L2 (uses DiagStorage::get_all_stores, no failpoint hooks)
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "D06.6 Go infoschema helper; unit-tested in cluster_info::tests"
+    )
+)]
+pub(crate) async fn get_tiflash_store_count(store: Option<&dyn Storage>) -> Result<u64, Error> {
+    let diag = store
+        .and_then(|s| s.diag_storage())
+        .ok_or_else(|| errors::new("storage is not an TiKV or TiFlash store instance"))?;
+    let stores = get_store_server_info(diag).await?;
+    let cnt = stores
+        .iter()
+        .filter(|s| s.server_type == ENGINE_LABEL_TIFLASH)
+        .count() as u64;
+    Ok(cnt)
+}
+
+/// Returns all TiFlash server infos (`infoschema.GetTiFlashServerInfo`, `pkg/infoschema/tables.go:2616-2626`).
+// go: pkg/infoschema/tables.go GetTiFlashServerInfo L2 (uses DiagStorage::get_all_stores)
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "D06.6 Go infoschema helper; unit-tested in cluster_info::tests"
+    )
+)]
+pub(crate) async fn get_tiflash_server_info(
     store: Option<&dyn Storage>,
-    stmt_ctx: Option<&StatementContext>,
 ) -> Result<Vec<ClusterServerInfo>, Error> {
+    if tidb_base::config::get_global_config().disaggregated_tiflash {
+        return Err(tidb_infoschema::table::ErrUnsupportedOp.clone());
+    }
+    let diag = store
+        .and_then(|s| s.diag_storage())
+        .ok_or_else(|| errors::new("storage is not an TiKV or TiFlash store instance"))?;
+    let servers_info = get_store_server_info(diag).await?;
+    let node_types: BTreeSet<String> = [ENGINE_LABEL_TIFLASH.to_owned()].into_iter().collect();
+    let empty_addrs: BTreeSet<String> = BTreeSet::new();
+    Ok(filter_cluster_server_info(
+        servers_info,
+        &node_types,
+        &empty_addrs,
+    ))
+}
+
+/// Converts pre-fetched TiDB server entries into `ClusterServerInfo` rows
+/// (`infoschema.GetTiDBServerInfo`, `pkg/infoschema/tables.go:1885-1908`).
+// go: pkg/infoschema/tables.go GetTiDBServerInfo L2 (reads pre-fetched ServerInfoEntry slice from build_mem_table, N2)
+pub(crate) fn get_tidb_server_info(tidb_nodes: &[ServerInfoEntry]) -> Vec<ClusterServerInfo> {
     let is_default_version = tidb_base::config::get_global_config()
         .server_version
         .is_empty();
-    let mut servers = Vec::new();
-
-    // 1. TiDB nodes (from etcd / local fallback captured in build_mem_table).
-    for node in &topo.tidb_nodes {
+    let mut servers = Vec::with_capacity(tidb_nodes.len());
+    for node in tidb_nodes {
         servers.push(ClusterServerInfo {
             server_type: "tidb".to_owned(),
             address: join_host_port(&node.ip, &node.port.to_string()),
@@ -418,20 +485,17 @@ pub(crate) async fn get_cluster_server_info(
             engine_role: String::new(),
         });
     }
+    servers
+}
 
-    let diag = store
-        .and_then(|s| s.diag_storage())
-        .ok_or_else(|| errors::new("storage is not an etcd backend"))?;
-    let pd_members = get_pd_member_addrs(diag).await?;
-
-    // 2. PD nodes.
-    servers.extend(get_pd_server_info(diag, &pd_members, stmt_ctx).await?);
-
-    // 3. TiKV / TiFlash stores.
-    servers.extend(get_store_server_info(diag).await?);
-
-    // 4. TiProxy nodes.
-    for node in &topo.tiproxy_nodes {
+/// Converts pre-fetched TiProxy server entries into `ClusterServerInfo` rows
+/// (`infoschema.GetTiProxyServerInfo`, `pkg/infoschema/tables.go:2213-2230`).
+// go: pkg/infoschema/tables.go GetTiProxyServerInfo L2 (reads pre-fetched TiProxyServerInfoEntry slice from build_mem_table, N2)
+pub(crate) fn get_tiproxy_server_info(
+    tiproxy_nodes: &[TiProxyServerInfoEntry],
+) -> Vec<ClusterServerInfo> {
+    let mut servers = Vec::with_capacity(tiproxy_nodes.len());
+    for node in tiproxy_nodes {
         servers.push(ClusterServerInfo {
             server_type: "tiproxy".to_owned(),
             address: join_host_port(&node.ip, &node.port),
@@ -443,9 +507,17 @@ pub(crate) async fn get_cluster_server_info(
             engine_role: String::new(),
         });
     }
+    servers
+}
 
-    // 5. TiCDC nodes.
-    for node in &topo.ticdc_nodes {
+/// Converts pre-fetched TiCDC server entries into `ClusterServerInfo` rows
+/// (`infoschema.GetTiCDCServerInfo`, `pkg/infoschema/tables.go:2233-2250`).
+// go: pkg/infoschema/tables.go GetTiCDCServerInfo L2 (reads pre-fetched TiCDCServerInfoEntry slice from build_mem_table, N2)
+pub(crate) fn get_ticdc_server_info(
+    ticdc_nodes: &[TiCDCServerInfoEntry],
+) -> Vec<ClusterServerInfo> {
+    let mut servers = Vec::with_capacity(ticdc_nodes.len());
+    for node in ticdc_nodes {
         servers.push(ClusterServerInfo {
             server_type: "ticdc".to_owned(),
             address: node.address.clone(),
@@ -457,10 +529,40 @@ pub(crate) async fn get_cluster_server_info(
             engine_role: String::new(),
         });
     }
+    servers
+}
+
+/// Aggregates all cluster components (`tidb`, `pd`, `tikv`/`tiflash`, `tiproxy`, `ticdc`, `tso`,
+/// `scheduling`) in Go's exact retriever order and resolves loopback/unspecified addresses
+/// (`infoschema.GetClusterServerInfo`, `pkg/infoschema/tables.go:1840-1882`).
+// go: pkg/infoschema/tables.go GetClusterServerInfo L2 (uses pre-fetched ClusterTopologyInput + DiagStorage, no failpoint hooks)
+pub(crate) async fn get_cluster_server_info(
+    topo: &ClusterTopologyInput,
+    store: Option<&dyn Storage>,
+    stmt_ctx: Option<&StatementContext>,
+) -> Result<Vec<ClusterServerInfo>, Error> {
+    let mut servers = get_tidb_server_info(&topo.tidb_nodes);
+
+    let pd_members = get_etcd_members(store).await?;
+    let diag = store
+        .and_then(|s| s.diag_storage())
+        .ok_or_else(|| errors::new("storage is not an etcd backend"))?;
+
+    // 2. PD nodes.
+    servers.extend(get_pd_server_info(diag, &pd_members, stmt_ctx).await?);
+
+    // 3. TiKV / TiFlash stores.
+    servers.extend(get_store_server_info(diag).await?);
+
+    // 4. TiProxy nodes.
+    servers.extend(get_tiproxy_server_info(&topo.tiproxy_nodes));
+
+    // 5. TiCDC nodes.
+    servers.extend(get_ticdc_server_info(&topo.ticdc_nodes));
 
     // 6. TSO & Scheduling microservices.
-    servers.extend(get_micro_service_server_info(diag, &pd_members, "tso", stmt_ctx).await?);
-    servers.extend(get_micro_service_server_info(diag, &pd_members, "scheduling", stmt_ctx).await?);
+    servers.extend(get_tso_server_info(diag, &pd_members, stmt_ctx).await?);
+    servers.extend(get_scheduling_server_info(diag, &pd_members, stmt_ctx).await?);
 
     for node in &mut servers {
         node.resolve_loopback_addr();
@@ -469,7 +571,7 @@ pub(crate) async fn get_cluster_server_info(
 }
 
 /// Filters `servers_info` by `node_types` and `addresses` (`infoschema.FilterClusterServerInfo`).
-// glue: D06.6 infoschema.FilterClusterServerInfo
+// go: pkg/infoschema/tables.go FilterClusterServerInfo L1
 pub(crate) fn filter_cluster_server_info(
     servers_info: Vec<ClusterServerInfo>,
     node_types: &BTreeSet<String>,
@@ -810,5 +912,70 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("pd unreachable"));
+    }
+
+    #[tokio::test]
+    async fn tiflash_helpers_and_etcd_members_match_go() {
+        let mock = ClusterMockStore {
+            pd_urls: vec![
+                "http://10.0.0.1:2379".to_owned(),
+                "https://10.0.0.2:2379".to_owned(),
+                "http://10.0.0.1:2379".to_owned(),
+            ],
+            stores: vec![
+                DiagStoreMeta {
+                    id: 1,
+                    address: "10.0.0.3:20160".to_owned(),
+                    status_address: "10.0.0.3:20180".to_owned(),
+                    version: "v8.5.8".to_owned(),
+                    git_hash: "kv1".to_owned(),
+                    start_timestamp: 100,
+                    state: 0,
+                    labels: Vec::new(),
+                    ..DiagStoreMeta::default()
+                },
+                DiagStoreMeta {
+                    id: 2,
+                    address: "10.0.0.4:3930".to_owned(),
+                    status_address: "10.0.0.4:20292".to_owned(),
+                    version: "v8.5.8".to_owned(),
+                    git_hash: "tf1".to_owned(),
+                    start_timestamp: 200,
+                    state: 0,
+                    labels: vec![DiagStoreLabel {
+                        key: "engine".to_owned(),
+                        value: "tiflash".to_owned(),
+                    }],
+                    ..DiagStoreMeta::default()
+                },
+                DiagStoreMeta {
+                    id: 3,
+                    address: "10.0.0.5:3930".to_owned(),
+                    status_address: "10.0.0.5:20292".to_owned(),
+                    version: "v8.5.8".to_owned(),
+                    git_hash: "tf2".to_owned(),
+                    start_timestamp: 300,
+                    state: STORE_STATE_TOMBSTONE,
+                    labels: vec![DiagStoreLabel {
+                        key: "engine".to_owned(),
+                        value: "tiflash".to_owned(),
+                    }],
+                    ..DiagStoreMeta::default()
+                },
+            ],
+            node_responses: HashMap::new(),
+        };
+
+        let members = get_etcd_members(Some(&mock)).await.unwrap();
+        assert_eq!(members, vec!["10.0.0.1:2379", "10.0.0.2:2379"]);
+        assert!(get_etcd_members(None).await.is_err());
+
+        let cnt = get_tiflash_store_count(Some(&mock)).await.unwrap();
+        assert_eq!(cnt, 1);
+        let tf = get_tiflash_server_info(Some(&mock)).await.unwrap();
+        assert_eq!(tf.len(), 1);
+        assert_eq!(tf[0].server_type, "tiflash");
+        assert_eq!(tf[0].address, "10.0.0.4:3930");
+        assert_eq!(tf[0].version, "8.5.8");
     }
 }

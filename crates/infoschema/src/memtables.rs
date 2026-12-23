@@ -1,20 +1,8 @@
 //! go-file: pkg/infoschema/tables.go
 //!
-//! The definitions of the `INFORMATION_SCHEMA` memory tables (block D06.6, the memory table
-//! definitions and cluster tables) and the table type the memory schema builds them with
-//! (`createInfoSchemaTable`, `infoschemaTable`).
-//!
-//! Defined so far: the cluster diagnostics tables `CLUSTER_INFO`, `CLUSTER_CONFIG`,
-//! `CLUSTER_LOG`, `CLUSTER_LOAD`, `CLUSTER_HARDWARE` and `CLUSTER_SYSTEMINFO`, and the deadlock
-//! tables `DEADLOCKS` and `CLUSTER_DEADLOCKS`, whose reads
-//! (the planner's memory-table path and the retrievers) are boundary stubs; defining them
-//! lets the privilege check of their retrievers run before that stub, as in Go
-//! (`executor/memtable_reader.go`, `executor/infoschema_reader.go`). And the statements summary
-//! tables `STATEMENTS_SUMMARY`
-//! and `STATEMENTS_SUMMARY_HISTORY` (read on the new stack, D14.2 spec §3), with their
-//! cluster tables (whose reads are boundary stubs). The other entries of Go's `tableNameToColumns` and
-//! `tableIDMap` are not defined yet (D06.6): a query of such a table is `1146` (table
-//! doesn't exist), as before this module.
+//! The definitions of all 93 `INFORMATION_SCHEMA` memory/cluster tables in Go TiDB v8.5.8
+//! (block D06.6) and the virtual table types (`createInfoSchemaTable`, `infoschemaTable`,
+//! `DummyVirtualTable`), plus `SysVarHiddenForSem` and `GetDataFromSessionVariables`.
 
 // Constants keep their Go names (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
@@ -201,26 +189,90 @@ pub const TableMemoryUsageOpsHistory: &str = "MEMORY_USAGE_OPS_HISTORY";
 pub const TableTiDBIndexUsage: &str = "TIDB_INDEX_USAGE";
 /// TableTiFlashReplica is the string constant of tiflash replica table.
 pub const TableTiFlashReplica: &str = "TIFLASH_REPLICA";
+/// TableSessionVar is the string constant of SESSION_VARIABLES.
+pub const TableSessionVar: &str = "SESSION_VARIABLES";
+/// MySQL-compat empty `INFORMATION_SCHEMA` table constants (`pkg/infoschema/tables.go:77-120`).
+pub const tableColumnStatistics: &str = "COLUMN_STATISTICS";
+/// MySQL-compat empty `INFORMATION_SCHEMA.FILES` table.
+pub const tableFiles: &str = "FILES";
+/// MySQL-compat empty `INFORMATION_SCHEMA.PLUGINS` table.
+pub const tablePlugins: &str = "PLUGINS";
+/// MySQL-compat empty `INFORMATION_SCHEMA.TRIGGERS` table.
+pub const tableTriggers: &str = "TRIGGERS";
+/// MySQL-compat empty `INFORMATION_SCHEMA.ROUTINES` table.
+pub const tableRoutines: &str = "ROUTINES";
+/// MySQL-compat empty `INFORMATION_SCHEMA.PARAMETERS` table.
+pub const tableParameters: &str = "PARAMETERS";
+/// MySQL-compat empty `INFORMATION_SCHEMA.EVENTS` table.
+pub const tableEvents: &str = "EVENTS";
+/// MySQL-compat empty `INFORMATION_SCHEMA.GLOBAL_STATUS` table.
+pub const tableGlobalStatus: &str = "GLOBAL_STATUS";
+/// MySQL-compat empty `INFORMATION_SCHEMA.GLOBAL_VARIABLES` table.
+pub const tableGlobalVariables: &str = "GLOBAL_VARIABLES";
+/// MySQL-compat empty `INFORMATION_SCHEMA.SESSION_STATUS` table.
+pub const tableSessionStatus: &str = "SESSION_STATUS";
+/// MySQL-compat empty `INFORMATION_SCHEMA.OPTIMIZER_TRACE` table.
+pub const tableOptimizerTrace: &str = "OPTIMIZER_TRACE";
+/// MySQL-compat empty `INFORMATION_SCHEMA.TABLESPACES` table.
+pub const tableTableSpaces: &str = "TABLESPACES";
 
-/// The IDs of the defined tables (Go `tableIDMap`, the entries of the tables defined here).
+/// The 12 MySQL-compat `INFORMATION_SCHEMA` tables that fall through to `TableScanExec` over
+/// `infoschemaTable.IterRecords` in Go TiDB v8.5.8 and always return 0 rows.
+pub const EMPTY_INFORMATION_SCHEMA_TABLES: &[&str] = &[
+    tableColumnStatistics,
+    tableEvents,
+    tableFiles,
+    tableGlobalStatus,
+    tableGlobalVariables,
+    tableOptimizerTrace,
+    tableParameters,
+    tablePlugins,
+    tableRoutines,
+    tableSessionStatus,
+    tableTableSpaces,
+    tableTriggers,
+];
+
+/// Returns `true` if `name` is one of the 12 MySQL-compat empty `INFORMATION_SCHEMA` tables.
+// glue: Go executorBuilder.buildMemTable fallthrough to TableScanExec/infoschemaTable.IterRecords
+pub fn is_empty_information_schema_table(name: &str) -> bool {
+    EMPTY_INFORMATION_SCHEMA_TABLES
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(name))
+}
+
+/// The IDs of the defined tables (Go `tableIDMap`).
 const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TableSchemata, InformationSchemaDBID + 1),
     (TableTables, InformationSchemaDBID + 2),
     (TableColumns, InformationSchemaDBID + 3),
+    (tableColumnStatistics, InformationSchemaDBID + 4),
     (TableStatistics, InformationSchemaDBID + 5),
     (TableCharacterSets, InformationSchemaDBID + 6),
     (TableCollations, InformationSchemaDBID + 7),
+    (tableFiles, InformationSchemaDBID + 8),
     (TableProfiling, InformationSchemaDBID + 10),
     (TablePartitions, InformationSchemaDBID + 11),
     (TableKeyColumn, InformationSchemaDBID + 12),
     (TableReferConst, InformationSchemaDBID + 13),
+    (TableSessionVar, InformationSchemaDBID + 14),
+    (tablePlugins, InformationSchemaDBID + 15),
     (TableConstraints, InformationSchemaDBID + 16),
+    (tableTriggers, InformationSchemaDBID + 17),
     (TableUserPrivileges, InformationSchemaDBID + 18),
     (TableSchemaPrivileges, InformationSchemaDBID + 19),
     (TableTablePrivileges, InformationSchemaDBID + 20),
     (TableColumnPrivileges, InformationSchemaDBID + 21),
     (TableEngines, InformationSchemaDBID + 22),
     (TableViews, InformationSchemaDBID + 23),
+    (tableRoutines, InformationSchemaDBID + 24),
+    (tableParameters, InformationSchemaDBID + 25),
+    (tableEvents, InformationSchemaDBID + 26),
+    (tableGlobalStatus, InformationSchemaDBID + 27),
+    (tableGlobalVariables, InformationSchemaDBID + 28),
+    (tableSessionStatus, InformationSchemaDBID + 29),
+    (tableOptimizerTrace, InformationSchemaDBID + 30),
+    (tableTableSpaces, InformationSchemaDBID + 31),
     (
         TableCollationCharacterSetApplicability,
         InformationSchemaDBID + 32,
@@ -314,6 +366,11 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TableCheckConstraints, InformationSchemaDBID + 90),
     (TableTiDBCheckConstraints, InformationSchemaDBID + 91),
     (TableKeywords, InformationSchemaDBID + 92),
+    (TableTiDBIndexUsage, InformationSchemaDBID + 93),
+    (
+        crate::cluster::ClusterTableTiDBIndexUsage,
+        InformationSchemaDBID + 94,
+    ),
     (TableTiFlashIndexes, InformationSchemaDBID + 95),
 ];
 
@@ -2252,9 +2309,9 @@ fn table_tidb_hot_regions_cols() -> Vec<columnInfo> {
     ]
 }
 
-/// `TableTiDBHotRegionsHistoryCols` (`pkg/infoschema/tables.go:994-1011`, 16 columns).
-// glue: Go package-level var TableTiDBHotRegionsHistoryCols (pkg/infoschema/tables.go)
-fn table_tidb_hot_regions_history_cols() -> Vec<columnInfo> {
+/// `GetTableTiDBHotRegionsHistoryCols` (`pkg/infoschema/tables.go:994-1019`, 16 columns).
+// go: GetTableTiDBHotRegionsHistoryCols L1
+pub fn get_table_tidb_hot_regions_history_cols() -> Vec<columnInfo> {
     let def_zero = || AnyValue::Value(tidb_base::gostd::json::Value::Int(0));
     vec![
         columnInfo {
@@ -2349,9 +2406,9 @@ fn table_tikv_region_status_cols() -> Vec<columnInfo> {
     ]
 }
 
-/// `TableTiKVRegionPeersCols` (`pkg/infoschema/tables.go:1086-1094`, 7 columns).
-// glue: Go package-level var TableTiKVRegionPeersCols (pkg/infoschema/tables.go)
-fn table_tikv_region_peers_cols() -> Vec<columnInfo> {
+/// `GetTableTiKVRegionPeersCols` (`pkg/infoschema/tables.go:1086-1102`, 7 columns).
+// go: GetTableTiKVRegionPeersCols L1
+pub fn get_table_tikv_region_peers_cols() -> Vec<columnInfo> {
     let def_zero = || AnyValue::Value(tidb_base::gostd::json::Value::Int(0));
     vec![
         col("REGION_ID", mysql::TypeLonglong, 21),
@@ -2791,6 +2848,472 @@ fn table_data_lock_waits_cols() -> Vec<columnInfo> {
     ]
 }
 
+/// `columnStatisticsCols` (`pkg/infoschema/tables.go:497-502`, 4 columns).
+// glue: Go package-level var columnStatisticsCols (pkg/infoschema/tables.go)
+fn column_statistics_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("SCHEMA_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("COLUMN_NAME", mysql::TypeVarchar, 64)
+        },
+        col("HISTOGRAM", mysql::TypeJSON, 51),
+    ]
+}
+
+/// `filesCols` (`pkg/infoschema/tables.go:1157-1196`, 38 columns).
+// glue: Go package-level var filesCols (pkg/infoschema/tables.go)
+fn files_cols() -> Vec<columnInfo> {
+    vec![
+        col("FILE_ID", mysql::TypeLonglong, 4),
+        col("FILE_NAME", mysql::TypeVarchar, 4000),
+        col("FILE_TYPE", mysql::TypeVarchar, 20),
+        col("TABLESPACE_NAME", mysql::TypeVarchar, 64),
+        col("TABLE_CATALOG", mysql::TypeVarchar, 64),
+        col("TABLE_SCHEMA", mysql::TypeVarchar, 64),
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        col("LOGFILE_GROUP_NAME", mysql::TypeVarchar, 64),
+        col("LOGFILE_GROUP_NUMBER", mysql::TypeLonglong, 32),
+        col("ENGINE", mysql::TypeVarchar, 64),
+        col("FULLTEXT_KEYS", mysql::TypeVarchar, 64),
+        col("DELETED_ROWS", mysql::TypeLonglong, 4),
+        col("UPDATE_COUNT", mysql::TypeLonglong, 4),
+        col("FREE_EXTENTS", mysql::TypeLonglong, 4),
+        col("TOTAL_EXTENTS", mysql::TypeLonglong, 4),
+        col("EXTENT_SIZE", mysql::TypeLonglong, 4),
+        col("INITIAL_SIZE", mysql::TypeLonglong, 21),
+        col("MAXIMUM_SIZE", mysql::TypeLonglong, 21),
+        col("AUTOEXTEND_SIZE", mysql::TypeLonglong, 21),
+        col("CREATION_TIME", mysql::TypeDatetime, UnspecifiedLength),
+        col("LAST_UPDATE_TIME", mysql::TypeDatetime, UnspecifiedLength),
+        col("LAST_ACCESS_TIME", mysql::TypeDatetime, UnspecifiedLength),
+        col("RECOVER_TIME", mysql::TypeLonglong, 4),
+        col("TRANSACTION_COUNTER", mysql::TypeLonglong, 4),
+        col("VERSION", mysql::TypeLonglong, 21),
+        col("ROW_FORMAT", mysql::TypeVarchar, 10),
+        col("TABLE_ROWS", mysql::TypeLonglong, 21),
+        col("AVG_ROW_LENGTH", mysql::TypeLonglong, 21),
+        col("DATA_LENGTH", mysql::TypeLonglong, 21),
+        col("MAX_DATA_LENGTH", mysql::TypeLonglong, 21),
+        col("INDEX_LENGTH", mysql::TypeLonglong, 21),
+        col("DATA_FREE", mysql::TypeLonglong, 21),
+        col("CREATE_TIME", mysql::TypeDatetime, UnspecifiedLength),
+        col("UPDATE_TIME", mysql::TypeDatetime, UnspecifiedLength),
+        col("CHECK_TIME", mysql::TypeDatetime, UnspecifiedLength),
+        col("CHECKSUM", mysql::TypeLonglong, 21),
+        col("STATUS", mysql::TypeVarchar, 20),
+        col("EXTRA", mysql::TypeVarchar, 255),
+    ]
+}
+
+/// `sessionVarCols` (`pkg/infoschema/tables.go:594-597`, 2 columns).
+// glue: Go package-level var sessionVarCols (pkg/infoschema/tables.go)
+fn session_var_cols() -> Vec<columnInfo> {
+    vec![
+        col("VARIABLE_NAME", mysql::TypeVarchar, 64),
+        col("VARIABLE_VALUE", mysql::TypeVarchar, 1024),
+    ]
+}
+
+/// `pluginsCols` (`pkg/infoschema/tables.go:600-612`, 11 columns).
+// glue: Go package-level var pluginsCols (pkg/infoschema/tables.go)
+fn plugins_cols() -> Vec<columnInfo> {
+    vec![
+        col("PLUGIN_NAME", mysql::TypeVarchar, 64),
+        col("PLUGIN_VERSION", mysql::TypeVarchar, 20),
+        col("PLUGIN_STATUS", mysql::TypeVarchar, 10),
+        col("PLUGIN_TYPE", mysql::TypeVarchar, 80),
+        col("PLUGIN_TYPE_VERSION", mysql::TypeVarchar, 20),
+        col("PLUGIN_LIBRARY", mysql::TypeVarchar, 64),
+        col("PLUGIN_LIBRARY_VERSION", mysql::TypeVarchar, 20),
+        col("PLUGIN_AUTHOR", mysql::TypeVarchar, 64),
+        col("PLUGIN_DESCRIPTION", mysql::TypeLongBlob, UnspecifiedLength),
+        col("PLUGIN_LICENSE", mysql::TypeVarchar, 80),
+        col("LOAD_OPTION", mysql::TypeVarchar, 64),
+    ]
+}
+
+/// `tableTriggersCols` (`pkg/infoschema/tables.go:655-678`, 22 columns).
+// glue: Go package-level var tableTriggersCols (pkg/infoschema/tables.go)
+fn table_triggers_cols() -> Vec<columnInfo> {
+    vec![
+        col("TRIGGER_CATALOG", mysql::TypeVarchar, 512),
+        col("TRIGGER_SCHEMA", mysql::TypeVarchar, 64),
+        col("TRIGGER_NAME", mysql::TypeVarchar, 64),
+        col("EVENT_MANIPULATION", mysql::TypeVarchar, 6),
+        col("EVENT_OBJECT_CATALOG", mysql::TypeVarchar, 512),
+        col("EVENT_OBJECT_SCHEMA", mysql::TypeVarchar, 64),
+        col("EVENT_OBJECT_TABLE", mysql::TypeVarchar, 64),
+        col("ACTION_ORDER", mysql::TypeLonglong, 4),
+        col("ACTION_CONDITION", mysql::TypeBlob, UnspecifiedLength),
+        col("ACTION_STATEMENT", mysql::TypeBlob, UnspecifiedLength),
+        col("ACTION_ORIENTATION", mysql::TypeVarchar, 9),
+        col("ACTION_TIMING", mysql::TypeVarchar, 6),
+        col("ACTION_REFERENCE_OLD_TABLE", mysql::TypeVarchar, 64),
+        col("ACTION_REFERENCE_NEW_TABLE", mysql::TypeVarchar, 64),
+        col("ACTION_REFERENCE_OLD_ROW", mysql::TypeVarchar, 3),
+        col("ACTION_REFERENCE_NEW_ROW", mysql::TypeVarchar, 3),
+        col("CREATED", mysql::TypeDatetime, 2),
+        col("SQL_MODE", mysql::TypeVarchar, 8192),
+        col("DEFINER", mysql::TypeVarchar, 77),
+        col("CHARACTER_SET_CLIENT", mysql::TypeVarchar, 32),
+        col("COLLATION_CONNECTION", mysql::TypeVarchar, 32),
+        col("DATABASE_COLLATION", mysql::TypeVarchar, 32),
+    ]
+}
+
+/// `tableRoutinesCols` (`pkg/infoschema/tables.go:736-768`, 31 columns).
+// glue: Go package-level var tableRoutinesCols (pkg/infoschema/tables.go)
+fn table_routines_cols() -> Vec<columnInfo> {
+    let def_zero_dt = || {
+        AnyValue::Value(tidb_base::gostd::json::Value::String(
+            "0000-00-00 00:00:00".to_owned(),
+        ))
+    };
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("SPECIFIC_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("ROUTINE_CATALOG", mysql::TypeVarchar, 512)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("ROUTINE_SCHEMA", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("ROUTINE_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("ROUTINE_TYPE", mysql::TypeVarchar, 9)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("DATA_TYPE", mysql::TypeVarchar, 64)
+        },
+        col("CHARACTER_MAXIMUM_LENGTH", mysql::TypeLong, 21),
+        col("CHARACTER_OCTET_LENGTH", mysql::TypeLong, 21),
+        col("NUMERIC_PRECISION", mysql::TypeLonglong, 21),
+        col("NUMERIC_SCALE", mysql::TypeLong, 21),
+        col("DATETIME_PRECISION", mysql::TypeLonglong, 21),
+        col("CHARACTER_SET_NAME", mysql::TypeVarchar, 64),
+        col("COLLATION_NAME", mysql::TypeVarchar, 64),
+        col("DTD_IDENTIFIER", mysql::TypeLongBlob, 0),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("ROUTINE_BODY", mysql::TypeVarchar, 8)
+        },
+        col("ROUTINE_DEFINITION", mysql::TypeLongBlob, 0),
+        col("EXTERNAL_NAME", mysql::TypeVarchar, 64),
+        col("EXTERNAL_LANGUAGE", mysql::TypeVarchar, 64),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("PARAMETER_STYLE", mysql::TypeVarchar, 8)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("IS_DETERMINISTIC", mysql::TypeVarchar, 3)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("SQL_DATA_ACCESS", mysql::TypeVarchar, 64)
+        },
+        col("SQL_PATH", mysql::TypeVarchar, 64),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("SECURITY_TYPE", mysql::TypeVarchar, 7)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_zero_dt(),
+            ..col("CREATED", mysql::TypeDatetime, 0)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_zero_dt(),
+            ..col("LAST_ALTERED", mysql::TypeDatetime, 0)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("SQL_MODE", mysql::TypeVarchar, 8192)
+        },
+        col("ROUTINE_COMMENT", mysql::TypeLongBlob, 0),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("DEFINER", mysql::TypeVarchar, 77)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CHARACTER_SET_CLIENT", mysql::TypeVarchar, 32)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("COLLATION_CONNECTION", mysql::TypeVarchar, 32)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("DATABASE_COLLATION", mysql::TypeVarchar, 32)
+        },
+    ]
+}
+
+/// `tableParametersCols` (`pkg/infoschema/tables.go:770-787`, 16 columns).
+// glue: Go package-level var tableParametersCols (pkg/infoschema/tables.go)
+fn table_parameters_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("SPECIFIC_CATALOG", mysql::TypeVarchar, 512)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("SPECIFIC_SCHEMA", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("SPECIFIC_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("ORDINAL_POSITION", mysql::TypeVarchar, 21)
+        },
+        col("PARAMETER_MODE", mysql::TypeVarchar, 5),
+        col("PARAMETER_NAME", mysql::TypeVarchar, 64),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("DATA_TYPE", mysql::TypeVarchar, 64)
+        },
+        col("CHARACTER_MAXIMUM_LENGTH", mysql::TypeVarchar, 21),
+        col("CHARACTER_OCTET_LENGTH", mysql::TypeVarchar, 21),
+        col("NUMERIC_PRECISION", mysql::TypeVarchar, 21),
+        col("NUMERIC_SCALE", mysql::TypeVarchar, 21),
+        col("DATETIME_PRECISION", mysql::TypeVarchar, 21),
+        col("CHARACTER_SET_NAME", mysql::TypeVarchar, 64),
+        col("COLLATION_NAME", mysql::TypeVarchar, 64),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("DTD_IDENTIFIER", mysql::TypeLongBlob, 0)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("ROUTINE_TYPE", mysql::TypeVarchar, 9)
+        },
+    ]
+}
+
+/// `tableEventsCols` (`pkg/infoschema/tables.go:789-814`, 24 columns).
+// glue: Go package-level var tableEventsCols (pkg/infoschema/tables.go)
+fn table_events_cols() -> Vec<columnInfo> {
+    let def_zero_dt = || {
+        AnyValue::Value(tidb_base::gostd::json::Value::String(
+            "0000-00-00 00:00:00".to_owned(),
+        ))
+    };
+    let def_zero = || AnyValue::Value(tidb_base::gostd::json::Value::Int(0));
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("EVENT_CATALOG", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("EVENT_SCHEMA", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("EVENT_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("DEFINER", mysql::TypeVarchar, 77)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TIME_ZONE", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("EVENT_BODY", mysql::TypeVarchar, 8)
+        },
+        col("EVENT_DEFINITION", mysql::TypeLongBlob, 0),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("EVENT_TYPE", mysql::TypeVarchar, 9)
+        },
+        col("EXECUTE_AT", mysql::TypeDatetime, 0),
+        col("INTERVAL_VALUE", mysql::TypeVarchar, 256),
+        col("INTERVAL_FIELD", mysql::TypeVarchar, 18),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("SQL_MODE", mysql::TypeVarchar, 8192)
+        },
+        col("STARTS", mysql::TypeDatetime, 0),
+        col("ENDS", mysql::TypeDatetime, 0),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("STATUS", mysql::TypeVarchar, 18)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("ON_COMPLETION", mysql::TypeVarchar, 12)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_zero_dt(),
+            ..col("CREATED", mysql::TypeDatetime, 0)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_zero_dt(),
+            ..col("LAST_ALTERED", mysql::TypeDatetime, 0)
+        },
+        col("LAST_EXECUTED", mysql::TypeDatetime, 0),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("EVENT_COMMENT", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_zero(),
+            ..col("ORIGINATOR", mysql::TypeLong, 10)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CHARACTER_SET_CLIENT", mysql::TypeVarchar, 32)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("COLLATION_CONNECTION", mysql::TypeVarchar, 32)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("DATABASE_COLLATION", mysql::TypeVarchar, 32)
+        },
+    ]
+}
+
+/// `tableGlobalStatusCols` (`pkg/infoschema/tables.go:816-819`, 2 columns).
+// glue: Go package-level var tableGlobalStatusCols (pkg/infoschema/tables.go)
+fn table_global_status_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("VARIABLE_NAME", mysql::TypeVarchar, 64)
+        },
+        col("VARIABLE_VALUE", mysql::TypeVarchar, 1024),
+    ]
+}
+
+/// `tableGlobalVariablesCols` (`pkg/infoschema/tables.go:821-824`, 2 columns).
+// glue: Go package-level var tableGlobalVariablesCols (pkg/infoschema/tables.go)
+fn table_global_variables_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("VARIABLE_NAME", mysql::TypeVarchar, 64)
+        },
+        col("VARIABLE_VALUE", mysql::TypeVarchar, 1024),
+    ]
+}
+
+/// `tableSessionStatusCols` (`pkg/infoschema/tables.go:826-829`, 2 columns).
+// glue: Go package-level var tableSessionStatusCols (pkg/infoschema/tables.go)
+fn table_session_status_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("VARIABLE_NAME", mysql::TypeVarchar, 64)
+        },
+        col("VARIABLE_VALUE", mysql::TypeVarchar, 1024),
+    ]
+}
+
+/// `tableOptimizerTraceCols` (`pkg/infoschema/tables.go:831-836`, 4 columns).
+// glue: Go package-level var tableOptimizerTraceCols (pkg/infoschema/tables.go)
+fn table_optimizer_trace_cols() -> Vec<columnInfo> {
+    let def_empty = || AnyValue::Value(tidb_base::gostd::json::Value::String(String::new()));
+    let def_zero = || AnyValue::Value(tidb_base::gostd::json::Value::Int(0));
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_empty(),
+            ..col("QUERY", mysql::TypeLongBlob, 0)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_empty(),
+            ..col("TRACE", mysql::TypeLongBlob, 0)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_zero(),
+            ..col("MISSING_BYTES_BEYOND_MAX_MEM_SIZE", mysql::TypeShort, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_zero(),
+            ..col("INSUFFICIENT_PRIVILEGES", mysql::TypeTiny, 1)
+        },
+    ]
+}
+
+/// `tableTableSpacesCols` (`pkg/infoschema/tables.go:838-848`, 9 columns).
+// glue: Go package-level var tableTableSpacesCols (pkg/infoschema/tables.go)
+fn table_table_spaces_cols() -> Vec<columnInfo> {
+    let def_empty = || AnyValue::Value(tidb_base::gostd::json::Value::String(String::new()));
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_empty(),
+            ..col("TABLESPACE_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_empty(),
+            ..col("ENGINE", mysql::TypeVarchar, 64)
+        },
+        col("TABLESPACE_TYPE", mysql::TypeVarchar, 64),
+        col("LOGFILE_GROUP_NAME", mysql::TypeVarchar, 64),
+        col("EXTENT_SIZE", mysql::TypeLonglong, 21),
+        col("AUTOEXTEND_SIZE", mysql::TypeLonglong, 21),
+        col("MAXIMUM_SIZE", mysql::TypeLonglong, 21),
+        col("NODEGROUP_ID", mysql::TypeLonglong, 21),
+        col("TABLESPACE_COMMENT", mysql::TypeVarchar, 2048),
+    ]
+}
+
+/// `tableTiDBIndexUsage` (`pkg/infoschema/tables.go:1738-1753`, 14 columns).
+// glue: Go package-level var tableTiDBIndexUsage (pkg/infoschema/tables.go)
+fn table_tidb_index_usage_cols() -> Vec<columnInfo> {
+    vec![
+        col("TABLE_SCHEMA", mysql::TypeVarchar, 64),
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        col("INDEX_NAME", mysql::TypeVarchar, 64),
+        col("QUERY_TOTAL", mysql::TypeLonglong, 21),
+        col("KV_REQ_TOTAL", mysql::TypeLonglong, 21),
+        col("ROWS_ACCESS_TOTAL", mysql::TypeLonglong, 21),
+        col("PERCENTAGE_ACCESS_0", mysql::TypeLonglong, 21),
+        col("PERCENTAGE_ACCESS_0_1", mysql::TypeLonglong, 21),
+        col("PERCENTAGE_ACCESS_1_10", mysql::TypeLonglong, 21),
+        col("PERCENTAGE_ACCESS_10_20", mysql::TypeLonglong, 21),
+        col("PERCENTAGE_ACCESS_20_50", mysql::TypeLonglong, 21),
+        col("PERCENTAGE_ACCESS_50_100", mysql::TypeLonglong, 21),
+        col("PERCENTAGE_ACCESS_100", mysql::TypeLonglong, 21),
+        col("LAST_ACCESS_TIME", mysql::TypeDatetime, 21),
+    ]
+}
+
 /// M-MAPORDER), then the cluster tables `cluster.go`'s `init` adds for them.
 pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>> =
     LazyLock::new(|| {
@@ -2798,20 +3321,33 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             (TableSchemata, schemata_cols()),
             (TableTables, tables_cols()),
             (TableColumns, columns_cols()),
+            (tableColumnStatistics, column_statistics_cols()),
             (TableStatistics, statistics_cols()),
             (TableCharacterSets, charset_cols()),
             (TableCollations, collations_cols()),
+            (tableFiles, files_cols()),
             (TableProfiling, profiling_cols()),
             (TablePartitions, partitions_cols()),
             (TableKeyColumn, key_column_usage_cols()),
             (TableReferConst, refer_const_cols()),
+            (TableSessionVar, session_var_cols()),
+            (tablePlugins, plugins_cols()),
             (TableConstraints, table_constraints_cols()),
+            (tableTriggers, table_triggers_cols()),
             (TableUserPrivileges, table_user_privileges_cols()),
             (TableSchemaPrivileges, table_schema_privileges_cols()),
             (TableTablePrivileges, table_table_privileges_cols()),
             (TableColumnPrivileges, table_column_privileges_cols()),
             (TableEngines, table_engines_cols()),
             (TableViews, table_views_cols()),
+            (tableRoutines, table_routines_cols()),
+            (tableParameters, table_parameters_cols()),
+            (tableEvents, table_events_cols()),
+            (tableGlobalStatus, table_global_status_cols()),
+            (tableGlobalVariables, table_global_variables_cols()),
+            (tableSessionStatus, table_session_status_cols()),
+            (tableOptimizerTrace, table_optimizer_trace_cols()),
+            (tableTableSpaces, table_table_spaces_cols()),
             (
                 TableCollationCharacterSetApplicability,
                 table_collation_character_set_applicability_cols(),
@@ -2822,12 +3358,12 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             (TableTiDBHotRegions, table_tidb_hot_regions_cols()),
             (
                 TableTiDBHotRegionsHistory,
-                table_tidb_hot_regions_history_cols(),
+                get_table_tidb_hot_regions_history_cols(),
             ),
             (TableTiKVStoreStatus, table_tikv_store_status_cols()),
             (TableAnalyzeStatus, table_analyze_status_cols()),
             (TableTiKVRegionStatus, table_tikv_region_status_cols()),
-            (TableTiKVRegionPeers, table_tikv_region_peers_cols()),
+            (TableTiKVRegionPeers, get_table_tikv_region_peers_cols()),
             (TableStorageStats, table_storage_stats_cols()),
             (TableAttributes, table_attributes_cols()),
             (TableResourceGroups, table_resource_groups_cols()),
@@ -2893,6 +3429,7 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
                 table_tidb_check_constraints_cols(),
             ),
             (TableKeywords, table_keywords_cols()),
+            (TableTiDBIndexUsage, table_tidb_index_usage_cols()),
         ];
         crate::cluster::init(&mut m);
         m
@@ -3130,12 +3667,179 @@ impl Table for infoschemaTable {
     }
 }
 
+impl infoschemaTable {
+    /// IterRecords implements table.Table IterRecords interface (`pkg/infoschema/tables.go:2423`).
+    // go: infoschemaTable.IterRecords L1
+    pub fn iter_records<F>(&self, _fn: F) -> Result<(), Error>
+    where
+        F: FnMut(&[tidb_types::datum::Datum]) -> Result<bool, Error>,
+    {
+        Ok(())
+    }
+}
+
 impl PhysicalTable for infoschemaTable {
     /// GetPhysicalID implements table.Table GetPhysicalID interface.
     // go: infoschemaTable.GetPhysicalID L1
     fn get_physical_id(&self) -> i64 {
         self.meta.id
     }
+}
+
+/// Shared empty `TableInfo` sentinel for [`DummyVirtualTable::meta`].
+static EMPTY_VIRTUAL_TABLE_INFO: LazyLock<Arc<TableInfo>> =
+    LazyLock::new(|| Arc::new(TableInfo::default()));
+
+/// `VirtualTable` is a dummy `table.Table` implementation (`pkg/infoschema/tables.go:2522-2613`),
+/// embedded by `perfSchemaTable` to provide default `RecordPrefix`, `IndexPrefix`, and `Allocators`.
+///
+/// Write-path mutation methods (`WritableConstraint`, `AddRecord`, `RemoveRecord`, `UpdateRecord`)
+/// are omitted from `table::Table` per D06.4 spec §1.2.
+#[derive(Debug, Default)]
+pub struct DummyVirtualTable {
+    no_key: Key,
+}
+
+impl Table for DummyVirtualTable {
+    /// Cols implements table.Table Cols interface.
+    // go: VirtualTable.Cols L1
+    fn cols(&self) -> &[ColumnRef] {
+        &[]
+    }
+
+    /// VisibleCols implements table.Table VisibleCols interface.
+    // go: VirtualTable.VisibleCols L1
+    fn visible_cols(&self) -> &[ColumnRef] {
+        &[]
+    }
+
+    /// HiddenCols implements table.Table HiddenCols interface.
+    // go: VirtualTable.HiddenCols L1
+    fn hidden_cols(&self) -> &[ColumnRef] {
+        &[]
+    }
+
+    /// WritableCols implements table.Table WritableCols interface.
+    // go: VirtualTable.WritableCols L1
+    fn writable_cols(&self) -> &[ColumnRef] {
+        &[]
+    }
+
+    /// DeletableCols implements table.Table DeletableCols interface.
+    // go: VirtualTable.DeletableCols L1
+    fn deletable_cols(&self) -> &[ColumnRef] {
+        &[]
+    }
+
+    /// FullHiddenColsAndVisibleCols implements table.Table FullHiddenColsAndVisibleCols interface.
+    // go: VirtualTable.FullHiddenColsAndVisibleCols L1
+    fn full_hidden_cols_and_visible_cols(&self) -> &[ColumnRef] {
+        &[]
+    }
+
+    /// Indices implements table.Table Indices interface.
+    // go: VirtualTable.Indices L1
+    fn indices(&self) -> &[IndexRef] {
+        &[]
+    }
+
+    /// DeletableIndices implements table.Table DeletableIndices interface.
+    // go: VirtualTable.DeletableIndices L1
+    fn deletable_indices(&self) -> &[IndexRef] {
+        &[]
+    }
+
+    /// RecordPrefix implements table.Table RecordPrefix interface.
+    // go: VirtualTable.RecordPrefix L1
+    fn record_prefix(&self) -> &Key {
+        &self.no_key
+    }
+
+    /// IndexPrefix implements table.Table IndexPrefix interface.
+    // go: VirtualTable.IndexPrefix L1
+    fn index_prefix(&self) -> &Key {
+        &self.no_key
+    }
+
+    /// Allocators implements table.Table Allocators interface.
+    // go: VirtualTable.Allocators L1
+    fn allocators(&self) -> Allocators {
+        Allocators::default()
+    }
+
+    /// Meta implements table.Table Meta interface.
+    // go: VirtualTable.Meta L2 (Rust Table::meta is non-null &Arc<TableInfo>; returns empty TableInfo sentinel instead of nil)
+    fn meta(&self) -> &Arc<TableInfo> {
+        &EMPTY_VIRTUAL_TABLE_INFO
+    }
+
+    /// Type implements table.Table Type interface.
+    // go: VirtualTable.Type L1
+    fn type_(&self) -> Type {
+        VirtualTable
+    }
+
+    // glue: Table::get_partitioned_table default for DummyVirtualTable
+    fn get_partitioned_table(&self) -> Option<&dyn PartitionedTable> {
+        None
+    }
+
+    // glue: type assertion t.(table.PhysicalTable) (M-IFACE)
+    fn as_physical_table(&self) -> Option<&dyn PhysicalTable> {
+        Some(self)
+    }
+
+    // glue: type assertion t.(table.CachedTable) (M-IFACE)
+    fn as_cached_table(&self) -> Option<&dyn CachedTable> {
+        None
+    }
+
+    // glue: A3
+    fn mem_size(&self) -> u64 {
+        0
+    }
+
+    // glue: type assertion (M-IFACE)
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl PhysicalTable for DummyVirtualTable {
+    /// GetPhysicalID implements table.Table GetPhysicalID interface.
+    // go: VirtualTable.GetPhysicalID L1
+    fn get_physical_id(&self) -> i64 {
+        0
+    }
+}
+
+/// Checks if a given sysvar is hidden according to SEM and privileges
+/// (`pkg/infoschema/tables.go:2253-2262`).
+// go: SysVarHiddenForSem L2 (SEM fails closed at startup, #1499, so always returns false)
+pub fn sys_var_hidden_for_sem(_sys_var_name_in_lower: &str) -> bool {
+    false
+}
+
+/// Returns the `[VARIABLE_NAME, VARIABLE_VALUE]` rows of all system variables for
+/// `INFORMATION_SCHEMA.SESSION_VARIABLES` and `PERFORMANCE_SCHEMA.SESSION_VARIABLES`
+/// (`pkg/infoschema/tables.go:2265-2282`).
+// go: GetDataFromSessionVariables L2 (no context arg; SEM disabled; deterministic REGISTRY order, M-MAPORDER)
+pub fn get_data_from_session_variables(
+    session_vars: &mut tidb_sessionctx::variable::session::SessionVars,
+) -> Result<Vec<Vec<tidb_types::datum::Datum>>, Error> {
+    let sys_vars: Vec<_> = tidb_sessionctx::variable::get_sys_vars().collect();
+    let mut rows = Vec::with_capacity(sys_vars.len());
+    for v in sys_vars {
+        if sys_var_hidden_for_sem(v.name) {
+            continue;
+        }
+        let value = session_vars.get_session_or_global_system_var(v.name)?;
+        rows.push(vec![
+            tidb_types::datum::new_string_datum(v.name),
+            tidb_types::datum::new_string_datum(value),
+        ]);
+    }
+    Ok(rows)
 }
 
 /// Sorted lowercase list of all 93 `INFORMATION_SCHEMA` memory/cluster tables defined in
@@ -3236,22 +3940,6 @@ pub const ALL_GO_INFORMATION_SCHEMA_TABLES: &[&str] = &[
     "views",
 ];
 
-/// Returns `true` when `name` is one of Go TiDB v8.5.8's 93 `INFORMATION_SCHEMA` tables that
-/// is not yet registered in [`TABLE_NAME_TO_COLUMNS`] (`D06.6`, `#933`).
-///
-/// Ported tables (such as `statements_summary` and `cluster_info`) and genuinely nonexistent
-/// table names (which must still return MySQL `1146`) both return `false`.
-// glue: D06.6 router precheck helper for unported INFORMATION_SCHEMA tables (#933)
-pub fn is_unported_information_schema_table(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    ALL_GO_INFORMATION_SCHEMA_TABLES
-        .binary_search(&lower.as_str())
-        .is_ok()
-        && !TABLE_NAME_TO_COLUMNS
-            .iter()
-            .any(|(ported, _)| ported.eq_ignore_ascii_case(&lower))
-}
-
 #[expect(
     clippy::disallowed_methods,
     reason = "unit tests: blocking waits on the test thread are fine"
@@ -3340,15 +4028,21 @@ mod tests {
         let ids: Vec<i64> = t.meta().columns.iter().flatten().map(|c| c.id).collect();
         assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
         assert!(t.type_().is_virtual_table());
-        // Core 8 + SM1-SM3 tables are registered; still-unported tables like `triggers` remain absent.
+        // All 93 INFORMATION_SCHEMA tables (including `triggers`) are registered; nonexistent tables remain absent.
         let tbls = is
             .table_by_name_resident(&db, &CIStr::new("tables"))
             .unwrap()
             .expect("TABLES is defined");
         assert_eq!(tbls.meta().id, InformationSchemaDBID + 2);
         assert_eq!(tbls.cols().len(), 27);
+        let trigs = is
+            .table_by_name_resident(&db, &CIStr::new("triggers"))
+            .unwrap()
+            .expect("TRIGGERS is defined");
+        assert_eq!(trigs.meta().id, InformationSchemaDBID + 17);
+        assert_eq!(trigs.cols().len(), 22);
         assert!(
-            is.table_by_name_resident(&db, &CIStr::new("triggers"))
+            is.table_by_name_resident(&db, &CIStr::new("no_such_table"))
                 .map(|t| t.is_none())
                 .unwrap_or(true)
         );
@@ -3421,8 +4115,9 @@ mod tests {
     }
 
     #[test]
-    fn unported_information_schema_table_predicate_matches_go_catalog() {
+    fn all_go_information_schema_tables_are_registered_93_of_93() {
         assert_eq!(ALL_GO_INFORMATION_SCHEMA_TABLES.len(), 93);
+        assert_eq!(TABLE_NAME_TO_COLUMNS.len(), 93);
         for pair in ALL_GO_INFORMATION_SCHEMA_TABLES.windows(2) {
             assert!(
                 pair[0] < pair[1],
@@ -3430,36 +4125,26 @@ mod tests {
                 pair
             );
         }
-        for (ported, _) in TABLE_NAME_TO_COLUMNS.iter() {
-            let lower = ported.to_ascii_lowercase();
+        let mut registered: Vec<String> = TABLE_NAME_TO_COLUMNS
+            .iter()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect();
+        registered.sort();
+        registered.dedup();
+        assert_eq!(
+            registered,
+            ALL_GO_INFORMATION_SCHEMA_TABLES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>()
+        );
+        for (name, _) in TABLE_NAME_TO_COLUMNS.iter() {
             assert!(
-                ALL_GO_INFORMATION_SCHEMA_TABLES
-                    .binary_search(&lower.as_str())
-                    .is_ok(),
-                "ported table {ported} must appear in ALL_GO_INFORMATION_SCHEMA_TABLES"
-            );
-            assert!(
-                !is_unported_information_schema_table(ported),
-                "ported table {ported} must not be classified as unported"
+                table_id(name).is_some(),
+                "registered table {name} must have an entry in TABLE_ID_MAP"
             );
         }
-        let unported_count = ALL_GO_INFORMATION_SCHEMA_TABLES
-            .iter()
-            .filter(|name| is_unported_information_schema_table(name))
-            .count();
-        assert_eq!(
-            unported_count,
-            ALL_GO_INFORMATION_SCHEMA_TABLES.len() - TABLE_NAME_TO_COLUMNS.len()
-        );
-        assert!(is_unported_information_schema_table("TRIGGERS"));
-        assert!(is_unported_information_schema_table("routines"));
-        assert!(is_unported_information_schema_table("events"));
-        assert!(!is_unported_information_schema_table("COLUMNS"));
-        assert!(!is_unported_information_schema_table("tables"));
-        assert!(!is_unported_information_schema_table("key_column_usage"));
-        assert!(!is_unported_information_schema_table("deadlocks"));
-        assert!(!is_unported_information_schema_table("cluster_deadlocks"));
-        assert!(!is_unported_information_schema_table("no_such_table"));
+        assert_eq!(TABLE_ID_MAP.len(), 93);
     }
 
     #[test]
@@ -3635,12 +4320,6 @@ mod tests {
         let cluster_tbl =
             create_info_schema_table(Allocators::default(), None, Arc::new(cluster_meta)).unwrap();
         assert!(cluster_tbl.type_().is_cluster_table());
-        assert!(!is_unported_information_schema_table(
-            "statements_summary_evicted"
-        ));
-        assert!(!is_unported_information_schema_table(
-            "cluster_statements_summary_evicted"
-        ));
     }
 
     #[test]
@@ -3722,7 +4401,6 @@ mod tests {
         assert_eq!(meta_cols[12].field_type.get_flen(), UnspecifiedLength);
         let tbl = create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
         assert!(tbl.type_().is_virtual_table());
-        assert!(!is_unported_information_schema_table("ddl_jobs"));
     }
 
     #[test]
@@ -3763,7 +4441,6 @@ mod tests {
         assert_eq!(meta_cols[8].field_type.get_flen(), 128);
         let tbl = create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
         assert!(tbl.type_().is_virtual_table());
-        assert!(!is_unported_information_schema_table("runaway_watches"));
     }
 
     #[test]
@@ -3807,7 +4484,6 @@ mod tests {
         let srv_tbl =
             create_info_schema_table(Allocators::default(), None, Arc::new(srv_meta)).unwrap();
         assert!(srv_tbl.type_().is_virtual_table());
-        assert!(!is_unported_information_schema_table("tidb_servers_info"));
 
         let metric_cols = &TABLE_NAME_TO_COLUMNS
             .iter()
@@ -3843,7 +4519,6 @@ mod tests {
         let metric_tbl =
             create_info_schema_table(Allocators::default(), None, Arc::new(metric_meta)).unwrap();
         assert!(metric_tbl.type_().is_virtual_table());
-        assert!(!is_unported_information_schema_table("metrics_tables"));
     }
 
     #[test]
@@ -3870,7 +4545,6 @@ mod tests {
             let tbl =
                 create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
             assert!(tbl.type_().is_virtual_table());
-            assert!(!is_unported_information_schema_table(&name.to_lowercase()));
         }
     }
 
@@ -3900,7 +4574,6 @@ mod tests {
         let store_tbl =
             create_info_schema_table(Allocators::default(), None, Arc::new(store_meta)).unwrap();
         assert!(store_tbl.type_().is_virtual_table());
-        assert!(!is_unported_information_schema_table("tikv_store_status"));
 
         let reg_cols = &TABLE_NAME_TO_COLUMNS
             .iter()
@@ -3919,7 +4592,6 @@ mod tests {
         let reg_tbl =
             create_info_schema_table(Allocators::default(), None, Arc::new(reg_meta)).unwrap();
         assert!(reg_tbl.type_().is_virtual_table());
-        assert!(!is_unported_information_schema_table("tikv_region_status"));
     }
 
     #[test]
@@ -3937,7 +4609,6 @@ mod tests {
         let hot_tbl =
             create_info_schema_table(Allocators::default(), None, Arc::new(hot_meta)).unwrap();
         assert!(hot_tbl.type_().is_virtual_table());
-        assert!(!is_unported_information_schema_table("tidb_hot_regions"));
 
         let hist_cols = &TABLE_NAME_TO_COLUMNS
             .iter()
@@ -3957,9 +4628,6 @@ mod tests {
         let hist_tbl =
             create_info_schema_table(Allocators::default(), None, Arc::new(hist_meta)).unwrap();
         assert!(hist_tbl.type_().is_virtual_table());
-        assert!(!is_unported_information_schema_table(
-            "tidb_hot_regions_history"
-        ));
     }
 
     #[test]
@@ -3982,7 +4650,6 @@ mod tests {
         let peers_tbl =
             create_info_schema_table(Allocators::default(), None, Arc::new(peers_meta)).unwrap();
         assert!(peers_tbl.type_().is_virtual_table());
-        assert!(!is_unported_information_schema_table("tikv_region_peers"));
 
         let stats_cols = &TABLE_NAME_TO_COLUMNS
             .iter()
@@ -4001,12 +4668,11 @@ mod tests {
         let stats_tbl =
             create_info_schema_table(Allocators::default(), None, Arc::new(stats_meta)).unwrap();
         assert!(stats_tbl.type_().is_virtual_table());
-        assert!(!is_unported_information_schema_table("table_storage_stats"));
     }
 
     #[test]
     fn csd3_analyze_attributes_resource_groups_meta_match_go() {
-        for (name, expected_id, expected_cols, lower) in [
+        for (name, expected_id, expected_cols, _lower) in [
             (
                 TableAnalyzeStatus,
                 InformationSchemaDBID + 38,
@@ -4033,7 +4699,6 @@ mod tests {
             let tbl =
                 create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
             assert!(tbl.type_().is_virtual_table());
-            assert!(!is_unported_information_schema_table(lower));
         }
     }
 
@@ -4052,7 +4717,6 @@ mod tests {
         let slow_tbl =
             create_info_schema_table(Allocators::default(), None, Arc::new(slow_meta)).unwrap();
         assert!(slow_tbl.type_().is_virtual_table());
-        assert!(!is_unported_information_schema_table("slow_query"));
 
         let cslow_cols = &TABLE_NAME_TO_COLUMNS
             .iter()
@@ -4074,7 +4738,6 @@ mod tests {
         let cslow_tbl =
             create_info_schema_table(Allocators::default(), None, Arc::new(cslow_meta)).unwrap();
         assert!(cslow_tbl.type_().is_cluster_table());
-        assert!(!is_unported_information_schema_table("cluster_slow_query"));
 
         let tfr_cols = &TABLE_NAME_TO_COLUMNS
             .iter()
@@ -4106,12 +4769,11 @@ mod tests {
         let tfr_tbl =
             create_info_schema_table(Allocators::default(), None, Arc::new(tfr_meta)).unwrap();
         assert!(tfr_tbl.type_().is_cluster_table());
-        assert!(!is_unported_information_schema_table("tiflash_replica"));
     }
 
     #[test]
     fn d1215_p4_inspection_tables_meta_match_go() {
-        for (name, expected_id, expected_cols, lower) in [
+        for (name, expected_id, expected_cols, _lower) in [
             (
                 TableInspectionResult,
                 InformationSchemaDBID + 51,
@@ -4144,7 +4806,6 @@ mod tests {
             let tbl =
                 create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
             assert!(tbl.type_().is_virtual_table());
-            assert!(!is_unported_information_schema_table(lower));
         }
 
         let summary_cols = &TABLE_NAME_TO_COLUMNS
@@ -4175,5 +4836,124 @@ mod tests {
             assert_eq!(col.field_type.get_type(), mysql::TypeDouble);
             assert_eq!(col.field_type.get_decimal(), 6);
         }
+    }
+
+    #[test]
+    fn d066_remaining_15_information_schema_tables_match_go() {
+        let cases: &[(&str, i64, usize, bool)] = &[
+            (tableColumnStatistics, InformationSchemaDBID + 4, 4, false),
+            (tableFiles, InformationSchemaDBID + 8, 38, false),
+            (TableSessionVar, InformationSchemaDBID + 14, 2, false),
+            (tablePlugins, InformationSchemaDBID + 15, 11, false),
+            (tableTriggers, InformationSchemaDBID + 17, 22, false),
+            (tableRoutines, InformationSchemaDBID + 24, 31, false),
+            (tableParameters, InformationSchemaDBID + 25, 16, false),
+            (tableEvents, InformationSchemaDBID + 26, 24, false),
+            (tableGlobalStatus, InformationSchemaDBID + 27, 2, false),
+            (tableGlobalVariables, InformationSchemaDBID + 28, 2, false),
+            (tableSessionStatus, InformationSchemaDBID + 29, 2, false),
+            (tableOptimizerTrace, InformationSchemaDBID + 30, 4, false),
+            (tableTableSpaces, InformationSchemaDBID + 31, 9, false),
+            (TableTiDBIndexUsage, InformationSchemaDBID + 93, 14, false),
+            (
+                crate::cluster::ClusterTableTiDBIndexUsage,
+                InformationSchemaDBID + 94,
+                15,
+                true,
+            ),
+        ];
+        for &(name, expected_id, expected_cols, is_cluster) in cases {
+            let cols = &TABLE_NAME_TO_COLUMNS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .1;
+            let mut meta = build_table_meta(name, cols);
+            meta.id = table_id(name).unwrap();
+            assert_eq!(meta.id, expected_id, "{name} id");
+            assert_eq!(
+                meta.columns.as_ref().unwrap().len(),
+                expected_cols,
+                "{name} column count"
+            );
+            let tbl =
+                create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
+            assert_eq!(tbl.type_().is_cluster_table(), is_cluster, "{name} type");
+            if is_cluster {
+                assert_eq!(
+                    tbl.cols()[0].name.o,
+                    crate::metadef::ClusterTableInstanceColumnName
+                );
+            }
+            let is_tbl = tbl.as_any().downcast_ref::<infoschemaTable>().unwrap();
+            let mut visited = 0usize;
+            is_tbl
+                .iter_records(|_| {
+                    visited += 1;
+                    Ok(true)
+                })
+                .unwrap();
+            assert_eq!(visited, 0);
+        }
+        assert_eq!(EMPTY_INFORMATION_SCHEMA_TABLES.len(), 12);
+        assert!(is_empty_information_schema_table("triggers"));
+        assert!(is_empty_information_schema_table("TABLESPACES"));
+        assert!(!is_empty_information_schema_table("session_variables"));
+        assert!(!is_empty_information_schema_table("tidb_index_usage"));
+    }
+
+    #[test]
+    fn d066_dummy_virtual_table_and_session_vars_match_go() {
+        let vt = DummyVirtualTable::default();
+        assert!(vt.cols().is_empty());
+        assert!(vt.visible_cols().is_empty());
+        assert!(vt.hidden_cols().is_empty());
+        assert!(vt.writable_cols().is_empty());
+        assert!(vt.deletable_cols().is_empty());
+        assert!(vt.full_hidden_cols_and_visible_cols().is_empty());
+        assert!(vt.indices().is_empty());
+        assert!(vt.deletable_indices().is_empty());
+        assert!(vt.record_prefix().is_empty());
+        assert!(vt.index_prefix().is_empty());
+        assert_eq!(vt.allocators().allocs.len(), 0);
+        assert_eq!(vt.meta().id, 0);
+        assert_eq!(vt.get_physical_id(), 0);
+        assert!(vt.type_().is_virtual_table());
+        assert!(vt.get_partitioned_table().is_none());
+
+        struct TestGlobalVarAccessor;
+        impl tidb_sessionctx::variable::session::GlobalVarAccessor for TestGlobalVarAccessor {
+            fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+                Ok(tidb_sessionctx::variable::get_sys_var(name)
+                    .map(|sv| sv.value.clone())
+                    .unwrap_or_default())
+            }
+            fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+                Ok(())
+            }
+            fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+                Ok(String::new())
+            }
+            fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        assert!(!sys_var_hidden_for_sem("hostname"));
+        let prev_ext_ts = tidb_sessionctx::variable::hook_state::GetExternalTimestamp
+            .read()
+            .clone();
+        *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() =
+            Some(Arc::new(|| Ok(0)));
+        let mut sv =
+            tidb_sessionctx::variable::session::SessionVars::new(Box::new(TestGlobalVarAccessor));
+        let rows = get_data_from_session_variables(&mut sv).unwrap();
+        *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() = prev_ext_ts;
+        assert!(rows.len() > 100);
+        assert!(rows.iter().any(|r| {
+            r.len() == 2
+                && String::from_utf8_lossy(r[0].get_bytes()) == "autocommit"
+                && String::from_utf8_lossy(r[1].get_bytes()) == "ON"
+        }));
     }
 }
