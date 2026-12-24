@@ -5631,6 +5631,8 @@ mod tests {
             self.set_applied = 0;
         }
         fn start_statement(&mut self, _: StmtType, _: Duration) {}
+        fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+        fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
         fn run<'a>(&'a mut self, lowered: &'a Lowered) -> BoxFut<'a, Result<Response, SqlError>> {
             let res = self.run_stmt_inner(&lowered.stmt);
             Box::pin(async move { res })
@@ -7670,12 +7672,34 @@ mod tests {
             .map_or(0.0, |v| v.trim().parse().unwrap())
     }
 
-    /// Serializes the process-global Prometheus metric delta tests in this module so their
-    /// `tidb_executor_statement_total` and `tidb_session_compile_duration_seconds_count` deltas
-    /// never race with one another.
-    fn stmt_metrics_test_lock() -> &'static tokio::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    /// Re-executes `test_name` in an isolated subprocess so concurrent tests in `poc-session`
+    /// cannot bump the process-global Prometheus counters (`tidb_executor_statement_total`,
+    /// `tidb_session_compile_duration_seconds_count`) between before/after snapshots (same
+    /// isolation pattern as `lib.rs` `stmt_metrics_text_max_ts_point_get_commits_prepared_does_not`).
+    /// Returns `true` if the isolated child process ran and succeeded (caller should return).
+    fn run_isolated_metrics_test(test_name: &str) -> bool {
+        const ISOLATED_ENV: &str = "POC_SESSION_SERVER_DRIVER_METRICS_ISOLATED";
+        if std::env::var_os(ISOLATED_ENV).is_some() {
+            return false;
+        }
+        let exe = std::env::current_exe().expect("locate current test binary");
+        let output = std::process::Command::new(exe)
+            .args(["--exact", test_name, "--test-threads=1", "--nocapture"])
+            .env(ISOLATED_ENV, "1")
+            .output()
+            .expect("spawn isolated metrics test subprocess");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "isolated metrics test `{test_name}` failed (status={}):\nstdout:\n{stdout}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            stdout.contains("1 passed; 0 failed"),
+            "expected isolated subprocess to run 1 test `{test_name}`, got stdout:\n{stdout}"
+        );
+        true
     }
 
     /// A driver's connection setup under `--new-stack=strict`, as PyMySQL connects: the
@@ -7686,11 +7710,14 @@ mod tests {
     /// keeps that label. The `USE` of the handshake is a `Use` statement, but no command.
     #[tokio::test]
     async fn connection_setup_set_names_counts_as_set_statement() {
+        if run_isolated_metrics_test(
+            "server_driver::tests::connection_setup_set_names_counts_as_set_statement",
+        ) {
+            return;
+        }
         use tidb_model::{DBInfo, StatePublic};
         use tidb_parser::model::CIStr;
         use tokio::io::AsyncWriteExt;
-
-        let _guard = stmt_metrics_test_lock().lock().await;
         let stmts = |t: &str| {
             metric_value(&format!(
                 r#"tidb_executor_statement_total{{db="",resource_group="default",type="{t}"}}"#
@@ -7784,11 +7811,14 @@ mod tests {
     /// 3. error paths (pre-compile error counts 0 as in Go; post-compile execution error counts 1).
     #[tokio::test]
     async fn dual_stack_router_counts_statement_and_compile_once_across_paths() {
+        if run_isolated_metrics_test(
+            "server_driver::tests::dual_stack_router_counts_statement_and_compile_once_across_paths",
+        ) {
+            return;
+        }
         use tidb_model::{DBInfo, StatePublic};
         use tidb_parser::model::CIStr;
         use tokio::io::AsyncWriteExt;
-
-        let _guard = stmt_metrics_test_lock().lock().await;
 
         async fn run_one_query(
             sql: &[u8],
